@@ -462,7 +462,10 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
       expect(btwPromptEntry?.prompt).toContain("## 5. Selected Worker Checkpoint Summary");
       expect(btwPromptEntry?.prompt).toContain("## 6. Active Workers & Modified Files");
       expect(btwPromptEntry?.prompt).toContain("## 7. Base Commit & Completion Contract");
-      expect(btwPromptEntry?.prompt).toContain(join(repoPath, "README.md"));
+      const btwWt = server.mainDb.getThreadWorktree(btwWorkerId);
+      expect(btwWt).not.toBeNull();
+      expect(btwWt?.worktreePath).not.toBe(repoPath);
+      expect(btwPromptEntry?.prompt).toContain(join(btwWt?.worktreePath ?? "", "README.md"));
 
       // Branch a second /btw using --from <btwWorkerId> checkpoint ref -> inherits `btw-note.txt`!
       client.send({

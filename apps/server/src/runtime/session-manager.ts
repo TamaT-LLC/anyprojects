@@ -90,6 +90,7 @@ interface SessionHandle {
   previousEngine: EngineId | null;
   unsubscribeEvents: (() => void) | null;
   unsubscribeExit: (() => void) | null;
+  readonly capabilityToken: string | null;
 }
 
 interface ActiveMessageBuffer {
@@ -1433,7 +1434,9 @@ export class SessionManager {
       }
       this.mainDb.deleteProcess(handle.shimmed.pid);
     }
-    this.udsMcpServer?.revokeThreadTokens(handle.threadId);
+    if (handle.capabilityToken) {
+      this.udsMcpServer?.revokeToken(handle.capabilityToken);
+    }
   }
 
   private startTurnExecution(effect: Extract<OutboxEffect, { effectType: "START_TURN" }>): void {
@@ -2144,7 +2147,7 @@ export class SessionManager {
       const resolvedMentions = resolveBtwMentions(
         userText,
         btwMeta?.mentions,
-        repo?.rootPath ?? cwd,
+        worktree?.worktreePath ?? repo?.rootPath ?? cwd,
       );
 
       let selectedWorker: BriefSelectedWorkerSummary | null = null;
@@ -2477,8 +2480,8 @@ export class SessionManager {
     // Inject built-in `"anyprojects"` stdio<->UDS MCP server for BOTH Coordinator & Worker
     // on both `session/new` AND `session/load` (docs/03 §2.1).
     let mcpServers: readonly McpServerStdioConfig[] | undefined;
+    let capabilityToken: string | null = null;
     if (this.udsMcpServer) {
-      this.udsMcpServer.revokeThreadTokens(threadId);
       const grant = this.udsMcpServer.issueCapabilityToken({
         projectId: thread.projectId,
         threadId,
@@ -2486,6 +2489,7 @@ export class SessionManager {
         trustLevel: "trusted",
         turnId: null,
       });
+      capabilityToken = grant.token;
       const spec = resolveMcpBridgeLaunchSpec({
         controlSockPath: this.udsMcpServer.sockPath,
         capabilityToken: grant.token,
@@ -2542,6 +2546,7 @@ export class SessionManager {
             needsRehydration: false,
             rehydrationReason: null,
             previousEngine: null,
+            capabilityToken,
           });
         } catch {
           // session/load failed or expired -> mark old session `expired` and fall back to next generation + Rehydration!
@@ -2607,6 +2612,7 @@ export class SessionManager {
               needsRehydration: false,
               rehydrationReason: null,
               previousEngine: parentSession.engine,
+              capabilityToken,
             });
           } catch {
             // Fast fork unsupported or expired -> fall back to deterministic Rehydration (`reason: "fork"`)
@@ -2691,6 +2697,7 @@ export class SessionManager {
         needsRehydration: hasPriorSessionOrHistory,
         rehydrationReason,
         previousEngine,
+        capabilityToken,
       });
     } catch (err) {
       shimmedRef = shimmedRef ?? getShimmed();
@@ -2706,6 +2713,9 @@ export class SessionManager {
           // ignore
         }
         this.mainDb.deleteProcess(shimmedRef.pid);
+      }
+      if (capabilityToken) {
+        this.udsMcpServer?.revokeToken(capabilityToken);
       }
       throw err;
     }
@@ -2785,6 +2795,7 @@ export class SessionManager {
     readonly needsRehydration: boolean;
     readonly rehydrationReason: RehydrationReason | null;
     readonly previousEngine: EngineId | null;
+    readonly capabilityToken: string | null;
   }): SessionHandle {
     const {
       threadId,
@@ -2799,6 +2810,7 @@ export class SessionManager {
       needsRehydration,
       rehydrationReason,
       previousEngine,
+      capabilityToken,
     } = params;
 
     const priorTurnsOnSession = this.mainDb.countTurnsForEngineSession(dbRow.id);
@@ -2825,6 +2837,7 @@ export class SessionManager {
       previousEngine,
       unsubscribeEvents: null,
       unsubscribeExit: null,
+      capabilityToken,
     };
 
     handle.unsubscribeEvents = client.onEvent((event) => {
