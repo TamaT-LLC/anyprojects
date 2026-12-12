@@ -490,6 +490,7 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
       dataDir,
       port: 0,
       scanThreadMarkersOnStartup: false,
+      enableWorkerFinishNudge: false,
       spawnStagger: new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 }),
       engineSpecFactory: (engine, opts) => {
         if (engine === "grok") {
@@ -680,6 +681,7 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
       dataDir,
       port: 0,
       scanThreadMarkersOnStartup: false,
+      enableWorkerFinishNudge: false,
       spawnStagger: new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 }),
       engineSpecFactory: (engine) => ({
         engine,
@@ -701,7 +703,7 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
           type: "CreateProject",
           projectId: "proj-gc",
           repoId: "repo-gc",
-          primaryThreadId: "th-grok",
+          primaryThreadId: "th-grok-coord",
           name: "Grok Cancel Rewind",
           rootPath: repoPath,
           defaultBaseBranch: "main",
@@ -710,6 +712,20 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
         },
       });
       await client.waitFor((f) => f.t === "command.ack" && f.commandId === "c-proj");
+
+      client.send({
+        t: "command",
+        commandId: "c-th-grok",
+        payload: {
+          type: "CreateThread",
+          projectId: "proj-gc",
+          threadId: "th-grok",
+          title: "Grok Cancel Worker",
+          role: "worker",
+          preferredEngine: "grok",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "c-th-grok");
 
       // Turn 1 completes normally -> establishes synced_through_seq
       client.send({

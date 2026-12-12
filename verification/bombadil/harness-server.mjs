@@ -6,6 +6,9 @@ import { WebSocketServer } from "ws";
 
 const VALID_ENGINES = new Set(["claude", "codex", "antigravity", "grok"]);
 const VALID_DECISIONS = new Set(["approved", "denied"]);
+const VALID_TASK_STATUSES = new Set(["queued", "in_progress", "review", "merged", "cancelled"]);
+const VALID_ENTRY_DOCS = new Set(["decisions", "discoveries"]);
+const VALID_PROPOSAL_DECISIONS = new Set(["accept", "reject"]);
 const MAX_PENDING_PERMISSIONS = 4;
 
 const MIME_TYPES = {
@@ -36,6 +39,8 @@ export const DEFAULT_FIXTURE = {
   coordinatorThreadId: "thread-coord-01",
   workerThreadId: "thread-worker-01",
   seedPermissionId: "perm-seed-01",
+  seedTaskId: "task-seed-01",
+  seedProposalId: "prop-seed-01",
 };
 
 function createInitialState(origin) {
@@ -118,7 +123,7 @@ function createInitialState(origin) {
     remindAt: null,
     finishSummary: null,
     finishNextSteps: null,
-    latestCheckpointSummary: null,
+    latestCheckpointSummary: "Implemented token validator and added unit tests",
     latestCheckpointRef: "refs/anyprojects/checkpoints/thread-worker-01/seed-end",
     conflictThreadIds: [DEFAULT_FIXTURE.coordinatorThreadId],
     conflictDetails: [workerConflict],
@@ -191,6 +196,120 @@ function createInitialState(origin) {
     resolvedAt: null,
   };
 
+  const seedTaskPrimary = {
+    id: DEFAULT_FIXTURE.seedTaskId,
+    projectId: DEFAULT_FIXTURE.projectId,
+    title: "Verify Streaming & Checkpoint Diff",
+    assignedThreadId: DEFAULT_FIXTURE.workerThreadId,
+    arenaGroupId: null,
+    status: "in_progress",
+    createdAt: now - 48_000,
+    updatedAt: now - 40_000,
+  };
+
+  const seedTaskSecondary = {
+    id: "task-seed-02",
+    projectId: DEFAULT_FIXTURE.projectId,
+    title: "Audit Coordinator Read-Only Guard",
+    assignedThreadId: null,
+    arenaGroupId: null,
+    status: "queued",
+    createdAt: now - 46_000,
+    updatedAt: now - 46_000,
+  };
+
+  const sharedContext = {
+    docs: {
+      goal: {
+        projectId: DEFAULT_FIXTURE.projectId,
+        docName: "goal",
+        version: 1,
+        sections: [
+          {
+            sectionId: "goal-primary",
+            heading: "Local-First Control Plane",
+            body: "Coordinate Claude, Codex, Antigravity, and Grok safely via ACP and role-scoped MCP.",
+          },
+        ],
+        updatedAt: now - 55_000,
+      },
+      architecture: {
+        projectId: DEFAULT_FIXTURE.projectId,
+        docName: "architecture",
+        version: 1,
+        sections: [
+          {
+            sectionId: "sync-spine",
+            heading: "Zero-Flicker Sync Spine",
+            body: "Single SQLite writer with UTF-16 offset streaming and durable event log.",
+          },
+        ],
+        updatedAt: now - 52_000,
+      },
+      decisions: {
+        projectId: DEFAULT_FIXTURE.projectId,
+        docName: "decisions",
+        version: 1,
+        sections: [],
+        updatedAt: now - 45_000,
+      },
+      discoveries: {
+        projectId: DEFAULT_FIXTURE.projectId,
+        docName: "discoveries",
+        version: 1,
+        sections: [],
+        updatedAt: now - 44_000,
+      },
+    },
+    entries: [
+      {
+        id: "entry-dec-01",
+        projectId: DEFAULT_FIXTURE.projectId,
+        docName: "decisions",
+        authorRole: "coordinator",
+        sourceThreadId: DEFAULT_FIXTURE.coordinatorThreadId,
+        title: "Use UDS 0600 for MCP Bridge",
+        body: "Avoid TCP ports and authenticate via capability env tokens.",
+        versionAdded: 1,
+        createdAt: now - 45_000,
+      },
+      {
+        id: "entry-disc-01",
+        projectId: DEFAULT_FIXTURE.projectId,
+        docName: "discoveries",
+        authorRole: "worker",
+        sourceThreadId: DEFAULT_FIXTURE.workerThreadId,
+        title: "Shiki JS RegExp Engine Offline",
+        body: "Runs inside Web Worker without WASM fetch overhead.",
+        versionAdded: 1,
+        createdAt: now - 44_000,
+      },
+    ],
+    proposals: [
+      {
+        id: DEFAULT_FIXTURE.seedProposalId,
+        projectId: DEFAULT_FIXTURE.projectId,
+        workerThreadId: DEFAULT_FIXTURE.workerThreadId,
+        targetDoc: "decisions",
+        title: "Pin Fixed 20px Diff Line Height",
+        body: "Guarantees zero layout shift when syntax tokens stream from the worker.",
+        status: "pending",
+        createdAt: now - 41_000,
+      },
+      {
+        id: "prop-seed-02",
+        projectId: DEFAULT_FIXTURE.projectId,
+        workerThreadId: DEFAULT_FIXTURE.workerThreadId,
+        targetDoc: "discoveries",
+        title: "Cache Checkpoint File Intersection",
+        body: "Only run git merge-tree when changed file sets overlap.",
+        status: "pending",
+        createdAt: now - 40_500,
+      },
+    ],
+    overallVersion: 2,
+  };
+
   return {
     epoch: DEFAULT_FIXTURE.epoch,
     seq: 1,
@@ -218,6 +337,14 @@ function createInitialState(origin) {
       [DEFAULT_FIXTURE.workerThreadId]: [workerConflict],
     },
     prs: {},
+    tasks: {
+      [seedTaskPrimary.id]: seedTaskPrimary,
+      [seedTaskSecondary.id]: seedTaskSecondary,
+    },
+    sharedContext,
+    inboxPendingCount: 1,
+    autonomousPaused: false,
+    autonomousTurnsSinceUser: 1,
     safeMode: { active: false },
   };
 }
@@ -295,6 +422,12 @@ export async function startHarnessServer(options = {}) {
     turns_cancelled: 0,
     engine_switches: 0,
     prs_created: 0,
+    goal_updates: 0,
+    context_entries_appended: 0,
+    context_sections_replaced: 0,
+    context_proposals_reviewed: 0,
+    task_status_updates: 0,
+    autonomous_resumes: 0,
   };
 
   let idCounter = 100;
@@ -371,6 +504,11 @@ export async function startHarnessServer(options = {}) {
         worktrees: state.worktrees,
         conflicts: state.conflicts,
         prs: state.prs,
+        tasks: state.tasks,
+        sharedContext: state.sharedContext,
+        inboxPendingCount: state.inboxPendingCount,
+        autonomousPaused: state.autonomousPaused,
+        autonomousTurnsSinceUser: state.autonomousTurnsSinceUser,
         safeMode: state.safeMode,
       },
     };
@@ -1040,6 +1178,319 @@ export async function startHarnessServer(options = {}) {
         state.prs[thread.id] = [...existing, pr];
 
         const seq = broadcastDelta([{ op: "pr.created", pr }]);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
+      case "UpdateGoalDocument": {
+        const project = state.projects[payload.projectId];
+        const sections = Array.isArray(payload.sections) ? payload.sections : null;
+        if (!project || !sections) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_GOAL_DOCUMENT",
+            message: "Valid projectId and sections array are required.",
+          });
+          return;
+        }
+        const existingGoal = state.sharedContext.docs.goal;
+        const currentVersion = existingGoal?.version ?? 0;
+        if (
+          typeof payload.expectedVersion === "number" &&
+          payload.expectedVersion !== currentVersion
+        ) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "VERSION_CONFLICT",
+            message: `Goal document version mismatch (expected ${payload.expectedVersion}, actual ${currentVersion}).`,
+          });
+          return;
+        }
+        const nextDoc = {
+          projectId: project.id,
+          docName: "goal",
+          version: currentVersion + 1,
+          sections: sections.map((sec, idx) => ({
+            sectionId:
+              typeof sec.sectionId === "string" && sec.sectionId.trim().length > 0
+                ? sec.sectionId.trim()
+                : `goal-${idx + 1}`,
+            heading: String(sec.heading ?? "").trim() || "Project Goal",
+            body: String(sec.body ?? ""),
+          })),
+          updatedAt: now,
+        };
+        state.sharedContext.docs.goal = nextDoc;
+        state.sharedContext.overallVersion += 1;
+        counters.goal_updates += 1;
+
+        const seq = broadcastDelta([
+          {
+            op: "context.docUpdated",
+            doc: nextDoc,
+            overallVersion: state.sharedContext.overallVersion,
+          },
+        ]);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
+      case "AppendContextEntry": {
+        const project = state.projects[payload.projectId];
+        const docName = payload.docName;
+        const title = String(payload.title ?? "").trim();
+        const body = String(payload.body ?? "").trim();
+        if (!project || !VALID_ENTRY_DOCS.has(docName) || !title || !body) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_CONTEXT_ENTRY",
+            message: "Valid projectId, docName, title, and body are required.",
+          });
+          return;
+        }
+        const existingDoc = state.sharedContext.docs[docName];
+        const nextDocVersion = (existingDoc?.version ?? 0) + 1;
+        state.sharedContext.overallVersion += 1;
+        state.sharedContext.docs[docName] = {
+          projectId: project.id,
+          docName,
+          version: nextDocVersion,
+          sections: existingDoc?.sections ?? [],
+          updatedAt: now,
+        };
+        const entry = {
+          id:
+            typeof payload.entryId === "string" && payload.entryId.length > 0
+              ? payload.entryId
+              : nextId("ctx-entry"),
+          projectId: project.id,
+          docName,
+          authorRole: "user",
+          sourceThreadId:
+            typeof payload.sourceThreadId === "string" && payload.sourceThreadId.length > 0
+              ? payload.sourceThreadId
+              : null,
+          title,
+          body,
+          versionAdded: nextDocVersion,
+          createdAt: now,
+        };
+        state.sharedContext.entries.push(entry);
+        counters.context_entries_appended += 1;
+
+        const seq = broadcastDelta([
+          {
+            op: "context.entryAppended",
+            entry,
+            docVersion: nextDocVersion,
+            overallVersion: state.sharedContext.overallVersion,
+          },
+        ]);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
+      case "ReplaceContextSection": {
+        const project = state.projects[payload.projectId];
+        const docName = payload.docName;
+        const sectionId = String(payload.sectionId ?? "").trim();
+        const heading = String(payload.heading ?? "").trim();
+        const body = String(payload.body ?? "");
+        if (
+          !project ||
+          (docName !== "goal" && docName !== "architecture") ||
+          !sectionId ||
+          !heading ||
+          typeof payload.expectedVersion !== "number"
+        ) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_CONTEXT_SECTION",
+            message: "Valid projectId, docName, sectionId, heading, and expectedVersion required.",
+          });
+          return;
+        }
+        const existingDoc = state.sharedContext.docs[docName];
+        const currentVersion = existingDoc?.version ?? 0;
+        if (payload.expectedVersion !== currentVersion) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "VERSION_CONFLICT",
+            message: `Section version conflict on ${docName} (expected ${payload.expectedVersion}, actual ${currentVersion}).`,
+          });
+          return;
+        }
+        const existingSections = existingDoc?.sections ?? [];
+        const updatedSection = { sectionId, heading, body };
+        const foundIdx = existingSections.findIndex((s) => s.sectionId === sectionId);
+        const nextSections =
+          foundIdx >= 0
+            ? existingSections.map((s, i) => (i === foundIdx ? updatedSection : s))
+            : [...existingSections, updatedSection];
+        const nextDoc = {
+          projectId: project.id,
+          docName,
+          version: currentVersion + 1,
+          sections: nextSections,
+          updatedAt: now,
+        };
+        state.sharedContext.docs[docName] = nextDoc;
+        state.sharedContext.overallVersion += 1;
+        counters.context_sections_replaced += 1;
+
+        const seq = broadcastDelta([
+          {
+            op: "context.docUpdated",
+            doc: nextDoc,
+            overallVersion: state.sharedContext.overallVersion,
+          },
+        ]);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
+      case "ReviewContextProposal": {
+        const decision = payload.decision;
+        const proposalIdx = state.sharedContext.proposals.findIndex(
+          (p) => p.id === payload.proposalId,
+        );
+        if (proposalIdx < 0 || !VALID_PROPOSAL_DECISIONS.has(decision)) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_PROPOSAL",
+            message: "Unknown proposalId or invalid decision.",
+          });
+          return;
+        }
+        const existingProposal = state.sharedContext.proposals[proposalIdx];
+        if (existingProposal.status !== "pending") {
+          safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
+          return;
+        }
+        const nextStatus = decision === "accept" ? "accepted" : "rejected";
+        const updatedProposal = {
+          ...existingProposal,
+          status: nextStatus,
+        };
+        state.sharedContext.proposals[proposalIdx] = updatedProposal;
+        counters.context_proposals_reviewed += 1;
+
+        const ops = [{ op: "context.proposalUpserted", proposal: updatedProposal }];
+        if (decision === "accept") {
+          state.sharedContext.overallVersion += 1;
+          if (existingProposal.targetDoc === "architecture") {
+            const archDoc = state.sharedContext.docs.architecture;
+            const nextVersion = (archDoc?.version ?? 0) + 1;
+            const nextArchDoc = {
+              projectId: existingProposal.projectId,
+              docName: "architecture",
+              version: nextVersion,
+              sections: [
+                ...(archDoc?.sections ?? []),
+                {
+                  sectionId: `prop-${existingProposal.id.slice(-6)}`,
+                  heading: existingProposal.title,
+                  body: existingProposal.body,
+                },
+              ],
+              updatedAt: now,
+            };
+            state.sharedContext.docs.architecture = nextArchDoc;
+            ops.push({
+              op: "context.docUpdated",
+              doc: nextArchDoc,
+              overallVersion: state.sharedContext.overallVersion,
+            });
+          } else {
+            const targetDoc = existingProposal.targetDoc;
+            const existingDoc = state.sharedContext.docs[targetDoc];
+            const nextDocVersion = (existingDoc?.version ?? 0) + 1;
+            state.sharedContext.docs[targetDoc] = {
+              projectId: existingProposal.projectId,
+              docName: targetDoc,
+              version: nextDocVersion,
+              sections: existingDoc?.sections ?? [],
+              updatedAt: now,
+            };
+            const acceptedEntry = {
+              id: nextId("ctx-entry"),
+              projectId: existingProposal.projectId,
+              docName: targetDoc,
+              authorRole: "worker",
+              sourceThreadId: existingProposal.workerThreadId,
+              title: existingProposal.title,
+              body: existingProposal.body,
+              versionAdded: nextDocVersion,
+              createdAt: now,
+            };
+            state.sharedContext.entries.push(acceptedEntry);
+            ops.push({
+              op: "context.entryAppended",
+              entry: acceptedEntry,
+              docVersion: nextDocVersion,
+              overallVersion: state.sharedContext.overallVersion,
+            });
+          }
+        }
+
+        const seq = broadcastDelta(ops);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
+      case "UpdateTaskStatus": {
+        const task = state.tasks[payload.taskId];
+        if (!task || !VALID_TASK_STATUSES.has(payload.status)) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_TASK",
+            message: "Unknown taskId or invalid task status.",
+          });
+          return;
+        }
+        const updatedTask = {
+          ...task,
+          status: payload.status,
+          updatedAt: now,
+        };
+        state.tasks[task.id] = updatedTask;
+        counters.task_status_updates += 1;
+
+        const seq = broadcastDelta([{ op: "task.upserted", task: updatedTask }]);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
+      case "ResumeAutonomousLoop": {
+        const project = state.projects[payload.projectId];
+        if (!project) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_PROJECT",
+            message: "Unknown projectId for ResumeAutonomousLoop.",
+          });
+          return;
+        }
+        state.autonomousPaused = false;
+        state.autonomousTurnsSinceUser = 0;
+        counters.autonomous_resumes += 1;
+
+        const seq = broadcastDelta([
+          {
+            op: "autonomous.changed",
+            paused: false,
+            consecutiveTurns: 0,
+            maxAutonomousTurns: project.maxAutonomousTurns,
+          },
+        ]);
         safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
         return;
       }

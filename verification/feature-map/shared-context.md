@@ -1,0 +1,37 @@
+# Shared Context & Autonomous Loop Guard
+
+## Sub-features
+
+- `context-proposals-queue`: Displays pending Worker `shared_context_proposals` inside `<section aria-label="Worker Proposals Queue">` with `"Accept"` and `"Reject"` buttons (`ReviewContextProposal`) and moves reviewed items into `"Reviewed Proposals"`.
+- `context-goal-editor`: Displays the user-canonical `goal` document and provides an inline `"Edit Goal"` -> `"Save Goal"` form (`textbox` `"Goal Heading"`, `textbox` `"Goal Document Body"`) dispatching `UpdateGoalDocument`.
+- `context-architecture-sections`: Displays structured `architecture` sections with optimistic version tracking (`expectedVersion`), allowing inline `"Edit"` -> `"Save Section"` or `"+ Section"` creation via `ReplaceContextSection`.
+- `context-append-logs`: Displays append-only chronological logs for `decisions` and `discoveries` showing `authorRole`, `sourceThreadId`, and `versionAdded`, plus an inline form (`textbox` `"Context Entry Title"`, `textbox` `"Context Entry Body"`, `"Append Entry"`) dispatching `AppendContextEntry`.
+- `coordinator-inbox-and-autonomous-guard`: Shows `inboxPendingCount` badges on the Coordinator thread and center header, and renders an `"Autonomous Loop Paused"` banner (`div[role="status"][aria-label="Autonomous Loop Paused"]`) with a `"Resume Autonomous Loop"` button (`ResumeAutonomousLoop`) whenever `autonomousPaused === true`.
+
+## How to get to it (user POV)
+
+1. In the right pane tab bar (`tablist` `"Right Inspector Tabs"`), click the `"Shared Context"` tab (amber badge shows pending Worker proposal count).
+2. Review any pending cards in `"Worker Proposals Queue"` by clicking `"Accept"` (commits to the target doc and increments `overallVersion`) or `"Reject"`.
+3. Use the `"Context Document Selector"` buttons (`Goal`, `Architecture`, `Decisions`, `Discoveries`) to inspect and edit each SQLite-canonical document.
+4. When the Coordinator hits `maxAutonomousTurns`, inspect the `"Autonomous Loop Paused"` banner in the center pane and click `"Resume Autonomous Loop"` to continue.
+
+## Driving it with harness
+
+- **Preconditions**:
+  - Connected to `verification/bombadil/harness-server.mjs` with active project `proj-harness-01`.
+  - Seed fixture includes `sharedContext` (`overallVersion: 2`) with `goal` v1, `architecture` v1 (`#sync-spine`), `decisions` entry `entry-dec-01`, `discoveries` entry `entry-disc-01`, and two pending Worker proposals (`prop-seed-01`, `prop-seed-02`).
+- **Scenario 1 — Review Worker proposals**:
+  1. Click `button[role="tab"][aria-label="Shared Context"]`.
+  2. Click `"Accept"` or `"Reject"` inside `section[aria-label="Worker Proposals Queue"]`.
+  3. Confirm `harness-server.mjs` increments `context_proposals_reviewed`, broadcasts `context.proposalUpserted` (and `context.entryAppended` / `context.docUpdated` on accept), and moves the card into `"Reviewed Proposals"` (`data-proposal-status="accepted" | "rejected"`).
+- **Scenario 2 — Append decision/discovery entry**:
+  1. Click `"Decisions"` or `"Discoveries"` inside `fieldset[aria-label="Context Document Selector"]`.
+  2. Fill `input[aria-label="Context Entry Title"]` and `textarea[aria-label="Context Entry Body"]`, then click `"Append Entry"`.
+  3. Confirm `harness-server.mjs` increments `context_entries_appended`, broadcasts `context.entryAppended`, and renders a new `article[data-context-entry-id]`.
+
+## Invariants & Gotchas
+
+- **Bombadil properties**: `exercisesSharedContextProposals`, `permissionButtonsSymmetric`, `threePaneShellIntegrity`, `noNaNOrUndefinedText`, `noConsoleErrors`, `noUncaughtExceptions`.
+- **Distinct proposal button labels**: Proposal buttons use `"Accept"` and `"Reject"` (never `"Approve"` / `"Deny"`) so permission tray button symmetry (`permissionButtonsSymmetric`) stays isolated to tool permission approvals.
+- **Optimistic lock safety**: `ReplaceContextSection` always sends the store's latest `archDoc.version` as `expectedVersion`; stale edits return `VERSION_CONFLICT` from the server without corrupting canonical sections.
+- **Idempotent proposal review**: Rapid exploratory clicks on `"Accept"` / `"Reject"` for an already-resolved proposal are acknowledged idempotently by `harness-server.mjs`.

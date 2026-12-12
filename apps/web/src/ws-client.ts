@@ -4,6 +4,9 @@ import type {
   EngineId,
   PermissionDecision,
   ServerFrame,
+  SharedContextEntryDocName,
+  SharedContextSection,
+  TaskStatus,
   ThreadOrigin,
   ThreadRole,
 } from "@anyprojects/contracts";
@@ -514,6 +517,143 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     );
   }
 
+  function updateGoalDocument(input: {
+    readonly projectId: string;
+    readonly sections: readonly SharedContextSection[];
+    readonly expectedVersion?: number;
+  }) {
+    const commandId = ulid();
+    store.trackPendingCommand({
+      commandId,
+      type: "UpdateGoalDocument",
+    });
+    return sendCommand(
+      {
+        type: "UpdateGoalDocument",
+        projectId: input.projectId,
+        sections: input.sections.map((section) => ({ ...section })),
+        ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}),
+      },
+      commandId,
+    );
+  }
+
+  function appendContextEntry(input: {
+    readonly projectId: string;
+    readonly docName: SharedContextEntryDocName;
+    readonly title: string;
+    readonly body: string;
+    readonly entryId?: string;
+    readonly sourceThreadId?: string | null;
+  }) {
+    const commandId = ulid();
+    const entryId = input.entryId ?? ulid();
+    store.trackPendingCommand({
+      commandId,
+      type: "AppendContextEntry",
+      ...(input.sourceThreadId ? { threadId: input.sourceThreadId } : {}),
+    });
+    const res = sendCommand(
+      {
+        type: "AppendContextEntry",
+        projectId: input.projectId,
+        docName: input.docName,
+        title: input.title,
+        body: input.body,
+        entryId,
+        ...(input.sourceThreadId !== undefined ? { sourceThreadId: input.sourceThreadId } : {}),
+      },
+      commandId,
+    );
+    return { ...res, entryId };
+  }
+
+  function replaceContextSection(input: {
+    readonly projectId: string;
+    readonly docName: "goal" | "architecture";
+    readonly sectionId: string;
+    readonly heading: string;
+    readonly body: string;
+    readonly expectedVersion: number;
+  }) {
+    const commandId = ulid();
+    store.trackPendingCommand({
+      commandId,
+      type: "ReplaceContextSection",
+    });
+    return sendCommand(
+      {
+        type: "ReplaceContextSection",
+        projectId: input.projectId,
+        docName: input.docName,
+        sectionId: input.sectionId,
+        heading: input.heading,
+        body: input.body,
+        expectedVersion: input.expectedVersion,
+      },
+      commandId,
+    );
+  }
+
+  function reviewContextProposal(input: {
+    readonly projectId: string;
+    readonly proposalId: string;
+    readonly decision: "accept" | "reject";
+  }) {
+    const commandId = ulid();
+    store.trackPendingCommand({
+      commandId,
+      type: "ReviewContextProposal",
+    });
+    return sendCommand(
+      {
+        type: "ReviewContextProposal",
+        projectId: input.projectId,
+        proposalId: input.proposalId,
+        decision: input.decision,
+      },
+      commandId,
+    );
+  }
+
+  function updateTaskStatus(input: {
+    readonly projectId: string;
+    readonly taskId: string;
+    readonly status: TaskStatus;
+  }) {
+    const commandId = ulid();
+    store.trackPendingCommand({
+      commandId,
+      type: "UpdateTaskStatus",
+    });
+    return sendCommand(
+      {
+        type: "UpdateTaskStatus",
+        projectId: input.projectId,
+        taskId: input.taskId,
+        status: input.status,
+      },
+      commandId,
+    );
+  }
+
+  function resumeAutonomousLoop(input: { readonly projectId: string; readonly threadId?: string }) {
+    const commandId = ulid();
+    store.trackPendingCommand({
+      commandId,
+      type: "ResumeAutonomousLoop",
+      ...(input.threadId ? { threadId: input.threadId } : {}),
+    });
+    return sendCommand(
+      {
+        type: "ResumeAutonomousLoop",
+        projectId: input.projectId,
+        ...(input.threadId !== undefined ? { threadId: input.threadId } : {}),
+      },
+      commandId,
+    );
+  }
+
   function dispose(): void {
     disposed = true;
     disconnect();
@@ -547,6 +687,12 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     cancelTurn,
     switchEngine,
     createPullRequest,
+    updateGoalDocument,
+    appendContextEntry,
+    replaceContextSection,
+    reviewContextProposal,
+    updateTaskStatus,
+    resumeAutonomousLoop,
   };
 }
 

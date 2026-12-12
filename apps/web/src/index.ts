@@ -1,4 +1,18 @@
 export {
+  getContextEntriesByDoc,
+  partitionContextProposals,
+  SHARED_CONTEXT_DOC_LABELS,
+  SHARED_CONTEXT_DOC_NAMES,
+} from "./components/SharedContextPanel.js";
+export {
+  ALL_TASK_STATUSES,
+  groupTasksByStatus,
+  PRIMARY_TASK_STATUSES,
+  TASK_STATUS_META,
+  type TaskBoardViewMode,
+  type TaskStatusMeta,
+} from "./components/TaskBoard.js";
+export {
   createPlainTokens,
   type DiffLineKind,
   detectShikiLang,

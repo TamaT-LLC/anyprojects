@@ -1,0 +1,765 @@
+import type {
+  SharedContextDocName,
+  SharedContextEntry,
+  SharedContextEntryDocName,
+  SharedContextProposal,
+  SharedContextSection,
+  SharedContextState,
+  Thread,
+} from "@anyprojects/contracts";
+import { createEffect, createMemo, createSignal, For, Match, Show, Switch } from "solid-js";
+
+export const SHARED_CONTEXT_DOC_NAMES: readonly SharedContextDocName[] = [
+  "goal",
+  "architecture",
+  "decisions",
+  "discoveries",
+];
+
+export const SHARED_CONTEXT_DOC_LABELS: Record<SharedContextDocName, string> = {
+  goal: "Goal",
+  architecture: "Architecture",
+  decisions: "Decisions",
+  discoveries: "Discoveries",
+};
+
+export function getContextEntriesByDoc(
+  entries: readonly SharedContextEntry[],
+  docName: SharedContextEntryDocName,
+): readonly SharedContextEntry[] {
+  return [...entries]
+    .filter((entry) => entry.docName === docName)
+    .sort((a, b) => a.createdAt - b.createdAt);
+}
+
+export function partitionContextProposals(proposals: readonly SharedContextProposal[]): {
+  readonly pending: readonly SharedContextProposal[];
+  readonly resolved: readonly SharedContextProposal[];
+} {
+  const pending: SharedContextProposal[] = [];
+  const resolved: SharedContextProposal[] = [];
+  for (const proposal of proposals) {
+    if (proposal.status === "pending") {
+      pending.push(proposal);
+    } else {
+      resolved.push(proposal);
+    }
+  }
+  pending.sort((a, b) => a.createdAt - b.createdAt);
+  resolved.sort((a, b) => b.createdAt - a.createdAt);
+  return { pending, resolved };
+}
+
+export interface ReplaceContextSectionInput {
+  readonly docName: "goal" | "architecture";
+  readonly sectionId: string;
+  readonly heading: string;
+  readonly body: string;
+  readonly expectedVersion: number;
+}
+
+export interface AppendContextEntryInput {
+  readonly docName: SharedContextEntryDocName;
+  readonly title: string;
+  readonly body: string;
+}
+
+export interface SharedContextPanelProps {
+  readonly sharedContext: SharedContextState;
+  readonly threads: Readonly<Record<string, Thread>>;
+  readonly isConnected: boolean;
+  readonly onUpdateGoalDocument: (
+    sections: readonly SharedContextSection[],
+    expectedVersion?: number,
+  ) => void;
+  readonly onReplaceContextSection: (input: ReplaceContextSectionInput) => void;
+  readonly onAppendContextEntry: (input: AppendContextEntryInput) => void;
+  readonly onReviewContextProposal: (proposalId: string, decision: "accept" | "reject") => void;
+}
+
+function slugifySectionId(heading: string): string {
+  const slug = heading
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "")
+    .slice(0, 32);
+  return slug.length > 0 ? slug : "section";
+}
+
+function proposalStatusClass(status: SharedContextProposal["status"]): string {
+  switch (status) {
+    case "pending":
+      return "border-amber-500/35 bg-amber-500/15 text-amber-300";
+    case "accepted":
+      return "border-emerald-500/35 bg-emerald-500/15 text-emerald-300";
+    case "rejected":
+      return "border-rose-500/35 bg-rose-500/15 text-rose-300";
+  }
+}
+
+function authorRoleBadgeClass(role: SharedContextEntry["authorRole"]): string {
+  switch (role) {
+    case "user":
+      return "border-sky-500/35 bg-sky-500/15 text-sky-300";
+    case "coordinator":
+      return "border-amber-500/35 bg-amber-500/15 text-amber-300";
+    case "worker":
+      return "border-emerald-500/35 bg-emerald-500/15 text-emerald-300";
+  }
+}
+
+export function SharedContextPanel(props: SharedContextPanelProps) {
+  const [selectedDoc, setSelectedDoc] = createSignal<SharedContextDocName>("goal");
+
+  // Goal document editor state (single primary section or multi-section edit)
+  const [goalHeading, setGoalHeading] = createSignal("Project Goal");
+  const [goalBody, setGoalBody] = createSignal("");
+  const [editingGoal, setEditingGoal] = createSignal(false);
+
+  // Architecture optimistic-locked section editor state
+  const [editingSectionId, setEditingSectionId] = createSignal<string | null>(null);
+  const [sectionHeadingDraft, setSectionHeadingDraft] = createSignal("");
+  const [sectionBodyDraft, setSectionBodyDraft] = createSignal("");
+  const [addingArchSection, setAddingArchSection] = createSignal(false);
+  const [newSectionIdDraft, setNewSectionIdDraft] = createSignal("");
+  const [newSectionHeadingDraft, setNewSectionHeadingDraft] = createSignal("");
+  const [newSectionBodyDraft, setNewSectionBodyDraft] = createSignal("");
+
+  // Append-only entry form state (decisions / discoveries)
+  const [entryTitle, setEntryTitle] = createSignal("");
+  const [entryBody, setEntryBody] = createSignal("");
+
+  const goalDoc = createMemo(() => props.sharedContext.docs.goal);
+  const archDoc = createMemo(() => props.sharedContext.docs.architecture);
+
+  const decisionsEntries = createMemo(() =>
+    getContextEntriesByDoc(props.sharedContext.entries, "decisions"),
+  );
+  const discoveriesEntries = createMemo(() =>
+    getContextEntriesByDoc(props.sharedContext.entries, "discoveries"),
+  );
+
+  const partitionedProposals = createMemo(() =>
+    partitionContextProposals(props.sharedContext.proposals),
+  );
+
+  createEffect(() => {
+    const doc = goalDoc();
+    if (!editingGoal()) {
+      const primary = doc?.sections[0];
+      setGoalHeading(primary?.heading ?? "Project Goal");
+      setGoalBody(primary?.body ?? "");
+    }
+  });
+
+  const handleSaveGoal = (ev: SubmitEvent) => {
+    ev.preventDefault();
+    if (!props.isConnected) {
+      return;
+    }
+    const existingSections = goalDoc()?.sections ?? [];
+    const primarySectionId = existingSections[0]?.sectionId ?? "goal-primary";
+    const updatedPrimary: SharedContextSection = {
+      sectionId: primarySectionId,
+      heading: goalHeading().trim() || "Project Goal",
+      body: goalBody().trim(),
+    };
+    const nextSections: SharedContextSection[] =
+      existingSections.length > 1
+        ? [updatedPrimary, ...existingSections.slice(1)]
+        : [updatedPrimary];
+
+    props.onUpdateGoalDocument(nextSections, goalDoc()?.version);
+    setEditingGoal(false);
+  };
+
+  const startEditArchSection = (section: SharedContextSection) => {
+    setAddingArchSection(false);
+    setEditingSectionId(section.sectionId);
+    setSectionHeadingDraft(section.heading);
+    setSectionBodyDraft(section.body);
+  };
+
+  const handleSaveArchSection = (ev: SubmitEvent, sectionId: string) => {
+    ev.preventDefault();
+    const heading = sectionHeadingDraft().trim();
+    const body = sectionBodyDraft().trim();
+    if (!props.isConnected || !heading) {
+      return;
+    }
+    const expectedVersion = archDoc()?.version ?? 0;
+    props.onReplaceContextSection({
+      docName: "architecture",
+      sectionId,
+      heading,
+      body,
+      expectedVersion,
+    });
+    setEditingSectionId(null);
+  };
+
+  const handleAddArchSection = (ev: SubmitEvent) => {
+    ev.preventDefault();
+    const heading = newSectionHeadingDraft().trim();
+    const body = newSectionBodyDraft().trim();
+    if (!props.isConnected || !heading) {
+      return;
+    }
+    const sectionId = newSectionIdDraft().trim() || slugifySectionId(heading);
+    const expectedVersion = archDoc()?.version ?? 0;
+    props.onReplaceContextSection({
+      docName: "architecture",
+      sectionId,
+      heading,
+      body,
+      expectedVersion,
+    });
+    setNewSectionIdDraft("");
+    setNewSectionHeadingDraft("");
+    setNewSectionBodyDraft("");
+    setAddingArchSection(false);
+  };
+
+  const handleAppendEntry = (ev: SubmitEvent, docName: SharedContextEntryDocName) => {
+    ev.preventDefault();
+    const title = entryTitle().trim();
+    const body = entryBody().trim();
+    if (!props.isConnected || !title || !body) {
+      return;
+    }
+    props.onAppendContextEntry({ docName, title, body });
+    setEntryTitle("");
+    setEntryBody("");
+  };
+
+  const docVersionBadge = (name: SharedContextDocName): number =>
+    props.sharedContext.docs[name]?.version ?? 0;
+
+  return (
+    <section aria-label="Shared Context" class="space-y-3.5">
+      {/* Header */}
+      <div class="flex items-center justify-between gap-2">
+        <div class="flex items-center gap-1.5">
+          <span class="text-[12px] font-semibold tracking-tight text-zinc-100">Shared Context</span>
+          <span class="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+            v{props.sharedContext.overallVersion}
+          </span>
+        </div>
+        <Show when={partitionedProposals().pending.length > 0}>
+          <span class="rounded-full bg-amber-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+            {partitionedProposals().pending.length} proposals
+          </span>
+        </Show>
+      </div>
+
+      {/* Worker Proposals Queue */}
+      <section aria-label="Worker Proposals Queue" class="space-y-2">
+        <div class="flex items-center justify-between px-0.5">
+          <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+            Worker Proposals Queue
+          </span>
+          <span class="font-mono text-[10px] text-zinc-500">
+            {partitionedProposals().pending.length} pending
+          </span>
+        </div>
+
+        <Show
+          when={partitionedProposals().pending.length > 0}
+          fallback={
+            <div class="rounded-lg border border-dashed border-zinc-800 bg-zinc-900/30 px-3 py-2.5 text-center text-[11px] text-zinc-500">
+              No pending worker context proposals
+            </div>
+          }
+        >
+          <div class="space-y-2">
+            <For each={partitionedProposals().pending}>
+              {(proposal) => {
+                const workerTitle = () =>
+                  props.threads[proposal.workerThreadId]?.title ??
+                  proposal.workerThreadId.slice(-6);
+                return (
+                  <article
+                    data-proposal-id={proposal.id}
+                    data-proposal-status={proposal.status}
+                    class="rounded-xl border border-amber-500/35 bg-amber-950/15 p-2.5 space-y-2"
+                  >
+                    <div class="flex items-start justify-between gap-2">
+                      <div class="min-w-0">
+                        <div class="flex items-center gap-1.5">
+                          <span class="rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 font-mono text-[9.5px] uppercase text-sky-300">
+                            {proposal.targetDoc}
+                          </span>
+                          <span class="truncate text-[11.5px] font-semibold text-zinc-100">
+                            {proposal.title}
+                          </span>
+                        </div>
+                        <div class="mt-0.5 text-[10.5px] text-zinc-500">From: {workerTitle()}</div>
+                      </div>
+                      <span
+                        class={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[9.5px] uppercase ${proposalStatusClass(proposal.status)}`}
+                      >
+                        {proposal.status}
+                      </span>
+                    </div>
+
+                    <p class="rounded-md border border-zinc-800/80 bg-zinc-950/80 px-2 py-1.5 text-[11px] leading-relaxed text-zinc-300 whitespace-pre-wrap break-words">
+                      {proposal.body}
+                    </p>
+
+                    <div class="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        aria-label={`Accept proposal ${proposal.title}`}
+                        disabled={!props.isConnected}
+                        onClick={() => props.onReviewContextProposal(proposal.id, "accept")}
+                        class="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11.5px] font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-50"
+                      >
+                        Accept
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Reject proposal ${proposal.title}`}
+                        disabled={!props.isConnected}
+                        onClick={() => props.onReviewContextProposal(proposal.id, "reject")}
+                        class="rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11.5px] font-semibold text-rose-200 transition-colors hover:bg-rose-500/25 disabled:opacity-50"
+                      >
+                        Reject
+                      </button>
+                    </div>
+                  </article>
+                );
+              }}
+            </For>
+          </div>
+        </Show>
+
+        <Show when={partitionedProposals().resolved.length > 0}>
+          <div class="space-y-1">
+            <div class="px-0.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-600">
+              Reviewed Proposals
+            </div>
+            <For each={partitionedProposals().resolved.slice(0, 6)}>
+              {(proposal) => (
+                <div
+                  data-proposal-id={proposal.id}
+                  data-proposal-status={proposal.status}
+                  class="flex items-center justify-between gap-2 rounded-lg border border-zinc-800/70 bg-zinc-900/40 px-2.5 py-1.5"
+                >
+                  <div class="min-w-0">
+                    <span class="mr-1.5 font-mono text-[9.5px] uppercase text-zinc-500">
+                      {proposal.targetDoc}
+                    </span>
+                    <span class="truncate text-[11px] text-zinc-300">{proposal.title}</span>
+                  </div>
+                  <span
+                    class={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[9.5px] uppercase ${proposalStatusClass(proposal.status)}`}
+                  >
+                    {proposal.status}
+                  </span>
+                </div>
+              )}
+            </For>
+          </div>
+        </Show>
+      </section>
+
+      {/* 4 Canonical Context Docs Selector */}
+      <fieldset
+        aria-label="Context Document Selector"
+        class="grid grid-cols-2 gap-1 rounded-lg border border-zinc-800 bg-zinc-900/70 p-1"
+      >
+        <For each={SHARED_CONTEXT_DOC_NAMES}>
+          {(docName) => {
+            const active = () => selectedDoc() === docName;
+            return (
+              <button
+                type="button"
+                aria-pressed={active()}
+                onClick={() => setSelectedDoc(docName)}
+                class={`flex items-center justify-between rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
+                  active()
+                    ? "bg-zinc-800 text-zinc-100 shadow-sm"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                <span>{SHARED_CONTEXT_DOC_LABELS[docName]}</span>
+                <span class="font-mono text-[9.5px] text-zinc-500">
+                  v{docVersionBadge(docName)}
+                </span>
+              </button>
+            );
+          }}
+        </For>
+      </fieldset>
+
+      {/* Document Content View */}
+      <Switch>
+        {/* 1. Goal Document (User-Editable) */}
+        <Match when={selectedDoc() === "goal"}>
+          <div class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2.5">
+            <div class="flex items-center justify-between gap-2">
+              <div>
+                <div class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                  Goal Document (User Canonical)
+                </div>
+                <div class="font-mono text-[10px] text-zinc-500">
+                  version v{goalDoc()?.version ?? 0}
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={!props.isConnected}
+                onClick={() => setEditingGoal((prev) => !prev)}
+                class="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+              >
+                {editingGoal() ? "Cancel" : "Edit Goal"}
+              </button>
+            </div>
+
+            <Show
+              when={editingGoal()}
+              fallback={
+                <Show
+                  when={(goalDoc()?.sections.length ?? 0) > 0}
+                  fallback={
+                    <div class="rounded-lg border border-dashed border-zinc-800 px-3 py-3 text-[11.5px] text-zinc-500">
+                      No goal defined yet. Click Edit Goal to set the canonical project objective.
+                    </div>
+                  }
+                >
+                  <div class="space-y-2">
+                    <For each={goalDoc()?.sections ?? []}>
+                      {(section) => (
+                        <div class="rounded-lg border border-zinc-800/80 bg-zinc-950/70 p-2.5 space-y-1">
+                          <div class="text-[11.5px] font-semibold text-zinc-100">
+                            {section.heading}
+                          </div>
+                          <p class="text-[11.5px] leading-relaxed text-zinc-300 whitespace-pre-wrap break-words">
+                            {section.body}
+                          </p>
+                        </div>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+              }
+            >
+              <form onSubmit={handleSaveGoal} class="space-y-2">
+                <input
+                  type="text"
+                  aria-label="Goal Heading"
+                  placeholder="Goal heading"
+                  value={goalHeading()}
+                  onInput={(ev) => setGoalHeading(ev.currentTarget.value)}
+                  disabled={!props.isConnected}
+                  class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[11.5px] text-zinc-100 outline-none focus:border-sky-500 disabled:opacity-50"
+                />
+                <textarea
+                  rows={4}
+                  aria-label="Goal Document Body"
+                  placeholder="Describe the canonical project goal and constraints…"
+                  value={goalBody()}
+                  onInput={(ev) => setGoalBody(ev.currentTarget.value)}
+                  disabled={!props.isConnected}
+                  class="w-full resize-y rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1.5 text-[11.5px] text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50"
+                />
+                <button
+                  type="submit"
+                  disabled={!props.isConnected}
+                  class="w-full rounded-lg bg-sky-600 px-3 py-1.5 text-[11.5px] font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+                >
+                  Save Goal
+                </button>
+              </form>
+            </Show>
+          </div>
+        </Match>
+
+        {/* 2. Architecture Document (Optimistic-Locked Sections) */}
+        <Match when={selectedDoc() === "architecture"}>
+          <div class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2.5">
+            <div class="flex items-center justify-between gap-2">
+              <div>
+                <div class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                  Architecture Sections
+                </div>
+                <div class="font-mono text-[10px] text-zinc-500">
+                  optimistic lock v{archDoc()?.version ?? 0}
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={!props.isConnected}
+                onClick={() => {
+                  setEditingSectionId(null);
+                  setAddingArchSection((prev) => !prev);
+                }}
+                class="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+              >
+                {addingArchSection() ? "Cancel" : "+ Section"}
+              </button>
+            </div>
+
+            <Show when={addingArchSection()}>
+              <form
+                onSubmit={handleAddArchSection}
+                class="rounded-lg border border-sky-500/35 bg-zinc-950/90 p-2.5 space-y-2"
+              >
+                <input
+                  type="text"
+                  aria-label="New Section Heading"
+                  placeholder="Section heading"
+                  value={newSectionHeadingDraft()}
+                  onInput={(ev) => setNewSectionHeadingDraft(ev.currentTarget.value)}
+                  disabled={!props.isConnected}
+                  class="w-full rounded border border-zinc-700/80 bg-zinc-900 px-2 py-1 text-[11.5px] text-zinc-100 outline-none focus:border-sky-500"
+                  required
+                />
+                <input
+                  type="text"
+                  aria-label="New Section ID"
+                  placeholder="section-id (optional)"
+                  value={newSectionIdDraft()}
+                  onInput={(ev) => setNewSectionIdDraft(ev.currentTarget.value)}
+                  disabled={!props.isConnected}
+                  class="w-full rounded border border-zinc-700/80 bg-zinc-900 px-2 py-1 font-mono text-[11px] text-zinc-300 outline-none focus:border-sky-500"
+                />
+                <textarea
+                  rows={3}
+                  aria-label="New Section Body"
+                  placeholder="Architecture details…"
+                  value={newSectionBodyDraft()}
+                  onInput={(ev) => setNewSectionBodyDraft(ev.currentTarget.value)}
+                  disabled={!props.isConnected}
+                  class="w-full resize-y rounded border border-zinc-700/80 bg-zinc-900 px-2 py-1.5 text-[11.5px] text-zinc-200 outline-none focus:border-sky-500"
+                />
+                <button
+                  type="submit"
+                  disabled={!props.isConnected || newSectionHeadingDraft().trim().length === 0}
+                  class="w-full rounded-lg bg-sky-600 px-3 py-1 text-[11.5px] font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+                >
+                  Save New Section (v{archDoc()?.version ?? 0})
+                </button>
+              </form>
+            </Show>
+
+            <Show
+              when={(archDoc()?.sections.length ?? 0) > 0}
+              fallback={
+                <div class="rounded-lg border border-dashed border-zinc-800 px-3 py-3 text-[11.5px] text-zinc-500">
+                  No architecture sections recorded yet.
+                </div>
+              }
+            >
+              <div class="space-y-2">
+                <For each={archDoc()?.sections ?? []}>
+                  {(section) => {
+                    const isEditing = () => editingSectionId() === section.sectionId;
+                    return (
+                      <div
+                        data-section-id={section.sectionId}
+                        class="rounded-lg border border-zinc-800/80 bg-zinc-950/70 p-2.5 space-y-1.5"
+                      >
+                        <Show
+                          when={isEditing()}
+                          fallback={
+                            <>
+                              <div class="flex items-start justify-between gap-2">
+                                <div class="min-w-0">
+                                  <div class="text-[11.5px] font-semibold text-zinc-100">
+                                    {section.heading}
+                                  </div>
+                                  <div class="font-mono text-[9.5px] text-zinc-500">
+                                    #{section.sectionId}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  aria-label={`Edit Section ${section.heading}`}
+                                  disabled={!props.isConnected}
+                                  onClick={() => startEditArchSection(section)}
+                                  class="shrink-0 rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[10.5px] text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+                                >
+                                  Edit
+                                </button>
+                              </div>
+                              <p class="text-[11.5px] leading-relaxed text-zinc-300 whitespace-pre-wrap break-words">
+                                {section.body}
+                              </p>
+                            </>
+                          }
+                        >
+                          <form
+                            onSubmit={(ev) => handleSaveArchSection(ev, section.sectionId)}
+                            class="space-y-2"
+                          >
+                            <div class="flex items-center justify-between font-mono text-[10px] text-zinc-500">
+                              <span>#{section.sectionId}</span>
+                              <span>expectedVersion: {archDoc()?.version ?? 0}</span>
+                            </div>
+                            <input
+                              type="text"
+                              aria-label="Architecture Section Heading"
+                              value={sectionHeadingDraft()}
+                              onInput={(ev) => setSectionHeadingDraft(ev.currentTarget.value)}
+                              disabled={!props.isConnected}
+                              class="w-full rounded border border-zinc-700/80 bg-zinc-900 px-2 py-1 text-[11.5px] text-zinc-100 outline-none focus:border-sky-500"
+                              required
+                            />
+                            <textarea
+                              rows={3}
+                              aria-label="Architecture Section Body"
+                              value={sectionBodyDraft()}
+                              onInput={(ev) => setSectionBodyDraft(ev.currentTarget.value)}
+                              disabled={!props.isConnected}
+                              class="w-full resize-y rounded border border-zinc-700/80 bg-zinc-900 px-2 py-1.5 text-[11.5px] text-zinc-200 outline-none focus:border-sky-500"
+                            />
+                            <div class="grid grid-cols-2 gap-1.5">
+                              <button
+                                type="submit"
+                                disabled={
+                                  !props.isConnected || sectionHeadingDraft().trim().length === 0
+                                }
+                                class="rounded-lg bg-sky-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+                              >
+                                Save Section
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingSectionId(null)}
+                                class="rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-zinc-700"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </form>
+                        </Show>
+                      </div>
+                    );
+                  }}
+                </For>
+              </div>
+            </Show>
+          </div>
+        </Match>
+
+        {/* 3 & 4. Decisions & Discoveries (Append-Only Chronological Logs) */}
+        <Match when={selectedDoc() === "decisions" || selectedDoc() === "discoveries"}>
+          {(() => {
+            const activeEntryDoc = (): SharedContextEntryDocName =>
+              selectedDoc() === "discoveries" ? "discoveries" : "decisions";
+            const activeEntries = () =>
+              activeEntryDoc() === "discoveries" ? discoveriesEntries() : decisionsEntries();
+
+            return (
+              <div class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-3">
+                <div class="flex items-center justify-between">
+                  <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                    {SHARED_CONTEXT_DOC_LABELS[activeEntryDoc()]} Log (Append-Only)
+                  </span>
+                  <span class="font-mono text-[10px] text-zinc-500">
+                    {activeEntries().length} entries
+                  </span>
+                </div>
+
+                <Show
+                  when={activeEntries().length > 0}
+                  fallback={
+                    <div class="rounded-lg border border-dashed border-zinc-800 px-3 py-3 text-[11.5px] text-zinc-500">
+                      No entries recorded in {activeEntryDoc()} yet.
+                    </div>
+                  }
+                >
+                  <div class="space-y-2">
+                    <For each={activeEntries()}>
+                      {(entry) => {
+                        const sourceThreadTitle = () =>
+                          entry.sourceThreadId
+                            ? (props.threads[entry.sourceThreadId]?.title ??
+                              entry.sourceThreadId.slice(-6))
+                            : null;
+                        return (
+                          <article
+                            data-context-entry-id={entry.id}
+                            class="rounded-lg border border-zinc-800/80 bg-zinc-950/70 p-2.5 space-y-1.5"
+                          >
+                            <div class="flex items-start justify-between gap-2">
+                              <span class="text-[11.5px] font-semibold text-zinc-100 break-words">
+                                {entry.title}
+                              </span>
+                              <span class="shrink-0 font-mono text-[9.5px] text-zinc-500">
+                                v{entry.versionAdded}
+                              </span>
+                            </div>
+                            <div class="flex flex-wrap items-center gap-1.5">
+                              <span
+                                class={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] uppercase ${authorRoleBadgeClass(entry.authorRole)}`}
+                              >
+                                {entry.authorRole}
+                              </span>
+                              <Show when={sourceThreadTitle()}>
+                                {(title) => (
+                                  <span class="truncate font-mono text-[10px] text-zinc-500">
+                                    {title()}
+                                  </span>
+                                )}
+                              </Show>
+                            </div>
+                            <p class="text-[11.5px] leading-relaxed text-zinc-300 whitespace-pre-wrap break-words">
+                              {entry.body}
+                            </p>
+                          </article>
+                        );
+                      }}
+                    </For>
+                  </div>
+                </Show>
+
+                {/* Inline Append Entry Form */}
+                <form
+                  onSubmit={(ev) => handleAppendEntry(ev, activeEntryDoc())}
+                  class="border-t border-zinc-800/80 pt-2.5 space-y-2"
+                >
+                  <div class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                    Append to {SHARED_CONTEXT_DOC_LABELS[activeEntryDoc()]}
+                  </div>
+                  <input
+                    type="text"
+                    aria-label="Context Entry Title"
+                    placeholder={`New ${activeEntryDoc().slice(0, -1)} title`}
+                    value={entryTitle()}
+                    onInput={(ev) => setEntryTitle(ev.currentTarget.value)}
+                    disabled={!props.isConnected}
+                    class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[11.5px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
+                    required
+                  />
+                  <textarea
+                    rows={2}
+                    aria-label="Context Entry Body"
+                    placeholder="Record decision rationale or discovery notes…"
+                    value={entryBody()}
+                    onInput={(ev) => setEntryBody(ev.currentTarget.value)}
+                    disabled={!props.isConnected}
+                    class="w-full resize-none rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1.5 text-[11.5px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
+                    required
+                  />
+                  <button
+                    type="submit"
+                    disabled={
+                      !props.isConnected ||
+                      entryTitle().trim().length === 0 ||
+                      entryBody().trim().length === 0
+                    }
+                    class="w-full rounded-lg bg-sky-600 px-3 py-1.5 text-[11.5px] font-semibold text-white transition-colors hover:bg-sky-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
+                  >
+                    Append Entry
+                  </button>
+                </form>
+              </div>
+            );
+          })()}
+        </Match>
+      </Switch>
+    </section>
+  );
+}

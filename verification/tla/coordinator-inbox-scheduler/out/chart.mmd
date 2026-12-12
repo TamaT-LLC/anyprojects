@@ -1,0 +1,56 @@
+---
+title: "Coordinator Durable Inbox / ターンスケジューラ / 暴走防止 / Worker催促プロトコル"
+---
+stateDiagram-v2
+  state "Legend" as legend {
+    lg0: 待機と受信キュー
+    lg1: ターン実行中
+    lg2: 割込と暴走防止
+    lg3: 収束完了
+  }
+  class lg0 blue
+  class lg1 purple
+  class lg2 orange
+  class lg3 teal
+  s0: 待機中 (Worker稼働/催促中)
+  s1: ユーザーターン実行中
+  s2: 起動通知あり (デバウンス待ち)
+  s3: 保留通知あり (非起動)
+  s4: ユーザーターン実行中 (次発話待機)
+  s5: 自律ターン実行中
+  s6: 収束完了 (Worker終了済)
+  s7: 割込キャンセル済 (再キュー済)
+  s8: 自律実行一時停止 (人間再開待ち)
+  [*] --> s0
+  s0 --> s1: ユーザーターン起動
+  s0 --> s2: Worker完了報告 or 起動通知を受信 or Worker要入力エスカレーション
+  s0 --> s3: 非起動通知を受信
+  s1 --> s0: ターン完了
+  s1 --> s4: 後続ユーザー発話を待機キュー投入
+  s2 --> s5: 自律ターン起動
+  s2 --> s1: ユーザーターン起動
+  s3 --> s2: Worker完了報告 or 起動通知を受信 or Worker要入力エスカレーション
+  s3 --> s1: ユーザーターン起動
+  s4 --> s1: ターン完了+待機発話を連続起動
+  s5 --> s6: ターン完了
+  s5 --> s7: ユーザー割込キャンセル/再キュー
+  s1 --> s6: ターン完了
+  s1 --> s2: ターン完了
+  s5 --> s0: ターン完了
+  s1 --> s3: ターン完了
+  s6 --> s2: 起動通知を受信
+  s6 --> s1: ユーザーターン起動
+  s6 --> s3: 非起動通知を受信
+  s7 --> s1: 統合ユーザーターン即起動
+  s2 --> s8: 連続上限到達 (一時停止)
+  s8 --> s2: 人間による自律再開
+  s8 --> s1: ユーザーターン起動
+  class s0 blue
+  class s1 purple
+  class s2 blue
+  class s3 blue
+  class s4 purple
+  class s5 purple
+  class s6 teal
+  class s7 orange
+  class s8 orange

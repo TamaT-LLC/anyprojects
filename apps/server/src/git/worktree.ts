@@ -43,6 +43,55 @@ export interface WorktreeCreationResult {
   readonly alreadyExisted: boolean;
 }
 
+export interface CreateCoordinatorReadOnlyWorktreeOptions {
+  readonly repoPath: string;
+  readonly repoId?: string;
+  readonly worktreesRoot: string;
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly baseBranch: string;
+}
+
+export interface CoordinatorWorktreeCreationResult {
+  readonly threadId: string;
+  readonly repoId: string;
+  readonly worktreePath: string;
+  readonly branchName: null;
+  readonly baseBranch: string;
+  readonly baseCommit: string;
+  readonly alreadyExisted: boolean;
+}
+
+export interface DirtyWorktreeCheckResult {
+  readonly dirty: boolean;
+  readonly dirtyPaths: readonly string[];
+  readonly reverted: boolean;
+  readonly rawStatus: string;
+}
+
+export interface GitSummaryOptions {
+  readonly repoPath: string;
+  readonly refRange?: string;
+  readonly maxCommits?: number;
+}
+
+export interface GitSummaryResult {
+  readonly log: string;
+  readonly diffStat: string;
+  readonly statusShort: string;
+}
+
+export interface DiffStatOptions {
+  readonly repoPath: string;
+  readonly baseCommit: string;
+  readonly headRef: string;
+}
+
+export interface DiffStatResult {
+  readonly stat: string;
+  readonly changedFiles: readonly string[];
+}
+
 export interface RemoveWorktreeOptions {
   readonly repoPath: string;
   readonly repoId?: string;
@@ -542,6 +591,155 @@ export class GitWorktreeService {
         alreadyExisted: false,
       };
     });
+  }
+
+  /**
+   * Creates a detached HEAD read-only worktree for the Project Coordinator at
+   * `<worktreesRoot>/<projectId>/coordinator-ro` (docs/03 §3.1 Layer 2).
+   * Idempotent if the worktree already exists.
+   */
+  async createCoordinatorReadOnlyWorktree(
+    options: CreateCoordinatorReadOnlyWorktreeOptions,
+  ): Promise<CoordinatorWorktreeCreationResult> {
+    assertSafeSegment("projectId", options.projectId);
+    assertSafeSegment("threadId", options.threadId);
+    assertSafeGitRefArg("baseBranch", options.baseBranch);
+
+    const repoPath = resolve(options.repoPath);
+    const repoId = this.getLockKey(repoPath, options.repoId);
+    const worktreePath = resolve(options.worktreesRoot, options.projectId, "coordinator-ro");
+
+    return this.semaphores.runExclusive(repoId, async () => {
+      await this.runGit(repoPath, ["config", "gc.auto", "0"]);
+
+      const baseCommitRes = await this.runGit(
+        repoPath,
+        ["rev-parse", "--verify", `${options.baseBranch}^{commit}`],
+        true,
+      );
+      if (baseCommitRes.exitCode !== 0 || baseCommitRes.stdout.trim().length === 0) {
+        throw new Error(
+          `Failed to resolve baseBranch ${JSON.stringify(options.baseBranch)} in ${repoPath}: ${baseCommitRes.stderr}`,
+        );
+      }
+      const baseCommit = baseCommitRes.stdout.trim();
+
+      if (await pathExists(worktreePath)) {
+        const insideRes = await this.runGit(
+          worktreePath,
+          ["rev-parse", "--is-inside-work-tree"],
+          true,
+        );
+        if (insideRes.exitCode === 0 && insideRes.stdout.trim() === "true") {
+          return {
+            threadId: options.threadId,
+            repoId,
+            worktreePath,
+            branchName: null,
+            baseBranch: options.baseBranch,
+            baseCommit,
+            alreadyExisted: true,
+          };
+        }
+      }
+
+      await mkdir(dirname(worktreePath), { recursive: true });
+      await this.runGit(repoPath, ["worktree", "prune"]);
+      await this.runGit(repoPath, ["worktree", "add", "--detach", worktreePath, baseCommit]);
+
+      return {
+        threadId: options.threadId,
+        repoId,
+        worktreePath,
+        branchName: null,
+        baseBranch: options.baseBranch,
+        baseCommit,
+        alreadyExisted: false,
+      };
+    });
+  }
+
+  /**
+   * Coordinator Layer 2 post-turn defense: inspects `git status --porcelain`; if non-empty,
+   * discards all tracked edits (`git checkout -- .`) and untracked files (`git clean -fd`).
+   */
+  async inspectAndRevertDirtyWorktree(worktreePath: string): Promise<DirtyWorktreeCheckResult> {
+    const resolvedPath = resolve(worktreePath);
+    const statusRes = await this.runGit(resolvedPath, ["status", "--porcelain"], true, false);
+    const rawStatus = statusRes.stdout.trimEnd();
+    if (statusRes.exitCode !== 0 || rawStatus.length === 0) {
+      return {
+        dirty: false,
+        dirtyPaths: [],
+        reverted: false,
+        rawStatus: "",
+      };
+    }
+
+    const dirtyPaths = rawStatus
+      .split(/\r?\n/)
+      .map((line) => line.slice(3).trim())
+      .filter((p) => p.length > 0);
+
+    await this.runGit(resolvedPath, ["checkout", "--", "."], true);
+    await this.runGit(resolvedPath, ["clean", "-fd"], true);
+
+    return {
+      dirty: true,
+      dirtyPaths,
+      reverted: true,
+      rawStatus,
+    };
+  }
+
+  /**
+   * Read-only git summary for Coordinator's `git_summary` MCP tool (safe Bash alternative).
+   */
+  async getGitSummary(options: GitSummaryOptions): Promise<GitSummaryResult> {
+    const repoPath = resolve(options.repoPath);
+    const maxCommits = Math.min(100, Math.max(1, Math.floor(options.maxCommits ?? 15)));
+    const refRange = options.refRange?.trim();
+    if (refRange && refRange.length > 0) {
+      assertSafeGitRefArg("refRange", refRange);
+    }
+
+    const logArgs = ["log", "--oneline", "-n", String(maxCommits)];
+    if (refRange && refRange.length > 0) {
+      logArgs.push(refRange);
+    }
+
+    const [logRes, diffRes, statusRes] = await Promise.all([
+      this.runGit(repoPath, logArgs, true),
+      refRange && refRange.length > 0
+        ? this.runGit(repoPath, ["diff", "--stat", refRange], true)
+        : this.runGit(repoPath, ["diff", "--stat"], true),
+      this.runGit(repoPath, ["status", "--short"], true),
+    ]);
+
+    return {
+      log: logRes.stdout,
+      diffStat: diffRes.stdout,
+      statusShort: statusRes.stdout,
+    };
+  }
+
+  /**
+   * Returns `git diff --stat` and changed file paths between `baseCommit` and `headRef`.
+   */
+  async getDiffStat(options: DiffStatOptions): Promise<DiffStatResult> {
+    assertSafeGitRefArg("baseCommit", options.baseCommit);
+    assertSafeGitRefArg("headRef", options.headRef);
+    const repoPath = resolve(options.repoPath);
+
+    const [statRes, changedFiles] = await Promise.all([
+      this.runGit(repoPath, ["diff", "--stat", options.baseCommit, options.headRef], true),
+      this.getChangedFilesCached(repoPath, options.baseCommit, options.headRef).catch(() => []),
+    ]);
+
+    return {
+      stat: statRes.stdout,
+      changedFiles,
+    };
   }
 
   /**

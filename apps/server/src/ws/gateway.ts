@@ -53,6 +53,11 @@ export type CreatePullRequestHandler = (
   payload: Extract<ClientCommandPayload, { type: "CreatePullRequest" }>,
 ) => Promise<ExecutedCommandResult>;
 
+export type CoordinatorPromptHandler = (
+  commandId: string,
+  payload: Extract<ClientCommandPayload, { type: "SendPrompt" }>,
+) => Promise<ExecutedCommandResult>;
+
 export interface WsGatewayOptions {
   readonly epoch: string;
   readonly mainDb: MainDb;
@@ -70,6 +75,8 @@ export interface WsGatewayOptions {
   readonly getThreadDiff?: ThreadDiffHandler;
   /** Optional handler serving `CreatePullRequest` commands via `GitHubPrService`. */
   readonly createPullRequest?: CreatePullRequestHandler;
+  /** Optional handler routing Coordinator user `SendPrompt` through `InboxScheduler`. */
+  readonly coordinatorPrompt?: CoordinatorPromptHandler;
 }
 
 /**
@@ -122,6 +129,7 @@ export class WsGateway {
   private safeMode: SafeModeState;
   private getThreadDiffHandler: ThreadDiffHandler | undefined;
   private createPullRequestHandler: CreatePullRequestHandler | undefined;
+  private coordinatorPromptHandler: CoordinatorPromptHandler | undefined;
   private httpServer: HttpServer | null = null;
   private wss: WebSocketServer | null = null;
   private listeningPort: number | null = null;
@@ -147,6 +155,7 @@ export class WsGateway {
     this.maxStreamChunkChars = options.maxStreamChunkChars;
     this.getThreadDiffHandler = options.getThreadDiff;
     this.createPullRequestHandler = options.createPullRequest;
+    this.coordinatorPromptHandler = options.coordinatorPrompt;
 
     this.unsubscribeQueue = this.commandQueue.onCommitted((result) => {
       this.handleCommittedCommand(result);
@@ -175,6 +184,10 @@ export class WsGateway {
 
   setCreatePullRequestHandler(handler: CreatePullRequestHandler): void {
     this.createPullRequestHandler = handler;
+  }
+
+  setCoordinatorPromptHandler(handler: CoordinatorPromptHandler): void {
+    this.coordinatorPromptHandler = handler;
   }
 
   /** Returns a point-in-time map of active streaming message texts for synchronous snapshot merging. */
@@ -771,10 +784,18 @@ export class WsGateway {
         }
       }
 
-      const result =
-        payload.type === "CreatePullRequest"
-          ? await this.executeCreatePullRequest(commandId, payload)
-          : await this.commandQueue.enqueueClientCommand(commandId, payload);
+      let result: ExecutedCommandResult;
+      if (payload.type === "CreatePullRequest") {
+        result = await this.executeCreatePullRequest(commandId, payload);
+      } else if (
+        payload.type === "SendPrompt" &&
+        this.coordinatorPromptHandler &&
+        this.commandQueue.getState().threads[payload.threadId]?.role === "coordinator"
+      ) {
+        result = await this.coordinatorPromptHandler(commandId, payload);
+      } else {
+        result = await this.commandQueue.enqueueClientCommand(commandId, payload);
+      }
       this.sendFrame(client.ws, {
         t: "command.ack",
         commandId,

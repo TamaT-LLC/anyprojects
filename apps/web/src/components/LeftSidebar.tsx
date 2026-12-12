@@ -27,6 +27,7 @@ export interface LeftSidebarProps {
   readonly threads: readonly Thread[];
   readonly threadsById: Readonly<Record<string, Thread>>;
   readonly selectedThreadId: string | null;
+  readonly inboxPendingCount: number;
   readonly pendingPermissionCountByThread: Readonly<Record<string, number>>;
   readonly conflictsByThread: Readonly<Record<string, readonly ThreadConflictInfo[]>>;
   readonly worktreesByThread: Readonly<Record<string, ThreadWorktreeInfo>>;
@@ -265,11 +266,21 @@ export function LeftSidebar(props: LeftSidebarProps) {
                         <ThreadStatusDot status={thread.status} />
                         <span class="truncate text-[12.5px] font-medium">{thread.title}</span>
                       </div>
-                      <Show when={permCount() > 0}>
-                        <span class="rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
-                          {permCount()}
-                        </span>
-                      </Show>
+                      <div class="flex items-center gap-1">
+                        <Show when={props.inboxPendingCount > 0}>
+                          <span
+                            title={`Coordinator inbox: ${props.inboxPendingCount} pending`}
+                            class="rounded-full bg-indigo-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-300"
+                          >
+                            {props.inboxPendingCount}
+                          </span>
+                        </Show>
+                        <Show when={permCount() > 0}>
+                          <span class="rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+                            {permCount()}
+                          </span>
+                        </Show>
+                      </div>
                     </div>
                     <div class="flex items-center justify-between pl-4">
                       <EngineBadge engine={thread.preferredEngine} compact />
@@ -435,7 +446,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
 
       {/* Footer Hints */}
       <div class="border-t border-zinc-800/80 px-3 py-2 text-[10.5px] text-zinc-500 flex items-center justify-between">
-        <span>ACP Phase 2</span>
+        <span>ACP Phase 3</span>
         <span class="font-mono text-zinc-600">Claude · Codex · Agy · Grok</span>
       </div>
     </aside>

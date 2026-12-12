@@ -128,6 +128,16 @@ export class EventSink {
   private readonly stmtFindTaskByThread: Database.Statement;
   private readonly stmtInsertTaskForPr: Database.Statement;
   private readonly stmtUpsertTaskPr: Database.Statement;
+  private readonly stmtUpsertTask: Database.Statement;
+  private readonly stmtUpdateThreadFinished: Database.Statement;
+  private readonly stmtUpdateThreadCheckpointSummary: Database.Statement;
+  private readonly stmtUpsertSharedContextDoc: Database.Statement;
+  private readonly stmtInsertSharedContextEntry: Database.Statement;
+  private readonly stmtUpsertSharedContextProposal: Database.Statement;
+  private readonly stmtInsertInboxItem: Database.Statement;
+  private readonly stmtSupersedeInboxItem: Database.Statement;
+  private readonly stmtDeliverInboxItem: Database.Statement;
+  private readonly stmtRequeueInboxItem: Database.Statement;
 
   private readonly stmtInsertTurn: Database.Statement;
   private readonly stmtUpdateTurnDispatched: Database.Statement;
@@ -239,6 +249,50 @@ export class EventSink {
     );
     this.stmtUpsertTaskPr = w.prepare(
       `INSERT OR REPLACE INTO task_prs (task_id, repo_id, pr_url) VALUES (?, ?, ?)`,
+    );
+    this.stmtUpsertTask = w.prepare(
+      `INSERT OR REPLACE INTO tasks
+         (id, project_id, title, assigned_thread_id, arena_group_id, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.stmtUpdateThreadFinished = w.prepare(
+      `UPDATE threads
+       SET finish_summary = ?, finish_next_steps = ?, revision = ?, updated_at = ?
+       WHERE id = ?`,
+    );
+    this.stmtUpdateThreadCheckpointSummary = w.prepare(
+      `UPDATE threads
+       SET latest_checkpoint_summary = ?, finish_next_steps = ?, revision = ?, updated_at = ?
+       WHERE id = ?`,
+    );
+    this.stmtUpsertSharedContextDoc = w.prepare(
+      `INSERT OR REPLACE INTO shared_context_docs
+         (project_id, doc_name, version, sections_json, updated_at)
+       VALUES (?, ?, ?, ?, ?)`,
+    );
+    this.stmtInsertSharedContextEntry = w.prepare(
+      `INSERT OR REPLACE INTO shared_context_entries
+         (id, project_id, doc_name, author_role, source_thread_id, title, body, version_added, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.stmtUpsertSharedContextProposal = w.prepare(
+      `INSERT OR REPLACE INTO shared_context_proposals
+         (id, project_id, worker_thread_id, target_doc, title, body, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.stmtInsertInboxItem = w.prepare(
+      `INSERT OR REPLACE INTO coordinator_inbox
+         (id, thread_id, kind, ref_id, ref_rev, wakes, trust_level, status, delivered_turn_id, created_seq)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.stmtSupersedeInboxItem = w.prepare(
+      `UPDATE coordinator_inbox SET status = 'superseded' WHERE id = ?`,
+    );
+    this.stmtDeliverInboxItem = w.prepare(
+      `UPDATE coordinator_inbox SET status = 'delivered', delivered_turn_id = ? WHERE id = ?`,
+    );
+    this.stmtRequeueInboxItem = w.prepare(
+      `UPDATE coordinator_inbox SET status = 'pending', delivered_turn_id = NULL WHERE id = ?`,
     );
 
     this.stmtInsertTurn = w.prepare(
@@ -354,7 +408,7 @@ export class EventSink {
         const seq = Number(info.lastInsertRowid);
         lastSeq = seq;
         committedEvents.push({ seq, event });
-        this.applyProjectionAndCollectOps(event, ops);
+        this.applyProjectionAndCollectOps(event, seq, ops);
       }
 
       for (const effect of input.outboxEffects) {
@@ -519,7 +573,11 @@ export class EventSink {
     };
   }
 
-  private applyProjectionAndCollectOps(event: DomainEvent, ops: ProjectionOp[]): void {
+  private applyProjectionAndCollectOps(
+    event: DomainEvent,
+    eventSeq: number,
+    ops: ProjectionOp[],
+  ): void {
     switch (event.eventType) {
       case "ProjectCreated": {
         const { project, repository, primaryThread } = event.payload;
@@ -873,6 +931,172 @@ export class EventSink {
         }
         this.stmtUpsertTaskPr.run(taskId, pr.repoId, pr.prUrl);
         ops.push({ op: "pr.created", pr });
+        break;
+      }
+
+      case "TaskUpserted": {
+        const { task } = event.payload;
+        this.stmtUpsertTask.run(
+          task.id,
+          task.projectId,
+          task.title,
+          task.assignedThreadId,
+          task.arenaGroupId,
+          task.status,
+          task.createdAt,
+          task.updatedAt,
+        );
+        ops.push({ op: "task.upserted", task });
+        break;
+      }
+
+      case "WorkerFinished": {
+        this.stmtUpdateThreadFinished.run(
+          event.payload.summary,
+          event.payload.nextSteps,
+          event.payload.revision,
+          event.createdAt,
+          event.payload.threadId,
+        );
+        const updated = this.readThreadProjection(event.payload.threadId);
+        if (updated) {
+          ops.push({ op: "thread.upserted", thread: updated });
+        }
+        break;
+      }
+
+      case "WorkerCheckpointRecorded": {
+        this.stmtUpdateThreadCheckpointSummary.run(
+          event.payload.summary,
+          event.payload.nextSteps,
+          event.payload.revision,
+          event.createdAt,
+          event.payload.threadId,
+        );
+        const updated = this.readThreadProjection(event.payload.threadId);
+        if (updated) {
+          ops.push({ op: "thread.upserted", thread: updated });
+        }
+        break;
+      }
+
+      case "SharedContextDocUpdated": {
+        const { doc, overallVersion } = event.payload;
+        this.stmtUpsertSharedContextDoc.run(
+          doc.projectId,
+          doc.docName,
+          doc.version,
+          JSON.stringify(doc.sections),
+          doc.updatedAt ?? event.createdAt,
+        );
+        ops.push({ op: "context.docUpdated", doc, overallVersion });
+        break;
+      }
+
+      case "SharedContextEntryAppended": {
+        const { entry, docVersion, overallVersion } = event.payload;
+        this.stmtInsertSharedContextEntry.run(
+          entry.id,
+          entry.projectId,
+          entry.docName,
+          entry.authorRole,
+          entry.sourceThreadId,
+          entry.title,
+          entry.body,
+          entry.versionAdded,
+          entry.createdAt,
+        );
+        this.stmtUpsertSharedContextDoc.run(
+          entry.projectId,
+          entry.docName,
+          docVersion,
+          "[]",
+          entry.createdAt,
+        );
+        ops.push({ op: "context.entryAppended", entry, docVersion, overallVersion });
+        break;
+      }
+
+      case "SharedContextProposalUpserted": {
+        const { proposal } = event.payload;
+        this.stmtUpsertSharedContextProposal.run(
+          proposal.id,
+          proposal.projectId,
+          proposal.workerThreadId,
+          proposal.targetDoc,
+          proposal.title,
+          proposal.body,
+          proposal.status,
+          proposal.createdAt,
+        );
+        ops.push({ op: "context.proposalUpserted", proposal });
+        break;
+      }
+
+      case "InboxItemEnqueued": {
+        const { item, supersededItemIds, pendingCount } = event.payload;
+        for (const oldId of supersededItemIds) {
+          this.stmtSupersedeInboxItem.run(oldId);
+        }
+        this.stmtInsertInboxItem.run(
+          item.id,
+          item.threadId,
+          item.kind,
+          item.refId,
+          item.refRev,
+          item.wakes ? 1 : 0,
+          item.trustLevel,
+          item.status,
+          item.deliveredTurnId,
+          item.createdSeq > 0 ? item.createdSeq : eventSeq,
+        );
+        ops.push({ op: "inbox.summaryUpdated", threadId: item.threadId, pendingCount });
+        break;
+      }
+
+      case "InboxBatchDelivered": {
+        const { threadId, turnId, itemIds, pendingCount } = event.payload;
+        for (const id of itemIds) {
+          this.stmtDeliverInboxItem.run(turnId, id);
+        }
+        ops.push({ op: "inbox.summaryUpdated", threadId, pendingCount });
+        break;
+      }
+
+      case "InboxBatchRequeued": {
+        const { threadId, itemIds, pendingCount } = event.payload;
+        for (const id of itemIds) {
+          this.stmtRequeueInboxItem.run(id);
+        }
+        ops.push({ op: "inbox.summaryUpdated", threadId, pendingCount });
+        break;
+      }
+
+      case "AutonomousLoopPaused": {
+        ops.push({
+          op: "autonomous.changed",
+          paused: true,
+          consecutiveTurns: event.payload.consecutiveTurns,
+          maxAutonomousTurns: event.payload.maxAutonomousTurns,
+          reason: event.payload.reason,
+        });
+        break;
+      }
+
+      case "AutonomousLoopResumed": {
+        ops.push({
+          op: "autonomous.changed",
+          paused: false,
+          consecutiveTurns: event.payload.consecutiveTurns,
+        });
+        break;
+      }
+
+      case "CoordinatorViolationRecorded": {
+        ops.push({
+          op: "coordinator.violationRecorded",
+          violation: event.payload.violation,
+        });
         break;
       }
     }

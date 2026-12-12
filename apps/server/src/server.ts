@@ -1,6 +1,5 @@
 import { existsSync } from "node:fs";
-import { chmod, mkdir, rm, writeFile } from "node:fs/promises";
-import { createServer as createNetServer, type Server as NetServer } from "node:net";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
@@ -22,6 +21,7 @@ import { MainDb } from "./db/main-db.js";
 import { GitCheckpointService } from "./git/checkpoint.js";
 import { type CommandRunner, GitHubPrService } from "./git/pr.js";
 import { GitWorktreeService } from "./git/worktree.js";
+import { UdsMcpServer } from "./mcp/uds-mcp-server.js";
 import {
   CrashLoopDetector,
   FileCrashHistoryStore,
@@ -29,6 +29,7 @@ import {
   type StartupRecoveryReport,
 } from "./orchestrator/recovery.js";
 import { CommandQueue } from "./runtime/command-queue.js";
+import { InboxScheduler } from "./runtime/inbox-scheduler.js";
 import { SessionManager } from "./runtime/session-manager.js";
 import { WsGateway } from "./ws/gateway.js";
 
@@ -85,6 +86,12 @@ export interface StartServerOptions {
   readonly maxStreamChunkChars?: number;
   readonly promptTimeoutMs?: number;
   readonly initTimeoutMs?: number;
+  /** Coordinator Durable Inbox debounce window in ms (default 500ms). */
+  readonly inboxDebounceMs?: number;
+  /** Coordinator Layer 4 turn wall-clock budget in ms (default 90,000ms). */
+  readonly coordinatorTurnBudgetMs?: number;
+  /** Enable Worker automatic single finish nudge on end_turn without finish (default true). */
+  readonly enableWorkerFinishNudge?: boolean;
 }
 
 export interface AnyProjectsServerHandle {
@@ -102,6 +109,8 @@ export interface AnyProjectsServerHandle {
   readonly gitWorktree: GitWorktreeService;
   readonly gitHubPr: GitHubPrService;
   readonly commandQueue: CommandQueue;
+  readonly inboxScheduler: InboxScheduler;
+  readonly udsMcpServer: UdsMcpServer | null;
   readonly wsGateway: WsGateway;
   readonly sessionManager: SessionManager;
   /** Runs docs/02 §1.4 Graceful Shutdown sequence cleanly and releases server.lock. */
@@ -111,34 +120,6 @@ export interface AnyProjectsServerHandle {
    * WITHOUT cancelling turns, clearing journal, or writing the clean-shutdown marker).
    */
   simulateCrashForTest(): Promise<void>;
-}
-
-async function startControlSocket(
-  sockPath: string,
-  getHealth: () => Record<string, unknown>,
-): Promise<NetServer> {
-  if (existsSync(sockPath)) {
-    await rm(sockPath, { force: true });
-  }
-  const server = createNetServer((socket) => {
-    socket.on("data", (buf) => {
-      const line = buf.toString("utf8").trim();
-      if (line === "PING" || line === "HEALTH") {
-        socket.write(`${JSON.stringify(getHealth())}\n`);
-      }
-    });
-  });
-
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(sockPath, () => {
-      server.off("error", reject);
-      resolve();
-    });
-  });
-
-  await chmod(sockPath, 0o600);
-  return server;
 }
 
 /**
@@ -188,14 +169,16 @@ export async function startAnyProjectsServer(
 
   const runtimeRefs: {
     fileLock: FileLockHandle | null;
-    controlServer: NetServer | null;
+    udsMcpServer: UdsMcpServer | null;
     commandQueue: CommandQueue | null;
+    inboxScheduler: InboxScheduler | null;
     wsGateway: WsGateway | null;
     sessionManager: SessionManager | null;
   } = {
     fileLock: null,
-    controlServer: null,
+    udsMcpServer: null,
     commandQueue: null,
+    inboxScheduler: null,
     wsGateway: null,
     sessionManager: null,
   };
@@ -268,6 +251,30 @@ export async function startAnyProjectsServer(
           wsGateway.getInflightMessagesForTurn(turnId),
         );
 
+        const inboxScheduler = new InboxScheduler({
+          mainDb,
+          commandQueue,
+          ...(options.inboxDebounceMs !== undefined ? { debounceMs: options.inboxDebounceMs } : {}),
+        });
+
+        let udsMcpServer: UdsMcpServer | null = null;
+        if (controlSockPath !== null) {
+          udsMcpServer = new UdsMcpServer({
+            sockPath: controlSockPath,
+            mainDb,
+            commandQueue,
+            gitWorktree,
+            getHealth: () => ({
+              ok: true,
+              epoch,
+              port: wsGateway.port,
+              safeMode,
+            }),
+            getPendingNotifications: (threadId) =>
+              inboxScheduler.getPendingNotificationPointers(threadId),
+          });
+        }
+
         const sessionManager = new SessionManager({
           mainDb,
           journalDb,
@@ -278,6 +285,8 @@ export async function startAnyProjectsServer(
           gitHubPr,
           dataDir,
           spawnStagger,
+          inboxScheduler,
+          ...(udsMcpServer !== null ? { udsMcpServer } : {}),
           ...(options.worktreesRoot !== undefined ? { worktreesRoot: options.worktreesRoot } : {}),
           ...(options.contractVersion !== undefined
             ? { contractVersion: options.contractVersion }
@@ -299,26 +308,44 @@ export async function startAnyProjectsServer(
             ? { promptTimeoutMs: options.promptTimeoutMs }
             : {}),
           ...(options.initTimeoutMs !== undefined ? { initTimeoutMs: options.initTimeoutMs } : {}),
+          ...(options.coordinatorTurnBudgetMs !== undefined
+            ? { coordinatorTurnBudgetMs: options.coordinatorTurnBudgetMs }
+            : {}),
+          ...(options.enableWorkerFinishNudge !== undefined
+            ? { enableWorkerFinishNudge: options.enableWorkerFinishNudge }
+            : {}),
         });
+
+        inboxScheduler.setWaitForTurnSettled((threadId, timeoutMs) =>
+          sessionManager.waitForTurnSettled(threadId, timeoutMs),
+        );
+        if (udsMcpServer) {
+          udsMcpServer.setWorkerFinishCallback((workerThreadId, turnId) => {
+            sessionManager.markWorkerFinishCalled(workerThreadId, turnId);
+          });
+          udsMcpServer.setWorkerPendingLaunchCallback((req) => {
+            sessionManager.registerPendingWorkerLaunch(req);
+          });
+        }
 
         wsGateway.setThreadDiffHandler((threadId) => sessionManager.getThreadDiff(threadId));
         wsGateway.setCreatePullRequestHandler((commandId, payload) =>
           sessionManager.createPullRequest(commandId, payload),
         );
+        wsGateway.setCoordinatorPromptHandler((commandId, payload) =>
+          inboxScheduler.handleCoordinatorUserPrompt(commandId, payload),
+        );
 
         runtimeRefs.commandQueue = commandQueue;
+        runtimeRefs.inboxScheduler = inboxScheduler;
+        runtimeRefs.udsMcpServer = udsMcpServer;
         runtimeRefs.wsGateway = wsGateway;
         runtimeRefs.sessionManager = sessionManager;
 
         await wsGateway.start();
 
-        if (controlSockPath !== null) {
-          runtimeRefs.controlServer = await startControlSocket(controlSockPath, () => ({
-            ok: true,
-            epoch,
-            port: wsGateway.port,
-            safeMode,
-          }));
+        if (udsMcpServer !== null) {
+          await udsMcpServer.start();
         }
       },
     });
@@ -333,9 +360,10 @@ export async function startAnyProjectsServer(
     await rm(cleanShutdownFlagPath, { force: true });
 
     const finalQueue = runtimeRefs.commandQueue;
+    const finalInboxScheduler = runtimeRefs.inboxScheduler;
     const finalWs = runtimeRefs.wsGateway;
     const finalSessionManager = runtimeRefs.sessionManager;
-    if (!finalQueue || !finalWs || !finalSessionManager) {
+    if (!finalQueue || !finalInboxScheduler || !finalWs || !finalSessionManager) {
       throw new Error("Server listeners failed to initialize");
     }
 
@@ -345,12 +373,11 @@ export async function startAnyProjectsServer(
       // Keep the Node event loop ref'd while waiting on unref'd native lock/shim teardown promises
       const keepAlive = setInterval(() => {}, 60_000);
       try {
-        if (runtimeRefs.controlServer) {
-          const srv = runtimeRefs.controlServer;
-          runtimeRefs.controlServer = null;
-          await new Promise<void>((resolve) => {
-            srv.close(() => resolve());
-          });
+        finalInboxScheduler.close();
+        if (runtimeRefs.udsMcpServer) {
+          const srv = runtimeRefs.udsMcpServer;
+          runtimeRefs.udsMcpServer = null;
+          await srv.close();
         }
         if (controlSockPath && existsSync(controlSockPath)) {
           await rm(controlSockPath, { force: true });
@@ -373,6 +400,7 @@ export async function startAnyProjectsServer(
         return;
       }
       stopped = true;
+      finalInboxScheduler.close();
       await finalSessionManager.gracefulShutdown();
       await writeFile(cleanShutdownFlagPath, `${Date.now()}\n`, "utf8");
       await cleanupSocketsAndLock();
@@ -383,6 +411,7 @@ export async function startAnyProjectsServer(
         return;
       }
       stopped = true;
+      finalInboxScheduler.close();
       await finalSessionManager.abortAllSessionsForTest();
       await cleanupSocketsAndLock();
     };
@@ -402,18 +431,19 @@ export async function startAnyProjectsServer(
       gitWorktree,
       gitHubPr,
       commandQueue: finalQueue,
+      inboxScheduler: finalInboxScheduler,
+      udsMcpServer: runtimeRefs.udsMcpServer,
       wsGateway: finalWs,
       sessionManager: finalSessionManager,
       shutdown,
       simulateCrashForTest,
     };
   } catch (err) {
-    if (runtimeRefs.controlServer) {
-      const srv = runtimeRefs.controlServer;
-      runtimeRefs.controlServer = null;
-      await new Promise<void>((resolve) => {
-        srv.close(() => resolve());
-      });
+    runtimeRefs.inboxScheduler?.close();
+    if (runtimeRefs.udsMcpServer) {
+      const srv = runtimeRefs.udsMcpServer;
+      runtimeRefs.udsMcpServer = null;
+      await srv.close().catch(() => undefined);
     }
     if (runtimeRefs.wsGateway) {
       await runtimeRefs.wsGateway.close().catch(() => undefined);

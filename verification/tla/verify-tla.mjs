@@ -25,6 +25,12 @@ const MODELS = [
     config: "WsZeroFlickerSync.cfg",
     view: "WsZeroFlickerSync.view.mjs",
   },
+  {
+    name: "coordinator-inbox-scheduler",
+    spec: "CoordinatorInboxScheduler.tla",
+    config: "CoordinatorInboxScheduler.cfg",
+    view: "CoordinatorInboxScheduler.view.mjs",
+  },
 ];
 
 function parseCliMode(argv) {

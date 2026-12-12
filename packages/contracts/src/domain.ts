@@ -210,3 +210,121 @@ export interface BtwChipItem {
 }
 
 export type TimelineItem = MessageItem | ToolCallItem | BtwChipItem;
+
+export type TaskStatus = "queued" | "in_progress" | "review" | "merged" | "cancelled";
+
+export interface TaskItem {
+  readonly id: string;
+  readonly projectId: string;
+  readonly title: string;
+  readonly assignedThreadId: string | null;
+  readonly arenaGroupId: string | null;
+  readonly status: TaskStatus;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export type SharedContextDocName = "goal" | "architecture" | "decisions" | "discoveries";
+
+export type SharedContextEntryDocName = "decisions" | "discoveries";
+
+export type SharedContextProposalTargetDoc = "architecture" | "decisions" | "discoveries";
+
+export type SharedContextProposalStatus = "pending" | "accepted" | "rejected";
+
+export type SharedContextAuthorRole = ThreadRole | "user";
+
+export interface SharedContextSection {
+  readonly sectionId: string;
+  readonly heading: string;
+  readonly body: string;
+}
+
+export interface SharedContextDoc {
+  readonly projectId: string;
+  readonly docName: SharedContextDocName;
+  readonly version: number;
+  readonly sections: readonly SharedContextSection[];
+  readonly updatedAt?: number;
+}
+
+export interface SharedContextEntry {
+  readonly id: string;
+  readonly projectId: string;
+  readonly docName: SharedContextEntryDocName;
+  readonly authorRole: SharedContextAuthorRole;
+  readonly sourceThreadId: string | null;
+  readonly title: string;
+  readonly body: string;
+  readonly versionAdded: number;
+  readonly createdAt: number;
+}
+
+export interface SharedContextProposal {
+  readonly id: string;
+  readonly projectId: string;
+  readonly workerThreadId: string;
+  readonly targetDoc: SharedContextProposalTargetDoc;
+  readonly title: string;
+  readonly body: string;
+  readonly status: SharedContextProposalStatus;
+  readonly createdAt: number;
+}
+
+export interface SharedContextState {
+  readonly docs: Readonly<Partial<Record<SharedContextDocName, SharedContextDoc>>>;
+  readonly entries: readonly SharedContextEntry[];
+  readonly proposals: readonly SharedContextProposal[];
+  readonly overallVersion: number;
+}
+
+export type InboxItemKind =
+  | "user_message"
+  | "worker_finished"
+  | "worker_failed"
+  | "worker_question"
+  | "btw_spawned"
+  | "btw_finished"
+  | "conflict"
+  | "context_proposal"
+  | "subscription"
+  | "reminder";
+
+export type InboxItemStatus = "pending" | "delivered" | "superseded";
+
+export interface CoordinatorInboxItem {
+  readonly id: string;
+  readonly projectId?: string;
+  readonly threadId: string;
+  readonly kind: InboxItemKind;
+  readonly refId: string;
+  readonly refRev: number;
+  readonly wakes: boolean;
+  readonly trustLevel: TrustLevel;
+  readonly status: InboxItemStatus;
+  readonly deliveredTurnId: string | null;
+  readonly createdSeq: number;
+  readonly summary?: string;
+}
+
+export interface InboxNotificationPointer {
+  readonly id: string;
+  readonly kind: InboxItemKind;
+  readonly refId: string;
+  readonly refRev: number;
+  readonly wakes: boolean;
+  readonly summary?: string;
+}
+
+export type CoordinatorViolationKind = "dirty_worktree" | "disallowed_tool" | "wall_clock_exceeded";
+
+export interface CoordinatorViolation {
+  readonly id: string;
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly turnId: string | null;
+  readonly kind: CoordinatorViolationKind;
+  readonly detail: string;
+  readonly revertedFiles?: readonly string[];
+  readonly createdAt: number;
+}

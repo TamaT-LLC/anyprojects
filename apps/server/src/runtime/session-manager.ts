@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
   AcpEngineError,
@@ -12,6 +12,7 @@ import {
   type EngineSpawnOptions,
   type EngineSpawnSpec,
   EngineSpawnStagger,
+  type McpServerStdioConfig,
 } from "@anyprojects/acp-adapters";
 import type {
   ClientCommandPayload,
@@ -22,15 +23,22 @@ import type {
   Thread,
   ThreadConflictInfo,
   ThreadDiffPayload,
+  ThreadRole,
   ThreadWorktreeInfo,
 } from "@anyprojects/contracts";
-import { type ShimmedProcess, spawnWithShim } from "@anyprojects/mcp-bridge";
+import {
+  ANYPROJECTS_MCP_SERVER_NAME,
+  resolveMcpBridgeLaunchSpec,
+  type ShimmedProcess,
+  spawnWithShim,
+} from "@anyprojects/mcp-bridge";
 import { ulid } from "ulid";
 import type { JournalDb } from "../db/journal-db.js";
 import type { EngineSessionRow, MainDb } from "../db/main-db.js";
 import type { GitCheckpointService } from "../git/checkpoint.js";
 import { GitHubPrService } from "../git/pr.js";
 import { GitWorktreeService } from "../git/worktree.js";
+import type { PendingWorkerLaunchRequest, UdsMcpServer } from "../mcp/uds-mcp-server.js";
 import { OrchestratorError } from "../orchestrator/state-machine.js";
 import {
   buildRoleContract,
@@ -41,6 +49,7 @@ import {
 } from "../prompt/composer.js";
 import type { WsGateway } from "../ws/gateway.js";
 import type { CommandQueue, ExecutedCommandResult } from "./command-queue.js";
+import type { InboxScheduler } from "./inbox-scheduler.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -48,6 +57,11 @@ const BLOB_INLINE_THRESHOLD_BYTES = 64 * 1024;
 const DEFAULT_PROMPT_TIMEOUT_MS = 120_000;
 const DEFAULT_INIT_TIMEOUT_MS = 30_000;
 const DEFAULT_CONTRACT_VERSION = 1;
+const DEFAULT_COORDINATOR_TURN_BUDGET_MS = 90_000;
+const COORDINATOR_ALLOWED_TOOL_KINDS = new Set(["read", "search", "think"]);
+const WORKER_FILE_WRITE_TOOL_KINDS = new Set(["edit", "delete", "move"]);
+const WORKER_FINISH_NUDGE_PROMPT =
+  "You ended your turn without calling the required `finish` MCP tool. Please call `finish({ status: 'done' | 'blocked' | 'needs_input', summary, nextSteps? })` now to report your outcome to the Coordinator.";
 
 interface SessionHandle {
   readonly threadId: string;
@@ -127,8 +141,133 @@ export interface SessionManagerOptions {
   readonly env?: NodeJS.ProcessEnv;
   readonly promptTimeoutMs?: number;
   readonly initTimeoutMs?: number;
+  /** Coordinator Layer 4 turn wall-clock budget in ms (default: 90,000ms). */
+  readonly coordinatorTurnBudgetMs?: number;
+  /** Built-in UDS MCP server injected into session/new & session/load for both roles. */
+  readonly udsMcpServer?: UdsMcpServer;
+  /** Coordinator Durable Inbox Scheduler for delivered inbox lines & priority directives. */
+  readonly inboxScheduler?: InboxScheduler;
+  /** Enable Worker automatic single finish nudge when ending turn without calling finish (default: true). */
+  readonly enableWorkerFinishNudge?: boolean;
   readonly now?: () => number;
   readonly nextId?: () => string;
+}
+
+function isAnyProjectsMcpToolName(toolName: string): boolean {
+  return (
+    toolName.startsWith(`mcp__${ANYPROJECTS_MCP_SERVER_NAME}__`) ||
+    toolName.startsWith(`${ANYPROJECTS_MCP_SERVER_NAME}/`) ||
+    toolName.startsWith(`${ANYPROJECTS_MCP_SERVER_NAME}:`)
+  );
+}
+
+function extractCandidatePathsFromRawInput(rawInput: unknown): string[] {
+  if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) {
+    return [];
+  }
+  const rec = rawInput as Record<string, unknown>;
+  const keys = [
+    "path",
+    "filePath",
+    "file_path",
+    "targetPath",
+    "target_path",
+    "target",
+    "filename",
+    "file",
+    "sourcePath",
+    "destPath",
+  ];
+  const paths: string[] = [];
+  for (const key of keys) {
+    const val = rec[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      paths.push(val.trim());
+    }
+  }
+  if (Array.isArray(rec["paths"])) {
+    for (const item of rec["paths"]) {
+      if (typeof item === "string" && item.trim().length > 0) {
+        paths.push(item.trim());
+      }
+    }
+  }
+  return paths;
+}
+
+function canonicalizeForBoundaryCheck(targetPath: string): string {
+  const abs = resolve(targetPath);
+  try {
+    return realpathSync(abs);
+  } catch {
+    // Target file may not exist yet; canonicalize nearest existing ancestor directory
+    const parent = dirname(abs);
+    if (parent === abs) {
+      return abs;
+    }
+    return join(canonicalizeForBoundaryCheck(parent), basename(abs));
+  }
+}
+
+function isPathInsideDirectory(candidatePath: string, baseDir: string): boolean {
+  const resolvedBase = canonicalizeForBoundaryCheck(baseDir);
+  const rawTarget = isAbsolute(candidatePath)
+    ? resolve(candidatePath)
+    : resolve(resolvedBase, candidatePath);
+  const resolvedTarget = canonicalizeForBoundaryCheck(rawTarget);
+  const rel = relative(resolvedBase, resolvedTarget);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+export type PermissionPolicyOutcome = "auto_allow" | "deny_coordinator" | "escalate";
+
+export function evaluatePermissionPolicy(params: {
+  readonly role: ThreadRole;
+  readonly toolName: string;
+  readonly toolKind: string;
+  readonly rawInput?: unknown;
+  readonly worktreePath: string | null;
+}): PermissionPolicyOutcome {
+  if (isAnyProjectsMcpToolName(params.toolName)) {
+    return "auto_allow";
+  }
+
+  if (params.role === "coordinator") {
+    return COORDINATOR_ALLOWED_TOOL_KINDS.has(params.toolKind) ? "auto_allow" : "deny_coordinator";
+  }
+
+  // Worker policy (docs/03 §3.2):
+  // - Auto-allow reads/writes strictly inside the assigned worktreePath
+  // - Escalate writes outside worktreePath, execute (git push / destructive cmds), fetch, or unknown
+  if (WORKER_FILE_WRITE_TOOL_KINDS.has(params.toolKind)) {
+    if (!params.worktreePath) {
+      return "escalate";
+    }
+    const paths = extractCandidatePathsFromRawInput(params.rawInput);
+    if (
+      paths.length > 0 &&
+      paths.every((p) => isPathInsideDirectory(p, params.worktreePath as string))
+    ) {
+      return "auto_allow";
+    }
+    return "escalate";
+  }
+
+  if (COORDINATOR_ALLOWED_TOOL_KINDS.has(params.toolKind)) {
+    const paths = extractCandidatePathsFromRawInput(params.rawInput);
+    if (paths.length === 0) {
+      return "auto_allow";
+    }
+    if (
+      params.worktreePath &&
+      paths.every((p) => isPathInsideDirectory(p, params.worktreePath as string))
+    ) {
+      return "auto_allow";
+    }
+    return "escalate";
+  }
+
+  return "escalate";
 }
 
 function summarizeInput(title: string, rawInput: unknown): string {
@@ -197,6 +336,10 @@ export class SessionManager {
   private readonly extraEnv: NodeJS.ProcessEnv | undefined;
   private readonly promptTimeoutMs: number;
   private readonly initTimeoutMs: number;
+  private readonly coordinatorTurnBudgetMs: number;
+  private readonly enableWorkerFinishNudge: boolean;
+  private udsMcpServer: UdsMcpServer | undefined;
+  private inboxScheduler: InboxScheduler | undefined;
   private readonly now: () => number;
   private readonly nextId: () => string;
 
@@ -204,6 +347,10 @@ export class SessionManager {
   private readonly activeTurns = new Map<string, ActiveTurnContext>();
   private readonly pendingPermissions = new Map<string, PendingPermissionRoute>();
   private readonly pendingWorktrees = new Map<string, Promise<ThreadWorktreeInfo | null>>();
+  private readonly workerFinishCalledTurns = new Set<string>();
+  private readonly workerFinishCalledThreads = new Set<string>();
+  private readonly queuedWorkers: PendingWorkerLaunchRequest[] = [];
+  private readonly untrustedWorkersByPermissionId = new Map<string, PendingWorkerLaunchRequest>();
   private readonly unsubscribeQueue: () => void;
   private shuttingDown = false;
   private abortedForCrashTest = false;
@@ -241,12 +388,56 @@ export class SessionManager {
     this.extraEnv = options.env;
     this.promptTimeoutMs = options.promptTimeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS;
     this.initTimeoutMs = options.initTimeoutMs ?? DEFAULT_INIT_TIMEOUT_MS;
+    this.coordinatorTurnBudgetMs =
+      options.coordinatorTurnBudgetMs ?? DEFAULT_COORDINATOR_TURN_BUDGET_MS;
+    this.enableWorkerFinishNudge = options.enableWorkerFinishNudge ?? true;
+    this.udsMcpServer = options.udsMcpServer;
+    this.inboxScheduler = options.inboxScheduler;
     this.now = options.now ?? (() => Date.now());
     this.nextId = options.nextId ?? (() => ulid());
 
     this.unsubscribeQueue = this.commandQueue.onCommitted((result) => {
       this.handleCommittedCommand(result);
     });
+  }
+
+  setUdsMcpServer(server: UdsMcpServer): void {
+    this.udsMcpServer = server;
+  }
+
+  setInboxScheduler(scheduler: InboxScheduler): void {
+    this.inboxScheduler = scheduler;
+  }
+
+  markWorkerFinishCalled(workerThreadId: string, turnId: string | null): void {
+    if (turnId) {
+      this.workerFinishCalledTurns.add(turnId);
+    }
+    this.workerFinishCalledThreads.add(workerThreadId);
+  }
+
+  registerPendingWorkerLaunch(request: PendingWorkerLaunchRequest): void {
+    if (request.reason === "untrusted_approval" && request.permissionId) {
+      this.untrustedWorkersByPermissionId.set(request.permissionId, request);
+      return;
+    }
+    if (!this.queuedWorkers.some((w) => w.workerThreadId === request.workerThreadId)) {
+      this.queuedWorkers.push(request);
+    }
+  }
+
+  async waitForTurnSettled(threadId: string, timeoutMs = 1_500): Promise<void> {
+    const active = this.activeTurns.get(threadId);
+    if (!active?.completionPromise) {
+      return;
+    }
+    await Promise.race([
+      active.completionPromise.catch(() => undefined),
+      new Promise<void>((resolveTimer) => {
+        const timer = setTimeout(resolveTimer, timeoutMs);
+        timer.unref();
+      }),
+    ]);
   }
 
   getActiveTurnCount(): number {
@@ -443,6 +634,10 @@ export class SessionManager {
       journalByTurn.set(row.turnId, list);
     }
 
+    const inFlightTurnPromises = [...this.activeTurns.values()]
+      .map((turnCtx) => turnCtx.completionPromise)
+      .filter((p): p is Promise<void> => p !== null);
+
     for (const turnCtx of [...this.activeTurns.values()]) {
       turnCtx.cancelled = true;
       const inflight = journalByTurn.get(turnCtx.turnId) ?? [];
@@ -479,13 +674,27 @@ export class SessionManager {
           // Turn may have just finished concurrently
         }
       }
-      this.journalDb.deleteByTurn(turnCtx.turnId);
+      this.safeDeleteJournalByTurn(turnCtx.turnId);
     }
     this.activeTurns.clear();
     this.pendingPermissions.clear();
 
-    // Step 4: Stop all process groups & close lifeline pipes
+    // Step 4: Stop all process groups & close lifeline pipes, then drain in-flight
+    // git worktree operations and turn teardowns before DBs & locks are released.
     await this.closeAllSessions();
+
+    const inFlightWorktrees = [...this.pendingWorktrees.values()];
+    const settleTargets: Promise<unknown>[] = [...inFlightWorktrees, ...inFlightTurnPromises];
+    if (settleTargets.length > 0) {
+      await Promise.race([
+        Promise.allSettled(settleTargets),
+        new Promise<void>((resolveTimer) => {
+          const timer = setTimeout(resolveTimer, 5_000);
+          timer.unref();
+        }),
+      ]);
+    }
+    await this.commandQueue.drain().catch(() => undefined);
     this.unsubscribeQueue();
   }
 
@@ -524,6 +733,16 @@ export class SessionManager {
     }
     this.sessions.clear();
     await Promise.all(stopPromises);
+    const inFlightWorktrees = [...this.pendingWorktrees.values()];
+    if (inFlightWorktrees.length > 0) {
+      await Promise.race([
+        Promise.allSettled(inFlightWorktrees),
+        new Promise<void>((resolveTimer) => {
+          const timer = setTimeout(resolveTimer, 2_000);
+          timer.unref();
+        }),
+      ]);
+    }
   }
 
   private async closeAllSessions(): Promise<void> {
@@ -559,6 +778,21 @@ export class SessionManager {
             });
           }
         }
+        const pendingUntrusted = this.untrustedWorkersByPermissionId.get(
+          event.payload.permissionId,
+        );
+        if (pendingUntrusted) {
+          this.untrustedWorkersByPermissionId.delete(event.payload.permissionId);
+          void this.handleUntrustedWorkerApproval(pendingUntrusted, event.payload.decision);
+        }
+      } else if (event.eventType === "WorkerFinished") {
+        this.markWorkerFinishCalled(event.payload.threadId, event.payload.turnId);
+        void this.tryPromoteQueuedWorkers(event.projectId);
+      } else if (event.eventType === "TurnCompleted" || event.eventType === "TurnFailed") {
+        const th = result.state.threads[event.payload.threadId];
+        if (th?.role === "worker") {
+          void this.tryPromoteQueuedWorkers(event.projectId);
+        }
       } else if (event.eventType === "TurnInterrupted" && result.command.type === "CancelTurn") {
         const turnCtx = this.activeTurns.get(event.payload.threadId);
         if (turnCtx && turnCtx.turnId === event.payload.turnId) {
@@ -569,6 +803,10 @@ export class SessionManager {
           if (session) {
             void session.client.cancel().catch(() => undefined);
           }
+        }
+        const th = result.state.threads[event.payload.threadId];
+        if (th?.role === "worker") {
+          void this.tryPromoteQueuedWorkers(event.projectId);
         }
       } else if (event.eventType === "ThreadEngineSwitched") {
         const { threadId, engine, model, effort } = event.payload;
@@ -596,37 +834,186 @@ export class SessionManager {
     }
   }
 
-  private startWorktreeCreation(
-    effect: Extract<OutboxEffect, { effectType: "CREATE_WORKTREE" }>,
-  ): void {
-    const { threadId, repoId, baseBranch } = effect.payload;
-    const projectId = effect.projectId;
-    this.mainDb.updateOutboxStatus(effect.id, "processing", null, this.now());
-
-    const promise = (async (): Promise<ThreadWorktreeInfo | null> => {
+  private async handleUntrustedWorkerApproval(
+    request: PendingWorkerLaunchRequest,
+    decision: "approved" | "denied",
+  ): Promise<void> {
+    if (this.shuttingDown) {
+      return;
+    }
+    if (decision === "denied") {
       try {
-        const state = this.commandQueue.getState();
-        const repo = state.repositories[repoId];
-        const thread = state.threads[threadId];
-        if (!repo || !thread || !existsSync(repo.rootPath)) {
-          this.mainDb.updateOutboxStatus(
-            effect.id,
-            "failed",
-            `Repository ${repoId} or thread ${threadId} unavailable`,
-            this.now(),
-          );
-          return null;
-        }
+        await this.commandQueue.enqueue({
+          source: "runtime",
+          command: {
+            type: "UpdateTaskStatus",
+            projectId: request.projectId,
+            taskId: request.taskId,
+            status: "cancelled",
+          },
+        });
+      } catch {
+        // ignore if task missing
+      }
+      return;
+    }
 
+    const state = this.commandQueue.getState();
+    const project = state.projects[request.projectId];
+    const repo = Object.values(state.repositories).find(
+      (r) => r.projectId === request.projectId && r.isPrimary,
+    );
+    if (repo && existsSync(repo.rootPath)) {
+      try {
+        const worker = state.threads[request.workerThreadId];
         const created = await this.gitWorktree.createWorktree({
           repoPath: repo.rootPath,
           repoId: repo.id,
           worktreesRoot: this.worktreesRoot,
-          projectId,
-          threadId,
-          slug: thread.title,
-          baseBranch,
+          projectId: request.projectId,
+          threadId: request.workerThreadId,
+          slug: worker?.title ?? "worker",
+          baseBranch: request.baseBranch ?? repo.defaultBaseBranch,
         });
+        await this.commandQueue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordWorktreeCreated",
+            projectId: request.projectId,
+            worktree: {
+              threadId: created.threadId,
+              repoId: created.repoId,
+              worktreePath: created.worktreePath,
+              branchName: created.branchName,
+              baseBranch: created.baseBranch,
+              baseCommit: created.baseCommit,
+            },
+          },
+        });
+      } catch {
+        // worktree creation is best-effort if repo path is non-git
+      }
+    }
+
+    const runningCount = Object.values(this.commandQueue.getState().threads).filter(
+      (t) => t.projectId === request.projectId && t.role === "worker" && t.status === "running",
+    ).length;
+    if (project && runningCount >= project.maxConcurrentWorkers) {
+      this.queuedWorkers.push({ ...request, reason: "queued", permissionId: null });
+      return;
+    }
+
+    await this.launchQueuedWorker(request);
+  }
+
+  private async tryPromoteQueuedWorkers(projectId: string): Promise<void> {
+    if (this.shuttingDown) {
+      return;
+    }
+    const state = this.commandQueue.getState();
+    const project = state.projects[projectId];
+    if (!project) {
+      return;
+    }
+    let runningCount = Object.values(state.threads).filter(
+      (t) => t.projectId === projectId && t.role === "worker" && t.status === "running",
+    ).length;
+
+    while (runningCount < project.maxConcurrentWorkers) {
+      const idx = this.queuedWorkers.findIndex((w) => w.projectId === projectId);
+      if (idx === -1) {
+        break;
+      }
+      const nextWorker = this.queuedWorkers.splice(idx, 1)[0];
+      if (!nextWorker) {
+        break;
+      }
+      runningCount += 1;
+      await this.launchQueuedWorker(nextWorker);
+    }
+  }
+
+  private async launchQueuedWorker(request: PendingWorkerLaunchRequest): Promise<void> {
+    try {
+      await this.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "UpdateTaskStatus",
+          projectId: request.projectId,
+          taskId: request.taskId,
+          status: "in_progress",
+        },
+      });
+    } catch {
+      // ignore if task already transitioned
+    }
+
+    try {
+      await this.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "SendPrompt",
+          projectId: request.projectId,
+          threadId: request.workerThreadId,
+          turnId: this.nextId(),
+          userMessageId: this.nextId(),
+          text: request.prompt,
+          triggerKind: "user",
+          trustLevel: "trusted",
+        },
+      });
+    } catch {
+      // ignore if thread was cancelled/removed concurrently
+    }
+  }
+
+  private startWorktreeCreation(
+    effect: Extract<OutboxEffect, { effectType: "CREATE_WORKTREE" }>,
+  ): void {
+    const { threadId, repoId, baseBranch, detached } = effect.payload;
+    const projectId = effect.projectId;
+    this.safeUpdateOutboxStatus(effect.id, "processing", null);
+
+    const promise = (async (): Promise<ThreadWorktreeInfo | null> => {
+      try {
+        if (this.shuttingDown) {
+          return null;
+        }
+        const state = this.commandQueue.getState();
+        const repo = state.repositories[repoId];
+        const thread = state.threads[threadId];
+        if (!repo || !thread || !existsSync(repo.rootPath)) {
+          this.safeUpdateOutboxStatus(
+            effect.id,
+            "failed",
+            `Repository ${repoId} or thread ${threadId} unavailable`,
+          );
+          return null;
+        }
+
+        const created =
+          detached || thread.role === "coordinator"
+            ? await this.gitWorktree.createCoordinatorReadOnlyWorktree({
+                repoPath: repo.rootPath,
+                repoId: repo.id,
+                worktreesRoot: this.worktreesRoot,
+                projectId,
+                threadId,
+                baseBranch,
+              })
+            : await this.gitWorktree.createWorktree({
+                repoPath: repo.rootPath,
+                repoId: repo.id,
+                worktreesRoot: this.worktreesRoot,
+                projectId,
+                threadId,
+                slug: thread.title,
+                baseBranch,
+              });
+
+        if (this.shuttingDown) {
+          return null;
+        }
 
         const worktree: ThreadWorktreeInfo = {
           threadId: created.threadId,
@@ -645,11 +1032,11 @@ export class SessionManager {
             worktree,
           },
         });
-        this.mainDb.updateOutboxStatus(effect.id, "done", null, this.now());
+        this.safeUpdateOutboxStatus(effect.id, "done", null);
         return worktree;
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
-        this.mainDb.updateOutboxStatus(effect.id, "failed", detail, this.now());
+        this.safeUpdateOutboxStatus(effect.id, "failed", detail);
         return null;
       } finally {
         this.pendingWorktrees.delete(threadId);
@@ -657,6 +1044,26 @@ export class SessionManager {
     })();
 
     this.pendingWorktrees.set(threadId, promise);
+  }
+
+  private safeUpdateOutboxStatus(
+    id: string,
+    status: "pending" | "processing" | "done" | "failed" | "abandoned",
+    lastError: string | null = null,
+  ): void {
+    try {
+      this.mainDb.updateOutboxStatus(id, status, lastError, this.now());
+    } catch {
+      // Ignore if DB already closed during shutdown/crash-test teardown
+    }
+  }
+
+  private safeDeleteJournalByTurn(turnId: string): void {
+    try {
+      this.journalDb.deleteByTurn(turnId);
+    } catch {
+      // Ignore if DB already closed during shutdown/crash-test teardown
+    }
   }
 
   private clearPendingPermissionsForTurn(turnId: string): void {
@@ -687,6 +1094,7 @@ export class SessionManager {
       }
       this.mainDb.deleteProcess(handle.shimmed.pid);
     }
+    this.udsMcpServer?.revokeThreadTokens(handle.threadId);
   }
 
   private startTurnExecution(effect: Extract<OutboxEffect, { effectType: "START_TURN" }>): void {
@@ -734,10 +1142,44 @@ export class SessionManager {
         throw new Error(`Thread ${threadId} not found`);
       }
 
-      const worktree = this.mainDb.getThreadWorktree(threadId);
+      const currentTurnRecord = state.turns[turnId];
+      let worktree = this.mainDb.getThreadWorktree(threadId);
       const repo = worktree
         ? state.repositories[worktree.repoId]
         : Object.values(state.repositories).find((r) => r.projectId === projectId && r.isPrimary);
+
+      // Coordinator Layer 2: ensure isolated detached-HEAD `coordinator-ro` worktree so main checkout is never touched
+      if (thread.role === "coordinator" && !worktree && repo && existsSync(repo.rootPath)) {
+        try {
+          const createdRo = await this.gitWorktree.createCoordinatorReadOnlyWorktree({
+            repoPath: repo.rootPath,
+            repoId: repo.id,
+            worktreesRoot: this.worktreesRoot,
+            projectId,
+            threadId,
+            baseBranch: repo.defaultBaseBranch,
+          });
+          const wtInfo: ThreadWorktreeInfo = {
+            threadId: createdRo.threadId,
+            repoId: createdRo.repoId,
+            worktreePath: createdRo.worktreePath,
+            branchName: null,
+            baseBranch: createdRo.baseBranch,
+            baseCommit: createdRo.baseCommit,
+          };
+          await this.commandQueue.enqueue({
+            source: "runtime",
+            command: {
+              type: "RecordWorktreeCreated",
+              projectId,
+              worktree: wtInfo,
+            },
+          });
+          worktree = wtInfo;
+        } catch {
+          // Non-git directory fallback
+        }
+      }
 
       const cwd =
         worktree && existsSync(worktree.worktreePath)
@@ -745,6 +1187,11 @@ export class SessionManager {
           : repo && existsSync(repo.rootPath)
             ? repo.rootPath
             : process.cwd();
+
+      // Clear any previous finish marker on this worker thread at start of a new turn
+      if (thread.role === "worker") {
+        this.workerFinishCalledThreads.delete(threadId);
+      }
 
       // Pre-turn invisible Git checkpoint (non-fatal if directory is not a git repo)
       let startCheckpointRef: string | null = null;
@@ -764,25 +1211,24 @@ export class SessionManager {
       }
 
       if (turnCtx.cancelled || this.shuttingDown) {
-        this.mainDb.updateOutboxStatus(
-          outboxId,
-          "abandoned",
-          "cancelled_before_dispatch",
-          this.now(),
-        );
+        this.safeUpdateOutboxStatus(outboxId, "abandoned", "cancelled_before_dispatch");
         return;
       }
 
       const session = await this.ensureSession(thread, cwd);
+      this.udsMcpServer?.updateThreadTurnContext(threadId, {
+        turnId,
+        trustLevel: currentTurnRecord?.trustLevel ?? "trusted",
+      });
 
       if (turnCtx.cancelled || this.shuttingDown) {
-        this.mainDb.updateOutboxStatus(
-          outboxId,
-          "abandoned",
-          "cancelled_before_dispatch",
-          this.now(),
-        );
+        this.safeUpdateOutboxStatus(outboxId, "abandoned", "cancelled_before_dispatch");
         return;
+      }
+
+      // Ensure any pending DeliverInboxBatch for this turn commits before composing prompt
+      if (this.inboxScheduler) {
+        await this.inboxScheduler.waitForTurnDelivery(turnId);
       }
 
       // Compose prompt (normal turn OR mandatory deterministic Rehydration Handoff Packet)
@@ -818,17 +1264,55 @@ export class SessionManager {
         },
       });
 
+      // Coordinator Layer 4: Wall-clock turn budget monitor (default 90s)
+      let wallClockTimer: ReturnType<typeof setTimeout> | null = null;
+      if (thread.role === "coordinator" && this.coordinatorTurnBudgetMs > 0) {
+        wallClockTimer = setTimeout(() => {
+          if (turnCtx.cancelled || turnCtx.finished || this.shuttingDown) {
+            return;
+          }
+          void this.commandQueue
+            .enqueue({
+              source: "runtime",
+              command: {
+                type: "RecordCoordinatorViolation",
+                projectId,
+                violationId: this.nextId(),
+                threadId,
+                turnId,
+                kind: "wall_clock_exceeded",
+                detail: `Coordinator turn ${turnId} exceeded wall-clock budget of ${this.coordinatorTurnBudgetMs}ms; delegate heavy work to Workers.`,
+              },
+            })
+            .catch(() => undefined);
+        }, this.coordinatorTurnBudgetMs);
+        wallClockTimer.unref();
+      }
+
       // Execute ACP session/prompt (streaming events are handled via handleAcpEvent)
-      const promptRes = await session.client.prompt({
-        prompt: composed.body,
-        timeoutMs: this.promptTimeoutMs,
-      });
+      let promptRes: Awaited<ReturnType<AcpSessionClient["prompt"]>>;
+      try {
+        promptRes = await session.client.prompt({
+          prompt: composed.body,
+          timeoutMs: this.promptTimeoutMs,
+        });
+      } finally {
+        if (wallClockTimer !== null) {
+          clearTimeout(wallClockTimer);
+          wallClockTimer = null;
+        }
+      }
 
       // Wait for all queued stream / tool / permission event commits to settle
       await turnCtx.eventChain;
 
       if (this.abortedForCrashTest) {
         return;
+      }
+
+      // Coordinator Layer 2 post-turn defense: inspect & auto-revert any dirty edits in coordinator-ro
+      if (thread.role === "coordinator" && repo && existsSync(cwd)) {
+        await this.enforceCoordinatorCleanWorktree(projectId, threadId, turnId, cwd);
       }
 
       const wasCancelled =
@@ -887,8 +1371,8 @@ export class SessionManager {
           }
         }
 
-        this.journalDb.deleteByTurn(turnId);
-        this.mainDb.updateOutboxStatus(outboxId, "done", null, this.now());
+        this.safeDeleteJournalByTurn(turnId);
+        this.safeUpdateOutboxStatus(outboxId, "done", null);
         return;
       }
 
@@ -959,8 +1443,26 @@ export class SessionManager {
         await this.detectAndPublishConflicts(projectId, repo);
       }
 
-      this.journalDb.deleteByTurn(turnId);
-      this.mainDb.updateOutboxStatus(outboxId, "done", null, this.now());
+      this.safeDeleteJournalByTurn(turnId);
+      this.safeUpdateOutboxStatus(outboxId, "done", null);
+
+      // Worker `finish` Auto-Nudge (docs/03 §2.3):
+      // If a Worker ends with `end_turn` without calling `finish`, dispatch ONE `finish_nudge` turn;
+      // if the nudge turn also ends without `finish`, mark `needs_input` and notify Coordinator.
+      if (
+        thread.role === "worker" &&
+        this.enableWorkerFinishNudge &&
+        promptRes.stopReason === "end_turn" &&
+        !this.shuttingDown
+      ) {
+        await this.handleWorkerEndTurnFinishCheck(
+          projectId,
+          threadId,
+          turnId,
+          currentTurnRecord?.triggerKind ?? "user",
+          currentTurnRecord?.trustLevel ?? "trusted",
+        );
+      }
     } catch (err) {
       await turnCtx.eventChain.catch(() => undefined);
 
@@ -969,8 +1471,8 @@ export class SessionManager {
       }
 
       if (turnCtx.cancelled || this.shuttingDown) {
-        this.journalDb.deleteByTurn(turnId);
-        this.mainDb.updateOutboxStatus(outboxId, "done", null, this.now());
+        this.safeDeleteJournalByTurn(turnId);
+        this.safeUpdateOutboxStatus(outboxId, "done", null);
         return;
       }
 
@@ -1001,8 +1503,96 @@ export class SessionManager {
         }
       }
 
-      this.journalDb.deleteByTurn(turnId);
-      this.mainDb.updateOutboxStatus(outboxId, "failed", errorDetail, this.now());
+      this.safeDeleteJournalByTurn(turnId);
+      this.safeUpdateOutboxStatus(outboxId, "failed", errorDetail);
+    }
+  }
+
+  private async enforceCoordinatorCleanWorktree(
+    projectId: string,
+    threadId: string,
+    turnId: string,
+    cwd: string,
+  ): Promise<void> {
+    try {
+      const check = await this.gitWorktree.inspectAndRevertDirtyWorktree(cwd);
+      if (check.dirty) {
+        await this.commandQueue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordCoordinatorViolation",
+            projectId,
+            violationId: this.nextId(),
+            threadId,
+            turnId,
+            kind: "dirty_worktree",
+            detail: `Coordinator left dirty changes in read-only worktree (${check.dirtyPaths.join(", ")}); changes were reverted via git checkout -- . && git clean -fd.`,
+            revertedFiles: check.dirtyPaths,
+          },
+        });
+      }
+    } catch {
+      // Best-effort if cwd is not a git worktree
+    }
+  }
+
+  private async handleWorkerEndTurnFinishCheck(
+    projectId: string,
+    threadId: string,
+    turnId: string,
+    triggerKind: "user" | "inbox" | "handover" | "subscription" | "finish_nudge",
+    trustLevel: "trusted" | "untrusted",
+  ): Promise<void> {
+    const latestThread = this.commandQueue.getState().threads[threadId];
+    const finishCalled =
+      this.workerFinishCalledTurns.has(turnId) ||
+      this.workerFinishCalledThreads.has(threadId) ||
+      latestThread?.status === "completed" ||
+      latestThread?.status === "blocked" ||
+      latestThread?.status === "needs_input";
+
+    if (finishCalled) {
+      return;
+    }
+
+    if (triggerKind !== "finish_nudge") {
+      try {
+        await this.commandQueue.enqueue({
+          source: "runtime",
+          command: {
+            type: "SendPrompt",
+            projectId,
+            threadId,
+            turnId: this.nextId(),
+            userMessageId: this.nextId(),
+            text: WORKER_FINISH_NUDGE_PROMPT,
+            triggerKind: "finish_nudge",
+            trustLevel,
+          },
+        });
+      } catch {
+        // Ignore if thread concurrently started another turn or closed
+      }
+      return;
+    }
+
+    // Second miss (nudge turn also ended without calling `finish`) -> escalate as needs_input + worker_question
+    try {
+      await this.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordWorkerFinished",
+          projectId,
+          workerThreadId: threadId,
+          turnId,
+          status: "needs_input",
+          summary:
+            "Worker ended turn without calling finish after automatic nudge; escalated for Coordinator review.",
+          nextSteps: "Inspect worker output and steer or cancel the worker.",
+        },
+      });
+    } catch {
+      // Ignore if thread concurrently updated
     }
   }
 
@@ -1023,7 +1613,13 @@ export class SessionManager {
 
       for (const wt of worktrees) {
         const th = state.threads[wt.threadId];
-        if (!th || th.projectId !== projectId || th.status === "archived") {
+        if (
+          !th ||
+          th.projectId !== projectId ||
+          th.role !== "worker" ||
+          wt.branchName === null ||
+          th.status === "archived"
+        ) {
           continue;
         }
         if (!baseCommit && wt.baseCommit) {
@@ -1098,7 +1694,13 @@ export class SessionManager {
     const previousTurn = priorTurns[priorTurns.length - 1];
     const previousTurnInterrupted = previousTurn?.status === "interrupted";
     const previousInterruptReason = previousTurn?.errorDetail ?? null;
-    const inboxSummaryLines = this.mainDb.listPendingInboxLines(thread.id);
+    const rawInboxLines = this.inboxScheduler
+      ? this.inboxScheduler.getInboxLinesForTurn(thread.id, turnId)
+      : this.mainDb.listPendingInboxLines(thread.id);
+    const priorityDirective = this.inboxScheduler?.consumePriorityDirective(turnId) ?? null;
+    const inboxSummaryLines = priorityDirective
+      ? [`[Priority] ${priorityDirective}`, ...rawInboxLines]
+      : rawInboxLines;
 
     let rehydrationPacket: string | null = null;
     if (session.needsRehydration) {
@@ -1289,8 +1891,40 @@ export class SessionManager {
       ...(desiredEffort ? { effort: desiredEffort } : {}),
     };
 
-    const { client, getShimmed } = this.createAcpClient(threadId, engine, cwd, spawnOptions);
+    const { client, getShimmed } = this.createAcpClient(
+      threadId,
+      thread.role,
+      engine,
+      cwd,
+      spawnOptions,
+    );
     const roleContractAppend = buildRoleContract(thread.role, this.contractVersion);
+
+    // Inject built-in `"anyprojects"` stdio<->UDS MCP server for BOTH Coordinator & Worker
+    // on both `session/new` AND `session/load` (docs/03 §2.1).
+    let mcpServers: readonly McpServerStdioConfig[] | undefined;
+    if (this.udsMcpServer) {
+      this.udsMcpServer.revokeThreadTokens(threadId);
+      const grant = this.udsMcpServer.issueCapabilityToken({
+        projectId: thread.projectId,
+        threadId,
+        role: thread.role,
+        trustLevel: "trusted",
+        turnId: null,
+      });
+      const spec = resolveMcpBridgeLaunchSpec({
+        controlSockPath: this.udsMcpServer.sockPath,
+        capabilityToken: grant.token,
+      });
+      mcpServers = [
+        {
+          name: spec.name,
+          command: spec.command,
+          args: spec.args,
+          env: spec.env,
+        },
+      ];
+    }
 
     let shimmedRef: ShimmedProcess | null = null;
 
@@ -1306,6 +1940,7 @@ export class SessionManager {
           await client.loadSession({
             sessionId: latestDbSession.acpSessionId,
             cwd,
+            ...(mcpServers !== undefined ? { mcpServers } : {}),
             systemPromptAppend,
             timeoutMs: this.initTimeoutMs,
           });
@@ -1348,6 +1983,7 @@ export class SessionManager {
 
       const newSessRes = await client.newSession({
         cwd,
+        ...(mcpServers !== undefined ? { mcpServers } : {}),
         systemPromptAppend,
         timeoutMs: this.initTimeoutMs,
       });
@@ -1433,6 +2069,7 @@ export class SessionManager {
 
   private createAcpClient(
     threadId: string,
+    role: ThreadRole,
     engine: EngineId,
     cwd: string,
     spawnOptions: EngineSpawnOptions,
@@ -1466,6 +2103,13 @@ export class SessionManager {
           return shimmed.child;
         };
 
+    // Layer 1 role profile env hints (Coordinator is strictly read-only)
+    const roleEnv: NodeJS.ProcessEnv = {
+      ...(this.extraEnv ?? {}),
+      ANYPROJECTS_ROLE: role,
+      ...(role === "coordinator" ? { ANYPROJECTS_READ_ONLY: "1" } : {}),
+    };
+
     const dynamicSpec = this.engineSpecFactory?.(engine, spawnOptions);
     const specOverride = dynamicSpec ?? this.engineSpecs[engine];
     const client = new AcpSessionClient({
@@ -1475,8 +2119,9 @@ export class SessionManager {
       spawnOptions,
       spawnStagger: this.spawnStagger,
       defaultRequestTimeoutMs: this.initTimeoutMs,
+      autoAllowMcpServers: [ANYPROJECTS_MCP_SERVER_NAME],
       ...(specOverride !== undefined ? { spec: specOverride } : {}),
-      ...(this.extraEnv !== undefined ? { env: this.extraEnv } : {}),
+      env: roleEnv,
     });
 
     return { client, getShimmed: () => shimmedRef };
@@ -1709,6 +2354,39 @@ export class SessionManager {
       }
 
       case "PermissionRequested": {
+        const thread = this.commandQueue.getState().threads[threadId];
+        const role: ThreadRole = thread?.role ?? "worker";
+        const worktree = this.mainDb.getThreadWorktree(threadId);
+        const policy = evaluatePermissionPolicy({
+          role,
+          toolName: event.toolName,
+          toolKind: event.toolKind,
+          rawInput: event.rawInput,
+          worktreePath: worktree?.worktreePath ?? null,
+        });
+
+        if (policy === "auto_allow") {
+          session.client.resolvePermission(event.requestId, { decision: "approved" });
+          break;
+        }
+
+        if (policy === "deny_coordinator") {
+          session.client.resolvePermission(event.requestId, { decision: "denied" });
+          await this.commandQueue.enqueue({
+            source: "runtime",
+            command: {
+              type: "RecordCoordinatorViolation",
+              projectId,
+              violationId: this.nextId(),
+              threadId,
+              turnId,
+              kind: "disallowed_tool",
+              detail: `Mechanically denied Coordinator tool "${event.toolName}" (kind=${event.toolKind}): ${summarizeInput(event.title, event.rawInput)}`,
+            },
+          });
+          break;
+        }
+
         const permissionId = this.nextId();
         this.pendingPermissions.set(permissionId, {
           permissionId,

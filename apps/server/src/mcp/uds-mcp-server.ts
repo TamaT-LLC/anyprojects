@@ -1,0 +1,1229 @@
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
+import { chmod, rm } from "node:fs/promises";
+import { createServer as createNetServer, type Server as NetServer, type Socket } from "node:net";
+import type {
+  EngineId,
+  InboxNotificationPointer,
+  McpUdsRequest,
+  McpUdsResponse,
+  SharedContextDocName,
+  SharedContextEntryDocName,
+  SharedContextProposalTargetDoc,
+  ThreadRole,
+  ThreadStatus,
+  TrustLevel,
+  WorkerFinishStatus,
+} from "@anyprojects/contracts";
+import {
+  ANYPROJECTS_MCP_PROTOCOL_VERSION,
+  ANYPROJECTS_MCP_SERVER_NAME,
+  ANYPROJECTS_MCP_SERVER_VERSION,
+  getServerInstructionsForRole,
+  getToolsForRole,
+  isToolAllowedForRole,
+} from "@anyprojects/mcp-bridge";
+import { ulid } from "ulid";
+import type { MainDb } from "../db/main-db.js";
+import type { GitWorktreeService } from "../git/worktree.js";
+import {
+  buildSpawnDedupKey,
+  isTurnActive,
+  OrchestratorError,
+} from "../orchestrator/state-machine.js";
+import type { CommandQueue } from "../runtime/command-queue.js";
+import { buildInboxPointer } from "../runtime/inbox-scheduler.js";
+
+const JSONRPC_INVALID_REQUEST = -32600;
+const JSONRPC_METHOD_NOT_FOUND = -32601;
+const JSONRPC_INVALID_PARAMS = -32602;
+const JSONRPC_UNAUTHORIZED = -32003;
+const JSONRPC_FORBIDDEN = -32004;
+const JSONRPC_INTERNAL_ERROR = -32603;
+
+const VALID_ENGINES = new Set<EngineId>(["claude", "codex", "antigravity", "grok"]);
+const VALID_CONTEXT_DOCS = new Set<SharedContextDocName>([
+  "goal",
+  "architecture",
+  "decisions",
+  "discoveries",
+]);
+const VALID_ENTRY_DOCS = new Set<SharedContextEntryDocName>(["decisions", "discoveries"]);
+const VALID_PROPOSAL_DOCS = new Set<SharedContextProposalTargetDoc>([
+  "architecture",
+  "decisions",
+  "discoveries",
+]);
+const VALID_FINISH_STATUSES = new Set<WorkerFinishStatus>(["done", "blocked", "needs_input"]);
+
+export interface CapabilityTokenGrant {
+  readonly token: string;
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly role: ThreadRole;
+  trustLevel: TrustLevel;
+  turnId: string | null;
+  readonly createdAt: number;
+}
+
+export interface PendingWorkerLaunchRequest {
+  readonly projectId: string;
+  readonly workerThreadId: string;
+  readonly taskId: string;
+  readonly prompt: string;
+  readonly baseBranch: string | null;
+  readonly reason: "queued" | "untrusted_approval";
+  readonly permissionId: string | null;
+}
+
+export interface UdsMcpServerOptions {
+  readonly sockPath: string;
+  readonly mainDb: MainDb;
+  readonly commandQueue: CommandQueue;
+  readonly gitWorktree: GitWorktreeService;
+  readonly getHealth?: () => Record<string, unknown>;
+  readonly getPendingNotifications?: (threadId: string) => readonly InboxNotificationPointer[];
+  readonly onWorkerFinishCalled?: (
+    workerThreadId: string,
+    turnId: string | null,
+    status: WorkerFinishStatus,
+  ) => void;
+  readonly onWorkerPendingLaunch?: (request: PendingWorkerLaunchRequest) => void;
+  readonly nextId?: () => string;
+  readonly now?: () => number;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function requireNonEmptyString(args: Record<string, unknown>, key: string): string {
+  const val = args[key];
+  if (typeof val !== "string" || val.trim().length === 0) {
+    throw new Error(`Invalid argument "${key}": expected non-empty string`);
+  }
+  return val;
+}
+
+function optionalString(args: Record<string, unknown>, key: string): string | undefined {
+  const val = args[key];
+  if (val === undefined || val === null) {
+    return undefined;
+  }
+  if (typeof val !== "string") {
+    throw new Error(`Invalid argument "${key}": expected string`);
+  }
+  return val;
+}
+
+function sha256Hex(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function makeToolResult(
+  payload: Record<string, unknown>,
+  isError = false,
+): Record<string, unknown> {
+  return {
+    content: [{ type: "text", text: JSON.stringify(payload) }],
+    structuredContent: payload,
+    isError,
+  };
+}
+
+/**
+ * Unix Domain Socket (`chmod 0600`) server hosting the built-in `"anyprojects"` MCP
+ * tunnel (`apps/mcp-bridge` `bridge-cli`) plus control socket health checks (`PING`/`HEALTH`).
+ *
+ * Security Invariant:
+ * - Every MCP call is authenticated by a server-issued 256-bit random capability token
+ *   resolved strictly to `{ projectId, threadId, role, trustLevel, turnId }`.
+ * - Agent-supplied `threadId` arguments are NEVER used as caller identity.
+ */
+export class UdsMcpServer {
+  readonly sockPath: string;
+  private readonly mainDb: MainDb;
+  private readonly commandQueue: CommandQueue;
+  private readonly gitWorktree: GitWorktreeService;
+  private readonly getHealth: () => Record<string, unknown>;
+  private readonly getPendingNotificationsOverride:
+    | ((threadId: string) => readonly InboxNotificationPointer[])
+    | undefined;
+  private onWorkerFinishCalled:
+    | ((workerThreadId: string, turnId: string | null, status: WorkerFinishStatus) => void)
+    | undefined;
+  private onWorkerPendingLaunch: ((request: PendingWorkerLaunchRequest) => void) | undefined;
+  private readonly nextId: () => string;
+  private readonly now: () => number;
+
+  private readonly tokens = new Map<string, CapabilityTokenGrant>();
+  private readonly tokensByThread = new Map<string, Set<string>>();
+  private server: NetServer | null = null;
+  private closed = false;
+
+  constructor(options: UdsMcpServerOptions) {
+    this.sockPath = options.sockPath;
+    this.mainDb = options.mainDb;
+    this.commandQueue = options.commandQueue;
+    this.gitWorktree = options.gitWorktree;
+    this.getHealth = options.getHealth ?? (() => ({ ok: true }));
+    this.getPendingNotificationsOverride = options.getPendingNotifications;
+    this.onWorkerFinishCalled = options.onWorkerFinishCalled;
+    this.onWorkerPendingLaunch = options.onWorkerPendingLaunch;
+    this.nextId = options.nextId ?? (() => ulid());
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  setWorkerFinishCallback(
+    cb: (workerThreadId: string, turnId: string | null, status: WorkerFinishStatus) => void,
+  ): void {
+    this.onWorkerFinishCalled = cb;
+  }
+
+  setWorkerPendingLaunchCallback(cb: (request: PendingWorkerLaunchRequest) => void): void {
+    this.onWorkerPendingLaunch = cb;
+  }
+
+  /**
+   * Issues a cryptographically random 256-bit capability token bound server-side to
+   * `(projectId, threadId, role, trustLevel, turnId)`.
+   */
+  issueCapabilityToken(params: {
+    readonly projectId: string;
+    readonly threadId: string;
+    readonly role: ThreadRole;
+    readonly trustLevel?: TrustLevel;
+    readonly turnId?: string | null;
+  }): CapabilityTokenGrant {
+    const token = randomBytes(32).toString("hex");
+    const grant: CapabilityTokenGrant = {
+      token,
+      projectId: params.projectId,
+      threadId: params.threadId,
+      role: params.role,
+      trustLevel: params.trustLevel ?? "trusted",
+      turnId: params.turnId ?? null,
+      createdAt: this.now(),
+    };
+    this.tokens.set(token, grant);
+    const set = this.tokensByThread.get(params.threadId) ?? new Set<string>();
+    set.add(token);
+    this.tokensByThread.set(params.threadId, set);
+    return grant;
+  }
+
+  /**
+   * Updates the active turnId & trustLevel for all tokens issued to `threadId`.
+   */
+  updateThreadTurnContext(
+    threadId: string,
+    context: { readonly turnId: string | null; readonly trustLevel?: TrustLevel },
+  ): void {
+    const tokenSet = this.tokensByThread.get(threadId);
+    if (!tokenSet) {
+      return;
+    }
+    for (const token of tokenSet) {
+      const grant = this.tokens.get(token);
+      if (grant) {
+        grant.turnId = context.turnId;
+        if (context.trustLevel !== undefined) {
+          grant.trustLevel = context.trustLevel;
+        }
+      }
+    }
+  }
+
+  resolveToken(token: string): CapabilityTokenGrant | undefined {
+    return this.tokens.get(token);
+  }
+
+  revokeToken(token: string): void {
+    const grant = this.tokens.get(token);
+    if (!grant) {
+      return;
+    }
+    this.tokens.delete(token);
+    const set = this.tokensByThread.get(grant.threadId);
+    if (set) {
+      set.delete(token);
+      if (set.size === 0) {
+        this.tokensByThread.delete(grant.threadId);
+      }
+    }
+  }
+
+  revokeThreadTokens(threadId: string): void {
+    const set = this.tokensByThread.get(threadId);
+    if (!set) {
+      return;
+    }
+    for (const token of set) {
+      this.tokens.delete(token);
+    }
+    this.tokensByThread.delete(threadId);
+  }
+
+  async start(): Promise<void> {
+    if (this.server) {
+      return;
+    }
+    if (existsSync(this.sockPath)) {
+      await rm(this.sockPath, { force: true });
+    }
+
+    const server = createNetServer((socket) => {
+      this.handleSocketConnection(socket);
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(this.sockPath, () => {
+        server.off("error", reject);
+        resolve();
+      });
+    });
+
+    await chmod(this.sockPath, 0o600);
+    this.server = server;
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    this.tokens.clear();
+    this.tokensByThread.clear();
+
+    if (this.server) {
+      const srv = this.server;
+      this.server = null;
+      await new Promise<void>((resolve) => {
+        srv.close(() => resolve());
+      });
+    }
+    if (existsSync(this.sockPath)) {
+      await rm(this.sockPath, { force: true });
+    }
+  }
+
+  /**
+   * Direct in-process dispatcher for a single `McpUdsRequest` (used by UDS socket handler and unit tests).
+   */
+  async handleRequest(req: McpUdsRequest): Promise<McpUdsResponse> {
+    const grant = typeof req.token === "string" ? this.tokens.get(req.token) : undefined;
+    if (!grant) {
+      return {
+        id: req.id,
+        error: {
+          code: JSONRPC_UNAUTHORIZED,
+          message: "Unauthorized: invalid or expired capability token",
+        },
+      };
+    }
+
+    try {
+      switch (req.method) {
+        case "initialize": {
+          return {
+            id: req.id,
+            result: {
+              protocolVersion: ANYPROJECTS_MCP_PROTOCOL_VERSION,
+              capabilities: {
+                tools: { listChanged: false },
+              },
+              serverInfo: {
+                name: ANYPROJECTS_MCP_SERVER_NAME,
+                version: ANYPROJECTS_MCP_SERVER_VERSION,
+              },
+              instructions: getServerInstructionsForRole(grant.role),
+            },
+          };
+        }
+
+        case "tools/list": {
+          return {
+            id: req.id,
+            result: {
+              tools: getToolsForRole(grant.role),
+            },
+          };
+        }
+
+        case "tools/call": {
+          const params = isPlainRecord(req.params) ? req.params : {};
+          const toolName = typeof params["name"] === "string" ? params["name"] : "";
+          const rawArgs = isPlainRecord(params["arguments"]) ? params["arguments"] : {};
+          if (!toolName) {
+            return {
+              id: req.id,
+              error: {
+                code: JSONRPC_INVALID_PARAMS,
+                message: 'Missing required parameter "name" in tools/call',
+              },
+            };
+          }
+          if (!isToolAllowedForRole(grant.role, toolName)) {
+            return {
+              id: req.id,
+              error: {
+                code: JSONRPC_FORBIDDEN,
+                message: `Tool "${toolName}" is not allowed for role "${grant.role}"`,
+              },
+            };
+          }
+
+          const result = await this.dispatchToolCall(grant, toolName, rawArgs);
+          return { id: req.id, result };
+        }
+
+        default: {
+          return {
+            id: req.id,
+            error: {
+              code: JSONRPC_METHOD_NOT_FOUND,
+              message: `Method not found: ${String(req.method)}`,
+            },
+          };
+        }
+      }
+    } catch (err) {
+      return {
+        id: req.id,
+        error: {
+          code: JSONRPC_INTERNAL_ERROR,
+          message: err instanceof Error ? err.message : String(err),
+        },
+      };
+    }
+  }
+
+  private handleSocketConnection(socket: Socket): void {
+    let buffer = "";
+    socket.setEncoding("utf8");
+
+    const writeLine = (payload: unknown): void => {
+      if (!socket.destroyed && socket.writable) {
+        socket.write(`${JSON.stringify(payload)}\n`);
+      }
+    };
+
+    const processLine = async (rawLine: string): Promise<void> => {
+      const line = rawLine.trim();
+      if (line.length === 0) {
+        return;
+      }
+      if (line === "PING" || line === "HEALTH") {
+        writeLine(this.getHealth());
+        return;
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        writeLine({
+          id: null,
+          error: { code: JSONRPC_INVALID_REQUEST, message: "Malformed JSON request" },
+        });
+        return;
+      }
+
+      if (
+        !isPlainRecord(parsed) ||
+        typeof parsed["method"] !== "string" ||
+        typeof parsed["token"] !== "string"
+      ) {
+        writeLine({
+          id: isPlainRecord(parsed) ? (parsed["id"] ?? null) : null,
+          error: { code: JSONRPC_INVALID_REQUEST, message: "Invalid McpUdsRequest envelope" },
+        });
+        return;
+      }
+
+      const request: McpUdsRequest = {
+        id:
+          typeof parsed["id"] === "string" ||
+          typeof parsed["id"] === "number" ||
+          parsed["id"] === null
+            ? parsed["id"]
+            : null,
+        token: parsed["token"],
+        method: parsed["method"] as McpUdsRequest["method"],
+        ...(isPlainRecord(parsed["params"]) ? { params: parsed["params"] } : {}),
+      };
+
+      const response = await this.handleRequest(request);
+      writeLine(response);
+    };
+
+    socket.on("data", (chunk: string) => {
+      buffer += chunk;
+      let nl = buffer.indexOf("\n");
+      while (nl !== -1) {
+        const line = buffer.slice(0, nl);
+        buffer = buffer.slice(nl + 1);
+        void processLine(line);
+        nl = buffer.indexOf("\n");
+      }
+    });
+
+    socket.on("error", () => {
+      // Ignore transient client disconnects
+    });
+  }
+
+  private attachCoordinatorNotifications(
+    grant: CapabilityTokenGrant,
+    payload: Record<string, unknown>,
+  ): Record<string, unknown> {
+    if (grant.role !== "coordinator") {
+      return payload;
+    }
+    const pending = this.getPendingNotifications(grant.threadId);
+    if (pending.length === 0) {
+      return payload;
+    }
+    return {
+      ...payload,
+      _pendingNotifications: pending,
+    };
+  }
+
+  private getPendingNotifications(threadId: string): readonly InboxNotificationPointer[] {
+    if (this.getPendingNotificationsOverride) {
+      return this.getPendingNotificationsOverride(threadId);
+    }
+    const state = this.commandQueue.getState();
+    return Object.values(state.inboxItems)
+      .filter((item) => item.threadId === threadId && item.status === "pending")
+      .sort((a, b) => a.createdSeq - b.createdSeq)
+      .map(buildInboxPointer);
+  }
+
+  private async dispatchToolCall(
+    grant: CapabilityTokenGrant,
+    toolName: string,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    try {
+      const payload = await this.executeTool(grant, toolName, args);
+      return makeToolResult(this.attachCoordinatorNotifications(grant, payload), false);
+    } catch (err) {
+      if (err instanceof OrchestratorError) {
+        const errorPayload: Record<string, unknown> = {
+          error: err.code,
+          message: err.message,
+          ...(err.details ?? {}),
+        };
+        return makeToolResult(this.attachCoordinatorNotifications(grant, errorPayload), true);
+      }
+      const errorPayload: Record<string, unknown> = {
+        error: "TOOL_EXECUTION_ERROR",
+        message: err instanceof Error ? err.message : String(err),
+      };
+      return makeToolResult(this.attachCoordinatorNotifications(grant, errorPayload), true);
+    }
+  }
+
+  private async executeTool(
+    grant: CapabilityTokenGrant,
+    toolName: string,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    switch (toolName) {
+      case "spawn_worker":
+        return this.handleSpawnWorker(grant, args);
+      case "fork_arena":
+        return this.handleForkArena(grant, args);
+      case "list_workers":
+        return this.handleListWorkers(grant, args);
+      case "inspect_worker":
+        return this.handleInspectWorker(grant, args);
+      case "steer_worker":
+        return this.handleSteerWorker(grant, args);
+      case "cancel_worker":
+        return this.handleCancelWorker(grant, args);
+      case "git_summary":
+        return this.handleGitSummary(grant, args);
+      case "read_shared_context":
+        return this.handleReadSharedContext(grant, args);
+      case "append_context_entry":
+        return this.handleAppendContextEntry(grant, args);
+      case "replace_context_section":
+        return this.handleReplaceContextSection(grant, args);
+      case "review_context_proposals":
+        return this.handleReviewContextProposals(grant, args);
+      case "finish":
+        return this.handleWorkerFinish(grant, args);
+      case "checkpoint":
+        return this.handleWorkerCheckpoint(grant, args);
+      case "propose_context_update":
+        return this.handleProposeContextUpdate(grant, args);
+      default:
+        throw new OrchestratorError("FORBIDDEN", `Unknown MCP tool "${toolName}"`);
+    }
+  }
+
+  private resolveCoordinatorTurnId(grant: CapabilityTokenGrant): string {
+    if (grant.turnId) {
+      return grant.turnId;
+    }
+    const state = this.commandQueue.getState();
+    const activeTurn = Object.values(state.turns).find(
+      (t) => t.threadId === grant.threadId && isTurnActive(t.status),
+    );
+    return activeTurn?.id ?? `mcp-turn-${this.nextId()}`;
+  }
+
+  private async handleSpawnWorker(
+    grant: CapabilityTokenGrant,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const taskTitle = requireNonEmptyString(args, "taskTitle");
+    const prompt = requireNonEmptyString(args, "prompt");
+    const rawEngine = optionalString(args, "engine");
+    const model = optionalString(args, "model") ?? null;
+    const effort = optionalString(args, "effort") ?? null;
+    const baseBranch = optionalString(args, "baseBranch") ?? null;
+
+    let engine: EngineId | undefined;
+    if (rawEngine !== undefined) {
+      if (!VALID_ENGINES.has(rawEngine as EngineId)) {
+        throw new Error(`Invalid engine "${rawEngine}"`);
+      }
+      engine = rawEngine as EngineId;
+    }
+
+    const coordinatorTurnId = this.resolveCoordinatorTurnId(grant);
+    const promptHash = sha256Hex(prompt);
+    const dedupKey = buildSpawnDedupKey(grant.projectId, coordinatorTurnId, taskTitle, promptHash);
+
+    const existingBefore = this.commandQueue.getState().spawnDedupKeys[dedupKey];
+    if (existingBefore) {
+      return {
+        workerThreadId: existingBefore.workerThreadId,
+        taskId: existingBefore.taskId,
+        status: existingBefore.status,
+        deduplicated: true,
+        ...(existingBefore.permissionId ? { permissionId: existingBefore.permissionId } : {}),
+      };
+    }
+
+    const workerThreadId = this.nextId();
+    const taskId = this.nextId();
+    const initialTurnId = this.nextId();
+    const initialUserMessageId = this.nextId();
+    const permissionId = this.nextId();
+
+    const result = await this.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "SpawnWorkerFromMcp",
+        projectId: grant.projectId,
+        coordinatorThreadId: grant.threadId,
+        coordinatorTurnId,
+        callerRole: grant.role,
+        trustLevel: grant.trustLevel,
+        workerThreadId,
+        taskId,
+        initialTurnId,
+        initialUserMessageId,
+        taskTitle,
+        prompt,
+        promptHash,
+        ...(engine !== undefined ? { engine } : {}),
+        model,
+        effort,
+        baseBranch,
+        origin: "spawned",
+        permissionId,
+      },
+    });
+
+    const entry = result.state.spawnDedupKeys[dedupKey];
+    const finalWorkerId = entry?.workerThreadId ?? workerThreadId;
+    const finalTaskId = entry?.taskId ?? taskId;
+    const finalStatus = entry?.status ?? result.state.threads[finalWorkerId]?.status ?? "running";
+    const finalPermId = entry?.permissionId ?? null;
+    const deduplicated = result.events.length === 0;
+
+    if (!deduplicated && (finalStatus === "queued" || finalStatus === "awaiting_permission")) {
+      this.onWorkerPendingLaunch?.({
+        projectId: grant.projectId,
+        workerThreadId: finalWorkerId,
+        taskId: finalTaskId,
+        prompt,
+        baseBranch,
+        reason: finalStatus === "awaiting_permission" ? "untrusted_approval" : "queued",
+        permissionId: finalPermId,
+      });
+    }
+
+    return {
+      workerThreadId: finalWorkerId,
+      taskId: finalTaskId,
+      status: finalStatus,
+      deduplicated,
+      ...(finalPermId ? { permissionId: finalPermId } : {}),
+    };
+  }
+
+  private async handleForkArena(
+    grant: CapabilityTokenGrant,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const taskTitle = requireNonEmptyString(args, "taskTitle");
+    const prompt = requireNonEmptyString(args, "prompt");
+    const baseBranch = optionalString(args, "baseBranch") ?? null;
+    const rawEngines = args["engines"];
+
+    if (!Array.isArray(rawEngines) || rawEngines.length === 0) {
+      throw new Error('Invalid argument "engines": expected non-empty array of engine IDs');
+    }
+    const engines: EngineId[] = [];
+    for (const item of rawEngines) {
+      if (typeof item !== "string" || !VALID_ENGINES.has(item as EngineId)) {
+        throw new Error(`Invalid engine in "engines": ${String(item)}`);
+      }
+      engines.push(item as EngineId);
+    }
+
+    const arenaGroupId = this.nextId();
+    const coordinatorTurnId = this.resolveCoordinatorTurnId(grant);
+    const workerThreadIds: string[] = [];
+    const tasks: Array<{
+      readonly workerThreadId: string;
+      readonly taskId: string;
+      readonly engine: EngineId;
+      readonly status: ThreadStatus;
+    }> = [];
+
+    for (let idx = 0; idx < engines.length; idx += 1) {
+      const engine = engines[idx] as EngineId;
+      const workerThreadId = this.nextId();
+      const taskId = this.nextId();
+      const initialTurnId = this.nextId();
+      const initialUserMessageId = this.nextId();
+      const permissionId = this.nextId();
+      const titled = `${taskTitle} [${engine}]`;
+      const promptHash = sha256Hex(`${arenaGroupId}:${idx}:${engine}:${prompt}`);
+
+      const res = await this.commandQueue.enqueue({
+        source: "external",
+        command: {
+          type: "SpawnWorkerFromMcp",
+          projectId: grant.projectId,
+          coordinatorThreadId: grant.threadId,
+          coordinatorTurnId,
+          callerRole: grant.role,
+          trustLevel: grant.trustLevel,
+          workerThreadId,
+          taskId,
+          initialTurnId,
+          initialUserMessageId,
+          taskTitle: titled,
+          prompt,
+          promptHash,
+          engine,
+          baseBranch,
+          origin: "arena",
+          arenaGroupId,
+          permissionId,
+        },
+      });
+
+      const status = res.state.threads[workerThreadId]?.status ?? "running";
+      if (status === "queued" || status === "awaiting_permission") {
+        this.onWorkerPendingLaunch?.({
+          projectId: grant.projectId,
+          workerThreadId,
+          taskId,
+          prompt,
+          baseBranch,
+          reason: status === "awaiting_permission" ? "untrusted_approval" : "queued",
+          permissionId: status === "awaiting_permission" ? permissionId : null,
+        });
+      }
+
+      workerThreadIds.push(workerThreadId);
+      tasks.push({ workerThreadId, taskId, engine, status });
+    }
+
+    return {
+      arenaGroupId,
+      workerThreadIds,
+      tasks,
+    };
+  }
+
+  private handleListWorkers(
+    grant: CapabilityTokenGrant,
+    args: Record<string, unknown>,
+  ): Record<string, unknown> {
+    const statusFilter = optionalString(args, "statusFilter");
+    const state = this.commandQueue.getState();
+    const workers = Object.values(state.threads)
+      .filter((t) => {
+        if (t.projectId !== grant.projectId || t.role !== "worker") {
+          return false;
+        }
+        if (statusFilter && t.status !== statusFilter) {
+          return false;
+        }
+        return true;
+      })
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .map((t) => ({
+        workerThreadId: t.id,
+        title: t.title,
+        engine: t.preferredEngine,
+        status: t.status,
+        revision: t.revision,
+        arenaGroupId: t.arenaGroupId,
+        latestCheckpointSummary: t.latestCheckpointSummary,
+        finishSummary: t.finishSummary,
+        conflictThreadIds: t.conflictThreadIds,
+        hasConflicts: t.conflictThreadIds.length > 0,
+      }));
+
+    return { workers };
+  }
+
+  private async handleInspectWorker(
+    grant: CapabilityTokenGrant,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const workerThreadId = requireNonEmptyString(args, "workerThreadId");
+    const includeDiffStat = args["includeDiffStat"] === true;
+
+    const state = this.commandQueue.getState();
+    const worker = state.threads[workerThreadId];
+    if (!worker || worker.projectId !== grant.projectId || worker.role !== "worker") {
+      throw new OrchestratorError(
+        "NOT_FOUND",
+        `Worker thread ${workerThreadId} not found in project ${grant.projectId}`,
+      );
+    }
+
+    const recentMessages = this.mainDb
+      .listMessagesForThread(workerThreadId)
+      .slice(-5)
+      .map((m) => ({
+        id: m.id,
+        role: m.role,
+        status: m.status,
+        excerpt: m.text.length > 400 ? `${m.text.slice(0, 400)}…` : m.text,
+      }));
+
+    let diffStat: { readonly stat: string; readonly changedFiles: readonly string[] } | undefined;
+    if (includeDiffStat) {
+      const worktree = this.mainDb.getThreadWorktree(workerThreadId);
+      const repo = worktree
+        ? state.repositories[worktree.repoId]
+        : Object.values(state.repositories).find(
+            (r) => r.projectId === grant.projectId && r.isPrimary,
+          );
+      if (repo && existsSync(repo.rootPath)) {
+        const baseCommit = worktree?.baseCommit ?? repo.defaultBaseBranch;
+        const headRef = worker.latestCheckpointRef ?? worktree?.branchName ?? "HEAD";
+        try {
+          diffStat = await this.gitWorktree.getDiffStat({
+            repoPath: repo.rootPath,
+            baseCommit,
+            headRef,
+          });
+        } catch {
+          diffStat = { stat: "", changedFiles: [] };
+        }
+      }
+    }
+
+    return {
+      workerThreadId: worker.id,
+      title: worker.title,
+      engine: worker.preferredEngine,
+      status: worker.status,
+      revision: worker.revision,
+      finishSummary: worker.finishSummary,
+      finishNextSteps: worker.finishNextSteps,
+      latestCheckpointSummary: worker.latestCheckpointSummary,
+      latestCheckpointRef: worker.latestCheckpointRef,
+      conflictThreadIds: worker.conflictThreadIds,
+      recentMessages,
+      ...(diffStat !== undefined ? { diffStat } : {}),
+    };
+  }
+
+  private async handleSteerWorker(
+    grant: CapabilityTokenGrant,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const workerThreadId = requireNonEmptyString(args, "workerThreadId");
+    const feedbackPrompt = requireNonEmptyString(args, "feedbackPrompt");
+
+    const state = this.commandQueue.getState();
+    const worker = state.threads[workerThreadId];
+    if (!worker || worker.projectId !== grant.projectId || worker.role !== "worker") {
+      throw new OrchestratorError(
+        "NOT_FOUND",
+        `Worker thread ${workerThreadId} not found in project ${grant.projectId}`,
+      );
+    }
+
+    const turnId = this.nextId();
+    const userMessageId = this.nextId();
+
+    await this.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "SendPrompt",
+        projectId: grant.projectId,
+        threadId: workerThreadId,
+        turnId,
+        userMessageId,
+        text: feedbackPrompt,
+        triggerKind: "user",
+        trustLevel: grant.trustLevel,
+      },
+    });
+
+    const assignedTask = Object.values(this.commandQueue.getState().tasks).find(
+      (t) => t.projectId === grant.projectId && t.assignedThreadId === workerThreadId,
+    );
+    if (assignedTask && assignedTask.status === "review") {
+      await this.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "UpdateTaskStatus",
+          projectId: grant.projectId,
+          taskId: assignedTask.id,
+          status: "in_progress",
+        },
+      });
+    }
+
+    return {
+      workerThreadId,
+      turnId,
+      status: "running",
+    };
+  }
+
+  private async handleCancelWorker(
+    grant: CapabilityTokenGrant,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const workerThreadId = requireNonEmptyString(args, "workerThreadId");
+    const reason = requireNonEmptyString(args, "reason");
+
+    const state = this.commandQueue.getState();
+    const worker = state.threads[workerThreadId];
+    if (!worker || worker.projectId !== grant.projectId || worker.role !== "worker") {
+      throw new OrchestratorError(
+        "NOT_FOUND",
+        `Worker thread ${workerThreadId} not found in project ${grant.projectId}`,
+      );
+    }
+
+    const activeTurn = Object.values(state.turns).find(
+      (t) => t.threadId === workerThreadId && isTurnActive(t.status),
+    );
+    if (!activeTurn) {
+      return {
+        workerThreadId,
+        cancelled: false,
+        turnId: null,
+        reason,
+      };
+    }
+
+    await this.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "CancelTurn",
+        projectId: grant.projectId,
+        threadId: workerThreadId,
+        turnId: activeTurn.id,
+        reason,
+      },
+    });
+
+    return {
+      workerThreadId,
+      cancelled: true,
+      turnId: activeTurn.id,
+      reason,
+    };
+  }
+
+  private async handleGitSummary(
+    grant: CapabilityTokenGrant,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const refRange = optionalString(args, "refRange");
+    const rawMaxCommits = args["maxCommits"];
+    const maxCommits =
+      typeof rawMaxCommits === "number" && Number.isFinite(rawMaxCommits)
+        ? rawMaxCommits
+        : undefined;
+
+    const state = this.commandQueue.getState();
+    const repo = Object.values(state.repositories).find(
+      (r) => r.projectId === grant.projectId && r.isPrimary,
+    );
+    if (!repo || !existsSync(repo.rootPath)) {
+      throw new OrchestratorError(
+        "NOT_FOUND",
+        `Primary repository not found for project ${grant.projectId}`,
+      );
+    }
+
+    const summary = await this.gitWorktree.getGitSummary({
+      repoPath: repo.rootPath,
+      ...(refRange !== undefined ? { refRange } : {}),
+      ...(maxCommits !== undefined ? { maxCommits } : {}),
+    });
+
+    return {
+      log: summary.log,
+      diffStat: summary.diffStat,
+      statusShort: summary.statusShort,
+    };
+  }
+
+  private handleReadSharedContext(
+    grant: CapabilityTokenGrant,
+    args: Record<string, unknown>,
+  ): Record<string, unknown> {
+    const docName = requireNonEmptyString(args, "docName") as SharedContextDocName;
+    if (!VALID_CONTEXT_DOCS.has(docName)) {
+      throw new Error(`Invalid docName "${docName}"`);
+    }
+
+    const shared =
+      this.commandQueue.getState().sharedContextByProject[grant.projectId] ??
+      this.mainDb.readSharedContext(grant.projectId);
+    const doc = shared.docs[docName];
+
+    if (docName === "goal" || docName === "architecture") {
+      return {
+        docName,
+        version: doc?.version ?? 0,
+        overallVersion: shared.overallVersion,
+        sections: doc?.sections ?? [],
+      };
+    }
+
+    const entries = shared.entries.filter((e) => e.docName === docName);
+    return {
+      docName,
+      version: doc?.version ?? 0,
+      overallVersion: shared.overallVersion,
+      entries,
+    };
+  }
+
+  private async handleAppendContextEntry(
+    grant: CapabilityTokenGrant,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const docName = requireNonEmptyString(args, "docName") as SharedContextEntryDocName;
+    if (!VALID_ENTRY_DOCS.has(docName)) {
+      throw new Error(`Invalid docName "${docName}": expected "decisions" or "discoveries"`);
+    }
+    const title = requireNonEmptyString(args, "title");
+    const body = requireNonEmptyString(args, "body");
+    const entryId = this.nextId();
+
+    const res = await this.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "AppendContextEntry",
+        projectId: grant.projectId,
+        entryId,
+        docName,
+        authorRole: grant.role,
+        sourceThreadId: grant.threadId,
+        title,
+        body,
+      },
+    });
+
+    const shared = res.state.sharedContextByProject[grant.projectId];
+    return {
+      entryId,
+      docName,
+      docVersion: shared?.docs[docName]?.version ?? 1,
+      contextVersion: shared?.overallVersion ?? 1,
+    };
+  }
+
+  private async handleReplaceContextSection(
+    grant: CapabilityTokenGrant,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const docName = requireNonEmptyString(args, "docName");
+    if (docName !== "goal" && docName !== "architecture") {
+      throw new Error(`Invalid docName "${docName}": expected "architecture"`);
+    }
+    const sectionId = requireNonEmptyString(args, "sectionId");
+    const heading = requireNonEmptyString(args, "heading");
+    const body = requireNonEmptyString(args, "body");
+    const expectedVersion = args["expectedVersion"];
+    if (typeof expectedVersion !== "number" || !Number.isInteger(expectedVersion)) {
+      throw new Error('Invalid argument "expectedVersion": expected integer');
+    }
+
+    const res = await this.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "ReplaceContextSection",
+        projectId: grant.projectId,
+        docName,
+        sectionId,
+        heading,
+        body,
+        expectedVersion,
+        actorRole: grant.role,
+      },
+    });
+
+    const shared = res.state.sharedContextByProject[grant.projectId];
+    return {
+      docName,
+      sectionId,
+      version: shared?.docs[docName]?.version ?? expectedVersion + 1,
+      contextVersion: shared?.overallVersion ?? 1,
+    };
+  }
+
+  private async handleReviewContextProposals(
+    grant: CapabilityTokenGrant,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const proposalId = requireNonEmptyString(args, "proposalId");
+    const decision = requireNonEmptyString(args, "decision");
+    if (decision !== "accept" && decision !== "reject") {
+      throw new Error(`Invalid decision "${decision}": expected "accept" or "reject"`);
+    }
+
+    const res = await this.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "ReviewContextProposal",
+        projectId: grant.projectId,
+        proposalId,
+        decision,
+        reviewerRole: grant.role,
+        reviewerThreadId: grant.threadId,
+      },
+    });
+
+    const shared = res.state.sharedContextByProject[grant.projectId];
+    return {
+      proposalId,
+      decision,
+      status: decision === "accept" ? "accepted" : "rejected",
+      contextVersion: shared?.overallVersion ?? 0,
+    };
+  }
+
+  private async handleWorkerFinish(
+    grant: CapabilityTokenGrant,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const status = requireNonEmptyString(args, "status") as WorkerFinishStatus;
+    if (!VALID_FINISH_STATUSES.has(status)) {
+      throw new Error(`Invalid finish status "${status}"`);
+    }
+    const summary = requireNonEmptyString(args, "summary");
+    const nextSteps = optionalString(args, "nextSteps") ?? null;
+
+    await this.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "RecordWorkerFinished",
+        projectId: grant.projectId,
+        workerThreadId: grant.threadId,
+        turnId: grant.turnId,
+        status,
+        summary,
+        nextSteps,
+      },
+    });
+
+    this.onWorkerFinishCalled?.(grant.threadId, grant.turnId, status);
+
+    return {
+      ok: true,
+      workerThreadId: grant.threadId,
+      status,
+      summary,
+      ...(nextSteps !== null ? { nextSteps } : {}),
+    };
+  }
+
+  private async handleWorkerCheckpoint(
+    grant: CapabilityTokenGrant,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const summary = requireNonEmptyString(args, "summary");
+    const nextSteps = requireNonEmptyString(args, "nextSteps");
+
+    await this.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "RecordWorkerCheckpoint",
+        projectId: grant.projectId,
+        workerThreadId: grant.threadId,
+        turnId: grant.turnId,
+        summary,
+        nextSteps,
+      },
+    });
+
+    return {
+      ok: true,
+      workerThreadId: grant.threadId,
+      summary,
+      nextSteps,
+    };
+  }
+
+  private async handleProposeContextUpdate(
+    grant: CapabilityTokenGrant,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const targetDoc = requireNonEmptyString(args, "targetDoc") as SharedContextProposalTargetDoc;
+    if (!VALID_PROPOSAL_DOCS.has(targetDoc)) {
+      throw new Error(
+        `Invalid targetDoc "${targetDoc}": expected "architecture", "decisions", or "discoveries"`,
+      );
+    }
+    const title = requireNonEmptyString(args, "title");
+    const body = requireNonEmptyString(args, "body");
+    const proposalId = this.nextId();
+
+    await this.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "ProposeContextUpdate",
+        projectId: grant.projectId,
+        proposalId,
+        workerThreadId: grant.threadId,
+        targetDoc,
+        title,
+        body,
+      },
+    });
+
+    return {
+      ok: true,
+      proposalId,
+      targetDoc,
+      status: "pending",
+    };
+  }
+}

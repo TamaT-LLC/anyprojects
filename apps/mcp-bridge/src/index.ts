@@ -1,8 +1,5 @@
 import type { ThreadRole } from "@anyprojects/contracts";
 
-export const CAPABILITY_TOKEN_ENV = "ANYPROJECTS_CAP_TOKEN";
-export const CONTROL_SOCKET_ENV = "ANYPROJECTS_CONTROL_SOCK";
-
 export interface BridgeIdentity {
   readonly threadId: string;
   readonly role: ThreadRole;
@@ -15,6 +12,30 @@ export {
   type FileLockHandle,
   tryAcquireFileLock,
 } from "./flock.js";
+export {
+  CAPABILITY_TOKEN_ENV,
+  CONTROL_SOCKET_ENV,
+  type McpBridgeLaunchSpec,
+  type ResolveMcpBridgeLaunchSpecOptions,
+  resolveMcpBridgeCliPath,
+  resolveMcpBridgeLaunchSpec,
+} from "./mcp-bridge.js";
+export {
+  ANYPROJECTS_MCP_PROTOCOL_VERSION,
+  ANYPROJECTS_MCP_SERVER_NAME,
+  ANYPROJECTS_MCP_SERVER_VERSION,
+  COORDINATOR_TOOL_NAMES,
+  COORDINATOR_TOOLS,
+  getServerInstructionsForRole,
+  getToolsForRole,
+  isToolAllowedForRole,
+  type McpFlatScalarType,
+  type McpToolDefinition,
+  type McpToolInputSchema,
+  type McpToolPropertySchema,
+  WORKER_TOOL_NAMES,
+  WORKER_TOOLS,
+} from "./mcp-catalog.js";
 export {
   inspectProcess,
   killProcessTarget,

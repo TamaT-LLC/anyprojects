@@ -1,11 +1,17 @@
 import type { ClientCommandPayload } from "./commands.js";
 import type {
   BtwChipItem,
+  CoordinatorViolation,
   MessageItem,
   Permission,
   Project,
   ProjectRepository,
   PullRequestInfo,
+  SharedContextDoc,
+  SharedContextEntry,
+  SharedContextProposal,
+  SharedContextState,
+  TaskItem,
   Thread,
   ThreadConflictInfo,
   ThreadDiffPayload,
@@ -41,7 +47,62 @@ export type ProjectionOp =
       readonly threadId: string;
       readonly conflicts: readonly ThreadConflictInfo[];
     }
-  | { readonly op: "pr.created"; readonly pr: PullRequestInfo };
+  | { readonly op: "pr.created"; readonly pr: PullRequestInfo }
+  | { readonly op: "task.upserted"; readonly task: TaskItem }
+  | {
+      readonly op: "context.docUpdated";
+      readonly doc: SharedContextDoc;
+      readonly overallVersion: number;
+    }
+  | {
+      readonly op: "context.entryAppended";
+      readonly entry: SharedContextEntry;
+      readonly docVersion: number;
+      readonly overallVersion: number;
+    }
+  | {
+      readonly op: "context.proposalUpserted";
+      readonly proposal: SharedContextProposal;
+    }
+  | {
+      readonly op: "inbox.summaryUpdated";
+      readonly threadId: string;
+      readonly pendingCount: number;
+    }
+  | {
+      readonly op: "autonomous.changed";
+      readonly paused: boolean;
+      readonly consecutiveTurns: number;
+      readonly maxAutonomousTurns?: number;
+      readonly reason?: string;
+    }
+  | {
+      readonly op: "coordinator.violationRecorded";
+      readonly violation: CoordinatorViolation;
+    };
+
+export type McpUdsMethod = "initialize" | "tools/list" | "tools/call";
+
+export type McpJsonRpcId = string | number | null;
+
+export interface McpUdsRequest {
+  readonly id: McpJsonRpcId;
+  readonly token: string;
+  readonly method: McpUdsMethod;
+  readonly params?: Readonly<Record<string, unknown>>;
+}
+
+export interface McpUdsError {
+  readonly code: number;
+  readonly message: string;
+  readonly data?: unknown;
+}
+
+export interface McpUdsResponse {
+  readonly id: McpJsonRpcId;
+  readonly result?: unknown;
+  readonly error?: McpUdsError;
+}
 
 export interface SafeModeState {
   readonly active: boolean;
@@ -60,6 +121,11 @@ export interface WorkspaceProjectionSnapshot {
   readonly worktrees?: Readonly<Record<string, ThreadWorktreeInfo>>;
   readonly conflicts?: Readonly<Record<string, readonly ThreadConflictInfo[]>>;
   readonly prs?: Readonly<Record<string, readonly PullRequestInfo[]>>;
+  readonly tasks?: Readonly<Record<string, TaskItem>>;
+  readonly sharedContext?: SharedContextState;
+  readonly inboxPendingCount?: number;
+  readonly autonomousPaused?: boolean;
+  readonly autonomousTurnsSinceUser?: number;
   readonly safeMode?: SafeModeState;
 }
 

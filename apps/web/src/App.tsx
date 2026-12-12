@@ -1,9 +1,19 @@
-import type { EngineId, PermissionDecision, Turn } from "@anyprojects/contracts";
+import type {
+  EngineId,
+  PermissionDecision,
+  SharedContextSection,
+  TaskStatus,
+  Turn,
+} from "@anyprojects/contracts";
 import { createEffect, createMemo, onCleanup } from "solid-js";
 import { ChatTimeline, type SwitchEngineInput } from "./components/ChatTimeline.js";
 import type { CreatePullRequestFormInput } from "./components/DiffViewer.js";
 import { type CreateWorkerThreadInput, LeftSidebar } from "./components/LeftSidebar.js";
 import { RightInspector } from "./components/RightInspector.js";
+import type {
+  AppendContextEntryInput,
+  ReplaceContextSectionInput,
+} from "./components/SharedContextPanel.js";
 import { createWorkspaceStore } from "./store.js";
 import { createWorkspaceWsClient, type WorkspaceWsClient } from "./ws-client.js";
 
@@ -64,6 +74,17 @@ export function App() {
       .filter((t) => pid === "" || t.projectId === pid)
       .sort((a, b) => a.createdAt - b.createdAt);
   });
+
+  const projectTasks = createMemo(() => {
+    const pid = store.state.projectId;
+    return Object.values(store.state.tasks)
+      .filter((task) => pid === "" || task.projectId === pid)
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+  });
+
+  const coordinatorThread = createMemo(() =>
+    projectThreads().find((thread) => thread.role === "coordinator"),
+  );
 
   const selectedThread = createMemo(() => {
     const tid = store.state.selectedThreadId;
@@ -277,6 +298,78 @@ export function App() {
     });
   };
 
+  const handleUpdateTaskStatus = (taskId: string, status: TaskStatus) => {
+    const projectId = store.state.projectId;
+    if (!projectId) {
+      return;
+    }
+    wsClient?.updateTaskStatus({ projectId, taskId, status });
+  };
+
+  const handleUpdateGoalDocument = (
+    sections: readonly SharedContextSection[],
+    expectedVersion?: number,
+  ) => {
+    const projectId = store.state.projectId;
+    if (!projectId) {
+      return;
+    }
+    wsClient?.updateGoalDocument({
+      projectId,
+      sections,
+      ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+    });
+  };
+
+  const handleReplaceContextSection = (input: ReplaceContextSectionInput) => {
+    const projectId = store.state.projectId;
+    if (!projectId) {
+      return;
+    }
+    wsClient?.replaceContextSection({
+      projectId,
+      docName: input.docName,
+      sectionId: input.sectionId,
+      heading: input.heading,
+      body: input.body,
+      expectedVersion: input.expectedVersion,
+    });
+  };
+
+  const handleAppendContextEntry = (input: AppendContextEntryInput) => {
+    const projectId = store.state.projectId;
+    if (!projectId) {
+      return;
+    }
+    wsClient?.appendContextEntry({
+      projectId,
+      docName: input.docName,
+      title: input.title,
+      body: input.body,
+      sourceThreadId: store.state.selectedThreadId,
+    });
+  };
+
+  const handleReviewContextProposal = (proposalId: string, decision: "accept" | "reject") => {
+    const projectId = store.state.projectId;
+    if (!projectId) {
+      return;
+    }
+    wsClient?.reviewContextProposal({ projectId, proposalId, decision });
+  };
+
+  const handleResumeAutonomousLoop = () => {
+    const projectId = store.state.projectId;
+    if (!projectId) {
+      return;
+    }
+    const coordId = coordinatorThread()?.id;
+    wsClient?.resumeAutonomousLoop({
+      projectId,
+      ...(coordId ? { threadId: coordId } : {}),
+    });
+  };
+
   return (
     <div class="flex h-screen w-screen overflow-hidden bg-zinc-950 text-zinc-100">
       <LeftSidebar
@@ -286,6 +379,7 @@ export function App() {
         threads={projectThreads()}
         threadsById={store.state.threads}
         selectedThreadId={store.state.selectedThreadId}
+        inboxPendingCount={store.state.inboxPendingCount}
         pendingPermissionCountByThread={pendingPermissionCountByThread()}
         conflictsByThread={store.state.conflicts}
         worktreesByThread={store.state.worktrees}
@@ -302,12 +396,17 @@ export function App() {
         items={store.state.items}
         pendingMessageIds={pendingMessageIds()}
         safeMode={store.state.safeMode}
+        inboxPendingCount={store.state.inboxPendingCount}
+        autonomousPaused={store.state.autonomousPaused}
+        autonomousTurnsSinceUser={store.state.autonomousTurnsSinceUser}
+        autonomousPauseReason={store.state.autonomousPauseReason}
         lastError={store.state.lastError}
         isConnected={isConnected()}
         onSendPrompt={handleSendPrompt}
         onCancelTurn={handleCancelTurn}
         onSwitchEngine={handleSwitchEngine}
         onSelectThread={handleSelectThread}
+        onResumeAutonomousLoop={handleResumeAutonomousLoop}
         onDismissError={() => store.clearError()}
       />
 
@@ -321,18 +420,31 @@ export function App() {
         selectedThreadId={store.state.selectedThreadId}
         threads={store.state.threads}
         permissions={allPermissions()}
+        tasks={projectTasks()}
+        sharedContext={store.state.sharedContext}
+        inboxPendingCount={store.state.inboxPendingCount}
+        autonomousPaused={store.state.autonomousPaused}
+        autonomousTurnsSinceUser={store.state.autonomousTurnsSinceUser}
         worktree={selectedWorktree()}
         diff={selectedDiff()}
         diffLoading={selectedDiffLoading()}
         conflicts={selectedConflicts()}
+        conflictsByThread={store.state.conflicts}
         prs={selectedPrs()}
+        prsByThread={store.state.prs}
         defaultBaseBranch={primaryRepository()?.defaultBaseBranch ?? "main"}
         isConnected={isConnected()}
         isCreatingPr={isCreatingPr()}
+        onSelectThread={handleSelectThread}
         onResolvePermission={handleResolvePermission}
         onReconnect={() => wsClient?.connect()}
         onRequestDiff={handleRequestDiff}
         onCreatePullRequest={handleCreatePullRequest}
+        onUpdateTaskStatus={handleUpdateTaskStatus}
+        onUpdateGoalDocument={handleUpdateGoalDocument}
+        onReplaceContextSection={handleReplaceContextSection}
+        onAppendContextEntry={handleAppendContextEntry}
+        onReviewContextProposal={handleReviewContextProposal}
       />
     </div>
   );
