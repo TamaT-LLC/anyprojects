@@ -81,6 +81,7 @@ function isServerFrame(value: unknown): value is ServerFrame {
     t === "stream" ||
     t === "stream.reset" ||
     t === "body" ||
+    t === "diff" ||
     t === "command.ack" ||
     t === "command.error"
   );
@@ -156,6 +157,14 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
 
   function requestBody(mid: string): boolean {
     return sendFrame({ t: "requestBody", mid });
+  }
+
+  function requestDiff(threadId: string): boolean {
+    const sent = sendFrame({ t: "requestDiff", threadId });
+    if (sent) {
+      store.markDiffLoading(threadId, true);
+    }
+    return sent;
   }
 
   function resubscribe(): boolean {
@@ -344,6 +353,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     readonly role?: ThreadRole;
     readonly origin?: ThreadOrigin;
     readonly preferredEngine?: EngineId;
+    readonly createWorktree?: boolean;
+    readonly baseBranch?: string;
+    readonly model?: string;
+    readonly effort?: string;
   }) {
     const threadId = ulid();
     const commandId = ulid();
@@ -355,6 +368,16 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       ...(input.role !== undefined ? { role: input.role } : {}),
       ...(input.origin !== undefined ? { origin: input.origin } : {}),
       ...(input.preferredEngine !== undefined ? { preferredEngine: input.preferredEngine } : {}),
+      ...(input.createWorktree !== undefined ? { createWorktree: input.createWorktree } : {}),
+      ...(input.baseBranch !== undefined && input.baseBranch.trim().length > 0
+        ? { baseBranch: input.baseBranch.trim() }
+        : {}),
+      ...(input.model !== undefined && input.model.trim().length > 0
+        ? { model: input.model.trim() }
+        : {}),
+      ...(input.effort !== undefined && input.effort.trim().length > 0
+        ? { effort: input.effort.trim() }
+        : {}),
     };
     store.trackPendingCommand({ commandId, type: "CreateThread", threadId });
     const res = sendCommand(payload, commandId);
@@ -461,6 +484,36 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     );
   }
 
+  function createPullRequest(input: {
+    readonly projectId: string;
+    readonly threadId: string;
+    readonly title: string;
+    readonly body: string;
+    readonly baseBranch?: string;
+    readonly draft?: boolean;
+  }) {
+    const commandId = ulid();
+    store.trackPendingCommand({
+      commandId,
+      type: "CreatePullRequest",
+      threadId: input.threadId,
+    });
+    return sendCommand(
+      {
+        type: "CreatePullRequest",
+        projectId: input.projectId,
+        threadId: input.threadId,
+        title: input.title,
+        body: input.body,
+        ...(input.baseBranch !== undefined && input.baseBranch.trim().length > 0
+          ? { baseBranch: input.baseBranch.trim() }
+          : {}),
+        ...(input.draft !== undefined ? { draft: input.draft } : {}),
+      },
+      commandId,
+    );
+  }
+
   function dispose(): void {
     disposed = true;
     disconnect();
@@ -485,6 +538,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     setLiveThreads,
     resubscribe,
     requestBody,
+    requestDiff,
     sendCommand,
     createProject,
     createThread,
@@ -492,6 +546,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     resolvePermission,
     cancelTurn,
     switchEngine,
+    createPullRequest,
   };
 }
 

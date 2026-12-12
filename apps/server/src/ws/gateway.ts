@@ -6,6 +6,7 @@ import type {
   ProjectionOp,
   SafeModeState,
   ServerFrame,
+  ThreadDiffPayload,
 } from "@anyprojects/contracts";
 import { WebSocket, WebSocketServer } from "ws";
 import type { MainDb } from "../db/main-db.js";
@@ -45,6 +46,13 @@ interface DeltaHistoryEntry {
   readonly ops: readonly ProjectionOp[];
 }
 
+export type ThreadDiffHandler = (threadId: string) => Promise<ThreadDiffPayload>;
+
+export type CreatePullRequestHandler = (
+  commandId: string,
+  payload: Extract<ClientCommandPayload, { type: "CreatePullRequest" }>,
+) => Promise<ExecutedCommandResult>;
+
 export interface WsGatewayOptions {
   readonly epoch: string;
   readonly mainDb: MainDb;
@@ -58,6 +66,10 @@ export interface WsGatewayOptions {
   readonly bufferedAmountHighWaterMark?: number;
   /** Optional max UTF-16 code units per stream frame (used to test I4 surrogate boundary safety). */
   readonly maxStreamChunkChars?: number;
+  /** Optional handler serving `{ t: "requestDiff" }` frames via `GitWorktreeService.extractDiff`. */
+  readonly getThreadDiff?: ThreadDiffHandler;
+  /** Optional handler serving `CreatePullRequest` commands via `GitHubPrService`. */
+  readonly createPullRequest?: CreatePullRequestHandler;
 }
 
 /**
@@ -85,7 +97,7 @@ function isClientFrame(value: unknown): value is ClientFrame {
     return false;
   }
   const t = (value as { t?: unknown }).t;
-  return t === "subscribe" || t === "requestBody" || t === "command";
+  return t === "subscribe" || t === "requestBody" || t === "requestDiff" || t === "command";
 }
 
 /**
@@ -108,6 +120,8 @@ export class WsGateway {
   private readonly maxStreamChunkChars: number | undefined;
 
   private safeMode: SafeModeState;
+  private getThreadDiffHandler: ThreadDiffHandler | undefined;
+  private createPullRequestHandler: CreatePullRequestHandler | undefined;
   private httpServer: HttpServer | null = null;
   private wss: WebSocketServer | null = null;
   private listeningPort: number | null = null;
@@ -131,6 +145,8 @@ export class WsGateway {
     this.bufferedAmountHighWaterMark =
       options.bufferedAmountHighWaterMark ?? DEFAULT_HIGH_WATER_MARK_BYTES;
     this.maxStreamChunkChars = options.maxStreamChunkChars;
+    this.getThreadDiffHandler = options.getThreadDiff;
+    this.createPullRequestHandler = options.createPullRequest;
 
     this.unsubscribeQueue = this.commandQueue.onCommitted((result) => {
       this.handleCommittedCommand(result);
@@ -151,6 +167,14 @@ export class WsGateway {
 
   setSafeMode(next: SafeModeState): void {
     this.safeMode = next;
+  }
+
+  setThreadDiffHandler(handler: ThreadDiffHandler): void {
+    this.getThreadDiffHandler = handler;
+  }
+
+  setCreatePullRequestHandler(handler: CreatePullRequestHandler): void {
+    this.createPullRequestHandler = handler;
   }
 
   /** Returns a point-in-time map of active streaming message texts for synchronous snapshot merging. */
@@ -556,6 +580,9 @@ export class WsGateway {
       case "requestBody":
         this.handleRequestBody(client, parsed.mid);
         break;
+      case "requestDiff":
+        void this.handleRequestDiff(client, parsed.threadId);
+        break;
       case "command":
         void this.handleClientCommand(client, parsed.commandId, parsed.payload);
         break;
@@ -698,6 +725,38 @@ export class WsGateway {
     });
   }
 
+  private async handleRequestDiff(
+    client: ClientSubscriptionState,
+    threadId: string,
+  ): Promise<void> {
+    let diff: ThreadDiffPayload;
+    if (this.getThreadDiffHandler) {
+      try {
+        diff = await this.getThreadDiffHandler(threadId);
+      } catch {
+        diff = {
+          threadId,
+          baseCommit: "",
+          headRef: "HEAD",
+          files: [],
+          truncated: false,
+        };
+      }
+    } else {
+      diff = {
+        threadId,
+        baseCommit: "",
+        headRef: "HEAD",
+        files: [],
+        truncated: false,
+      };
+    }
+    this.sendFrame(client.ws, {
+      t: "diff",
+      diff,
+    });
+  }
+
   private async handleClientCommand(
     client: ClientSubscriptionState,
     commandId: string,
@@ -712,7 +771,10 @@ export class WsGateway {
         }
       }
 
-      const result = await this.commandQueue.enqueueClientCommand(commandId, payload);
+      const result =
+        payload.type === "CreatePullRequest"
+          ? await this.executeCreatePullRequest(commandId, payload)
+          : await this.commandQueue.enqueueClientCommand(commandId, payload);
       this.sendFrame(client.ws, {
         t: "command.ack",
         commandId,
@@ -732,5 +794,18 @@ export class WsGateway {
         message,
       });
     }
+  }
+
+  private async executeCreatePullRequest(
+    commandId: string,
+    payload: Extract<ClientCommandPayload, { type: "CreatePullRequest" }>,
+  ): Promise<ExecutedCommandResult> {
+    if (!this.createPullRequestHandler) {
+      throw new CommandQueueError(
+        "UNSUPPORTED",
+        "CreatePullRequest handler is not configured on this server",
+      );
+    }
+    return this.createPullRequestHandler(commandId, payload);
   }
 }

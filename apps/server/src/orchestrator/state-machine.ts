@@ -6,8 +6,11 @@ import type {
   Permission,
   Project,
   ProjectRepository,
+  PullRequestInfo,
   Thread,
+  ThreadConflictInfo,
   ThreadStatus,
+  ThreadWorktreeInfo,
   ToolCallItem,
   Turn,
   TurnStatus,
@@ -27,6 +30,9 @@ export interface OrchestratorState {
   readonly messages: Readonly<Record<string, MessageItem>>;
   readonly toolCalls: Readonly<Record<string, ToolCallItem>>;
   readonly permissions: Readonly<Record<string, Permission>>;
+  readonly worktrees: Readonly<Record<string, ThreadWorktreeInfo>>;
+  readonly conflicts: Readonly<Record<string, readonly ThreadConflictInfo[]>>;
+  readonly prs: Readonly<Record<string, readonly PullRequestInfo[]>>;
   readonly nextOrdinalByThread: Readonly<Record<string, number>>;
 }
 
@@ -88,6 +94,9 @@ export function createEmptyOrchestratorState(): OrchestratorState {
     messages: {},
     toolCalls: {},
     permissions: {},
+    worktrees: {},
+    conflicts: {},
+    prs: {},
     nextOrdinalByThread: {},
   };
 }
@@ -243,8 +252,21 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
       if (!existing) {
         return state;
       }
+      const existingThread = state.threads[existing.threadId];
+      const nextThreads =
+        existingThread && event.payload.endCheckpointRef
+          ? {
+              ...state.threads,
+              [existingThread.id]: {
+                ...existingThread,
+                latestCheckpointRef: event.payload.endCheckpointRef,
+                updatedAt: event.createdAt,
+              },
+            }
+          : state.threads;
       return {
         ...state,
+        threads: nextThreads,
         turns: {
           ...state.turns,
           [existing.id]: {
@@ -262,8 +284,21 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
       if (!existing) {
         return state;
       }
+      const existingThread = state.threads[existing.threadId];
+      const nextThreads =
+        existingThread && event.payload.endCheckpointRef
+          ? {
+              ...state.threads,
+              [existingThread.id]: {
+                ...existingThread,
+                latestCheckpointRef: event.payload.endCheckpointRef,
+                updatedAt: event.createdAt,
+              },
+            }
+          : state.threads;
       return {
         ...state,
+        threads: nextThreads,
         turns: {
           ...state.turns,
           [existing.id]: {
@@ -444,6 +479,69 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
         },
       };
     }
+
+    case "WorktreeCreated": {
+      const { worktree } = event.payload;
+      return {
+        ...state,
+        worktrees: {
+          ...state.worktrees,
+          [worktree.threadId]: worktree,
+        },
+      };
+    }
+
+    case "WorktreeRemoved": {
+      const { threadId } = event.payload;
+      if (!(threadId in state.worktrees)) {
+        return state;
+      }
+      const nextWorktrees = { ...state.worktrees };
+      delete nextWorktrees[threadId];
+      return {
+        ...state,
+        worktrees: nextWorktrees,
+      };
+    }
+
+    case "ConflictsUpdated": {
+      const { threadId, conflicts } = event.payload;
+      const existingThread = state.threads[threadId];
+      const conflictThreadIds = [...new Set(conflicts.map((c) => c.conflictingThreadId))];
+      const nextThreads = existingThread
+        ? {
+            ...state.threads,
+            [threadId]: {
+              ...existingThread,
+              conflictThreadIds,
+              conflictDetails: conflicts,
+              revision: existingThread.revision + 1,
+              updatedAt: event.createdAt,
+            },
+          }
+        : state.threads;
+      return {
+        ...state,
+        threads: nextThreads,
+        conflicts: {
+          ...state.conflicts,
+          [threadId]: conflicts,
+        },
+      };
+    }
+
+    case "PullRequestCreated": {
+      const { pr } = event.payload;
+      const existingList = state.prs[pr.threadId] ?? [];
+      const filtered = existingList.filter((item) => item.prUrl !== pr.prUrl);
+      return {
+        ...state,
+        prs: {
+          ...state.prs,
+          [pr.threadId]: [...filtered, pr],
+        },
+      };
+    }
   }
 }
 
@@ -598,6 +696,24 @@ export function decide(
         createdAt: ctx.now,
         payload: { thread },
       });
+      if (command.createWorktree) {
+        const repo = Object.values(state.repositories).find(
+          (r) => r.projectId === command.projectId && r.isPrimary,
+        );
+        if (repo) {
+          outboxEffects.push({
+            id: ctx.nextId(),
+            projectId: command.projectId,
+            effectType: "CREATE_WORKTREE",
+            idempotencyClass: "idempotent",
+            payload: {
+              threadId: command.threadId,
+              repoId: repo.id,
+              baseBranch: command.baseBranch ?? repo.defaultBaseBranch,
+            },
+          });
+        }
+      }
       return finalizeDecision(state, events, outboxEffects);
     }
 
@@ -1256,7 +1372,7 @@ export function decide(
       const affectedThreadIds = new Set<string>();
       for (const permissionId of command.permissionIds) {
         const permission = state.permissions[permissionId];
-        if (!permission || permission.status !== "pending") {
+        if (permission?.status !== "pending") {
           continue;
         }
         expiredIds.add(permission.id);
@@ -1289,6 +1405,101 @@ export function decide(
           events.push(makeThreadStatusEvent(ctx, command.projectId, threadId, "idle"));
         }
       }
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "RecordWorktreeCreated": {
+      const thread = state.threads[command.worktree.threadId];
+      if (!thread || thread.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Thread ${command.worktree.threadId} not found in project ${command.projectId}`,
+        );
+      }
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: command.worktree.repoId,
+        aggregateKind: "thread",
+        aggregateId: command.worktree.threadId,
+        eventType: "WorktreeCreated",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { worktree: command.worktree },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "RecordWorktreeRemoved": {
+      const thread = state.threads[command.threadId];
+      if (!thread || thread.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Thread ${command.threadId} not found in project ${command.projectId}`,
+        );
+      }
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: command.repoId,
+        aggregateKind: "thread",
+        aggregateId: command.threadId,
+        eventType: "WorktreeRemoved",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { threadId: command.threadId, repoId: command.repoId },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "UpdateConflicts": {
+      const thread = state.threads[command.threadId];
+      if (!thread || thread.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Thread ${command.threadId} not found in project ${command.projectId}`,
+        );
+      }
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "thread",
+        aggregateId: command.threadId,
+        eventType: "ConflictsUpdated",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          threadId: command.threadId,
+          conflicts: command.conflicts,
+        },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "RecordPullRequestCreated": {
+      const thread = state.threads[command.pr.threadId];
+      if (!thread || thread.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Thread ${command.pr.threadId} not found in project ${command.projectId}`,
+        );
+      }
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: command.pr.repoId,
+        aggregateKind: "thread",
+        aggregateId: command.pr.threadId,
+        eventType: "PullRequestCreated",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { pr: command.pr },
+      });
       return finalizeDecision(state, events, outboxEffects);
     }
   }

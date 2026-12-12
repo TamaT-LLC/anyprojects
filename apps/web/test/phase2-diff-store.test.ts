@@ -1,0 +1,334 @@
+import type {
+  ClientFrame,
+  Project,
+  PullRequestInfo,
+  ServerFrame,
+  Thread,
+  ThreadConflictInfo,
+  ThreadDiffPayload,
+  ThreadWorktreeInfo,
+  WorkspaceProjectionSnapshot,
+} from "@anyprojects/contracts";
+import { describe, expect, it, vi } from "vitest";
+import { collectConflictFiles, formatConflictSummary } from "../src/components/EngineBadge.js";
+import { createWorkspaceStore } from "../src/store.js";
+import { createWorkspaceWsClient, type WebSocketLike } from "../src/ws-client.js";
+
+class MockWebSocket implements WebSocketLike {
+  readyState = 0;
+  onopen: ((ev: Event) => void) | null = null;
+  onclose: ((ev: CloseEvent) => void) | null = null;
+  onerror: ((ev: Event) => void) | null = null;
+  onmessage: ((ev: MessageEvent) => void) | null = null;
+  readonly sent: ClientFrame[] = [];
+
+  constructor(readonly url: string) {}
+
+  send(data: string): void {
+    this.sent.push(JSON.parse(data) as ClientFrame);
+  }
+
+  close(): void {
+    this.readyState = 3;
+  }
+
+  simulateOpen(): void {
+    this.readyState = 1;
+    this.onopen?.({} as Event);
+  }
+
+  simulateMessage(frame: ServerFrame): void {
+    this.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent);
+  }
+}
+
+function makeProject(id = "proj-1"): Project {
+  return {
+    id,
+    name: "AnyProjects",
+    defaultCoordinatorEngine: "claude",
+    defaultWorkerEngine: "codex",
+    autoFailoverEnabled: false,
+    maxConcurrentWorkers: 4,
+    maxAutonomousTurns: 6,
+    worktreeSetupScript: null,
+    createdAt: 1000,
+    updatedAt: 1000,
+  };
+}
+
+function makeThread(id: string, title: string, role: "coordinator" | "worker" = "worker"): Thread {
+  return {
+    id,
+    projectId: "proj-1",
+    role,
+    origin: role === "coordinator" ? "primary" : "spawned",
+    arenaGroupId: null,
+    parentThreadId: null,
+    forkFromSeq: null,
+    title,
+    preferredEngine: role === "coordinator" ? "claude" : "codex",
+    preferredModel: null,
+    preferredEffort: null,
+    status: "idle",
+    remindAt: null,
+    finishSummary: null,
+    finishNextSteps: null,
+    latestCheckpointSummary: null,
+    latestCheckpointRef: null,
+    conflictThreadIds: [],
+    revision: 1,
+    createdAt: 1000,
+    updatedAt: 1000,
+  };
+}
+
+function makeSnapshot(
+  overrides: Partial<WorkspaceProjectionSnapshot> = {},
+): WorkspaceProjectionSnapshot {
+  const project = makeProject();
+  const coord = makeThread("t-coord", "Coordinator", "coordinator");
+  const worker = makeThread("t-worker", "Auth Worker", "worker");
+  return {
+    projectId: project.id,
+    projects: { [project.id]: project },
+    repositories: {},
+    threads: { [coord.id]: coord, [worker.id]: worker },
+    turns: {},
+    permissions: {},
+    timeline: { [coord.id]: [], [worker.id]: [] },
+    items: {},
+    safeMode: { active: false },
+    ...overrides,
+  };
+}
+
+describe("Phase 2 Store, Diff, Conflict Badges, and PR State", () => {
+  it("applies worktree, conflict, PR projection ops and diff frames cleanly", () => {
+    const store = createWorkspaceStore({
+      resubscribe: vi.fn(),
+      requestBody: vi.fn(),
+    });
+
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "ep-1",
+      seq: 1,
+      state: makeSnapshot(),
+    });
+
+    const wt: ThreadWorktreeInfo = {
+      threadId: "t-worker",
+      repoId: "repo-1",
+      worktreePath: "/tmp/wt/t-worker",
+      branchName: "ap/auth-worker-01",
+      baseBranch: "main",
+      baseCommit: "abc1234",
+    };
+
+    const conflicts: readonly ThreadConflictInfo[] = [
+      {
+        threadId: "t-worker",
+        conflictingThreadId: "t-coord",
+        conflictingFiles: ["src/auth.ts", "src/session.ts"],
+      },
+    ];
+
+    const pr: PullRequestInfo = {
+      threadId: "t-worker",
+      repoId: "repo-1",
+      prUrl: "https://github.com/TamaT-LLC/anyprojects/pull/42",
+      branchName: "ap/auth-worker-01",
+      title: "feat: harden auth token validation",
+      createdAt: 2000,
+    };
+
+    store.onDelta({
+      t: "delta",
+      prevSeq: 1,
+      seq: 2,
+      ops: [
+        { op: "worktree.created", worktree: wt },
+        { op: "conflicts.updated", threadId: "t-worker", conflicts },
+        { op: "pr.created", pr },
+      ],
+    });
+
+    expect(store.state.worktrees["t-worker"]?.branchName).toBe("ap/auth-worker-01");
+    expect(store.state.conflicts["t-worker"]).toHaveLength(1);
+    expect(store.state.threads["t-worker"]?.conflictThreadIds).toEqual(["t-coord"]);
+    expect(store.state.prs["t-worker"]).toHaveLength(1);
+    expect(store.state.prs["t-worker"]?.[0]?.prUrl).toBe(
+      "https://github.com/TamaT-LLC/anyprojects/pull/42",
+    );
+
+    // Duplicate PR op with same URL does not duplicate entry
+    store.onDelta({
+      t: "delta",
+      prevSeq: 2,
+      seq: 3,
+      ops: [{ op: "pr.created", pr }],
+    });
+    expect(store.state.prs["t-worker"]).toHaveLength(1);
+
+    // Diff loading & diff frame reception
+    store.markDiffLoading("t-worker", true);
+    expect(store.state.diffLoading["t-worker"]).toBe(true);
+
+    const diffPayload: ThreadDiffPayload = {
+      threadId: "t-worker",
+      baseCommit: "abc1234",
+      headRef: "refs/anyprojects/checkpoints/t-worker/turn-1",
+      truncated: false,
+      files: [
+        {
+          path: "src/auth.ts",
+          status: "modified",
+          additions: 3,
+          deletions: 1,
+          binary: false,
+          patch: "@@ -1,2 +1,4 @@\n-old\n+new\n",
+        },
+      ],
+    };
+
+    store.applyFrame({ t: "diff", diff: diffPayload });
+    expect(store.state.diffLoading["t-worker"]).toBe(false);
+    expect(store.state.diffs["t-worker"]?.files).toHaveLength(1);
+
+    // Removing worktree removes entry cleanly
+    store.onDelta({
+      t: "delta",
+      prevSeq: 3,
+      seq: 4,
+      ops: [{ op: "worktree.removed", threadId: "t-worker", repoId: "repo-1" }],
+    });
+    expect(store.state.worktrees["t-worker"]).toBeUndefined();
+
+    // Epoch reset clears cached diffs & loading flags
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "ep-2",
+      seq: 1,
+      state: makeSnapshot(),
+    });
+    expect(store.state.diffs["t-worker"]).toBeUndefined();
+    expect(store.state.diffLoading["t-worker"]).toBeUndefined();
+  });
+
+  it("formats conflict summaries from file lists and falls back to conflicting thread titles", () => {
+    const threads: Record<string, Thread> = {
+      "t-coord": makeThread("t-coord", "Coordinator", "coordinator"),
+      "t-worker-2": makeThread("t-worker-2", "API Types", "worker"),
+    };
+
+    const details: readonly ThreadConflictInfo[] = [
+      {
+        threadId: "t-worker",
+        conflictingThreadId: "t-worker-2",
+        conflictingFiles: ["src/api-types.ts", "src/auth.ts", "src/router.ts"],
+      },
+    ];
+
+    expect(collectConflictFiles(details)).toEqual([
+      "src/api-types.ts",
+      "src/auth.ts",
+      "src/router.ts",
+    ]);
+    expect(formatConflictSummary(["t-worker-2"], details, threads)).toBe(
+      "! Conflicts: src/api-types.ts, src/auth.ts +1",
+    );
+
+    // Fallback when only conflictThreadIds are present
+    expect(formatConflictSummary(["t-worker-2"], [], threads)).toBe("! Conflicts: API Types");
+    expect(formatConflictSummary([], [], threads)).toBeNull();
+  });
+
+  it("sends requestDiff, CreatePullRequest, worktree CreateThread, and 4-engine SwitchEngine over WS", () => {
+    const sockets: MockWebSocket[] = [];
+    const store = createWorkspaceStore({
+      resubscribe: vi.fn(),
+      requestBody: vi.fn(),
+    });
+
+    const client = createWorkspaceWsClient({
+      store,
+      url: "ws://127.0.0.1:43120/ws",
+      initialProjectId: "proj-1",
+      createSocket: (url) => {
+        const ws = new MockWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    const ws = sockets[0];
+    expect(ws).toBeDefined();
+    if (!ws) {
+      return;
+    }
+    ws.simulateOpen();
+
+    expect(client.requestDiff("t-worker")).toBe(true);
+    expect(store.state.diffLoading["t-worker"]).toBe(true);
+    expect(ws.sent[1]).toEqual({ t: "requestDiff", threadId: "t-worker" });
+
+    client.createThread({
+      projectId: "proj-1",
+      title: "Audit dependencies",
+      preferredEngine: "grok",
+      createWorktree: true,
+      model: "grok-code-fast",
+      effort: "high",
+    });
+
+    client.switchEngine({
+      projectId: "proj-1",
+      threadId: "t-worker",
+      engine: "antigravity",
+      model: "gemini-2.5-pro",
+      effort: "medium",
+    });
+
+    client.createPullRequest({
+      projectId: "proj-1",
+      threadId: "t-worker",
+      title: "feat: add diff viewer",
+      body: "Off-main-thread Shiki diff viewer",
+      baseBranch: "main",
+      draft: true,
+    });
+
+    const types = ws.sent.map((frame) => (frame.t === "command" ? frame.payload.type : frame.t));
+    expect(types).toEqual([
+      "subscribe",
+      "requestDiff",
+      "CreateThread",
+      "SwitchEngine",
+      "CreatePullRequest",
+    ]);
+
+    const prFrame = ws.sent[4];
+    expect(prFrame?.t).toBe("command");
+    if (prFrame?.t === "command" && prFrame.payload.type === "CreatePullRequest") {
+      expect(prFrame.payload.draft).toBe(true);
+      expect(prFrame.payload.baseBranch).toBe("main");
+    }
+
+    // Incoming diff frame updates store through WS client
+    ws.simulateMessage({
+      t: "diff",
+      diff: {
+        threadId: "t-worker",
+        baseCommit: "deadbeef",
+        headRef: "refs/anyprojects/checkpoints/t-worker/t1",
+        truncated: false,
+        files: [],
+      },
+    });
+    expect(store.state.diffLoading["t-worker"]).toBe(false);
+    expect(store.state.diffs["t-worker"]?.baseCommit).toBe("deadbeef");
+
+    client.dispose();
+  });
+});

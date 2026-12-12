@@ -3,7 +3,12 @@ import { chmod, mkdir, rm, writeFile } from "node:fs/promises";
 import { createServer as createNetServer, type Server as NetServer } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { AcpProcessSpawner, EngineSpawnSpec } from "@anyprojects/acp-adapters";
+import {
+  type AcpProcessSpawner,
+  type EngineSpawnOptions,
+  type EngineSpawnSpec,
+  EngineSpawnStagger,
+} from "@anyprojects/acp-adapters";
 import type { EngineId } from "@anyprojects/contracts";
 import {
   type FileLockHandle,
@@ -15,6 +20,8 @@ import { EventSink } from "./db/event-sink.js";
 import { JournalDb } from "./db/journal-db.js";
 import { MainDb } from "./db/main-db.js";
 import { GitCheckpointService } from "./git/checkpoint.js";
+import { type CommandRunner, GitHubPrService } from "./git/pr.js";
+import { GitWorktreeService } from "./git/worktree.js";
 import {
   CrashLoopDetector,
   FileCrashHistoryStore,
@@ -54,8 +61,22 @@ export interface StartServerOptions {
   readonly previousRunCrashed?: boolean;
   /** Optional per-engine spawn spec overrides (e.g., mock ACP in integration tests). */
   readonly engineSpecs?: Partial<Record<EngineId, EngineSpawnSpec>>;
+  /** Optional dynamic spawn spec builder (for testing spawn-arg model/effort switching). */
+  readonly engineSpecFactory?: (
+    engine: EngineId,
+    spawnOptions: EngineSpawnOptions,
+  ) => EngineSpawnSpec | undefined;
   /** Optional custom spawner factory (defaults to native process-shim). */
   readonly createSpawner?: (threadId: string, engine: EngineId) => AcpProcessSpawner;
+  /** Optional override for managed worktrees root directory (default `<dataDir>/worktrees`). */
+  readonly worktreesRoot?: string;
+  /** Optional injectable command runner for `GitHubPrService` (deterministic PR tests). */
+  readonly prRunner?: CommandRunner;
+  /** Optional shared engine spawn stagger (defaults to 250-500ms per engine). */
+  readonly spawnStagger?: EngineSpawnStagger;
+  readonly contractVersion?: number;
+  readonly contractReinjectInterval?: number;
+  readonly maxDigestChars?: number;
   /** Extra environment variables passed to spawned ACP processes. */
   readonly env?: NodeJS.ProcessEnv;
   readonly journalFlushIntervalMs?: number;
@@ -78,6 +99,8 @@ export interface AnyProjectsServerHandle {
   readonly journalDb: JournalDb;
   readonly eventSink: EventSink;
   readonly gitCheckpoint: GitCheckpointService;
+  readonly gitWorktree: GitWorktreeService;
+  readonly gitHubPr: GitHubPrService;
   readonly commandQueue: CommandQueue;
   readonly wsGateway: WsGateway;
   readonly sessionManager: SessionManager;
@@ -152,16 +175,30 @@ export async function startAnyProjectsServer(
   });
   const eventSink = new EventSink(mainDb);
   const gitCheckpoint = new GitCheckpointService();
+  const gitWorktree = new GitWorktreeService({ semaphores: gitCheckpoint.semaphores });
+  const gitHubPr = new GitHubPrService({
+    semaphores: gitCheckpoint.semaphores,
+    ...(options.prRunner !== undefined ? { runner: options.prRunner } : {}),
+  });
+  const spawnStagger = options.spawnStagger ?? new EngineSpawnStagger();
   const crashLoopDetector = new CrashLoopDetector(new FileCrashHistoryStore(crashHistoryPath), {
     ...(options.crashLoopWindowMs !== undefined ? { windowMs: options.crashLoopWindowMs } : {}),
     ...(options.crashLoopThreshold !== undefined ? { threshold: options.crashLoopThreshold } : {}),
   });
 
-  let fileLock: FileLockHandle | null = null;
-  let controlServer: NetServer | null = null;
-  let commandQueue: CommandQueue | null = null;
-  let wsGateway: WsGateway | null = null;
-  let sessionManager: SessionManager | null = null;
+  const runtimeRefs: {
+    fileLock: FileLockHandle | null;
+    controlServer: NetServer | null;
+    commandQueue: CommandQueue | null;
+    wsGateway: WsGateway | null;
+    sessionManager: SessionManager | null;
+  } = {
+    fileLock: null,
+    controlServer: null,
+    commandQueue: null,
+    wsGateway: null,
+    sessionManager: null,
+  };
 
   try {
     const recoveryReport = await runStartupRecovery({
@@ -178,7 +215,7 @@ export async function startAnyProjectsServer(
         if (!acquired) {
           return { acquired: false };
         }
-        fileLock = acquired;
+        runtimeRefs.fileLock = acquired;
         return {
           acquired: true,
           release: () => acquired.release(),
@@ -209,8 +246,8 @@ export async function startAnyProjectsServer(
         return { reapedPids };
       },
       startListeners: async ({ safeMode }) => {
-        commandQueue = new CommandQueue({ mainDb, eventSink });
-        wsGateway = new WsGateway({
+        const commandQueue = new CommandQueue({ mainDb, eventSink });
+        const wsGateway = new WsGateway({
           epoch,
           mainDb,
           commandQueue,
@@ -228,17 +265,34 @@ export async function startAnyProjectsServer(
             : {}),
         });
         commandQueue.setInflightMessagesProvider((turnId) =>
-          wsGateway!.getInflightMessagesForTurn(turnId),
+          wsGateway.getInflightMessagesForTurn(turnId),
         );
 
-        sessionManager = new SessionManager({
+        const sessionManager = new SessionManager({
           mainDb,
           journalDb,
           commandQueue,
           wsGateway,
           gitCheckpoint,
+          gitWorktree,
+          gitHubPr,
+          dataDir,
+          spawnStagger,
+          ...(options.worktreesRoot !== undefined ? { worktreesRoot: options.worktreesRoot } : {}),
+          ...(options.contractVersion !== undefined
+            ? { contractVersion: options.contractVersion }
+            : {}),
+          ...(options.contractReinjectInterval !== undefined
+            ? { contractReinjectInterval: options.contractReinjectInterval }
+            : {}),
+          ...(options.maxDigestChars !== undefined
+            ? { maxDigestChars: options.maxDigestChars }
+            : {}),
           ...(options.shimPath !== undefined ? { shimPath: options.shimPath } : {}),
           ...(options.engineSpecs !== undefined ? { engineSpecs: options.engineSpecs } : {}),
+          ...(options.engineSpecFactory !== undefined
+            ? { engineSpecFactory: options.engineSpecFactory }
+            : {}),
           ...(options.createSpawner !== undefined ? { createSpawner: options.createSpawner } : {}),
           ...(options.env !== undefined ? { env: options.env } : {}),
           ...(options.promptTimeoutMs !== undefined
@@ -247,13 +301,22 @@ export async function startAnyProjectsServer(
           ...(options.initTimeoutMs !== undefined ? { initTimeoutMs: options.initTimeoutMs } : {}),
         });
 
+        wsGateway.setThreadDiffHandler((threadId) => sessionManager.getThreadDiff(threadId));
+        wsGateway.setCreatePullRequestHandler((commandId, payload) =>
+          sessionManager.createPullRequest(commandId, payload),
+        );
+
+        runtimeRefs.commandQueue = commandQueue;
+        runtimeRefs.wsGateway = wsGateway;
+        runtimeRefs.sessionManager = sessionManager;
+
         await wsGateway.start();
 
         if (controlSockPath !== null) {
-          controlServer = await startControlSocket(controlSockPath, () => ({
+          runtimeRefs.controlServer = await startControlSocket(controlSockPath, () => ({
             ok: true,
             epoch,
-            port: wsGateway?.port,
+            port: wsGateway.port,
             safeMode,
           }));
         }
@@ -269,9 +332,12 @@ export async function startAnyProjectsServer(
     // Clear the clean-shutdown flag while daemon is running so an abrupt SIGKILL is detected next boot
     await rm(cleanShutdownFlagPath, { force: true });
 
-    const finalQueue = commandQueue!;
-    const finalWs = wsGateway!;
-    const finalSessionManager = sessionManager!;
+    const finalQueue = runtimeRefs.commandQueue;
+    const finalWs = runtimeRefs.wsGateway;
+    const finalSessionManager = runtimeRefs.sessionManager;
+    if (!finalQueue || !finalWs || !finalSessionManager) {
+      throw new Error("Server listeners failed to initialize");
+    }
 
     let stopped = false;
 
@@ -279,9 +345,9 @@ export async function startAnyProjectsServer(
       // Keep the Node event loop ref'd while waiting on unref'd native lock/shim teardown promises
       const keepAlive = setInterval(() => {}, 60_000);
       try {
-        if (controlServer) {
-          const srv = controlServer;
-          controlServer = null;
+        if (runtimeRefs.controlServer) {
+          const srv = runtimeRefs.controlServer;
+          runtimeRefs.controlServer = null;
           await new Promise<void>((resolve) => {
             srv.close(() => resolve());
           });
@@ -292,9 +358,9 @@ export async function startAnyProjectsServer(
         await finalWs.close();
         journalDb.close();
         mainDb.close();
-        if (fileLock) {
-          const lock = fileLock;
-          fileLock = null;
+        if (runtimeRefs.fileLock) {
+          const lock = runtimeRefs.fileLock;
+          runtimeRefs.fileLock = null;
           await lock.release();
         }
       } finally {
@@ -333,6 +399,8 @@ export async function startAnyProjectsServer(
       journalDb,
       eventSink,
       gitCheckpoint,
+      gitWorktree,
+      gitHubPr,
       commandQueue: finalQueue,
       wsGateway: finalWs,
       sessionManager: finalSessionManager,
@@ -340,13 +408,15 @@ export async function startAnyProjectsServer(
       simulateCrashForTest,
     };
   } catch (err) {
-    if (controlServer) {
+    if (runtimeRefs.controlServer) {
+      const srv = runtimeRefs.controlServer;
+      runtimeRefs.controlServer = null;
       await new Promise<void>((resolve) => {
-        controlServer?.close(() => resolve());
+        srv.close(() => resolve());
       });
     }
-    if (wsGateway) {
-      await (wsGateway as WsGateway).close().catch(() => undefined);
+    if (runtimeRefs.wsGateway) {
+      await runtimeRefs.wsGateway.close().catch(() => undefined);
     }
     try {
       journalDb.close();
@@ -358,8 +428,8 @@ export async function startAnyProjectsServer(
     } catch {
       // ignore
     }
-    if (fileLock) {
-      await (fileLock as FileLockHandle).release().catch(() => undefined);
+    if (runtimeRefs.fileLock) {
+      await runtimeRefs.fileLock.release().catch(() => undefined);
     }
     throw err;
   }

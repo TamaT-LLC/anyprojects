@@ -54,3 +54,13 @@
   white-space: pre;
   overflow-x: auto;
 }
+
+/* Zero-layout-shift diff line styling (fixed monospace 20px row height) */
+.ap-diff-line {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 20px;
+  min-height: 20px;
+  tab-size: 2;
+  white-space: pre;
+}

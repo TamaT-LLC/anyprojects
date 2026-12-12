@@ -14,7 +14,8 @@
     "dev": "tsx src/cli.ts",
     "start": "tsx src/cli.ts",
     "typecheck": "tsc --noEmit",
-    "test:live-e2e": "tsx test/live-dual-engine.e2e.ts"
+    "test:live-e2e": "tsx test/live-dual-engine.e2e.ts",
+    "test:live-4engine": "tsx test/live-four-engine.e2e.ts"
   },
   "dependencies": {
     "@anyprojects/acp-adapters": "workspace:*",

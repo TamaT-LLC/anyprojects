@@ -94,9 +94,54 @@ export interface Thread {
   readonly latestCheckpointSummary: string | null;
   readonly latestCheckpointRef: string | null;
   readonly conflictThreadIds: readonly string[];
+  readonly conflictDetails?: readonly ThreadConflictInfo[];
   readonly revision: number;
   readonly createdAt: number;
   readonly updatedAt: number;
+}
+
+export interface ThreadWorktreeInfo {
+  readonly threadId: string;
+  readonly repoId: string;
+  readonly worktreePath: string;
+  readonly branchName: string | null;
+  readonly baseBranch: string;
+  readonly baseCommit: string;
+}
+
+export interface ThreadConflictInfo {
+  readonly threadId: string;
+  readonly conflictingThreadId: string;
+  readonly conflictingFiles: readonly string[];
+}
+
+export type DiffFileStatus = "added" | "modified" | "deleted" | "renamed";
+
+export interface DiffFileEntry {
+  readonly path: string;
+  readonly oldPath?: string;
+  readonly status: DiffFileStatus;
+  readonly additions: number;
+  readonly deletions: number;
+  readonly binary: boolean;
+  readonly patch: string;
+}
+
+export interface ThreadDiffPayload {
+  readonly threadId: string;
+  readonly baseCommit: string;
+  readonly headRef: string;
+  readonly files: readonly DiffFileEntry[];
+  readonly truncated: boolean;
+}
+
+export interface PullRequestInfo {
+  readonly threadId: string;
+  readonly repoId: string;
+  readonly prUrl: string;
+  readonly branchName: string;
+  readonly title: string;
+  readonly createdAt: number;
 }
 
 export interface Turn {

@@ -5,8 +5,11 @@ import type {
   PermissionDecision,
   Project,
   ProjectRepository,
+  PullRequestInfo,
   Thread,
+  ThreadConflictInfo,
   ThreadStatus,
+  ThreadWorktreeInfo,
   ToolCallItem,
   Turn,
 } from "./domain.js";
@@ -204,6 +207,36 @@ export type PermissionExpiredEvent = DomainEventBase<
   }
 >;
 
+export type WorktreeCreatedEvent = DomainEventBase<
+  "WorktreeCreated",
+  {
+    readonly worktree: ThreadWorktreeInfo;
+  }
+>;
+
+export type WorktreeRemovedEvent = DomainEventBase<
+  "WorktreeRemoved",
+  {
+    readonly threadId: string;
+    readonly repoId: string;
+  }
+>;
+
+export type ConflictsUpdatedEvent = DomainEventBase<
+  "ConflictsUpdated",
+  {
+    readonly threadId: string;
+    readonly conflicts: readonly ThreadConflictInfo[];
+  }
+>;
+
+export type PullRequestCreatedEvent = DomainEventBase<
+  "PullRequestCreated",
+  {
+    readonly pr: PullRequestInfo;
+  }
+>;
+
 export type DomainEvent =
   | ProjectCreatedEvent
   | ThreadCreatedEvent
@@ -223,7 +256,11 @@ export type DomainEvent =
   | PermissionRequestedEvent
   | PermissionResolvedEvent
   | PermissionCancelledEvent
-  | PermissionExpiredEvent;
+  | PermissionExpiredEvent
+  | WorktreeCreatedEvent
+  | WorktreeRemovedEvent
+  | ConflictsUpdatedEvent
+  | PullRequestCreatedEvent;
 
 export type OutboxEffect =
   | {

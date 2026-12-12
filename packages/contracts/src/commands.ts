@@ -1,7 +1,10 @@
 import type {
   PermissionDecision,
+  PullRequestInfo,
+  ThreadConflictInfo,
   ThreadOrigin,
   ThreadRole,
+  ThreadWorktreeInfo,
   TrustLevel,
   TurnTriggerKind,
 } from "./domain.js";
@@ -32,6 +35,8 @@ export interface CreateThreadCommand {
   readonly preferredEffort?: string | null;
   readonly parentThreadId?: string | null;
   readonly arenaGroupId?: string | null;
+  readonly createWorktree?: boolean;
+  readonly baseBranch?: string | null;
 }
 
 export interface SendPromptCommand {
@@ -179,6 +184,32 @@ export interface ExpirePendingPermissionsCommand {
   readonly permissionIds: readonly string[];
 }
 
+export interface RecordWorktreeCreatedCommand {
+  readonly type: "RecordWorktreeCreated";
+  readonly projectId: string;
+  readonly worktree: ThreadWorktreeInfo;
+}
+
+export interface RecordWorktreeRemovedCommand {
+  readonly type: "RecordWorktreeRemoved";
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly repoId: string;
+}
+
+export interface UpdateConflictsCommand {
+  readonly type: "UpdateConflicts";
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly conflicts: readonly ThreadConflictInfo[];
+}
+
+export interface RecordPullRequestCreatedCommand {
+  readonly type: "RecordPullRequestCreated";
+  readonly projectId: string;
+  readonly pr: PullRequestInfo;
+}
+
 export type Command =
   | CreateProjectCommand
   | CreateThreadCommand
@@ -196,7 +227,11 @@ export type Command =
   | CompleteTurnCommand
   | FailTurnCommand
   | InterruptTurnCommand
-  | ExpirePendingPermissionsCommand;
+  | ExpirePendingPermissionsCommand
+  | RecordWorktreeCreatedCommand
+  | RecordWorktreeRemovedCommand
+  | UpdateConflictsCommand
+  | RecordPullRequestCreatedCommand;
 
 export type ClientCommandPayload =
   | {
@@ -218,6 +253,10 @@ export type ClientCommandPayload =
       readonly origin?: ThreadOrigin;
       readonly preferredEngine?: EngineId;
       readonly threadId?: string;
+      readonly createWorktree?: boolean;
+      readonly baseBranch?: string;
+      readonly model?: string;
+      readonly effort?: string;
     }
   | {
       readonly type: "SendPrompt";
@@ -247,4 +286,13 @@ export type ClientCommandPayload =
       readonly engine: EngineId;
       readonly model?: string | null;
       readonly effort?: string | null;
+    }
+  | {
+      readonly type: "CreatePullRequest";
+      readonly projectId: string;
+      readonly threadId: string;
+      readonly title: string;
+      readonly body: string;
+      readonly baseBranch?: string;
+      readonly draft?: boolean;
     };

@@ -5,7 +5,11 @@ import type {
   Permission,
   Project,
   ProjectRepository,
+  PullRequestInfo,
   Thread,
+  ThreadConflictInfo,
+  ThreadDiffPayload,
+  ThreadWorktreeInfo,
   TimelineItem,
   ToolCallItem,
   Turn,
@@ -29,7 +33,15 @@ export type ProjectionOp =
       readonly op: "safeMode.changed";
       readonly active: boolean;
       readonly reason?: string;
-    };
+    }
+  | { readonly op: "worktree.created"; readonly worktree: ThreadWorktreeInfo }
+  | { readonly op: "worktree.removed"; readonly threadId: string; readonly repoId: string }
+  | {
+      readonly op: "conflicts.updated";
+      readonly threadId: string;
+      readonly conflicts: readonly ThreadConflictInfo[];
+    }
+  | { readonly op: "pr.created"; readonly pr: PullRequestInfo };
 
 export interface SafeModeState {
   readonly active: boolean;
@@ -45,6 +57,9 @@ export interface WorkspaceProjectionSnapshot {
   readonly permissions: Readonly<Record<string, Permission>>;
   readonly timeline: Readonly<Record<string, readonly string[]>>;
   readonly items: Readonly<Record<string, TimelineItem>>;
+  readonly worktrees?: Readonly<Record<string, ThreadWorktreeInfo>>;
+  readonly conflicts?: Readonly<Record<string, readonly ThreadConflictInfo[]>>;
+  readonly prs?: Readonly<Record<string, readonly PullRequestInfo[]>>;
   readonly safeMode?: SafeModeState;
 }
 
@@ -78,6 +93,10 @@ export type ServerFrame =
       readonly text: string;
     }
   | {
+      readonly t: "diff";
+      readonly diff: ThreadDiffPayload;
+    }
+  | {
       readonly t: "command.ack";
       readonly commandId: string;
       readonly seq: number;
@@ -101,6 +120,10 @@ export type ClientFrame =
   | {
       readonly t: "requestBody";
       readonly mid: string;
+    }
+  | {
+      readonly t: "requestDiff";
+      readonly threadId: string;
     }
   | {
       readonly t: "command";
