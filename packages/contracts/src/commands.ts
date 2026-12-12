@@ -435,6 +435,10 @@ export interface StartArenaCommand {
   readonly initialUserMessageIds: readonly string[];
   readonly taskIds?: readonly string[];
   readonly baseBranch?: string | null;
+  readonly dedupKey?: string;
+  readonly trustLevel?: TrustLevel;
+  readonly permissionId?: string;
+  readonly sourceTurnId?: string;
 }
 
 export interface AdoptArenaWinnerCommand {
@@ -483,6 +487,7 @@ export interface TriggerDueReminderCommand {
   readonly threadId: string;
   readonly inboxItemId?: string;
   readonly triggeredAt?: number;
+  readonly expectedRemindAt?: number;
 }
 
 export interface RecordQuotaFailureCommand {

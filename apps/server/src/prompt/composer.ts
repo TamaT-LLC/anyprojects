@@ -54,6 +54,8 @@ export interface PromptComposeInput {
   readonly previousInterruptReason?: string | null;
   /** Optional deterministic Rehydration Handoff Packet for the first turn of a new session generation. */
   readonly rehydrationPacket?: string | null;
+  /** True for read-only `/btw --read-only` or `/ask` workers so role contract forbids file edits. */
+  readonly readOnly?: boolean;
 }
 
 export interface ComposedTurnPrompt {
@@ -80,7 +82,9 @@ export function composeTurnPrompt(input: PromptComposeInput): ComposedTurnPrompt
   const interval = input.contractReinjectInterval ?? DEFAULT_CONTRACT_REINJECT_INTERVAL;
   const turnsSince = input.turnsSinceContractInjection ?? 0;
 
-  const roleContractText = buildRoleContract(input.role, input.contractVersion);
+  const roleContractText = input.readOnly
+    ? buildReadOnlyBtwRoleContract(input.contractVersion)
+    : buildRoleContract(input.role, input.contractVersion);
   const systemPromptAppend = input.caps.systemPrompt === "append" ? roleContractText : null;
 
   let roleContractInjected = false;
@@ -239,6 +243,8 @@ export interface RehydrationPacketInput {
   readonly maxDigestChars?: number;
   /** Pre-allocated path where the caller will write `spillContent` if `spilled` is true. */
   readonly spillFilePath?: string | null;
+  /** True for read-only `/btw --read-only` / `/ask` workers so rehydration preserves no-edit rules. */
+  readonly readOnly?: boolean;
 }
 
 export interface ComposedRehydrationPacket {
@@ -460,7 +466,9 @@ function buildConversationDigest(input: RehydrationPacketInput): {
  * 5. Resume Instructions (last checkpoint `nextSteps` + post-interruption verification)
  */
 export function composeRehydrationPacket(input: RehydrationPacketInput): ComposedRehydrationPacket {
-  const roleContract = buildRoleContract(input.role, input.contractVersion);
+  const roleContract = input.readOnly
+    ? buildReadOnlyBtwRoleContract(input.contractVersion)
+    : buildRoleContract(input.role, input.contractVersion);
   const contextText =
     input.contextSnapshotText && input.contextSnapshotText.trim().length > 0
       ? input.contextSnapshotText.trim()
@@ -543,6 +551,11 @@ export function composeRehydrationPacket(input: RehydrationPacketInput): Compose
         ? ` (reason: ${input.previousInterruptReason.trim()})`
         : "";
     resumeLines.push(`- IMPORTANT: ${INTERRUPTED_TURN_PREAMBLE}${reasonSuffix}`);
+  }
+  if (input.readOnly) {
+    resumeLines.push(
+      "- Read-Only No-Edit Rule: Do NOT edit, create, or delete any files, and do NOT run mutating commands. Respond directly from read-only inspection.",
+    );
   }
   resumeLines.push(
     "- Continue seamlessly from the state above without repeating already-completed work.",
@@ -636,6 +649,8 @@ export interface BriefPacketInput {
   readonly fromCheckpointRef?: string | null;
   /** True for `/ask` or `/btw --read-only` detached quick-answer mode (no worktree / no file edits). */
   readonly readOnly?: boolean;
+  /** Whether the built-in `"anyprojects"` MCP server is available (`enableControlSocket !== false`). Defaults to `true`. */
+  readonly mcpAvailable?: boolean;
 }
 
 export interface ComposedBriefPacket {
@@ -715,10 +730,25 @@ function buildCoordinatorExcerpt(input: BriefPacketInput): {
     // If nothing has been included yet, include a clipped tail of the latest message so budget is respected
     if (selectedEntries.length === 0) {
       const seqVal = msg.seq ?? msg.ordinal;
-      const prefix = `- [${msg.role.toUpperCase()} turn=${msg.turnId} seq=${seqVal}] `;
-      const suffix = "… [truncated to 6,000-token cap]";
-      const available = Math.max(32, maxChars - prefix.length - suffix.length);
-      const clippedLine = `${prefix}${msg.text.slice(0, available)}${suffix}`;
+      const fullPrefix = `- [${msg.role.toUpperCase()} turn=${msg.turnId} seq=${seqVal}] `;
+      const fullMarker = "… [truncated to 6,000-token cap] ";
+      let chosenPrefix = fullPrefix;
+      let chosenMarker = fullMarker;
+      if (chosenPrefix.length + chosenMarker.length >= maxChars) {
+        chosenPrefix = `- [${msg.role.toUpperCase()}] `;
+        chosenMarker = "… ";
+      }
+      let clippedLine: string;
+      if (chosenPrefix.length + chosenMarker.length >= maxChars) {
+        const tailBudget = Math.max(0, maxChars - chosenMarker.length);
+        clippedLine =
+          tailBudget > 0
+            ? `${chosenMarker}${msg.text.slice(Math.max(0, msg.text.length - tailBudget))}`
+            : msg.text.slice(Math.max(0, msg.text.length - maxChars));
+      } else {
+        const available = maxChars - chosenPrefix.length - chosenMarker.length;
+        clippedLine = `${chosenPrefix}${chosenMarker}${msg.text.slice(Math.max(0, msg.text.length - available))}`;
+      }
       selectedEntries.unshift({ msg, line: clippedLine });
       usedChars += clippedLine.length;
     }
@@ -817,9 +847,11 @@ export function composeBriefPacket(input: BriefPacketInput): ComposedBriefPacket
     excerpt.contextFromSeq !== null && excerpt.contextToSeq !== null
       ? `${excerpt.contextFromSeq}..${excerpt.contextToSeq}`
       : "none";
-  const ambiguityRule = readOnly
-    ? "If any implicit reference from the Coordinator conversation cannot be resolved unambiguously, explicitly ask for clarification in your answer rather than guessing."
-    : 'If any implicit reference from the Coordinator conversation cannot be resolved unambiguously, call finish({ status: "needs_input", summary, nextSteps }) to ask the user rather than guessing.';
+  const mcpAvailable = input.mcpAvailable !== false;
+  const ambiguityRule =
+    readOnly || !mcpAvailable
+      ? "If any implicit reference from the Coordinator conversation cannot be resolved unambiguously, explicitly ask for clarification in your answer rather than guessing."
+      : 'If any implicit reference from the Coordinator conversation cannot be resolved unambiguously, call finish({ status: "needs_input", summary, nextSteps }) to ask the user rather than guessing.';
   const section4 = [
     "## 4. Recent Coordinator Conversation Excerpt",
     `- Included Turns: ${excerpt.includedTurns} (messages: ${excerpt.includedMessages}, contextSeq: ${seqRangeLabel})`,
@@ -883,9 +915,13 @@ export function composeBriefPacket(input: BriefPacketInput): ComposedBriefPacket
     section7Lines.push(
       "- Read-Only No-Edit Rule: Do NOT edit, create, or delete any files, and do NOT run mutating commands. Provide a direct, self-contained answer based solely on read-only inspection.",
     );
-  } else {
+  } else if (mcpAvailable) {
     section7Lines.push(
       '- Mandatory Completion Rule: You MUST call the built-in MCP tool `finish({ status: "done" | "blocked" | "needs_input", summary, nextSteps? })` before ending your final turn. Call `checkpoint({ summary, nextSteps })` at major milestones.',
+    );
+  } else {
+    section7Lines.push(
+      "- Completion Rule (MCP unavailable): Built-in MCP tools are not enabled in this server configuration; provide a concise summary of changes and next steps directly in your final response.",
     );
   }
   const section7 = section7Lines.join("\n");

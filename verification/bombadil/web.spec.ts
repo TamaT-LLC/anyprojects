@@ -59,8 +59,11 @@ type PageSnapshot = {
   readonly arenaAdopted: boolean;
   readonly btwChipCount: number;
   readonly remindedCount: number;
+  readonly hasSeedReminder: boolean;
   readonly hasRemindLaterControls: boolean;
   readonly pendingFailoverCount: number;
+  readonly hasSeedFailoverBanner: boolean;
+  readonly seedFailoverPendingInProject: boolean;
   readonly openCircuitCount: number;
 };
 
@@ -273,10 +276,23 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     arenaButtons.some((btn) => btn.getAttribute("data-arena-status") === "adopted");
   const btwChipCount = mainEl ? mainEl.querySelectorAll("button[data-btw-chip-id]").length : 0;
   const remindedCount = leftAside ? leftAside.querySelectorAll("[data-reminder-thread]").length : 0;
+  const hasSeedReminder = Boolean(
+    leftAside?.querySelector('[data-reminder-thread="thread-reminded-01"]'),
+  );
   const hasRemindLaterControls = Boolean(
     rightAside?.querySelector('section[aria-label="Remind Later"] button[data-remind-preset]'),
   );
   const pendingFailoverCount = mainEl ? mainEl.querySelectorAll("[data-failover-id]").length : 0;
+  const hasSeedFailoverBanner = Boolean(
+    mainEl?.querySelector('[data-failover-id="failover-seed-01"]'),
+  );
+  const pendingFailoverAttr =
+    doc.querySelector("[data-pending-failover-ids]")?.getAttribute("data-pending-failover-ids") ??
+    "";
+  const seedFailoverPendingInProject = pendingFailoverAttr
+    .split(",")
+    .map((v) => v.trim())
+    .includes("failover-seed-01");
   const openCircuitCount = rightAside
     ? rightAside.querySelectorAll('[data-circuit-state="open"]').length
     : 0;
@@ -325,8 +341,11 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     arenaAdopted,
     btwChipCount,
     remindedCount,
+    hasSeedReminder,
     hasRemindLaterControls,
     pendingFailoverCount,
+    hasSeedFailoverBanner,
+    seedFailoverPendingInProject,
     openCircuitCount,
   };
 });
@@ -928,18 +947,35 @@ export const exercisesArenaSplitView = eventually(
   () => pageSnapshot.current.hasArenaView && pageSnapshot.current.arenaWorkerColumnCount >= 2,
 );
 
-export const exercisesReminders = eventually(
-  () =>
-    pageSnapshot.current.isConnected &&
-    pageSnapshot.current.hasActiveProject &&
-    pageSnapshot.current.remindedCount === 0,
+export const exercisesReminders = eventually(() =>
+  now(
+    () =>
+      pageSnapshot.current.isConnected &&
+      pageSnapshot.current.hasActiveProject &&
+      pageSnapshot.current.hasSeedReminder,
+  ).and(
+    eventually(
+      () =>
+        pageSnapshot.current.isConnected &&
+        pageSnapshot.current.hasActiveProject &&
+        !pageSnapshot.current.hasSeedReminder,
+    ),
+  ),
 );
 
-export const exercisesFailoverBanner = eventually(
-  () =>
-    pageSnapshot.current.isConnected &&
-    pageSnapshot.current.hasActiveProject &&
-    pageSnapshot.current.hasActiveThread &&
-    !pageSnapshot.current.hasArenaView &&
-    pageSnapshot.current.pendingFailoverCount === 0,
+export const exercisesFailoverBanner = eventually(() =>
+  now(
+    () =>
+      pageSnapshot.current.isConnected &&
+      pageSnapshot.current.hasActiveProject &&
+      pageSnapshot.current.hasSeedFailoverBanner &&
+      pageSnapshot.current.seedFailoverPendingInProject,
+  ).and(
+    eventually(
+      () =>
+        pageSnapshot.current.isConnected &&
+        pageSnapshot.current.hasActiveProject &&
+        !pageSnapshot.current.seedFailoverPendingInProject,
+    ),
+  ),
 );

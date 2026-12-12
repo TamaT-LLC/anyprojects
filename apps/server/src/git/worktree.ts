@@ -230,14 +230,7 @@ export function buildWorktreeBranchName(slug: string, threadId: string): string 
 export function buildDetachedReadOnlyDirName(threadId: string, prefix = "btw-ro"): string {
   assertSafeSegment("threadId", threadId);
   assertSafeSegment("prefix", prefix);
-  const compactThreadId = threadId.toLowerCase().replace(/[^a-z0-9]/g, "");
-  const shortThreadId =
-    compactThreadId.length > 8
-      ? compactThreadId.slice(-8)
-      : compactThreadId.length > 0
-        ? compactThreadId
-        : "thread";
-  return `${prefix}-${shortThreadId}`;
+  return `${prefix}-${threadId}`;
 }
 
 async function pathExists(filePath: string): Promise<boolean> {
@@ -531,64 +524,132 @@ export class GitWorktreeService {
       ANYPROJECTS_REPO_ROOT: repoPath,
     };
 
-    try {
-      const { stdout, stderr } = await execFileAsync(shell, shellArgs, {
+    return new Promise((resolvePromise) => {
+      const useDetachedGroup = process.platform !== "win32";
+      const child = spawn(shell, shellArgs, {
         cwd: worktreePath,
         env,
-        timeout: clampedTimeout,
-        maxBuffer: SETUP_SCRIPT_MAX_BUFFER,
+        detached: useDetachedGroup,
+        stdio: ["ignore", "pipe", "pipe"],
       });
-      const combined = [stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join("\n");
-      return {
-        setupOutput: combined,
-        setupExitCode: 0,
+
+      const stdoutChunks: Buffer[] = [];
+      const stderrChunks: Buffer[] = [];
+      let totalBytes = 0;
+      let bufferExceeded = false;
+      let timedOut = false;
+      let sigkillTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const terminateProcessTree = () => {
+        if (child.pid === undefined) {
+          return;
+        }
+        if (useDetachedGroup) {
+          try {
+            process.kill(-child.pid, "SIGTERM");
+          } catch {
+            // process group already exited
+          }
+          sigkillTimer = setTimeout(() => {
+            if (child.pid === undefined) {
+              return;
+            }
+            try {
+              process.kill(-child.pid, "SIGKILL");
+            } catch {
+              // already dead
+            }
+          }, 500);
+          sigkillTimer.unref();
+          return;
+        }
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // ignore
+        }
       };
-    } catch (err) {
-      const execErr = err as NodeJS.ErrnoException & {
-        stdout?: string;
-        stderr?: string;
-        code?: number | string;
-        killed?: boolean;
-        signal?: NodeJS.Signals | null;
+
+      const appendChunk = (target: Buffer[], chunk: Buffer) => {
+        if (totalBytes >= SETUP_SCRIPT_MAX_BUFFER) {
+          bufferExceeded = true;
+          return;
+        }
+        const remaining = SETUP_SCRIPT_MAX_BUFFER - totalBytes;
+        const slice = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
+        target.push(slice);
+        totalBytes += slice.length;
+        if (chunk.length > remaining) {
+          bufferExceeded = true;
+        }
       };
-      const timedOut =
-        execErr.killed === true || execErr.signal === "SIGTERM" || execErr.code === "ETIMEDOUT";
-      const exitCode = timedOut ? 124 : typeof execErr.code === "number" ? execErr.code : 1;
-      const parts = [(execErr.stdout ?? "").trimEnd(), (execErr.stderr ?? "").trimEnd()].filter(
-        Boolean,
-      );
-      if (timedOut) {
-        parts.push(`worktree setup script timed out after ${clampedTimeout}ms`);
-      } else if (parts.length === 0 && execErr.message) {
-        parts.push(execErr.message);
-      }
-      return {
-        setupOutput: parts.join("\n"),
-        setupExitCode: exitCode,
-      };
-    }
+
+      child.stdout?.on("data", (chunk: Buffer) => appendChunk(stdoutChunks, chunk));
+      child.stderr?.on("data", (chunk: Buffer) => appendChunk(stderrChunks, chunk));
+
+      const timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        terminateProcessTree();
+      }, clampedTimeout);
+      timeoutTimer.unref();
+
+      let spawnErrorMessage: string | null = null;
+      child.on("error", (err) => {
+        spawnErrorMessage = err.message;
+      });
+
+      child.on("close", (code) => {
+        clearTimeout(timeoutTimer);
+        if (sigkillTimer !== null) {
+          clearTimeout(sigkillTimer);
+          sigkillTimer = null;
+        }
+        const stdout = Buffer.concat(stdoutChunks).toString("utf8").trimEnd();
+        const stderr = Buffer.concat(stderrChunks).toString("utf8").trimEnd();
+        const parts = [stdout, stderr].filter(Boolean);
+        if (timedOut) {
+          parts.push(`worktree setup script timed out after ${clampedTimeout}ms`);
+          resolvePromise({ setupOutput: parts.join("\n"), setupExitCode: 124 });
+          return;
+        }
+        if (bufferExceeded) {
+          parts.push(`worktree setup script output exceeded ${SETUP_SCRIPT_MAX_BUFFER} bytes`);
+        }
+        if (parts.length === 0 && spawnErrorMessage) {
+          parts.push(spawnErrorMessage);
+        }
+        resolvePromise({
+          setupOutput: parts.join("\n"),
+          setupExitCode: typeof code === "number" ? code : 1,
+        });
+      });
+    });
   }
 
   private async findCheckedOutWorktreeForBranch(
     repoPath: string,
     branchName: string,
   ): Promise<string | null> {
-    const listRes = await this.runGit(repoPath, ["worktree", "list", "--porcelain"], true, false);
-    if (listRes.exitCode !== 0 || listRes.stdout.trim().length === 0) {
+    const listRes = await this.runGit(
+      repoPath,
+      ["worktree", "list", "--porcelain", "-z"],
+      true,
+      false,
+    );
+    if (listRes.exitCode !== 0 || listRes.stdout.length === 0) {
       return null;
     }
     const targetRef = `refs/heads/${branchName}`;
     let currentPath: string | null = null;
-    for (const rawLine of listRes.stdout.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (line.startsWith("worktree ")) {
-        currentPath = line.slice("worktree ".length).trim();
-      } else if (line.startsWith("branch ")) {
-        const ref = line.slice("branch ".length).trim();
+    for (const token of listRes.stdout.split("\0")) {
+      if (token.startsWith("worktree ")) {
+        currentPath = token.slice("worktree ".length);
+      } else if (token.startsWith("branch ")) {
+        const ref = token.slice("branch ".length);
         if (ref === targetRef && currentPath) {
           return currentPath;
         }
-      } else if (line.length === 0) {
+      } else if (token.length === 0) {
         currentPath = null;
       }
     }
@@ -734,6 +795,19 @@ export class GitWorktreeService {
       );
 
       if (branchExistsRes.exitCode === 0) {
+        if (fromCommitArg && fromCommitArg.length > 0) {
+          const existingTipRes = await this.runGit(
+            repoPath,
+            ["rev-parse", "--verify", `refs/heads/${expectedBranchName}^{commit}`],
+            true,
+          );
+          const existingTip = existingTipRes.stdout.trim();
+          if (existingTipRes.exitCode !== 0 || existingTip !== baseCommit) {
+            throw new Error(
+              `Existing branch ${JSON.stringify(expectedBranchName)} points to ${existingTip || "unknown"}, which does not match requested fromCommit ${baseCommit}`,
+            );
+          }
+        }
         await this.runGit(repoPath, ["worktree", "add", worktreePath, expectedBranchName]);
       } else {
         await this.runGit(repoPath, [
@@ -823,6 +897,19 @@ export class GitWorktreeService {
           true,
         );
         if (insideRes.exitCode === 0 && insideRes.stdout.trim() === "true") {
+          if (fromCommitArg && fromCommitArg.length > 0) {
+            const headRes = await this.runGit(
+              worktreePath,
+              ["rev-parse", "--verify", "HEAD^{commit}"],
+              true,
+            );
+            const currentHead = headRes.stdout.trim();
+            if (headRes.exitCode !== 0 || currentHead !== baseCommit) {
+              throw new Error(
+                `Detached read-only worktree at ${worktreePath} is at ${currentHead || "unknown"}, expected ${baseCommit}`,
+              );
+            }
+          }
           return {
             threadId: options.threadId,
             repoId,
@@ -965,6 +1052,17 @@ export class GitWorktreeService {
             true,
           );
           if (cpAlreadyMerged.exitCode !== 0) {
+            const cpParentRes = await this.runGit(
+              repoPath,
+              ["rev-parse", "--verify", `${cpCommit}^1`],
+              true,
+            );
+            const cpParent = cpParentRes.exitCode === 0 ? cpParentRes.stdout.trim() : null;
+            if (cpParent !== null && cpParent !== winnerBranchCommit) {
+              throw new Error(
+                `Winner branch ${JSON.stringify(winnerBranch)} (${winnerBranchCommit}) has newer commits past checkpoint ${checkpointRef} (parent=${cpParent}); refusing to overwrite newer commits`,
+              );
+            }
             const [cpTreeRes, winnerTreeRes] = await Promise.all([
               this.runGit(repoPath, ["rev-parse", `${cpCommit}^{tree}`]),
               this.runGit(repoPath, ["rev-parse", `${winnerBranchCommit}^{tree}`]),

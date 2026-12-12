@@ -598,4 +598,38 @@ describe("Phase 4 Arena, Reminders, Circuit Breaker & Failover Store", () => {
 
     client.dispose();
   });
+
+  it("clearDiffLoading clears in-flight diff loading state on WebSocket disconnect", () => {
+    const sockets: MockWebSocket[] = [];
+    const store = createWorkspaceStore({
+      resubscribe: () => {},
+      requestBody: () => {},
+    });
+    const client = createWorkspaceWsClient({
+      store,
+      url: "ws://127.0.0.1:43120/ws",
+      autoConnect: true,
+      createSocket: (url) => {
+        const socket = new MockWebSocket(url);
+        sockets.push(socket);
+        return socket;
+      },
+    });
+
+    const ws = sockets[0];
+    expect(ws).toBeDefined();
+    if (!ws) {
+      return;
+    }
+    ws.simulateOpen();
+    client.requestDiff("w-arena-1");
+    expect(store.state.diffLoading["w-arena-1"]).toBe(true);
+
+    // Unexpected close must clear diffLoading so Arena auto-fetch retries on reconnect
+    ws.readyState = 3;
+    ws.onclose?.({ code: 1006, reason: "network drop" } as CloseEvent);
+    expect(store.state.diffLoading["w-arena-1"]).toBeUndefined();
+
+    client.dispose();
+  });
 });

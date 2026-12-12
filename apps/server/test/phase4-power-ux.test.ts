@@ -9,6 +9,7 @@ import {
   canDispatchEngine,
   createEmptyOrchestratorState,
   decide,
+  effectiveCircuitState,
   OrchestratorError,
   type OrchestratorState,
   selectHealthyFallbackEngine,
@@ -16,6 +17,7 @@ import {
 import { composeBriefPacket } from "../src/prompt/composer.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
 import { ReminderScheduler } from "../src/runtime/reminder-scheduler.js";
+import { WsGateway } from "../src/ws/gateway.js";
 
 const tempDirs: string[] = [];
 
@@ -251,7 +253,23 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
     }
 
     // Complete all 3 workers -> Arena transitions automatically from "running" -> "ready"
-    for (const wid of ["aw-1", "aw-2", "aw-3"]) {
+    const arenaTurnPairs: ReadonlyArray<readonly [string, string]> = [
+      ["aw-1", "at-1"],
+      ["aw-2", "at-2"],
+      ["aw-3", "at-3"],
+    ];
+    for (const [wid, tid] of arenaTurnPairs) {
+      state = decide(
+        state,
+        {
+          type: "DispatchTurn",
+          projectId: "proj-1",
+          threadId: wid,
+          turnId: tid,
+          engineSessionId: `es-${tid}`,
+        },
+        makeCtx(`cmd-disp-${wid}`, 2_250),
+      ).nextState;
       state = decide(
         state,
         {
@@ -262,6 +280,16 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
           summary: `${wid} done`,
         },
         makeCtx(`cmd-fin-${wid}`, 2_300),
+      ).nextState;
+      state = decide(
+        state,
+        {
+          type: "CompleteTurn",
+          projectId: "proj-1",
+          threadId: wid,
+          turnId: tid,
+        },
+        makeCtx(`cmd-cmp-${wid}`, 2_310),
       ).nextState;
     }
     expect(state.arenas["arena-1"]?.status).toBe("ready");
@@ -789,5 +817,398 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
     expect(brief.packet).toContain("## 5. Selected Worker Checkpoint Summary");
     expect(brief.packet).toContain("## 6. Active Workers & Modified Files (Conflict Awareness)");
     expect(brief.packet).toContain("## 7. Base Commit & Completion Contract");
+  });
+
+  it("covers CodeRabbit hardening: InterruptTurn Arena readiness, mid-turn finish waiting, ScheduleReminder/TriggerDueReminder guards, cooldown expiry, /btw wakes=false, btw chip engine sync, StartArena dedup/untrusted/concurrency, and WsGateway UNSUPPORTED", async () => {
+    const dir = makeTempDir("anyprojects-p4-cr-regressions-");
+    const db = new MainDb(join(dir, "main.db"));
+    const sink = new EventSink(db);
+    let clock = 50_000;
+    const queue = new CommandQueue({ mainDb: db, eventSink: sink, now: () => clock });
+
+    try {
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "CreateProject",
+          projectId: "proj-cr",
+          repoId: "repo-cr",
+          primaryThreadId: "coord-cr",
+          name: "CR-Test",
+          rootPath: "/tmp/repo-cr",
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "UpdateProjectSettings",
+          projectId: "proj-cr",
+          maxConcurrentWorkers: 2,
+        },
+      });
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "SendPrompt",
+          projectId: "proj-cr",
+          threadId: "coord-cr",
+          turnId: "turn-coord-cr",
+          userMessageId: "msg-coord-cr",
+          text: "Coordinate",
+        },
+      });
+
+      // 1. Arena readiness waits for active turn completion even after mid-turn `finish`, AND fires on `InterruptTurn`
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "StartArena",
+          projectId: "proj-cr",
+          arenaGroupId: "arena-ready-test",
+          sourceThreadId: "coord-cr",
+          sourceSeq: 1,
+          title: "Ready Race",
+          prompt: "Build",
+          baseCommit: "abc1234",
+          contextVersion: 1,
+          engines: ["claude", "codex"],
+          workerThreadIds: ["aw-1", "aw-2"],
+          initialTurnIds: ["at-1", "at-2"],
+          initialUserMessageIds: ["am-1", "am-2"],
+        },
+      });
+      // Worker 1 finishes its turn cleanly
+      db.createEngineSession({
+        id: "es-at-1",
+        threadId: "aw-1",
+        engine: "claude",
+        acpSessionId: "acp-at-1",
+        generation: 1,
+        syncedThroughSeq: 0,
+        contractVersionInjected: 1,
+        contextVersionInjected: 1,
+        cliVersion: "1.0.0",
+        status: "active",
+        createdAt: clock,
+      });
+      await queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "DispatchTurn",
+          projectId: "proj-cr",
+          threadId: "aw-1",
+          turnId: "at-1",
+          engineSessionId: "es-at-1",
+        },
+      });
+      await queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordWorkerFinished",
+          projectId: "proj-cr",
+          workerThreadId: "aw-1",
+          turnId: "at-1",
+          status: "done",
+          summary: "Done",
+        },
+      });
+      await queue.enqueue({
+        source: "runtime",
+        command: { type: "CompleteTurn", projectId: "proj-cr", threadId: "aw-1", turnId: "at-1" },
+      });
+      expect(queue.getState().arenas["arena-ready-test"]?.status).toBe("running");
+
+      // Worker 2 reports `finish` mid-turn BEFORE CompleteTurn -> Arena must NOT become ready yet!
+      db.createEngineSession({
+        id: "es-at-2",
+        threadId: "aw-2",
+        engine: "codex",
+        acpSessionId: "acp-at-2",
+        generation: 1,
+        syncedThroughSeq: 0,
+        contractVersionInjected: 1,
+        contextVersionInjected: 1,
+        cliVersion: "1.0.0",
+        status: "active",
+        createdAt: clock,
+      });
+      await queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "DispatchTurn",
+          projectId: "proj-cr",
+          threadId: "aw-2",
+          turnId: "at-2",
+          engineSessionId: "es-at-2",
+        },
+      });
+      await queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordWorkerFinished",
+          projectId: "proj-cr",
+          workerThreadId: "aw-2",
+          turnId: "at-2",
+          status: "done",
+          summary: "Done early",
+        },
+      });
+      expect(queue.getState().arenas["arena-ready-test"]?.status).toBe("running");
+
+      // Cancelling Worker 2's active turn (`InterruptTurn`) settles the Arena -> status becomes `ready`
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "InterruptTurn",
+          projectId: "proj-cr",
+          threadId: "aw-2",
+          turnId: "at-2",
+          reason: "user_cancel",
+        },
+      });
+      expect(queue.getState().arenas["arena-ready-test"]?.status).toBe("ready");
+
+      // 2. /btw needs_input must NEVER wake Coordinator (`wakes: false`), and btw_chips engine syncs on ThreadEngineSwitched
+      const btwRes = await queue.enqueue({
+        source: "external",
+        command: {
+          type: "BtwRequested",
+          projectId: "proj-cr",
+          coordinatorThreadId: "coord-cr",
+          workerThreadId: "btw-cr-1",
+          chipId: "chip-cr-1",
+          initialTurnId: "t-btw-cr-1",
+          initialUserMessageId: "m-btw-cr-1",
+          text: "Quick check",
+          engine: "claude",
+        },
+      });
+      expect(btwRes.state.inboxItems).toBeDefined();
+      await queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordWorkerFinished",
+          projectId: "proj-cr",
+          workerThreadId: "btw-cr-1",
+          turnId: "t-btw-cr-1",
+          status: "needs_input",
+          summary: "Need clarification",
+        },
+      });
+      const btwQuestionInbox = Object.values(queue.getState().inboxItems).find(
+        (i) => i.refId === "btw-cr-1" && i.kind === "worker_question",
+      );
+      expect(btwQuestionInbox?.wakes).toBe(false);
+
+      const switchRes = await queue.enqueue({
+        source: "external",
+        command: {
+          type: "SwitchEngine",
+          projectId: "proj-cr",
+          threadId: "btw-cr-1",
+          engine: "grok",
+        },
+      });
+      expect(switchRes.state.btwChips["chip-cr-1"]?.engine).toBe("grok");
+      const btwUpdatedOp = switchRes.ops.find((op) => op.op === "btw.updated");
+      expect(btwUpdatedOp?.op).toBe("btw.updated");
+      if (btwUpdatedOp?.op === "btw.updated") {
+        expect(btwUpdatedOp.chip.engine).toBe("grok");
+      }
+
+      // 3. Untrusted StartArena gates behind single PermissionRequest with zero immediate worktrees/turns; dedupKey retries are no-op
+      const untrustedArenaRes = await queue.enqueue({
+        source: "external",
+        command: {
+          type: "StartArena",
+          projectId: "proj-cr",
+          arenaGroupId: "arena-untrusted",
+          sourceThreadId: "coord-cr",
+          sourceSeq: 5,
+          title: "Untrusted Arena",
+          prompt: "Do work",
+          baseCommit: "abc1234",
+          contextVersion: 1,
+          engines: ["claude", "codex"],
+          workerThreadIds: ["au-1", "au-2"],
+          initialTurnIds: ["atu-1", "atu-2"],
+          initialUserMessageIds: ["amu-1", "amu-2"],
+          dedupKey: "dedup-arena-1",
+          trustLevel: "untrusted",
+          permissionId: "perm-arena-1",
+          sourceTurnId: "turn-coord-cr",
+        },
+      });
+      expect(untrustedArenaRes.outboxEffects).toHaveLength(0);
+      expect(untrustedArenaRes.state.threads["au-1"]?.status).toBe("awaiting_permission");
+      expect(untrustedArenaRes.state.threads["au-2"]?.status).toBe("awaiting_permission");
+      expect(untrustedArenaRes.state.permissions["perm-arena-1"]?.status).toBe("pending");
+
+      const dedupRetry = await queue.enqueue({
+        source: "external",
+        command: {
+          type: "StartArena",
+          projectId: "proj-cr",
+          arenaGroupId: "arena-untrusted-dup",
+          sourceThreadId: "coord-cr",
+          sourceSeq: 5,
+          title: "Untrusted Arena",
+          prompt: "Do work",
+          baseCommit: "abc1234",
+          contextVersion: 1,
+          engines: ["claude", "codex"],
+          workerThreadIds: ["au-dup-1", "au-dup-2"],
+          initialTurnIds: ["atu-dup-1", "atu-dup-2"],
+          initialUserMessageIds: ["amu-dup-1", "amu-dup-2"],
+          dedupKey: "dedup-arena-1",
+        },
+      });
+      expect(dedupRetry.events).toHaveLength(0);
+
+      // 4. ScheduleReminder rejects running worker; stale expectedRemindAt rejects TriggerDueReminder
+      await expect(
+        queue.enqueue({
+          source: "external",
+          command: {
+            type: "ScheduleReminder",
+            projectId: "proj-cr",
+            threadId: "btw-cr-1",
+            remindAt: clock + 1_000,
+          },
+        }),
+      ).rejects.toThrow(OrchestratorError);
+
+      db.createEngineSession({
+        id: "es-btw-cr-1",
+        threadId: "btw-cr-1",
+        engine: "grok",
+        acpSessionId: "acp-btw-cr-1",
+        generation: 1,
+        syncedThroughSeq: 0,
+        contractVersionInjected: 1,
+        contextVersionInjected: 1,
+        cliVersion: "1.0.0",
+        status: "active",
+        createdAt: clock,
+      });
+      await queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "DispatchTurn",
+          projectId: "proj-cr",
+          threadId: "btw-cr-1",
+          turnId: "t-btw-cr-1",
+          engineSessionId: "es-btw-cr-1",
+        },
+      });
+      await queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "CompleteTurn",
+          projectId: "proj-cr",
+          threadId: "btw-cr-1",
+          turnId: "t-btw-cr-1",
+        },
+      });
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "ScheduleReminder",
+          projectId: "proj-cr",
+          threadId: "btw-cr-1",
+          remindAt: clock + 500,
+          note: "First",
+        },
+      });
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "ScheduleReminder",
+          projectId: "proj-cr",
+          threadId: "btw-cr-1",
+          remindAt: clock + 10_000,
+          note: "Rescheduled",
+        },
+      });
+      await expect(
+        queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "TriggerDueReminder",
+            projectId: "proj-cr",
+            threadId: "btw-cr-1",
+            triggeredAt: clock + 600,
+            expectedRemindAt: clock + 500,
+          },
+        }),
+      ).rejects.toThrow(/rescheduled/i);
+      expect(queue.getState().threads["btw-cr-1"]?.remindAt).toBe(clock + 10_000);
+
+      // 5. Cooldown expiry transitions effective state to half_open and allows dispatch
+      await queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordQuotaFailure",
+          projectId: "proj-cr",
+          threadId: "aw-1",
+          engine: "claude",
+          errorDetail: "429",
+          suggestionId: "sug-cd-1",
+          cooldownMs: 2_000,
+        },
+      });
+      expect(canDispatchEngine(queue.getState().engineCircuits, "claude", clock + 1_000)).toBe(
+        false,
+      );
+      expect(effectiveCircuitState(queue.getState().engineCircuits.claude, clock + 2_000)).toBe(
+        "half_open",
+      );
+      expect(canDispatchEngine(queue.getState().engineCircuits, "claude", clock + 2_000)).toBe(
+        true,
+      );
+
+      // 6. PendingWorkerLaunches table round-trips queued launch rows
+      db.upsertPendingWorkerLaunch({
+        workerThreadId: "btw-cr-1",
+        projectId: "proj-cr",
+        taskId: "task-btw-cr",
+        prompt: "Restored prompt",
+        baseBranch: "main",
+        fromCommit: null,
+        reason: "queued",
+        permissionId: null,
+        btwMetaJson: JSON.stringify({
+          coordinatorThreadId: "coord-cr",
+          mentions: [],
+          selectedWorkerThreadId: null,
+          fromThreadId: null,
+          readOnly: true,
+        }),
+        createdAt: clock,
+      });
+      expect(db.listPendingWorkerLaunches()).toHaveLength(1);
+      db.deletePendingWorkerLaunch("btw-cr-1");
+      expect(db.listPendingWorkerLaunches()).toHaveLength(0);
+
+      // 7. WsGateway must NOT fall back to raw queue for AdoptArenaWinner when adoptArenaWinnerHandler is unset
+      const gateway = new WsGateway({ epoch: "e-test", mainDb: db, commandQueue: queue });
+      await expect(
+        (
+          gateway as unknown as {
+            executeAdoptArenaWinner: (cmdId: string, payload: unknown) => Promise<unknown>;
+          }
+        ).executeAdoptArenaWinner("cmd-unconfigured", {
+          type: "AdoptArenaWinner",
+          projectId: "proj-cr",
+          arenaGroupId: "arena-ready-test",
+          winnerThreadId: "aw-1",
+        }),
+      ).rejects.toThrow(/not configured/i);
+    } finally {
+      db.close();
+    }
   });
 });

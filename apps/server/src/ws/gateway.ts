@@ -68,6 +68,11 @@ export type AdoptArenaWinnerHandler = (
   payload: Extract<ClientCommandPayload, { type: "AdoptArenaWinner" }>,
 ) => Promise<ExecutedCommandResult>;
 
+export type DiscardArenaHandler = (
+  commandId: string,
+  payload: Extract<ClientCommandPayload, { type: "DiscardArena" }>,
+) => Promise<ExecutedCommandResult>;
+
 export interface WsGatewayOptions {
   readonly epoch: string;
   readonly mainDb: MainDb;
@@ -91,6 +96,8 @@ export interface WsGatewayOptions {
   readonly startArena?: StartArenaHandler;
   /** Optional handler adopting an Arena winner branch/PR and cleaning up losers via `SessionManager`. */
   readonly adoptArenaWinner?: AdoptArenaWinnerHandler;
+  /** Optional handler discarding an Arena with mutual exclusion against active adoption. */
+  readonly discardArena?: DiscardArenaHandler;
 }
 
 /**
@@ -146,6 +153,7 @@ export class WsGateway {
   private coordinatorPromptHandler: CoordinatorPromptHandler | undefined;
   private startArenaHandler: StartArenaHandler | undefined;
   private adoptArenaWinnerHandler: AdoptArenaWinnerHandler | undefined;
+  private discardArenaHandler: DiscardArenaHandler | undefined;
   private httpServer: HttpServer | null = null;
   private wss: WebSocketServer | null = null;
   private listeningPort: number | null = null;
@@ -214,6 +222,10 @@ export class WsGateway {
 
   setAdoptArenaWinnerHandler(handler: AdoptArenaWinnerHandler): void {
     this.adoptArenaWinnerHandler = handler;
+  }
+
+  setDiscardArenaHandler(handler: DiscardArenaHandler): void {
+    this.discardArenaHandler = handler;
   }
 
   /** Returns a point-in-time map of active streaming message texts for synchronous snapshot merging. */
@@ -815,8 +827,10 @@ export class WsGateway {
         result = await this.executeCreatePullRequest(commandId, payload);
       } else if (payload.type === "StartArena" && this.startArenaHandler) {
         result = await this.startArenaHandler(commandId, payload);
-      } else if (payload.type === "AdoptArenaWinner" && this.adoptArenaWinnerHandler) {
-        result = await this.adoptArenaWinnerHandler(commandId, payload);
+      } else if (payload.type === "AdoptArenaWinner") {
+        result = await this.executeAdoptArenaWinner(commandId, payload);
+      } else if (payload.type === "DiscardArena" && this.discardArenaHandler) {
+        result = await this.discardArenaHandler(commandId, payload);
       } else if (
         payload.type === "SendPrompt" &&
         this.coordinatorPromptHandler &&
@@ -858,5 +872,18 @@ export class WsGateway {
       );
     }
     return this.createPullRequestHandler(commandId, payload);
+  }
+
+  private async executeAdoptArenaWinner(
+    commandId: string,
+    payload: Extract<ClientCommandPayload, { type: "AdoptArenaWinner" }>,
+  ): Promise<ExecutedCommandResult> {
+    if (!this.adoptArenaWinnerHandler) {
+      throw new CommandQueueError(
+        "UNSUPPORTED",
+        "AdoptArenaWinner handler is not configured on this server",
+      );
+    }
+    return this.adoptArenaWinnerHandler(commandId, payload);
   }
 }

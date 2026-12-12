@@ -357,6 +357,7 @@ export interface ArenaGroup {
   readonly workerThreadIds: readonly string[];
   readonly status: ArenaStatus;
   readonly winnerThreadId: string | null;
+  readonly dedupKey?: string | null;
   readonly createdAt: number;
   readonly updatedAt: number;
 }

@@ -1114,6 +1114,10 @@ export function createWorkspaceStore(
     setState("lastError", null);
   }
 
+  function clearDiffLoading(): void {
+    setState("diffLoading", reconcile({}, { merge: false }));
+  }
+
   function getHiddenBufferSize(): number {
     return hiddenStreamBuffer.size;
   }
@@ -1132,6 +1136,7 @@ export function createWorkspaceStore(
     onBody,
     onDiff,
     markDiffLoading,
+    clearDiffLoading,
     onCommandAck,
     onCommandError,
     addOptimisticUserMessage,

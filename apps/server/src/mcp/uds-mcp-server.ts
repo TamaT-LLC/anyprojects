@@ -72,6 +72,7 @@ export interface PendingWorkerLaunchRequest {
   readonly taskId: string;
   readonly prompt: string;
   readonly baseBranch: string | null;
+  readonly fromCommit?: string | null;
   readonly reason: "queued" | "untrusted_approval";
   readonly permissionId: string | null;
 }
@@ -716,11 +717,47 @@ export class UdsMcpServer {
 
     const contextVersion = this.mainDb.readSharedContext(grant.projectId).overallVersion;
     const sourceSeq = this.mainDb.readLatestSeq(grant.projectId);
+    const coordinatorTurnId = grant.turnId ?? this.resolveCoordinatorTurnId(grant);
+    const arenaDedupKey = sha256Hex(
+      JSON.stringify({
+        kind: "fork_arena",
+        projectId: grant.projectId,
+        turnId: coordinatorTurnId,
+        taskTitle,
+        prompt,
+        engines,
+        baseBranch: effectiveBaseBranch,
+      }),
+    );
+
+    const existingBefore = Object.values(this.commandQueue.getState().arenas).find(
+      (a) => a.projectId === grant.projectId && a.dedupKey === arenaDedupKey,
+    );
+    if (existingBefore) {
+      const currentState = this.commandQueue.getState();
+      return {
+        arenaGroupId: existingBefore.id,
+        workerThreadIds: existingBefore.workerThreadIds,
+        baseCommit: existingBefore.baseCommit,
+        contextVersion: existingBefore.contextVersion,
+        deduplicated: true,
+        tasks: existingBefore.workerThreadIds.map((wid, idx) => {
+          const eng = existingBefore.engines[idx] ?? engines[idx] ?? "claude";
+          const assignedTask = Object.values(currentState.tasks).find(
+            (t) => t.projectId === grant.projectId && t.assignedThreadId === wid,
+          );
+          const st = currentState.threads[wid]?.status ?? "running";
+          return { workerThreadId: wid, taskId: assignedTask?.id ?? wid, engine: eng, status: st };
+        }),
+      };
+    }
+
     const arenaGroupId = this.nextId();
     const workerThreadIds = engines.map(() => this.nextId());
     const initialTurnIds = engines.map(() => this.nextId());
     const initialUserMessageIds = engines.map(() => this.nextId());
     const taskIds = engines.map(() => this.nextId());
+    const permissionId = this.nextId();
 
     const res = await this.commandQueue.enqueue({
       source: "external",
@@ -740,26 +777,56 @@ export class UdsMcpServer {
         initialUserMessageIds,
         taskIds,
         baseBranch: effectiveBaseBranch,
+        dedupKey: arenaDedupKey,
+        trustLevel: grant.trustLevel,
+        permissionId,
+        ...(grant.turnId ? { sourceTurnId: grant.turnId } : {}),
       },
     });
+
+    const deduplicated = res.events.length === 0;
+    const resolvedArena =
+      Object.values(res.state.arenas).find(
+        (a) => a.projectId === grant.projectId && a.dedupKey === arenaDedupKey,
+      ) ?? res.state.arenas[arenaGroupId];
+    const finalArenaId = resolvedArena?.id ?? arenaGroupId;
+    const finalWorkerIds = resolvedArena?.workerThreadIds ?? workerThreadIds;
 
     const tasks: Array<{
       readonly workerThreadId: string;
       readonly taskId: string;
       readonly engine: EngineId;
       readonly status: ThreadStatus;
-    }> = engines.map((engine, idx) => {
-      const workerThreadId = workerThreadIds[idx] as string;
-      const taskId = taskIds[idx] as string;
+    }> = finalWorkerIds.map((workerThreadId, idx) => {
+      const engine = (resolvedArena?.engines[idx] ?? engines[idx] ?? "claude") as EngineId;
+      const assignedTask = Object.values(res.state.tasks).find(
+        (t) => t.projectId === grant.projectId && t.assignedThreadId === workerThreadId,
+      );
+      const taskId = assignedTask?.id ?? (taskIds[idx] as string) ?? workerThreadId;
       const status = res.state.threads[workerThreadId]?.status ?? "running";
+
+      if (!deduplicated && (status === "queued" || status === "awaiting_permission")) {
+        this.onWorkerPendingLaunch?.({
+          projectId: grant.projectId,
+          workerThreadId,
+          taskId,
+          prompt,
+          baseBranch: effectiveBaseBranch,
+          fromCommit: baseCommit || null,
+          reason: status === "awaiting_permission" ? "untrusted_approval" : "queued",
+          permissionId: status === "awaiting_permission" ? permissionId : null,
+        });
+      }
+
       return { workerThreadId, taskId, engine, status };
     });
 
     return {
-      arenaGroupId,
-      workerThreadIds,
-      baseCommit,
-      contextVersion,
+      arenaGroupId: finalArenaId,
+      workerThreadIds: finalWorkerIds,
+      baseCommit: resolvedArena?.baseCommit ?? baseCommit,
+      contextVersion: resolvedArena?.contextVersion ?? contextVersion,
+      deduplicated,
       tasks,
     };
   }

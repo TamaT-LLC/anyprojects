@@ -5,7 +5,7 @@ import type {
   TaskStatus,
   Turn,
 } from "@anyprojects/contracts";
-import { createEffect, createMemo, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js";
 import { type ArenaAdoptionStrategy, ArenaSplitView } from "./components/ArenaSplitView.js";
 import {
   type ArenaSlashSubmitInput,
@@ -44,6 +44,24 @@ export function App() {
   onCleanup(() => {
     wsClient?.dispose();
   });
+
+  const [draftsByThread, setDraftsByThread] = createSignal<Record<string, string>>({});
+
+  const currentThreadDraft = () => {
+    const tid = store.state.selectedThreadId;
+    return tid ? (draftsByThread()[tid] ?? "") : "";
+  };
+
+  const handleDraftChange = (value: string) => {
+    const tid = store.state.selectedThreadId;
+    if (!tid) {
+      return;
+    }
+    setDraftsByThread((prev) => ({
+      ...prev,
+      [tid]: value,
+    }));
+  };
 
   // Sync liveThreads subscription whenever active project or selected thread changes
   let lastSubscribedKey = "";
@@ -90,6 +108,12 @@ export function App() {
       .filter((item) => item.status === "pending" && (pid === "" || item.projectId === pid))
       .sort((a, b) => a.createdAt - b.createdAt);
   });
+
+  const projectPendingFailoverIds = createMemo(() =>
+    pendingFailovers()
+      .map((item) => item.id)
+      .join(","),
+  );
 
   const primaryRepository = createMemo(() => {
     const pid = store.state.projectId;
@@ -554,7 +578,10 @@ export function App() {
   };
 
   return (
-    <div class="flex h-screen w-screen overflow-hidden bg-zinc-950 text-zinc-100">
+    <div
+      data-pending-failover-ids={projectPendingFailoverIds()}
+      class="flex h-screen w-screen overflow-hidden bg-zinc-950 text-zinc-100"
+    >
       <LeftSidebar
         connectionStatus={wsClient.status()}
         projects={projectsList()}
@@ -596,6 +623,8 @@ export function App() {
             autonomousPauseReason={store.state.autonomousPauseReason}
             lastError={store.state.lastError}
             isConnected={isConnected()}
+            draft={currentThreadDraft()}
+            onDraftChange={handleDraftChange}
             onSendPrompt={handleSendPrompt}
             onBtwRequested={handleBtwRequested}
             onForkThread={handleForkThread}

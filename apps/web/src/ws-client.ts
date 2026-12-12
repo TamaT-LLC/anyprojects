@@ -253,6 +253,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         return;
       }
       socket = null;
+      store.clearDiffLoading();
       if (disposed) {
         setStatus("disconnected");
         return;
@@ -266,6 +267,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
+    store.clearDiffLoading();
     if (socket) {
       const prev = socket;
       socket = null;

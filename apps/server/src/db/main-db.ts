@@ -121,6 +121,19 @@ export interface SharedContextPromptSummary {
   readonly entries: readonly SharedContextEntryRow[];
 }
 
+export interface PendingWorkerLaunchRow {
+  readonly workerThreadId: string;
+  readonly projectId: string;
+  readonly taskId: string;
+  readonly prompt: string;
+  readonly baseBranch: string | null;
+  readonly fromCommit: string | null;
+  readonly reason: "queued" | "untrusted_approval";
+  readonly permissionId: string | null;
+  readonly btwMetaJson: string | null;
+  readonly createdAt: number;
+}
+
 export interface InflightTurnRecord {
   readonly turn: Turn;
   readonly projectId: string;
@@ -376,6 +389,7 @@ interface RawArenaRow {
   worker_thread_ids_json: string;
   status: ArenaStatus;
   winner_thread_id: string | null;
+  dedup_key?: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -399,6 +413,19 @@ interface RawFailoverSuggestionRow {
   status: FailoverSuggestionStatus;
   created_at: number;
   resolved_at: number | null;
+}
+
+interface RawPendingWorkerLaunchRow {
+  worker_thread_id: string;
+  project_id: string;
+  task_id: string;
+  prompt: string;
+  base_branch: string | null;
+  from_commit: string | null;
+  reason: "queued" | "untrusted_approval";
+  permission_id: string | null;
+  btw_meta_json: string | null;
+  created_at: number;
 }
 
 interface RawBtwChipRow {
@@ -652,6 +679,7 @@ function mapArenaRow(row: RawArenaRow): ArenaGroup {
     workerThreadIds: parseStringArray(row.worker_thread_ids_json),
     status: row.status,
     winnerThreadId: row.winner_thread_id,
+    ...(row.dedup_key ? { dedupKey: row.dedup_key } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -726,6 +754,7 @@ export class MainDb {
     this.writer.exec(MAIN_DB_SCHEMA_SQL);
     ensureColumn(this.writer, "threads", "read_only", "INTEGER NOT NULL DEFAULT 0");
     ensureColumn(this.writer, "threads", "remind_note", "TEXT");
+    ensureColumn(this.writer, "arenas", "dedup_key", "TEXT");
 
     if (dbPath !== ":memory:") {
       this.reader = new Database(dbPath, { readonly: true, fileMustExist: true });
@@ -1929,6 +1958,52 @@ export class MainDb {
         : this.reader.prepare(`SELECT * FROM btw_chips ORDER BY ordinal ASC`).all()
     ) as RawBtwChipRow[];
     return rows.map(mapBtwChipRow);
+  }
+
+  upsertPendingWorkerLaunch(row: PendingWorkerLaunchRow): void {
+    this.writer
+      .prepare(
+        `INSERT OR REPLACE INTO pending_worker_launches
+           (worker_thread_id, project_id, task_id, prompt, base_branch, from_commit,
+            reason, permission_id, btw_meta_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        row.workerThreadId,
+        row.projectId,
+        row.taskId,
+        row.prompt,
+        row.baseBranch,
+        row.fromCommit,
+        row.reason,
+        row.permissionId,
+        row.btwMetaJson,
+        row.createdAt,
+      );
+  }
+
+  deletePendingWorkerLaunch(workerThreadId: string): void {
+    this.writer
+      .prepare(`DELETE FROM pending_worker_launches WHERE worker_thread_id = ?`)
+      .run(workerThreadId);
+  }
+
+  listPendingWorkerLaunches(): PendingWorkerLaunchRow[] {
+    const rows = this.reader
+      .prepare(`SELECT * FROM pending_worker_launches ORDER BY created_at ASC`)
+      .all() as RawPendingWorkerLaunchRow[];
+    return rows.map((row) => ({
+      workerThreadId: row.worker_thread_id,
+      projectId: row.project_id,
+      taskId: row.task_id,
+      prompt: row.prompt,
+      baseBranch: row.base_branch,
+      fromCommit: row.from_commit,
+      reason: row.reason,
+      permissionId: row.permission_id,
+      btwMetaJson: row.btw_meta_json,
+      createdAt: row.created_at,
+    }));
   }
 
   close(): void {

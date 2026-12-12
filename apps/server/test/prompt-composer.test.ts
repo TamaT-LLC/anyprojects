@@ -571,4 +571,57 @@ describe("composeBriefPacket", () => {
     expect(res.packet).not.toContain("OLDEST");
     expect(res.contextToSeq).toBe(3);
   });
+
+  it("tail-clips oversized latest Coordinator message within maxChars, supports mcpAvailable=false, and preserves readOnly contract in Rehydration", () => {
+    const longTurnId = `turn-${"x".repeat(260)}`;
+    const maxChars = 256;
+    const res = composeBriefPacket({
+      workerThreadId: "th-clip-1",
+      workerTitle: "Tail Clip",
+      contractVersion: 1,
+      contextVersion: 1,
+      contextSnapshotText: null,
+      btwPrompt: "Check tail",
+      coordinatorMessages: [
+        {
+          id: "m-long",
+          turnId: longTurnId,
+          role: "user",
+          text: `OLD_START_PREFIX ${"z".repeat(260)} IMPORTANT_TAIL_CORRECTION`,
+          ordinal: 0,
+          seq: 1,
+        },
+      ],
+      maxCoordinatorContextChars: maxChars,
+      baseCommit: null,
+      mcpAvailable: false,
+    });
+
+    const excerptLine = res.packet.split("\n").find((l) => l.startsWith("- [USER")) ?? "";
+    expect(excerptLine.length).toBeLessThanOrEqual(maxChars);
+    expect(excerptLine).toContain("IMPORTANT_TAIL_CORRECTION");
+    expect(excerptLine).not.toContain("OLD_START_PREFIX");
+    expect(res.packet).not.toContain("MUST call the built-in MCP tool `finish(");
+    expect(res.packet).toContain("MCP tools are not enabled");
+
+    const rehydrated = composeRehydrationPacket({
+      threadId: "th-ro-rehydrate",
+      threadTitle: "ReadOnly Switch",
+      role: "worker",
+      origin: "btw",
+      generation: 2,
+      targetEngine: "codex",
+      previousEngine: "claude",
+      reason: "engine_switch",
+      contractVersion: 1,
+      contextVersion: 1,
+      contextSnapshotText: null,
+      taskDefinition: "Inspect auth flow",
+      messages: [],
+      readOnly: true,
+    });
+    expect(rehydrated.packet).toContain("Read-Only");
+    expect(rehydrated.packet).toContain("Read-Only No-Edit Rule");
+    expect(rehydrated.packet).not.toContain("isolated Worker running in a dedicated Git worktree");
+  });
 });

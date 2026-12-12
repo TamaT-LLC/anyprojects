@@ -281,6 +281,7 @@ CREATE TABLE IF NOT EXISTS arenas (
   worker_thread_ids_json TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('running', 'ready', 'adopted', 'discarded')),
   winner_thread_id TEXT,
+  dedup_key TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -319,6 +320,19 @@ CREATE TABLE IF NOT EXISTS btw_chips (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_btw_chips_thread_ord ON btw_chips(thread_id, ordinal);
+
+CREATE TABLE IF NOT EXISTS pending_worker_launches (
+  worker_thread_id TEXT PRIMARY KEY REFERENCES threads(id),
+  project_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  base_branch TEXT,
+  from_commit TEXT,
+  reason TEXT NOT NULL CHECK (reason IN ('queued', 'untrusted_approval')),
+  permission_id TEXT,
+  btw_meta_json TEXT,
+  created_at INTEGER NOT NULL
+);
 `;
 
 export const JOURNAL_DB_SCHEMA_SQL = `

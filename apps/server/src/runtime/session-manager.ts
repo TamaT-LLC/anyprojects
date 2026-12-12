@@ -395,11 +395,13 @@ export class SessionManager {
   private readonly pendingPermissions = new Map<string, PendingPermissionRoute>();
   private readonly pendingWorktrees = new Map<string, Promise<ThreadWorktreeInfo | null>>();
   private readonly pendingWorktreeRemovals = new Map<string, Promise<void>>();
+  private readonly activeArenaOps = new Set<string>();
+  private readonly activeArenaPromises = new Set<Promise<unknown>>();
   private readonly btwLaunchMetaByThread = new Map<string, BtwLaunchMeta>();
   private readonly workerFinishCalledTurns = new Set<string>();
   private readonly workerFinishCalledThreads = new Set<string>();
   private readonly queuedWorkers: PendingWorkerLaunchRequest[] = [];
-  private readonly untrustedWorkersByPermissionId = new Map<string, PendingWorkerLaunchRequest>();
+  private readonly untrustedWorkersByPermissionId = new Map<string, PendingWorkerLaunchRequest[]>();
   private readonly unsubscribeQueue: () => void;
   private shuttingDown = false;
   private abortedForCrashTest = false;
@@ -466,12 +468,93 @@ export class SessionManager {
   }
 
   registerPendingWorkerLaunch(request: PendingWorkerLaunchRequest): void {
+    const btwMeta = this.btwLaunchMetaByThread.get(request.workerThreadId);
+    try {
+      this.mainDb.upsertPendingWorkerLaunch({
+        workerThreadId: request.workerThreadId,
+        projectId: request.projectId,
+        taskId: request.taskId,
+        prompt: request.prompt,
+        baseBranch: request.baseBranch,
+        fromCommit: request.fromCommit ?? null,
+        reason: request.reason,
+        permissionId: request.permissionId,
+        btwMetaJson: btwMeta ? JSON.stringify(btwMeta) : null,
+        createdAt: this.now(),
+      });
+    } catch {
+      // Ignore if DB closed during teardown
+    }
+
     if (request.reason === "untrusted_approval" && request.permissionId) {
-      this.untrustedWorkersByPermissionId.set(request.permissionId, request);
+      const existingList = this.untrustedWorkersByPermissionId.get(request.permissionId) ?? [];
+      const filtered = existingList.filter((w) => w.workerThreadId !== request.workerThreadId);
+      filtered.push(request);
+      this.untrustedWorkersByPermissionId.set(request.permissionId, filtered);
       return;
     }
     if (!this.queuedWorkers.some((w) => w.workerThreadId === request.workerThreadId)) {
       this.queuedWorkers.push(request);
+    }
+  }
+
+  restorePendingWorkerLaunches(options?: { readonly promoteQueued?: boolean }): void {
+    if (this.shuttingDown) {
+      return;
+    }
+    const rows = this.mainDb.listPendingWorkerLaunches();
+    const state = this.commandQueue.getState();
+    const projectIdsToPromote = new Set<string>();
+
+    for (const row of rows) {
+      const thread = state.threads[row.workerThreadId];
+      if (!thread || (thread.status !== "queued" && thread.status !== "awaiting_permission")) {
+        try {
+          this.mainDb.deletePendingWorkerLaunch(row.workerThreadId);
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+
+      if (row.btwMetaJson && !this.btwLaunchMetaByThread.has(row.workerThreadId)) {
+        try {
+          const parsed = JSON.parse(row.btwMetaJson) as BtwLaunchMeta;
+          if (parsed && typeof parsed.coordinatorThreadId === "string") {
+            this.btwLaunchMetaByThread.set(row.workerThreadId, parsed);
+          }
+        } catch {
+          // ignore malformed persisted metadata
+        }
+      }
+
+      const req: PendingWorkerLaunchRequest = {
+        projectId: row.projectId,
+        workerThreadId: row.workerThreadId,
+        taskId: row.taskId,
+        prompt: row.prompt,
+        baseBranch: row.baseBranch,
+        fromCommit: row.fromCommit,
+        reason: thread.status === "awaiting_permission" ? "untrusted_approval" : "queued",
+        permissionId: row.permissionId,
+      };
+
+      if (req.reason === "untrusted_approval" && req.permissionId) {
+        const list = this.untrustedWorkersByPermissionId.get(req.permissionId) ?? [];
+        if (!list.some((item) => item.workerThreadId === req.workerThreadId)) {
+          list.push(req);
+        }
+        this.untrustedWorkersByPermissionId.set(req.permissionId, list);
+      } else if (!this.queuedWorkers.some((item) => item.workerThreadId === req.workerThreadId)) {
+        this.queuedWorkers.push(req);
+        projectIdsToPromote.add(row.projectId);
+      }
+    }
+
+    if (options?.promoteQueued !== false) {
+      for (const pid of projectIdsToPromote) {
+        void this.tryPromoteQueuedWorkers(pid);
+      }
     }
   }
 
@@ -730,6 +813,9 @@ export class SessionManager {
     commandId: string,
     payload: Extract<ClientCommandPayload, { type: "AdoptArenaWinner" }>,
   ): Promise<ExecutedCommandResult> {
+    if (this.shuttingDown) {
+      throw new OrchestratorError("INVALID_STATE", "Server is shutting down");
+    }
     const state = this.commandQueue.getState();
     const arena = state.arenas[payload.arenaGroupId];
     if (!arena || arena.projectId !== payload.projectId) {
@@ -756,84 +842,142 @@ export class SessionManager {
         `Thread ${payload.winnerThreadId} is not a participant of arena ${arena.id}`,
       );
     }
-
-    const pendingWorktree = this.pendingWorktrees.get(payload.winnerThreadId);
-    if (pendingWorktree) {
-      await pendingWorktree;
+    if (this.activeArenaOps.has(payload.arenaGroupId)) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Arena ${payload.arenaGroupId} already has an adoption or discard operation in progress`,
+      );
     }
 
-    const winnerThread = this.commandQueue.getState().threads[payload.winnerThreadId];
-    const winnerWorktree = this.mainDb.getThreadWorktree(payload.winnerThreadId);
-    const repo = winnerWorktree
-      ? state.repositories[winnerWorktree.repoId]
-      : Object.values(state.repositories).find(
-          (r) => r.projectId === payload.projectId && r.isPrimary,
-        );
-    const strategy = payload.strategy ?? "merge";
+    // Reserve per-arena lock synchronously before any `await` so concurrent requests reject cleanly
+    this.activeArenaOps.add(payload.arenaGroupId);
 
-    let adoptedCommit: string | null = null;
-    let mergedIntoBranch: string | null = null;
-    let prUrl: string | null = null;
+    const opPromise = (async (): Promise<ExecutedCommandResult> => {
+      try {
+        const pendingWorktree = this.pendingWorktrees.get(payload.winnerThreadId);
+        if (pendingWorktree) {
+          await pendingWorktree;
+        }
 
-    if (repo && winnerWorktree?.branchName && existsSync(repo.rootPath)) {
-      if (strategy === "pr") {
-        const prResult = await this.gitHubPr.createPullRequest({
-          threadId: payload.winnerThreadId,
-          repoId: repo.id,
-          worktreePath: winnerWorktree.worktreePath,
-          baseBranch: winnerWorktree.baseBranch,
-          branchName: winnerWorktree.branchName,
-          title: payload.prTitle ?? `Arena winner: ${arena.title}`,
-          body:
-            payload.prBody ??
-            `Adopted Arena winner (${winnerThread?.preferredEngine ?? "worker"}) for "${arena.title}".`,
-        });
-        prUrl = prResult.prUrl;
-        await this.commandQueue.enqueue({
+        const latestState = this.commandQueue.getState();
+        const winnerThread = latestState.threads[payload.winnerThreadId];
+        const winnerWorktree = this.mainDb.getThreadWorktree(payload.winnerThreadId);
+        const repo = winnerWorktree
+          ? latestState.repositories[winnerWorktree.repoId]
+          : Object.values(latestState.repositories).find(
+              (r) => r.projectId === payload.projectId && r.isPrimary,
+            );
+        if (!repo || !existsSync(repo.rootPath) || !winnerWorktree?.branchName) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `Cannot adopt Arena winner ${payload.winnerThreadId}: repository or winner branch/worktree is unavailable`,
+          );
+        }
+
+        const strategy = payload.strategy ?? "merge";
+        let adoptedCommit: string | null = null;
+        let mergedIntoBranch: string | null = null;
+        let prUrl: string | null = null;
+
+        if (strategy === "pr") {
+          const prResult = await this.gitHubPr.createPullRequest({
+            threadId: payload.winnerThreadId,
+            repoId: repo.id,
+            worktreePath: winnerWorktree.worktreePath,
+            baseBranch: winnerWorktree.baseBranch,
+            branchName: winnerWorktree.branchName,
+            title: payload.prTitle ?? `Arena winner: ${arena.title}`,
+            body:
+              payload.prBody ??
+              `Adopted Arena winner (${winnerThread?.preferredEngine ?? "worker"}) for "${arena.title}".`,
+          });
+          prUrl = prResult.prUrl;
+          await this.commandQueue.enqueue({
+            source: "runtime",
+            command: {
+              type: "RecordPullRequestCreated",
+              projectId: payload.projectId,
+              pr: {
+                threadId: prResult.threadId,
+                repoId: prResult.repoId,
+                prUrl: prResult.prUrl,
+                branchName: prResult.branchName,
+                title: prResult.title,
+                createdAt: prResult.createdAt,
+              },
+            },
+          });
+        } else {
+          const adoptRes = await this.gitWorktree.adoptWorktreeBranch({
+            repoPath: repo.rootPath,
+            repoId: repo.id,
+            baseBranch: winnerWorktree.baseBranch,
+            winnerBranch: winnerWorktree.branchName,
+            ...(winnerThread?.latestCheckpointRef
+              ? { winnerCheckpointRef: winnerThread.latestCheckpointRef }
+              : {}),
+            worktreePath: winnerWorktree.worktreePath,
+            commitMessage: `Adopt arena winner: ${arena.title} [${winnerThread?.preferredEngine ?? "worker"}]`,
+          });
+          adoptedCommit = adoptRes.adoptedCommit;
+          mergedIntoBranch = adoptRes.mergedIntoBranch;
+        }
+
+        // Enqueue via `source: "runtime"` so an already-merged Git adoption persists even if shutdown started mid-merge
+        return await this.commandQueue.enqueue({
+          commandId,
           source: "runtime",
           command: {
-            type: "RecordPullRequestCreated",
+            type: "FinalizeArenaAdoption",
             projectId: payload.projectId,
-            pr: {
-              threadId: prResult.threadId,
-              repoId: prResult.repoId,
-              prUrl: prResult.prUrl,
-              branchName: prResult.branchName,
-              title: prResult.title,
-              createdAt: prResult.createdAt,
-            },
+            arenaGroupId: payload.arenaGroupId,
+            winnerThreadId: payload.winnerThreadId,
+            adoptedCommit,
+            mergedIntoBranch,
+            prUrl,
           },
         });
-      } else {
-        const adoptRes = await this.gitWorktree.adoptWorktreeBranch({
-          repoPath: repo.rootPath,
-          repoId: repo.id,
-          baseBranch: winnerWorktree.baseBranch,
-          winnerBranch: winnerWorktree.branchName,
-          ...(winnerThread?.latestCheckpointRef
-            ? { winnerCheckpointRef: winnerThread.latestCheckpointRef }
-            : {}),
-          worktreePath: winnerWorktree.worktreePath,
-          commitMessage: `Adopt arena winner: ${arena.title} [${winnerThread?.preferredEngine ?? "worker"}]`,
-        });
-        adoptedCommit = adoptRes.adoptedCommit;
-        mergedIntoBranch = adoptRes.mergedIntoBranch;
+      } finally {
+        this.activeArenaOps.delete(payload.arenaGroupId);
       }
-    }
+    })();
 
-    return this.commandQueue.enqueue({
-      commandId,
-      source: "external",
-      command: {
-        type: "FinalizeArenaAdoption",
-        projectId: payload.projectId,
-        arenaGroupId: payload.arenaGroupId,
-        winnerThreadId: payload.winnerThreadId,
-        adoptedCommit,
-        mergedIntoBranch,
-        prUrl,
-      },
-    });
+    this.activeArenaPromises.add(opPromise);
+    try {
+      return await opPromise;
+    } finally {
+      this.activeArenaPromises.delete(opPromise);
+    }
+  }
+
+  async discardArena(
+    commandId: string,
+    payload: Extract<ClientCommandPayload, { type: "DiscardArena" }>,
+  ): Promise<ExecutedCommandResult> {
+    if (this.shuttingDown) {
+      throw new OrchestratorError("INVALID_STATE", "Server is shutting down");
+    }
+    if (this.activeArenaOps.has(payload.arenaGroupId)) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Arena ${payload.arenaGroupId} already has an adoption or discard operation in progress`,
+      );
+    }
+    this.activeArenaOps.add(payload.arenaGroupId);
+    const opPromise = (async (): Promise<ExecutedCommandResult> => {
+      try {
+        return await this.commandQueue.enqueueClientCommand(commandId, payload);
+      } finally {
+        this.activeArenaOps.delete(payload.arenaGroupId);
+      }
+    })();
+
+    this.activeArenaPromises.add(opPromise);
+    try {
+      return await opPromise;
+    } finally {
+      this.activeArenaPromises.delete(opPromise);
+    }
   }
 
   /**
@@ -851,6 +995,17 @@ export class SessionManager {
 
     // Step 1: Reject new external commands
     this.commandQueue.setRejectingExternalCommands(true);
+
+    // Wait for any in-flight Arena adoption/discard operations before cancelling & closing DB
+    if (this.activeArenaPromises.size > 0) {
+      await Promise.race([
+        Promise.allSettled([...this.activeArenaPromises]),
+        new Promise<void>((resolveTimer) => {
+          const timer = setTimeout(resolveTimer, 5_000);
+          timer.unref();
+        }),
+      ]);
+    }
 
     // Step 2: Send session/cancel + auto-cancel all pending permissions on every active session
     const cancelPromises: Promise<unknown>[] = [];
@@ -1021,9 +1176,33 @@ export class SessionManager {
           taskId: assignedTask?.id ?? cmd.taskId ?? cmd.workerThreadId,
           prompt: cmd.text,
           baseBranch: cmd.baseBranch ?? null,
+          fromCommit: cmd.fromCommit ?? null,
           reason: "queued",
           permissionId: null,
         });
+      }
+    }
+
+    if (result.command.type === "StartArena" && result.events.length > 0) {
+      const cmd = result.command;
+      for (let i = 0; i < cmd.workerThreadIds.length; i += 1) {
+        const wid = cmd.workerThreadIds[i] as string;
+        const wThread = result.state.threads[wid];
+        if (wThread?.status === "queued") {
+          const assignedTask = Object.values(result.state.tasks).find(
+            (t) => t.assignedThreadId === wid,
+          );
+          this.registerPendingWorkerLaunch({
+            projectId: cmd.projectId,
+            workerThreadId: wid,
+            taskId: assignedTask?.id ?? cmd.taskIds?.[i] ?? wid,
+            prompt: cmd.prompt,
+            baseBranch: cmd.baseBranch ?? null,
+            fromCommit: cmd.baseCommit || null,
+            reason: "queued",
+            permissionId: null,
+          });
+        }
       }
     }
 
@@ -1080,9 +1259,23 @@ export class SessionManager {
         const pendingUntrusted = this.untrustedWorkersByPermissionId.get(
           event.payload.permissionId,
         );
-        if (pendingUntrusted) {
+        if (pendingUntrusted && pendingUntrusted.length > 0) {
           this.untrustedWorkersByPermissionId.delete(event.payload.permissionId);
           void this.handleUntrustedWorkerApproval(pendingUntrusted, event.payload.decision);
+        }
+      } else if (event.eventType === "ThreadStatusChanged") {
+        const st = event.payload.status;
+        if (st === "archived" || st === "completed" || st === "failed") {
+          const tid = event.payload.threadId;
+          const qIdx = this.queuedWorkers.findIndex((w) => w.workerThreadId === tid);
+          if (qIdx !== -1) {
+            this.queuedWorkers.splice(qIdx, 1);
+          }
+          try {
+            this.mainDb.deletePendingWorkerLaunch(tid);
+          } catch {
+            // ignore
+          }
         }
       } else if (event.eventType === "WorkerFinished") {
         this.markWorkerFinishCalled(event.payload.threadId, event.payload.turnId);
@@ -1112,76 +1305,97 @@ export class SessionManager {
   }
 
   private async handleUntrustedWorkerApproval(
-    request: PendingWorkerLaunchRequest,
+    requests: readonly PendingWorkerLaunchRequest[],
     decision: "approved" | "denied",
   ): Promise<void> {
     if (this.shuttingDown) {
       return;
     }
     if (decision === "denied") {
-      try {
-        await this.commandQueue.enqueue({
-          source: "runtime",
-          command: {
-            type: "UpdateTaskStatus",
-            projectId: request.projectId,
-            taskId: request.taskId,
-            status: "cancelled",
-          },
-        });
-      } catch {
-        // ignore if task missing
-      }
-      return;
-    }
-
-    const state = this.commandQueue.getState();
-    const project = state.projects[request.projectId];
-    const repo = Object.values(state.repositories).find(
-      (r) => r.projectId === request.projectId && r.isPrimary,
-    );
-    if (repo && existsSync(repo.rootPath)) {
-      try {
-        const worker = state.threads[request.workerThreadId];
-        const created = await this.gitWorktree.createWorktree({
-          repoPath: repo.rootPath,
-          repoId: repo.id,
-          worktreesRoot: this.worktreesRoot,
-          projectId: request.projectId,
-          threadId: request.workerThreadId,
-          slug: worker?.title ?? "worker",
-          baseBranch: request.baseBranch ?? repo.defaultBaseBranch,
-          ...(project?.worktreeSetupScript ? { setupScript: project.worktreeSetupScript } : {}),
-        });
-        await this.commandQueue.enqueue({
-          source: "runtime",
-          command: {
-            type: "RecordWorktreeCreated",
-            projectId: request.projectId,
-            worktree: {
-              threadId: created.threadId,
-              repoId: created.repoId,
-              worktreePath: created.worktreePath,
-              branchName: created.branchName,
-              baseBranch: created.baseBranch,
-              baseCommit: created.baseCommit,
+      for (const request of requests) {
+        try {
+          this.mainDb.deletePendingWorkerLaunch(request.workerThreadId);
+        } catch {
+          // ignore
+        }
+        try {
+          await this.commandQueue.enqueue({
+            source: "runtime",
+            command: {
+              type: "UpdateTaskStatus",
+              projectId: request.projectId,
+              taskId: request.taskId,
+              status: "cancelled",
             },
-          },
-        });
-      } catch {
-        // worktree creation is best-effort if repo path is non-git
+          });
+        } catch {
+          // ignore if task missing
+        }
       }
-    }
-
-    const runningCount = Object.values(this.commandQueue.getState().threads).filter(
-      (t) => t.projectId === request.projectId && t.role === "worker" && t.status === "running",
-    ).length;
-    if (project && runningCount >= project.maxConcurrentWorkers) {
-      this.queuedWorkers.push({ ...request, reason: "queued", permissionId: null });
       return;
     }
 
-    await this.launchQueuedWorker(request);
+    for (const request of requests) {
+      if (this.shuttingDown) {
+        return;
+      }
+      const state = this.commandQueue.getState();
+      const project = state.projects[request.projectId];
+      const repo = Object.values(state.repositories).find(
+        (r) => r.projectId === request.projectId && r.isPrimary,
+      );
+      if (repo && existsSync(repo.rootPath)) {
+        try {
+          const worker = state.threads[request.workerThreadId];
+          const created = await this.gitWorktree.createWorktree({
+            repoPath: repo.rootPath,
+            repoId: repo.id,
+            worktreesRoot: this.worktreesRoot,
+            projectId: request.projectId,
+            threadId: request.workerThreadId,
+            slug: worker?.title ?? "worker",
+            baseBranch: request.baseBranch ?? repo.defaultBaseBranch,
+            ...(request.fromCommit ? { fromCommit: request.fromCommit } : {}),
+            ...(project?.worktreeSetupScript ? { setupScript: project.worktreeSetupScript } : {}),
+          });
+          await this.commandQueue.enqueue({
+            source: "runtime",
+            command: {
+              type: "RecordWorktreeCreated",
+              projectId: request.projectId,
+              worktree: {
+                threadId: created.threadId,
+                repoId: created.repoId,
+                worktreePath: created.worktreePath,
+                branchName: created.branchName,
+                baseBranch: created.baseBranch,
+                baseCommit: created.baseCommit,
+              },
+            },
+          });
+          if (created.setupExitCode !== undefined && created.setupExitCode !== 0) {
+            await this.notifySetupScriptFailure(
+              request.projectId,
+              request.workerThreadId,
+              worker?.title ?? request.workerThreadId,
+              created.setupExitCode,
+            );
+          }
+        } catch {
+          // worktree creation is best-effort if repo path is non-git
+        }
+      }
+
+      const runningCount = Object.values(this.commandQueue.getState().threads).filter(
+        (t) => t.projectId === request.projectId && t.role === "worker" && t.status === "running",
+      ).length;
+      if (project && runningCount >= project.maxConcurrentWorkers) {
+        this.registerPendingWorkerLaunch({ ...request, reason: "queued", permissionId: null });
+        continue;
+      }
+
+      await this.launchQueuedWorker(request);
+    }
   }
 
   private async tryPromoteQueuedWorkers(projectId: string): Promise<void> {
@@ -1227,6 +1441,12 @@ export class SessionManager {
     }
 
     try {
+      this.mainDb.deletePendingWorkerLaunch(request.workerThreadId);
+    } catch {
+      // ignore
+    }
+
+    try {
       await this.commandQueue.enqueue({
         source: "runtime",
         command: {
@@ -1242,6 +1462,43 @@ export class SessionManager {
       });
     } catch {
       // ignore if thread was cancelled/removed concurrently
+    }
+  }
+
+  private async notifySetupScriptFailure(
+    projectId: string,
+    threadId: string,
+    threadTitle: string,
+    exitCode: number,
+  ): Promise<void> {
+    if (this.shuttingDown) {
+      return;
+    }
+    const state = this.commandQueue.getState();
+    const coord = Object.values(state.threads).find(
+      (t) => t.projectId === projectId && t.role === "coordinator",
+    );
+    if (!coord) {
+      return;
+    }
+    try {
+      await this.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "EnqueueInboxItem",
+          projectId,
+          threadId: coord.id,
+          itemId: this.nextId(),
+          kind: "worker_question",
+          refId: threadId,
+          refRev: state.threads[threadId]?.revision ?? 0,
+          wakes: false,
+          trustLevel: "trusted",
+          summary: `Worktree setup script failed (exit code ${exitCode}) for "${threadTitle}"; worktree kept without completed setup.`,
+        },
+      });
+    } catch {
+      // Ignore if coordinator/project unavailable
     }
   }
 
@@ -1274,7 +1531,7 @@ export class SessionManager {
           setupScript !== undefined ? setupScript : (project?.worktreeSetupScript ?? null);
 
         const created =
-          detached || thread.role === "coordinator"
+          thread.role === "coordinator"
             ? await this.gitWorktree.createCoordinatorReadOnlyWorktree({
                 repoPath: repo.rootPath,
                 repoId: repo.id,
@@ -1283,17 +1540,27 @@ export class SessionManager {
                 threadId,
                 baseBranch,
               })
-            : await this.gitWorktree.createWorktree({
-                repoPath: repo.rootPath,
-                repoId: repo.id,
-                worktreesRoot: this.worktreesRoot,
-                projectId,
-                threadId,
-                slug: thread.title,
-                baseBranch,
-                ...(fromCommit ? { fromCommit } : {}),
-                ...(effectiveSetupScript !== null ? { setupScript: effectiveSetupScript } : {}),
-              });
+            : detached
+              ? await this.gitWorktree.createDetachedReadOnlyWorktree({
+                  repoPath: repo.rootPath,
+                  repoId: repo.id,
+                  worktreesRoot: this.worktreesRoot,
+                  projectId,
+                  threadId,
+                  baseBranch,
+                  ...(fromCommit ? { fromCommit } : {}),
+                })
+              : await this.gitWorktree.createWorktree({
+                  repoPath: repo.rootPath,
+                  repoId: repo.id,
+                  worktreesRoot: this.worktreesRoot,
+                  projectId,
+                  threadId,
+                  slug: thread.title,
+                  baseBranch,
+                  ...(fromCommit ? { fromCommit } : {}),
+                  ...(effectiveSetupScript !== null ? { setupScript: effectiveSetupScript } : {}),
+                });
 
         if (this.shuttingDown) {
           return null;
@@ -1316,6 +1583,17 @@ export class SessionManager {
             worktree,
           },
         });
+        if ("setupExitCode" in created && created.setupExitCode !== 0) {
+          const setupDetail = `worktree setup script exited with code ${created.setupExitCode}`;
+          this.safeUpdateOutboxStatus(effect.id, "failed", setupDetail);
+          await this.notifySetupScriptFailure(
+            projectId,
+            threadId,
+            thread.title,
+            created.setupExitCode,
+          );
+          return worktree;
+        }
         this.safeUpdateOutboxStatus(effect.id, "done", null);
         return worktree;
       } catch (err) {
@@ -1339,6 +1617,19 @@ export class SessionManager {
 
     const promise = (async (): Promise<void> => {
       try {
+        // Cancel any active turn first so ensureSession / completion cannot outlive removal
+        const activeTurn = this.activeTurns.get(threadId);
+        if (activeTurn) {
+          activeTurn.cancelled = true;
+          const activeSess = this.sessions.get(threadId);
+          if (activeSess) {
+            void activeSess.client.cancel().catch(() => undefined);
+          }
+          if (activeTurn.completionPromise) {
+            await activeTurn.completionPromise.catch(() => undefined);
+          }
+        }
+
         // Wait for any in-flight worktree creation for this thread first
         const pendingCreate = this.pendingWorktrees.get(threadId);
         if (pendingCreate) {
@@ -1470,6 +1761,7 @@ export class SessionManager {
 
   private async runTurn(turnCtx: ActiveTurnContext, promptText: string): Promise<void> {
     const { projectId, threadId, turnId, outboxId } = turnCtx;
+    let dispatchedEngine: EngineId | null = null;
 
     try {
       // Wait for any in-flight worktree creation before computing cwd & checkpoint
@@ -1483,9 +1775,15 @@ export class SessionManager {
       if (!thread) {
         throw new Error(`Thread ${threadId} not found`);
       }
+      dispatchedEngine = thread.preferredEngine;
+      if (thread.status === "archived" || turnCtx.cancelled || this.shuttingDown) {
+        this.safeDeleteJournalByTurn(turnId);
+        this.safeUpdateOutboxStatus(outboxId, "abandoned", "thread_archived_before_dispatch");
+        return;
+      }
 
       // Circuit Breaker gate: never dispatch turns to an engine whose circuit breaker is open!
-      if (!canDispatchEngine(state.engineCircuits, thread.preferredEngine)) {
+      if (!canDispatchEngine(state.engineCircuits, thread.preferredEngine, this.now())) {
         const circuit = state.engineCircuits[thread.preferredEngine];
         const reason = `Engine "${thread.preferredEngine}" circuit breaker is open${circuit?.lastError ? ` (${circuit.lastError})` : ""}`;
         const currentTurn = state.turns[turnId];
@@ -1514,6 +1812,39 @@ export class SessionManager {
 
       const currentTurnRecord = state.turns[turnId];
       let worktree = this.mainDb.getThreadWorktree(threadId);
+      const btwMeta = this.btwLaunchMetaByThread.get(threadId);
+      const fromWorkerThread = btwMeta?.fromThreadId
+        ? state.threads[btwMeta.fromThreadId]
+        : undefined;
+      if (
+        thread.origin === "btw" &&
+        thread.readOnly === true &&
+        (fromWorkerThread?.latestCheckpointRef || thread.latestCheckpointRef) &&
+        (!worktree || !existsSync(worktree.worktreePath))
+      ) {
+        const reason = `Detached read-only worktree for /btw --from ${btwMeta?.fromThreadId ?? threadId} is unavailable`;
+        if (
+          currentTurnRecord &&
+          (currentTurnRecord.status === "requested" ||
+            currentTurnRecord.status === "dispatched" ||
+            currentTurnRecord.status === "streaming")
+        ) {
+          await this.commandQueue.enqueue({
+            source: "runtime",
+            command: {
+              type: "FailTurn",
+              projectId,
+              threadId,
+              turnId,
+              errorKind: "UnknownEngineError",
+              errorDetail: reason,
+            },
+          });
+        }
+        this.safeDeleteJournalByTurn(turnId);
+        this.safeUpdateOutboxStatus(outboxId, "failed", reason);
+        return;
+      }
       const repo = worktree
         ? state.repositories[worktree.repoId]
         : Object.values(state.repositories).find((r) => r.projectId === projectId && r.isPrimary);
@@ -1580,12 +1911,17 @@ export class SessionManager {
         }
       }
 
-      if (turnCtx.cancelled || this.shuttingDown) {
+      if (
+        turnCtx.cancelled ||
+        this.shuttingDown ||
+        this.commandQueue.getState().threads[threadId]?.status === "archived"
+      ) {
         this.safeUpdateOutboxStatus(outboxId, "abandoned", "cancelled_before_dispatch");
         return;
       }
 
       const session = await this.ensureSession(thread, cwd);
+      dispatchedEngine = session.engine;
       this.udsMcpServer?.updateThreadTurnContext(threadId, {
         turnId,
         trustLevel: currentTurnRecord?.trustLevel ?? "trusted",
@@ -1659,6 +1995,35 @@ export class SessionManager {
         wallClockTimer.unref();
       }
 
+      // Re-verify Circuit Breaker for actual `session.engine` immediately before ACP dispatch
+      const latestBeforePrompt = this.commandQueue.getState();
+      if (!canDispatchEngine(latestBeforePrompt.engineCircuits, session.engine, this.now())) {
+        const openCircuit = latestBeforePrompt.engineCircuits[session.engine];
+        const reason = `Engine "${session.engine}" circuit breaker is open${openCircuit?.lastError ? ` (${openCircuit.lastError})` : ""}`;
+        const activeTurnRow = latestBeforePrompt.turns[turnId];
+        if (
+          activeTurnRow &&
+          (activeTurnRow.status === "requested" ||
+            activeTurnRow.status === "dispatched" ||
+            activeTurnRow.status === "streaming")
+        ) {
+          await this.commandQueue.enqueue({
+            source: "runtime",
+            command: {
+              type: "FailTurn",
+              projectId,
+              threadId,
+              turnId,
+              errorKind: "QuotaExceededError",
+              errorDetail: reason,
+            },
+          });
+        }
+        this.safeDeleteJournalByTurn(turnId);
+        this.safeUpdateOutboxStatus(outboxId, "failed", reason);
+        return;
+      }
+
       // Execute ACP session/prompt (streaming events are handled via handleAcpEvent)
       let promptRes: Awaited<ReturnType<AcpSessionClient["prompt"]>>;
       try {
@@ -1671,6 +2036,22 @@ export class SessionManager {
           clearTimeout(wallClockTimer);
           wallClockTimer = null;
         }
+      }
+
+      // Close half-open / open circuit automatically after a successful probe turn
+      const circuitAfterPrompt = this.commandQueue.getState().engineCircuits[session.engine];
+      if (circuitAfterPrompt && circuitAfterPrompt.state !== "closed" && !this.shuttingDown) {
+        await this.commandQueue
+          .enqueue({
+            source: "runtime",
+            command: {
+              type: "ResetCircuitBreaker",
+              projectId,
+              engine: session.engine,
+              state: "closed",
+            },
+          })
+          .catch(() => undefined);
       }
 
       // Wait for all queued stream / tool / permission event commits to settle
@@ -1842,7 +2223,11 @@ export class SessionManager {
         return;
       }
 
-      if (turnCtx.cancelled || this.shuttingDown) {
+      if (
+        turnCtx.cancelled ||
+        this.shuttingDown ||
+        this.commandQueue.getState().threads[threadId]?.status === "archived"
+      ) {
         this.safeDeleteJournalByTurn(turnId);
         this.safeUpdateOutboxStatus(outboxId, "done", null);
         return;
@@ -1909,6 +2294,7 @@ export class SessionManager {
 
       // Phase 4: On QuotaExceededError, open Engine Circuit Breaker and emit FailoverSuggested (or auto-failover if opted in)
       if (errorKind === "QuotaExceededError" && failedThread && !this.shuttingDown) {
+        const failedEngine = dispatchedEngine ?? failedThread.preferredEngine;
         try {
           await this.commandQueue.enqueue({
             source: "runtime",
@@ -1916,7 +2302,7 @@ export class SessionManager {
               type: "RecordQuotaFailure",
               projectId,
               threadId,
-              engine: failedThread.preferredEngine,
+              engine: failedEngine,
               errorDetail,
               suggestionId: this.nextId(),
               turnId,
@@ -2153,7 +2539,7 @@ export class SessionManager {
       let selectedWorker: BriefSelectedWorkerSummary | null = null;
       if (btwMeta?.selectedWorkerThreadId) {
         const sw = state.threads[btwMeta.selectedWorkerThreadId];
-        if (sw) {
+        if (sw && sw.projectId === thread.projectId && sw.role === "worker") {
           selectedWorker = {
             threadId: sw.id,
             title: sw.title,
@@ -2237,6 +2623,7 @@ export class SessionManager {
         fromWorkerId: btwMeta?.fromThreadId ?? null,
         fromCheckpointRef: fromWorker?.latestCheckpointRef ?? null,
         readOnly,
+        mcpAvailable: Boolean(this.udsMcpServer),
       });
 
       const systemPromptAppend =
@@ -2361,6 +2748,7 @@ export class SessionManager {
         previousInterruptReason,
         ...(this.maxDigestChars !== undefined ? { maxDigestChars: this.maxDigestChars } : {}),
         spillFilePath,
+        readOnly: thread.readOnly === true,
       });
 
       if (composedPacket.spilled && composedPacket.spillContent && composedPacket.spillFilePath) {
@@ -2399,6 +2787,7 @@ export class SessionManager {
       previousInterruptReason,
       rehydrationPacket,
       userText,
+      readOnly: thread.readOnly === true,
     });
   }
 

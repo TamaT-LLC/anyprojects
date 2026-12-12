@@ -233,6 +233,12 @@ function ArenaWorkerColumn(props: {
           </button>
         </div>
 
+        <Show when={props.entry.diff?.truncated}>
+          <div class="rounded border border-amber-500/30 bg-amber-950/30 px-2 py-1 text-[11px] text-amber-200">
+            Diff output truncated for size safety. Inspect full diff locally before adopting.
+          </div>
+        </Show>
+
         <Show
           when={files().length > 0}
           fallback={
@@ -324,6 +330,13 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
       props.diffLoading,
     ),
   );
+  const entriesById = createMemo<Record<string, ArenaWorkerEntry>>(() => {
+    const map: Record<string, ArenaWorkerEntry> = {};
+    for (const entry of entries()) {
+      map[entry.threadId] = entry;
+    }
+    return map;
+  });
 
   const isFinalized = createMemo(
     () => props.arena.status === "adopted" || props.arena.status === "discarded",
@@ -454,19 +467,23 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
       {/* Side-by-Side Comparison Columns */}
       <div class="ap-scroll flex-1 overflow-y-auto p-4">
         <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
-          <For each={entries()}>
-            {(entry) => (
-              <ArenaWorkerColumn
-                arena={props.arena}
-                entry={entry}
-                isFinalized={isFinalized()}
-                strategy={adoptStrategy()}
-                isConnected={props.isConnected}
-                highlightClient={highlightClient}
-                onSelectThread={props.onSelectThread}
-                onRequestDiff={props.onRequestDiff}
-                onAdoptWinner={props.onAdoptWinner}
-              />
+          <For each={props.arena.workerThreadIds}>
+            {(workerId) => (
+              <Show when={entriesById()[workerId]}>
+                {(entryAccessor) => (
+                  <ArenaWorkerColumn
+                    arena={props.arena}
+                    entry={entryAccessor()}
+                    isFinalized={isFinalized()}
+                    strategy={adoptStrategy()}
+                    isConnected={props.isConnected}
+                    highlightClient={highlightClient}
+                    onSelectThread={props.onSelectThread}
+                    onRequestDiff={props.onRequestDiff}
+                    onAdoptWinner={props.onAdoptWinner}
+                  />
+                )}
+              </Show>
             )}
           </For>
         </div>

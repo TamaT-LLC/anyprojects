@@ -354,6 +354,11 @@ export async function startAnyProjectsServer(
         wsGateway.setAdoptArenaWinnerHandler((commandId, payload) =>
           sessionManager.adoptArenaWinner(commandId, payload),
         );
+        wsGateway.setDiscardArenaHandler((commandId, payload) =>
+          sessionManager.discardArena(commandId, payload),
+        );
+
+        sessionManager.restorePendingWorkerLaunches({ promoteQueued: !safeMode.active });
 
         runtimeRefs.commandQueue = commandQueue;
         runtimeRefs.inboxScheduler = inboxScheduler;

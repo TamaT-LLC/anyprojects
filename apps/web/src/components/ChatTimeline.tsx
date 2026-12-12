@@ -76,6 +76,8 @@ export interface ChatTimelineProps {
   readonly onSelectThread: (threadId: string) => void;
   readonly onResumeAutonomousLoop: () => void;
   readonly onDismissError: () => void;
+  readonly draft?: string;
+  readonly onDraftChange?: (value: string) => void;
 }
 
 function MessageCard(props: { item: MessageItem; isPendingAck: boolean }) {
@@ -189,7 +191,7 @@ function BtwChipCard(props: {
   readonly workerThread: Thread | undefined;
   readonly onSelectThread: (threadId: string) => void;
 }) {
-  const engine = () => props.chip.engine ?? props.workerThread?.preferredEngine;
+  const engine = () => props.workerThread?.preferredEngine ?? props.chip.engine;
   const readOnly = () => Boolean(props.chip.readOnly ?? props.workerThread?.readOnly);
   const status = (): ThreadStatus => props.workerThread?.status ?? props.chip.status ?? "queued";
 
@@ -227,7 +229,15 @@ function BtwChipCard(props: {
 }
 
 export function ChatTimeline(props: ChatTimelineProps) {
-  const [draft, setDraft] = createSignal("");
+  const [localDraft, setLocalDraft] = createSignal("");
+  const draft = () => props.draft ?? localDraft();
+  const setDraft = (value: string) => {
+    if (props.onDraftChange) {
+      props.onDraftChange(value);
+    } else {
+      setLocalDraft(value);
+    }
+  };
   const [slashError, setSlashError] = createSignal<string | null>(null);
   const [showModelOptions, setShowModelOptions] = createSignal(false);
   const [modelDraft, setModelDraft] = createSignal("");

@@ -172,6 +172,7 @@ export class EventSink {
   private readonly stmtUpsertFailoverSuggestion: Database.Statement;
   private readonly stmtUpsertBtwChip: Database.Statement;
   private readonly stmtUpdateBtwChipsStatusByWorker: Database.Statement;
+  private readonly stmtUpdateBtwChipsEngineByWorker: Database.Statement;
   private readonly stmtSelectBtwChipsByWorker: Database.Statement;
 
   constructor(mainDb: MainDb, upcasters = new EventUpcasterRegistry()) {
@@ -405,8 +406,8 @@ export class EventSink {
       `INSERT OR REPLACE INTO arenas
          (id, project_id, title, prompt, base_commit, context_version,
           source_thread_id, source_seq, engines_json, worker_thread_ids_json,
-          status, winner_thread_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          status, winner_thread_id, dedup_key, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtUpsertEngineCircuit = w.prepare(
       `INSERT OR REPLACE INTO engine_circuits
@@ -426,6 +427,9 @@ export class EventSink {
     );
     this.stmtUpdateBtwChipsStatusByWorker = w.prepare(
       `UPDATE btw_chips SET status = ? WHERE worker_thread_id = ?`,
+    );
+    this.stmtUpdateBtwChipsEngineByWorker = w.prepare(
+      `UPDATE btw_chips SET engine = ? WHERE worker_thread_id = ?`,
     );
     this.stmtSelectBtwChipsByWorker = w.prepare(
       `SELECT * FROM btw_chips WHERE worker_thread_id = ? ORDER BY ordinal ASC`,
@@ -699,6 +703,28 @@ export class EventSink {
         const updated = this.readThreadProjection(event.payload.threadId);
         if (updated) {
           ops.push({ op: "thread.upserted", thread: updated });
+        }
+        const btwChange = this.stmtUpdateBtwChipsEngineByWorker.run(
+          event.payload.engine,
+          event.payload.threadId,
+        );
+        if (btwChange.changes > 0) {
+          const chipRows = this.stmtSelectBtwChipsByWorker.all(event.payload.threadId) as Array<
+            Record<string, unknown>
+          >;
+          for (const row of chipRows) {
+            const chip: BtwChipItem = {
+              kind: "btwChip",
+              id: String(row.id),
+              threadId: String(row.thread_id),
+              workerThreadId: String(row.worker_thread_id),
+              title: String(row.title),
+              readOnly: Number(row.read_only ?? 0) !== 0,
+              ...(row.engine ? { engine: row.engine as EngineId } : {}),
+              ...(row.status ? { status: row.status as ThreadStatus } : {}),
+            };
+            ops.push({ op: "btw.updated", chip });
+          }
         }
         break;
       }
@@ -1318,6 +1344,7 @@ export class EventSink {
       JSON.stringify(arena.workerThreadIds),
       arena.status,
       arena.winnerThreadId,
+      arena.dedupKey ?? null,
       arena.createdAt,
       arena.updatedAt,
     );

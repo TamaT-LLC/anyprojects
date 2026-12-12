@@ -148,7 +148,6 @@ export function RightInspector(props: RightInspectorProps) {
     }
     const trimmed = setupScriptDraft().trim();
     props.onUpdateProjectSettings({
-      autoFailoverEnabled: project.autoFailoverEnabled,
       worktreeSetupScript: trimmed.length > 0 ? trimmed : null,
     });
   };

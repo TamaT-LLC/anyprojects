@@ -96,6 +96,7 @@ export class ReminderScheduler {
               threadId: thread.id,
               inboxItemId: this.nextId(),
               triggeredAt: currentNow,
+              ...(thread.remindAt !== null ? { expectedRemindAt: thread.remindAt } : {}),
             },
           });
           if (!res.duplicate && res.events.some((e) => e.eventType === "ReminderTriggered")) {

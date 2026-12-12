@@ -1,6 +1,7 @@
 import type {
   ArenaGroup,
   BtwChipItem,
+  CircuitBreakerState,
   Command,
   CoordinatorInboxItem,
   CoordinatorViolation,
@@ -197,11 +198,30 @@ export function getEngineCircuitStatus(
   );
 }
 
+export function effectiveCircuitState(
+  circuit: EngineCircuitStatus | undefined,
+  now?: number,
+): CircuitBreakerState {
+  if (!circuit) {
+    return "closed";
+  }
+  if (
+    circuit.state === "open" &&
+    now !== undefined &&
+    circuit.cooldownUntil !== null &&
+    now >= circuit.cooldownUntil
+  ) {
+    return "half_open";
+  }
+  return circuit.state;
+}
+
 export function canDispatchEngine(
   circuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>,
   engine: EngineId,
+  now?: number,
 ): boolean {
-  return getEngineCircuitStatus(circuits, engine).state !== "open";
+  return effectiveCircuitState(circuits[engine], now) !== "open";
 }
 
 /**
@@ -366,6 +386,18 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
       if (!existing) {
         return state;
       }
+      let nextBtwChips = state.btwChips;
+      for (const chip of Object.values(state.btwChips)) {
+        if (chip.workerThreadId === existing.id && chip.engine !== event.payload.engine) {
+          if (nextBtwChips === state.btwChips) {
+            nextBtwChips = { ...state.btwChips };
+          }
+          (nextBtwChips as Record<string, BtwChipItem>)[chip.id] = {
+            ...chip,
+            engine: event.payload.engine,
+          };
+        }
+      }
       return {
         ...state,
         threads: {
@@ -379,6 +411,7 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
             updatedAt: event.createdAt,
           },
         },
+        btwChips: nextBtwChips,
       };
     }
 
@@ -1120,6 +1153,7 @@ function maybeEmitArenaReadyEvent(
   updatedThreadId: string,
   updatedStatus: ThreadStatus,
   events: DomainEvent[],
+  endingTurnId?: string,
 ): void {
   const thread = state.threads[updatedThreadId];
   if (!thread?.arenaGroupId) {
@@ -1137,9 +1171,14 @@ function maybeEmitArenaReadyEvent(
     status === "idle" ||
     status === "archived";
 
+  const hasOtherActiveTurn = (tid: string): boolean =>
+    Object.values(state.turns).some(
+      (t) => t.threadId === tid && t.id !== endingTurnId && isTurnActive(t.status),
+    );
+
   const allSettled = arena.workerThreadIds.every((tid) => {
     const st = tid === updatedThreadId ? updatedStatus : state.threads[tid]?.status;
-    return st !== undefined && isSettled(st);
+    return st !== undefined && isSettled(st) && !hasOtherActiveTurn(tid);
   });
   if (allSettled) {
     events.push({
@@ -1912,25 +1951,37 @@ export function decide(
       const reason =
         command.type === "CancelTurn" ? (command.reason ?? "cancelled_by_user") : command.reason;
 
-      events.push(
-        {
-          eventId: ctx.nextId(),
-          projectId: command.projectId,
-          repoId: null,
-          aggregateKind: "turn",
-          aggregateId: turn.id,
-          eventType: "TurnInterrupted",
-          eventVersion: 1,
-          commandId: ctx.commandId,
-          createdAt: ctx.now,
-          payload: {
-            turnId: turn.id,
-            threadId: turn.threadId,
-            reason,
-            endedAt: ctx.now,
-          },
+      const currentThreadStatus = state.threads[turn.threadId]?.status;
+      const nextThreadStatus: ThreadStatus =
+        currentThreadStatus === "archived" ? "archived" : "idle";
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "turn",
+        aggregateId: turn.id,
+        eventType: "TurnInterrupted",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          turnId: turn.id,
+          threadId: turn.threadId,
+          reason,
+          endedAt: ctx.now,
         },
-        makeThreadStatusEvent(ctx, command.projectId, turn.threadId, "idle"),
+      });
+      if (nextThreadStatus !== "archived") {
+        events.push(makeThreadStatusEvent(ctx, command.projectId, turn.threadId, "idle"));
+      }
+      maybeEmitArenaReadyEvent(
+        state,
+        ctx,
+        command.projectId,
+        turn.threadId,
+        nextThreadStatus,
+        events,
+        turn.id,
       );
       return finalizeDecision(state, events, outboxEffects);
     }
@@ -1963,7 +2014,8 @@ export function decide(
       let resolvedThreadStatus: ThreadStatus = thread?.status ?? "idle";
       if (
         !thread ||
-        (thread.status !== "completed" &&
+        (thread.status !== "archived" &&
+          thread.status !== "completed" &&
           thread.status !== "blocked" &&
           thread.status !== "needs_input")
       ) {
@@ -1977,6 +2029,7 @@ export function decide(
         turn.threadId,
         resolvedThreadStatus,
         events,
+        turn.id,
       );
       if (thread?.role === "coordinator" && isAutonomousTrigger(turn.triggerKind)) {
         const project = state.projects[command.projectId];
@@ -2032,29 +2085,40 @@ export function decide(
           });
         }
       }
-      events.push(
-        {
-          eventId: ctx.nextId(),
-          projectId: command.projectId,
-          repoId: null,
-          aggregateKind: "turn",
-          aggregateId: turn.id,
-          eventType: "TurnFailed",
-          eventVersion: 1,
-          commandId: ctx.commandId,
-          createdAt: ctx.now,
-          payload: {
-            turnId: turn.id,
-            threadId: turn.threadId,
-            errorKind: command.errorKind,
-            errorDetail: command.errorDetail,
-            endCheckpointRef: command.endCheckpointRef ?? null,
-            endedAt: ctx.now,
-          },
+      const currentThreadStatus = state.threads[turn.threadId]?.status;
+      const nextThreadStatus: ThreadStatus =
+        currentThreadStatus === "archived" ? "archived" : "failed";
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "turn",
+        aggregateId: turn.id,
+        eventType: "TurnFailed",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          turnId: turn.id,
+          threadId: turn.threadId,
+          errorKind: command.errorKind,
+          errorDetail: command.errorDetail,
+          endCheckpointRef: command.endCheckpointRef ?? null,
+          endedAt: ctx.now,
         },
-        makeThreadStatusEvent(ctx, command.projectId, turn.threadId, "failed"),
+      });
+      if (nextThreadStatus !== "archived") {
+        events.push(makeThreadStatusEvent(ctx, command.projectId, turn.threadId, "failed"));
+      }
+      maybeEmitArenaReadyEvent(
+        state,
+        ctx,
+        command.projectId,
+        turn.threadId,
+        nextThreadStatus,
+        events,
+        turn.id,
       );
-      maybeEmitArenaReadyEvent(state, ctx, command.projectId, turn.threadId, "failed", events);
       return finalizeDecision(state, events, outboxEffects);
     }
 
@@ -2949,7 +3013,7 @@ export function decide(
           kind: inboxKind,
           refId: worker.id,
           refRev: nextRevision,
-          wakes: !(isBtw && command.status === "done"),
+          wakes: !isBtw,
           trustLevel: "trusted",
           status: "pending",
           deliveredTurnId: null,
@@ -3346,6 +3410,20 @@ export function decide(
               : {}),
           },
         });
+      } else if (readOnly && fromCommit !== undefined && primaryRepo) {
+        outboxEffects.push({
+          id: ctx.nextId(),
+          projectId: command.projectId,
+          effectType: "CREATE_WORKTREE",
+          idempotencyClass: "idempotent",
+          payload: {
+            threadId: workerThread.id,
+            repoId: primaryRepo.id,
+            baseBranch: command.baseBranch ?? primaryRepo.defaultBaseBranch,
+            detached: true,
+            fromCommit,
+          },
+        });
       }
 
       if (!isAtCapacity) {
@@ -3538,6 +3616,14 @@ export function decide(
           `Source thread ${command.sourceThreadId} not found in project ${command.projectId}`,
         );
       }
+      if (command.dedupKey) {
+        const existingArena = Object.values(state.arenas).find(
+          (a) => a.projectId === command.projectId && a.dedupKey === command.dedupKey,
+        );
+        if (existingArena) {
+          return { events: [], outboxEffects: [], nextState: state };
+        }
+      }
       if (state.arenas[command.arenaGroupId]) {
         throw new OrchestratorError(
           "ALREADY_EXISTS",
@@ -3563,6 +3649,20 @@ export function decide(
         }
       }
 
+      const sourceTurnId =
+        command.sourceTurnId ??
+        findActiveTurnForThread(state, command.sourceThreadId)?.id ??
+        Object.values(state.turns).find((t) => t.threadId === command.sourceThreadId)?.id;
+      const sourceTurn = sourceTurnId ? state.turns[sourceTurnId] : undefined;
+      const isUntrusted =
+        command.trustLevel === "untrusted" || sourceTurn?.trustLevel === "untrusted";
+      if (isUntrusted && !sourceTurnId) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          "Cannot gate untrusted StartArena without an associated source turn",
+        );
+      }
+
       const arena: ArenaGroup = {
         id: command.arenaGroupId,
         projectId: command.projectId,
@@ -3576,6 +3676,7 @@ export function decide(
         workerThreadIds: [...command.workerThreadIds],
         status: "running",
         winnerThreadId: null,
+        ...(command.dedupKey ? { dedupKey: command.dedupKey } : {}),
         createdAt: ctx.now,
         updatedAt: ctx.now,
       };
@@ -3596,6 +3697,9 @@ export function decide(
       const primaryRepo = Object.values(state.repositories).find(
         (r) => r.projectId === command.projectId && r.isPrimary,
       );
+      let availableSlots = isUntrusted
+        ? 0
+        : Math.max(0, project.maxConcurrentWorkers - countRunningWorkers(state, command.projectId));
 
       for (let idx = 0; idx < command.engines.length; idx += 1) {
         const engine = command.engines[idx] as EngineId;
@@ -3604,6 +3708,15 @@ export function decide(
         const initialUserMessageId = command.initialUserMessageIds[idx] as string;
         const taskId = command.taskIds?.[idx] ?? ctx.nextId();
         const workerTitle = `${command.title} [${engine}]`;
+        const canRunImmediately = !isUntrusted && availableSlots > 0;
+        const workerStatus: ThreadStatus = isUntrusted
+          ? "awaiting_permission"
+          : canRunImmediately
+            ? "running"
+            : "queued";
+        if (canRunImmediately) {
+          availableSlots -= 1;
+        }
 
         const workerThread: Thread = {
           id: workerThreadId,
@@ -3617,7 +3730,7 @@ export function decide(
           preferredEngine: engine,
           preferredModel: null,
           preferredEffort: null,
-          status: "running",
+          status: workerStatus,
           remindAt: null,
           remindNote: null,
           finishSummary: null,
@@ -3636,37 +3749,9 @@ export function decide(
           title: workerTitle,
           assignedThreadId: workerThread.id,
           arenaGroupId: arena.id,
-          status: "in_progress",
+          status: workerStatus === "running" ? "in_progress" : "queued",
           createdAt: ctx.now,
           updatedAt: ctx.now,
-        };
-
-        const initialTurn: Turn = {
-          id: initialTurnId,
-          threadId: workerThread.id,
-          engineSessionId: null,
-          triggerKind: "user",
-          trustLevel: "trusted",
-          status: "requested",
-          preambleBlobSha256: null,
-          startCheckpointRef: null,
-          endCheckpointRef: null,
-          errorKind: null,
-          errorDetail: null,
-          startedAt: ctx.now,
-          endedAt: null,
-        };
-
-        const userMessage: MessageItem = {
-          kind: "message",
-          id: initialUserMessageId,
-          threadId: workerThread.id,
-          turnId: initialTurn.id,
-          role: "user",
-          status: "complete",
-          text: command.prompt,
-          ordinal: 0,
-          createdAt: ctx.now,
         };
 
         events.push(
@@ -3694,33 +3779,9 @@ export function decide(
             createdAt: ctx.now,
             payload: { task },
           },
-          {
-            eventId: ctx.nextId(),
-            projectId: command.projectId,
-            repoId: null,
-            aggregateKind: "turn",
-            aggregateId: initialTurn.id,
-            eventType: "TurnRequested",
-            eventVersion: 1,
-            commandId: ctx.commandId,
-            createdAt: ctx.now,
-            payload: { turn: initialTurn, userMessage },
-          },
-          {
-            eventId: ctx.nextId(),
-            projectId: command.projectId,
-            repoId: null,
-            aggregateKind: "turn",
-            aggregateId: initialTurn.id,
-            eventType: "MessageStarted",
-            eventVersion: 1,
-            commandId: ctx.commandId,
-            createdAt: ctx.now,
-            payload: { item: userMessage, ordinal: 0 },
-          },
         );
 
-        if (primaryRepo) {
+        if (!isUntrusted && primaryRepo) {
           outboxEffects.push({
             id: ctx.nextId(),
             projectId: command.projectId,
@@ -3738,17 +3799,103 @@ export function decide(
           });
         }
 
-        outboxEffects.push({
-          id: ctx.nextId(),
-          projectId: command.projectId,
-          effectType: "START_TURN",
-          idempotencyClass: "at-most-once",
-          payload: {
+        if (canRunImmediately) {
+          const initialTurn: Turn = {
+            id: initialTurnId,
+            threadId: workerThread.id,
+            engineSessionId: null,
+            triggerKind: "user",
+            trustLevel: "trusted",
+            status: "requested",
+            preambleBlobSha256: null,
+            startCheckpointRef: null,
+            endCheckpointRef: null,
+            errorKind: null,
+            errorDetail: null,
+            startedAt: ctx.now,
+            endedAt: null,
+          };
+
+          const userMessage: MessageItem = {
+            kind: "message",
+            id: initialUserMessageId,
             threadId: workerThread.id,
             turnId: initialTurn.id,
-            userMessageId: userMessage.id,
+            role: "user",
+            status: "complete",
             text: command.prompt,
-          },
+            ordinal: 0,
+            createdAt: ctx.now,
+          };
+
+          events.push(
+            {
+              eventId: ctx.nextId(),
+              projectId: command.projectId,
+              repoId: null,
+              aggregateKind: "turn",
+              aggregateId: initialTurn.id,
+              eventType: "TurnRequested",
+              eventVersion: 1,
+              commandId: ctx.commandId,
+              createdAt: ctx.now,
+              payload: { turn: initialTurn, userMessage },
+            },
+            {
+              eventId: ctx.nextId(),
+              projectId: command.projectId,
+              repoId: null,
+              aggregateKind: "turn",
+              aggregateId: initialTurn.id,
+              eventType: "MessageStarted",
+              eventVersion: 1,
+              commandId: ctx.commandId,
+              createdAt: ctx.now,
+              payload: { item: userMessage, ordinal: 0 },
+            },
+          );
+
+          outboxEffects.push({
+            id: ctx.nextId(),
+            projectId: command.projectId,
+            effectType: "START_TURN",
+            idempotencyClass: "at-most-once",
+            payload: {
+              threadId: workerThread.id,
+              turnId: initialTurn.id,
+              userMessageId: userMessage.id,
+              text: command.prompt,
+            },
+          });
+        }
+      }
+
+      if (isUntrusted && sourceTurnId) {
+        const permId = command.permissionId ?? ctx.nextId();
+        const permission: Permission = {
+          id: permId,
+          threadId: command.sourceThreadId,
+          turnId: sourceTurnId,
+          engineGeneration: 0,
+          acpRequestId: `mcp:fork_arena:${arena.id}`,
+          toolName: "fork_arena",
+          toolKind: "other",
+          inputSummary: `Approve untrusted Arena "${command.title}" (${command.engines.join(", ")})`,
+          status: "pending",
+          createdAt: ctx.now,
+          resolvedAt: null,
+        };
+        events.push({
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "turn",
+          aggregateId: sourceTurnId,
+          eventType: "PermissionRequested",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: { permission },
         });
       }
 
@@ -4011,10 +4158,16 @@ export function decide(
           "Cannot schedule reminder on the Coordinator thread",
         );
       }
-      if (thread.status === "archived") {
+      if (
+        thread.status === "running" ||
+        thread.status === "awaiting_permission" ||
+        thread.status === "queued" ||
+        thread.status === "archived" ||
+        findActiveTurnForThread(state, thread.id) !== undefined
+      ) {
         throw new OrchestratorError(
           "INVALID_STATE",
-          `Cannot schedule reminder on archived thread ${thread.id}`,
+          `Cannot schedule reminder on ${thread.status} thread ${thread.id}`,
         );
       }
       if (!Number.isFinite(command.remindAt) || command.remindAt <= 0) {
@@ -4081,13 +4234,25 @@ export function decide(
           `Thread ${command.threadId} not found in project ${command.projectId}`,
         );
       }
-      if (thread.status !== "reminded") {
+      if (thread.status !== "reminded" || thread.remindAt === null) {
         throw new OrchestratorError(
           "INVALID_STATE",
           `Thread ${thread.id} is not in reminded state (status=${thread.status})`,
         );
       }
       const triggeredAt = command.triggeredAt ?? ctx.now;
+      if (command.expectedRemindAt !== undefined && thread.remindAt !== command.expectedRemindAt) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Reminder for thread ${thread.id} was rescheduled (expected=${command.expectedRemindAt}, actual=${thread.remindAt})`,
+        );
+      }
+      if (thread.remindAt > triggeredAt) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Reminder for thread ${thread.id} is not yet due (remindAt=${thread.remindAt}, triggeredAt=${triggeredAt})`,
+        );
+      }
       events.push({
         eventId: ctx.nextId(),
         projectId: command.projectId,
@@ -4404,7 +4569,7 @@ export function decide(
           `Failover target engine cannot be the failed engine "${suggestion.failedEngine}"`,
         );
       }
-      if (!canDispatchEngine(state.engineCircuits, targetEngine)) {
+      if (!canDispatchEngine(state.engineCircuits, targetEngine, ctx.now)) {
         throw new OrchestratorError(
           "INVALID_STATE",
           `Target engine "${targetEngine}" circuit breaker is open`,

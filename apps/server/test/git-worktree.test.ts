@@ -1,5 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -657,7 +665,12 @@ describe("GitWorktreeService", () => {
     const worktreesRoot = makeTempDir("anyprojects-wt-btw-ro-");
     const worktrees = new GitWorktreeService();
 
-    expect(buildDetachedReadOnlyDirName("thread-btw-01JXYZ9999")).toBe("btw-ro-jxyz9999");
+    expect(buildDetachedReadOnlyDirName("thread-btw-01JXYZ9999")).toBe(
+      "btw-ro-thread-btw-01JXYZ9999",
+    );
+    expect(buildDetachedReadOnlyDirName("worker-a-12345678")).not.toBe(
+      buildDetachedReadOnlyDirName("worker-b-12345678"),
+    );
 
     const ro = await worktrees.createDetachedReadOnlyWorktree({
       repoPath,
@@ -671,7 +684,7 @@ describe("GitWorktreeService", () => {
     expect(ro.alreadyExisted).toBe(false);
     expect(ro.branchName).toBeNull();
     expect(ro.baseCommit).toBe(baseCommit);
-    expect(ro.worktreePath).toBe(join(worktreesRoot, "proj-1", "btw-ro-jxyz9999"));
+    expect(ro.worktreePath).toBe(join(worktreesRoot, "proj-1", "btw-ro-thread-btw-01JXYZ9999"));
     expect(existsSync(join(ro.worktreePath, "shared.txt"))).toBe(true);
 
     // HEAD is detached
@@ -692,5 +705,148 @@ describe("GitWorktreeService", () => {
     });
     expect(roAgain.alreadyExisted).toBe(true);
     expect(roAgain.worktreePath).toBe(ro.worktreePath);
+  });
+
+  it("refuses reusing existing branch when fromCommit differs, kills setup child process tree on timeout, rejects stale checkpoint overwrite, and resolves non-ASCII paths with -z", async () => {
+    const parent = makeTempDir("anyprojects-wt-hardening-");
+    const repoPath = join(parent, "開発-repo");
+    mkdirSync(repoPath, { recursive: true });
+    execFileSync("git", ["init", "-b", "main", repoPath]);
+    execFileSync("git", ["-C", repoPath, "config", "user.name", "Test"]);
+    execFileSync("git", ["-C", repoPath, "config", "user.email", "test@example.com"]);
+    writeFileSync(join(repoPath, "shared.txt"), "base\n", "utf8");
+    execFileSync("git", ["-C", repoPath, "add", "."]);
+    execFileSync("git", ["-C", repoPath, "commit", "-m", "initial"]);
+    const baseCommit = execFileSync("git", ["-C", repoPath, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+
+    writeFileSync(join(repoPath, "shared.txt"), "second\n", "utf8");
+    execFileSync("git", ["-C", repoPath, "add", "shared.txt"]);
+    execFileSync("git", ["-C", repoPath, "commit", "-m", "second"]);
+    const secondCommit = execFileSync("git", ["-C", repoPath, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+
+    const worktreesRoot = makeTempDir("anyprojects-wt-hardening-out-");
+    const worktrees = new GitWorktreeService();
+
+    // 1. Existing branch tip mismatch against fromCommit must be rejected cleanly
+    const mismatchWt = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-h1",
+      worktreesRoot,
+      projectId: "proj-h",
+      threadId: "th-branch-mismatch",
+      slug: "mismatch",
+      baseBranch: "main",
+      fromCommit: baseCommit,
+    });
+    await worktrees.removeWorktree({
+      repoPath,
+      repoId: "repo-h1",
+      worktreePath: mismatchWt.worktreePath,
+      force: true,
+    });
+    await expect(
+      worktrees.createWorktree({
+        repoPath,
+        repoId: "repo-h1",
+        worktreesRoot,
+        projectId: "proj-h",
+        threadId: "th-branch-mismatch",
+        slug: "mismatch",
+        baseBranch: "main",
+        fromCommit: secondCommit,
+      }),
+    ).rejects.toThrow(/does not match requested fromCommit/);
+    expect(
+      execFileSync("git", ["-C", repoPath, "rev-parse", mismatchWt.branchName], {
+        encoding: "utf8",
+      }).trim(),
+    ).toBe(baseCommit);
+
+    // 2. Non-ASCII repo checkout path is detected cleanly by --porcelain -z when adopting
+    const asciiSafeWt = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-h1",
+      worktreesRoot,
+      projectId: "proj-h",
+      threadId: "th-unicode-adopt",
+      slug: "unicode-adopt",
+      baseBranch: "main",
+      fromCommit: secondCommit,
+    });
+    writeFileSync(join(asciiSafeWt.worktreePath, "feature.txt"), "unicode-ok\n", "utf8");
+    execFileSync("git", ["-C", asciiSafeWt.worktreePath, "add", "feature.txt"]);
+    execFileSync("git", ["-C", asciiSafeWt.worktreePath, "commit", "-m", "unicode feature"]);
+    const adoptedUnicode = await worktrees.adoptWorktreeBranch({
+      repoPath,
+      repoId: "repo-h1",
+      baseBranch: "main",
+      winnerBranch: asciiSafeWt.branchName,
+      worktreePath: asciiSafeWt.worktreePath,
+      commitMessage: "Adopt unicode branch",
+    });
+    expect(adoptedUnicode.mergedIntoBranch).toBe("main");
+    expect(existsSync(join(repoPath, "feature.txt"))).toBe(true);
+
+    // 3. Stale checkpoint must NOT overwrite newer winner commits
+    const winnerWt = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-h1",
+      worktreesRoot,
+      projectId: "proj-h",
+      threadId: "th-stale-cp",
+      slug: "stale-cp",
+      baseBranch: "main",
+    });
+    writeFileSync(join(winnerWt.worktreePath, "old-cp.txt"), "cp\n", "utf8");
+    execFileSync("git", ["-C", winnerWt.worktreePath, "add", "old-cp.txt"]);
+    execFileSync("git", ["-C", winnerWt.worktreePath, "commit", "-m", "cp commit"]);
+    const staleCpRef = "refs/anyprojects/checkpoints/th-stale-cp/t1";
+    const cpSha = execFileSync("git", ["-C", repoPath, "rev-parse", winnerWt.branchName], {
+      encoding: "utf8",
+    }).trim();
+    execFileSync("git", ["-C", repoPath, "update-ref", staleCpRef, cpSha]);
+
+    execFileSync("git", ["-C", winnerWt.worktreePath, "reset", "--hard", "HEAD~1"]);
+    writeFileSync(join(winnerWt.worktreePath, "fix.txt"), "real fix\n", "utf8");
+    execFileSync("git", ["-C", winnerWt.worktreePath, "add", "fix.txt"]);
+    execFileSync("git", ["-C", winnerWt.worktreePath, "commit", "-m", "winner fix 1"]);
+    writeFileSync(join(winnerWt.worktreePath, "fix2.txt"), "real fix 2\n", "utf8");
+    execFileSync("git", ["-C", winnerWt.worktreePath, "add", "fix2.txt"]);
+    execFileSync("git", ["-C", winnerWt.worktreePath, "commit", "-m", "winner fix 2"]);
+
+    await expect(
+      worktrees.adoptWorktreeBranch({
+        repoPath,
+        repoId: "repo-h1",
+        baseBranch: "main",
+        winnerBranch: winnerWt.branchName,
+        winnerCheckpointRef: staleCpRef,
+        worktreePath: winnerWt.worktreePath,
+        commitMessage: "Adopt stale checkpoint",
+      }),
+    ).rejects.toThrow(/newer commits past checkpoint/);
+
+    // 4. Setup script timeout terminates child process tree before resolving setupExitCode 124
+    if (process.platform !== "win32") {
+      const markerPath = join(worktreesRoot, "late-child-marker.txt");
+      const timeoutWt = await worktrees.createWorktree({
+        repoPath,
+        repoId: "repo-h1",
+        worktreesRoot,
+        projectId: "proj-h",
+        threadId: "th-timeout-tree",
+        slug: "timeout-tree",
+        baseBranch: "main",
+        setupScript: `sh -c 'sleep 0.4 && echo late > "${markerPath}"' & wait`,
+        setupTimeoutMs: 120,
+      });
+      expect(timeoutWt.setupExitCode).toBe(124);
+      await new Promise((r) => setTimeout(r, 450));
+      expect(existsSync(markerPath)).toBe(false);
+    }
   });
 });

@@ -556,6 +556,51 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
       );
       expect(JSON.stringify(permOutcome?.decision)).toContain("reject_once");
 
+      // Launch /btw --read-only --from <btwWorkerId> -> MUST create detached read-only worktree at btwWorkerId's checkpoint!
+      client.send({
+        t: "command",
+        commandId: "cmd-btw-ro-from",
+        payload: {
+          type: "BtwRequested",
+          projectId: "proj-btw",
+          coordinatorThreadId: "coord-btw",
+          text: "Inspect @btw-note.txt from checkpoint",
+          mentions: ["@btw-note.txt"],
+          fromThreadId: btwWorkerId,
+          engine: "codex",
+          readOnly: true,
+        },
+      });
+      let roFromWorkerId = "";
+      await client.waitFor((f) => {
+        if (f.t !== "delta") return false;
+        for (const op of f.ops) {
+          if (
+            op.op === "btw.spawned" &&
+            op.chip.readOnly === true &&
+            op.chip.workerThreadId !== roWorkerId
+          ) {
+            roFromWorkerId = op.chip.workerThreadId;
+            return true;
+          }
+        }
+        return false;
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.threadId === roFromWorkerId &&
+              op.turn.status === "completed",
+          ),
+      );
+      const roFromWt = server.mainDb.getThreadWorktree(roFromWorkerId);
+      expect(roFromWt).not.toBeNull();
+      expect(roFromWt?.branchName).toBeNull();
+      expect(existsSync(join(roFromWt?.worktreePath ?? "", "btw-note.txt"))).toBe(true);
+
       // Cancel held Coordinator turn cleanly
       client.send({
         t: "command",
@@ -624,6 +669,21 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
       });
       await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-settings");
 
+      // Seed a known Shared Context entry before StartArena so fairness check verifies exact version delivery
+      client.send({
+        t: "command",
+        commandId: "cmd-ctx",
+        payload: {
+          type: "AppendContextEntry",
+          projectId: "proj-arena",
+          entryId: "entry-arena-1",
+          docName: "decisions",
+          title: "Cache Contract",
+          body: "SHARED_CONTEXT_CACHE_V1",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-ctx");
+
       // Launch Arena competing claude vs codex
       client.send({
         t: "command",
@@ -670,16 +730,23 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
       expect(wtWinner).not.toBeNull();
       expect(wtLoser).not.toBeNull();
 
-      // Fairness check: identical baseCommit AND both ran worktreeSetupScript (`.env` created!)
+      // Fairness check: identical baseCommit, identical Shared Context v1, AND both ran worktreeSetupScript (`.env` created!)
       expect(wtWinner?.baseCommit).toBe(wtLoser?.baseCommit);
       expect(existsSync(join(wtWinner?.worktreePath ?? "", ".env"))).toBe(true);
       expect(existsSync(join(wtLoser?.worktreePath ?? "", ".env"))).toBe(true);
       expect(existsSync(join(wtWinner?.worktreePath ?? "", "impl-codex.txt"))).toBe(true);
       expect(existsSync(join(wtLoser?.worktreePath ?? "", "impl-claude.txt"))).toBe(true);
+      const arenaLogs = readLog(logPath).filter((e) => e.event === "session/prompt");
+      const claudeArenaLog = arenaLogs.find((e) => e.engine === "claude");
+      const codexArenaLog = arenaLogs.find((e) => e.engine === "codex");
+      expect(claudeArenaLog?.prompt).toContain("[Shared Context v1]");
+      expect(codexArenaLog?.prompt).toContain("[Shared Context v1]");
+      expect(claudeArenaLog?.prompt).toContain("SHARED_CONTEXT_CACHE_V1");
+      expect(codexArenaLog?.prompt).toContain("SHARED_CONTEXT_CACHE_V1");
 
       const loserWorktreePath = wtLoser?.worktreePath ?? "";
 
-      // Adopt codex as the unique Arena winner
+      // Adopt codex while simultaneously sending a competing adoption before the first completes -> second MUST fail with INVALID_STATE!
       client.send({
         t: "command",
         commandId: "cmd-adopt",
@@ -691,7 +758,22 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
           strategy: "merge",
         },
       });
+      client.send({
+        t: "command",
+        commandId: "cmd-adopt-concurrent",
+        payload: {
+          type: "AdoptArenaWinner",
+          projectId: "proj-arena",
+          arenaGroupId: arenaId,
+          winnerThreadId: loserId,
+          strategy: "merge",
+        },
+      });
       await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-adopt");
+      const concurrentErr = await client.waitFor(
+        (f) => f.t === "command.error" && f.commandId === "cmd-adopt-concurrent",
+      );
+      expect(concurrentErr.t === "command.error" && concurrentErr.code).toBe("INVALID_STATE");
 
       // Wait for loser REMOVE_WORKTREE outbox to remove loser worktree from disk
       await client.waitFor(
@@ -800,46 +882,49 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
       engineSpecFactory: buildEngineSpecFactory(scriptPath),
     });
 
-    await srv1.commandQueue.enqueue({
-      source: "external",
-      command: {
-        type: "CreateProject",
-        projectId: "proj-rem",
-        repoId: "repo-rem",
-        primaryThreadId: "coord-rem",
-        name: "RemE2E",
-        rootPath: repoPath,
-        defaultBaseBranch: "main",
-        defaultCoordinatorEngine: "claude",
-        defaultWorkerEngine: "codex",
-      },
-    });
-    await srv1.commandQueue.enqueue({
-      source: "external",
-      command: {
-        type: "CreateThread",
-        projectId: "proj-rem",
-        threadId: "w-rem",
-        role: "worker",
-        origin: "spawned",
-        title: "Sleepy Worker",
-        preferredEngine: "codex",
-      },
-    });
-    // Schedule reminder in the past (simulating sleep/restart past due time)
-    const pastDueAt = Date.now() - 1_000;
-    await srv1.commandQueue.enqueue({
-      source: "external",
-      command: {
-        type: "ScheduleReminder",
-        projectId: "proj-rem",
-        threadId: "w-rem",
-        remindAt: pastDueAt,
-        note: "Wake after restart",
-      },
-    });
-    expect(srv1.commandQueue.getState().threads["w-rem"]?.status).toBe("reminded");
-    await srv1.shutdown();
+    try {
+      await srv1.commandQueue.enqueue({
+        source: "external",
+        command: {
+          type: "CreateProject",
+          projectId: "proj-rem",
+          repoId: "repo-rem",
+          primaryThreadId: "coord-rem",
+          name: "RemE2E",
+          rootPath: repoPath,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await srv1.commandQueue.enqueue({
+        source: "external",
+        command: {
+          type: "CreateThread",
+          projectId: "proj-rem",
+          threadId: "w-rem",
+          role: "worker",
+          origin: "spawned",
+          title: "Sleepy Worker",
+          preferredEngine: "codex",
+        },
+      });
+      // Schedule reminder in the past (simulating sleep/restart past due time)
+      const pastDueAt = Date.now() - 1_000;
+      await srv1.commandQueue.enqueue({
+        source: "external",
+        command: {
+          type: "ScheduleReminder",
+          projectId: "proj-rem",
+          threadId: "w-rem",
+          remindAt: pastDueAt,
+          note: "Wake after restart",
+        },
+      });
+      expect(srv1.commandQueue.getState().threads["w-rem"]?.status).toBe("reminded");
+    } finally {
+      await srv1.shutdown();
+    }
 
     // Boot 2: ReminderScheduler evaluates wall-clock on startup and triggers the overdue reminder!
     const srv2 = await startAnyProjectsServer({
@@ -1014,6 +1099,8 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
       });
       await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-auto-on");
 
+      const seenTurnIds = new Set(Object.keys(server.commandQueue.getState().turns));
+
       client.send({
         t: "command",
         commandId: "cmd-p2",
@@ -1037,19 +1124,23 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
           ),
       );
 
+      let handoverTurnId = "";
       await client.waitFor((f) => {
         if (f.t !== "delta") return false;
-        return f.ops.some(
-          (op) =>
+        for (const op of f.ops) {
+          if (
             op.op === "turn.upserted" &&
+            !seenTurnIds.has(op.turn.id) &&
             op.turn.threadId === "w-fo" &&
-            op.turn.triggerKind === "handover" &&
-            op.turn.status === "completed" &&
-            readLog(logPath).some(
-              (e) => e.event === "session/prompt" && e.engine === "antigravity",
-            ),
-        );
+            op.turn.triggerKind === "handover"
+          ) {
+            handoverTurnId = op.turn.id;
+            return op.turn.status === "completed";
+          }
+        }
+        return false;
       });
+      expect(handoverTurnId.length).toBeGreaterThan(0);
 
       expect(server.commandQueue.getState().engineCircuits.codex?.state).toBe("open");
       const agyLog = readLog(logPath).find(
