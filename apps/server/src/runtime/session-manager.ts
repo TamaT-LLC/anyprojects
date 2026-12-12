@@ -1,17 +1,14 @@
 import { existsSync } from "node:fs";
-import { ulid } from "ulid";
 import {
   AcpEngineError,
-  AcpSessionClient,
   type AcpProcessSpawner,
+  AcpSessionClient,
   type AcpSessionEvent,
   type EngineSpawnSpec,
 } from "@anyprojects/acp-adapters";
 import type { EngineId, OutboxEffect } from "@anyprojects/contracts";
-import {
-  spawnWithShim,
-  type ShimmedProcess,
-} from "@anyprojects/mcp-bridge";
+import { type ShimmedProcess, spawnWithShim } from "@anyprojects/mcp-bridge";
+import { ulid } from "ulid";
 import type { JournalDb } from "../db/journal-db.js";
 import type { MainDb } from "../db/main-db.js";
 import type { GitCheckpointService } from "../git/checkpoint.js";
@@ -256,12 +253,13 @@ export class SessionManager {
       }
       if (handle.shimmed) {
         stopPromises.push(
-          handle.shimmed.stop(1_000).then(() => undefined).catch(() => undefined),
+          handle.shimmed
+            .stop(1_000)
+            .then(() => undefined)
+            .catch(() => undefined),
         );
       } else {
-        stopPromises.push(
-          handle.client.close({ timeoutMs: 500 }).catch(() => undefined),
-        );
+        stopPromises.push(handle.client.close({ timeoutMs: 500 }).catch(() => undefined));
       }
     }
     this.sessions.clear();
@@ -321,10 +319,7 @@ export class SessionManager {
             });
           }
         }
-      } else if (
-        event.eventType === "TurnInterrupted" &&
-        result.command.type === "CancelTurn"
-      ) {
+      } else if (event.eventType === "TurnInterrupted" && result.command.type === "CancelTurn") {
         const turnCtx = this.activeTurns.get(event.payload.threadId);
         if (turnCtx && turnCtx.turnId === event.payload.turnId) {
           turnCtx.cancelled = true;
@@ -375,9 +370,7 @@ export class SessionManager {
     }
   }
 
-  private startTurnExecution(
-    effect: Extract<OutboxEffect, { effectType: "START_TURN" }>,
-  ): void {
+  private startTurnExecution(effect: Extract<OutboxEffect, { effectType: "START_TURN" }>): void {
     const { threadId, turnId, text } = effect.payload;
     const projectId = effect.projectId;
 
@@ -439,14 +432,24 @@ export class SessionManager {
       }
 
       if (turnCtx.cancelled || this.shuttingDown) {
-        this.mainDb.updateOutboxStatus(outboxId, "abandoned", "cancelled_before_dispatch", this.now());
+        this.mainDb.updateOutboxStatus(
+          outboxId,
+          "abandoned",
+          "cancelled_before_dispatch",
+          this.now(),
+        );
         return;
       }
 
       const session = await this.ensureSession(threadId, thread.preferredEngine, cwd);
 
       if (turnCtx.cancelled || this.shuttingDown) {
-        this.mainDb.updateOutboxStatus(outboxId, "abandoned", "cancelled_before_dispatch", this.now());
+        this.mainDb.updateOutboxStatus(
+          outboxId,
+          "abandoned",
+          "cancelled_before_dispatch",
+          this.now(),
+        );
         return;
       }
 
@@ -543,8 +546,7 @@ export class SessionManager {
         return;
       }
 
-      const errorKind =
-        err instanceof AcpEngineError ? err.kind : "UnknownEngineError";
+      const errorKind = err instanceof AcpEngineError ? err.kind : "UnknownEngineError";
       const errorDetail = err instanceof Error ? err.message : String(err);
 
       const currentTurn = this.commandQueue.getState().turns[turnId];
@@ -783,12 +785,7 @@ export class SessionManager {
         active.text += event.text;
 
         // Ephemeral stream push (Invariants I2 & I4)
-        this.wsGateway.appendStreamDelta(
-          active.messageId,
-          projectId,
-          threadId,
-          event.text,
-        );
+        this.wsGateway.appendStreamDelta(active.messageId, projectId, threadId, event.text);
 
         // Journal 250-500ms throttled UPSERT
         this.journalDb.recordInflight({
@@ -845,9 +842,7 @@ export class SessionManager {
         const outputPayload = event.rawOutput ?? event.content;
         if (outputPayload !== undefined) {
           const serialized =
-            typeof outputPayload === "string"
-              ? outputPayload
-              : JSON.stringify(outputPayload);
+            typeof outputPayload === "string" ? outputPayload : JSON.stringify(outputPayload);
           if (Buffer.byteLength(serialized, "utf8") > BLOB_INLINE_THRESHOLD_BYTES) {
             outputBlobSha256 = this.mainDb.putBlob(
               serialized,

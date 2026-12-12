@@ -1,4 +1,3 @@
-import type Database from "better-sqlite3";
 import type {
   DomainEvent,
   OutboxEffect,
@@ -8,6 +7,7 @@ import type {
   ToolCallItem,
   Turn,
 } from "@anyprojects/contracts";
+import type Database from "better-sqlite3";
 import type { MainDb, StoredEventRow } from "./main-db.js";
 
 export interface EventUpcaster<TIn = unknown, TOut = unknown> {
@@ -58,9 +58,7 @@ export class EventUpcasterRegistry {
     const visited = new Set<number>();
     while (byVersion.has(currentVersion)) {
       if (visited.has(currentVersion)) {
-        throw new Error(
-          `Cycle detected in event upcasters for ${eventType} at v${currentVersion}`,
-        );
+        throw new Error(`Cycle detected in event upcasters for ${eventType} at v${currentVersion}`);
       }
       visited.add(currentVersion);
       const step = byVersion.get(currentVersion)!;
@@ -215,9 +213,7 @@ export class EventSink {
            start_checkpoint_ref = ?, preamble_blob_sha256 = ?
        WHERE id = ?`,
     );
-    this.stmtUpdateTurnStreaming = w.prepare(
-      `UPDATE turns SET status = 'streaming' WHERE id = ?`,
-    );
+    this.stmtUpdateTurnStreaming = w.prepare(`UPDATE turns SET status = 'streaming' WHERE id = ?`);
     this.stmtUpdateTurnCompleted = w.prepare(
       `UPDATE turns
        SET status = 'completed', end_checkpoint_ref = ?, ended_at = ?
@@ -363,11 +359,7 @@ export class EventSink {
     const rawEvents = this.db.readEventsSince(projectId, afterSeq);
     return rawEvents.map((row) => {
       const parsedPayload: unknown = JSON.parse(row.payloadJson);
-      const upcasted = this.upcasters.upcast(
-        row.eventType,
-        row.eventVersion,
-        parsedPayload,
-      );
+      const upcasted = this.upcasters.upcast(row.eventType, row.eventVersion, parsedPayload);
       return {
         seq: row.seq,
         eventId: row.eventId,
@@ -385,9 +377,7 @@ export class EventSink {
   }
 
   private readThreadProjection(threadId: string): Thread | null {
-    const row = this.stmtSelectThread.get(threadId) as
-      | Record<string, unknown>
-      | undefined;
+    const row = this.stmtSelectThread.get(threadId) as Record<string, unknown> | undefined;
     if (!row) {
       return null;
     }
@@ -426,9 +416,7 @@ export class EventSink {
   }
 
   private readTurnProjection(turnId: string): Turn | null {
-    const row = this.stmtSelectTurn.get(turnId) as
-      | Record<string, unknown>
-      | undefined;
+    const row = this.stmtSelectTurn.get(turnId) as Record<string, unknown> | undefined;
     if (!row) {
       return null;
     }
@@ -450,9 +438,7 @@ export class EventSink {
   }
 
   private readToolCallProjection(toolCallId: string): ToolCallItem | null {
-    const row = this.stmtSelectToolCall.get(toolCallId) as
-      | Record<string, unknown>
-      | undefined;
+    const row = this.stmtSelectToolCall.get(toolCallId) as Record<string, unknown> | undefined;
     if (!row) {
       return null;
     }
@@ -473,9 +459,7 @@ export class EventSink {
   }
 
   private readPermissionProjection(permissionId: string): Permission | null {
-    const row = this.stmtSelectPermission.get(permissionId) as
-      | Record<string, unknown>
-      | undefined;
+    const row = this.stmtSelectPermission.get(permissionId) as Record<string, unknown> | undefined;
     if (!row) {
       return null;
     }
@@ -494,10 +478,7 @@ export class EventSink {
     };
   }
 
-  private applyProjectionAndCollectOps(
-    event: DomainEvent,
-    ops: ProjectionOp[],
-  ): void {
+  private applyProjectionAndCollectOps(event: DomainEvent, ops: ProjectionOp[]): void {
     switch (event.eventType) {
       case "ProjectCreated": {
         const { project, repository, primaryThread } = event.payload;
@@ -664,10 +645,7 @@ export class EventSink {
       }
 
       case "MessageCompleted": {
-        this.stmtUpdateMessageComplete.run(
-          event.payload.text,
-          event.payload.messageId,
-        );
+        this.stmtUpdateMessageComplete.run(event.payload.text, event.payload.messageId);
         ops.push({
           op: "message.completed",
           id: event.payload.messageId,
@@ -677,10 +655,7 @@ export class EventSink {
       }
 
       case "MessageInterrupted": {
-        this.stmtUpdateMessageInterrupted.run(
-          event.payload.text,
-          event.payload.messageId,
-        );
+        this.stmtUpdateMessageInterrupted.run(event.payload.text, event.payload.messageId);
         ops.push({
           op: "message.interrupted",
           id: event.payload.messageId,

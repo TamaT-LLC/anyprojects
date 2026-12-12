@@ -2,8 +2,8 @@ import type {
   MessageItem,
   Permission,
   Project,
-  ProjectRepository,
   ProjectionOp,
+  ProjectRepository,
   SafeModeState,
   ServerFrame,
   Thread,
@@ -112,9 +112,7 @@ function cloneRecordValues<T extends object>(
   return out;
 }
 
-function cloneThreads(
-  record: Readonly<Record<string, Thread>>,
-): Record<string, Thread> {
+function cloneThreads(record: Readonly<Record<string, Thread>>): Record<string, Thread> {
   const out: Record<string, Thread> = {};
   for (const [k, v] of Object.entries(record)) {
     out[k] = { ...v, conflictThreadIds: [...v.conflictThreadIds] };
@@ -140,9 +138,7 @@ function pickDefaultThreadId(
   if (currentSelected && threads[currentSelected]?.projectId === projectId) {
     return currentSelected;
   }
-  const projectThreads = Object.values(threads).filter(
-    (t) => t.projectId === projectId,
-  );
+  const projectThreads = Object.values(threads).filter((t) => t.projectId === projectId);
   const coordinator = projectThreads.find((t) => t.role === "coordinator");
   if (coordinator) {
     return coordinator.id;
@@ -176,8 +172,7 @@ export function createWorkspaceStore(
   const [state, setState] = createStore<WorkspaceStoreState>(createInitialState());
 
   const isDocumentHidden =
-    env.isDocumentHidden ??
-    (() => typeof document !== "undefined" && document.hidden);
+    env.isDocumentHidden ?? (() => typeof document !== "undefined" && document.hidden);
 
   const scheduleAnimationFrame =
     env.scheduleAnimationFrame ??
@@ -425,9 +420,7 @@ export function createWorkspaceStore(
     }
   }
 
-  function onSnapshot(
-    frame: Extract<ServerFrame, { t: "snapshot" }>,
-  ): { readonly reset: boolean } {
+  function onSnapshot(frame: Extract<ServerFrame, { t: "snapshot" }>): { readonly reset: boolean } {
     clearHiddenBuffer();
 
     const snap: WorkspaceProjectionSnapshot = frame.state;
@@ -457,11 +450,7 @@ export function createWorkspaceStore(
     // If same epoch, retain any still-in-flight optimistic user messages not yet in snapshot
     if (sameEpoch) {
       for (const pending of Object.values(state.pendingCommands)) {
-        if (
-          pending.userMessageId &&
-          pending.threadId &&
-          !nextItems[pending.userMessageId]
-        ) {
+        if (pending.userMessageId && pending.threadId && !nextItems[pending.userMessageId]) {
           const existingItem = state.items[pending.userMessageId];
           if (existingItem && existingItem.kind === "message") {
             nextItems[pending.userMessageId] = { ...existingItem };
@@ -508,9 +497,7 @@ export function createWorkspaceStore(
     return { reset: isEpochReset };
   }
 
-  function onDelta(
-    frame: Extract<ServerFrame, { t: "delta" }>,
-  ): OnDeltaResult {
+  function onDelta(frame: Extract<ServerFrame, { t: "delta" }>): OnDeltaResult {
     // Always flush any hidden-tab buffered stream text BEFORE applying durable ops
     // so message.completed checks against the true accumulated length.
     flushHiddenBuffer();
@@ -533,9 +520,7 @@ export function createWorkspaceStore(
     return { action: "applied", seq: frame.seq };
   }
 
-  function onStream(
-    frame: Extract<ServerFrame, { t: "stream" }>,
-  ): OnStreamResult {
+  function onStream(frame: Extract<ServerFrame, { t: "stream" }>): OnStreamResult {
     const existing = state.items[frame.mid];
     if (!existing || existing.kind !== "message" || existing.status !== "streaming") {
       return { action: "noop" };
@@ -579,9 +564,7 @@ export function createWorkspaceStore(
     return result;
   }
 
-  function onStreamReset(
-    frame: Extract<ServerFrame, { t: "stream.reset" }>,
-  ): void {
+  function onStreamReset(frame: Extract<ServerFrame, { t: "stream.reset" }>): void {
     hiddenStreamBuffer.delete(frame.mid);
     const existing = state.items[frame.mid];
     if (!existing || existing.kind !== "message" || existing.status !== "streaming") {
@@ -603,9 +586,7 @@ export function createWorkspaceStore(
     }
   }
 
-  function onCommandAck(
-    frame: Extract<ServerFrame, { t: "command.ack" }>,
-  ): void {
+  function onCommandAck(frame: Extract<ServerFrame, { t: "command.ack" }>): void {
     const pending = state.pendingCommands[frame.commandId];
     if (!pending) {
       return;
@@ -626,9 +607,7 @@ export function createWorkspaceStore(
     });
   }
 
-  function onCommandError(
-    frame: Extract<ServerFrame, { t: "command.error" }>,
-  ): void {
+  function onCommandError(frame: Extract<ServerFrame, { t: "command.error" }>): void {
     const pending = state.pendingCommands[frame.commandId];
     batch(() => {
       if (pending) {
@@ -646,11 +625,7 @@ export function createWorkspaceStore(
         ) {
           const mid = pending.userMessageId;
           const tid = pending.threadId;
-          setState(
-            "timeline",
-            tid,
-            (list) => (list ? list.filter((id) => id !== mid) : []),
-          );
+          setState("timeline", tid, (list) => (list ? list.filter((id) => id !== mid) : []));
           setState(
             "items",
             produce((draft) => {

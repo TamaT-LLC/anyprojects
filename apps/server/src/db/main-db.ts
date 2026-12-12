@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import Database from "better-sqlite3";
 import type {
   EngineId,
   IdempotencyClass,
@@ -16,6 +15,7 @@ import type {
   Turn,
   WorkspaceProjectionSnapshot,
 } from "@anyprojects/contracts";
+import Database from "better-sqlite3";
 import type { OrchestratorState } from "../orchestrator/state-machine.js";
 import { MAIN_DB_SCHEMA_SQL } from "./schema.js";
 
@@ -412,9 +412,7 @@ export class MainDb {
   readLatestSeq(projectId?: string): number {
     if (projectId !== undefined) {
       const row = this.reader
-        .prepare(
-          `SELECT COALESCE(MAX(seq), 0) AS max_seq FROM event_log WHERE project_id = ?`,
-        )
+        .prepare(`SELECT COALESCE(MAX(seq), 0) AS max_seq FROM event_log WHERE project_id = ?`)
         .get(projectId) as { max_seq: number } | undefined;
       return row?.max_seq ?? 0;
     }
@@ -451,17 +449,15 @@ export class MainDb {
   }
 
   readMessageBody(messageId: string): string | null {
-    const row = this.reader
-      .prepare(`SELECT text FROM messages WHERE id = ?`)
-      .get(messageId) as { text: string } | undefined;
+    const row = this.reader.prepare(`SELECT text FROM messages WHERE id = ?`).get(messageId) as
+      | { text: string }
+      | undefined;
     return row ? row.text : null;
   }
 
   readOrchestratorState(): OrchestratorState {
     const projects: Record<string, Project> = {};
-    for (const row of this.reader
-      .prepare(`SELECT * FROM projects`)
-      .all() as RawProjectRow[]) {
+    for (const row of this.reader.prepare(`SELECT * FROM projects`).all() as RawProjectRow[]) {
       const p = mapProject(row);
       projects[p.id] = p;
     }
@@ -476,18 +472,14 @@ export class MainDb {
 
     const threads: Record<string, Thread> = {};
     const nextOrdinalByThread: Record<string, number> = {};
-    for (const row of this.reader
-      .prepare(`SELECT * FROM threads`)
-      .all() as RawThreadRow[]) {
+    for (const row of this.reader.prepare(`SELECT * FROM threads`).all() as RawThreadRow[]) {
       const t = mapThread(row);
       threads[t.id] = t;
       nextOrdinalByThread[t.id] = 0;
     }
 
     const turns: Record<string, Turn> = {};
-    for (const row of this.reader
-      .prepare(`SELECT * FROM turns`)
-      .all() as RawTurnRow[]) {
+    for (const row of this.reader.prepare(`SELECT * FROM turns`).all() as RawTurnRow[]) {
       const turn = mapTurn(row);
       turns[turn.id] = turn;
     }
@@ -568,13 +560,9 @@ export class MainDb {
     const threadRows = (
       projectId
         ? this.reader
-            .prepare(
-              `SELECT * FROM threads WHERE project_id = ? ORDER BY created_at ASC`,
-            )
+            .prepare(`SELECT * FROM threads WHERE project_id = ? ORDER BY created_at ASC`)
             .all(projectId)
-        : this.reader
-            .prepare(`SELECT * FROM threads ORDER BY created_at ASC`)
-            .all()
+        : this.reader.prepare(`SELECT * FROM threads ORDER BY created_at ASC`).all()
     ) as RawThreadRow[];
     for (const row of threadRows) {
       const t = mapThread(row);
@@ -585,8 +573,7 @@ export class MainDb {
     const turns: Record<string, Turn> = {};
     const permissions: Record<string, Permission> = {};
     const items: Record<string, TimelineItem> = {};
-    const timelineEntries: Record<string, Array<{ id: string; ordinal: number }>> =
-      {};
+    const timelineEntries: Record<string, Array<{ id: string; ordinal: number }>> = {};
 
     for (const tid of threadIds) {
       timelineEntries[tid] = [];
@@ -596,9 +583,7 @@ export class MainDb {
       const placeholders = threadIds.map(() => "?").join(", ");
 
       for (const row of this.reader
-        .prepare(
-          `SELECT * FROM turns WHERE thread_id IN (${placeholders}) ORDER BY started_at ASC`,
-        )
+        .prepare(`SELECT * FROM turns WHERE thread_id IN (${placeholders}) ORDER BY started_at ASC`)
         .all(...threadIds) as RawTurnRow[]) {
         const turn = mapTurn(row);
         turns[turn.id] = turn;
@@ -614,15 +599,12 @@ export class MainDb {
       }
 
       for (const row of this.reader
-        .prepare(
-          `SELECT * FROM messages WHERE thread_id IN (${placeholders}) ORDER BY ordinal ASC`,
-        )
+        .prepare(`SELECT * FROM messages WHERE thread_id IN (${placeholders}) ORDER BY ordinal ASC`)
         .all(...threadIds) as RawMessageRow[]) {
         const mapped = mapMessage(row);
         const liveText =
           mapped.status === "streaming" ? liveInflightText?.get(mapped.id) : undefined;
-        const merged: MessageItem =
-          liveText !== undefined ? { ...mapped, text: liveText } : mapped;
+        const merged: MessageItem = liveText !== undefined ? { ...mapped, text: liveText } : mapped;
         items[merged.id] = merged;
         timelineEntries[merged.threadId]?.push({
           id: merged.id,
@@ -797,14 +779,7 @@ export class MainDb {
         `INSERT OR REPLACE INTO processes (pid, pgid, start_time, thread_id, engine, recorded_at)
          VALUES (?, ?, ?, ?, ?, ?)`,
       )
-      .run(
-        entry.pid,
-        entry.pgid,
-        entry.startTime,
-        entry.threadId,
-        entry.engine,
-        entry.recordedAt,
-      );
+      .run(entry.pid, entry.pgid, entry.startTime, entry.threadId, entry.engine, entry.recordedAt);
   }
 
   deleteProcess(pid: number): void {
@@ -812,16 +787,12 @@ export class MainDb {
   }
 
   listRepositories(): ProjectRepository[] {
-    const rows = this.reader
-      .prepare(`SELECT * FROM project_repositories`)
-      .all() as RawRepoRow[];
+    const rows = this.reader.prepare(`SELECT * FROM project_repositories`).all() as RawRepoRow[];
     return rows.map(mapRepo);
   }
 
   listThreadWorktrees(): ThreadWorktreeRow[] {
-    const rows = this.reader
-      .prepare(`SELECT * FROM thread_worktrees`)
-      .all() as RawWorktreeRow[];
+    const rows = this.reader.prepare(`SELECT * FROM thread_worktrees`).all() as RawWorktreeRow[];
     return rows.map((row) => ({
       threadId: row.thread_id,
       repoId: row.repo_id,

@@ -1,4 +1,3 @@
-import type { EngineErrorKind, EngineId } from "./engines.js";
 import type {
   AggregateKind,
   MessageItem,
@@ -11,6 +10,7 @@ import type {
   ToolCallItem,
   Turn,
 } from "./domain.js";
+import type { EngineErrorKind, EngineId } from "./engines.js";
 
 export interface DomainEventBase<TType extends string, TPayload> {
   readonly eventId: string;

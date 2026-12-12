@@ -1,0 +1,1168 @@
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { WebSocketServer } from "ws";
+
+const VALID_ENGINES = new Set(["claude", "codex", "antigravity", "grok"]);
+const VALID_DECISIONS = new Set(["approved", "denied"]);
+const MAX_PENDING_PERMISSIONS = 4;
+
+const MIME_TYPES = {
+  ".css": "text/css; charset=utf-8",
+  ".html": "text/html; charset=utf-8",
+  ".ico": "image/x-icon",
+  ".jpeg": "image/jpeg",
+  ".jpg": "image/jpeg",
+  ".js": "application/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".map": "application/json; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".png": "image/png",
+  ".svg": "image/svg+xml",
+  ".txt": "text/plain; charset=utf-8",
+  ".webp": "image/webp",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+};
+
+export const DEFAULT_FIXTURE = {
+  epoch: "01JHARNESS0000000000000001",
+  projectId: "proj-harness-01",
+  projectName: "AnyProjects Verification Workspace",
+  repoId: "repo-harness-01",
+  repoPath: "/tmp/anyprojects-harness-repo",
+  coordinatorThreadId: "thread-coord-01",
+  workerThreadId: "thread-worker-01",
+  seedPermissionId: "perm-seed-01",
+};
+
+function createInitialState(origin) {
+  const now = Date.now();
+  const safeHref = `${origin}/#harness-doc`;
+
+  const project = {
+    id: DEFAULT_FIXTURE.projectId,
+    name: DEFAULT_FIXTURE.projectName,
+    defaultCoordinatorEngine: "claude",
+    defaultWorkerEngine: "codex",
+    autoFailoverEnabled: true,
+    maxConcurrentWorkers: 4,
+    maxAutonomousTurns: 12,
+    worktreeSetupScript: null,
+    createdAt: now - 60_000,
+    updatedAt: now - 60_000,
+  };
+
+  const repository = {
+    id: DEFAULT_FIXTURE.repoId,
+    projectId: DEFAULT_FIXTURE.projectId,
+    rootPath: DEFAULT_FIXTURE.repoPath,
+    defaultBaseBranch: "main",
+    isPrimary: true,
+  };
+
+  const coordThread = {
+    id: DEFAULT_FIXTURE.coordinatorThreadId,
+    projectId: DEFAULT_FIXTURE.projectId,
+    role: "coordinator",
+    origin: "primary",
+    arenaGroupId: null,
+    parentThreadId: null,
+    forkFromSeq: null,
+    title: "Coordinator — Harness Session",
+    preferredEngine: "claude",
+    preferredModel: null,
+    preferredEffort: null,
+    status: "awaiting_permission",
+    remindAt: null,
+    finishSummary: null,
+    finishNextSteps: null,
+    latestCheckpointSummary: null,
+    latestCheckpointRef: null,
+    conflictThreadIds: [],
+    revision: 1,
+    createdAt: now - 55_000,
+    updatedAt: now - 55_000,
+  };
+
+  const workerThread = {
+    id: DEFAULT_FIXTURE.workerThreadId,
+    projectId: DEFAULT_FIXTURE.projectId,
+    role: "worker",
+    origin: "spawned",
+    arenaGroupId: null,
+    parentThreadId: DEFAULT_FIXTURE.coordinatorThreadId,
+    forkFromSeq: null,
+    title: "Worker — Verify Streaming",
+    preferredEngine: "codex",
+    preferredModel: null,
+    preferredEffort: null,
+    status: "idle",
+    remindAt: null,
+    finishSummary: null,
+    finishNextSteps: null,
+    latestCheckpointSummary: null,
+    latestCheckpointRef: null,
+    conflictThreadIds: [],
+    revision: 1,
+    createdAt: now - 50_000,
+    updatedAt: now - 50_000,
+  };
+
+  const seedTurn = {
+    id: "turn-seed-01",
+    threadId: DEFAULT_FIXTURE.coordinatorThreadId,
+    engineSessionId: "sess-harness-01",
+    triggerKind: "user",
+    trustLevel: "trusted",
+    status: "completed",
+    preambleBlobSha256: null,
+    startCheckpointRef: "refs/anyprojects/checkpoints/coord/seed-start",
+    endCheckpointRef: "refs/anyprojects/checkpoints/coord/seed-end",
+    errorKind: null,
+    errorDetail: null,
+    startedAt: now - 45_000,
+    endedAt: now - 40_000,
+  };
+
+  const welcomeMessage = {
+    kind: "message",
+    id: "msg-welcome-000001",
+    threadId: DEFAULT_FIXTURE.coordinatorThreadId,
+    turnId: seedTurn.id,
+    role: "assistant",
+    status: "complete",
+    text: [
+      "## Verification Harness Ready",
+      "",
+      "Connected to the local single-origin stub daemon.",
+      "",
+      `- Reference guide: [Harness Guide](${safeHref})`,
+      "- Untrusted link check: [click](javascript:alert(1))",
+    ].join("\n"),
+    ordinal: 1,
+    createdAt: now - 44_000,
+  };
+
+  const seedToolCall = {
+    kind: "toolCall",
+    id: "tc-seed-000001",
+    threadId: DEFAULT_FIXTURE.coordinatorThreadId,
+    turnId: seedTurn.id,
+    acpToolCallId: "acp-tc-seed-01",
+    toolName: "workspace.inspect",
+    toolKind: "read",
+    status: "completed",
+    inputSummary: "Inspecting verification harness workspace",
+    outputBlobSha256: null,
+    ordinal: 2,
+    createdAt: now - 43_000,
+  };
+
+  const seedPermission = {
+    id: DEFAULT_FIXTURE.seedPermissionId,
+    threadId: DEFAULT_FIXTURE.coordinatorThreadId,
+    turnId: seedTurn.id,
+    engineGeneration: 1,
+    acpRequestId: "acp-perm-seed-01",
+    toolName: "shell.exec",
+    toolKind: "exec",
+    inputSummary: "pnpm --filter @anyprojects/web typecheck",
+    status: "pending",
+    createdAt: now - 42_000,
+    resolvedAt: null,
+  };
+
+  return {
+    epoch: DEFAULT_FIXTURE.epoch,
+    seq: 1,
+    activeProjectId: DEFAULT_FIXTURE.projectId,
+    projects: { [project.id]: project },
+    repositories: { [repository.id]: repository },
+    threads: {
+      [coordThread.id]: coordThread,
+      [workerThread.id]: workerThread,
+    },
+    turns: { [seedTurn.id]: seedTurn },
+    permissions: { [seedPermission.id]: seedPermission },
+    timeline: {
+      [coordThread.id]: [welcomeMessage.id, seedToolCall.id],
+      [workerThread.id]: [],
+    },
+    items: {
+      [welcomeMessage.id]: welcomeMessage,
+      [seedToolCall.id]: seedToolCall,
+    },
+    safeMode: { active: false },
+  };
+}
+
+function sendJson(res, statusCode, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    "cache-control": "no-store",
+    "content-length": Buffer.byteLength(body),
+    "content-type": "application/json; charset=utf-8",
+  });
+  res.end(body);
+}
+
+function resolveSafeFilePath(distRoot, pathname) {
+  const relativePath = pathname.replace(/^\/+/, "");
+  const resolved = path.resolve(distRoot, relativePath);
+  const rootWithSep = distRoot.endsWith(path.sep) ? distRoot : `${distRoot}${path.sep}`;
+  if (resolved !== distRoot && !resolved.startsWith(rootWithSep)) {
+    return null;
+  }
+  return resolved;
+}
+
+function serveStaticFile(res, method, filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  const contentType = MIME_TYPES[ext] ?? "application/octet-stream";
+  const content = fs.readFileSync(filePath);
+  res.writeHead(200, {
+    "cache-control": ext === ".html" ? "no-store" : "public, max-age=300",
+    "content-length": content.length,
+    "content-type": contentType,
+  });
+  if (method === "HEAD") {
+    res.end();
+    return;
+  }
+  res.end(content);
+}
+
+function splitIntoChunks(text, chunkSize) {
+  const chunks = [];
+  for (let offset = 0; offset < text.length; offset += chunkSize) {
+    chunks.push({
+      off: offset,
+      text: text.slice(offset, offset + chunkSize),
+    });
+  }
+  return chunks;
+}
+
+export async function startHarnessServer(options = {}) {
+  const host = options.host ?? "127.0.0.1";
+  const port = options.port ?? 0;
+  let distDir = path.resolve(options.distDir ?? path.join(process.cwd(), "apps/web/dist"));
+
+  const counters = {
+    http_requests: 0,
+    http_assets_served: 0,
+    http_spa_fallbacks: 0,
+    http_404s: 0,
+    http_errors: 0,
+    ws_connections: 0,
+    ws_subscribes: 0,
+    ws_body_requests: 0,
+    ws_errors: 0,
+    projects_created: 0,
+    threads_created: 0,
+    prompts_sent: 0,
+    stream_chunks_sent: 0,
+    permissions_requested: 1,
+    permissions_resolved: 0,
+    turns_completed: 0,
+    turns_cancelled: 0,
+    engine_switches: 0,
+  };
+
+  let idCounter = 100;
+  function nextId(prefix) {
+    const suffix = String(idCounter).padStart(6, "0");
+    idCounter += 1;
+    return `${prefix}-${suffix}`;
+  }
+
+  let origin = `http://${host}:${port}`;
+  let wsUrl = `ws://${host}:${port}/ws`;
+  let state = createInitialState(origin);
+
+  const subscribedClients = new Set();
+  const activeTimers = new Set();
+  const activeTurns = new Map();
+
+  function trackTimer(fn, delayMs) {
+    const handle = setTimeout(() => {
+      activeTimers.delete(handle);
+      try {
+        fn();
+      } catch (err) {
+        counters.ws_errors += 1;
+        console.error("[harness-server] stream timer error:", err);
+      }
+    }, delayMs);
+    handle.unref();
+    activeTimers.add(handle);
+    return handle;
+  }
+
+  function clearTurnTimers(turnId) {
+    const entry = activeTurns.get(turnId);
+    if (!entry) {
+      return null;
+    }
+    for (const handle of entry.timers) {
+      clearTimeout(handle);
+      activeTimers.delete(handle);
+    }
+    entry.cancelled = true;
+    activeTurns.delete(turnId);
+    return entry;
+  }
+
+  function safeSend(ws, frame) {
+    if (ws.readyState !== 1) {
+      return;
+    }
+    try {
+      ws.send(JSON.stringify(frame));
+    } catch {
+      counters.ws_errors += 1;
+    }
+  }
+
+  function buildSnapshot(projectId) {
+    const targetProjectId =
+      projectId && state.projects[projectId] ? projectId : state.activeProjectId;
+    return {
+      t: "snapshot",
+      epoch: state.epoch,
+      seq: state.seq,
+      state: {
+        projectId: targetProjectId,
+        projects: state.projects,
+        repositories: state.repositories,
+        threads: state.threads,
+        turns: state.turns,
+        permissions: state.permissions,
+        timeline: state.timeline,
+        items: state.items,
+        safeMode: state.safeMode,
+      },
+    };
+  }
+
+  function broadcastDelta(ops) {
+    const prevSeq = state.seq;
+    state.seq += 1;
+    const frame = {
+      t: "delta",
+      prevSeq,
+      seq: state.seq,
+      ops,
+    };
+    for (const client of subscribedClients) {
+      safeSend(client, frame);
+    }
+    return state.seq;
+  }
+
+  function broadcastStream(mid, off, text) {
+    const frame = { t: "stream", mid, off, text };
+    counters.stream_chunks_sent += 1;
+    for (const client of subscribedClients) {
+      safeSend(client, frame);
+    }
+  }
+
+  function ensureTimelineEntry(threadId, itemId) {
+    if (!state.timeline[threadId]) {
+      state.timeline[threadId] = [];
+    }
+    if (!state.timeline[threadId].includes(itemId)) {
+      state.timeline[threadId].push(itemId);
+    }
+  }
+
+  function countPendingPermissions() {
+    let count = 0;
+    for (const perm of Object.values(state.permissions)) {
+      if (perm.status === "pending") {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  function handleCommand(ws, commandId, payload) {
+    if (!payload || typeof payload !== "object" || typeof payload.type !== "string") {
+      safeSend(ws, {
+        t: "command.error",
+        commandId,
+        code: "INVALID_COMMAND",
+        message: "Command payload is missing a valid type.",
+      });
+      return;
+    }
+
+    const now = Date.now();
+
+    switch (payload.type) {
+      case "CreateProject": {
+        const name = String(payload.name ?? "").trim();
+        const rootPath = String(payload.rootPath ?? "").trim();
+        if (!name || !rootPath) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_PROJECT",
+            message: "Project name and rootPath are required.",
+          });
+          return;
+        }
+        const projectId =
+          typeof payload.projectId === "string" && payload.projectId.length > 0
+            ? payload.projectId
+            : nextId("proj");
+        const repoId =
+          typeof payload.repoId === "string" && payload.repoId.length > 0
+            ? payload.repoId
+            : nextId("repo");
+        const primaryThreadId =
+          typeof payload.primaryThreadId === "string" && payload.primaryThreadId.length > 0
+            ? payload.primaryThreadId
+            : nextId("thread");
+        const coordEngine = VALID_ENGINES.has(payload.defaultCoordinatorEngine)
+          ? payload.defaultCoordinatorEngine
+          : "claude";
+        const workerEngine = VALID_ENGINES.has(payload.defaultWorkerEngine)
+          ? payload.defaultWorkerEngine
+          : "codex";
+
+        const project = {
+          id: projectId,
+          name,
+          defaultCoordinatorEngine: coordEngine,
+          defaultWorkerEngine: workerEngine,
+          autoFailoverEnabled: true,
+          maxConcurrentWorkers: 4,
+          maxAutonomousTurns: 12,
+          worktreeSetupScript: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        const repository = {
+          id: repoId,
+          projectId,
+          rootPath,
+          defaultBaseBranch:
+            typeof payload.defaultBaseBranch === "string" && payload.defaultBaseBranch.trim()
+              ? payload.defaultBaseBranch.trim()
+              : "main",
+          isPrimary: true,
+        };
+        const primaryThread = {
+          id: primaryThreadId,
+          projectId,
+          role: "coordinator",
+          origin: "primary",
+          arenaGroupId: null,
+          parentThreadId: null,
+          forkFromSeq: null,
+          title: `${name} — Coordinator`,
+          preferredEngine: coordEngine,
+          preferredModel: null,
+          preferredEffort: null,
+          status: "idle",
+          remindAt: null,
+          finishSummary: null,
+          finishNextSteps: null,
+          latestCheckpointSummary: null,
+          latestCheckpointRef: null,
+          conflictThreadIds: [],
+          revision: 1,
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        state.projects[projectId] = project;
+        state.repositories[repoId] = repository;
+        state.threads[primaryThreadId] = primaryThread;
+        state.timeline[primaryThreadId] = [];
+        state.activeProjectId = projectId;
+        counters.projects_created += 1;
+
+        const seq = broadcastDelta([
+          { op: "project.upserted", project, repository },
+          { op: "thread.upserted", thread: primaryThread },
+        ]);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
+      case "CreateThread": {
+        const project = state.projects[payload.projectId];
+        const title = String(payload.title ?? "").trim();
+        if (!project || !title) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_THREAD",
+            message: "Valid projectId and non-empty thread title are required.",
+          });
+          return;
+        }
+        const threadId =
+          typeof payload.threadId === "string" && payload.threadId.length > 0
+            ? payload.threadId
+            : nextId("thread");
+        const engine = VALID_ENGINES.has(payload.preferredEngine)
+          ? payload.preferredEngine
+          : project.defaultWorkerEngine;
+        const thread = {
+          id: threadId,
+          projectId: project.id,
+          role: payload.role === "coordinator" ? "coordinator" : "worker",
+          origin:
+            payload.origin === "primary" ||
+            payload.origin === "spawned" ||
+            payload.origin === "btw" ||
+            payload.origin === "fork" ||
+            payload.origin === "arena"
+              ? payload.origin
+              : "spawned",
+          arenaGroupId: null,
+          parentThreadId: null,
+          forkFromSeq: null,
+          title,
+          preferredEngine: engine,
+          preferredModel: null,
+          preferredEffort: null,
+          status: "idle",
+          remindAt: null,
+          finishSummary: null,
+          finishNextSteps: null,
+          latestCheckpointSummary: null,
+          latestCheckpointRef: null,
+          conflictThreadIds: [],
+          revision: 1,
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        state.threads[threadId] = thread;
+        state.timeline[threadId] = [];
+        counters.threads_created += 1;
+
+        const seq = broadcastDelta([{ op: "thread.upserted", thread }]);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
+      case "SendPrompt": {
+        const thread = state.threads[payload.threadId];
+        const promptText = String(payload.text ?? "").trim();
+        if (!thread || !promptText) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_PROMPT",
+            message: "Valid threadId and non-empty prompt text are required.",
+          });
+          return;
+        }
+
+        const turnId =
+          typeof payload.turnId === "string" && payload.turnId.length > 0
+            ? payload.turnId
+            : nextId("turn");
+        const userMessageId =
+          typeof payload.userMessageId === "string" && payload.userMessageId.length > 0
+            ? payload.userMessageId
+            : nextId("msg-user");
+        const assistantMessageId = nextId("msg-asst");
+
+        const userMessage = {
+          kind: "message",
+          id: userMessageId,
+          threadId: thread.id,
+          turnId,
+          role: "user",
+          status: "complete",
+          text: promptText,
+          createdAt: now,
+        };
+
+        const assistantMessage = {
+          kind: "message",
+          id: assistantMessageId,
+          threadId: thread.id,
+          turnId,
+          role: "assistant",
+          status: "streaming",
+          text: "",
+          createdAt: now + 1,
+        };
+
+        const turn = {
+          id: turnId,
+          threadId: thread.id,
+          engineSessionId: `sess-${thread.preferredEngine}`,
+          triggerKind: "user",
+          trustLevel: "trusted",
+          status: "streaming",
+          preambleBlobSha256: null,
+          startCheckpointRef: `refs/anyprojects/checkpoints/${thread.id}/${turnId}-start`,
+          endCheckpointRef: null,
+          errorKind: null,
+          errorDetail: null,
+          startedAt: now,
+          endedAt: null,
+        };
+
+        const updatedThread = {
+          ...thread,
+          status: "running",
+          updatedAt: now,
+        };
+
+        state.items[userMessageId] = userMessage;
+        state.items[assistantMessageId] = assistantMessage;
+        ensureTimelineEntry(thread.id, userMessageId);
+        ensureTimelineEntry(thread.id, assistantMessageId);
+        state.turns[turnId] = turn;
+        state.threads[thread.id] = updatedThread;
+        counters.prompts_sent += 1;
+
+        const seq = broadcastDelta([
+          { op: "message.started", item: userMessage },
+          { op: "turn.upserted", turn },
+          { op: "thread.upserted", thread: updatedThread },
+          { op: "message.started", item: assistantMessage },
+        ]);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+
+        const responseMarkdown = [
+          `### ${thread.preferredEngine.toUpperCase()} Turn Summary`,
+          "",
+          `Processed prompt **${promptText.slice(0, 64)}** on \`${thread.title}\`.`,
+          "",
+          `- Safe link: [Workspace Anchor](${origin}/#turn-${turnId.slice(-6)})`,
+          "- Sanitized XSS test: [click](javascript:alert(1)) and [blocked](JAVASCRIPT:void(0))",
+          "",
+          "```ts",
+          `const engine = "${thread.preferredEngine}";`,
+          "```",
+        ].join("\n");
+
+        const chunks = splitIntoChunks(responseMarkdown, 56);
+        const turnControl = {
+          turnId,
+          threadId: thread.id,
+          assistantMessageId,
+          cancelled: false,
+          timers: [],
+        };
+        activeTurns.set(turnId, turnControl);
+
+        chunks.forEach((chunk, index) => {
+          const timer = trackTimer(
+            () => {
+              if (turnControl.cancelled) {
+                return;
+              }
+              const item = state.items[assistantMessageId];
+              if (item?.kind !== "message" || item.status !== "streaming") {
+                return;
+              }
+              state.items[assistantMessageId] = {
+                ...item,
+                text: item.text + chunk.text,
+              };
+              broadcastStream(assistantMessageId, chunk.off, chunk.text);
+
+              if (index === 1 && countPendingPermissions() < MAX_PENDING_PERMISSIONS) {
+                const permId = nextId("perm");
+                const perm = {
+                  id: permId,
+                  threadId: thread.id,
+                  turnId,
+                  engineGeneration: 1,
+                  acpRequestId: `acp-${permId}`,
+                  toolName: "fs.write",
+                  toolKind: "write",
+                  inputSummary: `Update verification artifact for ${thread.preferredEngine} (${turnId.slice(-6)})`,
+                  status: "pending",
+                  createdAt: Date.now(),
+                  resolvedAt: null,
+                };
+                state.permissions[permId] = perm;
+                counters.permissions_requested += 1;
+                broadcastDelta([{ op: "permission.upserted", permission: perm }]);
+              }
+            },
+            (index + 1) * 35,
+          );
+          turnControl.timers.push(timer);
+        });
+
+        const finishDelayMs = (chunks.length + 1) * 35 + 20;
+        const finishTimer = trackTimer(() => {
+          if (turnControl.cancelled) {
+            return;
+          }
+          activeTurns.delete(turnId);
+          const item = state.items[assistantMessageId];
+          const currentThread = state.threads[thread.id];
+          const currentTurn = state.turns[turnId];
+          if (item?.kind !== "message" || !currentThread || !currentTurn) {
+            return;
+          }
+          const completedAt = Date.now();
+          const completedItem = { ...item, status: "complete" };
+          const completedTurn = {
+            ...currentTurn,
+            status: "completed",
+            endCheckpointRef: `refs/anyprojects/checkpoints/${thread.id}/${turnId}-end`,
+            endedAt: completedAt,
+          };
+          const hasPendingForThread = Object.values(state.permissions).some(
+            (p) => p.threadId === thread.id && p.status === "pending",
+          );
+          const settledThread = {
+            ...currentThread,
+            status: hasPendingForThread ? "awaiting_permission" : "idle",
+            updatedAt: completedAt,
+          };
+
+          state.items[assistantMessageId] = completedItem;
+          state.turns[turnId] = completedTurn;
+          state.threads[thread.id] = settledThread;
+          counters.turns_completed += 1;
+
+          broadcastDelta([
+            {
+              op: "message.completed",
+              id: assistantMessageId,
+              len: completedItem.text.length,
+            },
+            { op: "turn.upserted", turn: completedTurn },
+            { op: "thread.upserted", thread: settledThread },
+          ]);
+        }, finishDelayMs);
+        turnControl.timers.push(finishTimer);
+        return;
+      }
+
+      case "ResolvePermission": {
+        const perm = state.permissions[payload.permissionId];
+        if (!perm || !VALID_DECISIONS.has(payload.decision)) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_PERMISSION",
+            message: "Unknown permissionId or invalid decision.",
+          });
+          return;
+        }
+        if (perm.status !== "pending") {
+          safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
+          return;
+        }
+
+        const resolvedPerm = {
+          ...perm,
+          status: payload.decision,
+          resolvedAt: now,
+        };
+        state.permissions[perm.id] = resolvedPerm;
+        counters.permissions_resolved += 1;
+
+        const ops = [{ op: "permission.upserted", permission: resolvedPerm }];
+        const thread = state.threads[perm.threadId];
+        if (thread && thread.status === "awaiting_permission") {
+          const remaining = Object.values(state.permissions).some(
+            (p) => p.threadId === thread.id && p.status === "pending",
+          );
+          if (!remaining) {
+            const idleThread = { ...thread, status: "idle", updatedAt: now };
+            state.threads[thread.id] = idleThread;
+            ops.push({ op: "thread.upserted", thread: idleThread });
+          }
+        }
+
+        const seq = broadcastDelta(ops);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
+      case "CancelTurn": {
+        const thread = state.threads[payload.threadId];
+        if (!thread) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_THREAD",
+            message: "Cannot cancel turn for unknown thread.",
+          });
+          return;
+        }
+
+        const targetTurnId =
+          typeof payload.turnId === "string" && payload.turnId.length > 0
+            ? payload.turnId
+            : Object.values(state.turns).find(
+                (t) =>
+                  t.threadId === thread.id &&
+                  (t.status === "requested" ||
+                    t.status === "dispatched" ||
+                    t.status === "streaming"),
+              )?.id;
+
+        const ops = [];
+        if (targetTurnId) {
+          const control = clearTurnTimers(targetTurnId);
+          if (control) {
+            const msg = state.items[control.assistantMessageId];
+            if (msg && msg.kind === "message" && msg.status === "streaming") {
+              const interrupted = { ...msg, status: "interrupted" };
+              state.items[msg.id] = interrupted;
+              ops.push({
+                op: "message.interrupted",
+                id: interrupted.id,
+                text: interrupted.text,
+              });
+            }
+          }
+          const turn = state.turns[targetTurnId];
+          if (turn && turn.status !== "completed" && turn.status !== "interrupted") {
+            const interruptedTurn = {
+              ...turn,
+              status: "interrupted",
+              endedAt: now,
+            };
+            state.turns[targetTurnId] = interruptedTurn;
+            ops.push({ op: "turn.upserted", turn: interruptedTurn });
+          }
+          for (const perm of Object.values(state.permissions)) {
+            if (perm.turnId === targetTurnId && perm.status === "pending") {
+              const cancelledPerm = {
+                ...perm,
+                status: "cancelled",
+                resolvedAt: now,
+              };
+              state.permissions[perm.id] = cancelledPerm;
+              ops.push({ op: "permission.upserted", permission: cancelledPerm });
+            }
+          }
+        }
+
+        const idleThread = { ...thread, status: "idle", updatedAt: now };
+        state.threads[thread.id] = idleThread;
+        ops.push({ op: "thread.upserted", thread: idleThread });
+        counters.turns_cancelled += 1;
+
+        const seq = broadcastDelta(ops);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
+      case "SwitchEngine": {
+        const thread = state.threads[payload.threadId];
+        if (!thread || !VALID_ENGINES.has(payload.engine)) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_ENGINE",
+            message: "Unknown threadId or unsupported engine.",
+          });
+          return;
+        }
+        const updatedThread = {
+          ...thread,
+          preferredEngine: payload.engine,
+          revision: thread.revision + 1,
+          updatedAt: now,
+        };
+        state.threads[thread.id] = updatedThread;
+        counters.engine_switches += 1;
+
+        const seq = broadcastDelta([{ op: "thread.upserted", thread: updatedThread }]);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
+      default: {
+        safeSend(ws, {
+          t: "command.error",
+          commandId,
+          code: "UNSUPPORTED_COMMAND",
+          message: `Unsupported command type: ${payload.type}`,
+        });
+      }
+    }
+  }
+
+  const wss = new WebSocketServer({ noServer: true });
+
+  wss.on("connection", (ws) => {
+    counters.ws_connections += 1;
+
+    ws.on("message", (raw) => {
+      try {
+        const text = typeof raw === "string" ? raw : raw.toString("utf8");
+        const frame = JSON.parse(text);
+        if (!frame || typeof frame !== "object" || typeof frame.t !== "string") {
+          counters.ws_errors += 1;
+          return;
+        }
+        if (frame.t === "subscribe") {
+          counters.ws_subscribes += 1;
+          subscribedClients.add(ws);
+          safeSend(ws, buildSnapshot(frame.projectId));
+          return;
+        }
+        if (frame.t === "requestBody") {
+          counters.ws_body_requests += 1;
+          const item = state.items[frame.mid];
+          if (item && item.kind === "message") {
+            safeSend(ws, { t: "body", mid: item.id, text: item.text });
+          }
+          return;
+        }
+        if (frame.t === "command") {
+          handleCommand(ws, String(frame.commandId ?? nextId("cmd")), frame.payload);
+          return;
+        }
+      } catch (err) {
+        counters.ws_errors += 1;
+        console.error("[harness-server] malformed WS message:", err);
+      }
+    });
+
+    ws.on("close", () => {
+      subscribedClients.delete(ws);
+    });
+
+    ws.on("error", () => {
+      counters.ws_errors += 1;
+      subscribedClients.delete(ws);
+    });
+  });
+
+  const server = http.createServer((req, res) => {
+    counters.http_requests += 1;
+    try {
+      const method = (req.method ?? "GET").toUpperCase();
+      let url;
+      try {
+        url = new URL(req.url ?? "/", origin);
+      } catch {
+        counters.http_errors += 1;
+        sendJson(res, 400, { ok: false, error: "Malformed request URL" });
+        return;
+      }
+
+      let pathname;
+      try {
+        pathname = decodeURIComponent(url.pathname);
+      } catch {
+        counters.http_errors += 1;
+        sendJson(res, 400, { ok: false, error: "Malformed URL encoding" });
+        return;
+      }
+
+      if (pathname === "/__harness/health") {
+        sendJson(res, 200, {
+          ok: true,
+          origin,
+          wsUrl,
+          counters: { ...counters },
+        });
+        return;
+      }
+
+      if (method !== "GET" && method !== "HEAD") {
+        sendJson(res, 405, { ok: false, error: "Method Not Allowed" });
+        return;
+      }
+
+      if (pathname.startsWith("/assets/")) {
+        const assetPath = resolveSafeFilePath(distDir, pathname);
+        if (!assetPath || !fs.existsSync(assetPath) || !fs.statSync(assetPath).isFile()) {
+          counters.http_404s += 1;
+          sendJson(res, 404, { ok: false, error: "Asset not found" });
+          return;
+        }
+        counters.http_assets_served += 1;
+        serveStaticFile(res, method, assetPath);
+        return;
+      }
+
+      if (pathname === "/favicon.ico") {
+        const iconPath = resolveSafeFilePath(distDir, pathname);
+        if (iconPath && fs.existsSync(iconPath) && fs.statSync(iconPath).isFile()) {
+          counters.http_assets_served += 1;
+          serveStaticFile(res, method, iconPath);
+          return;
+        }
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+
+      const exactPath = pathname === "/" ? null : resolveSafeFilePath(distDir, pathname);
+      if (exactPath && fs.existsSync(exactPath) && fs.statSync(exactPath).isFile()) {
+        counters.http_assets_served += 1;
+        serveStaticFile(res, method, exactPath);
+        return;
+      }
+
+      const indexPath = path.join(distDir, "index.html");
+      if (!fs.existsSync(indexPath)) {
+        counters.http_errors += 1;
+        sendJson(res, 503, {
+          ok: false,
+          error: "Built web bundle not ready yet (index.html missing)",
+        });
+        return;
+      }
+
+      counters.http_spa_fallbacks += 1;
+      serveStaticFile(res, method, indexPath);
+    } catch (err) {
+      counters.http_errors += 1;
+      console.error("[harness-server] HTTP handler error:", err);
+      if (!res.headersSent) {
+        sendJson(res, 500, { ok: false, error: "Internal harness error" });
+      } else {
+        res.end();
+      }
+    }
+  });
+
+  server.on("upgrade", (req, socket, head) => {
+    try {
+      const url = new URL(req.url ?? "/", origin);
+      if (url.pathname !== "/ws") {
+        socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit("connection", ws, req);
+      });
+    } catch (err) {
+      counters.ws_errors += 1;
+      console.error("[harness-server] WS upgrade error:", err);
+      try {
+        socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+      } catch {
+        // socket already destroyed
+      }
+    }
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, host, () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+
+  const address = server.address();
+  if (!address || typeof address === "string") {
+    throw new Error("Harness server failed to bind a TCP port");
+  }
+
+  origin = `http://${host}:${address.port}`;
+  wsUrl = `ws://${host}:${address.port}/ws`;
+  state = createInitialState(origin);
+
+  let closed = false;
+
+  async function close() {
+    if (closed) {
+      return { ...counters };
+    }
+    closed = true;
+
+    for (const handle of activeTimers) {
+      clearTimeout(handle);
+    }
+    activeTimers.clear();
+    activeTurns.clear();
+
+    for (const client of wss.clients) {
+      try {
+        client.terminate();
+      } catch {
+        // ignore close errors
+      }
+    }
+    subscribedClients.clear();
+
+    await new Promise((resolve) => {
+      wss.close(() => resolve());
+    });
+
+    await new Promise((resolve) => {
+      server.close(() => resolve());
+    });
+
+    return { ...counters };
+  }
+
+  return {
+    origin,
+    wsUrl,
+    port: address.port,
+    getCounters: () => ({ ...counters }),
+    setDistDir: (nextDistDir) => {
+      distDir = path.resolve(nextDistDir);
+    },
+    close,
+  };
+}
+
+const isDirectRun =
+  process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectRun) {
+  const args = process.argv.slice(2);
+  let distDir = path.join(process.cwd(), "apps/web/dist");
+  let port = 43199;
+
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === "--dist" && args[i + 1]) {
+      distDir = args[i + 1];
+      i += 1;
+    } else if (args[i] === "--port" && args[i + 1]) {
+      port = Number.parseInt(args[i + 1], 10);
+      i += 1;
+    }
+  }
+
+  const harness = await startHarnessServer({ distDir, port });
+  console.log(
+    `[harness-server] listening on ${harness.origin} (ws: ${harness.wsUrl}, dist: ${path.resolve(distDir)})`,
+  );
+
+  let shuttingDown = false;
+  const shutdown = async (signal) => {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
+    const summary = await harness.close();
+    console.log(`[harness-server] shutdown (${signal}) counters:`, JSON.stringify(summary));
+    process.exit(0);
+  };
+
+  process.on("SIGINT", () => {
+    void shutdown("SIGINT");
+  });
+  process.on("SIGTERM", () => {
+    void shutdown("SIGTERM");
+  });
+  process.on("SIGHUP", () => {
+    void shutdown("SIGHUP");
+  });
+}

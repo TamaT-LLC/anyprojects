@@ -188,18 +188,12 @@ export class GitCheckpointService {
    * into an invisible ref `refs/anyprojects/checkpoints/<threadId>/<turnId>` using a temporary
    * GIT_INDEX_FILE, leaving the real `.git/index` and working tree completely untouched.
    */
-  async createCheckpoint(
-    options: CreateCheckpointOptions,
-  ): Promise<CheckpointResult> {
+  async createCheckpoint(options: CreateCheckpointOptions): Promise<CheckpointResult> {
     const refName = buildCheckpointRefName(options.threadId, options.turnId);
 
     return this.semaphores.runExclusive(options.repoId, async () => {
       const worktreePath = options.worktreePath;
-      const indexPathRes = await runGit(worktreePath, [
-        "rev-parse",
-        "--git-path",
-        "index",
-      ]);
+      const indexPathRes = await runGit(worktreePath, ["rev-parse", "--git-path", "index"]);
       const realIndexPath = isAbsolute(indexPathRes.stdout)
         ? indexPathRes.stdout
         : resolve(worktreePath, indexPathRes.stdout);
@@ -270,9 +264,7 @@ export class GitCheckpointService {
    * Startup recovery step 3: runs `git worktree prune` and removes stale `index.lock`
    * files ONLY inside managed worktree gitdirs (never touching unmanaged user checkouts).
    */
-  async cleanupStaleLocks(
-    options: CleanupStaleLocksOptions,
-  ): Promise<CleanupStaleLocksResult> {
+  async cleanupStaleLocks(options: CleanupStaleLocksOptions): Promise<CleanupStaleLocksResult> {
     return this.semaphores.runExclusive(options.repoId, async () => {
       if (!(await pathExists(options.repoPath))) {
         return { pruned: false, removedLockPaths: [] };
@@ -302,25 +294,17 @@ export class GitCheckpointService {
         if (!(await pathExists(wtPath))) {
           continue;
         }
-        const wtGitDirRes = await runGit(
-          wtPath,
-          ["rev-parse", "--git-dir"],
-          process.env,
-          true,
-        );
+        const wtGitDirRes = await runGit(wtPath, ["rev-parse", "--git-dir"], process.env, true);
         if (wtGitDirRes.exitCode !== 0 || !wtGitDirRes.stdout) {
           continue;
         }
         const resolvedGitDir = await realpath(
-          isAbsolute(wtGitDirRes.stdout)
-            ? wtGitDirRes.stdout
-            : resolve(wtPath, wtGitDirRes.stdout),
+          isAbsolute(wtGitDirRes.stdout) ? wtGitDirRes.stdout : resolve(wtPath, wtGitDirRes.stdout),
         );
 
         // Enforce invariant: only clean index.lock inside managed linked worktrees under .git/worktrees/
         const rel = relative(managedWorktreesGitRoot, resolvedGitDir);
-        const isManagedLinkedWorktree =
-          rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+        const isManagedLinkedWorktree = rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
         if (!isManagedLinkedWorktree) {
           continue;
         }
@@ -344,11 +328,7 @@ export class GitCheckpointService {
     baseCommit: string,
     checkpointRef: string,
   ): Promise<string[]> {
-    const res = await runGit(repoPath, [
-      "diff",
-      "--name-only",
-      `${baseCommit}...${checkpointRef}`,
-    ]);
+    const res = await runGit(repoPath, ["diff", "--name-only", `${baseCommit}...${checkpointRef}`]);
     if (!res.stdout) {
       return [];
     }
@@ -387,13 +367,7 @@ export class GitCheckpointService {
     return this.semaphores.runExclusive(repoId, async () => {
       const mergeRes = await runGit(
         repoPath,
-        [
-          "merge-tree",
-          "--write-tree",
-          "--name-only",
-          leftCheckpointRef,
-          rightCheckpointRef,
-        ],
+        ["merge-tree", "--write-tree", "--name-only", leftCheckpointRef, rightCheckpointRef],
         process.env,
         true,
       );
@@ -419,15 +393,12 @@ export class GitCheckpointService {
         hasConflict: true,
         skippedMergeTree: false,
         intersectingFiles,
-        conflictingFiles:
-          conflictingFiles.length > 0 ? conflictingFiles : intersectingFiles,
+        conflictingFiles: conflictingFiles.length > 0 ? conflictingFiles : intersectingFiles,
       };
     });
   }
 
-  private async buildCommitIdentityEnv(
-    worktreePath: string,
-  ): Promise<NodeJS.ProcessEnv> {
+  private async buildCommitIdentityEnv(worktreePath: string): Promise<NodeJS.ProcessEnv> {
     const env: NodeJS.ProcessEnv = { ...process.env };
     if (!env.GIT_AUTHOR_NAME || !env.GIT_COMMITTER_NAME) {
       const nameRes = await runGit(
@@ -450,8 +421,7 @@ export class GitCheckpointService {
       );
       if (emailRes.exitCode !== 0 || !emailRes.stdout.trim()) {
         env.GIT_AUTHOR_EMAIL = env.GIT_AUTHOR_EMAIL ?? "checkpoint@anyprojects.local";
-        env.GIT_COMMITTER_EMAIL =
-          env.GIT_COMMITTER_EMAIL ?? "checkpoint@anyprojects.local";
+        env.GIT_COMMITTER_EMAIL = env.GIT_COMMITTER_EMAIL ?? "checkpoint@anyprojects.local";
       }
     }
     return env;

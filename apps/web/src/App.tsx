@@ -4,10 +4,7 @@ import { ChatTimeline } from "./components/ChatTimeline.js";
 import { LeftSidebar } from "./components/LeftSidebar.js";
 import { RightInspector } from "./components/RightInspector.js";
 import { createWorkspaceStore } from "./store.js";
-import {
-  createWorkspaceWsClient,
-  type WorkspaceWsClient,
-} from "./ws-client.js";
+import { createWorkspaceWsClient, type WorkspaceWsClient } from "./ws-client.js";
 
 export function App() {
   let wsClient: WorkspaceWsClient | null = null;
@@ -195,10 +192,7 @@ export function App() {
     wsClient?.switchEngine({ projectId, threadId, engine });
   };
 
-  const handleResolvePermission = (
-    permissionId: string,
-    decision: PermissionDecision,
-  ) => {
+  const handleResolvePermission = (permissionId: string, decision: PermissionDecision) => {
     const projectId = store.state.projectId;
     if (!projectId) {
       return;

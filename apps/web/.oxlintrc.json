@@ -1,0 +1,111 @@
+{
+  "plugins": ["eslint"],
+  "rules": {
+    "no-unassigned-vars": "off",
+    "no-warning-comments": [
+      "error",
+      {
+        "terms": ["todo", "fixme", "hack", "xxx"],
+        "location": "anywhere"
+      }
+    ],
+    "no-restricted-globals": [
+      "error",
+      {
+        "name": "setTimeout",
+        "message": "Web 本体コードでの setTimeout は禁止です。宣言的な状態管理・イベント駆動で解決してください。"
+      },
+      {
+        "name": "setInterval",
+        "message": "Web 本体コードでの setInterval は禁止です。手動ポーリングを避け、イベント駆動を使用してください。"
+      }
+    ],
+    "no-restricted-properties": [
+      "error",
+      {
+        "object": "window",
+        "property": "setTimeout",
+        "message": "window.setTimeout は禁止です。"
+      },
+      {
+        "object": "globalThis",
+        "property": "setTimeout",
+        "message": "globalThis.setTimeout は禁止です。"
+      },
+      {
+        "object": "self",
+        "property": "setTimeout",
+        "message": "self.setTimeout は禁止です。"
+      },
+      {
+        "object": "window",
+        "property": "setInterval",
+        "message": "window.setInterval は禁止です。"
+      },
+      {
+        "object": "globalThis",
+        "property": "setInterval",
+        "message": "globalThis.setInterval は禁止です。"
+      },
+      {
+        "object": "self",
+        "property": "setInterval",
+        "message": "self.setInterval は禁止です。"
+      }
+    ]
+  },
+  "overrides": [
+    {
+      "files": ["**/*.test.ts", "**/*.test.tsx", "**/test/**"],
+      "rules": {
+        "no-restricted-globals": "off",
+        "no-restricted-properties": "off"
+      }
+    },
+    {
+      "files": ["**/src/ws-client.ts"],
+      "rules": {
+        "no-restricted-globals": [
+          "error",
+          {
+            "name": "setInterval",
+            "message": "ws-client.ts でも setInterval は禁止です（指数バックオフ再接続の setTimeout のみ許可）。"
+          }
+        ]
+      }
+    },
+    {
+      "files": ["**/src/store.ts"],
+      "rules": {
+        "no-restricted-properties": [
+          "error",
+          {
+            "object": "window",
+            "property": "setTimeout",
+            "message": "store.ts でも window.setTimeout は禁止です。"
+          },
+          {
+            "object": "self",
+            "property": "setTimeout",
+            "message": "store.ts でも self.setTimeout は禁止です。"
+          },
+          {
+            "object": "window",
+            "property": "setInterval",
+            "message": "store.ts でも window.setInterval は禁止です。"
+          },
+          {
+            "object": "globalThis",
+            "property": "setInterval",
+            "message": "store.ts でも globalThis.setInterval は禁止です。"
+          },
+          {
+            "object": "self",
+            "property": "setInterval",
+            "message": "store.ts でも self.setInterval は禁止です。"
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,4 +1,4 @@
-import { For, Match, Switch, createMemo } from "solid-js";
+import { createMemo, For, Match, Switch } from "solid-js";
 import {
   type IncrementalParseState,
   type MarkdownBlock,
@@ -12,9 +12,7 @@ function InlineContent(props: { text: string }) {
     <For each={tokens()}>
       {(token) => (
         <Switch>
-          <Match when={token.type === "text" && token}>
-            {(t) => <>{t().value}</>}
-          </Match>
+          <Match when={token.type === "text" && token}>{(t) => <>{t().value}</>}</Match>
           <Match when={token.type === "code" && token}>
             {(t) => (
               <code class="rounded bg-zinc-800/90 px-1.5 py-0.5 text-[12.5px] text-sky-300 border border-zinc-700/60">
@@ -73,12 +71,8 @@ function BlockView(props: { block: MarkdownBlock }) {
         {(b) => (
           <div class="my-2 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950/90">
             <div class="flex items-center justify-between border-b border-zinc-800/80 bg-zinc-900/70 px-3 py-1 text-[11px] text-zinc-400">
-              <span class="font-mono uppercase tracking-wider">
-                {b().lang || "text"}
-              </span>
-              {!b().closed && (
-                <span class="text-sky-400/80 font-mono">streaming…</span>
-              )}
+              <span class="font-mono uppercase tracking-wider">{b().lang || "text"}</span>
+              {!b().closed && <span class="text-sky-400/80 font-mono">streaming…</span>}
             </div>
             <pre class="ap-code-block ap-scroll px-3 py-2.5 text-zinc-200">
               <code>{b().code}</code>
@@ -147,12 +141,8 @@ export function MarkdownRenderer(props: { text: string }) {
 
   return (
     <div class="ap-markdown min-w-0">
-      <For each={parsed().sealedBlocks}>
-        {(block) => <BlockView block={block} />}
-      </For>
-      <For each={parsed().tailBlocks}>
-        {(block) => <BlockView block={block} />}
-      </For>
+      <For each={parsed().sealedBlocks}>{(block) => <BlockView block={block} />}</For>
+      <For each={parsed().tailBlocks}>{(block) => <BlockView block={block} />}</For>
     </div>
   );
 }

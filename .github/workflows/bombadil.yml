@@ -1,0 +1,87 @@
+name: Bombadil UI Verification
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "apps/web/**"
+      - "packages/contracts/**"
+      - "verification/bombadil/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - "tsconfig.base.json"
+      - ".github/workflows/bombadil.yml"
+  pull_request:
+    paths:
+      - "apps/web/**"
+      - "packages/contracts/**"
+      - "verification/bombadil/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - "tsconfig.base.json"
+      - ".github/workflows/bombadil.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bombadil-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  bombadil:
+    name: Bombadil Property-Based UI Exploration
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Install dependencies
+        shell: bash
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck Bombadil UI spec
+        shell: bash
+        run: pnpm verify:ui:typecheck
+
+      - name: Check Chrome availability
+        shell: bash
+        run: |
+          set -euo pipefail
+          for candidate in google-chrome google-chrome-stable chromium chromium-browser; do
+            if chrome_path="$(command -v "$candidate" 2> /dev/null)"; then
+              "$chrome_path" --version
+              echo "CHROME=$chrome_path" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          echo "::error::Chrome または Chromium がランナーに見つかりません"
+          exit 1
+
+      # Ubuntu 24.04 AppArmor restricts Chromium's unprivileged user namespaces;
+      # run-bombadil.mjs automatically passes --no-sandbox when process.platform === "linux" && process.env.CI.
+      - name: Run Bombadil UI verification
+        shell: bash
+        run: pnpm verify:ui -- --time-limit 30s --output-path "$RUNNER_TEMP/bombadil-trace"
+
+      - name: Upload Bombadil trace on failure
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bombadil-trace-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bombadil-trace
+          if-no-files-found: warn
+          retention-days: 7

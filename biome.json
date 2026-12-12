@@ -1,0 +1,604 @@
+{
+  "$schema": "https://biomejs.dev/schemas/2.6.10/schema.json",
+  "vcs": {
+    "enabled": true,
+    "clientKind": "git",
+    "useIgnoreFile": true
+  },
+  "files": {
+    "includes": [
+      "**",
+      "!**/*.md",
+      "!tools",
+      "!verification/**/out",
+      "!apps/mcp-bridge/native-bin",
+      "!apps/*/dist",
+      "!packages/*/dist"
+    ]
+  },
+  "formatter": {
+    "enabled": true,
+    "indentStyle": "space",
+    "indentWidth": 2,
+    "lineWidth": 100
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended",
+      "complexity": {
+        "useLiteralKeys": "off"
+      },
+      "suspicious": {
+        "noConsole": "off",
+        "noUndeclaredEnvVars": {
+          "level": "error",
+          "options": {
+            "allowedEnvVars": [
+              "STATECHART_MISE_DATA_DIR",
+              "CHROME",
+              "ANYPROJECTS_.*",
+              "CC",
+              "LC_ALL",
+              "MOCK_SCENARIO",
+              "MISE_.*",
+              "RUNNER_TEMP"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "overrides": [
+    {
+      "includes": ["verification/**/*.mjs"],
+      "linter": {
+        "rules": {
+          "suspicious": {
+            "noConsole": "off"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["verification/**/*.view.mjs"],
+      "linter": {
+        "rules": {
+          "suspicious": {
+            "noConsole": "off"
+          },
+          "style": {
+            "useFilenamingConvention": {
+              "level": "error",
+              "options": {
+                "filenameCases": ["PascalCase", "kebab-case"]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["packages/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "@anyprojects/server",
+                      "@anyprojects/server/**",
+                      "@anyprojects/web",
+                      "@anyprojects/web/**",
+                      "@anyprojects/mcp-bridge",
+                      "@anyprojects/mcp-bridge/**",
+                      "@anyprojects/desktop",
+                      "@anyprojects/desktop/**",
+                      "**/apps",
+                      "**/apps/**",
+                      "../apps",
+                      "../apps/**",
+                      "../../apps",
+                      "../../apps/**",
+                      "../../../apps",
+                      "../../../apps/**",
+                      "../../../../apps",
+                      "../../../../apps/**",
+                      "../../../../../apps",
+                      "../../../../../apps/**",
+                      "../../../../../../apps",
+                      "../../../../../../apps/**",
+                      "../../../../../../../apps",
+                      "../../../../../../../apps/**",
+                      "../../../../../../../../apps",
+                      "../../../../../../../../apps/**",
+                      "../**/apps",
+                      "../**/apps/**"
+                    ],
+                    "message": "packages/** から apps/** への依存は禁止です（no-packages-to-apps）。"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["packages/contracts/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "@anyprojects/server",
+                      "@anyprojects/server/**",
+                      "@anyprojects/web",
+                      "@anyprojects/web/**",
+                      "@anyprojects/mcp-bridge",
+                      "@anyprojects/mcp-bridge/**",
+                      "@anyprojects/desktop",
+                      "@anyprojects/desktop/**",
+                      "**/apps",
+                      "**/apps/**",
+                      "../apps",
+                      "../apps/**",
+                      "../../apps",
+                      "../../apps/**",
+                      "../../../apps",
+                      "../../../apps/**",
+                      "../../../../apps",
+                      "../../../../apps/**",
+                      "../../../../../apps",
+                      "../../../../../apps/**",
+                      "../../../../../../apps",
+                      "../../../../../../apps/**",
+                      "../../../../../../../apps",
+                      "../../../../../../../apps/**",
+                      "../../../../../../../../apps",
+                      "../../../../../../../../apps/**",
+                      "../**/apps",
+                      "../**/apps/**"
+                    ],
+                    "message": "packages/** から apps/** への依存は禁止です（no-packages-to-apps）。"
+                  },
+                  {
+                    "group": [
+                      "@anyprojects/acp-adapters",
+                      "@anyprojects/acp-adapters/**",
+                      "**/packages/acp-adapters",
+                      "**/packages/acp-adapters/**",
+                      "../acp-adapters",
+                      "../acp-adapters/**",
+                      "../../acp-adapters",
+                      "../../acp-adapters/**",
+                      "../../../acp-adapters",
+                      "../../../acp-adapters/**",
+                      "../../../../acp-adapters",
+                      "../../../../acp-adapters/**",
+                      "../../../../../acp-adapters",
+                      "../../../../../acp-adapters/**",
+                      "../../../../../../acp-adapters",
+                      "../../../../../../acp-adapters/**",
+                      "../../../../../../../acp-adapters",
+                      "../../../../../../../acp-adapters/**",
+                      "../../../../../../../../acp-adapters",
+                      "../../../../../../../../acp-adapters/**",
+                      "../**/acp-adapters",
+                      "../**/acp-adapters/**"
+                    ],
+                    "message": "packages/contracts から @anyprojects/acp-adapters への依存は禁止です（contracts-no-acp）。"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["packages/acp-adapters/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "@anyprojects/server",
+                      "@anyprojects/server/**",
+                      "@anyprojects/web",
+                      "@anyprojects/web/**",
+                      "@anyprojects/mcp-bridge",
+                      "@anyprojects/mcp-bridge/**",
+                      "@anyprojects/desktop",
+                      "@anyprojects/desktop/**",
+                      "**/apps",
+                      "**/apps/**",
+                      "../apps",
+                      "../apps/**",
+                      "../../apps",
+                      "../../apps/**",
+                      "../../../apps",
+                      "../../../apps/**",
+                      "../../../../apps",
+                      "../../../../apps/**",
+                      "../../../../../apps",
+                      "../../../../../apps/**",
+                      "../../../../../../apps",
+                      "../../../../../../apps/**",
+                      "../../../../../../../apps",
+                      "../../../../../../../apps/**",
+                      "../../../../../../../../apps",
+                      "../../../../../../../../apps/**",
+                      "../**/apps",
+                      "../**/apps/**",
+                      "../mcp-bridge",
+                      "../mcp-bridge/**",
+                      "../../mcp-bridge",
+                      "../../mcp-bridge/**",
+                      "../../../mcp-bridge",
+                      "../../../mcp-bridge/**",
+                      "../../../../mcp-bridge",
+                      "../../../../mcp-bridge/**",
+                      "../../../../../mcp-bridge",
+                      "../../../../../mcp-bridge/**",
+                      "../../../../../../mcp-bridge",
+                      "../../../../../../mcp-bridge/**",
+                      "../../../../../../../mcp-bridge",
+                      "../../../../../../../mcp-bridge/**",
+                      "../../../../../../../../mcp-bridge",
+                      "../../../../../../../../mcp-bridge/**",
+                      "../**/mcp-bridge",
+                      "../**/mcp-bridge/**"
+                    ],
+                    "message": "packages/acp-adapters から apps/** および @anyprojects/mcp-bridge への依存は禁止です（acp-no-mcp-bridge / no-packages-to-apps）。"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["apps/web/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "@anyprojects/server",
+                      "@anyprojects/server/**",
+                      "**/apps/server",
+                      "**/apps/server/**",
+                      "../server",
+                      "../server/**",
+                      "../../server",
+                      "../../server/**",
+                      "../../../server",
+                      "../../../server/**",
+                      "../../../../server",
+                      "../../../../server/**",
+                      "../../../../../server",
+                      "../../../../../server/**",
+                      "../../../../../../server",
+                      "../../../../../../server/**",
+                      "../../../../../../../server",
+                      "../../../../../../../server/**",
+                      "../../../../../../../../server",
+                      "../../../../../../../../server/**",
+                      "../**/server",
+                      "../**/server/**"
+                    ],
+                    "message": "apps/web から @anyprojects/server への依存は禁止です（web-no-server）。"
+                  },
+                  {
+                    "group": [
+                      "@anyprojects/mcp-bridge",
+                      "@anyprojects/mcp-bridge/**",
+                      "**/apps/mcp-bridge",
+                      "**/apps/mcp-bridge/**",
+                      "../mcp-bridge",
+                      "../mcp-bridge/**",
+                      "../../mcp-bridge",
+                      "../../mcp-bridge/**",
+                      "../../../mcp-bridge",
+                      "../../../mcp-bridge/**",
+                      "../../../../mcp-bridge",
+                      "../../../../mcp-bridge/**",
+                      "../../../../../mcp-bridge",
+                      "../../../../../mcp-bridge/**",
+                      "../../../../../../mcp-bridge",
+                      "../../../../../../mcp-bridge/**",
+                      "../../../../../../../mcp-bridge",
+                      "../../../../../../../mcp-bridge/**",
+                      "../../../../../../../../mcp-bridge",
+                      "../../../../../../../../mcp-bridge/**",
+                      "../**/mcp-bridge",
+                      "../**/mcp-bridge/**"
+                    ],
+                    "message": "apps/web から @anyprojects/mcp-bridge への依存は禁止です（web-no-mcp-bridge）。"
+                  },
+                  {
+                    "group": [
+                      "@anyprojects/acp-adapters",
+                      "@anyprojects/acp-adapters/**",
+                      "**/packages/acp-adapters",
+                      "**/packages/acp-adapters/**",
+                      "../acp-adapters",
+                      "../acp-adapters/**",
+                      "../../acp-adapters",
+                      "../../acp-adapters/**",
+                      "../../../acp-adapters",
+                      "../../../acp-adapters/**",
+                      "../../../../acp-adapters",
+                      "../../../../acp-adapters/**",
+                      "../../../../../acp-adapters",
+                      "../../../../../acp-adapters/**",
+                      "../../../../../../acp-adapters",
+                      "../../../../../../acp-adapters/**",
+                      "../../../../../../../acp-adapters",
+                      "../../../../../../../acp-adapters/**",
+                      "../../../../../../../../acp-adapters",
+                      "../../../../../../../../acp-adapters/**",
+                      "../**/acp-adapters",
+                      "../**/acp-adapters/**"
+                    ],
+                    "message": "apps/web から @anyprojects/acp-adapters への依存は禁止です（web-no-acp-adapters）。"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["apps/desktop/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "@anyprojects/server",
+                      "@anyprojects/server/**",
+                      "**/apps/server",
+                      "**/apps/server/**",
+                      "../server",
+                      "../server/**",
+                      "../../server",
+                      "../../server/**",
+                      "../../../server",
+                      "../../../server/**",
+                      "../../../../server",
+                      "../../../../server/**",
+                      "../../../../../server",
+                      "../../../../../server/**",
+                      "../../../../../../server",
+                      "../../../../../../server/**",
+                      "../../../../../../../server",
+                      "../../../../../../../server/**",
+                      "../../../../../../../../server",
+                      "../../../../../../../../server/**",
+                      "../**/server",
+                      "../**/server/**"
+                    ],
+                    "message": "apps/desktop から @anyprojects/server への依存は禁止です（desktop-no-server）。"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["apps/server/src/orchestrator/state-machine.ts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "node:*",
+                      "better-sqlite3",
+                      "better-sqlite3/**",
+                      "ws",
+                      "ws/**",
+                      "@anyprojects/acp-adapters",
+                      "@anyprojects/acp-adapters/**",
+                      "@anyprojects/mcp-bridge",
+                      "@anyprojects/mcp-bridge/**"
+                    ],
+                    "message": "Orchestrator state-machine.ts は純粋関数モジュールであり、Node I/O・SQLite・WebSocket・外部アダプタへの依存は禁止です。"
+                  },
+                  {
+                    "group": [
+                      "**/apps/server/src/db",
+                      "**/apps/server/src/db/**",
+                      "../db",
+                      "../db/**",
+                      "../../db",
+                      "../../db/**",
+                      "../../../db",
+                      "../../../db/**",
+                      "../../../../db",
+                      "../../../../db/**",
+                      "../../../../../db",
+                      "../../../../../db/**",
+                      "../../../../../../db",
+                      "../../../../../../db/**",
+                      "../../../../../../../db",
+                      "../../../../../../../db/**",
+                      "../../../../../../../../db",
+                      "../../../../../../../../db/**",
+                      "../**/db",
+                      "../**/db/**"
+                    ],
+                    "message": "state-machine.ts から db/** への依存は禁止です（state-machine-no-io-internal-db）。"
+                  },
+                  {
+                    "group": [
+                      "**/apps/server/src/git",
+                      "**/apps/server/src/git/**",
+                      "../git",
+                      "../git/**",
+                      "../../git",
+                      "../../git/**",
+                      "../../../git",
+                      "../../../git/**",
+                      "../../../../git",
+                      "../../../../git/**",
+                      "../../../../../git",
+                      "../../../../../git/**",
+                      "../../../../../../git",
+                      "../../../../../../git/**",
+                      "../../../../../../../git",
+                      "../../../../../../../git/**",
+                      "../../../../../../../../git",
+                      "../../../../../../../../git/**",
+                      "../**/git",
+                      "../**/git/**"
+                    ],
+                    "message": "state-machine.ts から git/** への依存は禁止です（state-machine-no-io-internal-git）。"
+                  },
+                  {
+                    "group": [
+                      "**/apps/server/src/runtime",
+                      "**/apps/server/src/runtime/**",
+                      "../runtime",
+                      "../runtime/**",
+                      "../../runtime",
+                      "../../runtime/**",
+                      "../../../runtime",
+                      "../../../runtime/**",
+                      "../../../../runtime",
+                      "../../../../runtime/**",
+                      "../../../../../runtime",
+                      "../../../../../runtime/**",
+                      "../../../../../../runtime",
+                      "../../../../../../runtime/**",
+                      "../../../../../../../runtime",
+                      "../../../../../../../runtime/**",
+                      "../../../../../../../../runtime",
+                      "../../../../../../../../runtime/**",
+                      "../**/runtime",
+                      "../**/runtime/**"
+                    ],
+                    "message": "state-machine.ts から runtime/** への依存は禁止です（state-machine-no-io-internal-runtime）。"
+                  },
+                  {
+                    "group": [
+                      "**/apps/server/src/ws",
+                      "**/apps/server/src/ws/**",
+                      "../ws",
+                      "../ws/**",
+                      "../../ws",
+                      "../../ws/**",
+                      "../../../ws",
+                      "../../../ws/**",
+                      "../../../../ws",
+                      "../../../../ws/**",
+                      "../../../../../ws",
+                      "../../../../../ws/**",
+                      "../../../../../../ws",
+                      "../../../../../../ws/**",
+                      "../../../../../../../ws",
+                      "../../../../../../../ws/**",
+                      "../../../../../../../../ws",
+                      "../../../../../../../../ws/**",
+                      "../**/ws",
+                      "../**/ws/**"
+                    ],
+                    "message": "state-machine.ts から ws/** への依存は禁止です（state-machine-no-io-internal-ws）。"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "apps/web/src/**",
+        "!**/*.test.ts",
+        "!**/*.test.tsx",
+        "!**/test/**",
+        "!apps/web/src/ws-client.ts",
+        "!apps/web/src/store.ts"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "setTimeout": "Web 本体コードでの setTimeout は禁止です。宣言的な状態管理・イベント駆動で解決してください。",
+                  "setInterval": "Web 本体コードでの setInterval は禁止です。手動ポーリングを避け、WebSocket イベント駆動を使用してください。"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["apps/web/src/ws-client.ts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "setInterval": "WebSocket 再接続バックオフ以外の setInterval は禁止です。"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["apps/web/src/store.ts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "setTimeout": "store.ts での裸の setTimeout は禁止です（非 DOM 環境向け rAF フォールバックのみ許可）。",
+                  "setInterval": "store.ts での setInterval は禁止です。"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

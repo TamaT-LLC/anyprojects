@@ -1,4 +1,4 @@
-import { execFile, execFileSync, spawn, type ChildProcessByStdio } from "node:child_process";
+import { type ChildProcessByStdio, execFile, execFileSync, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";

@@ -89,14 +89,10 @@ export async function acquireFileLock(
   const ownerPid = options?.ownerPid ?? process.pid;
   const timeoutMs = options?.timeoutMs ?? DEFAULT_ACQUIRE_TIMEOUT_MS;
 
-  const helper = spawn(
-    shimPath,
-    ["--flock", absLockPath, "--owner-pid", String(ownerPid)],
-    {
-      detached: false,
-      stdio: ["pipe", "pipe", "pipe"],
-    },
-  );
+  const helper = spawn(shimPath, ["--flock", absLockPath, "--owner-pid", String(ownerPid)], {
+    detached: false,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
 
   if (helper.pid === undefined || !helper.stdin || !helper.stdout || !helper.stderr) {
     throw new Error(`Failed to spawn native flock helper for "${absLockPath}"`);

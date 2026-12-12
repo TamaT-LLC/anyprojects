@@ -2,8 +2,8 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { WebSocket } from "ws";
 import type { ClientFrame, EngineId, ServerFrame } from "@anyprojects/contracts";
+import { WebSocket } from "ws";
 import { startAnyProjectsServer } from "../src/server.js";
 
 function assert(condition: unknown, message: string): asserts condition {
@@ -186,8 +186,14 @@ async function runLiveTurn(params: {
   });
 
   assert(streamFrameCount > 0, `${engine} emitted 0 stream frames`);
-  assert(firstStreamIdx > startedIdx, `${engine} violated I1: stream arrived before message.started`);
-  assert(lastStreamIdx < completedIdx, `${engine} violated I3: stream arrived after message.completed`);
+  assert(
+    firstStreamIdx > startedIdx,
+    `${engine} violated I1: stream arrived before message.started`,
+  );
+  assert(
+    lastStreamIdx < completedIdx,
+    `${engine} violated I3: stream arrived after message.completed`,
+  );
   assert(
     streamedText.length === completedLen,
     `${engine} violated I5: streamed length ${streamedText.length} !== completed len ${completedLen}`,
@@ -203,7 +209,10 @@ async function runLiveTurn(params: {
     ["-C", repoPath, "rev-parse", "--verify", checkpointRef],
     { encoding: "utf8" },
   ).trim();
-  assert(/^[0-9a-f]{40}$/.test(checkpointSha), `${engine} checkpoint ref missing: ${checkpointRef}`);
+  assert(
+    /^[0-9a-f]{40}$/.test(checkpointSha),
+    `${engine} checkpoint ref missing: ${checkpointRef}`,
+  );
 
   console.log(
     `[live-e2e] PASS ${engine}: text=${JSON.stringify(streamedText.trim())}, streamFrames=${streamFrameCount}, checkpoint=${checkpointRef} (${checkpointSha.slice(0, 8)})`,
@@ -257,9 +266,7 @@ async function main(): Promise<void> {
           defaultWorkerEngine: "codex",
         },
       });
-      await client1.waitFor(
-        (f) => f.t === "command.ack" && f.commandId === "live-create-proj",
-      );
+      await client1.waitFor((f) => f.t === "command.ack" && f.commandId === "live-create-proj");
 
       client1.send({
         t: "command",
@@ -273,9 +280,7 @@ async function main(): Promise<void> {
           preferredEngine: "codex",
         },
       });
-      await client1.waitFor(
-        (f) => f.t === "command.ack" && f.commandId === "live-create-codex",
-      );
+      await client1.waitFor((f) => f.t === "command.ack" && f.commandId === "live-create-codex");
 
       // Subscribe liveThreads for BOTH Claude and Codex threads
       client1.send({

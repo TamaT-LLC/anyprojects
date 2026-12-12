@@ -32,10 +32,7 @@ export class JournalDb {
   private readonly db: Database.Database;
   private readonly flushIntervalMs: number;
   private readonly now: () => number;
-  private readonly pending = new Map<
-    string,
-    { threadId: string; turnId: string; text: string }
-  >();
+  private readonly pending = new Map<string, { threadId: string; turnId: string; text: string }>();
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
   private upsertCount = 0;
@@ -48,10 +45,7 @@ export class JournalDb {
 
   constructor(dbPath: string, options: JournalDbOptions = {}) {
     const requestedInterval = options.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS;
-    if (
-      requestedInterval < MIN_FLUSH_INTERVAL_MS ||
-      requestedInterval > MAX_FLUSH_INTERVAL_MS
-    ) {
+    if (requestedInterval < MIN_FLUSH_INTERVAL_MS || requestedInterval > MAX_FLUSH_INTERVAL_MS) {
       throw new RangeError(
         `JournalDb flushIntervalMs must be between ${MIN_FLUSH_INTERVAL_MS} and ${MAX_FLUSH_INTERVAL_MS}ms (received ${requestedInterval})`,
       );
@@ -76,12 +70,8 @@ export class JournalDb {
         text = excluded.text,
         updated_at = excluded.updated_at
     `);
-    this.stmtDeleteMessage = this.db.prepare(
-      `DELETE FROM inflight_messages WHERE message_id = ?`,
-    );
-    this.stmtDeleteByTurn = this.db.prepare(
-      `DELETE FROM inflight_messages WHERE turn_id = ?`,
-    );
+    this.stmtDeleteMessage = this.db.prepare(`DELETE FROM inflight_messages WHERE message_id = ?`);
+    this.stmtDeleteByTurn = this.db.prepare(`DELETE FROM inflight_messages WHERE turn_id = ?`);
     this.stmtListAll = this.db.prepare(
       `SELECT message_id, thread_id, turn_id, text, updated_at FROM inflight_messages ORDER BY updated_at ASC`,
     );
@@ -162,13 +152,7 @@ export class JournalDb {
       throw new Error("JournalDb is closed");
     }
     this.pending.delete(entry.messageId);
-    this.stmtUpsert.run(
-      entry.messageId,
-      entry.threadId,
-      entry.turnId,
-      entry.text,
-      this.now(),
-    );
+    this.stmtUpsert.run(entry.messageId, entry.threadId, entry.turnId, entry.text, this.now());
     this.upsertCount += 1;
   }
 

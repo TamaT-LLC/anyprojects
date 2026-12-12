@@ -22,8 +22,8 @@ describe("Zero-Flicker Stream Merger", () => {
       action: "resubscribe",
     });
 
-    expect(
-      computeStreamAppend({ ...streamingMsg, status: "complete" }, 6, "more"),
-    ).toEqual({ action: "noop" });
+    expect(computeStreamAppend({ ...streamingMsg, status: "complete" }, 6, "more")).toEqual({
+      action: "noop",
+    });
   });
 });

@@ -1,0 +1,469 @@
+import { always, eventually, now } from "@antithesishq/bombadil";
+import { actions, extract, registerCustomAction, weighted } from "@antithesishq/bombadil/browser";
+import {
+  back,
+  clicks,
+  forward,
+  reload,
+  scroll,
+} from "@antithesishq/bombadil/browser/defaults/actions";
+
+export {
+  noConsoleErrors,
+  noHttpErrorCodes,
+  noUncaughtExceptions,
+  noUnhandledPromiseRejections,
+} from "@antithesishq/bombadil/browser/defaults/properties";
+
+type PageSnapshot = {
+  readonly hasMountedRoot: boolean;
+  readonly hasThreePanes: boolean;
+  readonly connectionStatus: string;
+  readonly isConnected: boolean;
+  readonly hasActiveProject: boolean;
+  readonly hasActiveThread: boolean;
+  readonly threadTitle: string;
+  readonly selectedEngine: string;
+  readonly threadCount: number;
+  readonly userMessageCount: number;
+  readonly assistantMessageCount: number;
+  readonly streamingMessageCount: number;
+  readonly duplicateMessageIdCount: number;
+  readonly approveButtonCount: number;
+  readonly denyButtonCount: number;
+  readonly hasRecentDecisions: boolean;
+  readonly hasStopTurnButton: boolean;
+  readonly safeModeBannerVisible: boolean;
+  readonly hasCommandError: boolean;
+  readonly unsafeLinkCount: number;
+  readonly safeLinkCount: number;
+  readonly hasNaNOrUndefinedText: boolean;
+  readonly http5xxCount: number;
+  readonly canSendPrompt: boolean;
+};
+
+const UNSAFE_HREF_RE = /^\s*(javascript|vbscript|data\s*:\s*text\/html)/i;
+const NAN_OR_UNDEFINED_RE = /(?:^|[\s:(])(?:NaN|undefined)(?:$|[\s),.!?;:])/;
+
+const pageSnapshot = extract<PageSnapshot>((state) => {
+  const doc = state.document;
+  const root = doc.getElementById("root");
+  const hasMountedRoot = Boolean(root && root.childElementCount > 0);
+
+  const asides = Array.from(doc.querySelectorAll("aside"));
+  const mainEl = doc.querySelector("main");
+  const hasThreePanes = asides.length === 2 && mainEl !== null;
+
+  const connSpan = doc.querySelector('span[title^="WebSocket:"]');
+  const connTitle = connSpan?.getAttribute("title") ?? "";
+  const connectionStatus = connTitle.startsWith("WebSocket: ")
+    ? connTitle.slice("WebSocket: ".length).trim()
+    : "unknown";
+  const isConnected = connectionStatus === "connected";
+
+  const projectSelect = doc.querySelector(
+    'select[aria-label="Active Project"]',
+  ) as HTMLSelectElement | null;
+  const hasActiveProject = Boolean(projectSelect && projectSelect.value.trim().length > 0);
+
+  const h1 = mainEl?.querySelector("header h1") ?? null;
+  const threadTitle = (h1?.textContent ?? "").trim();
+  const hasActiveThread = threadTitle.length > 0;
+
+  const engineSelect = doc.querySelector(
+    'select[aria-label="Switch Thread Engine"]',
+  ) as HTMLSelectElement | null;
+  const selectedEngine = (engineSelect?.value ?? "").trim();
+
+  const leftAside = asides[0] ?? null;
+  const rightAside = asides[1] ?? null;
+
+  const threadButtons = leftAside
+    ? Array.from(leftAside.querySelectorAll("button")).filter((btn) => {
+        const label = (btn.textContent ?? "").trim();
+        return (
+          label !== "+ New" &&
+          label !== "Cancel" &&
+          label !== "Create Project" &&
+          label !== "+ Thread" &&
+          label !== "×" &&
+          label !== "Add"
+        );
+      })
+    : [];
+  const threadCount = threadButtons.length;
+
+  const messageCards = mainEl
+    ? Array.from(mainEl.querySelectorAll("div.rounded-xl.border.px-4.py-3"))
+    : [];
+
+  let userMessageCount = 0;
+  let assistantMessageCount = 0;
+  let streamingMessageCount = 0;
+  const seenMessageIds = new Set<string>();
+  let duplicateMessageIdCount = 0;
+
+  for (const card of messageCards) {
+    const headerSpans = Array.from(card.querySelectorAll("span"));
+    const roleLabel = (headerSpans[0]?.textContent ?? "").trim();
+    if (roleLabel === "You") {
+      userMessageCount += 1;
+    } else if (roleLabel === "Agent") {
+      assistantMessageCount += 1;
+    }
+
+    const isStreaming = headerSpans.some((s) => (s.textContent ?? "").trim() === "streaming");
+    if (isStreaming) {
+      streamingMessageCount += 1;
+    }
+
+    const idSpan = card.querySelector("span.font-mono.text-zinc-600");
+    const idText = (idSpan?.textContent ?? "").trim();
+    if (idText.length > 0) {
+      if (seenMessageIds.has(idText)) {
+        duplicateMessageIdCount += 1;
+      } else {
+        seenMessageIds.add(idText);
+      }
+    }
+  }
+
+  const rightButtons = rightAside ? Array.from(rightAside.querySelectorAll("button")) : [];
+  let approveButtonCount = 0;
+  let denyButtonCount = 0;
+  for (const btn of rightButtons) {
+    const label = (btn.textContent ?? "").trim();
+    if (label === "Approve") {
+      approveButtonCount += 1;
+    } else if (label === "Deny") {
+      denyButtonCount += 1;
+    }
+  }
+
+  const rightText = rightAside?.textContent ?? "";
+  const hasRecentDecisions = rightText.includes("Recent Decisions");
+
+  const mainButtons = mainEl ? Array.from(mainEl.querySelectorAll("button")) : [];
+  const hasStopTurnButton = mainButtons.some(
+    (btn) => (btn.textContent ?? "").trim() === "Stop Turn",
+  );
+  const hasCommandError = mainButtons.some((btn) => (btn.textContent ?? "").trim() === "Dismiss");
+
+  const safeModeBannerVisible = mainEl
+    ? Array.from(mainEl.querySelectorAll("span")).some(
+        (span) => (span.textContent ?? "").trim() === "Safe Mode",
+      )
+    : false;
+
+  const anchors = Array.from(doc.querySelectorAll("a[href]"));
+  let unsafeLinkCount = 0;
+  let safeLinkCount = 0;
+  for (const anchor of anchors) {
+    const href = anchor.getAttribute("href") ?? "";
+    if (UNSAFE_HREF_RE.test(href)) {
+      unsafeLinkCount += 1;
+    } else if (/^https?:\/\//i.test(href.trim())) {
+      safeLinkCount += 1;
+    }
+  }
+
+  const bodyText = doc.body?.textContent ?? "";
+  const hasNaNOrUndefinedText = NAN_OR_UNDEFINED_RE.test(bodyText);
+
+  let http5xxCount = 0;
+  if (state.window.performance && typeof state.window.performance.getEntriesByType === "function") {
+    const resources = state.window.performance.getEntriesByType("resource");
+    for (const entry of resources) {
+      const status = (
+        entry as PerformanceResourceTiming & {
+          responseStatus?: number;
+        }
+      ).responseStatus;
+      if (typeof status === "number" && status >= 500) {
+        http5xxCount += 1;
+      }
+    }
+  }
+
+  const textarea = mainEl?.querySelector("textarea") as HTMLTextAreaElement | null;
+  const canSendPrompt = Boolean(textarea && !textarea.disabled && isConnected);
+
+  return {
+    hasMountedRoot,
+    hasThreePanes,
+    connectionStatus,
+    isConnected,
+    hasActiveProject,
+    hasActiveThread,
+    threadTitle,
+    selectedEngine,
+    threadCount,
+    userMessageCount,
+    assistantMessageCount,
+    streamingMessageCount,
+    duplicateMessageIdCount,
+    approveButtonCount,
+    denyButtonCount,
+    hasRecentDecisions,
+    hasStopTurnButton,
+    safeModeBannerVisible,
+    hasCommandError,
+    unsafeLinkCount,
+    safeLinkCount,
+    hasNaNOrUndefinedText,
+    http5xxCount,
+    canSendPrompt,
+  };
+});
+
+const sendPrompt = registerCustomAction("sendPrompt", async (doc, _win, promptText: string) => {
+  const textarea = doc.querySelector("main textarea") as HTMLTextAreaElement | null;
+  if (!textarea || textarea.disabled) {
+    return;
+  }
+  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+  if (setter) {
+    setter.call(textarea, promptText);
+  } else {
+    textarea.value = promptText;
+  }
+  textarea.dispatchEvent(new Event("input", { bubbles: true }));
+
+  const sendBtn = Array.from(doc.querySelectorAll("main button")).find(
+    (btn) => (btn.textContent ?? "").trim() === "Send",
+  ) as HTMLButtonElement | undefined;
+  if (sendBtn && !sendBtn.disabled) {
+    sendBtn.click();
+  }
+});
+
+const resolvePermission = registerCustomAction(
+  "resolvePermission",
+  async (doc, _win, decision: string) => {
+    const asides = Array.from(doc.querySelectorAll("aside"));
+    const rightAside = asides[1];
+    if (!rightAside) {
+      return;
+    }
+    const targetLabel = decision === "approved" ? "Approve" : "Deny";
+    const button = Array.from(rightAside.querySelectorAll("button")).find(
+      (btn) => (btn.textContent ?? "").trim() === targetLabel && !btn.disabled,
+    ) as HTMLButtonElement | undefined;
+    button?.click();
+  },
+);
+
+const switchEngine = registerCustomAction("switchEngine", async (doc, _win, engine: string) => {
+  const select = doc.querySelector(
+    'select[aria-label="Switch Thread Engine"]',
+  ) as HTMLSelectElement | null;
+  if (!select || select.disabled || select.value === engine) {
+    return;
+  }
+  select.value = engine;
+  select.dispatchEvent(new Event("change", { bubbles: true }));
+});
+
+const selectThreadByIndex = registerCustomAction(
+  "selectThreadByIndex",
+  async (doc, _win, index: number) => {
+    const leftAside = doc.querySelector("aside");
+    if (!leftAside) {
+      return;
+    }
+    const threadButtons = Array.from(leftAside.querySelectorAll("button")).filter((btn) => {
+      const label = (btn.textContent ?? "").trim();
+      return (
+        label !== "+ New" &&
+        label !== "Cancel" &&
+        label !== "Create Project" &&
+        label !== "+ Thread" &&
+        label !== "×" &&
+        label !== "Add"
+      );
+    });
+    if (threadButtons.length === 0) {
+      return;
+    }
+    const target = threadButtons[index % threadButtons.length];
+    target?.click();
+  },
+);
+
+const createWorkerThread = registerCustomAction(
+  "createWorkerThread",
+  async (doc, _win, title: string) => {
+    const leftAside = doc.querySelector("aside");
+    if (!leftAside) {
+      return;
+    }
+    let input = leftAside.querySelector(
+      'input[placeholder="Worker task title"]',
+    ) as HTMLInputElement | null;
+    if (!input) {
+      const toggleBtn = Array.from(leftAside.querySelectorAll("button")).find(
+        (btn) => (btn.textContent ?? "").trim() === "+ Thread",
+      ) as HTMLButtonElement | undefined;
+      toggleBtn?.click();
+      input = leftAside.querySelector(
+        'input[placeholder="Worker task title"]',
+      ) as HTMLInputElement | null;
+    }
+    if (!input) {
+      return;
+    }
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    if (setter) {
+      setter.call(input, title);
+    } else {
+      input.value = title;
+    }
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+
+    const addBtn = Array.from(leftAside.querySelectorAll("button")).find(
+      (btn) => (btn.textContent ?? "").trim() === "Add",
+    ) as HTMLButtonElement | undefined;
+    addBtn?.click();
+  },
+);
+
+const cancelActiveTurn = registerCustomAction("cancelActiveTurn", async (doc) => {
+  const stopBtn = Array.from(doc.querySelectorAll("main button")).find(
+    (btn) => (btn.textContent ?? "").trim() === "Stop Turn",
+  ) as HTMLButtonElement | undefined;
+  stopBtn?.click();
+});
+
+const promptActions = actions(() => [
+  sendPrompt("Inspect workspace invariants and stream Markdown"),
+  sendPrompt("Verify permission approval flow for tool execution"),
+  sendPrompt("Check engine switch consistency across threads"),
+]).when(
+  () =>
+    pageSnapshot.current.canSendPrompt &&
+    !pageSnapshot.current.hasStopTurnButton &&
+    pageSnapshot.current.streamingMessageCount === 0,
+);
+
+const permissionActions = actions(() => [
+  resolvePermission("approved"),
+  resolvePermission("denied"),
+]).when(() => pageSnapshot.current.isConnected && pageSnapshot.current.approveButtonCount > 0);
+
+const engineSwitchActions = actions(() => [
+  switchEngine("codex"),
+  switchEngine("claude"),
+  switchEngine("antigravity"),
+  switchEngine("grok"),
+]).when(() => pageSnapshot.current.isConnected && pageSnapshot.current.hasActiveThread);
+
+const threadSwitchActions = actions(() => [
+  selectThreadByIndex(0),
+  selectThreadByIndex(1),
+  selectThreadByIndex(2),
+]).when(() => pageSnapshot.current.threadCount >= 2);
+
+const createThreadActions = actions(() => [
+  createWorkerThread("Worker — Harness Audit"),
+  createWorkerThread("Worker — Timeline Check"),
+]).when(
+  () =>
+    pageSnapshot.current.isConnected &&
+    pageSnapshot.current.hasActiveProject &&
+    pageSnapshot.current.threadCount < 5,
+);
+
+const cancelTurnActions = actions(() => [cancelActiveTurn()]).when(
+  () => pageSnapshot.current.hasStopTurnButton,
+);
+
+export const workspaceActions = weighted([
+  [45, promptActions],
+  [40, permissionActions],
+  [30, engineSwitchActions],
+  [25, threadSwitchActions],
+  [12, createThreadActions],
+  [10, cancelTurnActions],
+  [20, clicks],
+  [6, scroll],
+  [3, reload],
+  [2, back],
+  [1, forward],
+  [1, "Wait"],
+]);
+
+// --- Standard + Resource Health Properties ---
+
+export const noUnexpectedHttp5xx = always(() => pageSnapshot.current.http5xxCount === 0);
+
+// --- Domain Safety Invariants ---
+
+export const threePaneShellIntegrity = always(() =>
+  pageSnapshot.current.hasMountedRoot
+    ? pageSnapshot.current.hasThreePanes && !pageSnapshot.current.hasCommandError
+    : true,
+);
+
+export const noJavascriptLinks = always(() => pageSnapshot.current.unsafeLinkCount === 0);
+
+export const noDuplicateMessageIds = always(
+  () => pageSnapshot.current.duplicateMessageIdCount === 0,
+);
+
+export const noNaNOrUndefinedText = always(() => !pageSnapshot.current.hasNaNOrUndefinedText);
+
+export const permissionButtonsSymmetric = always(
+  () => pageSnapshot.current.approveButtonCount === pageSnapshot.current.denyButtonCount,
+);
+
+export const safeModeNotUnexpectedlyActive = always(
+  () => !pageSnapshot.current.safeModeBannerVisible,
+);
+
+// --- Temporal Convergence Properties ---
+
+export const connectionConvergesToConnected = always(
+  now(
+    () =>
+      pageSnapshot.current.hasMountedRoot &&
+      (!pageSnapshot.current.isConnected || !pageSnapshot.current.hasActiveThread),
+  ).implies(
+    eventually(
+      () => pageSnapshot.current.isConnected && pageSnapshot.current.hasActiveThread,
+    ).within(5, "seconds"),
+  ),
+);
+
+export const streamingTurnConverges = always(
+  now(
+    () => pageSnapshot.current.streamingMessageCount > 0 || pageSnapshot.current.hasStopTurnButton,
+  ).implies(
+    eventually(
+      () =>
+        pageSnapshot.current.streamingMessageCount === 0 && !pageSnapshot.current.hasStopTurnButton,
+    ).within(5, "seconds"),
+  ),
+);
+
+// --- Liveness Properties (Prevent Vacuous Passes) ---
+
+export const reachesConnectedWorkspaceShell = eventually(
+  () =>
+    pageSnapshot.current.hasThreePanes &&
+    pageSnapshot.current.isConnected &&
+    pageSnapshot.current.hasActiveProject &&
+    pageSnapshot.current.hasActiveThread,
+);
+
+export const exercisesPromptAndStreaming = eventually(
+  () =>
+    pageSnapshot.current.userMessageCount >= 1 && pageSnapshot.current.assistantMessageCount >= 2,
+);
+
+export const exercisesPermissionResolution = eventually(
+  () => pageSnapshot.current.hasRecentDecisions,
+);
+
+export const exercisesEngineOrThreadInteraction = eventually(
+  () => pageSnapshot.current.selectedEngine !== "claude" || pageSnapshot.current.threadCount >= 3,
+);

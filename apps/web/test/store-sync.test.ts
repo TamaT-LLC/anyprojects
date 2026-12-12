@@ -72,11 +72,7 @@ function makeSnapshot(
   };
 }
 
-function makeStreamingMessage(
-  id: string,
-  text = "",
-  threadId = "thread-coord",
-): MessageItem {
+function makeStreamingMessage(id: string, text = "", threadId = "thread-coord"): MessageItem {
   return {
     kind: "message",
     id,
@@ -171,28 +167,30 @@ describe("Workspace SolidJS Store Sync Invariants", () => {
     });
 
     // Initial chunk with emoji (UTF-16 surrogate pair = length 2)
-    expect(
-      store.onStream({ t: "stream", mid: "m1", off: 0, text: "Hi 🚀" }),
-    ).toEqual({ action: "append", suffix: "Hi 🚀" });
+    expect(store.onStream({ t: "stream", mid: "m1", off: 0, text: "Hi 🚀" })).toEqual({
+      action: "append",
+      suffix: "Hi 🚀",
+    });
 
     // Current UTF-16 length is 5 ("Hi ".length = 3 + "🚀".length = 2)
     expect((store.state.items["m1"] as MessageItem).text.length).toBe(5);
 
     // Exact duplicate chunk -> noop
-    expect(
-      store.onStream({ t: "stream", mid: "m1", off: 0, text: "Hi 🚀" }),
-    ).toEqual({ action: "noop" });
+    expect(store.onStream({ t: "stream", mid: "m1", off: 0, text: "Hi 🚀" })).toEqual({
+      action: "noop",
+    });
 
     // Overlapping chunk starting at offset 3 ("🚀" overlaps, " world" is new)
-    expect(
-      store.onStream({ t: "stream", mid: "m1", off: 3, text: "🚀 world" }),
-    ).toEqual({ action: "append", suffix: " world" });
+    expect(store.onStream({ t: "stream", mid: "m1", off: 3, text: "🚀 world" })).toEqual({
+      action: "append",
+      suffix: " world",
+    });
     expect((store.state.items["m1"] as MessageItem).text).toBe("Hi 🚀 world");
 
     // Forward gap: offset 20 > have (11) -> triggers resubscribe
-    expect(
-      store.onStream({ t: "stream", mid: "m1", off: 20, text: "lost" }),
-    ).toEqual({ action: "resubscribe" });
+    expect(store.onStream({ t: "stream", mid: "m1", off: 20, text: "lost" })).toEqual({
+      action: "resubscribe",
+    });
     expect(resubscribe).toHaveBeenCalledTimes(1);
     expect((store.state.items["m1"] as MessageItem).text).toBe("Hi 🚀 world");
   });
@@ -267,9 +265,7 @@ describe("Workspace SolidJS Store Sync Invariants", () => {
       mid: "m-mismatch",
       text: "Partial + repaired!!",
     });
-    expect((store.state.items["m-mismatch"] as MessageItem).text).toBe(
-      "Partial + repaired!!",
-    );
+    expect((store.state.items["m-mismatch"] as MessageItem).text).toBe("Partial + repaired!!");
   });
 
   it("merges optimistic client ULID user messages atomically on delta/ack and rolls back on command.error", () => {
@@ -294,9 +290,7 @@ describe("Workspace SolidJS Store Sync Invariants", () => {
       text: "Refactor auth middleware",
     });
 
-    expect(store.state.timeline["thread-coord"]).toEqual([
-      "01ARZ3NDEKTSV4RRFFQ69G5FAV",
-    ]);
+    expect(store.state.timeline["thread-coord"]).toEqual(["01ARZ3NDEKTSV4RRFFQ69G5FAV"]);
     expect(store.state.pendingCommands["cmd-1"]).toBeDefined();
 
     // Server emits message.started with the same client ULID
@@ -322,9 +316,7 @@ describe("Workspace SolidJS Store Sync Invariants", () => {
     });
 
     // Zero duplicate timeline entry, pending command cleared
-    expect(store.state.timeline["thread-coord"]).toEqual([
-      "01ARZ3NDEKTSV4RRFFQ69G5FAV",
-    ]);
+    expect(store.state.timeline["thread-coord"]).toEqual(["01ARZ3NDEKTSV4RRFFQ69G5FAV"]);
     expect((store.state.items["01ARZ3NDEKTSV4RRFFQ69G5FAV"] as MessageItem).ordinal).toBe(1);
     expect(store.state.pendingCommands["cmd-1"]).toBeUndefined();
 
@@ -354,9 +346,7 @@ describe("Workspace SolidJS Store Sync Invariants", () => {
       message: "Turn already in progress",
     });
 
-    expect(store.state.timeline["thread-coord"]).toEqual([
-      "01ARZ3NDEKTSV4RRFFQ69G5FAV",
-    ]);
+    expect(store.state.timeline["thread-coord"]).toEqual(["01ARZ3NDEKTSV4RRFFQ69G5FAV"]);
     expect(store.state.items["01ARZ3NDEKTSV4RRFFQ69G5FAW"]).toBeUndefined();
     expect(store.state.lastError?.code).toBe("THREAD_BUSY");
   });
@@ -419,9 +409,7 @@ describe("Workspace SolidJS Store Sync Invariants", () => {
     expect(sameRes.reset).toBe(false);
     expect(store.state.selectedThreadId).toBe("thread-worker-1");
     expect(store.state.items["m-opt"]).toBeDefined();
-    expect((store.state.items["m-old"] as MessageItem).text).toBe(
-      "Before reconnect + more",
-    );
+    expect((store.state.items["m-old"] as MessageItem).text).toBe("Before reconnect + more");
 
     // Different epoch (daemon restart) -> full reset, drops stale items & pending commands
     const resetRes = store.onSnapshot({
@@ -477,16 +465,19 @@ describe("Workspace SolidJS Store Sync Invariants", () => {
     });
 
     // While hidden, multiple chunks buffer into plain Map without mutating store
-    expect(
-      store.onStream({ t: "stream", mid: "m1", off: 0, text: "Hello " }),
-    ).toEqual({ action: "buffered", suffix: "Hello " });
-    expect(
-      store.onStream({ t: "stream", mid: "m1", off: 6, text: "world" }),
-    ).toEqual({ action: "buffered", suffix: "world" });
+    expect(store.onStream({ t: "stream", mid: "m1", off: 0, text: "Hello " })).toEqual({
+      action: "buffered",
+      suffix: "Hello ",
+    });
+    expect(store.onStream({ t: "stream", mid: "m1", off: 6, text: "world" })).toEqual({
+      action: "buffered",
+      suffix: "world",
+    });
     // Overlapping chunk while hidden is still idempotent
-    expect(
-      store.onStream({ t: "stream", mid: "m1", off: 8, text: "rld!" }),
-    ).toEqual({ action: "buffered", suffix: "!" });
+    expect(store.onStream({ t: "stream", mid: "m1", off: 8, text: "rld!" })).toEqual({
+      action: "buffered",
+      suffix: "!",
+    });
 
     expect((store.state.items["m1"] as MessageItem).text).toBe("");
     expect(rafQueue).toHaveLength(1); // Only 1 rAF scheduled for all 3 chunks

@@ -519,7 +519,9 @@ rl.on("line", (line) => {
 });
 `;
 
-function createMockSpec(engine: "claude" | "codex" | "antigravity" | "grok" = "claude"): EngineSpawnSpec {
+function createMockSpec(
+  engine: "claude" | "codex" | "antigravity" | "grok" = "claude",
+): EngineSpawnSpec {
   return {
     engine,
     command: process.execPath,
@@ -724,7 +726,9 @@ describe("AcpSessionClient", () => {
 
     const approveResult = await approvePrompt;
     expect(approveResult.stopReason).toBe("end_turn");
-    expect((approveResult.rawResult["_meta"] as Record<string, unknown>)["permissionOutcome"]).toEqual({
+    expect(
+      (approveResult.rawResult["_meta"] as Record<string, unknown>)["permissionOutcome"],
+    ).toEqual({
       outcome: "selected",
       optionId: "allow_once",
     });
@@ -745,10 +749,12 @@ describe("AcpSessionClient", () => {
 
     const denyResult = await denyPrompt;
     expect(denyResult.stopReason).toBe("refusal");
-    expect((denyResult.rawResult["_meta"] as Record<string, unknown>)["permissionOutcome"]).toEqual({
-      outcome: "selected",
-      optionId: "reject_once",
-    });
+    expect((denyResult.rawResult["_meta"] as Record<string, unknown>)["permissionOutcome"]).toEqual(
+      {
+        outcome: "selected",
+        optionId: "reject_once",
+      },
+    );
 
     // 3. Auto-cancel pending permission on session/cancel (agent must not hang!)
     const cancelWait = new Promise<string>((resolve) => {
@@ -769,7 +775,9 @@ describe("AcpSessionClient", () => {
 
     const cancelResult = await cancelPrompt;
     expect(cancelResult.stopReason).toBe("cancelled");
-    expect((cancelResult.rawResult["_meta"] as Record<string, unknown>)["permissionOutcome"]).toEqual({
+    expect(
+      (cancelResult.rawResult["_meta"] as Record<string, unknown>)["permissionOutcome"],
+    ).toEqual({
       outcome: "cancelled",
     });
 

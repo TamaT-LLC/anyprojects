@@ -16,12 +16,7 @@ export type ThreadStatus =
   | "failed"
   | "archived";
 
-export type TurnTriggerKind =
-  | "user"
-  | "inbox"
-  | "handover"
-  | "subscription"
-  | "finish_nudge";
+export type TurnTriggerKind = "user" | "inbox" | "handover" | "subscription" | "finish_nudge";
 
 export type TrustLevel = "trusted" | "untrusted";
 
@@ -43,21 +38,11 @@ export type MessageStatus = "streaming" | "complete" | "interrupted";
 
 export type ToolCallStatus = "running" | "completed" | "failed" | "cancelled";
 
-export type PermissionStatus =
-  | "pending"
-  | "approved"
-  | "denied"
-  | "cancelled"
-  | "expired";
+export type PermissionStatus = "pending" | "approved" | "denied" | "cancelled" | "expired";
 
 export type PermissionDecision = "approved" | "denied";
 
-export type OutboxStatus =
-  | "pending"
-  | "processing"
-  | "done"
-  | "failed"
-  | "abandoned";
+export type OutboxStatus = "pending" | "processing" | "done" | "failed" | "abandoned";
 
 export type OutboxEffectType =
   | "CREATE_WORKTREE"
@@ -67,11 +52,7 @@ export type OutboxEffectType =
 
 export type AggregateKind = "project" | "thread" | "turn" | "task" | "context";
 
-export type EngineSessionStatus =
-  | "active"
-  | "superseded"
-  | "expired"
-  | "crashed";
+export type EngineSessionStatus = "active" | "superseded" | "expired" | "crashed";
 
 export interface Project {
   readonly id: string;

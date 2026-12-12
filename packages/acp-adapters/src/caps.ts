@@ -15,13 +15,10 @@ function asRecord(value: unknown): Record<string, unknown> {
 }
 
 function hasKey(obj: Record<string, unknown>, key: string): boolean {
-  return Object.prototype.hasOwnProperty.call(obj, key) && obj[key] !== undefined && obj[key] !== false;
+  return Object.hasOwn(obj, key) && obj[key] !== undefined && obj[key] !== false;
 }
 
-export function deriveEngineCaps(
-  engine: EngineId,
-  initResultRaw: unknown,
-): EngineCaps {
+export function deriveEngineCaps(engine: EngineId, initResultRaw: unknown): EngineCaps {
   const result = asRecord(initResultRaw);
   const protocolVersion =
     typeof result["protocolVersion"] === "number" ? result["protocolVersion"] : 1;
@@ -40,10 +37,7 @@ export function deriveEngineCaps(
     ...asRecord(agentCaps["mcpCapabilities"]),
   };
 
-  const agentName =
-    typeof agentInfo["name"] === "string"
-      ? agentInfo["name"]
-      : engine;
+  const agentName = typeof agentInfo["name"] === "string" ? agentInfo["name"] : engine;
   const agentVersion =
     typeof agentInfo["version"] === "string"
       ? agentInfo["version"]
@@ -72,8 +66,7 @@ export function deriveEngineCaps(
   const resume = hasKey(sessionCaps, "resume");
   const fork = hasKey(sessionCaps, "fork");
   const additionalDirs =
-    hasKey(sessionCaps, "additionalDirectories") ||
-    hasKey(sessionCaps, "additional_directories");
+    hasKey(sessionCaps, "additionalDirectories") || hasKey(sessionCaps, "additional_directories");
 
   const steeringMeta = asRecord(topMeta["steering"]);
   const claudeCodeMeta = asRecord(agentMeta["claudeCode"]);
@@ -81,11 +74,9 @@ export function deriveEngineCaps(
   const midTurnInject = steeringMeta["supported"] === true;
   const promptQueueing = claudeCodeMeta["promptQueueing"] === true;
 
-  const cancelSemantics: CancelSemantics =
-    topMeta["cancelRewind"] === true ? "rewind" : "keep";
+  const cancelSemantics: CancelSemantics = topMeta["cancelRewind"] === true ? "rewind" : "keep";
 
-  const modelSwitch: ModelSwitchMode =
-    engine === "grok" ? "spawn-arg" : "runtime";
+  const modelSwitch: ModelSwitchMode = engine === "grok" ? "spawn-arg" : "runtime";
 
   return {
     engine,

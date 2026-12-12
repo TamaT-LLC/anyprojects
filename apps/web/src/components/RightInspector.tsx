@@ -1,10 +1,5 @@
-import type {
-  Permission,
-  PermissionDecision,
-  Thread,
-  Turn,
-} from "@anyprojects/contracts";
-import { For, Show, createMemo } from "solid-js";
+import type { Permission, PermissionDecision, Thread, Turn } from "@anyprojects/contracts";
+import { createMemo, For, Show } from "solid-js";
 import type { ConnectionStatus } from "../ws-client.js";
 import { PermissionStatusBadge, TurnStatusPill } from "./EngineBadge.js";
 
@@ -19,10 +14,7 @@ export interface RightInspectorProps {
   readonly threads: Readonly<Record<string, Thread>>;
   readonly permissions: readonly Permission[];
   readonly isConnected: boolean;
-  readonly onResolvePermission: (
-    permissionId: string,
-    decision: PermissionDecision,
-  ) => void;
+  readonly onResolvePermission: (permissionId: string, decision: PermissionDecision) => void;
   readonly onReconnect: () => void;
 }
 
@@ -77,8 +69,7 @@ export function RightInspector(props: RightInspectorProps) {
               class={`rounded-full border px-2 py-0.5 font-mono text-[10px] uppercase ${statusBadgeClass()}`}
             >
               {props.connectionStatus}
-              {props.connectionStatus === "reconnecting" &&
-              props.reconnectAttempt > 0
+              {props.connectionStatus === "reconnecting" && props.reconnectAttempt > 0
                 ? ` #${props.reconnectAttempt}`
                 : ""}
             </span>
@@ -168,8 +159,7 @@ export function RightInspector(props: RightInspectorProps) {
                 {(perm) => {
                   const threadTitle = () =>
                     props.threads[perm.threadId]?.title ?? perm.threadId.slice(-6);
-                  const isCurrentThread = () =>
-                    perm.threadId === props.selectedThreadId;
+                  const isCurrentThread = () => perm.threadId === props.selectedThreadId;
                   return (
                     <div
                       class={`rounded-xl border p-3 space-y-2.5 ${
@@ -203,9 +193,7 @@ export function RightInspector(props: RightInspectorProps) {
                         <button
                           type="button"
                           disabled={!props.isConnected}
-                          onClick={() =>
-                            props.onResolvePermission(perm.id, "approved")
-                          }
+                          onClick={() => props.onResolvePermission(perm.id, "approved")}
                           class="rounded-lg bg-emerald-600 px-3 py-1.5 text-[12px] font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-50"
                         >
                           Approve
@@ -213,9 +201,7 @@ export function RightInspector(props: RightInspectorProps) {
                         <button
                           type="button"
                           disabled={!props.isConnected}
-                          onClick={() =>
-                            props.onResolvePermission(perm.id, "denied")
-                          }
+                          onClick={() => props.onResolvePermission(perm.id, "denied")}
                           class="rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-[12px] font-semibold text-rose-200 transition-colors hover:bg-rose-500/25 disabled:opacity-50"
                         >
                           Deny

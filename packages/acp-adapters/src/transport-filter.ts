@@ -39,10 +39,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * 2. Captures `_`-prefixed vendor notifications (even pre-initialize, e.g. Grok's `_x.ai/settings/update`).
  * 3. Immediately rejects unknown `_`-prefixed requests with `-32601` so the agent never hangs waiting.
  */
-export function classifyAcpStdoutLine(
-  engine: EngineId,
-  line: string,
-): FilteredLineResult {
+export function classifyAcpStdoutLine(engine: EngineId, line: string): FilteredLineResult {
   const trimmed = line.trim();
   if (trimmed.length === 0) {
     return { kind: "empty" };
@@ -63,13 +60,12 @@ export function classifyAcpStdoutLine(
   }
 
   const method = parsed["method"];
-  const hasId = Object.prototype.hasOwnProperty.call(parsed, "id") && parsed["id"] !== undefined;
+  const hasId = Object.hasOwn(parsed, "id") && parsed["id"] !== undefined;
 
   if (typeof method === "string" && method.startsWith("_")) {
     if (hasId) {
       const rawId = parsed["id"];
-      const id =
-        typeof rawId === "string" || typeof rawId === "number" ? rawId : null;
+      const id = typeof rawId === "string" || typeof rawId === "number" ? rawId : null;
       return {
         kind: "ext_request",
         method,

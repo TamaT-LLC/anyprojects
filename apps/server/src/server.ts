@@ -3,14 +3,14 @@ import { chmod, mkdir, rm, writeFile } from "node:fs/promises";
 import { createServer as createNetServer, type Server as NetServer } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { ulid } from "ulid";
 import type { AcpProcessSpawner, EngineSpawnSpec } from "@anyprojects/acp-adapters";
 import type { EngineId } from "@anyprojects/contracts";
 import {
+  type FileLockHandle,
   reapOrphanProcesses,
   tryAcquireFileLock,
-  type FileLockHandle,
 } from "@anyprojects/mcp-bridge";
+import { ulid } from "ulid";
 import { EventSink } from "./db/event-sink.js";
 import { JournalDb } from "./db/journal-db.js";
 import { MainDb } from "./db/main-db.js";
@@ -141,8 +141,7 @@ export async function startAnyProjectsServer(
 
   const hadExistingDb = existsSync(mainDbPath);
   const hadCleanShutdownFlag = existsSync(cleanShutdownFlagPath);
-  const previousRunCrashed =
-    options.previousRunCrashed ?? (hadExistingDb && !hadCleanShutdownFlag);
+  const previousRunCrashed = options.previousRunCrashed ?? (hadExistingDb && !hadCleanShutdownFlag);
 
   const epoch = ulid();
   const mainDb = new MainDb(mainDbPath);
@@ -153,17 +152,10 @@ export async function startAnyProjectsServer(
   });
   const eventSink = new EventSink(mainDb);
   const gitCheckpoint = new GitCheckpointService();
-  const crashLoopDetector = new CrashLoopDetector(
-    new FileCrashHistoryStore(crashHistoryPath),
-    {
-      ...(options.crashLoopWindowMs !== undefined
-        ? { windowMs: options.crashLoopWindowMs }
-        : {}),
-      ...(options.crashLoopThreshold !== undefined
-        ? { threshold: options.crashLoopThreshold }
-        : {}),
-    },
-  );
+  const crashLoopDetector = new CrashLoopDetector(new FileCrashHistoryStore(crashHistoryPath), {
+    ...(options.crashLoopWindowMs !== undefined ? { windowMs: options.crashLoopWindowMs } : {}),
+    ...(options.crashLoopThreshold !== undefined ? { threshold: options.crashLoopThreshold } : {}),
+  });
 
   let fileLock: FileLockHandle | null = null;
   let controlServer: NetServer | null = null;
@@ -247,16 +239,12 @@ export async function startAnyProjectsServer(
           gitCheckpoint,
           ...(options.shimPath !== undefined ? { shimPath: options.shimPath } : {}),
           ...(options.engineSpecs !== undefined ? { engineSpecs: options.engineSpecs } : {}),
-          ...(options.createSpawner !== undefined
-            ? { createSpawner: options.createSpawner }
-            : {}),
+          ...(options.createSpawner !== undefined ? { createSpawner: options.createSpawner } : {}),
           ...(options.env !== undefined ? { env: options.env } : {}),
           ...(options.promptTimeoutMs !== undefined
             ? { promptTimeoutMs: options.promptTimeoutMs }
             : {}),
-          ...(options.initTimeoutMs !== undefined
-            ? { initTimeoutMs: options.initTimeoutMs }
-            : {}),
+          ...(options.initTimeoutMs !== undefined ? { initTimeoutMs: options.initTimeoutMs } : {}),
         });
 
         await wsGateway.start();

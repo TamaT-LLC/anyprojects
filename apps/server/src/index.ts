@@ -1,12 +1,12 @@
 import type { EngineCaps, ThreadRole } from "@anyprojects/contracts";
 
 export * from "./db/index.js";
-export * from "./orchestrator/index.js";
 export * from "./git/index.js";
+export * from "./orchestrator/index.js";
 export * from "./runtime/command-queue.js";
 export * from "./runtime/session-manager.js";
-export * from "./ws/gateway.js";
 export * from "./server.js";
+export * from "./ws/gateway.js";
 
 export interface PromptComposeInput {
   readonly role: ThreadRole;
@@ -33,8 +33,7 @@ const ROLE_REINJECT_INTERVAL_Note =
 export function composeTurnPrompt(input: PromptComposeInput): ComposedTurnPrompt {
   const preambleSections: string[] = [];
 
-  const needsContract =
-    input.injected === null || input.injected.contract < input.contractVersion;
+  const needsContract = input.injected === null || input.injected.contract < input.contractVersion;
   if (needsContract) {
     preambleSections.push(
       input.role === "coordinator"
@@ -53,9 +52,7 @@ export function composeTurnPrompt(input: PromptComposeInput): ComposedTurnPrompt
   }
 
   if (input.inboxSummaryLines.length > 0) {
-    preambleSections.push(
-      `[Pending Inbox Notifications]\n${input.inboxSummaryLines.join("\n")}`,
-    );
+    preambleSections.push(`[Pending Inbox Notifications]\n${input.inboxSummaryLines.join("\n")}`);
   }
 
   const preamble = preambleSections.length > 0 ? preambleSections.join("\n\n") : null;

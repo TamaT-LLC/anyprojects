@@ -1,10 +1,7 @@
 import type { ClientFrame, ServerFrame } from "@anyprojects/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createWorkspaceStore } from "../src/store.js";
-import {
-  createWorkspaceWsClient,
-  type WebSocketLike,
-} from "../src/ws-client.js";
+import { createWorkspaceWsClient, type WebSocketLike } from "../src/ws-client.js";
 
 class MockWebSocket implements WebSocketLike {
   readyState = 0; // CONNECTING

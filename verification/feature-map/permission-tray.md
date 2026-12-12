@@ -1,0 +1,34 @@
+# Permission Approval Tray & Daemon Telemetry
+
+## Sub-features
+
+- `perm-pending-tray`: Displays pending tool execution permission requests across the active project in `RightInspector` under `"Permission Approval Tray"`, highlighting requests belonging to the currently selected thread.
+- `perm-resolve-decision`: Provides explicit `"Approve"` and `"Deny"` buttons for every pending permission, dispatching `ResolvePermission` over WebSocket.
+- `perm-recent-decisions`: Moves resolved permissions (`approved`, `denied`, `cancelled`, `expired`) into the `"Recent Decisions"` list and updates pending badge counts in both `LeftSidebar` and `RightInspector`.
+- `daemon-sync-telemetry`: Displays WebSocket status (`connected` / `connecting` / `reconnecting` / `disconnected`), endpoint URL, truncated `epoch`, monotonic `durable seq`, and latest turn status/checkpoint.
+
+## How to get to it (user POV)
+
+1. Look at the right pane (`"Permissions & Status"`).
+2. Confirm `"Daemon Sync"` shows `connected` along with a non-empty `epoch` and numeric `durable seq`.
+3. Under `"Permission Approval Tray"`, inspect each pending request card (`toolKind`, `toolName`, `Thread: ...`, and `inputSummary`).
+4. Click `"Approve"` or `"Deny"` on a pending card and confirm it moves out of the pending tray into `"Recent Decisions"` with an updated status badge.
+
+## Driving it with harness
+
+- **Preconditions**:
+  - Harness initializes with seed pending permission `perm-seed-01` (`shell.exec`) and emits additional pending `fs.write` permissions during `SendPrompt` turns (capped at 4 concurrent pending requests).
+  - WebSocket is `connected`.
+- **Scenario 1 — Approve / Deny resolution**:
+  1. Verify `RightInspector` renders equal counts of `button` `"Approve"` and `button` `"Deny"`.
+  2. Click `button` `"Approve"` or `button` `"Deny"` on a pending permission card.
+  3. Assert the server receives `ResolvePermission`, broadcasts `permission.upserted`, and `"Recent Decisions"` becomes visible in `RightInspector`.
+- **Scenario 2 — Offline guard & reload persistence**:
+  1. When `Reload` executes, verify `"Daemon Sync"` converges back to `connected` within 5 seconds and preserves prior resolved decisions from the stub daemon snapshot.
+
+## Invariants & Gotchas
+
+- **Bombadil properties**: `permissionButtonsSymmetric`, `exercisesPermissionResolution`, `noNaNOrUndefinedText`, `safeModeNotUnexpectedlyActive`, `connectionConvergesToConnected`.
+- **Button symmetry**: Every pending permission card must render both `"Approve"` and `"Deny"` (`approveButtonCount === denyButtonCount`). Both buttons are disabled whenever `!isConnected`.
+- **Idempotent double-click handling**: Rapid exploratory clicks can send two `ResolvePermission` commands for the same `permissionId` before the delta returns; the stub daemon acknowledges already-resolved permissions idempotently without surfacing spurious error banners.
+- **Pending cap in stub**: `harness-server.mjs` caps newly spawned pending permissions at `MAX_PENDING_PERMISSIONS = 4` so random exploration keeps the tray populated without unbounded DOM growth.

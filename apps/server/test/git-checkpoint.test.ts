@@ -1,12 +1,5 @@
 import { execFileSync } from "node:child_process";
-import {
-  existsSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -117,11 +110,9 @@ describe("GitCheckpointService (Temporary GIT_INDEX_FILE)", () => {
     ).toBe("staged-by-user\n");
 
     // Deleted file is absent from the checkpoint tree
-    const lsTree = execFileSync(
-      "git",
-      ["-C", repoPath, "ls-tree", "--name-only", cp.refName],
-      { encoding: "utf8" },
-    );
+    const lsTree = execFileSync("git", ["-C", repoPath, "ls-tree", "--name-only", cp.refName], {
+      encoding: "utf8",
+    });
     expect(lsTree).not.toContain("to-delete.txt");
 
     // Disable auto-gc config check
@@ -162,9 +153,7 @@ describe("GitCheckpointService (Temporary GIT_INDEX_FILE)", () => {
         crossEvents.push("end:Y");
       }),
     ]);
-    expect(crossEvents.indexOf("start:Y")).toBeLessThan(
-      crossEvents.indexOf("end:X"),
-    );
+    expect(crossEvents.indexOf("start:Y")).toBeLessThan(crossEvents.indexOf("end:X"));
   });
 
   it("skips merge-tree when changed file sets are disjoint and detects conflicts when intersecting", async () => {
@@ -230,16 +219,7 @@ describe("GitCheckpointService (Temporary GIT_INDEX_FILE)", () => {
     tempDirs.push(wtBase);
     const managedWt = join(wtBase, "worker-wt");
 
-    execFileSync("git", [
-      "-C",
-      repoPath,
-      "worktree",
-      "add",
-      "-b",
-      "ap/task-1",
-      managedWt,
-      "main",
-    ]);
+    execFileSync("git", ["-C", repoPath, "worktree", "add", "-b", "ap/task-1", managedWt, "main"]);
 
     const wtGitDir = execFileSync("git", ["-C", managedWt, "rev-parse", "--git-dir"], {
       encoding: "utf8",
