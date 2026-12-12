@@ -1,0 +1,87 @@
+# 04. WebSocket 同期プロトコル・SolidJS Store・実装ロードマップ
+
+## 1. WebSocket 同期プロトコルとサーバー不変条件
+
+デスクトップ（Electron 内 WebView）、開発時ブラウザ、Tailscale リモートクライアントのすべてが、同一の単一 WebSocket プロトコル（`127.0.0.1:<port>/ws`）で `apps/server` と同期する。
+
+### 1.1 サーバー側の5つの不変条件（Invariants）
+* **I1（先行確定）**: `messageId` (`mid`) はメッセージ開始時に確定させ、Durable Delta の `message.started { item }` を必ずその `mid` のどの `stream` フレームよりも先に送出する。
+* **I2（Pull 型 Conflation）**: サーバーは WebSocket 接続ごとに `sentOff[mid]`（送信済み UTF-16 オフセット）を保持し、flush 時に `liveBuffer[mid].slice(sentOff[mid])` を送る。Tailscale 等の低速回線で `ws.bufferedAmount` が閾値を超えた場合は送信を見送り、次回 flush 時に自動で大きな単一スライスへ連結（conflation）する。
+* **I3（完了前 Flush）**: `message.completed { id, len }` の Durable Delta を送る直前に、必ず該当 `mid` の未送信 tail を flush する。`message.completed` 送出後は、その `mid` の `stream` フレームを二度と送らない。
+* **I4（UTF-16 サロゲート境界保護）**: `off` および `len` は JavaScript の `string.length`（UTF-16 code units）で計測し、サロゲートペアの途中でスライスを分割しない。
+* **I5（完全一致保証）**: `MessageCompleted` で `main.db` に確定保存される `text` は、Ephemeral ストリームで累積された文字列と1文字の狂いもなく一致させる。
+
+### 1.2 ワイヤフレーム定義（`@anyprojects/contracts` 準拠）
+
+* **Server -> Client (`ServerFrame`)**:
+  * `{ t: "snapshot", epoch, seq, state }`: 初回接続・`epoch`（サーバー起動世代）不一致・大ギャップ時に送信。`better-sqlite3` の同期読み取りと同一イベントループ tick 内でメモリ上の live `stream` テキストをマージ済みの自己完結スナップショット。
+  * `{ t: "delta", prevSeq, seq, ops }`: `event_log.seq` は全プロジェクト共通のグローバル連番であるため、単一 Project 購読時の欠落を正確に検知できるよう「この Project の直前 `seq`」である **`prevSeq`** を必ず含める。
+  * `{ t: "stream", mid, off, text }`: クライアントが `liveThreads` で購読宣言している表示中スレッドの進行中メッセージにのみ配信する。非表示 Worker の稼働プレビューは 1Hz の軽量サマリ更新のみとする。
+  * `{ t: "stream.reset", mid, text }`: 表示スレッド切替時や一時切断からの delta catch-up 再接続時に、進行中メッセージの最新全文を一発で同期する（複雑な途中 offset 再開分岐を持たない）。
+  * `{ t: "body", mid, text }`: 万一クライアント側で `text.length !== len` が発生した際の自己修復レスポンス。
+* **Client -> Server (`ClientFrame`)**:
+  * `{ t: "subscribe", projectId, epoch?, lastSeq?, liveThreads }`
+  * `{ t: "requestBody", mid }`
+  * `{ t: "command", commandId, payload }`（ユーザー発話時はクライアント生成の ULID をそのまま正式 `messageId` 兼冪等キーとして渡す）
+
+---
+
+## 2. SolidJS フロントエンド設計（ゼロフリッカー保証）
+
+### 2.1 `createStore` 状態構造と適用ルール
+* **単一テキストフィールド原則**: メッセージ本文は `store.items[mid].text` の**1箇所のみ**に保持する（「ストリーミング用の一時バッファ」と「確定済みメッセージ配列」を絶対に分けない）。
+* **`onDelta(frame)`**:
+  * `frame.seq <= store.seq` なら重複として破棄。
+  * `frame.prevSeq !== store.seq` なら欠落（gap）と判定して `subscribe` を再送。
+  * `batch(() => { applyOps(frame.ops); setStore("seq", frame.seq); })` で原子的に反映。
+* **`onStream(frame)` (`computeStreamAppend`)**:
+  * `items[frame.mid]` が存在しない、または `status !== "streaming"`（既に `complete` / `interrupted`）なら即破棄。
+  * `have = item.text.length` に対し、`frame.off > have` なら resubscribe、`frame.off <= have` なら重複分を切り落とした `frame.text.slice(have - frame.off)` のみを `setStore("items", frame.mid, "text", prev => prev + suffix)` で追記（完全冪等）。
+* **`message.completed { id, len }` 適用時**:
+  * `items[id].text.length !== len` の場合のみ `requestBody(id)` で修復を要求。
+  * 一致している通常時は **`text` に一切触れず `setStore("items", id, "status", "complete")` のみを実行**する。DOM のテキストノードが差し替わらないため、確定時の二重表示やスクロールジャンプが原理的に起きない。
+* **非表示タブ最適化**: `document.hidden` 中は WebSocket 受信データを plain Map に文字列連結するだけで止め、`requestAnimationFrame`（または `visibilitychange` 復帰時）に1回だけ `setStore` へ反映する。
+
+### 2.2 ストリーミング Markdown & Shiki レンダリング規約
+* ストリーミング中と確定後で別々のレンダラに切り替えるとレイアウトシフト（高さ変動によるチラつき）が発生するため、**最初から最後まで同一のブロック分割 Markdown レンダラ**を使用する。
+* 閉じられた確定済みブロック（段落・完了したコードブロック）はメモ化して再パースせず、末尾の進行中ブロック1つだけを再パースする。
+* コードブロックは等幅フォント・固定 `line-height` のプレーンテキストとして即座に高さを確定描画し、Web Worker 上の Shiki が生成したトークン色情報（CSS クラス／インラインカラー）のみを後から非同期適用する（行高が変わらないためレイアウトシフトゼロ）。
+
+---
+
+## 3. 段階的実装ロードマップと完了条件（Definition of Done）
+
+### Phase 0: 4エンジン ACP 適合性ハーネス＆ゴールデンテスト【完了】
+- [x] `pnpm` モノレポ構成と `@anyprojects/contracts` / `@anyprojects/acp-adapters` 構築
+- [x] トランスポート層 `_` 拡張通知フィルタ・非 JSON 行除去・未知 `_` リクエスト `-32601` 応答
+- [x] `claude-agent-acp` / `codex-acp` / `agy acp` / `grok agent --no-leader stdio` 4エンジンすべての実機 `initialize` パスと `EngineCaps` ゴールデンテスト
+
+### Phase 1: Event-Sourced Spine & 2エンジン同時開通（Claude + Codex）
+- [ ] ネイティブ `process-shim`（`setsid` + lifeline pipe EOF 回収）と `flock` 単一インスタンス・起動時7ステップリカバリの実装
+- [ ] `main.db`（全 DDL・`EventSink`・upcaster 基盤）と `journal.db`（250〜500ms UPSERT）の実装
+- [ ] ターン状態機械（`requested -> dispatched -> streaming -> completed | failed | interrupted`）と一時 `GIT_INDEX_FILE` による不可視 Git Checkpoint Ref の実装
+- [ ] Claude Code と OpenAI Codex の2エンジンで `session/new`・プロンプト送信・ストリーミング・Permission 承認/キャンセル・デーモン再起動後の状態復元をエンドツーエンドで開通
+- [ ] SolidJS (`apps/web`) の最小チャット＆Permission 承認 UI と WebSocket ゼロフリッカー同期の開通
+
+### Phase 2: 4エンジン完全対応・Rehydration・Worktree 競合検知
+- [ ] Antigravity (`agy`) と Grok Build (`grok`) の実セッション実行・モデル指定・エラー分類の完全統合
+- [ ] 純粋関数 `PromptComposer` と `engine_sessions` 世代管理・Rehydration 本流パスの完成
+- [ ] Repo 単位 `Semaphore(1)` 付き `GitWorktreeService` と、変更ファイル交差フィルタ付き `git merge-tree --write-tree` 未コミット込み競合検知
+- [ ] Web Worker Shiki ベースの Diff Viewer と UI からの `gh pr create` 連携
+
+### Phase 3: Coordinator Inbox・ロール別 MCP・Shared Context・Task Board
+- [ ] `stdio <-> UDS (0600)` MCP ブリッジ実装（Coordinator 11ツール ＋ Worker 4ツール、capability token 認可、auto-allow）
+- [ ] Coordinator 4層 Read-Only 防御（detached HEAD 専用 worktree 含む）と Worker `finish` 未呼出時の自動催促ターン
+- [ ] `coordinator_inbox` スケジューラ（デバウンスバッチ、System ターン中のユーザー発話自動 cancel 割り込み、自律ターン上限ガード）
+- [ ] SQLite 正本の Shared Context UI（`append_entry` / `replace_section` / `propose_context_update` 承認フロー）と Shared Task Board カンバン UI
+
+### Phase 4: `/btw`・`/fork` Arena・Reminders・Quota Failover
+- [ ] Brief Packet による `/btw` 直接起動・`btwChip` UI・read-only 即答バリアント
+- [ ] Checkpoint Ref + `worktreeSetupScript` による異種エンジン同時 `/fork` Arena と Split Diff 比較・勝者採用 UI
+- [ ] Reminders（wall-clock 再評価＆再浮上通知）
+- [ ] エンジン単位 Circuit Breaker と Handoff Packet によるワンクリック（およびオプトイン自動）フェイルオーバー
+
+### Phase 5: Electron Thin Shell (`launchd`)・Tailscale リモート・Subscriptions
+- [ ] `apps/desktop`（Electron）による `ELECTRON_RUN_AS_NODE=1` `launchd` エージェント登録、トレイ常駐、OS ネイティブ通知、drain アップデート
+- [ ] デバイスペアリングトークン認証付き Tailscale リモート監視モード
+- [ ] Untrusted 人間承認ゲート付きの Subscriptions（GitHub PR/CI、Slack Socket Mode、Cron）

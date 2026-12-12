@@ -40,7 +40,7 @@ apps/
   desktop/         # Thin Electron shell (macOS-first launchd daemon management, tray, native notifications)
 ```
 
-See [docs/architecture-plan.md](./docs/architecture-plan.md) for the full system specification.
+See [docs/README.md](./docs/README.md) for the complete product, data model, ACP/MCP protocol, and frontend sync specifications.
 
 ---
 

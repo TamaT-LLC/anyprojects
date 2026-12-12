@@ -1,0 +1,108 @@
+# 03. ACP アダプタ・内蔵 MCP・プロンプト合成仕様書
+
+## 1. 実機検証済み4エンジン Capability マトリクス
+
+Phase 0 ハーネス（`pnpm probe:acp`）による実測結果と、各エンジンのプロセス起動・制御規約。すべてのエンジンは **`1 Thread = 1 Dedicated Process`**（`process-shim` 経由）で隔離起動する。
+
+| 項目 | Claude Code | OpenAI Codex | Google Antigravity | xAI Grok Build |
+| :--- | :--- | :--- | :--- | :--- |
+| **パッケージ / CLI** | `@agentclientprotocol/claude-agent-acp` (`v0.117.1`) | `@agentclientprotocol/codex-acp` (`v2.14.0`) | `agy` (`v1.5.27`) | `grok` (`v2.0.5`) |
+| **起動コマンド** | `claude-agent-acp` | `codex-acp` | `agy acp --stdio --process-per-session` | `grok agent --no-leader stdio` |
+| **ACP Version** | `1` | `1` | `1` | `1` |
+| **`load` / `resume`** | `true` / `true` | `true` / `true` | `true` / `true` | `true` / `true` |
+| **`fork`** | `true` | `true` | `true` | **`false`** (常に Rehydration) |
+| **`additionalDirs`** | `true` | `true` | `true` | **`false`** |
+| **`systemPrompt` Cap** | `override` (不使用) | `none` | `append` (補助利用) | `none` |
+| **MCP Transports** | `stdio`, `http`, `sse` | `stdio`, `http` | `stdio`, `http` | `stdio`, `http`, `sse` |
+| **Mid-Turn Steering** | `true` | `true` | `false` | `false` |
+| **Cancel Semantics** | `keep` | `keep` | `keep` | **`rewind`** (`cancelRewind: true`) |
+| **Model / Effort 変更** | Runtime | Runtime | Runtime | **Spawn 引数** (`-m`, `--reasoning-effort` → 再起動+Rehydration) |
+| **重要な固有注意事項** | `--bare` は Keychain/OAuth を読まないため絶対に使わない | `node_modules/.bin/codex-acp` を pin 利用 | `--process-per-session` 必須 | `--no-leader` は `stdio` の前に置く。`initialize` 応答前に `_x.ai/settings/update` を送出 |
+
+### 1.1 トランスポート直上フィルタ（`classifyAcpStdoutLine`）
+ACP 子プロセスの `stdout` は `@agentclientprotocol/sdk` に渡す前に必ず行単位フィルタを通す：
+1. **非 JSON 行**（バナー、デバッグ出力）：破棄し、最新64行の `DiagnosticRingBuffer` にのみ保持。
+2. **`_` プレフィックス通知**（`id` なし、例: `_x.ai/settings/update`）：`initialize` 完了前であっても許容し、`ExtNotification` として捕捉して標準デコーダからは除外する（Durable Event には入れない）。
+3. **`_` プレフィックスリクエスト**（`id` あり）：未対応拡張でエージェントがハングするのを防ぐため、即座に JSON-RPC Error `-32601 (Method not found)` を `stdin` へ返送する。
+
+### 1.2 OAuth トークンリフレッシュ競合とエラー分類
+* 同一エンジンの複数 Worker を同時起動する際は、OAuth リフレッシュトークンのローテーション競合を避けるため spawn を 250〜500ms ずつスタッガリングする。
+* エラー分類は `QuotaExceededError` / `AuthExpiredError` / `ProcessCrashedError` / `UnknownEngineError` の4種に正規化する。`AuthExpiredError` 発生時はそのエンジンの新規起動を一時ポーズしてユーザーに再ログイン（例: `agy acp --login` 等）を案内する。
+
+---
+
+## 2. ロール別内蔵 MCP ブリッジ仕様（`stdio <-> UDS 0600`）
+
+TCP ポート（`http://127.0.0.1:...`）はバインド事故・DNS rebinding・URL トークンログ残留リスクがあるため使用しない。4エンジンすべてが必須対応する **`stdio` MCP** 一本に統一する。
+
+### 2.1 接続と認可の仕組み
+1. `session/new`（および `session/load` / `session/resume` 時にも毎回再指定）の `mcpServers` に `{ name: "anyprojects", command: "<path-to-mcp-bridge>", args: [], env: { ANYPROJECTS_CONTROL_SOCK: "...", ANYPROJECTS_CAP_TOKEN: "<random-256bit-token>" } }` を渡す。
+2. `apps/server` はトークンから `(projectId, threadId, role, trustLevel)` を解決し、ロールに応じたツール一覧（`tools/list`）のみを公開・認可する。**ツール引数でエージェントが自己申告する `threadId` 等は認可に使わない。**
+3. エージェントが `"anyprojects"` MCP サーバーのツール呼び出しに対して ACP `session/request_permission` を送ってきた場合、Adapter 層でサーバー名一致を確認して即座に auto-allow する。
+4. エンジンごとの MCP タイムアウト差を踏まえ、**すべての内蔵 MCP ツールは 2秒以内に応答を返す非ブロッキング設計**とし、待機系ツール（`wait_for_worker` 等）は一切作らない。スキーマは全エンジン互換のためネストの浅いフラットな JSON Object（string / number / boolean / enum / string[]）に限定する。
+
+### 2.2 Coordinator ロール公開ツール一覧
+
+| ツール名 | 主な引数 | 動作・戻り値 |
+| :--- | :--- | :--- |
+| `spawn_worker` | `{ taskTitle, prompt, engine?, model?, effort?, baseBranch? }` | `(turnId, taskTitle, sha256(prompt))` で冪等 dedup し、Worker Thread + Worktree を起動（またはキュー投入）。即座に `{ workerThreadId, taskId, status }` を返す。`untrusted` ターンでは人間承認待ちに入る |
+| `fork_arena` | `{ taskTitle, prompt, engines: string[], baseBranch? }` | 複数エンジンで同一 Checkpoint / Context から Arena Worker 群を一括起動し、`{ arenaGroupId, workerThreadIds }` を返す |
+| `list_workers` | `{ statusFilter? }` | プロジェクト内の Worker 一覧、現在ステータス、`revision`、最新 `checkpoint` 要約、競合有無を返す |
+| `inspect_worker` | `{ workerThreadId, includeDiffStat?: boolean }` | 指定 Worker の `finish` レポート、最新メッセージ抜粋、変更ファイル一覧（`git diff --stat`）を返す |
+| `steer_worker` | `{ workerThreadId, feedbackPrompt }` | 完了・質問待ち・ブロック中の Worker に追加指示ターンを投入する |
+| `cancel_worker` | `{ workerThreadId, reason }` | 指定 Worker の実行中ターンをキャンセルする |
+| `git_summary` | `{ refRange?, maxCommits? }` | Coordinator に Bash を許さない代替として、`git log --oneline` やブランチ間の `diff --stat` を安全に読み取り専用で返す |
+| `read_shared_context` | `{ docName }` | 指定ドキュメント（`goal` / `architecture` / `decisions` / `discoveries`）の現在版と本文を返す |
+| `append_context_entry` | `{ docName: "decisions" \| "discoveries", title, body }` | 追記型ドキュメントに ID 付きエントリを追加し、新 `contextVersion` を返す |
+| `replace_context_section` | `{ docName: "architecture", sectionId, heading, body, expectedVersion }` | 楽観ロック付きでセクションを更新。版不一致時は最新本文と現在版を返して再試行させる（`goal` はユーザー専用のため更新不可） |
+| `review_context_proposals` | `{ proposalId, decision: "accept" \| "reject" }` | Worker から上がった `propose_context_update` を承認して Shared Context に反映、または却下する |
+
+### 2.3 Worker ロール公開ツール一覧
+
+| ツール名 | 主な引数 | 動作・戻り値 |
+| :--- | :--- | :--- |
+| `finish` | `{ status: "done" \| "blocked" \| "needs_input", summary, nextSteps? }` | **Worker 必須ツール**。タスクの終端状態と要約を記録し、`coordinator_inbox` に通知を積む。Worker が `finish` を呼ばずに `end_turn` した場合、Server は1回だけ自動催促ターンを送り、それでも呼ばれなければ `status: "needs_input"` 相当として Coordinator にエスカレーションする |
+| `checkpoint` | `{ summary, nextSteps }` | 長時間作業の区切りごとに現在の進捗と次の一手を記録する（突然の Quota 枯渇時の Handoff Packet 原料になる） |
+| `read_shared_context` | `{ docName }` | Shared Context の参照 |
+| `propose_context_update` | `{ targetDoc: "architecture" \| "decisions" \| "discoveries", title, body }` | 実装中に発見した仕様や決定事項を Coordinator へ提案する（直接書き込みによる競合を防止） |
+
+---
+
+## 3. Coordinator の 4層 Read-Only 防御と Permission ポリシー
+
+### 3.1 Coordinator のファイル書き換え防止（4層防御）
+1. **エンジン別プロファイル制限**: Write / Edit / Bash ツールを起動オプションまたはセッション設定で無効化（Codex は read-only sandbox を適用）。
+2. **Detached HEAD 専用 Worktree**: Coordinator の `cwd` はユーザーのメインチェックアウトではなく、`<appData>/worktrees/<projectId>/coordinator-ro`（detached HEAD）にする。万一グローバル MCP 等を経由してファイルを書き換えてもメインツリーは無傷であり、ターン終了時に `git status --porcelain` が非空なら `git checkout -- . && git clean -fd` で破棄して違反ログを残す。
+3. **ACP Permission ハンドラ強制**: `tool_kind` が `read` / `search`（および `"anyprojects"` MCP）以外の要求は機械的に `deny` を返す。
+4. **Wall-Clock ターン予算**: Coordinator が自分で長時間のコード読解に没頭しないよう、1ターン 90秒を超過したら警告または委譲促進を行う。
+
+### 3.2 Worker の既定 Permission ポリシー
+* **自動許可**: 自身の割り当て `worktree_path` 配下へのファイル読み書き、および `"anyprojects"` MCP ツール。
+* **人間への非同期承認要求**（UI Permission Tray & OS 通知）: `worktree_path` 外への書き込み、`git push`、破壊的コマンド、外部ネットワーク送信（Coordinator に同期承認させると循環待ちデッドロックになるため、承認主体は常に人間または事前定義ルールとする）。
+
+---
+
+## 4. 3チャネル注入・`PromptComposer`・コンテキスト引き継ぎパケット
+
+### 4.1 3チャネル注入戦略
+`codex-acp` と `grok` が `systemPrompt` capability を持たないため、以下の3チャネルで全4エンジン均一に規律と記憶を維持する：
+1. **Role Contract（400 tokens 以内）**: MCP サーバーの `instructions` と各 MCP ツールの `description`（コンテキスト圧縮で消えない最強チャネル）＋ 初回ターンプリアンブル（および N=8 ターンごとの定期再掲、`agy` のみ `systemPrompt.append` にも追加）。
+2. **Context Snapshot**: `goal` / `architecture` と直近の重要 `decisions` を、初回ターンは全量、以降は `engine_sessions.context_version_injected < currentVersion` のときのみ差分としてターンプリアンブルに付与（`turns.preamble_blob_sha256` に保存し、チャット UI には表示しない）。
+3. **詳細 Pull**: `discoveries` 全文などは `read_shared_context` でオンデマンド取得。
+
+### 4.2 Handoff Packet（異種エンジン Failover / Rehydration 仕様）
+エンジン切り替え時・`session/resume` 失効時・異種エンジン `/fork` 時は、LLM を使わず `main.db` と Git Checkpoint Ref から以下の5セクションを決定的に合成して新セッションの初回プロンプトに渡す：
+1. **Role Contract & Shared Context Snapshot**（バージョン固定）
+2. **Task Definition**（元タスクの指示と受け入れ条件）
+3. **Conversation Digest**（ユーザー発話は全件逐語、アシスタント発話は直近3ターンのみ逐語＋それ以前は `checkpoint` 要約、Tool Call はツール名と対象パス履歴のみ。エンジンのトークン上限を超える長大ログは一時ファイルに書き出してパス参照にする）
+4. **Filesystem State**（`git diff <base_commit>...<latest_checkpoint_ref> --stat` と現在の未コミット `git status --short`）
+5. **Resume Instruction**（最後の `checkpoint.nextSteps` と、中断復帰時は「まず `git status` と現在のファイル状態を確認してから続行せよ」という照合指示）
+
+### 4.3 Brief Packet（`/btw` 直接起動仕様）
+1. Worker Role Contract
+2. Shared Context Snapshot（バージョン固定）
+3. ユーザーの `/btw` 指示全文と `@file` メンション解決パス
+4. Coordinator 会話の直近 K ターン逐語抜粋（上限 6,000 tokens、「さっきのあれ」等の指示語解決用。解決不能な場合は `finish({ status: "needs_input" })` で質問させる規約を明記）
+5. UI で選択中だった Worker があればその最新 `checkpoint` 要約
+6. 現在稼働中の他 Worker 一覧と各自の変更ファイル集合（競合回避の事前認知用）
+7. `base_commit` SHA と `finish` 呼び出し必須規約

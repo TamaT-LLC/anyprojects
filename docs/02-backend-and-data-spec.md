@@ -1,0 +1,386 @@
+# 02. バックエンド・プロセストポロジ・SQLite データ仕様書
+
+## 1. プロセストポロジ（macOS First）
+
+Electron UI の開閉とエージェント実行基盤の寿命を完全に切り離しつつ、サーバー異常終了時の子プロセス孤児化をカーネルレベルで防ぐトポロジを採用する。
+
+```text
+launchd (gui/$UID, label: com.tamat.anyprojects.server, KeepAlive)
+ └─ apps/server daemon (ELECTRON_RUN_AS_NODE=1)
+     ├─ server.lock (flock 排他ロック保持)
+     ├─ control.sock (Unix Domain Socket, permission 0600)
+     ├─ 127.0.0.1:<port> (WebSocket RPC — ローカル UI & tailscale serve 用)
+     ├─ main.db (Durable SQLite, WAL mode)
+     ├─ journal.db (In-flight streaming text Journal SQLite, WAL mode)
+     └─ lifeline pipe (write fd を server が保持)
+         ├─ process-shim ─ [setsid: pgid A] claude-agent-acp ─ mcp-bridge / tools
+         ├─ process-shim ─ [setsid: pgid B] codex-acp        ─ mcp-bridge / tools
+         ├─ process-shim ─ [setsid: pgid C] agy acp --stdio --process-per-session
+         └─ process-shim ─ [setsid: pgid D] grok agent --no-leader stdio
+
+Electron main (apps/desktop) ── control.sock ──▶ apps/server (親子関係を持たない)
+```
+
+### 1.1 ネイティブ `process-shim` 仕様
+Node.js でラッパーを書くと1プロセスあたり数十 MB のオーバーヘッドが生じるため、数百行の極薄ネイティブバイナリ（C または Rust、macOS universal binary）として実装する。
+
+1. `setsid()` を呼び出して新しいセッション・プロセスグループ（`pgid = pid`）を作成する。
+2. 親（`server`）から継承した `stdin` / `stdout` / `stderr` はそのまま対象エージェント CLI へ素通しし、別 fd（例: `fd 3`）として渡された **lifeline pipe の read 端** を監視スレッド（または `kqueue`）で見張る（エージェント本体を `fork` + `execvp` で起動し、`fd 3` には `FD_CLOEXEC` を設定して孫には漏らさない）。
+3. `server` がクラッシュまたは `SIGKILL` されてカーネルが lifeline pipe の write 端を閉じた瞬間（EOF 検知）、`kill(-child_pgid, SIGTERM)` を送出し、5秒経過しても生存していれば `kill(-child_pgid, SIGKILL)` でプロセスグループ全体を確実に回収する。
+4. 孫プロセスが独自に `setsid()` で別グループへ脱出したケースへの二段目の防御として、全子プロセス環境変数に `ANYPROJECTS_THREAD_ID=<id>` を注入し、次回起動時の reaper で回収する。
+
+### 1.2 単一ランタイム・PATH 解決・アップデート
+* **単一ランタイム**: Electron アプリバンドル内のバイナリを `ELECTRON_RUN_AS_NODE=1` で起動して `apps/server` を動かす。Node バージョン不一致や `better-sqlite3` ネイティブアドオンの ABI 二重ビルド・コード署名問題を排除する。
+* **ログインシェル PATH 解決**: `launchd` 配下は最小限の `PATH` しか持たないため、デーモン起動時にユーザーのデフォルトログインシェル（`$SHELL -lic 'env -0'`）から1回だけ環境変数を採取し、`~/.local/bin` や `mise` / `homebrew` 上の4エージェント CLI を確実に発見できるようにする。
+* **Drain アップデート**: アプリ更新時は稼働中ターンを強制切断せず、新規ターン受付を一時停止（drain）→ 実行中ターンの完了（またはユーザー明示の中断）を待機 → graceful shutdown → バイナリ差し替え → 再起動の順で行う。
+
+### 1.3 起動時リカバリの厳格な7ステップ
+1. `flock(server.lock, LOCK_EX | LOCK_NB)` を取得。取得失敗時は既に別インスタンスが稼働中とみなして即 exit する。
+2. **Reaper 実行**: `processes` テーブルの `(pid, pgid, start_time)` を OS のプロセステーブルと照合（PID 再利用誤殺防止のため `start_time` 必須）し、残存 `pgid` を kill する。併せて `ANYPROJECTS_THREAD_ID` 環境変数を持つ孤児プロセスを掃除する。
+3. **Git ロック清掃**: 管理下リポジトリ・worktree に対して `git worktree prune` を実行し、稼働プロセス不在の stale な `index.lock`（管理下 worktree 内のみ）を除去する。
+4. **中断ターンの確定**: `turns.status IN ('dispatched', 'streaming')` のターンは**絶対に再送せず**、`TurnInterrupted` イベントを発行する。`journal.db` に残っていた途中テキストは `MessageInterrupted` イベントとして `main.db` に昇格コミットし、`journal.db` を空にする。
+5. **未決 Permission の失効**: `permissions.status = 'pending'` をすべて `PermissionExpired` に遷移させる。
+6. **Crash-Loop Safe Mode 判定**: 直近5分以内に3回以上異常終了していた場合は **Safe Mode** で起動し、Outbox ワーカーと Subscriptions の自動実行を停止して UI に警告バナーを出す（自律ループによるクォータ焼失防止）。通常時は `idempotency_class = 'idempotent'` の未完了 Outbox のみ再開する。
+7. `control.sock`（パーミッション `0600`）および `127.0.0.1:<port>` の listen を開始する。
+
+### 1.4 Graceful Shutdown 順序
+1. 新規外部コマンドの受付を拒否。
+2. 稼働中の全 ACP セッションへ `session/cancel` を送出し、未決の `request_permission` にすべて `{ outcome: "cancelled" }` を返送（エージェント側のハング防止）。
+3. `journal.db` を最終 flush し、中断イベントを記録。
+4. 各プロセスグループへ `SIGTERM` を送り、最後に lifeline pipe を close して `flock` を解放する。
+
+---
+
+## 2. アーキテクチャ中核: Pure Orchestrator と 3層永続化
+
+### 2.1 単一コマンドキューと Pure Orchestrator
+* コマンドの発生源は **① WebSocket UI クライアント、② 内蔵 MCP ブリッジ（Coordinator/Worker からのツール呼出）、③ ACP ランタイム（ターン完了・Permission 要求等）、④ Subscription Watcher** の4系統ある。
+* これらをすべて単一の直列コマンドキューに通し、I/O を一切持たない純粋関数 `decide(state, command) -> { events, outboxEffects }` で評価する。
+* `EventSink` が1つの SQLite トランザクション内で **`event_log` 追記 ＋ 全 Projection テーブル更新 ＋ `outbox` 挿入 ＋ `command_receipts` 記録** を原子的にコミットする。
+* **SQLite 接続分離**: `better-sqlite3` の同期読み取りが ACP の stdio ストリーム処理を詰まらせないよう、書き込み用の単一 Writer 接続と、重い Snapshot / 履歴クエリ用の Read-Only 接続（必要に応じて Worker Thread）を分離する。
+
+### 2.2 3層ストリーム境界
+
+| 層 | 保存先 | 対象 | ライフサイクル |
+| :--- | :--- | :--- | :--- |
+| **Durable** | `main.db` (`event_log` + `blobs`) | `TurnStarted/Ended/Interrupted`, `MessageStarted`, `MessageCompleted`, ToolCall 開始/終端, Permission 要求/決着, Thread/Task/Context 更新 | 永久保持（`event_version` と upcaster で前方互換性を維持。64KB 超の大きな Tool 出力は SHA-256 アドレス指定の `blobs` テーブルに外出し） |
+| **Journal** | `journal.db` (`inflight_messages`) | 進行中メッセージの累積 `text`（assistant / thought） | メッセージごとに1行のみ保持し、250〜500ms 間隔で UPSERT。ターン完了（`MessageCompleted`）コミット後に該当行を DELETE |
+| **Ephemeral** | `apps/server` メモリバッファ | UTF-16 offset 付きテキストストリーム、Tool 実行中プログレス | 購読中 WebSocket クライアントへ `sentOff[mid]` ベースで pull-flush 配信 |
+
+---
+
+## 3. SQLite スキーマ定義（DDL）
+
+### 3.1 `main.db`（イベントログ・Outbox・Projections）
+
+```sql
+-- 1. Event Sourcing & Outbox Core
+CREATE TABLE command_receipts (
+  command_id TEXT PRIMARY KEY,
+  command_type TEXT NOT NULL,
+  result_seq INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE event_log (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_id TEXT NOT NULL UNIQUE,
+  project_id TEXT NOT NULL,
+  repo_id TEXT,
+  aggregate_kind TEXT NOT NULL, -- 'project' | 'thread' | 'turn' | 'task' | 'context'
+  aggregate_id TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  event_version INTEGER NOT NULL DEFAULT 1,
+  command_id TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_event_log_project_seq ON event_log(project_id, seq);
+
+CREATE TABLE blobs (
+  sha256 TEXT PRIMARY KEY,
+  byte_length INTEGER NOT NULL,
+  mime_type TEXT NOT NULL,
+  content BLOB NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE outbox (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  effect_type TEXT NOT NULL, -- 'CREATE_WORKTREE' | 'REMOVE_WORKTREE' | 'START_TURN' | 'RUN_MERGE_TREE'
+  idempotency_class TEXT NOT NULL CHECK (idempotency_class IN ('idempotent', 'at-most-once')),
+  payload_json TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'processing', 'done', 'failed', 'abandoned')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  created_seq INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX idx_outbox_pending ON outbox(status, created_seq);
+
+-- 2. Projects & Multi-Repository Projections (Phase 1 behavior enforces N=1)
+CREATE TABLE projects (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  default_coordinator_engine TEXT NOT NULL,
+  default_worker_engine TEXT NOT NULL,
+  auto_failover_enabled INTEGER NOT NULL DEFAULT 0,
+  max_concurrent_workers INTEGER NOT NULL DEFAULT 4,
+  max_autonomous_turns INTEGER NOT NULL DEFAULT 6,
+  worktree_setup_script TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE project_repositories (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  root_path TEXT NOT NULL,
+  default_base_branch TEXT NOT NULL,
+  is_primary INTEGER NOT NULL DEFAULT 1
+);
+
+-- 3. Threads, Worktrees, Engine Sessions & Turns
+CREATE TABLE threads (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  role TEXT NOT NULL CHECK (role IN ('coordinator', 'worker')),
+  origin TEXT NOT NULL CHECK (origin IN ('primary', 'spawned', 'btw', 'fork', 'arena')),
+  arena_group_id TEXT,
+  parent_thread_id TEXT,
+  fork_from_seq INTEGER,
+  title TEXT NOT NULL,
+  preferred_engine TEXT NOT NULL,
+  preferred_model TEXT,
+  preferred_effort TEXT,
+  status TEXT NOT NULL CHECK (status IN (
+    'idle', 'queued', 'running', 'awaiting_permission',
+    'reminded', 'needs_input', 'blocked', 'completed', 'failed', 'archived'
+  )),
+  remind_at INTEGER,
+  finish_summary TEXT,
+  finish_next_steps TEXT,
+  latest_checkpoint_summary TEXT,
+  latest_checkpoint_ref TEXT,
+  conflict_thread_ids_json TEXT NOT NULL DEFAULT '[]',
+  revision INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE thread_worktrees (
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  repo_id TEXT NOT NULL REFERENCES project_repositories(id),
+  worktree_path TEXT NOT NULL,
+  branch_name TEXT, -- NULL for Coordinator detached HEAD worktree
+  base_branch TEXT NOT NULL,
+  base_commit TEXT NOT NULL,
+  PRIMARY KEY (thread_id, repo_id)
+);
+
+CREATE TABLE engine_sessions (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  engine TEXT NOT NULL,
+  acp_session_id TEXT,
+  generation INTEGER NOT NULL,
+  synced_through_seq INTEGER NOT NULL DEFAULT 0,
+  contract_version_injected INTEGER,
+  context_version_injected INTEGER,
+  cli_version TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('active', 'superseded', 'expired', 'crashed')),
+  created_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX idx_engine_sessions_gen ON engine_sessions(thread_id, generation);
+
+CREATE TABLE turns (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  engine_session_id TEXT REFERENCES engine_sessions(id),
+  trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('user', 'inbox', 'handover', 'subscription', 'finish_nudge')),
+  trust_level TEXT NOT NULL CHECK (trust_level IN ('trusted', 'untrusted')),
+  status TEXT NOT NULL CHECK (status IN ('requested', 'dispatched', 'streaming', 'completed', 'failed', 'interrupted')),
+  preamble_blob_sha256 TEXT REFERENCES blobs(sha256),
+  start_checkpoint_ref TEXT,
+  end_checkpoint_ref TEXT,
+  error_kind TEXT,
+  error_detail TEXT,
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER
+);
+
+-- 4. Timeline Items & Permissions
+CREATE TABLE messages (
+  id TEXT PRIMARY KEY, -- Client-supplied ULID for user messages, Server ULID for assistant/thought
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  turn_id TEXT NOT NULL REFERENCES turns(id),
+  role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'thought')),
+  status TEXT NOT NULL CHECK (status IN ('streaming', 'complete', 'interrupted')),
+  text TEXT NOT NULL DEFAULT '',
+  ordinal INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_messages_thread_ord ON messages(thread_id, ordinal);
+
+CREATE TABLE tool_calls (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  turn_id TEXT NOT NULL REFERENCES turns(id),
+  acp_tool_call_id TEXT NOT NULL,
+  tool_name TEXT NOT NULL,
+  tool_kind TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed', 'cancelled')),
+  input_summary TEXT NOT NULL,
+  output_blob_sha256 TEXT REFERENCES blobs(sha256),
+  ordinal INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE permissions (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  turn_id TEXT NOT NULL REFERENCES turns(id),
+  engine_generation INTEGER NOT NULL,
+  acp_request_id TEXT NOT NULL,
+  tool_name TEXT NOT NULL,
+  tool_kind TEXT NOT NULL,
+  input_summary TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied', 'cancelled', 'expired')),
+  created_at INTEGER NOT NULL,
+  resolved_at INTEGER
+);
+
+-- 5. Coordinator Durable Inbox
+CREATE TABLE coordinator_inbox (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  kind TEXT NOT NULL CHECK (kind IN (
+    'user_message', 'worker_finished', 'worker_failed', 'worker_question',
+    'btw_spawned', 'btw_finished', 'conflict', 'context_proposal', 'subscription', 'reminder'
+  )),
+  ref_id TEXT NOT NULL,
+  ref_rev INTEGER NOT NULL DEFAULT 0,
+  wakes INTEGER NOT NULL DEFAULT 1,
+  trust_level TEXT NOT NULL DEFAULT 'trusted',
+  status TEXT NOT NULL CHECK (status IN ('pending', 'delivered', 'superseded')),
+  delivered_turn_id TEXT REFERENCES turns(id),
+  created_seq INTEGER NOT NULL
+);
+CREATE INDEX idx_inbox_pending ON coordinator_inbox(thread_id, status, created_seq);
+
+-- 6. Shared Task Board & Shared Context
+CREATE TABLE tasks (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  title TEXT NOT NULL,
+  assigned_thread_id TEXT REFERENCES threads(id),
+  arena_group_id TEXT,
+  status TEXT NOT NULL CHECK (status IN ('queued', 'in_progress', 'review', 'merged', 'cancelled')),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE task_prs (
+  task_id TEXT NOT NULL REFERENCES tasks(id),
+  repo_id TEXT NOT NULL REFERENCES project_repositories(id),
+  pr_url TEXT NOT NULL,
+  PRIMARY KEY (task_id, repo_id)
+);
+
+CREATE TABLE shared_context_docs (
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  doc_name TEXT NOT NULL CHECK (doc_name IN ('goal', 'architecture', 'decisions', 'discoveries')),
+  version INTEGER NOT NULL DEFAULT 1,
+  sections_json TEXT NOT NULL DEFAULT '[]', -- [{ sectionId, heading, body }] for goal/architecture
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (project_id, doc_name)
+);
+
+CREATE TABLE shared_context_entries (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  doc_name TEXT NOT NULL CHECK (doc_name IN ('decisions', 'discoveries')),
+  author_role TEXT NOT NULL,
+  source_thread_id TEXT,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  version_added INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE shared_context_proposals (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  worker_thread_id TEXT NOT NULL REFERENCES threads(id),
+  target_doc TEXT NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'rejected')),
+  created_at INTEGER NOT NULL
+);
+
+-- 7. Subscriptions & Subprocess Reaper Tracking
+CREATE TABLE subscriptions (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  source TEXT NOT NULL CHECK (source IN ('github_pr', 'github_ci', 'slack', 'cron')),
+  config_json TEXT NOT NULL,
+  cursor_state_json TEXT,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE processes (
+  pid INTEGER PRIMARY KEY,
+  pgid INTEGER NOT NULL,
+  start_time TEXT NOT NULL,
+  thread_id TEXT NOT NULL,
+  engine TEXT NOT NULL,
+  recorded_at INTEGER NOT NULL
+);
+```
+
+### 3.2 `journal.db`（進行中ストリームの一時退避）
+
+```sql
+CREATE TABLE inflight_messages (
+  message_id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL,
+  turn_id TEXT NOT NULL,
+  text TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+```
+
+---
+
+## 4. 不可視 Git Checkpoint Ref と競合検知
+
+1. **一時 Index による非破壊スナップショット**:
+   * ターンの開始時および終了時に、OS 一時ファイル `TMP_INDEX` に現在の index をコピー（または初期化）し、`GIT_INDEX_FILE=$TMP_INDEX git add -A && git write-tree` で未追跡・未コミット変更をすべて含む tree SHA を生成する。
+   * `git commit-tree <tree> -p <HEAD>` でコミットオブジェクトを作り、`git update-ref refs/anyprojects/checkpoints/<threadId>/<turnId> <commit>` に記録した後、`TMP_INDEX` を削除する。ユーザーの作業ツリーも実際の `.git/index` も一切汚れない。
+2. **共有 `.git` の排他制御**:
+   * `worktree add/remove`、`branch` 作成、`update-ref`、`fetch`、`gc` は必ず **`repoId` 単位の `Semaphore(1)`** を取得して直列実行する。
+   * 管理下リポジトリには `git config gc.auto 0` を設定し、全スレッドが `idle` の時間帯にのみアプリ主導でメンテナンスを行う。
+   * Worktree ブランチ名は Arena 衝突を避けるため `ap/<slug>-<shortThreadId>` 形式とする。
+3. **効率的な未コミット込み競合検知**:
+   * ある Worker のターンが終了して新しい `end_checkpoint_ref` が生成された際、まず `git diff --name-only <base_commit>...<end_checkpoint_ref>` で変更ファイル集合 `F_i` を計算してメモリキャッシュする。
+   * 他に稼働中またはレビュー待ちの Worker `j` のうち、`F_i ∩ F_j ≠ ∅` となるペアに対してのみ `git merge-tree --write-tree <checkpoint_i> <checkpoint_j>` を実行し、終了コード非0の場合に競合ファイル一覧を抽出して `ConflictDetected` イベントを発行する。
+
+---
+
+## 5. `coordinator_inbox` と Turn Scheduler の動作規則
+
+| Coordinator の現在状態 | 到着イベント | スケジューラの動作 |
+| :--- | :--- | :--- |
+| `idle` | `wakes = 0` の通知（`/btw` 等） | `pending` として保存するのみ。ターンは起動しない |
+| `idle` | `wakes = 1` の Worker / System 通知 | 500ms デバウンス窓を開き、窓内に届いた全 `pending` 項目を1ターンにバッチ合成して起動（連続する同一 `ref_id` の通知は最新 `ref_rev` に畳み込む） |
+| `idle` | ユーザー発話 | デバウンスなしで即座に全 `pending` 項目とマージしてターン起動 |
+| `running` (`trigger_kind != 'user'`) | ユーザー発話 | 現ターンを `session/cancel` し、そのターンで配送中だった inbox 項目をすべて `pending` に戻した上で、ユーザー発話を末尾に置いた統合プロンプト（「まずユーザーの発話に回答せよ」と明示）で即座に新ターンを起動 |
+| `running` (`trigger_kind == 'user'`) | ユーザー発話 | キューに積み、現ターン完了直後に次ターンを起動（UI に明示的な `[Interrupt & Send Now]` ボタンも併設） |
+| `running`（任意） | Worker / System 通知 | `pending` に積む。さらにそのターン中に Coordinator が任意の MCP ツールを呼んだ際、レスポンス JSON の `_pendingNotifications` フィールドにポインタ要約を相乗りさせて次ターンを待たずに認知させる |
+
+### 暴走防止ガード
+* ユーザー発話を挟まない連続 `inbox` ターン数が `projects.max_autonomous_turns`（既定 6）に達した場合、自動起動を一時停止して UI に「自律継続の確認」を求める。
+* `running` 状態の Worker 数が `projects.max_concurrent_workers`（既定 4）に達している場合、新規 `spawn_worker` / `/btw` は `status = 'queued'` で待機し、空きが出た順に Outbox から起動する。
