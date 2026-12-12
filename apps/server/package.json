@@ -11,13 +11,23 @@
     ".": "./src/index.ts"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "dev": "tsx src/cli.ts",
+    "start": "tsx src/cli.ts",
+    "typecheck": "tsc --noEmit",
+    "test:live-e2e": "tsx test/live-dual-engine.e2e.ts"
   },
   "dependencies": {
     "@anyprojects/acp-adapters": "workspace:*",
-    "@anyprojects/contracts": "workspace:*"
+    "@anyprojects/contracts": "workspace:*",
+    "@anyprojects/mcp-bridge": "workspace:*",
+    "better-sqlite3": "^11.10.0",
+    "ulid": "^2.3.0",
+    "ws": "^8.18.2"
   },
   "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/ws": "^8.18.1",
+    "tsx": "^4.19.3",
     "vitest": "^3.2.4"
   }
 }

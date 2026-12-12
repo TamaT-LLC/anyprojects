@@ -56,12 +56,12 @@
 - [x] トランスポート層 `_` 拡張通知フィルタ・非 JSON 行除去・未知 `_` リクエスト `-32601` 応答
 - [x] `claude-agent-acp` / `codex-acp` / `agy acp` / `grok agent --no-leader stdio` 4エンジンすべての実機 `initialize` パスと `EngineCaps` ゴールデンテスト
 
-### Phase 1: Event-Sourced Spine & 2エンジン同時開通（Claude + Codex）
-- [ ] ネイティブ `process-shim`（`setsid` + lifeline pipe EOF 回収）と `flock` 単一インスタンス・起動時7ステップリカバリの実装
-- [ ] `main.db`（全 DDL・`EventSink`・upcaster 基盤）と `journal.db`（250〜500ms UPSERT）の実装
-- [ ] ターン状態機械（`requested -> dispatched -> streaming -> completed | failed | interrupted`）と一時 `GIT_INDEX_FILE` による不可視 Git Checkpoint Ref の実装
-- [ ] Claude Code と OpenAI Codex の2エンジンで `session/new`・プロンプト送信・ストリーミング・Permission 承認/キャンセル・デーモン再起動後の状態復元をエンドツーエンドで開通
-- [ ] SolidJS (`apps/web`) の最小チャット＆Permission 承認 UI と WebSocket ゼロフリッカー同期の開通
+### Phase 1: Event-Sourced Spine & 2エンジン同時開通（Claude + Codex）【完了】
+- [x] ネイティブ `process-shim`（`setsid` + lifeline pipe EOF 回収）と `flock` 単一インスタンス・起動時7ステップリカバリの実装
+- [x] `main.db`（全 DDL・`EventSink`・upcaster 基盤）と `journal.db`（250〜500ms UPSERT）の実装
+- [x] ターン状態機械（`requested -> dispatched -> streaming -> completed | failed | interrupted`）と一時 `GIT_INDEX_FILE` による不可視 Git Checkpoint Ref の実装
+- [x] Claude Code と OpenAI Codex の2エンジンで `session/new`・プロンプト送信・ストリーミング・Permission 承認/キャンセル・デーモン再起動後の状態復元をエンドツーエンドで開通
+- [x] SolidJS (`apps/web`) の最小チャット＆Permission 承認 UI と WebSocket ゼロフリッカー同期の開通
 
 ### Phase 2: 4エンジン完全対応・Rehydration・Worktree 競合検知
 - [ ] Antigravity (`agy`) と Grok Build (`grok`) の実セッション実行・モデル指定・エラー分類の完全統合

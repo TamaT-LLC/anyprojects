@@ -1,0 +1,1342 @@
+import type {
+  Command,
+  DomainEvent,
+  MessageItem,
+  OutboxEffect,
+  Permission,
+  Project,
+  ProjectRepository,
+  Thread,
+  ThreadStatus,
+  ToolCallItem,
+  Turn,
+  TurnStatus,
+} from "@anyprojects/contracts";
+
+export interface DecisionContext {
+  readonly now: number;
+  readonly commandId: string;
+  readonly nextId: () => string;
+}
+
+export interface OrchestratorState {
+  readonly projects: Readonly<Record<string, Project>>;
+  readonly repositories: Readonly<Record<string, ProjectRepository>>;
+  readonly threads: Readonly<Record<string, Thread>>;
+  readonly turns: Readonly<Record<string, Turn>>;
+  readonly messages: Readonly<Record<string, MessageItem>>;
+  readonly toolCalls: Readonly<Record<string, ToolCallItem>>;
+  readonly permissions: Readonly<Record<string, Permission>>;
+  readonly nextOrdinalByThread: Readonly<Record<string, number>>;
+}
+
+export interface DecisionResult {
+  readonly events: readonly DomainEvent[];
+  readonly outboxEffects: readonly OutboxEffect[];
+  readonly nextState: OrchestratorState;
+}
+
+export type OrchestratorErrorCode =
+  | "NOT_FOUND"
+  | "ALREADY_EXISTS"
+  | "INVALID_TURN_TRANSITION"
+  | "INVALID_STATE"
+  | "THREAD_BUSY";
+
+export class OrchestratorError extends Error {
+  readonly code: OrchestratorErrorCode;
+
+  constructor(code: OrchestratorErrorCode, message: string) {
+    super(message);
+    this.name = "OrchestratorError";
+    this.code = code;
+  }
+}
+
+export const ALLOWED_TURN_TRANSITIONS: Readonly<
+  Record<TurnStatus, readonly TurnStatus[]>
+> = {
+  requested: ["dispatched", "failed", "interrupted"],
+  dispatched: ["streaming", "completed", "failed", "interrupted"],
+  streaming: ["completed", "failed", "interrupted"],
+  completed: [],
+  failed: [],
+  interrupted: [],
+};
+
+export function canTransitionTurn(from: TurnStatus, to: TurnStatus): boolean {
+  return ALLOWED_TURN_TRANSITIONS[from].includes(to);
+}
+
+export function isTurnActive(status: TurnStatus): boolean {
+  return status === "requested" || status === "dispatched" || status === "streaming";
+}
+
+function assertTurnTransition(turn: Turn, to: TurnStatus): void {
+  if (!canTransitionTurn(turn.status, to)) {
+    throw new OrchestratorError(
+      "INVALID_TURN_TRANSITION",
+      `Illegal turn transition for ${turn.id}: ${turn.status} -> ${to}`,
+    );
+  }
+}
+
+export function createEmptyOrchestratorState(): OrchestratorState {
+  return {
+    projects: {},
+    repositories: {},
+    threads: {},
+    turns: {},
+    messages: {},
+    toolCalls: {},
+    permissions: {},
+    nextOrdinalByThread: {},
+  };
+}
+
+function getNextOrdinal(
+  state: OrchestratorState,
+  threadId: string,
+  offset = 0,
+): number {
+  return (state.nextOrdinalByThread[threadId] ?? 0) + offset;
+}
+
+function findActiveTurnForThread(
+  state: OrchestratorState,
+  threadId: string,
+): Turn | undefined {
+  for (const turn of Object.values(state.turns)) {
+    if (turn.threadId === threadId && isTurnActive(turn.status)) {
+      return turn;
+    }
+  }
+  return undefined;
+}
+
+function hasOtherPendingPermissions(
+  state: OrchestratorState,
+  threadId: string,
+  excludePermissionIds: ReadonlySet<string>,
+): boolean {
+  for (const permission of Object.values(state.permissions)) {
+    if (
+      permission.threadId === threadId &&
+      permission.status === "pending" &&
+      !excludePermissionIds.has(permission.id)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Pure state reducer applying a single DomainEvent to an immutable OrchestratorState.
+ */
+export function applyEventToState(
+  state: OrchestratorState,
+  event: DomainEvent,
+): OrchestratorState {
+  switch (event.eventType) {
+    case "ProjectCreated": {
+      const { project, repository, primaryThread } = event.payload;
+      return {
+        ...state,
+        projects: { ...state.projects, [project.id]: project },
+        repositories: { ...state.repositories, [repository.id]: repository },
+        threads: { ...state.threads, [primaryThread.id]: primaryThread },
+        nextOrdinalByThread: {
+          ...state.nextOrdinalByThread,
+          [primaryThread.id]: state.nextOrdinalByThread[primaryThread.id] ?? 0,
+        },
+      };
+    }
+
+    case "ThreadCreated": {
+      const { thread } = event.payload;
+      return {
+        ...state,
+        threads: { ...state.threads, [thread.id]: thread },
+        nextOrdinalByThread: {
+          ...state.nextOrdinalByThread,
+          [thread.id]: state.nextOrdinalByThread[thread.id] ?? 0,
+        },
+      };
+    }
+
+    case "ThreadEngineSwitched": {
+      const existing = state.threads[event.payload.threadId];
+      if (!existing) {
+        return state;
+      }
+      return {
+        ...state,
+        threads: {
+          ...state.threads,
+          [existing.id]: {
+            ...existing,
+            preferredEngine: event.payload.engine,
+            preferredModel: event.payload.model,
+            preferredEffort: event.payload.effort,
+            revision: existing.revision + 1,
+            updatedAt: event.createdAt,
+          },
+        },
+      };
+    }
+
+    case "ThreadStatusChanged": {
+      const existing = state.threads[event.payload.threadId];
+      if (!existing) {
+        return state;
+      }
+      return {
+        ...state,
+        threads: {
+          ...state.threads,
+          [existing.id]: {
+            ...existing,
+            status: event.payload.status,
+            revision: existing.revision + 1,
+            updatedAt: event.createdAt,
+          },
+        },
+      };
+    }
+
+    case "TurnRequested": {
+      const { turn } = event.payload;
+      return {
+        ...state,
+        turns: { ...state.turns, [turn.id]: turn },
+      };
+    }
+
+    case "TurnDispatched": {
+      const existing = state.turns[event.payload.turnId];
+      if (!existing) {
+        return state;
+      }
+      return {
+        ...state,
+        turns: {
+          ...state.turns,
+          [existing.id]: {
+            ...existing,
+            status: "dispatched",
+            engineSessionId: event.payload.engineSessionId,
+            startCheckpointRef: event.payload.startCheckpointRef,
+            preambleBlobSha256: event.payload.preambleBlobSha256,
+          },
+        },
+      };
+    }
+
+    case "TurnStreaming": {
+      const existing = state.turns[event.payload.turnId];
+      if (!existing) {
+        return state;
+      }
+      return {
+        ...state,
+        turns: {
+          ...state.turns,
+          [existing.id]: {
+            ...existing,
+            status: "streaming",
+          },
+        },
+      };
+    }
+
+    case "TurnCompleted": {
+      const existing = state.turns[event.payload.turnId];
+      if (!existing) {
+        return state;
+      }
+      return {
+        ...state,
+        turns: {
+          ...state.turns,
+          [existing.id]: {
+            ...existing,
+            status: "completed",
+            endCheckpointRef: event.payload.endCheckpointRef,
+            endedAt: event.payload.endedAt,
+          },
+        },
+      };
+    }
+
+    case "TurnFailed": {
+      const existing = state.turns[event.payload.turnId];
+      if (!existing) {
+        return state;
+      }
+      return {
+        ...state,
+        turns: {
+          ...state.turns,
+          [existing.id]: {
+            ...existing,
+            status: "failed",
+            errorKind: event.payload.errorKind,
+            errorDetail: event.payload.errorDetail,
+            endCheckpointRef: event.payload.endCheckpointRef,
+            endedAt: event.payload.endedAt,
+          },
+        },
+      };
+    }
+
+    case "TurnInterrupted": {
+      const existing = state.turns[event.payload.turnId];
+      if (!existing) {
+        return state;
+      }
+      return {
+        ...state,
+        turns: {
+          ...state.turns,
+          [existing.id]: {
+            ...existing,
+            status: "interrupted",
+            errorDetail: event.payload.reason,
+            endedAt: event.payload.endedAt,
+          },
+        },
+      };
+    }
+
+    case "MessageStarted": {
+      const { item, ordinal } = event.payload;
+      const currentNext = state.nextOrdinalByThread[item.threadId] ?? 0;
+      return {
+        ...state,
+        messages: {
+          ...state.messages,
+          [item.id]: { ...item, ordinal, createdAt: item.createdAt ?? event.createdAt },
+        },
+        nextOrdinalByThread: {
+          ...state.nextOrdinalByThread,
+          [item.threadId]: Math.max(currentNext, ordinal + 1),
+        },
+      };
+    }
+
+    case "MessageCompleted": {
+      const existing = state.messages[event.payload.messageId];
+      if (!existing) {
+        return state;
+      }
+      return {
+        ...state,
+        messages: {
+          ...state.messages,
+          [existing.id]: {
+            ...existing,
+            status: "complete",
+            text: event.payload.text,
+          },
+        },
+      };
+    }
+
+    case "MessageInterrupted": {
+      const existing = state.messages[event.payload.messageId];
+      if (!existing) {
+        return state;
+      }
+      return {
+        ...state,
+        messages: {
+          ...state.messages,
+          [existing.id]: {
+            ...existing,
+            status: "interrupted",
+            text: event.payload.text,
+          },
+        },
+      };
+    }
+
+    case "ToolCallStarted": {
+      const { item, ordinal } = event.payload;
+      const currentNext = state.nextOrdinalByThread[item.threadId] ?? 0;
+      return {
+        ...state,
+        toolCalls: {
+          ...state.toolCalls,
+          [item.id]: { ...item, ordinal, createdAt: item.createdAt ?? event.createdAt },
+        },
+        nextOrdinalByThread: {
+          ...state.nextOrdinalByThread,
+          [item.threadId]: Math.max(currentNext, ordinal + 1),
+        },
+      };
+    }
+
+    case "ToolCallCompleted": {
+      const existing = state.toolCalls[event.payload.toolCallId];
+      if (!existing) {
+        return state;
+      }
+      return {
+        ...state,
+        toolCalls: {
+          ...state.toolCalls,
+          [existing.id]: {
+            ...existing,
+            status: event.payload.status,
+            outputBlobSha256: event.payload.outputBlobSha256,
+          },
+        },
+      };
+    }
+
+    case "PermissionRequested": {
+      const { permission } = event.payload;
+      return {
+        ...state,
+        permissions: { ...state.permissions, [permission.id]: permission },
+      };
+    }
+
+    case "PermissionResolved": {
+      const existing = state.permissions[event.payload.permissionId];
+      if (!existing) {
+        return state;
+      }
+      return {
+        ...state,
+        permissions: {
+          ...state.permissions,
+          [existing.id]: {
+            ...existing,
+            status: event.payload.decision,
+            resolvedAt: event.payload.resolvedAt,
+          },
+        },
+      };
+    }
+
+    case "PermissionCancelled": {
+      const existing = state.permissions[event.payload.permissionId];
+      if (!existing) {
+        return state;
+      }
+      return {
+        ...state,
+        permissions: {
+          ...state.permissions,
+          [existing.id]: {
+            ...existing,
+            status: "cancelled",
+            resolvedAt: event.payload.resolvedAt,
+          },
+        },
+      };
+    }
+
+    case "PermissionExpired": {
+      const existing = state.permissions[event.payload.permissionId];
+      if (!existing) {
+        return state;
+      }
+      return {
+        ...state,
+        permissions: {
+          ...state.permissions,
+          [existing.id]: {
+            ...existing,
+            status: "expired",
+            resolvedAt: event.payload.resolvedAt,
+          },
+        },
+      };
+    }
+  }
+}
+
+function finalizeDecision(
+  state: OrchestratorState,
+  events: readonly DomainEvent[],
+  outboxEffects: readonly OutboxEffect[],
+): DecisionResult {
+  let nextState = state;
+  for (const event of events) {
+    nextState = applyEventToState(nextState, event);
+  }
+  return { events, outboxEffects, nextState };
+}
+
+function makeThreadStatusEvent(
+  ctx: DecisionContext,
+  projectId: string,
+  threadId: string,
+  status: ThreadStatus,
+): DomainEvent {
+  return {
+    eventId: ctx.nextId(),
+    projectId,
+    repoId: null,
+    aggregateKind: "thread",
+    aggregateId: threadId,
+    eventType: "ThreadStatusChanged",
+    eventVersion: 1,
+    commandId: ctx.commandId,
+    createdAt: ctx.now,
+    payload: { threadId, status },
+  };
+}
+
+/**
+ * Strictly pure Orchestrator decision function: no I/O, no timers, no SQLite, no Git.
+ */
+export function decide(
+  state: OrchestratorState,
+  command: Command,
+  ctx: DecisionContext,
+): DecisionResult {
+  const events: DomainEvent[] = [];
+  const outboxEffects: OutboxEffect[] = [];
+
+  switch (command.type) {
+    case "CreateProject": {
+      if (state.projects[command.projectId]) {
+        throw new OrchestratorError(
+          "ALREADY_EXISTS",
+          `Project ${command.projectId} already exists`,
+        );
+      }
+      const project: Project = {
+        id: command.projectId,
+        name: command.name,
+        defaultCoordinatorEngine: command.defaultCoordinatorEngine,
+        defaultWorkerEngine: command.defaultWorkerEngine,
+        autoFailoverEnabled: false,
+        maxConcurrentWorkers: 4,
+        maxAutonomousTurns: 6,
+        worktreeSetupScript: command.worktreeSetupScript ?? null,
+        createdAt: ctx.now,
+        updatedAt: ctx.now,
+      };
+      const repository: ProjectRepository = {
+        id: command.repoId,
+        projectId: command.projectId,
+        rootPath: command.rootPath,
+        defaultBaseBranch: command.defaultBaseBranch,
+        isPrimary: true,
+      };
+      const primaryThread: Thread = {
+        id: command.primaryThreadId,
+        projectId: command.projectId,
+        role: "coordinator",
+        origin: "primary",
+        arenaGroupId: null,
+        parentThreadId: null,
+        forkFromSeq: null,
+        title: "Coordinator",
+        preferredEngine: command.defaultCoordinatorEngine,
+        preferredModel: null,
+        preferredEffort: null,
+        status: "idle",
+        remindAt: null,
+        finishSummary: null,
+        finishNextSteps: null,
+        latestCheckpointSummary: null,
+        latestCheckpointRef: null,
+        conflictThreadIds: [],
+        revision: 0,
+        createdAt: ctx.now,
+        updatedAt: ctx.now,
+      };
+
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: command.repoId,
+        aggregateKind: "project",
+        aggregateId: command.projectId,
+        eventType: "ProjectCreated",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { project, repository, primaryThread },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "CreateThread": {
+      if (!state.projects[command.projectId]) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Project ${command.projectId} not found`,
+        );
+      }
+      if (state.threads[command.threadId]) {
+        throw new OrchestratorError(
+          "ALREADY_EXISTS",
+          `Thread ${command.threadId} already exists`,
+        );
+      }
+      const thread: Thread = {
+        id: command.threadId,
+        projectId: command.projectId,
+        role: command.role,
+        origin: command.origin,
+        arenaGroupId: command.arenaGroupId ?? null,
+        parentThreadId: command.parentThreadId ?? null,
+        forkFromSeq: null,
+        title: command.title,
+        preferredEngine: command.preferredEngine,
+        preferredModel: command.preferredModel ?? null,
+        preferredEffort: command.preferredEffort ?? null,
+        status: "idle",
+        remindAt: null,
+        finishSummary: null,
+        finishNextSteps: null,
+        latestCheckpointSummary: null,
+        latestCheckpointRef: null,
+        conflictThreadIds: [],
+        revision: 0,
+        createdAt: ctx.now,
+        updatedAt: ctx.now,
+      };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "thread",
+        aggregateId: command.threadId,
+        eventType: "ThreadCreated",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { thread },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "SwitchEngine": {
+      const thread = state.threads[command.threadId];
+      if (!thread || thread.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Thread ${command.threadId} not found in project ${command.projectId}`,
+        );
+      }
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "thread",
+        aggregateId: command.threadId,
+        eventType: "ThreadEngineSwitched",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          threadId: command.threadId,
+          engine: command.engine,
+          model: command.model ?? null,
+          effort: command.effort ?? null,
+        },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "SendPrompt": {
+      const thread = state.threads[command.threadId];
+      if (!thread || thread.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Thread ${command.threadId} not found in project ${command.projectId}`,
+        );
+      }
+      const activeTurn = findActiveTurnForThread(state, command.threadId);
+      if (activeTurn) {
+        throw new OrchestratorError(
+          "THREAD_BUSY",
+          `Thread ${command.threadId} already has active turn ${activeTurn.id} (${activeTurn.status})`,
+        );
+      }
+      if (state.turns[command.turnId]) {
+        throw new OrchestratorError(
+          "ALREADY_EXISTS",
+          `Turn ${command.turnId} already exists`,
+        );
+      }
+      if (state.messages[command.userMessageId]) {
+        throw new OrchestratorError(
+          "ALREADY_EXISTS",
+          `Message ${command.userMessageId} already exists`,
+        );
+      }
+
+      const ordinal = getNextOrdinal(state, command.threadId);
+      const turn: Turn = {
+        id: command.turnId,
+        threadId: command.threadId,
+        engineSessionId: null,
+        triggerKind: command.triggerKind ?? "user",
+        trustLevel: command.trustLevel ?? "trusted",
+        status: "requested",
+        preambleBlobSha256: null,
+        startCheckpointRef: null,
+        endCheckpointRef: null,
+        errorKind: null,
+        errorDetail: null,
+        startedAt: ctx.now,
+        endedAt: null,
+      };
+      const userMessage: MessageItem = {
+        kind: "message",
+        id: command.userMessageId,
+        threadId: command.threadId,
+        turnId: command.turnId,
+        role: "user",
+        status: "complete",
+        text: command.text,
+        ordinal,
+        createdAt: ctx.now,
+      };
+
+      events.push(
+        {
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "turn",
+          aggregateId: turn.id,
+          eventType: "TurnRequested",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: { turn, userMessage },
+        },
+        {
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "turn",
+          aggregateId: turn.id,
+          eventType: "MessageStarted",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: { item: userMessage, ordinal },
+        },
+        makeThreadStatusEvent(ctx, command.projectId, command.threadId, "running"),
+      );
+
+      // Architecture Invariant 1: START_TURN is strictly at-most-once, NEVER idempotent.
+      outboxEffects.push({
+        id: ctx.nextId(),
+        projectId: command.projectId,
+        effectType: "START_TURN",
+        idempotencyClass: "at-most-once",
+        payload: {
+          threadId: command.threadId,
+          turnId: command.turnId,
+          userMessageId: command.userMessageId,
+          text: command.text,
+        },
+      });
+
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "DispatchTurn": {
+      const turn = state.turns[command.turnId];
+      if (!turn || turn.threadId !== command.threadId) {
+        throw new OrchestratorError("NOT_FOUND", `Turn ${command.turnId} not found`);
+      }
+      assertTurnTransition(turn, "dispatched");
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "turn",
+        aggregateId: turn.id,
+        eventType: "TurnDispatched",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          turnId: turn.id,
+          threadId: turn.threadId,
+          engineSessionId: command.engineSessionId,
+          startCheckpointRef: command.startCheckpointRef ?? null,
+          preambleBlobSha256: command.preambleBlobSha256 ?? null,
+        },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "StartTurnStreaming": {
+      const turn = state.turns[command.turnId];
+      if (!turn || turn.threadId !== command.threadId) {
+        throw new OrchestratorError("NOT_FOUND", `Turn ${command.turnId} not found`);
+      }
+      assertTurnTransition(turn, "streaming");
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "turn",
+        aggregateId: turn.id,
+        eventType: "TurnStreaming",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { turnId: turn.id, threadId: turn.threadId },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "StartMessage": {
+      const turn = state.turns[command.turnId];
+      if (!turn || turn.threadId !== command.threadId) {
+        throw new OrchestratorError("NOT_FOUND", `Turn ${command.turnId} not found`);
+      }
+      if (turn.status !== "dispatched" && turn.status !== "streaming") {
+        throw new OrchestratorError(
+          "INVALID_TURN_TRANSITION",
+          `Cannot start message on turn ${turn.id} in status ${turn.status}`,
+        );
+      }
+      if (state.messages[command.messageId]) {
+        throw new OrchestratorError(
+          "ALREADY_EXISTS",
+          `Message ${command.messageId} already exists`,
+        );
+      }
+      if (turn.status === "dispatched") {
+        events.push({
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "turn",
+          aggregateId: turn.id,
+          eventType: "TurnStreaming",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: { turnId: turn.id, threadId: turn.threadId },
+        });
+      }
+      const ordinal = getNextOrdinal(state, command.threadId);
+      const item: MessageItem = {
+        kind: "message",
+        id: command.messageId,
+        threadId: command.threadId,
+        turnId: command.turnId,
+        role: command.role,
+        status: "streaming",
+        text: "",
+        ordinal,
+        createdAt: ctx.now,
+      };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "turn",
+        aggregateId: turn.id,
+        eventType: "MessageStarted",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { item, ordinal },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "CompleteMessage": {
+      const msg = state.messages[command.messageId];
+      if (!msg || msg.turnId !== command.turnId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Message ${command.messageId} not found on turn ${command.turnId}`,
+        );
+      }
+      if (msg.status !== "streaming") {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Message ${msg.id} cannot complete from status ${msg.status}`,
+        );
+      }
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "turn",
+        aggregateId: command.turnId,
+        eventType: "MessageCompleted",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          messageId: msg.id,
+          threadId: msg.threadId,
+          turnId: msg.turnId,
+          text: command.text,
+          length: command.text.length,
+        },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "RecordToolCallStarted": {
+      const turn = state.turns[command.turnId];
+      if (!turn || turn.threadId !== command.threadId) {
+        throw new OrchestratorError("NOT_FOUND", `Turn ${command.turnId} not found`);
+      }
+      if (turn.status !== "dispatched" && turn.status !== "streaming") {
+        throw new OrchestratorError(
+          "INVALID_TURN_TRANSITION",
+          `Cannot record tool call on turn ${turn.id} in status ${turn.status}`,
+        );
+      }
+      if (turn.status === "dispatched") {
+        events.push({
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "turn",
+          aggregateId: turn.id,
+          eventType: "TurnStreaming",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: { turnId: turn.id, threadId: turn.threadId },
+        });
+      }
+      const ordinal = getNextOrdinal(state, command.threadId);
+      const item: ToolCallItem = {
+        kind: "toolCall",
+        id: command.toolCallId,
+        threadId: command.threadId,
+        turnId: command.turnId,
+        acpToolCallId: command.acpToolCallId,
+        toolName: command.toolName,
+        toolKind: command.toolKind,
+        status: "running",
+        inputSummary: command.inputSummary,
+        outputBlobSha256: null,
+        ordinal,
+        createdAt: ctx.now,
+      };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "turn",
+        aggregateId: turn.id,
+        eventType: "ToolCallStarted",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { item, ordinal },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "RecordToolCallCompleted": {
+      const tc = state.toolCalls[command.toolCallId];
+      if (!tc || tc.turnId !== command.turnId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `ToolCall ${command.toolCallId} not found`,
+        );
+      }
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "turn",
+        aggregateId: command.turnId,
+        eventType: "ToolCallCompleted",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          toolCallId: tc.id,
+          threadId: tc.threadId,
+          turnId: tc.turnId,
+          status: command.status,
+          outputBlobSha256: command.outputBlobSha256 ?? null,
+        },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "RequestPermission": {
+      const turn = state.turns[command.turnId];
+      if (!turn || turn.threadId !== command.threadId) {
+        throw new OrchestratorError("NOT_FOUND", `Turn ${command.turnId} not found`);
+      }
+      if (!isTurnActive(turn.status)) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Cannot request permission on inactive turn ${turn.id} (${turn.status})`,
+        );
+      }
+      const permission: Permission = {
+        id: command.permissionId,
+        threadId: command.threadId,
+        turnId: command.turnId,
+        engineGeneration: command.engineGeneration,
+        acpRequestId: command.acpRequestId,
+        toolName: command.toolName,
+        toolKind: command.toolKind,
+        inputSummary: command.inputSummary,
+        status: "pending",
+        createdAt: ctx.now,
+        resolvedAt: null,
+      };
+      events.push(
+        {
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "turn",
+          aggregateId: turn.id,
+          eventType: "PermissionRequested",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: { permission },
+        },
+        makeThreadStatusEvent(
+          ctx,
+          command.projectId,
+          command.threadId,
+          "awaiting_permission",
+        ),
+      );
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "ResolvePermission": {
+      const permission = state.permissions[command.permissionId];
+      if (!permission) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Permission ${command.permissionId} not found`,
+        );
+      }
+      if (permission.status !== "pending") {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Permission ${permission.id} is already ${permission.status}`,
+        );
+      }
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "turn",
+        aggregateId: permission.turnId,
+        eventType: "PermissionResolved",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          permissionId: permission.id,
+          threadId: permission.threadId,
+          turnId: permission.turnId,
+          decision: command.decision,
+          resolvedAt: ctx.now,
+        },
+      });
+      const turn = state.turns[permission.turnId];
+      if (
+        turn &&
+        isTurnActive(turn.status) &&
+        !hasOtherPendingPermissions(
+          state,
+          permission.threadId,
+          new Set([permission.id]),
+        )
+      ) {
+        events.push(
+          makeThreadStatusEvent(
+            ctx,
+            command.projectId,
+            permission.threadId,
+            "running",
+          ),
+        );
+      }
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "CancelTurn":
+    case "InterruptTurn": {
+      const turn = state.turns[command.turnId];
+      if (!turn || turn.threadId !== command.threadId) {
+        throw new OrchestratorError("NOT_FOUND", `Turn ${command.turnId} not found`);
+      }
+      assertTurnTransition(turn, "interrupted");
+
+      const inflightById = new Map<string, string>();
+      for (const entry of command.inflightMessages ?? []) {
+        inflightById.set(entry.messageId, entry.text);
+      }
+
+      // Promote any streaming messages on this turn to MessageInterrupted
+      for (const msg of Object.values(state.messages)) {
+        if (msg.turnId === turn.id && msg.status === "streaming") {
+          const promotedText = inflightById.get(msg.id) ?? msg.text;
+          inflightById.delete(msg.id);
+          events.push({
+            eventId: ctx.nextId(),
+            projectId: command.projectId,
+            repoId: null,
+            aggregateKind: "turn",
+            aggregateId: turn.id,
+            eventType: "MessageInterrupted",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: {
+              messageId: msg.id,
+              threadId: msg.threadId,
+              turnId: msg.turnId,
+              text: promotedText,
+            },
+          });
+        }
+      }
+
+      // If journal had an inflight message not yet registered in state.messages, materialize & interrupt it
+      let extraOrdinalOffset = 0;
+      for (const [messageId, text] of inflightById.entries()) {
+        const ordinal = getNextOrdinal(state, turn.threadId, extraOrdinalOffset);
+        extraOrdinalOffset += 1;
+        const item: MessageItem = {
+          kind: "message",
+          id: messageId,
+          threadId: turn.threadId,
+          turnId: turn.id,
+          role: "assistant",
+          status: "streaming",
+          text: "",
+          ordinal,
+          createdAt: ctx.now,
+        };
+        events.push(
+          {
+            eventId: ctx.nextId(),
+            projectId: command.projectId,
+            repoId: null,
+            aggregateKind: "turn",
+            aggregateId: turn.id,
+            eventType: "MessageStarted",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: { item, ordinal },
+          },
+          {
+            eventId: ctx.nextId(),
+            projectId: command.projectId,
+            repoId: null,
+            aggregateKind: "turn",
+            aggregateId: turn.id,
+            eventType: "MessageInterrupted",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: {
+              messageId,
+              threadId: turn.threadId,
+              turnId: turn.id,
+              text,
+            },
+          },
+        );
+      }
+
+      // On explicit CancelTurn, cancel pending permissions belonging to this turn.
+      // (On daemon restart InterruptTurn, Step 5 expires pending permissions explicitly.)
+      if (command.type === "CancelTurn") {
+        for (const permission of Object.values(state.permissions)) {
+          if (permission.turnId === turn.id && permission.status === "pending") {
+            events.push({
+              eventId: ctx.nextId(),
+              projectId: command.projectId,
+              repoId: null,
+              aggregateKind: "turn",
+              aggregateId: turn.id,
+              eventType: "PermissionCancelled",
+              eventVersion: 1,
+              commandId: ctx.commandId,
+              createdAt: ctx.now,
+              payload: {
+                permissionId: permission.id,
+                threadId: permission.threadId,
+                turnId: permission.turnId,
+                resolvedAt: ctx.now,
+              },
+            });
+          }
+        }
+      }
+
+      const reason =
+        command.type === "CancelTurn"
+          ? (command.reason ?? "cancelled_by_user")
+          : command.reason;
+
+      events.push(
+        {
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "turn",
+          aggregateId: turn.id,
+          eventType: "TurnInterrupted",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: {
+            turnId: turn.id,
+            threadId: turn.threadId,
+            reason,
+            endedAt: ctx.now,
+          },
+        },
+        makeThreadStatusEvent(ctx, command.projectId, turn.threadId, "idle"),
+      );
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "CompleteTurn": {
+      const turn = state.turns[command.turnId];
+      if (!turn || turn.threadId !== command.threadId) {
+        throw new OrchestratorError("NOT_FOUND", `Turn ${command.turnId} not found`);
+      }
+      assertTurnTransition(turn, "completed");
+      events.push(
+        {
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "turn",
+          aggregateId: turn.id,
+          eventType: "TurnCompleted",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: {
+            turnId: turn.id,
+            threadId: turn.threadId,
+            endCheckpointRef: command.endCheckpointRef ?? null,
+            endedAt: ctx.now,
+          },
+        },
+        makeThreadStatusEvent(ctx, command.projectId, turn.threadId, "idle"),
+      );
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "FailTurn": {
+      const turn = state.turns[command.turnId];
+      if (!turn || turn.threadId !== command.threadId) {
+        throw new OrchestratorError("NOT_FOUND", `Turn ${command.turnId} not found`);
+      }
+      assertTurnTransition(turn, "failed");
+      for (const permission of Object.values(state.permissions)) {
+        if (permission.turnId === turn.id && permission.status === "pending") {
+          events.push({
+            eventId: ctx.nextId(),
+            projectId: command.projectId,
+            repoId: null,
+            aggregateKind: "turn",
+            aggregateId: turn.id,
+            eventType: "PermissionCancelled",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: {
+              permissionId: permission.id,
+              threadId: permission.threadId,
+              turnId: permission.turnId,
+              resolvedAt: ctx.now,
+            },
+          });
+        }
+      }
+      events.push(
+        {
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "turn",
+          aggregateId: turn.id,
+          eventType: "TurnFailed",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: {
+            turnId: turn.id,
+            threadId: turn.threadId,
+            errorKind: command.errorKind,
+            errorDetail: command.errorDetail,
+            endCheckpointRef: command.endCheckpointRef ?? null,
+            endedAt: ctx.now,
+          },
+        },
+        makeThreadStatusEvent(ctx, command.projectId, turn.threadId, "failed"),
+      );
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "ExpirePendingPermissions": {
+      const expiredIds = new Set<string>();
+      const affectedThreadIds = new Set<string>();
+      for (const permissionId of command.permissionIds) {
+        const permission = state.permissions[permissionId];
+        if (!permission || permission.status !== "pending") {
+          continue;
+        }
+        expiredIds.add(permission.id);
+        affectedThreadIds.add(permission.threadId);
+        events.push({
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "turn",
+          aggregateId: permission.turnId,
+          eventType: "PermissionExpired",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: {
+            permissionId: permission.id,
+            threadId: permission.threadId,
+            turnId: permission.turnId,
+            resolvedAt: ctx.now,
+          },
+        });
+      }
+      for (const threadId of affectedThreadIds) {
+        const thread = state.threads[threadId];
+        if (
+          thread &&
+          thread.status === "awaiting_permission" &&
+          !hasOtherPendingPermissions(state, threadId, expiredIds)
+        ) {
+          events.push(
+            makeThreadStatusEvent(ctx, command.projectId, threadId, "idle"),
+          );
+        }
+      }
+      return finalizeDecision(state, events, outboxEffects);
+    }
+  }
+}

@@ -1,0 +1,378 @@
+import { existsSync } from "node:fs";
+import { chmod, mkdir, rm, writeFile } from "node:fs/promises";
+import { createServer as createNetServer, type Server as NetServer } from "node:net";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { ulid } from "ulid";
+import type { AcpProcessSpawner, EngineSpawnSpec } from "@anyprojects/acp-adapters";
+import type { EngineId } from "@anyprojects/contracts";
+import {
+  reapOrphanProcesses,
+  tryAcquireFileLock,
+  type FileLockHandle,
+} from "@anyprojects/mcp-bridge";
+import { EventSink } from "./db/event-sink.js";
+import { JournalDb } from "./db/journal-db.js";
+import { MainDb } from "./db/main-db.js";
+import { GitCheckpointService } from "./git/checkpoint.js";
+import {
+  CrashLoopDetector,
+  FileCrashHistoryStore,
+  runStartupRecovery,
+  type StartupRecoveryReport,
+} from "./orchestrator/recovery.js";
+import { CommandQueue } from "./runtime/command-queue.js";
+import { SessionManager } from "./runtime/session-manager.js";
+import { WsGateway } from "./ws/gateway.js";
+
+export class ServerAlreadyRunningError extends Error {
+  readonly lockPath: string;
+
+  constructor(lockPath: string) {
+    super(`Another AnyProjects server instance already holds ${lockPath}`);
+    this.name = "ServerAlreadyRunningError";
+    this.lockPath = lockPath;
+  }
+}
+
+export interface StartServerOptions {
+  /** Base directory for main.db, journal.db, server.lock, control.sock, crash-history.json. */
+  readonly dataDir?: string;
+  readonly host?: string;
+  /** Port for WebSocket RPC (default 43120; pass 0 for ephemeral port in tests). */
+  readonly port?: number;
+  /** Override path to native process-shim binary. */
+  readonly shimPath?: string;
+  /** Whether to scan OS processes for stray ANYPROJECTS_THREAD_ID markers on startup (default true). */
+  readonly scanThreadMarkersOnStartup?: boolean;
+  /** Whether to bind the local Unix Domain Socket control.sock with mode 0600 (default true). */
+  readonly enableControlSocket?: boolean;
+  /** Optional override for CrashLoopDetector window/threshold. */
+  readonly crashLoopWindowMs?: number;
+  readonly crashLoopThreshold?: number;
+  /** Optional explicit override of whether the previous run crashed. */
+  readonly previousRunCrashed?: boolean;
+  /** Optional per-engine spawn spec overrides (e.g., mock ACP in integration tests). */
+  readonly engineSpecs?: Partial<Record<EngineId, EngineSpawnSpec>>;
+  /** Optional custom spawner factory (defaults to native process-shim). */
+  readonly createSpawner?: (threadId: string, engine: EngineId) => AcpProcessSpawner;
+  /** Extra environment variables passed to spawned ACP processes. */
+  readonly env?: NodeJS.ProcessEnv;
+  readonly journalFlushIntervalMs?: number;
+  readonly streamFlushIntervalMs?: number;
+  readonly bufferedAmountHighWaterMark?: number;
+  readonly maxStreamChunkChars?: number;
+  readonly promptTimeoutMs?: number;
+  readonly initTimeoutMs?: number;
+}
+
+export interface AnyProjectsServerHandle {
+  readonly epoch: string;
+  readonly dataDir: string;
+  readonly host: string;
+  readonly port: number;
+  readonly wsUrl: string;
+  readonly controlSockPath: string | null;
+  readonly recoveryReport: StartupRecoveryReport;
+  readonly mainDb: MainDb;
+  readonly journalDb: JournalDb;
+  readonly eventSink: EventSink;
+  readonly gitCheckpoint: GitCheckpointService;
+  readonly commandQueue: CommandQueue;
+  readonly wsGateway: WsGateway;
+  readonly sessionManager: SessionManager;
+  /** Runs docs/02 §1.4 Graceful Shutdown sequence cleanly and releases server.lock. */
+  shutdown(): Promise<void>;
+  /**
+   * Simulates an abrupt daemon crash (drops listeners, kills shims, closes DBs and lock
+   * WITHOUT cancelling turns, clearing journal, or writing the clean-shutdown marker).
+   */
+  simulateCrashForTest(): Promise<void>;
+}
+
+async function startControlSocket(
+  sockPath: string,
+  getHealth: () => Record<string, unknown>,
+): Promise<NetServer> {
+  if (existsSync(sockPath)) {
+    await rm(sockPath, { force: true });
+  }
+  const server = createNetServer((socket) => {
+    socket.on("data", (buf) => {
+      const line = buf.toString("utf8").trim();
+      if (line === "PING" || line === "HEALTH") {
+        socket.write(`${JSON.stringify(getHealth())}\n`);
+      }
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(sockPath, () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+
+  await chmod(sockPath, 0o600);
+  return server;
+}
+
+/**
+ * Starts the AnyProjects daemon executing the full 7-step startup recovery sequence
+ * (docs/02-backend-and-data-spec.md §1.3) and exposing the WebSocket gateway (`127.0.0.1:<port>/ws`)
+ * and `0600` Unix Domain Socket (`control.sock`).
+ */
+export async function startAnyProjectsServer(
+  options: StartServerOptions = {},
+): Promise<AnyProjectsServerHandle> {
+  const dataDir = options.dataDir ?? join(homedir(), ".anyprojects");
+  await mkdir(dataDir, { recursive: true });
+
+  const host = options.host ?? "127.0.0.1";
+  const requestedPort = options.port ?? 43120;
+  const mainDbPath = join(dataDir, "main.db");
+  const journalDbPath = join(dataDir, "journal.db");
+  const lockPath = join(dataDir, "server.lock");
+  const controlSockPath =
+    options.enableControlSocket === false ? null : join(dataDir, "control.sock");
+  const cleanShutdownFlagPath = join(dataDir, "clean-shutdown.flag");
+  const crashHistoryPath = join(dataDir, "crash-history.json");
+
+  const hadExistingDb = existsSync(mainDbPath);
+  const hadCleanShutdownFlag = existsSync(cleanShutdownFlagPath);
+  const previousRunCrashed =
+    options.previousRunCrashed ?? (hadExistingDb && !hadCleanShutdownFlag);
+
+  const epoch = ulid();
+  const mainDb = new MainDb(mainDbPath);
+  const journalDb = new JournalDb(journalDbPath, {
+    ...(options.journalFlushIntervalMs !== undefined
+      ? { flushIntervalMs: options.journalFlushIntervalMs }
+      : {}),
+  });
+  const eventSink = new EventSink(mainDb);
+  const gitCheckpoint = new GitCheckpointService();
+  const crashLoopDetector = new CrashLoopDetector(
+    new FileCrashHistoryStore(crashHistoryPath),
+    {
+      ...(options.crashLoopWindowMs !== undefined
+        ? { windowMs: options.crashLoopWindowMs }
+        : {}),
+      ...(options.crashLoopThreshold !== undefined
+        ? { threshold: options.crashLoopThreshold }
+        : {}),
+    },
+  );
+
+  let fileLock: FileLockHandle | null = null;
+  let controlServer: NetServer | null = null;
+  let commandQueue: CommandQueue | null = null;
+  let wsGateway: WsGateway | null = null;
+  let sessionManager: SessionManager | null = null;
+
+  try {
+    const recoveryReport = await runStartupRecovery({
+      mainDb,
+      journalDb,
+      eventSink,
+      gitCheckpoint,
+      crashLoopDetector,
+      previousRunCrashed,
+      acquireServerLock: async () => {
+        const acquired = await tryAcquireFileLock(lockPath, {
+          ...(options.shimPath !== undefined ? { shimPath: options.shimPath } : {}),
+        });
+        if (!acquired) {
+          return { acquired: false };
+        }
+        fileLock = acquired;
+        return {
+          acquired: true,
+          release: () => acquired.release(),
+        };
+      },
+      reapOrphanProcesses: async (recorded) => {
+        const reapReport = await reapOrphanProcesses({
+          recorded: recorded.map((row) => ({
+            pid: row.pid,
+            pgid: row.pgid,
+            startTime: row.startTime,
+            threadId: row.threadId,
+            engine: row.engine,
+          })),
+          scanThreadMarkers: options.scanThreadMarkersOnStartup ?? true,
+        });
+        const reapedPids: number[] = [];
+        for (const r of reapReport.recorded) {
+          if (r.status === "killed") {
+            reapedPids.push(r.record.pid);
+          }
+        }
+        for (const m of reapReport.markers) {
+          if (m.status === "killed") {
+            reapedPids.push(m.process.pid);
+          }
+        }
+        return { reapedPids };
+      },
+      startListeners: async ({ safeMode }) => {
+        commandQueue = new CommandQueue({ mainDb, eventSink });
+        wsGateway = new WsGateway({
+          epoch,
+          mainDb,
+          commandQueue,
+          host,
+          port: requestedPort,
+          safeMode,
+          ...(options.streamFlushIntervalMs !== undefined
+            ? { streamFlushIntervalMs: options.streamFlushIntervalMs }
+            : {}),
+          ...(options.bufferedAmountHighWaterMark !== undefined
+            ? { bufferedAmountHighWaterMark: options.bufferedAmountHighWaterMark }
+            : {}),
+          ...(options.maxStreamChunkChars !== undefined
+            ? { maxStreamChunkChars: options.maxStreamChunkChars }
+            : {}),
+        });
+        commandQueue.setInflightMessagesProvider((turnId) =>
+          wsGateway!.getInflightMessagesForTurn(turnId),
+        );
+
+        sessionManager = new SessionManager({
+          mainDb,
+          journalDb,
+          commandQueue,
+          wsGateway,
+          gitCheckpoint,
+          ...(options.shimPath !== undefined ? { shimPath: options.shimPath } : {}),
+          ...(options.engineSpecs !== undefined ? { engineSpecs: options.engineSpecs } : {}),
+          ...(options.createSpawner !== undefined
+            ? { createSpawner: options.createSpawner }
+            : {}),
+          ...(options.env !== undefined ? { env: options.env } : {}),
+          ...(options.promptTimeoutMs !== undefined
+            ? { promptTimeoutMs: options.promptTimeoutMs }
+            : {}),
+          ...(options.initTimeoutMs !== undefined
+            ? { initTimeoutMs: options.initTimeoutMs }
+            : {}),
+        });
+
+        await wsGateway.start();
+
+        if (controlSockPath !== null) {
+          controlServer = await startControlSocket(controlSockPath, () => ({
+            ok: true,
+            epoch,
+            port: wsGateway?.port,
+            safeMode,
+          }));
+        }
+      },
+    });
+
+    if (recoveryReport.abortedAlreadyRunning) {
+      journalDb.close();
+      mainDb.close();
+      throw new ServerAlreadyRunningError(lockPath);
+    }
+
+    // Clear the clean-shutdown flag while daemon is running so an abrupt SIGKILL is detected next boot
+    await rm(cleanShutdownFlagPath, { force: true });
+
+    const finalQueue = commandQueue!;
+    const finalWs = wsGateway!;
+    const finalSessionManager = sessionManager!;
+
+    let stopped = false;
+
+    const cleanupSocketsAndLock = async (): Promise<void> => {
+      // Keep the Node event loop ref'd while waiting on unref'd native lock/shim teardown promises
+      const keepAlive = setInterval(() => {}, 60_000);
+      try {
+        if (controlServer) {
+          const srv = controlServer;
+          controlServer = null;
+          await new Promise<void>((resolve) => {
+            srv.close(() => resolve());
+          });
+        }
+        if (controlSockPath && existsSync(controlSockPath)) {
+          await rm(controlSockPath, { force: true });
+        }
+        await finalWs.close();
+        journalDb.close();
+        mainDb.close();
+        if (fileLock) {
+          const lock = fileLock;
+          fileLock = null;
+          await lock.release();
+        }
+      } finally {
+        clearInterval(keepAlive);
+      }
+    };
+
+    const shutdown = async (): Promise<void> => {
+      if (stopped) {
+        return;
+      }
+      stopped = true;
+      await finalSessionManager.gracefulShutdown();
+      await writeFile(cleanShutdownFlagPath, `${Date.now()}\n`, "utf8");
+      await cleanupSocketsAndLock();
+    };
+
+    const simulateCrashForTest = async (): Promise<void> => {
+      if (stopped) {
+        return;
+      }
+      stopped = true;
+      await finalSessionManager.abortAllSessionsForTest();
+      await cleanupSocketsAndLock();
+    };
+
+    return {
+      epoch,
+      dataDir,
+      host,
+      port: finalWs.port,
+      wsUrl: finalWs.wsUrl,
+      controlSockPath,
+      recoveryReport,
+      mainDb,
+      journalDb,
+      eventSink,
+      gitCheckpoint,
+      commandQueue: finalQueue,
+      wsGateway: finalWs,
+      sessionManager: finalSessionManager,
+      shutdown,
+      simulateCrashForTest,
+    };
+  } catch (err) {
+    if (controlServer) {
+      await new Promise<void>((resolve) => {
+        controlServer?.close(() => resolve());
+      });
+    }
+    if (wsGateway) {
+      await (wsGateway as WsGateway).close().catch(() => undefined);
+    }
+    try {
+      journalDb.close();
+    } catch {
+      // ignore
+    }
+    try {
+      mainDb.close();
+    } catch {
+      // ignore
+    }
+    if (fileLock) {
+      await (fileLock as FileLockHandle).release().catch(() => undefined);
+    }
+    throw err;
+  }
+}

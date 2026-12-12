@@ -1,0 +1,277 @@
+export const MAIN_DB_SCHEMA_SQL = `
+-- 1. Event Sourcing & Outbox Core
+CREATE TABLE IF NOT EXISTS command_receipts (
+  command_id TEXT PRIMARY KEY,
+  command_type TEXT NOT NULL,
+  result_seq INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS event_log (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_id TEXT NOT NULL UNIQUE,
+  project_id TEXT NOT NULL,
+  repo_id TEXT,
+  aggregate_kind TEXT NOT NULL,
+  aggregate_id TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  event_version INTEGER NOT NULL DEFAULT 1,
+  command_id TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_event_log_project_seq ON event_log(project_id, seq);
+
+CREATE TABLE IF NOT EXISTS blobs (
+  sha256 TEXT PRIMARY KEY,
+  byte_length INTEGER NOT NULL,
+  mime_type TEXT NOT NULL,
+  content BLOB NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS outbox (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  effect_type TEXT NOT NULL,
+  idempotency_class TEXT NOT NULL CHECK (idempotency_class IN ('idempotent', 'at-most-once')),
+  payload_json TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'processing', 'done', 'failed', 'abandoned')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  created_seq INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox(status, created_seq);
+
+-- 2. Projects & Multi-Repository Projections (Phase 1 behavior enforces N=1)
+CREATE TABLE IF NOT EXISTS projects (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  default_coordinator_engine TEXT NOT NULL,
+  default_worker_engine TEXT NOT NULL,
+  auto_failover_enabled INTEGER NOT NULL DEFAULT 0,
+  max_concurrent_workers INTEGER NOT NULL DEFAULT 4,
+  max_autonomous_turns INTEGER NOT NULL DEFAULT 6,
+  worktree_setup_script TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_repositories (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  root_path TEXT NOT NULL,
+  default_base_branch TEXT NOT NULL,
+  is_primary INTEGER NOT NULL DEFAULT 1
+);
+
+-- 3. Threads, Worktrees, Engine Sessions & Turns
+CREATE TABLE IF NOT EXISTS threads (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  role TEXT NOT NULL CHECK (role IN ('coordinator', 'worker')),
+  origin TEXT NOT NULL CHECK (origin IN ('primary', 'spawned', 'btw', 'fork', 'arena')),
+  arena_group_id TEXT,
+  parent_thread_id TEXT,
+  fork_from_seq INTEGER,
+  title TEXT NOT NULL,
+  preferred_engine TEXT NOT NULL,
+  preferred_model TEXT,
+  preferred_effort TEXT,
+  status TEXT NOT NULL CHECK (status IN (
+    'idle', 'queued', 'running', 'awaiting_permission',
+    'reminded', 'needs_input', 'blocked', 'completed', 'failed', 'archived'
+  )),
+  remind_at INTEGER,
+  finish_summary TEXT,
+  finish_next_steps TEXT,
+  latest_checkpoint_summary TEXT,
+  latest_checkpoint_ref TEXT,
+  conflict_thread_ids_json TEXT NOT NULL DEFAULT '[]',
+  revision INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS thread_worktrees (
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  repo_id TEXT NOT NULL REFERENCES project_repositories(id),
+  worktree_path TEXT NOT NULL,
+  branch_name TEXT,
+  base_branch TEXT NOT NULL,
+  base_commit TEXT NOT NULL,
+  PRIMARY KEY (thread_id, repo_id)
+);
+
+CREATE TABLE IF NOT EXISTS engine_sessions (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  engine TEXT NOT NULL,
+  acp_session_id TEXT,
+  generation INTEGER NOT NULL,
+  synced_through_seq INTEGER NOT NULL DEFAULT 0,
+  contract_version_injected INTEGER,
+  context_version_injected INTEGER,
+  cli_version TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('active', 'superseded', 'expired', 'crashed')),
+  created_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_engine_sessions_gen ON engine_sessions(thread_id, generation);
+
+CREATE TABLE IF NOT EXISTS turns (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  engine_session_id TEXT REFERENCES engine_sessions(id),
+  trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('user', 'inbox', 'handover', 'subscription', 'finish_nudge')),
+  trust_level TEXT NOT NULL CHECK (trust_level IN ('trusted', 'untrusted')),
+  status TEXT NOT NULL CHECK (status IN ('requested', 'dispatched', 'streaming', 'completed', 'failed', 'interrupted')),
+  preamble_blob_sha256 TEXT REFERENCES blobs(sha256),
+  start_checkpoint_ref TEXT,
+  end_checkpoint_ref TEXT,
+  error_kind TEXT,
+  error_detail TEXT,
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER
+);
+
+-- 4. Timeline Items & Permissions
+CREATE TABLE IF NOT EXISTS messages (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  turn_id TEXT NOT NULL REFERENCES turns(id),
+  role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'thought')),
+  status TEXT NOT NULL CHECK (status IN ('streaming', 'complete', 'interrupted')),
+  text TEXT NOT NULL DEFAULT '',
+  ordinal INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_thread_ord ON messages(thread_id, ordinal);
+
+CREATE TABLE IF NOT EXISTS tool_calls (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  turn_id TEXT NOT NULL REFERENCES turns(id),
+  acp_tool_call_id TEXT NOT NULL,
+  tool_name TEXT NOT NULL,
+  tool_kind TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed', 'cancelled')),
+  input_summary TEXT NOT NULL,
+  output_blob_sha256 TEXT REFERENCES blobs(sha256),
+  ordinal INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS permissions (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  turn_id TEXT NOT NULL REFERENCES turns(id),
+  engine_generation INTEGER NOT NULL,
+  acp_request_id TEXT NOT NULL,
+  tool_name TEXT NOT NULL,
+  tool_kind TEXT NOT NULL,
+  input_summary TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied', 'cancelled', 'expired')),
+  created_at INTEGER NOT NULL,
+  resolved_at INTEGER
+);
+
+-- 5. Coordinator Durable Inbox
+CREATE TABLE IF NOT EXISTS coordinator_inbox (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  kind TEXT NOT NULL CHECK (kind IN (
+    'user_message', 'worker_finished', 'worker_failed', 'worker_question',
+    'btw_spawned', 'btw_finished', 'conflict', 'context_proposal', 'subscription', 'reminder'
+  )),
+  ref_id TEXT NOT NULL,
+  ref_rev INTEGER NOT NULL DEFAULT 0,
+  wakes INTEGER NOT NULL DEFAULT 1,
+  trust_level TEXT NOT NULL DEFAULT 'trusted',
+  status TEXT NOT NULL CHECK (status IN ('pending', 'delivered', 'superseded')),
+  delivered_turn_id TEXT REFERENCES turns(id),
+  created_seq INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_inbox_pending ON coordinator_inbox(thread_id, status, created_seq);
+
+-- 6. Shared Task Board & Shared Context
+CREATE TABLE IF NOT EXISTS tasks (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  title TEXT NOT NULL,
+  assigned_thread_id TEXT REFERENCES threads(id),
+  arena_group_id TEXT,
+  status TEXT NOT NULL CHECK (status IN ('queued', 'in_progress', 'review', 'merged', 'cancelled')),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS task_prs (
+  task_id TEXT NOT NULL REFERENCES tasks(id),
+  repo_id TEXT NOT NULL REFERENCES project_repositories(id),
+  pr_url TEXT NOT NULL,
+  PRIMARY KEY (task_id, repo_id)
+);
+
+CREATE TABLE IF NOT EXISTS shared_context_docs (
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  doc_name TEXT NOT NULL CHECK (doc_name IN ('goal', 'architecture', 'decisions', 'discoveries')),
+  version INTEGER NOT NULL DEFAULT 1,
+  sections_json TEXT NOT NULL DEFAULT '[]',
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (project_id, doc_name)
+);
+
+CREATE TABLE IF NOT EXISTS shared_context_entries (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  doc_name TEXT NOT NULL CHECK (doc_name IN ('decisions', 'discoveries')),
+  author_role TEXT NOT NULL,
+  source_thread_id TEXT,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  version_added INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS shared_context_proposals (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  worker_thread_id TEXT NOT NULL REFERENCES threads(id),
+  target_doc TEXT NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'rejected')),
+  created_at INTEGER NOT NULL
+);
+
+-- 7. Subscriptions & Subprocess Reaper Tracking
+CREATE TABLE IF NOT EXISTS subscriptions (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  source TEXT NOT NULL CHECK (source IN ('github_pr', 'github_ci', 'slack', 'cron')),
+  config_json TEXT NOT NULL,
+  cursor_state_json TEXT,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS processes (
+  pid INTEGER PRIMARY KEY,
+  pgid INTEGER NOT NULL,
+  start_time TEXT NOT NULL,
+  thread_id TEXT NOT NULL,
+  engine TEXT NOT NULL,
+  recorded_at INTEGER NOT NULL
+);
+`;
+
+export const JOURNAL_DB_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS inflight_messages (
+  message_id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL,
+  turn_id TEXT NOT NULL,
+  text TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+`;

@@ -1,0 +1,809 @@
+import type Database from "better-sqlite3";
+import type {
+  DomainEvent,
+  OutboxEffect,
+  Permission,
+  ProjectionOp,
+  Thread,
+  ToolCallItem,
+  Turn,
+} from "@anyprojects/contracts";
+import type { MainDb, StoredEventRow } from "./main-db.js";
+
+export interface EventUpcaster<TIn = unknown, TOut = unknown> {
+  readonly eventType: string;
+  readonly fromVersion: number;
+  readonly toVersion: number;
+  readonly upcast: (payload: TIn) => TOut;
+}
+
+export interface UpcastResult {
+  readonly eventVersion: number;
+  readonly payload: unknown;
+}
+
+/**
+ * Forward-compatible event_version upcaster registry for durable event_log rows.
+ */
+export class EventUpcasterRegistry {
+  private readonly upcasters = new Map<string, Map<number, EventUpcaster>>();
+
+  register<TIn = unknown, TOut = unknown>(upcaster: EventUpcaster<TIn, TOut>): this {
+    if (upcaster.toVersion <= upcaster.fromVersion) {
+      throw new RangeError(
+        `Upcaster for ${upcaster.eventType} must strictly increase version (${upcaster.fromVersion} -> ${upcaster.toVersion})`,
+      );
+    }
+    let byVersion = this.upcasters.get(upcaster.eventType);
+    if (!byVersion) {
+      byVersion = new Map();
+      this.upcasters.set(upcaster.eventType, byVersion);
+    }
+    if (byVersion.has(upcaster.fromVersion)) {
+      throw new Error(
+        `Duplicate upcaster registered for ${upcaster.eventType} v${upcaster.fromVersion}`,
+      );
+    }
+    byVersion.set(upcaster.fromVersion, upcaster as EventUpcaster);
+    return this;
+  }
+
+  upcast(eventType: string, version: number, payload: unknown): UpcastResult {
+    const byVersion = this.upcasters.get(eventType);
+    if (!byVersion) {
+      return { eventVersion: version, payload };
+    }
+    let currentVersion = version;
+    let currentPayload = payload;
+    const visited = new Set<number>();
+    while (byVersion.has(currentVersion)) {
+      if (visited.has(currentVersion)) {
+        throw new Error(
+          `Cycle detected in event upcasters for ${eventType} at v${currentVersion}`,
+        );
+      }
+      visited.add(currentVersion);
+      const step = byVersion.get(currentVersion)!;
+      currentPayload = step.upcast(currentPayload);
+      currentVersion = step.toVersion;
+    }
+    return { eventVersion: currentVersion, payload: currentPayload };
+  }
+}
+
+export interface EventSinkCommitInput {
+  readonly commandId: string;
+  readonly commandType: string;
+  readonly projectId: string;
+  readonly events: readonly DomainEvent[];
+  readonly outboxEffects: readonly OutboxEffect[];
+  readonly now?: number;
+  /** Optional test hook invoked inside the transaction before commit to verify atomicity. */
+  readonly beforeCommitHook?: () => void;
+}
+
+export interface CommittedEventRecord {
+  readonly seq: number;
+  readonly event: DomainEvent;
+}
+
+export interface EventSinkCommitResult {
+  readonly duplicate: boolean;
+  readonly prevSeq: number;
+  readonly seq: number;
+  readonly events: readonly CommittedEventRecord[];
+  readonly ops: readonly ProjectionOp[];
+}
+
+export interface UpcastedStoredEvent extends Omit<StoredEventRow, "payloadJson"> {
+  readonly payload: unknown;
+}
+
+/**
+ * Atomic SQLite EventSink committing event_log + all projections + outbox + command_receipts
+ * in a single ACID transaction.
+ */
+export class EventSink {
+  private readonly db: MainDb;
+  private readonly upcasters: EventUpcasterRegistry;
+
+  private readonly stmtFindReceipt: Database.Statement;
+  private readonly stmtInsertReceipt: Database.Statement;
+  private readonly stmtMaxProjectSeq: Database.Statement;
+  private readonly stmtInsertEvent: Database.Statement;
+  private readonly stmtInsertOutbox: Database.Statement;
+
+  private readonly stmtInsertProject: Database.Statement;
+  private readonly stmtInsertRepo: Database.Statement;
+  private readonly stmtInsertThread: Database.Statement;
+  private readonly stmtUpdateThreadEngine: Database.Statement;
+  private readonly stmtUpdateThreadStatus: Database.Statement;
+  private readonly stmtSelectThread: Database.Statement;
+
+  private readonly stmtInsertTurn: Database.Statement;
+  private readonly stmtUpdateTurnDispatched: Database.Statement;
+  private readonly stmtUpdateTurnStreaming: Database.Statement;
+  private readonly stmtUpdateTurnCompleted: Database.Statement;
+  private readonly stmtUpdateTurnFailed: Database.Statement;
+  private readonly stmtUpdateTurnInterrupted: Database.Statement;
+  private readonly stmtSelectTurn: Database.Statement;
+
+  private readonly stmtInsertMessage: Database.Statement;
+  private readonly stmtUpdateMessageComplete: Database.Statement;
+  private readonly stmtUpdateMessageInterrupted: Database.Statement;
+
+  private readonly stmtInsertToolCall: Database.Statement;
+  private readonly stmtUpdateToolCallCompleted: Database.Statement;
+  private readonly stmtSelectToolCall: Database.Statement;
+
+  private readonly stmtInsertPermission: Database.Statement;
+  private readonly stmtUpdatePermissionStatus: Database.Statement;
+  private readonly stmtSelectPermission: Database.Statement;
+
+  constructor(mainDb: MainDb, upcasters = new EventUpcasterRegistry()) {
+    this.db = mainDb;
+    this.upcasters = upcasters;
+
+    const w = this.db.writer;
+    this.stmtFindReceipt = w.prepare(
+      `SELECT result_seq FROM command_receipts WHERE command_id = ?`,
+    );
+    this.stmtInsertReceipt = w.prepare(
+      `INSERT INTO command_receipts (command_id, command_type, result_seq, created_at)
+       VALUES (?, ?, ?, ?)`,
+    );
+    this.stmtMaxProjectSeq = w.prepare(
+      `SELECT COALESCE(MAX(seq), 0) AS max_seq FROM event_log WHERE project_id = ?`,
+    );
+    this.stmtInsertEvent = w.prepare(
+      `INSERT INTO event_log
+         (event_id, project_id, repo_id, aggregate_kind, aggregate_id,
+          event_type, event_version, command_id, payload_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.stmtInsertOutbox = w.prepare(
+      `INSERT INTO outbox
+         (id, project_id, effect_type, idempotency_class, payload_json,
+          status, attempts, last_error, created_seq, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'pending', 0, NULL, ?, ?)`,
+    );
+
+    this.stmtInsertProject = w.prepare(
+      `INSERT INTO projects
+         (id, name, default_coordinator_engine, default_worker_engine,
+          auto_failover_enabled, max_concurrent_workers, max_autonomous_turns,
+          worktree_setup_script, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.stmtInsertRepo = w.prepare(
+      `INSERT INTO project_repositories
+         (id, project_id, root_path, default_base_branch, is_primary)
+       VALUES (?, ?, ?, ?, ?)`,
+    );
+    this.stmtInsertThread = w.prepare(
+      `INSERT INTO threads
+         (id, project_id, role, origin, arena_group_id, parent_thread_id,
+          fork_from_seq, title, preferred_engine, preferred_model, preferred_effort,
+          status, remind_at, finish_summary, finish_next_steps,
+          latest_checkpoint_summary, latest_checkpoint_ref, conflict_thread_ids_json,
+          revision, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.stmtUpdateThreadEngine = w.prepare(
+      `UPDATE threads
+       SET preferred_engine = ?, preferred_model = ?, preferred_effort = ?,
+           revision = revision + 1, updated_at = ?
+       WHERE id = ?`,
+    );
+    this.stmtUpdateThreadStatus = w.prepare(
+      `UPDATE threads
+       SET status = ?, revision = revision + 1, updated_at = ?
+       WHERE id = ?`,
+    );
+    this.stmtSelectThread = w.prepare(`SELECT * FROM threads WHERE id = ?`);
+
+    this.stmtInsertTurn = w.prepare(
+      `INSERT INTO turns
+         (id, thread_id, engine_session_id, trigger_kind, trust_level, status,
+          preamble_blob_sha256, start_checkpoint_ref, end_checkpoint_ref,
+          error_kind, error_detail, started_at, ended_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.stmtUpdateTurnDispatched = w.prepare(
+      `UPDATE turns
+       SET status = 'dispatched', engine_session_id = ?,
+           start_checkpoint_ref = ?, preamble_blob_sha256 = ?
+       WHERE id = ?`,
+    );
+    this.stmtUpdateTurnStreaming = w.prepare(
+      `UPDATE turns SET status = 'streaming' WHERE id = ?`,
+    );
+    this.stmtUpdateTurnCompleted = w.prepare(
+      `UPDATE turns
+       SET status = 'completed', end_checkpoint_ref = ?, ended_at = ?
+       WHERE id = ?`,
+    );
+    this.stmtUpdateTurnFailed = w.prepare(
+      `UPDATE turns
+       SET status = 'failed', error_kind = ?, error_detail = ?,
+           end_checkpoint_ref = ?, ended_at = ?
+       WHERE id = ?`,
+    );
+    this.stmtUpdateTurnInterrupted = w.prepare(
+      `UPDATE turns
+       SET status = 'interrupted', error_detail = ?, ended_at = ?
+       WHERE id = ?`,
+    );
+    this.stmtSelectTurn = w.prepare(`SELECT * FROM turns WHERE id = ?`);
+
+    this.stmtInsertMessage = w.prepare(
+      `INSERT INTO messages
+         (id, thread_id, turn_id, role, status, text, ordinal, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.stmtUpdateMessageComplete = w.prepare(
+      `UPDATE messages SET status = 'complete', text = ? WHERE id = ?`,
+    );
+    this.stmtUpdateMessageInterrupted = w.prepare(
+      `UPDATE messages SET status = 'interrupted', text = ? WHERE id = ?`,
+    );
+
+    this.stmtInsertToolCall = w.prepare(
+      `INSERT INTO tool_calls
+         (id, thread_id, turn_id, acp_tool_call_id, tool_name, tool_kind,
+          status, input_summary, output_blob_sha256, ordinal, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.stmtUpdateToolCallCompleted = w.prepare(
+      `UPDATE tool_calls SET status = ?, output_blob_sha256 = ? WHERE id = ?`,
+    );
+    this.stmtSelectToolCall = w.prepare(`SELECT * FROM tool_calls WHERE id = ?`);
+
+    this.stmtInsertPermission = w.prepare(
+      `INSERT INTO permissions
+         (id, thread_id, turn_id, engine_generation, acp_request_id,
+          tool_name, tool_kind, input_summary, status, created_at, resolved_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.stmtUpdatePermissionStatus = w.prepare(
+      `UPDATE permissions SET status = ?, resolved_at = ? WHERE id = ?`,
+    );
+    this.stmtSelectPermission = w.prepare(`SELECT * FROM permissions WHERE id = ?`);
+  }
+
+  get upcasterRegistry(): EventUpcasterRegistry {
+    return this.upcasters;
+  }
+
+  commit(input: EventSinkCommitInput): EventSinkCommitResult {
+    const now = input.now ?? Date.now();
+
+    const runTx = this.db.writer.transaction((): EventSinkCommitResult => {
+      const existingReceipt = this.stmtFindReceipt.get(input.commandId) as
+        | { result_seq: number }
+        | undefined;
+      if (existingReceipt) {
+        return {
+          duplicate: true,
+          prevSeq: existingReceipt.result_seq,
+          seq: existingReceipt.result_seq,
+          events: [],
+          ops: [],
+        };
+      }
+
+      const prevSeqRow = this.stmtMaxProjectSeq.get(input.projectId) as
+        | { max_seq: number }
+        | undefined;
+      const prevSeq = prevSeqRow?.max_seq ?? 0;
+
+      const committedEvents: CommittedEventRecord[] = [];
+      const ops: ProjectionOp[] = [];
+      let lastSeq = prevSeq;
+
+      for (const event of input.events) {
+        const info = this.stmtInsertEvent.run(
+          event.eventId,
+          event.projectId,
+          event.repoId,
+          event.aggregateKind,
+          event.aggregateId,
+          event.eventType,
+          event.eventVersion,
+          event.commandId,
+          JSON.stringify(event.payload),
+          event.createdAt,
+        );
+        const seq = Number(info.lastInsertRowid);
+        lastSeq = seq;
+        committedEvents.push({ seq, event });
+        this.applyProjectionAndCollectOps(event, ops);
+      }
+
+      for (const effect of input.outboxEffects) {
+        const effectId = effect.id;
+        if (
+          effect.effectType === "START_TURN" &&
+          (effect.idempotencyClass as string) !== "at-most-once"
+        ) {
+          throw new Error(
+            `Invariant violation: START_TURN outbox effect ${effectId} must have idempotencyClass 'at-most-once'`,
+          );
+        }
+        this.stmtInsertOutbox.run(
+          effect.id,
+          effect.projectId,
+          effect.effectType,
+          effect.idempotencyClass,
+          JSON.stringify(effect.payload),
+          lastSeq,
+          now,
+        );
+      }
+
+      this.stmtInsertReceipt.run(input.commandId, input.commandType, lastSeq, now);
+
+      if (input.beforeCommitHook) {
+        input.beforeCommitHook();
+      }
+
+      return {
+        duplicate: false,
+        prevSeq,
+        seq: lastSeq,
+        events: committedEvents,
+        ops,
+      };
+    });
+
+    return runTx();
+  }
+
+  readUpcastedEvents(projectId: string, afterSeq = 0): UpcastedStoredEvent[] {
+    const rawEvents = this.db.readEventsSince(projectId, afterSeq);
+    return rawEvents.map((row) => {
+      const parsedPayload: unknown = JSON.parse(row.payloadJson);
+      const upcasted = this.upcasters.upcast(
+        row.eventType,
+        row.eventVersion,
+        parsedPayload,
+      );
+      return {
+        seq: row.seq,
+        eventId: row.eventId,
+        projectId: row.projectId,
+        repoId: row.repoId,
+        aggregateKind: row.aggregateKind,
+        aggregateId: row.aggregateId,
+        eventType: row.eventType,
+        eventVersion: upcasted.eventVersion,
+        commandId: row.commandId,
+        createdAt: row.createdAt,
+        payload: upcasted.payload,
+      };
+    });
+  }
+
+  private readThreadProjection(threadId: string): Thread | null {
+    const row = this.stmtSelectThread.get(threadId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) {
+      return null;
+    }
+    let conflictThreadIds: string[] = [];
+    try {
+      const parsed: unknown = JSON.parse(String(row.conflict_thread_ids_json ?? "[]"));
+      if (Array.isArray(parsed)) {
+        conflictThreadIds = parsed.filter((v): v is string => typeof v === "string");
+      }
+    } catch {
+      conflictThreadIds = [];
+    }
+    return {
+      id: String(row.id),
+      projectId: String(row.project_id),
+      role: row.role as Thread["role"],
+      origin: row.origin as Thread["origin"],
+      arenaGroupId: (row.arena_group_id as string | null) ?? null,
+      parentThreadId: (row.parent_thread_id as string | null) ?? null,
+      forkFromSeq: (row.fork_from_seq as number | null) ?? null,
+      title: String(row.title),
+      preferredEngine: row.preferred_engine as Thread["preferredEngine"],
+      preferredModel: (row.preferred_model as string | null) ?? null,
+      preferredEffort: (row.preferred_effort as string | null) ?? null,
+      status: row.status as Thread["status"],
+      remindAt: (row.remind_at as number | null) ?? null,
+      finishSummary: (row.finish_summary as string | null) ?? null,
+      finishNextSteps: (row.finish_next_steps as string | null) ?? null,
+      latestCheckpointSummary: (row.latest_checkpoint_summary as string | null) ?? null,
+      latestCheckpointRef: (row.latest_checkpoint_ref as string | null) ?? null,
+      conflictThreadIds,
+      revision: Number(row.revision),
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  private readTurnProjection(turnId: string): Turn | null {
+    const row = this.stmtSelectTurn.get(turnId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) {
+      return null;
+    }
+    return {
+      id: String(row.id),
+      threadId: String(row.thread_id),
+      engineSessionId: (row.engine_session_id as string | null) ?? null,
+      triggerKind: row.trigger_kind as Turn["triggerKind"],
+      trustLevel: row.trust_level as Turn["trustLevel"],
+      status: row.status as Turn["status"],
+      preambleBlobSha256: (row.preamble_blob_sha256 as string | null) ?? null,
+      startCheckpointRef: (row.start_checkpoint_ref as string | null) ?? null,
+      endCheckpointRef: (row.end_checkpoint_ref as string | null) ?? null,
+      errorKind: (row.error_kind as string | null) ?? null,
+      errorDetail: (row.error_detail as string | null) ?? null,
+      startedAt: Number(row.started_at),
+      endedAt: (row.ended_at as number | null) ?? null,
+    };
+  }
+
+  private readToolCallProjection(toolCallId: string): ToolCallItem | null {
+    const row = this.stmtSelectToolCall.get(toolCallId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) {
+      return null;
+    }
+    return {
+      kind: "toolCall",
+      id: String(row.id),
+      threadId: String(row.thread_id),
+      turnId: String(row.turn_id),
+      acpToolCallId: String(row.acp_tool_call_id),
+      toolName: String(row.tool_name),
+      toolKind: String(row.tool_kind),
+      status: row.status as ToolCallItem["status"],
+      inputSummary: String(row.input_summary),
+      outputBlobSha256: (row.output_blob_sha256 as string | null) ?? null,
+      ordinal: Number(row.ordinal),
+      createdAt: Number(row.created_at),
+    };
+  }
+
+  private readPermissionProjection(permissionId: string): Permission | null {
+    const row = this.stmtSelectPermission.get(permissionId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) {
+      return null;
+    }
+    return {
+      id: String(row.id),
+      threadId: String(row.thread_id),
+      turnId: String(row.turn_id),
+      engineGeneration: Number(row.engine_generation),
+      acpRequestId: String(row.acp_request_id),
+      toolName: String(row.tool_name),
+      toolKind: String(row.tool_kind),
+      inputSummary: String(row.input_summary),
+      status: row.status as Permission["status"],
+      createdAt: Number(row.created_at),
+      resolvedAt: (row.resolved_at as number | null) ?? null,
+    };
+  }
+
+  private applyProjectionAndCollectOps(
+    event: DomainEvent,
+    ops: ProjectionOp[],
+  ): void {
+    switch (event.eventType) {
+      case "ProjectCreated": {
+        const { project, repository, primaryThread } = event.payload;
+        this.stmtInsertProject.run(
+          project.id,
+          project.name,
+          project.defaultCoordinatorEngine,
+          project.defaultWorkerEngine,
+          project.autoFailoverEnabled ? 1 : 0,
+          project.maxConcurrentWorkers,
+          project.maxAutonomousTurns,
+          project.worktreeSetupScript,
+          project.createdAt,
+          project.updatedAt,
+        );
+        this.stmtInsertRepo.run(
+          repository.id,
+          repository.projectId,
+          repository.rootPath,
+          repository.defaultBaseBranch,
+          repository.isPrimary ? 1 : 0,
+        );
+        this.insertThreadRow(primaryThread);
+        ops.push(
+          { op: "project.upserted", project, repository },
+          { op: "thread.upserted", thread: primaryThread },
+        );
+        break;
+      }
+
+      case "ThreadCreated": {
+        this.insertThreadRow(event.payload.thread);
+        ops.push({ op: "thread.upserted", thread: event.payload.thread });
+        break;
+      }
+
+      case "ThreadEngineSwitched": {
+        this.stmtUpdateThreadEngine.run(
+          event.payload.engine,
+          event.payload.model,
+          event.payload.effort,
+          event.createdAt,
+          event.payload.threadId,
+        );
+        const updated = this.readThreadProjection(event.payload.threadId);
+        if (updated) {
+          ops.push({ op: "thread.upserted", thread: updated });
+        }
+        break;
+      }
+
+      case "ThreadStatusChanged": {
+        this.stmtUpdateThreadStatus.run(
+          event.payload.status,
+          event.createdAt,
+          event.payload.threadId,
+        );
+        const updated = this.readThreadProjection(event.payload.threadId);
+        if (updated) {
+          ops.push({ op: "thread.upserted", thread: updated });
+        }
+        break;
+      }
+
+      case "TurnRequested": {
+        const { turn } = event.payload;
+        this.stmtInsertTurn.run(
+          turn.id,
+          turn.threadId,
+          turn.engineSessionId,
+          turn.triggerKind,
+          turn.trustLevel,
+          turn.status,
+          turn.preambleBlobSha256,
+          turn.startCheckpointRef,
+          turn.endCheckpointRef,
+          turn.errorKind,
+          turn.errorDetail,
+          turn.startedAt,
+          turn.endedAt,
+        );
+        ops.push({ op: "turn.upserted", turn });
+        break;
+      }
+
+      case "TurnDispatched": {
+        this.stmtUpdateTurnDispatched.run(
+          event.payload.engineSessionId,
+          event.payload.startCheckpointRef,
+          event.payload.preambleBlobSha256,
+          event.payload.turnId,
+        );
+        const updated = this.readTurnProjection(event.payload.turnId);
+        if (updated) {
+          ops.push({ op: "turn.upserted", turn: updated });
+        }
+        break;
+      }
+
+      case "TurnStreaming": {
+        this.stmtUpdateTurnStreaming.run(event.payload.turnId);
+        const updated = this.readTurnProjection(event.payload.turnId);
+        if (updated) {
+          ops.push({ op: "turn.upserted", turn: updated });
+        }
+        break;
+      }
+
+      case "TurnCompleted": {
+        this.stmtUpdateTurnCompleted.run(
+          event.payload.endCheckpointRef,
+          event.payload.endedAt,
+          event.payload.turnId,
+        );
+        const updated = this.readTurnProjection(event.payload.turnId);
+        if (updated) {
+          ops.push({ op: "turn.upserted", turn: updated });
+        }
+        break;
+      }
+
+      case "TurnFailed": {
+        this.stmtUpdateTurnFailed.run(
+          event.payload.errorKind,
+          event.payload.errorDetail,
+          event.payload.endCheckpointRef,
+          event.payload.endedAt,
+          event.payload.turnId,
+        );
+        const updated = this.readTurnProjection(event.payload.turnId);
+        if (updated) {
+          ops.push({ op: "turn.upserted", turn: updated });
+        }
+        break;
+      }
+
+      case "TurnInterrupted": {
+        this.stmtUpdateTurnInterrupted.run(
+          event.payload.reason,
+          event.payload.endedAt,
+          event.payload.turnId,
+        );
+        const updated = this.readTurnProjection(event.payload.turnId);
+        if (updated) {
+          ops.push({ op: "turn.upserted", turn: updated });
+        }
+        break;
+      }
+
+      case "MessageStarted": {
+        const { item, ordinal } = event.payload;
+        this.stmtInsertMessage.run(
+          item.id,
+          item.threadId,
+          item.turnId,
+          item.role,
+          item.status,
+          item.text,
+          ordinal,
+          item.createdAt ?? event.createdAt,
+        );
+        ops.push({ op: "message.started", item: { ...item, ordinal } });
+        break;
+      }
+
+      case "MessageCompleted": {
+        this.stmtUpdateMessageComplete.run(
+          event.payload.text,
+          event.payload.messageId,
+        );
+        ops.push({
+          op: "message.completed",
+          id: event.payload.messageId,
+          len: event.payload.length,
+        });
+        break;
+      }
+
+      case "MessageInterrupted": {
+        this.stmtUpdateMessageInterrupted.run(
+          event.payload.text,
+          event.payload.messageId,
+        );
+        ops.push({
+          op: "message.interrupted",
+          id: event.payload.messageId,
+          text: event.payload.text,
+        });
+        break;
+      }
+
+      case "ToolCallStarted": {
+        const { item, ordinal } = event.payload;
+        this.stmtInsertToolCall.run(
+          item.id,
+          item.threadId,
+          item.turnId,
+          item.acpToolCallId,
+          item.toolName,
+          item.toolKind,
+          item.status,
+          item.inputSummary,
+          item.outputBlobSha256,
+          ordinal,
+          item.createdAt ?? event.createdAt,
+        );
+        ops.push({ op: "toolCall.upserted", item: { ...item, ordinal } });
+        break;
+      }
+
+      case "ToolCallCompleted": {
+        this.stmtUpdateToolCallCompleted.run(
+          event.payload.status,
+          event.payload.outputBlobSha256,
+          event.payload.toolCallId,
+        );
+        const updated = this.readToolCallProjection(event.payload.toolCallId);
+        if (updated) {
+          ops.push({ op: "toolCall.upserted", item: updated });
+        }
+        break;
+      }
+
+      case "PermissionRequested": {
+        const { permission } = event.payload;
+        this.stmtInsertPermission.run(
+          permission.id,
+          permission.threadId,
+          permission.turnId,
+          permission.engineGeneration,
+          permission.acpRequestId,
+          permission.toolName,
+          permission.toolKind,
+          permission.inputSummary,
+          permission.status,
+          permission.createdAt,
+          permission.resolvedAt,
+        );
+        ops.push({ op: "permission.upserted", permission });
+        break;
+      }
+
+      case "PermissionResolved": {
+        this.stmtUpdatePermissionStatus.run(
+          event.payload.decision,
+          event.payload.resolvedAt,
+          event.payload.permissionId,
+        );
+        const updated = this.readPermissionProjection(event.payload.permissionId);
+        if (updated) {
+          ops.push({ op: "permission.upserted", permission: updated });
+        }
+        break;
+      }
+
+      case "PermissionCancelled": {
+        this.stmtUpdatePermissionStatus.run(
+          "cancelled",
+          event.payload.resolvedAt,
+          event.payload.permissionId,
+        );
+        const updated = this.readPermissionProjection(event.payload.permissionId);
+        if (updated) {
+          ops.push({ op: "permission.upserted", permission: updated });
+        }
+        break;
+      }
+
+      case "PermissionExpired": {
+        this.stmtUpdatePermissionStatus.run(
+          "expired",
+          event.payload.resolvedAt,
+          event.payload.permissionId,
+        );
+        const updated = this.readPermissionProjection(event.payload.permissionId);
+        if (updated) {
+          ops.push({ op: "permission.upserted", permission: updated });
+        }
+        break;
+      }
+    }
+  }
+
+  private insertThreadRow(thread: Thread): void {
+    this.stmtInsertThread.run(
+      thread.id,
+      thread.projectId,
+      thread.role,
+      thread.origin,
+      thread.arenaGroupId,
+      thread.parentThreadId,
+      thread.forkFromSeq,
+      thread.title,
+      thread.preferredEngine,
+      thread.preferredModel,
+      thread.preferredEffort,
+      thread.status,
+      thread.remindAt,
+      thread.finishSummary,
+      thread.finishNextSteps,
+      thread.latestCheckpointSummary,
+      thread.latestCheckpointRef,
+      JSON.stringify(thread.conflictThreadIds),
+      thread.revision,
+      thread.createdAt,
+      thread.updatedAt,
+    );
+  }
+}

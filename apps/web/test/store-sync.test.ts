@@ -1,0 +1,577 @@
+import type {
+  MessageItem,
+  Permission,
+  Project,
+  Thread,
+  WorkspaceProjectionSnapshot,
+} from "@anyprojects/contracts";
+import { describe, expect, it, vi } from "vitest";
+import { createWorkspaceStore } from "../src/store.js";
+
+function makeProject(id = "proj-1"): Project {
+  return {
+    id,
+    name: "AnyProjects",
+    defaultCoordinatorEngine: "claude",
+    defaultWorkerEngine: "codex",
+    autoFailoverEnabled: false,
+    maxConcurrentWorkers: 4,
+    maxAutonomousTurns: 6,
+    worktreeSetupScript: null,
+    createdAt: 1000,
+    updatedAt: 1000,
+  };
+}
+
+function makeThread(
+  id = "thread-coord",
+  projectId = "proj-1",
+  role: "coordinator" | "worker" = "coordinator",
+): Thread {
+  return {
+    id,
+    projectId,
+    role,
+    origin: role === "coordinator" ? "primary" : "spawned",
+    arenaGroupId: null,
+    parentThreadId: null,
+    forkFromSeq: null,
+    title: role === "coordinator" ? "Coordinator" : "Worker",
+    preferredEngine: role === "coordinator" ? "claude" : "codex",
+    preferredModel: null,
+    preferredEffort: null,
+    status: "idle",
+    remindAt: null,
+    finishSummary: null,
+    finishNextSteps: null,
+    latestCheckpointSummary: null,
+    latestCheckpointRef: null,
+    conflictThreadIds: [],
+    revision: 0,
+    createdAt: 1000,
+    updatedAt: 1000,
+  };
+}
+
+function makeSnapshot(
+  overrides: Partial<WorkspaceProjectionSnapshot> = {},
+): WorkspaceProjectionSnapshot {
+  const project = makeProject();
+  const thread = makeThread();
+  return {
+    projectId: project.id,
+    projects: { [project.id]: project },
+    repositories: {},
+    threads: { [thread.id]: thread },
+    turns: {},
+    permissions: {},
+    timeline: { [thread.id]: [] },
+    items: {},
+    safeMode: { active: false },
+    ...overrides,
+  };
+}
+
+function makeStreamingMessage(
+  id: string,
+  text = "",
+  threadId = "thread-coord",
+): MessageItem {
+  return {
+    kind: "message",
+    id,
+    threadId,
+    turnId: "turn-1",
+    role: "assistant",
+    status: "streaming",
+    text,
+  };
+}
+
+describe("Workspace SolidJS Store Sync Invariants", () => {
+  it("detects prevSeq gaps and triggers resubscribe without applying out-of-order ops, and drops duplicate seqs", () => {
+    const resubscribe = vi.fn();
+    const requestBody = vi.fn();
+    const store = createWorkspaceStore({ resubscribe, requestBody });
+
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "epoch-1",
+      seq: 5,
+      state: makeSnapshot(),
+    });
+
+    // Duplicate / stale seq <= 5 is ignored
+    const dupRes = store.onDelta({
+      t: "delta",
+      prevSeq: 4,
+      seq: 5,
+      ops: [
+        {
+          op: "message.started",
+          item: makeStreamingMessage("msg-stale", "stale"),
+        },
+      ],
+    });
+    expect(dupRes).toEqual({ action: "duplicate" });
+    expect(store.state.items["msg-stale"]).toBeUndefined();
+    expect(resubscribe).not.toHaveBeenCalled();
+
+    // Gap: prevSeq 6 !== store.seq (5) -> must trigger resubscribe and NOT apply ops
+    const gapRes = store.onDelta({
+      t: "delta",
+      prevSeq: 6,
+      seq: 7,
+      ops: [
+        {
+          op: "message.started",
+          item: makeStreamingMessage("msg-gap", "gap"),
+        },
+      ],
+    });
+    expect(gapRes).toEqual({ action: "gap_resubscribe" });
+    expect(resubscribe).toHaveBeenCalledTimes(1);
+    expect(store.state.seq).toBe(5);
+    expect(store.state.items["msg-gap"]).toBeUndefined();
+
+    // Exact contiguous delta prevSeq 5 -> seq 6 applies atomically
+    const okRes = store.onDelta({
+      t: "delta",
+      prevSeq: 5,
+      seq: 6,
+      ops: [
+        {
+          op: "message.started",
+          item: makeStreamingMessage("msg-ok", ""),
+        },
+      ],
+    });
+    expect(okRes).toEqual({ action: "applied", seq: 6 });
+    expect(store.state.seq).toBe(6);
+    expect(store.state.items["msg-ok"]).toBeDefined();
+    expect(store.state.timeline["thread-coord"]).toEqual(["msg-ok"]);
+  });
+
+  it("merges overlapping stream frames idempotently, respects UTF-16 lengths, and resubscribes on forward offset gaps", () => {
+    const resubscribe = vi.fn();
+    const requestBody = vi.fn();
+    const store = createWorkspaceStore(
+      { resubscribe, requestBody },
+      { isDocumentHidden: () => false },
+    );
+
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "epoch-1",
+      seq: 1,
+      state: makeSnapshot({
+        timeline: { "thread-coord": ["m1"] },
+        items: { m1: makeStreamingMessage("m1", "") },
+      }),
+    });
+
+    // Initial chunk with emoji (UTF-16 surrogate pair = length 2)
+    expect(
+      store.onStream({ t: "stream", mid: "m1", off: 0, text: "Hi 🚀" }),
+    ).toEqual({ action: "append", suffix: "Hi 🚀" });
+
+    // Current UTF-16 length is 5 ("Hi ".length = 3 + "🚀".length = 2)
+    expect((store.state.items["m1"] as MessageItem).text.length).toBe(5);
+
+    // Exact duplicate chunk -> noop
+    expect(
+      store.onStream({ t: "stream", mid: "m1", off: 0, text: "Hi 🚀" }),
+    ).toEqual({ action: "noop" });
+
+    // Overlapping chunk starting at offset 3 ("🚀" overlaps, " world" is new)
+    expect(
+      store.onStream({ t: "stream", mid: "m1", off: 3, text: "🚀 world" }),
+    ).toEqual({ action: "append", suffix: " world" });
+    expect((store.state.items["m1"] as MessageItem).text).toBe("Hi 🚀 world");
+
+    // Forward gap: offset 20 > have (11) -> triggers resubscribe
+    expect(
+      store.onStream({ t: "stream", mid: "m1", off: 20, text: "lost" }),
+    ).toEqual({ action: "resubscribe" });
+    expect(resubscribe).toHaveBeenCalledTimes(1);
+    expect((store.state.items["m1"] as MessageItem).text).toBe("Hi 🚀 world");
+  });
+
+  it("never replaces text on message.completed when length matches, requests body only on mismatch, and drops post-complete frames", () => {
+    const resubscribe = vi.fn();
+    const requestBody = vi.fn();
+    const store = createWorkspaceStore(
+      { resubscribe, requestBody },
+      { isDocumentHidden: () => false },
+    );
+
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "epoch-1",
+      seq: 10,
+      state: makeSnapshot({
+        timeline: { "thread-coord": ["m-exact", "m-mismatch"] },
+        items: {
+          "m-exact": makeStreamingMessage("m-exact", "Streamed output."),
+          "m-mismatch": makeStreamingMessage("m-mismatch", "Partial"),
+        },
+      }),
+    });
+
+    // Spy on text property setter on the item reference to prove zero-replace invariant
+    const exactItemBefore = store.state.items["m-exact"] as MessageItem;
+    const textBefore = exactItemBefore.text;
+
+    // 1. Exact length match: status flips to complete, text untouched, no requestBody
+    store.onDelta({
+      t: "delta",
+      prevSeq: 10,
+      seq: 11,
+      ops: [{ op: "message.completed", id: "m-exact", len: textBefore.length }],
+    });
+
+    const exactItemAfter = store.state.items["m-exact"] as MessageItem;
+    expect(exactItemAfter.status).toBe("complete");
+    expect(exactItemAfter.text).toBe(textBefore);
+    expect(requestBody).not.toHaveBeenCalled();
+
+    // 2. Post-complete stream and stream.reset frames are silently dropped
+    expect(
+      store.onStream({
+        t: "stream",
+        mid: "m-exact",
+        off: textBefore.length,
+        text: " late chunk",
+      }),
+    ).toEqual({ action: "noop" });
+    store.onStreamReset({
+      t: "stream.reset",
+      mid: "m-exact",
+      text: "clobbered text",
+    });
+    expect((store.state.items["m-exact"] as MessageItem).text).toBe(textBefore);
+
+    // 3. Length mismatch: status flips to complete AND requestBody is called, then onBody repairs
+    store.onDelta({
+      t: "delta",
+      prevSeq: 11,
+      seq: 12,
+      ops: [{ op: "message.completed", id: "m-mismatch", len: 20 }],
+    });
+    expect((store.state.items["m-mismatch"] as MessageItem).status).toBe("complete");
+    expect(requestBody).toHaveBeenCalledTimes(1);
+    expect(requestBody).toHaveBeenCalledWith("m-mismatch");
+
+    store.onBody({
+      t: "body",
+      mid: "m-mismatch",
+      text: "Partial + repaired!!",
+    });
+    expect((store.state.items["m-mismatch"] as MessageItem).text).toBe(
+      "Partial + repaired!!",
+    );
+  });
+
+  it("merges optimistic client ULID user messages atomically on delta/ack and rolls back on command.error", () => {
+    const store = createWorkspaceStore({
+      resubscribe: vi.fn(),
+      requestBody: vi.fn(),
+    });
+
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "epoch-1",
+      seq: 1,
+      state: makeSnapshot(),
+    });
+
+    // 1. Optimistic user prompt merged cleanly by server delta with same ULID
+    store.addOptimisticUserMessage({
+      commandId: "cmd-1",
+      threadId: "thread-coord",
+      turnId: "turn-1",
+      userMessageId: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      text: "Refactor auth middleware",
+    });
+
+    expect(store.state.timeline["thread-coord"]).toEqual([
+      "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+    ]);
+    expect(store.state.pendingCommands["cmd-1"]).toBeDefined();
+
+    // Server emits message.started with the same client ULID
+    store.onDelta({
+      t: "delta",
+      prevSeq: 1,
+      seq: 2,
+      ops: [
+        {
+          op: "message.started",
+          item: {
+            kind: "message",
+            id: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            threadId: "thread-coord",
+            turnId: "turn-1",
+            role: "user",
+            status: "complete",
+            text: "Refactor auth middleware",
+            ordinal: 1,
+          },
+        },
+      ],
+    });
+
+    // Zero duplicate timeline entry, pending command cleared
+    expect(store.state.timeline["thread-coord"]).toEqual([
+      "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+    ]);
+    expect((store.state.items["01ARZ3NDEKTSV4RRFFQ69G5FAV"] as MessageItem).ordinal).toBe(1);
+    expect(store.state.pendingCommands["cmd-1"]).toBeUndefined();
+
+    // Ack arrives after delta cleanly as a no-op
+    store.onCommandAck({
+      t: "command.ack",
+      commandId: "cmd-1",
+      seq: 2,
+      ok: true,
+    });
+    expect(store.state.timeline["thread-coord"]).toHaveLength(1);
+
+    // 2. Unconfirmed optimistic prompt rolls back on command.error
+    store.addOptimisticUserMessage({
+      commandId: "cmd-fail",
+      threadId: "thread-coord",
+      turnId: "turn-2",
+      userMessageId: "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+      text: "Rejected prompt",
+    });
+    expect(store.state.timeline["thread-coord"]).toHaveLength(2);
+
+    store.onCommandError({
+      t: "command.error",
+      commandId: "cmd-fail",
+      code: "THREAD_BUSY",
+      message: "Turn already in progress",
+    });
+
+    expect(store.state.timeline["thread-coord"]).toEqual([
+      "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+    ]);
+    expect(store.state.items["01ARZ3NDEKTSV4RRFFQ69G5FAW"]).toBeUndefined();
+    expect(store.state.lastError?.code).toBe("THREAD_BUSY");
+  });
+
+  it("resets stale state on epoch change while reconciling cleanly when epoch matches", () => {
+    const store = createWorkspaceStore({
+      resubscribe: vi.fn(),
+      requestBody: vi.fn(),
+    });
+
+    const workerThread = makeThread("thread-worker-1", "proj-1", "worker");
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "epoch-A",
+      seq: 10,
+      state: makeSnapshot({
+        threads: {
+          "thread-coord": makeThread("thread-coord"),
+          "thread-worker-1": workerThread,
+        },
+        timeline: {
+          "thread-coord": ["m-old"],
+          "thread-worker-1": [],
+        },
+        items: {
+          "m-old": makeStreamingMessage("m-old", "Before reconnect"),
+        },
+      }),
+    });
+
+    store.selectThread("thread-worker-1");
+    store.addOptimisticUserMessage({
+      commandId: "cmd-inflight",
+      threadId: "thread-worker-1",
+      turnId: "turn-opt",
+      userMessageId: "m-opt",
+      text: "Still sending",
+    });
+
+    // Same epoch snapshot -> reconcile preserves selectedThreadId & in-flight optimistic msg
+    const sameRes = store.onSnapshot({
+      t: "snapshot",
+      epoch: "epoch-A",
+      seq: 11,
+      state: makeSnapshot({
+        threads: {
+          "thread-coord": makeThread("thread-coord"),
+          "thread-worker-1": workerThread,
+        },
+        timeline: {
+          "thread-coord": ["m-old"],
+          "thread-worker-1": [],
+        },
+        items: {
+          "m-old": makeStreamingMessage("m-old", "Before reconnect + more"),
+        },
+      }),
+    });
+
+    expect(sameRes.reset).toBe(false);
+    expect(store.state.selectedThreadId).toBe("thread-worker-1");
+    expect(store.state.items["m-opt"]).toBeDefined();
+    expect((store.state.items["m-old"] as MessageItem).text).toBe(
+      "Before reconnect + more",
+    );
+
+    // Different epoch (daemon restart) -> full reset, drops stale items & pending commands
+    const resetRes = store.onSnapshot({
+      t: "snapshot",
+      epoch: "epoch-B",
+      seq: 20,
+      state: makeSnapshot({
+        timeline: { "thread-coord": ["m-new"] },
+        items: {
+          "m-new": {
+            ...makeStreamingMessage("m-new", "Recovered after restart"),
+            status: "interrupted",
+          },
+        },
+      }),
+    });
+
+    expect(resetRes.reset).toBe(true);
+    expect(store.state.epoch).toBe("epoch-B");
+    expect(store.state.seq).toBe(20);
+    expect(store.state.items["m-old"]).toBeUndefined();
+    expect(store.state.items["m-opt"]).toBeUndefined();
+    expect(store.state.pendingCommands["cmd-inflight"]).toBeUndefined();
+    expect(store.state.selectedThreadId).toBe("thread-coord");
+    expect((store.state.items["m-new"] as MessageItem).status).toBe("interrupted");
+  });
+
+  it("coalesces stream chunks while tab is hidden and flushes before message.completed or on rAF", () => {
+    let hidden = true;
+    const rafQueue: Array<() => void> = [];
+    const requestBody = vi.fn();
+
+    const store = createWorkspaceStore(
+      { resubscribe: vi.fn(), requestBody },
+      {
+        isDocumentHidden: () => hidden,
+        scheduleAnimationFrame: (cb) => {
+          rafQueue.push(cb);
+          return rafQueue.length;
+        },
+        cancelAnimationFrame: () => {},
+      },
+    );
+
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "epoch-1",
+      seq: 1,
+      state: makeSnapshot({
+        timeline: { "thread-coord": ["m1"] },
+        items: { m1: makeStreamingMessage("m1", "") },
+      }),
+    });
+
+    // While hidden, multiple chunks buffer into plain Map without mutating store
+    expect(
+      store.onStream({ t: "stream", mid: "m1", off: 0, text: "Hello " }),
+    ).toEqual({ action: "buffered", suffix: "Hello " });
+    expect(
+      store.onStream({ t: "stream", mid: "m1", off: 6, text: "world" }),
+    ).toEqual({ action: "buffered", suffix: "world" });
+    // Overlapping chunk while hidden is still idempotent
+    expect(
+      store.onStream({ t: "stream", mid: "m1", off: 8, text: "rld!" }),
+    ).toEqual({ action: "buffered", suffix: "!" });
+
+    expect((store.state.items["m1"] as MessageItem).text).toBe("");
+    expect(rafQueue).toHaveLength(1); // Only 1 rAF scheduled for all 3 chunks
+    expect(store.getHiddenBufferSize()).toBe(1);
+
+    // Firing rAF flushes coalesced buffer in one batch
+    rafQueue.shift()?.();
+    expect((store.state.items["m1"] as MessageItem).text).toBe("Hello world!");
+    expect(store.getHiddenBufferSize()).toBe(0);
+
+    // Now buffer another chunk while hidden, then receive message.completed delta before rAF fires
+    store.onStream({ t: "stream", mid: "m1", off: 12, text: " Done." });
+    expect((store.state.items["m1"] as MessageItem).text).toBe("Hello world!");
+
+    // onDelta MUST flush hidden buffer first so length (18) matches and NO requestBody is sent
+    store.onDelta({
+      t: "delta",
+      prevSeq: 1,
+      seq: 2,
+      ops: [{ op: "message.completed", id: "m1", len: 18 }],
+    });
+
+    expect((store.state.items["m1"] as MessageItem).text).toBe("Hello world! Done.");
+    expect((store.state.items["m1"] as MessageItem).status).toBe("complete");
+    expect(requestBody).not.toHaveBeenCalled();
+
+    hidden = false;
+    store.dispose();
+  });
+
+  it("applies permission and safeMode projection ops cleanly", () => {
+    const store = createWorkspaceStore({
+      resubscribe: vi.fn(),
+      requestBody: vi.fn(),
+    });
+
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "epoch-1",
+      seq: 1,
+      state: makeSnapshot(),
+    });
+
+    const perm: Permission = {
+      id: "perm-1",
+      threadId: "thread-coord",
+      turnId: "turn-1",
+      engineGeneration: 1,
+      acpRequestId: "req-1",
+      toolName: "Bash",
+      toolKind: "shell",
+      inputSummary: "pnpm test",
+      status: "pending",
+      createdAt: 2000,
+      resolvedAt: null,
+    };
+
+    store.onDelta({
+      t: "delta",
+      prevSeq: 1,
+      seq: 2,
+      ops: [
+        { op: "permission.upserted", permission: perm },
+        { op: "safeMode.changed", active: true, reason: "3 crashes in 5m" },
+      ],
+    });
+
+    expect(store.state.permissions["perm-1"]?.status).toBe("pending");
+    expect(store.state.safeMode).toEqual({
+      active: true,
+      reason: "3 crashes in 5m",
+    });
+
+    store.onDelta({
+      t: "delta",
+      prevSeq: 2,
+      seq: 3,
+      ops: [
+        {
+          op: "permission.upserted",
+          permission: { ...perm, status: "approved", resolvedAt: 2500 },
+        },
+      ],
+    });
+
+    expect(store.state.permissions["perm-1"]?.status).toBe("approved");
+  });
+});

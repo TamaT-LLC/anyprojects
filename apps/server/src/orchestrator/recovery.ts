@@ -1,0 +1,416 @@
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
+import { ulid } from "ulid";
+import type { SafeModeState } from "@anyprojects/contracts";
+import type { EventSink } from "../db/event-sink.js";
+import type { JournalDb } from "../db/journal-db.js";
+import type { MainDb, OutboxRow, ProcessRow } from "../db/main-db.js";
+import { GitCheckpointService } from "../git/checkpoint.js";
+import { decide } from "./state-machine.js";
+
+export const DEFAULT_CRASH_LOOP_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
+export const DEFAULT_CRASH_LOOP_THRESHOLD = 3;
+
+export interface CrashLoopEvaluation {
+  readonly safeMode: SafeModeState;
+  readonly recentCrashCount: number;
+  readonly recentCrashTimestamps: readonly number[];
+}
+
+export interface CrashHistoryStore {
+  loadTimestamps(): Promise<readonly number[]>;
+  saveTimestamps(timestamps: readonly number[]): Promise<void>;
+}
+
+export class MemoryCrashHistoryStore implements CrashHistoryStore {
+  private timestamps: number[];
+
+  constructor(initial: readonly number[] = []) {
+    this.timestamps = [...initial];
+  }
+
+  async loadTimestamps(): Promise<readonly number[]> {
+    return [...this.timestamps];
+  }
+
+  async saveTimestamps(timestamps: readonly number[]): Promise<void> {
+    this.timestamps = [...timestamps];
+  }
+}
+
+export class FileCrashHistoryStore implements CrashHistoryStore {
+  private readonly filePath: string;
+
+  constructor(filePath: string) {
+    this.filePath = filePath;
+  }
+
+  async loadTimestamps(): Promise<readonly number[]> {
+    try {
+      const raw = await readFile(this.filePath, "utf8");
+      const parsed: unknown = JSON.parse(raw);
+      if (
+        typeof parsed === "object" &&
+        parsed !== null &&
+        "crashTimestamps" in parsed &&
+        Array.isArray((parsed as { crashTimestamps: unknown }).crashTimestamps)
+      ) {
+        return (parsed as { crashTimestamps: unknown[] }).crashTimestamps.filter(
+          (v): v is number => typeof v === "number" && Number.isFinite(v),
+        );
+      }
+      return [];
+    } catch {
+      return [];
+    }
+  }
+
+  async saveTimestamps(timestamps: readonly number[]): Promise<void> {
+    await mkdir(dirname(this.filePath), { recursive: true });
+    const tmpPath = `${this.filePath}.tmp-${process.pid}-${Date.now()}`;
+    await writeFile(
+      tmpPath,
+      JSON.stringify({ crashTimestamps: timestamps }, null, 2),
+      "utf8",
+    );
+    await rename(tmpPath, this.filePath);
+  }
+}
+
+export class CrashLoopDetector {
+  private readonly store: CrashHistoryStore;
+  private readonly windowMs: number;
+  private readonly threshold: number;
+
+  constructor(
+    store: CrashHistoryStore,
+    options: {
+      readonly windowMs?: number;
+      readonly threshold?: number;
+    } = {},
+  ) {
+    this.store = store;
+    this.windowMs = options.windowMs ?? DEFAULT_CRASH_LOOP_WINDOW_MS;
+    this.threshold = options.threshold ?? DEFAULT_CRASH_LOOP_THRESHOLD;
+  }
+
+  async recordAbnormalExit(now = Date.now()): Promise<CrashLoopEvaluation> {
+    const existing = await this.store.loadTimestamps();
+    const cutoff = now - this.windowMs;
+    const pruned = [...existing.filter((ts) => ts >= cutoff && ts <= now), now];
+    await this.store.saveTimestamps(pruned);
+    return this.buildEvaluation(pruned);
+  }
+
+  async evaluate(now = Date.now()): Promise<CrashLoopEvaluation> {
+    const existing = await this.store.loadTimestamps();
+    const cutoff = now - this.windowMs;
+    const recent = existing.filter((ts) => ts >= cutoff && ts <= now);
+    if (recent.length !== existing.length) {
+      await this.store.saveTimestamps(recent);
+    }
+    return this.buildEvaluation(recent);
+  }
+
+  async reset(): Promise<void> {
+    await this.store.saveTimestamps([]);
+  }
+
+  private buildEvaluation(recent: readonly number[]): CrashLoopEvaluation {
+    const isSafeMode = recent.length >= this.threshold;
+    const safeMode: SafeModeState = isSafeMode
+      ? {
+          active: true,
+          reason: `Safe Mode enabled: ${recent.length} abnormal exits detected within the last ${Math.round(this.windowMs / 60_000)} minutes. Outbox workers and Subscriptions are paused.`,
+        }
+      : { active: false };
+    return {
+      safeMode,
+      recentCrashCount: recent.length,
+      recentCrashTimestamps: recent,
+    };
+  }
+}
+
+export interface LockHandle {
+  readonly acquired: boolean;
+  readonly release?: () => Promise<void> | void;
+}
+
+export interface ReaperResult {
+  readonly reapedPids: readonly number[];
+  readonly skippedPids?: readonly number[];
+}
+
+export interface StartupRecoveryDependencies {
+  readonly mainDb: MainDb;
+  readonly journalDb: JournalDb;
+  readonly eventSink: EventSink;
+  readonly gitCheckpoint?: GitCheckpointService;
+  readonly crashLoopDetector?: CrashLoopDetector;
+  /** Step 1: Acquire non-blocking exclusive flock on server.lock */
+  readonly acquireServerLock: () => Promise<LockHandle> | LockHandle;
+  /** Step 2: Reap orphan process groups verifying (pid, pgid, start_time) */
+  readonly reapOrphanProcesses?: (
+    processes: readonly ProcessRow[],
+  ) => Promise<ReaperResult> | ReaperResult;
+  /** Step 7: Start control.sock (0600) and 127.0.0.1:<port> listeners */
+  readonly startListeners?: (context: {
+    readonly safeMode: SafeModeState;
+    readonly resumableOutbox: readonly OutboxRow[];
+  }) => Promise<void> | void;
+  /** True when the previous daemon run exited abnormally (records a crash before step 6). */
+  readonly previousRunCrashed?: boolean;
+  readonly now?: () => number;
+  readonly nextId?: () => string;
+}
+
+export type RecoveryStepName =
+  | "1_acquire_lock"
+  | "2_reap_orphans"
+  | "3_cleanup_git_locks"
+  | "4_interrupt_inflight_turns"
+  | "5_expire_pending_permissions"
+  | "6_evaluate_safe_mode_and_outbox"
+  | "7_start_listeners";
+
+export interface StartupRecoveryReport {
+  readonly abortedAlreadyRunning: boolean;
+  readonly stepsExecuted: readonly RecoveryStepName[];
+  readonly lockHandle: LockHandle;
+  readonly reapedPids: readonly number[];
+  readonly prunedRepoIds: readonly string[];
+  readonly removedStaleLockPaths: readonly string[];
+  readonly interruptedTurnIds: readonly string[];
+  readonly promotedMessageIds: readonly string[];
+  readonly abandonedAtMostOnceOutboxCount: number;
+  readonly expiredPermissionIds: readonly string[];
+  readonly safeMode: SafeModeState;
+  readonly recentCrashCount: number;
+  readonly resumableOutbox: readonly OutboxRow[];
+  readonly listenersStarted: boolean;
+}
+
+/**
+ * Executes the strict 7-step startup recovery sequence defined in docs/02-backend-and-data-spec.md §1.3:
+ * 1. Acquire non-blocking flock(server.lock); abort immediately if already running.
+ * 2. Reap orphan process groups recorded in `processes` (verifying pid/pgid/start_time).
+ * 3. Run `git worktree prune` and clean stale `index.lock` inside managed worktrees only.
+ * 4. Transition `requested`/`dispatched`/`streaming` turns to `TurnInterrupted` (never re-sent),
+ *    promote `journal.db` text to `MessageInterrupted`, abandon `at-most-once` outbox rows,
+ *    and clear `journal.db`.
+ * 5. Expire all `pending` permissions to `PermissionExpired`.
+ * 6. Detect crash-loop (>= 3 abnormal exits in 5 min) -> Safe Mode (pause Outbox/Subscriptions);
+ *    otherwise collect only `idempotency_class = 'idempotent'` unfinished Outbox rows.
+ * 7. Start `control.sock` (0600) and `127.0.0.1:<port>` listeners.
+ */
+export async function runStartupRecovery(
+  deps: StartupRecoveryDependencies,
+): Promise<StartupRecoveryReport> {
+  const now = deps.now ?? (() => Date.now());
+  const nextId = deps.nextId ?? (() => ulid());
+  const gitService = deps.gitCheckpoint ?? new GitCheckpointService();
+  const crashDetector =
+    deps.crashLoopDetector ?? new CrashLoopDetector(new MemoryCrashHistoryStore());
+
+  const stepsExecuted: RecoveryStepName[] = [];
+
+  // Step 1: Acquire non-blocking exclusive server.lock
+  stepsExecuted.push("1_acquire_lock");
+  const lockHandle = await deps.acquireServerLock();
+  if (!lockHandle.acquired) {
+    return {
+      abortedAlreadyRunning: true,
+      stepsExecuted,
+      lockHandle,
+      reapedPids: [],
+      prunedRepoIds: [],
+      removedStaleLockPaths: [],
+      interruptedTurnIds: [],
+      promotedMessageIds: [],
+      abandonedAtMostOnceOutboxCount: 0,
+      expiredPermissionIds: [],
+      safeMode: { active: false },
+      recentCrashCount: 0,
+      resumableOutbox: [],
+      listenersStarted: false,
+    };
+  }
+
+  // Step 2: Reap orphan processes verifying (pid, pgid, start_time)
+  stepsExecuted.push("2_reap_orphans");
+  const recordedProcesses = deps.mainDb.listProcesses();
+  const reapedPids: number[] = [];
+  if (deps.reapOrphanProcesses) {
+    const reapRes = await deps.reapOrphanProcesses(recordedProcesses);
+    reapedPids.push(...reapRes.reapedPids);
+    for (const proc of recordedProcesses) {
+      deps.mainDb.deleteProcess(proc.pid);
+    }
+  } else {
+    for (const proc of recordedProcesses) {
+      deps.mainDb.deleteProcess(proc.pid);
+    }
+  }
+
+  // Step 3: Prune managed worktrees and remove stale index.lock inside managed worktrees only
+  stepsExecuted.push("3_cleanup_git_locks");
+  const repositories = deps.mainDb.listRepositories();
+  const worktrees = deps.mainDb.listThreadWorktrees();
+  const worktreesByRepo = new Map<string, string[]>();
+  for (const wt of worktrees) {
+    const list = worktreesByRepo.get(wt.repoId) ?? [];
+    list.push(wt.worktreePath);
+    worktreesByRepo.set(wt.repoId, list);
+  }
+
+  const prunedRepoIds: string[] = [];
+  const removedStaleLockPaths: string[] = [];
+  for (const repo of repositories) {
+    const managedPaths = worktreesByRepo.get(repo.id) ?? [];
+    const cleanupRes = await gitService.cleanupStaleLocks({
+      repoId: repo.id,
+      repoPath: repo.rootPath,
+      managedWorktreePaths: managedPaths,
+    });
+    if (cleanupRes.pruned) {
+      prunedRepoIds.push(repo.id);
+    }
+    removedStaleLockPaths.push(...cleanupRes.removedLockPaths);
+  }
+
+  // Step 4: Interrupt dispatched/streaming turns (NEVER re-send) & promote journal.db rows
+  stepsExecuted.push("4_interrupt_inflight_turns");
+  const inflightTurns = deps.mainDb.listInflightTurns();
+  const journalRows = deps.journalDb.listAll();
+  const journalByTurn = new Map<string, Array<{ messageId: string; text: string }>>();
+  for (const row of journalRows) {
+    const list = journalByTurn.get(row.turnId) ?? [];
+    list.push({ messageId: row.messageId, text: row.text });
+    journalByTurn.set(row.turnId, list);
+  }
+
+  let orchState = deps.mainDb.readOrchestratorState();
+  const interruptedTurnIds: string[] = [];
+  const promotedMessageIds: string[] = [];
+
+  for (const { turn, projectId } of inflightTurns) {
+    const inflightMessages = journalByTurn.get(turn.id) ?? [];
+    const commandId = `recovery:interrupt-turn:${turn.id}:${nextId()}`;
+    const decision = decide(
+      orchState,
+      {
+        type: "InterruptTurn",
+        projectId,
+        threadId: turn.threadId,
+        turnId: turn.id,
+        reason: "daemon_restarted",
+        inflightMessages,
+      },
+      { now: now(), commandId, nextId },
+    );
+
+    deps.eventSink.commit({
+      commandId,
+      commandType: "InterruptTurn",
+      projectId,
+      events: decision.events,
+      outboxEffects: decision.outboxEffects,
+      now: now(),
+    });
+
+    orchState = decision.nextState;
+    interruptedTurnIds.push(turn.id);
+    for (const ev of decision.events) {
+      if (ev.eventType === "MessageInterrupted") {
+        promotedMessageIds.push(ev.payload.messageId);
+      }
+    }
+  }
+
+  // Never retry at-most-once START_TURN outbox rows left over from a previous run
+  const abandonedAtMostOnceOutboxCount =
+    deps.mainDb.abandonProcessingAtMostOnceOutbox(
+      "abandoned_on_startup_recovery",
+      now(),
+    );
+
+  // Empty journal.db once all inflight messages have been promoted to main.db
+  deps.journalDb.clearAll();
+
+  // Step 5: Expire all pending permissions
+  stepsExecuted.push("5_expire_pending_permissions");
+  const pendingPermissions = deps.mainDb.listPendingPermissions();
+  const pendingByProject = new Map<string, string[]>();
+  for (const record of pendingPermissions) {
+    const list = pendingByProject.get(record.projectId) ?? [];
+    list.push(record.permission.id);
+    pendingByProject.set(record.projectId, list);
+  }
+
+  const expiredPermissionIds: string[] = [];
+  for (const [projectId, permissionIds] of pendingByProject.entries()) {
+    const commandId = `recovery:expire-permissions:${projectId}:${nextId()}`;
+    const decision = decide(
+      orchState,
+      {
+        type: "ExpirePendingPermissions",
+        projectId,
+        permissionIds,
+      },
+      { now: now(), commandId, nextId },
+    );
+    deps.eventSink.commit({
+      commandId,
+      commandType: "ExpirePendingPermissions",
+      projectId,
+      events: decision.events,
+      outboxEffects: decision.outboxEffects,
+      now: now(),
+    });
+    orchState = decision.nextState;
+    for (const ev of decision.events) {
+      if (ev.eventType === "PermissionExpired") {
+        expiredPermissionIds.push(ev.payload.permissionId);
+      }
+    }
+  }
+
+  // Step 6: Crash-Loop Safe Mode detection & idempotent-only Outbox resume
+  stepsExecuted.push("6_evaluate_safe_mode_and_outbox");
+  const crashEval = deps.previousRunCrashed
+    ? await crashDetector.recordAbnormalExit(now())
+    : await crashDetector.evaluate(now());
+
+  const resumableOutbox = crashEval.safeMode.active
+    ? []
+    : deps.mainDb.listResumableIdempotentOutbox();
+
+  // Step 7: Start control.sock (0600) and 127.0.0.1:<port> listeners
+  stepsExecuted.push("7_start_listeners");
+  let listenersStarted = false;
+  if (deps.startListeners) {
+    await deps.startListeners({
+      safeMode: crashEval.safeMode,
+      resumableOutbox,
+    });
+    listenersStarted = true;
+  }
+
+  return {
+    abortedAlreadyRunning: false,
+    stepsExecuted,
+    lockHandle,
+    reapedPids,
+    prunedRepoIds,
+    removedStaleLockPaths,
+    interruptedTurnIds,
+    promotedMessageIds,
+    abandonedAtMostOnceOutboxCount,
+    expiredPermissionIds,
+    safeMode: crashEval.safeMode,
+    recentCrashCount: crashEval.recentCrashCount,
+    resumableOutbox,
+    listenersStarted,
+  };
+}

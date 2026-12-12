@@ -1,0 +1,849 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { WebSocket } from "ws";
+import type { ClientFrame, ServerFrame } from "@anyprojects/contracts";
+import {
+  ServerAlreadyRunningError,
+  startAnyProjectsServer,
+  type AnyProjectsServerHandle,
+} from "../src/server.js";
+
+const tempDirs: string[] = [];
+const activeServers: AnyProjectsServerHandle[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function createTempGitRepo(baseDir: string): string {
+  const repoPath = join(baseDir, "repo");
+  execFileSync("git", ["init", "-b", "main", repoPath]);
+  execFileSync("git", ["-C", repoPath, "config", "user.name", "E2E Test"]);
+  execFileSync("git", ["-C", repoPath, "config", "user.email", "e2e@anyprojects.local"]);
+  writeFileSync(join(repoPath, "README.md"), "hello\n");
+  execFileSync("git", ["-C", repoPath, "add", "."]);
+  execFileSync("git", ["-C", repoPath, "commit", "-m", "init"]);
+  return repoPath;
+}
+
+/**
+ * Writes a deterministic mock ACP v1 agent script spawned through the real native `process-shim`.
+ * Commands embedded in the prompt text drive exact scenarios:
+ * - "SCENARIO:PERM_APPROVE" -> streams UTF-16 chunks w/ emoji, requests permission, finishes after approval
+ * - "SCENARIO:PERM_CANCEL"  -> streams partial text, requests permission, records cancel/permission outcome to log file
+ * - "SCENARIO:HANG_INFLIGHT" -> streams partial text, waits forever for simulated daemon crash
+ */
+function writeMockAcpScript(dir: string, logPath: string): string {
+  const scriptPath = join(dir, "mock-acp-agent.mjs");
+  const script = `
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+
+const LOG_PATH = ${JSON.stringify(logPath)};
+const log = (entry) => appendFileSync(LOG_PATH, JSON.stringify(entry) + "\\n");
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+let nextServerReqId = 100;
+const pendingClientReplies = new Map();
+let activePromptRpcId = null;
+
+function sendUpdate(sessionId, update) {
+  send({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: { sessionId, update },
+  });
+}
+
+function requestPermission(sessionId, toolName) {
+  const id = nextServerReqId++;
+  send({
+    jsonrpc: "2.0",
+    id,
+    method: "session/request_permission",
+    params: {
+      sessionId,
+      toolCall: {
+        toolCallId: "tc-" + id,
+        title: "Run " + toolName,
+        kind: "execute",
+        rawInput: { cmd: "echo ok" },
+      },
+      options: [
+        { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+        { optionId: "reject_once", name: "Reject once", kind: "reject_once" },
+      ],
+    },
+  });
+  return new Promise((resolve) => {
+    pendingClientReplies.set(id, resolve);
+  });
+}
+
+rl.on("line", async (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+
+  // Reply to server-initiated JSON-RPC request (session/request_permission)
+  if (msg.id !== undefined && msg.method === undefined) {
+    const resolver = pendingClientReplies.get(msg.id);
+    if (resolver) {
+      pendingClientReplies.delete(msg.id);
+      log({ event: "permission_reply", result: msg.result });
+      resolver(msg.result);
+    }
+    return;
+  }
+
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: "mock-acp", version: "1.0.0" },
+        agentCapabilities: { loadSession: true },
+      },
+    });
+    return;
+  }
+
+  if (msg.method === "session/new") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: "mock-sess-1" },
+    });
+    return;
+  }
+
+  if (msg.method === "session/cancel") {
+    log({ event: "session_cancel", sessionId: msg.params?.sessionId });
+    if (activePromptRpcId !== null) {
+      const rpcId = activePromptRpcId;
+      activePromptRpcId = null;
+      send({
+        jsonrpc: "2.0",
+        id: rpcId,
+        result: { stopReason: "cancelled" },
+      });
+    }
+    return;
+  }
+
+  if (msg.method === "session/prompt") {
+    const sessionId = msg.params.sessionId;
+    const promptText = msg.params.prompt.map((b) => b.text ?? "").join("");
+    activePromptRpcId = msg.id;
+
+    if (promptText.includes("SCENARIO:PERM_APPROVE")) {
+      sendUpdate(sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Hi 🚀 " },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      const permRes = await requestPermission(sessionId, "bash");
+      const decision = permRes?.outcome?.outcome === "selected" ? "APPROVED" : "DENIED";
+      sendUpdate(sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Result=" + decision + "!" },
+      });
+      if (activePromptRpcId === msg.id) {
+        activePromptRpcId = null;
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { stopReason: "end_turn" },
+        });
+      }
+      return;
+    }
+
+    if (promptText.includes("SCENARIO:PERM_CANCEL")) {
+      sendUpdate(sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Before cancel..." },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      await requestPermission(sessionId, "dangerous_tool");
+      return;
+    }
+
+    if (promptText.includes("SCENARIO:HANG_INFLIGHT")) {
+      sendUpdate(sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Surviving partial text " },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      await requestPermission(sessionId, "wait_for_crash");
+      return;
+    }
+
+    sendUpdate(sessionId, {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "OK" },
+    });
+    activePromptRpcId = null;
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { stopReason: "end_turn" },
+    });
+  }
+});
+`;
+  writeFileSync(scriptPath, script, "utf8");
+  return scriptPath;
+}
+
+class TestWsClient {
+  readonly ws: WebSocket;
+  readonly frames: ServerFrame[] = [];
+  private readonly waiters: Array<() => void> = [];
+
+  private constructor(ws: WebSocket) {
+    this.ws = ws;
+    ws.on("message", (raw) => {
+      const parsed = JSON.parse(raw.toString("utf8")) as ServerFrame;
+      this.frames.push(parsed);
+      while (this.waiters.length > 0) {
+        this.waiters.shift()?.();
+      }
+    });
+  }
+
+  static async connect(url: string): Promise<TestWsClient> {
+    const ws = new WebSocket(url);
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", reject);
+    });
+    return new TestWsClient(ws);
+  }
+
+  send(frame: ClientFrame): void {
+    this.ws.send(JSON.stringify(frame));
+  }
+
+  async waitFor(
+    predicate: (frame: ServerFrame, all: readonly ServerFrame[]) => boolean,
+    timeoutMs = 10_000,
+  ): Promise<ServerFrame> {
+    for (const frame of this.frames) {
+      if (predicate(frame, this.frames)) {
+        return frame;
+      }
+    }
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await new Promise<void>((resolve, reject) => {
+        const remaining = Math.max(1, deadline - Date.now());
+        const timer = setTimeout(() => {
+          reject(
+            new Error(
+              `Timed out waiting for WS frame (received ${this.frames.length} frames: ${JSON.stringify(this.frames.slice(-5))})`,
+            ),
+          );
+        }, remaining);
+        this.waiters.push(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+      for (const frame of this.frames) {
+        if (predicate(frame, this.frames)) {
+          return frame;
+        }
+      }
+    }
+    throw new Error("Timed out waiting for WS frame");
+  }
+
+  async close(): Promise<void> {
+    if (this.ws.readyState === WebSocket.CLOSED) {
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      this.ws.once("close", () => resolve());
+      this.ws.close();
+    });
+  }
+}
+
+afterEach(async () => {
+  while (activeServers.length > 0) {
+    const srv = activeServers.pop();
+    if (srv) {
+      await srv.shutdown().catch(() => undefined);
+    }
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("Phase 1 Server E2E Integration (Runtime + WS Gateway + Process Shim + Recovery)", () => {
+  it("runs CreateProject -> CreateThread -> SendPrompt -> streaming I1-I5 -> Permission approve -> message.completed -> Git checkpoint -> flock exclusion", async () => {
+    const dir = makeTempDir("anyprojects-e2e-full-");
+    const repoPath = createTempGitRepo(dir);
+    const dataDir = join(dir, "data");
+    const logPath = join(dir, "mock-acp.log");
+    const mockScript = writeMockAcpScript(dir, logPath);
+
+    const server = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      streamFlushIntervalMs: 5,
+      maxStreamChunkChars: 4, // Deliberately small to exercise I4 surrogate pair boundary safety
+      engineSpecs: {
+        claude: { engine: "claude", command: process.execPath, args: [mockScript] },
+        codex: { engine: "codex", command: process.execPath, args: [mockScript] },
+      },
+    });
+    activeServers.push(server);
+
+    // Verify control.sock exists with strict 0600 permissions
+    expect(server.controlSockPath).not.toBeNull();
+    const sockStat = statSync(server.controlSockPath!);
+    expect(sockStat.mode & 0o777).toBe(0o600);
+
+    // Verify flock single-instance exclusion prevents a second server on the same dataDir
+    await expect(
+      startAnyProjectsServer({
+        dataDir,
+        port: 0,
+        scanThreadMarkersOnStartup: false,
+      }),
+    ).rejects.toThrow(ServerAlreadyRunningError);
+
+    const client = await TestWsClient.connect(server.wsUrl);
+    try {
+      client.send({ t: "subscribe", projectId: "", liveThreads: [] });
+      const initSnap = await client.waitFor((f) => f.t === "snapshot");
+      expect(initSnap.t).toBe("snapshot");
+
+      // CreateProject
+      client.send({
+        t: "command",
+        commandId: "cmd-create-proj",
+        payload: {
+          type: "CreateProject",
+          projectId: "proj-e2e",
+          repoId: "repo-e2e",
+          primaryThreadId: "th-coord",
+          name: "E2E Project",
+          rootPath: repoPath,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await client.waitFor(
+        (f) => f.t === "command.ack" && f.commandId === "cmd-create-proj",
+      );
+
+      // CreateThread (Codex worker) & subscribe to liveThreads
+      client.send({
+        t: "command",
+        commandId: "cmd-create-thread",
+        payload: {
+          type: "CreateThread",
+          projectId: "proj-e2e",
+          threadId: "th-worker",
+          title: "Worker 1",
+          role: "worker",
+          preferredEngine: "codex",
+        },
+      });
+      await client.waitFor(
+        (f) => f.t === "command.ack" && f.commandId === "cmd-create-thread",
+      );
+
+      client.send({
+        t: "subscribe",
+        projectId: "proj-e2e",
+        epoch: server.epoch,
+        lastSeq: server.mainDb.readLatestSeq("proj-e2e"),
+        liveThreads: ["th-coord", "th-worker"],
+      });
+
+      // Capture .git/index before turn to verify invisible checkpoint leaves it untouched
+      const indexBefore = readFileSync(join(repoPath, ".git", "index"));
+
+      // SendPrompt on worker thread
+      client.send({
+        t: "command",
+        commandId: "cmd-prompt-1",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-e2e",
+          threadId: "th-worker",
+          turnId: "turn-e2e-1",
+          userMessageId: "msg-user-e2e-1",
+          text: "SCENARIO:PERM_APPROVE",
+        },
+      });
+
+      // Wait for PermissionRequested delta
+      const permFrame = await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) => op.op === "permission.upserted" && op.permission.status === "pending",
+          ),
+      );
+      let permissionId = "";
+      if (permFrame.t === "delta") {
+        for (const op of permFrame.ops) {
+          if (op.op === "permission.upserted" && op.permission.status === "pending") {
+            permissionId = op.permission.id;
+          }
+        }
+      }
+      expect(permissionId).not.toBe("");
+
+      // Approve permission over WebSocket
+      client.send({
+        t: "command",
+        commandId: "cmd-approve-perm",
+        payload: {
+          type: "ResolvePermission",
+          projectId: "proj-e2e",
+          permissionId,
+          decision: "approved",
+        },
+      });
+
+      // Wait for TurnCompleted delta
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.id === "turn-e2e-1" &&
+              op.turn.status === "completed",
+          ),
+      );
+
+      // Verify Invariants I1, I3, I4, I5 on the recorded WS frame sequence
+      let assistantMid = "";
+      let startedFrameIdx = -1;
+      let completedFrameIdx = -1;
+      let completedLen = -1;
+
+      client.frames.forEach((f, idx) => {
+        if (f.t === "delta") {
+          for (const op of f.ops) {
+            if (op.op === "message.started" && op.item.role === "assistant") {
+              assistantMid = op.item.id;
+              startedFrameIdx = idx;
+            }
+            if (op.op === "message.completed" && op.id === assistantMid) {
+              completedFrameIdx = idx;
+              completedLen = op.len;
+            }
+          }
+        }
+      });
+
+      expect(assistantMid).not.toBe("");
+      expect(startedFrameIdx).toBeGreaterThan(-1);
+      expect(completedFrameIdx).toBeGreaterThan(startedFrameIdx);
+
+      // Collect stream frames for assistantMid
+      let assembled = "";
+      let firstStreamIdx = -1;
+      let lastStreamIdx = -1;
+      client.frames.forEach((f, idx) => {
+        if (f.t === "stream" && f.mid === assistantMid) {
+          if (firstStreamIdx === -1) firstStreamIdx = idx;
+          lastStreamIdx = idx;
+          // Invariant I4: No slice may end on an unpaired high surrogate or start on a low surrogate
+          const firstUnit = f.text.charCodeAt(0);
+          const lastUnit = f.text.charCodeAt(f.text.length - 1);
+          expect(firstUnit >= 0xdc00 && firstUnit <= 0xdfff).toBe(false);
+          expect(lastUnit >= 0xd800 && lastUnit <= 0xdbff).toBe(false);
+          expect(f.off).toBe(assembled.length);
+          assembled += f.text;
+        }
+      });
+
+      // I1: message.started strictly before first stream frame
+      expect(firstStreamIdx).toBeGreaterThan(startedFrameIdx);
+      // I3: last stream frame strictly before message.completed (zero stream frames after)
+      expect(lastStreamIdx).toBeLessThan(completedFrameIdx);
+      // I5: Exact UTF-16 match with durable message
+      expect(assembled).toBe("Hi 🚀 Result=APPROVED!");
+      expect(assembled.length).toBe(completedLen);
+
+      // Verify requestBody returns the identical durable body
+      client.send({ t: "requestBody", mid: assistantMid });
+      const bodyFrame = await client.waitFor(
+        (f) => f.t === "body" && f.mid === assistantMid,
+      );
+      expect(bodyFrame.t === "body" && bodyFrame.text).toBe("Hi 🚀 Result=APPROVED!");
+
+      // Verify invisible Git checkpoint ref created & real .git/index untouched
+      const checkpointRef = "refs/anyprojects/checkpoints/th-worker/turn-e2e-1";
+      const resolvedSha = execFileSync(
+        "git",
+        ["-C", repoPath, "rev-parse", "--verify", checkpointRef],
+        { encoding: "utf8" },
+      ).trim();
+      expect(resolvedSha).toMatch(/^[0-9a-f]{40}$/);
+      expect(readFileSync(join(repoPath, ".git", "index")).equals(indexBefore)).toBe(true);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("CancelTurn auto-cancels pending permissions so the agent never hangs and preserves streamed partial text", async () => {
+    const dir = makeTempDir("anyprojects-e2e-cancel-");
+    const repoPath = createTempGitRepo(dir);
+    const dataDir = join(dir, "data");
+    const logPath = join(dir, "mock-cancel.log");
+    const mockScript = writeMockAcpScript(dir, logPath);
+
+    const server = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      streamFlushIntervalMs: 5,
+      engineSpecs: {
+        claude: { engine: "claude", command: process.execPath, args: [mockScript] },
+      },
+    });
+    activeServers.push(server);
+
+    const client = await TestWsClient.connect(server.wsUrl);
+    try {
+      client.send({ t: "subscribe", projectId: "", liveThreads: [] });
+      await client.waitFor((f) => f.t === "snapshot");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-p1",
+        payload: {
+          type: "CreateProject",
+          projectId: "proj-c",
+          repoId: "repo-c",
+          primaryThreadId: "th-c",
+          name: "CancelProj",
+          rootPath: repoPath,
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-p1");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-prompt-cancel",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-c",
+          threadId: "th-c",
+          turnId: "turn-c-1",
+          userMessageId: "msg-u-c1",
+          text: "SCENARIO:PERM_CANCEL",
+        },
+      });
+
+      // Wait for pending permission to arrive
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) => op.op === "permission.upserted" && op.permission.status === "pending",
+          ),
+      );
+
+      // Cancel turn over WebSocket
+      client.send({
+        t: "command",
+        commandId: "cmd-cancel-1",
+        payload: {
+          type: "CancelTurn",
+          projectId: "proj-c",
+          threadId: "th-c",
+          turnId: "turn-c-1",
+          reason: "user_stopped",
+        },
+      });
+
+      const interruptedDelta = await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.id === "turn-c-1" &&
+              op.turn.status === "interrupted",
+          ),
+      );
+
+      expect(interruptedDelta.t).toBe("delta");
+      if (interruptedDelta.t === "delta") {
+        const msgInterrupted = interruptedDelta.ops.find(
+          (op) => op.op === "message.interrupted",
+        );
+        expect(msgInterrupted?.op === "message.interrupted" && msgInterrupted.text).toBe(
+          "Before cancel...",
+        );
+        const permCancelled = interruptedDelta.ops.find(
+          (op) =>
+            op.op === "permission.upserted" && op.permission.status === "cancelled",
+        );
+        expect(permCancelled).toBeDefined();
+      }
+
+      // Verify mock ACP process actually received `{ outcome: { outcome: "cancelled" } }` and `session/cancel`
+      await new Promise((r) => setTimeout(r, 100));
+      const logLines = readFileSync(logPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      expect(
+        logLines.some(
+          (e) =>
+            e["event"] === "permission_reply" &&
+            (e["result"] as { outcome?: { outcome?: string } })?.outcome?.outcome ===
+              "cancelled",
+        ),
+      ).toBe(true);
+      expect(logLines.some((e) => e["event"] === "session_cancel")).toBe(true);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("recovers cleanly after abrupt daemon crash: promotes journal.db to MessageInterrupted, expires pending permissions, restores snapshot on reconnect", async () => {
+    const dir = makeTempDir("anyprojects-e2e-crash-");
+    const repoPath = createTempGitRepo(dir);
+    const dataDir = join(dir, "data");
+    const logPath = join(dir, "mock-crash.log");
+    const mockScript = writeMockAcpScript(dir, logPath);
+
+    const server1 = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      journalFlushIntervalMs: 250,
+      streamFlushIntervalMs: 5,
+      engineSpecs: {
+        claude: { engine: "claude", command: process.execPath, args: [mockScript] },
+      },
+    });
+    activeServers.push(server1);
+
+    const client1 = await TestWsClient.connect(server1.wsUrl);
+    client1.send({ t: "subscribe", projectId: "", liveThreads: [] });
+    await client1.waitFor((f) => f.t === "snapshot");
+
+    client1.send({
+      t: "command",
+      commandId: "cmd-cr-1",
+      payload: {
+        type: "CreateProject",
+        projectId: "proj-cr",
+        repoId: "repo-cr",
+        primaryThreadId: "th-cr",
+        name: "CrashRecovery",
+        rootPath: repoPath,
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "codex",
+      },
+    });
+    await client1.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-cr-1");
+
+    client1.send({
+      t: "command",
+      commandId: "cmd-cr-2",
+      payload: {
+        type: "SendPrompt",
+        projectId: "proj-cr",
+        threadId: "th-cr",
+        turnId: "turn-cr-1",
+        userMessageId: "msg-u-cr1",
+        text: "SCENARIO:HANG_INFLIGHT",
+      },
+    });
+
+    // Wait until permission is pending AND journal.db has flushed the 250ms UPSERT
+    await client1.waitFor(
+      (f) =>
+        f.t === "delta" &&
+        f.ops.some(
+          (op) => op.op === "permission.upserted" && op.permission.status === "pending",
+        ),
+    );
+    await new Promise((r) => setTimeout(r, 320));
+    expect(server1.journalDb.listAll()).toHaveLength(1);
+
+    await client1.close();
+
+    // Simulate abrupt SIGKILL / daemon crash!
+    const oldEpoch = server1.epoch;
+    await server1.simulateCrashForTest();
+    activeServers.pop();
+
+    // Restart daemon on the exact same dataDir
+    const server2 = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      engineSpecs: {
+        claude: { engine: "claude", command: process.execPath, args: [mockScript] },
+      },
+    });
+    activeServers.push(server2);
+
+    expect(server2.epoch).not.toBe(oldEpoch);
+    expect(server2.recoveryReport.interruptedTurnIds).toEqual(["turn-cr-1"]);
+    expect(server2.recoveryReport.promotedMessageIds).toHaveLength(1);
+    expect(server2.recoveryReport.expiredPermissionIds).toHaveLength(1);
+    expect(server2.journalDb.listAll()).toHaveLength(0);
+
+    // Connect fresh WS client and verify full state restoration via snapshot
+    const client2 = await TestWsClient.connect(server2.wsUrl);
+    try {
+      client2.send({
+        t: "subscribe",
+        projectId: "proj-cr",
+        epoch: oldEpoch,
+        lastSeq: 1,
+        liveThreads: ["th-cr"],
+      });
+      const snap = await client2.waitFor((f) => f.t === "snapshot");
+      expect(snap.t).toBe("snapshot");
+      if (snap.t === "snapshot") {
+        expect(snap.epoch).toBe(server2.epoch);
+        expect(snap.state.turns["turn-cr-1"]?.status).toBe("interrupted");
+        expect(snap.state.threads["th-cr"]?.status).toBe("idle");
+
+        const promotedId = server2.recoveryReport.promotedMessageIds[0]!;
+        const restoredMsg = snap.state.items[promotedId];
+        expect(restoredMsg?.kind).toBe("message");
+        if (restoredMsg?.kind === "message") {
+          expect(restoredMsg.status).toBe("interrupted");
+          expect(restoredMsg.text).toBe("Surviving partial text ");
+        }
+
+        const expiredPermId = server2.recoveryReport.expiredPermissionIds[0]!;
+        expect(snap.state.permissions[expiredPermId]?.status).toBe("expired");
+      }
+    } finally {
+      await client2.close();
+    }
+  });
+
+  it("filters stream frames by liveThreads and sends stream.reset + prevSeq deltas when subscribing/catching up", async () => {
+    const dir = makeTempDir("anyprojects-e2e-stream-reset-");
+    const repoPath = createTempGitRepo(dir);
+    const dataDir = join(dir, "data");
+    const logPath = join(dir, "mock-reset.log");
+    const mockScript = writeMockAcpScript(dir, logPath);
+
+    const server = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      streamFlushIntervalMs: 5,
+      engineSpecs: {
+        claude: { engine: "claude", command: process.execPath, args: [mockScript] },
+      },
+    });
+    activeServers.push(server);
+
+    const client = await TestWsClient.connect(server.wsUrl);
+    try {
+      client.send({ t: "subscribe", projectId: "", liveThreads: [] });
+      await client.waitFor((f) => f.t === "snapshot");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-sr-1",
+        payload: {
+          type: "CreateProject",
+          projectId: "proj-sr",
+          repoId: "repo-sr",
+          primaryThreadId: "th-sr-1",
+          name: "StreamResetProj",
+          rootPath: repoPath,
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-sr-1");
+
+      // Create a second thread NOT in liveThreads
+      client.send({
+        t: "command",
+        commandId: "cmd-sr-2",
+        payload: {
+          type: "CreateThread",
+          projectId: "proj-sr",
+          threadId: "th-sr-hidden",
+          title: "Hidden Worker",
+          role: "worker",
+          preferredEngine: "claude",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-sr-2");
+
+      // Send prompt on hidden thread while only th-sr-1 is in liveThreads
+      client.send({
+        t: "command",
+        commandId: "cmd-sr-3",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-sr",
+          threadId: "th-sr-hidden",
+          turnId: "turn-sr-1",
+          userMessageId: "msg-sr-u1",
+          text: "SCENARIO:PERM_CANCEL",
+        },
+      });
+
+      // Wait for pending permission (meaning text has already streamed into live buffer)
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) => op.op === "permission.upserted" && op.permission.status === "pending",
+          ),
+      );
+      await new Promise((r) => setTimeout(r, 30));
+
+      // Verify NO stream frames were sent for the hidden thread
+      const hiddenStreamsBefore = client.frames.filter((f) => f.t === "stream");
+      expect(hiddenStreamsBefore).toHaveLength(0);
+
+      // Now switch liveThreads to include th-sr-hidden (same epoch + latest seq) -> must receive stream.reset!
+      const latestSeq = server.mainDb.readLatestSeq("proj-sr");
+      client.send({
+        t: "subscribe",
+        projectId: "proj-sr",
+        epoch: server.epoch,
+        lastSeq: latestSeq,
+        liveThreads: ["th-sr-hidden"],
+      });
+
+      const resetFrame = await client.waitFor((f) => f.t === "stream.reset");
+      expect(resetFrame.t === "stream.reset" && resetFrame.text).toBe("Before cancel...");
+    } finally {
+      await client.close();
+    }
+  });
+});

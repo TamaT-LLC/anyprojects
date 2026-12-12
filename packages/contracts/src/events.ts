@@ -1,0 +1,274 @@
+import type { EngineErrorKind, EngineId } from "./engines.js";
+import type {
+  AggregateKind,
+  MessageItem,
+  Permission,
+  PermissionDecision,
+  Project,
+  ProjectRepository,
+  Thread,
+  ThreadStatus,
+  ToolCallItem,
+  Turn,
+} from "./domain.js";
+
+export interface DomainEventBase<TType extends string, TPayload> {
+  readonly eventId: string;
+  readonly projectId: string;
+  readonly repoId: string | null;
+  readonly aggregateKind: AggregateKind;
+  readonly aggregateId: string;
+  readonly eventType: TType;
+  readonly eventVersion: number;
+  readonly commandId: string;
+  readonly createdAt: number;
+  readonly payload: TPayload;
+}
+
+export type ProjectCreatedEvent = DomainEventBase<
+  "ProjectCreated",
+  {
+    readonly project: Project;
+    readonly repository: ProjectRepository;
+    readonly primaryThread: Thread;
+  }
+>;
+
+export type ThreadCreatedEvent = DomainEventBase<
+  "ThreadCreated",
+  {
+    readonly thread: Thread;
+  }
+>;
+
+export type ThreadEngineSwitchedEvent = DomainEventBase<
+  "ThreadEngineSwitched",
+  {
+    readonly threadId: string;
+    readonly engine: EngineId;
+    readonly model: string | null;
+    readonly effort: string | null;
+  }
+>;
+
+export type ThreadStatusChangedEvent = DomainEventBase<
+  "ThreadStatusChanged",
+  {
+    readonly threadId: string;
+    readonly status: ThreadStatus;
+  }
+>;
+
+export type TurnRequestedEvent = DomainEventBase<
+  "TurnRequested",
+  {
+    readonly turn: Turn;
+    readonly userMessage?: MessageItem;
+  }
+>;
+
+export type TurnDispatchedEvent = DomainEventBase<
+  "TurnDispatched",
+  {
+    readonly turnId: string;
+    readonly threadId: string;
+    readonly engineSessionId: string | null;
+    readonly startCheckpointRef: string | null;
+    readonly preambleBlobSha256: string | null;
+  }
+>;
+
+export type TurnStreamingEvent = DomainEventBase<
+  "TurnStreaming",
+  {
+    readonly turnId: string;
+    readonly threadId: string;
+  }
+>;
+
+export type TurnCompletedEvent = DomainEventBase<
+  "TurnCompleted",
+  {
+    readonly turnId: string;
+    readonly threadId: string;
+    readonly endCheckpointRef: string | null;
+    readonly endedAt: number;
+  }
+>;
+
+export type TurnFailedEvent = DomainEventBase<
+  "TurnFailed",
+  {
+    readonly turnId: string;
+    readonly threadId: string;
+    readonly errorKind: EngineErrorKind | string;
+    readonly errorDetail: string;
+    readonly endCheckpointRef: string | null;
+    readonly endedAt: number;
+  }
+>;
+
+export type TurnInterruptedEvent = DomainEventBase<
+  "TurnInterrupted",
+  {
+    readonly turnId: string;
+    readonly threadId: string;
+    readonly reason: string;
+    readonly endedAt: number;
+  }
+>;
+
+export type MessageStartedEvent = DomainEventBase<
+  "MessageStarted",
+  {
+    readonly item: MessageItem;
+    readonly ordinal: number;
+  }
+>;
+
+export type MessageCompletedEvent = DomainEventBase<
+  "MessageCompleted",
+  {
+    readonly messageId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly text: string;
+    readonly length: number;
+  }
+>;
+
+export type MessageInterruptedEvent = DomainEventBase<
+  "MessageInterrupted",
+  {
+    readonly messageId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly text: string;
+  }
+>;
+
+export type ToolCallStartedEvent = DomainEventBase<
+  "ToolCallStarted",
+  {
+    readonly item: ToolCallItem;
+    readonly ordinal: number;
+  }
+>;
+
+export type ToolCallCompletedEvent = DomainEventBase<
+  "ToolCallCompleted",
+  {
+    readonly toolCallId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly status: "completed" | "failed" | "cancelled";
+    readonly outputBlobSha256: string | null;
+  }
+>;
+
+export type PermissionRequestedEvent = DomainEventBase<
+  "PermissionRequested",
+  {
+    readonly permission: Permission;
+  }
+>;
+
+export type PermissionResolvedEvent = DomainEventBase<
+  "PermissionResolved",
+  {
+    readonly permissionId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly decision: PermissionDecision;
+    readonly resolvedAt: number;
+  }
+>;
+
+export type PermissionCancelledEvent = DomainEventBase<
+  "PermissionCancelled",
+  {
+    readonly permissionId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly resolvedAt: number;
+  }
+>;
+
+export type PermissionExpiredEvent = DomainEventBase<
+  "PermissionExpired",
+  {
+    readonly permissionId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly resolvedAt: number;
+  }
+>;
+
+export type DomainEvent =
+  | ProjectCreatedEvent
+  | ThreadCreatedEvent
+  | ThreadEngineSwitchedEvent
+  | ThreadStatusChangedEvent
+  | TurnRequestedEvent
+  | TurnDispatchedEvent
+  | TurnStreamingEvent
+  | TurnCompletedEvent
+  | TurnFailedEvent
+  | TurnInterruptedEvent
+  | MessageStartedEvent
+  | MessageCompletedEvent
+  | MessageInterruptedEvent
+  | ToolCallStartedEvent
+  | ToolCallCompletedEvent
+  | PermissionRequestedEvent
+  | PermissionResolvedEvent
+  | PermissionCancelledEvent
+  | PermissionExpiredEvent;
+
+export type OutboxEffect =
+  | {
+      readonly id: string;
+      readonly projectId: string;
+      readonly effectType: "START_TURN";
+      readonly idempotencyClass: "at-most-once";
+      readonly payload: {
+        readonly threadId: string;
+        readonly turnId: string;
+        readonly userMessageId: string;
+        readonly text: string;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly projectId: string;
+      readonly effectType: "CREATE_WORKTREE";
+      readonly idempotencyClass: "idempotent";
+      readonly payload: {
+        readonly threadId: string;
+        readonly repoId: string;
+        readonly baseBranch: string;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly projectId: string;
+      readonly effectType: "REMOVE_WORKTREE";
+      readonly idempotencyClass: "idempotent";
+      readonly payload: {
+        readonly threadId: string;
+        readonly repoId: string;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly projectId: string;
+      readonly effectType: "RUN_MERGE_TREE";
+      readonly idempotencyClass: "idempotent";
+      readonly payload: {
+        readonly repoId: string;
+        readonly leftThreadId: string;
+        readonly rightThreadId: string;
+        readonly leftCheckpointRef: string;
+        readonly rightCheckpointRef: string;
+      };
+    };

@@ -1,0 +1,558 @@
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  FileLockBusyError,
+  THREAD_MARKER_ENV,
+  acquireFileLock,
+  inspectProcess,
+  reapOrphanProcesses,
+  resolveProcessShimPath,
+  spawnWithShim,
+  tryAcquireFileLock,
+  verifyProcessIdentity,
+} from "../src/index.js";
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+async function waitForPidDead(pid: number, timeoutMs = 4_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) {
+      return true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  return !isPidAlive(pid);
+}
+
+async function readFirstJsonLine<T>(stream: NodeJS.ReadableStream, timeoutMs = 5_000): Promise<T> {
+  return await new Promise<T>((resolve, reject) => {
+    let buf = "";
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`Timed out waiting for JSON line (received: ${JSON.stringify(buf)})`));
+    }, timeoutMs);
+
+    const onData = (chunk: Buffer | string): void => {
+      buf += chunk.toString();
+      const nl = buf.indexOf("\n");
+      if (nl !== -1) {
+        const line = buf.slice(0, nl).trim();
+        cleanup();
+        try {
+          resolve(JSON.parse(line) as T);
+        } catch (err) {
+          reject(new Error(`Failed to parse JSON line "${line}": ${String(err)}`));
+        }
+      }
+    };
+
+    const onEnd = (): void => {
+      cleanup();
+      reject(new Error(`Stream ended before JSON line arrived (received: ${JSON.stringify(buf)})`));
+    };
+
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      stream.off("data", onData);
+      stream.off("end", onEnd);
+    };
+
+    stream.on("data", onData);
+    stream.on("end", onEnd);
+  });
+}
+
+const tempDirs: string[] = [];
+
+function createTempDir(prefix: string): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("native process-shim", () => {
+  it("isolates pgid via setsid(), injects ANYPROJECTS_THREAD_ID, and passes stdio through", async () => {
+    const threadId = `thr_stdio_${Date.now()}`;
+    const script = `
+      process.stderr.write("diag-stderr\\n");
+      process.stdin.setEncoding("utf8");
+      let input = "";
+      process.stdin.on("data", (c) => {
+        input += c;
+        if (input.includes("\\n")) {
+          const msg = JSON.parse(input.trim());
+          process.stdout.write(JSON.stringify({
+            echo: msg,
+            pid: process.pid,
+            threadId: process.env.ANYPROJECTS_THREAD_ID
+          }) + "\\n");
+          process.exit(0);
+        }
+      });
+    `;
+
+    const shimmed = spawnWithShim({
+      command: process.execPath,
+      args: ["-e", script],
+      threadId,
+    });
+
+    let stderrText = "";
+    shimmed.child.stderr.on("data", (chunk: Buffer) => {
+      stderrText += chunk.toString("utf8");
+    });
+
+    try {
+      expect(shimmed.pid).toBeGreaterThan(1);
+      expect(shimmed.pgid).toBe(shimmed.pid);
+      expect(shimmed.startTime.length).toBeGreaterThan(0);
+
+      const payload = { jsonrpc: "2.0", id: 1, method: "initialize" };
+      shimmed.child.stdin.write(`${JSON.stringify(payload)}\n`);
+
+      const reply = await readFirstJsonLine<{
+        echo: typeof payload;
+        pid: number;
+        threadId: string;
+      }>(shimmed.child.stdout);
+
+      expect(reply.echo).toEqual(payload);
+      expect(reply.threadId).toBe(threadId);
+
+      const exit = await shimmed.exited;
+      expect(exit.code).toBe(0);
+      expect(stderrText).toContain("diag-stderr");
+    } finally {
+      await shimmed.stop(1_000);
+    }
+  });
+
+  it("sets FD_CLOEXEC on lifeline fd 3 so neither child nor grandchild inherits it", async () => {
+    const threadId = `thr_cloexec_${Date.now()}`;
+    const shimmed = spawnWithShim({
+      command: "/bin/sh",
+      args: [
+        "-c",
+        [
+          'child_fd3=$([ -e /dev/fd/3 ] && echo open || echo closed)',
+          'gc_fd3=$(/bin/sh -c "[ -e /dev/fd/3 ] && echo open || echo closed")',
+          'printf \'{"childFd3":"%s","grandchildFd3":"%s"}\\n\' "$child_fd3" "$gc_fd3"',
+        ].join("; "),
+      ],
+      threadId,
+    });
+
+    try {
+      const result = await readFirstJsonLine<{ childFd3: string; grandchildFd3: string }>(
+        shimmed.child.stdout,
+      );
+      expect(result).toEqual({ childFd3: "closed", grandchildFd3: "closed" });
+      const exit = await shimmed.exited;
+      expect(exit.code).toBe(0);
+    } finally {
+      await shimmed.stop(1_000);
+    }
+  });
+
+  it("kills child and grandchild cleanly when lifeline pipe is closed", async () => {
+    const threadId = `thr_lifeline_close_${Date.now()}`;
+    const childScript = `
+      const { spawn } = require("node:child_process");
+      const gc = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+      process.stdout.write(JSON.stringify({ childPid: process.pid, grandchildPid: gc.pid }) + "\\n");
+      setInterval(() => {}, 1000);
+    `;
+
+    const shimmed = spawnWithShim({
+      command: process.execPath,
+      args: ["-e", childScript],
+      threadId,
+      graceMs: 1_000,
+    });
+
+    let childPid = 0;
+    let grandchildPid = 0;
+
+    try {
+      const info = await readFirstJsonLine<{ childPid: number; grandchildPid: number }>(
+        shimmed.child.stdout,
+      );
+      childPid = info.childPid;
+      grandchildPid = info.grandchildPid;
+
+      expect(isPidAlive(childPid)).toBe(true);
+      expect(isPidAlive(grandchildPid)).toBe(true);
+
+      const gcOsInfo = await inspectProcess(grandchildPid);
+      expect(gcOsInfo?.pgid).toBe(shimmed.pgid);
+
+      shimmed.closeLifeline();
+
+      const exit = await shimmed.exited;
+      expect(exit).toBeDefined();
+      expect(await waitForPidDead(childPid)).toBe(true);
+      expect(await waitForPidDead(grandchildPid)).toBe(true);
+    } finally {
+      await shimmed.stop(1_000);
+      for (const pid of [grandchildPid, childPid]) {
+        if (pid > 1 && isPidAlive(pid)) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+  });
+
+  it("kills child and grandchild when middle parent process is SIGKILLed abruptly", async () => {
+    const shimPath = resolveProcessShimPath();
+    const threadId = `thr_sigkill_parent_${Date.now()}`;
+
+    const middleRunnerScript = `
+      const { spawn } = require("node:child_process");
+      const shimPath = process.argv[1];
+      const threadId = process.argv[2];
+      const childScript = [
+        'const { spawn } = require("node:child_process");',
+        'const gc = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });',
+        'process.stdout.write(JSON.stringify({ childPid: process.pid, grandchildPid: gc.pid }) + "\\\\n");',
+        'setInterval(() => {}, 1000);'
+      ].join("\\n");
+      const shim = spawn(shimPath, ["--lifeline-fd", "3", "--grace-ms", "1000", "--", process.execPath, "-e", childScript], {
+        env: { ...process.env, ANYPROJECTS_THREAD_ID: threadId },
+        stdio: ["pipe", "pipe", "pipe", "pipe"]
+      });
+      let buf = "";
+      shim.stdout.on("data", (d) => {
+        buf += d.toString("utf8");
+        const nl = buf.indexOf("\\n");
+        if (nl !== -1) {
+          const parsed = JSON.parse(buf.slice(0, nl));
+          process.stdout.write(JSON.stringify({
+            shimPid: shim.pid,
+            childPid: parsed.childPid,
+            grandchildPid: parsed.grandchildPid
+          }) + "\\n");
+        }
+      });
+      setInterval(() => {}, 1000);
+    `;
+
+    const middle = spawn(process.execPath, ["-e", middleRunnerScript, shimPath, threadId], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    let shimPid = 0;
+    let childPid = 0;
+    let grandchildPid = 0;
+
+    try {
+      const pids = await readFirstJsonLine<{
+        shimPid: number;
+        childPid: number;
+        grandchildPid: number;
+      }>(middle.stdout);
+      shimPid = pids.shimPid;
+      childPid = pids.childPid;
+      grandchildPid = pids.grandchildPid;
+
+      expect(isPidAlive(shimPid)).toBe(true);
+      expect(isPidAlive(childPid)).toBe(true);
+      expect(isPidAlive(grandchildPid)).toBe(true);
+
+      // Abruptly SIGKILL the middle runner without allowing any graceful shutdown code to run.
+      middle.kill("SIGKILL");
+      await new Promise<void>((resolve) => middle.once("exit", () => resolve()));
+
+      expect(await waitForPidDead(shimPid)).toBe(true);
+      expect(await waitForPidDead(childPid)).toBe(true);
+      expect(await waitForPidDead(grandchildPid)).toBe(true);
+    } finally {
+      try {
+        middle.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      for (const pid of [grandchildPid, childPid, shimPid]) {
+        if (pid > 1 && isPidAlive(pid)) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+  });
+
+  it("escalates to SIGKILL after graceMs when a grandchild ignores SIGTERM", async () => {
+    const threadId = `thr_sigkill_escalate_${Date.now()}`;
+    const stubbornGrandchild = `
+      process.on("SIGTERM", () => {});
+      setInterval(() => {}, 1000);
+    `;
+    const childScript = `
+      const { spawn } = require("node:child_process");
+      const gc = spawn(process.execPath, ["-e", ${JSON.stringify(stubbornGrandchild)}], { stdio: "ignore" });
+      process.stdout.write(JSON.stringify({ childPid: process.pid, grandchildPid: gc.pid }) + "\\n");
+      setInterval(() => {}, 1000);
+    `;
+
+    const shimmed = spawnWithShim({
+      command: process.execPath,
+      args: ["-e", childScript],
+      threadId,
+      graceMs: 350,
+    });
+
+    let childPid = 0;
+    let grandchildPid = 0;
+
+    try {
+      const info = await readFirstJsonLine<{ childPid: number; grandchildPid: number }>(
+        shimmed.child.stdout,
+      );
+      childPid = info.childPid;
+      grandchildPid = info.grandchildPid;
+
+      // Give grandchild a moment to install its SIGTERM ignore handler.
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      expect(isPidAlive(grandchildPid)).toBe(true);
+
+      const t0 = Date.now();
+      shimmed.closeLifeline();
+      await shimmed.exited;
+      const elapsed = Date.now() - t0;
+
+      // Should have waited roughly graceMs before escalating to SIGKILL.
+      expect(elapsed).toBeGreaterThanOrEqual(250);
+      expect(await waitForPidDead(childPid)).toBe(true);
+      expect(await waitForPidDead(grandchildPid)).toBe(true);
+    } finally {
+      await shimmed.stop(1_000);
+      for (const pid of [grandchildPid, childPid]) {
+        if (pid > 1 && isPidAlive(pid)) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+  });
+});
+
+describe("native flock mutual exclusion", () => {
+  it("enforces LOCK_EX | LOCK_NB mutual exclusion and releases cleanly on release()", async () => {
+    const dir = createTempDir("anyprojects-flock-");
+    const lockPath = path.join(dir, "server.lock");
+
+    const lock1 = await acquireFileLock(lockPath);
+    try {
+      await expect(acquireFileLock(lockPath)).rejects.toBeInstanceOf(FileLockBusyError);
+      expect(await tryAcquireFileLock(lockPath)).toBeNull();
+    } finally {
+      await lock1.release();
+    }
+    expect(lock1.released).toBe(true);
+
+    const lock2 = await acquireFileLock(lockPath);
+    try {
+      expect(lock2.released).toBe(false);
+    } finally {
+      await lock2.release();
+    }
+  });
+
+  it("automatically releases lock with no stale lock when owning process is SIGKILLed", async () => {
+    const dir = createTempDir("anyprojects-flock-crash-");
+    const lockPath = path.join(dir, "server.lock");
+    const shimPath = resolveProcessShimPath();
+
+    // External process acquires flock via process-shim --flock and stays alive until SIGKILLed.
+    const holderScript = `
+      const { spawn } = require("node:child_process");
+      const shimPath = process.argv[1];
+      const lockPath = process.argv[2];
+      const helper = spawn(shimPath, ["--flock", lockPath, "--owner-pid", String(process.pid)], {
+        stdio: ["pipe", "pipe", "pipe"]
+      });
+      let out = "";
+      helper.stdout.on("data", (d) => {
+        out += d.toString("utf8");
+        if (out.includes("ACQUIRED\\n")) {
+          process.stdout.write(JSON.stringify({ ownerPid: process.pid, helperPid: helper.pid }) + "\\n");
+        }
+      });
+      setInterval(() => {}, 1000);
+    `;
+
+    const owner = spawn(process.execPath, ["-e", holderScript, shimPath, lockPath], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    let helperPid = 0;
+    try {
+      const info = await readFirstJsonLine<{ ownerPid: number; helperPid: number }>(owner.stdout);
+      helperPid = info.helperPid;
+
+      // While external owner is alive, lock must be busy.
+      expect(await tryAcquireFileLock(lockPath)).toBeNull();
+
+      // Simulate abrupt crash via SIGKILL on the owning process.
+      owner.kill("SIGKILL");
+      await new Promise<void>((resolve) => owner.once("exit", () => resolve()));
+      expect(await waitForPidDead(helperPid)).toBe(true);
+
+      // New instance must acquire the lock immediately without stale-lock failure.
+      const reacquired = await acquireFileLock(lockPath);
+      await reacquired.release();
+    } finally {
+      try {
+        owner.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      if (helperPid > 1 && isPidAlive(helperPid)) {
+        try {
+          process.kill(helperPid, "SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
+});
+
+describe("startup orphan reaper", () => {
+  it("refuses to kill when start_time mismatches (PID reuse guard) and kills when (pid, pgid, start_time) matches", async () => {
+    const orphan = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      detached: true,
+      stdio: "ignore",
+    });
+
+    const pid = orphan.pid;
+    expect(pid).toBeDefined();
+    if (pid === undefined) {
+      throw new Error("Expected orphan pid");
+    }
+
+    try {
+      const liveInfo = await inspectProcess(pid);
+      expect(liveInfo).not.toBeNull();
+      if (!liveInfo) {
+        throw new Error("Expected inspectProcess to return info");
+      }
+
+      // 1. Wrong start_time must NOT kill the process (PID reuse protection).
+      const mismatchedRecord = {
+        pid: liveInfo.pid,
+        pgid: liveInfo.pgid,
+        startTime: "Mon Jan  1 00:00:00 2020",
+      };
+      expect(verifyProcessIdentity(mismatchedRecord, liveInfo)).toBe(false);
+
+      const mismatchReport = await reapOrphanProcesses({
+        recorded: [mismatchedRecord],
+        scanThreadMarkers: false,
+        graceMs: 300,
+      });
+      expect(mismatchReport.recorded[0]).toMatchObject({
+        status: "skipped",
+        reason: "identity_mismatch",
+      });
+      expect(isPidAlive(pid)).toBe(true);
+
+      // 2. Exact (pid, pgid, start_time) match must kill the orphan process group.
+      const matchedRecord = {
+        pid: liveInfo.pid,
+        pgid: liveInfo.pgid,
+        startTime: liveInfo.startTime,
+      };
+      expect(verifyProcessIdentity(matchedRecord, liveInfo)).toBe(true);
+
+      const matchReport = await reapOrphanProcesses({
+        recorded: [matchedRecord],
+        scanThreadMarkers: false,
+        graceMs: 500,
+      });
+      expect(matchReport.recorded[0]).toMatchObject({
+        status: "killed",
+      });
+      expect(await waitForPidDead(pid)).toBe(true);
+    } finally {
+      if (isPidAlive(pid)) {
+        try {
+          process.kill(-pid, "SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
+
+  it("safely finds and kills escaped orphan processes carrying ANYPROJECTS_THREAD_ID", async () => {
+    const uniqueThreadId = `thr_reaper_marker_${process.pid}_${Date.now()}`;
+    const escapedOrphan = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      detached: true,
+      stdio: "ignore",
+      env: {
+        ...process.env,
+        [THREAD_MARKER_ENV]: uniqueThreadId,
+      },
+    });
+
+    const pid = escapedOrphan.pid;
+    expect(pid).toBeDefined();
+    if (pid === undefined) {
+      throw new Error("Expected escaped orphan pid");
+    }
+
+    try {
+      // Allow exec to populate process environment visible to `ps -Eww`.
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(isPidAlive(pid)).toBe(true);
+
+      const report = await reapOrphanProcesses({
+        recorded: [],
+        scanThreadMarkers: true,
+        matchThreadId: (id) => id === uniqueThreadId,
+        graceMs: 500,
+      });
+
+      expect(report.markers.some((m) => m.process.pid === pid && m.status === "killed")).toBe(true);
+      expect(await waitForPidDead(pid)).toBe(true);
+    } finally {
+      if (isPidAlive(pid)) {
+        try {
+          process.kill(-pid, "SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
+});
