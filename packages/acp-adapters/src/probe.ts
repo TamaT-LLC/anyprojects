@@ -1,0 +1,177 @@
+import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
+import type { EngineCaps, EngineId } from "@anyprojects/contracts";
+import { deriveEngineCaps } from "./caps.js";
+import { type EngineSpawnSpec, getDefaultEngineSpawnSpec } from "./specs.js";
+import {
+  classifyAcpStdoutLine,
+  DiagnosticRingBuffer,
+  type ExtNotification,
+} from "./transport-filter.js";
+
+export interface EngineProbeReport {
+  readonly engine: EngineId;
+  readonly ok: boolean;
+  readonly durationMs: number;
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly caps?: EngineCaps;
+  readonly preInitVendorNotifications: readonly string[];
+  readonly nonJsonLineCount: number;
+  readonly rawInitializeResult?: Record<string, unknown>;
+  readonly error?: string;
+}
+
+export async function probeEngineInitialize(
+  engine: EngineId,
+  options?: {
+    readonly spec?: EngineSpawnSpec;
+    readonly timeoutMs?: number;
+  },
+): Promise<EngineProbeReport> {
+  const spec = options?.spec ?? getDefaultEngineSpawnSpec(engine);
+  const timeoutMs = options?.timeoutMs ?? 8000;
+  const startedAt = Date.now();
+  const nonJsonDiagnostics = new DiagnosticRingBuffer(32);
+  const preInitNotifications: ExtNotification[] = [];
+
+  return new Promise<EngineProbeReport>((resolveReport) => {
+    let settled = false;
+    let nonJsonLineCount = 0;
+
+    const child = spawn(spec.command, [...spec.args], {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env },
+    });
+
+    const stderrChunks: string[] = [];
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      if (stderrChunks.length < 16) {
+        stderrChunks.push(chunk);
+      }
+    });
+
+    const finish = (report: EngineProbeReport): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      if (!child.killed) {
+        child.kill("SIGTERM");
+      }
+      resolveReport(report);
+    };
+
+    const timer = setTimeout(() => {
+      finish({
+        engine,
+        ok: false,
+        durationMs: Date.now() - startedAt,
+        command: spec.command,
+        args: spec.args,
+        preInitVendorNotifications: preInitNotifications.map((n) => n.method),
+        nonJsonLineCount,
+        error: `Timed out after ${timeoutMs}ms. stderr=${stderrChunks.join("").slice(0, 300)}`,
+      });
+    }, timeoutMs);
+
+    child.on("error", (err) => {
+      finish({
+        engine,
+        ok: false,
+        durationMs: Date.now() - startedAt,
+        command: spec.command,
+        args: spec.args,
+        preInitVendorNotifications: preInitNotifications.map((n) => n.method),
+        nonJsonLineCount,
+        error: `Spawn error: ${err.message}`,
+      });
+    });
+
+    const rl = createInterface({ input: child.stdout });
+    rl.on("line", (line) => {
+      const classified = classifyAcpStdoutLine(engine, line);
+      switch (classified.kind) {
+        case "empty":
+          return;
+        case "non_json":
+          nonJsonLineCount += 1;
+          nonJsonDiagnostics.push(classified.rawLine);
+          return;
+        case "ext_notification":
+          preInitNotifications.push(classified.notification);
+          return;
+        case "ext_request":
+          child.stdin.write(`${JSON.stringify(classified.reply)}\n`);
+          return;
+        case "acp_message": {
+          const msg = classified.message;
+          if (msg["id"] === 1) {
+            if (typeof msg["error"] === "object" && msg["error"] !== null) {
+              finish({
+                engine,
+                ok: false,
+                durationMs: Date.now() - startedAt,
+                command: spec.command,
+                args: spec.args,
+                preInitVendorNotifications: preInitNotifications.map((n) => n.method),
+                nonJsonLineCount,
+                error: `JSON-RPC error: ${JSON.stringify(msg["error"])}`,
+              });
+              return;
+            }
+            const resultObj =
+              typeof msg["result"] === "object" && msg["result"] !== null
+                ? (msg["result"] as Record<string, unknown>)
+                : {};
+            const caps = deriveEngineCaps(engine, resultObj);
+            finish({
+              engine,
+              ok: true,
+              durationMs: Date.now() - startedAt,
+              command: spec.command,
+              args: spec.args,
+              caps,
+              preInitVendorNotifications: preInitNotifications.map((n) => n.method),
+              nonJsonLineCount,
+              rawInitializeResult: resultObj,
+            });
+          }
+          return;
+        }
+      }
+    });
+
+    child.on("exit", (code, signal) => {
+      if (!settled) {
+        finish({
+          engine,
+          ok: false,
+          durationMs: Date.now() - startedAt,
+          command: spec.command,
+          args: spec.args,
+          preInitVendorNotifications: preInitNotifications.map((n) => n.method),
+          nonJsonLineCount,
+          error: `Exited before initialize reply (code=${String(code)}, signal=${String(signal)}). stderr=${stderrChunks.join("").slice(0, 300)}`,
+        });
+      }
+    });
+
+    const initializeRequest = {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: 1,
+        clientCapabilities: {},
+        clientInfo: {
+          name: "anyprojects",
+          version: "0.1.0",
+        },
+      },
+    };
+    child.stdin.write(`${JSON.stringify(initializeRequest)}\n`);
+  });
+}

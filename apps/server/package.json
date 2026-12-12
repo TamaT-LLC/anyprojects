@@ -1,0 +1,23 @@
+{
+  "name": "@anyprojects/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "anyprojects": "./dist/cli.js",
+    "anyp": "./dist/cli.js"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@anyprojects/acp-adapters": "workspace:*",
+    "@anyprojects/contracts": "workspace:*"
+  },
+  "devDependencies": {
+    "vitest": "^3.2.4"
+  }
+}
