@@ -1,14 +1,28 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline";
-import type { EngineCaps, EngineErrorKind, EngineId } from "@anyprojects/contracts";
+import type {
+  CancelSemantics,
+  EngineCaps,
+  EngineErrorKind,
+  EngineId,
+  ModelSwitchMode,
+} from "@anyprojects/contracts";
 import { deriveEngineCaps } from "./caps.js";
-import { type EngineSpawnSpec, getDefaultEngineSpawnSpec } from "./specs.js";
+import type { EngineSpawnStagger } from "./spawn-stagger.js";
+import { buildEngineSpawnSpec, type EngineSpawnOptions, type EngineSpawnSpec } from "./specs.js";
 import { classifyAcpStdoutLine, DiagnosticRingBuffer } from "./transport-filter.js";
 
 const JSON_RPC_METHOD_NOT_FOUND = -32601;
+const JSON_RPC_INVALID_PARAMS = -32602;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 3_000;
 const MAX_STDERR_CHARS = 64 * 1024;
+const MODEL_OR_EFFORT_CONFIG_IDS = new Set([
+  "model",
+  "effort",
+  "thought_level",
+  "reasoning_effort",
+]);
 
 export type AcpProcessSpawner = (
   spec: EngineSpawnSpec,
@@ -140,6 +154,8 @@ export type AcpSessionEvent =
       readonly type: "TurnEnded";
       readonly sessionId: string;
       readonly stopReason: AcpStopReason;
+      readonly cancelSemantics: CancelSemantics;
+      readonly rewound: boolean;
     }
   | {
       readonly type: "UsageUpdated";
@@ -257,12 +273,23 @@ const QUOTA_PATTERNS: readonly RegExp[] = [
   /\bquota(?:\s+exceeded|\s+exhausted|\s+limit)?\b/i,
   /\binsufficient[_\s-]?quota\b/i,
   /\bcredit(?:s)?\s+(?:balance|exhausted|depleted|limit)\b/i,
+  /\bno\s+(?:remaining\s+)?credits?\b/i,
   /\bout of credits\b/i,
   /\busage\s+limit\b/i,
   /\bplan\s+limit\b/i,
+  /\bspending\s+limit\b/i,
   /\bcapacity\s+exceeded\b/i,
   /\boverloaded[_\s-]?error\b/i,
+  /\bmodel\s+is\s+(?:currently\s+)?overloaded\b/i,
   /\bbilling\s+(?:hard\s+)?limit\b/i,
+  // Antigravity / Google Gemini / gRPC quota & capacity errors
+  /\bRESOURCE_EXHAUSTED\b/i,
+  /\bRATE_LIMIT_EXCEEDED\b/i,
+  /\bMODEL_CAPACITY_EXHAUSTED\b/i,
+  /\brequests?\s+per\s+(?:minute|day|second|hour)\b/i,
+  /\btokens?\s+per\s+(?:minute|day)\b/i,
+  // Vendor-qualified quota / rate-limit errors (Antigravity / Gemini / xAI / Grok)
+  /\b(?:gemini|google|cloud\s*code|antigravity|xai|grok)\b.*\b(?:quota|rate[_\s-]?limit|exhausted|capacity)\b/i,
 ];
 
 const AUTH_PATTERNS: readonly RegExp[] = [
@@ -275,11 +302,23 @@ const AUTH_PATTERNS: readonly RegExp[] = [
   /\bapi[_\s-]?key\s+(?:is\s+)?(?:invalid|expired|missing|revoked)\b/i,
   /\b(?:access\s+|oauth\s+|refresh\s+)?token\s+(?:has\s+)?(?:expired|invalid|revoked)\b/i,
   /\btoken[_\s-]?expired\b/i,
+  /\btoken\s+refresh\s+failed\b/i,
   /\bsession\s+expired\b/i,
   /\boauth\s+(?:expired|failed|invalid|revoked|error|refresh\s+failed)\b/i,
+  /\boauth2?\s+(?:token|client|credentials?|flow|login)\s+(?:has\s+)?(?:expired|failed|invalid|revoked|missing|required)\b/i,
+  /\binvalid_grant\b/i,
   /\b(?:not\s+logged\s+in|login\s+required|please\s+log\s*in|re-?authenticate)\b/i,
   /\bcredentials?\s+(?:are\s+)?(?:expired|invalid|missing|not\s+found)\b/i,
-  /\bagy\s+acp\s+--login\b/i,
+  // Antigravity (`agy`) / Google OAuth patterns
+  /\bagy\s+(?:acp\s+)?--login\b/i,
+  /\bgoogle\s+oauth\b.*\b(?:expired|invalid|revoked|failed|required|error)\b/i,
+  /\b(?:missing|invalid|expired|unset)\s+(?:google\s+)?(?:oauth|auth)\s+(?:token|credentials?)\b/i,
+  /\b(?:google|gemini|cloud\s*code|oauth|api)\b.*\bPERMISSION_DENIED\b/i,
+  // Grok Build (`grok`) / xAI auth patterns
+  /\bgrok\s+(?:agent\s+)?--reauth(?:enticate)?\b/i,
+  /\.grok\/auth\.json\b/i,
+  /\bXAI_API_KEY\b/i,
+  /\bxai\b.*\b(?:auth|api[_\s-]?key|unauthorized|token|login)\b/i,
 ];
 
 const CRASH_PATTERNS: readonly RegExp[] = [
@@ -359,6 +398,8 @@ export interface AcpSessionClientOptions {
   readonly engine: EngineId;
   readonly cwd: string;
   readonly spec?: EngineSpawnSpec;
+  readonly spawnOptions?: EngineSpawnOptions;
+  readonly spawnStagger?: EngineSpawnStagger;
   readonly env?: NodeJS.ProcessEnv;
   readonly spawner?: AcpProcessSpawner;
   readonly clientInfo?: { readonly name: string; readonly version: string };
@@ -387,6 +428,12 @@ export interface NewSessionParams {
   readonly mcpServers?: readonly McpServerStdioConfig[];
   readonly additionalDirectories?: readonly string[];
   readonly systemPrompt?: AcpSystemPrompt;
+  /**
+   * Optional role contract / prompt appendix injected via `_meta.antigravity.systemPrompt.append`
+   * ONLY when `caps.systemPrompt === "append"` (Antigravity `agy`).
+   * Never sent via Claude's `systemPrompt.override`.
+   */
+  readonly systemPromptAppend?: string | null;
   readonly _meta?: Record<string, unknown>;
   readonly timeoutMs?: number;
 }
@@ -404,6 +451,12 @@ export interface LoadSessionParams {
   readonly mcpServers?: readonly McpServerStdioConfig[];
   readonly additionalDirectories?: readonly string[];
   readonly systemPrompt?: AcpSystemPrompt;
+  /**
+   * Optional role contract / prompt appendix injected via `_meta.antigravity.systemPrompt.append`
+   * ONLY when `caps.systemPrompt === "append"` (Antigravity `agy`).
+   * Never sent via Claude's `systemPrompt.override`.
+   */
+  readonly systemPromptAppend?: string | null;
   readonly _meta?: Record<string, unknown>;
   /**
    * Suppress replayed `session/update` notifications emitted by the agent while
@@ -431,7 +484,33 @@ export interface PromptParams {
 export interface PromptResult {
   readonly sessionId: string;
   readonly stopReason: AcpStopReason;
+  readonly cancelSemantics: CancelSemantics;
+  readonly rewound: boolean;
   readonly rawResult: Record<string, unknown>;
+}
+
+export interface CancelSessionResult {
+  readonly sessionId: string | undefined;
+  readonly sent: boolean;
+  readonly cancelledPermissionCount: number;
+  readonly cancelSemantics: CancelSemantics;
+  readonly rewindsHistory: boolean;
+}
+
+export interface SetModelEffortParams {
+  readonly sessionId?: string;
+  readonly model?: string | null;
+  readonly effort?: string | null;
+  readonly timeoutMs?: number;
+}
+
+export interface RuntimeConfigSwitchResult {
+  readonly applied: boolean;
+  readonly requiresRespawn: boolean;
+  readonly appliedModel?: boolean;
+  readonly appliedEffort?: boolean;
+  readonly methodUsed?: "session/set_config_option" | "session/set_model";
+  readonly unsupportedReason?: string;
 }
 
 export interface AcpExitInfo {
@@ -621,6 +700,7 @@ export class AcpSessionClient {
 
   private readonly env: NodeJS.ProcessEnv;
   private readonly spawner: AcpProcessSpawner;
+  private readonly spawnStagger: EngineSpawnStagger | undefined;
   private readonly clientInfo: { readonly name: string; readonly version: string };
   private readonly clientCapabilities: Record<string, unknown>;
   private readonly defaultRequestTimeoutMs: number;
@@ -640,6 +720,7 @@ export class AcpSessionClient {
   private nextRequestId = 1;
   private caps: EngineCaps | undefined;
   private sessionId: string | undefined;
+  private sessionConfigOptions: readonly Record<string, unknown>[] = [];
   private stderrBuffer = "";
   private exitCode: number | null = null;
   private exitSignal: NodeJS.Signals | null = null;
@@ -654,9 +735,10 @@ export class AcpSessionClient {
   public constructor(options: AcpSessionClientOptions) {
     this.engine = options.engine;
     this.cwd = options.cwd;
-    this.spec = options.spec ?? getDefaultEngineSpawnSpec(options.engine);
+    this.spec = options.spec ?? buildEngineSpawnSpec(options.engine, options.spawnOptions);
     this.env = options.env ? { ...process.env, ...options.env } : { ...process.env };
     this.spawner = options.spawner ?? defaultProcessSpawner;
+    this.spawnStagger = options.spawnStagger;
     this.clientInfo = options.clientInfo ?? { name: "anyprojects", version: "0.1.0" };
     this.clientCapabilities = options.clientCapabilities ?? {};
     this.defaultRequestTimeoutMs = options.defaultRequestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
@@ -694,6 +776,20 @@ export class AcpSessionClient {
 
   public getCaps(): EngineCaps | undefined {
     return this.caps;
+  }
+
+  public getCancelSemantics(): CancelSemantics {
+    if (this.caps) {
+      return this.caps.cancelSemantics;
+    }
+    return this.engine === "grok" ? "rewind" : "keep";
+  }
+
+  public getModelSwitchMode(): ModelSwitchMode {
+    if (this.caps) {
+      return this.caps.modelSwitch;
+    }
+    return this.engine === "grok" ? "spawn-arg" : "runtime";
   }
 
   public getSessionId(): string | undefined {
@@ -794,6 +890,9 @@ export class AcpSessionClient {
   }
 
   public async initialize(options?: InitializeOptions): Promise<InitializeSessionResult> {
+    if (!this.child && this.spawnStagger) {
+      await this.spawnStagger.waitTurn(this.engine);
+    }
     this.start();
     const raw = await this.sendRequest(
       "initialize",
@@ -821,11 +920,9 @@ export class AcpSessionClient {
     if (params.additionalDirectories && params.additionalDirectories.length > 0) {
       payload["additionalDirectories"] = [...params.additionalDirectories];
     }
-    if (params.systemPrompt) {
-      payload["systemPrompt"] = params.systemPrompt;
-    }
-    if (params._meta) {
-      payload["_meta"] = params._meta;
+    const mergedMeta = this.buildSessionMeta(params);
+    if (mergedMeta) {
+      payload["_meta"] = mergedMeta;
     }
 
     const raw = await this.sendRequest("session/new", payload, {
@@ -842,6 +939,7 @@ export class AcpSessionClient {
     }
     this.sessionId = sessionId;
     this.toolMetadata.clear();
+    this.captureConfigOptions(rawResult["configOptions"]);
 
     return {
       sessionId,
@@ -864,11 +962,9 @@ export class AcpSessionClient {
     if (params.additionalDirectories && params.additionalDirectories.length > 0) {
       payload["additionalDirectories"] = [...params.additionalDirectories];
     }
-    if (params.systemPrompt) {
-      payload["systemPrompt"] = params.systemPrompt;
-    }
-    if (params._meta) {
-      payload["_meta"] = params._meta;
+    const mergedMeta = this.buildSessionMeta(params);
+    if (mergedMeta) {
+      payload["_meta"] = mergedMeta;
     }
 
     this.suppressingReplay = suppressReplay;
@@ -887,6 +983,7 @@ export class AcpSessionClient {
       });
       const rawResult = asRecord(raw);
       this.sessionId = params.sessionId;
+      this.captureConfigOptions(rawResult["configOptions"]);
       return {
         sessionId: params.sessionId,
         replayedUpdateCount: this.suppressedReplayCount,
@@ -899,6 +996,237 @@ export class AcpSessionClient {
     } finally {
       this.suppressingReplay = false;
     }
+  }
+
+  public async setConfigOption(
+    configId: string,
+    value: string | boolean,
+    options?: {
+      readonly sessionId?: string;
+      readonly timeoutMs?: number;
+    },
+  ): Promise<RuntimeConfigSwitchResult> {
+    if (this.getModelSwitchMode() === "spawn-arg" && MODEL_OR_EFFORT_CONFIG_IDS.has(configId)) {
+      return {
+        applied: false,
+        requiresRespawn: true,
+        unsupportedReason: `Engine "${this.engine}" requires respawn with CLI spawn arguments to update "${configId}"`,
+      };
+    }
+
+    const targetSessionId = options?.sessionId ?? this.sessionId;
+    if (!targetSessionId) {
+      throw new UnknownEngineError({
+        engine: this.engine,
+        message: "Cannot send session/set_config_option before creating or loading a session",
+        stderr: this.stderrBuffer,
+      });
+    }
+
+    const payload: Record<string, unknown> = {
+      sessionId: targetSessionId,
+      configId,
+      value,
+      ...(typeof value === "boolean" ? { type: "boolean" } : {}),
+    };
+
+    try {
+      const raw = await this.sendRequest("session/set_config_option", payload, {
+        timeoutMs: options?.timeoutMs ?? this.defaultRequestTimeoutMs,
+      });
+      const rawResult = asRecord(raw);
+      if (rawResult["configOptions"] !== undefined) {
+        this.captureConfigOptions(rawResult["configOptions"]);
+      }
+      return {
+        applied: true,
+        requiresRespawn: false,
+        methodUsed: "session/set_config_option",
+      };
+    } catch (err) {
+      if (err instanceof AcpEngineError && err.rpcCode === JSON_RPC_METHOD_NOT_FOUND) {
+        return {
+          applied: false,
+          requiresRespawn: true,
+          unsupportedReason: err.message,
+        };
+      }
+      throw err;
+    }
+  }
+
+  public async setModel(
+    model: string,
+    options?: {
+      readonly sessionId?: string;
+      readonly timeoutMs?: number;
+    },
+  ): Promise<RuntimeConfigSwitchResult> {
+    const trimmedModel = model.trim();
+    if (!trimmedModel) {
+      return {
+        applied: true,
+        requiresRespawn: false,
+      };
+    }
+
+    if (this.getModelSwitchMode() === "spawn-arg") {
+      return {
+        applied: false,
+        requiresRespawn: true,
+        appliedModel: false,
+        unsupportedReason: `Engine "${this.engine}" requires respawn with CLI spawn arguments to switch model`,
+      };
+    }
+
+    const targetSessionId = options?.sessionId ?? this.sessionId;
+    if (!targetSessionId) {
+      throw new UnknownEngineError({
+        engine: this.engine,
+        message: "Cannot switch model before creating or loading a session",
+        stderr: this.stderrBuffer,
+      });
+    }
+
+    const timeoutMs = options?.timeoutMs ?? this.defaultRequestTimeoutMs;
+    const modelConfigId = this.resolveConfigOptionId("model", ["model"]) ?? "model";
+
+    try {
+      const raw = await this.sendRequest(
+        "session/set_config_option",
+        {
+          sessionId: targetSessionId,
+          configId: modelConfigId,
+          value: trimmedModel,
+        },
+        { timeoutMs },
+      );
+      const rawResult = asRecord(raw);
+      if (rawResult["configOptions"] !== undefined) {
+        this.captureConfigOptions(rawResult["configOptions"]);
+      }
+      return {
+        applied: true,
+        requiresRespawn: false,
+        appliedModel: true,
+        methodUsed: "session/set_config_option",
+      };
+    } catch (err) {
+      if (
+        !(err instanceof AcpEngineError) ||
+        (err.rpcCode !== JSON_RPC_METHOD_NOT_FOUND && err.rpcCode !== JSON_RPC_INVALID_PARAMS)
+      ) {
+        throw err;
+      }
+    }
+
+    // Fallback to ACP `session/set_model` for adapters that expose the dedicated method.
+    try {
+      await this.sendRequest(
+        "session/set_model",
+        {
+          sessionId: targetSessionId,
+          modelId: trimmedModel,
+        },
+        { timeoutMs },
+      );
+      return {
+        applied: true,
+        requiresRespawn: false,
+        appliedModel: true,
+        methodUsed: "session/set_model",
+      };
+    } catch (err) {
+      if (err instanceof AcpEngineError && err.rpcCode === JSON_RPC_METHOD_NOT_FOUND) {
+        return {
+          applied: false,
+          requiresRespawn: true,
+          appliedModel: false,
+          unsupportedReason: err.message,
+        };
+      }
+      throw err;
+    }
+  }
+
+  public async setModelAndEffort(params: SetModelEffortParams): Promise<RuntimeConfigSwitchResult> {
+    const model =
+      typeof params.model === "string" && params.model.trim().length > 0
+        ? params.model.trim()
+        : undefined;
+    const effort =
+      typeof params.effort === "string" && params.effort.trim().length > 0
+        ? params.effort.trim()
+        : undefined;
+
+    if (!model && !effort) {
+      return {
+        applied: true,
+        requiresRespawn: false,
+      };
+    }
+
+    if (this.getModelSwitchMode() === "spawn-arg") {
+      return {
+        applied: false,
+        requiresRespawn: true,
+        ...(model ? { appliedModel: false } : {}),
+        ...(effort ? { appliedEffort: false } : {}),
+        unsupportedReason: `Engine "${this.engine}" requires respawn with CLI spawn arguments to switch model or effort`,
+      };
+    }
+
+    const requestOptions = {
+      ...(params.sessionId !== undefined ? { sessionId: params.sessionId } : {}),
+      ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
+    };
+
+    let appliedModel: boolean | undefined;
+    let methodUsed: "session/set_config_option" | "session/set_model" | undefined;
+
+    if (model) {
+      const modelRes = await this.setModel(model, requestOptions);
+      appliedModel = modelRes.applied;
+      if (modelRes.methodUsed) {
+        methodUsed = modelRes.methodUsed;
+      }
+      if (!modelRes.applied) {
+        return {
+          applied: false,
+          requiresRespawn: modelRes.requiresRespawn,
+          appliedModel: false,
+          ...(effort ? { appliedEffort: false } : {}),
+          ...(modelRes.unsupportedReason !== undefined
+            ? { unsupportedReason: modelRes.unsupportedReason }
+            : {}),
+        };
+      }
+    }
+
+    if (!effort) {
+      return {
+        applied: true,
+        requiresRespawn: false,
+        ...(appliedModel !== undefined ? { appliedModel } : {}),
+        ...(methodUsed !== undefined ? { methodUsed } : {}),
+      };
+    }
+
+    const effortRes = await this.applyEffortRuntime(effort, requestOptions);
+    return {
+      applied: effortRes.applied,
+      requiresRespawn: effortRes.requiresRespawn,
+      ...(appliedModel !== undefined ? { appliedModel } : {}),
+      appliedEffort: effortRes.applied,
+      ...(effortRes.methodUsed !== undefined
+        ? { methodUsed: effortRes.methodUsed }
+        : methodUsed !== undefined
+          ? { methodUsed }
+          : {}),
+      ...(effortRes.unsupportedReason !== undefined
+        ? { unsupportedReason: effortRes.unsupportedReason }
+        : {}),
+    };
   }
 
   public async prompt(params: PromptParams): Promise<PromptResult> {
@@ -930,16 +1258,24 @@ export class AcpSessionClient {
       const rawResult = asRecord(raw);
       const stopReason: AcpStopReason =
         typeof rawResult["stopReason"] === "string" ? rawResult["stopReason"] : "end_turn";
+      const resultMeta = asRecord(rawResult["_meta"]);
+      const cancelSemantics: CancelSemantics =
+        resultMeta["cancelRewind"] === true ? "rewind" : this.getCancelSemantics();
+      const rewound = stopReason === "cancelled" && cancelSemantics === "rewind";
 
       this.emitEvent({
         type: "TurnEnded",
         sessionId: targetSessionId,
         stopReason,
+        cancelSemantics,
+        rewound,
       });
 
       return {
         sessionId: targetSessionId,
         stopReason,
+        cancelSemantics,
+        rewound,
         rawResult,
       };
     } finally {
@@ -947,21 +1283,36 @@ export class AcpSessionClient {
     }
   }
 
-  public async cancel(sessionId?: string): Promise<void> {
+  public async cancel(sessionId?: string): Promise<CancelSessionResult> {
     const targetSessionId = sessionId ?? this.sessionId;
+    const cancelSemantics = this.getCancelSemantics();
     // Always reply `{ outcome: "cancelled" }` to pending permission requests first so
     // the agent never deadlocks waiting for a permission response while handling cancel.
-    this.cancelPendingPermissions(targetSessionId);
+    const cancelledPermissionCount = this.cancelPendingPermissions(targetSessionId);
 
     if (!targetSessionId || !this.child || this.processClosed) {
-      return;
+      return {
+        sessionId: targetSessionId,
+        sent: false,
+        cancelledPermissionCount,
+        cancelSemantics,
+        rewindsHistory: cancelSemantics === "rewind",
+      };
     }
 
-    this.writeJson({
+    const sent = this.writeJson({
       jsonrpc: "2.0",
       method: "session/cancel",
       params: { sessionId: targetSessionId },
     });
+
+    return {
+      sessionId: targetSessionId,
+      sent,
+      cancelledPermissionCount,
+      cancelSemantics,
+      rewindsHistory: cancelSemantics === "rewind",
+    };
   }
 
   public resolvePermission(requestId: string, resolution: PermissionResolution): boolean {
@@ -1548,9 +1899,148 @@ export class AcpSessionClient {
         return;
       }
 
+      case "config_option_update": {
+        this.captureConfigOptions(update["configOptions"]);
+        return;
+      }
+
       default:
         return;
     }
+  }
+
+  private buildSessionMeta(params: {
+    readonly systemPrompt?: AcpSystemPrompt;
+    readonly systemPromptAppend?: string | null;
+    readonly _meta?: Record<string, unknown>;
+  }): Record<string, unknown> | undefined {
+    // Never use Claude's `systemPrompt.override` (docs/03 §1); only inject
+    // `_meta.antigravity.systemPrompt.append` when the initialized engine advertises `append`.
+    const explicitAppend =
+      typeof params.systemPromptAppend === "string" && params.systemPromptAppend.trim().length > 0
+        ? params.systemPromptAppend
+        : undefined;
+    const legacyAppend =
+      explicitAppend === undefined && params.systemPrompt?.mode === "append"
+        ? extractTextFromContent(params.systemPrompt.content)
+        : undefined;
+    const appendText = explicitAppend ?? legacyAppend;
+
+    if (this.caps?.systemPrompt !== "append" || !appendText || appendText.trim().length === 0) {
+      return params._meta ? { ...params._meta } : undefined;
+    }
+
+    const baseMeta = isRecord(params._meta) ? { ...params._meta } : {};
+    const baseAntigravity = isRecord(baseMeta["antigravity"]) ? { ...baseMeta["antigravity"] } : {};
+    const baseSysPrompt = isRecord(baseAntigravity["systemPrompt"])
+      ? { ...baseAntigravity["systemPrompt"] }
+      : {};
+
+    baseMeta["antigravity"] = {
+      ...baseAntigravity,
+      systemPrompt: {
+        ...baseSysPrompt,
+        append: appendText,
+      },
+    };
+    return baseMeta;
+  }
+
+  private captureConfigOptions(raw: unknown): void {
+    if (!Array.isArray(raw)) {
+      return;
+    }
+    this.sessionConfigOptions = raw.filter(isRecord);
+  }
+
+  private resolveConfigOptionId(
+    category: string,
+    candidateIds: readonly string[],
+  ): string | undefined {
+    for (const option of this.sessionConfigOptions) {
+      const id = typeof option["id"] === "string" ? option["id"] : undefined;
+      if (id && option["category"] === category) {
+        return id;
+      }
+    }
+    for (const candidate of candidateIds) {
+      for (const option of this.sessionConfigOptions) {
+        if (option["id"] === candidate) {
+          return candidate;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  private async applyEffortRuntime(
+    effort: string,
+    options: {
+      readonly sessionId?: string;
+      readonly timeoutMs?: number;
+    },
+  ): Promise<RuntimeConfigSwitchResult> {
+    const targetSessionId = options.sessionId ?? this.sessionId;
+    if (!targetSessionId) {
+      throw new UnknownEngineError({
+        engine: this.engine,
+        message: "Cannot switch effort before creating or loading a session",
+        stderr: this.stderrBuffer,
+      });
+    }
+
+    const advertisedId = this.resolveConfigOptionId("thought_level", [
+      "effort",
+      "thought_level",
+      "reasoning_effort",
+    ]);
+    const candidates = advertisedId
+      ? [advertisedId]
+      : ["effort", "thought_level", "reasoning_effort"];
+    const timeoutMs = options.timeoutMs ?? this.defaultRequestTimeoutMs;
+
+    let lastUnsupportedReason: string | undefined;
+    for (const configId of candidates) {
+      try {
+        const raw = await this.sendRequest(
+          "session/set_config_option",
+          {
+            sessionId: targetSessionId,
+            configId,
+            value: effort,
+          },
+          { timeoutMs },
+        );
+        const rawResult = asRecord(raw);
+        if (rawResult["configOptions"] !== undefined) {
+          this.captureConfigOptions(rawResult["configOptions"]);
+        }
+        return {
+          applied: true,
+          requiresRespawn: false,
+          methodUsed: "session/set_config_option",
+        };
+      } catch (err) {
+        if (err instanceof AcpEngineError && err.rpcCode === JSON_RPC_METHOD_NOT_FOUND) {
+          return {
+            applied: false,
+            requiresRespawn: true,
+            unsupportedReason: err.message,
+          };
+        }
+        if (err instanceof AcpEngineError && err.rpcCode === JSON_RPC_INVALID_PARAMS) {
+          lastUnsupportedReason = err.message;
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    return {
+      applied: false,
+      requiresRespawn: true,
+      unsupportedReason: lastUnsupportedReason ?? "Adapter does not expose an effort config option",
+    };
   }
 
   private handleProcessFailure(message: string, cause: unknown): void {

@@ -61,7 +61,10 @@ export class EventUpcasterRegistry {
         throw new Error(`Cycle detected in event upcasters for ${eventType} at v${currentVersion}`);
       }
       visited.add(currentVersion);
-      const step = byVersion.get(currentVersion)!;
+      const step = byVersion.get(currentVersion);
+      if (!step) {
+        break;
+      }
       currentPayload = step.upcast(currentPayload);
       currentVersion = step.toVersion;
     }
@@ -116,7 +119,15 @@ export class EventSink {
   private readonly stmtInsertThread: Database.Statement;
   private readonly stmtUpdateThreadEngine: Database.Statement;
   private readonly stmtUpdateThreadStatus: Database.Statement;
+  private readonly stmtUpdateThreadCheckpoint: Database.Statement;
+  private readonly stmtUpdateThreadConflicts: Database.Statement;
   private readonly stmtSelectThread: Database.Statement;
+
+  private readonly stmtUpsertWorktree: Database.Statement;
+  private readonly stmtDeleteWorktree: Database.Statement;
+  private readonly stmtFindTaskByThread: Database.Statement;
+  private readonly stmtInsertTaskForPr: Database.Statement;
+  private readonly stmtUpsertTaskPr: Database.Statement;
 
   private readonly stmtInsertTurn: Database.Statement;
   private readonly stmtUpdateTurnDispatched: Database.Statement;
@@ -198,7 +209,37 @@ export class EventSink {
        SET status = ?, revision = revision + 1, updated_at = ?
        WHERE id = ?`,
     );
+    this.stmtUpdateThreadCheckpoint = w.prepare(
+      `UPDATE threads
+       SET latest_checkpoint_ref = ?, updated_at = ?
+       WHERE id = ?`,
+    );
+    this.stmtUpdateThreadConflicts = w.prepare(
+      `UPDATE threads
+       SET conflict_thread_ids_json = ?, revision = revision + 1, updated_at = ?
+       WHERE id = ?`,
+    );
     this.stmtSelectThread = w.prepare(`SELECT * FROM threads WHERE id = ?`);
+
+    this.stmtUpsertWorktree = w.prepare(
+      `INSERT OR REPLACE INTO thread_worktrees
+         (thread_id, repo_id, worktree_path, branch_name, base_branch, base_commit)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+    this.stmtDeleteWorktree = w.prepare(
+      `DELETE FROM thread_worktrees WHERE thread_id = ? AND repo_id = ?`,
+    );
+    this.stmtFindTaskByThread = w.prepare(
+      `SELECT id FROM tasks WHERE assigned_thread_id = ? LIMIT 1`,
+    );
+    this.stmtInsertTaskForPr = w.prepare(
+      `INSERT OR IGNORE INTO tasks
+         (id, project_id, title, assigned_thread_id, arena_group_id, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, NULL, 'review', ?, ?)`,
+    );
+    this.stmtUpsertTaskPr = w.prepare(
+      `INSERT OR REPLACE INTO task_prs (task_id, repo_id, pr_url) VALUES (?, ?, ?)`,
+    );
 
     this.stmtInsertTurn = w.prepare(
       `INSERT INTO turns
@@ -593,6 +634,13 @@ export class EventSink {
           event.payload.endedAt,
           event.payload.turnId,
         );
+        if (event.payload.endCheckpointRef) {
+          this.stmtUpdateThreadCheckpoint.run(
+            event.payload.endCheckpointRef,
+            event.payload.endedAt,
+            event.payload.threadId,
+          );
+        }
         const updated = this.readTurnProjection(event.payload.turnId);
         if (updated) {
           ops.push({ op: "turn.upserted", turn: updated });
@@ -608,6 +656,13 @@ export class EventSink {
           event.payload.endedAt,
           event.payload.turnId,
         );
+        if (event.payload.endCheckpointRef) {
+          this.stmtUpdateThreadCheckpoint.run(
+            event.payload.endCheckpointRef,
+            event.payload.endedAt,
+            event.payload.threadId,
+          );
+        }
         const updated = this.readTurnProjection(event.payload.turnId);
         if (updated) {
           ops.push({ op: "turn.upserted", turn: updated });
@@ -751,6 +806,73 @@ export class EventSink {
         if (updated) {
           ops.push({ op: "permission.upserted", permission: updated });
         }
+        break;
+      }
+
+      case "WorktreeCreated": {
+        const { worktree } = event.payload;
+        this.stmtUpsertWorktree.run(
+          worktree.threadId,
+          worktree.repoId,
+          worktree.worktreePath,
+          worktree.branchName,
+          worktree.baseBranch,
+          worktree.baseCommit,
+        );
+        ops.push({ op: "worktree.created", worktree });
+        break;
+      }
+
+      case "WorktreeRemoved": {
+        this.stmtDeleteWorktree.run(event.payload.threadId, event.payload.repoId);
+        ops.push({
+          op: "worktree.removed",
+          threadId: event.payload.threadId,
+          repoId: event.payload.repoId,
+        });
+        break;
+      }
+
+      case "ConflictsUpdated": {
+        const conflictIds = [...new Set(event.payload.conflicts.map((c) => c.conflictingThreadId))];
+        this.stmtUpdateThreadConflicts.run(
+          JSON.stringify(conflictIds),
+          event.createdAt,
+          event.payload.threadId,
+        );
+        const updated = this.readThreadProjection(event.payload.threadId);
+        ops.push({
+          op: "conflicts.updated",
+          threadId: event.payload.threadId,
+          conflicts: event.payload.conflicts,
+        });
+        if (updated) {
+          ops.push({
+            op: "thread.upserted",
+            thread: { ...updated, conflictDetails: event.payload.conflicts },
+          });
+        }
+        break;
+      }
+
+      case "PullRequestCreated": {
+        const { pr } = event.payload;
+        const existingTask = this.stmtFindTaskByThread.get(pr.threadId) as
+          | { id: string }
+          | undefined;
+        const taskId = existingTask?.id ?? pr.threadId;
+        if (!existingTask) {
+          this.stmtInsertTaskForPr.run(
+            taskId,
+            event.projectId,
+            pr.title,
+            pr.threadId,
+            pr.createdAt,
+            pr.createdAt,
+          );
+        }
+        this.stmtUpsertTaskPr.run(taskId, pr.repoId, pr.prUrl);
+        ops.push({ op: "pr.created", pr });
         break;
       }
     }

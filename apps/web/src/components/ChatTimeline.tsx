@@ -13,6 +13,14 @@ import type { CommandErrorNotice } from "../store.js";
 import { ENGINE_META, EngineBadge, ToolCallStatusBadge, TurnStatusPill } from "./EngineBadge.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
 
+const EFFORT_LEVELS = ["", "low", "medium", "high"] as const;
+
+export interface SwitchEngineInput {
+  readonly engine: EngineId;
+  readonly model?: string | null;
+  readonly effort?: string | null;
+}
+
 export interface ChatTimelineProps {
   readonly thread: Thread | undefined;
   readonly activeTurn: Turn | undefined;
@@ -24,7 +32,7 @@ export interface ChatTimelineProps {
   readonly isConnected: boolean;
   readonly onSendPrompt: (text: string) => void;
   readonly onCancelTurn: (turnId: string) => void;
-  readonly onSwitchEngine: (engine: EngineId) => void;
+  readonly onSwitchEngine: (input: SwitchEngineInput) => void;
   readonly onSelectThread: (threadId: string) => void;
   readonly onDismissError: () => void;
 }
@@ -118,8 +126,18 @@ function ToolCallCard(props: { item: ToolCallItem }) {
 
 export function ChatTimeline(props: ChatTimelineProps) {
   const [draft, setDraft] = createSignal("");
+  const [showModelOptions, setShowModelOptions] = createSignal(false);
+  const [modelDraft, setModelDraft] = createSignal("");
+  const [effortDraft, setEffortDraft] = createSignal("");
+
   let scrollContainer: HTMLDivElement | undefined;
   let stickToBottom = true;
+
+  createEffect(() => {
+    const t = props.thread;
+    setModelDraft(t?.preferredModel ?? "");
+    setEffortDraft(t?.preferredEffort ?? "");
+  });
 
   const isTurnActive = () => {
     const status = props.activeTurn?.status;
@@ -164,6 +182,22 @@ export function ChatTimeline(props: ChatTimelineProps) {
       ev.preventDefault();
       submitPrompt();
     }
+  };
+
+  const handleApplyModelOptions = (ev: SubmitEvent) => {
+    ev.preventDefault();
+    const thread = props.thread;
+    if (!thread || !props.isConnected) {
+      return;
+    }
+    const model = modelDraft().trim();
+    const effort = effortDraft().trim();
+    props.onSwitchEngine({
+      engine: thread.preferredEngine,
+      model: model.length > 0 ? model : null,
+      effort: effort.length > 0 ? effort : null,
+    });
+    setShowModelOptions(false);
   };
 
   return (
@@ -216,12 +250,17 @@ export function ChatTimeline(props: ChatTimelineProps) {
         >
           {(t) => (
             <>
-              <div class="flex min-w-0 items-center gap-2.5">
+              <div class="flex min-w-0 items-center gap-2">
                 <h1 class="truncate text-[13.5px] font-semibold text-zinc-100">{t().title}</h1>
                 <span class="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] uppercase text-zinc-400">
                   {t().role}
                 </span>
                 <EngineBadge engine={t().preferredEngine} />
+                <Show when={t().preferredModel || t().preferredEffort}>
+                  <span class="hidden truncate rounded border border-zinc-800 bg-zinc-900/80 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400 xl:inline">
+                    {[t().preferredModel, t().preferredEffort].filter(Boolean).join(" · ")}
+                  </span>
+                </Show>
                 <Show when={props.activeTurn}>
                   {(turn) => <TurnStatusPill status={turn().status} />}
                 </Show>
@@ -232,13 +271,29 @@ export function ChatTimeline(props: ChatTimelineProps) {
                   aria-label="Switch Thread Engine"
                   value={t().preferredEngine}
                   disabled={!props.isConnected}
-                  onChange={(ev) => props.onSwitchEngine(ev.currentTarget.value as EngineId)}
+                  onChange={(ev) =>
+                    props.onSwitchEngine({
+                      engine: ev.currentTarget.value as EngineId,
+                      model: t().preferredModel,
+                      effort: t().preferredEffort,
+                    })
+                  }
                   class="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11.5px] text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50"
                 >
                   <For each={ALL_ENGINE_IDS}>
                     {(id) => <option value={id}>{ENGINE_META[id].label}</option>}
                   </For>
                 </select>
+
+                <button
+                  type="button"
+                  aria-label="Configure Model and Effort"
+                  disabled={!props.isConnected}
+                  onClick={() => setShowModelOptions((v) => !v)}
+                  class="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 font-mono text-[11px] text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+                >
+                  {showModelOptions() ? "Close" : "Model"}
+                </button>
 
                 <Show when={isTurnActive() && props.activeTurn}>
                   {(turn) => (
@@ -257,6 +312,40 @@ export function ChatTimeline(props: ChatTimelineProps) {
         </Show>
       </header>
 
+      {/* Optional Model / Effort Override Bar */}
+      <Show when={showModelOptions() && props.thread}>
+        <form
+          onSubmit={handleApplyModelOptions}
+          class="flex flex-wrap items-center gap-2 border-b border-zinc-800/80 bg-zinc-900/60 px-4 py-2"
+        >
+          <input
+            type="text"
+            aria-label="Engine Model"
+            placeholder="Model override (e.g. gpt-5.3-codex, grok-code-fast)"
+            value={modelDraft()}
+            onInput={(ev) => setModelDraft(ev.currentTarget.value)}
+            class="min-w-[200px] flex-1 rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11.5px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500"
+          />
+          <select
+            aria-label="Engine Effort"
+            value={effortDraft()}
+            onChange={(ev) => setEffortDraft(ev.currentTarget.value)}
+            class="rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11.5px] text-zinc-200 outline-none focus:border-sky-500"
+          >
+            <For each={EFFORT_LEVELS}>
+              {(level) => <option value={level}>{level === "" ? "Effort: default" : level}</option>}
+            </For>
+          </select>
+          <button
+            type="submit"
+            disabled={!props.isConnected}
+            class="rounded bg-sky-600 px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+          >
+            Apply
+          </button>
+        </form>
+      </Show>
+
       {/* Timeline Body */}
       <div
         ref={scrollContainer}
@@ -272,8 +361,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
                   Local-First Multi-Agent Control Plane
                 </div>
                 <p class="text-[12.5px] leading-relaxed text-zinc-500">
-                  Create a project in the left pane to coordinate Claude Code and OpenAI Codex over
-                  ACP with zero-flicker streaming and explicit permission control.
+                  Create a project in the left pane to coordinate Claude Code, OpenAI Codex,
+                  Antigravity, and Grok Build over ACP with zero-flicker streaming and explicit
+                  permission control.
                 </p>
               </div>
             </div>
@@ -288,8 +378,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
                     Ready on {props.thread ? ENGINE_META[props.thread.preferredEngine].label : ""}
                   </p>
                   <p class="text-[12px] text-zinc-500">
-                    Send a prompt below to dispatch a turn. Switch engines anytime from the header
-                    or composer.
+                    Send a prompt below to dispatch a turn. Switch between Claude, Codex,
+                    Antigravity, and Grok anytime from the header or composer.
                   </p>
                 </div>
               </div>
@@ -372,15 +462,21 @@ export function ChatTimeline(props: ChatTimelineProps) {
             <div class="flex items-center gap-1.5">
               <Show when={props.thread}>
                 {(t) => (
-                  <div class="flex items-center gap-1">
-                    <For each={["claude", "codex"] as const}>
+                  <div class="flex flex-wrap items-center gap-1">
+                    <For each={ALL_ENGINE_IDS}>
                       {(eng) => {
                         const active = () => t().preferredEngine === eng;
                         return (
                           <button
                             type="button"
                             disabled={!props.isConnected}
-                            onClick={() => props.onSwitchEngine(eng)}
+                            onClick={() =>
+                              props.onSwitchEngine({
+                                engine: eng,
+                                model: t().preferredModel,
+                                effort: t().preferredEffort,
+                              })
+                            }
                             class={`rounded-md px-2 py-1 font-mono text-[11px] transition-colors ${
                               active()
                                 ? ENGINE_META[eng].badgeClass

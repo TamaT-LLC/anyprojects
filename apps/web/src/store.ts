@@ -4,9 +4,13 @@ import type {
   Project,
   ProjectionOp,
   ProjectRepository,
+  PullRequestInfo,
   SafeModeState,
   ServerFrame,
   Thread,
+  ThreadConflictInfo,
+  ThreadDiffPayload,
+  ThreadWorktreeInfo,
   TimelineItem,
   Turn,
   WorkspaceProjectionSnapshot,
@@ -53,6 +57,11 @@ export interface WorkspaceStoreState {
   permissions: Record<string, Permission>;
   timeline: Record<string, string[]>;
   items: Record<string, TimelineItem>;
+  worktrees: Record<string, ThreadWorktreeInfo>;
+  conflicts: Record<string, ThreadConflictInfo[]>;
+  prs: Record<string, PullRequestInfo[]>;
+  diffs: Record<string, ThreadDiffPayload>;
+  diffLoading: Record<string, boolean>;
   safeMode: SafeModeState;
   selectedThreadId: string | null;
   pendingCommands: Record<string, PendingCommandEntry>;
@@ -112,10 +121,53 @@ function cloneRecordValues<T extends object>(
   return out;
 }
 
+function cloneConflictList(conflicts: readonly ThreadConflictInfo[]): ThreadConflictInfo[] {
+  return conflicts.map((entry) => ({
+    ...entry,
+    conflictingFiles: [...entry.conflictingFiles],
+  }));
+}
+
+function cloneConflictsRecord(
+  record: Readonly<Record<string, readonly ThreadConflictInfo[]>> | undefined,
+): Record<string, ThreadConflictInfo[]> {
+  const out: Record<string, ThreadConflictInfo[]> = {};
+  if (!record) {
+    return out;
+  }
+  for (const [k, v] of Object.entries(record)) {
+    out[k] = cloneConflictList(v);
+  }
+  return out;
+}
+
+function clonePrsRecord(
+  record: Readonly<Record<string, readonly PullRequestInfo[]>> | undefined,
+): Record<string, PullRequestInfo[]> {
+  const out: Record<string, PullRequestInfo[]> = {};
+  if (!record) {
+    return out;
+  }
+  for (const [k, v] of Object.entries(record)) {
+    out[k] = v.map((pr) => ({ ...pr }));
+  }
+  return out;
+}
+
+function cloneThread(v: Thread): Thread {
+  return {
+    ...v,
+    conflictThreadIds: [...v.conflictThreadIds],
+    ...(v.conflictDetails !== undefined
+      ? { conflictDetails: cloneConflictList(v.conflictDetails) }
+      : {}),
+  };
+}
+
 function cloneThreads(record: Readonly<Record<string, Thread>>): Record<string, Thread> {
   const out: Record<string, Thread> = {};
   for (const [k, v] of Object.entries(record)) {
-    out[k] = { ...v, conflictThreadIds: [...v.conflictThreadIds] };
+    out[k] = cloneThread(v);
   }
   return out;
 }
@@ -128,6 +180,13 @@ function cloneTimeline(
     out[k] = [...v];
   }
   return out;
+}
+
+function cloneDiffPayload(diff: ThreadDiffPayload): ThreadDiffPayload {
+  return {
+    ...diff,
+    files: diff.files.map((file) => ({ ...file })),
+  };
 }
 
 function pickDefaultThreadId(
@@ -158,6 +217,11 @@ function createInitialState(): WorkspaceStoreState {
     permissions: {},
     timeline: {},
     items: {},
+    worktrees: {},
+    conflicts: {},
+    prs: {},
+    diffs: {},
+    diffLoading: {},
     safeMode: { active: false },
     selectedThreadId: null,
     pendingCommands: {},
@@ -377,10 +441,11 @@ export function createWorkspaceStore(
       }
 
       case "thread.upserted": {
-        setState("threads", op.thread.id, {
-          ...op.thread,
-          conflictThreadIds: [...op.thread.conflictThreadIds],
-        });
+        const cloned = cloneThread(op.thread);
+        setState("threads", op.thread.id, cloned);
+        if (op.thread.conflictDetails !== undefined) {
+          setState("conflicts", op.thread.id, cloneConflictList(op.thread.conflictDetails));
+        }
         if (!state.timeline[op.thread.id]) {
           setState("timeline", op.thread.id, []);
         }
@@ -417,6 +482,45 @@ export function createWorkspaceStore(
         setState("safeMode", nextSafeMode);
         break;
       }
+
+      case "worktree.created": {
+        setState("worktrees", op.worktree.threadId, { ...op.worktree });
+        break;
+      }
+
+      case "worktree.removed": {
+        setState(
+          "worktrees",
+          produce((draft) => {
+            delete draft[op.threadId];
+          }),
+        );
+        break;
+      }
+
+      case "conflicts.updated": {
+        const clonedConflicts = cloneConflictList(op.conflicts);
+        setState("conflicts", op.threadId, clonedConflicts);
+        const existingThread = state.threads[op.threadId];
+        if (existingThread) {
+          const conflictIds = Array.from(
+            new Set(clonedConflicts.map((entry) => entry.conflictingThreadId)),
+          );
+          setState("threads", op.threadId, {
+            ...existingThread,
+            conflictThreadIds: conflictIds,
+            conflictDetails: clonedConflicts,
+          });
+        }
+        break;
+      }
+
+      case "pr.created": {
+        const existingList = state.prs[op.pr.threadId] ?? [];
+        const withoutDup = existingList.filter((entry) => entry.prUrl !== op.pr.prUrl);
+        setState("prs", op.pr.threadId, [...withoutDup, { ...op.pr }]);
+        break;
+      }
     }
   }
 
@@ -434,6 +538,15 @@ export function createWorkspaceStore(
     const nextPermissions = cloneRecordValues(snap.permissions);
     const nextTimeline = cloneTimeline(snap.timeline);
     const nextItems = cloneRecordValues(snap.items);
+    const nextWorktrees = snap.worktrees ? cloneRecordValues(snap.worktrees) : {};
+    const nextConflicts = cloneConflictsRecord(snap.conflicts);
+    // Ensure thread-embedded conflictDetails are also indexed in state.conflicts if top-level omitted
+    for (const thread of Object.values(nextThreads)) {
+      if (thread.conflictDetails && !nextConflicts[thread.id]) {
+        nextConflicts[thread.id] = cloneConflictList(thread.conflictDetails);
+      }
+    }
+    const nextPrs = clonePrsRecord(snap.prs);
     const nextSafeMode: SafeModeState = snap.safeMode
       ? snap.safeMode.reason !== undefined
         ? { active: snap.safeMode.active, reason: snap.safeMode.reason }
@@ -485,11 +598,16 @@ export function createWorkspaceStore(
       setState("permissions", reconcile(nextPermissions, reconcileOpts));
       setState("timeline", reconcile(nextTimeline, reconcileOpts));
       setState("items", reconcile(nextItems, reconcileOpts));
+      setState("worktrees", reconcile(nextWorktrees, reconcileOpts));
+      setState("conflicts", reconcile(nextConflicts, reconcileOpts));
+      setState("prs", reconcile(nextPrs, reconcileOpts));
       setState("safeMode", reconcile(nextSafeMode, reconcileOpts));
       setState("selectedThreadId", nextSelectedThread);
 
       if (isEpochReset) {
         setState("pendingCommands", reconcile({}, { merge: false }));
+        setState("diffs", reconcile({}, { merge: false }));
+        setState("diffLoading", reconcile({}, { merge: false }));
         setState("lastError", null);
       }
     });
@@ -586,6 +704,17 @@ export function createWorkspaceStore(
     }
   }
 
+  function onDiff(frame: Extract<ServerFrame, { t: "diff" }>): void {
+    batch(() => {
+      setState("diffs", frame.diff.threadId, cloneDiffPayload(frame.diff));
+      setState("diffLoading", frame.diff.threadId, false);
+    });
+  }
+
+  function markDiffLoading(threadId: string, loading = true): void {
+    setState("diffLoading", threadId, loading);
+  }
+
   function onCommandAck(frame: Extract<ServerFrame, { t: "command.ack" }>): void {
     const pending = state.pendingCommands[frame.commandId];
     if (!pending) {
@@ -660,6 +789,9 @@ export function createWorkspaceStore(
       case "body":
         onBody(frame);
         break;
+      case "diff":
+        onDiff(frame);
+        break;
       case "command.ack":
         onCommandAck(frame);
         break;
@@ -728,6 +860,8 @@ export function createWorkspaceStore(
     onStream,
     onStreamReset,
     onBody,
+    onDiff,
+    markDiffLoading,
     onCommandAck,
     onCommandError,
     addOptimisticUserMessage,

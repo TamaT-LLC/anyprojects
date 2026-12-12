@@ -21,6 +21,7 @@ const MIME_TYPES = {
   ".png": "image/png",
   ".svg": "image/svg+xml",
   ".txt": "text/plain; charset=utf-8",
+  ".wasm": "application/wasm",
   ".webp": "image/webp",
   ".woff": "font/woff",
   ".woff2": "font/woff2",
@@ -86,6 +87,21 @@ function createInitialState(origin) {
     updatedAt: now - 55_000,
   };
 
+  const workerConflict = {
+    threadId: DEFAULT_FIXTURE.workerThreadId,
+    conflictingThreadId: DEFAULT_FIXTURE.coordinatorThreadId,
+    conflictingFiles: ["src/auth.ts", "src/sync.ts"],
+  };
+
+  const workerWorktree = {
+    threadId: DEFAULT_FIXTURE.workerThreadId,
+    repoId: DEFAULT_FIXTURE.repoId,
+    worktreePath: `${DEFAULT_FIXTURE.repoPath}/.worktrees/worker-01`,
+    branchName: "ap/verify-streaming-01",
+    baseBranch: "main",
+    baseCommit: "a1b2c3d4e5f67890",
+  };
+
   const workerThread = {
     id: DEFAULT_FIXTURE.workerThreadId,
     projectId: DEFAULT_FIXTURE.projectId,
@@ -103,8 +119,9 @@ function createInitialState(origin) {
     finishSummary: null,
     finishNextSteps: null,
     latestCheckpointSummary: null,
-    latestCheckpointRef: null,
-    conflictThreadIds: [],
+    latestCheckpointRef: "refs/anyprojects/checkpoints/thread-worker-01/seed-end",
+    conflictThreadIds: [DEFAULT_FIXTURE.coordinatorThreadId],
+    conflictDetails: [workerConflict],
     revision: 1,
     createdAt: now - 50_000,
     updatedAt: now - 50_000,
@@ -194,6 +211,13 @@ function createInitialState(origin) {
       [welcomeMessage.id]: welcomeMessage,
       [seedToolCall.id]: seedToolCall,
     },
+    worktrees: {
+      [DEFAULT_FIXTURE.workerThreadId]: workerWorktree,
+    },
+    conflicts: {
+      [DEFAULT_FIXTURE.workerThreadId]: [workerConflict],
+    },
+    prs: {},
     safeMode: { active: false },
   };
 }
@@ -259,6 +283,7 @@ export async function startHarnessServer(options = {}) {
     ws_connections: 0,
     ws_subscribes: 0,
     ws_body_requests: 0,
+    ws_diff_requests: 0,
     ws_errors: 0,
     projects_created: 0,
     threads_created: 0,
@@ -269,6 +294,7 @@ export async function startHarnessServer(options = {}) {
     turns_completed: 0,
     turns_cancelled: 0,
     engine_switches: 0,
+    prs_created: 0,
   };
 
   let idCounter = 100;
@@ -342,8 +368,67 @@ export async function startHarnessServer(options = {}) {
         permissions: state.permissions,
         timeline: state.timeline,
         items: state.items,
+        worktrees: state.worktrees,
+        conflicts: state.conflicts,
+        prs: state.prs,
         safeMode: state.safeMode,
       },
+    };
+  }
+
+  function buildDeterministicDiff(threadId) {
+    const thread = state.threads[threadId];
+    const engine = thread?.preferredEngine ?? "claude";
+    const headRef =
+      thread?.latestCheckpointRef ?? `refs/anyprojects/checkpoints/${threadId}/head-01`;
+    return {
+      threadId,
+      baseCommit: "a1b2c3d4e5f67890",
+      headRef,
+      truncated: false,
+      files: [
+        {
+          path: "src/auth.ts",
+          status: "modified",
+          additions: 4,
+          deletions: 1,
+          binary: false,
+          patch: [
+            "diff --git a/src/auth.ts b/src/auth.ts",
+            "index 1111111..2222222 100644",
+            "--- a/src/auth.ts",
+            "+++ b/src/auth.ts",
+            "@@ -1,4 +1,7 @@ export interface SessionToken {",
+            " export function validateToken(raw: string): boolean {",
+            "-  return raw.length > 0;",
+            "+  const trimmed = raw.trim();",
+            "+  if (trimmed.length === 0) {",
+            "+    return false;",
+            "+  }",
+            `+  return trimmed.startsWith("${engine}_");`,
+            " }",
+            "",
+          ].join("\n"),
+        },
+        {
+          path: "docs/phase2-notes.md",
+          status: "added",
+          additions: 3,
+          deletions: 0,
+          binary: false,
+          patch: [
+            "diff --git a/docs/phase2-notes.md b/docs/phase2-notes.md",
+            "new file mode 100644",
+            "--- /dev/null",
+            "+++ b/docs/phase2-notes.md",
+            "@@ -0,0 +1,3 @@",
+            "+# Phase 2 Verification Diff",
+            "+",
+            "+Shiki Web Worker highlighting verified with fixed 20px line height.",
+            "",
+          ].join("\n"),
+        },
+      ],
     };
   }
 
@@ -531,8 +616,14 @@ export async function startHarnessServer(options = {}) {
           forkFromSeq: null,
           title,
           preferredEngine: engine,
-          preferredModel: null,
-          preferredEffort: null,
+          preferredModel:
+            typeof payload.model === "string" && payload.model.trim().length > 0
+              ? payload.model.trim()
+              : null,
+          preferredEffort:
+            typeof payload.effort === "string" && payload.effort.trim().length > 0
+              ? payload.effort.trim()
+              : null,
           status: "idle",
           remindAt: null,
           finishSummary: null,
@@ -549,7 +640,29 @@ export async function startHarnessServer(options = {}) {
         state.timeline[threadId] = [];
         counters.threads_created += 1;
 
-        const seq = broadcastDelta([{ op: "thread.upserted", thread }]);
+        const ops = [{ op: "thread.upserted", thread }];
+        if (payload.createWorktree) {
+          const slug = title
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, "-")
+            .replace(/^-|-$/g, "")
+            .slice(0, 24);
+          const worktree = {
+            threadId,
+            repoId: DEFAULT_FIXTURE.repoId,
+            worktreePath: `${DEFAULT_FIXTURE.repoPath}/.worktrees/${threadId.slice(-6)}`,
+            branchName: `ap/${slug || "worker"}-${threadId.slice(-4)}`,
+            baseBranch:
+              typeof payload.baseBranch === "string" && payload.baseBranch.trim().length > 0
+                ? payload.baseBranch.trim()
+                : "main",
+            baseCommit: "a1b2c3d4e5f67890",
+          };
+          state.worktrees[threadId] = worktree;
+          ops.push({ op: "worktree.created", worktree });
+        }
+
+        const seq = broadcastDelta(ops);
         safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
         return;
       }
@@ -876,6 +989,18 @@ export async function startHarnessServer(options = {}) {
         const updatedThread = {
           ...thread,
           preferredEngine: payload.engine,
+          preferredModel:
+            payload.model === undefined
+              ? thread.preferredModel
+              : typeof payload.model === "string" && payload.model.trim().length > 0
+                ? payload.model.trim()
+                : null,
+          preferredEffort:
+            payload.effort === undefined
+              ? thread.preferredEffort
+              : typeof payload.effort === "string" && payload.effort.trim().length > 0
+                ? payload.effort.trim()
+                : null,
           revision: thread.revision + 1,
           updatedAt: now,
         };
@@ -883,6 +1008,38 @@ export async function startHarnessServer(options = {}) {
         counters.engine_switches += 1;
 
         const seq = broadcastDelta([{ op: "thread.upserted", thread: updatedThread }]);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
+      case "CreatePullRequest": {
+        const thread = state.threads[payload.threadId];
+        const title = String(payload.title ?? "").trim();
+        if (!thread || !title) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_PR",
+            message: "Valid threadId and non-empty PR title are required.",
+          });
+          return;
+        }
+        counters.prs_created += 1;
+        const prNumber = counters.prs_created;
+        const worktree = state.worktrees[thread.id];
+        const branchName = worktree?.branchName ?? `ap/${thread.id.slice(-8)}`;
+        const pr = {
+          threadId: thread.id,
+          repoId: worktree?.repoId ?? DEFAULT_FIXTURE.repoId,
+          prUrl: `${origin}/#pr-${prNumber}`,
+          branchName,
+          title,
+          createdAt: now,
+        };
+        const existing = state.prs[thread.id] ?? [];
+        state.prs[thread.id] = [...existing, pr];
+
+        const seq = broadcastDelta([{ op: "pr.created", pr }]);
         safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
         return;
       }
@@ -923,6 +1080,15 @@ export async function startHarnessServer(options = {}) {
           if (item && item.kind === "message") {
             safeSend(ws, { t: "body", mid: item.id, text: item.text });
           }
+          return;
+        }
+        if (frame.t === "requestDiff") {
+          counters.ws_diff_requests += 1;
+          const targetThreadId =
+            typeof frame.threadId === "string" && frame.threadId.length > 0
+              ? frame.threadId
+              : DEFAULT_FIXTURE.coordinatorThreadId;
+          safeSend(ws, { t: "diff", diff: buildDeterministicDiff(targetThreadId) });
           return;
         }
         if (frame.t === "command") {

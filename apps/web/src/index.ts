@@ -1,4 +1,16 @@
 export {
+  createPlainTokens,
+  type DiffLineKind,
+  detectShikiLang,
+  type HighlightedLines,
+  type HighlightedToken,
+  type ParsedDiffLine,
+  parseUnifiedPatch,
+  type ShikiWorkerRequest,
+  type ShikiWorkerResponse,
+  type SupportedShikiLang,
+} from "./diff-parser.js";
+export {
   getAllMarkdownBlocks,
   type IncrementalParseState,
   type InlineToken,
@@ -6,6 +18,12 @@ export {
   parseInlineMarkdown,
   parseMarkdownIncremental,
 } from "./markdown.js";
+export {
+  createShikiHighlightClient,
+  getSharedShikiHighlightClient,
+  type ShikiHighlightClient,
+  type ShikiWorkerLike,
+} from "./shiki-client.js";
 export {
   type CommandErrorNotice,
   computeStreamAppend,

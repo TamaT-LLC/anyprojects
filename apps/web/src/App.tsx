@@ -1,7 +1,8 @@
 import type { EngineId, PermissionDecision, Turn } from "@anyprojects/contracts";
 import { createEffect, createMemo, onCleanup } from "solid-js";
-import { ChatTimeline } from "./components/ChatTimeline.js";
-import { LeftSidebar } from "./components/LeftSidebar.js";
+import { ChatTimeline, type SwitchEngineInput } from "./components/ChatTimeline.js";
+import type { CreatePullRequestFormInput } from "./components/DiffViewer.js";
+import { type CreateWorkerThreadInput, LeftSidebar } from "./components/LeftSidebar.js";
 import { RightInspector } from "./components/RightInspector.js";
 import { createWorkspaceStore } from "./store.js";
 import { createWorkspaceWsClient, type WorkspaceWsClient } from "./ws-client.js";
@@ -49,6 +50,14 @@ export function App() {
     Object.values(store.state.projects).sort((a, b) => a.createdAt - b.createdAt),
   );
 
+  const primaryRepository = createMemo(() => {
+    const pid = store.state.projectId;
+    const repos = Object.values(store.state.repositories).filter(
+      (repo) => pid === "" || repo.projectId === pid,
+    );
+    return repos.find((r) => r.isPrimary) ?? repos[0];
+  });
+
   const projectThreads = createMemo(() => {
     const pid = store.state.projectId;
     return Object.values(store.state.threads)
@@ -59,6 +68,44 @@ export function App() {
   const selectedThread = createMemo(() => {
     const tid = store.state.selectedThreadId;
     return tid ? store.state.threads[tid] : undefined;
+  });
+
+  const selectedWorktree = createMemo(() => {
+    const tid = store.state.selectedThreadId;
+    return tid ? store.state.worktrees[tid] : undefined;
+  });
+
+  const selectedDiff = createMemo(() => {
+    const tid = store.state.selectedThreadId;
+    return tid ? store.state.diffs[tid] : undefined;
+  });
+
+  const selectedDiffLoading = createMemo(() => {
+    const tid = store.state.selectedThreadId;
+    return tid ? Boolean(store.state.diffLoading[tid]) : false;
+  });
+
+  const selectedConflicts = createMemo(() => {
+    const tid = store.state.selectedThreadId;
+    if (!tid) {
+      return [];
+    }
+    return store.state.conflicts[tid] ?? store.state.threads[tid]?.conflictDetails ?? [];
+  });
+
+  const selectedPrs = createMemo(() => {
+    const tid = store.state.selectedThreadId;
+    return tid ? (store.state.prs[tid] ?? []) : [];
+  });
+
+  const isCreatingPr = createMemo(() => {
+    const tid = store.state.selectedThreadId;
+    if (!tid) {
+      return false;
+    }
+    return Object.values(store.state.pendingCommands).some(
+      (entry) => entry.type === "CreatePullRequest" && entry.threadId === tid,
+    );
   });
 
   const activeTimelineIds = createMemo<readonly string[]>(() => {
@@ -140,10 +187,7 @@ export function App() {
     }
   };
 
-  const handleCreateThread = (input: {
-    readonly title: string;
-    readonly preferredEngine: EngineId;
-  }) => {
+  const handleCreateThread = (input: CreateWorkerThreadInput) => {
     const projectId = store.state.projectId;
     if (!projectId) {
       return;
@@ -154,6 +198,9 @@ export function App() {
       role: "worker",
       origin: "spawned",
       preferredEngine: input.preferredEngine,
+      createWorktree: input.createWorktree,
+      ...(input.model !== undefined ? { model: input.model } : {}),
+      ...(input.effort !== undefined ? { effort: input.effort } : {}),
     });
     if (created?.sent) {
       store.selectThread(created.threadId);
@@ -183,13 +230,19 @@ export function App() {
     });
   };
 
-  const handleSwitchEngine = (engine: EngineId) => {
+  const handleSwitchEngine = (input: SwitchEngineInput) => {
     const projectId = store.state.projectId;
     const threadId = store.state.selectedThreadId;
     if (!projectId || !threadId) {
       return;
     }
-    wsClient?.switchEngine({ projectId, threadId, engine });
+    wsClient?.switchEngine({
+      projectId,
+      threadId,
+      engine: input.engine,
+      ...(input.model !== undefined ? { model: input.model } : {}),
+      ...(input.effort !== undefined ? { effort: input.effort } : {}),
+    });
   };
 
   const handleResolvePermission = (permissionId: string, decision: PermissionDecision) => {
@@ -200,6 +253,30 @@ export function App() {
     wsClient?.resolvePermission({ projectId, permissionId, decision });
   };
 
+  const handleRequestDiff = () => {
+    const threadId = store.state.selectedThreadId;
+    if (!threadId) {
+      return;
+    }
+    wsClient?.requestDiff(threadId);
+  };
+
+  const handleCreatePullRequest = (input: CreatePullRequestFormInput) => {
+    const projectId = store.state.projectId;
+    const threadId = store.state.selectedThreadId;
+    if (!projectId || !threadId) {
+      return;
+    }
+    wsClient?.createPullRequest({
+      projectId,
+      threadId,
+      title: input.title,
+      body: input.body,
+      ...(input.baseBranch !== undefined ? { baseBranch: input.baseBranch } : {}),
+      draft: input.draft,
+    });
+  };
+
   return (
     <div class="flex h-screen w-screen overflow-hidden bg-zinc-950 text-zinc-100">
       <LeftSidebar
@@ -207,8 +284,11 @@ export function App() {
         projects={projectsList()}
         activeProjectId={store.state.projectId}
         threads={projectThreads()}
+        threadsById={store.state.threads}
         selectedThreadId={store.state.selectedThreadId}
         pendingPermissionCountByThread={pendingPermissionCountByThread()}
+        conflictsByThread={store.state.conflicts}
+        worktreesByThread={store.state.worktrees}
         onSelectProject={handleSelectProject}
         onSelectThread={handleSelectThread}
         onCreateProject={handleCreateProject}
@@ -241,9 +321,18 @@ export function App() {
         selectedThreadId={store.state.selectedThreadId}
         threads={store.state.threads}
         permissions={allPermissions()}
+        worktree={selectedWorktree()}
+        diff={selectedDiff()}
+        diffLoading={selectedDiffLoading()}
+        conflicts={selectedConflicts()}
+        prs={selectedPrs()}
+        defaultBaseBranch={primaryRepository()?.defaultBaseBranch ?? "main"}
         isConnected={isConnected()}
+        isCreatingPr={isCreatingPr()}
         onResolvePermission={handleResolvePermission}
         onReconnect={() => wsClient?.connect()}
+        onRequestDiff={handleRequestDiff}
+        onCreatePullRequest={handleCreatePullRequest}
       />
     </div>
   );

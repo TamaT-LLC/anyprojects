@@ -40,6 +40,11 @@ type PageSnapshot = {
   readonly hasNaNOrUndefinedText: boolean;
   readonly http5xxCount: number;
   readonly canSendPrompt: boolean;
+  readonly activeRightTab: string;
+  readonly hasDiffViewer: boolean;
+  readonly diffLineCount: number;
+  readonly prLinkCount: number;
+  readonly hasConflictBadge: boolean;
 };
 
 const UNSAFE_HREF_RE = /^\s*(javascript|vbscript|data\s*:\s*text\/html)/i;
@@ -188,6 +193,21 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   const textarea = mainEl?.querySelector("textarea") as HTMLTextAreaElement | null;
   const canSendPrompt = Boolean(textarea && !textarea.disabled && isConnected);
 
+  const diffTab = rightAside?.querySelector(
+    'button[role="tab"][aria-label="Diff & PR"]',
+  ) as HTMLButtonElement | null;
+  const activeRightTab = diffTab?.getAttribute("aria-selected") === "true" ? "diff" : "inspector";
+
+  const diffSection = rightAside?.querySelector('section[aria-label="Diff and Pull Request"]');
+  const hasDiffViewer = Boolean(diffSection);
+  const diffLineCount = diffSection ? diffSection.querySelectorAll(".ap-diff-line").length : 0;
+  const prLinkCount = diffSection
+    ? Array.from(diffSection.querySelectorAll("a[href]")).filter(
+        (a) => (a.textContent ?? "").trim() === "Open PR ↗",
+      ).length
+    : 0;
+  const hasConflictBadge = bodyText.includes("! Conflicts:");
+
   return {
     hasMountedRoot,
     hasThreePanes,
@@ -213,6 +233,11 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     hasNaNOrUndefinedText,
     http5xxCount,
     canSendPrompt,
+    activeRightTab,
+    hasDiffViewer,
+    diffLineCount,
+    prLinkCount,
+    hasConflictBadge,
   };
 });
 
@@ -334,6 +359,58 @@ const cancelActiveTurn = registerCustomAction("cancelActiveTurn", async (doc) =>
   stopBtn?.click();
 });
 
+const switchRightTab = registerCustomAction("switchRightTab", async (doc, _win, tab: string) => {
+  const ariaLabel = tab === "diff" ? "Diff & PR" : "Inspector & Permissions";
+  const btn = doc.querySelector(
+    `button[role="tab"][aria-label="${ariaLabel}"]`,
+  ) as HTMLButtonElement | null;
+  btn?.click();
+});
+
+const refreshDiff = registerCustomAction("refreshDiff", async (doc) => {
+  const btn = doc.querySelector('button[aria-label="Refresh Diff"]') as HTMLButtonElement | null;
+  if (btn && !btn.disabled) {
+    btn.click();
+  }
+});
+
+const createPullRequest = registerCustomAction(
+  "createPullRequest",
+  async (doc, _win, title: string) => {
+    const titleInput = doc.querySelector('input[aria-label="PR Title"]') as HTMLInputElement | null;
+    if (!titleInput || titleInput.disabled) {
+      return;
+    }
+    const inputSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    if (inputSetter) {
+      inputSetter.call(titleInput, title);
+    } else {
+      titleInput.value = title;
+    }
+    titleInput.dispatchEvent(new Event("input", { bubbles: true }));
+
+    const bodyInput = doc.querySelector(
+      'textarea[aria-label="PR Body"]',
+    ) as HTMLTextAreaElement | null;
+    if (bodyInput && !bodyInput.disabled) {
+      const taSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+      if (taSetter) {
+        taSetter.call(bodyInput, "Automated Phase 2 verification PR summary");
+      } else {
+        bodyInput.value = "Automated Phase 2 verification PR summary";
+      }
+      bodyInput.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+
+    const submitBtn = Array.from(
+      doc.querySelectorAll('section[aria-label="Diff and Pull Request"] button[type="submit"]'),
+    )[0] as HTMLButtonElement | undefined;
+    if (submitBtn && !submitBtn.disabled) {
+      submitBtn.click();
+    }
+  },
+);
+
 const promptActions = actions(() => [
   sendPrompt("Inspect workspace invariants and stream Markdown"),
   sendPrompt("Verify permission approval flow for tool execution"),
@@ -377,11 +454,35 @@ const cancelTurnActions = actions(() => [cancelActiveTurn()]).when(
   () => pageSnapshot.current.hasStopTurnButton,
 );
 
+const openDiffTabActions = actions(() => [switchRightTab("diff")]).when(
+  () =>
+    pageSnapshot.current.isConnected &&
+    pageSnapshot.current.hasActiveThread &&
+    pageSnapshot.current.activeRightTab !== "diff",
+);
+
+const openInspectorTabActions = actions(() => [switchRightTab("inspector")]).when(
+  () => pageSnapshot.current.activeRightTab === "diff",
+);
+
+const diffAndPrActions = actions(() => [
+  refreshDiff(),
+  createPullRequest("feat: verify Shiki diff viewer and PR flow"),
+]).when(
+  () =>
+    pageSnapshot.current.isConnected &&
+    pageSnapshot.current.hasDiffViewer &&
+    pageSnapshot.current.prLinkCount < 2,
+);
+
 export const workspaceActions = weighted([
   [45, promptActions],
   [40, permissionActions],
   [30, engineSwitchActions],
   [25, threadSwitchActions],
+  [24, openDiffTabActions],
+  [22, diffAndPrActions],
+  [22, openInspectorTabActions],
   [12, createThreadActions],
   [10, cancelTurnActions],
   [20, clicks],
@@ -466,4 +567,11 @@ export const exercisesPermissionResolution = eventually(
 
 export const exercisesEngineOrThreadInteraction = eventually(
   () => pageSnapshot.current.selectedEngine !== "claude" || pageSnapshot.current.threadCount >= 3,
+);
+
+export const exercisesDiffAndPrTab = eventually(
+  () =>
+    pageSnapshot.current.hasDiffViewer &&
+    pageSnapshot.current.diffLineCount >= 1 &&
+    pageSnapshot.current.prLinkCount >= 1,
 );

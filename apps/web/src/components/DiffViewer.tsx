@@ -1,0 +1,534 @@
+import type {
+  DiffFileEntry,
+  DiffFileStatus,
+  PullRequestInfo,
+  Thread,
+  ThreadConflictInfo,
+  ThreadDiffPayload,
+  ThreadWorktreeInfo,
+} from "@anyprojects/contracts";
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import {
+  createPlainTokens,
+  detectShikiLang,
+  type HighlightedLines,
+  type ParsedDiffLine,
+  parseUnifiedPatch,
+} from "../diff-parser.js";
+import { getSharedShikiHighlightClient, type ShikiHighlightClient } from "../shiki-client.js";
+import { ConflictBadge, collectConflictFiles } from "./EngineBadge.js";
+
+export interface CreatePullRequestFormInput {
+  readonly title: string;
+  readonly body: string;
+  readonly baseBranch?: string;
+  readonly draft: boolean;
+}
+
+export interface DiffViewerProps {
+  readonly thread: Thread | undefined;
+  readonly worktree: ThreadWorktreeInfo | undefined;
+  readonly diff: ThreadDiffPayload | undefined;
+  readonly diffLoading: boolean;
+  readonly conflicts: readonly ThreadConflictInfo[];
+  readonly threads: Readonly<Record<string, Thread>>;
+  readonly prs: readonly PullRequestInfo[];
+  readonly defaultBaseBranch: string;
+  readonly isConnected: boolean;
+  readonly isCreatingPr: boolean;
+  readonly onRequestDiff: () => void;
+  readonly onCreatePullRequest: (input: CreatePullRequestFormInput) => void;
+  readonly highlightClient?: ShikiHighlightClient;
+}
+
+function statusBadgeStyle(status: DiffFileStatus): { label: string; cls: string } {
+  switch (status) {
+    case "added":
+      return {
+        label: "A",
+        cls: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
+      };
+    case "deleted":
+      return {
+        label: "D",
+        cls: "border-rose-500/40 bg-rose-500/15 text-rose-300",
+      };
+    case "renamed":
+      return {
+        label: "R",
+        cls: "border-sky-500/40 bg-sky-500/15 text-sky-300",
+      };
+    default:
+      return {
+        label: "M",
+        cls: "border-amber-500/40 bg-amber-500/15 text-amber-300",
+      };
+  }
+}
+
+function sanitizeSafeHttpUrl(url: string): string | null {
+  const trimmed = url.trim();
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
+}
+
+function UnifiedFilePatch(props: {
+  readonly file: DiffFileEntry;
+  readonly highlightClient: ShikiHighlightClient;
+}) {
+  const parsedLines = createMemo<readonly ParsedDiffLine[]>(() =>
+    props.file.binary ? [] : parseUnifiedPatch(props.file.patch),
+  );
+
+  const codeStrings = createMemo<readonly string[]>(() =>
+    parsedLines().map((line) =>
+      line.kind === "add" || line.kind === "del" || line.kind === "context" ? line.code : "",
+    ),
+  );
+
+  const [highlighted, setHighlighted] = createSignal<HighlightedLines | null>(null);
+
+  createEffect(() => {
+    const filePath = props.file.path;
+    const lines = codeStrings();
+    const lang = detectShikiLang(filePath);
+
+    // Immediately show plain tokens (locked 20px line-height) and upgrade colors asynchronously.
+    setHighlighted(null);
+    if (lines.length === 0 || lang === "text") {
+      return;
+    }
+
+    let cancelled = false;
+    void props.highlightClient.highlightLines(lang, lines).then((tokens) => {
+      if (!cancelled) {
+        setHighlighted(tokens);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  const resolvedTokens = createMemo<HighlightedLines>(
+    () => highlighted() ?? createPlainTokens(codeStrings()),
+  );
+
+  return (
+    <Show
+      when={!props.file.binary}
+      fallback={
+        <div class="px-3 py-2 font-mono text-[11.5px] text-zinc-400">
+          Binary file changed — patch preview omitted.
+        </div>
+      }
+    >
+      <Show
+        when={parsedLines().length > 0}
+        fallback={
+          <div class="px-3 py-2 font-mono text-[11.5px] text-zinc-500">No text hunk content.</div>
+        }
+      >
+        <div class="ap-scroll overflow-x-auto bg-zinc-950/90 py-1">
+          <For each={parsedLines()}>
+            {(line, idx) => {
+              const rowClass = () => {
+                switch (line.kind) {
+                  case "add":
+                    return "bg-emerald-500/12 text-emerald-100";
+                  case "del":
+                    return "bg-rose-500/12 text-rose-100";
+                  case "hunk":
+                    return "bg-sky-500/10 text-sky-300";
+                  case "meta":
+                    return "text-zinc-500";
+                  default:
+                    return "text-zinc-300";
+                }
+              };
+
+              const marker = () => {
+                switch (line.kind) {
+                  case "add":
+                    return "+";
+                  case "del":
+                    return "-";
+                  case "context":
+                    return " ";
+                  default:
+                    return "";
+                }
+              };
+
+              const isCodeRow = () =>
+                line.kind === "add" || line.kind === "del" || line.kind === "context";
+
+              return (
+                <div class={`ap-diff-line flex items-stretch px-2 ${rowClass()}`}>
+                  <span class="w-8 shrink-0 select-none pr-1.5 text-right text-[10.5px] text-zinc-600">
+                    {line.oldLineNumber ?? ""}
+                  </span>
+                  <span class="w-8 shrink-0 select-none pr-1.5 text-right text-[10.5px] text-zinc-600">
+                    {line.newLineNumber ?? ""}
+                  </span>
+                  <Show
+                    when={isCodeRow()}
+                    fallback={<span class="flex-1 whitespace-pre">{line.raw}</span>}
+                  >
+                    <span
+                      class={`w-3.5 shrink-0 select-none ${
+                        line.kind === "add"
+                          ? "text-emerald-400"
+                          : line.kind === "del"
+                            ? "text-rose-400"
+                            : "text-zinc-600"
+                      }`}
+                    >
+                      {marker()}
+                    </span>
+                    <span class="flex-1 whitespace-pre">
+                      <For each={resolvedTokens()[idx()] ?? []}>
+                        {(tok) => (
+                          <span style={tok.color ? { color: tok.color } : undefined}>
+                            {tok.content}
+                          </span>
+                        )}
+                      </For>
+                    </span>
+                  </Show>
+                </div>
+              );
+            }}
+          </For>
+        </div>
+      </Show>
+    </Show>
+  );
+}
+
+export function DiffViewer(props: DiffViewerProps) {
+  const highlightClient = props.highlightClient ?? getSharedShikiHighlightClient();
+
+  const [selectedFilePath, setSelectedFilePath] = createSignal<string | null>(null);
+  const [prTitle, setPrTitle] = createSignal("");
+  const [prBody, setPrBody] = createSignal("");
+  const [prBaseBranch, setPrBaseBranch] = createSignal("");
+  const [prDraft, setPrDraft] = createSignal(false);
+
+  // Sync default base branch and PR title hint when thread or worktree changes
+  createEffect(() => {
+    const base = props.worktree?.baseBranch || props.defaultBaseBranch || "main";
+    if (prBaseBranch().trim().length === 0) {
+      setPrBaseBranch(base);
+    }
+  });
+
+  const files = createMemo(() => props.diff?.files ?? []);
+
+  const totals = createMemo(() => {
+    let additions = 0;
+    let deletions = 0;
+    for (const file of files()) {
+      additions += file.additions;
+      deletions += file.deletions;
+    }
+    return { additions, deletions };
+  });
+
+  const activeFile = createMemo<DiffFileEntry | undefined>(() => {
+    const list = files();
+    if (list.length === 0) {
+      return undefined;
+    }
+    const chosen = selectedFilePath();
+    if (chosen) {
+      const match = list.find((f) => f.path === chosen);
+      if (match) {
+        return match;
+      }
+    }
+    return list[0];
+  });
+
+  const conflictingFiles = createMemo(() => collectConflictFiles(props.conflicts));
+  const conflictThreadIds = createMemo(() => props.thread?.conflictThreadIds ?? []);
+  const hasConflicts = createMemo(
+    () => props.conflicts.length > 0 || conflictThreadIds().length > 0,
+  );
+
+  const handleSubmitPr = (ev: SubmitEvent) => {
+    ev.preventDefault();
+    const title = prTitle().trim();
+    if (!title || !props.isConnected || props.isCreatingPr) {
+      return;
+    }
+    props.onCreatePullRequest({
+      title,
+      body: prBody().trim(),
+      ...(prBaseBranch().trim().length > 0 ? { baseBranch: prBaseBranch().trim() } : {}),
+      draft: prDraft(),
+    });
+    setPrTitle("");
+    setPrBody("");
+    setPrDraft(false);
+  };
+
+  return (
+    <section aria-label="Diff and Pull Request" class="space-y-3.5">
+      {/* Conflict Warning Banner */}
+      <Show when={hasConflicts()}>
+        <div
+          role="status"
+          class="rounded-xl border border-rose-500/40 bg-rose-950/35 p-3 space-y-1.5"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-[10.5px] font-semibold uppercase tracking-wider text-rose-300">
+              Worktree Conflict Warning
+            </span>
+            <ConflictBadge
+              conflictThreadIds={conflictThreadIds()}
+              conflictDetails={props.conflicts}
+              threads={props.threads}
+              compact
+            />
+          </div>
+          <p class="text-[11.5px] leading-relaxed text-rose-200/90">
+            Active worktree changes intersect with another thread&apos;s checkpoint. Review the
+            conflicting files before merging or opening a PR.
+          </p>
+          <Show when={conflictingFiles().length > 0}>
+            <div class="flex flex-wrap gap-1 pt-0.5">
+              <For each={conflictingFiles()}>
+                {(filePath) => (
+                  <span class="rounded border border-rose-500/30 bg-rose-950/60 px-1.5 py-0.5 font-mono text-[10.5px] text-rose-200">
+                    {filePath}
+                  </span>
+                )}
+              </For>
+            </div>
+          </Show>
+        </div>
+      </Show>
+
+      {/* Diff Controls & Worktree Summary */}
+      <div class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2.5">
+        <div class="flex items-center justify-between gap-2">
+          <div class="min-w-0">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+              Checkpoint Diff
+            </div>
+            <div class="mt-0.5 truncate font-mono text-[11px] text-zinc-300">
+              {props.worktree?.branchName ??
+                (props.diff?.headRef ? props.diff.headRef.slice(-24) : "No worktree attached")}
+            </div>
+          </div>
+          <button
+            type="button"
+            aria-label="Refresh Diff"
+            disabled={!props.isConnected || !props.thread || props.diffLoading}
+            onClick={props.onRequestDiff}
+            class="shrink-0 rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition-colors hover:bg-zinc-700 disabled:opacity-50"
+          >
+            {props.diffLoading ? "Loading…" : "Refresh Diff"}
+          </button>
+        </div>
+
+        <Show when={props.diff}>
+          {(diff) => (
+            <div class="flex items-center justify-between border-t border-zinc-800/80 pt-2 font-mono text-[11px]">
+              <span class="text-zinc-400">
+                {diff().files.length} {diff().files.length === 1 ? "file" : "files"}
+              </span>
+              <div class="flex items-center gap-2">
+                <span class="text-emerald-400">+{totals().additions}</span>
+                <span class="text-rose-400">-{totals().deletions}</span>
+              </div>
+            </div>
+          )}
+        </Show>
+
+        <Show when={props.diff?.truncated}>
+          <div class="rounded border border-amber-500/30 bg-amber-950/30 px-2 py-1 text-[11px] text-amber-200">
+            Diff output truncated for size safety. Inspect full diff locally if needed.
+          </div>
+        </Show>
+      </div>
+
+      {/* Changed Files List */}
+      <Show
+        when={files().length > 0}
+        fallback={
+          <div class="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 px-3.5 py-5 text-center text-[12px] text-zinc-500">
+            {props.diffLoading
+              ? "Loading thread diff…"
+              : props.diff
+                ? "No changed files in this thread"
+                : "Click Refresh Diff to inspect uncommitted checkpoint changes"}
+          </div>
+        }
+      >
+        <div class="space-y-1.5">
+          <div class="px-0.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+            Changed Files
+          </div>
+          <div class="space-y-1">
+            <For each={files()}>
+              {(file) => {
+                const badge = () => statusBadgeStyle(file.status);
+                const selected = () => activeFile()?.path === file.path;
+                return (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedFilePath(file.path)}
+                    class={`flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left transition-colors ${
+                      selected()
+                        ? "border-sky-500/50 bg-zinc-800/90 text-zinc-100"
+                        : "border-zinc-800/80 bg-zinc-900/40 text-zinc-300 hover:bg-zinc-900"
+                    }`}
+                  >
+                    <div class="flex min-w-0 items-center gap-2">
+                      <span
+                        class={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border font-mono text-[10px] font-bold ${badge().cls}`}
+                      >
+                        {badge().label}
+                      </span>
+                      <span class="truncate font-mono text-[11px]">
+                        {file.oldPath ? `${file.oldPath} → ${file.path}` : file.path}
+                      </span>
+                    </div>
+                    <div class="flex shrink-0 items-center gap-1.5 font-mono text-[10.5px]">
+                      <Show when={!file.binary} fallback={<span class="text-zinc-500">bin</span>}>
+                        <span class="text-emerald-400">+{file.additions}</span>
+                        <span class="text-rose-400">-{file.deletions}</span>
+                      </Show>
+                    </div>
+                  </button>
+                );
+              }}
+            </For>
+          </div>
+        </div>
+
+        {/* Unified Diff View (Web Worker Shiki, Zero Layout Shift) */}
+        <Show when={activeFile()}>
+          {(file) => (
+            <div class="overflow-hidden rounded-xl border border-zinc-800 bg-zinc-950">
+              <div class="flex items-center justify-between border-b border-zinc-800/90 bg-zinc-900/70 px-3 py-1.5">
+                <span class="truncate font-mono text-[11px] font-medium text-zinc-200">
+                  {file().path}
+                </span>
+                <span class="shrink-0 font-mono text-[10px] uppercase text-zinc-500">
+                  {detectShikiLang(file().path)}
+                </span>
+              </div>
+              <UnifiedFilePatch file={file()} highlightClient={highlightClient} />
+            </div>
+          )}
+        </Show>
+      </Show>
+
+      {/* Create Pull Request Panel */}
+      <div class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2.5">
+        <div class="flex items-center justify-between">
+          <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+            Pull Request
+          </span>
+          <Show when={props.prs.length > 0}>
+            <span class="rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] text-emerald-300">
+              {props.prs.length} created
+            </span>
+          </Show>
+        </div>
+
+        <Show when={props.prs.length > 0}>
+          <div class="space-y-1.5">
+            <For each={props.prs}>
+              {(pr) => {
+                const safeHref = () => sanitizeSafeHttpUrl(pr.prUrl);
+                return (
+                  <div class="rounded-lg border border-emerald-500/30 bg-emerald-950/20 px-2.5 py-2 space-y-1">
+                    <div class="truncate text-[11.5px] font-medium text-zinc-100">{pr.title}</div>
+                    <div class="flex items-center justify-between gap-2 font-mono text-[10.5px]">
+                      <span class="truncate text-zinc-400">{pr.branchName}</span>
+                      <Show
+                        when={safeHref()}
+                        fallback={<span class="truncate text-zinc-500">{pr.prUrl}</span>}
+                      >
+                        {(href) => (
+                          <a
+                            href={href()}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            class="shrink-0 text-sky-400 underline decoration-sky-400/50 underline-offset-2 hover:text-sky-300"
+                          >
+                            Open PR ↗
+                          </a>
+                        )}
+                      </Show>
+                    </div>
+                  </div>
+                );
+              }}
+            </For>
+          </div>
+        </Show>
+
+        <form onSubmit={handleSubmitPr} class="space-y-2">
+          <input
+            type="text"
+            aria-label="PR Title"
+            placeholder="Pull request title"
+            value={prTitle()}
+            onInput={(ev) => setPrTitle(ev.currentTarget.value)}
+            disabled={!props.isConnected || !props.thread}
+            class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2.5 py-1.5 text-[12px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
+            required
+          />
+          <textarea
+            rows={2}
+            aria-label="PR Body"
+            placeholder="Describe changes (optional)…"
+            value={prBody()}
+            onInput={(ev) => setPrBody(ev.currentTarget.value)}
+            disabled={!props.isConnected || !props.thread}
+            class="w-full resize-none rounded border border-zinc-700/80 bg-zinc-950 px-2.5 py-1.5 text-[11.5px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
+          />
+          <div class="flex items-center gap-2">
+            <input
+              type="text"
+              aria-label="Base Branch"
+              placeholder="Base branch (main)"
+              value={prBaseBranch()}
+              onInput={(ev) => setPrBaseBranch(ev.currentTarget.value)}
+              disabled={!props.isConnected || !props.thread}
+              class="flex-1 rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
+            />
+            <label class="inline-flex items-center gap-1.5 text-[11px] text-zinc-300 select-none">
+              <input
+                type="checkbox"
+                aria-label="Draft PR"
+                checked={prDraft()}
+                onChange={(ev) => setPrDraft(ev.currentTarget.checked)}
+                disabled={!props.isConnected || !props.thread}
+                class="rounded border-zinc-700 bg-zinc-950 accent-sky-500"
+              />
+              Draft
+            </label>
+          </div>
+          <button
+            type="submit"
+            disabled={
+              !props.isConnected || !props.thread || props.isCreatingPr || prTitle().trim() === ""
+            }
+            class="w-full rounded-lg bg-sky-600 px-3 py-1.5 text-[12px] font-semibold text-white transition-colors hover:bg-sky-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
+          >
+            {props.isCreatingPr ? "Creating PR…" : "Create PR"}
+          </button>
+        </form>
+      </div>
+    </section>
+  );
+}

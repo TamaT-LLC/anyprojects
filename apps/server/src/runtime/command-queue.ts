@@ -95,6 +95,10 @@ export function normalizeClientCommand(
         origin: payload.origin ?? "spawned",
         title: payload.title,
         preferredEngine: payload.preferredEngine ?? defaultEngine,
+        ...(payload.model !== undefined ? { preferredModel: payload.model } : {}),
+        ...(payload.effort !== undefined ? { preferredEffort: payload.effort } : {}),
+        ...(payload.createWorktree !== undefined ? { createWorktree: payload.createWorktree } : {}),
+        ...(payload.baseBranch !== undefined ? { baseBranch: payload.baseBranch } : {}),
       };
     }
 
@@ -152,6 +156,13 @@ export function normalizeClientCommand(
         ...(payload.model !== undefined ? { model: payload.model } : {}),
         ...(payload.effort !== undefined ? { effort: payload.effort } : {}),
       };
+    }
+
+    case "CreatePullRequest": {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        "CreatePullRequest must be dispatched through the async PR handler",
+      );
     }
   }
 }

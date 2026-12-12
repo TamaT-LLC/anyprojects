@@ -10,7 +10,7 @@ Human- and agent-readable functional catalog for `@anyprojects/web`, paired with
 | --- | --- | --- | --- |
 | `/` — Left Pane | Always mounted (`<aside>` #1) | Brand `AnyProjects`, `Project`, `Coordinator`, `Workers (N)` | Connection indicator, project selector/creation, coordinator & worker thread switching, worker thread creation |
 | `/` — Center Pane | Always mounted (`<main>`) | `<header><h1>{thread.title}</h1></header>` (or empty-state prompt) | Safe Mode / command error banners, thread header & engine switcher, zero-flicker Markdown chat timeline, tool call cards, prompt composer |
-| `/` — Right Pane | Always mounted (`<aside>` #2) | `Permissions & Status`, `Daemon Sync`, `Permission Approval Tray`, `Recent Decisions` | Live WebSocket sync telemetry (`endpoint`, `epoch`, `durable seq`), latest turn checkpoint status, pending permission approval/denial, decision history |
+| `/` — Right Pane | Always mounted (`<aside>` #2) | Tabs `Inspector & Permissions` (`Permissions & Status`, `Daemon Sync`, `Permission Approval Tray`, `Recent Decisions`) & `Diff & PR` (`Checkpoint Diff`, `Changed Files`, `Pull Request`) | Live WebSocket sync telemetry, worktree conflict warnings, pending permission approval/denial, Web Worker Shiki diff viewer, and PR creation |
 | `/` — Disconnected / Empty State | Transient / unconfigured | `Waiting for daemon connection…`, `Reconnect Now` button | Disables prompt/engine/permission mutations while offline and allows manual reconnect |
 
 ## 2. Common Vocabulary & Stable Selector Conventions
@@ -23,6 +23,8 @@ All harness interactions and manual checks use **ARIA roles, accessible names, l
 - **Thread heading**: `heading` level 1 (`main header h1`) displaying the currently selected thread title
 - **Prompt composer**: `textbox` (`main textarea`) + `button` `"Send"` (and `"Stop Turn"` while a turn is active)
 - **Permission actions**: `button` `"Approve"` and `button` `"Deny"` inside the `Permission Approval Tray` section
+- **Right pane tabs**: `tablist` `"Right Inspector Tabs"` -> `tab` `"Inspector & Permissions"` and `tab` `"Diff & PR"`
+- **Diff & PR controls**: `button` `"Refresh Diff"`, `textbox` `"PR Title"`, `textbox` `"PR Body"`, `textbox` `"Base Branch"`, `checkbox` `"Draft PR"`, `button` `"Create PR"`
 - **Worker creation form**: `button` `"+ Thread"` -> `textbox` placeholder `"Worker task title"` -> `button` `"Add"`
 - **Project creation form**: `button` `"+ New"` -> `textbox` placeholders `"Project name"` / `"/path/to/git/repo"` -> `button` `"Create Project"`
 
@@ -56,3 +58,4 @@ node verification/bombadil/harness-server.mjs --dist apps/web/dist --port 43199
 - [Workspace Chat & Streaming Timeline](./workspace-chat.md)
 - [Permission Approval Tray & Daemon Telemetry](./permission-tray.md)
 - [Engine Switching & Thread Orchestration](./engine-switching.md)
+- [Diff Viewer, Worktree Conflicts & Pull Requests](./diff-and-pr.md)

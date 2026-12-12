@@ -1,15 +1,35 @@
-import { ALL_ENGINE_IDS, type EngineId, type Project, type Thread } from "@anyprojects/contracts";
+import {
+  ALL_ENGINE_IDS,
+  type EngineId,
+  type Project,
+  type Thread,
+  type ThreadConflictInfo,
+  type ThreadWorktreeInfo,
+} from "@anyprojects/contracts";
 import { createMemo, createSignal, For, Show } from "solid-js";
 import type { ConnectionStatus } from "../ws-client.js";
-import { ENGINE_META, EngineBadge, ThreadStatusDot } from "./EngineBadge.js";
+import { ConflictBadge, ENGINE_META, EngineBadge, ThreadStatusDot } from "./EngineBadge.js";
+
+const EFFORT_OPTIONS = ["", "low", "medium", "high"] as const;
+
+export interface CreateWorkerThreadInput {
+  readonly title: string;
+  readonly preferredEngine: EngineId;
+  readonly createWorktree: boolean;
+  readonly model?: string;
+  readonly effort?: string;
+}
 
 export interface LeftSidebarProps {
   readonly connectionStatus: ConnectionStatus;
   readonly projects: readonly Project[];
   readonly activeProjectId: string;
   readonly threads: readonly Thread[];
+  readonly threadsById: Readonly<Record<string, Thread>>;
   readonly selectedThreadId: string | null;
   readonly pendingPermissionCountByThread: Readonly<Record<string, number>>;
+  readonly conflictsByThread: Readonly<Record<string, readonly ThreadConflictInfo[]>>;
+  readonly worktreesByThread: Readonly<Record<string, ThreadWorktreeInfo>>;
   readonly onSelectProject: (projectId: string) => void;
   readonly onSelectThread: (threadId: string) => void;
   readonly onCreateProject: (input: {
@@ -19,10 +39,7 @@ export interface LeftSidebarProps {
     readonly defaultCoordinatorEngine: EngineId;
     readonly defaultWorkerEngine: EngineId;
   }) => void;
-  readonly onCreateThread: (input: {
-    readonly title: string;
-    readonly preferredEngine: EngineId;
-  }) => void;
+  readonly onCreateThread: (input: CreateWorkerThreadInput) => void;
 }
 
 export function LeftSidebar(props: LeftSidebarProps) {
@@ -36,6 +53,9 @@ export function LeftSidebar(props: LeftSidebarProps) {
   const [showNewThread, setShowNewThread] = createSignal(false);
   const [threadTitle, setThreadTitle] = createSignal("");
   const [threadEngine, setThreadEngine] = createSignal<EngineId>("codex");
+  const [threadModel, setThreadModel] = createSignal("");
+  const [threadEffort, setThreadEffort] = createSignal("");
+  const [createWorktree, setCreateWorktree] = createSignal(true);
 
   const coordinatorThreads = createMemo(() =>
     props.threads.filter((t) => t.role === "coordinator"),
@@ -67,11 +87,19 @@ export function LeftSidebar(props: LeftSidebarProps) {
     if (!title) {
       return;
     }
+    const model = threadModel().trim();
+    const effort = threadEffort().trim();
     props.onCreateThread({
       title,
       preferredEngine: threadEngine(),
+      createWorktree: createWorktree(),
+      ...(model.length > 0 ? { model } : {}),
+      ...(effort.length > 0 ? { effort } : {}),
     });
     setThreadTitle("");
+    setThreadModel("");
+    setThreadEffort("");
+    setCreateWorktree(true);
     setShowNewThread(false);
   };
 
@@ -220,6 +248,8 @@ export function LeftSidebar(props: LeftSidebarProps) {
               {(thread) => {
                 const selected = () => props.selectedThreadId === thread.id;
                 const permCount = () => props.pendingPermissionCountByThread[thread.id] ?? 0;
+                const conflicts = () =>
+                  props.conflictsByThread[thread.id] ?? thread.conflictDetails ?? [];
                 return (
                   <button
                     type="button"
@@ -245,6 +275,16 @@ export function LeftSidebar(props: LeftSidebarProps) {
                       <EngineBadge engine={thread.preferredEngine} compact />
                       <span class="font-mono text-[10px] text-zinc-500">{thread.status}</span>
                     </div>
+                    <Show when={thread.conflictThreadIds.length > 0 || conflicts().length > 0}>
+                      <div class="pl-4 pt-0.5">
+                        <ConflictBadge
+                          conflictThreadIds={thread.conflictThreadIds}
+                          conflictDetails={conflicts()}
+                          threads={props.threadsById}
+                          compact
+                        />
+                      </div>
+                    </Show>
                   </button>
                 );
               }}
@@ -284,6 +324,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
               />
               <div class="flex items-center gap-1.5">
                 <select
+                  aria-label="New Worker Engine"
                   value={threadEngine()}
                   onChange={(ev) => setThreadEngine(ev.currentTarget.value as EngineId)}
                   class="flex-1 rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 text-[11px] text-zinc-200"
@@ -299,6 +340,36 @@ export function LeftSidebar(props: LeftSidebarProps) {
                   Add
                 </button>
               </div>
+              <div class="grid grid-cols-2 gap-1.5">
+                <input
+                  type="text"
+                  aria-label="New Worker Model"
+                  placeholder="Model (optional)"
+                  value={threadModel()}
+                  onInput={(ev) => setThreadModel(ev.currentTarget.value)}
+                  class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 font-mono text-[10.5px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500"
+                />
+                <select
+                  aria-label="New Worker Effort"
+                  value={threadEffort()}
+                  onChange={(ev) => setThreadEffort(ev.currentTarget.value)}
+                  class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 font-mono text-[10.5px] text-zinc-200"
+                >
+                  <For each={EFFORT_OPTIONS}>
+                    {(opt) => <option value={opt}>{opt === "" ? "Effort: default" : opt}</option>}
+                  </For>
+                </select>
+              </div>
+              <label class="flex items-center gap-1.5 text-[11px] text-zinc-300 select-none">
+                <input
+                  type="checkbox"
+                  aria-label="Create Isolated Worktree"
+                  checked={createWorktree()}
+                  onChange={(ev) => setCreateWorktree(ev.currentTarget.checked)}
+                  class="rounded border-zinc-700 bg-zinc-950 accent-emerald-500"
+                />
+                Isolated Git Worktree
+              </label>
             </form>
           </Show>
 
@@ -313,6 +384,9 @@ export function LeftSidebar(props: LeftSidebarProps) {
                 {(thread) => {
                   const selected = () => props.selectedThreadId === thread.id;
                   const permCount = () => props.pendingPermissionCountByThread[thread.id] ?? 0;
+                  const conflicts = () =>
+                    props.conflictsByThread[thread.id] ?? thread.conflictDetails ?? [];
+                  const worktree = () => props.worktreesByThread[thread.id];
                   return (
                     <button
                       type="button"
@@ -334,10 +408,22 @@ export function LeftSidebar(props: LeftSidebarProps) {
                           </span>
                         </Show>
                       </div>
-                      <div class="flex items-center justify-between pl-4">
+                      <div class="flex items-center justify-between gap-1 pl-4">
                         <EngineBadge engine={thread.preferredEngine} compact />
-                        <span class="font-mono text-[10px] text-zinc-500">{thread.origin}</span>
+                        <span class="truncate font-mono text-[10px] text-zinc-500">
+                          {worktree()?.branchName ?? thread.origin}
+                        </span>
                       </div>
+                      <Show when={thread.conflictThreadIds.length > 0 || conflicts().length > 0}>
+                        <div class="pl-4 pt-0.5">
+                          <ConflictBadge
+                            conflictThreadIds={thread.conflictThreadIds}
+                            conflictDetails={conflicts()}
+                            threads={props.threadsById}
+                            compact
+                          />
+                        </div>
+                      </Show>
                     </button>
                   );
                 }}
@@ -349,8 +435,8 @@ export function LeftSidebar(props: LeftSidebarProps) {
 
       {/* Footer Hints */}
       <div class="border-t border-zinc-800/80 px-3 py-2 text-[10.5px] text-zinc-500 flex items-center justify-between">
-        <span>ACP Phase 1</span>
-        <span class="font-mono text-zinc-600">Claude · Codex</span>
+        <span>ACP Phase 2</span>
+        <span class="font-mono text-zinc-600">Claude · Codex · Agy · Grok</span>
       </div>
     </aside>
   );

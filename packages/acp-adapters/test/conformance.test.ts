@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { classifyAcpStdoutLine, deriveEngineCaps } from "../src/index.js";
+import {
+  buildEngineSpawnSpec,
+  classifyAcpStdoutLine,
+  DEFAULT_SPAWN_STAGGER_MAX_MS,
+  DEFAULT_SPAWN_STAGGER_MIN_MS,
+  deriveEngineCaps,
+  EngineSpawnStagger,
+  getDefaultEngineSpawnSpec,
+} from "../src/index.js";
 
 describe("ACP Transport Filter", () => {
   it("strips non-JSON banners cleanly", () => {
@@ -142,5 +150,151 @@ describe("Golden EngineCaps Derivation", () => {
     expect(caps.systemPrompt).toBe("none");
     expect(caps.cancelSemantics).toBe("rewind");
     expect(caps.modelSwitch).toBe("spawn-arg");
+  });
+});
+
+describe("buildEngineSpawnSpec & getDefaultEngineSpawnSpec", () => {
+  it("preserves claude and codex binary resolution without unsupported CLI flags", () => {
+    const claudeDefault = getDefaultEngineSpawnSpec("claude");
+    const claudeBuilt = buildEngineSpawnSpec("claude", {
+      model: "claude-opus-4-6",
+      effort: "high",
+      additionalDirs: ["/tmp/extra"],
+    });
+    expect(claudeBuilt).toEqual(claudeDefault);
+    expect(claudeBuilt.command).toContain("claude-agent-acp");
+    expect(claudeBuilt.args).toEqual([]);
+    expect(claudeBuilt.args).not.toContain("--bare");
+
+    const codexDefault = getDefaultEngineSpawnSpec("codex");
+    const codexBuilt = buildEngineSpawnSpec("codex", {
+      model: "o3",
+      effort: "medium",
+    });
+    expect(codexBuilt).toEqual(codexDefault);
+    expect(codexBuilt.command).toContain("codex-acp");
+    expect(codexBuilt.args).toEqual([]);
+  });
+
+  it("builds antigravity spawn args with --process-per-session and repeatable --add-dir", () => {
+    const base = getDefaultEngineSpawnSpec("antigravity");
+    expect(base).toEqual({
+      engine: "antigravity",
+      command: "agy",
+      args: ["acp", "--stdio", "--process-per-session"],
+    });
+
+    const withDirs = buildEngineSpawnSpec("antigravity", {
+      additionalDirs: ["/repo/shared", "  /repo/docs  ", ""],
+    });
+    expect(withDirs).toEqual({
+      engine: "antigravity",
+      command: "agy",
+      args: [
+        "acp",
+        "--stdio",
+        "--process-per-session",
+        "--add-dir",
+        "/repo/shared",
+        "--add-dir",
+        "/repo/docs",
+      ],
+    });
+  });
+
+  it("places grok --no-leader, -m, and --reasoning-effort strictly BEFORE stdio", () => {
+    const base = getDefaultEngineSpawnSpec("grok");
+    expect(base).toEqual({
+      engine: "grok",
+      command: "grok",
+      args: ["agent", "--no-leader", "stdio"],
+    });
+
+    const withModelOnly = buildEngineSpawnSpec("grok", { model: "grok-4" });
+    expect(withModelOnly.args).toEqual(["agent", "--no-leader", "-m", "grok-4", "stdio"]);
+
+    const withEffortOnly = buildEngineSpawnSpec("grok", { effort: "high" });
+    expect(withEffortOnly.args).toEqual([
+      "agent",
+      "--no-leader",
+      "--reasoning-effort",
+      "high",
+      "stdio",
+    ]);
+
+    const withBoth = buildEngineSpawnSpec("grok", {
+      model: " grok-4-fast ",
+      effort: " medium ",
+      additionalDirs: ["/ignored/by/grok"],
+    });
+    expect(withBoth).toEqual({
+      engine: "grok",
+      command: "grok",
+      args: ["agent", "--no-leader", "-m", "grok-4-fast", "--reasoning-effort", "medium", "stdio"],
+    });
+    expect(withBoth.args.at(-1)).toBe("stdio");
+    expect(withBoth.args.indexOf("--no-leader")).toBeLessThan(withBoth.args.indexOf("stdio"));
+    expect(withBoth.args.indexOf("-m")).toBeLessThan(withBoth.args.indexOf("stdio"));
+    expect(withBoth.args.indexOf("--reasoning-effort")).toBeLessThan(
+      withBoth.args.indexOf("stdio"),
+    );
+  });
+});
+
+describe("EngineSpawnStagger", () => {
+  it("defaults to 250-500ms spacing per engine", async () => {
+    const nowMs = 1_000;
+    const sleeps: number[] = [];
+    const stagger = new EngineSpawnStagger({
+      now: () => nowMs,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+      random: () => 0.5,
+    });
+
+    const first = await stagger.waitTurn("antigravity");
+    const second = await stagger.waitTurn("antigravity");
+
+    expect(first).toBe(0);
+    expect(second).toBeGreaterThanOrEqual(DEFAULT_SPAWN_STAGGER_MIN_MS);
+    expect(second).toBeLessThanOrEqual(DEFAULT_SPAWN_STAGGER_MAX_MS);
+    expect(sleeps).toEqual([second]);
+  });
+
+  it("spaces concurrent launches for the same engine without blocking other engines", async () => {
+    let nowMs = 5_000;
+    const sleeps: number[] = [];
+    const stagger = new EngineSpawnStagger({
+      minSpacingMs: 300,
+      maxSpacingMs: 300,
+      now: () => nowMs,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+
+    const [a1, a2, a3, g1, g2] = await Promise.all([
+      stagger.waitTurn("antigravity"),
+      stagger.waitTurn("antigravity"),
+      stagger.waitTurn("antigravity"),
+      stagger.waitTurn("grok"),
+      stagger.waitTurn("grok"),
+    ]);
+
+    expect([a1, a2, a3]).toEqual([0, 300, 600]);
+    expect([g1, g2]).toEqual([0, 300]);
+    expect(sleeps).toEqual([300, 600, 300]);
+
+    // Advancing clock beyond the reserved window yields zero delay again
+    nowMs = 10_000;
+    expect(await stagger.waitTurn("antigravity")).toBe(0);
+
+    // run() and reset() helpers
+    const result = await stagger.run("claude", () => "spawned");
+    expect(result).toBe("spawned");
+    expect(await stagger.waitTurn("claude")).toBe(300);
+    stagger.reset("claude");
+    expect(await stagger.waitTurn("claude")).toBe(0);
   });
 });

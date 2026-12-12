@@ -1,10 +1,13 @@
 import type {
   EngineId,
   PermissionStatus,
+  Thread,
+  ThreadConflictInfo,
   ThreadStatus,
   ToolCallStatus,
   TurnStatus,
 } from "@anyprojects/contracts";
+import { Show } from "solid-js";
 
 export interface EngineMeta {
   readonly id: EngineId;
@@ -154,5 +157,70 @@ export function PermissionStatusBadge(props: { status: PermissionStatus }) {
     >
       {props.status}
     </span>
+  );
+}
+
+export function collectConflictFiles(
+  conflictDetails: readonly ThreadConflictInfo[] | undefined,
+): readonly string[] {
+  if (!conflictDetails || conflictDetails.length === 0) {
+    return [];
+  }
+  const files = new Set<string>();
+  for (const detail of conflictDetails) {
+    for (const file of detail.conflictingFiles) {
+      if (file.trim().length > 0) {
+        files.add(file.trim());
+      }
+    }
+  }
+  return Array.from(files);
+}
+
+export function formatConflictSummary(
+  conflictThreadIds: readonly string[],
+  conflictDetails?: readonly ThreadConflictInfo[],
+  threads?: Readonly<Record<string, Thread>>,
+): string | null {
+  const files = collectConflictFiles(conflictDetails);
+  if (files.length > 0) {
+    const shown = files.slice(0, 2).join(", ");
+    const rest = files.length > 2 ? ` +${files.length - 2}` : "";
+    return `! Conflicts: ${shown}${rest}`;
+  }
+  const ids =
+    conflictThreadIds.length > 0
+      ? conflictThreadIds
+      : (conflictDetails ?? []).map((entry) => entry.conflictingThreadId);
+  if (ids.length === 0) {
+    return null;
+  }
+  const labels = ids.slice(0, 2).map((id) => threads?.[id]?.title ?? id.slice(-6));
+  const rest = ids.length > 2 ? ` +${ids.length - 2}` : "";
+  return `! Conflicts: ${labels.join(", ")}${rest}`;
+}
+
+export function ConflictBadge(props: {
+  readonly conflictThreadIds: readonly string[];
+  readonly conflictDetails?: readonly ThreadConflictInfo[];
+  readonly threads?: Readonly<Record<string, Thread>>;
+  readonly compact?: boolean;
+}) {
+  const summary = () =>
+    formatConflictSummary(props.conflictThreadIds, props.conflictDetails, props.threads);
+
+  return (
+    <Show when={summary()}>
+      {(text) => (
+        <span
+          title={text()}
+          class={`inline-flex max-w-full items-center truncate rounded border border-rose-500/40 bg-rose-500/15 font-mono font-medium text-rose-300 ${
+            props.compact ? "px-1.5 py-0.5 text-[10px]" : "px-2 py-0.5 text-[11px]"
+          }`}
+        >
+          <span class="truncate">{text()}</span>
+        </span>
+      )}
+    </Show>
   );
 }

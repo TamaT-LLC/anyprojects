@@ -63,11 +63,11 @@
 - [x] Claude Code と OpenAI Codex の2エンジンで `session/new`・プロンプト送信・ストリーミング・Permission 承認/キャンセル・デーモン再起動後の状態復元をエンドツーエンドで開通
 - [x] SolidJS (`apps/web`) の最小チャット＆Permission 承認 UI と WebSocket ゼロフリッカー同期の開通
 
-### Phase 2: 4エンジン完全対応・Rehydration・Worktree 競合検知
-- [ ] Antigravity (`agy`) と Grok Build (`grok`) の実セッション実行・モデル指定・エラー分類の完全統合
-- [ ] 純粋関数 `PromptComposer` と `engine_sessions` 世代管理・Rehydration 本流パスの完成
-- [ ] Repo 単位 `Semaphore(1)` 付き `GitWorktreeService` と、変更ファイル交差フィルタ付き `git merge-tree --write-tree` 未コミット込み競合検知
-- [ ] Web Worker Shiki ベースの Diff Viewer と UI からの `gh pr create` 連携
+### Phase 2: 4エンジン完全対応・Rehydration・Worktree 競合検知【完了】
+- [x] Antigravity (`agy`) と Grok Build (`grok`) の実セッション実行・モデル指定・エラー分類の完全統合
+- [x] 純粋関数 `PromptComposer` と `engine_sessions` 世代管理・Rehydration 本流パスの完成
+- [x] Repo 単位 `Semaphore(1)` 付き `GitWorktreeService` と、変更ファイル交差フィルタ付き `git merge-tree --write-tree` 未コミット込み競合検知
+- [x] Web Worker Shiki ベースの Diff Viewer と UI からの `gh pr create` 連携
 
 ### Phase 3: Coordinator Inbox・ロール別 MCP・Shared Context・Task Board
 - [ ] `stdio <-> UDS (0600)` MCP ブリッジ実装（Coordinator 11ツール ＋ Worker 4ツール、capability token 認可、auto-allow）

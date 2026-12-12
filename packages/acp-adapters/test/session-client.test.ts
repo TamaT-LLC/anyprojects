@@ -8,6 +8,7 @@ import {
   AuthExpiredError,
   classifyAcpError,
   type EngineSpawnSpec,
+  EngineSpawnStagger,
   ProcessCrashedError,
   QuotaExceededError,
   UnknownEngineError,
@@ -171,6 +172,50 @@ rl.on("line", (line) => {
         });
         return;
       }
+      if (scenario === "antigravity_caps") {
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            protocolVersion: 1,
+            agentInfo: { name: "Antigravity ACP Server", version: "1.5.27" },
+            agentCapabilities: {
+              loadSession: true,
+              mcpCapabilities: { http: true, sse: false },
+              sessionCapabilities: {
+                fork: {},
+                resume: {},
+                load: {},
+                additionalDirectories: {},
+              },
+              _meta: { antigravity: { systemPrompt: { append: true } } },
+            },
+          },
+        });
+        return;
+      }
+      if (scenario === "claude_override_caps") {
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            protocolVersion: 1,
+            agentInfo: { name: "@agentclientprotocol/claude-agent-acp", version: "0.117.1" },
+            agentCapabilities: {
+              loadSession: true,
+              mcpCapabilities: { http: true, sse: true },
+              sessionCapabilities: {
+                fork: {},
+                resume: {},
+                additionalDirectories: {},
+                systemPrompt: { mode: { override: {} } },
+              },
+            },
+            _meta: { steering: { supported: true } },
+          },
+        });
+        return;
+      }
       send({
         jsonrpc: "2.0",
         id: msg.id,
@@ -190,13 +235,80 @@ rl.on("line", (line) => {
 
     case "session/new": {
       recordedMcpServers = msg.params ? msg.params.mcpServers : null;
+      const configOptions =
+        scenario === "runtime_config_options"
+          ? [
+              { id: "model", name: "Model", category: "model", type: "select", currentValue: "default" },
+              {
+                id: "effort",
+                name: "Effort",
+                category: "thought_level",
+                type: "select",
+                currentValue: "medium",
+              },
+            ]
+          : undefined;
       send({
         jsonrpc: "2.0",
         id: msg.id,
         result: {
           sessionId: "sess-1",
-          _meta: { receivedMcpServers: recordedMcpServers },
+          ...(configOptions ? { configOptions } : {}),
+          _meta: {
+            receivedMcpServers: recordedMcpServers,
+            receivedParams: msg.params,
+          },
         },
+      });
+      return;
+    }
+
+    case "session/set_config_option": {
+      if (scenario === "set_model_only" || scenario === "no_runtime_switch") {
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: {
+            code: -32601,
+            message: "Method not found: session/set_config_option",
+          },
+        });
+        return;
+      }
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          configOptions: [
+            {
+              id: msg.params.configId,
+              name: msg.params.configId,
+              type: "select",
+              currentValue: msg.params.value,
+            },
+          ],
+          _meta: { appliedConfig: msg.params },
+        },
+      });
+      return;
+    }
+
+    case "session/set_model": {
+      if (scenario === "no_runtime_switch") {
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: {
+            code: -32601,
+            message: "Method not found: session/set_model",
+          },
+        });
+        return;
+      }
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { _meta: { appliedModel: msg.params.modelId } },
       });
       return;
     }
@@ -440,6 +552,22 @@ rl.on("line", (line) => {
               { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
               { optionId: "reject_once", name: "Deny", kind: "reject_once" },
             ],
+          },
+        });
+        return;
+      }
+
+      if (text === "HOLD_FOR_CANCEL") {
+        activePromptId = msg.id;
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "partial..." },
+            },
           },
         });
         return;
@@ -690,7 +818,13 @@ describe("AcpSessionClient", () => {
         size: 200000,
         cost: { amount: 0.015, currency: "USD" },
       },
-      { type: "TurnEnded", sessionId: "sess-1", stopReason: "end_turn" },
+      {
+        type: "TurnEnded",
+        sessionId: "sess-1",
+        stopReason: "end_turn",
+        cancelSemantics: "keep",
+        rewound: false,
+      },
     ]);
   });
 
@@ -864,7 +998,13 @@ describe("AcpSessionClient", () => {
     expect(events).toEqual([
       { type: "TextDelta", sessionId: "existing-sess-99", text: "live-after-load" },
       { type: "TextDelta", sessionId: "existing-sess-99", text: "echo:follow-up" },
-      { type: "TurnEnded", sessionId: "existing-sess-99", stopReason: "end_turn" },
+      {
+        type: "TurnEnded",
+        sessionId: "existing-sess-99",
+        stopReason: "end_turn",
+        cancelSemantics: "keep",
+        rewound: false,
+      },
     ]);
   });
 
@@ -998,5 +1138,361 @@ describe("AcpSessionClient", () => {
     });
     expect(unknown).toBeInstanceOf(UnknownEngineError);
     expect(unknown.kind).toBe("UnknownEngineError");
+  });
+
+  it("injects _meta.antigravity.systemPrompt.append for agy and never sends Claude systemPrompt.override", async () => {
+    // 1. Antigravity (caps.systemPrompt === "append") injects _meta.antigravity.systemPrompt.append
+    {
+      const client = trackClient(
+        new AcpSessionClient({
+          engine: "antigravity",
+          cwd: process.cwd(),
+          spec: createMockSpec("antigravity"),
+          env: { MOCK_SCENARIO: "antigravity_caps" },
+        }),
+      );
+      const init = await client.initialize();
+      expect(init.caps.systemPrompt).toBe("append");
+
+      const session = await client.newSession({
+        systemPromptAppend: "You are an AnyProjects Worker.",
+        _meta: { existingKey: "kept", antigravity: { workspaceId: "ws-1" } },
+      });
+      const receivedParams = (session.rawResult["_meta"] as Record<string, unknown>)[
+        "receivedParams"
+      ] as Record<string, unknown>;
+
+      expect(receivedParams["systemPrompt"]).toBeUndefined();
+      expect(receivedParams["_meta"]).toEqual({
+        existingKey: "kept",
+        antigravity: {
+          workspaceId: "ws-1",
+          systemPrompt: {
+            append: "You are an AnyProjects Worker.",
+          },
+        },
+      });
+    }
+
+    // 2. Claude (caps.systemPrompt === "override") MUST NEVER send systemPrompt.override or agy meta
+    {
+      const client = trackClient(
+        new AcpSessionClient({
+          engine: "claude",
+          cwd: process.cwd(),
+          spec: createMockSpec("claude"),
+          env: { MOCK_SCENARIO: "claude_override_caps" },
+        }),
+      );
+      const init = await client.initialize();
+      expect(init.caps.systemPrompt).toBe("override");
+
+      const session = await client.newSession({
+        systemPromptAppend: "Should not be injected as override or agy meta",
+        systemPrompt: {
+          mode: "override",
+          content: [{ type: "text", text: "Forbidden override" }],
+        },
+      });
+      const receivedParams = (session.rawResult["_meta"] as Record<string, unknown>)[
+        "receivedParams"
+      ] as Record<string, unknown>;
+
+      expect(receivedParams["systemPrompt"]).toBeUndefined();
+      expect(receivedParams["_meta"]).toBeUndefined();
+    }
+  });
+
+  it("supports runtime model/effort switching, session/set_model fallback, -32601 tolerance, and Grok spawn-arg respawn", async () => {
+    // 1. Runtime engine supporting session/set_config_option (Claude / Codex / Antigravity)
+    {
+      const client = trackClient(
+        new AcpSessionClient({
+          engine: "claude",
+          cwd: process.cwd(),
+          spec: createMockSpec("claude"),
+          env: { MOCK_SCENARIO: "runtime_config_options" },
+        }),
+      );
+      await client.initialize();
+      await client.newSession();
+
+      const res = await client.setModelAndEffort({
+        model: "claude-opus-4-6",
+        effort: "high",
+      });
+      expect(res).toEqual({
+        applied: true,
+        requiresRespawn: false,
+        appliedModel: true,
+        appliedEffort: true,
+        methodUsed: "session/set_config_option",
+      });
+    }
+
+    // 2. Runtime engine falling back from session/set_config_option (-32601) to session/set_model
+    {
+      const client = trackClient(
+        new AcpSessionClient({
+          engine: "antigravity",
+          cwd: process.cwd(),
+          spec: createMockSpec("antigravity"),
+          env: { MOCK_SCENARIO: "set_model_only" },
+        }),
+      );
+      await client.initialize();
+      await client.newSession();
+
+      const modelRes = await client.setModel("gemini-2.5-pro");
+      expect(modelRes).toEqual({
+        applied: true,
+        requiresRespawn: false,
+        appliedModel: true,
+        methodUsed: "session/set_model",
+      });
+    }
+
+    // 3. Runtime engine rejecting both methods with -32601 degrades gracefully to requiresRespawn: true
+    {
+      const client = trackClient(
+        new AcpSessionClient({
+          engine: "codex",
+          cwd: process.cwd(),
+          spec: createMockSpec("codex"),
+          env: { MOCK_SCENARIO: "no_runtime_switch" },
+        }),
+      );
+      await client.initialize();
+      await client.newSession();
+
+      const modelRes = await client.setModelAndEffort({ model: "o3", effort: "high" });
+      expect(modelRes.applied).toBe(false);
+      expect(modelRes.requiresRespawn).toBe(true);
+      expect(modelRes.appliedModel).toBe(false);
+
+      const cfgRes = await client.setConfigOption("effort", "high");
+      expect(cfgRes.applied).toBe(false);
+      expect(cfgRes.requiresRespawn).toBe(true);
+    }
+
+    // 4. Grok (caps.modelSwitch === "spawn-arg") reports requiresRespawn: true immediately
+    {
+      const client = trackClient(
+        new AcpSessionClient({
+          engine: "grok",
+          cwd: process.cwd(),
+          spec: createMockSpec("grok"),
+          env: { MOCK_SCENARIO: "pre_init_vendor" },
+        }),
+      );
+      const init = await client.initialize();
+      expect(init.caps.modelSwitch).toBe("spawn-arg");
+      await client.newSession();
+
+      const res = await client.setModelAndEffort({ model: "grok-4", effort: "high" });
+      expect(res.applied).toBe(false);
+      expect(res.requiresRespawn).toBe(true);
+      expect(res.appliedModel).toBe(false);
+      expect(res.appliedEffort).toBe(false);
+    }
+  });
+
+  it("propagates Grok cancelSemantics=rewind vs keep engines on cancel() and TurnEnded", async () => {
+    // 1. Grok cancelRewind === true -> cancelSemantics: "rewind", rewound: true on cancelled turn
+    {
+      const events: AcpSessionEvent[] = [];
+      const client = trackClient(
+        new AcpSessionClient({
+          engine: "grok",
+          cwd: process.cwd(),
+          spec: createMockSpec("grok"),
+          env: { MOCK_SCENARIO: "pre_init_vendor" },
+          onEvent: (e) => events.push(e),
+        }),
+      );
+      await client.initialize();
+      await client.newSession();
+
+      const deltaArrived = new Promise<void>((resolve) => {
+        const off = client.onEvent((event) => {
+          if (event.type === "TextDelta") {
+            off();
+            resolve();
+          }
+        });
+      });
+
+      const promptPromise = client.prompt({ prompt: "HOLD_FOR_CANCEL" });
+      await deltaArrived;
+
+      const cancelRes = await client.cancel();
+      expect(cancelRes).toEqual({
+        sessionId: "sess-1",
+        sent: true,
+        cancelledPermissionCount: 0,
+        cancelSemantics: "rewind",
+        rewindsHistory: true,
+      });
+
+      const promptRes = await promptPromise;
+      expect(promptRes.stopReason).toBe("cancelled");
+      expect(promptRes.cancelSemantics).toBe("rewind");
+      expect(promptRes.rewound).toBe(true);
+      expect(events).toContainEqual({
+        type: "TurnEnded",
+        sessionId: "sess-1",
+        stopReason: "cancelled",
+        cancelSemantics: "rewind",
+        rewound: true,
+      });
+
+      // Normal completion on Grok still carries cancelSemantics: "rewind" but rewound: false
+      const normalRes = await client.prompt({ prompt: "hello" });
+      expect(normalRes.stopReason).toBe("end_turn");
+      expect(normalRes.cancelSemantics).toBe("rewind");
+      expect(normalRes.rewound).toBe(false);
+    }
+
+    // 2. Claude cancelSemantics === "keep" -> rewindsHistory: false, rewound: false on cancel
+    {
+      const client = trackClient(
+        new AcpSessionClient({
+          engine: "claude",
+          cwd: process.cwd(),
+          spec: createMockSpec("claude"),
+        }),
+      );
+      await client.initialize();
+      await client.newSession();
+
+      const deltaArrived = new Promise<void>((resolve) => {
+        const off = client.onEvent((event) => {
+          if (event.type === "TextDelta") {
+            off();
+            resolve();
+          }
+        });
+      });
+
+      const promptPromise = client.prompt({ prompt: "HOLD_FOR_CANCEL" });
+      await deltaArrived;
+
+      const cancelRes = await client.cancel();
+      expect(cancelRes.cancelSemantics).toBe("keep");
+      expect(cancelRes.rewindsHistory).toBe(false);
+
+      const promptRes = await promptPromise;
+      expect(promptRes.stopReason).toBe("cancelled");
+      expect(promptRes.cancelSemantics).toBe("keep");
+      expect(promptRes.rewound).toBe(false);
+    }
+  });
+
+  it("classifies Antigravity (agy) and Grok Build (grok) quota and OAuth/auth errors accurately", () => {
+    // Antigravity / Google Gemini quota & capacity patterns
+    expect(
+      classifyAcpError({
+        engine: "antigravity",
+        message: "gRPC call failed",
+        rpcData: { status: "RESOURCE_EXHAUSTED", detail: "Gemini quota exceeded" },
+      }),
+    ).toBeInstanceOf(QuotaExceededError);
+
+    expect(
+      classifyAcpError({
+        engine: "antigravity",
+        stderr: "MODEL_CAPACITY_EXHAUSTED: Gemini requests per minute limit reached",
+        exitCode: 1,
+      }),
+    ).toBeInstanceOf(QuotaExceededError);
+
+    // Antigravity / Google OAuth patterns
+    expect(
+      classifyAcpError({
+        engine: "antigravity",
+        stderr: "Google OAuth token refresh failed (invalid_grant). Run agy acp --login",
+        exitCode: 1,
+      }),
+    ).toBeInstanceOf(AuthExpiredError);
+
+    expect(
+      classifyAcpError({
+        engine: "antigravity",
+        message: "Google Cloud Code API returned PERMISSION_DENIED",
+      }),
+    ).toBeInstanceOf(AuthExpiredError);
+
+    // Grok / xAI quota & rate-limit patterns
+    expect(
+      classifyAcpError({
+        engine: "grok",
+        stderr: "xAI API error: RATE_LIMIT_EXCEEDED - monthly spending limit reached",
+        exitCode: 1,
+      }),
+    ).toBeInstanceOf(QuotaExceededError);
+
+    expect(
+      classifyAcpError({
+        engine: "grok",
+        message: "xAI request rejected: no remaining credits on account",
+      }),
+    ).toBeInstanceOf(QuotaExceededError);
+
+    // Grok / xAI auth patterns
+    expect(
+      classifyAcpError({
+        engine: "grok",
+        stderr: "Missing ~/.grok/auth.json and XAI_API_KEY is unset. Run grok agent --reauth",
+        exitCode: 1,
+      }),
+    ).toBeInstanceOf(AuthExpiredError);
+
+    expect(
+      classifyAcpError({
+        engine: "grok",
+        message: "xAI unauthorized API key rejected",
+        rpcCode: -32000,
+      }),
+    ).toBeInstanceOf(AuthExpiredError);
+  });
+
+  it("applies EngineSpawnStagger when initializing concurrent sessions for the same engine", async () => {
+    const sleeps: number[] = [];
+    const stagger = new EngineSpawnStagger({
+      minSpacingMs: 250,
+      maxSpacingMs: 250,
+      now: () => 1_000,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+
+    const c1 = trackClient(
+      new AcpSessionClient({
+        engine: "antigravity",
+        cwd: process.cwd(),
+        spec: createMockSpec("antigravity"),
+        spawnStagger: stagger,
+      }),
+    );
+    const c2 = trackClient(
+      new AcpSessionClient({
+        engine: "antigravity",
+        cwd: process.cwd(),
+        spec: createMockSpec("antigravity"),
+        spawnStagger: stagger,
+      }),
+    );
+    const c3 = trackClient(
+      new AcpSessionClient({
+        engine: "grok",
+        cwd: process.cwd(),
+        spec: createMockSpec("grok"),
+        spawnStagger: stagger,
+      }),
+    );
+
+    await Promise.all([c1.initialize(), c2.initialize(), c3.initialize()]);
+    expect(sleeps).toEqual([250]);
   });
 });
