@@ -58,6 +58,7 @@ export interface SendPromptCommand {
   readonly text: string;
   readonly triggerKind?: TurnTriggerKind;
   readonly trustLevel?: TrustLevel;
+  readonly promoteTaskId?: string;
 }
 
 export interface SwitchEngineCommand {
@@ -429,6 +430,7 @@ export interface StartArenaCommand {
   readonly prompt: string;
   readonly baseCommit: string;
   readonly contextVersion: number;
+  readonly contextSnapshotSha256?: string | null;
   readonly engines: readonly EngineId[];
   readonly workerThreadIds: readonly string[];
   readonly initialTurnIds: readonly string[];
@@ -508,6 +510,8 @@ export interface ResetCircuitBreakerCommand {
   readonly projectId: string;
   readonly engine: EngineId;
   readonly state?: CircuitBreakerState;
+  readonly expectedOpenedAt?: number | null;
+  readonly expectedConsecutiveQuotaErrors?: number;
 }
 
 export interface AcceptFailoverCommand {

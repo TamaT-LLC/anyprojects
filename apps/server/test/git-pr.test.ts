@@ -334,4 +334,146 @@ describe("GitHubPrService", () => {
     ).trim();
     expect(remoteRef.length).toBeGreaterThanOrEqual(40);
   });
+
+  it("excludes setup artifacts from PR commits and validates head repository + errors in findOpenPullRequest", async () => {
+    // 1. Setup artifact exclusion (F3)
+    const bareRemote = mkdtempSync(join(tmpdir(), "anyprojects-pr-sec-remote-"));
+    const repoPath = mkdtempSync(join(tmpdir(), "anyprojects-pr-sec-repo-"));
+    const worktreesRoot = mkdtempSync(join(tmpdir(), "anyprojects-pr-sec-wt-"));
+    tempDirs.push(bareRemote, repoPath, worktreesRoot);
+
+    execFileSync("git", ["init", "--bare", bareRemote]);
+    execFileSync("git", ["init", "-b", "main", repoPath]);
+    execFileSync("git", ["-C", repoPath, "config", "user.name", "AnyProjects Test"]);
+    execFileSync("git", ["-C", repoPath, "config", "user.email", "test@anyprojects.local"]);
+    writeFileSync(join(repoPath, "README.md"), "# test\n");
+    writeFileSync(join(repoPath, ".env.example"), "SECRET=placeholder\n");
+    execFileSync("git", ["-C", repoPath, "add", "."]);
+    execFileSync("git", ["-C", repoPath, "commit", "-m", "initial"]);
+    execFileSync("git", ["-C", repoPath, "remote", "add", "origin", bareRemote]);
+    execFileSync("git", ["-C", repoPath, "push", "-u", "origin", "main"]);
+
+    const wtService = new GitWorktreeService();
+    const wt = await wtService.createWorktree({
+      repoPath,
+      repoId: "repo-sec",
+      worktreesRoot,
+      projectId: "proj-sec",
+      threadId: "th-pr-sec",
+      slug: "sec-push",
+      baseBranch: "main",
+      setupScript:
+        process.platform === "win32"
+          ? 'copy "%ANYPROJECTS_REPO_ROOT%\\.env.example" "%ANYPROJECTS_WORKTREE_PATH%\\.env"'
+          : 'cp "$ANYPROJECTS_REPO_ROOT/.env.example" "$ANYPROJECTS_WORKTREE_PATH/.env"',
+    });
+    writeFileSync(join(wt.worktreePath, "real-change.ts"), "export const ok = true;\n");
+
+    const prService = new GitHubPrService({
+      runner: async (file, args, options) => {
+        if (file === "gh" && args[0] === "pr" && args[1] === "create") {
+          return {
+            stdout: "https://github.com/TamaT-LLC/anyprojects/pull/888",
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        return defaultExecFileRunner(file, args, options);
+      },
+      now: () => 5000,
+    });
+    const pr = await prService.createPullRequest({
+      threadId: "th-pr-sec",
+      repoId: "repo-sec",
+      worktreePath: wt.worktreePath,
+      baseBranch: "main",
+      title: "Secure PR",
+      body: "No env",
+    });
+    expect(pr.committed).toBe(true);
+    const pushedTree = execFileSync(
+      "git",
+      ["-C", bareRemote, "ls-tree", "-r", "--name-only", `refs/heads/${wt.branchName}`],
+      { encoding: "utf8" },
+    );
+    const pushedFiles = pushedTree.trim().split(/\r?\n/);
+    expect(pushedFiles).toContain("real-change.ts");
+    expect(pushedFiles).not.toContain(".env");
+
+    // 2. findOpenPullRequest (F4 & F5)
+    let mode: "fork-plus-origin" | "empty" | "gh-error" | "bad-json" = "fork-plus-origin";
+    const lookupService = new GitHubPrService({
+      runner: async (file, args) => {
+        if (file === "git" && args[0] === "remote" && args[1] === "get-url") {
+          return { stdout: "git@github.com:TamaT-LLC/anyprojects.git", stderr: "", exitCode: 0 };
+        }
+        if (file === "gh" && args[0] === "pr" && args[1] === "list") {
+          if (mode === "gh-error") {
+            return { stdout: "", stderr: "network failure", exitCode: 1 };
+          }
+          if (mode === "bad-json") {
+            return { stdout: "{not-json", stderr: "", exitCode: 0 };
+          }
+          if (mode === "empty") {
+            return { stdout: "[]", stderr: "", exitCode: 0 };
+          }
+          return {
+            stdout: JSON.stringify([
+              {
+                url: "https://github.com/TamaT-LLC/anyprojects/pull/991",
+                headRepository: { name: "anyprojects" },
+                headRepositoryOwner: { login: "someone-else-fork" },
+              },
+              {
+                url: "https://github.com/TamaT-LLC/anyprojects/pull/992",
+                headRepository: { name: "anyprojects" },
+                headRepositoryOwner: { login: "tamat-llc" },
+              },
+            ]),
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        return { stdout: "", stderr: "unexpected", exitCode: 1 };
+      },
+    });
+    await expect(
+      lookupService.findOpenPullRequest({
+        repoId: "repo-lookup",
+        worktreePath: "/tmp/wt-lookup",
+        baseBranch: "main",
+        branchName: "ap/feat-1",
+      }),
+    ).resolves.toBe("https://github.com/TamaT-LLC/anyprojects/pull/992");
+
+    mode = "empty";
+    await expect(
+      lookupService.findOpenPullRequest({
+        repoId: "repo-lookup",
+        worktreePath: "/tmp/wt-lookup",
+        baseBranch: "main",
+        branchName: "ap/feat-1",
+      }),
+    ).resolves.toBeNull();
+
+    mode = "gh-error";
+    await expect(
+      lookupService.findOpenPullRequest({
+        repoId: "repo-lookup",
+        worktreePath: "/tmp/wt-lookup",
+        baseBranch: "main",
+        branchName: "ap/feat-1",
+      }),
+    ).rejects.toThrow(/gh pr list failed/);
+
+    mode = "bad-json";
+    await expect(
+      lookupService.findOpenPullRequest({
+        repoId: "repo-lookup",
+        worktreePath: "/tmp/wt-lookup",
+        baseBranch: "main",
+        branchName: "ap/feat-1",
+      }),
+    ).rejects.toThrow(/JSON/);
+  });
 });

@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
-import { resolve } from "node:path";
+import { readFile, stat } from "node:fs/promises";
+import { isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { PullRequestInfo } from "@anyprojects/contracts";
-import { RepoSemaphorePool } from "./checkpoint.js";
+import { RepoSemaphorePool, readWorktreeSetupArtifactsFromGitDir } from "./checkpoint.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -63,6 +64,55 @@ function assertNonEmptyFlagSafe(label: string, value: string): string {
     throw new Error(`${label} must not start with "-": ${JSON.stringify(value)}`);
   }
   return trimmed;
+}
+
+export function parseGitHubRepoSlug(remoteUrl: string): string | null {
+  const trimmed = remoteUrl
+    .trim()
+    .replace(/\/+$/, "")
+    .replace(/\.git$/i, "");
+  if (trimmed.length === 0) {
+    return null;
+  }
+  const sshMatch = /^[^@\s]+@[^:\s]+:([^/\s]+\/[^/\s]+)$/.exec(trimmed);
+  if (sshMatch?.[1]) {
+    return sshMatch[1].toLowerCase();
+  }
+  if (/^(?:https?|ssh):\/\//i.test(trimmed)) {
+    try {
+      const url = new URL(trimmed);
+      const segments = url.pathname.replace(/^\/+/, "").split("/").filter(Boolean);
+      if (segments.length >= 2) {
+        return `${segments[segments.length - 2]}/${segments[segments.length - 1]}`.toLowerCase();
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+async function resolveGitDirFromWorktree(worktreePath: string): Promise<string | null> {
+  const dotGitPath = join(worktreePath, ".git");
+  try {
+    const info = await stat(dotGitPath);
+    if (info.isDirectory()) {
+      return dotGitPath;
+    }
+    if (info.isFile()) {
+      const content = await readFile(dotGitPath, "utf8");
+      const line = content.split(/\r?\n/)[0]?.trim() ?? "";
+      if (line.toLowerCase().startsWith("gitdir:")) {
+        const target = line.slice("gitdir:".length).trim();
+        if (target.length > 0) {
+          return isAbsolute(target) ? target : resolve(worktreePath, target);
+        }
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 export function parsePullRequestUrl(stdout: string): string {
@@ -211,8 +261,39 @@ export class GitHubPrService {
         }
         const commitMessage = (options.autoCommitMessage ?? title).trim();
         await this.runChecked("git", ["add", "-A"], worktreePath);
-        await this.runChecked("git", ["commit", "-m", commitMessage], worktreePath);
-        committed = true;
+        const worktreeGitDir = await resolveGitDirFromWorktree(worktreePath);
+        const setupArtifacts = worktreeGitDir
+          ? await readWorktreeSetupArtifactsFromGitDir(worktreeGitDir)
+          : [];
+        if (setupArtifacts.length > 0) {
+          const pathspecs = setupArtifacts.map((p) => `:(literal)${p}`);
+          const resetRes = await this.runner("git", ["reset", "-q", "HEAD", "--", ...pathspecs], {
+            cwd: worktreePath,
+          });
+          if (resetRes.exitCode !== 0) {
+            await this.runChecked(
+              "git",
+              ["rm", "--cached", "-q", "--ignore-unmatch", "--", ...pathspecs],
+              worktreePath,
+            );
+          }
+          const diffCachedRes = await this.runner("git", ["diff", "--cached", "--quiet"], {
+            cwd: worktreePath,
+          });
+          if (diffCachedRes.exitCode === 1) {
+            await this.runChecked("git", ["commit", "-m", commitMessage], worktreePath);
+            committed = true;
+          } else if (diffCachedRes.exitCode !== 0) {
+            const detail =
+              diffCachedRes.stderr.trim() ||
+              diffCachedRes.stdout.trim() ||
+              `exit code ${diffCachedRes.exitCode}`;
+            throw new Error(`git diff --cached --quiet failed: ${detail}`);
+          }
+        } else {
+          await this.runChecked("git", ["commit", "-m", commitMessage], worktreePath);
+          committed = true;
+        }
       }
 
       // 4. Push branch safely via execFile
@@ -246,6 +327,90 @@ export class GitHubPrService {
         committed,
         createdAt: this.now(),
       };
+    });
+  }
+
+  /**
+   * Looks up an existing open pull request matching `(baseBranch, branchName)` and the push
+   * target repository so retrying PR adoption recovers the PR URL without picking a fork PR
+   * or masking lookup failures.
+   */
+  async findOpenPullRequest(options: {
+    readonly repoId: string;
+    readonly worktreePath: string;
+    readonly baseBranch: string;
+    readonly branchName: string;
+    readonly remote?: string;
+  }): Promise<string | null> {
+    const worktreePath = resolve(options.worktreePath);
+    const baseBranch = assertNonEmptyFlagSafe("baseBranch", options.baseBranch);
+    const branchName = assertNonEmptyFlagSafe("branchName", options.branchName);
+    const remote = assertNonEmptyFlagSafe("remote", options.remote ?? "origin");
+
+    return this.semaphores.runExclusive(options.repoId, async () => {
+      const remoteUrlRes = await this.runner("git", ["remote", "get-url", remote], {
+        cwd: worktreePath,
+      });
+      const expectedRepoSlug =
+        remoteUrlRes.exitCode === 0 ? parseGitHubRepoSlug(remoteUrlRes.stdout) : null;
+
+      const res = await this.runner(
+        "gh",
+        [
+          "pr",
+          "list",
+          "--base",
+          baseBranch,
+          "--head",
+          branchName,
+          "--state",
+          "open",
+          "--json",
+          "url,headRepository,headRepositoryOwner",
+          "--limit",
+          "20",
+        ],
+        { cwd: worktreePath },
+      );
+      if (res.exitCode !== 0) {
+        const detail = res.stderr.trim() || res.stdout.trim() || `exit code ${res.exitCode}`;
+        throw new Error(`gh pr list failed: ${detail}`);
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(res.stdout);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new Error(`Failed to parse gh pr list JSON output: ${msg}`);
+      }
+      if (!Array.isArray(parsed)) {
+        throw new Error("Unexpected non-array JSON output from gh pr list");
+      }
+      for (const entry of parsed as Array<{
+        url?: unknown;
+        headRepository?: { name?: unknown } | null;
+        headRepositoryOwner?: { login?: unknown } | null;
+      }>) {
+        if (typeof entry?.url !== "string" || entry.url.trim().length === 0) {
+          continue;
+        }
+        if (expectedRepoSlug !== null) {
+          const ownerLogin =
+            typeof entry.headRepositoryOwner?.login === "string"
+              ? entry.headRepositoryOwner.login.trim()
+              : "";
+          const repoName =
+            typeof entry.headRepository?.name === "string" ? entry.headRepository.name.trim() : "";
+          if (!ownerLogin || !repoName) {
+            continue;
+          }
+          if (`${ownerLogin}/${repoName}`.toLowerCase() !== expectedRepoSlug) {
+            continue;
+          }
+        }
+        return entry.url.trim();
+      }
+      return null;
     });
   }
 }

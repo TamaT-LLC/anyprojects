@@ -17,6 +17,8 @@ import {
   GitCheckpointService,
   GitWorktreeService,
   RepoSemaphorePool,
+  SETUP_ARTIFACTS_MARKER,
+  SETUP_STATUS_MARKER,
   sanitizeBranchSlug,
 } from "../src/git/index.js";
 
@@ -447,6 +449,11 @@ describe("GitWorktreeService", () => {
     // Untracked local env template in repo root (not committed, like .env.local)
     writeFileSync(join(repoPath, ".env.example"), "API_MODE=local\nPORT=4200\n");
 
+    const copyEnvCmd =
+      process.platform === "win32"
+        ? 'copy "%ANYPROJECTS_REPO_ROOT%\\.env.example" "%ANYPROJECTS_WORKTREE_PATH%\\.env" && echo env-ready'
+        : 'cp "$ANYPROJECTS_REPO_ROOT/.env.example" "$ANYPROJECTS_WORKTREE_PATH/.env" && echo "env-ready"';
+
     const created = await worktrees.createWorktree({
       repoPath,
       repoId: "repo-1",
@@ -455,8 +462,7 @@ describe("GitWorktreeService", () => {
       threadId: "worker-setup-01",
       slug: "setup-script",
       baseBranch: "main",
-      setupScript:
-        'cp "$ANYPROJECTS_REPO_ROOT/.env.example" "$ANYPROJECTS_WORKTREE_PATH/.env" && echo "env-ready"',
+      setupScript: copyEnvCmd,
     });
 
     expect(created.alreadyExisted).toBe(false);
@@ -490,7 +496,10 @@ describe("GitWorktreeService", () => {
       threadId: "worker-setup-fail",
       slug: "setup-fail",
       baseBranch: "main",
-      setupScript: 'echo "setup failed" >&2; exit 7',
+      setupScript:
+        process.platform === "win32"
+          ? "echo setup failed 1>&2 & exit /b 7"
+          : 'echo "setup failed" >&2; exit 7',
     });
     expect(failedSetup.setupExitCode).toBe(7);
     expect(failedSetup.setupOutput).toContain("setup failed");
@@ -505,7 +514,7 @@ describe("GitWorktreeService", () => {
       threadId: "worker-setup-timeout",
       slug: "setup-timeout",
       baseBranch: "main",
-      setupScript: "sleep 5",
+      setupScript: process.platform === "win32" ? "ping -n 6 127.0.0.1 >nul" : "sleep 5",
       setupTimeoutMs: 150,
     });
     expect(timedOut.setupExitCode).toBe(124);
@@ -832,7 +841,7 @@ describe("GitWorktreeService", () => {
 
     // 4. Setup script timeout terminates child process tree before resolving setupExitCode 124
     if (process.platform !== "win32") {
-      const markerPath = join(worktreesRoot, "late-child-marker.txt");
+      const pidPath = join(worktreesRoot, "late-child.pid");
       const timeoutWt = await worktrees.createWorktree({
         repoPath,
         repoId: "repo-h1",
@@ -841,12 +850,433 @@ describe("GitWorktreeService", () => {
         threadId: "th-timeout-tree",
         slug: "timeout-tree",
         baseBranch: "main",
-        setupScript: `sh -c 'sleep 0.4 && echo late > "${markerPath}"' & wait`,
+        // Redirected stdio + trapped SIGTERM child outliving /bin/sh must still be SIGKILLed before setup finishes
+        setupScript: `sh -c 'trap "" TERM; sleep 30 & child=$!; echo "$$ $child" > "${pidPath}"; wait' </dev/null >/dev/null 2>&1 & wait`,
         setupTimeoutMs: 120,
       });
       expect(timeoutWt.setupExitCode).toBe(124);
-      await new Promise((r) => setTimeout(r, 450));
-      expect(existsSync(markerPath)).toBe(false);
+      expect(existsSync(pidPath)).toBe(true);
+      const recordedPids = readFileSync(pidPath, "utf8")
+        .trim()
+        .split(/\s+/)
+        .map((v) => Number.parseInt(v, 10));
+      expect(recordedPids).toHaveLength(2);
+      for (const pid of recordedPids) {
+        expect(Number.isInteger(pid) && pid > 0).toBe(true);
+      }
+
+      const isPidAlive = (pid: number): boolean => {
+        try {
+          process.kill(pid, 0);
+        } catch (err) {
+          return (err as NodeJS.ErrnoException).code !== "ESRCH";
+        }
+        if (process.platform === "linux") {
+          try {
+            const stat = execFileSync("ps", ["-o", "stat=", "-p", String(pid)], {
+              encoding: "utf8",
+            }).trim();
+            if (stat === "" || stat.startsWith("Z")) {
+              return false;
+            }
+          } catch {
+            return false;
+          }
+        }
+        return true;
+      };
+      const deadline = Date.now() + 2_000;
+      while (recordedPids.some((pid) => isPidAlive(pid)) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      for (const pid of recordedPids) {
+        expect(isPidAlive(pid)).toBe(false);
+      }
     }
+  });
+
+  it("verifies fromCommit on existing worktree reuse, excludes setup artifacts from checkpoints/adoption, and protects baseBranch adoption", async () => {
+    const { repoPath, baseCommit: commitA } = createTempRepo();
+    const worktreesRoot = makeTempDir("anyprojects-wt-hard2-");
+    const semaphores = new RepoSemaphorePool();
+    const worktrees = new GitWorktreeService({ semaphores });
+    const checkpoints = new GitCheckpointService(semaphores);
+
+    writeFileSync(join(repoPath, "commit-b.txt"), "B\n", "utf8");
+    execFileSync("git", ["-C", repoPath, "add", "commit-b.txt"]);
+    execFileSync("git", ["-C", repoPath, "commit", "-m", "commit B"]);
+    const commitB = execFileSync("git", ["-C", repoPath, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+    execFileSync("git", ["-C", repoPath, "checkout", "-q", "-B", "main", commitA]);
+
+    // 1. Create worktree from commitA with setupScript producing unignored .env
+    const envSourcePath = join(worktreesRoot, ".env.local.src");
+    writeFileSync(envSourcePath, "SECRET=dev\n", "utf8");
+    const envCopyScript =
+      process.platform === "win32"
+        ? `copy "${envSourcePath}" "%ANYPROJECTS_WORKTREE_PATH%\\.env"`
+        : `cp "${envSourcePath}" "$ANYPROJECTS_WORKTREE_PATH/.env"`;
+    const wtA = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-h2",
+      worktreesRoot,
+      projectId: "proj-h2",
+      threadId: "th-reuse-base",
+      slug: "reuse-base",
+      baseBranch: "main",
+      fromCommit: commitA,
+      setupScript: envCopyScript,
+    });
+    expect(wtA.baseCommit).toBe(commitA);
+    expect(existsSync(join(wtA.worktreePath, ".env"))).toBe(true);
+
+    // Worker creates normal source file + subsequent commit on top of commitA
+    writeFileSync(join(wtA.worktreePath, "feature.ts"), "export const ok = true;\n", "utf8");
+    execFileSync("git", ["-C", wtA.worktreePath, "add", "feature.ts"]);
+    execFileSync("git", ["-C", wtA.worktreePath, "commit", "-m", "worker feature commit"]);
+
+    // Reuse with SAME initial fromCommit A succeeds even with newer worker commits; different fromCommit B rejects
+    const reusedSame = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-h2",
+      worktreesRoot,
+      projectId: "proj-h2",
+      threadId: "th-reuse-base",
+      slug: "reuse-base",
+      baseBranch: "main",
+      fromCommit: commitA,
+    });
+    expect(reusedSame.alreadyExisted).toBe(true);
+    expect(reusedSame.baseCommit).toBe(commitA);
+
+    // Even if main advances to commitB and no fromCommit is passed, reuse returns original commitA
+    execFileSync("git", ["-C", repoPath, "reset", "--hard", commitB]);
+    const reusedWithoutFromCommit = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-h2",
+      worktreesRoot,
+      projectId: "proj-h2",
+      threadId: "th-reuse-base",
+      slug: "reuse-base",
+      baseBranch: "main",
+    });
+    expect(reusedWithoutFromCommit.alreadyExisted).toBe(true);
+    expect(reusedWithoutFromCommit.baseCommit).toBe(commitA);
+    execFileSync("git", ["-C", repoPath, "reset", "--hard", commitA]);
+    await expect(
+      worktrees.createWorktree({
+        repoPath,
+        repoId: "repo-h2",
+        worktreesRoot,
+        projectId: "proj-h2",
+        threadId: "th-reuse-base",
+        slug: "reuse-base",
+        baseBranch: "main",
+        fromCommit: commitB,
+      }),
+    ).rejects.toThrow(/does not match requested fromCommit/);
+
+    // 2. Worker creates a second normal untracked file -> checkpoint & adopt MUST include normal file but EXCLUDE .env
+    writeFileSync(join(wtA.worktreePath, "extra.ts"), "export const extra = 1;\n", "utf8");
+    const cp = await checkpoints.createCheckpoint({
+      repoId: "repo-h2",
+      worktreePath: wtA.worktreePath,
+      threadId: "th-reuse-base",
+      turnId: "turn-1",
+    });
+    const cpTree = execFileSync(
+      "git",
+      ["-C", repoPath, "ls-tree", "-r", "--name-only", cp.refName],
+      {
+        encoding: "utf8",
+      },
+    );
+    expect(cpTree).toContain("extra.ts");
+    expect(cpTree).not.toContain(".env");
+
+    // 3. Winner worktree checked out on wrong branch must be rejected before commit
+    execFileSync("git", ["-C", wtA.worktreePath, "checkout", "-b", "wrong-branch"]);
+    await expect(
+      worktrees.adoptWorktreeBranch({
+        repoPath,
+        repoId: "repo-h2",
+        baseBranch: "main",
+        winnerBranch: wtA.branchName,
+        worktreePath: wtA.worktreePath,
+        commitMessage: "Adopt wrong branch",
+      }),
+    ).rejects.toThrow(/expected refs\/heads\//);
+    execFileSync("git", ["-C", wtA.worktreePath, "checkout", wtA.branchName]);
+
+    // 4. Clean adoption commits extra.ts + feature.ts into main and EXCLUDES unignored setup .env
+    const adoptRes = await worktrees.adoptWorktreeBranch({
+      repoPath,
+      repoId: "repo-h2",
+      baseBranch: "main",
+      winnerBranch: wtA.branchName,
+      worktreePath: wtA.worktreePath,
+      commitMessage: "Adopt clean worker",
+    });
+    expect(adoptRes.mergedIntoBranch).toBe("main");
+    const mainTree = execFileSync("git", ["-C", repoPath, "ls-tree", "-r", "--name-only", "main"], {
+      encoding: "utf8",
+    });
+    expect(mainTree).toContain("feature.ts");
+    expect(mainTree).toContain("extra.ts");
+    expect(mainTree).not.toContain(".env");
+  });
+
+  it("treats setup artifact paths literally, tracks staged setup files, recovers incomplete setup preserving baselinePaths, and isolates baseBranch push updates", async () => {
+    const { repoPath, baseCommit } = createTempRepo();
+    const worktreesRoot = makeTempDir("anyprojects-wt-hard3-");
+    const semaphores = new RepoSemaphorePool();
+    const worktrees = new GitWorktreeService({ semaphores });
+    const checkpoints = new GitCheckpointService(semaphores);
+
+    // 1. Setup creates `.env-staged` (and on POSIX, glob-character untracked file `report?.txt`)
+    const setupScript =
+      process.platform === "win32"
+        ? "echo local>.env-first && echo STAGED=1>.env-staged && git add .env-staged"
+        : 'printf "local\\n" > "report?.txt" && printf "local\\n" > ".env-first" && printf "STAGED=1\\n" > ".env-staged" && git add ".env-staged"';
+    const wt = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-h3",
+      worktreesRoot,
+      projectId: "proj-h3",
+      threadId: "th-lit-setup",
+      slug: "lit-setup",
+      baseBranch: "main",
+      fromCommit: baseCommit,
+      setupScript,
+    });
+    if (process.platform !== "win32") {
+      expect(existsSync(join(wt.worktreePath, "report?.txt"))).toBe(true);
+    }
+    expect(existsSync(join(wt.worktreePath, ".env-first"))).toBe(true);
+    expect(existsSync(join(wt.worktreePath, ".env-staged"))).toBe(true);
+
+    // Simulate interrupted setup crash AFTER setup wrote artifacts but BEFORE SETUP_ARTIFACTS_MARKER persisted:
+    // baselinePaths holds pre-setup candidates (`[]` on fresh worktree) and must stay preserved across retries.
+    const wtGitDir = execFileSync("git", ["-C", wt.worktreePath, "rev-parse", "--git-dir"], {
+      encoding: "utf8",
+    }).trim();
+    const resolvedWtGitDir =
+      wtGitDir.startsWith("/") || /^[A-Za-z]:[\\/]/.test(wtGitDir)
+        ? wtGitDir
+        : join(wt.worktreePath, wtGitDir);
+    const setupStatusPath = join(resolvedWtGitDir, SETUP_STATUS_MARKER);
+    const prevStatus = JSON.parse(readFileSync(setupStatusPath, "utf8")) as {
+      completed: boolean;
+    };
+    expect(prevStatus.completed).toBe(true);
+    rmSync(join(resolvedWtGitDir, SETUP_ARTIFACTS_MARKER), { force: true });
+    writeFileSync(setupStatusPath, JSON.stringify({ completed: false, baselinePaths: [] }), "utf8");
+    const setupRerunMarker = join(worktreesRoot, "setup-rerun.ok");
+    const recoveredWt = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-h3",
+      worktreesRoot,
+      projectId: "proj-h3",
+      threadId: "th-lit-setup",
+      slug: "lit-setup",
+      baseBranch: "main",
+      fromCommit: baseCommit,
+      setupScript: `echo rerun > "${setupRerunMarker}"`,
+    });
+    expect(recoveredWt.alreadyExisted).toBe(true);
+    expect(recoveredWt.setupExitCode).toBe(0);
+    expect(existsSync(setupRerunMarker)).toBe(true);
+
+    // 2. Worker writes `report1.txt` (matches `?` wildcard if unescaped on POSIX!) -> excluded baseline artifacts stay excluded even after crash recovery
+    writeFileSync(join(wt.worktreePath, "report1.txt"), "real worker output\n", "utf8");
+    const cp = await checkpoints.createCheckpoint({
+      repoId: "repo-h3",
+      worktreePath: wt.worktreePath,
+      threadId: "th-lit-setup",
+      turnId: "turn-lit-1",
+    });
+    const cpTree = execFileSync(
+      "git",
+      ["-C", repoPath, "ls-tree", "-r", "--name-only", cp.refName],
+      { encoding: "utf8" },
+    );
+    expect(cpTree).toContain("report1.txt");
+    expect(cpTree).not.toContain(".env-first");
+    expect(cpTree).not.toContain(".env-staged");
+    if (process.platform !== "win32") {
+      expect(cpTree).not.toContain("report?.txt");
+    }
+
+    // 3. First adoption fails due to dirty main -> winner branch remains clean / retryable with same checkpointRef
+    writeFileSync(join(repoPath, "dirty.txt"), "temp dirty\n", "utf8");
+    await expect(
+      worktrees.adoptWorktreeBranch({
+        repoPath,
+        repoId: "repo-h3",
+        baseBranch: "main",
+        winnerBranch: wt.branchName,
+        winnerCheckpointRef: cp.refName,
+        worktreePath: wt.worktreePath,
+        commitMessage: "Adopt lit worker",
+      }),
+    ).rejects.toThrow(/uncommitted changes/i);
+    unlinkSync(join(repoPath, "dirty.txt"));
+
+    // Switch checked-out repo away from `main` to `feature` BEFORE retrying adoption:
+    // ONLY `main` must advance to the adopted commit; `feature` must stay on baseCommit!
+    execFileSync("git", ["-C", repoPath, "checkout", "-q", "-b", "feature", baseCommit]);
+    const retryAdopt = await worktrees.adoptWorktreeBranch({
+      repoPath,
+      repoId: "repo-h3",
+      baseBranch: "main",
+      winnerBranch: wt.branchName,
+      winnerCheckpointRef: cp.refName,
+      worktreePath: wt.worktreePath,
+      commitMessage: "Adopt lit worker retry",
+    });
+    expect(retryAdopt.mergedIntoBranch).toBe("main");
+    expect(
+      execFileSync("git", ["-C", repoPath, "rev-parse", "refs/heads/feature"], {
+        encoding: "utf8",
+      }).trim(),
+    ).toBe(baseCommit);
+    const mainTree = execFileSync("git", ["-C", repoPath, "ls-tree", "-r", "--name-only", "main"], {
+      encoding: "utf8",
+    });
+    expect(mainTree).toContain("report1.txt");
+    expect(mainTree).not.toContain(".env-first");
+    expect(mainTree).not.toContain(".env-staged");
+    if (process.platform !== "win32") {
+      expect(mainTree).not.toContain("report?.txt");
+    }
+
+    // 4. Merge-conflict adoption failure keeps winnerBranch untouched & retryable with same winnerCheckpointRef
+    const wtConflict = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-h3-c",
+      worktreesRoot,
+      projectId: "proj-h3",
+      threadId: "th-conflict-retry",
+      slug: "conflict-retry",
+      baseBranch: "main",
+      fromCommit: baseCommit,
+    });
+    writeFileSync(join(wtConflict.worktreePath, "shared.txt"), "worker-version\n", "utf8");
+    const cpConflict = await checkpoints.createCheckpoint({
+      repoId: "repo-h3-c",
+      worktreePath: wtConflict.worktreePath,
+      threadId: "th-conflict-retry",
+      turnId: "turn-conflict-1",
+    });
+    const winnerHeadBefore = execFileSync(
+      "git",
+      ["-C", repoPath, "rev-parse", `refs/heads/${wtConflict.branchName}`],
+      { encoding: "utf8" },
+    ).trim();
+
+    // Advance main with a conflicting change on shared.txt
+    execFileSync("git", ["-C", repoPath, "checkout", "-q", "main"]);
+    const preConflictMain = execFileSync("git", ["-C", repoPath, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+    writeFileSync(join(repoPath, "shared.txt"), "main-conflicting-version\n", "utf8");
+    execFileSync("git", ["-C", repoPath, "add", "shared.txt"]);
+    execFileSync("git", ["-C", repoPath, "commit", "-m", "main conflict commit"]);
+
+    await expect(
+      worktrees.adoptWorktreeBranch({
+        repoPath,
+        repoId: "repo-h3-c",
+        baseBranch: "main",
+        winnerBranch: wtConflict.branchName,
+        winnerCheckpointRef: cpConflict.refName,
+        worktreePath: wtConflict.worktreePath,
+        commitMessage: "Adopt conflicting winner",
+      }),
+    ).rejects.toThrow();
+
+    // winnerBranch must NOT have been mutated with an unmerged/re-indexed commit!
+    expect(
+      execFileSync("git", ["-C", repoPath, "rev-parse", `refs/heads/${wtConflict.branchName}`], {
+        encoding: "utf8",
+      }).trim(),
+    ).toBe(winnerHeadBefore);
+
+    // Reset main back to preConflictMain and retry with the EXACT SAME winnerCheckpointRef
+    execFileSync("git", ["-C", repoPath, "reset", "--hard", preConflictMain]);
+    const conflictRetryOk = await worktrees.adoptWorktreeBranch({
+      repoPath,
+      repoId: "repo-h3-c",
+      baseBranch: "main",
+      winnerBranch: wtConflict.branchName,
+      winnerCheckpointRef: cpConflict.refName,
+      worktreePath: wtConflict.worktreePath,
+      commitMessage: "Adopt winner after conflict resolved",
+    });
+    expect(conflictRetryOk.mergedIntoBranch).toBe("main");
+    expect(readFileSync(join(repoPath, "shared.txt"), "utf8")).toBe("worker-version\n");
+
+    // 5. Repeating adoptWorktreeBranch after main already landed the adopted commit is a no-op (no duplicate merge commit)
+    const revCountBeforeRepeat = execFileSync(
+      "git",
+      ["-C", repoPath, "rev-list", "--count", "main"],
+      {
+        encoding: "utf8",
+      },
+    ).trim();
+    const repeatedAdopt = await worktrees.adoptWorktreeBranch({
+      repoPath,
+      repoId: "repo-h3-c",
+      baseBranch: "main",
+      winnerBranch: wtConflict.branchName,
+      winnerCheckpointRef: cpConflict.refName,
+      worktreePath: wtConflict.worktreePath,
+      commitMessage: "Adopt winner repeat should be idempotent",
+    });
+    expect(repeatedAdopt.adoptedCommit).toBe(conflictRetryOk.adoptedCommit);
+    expect(
+      execFileSync("git", ["-C", repoPath, "rev-list", "--count", "main"], {
+        encoding: "utf8",
+      }).trim(),
+    ).toBe(revCountBeforeRepeat);
+  });
+
+  it("distinguishes missing branches from failed branch deletions during removeWorktree", async () => {
+    const { repoPath } = createTempRepo();
+    const worktreesRoot = makeTempDir("anyprojects-wt-rem-branch-");
+    const worktrees = new GitWorktreeService();
+
+    const wt = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-rb",
+      worktreesRoot,
+      projectId: "proj-rb",
+      threadId: "th-rb-1",
+      slug: "rb-1",
+      baseBranch: "main",
+    });
+
+    // Missing branch is a benign deletedBranch: false
+    const missingRes = await worktrees.removeWorktree({
+      repoPath,
+      repoId: "repo-rb",
+      worktreePath: wt.worktreePath,
+      branchName: "ap/nonexistent-branch",
+      force: true,
+    });
+    expect(missingRes.deletedBranch).toBe(false);
+
+    // Checked-out branch in repoPath cannot be deleted (`git branch -D` fails) -> removeWorktree throws
+    execFileSync("git", ["-C", repoPath, "checkout", "-q", wt.branchName]);
+    await expect(
+      worktrees.removeWorktree({
+        repoPath,
+        repoId: "repo-rb",
+        worktreePath: join(worktreesRoot, "already-gone-path"),
+        branchName: wt.branchName,
+        force: true,
+      }),
+    ).rejects.toThrow(/Failed to delete worktree branch/);
   });
 });

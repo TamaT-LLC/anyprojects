@@ -28,6 +28,7 @@ export interface ArenaWorkerEntry {
   readonly engine: EngineId;
   readonly thread: Thread | undefined;
   readonly latestTurn: Turn | undefined;
+  readonly hasActiveTurn: boolean;
   readonly diff: ThreadDiffPayload | undefined;
   readonly diffLoading: boolean;
   readonly isWinner: boolean;
@@ -64,11 +65,17 @@ export function buildArenaWorkerEntries(
     const threadTurns = allTurns
       .filter((turn) => turn.threadId === threadId)
       .sort((a, b) => b.startedAt - a.startedAt);
+    const latestTurn = threadTurns[0];
+    const hasActiveTurn = threadTurns.some(
+      (turn) =>
+        turn.status === "requested" || turn.status === "dispatched" || turn.status === "streaming",
+    );
     return {
       threadId,
       engine,
       thread,
-      latestTurn: threadTurns[0],
+      latestTurn,
+      hasActiveTurn,
       diff: diffs[threadId],
       diffLoading: Boolean(diffLoading[threadId]),
       isWinner: arena.winnerThreadId === threadId,
@@ -302,15 +309,22 @@ function ArenaWorkerColumn(props: {
           type="button"
           data-arena-adopt={props.entry.threadId}
           aria-label={`Adopt Winner: ${engineLabel()}`}
-          disabled={!props.isConnected || props.isFinalized}
+          title={
+            props.entry.hasActiveTurn
+              ? "Cannot adopt while this worker turn is still running"
+              : undefined
+          }
+          disabled={!props.isConnected || props.isFinalized || props.entry.hasActiveTurn}
           onClick={() => props.onAdoptWinner(props.arena.id, props.entry.threadId, props.strategy)}
           class="flex-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-[12px] font-semibold text-white transition-colors hover:bg-emerald-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
         >
           {props.entry.isWinner
             ? "Adopted Winner"
-            : props.strategy === "pr"
-              ? "Adopt Winner (PR)"
-              : "Adopt Winner"}
+            : props.entry.hasActiveTurn
+              ? "Running…"
+              : props.strategy === "pr"
+                ? "Adopt Winner (PR)"
+                : "Adopt Winner"}
         </button>
       </div>
     </article>
@@ -342,13 +356,54 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
     () => props.arena.status === "adopted" || props.arena.status === "discarded",
   );
 
-  // Auto-request diffs for arena candidates that don't have a cached diff yet
+  const fetchedTerminalTurnByWorker = new Map<string, string>();
+  let trackedArenaId: string | null = null;
+
+  // Auto-request diffs for arena candidates when uncached or after a turn reaches a terminal state
   createEffect(() => {
+    const arenaId = props.arena.id;
+    if (trackedArenaId !== arenaId) {
+      fetchedTerminalTurnByWorker.clear();
+      trackedArenaId = arenaId;
+    }
     if (!props.isConnected) {
+      fetchedTerminalTurnByWorker.clear();
       return;
     }
+    const latestTurnByWorker = new Map<string, Turn>();
+    for (const turn of Object.values(props.turns)) {
+      if (!props.arena.workerThreadIds.includes(turn.threadId)) {
+        continue;
+      }
+      const prev = latestTurnByWorker.get(turn.threadId);
+      if (!prev || turn.startedAt > prev.startedAt) {
+        latestTurnByWorker.set(turn.threadId, turn);
+      }
+    }
     for (const workerId of props.arena.workerThreadIds) {
-      if (props.diffs[workerId] === undefined && !props.diffLoading[workerId]) {
+      if (props.diffLoading[workerId]) {
+        continue;
+      }
+      const latestTurn = latestTurnByWorker.get(workerId);
+      const isTerminal =
+        latestTurn !== undefined &&
+        (latestTurn.status === "completed" ||
+          latestTurn.status === "failed" ||
+          latestTurn.status === "interrupted");
+      const terminalKey = isTerminal ? `${latestTurn.id}:${latestTurn.status}` : null;
+
+      if (props.diffs[workerId] === undefined) {
+        if (terminalKey !== null) {
+          fetchedTerminalTurnByWorker.set(workerId, terminalKey);
+        } else {
+          fetchedTerminalTurnByWorker.delete(workerId);
+        }
+        props.onRequestDiff(workerId);
+        continue;
+      }
+
+      if (terminalKey !== null && fetchedTerminalTurnByWorker.get(workerId) !== terminalKey) {
+        fetchedTerminalTurnByWorker.set(workerId, terminalKey);
         props.onRequestDiff(workerId);
       }
     }

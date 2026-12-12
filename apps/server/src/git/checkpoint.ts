@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
-import { access, copyFile, mkdtemp, realpath, rm, unlink } from "node:fs/promises";
+import { access, copyFile, mkdtemp, readFile, realpath, rm, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -9,6 +9,24 @@ const execFileAsync = promisify(execFile);
 const SAFE_REF_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 export const CHECKPOINT_REF_PREFIX = "refs/anyprojects/checkpoints";
+export const BASE_COMMIT_MARKER = "anyprojects-base-commit";
+export const SETUP_ARTIFACTS_MARKER = "anyprojects-setup-artifacts.json";
+export const SETUP_STATUS_MARKER = "anyprojects-setup-status.json";
+
+export async function readWorktreeSetupArtifactsFromGitDir(
+  gitDir: string,
+): Promise<readonly string[]> {
+  try {
+    const raw = await readFile(join(gitDir, SETUP_ARTIFACTS_MARKER), "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    return parsed.filter((item): item is string => typeof item === "string" && item.length > 0);
+  } catch {
+    return [];
+  }
+}
 
 export function buildCheckpointRefName(threadId: string, turnId: string): string {
   assertSafeRefSegment("threadId", threadId);
@@ -211,10 +229,6 @@ export class GitCheckpointService {
           GIT_INDEX_FILE: tmpIndexPath,
         };
 
-        await runGit(worktreePath, ["add", "-A"], tempEnv);
-        const treeRes = await runGit(worktreePath, ["write-tree"], tempEnv);
-        const treeSha = treeRes.stdout.trim();
-
         const headRes = await runGit(
           worktreePath,
           ["rev-parse", "--verify", "HEAD"],
@@ -222,6 +236,48 @@ export class GitCheckpointService {
           true,
         );
         const parentSha = headRes.exitCode === 0 ? headRes.stdout.trim() : null;
+
+        await runGit(worktreePath, ["add", "-A"], tempEnv);
+
+        const setupArtifacts = await readWorktreeSetupArtifactsFromGitDir(dirname(realIndexPath));
+        if (setupArtifacts.length > 0) {
+          for (let i = 0; i < setupArtifacts.length; i += 100) {
+            const chunk = setupArtifacts.slice(i, i + 100);
+            const cachedRes = await runGit(
+              worktreePath,
+              ["--literal-pathspecs", "ls-files", "--cached", "-z", "--", ...chunk],
+              tempEnv,
+            );
+            const stagedPaths = cachedRes.stdout.split("\0").filter((entry) => entry.length > 0);
+            if (stagedPaths.length === 0) {
+              continue;
+            }
+            if (parentSha) {
+              await runGit(
+                worktreePath,
+                ["--literal-pathspecs", "reset", "-q", "HEAD", "--", ...stagedPaths],
+                tempEnv,
+              );
+            } else {
+              await runGit(
+                worktreePath,
+                [
+                  "--literal-pathspecs",
+                  "rm",
+                  "--cached",
+                  "--ignore-unmatch",
+                  "-q",
+                  "--",
+                  ...stagedPaths,
+                ],
+                tempEnv,
+              );
+            }
+          }
+        }
+
+        const treeRes = await runGit(worktreePath, ["write-tree"], tempEnv);
+        const treeSha = treeRes.stdout.trim();
 
         const commitEnv = await this.buildCommitIdentityEnv(worktreePath);
         const commitArgs = ["commit-tree", treeSha];

@@ -427,6 +427,7 @@ export type ReminderTriggeredEvent = DomainEventBase<
   {
     readonly threadId: string;
     readonly triggeredAt: number;
+    readonly note?: string | null;
   }
 >;
 

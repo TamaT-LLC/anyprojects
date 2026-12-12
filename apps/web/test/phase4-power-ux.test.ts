@@ -20,6 +20,7 @@ import { formatReminderTime, partitionWorkerThreads } from "../src/components/Le
 import {
   computeReminderTimestamp,
   formatCircuitStateLabel,
+  resolveEffectiveCircuitState,
 } from "../src/components/RightInspector.js";
 import {
   normalizeEngineToken,
@@ -217,6 +218,14 @@ describe("Phase 4 Slash Command Parser", () => {
       kind: "error",
       command: "/arena",
     });
+    expect(parseSlashCommand("/arena claude,codex, grok Compare")).toMatchObject({
+      kind: "error",
+      command: "/arena",
+    });
+    expect(parseSlashCommand("/arena claude,codex ,grok Compare")).toMatchObject({
+      kind: "error",
+      command: "/arena",
+    });
     expect(parseSlashCommand("/etc/hosts check file")).toEqual({
       kind: "prompt",
       text: "/etc/hosts check file",
@@ -226,6 +235,23 @@ describe("Phase 4 Slash Command Parser", () => {
       text: "Regular user prompt",
     });
     expect(normalizeEngineToken("AGY")).toBe("antigravity");
+    expect(normalizeEngineToken("constructor")).toBeNull();
+    expect(normalizeEngineToken("toString")).toBeNull();
+    expect(parseSlashCommand("/btw --from --read-only Check")).toMatchObject({
+      kind: "error",
+      command: "/btw",
+    });
+    expect(parseSlashCommand("/btw --from=--read-only Check")).toMatchObject({
+      kind: "error",
+      command: "/btw",
+    });
+    expect(parseSlashCommand("/btw --from t-42 --read-only Check")).toEqual({
+      kind: "btw",
+      commandName: "btw",
+      readOnly: true,
+      fromThreadId: "t-42",
+      prompt: "Check",
+    });
     expect(SLASH_COMMAND_HINTS.map((h) => h.command)).toEqual(["/btw", "/ask", "/fork", "/arena"]);
   });
 });
@@ -368,6 +394,18 @@ describe("Phase 4 Arena, Reminders, Circuit Breaker & Failover Store", () => {
     );
     expect(entries).toHaveLength(2);
     expect(entries[1]?.latestTurn?.status).toBe("completed");
+    expect(entries[1]?.hasActiveTurn).toBe(false);
+    for (const activeStatus of ["requested", "dispatched", "streaming"] as const) {
+      const activeEntries = buildArenaWorkerEntries(
+        initialArena,
+        store.state.threads,
+        { "turn-active": { ...sampleTurn, id: "turn-active", status: activeStatus } },
+        {},
+        {},
+      );
+      expect(activeEntries[1]?.hasActiveTurn).toBe(true);
+      expect(activeEntries[0]?.hasActiveTurn).toBe(false);
+    }
     expect(computeArenaDiffTotals(sampleDiff)).toEqual({
       fileCount: 2,
       additions: 27,
@@ -466,18 +504,57 @@ describe("Phase 4 Arena, Reminders, Circuit Breaker & Failover Store", () => {
       status: "reminded",
       remindAt: 2_000_000,
     });
-    const archived = makeThread("t-arch", "Archived Loser", "worker", { status: "archived" });
+    const runningReminded = makeThread("t-rem-running", "Running With Reminder", "worker", {
+      status: "running",
+      remindAt: 3_000_000,
+    });
+    const archived = makeThread("t-arch", "Archived Loser", "worker", {
+      status: "archived",
+      remindAt: 1_000_000,
+    });
 
     const partitioned = partitionWorkerThreads([
       coord,
       active,
       remindedLate,
+      runningReminded,
       remindedEarly,
       archived,
     ]);
-    expect(partitioned.activeWorkers.map((t) => t.id)).toEqual(["t-active"]);
-    expect(partitioned.remindedWorkers.map((t) => t.id)).toEqual(["t-rem-1", "t-rem-2"]);
+    expect(partitioned.activeWorkers.map((t) => t.id)).toEqual(["t-active", "t-rem-running"]);
+    expect(partitioned.remindedWorkers.map((t) => t.id)).toEqual([
+      "t-rem-1",
+      "t-rem-running",
+      "t-rem-2",
+    ]);
     expect(partitioned.archivedWorkers.map((t) => t.id)).toEqual(["t-arch"]);
+
+    expect(
+      resolveEffectiveCircuitState(
+        {
+          engine: "claude",
+          state: "open",
+          consecutiveQuotaErrors: 1,
+          openedAt: 1_000,
+          cooldownUntil: 5_000,
+          lastError: "429",
+        },
+        4_999,
+      ),
+    ).toBe("open");
+    expect(
+      resolveEffectiveCircuitState(
+        {
+          engine: "claude",
+          state: "open",
+          consecutiveQuotaErrors: 1,
+          openedAt: 1_000,
+          cooldownUntil: 5_000,
+          lastError: "429",
+        },
+        5_000,
+      ),
+    ).toBe("half_open");
 
     const baseNow = new Date(2026, 4, 10, 14, 30, 0, 0).getTime();
     expect(computeReminderTimestamp("15m", baseNow)).toBe(baseNow + 15 * 60 * 1000);
@@ -599,7 +676,7 @@ describe("Phase 4 Arena, Reminders, Circuit Breaker & Failover Store", () => {
     client.dispose();
   });
 
-  it("clearDiffLoading clears in-flight diff loading state on WebSocket disconnect", () => {
+  it("clearDiffLoading clears in-flight diff loading state on WebSocket disconnect and invalidates old socket first", () => {
     const sockets: MockWebSocket[] = [];
     const store = createWorkspaceStore({
       resubscribe: () => {},
@@ -629,6 +706,39 @@ describe("Phase 4 Arena, Reminders, Circuit Breaker & Failover Store", () => {
     ws.readyState = 3;
     ws.onclose?.({ code: 1006, reason: "network drop" } as CloseEvent);
     expect(store.state.diffLoading["w-arena-1"]).toBeUndefined();
+
+    // Explicit disconnect() must invalidate old socket BEFORE clearing diffLoading / status
+    client.connect();
+    const ws2 = sockets[1];
+    expect(ws2).toBeDefined();
+    if (!ws2) {
+      return;
+    }
+    ws2.simulateOpen();
+    client.requestDiff("w-arena-1");
+    const sentCountBefore = ws2.sent.length;
+    const callOrder: string[] = [];
+
+    const origClose = ws2.close.bind(ws2);
+    ws2.close = () => {
+      expect(ws2.onclose).toBeNull();
+      origClose();
+      callOrder.push("socket.close");
+    };
+    const origClear = store.clearDiffLoading.bind(store);
+    const clearSpy = vi.spyOn(store, "clearDiffLoading").mockImplementation(() => {
+      callOrder.push(`clearDiffLoading:ready=${ws2.readyState}:status=${client.status()}`);
+      origClear();
+    });
+
+    client.disconnect();
+    clearSpy.mockRestore();
+    expect(ws2.readyState).toBe(3);
+    expect(ws2.onclose).toBeNull();
+    expect(store.state.diffLoading["w-arena-1"]).toBeUndefined();
+    expect(client.status()).toBe("disconnected");
+    expect(ws2.sent.length).toBe(sentCountBefore);
+    expect(callOrder).toEqual(["socket.close", "clearDiffLoading:ready=3:status=disconnected"]);
 
     client.dispose();
   });

@@ -237,7 +237,7 @@ rl.on("line", (line) => {
     const promptText = promptBlocks.map((b) => b.text || "").join("");
     log({ event: "session/prompt", sessionId: activeSessionId, prompt: promptText });
 
-    if (process.env.ANYPROJECTS_ROLE === "coordinator" && promptText.includes("HOLD_COORDINATOR")) {
+    if ((process.env.ANYPROJECTS_ROLE === "coordinator" && promptText.includes("HOLD_COORDINATOR")) || promptText.includes("HOLD_WORKER")) {
       heldPromptId = msg.id;
       send({
         jsonrpc: "2.0",
@@ -267,7 +267,7 @@ rl.on("line", (line) => {
       writeFileSync(join(process.cwd(), fileName), body + "\\n", "utf8");
     }
 
-    if (promptText.includes("READONLY_PROBE")) {
+    if (promptText.includes("READONLY_PROBE") || promptText.includes("PERM_BEFORE_END")) {
       const reqId = "perm-" + (permSeq++);
       pendingPerms.set(reqId, (res) => {
         log({ event: "permission_outcome", decision: res });
@@ -276,7 +276,7 @@ rl.on("line", (line) => {
           method: "session/update",
           params: {
             sessionId: activeSessionId,
-            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Read-only answer complete." } },
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Answer complete." } },
           },
         });
         send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
@@ -542,6 +542,34 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
 
       // Confirm NO worktree was created for read-only /btw and write permission was denied!
       expect(server.mainDb.getThreadWorktree(roWorkerId)).toBeNull();
+      // Turn 2 on plain read-only /btw (after turn 1 created a checkpoint) must STILL succeed!
+      expect(
+        server.commandQueue.getState().threads[roWorkerId]?.latestCheckpointRef,
+      ).not.toBeNull();
+      client.send({
+        t: "command",
+        commandId: "cmd-btw-ro-turn2",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-btw",
+          threadId: roWorkerId,
+          turnId: "turn-btw-ro-2",
+          userMessageId: "u-btw-ro-t2",
+          text: "Second question without --from",
+        },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.threadId === roWorkerId &&
+              op.turn.id === "turn-btw-ro-2" &&
+              op.turn.status === "completed",
+          ),
+      );
+
       const postLogs = readLog(logPath);
       const roPrompt = postLogs.find(
         (e) =>
@@ -664,7 +692,8 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
         payload: {
           type: "UpdateProjectSettings",
           projectId: "proj-arena",
-          worktreeSetupScript: "cp .env.example .env",
+          worktreeSetupScript:
+            process.platform === "win32" ? "copy .env.example .env" : "cp .env.example .env",
         },
       });
       await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-settings");
@@ -859,6 +888,59 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
       expect(forkPromptLog?.prompt).toContain("[Rehydration Handoff Packet");
       expect(forkPromptLog?.prompt).toContain("reason=fork");
       expect(forkPromptLog?.prompt).toContain("Build cache layer");
+
+      // Same-engine /fork (claude -> claude) MUST fall back to Rehydration when session/load echoes parent sessionId (F12)
+      client.send({
+        t: "command",
+        commandId: "cmd-fork-same-engine",
+        payload: {
+          type: "ForkThread",
+          projectId: "proj-arena",
+          sourceThreadId: winnerId,
+          engine: "codex",
+          title: "Fork Same Engine Fallback",
+        },
+      });
+      let sameForkId = "";
+      await client.waitFor((f) => {
+        if (f.t !== "delta") return false;
+        for (const op of f.ops) {
+          if (
+            op.op === "thread.upserted" &&
+            op.thread.origin === "fork" &&
+            op.thread.title === "Fork Same Engine Fallback"
+          ) {
+            sameForkId = op.thread.id;
+            return true;
+          }
+        }
+        return false;
+      });
+      client.send({
+        t: "command",
+        commandId: "cmd-fork-same-prompt",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-arena",
+          threadId: sameForkId,
+          userMessageId: "fork-same-u1",
+          text: "Verify isolated child session",
+        },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.threadId === sameForkId &&
+              op.turn.status === "completed",
+          ),
+      );
+      const parentDbSess = server.mainDb.getLatestEngineSession(winnerId);
+      const childDbSess = server.mainDb.getLatestEngineSession(sameForkId);
+      expect(childDbSess?.acpSessionId).toBeTruthy();
+      expect(childDbSess?.acpSessionId).not.toBe(parentDbSess?.acpSessionId);
     } finally {
       await client.close();
     }
@@ -1154,4 +1236,806 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
       await client.close();
     }
   }, 20_000);
+
+  it("E2E 5: skips finish_nudge without MCP, protects circuit breaker from cancelled/stale turns, and refuses Arena fallback to main checkout", async () => {
+    const dir = makeTempDir("anyprojects-p4-e2e-cr-");
+    const repoPath = createTempGitRepo(dir);
+    const dataDir = join(dir, "data");
+    const logPath = join(dir, "acp.log.jsonl");
+    const scriptPath = writePhase4MockAcp(dir, logPath);
+
+    const server = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      enableControlSocket: false,
+      enableWorkerFinishNudge: true,
+      scanThreadMarkersOnStartup: false,
+      spawnStagger: new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 }),
+      engineSpecFactory: buildEngineSpecFactory(scriptPath),
+    });
+    activeServers.push(server);
+
+    const client = await TestWsClient.connect(server.wsUrl);
+    try {
+      client.send({ t: "subscribe", projectId: "", liveThreads: [] });
+      await client.waitFor((f) => f.t === "snapshot");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-proj-cr5",
+        payload: {
+          type: "CreateProject",
+          projectId: "proj-cr5",
+          repoId: "repo-cr5",
+          primaryThreadId: "coord-cr5",
+          name: "CR5",
+          rootPath: repoPath,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-proj-cr5");
+
+      // 1. Worker without MCP ends turn -> NO finish_nudge turn is started
+      client.send({
+        t: "command",
+        commandId: "cmd-w-nomcp",
+        payload: {
+          type: "CreateThread",
+          projectId: "proj-cr5",
+          threadId: "w-nomcp",
+          role: "worker",
+          origin: "spawned",
+          title: "No MCP Worker",
+          preferredEngine: "codex",
+          createWorktree: false,
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-w-nomcp");
+      client.send({
+        t: "command",
+        commandId: "cmd-p-nomcp",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-cr5",
+          threadId: "w-nomcp",
+          userMessageId: "u-nomcp-1",
+          text: "Answer directly without MCP",
+        },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.threadId === "w-nomcp" &&
+              op.turn.status === "completed",
+          ),
+      );
+      await server.sessionManager.waitForTurnSettled("w-nomcp");
+      const noMcpTurns = Object.values(server.commandQueue.getState().turns).filter(
+        (t) => t.threadId === "w-nomcp",
+      );
+      expect(noMcpTurns).toHaveLength(1);
+      expect(server.commandQueue.getState().threads["w-nomcp"]?.status).toBe("idle");
+
+      // 2. Concurrent turn dispatched while circuit is closed must NOT close circuit opened by another turn
+      client.send({
+        t: "command",
+        commandId: "cmd-w-closed",
+        payload: {
+          type: "CreateThread",
+          projectId: "proj-cr5",
+          threadId: "w-closed",
+          role: "worker",
+          origin: "spawned",
+          title: "Closed Dispatch Worker",
+          preferredEngine: "codex",
+          createWorktree: false,
+        },
+      });
+      client.send({
+        t: "command",
+        commandId: "cmd-w-quota",
+        payload: {
+          type: "CreateThread",
+          projectId: "proj-cr5",
+          threadId: "w-quota",
+          role: "worker",
+          origin: "spawned",
+          title: "Quota Trigger Worker",
+          preferredEngine: "codex",
+          createWorktree: false,
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-w-quota");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-p-perm-hold",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-cr5",
+          threadId: "w-closed",
+          userMessageId: "u-closed-1",
+          text: "PERM_BEFORE_END",
+        },
+      });
+      let holdPermId = "";
+      await client.waitFor((f) => {
+        if (f.t !== "delta") return false;
+        for (const op of f.ops) {
+          if (op.op === "permission.upserted" && op.permission.threadId === "w-closed") {
+            holdPermId = op.permission.id;
+            return true;
+          }
+        }
+        return false;
+      });
+
+      // Open codex circuit while w-closed is still mid-turn
+      client.send({
+        t: "command",
+        commandId: "cmd-p-quota-open",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-cr5",
+          threadId: "w-quota",
+          userMessageId: "u-quota-1",
+          text: "QUOTA_429_ON:codex Trip breaker",
+        },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "circuit.updated" &&
+              op.circuit.engine === "codex" &&
+              op.circuit.state === "open",
+          ),
+      );
+
+      // Now unblock w-closed -> completes normally, MUST NOT close codex circuit!
+      client.send({
+        t: "command",
+        commandId: "cmd-resolve-hold",
+        payload: {
+          type: "ResolvePermission",
+          projectId: "proj-cr5",
+          permissionId: holdPermId,
+          decision: "approved",
+        },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.threadId === "w-closed" &&
+              op.turn.status === "completed",
+          ),
+      );
+      expect(server.commandQueue.getState().engineCircuits.codex?.state).toBe("open");
+
+      // 3. Cancelled half_open cooldown probe on claude must NOT close claude circuit
+      await server.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "ResetCircuitBreaker",
+          projectId: "proj-cr5",
+          engine: "claude",
+          state: "half_open",
+        },
+      });
+      client.send({
+        t: "command",
+        commandId: "cmd-w-probe",
+        payload: {
+          type: "CreateThread",
+          projectId: "proj-cr5",
+          threadId: "w-probe",
+          role: "worker",
+          origin: "spawned",
+          title: "Probe Worker",
+          preferredEngine: "claude",
+          createWorktree: false,
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-w-probe");
+      client.send({
+        t: "command",
+        commandId: "cmd-p-probe",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-cr5",
+          threadId: "w-probe",
+          userMessageId: "u-probe-1",
+          text: "HOLD_WORKER probe turn",
+        },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.threadId === "w-probe" &&
+              op.turn.status === "streaming",
+          ),
+      );
+      client.send({
+        t: "command",
+        commandId: "cmd-cancel-probe",
+        payload: {
+          type: "CancelTurn",
+          projectId: "proj-cr5",
+          threadId: "w-probe",
+        },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.threadId === "w-probe" &&
+              op.turn.status === "interrupted",
+          ),
+      );
+      await server.sessionManager.waitForTurnSettled("w-probe");
+      expect(server.commandQueue.getState().engineCircuits.claude?.state).toBe("half_open");
+
+      // 4. Arena worker whose isolated worktree creation fails MUST FailTurn + notify Coordinator, never run on repoPath
+      await server.commandQueue.enqueue({
+        source: "external",
+        command: {
+          type: "StartArena",
+          projectId: "proj-cr5",
+          arenaGroupId: "arena-bad-commit",
+          sourceThreadId: "coord-cr5",
+          sourceSeq: 1,
+          title: "Bad Base Arena",
+          prompt: "SHOULD_NOT_RUN_ON_MAIN",
+          baseCommit: "000000000000000000000000000000000000dead",
+          contextVersion: 0,
+          engines: ["antigravity"],
+          workerThreadIds: ["aw-bad-wt"],
+          initialTurnIds: ["at-bad-wt"],
+          initialUserMessageIds: ["am-bad-wt"],
+        },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.threadId === "aw-bad-wt" &&
+              op.turn.status === "failed",
+          ),
+      );
+      const ranOnMain = readLog(logPath).some((e) => e.prompt?.includes("SHOULD_NOT_RUN_ON_MAIN"));
+      expect(ranOnMain).toBe(false);
+    } finally {
+      await client.close();
+    }
+  }, 25_000);
+
+  it("E2E 6: pins Shared Context snapshot across queued Arena workers and respects explicit baseBranch over Coordinator checkpoint", async () => {
+    const dir = makeTempDir("ap-e2e6-");
+    const repoPath = createTempGitRepo(dir);
+    const mainCommit = execFileSync("git", ["-C", repoPath, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+    execFileSync("git", ["-C", repoPath, "checkout", "-q", "-b", "release-base"]);
+    writeFileSync(join(repoPath, "release-base.txt"), "release branch base\n", "utf8");
+    execFileSync("git", ["-C", repoPath, "add", "release-base.txt"]);
+    execFileSync("git", ["-C", repoPath, "commit", "-m", "release branch commit"]);
+    const releaseBaseCommit = execFileSync("git", ["-C", repoPath, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+    expect(releaseBaseCommit).not.toBe(mainCommit);
+    execFileSync("git", ["-C", repoPath, "checkout", "-q", "main"]);
+
+    const dataDir = join(dir, "d");
+    const logPath = join(dir, "acp.log.jsonl");
+    const scriptPath = writePhase4MockAcp(dir, logPath);
+
+    const server = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      enableControlSocket: true,
+      enableWorkerFinishNudge: false,
+      scanThreadMarkersOnStartup: false,
+      spawnStagger: new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 }),
+      engineSpecFactory: buildEngineSpecFactory(scriptPath),
+    });
+    activeServers.push(server);
+    expect(server.udsMcpServer).not.toBeNull();
+
+    const client = await TestWsClient.connect(server.wsUrl);
+    try {
+      client.send({ t: "subscribe", projectId: "", liveThreads: [] });
+      await client.waitFor((f) => f.t === "snapshot");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-proj-e2e6",
+        payload: {
+          type: "CreateProject",
+          projectId: "proj-e2e6",
+          repoId: "repo-e2e6",
+          primaryThreadId: "coord-e2e6",
+          name: "E2E6",
+          rootPath: repoPath,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-proj-e2e6");
+
+      // Coordinator completes a turn so it holds latestCheckpointRef on `main` (mainCommit)
+      client.send({
+        t: "command",
+        commandId: "cmd-coord-e2e6",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-e2e6",
+          threadId: "coord-e2e6",
+          turnId: "turn-coord-e2e6",
+          userMessageId: "u-coord-e2e6",
+          text: "Checkpoint main",
+        },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.id === "turn-coord-e2e6" &&
+              op.turn.status === "completed",
+          ),
+      );
+      expect(
+        server.commandQueue.getState().threads["coord-e2e6"]?.latestCheckpointRef,
+      ).not.toBeNull();
+
+      // 1. fork_arena with explicit baseBranch="release-base" MUST beat Coordinator's `main` checkpoint!
+      const coordGrant = server.udsMcpServer?.issueCapabilityToken({
+        projectId: "proj-e2e6",
+        threadId: "coord-e2e6",
+        role: "coordinator",
+        trustLevel: "trusted",
+        turnId: "turn-coord-e2e6",
+      });
+      expect(coordGrant).toBeDefined();
+      const forkResp = await server.udsMcpServer?.handleRequest({
+        id: "mcp-fork-arena-branch",
+        token: coordGrant?.token ?? "",
+        method: "tools/call",
+        params: {
+          name: "fork_arena",
+          arguments: {
+            taskTitle: "Branch Precedence",
+            prompt: "Verify base branch precedence",
+            engines: ["claude", "codex"],
+            baseBranch: "refs/heads/release-base",
+          },
+        },
+      });
+      expect(forkResp?.error).toBeUndefined();
+
+      let branchArenaId = "";
+      let branchWorkerIds: readonly string[] = [];
+      await client.waitFor((f) => {
+        if (f.t !== "delta") return false;
+        for (const op of f.ops) {
+          if (
+            op.op === "arena.upserted" &&
+            op.arena.title === "Branch Precedence" &&
+            op.arena.status === "ready"
+          ) {
+            branchArenaId = op.arena.id;
+            branchWorkerIds = op.arena.workerThreadIds;
+            return true;
+          }
+        }
+        return false;
+      });
+      expect(branchWorkerIds).toHaveLength(2);
+      for (const wid of branchWorkerIds) {
+        const wt = server.mainDb.getThreadWorktree(wid);
+        expect(wt?.baseBranch).toBe("release-base");
+        expect(wt?.baseCommit).toBe(releaseBaseCommit);
+        expect(existsSync(join(wt?.worktreePath ?? "", "release-base.txt"))).toBe(true);
+      }
+
+      // F14: Adopting winner onto normalized `release-base` succeeds without refs/heads/refs/heads/... failure
+      const adoptReleaseWinnerId = branchWorkerIds[0] ?? "";
+      const wtAdoptRelease = server.mainDb.getThreadWorktree(adoptReleaseWinnerId);
+      writeFileSync(
+        join(wtAdoptRelease?.worktreePath ?? "", "adopted-on-release.txt"),
+        "ok\n",
+        "utf8",
+      );
+      client.send({
+        t: "command",
+        commandId: "cmd-adopt-release-base",
+        payload: {
+          type: "AdoptArenaWinner",
+          projectId: "proj-e2e6",
+          arenaGroupId: branchArenaId,
+          winnerThreadId: adoptReleaseWinnerId,
+          strategy: "merge",
+        },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "arena.upserted" &&
+              op.arena.id === branchArenaId &&
+              op.arena.status === "adopted",
+          ),
+      );
+
+      // F5: Deleting `release-base` then resending the identical fork_arena MUST return deduplicated existing Arena instead of INVALID_STATE
+      execFileSync("git", ["-C", repoPath, "branch", "-D", "release-base"]);
+      const forkRespRetry = await server.udsMcpServer?.handleRequest({
+        id: "mcp-fork-arena-branch-retry",
+        token: coordGrant?.token ?? "",
+        method: "tools/call",
+        params: {
+          name: "fork_arena",
+          arguments: {
+            taskTitle: "Branch Precedence",
+            prompt: "Verify base branch precedence",
+            engines: ["claude", "codex"],
+            baseBranch: "refs/heads/release-base",
+          },
+        },
+      });
+      expect(forkRespRetry?.error).toBeUndefined();
+      const retryContent = (
+        forkRespRetry?.result as { content?: Array<{ text?: string }> } | undefined
+      )?.content?.[0]?.text;
+      expect(JSON.parse(retryContent ?? "{}")).toMatchObject({
+        deduplicated: true,
+        workerThreadIds: [...branchWorkerIds],
+      });
+
+      // F1: Omitted baseBranch vs explicit baseBranch="main" MUST NOT collide on dedup key
+      const forkOmitResp = await server.udsMcpServer?.handleRequest({
+        id: "mcp-fork-arena-omit",
+        token: coordGrant?.token ?? "",
+        method: "tools/call",
+        params: {
+          name: "fork_arena",
+          arguments: {
+            taskTitle: "Default vs Explicit",
+            prompt: "Check branch key",
+            engines: ["claude", "codex"],
+          },
+        },
+      });
+      const forkExplicitMainResp = await server.udsMcpServer?.handleRequest({
+        id: "mcp-fork-arena-explicit-main",
+        token: coordGrant?.token ?? "",
+        method: "tools/call",
+        params: {
+          name: "fork_arena",
+          arguments: {
+            taskTitle: "Default vs Explicit",
+            prompt: "Check branch key",
+            engines: ["claude", "codex"],
+            baseBranch: "main",
+          },
+        },
+      });
+      const omitText = (forkOmitResp?.result as { content?: Array<{ text?: string }> } | undefined)
+        ?.content?.[0]?.text;
+      const explicitText = (
+        forkExplicitMainResp?.result as { content?: Array<{ text?: string }> } | undefined
+      )?.content?.[0]?.text;
+      const omitPayload = JSON.parse(omitText ?? "{}") as {
+        arenaGroupId?: string;
+        deduplicated?: boolean;
+      };
+      const explicitPayload = JSON.parse(explicitText ?? "{}") as {
+        arenaGroupId?: string;
+        deduplicated?: boolean;
+      };
+      expect(omitPayload.deduplicated).toBe(false);
+      expect(explicitPayload.deduplicated).toBe(false);
+      expect(omitPayload.arenaGroupId).not.toBe(explicitPayload.arenaGroupId);
+      await client.waitFor((f) => {
+        if (f.t !== "delta") return false;
+        const aOmit = server.commandQueue.getState().arenas[omitPayload.arenaGroupId ?? ""];
+        const aExp = server.commandQueue.getState().arenas[explicitPayload.arenaGroupId ?? ""];
+        return aOmit?.status === "ready" && aExp?.status === "ready";
+      });
+
+      // 2. Pinned Shared Context v1 survives Context updates between queued Arena workers (maxConcurrentWorkers = 1)
+      client.send({
+        t: "command",
+        commandId: "cmd-e2e6-limit",
+        payload: {
+          type: "UpdateProjectSettings",
+          projectId: "proj-e2e6",
+          maxConcurrentWorkers: 1,
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-e2e6-limit");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-e2e6-ctx1",
+        payload: {
+          type: "AppendContextEntry",
+          projectId: "proj-e2e6",
+          entryId: "ctx-e2e6-v1",
+          docName: "decisions",
+          title: "Pin V1",
+          body: "PINNED_CTX_V1",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-e2e6-ctx1");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-e2e6-arena-ctx",
+        payload: {
+          type: "StartArena",
+          projectId: "proj-e2e6",
+          sourceThreadId: "coord-e2e6",
+          title: "Pinned Context Queue",
+          prompt: "HOLD_WORKER Pinned ctx test",
+          engines: ["claude", "codex"],
+        },
+      });
+
+      let pinnedArenaId = "";
+      let pinnedWorkers: readonly string[] = [];
+      await client.waitFor((f) => {
+        if (f.t !== "delta") return false;
+        for (const op of f.ops) {
+          if (op.op === "arena.upserted" && op.arena.title === "Pinned Context Queue") {
+            pinnedArenaId = op.arena.id;
+            pinnedWorkers = op.arena.workerThreadIds;
+            return true;
+          }
+        }
+        return false;
+      });
+      expect(pinnedWorkers).toHaveLength(2);
+      const [w1 = "", w2 = ""] = pinnedWorkers;
+      expect(
+        server.commandQueue.getState().arenas[pinnedArenaId]?.contextSnapshotSha256,
+      ).toBeTruthy();
+
+      // Wait until w1 is actively streaming (prompt already logged) while w2 remains queued
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.threadId === w1 &&
+              op.turn.status === "streaming",
+          ),
+      );
+      expect(server.commandQueue.getState().threads[w2]?.status).toBe("queued");
+
+      // Advance Shared Context to v2 BEFORE w2 starts!
+      client.send({
+        t: "command",
+        commandId: "cmd-e2e6-ctx2",
+        payload: {
+          type: "AppendContextEntry",
+          projectId: "proj-e2e6",
+          entryId: "ctx-e2e6-v2",
+          docName: "decisions",
+          title: "Mutate V2",
+          body: "MUTATED_CTX_V2",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-e2e6-ctx2");
+
+      // Cancel w1 so queued w2 promotes and receives its initial prompt
+      client.send({
+        t: "command",
+        commandId: "cmd-e2e6-cancel-w1",
+        payload: {
+          type: "CancelTurn",
+          projectId: "proj-e2e6",
+          threadId: w1,
+        },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.threadId === w2 &&
+              op.turn.status === "streaming",
+          ),
+      );
+      client.send({
+        t: "command",
+        commandId: "cmd-e2e6-cancel-w2",
+        payload: {
+          type: "CancelTurn",
+          projectId: "proj-e2e6",
+          threadId: w2,
+        },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "arena.upserted" &&
+              op.arena.id === pinnedArenaId &&
+              op.arena.status === "ready",
+          ),
+      );
+
+      const pinnedPrompts = readLog(logPath).filter(
+        (e) => e.event === "session/prompt" && e.prompt?.includes("HOLD_WORKER Pinned ctx test"),
+      );
+      expect(pinnedPrompts).toHaveLength(2);
+      for (const entry of pinnedPrompts) {
+        expect(entry.prompt).toContain("[Shared Context v1]");
+        expect(entry.prompt).toContain("PINNED_CTX_V1");
+        expect(entry.prompt).not.toContain("MUTATED_CTX_V2");
+        expect(entry.prompt).not.toContain("[Shared Context v2]");
+      }
+
+      // 3. F4: Arena started when Shared Context has `discoveries`-only (`version: 1`, `snapshotText: null`) stays pinned empty even after `decisions` v2 arrives
+      client.send({
+        t: "command",
+        commandId: "cmd-proj-e2e6-disc",
+        payload: {
+          type: "CreateProject",
+          projectId: "proj-e2e6-disc",
+          repoId: "repo-e2e6-disc",
+          primaryThreadId: "coord-e2e6-disc",
+          name: "E2E6-Disc",
+          rootPath: repoPath,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-proj-e2e6-disc");
+      client.send({ t: "subscribe", projectId: "proj-e2e6-disc", liveThreads: [] });
+      await client.waitFor((f) => f.t === "snapshot" && f.state.projectId === "proj-e2e6-disc");
+      client.send({
+        t: "command",
+        commandId: "cmd-disc-limit",
+        payload: {
+          type: "UpdateProjectSettings",
+          projectId: "proj-e2e6-disc",
+          maxConcurrentWorkers: 1,
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-disc-limit");
+      client.send({
+        t: "command",
+        commandId: "cmd-disc-v1",
+        payload: {
+          type: "AppendContextEntry",
+          projectId: "proj-e2e6-disc",
+          entryId: "ctx-disc-v1",
+          docName: "discoveries",
+          title: "Discovery Only",
+          body: "DISC_ONLY_V1",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-disc-v1");
+      client.send({
+        t: "command",
+        commandId: "cmd-disc-arena",
+        payload: {
+          type: "StartArena",
+          projectId: "proj-e2e6-disc",
+          sourceThreadId: "coord-e2e6-disc",
+          title: "Discovery Empty Snapshot Arena",
+          prompt: "HOLD_WORKER Empty snapshot test",
+          engines: ["claude", "codex"],
+        },
+      });
+      let discArenaId = "";
+      let discWorkers: readonly string[] = [];
+      await client.waitFor((f) => {
+        if (f.t !== "delta") return false;
+        for (const op of f.ops) {
+          if (op.op === "arena.upserted" && op.arena.title === "Discovery Empty Snapshot Arena") {
+            discArenaId = op.arena.id;
+            discWorkers = op.arena.workerThreadIds;
+            return true;
+          }
+        }
+        return false;
+      });
+      const [dw1 = "", dw2 = ""] = discWorkers;
+      expect(server.commandQueue.getState().arenas[discArenaId]?.contextVersion).toBe(1);
+      expect(
+        server.commandQueue.getState().arenas[discArenaId]?.contextSnapshotSha256 ?? null,
+      ).toBeNull();
+
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.threadId === dw1 &&
+              op.turn.status === "streaming",
+          ),
+      );
+      client.send({
+        t: "command",
+        commandId: "cmd-disc-decisions-v2",
+        payload: {
+          type: "AppendContextEntry",
+          projectId: "proj-e2e6-disc",
+          entryId: "ctx-dec-v2",
+          docName: "decisions",
+          title: "Decision V2",
+          body: "DECISION_V2_LEAK",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-disc-decisions-v2");
+      client.send({
+        t: "command",
+        commandId: "cmd-disc-cancel-w1",
+        payload: { type: "CancelTurn", projectId: "proj-e2e6-disc", threadId: dw1 },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.threadId === dw2 &&
+              op.turn.status === "streaming",
+          ),
+      );
+      client.send({
+        t: "command",
+        commandId: "cmd-disc-cancel-w2",
+        payload: { type: "CancelTurn", projectId: "proj-e2e6-disc", threadId: dw2 },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "arena.upserted" &&
+              op.arena.id === discArenaId &&
+              op.arena.status === "ready",
+          ),
+      );
+      const discPrompts = readLog(logPath).filter(
+        (e) =>
+          e.event === "session/prompt" && e.prompt?.includes("HOLD_WORKER Empty snapshot test"),
+      );
+      expect(discPrompts).toHaveLength(2);
+      for (const entry of discPrompts) {
+        expect(entry.prompt).not.toContain("DECISION_V2_LEAK");
+        expect(entry.prompt).not.toContain("[Shared Context v2]");
+      }
+    } finally {
+      await client.close();
+    }
+  }, 25_000);
 });

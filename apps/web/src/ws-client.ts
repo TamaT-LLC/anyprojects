@@ -10,7 +10,7 @@ import type {
   ThreadOrigin,
   ThreadRole,
 } from "@anyprojects/contracts";
-import { createSignal } from "solid-js";
+import { batch, createSignal } from "solid-js";
 import { ulid } from "ulid";
 import type { WorkspaceStore } from "./store.js";
 
@@ -267,7 +267,6 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
-    store.clearDiffLoading();
     if (socket) {
       const prev = socket;
       socket = null;
@@ -281,7 +280,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         // ignore
       }
     }
-    setStatus("disconnected");
+    batch(() => {
+      setStatus("disconnected");
+      store.clearDiffLoading();
+    });
   }
 
   const onVisibilityChange = () => {

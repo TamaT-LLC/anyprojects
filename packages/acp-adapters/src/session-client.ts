@@ -468,6 +468,7 @@ export interface LoadSessionParams {
 
 export interface LoadSessionResult {
   readonly sessionId: string;
+  readonly returnedSessionId: string | null;
   readonly replayedUpdateCount: number;
   readonly modes?: unknown;
   readonly configOptions?: unknown;
@@ -982,10 +983,16 @@ export class AcpSessionClient {
         },
       });
       const rawResult = asRecord(raw);
-      this.sessionId = params.sessionId;
+      const returnedSessionId =
+        typeof rawResult["sessionId"] === "string" && rawResult["sessionId"].trim().length > 0
+          ? rawResult["sessionId"].trim()
+          : null;
+      const effectiveSessionId = returnedSessionId ?? params.sessionId;
+      this.sessionId = effectiveSessionId;
       this.captureConfigOptions(rawResult["configOptions"]);
       return {
-        sessionId: params.sessionId,
+        sessionId: effectiveSessionId,
+        returnedSessionId,
         replayedUpdateCount: this.suppressedReplayCount,
         ...(rawResult["modes"] !== undefined ? { modes: rawResult["modes"] } : {}),
         ...(rawResult["configOptions"] !== undefined

@@ -29,11 +29,12 @@ export function partitionWorkerThreads(threads: readonly Thread[]): PartitionedW
     if (thread.role !== "worker") {
       continue;
     }
-    if (thread.status === "reminded") {
+    if (thread.remindAt !== null && thread.status !== "archived") {
       remindedWorkers.push(thread);
-    } else if (thread.status === "archived") {
+    }
+    if (thread.status === "archived") {
       archivedWorkers.push(thread);
-    } else {
+    } else if (thread.status !== "reminded" || thread.remindAt === null) {
       activeWorkers.push(thread);
     }
   }
@@ -130,6 +131,8 @@ export function LeftSidebar(props: LeftSidebarProps) {
   const partitionedWorkers = createMemo(() => partitionWorkerThreads(props.threads));
   const workerThreads = () => partitionedWorkers().activeWorkers;
   const remindedThreads = () => partitionedWorkers().remindedWorkers;
+  const archivedThreads = () => partitionedWorkers().archivedWorkers;
+  const [showArchivedWorkers, setShowArchivedWorkers] = createSignal(false);
 
   const handleCreateProject = (ev: SubmitEvent) => {
     ev.preventDefault();
@@ -515,6 +518,44 @@ export function LeftSidebar(props: LeftSidebarProps) {
               </For>
             </Show>
           </div>
+          <Show when={archivedThreads().length > 0}>
+            <div class="mt-2">
+              <button
+                type="button"
+                aria-expanded={showArchivedWorkers()}
+                onClick={() => setShowArchivedWorkers((v) => !v)}
+                class="flex w-full items-center justify-between rounded px-2 py-1 text-[10.5px] font-medium text-zinc-500 hover:bg-zinc-900/70 hover:text-zinc-300"
+              >
+                <span>Archived ({archivedThreads().length})</span>
+                <span class="font-mono text-[10px]">{showArchivedWorkers() ? "−" : "+"}</span>
+              </button>
+              <Show when={showArchivedWorkers()}>
+                <div class="mt-1 space-y-1">
+                  <For each={archivedThreads()}>
+                    {(thread) => {
+                      const selected = () =>
+                        props.selectedArenaId === null && props.selectedThreadId === thread.id;
+                      return (
+                        <button
+                          type="button"
+                          data-archived-worker={thread.id}
+                          onClick={() => props.onSelectThread(thread.id)}
+                          class={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11.5px] transition-colors ${
+                            selected()
+                              ? "bg-zinc-800/80 text-zinc-100 ring-1 ring-zinc-700/80"
+                              : "text-zinc-400 hover:bg-zinc-900/80 hover:text-zinc-200"
+                          }`}
+                        >
+                          <span class="truncate">{thread.title}</span>
+                          <EngineBadge engine={thread.preferredEngine} compact />
+                        </button>
+                      );
+                    }}
+                  </For>
+                </div>
+              </Show>
+            </div>
+          </Show>
         </div>
 
         {/* Arenas Section */}

@@ -21,6 +21,7 @@ type PageSnapshot = {
   readonly connectionStatus: string;
   readonly isConnected: boolean;
   readonly hasActiveProject: boolean;
+  readonly activeProjectId: string;
   readonly hasActiveThread: boolean;
   readonly threadTitle: string;
   readonly selectedEngine: string;
@@ -55,6 +56,7 @@ type PageSnapshot = {
   readonly autonomousPausedBannerVisible: boolean;
   readonly hasArenaView: boolean;
   readonly arenaCount: number;
+  readonly hasOpenableArena: boolean;
   readonly arenaWorkerColumnCount: number;
   readonly arenaAdopted: boolean;
   readonly btwChipCount: number;
@@ -89,7 +91,8 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   const projectSelect = doc.querySelector(
     'select[aria-label="Active Project"]',
   ) as HTMLSelectElement | null;
-  const hasActiveProject = Boolean(projectSelect && projectSelect.value.trim().length > 0);
+  const activeProjectId = (projectSelect?.value ?? "").trim();
+  const hasActiveProject = activeProjectId.length > 0;
 
   const h1 = mainEl?.querySelector("header h1") ?? null;
   const threadTitle = (h1?.textContent ?? "").trim();
@@ -268,6 +271,10 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     ? Array.from(leftAside.querySelectorAll("button[data-arena-item]"))
     : [];
   const arenaCount = arenaButtons.length;
+  const hasOpenableArena = arenaButtons.some((btn) => {
+    const status = btn.getAttribute("data-arena-status");
+    return status !== "adopted" && status !== "discarded";
+  });
   const arenaWorkerColumnCount = mainEl
     ? mainEl.querySelectorAll("article[data-arena-worker-id]").length
     : 0;
@@ -303,6 +310,7 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     connectionStatus,
     isConnected,
     hasActiveProject,
+    activeProjectId,
     hasActiveThread,
     threadTitle,
     selectedEngine,
@@ -337,6 +345,7 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     autonomousPausedBannerVisible,
     hasArenaView,
     arenaCount,
+    hasOpenableArena,
     arenaWorkerColumnCount,
     arenaAdopted,
     btwChipCount,
@@ -615,7 +624,9 @@ const createPullRequest = registerCustomAction(
 );
 
 const openFirstArena = registerCustomAction("openFirstArena", async (doc) => {
-  const btn = doc.querySelector("aside button[data-arena-item]") as HTMLButtonElement | null;
+  const btn = doc.querySelector(
+    'aside button[data-arena-item]:not([data-arena-status="adopted"]):not([data-arena-status="discarded"])',
+  ) as HTMLButtonElement | null;
   btn?.click();
 });
 
@@ -733,7 +744,7 @@ const cancelTurnActions = actions(() => [cancelActiveTurn()]).when(
 const arenaOpenActions = actions(() => [openFirstArena()]).when(
   () =>
     pageSnapshot.current.isConnected &&
-    pageSnapshot.current.arenaCount > 0 &&
+    pageSnapshot.current.hasOpenableArena &&
     !pageSnapshot.current.hasArenaView &&
     !pageSnapshot.current.arenaAdopted,
 );
@@ -947,9 +958,11 @@ export const exercisesArenaSplitView = eventually(
   () => pageSnapshot.current.hasArenaView && pageSnapshot.current.arenaWorkerColumnCount >= 2,
 );
 
-export const exercisesReminders = eventually(() =>
-  now(
+export const exercisesReminders = eventually(() => {
+  const seedProjectId = pageSnapshot.current.activeProjectId;
+  return now(
     () =>
+      seedProjectId.length > 0 &&
       pageSnapshot.current.isConnected &&
       pageSnapshot.current.hasActiveProject &&
       pageSnapshot.current.hasSeedReminder,
@@ -958,14 +971,17 @@ export const exercisesReminders = eventually(() =>
       () =>
         pageSnapshot.current.isConnected &&
         pageSnapshot.current.hasActiveProject &&
+        pageSnapshot.current.activeProjectId === seedProjectId &&
         !pageSnapshot.current.hasSeedReminder,
     ),
-  ),
-);
+  );
+});
 
-export const exercisesFailoverBanner = eventually(() =>
-  now(
+export const exercisesFailoverBanner = eventually(() => {
+  const seedProjectId = pageSnapshot.current.activeProjectId;
+  return now(
     () =>
+      seedProjectId.length > 0 &&
       pageSnapshot.current.isConnected &&
       pageSnapshot.current.hasActiveProject &&
       pageSnapshot.current.hasSeedFailoverBanner &&
@@ -975,7 +991,8 @@ export const exercisesFailoverBanner = eventually(() =>
       () =>
         pageSnapshot.current.isConnected &&
         pageSnapshot.current.hasActiveProject &&
+        pageSnapshot.current.activeProjectId === seedProjectId &&
         !pageSnapshot.current.seedFailoverPendingInProject,
     ),
-  ),
-);
+  );
+});

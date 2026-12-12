@@ -7,7 +7,7 @@ import type {
   ThreadDiffPayload,
   ThreadWorktreeInfo,
 } from "@anyprojects/contracts";
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import {
   createPlainTokens,
   detectShikiLang,
@@ -102,15 +102,14 @@ export function UnifiedFilePatch(props: {
     }
 
     let cancelled = false;
+    onCleanup(() => {
+      cancelled = true;
+    });
     void props.highlightClient.highlightLines(lang, lines).then((tokens) => {
       if (!cancelled) {
         setHighlighted(tokens);
       }
     });
-
-    return () => {
-      cancelled = true;
-    };
   });
 
   const resolvedTokens = createMemo<HighlightedLines>(

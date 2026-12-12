@@ -1767,12 +1767,21 @@ export async function startHarnessServer(options = {}) {
           { op: "btw.spawned", chip },
         ];
         if (!readOnly) {
+          const targetRepo =
+            Object.values(state.repositories).find(
+              (r) => r.projectId === project.id && r.isPrimary,
+            ) ??
+            Object.values(state.repositories).find((r) => r.projectId === project.id) ??
+            null;
+          const repoId = targetRepo?.id ?? DEFAULT_FIXTURE.repoId;
+          const repoRoot = targetRepo?.rootPath ?? DEFAULT_FIXTURE.repoPath;
+          const repoBaseBranch = targetRepo?.defaultBaseBranch ?? "main";
           const wt = {
             threadId: workerThreadId,
-            repoId: DEFAULT_FIXTURE.repoId,
-            worktreePath: `${DEFAULT_FIXTURE.repoPath}/.worktrees/${workerThreadId.slice(-6)}`,
+            repoId,
+            worktreePath: `${repoRoot}/.worktrees/${workerThreadId.slice(-6)}`,
             branchName: `ap/btw-${workerThreadId.slice(-4)}`,
-            baseBranch: "main",
+            baseBranch: repoBaseBranch,
             baseCommit: "a1b2c3d4e5f67890",
           };
           state.worktrees[workerThreadId] = wt;
@@ -1826,12 +1835,21 @@ export async function startHarnessServer(options = {}) {
           createdAt: now,
           updatedAt: now,
         };
+        const targetForkRepo =
+          Object.values(state.repositories).find(
+            (r) => r.projectId === project.id && r.isPrimary,
+          ) ??
+          Object.values(state.repositories).find((r) => r.projectId === project.id) ??
+          null;
+        const forkRepoId = targetForkRepo?.id ?? DEFAULT_FIXTURE.repoId;
+        const forkRepoRoot = targetForkRepo?.rootPath ?? DEFAULT_FIXTURE.repoPath;
+        const forkBaseBranch = targetForkRepo?.defaultBaseBranch ?? "main";
         const wt = {
           threadId: forkId,
-          repoId: DEFAULT_FIXTURE.repoId,
-          worktreePath: `${DEFAULT_FIXTURE.repoPath}/.worktrees/${forkId.slice(-6)}`,
+          repoId: forkRepoId,
+          worktreePath: `${forkRepoRoot}/.worktrees/${forkId.slice(-6)}`,
           branchName: `ap/fork-${forkId.slice(-4)}`,
-          baseBranch: "main",
+          baseBranch: forkBaseBranch,
           baseCommit: "a1b2c3d4e5f67890",
         };
         state.threads[forkId] = forkedThread;
@@ -1869,6 +1887,15 @@ export async function startHarnessServer(options = {}) {
             : `Arena — ${prompt.slice(0, 32)}`;
         const workerThreadIds = [];
         const ops = [];
+        const targetArenaRepo =
+          Object.values(state.repositories).find(
+            (r) => r.projectId === project.id && r.isPrimary,
+          ) ??
+          Object.values(state.repositories).find((r) => r.projectId === project.id) ??
+          null;
+        const arenaRepoId = targetArenaRepo?.id ?? DEFAULT_FIXTURE.repoId;
+        const arenaRepoRoot = targetArenaRepo?.rootPath ?? DEFAULT_FIXTURE.repoPath;
+        const arenaBaseBranch = targetArenaRepo?.defaultBaseBranch ?? "main";
         for (const eng of engines) {
           const wid = nextId(`thread-arena-${eng}`);
           workerThreadIds.push(wid);
@@ -1898,10 +1925,10 @@ export async function startHarnessServer(options = {}) {
           };
           const wt = {
             threadId: wid,
-            repoId: DEFAULT_FIXTURE.repoId,
-            worktreePath: `${DEFAULT_FIXTURE.repoPath}/.worktrees/${wid.slice(-6)}`,
+            repoId: arenaRepoId,
+            worktreePath: `${arenaRepoRoot}/.worktrees/${wid.slice(-6)}`,
             branchName: `ap/arena-${eng}-${wid.slice(-4)}`,
-            baseBranch: "main",
+            baseBranch: arenaBaseBranch,
             baseCommit: "a1b2c3d4e5f67890",
           };
           state.threads[wid] = workerThread;

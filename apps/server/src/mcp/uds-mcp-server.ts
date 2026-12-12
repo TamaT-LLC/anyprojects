@@ -25,7 +25,7 @@ import {
 } from "@anyprojects/mcp-bridge";
 import { ulid } from "ulid";
 import type { MainDb } from "../db/main-db.js";
-import type { GitWorktreeService } from "../git/worktree.js";
+import { type GitWorktreeService, normalizeBranchName } from "../git/worktree.js";
 import {
   buildSpawnDedupKey,
   isTurnActive,
@@ -587,7 +587,11 @@ export class UdsMcpServer {
     const rawEngine = optionalString(args, "engine");
     const model = optionalString(args, "model") ?? null;
     const effort = optionalString(args, "effort") ?? null;
-    const baseBranch = optionalString(args, "baseBranch") ?? null;
+    const rawBaseBranch = optionalString(args, "baseBranch") ?? null;
+    const baseBranch = rawBaseBranch !== null ? normalizeBranchName(rawBaseBranch) : null;
+    if (rawBaseBranch !== null && (!baseBranch || baseBranch.length === 0)) {
+      throw new Error('Invalid argument "baseBranch": expected non-empty branch name');
+    }
 
     let engine: EngineId | undefined;
     if (rawEngine !== undefined) {
@@ -618,6 +622,7 @@ export class UdsMcpServer {
     const initialUserMessageId = this.nextId();
     const permissionId = this.nextId();
 
+    const createdAt = this.now();
     const result = await this.commandQueue.enqueue({
       source: "external",
       command: {
@@ -640,6 +645,29 @@ export class UdsMcpServer {
         baseBranch,
         origin: "spawned",
         permissionId,
+      },
+      beforeCommitHook: (nextState, committedEvents) => {
+        if (committedEvents.length === 0) {
+          return;
+        }
+        const entryAfter = nextState.spawnDedupKeys[dedupKey];
+        const wId = entryAfter?.workerThreadId ?? workerThreadId;
+        const tId = entryAfter?.taskId ?? taskId;
+        const st = entryAfter?.status ?? nextState.threads[wId]?.status ?? "running";
+        if (st === "queued" || st === "awaiting_permission") {
+          this.mainDb.upsertPendingWorkerLaunch({
+            workerThreadId: wId,
+            projectId: grant.projectId,
+            taskId: tId,
+            prompt,
+            baseBranch: baseBranch ?? null,
+            fromCommit: null,
+            reason: st === "awaiting_permission" ? "untrusted_approval" : "queued",
+            permissionId: st === "awaiting_permission" ? (entryAfter?.permissionId ?? null) : null,
+            btwMetaJson: null,
+            createdAt,
+          });
+        }
       },
     });
 
@@ -675,9 +703,15 @@ export class UdsMcpServer {
     grant: CapabilityTokenGrant,
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
+    const requestTrustLevel = grant.trustLevel;
+    const requestTurnId = grant.turnId;
     const taskTitle = requireNonEmptyString(args, "taskTitle");
     const prompt = requireNonEmptyString(args, "prompt");
-    const baseBranch = optionalString(args, "baseBranch") ?? null;
+    const rawBaseBranch = optionalString(args, "baseBranch") ?? null;
+    const baseBranch = rawBaseBranch !== null ? normalizeBranchName(rawBaseBranch) : null;
+    if (rawBaseBranch !== null && (!baseBranch || baseBranch.length === 0)) {
+      throw new Error('Invalid argument "baseBranch": expected non-empty branch name');
+    }
     const rawEngines = args["engines"];
 
     if (!Array.isArray(rawEngines) || rawEngines.length === 0) {
@@ -696,28 +730,9 @@ export class UdsMcpServer {
     const repo = Object.values(state.repositories).find(
       (r) => r.projectId === grant.projectId && r.isPrimary,
     );
+    const hasExplicitBaseBranch = baseBranch !== null;
     const effectiveBaseBranch = baseBranch ?? repo?.defaultBaseBranch ?? "main";
-    let baseCommit =
-      sourceThread?.latestCheckpointRef ?? state.worktrees[grant.threadId]?.baseCommit ?? "";
-    if (!baseCommit && repo && existsSync(repo.rootPath)) {
-      try {
-        const summary = await this.gitWorktree.getGitSummary({
-          repoPath: repo.rootPath,
-          refRange: effectiveBaseBranch,
-          maxCommits: 1,
-        });
-        const firstToken = summary.log.split(/\s+/)[0]?.trim() ?? "";
-        if (/^[0-9a-f]{7,40}$/i.test(firstToken)) {
-          baseCommit = firstToken;
-        }
-      } catch {
-        baseCommit = "";
-      }
-    }
-
-    const contextVersion = this.mainDb.readSharedContext(grant.projectId).overallVersion;
-    const sourceSeq = this.mainDb.readLatestSeq(grant.projectId);
-    const coordinatorTurnId = grant.turnId ?? this.resolveCoordinatorTurnId(grant);
+    const coordinatorTurnId = requestTurnId ?? this.resolveCoordinatorTurnId(grant);
     const arenaDedupKey = sha256Hex(
       JSON.stringify({
         kind: "fork_arena",
@@ -726,15 +741,15 @@ export class UdsMcpServer {
         taskTitle,
         prompt,
         engines,
+        explicitBaseBranch: hasExplicitBaseBranch,
         baseBranch: effectiveBaseBranch,
       }),
     );
 
-    const existingBefore = Object.values(this.commandQueue.getState().arenas).find(
+    const existingBefore = Object.values(state.arenas).find(
       (a) => a.projectId === grant.projectId && a.dedupKey === arenaDedupKey,
     );
     if (existingBefore) {
-      const currentState = this.commandQueue.getState();
       return {
         arenaGroupId: existingBefore.id,
         workerThreadIds: existingBefore.workerThreadIds,
@@ -743,14 +758,49 @@ export class UdsMcpServer {
         deduplicated: true,
         tasks: existingBefore.workerThreadIds.map((wid, idx) => {
           const eng = existingBefore.engines[idx] ?? engines[idx] ?? "claude";
-          const assignedTask = Object.values(currentState.tasks).find(
+          const assignedTask = Object.values(state.tasks).find(
             (t) => t.projectId === grant.projectId && t.assignedThreadId === wid,
           );
-          const st = currentState.threads[wid]?.status ?? "running";
+          const st = state.threads[wid]?.status ?? "running";
           return { workerThreadId: wid, taskId: assignedTask?.id ?? wid, engine: eng, status: st };
         }),
       };
     }
+
+    let baseCommit = "";
+    if (hasExplicitBaseBranch) {
+      if (repo && existsSync(repo.rootPath)) {
+        const resolved = await this.gitWorktree.resolveCommit(repo.rootPath, effectiveBaseBranch);
+        if (!resolved) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `Failed to resolve explicit baseBranch ${JSON.stringify(effectiveBaseBranch)}`,
+          );
+        }
+        baseCommit = resolved;
+      }
+    } else {
+      baseCommit =
+        sourceThread?.latestCheckpointRef ?? state.worktrees[grant.threadId]?.baseCommit ?? "";
+      if (!baseCommit && repo && existsSync(repo.rootPath)) {
+        try {
+          baseCommit =
+            (await this.gitWorktree.resolveCommit(repo.rootPath, effectiveBaseBranch)) ?? "";
+        } catch {
+          baseCommit = "";
+        }
+      }
+    }
+
+    const arenaCreatedAt = this.now();
+    const sharedContextState = this.mainDb.readSharedContextState(grant.projectId);
+    const contextVersion = sharedContextState.version;
+    const contextSnapshotSha256 =
+      sharedContextState.snapshotText !== null
+        ? this.mainDb.putBlob(sharedContextState.snapshotText, "text/markdown", arenaCreatedAt)
+            .sha256
+        : null;
+    const sourceSeq = this.mainDb.readLatestSeq(grant.projectId);
 
     const arenaGroupId = this.nextId();
     const workerThreadIds = engines.map(() => this.nextId());
@@ -771,6 +821,7 @@ export class UdsMcpServer {
         prompt,
         baseCommit,
         contextVersion,
+        contextSnapshotSha256,
         engines,
         workerThreadIds,
         initialTurnIds,
@@ -778,9 +829,40 @@ export class UdsMcpServer {
         taskIds,
         baseBranch: effectiveBaseBranch,
         dedupKey: arenaDedupKey,
-        trustLevel: grant.trustLevel,
+        trustLevel: requestTrustLevel,
         permissionId,
-        ...(grant.turnId ? { sourceTurnId: grant.turnId } : {}),
+        ...(requestTurnId ? { sourceTurnId: requestTurnId } : {}),
+      },
+      beforeCommitHook: (nextState, committedEvents) => {
+        if (committedEvents.length === 0) {
+          return;
+        }
+        const createdArena =
+          Object.values(nextState.arenas).find(
+            (a) => a.projectId === grant.projectId && a.dedupKey === arenaDedupKey,
+          ) ?? nextState.arenas[arenaGroupId];
+        const persistedWorkerIds = createdArena?.workerThreadIds ?? workerThreadIds;
+        for (let idx = 0; idx < persistedWorkerIds.length; idx += 1) {
+          const wId = persistedWorkerIds[idx] as string;
+          const st = nextState.threads[wId]?.status;
+          if (st === "queued" || st === "awaiting_permission") {
+            const assignedTask = Object.values(nextState.tasks).find(
+              (t) => t.projectId === grant.projectId && t.assignedThreadId === wId,
+            );
+            this.mainDb.upsertPendingWorkerLaunch({
+              workerThreadId: wId,
+              projectId: grant.projectId,
+              taskId: assignedTask?.id ?? (taskIds[idx] as string) ?? wId,
+              prompt,
+              baseBranch: effectiveBaseBranch,
+              fromCommit: baseCommit || null,
+              reason: st === "awaiting_permission" ? "untrusted_approval" : "queued",
+              permissionId: st === "awaiting_permission" ? permissionId : null,
+              btwMetaJson: null,
+              createdAt: arenaCreatedAt,
+            });
+          }
+        }
       },
     });
 
@@ -1269,6 +1351,10 @@ export class UdsMcpServer {
     grant: CapabilityTokenGrant,
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
+    const thread = this.commandQueue.getState().threads[grant.threadId];
+    if (thread?.readOnly === true) {
+      throw new OrchestratorError("FORBIDDEN", "Read-only threads cannot propose context updates");
+    }
     const targetDoc = requireNonEmptyString(args, "targetDoc") as SharedContextProposalTargetDoc;
     if (!VALID_PROPOSAL_DOCS.has(targetDoc)) {
       throw new Error(

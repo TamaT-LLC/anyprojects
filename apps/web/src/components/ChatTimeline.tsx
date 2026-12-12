@@ -12,7 +12,7 @@ import {
   type ToolCallItem,
   type Turn,
 } from "@anyprojects/contracts";
-import { createEffect, createMemo, createSignal, For, Match, Show, Switch } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Match, on, Show, Switch } from "solid-js";
 import { parseSlashCommand, SLASH_COMMAND_HINTS } from "../slash-commands.js";
 import type { CommandErrorNotice } from "../store.js";
 import {
@@ -252,6 +252,16 @@ export function ChatTimeline(props: ChatTimelineProps) {
     setEffortDraft(t?.preferredEffort ?? "");
   });
 
+  createEffect(
+    on(
+      () => props.thread?.id,
+      () => {
+        setSlashError(null);
+      },
+      { defer: true },
+    ),
+  );
+
   const currentEngineCircuit = createMemo(() => {
     const eng = props.thread?.preferredEngine;
     return eng ? props.engineCircuits[eng] : undefined;
@@ -433,7 +443,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                     <span class="truncate text-amber-100/95">
                       <Show
                         when={targetLabel()}
-                        fallback={`${failedLabel()} rate-limited on ${threadTitle()} — all engines are currently rate-limited. Wait for cooldown or retry manually.`}
+                        fallback={`${failedLabel()} reached quota on ${threadTitle()} — no healthy automatic fallback engine is available right now. Wait for cooldown or switch engines manually.`}
                       >
                         {(nextEngineLabel) =>
                           `${failedLabel()} reached quota on ${threadTitle()} (${suggestion.reason}). Continue with ${nextEngineLabel()} using current worktree & checkpoint?`
@@ -727,7 +737,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
                     title={hint.syntax}
                     disabled={!props.thread || !props.isConnected}
                     onClick={() => {
-                      setDraft(hint.template);
+                      if (draft().trim().length === 0) {
+                        setDraft(hint.template);
+                      }
                       setSlashError(null);
                     }}
                     class={`rounded-md border px-2 py-0.5 font-mono text-[10.5px] transition-colors disabled:opacity-45 ${
@@ -751,16 +763,18 @@ export function ChatTimeline(props: ChatTimelineProps) {
           </Show>
         </section>
 
-        <Show when={slashError()}>
-          {(err) => (
-            <div
-              data-slash-error="true"
-              class="mx-auto mb-2 max-w-3xl rounded-lg border border-amber-500/35 bg-amber-950/35 px-3 py-1.5 font-mono text-[11px] text-amber-200"
-            >
-              {err()}
-            </div>
-          )}
-        </Show>
+        <div aria-live="polite" aria-atomic="true" class="mx-auto max-w-3xl">
+          <Show when={slashError()}>
+            {(err) => (
+              <div
+                data-slash-error="true"
+                class="mb-2 rounded-lg border border-amber-500/35 bg-amber-950/35 px-3 py-1.5 font-mono text-[11px] text-amber-200"
+              >
+                {err()}
+              </div>
+            )}
+          </Show>
+        </div>
 
         <div class="mx-auto max-w-3xl rounded-xl border border-zinc-800 bg-zinc-900/70 focus-within:border-sky-500/60">
           <textarea

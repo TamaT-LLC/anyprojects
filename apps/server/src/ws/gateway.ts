@@ -182,6 +182,7 @@ export class WsGateway {
     this.coordinatorPromptHandler = options.coordinatorPrompt;
     this.startArenaHandler = options.startArena;
     this.adoptArenaWinnerHandler = options.adoptArenaWinner;
+    this.discardArenaHandler = options.discardArena;
 
     this.unsubscribeQueue = this.commandQueue.onCommitted((result) => {
       this.handleCommittedCommand(result);
@@ -829,8 +830,8 @@ export class WsGateway {
         result = await this.startArenaHandler(commandId, payload);
       } else if (payload.type === "AdoptArenaWinner") {
         result = await this.executeAdoptArenaWinner(commandId, payload);
-      } else if (payload.type === "DiscardArena" && this.discardArenaHandler) {
-        result = await this.discardArenaHandler(commandId, payload);
+      } else if (payload.type === "DiscardArena") {
+        result = await this.executeDiscardArena(commandId, payload);
       } else if (
         payload.type === "SendPrompt" &&
         this.coordinatorPromptHandler &&
@@ -885,5 +886,18 @@ export class WsGateway {
       );
     }
     return this.adoptArenaWinnerHandler(commandId, payload);
+  }
+
+  private async executeDiscardArena(
+    commandId: string,
+    payload: Extract<ClientCommandPayload, { type: "DiscardArena" }>,
+  ): Promise<ExecutedCommandResult> {
+    if (!this.discardArenaHandler) {
+      throw new CommandQueueError(
+        "UNSUPPORTED",
+        "DiscardArena handler is not configured on this server",
+      );
+    }
+    return this.discardArenaHandler(commandId, payload);
   }
 }

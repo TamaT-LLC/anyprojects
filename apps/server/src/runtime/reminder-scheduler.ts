@@ -1,7 +1,9 @@
 import { ulid } from "ulid";
+import { isTurnActive } from "../orchestrator/state-machine.js";
 import type { CommandQueue } from "./command-queue.js";
 
 export const DEFAULT_REMINDER_POLL_INTERVAL_MS = 10_000;
+export const MAX_REMINDER_POLL_INTERVAL_MS = 2_147_483_647;
 
 export interface ReminderTriggeredNotice {
   readonly projectId: string;
@@ -23,8 +25,9 @@ export interface ReminderSchedulerOptions {
 
 /**
  * Wall-clock Reminder Scheduler (docs/01 §2.4):
- * - Evaluates due `status === "reminded"` threads against `Date.now()` immediately on startup
- *   (catching reminders missed while the host slept or the daemon was restarted).
+ * - Evaluates due reminded threads (`remindAt !== null` & not currently active) against `Date.now()`
+ *   immediately on startup (catching reminders missed while the host slept or the daemon was restarted)
+ *   and whenever an active turn finishes cleanly/fails/interrupts.
  * - Periodically re-evaluates against wall-clock time on an unref'd interval cleaned up on shutdown.
  * - Dispatches `TriggerDueReminder` through the single serialized `CommandQueue`.
  */
@@ -36,12 +39,18 @@ export class ReminderScheduler {
   private readonly onReminderTriggered: ((notice: ReminderTriggeredNotice) => void) | undefined;
 
   private timer: ReturnType<typeof setInterval> | null = null;
+  private unsubscribeQueue: (() => void) | null = null;
   private evaluating = false;
+  private rerunRequested = false;
   private closed = false;
 
   constructor(options: ReminderSchedulerOptions) {
     this.commandQueue = options.commandQueue;
-    this.pollIntervalMs = Math.max(10, options.pollIntervalMs ?? DEFAULT_REMINDER_POLL_INTERVAL_MS);
+    const rawInterval = options.pollIntervalMs;
+    this.pollIntervalMs =
+      rawInterval !== undefined && Number.isFinite(rawInterval)
+        ? Math.min(MAX_REMINDER_POLL_INTERVAL_MS, Math.max(10, Math.floor(rawInterval)))
+        : DEFAULT_REMINDER_POLL_INTERVAL_MS;
     this.now = options.now ?? (() => Date.now());
     this.nextId = options.nextId ?? (() => ulid());
     this.onReminderTriggered = options.onReminderTriggered;
@@ -54,6 +63,28 @@ export class ReminderScheduler {
     if (this.closed || this.timer !== null) {
       return;
     }
+    this.unsubscribeQueue = this.commandQueue.onCommitted((result) => {
+      if (this.closed) {
+        return;
+      }
+      let shouldEvaluate = false;
+      for (const event of result.events) {
+        if (
+          event.eventType === "TurnCompleted" ||
+          event.eventType === "TurnFailed" ||
+          event.eventType === "TurnInterrupted"
+        ) {
+          const th = result.state.threads[event.payload.threadId];
+          if (th && th.remindAt !== null && th.status !== "archived") {
+            shouldEvaluate = true;
+            break;
+          }
+        }
+      }
+      if (shouldEvaluate) {
+        void this.evaluateDueReminders().catch(() => undefined);
+      }
+    });
     void this.evaluateDueReminders().catch(() => undefined);
     this.timer = setInterval(() => {
       void this.evaluateDueReminders().catch(() => undefined);
@@ -62,11 +93,14 @@ export class ReminderScheduler {
   }
 
   /**
-   * Scans all `reminded` threads against current wall-clock time and fires `TriggerDueReminder`
-   * for every thread whose `remindAt <= now`.
+   * Scans all non-active threads with `remindAt <= now` and fires `TriggerDueReminder`.
    */
   async evaluateDueReminders(): Promise<readonly string[]> {
-    if (this.closed || this.evaluating) {
+    if (this.closed) {
+      return [];
+    }
+    if (this.evaluating) {
+      this.rerunRequested = true;
       return [];
     }
     this.evaluating = true;
@@ -74,12 +108,22 @@ export class ReminderScheduler {
     try {
       const currentNow = this.now();
       const state = this.commandQueue.getState();
+      const activeTurnThreads = new Set<string>();
+      for (const turn of Object.values(state.turns)) {
+        if (isTurnActive(turn.status)) {
+          activeTurnThreads.add(turn.threadId);
+        }
+      }
       const dueThreads = Object.values(state.threads)
         .filter(
           (thread) =>
-            thread.status === "reminded" &&
             thread.remindAt !== null &&
-            thread.remindAt <= currentNow,
+            thread.remindAt <= currentNow &&
+            thread.status !== "archived" &&
+            thread.status !== "running" &&
+            thread.status !== "awaiting_permission" &&
+            thread.status !== "queued" &&
+            !activeTurnThreads.has(thread.id),
         )
         .sort((a, b) => (a.remindAt ?? 0) - (b.remindAt ?? 0));
 
@@ -99,23 +143,60 @@ export class ReminderScheduler {
               ...(thread.remindAt !== null ? { expectedRemindAt: thread.remindAt } : {}),
             },
           });
-          if (!res.duplicate && res.events.some((e) => e.eventType === "ReminderTriggered")) {
+          const triggeredEvent = res.duplicate
+            ? undefined
+            : res.events.find((e) => e.eventType === "ReminderTriggered");
+          if (triggeredEvent) {
             triggeredIds.push(thread.id);
+            const committedThread = res.state.threads[thread.id];
             this.onReminderTriggered?.({
               projectId: thread.projectId,
               threadId: thread.id,
-              title: thread.title,
-              remindNote: thread.remindNote ?? null,
-              triggeredAt: currentNow,
+              title: committedThread?.title ?? thread.title,
+              remindNote: triggeredEvent.payload.note ?? null,
+              triggeredAt: triggeredEvent.payload.triggeredAt,
             });
           }
         } catch {
-          // Thread may have been woken/cancelled concurrently
+          // Thread may have been woken/cancelled/resumed concurrently
+        }
+      }
+
+      const defaultProjectId = Object.keys(state.projects)[0];
+      if (defaultProjectId && !this.closed) {
+        for (const circuit of Object.values(state.engineCircuits)) {
+          if (this.closed) {
+            break;
+          }
+          if (
+            circuit.state === "open" &&
+            circuit.cooldownUntil !== null &&
+            currentNow >= circuit.cooldownUntil
+          ) {
+            try {
+              await this.commandQueue.enqueue({
+                source: "runtime",
+                command: {
+                  type: "ResetCircuitBreaker",
+                  projectId: defaultProjectId,
+                  engine: circuit.engine,
+                  state: "half_open",
+                  expectedOpenedAt: circuit.openedAt,
+                },
+              });
+            } catch {
+              // Circuit may have transitioned concurrently
+            }
+          }
         }
       }
       return triggeredIds;
     } finally {
       this.evaluating = false;
+      if (this.rerunRequested && !this.closed) {
+        this.rerunRequested = false;
+        void this.evaluateDueReminders().catch(() => undefined);
+      }
     }
   }
 
@@ -124,6 +205,11 @@ export class ReminderScheduler {
       return;
     }
     this.closed = true;
+    this.rerunRequested = false;
+    if (this.unsubscribeQueue) {
+      this.unsubscribeQueue();
+      this.unsubscribeQueue = null;
+    }
     if (this.timer !== null) {
       clearInterval(this.timer);
       this.timer = null;

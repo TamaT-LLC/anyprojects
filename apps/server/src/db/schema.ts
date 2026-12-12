@@ -275,6 +275,7 @@ CREATE TABLE IF NOT EXISTS arenas (
   prompt TEXT NOT NULL,
   base_commit TEXT NOT NULL,
   context_version INTEGER NOT NULL,
+  context_snapshot_sha256 TEXT,
   source_thread_id TEXT NOT NULL,
   source_seq INTEGER NOT NULL,
   engines_json TEXT NOT NULL,

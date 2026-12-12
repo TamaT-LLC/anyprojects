@@ -213,10 +213,11 @@ structure Arena where
 
 /--
 Fairness validity predicate for an Arena (`docs/01-product-spec.md` §2.3):
-every participating worker was spawned from the exact same pinned `(baseCommit, contextVersion)`
-snapshot and identical `taskPrompt`.
+participant worker IDs are pairwise distinct, and every participating worker was spawned
+from the exact same pinned `(baseCommit, contextVersion)` snapshot and identical `taskPrompt`.
 -/
 def ValidArena (arena : Arena) : Prop :=
+  (arena.workers.map ArenaWorker.workerId).Pairwise (· ≠ ·) ∧
   ∀ w ∈ arena.workers,
     w.baseCommit = arena.baseCommit ∧
     w.contextVersion = arena.contextVersion ∧
@@ -253,6 +254,49 @@ def finalizeArenaWorker (chosenId : Nat) (w : ArenaWorker) : ArenaWorker :=
   else
     { w with status := .archived }
 
+private theorem filter_finalize_winner_eq_nil
+    (xs : List ArenaWorker) (chosenId : Nat)
+    (hNo : ∀ w ∈ xs, w.workerId ≠ chosenId) :
+    ((xs.map (finalizeArenaWorker chosenId)).filter (fun w => decide (w.status = .winner))) = [] := by
+  induction xs with
+  | nil => simp
+  | cons hd tl ih =>
+    have hHdNe : hd.workerId ≠ chosenId := hNo hd (by simp)
+    have hTl : ∀ w ∈ tl, w.workerId ≠ chosenId := fun w hw => hNo w (by simp [hw])
+    have hIh := ih hTl
+    simp only [List.map_cons, List.filter_cons]
+    have hNotWin : ¬ ((finalizeArenaWorker chosenId hd).status = .winner) := by
+      simp [finalizeArenaWorker, hHdNe]
+    simp [hNotWin, hIh]
+
+private theorem length_filter_finalize_winner_eq_one
+    (xs : List ArenaWorker) (chosenId : Nat)
+    (hPair : (xs.map ArenaWorker.workerId).Pairwise (· ≠ ·))
+    (hAny : xs.any (fun w => decide (w.workerId = chosenId)) = true) :
+    ((xs.map (finalizeArenaWorker chosenId)).filter (fun w => decide (w.status = .winner))).length = 1 := by
+  induction xs with
+  | nil => simp at hAny
+  | cons hd tl ih =>
+    simp only [List.map_cons, List.pairwise_cons] at hPair
+    rcases hPair with ⟨hHeadNe, hTailPair⟩
+    by_cases hEq : hd.workerId = chosenId
+    · have hTlNo : ∀ w ∈ tl, w.workerId ≠ chosenId := by
+        intro w hw hWEq
+        exact hHeadNe w.workerId (List.mem_map.mpr ⟨w, hw, rfl⟩) (hEq.trans hWEq.symm)
+      have hNil := filter_finalize_winner_eq_nil tl chosenId hTlNo
+      have hFin : (finalizeArenaWorker chosenId hd).status = .winner := by
+        simp [finalizeArenaWorker, hEq]
+      simp [List.map_cons, List.filter_cons, hFin, hNil]
+    · have hAnyTl : tl.any (fun w => decide (w.workerId = chosenId)) = true := by
+        simp only [List.any_cons, Bool.or_eq_true, decide_eq_true_eq] at hAny ⊢
+        rcases hAny with hHd | hTl
+        · contradiction
+        · exact hTl
+      have hIh := ih hTailPair hAnyTl
+      have hNotWin : ¬ ((finalizeArenaWorker chosenId hd).status = .winner) := by
+        simp [finalizeArenaWorker, hEq]
+      simp [List.map_cons, List.filter_cons, hNotWin, hIh]
+
 /--
 Adopts a participating worker as the unique Arena winner (`docs/01-product-spec.md` §2.3).
 Succeeds only while the Arena is `running` or `comparing` and `chosenId` is a participant;
@@ -281,20 +325,23 @@ theorem arena_fairness_shared_snapshot
     (h₁ : w₁ ∈ arena.workers)
     (h₂ : w₂ ∈ arena.workers) :
     w₁.baseCommit = w₂.baseCommit ∧ w₁.contextVersion = w₂.contextVersion := by
-  have hW1 := hValid w₁ h₁
-  have hW2 := hValid w₂ h₂
+  have hW1 := hValid.2 w₁ h₁
+  have hW2 := hValid.2 w₂ h₂
   exact ⟨hW1.1.trans hW2.1.symm, hW1.2.1.trans hW2.2.1.symm⟩
 
 /--
 Invariant 5 (`adopt_produces_unique_winner`):
-Adopting a participating worker produces `status = adopted` with exactly `winnerId = some chosenId`,
-marks every non-winner worker `archived`, and marks the chosen winner worker `winner`.
+Adopting a participating worker in a `ValidArena` produces `status = adopted` with
+`winnerId = some chosenId`, exactly one `.winner` worker record, every non-winner worker
+`archived`, and the chosen winner worker `winner`.
 -/
 theorem adopt_produces_unique_winner
     (arena next : Arena) (chosenId : Nat)
+    (hValid : ValidArena arena)
     (hAdopt : adoptWinner arena chosenId = some next) :
     next.status = .adopted ∧
     next.winnerId = some chosenId ∧
+    (next.workers.filter (fun w => decide (w.status = .winner))).length = 1 ∧
     (∀ w ∈ next.workers, w.workerId ≠ chosenId → w.status = .archived) ∧
     (∀ w ∈ next.workers, w.workerId = chosenId → w.status = .winner) := by
   unfold adoptWinner at hAdopt
@@ -315,7 +362,8 @@ theorem adopt_produces_unique_winner
       rw [hPart] at hAdopt
       simp at hAdopt
       subst hAdopt
-      refine ⟨rfl, rfl, ?_, ?_⟩
+      refine ⟨rfl, rfl, ?_, ?_, ?_⟩
+      · exact length_filter_finalize_winner_eq_one arena.workers chosenId hValid.1 hPart
       · intro w hMem hNe
         rcases List.mem_map.mp hMem with ⟨orig, _, rfl⟩
         unfold finalizeArenaWorker at hNe ⊢
@@ -338,7 +386,8 @@ theorem adopt_produces_unique_winner
       rw [hPart] at hAdopt
       simp at hAdopt
       subst hAdopt
-      refine ⟨rfl, rfl, ?_, ?_⟩
+      refine ⟨rfl, rfl, ?_, ?_, ?_⟩
+      · exact length_filter_finalize_winner_eq_one arena.workers chosenId hValid.1 hPart
       · intro w hMem hNe
         rcases List.mem_map.mp hMem with ⟨orig, _, rfl⟩
         unfold finalizeArenaWorker at hNe ⊢
@@ -364,17 +413,21 @@ theorem adopted_arena_irreversible
 
 /--
 Constructive fairness witness (`spawnArena_valid`):
-Any Arena constructed by `spawnArena` satisfies `ValidArena`, guaranteeing all spawned
-workers share the exact pinned `(baseCommit, contextVersion, taskPrompt)` snapshot.
+Any Arena constructed by `spawnArena` from unique participant IDs satisfies `ValidArena`,
+guaranteeing distinct worker IDs and identical `(baseCommit, contextVersion, taskPrompt)` snapshots.
 -/
 theorem spawnArena_valid
     (arenaGroupId : Nat) (baseCommit : String) (contextVersion : Nat)
-    (taskPrompt : String) (participants : List (Nat × Engine)) :
+    (taskPrompt : String) (participants : List (Nat × Engine))
+    (hUnique : (participants.map Prod.fst).Pairwise (· ≠ ·)) :
     ValidArena (spawnArena arenaGroupId baseCommit contextVersion taskPrompt participants) := by
-  intro w hMem
-  simp only [spawnArena] at hMem ⊢
-  rcases List.mem_map.mp hMem with ⟨p, _, rfl⟩
-  exact ⟨rfl, rfl, rfl⟩
+  refine ⟨?_, ?_⟩
+  · simp only [spawnArena, List.map_map]
+    exact hUnique
+  · intro w hMem
+    simp only [spawnArena] at hMem ⊢
+    rcases List.mem_map.mp hMem with ⟨p, _, rfl⟩
+    exact ⟨rfl, rfl, rfl⟩
 
 /--
 Liveness witness (`adoptWinner_succeeds_for_participant`):
@@ -405,13 +458,26 @@ theorem adoptWinner_succeeds_for_participant
 /--
 Snapshot preservation (`adoptWinner_preserves_validArena`):
 Adopting a winner only updates worker statuses and never mutates any worker's
-pinned `(baseCommit, contextVersion, taskPrompt)` snapshot.
+worker ID or pinned `(baseCommit, contextVersion, taskPrompt)` snapshot.
 -/
 theorem adoptWinner_preserves_validArena
     (arena next : Arena) (chosenId : Nat)
     (hValid : ValidArena arena)
     (hAdopt : adoptWinner arena chosenId = some next) :
     ValidArena next := by
+  have hPairNext :
+      ∀ origs : List ArenaWorker,
+        (origs.map ArenaWorker.workerId).Pairwise (· ≠ ·) →
+        ((origs.map (finalizeArenaWorker chosenId)).map ArenaWorker.workerId).Pairwise (· ≠ ·) := by
+    intro origs hP
+    have hEq : (origs.map (finalizeArenaWorker chosenId)).map ArenaWorker.workerId =
+        origs.map ArenaWorker.workerId := by
+      rw [List.map_map]
+      apply List.map_congr_left
+      intro x _
+      by_cases h : x.workerId = chosenId <;> simp [finalizeArenaWorker, h]
+    rw [hEq]
+    exact hP
   unfold adoptWinner at hAdopt
   cases hSt : arena.status with
   | adopted =>
@@ -430,9 +496,10 @@ theorem adoptWinner_preserves_validArena
       rw [hPart] at hAdopt
       simp at hAdopt
       subst hAdopt
+      refine ⟨hPairNext arena.workers hValid.1, ?_⟩
       intro w hMem
       rcases List.mem_map.mp hMem with ⟨orig, hOrigMem, rfl⟩
-      have hOrig := hValid orig hOrigMem
+      have hOrig := hValid.2 orig hOrigMem
       unfold finalizeArenaWorker
       by_cases hEq : orig.workerId = chosenId
       · simp [hEq, hOrig]
@@ -447,9 +514,10 @@ theorem adoptWinner_preserves_validArena
       rw [hPart] at hAdopt
       simp at hAdopt
       subst hAdopt
+      refine ⟨hPairNext arena.workers hValid.1, ?_⟩
       intro w hMem
       rcases List.mem_map.mp hMem with ⟨orig, hOrigMem, rfl⟩
-      have hOrig := hValid orig hOrigMem
+      have hOrig := hValid.2 orig hOrigMem
       unfold finalizeArenaWorker
       by_cases hEq : orig.workerId = chosenId
       · simp [hEq, hOrig]
@@ -464,8 +532,21 @@ theorem adoptWinner_twice_fails
     (arena first : Arena) (firstWinner secondWinner : Nat)
     (hFirst : adoptWinner arena firstWinner = some first) :
     adoptWinner first secondWinner = none := by
-  have hAdopted : first.status = .adopted :=
-    (adopt_produces_unique_winner arena first firstWinner hFirst).1
+  have hAdopted : first.status = .adopted := by
+    unfold adoptWinner at hFirst
+    cases hSt : arena.status with
+    | adopted => rw [hSt] at hFirst; cases hFirst
+    | cancelled => rw [hSt] at hFirst; cases hFirst
+    | running =>
+      rw [hSt] at hFirst
+      cases hPart : isParticipant arena firstWinner with
+      | false => rw [hPart] at hFirst; simp at hFirst
+      | true => rw [hPart] at hFirst; simp at hFirst; subst hFirst; rfl
+    | comparing =>
+      rw [hSt] at hFirst
+      cases hPart : isParticipant arena firstWinner with
+      | false => rw [hPart] at hFirst; simp at hFirst
+      | true => rw [hPart] at hFirst; simp at hFirst; subst hFirst; rfl
   exact adopted_arena_irreversible first secondWinner hAdopted
 
 /-! ## 3. Master Bundled Safety Contract -/
@@ -488,9 +569,10 @@ theorem circuitBreakerAndArena_invariants
       selectFailoverTarget circuits failed priorityOrder = none) ∧
     (ValidArena arena → w₁ ∈ arena.workers → w₂ ∈ arena.workers →
       w₁.baseCommit = w₂.baseCommit ∧ w₁.contextVersion = w₂.contextVersion) ∧
-    (adoptWinner arena chosenId = some next →
+    (ValidArena arena → adoptWinner arena chosenId = some next →
       next.status = .adopted ∧
       next.winnerId = some chosenId ∧
+      (next.workers.filter (fun w => decide (w.status = .winner))).length = 1 ∧
       (∀ w ∈ next.workers, w.workerId ≠ chosenId → w.status = .archived) ∧
       (∀ w ∈ next.workers, w.workerId = chosenId → w.status = .winner)) ∧
     (arena.status = .adopted → adoptWinner arena secondWinner = none) := by
@@ -503,8 +585,8 @@ theorem circuitBreakerAndArena_invariants
     exact all_open_returns_none circuits failed priorityOrder hAllNonClosed
   · intro hValid h₁ h₂
     exact arena_fairness_shared_snapshot arena w₁ w₂ hValid h₁ h₂
-  · intro hAdopt
-    exact adopt_produces_unique_winner arena next chosenId hAdopt
+  · intro hValid hAdopt
+    exact adopt_produces_unique_winner arena next chosenId hValid hAdopt
   · intro hAdopted
     exact adopted_arena_irreversible arena secondWinner hAdopted
 

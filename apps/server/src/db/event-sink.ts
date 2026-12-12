@@ -398,16 +398,17 @@ export class EventSink {
     );
     this.stmtUpdateThreadReminderTriggered = w.prepare(
       `UPDATE threads
-       SET status = 'idle', remind_at = NULL, remind_note = NULL,
+       SET status = CASE WHEN status = 'reminded' THEN 'idle' ELSE status END,
+           remind_at = NULL, remind_note = NULL,
            revision = revision + 1, updated_at = ?
        WHERE id = ?`,
     );
     this.stmtUpsertArena = w.prepare(
       `INSERT OR REPLACE INTO arenas
          (id, project_id, title, prompt, base_commit, context_version,
-          source_thread_id, source_seq, engines_json, worker_thread_ids_json,
-          status, winner_thread_id, dedup_key, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          context_snapshot_sha256, source_thread_id, source_seq, engines_json,
+          worker_thread_ids_json, status, winner_thread_id, dedup_key, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtUpsertEngineCircuit = w.prepare(
       `INSERT OR REPLACE INTO engine_circuits
@@ -1338,6 +1339,7 @@ export class EventSink {
       arena.prompt,
       arena.baseCommit,
       arena.contextVersion,
+      arena.contextSnapshotSha256 ?? null,
       arena.sourceThreadId,
       arena.sourceSeq,
       JSON.stringify(arena.engines),

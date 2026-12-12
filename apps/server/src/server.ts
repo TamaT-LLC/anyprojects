@@ -337,7 +337,7 @@ export async function startAnyProjectsServer(
             sessionManager.markWorkerFinishCalled(workerThreadId, turnId);
           });
           udsMcpServer.setWorkerPendingLaunchCallback((req) => {
-            sessionManager.registerPendingWorkerLaunch(req);
+            sessionManager.registerPendingWorkerLaunch(req, { persistToDb: false });
           });
         }
 
@@ -358,8 +358,6 @@ export async function startAnyProjectsServer(
           sessionManager.discardArena(commandId, payload),
         );
 
-        sessionManager.restorePendingWorkerLaunches({ promoteQueued: !safeMode.active });
-
         runtimeRefs.commandQueue = commandQueue;
         runtimeRefs.inboxScheduler = inboxScheduler;
         runtimeRefs.reminderScheduler = reminderScheduler;
@@ -372,6 +370,9 @@ export async function startAnyProjectsServer(
         if (udsMcpServer !== null) {
           await udsMcpServer.start();
         }
+
+        // Restore persisted worker queue / untrusted-approval waits only after listeners have bound cleanly
+        sessionManager.restorePendingWorkerLaunches({ promoteQueued: !safeMode.active });
 
         // Start wall-clock reminder evaluation immediately on boot (catches missed reminders after sleep/restart)
         reminderScheduler.start();

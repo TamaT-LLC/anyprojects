@@ -60,19 +60,19 @@ export type ParsedSlashCommand =
       readonly message: string;
     };
 
-const ENGINE_ALIASES: Readonly<Record<string, EngineId>> = {
-  claude: "claude",
-  codex: "codex",
-  antigravity: "antigravity",
-  agy: "antigravity",
-  grok: "grok",
-};
+const ENGINE_ALIASES: ReadonlyMap<string, EngineId> = new Map<string, EngineId>([
+  ["claude", "claude"],
+  ["codex", "codex"],
+  ["antigravity", "antigravity"],
+  ["agy", "antigravity"],
+  ["grok", "grok"],
+]);
 
 const VALID_ENGINE_LIST = ALL_ENGINE_IDS.join(", ");
 
 export function normalizeEngineToken(raw: string): EngineId | null {
   const key = raw.trim().toLowerCase();
-  return ENGINE_ALIASES[key] ?? null;
+  return ENGINE_ALIASES.get(key) ?? null;
 }
 
 interface TokenScanResult {
@@ -166,7 +166,7 @@ function parseBtwOrAsk(
 
     if (commandName === "btw" && token === "--from") {
       const valueTok = readNextToken(rest, nextIndex);
-      if (!valueTok) {
+      if (!valueTok || valueTok.token.startsWith("-")) {
         return {
           kind: "error",
           command: cmdLabel,
@@ -180,7 +180,7 @@ function parseBtwOrAsk(
 
     if (commandName === "btw" && token.startsWith("--from=")) {
       const rawVal = token.slice("--from=".length).trim();
-      if (rawVal.length === 0) {
+      if (rawVal.length === 0 || rawVal.startsWith("-")) {
         return {
           kind: "error",
           command: cmdLabel,
@@ -307,10 +307,16 @@ function parseArena(rest: string, startCursor: number): ParsedSlashCommand {
     };
   }
 
-  const rawEngines = enginesTok.token
-    .split(",")
-    .map((part) => part.trim())
-    .filter((part) => part.length > 0);
+  const rawParts = enginesTok.token.split(",").map((part) => part.trim());
+  if (rawParts.some((part) => part.length === 0)) {
+    return {
+      kind: "error",
+      command: "/arena",
+      message:
+        "Invalid empty engine in /arena list. Separate engines with commas and no spaces (e.g. /arena claude,codex <prompt>).",
+    };
+  }
+  const rawEngines = rawParts;
 
   const uniqueEngines: EngineId[] = [];
   for (const raw of rawEngines) {
@@ -337,6 +343,14 @@ function parseArena(rest: string, startCursor: number): ParsedSlashCommand {
   }
 
   const prompt = rest.slice(enginesTok.nextIndex).trim();
+  if (prompt.startsWith(",")) {
+    return {
+      kind: "error",
+      command: "/arena",
+      message:
+        "Invalid whitespace before comma in /arena engine list. Separate engines with commas and no spaces (e.g. /arena claude,codex,grok <prompt>).",
+    };
+  }
   if (prompt.length === 0) {
     return {
       kind: "error",

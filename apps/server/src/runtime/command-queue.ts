@@ -8,6 +8,7 @@ import type {
 import { ulid } from "ulid";
 import type { EventSink, EventSinkCommitResult } from "../db/event-sink.js";
 import type { MainDb } from "../db/main-db.js";
+import { normalizeBranchName } from "../git/worktree.js";
 import {
   decide,
   isTurnActive,
@@ -21,6 +22,10 @@ export interface EnqueueCommandInput {
   readonly commandId?: string;
   readonly command: Command;
   readonly source: CommandSource;
+  readonly beforeCommitHook?: (
+    nextState: OrchestratorState,
+    events: readonly DomainEvent[],
+  ) => void;
 }
 
 export interface ExecutedCommandResult {
@@ -276,10 +281,14 @@ export function normalizeClientCommand(
 
     case "StartArena": {
       const sourceThread = state.threads[payload.sourceThreadId];
-      const baseCommit =
-        sourceThread?.latestCheckpointRef ??
-        state.worktrees[payload.sourceThreadId]?.baseCommit ??
-        "";
+      const normalizedBaseBranch =
+        typeof payload.baseBranch === "string" ? normalizeBranchName(payload.baseBranch) : "";
+      const hasExplicitBaseBranch = normalizedBaseBranch.length > 0;
+      const baseCommit = hasExplicitBaseBranch
+        ? ""
+        : (sourceThread?.latestCheckpointRef ??
+          state.worktrees[payload.sourceThreadId]?.baseCommit ??
+          "");
       const contextVersion = state.sharedContextByProject[payload.projectId]?.overallVersion ?? 0;
       const workerThreadIds = payload.engines.map(() => nextId());
       const initialTurnIds = payload.engines.map(() => nextId());
@@ -300,7 +309,7 @@ export function normalizeClientCommand(
         initialTurnIds,
         initialUserMessageIds,
         taskIds,
-        ...(payload.baseBranch !== undefined ? { baseBranch: payload.baseBranch } : {}),
+        ...(hasExplicitBaseBranch ? { baseBranch: normalizedBaseBranch } : {}),
       };
     }
 
@@ -397,6 +406,7 @@ export class CommandQueue {
   private tail: Promise<void> = Promise.resolve();
   private rejectingExternal = false;
   private readonly listeners = new Set<CommandCommittedListener>();
+  private readonly adoptingThreads = new Set<string>();
 
   constructor(options: CommandQueueOptions) {
     this.mainDb = options.mainDb;
@@ -435,6 +445,92 @@ export class CommandQueue {
     };
   }
 
+  private assertThreadNotBeingAdopted(command: Command, state: OrchestratorState): void {
+    if (command.type === "SendPrompt" && this.adoptingThreads.has(command.threadId)) {
+      throw new OrchestratorError(
+        "THREAD_BUSY",
+        `Thread ${command.threadId} is currently being adopted as an Arena winner`,
+      );
+    }
+    if (command.type === "AcceptFailover") {
+      const suggestion = state.failoverSuggestions[command.suggestionId];
+      if (suggestion && this.adoptingThreads.has(suggestion.threadId)) {
+        throw new OrchestratorError(
+          "THREAD_BUSY",
+          `Thread ${suggestion.threadId} is currently being adopted as an Arena winner`,
+        );
+      }
+    }
+  }
+
+  /**
+   * Atomically verifies the Arena winner has no active turn and reserves its thread ID
+   * inside the serialized queue so no new turn can start until Git adoption settles.
+   */
+  reserveArenaWinner(
+    projectId: string,
+    arenaGroupId: string,
+    winnerThreadId: string,
+  ): Promise<() => void> {
+    const run = (): (() => void) => {
+      const arena = this.state.arenas[arenaGroupId];
+      if (!arena || arena.projectId !== projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Arena ${arenaGroupId} not found in project ${projectId}`,
+        );
+      }
+      if (arena.status === "adopted" || arena.winnerThreadId !== null) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Arena ${arena.id} has already been adopted (winner=${arena.winnerThreadId})`,
+        );
+      }
+      if (arena.status === "discarded") {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Arena ${arena.id} was discarded and cannot be adopted`,
+        );
+      }
+      if (!arena.workerThreadIds.includes(winnerThreadId)) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Thread ${winnerThreadId} is not a participant of arena ${arena.id}`,
+        );
+      }
+      const activeTurn = Object.values(this.state.turns).find(
+        (t) => t.threadId === winnerThreadId && isTurnActive(t.status),
+      );
+      if (activeTurn) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Cannot adopt Arena winner ${winnerThreadId} while turn ${activeTurn.id} is still active (${activeTurn.status})`,
+        );
+      }
+      if (this.adoptingThreads.has(winnerThreadId)) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Winner thread ${winnerThreadId} already has an adoption in progress`,
+        );
+      }
+      this.adoptingThreads.add(winnerThreadId);
+      let released = false;
+      return () => {
+        if (!released) {
+          released = true;
+          this.adoptingThreads.delete(winnerThreadId);
+        }
+      };
+    };
+
+    const nextPromise = this.tail.then(run, run);
+    this.tail = nextPromise.then(
+      () => undefined,
+      () => undefined,
+    );
+    return nextPromise;
+  }
+
   enqueue(input: EnqueueCommandInput): Promise<ExecutedCommandResult> {
     const run = (): ExecutedCommandResult => {
       if (input.source === "external" && this.rejectingExternal) {
@@ -443,6 +539,8 @@ export class CommandQueue {
           "Server is shutting down and not accepting new external commands",
         );
       }
+
+      this.assertThreadNotBeingAdopted(input.command, this.state);
 
       const commandId = input.commandId ?? this.nextId();
       const ts = this.now();
@@ -460,6 +558,11 @@ export class CommandQueue {
         events: decision.events,
         outboxEffects: decision.outboxEffects,
         now: ts,
+        ...(input.beforeCommitHook
+          ? {
+              beforeCommitHook: () => input.beforeCommitHook?.(decision.nextState, decision.events),
+            }
+          : {}),
       });
 
       if (!commitRes.duplicate) {
@@ -517,6 +620,7 @@ export class CommandQueue {
         this.nextId,
         this.getInflightMessagesForTurn,
       );
+      this.assertThreadNotBeingAdopted(command, this.state);
       const ts = this.now();
 
       const decision = decide(this.state, command, {

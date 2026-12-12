@@ -351,6 +351,7 @@ export interface ArenaGroup {
   readonly prompt: string;
   readonly baseCommit: string;
   readonly contextVersion: number;
+  readonly contextSnapshotSha256?: string | null;
   readonly sourceThreadId: string;
   readonly sourceSeq: number;
   readonly engines: readonly EngineId[];

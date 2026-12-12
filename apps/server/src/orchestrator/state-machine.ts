@@ -260,10 +260,13 @@ function findPrimaryCoordinatorThread(
   );
 }
 
-function countRunningWorkers(state: OrchestratorState, projectId: string): number {
+export function countRunningWorkers(state: OrchestratorState, projectId: string): number {
   let count = 0;
   for (const thread of Object.values(state.threads)) {
-    if (thread.projectId === projectId && thread.role === "worker" && thread.status === "running") {
+    if (thread.projectId !== projectId || thread.role !== "worker") {
+      continue;
+    }
+    if (thread.status === "running" || findActiveTurnForThread(state, thread.id) !== undefined) {
       count += 1;
     }
   }
@@ -1111,7 +1114,7 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
           ...state.threads,
           [existing.id]: {
             ...existing,
-            status: "idle",
+            status: existing.status === "reminded" ? "idle" : existing.status,
             remindAt: null,
             remindNote: null,
             revision: existing.revision + 1,
@@ -1399,6 +1402,34 @@ export function decide(
           effort: command.effort ?? null,
         },
       });
+      if (command.engine !== thread.preferredEngine) {
+        for (const suggestion of Object.values(state.failoverSuggestions)) {
+          if (
+            suggestion.projectId === command.projectId &&
+            suggestion.threadId === thread.id &&
+            suggestion.status === "pending"
+          ) {
+            events.push({
+              eventId: ctx.nextId(),
+              projectId: command.projectId,
+              repoId: null,
+              aggregateKind: "failover",
+              aggregateId: suggestion.id,
+              eventType: "FailoverResolved",
+              eventVersion: 1,
+              commandId: ctx.commandId,
+              createdAt: ctx.now,
+              payload: {
+                suggestion: {
+                  ...suggestion,
+                  status: "dismissed",
+                  resolvedAt: ctx.now,
+                },
+              },
+            });
+          }
+        }
+      }
       return finalizeDecision(state, events, outboxEffects);
     }
 
@@ -1513,6 +1544,30 @@ export function decide(
         },
         makeThreadStatusEvent(ctx, command.projectId, command.threadId, "running"),
       );
+
+      if (command.promoteTaskId) {
+        const task = state.tasks[command.promoteTaskId];
+        if (task && task.projectId === command.projectId && task.status === "queued") {
+          events.push({
+            eventId: ctx.nextId(),
+            projectId: command.projectId,
+            repoId: null,
+            aggregateKind: "task",
+            aggregateId: task.id,
+            eventType: "TaskUpserted",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: {
+              task: {
+                ...task,
+                status: "in_progress",
+                updatedAt: ctx.now,
+              },
+            },
+          });
+        }
+      }
 
       // Architecture Invariant 1: START_TURN is strictly at-most-once, NEVER idempotent.
       outboxEffects.push({
@@ -2412,6 +2467,12 @@ export function decide(
         throw new OrchestratorError(
           "NOT_FOUND",
           `Worker thread ${command.workerThreadId} not found in project ${command.projectId}`,
+        );
+      }
+      if (worker.readOnly === true) {
+        throw new OrchestratorError(
+          "FORBIDDEN",
+          "Read-only threads cannot propose context updates",
         );
       }
       const proposal: SharedContextProposal = {
@@ -3650,9 +3711,7 @@ export function decide(
       }
 
       const sourceTurnId =
-        command.sourceTurnId ??
-        findActiveTurnForThread(state, command.sourceThreadId)?.id ??
-        Object.values(state.turns).find((t) => t.threadId === command.sourceThreadId)?.id;
+        command.sourceTurnId ?? findActiveTurnForThread(state, command.sourceThreadId)?.id;
       const sourceTurn = sourceTurnId ? state.turns[sourceTurnId] : undefined;
       const isUntrusted =
         command.trustLevel === "untrusted" || sourceTurn?.trustLevel === "untrusted";
@@ -3670,6 +3729,9 @@ export function decide(
         prompt: command.prompt,
         baseCommit: command.baseCommit,
         contextVersion: command.contextVersion,
+        ...(command.contextSnapshotSha256
+          ? { contextSnapshotSha256: command.contextSnapshotSha256 }
+          : {}),
         sourceThreadId: command.sourceThreadId,
         sourceSeq: command.sourceSeq,
         engines: [...command.engines],
@@ -3928,6 +3990,13 @@ export function decide(
         throw new OrchestratorError(
           "NOT_FOUND",
           `Thread ${command.winnerThreadId} is not a participant of arena ${arena.id}`,
+        );
+      }
+      const winnerActiveTurn = findActiveTurnForThread(state, command.winnerThreadId);
+      if (winnerActiveTurn) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Cannot adopt Arena winner ${command.winnerThreadId} while turn ${winnerActiveTurn.id} is still active (${winnerActiveTurn.status})`,
         );
       }
 
@@ -4234,10 +4303,22 @@ export function decide(
           `Thread ${command.threadId} not found in project ${command.projectId}`,
         );
       }
-      if (thread.status !== "reminded" || thread.remindAt === null) {
+      if (thread.remindAt === null) {
         throw new OrchestratorError(
           "INVALID_STATE",
-          `Thread ${thread.id} is not in reminded state (status=${thread.status})`,
+          `Thread ${thread.id} does not have an active reminder (status=${thread.status})`,
+        );
+      }
+      if (
+        thread.status === "archived" ||
+        thread.status === "running" ||
+        thread.status === "awaiting_permission" ||
+        thread.status === "queued" ||
+        findActiveTurnForThread(state, thread.id) !== undefined
+      ) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Thread ${thread.id} cannot trigger reminder while ${thread.status}`,
         );
       }
       const triggeredAt = command.triggeredAt ?? ctx.now;
@@ -4266,6 +4347,7 @@ export function decide(
         payload: {
           threadId: thread.id,
           triggeredAt,
+          note: thread.remindNote ?? null,
         },
       });
 
@@ -4348,8 +4430,8 @@ export function decide(
       };
       const suggestedEngine = selectHealthyFallbackEngine(nextCircuits, command.engine);
 
-      // Opt-in automatic failover when healthy target exists
-      if (project.autoFailoverEnabled && suggestedEngine !== null) {
+      // Opt-in automatic failover when healthy target exists and thread is not archived
+      if (project.autoFailoverEnabled && suggestedEngine !== null && thread.status !== "archived") {
         const autoSuggestion: FailoverSuggestion = {
           id: command.suggestionId,
           projectId: command.projectId,
@@ -4505,6 +4587,21 @@ export function decide(
       }
       const prev = getEngineCircuitStatus(state.engineCircuits, command.engine);
       const nextState = command.state ?? "closed";
+      if (
+        nextState === "closed" &&
+        ((command.expectedOpenedAt !== undefined && prev.openedAt !== command.expectedOpenedAt) ||
+          (command.expectedConsecutiveQuotaErrors !== undefined &&
+            prev.consecutiveQuotaErrors !== command.expectedConsecutiveQuotaErrors))
+      ) {
+        return finalizeDecision(state, events, outboxEffects);
+      }
+      if (
+        nextState === "half_open" &&
+        command.expectedOpenedAt !== undefined &&
+        (prev.state !== "open" || prev.openedAt !== command.expectedOpenedAt)
+      ) {
+        return finalizeDecision(state, events, outboxEffects);
+      }
       const circuit: EngineCircuitStatus =
         nextState === "closed"
           ? {
@@ -4580,6 +4677,18 @@ export function decide(
         throw new OrchestratorError(
           "NOT_FOUND",
           `Thread ${suggestion.threadId} not found in project ${command.projectId}`,
+        );
+      }
+      if (thread.status === "archived") {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Cannot accept failover for archived thread ${thread.id}`,
+        );
+      }
+      if (thread.preferredEngine !== suggestion.failedEngine) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Failover suggestion ${suggestion.id} is stale: thread ${thread.id} already uses engine "${thread.preferredEngine}"`,
         );
       }
 

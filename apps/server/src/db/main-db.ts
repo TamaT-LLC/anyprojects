@@ -383,6 +383,7 @@ interface RawArenaRow {
   prompt: string;
   base_commit: string;
   context_version: number;
+  context_snapshot_sha256?: string | null;
   source_thread_id: string;
   source_seq: number;
   engines_json: string;
@@ -673,6 +674,7 @@ function mapArenaRow(row: RawArenaRow): ArenaGroup {
     prompt: row.prompt,
     baseCommit: row.base_commit,
     contextVersion: row.context_version,
+    ...(row.context_snapshot_sha256 ? { contextSnapshotSha256: row.context_snapshot_sha256 } : {}),
     sourceThreadId: row.source_thread_id,
     sourceSeq: row.source_seq,
     engines: parseStringArray(row.engines_json) as EngineId[],
@@ -755,6 +757,7 @@ export class MainDb {
     ensureColumn(this.writer, "threads", "read_only", "INTEGER NOT NULL DEFAULT 0");
     ensureColumn(this.writer, "threads", "remind_note", "TEXT");
     ensureColumn(this.writer, "arenas", "dedup_key", "TEXT");
+    ensureColumn(this.writer, "arenas", "context_snapshot_sha256", "TEXT");
 
     if (dbPath !== ":memory:") {
       this.reader = new Database(dbPath, { readonly: true, fileMustExist: true });
@@ -1509,6 +1512,41 @@ export class MainDb {
       .prepare(`SELECT * FROM tool_calls WHERE thread_id = ? ORDER BY ordinal ASC`)
       .all(threadId) as RawToolCallRow[];
     return rows.map(mapToolCall);
+  }
+
+  listThreadItemIdsUpToSeq(
+    projectId: string,
+    threadId: string,
+    maxSeq: number,
+  ): { readonly messageIds: ReadonlySet<string>; readonly toolCallIds: ReadonlySet<string> } {
+    const messageIds = new Set<string>();
+    const toolCallIds = new Set<string>();
+    const rows = this.reader
+      .prepare(
+        `SELECT event_type, payload_json
+         FROM event_log
+         WHERE project_id = ? AND seq <= ? AND event_type IN ('MessageStarted', 'ToolCallStarted')`,
+      )
+      .all(projectId, maxSeq) as Array<{ event_type: string; payload_json: string }>;
+    for (const row of rows) {
+      try {
+        const payload = JSON.parse(row.payload_json) as {
+          item?: { id?: unknown; threadId?: unknown };
+        };
+        const item = payload?.item;
+        if (!item || typeof item.id !== "string" || item.threadId !== threadId) {
+          continue;
+        }
+        if (row.event_type === "MessageStarted") {
+          messageIds.add(item.id);
+        } else if (row.event_type === "ToolCallStarted") {
+          toolCallIds.add(item.id);
+        }
+      } catch {
+        // ignore malformed historical event rows
+      }
+    }
+    return { messageIds, toolCallIds };
   }
 
   listTurnsForThread(threadId: string): Turn[] {

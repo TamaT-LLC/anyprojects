@@ -41,6 +41,23 @@ export type ReminderPreset = "15m" | "1h" | "tomorrow_9am";
 const FIFTEEN_MINUTES_MS = 15 * 60 * 1000;
 const ONE_HOUR_MS = 60 * 60 * 1000;
 
+export function resolveEffectiveCircuitState(
+  circuit: EngineCircuitStatus | undefined,
+  nowMs = Date.now(),
+): CircuitBreakerState {
+  if (!circuit) {
+    return "closed";
+  }
+  if (
+    circuit.state === "open" &&
+    circuit.cooldownUntil !== null &&
+    nowMs >= circuit.cooldownUntil
+  ) {
+    return "half_open";
+  }
+  return circuit.state;
+}
+
 export function computeReminderTimestamp(preset: ReminderPreset, nowMs = Date.now()): number {
   switch (preset) {
     case "15m":
@@ -146,9 +163,10 @@ export function RightInspector(props: RightInspectorProps) {
     if (!project || !props.isConnected) {
       return;
     }
-    const trimmed = setupScriptDraft().trim();
+    const raw = setupScriptDraft();
+    const isBlank = raw.trim().length === 0;
     props.onUpdateProjectSettings({
-      worktreeSetupScript: trimmed.length > 0 ? trimmed : null,
+      worktreeSetupScript: isBlank ? null : raw,
     });
   };
 
@@ -494,7 +512,7 @@ export function RightInspector(props: RightInspectorProps) {
                     <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
                       Remind Later
                     </span>
-                    <Show when={worker().status === "reminded"}>
+                    <Show when={worker().remindAt !== null}>
                       <span class="rounded-full border border-violet-500/35 bg-violet-500/15 px-2 py-0.5 font-mono text-[10px] text-violet-300">
                         {formatReminderTime(worker().remindAt)}
                       </span>
@@ -502,7 +520,7 @@ export function RightInspector(props: RightInspectorProps) {
                   </div>
 
                   <Show
-                    when={worker().status !== "reminded"}
+                    when={worker().remindAt === null}
                     fallback={
                       <button
                         type="button"
@@ -582,7 +600,8 @@ export function RightInspector(props: RightInspectorProps) {
                 <For each={ALL_ENGINE_IDS}>
                   {(engineId) => {
                     const circuit = () => props.engineCircuits[engineId];
-                    const circuitState = (): CircuitBreakerState => circuit()?.state ?? "closed";
+                    const circuitState = (): CircuitBreakerState =>
+                      resolveEffectiveCircuitState(circuit());
                     return (
                       <div
                         data-circuit-engine={engineId}
@@ -624,11 +643,13 @@ export function RightInspector(props: RightInspectorProps) {
                       aria-label="Auto-failover"
                       checked={project().autoFailoverEnabled}
                       disabled={!props.isConnected}
-                      onChange={(ev) =>
+                      onChange={(ev) => {
+                        const nextValue = ev.currentTarget.checked;
+                        ev.currentTarget.checked = project().autoFailoverEnabled;
                         props.onUpdateProjectSettings({
-                          autoFailoverEnabled: ev.currentTarget.checked,
-                        })
-                      }
+                          autoFailoverEnabled: nextValue,
+                        });
+                      }}
                       class="rounded border-zinc-700 bg-zinc-950 accent-sky-500"
                     />
                   </label>
@@ -639,16 +660,16 @@ export function RightInspector(props: RightInspectorProps) {
                     >
                       Worktree Setup Script
                     </label>
-                    <div class="flex items-center gap-1.5">
-                      <input
+                    <div class="flex items-start gap-1.5">
+                      <textarea
                         id="project-worktree-setup-script"
-                        type="text"
+                        rows={2}
                         aria-label="Worktree Setup Script"
                         placeholder="e.g. cp .env.example .env && pnpm install --offline"
                         value={setupScriptDraft()}
                         disabled={!props.isConnected}
                         onInput={(ev) => setSetupScriptDraft(ev.currentTarget.value)}
-                        class="min-w-0 flex-1 rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder-zinc-600 outline-none focus:border-sky-500 disabled:opacity-50"
+                        class="min-w-0 flex-1 resize-y rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder-zinc-600 outline-none focus:border-sky-500 disabled:opacity-50"
                       />
                       <button
                         type="submit"
