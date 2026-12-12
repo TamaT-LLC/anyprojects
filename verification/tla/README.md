@@ -1,6 +1,6 @@
 # Layer 2: TLA+ & Statechart モデル検査 (`verification/tla`)
 
-AnyProjects の非同期オーケストレーション・Outbox 配送・障害リカバリ・WebSocket ゼロフリッカー同期プロトコルを TLA+ (TLC) で全状態網羅検査し、`tools/statechart/statechart` により人間がレビュー可能な Mermaid 状態遷移図 (`out/chart.mmd`) と検査レポート (`out/report.md`) をゼロドリフトで維持する層です。
+AnyProjects の非同期オーケストレーション・Outbox 配送・障害リカバリ・WebSocket ゼロフリッカー同期・Phase 3 Coordinator Durable Inbox / Turn Scheduler プロトコルを TLA+ (TLC) で全状態網羅検査し、`tools/statechart/statechart` により人間がレビュー可能な Mermaid 状態遷移図 (`out/chart.mmd`) と検査レポート (`out/report.md`) をゼロドリフトで維持する層です。
 
 ---
 
@@ -10,6 +10,7 @@ AnyProjects の非同期オーケストレーション・Outbox 配送・障害�
 | :--------------------- | :--------------------------------------------------------------------------------------------- | :--------------------: | :------------------------------------------------------------------------: | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **TurnOutboxRecovery** | [`turn-outbox-recovery/TurnOutboxRecovery.tla`](./turn-outbox-recovery/TurnOutboxRecovery.tla) | 44 状態 / 81 ステップ  | [`out/chart.mmd`](./turn-outbox-recovery/out/chart.mmd) (13 状態・27 矢印) | Phase 1 ターン状態機械 (`requested -> dispatched -> streaming -> completed \| failed \| interrupted`)、`at-most-once` `START_TURN` Outbox、非同期 Permission ライフサイクル、`CancelTurn`、任意タイミング障害 (`#15` 送信前クラッシュ含む) と 7 ステップ起動時リカバリ                      |
 | **WsZeroFlickerSync**  | [`ws-zero-flicker-sync/WsZeroFlickerSync.tla`](./ws-zero-flicker-sync/WsZeroFlickerSync.tla)   | 95 状態 / 198 ステップ | [`out/chart.mmd`](./ws-zero-flicker-sync/out/chart.mmd) (10 状態・22 矢印) | WebSocket サーバー不変条件 I1–I5、`prevSeq` ギャップ検知→再購読、`off > have` ストリームギャップ検知→再購読、UTF-16 オフセット冪等追記 (`computeStreamAppend`)、完了前末尾フラッシュ・完了後ストリーム遮断、切断→`stream.reset` / `snapshot` 復旧、長不一致時の `requestBody` / `body` 修復 |
+| **CoordinatorInboxScheduler** | [`coordinator-inbox-scheduler/CoordinatorInboxScheduler.tla`](./coordinator-inbox-scheduler/CoordinatorInboxScheduler.tla) | 110 状態 / 312 ステップ | [`out/chart.mmd`](./coordinator-inbox-scheduler/out/chart.mmd) (9 状態・23 矢印) | Phase 3 Coordinator Durable Inbox (`none \| pending_wake \| pending_nowake \| delivered`) と Turn Scheduler (`idle \| running_user \| running_system`)、`running_system` 中のユーザー割込 (`session/cancel` + 配送中 inbox の `pending_wake` 再キュー + 統合ユーザーターン即起動)、`running_user` 中の後続ユーザー発話キュー、連続自律ターン上限 `MaxAutonomousTurns` による `autonomousPaused` 暴走防止と人間再開リセット、Worker `finish` 自動催促（最大 1 回 → `needs_input` エスカレーション） |
 
 いずれのモデルも到達状態数は `statechart` の上限（500 状態）以内に収めており、終端アクション `Done` に非終端状態を含めずに TLC の標準デッドロック検査 (`NoDeadlock`) を有効化しています。
 
@@ -36,6 +37,16 @@ AnyProjects の非同期オーケストレーション・Outbox 配送・障害�
 - **`CompletedTextExactMatch`** (`INVARIANT`, I3/I5): クライアントが `completed` に確定し本文修復待ちでないとき、クライアント本文がサーバーの Durable 確定本文と 1 文字の狂いもなく一致すること。
 - **`NoDeadlock`** (TLC 標準): 切断・ギャップ・修復待ちを含む任意の非終端状態から必ず同期完了へ進行できること。
 - **`ServerMonotonicProgress`** (`PROPERTY`, `[][...]_vars`): サーバーの `srvSeq`・`srvLen` は単調非減少であり、`completed` 到達後は状態・本文長ともに不変であること。
+
+### 2.3 `CoordinatorInboxScheduler`
+
+- **`TypeOK`** (`INVARIANT`): Coordinator ターン状態・inbox 状態・割込/キュー状態・連続自律ターン数・一時停止状態・Worker 状態および催促回数がすべて有限ドメイン内に収まること。
+- **`SingleActiveCoordinatorTurn`** (`INVARIANT`): Coordinator の同時稼働ターン数は常に `<= 1` であり、`idle` と稼働数 `0`、`running_user` / `running_system` と稼働数 `1` が厳密一致すること（`running_user` 中の後続ユーザー発話は二重起動せず待機キューへ積む）。
+- **`AutonomousTurnsBounded`** (`INVARIANT`): ユーザー発話を挟まない連続自律システムターン数が常に `<= MaxAutonomousTurns` であり、`autonomousPaused` は上限到達かつ `idle`・`pending_wake` 待機時にのみ成立し、`running_user` では常にカウンタ `0`・非一時停止であること。
+- **`NoLostDeliveredInboxOnCancel`** (`INVARIANT`): 未完了 inbox 項目はターン正常完了前に決して消失せず、`running_system` へのユーザー割込キャンセル時は配送中だった inbox 項目が必ず `pending_wake` に再キューされて直後の統合ユーザーターンへ引き継がれること。
+- **`WorkerNudgeAtMostOnce`** (`INVARIANT`): `finish` 未呼出の Worker に対する自動催促（`finish_nudge`）は最大 1 回（`workerNudges <= 1`）に制限され、再失敗時は再催促せず `needs_input` へエスカレーションすること。
+- **`NoDeadlock`** (TLC 標準): `autonomousPaused`・割込再キュー待ち・稼働中ターン・未完了 Worker を `Done` に一切含めず、すべての非終端状態から必ず有効な遷移が存在すること。
+- **`PausedRequiresHumanToResume`** (`PROPERTY`, `[][...]_vars`): `autonomousPaused` 中は自律システムターンへ直接遷移できず、一時停止解除には人間による再開またはユーザーターン起動による連続カウンタ `0` リセットが必須であること。併せて、システムターン割込キャンセル時の `pending_wake` 再キューおよび Worker 催促回数の単調非減少を保証する。
 
 ---
 

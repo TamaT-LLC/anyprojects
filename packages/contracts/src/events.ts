@@ -1,17 +1,24 @@
 import type {
   AggregateKind,
+  CoordinatorInboxItem,
+  CoordinatorViolation,
   MessageItem,
   Permission,
   PermissionDecision,
   Project,
   ProjectRepository,
   PullRequestInfo,
+  SharedContextDoc,
+  SharedContextEntry,
+  SharedContextProposal,
+  TaskItem,
   Thread,
   ThreadConflictInfo,
   ThreadStatus,
   ThreadWorktreeInfo,
   ToolCallItem,
   Turn,
+  WorkerFinishStatus,
 } from "./domain.js";
 import type { EngineErrorKind, EngineId } from "./engines.js";
 
@@ -237,6 +244,114 @@ export type PullRequestCreatedEvent = DomainEventBase<
   }
 >;
 
+export type TaskUpsertedEvent = DomainEventBase<
+  "TaskUpserted",
+  {
+    readonly task: TaskItem;
+  }
+>;
+
+export type WorkerFinishedEvent = DomainEventBase<
+  "WorkerFinished",
+  {
+    readonly threadId: string;
+    readonly turnId: string | null;
+    readonly status: WorkerFinishStatus;
+    readonly summary: string;
+    readonly nextSteps: string | null;
+    readonly revision: number;
+  }
+>;
+
+export type WorkerCheckpointRecordedEvent = DomainEventBase<
+  "WorkerCheckpointRecorded",
+  {
+    readonly threadId: string;
+    readonly turnId: string | null;
+    readonly summary: string;
+    readonly nextSteps: string;
+    readonly revision: number;
+  }
+>;
+
+export type SharedContextDocUpdatedEvent = DomainEventBase<
+  "SharedContextDocUpdated",
+  {
+    readonly doc: SharedContextDoc;
+    readonly overallVersion: number;
+  }
+>;
+
+export type SharedContextEntryAppendedEvent = DomainEventBase<
+  "SharedContextEntryAppended",
+  {
+    readonly entry: SharedContextEntry;
+    readonly docVersion: number;
+    readonly overallVersion: number;
+  }
+>;
+
+export type SharedContextProposalUpsertedEvent = DomainEventBase<
+  "SharedContextProposalUpserted",
+  {
+    readonly proposal: SharedContextProposal;
+  }
+>;
+
+export type InboxItemEnqueuedEvent = DomainEventBase<
+  "InboxItemEnqueued",
+  {
+    readonly item: CoordinatorInboxItem;
+    readonly supersededItemIds: readonly string[];
+    readonly pendingCount: number;
+  }
+>;
+
+export type InboxBatchDeliveredEvent = DomainEventBase<
+  "InboxBatchDelivered",
+  {
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly itemIds: readonly string[];
+    readonly pendingCount: number;
+  }
+>;
+
+export type InboxBatchRequeuedEvent = DomainEventBase<
+  "InboxBatchRequeued",
+  {
+    readonly threadId: string;
+    readonly deliveredTurnId: string;
+    readonly itemIds: readonly string[];
+    readonly pendingCount: number;
+  }
+>;
+
+export type AutonomousLoopPausedEvent = DomainEventBase<
+  "AutonomousLoopPaused",
+  {
+    readonly threadId: string;
+    readonly consecutiveTurns: number;
+    readonly maxAutonomousTurns: number;
+    readonly reason: string;
+  }
+>;
+
+export type AutonomousLoopResumedEvent = DomainEventBase<
+  "AutonomousLoopResumed",
+  {
+    readonly threadId: string | null;
+    readonly consecutiveTurns: number;
+  }
+>;
+
+export type CoordinatorViolationRecordedEvent = DomainEventBase<
+  "CoordinatorViolationRecorded",
+  {
+    readonly violation: CoordinatorViolation;
+  }
+>;
+
 export type DomainEvent =
   | ProjectCreatedEvent
   | ThreadCreatedEvent
@@ -260,7 +375,19 @@ export type DomainEvent =
   | WorktreeCreatedEvent
   | WorktreeRemovedEvent
   | ConflictsUpdatedEvent
-  | PullRequestCreatedEvent;
+  | PullRequestCreatedEvent
+  | TaskUpsertedEvent
+  | WorkerFinishedEvent
+  | WorkerCheckpointRecordedEvent
+  | SharedContextDocUpdatedEvent
+  | SharedContextEntryAppendedEvent
+  | SharedContextProposalUpsertedEvent
+  | InboxItemEnqueuedEvent
+  | InboxBatchDeliveredEvent
+  | InboxBatchRequeuedEvent
+  | AutonomousLoopPausedEvent
+  | AutonomousLoopResumedEvent
+  | CoordinatorViolationRecordedEvent;
 
 export type OutboxEffect =
   | {
@@ -284,6 +411,7 @@ export type OutboxEffect =
         readonly threadId: string;
         readonly repoId: string;
         readonly baseBranch: string;
+        readonly detached?: boolean;
       };
     }
   | {

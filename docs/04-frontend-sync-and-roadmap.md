@@ -69,11 +69,11 @@
 - [x] Repo 単位 `Semaphore(1)` 付き `GitWorktreeService` と、変更ファイル交差フィルタ付き `git merge-tree --write-tree` 未コミット込み競合検知
 - [x] Web Worker Shiki ベースの Diff Viewer と UI からの `gh pr create` 連携
 
-### Phase 3: Coordinator Inbox・ロール別 MCP・Shared Context・Task Board
-- [ ] `stdio <-> UDS (0600)` MCP ブリッジ実装（Coordinator 11ツール ＋ Worker 4ツール、capability token 認可、auto-allow）
-- [ ] Coordinator 4層 Read-Only 防御（detached HEAD 専用 worktree 含む）と Worker `finish` 未呼出時の自動催促ターン
-- [ ] `coordinator_inbox` スケジューラ（デバウンスバッチ、System ターン中のユーザー発話自動 cancel 割り込み、自律ターン上限ガード）
-- [ ] SQLite 正本の Shared Context UI（`append_entry` / `replace_section` / `propose_context_update` 承認フロー）と Shared Task Board カンバン UI
+### Phase 3: Coordinator Inbox・ロール別 MCP・Shared Context・Task Board【完了】
+- [x] `stdio <-> UDS (0600)` MCP ブリッジ実装（Coordinator 11ツール ＋ Worker 4ツール、capability token 認可、auto-allow）
+- [x] Coordinator 4層 Read-Only 防御（detached HEAD 専用 worktree 含む）と Worker `finish` 未呼出時の自動催促ターン
+- [x] `coordinator_inbox` スケジューラ（デバウンスバッチ、System ターン中のユーザー発話自動 cancel 割り込み、自律ターン上限ガード）
+- [x] SQLite 正本の Shared Context UI（`append_entry` / `replace_section` / `propose_context_update` 承認フロー）と Shared Task Board カンバン UI
 
 ### Phase 4: `/btw`・`/fork` Arena・Reminders・Quota Failover
 - [ ] Brief Packet による `/btw` 直接起動・`btwChip` UI・read-only 即答バリアント

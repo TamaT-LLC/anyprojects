@@ -1,0 +1,548 @@
+import type {
+  ClientCommandPayload,
+  CoordinatorInboxItem,
+  InboxNotificationPointer,
+  TrustLevel,
+} from "@anyprojects/contracts";
+import { ulid } from "ulid";
+import type { MainDb } from "../db/main-db.js";
+import { isTurnActive } from "../orchestrator/state-machine.js";
+import type { CommandQueue, ExecutedCommandResult } from "./command-queue.js";
+
+export const DEFAULT_INBOX_DEBOUNCE_MS = 500;
+export const RESPOND_TO_USER_FIRST_DIRECTIVE =
+  "Respond to the user first. Address the user's message directly before acting on the pending inbox notifications.";
+
+export interface InboxSchedulerOptions {
+  readonly mainDb: MainDb;
+  readonly commandQueue: CommandQueue;
+  /** Debounce window before launching an autonomous inbox batch turn (default: 500ms). */
+  readonly debounceMs?: number;
+  /** Optional hook waiting for a cancelled ACP turn to settle before launching the interrupting turn. */
+  readonly waitForTurnSettled?: (threadId: string, timeoutMs?: number) => Promise<void>;
+  readonly nextId?: () => string;
+}
+
+interface QueuedUserPrompt {
+  readonly commandId: string;
+  readonly payload: Extract<ClientCommandPayload, { type: "SendPrompt" }>;
+  readonly resolve: (result: ExecutedCommandResult) => void;
+  readonly reject: (error: unknown) => void;
+}
+
+/**
+ * Formats a pointer summary object for `_pendingNotifications` piggybacking and turn preambles.
+ */
+export function buildInboxPointer(item: CoordinatorInboxItem): InboxNotificationPointer {
+  return {
+    id: item.id,
+    kind: item.kind,
+    refId: item.refId,
+    refRev: item.refRev,
+    wakes: item.wakes,
+    ...(item.summary !== undefined ? { summary: item.summary } : {}),
+  };
+}
+
+export function formatInboxPointerLine(item: CoordinatorInboxItem): string {
+  const summarySuffix = item.summary ? `: ${item.summary}` : "";
+  return `- [${item.kind}] ref=${item.refId} (rev=${item.refRev})${summarySuffix}`;
+}
+
+/**
+ * Coordinator Durable Inbox Scheduler implementing docs/02-backend-and-data-spec.md §5:
+ * - Idle + wakes=0 -> stays pending, no turn.
+ * - Idle + wakes=1 -> configurable debounce (default 500ms) -> batch all pending items into one inbox turn.
+ * - Idle + user message -> immediate merge with all pending items (no debounce).
+ * - Running (triggerKind !== "user") + user message -> CancelTurn + RequeueInboxBatch + immediate merged
+ *   user turn with "Respond to the user first" directive.
+ * - Running (triggerKind === "user") + user message -> queued and launched immediately on turn completion.
+ * - Autonomous guard -> halts auto-wake when autonomousTurnsSinceUser >= maxAutonomousTurns until user resume.
+ */
+export class InboxScheduler {
+  private readonly mainDb: MainDb;
+  private readonly commandQueue: CommandQueue;
+  private readonly debounceMs: number;
+  private waitForTurnSettled: ((threadId: string, timeoutMs?: number) => Promise<void>) | undefined;
+  private readonly nextId: () => string;
+
+  private readonly debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly queuedUserPrompts = new Map<string, QueuedUserPrompt[]>();
+  private readonly priorityDirectiveByTurn = new Map<string, string>();
+  private readonly turnDeliveryPromises = new Map<string, Promise<void>>();
+  private readonly flushingThreads = new Set<string>();
+  private readonly unsubscribeQueue: () => void;
+  private closed = false;
+
+  constructor(options: InboxSchedulerOptions) {
+    this.mainDb = options.mainDb;
+    this.commandQueue = options.commandQueue;
+    this.debounceMs = options.debounceMs ?? DEFAULT_INBOX_DEBOUNCE_MS;
+    this.waitForTurnSettled = options.waitForTurnSettled;
+    this.nextId = options.nextId ?? (() => ulid());
+
+    this.unsubscribeQueue = this.commandQueue.onCommitted((result) => {
+      this.handleCommittedCommand(result);
+    });
+  }
+
+  setWaitForTurnSettled(handler: (threadId: string, timeoutMs?: number) => Promise<void>): void {
+    this.waitForTurnSettled = handler;
+  }
+
+  /**
+   * Returns any priority directive (e.g., "Respond to the user first.") attached to a turn.
+   */
+  consumePriorityDirective(turnId: string): string | null {
+    const value = this.priorityDirectiveByTurn.get(turnId) ?? null;
+    if (value !== null) {
+      this.priorityDirectiveByTurn.delete(turnId);
+    }
+    return value;
+  }
+
+  /**
+   * Ensures any in-flight `DeliverInboxBatch` for `turnId` has committed before prompt composition.
+   */
+  async waitForTurnDelivery(turnId: string): Promise<void> {
+    const pending = this.turnDeliveryPromises.get(turnId);
+    if (pending) {
+      await pending;
+    }
+  }
+
+  /**
+   * Lists pending inbox pointer summaries for piggybacking on Coordinator MCP tool responses (`_pendingNotifications`).
+   */
+  getPendingNotificationPointers(threadId: string): InboxNotificationPointer[] {
+    const state = this.commandQueue.getState();
+    const pending = Object.values(state.inboxItems)
+      .filter((item) => item.threadId === threadId && item.status === "pending")
+      .sort((a, b) => a.createdSeq - b.createdSeq);
+    return pending.map(buildInboxPointer);
+  }
+
+  /**
+   * Formats delivered inbox pointer lines for a specific turn (used by `SessionManager.composePromptForTurn`).
+   */
+  getInboxLinesForTurn(threadId: string, turnId: string): string[] {
+    const state = this.commandQueue.getState();
+    const delivered = Object.values(state.inboxItems)
+      .filter(
+        (item) =>
+          item.threadId === threadId &&
+          item.status === "delivered" &&
+          item.deliveredTurnId === turnId,
+      )
+      .sort((a, b) => a.createdSeq - b.createdSeq);
+
+    if (delivered.length > 0) {
+      return delivered.map(formatInboxPointerLine);
+    }
+    return this.mainDb.listPendingInboxLines(threadId);
+  }
+
+  /**
+   * Routes a user `SendPrompt` targeting a Coordinator thread through the §5 scheduler rules.
+   */
+  async handleCoordinatorUserPrompt(
+    commandId: string,
+    payload: Extract<ClientCommandPayload, { type: "SendPrompt" }>,
+  ): Promise<ExecutedCommandResult> {
+    const { projectId, threadId } = payload;
+    this.clearDebounceTimer(threadId);
+
+    const state = this.commandQueue.getState();
+    const activeTurn = Object.values(state.turns).find(
+      (t) => t.threadId === threadId && isTurnActive(t.status),
+    );
+
+    // Case 1: Idle -> immediately merge all pending inbox items with the user message (no debounce)
+    if (!activeTurn) {
+      return this.dispatchUserPromptWithPendingInbox(commandId, payload, null);
+    }
+
+    // Case 2: Running system/autonomous turn -> cancel it, requeue its delivered inbox items,
+    // and immediately launch a merged user turn with "Respond to the user first".
+    if (activeTurn.triggerKind !== "user") {
+      await this.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "CancelTurn",
+          projectId,
+          threadId,
+          turnId: activeTurn.id,
+          reason: "interrupted_by_user_message",
+        },
+      });
+
+      await this.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "RequeueInboxBatch",
+          projectId,
+          threadId,
+          deliveredTurnId: activeTurn.id,
+        },
+      });
+
+      if (this.waitForTurnSettled) {
+        await this.waitForTurnSettled(threadId, 1_500);
+      }
+
+      return this.dispatchUserPromptWithPendingInbox(
+        commandId,
+        payload,
+        RESPOND_TO_USER_FIRST_DIRECTIVE,
+      );
+    }
+
+    // Case 3: Running user turn -> queue behind active user turn and launch immediately upon completion
+    return new Promise<ExecutedCommandResult>((resolve, reject) => {
+      const queue = this.queuedUserPrompts.get(threadId) ?? [];
+      queue.push({ commandId, payload, resolve, reject });
+      this.queuedUserPrompts.set(threadId, queue);
+    });
+  }
+
+  /**
+   * Forces an immediate evaluation of pending inbox items for `threadId` (useful for deterministic tests).
+   */
+  async flushInboxNow(projectId: string, threadId: string): Promise<ExecutedCommandResult | null> {
+    this.clearDebounceTimer(threadId);
+    return this.tryDispatchAutonomousInboxTurn(projectId, threadId);
+  }
+
+  close(): void {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    for (const timer of this.debounceTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.debounceTimers.clear();
+    for (const queue of this.queuedUserPrompts.values()) {
+      for (const entry of queue) {
+        entry.reject(new Error("InboxScheduler closed before queued user prompt could run"));
+      }
+    }
+    this.queuedUserPrompts.clear();
+    this.priorityDirectiveByTurn.clear();
+    this.turnDeliveryPromises.clear();
+    this.unsubscribeQueue();
+  }
+
+  private async dispatchUserPromptWithPendingInbox(
+    commandId: string,
+    payload: Extract<ClientCommandPayload, { type: "SendPrompt" }>,
+    priorityDirective: string | null,
+  ): Promise<ExecutedCommandResult> {
+    const turnId = payload.turnId ?? this.nextId();
+    if (priorityDirective) {
+      this.priorityDirectiveByTurn.set(turnId, priorityDirective);
+    }
+
+    const pendingIds = this.getPendingInboxIds(payload.threadId);
+
+    // Prepare delivery gate BEFORE enqueueing SendPrompt so SessionManager waits for DeliverInboxBatch
+    let resolveDelivery!: () => void;
+    if (pendingIds.length > 0) {
+      const gate = new Promise<void>((res) => {
+        resolveDelivery = res;
+      });
+      this.turnDeliveryPromises.set(turnId, gate);
+    }
+
+    try {
+      const sendResult = await this.commandQueue.enqueue({
+        commandId,
+        source: "external",
+        command: {
+          type: "SendPrompt",
+          projectId: payload.projectId,
+          threadId: payload.threadId,
+          turnId,
+          userMessageId: payload.userMessageId,
+          text: payload.text,
+          triggerKind: "user",
+          trustLevel: "trusted",
+        },
+      });
+
+      if (pendingIds.length > 0) {
+        try {
+          await this.commandQueue.enqueue({
+            source: "runtime",
+            command: {
+              type: "DeliverInboxBatch",
+              projectId: payload.projectId,
+              threadId: payload.threadId,
+              turnId,
+              itemIds: pendingIds,
+              triggerKind: "user",
+            },
+          });
+        } finally {
+          resolveDelivery();
+          this.turnDeliveryPromises.delete(turnId);
+        }
+      }
+
+      return sendResult;
+    } catch (err) {
+      if (pendingIds.length > 0) {
+        resolveDelivery();
+        this.turnDeliveryPromises.delete(turnId);
+      }
+      this.priorityDirectiveByTurn.delete(turnId);
+      throw err;
+    }
+  }
+
+  private getPendingInboxItems(threadId: string): CoordinatorInboxItem[] {
+    const state = this.commandQueue.getState();
+    return Object.values(state.inboxItems)
+      .filter((item) => item.threadId === threadId && item.status === "pending")
+      .sort((a, b) => a.createdSeq - b.createdSeq);
+  }
+
+  private getPendingInboxIds(threadId: string): string[] {
+    return this.getPendingInboxItems(threadId).map((item) => item.id);
+  }
+
+  private clearDebounceTimer(threadId: string): void {
+    const existing = this.debounceTimers.get(threadId);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      this.debounceTimers.delete(threadId);
+    }
+  }
+
+  private handleCommittedCommand(result: ExecutedCommandResult): void {
+    if (this.closed) {
+      return;
+    }
+
+    for (const event of result.events) {
+      if (event.eventType === "InboxItemEnqueued") {
+        const { item } = event.payload;
+        if (item.wakes) {
+          this.scheduleOrEvaluateCoordinator(event.projectId, item.threadId);
+        }
+      } else if (
+        event.eventType === "TurnCompleted" ||
+        event.eventType === "TurnFailed" ||
+        event.eventType === "TurnInterrupted"
+      ) {
+        const thread = result.state.threads[event.payload.threadId];
+        if (thread?.role === "coordinator") {
+          this.onCoordinatorIdle(event.projectId, thread.id);
+        }
+      } else if (event.eventType === "AutonomousLoopResumed") {
+        const coord =
+          (event.payload.threadId ? result.state.threads[event.payload.threadId] : undefined) ??
+          Object.values(result.state.threads).find(
+            (t) => t.projectId === event.projectId && t.role === "coordinator",
+          );
+        if (coord) {
+          this.scheduleOrEvaluateCoordinator(event.projectId, coord.id);
+        }
+      }
+    }
+  }
+
+  private onCoordinatorIdle(projectId: string, threadId: string): void {
+    if (this.closed) {
+      return;
+    }
+
+    // Drain any queued user message first (no debounce)
+    const queue = this.queuedUserPrompts.get(threadId);
+    if (queue && queue.length > 0) {
+      const next = queue.shift();
+      if (queue.length === 0) {
+        this.queuedUserPrompts.delete(threadId);
+      }
+      if (next) {
+        void this.dispatchUserPromptWithPendingInbox(next.commandId, next.payload, null).then(
+          next.resolve,
+          next.reject,
+        );
+        return;
+      }
+    }
+
+    // Otherwise check if waking pending inbox items arrived during the turn
+    this.scheduleOrEvaluateCoordinator(projectId, threadId);
+  }
+
+  private scheduleOrEvaluateCoordinator(projectId: string, threadId: string): void {
+    if (this.closed) {
+      return;
+    }
+
+    const state = this.commandQueue.getState();
+    const thread = state.threads[threadId];
+    if (thread?.role !== "coordinator") {
+      return;
+    }
+
+    const activeTurn = Object.values(state.turns).find(
+      (t) => t.threadId === threadId && isTurnActive(t.status),
+    );
+    if (activeTurn) {
+      // Coordinator is busy; pending items will be piggybacked on MCP tool responses
+      // and evaluated again as soon as the active turn completes.
+      return;
+    }
+
+    const pending = this.getPendingInboxItems(threadId);
+    if (!pending.some((item) => item.wakes)) {
+      return;
+    }
+
+    // Autonomous guard: do not auto-wake when consecutive non-user turns >= max_autonomous_turns
+    const project = state.projects[projectId];
+    const maxTurns = project?.maxAutonomousTurns ?? 6;
+    const consecutive = state.autonomousTurnsSinceUserByProject[projectId] ?? 0;
+    const alreadyPaused = state.autonomousPausedByProject[projectId] ?? false;
+
+    if (alreadyPaused) {
+      return;
+    }
+    if (consecutive >= maxTurns) {
+      void this.commandQueue
+        .enqueue({
+          source: "runtime",
+          command: {
+            type: "PauseAutonomousLoop",
+            projectId,
+            threadId,
+            consecutiveTurns: consecutive,
+            reason: `Autonomous turn limit reached (${consecutive}/${maxTurns}); awaiting user confirmation`,
+          },
+        })
+        .catch(() => undefined);
+      return;
+    }
+
+    // Open (or keep open) the debounce window
+    if (this.debounceTimers.has(threadId)) {
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      this.debounceTimers.delete(threadId);
+      void this.tryDispatchAutonomousInboxTurn(projectId, threadId).catch(() => undefined);
+    }, this.debounceMs);
+    timer.unref();
+    this.debounceTimers.set(threadId, timer);
+  }
+
+  private async tryDispatchAutonomousInboxTurn(
+    projectId: string,
+    threadId: string,
+  ): Promise<ExecutedCommandResult | null> {
+    if (this.closed || this.flushingThreads.has(threadId)) {
+      return null;
+    }
+
+    this.flushingThreads.add(threadId);
+    try {
+      const state = this.commandQueue.getState();
+      const thread = state.threads[threadId];
+      if (thread?.role !== "coordinator") {
+        return null;
+      }
+
+      const activeTurn = Object.values(state.turns).find(
+        (t) => t.threadId === threadId && isTurnActive(t.status),
+      );
+      if (activeTurn) {
+        return null;
+      }
+
+      const pending = this.getPendingInboxItems(threadId);
+      if (!pending.some((item) => item.wakes)) {
+        return null;
+      }
+
+      const project = state.projects[projectId];
+      const maxTurns = project?.maxAutonomousTurns ?? 6;
+      const consecutive = state.autonomousTurnsSinceUserByProject[projectId] ?? 0;
+      const paused = state.autonomousPausedByProject[projectId] ?? false;
+
+      if (paused) {
+        return null;
+      }
+      if (consecutive >= maxTurns) {
+        await this.commandQueue.enqueue({
+          source: "runtime",
+          command: {
+            type: "PauseAutonomousLoop",
+            projectId,
+            threadId,
+            consecutiveTurns: consecutive,
+            reason: `Autonomous turn limit reached (${consecutive}/${maxTurns}); awaiting user confirmation`,
+          },
+        });
+        return null;
+      }
+
+      const turnId = this.nextId();
+      const userMessageId = this.nextId();
+      const itemIds = pending.map((item) => item.id);
+      const trustLevel: TrustLevel = pending.some((item) => item.trustLevel === "untrusted")
+        ? "untrusted"
+        : "trusted";
+
+      const summaryPrompt = [
+        `[Inbox Batch: ${pending.length} notification(s)]`,
+        ...pending.map(formatInboxPointerLine),
+        "Review the notifications above using non-blocking MCP tools and coordinate next steps.",
+      ].join("\n");
+
+      let resolveDelivery!: () => void;
+      const gate = new Promise<void>((res) => {
+        resolveDelivery = res;
+      });
+      this.turnDeliveryPromises.set(turnId, gate);
+
+      try {
+        const res = await this.commandQueue.enqueue({
+          source: "runtime",
+          command: {
+            type: "SendPrompt",
+            projectId,
+            threadId,
+            turnId,
+            userMessageId,
+            text: summaryPrompt,
+            triggerKind: "inbox",
+            trustLevel,
+          },
+        });
+
+        await this.commandQueue.enqueue({
+          source: "runtime",
+          command: {
+            type: "DeliverInboxBatch",
+            projectId,
+            threadId,
+            turnId,
+            itemIds,
+            triggerKind: "inbox",
+          },
+        });
+
+        return res;
+      } finally {
+        resolveDelivery();
+        this.turnDeliveryPromises.delete(turnId);
+      }
+    } finally {
+      this.flushingThreads.delete(threadId);
+    }
+  }
+}

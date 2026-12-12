@@ -1,0 +1,566 @@
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import {
+  COORDINATOR_TOOL_NAMES,
+  resolveMcpBridgeLaunchSpec,
+  WORKER_TOOL_NAMES,
+} from "@anyprojects/mcp-bridge";
+import { afterEach, describe, expect, it } from "vitest";
+import { type AnyProjectsServerHandle, startAnyProjectsServer } from "../src/server.js";
+
+const tempDirs: string[] = [];
+const activeServers: AnyProjectsServerHandle[] = [];
+const activeBridges: McpStdioClient[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function createTempGitRepo(baseDir: string): string {
+  const repoPath = join(baseDir, "repo");
+  execFileSync("git", ["init", "-b", "main", repoPath]);
+  execFileSync("git", ["-C", repoPath, "config", "user.name", "MCP E2E"]);
+  execFileSync("git", ["-C", repoPath, "config", "user.email", "mcp@anyprojects.local"]);
+  writeFileSync(join(repoPath, "README.md"), "initial readme\n", "utf8");
+  execFileSync("git", ["-C", repoPath, "add", "."]);
+  execFileSync("git", ["-C", repoPath, "commit", "-m", "initial commit"]);
+  return repoPath;
+}
+
+function writeSilentMockAcp(dir: string): string {
+  const scriptPath = join(dir, "mock-silent-acp.mjs");
+  const script = `
+import { createInterface } from "node:readline";
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+let activePromptId = null;
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: "mock-silent", version: "1.0.0" },
+        agentCapabilities: { loadSession: true },
+      },
+    });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "silent-" + process.pid } });
+    return;
+  }
+  if (msg.method === "session/cancel") {
+    if (activePromptId !== null) {
+      const id = activePromptId;
+      activePromptId = null;
+      send({ jsonrpc: "2.0", id, result: { stopReason: "cancelled" } });
+    }
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const text = (msg.params?.prompt ?? []).map((b) => b.text ?? "").join("");
+    if (text.includes("STAY_RUNNING")) {
+      activePromptId = msg.id;
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: msg.params.sessionId,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Running..." } },
+        },
+      });
+      return;
+    }
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: msg.params.sessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done" } },
+      },
+    });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+`;
+  writeFileSync(scriptPath, script, "utf8");
+  return scriptPath;
+}
+
+interface JsonRpcResponse {
+  readonly jsonrpc: "2.0";
+  readonly id: number | string | null;
+  readonly result?: Record<string, unknown>;
+  readonly error?: { readonly code: number; readonly message: string; readonly data?: unknown };
+}
+
+class McpStdioClient {
+  private readonly child: ChildProcess;
+  private readonly pending = new Map<
+    number,
+    { resolve: (res: JsonRpcResponse) => void; reject: (err: Error) => void }
+  >();
+  private nextId = 1;
+
+  private constructor(child: ChildProcess) {
+    this.child = child;
+    if (!child.stdout) {
+      throw new Error("Expected piped stdout on bridge child process");
+    }
+    const rl = createInterface({ input: child.stdout, crlfDelay: Number.POSITIVE_INFINITY });
+    rl.on("line", (line) => {
+      if (!line.trim()) {
+        return;
+      }
+      const parsed = JSON.parse(line) as JsonRpcResponse;
+      if (typeof parsed.id === "number") {
+        const entry = this.pending.get(parsed.id);
+        if (entry) {
+          this.pending.delete(parsed.id);
+          entry.resolve(parsed);
+        }
+      }
+    });
+  }
+
+  static spawn(controlSockPath: string, capabilityToken: string): McpStdioClient {
+    const spec = resolveMcpBridgeLaunchSpec({ controlSockPath, capabilityToken });
+    const child = spawn(spec.command, [...spec.args], {
+      cwd: tmpdir(),
+      env: { ...process.env, ...spec.env },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const client = new McpStdioClient(child);
+    activeBridges.push(client);
+    return client;
+  }
+
+  request(method: string, params?: Record<string, unknown>): Promise<JsonRpcResponse> {
+    const id = this.nextId;
+    this.nextId += 1;
+    return new Promise<JsonRpcResponse>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`MCP bridge request ${method} timed out`));
+      }, 2_000);
+      this.pending.set(id, {
+        resolve: (res) => {
+          clearTimeout(timer);
+          resolve(res);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+      if (!this.child.stdin) {
+        reject(new Error("Expected piped stdin on bridge child process"));
+        return;
+      }
+      this.child.stdin.write(
+        `${JSON.stringify({ jsonrpc: "2.0", id, method, ...(params ? { params } : {}) })}\n`,
+      );
+    });
+  }
+
+  async callTool(
+    name: string,
+    args: Record<string, unknown> = {},
+  ): Promise<{
+    readonly raw: JsonRpcResponse;
+    readonly isError: boolean;
+    readonly payload: Record<string, unknown>;
+    readonly elapsedMs: number;
+  }> {
+    const startedAt = Date.now();
+    const raw = await this.request("tools/call", { name, arguments: args });
+    const elapsedMs = Date.now() - startedAt;
+    if (raw.error) {
+      return { raw, isError: true, payload: { rpcError: raw.error }, elapsedMs };
+    }
+    const result = raw.result ?? {};
+    const structured = (result["structuredContent"] ?? {}) as Record<string, unknown>;
+    return {
+      raw,
+      isError: result["isError"] === true,
+      payload: structured,
+      elapsedMs,
+    };
+  }
+
+  async close(): Promise<void> {
+    if (this.child.exitCode !== null || this.child.killed) {
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      this.child.once("close", () => resolve());
+      this.child.stdin?.end();
+    });
+  }
+}
+
+afterEach(async () => {
+  while (activeBridges.length > 0) {
+    const bridge = activeBridges.pop();
+    if (bridge) {
+      await bridge.close().catch(() => undefined);
+    }
+  }
+  while (activeServers.length > 0) {
+    const srv = activeServers.pop();
+    if (srv) {
+      await srv.shutdown().catch(() => undefined);
+    }
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
+  it("exercises all 11 Coordinator tools + 4 Worker tools over real control.sock (0600) + bridge-cli with capability auth and <2s latency", async () => {
+    const dir = makeTempDir("anyprojects-p3-mcp-e2e-");
+    const repoPath = createTempGitRepo(dir);
+    const dataDir = join(dir, "data");
+    const mockScript = writeSilentMockAcp(dir);
+
+    const server = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      inboxDebounceMs: 60_000, // keep inbox pending so we can assert _pendingNotifications piggybacking!
+      enableWorkerFinishNudge: false,
+      engineSpecs: {
+        claude: { engine: "claude", command: process.execPath, args: [mockScript] },
+        codex: { engine: "codex", command: process.execPath, args: [mockScript] },
+        antigravity: { engine: "antigravity", command: process.execPath, args: [mockScript] },
+        grok: { engine: "grok", command: process.execPath, args: [mockScript] },
+      },
+    });
+    activeServers.push(server);
+
+    // 1. Verify control.sock exists with strict chmod 0600
+    const sockPath = server.controlSockPath;
+    const udsMcpServer = server.udsMcpServer;
+    expect(sockPath).not.toBeNull();
+    expect(udsMcpServer).not.toBeNull();
+    if (!sockPath || !udsMcpServer) {
+      throw new Error("Expected controlSockPath and udsMcpServer");
+    }
+    const mode = statSync(sockPath).mode & 0o777;
+    expect(mode).toBe(0o600);
+
+    // Create Project + initial goal document
+    await server.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "CreateProject",
+        projectId: "proj-mcp",
+        repoId: "repo-mcp",
+        primaryThreadId: "th-coord",
+        name: "MCP E2E Project",
+        rootPath: repoPath,
+        defaultBaseBranch: "main",
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "codex",
+      },
+    });
+
+    await server.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "UpdateGoalDocument",
+        projectId: "proj-mcp",
+        sections: [{ sectionId: "g1", heading: "Goal", body: "Ship Phase 3 MCP cleanly" }],
+      },
+    });
+
+    // 2. Invalid capability token is rejected with -32003 Unauthorized
+    const invalidBridge = McpStdioClient.spawn(sockPath, "0".repeat(64));
+    const invalidInit = await invalidBridge.request("initialize");
+    expect(invalidInit.error?.code).toBe(-32003);
+    expect(invalidInit.error?.message).toMatch(/unauthorized/i);
+
+    // 3. Issue server-side 256-bit capability token for Coordinator
+    const coordGrant = udsMcpServer.issueCapabilityToken({
+      projectId: "proj-mcp",
+      threadId: "th-coord",
+      role: "coordinator",
+      trustLevel: "trusted",
+      turnId: "coord-turn-1",
+    });
+    expect(coordGrant.token).toMatch(/^[0-9a-f]{64}$/);
+
+    const coordBridge = McpStdioClient.spawn(sockPath, coordGrant.token);
+
+    // Initialize + tools/list -> must expose ALL 11 Coordinator tools & instructions
+    const coordInit = await coordBridge.request("initialize");
+    expect(coordInit.error).toBeUndefined();
+    expect(String(coordInit.result?.["instructions"] ?? "")).toContain("COORDINATOR");
+
+    const coordList = await coordBridge.request("tools/list");
+    const coordTools = (coordList.result?.["tools"] as Array<{ name: string }>) ?? [];
+    expect(coordTools.map((t) => t.name)).toEqual([...COORDINATOR_TOOL_NAMES]);
+    expect(coordTools).toHaveLength(11);
+
+    // Coordinator Tool 1: git_summary
+    const gitSum = await coordBridge.callTool("git_summary", { maxCommits: 5 });
+    expect(gitSum.isError).toBe(false);
+    expect(gitSum.elapsedMs).toBeLessThan(2_000);
+    expect(String(gitSum.payload["log"])).toContain("initial commit");
+
+    // Coordinator Tool 2: read_shared_context
+    const readGoal = await coordBridge.callTool("read_shared_context", { docName: "goal" });
+    expect(readGoal.isError).toBe(false);
+    expect(readGoal.payload["version"]).toBe(1);
+    expect((readGoal.payload["sections"] as Array<{ body: string }>)[0]?.body).toBe(
+      "Ship Phase 3 MCP cleanly",
+    );
+
+    // Coordinator Tool 3: append_context_entry
+    const appendDec = await coordBridge.callTool("append_context_entry", {
+      docName: "decisions",
+      title: "Use UDS 0600",
+      body: "Capability token over control.sock",
+    });
+    expect(appendDec.isError).toBe(false);
+    expect(appendDec.elapsedMs).toBeLessThan(2_000);
+    expect(Number(appendDec.payload["contextVersion"])).toBeGreaterThanOrEqual(2);
+
+    // Coordinator Tool 4: replace_context_section (success + optimistic lock conflict + user-only goal)
+    const archOk = await coordBridge.callTool("replace_context_section", {
+      docName: "architecture",
+      sectionId: "sec-1",
+      heading: "MCP Bridge",
+      body: "stdio <-> UDS 0600",
+      expectedVersion: 0,
+    });
+    expect(archOk.isError).toBe(false);
+    expect(archOk.payload["version"]).toBe(1);
+
+    const archConflict = await coordBridge.callTool("replace_context_section", {
+      docName: "architecture",
+      sectionId: "sec-1",
+      heading: "MCP Bridge",
+      body: "stale write",
+      expectedVersion: 0,
+    });
+    expect(archConflict.isError).toBe(true);
+    expect(archConflict.payload["error"]).toBe("VERSION_CONFLICT");
+    expect(archConflict.payload["currentVersion"]).toBe(1);
+
+    const goalForbidden = await coordBridge.callTool("replace_context_section", {
+      docName: "goal",
+      sectionId: "g1",
+      heading: "Hijack",
+      body: "Not allowed",
+      expectedVersion: 1,
+    });
+    expect(goalForbidden.isError).toBe(true);
+    expect(goalForbidden.payload["error"]).toBe("FORBIDDEN");
+
+    // Coordinator Tool 5: spawn_worker (normal + idempotent dedup)
+    const spawn1 = await coordBridge.callTool("spawn_worker", {
+      taskTitle: "Implement Feature X",
+      prompt: "STAY_RUNNING Feature X",
+      engine: "codex",
+    });
+    expect(spawn1.isError).toBe(false);
+    expect(spawn1.elapsedMs).toBeLessThan(2_000);
+    const worker1Id = String(spawn1.payload["workerThreadId"]);
+    expect(worker1Id.length).toBeGreaterThan(0);
+    expect(spawn1.payload["status"]).toBe("running");
+
+    const spawn1Dup = await coordBridge.callTool("spawn_worker", {
+      taskTitle: "Implement Feature X",
+      prompt: "STAY_RUNNING Feature X",
+      engine: "codex",
+    });
+    expect(spawn1Dup.isError).toBe(false);
+    expect(spawn1Dup.payload["workerThreadId"]).toBe(worker1Id);
+    expect(spawn1Dup.payload["deduplicated"]).toBe(true);
+
+    // Coordinator Tool 6: fork_arena
+    const arena = await coordBridge.callTool("fork_arena", {
+      taskTitle: "Compare Algorithms",
+      prompt: "Quick benchmark",
+      engines: ["claude", "grok"],
+    });
+    expect(arena.isError).toBe(false);
+    expect(arena.elapsedMs).toBeLessThan(2_000);
+    const arenaWorkers = arena.payload["workerThreadIds"] as string[];
+    expect(arenaWorkers).toHaveLength(2);
+
+    // Coordinator Tool 7: list_workers
+    const listWorkers = await coordBridge.callTool("list_workers", {});
+    expect(listWorkers.isError).toBe(false);
+    const workers = listWorkers.payload["workers"] as Array<{ workerThreadId: string }>;
+    expect(workers.some((w) => w.workerThreadId === worker1Id)).toBe(true);
+    expect(workers.length).toBeGreaterThanOrEqual(3);
+
+    // 4. Issue Worker capability token bound strictly to `worker1Id`
+    const workerGrant = udsMcpServer.issueCapabilityToken({
+      projectId: "proj-mcp",
+      threadId: worker1Id,
+      role: "worker",
+      trustLevel: "trusted",
+      turnId: "worker-turn-1",
+    });
+    const workerBridge = McpStdioClient.spawn(sockPath, workerGrant.token);
+
+    // Worker tools/list -> MUST expose ONLY the 4 Worker tools
+    const workerInit = await workerBridge.request("initialize");
+    expect(String(workerInit.result?.["instructions"] ?? "")).toContain("WORKER");
+
+    const workerList = await workerBridge.request("tools/list");
+    const workerTools = (workerList.result?.["tools"] as Array<{ name: string }>) ?? [];
+    expect(workerTools.map((t) => t.name)).toEqual([...WORKER_TOOL_NAMES]);
+    expect(workerTools).toHaveLength(4);
+
+    // Worker attempting a Coordinator tool (`spawn_worker`) -> forbidden (-32004)!
+    const workerSpawnAttempt = await workerBridge.callTool("spawn_worker", {
+      taskTitle: "Illegal sub-worker",
+      prompt: "Should be denied",
+    });
+    expect(workerSpawnAttempt.raw.error?.code).toBe(-32004);
+
+    // Worker Tool 1: read_shared_context
+    const workerReadArch = await workerBridge.callTool("read_shared_context", {
+      docName: "architecture",
+    });
+    expect(workerReadArch.isError).toBe(false);
+    expect(workerReadArch.payload["version"]).toBe(1);
+
+    // Worker Tool 2: checkpoint (also pass spoofed threadId to prove server ignores it!)
+    const workerCp = await workerBridge.callTool("checkpoint", {
+      summary: "Parsed input schema",
+      nextSteps: "Write unit tests",
+      threadId: "th-coord",
+    });
+    expect(workerCp.isError).toBe(false);
+    expect(workerCp.payload["workerThreadId"]).toBe(worker1Id);
+    expect(server.commandQueue.getState().threads[worker1Id]?.latestCheckpointSummary).toBe(
+      "Parsed input schema",
+    );
+
+    // Worker Tool 3: propose_context_update -> creates proposal + enqueues coordinator inbox item!
+    const proposalRes = await workerBridge.callTool("propose_context_update", {
+      targetDoc: "discoveries",
+      title: "Bridge Latency",
+      body: "Sub-10ms roundtrip over UDS 0600",
+    });
+    expect(proposalRes.isError).toBe(false);
+    const proposalId = String(proposalRes.payload["proposalId"]);
+    expect(proposalRes.payload["status"]).toBe("pending");
+
+    // Worker Tool 4: finish -> sets status=completed + enqueues worker_finished inbox item!
+    const finishRes = await workerBridge.callTool("finish", {
+      status: "done",
+      summary: "Implemented Feature X with tests",
+      nextSteps: "Ready for Coordinator review",
+    });
+    expect(finishRes.isError).toBe(false);
+    expect(finishRes.payload["workerThreadId"]).toBe(worker1Id);
+    expect(server.commandQueue.getState().threads[worker1Id]?.status).toBe("completed");
+
+    // Coordinator Tool 8: inspect_worker (with includeDiffStat) + verify `_pendingNotifications` piggyback!
+    const inspectRes = await coordBridge.callTool("inspect_worker", {
+      workerThreadId: worker1Id,
+      includeDiffStat: true,
+    });
+    expect(inspectRes.isError).toBe(false);
+    expect(inspectRes.payload["finishSummary"]).toBe("Implemented Feature X with tests");
+    expect(inspectRes.payload["latestCheckpointSummary"]).toBe("Parsed input schema");
+    const piggybacked = inspectRes.payload["_pendingNotifications"] as Array<{
+      kind: string;
+      refId: string;
+    }>;
+    expect(Array.isArray(piggybacked)).toBe(true);
+    expect(piggybacked.some((n) => n.kind === "worker_finished" && n.refId === worker1Id)).toBe(
+      true,
+    );
+    expect(piggybacked.some((n) => n.kind === "context_proposal" && n.refId === proposalId)).toBe(
+      true,
+    );
+
+    // Coordinator Tool 9: review_context_proposals (accept Worker proposal -> lands in Shared Context!)
+    const reviewRes = await coordBridge.callTool("review_context_proposals", {
+      proposalId,
+      decision: "accept",
+    });
+    expect(reviewRes.isError).toBe(false);
+    expect(reviewRes.payload["status"]).toBe("accepted");
+
+    const readDiscoveries = await coordBridge.callTool("read_shared_context", {
+      docName: "discoveries",
+    });
+    expect(
+      (readDiscoveries.payload["entries"] as Array<{ title: string }>).some(
+        (e) => e.title === "Bridge Latency",
+      ),
+    ).toBe(true);
+
+    // Coordinator Tool 10: cancel_worker (cancel the STAY_RUNNING turn on worker1Id)
+    const cancelRes = await coordBridge.callTool("cancel_worker", {
+      workerThreadId: worker1Id,
+      reason: "Switching direction",
+    });
+    expect(cancelRes.isError).toBe(false);
+    expect(cancelRes.payload["cancelled"]).toBe(true);
+
+    // Wait briefly for worker1Id turn to settle before steering
+    await server.sessionManager.waitForTurnSettled(worker1Id, 1_500);
+
+    // Coordinator Tool 11: steer_worker (send follow-up feedback turn)
+    const steerRes = await coordBridge.callTool("steer_worker", {
+      workerThreadId: worker1Id,
+      feedbackPrompt: "Please add edge-case coverage",
+    });
+    expect(steerRes.isError).toBe(false);
+    expect(steerRes.payload["status"]).toBe("running");
+    expect(String(steerRes.payload["turnId"]).length).toBeGreaterThan(0);
+
+    // Verify untrusted Coordinator turn triggers approval gate instead of auto-starting worker
+    await server.commandQueue.enqueue({
+      source: "runtime",
+      command: {
+        type: "SendPrompt",
+        projectId: "proj-mcp",
+        threadId: "th-coord",
+        turnId: "coord-untrusted-turn",
+        userMessageId: "u-coord-untrusted",
+        text: "STAY_RUNNING untrusted webhook prompt",
+        triggerKind: "subscription",
+        trustLevel: "untrusted",
+      },
+    });
+    const untrustedGrant = udsMcpServer.issueCapabilityToken({
+      projectId: "proj-mcp",
+      threadId: "th-coord",
+      role: "coordinator",
+      trustLevel: "untrusted",
+      turnId: "coord-untrusted-turn",
+    });
+    const untrustedBridge = McpStdioClient.spawn(sockPath, untrustedGrant.token);
+    const untrustedSpawn = await untrustedBridge.callTool("spawn_worker", {
+      taskTitle: "Untrusted Webhook Worker",
+      prompt: "Run from external event",
+    });
+    expect(untrustedSpawn.isError).toBe(false);
+    expect(untrustedSpawn.payload["status"]).toBe("awaiting_permission");
+    expect(String(untrustedSpawn.payload["permissionId"] ?? "").length).toBeGreaterThan(0);
+  });
+});

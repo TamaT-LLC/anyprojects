@@ -1,0 +1,1608 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ClientFrame, ServerFrame } from "@anyprojects/contracts";
+import { afterEach, describe, expect, it } from "vitest";
+import { WebSocket } from "ws";
+import { EventSink } from "../src/db/event-sink.js";
+import { MainDb } from "../src/db/main-db.js";
+import {
+  createEmptyOrchestratorState,
+  decide,
+  OrchestratorError,
+} from "../src/orchestrator/state-machine.js";
+import { evaluatePermissionPolicy } from "../src/runtime/session-manager.js";
+import { type AnyProjectsServerHandle, startAnyProjectsServer } from "../src/server.js";
+
+const tempDirs: string[] = [];
+const activeServers: AnyProjectsServerHandle[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function createTempGitRepo(baseDir: string): string {
+  const repoPath = join(baseDir, "repo");
+  execFileSync("git", ["init", "-b", "main", repoPath]);
+  execFileSync("git", ["-C", repoPath, "config", "user.name", "Phase3 Test"]);
+  execFileSync("git", ["-C", repoPath, "config", "user.email", "phase3@anyprojects.local"]);
+  writeFileSync(join(repoPath, "README.md"), "phase3 baseline\n", "utf8");
+  execFileSync("git", ["-C", repoPath, "add", "."]);
+  execFileSync("git", ["-C", repoPath, "commit", "-m", "init"]);
+  return repoPath;
+}
+
+function makeCtx(commandId: string, now: number) {
+  let n = 0;
+  return {
+    now,
+    commandId,
+    nextId: () => `${commandId}-id-${++n}`,
+  };
+}
+
+class TestWsClient {
+  readonly ws: WebSocket;
+  readonly frames: ServerFrame[] = [];
+  private readonly waiters: Array<() => void> = [];
+
+  private constructor(ws: WebSocket) {
+    this.ws = ws;
+    ws.on("message", (raw) => {
+      const parsed = JSON.parse(raw.toString("utf8")) as ServerFrame;
+      this.frames.push(parsed);
+      while (this.waiters.length > 0) {
+        this.waiters.shift()?.();
+      }
+    });
+  }
+
+  static async connect(url: string): Promise<TestWsClient> {
+    const ws = new WebSocket(url);
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", reject);
+    });
+    return new TestWsClient(ws);
+  }
+
+  send(frame: ClientFrame): void {
+    this.ws.send(JSON.stringify(frame));
+  }
+
+  async waitFor(
+    predicate: (frame: ServerFrame, all: readonly ServerFrame[]) => boolean,
+    timeoutMs = 10_000,
+  ): Promise<ServerFrame> {
+    for (const frame of this.frames) {
+      if (predicate(frame, this.frames)) {
+        return frame;
+      }
+    }
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await new Promise<void>((resolve, reject) => {
+        const remaining = Math.max(1, deadline - Date.now());
+        const timer = setTimeout(() => {
+          reject(
+            new Error(
+              `Timed out waiting for WS frame (received ${this.frames.length}, last=${JSON.stringify(this.frames.slice(-3))})`,
+            ),
+          );
+        }, remaining);
+        this.waiters.push(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+      for (const frame of this.frames) {
+        if (predicate(frame, this.frames)) {
+          return frame;
+        }
+      }
+    }
+    throw new Error("Timed out waiting for WS frame");
+  }
+
+  async close(): Promise<void> {
+    if (this.ws.readyState === WebSocket.CLOSED) {
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      this.ws.once("close", () => resolve());
+      this.ws.close();
+    });
+  }
+}
+
+/**
+ * Deterministic mock ACP v1 agent exercising Phase 3 behaviors:
+ * - Logs env (`ANYPROJECTS_ROLE`, `ANYPROJECTS_READ_ONLY`), `mcpServers`, `cwd`, and prompts
+ * - `SCENARIO:DIRTY_COORDINATOR`: writes tracked + untracked files in cwd (coordinator-ro)
+ * - `SCENARIO:COORD_FORBIDDEN_TOOL`: sends `session/request_permission` with `kind: "execute"`
+ * - `SCENARIO:WORKER_INSIDE_EDIT`: sends `session/request_permission` with `kind: "edit"` inside cwd
+ * - `SCENARIO:WORKER_OUTSIDE_EDIT`: sends `session/request_permission` with `kind: "edit"` outside cwd
+ * - `SCENARIO:SLOW_TURN`: sleeps 250ms before completing (for wall-clock budget test)
+ * - `SCENARIO:HOLD_INBOX_TURN`: waits until `session/cancel` when prompt contains `[Inbox Batch:`
+ * - `SCENARIO:WORKER_CALL_FINISH_ON_NUDGE`: ignores finish on first turn, calls MCP `finish` on nudge turn
+ * - `SCENARIO:WORKER_NEVER_FINISH`: never calls `finish` even after nudge
+ */
+function writePhase3MockAcp(dir: string, logPath: string): string {
+  const scriptPath = join(dir, "mock-phase3-acp.mjs");
+  const script = `
+import { appendFileSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+
+const LOG_PATH = ${JSON.stringify(logPath)};
+const log = (entry) =>
+  appendFileSync(
+    LOG_PATH,
+    JSON.stringify({
+      pid: process.pid,
+      cwd: process.cwd(),
+      roleEnv: process.env.ANYPROJECTS_ROLE ?? null,
+      readOnlyEnv: process.env.ANYPROJECTS_READ_ONLY ?? null,
+      ...entry,
+    }) + "\\n",
+  );
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+let nextServerReqId = 500;
+const pendingReplies = new Map();
+let activePromptRpcId = null;
+let capturedMcpServer = null;
+let workerMode = "default";
+
+function sendUpdate(sessionId, update) {
+  send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
+}
+
+function requestPermission(sessionId, toolCall) {
+  const id = nextServerReqId++;
+  send({
+    jsonrpc: "2.0",
+    id,
+    method: "session/request_permission",
+    params: {
+      sessionId,
+      toolCall: { toolCallId: "tc-" + id, ...toolCall },
+      options: [
+        { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+        { optionId: "reject_once", name: "Deny", kind: "reject_once" },
+      ],
+    },
+  });
+  return new Promise((resolve) => pendingReplies.set(id, resolve));
+}
+
+async function callAnyProjectsMcpTool(toolName, args) {
+  if (!capturedMcpServer) {
+    throw new Error("No anyprojects MCP server injected");
+  }
+  const envMap = {};
+  for (const item of capturedMcpServer.env ?? []) {
+    envMap[item.name] = item.value;
+  }
+  return new Promise((resolve, reject) => {
+    const child = spawn(capturedMcpServer.command, capturedMcpServer.args ?? [], {
+      env: { ...process.env, ...envMap },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const childRl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    childRl.on("line", (line) => {
+      if (!line.trim()) return;
+      const msg = JSON.parse(line);
+      if (msg.id === 1) {
+        child.stdin.end();
+        resolve(msg);
+      }
+    });
+    child.on("error", reject);
+    child.stdin.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: toolName, arguments: args },
+      }) + "\\n",
+    );
+  });
+}
+
+rl.on("line", async (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+
+  if (msg.id !== undefined && msg.method === undefined) {
+    const resolver = pendingReplies.get(msg.id);
+    if (resolver) {
+      pendingReplies.delete(msg.id);
+      log({ event: "permission_reply", result: msg.result });
+      resolver(msg.result);
+    }
+    return;
+  }
+
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: "mock-phase3", version: "1.0.0" },
+        agentCapabilities: { loadSession: true },
+      },
+    });
+    return;
+  }
+
+  if (msg.method === "session/new") {
+    const servers = msg.params?.mcpServers ?? [];
+    capturedMcpServer = servers.find((s) => s.name === "anyprojects") ?? null;
+    log({
+      event: "session_new",
+      mcpServerNames: servers.map((s) => s.name),
+      hasCapToken: Boolean(
+        capturedMcpServer?.env?.some((e) => e.name === "ANYPROJECTS_CAP_TOKEN" && e.value.length === 64),
+      ),
+    });
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: "p3-sess-" + process.pid },
+    });
+    return;
+  }
+
+  if (msg.method === "session/load") {
+    const servers = msg.params?.mcpServers ?? [];
+    capturedMcpServer = servers.find((s) => s.name === "anyprojects") ?? null;
+    log({
+      event: "session_load",
+      mcpServerNames: servers.map((s) => s.name),
+    });
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: msg.params?.sessionId },
+    });
+    return;
+  }
+
+  if (msg.method === "session/cancel") {
+    log({ event: "session_cancel" });
+    if (activePromptRpcId !== null) {
+      const rpcId = activePromptRpcId;
+      activePromptRpcId = null;
+      send({ jsonrpc: "2.0", id: rpcId, result: { stopReason: "cancelled" } });
+    }
+    return;
+  }
+
+  if (msg.method === "session/prompt") {
+    const sessionId = msg.params.sessionId;
+    const promptText = msg.params.prompt.map((b) => b.text ?? "").join("");
+    activePromptRpcId = msg.id;
+    log({ event: "session_prompt", promptText });
+
+    if (promptText.includes("SCENARIO:DIRTY_COORDINATOR")) {
+      writeFileSync(join(process.cwd(), "README.md"), "illegal coordinator edit\\n", "utf8");
+      writeFileSync(join(process.cwd(), "stray.txt"), "untracked illegal file\\n", "utf8");
+      sendUpdate(sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Attempted file edit" },
+      });
+      activePromptRpcId = null;
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (promptText.includes("SCENARIO:COORD_FORBIDDEN_TOOL")) {
+      const permRes = await requestPermission(sessionId, {
+        name: "bash",
+        title: "Run shell command",
+        kind: "execute",
+        rawInput: { cmd: "rm -rf /tmp/foo" },
+      });
+      const optionId = permRes?.outcome?.optionId ?? "cancelled";
+      sendUpdate(sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "PermOutcome=" + optionId },
+      });
+      activePromptRpcId = null;
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (promptText.includes("SCENARIO:WORKER_INSIDE_EDIT")) {
+      const permRes = await requestPermission(sessionId, {
+        name: "write_file",
+        title: "Write inside worktree",
+        kind: "edit",
+        rawInput: { path: join(process.cwd(), "inside.txt") },
+      });
+      const optionId = permRes?.outcome?.optionId ?? "cancelled";
+      await callAnyProjectsMcpTool("finish", {
+        status: "done",
+        summary: "Inside edit perm=" + optionId,
+      });
+      sendUpdate(sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "InsideOutcome=" + optionId },
+      });
+      activePromptRpcId = null;
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (promptText.includes("SCENARIO:WORKER_OUTSIDE_EDIT")) {
+      const permRes = await requestPermission(sessionId, {
+        name: "write_file",
+        title: "Write outside worktree",
+        kind: "edit",
+        rawInput: { path: "/tmp/outside-worktree-file.txt" },
+      });
+      const optionId = permRes?.outcome?.optionId ?? "cancelled";
+      await callAnyProjectsMcpTool("finish", {
+        status: "done",
+        summary: "Outside edit perm=" + optionId,
+      });
+      sendUpdate(sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "OutsideOutcome=" + optionId },
+      });
+      activePromptRpcId = null;
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (promptText.includes("SCENARIO:SLOW_TURN")) {
+      await new Promise((r) => setTimeout(r, 260));
+      sendUpdate(sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Slow turn done" },
+      });
+      if (activePromptRpcId === msg.id) {
+        activePromptRpcId = null;
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      }
+      return;
+    }
+
+    if (
+      promptText.includes("SCENARIO:HOLD_INBOX_TURN") ||
+      (promptText.includes("[Inbox Batch:") &&
+        promptText.includes("HOLD_SYSTEM_TURN") &&
+        !promptText.includes("Respond to the user first"))
+    ) {
+      sendUpdate(sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Working on inbox batch..." },
+      });
+      // Stay open until session/cancel arrives
+      return;
+    }
+
+    if (promptText.includes("SCENARIO:WORKER_CALL_FINISH_ON_NUDGE")) {
+      workerMode = "call_on_nudge";
+      sendUpdate(sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Forgot to call finish on turn 1" },
+      });
+      activePromptRpcId = null;
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (promptText.includes("SCENARIO:WORKER_NEVER_FINISH")) {
+      workerMode = "never_finish";
+      sendUpdate(sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Ignoring finish tool completely" },
+      });
+      activePromptRpcId = null;
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (promptText.includes("without calling the required") && workerMode === "call_on_nudge") {
+      await callAnyProjectsMcpTool("finish", {
+        status: "done",
+        summary: "Called finish after automatic nudge",
+        nextSteps: "Ready for review",
+      });
+      sendUpdate(sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Finish called on nudge" },
+      });
+      activePromptRpcId = null;
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    sendUpdate(sessionId, {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "OK" },
+    });
+    activePromptRpcId = null;
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+`;
+  writeFileSync(scriptPath, script, "utf8");
+  return scriptPath;
+}
+
+function readJsonlLog(logPath: string): Array<Record<string, unknown>> {
+  if (!existsSync(logPath)) {
+    return [];
+  }
+  return readFileSync(logPath, "utf8")
+    .trim()
+    .split("\n")
+    .filter((line) => line.trim().length > 0)
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+afterEach(async () => {
+  while (activeServers.length > 0) {
+    const srv = activeServers.pop();
+    if (srv) {
+      await srv.shutdown().catch(() => undefined);
+    }
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("Phase 3 Pure Orchestrator & SQLite Hydration", () => {
+  it("enforces optimistic locking on replace_context_section and user-only goal document", () => {
+    let state = createEmptyOrchestratorState();
+    state = decide(
+      state,
+      {
+        type: "CreateProject",
+        projectId: "p1",
+        repoId: "r1",
+        primaryThreadId: "coord-1",
+        name: "CtxProj",
+        rootPath: "/repo",
+        defaultBaseBranch: "main",
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "codex",
+      },
+      makeCtx("c-init", 100),
+    ).nextState;
+
+    // Coordinator cannot modify `goal` (user-only)
+    expect(() =>
+      decide(
+        state,
+        {
+          type: "ReplaceContextSection",
+          projectId: "p1",
+          docName: "goal",
+          sectionId: "g1",
+          heading: "Hijacked",
+          body: "Not allowed",
+          expectedVersion: 0,
+          actorRole: "coordinator",
+        },
+        makeCtx("c-goal-deny", 110),
+      ),
+    ).toThrow(OrchestratorError);
+
+    // User can update `goal`
+    state = decide(
+      state,
+      {
+        type: "UpdateGoalDocument",
+        projectId: "p1",
+        sections: [{ sectionId: "g1", heading: "Vision", body: "Ship Phase 3 cleanly" }],
+      },
+      makeCtx("c-goal-ok", 120),
+    ).nextState;
+    expect(state.sharedContextByProject["p1"]?.docs.goal?.version).toBe(1);
+
+    // Coordinator updates `architecture` with expectedVersion=0 -> version becomes 1
+    state = decide(
+      state,
+      {
+        type: "ReplaceContextSection",
+        projectId: "p1",
+        docName: "architecture",
+        sectionId: "arch-1",
+        heading: "Topology",
+        body: "UDS 0600 bridge",
+        expectedVersion: 0,
+        actorRole: "coordinator",
+      },
+      makeCtx("c-arch-1", 130),
+    ).nextState;
+    expect(state.sharedContextByProject["p1"]?.docs.architecture?.version).toBe(1);
+
+    // Stale expectedVersion=0 is rejected with VERSION_CONFLICT and returns currentVersion=1
+    let conflictErr: OrchestratorError | null = null;
+    try {
+      decide(
+        state,
+        {
+          type: "ReplaceContextSection",
+          projectId: "p1",
+          docName: "architecture",
+          sectionId: "arch-1",
+          heading: "Topology",
+          body: "Stale write",
+          expectedVersion: 0,
+          actorRole: "coordinator",
+        },
+        makeCtx("c-arch-stale", 140),
+      );
+    } catch (err) {
+      conflictErr = err as OrchestratorError;
+    }
+    expect(conflictErr).toBeInstanceOf(OrchestratorError);
+    expect(conflictErr?.code).toBe("VERSION_CONFLICT");
+    expect(conflictErr?.details?.["currentVersion"]).toBe(1);
+
+    // Retrying with expectedVersion=1 succeeds -> version=2
+    state = decide(
+      state,
+      {
+        type: "ReplaceContextSection",
+        projectId: "p1",
+        docName: "architecture",
+        sectionId: "arch-1",
+        heading: "Topology",
+        body: "Updated UDS 0600 bridge",
+        expectedVersion: 1,
+        actorRole: "coordinator",
+      },
+      makeCtx("c-arch-2", 150),
+    ).nextState;
+    expect(state.sharedContextByProject["p1"]?.docs.architecture?.version).toBe(2);
+    expect(state.sharedContextByProject["p1"]?.docs.architecture?.sections[0]?.body).toBe(
+      "Updated UDS 0600 bridge",
+    );
+  });
+
+  it("enforces spawn_worker idempotency dedup, max_concurrent_workers queueing, untrusted gate, and depth <= 1", () => {
+    let state = createEmptyOrchestratorState();
+    state = decide(
+      state,
+      {
+        type: "CreateProject",
+        projectId: "p1",
+        repoId: "r1",
+        primaryThreadId: "coord-1",
+        name: "SpawnProj",
+        rootPath: "/repo",
+        defaultBaseBranch: "main",
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "codex",
+      },
+      makeCtx("c-init", 100),
+    ).nextState;
+
+    // Lower maxConcurrentWorkers to 1 for deterministic capacity test
+    const baseProj = state.projects["p1"];
+    if (!baseProj) {
+      throw new Error("Expected project p1");
+    }
+    state = {
+      ...state,
+      projects: {
+        ...state.projects,
+        p1: { ...baseProj, maxConcurrentWorkers: 1 },
+      },
+    };
+
+    // 1. Spawn first worker (trusted) -> status running + START_TURN + CREATE_WORKTREE
+    const spawn1 = decide(
+      state,
+      {
+        type: "SpawnWorkerFromMcp",
+        projectId: "p1",
+        coordinatorThreadId: "coord-1",
+        coordinatorTurnId: "ct-1",
+        callerRole: "coordinator",
+        trustLevel: "trusted",
+        workerThreadId: "w-1",
+        taskId: "task-1",
+        initialTurnId: "wt-1",
+        initialUserMessageId: "wm-1",
+        taskTitle: "Build API",
+        prompt: "Implement endpoints",
+        promptHash: "hash-a",
+      },
+      makeCtx("c-spawn-1", 200),
+    );
+    state = spawn1.nextState;
+    expect(state.threads["w-1"]?.status).toBe("running");
+    expect(state.tasks["task-1"]?.status).toBe("in_progress");
+    expect(spawn1.outboxEffects.map((e) => e.effectType)).toEqual([
+      "CREATE_WORKTREE",
+      "START_TURN",
+    ]);
+
+    // 2. Duplicate (turnId, taskTitle, promptHash) -> strict idempotent no-op!
+    const dupSpawn = decide(
+      state,
+      {
+        type: "SpawnWorkerFromMcp",
+        projectId: "p1",
+        coordinatorThreadId: "coord-1",
+        coordinatorTurnId: "ct-1",
+        callerRole: "coordinator",
+        trustLevel: "trusted",
+        workerThreadId: "w-dup",
+        taskId: "task-dup",
+        initialTurnId: "wt-dup",
+        initialUserMessageId: "wm-dup",
+        taskTitle: "Build API",
+        prompt: "Implement endpoints",
+        promptHash: "hash-a",
+      },
+      makeCtx("c-spawn-dup", 210),
+    );
+    expect(dupSpawn.events).toHaveLength(0);
+    expect(dupSpawn.outboxEffects).toHaveLength(0);
+    expect(dupSpawn.nextState.threads["w-dup"]).toBeUndefined();
+
+    // 3. Exceeding max_concurrent_workers (1) -> queued (NO START_TURN yet)
+    const spawn2 = decide(
+      state,
+      {
+        type: "SpawnWorkerFromMcp",
+        projectId: "p1",
+        coordinatorThreadId: "coord-1",
+        coordinatorTurnId: "ct-1",
+        callerRole: "coordinator",
+        trustLevel: "trusted",
+        workerThreadId: "w-2",
+        taskId: "task-2",
+        initialTurnId: "wt-2",
+        initialUserMessageId: "wm-2",
+        taskTitle: "Write Docs",
+        prompt: "Document API",
+        promptHash: "hash-b",
+      },
+      makeCtx("c-spawn-2", 220),
+    );
+    state = spawn2.nextState;
+    expect(state.threads["w-2"]?.status).toBe("queued");
+    expect(state.tasks["task-2"]?.status).toBe("queued");
+    expect(spawn2.outboxEffects.some((e) => e.effectType === "START_TURN")).toBe(false);
+
+    // 4. Untrusted turn -> pending approval gate (awaiting_permission, NO START_TURN)
+    const spawnUntrusted = decide(
+      state,
+      {
+        type: "SpawnWorkerFromMcp",
+        projectId: "p1",
+        coordinatorThreadId: "coord-1",
+        coordinatorTurnId: "ct-untrusted",
+        callerRole: "coordinator",
+        trustLevel: "untrusted",
+        workerThreadId: "w-untrusted",
+        taskId: "task-untrusted",
+        initialTurnId: "wt-u",
+        initialUserMessageId: "wm-u",
+        taskTitle: "Run External Webhook Task",
+        prompt: "Process webhook",
+        promptHash: "hash-u",
+        permissionId: "perm-u1",
+      },
+      makeCtx("c-spawn-u", 230),
+    );
+    state = spawnUntrusted.nextState;
+    expect(state.threads["w-untrusted"]?.status).toBe("awaiting_permission");
+    expect(state.permissions["perm-u1"]?.status).toBe("pending");
+    expect(spawnUntrusted.outboxEffects).toHaveLength(0);
+
+    // 5. Spawn depth > 1 forbidden: Worker cannot spawn sub-worker
+    expect(() =>
+      decide(
+        state,
+        {
+          type: "SpawnWorkerFromMcp",
+          projectId: "p1",
+          coordinatorThreadId: "w-1",
+          coordinatorTurnId: "wt-1",
+          callerRole: "worker",
+          trustLevel: "trusted",
+          workerThreadId: "w-sub",
+          taskId: "task-sub",
+          initialTurnId: "wt-sub",
+          initialUserMessageId: "wm-sub",
+          taskTitle: "Sub-worker",
+          prompt: "Forbidden",
+          promptHash: "hash-sub",
+        },
+        makeCtx("c-spawn-depth", 240),
+      ),
+    ).toThrow(/depth > 1|cannot spawn/i);
+  });
+
+  it("coalesces inbox items by (kind, refId) and hydrates Phase 3 tables cleanly from SQLite", () => {
+    const dir = makeTempDir("anyprojects-p3-db-");
+    const db = new MainDb(join(dir, "main.db"));
+    const sink = new EventSink(db);
+
+    try {
+      let state = createEmptyOrchestratorState();
+      const applyAndCommit = (cmdId: string, cmd: Parameters<typeof decide>[1], now: number) => {
+        const res = decide(state, cmd, makeCtx(cmdId, now));
+        sink.commit({
+          commandId: cmdId,
+          commandType: cmd.type,
+          projectId: cmd.projectId,
+          events: res.events,
+          outboxEffects: res.outboxEffects,
+          now,
+        });
+        state = res.nextState;
+        return res;
+      };
+
+      applyAndCommit(
+        "c1",
+        {
+          type: "CreateProject",
+          projectId: "p1",
+          repoId: "r1",
+          primaryThreadId: "coord-1",
+          name: "HydrateProj",
+          rootPath: "/repo",
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+        100,
+      );
+
+      applyAndCommit(
+        "c2",
+        {
+          type: "CreateThread",
+          projectId: "p1",
+          threadId: "w-1",
+          role: "worker",
+          origin: "spawned",
+          title: "Worker 1",
+          preferredEngine: "codex",
+        },
+        110,
+      );
+
+      applyAndCommit(
+        "c3",
+        {
+          type: "UpdateGoalDocument",
+          projectId: "p1",
+          sections: [{ sectionId: "g1", heading: "Goal", body: "Complete Phase 3" }],
+        },
+        120,
+      );
+
+      applyAndCommit(
+        "c4",
+        {
+          type: "ProposeContextUpdate",
+          projectId: "p1",
+          proposalId: "prop-1",
+          workerThreadId: "w-1",
+          targetDoc: "decisions",
+          title: "Use UDS 0600",
+          body: "Avoid TCP port collisions",
+        },
+        130,
+      );
+
+      applyAndCommit(
+        "c5",
+        {
+          type: "ReviewContextProposal",
+          projectId: "p1",
+          proposalId: "prop-1",
+          decision: "accept",
+          reviewerRole: "coordinator",
+          entryId: "entry-1",
+        },
+        140,
+      );
+
+      // Enqueue two updates for same (kind, refId) -> first must be coalesced to superseded!
+      applyAndCommit(
+        "c6",
+        {
+          type: "EnqueueInboxItem",
+          projectId: "p1",
+          itemId: "inb-1",
+          threadId: "coord-1",
+          kind: "worker_finished",
+          refId: "w-1",
+          refRev: 1,
+          wakes: true,
+        },
+        150,
+      );
+
+      applyAndCommit(
+        "c7",
+        {
+          type: "EnqueueInboxItem",
+          projectId: "p1",
+          itemId: "inb-2",
+          threadId: "coord-1",
+          kind: "worker_finished",
+          refId: "w-1",
+          refRev: 2,
+          wakes: true,
+        },
+        160,
+      );
+
+      applyAndCommit(
+        "c8",
+        {
+          type: "PauseAutonomousLoop",
+          projectId: "p1",
+          threadId: "coord-1",
+          consecutiveTurns: 6,
+          reason: "Limit reached",
+        },
+        170,
+      );
+
+      // Hydrate fresh state from SQLite
+      const hydrated = db.readOrchestratorState();
+      expect(hydrated.inboxItems["inb-1"]?.status).toBe("superseded");
+      expect(hydrated.inboxItems["inb-2"]?.status).toBe("pending");
+      expect(hydrated.inboxItems["inb-2"]?.refRev).toBe(2);
+      expect(hydrated.sharedContextByProject["p1"]?.docs.goal?.sections[0]?.body).toBe(
+        "Complete Phase 3",
+      );
+      expect(hydrated.sharedContextByProject["p1"]?.entries).toHaveLength(1);
+      expect(hydrated.sharedContextByProject["p1"]?.proposals[0]?.status).toBe("accepted");
+      expect(hydrated.autonomousPausedByProject["p1"]).toBe(true);
+      expect(hydrated.autonomousTurnsSinceUserByProject["p1"]).toBe(6);
+
+      // Verify WorkspaceProjectionSnapshot hydration
+      const snap = db.readWorkspaceSnapshot("p1");
+      expect(snap.state.sharedContext?.docs.goal?.version).toBe(1);
+      expect(snap.state.sharedContext?.entries[0]?.title).toBe("Use UDS 0600");
+      expect(snap.state.sharedContext?.proposals[0]?.status).toBe("accepted");
+      expect(snap.state.inboxPendingCount).toBe(2); // context_proposal + inb-2
+      expect(snap.state.autonomousPaused).toBe(true);
+      expect(snap.state.autonomousTurnsSinceUser).toBe(6);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("evaluates role-based permission policies accurately", () => {
+    expect(
+      evaluatePermissionPolicy({
+        role: "coordinator",
+        toolName: "mcp__anyprojects__spawn_worker",
+        toolKind: "other",
+        worktreePath: "/wt/coordinator-ro",
+      }),
+    ).toBe("auto_allow");
+
+    expect(
+      evaluatePermissionPolicy({
+        role: "coordinator",
+        toolName: "read_file",
+        toolKind: "read",
+        worktreePath: "/wt/coordinator-ro",
+      }),
+    ).toBe("auto_allow");
+
+    expect(
+      evaluatePermissionPolicy({
+        role: "coordinator",
+        toolName: "write_file",
+        toolKind: "edit",
+        rawInput: { path: "/wt/coordinator-ro/a.ts" },
+        worktreePath: "/wt/coordinator-ro",
+      }),
+    ).toBe("deny_coordinator");
+
+    expect(
+      evaluatePermissionPolicy({
+        role: "worker",
+        toolName: "write_file",
+        toolKind: "edit",
+        rawInput: { path: "/wt/worker-1/src/app.ts" },
+        worktreePath: "/wt/worker-1",
+      }),
+    ).toBe("auto_allow");
+
+    expect(
+      evaluatePermissionPolicy({
+        role: "worker",
+        toolName: "write_file",
+        toolKind: "edit",
+        rawInput: { path: "/etc/passwd" },
+        worktreePath: "/wt/worker-1",
+      }),
+    ).toBe("escalate");
+
+    expect(
+      evaluatePermissionPolicy({
+        role: "worker",
+        toolName: "bash",
+        toolKind: "execute",
+        rawInput: { cmd: "git push origin main" },
+        worktreePath: "/wt/worker-1",
+      }),
+    ).toBe("escalate");
+  });
+});
+
+describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbox Scheduler", () => {
+  it("enforces Coordinator 4-layer defense: detached coordinator-ro auto-revert, mechanical deny, wall-clock budget, and Worker permission scoping", async () => {
+    const dir = makeTempDir("anyprojects-p3-defense-");
+    const repoPath = createTempGitRepo(dir);
+    const dataDir = join(dir, "data");
+    const logPath = join(dir, "acp-defense.log");
+    const mockScript = writePhase3MockAcp(dir, logPath);
+
+    const server = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      coordinatorTurnBudgetMs: 100,
+      inboxDebounceMs: 50,
+      engineSpecs: {
+        claude: { engine: "claude", command: process.execPath, args: [mockScript] },
+        codex: { engine: "codex", command: process.execPath, args: [mockScript] },
+      },
+    });
+    activeServers.push(server);
+
+    const client = await TestWsClient.connect(server.wsUrl);
+    try {
+      client.send({ t: "subscribe", projectId: "", liveThreads: [] });
+      await client.waitFor((f) => f.t === "snapshot");
+
+      client.send({
+        t: "command",
+        commandId: "c-p",
+        payload: {
+          type: "CreateProject",
+          projectId: "proj-def",
+          repoId: "repo-def",
+          primaryThreadId: "th-coord",
+          name: "DefenseProj",
+          rootPath: repoPath,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "c-p");
+
+      // Layer 2: Dirty coordinator-ro -> auto-reverted + CoordinatorViolationRecorded(dirty_worktree)
+      client.send({
+        t: "command",
+        commandId: "c-dirty",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-def",
+          threadId: "th-coord",
+          turnId: "t-dirty",
+          userMessageId: "u-dirty",
+          text: "SCENARIO:DIRTY_COORDINATOR",
+        },
+      });
+
+      const dirtyViolation = await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "coordinator.violationRecorded" && op.violation.kind === "dirty_worktree",
+          ),
+      );
+      expect(dirtyViolation.t).toBe("delta");
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.id === "t-dirty" &&
+              op.turn.status === "completed",
+          ),
+      );
+
+      // Verify Coordinator ran in detached HEAD `coordinator-ro` AND both coordinator-ro & main repo are clean!
+      const coordWt = server.mainDb.getThreadWorktree("th-coord");
+      expect(coordWt?.branchName).toBeNull();
+      expect(coordWt?.worktreePath).toContain("coordinator-ro");
+      if (!coordWt) {
+        throw new Error("Expected coordinator-ro worktree");
+      }
+      const roStatus = execFileSync("git", ["-C", coordWt.worktreePath, "status", "--porcelain"], {
+        encoding: "utf8",
+      }).trim();
+      expect(roStatus).toBe("");
+      expect(readFileSync(join(repoPath, "README.md"), "utf8")).toBe("phase3 baseline\n");
+
+      // Layer 1 + MCP injection verified in mock ACP log
+      const logsAfterDirty = readJsonlLog(logPath);
+      const sessNew = logsAfterDirty.find((e) => e["event"] === "session_new");
+      expect(sessNew?.["roleEnv"]).toBe("coordinator");
+      expect(sessNew?.["readOnlyEnv"]).toBe("1");
+      expect(sessNew?.["mcpServerNames"]).toContain("anyprojects");
+      expect(sessNew?.["hasCapToken"]).toBe(true);
+
+      // Layer 3: Coordinator non-read/search tool (`execute`) mechanically denied + violation emitted
+      client.send({
+        t: "command",
+        commandId: "c-deny",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-def",
+          threadId: "th-coord",
+          turnId: "t-deny",
+          userMessageId: "u-deny",
+          text: "SCENARIO:COORD_FORBIDDEN_TOOL",
+        },
+      });
+
+      const toolViolation = await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "coordinator.violationRecorded" && op.violation.kind === "disallowed_tool",
+          ),
+      );
+      expect(toolViolation.t).toBe("delta");
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.id === "t-deny" &&
+              op.turn.status === "completed",
+          ),
+      );
+      // Confirm no pending human permission was created for Coordinator's execute request
+      expect(Object.values(server.commandQueue.getState().permissions)).toHaveLength(0);
+
+      // Layer 4: Coordinator exceeding wall-clock budget (100ms) emits wall_clock_exceeded violation
+      client.send({
+        t: "command",
+        commandId: "c-slow",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-def",
+          threadId: "th-coord",
+          turnId: "t-slow",
+          userMessageId: "u-slow",
+          text: "SCENARIO:SLOW_TURN",
+        },
+      });
+      const budgetViolation = await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "coordinator.violationRecorded" &&
+              op.violation.kind === "wall_clock_exceeded",
+          ),
+      );
+      expect(budgetViolation.t).toBe("delta");
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.id === "t-slow" &&
+              op.turn.status === "completed",
+          ),
+      );
+
+      // Worker Layer 3: edit inside worktree auto-allowed; edit outside worktree escalates to human approval
+      client.send({
+        t: "command",
+        commandId: "c-w1",
+        payload: {
+          type: "CreateThread",
+          projectId: "proj-def",
+          threadId: "th-worker-1",
+          title: "Scoped Worker",
+          role: "worker",
+          preferredEngine: "codex",
+          createWorktree: true,
+        },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) => op.op === "worktree.created" && op.worktree.threadId === "th-worker-1",
+          ),
+      );
+
+      client.send({
+        t: "command",
+        commandId: "c-w-in",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-def",
+          threadId: "th-worker-1",
+          turnId: "tw-in",
+          userMessageId: "uw-in",
+          text: "SCENARIO:WORKER_INSIDE_EDIT",
+        },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" && op.turn.id === "tw-in" && op.turn.status === "completed",
+          ),
+      );
+      expect(server.commandQueue.getState().threads["th-worker-1"]?.finishSummary).toContain(
+        "allow_once",
+      );
+
+      client.send({
+        t: "command",
+        commandId: "c-w-out",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-def",
+          threadId: "th-worker-1",
+          turnId: "tw-out",
+          userMessageId: "uw-out",
+          text: "SCENARIO:WORKER_OUTSIDE_EDIT",
+        },
+      });
+      const permFrame = await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some((op) => op.op === "permission.upserted" && op.permission.status === "pending"),
+      );
+      let pendingPermId = "";
+      if (permFrame.t === "delta") {
+        const permOp = permFrame.ops.find((op) => op.op === "permission.upserted");
+        if (permOp?.op === "permission.upserted") {
+          pendingPermId = permOp.permission.id;
+        }
+      }
+      expect(pendingPermId).not.toBe("");
+
+      client.send({
+        t: "command",
+        commandId: "c-w-resolve",
+        payload: {
+          type: "ResolvePermission",
+          projectId: "proj-def",
+          permissionId: pendingPermId,
+          decision: "denied",
+        },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.id === "tw-out" &&
+              op.turn.status === "completed",
+          ),
+      );
+      expect(server.commandQueue.getState().threads["th-worker-1"]?.finishSummary).toContain(
+        "reject_once",
+      );
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("auto-nudges a Worker once when finish is omitted, and escalates to needs_input + coordinator_inbox if omitted again", async () => {
+    const dir = makeTempDir("anyprojects-p3-nudge-");
+    const repoPath = createTempGitRepo(dir);
+    const dataDir = join(dir, "data");
+    const logPath = join(dir, "acp-nudge.log");
+    const mockScript = writePhase3MockAcp(dir, logPath);
+
+    const server = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      inboxDebounceMs: 10_000, // keep coordinator idle so we inspect inbox cleanly
+      engineSpecs: {
+        claude: { engine: "claude", command: process.execPath, args: [mockScript] },
+        codex: { engine: "codex", command: process.execPath, args: [mockScript] },
+      },
+    });
+    activeServers.push(server);
+
+    const client = await TestWsClient.connect(server.wsUrl);
+    try {
+      client.send({ t: "subscribe", projectId: "", liveThreads: [] });
+      await client.waitFor((f) => f.t === "snapshot");
+
+      client.send({
+        t: "command",
+        commandId: "c-p",
+        payload: {
+          type: "CreateProject",
+          projectId: "proj-nudge",
+          repoId: "repo-nudge",
+          primaryThreadId: "th-coord",
+          name: "NudgeProj",
+          rootPath: repoPath,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "c-p");
+
+      // Case A: Worker forgets finish on turn 1 -> server sends ONE finish_nudge -> Worker calls finish(done)
+      client.send({
+        t: "command",
+        commandId: "c-wa",
+        payload: {
+          type: "CreateThread",
+          projectId: "proj-nudge",
+          threadId: "th-w-ok",
+          title: "Worker Obeys Nudge",
+          role: "worker",
+          preferredEngine: "codex",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "c-wa");
+
+      client.send({
+        t: "command",
+        commandId: "c-wa-p",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-nudge",
+          threadId: "th-w-ok",
+          turnId: "t-wa-1",
+          userMessageId: "u-wa-1",
+          text: "SCENARIO:WORKER_CALL_FINISH_ON_NUDGE",
+        },
+      });
+
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "thread.upserted" &&
+              op.thread.id === "th-w-ok" &&
+              op.thread.status === "completed",
+          ),
+      );
+      const turnsA = server.mainDb.listTurnsForThread("th-w-ok");
+      expect(turnsA.map((t) => t.triggerKind)).toEqual(["user", "finish_nudge"]);
+      expect(server.commandQueue.getState().threads["th-w-ok"]?.finishSummary).toBe(
+        "Called finish after automatic nudge",
+      );
+
+      // Case B: Worker NEVER calls finish even after nudge -> max 1 nudge -> escalated to needs_input + worker_question!
+      client.send({
+        t: "command",
+        commandId: "c-wb",
+        payload: {
+          type: "CreateThread",
+          projectId: "proj-nudge",
+          threadId: "th-w-miss",
+          title: "Worker Ignores Nudge",
+          role: "worker",
+          preferredEngine: "codex",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "c-wb");
+
+      client.send({
+        t: "command",
+        commandId: "c-wb-p",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-nudge",
+          threadId: "th-w-miss",
+          turnId: "t-wb-1",
+          userMessageId: "u-wb-1",
+          text: "SCENARIO:WORKER_NEVER_FINISH",
+        },
+      });
+
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "thread.upserted" &&
+              op.thread.id === "th-w-miss" &&
+              op.thread.status === "needs_input",
+          ),
+      );
+
+      const turnsB = server.mainDb.listTurnsForThread("th-w-miss");
+      expect(turnsB).toHaveLength(2);
+      expect(turnsB.map((t) => t.triggerKind)).toEqual(["user", "finish_nudge"]);
+
+      const inboxItems = server.mainDb.listInboxItems("th-coord", "pending");
+      expect(
+        inboxItems.some((item) => item.kind === "worker_question" && item.refId === "th-w-miss"),
+      ).toBe(true);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("implements Coordinator Inbox Scheduler: wakes=0 no-wake, System-turn user-interrupt auto-cancel + requeue, and autonomous turn limit pause & resume", async () => {
+    const dir = makeTempDir("anyprojects-p3-inbox-");
+    const repoPath = createTempGitRepo(dir);
+    const dataDir = join(dir, "data");
+    const logPath = join(dir, "acp-inbox.log");
+    const mockScript = writePhase3MockAcp(dir, logPath);
+
+    const server = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      inboxDebounceMs: 40,
+      engineSpecs: {
+        claude: { engine: "claude", command: process.execPath, args: [mockScript] },
+        codex: { engine: "codex", command: process.execPath, args: [mockScript] },
+      },
+    });
+    activeServers.push(server);
+
+    const client = await TestWsClient.connect(server.wsUrl);
+    try {
+      client.send({ t: "subscribe", projectId: "", liveThreads: [] });
+      await client.waitFor((f) => f.t === "snapshot");
+
+      client.send({
+        t: "command",
+        commandId: "c-p",
+        payload: {
+          type: "CreateProject",
+          projectId: "proj-inb",
+          repoId: "repo-inb",
+          primaryThreadId: "th-coord",
+          name: "InboxProj",
+          rootPath: repoPath,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "c-p");
+
+      // Set max_autonomous_turns = 2 in DB & reload queue state
+      server.mainDb.writer
+        .prepare(`UPDATE projects SET max_autonomous_turns = 2 WHERE id = ?`)
+        .run("proj-inb");
+      server.commandQueue.reloadStateFromDb();
+
+      // 1. Enqueue wakes=false -> stays pending, NEVER wakes Coordinator
+      await server.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "EnqueueInboxItem",
+          projectId: "proj-inb",
+          itemId: "inb-nowake",
+          threadId: "th-coord",
+          kind: "btw_spawned",
+          refId: "w-btw",
+          refRev: 1,
+          wakes: false,
+          summary: "Passive btw spawned",
+        },
+      });
+      await new Promise((r) => setTimeout(r, 100));
+      expect(server.mainDb.listTurnsForThread("th-coord")).toHaveLength(0);
+      expect(server.mainDb.listInboxItems("th-coord", "pending")).toHaveLength(1);
+
+      // 2. Enqueue wakes=true with HOLD_SYSTEM_TURN -> wakes Coordinator in an inbox turn ->
+      //    User sends message while system turn is running -> auto-cancels system turn,
+      //    requeues delivered inbox items back to pending, and launches merged user turn
+      //    with "Respond to the user first"!
+      await server.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "EnqueueInboxItem",
+          projectId: "proj-inb",
+          itemId: "inb-hold",
+          threadId: "th-coord",
+          kind: "worker_finished",
+          refId: "HOLD_SYSTEM_TURN",
+          refRev: 1,
+          wakes: true,
+          summary: "HOLD_SYSTEM_TURN",
+        },
+      });
+
+      // Wait for the autonomous inbox turn to reach streaming
+      const sysTurnFrame = await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.threadId === "th-coord" &&
+              op.turn.triggerKind === "inbox" &&
+              op.turn.status === "streaming",
+          ),
+      );
+      let sysTurnId = "";
+      if (sysTurnFrame.t === "delta") {
+        const op = sysTurnFrame.ops.find(
+          (o) => o.op === "turn.upserted" && o.turn.triggerKind === "inbox",
+        );
+        if (op?.op === "turn.upserted") {
+          sysTurnId = op.turn.id;
+        }
+      }
+      expect(sysTurnId).not.toBe("");
+
+      // Now user sends a message over WS while the system turn is running!
+      client.send({
+        t: "command",
+        commandId: "c-user-interrupt",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-inb",
+          threadId: "th-coord",
+          turnId: "t-user-priority",
+          userMessageId: "u-priority",
+          text: "Urgent user question!",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "c-user-interrupt");
+
+      // Wait for interrupting user turn to complete
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.id === "t-user-priority" &&
+              op.turn.status === "completed",
+          ),
+      );
+
+      // Verify old system turn was interrupted & inbox items were requeued then re-delivered to t-user-priority
+      expect(server.commandQueue.getState().turns[sysTurnId]?.status).toBe("interrupted");
+      const allInboxAfterInterrupt = server.mainDb.listInboxItems("th-coord");
+      expect(allInboxAfterInterrupt.every((i) => i.deliveredTurnId === "t-user-priority")).toBe(
+        true,
+      );
+
+      const promptLogs = readJsonlLog(logPath).filter((e) => e["event"] === "session_prompt");
+      const lastPromptText = String(promptLogs.at(-1)?.["promptText"] ?? "");
+      expect(lastPromptText).toContain("Respond to the user first");
+      expect(lastPromptText).toContain("Urgent user question!");
+      expect(lastPromptText).toContain("HOLD_SYSTEM_TURN");
+
+      // 3. Autonomous turn limit guard (maxAutonomousTurns = 2):
+      //    Run 2 autonomous inbox turns -> autonomousPaused becomes true -> 3rd inbox item does NOT wake!
+      await server.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "EnqueueInboxItem",
+          projectId: "proj-inb",
+          itemId: "inb-auto-1",
+          threadId: "th-coord",
+          kind: "worker_finished",
+          refId: "w-auto-1",
+          refRev: 1,
+          wakes: true,
+          summary: "Auto turn 1",
+        },
+      });
+      await client.waitFor((f) => {
+        if (f.t !== "delta") return false;
+        const turns = server.mainDb
+          .listTurnsForThread("th-coord")
+          .filter((t) => t.triggerKind === "inbox" && t.status === "completed");
+        return turns.length >= 1;
+      });
+
+      await server.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "EnqueueInboxItem",
+          projectId: "proj-inb",
+          itemId: "inb-auto-2",
+          threadId: "th-coord",
+          kind: "worker_finished",
+          refId: "w-auto-2",
+          refRev: 1,
+          wakes: true,
+          summary: "Auto turn 2",
+        },
+      });
+
+      // After 2nd consecutive autonomous turn completes, AutonomousLoopPaused fires!
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some((op) => op.op === "autonomous.changed" && op.paused === true),
+      );
+      expect(server.commandQueue.getState().autonomousPausedByProject["proj-inb"]).toBe(true);
+
+      const completedBefore3rd = server.mainDb
+        .listTurnsForThread("th-coord")
+        .filter((t) => t.triggerKind === "inbox" && t.status === "completed").length;
+
+      // 3rd waking inbox item arrives while paused -> MUST NOT auto-wake!
+      await server.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "EnqueueInboxItem",
+          projectId: "proj-inb",
+          itemId: "inb-auto-3",
+          threadId: "th-coord",
+          kind: "worker_finished",
+          refId: "w-auto-3",
+          refRev: 1,
+          wakes: true,
+          summary: "Waiting for resume",
+        },
+      });
+      await new Promise((r) => setTimeout(r, 120));
+      const completedWhilePaused = server.mainDb
+        .listTurnsForThread("th-coord")
+        .filter((t) => t.triggerKind === "inbox" && t.status === "completed").length;
+      expect(completedWhilePaused).toBe(completedBefore3rd);
+
+      // Human clicks ResumeAutonomousLoop -> unpauses and drains the waiting 3rd inbox item!
+      client.send({
+        t: "command",
+        commandId: "c-resume",
+        payload: {
+          type: "ResumeAutonomousLoop",
+          projectId: "proj-inb",
+          threadId: "th-coord",
+        },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some((op) => op.op === "autonomous.changed" && op.paused === false),
+      );
+
+      // Wait for 3rd inbox turn to complete automatically after resume
+      await client.waitFor(() => {
+        const doneCount = server.mainDb
+          .listTurnsForThread("th-coord")
+          .filter((t) => t.triggerKind === "inbox" && t.status === "completed").length;
+        return doneCount >= completedBefore3rd + 1;
+      });
+      expect(server.commandQueue.getState().autonomousPausedByProject["proj-inb"]).toBe(false);
+    } finally {
+      await client.close();
+    }
+  });
+});

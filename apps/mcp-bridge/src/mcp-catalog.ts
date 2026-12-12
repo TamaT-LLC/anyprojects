@@ -1,0 +1,428 @@
+import type { ThreadRole } from "@anyprojects/contracts";
+
+export const ANYPROJECTS_MCP_SERVER_NAME = "anyprojects" as const;
+export const ANYPROJECTS_MCP_PROTOCOL_VERSION = "2024-11-05" as const;
+export const ANYPROJECTS_MCP_SERVER_VERSION = "0.1.0" as const;
+
+export type McpFlatScalarType = "string" | "number" | "integer" | "boolean";
+
+export interface McpToolPropertySchema {
+  readonly type: McpFlatScalarType | "array";
+  readonly description: string;
+  readonly enum?: readonly string[];
+  readonly items?: {
+    readonly type: "string";
+    readonly enum?: readonly string[];
+  };
+  readonly minimum?: number;
+  readonly maximum?: number;
+}
+
+export interface McpToolInputSchema {
+  readonly type: "object";
+  readonly properties: Readonly<Record<string, McpToolPropertySchema>>;
+  readonly required: readonly string[];
+  readonly additionalProperties: false;
+}
+
+export interface McpToolDefinition {
+  readonly name: string;
+  readonly description: string;
+  readonly inputSchema: McpToolInputSchema;
+}
+
+const ENGINE_ENUM = ["claude", "codex", "antigravity", "grok"] as const;
+
+const THREAD_STATUS_ENUM = [
+  "idle",
+  "queued",
+  "running",
+  "awaiting_permission",
+  "reminded",
+  "needs_input",
+  "blocked",
+  "completed",
+  "failed",
+  "archived",
+] as const;
+
+const SHARED_CONTEXT_DOC_ENUM = ["goal", "architecture", "decisions", "discoveries"] as const;
+
+const SHARED_CONTEXT_ENTRY_DOC_ENUM = ["decisions", "discoveries"] as const;
+
+const SHARED_CONTEXT_PROPOSAL_TARGET_ENUM = ["architecture", "decisions", "discoveries"] as const;
+
+const READ_SHARED_CONTEXT_TOOL: McpToolDefinition = {
+  name: "read_shared_context",
+  description:
+    "Read the canonical SQLite Shared Context document (goal, architecture, decisions, or discoveries) with its current version and content. Always non-blocking.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      docName: {
+        type: "string",
+        enum: SHARED_CONTEXT_DOC_ENUM,
+        description: "Shared Context document name to read.",
+      },
+    },
+    required: ["docName"],
+    additionalProperties: false,
+  },
+};
+
+export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
+  {
+    name: "spawn_worker",
+    description:
+      "Delegate an implementation task to a new isolated Worker thread and Git worktree. Idempotent per (turnId, taskTitle, promptHash). Returns immediately with { workerThreadId, taskId, status } without waiting. Never edit files yourself; delegate via this tool.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        taskTitle: {
+          type: "string",
+          description: "Short imperative title for the task board item and Worker thread.",
+        },
+        prompt: {
+          type: "string",
+          description: "Complete self-contained task brief and acceptance criteria for the Worker.",
+        },
+        engine: {
+          type: "string",
+          enum: ENGINE_ENUM,
+          description: "Optional engine override (defaults to project defaultWorkerEngine).",
+        },
+        model: {
+          type: "string",
+          description: "Optional model identifier override for the Worker.",
+        },
+        effort: {
+          type: "string",
+          description: "Optional reasoning effort level override for the Worker.",
+        },
+        baseBranch: {
+          type: "string",
+          description: "Optional base branch for the Worker worktree (defaults to project base).",
+        },
+      },
+      required: ["taskTitle", "prompt"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "fork_arena",
+    description:
+      "Spawn multiple Arena Workers across specified engines from the same base checkpoint and Shared Context to compare approaches in parallel. Returns immediately with { arenaGroupId, workerThreadIds }.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        taskTitle: {
+          type: "string",
+          description: "Task title shared across the Arena comparison group.",
+        },
+        prompt: {
+          type: "string",
+          description: "Task prompt sent identically to every Arena Worker.",
+        },
+        engines: {
+          type: "array",
+          items: { type: "string", enum: ENGINE_ENUM },
+          description: "List of engine IDs to race in parallel.",
+        },
+        baseBranch: {
+          type: "string",
+          description: "Optional base branch for all Arena worktrees.",
+        },
+      },
+      required: ["taskTitle", "prompt", "engines"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "list_workers",
+    description:
+      "List Workers in the current project with their status, revision, latest checkpoint summary, and any detected merge conflicts. Non-blocking snapshot; do not poll in a loop.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        statusFilter: {
+          type: "string",
+          enum: THREAD_STATUS_ENUM,
+          description: "Optional thread status filter.",
+        },
+      },
+      required: [],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "inspect_worker",
+    description:
+      "Inspect a specific Worker's finish report, latest checkpoint, recent message excerpt, and optional git diff --stat summary.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workerThreadId: {
+          type: "string",
+          description: "Target Worker thread ID.",
+        },
+        includeDiffStat: {
+          type: "boolean",
+          description: "When true, include git diff --stat for the Worker's worktree/checkpoint.",
+        },
+      },
+      required: ["workerThreadId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "steer_worker",
+    description:
+      "Send follow-up feedback or clarification to a completed, blocked, or needs_input Worker as a new turn. Returns immediately.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workerThreadId: {
+          type: "string",
+          description: "Target Worker thread ID.",
+        },
+        feedbackPrompt: {
+          type: "string",
+          description: "Follow-up instructions or review feedback for the Worker.",
+        },
+      },
+      required: ["workerThreadId", "feedbackPrompt"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "cancel_worker",
+    description:
+      "Cancel the active turn of a running Worker thread and record the cancellation reason.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workerThreadId: {
+          type: "string",
+          description: "Target Worker thread ID to cancel.",
+        },
+        reason: {
+          type: "string",
+          description: "Concise reason for cancelling the Worker turn.",
+        },
+      },
+      required: ["workerThreadId", "reason"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "git_summary",
+    description:
+      "Read-only Git history and diff --stat summary for the project repository. Use this instead of shell commands.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        refRange: {
+          type: "string",
+          description: "Optional git revision range (e.g., main..HEAD) for log and diff --stat.",
+        },
+        maxCommits: {
+          type: "integer",
+          minimum: 1,
+          maximum: 100,
+          description: "Maximum number of commits to include in git log --oneline (default 20).",
+        },
+      },
+      required: [],
+      additionalProperties: false,
+    },
+  },
+  READ_SHARED_CONTEXT_TOOL,
+  {
+    name: "append_context_entry",
+    description:
+      "Append an immutable decision or discovery entry to Shared Context (decisions or discoveries) and return the incremented contextVersion.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        docName: {
+          type: "string",
+          enum: SHARED_CONTEXT_ENTRY_DOC_ENUM,
+          description: "Append-only document name (decisions or discoveries).",
+        },
+        title: {
+          type: "string",
+          description: "Concise entry title.",
+        },
+        body: {
+          type: "string",
+          description: "Entry body describing the decision or discovery.",
+        },
+      },
+      required: ["docName", "title", "body"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "replace_context_section",
+    description:
+      "Update or insert a section in the architecture Shared Context document using optimistic locking (expectedVersion). The goal document is user-only and cannot be modified by Coordinator.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        docName: {
+          type: "string",
+          enum: ["architecture"],
+          description: "Target structured document (Coordinator may only edit architecture).",
+        },
+        sectionId: {
+          type: "string",
+          description: "Stable identifier of the section to replace or create.",
+        },
+        heading: {
+          type: "string",
+          description: "Section heading.",
+        },
+        body: {
+          type: "string",
+          description: "Replacement Markdown body for the section.",
+        },
+        expectedVersion: {
+          type: "integer",
+          minimum: 0,
+          description: "Expected current document version for optimistic concurrency control.",
+        },
+      },
+      required: ["docName", "sectionId", "heading", "body", "expectedVersion"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "review_context_proposals",
+    description:
+      "Accept or reject a pending Shared Context update proposal submitted by a Worker. Accepting applies it atomically to Shared Context.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        proposalId: {
+          type: "string",
+          description: "ID of the pending Shared Context proposal.",
+        },
+        decision: {
+          type: "string",
+          enum: ["accept", "reject"],
+          description: "Whether to accept and apply the proposal or reject it.",
+        },
+      },
+      required: ["proposalId", "decision"],
+      additionalProperties: false,
+    },
+  },
+] as const;
+
+export const WORKER_TOOLS: readonly McpToolDefinition[] = [
+  {
+    name: "finish",
+    description:
+      "REQUIRED terminal tool: call finish before ending your turn to report done, blocked, or needs_input with a concise summary and optional nextSteps. Not calling finish triggers an automatic nudge and escalates to the Coordinator.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        status: {
+          type: "string",
+          enum: ["done", "blocked", "needs_input"],
+          description: "Terminal outcome of your assigned work.",
+        },
+        summary: {
+          type: "string",
+          description: "Concise summary of what was completed, blocked on, or needs clarification.",
+        },
+        nextSteps: {
+          type: "string",
+          description: "Optional recommended next steps or specific questions for the Coordinator.",
+        },
+      },
+      required: ["status", "summary"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "checkpoint",
+    description:
+      "Record an interim progress checkpoint (summary + nextSteps) during long tasks so progress survives failover or interruption.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        summary: {
+          type: "string",
+          description: "What has been verified and completed so far.",
+        },
+        nextSteps: {
+          type: "string",
+          description: "Exact next steps to continue from this checkpoint.",
+        },
+      },
+      required: ["summary", "nextSteps"],
+      additionalProperties: false,
+    },
+  },
+  READ_SHARED_CONTEXT_TOOL,
+  {
+    name: "propose_context_update",
+    description:
+      "Propose an update to Shared Context (architecture, decisions, or discoveries) for Coordinator or human review. Workers cannot mutate Shared Context directly.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        targetDoc: {
+          type: "string",
+          enum: SHARED_CONTEXT_PROPOSAL_TARGET_ENUM,
+          description: "Target Shared Context document for the proposed update.",
+        },
+        title: {
+          type: "string",
+          description: "Concise title or section heading for the proposal.",
+        },
+        body: {
+          type: "string",
+          description: "Proposed content detailing the specification, decision, or discovery.",
+        },
+      },
+      required: ["targetDoc", "title", "body"],
+      additionalProperties: false,
+    },
+  },
+] as const;
+
+export const COORDINATOR_TOOL_NAMES: readonly string[] = COORDINATOR_TOOLS.map((tool) => tool.name);
+export const WORKER_TOOL_NAMES: readonly string[] = WORKER_TOOLS.map((tool) => tool.name);
+
+const COORDINATOR_INSTRUCTIONS = [
+  "ROLE CONTRACT (COORDINATOR - READ-ONLY ORCHESTRATOR):",
+  "1. NEVER edit files, create files, or run shell commands. You run in a detached-HEAD read-only worktree; writes are denied and reverted as violations.",
+  "2. Delegate all code edits, builds, and tests to Workers via spawn_worker or fork_arena.",
+  "3. All anyprojects MCP tools are non-blocking and return immediately. Do NOT poll or wait for Workers; end your turn and the inbox will wake you when Workers report back.",
+  "4. Inspect Worker results with list_workers, inspect_worker, and git_summary; follow up via steer_worker or cancel_worker.",
+  "5. Maintain Shared Context via read_shared_context, append_context_entry (decisions/discoveries), replace_context_section (architecture only; goal is user-only), and review_context_proposals.",
+  "6. If a tool response includes _pendingNotifications, incorporate those updates before finishing your turn.",
+].join("\n");
+
+const WORKER_INSTRUCTIONS = [
+  "ROLE CONTRACT (WORKER - ISOLATED WORKTREE EXECUTOR):",
+  "1. Work strictly within your assigned Git worktree. Do not spawn sub-workers or mutate Shared Context directly.",
+  "2. MANDATORY: You MUST call finish({ status: 'done' | 'blocked' | 'needs_input', summary, nextSteps? }) before ending your turn.",
+  "3. For multi-step tasks, call checkpoint({ summary, nextSteps }) at meaningful milestones to preserve handoff state.",
+  "4. Use read_shared_context to consult goal, architecture, decisions, and discoveries, and use propose_context_update to submit new architectural findings or decisions for review.",
+].join("\n");
+
+export function getToolsForRole(role: ThreadRole): readonly McpToolDefinition[] {
+  return role === "coordinator" ? COORDINATOR_TOOLS : WORKER_TOOLS;
+}
+
+export function getServerInstructionsForRole(role: ThreadRole): string {
+  return role === "coordinator" ? COORDINATOR_INSTRUCTIONS : WORKER_INSTRUCTIONS;
+}
+
+export function isToolAllowedForRole(role: ThreadRole, toolName: string): boolean {
+  const names = role === "coordinator" ? COORDINATOR_TOOL_NAMES : WORKER_TOOL_NAMES;
+  return names.includes(toolName);
+}

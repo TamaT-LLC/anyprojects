@@ -1,12 +1,22 @@
 import type {
   Command,
+  CoordinatorInboxItem,
+  CoordinatorViolation,
   DomainEvent,
+  InboxItemKind,
   MessageItem,
   OutboxEffect,
   Permission,
   Project,
   ProjectRepository,
   PullRequestInfo,
+  SharedContextDoc,
+  SharedContextDocName,
+  SharedContextEntry,
+  SharedContextProposal,
+  SharedContextSection,
+  SharedContextState,
+  TaskItem,
   Thread,
   ThreadConflictInfo,
   ThreadStatus,
@@ -22,6 +32,13 @@ export interface DecisionContext {
   readonly nextId: () => string;
 }
 
+export interface SpawnDedupEntry {
+  readonly workerThreadId: string;
+  readonly taskId: string;
+  readonly status: ThreadStatus;
+  readonly permissionId: string | null;
+}
+
 export interface OrchestratorState {
   readonly projects: Readonly<Record<string, Project>>;
   readonly repositories: Readonly<Record<string, ProjectRepository>>;
@@ -34,6 +51,13 @@ export interface OrchestratorState {
   readonly conflicts: Readonly<Record<string, readonly ThreadConflictInfo[]>>;
   readonly prs: Readonly<Record<string, readonly PullRequestInfo[]>>;
   readonly nextOrdinalByThread: Readonly<Record<string, number>>;
+  readonly tasks: Readonly<Record<string, TaskItem>>;
+  readonly sharedContextByProject: Readonly<Record<string, SharedContextState>>;
+  readonly inboxItems: Readonly<Record<string, CoordinatorInboxItem>>;
+  readonly autonomousTurnsSinceUserByProject: Readonly<Record<string, number>>;
+  readonly autonomousPausedByProject: Readonly<Record<string, boolean>>;
+  readonly spawnDedupKeys: Readonly<Record<string, SpawnDedupEntry>>;
+  readonly violations: Readonly<Record<string, readonly CoordinatorViolation[]>>;
 }
 
 export interface DecisionResult {
@@ -47,15 +71,25 @@ export type OrchestratorErrorCode =
   | "ALREADY_EXISTS"
   | "INVALID_TURN_TRANSITION"
   | "INVALID_STATE"
-  | "THREAD_BUSY";
+  | "THREAD_BUSY"
+  | "FORBIDDEN"
+  | "VERSION_CONFLICT";
 
 export class OrchestratorError extends Error {
   readonly code: OrchestratorErrorCode;
+  readonly details?: Readonly<Record<string, unknown>>;
 
-  constructor(code: OrchestratorErrorCode, message: string) {
+  constructor(
+    code: OrchestratorErrorCode,
+    message: string,
+    details?: Readonly<Record<string, unknown>>,
+  ) {
     super(message);
     this.name = "OrchestratorError";
     this.code = code;
+    if (details !== undefined) {
+      this.details = details;
+    }
   }
 }
 
@@ -85,6 +119,24 @@ function assertTurnTransition(turn: Turn, to: TurnStatus): void {
   }
 }
 
+export function createEmptySharedContextState(): SharedContextState {
+  return {
+    docs: {},
+    entries: [],
+    proposals: [],
+    overallVersion: 0,
+  };
+}
+
+export function buildSpawnDedupKey(
+  projectId: string,
+  coordinatorTurnId: string,
+  taskTitle: string,
+  promptHash: string,
+): string {
+  return `${projectId}::${coordinatorTurnId}::${taskTitle}::${promptHash}`;
+}
+
 export function createEmptyOrchestratorState(): OrchestratorState {
   return {
     projects: {},
@@ -98,7 +150,75 @@ export function createEmptyOrchestratorState(): OrchestratorState {
     conflicts: {},
     prs: {},
     nextOrdinalByThread: {},
+    tasks: {},
+    sharedContextByProject: {},
+    inboxItems: {},
+    autonomousTurnsSinceUserByProject: {},
+    autonomousPausedByProject: {},
+    spawnDedupKeys: {},
+    violations: {},
   };
+}
+
+function getSharedContext(state: OrchestratorState, projectId: string): SharedContextState {
+  return state.sharedContextByProject[projectId] ?? createEmptySharedContextState();
+}
+
+function findPrimaryCoordinatorThread(
+  state: OrchestratorState,
+  projectId: string,
+): Thread | undefined {
+  return Object.values(state.threads).find(
+    (t) => t.projectId === projectId && t.role === "coordinator",
+  );
+}
+
+function countRunningWorkers(state: OrchestratorState, projectId: string): number {
+  let count = 0;
+  for (const thread of Object.values(state.threads)) {
+    if (thread.projectId === projectId && thread.role === "worker" && thread.status === "running") {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function countPendingInboxForThread(
+  state: OrchestratorState,
+  threadId: string,
+  excludeIds?: ReadonlySet<string>,
+): number {
+  let count = 0;
+  for (const item of Object.values(state.inboxItems)) {
+    if (item.threadId === threadId && item.status === "pending" && !excludeIds?.has(item.id)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function findCoalescableInboxIds(
+  state: OrchestratorState,
+  threadId: string,
+  kind: InboxItemKind,
+  refId: string,
+): string[] {
+  const ids: string[] = [];
+  for (const item of Object.values(state.inboxItems)) {
+    if (
+      item.threadId === threadId &&
+      item.status === "pending" &&
+      item.kind === kind &&
+      item.refId === refId
+    ) {
+      ids.push(item.id);
+    }
+  }
+  return ids;
+}
+
+function isAutonomousTrigger(triggerKind: Turn["triggerKind"]): boolean {
+  return triggerKind === "inbox" || triggerKind === "subscription";
 }
 
 function getNextOrdinal(state: OrchestratorState, threadId: string, offset = 0): number {
@@ -146,6 +266,18 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
         nextOrdinalByThread: {
           ...state.nextOrdinalByThread,
           [primaryThread.id]: state.nextOrdinalByThread[primaryThread.id] ?? 0,
+        },
+        sharedContextByProject: {
+          ...state.sharedContextByProject,
+          [project.id]: state.sharedContextByProject[project.id] ?? createEmptySharedContextState(),
+        },
+        autonomousTurnsSinceUserByProject: {
+          ...state.autonomousTurnsSinceUserByProject,
+          [project.id]: state.autonomousTurnsSinceUserByProject[project.id] ?? 0,
+        },
+        autonomousPausedByProject: {
+          ...state.autonomousPausedByProject,
+          [project.id]: state.autonomousPausedByProject[project.id] ?? false,
         },
       };
     }
@@ -204,9 +336,26 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
 
     case "TurnRequested": {
       const { turn } = event.payload;
+      const thread = state.threads[turn.threadId];
+      let autonomousTurnsSinceUserByProject = state.autonomousTurnsSinceUserByProject;
+      if (thread?.role === "coordinator") {
+        if (turn.triggerKind === "user") {
+          autonomousTurnsSinceUserByProject = {
+            ...state.autonomousTurnsSinceUserByProject,
+            [event.projectId]: 0,
+          };
+        } else if (isAutonomousTrigger(turn.triggerKind)) {
+          const prev = state.autonomousTurnsSinceUserByProject[event.projectId] ?? 0;
+          autonomousTurnsSinceUserByProject = {
+            ...state.autonomousTurnsSinceUserByProject,
+            [event.projectId]: prev + 1,
+          };
+        }
+      }
       return {
         ...state,
         turns: { ...state.turns, [turn.id]: turn },
+        autonomousTurnsSinceUserByProject,
       };
     }
 
@@ -542,6 +691,218 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
         },
       };
     }
+
+    case "TaskUpserted": {
+      const { task } = event.payload;
+      return {
+        ...state,
+        tasks: {
+          ...state.tasks,
+          [task.id]: task,
+        },
+      };
+    }
+
+    case "WorkerFinished": {
+      const existing = state.threads[event.payload.threadId];
+      if (!existing) {
+        return state;
+      }
+      return {
+        ...state,
+        threads: {
+          ...state.threads,
+          [existing.id]: {
+            ...existing,
+            finishSummary: event.payload.summary,
+            finishNextSteps: event.payload.nextSteps,
+            revision: event.payload.revision,
+            updatedAt: event.createdAt,
+          },
+        },
+      };
+    }
+
+    case "WorkerCheckpointRecorded": {
+      const existing = state.threads[event.payload.threadId];
+      if (!existing) {
+        return state;
+      }
+      return {
+        ...state,
+        threads: {
+          ...state.threads,
+          [existing.id]: {
+            ...existing,
+            latestCheckpointSummary: event.payload.summary,
+            finishNextSteps: event.payload.nextSteps,
+            revision: event.payload.revision,
+            updatedAt: event.createdAt,
+          },
+        },
+      };
+    }
+
+    case "SharedContextDocUpdated": {
+      const { doc, overallVersion } = event.payload;
+      const prev = getSharedContext(state, event.projectId);
+      return {
+        ...state,
+        sharedContextByProject: {
+          ...state.sharedContextByProject,
+          [event.projectId]: {
+            ...prev,
+            docs: {
+              ...prev.docs,
+              [doc.docName]: doc,
+            },
+            overallVersion,
+          },
+        },
+      };
+    }
+
+    case "SharedContextEntryAppended": {
+      const { entry, docVersion, overallVersion } = event.payload;
+      const prev = getSharedContext(state, event.projectId);
+      const existingDoc = prev.docs[entry.docName];
+      const nextDoc: SharedContextDoc = {
+        projectId: event.projectId,
+        docName: entry.docName,
+        version: docVersion,
+        sections: existingDoc?.sections ?? [],
+        updatedAt: event.createdAt,
+      };
+      return {
+        ...state,
+        sharedContextByProject: {
+          ...state.sharedContextByProject,
+          [event.projectId]: {
+            ...prev,
+            docs: {
+              ...prev.docs,
+              [entry.docName]: nextDoc,
+            },
+            entries: [...prev.entries, entry],
+            overallVersion,
+          },
+        },
+      };
+    }
+
+    case "SharedContextProposalUpserted": {
+      const { proposal } = event.payload;
+      const prev = getSharedContext(state, event.projectId);
+      const existingIdx = prev.proposals.findIndex((p) => p.id === proposal.id);
+      const nextProposals =
+        existingIdx >= 0
+          ? prev.proposals.map((p, idx) => (idx === existingIdx ? proposal : p))
+          : [...prev.proposals, proposal];
+      return {
+        ...state,
+        sharedContextByProject: {
+          ...state.sharedContextByProject,
+          [event.projectId]: {
+            ...prev,
+            proposals: nextProposals,
+          },
+        },
+      };
+    }
+
+    case "InboxItemEnqueued": {
+      const { item, supersededItemIds } = event.payload;
+      const nextInbox: Record<string, CoordinatorInboxItem> = { ...state.inboxItems };
+      for (const oldId of supersededItemIds) {
+        const oldItem = nextInbox[oldId];
+        if (oldItem) {
+          nextInbox[oldId] = { ...oldItem, status: "superseded" };
+        }
+      }
+      nextInbox[item.id] = item;
+      return {
+        ...state,
+        inboxItems: nextInbox,
+      };
+    }
+
+    case "InboxBatchDelivered": {
+      const { turnId, itemIds } = event.payload;
+      const nextInbox: Record<string, CoordinatorInboxItem> = { ...state.inboxItems };
+      for (const id of itemIds) {
+        const existing = nextInbox[id];
+        if (existing) {
+          nextInbox[id] = {
+            ...existing,
+            status: "delivered",
+            deliveredTurnId: turnId,
+          };
+        }
+      }
+      return {
+        ...state,
+        inboxItems: nextInbox,
+      };
+    }
+
+    case "InboxBatchRequeued": {
+      const { itemIds } = event.payload;
+      const nextInbox: Record<string, CoordinatorInboxItem> = { ...state.inboxItems };
+      for (const id of itemIds) {
+        const existing = nextInbox[id];
+        if (existing) {
+          nextInbox[id] = {
+            ...existing,
+            status: "pending",
+            deliveredTurnId: null,
+          };
+        }
+      }
+      return {
+        ...state,
+        inboxItems: nextInbox,
+      };
+    }
+
+    case "AutonomousLoopPaused": {
+      return {
+        ...state,
+        autonomousTurnsSinceUserByProject: {
+          ...state.autonomousTurnsSinceUserByProject,
+          [event.projectId]: event.payload.consecutiveTurns,
+        },
+        autonomousPausedByProject: {
+          ...state.autonomousPausedByProject,
+          [event.projectId]: true,
+        },
+      };
+    }
+
+    case "AutonomousLoopResumed": {
+      return {
+        ...state,
+        autonomousTurnsSinceUserByProject: {
+          ...state.autonomousTurnsSinceUserByProject,
+          [event.projectId]: event.payload.consecutiveTurns,
+        },
+        autonomousPausedByProject: {
+          ...state.autonomousPausedByProject,
+          [event.projectId]: false,
+        },
+      };
+    }
+
+    case "CoordinatorViolationRecorded": {
+      const { violation } = event.payload;
+      const prev = state.violations[event.projectId] ?? [];
+      return {
+        ...state,
+        violations: {
+          ...state.violations,
+          [event.projectId]: [...prev, violation],
+        },
+      };
+    }
   }
 }
 
@@ -770,12 +1131,43 @@ export function decide(
         );
       }
 
+      const triggerKind = command.triggerKind ?? "user";
+      const project = state.projects[command.projectId];
+      if (thread.role === "coordinator") {
+        if (isAutonomousTrigger(triggerKind)) {
+          const consecutive = state.autonomousTurnsSinceUserByProject[command.projectId] ?? 0;
+          const limit = project?.maxAutonomousTurns ?? 6;
+          if (state.autonomousPausedByProject[command.projectId] || consecutive >= limit) {
+            throw new OrchestratorError(
+              "INVALID_STATE",
+              `Autonomous loop is paused for project ${command.projectId} (${consecutive}/${limit} consecutive autonomous turns)`,
+            );
+          }
+        } else if (triggerKind === "user" && state.autonomousPausedByProject[command.projectId]) {
+          events.push({
+            eventId: ctx.nextId(),
+            projectId: command.projectId,
+            repoId: null,
+            aggregateKind: "project",
+            aggregateId: command.projectId,
+            eventType: "AutonomousLoopResumed",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: {
+              threadId: command.threadId,
+              consecutiveTurns: 0,
+            },
+          });
+        }
+      }
+
       const ordinal = getNextOrdinal(state, command.threadId);
       const turn: Turn = {
         id: command.turnId,
         threadId: command.threadId,
         engineSessionId: null,
-        triggerKind: command.triggerKind ?? "user",
+        triggerKind,
         trustLevel: command.trustLevel ?? "trusted",
         status: "requested",
         preambleBlobSha256: null,
@@ -1292,26 +1684,57 @@ export function decide(
         throw new OrchestratorError("NOT_FOUND", `Turn ${command.turnId} not found`);
       }
       assertTurnTransition(turn, "completed");
-      events.push(
-        {
-          eventId: ctx.nextId(),
-          projectId: command.projectId,
-          repoId: null,
-          aggregateKind: "turn",
-          aggregateId: turn.id,
-          eventType: "TurnCompleted",
-          eventVersion: 1,
-          commandId: ctx.commandId,
-          createdAt: ctx.now,
-          payload: {
-            turnId: turn.id,
-            threadId: turn.threadId,
-            endCheckpointRef: command.endCheckpointRef ?? null,
-            endedAt: ctx.now,
-          },
+      const thread = state.threads[turn.threadId];
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "turn",
+        aggregateId: turn.id,
+        eventType: "TurnCompleted",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          turnId: turn.id,
+          threadId: turn.threadId,
+          endCheckpointRef: command.endCheckpointRef ?? null,
+          endedAt: ctx.now,
         },
-        makeThreadStatusEvent(ctx, command.projectId, turn.threadId, "idle"),
-      );
+      });
+      // Preserve explicit Worker terminal status set via `finish(...)` (`completed`/`blocked`/`needs_input`)
+      if (
+        !thread ||
+        (thread.status !== "completed" &&
+          thread.status !== "blocked" &&
+          thread.status !== "needs_input")
+      ) {
+        events.push(makeThreadStatusEvent(ctx, command.projectId, turn.threadId, "idle"));
+      }
+      if (thread?.role === "coordinator" && isAutonomousTrigger(turn.triggerKind)) {
+        const project = state.projects[command.projectId];
+        const limit = project?.maxAutonomousTurns ?? 6;
+        const consecutive = state.autonomousTurnsSinceUserByProject[command.projectId] ?? 0;
+        if (consecutive >= limit && !state.autonomousPausedByProject[command.projectId]) {
+          events.push({
+            eventId: ctx.nextId(),
+            projectId: command.projectId,
+            repoId: null,
+            aggregateKind: "project",
+            aggregateId: command.projectId,
+            eventType: "AutonomousLoopPaused",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: {
+              threadId: turn.threadId,
+              consecutiveTurns: consecutive,
+              maxAutonomousTurns: limit,
+              reason: `Reached max autonomous turns limit (${consecutive}/${limit})`,
+            },
+          });
+        }
+      }
       return finalizeDecision(state, events, outboxEffects);
     }
 
@@ -1499,6 +1922,964 @@ export function decide(
         commandId: ctx.commandId,
         createdAt: ctx.now,
         payload: { pr: command.pr },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "UpdateGoalDocument": {
+      if (!state.projects[command.projectId]) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
+      }
+      const shared = getSharedContext(state, command.projectId);
+      const existingDoc = shared.docs.goal;
+      const currentVersion = existingDoc?.version ?? 0;
+      if (command.expectedVersion !== undefined && command.expectedVersion !== currentVersion) {
+        throw new OrchestratorError(
+          "VERSION_CONFLICT",
+          `Version conflict on goal: expected ${command.expectedVersion}, current is ${currentVersion}`,
+          {
+            docName: "goal",
+            expectedVersion: command.expectedVersion,
+            currentVersion,
+            currentDoc: existingDoc ?? {
+              projectId: command.projectId,
+              docName: "goal",
+              version: 0,
+              sections: [],
+            },
+          },
+        );
+      }
+      const nextDoc: SharedContextDoc = {
+        projectId: command.projectId,
+        docName: "goal",
+        version: currentVersion + 1,
+        sections: [...command.sections],
+        updatedAt: ctx.now,
+      };
+      const overallVersion = shared.overallVersion + 1;
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "context",
+        aggregateId: `${command.projectId}:goal`,
+        eventType: "SharedContextDocUpdated",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { doc: nextDoc, overallVersion },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "AppendContextEntry": {
+      if (!state.projects[command.projectId]) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
+      }
+      const shared = getSharedContext(state, command.projectId);
+      const docVersion = (shared.docs[command.docName]?.version ?? 0) + 1;
+      const overallVersion = shared.overallVersion + 1;
+      const entry: SharedContextEntry = {
+        id: command.entryId,
+        projectId: command.projectId,
+        docName: command.docName,
+        authorRole: command.authorRole,
+        sourceThreadId: command.sourceThreadId ?? null,
+        title: command.title,
+        body: command.body,
+        versionAdded: overallVersion,
+        createdAt: ctx.now,
+      };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "context",
+        aggregateId: entry.id,
+        eventType: "SharedContextEntryAppended",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { entry, docVersion, overallVersion },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "ReplaceContextSection": {
+      if (!state.projects[command.projectId]) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
+      }
+      // Invariant: `goal` is user-only; reject Coordinator or Worker writes.
+      if (command.docName === "goal" && command.actorRole && command.actorRole !== "user") {
+        throw new OrchestratorError(
+          "FORBIDDEN",
+          `Document "goal" is user-only and cannot be modified by role "${command.actorRole}"`,
+        );
+      }
+      const shared = getSharedContext(state, command.projectId);
+      const existingDoc = shared.docs[command.docName];
+      const currentVersion = existingDoc?.version ?? 0;
+      if (command.expectedVersion !== currentVersion) {
+        throw new OrchestratorError(
+          "VERSION_CONFLICT",
+          `Version conflict on ${command.docName}: expected ${command.expectedVersion}, current is ${currentVersion}`,
+          {
+            docName: command.docName,
+            expectedVersion: command.expectedVersion,
+            currentVersion,
+            currentDoc: existingDoc ?? {
+              projectId: command.projectId,
+              docName: command.docName,
+              version: 0,
+              sections: [],
+            },
+          },
+        );
+      }
+      const existingSections = existingDoc?.sections ?? [];
+      const nextSection: SharedContextSection = {
+        sectionId: command.sectionId,
+        heading: command.heading,
+        body: command.body,
+      };
+      const foundIdx = existingSections.findIndex((s) => s.sectionId === command.sectionId);
+      const nextSections =
+        foundIdx >= 0
+          ? existingSections.map((s, idx) => (idx === foundIdx ? nextSection : s))
+          : [...existingSections, nextSection];
+      const nextDoc: SharedContextDoc = {
+        projectId: command.projectId,
+        docName: command.docName,
+        version: currentVersion + 1,
+        sections: nextSections,
+        updatedAt: ctx.now,
+      };
+      const overallVersion = shared.overallVersion + 1;
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "context",
+        aggregateId: `${command.projectId}:${command.docName}`,
+        eventType: "SharedContextDocUpdated",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { doc: nextDoc, overallVersion },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "ProposeContextUpdate": {
+      if (!state.projects[command.projectId]) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
+      }
+      const worker = state.threads[command.workerThreadId];
+      if (!worker || worker.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Worker thread ${command.workerThreadId} not found in project ${command.projectId}`,
+        );
+      }
+      const proposal: SharedContextProposal = {
+        id: command.proposalId,
+        projectId: command.projectId,
+        workerThreadId: command.workerThreadId,
+        targetDoc: command.targetDoc,
+        title: command.title,
+        body: command.body,
+        status: "pending",
+        createdAt: ctx.now,
+      };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "context",
+        aggregateId: proposal.id,
+        eventType: "SharedContextProposalUpserted",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { proposal },
+      });
+
+      const coord = findPrimaryCoordinatorThread(state, command.projectId);
+      if (coord) {
+        const supersededItemIds = findCoalescableInboxIds(
+          state,
+          coord.id,
+          "context_proposal",
+          proposal.id,
+        );
+        const supersededSet = new Set(supersededItemIds);
+        const pendingCount = countPendingInboxForThread(state, coord.id, supersededSet) + 1;
+        const inboxItem: CoordinatorInboxItem = {
+          id: ctx.nextId(),
+          projectId: command.projectId,
+          threadId: coord.id,
+          kind: "context_proposal",
+          refId: proposal.id,
+          refRev: 1,
+          wakes: true,
+          trustLevel: "trusted",
+          status: "pending",
+          deliveredTurnId: null,
+          createdSeq: 0,
+          summary: `Context proposal for ${proposal.targetDoc}: ${proposal.title}`,
+        };
+        events.push({
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "thread",
+          aggregateId: coord.id,
+          eventType: "InboxItemEnqueued",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: { item: inboxItem, supersededItemIds, pendingCount },
+        });
+      }
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "ReviewContextProposal": {
+      if (!state.projects[command.projectId]) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
+      }
+      const shared = getSharedContext(state, command.projectId);
+      const proposal = shared.proposals.find((p) => p.id === command.proposalId);
+      if (!proposal) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Context proposal ${command.proposalId} not found`,
+        );
+      }
+      if (proposal.status !== "pending") {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Context proposal ${proposal.id} is already ${proposal.status}`,
+        );
+      }
+      const updatedProposal: SharedContextProposal = {
+        ...proposal,
+        status: command.decision === "accept" ? "accepted" : "rejected",
+      };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "context",
+        aggregateId: updatedProposal.id,
+        eventType: "SharedContextProposalUpserted",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { proposal: updatedProposal },
+      });
+
+      if (command.decision === "accept") {
+        const overallVersion = shared.overallVersion + 1;
+        if (proposal.targetDoc === "decisions" || proposal.targetDoc === "discoveries") {
+          const docVersion = (shared.docs[proposal.targetDoc]?.version ?? 0) + 1;
+          const entry: SharedContextEntry = {
+            id: command.entryId ?? ctx.nextId(),
+            projectId: command.projectId,
+            docName: proposal.targetDoc,
+            authorRole: command.reviewerRole ?? "coordinator",
+            sourceThreadId: proposal.workerThreadId,
+            title: proposal.title,
+            body: proposal.body,
+            versionAdded: overallVersion,
+            createdAt: ctx.now,
+          };
+          events.push({
+            eventId: ctx.nextId(),
+            projectId: command.projectId,
+            repoId: null,
+            aggregateKind: "context",
+            aggregateId: entry.id,
+            eventType: "SharedContextEntryAppended",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: { entry, docVersion, overallVersion },
+          });
+        } else {
+          const existingDoc = shared.docs.architecture;
+          const currentVersion = existingDoc?.version ?? 0;
+          const sectionId = command.sectionId ?? `proposal-${proposal.id}`;
+          const existingSections = existingDoc?.sections ?? [];
+          const nextSection: SharedContextSection = {
+            sectionId,
+            heading: proposal.title,
+            body: proposal.body,
+          };
+          const foundIdx = existingSections.findIndex((s) => s.sectionId === sectionId);
+          const nextSections =
+            foundIdx >= 0
+              ? existingSections.map((s, idx) => (idx === foundIdx ? nextSection : s))
+              : [...existingSections, nextSection];
+          const nextDoc: SharedContextDoc = {
+            projectId: command.projectId,
+            docName: "architecture" as SharedContextDocName,
+            version: currentVersion + 1,
+            sections: nextSections,
+            updatedAt: ctx.now,
+          };
+          events.push({
+            eventId: ctx.nextId(),
+            projectId: command.projectId,
+            repoId: null,
+            aggregateKind: "context",
+            aggregateId: `${command.projectId}:architecture`,
+            eventType: "SharedContextDocUpdated",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: { doc: nextDoc, overallVersion },
+          });
+        }
+      }
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "UpsertTask": {
+      if (!state.projects[command.projectId]) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
+      }
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "task",
+        aggregateId: command.task.id,
+        eventType: "TaskUpserted",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { task: command.task },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "UpdateTaskStatus": {
+      const existing = state.tasks[command.taskId];
+      if (!existing || existing.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Task ${command.taskId} not found in project ${command.projectId}`,
+        );
+      }
+      const updatedTask: TaskItem = {
+        ...existing,
+        status: command.status,
+        updatedAt: ctx.now,
+      };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "task",
+        aggregateId: updatedTask.id,
+        eventType: "TaskUpserted",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { task: updatedTask },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "PauseAutonomousLoop": {
+      const project = state.projects[command.projectId];
+      if (!project) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
+      }
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "project",
+        aggregateId: command.projectId,
+        eventType: "AutonomousLoopPaused",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          threadId: command.threadId,
+          consecutiveTurns: command.consecutiveTurns,
+          maxAutonomousTurns: project.maxAutonomousTurns,
+          reason: command.reason,
+        },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "ResumeAutonomousLoop": {
+      if (!state.projects[command.projectId]) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
+      }
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "project",
+        aggregateId: command.projectId,
+        eventType: "AutonomousLoopResumed",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          threadId: command.threadId ?? null,
+          consecutiveTurns: 0,
+        },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "SpawnWorkerFromMcp": {
+      const project = state.projects[command.projectId];
+      if (!project) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
+      }
+      const callerThread = state.threads[command.coordinatorThreadId];
+      if (!callerThread || callerThread.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Caller thread ${command.coordinatorThreadId} not found in project ${command.projectId}`,
+        );
+      }
+      // Invariant: forbid spawn depth > 1 (only root Coordinator may spawn Workers)
+      if (
+        command.callerRole !== "coordinator" ||
+        callerThread.role !== "coordinator" ||
+        callerThread.parentThreadId !== null
+      ) {
+        throw new OrchestratorError(
+          "FORBIDDEN",
+          "Workers cannot spawn sub-workers (spawn depth > 1 is forbidden)",
+        );
+      }
+
+      // Invariant: idempotency dedup by (turnId, taskTitle, promptHash)
+      const dedupKey = buildSpawnDedupKey(
+        command.projectId,
+        command.coordinatorTurnId,
+        command.taskTitle,
+        command.promptHash,
+      );
+      if (state.spawnDedupKeys[dedupKey]) {
+        return { events: [], outboxEffects: [], nextState: state };
+      }
+
+      if (state.threads[command.workerThreadId]) {
+        throw new OrchestratorError(
+          "ALREADY_EXISTS",
+          `Worker thread ${command.workerThreadId} already exists`,
+        );
+      }
+
+      const coordTurn = state.turns[command.coordinatorTurnId];
+      const effectiveTrustLevel =
+        command.trustLevel === "untrusted" || coordTurn?.trustLevel === "untrusted"
+          ? "untrusted"
+          : "trusted";
+
+      const runningCount = countRunningWorkers(state, command.projectId);
+      const isAtCapacity = runningCount >= project.maxConcurrentWorkers;
+      const workerStatus: ThreadStatus =
+        effectiveTrustLevel === "untrusted"
+          ? "awaiting_permission"
+          : isAtCapacity
+            ? "queued"
+            : "running";
+
+      const workerThread: Thread = {
+        id: command.workerThreadId,
+        projectId: command.projectId,
+        role: "worker",
+        origin: command.origin ?? "spawned",
+        arenaGroupId: command.arenaGroupId ?? null,
+        parentThreadId: command.coordinatorThreadId,
+        forkFromSeq: null,
+        title: command.taskTitle,
+        preferredEngine: command.engine ?? project.defaultWorkerEngine,
+        preferredModel: command.model ?? null,
+        preferredEffort: command.effort ?? null,
+        status: workerStatus,
+        remindAt: null,
+        finishSummary: null,
+        finishNextSteps: null,
+        latestCheckpointSummary: null,
+        latestCheckpointRef: null,
+        conflictThreadIds: [],
+        revision: 0,
+        createdAt: ctx.now,
+        updatedAt: ctx.now,
+      };
+
+      const task: TaskItem = {
+        id: command.taskId,
+        projectId: command.projectId,
+        title: command.taskTitle,
+        assignedThreadId: workerThread.id,
+        arenaGroupId: command.arenaGroupId ?? null,
+        status: workerStatus === "running" ? "in_progress" : "queued",
+        createdAt: ctx.now,
+        updatedAt: ctx.now,
+      };
+
+      events.push(
+        {
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "thread",
+          aggregateId: workerThread.id,
+          eventType: "ThreadCreated",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: { thread: workerThread },
+        },
+        {
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "task",
+          aggregateId: task.id,
+          eventType: "TaskUpserted",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: { task },
+        },
+      );
+
+      const primaryRepo = Object.values(state.repositories).find(
+        (r) => r.projectId === command.projectId && r.isPrimary,
+      );
+
+      let permissionId: string | null = null;
+      if (effectiveTrustLevel === "untrusted") {
+        // Untrusted turn approval gate: require human approval before creating worktree or starting turn
+        permissionId = command.permissionId ?? ctx.nextId();
+        const permission: Permission = {
+          id: permissionId,
+          threadId: command.coordinatorThreadId,
+          turnId: command.coordinatorTurnId,
+          engineGeneration: 0,
+          acpRequestId: `mcp:spawn_worker:${workerThread.id}`,
+          toolName: "spawn_worker",
+          toolKind: "execute",
+          inputSummary: `Approve untrusted worker spawn "${command.taskTitle}" (${workerThread.preferredEngine})`,
+          status: "pending",
+          createdAt: ctx.now,
+          resolvedAt: null,
+        };
+        events.push({
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "turn",
+          aggregateId: command.coordinatorTurnId,
+          eventType: "PermissionRequested",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: { permission },
+        });
+      } else {
+        if (primaryRepo) {
+          outboxEffects.push({
+            id: ctx.nextId(),
+            projectId: command.projectId,
+            effectType: "CREATE_WORKTREE",
+            idempotencyClass: "idempotent",
+            payload: {
+              threadId: workerThread.id,
+              repoId: primaryRepo.id,
+              baseBranch: command.baseBranch ?? primaryRepo.defaultBaseBranch,
+            },
+          });
+        }
+
+        if (!isAtCapacity) {
+          const initialTurn: Turn = {
+            id: command.initialTurnId,
+            threadId: workerThread.id,
+            engineSessionId: null,
+            triggerKind: "user",
+            trustLevel: effectiveTrustLevel,
+            status: "requested",
+            preambleBlobSha256: null,
+            startCheckpointRef: null,
+            endCheckpointRef: null,
+            errorKind: null,
+            errorDetail: null,
+            startedAt: ctx.now,
+            endedAt: null,
+          };
+          const userMessage: MessageItem = {
+            kind: "message",
+            id: command.initialUserMessageId,
+            threadId: workerThread.id,
+            turnId: initialTurn.id,
+            role: "user",
+            status: "complete",
+            text: command.prompt,
+            ordinal: 0,
+            createdAt: ctx.now,
+          };
+          events.push(
+            {
+              eventId: ctx.nextId(),
+              projectId: command.projectId,
+              repoId: null,
+              aggregateKind: "turn",
+              aggregateId: initialTurn.id,
+              eventType: "TurnRequested",
+              eventVersion: 1,
+              commandId: ctx.commandId,
+              createdAt: ctx.now,
+              payload: { turn: initialTurn, userMessage },
+            },
+            {
+              eventId: ctx.nextId(),
+              projectId: command.projectId,
+              repoId: null,
+              aggregateKind: "turn",
+              aggregateId: initialTurn.id,
+              eventType: "MessageStarted",
+              eventVersion: 1,
+              commandId: ctx.commandId,
+              createdAt: ctx.now,
+              payload: { item: userMessage, ordinal: 0 },
+            },
+          );
+          outboxEffects.push({
+            id: ctx.nextId(),
+            projectId: command.projectId,
+            effectType: "START_TURN",
+            idempotencyClass: "at-most-once",
+            payload: {
+              threadId: workerThread.id,
+              turnId: initialTurn.id,
+              userMessageId: userMessage.id,
+              text: command.prompt,
+            },
+          });
+        }
+      }
+
+      const decided = finalizeDecision(state, events, outboxEffects);
+      return {
+        ...decided,
+        nextState: {
+          ...decided.nextState,
+          spawnDedupKeys: {
+            ...decided.nextState.spawnDedupKeys,
+            [dedupKey]: {
+              workerThreadId: workerThread.id,
+              taskId: task.id,
+              status: workerStatus,
+              permissionId,
+            },
+          },
+        },
+      };
+    }
+
+    case "RecordWorkerFinished": {
+      const worker = state.threads[command.workerThreadId];
+      if (!worker || worker.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Worker thread ${command.workerThreadId} not found in project ${command.projectId}`,
+        );
+      }
+      const nextThreadStatus: ThreadStatus =
+        command.status === "done"
+          ? "completed"
+          : command.status === "blocked"
+            ? "blocked"
+            : "needs_input";
+      const nextRevision = worker.revision + 1;
+
+      events.push(
+        {
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "thread",
+          aggregateId: worker.id,
+          eventType: "WorkerFinished",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: {
+            threadId: worker.id,
+            turnId: command.turnId ?? null,
+            status: command.status,
+            summary: command.summary,
+            nextSteps: command.nextSteps ?? null,
+            revision: nextRevision,
+          },
+        },
+        makeThreadStatusEvent(ctx, command.projectId, worker.id, nextThreadStatus),
+      );
+
+      // Transition assigned task to "review" when worker reports done
+      const assignedTask = Object.values(state.tasks).find(
+        (t) => t.projectId === command.projectId && t.assignedThreadId === worker.id,
+      );
+      if (
+        assignedTask &&
+        command.status === "done" &&
+        (assignedTask.status === "in_progress" || assignedTask.status === "queued")
+      ) {
+        events.push({
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "task",
+          aggregateId: assignedTask.id,
+          eventType: "TaskUpserted",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: {
+            task: {
+              ...assignedTask,
+              status: "review",
+              updatedAt: ctx.now,
+            },
+          },
+        });
+      }
+
+      // Enqueue pointer notification into Coordinator's durable inbox
+      const coord = findPrimaryCoordinatorThread(state, command.projectId);
+      if (coord) {
+        const inboxKind: InboxItemKind =
+          command.status === "done" ? "worker_finished" : "worker_question";
+        const supersededItemIds = findCoalescableInboxIds(state, coord.id, inboxKind, worker.id);
+        const supersededSet = new Set(supersededItemIds);
+        const pendingCount = countPendingInboxForThread(state, coord.id, supersededSet) + 1;
+        const inboxItem: CoordinatorInboxItem = {
+          id: command.inboxItemId ?? ctx.nextId(),
+          projectId: command.projectId,
+          threadId: coord.id,
+          kind: inboxKind,
+          refId: worker.id,
+          refRev: nextRevision,
+          wakes: true,
+          trustLevel: "trusted",
+          status: "pending",
+          deliveredTurnId: null,
+          createdSeq: 0,
+          summary: `[${command.status}] ${worker.title}: ${command.summary}`,
+        };
+        events.push({
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "thread",
+          aggregateId: coord.id,
+          eventType: "InboxItemEnqueued",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: { item: inboxItem, supersededItemIds, pendingCount },
+        });
+      }
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "RecordWorkerCheckpoint": {
+      const worker = state.threads[command.workerThreadId];
+      if (!worker || worker.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Worker thread ${command.workerThreadId} not found in project ${command.projectId}`,
+        );
+      }
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "thread",
+        aggregateId: worker.id,
+        eventType: "WorkerCheckpointRecorded",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          threadId: worker.id,
+          turnId: command.turnId ?? null,
+          summary: command.summary,
+          nextSteps: command.nextSteps,
+          revision: worker.revision + 1,
+        },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "EnqueueInboxItem": {
+      const thread = state.threads[command.threadId];
+      if (!thread || thread.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Thread ${command.threadId} not found in project ${command.projectId}`,
+        );
+      }
+      const supersededItemIds = findCoalescableInboxIds(
+        state,
+        command.threadId,
+        command.kind,
+        command.refId,
+      );
+      const supersededSet = new Set(supersededItemIds);
+      const pendingCount = countPendingInboxForThread(state, command.threadId, supersededSet) + 1;
+      const item: CoordinatorInboxItem = {
+        id: command.itemId,
+        projectId: command.projectId,
+        threadId: command.threadId,
+        kind: command.kind,
+        refId: command.refId,
+        refRev: command.refRev,
+        wakes: command.wakes,
+        trustLevel: command.trustLevel ?? "trusted",
+        status: "pending",
+        deliveredTurnId: null,
+        createdSeq: 0,
+        ...(command.summary !== undefined ? { summary: command.summary } : {}),
+      };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "thread",
+        aggregateId: command.threadId,
+        eventType: "InboxItemEnqueued",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { item, supersededItemIds, pendingCount },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "DeliverInboxBatch": {
+      const thread = state.threads[command.threadId];
+      if (!thread || thread.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Thread ${command.threadId} not found in project ${command.projectId}`,
+        );
+      }
+      const deliverableIds: string[] = [];
+      for (const id of command.itemIds) {
+        const item = state.inboxItems[id];
+        if (item && item.threadId === command.threadId && item.status === "pending") {
+          deliverableIds.push(id);
+        }
+      }
+      const deliverableSet = new Set(deliverableIds);
+      const pendingCount = countPendingInboxForThread(state, command.threadId, deliverableSet);
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "thread",
+        aggregateId: command.threadId,
+        eventType: "InboxBatchDelivered",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          threadId: command.threadId,
+          turnId: command.turnId,
+          itemIds: deliverableIds,
+          pendingCount,
+        },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "RequeueInboxBatch": {
+      const thread = state.threads[command.threadId];
+      if (!thread || thread.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Thread ${command.threadId} not found in project ${command.projectId}`,
+        );
+      }
+      const filterSet = command.itemIds ? new Set(command.itemIds) : null;
+      const requeueIds: string[] = [];
+      for (const item of Object.values(state.inboxItems)) {
+        if (
+          item.threadId === command.threadId &&
+          item.status === "delivered" &&
+          item.deliveredTurnId === command.deliveredTurnId &&
+          (!filterSet || filterSet.has(item.id))
+        ) {
+          requeueIds.push(item.id);
+        }
+      }
+      const pendingCount = countPendingInboxForThread(state, command.threadId) + requeueIds.length;
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "thread",
+        aggregateId: command.threadId,
+        eventType: "InboxBatchRequeued",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          threadId: command.threadId,
+          deliveredTurnId: command.deliveredTurnId,
+          itemIds: requeueIds,
+          pendingCount,
+        },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "RecordCoordinatorViolation": {
+      const thread = state.threads[command.threadId];
+      if (!thread || thread.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Thread ${command.threadId} not found in project ${command.projectId}`,
+        );
+      }
+      const violation: CoordinatorViolation = {
+        id: command.violationId,
+        projectId: command.projectId,
+        threadId: command.threadId,
+        turnId: command.turnId ?? null,
+        kind: command.kind,
+        detail: command.detail,
+        ...(command.revertedFiles !== undefined ? { revertedFiles: command.revertedFiles } : {}),
+        createdAt: ctx.now,
+      };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "thread",
+        aggregateId: command.threadId,
+        eventType: "CoordinatorViolationRecorded",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { violation },
       });
       return finalizeDecision(state, events, outboxEffects);
     }

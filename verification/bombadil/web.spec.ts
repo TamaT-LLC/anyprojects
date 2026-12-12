@@ -45,6 +45,14 @@ type PageSnapshot = {
   readonly diffLineCount: number;
   readonly prLinkCount: number;
   readonly hasConflictBadge: boolean;
+  readonly hasTaskBoard: boolean;
+  readonly taskCardCount: number;
+  readonly updatedTaskCount: number;
+  readonly hasSharedContext: boolean;
+  readonly pendingProposalCount: number;
+  readonly resolvedProposalCount: number;
+  readonly contextEntryCount: number;
+  readonly autonomousPausedBannerVisible: boolean;
 };
 
 const UNSAFE_HREF_RE = /^\s*(javascript|vbscript|data\s*:\s*text\/html)/i;
@@ -196,7 +204,21 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   const diffTab = rightAside?.querySelector(
     'button[role="tab"][aria-label="Diff & PR"]',
   ) as HTMLButtonElement | null;
-  const activeRightTab = diffTab?.getAttribute("aria-selected") === "true" ? "diff" : "inspector";
+  const tasksTab = rightAside?.querySelector(
+    'button[role="tab"][aria-label="Task Board"]',
+  ) as HTMLButtonElement | null;
+  const contextTab = rightAside?.querySelector(
+    'button[role="tab"][aria-label="Shared Context"]',
+  ) as HTMLButtonElement | null;
+
+  let activeRightTab = "inspector";
+  if (tasksTab?.getAttribute("aria-selected") === "true") {
+    activeRightTab = "tasks";
+  } else if (contextTab?.getAttribute("aria-selected") === "true") {
+    activeRightTab = "context";
+  } else if (diffTab?.getAttribute("aria-selected") === "true") {
+    activeRightTab = "diff";
+  }
 
   const diffSection = rightAside?.querySelector('section[aria-label="Diff and Pull Request"]');
   const hasDiffViewer = Boolean(diffSection);
@@ -207,6 +229,37 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
       ).length
     : 0;
   const hasConflictBadge = bodyText.includes("! Conflicts:");
+
+  const taskBoardSection = rightAside?.querySelector('section[aria-label="Shared Task Board"]');
+  const hasTaskBoard = Boolean(taskBoardSection);
+  const taskCards = taskBoardSection
+    ? Array.from(taskBoardSection.querySelectorAll("article[data-task-id]"))
+    : [];
+  const taskCardCount = taskCards.length;
+  const updatedTaskCount = taskCards.filter((card) => {
+    const status = card.getAttribute("data-task-status");
+    return status === "review" || status === "merged";
+  }).length;
+
+  const sharedContextSection = rightAside?.querySelector('section[aria-label="Shared Context"]');
+  const hasSharedContext = Boolean(sharedContextSection);
+  const proposalEls = sharedContextSection
+    ? Array.from(sharedContextSection.querySelectorAll("[data-proposal-id]"))
+    : [];
+  const pendingProposalCount = proposalEls.filter(
+    (el) => el.getAttribute("data-proposal-status") === "pending",
+  ).length;
+  const resolvedProposalCount = proposalEls.filter((el) => {
+    const st = el.getAttribute("data-proposal-status");
+    return st === "accepted" || st === "rejected";
+  }).length;
+  const contextEntryCount = sharedContextSection
+    ? sharedContextSection.querySelectorAll("[data-context-entry-id]").length
+    : 0;
+
+  const autonomousPausedBannerVisible = Boolean(
+    mainEl?.querySelector('div[role="status"][aria-label="Autonomous Loop Paused"]'),
+  );
 
   return {
     hasMountedRoot,
@@ -238,6 +291,14 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     diffLineCount,
     prLinkCount,
     hasConflictBadge,
+    hasTaskBoard,
+    taskCardCount,
+    updatedTaskCount,
+    hasSharedContext,
+    pendingProposalCount,
+    resolvedProposalCount,
+    contextEntryCount,
+    autonomousPausedBannerVisible,
   };
 });
 
@@ -360,12 +421,114 @@ const cancelActiveTurn = registerCustomAction("cancelActiveTurn", async (doc) =>
 });
 
 const switchRightTab = registerCustomAction("switchRightTab", async (doc, _win, tab: string) => {
-  const ariaLabel = tab === "diff" ? "Diff & PR" : "Inspector & Permissions";
+  const ariaLabel =
+    tab === "diff"
+      ? "Diff & PR"
+      : tab === "tasks"
+        ? "Task Board"
+        : tab === "context"
+          ? "Shared Context"
+          : "Inspector & Permissions";
   const btn = doc.querySelector(
     `button[role="tab"][aria-label="${ariaLabel}"]`,
   ) as HTMLButtonElement | null;
   btn?.click();
 });
+
+const updateFirstTaskStatus = registerCustomAction(
+  "updateFirstTaskStatus",
+  async (doc, _win, nextStatus: string) => {
+    const select = doc.querySelector(
+      'section[aria-label="Shared Task Board"] select[aria-label^="Task Status:"]',
+    ) as HTMLSelectElement | null;
+    if (!select || select.disabled || select.value === nextStatus) {
+      return;
+    }
+    select.value = nextStatus;
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  },
+);
+
+const toggleTaskBoardView = registerCustomAction(
+  "toggleTaskBoardView",
+  async (doc, _win, mode: string) => {
+    const ariaLabel = mode === "list" ? "List View" : "Kanban View";
+    const btn = doc.querySelector(
+      `section[aria-label="Shared Task Board"] button[aria-label="${ariaLabel}"]`,
+    ) as HTMLButtonElement | null;
+    btn?.click();
+  },
+);
+
+const reviewFirstProposal = registerCustomAction(
+  "reviewFirstProposal",
+  async (doc, _win, decision: string) => {
+    const queue = doc.querySelector('section[aria-label="Worker Proposals Queue"]');
+    if (!queue) {
+      return;
+    }
+    const label = decision === "accept" ? "Accept" : "Reject";
+    const btn = Array.from(queue.querySelectorAll("button")).find(
+      (b) => (b.textContent ?? "").trim() === label && !b.disabled,
+    ) as HTMLButtonElement | undefined;
+    btn?.click();
+  },
+);
+
+const selectContextDoc = registerCustomAction(
+  "selectContextDoc",
+  async (doc, _win, docLabel: string) => {
+    const group = doc.querySelector('fieldset[aria-label="Context Document Selector"]');
+    if (!group) {
+      return;
+    }
+    const btn = Array.from(group.querySelectorAll("button")).find((b) =>
+      (b.textContent ?? "").includes(docLabel),
+    ) as HTMLButtonElement | undefined;
+    btn?.click();
+  },
+);
+
+const appendContextEntry = registerCustomAction(
+  "appendContextEntry",
+  async (doc, _win, title: string) => {
+    const section = doc.querySelector('section[aria-label="Shared Context"]');
+    if (!section) {
+      return;
+    }
+    const titleInput = section.querySelector(
+      'input[aria-label="Context Entry Title"]',
+    ) as HTMLInputElement | null;
+    const bodyInput = section.querySelector(
+      'textarea[aria-label="Context Entry Body"]',
+    ) as HTMLTextAreaElement | null;
+    if (!titleInput || !bodyInput || titleInput.disabled || bodyInput.disabled) {
+      return;
+    }
+    const inputSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    if (inputSetter) {
+      inputSetter.call(titleInput, title);
+    } else {
+      titleInput.value = title;
+    }
+    titleInput.dispatchEvent(new Event("input", { bubbles: true }));
+
+    const taSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+    if (taSetter) {
+      taSetter.call(bodyInput, "Verified via Phase 3 Bombadil UI exploration.");
+    } else {
+      bodyInput.value = "Verified via Phase 3 Bombadil UI exploration.";
+    }
+    bodyInput.dispatchEvent(new Event("input", { bubbles: true }));
+
+    const submitBtn = Array.from(section.querySelectorAll('button[type="submit"]')).find(
+      (b) => (b.textContent ?? "").trim() === "Append Entry",
+    ) as HTMLButtonElement | undefined;
+    if (submitBtn && !submitBtn.disabled) {
+      submitBtn.click();
+    }
+  },
+);
 
 const refreshDiff = registerCustomAction("refreshDiff", async (doc) => {
   const btn = doc.querySelector('button[aria-label="Refresh Diff"]') as HTMLButtonElement | null;
@@ -461,9 +624,44 @@ const openDiffTabActions = actions(() => [switchRightTab("diff")]).when(
     pageSnapshot.current.activeRightTab !== "diff",
 );
 
-const openInspectorTabActions = actions(() => [switchRightTab("inspector")]).when(
-  () => pageSnapshot.current.activeRightTab === "diff",
+const openTaskBoardTabActions = actions(() => [switchRightTab("tasks")]).when(
+  () =>
+    pageSnapshot.current.isConnected &&
+    pageSnapshot.current.hasActiveThread &&
+    pageSnapshot.current.activeRightTab !== "tasks",
 );
+
+const openSharedContextTabActions = actions(() => [switchRightTab("context")]).when(
+  () =>
+    pageSnapshot.current.isConnected &&
+    pageSnapshot.current.hasActiveThread &&
+    pageSnapshot.current.activeRightTab !== "context",
+);
+
+const openInspectorTabActions = actions(() => [switchRightTab("inspector")]).when(
+  () => pageSnapshot.current.activeRightTab !== "inspector",
+);
+
+const taskBoardActions = actions(() => [
+  updateFirstTaskStatus("review"),
+  updateFirstTaskStatus("merged"),
+  toggleTaskBoardView("list"),
+  toggleTaskBoardView("kanban"),
+]).when(
+  () =>
+    pageSnapshot.current.isConnected &&
+    pageSnapshot.current.hasTaskBoard &&
+    pageSnapshot.current.taskCardCount > 0,
+);
+
+const sharedContextActions = actions(() => [
+  reviewFirstProposal("accept"),
+  reviewFirstProposal("reject"),
+  selectContextDoc("Decisions"),
+  selectContextDoc("Discoveries"),
+  selectContextDoc("Architecture"),
+  appendContextEntry("Phase 3 Verification Decision"),
+]).when(() => pageSnapshot.current.isConnected && pageSnapshot.current.hasSharedContext);
 
 const diffAndPrActions = actions(() => [
   refreshDiff(),
@@ -476,19 +674,23 @@ const diffAndPrActions = actions(() => [
 );
 
 export const workspaceActions = weighted([
-  [45, promptActions],
-  [40, permissionActions],
-  [30, engineSwitchActions],
-  [25, threadSwitchActions],
-  [24, openDiffTabActions],
-  [22, diffAndPrActions],
+  [42, promptActions],
+  [38, permissionActions],
+  [28, engineSwitchActions],
+  [22, threadSwitchActions],
+  [28, openTaskBoardTabActions],
+  [30, taskBoardActions],
+  [28, openSharedContextTabActions],
+  [32, sharedContextActions],
+  [26, openDiffTabActions],
+  [26, diffAndPrActions],
   [22, openInspectorTabActions],
   [12, createThreadActions],
   [10, cancelTurnActions],
-  [20, clicks],
-  [6, scroll],
-  [3, reload],
-  [2, back],
+  [16, clicks],
+  [5, scroll],
+  [2, reload],
+  [1, back],
   [1, forward],
   [1, "Wait"],
 ]);
@@ -574,4 +776,15 @@ export const exercisesDiffAndPrTab = eventually(
     pageSnapshot.current.hasDiffViewer &&
     pageSnapshot.current.diffLineCount >= 1 &&
     pageSnapshot.current.prLinkCount >= 1,
+);
+
+export const exercisesTaskBoardTab = eventually(
+  () =>
+    pageSnapshot.current.hasTaskBoard &&
+    pageSnapshot.current.taskCardCount >= 1 &&
+    pageSnapshot.current.updatedTaskCount >= 1,
+);
+
+export const exercisesSharedContextProposals = eventually(
+  () => pageSnapshot.current.hasSharedContext && pageSnapshot.current.resolvedProposalCount >= 1,
 );

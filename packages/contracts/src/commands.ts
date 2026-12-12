@@ -1,12 +1,21 @@
 import type {
+  CoordinatorViolationKind,
+  InboxItemKind,
   PermissionDecision,
   PullRequestInfo,
+  SharedContextAuthorRole,
+  SharedContextEntryDocName,
+  SharedContextProposalTargetDoc,
+  SharedContextSection,
+  TaskItem,
+  TaskStatus,
   ThreadConflictInfo,
   ThreadOrigin,
   ThreadRole,
   ThreadWorktreeInfo,
   TrustLevel,
   TurnTriggerKind,
+  WorkerFinishStatus,
 } from "./domain.js";
 import type { EngineErrorKind, EngineId } from "./engines.js";
 
@@ -210,6 +219,167 @@ export interface RecordPullRequestCreatedCommand {
   readonly pr: PullRequestInfo;
 }
 
+export interface UpdateGoalDocumentCommand {
+  readonly type: "UpdateGoalDocument";
+  readonly projectId: string;
+  readonly sections: readonly SharedContextSection[];
+  readonly expectedVersion?: number;
+}
+
+export interface AppendContextEntryCommand {
+  readonly type: "AppendContextEntry";
+  readonly projectId: string;
+  readonly entryId: string;
+  readonly docName: SharedContextEntryDocName;
+  readonly authorRole: SharedContextAuthorRole;
+  readonly sourceThreadId?: string | null;
+  readonly title: string;
+  readonly body: string;
+}
+
+export interface ReplaceContextSectionCommand {
+  readonly type: "ReplaceContextSection";
+  readonly projectId: string;
+  readonly docName: "goal" | "architecture";
+  readonly sectionId: string;
+  readonly heading: string;
+  readonly body: string;
+  readonly expectedVersion: number;
+  readonly actorRole?: SharedContextAuthorRole;
+}
+
+export interface ProposeContextUpdateCommand {
+  readonly type: "ProposeContextUpdate";
+  readonly projectId: string;
+  readonly proposalId: string;
+  readonly workerThreadId: string;
+  readonly targetDoc: SharedContextProposalTargetDoc;
+  readonly title: string;
+  readonly body: string;
+}
+
+export interface ReviewContextProposalCommand {
+  readonly type: "ReviewContextProposal";
+  readonly projectId: string;
+  readonly proposalId: string;
+  readonly decision: "accept" | "reject";
+  readonly reviewerRole?: SharedContextAuthorRole;
+  readonly reviewerThreadId?: string | null;
+  readonly entryId?: string;
+  readonly sectionId?: string;
+}
+
+export interface UpsertTaskCommand {
+  readonly type: "UpsertTask";
+  readonly projectId: string;
+  readonly task: TaskItem;
+}
+
+export interface UpdateTaskStatusCommand {
+  readonly type: "UpdateTaskStatus";
+  readonly projectId: string;
+  readonly taskId: string;
+  readonly status: TaskStatus;
+}
+
+export interface ResumeAutonomousLoopCommand {
+  readonly type: "ResumeAutonomousLoop";
+  readonly projectId: string;
+  readonly threadId?: string;
+}
+
+export interface PauseAutonomousLoopCommand {
+  readonly type: "PauseAutonomousLoop";
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly consecutiveTurns: number;
+  readonly reason: string;
+}
+
+export interface SpawnWorkerFromMcpCommand {
+  readonly type: "SpawnWorkerFromMcp";
+  readonly projectId: string;
+  readonly coordinatorThreadId: string;
+  readonly coordinatorTurnId: string;
+  readonly callerRole: ThreadRole;
+  readonly trustLevel: TrustLevel;
+  readonly workerThreadId: string;
+  readonly taskId: string;
+  readonly initialTurnId: string;
+  readonly initialUserMessageId: string;
+  readonly taskTitle: string;
+  readonly prompt: string;
+  readonly promptHash: string;
+  readonly engine?: EngineId;
+  readonly model?: string | null;
+  readonly effort?: string | null;
+  readonly baseBranch?: string | null;
+  readonly origin?: ThreadOrigin;
+  readonly arenaGroupId?: string | null;
+  readonly permissionId?: string;
+}
+
+export interface RecordWorkerFinishedCommand {
+  readonly type: "RecordWorkerFinished";
+  readonly projectId: string;
+  readonly workerThreadId: string;
+  readonly turnId?: string | null;
+  readonly status: WorkerFinishStatus;
+  readonly summary: string;
+  readonly nextSteps?: string | null;
+  readonly inboxItemId?: string;
+}
+
+export interface RecordWorkerCheckpointCommand {
+  readonly type: "RecordWorkerCheckpoint";
+  readonly projectId: string;
+  readonly workerThreadId: string;
+  readonly turnId?: string | null;
+  readonly summary: string;
+  readonly nextSteps: string;
+}
+
+export interface EnqueueInboxItemCommand {
+  readonly type: "EnqueueInboxItem";
+  readonly projectId: string;
+  readonly itemId: string;
+  readonly threadId: string;
+  readonly kind: InboxItemKind;
+  readonly refId: string;
+  readonly refRev: number;
+  readonly wakes: boolean;
+  readonly trustLevel?: TrustLevel;
+  readonly summary?: string;
+}
+
+export interface DeliverInboxBatchCommand {
+  readonly type: "DeliverInboxBatch";
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly itemIds: readonly string[];
+  readonly triggerKind?: TurnTriggerKind;
+}
+
+export interface RequeueInboxBatchCommand {
+  readonly type: "RequeueInboxBatch";
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly deliveredTurnId: string;
+  readonly itemIds?: readonly string[];
+}
+
+export interface RecordCoordinatorViolationCommand {
+  readonly type: "RecordCoordinatorViolation";
+  readonly projectId: string;
+  readonly violationId: string;
+  readonly threadId: string;
+  readonly turnId?: string | null;
+  readonly kind: CoordinatorViolationKind;
+  readonly detail: string;
+  readonly revertedFiles?: readonly string[];
+}
+
 export type Command =
   | CreateProjectCommand
   | CreateThreadCommand
@@ -231,7 +401,23 @@ export type Command =
   | RecordWorktreeCreatedCommand
   | RecordWorktreeRemovedCommand
   | UpdateConflictsCommand
-  | RecordPullRequestCreatedCommand;
+  | RecordPullRequestCreatedCommand
+  | UpdateGoalDocumentCommand
+  | AppendContextEntryCommand
+  | ReplaceContextSectionCommand
+  | ProposeContextUpdateCommand
+  | ReviewContextProposalCommand
+  | UpsertTaskCommand
+  | UpdateTaskStatusCommand
+  | ResumeAutonomousLoopCommand
+  | PauseAutonomousLoopCommand
+  | SpawnWorkerFromMcpCommand
+  | RecordWorkerFinishedCommand
+  | RecordWorkerCheckpointCommand
+  | EnqueueInboxItemCommand
+  | DeliverInboxBatchCommand
+  | RequeueInboxBatchCommand
+  | RecordCoordinatorViolationCommand;
 
 export type ClientCommandPayload =
   | {
@@ -295,4 +481,45 @@ export type ClientCommandPayload =
       readonly body: string;
       readonly baseBranch?: string;
       readonly draft?: boolean;
+    }
+  | {
+      readonly type: "UpdateGoalDocument";
+      readonly projectId: string;
+      readonly sections: readonly SharedContextSection[];
+      readonly expectedVersion?: number;
+    }
+  | {
+      readonly type: "AppendContextEntry";
+      readonly projectId: string;
+      readonly docName: SharedContextEntryDocName;
+      readonly title: string;
+      readonly body: string;
+      readonly entryId?: string;
+      readonly sourceThreadId?: string | null;
+    }
+  | {
+      readonly type: "ReplaceContextSection";
+      readonly projectId: string;
+      readonly docName: "goal" | "architecture";
+      readonly sectionId: string;
+      readonly heading: string;
+      readonly body: string;
+      readonly expectedVersion: number;
+    }
+  | {
+      readonly type: "ReviewContextProposal";
+      readonly projectId: string;
+      readonly proposalId: string;
+      readonly decision: "accept" | "reject";
+    }
+  | {
+      readonly type: "UpdateTaskStatus";
+      readonly projectId: string;
+      readonly taskId: string;
+      readonly status: TaskStatus;
+    }
+  | {
+      readonly type: "ResumeAutonomousLoop";
+      readonly projectId: string;
+      readonly threadId?: string;
     };

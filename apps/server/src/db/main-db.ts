@@ -1,8 +1,12 @@
 import { createHash } from "node:crypto";
 import type {
+  CoordinatorInboxItem,
+  CoordinatorViolation,
   EngineId,
   EngineSessionStatus,
   IdempotencyClass,
+  InboxItemKind,
+  InboxItemStatus,
   MessageItem,
   OutboxEffectType,
   OutboxStatus,
@@ -11,11 +15,24 @@ import type {
   ProjectRepository,
   PullRequestInfo,
   SafeModeState,
+  SharedContextAuthorRole,
+  SharedContextDoc,
+  SharedContextDocName,
+  SharedContextEntry,
+  SharedContextEntryDocName,
+  SharedContextProposal,
+  SharedContextProposalStatus,
+  SharedContextProposalTargetDoc,
+  SharedContextSection,
+  SharedContextState,
+  TaskItem,
+  TaskStatus,
   Thread,
   ThreadConflictInfo,
   ThreadWorktreeInfo,
   TimelineItem,
   ToolCallItem,
+  TrustLevel,
   Turn,
   WorkspaceProjectionSnapshot,
 } from "@anyprojects/contracts";
@@ -90,7 +107,7 @@ export interface SharedContextEntryRow {
   readonly versionAdded: number;
 }
 
-export interface SharedContextState {
+export interface SharedContextPromptSummary {
   readonly version: number;
   readonly snapshotText: string | null;
   readonly entries: readonly SharedContextEntryRow[];
@@ -302,7 +319,30 @@ interface RawInboxRow {
   wakes: number;
   trust_level: string;
   status: string;
+  delivered_turn_id: string | null;
   created_seq: number;
+}
+
+interface RawTaskRow {
+  id: string;
+  project_id: string;
+  title: string;
+  assigned_thread_id: string | null;
+  arena_group_id: string | null;
+  status: TaskStatus;
+  created_at: number;
+  updated_at: number;
+}
+
+interface RawSharedContextProposalRow {
+  id: string;
+  project_id: string;
+  worker_thread_id: string;
+  target_doc: SharedContextProposalTargetDoc;
+  title: string;
+  body: string;
+  status: SharedContextProposalStatus;
+  created_at: number;
 }
 
 interface RawBlobRow {
@@ -469,6 +509,60 @@ function mapEngineSession(row: RawEngineSessionRow): EngineSessionRow {
   };
 }
 
+function mapTask(row: RawTaskRow): TaskItem {
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    title: row.title,
+    assignedThreadId: row.assigned_thread_id,
+    arenaGroupId: row.arena_group_id,
+    status: row.status,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function parseSharedContextSections(sectionsJson: string): SharedContextSection[] {
+  try {
+    const parsed: unknown = JSON.parse(sectionsJson);
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    const out: SharedContextSection[] = [];
+    for (const raw of parsed) {
+      if (raw && typeof raw === "object") {
+        const rec = raw as Record<string, unknown>;
+        const sectionId = typeof rec["sectionId"] === "string" ? rec["sectionId"] : "";
+        const heading = typeof rec["heading"] === "string" ? rec["heading"] : "";
+        const body = typeof rec["body"] === "string" ? rec["body"] : "";
+        if (sectionId || heading || body) {
+          out.push({ sectionId: sectionId || heading || "section", heading, body });
+        }
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function mapInboxRow(row: RawInboxRow, projectId?: string, summary?: string): CoordinatorInboxItem {
+  return {
+    id: row.id,
+    ...(projectId !== undefined ? { projectId } : {}),
+    threadId: row.thread_id,
+    kind: row.kind as InboxItemKind,
+    refId: row.ref_id,
+    refRev: row.ref_rev,
+    wakes: row.wakes !== 0,
+    trustLevel: (row.trust_level === "untrusted" ? "untrusted" : "trusted") as TrustLevel,
+    status: row.status as InboxItemStatus,
+    deliveredTurnId: row.delivered_turn_id,
+    createdSeq: row.created_seq,
+    ...(summary !== undefined ? { summary } : {}),
+  };
+}
+
 export class MainDb {
   readonly writer: Database.Database;
   readonly reader: Database.Database;
@@ -621,6 +715,34 @@ export class MainDb {
 
     const prs = this.readPullRequestsMap();
 
+    const tasks: Record<string, TaskItem> = {};
+    for (const task of this.listTasks()) {
+      tasks[task.id] = task;
+    }
+
+    const sharedContextByProject: Record<string, SharedContextState> = {};
+    for (const pid of Object.keys(projects)) {
+      sharedContextByProject[pid] = this.readSharedContext(pid);
+    }
+
+    const inboxItems: Record<string, CoordinatorInboxItem> = {};
+    for (const item of this.listAllInboxItems()) {
+      const th = threads[item.threadId];
+      inboxItems[item.id] = th ? { ...item, projectId: th.projectId } : item;
+    }
+
+    const autonomous = this.readAutonomousStateMap();
+    for (const pid of Object.keys(projects)) {
+      if (!(pid in autonomous.turnsByProject)) {
+        autonomous.turnsByProject[pid] = 0;
+      }
+      if (!(pid in autonomous.pausedByProject)) {
+        autonomous.pausedByProject[pid] = false;
+      }
+    }
+
+    const violations = this.readViolationsMap();
+
     return {
       projects,
       repositories,
@@ -633,6 +755,13 @@ export class MainDb {
       conflicts,
       prs,
       nextOrdinalByThread,
+      tasks,
+      sharedContextByProject,
+      inboxItems,
+      autonomousTurnsSinceUserByProject: autonomous.turnsByProject,
+      autonomousPausedByProject: autonomous.pausedByProject,
+      spawnDedupKeys: {},
+      violations,
     };
   }
 
@@ -764,6 +893,22 @@ export class MainDb {
 
     const prs = this.readPullRequestsMap(projectId || undefined);
 
+    const tasks: Record<string, TaskItem> = {};
+    for (const task of this.listTasks(projectId || undefined)) {
+      tasks[task.id] = task;
+    }
+
+    const sharedContext = projectId
+      ? this.readSharedContext(projectId)
+      : { docs: {}, entries: [], proposals: [], overallVersion: 0 };
+
+    const primaryCoord = Object.values(threads).find((t) => t.role === "coordinator");
+    const inboxPendingCount = primaryCoord ? this.countPendingInboxItems(primaryCoord.id) : 0;
+
+    const autonomous = this.readAutonomousStateMap(projectId || undefined);
+    const autonomousPaused = projectId ? (autonomous.pausedByProject[projectId] ?? false) : false;
+    const autonomousTurnsSinceUser = projectId ? (autonomous.turnsByProject[projectId] ?? 0) : 0;
+
     const state: WorkspaceProjectionSnapshot = {
       projectId,
       projects,
@@ -776,6 +921,11 @@ export class MainDb {
       worktrees,
       conflicts,
       prs,
+      tasks,
+      sharedContext,
+      inboxPendingCount,
+      autonomousPaused,
+      autonomousTurnsSinceUser,
       ...(safeMode !== undefined ? { safeMode } : {}),
     };
 
@@ -1139,60 +1289,142 @@ export class MainDb {
     return rows.map(mapTurn);
   }
 
-  readSharedContextState(projectId: string): SharedContextState {
-    const docs = this.reader
+  listTasks(projectId?: string): TaskItem[] {
+    const rows = (
+      projectId !== undefined
+        ? this.reader
+            .prepare(`SELECT * FROM tasks WHERE project_id = ? ORDER BY created_at ASC`)
+            .all(projectId)
+        : this.reader.prepare(`SELECT * FROM tasks ORDER BY created_at ASC`).all()
+    ) as RawTaskRow[];
+    return rows.map(mapTask);
+  }
+
+  getTask(taskId: string): TaskItem | null {
+    const row = this.reader.prepare(`SELECT * FROM tasks WHERE id = ?`).get(taskId) as
+      | RawTaskRow
+      | undefined;
+    return row ? mapTask(row) : null;
+  }
+
+  readSharedContext(projectId: string): SharedContextState {
+    const docRows = this.reader
       .prepare(`SELECT * FROM shared_context_docs WHERE project_id = ? ORDER BY doc_name ASC`)
       .all(projectId) as RawSharedContextDocRow[];
 
-    const entries = this.reader
+    const entryRows = this.reader
       .prepare(
         `SELECT * FROM shared_context_entries WHERE project_id = ? ORDER BY version_added ASC, created_at ASC`,
       )
       .all(projectId) as RawSharedContextEntryRow[];
 
-    let maxVersion = 0;
+    const proposalRows = this.reader
+      .prepare(
+        `SELECT * FROM shared_context_proposals WHERE project_id = ? ORDER BY created_at ASC`,
+      )
+      .all(projectId) as RawSharedContextProposalRow[];
+
+    const docs: Partial<Record<SharedContextDocName, SharedContextDoc>> = {};
+    let fallbackVersion = 0;
+
+    for (const row of docRows) {
+      const docName = row.doc_name as SharedContextDocName;
+      docs[docName] = {
+        projectId: row.project_id,
+        docName,
+        version: row.version,
+        sections: parseSharedContextSections(row.sections_json),
+        updatedAt: row.updated_at,
+      };
+      if (row.version > fallbackVersion) {
+        fallbackVersion = row.version;
+      }
+    }
+
+    const entries: SharedContextEntry[] = entryRows.map((row) => {
+      if (row.version_added > fallbackVersion) {
+        fallbackVersion = row.version_added;
+      }
+      return {
+        id: row.id,
+        projectId: row.project_id,
+        docName: row.doc_name as SharedContextEntryDocName,
+        authorRole: row.author_role as SharedContextAuthorRole,
+        sourceThreadId: row.source_thread_id,
+        title: row.title,
+        body: row.body,
+        versionAdded: row.version_added,
+        createdAt: row.created_at,
+      };
+    });
+
+    const proposals: SharedContextProposal[] = proposalRows.map((row) => ({
+      id: row.id,
+      projectId: row.project_id,
+      workerThreadId: row.worker_thread_id,
+      targetDoc: row.target_doc,
+      title: row.title,
+      body: row.body,
+      status: row.status,
+      createdAt: row.created_at,
+    }));
+
+    // Read exact latest overallVersion from event_log if present
+    let eventOverallVersion = 0;
+    const latestCtxEv = this.reader
+      .prepare(
+        `SELECT payload_json FROM event_log
+         WHERE project_id = ?
+           AND event_type IN ('SharedContextDocUpdated', 'SharedContextEntryAppended')
+         ORDER BY seq DESC
+         LIMIT 1`,
+      )
+      .get(projectId) as { payload_json: string } | undefined;
+    if (latestCtxEv) {
+      try {
+        const parsed = JSON.parse(latestCtxEv.payload_json) as { overallVersion?: unknown };
+        if (typeof parsed.overallVersion === "number" && Number.isFinite(parsed.overallVersion)) {
+          eventOverallVersion = parsed.overallVersion;
+        }
+      } catch {
+        // ignore malformed row
+      }
+    }
+
+    return {
+      docs,
+      entries,
+      proposals,
+      overallVersion: Math.max(fallbackVersion, eventOverallVersion),
+    };
+  }
+
+  readSharedContextState(projectId: string): SharedContextPromptSummary {
+    const full = this.readSharedContext(projectId);
     const parts: string[] = [];
 
-    for (const doc of docs) {
-      if (doc.version > maxVersion) {
-        maxVersion = doc.version;
-      }
-      if (doc.doc_name === "goal" || doc.doc_name === "architecture") {
-        let sections: Array<{ heading?: string; body?: string }> = [];
-        try {
-          const parsed: unknown = JSON.parse(doc.sections_json);
-          if (Array.isArray(parsed)) {
-            sections = parsed as Array<{ heading?: string; body?: string }>;
+    for (const docName of ["goal", "architecture"] as const) {
+      const doc = full.docs[docName];
+      if (doc && doc.sections.length > 0) {
+        parts.push(`### ${docName}`);
+        for (const sec of doc.sections) {
+          if (sec.heading) {
+            parts.push(`#### ${sec.heading}`);
           }
-        } catch {
-          sections = [];
-        }
-        if (sections.length > 0) {
-          parts.push(`### ${doc.doc_name}`);
-          for (const sec of sections) {
-            if (sec.heading) {
-              parts.push(`#### ${sec.heading}`);
-            }
-            if (sec.body) {
-              parts.push(sec.body);
-            }
+          if (sec.body) {
+            parts.push(sec.body);
           }
         }
       }
     }
 
-    const mappedEntries: SharedContextEntryRow[] = entries.map((e) => {
-      if (e.version_added > maxVersion) {
-        maxVersion = e.version_added;
-      }
-      return {
-        id: e.id,
-        docName: e.doc_name,
-        title: e.title,
-        body: e.body,
-        versionAdded: e.version_added,
-      };
-    });
+    const mappedEntries: SharedContextEntryRow[] = full.entries.map((e) => ({
+      id: e.id,
+      docName: e.docName,
+      title: e.title,
+      body: e.body,
+      versionAdded: e.versionAdded,
+    }));
 
     const recentDecisions = mappedEntries.filter((e) => e.docName === "decisions").slice(-10);
     if (recentDecisions.length > 0) {
@@ -1203,7 +1435,7 @@ export class MainDb {
     }
 
     return {
-      version: maxVersion,
+      version: full.overallVersion,
       snapshotText: parts.length > 0 ? parts.join("\n") : null,
       entries: mappedEntries,
     };
@@ -1227,6 +1459,43 @@ export class MainDb {
       .join("\n");
   }
 
+  listAllInboxItems(): CoordinatorInboxItem[] {
+    const rows = this.reader
+      .prepare(`SELECT * FROM coordinator_inbox ORDER BY created_seq ASC`)
+      .all() as RawInboxRow[];
+    return rows.map((row) => mapInboxRow(row));
+  }
+
+  listInboxItems(threadId: string, status?: InboxItemStatus): CoordinatorInboxItem[] {
+    const rows = (
+      status !== undefined
+        ? this.reader
+            .prepare(
+              `SELECT * FROM coordinator_inbox
+               WHERE thread_id = ? AND status = ?
+               ORDER BY created_seq ASC`,
+            )
+            .all(threadId, status)
+        : this.reader
+            .prepare(
+              `SELECT * FROM coordinator_inbox
+               WHERE thread_id = ?
+               ORDER BY created_seq ASC`,
+            )
+            .all(threadId)
+    ) as RawInboxRow[];
+    return rows.map((row) => mapInboxRow(row));
+  }
+
+  countPendingInboxItems(threadId: string): number {
+    const row = this.reader
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM coordinator_inbox WHERE thread_id = ? AND status = 'pending'`,
+      )
+      .get(threadId) as { cnt: number } | undefined;
+    return row?.cnt ?? 0;
+  }
+
   listPendingInboxLines(threadId: string): string[] {
     const rows = this.reader
       .prepare(
@@ -1236,6 +1505,110 @@ export class MainDb {
       )
       .all(threadId) as RawInboxRow[];
     return rows.map((row) => `- [${row.kind}] ref=${row.ref_id} (rev=${row.ref_rev})`);
+  }
+
+  readAutonomousStateMap(projectId?: string): {
+    readonly turnsByProject: Record<string, number>;
+    readonly pausedByProject: Record<string, boolean>;
+  } {
+    const turnsByProject: Record<string, number> = {};
+    const pausedByProject: Record<string, boolean> = {};
+
+    const coordThreads = new Set<string>();
+    const threadRows = (
+      projectId !== undefined
+        ? this.reader
+            .prepare(`SELECT id FROM threads WHERE project_id = ? AND role = 'coordinator'`)
+            .all(projectId)
+        : this.reader.prepare(`SELECT id FROM threads WHERE role = 'coordinator'`).all()
+    ) as Array<{ id: string }>;
+    for (const row of threadRows) {
+      coordThreads.add(row.id);
+    }
+
+    const eventRows = (
+      projectId !== undefined
+        ? this.reader
+            .prepare(
+              `SELECT project_id, event_type, payload_json FROM event_log
+               WHERE project_id = ?
+                 AND event_type IN ('TurnRequested', 'AutonomousLoopPaused', 'AutonomousLoopResumed')
+               ORDER BY seq ASC`,
+            )
+            .all(projectId)
+        : this.reader
+            .prepare(
+              `SELECT project_id, event_type, payload_json FROM event_log
+               WHERE event_type IN ('TurnRequested', 'AutonomousLoopPaused', 'AutonomousLoopResumed')
+               ORDER BY seq ASC`,
+            )
+            .all()
+    ) as Array<{ project_id: string; event_type: string; payload_json: string }>;
+
+    for (const row of eventRows) {
+      try {
+        const parsed = JSON.parse(row.payload_json) as Record<string, unknown>;
+        if (row.event_type === "TurnRequested") {
+          const turn = parsed["turn"] as { threadId?: string; triggerKind?: string } | undefined;
+          if (turn?.threadId && coordThreads.has(turn.threadId)) {
+            if (turn.triggerKind === "user") {
+              turnsByProject[row.project_id] = 0;
+            } else if (turn.triggerKind === "inbox" || turn.triggerKind === "subscription") {
+              turnsByProject[row.project_id] = (turnsByProject[row.project_id] ?? 0) + 1;
+            }
+          }
+        } else if (row.event_type === "AutonomousLoopPaused") {
+          pausedByProject[row.project_id] = true;
+          if (typeof parsed["consecutiveTurns"] === "number") {
+            turnsByProject[row.project_id] = parsed["consecutiveTurns"];
+          }
+        } else if (row.event_type === "AutonomousLoopResumed") {
+          pausedByProject[row.project_id] = false;
+          if (typeof parsed["consecutiveTurns"] === "number") {
+            turnsByProject[row.project_id] = parsed["consecutiveTurns"];
+          }
+        }
+      } catch {
+        // ignore malformed rows
+      }
+    }
+
+    return { turnsByProject, pausedByProject };
+  }
+
+  readViolationsMap(projectId?: string): Record<string, CoordinatorViolation[]> {
+    const rows = (
+      projectId !== undefined
+        ? this.reader
+            .prepare(
+              `SELECT project_id, payload_json FROM event_log
+               WHERE project_id = ? AND event_type = 'CoordinatorViolationRecorded'
+               ORDER BY seq ASC`,
+            )
+            .all(projectId)
+        : this.reader
+            .prepare(
+              `SELECT project_id, payload_json FROM event_log
+               WHERE event_type = 'CoordinatorViolationRecorded'
+               ORDER BY seq ASC`,
+            )
+            .all()
+    ) as Array<{ project_id: string; payload_json: string }>;
+
+    const map: Record<string, CoordinatorViolation[]> = {};
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(row.payload_json) as { violation?: CoordinatorViolation };
+        if (parsed.violation) {
+          const list = map[row.project_id] ?? [];
+          list.push(parsed.violation);
+          map[row.project_id] = list;
+        }
+      } catch {
+        // ignore malformed rows
+      }
+    }
+    return map;
   }
 
   readConflictsMap(projectId?: string): Record<string, ThreadConflictInfo[]> {

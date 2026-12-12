@@ -1,4 +1,5 @@
 import type {
+  CoordinatorViolation,
   MessageItem,
   Permission,
   Project,
@@ -7,6 +8,12 @@ import type {
   PullRequestInfo,
   SafeModeState,
   ServerFrame,
+  SharedContextDoc,
+  SharedContextDocName,
+  SharedContextEntry,
+  SharedContextProposal,
+  SharedContextState,
+  TaskItem,
   Thread,
   ThreadConflictInfo,
   ThreadDiffPayload,
@@ -46,6 +53,13 @@ export interface CommandErrorNotice {
   readonly timestamp: number;
 }
 
+export interface MutableSharedContextState {
+  docs: Partial<Record<SharedContextDocName, SharedContextDoc>>;
+  entries: SharedContextEntry[];
+  proposals: SharedContextProposal[];
+  overallVersion: number;
+}
+
 export interface WorkspaceStoreState {
   epoch: string | null;
   seq: number;
@@ -62,6 +76,14 @@ export interface WorkspaceStoreState {
   prs: Record<string, PullRequestInfo[]>;
   diffs: Record<string, ThreadDiffPayload>;
   diffLoading: Record<string, boolean>;
+  tasks: Record<string, TaskItem>;
+  sharedContext: MutableSharedContextState;
+  inboxPendingCount: number;
+  inboxPendingByThread: Record<string, number>;
+  autonomousPaused: boolean;
+  autonomousTurnsSinceUser: number;
+  autonomousPauseReason: string | null;
+  coordinatorViolations: CoordinatorViolation[];
   safeMode: SafeModeState;
   selectedThreadId: string | null;
   pendingCommands: Record<string, PendingCommandEntry>;
@@ -189,6 +211,51 @@ function cloneDiffPayload(diff: ThreadDiffPayload): ThreadDiffPayload {
   };
 }
 
+function createEmptySharedContext(): MutableSharedContextState {
+  return {
+    docs: {},
+    entries: [],
+    proposals: [],
+    overallVersion: 0,
+  };
+}
+
+function cloneSharedContextDoc(doc: SharedContextDoc): SharedContextDoc {
+  return {
+    ...doc,
+    sections: doc.sections.map((section) => ({ ...section })),
+  };
+}
+
+function cloneSharedContextState(ctx: SharedContextState | undefined): MutableSharedContextState {
+  if (!ctx) {
+    return createEmptySharedContext();
+  }
+  const docs: Partial<Record<SharedContextDocName, SharedContextDoc>> = {};
+  for (const [key, doc] of Object.entries(ctx.docs)) {
+    if (doc) {
+      docs[key as SharedContextDocName] = cloneSharedContextDoc(doc);
+    }
+  }
+  return {
+    docs,
+    entries: ctx.entries.map((entry) => ({ ...entry })),
+    proposals: ctx.proposals.map((proposal) => ({ ...proposal })),
+    overallVersion: ctx.overallVersion,
+  };
+}
+
+function cloneCoordinatorViolation(violation: CoordinatorViolation): CoordinatorViolation {
+  return {
+    ...violation,
+    ...(violation.revertedFiles !== undefined
+      ? { revertedFiles: [...violation.revertedFiles] }
+      : {}),
+  };
+}
+
+const MAX_RETAINED_VIOLATIONS = 20;
+
 function pickDefaultThreadId(
   projectId: string,
   threads: Readonly<Record<string, Thread>>,
@@ -222,6 +289,14 @@ function createInitialState(): WorkspaceStoreState {
     prs: {},
     diffs: {},
     diffLoading: {},
+    tasks: {},
+    sharedContext: createEmptySharedContext(),
+    inboxPendingCount: 0,
+    inboxPendingByThread: {},
+    autonomousPaused: false,
+    autonomousTurnsSinceUser: 0,
+    autonomousPauseReason: null,
+    coordinatorViolations: [],
     safeMode: { active: false },
     selectedThreadId: null,
     pendingCommands: {},
@@ -521,6 +596,88 @@ export function createWorkspaceStore(
         setState("prs", op.pr.threadId, [...withoutDup, { ...op.pr }]);
         break;
       }
+
+      case "task.upserted": {
+        setState("tasks", op.task.id, { ...op.task });
+        break;
+      }
+
+      case "context.docUpdated": {
+        const clonedDoc = cloneSharedContextDoc(op.doc);
+        setState("sharedContext", "docs", op.doc.docName, clonedDoc);
+        setState("sharedContext", "overallVersion", op.overallVersion);
+        break;
+      }
+
+      case "context.entryAppended": {
+        const clonedEntry: SharedContextEntry = { ...op.entry };
+        const existingIndex = state.sharedContext.entries.findIndex(
+          (entry) => entry.id === clonedEntry.id,
+        );
+        if (existingIndex >= 0) {
+          setState("sharedContext", "entries", existingIndex, clonedEntry);
+        } else {
+          setState("sharedContext", "entries", state.sharedContext.entries.length, clonedEntry);
+        }
+        const existingDoc = state.sharedContext.docs[op.entry.docName];
+        const nextDoc: SharedContextDoc = existingDoc
+          ? {
+              ...cloneSharedContextDoc(existingDoc),
+              version: op.docVersion,
+              updatedAt: op.entry.createdAt,
+            }
+          : {
+              projectId: op.entry.projectId,
+              docName: op.entry.docName,
+              version: op.docVersion,
+              sections: [],
+              updatedAt: op.entry.createdAt,
+            };
+        setState("sharedContext", "docs", op.entry.docName, nextDoc);
+        setState("sharedContext", "overallVersion", op.overallVersion);
+        break;
+      }
+
+      case "context.proposalUpserted": {
+        const clonedProposal: SharedContextProposal = { ...op.proposal };
+        const existingIndex = state.sharedContext.proposals.findIndex(
+          (proposal) => proposal.id === clonedProposal.id,
+        );
+        if (existingIndex >= 0) {
+          setState("sharedContext", "proposals", existingIndex, clonedProposal);
+        } else {
+          setState(
+            "sharedContext",
+            "proposals",
+            state.sharedContext.proposals.length,
+            clonedProposal,
+          );
+        }
+        break;
+      }
+
+      case "inbox.summaryUpdated": {
+        setState("inboxPendingByThread", op.threadId, op.pendingCount);
+        setState("inboxPendingCount", op.pendingCount);
+        break;
+      }
+
+      case "autonomous.changed": {
+        setState("autonomousPaused", op.paused);
+        setState("autonomousTurnsSinceUser", op.consecutiveTurns);
+        setState("autonomousPauseReason", op.paused ? (op.reason ?? null) : null);
+        break;
+      }
+
+      case "coordinator.violationRecorded": {
+        const clonedViolation = cloneCoordinatorViolation(op.violation);
+        const filtered = state.coordinatorViolations.filter(
+          (entry) => entry.id !== clonedViolation.id,
+        );
+        const next = [...filtered, clonedViolation].slice(-MAX_RETAINED_VIOLATIONS);
+        setState("coordinatorViolations", next);
+        break;
+      }
     }
   }
 
@@ -547,6 +704,11 @@ export function createWorkspaceStore(
       }
     }
     const nextPrs = clonePrsRecord(snap.prs);
+    const nextTasks = snap.tasks ? cloneRecordValues(snap.tasks) : {};
+    const nextSharedContext = cloneSharedContextState(snap.sharedContext);
+    const nextInboxPendingCount = snap.inboxPendingCount ?? 0;
+    const nextAutonomousPaused = snap.autonomousPaused ?? false;
+    const nextAutonomousTurnsSinceUser = snap.autonomousTurnsSinceUser ?? 0;
     const nextSafeMode: SafeModeState = snap.safeMode
       ? snap.safeMode.reason !== undefined
         ? { active: snap.safeMode.active, reason: snap.safeMode.reason }
@@ -601,6 +763,14 @@ export function createWorkspaceStore(
       setState("worktrees", reconcile(nextWorktrees, reconcileOpts));
       setState("conflicts", reconcile(nextConflicts, reconcileOpts));
       setState("prs", reconcile(nextPrs, reconcileOpts));
+      setState("tasks", reconcile(nextTasks, reconcileOpts));
+      setState("sharedContext", reconcile(nextSharedContext, reconcileOpts));
+      setState("inboxPendingCount", nextInboxPendingCount);
+      setState("autonomousPaused", nextAutonomousPaused);
+      setState("autonomousTurnsSinceUser", nextAutonomousTurnsSinceUser);
+      if (!nextAutonomousPaused) {
+        setState("autonomousPauseReason", null);
+      }
       setState("safeMode", reconcile(nextSafeMode, reconcileOpts));
       setState("selectedThreadId", nextSelectedThread);
 
@@ -608,6 +778,8 @@ export function createWorkspaceStore(
         setState("pendingCommands", reconcile({}, { merge: false }));
         setState("diffs", reconcile({}, { merge: false }));
         setState("diffLoading", reconcile({}, { merge: false }));
+        setState("inboxPendingByThread", reconcile({}, { merge: false }));
+        setState("coordinatorViolations", []);
         setState("lastError", null);
       }
     });

@@ -28,12 +28,17 @@ export interface ChatTimelineProps {
   readonly items: Readonly<Record<string, TimelineItem>>;
   readonly pendingMessageIds: ReadonlySet<string>;
   readonly safeMode: SafeModeState;
+  readonly inboxPendingCount: number;
+  readonly autonomousPaused: boolean;
+  readonly autonomousTurnsSinceUser: number;
+  readonly autonomousPauseReason: string | null;
   readonly lastError: CommandErrorNotice | null;
   readonly isConnected: boolean;
   readonly onSendPrompt: (text: string) => void;
   readonly onCancelTurn: (turnId: string) => void;
   readonly onSwitchEngine: (input: SwitchEngineInput) => void;
   readonly onSelectThread: (threadId: string) => void;
+  readonly onResumeAutonomousLoop: () => void;
   readonly onDismissError: () => void;
 }
 
@@ -217,6 +222,33 @@ export function ChatTimeline(props: ChatTimelineProps) {
         </div>
       </Show>
 
+      {/* Autonomous Loop Paused Guard Banner */}
+      <Show when={props.autonomousPaused}>
+        <div
+          role="status"
+          aria-label="Autonomous Loop Paused"
+          class="flex items-center justify-between gap-3 border-b border-amber-500/35 bg-amber-950/40 px-4 py-2 text-[12px] text-amber-100"
+        >
+          <div class="flex min-w-0 items-center gap-2">
+            <span class="shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-amber-300">
+              Autonomous Loop Paused
+            </span>
+            <span class="truncate text-amber-200/90">
+              {props.autonomousPauseReason ??
+                `Consecutive autonomous turns reached limit (${props.autonomousTurnsSinceUser}). Review progress before resuming.`}
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={!props.isConnected}
+            onClick={props.onResumeAutonomousLoop}
+            class="shrink-0 rounded-md border border-amber-400/40 bg-amber-500/20 px-2.5 py-1 text-[11.5px] font-semibold text-amber-100 transition-colors hover:bg-amber-500/30 disabled:opacity-50"
+          >
+            Resume Autonomous Loop
+          </button>
+        </div>
+      </Show>
+
       {/* Command Error Banner */}
       <Show when={props.lastError}>
         {(err) => (
@@ -263,6 +295,14 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 </Show>
                 <Show when={props.activeTurn}>
                   {(turn) => <TurnStatusPill status={turn().status} />}
+                </Show>
+                <Show when={t().role === "coordinator" && props.inboxPendingCount > 0}>
+                  <span
+                    title="Coordinator Inbox Pending"
+                    class="inline-flex items-center gap-1 rounded-full border border-indigo-500/35 bg-indigo-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-indigo-300"
+                  >
+                    Inbox {props.inboxPendingCount}
+                  </span>
                 </Show>
               </div>
 

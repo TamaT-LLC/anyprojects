@@ -541,11 +541,25 @@ describe("Phase 1 Server E2E Integration (Runtime + WS Gateway + Process Shim + 
 
       client.send({
         t: "command",
+        commandId: "cmd-w-c",
+        payload: {
+          type: "CreateThread",
+          projectId: "proj-c",
+          threadId: "th-c-worker",
+          title: "Cancel Worker",
+          role: "worker",
+          preferredEngine: "claude",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-w-c");
+
+      client.send({
+        t: "command",
         commandId: "cmd-prompt-cancel",
         payload: {
           type: "SendPrompt",
           projectId: "proj-c",
-          threadId: "th-c",
+          threadId: "th-c-worker",
           turnId: "turn-c-1",
           userMessageId: "msg-u-c1",
           text: "SCENARIO:PERM_CANCEL",
@@ -566,7 +580,7 @@ describe("Phase 1 Server E2E Integration (Runtime + WS Gateway + Process Shim + 
         payload: {
           type: "CancelTurn",
           projectId: "proj-c",
-          threadId: "th-c",
+          threadId: "th-c-worker",
           turnId: "turn-c-1",
           reason: "user_stopped",
         },
@@ -655,11 +669,25 @@ describe("Phase 1 Server E2E Integration (Runtime + WS Gateway + Process Shim + 
 
     client1.send({
       t: "command",
+      commandId: "cmd-cr-w",
+      payload: {
+        type: "CreateThread",
+        projectId: "proj-cr",
+        threadId: "th-cr-worker",
+        title: "Crash Worker",
+        role: "worker",
+        preferredEngine: "claude",
+      },
+    });
+    await client1.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-cr-w");
+
+    client1.send({
+      t: "command",
       commandId: "cmd-cr-2",
       payload: {
         type: "SendPrompt",
         projectId: "proj-cr",
-        threadId: "th-cr",
+        threadId: "th-cr-worker",
         turnId: "turn-cr-1",
         userMessageId: "msg-u-cr1",
         text: "SCENARIO:HANG_INFLIGHT",
@@ -714,7 +742,7 @@ describe("Phase 1 Server E2E Integration (Runtime + WS Gateway + Process Shim + 
       if (snap.t === "snapshot") {
         expect(snap.epoch).toBe(server2.epoch);
         expect(snap.state.turns["turn-cr-1"]?.status).toBe("interrupted");
-        expect(snap.state.threads["th-cr"]?.status).toBe("idle");
+        expect(snap.state.threads["th-cr-worker"]?.status).toBe("idle");
 
         const promotedId = server2.recoveryReport.promotedMessageIds[0]!;
         const restoredMsg = snap.state.items[promotedId];

@@ -164,6 +164,70 @@ export function normalizeClientCommand(
         "CreatePullRequest must be dispatched through the async PR handler",
       );
     }
+
+    case "UpdateGoalDocument": {
+      return {
+        type: "UpdateGoalDocument",
+        projectId: payload.projectId,
+        sections: payload.sections,
+        ...(payload.expectedVersion !== undefined
+          ? { expectedVersion: payload.expectedVersion }
+          : {}),
+      };
+    }
+
+    case "AppendContextEntry": {
+      return {
+        type: "AppendContextEntry",
+        projectId: payload.projectId,
+        entryId: payload.entryId ?? nextId(),
+        docName: payload.docName,
+        authorRole: "user",
+        sourceThreadId: payload.sourceThreadId ?? null,
+        title: payload.title,
+        body: payload.body,
+      };
+    }
+
+    case "ReplaceContextSection": {
+      return {
+        type: "ReplaceContextSection",
+        projectId: payload.projectId,
+        docName: payload.docName,
+        sectionId: payload.sectionId,
+        heading: payload.heading,
+        body: payload.body,
+        expectedVersion: payload.expectedVersion,
+        actorRole: "user",
+      };
+    }
+
+    case "ReviewContextProposal": {
+      return {
+        type: "ReviewContextProposal",
+        projectId: payload.projectId,
+        proposalId: payload.proposalId,
+        decision: payload.decision,
+        reviewerRole: "user",
+      };
+    }
+
+    case "UpdateTaskStatus": {
+      return {
+        type: "UpdateTaskStatus",
+        projectId: payload.projectId,
+        taskId: payload.taskId,
+        status: payload.status,
+      };
+    }
+
+    case "ResumeAutonomousLoop": {
+      return {
+        type: "ResumeAutonomousLoop",
+        projectId: payload.projectId,
+        ...(payload.threadId !== undefined ? { threadId: payload.threadId } : {}),
+      };
+    }
   }
 }
 
