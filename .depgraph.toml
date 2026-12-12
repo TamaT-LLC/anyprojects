@@ -1,0 +1,173 @@
+schema_version = 1
+
+[daemon]
+debounce_milliseconds = 200
+ignored_paths = [
+    "tools/statechart",
+    "verification",
+]
+
+[build]
+ignored_paths = [
+    "tools/statechart",
+    "verification",
+]
+
+[strict]
+max_unresolved = 0
+max_skipped = 0
+max_unsupported_syntax = 0
+
+[profiles]
+web_environments = [
+    "server",
+    "browser",
+]
+
+[policy]
+schema_version = "1.0"
+suppressions = []
+
+[[policy.rules]]
+id = "no-packages-to-apps"
+kind = "layer_boundary"
+severity = "error"
+profiles = {}
+condition = { op = "eq", key = "phase", value = "source" }
+precisions = ["exact", "overapprox", "heuristic", "observed"]
+resolution_statuses = ["resolved", "candidates"]
+evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
+source = { kind = "file", field = "path", match = "glob", value = "packages/**", cardinality = "many" }
+target = { kind = "file", field = "path", match = "glob", value = "apps/**", cardinality = "many" }
+
+[[policy.rules]]
+id = "contracts-no-acp"
+kind = "layer_boundary"
+severity = "error"
+profiles = {}
+condition = { op = "eq", key = "phase", value = "source" }
+precisions = ["exact", "overapprox", "heuristic", "observed"]
+resolution_statuses = ["resolved", "candidates"]
+evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
+source = { kind = "file", field = "path", match = "glob", value = "packages/contracts/**", cardinality = "many" }
+target = { kind = "file", field = "path", match = "glob", value = "packages/acp-adapters/**", cardinality = "many" }
+
+[[policy.rules]]
+id = "web-no-server"
+kind = "layer_boundary"
+severity = "error"
+profiles = {}
+condition = { op = "eq", key = "phase", value = "source" }
+precisions = ["exact", "overapprox", "heuristic", "observed"]
+resolution_statuses = ["resolved", "candidates"]
+evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
+source = { kind = "file", field = "path", match = "glob", value = "apps/web/**", cardinality = "many" }
+target = { kind = "file", field = "path", match = "glob", value = "apps/server/**", cardinality = "many" }
+
+[[policy.rules]]
+id = "web-no-mcp-bridge"
+kind = "layer_boundary"
+severity = "error"
+profiles = {}
+condition = { op = "eq", key = "phase", value = "source" }
+precisions = ["exact", "overapprox", "heuristic", "observed"]
+resolution_statuses = ["resolved", "candidates"]
+evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
+source = { kind = "file", field = "path", match = "glob", value = "apps/web/**", cardinality = "many" }
+target = { kind = "file", field = "path", match = "glob", value = "apps/mcp-bridge/**", cardinality = "many" }
+
+[[policy.rules]]
+id = "web-no-acp-adapters"
+kind = "layer_boundary"
+severity = "error"
+profiles = {}
+condition = { op = "eq", key = "phase", value = "source" }
+precisions = ["exact", "overapprox", "heuristic", "observed"]
+resolution_statuses = ["resolved", "candidates"]
+evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
+source = { kind = "file", field = "path", match = "glob", value = "apps/web/**", cardinality = "many" }
+target = { kind = "file", field = "path", match = "glob", value = "packages/acp-adapters/**", cardinality = "many" }
+
+[[policy.rules]]
+id = "acp-no-mcp-bridge"
+kind = "layer_boundary"
+severity = "error"
+profiles = {}
+condition = { op = "eq", key = "phase", value = "source" }
+precisions = ["exact", "overapprox", "heuristic", "observed"]
+resolution_statuses = ["resolved", "candidates"]
+evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
+source = { kind = "file", field = "path", match = "glob", value = "packages/acp-adapters/**", cardinality = "many" }
+target = { kind = "file", field = "path", match = "glob", value = "apps/mcp-bridge/**", cardinality = "many" }
+
+[[policy.rules]]
+id = "desktop-no-server"
+kind = "layer_boundary"
+severity = "error"
+profiles = {}
+condition = { op = "eq", key = "phase", value = "source" }
+precisions = ["exact", "overapprox", "heuristic", "observed"]
+resolution_statuses = ["resolved", "candidates"]
+evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
+source = { kind = "file", field = "path", match = "glob", value = "apps/desktop/**", cardinality = "many" }
+target = { kind = "file", field = "path", match = "glob", value = "apps/server/**", cardinality = "many" }
+
+[[policy.rules]]
+id = "state-machine-no-io-internal-db"
+kind = "layer_boundary"
+severity = "error"
+profiles = {}
+condition = { op = "eq", key = "phase", value = "source" }
+precisions = ["exact", "overapprox", "heuristic", "observed"]
+resolution_statuses = ["resolved", "candidates"]
+evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
+source = { kind = "file", field = "path", match = "glob", value = "apps/server/src/orchestrator/state-machine.ts", cardinality = "many" }
+target = { kind = "file", field = "path", match = "glob", value = "apps/server/src/db/**", cardinality = "many" }
+
+[[policy.rules]]
+id = "state-machine-no-io-internal-git"
+kind = "layer_boundary"
+severity = "error"
+profiles = {}
+condition = { op = "eq", key = "phase", value = "source" }
+precisions = ["exact", "overapprox", "heuristic", "observed"]
+resolution_statuses = ["resolved", "candidates"]
+evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
+source = { kind = "file", field = "path", match = "glob", value = "apps/server/src/orchestrator/state-machine.ts", cardinality = "many" }
+target = { kind = "file", field = "path", match = "glob", value = "apps/server/src/git/**", cardinality = "many" }
+
+[[policy.rules]]
+id = "state-machine-no-io-internal-runtime"
+kind = "layer_boundary"
+severity = "error"
+profiles = {}
+condition = { op = "eq", key = "phase", value = "source" }
+precisions = ["exact", "overapprox", "heuristic", "observed"]
+resolution_statuses = ["resolved", "candidates"]
+evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
+source = { kind = "file", field = "path", match = "glob", value = "apps/server/src/orchestrator/state-machine.ts", cardinality = "many" }
+target = { kind = "file", field = "path", match = "glob", value = "apps/server/src/runtime/**", cardinality = "many" }
+
+[[policy.rules]]
+id = "state-machine-no-io-internal-ws"
+kind = "layer_boundary"
+severity = "error"
+profiles = {}
+condition = { op = "eq", key = "phase", value = "source" }
+precisions = ["exact", "overapprox", "heuristic", "observed"]
+resolution_statuses = ["resolved", "candidates"]
+evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
+source = { kind = "file", field = "path", match = "glob", value = "apps/server/src/orchestrator/state-machine.ts", cardinality = "many" }
+target = { kind = "file", field = "path", match = "glob", value = "apps/server/src/ws/**", cardinality = "many" }
+
+[[policy.rules]]
+id = "no-workspace-package-cycles"
+kind = "cycle"
+severity = "error"
+profiles = {}
+condition = { op = "eq", key = "phase", value = "source" }
+precisions = ["exact", "overapprox", "heuristic", "observed"]
+resolution_statuses = ["resolved", "candidates"]
+evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
+source = { kind = "package", field = "display_name", match = "prefix", value = "@anyprojects/", cardinality = "many" }
+target = { kind = "package", field = "display_name", match = "prefix", value = "@anyprojects/", cardinality = "many" }

@@ -24,9 +24,28 @@ Canonical specifications live in [`docs/README.md`](./docs/README.md) (`01-produ
 
 ## Development Commands
 
+Requires Node.js `>=24.0.0` (see `.node-version`).
+
 ```bash
 pnpm install
-pnpm typecheck    # Strict TypeScript check across all packages and apps
-pnpm test         # Unit & golden conformance tests (Vitest)
-pnpm probe:acp    # Live Phase 0 ACP probe against installed local agent CLIs
+pnpm check              # Full quality & verification gate (lint, oxlint, typecheck, test, web build, verify)
+pnpm lint               # Biome format, lint, and import/global boundary checks
+pnpm lint:oxlint        # Oxlint timer & warning-comment checks for apps/web
+pnpm typecheck          # Strict TypeScript check across all packages and apps
+pnpm test               # Unit & golden conformance tests (Vitest)
+pnpm verify             # All static & formal verification checks (depgraph + TLA+ + Lean 4 + UI spec typecheck)
+pnpm graph:scan         # Layer 1: depgraph dependency & cycle policy scan
+pnpm verify:tla         # Layer 2: TLA+ & Statechart model checking (zero-drift --check)
+pnpm verify:lean        # Layer 3: Standalone Lean 4 theorem proving & declaration audit (--check)
+pnpm verify:ui:typecheck # Layer 4: Typecheck Bombadil UI spec (verification/bombadil/web.spec.ts)
+pnpm verify:ui          # Layer 4: Property-based Chromium UI exploration via Bombadil
+pnpm probe:acp          # Live Phase 0 ACP probe against installed local agent CLIs
 ```
+
+## 4-Layer Verification Harness (`verification/`)
+
+Formal specs, theorem proofs, property-based UI exploration, and user-facing feature maps live under `verification/` (kept separate from `docs/`):
+- `verification/tla/` — Layer 2 TLA+ models (`turn-outbox-recovery`, `ws-zero-flicker-sync`) and zero-drift diagrams (`out/{chart.mmd,report.md}`).
+- `verification/lean/` — Layer 3 standalone Lean 4 proofs (`StreamSyncInvariants.lean`, `TurnContractAndSafety.lean`) and audited artifacts (`out/*/{lemmas.mmd,proof.mmd,report.md}`).
+- `verification/bombadil/` — Layer 4 zero-modification local stub harness & Bombadil temporal UI properties (`web.spec.ts`).
+- `verification/feature-map/` — User-facing screen & ARIA selector ledger for `apps/web`.

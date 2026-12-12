@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { startAnyProjectsServer, ServerAlreadyRunningError } from "./server.js";
+import { ServerAlreadyRunningError, startAnyProjectsServer } from "./server.js";
 
 function parseArgs(argv: readonly string[]): {
   readonly port?: number;
@@ -37,8 +37,7 @@ function parseArgs(argv: readonly string[]): {
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   const envPort = process.env["ANYPROJECTS_PORT"];
-  const parsedEnvPort =
-    envPort && /^\d+$/.test(envPort) ? Number.parseInt(envPort, 10) : undefined;
+  const parsedEnvPort = envPort && /^\d+$/.test(envPort) ? Number.parseInt(envPort, 10) : undefined;
 
   try {
     const handle = await startAnyProjectsServer({
@@ -74,7 +73,7 @@ async function main(): Promise<void> {
       process.exit(1);
     }
     process.stderr.write(
-      `[anyprojects] fatal startup error: ${err instanceof Error ? err.stack ?? err.message : String(err)}\n`,
+      `[anyprojects] fatal startup error: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}\n`,
     );
     process.exit(1);
   }

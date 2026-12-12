@@ -9,40 +9,38 @@ export interface BridgeIdentity {
 }
 
 export {
-  DEFAULT_SHIM_GRACE_MS,
-  PROCESS_SHIM_ENV,
-  THREAD_MARKER_ENV,
-  getProcessStartTime,
-  getProcessStartTimeSync,
-  resolveProcessShimPath,
-  spawnWithShim,
-  type ProcessIdentity,
-  type ShimmedProcess,
-  type ShimmedProcessExit,
-  type SpawnWithShimOptions,
-} from "./shim.js";
-
-export {
-  FileLockBusyError,
-  acquireFileLock,
-  tryAcquireFileLock,
   type AcquireFileLockOptions,
+  acquireFileLock,
+  FileLockBusyError,
   type FileLockHandle,
+  tryAcquireFileLock,
 } from "./flock.js";
-
 export {
   inspectProcess,
   killProcessTarget,
   normalizeStartTime,
-  reapOrphanProcesses,
-  scanThreadMarkerProcesses,
-  verifyProcessIdentity,
   type OsProcessInfo,
-  type ReapOptions,
-  type ReapReport,
   type ReapedMarkerOutcome,
   type ReapedRecordOutcome,
+  type ReapOptions,
+  type ReapReport,
   type RecordedProcess,
+  reapOrphanProcesses,
   type ScanThreadMarkersOptions,
+  scanThreadMarkerProcesses,
   type ThreadMarkerProcess,
+  verifyProcessIdentity,
 } from "./reaper.js";
+export {
+  DEFAULT_SHIM_GRACE_MS,
+  getProcessStartTime,
+  getProcessStartTimeSync,
+  PROCESS_SHIM_ENV,
+  type ProcessIdentity,
+  resolveProcessShimPath,
+  type ShimmedProcess,
+  type ShimmedProcessExit,
+  type SpawnWithShimOptions,
+  spawnWithShim,
+  THREAD_MARKER_ENV,
+} from "./shim.js";

@@ -1,6 +1,5 @@
 import { createServer, type Server as HttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { WebSocket, WebSocketServer } from "ws";
 import type {
   ClientCommandPayload,
   ClientFrame,
@@ -8,11 +7,12 @@ import type {
   SafeModeState,
   ServerFrame,
 } from "@anyprojects/contracts";
+import { WebSocket, WebSocketServer } from "ws";
 import type { MainDb } from "../db/main-db.js";
 import { OrchestratorError } from "../orchestrator/state-machine.js";
 import {
-  CommandQueueError,
   type CommandQueue,
+  CommandQueueError,
   type ExecutedCommandResult,
 } from "../runtime/command-queue.js";
 
@@ -127,8 +127,7 @@ export class WsGateway {
     this.host = options.host ?? "127.0.0.1";
     this.requestedPort = options.port ?? 43120;
     this.safeMode = options.safeMode ?? { active: false };
-    this.streamFlushIntervalMs =
-      options.streamFlushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS;
+    this.streamFlushIntervalMs = options.streamFlushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS;
     this.bufferedAmountHighWaterMark =
       options.bufferedAmountHighWaterMark ?? DEFAULT_HIGH_WATER_MARK_BYTES;
     this.maxStreamChunkChars = options.maxStreamChunkChars;
@@ -209,12 +208,7 @@ export class WsGateway {
    * Appends ephemeral stream text for an active message and schedules pull-flush (I2, I4).
    * Silently drops chunks if the message has already completed or was not started (I1, I3).
    */
-  appendStreamDelta(
-    messageId: string,
-    projectId: string,
-    threadId: string,
-    chunk: string,
-  ): void {
+  appendStreamDelta(messageId: string, projectId: string, threadId: string, chunk: string): void {
     if (chunk.length === 0 || this.completedMessages.has(messageId)) {
       return;
     }
@@ -393,10 +387,7 @@ export class WsGateway {
    * Pull-flushes pending UTF-16 slice for a single live message to subscribed clients.
    * Returns true if any client deferred due to backpressure (`ws.bufferedAmount`).
    */
-  private flushMessageToClients(
-    entry: LiveStreamEntry,
-    forceIgnoreBackpressure: boolean,
-  ): boolean {
+  private flushMessageToClients(entry: LiveStreamEntry, forceIgnoreBackpressure: boolean): boolean {
     let anyDeferred = false;
     const totalLen = entry.text.length;
 
@@ -417,10 +408,7 @@ export class WsGateway {
       }
 
       // Invariant I2: Pull conflation when ws.bufferedAmount exceeds high-water mark
-      if (
-        !forceIgnoreBackpressure &&
-        client.ws.bufferedAmount > this.bufferedAmountHighWaterMark
-      ) {
+      if (!forceIgnoreBackpressure && client.ws.bufferedAmount > this.bufferedAmountHighWaterMark) {
         anyDeferred = true;
         continue;
       }
@@ -428,9 +416,7 @@ export class WsGateway {
       let cursor = sent;
       while (cursor < totalLen) {
         const desiredEnd =
-          this.maxStreamChunkChars !== undefined
-            ? cursor + this.maxStreamChunkChars
-            : totalLen;
+          this.maxStreamChunkChars !== undefined ? cursor + this.maxStreamChunkChars : totalLen;
         // Invariant I4: Never split a UTF-16 surrogate pair
         const safeEnd = clampUtf16SliceEnd(entry.text, cursor, desiredEnd);
         if (safeEnd <= cursor) {
@@ -504,12 +490,7 @@ export class WsGateway {
     // If a new streaming message started, register live buffer (Invariant I1: delta goes out now!)
     for (const op of ops) {
       if (op.op === "message.started" && op.item.status === "streaming") {
-        this.registerLiveMessage(
-          op.item.id,
-          projectId,
-          op.item.threadId,
-          op.item.turnId,
-        );
+        this.registerLiveMessage(op.item.id, projectId, op.item.threadId, op.item.turnId);
       }
     }
 
@@ -549,10 +530,7 @@ export class WsGateway {
     }
   }
 
-  private handleClientRawMessage(
-    client: ClientSubscriptionState,
-    raw: WebSocket.RawData,
-  ): void {
+  private handleClientRawMessage(client: ClientSubscriptionState, raw: WebSocket.RawData): void {
     const text =
       typeof raw === "string"
         ? raw
@@ -602,16 +580,11 @@ export class WsGateway {
     const sameEpoch = frame.epoch === this.epoch;
     const sameProject =
       targetProjectId !== "" &&
-      (prevProjectId === targetProjectId ||
-        (frame.lastSeq !== undefined && sameEpoch));
+      (prevProjectId === targetProjectId || (frame.lastSeq !== undefined && sameEpoch));
 
     if (sameEpoch && sameProject && frame.lastSeq !== undefined) {
       const latestSeq = this.mainDb.readLatestSeq(targetProjectId);
-      const catchUpDeltas = this.findCatchUpDeltas(
-        targetProjectId,
-        frame.lastSeq,
-        latestSeq,
-      );
+      const catchUpDeltas = this.findCatchUpDeltas(targetProjectId, frame.lastSeq, latestSeq);
 
       if (catchUpDeltas !== null) {
         client.subscribed = true;

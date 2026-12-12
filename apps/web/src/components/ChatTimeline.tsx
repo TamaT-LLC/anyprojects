@@ -8,21 +8,9 @@ import {
   type ToolCallItem,
   type Turn,
 } from "@anyprojects/contracts";
-import {
-  For,
-  Match,
-  Show,
-  Switch,
-  createEffect,
-  createSignal,
-} from "solid-js";
+import { createEffect, createSignal, For, Match, Show, Switch } from "solid-js";
 import type { CommandErrorNotice } from "../store.js";
-import {
-  ENGINE_META,
-  EngineBadge,
-  ToolCallStatusBadge,
-  TurnStatusPill,
-} from "./EngineBadge.js";
+import { ENGINE_META, EngineBadge, ToolCallStatusBadge, TurnStatusPill } from "./EngineBadge.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
 
 export interface ChatTimelineProps {
@@ -41,10 +29,7 @@ export interface ChatTimelineProps {
   readonly onDismissError: () => void;
 }
 
-function MessageCard(props: {
-  item: MessageItem;
-  isPendingAck: boolean;
-}) {
+function MessageCard(props: { item: MessageItem; isPendingAck: boolean }) {
   const isUser = () => props.item.role === "user";
   const isThought = () => props.item.role === "thought";
 
@@ -98,9 +83,7 @@ function MessageCard(props: {
               </span>
             </Show>
           </div>
-          <span class="font-mono text-[10px] text-zinc-600">
-            {props.item.id.slice(-6)}
-          </span>
+          <span class="font-mono text-[10px] text-zinc-600">{props.item.id.slice(-6)}</span>
         </div>
 
         {/* Single text field rendered identically during streaming & after completion */}
@@ -148,9 +131,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
       return;
     }
     const distanceFromBottom =
-      scrollContainer.scrollHeight -
-      scrollContainer.scrollTop -
-      scrollContainer.clientHeight;
+      scrollContainer.scrollHeight - scrollContainer.scrollTop - scrollContainer.clientHeight;
     stickToBottom = distanceFromBottom < 80;
   };
 
@@ -236,9 +217,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
           {(t) => (
             <>
               <div class="flex min-w-0 items-center gap-2.5">
-                <h1 class="truncate text-[13.5px] font-semibold text-zinc-100">
-                  {t().title}
-                </h1>
+                <h1 class="truncate text-[13.5px] font-semibold text-zinc-100">{t().title}</h1>
                 <span class="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] uppercase text-zinc-400">
                   {t().role}
                 </span>
@@ -253,9 +232,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                   aria-label="Switch Thread Engine"
                   value={t().preferredEngine}
                   disabled={!props.isConnected}
-                  onChange={(ev) =>
-                    props.onSwitchEngine(ev.currentTarget.value as EngineId)
-                  }
+                  onChange={(ev) => props.onSwitchEngine(ev.currentTarget.value as EngineId)}
                   class="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11.5px] text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50"
                 >
                   <For each={ALL_ENGINE_IDS}>
@@ -295,9 +272,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
                   Local-First Multi-Agent Control Plane
                 </div>
                 <p class="text-[12.5px] leading-relaxed text-zinc-500">
-                  Create a project in the left pane to coordinate Claude Code and
-                  OpenAI Codex over ACP with zero-flicker streaming and explicit
-                  permission control.
+                  Create a project in the left pane to coordinate Claude Code and OpenAI Codex over
+                  ACP with zero-flicker streaming and explicit permission control.
                 </p>
               </div>
             </div>
@@ -312,8 +288,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
                     Ready on {props.thread ? ENGINE_META[props.thread.preferredEngine].label : ""}
                   </p>
                   <p class="text-[12px] text-zinc-500">
-                    Send a prompt below to dispatch a turn. Switch engines anytime
-                    from the header or composer.
+                    Send a prompt below to dispatch a turn. Switch engines anytime from the header
+                    or composer.
                   </p>
                 </div>
               </div>
@@ -422,14 +398,10 @@ export function ChatTimeline(props: ChatTimelineProps) {
             </div>
 
             <div class="flex items-center gap-2">
-              <span class="hidden text-[11px] text-zinc-600 sm:inline">
-                Enter ↵
-              </span>
+              <span class="hidden text-[11px] text-zinc-600 sm:inline">Enter ↵</span>
               <button
                 type="button"
-                disabled={
-                  !props.thread || !props.isConnected || draft().trim().length === 0
-                }
+                disabled={!props.thread || !props.isConnected || draft().trim().length === 0}
                 onClick={submitPrompt}
                 class="rounded-lg bg-sky-600 px-3.5 py-1.5 text-[12px] font-semibold text-white transition-colors hover:bg-sky-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
               >

@@ -1,4 +1,3 @@
-import { ulid } from "ulid";
 import type {
   ClientCommandPayload,
   Command,
@@ -6,6 +5,7 @@ import type {
   OutboxEffect,
   ProjectionOp,
 } from "@anyprojects/contracts";
+import { ulid } from "ulid";
 import type { EventSink, EventSinkCommitResult } from "../db/event-sink.js";
 import type { MainDb } from "../db/main-db.js";
 import {
@@ -139,9 +139,7 @@ export function normalizeClientCommand(
         threadId: payload.threadId,
         turnId,
         ...(payload.reason !== undefined ? { reason: payload.reason } : {}),
-        ...(inflightMessages && inflightMessages.length > 0
-          ? { inflightMessages }
-          : {}),
+        ...(inflightMessages && inflightMessages.length > 0 ? { inflightMessages } : {}),
       };
     }
 

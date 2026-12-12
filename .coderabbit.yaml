@@ -1,0 +1,4 @@
+language: ja-JP
+reviews:
+  path_filters:
+    - "!tools/statechart/**"

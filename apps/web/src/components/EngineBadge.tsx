@@ -19,16 +19,14 @@ export const ENGINE_META: Record<EngineId, EngineMeta> = {
     id: "claude",
     label: "Claude Code",
     shortLabel: "claude",
-    badgeClass:
-      "bg-amber-500/15 text-amber-300 border border-amber-500/30",
+    badgeClass: "bg-amber-500/15 text-amber-300 border border-amber-500/30",
     dotClass: "bg-amber-400",
   },
   codex: {
     id: "codex",
     label: "OpenAI Codex",
     shortLabel: "codex",
-    badgeClass:
-      "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30",
+    badgeClass: "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30",
     dotClass: "bg-emerald-400",
   },
   antigravity: {
@@ -42,8 +40,7 @@ export const ENGINE_META: Record<EngineId, EngineMeta> = {
     id: "grok",
     label: "Grok Build",
     shortLabel: "grok",
-    badgeClass:
-      "bg-violet-500/15 text-violet-300 border border-violet-500/30",
+    badgeClass: "bg-violet-500/15 text-violet-300 border border-violet-500/30",
     dotClass: "bg-violet-400",
   },
 };
@@ -86,10 +83,7 @@ export function ThreadStatusDot(props: { status: ThreadStatus }) {
   };
 
   return (
-    <span
-      title={props.status}
-      class={`inline-block h-2 w-2 shrink-0 rounded-full ${dotClass()}`}
-    />
+    <span title={props.status} class={`inline-block h-2 w-2 shrink-0 rounded-full ${dotClass()}`} />
   );
 }
 

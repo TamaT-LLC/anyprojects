@@ -9,19 +9,36 @@
     "url": "https://github.com/TamaT-LLC/anyprojects.git"
   },
   "engines": {
-    "node": ">=22.0.0",
+    "node": ">=24.0.0",
     "pnpm": ">=10.0.0"
   },
   "packageManager": "pnpm@10.33.0",
   "scripts": {
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck",
-    "test": "vitest run",
-    "probe:acp": "pnpm --filter @anyprojects/acp-adapters probe"
+    "test": "vitest run --exclude 'verification/**' --exclude 'tools/**'",
+    "probe:acp": "pnpm --filter @anyprojects/acp-adapters probe",
+    "lint": "biome check .",
+    "lint:oxlint": "oxlint --config apps/web/.oxlintrc.json apps/web/src",
+    "format": "biome format --write .",
+    "graph:scan": "depgraph scan",
+    "verify:tla": "node verification/tla/verify-tla.mjs --check",
+    "verify:tla:write": "node verification/tla/verify-tla.mjs --write",
+    "verify:lean": "node verification/lean/verify-lean.mjs --check",
+    "verify:lean:write": "node verification/lean/verify-lean.mjs --write",
+    "verify:ui": "node verification/bombadil/run-bombadil.mjs",
+    "verify:ui:typecheck": "tsc -p verification/bombadil/tsconfig.json --noEmit",
+    "verify": "pnpm graph:scan && pnpm verify:tla && pnpm verify:lean && pnpm verify:ui:typecheck",
+    "check": "pnpm lint && pnpm lint:oxlint && pnpm typecheck && pnpm test && pnpm --filter @anyprojects/web build && pnpm verify"
   },
   "devDependencies": {
+    "@antithesishq/bombadil": "^0.8.0",
+    "@biomejs/biome": "^2.2.0",
+    "@tamat-llc/depgraph": "^0.7.6",
     "@types/node": "^22.15.0",
+    "oxlint": "^1.63.0",
     "typescript": "^5.8.3",
-    "vitest": "^3.2.4"
+    "vitest": "^3.2.4",
+    "ws": "^8.18.2"
   }
 }

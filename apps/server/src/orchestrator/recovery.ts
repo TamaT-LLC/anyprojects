@@ -1,7 +1,7 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import { ulid } from "ulid";
 import type { SafeModeState } from "@anyprojects/contracts";
+import { ulid } from "ulid";
 import type { EventSink } from "../db/event-sink.js";
 import type { JournalDb } from "../db/journal-db.js";
 import type { MainDb, OutboxRow, ProcessRow } from "../db/main-db.js";
@@ -68,11 +68,7 @@ export class FileCrashHistoryStore implements CrashHistoryStore {
   async saveTimestamps(timestamps: readonly number[]): Promise<void> {
     await mkdir(dirname(this.filePath), { recursive: true });
     const tmpPath = `${this.filePath}.tmp-${process.pid}-${Date.now()}`;
-    await writeFile(
-      tmpPath,
-      JSON.stringify({ crashTimestamps: timestamps }, null, 2),
-      "utf8",
-    );
+    await writeFile(tmpPath, JSON.stringify({ crashTimestamps: timestamps }, null, 2), "utf8");
     await rename(tmpPath, this.filePath);
   }
 }
@@ -329,11 +325,10 @@ export async function runStartupRecovery(
   }
 
   // Never retry at-most-once START_TURN outbox rows left over from a previous run
-  const abandonedAtMostOnceOutboxCount =
-    deps.mainDb.abandonProcessingAtMostOnceOutbox(
-      "abandoned_on_startup_recovery",
-      now(),
-    );
+  const abandonedAtMostOnceOutboxCount = deps.mainDb.abandonProcessingAtMostOnceOutbox(
+    "abandoned_on_startup_recovery",
+    now(),
+  );
 
   // Empty journal.db once all inflight messages have been promoted to main.db
   deps.journalDb.clearAll();

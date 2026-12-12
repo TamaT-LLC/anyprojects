@@ -4,9 +4,7 @@ import { probeEngineInitialize } from "./probe.js";
 async function main(): Promise<void> {
   console.log("Running AnyProjects Phase 0 ACP Conformance Probe...\n");
 
-  const reports = await Promise.all(
-    ALL_ENGINE_IDS.map((engine) => probeEngineInitialize(engine)),
-  );
+  const reports = await Promise.all(ALL_ENGINE_IDS.map((engine) => probeEngineInitialize(engine)));
 
   for (const report of reports) {
     if (!report.ok || !report.caps) {

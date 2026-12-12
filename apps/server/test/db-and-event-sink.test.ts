@@ -133,10 +133,7 @@ describe("MainDb & EventSink", () => {
       expect(res1.duplicate).toBe(false);
       expect(res1.prevSeq).toBe(0);
       expect(res1.seq).toBe(1);
-      expect(res1.ops.map((o) => o.op)).toEqual([
-        "project.upserted",
-        "thread.upserted",
-      ]);
+      expect(res1.ops.map((o) => o.op)).toEqual(["project.upserted", "thread.upserted"]);
 
       // Idempotent duplicate command returns duplicate=true without inserting extra rows
       const dup = sink.commit({
@@ -233,9 +230,7 @@ describe("MainDb & EventSink", () => {
       expect(snapshot.seq).toBe(7);
       const asstItem = snapshot.state.items["msg-asst-1"];
       const userItem = snapshot.state.items["msg-user-1"];
-      expect(asstItem?.kind === "message" && asstItem.text).toBe(
-        "Streaming partial text...",
-      );
+      expect(asstItem?.kind === "message" && asstItem.text).toBe("Streaming partial text...");
       expect(userItem?.kind === "message" && userItem.text).toBe("Build Phase 1");
       expect(snapshot.state.timeline["th-1"]).toEqual(["msg-user-1", "msg-asst-1"]);
     } finally {
@@ -252,7 +247,10 @@ describe("MainDb & EventSink", () => {
         toVersion: 2,
         upcast: (p) => ({ ...p, schemaStep: 2 }),
       })
-      .register<{ name: string; schemaStep: number }, { name: string; schemaStep: number; upgraded: boolean }>({
+      .register<
+        { name: string; schemaStep: number },
+        { name: string; schemaStep: number; upgraded: boolean }
+      >({
         eventType: "ProjectCreated",
         fromVersion: 2,
         toVersion: 3,
@@ -340,7 +338,7 @@ describe("MainDb & EventSink", () => {
 
       const upcasted = sink.readUpcastedEvents("p1", 0);
       expect(upcasted[0]?.eventVersion).toBe(3);
-      expect((upcasted[0]?.payload as { upgraded: boolean }).upgraded).toBe(true);
+      expect((upcasted[0]?.payload as { upgraded: boolean } | undefined)?.upgraded).toBe(true);
 
       // Blob deduplication check
       const b1 = db.putBlob("large tool output", "text/plain", 500);

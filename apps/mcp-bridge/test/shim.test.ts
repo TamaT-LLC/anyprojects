@@ -4,13 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  FileLockBusyError,
-  THREAD_MARKER_ENV,
   acquireFileLock,
+  FileLockBusyError,
   inspectProcess,
   reapOrphanProcesses,
   resolveProcessShimPath,
   spawnWithShim,
+  THREAD_MARKER_ENV,
   tryAcquireFileLock,
   verifyProcessIdentity,
 } from "../src/index.js";
@@ -154,7 +154,7 @@ describe("native process-shim", () => {
       args: [
         "-c",
         [
-          'child_fd3=$([ -e /dev/fd/3 ] && echo open || echo closed)',
+          "child_fd3=$([ -e /dev/fd/3 ] && echo open || echo closed)",
           'gc_fd3=$(/bin/sh -c "[ -e /dev/fd/3 ] && echo open || echo closed")',
           'printf \'{"childFd3":"%s","grandchildFd3":"%s"}\\n\' "$child_fd3" "$gc_fd3"',
         ].join("; "),

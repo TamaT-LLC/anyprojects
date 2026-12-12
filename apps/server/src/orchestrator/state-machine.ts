@@ -53,9 +53,7 @@ export class OrchestratorError extends Error {
   }
 }
 
-export const ALLOWED_TURN_TRANSITIONS: Readonly<
-  Record<TurnStatus, readonly TurnStatus[]>
-> = {
+export const ALLOWED_TURN_TRANSITIONS: Readonly<Record<TurnStatus, readonly TurnStatus[]>> = {
   requested: ["dispatched", "failed", "interrupted"],
   dispatched: ["streaming", "completed", "failed", "interrupted"],
   streaming: ["completed", "failed", "interrupted"],
@@ -94,18 +92,11 @@ export function createEmptyOrchestratorState(): OrchestratorState {
   };
 }
 
-function getNextOrdinal(
-  state: OrchestratorState,
-  threadId: string,
-  offset = 0,
-): number {
+function getNextOrdinal(state: OrchestratorState, threadId: string, offset = 0): number {
   return (state.nextOrdinalByThread[threadId] ?? 0) + offset;
 }
 
-function findActiveTurnForThread(
-  state: OrchestratorState,
-  threadId: string,
-): Turn | undefined {
+function findActiveTurnForThread(state: OrchestratorState, threadId: string): Turn | undefined {
   for (const turn of Object.values(state.turns)) {
     if (turn.threadId === threadId && isTurnActive(turn.status)) {
       return turn;
@@ -134,10 +125,7 @@ function hasOtherPendingPermissions(
 /**
  * Pure state reducer applying a single DomainEvent to an immutable OrchestratorState.
  */
-export function applyEventToState(
-  state: OrchestratorState,
-  event: DomainEvent,
-): OrchestratorState {
+export function applyEventToState(state: OrchestratorState, event: DomainEvent): OrchestratorState {
   switch (event.eventType) {
     case "ProjectCreated": {
       const { project, repository, primaryThread } = event.payload;
@@ -570,16 +558,10 @@ export function decide(
 
     case "CreateThread": {
       if (!state.projects[command.projectId]) {
-        throw new OrchestratorError(
-          "NOT_FOUND",
-          `Project ${command.projectId} not found`,
-        );
+        throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
       }
       if (state.threads[command.threadId]) {
-        throw new OrchestratorError(
-          "ALREADY_EXISTS",
-          `Thread ${command.threadId} already exists`,
-        );
+        throw new OrchestratorError("ALREADY_EXISTS", `Thread ${command.threadId} already exists`);
       }
       const thread: Thread = {
         id: command.threadId,
@@ -663,10 +645,7 @@ export function decide(
         );
       }
       if (state.turns[command.turnId]) {
-        throw new OrchestratorError(
-          "ALREADY_EXISTS",
-          `Turn ${command.turnId} already exists`,
-        );
+        throw new OrchestratorError("ALREADY_EXISTS", `Turn ${command.turnId} already exists`);
       }
       if (state.messages[command.userMessageId]) {
         throw new OrchestratorError(
@@ -947,10 +926,7 @@ export function decide(
     case "RecordToolCallCompleted": {
       const tc = state.toolCalls[command.toolCallId];
       if (!tc || tc.turnId !== command.turnId) {
-        throw new OrchestratorError(
-          "NOT_FOUND",
-          `ToolCall ${command.toolCallId} not found`,
-        );
+        throw new OrchestratorError("NOT_FOUND", `ToolCall ${command.toolCallId} not found`);
       }
       events.push({
         eventId: ctx.nextId(),
@@ -1010,12 +986,7 @@ export function decide(
           createdAt: ctx.now,
           payload: { permission },
         },
-        makeThreadStatusEvent(
-          ctx,
-          command.projectId,
-          command.threadId,
-          "awaiting_permission",
-        ),
+        makeThreadStatusEvent(ctx, command.projectId, command.threadId, "awaiting_permission"),
       );
       return finalizeDecision(state, events, outboxEffects);
     }
@@ -1023,10 +994,7 @@ export function decide(
     case "ResolvePermission": {
       const permission = state.permissions[command.permissionId];
       if (!permission) {
-        throw new OrchestratorError(
-          "NOT_FOUND",
-          `Permission ${command.permissionId} not found`,
-        );
+        throw new OrchestratorError("NOT_FOUND", `Permission ${command.permissionId} not found`);
       }
       if (permission.status !== "pending") {
         throw new OrchestratorError(
@@ -1056,20 +1024,9 @@ export function decide(
       if (
         turn &&
         isTurnActive(turn.status) &&
-        !hasOtherPendingPermissions(
-          state,
-          permission.threadId,
-          new Set([permission.id]),
-        )
+        !hasOtherPendingPermissions(state, permission.threadId, new Set([permission.id]))
       ) {
-        events.push(
-          makeThreadStatusEvent(
-            ctx,
-            command.projectId,
-            permission.threadId,
-            "running",
-          ),
-        );
+        events.push(makeThreadStatusEvent(ctx, command.projectId, permission.threadId, "running"));
       }
       return finalizeDecision(state, events, outboxEffects);
     }
@@ -1188,9 +1145,7 @@ export function decide(
       }
 
       const reason =
-        command.type === "CancelTurn"
-          ? (command.reason ?? "cancelled_by_user")
-          : command.reason;
+        command.type === "CancelTurn" ? (command.reason ?? "cancelled_by_user") : command.reason;
 
       events.push(
         {
@@ -1331,9 +1286,7 @@ export function decide(
           thread.status === "awaiting_permission" &&
           !hasOtherPendingPermissions(state, threadId, expiredIds)
         ) {
-          events.push(
-            makeThreadStatusEvent(ctx, command.projectId, threadId, "idle"),
-          );
+          events.push(makeThreadStatusEvent(ctx, command.projectId, threadId, "idle"));
         }
       }
       return finalizeDecision(state, events, outboxEffects);

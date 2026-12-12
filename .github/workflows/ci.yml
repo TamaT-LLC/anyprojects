@@ -1,0 +1,164 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  quality:
+    name: Lint, Typecheck, Test & Depgraph
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Install dependencies
+        shell: bash
+        run: pnpm install --frozen-lockfile
+
+      - name: Run Biome check
+        shell: bash
+        run: pnpm lint
+
+      - name: Run Oxlint check
+        shell: bash
+        run: pnpm lint:oxlint
+
+      - name: Run TypeScript typecheck
+        shell: bash
+        run: pnpm typecheck
+
+      - name: Typecheck Bombadil UI spec
+        shell: bash
+        run: pnpm verify:ui:typecheck
+
+      - name: Build native process shim
+        shell: bash
+        run: pnpm --filter @anyprojects/mcp-bridge run build:shim
+
+      - name: Run unit and integration tests
+        shell: bash
+        run: pnpm test
+
+      - name: Build web app
+        shell: bash
+        run: pnpm --filter @anyprojects/web build
+
+      # Run depgraph scan alone AFTER all build/test file-producing steps finish to prevent Exit 3 (analysis-input-changed).
+      - name: Run depgraph boundary scan
+        shell: bash
+        run: pnpm graph:scan
+
+  verify-tla:
+    name: Verify TLA+ Models
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Install dependencies
+        shell: bash
+        run: pnpm install --frozen-lockfile
+
+      - name: Setup mise (for statechart TLA+ toolchain)
+        uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          install: false
+          cache: false
+          add_shims_to_path: false
+          env: false
+          export_path: false
+          persist_github_token: true
+
+      - name: Restore TLA+ verification tools cache
+        id: tla-tools-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.cache/anyprojects-statechart-mise/tla
+          key: statechart-tla-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/statechart/run.ts') }}
+
+      - name: Verify TLA+ models
+        shell: bash
+        run: STATECHART_MISE_DATA_DIR="$HOME/.cache/anyprojects-statechart-mise/tla" pnpm verify:tla
+
+      - name: Save TLA+ verification tools cache
+        if: ${{ github.ref == 'refs/heads/main' && steps.tla-tools-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.cache/anyprojects-statechart-mise/tla
+          key: statechart-tla-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/statechart/run.ts') }}
+
+  verify-lean:
+    name: Verify Lean 4 Proofs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Install dependencies
+        shell: bash
+        run: pnpm install --frozen-lockfile
+
+      - name: Setup mise (for statechart Lean 4 toolchain)
+        uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          install: false
+          cache: false
+          add_shims_to_path: false
+          env: false
+          export_path: false
+          persist_github_token: true
+
+      - name: Restore Lean 4 verification tools cache
+        id: lean-tools-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.cache/anyprojects-statechart-mise/lean
+          key: statechart-lean-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/statechart/lean/toolchain.ts', 'tools/statechart/lean/ir.ts') }}
+
+      - name: Verify Lean 4 proofs
+        shell: bash
+        run: STATECHART_MISE_DATA_DIR="$HOME/.cache/anyprojects-statechart-mise/lean" pnpm verify:lean
+
+      - name: Save Lean 4 verification tools cache
+        if: ${{ github.ref == 'refs/heads/main' && steps.lean-tools-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.cache/anyprojects-statechart-mise/lean
+          key: statechart-lean-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/statechart/lean/toolchain.ts', 'tools/statechart/lean/ir.ts') }}

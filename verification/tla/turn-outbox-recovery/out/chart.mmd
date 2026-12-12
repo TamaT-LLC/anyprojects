@@ -1,0 +1,68 @@
+---
+title: "ターン実行 / At-Most-Once Outbox / 権限確認 / 起動時7ステップリカバリ"
+---
+stateDiagram-v2
+  state "Legend" as legend {
+    lg0: 受付と配信
+    lg1: 実行と権限確認
+    lg2: 障害と起動リカバリ
+    lg3: 終端状態
+  }
+  class lg0 blue
+  class lg1 purple
+  class lg2 orange
+  class lg3 teal
+  s0: 待機中
+  s1: ターン受付済 (配信待ち)
+  s2: 障害停止 (送信前)
+  s3: ユーザー中断確定
+  s4: 起動準備中 (Outbox処理中)
+  s5: 起動リカバリ中 (Step 4完了)
+  s6: 異常終了
+  s7: プロンプト送信済
+  s8: リカバリ中断確定
+  s9: 障害停止 (実行中)
+  s10: 正常完了
+  s11: 応答ストリーミング中
+  s12: 権限承認待ち
+  [*] --> s0
+  s0 --> s1: プロンプト受付
+  s1 --> s2: デーモン異常終了
+  s1 --> s3: キャンセル
+  s1 --> s4: Outbox取得
+  s2 --> s5: Step 1-4: 中断確定/Outbox破棄
+  s4 --> s3: キャンセル
+  s4 --> s2: デーモン異常終了
+  s4 --> s6: 実行失敗
+  s4 --> s7: ACP送信 (最大1回)
+  s5 --> s8: Step 5-7: 権限失効/待受再開
+  s7 --> s9: デーモン異常終了
+  s7 --> s10: ターン完了
+  s7 --> s6: 実行失敗
+  s7 --> s3: キャンセル
+  s7 --> s11: 応答受信開始
+  s7 --> s12: 権限確認要求
+  s9 --> s5: Step 1-4: 中断確定/Outbox破棄
+  s11 --> s10: ターン完了
+  s11 --> s6: 実行失敗
+  s11 --> s3: キャンセル
+  s11 --> s9: デーモン異常終了
+  s11 --> s12: 権限確認要求
+  s12 --> s7: 権限承認 or 権限拒否
+  s12 --> s6: 実行失敗
+  s12 --> s3: キャンセル
+  s12 --> s9: デーモン異常終了
+  s12 --> s11: 権限承認 or 権限拒否
+  class s0 blue
+  class s1 blue
+  class s2 orange
+  class s3 teal
+  class s4 blue
+  class s5 orange
+  class s6 teal
+  class s7 purple
+  class s8 teal
+  class s9 orange
+  class s10 teal
+  class s11 purple
+  class s12 purple

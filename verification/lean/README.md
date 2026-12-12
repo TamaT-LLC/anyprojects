@@ -1,0 +1,102 @@
+# Layer 3: Lean 4 & Statechart 定理証明
+
+`anyprojects` の中核不変条件のうち、テストケースの網羅だけでは取りこぼす**任意の入力・任意の文字列長・任意の履歴組み合わせに対する数学的性質**を Lean 4 (`v4.34.1`, スタンドアロン・標準ライブラリのみ) で形式証明し、`tools/statechart/statechart` と `verify-lean.mjs` により閉包性・公理健全性・宣言網羅性・成果物ゼロドリフトを機械監査する層。
+
+- `lakefile.toml` / `lakefile.lean` は置かず、`.lake/` を生成しないスタンドアロン構成。
+- 許可する公理は Lean 標準 3 公理 (`propext`, `Quot.sound`, `Classical.choice`) のみ。`sorry` (`sorryAx`)・`native_decide` (`Lean.ofReduceBool` / `Lean.ofReduceNat` / `Lean.trustCompiler`)・カスタム `axiom` は一切禁止。
+
+---
+
+## 実行コマンド
+
+```bash
+# ゼロドリフト検証（既定・CI ゲート）
+STATECHART_MISE_DATA_DIR="$HOME/.cache/anyprojects-statechart-mise/lean" pnpm verify:lean
+
+# 証明図・レポート（out/*/lemmas.mmd, proof.mmd, report.md）を再生成
+STATECHART_MISE_DATA_DIR="$HOME/.cache/anyprojects-statechart-mise/lean" pnpm verify:lean:write
+```
+
+> `STATECHART_MISE_DATA_DIR` を TLA+ (`.../tla`) と分離することで、並列実行時の初回 `mise install` 競合を防止する。
+
+---
+
+## モジュール・定理一覧
+
+### 1. `StreamSyncInvariants.lean` (`out/stream-sync/`)
+
+対象: `apps/web/src/store.ts` (`computeStreamAppend`, `onStream`, `applyOp("message.completed")`) および `docs/04-frontend-sync-and-roadmap.md` (§1.1, §2.1)。
+
+| 定理名                                      | 区分                         | 証明内容                                                                                                                            |
+| :------------------------------------------ | :--------------------------- | :---------------------------------------------------------------------------------------------------------------------------------- |
+| `StreamSync.streamSync_invariants`          | Primary (`out/stream-sync/`) | 下記 4 つの主要ストリーム同期不変条件を統合したマスター定理                                                                         |
+| `StreamSync.applyStream_preserves_prefix`   | Primary 配下                 | `ValidServerChunk` 前提の下、任意フレーム適用後も `clientBuffer` は `serverBuffer` の prefix を保持する                             |
+| `StreamSync.applyStream_idempotent`         | Primary 配下                 | 受信済み範囲 (`off + chunk.length ≤ msg.text.length`) のチャンク再適用は `msg.text` を不変に保つ                                    |
+| `StreamSync.applyStream_noop_when_complete` | Primary 配下                 | `status = complete` 確定後の任意 `stream` フレームは `msg.text` を一切変更しない                                                    |
+| `StreamSync.completed_exact_match`          | Primary 配下                 | `IsPrefix client server ∧ client.length = server.length → client = server`（ゼロ置換 `message.completed { id, len }` の数学的根拠） |
+| `StreamSync.applyStream_twice_eq`           | Auxiliary 監査               | 任意の `(off, chunk)` を 2 回連続適用しても 1 回適用と結果が完全一致する                                                            |
+| `StreamSync.applyStream_resubscribe_on_gap` | Auxiliary 監査               | `streaming` 中のフォワードギャップ (`off > have`) は `.resubscribe` を返し本文を破壊しない                                          |
+
+### 2. `TurnContractAndSafety.lean` (`out/turn-contract/`)
+
+対象: `apps/server/src/orchestrator/state-machine.ts`, `apps/server/src/orchestrator/recovery.ts`, `packages/contracts/src/{domain,events}.ts`, `docs/01-product-spec.md` (§2.1, §3.4), `docs/03-acp-mcp-protocol-spec.md` (§2.2, §3.1)。
+
+| 定理名                                                 | 区分                           | 証明内容                                                                                                   |
+| :----------------------------------------------------- | :----------------------------- | :--------------------------------------------------------------------------------------------------------- |
+| `TurnContract.turnContractAndSafety_invariants`        | Primary (`out/turn-contract/`) | 下記 5 つのターン契約・安全境界不変条件を統合したマスター定理                                              |
+| `TurnContract.terminal_turn_irreversible`              | Primary 配下                   | 終端状態 (`completed`, `failed`, `interrupted`) からの正当な 1 ステップ遷移は存在しない                    |
+| `TurnContract.startTurn_always_atMostOnce`             | Primary 配下                   | `START_TURN` Outbox エフェクトは常に `at-most-once` であり、決して `idempotent` に分類されない             |
+| `TurnContract.safeMode_monotone`                       | Primary 配下                   | 固定評価時刻・ウィンドウ下で閾値到達後にクラッシュ履歴を追加しても Safe Mode は解除されない                |
+| `TurnContract.untrusted_spawn_requires_approval`       | Primary 配下                   | `untrusted` トリガーはどのロールでも `spawn_worker` を `autoAllow` できない                                |
+| `TurnContract.coordinator_readonly_denies_mutations`   | Primary 配下                   | Coordinator は任意の信頼レベルで `write` / `edit` / `bash` を機械的に `deny` される                        |
+| `TurnContract.terminal_turn_no_multistep`              | Auxiliary 監査                 | 終端状態からの任意ステップ遷移 (`TurnReach`) は元の終端状態に留まり続ける                                  |
+| `TurnContract.startTurn_never_resumed_on_recovery`     | Auxiliary 監査                 | Safe Mode の有無にかかわらず `START_TURN` は起動時リカバリで再開対象にならない                             |
+| `TurnContract.safeMode_monotone_record`                | Auxiliary 監査                 | 既定閾値 (`3`)・既定ウィンドウ (`300000ms`) での異常終了追記 (`existing ++ [now]`) は Safe Mode を維持する |
+| `TurnContract.coordinator_untrusted_spawn_waits_human` | Auxiliary 監査                 | Coordinator の `untrusted` ターンからの `spawn_worker` は厳密に `requireHumanApproval` を返す              |
+
+---
+
+## 監査アーキテクチャ (`verify-lean.mjs`)
+
+1. **初回逐次＋残り並列実行**: 最初の `statechart` ターゲットを逐次完了させて `mise install` の競合を防ぎ、残りのターゲットと Lean 環境監査を並列実行する。
+2. **Statechart 閉包・公理検証**: すべての Primary / Auxiliary ターゲットで `report.md` の判定行が `Clean. Closed proof` で始まること、`facts.json` にエラー・`sorry`・非標準公理が 0 件であることを検査する。
+3. **構文レベルの全宣言突合 (`stripLeanCommentsAndStrings` + Unicode/ギユメ対応パーサー)**:
+   - ネストした `/- ... -/`・`--`・文字列/文字リテラルを改行位置を保持したまま除去し、Unicode 識別子およびギユメ `«...»` を含む全宣言を抽出する。
+   - 任意の `axiom` 宣言を即座に拒否し、すべての `theorem` / `lemma` を `{line}:{leaf}` キーで `facts.json` の `decls` と 1 対 1 突合する。
+4. **Lean 4 コンパイラ環境監査 (`lean --run`)**:
+   - 各 `.lean` ファイルを Lean 4.34.1 フロントエンドで展開し、`privateEnv.constants.foldStage2` の全ローカル定数（主要定理から未参照の `def` / `abbrev` / `instance` / `opaque` や無名 `example` を含む）に対して `Expr.hasSorry`・`collectAxioms`・`uses 'sorry'` 警告を全件検査する。
+5. **コミット成果物制限**: `out/<id>/` にコミットするのは `{lemmas.mmd, proof.mmd, report.md}` の 3 ファイルのみ。`facts.json` は一時ディレクトリで監査後に破棄し、`--check` で余分なファイル混入や 1 文字ドリフトを即座にエラーにする。
+
+---
+
+## 実装コード・仕様書との対応と前提条件・実装ギャップ
+
+> 既存プロダクトコードは無改変とし、形式証明の前提条件と現行実装の差分を以下に明記する。
+
+### 1. `StreamSyncInvariants.lean` と現行実装 (`apps/web/src/store.ts`)
+
+1. **前提条件 `ValidServerChunk`（サーバー不変条件 I2/I5）**:
+   - `applyStream_preserves_prefix` は、サーバーが送出するすべての `(off, chunk)` が単調追記バッファ `server` の正確な部分列 `(server.drop off).take chunk.length = chunk` であることを前提とする。
+   - 現行の `computeStreamAppend` (`apps/web/src/store.ts:86-103`) は重複部分の文字列一致を再検査せず `chunkText.slice(have - off)` を追記するため、サーバー側が過去オフセットを書き換えるバグを起こした場合はクライアント側だけでは検知できない。
+2. **非負オフセット前提 (`off : Nat`)**:
+   - Lean モデルでは `off : Nat` により非負を型レベルで強制している。
+   - TypeScript 実装の `computeStreamAppend` (`apps/web/src/store.ts:88`) は `off: number` であり、`off < 0` に対する明示的なランタイム検証（ガード）は存在しない（負値が来た場合は `have - off > have` となり `slice` がサイレントに空文字を返す）。
+3. **非表示タブバッファ (`hiddenStreamBuffer`) でのロジック重複**:
+   - `onStream` (`apps/web/src/store.ts:544-559`) は `isDocumentHidden()` が真のとき `computeStreamAppend` を直接呼ばず、同等のオフセット計算・スライス処理をインラインで再実装している。`onDelta` が `flushHiddenBuffer()` を先頭で呼ぶことで `message.completed` 時の長さ一致を維持している。
+4. **ゼロ置換 `message.completed` の長さのみ照合**:
+   - `applyOp("message.completed")` (`apps/web/src/store.ts:335-351`) は `existing.text.length === op.len` のみで一致判定を行う。この安全性は `completed_exact_match` により「`client` が `server` の prefix である」前提（`ValidServerChunk` + `snapshot`/`stream.reset` の整合）に厳密に依存する。
+
+### 2. `TurnContractAndSafety.lean` と現行実装・設計仕様
+
+1. **Turn 遷移検証の適用境界 (`apps/server/src/orchestrator/state-machine.ts`)**:
+   - `ALLOWED_TURN_TRANSITIONS` (`state-machine.ts:56-65`) は `decide()` 内の `assertTurnTransition` により強制される。
+   - 一方、純粋リデューサ `applyEventToState` (`state-machine.ts:216-310`) 自体は遷移可否を再検証せず `TurnDispatched` / `TurnStreaming` 等をそのまま適用するため、イベントログの不変条件は「全イベントが `decide()` 経由で生成される」前提に依存する。
+2. **Outbox `START_TURN` の DB スキーマ制約 (`apps/server/src/db/schema.ts`)**:
+   - TypeScript の判別共用体 `OutboxEffect` (`packages/contracts/src/events.ts:228-274`) および `decide()` (`state-machine.ts:735-746`) では `START_TURN` が常に `at-most-once` として型制約されている。
+   - 一方、SQLite DDL (`outbox` テーブル) は `idempotency_class IN ('idempotent', 'at-most-once')` のみを制約し、`(effect_type = 'START_TURN' AND idempotency_class = 'idempotent')` を SQL レベルで禁止する複合 `CHECK` 制約は持たない（アプリ層の型安全性に依存）。なお、`abandonProcessingAtMostOnceOutbox` (`apps/server/src/db/main-db.ts:753-763`) は `pending` と `processing` の双方を `abandoned` に更新し、`listResumableIdempotentOutbox` (`main-db.ts:734-744`) は `idempotent` のみを抽出するため、リカバリ経路の挙動はモデルと一致している。
+3. **`CrashLoopDetector` の時刻単調性前提 (`apps/server/src/orchestrator/recovery.ts`)**:
+   - `safeMode_monotone` は固定評価時刻 `now` および非負 `Nat` 演算の下での単調性を証明している。
+   - 実コード (`recovery.ts:97-113`) は `ts >= cutoff && ts <= now` で未来時刻も除外するため、OS の壁時計 (`Date.now()`) が NTP 補正等で大きく逆行した場合、直前のクラッシュ記録が `ts <= now` で除外されて一時的に Safe Mode が解除される可能性がある。
+4. **Coordinator Read-Only 防御および `untrusted` `spawn_worker` 承認ゲート（設計仕様モデルに対する証明）**:
+   - `untrusted_spawn_requires_approval`・`coordinator_untrusted_spawn_waits_human`・`coordinator_readonly_denies_mutations` は **Phase 3 / Phase 5 設計仕様**（`docs/01-product-spec.md` §2.1, §3.4 および `docs/03-acp-mcp-protocol-spec.md` §2.2, §3.1）に対する先行形式証明である。
+   - Phase 1 現行コードには `ThreadRole` / `TrustLevel` の型定義と `turns.trust_level` 永続化（既定 `"trusted"`）までが実装されており、内蔵 MCP ブリッジの `spawn_worker` 実行ゲートおよび Coordinator 向け ACP Permission 強制ハンドラは Phase 3 / Phase 5 で実装予定（未実装ギャップ）。

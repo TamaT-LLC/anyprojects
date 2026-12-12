@@ -71,12 +71,7 @@ export type AcpTerminalToolCallStatus = "completed" | "failed" | "cancelled";
 export interface AcpPermissionOption {
   readonly optionId: string;
   readonly name: string;
-  readonly kind:
-    | "allow_once"
-    | "allow_always"
-    | "reject_once"
-    | "reject_always"
-    | (string & {});
+  readonly kind: "allow_once" | "allow_always" | "reject_once" | "reject_always" | (string & {});
 }
 
 export interface AcpUsageCost {
@@ -345,7 +340,8 @@ export function classifyAcpError(input: ClassifyAcpErrorInput): AcpEngineError {
     return new AuthExpiredError(details);
   }
 
-  const hasNonZeroExit = input.exitCode !== undefined && input.exitCode !== null && input.exitCode !== 0;
+  const hasNonZeroExit =
+    input.exitCode !== undefined && input.exitCode !== null && input.exitCode !== 0;
   const hasSignal = input.signal !== undefined && input.signal !== null;
   if (
     input.crashed === true ||
@@ -473,9 +469,7 @@ function asRecord(value: unknown): Record<string, unknown> {
   return isRecord(value) ? value : {};
 }
 
-function normalizeMcpServers(
-  servers: readonly McpServerStdioConfig[] | undefined,
-): Array<{
+function normalizeMcpServers(servers: readonly McpServerStdioConfig[] | undefined): Array<{
   readonly name: string;
   readonly command: string;
   readonly args: readonly string[];
@@ -918,9 +912,7 @@ export class AcpSessionClient {
     }
 
     const promptBlocks: readonly AcpContentBlock[] =
-      typeof params.prompt === "string"
-        ? [{ type: "text", text: params.prompt }]
-        : params.prompt;
+      typeof params.prompt === "string" ? [{ type: "text", text: params.prompt }] : params.prompt;
 
     const payload: Record<string, unknown> = {
       sessionId: targetSessionId,
@@ -1274,7 +1266,7 @@ export class AcpSessionClient {
 
   private handleAcpMessage(msg: Record<string, unknown>): void {
     const method = typeof msg["method"] === "string" ? msg["method"] : undefined;
-    const hasId = Object.prototype.hasOwnProperty.call(msg, "id") && msg["id"] !== undefined;
+    const hasId = Object.hasOwn(msg, "id") && msg["id"] !== undefined;
 
     // 1. JSON-RPC Response to a client-initiated request
     if (hasId && !method) {
@@ -1353,17 +1345,13 @@ export class AcpSessionClient {
     const cachedTool = this.toolMetadata.get(toolCallId);
 
     const title =
-      typeof toolCall["title"] === "string"
-        ? toolCall["title"]
-        : (cachedTool?.title ?? "");
+      typeof toolCall["title"] === "string" ? toolCall["title"] : (cachedTool?.title ?? "");
     const toolName =
       typeof toolCall["name"] === "string"
         ? toolCall["name"]
         : (cachedTool?.toolName ?? (title || "unknown"));
     const toolKind: AcpToolKind =
-      typeof toolCall["kind"] === "string"
-        ? toolCall["kind"]
-        : (cachedTool?.toolKind ?? "other");
+      typeof toolCall["kind"] === "string" ? toolCall["kind"] : (cachedTool?.toolKind ?? "other");
     const options = parsePermissionOptions(params["options"]);
 
     // Auto-allow configured built-in MCP servers (e.g. "anyprojects") per spec §2.1(3).
@@ -1380,9 +1368,7 @@ export class AcpSessionClient {
         jsonrpc: "2.0",
         id: jsonRpcId,
         result: {
-          outcome: optionId
-            ? { outcome: "selected", optionId }
-            : { outcome: "cancelled" },
+          outcome: optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" },
         },
       });
       return;
@@ -1450,16 +1436,13 @@ export class AcpSessionClient {
       }
 
       case "tool_call": {
-        const toolCallId =
-          typeof update["toolCallId"] === "string" ? update["toolCallId"] : "";
+        const toolCallId = typeof update["toolCallId"] === "string" ? update["toolCallId"] : "";
         if (!toolCallId) {
           return;
         }
         const title = typeof update["title"] === "string" ? update["title"] : "";
-        const toolName =
-          typeof update["name"] === "string" ? update["name"] : title || "unknown";
-        const toolKind: AcpToolKind =
-          typeof update["kind"] === "string" ? update["kind"] : "other";
+        const toolName = typeof update["name"] === "string" ? update["name"] : title || "unknown";
+        const toolKind: AcpToolKind = typeof update["kind"] === "string" ? update["kind"] : "other";
         const status: AcpToolCallStatus =
           typeof update["status"] === "string" ? update["status"] : "in_progress";
 
@@ -1494,20 +1477,15 @@ export class AcpSessionClient {
       }
 
       case "tool_call_update": {
-        const toolCallId =
-          typeof update["toolCallId"] === "string" ? update["toolCallId"] : "";
+        const toolCallId = typeof update["toolCallId"] === "string" ? update["toolCallId"] : "";
         if (!toolCallId) {
           return;
         }
         const prev = this.toolMetadata.get(toolCallId);
-        const toolName =
-          typeof update["name"] === "string" ? update["name"] : prev?.toolName;
-        const title =
-          typeof update["title"] === "string" ? update["title"] : prev?.title;
+        const toolName = typeof update["name"] === "string" ? update["name"] : prev?.toolName;
+        const title = typeof update["title"] === "string" ? update["title"] : prev?.title;
         const toolKind =
-          typeof update["kind"] === "string"
-            ? (update["kind"] as AcpToolKind)
-            : prev?.toolKind;
+          typeof update["kind"] === "string" ? (update["kind"] as AcpToolKind) : prev?.toolKind;
 
         if (toolName !== undefined || title !== undefined || toolKind !== undefined) {
           this.toolMetadata.set(toolCallId, {

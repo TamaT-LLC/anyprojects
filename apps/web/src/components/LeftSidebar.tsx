@@ -1,10 +1,5 @@
-import {
-  ALL_ENGINE_IDS,
-  type EngineId,
-  type Project,
-  type Thread,
-} from "@anyprojects/contracts";
-import { For, Show, createMemo, createSignal } from "solid-js";
+import { ALL_ENGINE_IDS, type EngineId, type Project, type Thread } from "@anyprojects/contracts";
+import { createMemo, createSignal, For, Show } from "solid-js";
 import type { ConnectionStatus } from "../ws-client.js";
 import { ENGINE_META, EngineBadge, ThreadStatusDot } from "./EngineBadge.js";
 
@@ -45,9 +40,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
   const coordinatorThreads = createMemo(() =>
     props.threads.filter((t) => t.role === "coordinator"),
   );
-  const workerThreads = createMemo(() =>
-    props.threads.filter((t) => t.role === "worker"),
-  );
+  const workerThreads = createMemo(() => props.threads.filter((t) => t.role === "worker"));
 
   const handleCreateProject = (ev: SubmitEvent) => {
     ev.preventDefault();
@@ -102,9 +95,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
           <div class="flex h-6 w-6 items-center justify-center rounded-md bg-gradient-to-br from-sky-500 to-indigo-600 text-[11px] font-bold text-white shadow-sm">
             AP
           </div>
-          <span class="text-[13px] font-semibold tracking-tight text-zinc-100">
-            AnyProjects
-          </span>
+          <span class="text-[13px] font-semibold tracking-tight text-zinc-100">AnyProjects</span>
         </div>
         <span
           title={`WebSocket: ${props.connectionStatus}`}
@@ -170,12 +161,13 @@ export function LeftSidebar(props: LeftSidebarProps) {
             />
             <div class="grid grid-cols-2 gap-1.5">
               <div>
-                <label class="block text-[10px] text-zinc-500">Coordinator</label>
+                <label for="new-project-coordinator-engine" class="block text-[10px] text-zinc-500">
+                  Coordinator
+                </label>
                 <select
+                  id="new-project-coordinator-engine"
                   value={coordEngine()}
-                  onChange={(ev) =>
-                    setCoordEngine(ev.currentTarget.value as EngineId)
-                  }
+                  onChange={(ev) => setCoordEngine(ev.currentTarget.value as EngineId)}
                   class="mt-0.5 w-full rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 text-[11px] text-zinc-200"
                 >
                   <For each={ALL_ENGINE_IDS}>
@@ -184,12 +176,13 @@ export function LeftSidebar(props: LeftSidebarProps) {
                 </select>
               </div>
               <div>
-                <label class="block text-[10px] text-zinc-500">Worker</label>
+                <label for="new-project-worker-engine" class="block text-[10px] text-zinc-500">
+                  Worker
+                </label>
                 <select
+                  id="new-project-worker-engine"
                   value={workerEngine()}
-                  onChange={(ev) =>
-                    setWorkerEngine(ev.currentTarget.value as EngineId)
-                  }
+                  onChange={(ev) => setWorkerEngine(ev.currentTarget.value as EngineId)}
                   class="mt-0.5 w-full rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 text-[11px] text-zinc-200"
                 >
                   <For each={ALL_ENGINE_IDS}>
@@ -226,8 +219,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
             <For each={coordinatorThreads()}>
               {(thread) => {
                 const selected = () => props.selectedThreadId === thread.id;
-                const permCount = () =>
-                  props.pendingPermissionCountByThread[thread.id] ?? 0;
+                const permCount = () => props.pendingPermissionCountByThread[thread.id] ?? 0;
                 return (
                   <button
                     type="button"
@@ -241,9 +233,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                     <div class="flex items-center justify-between gap-2">
                       <div class="flex min-w-0 items-center gap-2">
                         <ThreadStatusDot status={thread.status} />
-                        <span class="truncate text-[12.5px] font-medium">
-                          {thread.title}
-                        </span>
+                        <span class="truncate text-[12.5px] font-medium">{thread.title}</span>
                       </div>
                       <Show when={permCount() > 0}>
                         <span class="rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
@@ -253,9 +243,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                     </div>
                     <div class="flex items-center justify-between pl-4">
                       <EngineBadge engine={thread.preferredEngine} compact />
-                      <span class="font-mono text-[10px] text-zinc-500">
-                        {thread.status}
-                      </span>
+                      <span class="font-mono text-[10px] text-zinc-500">{thread.status}</span>
                     </div>
                   </button>
                 );
@@ -297,9 +285,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
               <div class="flex items-center gap-1.5">
                 <select
                   value={threadEngine()}
-                  onChange={(ev) =>
-                    setThreadEngine(ev.currentTarget.value as EngineId)
-                  }
+                  onChange={(ev) => setThreadEngine(ev.currentTarget.value as EngineId)}
                   class="flex-1 rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 text-[11px] text-zinc-200"
                 >
                   <For each={ALL_ENGINE_IDS}>
@@ -320,16 +306,13 @@ export function LeftSidebar(props: LeftSidebarProps) {
             <Show
               when={workerThreads().length > 0}
               fallback={
-                <p class="px-2 py-1 text-[11.5px] text-zinc-600">
-                  No active worker threads
-                </p>
+                <p class="px-2 py-1 text-[11.5px] text-zinc-600">No active worker threads</p>
               }
             >
               <For each={workerThreads()}>
                 {(thread) => {
                   const selected = () => props.selectedThreadId === thread.id;
-                  const permCount = () =>
-                    props.pendingPermissionCountByThread[thread.id] ?? 0;
+                  const permCount = () => props.pendingPermissionCountByThread[thread.id] ?? 0;
                   return (
                     <button
                       type="button"
@@ -343,9 +326,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                       <div class="flex items-center justify-between gap-2">
                         <div class="flex min-w-0 items-center gap-2">
                           <ThreadStatusDot status={thread.status} />
-                          <span class="truncate text-[12.5px] font-medium">
-                            {thread.title}
-                          </span>
+                          <span class="truncate text-[12.5px] font-medium">{thread.title}</span>
                         </div>
                         <Show when={permCount() > 0}>
                           <span class="rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
@@ -355,9 +336,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                       </div>
                       <div class="flex items-center justify-between pl-4">
                         <EngineBadge engine={thread.preferredEngine} compact />
-                        <span class="font-mono text-[10px] text-zinc-500">
-                          {thread.origin}
-                        </span>
+                        <span class="font-mono text-[10px] text-zinc-500">{thread.origin}</span>
                       </div>
                     </button>
                   );

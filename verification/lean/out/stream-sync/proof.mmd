@@ -1,0 +1,26 @@
+---
+title: "ストリーム同期 4大不変条件の証明ツリー（streamSync_invariants）"
+---
+flowchart TD
+  b0("4#12388;#12398;#12473;#12488;#12522;#12540;#12512;#21516;#26399;#19981;#22793;#26465;#20214;#12408;#20998;#35299;<br/>────────<br/>prefix #20445;#25345;#12539;#20906;#31561;#24615;#12539;#23436;#20102;#24460; noop#12539;#12476;#12525;#32622;#25563;#23436;#20840;#19968;#33268;")
+  b1("prefix #20445;#25345;#23450;#29702;#12434;#36969;#29992;<br/>────────<br/>applyStream_preserves_prefix")
+  b2("#26082;#21463;#20449;#12481;#12515;#12531;#12463;#20906;#31561;#24615;#23450;#29702;#12434;#36969;#29992;<br/>────────<br/>applyStream_idempotent")
+  b3("#23436;#20102;#24460; noop #23450;#29702;#12434;#36969;#29992;<br/>────────<br/>applyStream_noop_when_complete")
+  b4("#38263;#19968;#33268;#12395;#12424;#12427;#23436;#20840;#19968;#33268;#23450;#29702;#12434;#36969;#29992;<br/>────────<br/>completed_exact_match")
+  b0 -->|"prefix #20445;#25345;"| b1
+  b0 -->|"#20877;#36969;#29992;#20906;#31561;"| b2
+  b0 -->|"#23436;#20102;#24460; noop"| b3
+  b0 -->|"#38263;#19968;#33268;=#23436;#20840;#19968;#33268;"| b4
+  subgraph lg ["Legend"]
+    lg0["Theorem"]
+    lg1["Proven"]
+  end
+  classDef goalRoot fill:#e8f2ff,stroke:#1680f3,stroke-width:2px,color:#0d4ea6
+  classDef closed fill:#e9f7ef,stroke:#229954,stroke-width:1.5px,color:#145a32
+  class b0 goalRoot
+  class b1 closed
+  class b2 closed
+  class b3 closed
+  class b4 closed
+  class lg0 goalRoot
+  class lg1 closed

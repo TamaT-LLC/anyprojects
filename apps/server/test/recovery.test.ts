@@ -320,9 +320,7 @@ describe("7-Step Startup Recovery & Crash-Loop Safe Mode", () => {
       const recoveredState = mainDb.readOrchestratorState();
       expect(recoveredState.turns["turn-1"]?.status).toBe("interrupted");
       expect(recoveredState.messages["msg-a1"]?.status).toBe("interrupted");
-      expect(recoveredState.messages["msg-a1"]?.text).toBe(
-        "Half-streamed answer before SIGKILL",
-      );
+      expect(recoveredState.messages["msg-a1"]?.text).toBe("Half-streamed answer before SIGKILL");
 
       // Step 5: Pending permission expired
       expect(report.expiredPermissionIds).toEqual(["perm-1"]);
@@ -336,9 +334,7 @@ describe("7-Step Startup Recovery & Crash-Loop Safe Mode", () => {
 
       // Step 7: Listeners started
       expect(report.listenersStarted).toBe(true);
-      expect(listenerPayload).toEqual([
-        { safeMode: false, outboxIds: ["outbox-idem-1"] },
-      ]);
+      expect(listenerPayload).toEqual([{ safeMode: false, outboxIds: ["outbox-idem-1"] }]);
     } finally {
       journalDb.close();
       mainDb.close();

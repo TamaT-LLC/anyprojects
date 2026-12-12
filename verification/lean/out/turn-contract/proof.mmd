@@ -1,0 +1,29 @@
+---
+title: "ターン契約・安全境界 統合証明ツリー（turnContractAndSafety_invariants）"
+---
+flowchart TD
+  b0("5#12388;#12398;#12479;#12540;#12531;#22865;#32004;#12539;#23433;#20840;#22659;#30028;#19981;#22793;#26465;#20214;#12408;#20998;#35299;<br/>────────<br/>#32066;#31471;#19981;#21487;#36870;#12539;at-most-once#12539;Safe Mode #21336;#35519;#24615;#12539;untrusted #25215;#35469;#12466;#12540;#12488;#12539;Coordinator RO")
+  b1("#32066;#31471;#12479;#12540;#12531;#19981;#21487;#36870;#24615;#12434;#36969;#29992;<br/>────────<br/>terminal_turn_irreversible")
+  b2("START_TURN at-most-once #22865;#32004;#12434;#36969;#29992;<br/>────────<br/>startTurn_always_atMostOnce")
+  b3("Safe Mode #21336;#35519;#24615;#23450;#29702;#12434;#36969;#29992;<br/>────────<br/>safeMode_monotone")
+  b4("untrusted spawn_worker #25215;#35469;#12466;#12540;#12488;#23450;#29702;#12434;#36969;#29992;<br/>────────<br/>untrusted_spawn_requires_approval")
+  b5("Coordinator Read-Only #38450;#24481;#23450;#29702;#12434;#36969;#29992;<br/>────────<br/>coordinator_readonly_denies_mutations")
+  b0 -->|"#32066;#31471;#19981;#21487;#36870;"| b1
+  b0 -->|"at-most-once"| b2
+  b0 -->|"Safe Mode #21336;#35519;#24615;"| b3
+  b0 -->|"untrusted #25215;#35469;#24517;#38920;"| b4
+  b0 -->|"Coordinator RO"| b5
+  subgraph lg ["Legend"]
+    lg0["Theorem"]
+    lg1["Proven"]
+  end
+  classDef goalRoot fill:#e8f2ff,stroke:#1680f3,stroke-width:2px,color:#0d4ea6
+  classDef closed fill:#e9f7ef,stroke:#229954,stroke-width:1.5px,color:#145a32
+  class b0 goalRoot
+  class b1 closed
+  class b2 closed
+  class b3 closed
+  class b4 closed
+  class b5 closed
+  class lg0 goalRoot
+  class lg1 closed

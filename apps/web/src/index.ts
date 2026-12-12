@@ -1,7 +1,15 @@
 export {
+  getAllMarkdownBlocks,
+  type IncrementalParseState,
+  type InlineToken,
+  type MarkdownBlock,
+  parseInlineMarkdown,
+  parseMarkdownIncremental,
+} from "./markdown.js";
+export {
+  type CommandErrorNotice,
   computeStreamAppend,
   createWorkspaceStore,
-  type CommandErrorNotice,
   type OnDeltaResult,
   type OnStreamResult,
   type OptimisticUserMessageInput,
@@ -13,17 +21,9 @@ export {
   type WorkspaceStoreState,
 } from "./store.js";
 export {
+  type ConnectionStatus,
   createWorkspaceWsClient,
   resolveWsUrl,
-  type ConnectionStatus,
   type WorkspaceWsClient,
   type WorkspaceWsClientOptions,
 } from "./ws-client.js";
-export {
-  getAllMarkdownBlocks,
-  parseInlineMarkdown,
-  parseMarkdownIncremental,
-  type IncrementalParseState,
-  type InlineToken,
-  type MarkdownBlock,
-} from "./markdown.js";

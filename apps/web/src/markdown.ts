@@ -302,8 +302,7 @@ function parseSlice(
 
   const sealedBlocks = blocks.slice(0, sealCount);
   const tailBlocks = blocks.slice(sealCount);
-  const lastSealedRelativeOffset =
-    sealCount > 0 ? (blockEndOffsets[sealCount - 1] ?? 0) : 0;
+  const lastSealedRelativeOffset = sealCount > 0 ? (blockEndOffsets[sealCount - 1] ?? 0) : 0;
 
   return {
     sealedBlocks,
@@ -370,9 +369,7 @@ export function getAllMarkdownBlocks(state: IncrementalParseState): readonly Mar
 function isSafeHref(href: string): boolean {
   const trimmed = href.trim().toLowerCase();
   return (
-    trimmed.startsWith("https://") ||
-    trimmed.startsWith("http://") ||
-    trimmed.startsWith("mailto:")
+    trimmed.startsWith("https://") || trimmed.startsWith("http://") || trimmed.startsWith("mailto:")
   );
 }
 
@@ -393,8 +390,7 @@ export function parseInlineMarkdown(text: string): readonly InlineToken[] {
     }
   };
 
-  const pattern =
-    /(`[^`\n]+`)|(\*\*[^*\n]+?\*\*)|(\*[^*\n]+?\*)|(\[([^\]\n]+)\]\(([^)\s]+)\))/g;
+  const pattern = /(`[^`\n]+`)|(\*\*[^*\n]+?\*\*)|(\*[^*\n]+?\*)|(\[([^\]\n]+)\]\(([^)\s]+)\))/g;
   let lastIndex = 0;
 
   for (const match of text.matchAll(pattern)) {

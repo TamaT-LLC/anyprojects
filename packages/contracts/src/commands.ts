@@ -1,4 +1,3 @@
-import type { EngineErrorKind, EngineId } from "./engines.js";
 import type {
   PermissionDecision,
   ThreadOrigin,
@@ -6,6 +5,7 @@ import type {
   TrustLevel,
   TurnTriggerKind,
 } from "./domain.js";
+import type { EngineErrorKind, EngineId } from "./engines.js";
 
 export interface CreateProjectCommand {
   readonly type: "CreateProject";

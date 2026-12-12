@@ -2,13 +2,13 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ClientFrame, ServerFrame } from "@anyprojects/contracts";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
-import type { ClientFrame, ServerFrame } from "@anyprojects/contracts";
 import {
+  type AnyProjectsServerHandle,
   ServerAlreadyRunningError,
   startAnyProjectsServer,
-  type AnyProjectsServerHandle,
 } from "../src/server.js";
 
 const tempDirs: string[] = [];
@@ -348,9 +348,7 @@ describe("Phase 1 Server E2E Integration (Runtime + WS Gateway + Process Shim + 
           defaultWorkerEngine: "codex",
         },
       });
-      await client.waitFor(
-        (f) => f.t === "command.ack" && f.commandId === "cmd-create-proj",
-      );
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-create-proj");
 
       // CreateThread (Codex worker) & subscribe to liveThreads
       client.send({
@@ -365,9 +363,7 @@ describe("Phase 1 Server E2E Integration (Runtime + WS Gateway + Process Shim + 
           preferredEngine: "codex",
         },
       });
-      await client.waitFor(
-        (f) => f.t === "command.ack" && f.commandId === "cmd-create-thread",
-      );
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-create-thread");
 
       client.send({
         t: "subscribe",
@@ -398,9 +394,7 @@ describe("Phase 1 Server E2E Integration (Runtime + WS Gateway + Process Shim + 
       const permFrame = await client.waitFor(
         (f) =>
           f.t === "delta" &&
-          f.ops.some(
-            (op) => op.op === "permission.upserted" && op.permission.status === "pending",
-          ),
+          f.ops.some((op) => op.op === "permission.upserted" && op.permission.status === "pending"),
       );
       let permissionId = "";
       if (permFrame.t === "delta") {
@@ -489,9 +483,7 @@ describe("Phase 1 Server E2E Integration (Runtime + WS Gateway + Process Shim + 
 
       // Verify requestBody returns the identical durable body
       client.send({ t: "requestBody", mid: assistantMid });
-      const bodyFrame = await client.waitFor(
-        (f) => f.t === "body" && f.mid === assistantMid,
-      );
+      const bodyFrame = await client.waitFor((f) => f.t === "body" && f.mid === assistantMid);
       expect(bodyFrame.t === "body" && bodyFrame.text).toBe("Hi 🚀 Result=APPROVED!");
 
       // Verify invisible Git checkpoint ref created & real .git/index untouched
@@ -564,9 +556,7 @@ describe("Phase 1 Server E2E Integration (Runtime + WS Gateway + Process Shim + 
       await client.waitFor(
         (f) =>
           f.t === "delta" &&
-          f.ops.some(
-            (op) => op.op === "permission.upserted" && op.permission.status === "pending",
-          ),
+          f.ops.some((op) => op.op === "permission.upserted" && op.permission.status === "pending"),
       );
 
       // Cancel turn over WebSocket
@@ -595,15 +585,12 @@ describe("Phase 1 Server E2E Integration (Runtime + WS Gateway + Process Shim + 
 
       expect(interruptedDelta.t).toBe("delta");
       if (interruptedDelta.t === "delta") {
-        const msgInterrupted = interruptedDelta.ops.find(
-          (op) => op.op === "message.interrupted",
-        );
+        const msgInterrupted = interruptedDelta.ops.find((op) => op.op === "message.interrupted");
         expect(msgInterrupted?.op === "message.interrupted" && msgInterrupted.text).toBe(
           "Before cancel...",
         );
         const permCancelled = interruptedDelta.ops.find(
-          (op) =>
-            op.op === "permission.upserted" && op.permission.status === "cancelled",
+          (op) => op.op === "permission.upserted" && op.permission.status === "cancelled",
         );
         expect(permCancelled).toBeDefined();
       }
@@ -618,8 +605,7 @@ describe("Phase 1 Server E2E Integration (Runtime + WS Gateway + Process Shim + 
         logLines.some(
           (e) =>
             e["event"] === "permission_reply" &&
-            (e["result"] as { outcome?: { outcome?: string } })?.outcome?.outcome ===
-              "cancelled",
+            (e["result"] as { outcome?: { outcome?: string } })?.outcome?.outcome === "cancelled",
         ),
       ).toBe(true);
       expect(logLines.some((e) => e["event"] === "session_cancel")).toBe(true);
@@ -684,9 +670,7 @@ describe("Phase 1 Server E2E Integration (Runtime + WS Gateway + Process Shim + 
     await client1.waitFor(
       (f) =>
         f.t === "delta" &&
-        f.ops.some(
-          (op) => op.op === "permission.upserted" && op.permission.status === "pending",
-        ),
+        f.ops.some((op) => op.op === "permission.upserted" && op.permission.status === "pending"),
     );
     await new Promise((r) => setTimeout(r, 320));
     expect(server1.journalDb.listAll()).toHaveLength(1);
@@ -820,9 +804,7 @@ describe("Phase 1 Server E2E Integration (Runtime + WS Gateway + Process Shim + 
       await client.waitFor(
         (f) =>
           f.t === "delta" &&
-          f.ops.some(
-            (op) => op.op === "permission.upserted" && op.permission.status === "pending",
-          ),
+          f.ops.some((op) => op.op === "permission.upserted" && op.permission.status === "pending"),
       );
       await new Promise((r) => setTimeout(r, 30));
 

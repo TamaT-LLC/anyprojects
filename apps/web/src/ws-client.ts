@@ -11,11 +11,7 @@ import { createSignal } from "solid-js";
 import { ulid } from "ulid";
 import type { WorkspaceStore } from "./store.js";
 
-export type ConnectionStatus =
-  | "disconnected"
-  | "connecting"
-  | "connected"
-  | "reconnecting";
+export type ConnectionStatus = "disconnected" | "connecting" | "connected" | "reconnecting";
 
 export interface WebSocketLike {
   readonly readyState: number;
@@ -171,10 +167,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       return;
     }
     const attempt = reconnectAttempt();
-    const delayMs = Math.min(
-      MAX_RECONNECT_MS,
-      INITIAL_RECONNECT_MS * Math.pow(2, attempt),
-    );
+    const delayMs = Math.min(MAX_RECONNECT_MS, INITIAL_RECONNECT_MS * 2 ** attempt);
     setStatus("reconnecting");
     setReconnectAttempt(attempt + 1);
     reconnectTimer = setTimeout(() => {
@@ -361,9 +354,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       threadId,
       ...(input.role !== undefined ? { role: input.role } : {}),
       ...(input.origin !== undefined ? { origin: input.origin } : {}),
-      ...(input.preferredEngine !== undefined
-        ? { preferredEngine: input.preferredEngine }
-        : {}),
+      ...(input.preferredEngine !== undefined ? { preferredEngine: input.preferredEngine } : {}),
     };
     store.trackPendingCommand({ commandId, type: "CreateThread", threadId });
     const res = sendCommand(payload, commandId);
