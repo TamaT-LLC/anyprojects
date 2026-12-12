@@ -1,0 +1,763 @@
+import { createServer, type Server as HttpServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { WebSocket, WebSocketServer } from "ws";
+import type {
+  ClientCommandPayload,
+  ClientFrame,
+  ProjectionOp,
+  SafeModeState,
+  ServerFrame,
+} from "@anyprojects/contracts";
+import type { MainDb } from "../db/main-db.js";
+import { OrchestratorError } from "../orchestrator/state-machine.js";
+import {
+  CommandQueueError,
+  type CommandQueue,
+  type ExecutedCommandResult,
+} from "../runtime/command-queue.js";
+
+const DEFAULT_FLUSH_INTERVAL_MS = 16;
+const DEFAULT_HIGH_WATER_MARK_BYTES = 64 * 1024;
+const MAX_DELTA_REPLAY_BATCH = 200;
+
+interface LiveStreamEntry {
+  readonly messageId: string;
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly turnId: string;
+  text: string;
+  completed: boolean;
+}
+
+interface ClientSubscriptionState {
+  readonly ws: WebSocket;
+  subscribed: boolean;
+  projectId: string;
+  liveThreads: Set<string>;
+  sentOff: Map<string, number>;
+  lastSentSeq: number;
+}
+
+interface DeltaHistoryEntry {
+  readonly projectId: string;
+  readonly prevSeq: number;
+  readonly seq: number;
+  readonly ops: readonly ProjectionOp[];
+}
+
+export interface WsGatewayOptions {
+  readonly epoch: string;
+  readonly mainDb: MainDb;
+  readonly commandQueue: CommandQueue;
+  readonly host?: string;
+  readonly port?: number;
+  readonly safeMode?: SafeModeState;
+  /** Pull-flush cadence in ms for ephemeral stream frames (default: 16ms). */
+  readonly streamFlushIntervalMs?: number;
+  /** Backpressure threshold on ws.bufferedAmount for pull-conflation (default: 64KB). */
+  readonly bufferedAmountHighWaterMark?: number;
+  /** Optional max UTF-16 code units per stream frame (used to test I4 surrogate boundary safety). */
+  readonly maxStreamChunkChars?: number;
+}
+
+/**
+ * Ensures we never slice a UTF-16 string between a high surrogate (0xD800-0xDBFF)
+ * and its trailing low surrogate (0xDC00-0xDFFF) (Invariant I4).
+ */
+export function clampUtf16SliceEnd(text: string, start: number, desiredEnd: number): number {
+  const clamped = Math.min(desiredEnd, text.length);
+  if (clamped <= start || clamped >= text.length) {
+    return clamped;
+  }
+  const lastCodeUnit = text.charCodeAt(clamped - 1);
+  if (lastCodeUnit >= 0xd800 && lastCodeUnit <= 0xdbff) {
+    // Avoid splitting a surrogate pair; if start === clamped - 1, include the pair instead of returning 0-length
+    if (clamped - 1 <= start) {
+      return Math.min(clamped + 1, text.length);
+    }
+    return clamped - 1;
+  }
+  return clamped;
+}
+
+function isClientFrame(value: unknown): value is ClientFrame {
+  if (!value || typeof value !== "object") {
+    return false;
+  }
+  const t = (value as { t?: unknown }).t;
+  return t === "subscribe" || t === "requestBody" || t === "command";
+}
+
+/**
+ * WebSocket synchronization gateway implementing docs/04-frontend-sync-and-roadmap.md §1
+ * and enforcing Server Invariants I1-I5:
+ * - I1: `message.started` is committed & broadcast before any `stream` frame for that `mid`.
+ * - I2: Per-connection `sentOff[mid]` pull-flush with `ws.bufferedAmount` conflation.
+ * - I3: Tail stream flush strictly precedes `message.completed`; zero `stream` frames after.
+ * - I4: UTF-16 code-unit offsets/lengths never split surrogate pairs.
+ * - I5: Durable `MessageCompleted` text matches accumulated ephemeral stream text identically.
+ */
+export class WsGateway {
+  readonly epoch: string;
+  private readonly mainDb: MainDb;
+  private readonly commandQueue: CommandQueue;
+  private readonly host: string;
+  private readonly requestedPort: number;
+  private readonly streamFlushIntervalMs: number;
+  private readonly bufferedAmountHighWaterMark: number;
+  private readonly maxStreamChunkChars: number | undefined;
+
+  private safeMode: SafeModeState;
+  private httpServer: HttpServer | null = null;
+  private wss: WebSocketServer | null = null;
+  private listeningPort: number | null = null;
+  private flushTimer: ReturnType<typeof setTimeout> | null = null;
+  private closed = false;
+
+  private readonly clients = new Map<WebSocket, ClientSubscriptionState>();
+  private readonly liveBuffers = new Map<string, LiveStreamEntry>();
+  private readonly completedMessages = new Set<string>();
+  private readonly deltaHistory = new Map<string, DeltaHistoryEntry[]>();
+  private unsubscribeQueue: (() => void) | null = null;
+
+  constructor(options: WsGatewayOptions) {
+    this.epoch = options.epoch;
+    this.mainDb = options.mainDb;
+    this.commandQueue = options.commandQueue;
+    this.host = options.host ?? "127.0.0.1";
+    this.requestedPort = options.port ?? 43120;
+    this.safeMode = options.safeMode ?? { active: false };
+    this.streamFlushIntervalMs =
+      options.streamFlushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS;
+    this.bufferedAmountHighWaterMark =
+      options.bufferedAmountHighWaterMark ?? DEFAULT_HIGH_WATER_MARK_BYTES;
+    this.maxStreamChunkChars = options.maxStreamChunkChars;
+
+    this.unsubscribeQueue = this.commandQueue.onCommitted((result) => {
+      this.handleCommittedCommand(result);
+    });
+  }
+
+  get port(): number {
+    return this.listeningPort ?? this.requestedPort;
+  }
+
+  get wsUrl(): string {
+    return `ws://${this.host}:${this.port}/ws`;
+  }
+
+  get clientCount(): number {
+    return this.clients.size;
+  }
+
+  setSafeMode(next: SafeModeState): void {
+    this.safeMode = next;
+  }
+
+  /** Returns a point-in-time map of active streaming message texts for synchronous snapshot merging. */
+  getLiveTextMap(): ReadonlyMap<string, string> {
+    const out = new Map<string, string>();
+    for (const [mid, entry] of this.liveBuffers.entries()) {
+      if (!entry.completed) {
+        out.set(mid, entry.text);
+      }
+    }
+    return out;
+  }
+
+  getLiveText(messageId: string): string | undefined {
+    return this.liveBuffers.get(messageId)?.text;
+  }
+
+  getInflightMessagesForTurn(
+    turnId: string,
+  ): Array<{ readonly messageId: string; readonly text: string }> {
+    const out: Array<{ readonly messageId: string; readonly text: string }> = [];
+    for (const entry of this.liveBuffers.values()) {
+      if (!entry.completed && entry.turnId === turnId) {
+        out.push({ messageId: entry.messageId, text: entry.text });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Registers an in-flight streaming message buffer (called only after `MessageStarted` commits — I1).
+   */
+  registerLiveMessage(
+    messageId: string,
+    projectId: string,
+    threadId: string,
+    turnId: string,
+  ): void {
+    if (this.completedMessages.has(messageId)) {
+      return;
+    }
+    if (!this.liveBuffers.has(messageId)) {
+      this.liveBuffers.set(messageId, {
+        messageId,
+        projectId,
+        threadId,
+        turnId,
+        text: "",
+        completed: false,
+      });
+    }
+  }
+
+  /**
+   * Appends ephemeral stream text for an active message and schedules pull-flush (I2, I4).
+   * Silently drops chunks if the message has already completed or was not started (I1, I3).
+   */
+  appendStreamDelta(
+    messageId: string,
+    projectId: string,
+    threadId: string,
+    chunk: string,
+  ): void {
+    if (chunk.length === 0 || this.completedMessages.has(messageId)) {
+      return;
+    }
+    const entry = this.liveBuffers.get(messageId);
+    if (!entry || entry.completed) {
+      return;
+    }
+    if (entry.projectId !== projectId || entry.threadId !== threadId) {
+      return;
+    }
+    entry.text += chunk;
+    this.scheduleFlush();
+  }
+
+  /** Immediately runs pull-flush across all connected clients for all active messages. */
+  flushAllStreams(forceIgnoreBackpressure = false): void {
+    if (this.flushTimer !== null) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    let hasDeferredWork = false;
+    for (const entry of this.liveBuffers.values()) {
+      if (entry.completed) {
+        continue;
+      }
+      const deferred = this.flushMessageToClients(entry, forceIgnoreBackpressure);
+      if (deferred) {
+        hasDeferredWork = true;
+      }
+    }
+    if (hasDeferredWork && !this.closed) {
+      this.scheduleFlush();
+    }
+  }
+
+  async start(): Promise<{ readonly host: string; readonly port: number; readonly wsUrl: string }> {
+    if (this.httpServer) {
+      return { host: this.host, port: this.port, wsUrl: this.wsUrl };
+    }
+
+    const httpServer = createServer((req, res) => {
+      if (req.url === "/health") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            epoch: this.epoch,
+            safeMode: this.safeMode,
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end("Not Found");
+    });
+
+    const wss = new WebSocketServer({ noServer: true });
+    this.httpServer = httpServer;
+    this.wss = wss;
+
+    httpServer.on("upgrade", (req, socket, head) => {
+      const reqUrl = new URL(req.url ?? "/", `http://${this.host}`);
+      if (reqUrl.pathname !== "/ws" && reqUrl.pathname !== "/") {
+        socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit("connection", ws, req);
+      });
+    });
+
+    wss.on("connection", (ws) => {
+      const client: ClientSubscriptionState = {
+        ws,
+        subscribed: false,
+        projectId: "",
+        liveThreads: new Set(),
+        sentOff: new Map(),
+        lastSentSeq: 0,
+      };
+      this.clients.set(ws, client);
+
+      ws.on("message", (raw) => {
+        this.handleClientRawMessage(client, raw);
+      });
+
+      ws.on("close", () => {
+        this.clients.delete(ws);
+      });
+
+      ws.on("error", () => {
+        this.clients.delete(ws);
+      });
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      httpServer.once("error", reject);
+      httpServer.listen(this.requestedPort, this.host, () => {
+        httpServer.off("error", reject);
+        const addr = httpServer.address() as AddressInfo | null;
+        this.listeningPort = addr?.port ?? this.requestedPort;
+        resolve();
+      });
+    });
+
+    return { host: this.host, port: this.port, wsUrl: this.wsUrl };
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+
+    if (this.flushTimer !== null) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    if (this.unsubscribeQueue) {
+      this.unsubscribeQueue();
+      this.unsubscribeQueue = null;
+    }
+
+    for (const client of this.clients.values()) {
+      try {
+        client.ws.close(1001, "server shutting down");
+      } catch {
+        // ignore close errors
+      }
+    }
+    this.clients.clear();
+
+    if (this.wss) {
+      const wss = this.wss;
+      this.wss = null;
+      await new Promise<void>((resolve) => {
+        wss.close(() => resolve());
+      });
+    }
+
+    if (this.httpServer) {
+      const server = this.httpServer;
+      this.httpServer = null;
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+    }
+  }
+
+  private scheduleFlush(): void {
+    if (this.closed || this.flushTimer !== null) {
+      return;
+    }
+    if (this.streamFlushIntervalMs <= 0) {
+      this.flushTimer = setTimeout(() => {
+        this.flushTimer = null;
+        this.flushAllStreams(false);
+      }, 0);
+      return;
+    }
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = null;
+      this.flushAllStreams(false);
+    }, this.streamFlushIntervalMs);
+  }
+
+  private sendFrame(ws: WebSocket, frame: ServerFrame): void {
+    if (ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    ws.send(JSON.stringify(frame));
+  }
+
+  /**
+   * Pull-flushes pending UTF-16 slice for a single live message to subscribed clients.
+   * Returns true if any client deferred due to backpressure (`ws.bufferedAmount`).
+   */
+  private flushMessageToClients(
+    entry: LiveStreamEntry,
+    forceIgnoreBackpressure: boolean,
+  ): boolean {
+    let anyDeferred = false;
+    const totalLen = entry.text.length;
+
+    for (const client of this.clients.values()) {
+      if (!client.subscribed || client.ws.readyState !== WebSocket.OPEN) {
+        continue;
+      }
+      if (client.projectId !== entry.projectId) {
+        continue;
+      }
+      if (!client.liveThreads.has(entry.threadId)) {
+        continue;
+      }
+
+      const sent = client.sentOff.get(entry.messageId) ?? 0;
+      if (sent >= totalLen) {
+        continue;
+      }
+
+      // Invariant I2: Pull conflation when ws.bufferedAmount exceeds high-water mark
+      if (
+        !forceIgnoreBackpressure &&
+        client.ws.bufferedAmount > this.bufferedAmountHighWaterMark
+      ) {
+        anyDeferred = true;
+        continue;
+      }
+
+      let cursor = sent;
+      while (cursor < totalLen) {
+        const desiredEnd =
+          this.maxStreamChunkChars !== undefined
+            ? cursor + this.maxStreamChunkChars
+            : totalLen;
+        // Invariant I4: Never split a UTF-16 surrogate pair
+        const safeEnd = clampUtf16SliceEnd(entry.text, cursor, desiredEnd);
+        if (safeEnd <= cursor) {
+          break;
+        }
+        const slice = entry.text.slice(cursor, safeEnd);
+        this.sendFrame(client.ws, {
+          t: "stream",
+          mid: entry.messageId,
+          off: cursor,
+          text: slice,
+        });
+        cursor = safeEnd;
+        client.sentOff.set(entry.messageId, cursor);
+
+        if (
+          !forceIgnoreBackpressure &&
+          cursor < totalLen &&
+          client.ws.bufferedAmount > this.bufferedAmountHighWaterMark
+        ) {
+          anyDeferred = true;
+          break;
+        }
+      }
+    }
+
+    return anyDeferred;
+  }
+
+  private handleCommittedCommand(result: ExecutedCommandResult): void {
+    const projectId = result.command.projectId;
+    const ops = result.ops;
+    if (ops.length === 0) {
+      return;
+    }
+
+    // Invariant I3: Flush remaining stream tail BEFORE emitting `message.completed`,
+    // and finalize/delete live buffers so no stream frame can ever follow completion.
+    for (const op of ops) {
+      if (op.op === "message.completed") {
+        const entry = this.liveBuffers.get(op.id);
+        if (entry && !entry.completed) {
+          this.flushMessageToClients(entry, true);
+          entry.completed = true;
+        }
+        this.liveBuffers.delete(op.id);
+        this.completedMessages.add(op.id);
+      } else if (op.op === "message.interrupted") {
+        const entry = this.liveBuffers.get(op.id);
+        if (entry) {
+          entry.completed = true;
+        }
+        this.liveBuffers.delete(op.id);
+        this.completedMessages.add(op.id);
+      }
+    }
+
+    // Record delta history for fast same-epoch delta catch-up
+    const history = this.deltaHistory.get(projectId) ?? [];
+    history.push({
+      projectId,
+      prevSeq: result.prevSeq,
+      seq: result.seq,
+      ops,
+    });
+    if (history.length > MAX_DELTA_REPLAY_BATCH) {
+      history.splice(0, history.length - MAX_DELTA_REPLAY_BATCH);
+    }
+    this.deltaHistory.set(projectId, history);
+
+    // If a new streaming message started, register live buffer (Invariant I1: delta goes out now!)
+    for (const op of ops) {
+      if (op.op === "message.started" && op.item.status === "streaming") {
+        this.registerLiveMessage(
+          op.item.id,
+          projectId,
+          op.item.threadId,
+          op.item.turnId,
+        );
+      }
+    }
+
+    const deltaFrame: ServerFrame = {
+      t: "delta",
+      prevSeq: result.prevSeq,
+      seq: result.seq,
+      ops,
+    };
+
+    for (const client of this.clients.values()) {
+      if (!client.subscribed || client.ws.readyState !== WebSocket.OPEN) {
+        continue;
+      }
+
+      // If client was subscribed to empty "" before any project existed and a project was just created,
+      // attach them to the newly created project automatically so they receive the delta seamlessly.
+      if (client.projectId === "" && result.command.type === "CreateProject") {
+        client.projectId = projectId;
+        client.liveThreads.add(result.command.primaryThreadId);
+      }
+
+      if (client.projectId !== projectId) {
+        continue;
+      }
+
+      this.sendFrame(client.ws, deltaFrame);
+      client.lastSentSeq = result.seq;
+
+      for (const op of ops) {
+        if (op.op === "message.started" && op.item.status === "streaming") {
+          client.sentOff.set(op.item.id, op.item.text.length);
+        } else if (op.op === "message.completed" || op.op === "message.interrupted") {
+          client.sentOff.delete(op.id);
+        }
+      }
+    }
+  }
+
+  private handleClientRawMessage(
+    client: ClientSubscriptionState,
+    raw: WebSocket.RawData,
+  ): void {
+    const text =
+      typeof raw === "string"
+        ? raw
+        : Array.isArray(raw)
+          ? Buffer.concat(raw).toString("utf8")
+          : Buffer.from(raw as ArrayBuffer).toString("utf8");
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return;
+    }
+
+    if (!isClientFrame(parsed)) {
+      return;
+    }
+
+    switch (parsed.t) {
+      case "subscribe":
+        this.handleSubscribe(client, parsed);
+        break;
+      case "requestBody":
+        this.handleRequestBody(client, parsed.mid);
+        break;
+      case "command":
+        void this.handleClientCommand(client, parsed.commandId, parsed.payload);
+        break;
+    }
+  }
+
+  private handleSubscribe(
+    client: ClientSubscriptionState,
+    frame: Extract<ClientFrame, { t: "subscribe" }>,
+  ): void {
+    const prevProjectId = client.projectId;
+    const prevLiveThreads = new Set(client.liveThreads);
+
+    // Resolve default project when client sends empty projectId on first connect
+    let targetProjectId = frame.projectId;
+    if (!targetProjectId) {
+      const existingProjects = Object.values(this.commandQueue.getState().projects);
+      targetProjectId = existingProjects[0]?.id ?? "";
+    }
+
+    const nextLiveThreads = new Set(frame.liveThreads);
+    const sameEpoch = frame.epoch === this.epoch;
+    const sameProject =
+      targetProjectId !== "" &&
+      (prevProjectId === targetProjectId ||
+        (frame.lastSeq !== undefined && sameEpoch));
+
+    if (sameEpoch && sameProject && frame.lastSeq !== undefined) {
+      const latestSeq = this.mainDb.readLatestSeq(targetProjectId);
+      const catchUpDeltas = this.findCatchUpDeltas(
+        targetProjectId,
+        frame.lastSeq,
+        latestSeq,
+      );
+
+      if (catchUpDeltas !== null) {
+        client.subscribed = true;
+        client.projectId = targetProjectId;
+        client.liveThreads = nextLiveThreads;
+
+        for (const delta of catchUpDeltas) {
+          this.sendFrame(client.ws, {
+            t: "delta",
+            prevSeq: delta.prevSeq,
+            seq: delta.seq,
+            ops: delta.ops,
+          });
+          client.lastSentSeq = delta.seq;
+        }
+
+        // Send `stream.reset` for any live streaming message in subscribed liveThreads
+        // that was newly subscribed or during reconnect catch-up.
+        for (const entry of this.liveBuffers.values()) {
+          if (entry.completed || entry.projectId !== targetProjectId) {
+            continue;
+          }
+          if (!nextLiveThreads.has(entry.threadId)) {
+            continue;
+          }
+          const newlyAddedThread = !prevLiveThreads.has(entry.threadId);
+          const needsReconnectSync = catchUpDeltas.length > 0 || !prevProjectId;
+          if (newlyAddedThread || needsReconnectSync) {
+            this.sendFrame(client.ws, {
+              t: "stream.reset",
+              mid: entry.messageId,
+              text: entry.text,
+            });
+            client.sentOff.set(entry.messageId, entry.text.length);
+          }
+        }
+        return;
+      }
+    }
+
+    // Full synchronous snapshot with in-memory live streaming text merged in same event loop tick
+    const liveMap = this.getLiveTextMap();
+    const { seq, state } = this.mainDb.readWorkspaceSnapshot(
+      targetProjectId,
+      liveMap,
+      this.safeMode,
+    );
+
+    client.subscribed = true;
+    client.projectId = targetProjectId;
+    client.liveThreads = nextLiveThreads;
+    client.lastSentSeq = seq;
+    client.sentOff.clear();
+
+    // Seed sentOff for every streaming item included in the snapshot so subsequent stream frames
+    // resume seamlessly from the exact UTF-16 offset without duplication.
+    for (const item of Object.values(state.items)) {
+      if (item.kind === "message" && item.status === "streaming") {
+        client.sentOff.set(item.id, item.text.length);
+      }
+    }
+
+    this.sendFrame(client.ws, {
+      t: "snapshot",
+      epoch: this.epoch,
+      seq,
+      state,
+    });
+  }
+
+  private findCatchUpDeltas(
+    projectId: string,
+    lastSeq: number,
+    latestSeq: number,
+  ): DeltaHistoryEntry[] | null {
+    if (lastSeq > latestSeq) {
+      return null;
+    }
+    if (lastSeq === latestSeq) {
+      return [];
+    }
+    const history = this.deltaHistory.get(projectId);
+    if (!history || history.length === 0) {
+      return null;
+    }
+    const matching: DeltaHistoryEntry[] = [];
+    let expectedPrev = lastSeq;
+    for (const entry of history) {
+      if (entry.seq <= lastSeq) {
+        continue;
+      }
+      if (entry.prevSeq !== expectedPrev) {
+        return null;
+      }
+      matching.push(entry);
+      expectedPrev = entry.seq;
+    }
+    if (expectedPrev !== latestSeq) {
+      return null;
+    }
+    return matching;
+  }
+
+  private handleRequestBody(client: ClientSubscriptionState, mid: string): void {
+    const live = this.liveBuffers.get(mid);
+    const body = live ? live.text : (this.mainDb.readMessageBody(mid) ?? "");
+    this.sendFrame(client.ws, {
+      t: "body",
+      mid,
+      text: body,
+    });
+  }
+
+  private async handleClientCommand(
+    client: ClientSubscriptionState,
+    commandId: string,
+    payload: ClientCommandPayload,
+  ): Promise<void> {
+    try {
+      // Ensure client is auto-subscribed to newly created project before delta fires
+      if (payload.type === "CreateProject" && client.projectId === "" && payload.projectId) {
+        client.projectId = payload.projectId;
+        if (payload.primaryThreadId) {
+          client.liveThreads.add(payload.primaryThreadId);
+        }
+      }
+
+      const result = await this.commandQueue.enqueueClientCommand(commandId, payload);
+      this.sendFrame(client.ws, {
+        t: "command.ack",
+        commandId,
+        seq: result.seq,
+        ok: true,
+      });
+    } catch (err) {
+      const code =
+        err instanceof OrchestratorError || err instanceof CommandQueueError
+          ? err.code
+          : "COMMAND_FAILED";
+      const message = err instanceof Error ? err.message : String(err);
+      this.sendFrame(client.ws, {
+        t: "command.error",
+        commandId,
+        code,
+        message,
+      });
+    }
+  }
+}

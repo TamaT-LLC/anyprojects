@@ -1,0 +1,83 @@
+#!/usr/bin/env node
+import { startAnyProjectsServer, ServerAlreadyRunningError } from "./server.js";
+
+function parseArgs(argv: readonly string[]): {
+  readonly port?: number;
+  readonly host?: string;
+  readonly dataDir?: string;
+} {
+  let port: number | undefined;
+  let host: string | undefined;
+  let dataDir: string | undefined;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if ((arg === "--port" || arg === "-p") && argv[i + 1]) {
+      const parsed = Number.parseInt(argv[i + 1]!, 10);
+      if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 65535) {
+        port = parsed;
+      }
+      i += 1;
+    } else if (arg === "--host" && argv[i + 1]) {
+      host = argv[i + 1]!;
+      i += 1;
+    } else if (arg === "--data-dir" && argv[i + 1]) {
+      dataDir = argv[i + 1]!;
+      i += 1;
+    }
+  }
+
+  return {
+    ...(port !== undefined ? { port } : {}),
+    ...(host !== undefined ? { host } : {}),
+    ...(dataDir !== undefined ? { dataDir } : {}),
+  };
+}
+
+async function main(): Promise<void> {
+  const args = parseArgs(process.argv.slice(2));
+  const envPort = process.env["ANYPROJECTS_PORT"];
+  const parsedEnvPort =
+    envPort && /^\d+$/.test(envPort) ? Number.parseInt(envPort, 10) : undefined;
+
+  try {
+    const handle = await startAnyProjectsServer({
+      ...(args.host !== undefined ? { host: args.host } : {}),
+      ...(args.port !== undefined
+        ? { port: args.port }
+        : parsedEnvPort !== undefined
+          ? { port: parsedEnvPort }
+          : {}),
+      ...(args.dataDir !== undefined
+        ? { dataDir: args.dataDir }
+        : process.env["ANYPROJECTS_DATA_DIR"] !== undefined
+          ? { dataDir: process.env["ANYPROJECTS_DATA_DIR"] }
+          : {}),
+    });
+
+    process.stdout.write(
+      `[anyprojects] listening on ${handle.wsUrl} (epoch=${handle.epoch}, safeMode=${handle.recoveryReport.safeMode.active})\n`,
+    );
+
+    const onSignal = (signal: NodeJS.Signals) => {
+      process.stdout.write(`[anyprojects] received ${signal}, shutting down...\n`);
+      void handle.shutdown().finally(() => {
+        process.exit(0);
+      });
+    };
+
+    process.once("SIGINT", () => onSignal("SIGINT"));
+    process.once("SIGTERM", () => onSignal("SIGTERM"));
+  } catch (err) {
+    if (err instanceof ServerAlreadyRunningError) {
+      process.stderr.write(`[anyprojects] ${err.message}\n`);
+      process.exit(1);
+    }
+    process.stderr.write(
+      `[anyprojects] fatal startup error: ${err instanceof Error ? err.stack ?? err.message : String(err)}\n`,
+    );
+    process.exit(1);
+  }
+}
+
+void main();

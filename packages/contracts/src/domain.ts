@@ -1,0 +1,186 @@
+import type { EngineErrorKind, EngineId } from "./engines.js";
+
+export type ThreadRole = "coordinator" | "worker";
+
+export type ThreadOrigin = "primary" | "spawned" | "btw" | "fork" | "arena";
+
+export type ThreadStatus =
+  | "idle"
+  | "queued"
+  | "running"
+  | "awaiting_permission"
+  | "reminded"
+  | "needs_input"
+  | "blocked"
+  | "completed"
+  | "failed"
+  | "archived";
+
+export type TurnTriggerKind =
+  | "user"
+  | "inbox"
+  | "handover"
+  | "subscription"
+  | "finish_nudge";
+
+export type TrustLevel = "trusted" | "untrusted";
+
+export type TurnStatus =
+  | "requested"
+  | "dispatched"
+  | "streaming"
+  | "completed"
+  | "failed"
+  | "interrupted";
+
+export type WorkerFinishStatus = "done" | "blocked" | "needs_input";
+
+export type IdempotencyClass = "idempotent" | "at-most-once";
+
+export type MessageRole = "user" | "assistant" | "thought";
+
+export type MessageStatus = "streaming" | "complete" | "interrupted";
+
+export type ToolCallStatus = "running" | "completed" | "failed" | "cancelled";
+
+export type PermissionStatus =
+  | "pending"
+  | "approved"
+  | "denied"
+  | "cancelled"
+  | "expired";
+
+export type PermissionDecision = "approved" | "denied";
+
+export type OutboxStatus =
+  | "pending"
+  | "processing"
+  | "done"
+  | "failed"
+  | "abandoned";
+
+export type OutboxEffectType =
+  | "CREATE_WORKTREE"
+  | "REMOVE_WORKTREE"
+  | "START_TURN"
+  | "RUN_MERGE_TREE";
+
+export type AggregateKind = "project" | "thread" | "turn" | "task" | "context";
+
+export type EngineSessionStatus =
+  | "active"
+  | "superseded"
+  | "expired"
+  | "crashed";
+
+export interface Project {
+  readonly id: string;
+  readonly name: string;
+  readonly defaultCoordinatorEngine: EngineId;
+  readonly defaultWorkerEngine: EngineId;
+  readonly autoFailoverEnabled: boolean;
+  readonly maxConcurrentWorkers: number;
+  readonly maxAutonomousTurns: number;
+  readonly worktreeSetupScript: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface ProjectRepository {
+  readonly id: string;
+  readonly projectId: string;
+  readonly rootPath: string;
+  readonly defaultBaseBranch: string;
+  readonly isPrimary: boolean;
+}
+
+export interface Thread {
+  readonly id: string;
+  readonly projectId: string;
+  readonly role: ThreadRole;
+  readonly origin: ThreadOrigin;
+  readonly arenaGroupId: string | null;
+  readonly parentThreadId: string | null;
+  readonly forkFromSeq: number | null;
+  readonly title: string;
+  readonly preferredEngine: EngineId;
+  readonly preferredModel: string | null;
+  readonly preferredEffort: string | null;
+  readonly status: ThreadStatus;
+  readonly remindAt: number | null;
+  readonly finishSummary: string | null;
+  readonly finishNextSteps: string | null;
+  readonly latestCheckpointSummary: string | null;
+  readonly latestCheckpointRef: string | null;
+  readonly conflictThreadIds: readonly string[];
+  readonly revision: number;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface Turn {
+  readonly id: string;
+  readonly threadId: string;
+  readonly engineSessionId: string | null;
+  readonly triggerKind: TurnTriggerKind;
+  readonly trustLevel: TrustLevel;
+  readonly status: TurnStatus;
+  readonly preambleBlobSha256: string | null;
+  readonly startCheckpointRef: string | null;
+  readonly endCheckpointRef: string | null;
+  readonly errorKind: EngineErrorKind | string | null;
+  readonly errorDetail: string | null;
+  readonly startedAt: number;
+  readonly endedAt: number | null;
+}
+
+export interface Permission {
+  readonly id: string;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly engineGeneration: number;
+  readonly acpRequestId: string;
+  readonly toolName: string;
+  readonly toolKind: string;
+  readonly inputSummary: string;
+  readonly status: PermissionStatus;
+  readonly createdAt: number;
+  readonly resolvedAt: number | null;
+}
+
+export interface MessageItem {
+  readonly kind: "message";
+  readonly id: string;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly role: MessageRole;
+  readonly status: MessageStatus;
+  readonly text: string;
+  readonly ordinal?: number;
+  readonly createdAt?: number;
+}
+
+export interface ToolCallItem {
+  readonly kind: "toolCall";
+  readonly id: string;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly acpToolCallId: string;
+  readonly toolName: string;
+  readonly toolKind: string;
+  readonly status: ToolCallStatus;
+  readonly inputSummary: string;
+  readonly outputBlobSha256: string | null;
+  readonly ordinal?: number;
+  readonly createdAt?: number;
+}
+
+export interface BtwChipItem {
+  readonly kind: "btwChip";
+  readonly id: string;
+  readonly threadId: string;
+  readonly workerThreadId: string;
+  readonly title: string;
+}
+
+export type TimelineItem = MessageItem | ToolCallItem | BtwChipItem;

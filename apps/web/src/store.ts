@@ -1,0 +1,769 @@
+import type {
+  MessageItem,
+  Permission,
+  Project,
+  ProjectRepository,
+  ProjectionOp,
+  SafeModeState,
+  ServerFrame,
+  Thread,
+  TimelineItem,
+  Turn,
+  WorkspaceProjectionSnapshot,
+} from "@anyprojects/contracts";
+import { batch } from "solid-js";
+import { createStore, produce, reconcile } from "solid-js/store";
+
+export type StreamApplyResult =
+  | { readonly action: "noop" }
+  | { readonly action: "append"; readonly suffix: string }
+  | { readonly action: "resubscribe" };
+
+export type OnStreamResult =
+  | StreamApplyResult
+  | { readonly action: "buffered"; readonly suffix: string };
+
+export type OnDeltaResult =
+  | { readonly action: "applied"; readonly seq: number }
+  | { readonly action: "duplicate" }
+  | { readonly action: "gap_resubscribe" };
+
+export interface PendingCommandEntry {
+  readonly commandId: string;
+  readonly type: string;
+  readonly threadId?: string;
+  readonly userMessageId?: string;
+}
+
+export interface CommandErrorNotice {
+  readonly commandId: string;
+  readonly code: string;
+  readonly message: string;
+  readonly timestamp: number;
+}
+
+export interface WorkspaceStoreState {
+  epoch: string | null;
+  seq: number;
+  projectId: string;
+  projects: Record<string, Project>;
+  repositories: Record<string, ProjectRepository>;
+  threads: Record<string, Thread>;
+  turns: Record<string, Turn>;
+  permissions: Record<string, Permission>;
+  timeline: Record<string, string[]>;
+  items: Record<string, TimelineItem>;
+  safeMode: SafeModeState;
+  selectedThreadId: string | null;
+  pendingCommands: Record<string, PendingCommandEntry>;
+  lastError: CommandErrorNotice | null;
+}
+
+export interface WorkspaceStoreCallbacks {
+  readonly resubscribe: () => void;
+  readonly requestBody: (mid: string) => void;
+}
+
+export interface WorkspaceStoreEnv {
+  readonly isDocumentHidden?: () => boolean;
+  readonly scheduleAnimationFrame?: (cb: () => void) => number;
+  readonly cancelAnimationFrame?: (id: number) => void;
+  readonly now?: () => number;
+}
+
+export interface OptimisticUserMessageInput {
+  readonly commandId: string;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly userMessageId: string;
+  readonly text: string;
+}
+
+/**
+ * Idempotent UTF-16 offset stream merger (Invariant I4/I5).
+ * Prevents duplicate rendering or flicker when frames overlap or arrive after completion.
+ */
+export function computeStreamAppend(
+  current: MessageItem | undefined,
+  off: number,
+  chunkText: string,
+): StreamApplyResult {
+  if (!current || current.status !== "streaming") {
+    return { action: "noop" };
+  }
+  const have = current.text.length;
+  if (off > have) {
+    return { action: "resubscribe" };
+  }
+  const suffix = chunkText.slice(have - off);
+  if (suffix.length === 0) {
+    return { action: "noop" };
+  }
+  return { action: "append", suffix };
+}
+
+function cloneRecordValues<T extends object>(
+  record: Readonly<Record<string, T>>,
+): Record<string, T> {
+  const out: Record<string, T> = {};
+  for (const [k, v] of Object.entries(record)) {
+    out[k] = { ...v };
+  }
+  return out;
+}
+
+function cloneThreads(
+  record: Readonly<Record<string, Thread>>,
+): Record<string, Thread> {
+  const out: Record<string, Thread> = {};
+  for (const [k, v] of Object.entries(record)) {
+    out[k] = { ...v, conflictThreadIds: [...v.conflictThreadIds] };
+  }
+  return out;
+}
+
+function cloneTimeline(
+  record: Readonly<Record<string, readonly string[]>>,
+): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const [k, v] of Object.entries(record)) {
+    out[k] = [...v];
+  }
+  return out;
+}
+
+function pickDefaultThreadId(
+  projectId: string,
+  threads: Readonly<Record<string, Thread>>,
+  currentSelected: string | null,
+): string | null {
+  if (currentSelected && threads[currentSelected]?.projectId === projectId) {
+    return currentSelected;
+  }
+  const projectThreads = Object.values(threads).filter(
+    (t) => t.projectId === projectId,
+  );
+  const coordinator = projectThreads.find((t) => t.role === "coordinator");
+  if (coordinator) {
+    return coordinator.id;
+  }
+  return projectThreads[0]?.id ?? null;
+}
+
+function createInitialState(): WorkspaceStoreState {
+  return {
+    epoch: null,
+    seq: 0,
+    projectId: "",
+    projects: {},
+    repositories: {},
+    threads: {},
+    turns: {},
+    permissions: {},
+    timeline: {},
+    items: {},
+    safeMode: { active: false },
+    selectedThreadId: null,
+    pendingCommands: {},
+    lastError: null,
+  };
+}
+
+export function createWorkspaceStore(
+  callbacks: WorkspaceStoreCallbacks,
+  env: WorkspaceStoreEnv = {},
+) {
+  const [state, setState] = createStore<WorkspaceStoreState>(createInitialState());
+
+  const isDocumentHidden =
+    env.isDocumentHidden ??
+    (() => typeof document !== "undefined" && document.hidden);
+
+  const scheduleAnimationFrame =
+    env.scheduleAnimationFrame ??
+    ((cb: () => void) => {
+      if (typeof globalThis.requestAnimationFrame === "function") {
+        return globalThis.requestAnimationFrame(cb);
+      }
+      return globalThis.setTimeout(cb, 16) as unknown as number;
+    });
+
+  const cancelAnimationFrame =
+    env.cancelAnimationFrame ??
+    ((id: number) => {
+      if (typeof globalThis.cancelAnimationFrame === "function") {
+        globalThis.cancelAnimationFrame(id);
+      } else {
+        globalThis.clearTimeout(id);
+      }
+    });
+
+  const now = env.now ?? (() => Date.now());
+
+  // Plain Map for hidden-tab stream coalescing (zero reactive writes while hidden)
+  const hiddenStreamBuffer = new Map<string, string>();
+  let scheduledRafId: number | null = null;
+  // Tracks IDs of messages confirmed by server (distinguishes server-confirmed vs optimistic-only)
+  const confirmedMessageIds = new Set<string>();
+
+  type MutableMessageField = "turnId" | "status" | "text" | "ordinal" | "createdAt";
+
+  function setMessageField<K extends MutableMessageField>(
+    mid: string,
+    field: K,
+    value: MessageItem[K] | ((prev: MessageItem[K]) => MessageItem[K]),
+  ): void {
+    // Narrow to MessageItem store path so ONLY the leaf `items[mid][field]` signal updates
+    const setter = setState as unknown as (
+      key: "items",
+      id: string,
+      prop: K,
+      val: MessageItem[K] | ((prev: MessageItem[K]) => MessageItem[K]),
+    ) => void;
+    setter("items", mid, field, value);
+  }
+
+  function appendMessageText(mid: string, suffix: string): void {
+    setMessageField(mid, "text", (prev) => prev + suffix);
+  }
+
+  function clearHiddenBuffer(): void {
+    hiddenStreamBuffer.clear();
+    if (scheduledRafId !== null) {
+      cancelAnimationFrame(scheduledRafId);
+      scheduledRafId = null;
+    }
+  }
+
+  function flushHiddenBuffer(): number {
+    if (scheduledRafId !== null) {
+      cancelAnimationFrame(scheduledRafId);
+      scheduledRafId = null;
+    }
+    if (hiddenStreamBuffer.size === 0) {
+      return 0;
+    }
+    const entries = Array.from(hiddenStreamBuffer.entries());
+    hiddenStreamBuffer.clear();
+    let flushedCount = 0;
+
+    batch(() => {
+      for (const [mid, bufferedText] of entries) {
+        if (bufferedText.length === 0) {
+          continue;
+        }
+        const existing = state.items[mid];
+        if (!existing || existing.kind !== "message" || existing.status !== "streaming") {
+          continue;
+        }
+        appendMessageText(mid, bufferedText);
+        flushedCount += 1;
+      }
+    });
+
+    return flushedCount;
+  }
+
+  function ensureRafFlushScheduled(): void {
+    if (scheduledRafId !== null) {
+      return;
+    }
+    scheduledRafId = scheduleAnimationFrame(() => {
+      scheduledRafId = null;
+      flushHiddenBuffer();
+    });
+  }
+
+  function ensureTimelineContains(threadId: string, itemId: string): void {
+    const existingList = state.timeline[threadId];
+    if (!existingList) {
+      setState("timeline", threadId, [itemId]);
+      return;
+    }
+    if (!existingList.includes(itemId)) {
+      setState("timeline", threadId, existingList.length, itemId);
+    }
+  }
+
+  function removeOptimisticCommandForMessage(messageId: string): void {
+    const matchingCmdIds = Object.values(state.pendingCommands)
+      .filter((entry) => entry.userMessageId === messageId)
+      .map((entry) => entry.commandId);
+    if (matchingCmdIds.length === 0) {
+      return;
+    }
+    setState(
+      "pendingCommands",
+      produce((draft) => {
+        for (const cmdId of matchingCmdIds) {
+          delete draft[cmdId];
+        }
+      }),
+    );
+  }
+
+  function applyOp(op: ProjectionOp): void {
+    switch (op.op) {
+      case "message.started": {
+        confirmedMessageIds.add(op.item.id);
+        const existing = state.items[op.item.id];
+        if (existing && existing.kind === "message") {
+          // Atomic merge with optimistic client ULID user message (zero duplicate / zero flicker)
+          if (existing.turnId !== op.item.turnId) {
+            setMessageField(op.item.id, "turnId", op.item.turnId);
+          }
+          if (existing.status !== op.item.status) {
+            setMessageField(op.item.id, "status", op.item.status);
+          }
+          if (existing.text !== op.item.text) {
+            setMessageField(op.item.id, "text", op.item.text);
+          }
+          if (op.item.ordinal !== undefined && existing.ordinal !== op.item.ordinal) {
+            setMessageField(op.item.id, "ordinal", op.item.ordinal);
+          }
+          if (op.item.createdAt !== undefined && existing.createdAt !== op.item.createdAt) {
+            setMessageField(op.item.id, "createdAt", op.item.createdAt);
+          }
+        } else {
+          setState("items", op.item.id, { ...op.item });
+        }
+        ensureTimelineContains(op.item.threadId, op.item.id);
+        removeOptimisticCommandForMessage(op.item.id);
+        break;
+      }
+
+      case "message.completed": {
+        confirmedMessageIds.add(op.id);
+        const existing = state.items[op.id];
+        if (!existing || existing.kind !== "message") {
+          callbacks.requestBody(op.id);
+          break;
+        }
+        const lengthMatches = existing.text.length === op.len;
+        // Zero-flicker invariant: NEVER touch `text` when length matches; only flip `status`.
+        if (existing.status !== "complete") {
+          setMessageField(op.id, "status", "complete");
+        }
+        if (!lengthMatches) {
+          callbacks.requestBody(op.id);
+        }
+        break;
+      }
+
+      case "message.interrupted": {
+        confirmedMessageIds.add(op.id);
+        const existing = state.items[op.id];
+        if (existing && existing.kind === "message") {
+          if (existing.text !== op.text) {
+            setMessageField(op.id, "text", op.text);
+          }
+          if (existing.status !== "interrupted") {
+            setMessageField(op.id, "status", "interrupted");
+          }
+        }
+        break;
+      }
+
+      case "btw.spawned": {
+        setState("items", op.chip.id, { ...op.chip });
+        ensureTimelineContains(op.chip.threadId, op.chip.id);
+        break;
+      }
+
+      case "project.upserted": {
+        setState("projects", op.project.id, { ...op.project });
+        if (op.repository) {
+          setState("repositories", op.repository.id, { ...op.repository });
+        }
+        if (state.projectId === "") {
+          setState("projectId", op.project.id);
+        }
+        break;
+      }
+
+      case "thread.upserted": {
+        setState("threads", op.thread.id, {
+          ...op.thread,
+          conflictThreadIds: [...op.thread.conflictThreadIds],
+        });
+        if (!state.timeline[op.thread.id]) {
+          setState("timeline", op.thread.id, []);
+        }
+        if (
+          state.selectedThreadId === null &&
+          (state.projectId === "" || op.thread.projectId === state.projectId)
+        ) {
+          setState("selectedThreadId", op.thread.id);
+        }
+        break;
+      }
+
+      case "turn.upserted": {
+        setState("turns", op.turn.id, { ...op.turn });
+        break;
+      }
+
+      case "toolCall.upserted": {
+        setState("items", op.item.id, { ...op.item });
+        ensureTimelineContains(op.item.threadId, op.item.id);
+        break;
+      }
+
+      case "permission.upserted": {
+        setState("permissions", op.permission.id, { ...op.permission });
+        break;
+      }
+
+      case "safeMode.changed": {
+        const nextSafeMode: SafeModeState =
+          op.reason !== undefined
+            ? { active: op.active, reason: op.reason }
+            : { active: op.active };
+        setState("safeMode", nextSafeMode);
+        break;
+      }
+    }
+  }
+
+  function onSnapshot(
+    frame: Extract<ServerFrame, { t: "snapshot" }>,
+  ): { readonly reset: boolean } {
+    clearHiddenBuffer();
+
+    const snap: WorkspaceProjectionSnapshot = frame.state;
+    const sameEpoch = state.epoch !== null && state.epoch === frame.epoch;
+    const isEpochReset = state.epoch !== null && state.epoch !== frame.epoch;
+
+    const nextProjects = cloneRecordValues(snap.projects);
+    const nextRepositories = cloneRecordValues(snap.repositories);
+    const nextThreads = cloneThreads(snap.threads);
+    const nextTurns = cloneRecordValues(snap.turns);
+    const nextPermissions = cloneRecordValues(snap.permissions);
+    const nextTimeline = cloneTimeline(snap.timeline);
+    const nextItems = cloneRecordValues(snap.items);
+    const nextSafeMode: SafeModeState = snap.safeMode
+      ? snap.safeMode.reason !== undefined
+        ? { active: snap.safeMode.active, reason: snap.safeMode.reason }
+        : { active: snap.safeMode.active }
+      : { active: false };
+
+    confirmedMessageIds.clear();
+    for (const item of Object.values(nextItems)) {
+      if (item.kind === "message") {
+        confirmedMessageIds.add(item.id);
+      }
+    }
+
+    // If same epoch, retain any still-in-flight optimistic user messages not yet in snapshot
+    if (sameEpoch) {
+      for (const pending of Object.values(state.pendingCommands)) {
+        if (
+          pending.userMessageId &&
+          pending.threadId &&
+          !nextItems[pending.userMessageId]
+        ) {
+          const existingItem = state.items[pending.userMessageId];
+          if (existingItem && existingItem.kind === "message") {
+            nextItems[pending.userMessageId] = { ...existingItem };
+            const list = nextTimeline[pending.threadId] ?? [];
+            if (!list.includes(pending.userMessageId)) {
+              list.push(pending.userMessageId);
+            }
+            nextTimeline[pending.threadId] = list;
+          }
+        }
+      }
+    }
+
+    const nextSelectedThread = pickDefaultThreadId(
+      snap.projectId,
+      nextThreads,
+      isEpochReset ? null : state.selectedThreadId,
+    );
+
+    batch(() => {
+      setState("epoch", frame.epoch);
+      setState("seq", frame.seq);
+      setState("projectId", snap.projectId);
+
+      // When epoch matches, use reconcile with merge: true to preserve stable references & zero flicker.
+      // When epoch changes, reset cleanly (merge: false) and clear stale pending commands/errors.
+      const reconcileOpts = { merge: sameEpoch };
+      setState("projects", reconcile(nextProjects, reconcileOpts));
+      setState("repositories", reconcile(nextRepositories, reconcileOpts));
+      setState("threads", reconcile(nextThreads, reconcileOpts));
+      setState("turns", reconcile(nextTurns, reconcileOpts));
+      setState("permissions", reconcile(nextPermissions, reconcileOpts));
+      setState("timeline", reconcile(nextTimeline, reconcileOpts));
+      setState("items", reconcile(nextItems, reconcileOpts));
+      setState("safeMode", reconcile(nextSafeMode, reconcileOpts));
+      setState("selectedThreadId", nextSelectedThread);
+
+      if (isEpochReset) {
+        setState("pendingCommands", reconcile({}, { merge: false }));
+        setState("lastError", null);
+      }
+    });
+
+    return { reset: isEpochReset };
+  }
+
+  function onDelta(
+    frame: Extract<ServerFrame, { t: "delta" }>,
+  ): OnDeltaResult {
+    // Always flush any hidden-tab buffered stream text BEFORE applying durable ops
+    // so message.completed checks against the true accumulated length.
+    flushHiddenBuffer();
+
+    if (frame.seq <= state.seq) {
+      return { action: "duplicate" };
+    }
+    if (frame.prevSeq !== state.seq) {
+      callbacks.resubscribe();
+      return { action: "gap_resubscribe" };
+    }
+
+    batch(() => {
+      for (const op of frame.ops) {
+        applyOp(op);
+      }
+      setState("seq", frame.seq);
+    });
+
+    return { action: "applied", seq: frame.seq };
+  }
+
+  function onStream(
+    frame: Extract<ServerFrame, { t: "stream" }>,
+  ): OnStreamResult {
+    const existing = state.items[frame.mid];
+    if (!existing || existing.kind !== "message" || existing.status !== "streaming") {
+      return { action: "noop" };
+    }
+
+    if (isDocumentHidden()) {
+      const buffered = hiddenStreamBuffer.get(frame.mid) ?? "";
+      const effectiveLen = existing.text.length + buffered.length;
+      if (frame.off > effectiveLen) {
+        hiddenStreamBuffer.delete(frame.mid);
+        callbacks.resubscribe();
+        return { action: "resubscribe" };
+      }
+      const suffix = frame.text.slice(effectiveLen - frame.off);
+      if (suffix.length === 0) {
+        return { action: "noop" };
+      }
+      hiddenStreamBuffer.set(frame.mid, buffered + suffix);
+      ensureRafFlushScheduled();
+      return { action: "buffered", suffix };
+    }
+
+    // Flush any previously hidden buffer first so offsets stay contiguous
+    if (hiddenStreamBuffer.size > 0) {
+      flushHiddenBuffer();
+    }
+
+    const current = state.items[frame.mid];
+    const message = current && current.kind === "message" ? current : undefined;
+    const result = computeStreamAppend(message, frame.off, frame.text);
+
+    if (result.action === "resubscribe") {
+      callbacks.resubscribe();
+      return result;
+    }
+
+    if (result.action === "append") {
+      appendMessageText(frame.mid, result.suffix);
+    }
+
+    return result;
+  }
+
+  function onStreamReset(
+    frame: Extract<ServerFrame, { t: "stream.reset" }>,
+  ): void {
+    hiddenStreamBuffer.delete(frame.mid);
+    const existing = state.items[frame.mid];
+    if (!existing || existing.kind !== "message" || existing.status !== "streaming") {
+      return;
+    }
+    if (existing.text !== frame.text) {
+      setMessageField(frame.mid, "text", frame.text);
+    }
+  }
+
+  function onBody(frame: Extract<ServerFrame, { t: "body" }>): void {
+    hiddenStreamBuffer.delete(frame.mid);
+    const existing = state.items[frame.mid];
+    if (!existing || existing.kind !== "message") {
+      return;
+    }
+    if (existing.text !== frame.text) {
+      setMessageField(frame.mid, "text", frame.text);
+    }
+  }
+
+  function onCommandAck(
+    frame: Extract<ServerFrame, { t: "command.ack" }>,
+  ): void {
+    const pending = state.pendingCommands[frame.commandId];
+    if (!pending) {
+      return;
+    }
+    batch(() => {
+      if (pending.userMessageId) {
+        confirmedMessageIds.add(pending.userMessageId);
+      }
+      setState(
+        "pendingCommands",
+        produce((draft) => {
+          delete draft[frame.commandId];
+        }),
+      );
+      if (state.lastError?.commandId === frame.commandId) {
+        setState("lastError", null);
+      }
+    });
+  }
+
+  function onCommandError(
+    frame: Extract<ServerFrame, { t: "command.error" }>,
+  ): void {
+    const pending = state.pendingCommands[frame.commandId];
+    batch(() => {
+      if (pending) {
+        setState(
+          "pendingCommands",
+          produce((draft) => {
+            delete draft[frame.commandId];
+          }),
+        );
+        // Roll back unconfirmed optimistic user message on command rejection
+        if (
+          pending.userMessageId &&
+          pending.threadId &&
+          !confirmedMessageIds.has(pending.userMessageId)
+        ) {
+          const mid = pending.userMessageId;
+          const tid = pending.threadId;
+          setState(
+            "timeline",
+            tid,
+            (list) => (list ? list.filter((id) => id !== mid) : []),
+          );
+          setState(
+            "items",
+            produce((draft) => {
+              delete draft[mid];
+            }),
+          );
+        }
+      }
+      setState("lastError", {
+        commandId: frame.commandId,
+        code: frame.code,
+        message: frame.message,
+        timestamp: now(),
+      });
+    });
+  }
+
+  function applyFrame(frame: ServerFrame): void {
+    switch (frame.t) {
+      case "snapshot":
+        onSnapshot(frame);
+        break;
+      case "delta":
+        onDelta(frame);
+        break;
+      case "stream":
+        onStream(frame);
+        break;
+      case "stream.reset":
+        onStreamReset(frame);
+        break;
+      case "body":
+        onBody(frame);
+        break;
+      case "command.ack":
+        onCommandAck(frame);
+        break;
+      case "command.error":
+        onCommandError(frame);
+        break;
+    }
+  }
+
+  function addOptimisticUserMessage(input: OptimisticUserMessageInput): void {
+    batch(() => {
+      const optimisticItem: MessageItem = {
+        kind: "message",
+        id: input.userMessageId,
+        threadId: input.threadId,
+        turnId: input.turnId,
+        role: "user",
+        status: "complete",
+        text: input.text,
+        createdAt: now(),
+      };
+      setState("items", input.userMessageId, optimisticItem);
+      ensureTimelineContains(input.threadId, input.userMessageId);
+      setState("pendingCommands", input.commandId, {
+        commandId: input.commandId,
+        type: "SendPrompt",
+        threadId: input.threadId,
+        userMessageId: input.userMessageId,
+      });
+    });
+  }
+
+  function trackPendingCommand(entry: PendingCommandEntry): void {
+    setState("pendingCommands", entry.commandId, entry);
+  }
+
+  function selectThread(threadId: string | null): void {
+    setState("selectedThreadId", threadId);
+  }
+
+  function selectProject(projectId: string): void {
+    batch(() => {
+      setState("projectId", projectId);
+      const nextThread = pickDefaultThreadId(projectId, state.threads, null);
+      setState("selectedThreadId", nextThread);
+    });
+  }
+
+  function clearError(): void {
+    setState("lastError", null);
+  }
+
+  function getHiddenBufferSize(): number {
+    return hiddenStreamBuffer.size;
+  }
+
+  function dispose(): void {
+    clearHiddenBuffer();
+  }
+
+  return {
+    state,
+    applyFrame,
+    onSnapshot,
+    onDelta,
+    onStream,
+    onStreamReset,
+    onBody,
+    onCommandAck,
+    onCommandError,
+    addOptimisticUserMessage,
+    trackPendingCommand,
+    selectThread,
+    selectProject,
+    clearError,
+    flushHiddenBuffer,
+    getHiddenBufferSize,
+    dispose,
+  };
+}
+
+export type WorkspaceStore = ReturnType<typeof createWorkspaceStore>;

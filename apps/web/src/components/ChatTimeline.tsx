@@ -1,0 +1,444 @@
+import {
+  ALL_ENGINE_IDS,
+  type EngineId,
+  type MessageItem,
+  type SafeModeState,
+  type Thread,
+  type TimelineItem,
+  type ToolCallItem,
+  type Turn,
+} from "@anyprojects/contracts";
+import {
+  For,
+  Match,
+  Show,
+  Switch,
+  createEffect,
+  createSignal,
+} from "solid-js";
+import type { CommandErrorNotice } from "../store.js";
+import {
+  ENGINE_META,
+  EngineBadge,
+  ToolCallStatusBadge,
+  TurnStatusPill,
+} from "./EngineBadge.js";
+import { MarkdownRenderer } from "./MarkdownRenderer.js";
+
+export interface ChatTimelineProps {
+  readonly thread: Thread | undefined;
+  readonly activeTurn: Turn | undefined;
+  readonly itemIds: readonly string[];
+  readonly items: Readonly<Record<string, TimelineItem>>;
+  readonly pendingMessageIds: ReadonlySet<string>;
+  readonly safeMode: SafeModeState;
+  readonly lastError: CommandErrorNotice | null;
+  readonly isConnected: boolean;
+  readonly onSendPrompt: (text: string) => void;
+  readonly onCancelTurn: (turnId: string) => void;
+  readonly onSwitchEngine: (engine: EngineId) => void;
+  readonly onSelectThread: (threadId: string) => void;
+  readonly onDismissError: () => void;
+}
+
+function MessageCard(props: {
+  item: MessageItem;
+  isPendingAck: boolean;
+}) {
+  const isUser = () => props.item.role === "user";
+  const isThought = () => props.item.role === "thought";
+
+  return (
+    <Show
+      when={!isThought()}
+      fallback={
+        <div class="my-1.5 rounded-lg border border-zinc-800/70 bg-zinc-900/40 px-3.5 py-2.5">
+          <div class="mb-1 flex items-center gap-2 text-[11px] font-mono text-zinc-500">
+            <span>Thought</span>
+            <Show when={props.item.status === "streaming"}>
+              <span class="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" />
+            </Show>
+          </div>
+          <div class="text-[12.5px] leading-relaxed text-zinc-400 whitespace-pre-wrap break-words">
+            {props.item.text}
+          </div>
+        </div>
+      }
+    >
+      <div
+        class={`rounded-xl border px-4 py-3 ${
+          isUser()
+            ? "ml-10 border-sky-500/25 bg-sky-950/25"
+            : "mr-4 border-zinc-800/80 bg-zinc-900/60"
+        }`}
+      >
+        <div class="mb-1.5 flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <span
+              class={`text-[11px] font-semibold uppercase tracking-wider ${
+                isUser() ? "text-sky-300" : "text-zinc-300"
+              }`}
+            >
+              {isUser() ? "You" : "Agent"}
+            </span>
+            <Show when={props.isPendingAck}>
+              <span class="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                sending…
+              </span>
+            </Show>
+            <Show when={props.item.status === "streaming"}>
+              <span class="inline-flex items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+                <span class="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" />
+                streaming
+              </span>
+            </Show>
+            <Show when={props.item.status === "interrupted"}>
+              <span class="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+                interrupted
+              </span>
+            </Show>
+          </div>
+          <span class="font-mono text-[10px] text-zinc-600">
+            {props.item.id.slice(-6)}
+          </span>
+        </div>
+
+        {/* Single text field rendered identically during streaming & after completion */}
+        <MarkdownRenderer text={props.item.text} />
+      </div>
+    </Show>
+  );
+}
+
+function ToolCallCard(props: { item: ToolCallItem }) {
+  return (
+    <div class="my-1.5 mr-4 rounded-lg border border-zinc-800/90 bg-zinc-950/80 px-3.5 py-2.5">
+      <div class="flex items-center justify-between gap-2">
+        <div class="flex items-center gap-2 min-w-0">
+          <span class="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+            {props.item.toolKind}
+          </span>
+          <span class="truncate font-mono text-[12px] font-medium text-zinc-200">
+            {props.item.toolName}
+          </span>
+        </div>
+        <ToolCallStatusBadge status={props.item.status} />
+      </div>
+      <Show when={props.item.inputSummary.length > 0}>
+        <div class="mt-1.5 rounded bg-zinc-900/90 px-2.5 py-1.5 font-mono text-[11.5px] text-zinc-400 break-all">
+          {props.item.inputSummary}
+        </div>
+      </Show>
+    </div>
+  );
+}
+
+export function ChatTimeline(props: ChatTimelineProps) {
+  const [draft, setDraft] = createSignal("");
+  let scrollContainer: HTMLDivElement | undefined;
+  let stickToBottom = true;
+
+  const isTurnActive = () => {
+    const status = props.activeTurn?.status;
+    return status === "requested" || status === "dispatched" || status === "streaming";
+  };
+
+  const handleScroll = () => {
+    if (!scrollContainer) {
+      return;
+    }
+    const distanceFromBottom =
+      scrollContainer.scrollHeight -
+      scrollContainer.scrollTop -
+      scrollContainer.clientHeight;
+    stickToBottom = distanceFromBottom < 80;
+  };
+
+  // Auto-scroll gently when new items or tail text append while anchored near bottom
+  createEffect(() => {
+    const ids = props.itemIds;
+    const lastId = ids[ids.length - 1];
+    const lastItem = lastId ? props.items[lastId] : undefined;
+    // Track last item's text length so streaming keeps scroll pinned when sticky
+    if (lastItem && lastItem.kind === "message") {
+      void lastItem.text.length;
+    }
+    if (stickToBottom && scrollContainer) {
+      scrollContainer.scrollTop = scrollContainer.scrollHeight;
+    }
+  });
+
+  const submitPrompt = () => {
+    const text = draft().trim();
+    if (!text || !props.thread || !props.isConnected) {
+      return;
+    }
+    props.onSendPrompt(text);
+    setDraft("");
+    stickToBottom = true;
+  };
+
+  const handleKeyDown = (ev: KeyboardEvent) => {
+    if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
+      ev.preventDefault();
+      submitPrompt();
+    }
+  };
+
+  return (
+    <main class="flex h-full min-w-0 flex-1 flex-col bg-zinc-950">
+      {/* Safe Mode Alert Banner */}
+      <Show when={props.safeMode.active}>
+        <div class="flex items-center justify-between border-b border-amber-500/30 bg-amber-950/50 px-4 py-2 text-[12px] text-amber-200">
+          <div class="flex items-center gap-2">
+            <span class="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-amber-300">
+              Safe Mode
+            </span>
+            <span>
+              {props.safeMode.reason ??
+                "Crash-loop detected; autonomous outbox workers and subscriptions are paused."}
+            </span>
+          </div>
+        </div>
+      </Show>
+
+      {/* Command Error Banner */}
+      <Show when={props.lastError}>
+        {(err) => (
+          <div class="flex items-center justify-between border-b border-rose-500/30 bg-rose-950/40 px-4 py-2 text-[12px] text-rose-200">
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="rounded bg-rose-500/20 px-1.5 py-0.5 font-mono text-[10px] uppercase text-rose-300">
+                {err().code}
+              </span>
+              <span class="truncate">{err().message}</span>
+            </div>
+            <button
+              type="button"
+              onClick={props.onDismissError}
+              class="ml-3 shrink-0 rounded px-1.5 py-0.5 text-[11px] text-rose-300 hover:bg-rose-900/50"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+      </Show>
+
+      {/* Center Header */}
+      <header class="flex h-12 shrink-0 items-center justify-between border-b border-zinc-800/90 px-4">
+        <Show
+          when={props.thread}
+          fallback={
+            <div class="text-[13px] text-zinc-500">
+              Select or create a project to start a session
+            </div>
+          }
+        >
+          {(t) => (
+            <>
+              <div class="flex min-w-0 items-center gap-2.5">
+                <h1 class="truncate text-[13.5px] font-semibold text-zinc-100">
+                  {t().title}
+                </h1>
+                <span class="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] uppercase text-zinc-400">
+                  {t().role}
+                </span>
+                <EngineBadge engine={t().preferredEngine} />
+                <Show when={props.activeTurn}>
+                  {(turn) => <TurnStatusPill status={turn().status} />}
+                </Show>
+              </div>
+
+              <div class="flex items-center gap-2">
+                <select
+                  aria-label="Switch Thread Engine"
+                  value={t().preferredEngine}
+                  disabled={!props.isConnected}
+                  onChange={(ev) =>
+                    props.onSwitchEngine(ev.currentTarget.value as EngineId)
+                  }
+                  class="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11.5px] text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50"
+                >
+                  <For each={ALL_ENGINE_IDS}>
+                    {(id) => <option value={id}>{ENGINE_META[id].label}</option>}
+                  </For>
+                </select>
+
+                <Show when={isTurnActive() && props.activeTurn}>
+                  {(turn) => (
+                    <button
+                      type="button"
+                      onClick={() => props.onCancelTurn(turn().id)}
+                      class="rounded-md border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11.5px] font-medium text-rose-200 hover:bg-rose-500/25"
+                    >
+                      Stop Turn
+                    </button>
+                  )}
+                </Show>
+              </div>
+            </>
+          )}
+        </Show>
+      </header>
+
+      {/* Timeline Body */}
+      <div
+        ref={scrollContainer}
+        onScroll={handleScroll}
+        class="ap-scroll flex-1 overflow-y-auto px-5 py-4"
+      >
+        <Show
+          when={props.thread}
+          fallback={
+            <div class="flex h-full flex-col items-center justify-center text-center">
+              <div class="max-w-sm space-y-2">
+                <div class="text-sm font-medium text-zinc-300">
+                  Local-First Multi-Agent Control Plane
+                </div>
+                <p class="text-[12.5px] leading-relaxed text-zinc-500">
+                  Create a project in the left pane to coordinate Claude Code and
+                  OpenAI Codex over ACP with zero-flicker streaming and explicit
+                  permission control.
+                </p>
+              </div>
+            </div>
+          }
+        >
+          <Show
+            when={props.itemIds.length > 0}
+            fallback={
+              <div class="flex h-full flex-col items-center justify-center text-center">
+                <div class="max-w-md space-y-1.5">
+                  <p class="text-[13px] font-medium text-zinc-300">
+                    Ready on {props.thread ? ENGINE_META[props.thread.preferredEngine].label : ""}
+                  </p>
+                  <p class="text-[12px] text-zinc-500">
+                    Send a prompt below to dispatch a turn. Switch engines anytime
+                    from the header or composer.
+                  </p>
+                </div>
+              </div>
+            }
+          >
+            <div class="mx-auto flex max-w-3xl flex-col gap-3">
+              <For each={props.itemIds}>
+                {(itemId) => {
+                  const item = () => props.items[itemId];
+                  return (
+                    <Show when={item()}>
+                      {(resolved) => (
+                        <Switch>
+                          <Match when={resolved().kind === "message" && resolved()}>
+                            {(msg) => (
+                              <MessageCard
+                                item={msg() as MessageItem}
+                                isPendingAck={props.pendingMessageIds.has(itemId)}
+                              />
+                            )}
+                          </Match>
+                          <Match when={resolved().kind === "toolCall" && resolved()}>
+                            {(tc) => <ToolCallCard item={tc() as ToolCallItem} />}
+                          </Match>
+                          <Match when={resolved().kind === "btwChip" && resolved()}>
+                            {(chip) => (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const c = chip();
+                                  if (c.kind === "btwChip") {
+                                    props.onSelectThread(c.workerThreadId);
+                                  }
+                                }}
+                                class="inline-flex w-fit items-center gap-2 rounded-full border border-indigo-500/30 bg-indigo-500/10 px-3 py-1 text-[12px] text-indigo-200 hover:bg-indigo-500/20"
+                              >
+                                <span class="font-mono text-[10px] uppercase text-indigo-400">
+                                  /btw
+                                </span>
+                                <span>
+                                  {chip().kind === "btwChip"
+                                    ? (chip() as Extract<TimelineItem, { kind: "btwChip" }>).title
+                                    : ""}
+                                </span>
+                                <span class="text-indigo-400">→</span>
+                              </button>
+                            )}
+                          </Match>
+                        </Switch>
+                      )}
+                    </Show>
+                  );
+                }}
+              </For>
+            </div>
+          </Show>
+        </Show>
+      </div>
+
+      {/* Composer */}
+      <div class="shrink-0 border-t border-zinc-800/90 bg-zinc-950/95 px-4 py-3">
+        <div class="mx-auto max-w-3xl rounded-xl border border-zinc-800 bg-zinc-900/70 focus-within:border-sky-500/60">
+          <textarea
+            rows={3}
+            disabled={!props.thread || !props.isConnected}
+            value={draft()}
+            onInput={(ev) => setDraft(ev.currentTarget.value)}
+            onKeyDown={handleKeyDown}
+            placeholder={
+              !props.isConnected
+                ? "Waiting for daemon connection…"
+                : props.thread
+                  ? `Message ${ENGINE_META[props.thread.preferredEngine].label}… (Enter to send, Shift+Enter for newline)`
+                  : "Select a thread to start…"
+            }
+            class="w-full resize-none bg-transparent px-3.5 pt-3 pb-2 text-[13px] text-zinc-100 placeholder-zinc-500 outline-none disabled:opacity-50"
+          />
+
+          <div class="flex items-center justify-between border-t border-zinc-800/70 px-3 py-2">
+            <div class="flex items-center gap-1.5">
+              <Show when={props.thread}>
+                {(t) => (
+                  <div class="flex items-center gap-1">
+                    <For each={["claude", "codex"] as const}>
+                      {(eng) => {
+                        const active = () => t().preferredEngine === eng;
+                        return (
+                          <button
+                            type="button"
+                            disabled={!props.isConnected}
+                            onClick={() => props.onSwitchEngine(eng)}
+                            class={`rounded-md px-2 py-1 font-mono text-[11px] transition-colors ${
+                              active()
+                                ? ENGINE_META[eng].badgeClass
+                                : "border border-transparent text-zinc-500 hover:bg-zinc-800 hover:text-zinc-300"
+                            }`}
+                          >
+                            {ENGINE_META[eng].shortLabel}
+                          </button>
+                        );
+                      }}
+                    </For>
+                  </div>
+                )}
+              </Show>
+            </div>
+
+            <div class="flex items-center gap-2">
+              <span class="hidden text-[11px] text-zinc-600 sm:inline">
+                Enter ↵
+              </span>
+              <button
+                type="button"
+                disabled={
+                  !props.thread || !props.isConnected || draft().trim().length === 0
+                }
+                onClick={submitPrompt}
+                class="rounded-lg bg-sky-600 px-3.5 py-1.5 text-[12px] font-semibold text-white transition-colors hover:bg-sky-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
+              >
+                Send
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+  );
+}

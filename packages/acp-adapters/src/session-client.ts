@@ -1,0 +1,1675 @@
+import { type ChildProcess, spawn } from "node:child_process";
+import { createInterface, type Interface as ReadlineInterface } from "node:readline";
+import type { EngineCaps, EngineErrorKind, EngineId } from "@anyprojects/contracts";
+import { deriveEngineCaps } from "./caps.js";
+import { type EngineSpawnSpec, getDefaultEngineSpawnSpec } from "./specs.js";
+import { classifyAcpStdoutLine, DiagnosticRingBuffer } from "./transport-filter.js";
+
+const JSON_RPC_METHOD_NOT_FOUND = -32601;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 3_000;
+const MAX_STDERR_CHARS = 64 * 1024;
+
+export type AcpProcessSpawner = (
+  spec: EngineSpawnSpec,
+  env: NodeJS.ProcessEnv,
+  cwd: string,
+) => ChildProcess;
+
+export interface McpServerEnvVar {
+  readonly name: string;
+  readonly value: string;
+}
+
+export interface McpServerStdioConfig {
+  readonly name: string;
+  readonly command: string;
+  readonly args?: readonly string[];
+  readonly env?: Readonly<Record<string, string>> | readonly McpServerEnvVar[];
+}
+
+export type AcpContentBlock =
+  | { readonly type: "text"; readonly text: string }
+  | { readonly type: string; readonly [key: string]: unknown };
+
+export interface AcpSystemPrompt {
+  readonly mode: "append" | "override";
+  readonly content: readonly AcpContentBlock[];
+}
+
+export type AcpStopReason =
+  | "end_turn"
+  | "max_tokens"
+  | "max_turn_requests"
+  | "refusal"
+  | "cancelled"
+  | (string & {});
+
+export type AcpToolKind =
+  | "read"
+  | "edit"
+  | "delete"
+  | "move"
+  | "search"
+  | "execute"
+  | "think"
+  | "fetch"
+  | "switch_mode"
+  | "other"
+  | (string & {});
+
+export type AcpToolCallStatus =
+  | "pending"
+  | "in_progress"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | (string & {});
+
+export type AcpTerminalToolCallStatus = "completed" | "failed" | "cancelled";
+
+export interface AcpPermissionOption {
+  readonly optionId: string;
+  readonly name: string;
+  readonly kind:
+    | "allow_once"
+    | "allow_always"
+    | "reject_once"
+    | "reject_always"
+    | (string & {});
+}
+
+export interface AcpUsageCost {
+  readonly amount: number;
+  readonly currency: string;
+}
+
+export type AcpSessionEvent =
+  | {
+      readonly type: "TextDelta";
+      readonly sessionId: string;
+      readonly text: string;
+    }
+  | {
+      readonly type: "ThoughtDelta";
+      readonly sessionId: string;
+      readonly text: string;
+    }
+  | {
+      readonly type: "ToolCallStarted";
+      readonly sessionId: string;
+      readonly toolCallId: string;
+      readonly toolName: string;
+      readonly title: string;
+      readonly toolKind: AcpToolKind;
+      readonly status: AcpToolCallStatus;
+      readonly rawInput?: unknown;
+      readonly locations?: readonly unknown[];
+    }
+  | {
+      readonly type: "ToolCallUpdated";
+      readonly sessionId: string;
+      readonly toolCallId: string;
+      readonly toolName?: string;
+      readonly title?: string;
+      readonly toolKind?: AcpToolKind;
+      readonly status?: AcpToolCallStatus;
+      readonly rawInput?: unknown;
+      readonly rawOutput?: unknown;
+      readonly content?: readonly unknown[];
+      readonly locations?: readonly unknown[];
+    }
+  | {
+      readonly type: "ToolCallCompleted";
+      readonly sessionId: string;
+      readonly toolCallId: string;
+      readonly toolName?: string;
+      readonly title?: string;
+      readonly toolKind?: AcpToolKind;
+      readonly status: AcpTerminalToolCallStatus;
+      readonly rawOutput?: unknown;
+      readonly content?: readonly unknown[];
+    }
+  | {
+      readonly type: "PermissionRequested";
+      readonly requestId: string;
+      readonly sessionId: string;
+      readonly toolCallId: string;
+      readonly toolName: string;
+      readonly title: string;
+      readonly toolKind: AcpToolKind;
+      readonly rawInput?: unknown;
+      readonly options: readonly AcpPermissionOption[];
+    }
+  | {
+      readonly type: "TurnEnded";
+      readonly sessionId: string;
+      readonly stopReason: AcpStopReason;
+    }
+  | {
+      readonly type: "UsageUpdated";
+      readonly sessionId: string;
+      readonly used: number;
+      readonly size: number;
+      readonly cost?: AcpUsageCost;
+    }
+  | {
+      readonly type: "ExtNotification";
+      readonly engine: EngineId;
+      readonly method: string;
+      readonly params: unknown;
+    };
+
+export type PermissionResolution =
+  | {
+      readonly decision: "approve" | "approved";
+      readonly optionId?: string;
+      readonly always?: boolean;
+    }
+  | {
+      readonly decision: "deny" | "denied";
+      readonly optionId?: string;
+      readonly always?: boolean;
+    }
+  | { readonly decision: "cancel" | "cancelled" }
+  | { readonly outcome: "selected"; readonly optionId: string }
+  | { readonly outcome: "cancelled" };
+
+export interface AcpErrorDetails {
+  readonly engine: EngineId;
+  readonly message: string;
+  readonly stderr?: string;
+  readonly exitCode?: number | null;
+  readonly signal?: NodeJS.Signals | null;
+  readonly rpcCode?: number;
+  readonly rpcData?: unknown;
+  readonly cause?: unknown;
+}
+
+export abstract class AcpEngineError extends Error {
+  public abstract readonly kind: EngineErrorKind;
+  public readonly engine: EngineId;
+  public readonly stderr: string;
+  public readonly exitCode: number | null;
+  public readonly signal: NodeJS.Signals | null;
+  public readonly rpcCode?: number;
+  public readonly rpcData?: unknown;
+
+  protected constructor(name: string, details: AcpErrorDetails) {
+    super(details.message, details.cause !== undefined ? { cause: details.cause } : undefined);
+    this.name = name;
+    this.engine = details.engine;
+    this.stderr = details.stderr ?? "";
+    this.exitCode = details.exitCode ?? null;
+    this.signal = details.signal ?? null;
+    if (details.rpcCode !== undefined) {
+      this.rpcCode = details.rpcCode;
+    }
+    if (details.rpcData !== undefined) {
+      this.rpcData = details.rpcData;
+    }
+  }
+}
+
+export class QuotaExceededError extends AcpEngineError {
+  public readonly kind = "QuotaExceededError" as const;
+
+  public constructor(details: AcpErrorDetails) {
+    super("QuotaExceededError", details);
+  }
+}
+
+export class AuthExpiredError extends AcpEngineError {
+  public readonly kind = "AuthExpiredError" as const;
+
+  public constructor(details: AcpErrorDetails) {
+    super("AuthExpiredError", details);
+  }
+}
+
+export class ProcessCrashedError extends AcpEngineError {
+  public readonly kind = "ProcessCrashedError" as const;
+
+  public constructor(details: AcpErrorDetails) {
+    super("ProcessCrashedError", details);
+  }
+}
+
+export class UnknownEngineError extends AcpEngineError {
+  public readonly kind = "UnknownEngineError" as const;
+
+  public constructor(details: AcpErrorDetails) {
+    super("UnknownEngineError", details);
+  }
+}
+
+export interface ClassifyAcpErrorInput {
+  readonly engine: EngineId;
+  readonly message?: string;
+  readonly stderr?: string;
+  readonly exitCode?: number | null;
+  readonly signal?: NodeJS.Signals | null;
+  readonly rpcCode?: number;
+  readonly rpcData?: unknown;
+  readonly crashed?: boolean;
+  readonly cause?: unknown;
+}
+
+const QUOTA_PATTERNS: readonly RegExp[] = [
+  /\b429\b/i,
+  /\brate[_\s-]?limit(?:ed|s)?\b/i,
+  /\btoo many requests\b/i,
+  /\bquota(?:\s+exceeded|\s+exhausted|\s+limit)?\b/i,
+  /\binsufficient[_\s-]?quota\b/i,
+  /\bcredit(?:s)?\s+(?:balance|exhausted|depleted|limit)\b/i,
+  /\bout of credits\b/i,
+  /\busage\s+limit\b/i,
+  /\bplan\s+limit\b/i,
+  /\bcapacity\s+exceeded\b/i,
+  /\boverloaded[_\s-]?error\b/i,
+  /\bbilling\s+(?:hard\s+)?limit\b/i,
+];
+
+const AUTH_PATTERNS: readonly RegExp[] = [
+  /\b401\b/i,
+  /\b403\b/i,
+  /\bunauthorized\b/i,
+  /\bunauthenticated\b/i,
+  /\bauth(?:entication)?[_\s-]?(?:required|failed|expired|error)\b/i,
+  /\binvalid[_\s-]?api[_\s-]?key\b/i,
+  /\bapi[_\s-]?key\s+(?:is\s+)?(?:invalid|expired|missing|revoked)\b/i,
+  /\b(?:access\s+|oauth\s+|refresh\s+)?token\s+(?:has\s+)?(?:expired|invalid|revoked)\b/i,
+  /\btoken[_\s-]?expired\b/i,
+  /\bsession\s+expired\b/i,
+  /\boauth\s+(?:expired|failed|invalid|revoked|error|refresh\s+failed)\b/i,
+  /\b(?:not\s+logged\s+in|login\s+required|please\s+log\s*in|re-?authenticate)\b/i,
+  /\bcredentials?\s+(?:are\s+)?(?:expired|invalid|missing|not\s+found)\b/i,
+  /\bagy\s+acp\s+--login\b/i,
+];
+
+const CRASH_PATTERNS: readonly RegExp[] = [
+  /\bENOENT\b/,
+  /\bEACCES\b/,
+  /\bEPIPE\b/,
+  /\bSIG(?:SEGV|ABRT|KILL|BUS|ILL|TERM)\b/,
+  /\bspawn\b.*\bfailed\b/i,
+  /\bexited\s+unexpectedly\b/i,
+  /\bsegmentation\s+fault\b/i,
+  /\bpanic\b/i,
+];
+
+function serializeRpcData(rpcData: unknown): string {
+  if (rpcData === undefined || rpcData === null) {
+    return "";
+  }
+  if (typeof rpcData === "string") {
+    return rpcData;
+  }
+  try {
+    return JSON.stringify(rpcData);
+  } catch {
+    return "";
+  }
+}
+
+export function classifyAcpError(input: ClassifyAcpErrorInput): AcpEngineError {
+  const stderr = input.stderr ?? "";
+  const rpcDataText = serializeRpcData(input.rpcData);
+  const combined = [input.message ?? "", stderr, rpcDataText].filter(Boolean).join("\n");
+  const fallbackMessage =
+    input.message ??
+    (stderr.trim().length > 0
+      ? stderr.trim().slice(0, 300)
+      : `ACP engine "${input.engine}" failed`);
+
+  const details: AcpErrorDetails = {
+    engine: input.engine,
+    message: fallbackMessage,
+    stderr,
+    ...(input.exitCode !== undefined ? { exitCode: input.exitCode } : {}),
+    ...(input.signal !== undefined ? { signal: input.signal } : {}),
+    ...(input.rpcCode !== undefined ? { rpcCode: input.rpcCode } : {}),
+    ...(input.rpcData !== undefined ? { rpcData: input.rpcData } : {}),
+    ...(input.cause !== undefined ? { cause: input.cause } : {}),
+  };
+
+  if (input.rpcCode === 429 || QUOTA_PATTERNS.some((pattern) => pattern.test(combined))) {
+    return new QuotaExceededError(details);
+  }
+
+  if (
+    input.rpcCode === 401 ||
+    input.rpcCode === 403 ||
+    AUTH_PATTERNS.some((pattern) => pattern.test(combined))
+  ) {
+    return new AuthExpiredError(details);
+  }
+
+  const hasNonZeroExit = input.exitCode !== undefined && input.exitCode !== null && input.exitCode !== 0;
+  const hasSignal = input.signal !== undefined && input.signal !== null;
+  if (
+    input.crashed === true ||
+    hasNonZeroExit ||
+    hasSignal ||
+    CRASH_PATTERNS.some((pattern) => pattern.test(combined))
+  ) {
+    return new ProcessCrashedError(details);
+  }
+
+  return new UnknownEngineError(details);
+}
+
+export interface AcpSessionClientOptions {
+  readonly engine: EngineId;
+  readonly cwd: string;
+  readonly spec?: EngineSpawnSpec;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly spawner?: AcpProcessSpawner;
+  readonly clientInfo?: { readonly name: string; readonly version: string };
+  readonly clientCapabilities?: Record<string, unknown>;
+  readonly diagnosticCapacity?: number;
+  readonly defaultRequestTimeoutMs?: number;
+  readonly autoAllowMcpServers?: readonly string[];
+  readonly onEvent?: (event: AcpSessionEvent) => void;
+  readonly onError?: (error: AcpEngineError) => void;
+}
+
+export interface InitializeOptions {
+  readonly protocolVersion?: number;
+  readonly clientCapabilities?: Record<string, unknown>;
+  readonly clientInfo?: { readonly name: string; readonly version: string };
+  readonly timeoutMs?: number;
+}
+
+export interface InitializeSessionResult {
+  readonly caps: EngineCaps;
+  readonly rawResult: Record<string, unknown>;
+}
+
+export interface NewSessionParams {
+  readonly cwd?: string;
+  readonly mcpServers?: readonly McpServerStdioConfig[];
+  readonly additionalDirectories?: readonly string[];
+  readonly systemPrompt?: AcpSystemPrompt;
+  readonly _meta?: Record<string, unknown>;
+  readonly timeoutMs?: number;
+}
+
+export interface NewSessionResult {
+  readonly sessionId: string;
+  readonly modes?: unknown;
+  readonly configOptions?: unknown;
+  readonly rawResult: Record<string, unknown>;
+}
+
+export interface LoadSessionParams {
+  readonly sessionId: string;
+  readonly cwd?: string;
+  readonly mcpServers?: readonly McpServerStdioConfig[];
+  readonly additionalDirectories?: readonly string[];
+  readonly systemPrompt?: AcpSystemPrompt;
+  readonly _meta?: Record<string, unknown>;
+  /**
+   * Suppress replayed `session/update` notifications emitted by the agent while
+   * `session/load` is in flight. Defaults to `true`.
+   */
+  readonly suppressReplay?: boolean;
+  readonly timeoutMs?: number;
+}
+
+export interface LoadSessionResult {
+  readonly sessionId: string;
+  readonly replayedUpdateCount: number;
+  readonly modes?: unknown;
+  readonly configOptions?: unknown;
+  readonly rawResult: Record<string, unknown>;
+}
+
+export interface PromptParams {
+  readonly sessionId?: string;
+  readonly prompt: string | readonly AcpContentBlock[];
+  readonly _meta?: Record<string, unknown>;
+  readonly timeoutMs?: number;
+}
+
+export interface PromptResult {
+  readonly sessionId: string;
+  readonly stopReason: AcpStopReason;
+  readonly rawResult: Record<string, unknown>;
+}
+
+export interface AcpExitInfo {
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly error?: AcpEngineError;
+}
+
+interface PendingRpcRequest {
+  readonly method: string;
+  readonly resolve: (result: unknown) => void;
+  readonly reject: (error: AcpEngineError) => void;
+  readonly timer?: ReturnType<typeof setTimeout>;
+  readonly onSettled?: () => void;
+}
+
+interface PendingPermissionEntry {
+  readonly requestId: string;
+  readonly jsonRpcId: string | number;
+  readonly sessionId: string;
+  readonly options: readonly AcpPermissionOption[];
+}
+
+interface ToolCallMetadata {
+  readonly toolName: string;
+  readonly title: string;
+  readonly toolKind: AcpToolKind;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return isRecord(value) ? value : {};
+}
+
+function normalizeMcpServers(
+  servers: readonly McpServerStdioConfig[] | undefined,
+): Array<{
+  readonly name: string;
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly env: readonly McpServerEnvVar[];
+}> {
+  if (!servers || servers.length === 0) {
+    return [];
+  }
+  return servers.map((server) => {
+    let envList: readonly McpServerEnvVar[];
+    if (Array.isArray(server.env)) {
+      envList = server.env;
+    } else if (isRecord(server.env)) {
+      envList = Object.entries(server.env).map(([name, value]) => ({
+        name,
+        value: String(value),
+      }));
+    } else {
+      envList = [];
+    }
+    return {
+      name: server.name,
+      command: server.command,
+      args: [...(server.args ?? [])],
+      env: envList,
+    };
+  });
+}
+
+function extractTextFromContent(content: unknown): string | undefined {
+  if (isRecord(content)) {
+    if (content["type"] === "text" && typeof content["text"] === "string") {
+      return content["text"];
+    }
+    if (typeof content["text"] === "string") {
+      return content["text"];
+    }
+    return undefined;
+  }
+  if (Array.isArray(content)) {
+    const parts: string[] = [];
+    for (const block of content) {
+      if (isRecord(block) && block["type"] === "text" && typeof block["text"] === "string") {
+        parts.push(block["text"]);
+      }
+    }
+    return parts.length > 0 ? parts.join("") : undefined;
+  }
+  return undefined;
+}
+
+function isTerminalToolStatus(status: unknown): status is AcpTerminalToolCallStatus {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
+
+function parsePermissionOptions(raw: unknown): readonly AcpPermissionOption[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const options: AcpPermissionOption[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) {
+      continue;
+    }
+    const optionId = typeof item["optionId"] === "string" ? item["optionId"] : undefined;
+    if (!optionId) {
+      continue;
+    }
+    const name = typeof item["name"] === "string" ? item["name"] : optionId;
+    const kind = typeof item["kind"] === "string" ? item["kind"] : "allow_once";
+    options.push({ optionId, name, kind });
+  }
+  return options;
+}
+
+function selectOptionForDecision(
+  options: readonly AcpPermissionOption[],
+  decision: "approve" | "deny",
+  always: boolean,
+  explicitOptionId?: string,
+): string | undefined {
+  if (explicitOptionId) {
+    return explicitOptionId;
+  }
+  if (decision === "approve") {
+    const primaryKind = always ? "allow_always" : "allow_once";
+    const secondaryKind = always ? "allow_once" : "allow_always";
+    return (
+      options.find((o) => o.kind === primaryKind)?.optionId ??
+      options.find((o) => o.kind === secondaryKind)?.optionId ??
+      options[0]?.optionId ??
+      primaryKind
+    );
+  }
+  const primaryKind = always ? "reject_always" : "reject_once";
+  const secondaryKind = always ? "reject_once" : "reject_always";
+  return (
+    options.find((o) => o.kind === primaryKind)?.optionId ??
+    options.find((o) => o.kind === secondaryKind)?.optionId
+  );
+}
+
+function matchesAutoAllowMcpServer(
+  autoAllowServers: readonly string[],
+  toolName: string,
+  toolCallMeta: Record<string, unknown>,
+  paramsMeta: Record<string, unknown>,
+): boolean {
+  if (autoAllowServers.length === 0) {
+    return false;
+  }
+  const explicitServer =
+    (typeof toolCallMeta["mcpServer"] === "string" ? toolCallMeta["mcpServer"] : undefined) ??
+    (typeof toolCallMeta["serverName"] === "string" ? toolCallMeta["serverName"] : undefined) ??
+    (typeof paramsMeta["mcpServer"] === "string" ? paramsMeta["mcpServer"] : undefined) ??
+    (typeof paramsMeta["serverName"] === "string" ? paramsMeta["serverName"] : undefined);
+
+  for (const server of autoAllowServers) {
+    if (explicitServer === server) {
+      return true;
+    }
+    if (
+      toolName.startsWith(`mcp__${server}__`) ||
+      toolName.startsWith(`${server}/`) ||
+      toolName.startsWith(`${server}:`)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function defaultProcessSpawner(
+  spec: EngineSpawnSpec,
+  env: NodeJS.ProcessEnv,
+  cwd: string,
+): ChildProcess {
+  return spawn(spec.command, [...spec.args], {
+    cwd,
+    env,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+}
+
+export class AcpSessionClient {
+  public readonly engine: EngineId;
+  public readonly cwd: string;
+  public readonly spec: EngineSpawnSpec;
+
+  private readonly env: NodeJS.ProcessEnv;
+  private readonly spawner: AcpProcessSpawner;
+  private readonly clientInfo: { readonly name: string; readonly version: string };
+  private readonly clientCapabilities: Record<string, unknown>;
+  private readonly defaultRequestTimeoutMs: number;
+  private readonly autoAllowMcpServers: readonly string[];
+  private readonly diagnostics: DiagnosticRingBuffer;
+
+  private readonly eventListeners = new Set<(event: AcpSessionEvent) => void>();
+  private readonly errorListeners = new Set<(error: AcpEngineError) => void>();
+  private readonly exitListeners = new Set<(info: AcpExitInfo) => void>();
+
+  private readonly pendingRequests = new Map<number, PendingRpcRequest>();
+  private readonly pendingPermissions = new Map<string, PendingPermissionEntry>();
+  private readonly toolMetadata = new Map<string, ToolCallMetadata>();
+
+  private child: ChildProcess | undefined;
+  private readline: ReadlineInterface | undefined;
+  private nextRequestId = 1;
+  private caps: EngineCaps | undefined;
+  private sessionId: string | undefined;
+  private stderrBuffer = "";
+  private exitCode: number | null = null;
+  private exitSignal: NodeJS.Signals | null = null;
+  private processExited = false;
+  private processClosed = false;
+  private closing = false;
+  private closePromise: Promise<void> | undefined;
+  private suppressingReplay = false;
+  private suppressedReplayCount = 0;
+  private activePromptCount = 0;
+
+  public constructor(options: AcpSessionClientOptions) {
+    this.engine = options.engine;
+    this.cwd = options.cwd;
+    this.spec = options.spec ?? getDefaultEngineSpawnSpec(options.engine);
+    this.env = options.env ? { ...process.env, ...options.env } : { ...process.env };
+    this.spawner = options.spawner ?? defaultProcessSpawner;
+    this.clientInfo = options.clientInfo ?? { name: "anyprojects", version: "0.1.0" };
+    this.clientCapabilities = options.clientCapabilities ?? {};
+    this.defaultRequestTimeoutMs = options.defaultRequestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    this.autoAllowMcpServers = options.autoAllowMcpServers ?? ["anyprojects"];
+    this.diagnostics = new DiagnosticRingBuffer(options.diagnosticCapacity ?? 64);
+
+    if (options.onEvent) {
+      this.eventListeners.add(options.onEvent);
+    }
+    if (options.onError) {
+      this.errorListeners.add(options.onError);
+    }
+  }
+
+  public onEvent(listener: (event: AcpSessionEvent) => void): () => void {
+    this.eventListeners.add(listener);
+    return () => {
+      this.eventListeners.delete(listener);
+    };
+  }
+
+  public onError(listener: (error: AcpEngineError) => void): () => void {
+    this.errorListeners.add(listener);
+    return () => {
+      this.errorListeners.delete(listener);
+    };
+  }
+
+  public onExit(listener: (info: AcpExitInfo) => void): () => void {
+    this.exitListeners.add(listener);
+    return () => {
+      this.exitListeners.delete(listener);
+    };
+  }
+
+  public getCaps(): EngineCaps | undefined {
+    return this.caps;
+  }
+
+  public getSessionId(): string | undefined {
+    return this.sessionId;
+  }
+
+  public getPid(): number | undefined {
+    return this.child?.pid;
+  }
+
+  public getChildProcess(): ChildProcess | undefined {
+    return this.child;
+  }
+
+  public getDiagnostics(): readonly string[] {
+    return this.diagnostics.entries();
+  }
+
+  public getStderr(): string {
+    return this.stderrBuffer;
+  }
+
+  public getPendingPermissionIds(): readonly string[] {
+    return [...this.pendingPermissions.keys()];
+  }
+
+  public isClosed(): boolean {
+    return this.closing || this.processClosed;
+  }
+
+  public start(): void {
+    if (this.child) {
+      return;
+    }
+    if (this.closing) {
+      throw new ProcessCrashedError({
+        engine: this.engine,
+        message: "Cannot start ACP session client after close",
+      });
+    }
+
+    const child = this.spawner(this.spec, this.env, this.cwd);
+    if (!child.stdin || !child.stdout) {
+      throw new ProcessCrashedError({
+        engine: this.engine,
+        message: "Spawned ACP subprocess must expose piped stdin and stdout",
+      });
+    }
+
+    this.child = child;
+
+    child.stdin.on("error", (err) => {
+      // Ignore EPIPE when the subprocess exits abruptly; process close will reject pending calls.
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "EPIPE" || code === "ERR_STREAM_DESTROYED") {
+        return;
+      }
+      this.appendStderr(`stdin error: ${err.message}\n`);
+    });
+
+    if (child.stderr) {
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (chunk: string) => {
+        this.appendStderr(chunk);
+      });
+    }
+
+    const rl = createInterface({
+      input: child.stdout,
+      crlfDelay: Infinity,
+    });
+    this.readline = rl;
+
+    rl.on("line", (line) => {
+      this.handleStdoutLine(line);
+    });
+
+    child.on("error", (err) => {
+      this.handleProcessFailure(`Spawn error: ${err.message}`, err);
+    });
+
+    child.on("exit", (code, signal) => {
+      this.exitCode = code;
+      this.exitSignal = signal;
+      this.processExited = true;
+    });
+
+    child.on("close", (code, signal) => {
+      if (this.exitCode === null && code !== null) {
+        this.exitCode = code;
+      }
+      if (this.exitSignal === null && signal !== null) {
+        this.exitSignal = signal;
+      }
+      this.processExited = true;
+      this.handleProcessClosed();
+    });
+  }
+
+  public async initialize(options?: InitializeOptions): Promise<InitializeSessionResult> {
+    this.start();
+    const raw = await this.sendRequest(
+      "initialize",
+      {
+        protocolVersion: options?.protocolVersion ?? 1,
+        clientCapabilities: options?.clientCapabilities ?? this.clientCapabilities,
+        clientInfo: options?.clientInfo ?? this.clientInfo,
+      },
+      {
+        timeoutMs: options?.timeoutMs ?? this.defaultRequestTimeoutMs,
+      },
+    );
+    const rawResult = asRecord(raw);
+    const caps = deriveEngineCaps(this.engine, rawResult);
+    this.caps = caps;
+    return { caps, rawResult };
+  }
+
+  public async newSession(params: NewSessionParams = {}): Promise<NewSessionResult> {
+    this.start();
+    const payload: Record<string, unknown> = {
+      cwd: params.cwd ?? this.cwd,
+      mcpServers: normalizeMcpServers(params.mcpServers),
+    };
+    if (params.additionalDirectories && params.additionalDirectories.length > 0) {
+      payload["additionalDirectories"] = [...params.additionalDirectories];
+    }
+    if (params.systemPrompt) {
+      payload["systemPrompt"] = params.systemPrompt;
+    }
+    if (params._meta) {
+      payload["_meta"] = params._meta;
+    }
+
+    const raw = await this.sendRequest("session/new", payload, {
+      timeoutMs: params.timeoutMs ?? this.defaultRequestTimeoutMs,
+    });
+    const rawResult = asRecord(raw);
+    const sessionId = typeof rawResult["sessionId"] === "string" ? rawResult["sessionId"] : "";
+    if (!sessionId) {
+      throw new UnknownEngineError({
+        engine: this.engine,
+        message: "ACP session/new response did not include a valid sessionId",
+        stderr: this.stderrBuffer,
+      });
+    }
+    this.sessionId = sessionId;
+    this.toolMetadata.clear();
+
+    return {
+      sessionId,
+      ...(rawResult["modes"] !== undefined ? { modes: rawResult["modes"] } : {}),
+      ...(rawResult["configOptions"] !== undefined
+        ? { configOptions: rawResult["configOptions"] }
+        : {}),
+      rawResult,
+    };
+  }
+
+  public async loadSession(params: LoadSessionParams): Promise<LoadSessionResult> {
+    this.start();
+    const suppressReplay = params.suppressReplay ?? true;
+    const payload: Record<string, unknown> = {
+      sessionId: params.sessionId,
+      cwd: params.cwd ?? this.cwd,
+      mcpServers: normalizeMcpServers(params.mcpServers),
+    };
+    if (params.additionalDirectories && params.additionalDirectories.length > 0) {
+      payload["additionalDirectories"] = [...params.additionalDirectories];
+    }
+    if (params.systemPrompt) {
+      payload["systemPrompt"] = params.systemPrompt;
+    }
+    if (params._meta) {
+      payload["_meta"] = params._meta;
+    }
+
+    this.suppressingReplay = suppressReplay;
+    this.suppressedReplayCount = 0;
+    this.toolMetadata.clear();
+
+    try {
+      const raw = await this.sendRequest("session/load", payload, {
+        timeoutMs: params.timeoutMs ?? this.defaultRequestTimeoutMs,
+        // Disable replay suppression synchronously the moment the session/load response
+        // line is processed so any live session/update lines in the same stdout chunk are
+        // never accidentally suppressed.
+        onSettled: () => {
+          this.suppressingReplay = false;
+        },
+      });
+      const rawResult = asRecord(raw);
+      this.sessionId = params.sessionId;
+      return {
+        sessionId: params.sessionId,
+        replayedUpdateCount: this.suppressedReplayCount,
+        ...(rawResult["modes"] !== undefined ? { modes: rawResult["modes"] } : {}),
+        ...(rawResult["configOptions"] !== undefined
+          ? { configOptions: rawResult["configOptions"] }
+          : {}),
+        rawResult,
+      };
+    } finally {
+      this.suppressingReplay = false;
+    }
+  }
+
+  public async prompt(params: PromptParams): Promise<PromptResult> {
+    const targetSessionId = params.sessionId ?? this.sessionId;
+    if (!targetSessionId) {
+      throw new UnknownEngineError({
+        engine: this.engine,
+        message: "Cannot send session/prompt before creating or loading a session",
+        stderr: this.stderrBuffer,
+      });
+    }
+
+    const promptBlocks: readonly AcpContentBlock[] =
+      typeof params.prompt === "string"
+        ? [{ type: "text", text: params.prompt }]
+        : params.prompt;
+
+    const payload: Record<string, unknown> = {
+      sessionId: targetSessionId,
+      prompt: promptBlocks,
+    };
+    if (params._meta) {
+      payload["_meta"] = params._meta;
+    }
+
+    this.activePromptCount += 1;
+    try {
+      const raw = await this.sendRequest("session/prompt", payload, {
+        ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
+      });
+      const rawResult = asRecord(raw);
+      const stopReason: AcpStopReason =
+        typeof rawResult["stopReason"] === "string" ? rawResult["stopReason"] : "end_turn";
+
+      this.emitEvent({
+        type: "TurnEnded",
+        sessionId: targetSessionId,
+        stopReason,
+      });
+
+      return {
+        sessionId: targetSessionId,
+        stopReason,
+        rawResult,
+      };
+    } finally {
+      this.activePromptCount = Math.max(0, this.activePromptCount - 1);
+    }
+  }
+
+  public async cancel(sessionId?: string): Promise<void> {
+    const targetSessionId = sessionId ?? this.sessionId;
+    // Always reply `{ outcome: "cancelled" }` to pending permission requests first so
+    // the agent never deadlocks waiting for a permission response while handling cancel.
+    this.cancelPendingPermissions(targetSessionId);
+
+    if (!targetSessionId || !this.child || this.processClosed) {
+      return;
+    }
+
+    this.writeJson({
+      jsonrpc: "2.0",
+      method: "session/cancel",
+      params: { sessionId: targetSessionId },
+    });
+  }
+
+  public resolvePermission(requestId: string, resolution: PermissionResolution): boolean {
+    const entry = this.pendingPermissions.get(requestId);
+    if (!entry) {
+      return false;
+    }
+    this.pendingPermissions.delete(requestId);
+
+    let outcome:
+      | { readonly outcome: "cancelled" }
+      | { readonly outcome: "selected"; readonly optionId: string };
+
+    if ("outcome" in resolution) {
+      if (resolution.outcome === "cancelled") {
+        outcome = { outcome: "cancelled" };
+      } else {
+        outcome = { outcome: "selected", optionId: resolution.optionId };
+      }
+    } else {
+      switch (resolution.decision) {
+        case "cancel":
+        case "cancelled":
+          outcome = { outcome: "cancelled" };
+          break;
+        case "approve":
+        case "approved": {
+          const chosenOptionId = selectOptionForDecision(
+            entry.options,
+            "approve",
+            resolution.always === true,
+            resolution.optionId,
+          );
+          outcome = chosenOptionId
+            ? { outcome: "selected", optionId: chosenOptionId }
+            : { outcome: "cancelled" };
+          break;
+        }
+        case "deny":
+        case "denied": {
+          const chosenOptionId = selectOptionForDecision(
+            entry.options,
+            "deny",
+            resolution.always === true,
+            resolution.optionId,
+          );
+          outcome = chosenOptionId
+            ? { outcome: "selected", optionId: chosenOptionId }
+            : { outcome: "cancelled" };
+          break;
+        }
+      }
+    }
+
+    this.writeJson({
+      jsonrpc: "2.0",
+      id: entry.jsonRpcId,
+      result: { outcome },
+    });
+    return true;
+  }
+
+  public cancelPendingPermissions(sessionId?: string): number {
+    let cancelled = 0;
+    for (const [requestId, entry] of [...this.pendingPermissions.entries()]) {
+      if (sessionId !== undefined && entry.sessionId !== sessionId) {
+        continue;
+      }
+      this.pendingPermissions.delete(requestId);
+      this.writeJson({
+        jsonrpc: "2.0",
+        id: entry.jsonRpcId,
+        result: { outcome: { outcome: "cancelled" } },
+      });
+      cancelled += 1;
+    }
+    return cancelled;
+  }
+
+  public async shutdown(options?: { readonly timeoutMs?: number }): Promise<void> {
+    return this.close(options);
+  }
+
+  public async close(options?: { readonly timeoutMs?: number }): Promise<void> {
+    if (this.closePromise) {
+      return this.closePromise;
+    }
+
+    this.closing = true;
+    const timeoutMs = options?.timeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
+
+    // 1. Reply cancelled to every pending permission so the agent cannot hang.
+    this.cancelPendingPermissions();
+
+    // 2. If a turn is active, notify session/cancel before terminating.
+    if (this.sessionId && this.activePromptCount > 0 && this.child && !this.processClosed) {
+      this.writeJson({
+        jsonrpc: "2.0",
+        method: "session/cancel",
+        params: { sessionId: this.sessionId },
+      });
+    }
+
+    // 3. Reject any remaining pending RPC requests cleanly.
+    const closeErr = new ProcessCrashedError({
+      engine: this.engine,
+      message: "ACP session client closed",
+      stderr: this.stderrBuffer,
+    });
+    this.rejectAllPendingRequests(closeErr);
+
+    const child = this.child;
+    if (!child || this.processClosed) {
+      this.readline?.close();
+      this.processClosed = true;
+      this.closePromise = Promise.resolve();
+      return this.closePromise;
+    }
+
+    this.closePromise = new Promise<void>((resolveClose) => {
+      let settled = false;
+      const finish = (): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(termTimer);
+        clearTimeout(killTimer);
+        this.readline?.close();
+        resolveClose();
+      };
+
+      const sendSigterm = (): void => {
+        if (settled || this.processExited || child.killed) {
+          return;
+        }
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          finish();
+        }
+      };
+
+      // Give the subprocess a brief window to read flushed cancel/permission replies
+      // and exit cleanly on stdin EOF before escalating to SIGTERM -> SIGKILL.
+      const termDelayMs = Math.min(150, Math.floor(timeoutMs / 4));
+      const termTimer = setTimeout(sendSigterm, termDelayMs);
+      termTimer.unref();
+
+      const killTimer = setTimeout(() => {
+        if (!this.processExited && !child.killed) {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Process already gone.
+          }
+        }
+        finish();
+      }, timeoutMs);
+      killTimer.unref();
+
+      child.once("close", finish);
+
+      try {
+        if (child.stdin && !child.stdin.destroyed) {
+          child.stdin.end();
+        } else {
+          sendSigterm();
+        }
+      } catch {
+        sendSigterm();
+      }
+    });
+
+    return this.closePromise;
+  }
+
+  private sendRequest(
+    method: string,
+    params: Record<string, unknown>,
+    options?: {
+      readonly timeoutMs?: number;
+      readonly onSettled?: () => void;
+    },
+  ): Promise<unknown> {
+    if (!this.child || this.closing || this.processClosed) {
+      return Promise.reject(
+        classifyAcpError({
+          engine: this.engine,
+          message: `Cannot send "${method}": ACP subprocess is not running`,
+          stderr: this.stderrBuffer,
+          exitCode: this.exitCode,
+          signal: this.exitSignal,
+          crashed: true,
+        }),
+      );
+    }
+
+    const id = this.nextRequestId;
+    this.nextRequestId += 1;
+
+    return new Promise<unknown>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      if (options?.timeoutMs !== undefined && options.timeoutMs > 0) {
+        timer = setTimeout(() => {
+          const entry = this.pendingRequests.get(id);
+          if (!entry) {
+            return;
+          }
+          this.pendingRequests.delete(id);
+          entry.onSettled?.();
+          reject(
+            classifyAcpError({
+              engine: this.engine,
+              message: `ACP request "${method}" timed out after ${options.timeoutMs}ms`,
+              stderr: this.stderrBuffer,
+            }),
+          );
+        }, options.timeoutMs);
+      }
+
+      const pending: PendingRpcRequest = {
+        method,
+        resolve,
+        reject,
+        ...(timer !== undefined ? { timer } : {}),
+        ...(options?.onSettled !== undefined ? { onSettled: options.onSettled } : {}),
+      };
+      this.pendingRequests.set(id, pending);
+
+      const wrote = this.writeJson({
+        jsonrpc: "2.0",
+        id,
+        method,
+        params,
+      });
+
+      if (!wrote) {
+        this.pendingRequests.delete(id);
+        if (timer) {
+          clearTimeout(timer);
+        }
+        options?.onSettled?.();
+        reject(
+          classifyAcpError({
+            engine: this.engine,
+            message: `Failed to write ACP request "${method}" to subprocess stdin`,
+            stderr: this.stderrBuffer,
+            exitCode: this.exitCode,
+            signal: this.exitSignal,
+            crashed: true,
+          }),
+        );
+      }
+    });
+  }
+
+  private writeJson(payload: Record<string, unknown> | object): boolean {
+    const stdin = this.child?.stdin;
+    if (!stdin || stdin.destroyed || !stdin.writable) {
+      return false;
+    }
+    try {
+      stdin.write(`${JSON.stringify(payload)}\n`);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private appendStderr(chunk: string): void {
+    this.stderrBuffer += chunk;
+    if (this.stderrBuffer.length > MAX_STDERR_CHARS) {
+      this.stderrBuffer = this.stderrBuffer.slice(this.stderrBuffer.length - MAX_STDERR_CHARS);
+    }
+  }
+
+  private handleStdoutLine(line: string): void {
+    const classified = classifyAcpStdoutLine(this.engine, line);
+    switch (classified.kind) {
+      case "empty":
+        return;
+      case "non_json":
+        this.diagnostics.push(classified.rawLine);
+        return;
+      case "ext_notification":
+        this.emitEvent({
+          type: "ExtNotification",
+          engine: classified.notification.engine,
+          method: classified.notification.method,
+          params: classified.notification.params,
+        });
+        return;
+      case "ext_request":
+        this.writeJson(classified.reply);
+        return;
+      case "acp_message":
+        this.handleAcpMessage(classified.message);
+        return;
+    }
+  }
+
+  private handleAcpMessage(msg: Record<string, unknown>): void {
+    const method = typeof msg["method"] === "string" ? msg["method"] : undefined;
+    const hasId = Object.prototype.hasOwnProperty.call(msg, "id") && msg["id"] !== undefined;
+
+    // 1. JSON-RPC Response to a client-initiated request
+    if (hasId && !method) {
+      const rawId = msg["id"];
+      if (typeof rawId !== "number") {
+        return;
+      }
+      const pending = this.pendingRequests.get(rawId);
+      if (!pending) {
+        return;
+      }
+      this.pendingRequests.delete(rawId);
+      if (pending.timer) {
+        clearTimeout(pending.timer);
+      }
+      pending.onSettled?.();
+
+      if (isRecord(msg["error"])) {
+        const errObj = msg["error"];
+        const rpcCode = typeof errObj["code"] === "number" ? errObj["code"] : undefined;
+        const rpcMessage =
+          typeof errObj["message"] === "string"
+            ? errObj["message"]
+            : `ACP JSON-RPC error in ${pending.method}`;
+        pending.reject(
+          classifyAcpError({
+            engine: this.engine,
+            message: rpcMessage,
+            stderr: this.stderrBuffer,
+            ...(rpcCode !== undefined ? { rpcCode } : {}),
+            ...(errObj["data"] !== undefined ? { rpcData: errObj["data"] } : {}),
+          }),
+        );
+        return;
+      }
+
+      pending.resolve(msg["result"]);
+      return;
+    }
+
+    // 2. Agent-initiated JSON-RPC Request (has both id and method)
+    if (hasId && method) {
+      const rawId = msg["id"];
+      const jsonRpcId: string | number | null =
+        typeof rawId === "string" || typeof rawId === "number" ? rawId : null;
+
+      if (method === "session/request_permission" && jsonRpcId !== null) {
+        this.handlePermissionRequest(jsonRpcId, msg["params"]);
+        return;
+      }
+
+      this.writeJson({
+        jsonrpc: "2.0",
+        id: jsonRpcId,
+        error: {
+          code: JSON_RPC_METHOD_NOT_FOUND,
+          message: `Unsupported client request method: ${method}`,
+        },
+      });
+      return;
+    }
+
+    // 3. Agent-initiated JSON-RPC Notification (method, no id)
+    if (method === "session/update") {
+      this.handleSessionUpdate(msg["params"]);
+    }
+  }
+
+  private handlePermissionRequest(jsonRpcId: string | number, rawParams: unknown): void {
+    const params = asRecord(rawParams);
+    const sessionId =
+      typeof params["sessionId"] === "string" ? params["sessionId"] : (this.sessionId ?? "");
+    const toolCall = asRecord(params["toolCall"]);
+    const toolCallId =
+      typeof toolCall["toolCallId"] === "string" ? toolCall["toolCallId"] : String(jsonRpcId);
+    const cachedTool = this.toolMetadata.get(toolCallId);
+
+    const title =
+      typeof toolCall["title"] === "string"
+        ? toolCall["title"]
+        : (cachedTool?.title ?? "");
+    const toolName =
+      typeof toolCall["name"] === "string"
+        ? toolCall["name"]
+        : (cachedTool?.toolName ?? (title || "unknown"));
+    const toolKind: AcpToolKind =
+      typeof toolCall["kind"] === "string"
+        ? toolCall["kind"]
+        : (cachedTool?.toolKind ?? "other");
+    const options = parsePermissionOptions(params["options"]);
+
+    // Auto-allow configured built-in MCP servers (e.g. "anyprojects") per spec §2.1(3).
+    if (
+      matchesAutoAllowMcpServer(
+        this.autoAllowMcpServers,
+        toolName,
+        asRecord(toolCall["_meta"]),
+        asRecord(params["_meta"]),
+      )
+    ) {
+      const optionId = selectOptionForDecision(options, "approve", false);
+      this.writeJson({
+        jsonrpc: "2.0",
+        id: jsonRpcId,
+        result: {
+          outcome: optionId
+            ? { outcome: "selected", optionId }
+            : { outcome: "cancelled" },
+        },
+      });
+      return;
+    }
+
+    let requestId = String(jsonRpcId);
+    if (this.pendingPermissions.has(requestId)) {
+      let suffix = 1;
+      while (this.pendingPermissions.has(`${requestId}#${suffix}`)) {
+        suffix += 1;
+      }
+      requestId = `${requestId}#${suffix}`;
+    }
+
+    this.pendingPermissions.set(requestId, {
+      requestId,
+      jsonRpcId,
+      sessionId,
+      options,
+    });
+
+    this.emitEvent({
+      type: "PermissionRequested",
+      requestId,
+      sessionId,
+      toolCallId,
+      toolName,
+      title,
+      toolKind,
+      ...(toolCall["rawInput"] !== undefined ? { rawInput: toolCall["rawInput"] } : {}),
+      options,
+    });
+  }
+
+  private handleSessionUpdate(rawParams: unknown): void {
+    if (this.suppressingReplay) {
+      this.suppressedReplayCount += 1;
+      return;
+    }
+
+    const params = asRecord(rawParams);
+    const sessionId =
+      typeof params["sessionId"] === "string" ? params["sessionId"] : (this.sessionId ?? "");
+    const update = asRecord(params["update"]);
+    const kind = update["sessionUpdate"];
+    if (typeof kind !== "string") {
+      return;
+    }
+
+    switch (kind) {
+      case "agent_message_chunk": {
+        const text = extractTextFromContent(update["content"]);
+        if (text !== undefined) {
+          this.emitEvent({ type: "TextDelta", sessionId, text });
+        }
+        return;
+      }
+
+      case "agent_thought_chunk": {
+        const text = extractTextFromContent(update["content"]);
+        if (text !== undefined) {
+          this.emitEvent({ type: "ThoughtDelta", sessionId, text });
+        }
+        return;
+      }
+
+      case "tool_call": {
+        const toolCallId =
+          typeof update["toolCallId"] === "string" ? update["toolCallId"] : "";
+        if (!toolCallId) {
+          return;
+        }
+        const title = typeof update["title"] === "string" ? update["title"] : "";
+        const toolName =
+          typeof update["name"] === "string" ? update["name"] : title || "unknown";
+        const toolKind: AcpToolKind =
+          typeof update["kind"] === "string" ? update["kind"] : "other";
+        const status: AcpToolCallStatus =
+          typeof update["status"] === "string" ? update["status"] : "in_progress";
+
+        this.toolMetadata.set(toolCallId, { toolName, title, toolKind });
+
+        this.emitEvent({
+          type: "ToolCallStarted",
+          sessionId,
+          toolCallId,
+          toolName,
+          title,
+          toolKind,
+          status,
+          ...(update["rawInput"] !== undefined ? { rawInput: update["rawInput"] } : {}),
+          ...(Array.isArray(update["locations"]) ? { locations: update["locations"] } : {}),
+        });
+
+        if (isTerminalToolStatus(status)) {
+          this.emitEvent({
+            type: "ToolCallCompleted",
+            sessionId,
+            toolCallId,
+            toolName,
+            title,
+            toolKind,
+            status,
+            ...(update["rawOutput"] !== undefined ? { rawOutput: update["rawOutput"] } : {}),
+            ...(Array.isArray(update["content"]) ? { content: update["content"] } : {}),
+          });
+        }
+        return;
+      }
+
+      case "tool_call_update": {
+        const toolCallId =
+          typeof update["toolCallId"] === "string" ? update["toolCallId"] : "";
+        if (!toolCallId) {
+          return;
+        }
+        const prev = this.toolMetadata.get(toolCallId);
+        const toolName =
+          typeof update["name"] === "string" ? update["name"] : prev?.toolName;
+        const title =
+          typeof update["title"] === "string" ? update["title"] : prev?.title;
+        const toolKind =
+          typeof update["kind"] === "string"
+            ? (update["kind"] as AcpToolKind)
+            : prev?.toolKind;
+
+        if (toolName !== undefined || title !== undefined || toolKind !== undefined) {
+          this.toolMetadata.set(toolCallId, {
+            toolName: toolName ?? prev?.toolName ?? "unknown",
+            title: title ?? prev?.title ?? "",
+            toolKind: toolKind ?? prev?.toolKind ?? "other",
+          });
+        }
+
+        const rawStatus = update["status"];
+        if (isTerminalToolStatus(rawStatus)) {
+          this.emitEvent({
+            type: "ToolCallCompleted",
+            sessionId,
+            toolCallId,
+            ...(toolName !== undefined ? { toolName } : {}),
+            ...(title !== undefined ? { title } : {}),
+            ...(toolKind !== undefined ? { toolKind } : {}),
+            status: rawStatus,
+            ...(update["rawOutput"] !== undefined ? { rawOutput: update["rawOutput"] } : {}),
+            ...(Array.isArray(update["content"]) ? { content: update["content"] } : {}),
+          });
+          return;
+        }
+
+        this.emitEvent({
+          type: "ToolCallUpdated",
+          sessionId,
+          toolCallId,
+          ...(toolName !== undefined ? { toolName } : {}),
+          ...(title !== undefined ? { title } : {}),
+          ...(toolKind !== undefined ? { toolKind } : {}),
+          ...(typeof rawStatus === "string" ? { status: rawStatus } : {}),
+          ...(update["rawInput"] !== undefined ? { rawInput: update["rawInput"] } : {}),
+          ...(update["rawOutput"] !== undefined ? { rawOutput: update["rawOutput"] } : {}),
+          ...(Array.isArray(update["content"]) ? { content: update["content"] } : {}),
+          ...(Array.isArray(update["locations"]) ? { locations: update["locations"] } : {}),
+        });
+        return;
+      }
+
+      case "usage_update": {
+        const used = typeof update["used"] === "number" ? update["used"] : undefined;
+        const size = typeof update["size"] === "number" ? update["size"] : undefined;
+        if (used === undefined || size === undefined) {
+          return;
+        }
+        const costObj = asRecord(update["cost"]);
+        const cost: AcpUsageCost | undefined =
+          typeof costObj["amount"] === "number" && typeof costObj["currency"] === "string"
+            ? { amount: costObj["amount"], currency: costObj["currency"] }
+            : undefined;
+        this.emitEvent({
+          type: "UsageUpdated",
+          sessionId,
+          used,
+          size,
+          ...(cost !== undefined ? { cost } : {}),
+        });
+        return;
+      }
+
+      default:
+        return;
+    }
+  }
+
+  private handleProcessFailure(message: string, cause: unknown): void {
+    if (this.processClosed) {
+      return;
+    }
+    this.processClosed = true;
+    this.readline?.close();
+    this.pendingPermissions.clear();
+
+    const error = classifyAcpError({
+      engine: this.engine,
+      message,
+      stderr: this.stderrBuffer,
+      exitCode: this.exitCode,
+      signal: this.exitSignal,
+      crashed: true,
+      cause,
+    });
+
+    this.rejectAllPendingRequests(error);
+    if (!this.closing) {
+      this.emitError(error);
+    }
+    this.emitExit({
+      code: this.exitCode,
+      signal: this.exitSignal,
+      ...(!this.closing ? { error } : {}),
+    });
+  }
+
+  private handleProcessClosed(): void {
+    if (this.processClosed) {
+      return;
+    }
+    this.processClosed = true;
+    this.readline?.close();
+    this.pendingPermissions.clear();
+
+    const unexpected = !this.closing;
+    const error = unexpected
+      ? classifyAcpError({
+          engine: this.engine,
+          message: `ACP subprocess exited unexpectedly (code=${String(this.exitCode)}, signal=${String(this.exitSignal)})`,
+          stderr: this.stderrBuffer,
+          exitCode: this.exitCode,
+          signal: this.exitSignal,
+          crashed: true,
+        })
+      : new ProcessCrashedError({
+          engine: this.engine,
+          message: "ACP session client closed",
+          stderr: this.stderrBuffer,
+          exitCode: this.exitCode,
+          signal: this.exitSignal,
+        });
+
+    const hadPending = this.pendingRequests.size > 0;
+    this.rejectAllPendingRequests(error);
+
+    if (unexpected && (hadPending || this.exitCode !== 0 || this.exitSignal !== null)) {
+      this.emitError(error);
+    }
+
+    this.emitExit({
+      code: this.exitCode,
+      signal: this.exitSignal,
+      ...(unexpected ? { error } : {}),
+    });
+  }
+
+  private rejectAllPendingRequests(error: AcpEngineError): void {
+    for (const [id, pending] of [...this.pendingRequests.entries()]) {
+      this.pendingRequests.delete(id);
+      if (pending.timer) {
+        clearTimeout(pending.timer);
+      }
+      pending.onSettled?.();
+      pending.reject(error);
+    }
+  }
+
+  private emitEvent(event: AcpSessionEvent): void {
+    for (const listener of this.eventListeners) {
+      listener(event);
+    }
+  }
+
+  private emitError(error: AcpEngineError): void {
+    for (const listener of this.errorListeners) {
+      listener(error);
+    }
+  }
+
+  private emitExit(info: AcpExitInfo): void {
+    for (const listener of this.exitListeners) {
+      listener(info);
+    }
+  }
+}

@@ -1,0 +1,507 @@
+import type {
+  ClientCommandPayload,
+  ClientFrame,
+  EngineId,
+  PermissionDecision,
+  ServerFrame,
+  ThreadOrigin,
+  ThreadRole,
+} from "@anyprojects/contracts";
+import { createSignal } from "solid-js";
+import { ulid } from "ulid";
+import type { WorkspaceStore } from "./store.js";
+
+export type ConnectionStatus =
+  | "disconnected"
+  | "connecting"
+  | "connected"
+  | "reconnecting";
+
+export interface WebSocketLike {
+  readonly readyState: number;
+  onopen: ((ev: Event) => void) | null;
+  onclose: ((ev: CloseEvent) => void) | null;
+  onerror: ((ev: Event) => void) | null;
+  onmessage: ((ev: MessageEvent) => void) | null;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+}
+
+const WS_OPEN = 1;
+const DEFAULT_SERVER_PORT = "43120";
+const INITIAL_RECONNECT_MS = 500;
+const MAX_RECONNECT_MS = 5_000;
+
+export interface WorkspaceWsClientOptions {
+  readonly store: WorkspaceStore;
+  readonly url?: string;
+  readonly initialProjectId?: string;
+  readonly createSocket?: (url: string) => WebSocketLike;
+  readonly autoConnect?: boolean;
+}
+
+/**
+ * Resolves the daemon WebSocket URL (`ws://127.0.0.1:<port>/ws`) from:
+ * 1. explicit `overrideUrl`
+ * 2. URL query `?ws=...` or `?port=...`
+ * 3. Vite env `VITE_WS_URL` or `VITE_SERVER_PORT`
+ * 4. fallback `ws://127.0.0.1:43120/ws`
+ */
+export function resolveWsUrl(overrideUrl?: string): string {
+  if (overrideUrl && overrideUrl.trim().length > 0) {
+    return overrideUrl.trim();
+  }
+
+  if (typeof window !== "undefined" && window.location) {
+    const params = new URLSearchParams(window.location.search);
+    const queryWs = params.get("ws");
+    if (queryWs && queryWs.trim().length > 0) {
+      return queryWs.trim();
+    }
+    const queryPort = params.get("port");
+    if (queryPort && /^\d+$/.test(queryPort.trim())) {
+      return `ws://127.0.0.1:${queryPort.trim()}/ws`;
+    }
+  }
+
+  const envRecord = (import.meta as { env?: Record<string, string | undefined> }).env;
+  const envWs = envRecord?.VITE_WS_URL;
+  if (envWs && envWs.trim().length > 0) {
+    return envWs.trim();
+  }
+  const envPort = envRecord?.VITE_SERVER_PORT;
+  const port = envPort && /^\d+$/.test(envPort.trim()) ? envPort.trim() : DEFAULT_SERVER_PORT;
+  return `ws://127.0.0.1:${port}/ws`;
+}
+
+function isServerFrame(value: unknown): value is ServerFrame {
+  if (!value || typeof value !== "object") {
+    return false;
+  }
+  const t = (value as { t?: unknown }).t;
+  return (
+    t === "snapshot" ||
+    t === "delta" ||
+    t === "stream" ||
+    t === "stream.reset" ||
+    t === "body" ||
+    t === "command.ack" ||
+    t === "command.error"
+  );
+}
+
+export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
+  const { store } = options;
+  const wsUrl = resolveWsUrl(options.url);
+  const createSocket =
+    options.createSocket ?? ((url: string) => new WebSocket(url) as unknown as WebSocketLike);
+
+  const [status, setStatus] = createSignal<ConnectionStatus>("disconnected");
+  const [reconnectAttempt, setReconnectAttempt] = createSignal(0);
+
+  let socket: WebSocketLike | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
+  let activeProjectId = options.initialProjectId ?? "";
+  let activeLiveThreads: string[] = [];
+
+  function sendFrame(frame: ClientFrame): boolean {
+    if (!socket || socket.readyState !== WS_OPEN) {
+      return false;
+    }
+    socket.send(JSON.stringify(frame));
+    return true;
+  }
+
+  function buildSubscribeFrame(forceFullSnapshot = false): ClientFrame {
+    const projectId = activeProjectId || store.state.projectId;
+    const liveThreads =
+      activeLiveThreads.length > 0
+        ? activeLiveThreads
+        : store.state.selectedThreadId
+          ? [store.state.selectedThreadId]
+          : [];
+
+    if (!forceFullSnapshot && store.state.epoch !== null) {
+      return {
+        t: "subscribe",
+        projectId,
+        epoch: store.state.epoch,
+        lastSeq: store.state.seq,
+        liveThreads,
+      };
+    }
+
+    return {
+      t: "subscribe",
+      projectId,
+      liveThreads,
+    };
+  }
+
+  function sendSubscribe(forceFullSnapshot = false): boolean {
+    return sendFrame(buildSubscribeFrame(forceFullSnapshot));
+  }
+
+  function setSubscription(
+    projectId: string,
+    liveThreads: readonly string[],
+    forceFullSnapshot = false,
+  ): void {
+    activeProjectId = projectId;
+    activeLiveThreads = [...liveThreads];
+    sendSubscribe(forceFullSnapshot);
+  }
+
+  function setLiveThreads(liveThreads: readonly string[]): void {
+    activeLiveThreads = [...liveThreads];
+    sendSubscribe(false);
+  }
+
+  function requestBody(mid: string): boolean {
+    return sendFrame({ t: "requestBody", mid });
+  }
+
+  function resubscribe(): boolean {
+    return sendSubscribe(false);
+  }
+
+  function scheduleReconnect(): void {
+    if (disposed || reconnectTimer !== null) {
+      return;
+    }
+    const attempt = reconnectAttempt();
+    const delayMs = Math.min(
+      MAX_RECONNECT_MS,
+      INITIAL_RECONNECT_MS * Math.pow(2, attempt),
+    );
+    setStatus("reconnecting");
+    setReconnectAttempt(attempt + 1);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (!disposed) {
+        connect();
+      }
+    }, delayMs);
+  }
+
+  function connect(): void {
+    if (disposed) {
+      return;
+    }
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (socket) {
+      socket.onopen = null;
+      socket.onclose = null;
+      socket.onerror = null;
+      socket.onmessage = null;
+      try {
+        socket.close();
+      } catch {
+        // ignore close error on stale socket
+      }
+      socket = null;
+    }
+
+    setStatus(reconnectAttempt() > 0 ? "reconnecting" : "connecting");
+
+    const ws = createSocket(wsUrl);
+    socket = ws;
+
+    ws.onopen = () => {
+      if (socket !== ws || disposed) {
+        return;
+      }
+      setStatus("connected");
+      setReconnectAttempt(0);
+      sendSubscribe(false);
+    };
+
+    ws.onmessage = (ev: MessageEvent) => {
+      if (socket !== ws || disposed) {
+        return;
+      }
+      if (typeof ev.data !== "string") {
+        return;
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(ev.data);
+      } catch {
+        return;
+      }
+      if (!isServerFrame(parsed)) {
+        return;
+      }
+      store.applyFrame(parsed);
+    };
+
+    ws.onerror = () => {
+      // onclose will handle reconnect cleanly
+    };
+
+    ws.onclose = () => {
+      if (socket !== ws) {
+        return;
+      }
+      socket = null;
+      if (disposed) {
+        setStatus("disconnected");
+        return;
+      }
+      scheduleReconnect();
+    };
+  }
+
+  function disconnect(): void {
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (socket) {
+      const prev = socket;
+      socket = null;
+      prev.onopen = null;
+      prev.onclose = null;
+      prev.onerror = null;
+      prev.onmessage = null;
+      try {
+        prev.close(1000, "client disconnect");
+      } catch {
+        // ignore
+      }
+    }
+    setStatus("disconnected");
+  }
+
+  const onVisibilityChange = () => {
+    if (typeof document !== "undefined" && !document.hidden) {
+      store.flushHiddenBuffer();
+    }
+  };
+
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
+
+  function sendCommand(
+    payload: ClientCommandPayload,
+    explicitCommandId?: string,
+  ): { readonly commandId: string; readonly sent: boolean } {
+    const commandId = explicitCommandId ?? ulid();
+    const sent = sendFrame({
+      t: "command",
+      commandId,
+      payload,
+    });
+    if (!sent) {
+      store.onCommandError({
+        t: "command.error",
+        commandId,
+        code: "NOT_CONNECTED",
+        message: "Daemon WebSocket is not connected.",
+      });
+    }
+    return { commandId, sent };
+  }
+
+  function createProject(input: {
+    readonly name: string;
+    readonly rootPath: string;
+    readonly defaultBaseBranch?: string;
+    readonly defaultCoordinatorEngine?: EngineId;
+    readonly defaultWorkerEngine?: EngineId;
+  }) {
+    const projectId = ulid();
+    const repoId = ulid();
+    const primaryThreadId = ulid();
+    const payload: ClientCommandPayload = {
+      type: "CreateProject",
+      name: input.name,
+      rootPath: input.rootPath,
+      projectId,
+      repoId,
+      primaryThreadId,
+      ...(input.defaultBaseBranch !== undefined
+        ? { defaultBaseBranch: input.defaultBaseBranch }
+        : {}),
+      ...(input.defaultCoordinatorEngine !== undefined
+        ? { defaultCoordinatorEngine: input.defaultCoordinatorEngine }
+        : {}),
+      ...(input.defaultWorkerEngine !== undefined
+        ? { defaultWorkerEngine: input.defaultWorkerEngine }
+        : {}),
+    };
+    const commandId = ulid();
+    store.trackPendingCommand({ commandId, type: "CreateProject" });
+    const res = sendCommand(payload, commandId);
+    if (res.sent) {
+      activeProjectId = projectId;
+      activeLiveThreads = [primaryThreadId];
+    }
+    return { ...res, projectId, repoId, primaryThreadId };
+  }
+
+  function createThread(input: {
+    readonly projectId: string;
+    readonly title: string;
+    readonly role?: ThreadRole;
+    readonly origin?: ThreadOrigin;
+    readonly preferredEngine?: EngineId;
+  }) {
+    const threadId = ulid();
+    const commandId = ulid();
+    const payload: ClientCommandPayload = {
+      type: "CreateThread",
+      projectId: input.projectId,
+      title: input.title,
+      threadId,
+      ...(input.role !== undefined ? { role: input.role } : {}),
+      ...(input.origin !== undefined ? { origin: input.origin } : {}),
+      ...(input.preferredEngine !== undefined
+        ? { preferredEngine: input.preferredEngine }
+        : {}),
+    };
+    store.trackPendingCommand({ commandId, type: "CreateThread", threadId });
+    const res = sendCommand(payload, commandId);
+    return { ...res, threadId };
+  }
+
+  function sendPrompt(input: {
+    readonly projectId: string;
+    readonly threadId: string;
+    readonly text: string;
+  }) {
+    const commandId = ulid();
+    const userMessageId = ulid();
+    const turnId = ulid();
+
+    store.addOptimisticUserMessage({
+      commandId,
+      threadId: input.threadId,
+      turnId,
+      userMessageId,
+      text: input.text,
+    });
+
+    const res = sendCommand(
+      {
+        type: "SendPrompt",
+        projectId: input.projectId,
+        threadId: input.threadId,
+        userMessageId,
+        turnId,
+        text: input.text,
+      },
+      commandId,
+    );
+
+    return { ...res, userMessageId, turnId };
+  }
+
+  function resolvePermission(input: {
+    readonly projectId: string;
+    readonly permissionId: string;
+    readonly decision: PermissionDecision;
+  }) {
+    const commandId = ulid();
+    store.trackPendingCommand({ commandId, type: "ResolvePermission" });
+    return sendCommand(
+      {
+        type: "ResolvePermission",
+        projectId: input.projectId,
+        permissionId: input.permissionId,
+        decision: input.decision,
+      },
+      commandId,
+    );
+  }
+
+  function cancelTurn(input: {
+    readonly projectId: string;
+    readonly threadId: string;
+    readonly turnId?: string;
+    readonly reason?: string;
+  }) {
+    const commandId = ulid();
+    store.trackPendingCommand({
+      commandId,
+      type: "CancelTurn",
+      threadId: input.threadId,
+    });
+    return sendCommand(
+      {
+        type: "CancelTurn",
+        projectId: input.projectId,
+        threadId: input.threadId,
+        ...(input.turnId !== undefined ? { turnId: input.turnId } : {}),
+        ...(input.reason !== undefined ? { reason: input.reason } : {}),
+      },
+      commandId,
+    );
+  }
+
+  function switchEngine(input: {
+    readonly projectId: string;
+    readonly threadId: string;
+    readonly engine: EngineId;
+    readonly model?: string | null;
+    readonly effort?: string | null;
+  }) {
+    const commandId = ulid();
+    store.trackPendingCommand({
+      commandId,
+      type: "SwitchEngine",
+      threadId: input.threadId,
+    });
+    return sendCommand(
+      {
+        type: "SwitchEngine",
+        projectId: input.projectId,
+        threadId: input.threadId,
+        engine: input.engine,
+        ...(input.model !== undefined ? { model: input.model } : {}),
+        ...(input.effort !== undefined ? { effort: input.effort } : {}),
+      },
+      commandId,
+    );
+  }
+
+  function dispose(): void {
+    disposed = true;
+    disconnect();
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    }
+    store.dispose();
+  }
+
+  if (options.autoConnect !== false) {
+    connect();
+  }
+
+  return {
+    wsUrl,
+    status,
+    reconnectAttempt,
+    connect,
+    disconnect,
+    dispose,
+    setSubscription,
+    setLiveThreads,
+    resubscribe,
+    requestBody,
+    sendCommand,
+    createProject,
+    createThread,
+    sendPrompt,
+    resolvePermission,
+    cancelTurn,
+    switchEngine,
+  };
+}
+
+export type WorkspaceWsClient = ReturnType<typeof createWorkspaceWsClient>;
