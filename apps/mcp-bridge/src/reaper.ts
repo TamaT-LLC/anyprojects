@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { readFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import { DEFAULT_SHIM_GRACE_MS, THREAD_MARKER_ENV } from "./shim.js";
 
@@ -17,6 +18,8 @@ const PS_ENV_LINE_RE =
 const THREAD_MARKER_TOKEN_RE = new RegExp(
   `(?:^|\\s)${THREAD_MARKER_ENV}=([A-Za-z0-9_.:-]{1,128})(?=\\s|$)`,
 );
+const THREAD_MARKER_VALUE_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+const THREAD_MARKER_ENV_PREFIX = `${THREAD_MARKER_ENV}=`;
 
 export interface RecordedProcess {
   readonly pid: number;
@@ -276,10 +279,28 @@ export async function killProcessTarget(
   return "SIGKILL";
 }
 
+async function readProcEnvironThreadId(pid: number): Promise<string | undefined> {
+  try {
+    const raw = await readFile(`/proc/${pid}/environ`, "utf8");
+    for (const entry of raw.split("\0")) {
+      if (!entry.startsWith(THREAD_MARKER_ENV_PREFIX)) {
+        continue;
+      }
+      const value = entry.slice(THREAD_MARKER_ENV_PREFIX.length);
+      if (THREAD_MARKER_VALUE_RE.test(value)) {
+        return value;
+      }
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Safely scans the current user's processes for `ANYPROJECTS_THREAD_ID=<id>` environment
- * markers using `ps -Eww` (macOS) while excluding the current process, its ancestors,
- * and its own process group.
+ * markers (`ps -Eww` on macOS, `/proc/<pid>/environ` on Linux) while excluding the
+ * current process, its ancestors, and its own process group.
  */
 export async function scanThreadMarkerProcesses(
   options?: ScanThreadMarkersOptions,
@@ -290,15 +311,15 @@ export async function scanThreadMarkerProcesses(
   );
 
   const uid = typeof process.getuid === "function" ? String(process.getuid()) : undefined;
-  const psArgs =
-    process.platform === "darwin"
-      ? [
-          ...(uid !== undefined ? ["-u", uid] : ["-e"]),
-          "-Eww",
-          "-o",
-          "pid=,pgid=,ppid=,lstart=,command=",
-        ]
-      : ["-eww", "-o", "pid=,pgid=,ppid=,lstart=,command="];
+  const isDarwin = process.platform === "darwin";
+  const psArgs = isDarwin
+    ? [
+        ...(uid !== undefined ? ["-u", uid] : ["-e"]),
+        "-Eww",
+        "-o",
+        "pid=,pgid=,ppid=,lstart=,command=",
+      ]
+    : ["-e", "-o", "pid=,pgid=,ppid=,lstart=,command="];
 
   let stdout: string;
   try {
@@ -314,7 +335,7 @@ export async function scanThreadMarkerProcesses(
 
   const matches: ThreadMarkerProcess[] = [];
   for (const rawLine of stdout.split(/\r?\n/)) {
-    if (!rawLine.includes(`${THREAD_MARKER_ENV}=`)) {
+    if (isDarwin && !rawLine.includes(THREAD_MARKER_ENV_PREFIX)) {
       continue;
     }
     const parsed = PS_ENV_LINE_RE.exec(rawLine);
@@ -331,8 +352,10 @@ export async function scanThreadMarkerProcesses(
       continue;
     }
 
-    const tokenMatch = THREAD_MARKER_TOKEN_RE.exec(commandAndEnv);
-    const threadId = tokenMatch?.[1];
+    let threadId = THREAD_MARKER_TOKEN_RE.exec(commandAndEnv)?.[1];
+    if (!threadId && process.platform === "linux") {
+      threadId = await readProcEnvironThreadId(pid);
+    }
     if (!threadId) {
       continue;
     }

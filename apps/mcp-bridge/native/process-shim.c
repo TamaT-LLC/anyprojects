@@ -22,7 +22,12 @@
  *        atomically releases the lock with zero stale lock files.
  */
 
+#ifdef __APPLE__
 #define _DARWIN_C_SOURCE 1
+#else
+#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -44,6 +49,8 @@
 #include <sys/proc.h>
 #include <sys/proc_info.h>
 #else
+#include <ctype.h>
+#include <dirent.h>
 #include <poll.h>
 #endif
 
@@ -208,10 +215,76 @@ static int has_other_pgrp_members(pid_t pgid, pid_t self_pid) {
     return found;
 }
 #else
+static int is_proc_zombie(pid_t p) {
+    char stat_path[64];
+    snprintf(stat_path, sizeof(stat_path), "/proc/%ld/stat", (long)p);
+    int fd = open(stat_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return 1; /* Already exited or unreadable */
+    }
+    char buf[512];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) {
+        return 1;
+    }
+    buf[n] = '\0';
+    char *rparen = strrchr(buf, ')');
+    if (rparen == NULL) {
+        return 0;
+    }
+    char *cursor = rparen + 1;
+    while (*cursor == ' ' || *cursor == '\t') {
+        cursor++;
+    }
+    return *cursor == 'Z' || *cursor == 'X';
+}
+
 static int has_other_pgrp_members(pid_t pgid, pid_t self_pid) {
-    (void)pgid;
-    (void)self_pid;
-    return 0;
+    DIR *dir = opendir("/proc");
+    if (dir == NULL) {
+        return 0;
+    }
+    int found = 0;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        const char *name = ent->d_name;
+        if (name[0] == '\0') {
+            continue;
+        }
+        int all_digits = 1;
+        for (size_t idx = 0; name[idx] != '\0'; idx++) {
+            if (!isdigit((unsigned char)name[idx])) {
+                all_digits = 0;
+                break;
+            }
+        }
+        if (!all_digits) {
+            continue;
+        }
+        char *end = NULL;
+        errno = 0;
+        long val = strtol(name, &end, 10);
+        if (errno != 0 || end == name || *end != '\0' || val <= 0) {
+            continue;
+        }
+        pid_t p = (pid_t)val;
+        if (p == self_pid) {
+            continue;
+        }
+        if (getpgid(p) != pgid) {
+            continue;
+        }
+        if (is_proc_zombie(p)) {
+            continue;
+        }
+        if (kill(p, 0) == 0 || errno == EPERM) {
+            found = 1;
+            break;
+        }
+    }
+    closedir(dir);
+    return found;
 }
 #endif
 
@@ -504,7 +577,28 @@ int main(int argc, char **argv) {
     return child_exit_code;
 #else
     /* Portable POSIX fallback for non-macOS systems */
+    sigset_t term_set;
+    sigemptyset(&term_set);
+    sigaddset(&term_set, SIGTERM);
+    sigaddset(&term_set, SIGINT);
+    sigaddset(&term_set, SIGHUP);
+
     for (;;) {
+        if (!shutting_down) {
+            sigset_t pend;
+            if (sigpending(&pend) == 0 &&
+                (sigismember(&pend, SIGTERM) == 1 ||
+                 sigismember(&pend, SIGINT) == 1 ||
+                 sigismember(&pend, SIGHUP) == 1)) {
+                int caught = 0;
+                (void)sigwait(&term_set, &caught);
+                (void)caught;
+                shutting_down = 1;
+                (void)kill(-my_pgid, SIGTERM);
+                deadline_ms = monotonic_now_ms() + grace_ms;
+            }
+        }
+
         if (!child_reaped) {
             int status = 0;
             pid_t w = waitpid(child_pid, &status, WNOHANG);
@@ -512,15 +606,22 @@ int main(int argc, char **argv) {
                 child_reaped = 1;
                 child_exit_code = status_to_exit_code(status);
                 if (!shutting_down) {
-                    if (lifeline_open) {
-                        close(lifeline_fd);
+                    if (!has_other_pgrp_members(my_pgid, my_pid)) {
+                        if (lifeline_open) {
+                            close(lifeline_fd);
+                        }
+                        return child_exit_code;
                     }
-                    return child_exit_code;
+                    shutting_down = 1;
+                    (void)kill(-my_pgid, SIGTERM);
+                    deadline_ms = monotonic_now_ms() + grace_ms;
                 }
+            } else if (w < 0 && errno == ECHILD) {
+                child_reaped = 1;
             }
         }
         if (shutting_down) {
-            if (child_reaped) {
+            if (child_reaped && !has_other_pgrp_members(my_pgid, my_pid)) {
                 if (lifeline_open) {
                     close(lifeline_fd);
                 }
@@ -535,7 +636,14 @@ int main(int argc, char **argv) {
         pfd.fd = lifeline_open ? lifeline_fd : -1;
         pfd.events = POLLIN | POLLHUP;
         pfd.revents = 0;
-        int ret = poll(&pfd, lifeline_open ? 1 : 0, (int)SHUTDOWN_POLL_MS);
+        int timeout_ms = (int)SHUTDOWN_POLL_MS;
+        if (shutting_down) {
+            uint64_t now = monotonic_now_ms();
+            uint64_t remaining = now < deadline_ms ? (deadline_ms - now) : 0;
+            uint64_t wait_ms = remaining < SHUTDOWN_POLL_MS ? remaining : SHUTDOWN_POLL_MS;
+            timeout_ms = (int)wait_ms;
+        }
+        int ret = poll(&pfd, lifeline_open ? 1 : 0, timeout_ms);
         if (ret > 0 && lifeline_open && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
             if (drain_lifeline_nonblock(lifeline_fd) || (pfd.revents & (POLLHUP | POLLERR))) {
                 close(lifeline_fd);
