@@ -1,21 +1,32 @@
-import type {
-  Permission,
-  PermissionDecision,
-  PullRequestInfo,
-  SharedContextSection,
-  SharedContextState,
-  TaskItem,
-  TaskStatus,
-  Thread,
-  ThreadConflictInfo,
-  ThreadDiffPayload,
-  ThreadWorktreeInfo,
-  Turn,
+import {
+  ALL_ENGINE_IDS,
+  type CircuitBreakerState,
+  type EngineCircuitStatus,
+  type EngineId,
+  type Permission,
+  type PermissionDecision,
+  type Project,
+  type PullRequestInfo,
+  type SharedContextSection,
+  type SharedContextState,
+  type TaskItem,
+  type TaskStatus,
+  type Thread,
+  type ThreadConflictInfo,
+  type ThreadDiffPayload,
+  type ThreadWorktreeInfo,
+  type Turn,
 } from "@anyprojects/contracts";
 import { createEffect, createMemo, createSignal, For, Match, Show, Switch } from "solid-js";
 import type { ConnectionStatus } from "../ws-client.js";
 import { type CreatePullRequestFormInput, DiffViewer } from "./DiffViewer.js";
-import { ConflictBadge, PermissionStatusBadge, TurnStatusPill } from "./EngineBadge.js";
+import {
+  ConflictBadge,
+  ENGINE_META,
+  PermissionStatusBadge,
+  TurnStatusPill,
+} from "./EngineBadge.js";
+import { formatReminderTime } from "./LeftSidebar.js";
 import {
   type AppendContextEntryInput,
   type ReplaceContextSectionInput,
@@ -25,18 +36,67 @@ import { TaskBoard } from "./TaskBoard.js";
 
 export type RightPaneTab = "inspector" | "tasks" | "context" | "diff";
 
+export type ReminderPreset = "15m" | "1h" | "tomorrow_9am";
+
+const FIFTEEN_MINUTES_MS = 15 * 60 * 1000;
+const ONE_HOUR_MS = 60 * 60 * 1000;
+
+export function computeReminderTimestamp(preset: ReminderPreset, nowMs = Date.now()): number {
+  switch (preset) {
+    case "15m":
+      return nowMs + FIFTEEN_MINUTES_MS;
+    case "1h":
+      return nowMs + ONE_HOUR_MS;
+    case "tomorrow_9am": {
+      const target = new Date(nowMs);
+      target.setDate(target.getDate() + 1);
+      target.setHours(9, 0, 0, 0);
+      return target.getTime();
+    }
+  }
+}
+
+export function formatCircuitStateLabel(state: CircuitBreakerState): string {
+  switch (state) {
+    case "open":
+      return "Open (Cooldown)";
+    case "half_open":
+      return "Half-Open";
+    default:
+      return "Closed";
+  }
+}
+
+function circuitPillClass(state: CircuitBreakerState): string {
+  switch (state) {
+    case "open":
+      return "border-rose-500/40 bg-rose-500/15 text-rose-300";
+    case "half_open":
+      return "border-amber-500/40 bg-amber-500/15 text-amber-300";
+    default:
+      return "border-emerald-500/30 bg-emerald-500/10 text-emerald-300";
+  }
+}
+
+export interface ProjectSettingsUpdateInput {
+  readonly autoFailoverEnabled?: boolean;
+  readonly worktreeSetupScript?: string | null;
+}
+
 export interface RightInspectorProps {
   readonly connectionStatus: ConnectionStatus;
   readonly reconnectAttempt: number;
   readonly wsUrl: string;
   readonly epoch: string | null;
   readonly seq: number;
+  readonly activeProject: Project | undefined;
   readonly activeTurn: Turn | undefined;
   readonly selectedThreadId: string | null;
   readonly threads: Readonly<Record<string, Thread>>;
   readonly permissions: readonly Permission[];
   readonly tasks: readonly TaskItem[];
   readonly sharedContext: SharedContextState;
+  readonly engineCircuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
   readonly inboxPendingCount: number;
   readonly autonomousPaused: boolean;
   readonly autonomousTurnsSinceUser: number;
@@ -63,14 +123,35 @@ export interface RightInspectorProps {
   readonly onReplaceContextSection: (input: ReplaceContextSectionInput) => void;
   readonly onAppendContextEntry: (input: AppendContextEntryInput) => void;
   readonly onReviewContextProposal: (proposalId: string, decision: "accept" | "reject") => void;
+  readonly onScheduleReminder: (threadId: string, remindAt: number, note?: string) => void;
+  readonly onCancelReminder: (threadId: string) => void;
+  readonly onUpdateProjectSettings: (input: ProjectSettingsUpdateInput) => void;
 }
 
 export function RightInspector(props: RightInspectorProps) {
   const [activeTab, setActiveTab] = createSignal<RightPaneTab>("inspector");
+  const [setupScriptDraft, setSetupScriptDraft] = createSignal("");
 
   const selectedThread = createMemo(() =>
     props.selectedThreadId ? props.threads[props.selectedThreadId] : undefined,
   );
+
+  createEffect(() => {
+    setSetupScriptDraft(props.activeProject?.worktreeSetupScript ?? "");
+  });
+
+  const handleSaveProjectSettings = (ev: SubmitEvent) => {
+    ev.preventDefault();
+    const project = props.activeProject;
+    if (!project || !props.isConnected) {
+      return;
+    }
+    const trimmed = setupScriptDraft().trim();
+    props.onUpdateProjectSettings({
+      autoFailoverEnabled: project.autoFailoverEnabled,
+      worktreeSetupScript: trimmed.length > 0 ? trimmed : null,
+    });
+  };
 
   // Auto-fetch diff when user opens Diff & PR tab on a thread with no cached diff yet
   createEffect(() => {
@@ -402,6 +483,186 @@ export function RightInspector(props: RightInspectorProps) {
                 )}
               </Show>
             </section>
+
+            {/* Worker Reminder Controls */}
+            <Show when={selectedThread()?.role === "worker" && selectedThread()}>
+              {(worker) => (
+                <section
+                  aria-label="Remind Later"
+                  class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2"
+                >
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                      Remind Later
+                    </span>
+                    <Show when={worker().status === "reminded"}>
+                      <span class="rounded-full border border-violet-500/35 bg-violet-500/15 px-2 py-0.5 font-mono text-[10px] text-violet-300">
+                        {formatReminderTime(worker().remindAt)}
+                      </span>
+                    </Show>
+                  </div>
+
+                  <Show
+                    when={worker().status !== "reminded"}
+                    fallback={
+                      <button
+                        type="button"
+                        aria-label="Wake Worker Now"
+                        disabled={!props.isConnected}
+                        onClick={() => props.onCancelReminder(worker().id)}
+                        class="w-full rounded-md border border-violet-500/40 bg-violet-500/15 px-2.5 py-1.5 text-[11.5px] font-semibold text-violet-200 hover:bg-violet-500/25 disabled:opacity-50"
+                      >
+                        Wake Now
+                      </button>
+                    }
+                  >
+                    <div class="grid grid-cols-3 gap-1.5">
+                      <button
+                        type="button"
+                        data-remind-preset="15m"
+                        aria-label="Remind in +15m"
+                        disabled={!props.isConnected}
+                        onClick={() =>
+                          props.onScheduleReminder(
+                            worker().id,
+                            computeReminderTimestamp("15m"),
+                            "Check worker progress in 15 minutes",
+                          )
+                        }
+                        class="rounded-md border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 hover:border-violet-500/50 hover:text-violet-200 disabled:opacity-50"
+                      >
+                        +15m
+                      </button>
+                      <button
+                        type="button"
+                        data-remind-preset="1h"
+                        aria-label="Remind in +1h"
+                        disabled={!props.isConnected}
+                        onClick={() =>
+                          props.onScheduleReminder(
+                            worker().id,
+                            computeReminderTimestamp("1h"),
+                            "Check worker progress in 1 hour",
+                          )
+                        }
+                        class="rounded-md border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 hover:border-violet-500/50 hover:text-violet-200 disabled:opacity-50"
+                      >
+                        +1h
+                      </button>
+                      <button
+                        type="button"
+                        data-remind-preset="tomorrow_9am"
+                        aria-label="Remind Tomorrow 9:00"
+                        disabled={!props.isConnected}
+                        onClick={() =>
+                          props.onScheduleReminder(
+                            worker().id,
+                            computeReminderTimestamp("tomorrow_9am"),
+                            "Resume worker tomorrow morning",
+                          )
+                        }
+                        class="rounded-md border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[10.5px] text-zinc-200 hover:border-violet-500/50 hover:text-violet-200 disabled:opacity-50"
+                      >
+                        Tomorrow 9:00
+                      </button>
+                    </div>
+                  </Show>
+                </section>
+              )}
+            </Show>
+
+            {/* Engine Circuit Breakers */}
+            <section
+              aria-label="Engine Circuit Breakers"
+              class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2"
+            >
+              <div class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                Engine Circuit Breakers
+              </div>
+              <div class="grid grid-cols-2 gap-1.5">
+                <For each={ALL_ENGINE_IDS}>
+                  {(engineId) => {
+                    const circuit = () => props.engineCircuits[engineId];
+                    const circuitState = (): CircuitBreakerState => circuit()?.state ?? "closed";
+                    return (
+                      <div
+                        data-circuit-engine={engineId}
+                        data-circuit-state={circuitState()}
+                        class="flex items-center justify-between gap-1.5 rounded-lg border border-zinc-800/80 bg-zinc-950/70 px-2 py-1.5"
+                      >
+                        <span class="truncate font-mono text-[10.5px] text-zinc-300">
+                          {ENGINE_META[engineId].shortLabel}
+                        </span>
+                        <span
+                          title={circuit()?.lastError ?? formatCircuitStateLabel(circuitState())}
+                          class={`shrink-0 rounded-full border px-1.5 py-0.5 font-mono text-[9px] font-semibold ${circuitPillClass(
+                            circuitState(),
+                          )}`}
+                        >
+                          {formatCircuitStateLabel(circuitState())}
+                        </span>
+                      </div>
+                    );
+                  }}
+                </For>
+              </div>
+            </section>
+
+            {/* Compact Project Settings */}
+            <Show when={props.activeProject}>
+              {(project) => (
+                <section
+                  aria-label="Project Settings"
+                  class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2.5"
+                >
+                  <div class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                    Project Settings
+                  </div>
+                  <label class="flex items-center justify-between gap-2 text-[11.5px] text-zinc-200 select-none">
+                    <span>Auto-failover on quota limit</span>
+                    <input
+                      type="checkbox"
+                      aria-label="Auto-failover"
+                      checked={project().autoFailoverEnabled}
+                      disabled={!props.isConnected}
+                      onChange={(ev) =>
+                        props.onUpdateProjectSettings({
+                          autoFailoverEnabled: ev.currentTarget.checked,
+                        })
+                      }
+                      class="rounded border-zinc-700 bg-zinc-950 accent-sky-500"
+                    />
+                  </label>
+                  <form onSubmit={handleSaveProjectSettings} class="space-y-1.5">
+                    <label
+                      for="project-worktree-setup-script"
+                      class="block text-[10.5px] text-zinc-400"
+                    >
+                      Worktree Setup Script
+                    </label>
+                    <div class="flex items-center gap-1.5">
+                      <input
+                        id="project-worktree-setup-script"
+                        type="text"
+                        aria-label="Worktree Setup Script"
+                        placeholder="e.g. cp .env.example .env && pnpm install --offline"
+                        value={setupScriptDraft()}
+                        disabled={!props.isConnected}
+                        onInput={(ev) => setSetupScriptDraft(ev.currentTarget.value)}
+                        class="min-w-0 flex-1 rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder-zinc-600 outline-none focus:border-sky-500 disabled:opacity-50"
+                      />
+                      <button
+                        type="submit"
+                        disabled={!props.isConnected}
+                        class="shrink-0 rounded-md border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+                      >
+                        Save
+                      </button>
+                    </div>
+                  </form>
+                </section>
+              )}
+            </Show>
 
             {/* Permission Approval Tray */}
             <section class="space-y-2.5">

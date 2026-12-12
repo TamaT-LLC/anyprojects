@@ -15,6 +15,10 @@ const execFileAsync = promisify(execFile);
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const DEFAULT_MAX_PATCH_BYTES = 512 * 1024;
 const TRUNCATION_MARKER = "\n... (diff truncated)";
+const DEFAULT_SETUP_SCRIPT_TIMEOUT_MS = 30_000;
+const MIN_SETUP_SCRIPT_TIMEOUT_MS = 100;
+const MAX_SETUP_SCRIPT_TIMEOUT_MS = 300_000;
+const SETUP_SCRIPT_MAX_BUFFER = 4 * 1024 * 1024;
 
 export type GitCommandObserver = (args: readonly string[], cwd: string) => void;
 
@@ -31,6 +35,9 @@ export interface CreateWorktreeOptions {
   readonly threadId: string;
   readonly slug: string;
   readonly baseBranch: string;
+  readonly fromCommit?: string;
+  readonly setupScript?: string | null;
+  readonly setupTimeoutMs?: number;
 }
 
 export interface WorktreeCreationResult {
@@ -41,6 +48,8 @@ export interface WorktreeCreationResult {
   readonly baseBranch: string;
   readonly baseCommit: string;
   readonly alreadyExisted: boolean;
+  readonly setupOutput?: string;
+  readonly setupExitCode?: number;
 }
 
 export interface CreateCoordinatorReadOnlyWorktreeOptions {
@@ -50,6 +59,19 @@ export interface CreateCoordinatorReadOnlyWorktreeOptions {
   readonly projectId: string;
   readonly threadId: string;
   readonly baseBranch: string;
+  readonly fromCommit?: string;
+  readonly directoryName?: string;
+}
+
+export interface CreateDetachedReadOnlyWorktreeOptions {
+  readonly repoPath: string;
+  readonly repoId?: string;
+  readonly worktreesRoot: string;
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly baseBranch: string;
+  readonly fromCommit?: string;
+  readonly directoryName?: string;
 }
 
 export interface CoordinatorWorktreeCreationResult {
@@ -60,6 +82,23 @@ export interface CoordinatorWorktreeCreationResult {
   readonly baseBranch: string;
   readonly baseCommit: string;
   readonly alreadyExisted: boolean;
+}
+
+export interface AdoptWorktreeBranchOptions {
+  readonly repoPath: string;
+  readonly repoId?: string;
+  readonly baseBranch: string;
+  readonly winnerBranch: string;
+  readonly winnerCheckpointRef?: string | null;
+  readonly worktreePath?: string | null;
+  readonly commitMessage?: string;
+}
+
+export interface AdoptWorktreeBranchResult {
+  readonly adoptedCommit: string;
+  readonly mergedIntoBranch: string;
+  readonly fastForward: boolean;
+  readonly committedWorktreeChanges: boolean;
 }
 
 export interface DirtyWorktreeCheckResult {
@@ -186,6 +225,19 @@ export function buildWorktreeBranchName(slug: string, threadId: string): string 
         ? compactThreadId
         : "thread";
   return `ap/${sanitizedSlug}-${shortThreadId}`;
+}
+
+export function buildDetachedReadOnlyDirName(threadId: string, prefix = "btw-ro"): string {
+  assertSafeSegment("threadId", threadId);
+  assertSafeSegment("prefix", prefix);
+  const compactThreadId = threadId.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const shortThreadId =
+    compactThreadId.length > 8
+      ? compactThreadId.slice(-8)
+      : compactThreadId.length > 0
+        ? compactThreadId
+        : "thread";
+  return `${prefix}-${shortThreadId}`;
 }
 
 async function pathExists(filePath: string): Promise<boolean> {
@@ -405,12 +457,13 @@ export class GitWorktreeService {
     args: readonly string[],
     allowNonZero = false,
     trimOutput = true,
+    env?: NodeJS.ProcessEnv,
   ): Promise<GitExecResult> {
     this.onGitCommand?.(args, cwd);
     try {
       const { stdout, stderr } = await execFileAsync("git", [...args], {
         cwd,
-        env: process.env,
+        env: env ?? process.env,
         maxBuffer: 32 * 1024 * 1024,
       });
       return {
@@ -436,6 +489,110 @@ export class GitWorktreeService {
         `git ${args.join(" ")} failed in ${cwd} (exit ${exitCode}): ${(execErr.stderr ?? execErr.message).trim()}`,
       );
     }
+  }
+
+  private async buildCommitIdentityEnv(cwd: string): Promise<NodeJS.ProcessEnv> {
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    if (!env.GIT_AUTHOR_NAME || !env.GIT_COMMITTER_NAME) {
+      const nameRes = await this.runGit(cwd, ["config", "--get", "user.name"], true);
+      if (nameRes.exitCode !== 0 || !nameRes.stdout.trim()) {
+        env.GIT_AUTHOR_NAME = env.GIT_AUTHOR_NAME ?? "AnyProjects";
+        env.GIT_COMMITTER_NAME = env.GIT_COMMITTER_NAME ?? "AnyProjects";
+      }
+    }
+    if (!env.GIT_AUTHOR_EMAIL || !env.GIT_COMMITTER_EMAIL) {
+      const emailRes = await this.runGit(cwd, ["config", "--get", "user.email"], true);
+      if (emailRes.exitCode !== 0 || !emailRes.stdout.trim()) {
+        env.GIT_AUTHOR_EMAIL = env.GIT_AUTHOR_EMAIL ?? "arena@anyprojects.local";
+        env.GIT_COMMITTER_EMAIL = env.GIT_COMMITTER_EMAIL ?? "arena@anyprojects.local";
+      }
+    }
+    return env;
+  }
+
+  private async runWorktreeSetupScript(
+    worktreePath: string,
+    repoPath: string,
+    script: string,
+    timeoutMs?: number,
+  ): Promise<{ readonly setupOutput: string; readonly setupExitCode: number }> {
+    const clampedTimeout = Math.min(
+      MAX_SETUP_SCRIPT_TIMEOUT_MS,
+      Math.max(
+        MIN_SETUP_SCRIPT_TIMEOUT_MS,
+        Math.floor(timeoutMs ?? DEFAULT_SETUP_SCRIPT_TIMEOUT_MS),
+      ),
+    );
+    const shell = process.platform === "win32" ? "cmd.exe" : "/bin/sh";
+    const shellArgs = process.platform === "win32" ? ["/d", "/s", "/c", script] : ["-c", script];
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      ANYPROJECTS_WORKTREE_PATH: worktreePath,
+      ANYPROJECTS_REPO_ROOT: repoPath,
+    };
+
+    try {
+      const { stdout, stderr } = await execFileAsync(shell, shellArgs, {
+        cwd: worktreePath,
+        env,
+        timeout: clampedTimeout,
+        maxBuffer: SETUP_SCRIPT_MAX_BUFFER,
+      });
+      const combined = [stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join("\n");
+      return {
+        setupOutput: combined,
+        setupExitCode: 0,
+      };
+    } catch (err) {
+      const execErr = err as NodeJS.ErrnoException & {
+        stdout?: string;
+        stderr?: string;
+        code?: number | string;
+        killed?: boolean;
+        signal?: NodeJS.Signals | null;
+      };
+      const timedOut =
+        execErr.killed === true || execErr.signal === "SIGTERM" || execErr.code === "ETIMEDOUT";
+      const exitCode = timedOut ? 124 : typeof execErr.code === "number" ? execErr.code : 1;
+      const parts = [(execErr.stdout ?? "").trimEnd(), (execErr.stderr ?? "").trimEnd()].filter(
+        Boolean,
+      );
+      if (timedOut) {
+        parts.push(`worktree setup script timed out after ${clampedTimeout}ms`);
+      } else if (parts.length === 0 && execErr.message) {
+        parts.push(execErr.message);
+      }
+      return {
+        setupOutput: parts.join("\n"),
+        setupExitCode: exitCode,
+      };
+    }
+  }
+
+  private async findCheckedOutWorktreeForBranch(
+    repoPath: string,
+    branchName: string,
+  ): Promise<string | null> {
+    const listRes = await this.runGit(repoPath, ["worktree", "list", "--porcelain"], true, false);
+    if (listRes.exitCode !== 0 || listRes.stdout.trim().length === 0) {
+      return null;
+    }
+    const targetRef = `refs/heads/${branchName}`;
+    let currentPath: string | null = null;
+    for (const rawLine of listRes.stdout.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (line.startsWith("worktree ")) {
+        currentPath = line.slice("worktree ".length).trim();
+      } else if (line.startsWith("branch ")) {
+        const ref = line.slice("branch ".length).trim();
+        if (ref === targetRef && currentPath) {
+          return currentPath;
+        }
+      } else if (line.length === 0) {
+        currentPath = null;
+      }
+    }
+    return null;
   }
 
   private async runGitCappedStdout(
@@ -499,8 +656,9 @@ export class GitWorktreeService {
   }
 
   /**
-   * Resolves baseCommit, disables auto GC (`gc.auto=0`), and creates an isolated worktree
-   * at `<worktreesRoot>/<projectId>/<threadId>` on branch `ap/<sanitized-slug>-<shortThreadId>`.
+   * Resolves baseCommit (or explicit `fromCommit` SHA / checkpoint ref), disables auto GC (`gc.auto=0`),
+   * creates an isolated worktree at `<worktreesRoot>/<projectId>/<threadId>` on branch
+   * `ap/<sanitized-slug>-<shortThreadId>`, and optionally executes `setupScript` inside the new worktree.
    * Idempotent if the worktree already exists.
    */
   async createWorktree(options: CreateWorktreeOptions): Promise<WorktreeCreationResult> {
@@ -508,22 +666,29 @@ export class GitWorktreeService {
     assertSafeSegment("threadId", options.threadId);
     assertSafeGitRefArg("baseBranch", options.baseBranch);
 
+    const fromCommitArg = options.fromCommit?.trim();
+    if (fromCommitArg && fromCommitArg.length > 0) {
+      assertSafeGitRefArg("fromCommit", fromCommitArg);
+    }
+
     const repoPath = resolve(options.repoPath);
     const repoId = this.getLockKey(repoPath, options.repoId);
     const worktreePath = resolve(options.worktreesRoot, options.projectId, options.threadId);
     const expectedBranchName = buildWorktreeBranchName(options.slug, options.threadId);
+    const startRef = fromCommitArg && fromCommitArg.length > 0 ? fromCommitArg : options.baseBranch;
 
-    return this.semaphores.runExclusive(repoId, async () => {
+    const created = await this.semaphores.runExclusive(repoId, async () => {
       await this.runGit(repoPath, ["config", "gc.auto", "0"]);
 
       const baseCommitRes = await this.runGit(
         repoPath,
-        ["rev-parse", "--verify", `${options.baseBranch}^{commit}`],
+        ["rev-parse", "--verify", `${startRef}^{commit}`],
         true,
       );
       if (baseCommitRes.exitCode !== 0 || baseCommitRes.stdout.trim().length === 0) {
+        const label = fromCommitArg ? "fromCommit" : "baseBranch";
         throw new Error(
-          `Failed to resolve baseBranch ${JSON.stringify(options.baseBranch)} in ${repoPath}: ${baseCommitRes.stderr}`,
+          `Failed to resolve ${label} ${JSON.stringify(startRef)} in ${repoPath}: ${baseCommitRes.stderr}`,
         );
       }
       const baseCommit = baseCommitRes.stdout.trim();
@@ -591,35 +756,62 @@ export class GitWorktreeService {
         alreadyExisted: false,
       };
     });
+
+    const trimmedScript = options.setupScript?.trim();
+    if (!created.alreadyExisted && trimmedScript && trimmedScript.length > 0) {
+      const setupRes = await this.runWorktreeSetupScript(
+        created.worktreePath,
+        repoPath,
+        trimmedScript,
+        options.setupTimeoutMs,
+      );
+      return {
+        ...created,
+        setupOutput: setupRes.setupOutput,
+        setupExitCode: setupRes.setupExitCode,
+      };
+    }
+
+    return created;
   }
 
   /**
-   * Creates a detached HEAD read-only worktree for the Project Coordinator at
-   * `<worktreesRoot>/<projectId>/coordinator-ro` (docs/03 §3.1 Layer 2).
-   * Idempotent if the worktree already exists.
+   * Creates a detached HEAD read-only worktree at `<worktreesRoot>/<projectId>/<directoryName>`
+   * (defaults to `btw-ro-<shortThreadId>`). Supports branching from an optional `fromCommit`
+   * SHA or invisible checkpoint ref. Idempotent if the worktree already exists.
    */
-  async createCoordinatorReadOnlyWorktree(
-    options: CreateCoordinatorReadOnlyWorktreeOptions,
+  async createDetachedReadOnlyWorktree(
+    options: CreateDetachedReadOnlyWorktreeOptions,
   ): Promise<CoordinatorWorktreeCreationResult> {
     assertSafeSegment("projectId", options.projectId);
     assertSafeSegment("threadId", options.threadId);
     assertSafeGitRefArg("baseBranch", options.baseBranch);
 
+    const directoryName = options.directoryName ?? buildDetachedReadOnlyDirName(options.threadId);
+    assertSafeSegment("directoryName", directoryName);
+
+    const fromCommitArg = options.fromCommit?.trim();
+    if (fromCommitArg && fromCommitArg.length > 0) {
+      assertSafeGitRefArg("fromCommit", fromCommitArg);
+    }
+
     const repoPath = resolve(options.repoPath);
     const repoId = this.getLockKey(repoPath, options.repoId);
-    const worktreePath = resolve(options.worktreesRoot, options.projectId, "coordinator-ro");
+    const worktreePath = resolve(options.worktreesRoot, options.projectId, directoryName);
+    const startRef = fromCommitArg && fromCommitArg.length > 0 ? fromCommitArg : options.baseBranch;
 
     return this.semaphores.runExclusive(repoId, async () => {
       await this.runGit(repoPath, ["config", "gc.auto", "0"]);
 
       const baseCommitRes = await this.runGit(
         repoPath,
-        ["rev-parse", "--verify", `${options.baseBranch}^{commit}`],
+        ["rev-parse", "--verify", `${startRef}^{commit}`],
         true,
       );
       if (baseCommitRes.exitCode !== 0 || baseCommitRes.stdout.trim().length === 0) {
+        const label = fromCommitArg ? "fromCommit" : "baseBranch";
         throw new Error(
-          `Failed to resolve baseBranch ${JSON.stringify(options.baseBranch)} in ${repoPath}: ${baseCommitRes.stderr}`,
+          `Failed to resolve ${label} ${JSON.stringify(startRef)} in ${repoPath}: ${baseCommitRes.stderr}`,
         );
       }
       const baseCommit = baseCommitRes.stdout.trim();
@@ -655,6 +847,285 @@ export class GitWorktreeService {
         baseBranch: options.baseBranch,
         baseCommit,
         alreadyExisted: false,
+      };
+    });
+  }
+
+  /**
+   * Creates a detached HEAD read-only worktree for the Project Coordinator at
+   * `<worktreesRoot>/<projectId>/coordinator-ro` (docs/03 §3.1 Layer 2).
+   * Idempotent if the worktree already exists.
+   */
+  async createCoordinatorReadOnlyWorktree(
+    options: CreateCoordinatorReadOnlyWorktreeOptions,
+  ): Promise<CoordinatorWorktreeCreationResult> {
+    return this.createDetachedReadOnlyWorktree({
+      ...options,
+      directoryName: options.directoryName ?? "coordinator-ro",
+    });
+  }
+
+  /**
+   * Safely adopts a winning Arena branch (and any uncommitted worktree or checkpoint changes)
+   * into `baseBranch` under the repository's `Semaphore(1)`.
+   * Fast-forwards when possible, or performs a clean merge (aborting on conflict).
+   */
+  async adoptWorktreeBranch(
+    options: AdoptWorktreeBranchOptions,
+  ): Promise<AdoptWorktreeBranchResult> {
+    assertSafeGitRefArg("baseBranch", options.baseBranch);
+    assertSafeGitRefArg("winnerBranch", options.winnerBranch);
+
+    const baseBranch = options.baseBranch.trim();
+    const winnerBranch = options.winnerBranch.trim();
+    if (winnerBranch === baseBranch) {
+      throw new Error(
+        `Winner branch (${JSON.stringify(winnerBranch)}) must differ from baseBranch (${JSON.stringify(baseBranch)})`,
+      );
+    }
+
+    const checkpointRef = options.winnerCheckpointRef?.trim() || null;
+    if (checkpointRef) {
+      assertSafeGitRefArg("winnerCheckpointRef", checkpointRef);
+    }
+
+    const repoPath = resolve(options.repoPath);
+    const repoId = this.getLockKey(repoPath, options.repoId);
+    const commitMessage = (
+      options.commitMessage ?? `Adopt arena winner ${winnerBranch} into ${baseBranch}`
+    ).trim();
+
+    return this.semaphores.runExclusive(repoId, async () => {
+      const baseCommitRes = await this.runGit(
+        repoPath,
+        ["rev-parse", "--verify", `refs/heads/${baseBranch}^{commit}`],
+        true,
+      );
+      if (baseCommitRes.exitCode !== 0 || baseCommitRes.stdout.trim().length === 0) {
+        throw new Error(
+          `Failed to resolve baseBranch ${JSON.stringify(baseBranch)} in ${repoPath}: ${baseCommitRes.stderr}`,
+        );
+      }
+      const baseCommit = baseCommitRes.stdout.trim();
+
+      let committedWorktreeChanges = false;
+      const resolvedWinnerWorktree = options.worktreePath ? resolve(options.worktreePath) : null;
+
+      if (resolvedWinnerWorktree && (await pathExists(resolvedWinnerWorktree))) {
+        const statusRes = await this.runGit(
+          resolvedWinnerWorktree,
+          ["status", "--porcelain"],
+          true,
+          false,
+        );
+        if (statusRes.exitCode === 0 && statusRes.stdout.trim().length > 0) {
+          const identityEnv = await this.buildCommitIdentityEnv(resolvedWinnerWorktree);
+          await this.runGit(resolvedWinnerWorktree, ["add", "-A"], false, true, identityEnv);
+          await this.runGit(
+            resolvedWinnerWorktree,
+            ["commit", "-m", commitMessage],
+            false,
+            true,
+            identityEnv,
+          );
+          committedWorktreeChanges = true;
+        }
+      }
+
+      const winnerBranchRes = await this.runGit(
+        repoPath,
+        ["rev-parse", "--verify", `refs/heads/${winnerBranch}^{commit}`],
+        true,
+      );
+      if (winnerBranchRes.exitCode !== 0 || winnerBranchRes.stdout.trim().length === 0) {
+        throw new Error(
+          `Failed to resolve winnerBranch ${JSON.stringify(winnerBranch)} in ${repoPath}: ${winnerBranchRes.stderr}`,
+        );
+      }
+      const winnerBranchCommit = winnerBranchRes.stdout.trim();
+      let sourceCommit = winnerBranchCommit;
+
+      if (checkpointRef && !committedWorktreeChanges) {
+        const cpCommitRes = await this.runGit(
+          repoPath,
+          ["rev-parse", "--verify", `${checkpointRef}^{commit}`],
+          true,
+        );
+        if (cpCommitRes.exitCode !== 0 || cpCommitRes.stdout.trim().length === 0) {
+          throw new Error(
+            `Failed to resolve winnerCheckpointRef ${JSON.stringify(checkpointRef)} in ${repoPath}: ${cpCommitRes.stderr}`,
+          );
+        }
+        const cpCommit = cpCommitRes.stdout.trim();
+
+        if (cpCommit !== winnerBranchCommit) {
+          const cpAlreadyMerged = await this.runGit(
+            repoPath,
+            ["merge-base", "--is-ancestor", cpCommit, winnerBranchCommit],
+            true,
+          );
+          if (cpAlreadyMerged.exitCode !== 0) {
+            const [cpTreeRes, winnerTreeRes] = await Promise.all([
+              this.runGit(repoPath, ["rev-parse", `${cpCommit}^{tree}`]),
+              this.runGit(repoPath, ["rev-parse", `${winnerBranchCommit}^{tree}`]),
+            ]);
+            if (cpTreeRes.stdout.trim() !== winnerTreeRes.stdout.trim()) {
+              const identityEnv = await this.buildCommitIdentityEnv(repoPath);
+              const commitTreeRes = await this.runGit(
+                repoPath,
+                [
+                  "commit-tree",
+                  cpTreeRes.stdout.trim(),
+                  "-p",
+                  winnerBranchCommit,
+                  "-m",
+                  commitMessage,
+                ],
+                false,
+                true,
+                identityEnv,
+              );
+              sourceCommit = commitTreeRes.stdout.trim();
+              committedWorktreeChanges = true;
+
+              const checkedOutWinner = await this.findCheckedOutWorktreeForBranch(
+                repoPath,
+                winnerBranch,
+              );
+              if (!checkedOutWinner) {
+                await this.runGit(repoPath, [
+                  "update-ref",
+                  `refs/heads/${winnerBranch}`,
+                  sourceCommit,
+                  winnerBranchCommit,
+                ]);
+              }
+            }
+          }
+        }
+      }
+
+      if (sourceCommit === baseCommit) {
+        return {
+          adoptedCommit: baseCommit,
+          mergedIntoBranch: baseBranch,
+          fastForward: true,
+          committedWorktreeChanges,
+        };
+      }
+
+      const ffCheck = await this.runGit(
+        repoPath,
+        ["merge-base", "--is-ancestor", baseCommit, sourceCommit],
+        true,
+      );
+      const isFastForward = ffCheck.exitCode === 0;
+      const checkedOutBaseWorktree = await this.findCheckedOutWorktreeForBranch(
+        repoPath,
+        baseBranch,
+      );
+
+      if (checkedOutBaseWorktree) {
+        const baseStatusRes = await this.runGit(
+          checkedOutBaseWorktree,
+          ["status", "--porcelain"],
+          true,
+          false,
+        );
+        if (baseStatusRes.exitCode === 0 && baseStatusRes.stdout.trim().length > 0) {
+          throw new Error(
+            `Cannot adopt ${winnerBranch} into ${baseBranch}: working tree at ${checkedOutBaseWorktree} has uncommitted changes`,
+          );
+        }
+
+        const identityEnv = await this.buildCommitIdentityEnv(checkedOutBaseWorktree);
+        if (isFastForward) {
+          await this.runGit(
+            checkedOutBaseWorktree,
+            ["merge", "--ff-only", sourceCommit],
+            false,
+            true,
+            identityEnv,
+          );
+        } else {
+          const mergeRes = await this.runGit(
+            checkedOutBaseWorktree,
+            ["merge", "--no-ff", "--no-edit", "-m", commitMessage, sourceCommit],
+            true,
+            true,
+            identityEnv,
+          );
+          if (mergeRes.exitCode !== 0) {
+            await this.runGit(checkedOutBaseWorktree, ["merge", "--abort"], true);
+            throw new Error(
+              `Failed to merge ${winnerBranch} into ${baseBranch}: ${(mergeRes.stderr || mergeRes.stdout).trim()}`,
+            );
+          }
+        }
+
+        const headRes = await this.runGit(checkedOutBaseWorktree, ["rev-parse", "HEAD"]);
+        return {
+          adoptedCommit: headRes.stdout.trim(),
+          mergedIntoBranch: baseBranch,
+          fastForward: isFastForward,
+          committedWorktreeChanges,
+        };
+      }
+
+      if (isFastForward) {
+        await this.runGit(repoPath, [
+          "update-ref",
+          `refs/heads/${baseBranch}`,
+          sourceCommit,
+          baseCommit,
+        ]);
+        return {
+          adoptedCommit: sourceCommit,
+          mergedIntoBranch: baseBranch,
+          fastForward: true,
+          committedWorktreeChanges,
+        };
+      }
+
+      const mergeTreeRes = await this.runGit(
+        repoPath,
+        ["merge-tree", "--write-tree", baseCommit, sourceCommit],
+        true,
+      );
+      if (mergeTreeRes.exitCode !== 0) {
+        throw new Error(
+          `Failed to merge ${winnerBranch} into ${baseBranch} (conflict): ${(mergeTreeRes.stdout || mergeTreeRes.stderr).trim()}`,
+        );
+      }
+
+      const mergedTreeSha = mergeTreeRes.stdout.split(/\r?\n/)[0]?.trim();
+      if (!mergedTreeSha) {
+        throw new Error(
+          `git merge-tree returned empty tree SHA for ${winnerBranch} -> ${baseBranch}`,
+        );
+      }
+
+      const identityEnv = await this.buildCommitIdentityEnv(repoPath);
+      const mergeCommitRes = await this.runGit(
+        repoPath,
+        ["commit-tree", mergedTreeSha, "-p", baseCommit, "-p", sourceCommit, "-m", commitMessage],
+        false,
+        true,
+        identityEnv,
+      );
+      const adoptedCommit = mergeCommitRes.stdout.trim();
+      await this.runGit(repoPath, [
+        "update-ref",
+        `refs/heads/${baseBranch}`,
+        adoptedCommit,
+        baseCommit,
+      ]);
+
+      return {
+        adoptedCommit,
+        mergedIntoBranch: baseBranch,
+        fastForward: false,
+        committedWorktreeChanges,
       };
     });
   }

@@ -83,7 +83,9 @@ CREATE TABLE IF NOT EXISTS threads (
     'idle', 'queued', 'running', 'awaiting_permission',
     'reminded', 'needs_input', 'blocked', 'completed', 'failed', 'archived'
   )),
+  read_only INTEGER NOT NULL DEFAULT 0,
   remind_at INTEGER,
+  remind_note TEXT,
   finish_summary TEXT,
   finish_next_steps TEXT,
   latest_checkpoint_summary TEXT,
@@ -264,6 +266,59 @@ CREATE TABLE IF NOT EXISTS processes (
   engine TEXT NOT NULL,
   recorded_at INTEGER NOT NULL
 );
+
+-- 8. Phase 4: Arenas, Engine Circuit Breakers, Failover Suggestions & /btw Chips
+CREATE TABLE IF NOT EXISTS arenas (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  title TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  base_commit TEXT NOT NULL,
+  context_version INTEGER NOT NULL,
+  source_thread_id TEXT NOT NULL,
+  source_seq INTEGER NOT NULL,
+  engines_json TEXT NOT NULL,
+  worker_thread_ids_json TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('running', 'ready', 'adopted', 'discarded')),
+  winner_thread_id TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS engine_circuits (
+  engine TEXT PRIMARY KEY,
+  state TEXT NOT NULL CHECK (state IN ('closed', 'open', 'half_open')),
+  consecutive_quota_errors INTEGER NOT NULL DEFAULT 0,
+  opened_at INTEGER,
+  cooldown_until INTEGER,
+  last_error TEXT
+);
+
+CREATE TABLE IF NOT EXISTS failover_suggestions (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  failed_engine TEXT NOT NULL,
+  suggested_engine TEXT,
+  reason TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'dismissed')),
+  created_at INTEGER NOT NULL,
+  resolved_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS btw_chips (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  worker_thread_id TEXT NOT NULL REFERENCES threads(id),
+  title TEXT NOT NULL,
+  read_only INTEGER NOT NULL DEFAULT 0,
+  engine TEXT,
+  status TEXT,
+  ordinal INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_btw_chips_thread_ord ON btw_chips(thread_id, ordinal);
 `;
 
 export const JOURNAL_DB_SCHEMA_SQL = `

@@ -58,6 +58,16 @@ export type CoordinatorPromptHandler = (
   payload: Extract<ClientCommandPayload, { type: "SendPrompt" }>,
 ) => Promise<ExecutedCommandResult>;
 
+export type StartArenaHandler = (
+  commandId: string,
+  payload: Extract<ClientCommandPayload, { type: "StartArena" }>,
+) => Promise<ExecutedCommandResult>;
+
+export type AdoptArenaWinnerHandler = (
+  commandId: string,
+  payload: Extract<ClientCommandPayload, { type: "AdoptArenaWinner" }>,
+) => Promise<ExecutedCommandResult>;
+
 export interface WsGatewayOptions {
   readonly epoch: string;
   readonly mainDb: MainDb;
@@ -77,6 +87,10 @@ export interface WsGatewayOptions {
   readonly createPullRequest?: CreatePullRequestHandler;
   /** Optional handler routing Coordinator user `SendPrompt` through `InboxScheduler`. */
   readonly coordinatorPrompt?: CoordinatorPromptHandler;
+  /** Optional handler resolving shared `baseCommit` + launching Arena via `SessionManager`. */
+  readonly startArena?: StartArenaHandler;
+  /** Optional handler adopting an Arena winner branch/PR and cleaning up losers via `SessionManager`. */
+  readonly adoptArenaWinner?: AdoptArenaWinnerHandler;
 }
 
 /**
@@ -130,6 +144,8 @@ export class WsGateway {
   private getThreadDiffHandler: ThreadDiffHandler | undefined;
   private createPullRequestHandler: CreatePullRequestHandler | undefined;
   private coordinatorPromptHandler: CoordinatorPromptHandler | undefined;
+  private startArenaHandler: StartArenaHandler | undefined;
+  private adoptArenaWinnerHandler: AdoptArenaWinnerHandler | undefined;
   private httpServer: HttpServer | null = null;
   private wss: WebSocketServer | null = null;
   private listeningPort: number | null = null;
@@ -156,6 +172,8 @@ export class WsGateway {
     this.getThreadDiffHandler = options.getThreadDiff;
     this.createPullRequestHandler = options.createPullRequest;
     this.coordinatorPromptHandler = options.coordinatorPrompt;
+    this.startArenaHandler = options.startArena;
+    this.adoptArenaWinnerHandler = options.adoptArenaWinner;
 
     this.unsubscribeQueue = this.commandQueue.onCommitted((result) => {
       this.handleCommittedCommand(result);
@@ -188,6 +206,14 @@ export class WsGateway {
 
   setCoordinatorPromptHandler(handler: CoordinatorPromptHandler): void {
     this.coordinatorPromptHandler = handler;
+  }
+
+  setStartArenaHandler(handler: StartArenaHandler): void {
+    this.startArenaHandler = handler;
+  }
+
+  setAdoptArenaWinnerHandler(handler: AdoptArenaWinnerHandler): void {
+    this.adoptArenaWinnerHandler = handler;
   }
 
   /** Returns a point-in-time map of active streaming message texts for synchronous snapshot merging. */
@@ -787,6 +813,10 @@ export class WsGateway {
       let result: ExecutedCommandResult;
       if (payload.type === "CreatePullRequest") {
         result = await this.executeCreatePullRequest(commandId, payload);
+      } else if (payload.type === "StartArena" && this.startArenaHandler) {
+        result = await this.startArenaHandler(commandId, payload);
+      } else if (payload.type === "AdoptArenaWinner" && this.adoptArenaWinnerHandler) {
+        result = await this.adoptArenaWinnerHandler(commandId, payload);
       } else if (
         payload.type === "SendPrompt" &&
         this.coordinatorPromptHandler &&

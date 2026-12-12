@@ -1,8 +1,13 @@
 import type {
+  ArenaGroup,
+  BtwChipItem,
   Command,
   CoordinatorInboxItem,
   CoordinatorViolation,
   DomainEvent,
+  EngineCircuitStatus,
+  EngineId,
+  FailoverSuggestion,
   InboxItemKind,
   MessageItem,
   OutboxEffect,
@@ -25,6 +30,14 @@ import type {
   Turn,
   TurnStatus,
 } from "@anyprojects/contracts";
+
+export const ENGINE_PRIORITY_ORDER: readonly EngineId[] = [
+  "claude",
+  "codex",
+  "antigravity",
+  "grok",
+];
+export const DEFAULT_CIRCUIT_COOLDOWN_MS = 5 * 60 * 1_000;
 
 export interface DecisionContext {
   readonly now: number;
@@ -58,6 +71,10 @@ export interface OrchestratorState {
   readonly autonomousPausedByProject: Readonly<Record<string, boolean>>;
   readonly spawnDedupKeys: Readonly<Record<string, SpawnDedupEntry>>;
   readonly violations: Readonly<Record<string, readonly CoordinatorViolation[]>>;
+  readonly btwChips: Readonly<Record<string, BtwChipItem>>;
+  readonly arenas: Readonly<Record<string, ArenaGroup>>;
+  readonly engineCircuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
+  readonly failoverSuggestions: Readonly<Record<string, FailoverSuggestion>>;
 }
 
 export interface DecisionResult {
@@ -157,7 +174,57 @@ export function createEmptyOrchestratorState(): OrchestratorState {
     autonomousPausedByProject: {},
     spawnDedupKeys: {},
     violations: {},
+    btwChips: {},
+    arenas: {},
+    engineCircuits: {},
+    failoverSuggestions: {},
   };
+}
+
+export function getEngineCircuitStatus(
+  circuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>,
+  engine: EngineId,
+): EngineCircuitStatus {
+  return (
+    circuits[engine] ?? {
+      engine,
+      state: "closed",
+      consecutiveQuotaErrors: 0,
+      openedAt: null,
+      cooldownUntil: null,
+      lastError: null,
+    }
+  );
+}
+
+export function canDispatchEngine(
+  circuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>,
+  engine: EngineId,
+): boolean {
+  return getEngineCircuitStatus(circuits, engine).state !== "open";
+}
+
+/**
+ * Selects the first healthy (`state === "closed"`) fallback engine strictly different
+ * from `failedEngine`. Never returns `failedEngine` or any non-closed engine.
+ * Returns `null` when all fallback engines are non-closed (forcing human escalation).
+ */
+export function selectHealthyFallbackEngine(
+  circuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>,
+  failedEngine: EngineId,
+  order: readonly EngineId[] = ENGINE_PRIORITY_ORDER,
+): EngineId | null {
+  for (const candidate of order) {
+    if (candidate === failedEngine) {
+      continue;
+    }
+    const status = circuits[candidate];
+    const circuitState = status?.state ?? "closed";
+    if (circuitState === "closed") {
+      return candidate;
+    }
+  }
+  return null;
 }
 
 function getSharedContext(state: OrchestratorState, projectId: string): SharedContextState {
@@ -320,6 +387,18 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
       if (!existing) {
         return state;
       }
+      let nextBtwChips = state.btwChips;
+      for (const chip of Object.values(state.btwChips)) {
+        if (chip.workerThreadId === existing.id && chip.status !== event.payload.status) {
+          if (nextBtwChips === state.btwChips) {
+            nextBtwChips = { ...state.btwChips };
+          }
+          (nextBtwChips as Record<string, BtwChipItem>)[chip.id] = {
+            ...chip,
+            status: event.payload.status,
+          };
+        }
+      }
       return {
         ...state,
         threads: {
@@ -331,6 +410,7 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
             updatedAt: event.createdAt,
           },
         },
+        btwChips: nextBtwChips,
       };
     }
 
@@ -903,6 +983,183 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
         },
       };
     }
+
+    case "ProjectSettingsUpdated": {
+      const { project } = event.payload;
+      return {
+        ...state,
+        projects: {
+          ...state.projects,
+          [project.id]: project,
+        },
+      };
+    }
+
+    case "BtwSpawned": {
+      const { chip, ordinal } = event.payload;
+      const currentNext = state.nextOrdinalByThread[chip.threadId] ?? 0;
+      return {
+        ...state,
+        btwChips: {
+          ...state.btwChips,
+          [chip.id]: chip,
+        },
+        nextOrdinalByThread: {
+          ...state.nextOrdinalByThread,
+          [chip.threadId]: Math.max(currentNext, ordinal + 1),
+        },
+      };
+    }
+
+    case "ArenaStarted":
+    case "ArenaUpdated":
+    case "ArenaWinnerAdopted":
+    case "ArenaDiscarded": {
+      const { arena } = event.payload;
+      return {
+        ...state,
+        arenas: {
+          ...state.arenas,
+          [arena.id]: arena,
+        },
+      };
+    }
+
+    case "ReminderScheduled": {
+      const existing = state.threads[event.payload.threadId];
+      if (!existing) {
+        return state;
+      }
+      return {
+        ...state,
+        threads: {
+          ...state.threads,
+          [existing.id]: {
+            ...existing,
+            status: "reminded",
+            remindAt: event.payload.remindAt,
+            remindNote: event.payload.note,
+            revision: existing.revision + 1,
+            updatedAt: event.createdAt,
+          },
+        },
+      };
+    }
+
+    case "ReminderCancelled": {
+      const existing = state.threads[event.payload.threadId];
+      if (!existing) {
+        return state;
+      }
+      return {
+        ...state,
+        threads: {
+          ...state.threads,
+          [existing.id]: {
+            ...existing,
+            status: existing.status === "reminded" ? "idle" : existing.status,
+            remindAt: null,
+            remindNote: null,
+            revision: existing.revision + 1,
+            updatedAt: event.createdAt,
+          },
+        },
+      };
+    }
+
+    case "ReminderTriggered": {
+      const existing = state.threads[event.payload.threadId];
+      if (!existing) {
+        return state;
+      }
+      return {
+        ...state,
+        threads: {
+          ...state.threads,
+          [existing.id]: {
+            ...existing,
+            status: "idle",
+            remindAt: null,
+            remindNote: null,
+            revision: existing.revision + 1,
+            updatedAt: event.createdAt,
+          },
+        },
+      };
+    }
+
+    case "EngineCircuitUpdated": {
+      const { circuit } = event.payload;
+      return {
+        ...state,
+        engineCircuits: {
+          ...state.engineCircuits,
+          [circuit.engine]: circuit,
+        },
+      };
+    }
+
+    case "FailoverSuggested":
+    case "FailoverResolved": {
+      const { suggestion } = event.payload;
+      return {
+        ...state,
+        failoverSuggestions: {
+          ...state.failoverSuggestions,
+          [suggestion.id]: suggestion,
+        },
+      };
+    }
+  }
+}
+
+function maybeEmitArenaReadyEvent(
+  state: OrchestratorState,
+  ctx: DecisionContext,
+  projectId: string,
+  updatedThreadId: string,
+  updatedStatus: ThreadStatus,
+  events: DomainEvent[],
+): void {
+  const thread = state.threads[updatedThreadId];
+  if (!thread?.arenaGroupId) {
+    return;
+  }
+  const arena = state.arenas[thread.arenaGroupId];
+  if (arena?.status !== "running") {
+    return;
+  }
+  const isSettled = (status: ThreadStatus): boolean =>
+    status === "completed" ||
+    status === "failed" ||
+    status === "blocked" ||
+    status === "needs_input" ||
+    status === "idle" ||
+    status === "archived";
+
+  const allSettled = arena.workerThreadIds.every((tid) => {
+    const st = tid === updatedThreadId ? updatedStatus : state.threads[tid]?.status;
+    return st !== undefined && isSettled(st);
+  });
+  if (allSettled) {
+    events.push({
+      eventId: ctx.nextId(),
+      projectId,
+      repoId: null,
+      aggregateKind: "arena",
+      aggregateId: arena.id,
+      eventType: "ArenaUpdated",
+      eventVersion: 1,
+      commandId: ctx.commandId,
+      createdAt: ctx.now,
+      payload: {
+        arena: {
+          ...arena,
+          status: "ready",
+          updatedAt: ctx.now,
+        },
+      },
+    });
   }
 }
 
@@ -1703,14 +1960,24 @@ export function decide(
         },
       });
       // Preserve explicit Worker terminal status set via `finish(...)` (`completed`/`blocked`/`needs_input`)
+      let resolvedThreadStatus: ThreadStatus = thread?.status ?? "idle";
       if (
         !thread ||
         (thread.status !== "completed" &&
           thread.status !== "blocked" &&
           thread.status !== "needs_input")
       ) {
+        resolvedThreadStatus = "idle";
         events.push(makeThreadStatusEvent(ctx, command.projectId, turn.threadId, "idle"));
       }
+      maybeEmitArenaReadyEvent(
+        state,
+        ctx,
+        command.projectId,
+        turn.threadId,
+        resolvedThreadStatus,
+        events,
+      );
       if (thread?.role === "coordinator" && isAutonomousTrigger(turn.triggerKind)) {
         const project = state.projects[command.projectId];
         const limit = project?.maxAutonomousTurns ?? 6;
@@ -1787,6 +2054,7 @@ export function decide(
         },
         makeThreadStatusEvent(ctx, command.projectId, turn.threadId, "failed"),
       );
+      maybeEmitArenaReadyEvent(state, ctx, command.projectId, turn.threadId, "failed", events);
       return finalizeDecision(state, events, outboxEffects);
     }
 
@@ -2664,8 +2932,13 @@ export function decide(
       // Enqueue pointer notification into Coordinator's durable inbox
       const coord = findPrimaryCoordinatorThread(state, command.projectId);
       if (coord) {
+        const isBtw = worker.origin === "btw";
         const inboxKind: InboxItemKind =
-          command.status === "done" ? "worker_finished" : "worker_question";
+          command.status === "done"
+            ? isBtw
+              ? "btw_finished"
+              : "worker_finished"
+            : "worker_question";
         const supersededItemIds = findCoalescableInboxIds(state, coord.id, inboxKind, worker.id);
         const supersededSet = new Set(supersededItemIds);
         const pendingCount = countPendingInboxForThread(state, coord.id, supersededSet) + 1;
@@ -2676,7 +2949,7 @@ export function decide(
           kind: inboxKind,
           refId: worker.id,
           refRev: nextRevision,
-          wakes: true,
+          wakes: !(isBtw && command.status === "done"),
           trustLevel: "trusted",
           status: "pending",
           deliveredTurnId: null,
@@ -2696,6 +2969,7 @@ export function decide(
           payload: { item: inboxItem, supersededItemIds, pendingCount },
         });
       }
+      maybeEmitArenaReadyEvent(state, ctx, command.projectId, worker.id, nextThreadStatus, events);
       return finalizeDecision(state, events, outboxEffects);
     }
 
@@ -2880,6 +3154,1477 @@ export function decide(
         commandId: ctx.commandId,
         createdAt: ctx.now,
         payload: { violation },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "BtwRequested": {
+      const project = state.projects[command.projectId];
+      if (!project) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
+      }
+      const coordThread = state.threads[command.coordinatorThreadId];
+      if (!coordThread || coordThread.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Coordinator thread ${command.coordinatorThreadId} not found in project ${command.projectId}`,
+        );
+      }
+      if (state.threads[command.workerThreadId]) {
+        throw new OrchestratorError(
+          "ALREADY_EXISTS",
+          `Worker thread ${command.workerThreadId} already exists`,
+        );
+      }
+
+      const readOnly = command.readOnly === true;
+      const engine = command.engine ?? project.defaultWorkerEngine;
+      const trimmedText = command.text.trim();
+      const title =
+        command.title?.trim() ||
+        (trimmedText.length > 0
+          ? trimmedText.slice(0, 60)
+          : readOnly
+            ? "Quick Answer"
+            : "Side Task");
+
+      const runningCount = countRunningWorkers(state, command.projectId);
+      const isAtCapacity = runningCount >= project.maxConcurrentWorkers;
+      const workerStatus: ThreadStatus = isAtCapacity ? "queued" : "running";
+
+      const fromThread = command.fromThreadId ? state.threads[command.fromThreadId] : undefined;
+      if (command.fromThreadId && (!fromThread || fromThread.projectId !== command.projectId)) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Source thread ${command.fromThreadId} not found in project ${command.projectId}`,
+        );
+      }
+      const fromCommit = command.fromCommit ?? fromThread?.latestCheckpointRef ?? undefined;
+
+      const workerThread: Thread = {
+        id: command.workerThreadId,
+        projectId: command.projectId,
+        role: "worker",
+        origin: "btw",
+        arenaGroupId: null,
+        parentThreadId: command.coordinatorThreadId,
+        forkFromSeq: null,
+        title,
+        preferredEngine: engine,
+        preferredModel: command.model ?? null,
+        preferredEffort: command.effort ?? null,
+        status: workerStatus,
+        readOnly,
+        remindAt: null,
+        remindNote: null,
+        finishSummary: null,
+        finishNextSteps: null,
+        latestCheckpointSummary: null,
+        latestCheckpointRef: fromCommit ?? null,
+        conflictThreadIds: [],
+        revision: 0,
+        createdAt: ctx.now,
+        updatedAt: ctx.now,
+      };
+
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "thread",
+        aggregateId: workerThread.id,
+        eventType: "ThreadCreated",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { thread: workerThread },
+      });
+
+      if (!readOnly) {
+        const task: TaskItem = {
+          id: command.taskId ?? ctx.nextId(),
+          projectId: command.projectId,
+          title,
+          assignedThreadId: workerThread.id,
+          arenaGroupId: null,
+          status: workerStatus === "running" ? "in_progress" : "queued",
+          createdAt: ctx.now,
+          updatedAt: ctx.now,
+        };
+        events.push({
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "task",
+          aggregateId: task.id,
+          eventType: "TaskUpserted",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: { task },
+        });
+      }
+
+      const chipOrdinal = getNextOrdinal(state, coordThread.id);
+      const chip: BtwChipItem = {
+        kind: "btwChip",
+        id: command.chipId,
+        threadId: coordThread.id,
+        workerThreadId: workerThread.id,
+        title,
+        readOnly,
+        engine,
+        status: workerStatus,
+      };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "thread",
+        aggregateId: coordThread.id,
+        eventType: "BtwSpawned",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { chip, ordinal: chipOrdinal },
+      });
+
+      // Invariant (docs/01 §2.2): `/btw` NEVER invokes a Coordinator turn and enqueues wakes=false
+      const supersededItemIds = findCoalescableInboxIds(
+        state,
+        coordThread.id,
+        "btw_spawned",
+        workerThread.id,
+      );
+      const supersededSet = new Set(supersededItemIds);
+      const pendingCount = countPendingInboxForThread(state, coordThread.id, supersededSet) + 1;
+      const inboxItem: CoordinatorInboxItem = {
+        id: command.inboxItemId ?? ctx.nextId(),
+        projectId: command.projectId,
+        threadId: coordThread.id,
+        kind: "btw_spawned",
+        refId: workerThread.id,
+        refRev: 0,
+        wakes: false,
+        trustLevel: "trusted",
+        status: "pending",
+        deliveredTurnId: null,
+        createdSeq: 0,
+        summary: readOnly
+          ? `Spawned read-only /btw "${title}" (${engine})`
+          : `Spawned /btw worker "${title}" (${engine})`,
+      };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "thread",
+        aggregateId: coordThread.id,
+        eventType: "InboxItemEnqueued",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { item: inboxItem, supersededItemIds, pendingCount },
+      });
+
+      const primaryRepo = Object.values(state.repositories).find(
+        (r) => r.projectId === command.projectId && r.isPrimary,
+      );
+      if (!readOnly && primaryRepo) {
+        outboxEffects.push({
+          id: ctx.nextId(),
+          projectId: command.projectId,
+          effectType: "CREATE_WORKTREE",
+          idempotencyClass: "idempotent",
+          payload: {
+            threadId: workerThread.id,
+            repoId: primaryRepo.id,
+            baseBranch: command.baseBranch ?? primaryRepo.defaultBaseBranch,
+            ...(fromCommit !== undefined ? { fromCommit } : {}),
+            ...(project.worktreeSetupScript !== null
+              ? { setupScript: project.worktreeSetupScript }
+              : {}),
+          },
+        });
+      }
+
+      if (!isAtCapacity) {
+        const initialTurn: Turn = {
+          id: command.initialTurnId,
+          threadId: workerThread.id,
+          engineSessionId: null,
+          triggerKind: "user",
+          trustLevel: "trusted",
+          status: "requested",
+          preambleBlobSha256: null,
+          startCheckpointRef: null,
+          endCheckpointRef: null,
+          errorKind: null,
+          errorDetail: null,
+          startedAt: ctx.now,
+          endedAt: null,
+        };
+        const userMessage: MessageItem = {
+          kind: "message",
+          id: command.initialUserMessageId,
+          threadId: workerThread.id,
+          turnId: initialTurn.id,
+          role: "user",
+          status: "complete",
+          text: command.text,
+          ordinal: 0,
+          createdAt: ctx.now,
+        };
+        events.push(
+          {
+            eventId: ctx.nextId(),
+            projectId: command.projectId,
+            repoId: null,
+            aggregateKind: "turn",
+            aggregateId: initialTurn.id,
+            eventType: "TurnRequested",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: { turn: initialTurn, userMessage },
+          },
+          {
+            eventId: ctx.nextId(),
+            projectId: command.projectId,
+            repoId: null,
+            aggregateKind: "turn",
+            aggregateId: initialTurn.id,
+            eventType: "MessageStarted",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: { item: userMessage, ordinal: 0 },
+          },
+        );
+        outboxEffects.push({
+          id: ctx.nextId(),
+          projectId: command.projectId,
+          effectType: "START_TURN",
+          idempotencyClass: "at-most-once",
+          payload: {
+            threadId: workerThread.id,
+            turnId: initialTurn.id,
+            userMessageId: userMessage.id,
+            text: command.text,
+          },
+        });
+      }
+
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "ForkThread": {
+      const project = state.projects[command.projectId];
+      if (!project) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
+      }
+      const sourceThread = state.threads[command.sourceThreadId];
+      if (!sourceThread || sourceThread.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Source thread ${command.sourceThreadId} not found in project ${command.projectId}`,
+        );
+      }
+      if (state.threads[command.newThreadId]) {
+        throw new OrchestratorError(
+          "ALREADY_EXISTS",
+          `Thread ${command.newThreadId} already exists`,
+        );
+      }
+
+      const fromCommit = command.fromCommit ?? sourceThread.latestCheckpointRef ?? undefined;
+      const engine = command.engine ?? sourceThread.preferredEngine;
+      const title = command.title?.trim() || `Fork: ${sourceThread.title}`;
+
+      const forkedThread: Thread = {
+        id: command.newThreadId,
+        projectId: command.projectId,
+        role: "worker",
+        origin: "fork",
+        arenaGroupId: null,
+        parentThreadId: sourceThread.id,
+        forkFromSeq: command.fromSeq ?? null,
+        title,
+        preferredEngine: engine,
+        preferredModel: command.model ?? sourceThread.preferredModel,
+        preferredEffort: command.effort ?? sourceThread.preferredEffort,
+        status: "idle",
+        remindAt: null,
+        remindNote: null,
+        finishSummary: null,
+        finishNextSteps: null,
+        latestCheckpointSummary: sourceThread.latestCheckpointSummary,
+        latestCheckpointRef: fromCommit ?? null,
+        conflictThreadIds: [],
+        revision: 0,
+        createdAt: ctx.now,
+        updatedAt: ctx.now,
+      };
+
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "thread",
+        aggregateId: forkedThread.id,
+        eventType: "ThreadCreated",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { thread: forkedThread },
+      });
+
+      const task: TaskItem = {
+        id: command.taskId ?? ctx.nextId(),
+        projectId: command.projectId,
+        title,
+        assignedThreadId: forkedThread.id,
+        arenaGroupId: null,
+        status: "queued",
+        createdAt: ctx.now,
+        updatedAt: ctx.now,
+      };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "task",
+        aggregateId: task.id,
+        eventType: "TaskUpserted",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { task },
+      });
+
+      const primaryRepo = Object.values(state.repositories).find(
+        (r) => r.projectId === command.projectId && r.isPrimary,
+      );
+      if (primaryRepo) {
+        outboxEffects.push({
+          id: ctx.nextId(),
+          projectId: command.projectId,
+          effectType: "CREATE_WORKTREE",
+          idempotencyClass: "idempotent",
+          payload: {
+            threadId: forkedThread.id,
+            repoId: primaryRepo.id,
+            baseBranch: command.baseBranch ?? primaryRepo.defaultBaseBranch,
+            ...(fromCommit !== undefined ? { fromCommit } : {}),
+            ...(project.worktreeSetupScript !== null
+              ? { setupScript: project.worktreeSetupScript }
+              : {}),
+          },
+        });
+      }
+
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "StartArena": {
+      const project = state.projects[command.projectId];
+      if (!project) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
+      }
+      const sourceThread = state.threads[command.sourceThreadId];
+      if (!sourceThread || sourceThread.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Source thread ${command.sourceThreadId} not found in project ${command.projectId}`,
+        );
+      }
+      if (state.arenas[command.arenaGroupId]) {
+        throw new OrchestratorError(
+          "ALREADY_EXISTS",
+          `Arena ${command.arenaGroupId} already exists`,
+        );
+      }
+      if (command.engines.length === 0) {
+        throw new OrchestratorError("INVALID_STATE", "StartArena requires at least one engine");
+      }
+      if (
+        command.workerThreadIds.length !== command.engines.length ||
+        command.initialTurnIds.length !== command.engines.length ||
+        command.initialUserMessageIds.length !== command.engines.length
+      ) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          "StartArena workerThreadIds, initialTurnIds, and initialUserMessageIds must match engines length",
+        );
+      }
+      for (const workerId of command.workerThreadIds) {
+        if (state.threads[workerId]) {
+          throw new OrchestratorError("ALREADY_EXISTS", `Worker thread ${workerId} already exists`);
+        }
+      }
+
+      const arena: ArenaGroup = {
+        id: command.arenaGroupId,
+        projectId: command.projectId,
+        title: command.title,
+        prompt: command.prompt,
+        baseCommit: command.baseCommit,
+        contextVersion: command.contextVersion,
+        sourceThreadId: command.sourceThreadId,
+        sourceSeq: command.sourceSeq,
+        engines: [...command.engines],
+        workerThreadIds: [...command.workerThreadIds],
+        status: "running",
+        winnerThreadId: null,
+        createdAt: ctx.now,
+        updatedAt: ctx.now,
+      };
+
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "arena",
+        aggregateId: arena.id,
+        eventType: "ArenaStarted",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { arena },
+      });
+
+      const primaryRepo = Object.values(state.repositories).find(
+        (r) => r.projectId === command.projectId && r.isPrimary,
+      );
+
+      for (let idx = 0; idx < command.engines.length; idx += 1) {
+        const engine = command.engines[idx] as EngineId;
+        const workerThreadId = command.workerThreadIds[idx] as string;
+        const initialTurnId = command.initialTurnIds[idx] as string;
+        const initialUserMessageId = command.initialUserMessageIds[idx] as string;
+        const taskId = command.taskIds?.[idx] ?? ctx.nextId();
+        const workerTitle = `${command.title} [${engine}]`;
+
+        const workerThread: Thread = {
+          id: workerThreadId,
+          projectId: command.projectId,
+          role: "worker",
+          origin: "arena",
+          arenaGroupId: arena.id,
+          parentThreadId: command.sourceThreadId,
+          forkFromSeq: command.sourceSeq,
+          title: workerTitle,
+          preferredEngine: engine,
+          preferredModel: null,
+          preferredEffort: null,
+          status: "running",
+          remindAt: null,
+          remindNote: null,
+          finishSummary: null,
+          finishNextSteps: null,
+          latestCheckpointSummary: null,
+          latestCheckpointRef: command.baseCommit || null,
+          conflictThreadIds: [],
+          revision: 0,
+          createdAt: ctx.now,
+          updatedAt: ctx.now,
+        };
+
+        const task: TaskItem = {
+          id: taskId,
+          projectId: command.projectId,
+          title: workerTitle,
+          assignedThreadId: workerThread.id,
+          arenaGroupId: arena.id,
+          status: "in_progress",
+          createdAt: ctx.now,
+          updatedAt: ctx.now,
+        };
+
+        const initialTurn: Turn = {
+          id: initialTurnId,
+          threadId: workerThread.id,
+          engineSessionId: null,
+          triggerKind: "user",
+          trustLevel: "trusted",
+          status: "requested",
+          preambleBlobSha256: null,
+          startCheckpointRef: null,
+          endCheckpointRef: null,
+          errorKind: null,
+          errorDetail: null,
+          startedAt: ctx.now,
+          endedAt: null,
+        };
+
+        const userMessage: MessageItem = {
+          kind: "message",
+          id: initialUserMessageId,
+          threadId: workerThread.id,
+          turnId: initialTurn.id,
+          role: "user",
+          status: "complete",
+          text: command.prompt,
+          ordinal: 0,
+          createdAt: ctx.now,
+        };
+
+        events.push(
+          {
+            eventId: ctx.nextId(),
+            projectId: command.projectId,
+            repoId: null,
+            aggregateKind: "thread",
+            aggregateId: workerThread.id,
+            eventType: "ThreadCreated",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: { thread: workerThread },
+          },
+          {
+            eventId: ctx.nextId(),
+            projectId: command.projectId,
+            repoId: null,
+            aggregateKind: "task",
+            aggregateId: task.id,
+            eventType: "TaskUpserted",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: { task },
+          },
+          {
+            eventId: ctx.nextId(),
+            projectId: command.projectId,
+            repoId: null,
+            aggregateKind: "turn",
+            aggregateId: initialTurn.id,
+            eventType: "TurnRequested",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: { turn: initialTurn, userMessage },
+          },
+          {
+            eventId: ctx.nextId(),
+            projectId: command.projectId,
+            repoId: null,
+            aggregateKind: "turn",
+            aggregateId: initialTurn.id,
+            eventType: "MessageStarted",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: { item: userMessage, ordinal: 0 },
+          },
+        );
+
+        if (primaryRepo) {
+          outboxEffects.push({
+            id: ctx.nextId(),
+            projectId: command.projectId,
+            effectType: "CREATE_WORKTREE",
+            idempotencyClass: "idempotent",
+            payload: {
+              threadId: workerThread.id,
+              repoId: primaryRepo.id,
+              baseBranch: command.baseBranch ?? primaryRepo.defaultBaseBranch,
+              ...(command.baseCommit ? { fromCommit: command.baseCommit } : {}),
+              ...(project.worktreeSetupScript !== null
+                ? { setupScript: project.worktreeSetupScript }
+                : {}),
+            },
+          });
+        }
+
+        outboxEffects.push({
+          id: ctx.nextId(),
+          projectId: command.projectId,
+          effectType: "START_TURN",
+          idempotencyClass: "at-most-once",
+          payload: {
+            threadId: workerThread.id,
+            turnId: initialTurn.id,
+            userMessageId: userMessage.id,
+            text: command.prompt,
+          },
+        });
+      }
+
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "AdoptArenaWinner":
+    case "FinalizeArenaAdoption": {
+      const arena = state.arenas[command.arenaGroupId];
+      if (!arena || arena.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Arena ${command.arenaGroupId} not found in project ${command.projectId}`,
+        );
+      }
+      // Invariant: unique winner & irreversible adoption — reject double adoption!
+      if (arena.status === "adopted" || arena.winnerThreadId !== null) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Arena ${arena.id} has already been adopted (winner=${arena.winnerThreadId})`,
+        );
+      }
+      if (arena.status === "discarded") {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Arena ${arena.id} was discarded and cannot be adopted`,
+        );
+      }
+      if (!arena.workerThreadIds.includes(command.winnerThreadId)) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Thread ${command.winnerThreadId} is not a participant of arena ${arena.id}`,
+        );
+      }
+
+      const loserThreadIds = arena.workerThreadIds.filter((tid) => tid !== command.winnerThreadId);
+      const updatedArena: ArenaGroup = {
+        ...arena,
+        status: "adopted",
+        winnerThreadId: command.winnerThreadId,
+        updatedAt: ctx.now,
+      };
+      const strategy: "merge" | "pr" =
+        command.type === "AdoptArenaWinner"
+          ? (command.strategy ?? "merge")
+          : command.prUrl
+            ? "pr"
+            : "merge";
+
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "arena",
+        aggregateId: arena.id,
+        eventType: "ArenaWinnerAdopted",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          arena: updatedArena,
+          winnerThreadId: command.winnerThreadId,
+          loserThreadIds,
+          strategy,
+          ...(command.type === "FinalizeArenaAdoption" && command.adoptedCommit !== undefined
+            ? { adoptedCommit: command.adoptedCommit }
+            : {}),
+          ...(command.type === "FinalizeArenaAdoption" && command.mergedIntoBranch !== undefined
+            ? { mergedIntoBranch: command.mergedIntoBranch }
+            : {}),
+          ...(command.type === "FinalizeArenaAdoption" && command.prUrl !== undefined
+            ? { prUrl: command.prUrl }
+            : {}),
+        },
+      });
+
+      // Mark winner thread completed and update its task
+      const winnerThread = state.threads[command.winnerThreadId];
+      if (winnerThread && winnerThread.status !== "completed") {
+        events.push(makeThreadStatusEvent(ctx, command.projectId, winnerThread.id, "completed"));
+      }
+      const winnerTask = Object.values(state.tasks).find(
+        (t) => t.projectId === command.projectId && t.assignedThreadId === command.winnerThreadId,
+      );
+      if (winnerTask) {
+        events.push({
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "task",
+          aggregateId: winnerTask.id,
+          eventType: "TaskUpserted",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: {
+            task: {
+              ...winnerTask,
+              status: strategy === "merge" ? "merged" : "review",
+              updatedAt: ctx.now,
+            },
+          },
+        });
+      }
+
+      const primaryRepo = Object.values(state.repositories).find(
+        (r) => r.projectId === command.projectId && r.isPrimary,
+      );
+
+      // Archive all losing Arena workers and schedule REMOVE_WORKTREE cleanup
+      for (const loserId of loserThreadIds) {
+        const loserThread = state.threads[loserId];
+        if (loserThread && loserThread.status !== "archived") {
+          events.push(makeThreadStatusEvent(ctx, command.projectId, loserId, "archived"));
+        }
+        const loserTask = Object.values(state.tasks).find(
+          (t) => t.projectId === command.projectId && t.assignedThreadId === loserId,
+        );
+        if (loserTask && loserTask.status !== "cancelled") {
+          events.push({
+            eventId: ctx.nextId(),
+            projectId: command.projectId,
+            repoId: null,
+            aggregateKind: "task",
+            aggregateId: loserTask.id,
+            eventType: "TaskUpserted",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: {
+              task: {
+                ...loserTask,
+                status: "cancelled",
+                updatedAt: ctx.now,
+              },
+            },
+          });
+        }
+        const repoId = state.worktrees[loserId]?.repoId ?? primaryRepo?.id;
+        if (repoId) {
+          outboxEffects.push({
+            id: ctx.nextId(),
+            projectId: command.projectId,
+            effectType: "REMOVE_WORKTREE",
+            idempotencyClass: "idempotent",
+            payload: {
+              threadId: loserId,
+              repoId,
+              force: true,
+            },
+          });
+        }
+      }
+
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "DiscardArena": {
+      const arena = state.arenas[command.arenaGroupId];
+      if (!arena || arena.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Arena ${command.arenaGroupId} not found in project ${command.projectId}`,
+        );
+      }
+      if (arena.status === "adopted") {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Arena ${arena.id} has already been adopted and cannot be discarded`,
+        );
+      }
+      if (arena.status === "discarded") {
+        throw new OrchestratorError("INVALID_STATE", `Arena ${arena.id} is already discarded`);
+      }
+
+      const updatedArena: ArenaGroup = {
+        ...arena,
+        status: "discarded",
+        winnerThreadId: null,
+        updatedAt: ctx.now,
+      };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "arena",
+        aggregateId: arena.id,
+        eventType: "ArenaDiscarded",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          arena: updatedArena,
+          archivedThreadIds: [...arena.workerThreadIds],
+        },
+      });
+
+      const primaryRepo = Object.values(state.repositories).find(
+        (r) => r.projectId === command.projectId && r.isPrimary,
+      );
+
+      for (const workerId of arena.workerThreadIds) {
+        const workerThread = state.threads[workerId];
+        if (workerThread && workerThread.status !== "archived") {
+          events.push(makeThreadStatusEvent(ctx, command.projectId, workerId, "archived"));
+        }
+        const task = Object.values(state.tasks).find(
+          (t) => t.projectId === command.projectId && t.assignedThreadId === workerId,
+        );
+        if (task && task.status !== "cancelled") {
+          events.push({
+            eventId: ctx.nextId(),
+            projectId: command.projectId,
+            repoId: null,
+            aggregateKind: "task",
+            aggregateId: task.id,
+            eventType: "TaskUpserted",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: {
+              task: {
+                ...task,
+                status: "cancelled",
+                updatedAt: ctx.now,
+              },
+            },
+          });
+        }
+        const repoId = state.worktrees[workerId]?.repoId ?? primaryRepo?.id;
+        if (repoId) {
+          outboxEffects.push({
+            id: ctx.nextId(),
+            projectId: command.projectId,
+            effectType: "REMOVE_WORKTREE",
+            idempotencyClass: "idempotent",
+            payload: {
+              threadId: workerId,
+              repoId,
+              force: true,
+            },
+          });
+        }
+      }
+
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "ScheduleReminder": {
+      const thread = state.threads[command.threadId];
+      if (!thread || thread.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Thread ${command.threadId} not found in project ${command.projectId}`,
+        );
+      }
+      if (thread.role === "coordinator") {
+        throw new OrchestratorError(
+          "FORBIDDEN",
+          "Cannot schedule reminder on the Coordinator thread",
+        );
+      }
+      if (thread.status === "archived") {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Cannot schedule reminder on archived thread ${thread.id}`,
+        );
+      }
+      if (!Number.isFinite(command.remindAt) || command.remindAt <= 0) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Invalid remindAt timestamp: ${String(command.remindAt)}`,
+        );
+      }
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "thread",
+        aggregateId: thread.id,
+        eventType: "ReminderScheduled",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          threadId: thread.id,
+          remindAt: command.remindAt,
+          note: command.note ?? null,
+        },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "CancelReminder": {
+      const thread = state.threads[command.threadId];
+      if (!thread || thread.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Thread ${command.threadId} not found in project ${command.projectId}`,
+        );
+      }
+      if (thread.status !== "reminded" && thread.remindAt === null) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Thread ${thread.id} does not have an active reminder`,
+        );
+      }
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "thread",
+        aggregateId: thread.id,
+        eventType: "ReminderCancelled",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          threadId: thread.id,
+        },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "TriggerDueReminder": {
+      const thread = state.threads[command.threadId];
+      if (!thread || thread.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Thread ${command.threadId} not found in project ${command.projectId}`,
+        );
+      }
+      if (thread.status !== "reminded") {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Thread ${thread.id} is not in reminded state (status=${thread.status})`,
+        );
+      }
+      const triggeredAt = command.triggeredAt ?? ctx.now;
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "thread",
+        aggregateId: thread.id,
+        eventType: "ReminderTriggered",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          threadId: thread.id,
+          triggeredAt,
+        },
+      });
+
+      const coord = findPrimaryCoordinatorThread(state, command.projectId);
+      if (coord) {
+        const supersededItemIds = findCoalescableInboxIds(state, coord.id, "reminder", thread.id);
+        const supersededSet = new Set(supersededItemIds);
+        const pendingCount = countPendingInboxForThread(state, coord.id, supersededSet) + 1;
+        const noteSuffix = thread.remindNote ? `: ${thread.remindNote}` : "";
+        const inboxItem: CoordinatorInboxItem = {
+          id: command.inboxItemId ?? ctx.nextId(),
+          projectId: command.projectId,
+          threadId: coord.id,
+          kind: "reminder",
+          refId: thread.id,
+          refRev: thread.revision + 1,
+          wakes: true,
+          trustLevel: "trusted",
+          status: "pending",
+          deliveredTurnId: null,
+          createdSeq: 0,
+          summary: `Reminder due for "${thread.title}"${noteSuffix}`,
+        };
+        events.push({
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "thread",
+          aggregateId: coord.id,
+          eventType: "InboxItemEnqueued",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: { item: inboxItem, supersededItemIds, pendingCount },
+        });
+      }
+
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "RecordQuotaFailure": {
+      const project = state.projects[command.projectId];
+      if (!project) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
+      }
+      const thread = state.threads[command.threadId];
+      if (!thread || thread.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Thread ${command.threadId} not found in project ${command.projectId}`,
+        );
+      }
+
+      const prevCircuit = getEngineCircuitStatus(state.engineCircuits, command.engine);
+      const cooldownMs = Math.max(1_000, command.cooldownMs ?? DEFAULT_CIRCUIT_COOLDOWN_MS);
+      const updatedCircuit: EngineCircuitStatus = {
+        engine: command.engine,
+        state: "open",
+        consecutiveQuotaErrors: prevCircuit.consecutiveQuotaErrors + 1,
+        openedAt: ctx.now,
+        cooldownUntil: ctx.now + cooldownMs,
+        lastError: command.errorDetail,
+      };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "circuit",
+        aggregateId: command.engine,
+        eventType: "EngineCircuitUpdated",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { circuit: updatedCircuit },
+      });
+
+      const nextCircuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>> = {
+        ...state.engineCircuits,
+        [command.engine]: updatedCircuit,
+      };
+      const suggestedEngine = selectHealthyFallbackEngine(nextCircuits, command.engine);
+
+      // Opt-in automatic failover when healthy target exists
+      if (project.autoFailoverEnabled && suggestedEngine !== null) {
+        const autoSuggestion: FailoverSuggestion = {
+          id: command.suggestionId,
+          projectId: command.projectId,
+          threadId: thread.id,
+          failedEngine: command.engine,
+          suggestedEngine,
+          reason: command.errorDetail,
+          status: "accepted",
+          createdAt: ctx.now,
+          resolvedAt: ctx.now,
+        };
+        events.push(
+          {
+            eventId: ctx.nextId(),
+            projectId: command.projectId,
+            repoId: null,
+            aggregateKind: "failover",
+            aggregateId: autoSuggestion.id,
+            eventType: "FailoverSuggested",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: { suggestion: autoSuggestion },
+          },
+          {
+            eventId: ctx.nextId(),
+            projectId: command.projectId,
+            repoId: null,
+            aggregateKind: "thread",
+            aggregateId: thread.id,
+            eventType: "ThreadEngineSwitched",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: {
+              threadId: thread.id,
+              engine: suggestedEngine,
+              model: null,
+              effort: null,
+            },
+          },
+        );
+
+        const activeTurn = findActiveTurnForThread(state, thread.id);
+        if (!activeTurn) {
+          const failoverTurnId = command.failoverTurnId ?? ctx.nextId();
+          const failoverMsgId = command.failoverUserMessageId ?? ctx.nextId();
+          const failoverText = `Auto-failover from ${command.engine} (quota exceeded) to ${suggestedEngine}. Continue from the current worktree and latest checkpoint.`;
+          const ordinal = getNextOrdinal(state, thread.id);
+          const turn: Turn = {
+            id: failoverTurnId,
+            threadId: thread.id,
+            engineSessionId: null,
+            triggerKind: "handover",
+            trustLevel: "trusted",
+            status: "requested",
+            preambleBlobSha256: null,
+            startCheckpointRef: null,
+            endCheckpointRef: null,
+            errorKind: null,
+            errorDetail: null,
+            startedAt: ctx.now,
+            endedAt: null,
+          };
+          const userMessage: MessageItem = {
+            kind: "message",
+            id: failoverMsgId,
+            threadId: thread.id,
+            turnId: turn.id,
+            role: "user",
+            status: "complete",
+            text: failoverText,
+            ordinal,
+            createdAt: ctx.now,
+          };
+          events.push(
+            {
+              eventId: ctx.nextId(),
+              projectId: command.projectId,
+              repoId: null,
+              aggregateKind: "turn",
+              aggregateId: turn.id,
+              eventType: "TurnRequested",
+              eventVersion: 1,
+              commandId: ctx.commandId,
+              createdAt: ctx.now,
+              payload: { turn, userMessage },
+            },
+            {
+              eventId: ctx.nextId(),
+              projectId: command.projectId,
+              repoId: null,
+              aggregateKind: "turn",
+              aggregateId: turn.id,
+              eventType: "MessageStarted",
+              eventVersion: 1,
+              commandId: ctx.commandId,
+              createdAt: ctx.now,
+              payload: { item: userMessage, ordinal },
+            },
+            makeThreadStatusEvent(ctx, command.projectId, thread.id, "running"),
+          );
+          outboxEffects.push({
+            id: ctx.nextId(),
+            projectId: command.projectId,
+            effectType: "START_TURN",
+            idempotencyClass: "at-most-once",
+            payload: {
+              threadId: thread.id,
+              turnId: turn.id,
+              userMessageId: userMessage.id,
+              text: failoverText,
+            },
+          });
+        }
+        return finalizeDecision(state, events, outboxEffects);
+      }
+
+      // Default (one-click user approval) OR all-open escalation (suggestedEngine === null)
+      const reason =
+        suggestedEngine === null
+          ? `All engines are rate-limited (${command.errorDetail}). Manual intervention required.`
+          : command.errorDetail;
+      const suggestion: FailoverSuggestion = {
+        id: command.suggestionId,
+        projectId: command.projectId,
+        threadId: thread.id,
+        failedEngine: command.engine,
+        suggestedEngine,
+        reason,
+        status: "pending",
+        createdAt: ctx.now,
+        resolvedAt: null,
+      };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "failover",
+        aggregateId: suggestion.id,
+        eventType: "FailoverSuggested",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { suggestion },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "ResetCircuitBreaker": {
+      if (!state.projects[command.projectId]) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
+      }
+      const prev = getEngineCircuitStatus(state.engineCircuits, command.engine);
+      const nextState = command.state ?? "closed";
+      const circuit: EngineCircuitStatus =
+        nextState === "closed"
+          ? {
+              engine: command.engine,
+              state: "closed",
+              consecutiveQuotaErrors: 0,
+              openedAt: null,
+              cooldownUntil: null,
+              lastError: null,
+            }
+          : nextState === "half_open"
+            ? {
+                ...prev,
+                state: "half_open",
+                cooldownUntil: null,
+              }
+            : {
+                ...prev,
+                state: "open",
+                openedAt: ctx.now,
+                cooldownUntil: ctx.now + DEFAULT_CIRCUIT_COOLDOWN_MS,
+              };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "circuit",
+        aggregateId: command.engine,
+        eventType: "EngineCircuitUpdated",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { circuit },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "AcceptFailover": {
+      const suggestion = state.failoverSuggestions[command.suggestionId];
+      if (!suggestion || suggestion.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Failover suggestion ${command.suggestionId} not found in project ${command.projectId}`,
+        );
+      }
+      if (suggestion.status !== "pending") {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Failover suggestion ${suggestion.id} is already ${suggestion.status}`,
+        );
+      }
+      const targetEngine = command.targetEngine ?? suggestion.suggestedEngine;
+      if (!targetEngine) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Failover suggestion ${suggestion.id} has no healthy target engine available`,
+        );
+      }
+      if (targetEngine === suggestion.failedEngine) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Failover target engine cannot be the failed engine "${suggestion.failedEngine}"`,
+        );
+      }
+      if (!canDispatchEngine(state.engineCircuits, targetEngine)) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Target engine "${targetEngine}" circuit breaker is open`,
+        );
+      }
+      const thread = state.threads[suggestion.threadId];
+      if (!thread || thread.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Thread ${suggestion.threadId} not found in project ${command.projectId}`,
+        );
+      }
+
+      const resolved: FailoverSuggestion = {
+        ...suggestion,
+        suggestedEngine: targetEngine,
+        status: "accepted",
+        resolvedAt: ctx.now,
+      };
+      events.push(
+        {
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "failover",
+          aggregateId: resolved.id,
+          eventType: "FailoverResolved",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: { suggestion: resolved },
+        },
+        {
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "thread",
+          aggregateId: thread.id,
+          eventType: "ThreadEngineSwitched",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: {
+            threadId: thread.id,
+            engine: targetEngine,
+            model: null,
+            effort: null,
+          },
+        },
+      );
+
+      const activeTurn = findActiveTurnForThread(state, thread.id);
+      if (!activeTurn) {
+        const failoverTurnId = command.failoverTurnId ?? ctx.nextId();
+        const failoverMsgId = command.failoverUserMessageId ?? ctx.nextId();
+        const failoverText = `Failover accepted: switching from ${suggestion.failedEngine} to ${targetEngine}. Continue from the current worktree and latest checkpoint.`;
+        const ordinal = getNextOrdinal(state, thread.id);
+        const turn: Turn = {
+          id: failoverTurnId,
+          threadId: thread.id,
+          engineSessionId: null,
+          triggerKind: "handover",
+          trustLevel: "trusted",
+          status: "requested",
+          preambleBlobSha256: null,
+          startCheckpointRef: null,
+          endCheckpointRef: null,
+          errorKind: null,
+          errorDetail: null,
+          startedAt: ctx.now,
+          endedAt: null,
+        };
+        const userMessage: MessageItem = {
+          kind: "message",
+          id: failoverMsgId,
+          threadId: thread.id,
+          turnId: turn.id,
+          role: "user",
+          status: "complete",
+          text: failoverText,
+          ordinal,
+          createdAt: ctx.now,
+        };
+        events.push(
+          {
+            eventId: ctx.nextId(),
+            projectId: command.projectId,
+            repoId: null,
+            aggregateKind: "turn",
+            aggregateId: turn.id,
+            eventType: "TurnRequested",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: { turn, userMessage },
+          },
+          {
+            eventId: ctx.nextId(),
+            projectId: command.projectId,
+            repoId: null,
+            aggregateKind: "turn",
+            aggregateId: turn.id,
+            eventType: "MessageStarted",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: { item: userMessage, ordinal },
+          },
+          makeThreadStatusEvent(ctx, command.projectId, thread.id, "running"),
+        );
+        outboxEffects.push({
+          id: ctx.nextId(),
+          projectId: command.projectId,
+          effectType: "START_TURN",
+          idempotencyClass: "at-most-once",
+          payload: {
+            threadId: thread.id,
+            turnId: turn.id,
+            userMessageId: userMessage.id,
+            text: failoverText,
+          },
+        });
+      }
+
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "DismissFailover": {
+      const suggestion = state.failoverSuggestions[command.suggestionId];
+      if (!suggestion || suggestion.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Failover suggestion ${command.suggestionId} not found in project ${command.projectId}`,
+        );
+      }
+      if (suggestion.status !== "pending") {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Failover suggestion ${suggestion.id} is already ${suggestion.status}`,
+        );
+      }
+      const resolved: FailoverSuggestion = {
+        ...suggestion,
+        status: "dismissed",
+        resolvedAt: ctx.now,
+      };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "failover",
+        aggregateId: resolved.id,
+        eventType: "FailoverResolved",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { suggestion: resolved },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "UpdateProjectSettings": {
+      const project = state.projects[command.projectId];
+      if (!project) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
+      }
+      if (
+        command.maxConcurrentWorkers !== undefined &&
+        (!Number.isInteger(command.maxConcurrentWorkers) ||
+          command.maxConcurrentWorkers < 1 ||
+          command.maxConcurrentWorkers > 32)
+      ) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Invalid maxConcurrentWorkers: ${String(command.maxConcurrentWorkers)}`,
+        );
+      }
+      if (
+        command.maxAutonomousTurns !== undefined &&
+        (!Number.isInteger(command.maxAutonomousTurns) ||
+          command.maxAutonomousTurns < 1 ||
+          command.maxAutonomousTurns > 100)
+      ) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Invalid maxAutonomousTurns: ${String(command.maxAutonomousTurns)}`,
+        );
+      }
+
+      const updatedProject: Project = {
+        ...project,
+        autoFailoverEnabled:
+          command.autoFailoverEnabled !== undefined
+            ? command.autoFailoverEnabled
+            : project.autoFailoverEnabled,
+        worktreeSetupScript:
+          command.worktreeSetupScript !== undefined
+            ? command.worktreeSetupScript
+            : project.worktreeSetupScript,
+        maxConcurrentWorkers:
+          command.maxConcurrentWorkers !== undefined
+            ? command.maxConcurrentWorkers
+            : project.maxConcurrentWorkers,
+        maxAutonomousTurns:
+          command.maxAutonomousTurns !== undefined
+            ? command.maxAutonomousTurns
+            : project.maxAutonomousTurns,
+        updatedAt: ctx.now,
+      };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "project",
+        aggregateId: project.id,
+        eventType: "ProjectSettingsUpdated",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { project: updatedProject },
       });
       return finalizeDecision(state, events, outboxEffects);
     }

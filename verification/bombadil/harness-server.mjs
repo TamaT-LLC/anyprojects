@@ -41,6 +41,11 @@ export const DEFAULT_FIXTURE = {
   seedPermissionId: "perm-seed-01",
   seedTaskId: "task-seed-01",
   seedProposalId: "prop-seed-01",
+  seedArenaId: "arena-seed-01",
+  seedArenaClaudeId: "thread-arena-claude",
+  seedArenaCodexId: "thread-arena-codex",
+  seedRemindedThreadId: "thread-reminded-01",
+  seedFailoverId: "failover-seed-01",
 };
 
 function createInitialState(origin) {
@@ -310,6 +315,145 @@ function createInitialState(origin) {
     overallVersion: 2,
   };
 
+  const arenaClaudeThread = {
+    id: DEFAULT_FIXTURE.seedArenaClaudeId,
+    projectId: DEFAULT_FIXTURE.projectId,
+    role: "worker",
+    origin: "arena",
+    arenaGroupId: DEFAULT_FIXTURE.seedArenaId,
+    parentThreadId: DEFAULT_FIXTURE.coordinatorThreadId,
+    forkFromSeq: 1,
+    title: "Arena (Claude) — Token Validator",
+    preferredEngine: "claude",
+    preferredModel: null,
+    preferredEffort: null,
+    status: "completed",
+    remindAt: null,
+    remindNote: null,
+    finishSummary: "Implemented strict token validation with constant-time HMAC verification.",
+    finishNextSteps: "Ready to adopt into main branch.",
+    latestCheckpointSummary: "Added HMAC verification & boundary tests",
+    latestCheckpointRef: "refs/anyprojects/checkpoints/thread-arena-claude/end",
+    conflictThreadIds: [],
+    revision: 1,
+    createdAt: now - 35_000,
+    updatedAt: now - 30_000,
+  };
+
+  const arenaCodexThread = {
+    id: DEFAULT_FIXTURE.seedArenaCodexId,
+    projectId: DEFAULT_FIXTURE.projectId,
+    role: "worker",
+    origin: "arena",
+    arenaGroupId: DEFAULT_FIXTURE.seedArenaId,
+    parentThreadId: DEFAULT_FIXTURE.coordinatorThreadId,
+    forkFromSeq: 1,
+    title: "Arena (Codex) — Token Validator",
+    preferredEngine: "codex",
+    preferredModel: null,
+    preferredEffort: null,
+    status: "completed",
+    remindAt: null,
+    remindNote: null,
+    finishSummary: "Refactored token validation with zero-allocation parser and full unit suite.",
+    finishNextSteps: "Benchmarked 2x faster on long headers.",
+    latestCheckpointSummary: "Zero-allocation token validator + 8 tests",
+    latestCheckpointRef: "refs/anyprojects/checkpoints/thread-arena-codex/end",
+    conflictThreadIds: [],
+    revision: 1,
+    createdAt: now - 35_000,
+    updatedAt: now - 29_000,
+  };
+
+  const remindedWorkerThread = {
+    id: DEFAULT_FIXTURE.seedRemindedThreadId,
+    projectId: DEFAULT_FIXTURE.projectId,
+    role: "worker",
+    origin: "spawned",
+    arenaGroupId: null,
+    parentThreadId: DEFAULT_FIXTURE.coordinatorThreadId,
+    forkFromSeq: null,
+    title: "Worker — Deferred Audit",
+    preferredEngine: "antigravity",
+    preferredModel: null,
+    preferredEffort: null,
+    status: "reminded",
+    remindAt: now + 3_600_000,
+    remindNote: "Revisit after verification completes",
+    finishSummary: null,
+    finishNextSteps: null,
+    latestCheckpointSummary: "Paused pending reminder wake",
+    latestCheckpointRef: null,
+    conflictThreadIds: [],
+    revision: 1,
+    createdAt: now - 38_000,
+    updatedAt: now - 32_000,
+  };
+
+  const seedArena = {
+    id: DEFAULT_FIXTURE.seedArenaId,
+    projectId: DEFAULT_FIXTURE.projectId,
+    title: "Arena — Token Validator",
+    prompt: "Compare Claude and Codex implementations of session token validation",
+    baseCommit: "a1b2c3d4e5f67890",
+    contextVersion: 2,
+    sourceThreadId: DEFAULT_FIXTURE.coordinatorThreadId,
+    sourceSeq: 1,
+    engines: ["claude", "codex"],
+    workerThreadIds: [DEFAULT_FIXTURE.seedArenaClaudeId, DEFAULT_FIXTURE.seedArenaCodexId],
+    status: "ready",
+    winnerThreadId: null,
+    createdAt: now - 35_000,
+    updatedAt: now - 29_000,
+  };
+
+  const engineCircuits = {
+    claude: {
+      engine: "claude",
+      state: "closed",
+      consecutiveQuotaErrors: 0,
+      openedAt: null,
+      cooldownUntil: null,
+      lastError: null,
+    },
+    codex: {
+      engine: "codex",
+      state: "closed",
+      consecutiveQuotaErrors: 0,
+      openedAt: null,
+      cooldownUntil: null,
+      lastError: null,
+    },
+    antigravity: {
+      engine: "antigravity",
+      state: "closed",
+      consecutiveQuotaErrors: 0,
+      openedAt: null,
+      cooldownUntil: null,
+      lastError: null,
+    },
+    grok: {
+      engine: "grok",
+      state: "open",
+      consecutiveQuotaErrors: 2,
+      openedAt: now - 20_000,
+      cooldownUntil: now + 280_000,
+      lastError: "Grok rate limit reached (429)",
+    },
+  };
+
+  const seedFailover = {
+    id: DEFAULT_FIXTURE.seedFailoverId,
+    projectId: DEFAULT_FIXTURE.projectId,
+    threadId: DEFAULT_FIXTURE.workerThreadId,
+    failedEngine: "grok",
+    suggestedEngine: "codex",
+    reason: "Grok quota limit reached (429)",
+    status: "pending",
+    createdAt: now - 15_000,
+    resolvedAt: null,
+  };
+
   return {
     epoch: DEFAULT_FIXTURE.epoch,
     seq: 1,
@@ -319,12 +463,18 @@ function createInitialState(origin) {
     threads: {
       [coordThread.id]: coordThread,
       [workerThread.id]: workerThread,
+      [arenaClaudeThread.id]: arenaClaudeThread,
+      [arenaCodexThread.id]: arenaCodexThread,
+      [remindedWorkerThread.id]: remindedWorkerThread,
     },
     turns: { [seedTurn.id]: seedTurn },
     permissions: { [seedPermission.id]: seedPermission },
     timeline: {
       [coordThread.id]: [welcomeMessage.id, seedToolCall.id],
       [workerThread.id]: [],
+      [arenaClaudeThread.id]: [],
+      [arenaCodexThread.id]: [],
+      [remindedWorkerThread.id]: [],
     },
     items: {
       [welcomeMessage.id]: welcomeMessage,
@@ -332,6 +482,22 @@ function createInitialState(origin) {
     },
     worktrees: {
       [DEFAULT_FIXTURE.workerThreadId]: workerWorktree,
+      [DEFAULT_FIXTURE.seedArenaClaudeId]: {
+        threadId: DEFAULT_FIXTURE.seedArenaClaudeId,
+        repoId: DEFAULT_FIXTURE.repoId,
+        worktreePath: `${DEFAULT_FIXTURE.repoPath}/.worktrees/arena-claude`,
+        branchName: "ap/arena-claude-01",
+        baseBranch: "main",
+        baseCommit: "a1b2c3d4e5f67890",
+      },
+      [DEFAULT_FIXTURE.seedArenaCodexId]: {
+        threadId: DEFAULT_FIXTURE.seedArenaCodexId,
+        repoId: DEFAULT_FIXTURE.repoId,
+        worktreePath: `${DEFAULT_FIXTURE.repoPath}/.worktrees/arena-codex`,
+        branchName: "ap/arena-codex-01",
+        baseBranch: "main",
+        baseCommit: "a1b2c3d4e5f67890",
+      },
     },
     conflicts: {
       [DEFAULT_FIXTURE.workerThreadId]: [workerConflict],
@@ -342,6 +508,13 @@ function createInitialState(origin) {
       [seedTaskSecondary.id]: seedTaskSecondary,
     },
     sharedContext,
+    arenas: {
+      [seedArena.id]: seedArena,
+    },
+    engineCircuits,
+    failoverSuggestions: {
+      [seedFailover.id]: seedFailover,
+    },
     inboxPendingCount: 1,
     autonomousPaused: false,
     autonomousTurnsSinceUser: 1,
@@ -428,6 +601,16 @@ export async function startHarnessServer(options = {}) {
     context_proposals_reviewed: 0,
     task_status_updates: 0,
     autonomous_resumes: 0,
+    btw_spawned: 0,
+    threads_forked: 0,
+    arenas_started: 0,
+    arenas_adopted: 0,
+    arenas_discarded: 0,
+    reminders_scheduled: 0,
+    reminders_cancelled: 0,
+    failovers_accepted: 0,
+    failovers_dismissed: 0,
+    project_settings_updated: 0,
   };
 
   let idCounter = 100;
@@ -506,6 +689,9 @@ export async function startHarnessServer(options = {}) {
         prs: state.prs,
         tasks: state.tasks,
         sharedContext: state.sharedContext,
+        arenas: state.arenas,
+        engineCircuits: state.engineCircuits,
+        failoverSuggestions: state.failoverSuggestions,
         inboxPendingCount: state.inboxPendingCount,
         autonomousPaused: state.autonomousPaused,
         autonomousTurnsSinceUser: state.autonomousTurnsSinceUser,
@@ -1491,6 +1677,513 @@ export async function startHarnessServer(options = {}) {
             maxAutonomousTurns: project.maxAutonomousTurns,
           },
         ]);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
+      case "BtwRequested": {
+        const project = state.projects[payload.projectId];
+        const coord = state.threads[payload.coordinatorThreadId];
+        const text = String(payload.text ?? "").trim();
+        if (!project || !coord || !text) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_BTW",
+            message: "Valid projectId, coordinatorThreadId, and text are required for /btw.",
+          });
+          return;
+        }
+        const workerThreadId = nextId("thread-btw");
+        const chipId = nextId("btw-chip");
+        const engine = VALID_ENGINES.has(payload.engine)
+          ? payload.engine
+          : project.defaultWorkerEngine;
+        const readOnly = Boolean(payload.readOnly);
+        const title = text.length > 48 ? `${text.slice(0, 48).trim()}…` : text;
+        const workerThread = {
+          id: workerThreadId,
+          projectId: project.id,
+          role: "worker",
+          origin: "btw",
+          arenaGroupId: null,
+          parentThreadId: payload.fromThreadId ?? coord.id,
+          forkFromSeq: null,
+          title: readOnly ? `Ask: ${title}` : `BTW: ${title}`,
+          preferredEngine: engine,
+          preferredModel:
+            typeof payload.model === "string" && payload.model.trim().length > 0
+              ? payload.model.trim()
+              : null,
+          preferredEffort:
+            typeof payload.effort === "string" && payload.effort.trim().length > 0
+              ? payload.effort.trim()
+              : null,
+          status: "completed",
+          readOnly,
+          remindAt: null,
+          remindNote: null,
+          finishSummary: `Completed /btw side-task (${readOnly ? "read-only" : "worktree"}): ${title}`,
+          finishNextSteps: null,
+          latestCheckpointSummary: `Completed /btw on ${engine}`,
+          latestCheckpointRef: null,
+          conflictThreadIds: [],
+          revision: 1,
+          createdAt: now,
+          updatedAt: now,
+        };
+        const chip = {
+          kind: "btwChip",
+          id: chipId,
+          threadId: coord.id,
+          workerThreadId,
+          title,
+          readOnly,
+          engine,
+          status: "completed",
+        };
+        const replyMsgId = nextId("msg-btw");
+        const replyMsg = {
+          kind: "message",
+          id: replyMsgId,
+          threadId: workerThreadId,
+          turnId: nextId("turn-btw"),
+          role: "assistant",
+          status: "complete",
+          text: `### /btw (${engine}${readOnly ? " · read-only" : ""})\n\nHandled side-task without waking Coordinator: **${text}**`,
+          createdAt: now,
+        };
+
+        state.threads[workerThreadId] = workerThread;
+        state.timeline[workerThreadId] = [replyMsgId];
+        state.items[replyMsgId] = replyMsg;
+        state.items[chipId] = chip;
+        ensureTimelineEntry(coord.id, chipId);
+        counters.btw_spawned += 1;
+
+        const ops = [
+          { op: "thread.upserted", thread: workerThread },
+          { op: "message.started", item: replyMsg },
+          { op: "btw.spawned", chip },
+        ];
+        if (!readOnly) {
+          const wt = {
+            threadId: workerThreadId,
+            repoId: DEFAULT_FIXTURE.repoId,
+            worktreePath: `${DEFAULT_FIXTURE.repoPath}/.worktrees/${workerThreadId.slice(-6)}`,
+            branchName: `ap/btw-${workerThreadId.slice(-4)}`,
+            baseBranch: "main",
+            baseCommit: "a1b2c3d4e5f67890",
+          };
+          state.worktrees[workerThreadId] = wt;
+          ops.push({ op: "worktree.created", worktree: wt });
+        }
+
+        const seq = broadcastDelta(ops);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
+      case "ForkThread": {
+        const project = state.projects[payload.projectId];
+        const source = state.threads[payload.sourceThreadId];
+        if (!project || !source) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_FORK",
+            message: "Valid projectId and sourceThreadId are required for /fork.",
+          });
+          return;
+        }
+        const forkId = nextId("thread-fork");
+        const engine = VALID_ENGINES.has(payload.engine) ? payload.engine : source.preferredEngine;
+        const title =
+          typeof payload.title === "string" && payload.title.trim().length > 0
+            ? payload.title.trim()
+            : `Fork: ${source.title}`;
+        const forkedThread = {
+          id: forkId,
+          projectId: project.id,
+          role: "worker",
+          origin: "fork",
+          arenaGroupId: null,
+          parentThreadId: source.id,
+          forkFromSeq: typeof payload.fromSeq === "number" ? payload.fromSeq : state.seq,
+          title,
+          preferredEngine: engine,
+          preferredModel: null,
+          preferredEffort: null,
+          status: "idle",
+          remindAt: null,
+          remindNote: null,
+          finishSummary: null,
+          finishNextSteps: null,
+          latestCheckpointSummary: `Forked from ${source.title}`,
+          latestCheckpointRef: source.latestCheckpointRef,
+          conflictThreadIds: [],
+          revision: 1,
+          createdAt: now,
+          updatedAt: now,
+        };
+        const wt = {
+          threadId: forkId,
+          repoId: DEFAULT_FIXTURE.repoId,
+          worktreePath: `${DEFAULT_FIXTURE.repoPath}/.worktrees/${forkId.slice(-6)}`,
+          branchName: `ap/fork-${forkId.slice(-4)}`,
+          baseBranch: "main",
+          baseCommit: "a1b2c3d4e5f67890",
+        };
+        state.threads[forkId] = forkedThread;
+        state.timeline[forkId] = [];
+        state.worktrees[forkId] = wt;
+        counters.threads_forked += 1;
+
+        const seq = broadcastDelta([
+          { op: "thread.upserted", thread: forkedThread },
+          { op: "worktree.created", worktree: wt },
+        ]);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
+      case "StartArena": {
+        const project = state.projects[payload.projectId];
+        const engines = Array.isArray(payload.engines)
+          ? payload.engines.filter((e) => VALID_ENGINES.has(e))
+          : [];
+        const prompt = String(payload.prompt ?? "").trim();
+        if (!project || engines.length < 2 || engines.length > 4 || !prompt) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_ARENA",
+            message: "StartArena requires valid projectId, 2-4 engines, and prompt.",
+          });
+          return;
+        }
+        const arenaId = nextId("arena");
+        const title =
+          typeof payload.title === "string" && payload.title.trim().length > 0
+            ? payload.title.trim()
+            : `Arena — ${prompt.slice(0, 32)}`;
+        const workerThreadIds = [];
+        const ops = [];
+        for (const eng of engines) {
+          const wid = nextId(`thread-arena-${eng}`);
+          workerThreadIds.push(wid);
+          const workerThread = {
+            id: wid,
+            projectId: project.id,
+            role: "worker",
+            origin: "arena",
+            arenaGroupId: arenaId,
+            parentThreadId: payload.sourceThreadId ?? DEFAULT_FIXTURE.coordinatorThreadId,
+            forkFromSeq: state.seq,
+            title: `${title} (${eng})`,
+            preferredEngine: eng,
+            preferredModel: null,
+            preferredEffort: null,
+            status: "completed",
+            remindAt: null,
+            remindNote: null,
+            finishSummary: `${eng} candidate implementation for: ${prompt.slice(0, 64)}`,
+            finishNextSteps: null,
+            latestCheckpointSummary: `Completed candidate patch on ${eng}`,
+            latestCheckpointRef: `refs/anyprojects/checkpoints/${wid}/end`,
+            conflictThreadIds: [],
+            revision: 1,
+            createdAt: now,
+            updatedAt: now,
+          };
+          const wt = {
+            threadId: wid,
+            repoId: DEFAULT_FIXTURE.repoId,
+            worktreePath: `${DEFAULT_FIXTURE.repoPath}/.worktrees/${wid.slice(-6)}`,
+            branchName: `ap/arena-${eng}-${wid.slice(-4)}`,
+            baseBranch: "main",
+            baseCommit: "a1b2c3d4e5f67890",
+          };
+          state.threads[wid] = workerThread;
+          state.timeline[wid] = [];
+          state.worktrees[wid] = wt;
+          ops.push({ op: "thread.upserted", thread: workerThread });
+          ops.push({ op: "worktree.created", worktree: wt });
+        }
+        const arena = {
+          id: arenaId,
+          projectId: project.id,
+          title,
+          prompt,
+          baseCommit: "a1b2c3d4e5f67890",
+          contextVersion: state.sharedContext.overallVersion,
+          sourceThreadId: payload.sourceThreadId ?? DEFAULT_FIXTURE.coordinatorThreadId,
+          sourceSeq: state.seq,
+          engines,
+          workerThreadIds,
+          status: "ready",
+          winnerThreadId: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        state.arenas[arenaId] = arena;
+        ops.push({ op: "arena.upserted", arena });
+        counters.arenas_started += 1;
+
+        const seq = broadcastDelta(ops);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
+      case "AdoptArenaWinner": {
+        const arena = state.arenas[payload.arenaGroupId];
+        if (!arena?.workerThreadIds.includes(payload.winnerThreadId)) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_ARENA_ADOPT",
+            message: "Unknown arenaGroupId or winnerThreadId.",
+          });
+          return;
+        }
+        if (arena.status === "adopted" || arena.status === "discarded") {
+          safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
+          return;
+        }
+        const updatedArena = {
+          ...arena,
+          status: "adopted",
+          winnerThreadId: payload.winnerThreadId,
+          updatedAt: now,
+        };
+        state.arenas[arena.id] = updatedArena;
+        const ops = [{ op: "arena.upserted", arena: updatedArena }];
+        for (const wid of arena.workerThreadIds) {
+          if (wid === payload.winnerThreadId) {
+            continue;
+          }
+          const loser = state.threads[wid];
+          if (loser) {
+            const archived = { ...loser, status: "archived", updatedAt: now };
+            state.threads[wid] = archived;
+            ops.push({ op: "thread.upserted", thread: archived });
+          }
+        }
+        if (payload.strategy === "pr") {
+          counters.prs_created += 1;
+          const wt = state.worktrees[payload.winnerThreadId];
+          const pr = {
+            threadId: payload.winnerThreadId,
+            repoId: wt?.repoId ?? DEFAULT_FIXTURE.repoId,
+            prUrl: `${origin}/#pr-${counters.prs_created}`,
+            branchName: wt?.branchName ?? `ap/arena-winner`,
+            title: payload.prTitle ?? `Adopt ${arena.title}`,
+            createdAt: now,
+          };
+          state.prs[payload.winnerThreadId] = [...(state.prs[payload.winnerThreadId] ?? []), pr];
+          ops.push({ op: "pr.created", pr });
+        }
+        counters.arenas_adopted += 1;
+
+        const seq = broadcastDelta(ops);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
+      case "DiscardArena": {
+        const arena = state.arenas[payload.arenaGroupId];
+        if (!arena) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_ARENA",
+            message: "Unknown arenaGroupId.",
+          });
+          return;
+        }
+        if (arena.status === "adopted" || arena.status === "discarded") {
+          safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
+          return;
+        }
+        const discarded = {
+          ...arena,
+          status: "discarded",
+          updatedAt: now,
+        };
+        state.arenas[arena.id] = discarded;
+        const ops = [{ op: "arena.upserted", arena: discarded }];
+        for (const wid of arena.workerThreadIds) {
+          const worker = state.threads[wid];
+          if (worker) {
+            const archived = { ...worker, status: "archived", updatedAt: now };
+            state.threads[wid] = archived;
+            ops.push({ op: "thread.upserted", thread: archived });
+          }
+        }
+        counters.arenas_discarded += 1;
+
+        const seq = broadcastDelta(ops);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
+      case "ScheduleReminder": {
+        const thread = state.threads[payload.threadId];
+        if (!thread || typeof payload.remindAt !== "number") {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_REMINDER",
+            message: "Valid threadId and remindAt timestamp are required.",
+          });
+          return;
+        }
+        const reminded = {
+          ...thread,
+          status: "reminded",
+          remindAt: payload.remindAt,
+          remindNote:
+            typeof payload.note === "string" && payload.note.trim().length > 0
+              ? payload.note.trim()
+              : null,
+          updatedAt: now,
+        };
+        state.threads[thread.id] = reminded;
+        counters.reminders_scheduled += 1;
+
+        const seq = broadcastDelta([{ op: "thread.upserted", thread: reminded }]);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
+      case "CancelReminder": {
+        const thread = state.threads[payload.threadId];
+        if (!thread) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_REMINDER",
+            message: "Unknown threadId for CancelReminder.",
+          });
+          return;
+        }
+        const woke = {
+          ...thread,
+          status: thread.status === "reminded" ? "idle" : thread.status,
+          remindAt: null,
+          remindNote: null,
+          updatedAt: now,
+        };
+        state.threads[thread.id] = woke;
+        counters.reminders_cancelled += 1;
+
+        const seq = broadcastDelta([{ op: "thread.upserted", thread: woke }]);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
+      case "AcceptFailover": {
+        const suggestion = state.failoverSuggestions[payload.suggestionId];
+        if (!suggestion) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_FAILOVER",
+            message: "Unknown failover suggestionId.",
+          });
+          return;
+        }
+        if (suggestion.status !== "pending") {
+          safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
+          return;
+        }
+        const targetEngine = VALID_ENGINES.has(payload.targetEngine)
+          ? payload.targetEngine
+          : suggestion.suggestedEngine;
+        const accepted = {
+          ...suggestion,
+          status: "accepted",
+          resolvedAt: now,
+        };
+        state.failoverSuggestions[suggestion.id] = accepted;
+        const ops = [{ op: "failover.upserted", suggestion: accepted }];
+        const thread = state.threads[suggestion.threadId];
+        if (thread && targetEngine && VALID_ENGINES.has(targetEngine)) {
+          const switched = {
+            ...thread,
+            preferredEngine: targetEngine,
+            revision: thread.revision + 1,
+            updatedAt: now,
+          };
+          state.threads[thread.id] = switched;
+          ops.push({ op: "thread.upserted", thread: switched });
+        }
+        counters.failovers_accepted += 1;
+
+        const seq = broadcastDelta(ops);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
+      case "DismissFailover": {
+        const suggestion = state.failoverSuggestions[payload.suggestionId];
+        if (!suggestion) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_FAILOVER",
+            message: "Unknown failover suggestionId.",
+          });
+          return;
+        }
+        if (suggestion.status !== "pending") {
+          safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
+          return;
+        }
+        const dismissed = {
+          ...suggestion,
+          status: "dismissed",
+          resolvedAt: now,
+        };
+        state.failoverSuggestions[suggestion.id] = dismissed;
+        counters.failovers_dismissed += 1;
+
+        const seq = broadcastDelta([{ op: "failover.upserted", suggestion: dismissed }]);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
+      case "UpdateProjectSettings": {
+        const project = state.projects[payload.projectId];
+        if (!project) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_PROJECT",
+            message: "Unknown projectId for UpdateProjectSettings.",
+          });
+          return;
+        }
+        const updatedProject = {
+          ...project,
+          ...(typeof payload.autoFailoverEnabled === "boolean"
+            ? { autoFailoverEnabled: payload.autoFailoverEnabled }
+            : {}),
+          ...(payload.worktreeSetupScript !== undefined
+            ? { worktreeSetupScript: payload.worktreeSetupScript }
+            : {}),
+          ...(typeof payload.maxConcurrentWorkers === "number"
+            ? { maxConcurrentWorkers: payload.maxConcurrentWorkers }
+            : {}),
+          ...(typeof payload.maxAutonomousTurns === "number"
+            ? { maxAutonomousTurns: payload.maxAutonomousTurns }
+            : {}),
+          updatedAt: now,
+        };
+        state.projects[project.id] = updatedProject;
+        counters.project_settings_updated += 1;
+
+        const seq = broadcastDelta([{ op: "project.upserted", project: updatedProject }]);
         safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
         return;
       }

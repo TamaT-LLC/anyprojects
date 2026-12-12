@@ -30,6 +30,7 @@ import {
 } from "./orchestrator/recovery.js";
 import { CommandQueue } from "./runtime/command-queue.js";
 import { InboxScheduler } from "./runtime/inbox-scheduler.js";
+import { ReminderScheduler } from "./runtime/reminder-scheduler.js";
 import { SessionManager } from "./runtime/session-manager.js";
 import { WsGateway } from "./ws/gateway.js";
 
@@ -88,6 +89,8 @@ export interface StartServerOptions {
   readonly initTimeoutMs?: number;
   /** Coordinator Durable Inbox debounce window in ms (default 500ms). */
   readonly inboxDebounceMs?: number;
+  /** Wall-clock ReminderScheduler evaluation interval in ms (default 10,000ms). */
+  readonly reminderPollIntervalMs?: number;
   /** Coordinator Layer 4 turn wall-clock budget in ms (default 90,000ms). */
   readonly coordinatorTurnBudgetMs?: number;
   /** Enable Worker automatic single finish nudge on end_turn without finish (default true). */
@@ -110,6 +113,7 @@ export interface AnyProjectsServerHandle {
   readonly gitHubPr: GitHubPrService;
   readonly commandQueue: CommandQueue;
   readonly inboxScheduler: InboxScheduler;
+  readonly reminderScheduler: ReminderScheduler;
   readonly udsMcpServer: UdsMcpServer | null;
   readonly wsGateway: WsGateway;
   readonly sessionManager: SessionManager;
@@ -172,6 +176,7 @@ export async function startAnyProjectsServer(
     udsMcpServer: UdsMcpServer | null;
     commandQueue: CommandQueue | null;
     inboxScheduler: InboxScheduler | null;
+    reminderScheduler: ReminderScheduler | null;
     wsGateway: WsGateway | null;
     sessionManager: SessionManager | null;
   } = {
@@ -179,6 +184,7 @@ export async function startAnyProjectsServer(
     udsMcpServer: null,
     commandQueue: null,
     inboxScheduler: null,
+    reminderScheduler: null,
     wsGateway: null,
     sessionManager: null,
   };
@@ -255,6 +261,13 @@ export async function startAnyProjectsServer(
           mainDb,
           commandQueue,
           ...(options.inboxDebounceMs !== undefined ? { debounceMs: options.inboxDebounceMs } : {}),
+        });
+
+        const reminderScheduler = new ReminderScheduler({
+          commandQueue,
+          ...(options.reminderPollIntervalMs !== undefined
+            ? { pollIntervalMs: options.reminderPollIntervalMs }
+            : {}),
         });
 
         let udsMcpServer: UdsMcpServer | null = null;
@@ -335,9 +348,16 @@ export async function startAnyProjectsServer(
         wsGateway.setCoordinatorPromptHandler((commandId, payload) =>
           inboxScheduler.handleCoordinatorUserPrompt(commandId, payload),
         );
+        wsGateway.setStartArenaHandler((commandId, payload) =>
+          sessionManager.startArena(commandId, payload),
+        );
+        wsGateway.setAdoptArenaWinnerHandler((commandId, payload) =>
+          sessionManager.adoptArenaWinner(commandId, payload),
+        );
 
         runtimeRefs.commandQueue = commandQueue;
         runtimeRefs.inboxScheduler = inboxScheduler;
+        runtimeRefs.reminderScheduler = reminderScheduler;
         runtimeRefs.udsMcpServer = udsMcpServer;
         runtimeRefs.wsGateway = wsGateway;
         runtimeRefs.sessionManager = sessionManager;
@@ -347,6 +367,9 @@ export async function startAnyProjectsServer(
         if (udsMcpServer !== null) {
           await udsMcpServer.start();
         }
+
+        // Start wall-clock reminder evaluation immediately on boot (catches missed reminders after sleep/restart)
+        reminderScheduler.start();
       },
     });
 
@@ -361,9 +384,16 @@ export async function startAnyProjectsServer(
 
     const finalQueue = runtimeRefs.commandQueue;
     const finalInboxScheduler = runtimeRefs.inboxScheduler;
+    const finalReminderScheduler = runtimeRefs.reminderScheduler;
     const finalWs = runtimeRefs.wsGateway;
     const finalSessionManager = runtimeRefs.sessionManager;
-    if (!finalQueue || !finalInboxScheduler || !finalWs || !finalSessionManager) {
+    if (
+      !finalQueue ||
+      !finalInboxScheduler ||
+      !finalReminderScheduler ||
+      !finalWs ||
+      !finalSessionManager
+    ) {
       throw new Error("Server listeners failed to initialize");
     }
 
@@ -373,6 +403,7 @@ export async function startAnyProjectsServer(
       // Keep the Node event loop ref'd while waiting on unref'd native lock/shim teardown promises
       const keepAlive = setInterval(() => {}, 60_000);
       try {
+        finalReminderScheduler.close();
         finalInboxScheduler.close();
         if (runtimeRefs.udsMcpServer) {
           const srv = runtimeRefs.udsMcpServer;
@@ -400,6 +431,7 @@ export async function startAnyProjectsServer(
         return;
       }
       stopped = true;
+      finalReminderScheduler.close();
       finalInboxScheduler.close();
       await finalSessionManager.gracefulShutdown();
       await writeFile(cleanShutdownFlagPath, `${Date.now()}\n`, "utf8");
@@ -411,6 +443,7 @@ export async function startAnyProjectsServer(
         return;
       }
       stopped = true;
+      finalReminderScheduler.close();
       finalInboxScheduler.close();
       await finalSessionManager.abortAllSessionsForTest();
       await cleanupSocketsAndLock();
@@ -432,6 +465,7 @@ export async function startAnyProjectsServer(
       gitHubPr,
       commandQueue: finalQueue,
       inboxScheduler: finalInboxScheduler,
+      reminderScheduler: finalReminderScheduler,
       udsMcpServer: runtimeRefs.udsMcpServer,
       wsGateway: finalWs,
       sessionManager: finalSessionManager,
@@ -439,6 +473,7 @@ export async function startAnyProjectsServer(
       simulateCrashForTest,
     };
   } catch (err) {
+    runtimeRefs.reminderScheduler?.close();
     runtimeRefs.inboxScheduler?.close();
     if (runtimeRefs.udsMcpServer) {
       const srv = runtimeRefs.udsMcpServer;

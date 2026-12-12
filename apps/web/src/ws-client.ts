@@ -654,6 +654,265 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     );
   }
 
+  function requestBtw(input: {
+    readonly projectId: string;
+    readonly coordinatorThreadId: string;
+    readonly text: string;
+    readonly mentions?: readonly string[];
+    readonly engine?: EngineId;
+    readonly model?: string;
+    readonly effort?: string;
+    readonly fromThreadId?: string;
+    readonly readOnly?: boolean;
+    readonly selectedWorkerThreadId?: string;
+  }) {
+    const commandId = ulid();
+    store.trackPendingCommand({
+      commandId,
+      type: "BtwRequested",
+      threadId: input.coordinatorThreadId,
+    });
+    return sendCommand(
+      {
+        type: "BtwRequested",
+        projectId: input.projectId,
+        coordinatorThreadId: input.coordinatorThreadId,
+        text: input.text,
+        ...(input.mentions !== undefined ? { mentions: [...input.mentions] } : {}),
+        ...(input.engine !== undefined ? { engine: input.engine } : {}),
+        ...(input.model !== undefined ? { model: input.model } : {}),
+        ...(input.effort !== undefined ? { effort: input.effort } : {}),
+        ...(input.fromThreadId !== undefined ? { fromThreadId: input.fromThreadId } : {}),
+        ...(input.readOnly !== undefined ? { readOnly: input.readOnly } : {}),
+        ...(input.selectedWorkerThreadId !== undefined
+          ? { selectedWorkerThreadId: input.selectedWorkerThreadId }
+          : {}),
+      },
+      commandId,
+    );
+  }
+
+  function forkThread(input: {
+    readonly projectId: string;
+    readonly sourceThreadId: string;
+    readonly fromSeq?: number;
+    readonly engine?: EngineId;
+    readonly model?: string;
+    readonly effort?: string;
+    readonly title?: string;
+  }) {
+    const commandId = ulid();
+    store.trackPendingCommand({
+      commandId,
+      type: "ForkThread",
+      threadId: input.sourceThreadId,
+    });
+    return sendCommand(
+      {
+        type: "ForkThread",
+        projectId: input.projectId,
+        sourceThreadId: input.sourceThreadId,
+        ...(input.fromSeq !== undefined ? { fromSeq: input.fromSeq } : {}),
+        ...(input.engine !== undefined ? { engine: input.engine } : {}),
+        ...(input.model !== undefined ? { model: input.model } : {}),
+        ...(input.effort !== undefined ? { effort: input.effort } : {}),
+        ...(input.title !== undefined && input.title.trim().length > 0
+          ? { title: input.title.trim() }
+          : {}),
+      },
+      commandId,
+    );
+  }
+
+  function startArena(input: {
+    readonly projectId: string;
+    readonly sourceThreadId: string;
+    readonly title: string;
+    readonly prompt: string;
+    readonly engines: readonly EngineId[];
+    readonly fromSeq?: number;
+    readonly baseBranch?: string;
+  }) {
+    const commandId = ulid();
+    store.trackPendingCommand({
+      commandId,
+      type: "StartArena",
+      threadId: input.sourceThreadId,
+    });
+    return sendCommand(
+      {
+        type: "StartArena",
+        projectId: input.projectId,
+        sourceThreadId: input.sourceThreadId,
+        title: input.title,
+        prompt: input.prompt,
+        engines: [...input.engines],
+        ...(input.fromSeq !== undefined ? { fromSeq: input.fromSeq } : {}),
+        ...(input.baseBranch !== undefined && input.baseBranch.trim().length > 0
+          ? { baseBranch: input.baseBranch.trim() }
+          : {}),
+      },
+      commandId,
+    );
+  }
+
+  function adoptArenaWinner(input: {
+    readonly projectId: string;
+    readonly arenaGroupId: string;
+    readonly winnerThreadId: string;
+    readonly strategy?: "merge" | "pr";
+    readonly prTitle?: string;
+    readonly prBody?: string;
+  }) {
+    const commandId = ulid();
+    store.trackPendingCommand({
+      commandId,
+      type: "AdoptArenaWinner",
+      threadId: input.winnerThreadId,
+    });
+    return sendCommand(
+      {
+        type: "AdoptArenaWinner",
+        projectId: input.projectId,
+        arenaGroupId: input.arenaGroupId,
+        winnerThreadId: input.winnerThreadId,
+        ...(input.strategy !== undefined ? { strategy: input.strategy } : {}),
+        ...(input.prTitle !== undefined ? { prTitle: input.prTitle } : {}),
+        ...(input.prBody !== undefined ? { prBody: input.prBody } : {}),
+      },
+      commandId,
+    );
+  }
+
+  function discardArena(input: { readonly projectId: string; readonly arenaGroupId: string }) {
+    const commandId = ulid();
+    store.trackPendingCommand({
+      commandId,
+      type: "DiscardArena",
+    });
+    return sendCommand(
+      {
+        type: "DiscardArena",
+        projectId: input.projectId,
+        arenaGroupId: input.arenaGroupId,
+      },
+      commandId,
+    );
+  }
+
+  function scheduleReminder(input: {
+    readonly projectId: string;
+    readonly threadId: string;
+    readonly remindAt: number;
+    readonly note?: string;
+  }) {
+    const commandId = ulid();
+    store.trackPendingCommand({
+      commandId,
+      type: "ScheduleReminder",
+      threadId: input.threadId,
+    });
+    return sendCommand(
+      {
+        type: "ScheduleReminder",
+        projectId: input.projectId,
+        threadId: input.threadId,
+        remindAt: input.remindAt,
+        ...(input.note !== undefined && input.note.trim().length > 0
+          ? { note: input.note.trim() }
+          : {}),
+      },
+      commandId,
+    );
+  }
+
+  function cancelReminder(input: { readonly projectId: string; readonly threadId: string }) {
+    const commandId = ulid();
+    store.trackPendingCommand({
+      commandId,
+      type: "CancelReminder",
+      threadId: input.threadId,
+    });
+    return sendCommand(
+      {
+        type: "CancelReminder",
+        projectId: input.projectId,
+        threadId: input.threadId,
+      },
+      commandId,
+    );
+  }
+
+  function acceptFailover(input: {
+    readonly projectId: string;
+    readonly suggestionId: string;
+    readonly targetEngine?: EngineId;
+  }) {
+    const commandId = ulid();
+    store.trackPendingCommand({
+      commandId,
+      type: "AcceptFailover",
+    });
+    return sendCommand(
+      {
+        type: "AcceptFailover",
+        projectId: input.projectId,
+        suggestionId: input.suggestionId,
+        ...(input.targetEngine !== undefined ? { targetEngine: input.targetEngine } : {}),
+      },
+      commandId,
+    );
+  }
+
+  function dismissFailover(input: { readonly projectId: string; readonly suggestionId: string }) {
+    const commandId = ulid();
+    store.trackPendingCommand({
+      commandId,
+      type: "DismissFailover",
+    });
+    return sendCommand(
+      {
+        type: "DismissFailover",
+        projectId: input.projectId,
+        suggestionId: input.suggestionId,
+      },
+      commandId,
+    );
+  }
+
+  function updateProjectSettings(input: {
+    readonly projectId: string;
+    readonly autoFailoverEnabled?: boolean;
+    readonly worktreeSetupScript?: string | null;
+    readonly maxConcurrentWorkers?: number;
+    readonly maxAutonomousTurns?: number;
+  }) {
+    const commandId = ulid();
+    store.trackPendingCommand({
+      commandId,
+      type: "UpdateProjectSettings",
+    });
+    return sendCommand(
+      {
+        type: "UpdateProjectSettings",
+        projectId: input.projectId,
+        ...(input.autoFailoverEnabled !== undefined
+          ? { autoFailoverEnabled: input.autoFailoverEnabled }
+          : {}),
+        ...(input.worktreeSetupScript !== undefined
+          ? { worktreeSetupScript: input.worktreeSetupScript }
+          : {}),
+        ...(input.maxConcurrentWorkers !== undefined
+          ? { maxConcurrentWorkers: input.maxConcurrentWorkers }
+          : {}),
+        ...(input.maxAutonomousTurns !== undefined
+          ? { maxAutonomousTurns: input.maxAutonomousTurns }
+          : {}),
+      },
+      commandId,
+    );
+  }
+
   function dispose(): void {
     disposed = true;
     disconnect();
@@ -693,6 +952,16 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     reviewContextProposal,
     updateTaskStatus,
     resumeAutonomousLoop,
+    requestBtw,
+    forkThread,
+    startArena,
+    adoptArenaWinner,
+    discardArena,
+    scheduleReminder,
+    cancelReminder,
+    acceptFailover,
+    dismissFailover,
+    updateProjectSettings,
   };
 }
 

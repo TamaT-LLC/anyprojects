@@ -1,9 +1,13 @@
 import type {
+  ArenaGroup,
+  BtwChipItem,
   DomainEvent,
+  EngineId,
   OutboxEffect,
   Permission,
   ProjectionOp,
   Thread,
+  ThreadStatus,
   ToolCallItem,
   Turn,
 } from "@anyprojects/contracts";
@@ -159,6 +163,17 @@ export class EventSink {
   private readonly stmtUpdatePermissionStatus: Database.Statement;
   private readonly stmtSelectPermission: Database.Statement;
 
+  private readonly stmtUpdateProjectSettings: Database.Statement;
+  private readonly stmtUpdateThreadReminderScheduled: Database.Statement;
+  private readonly stmtUpdateThreadReminderCancelled: Database.Statement;
+  private readonly stmtUpdateThreadReminderTriggered: Database.Statement;
+  private readonly stmtUpsertArena: Database.Statement;
+  private readonly stmtUpsertEngineCircuit: Database.Statement;
+  private readonly stmtUpsertFailoverSuggestion: Database.Statement;
+  private readonly stmtUpsertBtwChip: Database.Statement;
+  private readonly stmtUpdateBtwChipsStatusByWorker: Database.Statement;
+  private readonly stmtSelectBtwChipsByWorker: Database.Statement;
+
   constructor(mainDb: MainDb, upcasters = new EventUpcasterRegistry()) {
     this.db = mainDb;
     this.upcasters = upcasters;
@@ -203,10 +218,10 @@ export class EventSink {
       `INSERT INTO threads
          (id, project_id, role, origin, arena_group_id, parent_thread_id,
           fork_from_seq, title, preferred_engine, preferred_model, preferred_effort,
-          status, remind_at, finish_summary, finish_next_steps,
+          status, read_only, remind_at, remind_note, finish_summary, finish_next_steps,
           latest_checkpoint_summary, latest_checkpoint_ref, conflict_thread_ids_json,
           revision, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtUpdateThreadEngine = w.prepare(
       `UPDATE threads
@@ -360,6 +375,61 @@ export class EventSink {
       `UPDATE permissions SET status = ?, resolved_at = ? WHERE id = ?`,
     );
     this.stmtSelectPermission = w.prepare(`SELECT * FROM permissions WHERE id = ?`);
+
+    this.stmtUpdateProjectSettings = w.prepare(
+      `UPDATE projects
+       SET auto_failover_enabled = ?, worktree_setup_script = ?,
+           max_concurrent_workers = ?, max_autonomous_turns = ?, updated_at = ?
+       WHERE id = ?`,
+    );
+    this.stmtUpdateThreadReminderScheduled = w.prepare(
+      `UPDATE threads
+       SET status = 'reminded', remind_at = ?, remind_note = ?,
+           revision = revision + 1, updated_at = ?
+       WHERE id = ?`,
+    );
+    this.stmtUpdateThreadReminderCancelled = w.prepare(
+      `UPDATE threads
+       SET status = CASE WHEN status = 'reminded' THEN 'idle' ELSE status END,
+           remind_at = NULL, remind_note = NULL,
+           revision = revision + 1, updated_at = ?
+       WHERE id = ?`,
+    );
+    this.stmtUpdateThreadReminderTriggered = w.prepare(
+      `UPDATE threads
+       SET status = 'idle', remind_at = NULL, remind_note = NULL,
+           revision = revision + 1, updated_at = ?
+       WHERE id = ?`,
+    );
+    this.stmtUpsertArena = w.prepare(
+      `INSERT OR REPLACE INTO arenas
+         (id, project_id, title, prompt, base_commit, context_version,
+          source_thread_id, source_seq, engines_json, worker_thread_ids_json,
+          status, winner_thread_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.stmtUpsertEngineCircuit = w.prepare(
+      `INSERT OR REPLACE INTO engine_circuits
+         (engine, state, consecutive_quota_errors, opened_at, cooldown_until, last_error)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+    this.stmtUpsertFailoverSuggestion = w.prepare(
+      `INSERT OR REPLACE INTO failover_suggestions
+         (id, project_id, thread_id, failed_engine, suggested_engine, reason,
+          status, created_at, resolved_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.stmtUpsertBtwChip = w.prepare(
+      `INSERT OR REPLACE INTO btw_chips
+         (id, project_id, thread_id, worker_thread_id, title, read_only, engine, status, ordinal, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.stmtUpdateBtwChipsStatusByWorker = w.prepare(
+      `UPDATE btw_chips SET status = ? WHERE worker_thread_id = ?`,
+    );
+    this.stmtSelectBtwChipsByWorker = w.prepare(
+      `SELECT * FROM btw_chips WHERE worker_thread_id = ? ORDER BY ordinal ASC`,
+    );
   }
 
   get upcasterRegistry(): EventUpcasterRegistry {
@@ -498,7 +568,11 @@ export class EventSink {
       preferredModel: (row.preferred_model as string | null) ?? null,
       preferredEffort: (row.preferred_effort as string | null) ?? null,
       status: row.status as Thread["status"],
+      ...(Number(row.read_only ?? 0) !== 0 ? { readOnly: true } : {}),
       remindAt: (row.remind_at as number | null) ?? null,
+      ...(row.remind_note !== undefined
+        ? { remindNote: (row.remind_note as string | null) ?? null }
+        : {}),
       finishSummary: (row.finish_summary as string | null) ?? null,
       finishNextSteps: (row.finish_next_steps as string | null) ?? null,
       latestCheckpointSummary: (row.latest_checkpoint_summary as string | null) ?? null,
@@ -638,6 +712,28 @@ export class EventSink {
         const updated = this.readThreadProjection(event.payload.threadId);
         if (updated) {
           ops.push({ op: "thread.upserted", thread: updated });
+        }
+        const btwChange = this.stmtUpdateBtwChipsStatusByWorker.run(
+          event.payload.status,
+          event.payload.threadId,
+        );
+        if (btwChange.changes > 0) {
+          const chipRows = this.stmtSelectBtwChipsByWorker.all(event.payload.threadId) as Array<
+            Record<string, unknown>
+          >;
+          for (const row of chipRows) {
+            const chip: BtwChipItem = {
+              kind: "btwChip",
+              id: String(row.id),
+              threadId: String(row.thread_id),
+              workerThreadId: String(row.worker_thread_id),
+              title: String(row.title),
+              readOnly: Number(row.read_only ?? 0) !== 0,
+              ...(row.engine ? { engine: row.engine as EngineId } : {}),
+              ...(row.status ? { status: row.status as ThreadStatus } : {}),
+            };
+            ops.push({ op: "btw.updated", chip });
+          }
         }
         break;
       }
@@ -1099,7 +1195,132 @@ export class EventSink {
         });
         break;
       }
+
+      case "ProjectSettingsUpdated": {
+        const { project } = event.payload;
+        this.stmtUpdateProjectSettings.run(
+          project.autoFailoverEnabled ? 1 : 0,
+          project.worktreeSetupScript,
+          project.maxConcurrentWorkers,
+          project.maxAutonomousTurns,
+          project.updatedAt,
+          project.id,
+        );
+        ops.push({ op: "project.upserted", project });
+        break;
+      }
+
+      case "BtwSpawned": {
+        const { chip, ordinal } = event.payload;
+        this.stmtUpsertBtwChip.run(
+          chip.id,
+          event.projectId,
+          chip.threadId,
+          chip.workerThreadId,
+          chip.title,
+          chip.readOnly ? 1 : 0,
+          chip.engine ?? null,
+          chip.status ?? null,
+          ordinal,
+          event.createdAt,
+        );
+        ops.push({ op: "btw.spawned", chip });
+        break;
+      }
+
+      case "ArenaStarted":
+      case "ArenaUpdated":
+      case "ArenaWinnerAdopted":
+      case "ArenaDiscarded": {
+        const { arena } = event.payload;
+        this.upsertArenaRow(arena);
+        ops.push({ op: "arena.upserted", arena });
+        break;
+      }
+
+      case "ReminderScheduled": {
+        this.stmtUpdateThreadReminderScheduled.run(
+          event.payload.remindAt,
+          event.payload.note,
+          event.createdAt,
+          event.payload.threadId,
+        );
+        const updated = this.readThreadProjection(event.payload.threadId);
+        if (updated) {
+          ops.push({ op: "thread.upserted", thread: updated });
+        }
+        break;
+      }
+
+      case "ReminderCancelled": {
+        this.stmtUpdateThreadReminderCancelled.run(event.createdAt, event.payload.threadId);
+        const updated = this.readThreadProjection(event.payload.threadId);
+        if (updated) {
+          ops.push({ op: "thread.upserted", thread: updated });
+        }
+        break;
+      }
+
+      case "ReminderTriggered": {
+        this.stmtUpdateThreadReminderTriggered.run(event.createdAt, event.payload.threadId);
+        const updated = this.readThreadProjection(event.payload.threadId);
+        if (updated) {
+          ops.push({ op: "thread.upserted", thread: updated });
+        }
+        break;
+      }
+
+      case "EngineCircuitUpdated": {
+        const { circuit } = event.payload;
+        this.stmtUpsertEngineCircuit.run(
+          circuit.engine,
+          circuit.state,
+          circuit.consecutiveQuotaErrors,
+          circuit.openedAt,
+          circuit.cooldownUntil,
+          circuit.lastError,
+        );
+        ops.push({ op: "circuit.updated", circuit });
+        break;
+      }
+
+      case "FailoverSuggested":
+      case "FailoverResolved": {
+        const { suggestion } = event.payload;
+        this.stmtUpsertFailoverSuggestion.run(
+          suggestion.id,
+          suggestion.projectId,
+          suggestion.threadId,
+          suggestion.failedEngine,
+          suggestion.suggestedEngine,
+          suggestion.reason,
+          suggestion.status,
+          suggestion.createdAt,
+          suggestion.resolvedAt,
+        );
+        ops.push({ op: "failover.upserted", suggestion });
+        break;
+      }
     }
+  }
+
+  private upsertArenaRow(arena: ArenaGroup): void {
+    this.stmtUpsertArena.run(
+      arena.id,
+      arena.projectId,
+      arena.title,
+      arena.prompt,
+      arena.baseCommit,
+      arena.contextVersion,
+      arena.sourceThreadId,
+      arena.sourceSeq,
+      JSON.stringify(arena.engines),
+      JSON.stringify(arena.workerThreadIds),
+      arena.status,
+      arena.winnerThreadId,
+      arena.createdAt,
+      arena.updatedAt,
+    );
   }
 
   private insertThreadRow(thread: Thread): void {
@@ -1116,7 +1337,9 @@ export class EventSink {
       thread.preferredModel,
       thread.preferredEffort,
       thread.status,
+      thread.readOnly ? 1 : 0,
       thread.remindAt,
+      thread.remindNote ?? null,
       thread.finishSummary,
       thread.finishNextSteps,
       thread.latestCheckpointSummary,

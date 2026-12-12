@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  buildDetachedReadOnlyDirName,
   buildWorktreeBranchName,
   GitCheckpointService,
   GitWorktreeService,
@@ -370,5 +371,326 @@ describe("GitWorktreeService", () => {
       },
     ]);
     expect(allRes.conflictsByThread["worker-b"]).toEqual([]);
+  });
+
+  it("branches a new worktree from an invisible checkpoint ref via fromCommit without touching main checkout", async () => {
+    const { repoPath } = createTempRepo();
+    const worktreesRoot = makeTempDir("anyprojects-wt-fork-");
+    const semaphores = new RepoSemaphorePool();
+    const checkpoints = new GitCheckpointService(semaphores);
+    const worktrees = new GitWorktreeService({ semaphores });
+
+    const source = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-1",
+      worktreesRoot,
+      projectId: "proj-1",
+      threadId: "worker-source-01",
+      slug: "source-task",
+      baseBranch: "main",
+    });
+
+    // Uncommitted edits inside source worktree captured only as an invisible checkpoint ref
+    writeFileSync(join(source.worktreePath, "shared.txt"), "alpha\nfrom-checkpoint\ngamma\n");
+    writeFileSync(join(source.worktreePath, "checkpoint-only.txt"), "captured in ref\n");
+
+    const cp = await checkpoints.createCheckpoint({
+      repoId: "repo-1",
+      worktreePath: source.worktreePath,
+      threadId: "worker-source-01",
+      turnId: "turn-fork-1",
+    });
+
+    const forked = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-1",
+      worktreesRoot,
+      projectId: "proj-1",
+      threadId: "worker-fork-02",
+      slug: "fork-from-cp",
+      baseBranch: "main",
+      fromCommit: cp.refName,
+    });
+
+    expect(forked.alreadyExisted).toBe(false);
+    expect(forked.baseCommit).toBe(cp.commitSha);
+    expect(readFileSync(join(forked.worktreePath, "shared.txt"), "utf8")).toBe(
+      "alpha\nfrom-checkpoint\ngamma\n",
+    );
+    expect(readFileSync(join(forked.worktreePath, "checkpoint-only.txt"), "utf8")).toBe(
+      "captured in ref\n",
+    );
+
+    const forkedHead = execFileSync("git", ["-C", forked.worktreePath, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+    expect(forkedHead).toBe(cp.commitSha);
+
+    // Main checkout remains untouched
+    expect(readFileSync(join(repoPath, "shared.txt"), "utf8")).toBe("alpha\nbeta\ngamma\n");
+    expect(existsSync(join(repoPath, "checkpoint-only.txt"))).toBe(false);
+  });
+
+  it("executes worktreeSetupScript with ANYPROJECTS_WORKTREE_PATH & ANYPROJECTS_REPO_ROOT and respects bounded timeout", async () => {
+    const { repoPath } = createTempRepo();
+    const worktreesRoot = makeTempDir("anyprojects-wt-setup-");
+    const worktrees = new GitWorktreeService();
+
+    // Untracked local env template in repo root (not committed, like .env.local)
+    writeFileSync(join(repoPath, ".env.example"), "API_MODE=local\nPORT=4200\n");
+
+    const created = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-1",
+      worktreesRoot,
+      projectId: "proj-1",
+      threadId: "worker-setup-01",
+      slug: "setup-script",
+      baseBranch: "main",
+      setupScript:
+        'cp "$ANYPROJECTS_REPO_ROOT/.env.example" "$ANYPROJECTS_WORKTREE_PATH/.env" && echo "env-ready"',
+    });
+
+    expect(created.alreadyExisted).toBe(false);
+    expect(created.setupExitCode).toBe(0);
+    expect(created.setupOutput).toContain("env-ready");
+    expect(readFileSync(join(created.worktreePath, ".env"), "utf8")).toBe(
+      "API_MODE=local\nPORT=4200\n",
+    );
+
+    // Idempotent second call skips setupScript
+    const again = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-1",
+      worktreesRoot,
+      projectId: "proj-1",
+      threadId: "worker-setup-01",
+      slug: "setup-script",
+      baseBranch: "main",
+      setupScript: 'echo "should-not-run"',
+    });
+    expect(again.alreadyExisted).toBe(true);
+    expect(again.setupExitCode).toBeUndefined();
+    expect(again.setupOutput).toBeUndefined();
+
+    // Non-zero exit returns exit code & output without throwing away the worktree
+    const failedSetup = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-1",
+      worktreesRoot,
+      projectId: "proj-1",
+      threadId: "worker-setup-fail",
+      slug: "setup-fail",
+      baseBranch: "main",
+      setupScript: 'echo "setup failed" >&2; exit 7',
+    });
+    expect(failedSetup.setupExitCode).toBe(7);
+    expect(failedSetup.setupOutput).toContain("setup failed");
+    expect(existsSync(failedSetup.worktreePath)).toBe(true);
+
+    // Bounded timeout kills runaway setup script cleanly
+    const timedOut = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-1",
+      worktreesRoot,
+      projectId: "proj-1",
+      threadId: "worker-setup-timeout",
+      slug: "setup-timeout",
+      baseBranch: "main",
+      setupScript: "sleep 5",
+      setupTimeoutMs: 150,
+    });
+    expect(timedOut.setupExitCode).toBe(124);
+    expect(timedOut.setupOutput).toContain("timed out");
+  });
+
+  it("adopts winning Arena branch into baseBranch (fast-forward uncommitted worktree, checkpoint merge, detached baseBranch, and conflict abort)", async () => {
+    const { repoPath } = createTempRepo();
+    const worktreesRoot = makeTempDir("anyprojects-wt-adopt-");
+    const semaphores = new RepoSemaphorePool();
+    const checkpoints = new GitCheckpointService(semaphores);
+    const worktrees = new GitWorktreeService({ semaphores });
+
+    // 1. Fast-forward adoption committing uncommitted winner worktree changes
+    const winner1 = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-1",
+      worktreesRoot,
+      projectId: "proj-1",
+      threadId: "arena-win-01",
+      slug: "arena-codex",
+      baseBranch: "main",
+    });
+    writeFileSync(join(winner1.worktreePath, "arena-winner.txt"), "codex solution\n");
+
+    const adopted1 = await worktrees.adoptWorktreeBranch({
+      repoPath,
+      repoId: "repo-1",
+      baseBranch: "main",
+      winnerBranch: winner1.branchName,
+      worktreePath: winner1.worktreePath,
+      commitMessage: "Adopt codex arena winner",
+    });
+
+    expect(adopted1.mergedIntoBranch).toBe("main");
+    expect(adopted1.fastForward).toBe(true);
+    expect(adopted1.committedWorktreeChanges).toBe(true);
+    const mainHead1 = execFileSync("git", ["-C", repoPath, "rev-parse", "refs/heads/main"], {
+      encoding: "utf8",
+    }).trim();
+    expect(mainHead1).toBe(adopted1.adoptedCommit);
+    expect(readFileSync(join(repoPath, "arena-winner.txt"), "utf8")).toBe("codex solution\n");
+
+    // 2. Non-FF merge from invisible winnerCheckpointRef when main has advanced concurrently
+    const winner2 = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-1",
+      worktreesRoot,
+      projectId: "proj-1",
+      threadId: "arena-win-02",
+      slug: "arena-claude",
+      baseBranch: "main",
+    });
+    writeFileSync(join(winner2.worktreePath, "claude-feature.txt"), "claude checkpoint work\n");
+    const winner2Cp = await checkpoints.createCheckpoint({
+      repoId: "repo-1",
+      worktreePath: winner2.worktreePath,
+      threadId: "arena-win-02",
+      turnId: "turn-1",
+    });
+
+    // Advance main on a disjoint file so merge is non-FF
+    writeFileSync(join(repoPath, "main-concurrent.txt"), "main moved forward\n");
+    execFileSync("git", ["-C", repoPath, "add", "main-concurrent.txt"]);
+    execFileSync("git", ["-C", repoPath, "commit", "-m", "main concurrent change"]);
+
+    const adopted2 = await worktrees.adoptWorktreeBranch({
+      repoPath,
+      repoId: "repo-1",
+      baseBranch: "main",
+      winnerBranch: winner2.branchName,
+      winnerCheckpointRef: winner2Cp.refName,
+      commitMessage: "Merge claude arena winner",
+    });
+
+    expect(adopted2.mergedIntoBranch).toBe("main");
+    expect(adopted2.fastForward).toBe(false);
+    expect(adopted2.committedWorktreeChanges).toBe(true);
+    expect(readFileSync(join(repoPath, "claude-feature.txt"), "utf8")).toBe(
+      "claude checkpoint work\n",
+    );
+    expect(readFileSync(join(repoPath, "main-concurrent.txt"), "utf8")).toBe(
+      "main moved forward\n",
+    );
+
+    // 3. Adopt into main while repoPath is checked out on a different branch (no checkout disturbance)
+    execFileSync("git", ["-C", repoPath, "checkout", "-b", "user-other-branch"]);
+    const winner3 = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-1",
+      worktreesRoot,
+      projectId: "proj-1",
+      threadId: "arena-win-03",
+      slug: "arena-grok",
+      baseBranch: "main",
+    });
+    writeFileSync(join(winner3.worktreePath, "grok-work.txt"), "grok solution\n");
+
+    const adopted3 = await worktrees.adoptWorktreeBranch({
+      repoPath,
+      repoId: "repo-1",
+      baseBranch: "main",
+      winnerBranch: winner3.branchName,
+      worktreePath: winner3.worktreePath,
+      commitMessage: "Adopt grok while main not checked out",
+    });
+
+    expect(adopted3.mergedIntoBranch).toBe("main");
+    expect(
+      execFileSync("git", ["-C", repoPath, "rev-parse", "--abbrev-ref", "HEAD"], {
+        encoding: "utf8",
+      }).trim(),
+    ).toBe("user-other-branch");
+    expect(
+      execFileSync("git", ["-C", repoPath, "show", `${adopted3.adoptedCommit}:grok-work.txt`], {
+        encoding: "utf8",
+      }),
+    ).toBe("grok solution\n");
+
+    // 4. Conflict aborts cleanly leaving main checkout clean
+    execFileSync("git", ["-C", repoPath, "checkout", "main"]);
+    const conflicting = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-1",
+      worktreesRoot,
+      projectId: "proj-1",
+      threadId: "arena-conflict-04",
+      slug: "arena-conflict",
+      baseBranch: "main",
+    });
+    writeFileSync(join(conflicting.worktreePath, "shared.txt"), "alpha\nwinner-conflict\ngamma\n");
+    writeFileSync(join(repoPath, "shared.txt"), "alpha\nmain-conflict\ngamma\n");
+    execFileSync("git", ["-C", repoPath, "add", "shared.txt"]);
+    execFileSync("git", ["-C", repoPath, "commit", "-m", "main conflicting edit"]);
+
+    await expect(
+      worktrees.adoptWorktreeBranch({
+        repoPath,
+        repoId: "repo-1",
+        baseBranch: "main",
+        winnerBranch: conflicting.branchName,
+        worktreePath: conflicting.worktreePath,
+        commitMessage: "Conflicting adoption",
+      }),
+    ).rejects.toThrow(/Failed to merge/);
+
+    // Verify merge was aborted cleanly (no conflict markers or dirty index on main)
+    expect(
+      execFileSync("git", ["-C", repoPath, "status", "--porcelain"], {
+        encoding: "utf8",
+      }).trim(),
+    ).toBe("");
+  });
+
+  it("creates detached read-only worktrees for /btw --read-only without creating a branch", async () => {
+    const { repoPath, baseCommit } = createTempRepo();
+    const worktreesRoot = makeTempDir("anyprojects-wt-btw-ro-");
+    const worktrees = new GitWorktreeService();
+
+    expect(buildDetachedReadOnlyDirName("thread-btw-01JXYZ9999")).toBe("btw-ro-jxyz9999");
+
+    const ro = await worktrees.createDetachedReadOnlyWorktree({
+      repoPath,
+      repoId: "repo-1",
+      worktreesRoot,
+      projectId: "proj-1",
+      threadId: "thread-btw-01JXYZ9999",
+      baseBranch: "main",
+    });
+
+    expect(ro.alreadyExisted).toBe(false);
+    expect(ro.branchName).toBeNull();
+    expect(ro.baseCommit).toBe(baseCommit);
+    expect(ro.worktreePath).toBe(join(worktreesRoot, "proj-1", "btw-ro-jxyz9999"));
+    expect(existsSync(join(ro.worktreePath, "shared.txt"))).toBe(true);
+
+    // HEAD is detached
+    expect(
+      execFileSync("git", ["-C", ro.worktreePath, "rev-parse", "--abbrev-ref", "HEAD"], {
+        encoding: "utf8",
+      }).trim(),
+    ).toBe("HEAD");
+
+    // Idempotent second call
+    const roAgain = await worktrees.createDetachedReadOnlyWorktree({
+      repoPath,
+      repoId: "repo-1",
+      worktreesRoot,
+      projectId: "proj-1",
+      threadId: "thread-btw-01JXYZ9999",
+      baseBranch: "main",
+    });
+    expect(roAgain.alreadyExisted).toBe(true);
+    expect(roAgain.worktreePath).toBe(ro.worktreePath);
   });
 });

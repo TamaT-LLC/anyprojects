@@ -1,9 +1,16 @@
 import { createHash } from "node:crypto";
 import type {
+  ArenaGroup,
+  ArenaStatus,
+  BtwChipItem,
+  CircuitBreakerState,
   CoordinatorInboxItem,
   CoordinatorViolation,
+  EngineCircuitStatus,
   EngineId,
   EngineSessionStatus,
+  FailoverSuggestion,
+  FailoverSuggestionStatus,
   IdempotencyClass,
   InboxItemKind,
   InboxItemStatus,
@@ -29,6 +36,7 @@ import type {
   TaskStatus,
   Thread,
   ThreadConflictInfo,
+  ThreadStatus,
   ThreadWorktreeInfo,
   TimelineItem,
   ToolCallItem,
@@ -165,7 +173,9 @@ interface RawThreadRow {
   preferred_model: string | null;
   preferred_effort: string | null;
   status: Thread["status"];
+  read_only?: number;
   remind_at: number | null;
+  remind_note?: string | null;
   finish_summary: string | null;
   finish_next_steps: string | null;
   latest_checkpoint_summary: string | null;
@@ -353,6 +363,57 @@ interface RawBlobRow {
   created_at: number;
 }
 
+interface RawArenaRow {
+  id: string;
+  project_id: string;
+  title: string;
+  prompt: string;
+  base_commit: string;
+  context_version: number;
+  source_thread_id: string;
+  source_seq: number;
+  engines_json: string;
+  worker_thread_ids_json: string;
+  status: ArenaStatus;
+  winner_thread_id: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+interface RawEngineCircuitRow {
+  engine: EngineId;
+  state: CircuitBreakerState;
+  consecutive_quota_errors: number;
+  opened_at: number | null;
+  cooldown_until: number | null;
+  last_error: string | null;
+}
+
+interface RawFailoverSuggestionRow {
+  id: string;
+  project_id: string;
+  thread_id: string;
+  failed_engine: EngineId;
+  suggested_engine: EngineId | null;
+  reason: string;
+  status: FailoverSuggestionStatus;
+  created_at: number;
+  resolved_at: number | null;
+}
+
+interface RawBtwChipRow {
+  id: string;
+  project_id: string;
+  thread_id: string;
+  worker_thread_id: string;
+  title: string;
+  read_only: number;
+  engine: EngineId | null;
+  status: ThreadStatus | null;
+  ordinal: number;
+  created_at: number;
+}
+
 function mapProject(row: RawProjectRow): Project {
   return {
     id: row.id,
@@ -401,7 +462,9 @@ function mapThread(row: RawThreadRow): Thread {
     preferredModel: row.preferred_model,
     preferredEffort: row.preferred_effort,
     status: row.status,
+    ...(row.read_only !== undefined && row.read_only !== 0 ? { readOnly: true } : {}),
     remindAt: row.remind_at,
+    ...(row.remind_note !== undefined ? { remindNote: row.remind_note } : {}),
     finishSummary: row.finish_summary,
     finishNextSteps: row.finish_next_steps,
     latestCheckpointSummary: row.latest_checkpoint_summary,
@@ -563,6 +626,87 @@ function mapInboxRow(row: RawInboxRow, projectId?: string, summary?: string): Co
   };
 }
 
+function parseStringArray(json: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(json);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((v): v is string => typeof v === "string");
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+function mapArenaRow(row: RawArenaRow): ArenaGroup {
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    title: row.title,
+    prompt: row.prompt,
+    baseCommit: row.base_commit,
+    contextVersion: row.context_version,
+    sourceThreadId: row.source_thread_id,
+    sourceSeq: row.source_seq,
+    engines: parseStringArray(row.engines_json) as EngineId[],
+    workerThreadIds: parseStringArray(row.worker_thread_ids_json),
+    status: row.status,
+    winnerThreadId: row.winner_thread_id,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapEngineCircuitRow(row: RawEngineCircuitRow): EngineCircuitStatus {
+  return {
+    engine: row.engine,
+    state: row.state,
+    consecutiveQuotaErrors: row.consecutive_quota_errors,
+    openedAt: row.opened_at,
+    cooldownUntil: row.cooldown_until,
+    lastError: row.last_error,
+  };
+}
+
+function mapFailoverSuggestionRow(row: RawFailoverSuggestionRow): FailoverSuggestion {
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    threadId: row.thread_id,
+    failedEngine: row.failed_engine,
+    suggestedEngine: row.suggested_engine,
+    reason: row.reason,
+    status: row.status,
+    createdAt: row.created_at,
+    resolvedAt: row.resolved_at,
+  };
+}
+
+function mapBtwChipRow(row: RawBtwChipRow): BtwChipItem {
+  return {
+    kind: "btwChip",
+    id: row.id,
+    threadId: row.thread_id,
+    workerThreadId: row.worker_thread_id,
+    title: row.title,
+    ...(row.read_only !== 0 ? { readOnly: true } : { readOnly: false }),
+    ...(row.engine !== null ? { engine: row.engine } : {}),
+    ...(row.status !== null ? { status: row.status } : {}),
+  };
+}
+
+function ensureColumn(
+  db: Database.Database,
+  table: string,
+  column: string,
+  columnDef: string,
+): void {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${columnDef}`);
+  }
+}
+
 export class MainDb {
   readonly writer: Database.Database;
   readonly reader: Database.Database;
@@ -580,6 +724,8 @@ export class MainDb {
     this.writer.pragma("foreign_keys = ON");
     this.writer.pragma("busy_timeout = 5000");
     this.writer.exec(MAIN_DB_SCHEMA_SQL);
+    ensureColumn(this.writer, "threads", "read_only", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn(this.writer, "threads", "remind_note", "TEXT");
 
     if (dbPath !== ":memory:") {
       this.reader = new Database(dbPath, { readonly: true, fileMustExist: true });
@@ -743,6 +889,28 @@ export class MainDb {
 
     const violations = this.readViolationsMap();
 
+    const btwChips: Record<string, BtwChipItem> = {};
+    for (const row of this.reader
+      .prepare(`SELECT * FROM btw_chips ORDER BY ordinal ASC`)
+      .all() as RawBtwChipRow[]) {
+      const chip = mapBtwChipRow(row);
+      btwChips[chip.id] = chip;
+      const cur = nextOrdinalByThread[chip.threadId] ?? 0;
+      nextOrdinalByThread[chip.threadId] = Math.max(cur, row.ordinal + 1);
+    }
+
+    const arenas: Record<string, ArenaGroup> = {};
+    for (const arena of this.listArenas()) {
+      arenas[arena.id] = arena;
+    }
+
+    const engineCircuits = this.readEngineCircuits();
+
+    const failoverSuggestions: Record<string, FailoverSuggestion> = {};
+    for (const suggestion of this.listFailoverSuggestions()) {
+      failoverSuggestions[suggestion.id] = suggestion;
+    }
+
     return {
       projects,
       repositories,
@@ -762,6 +930,10 @@ export class MainDb {
       autonomousPausedByProject: autonomous.pausedByProject,
       spawnDedupKeys: {},
       violations,
+      btwChips,
+      arenas,
+      engineCircuits,
+      failoverSuggestions,
     };
   }
 
@@ -865,6 +1037,19 @@ export class MainDb {
           ordinal: row.ordinal,
         });
       }
+
+      for (const row of this.reader
+        .prepare(
+          `SELECT * FROM btw_chips WHERE thread_id IN (${placeholders}) ORDER BY ordinal ASC`,
+        )
+        .all(...threadIds) as RawBtwChipRow[]) {
+        const mapped = mapBtwChipRow(row);
+        items[mapped.id] = mapped;
+        timelineEntries[mapped.threadId]?.push({
+          id: mapped.id,
+          ordinal: row.ordinal,
+        });
+      }
     }
 
     const timeline: Record<string, string[]> = {};
@@ -909,6 +1094,18 @@ export class MainDb {
     const autonomousPaused = projectId ? (autonomous.pausedByProject[projectId] ?? false) : false;
     const autonomousTurnsSinceUser = projectId ? (autonomous.turnsByProject[projectId] ?? 0) : 0;
 
+    const arenas: Record<string, ArenaGroup> = {};
+    for (const arena of this.listArenas(projectId || undefined)) {
+      arenas[arena.id] = arena;
+    }
+
+    const engineCircuits = this.readEngineCircuits();
+
+    const failoverSuggestions: Record<string, FailoverSuggestion> = {};
+    for (const suggestion of this.listFailoverSuggestions(projectId || undefined)) {
+      failoverSuggestions[suggestion.id] = suggestion;
+    }
+
     const state: WorkspaceProjectionSnapshot = {
       projectId,
       projects,
@@ -926,6 +1123,9 @@ export class MainDb {
       inboxPendingCount,
       autonomousPaused,
       autonomousTurnsSinceUser,
+      arenas,
+      engineCircuits,
+      failoverSuggestions,
       ...(safeMode !== undefined ? { safeMode } : {}),
     };
 
@@ -1682,6 +1882,53 @@ export class MainDb {
       }
     }
     return map;
+  }
+
+  listArenas(projectId?: string): ArenaGroup[] {
+    const rows = (
+      projectId !== undefined
+        ? this.reader
+            .prepare(`SELECT * FROM arenas WHERE project_id = ? ORDER BY created_at ASC`)
+            .all(projectId)
+        : this.reader.prepare(`SELECT * FROM arenas ORDER BY created_at ASC`).all()
+    ) as RawArenaRow[];
+    return rows.map(mapArenaRow);
+  }
+
+  readEngineCircuits(): Partial<Record<EngineId, EngineCircuitStatus>> {
+    const rows = this.reader
+      .prepare(`SELECT * FROM engine_circuits`)
+      .all() as RawEngineCircuitRow[];
+    const out: Partial<Record<EngineId, EngineCircuitStatus>> = {};
+    for (const row of rows) {
+      const mapped = mapEngineCircuitRow(row);
+      out[mapped.engine] = mapped;
+    }
+    return out;
+  }
+
+  listFailoverSuggestions(projectId?: string): FailoverSuggestion[] {
+    const rows = (
+      projectId !== undefined
+        ? this.reader
+            .prepare(
+              `SELECT * FROM failover_suggestions WHERE project_id = ? ORDER BY created_at ASC`,
+            )
+            .all(projectId)
+        : this.reader.prepare(`SELECT * FROM failover_suggestions ORDER BY created_at ASC`).all()
+    ) as RawFailoverSuggestionRow[];
+    return rows.map(mapFailoverSuggestionRow);
+  }
+
+  listBtwChips(threadId?: string): BtwChipItem[] {
+    const rows = (
+      threadId !== undefined
+        ? this.reader
+            .prepare(`SELECT * FROM btw_chips WHERE thread_id = ? ORDER BY ordinal ASC`)
+            .all(threadId)
+        : this.reader.prepare(`SELECT * FROM btw_chips ORDER BY ordinal ASC`).all()
+    ) as RawBtwChipRow[];
+    return rows.map(mapBtwChipRow);
   }
 
   close(): void {

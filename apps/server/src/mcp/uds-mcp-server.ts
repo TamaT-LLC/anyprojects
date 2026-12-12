@@ -690,70 +690,76 @@ export class UdsMcpServer {
       engines.push(item as EngineId);
     }
 
+    const state = this.commandQueue.getState();
+    const sourceThread = state.threads[grant.threadId];
+    const repo = Object.values(state.repositories).find(
+      (r) => r.projectId === grant.projectId && r.isPrimary,
+    );
+    const effectiveBaseBranch = baseBranch ?? repo?.defaultBaseBranch ?? "main";
+    let baseCommit =
+      sourceThread?.latestCheckpointRef ?? state.worktrees[grant.threadId]?.baseCommit ?? "";
+    if (!baseCommit && repo && existsSync(repo.rootPath)) {
+      try {
+        const summary = await this.gitWorktree.getGitSummary({
+          repoPath: repo.rootPath,
+          refRange: effectiveBaseBranch,
+          maxCommits: 1,
+        });
+        const firstToken = summary.log.split(/\s+/)[0]?.trim() ?? "";
+        if (/^[0-9a-f]{7,40}$/i.test(firstToken)) {
+          baseCommit = firstToken;
+        }
+      } catch {
+        baseCommit = "";
+      }
+    }
+
+    const contextVersion = this.mainDb.readSharedContext(grant.projectId).overallVersion;
+    const sourceSeq = this.mainDb.readLatestSeq(grant.projectId);
     const arenaGroupId = this.nextId();
-    const coordinatorTurnId = this.resolveCoordinatorTurnId(grant);
-    const workerThreadIds: string[] = [];
+    const workerThreadIds = engines.map(() => this.nextId());
+    const initialTurnIds = engines.map(() => this.nextId());
+    const initialUserMessageIds = engines.map(() => this.nextId());
+    const taskIds = engines.map(() => this.nextId());
+
+    const res = await this.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "StartArena",
+        projectId: grant.projectId,
+        arenaGroupId,
+        sourceThreadId: grant.threadId,
+        sourceSeq,
+        title: taskTitle,
+        prompt,
+        baseCommit,
+        contextVersion,
+        engines,
+        workerThreadIds,
+        initialTurnIds,
+        initialUserMessageIds,
+        taskIds,
+        baseBranch: effectiveBaseBranch,
+      },
+    });
+
     const tasks: Array<{
       readonly workerThreadId: string;
       readonly taskId: string;
       readonly engine: EngineId;
       readonly status: ThreadStatus;
-    }> = [];
-
-    for (let idx = 0; idx < engines.length; idx += 1) {
-      const engine = engines[idx] as EngineId;
-      const workerThreadId = this.nextId();
-      const taskId = this.nextId();
-      const initialTurnId = this.nextId();
-      const initialUserMessageId = this.nextId();
-      const permissionId = this.nextId();
-      const titled = `${taskTitle} [${engine}]`;
-      const promptHash = sha256Hex(`${arenaGroupId}:${idx}:${engine}:${prompt}`);
-
-      const res = await this.commandQueue.enqueue({
-        source: "external",
-        command: {
-          type: "SpawnWorkerFromMcp",
-          projectId: grant.projectId,
-          coordinatorThreadId: grant.threadId,
-          coordinatorTurnId,
-          callerRole: grant.role,
-          trustLevel: grant.trustLevel,
-          workerThreadId,
-          taskId,
-          initialTurnId,
-          initialUserMessageId,
-          taskTitle: titled,
-          prompt,
-          promptHash,
-          engine,
-          baseBranch,
-          origin: "arena",
-          arenaGroupId,
-          permissionId,
-        },
-      });
-
+    }> = engines.map((engine, idx) => {
+      const workerThreadId = workerThreadIds[idx] as string;
+      const taskId = taskIds[idx] as string;
       const status = res.state.threads[workerThreadId]?.status ?? "running";
-      if (status === "queued" || status === "awaiting_permission") {
-        this.onWorkerPendingLaunch?.({
-          projectId: grant.projectId,
-          workerThreadId,
-          taskId,
-          prompt,
-          baseBranch,
-          reason: status === "awaiting_permission" ? "untrusted_approval" : "queued",
-          permissionId: status === "awaiting_permission" ? permissionId : null,
-        });
-      }
-
-      workerThreadIds.push(workerThreadId);
-      tasks.push({ workerThreadId, taskId, engine, status });
-    }
+      return { workerThreadId, taskId, engine, status };
+    });
 
     return {
       arenaGroupId,
       workerThreadIds,
+      baseCommit,
+      contextVersion,
       tasks,
     };
   }

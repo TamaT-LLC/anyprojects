@@ -228,6 +228,157 @@ export function normalizeClientCommand(
         ...(payload.threadId !== undefined ? { threadId: payload.threadId } : {}),
       };
     }
+
+    case "BtwRequested": {
+      const fromThread = payload.fromThreadId ? state.threads[payload.fromThreadId] : undefined;
+      return {
+        type: "BtwRequested",
+        projectId: payload.projectId,
+        coordinatorThreadId: payload.coordinatorThreadId,
+        workerThreadId: nextId(),
+        chipId: nextId(),
+        initialTurnId: nextId(),
+        initialUserMessageId: nextId(),
+        taskId: nextId(),
+        inboxItemId: nextId(),
+        text: payload.text,
+        ...(payload.mentions !== undefined ? { mentions: payload.mentions } : {}),
+        ...(payload.engine !== undefined ? { engine: payload.engine } : {}),
+        ...(payload.model !== undefined ? { model: payload.model } : {}),
+        ...(payload.effort !== undefined ? { effort: payload.effort } : {}),
+        ...(payload.fromThreadId !== undefined ? { fromThreadId: payload.fromThreadId } : {}),
+        ...(fromThread?.latestCheckpointRef ? { fromCommit: fromThread.latestCheckpointRef } : {}),
+        ...(payload.readOnly !== undefined ? { readOnly: payload.readOnly } : {}),
+        ...(payload.selectedWorkerThreadId !== undefined
+          ? { selectedWorkerThreadId: payload.selectedWorkerThreadId }
+          : {}),
+      };
+    }
+
+    case "ForkThread": {
+      const sourceThread = state.threads[payload.sourceThreadId];
+      return {
+        type: "ForkThread",
+        projectId: payload.projectId,
+        sourceThreadId: payload.sourceThreadId,
+        newThreadId: nextId(),
+        taskId: nextId(),
+        ...(payload.fromSeq !== undefined ? { fromSeq: payload.fromSeq } : {}),
+        ...(sourceThread?.latestCheckpointRef
+          ? { fromCommit: sourceThread.latestCheckpointRef }
+          : {}),
+        ...(payload.engine !== undefined ? { engine: payload.engine } : {}),
+        ...(payload.model !== undefined ? { model: payload.model } : {}),
+        ...(payload.effort !== undefined ? { effort: payload.effort } : {}),
+        ...(payload.title !== undefined ? { title: payload.title } : {}),
+      };
+    }
+
+    case "StartArena": {
+      const sourceThread = state.threads[payload.sourceThreadId];
+      const baseCommit =
+        sourceThread?.latestCheckpointRef ??
+        state.worktrees[payload.sourceThreadId]?.baseCommit ??
+        "";
+      const contextVersion = state.sharedContextByProject[payload.projectId]?.overallVersion ?? 0;
+      const workerThreadIds = payload.engines.map(() => nextId());
+      const initialTurnIds = payload.engines.map(() => nextId());
+      const initialUserMessageIds = payload.engines.map(() => nextId());
+      const taskIds = payload.engines.map(() => nextId());
+      return {
+        type: "StartArena",
+        projectId: payload.projectId,
+        arenaGroupId: nextId(),
+        sourceThreadId: payload.sourceThreadId,
+        sourceSeq: payload.fromSeq ?? 0,
+        title: payload.title,
+        prompt: payload.prompt,
+        baseCommit,
+        contextVersion,
+        engines: payload.engines,
+        workerThreadIds,
+        initialTurnIds,
+        initialUserMessageIds,
+        taskIds,
+        ...(payload.baseBranch !== undefined ? { baseBranch: payload.baseBranch } : {}),
+      };
+    }
+
+    case "AdoptArenaWinner": {
+      return {
+        type: "AdoptArenaWinner",
+        projectId: payload.projectId,
+        arenaGroupId: payload.arenaGroupId,
+        winnerThreadId: payload.winnerThreadId,
+        ...(payload.strategy !== undefined ? { strategy: payload.strategy } : {}),
+        ...(payload.prTitle !== undefined ? { prTitle: payload.prTitle } : {}),
+        ...(payload.prBody !== undefined ? { prBody: payload.prBody } : {}),
+      };
+    }
+
+    case "DiscardArena": {
+      return {
+        type: "DiscardArena",
+        projectId: payload.projectId,
+        arenaGroupId: payload.arenaGroupId,
+      };
+    }
+
+    case "ScheduleReminder": {
+      return {
+        type: "ScheduleReminder",
+        projectId: payload.projectId,
+        threadId: payload.threadId,
+        remindAt: payload.remindAt,
+        ...(payload.note !== undefined ? { note: payload.note } : {}),
+      };
+    }
+
+    case "CancelReminder": {
+      return {
+        type: "CancelReminder",
+        projectId: payload.projectId,
+        threadId: payload.threadId,
+      };
+    }
+
+    case "AcceptFailover": {
+      return {
+        type: "AcceptFailover",
+        projectId: payload.projectId,
+        suggestionId: payload.suggestionId,
+        failoverTurnId: nextId(),
+        failoverUserMessageId: nextId(),
+        ...(payload.targetEngine !== undefined ? { targetEngine: payload.targetEngine } : {}),
+      };
+    }
+
+    case "DismissFailover": {
+      return {
+        type: "DismissFailover",
+        projectId: payload.projectId,
+        suggestionId: payload.suggestionId,
+      };
+    }
+
+    case "UpdateProjectSettings": {
+      return {
+        type: "UpdateProjectSettings",
+        projectId: payload.projectId,
+        ...(payload.autoFailoverEnabled !== undefined
+          ? { autoFailoverEnabled: payload.autoFailoverEnabled }
+          : {}),
+        ...(payload.worktreeSetupScript !== undefined
+          ? { worktreeSetupScript: payload.worktreeSetupScript }
+          : {}),
+        ...(payload.maxConcurrentWorkers !== undefined
+          ? { maxConcurrentWorkers: payload.maxConcurrentWorkers }
+          : {}),
+        ...(payload.maxAutonomousTurns !== undefined
+          ? { maxAutonomousTurns: payload.maxAutonomousTurns }
+          : {}),
+      };
+    }
   }
 }
 

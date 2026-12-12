@@ -5,6 +5,7 @@ export * from "./orchestrator/index.js";
 export * from "./prompt/composer.js";
 export * from "./runtime/command-queue.js";
 export * from "./runtime/inbox-scheduler.js";
+export * from "./runtime/reminder-scheduler.js";
 export * from "./runtime/session-manager.js";
 export * from "./server.js";
 export * from "./ws/gateway.js";

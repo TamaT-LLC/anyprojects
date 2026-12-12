@@ -41,7 +41,7 @@ export interface DiffViewerProps {
   readonly highlightClient?: ShikiHighlightClient;
 }
 
-function statusBadgeStyle(status: DiffFileStatus): { label: string; cls: string } {
+export function statusBadgeStyle(status: DiffFileStatus): { label: string; cls: string } {
   switch (status) {
     case "added":
       return {
@@ -74,7 +74,7 @@ function sanitizeSafeHttpUrl(url: string): string | null {
   return null;
 }
 
-function UnifiedFilePatch(props: {
+export function UnifiedFilePatch(props: {
   readonly file: DiffFileEntry;
   readonly highlightClient: ShikiHighlightClient;
 }) {

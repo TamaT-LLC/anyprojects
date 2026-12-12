@@ -1,6 +1,7 @@
 import { deriveEngineCaps } from "@anyprojects/acp-adapters";
 import { describe, expect, it } from "vitest";
 import {
+  composeBriefPacket,
   composeRehydrationPacket,
   composeTurnPrompt,
   DEFAULT_CONTRACT_REINJECT_INTERVAL,
@@ -405,5 +406,169 @@ describe("composeRehydrationPacket", () => {
     expect(res.spillContent).toContain(`Second huge reply: ${hugeChunk}`);
     expect(res.packet).toContain(spillPath);
     expect(res.packet).toContain("Transcript exceeded inline budget");
+  });
+});
+
+describe("composeBriefPacket", () => {
+  it("composes all 7 sections in order with Coordinator seq range, resolved mentions, selected worker checkpoint, active workers, and baseCommit + finish rule", () => {
+    const res = composeBriefPacket({
+      workerThreadId: "th-btw-1",
+      workerTitle: "Fix login typo",
+      contractVersion: 1,
+      contextVersion: 5,
+      contextSnapshotText: "Goal: Keep auth middleware clean.",
+      btwPrompt: "Fix the typo in @src/auth/login.ts mentioned just now.",
+      resolvedMentions: [{ mention: "@src/auth/login.ts", resolvedPath: "src/auth/login.ts" }],
+      coordinatorMessages: [
+        {
+          id: "m1",
+          turnId: "ct1",
+          role: "user",
+          text: "Let's plan auth refactor.",
+          ordinal: 0,
+          seq: 10,
+        },
+        {
+          id: "m2",
+          turnId: "ct1",
+          role: "assistant",
+          text: "Scoped into JWT and login tasks.",
+          ordinal: 1,
+          seq: 11,
+        },
+        {
+          id: "m3",
+          turnId: "ct2",
+          role: "thought",
+          text: "INTERNAL_THOUGHT_MUST_BE_EXCLUDED",
+          ordinal: 2,
+          seq: 12,
+        },
+        {
+          id: "m4",
+          turnId: "ct2",
+          role: "user",
+          text: "Notice the typo in login error message.",
+          ordinal: 3,
+          seq: 13,
+        },
+        {
+          id: "m5",
+          turnId: "ct2",
+          role: "assistant",
+          text: "Yes, 'Unathorized' should be 'Unauthorized'.",
+          ordinal: 4,
+          seq: 14,
+        },
+      ],
+      selectedWorker: {
+        threadId: "th-w1",
+        title: "auth-jwt",
+        engine: "codex",
+        status: "running",
+        latestCheckpointSummary: "Implemented token verifier",
+        latestCheckpointNextSteps: "Add unit tests",
+        latestCheckpointRef: "refs/anyprojects/checkpoints/th-w1/t1",
+      },
+      activeWorkers: [
+        {
+          threadId: "th-w1",
+          title: "auth-jwt",
+          engine: "codex",
+          status: "running",
+          branchName: "ap/auth-jwt-1234",
+          modifiedFiles: ["src/auth/jwt.ts", "src/auth/types.ts"],
+        },
+      ],
+      baseBranch: "main",
+      baseCommit: "deadbeef1234567890abcdef1234567890abcdef",
+      readOnly: false,
+    });
+
+    expect(res.readOnly).toBe(false);
+    expect(res.contextVersion).toBe(5);
+    expect(res.includedCoordinatorTurns).toBe(2);
+    expect(res.includedCoordinatorMessages).toBe(4);
+    expect(res.contextFromSeq).toBe(10);
+    expect(res.contextToSeq).toBe(14);
+    expect(res.truncatedCoordinatorContext).toBe(false);
+
+    const s1 = res.packet.indexOf("## 1. Worker Role Contract");
+    const s2 = res.packet.indexOf("## 2. Shared Context Snapshot");
+    const s3 = res.packet.indexOf("## 3. /btw Instruction & Resolved @file Mentions");
+    const s4 = res.packet.indexOf("## 4. Recent Coordinator Conversation Excerpt");
+    const s5 = res.packet.indexOf("## 5. Selected Worker Checkpoint Summary");
+    const s6 = res.packet.indexOf("## 6. Active Workers & Modified Files (Conflict Awareness)");
+    const s7 = res.packet.indexOf("## 7. Base Commit & Completion Contract");
+    expect(s1).toBeGreaterThan(-1);
+    expect(s2).toBeGreaterThan(s1);
+    expect(s3).toBeGreaterThan(s2);
+    expect(s4).toBeGreaterThan(s3);
+    expect(s5).toBeGreaterThan(s4);
+    expect(s6).toBeGreaterThan(s5);
+    expect(s7).toBeGreaterThan(s6);
+
+    expect(res.packet).toContain("[Shared Context v5]");
+    expect(res.packet).toContain("Fix the typo in @src/auth/login.ts");
+    expect(res.packet).toContain("@src/auth/login.ts -> src/auth/login.ts");
+    expect(res.packet).toContain("contextSeq: 10..14");
+    expect(res.packet).toContain("Unathorized");
+    expect(res.packet).not.toContain("INTERNAL_THOUGHT_MUST_BE_EXCLUDED");
+    expect(res.packet).toContain("Implemented token verifier");
+    expect(res.packet).toContain("src/auth/jwt.ts, src/auth/types.ts");
+    expect(res.packet).toContain("deadbeef1234567890abcdef1234567890abcdef");
+    expect(res.packet).toContain('finish({ status: "done" | "blocked" | "needs_input"');
+  });
+
+  it("caps Coordinator excerpt at ~6,000 tokens (24,000 chars) preserving freshest turns and supports readOnly quick-answer contract", () => {
+    const bigText = "A".repeat(1_200);
+    const coordinatorMessages = [
+      {
+        id: "m1",
+        turnId: "t1",
+        role: "user" as const,
+        text: `OLDEST ${bigText}`,
+        ordinal: 0,
+        seq: 1,
+      },
+      {
+        id: "m2",
+        turnId: "t2",
+        role: "user" as const,
+        text: `MIDDLE ${bigText}`,
+        ordinal: 1,
+        seq: 2,
+      },
+      {
+        id: "m3",
+        turnId: "t3",
+        role: "user" as const,
+        text: "FRESHEST question context",
+        ordinal: 2,
+        seq: 3,
+      },
+    ];
+
+    const res = composeBriefPacket({
+      workerThreadId: "th-ask-1",
+      workerTitle: "Quick Answer",
+      contractVersion: 1,
+      contextVersion: 2,
+      contextSnapshotText: null,
+      btwPrompt: "Where is retry logic defined?",
+      coordinatorMessages,
+      maxCoordinatorContextChars: 1_500,
+      baseCommit: "1234567890abcdef",
+      readOnly: true,
+    });
+
+    expect(res.readOnly).toBe(true);
+    expect(res.truncatedCoordinatorContext).toBe(true);
+    expect(res.packet).toContain("Read-Only Quick Answer");
+    expect(res.packet).toContain("Read-Only No-Edit Rule");
+    expect(res.packet).not.toContain('finish({ status: "done"');
+    expect(res.packet).toContain("FRESHEST question context");
+    expect(res.packet).not.toContain("OLDEST");
+    expect(res.contextToSeq).toBe(3);
   });
 });

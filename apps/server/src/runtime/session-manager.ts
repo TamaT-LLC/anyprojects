@@ -39,9 +39,14 @@ import type { GitCheckpointService } from "../git/checkpoint.js";
 import { GitHubPrService } from "../git/pr.js";
 import { GitWorktreeService } from "../git/worktree.js";
 import type { PendingWorkerLaunchRequest, UdsMcpServer } from "../mcp/uds-mcp-server.js";
-import { OrchestratorError } from "../orchestrator/state-machine.js";
+import { canDispatchEngine, OrchestratorError } from "../orchestrator/state-machine.js";
 import {
+  type BriefActiveWorkerEntry,
+  type BriefMentionedFile,
+  type BriefSelectedWorkerSummary,
+  buildReadOnlyBtwRoleContract,
   buildRoleContract,
+  composeBriefPacket,
   composeRehydrationPacket,
   composeTurnPrompt,
   DEFAULT_CONTRACT_REINJECT_INTERVAL,
@@ -111,6 +116,46 @@ interface PendingPermissionRoute {
   readonly threadId: string;
   readonly turnId: string;
   readonly acpRequestId: string;
+}
+
+interface BtwLaunchMeta {
+  readonly coordinatorThreadId: string;
+  readonly mentions: readonly string[];
+  readonly selectedWorkerThreadId: string | null;
+  readonly fromThreadId: string | null;
+  readonly readOnly: boolean;
+}
+
+function resolveBtwMentions(
+  promptText: string,
+  explicitMentions: readonly string[] | undefined,
+  baseDir: string | null,
+): BriefMentionedFile[] {
+  const seen = new Set<string>();
+  const rawMentions: string[] = [];
+  for (const m of explicitMentions ?? []) {
+    const trimmed = m.trim();
+    if (trimmed.length > 0 && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      rawMentions.push(trimmed);
+    }
+  }
+  const inlineMatches = promptText.matchAll(/(?:^|\s)(@[A-Za-z0-9._/-]+(?:\/[A-Za-z0-9._-]+)*)/g);
+  for (const match of inlineMatches) {
+    const token = match[1]?.replace(/[.,;:!?)]+$/, "") ?? "";
+    if (token.length > 1 && !seen.has(token)) {
+      seen.add(token);
+      rawMentions.push(token);
+    }
+  }
+  return rawMentions.map((mention) => {
+    const clean = mention.startsWith("@") ? mention.slice(1) : mention;
+    const resolvedPath = baseDir && !isAbsolute(clean) ? resolve(baseDir, clean) : clean;
+    return {
+      mention: mention.startsWith("@") ? mention : `@${mention}`,
+      resolvedPath,
+    };
+  });
 }
 
 export interface SessionManagerOptions {
@@ -227,12 +272,13 @@ export function evaluatePermissionPolicy(params: {
   readonly toolKind: string;
   readonly rawInput?: unknown;
   readonly worktreePath: string | null;
+  readonly readOnly?: boolean;
 }): PermissionPolicyOutcome {
   if (isAnyProjectsMcpToolName(params.toolName)) {
     return "auto_allow";
   }
 
-  if (params.role === "coordinator") {
+  if (params.role === "coordinator" || params.readOnly === true) {
     return COORDINATOR_ALLOWED_TOOL_KINDS.has(params.toolKind) ? "auto_allow" : "deny_coordinator";
   }
 
@@ -347,6 +393,8 @@ export class SessionManager {
   private readonly activeTurns = new Map<string, ActiveTurnContext>();
   private readonly pendingPermissions = new Map<string, PendingPermissionRoute>();
   private readonly pendingWorktrees = new Map<string, Promise<ThreadWorktreeInfo | null>>();
+  private readonly pendingWorktreeRemovals = new Map<string, Promise<void>>();
+  private readonly btwLaunchMetaByThread = new Map<string, BtwLaunchMeta>();
   private readonly workerFinishCalledTurns = new Set<string>();
   private readonly workerFinishCalledThreads = new Set<string>();
   private readonly queuedWorkers: PendingWorkerLaunchRequest[] = [];
@@ -599,6 +647,195 @@ export class SessionManager {
   }
 
   /**
+   * Resolves a shared `baseCommit` SHA + `contextVersion` + `sourceSeq` and launches
+   * all competing Arena engines in parallel with identical snapshot inputs (fairness invariant).
+   */
+  async startArena(
+    commandId: string,
+    payload: Extract<ClientCommandPayload, { type: "StartArena" }>,
+  ): Promise<ExecutedCommandResult> {
+    const state = this.commandQueue.getState();
+    const sourceThread = state.threads[payload.sourceThreadId];
+    if (!sourceThread || sourceThread.projectId !== payload.projectId) {
+      throw new OrchestratorError(
+        "NOT_FOUND",
+        `Source thread ${payload.sourceThreadId} not found in project ${payload.projectId}`,
+      );
+    }
+
+    const repo = Object.values(state.repositories).find(
+      (r) => r.projectId === payload.projectId && r.isPrimary,
+    );
+    const baseBranch = payload.baseBranch ?? repo?.defaultBaseBranch ?? "main";
+
+    let baseCommit = sourceThread.latestCheckpointRef ?? "";
+    if (!baseCommit && repo && existsSync(repo.rootPath)) {
+      baseCommit =
+        (await runReadOnlyGit(repo.rootPath, [
+          "rev-parse",
+          "--verify",
+          `${baseBranch}^{commit}`,
+        ])) ??
+        (await runReadOnlyGit(repo.rootPath, ["rev-parse", "--verify", "HEAD^{commit}"])) ??
+        "";
+    } else if (baseCommit && repo && existsSync(repo.rootPath)) {
+      const resolved = await runReadOnlyGit(repo.rootPath, [
+        "rev-parse",
+        "--verify",
+        `${baseCommit}^{commit}`,
+      ]);
+      if (resolved) {
+        baseCommit = resolved;
+      }
+    }
+
+    const contextVersion = this.mainDb.readSharedContext(payload.projectId).overallVersion;
+    const sourceSeq = payload.fromSeq ?? this.mainDb.readLatestSeq(payload.projectId);
+    const arenaGroupId = this.nextId();
+    const workerThreadIds = payload.engines.map(() => this.nextId());
+    const initialTurnIds = payload.engines.map(() => this.nextId());
+    const initialUserMessageIds = payload.engines.map(() => this.nextId());
+    const taskIds = payload.engines.map(() => this.nextId());
+
+    return this.commandQueue.enqueue({
+      commandId,
+      source: "external",
+      command: {
+        type: "StartArena",
+        projectId: payload.projectId,
+        arenaGroupId,
+        sourceThreadId: payload.sourceThreadId,
+        sourceSeq,
+        title: payload.title,
+        prompt: payload.prompt,
+        baseCommit,
+        contextVersion,
+        engines: payload.engines,
+        workerThreadIds,
+        initialTurnIds,
+        initialUserMessageIds,
+        taskIds,
+        baseBranch,
+      },
+    });
+  }
+
+  /**
+   * Adopts the winning Arena worker branch (via `adoptWorktreeBranch` merge or `GitHubPrService.createPullRequest`)
+   * and commits `FinalizeArenaAdoption` (archiving all losing workers and queueing `REMOVE_WORKTREE` cleanup).
+   * Strictly rejects double adoption before mutating Git.
+   */
+  async adoptArenaWinner(
+    commandId: string,
+    payload: Extract<ClientCommandPayload, { type: "AdoptArenaWinner" }>,
+  ): Promise<ExecutedCommandResult> {
+    const state = this.commandQueue.getState();
+    const arena = state.arenas[payload.arenaGroupId];
+    if (!arena || arena.projectId !== payload.projectId) {
+      throw new OrchestratorError(
+        "NOT_FOUND",
+        `Arena ${payload.arenaGroupId} not found in project ${payload.projectId}`,
+      );
+    }
+    if (arena.status === "adopted" || arena.winnerThreadId !== null) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Arena ${arena.id} has already been adopted (winner=${arena.winnerThreadId})`,
+      );
+    }
+    if (arena.status === "discarded") {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Arena ${arena.id} was discarded and cannot be adopted`,
+      );
+    }
+    if (!arena.workerThreadIds.includes(payload.winnerThreadId)) {
+      throw new OrchestratorError(
+        "NOT_FOUND",
+        `Thread ${payload.winnerThreadId} is not a participant of arena ${arena.id}`,
+      );
+    }
+
+    const pendingWorktree = this.pendingWorktrees.get(payload.winnerThreadId);
+    if (pendingWorktree) {
+      await pendingWorktree;
+    }
+
+    const winnerThread = this.commandQueue.getState().threads[payload.winnerThreadId];
+    const winnerWorktree = this.mainDb.getThreadWorktree(payload.winnerThreadId);
+    const repo = winnerWorktree
+      ? state.repositories[winnerWorktree.repoId]
+      : Object.values(state.repositories).find(
+          (r) => r.projectId === payload.projectId && r.isPrimary,
+        );
+    const strategy = payload.strategy ?? "merge";
+
+    let adoptedCommit: string | null = null;
+    let mergedIntoBranch: string | null = null;
+    let prUrl: string | null = null;
+
+    if (repo && winnerWorktree?.branchName && existsSync(repo.rootPath)) {
+      if (strategy === "pr") {
+        const prResult = await this.gitHubPr.createPullRequest({
+          threadId: payload.winnerThreadId,
+          repoId: repo.id,
+          worktreePath: winnerWorktree.worktreePath,
+          baseBranch: winnerWorktree.baseBranch,
+          branchName: winnerWorktree.branchName,
+          title: payload.prTitle ?? `Arena winner: ${arena.title}`,
+          body:
+            payload.prBody ??
+            `Adopted Arena winner (${winnerThread?.preferredEngine ?? "worker"}) for "${arena.title}".`,
+        });
+        prUrl = prResult.prUrl;
+        await this.commandQueue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordPullRequestCreated",
+            projectId: payload.projectId,
+            pr: {
+              threadId: prResult.threadId,
+              repoId: prResult.repoId,
+              prUrl: prResult.prUrl,
+              branchName: prResult.branchName,
+              title: prResult.title,
+              createdAt: prResult.createdAt,
+            },
+          },
+        });
+      } else {
+        const adoptRes = await this.gitWorktree.adoptWorktreeBranch({
+          repoPath: repo.rootPath,
+          repoId: repo.id,
+          baseBranch: winnerWorktree.baseBranch,
+          winnerBranch: winnerWorktree.branchName,
+          ...(winnerThread?.latestCheckpointRef
+            ? { winnerCheckpointRef: winnerThread.latestCheckpointRef }
+            : {}),
+          worktreePath: winnerWorktree.worktreePath,
+          commitMessage: `Adopt arena winner: ${arena.title} [${winnerThread?.preferredEngine ?? "worker"}]`,
+        });
+        adoptedCommit = adoptRes.adoptedCommit;
+        mergedIntoBranch = adoptRes.mergedIntoBranch;
+      }
+    }
+
+    return this.commandQueue.enqueue({
+      commandId,
+      source: "external",
+      command: {
+        type: "FinalizeArenaAdoption",
+        projectId: payload.projectId,
+        arenaGroupId: payload.arenaGroupId,
+        winnerThreadId: payload.winnerThreadId,
+        adoptedCommit,
+        mergedIntoBranch,
+        prUrl,
+      },
+    });
+  }
+
+  /**
    * Executes Graceful Shutdown steps 1–4 (docs/02-backend-and-data-spec.md §1.4):
    * 1. Reject new external commands.
    * 2. Send `session/cancel` to all active ACP sessions (auto-cancelling pending permissions).
@@ -684,7 +921,12 @@ export class SessionManager {
     await this.closeAllSessions();
 
     const inFlightWorktrees = [...this.pendingWorktrees.values()];
-    const settleTargets: Promise<unknown>[] = [...inFlightWorktrees, ...inFlightTurnPromises];
+    const inFlightRemovals = [...this.pendingWorktreeRemovals.values()];
+    const settleTargets: Promise<unknown>[] = [
+      ...inFlightWorktrees,
+      ...inFlightRemovals,
+      ...inFlightTurnPromises,
+    ];
     if (settleTargets.length > 0) {
       await Promise.race([
         Promise.allSettled(settleTargets),
@@ -757,10 +999,66 @@ export class SessionManager {
       return;
     }
 
-    // Dispatch outbox effects (CREATE_WORKTREE is idempotent; START_TURN is strictly at-most-once)
+    // Record `/btw` launch context metadata before START_TURN executes so Brief Packet has full inputs
+    if (result.command.type === "BtwRequested") {
+      const cmd = result.command;
+      this.btwLaunchMetaByThread.set(cmd.workerThreadId, {
+        coordinatorThreadId: cmd.coordinatorThreadId,
+        mentions: cmd.mentions ?? [],
+        selectedWorkerThreadId: cmd.selectedWorkerThreadId ?? null,
+        fromThreadId: cmd.fromThreadId ?? null,
+        readOnly: cmd.readOnly === true,
+      });
+      const createdWorker = result.state.threads[cmd.workerThreadId];
+      if (createdWorker?.status === "queued") {
+        const assignedTask = Object.values(result.state.tasks).find(
+          (t) => t.assignedThreadId === cmd.workerThreadId,
+        );
+        this.registerPendingWorkerLaunch({
+          projectId: cmd.projectId,
+          workerThreadId: cmd.workerThreadId,
+          taskId: assignedTask?.id ?? cmd.taskId ?? cmd.workerThreadId,
+          prompt: cmd.text,
+          baseBranch: cmd.baseBranch ?? null,
+          reason: "queued",
+          permissionId: null,
+        });
+      }
+    }
+
+    // Process ThreadEngineSwitched BEFORE START_TURN so failover/switch immediately supersedes old sessions
+    for (const event of result.events) {
+      if (event.eventType === "ThreadEngineSwitched") {
+        const { threadId, engine, model, effort } = event.payload;
+        const existing = this.sessions.get(threadId);
+        if (existing) {
+          const engineChanged = existing.engine !== engine;
+          const configChanged = existing.model !== model || existing.effort !== effort;
+          const requiresSpawnArgRespawn =
+            configChanged && existing.client.getModelSwitchMode() === "spawn-arg";
+
+          if (engineChanged || requiresSpawnArgRespawn) {
+            this.sessions.delete(threadId);
+            this.mainDb.updateEngineSessionStatus(existing.engineSessionId, "superseded");
+            void this.disposeSessionHandle(existing);
+          }
+        } else {
+          // Even when no live in-memory handle exists (e.g., after restart), mark incompatible
+          // active DB sessions as superseded so the next turn rehydrates cleanly.
+          const activeDb = this.mainDb.getActiveEngineSession(threadId);
+          if (activeDb && (activeDb.engine !== engine || engine === "grok")) {
+            this.mainDb.updateEngineSessionStatus(activeDb.id, "superseded");
+          }
+        }
+      }
+    }
+
+    // Dispatch outbox effects (CREATE_WORKTREE / REMOVE_WORKTREE are idempotent; START_TURN is strictly at-most-once)
     for (const effect of result.outboxEffects) {
       if (effect.effectType === "CREATE_WORKTREE") {
         this.startWorktreeCreation(effect);
+      } else if (effect.effectType === "REMOVE_WORKTREE") {
+        this.startWorktreeRemoval(effect);
       } else if (effect.effectType === "START_TURN") {
         this.startTurnExecution(effect);
       }
@@ -808,28 +1106,6 @@ export class SessionManager {
         if (th?.role === "worker") {
           void this.tryPromoteQueuedWorkers(event.projectId);
         }
-      } else if (event.eventType === "ThreadEngineSwitched") {
-        const { threadId, engine, model, effort } = event.payload;
-        const existing = this.sessions.get(threadId);
-        if (existing) {
-          const engineChanged = existing.engine !== engine;
-          const configChanged = existing.model !== model || existing.effort !== effort;
-          const requiresSpawnArgRespawn =
-            configChanged && existing.client.getModelSwitchMode() === "spawn-arg";
-
-          if (engineChanged || requiresSpawnArgRespawn) {
-            this.sessions.delete(threadId);
-            this.mainDb.updateEngineSessionStatus(existing.engineSessionId, "superseded");
-            void this.disposeSessionHandle(existing);
-          }
-        } else {
-          // Even when no live in-memory handle exists (e.g., after restart), mark incompatible
-          // active DB sessions as superseded so the next turn rehydrates cleanly.
-          const activeDb = this.mainDb.getActiveEngineSession(threadId);
-          if (activeDb && (activeDb.engine !== engine || engine === "grok")) {
-            this.mainDb.updateEngineSessionStatus(activeDb.id, "superseded");
-          }
-        }
       }
     }
   }
@@ -874,6 +1150,7 @@ export class SessionManager {
           threadId: request.workerThreadId,
           slug: worker?.title ?? "worker",
           baseBranch: request.baseBranch ?? repo.defaultBaseBranch,
+          ...(project?.worktreeSetupScript ? { setupScript: project.worktreeSetupScript } : {}),
         });
         await this.commandQueue.enqueue({
           source: "runtime",
@@ -970,7 +1247,7 @@ export class SessionManager {
   private startWorktreeCreation(
     effect: Extract<OutboxEffect, { effectType: "CREATE_WORKTREE" }>,
   ): void {
-    const { threadId, repoId, baseBranch, detached } = effect.payload;
+    const { threadId, repoId, baseBranch, detached, fromCommit, setupScript } = effect.payload;
     const projectId = effect.projectId;
     this.safeUpdateOutboxStatus(effect.id, "processing", null);
 
@@ -980,6 +1257,7 @@ export class SessionManager {
           return null;
         }
         const state = this.commandQueue.getState();
+        const project = state.projects[projectId];
         const repo = state.repositories[repoId];
         const thread = state.threads[threadId];
         if (!repo || !thread || !existsSync(repo.rootPath)) {
@@ -990,6 +1268,9 @@ export class SessionManager {
           );
           return null;
         }
+
+        const effectiveSetupScript =
+          setupScript !== undefined ? setupScript : (project?.worktreeSetupScript ?? null);
 
         const created =
           detached || thread.role === "coordinator"
@@ -1009,6 +1290,8 @@ export class SessionManager {
                 threadId,
                 slug: thread.title,
                 baseBranch,
+                ...(fromCommit ? { fromCommit } : {}),
+                ...(effectiveSetupScript !== null ? { setupScript: effectiveSetupScript } : {}),
               });
 
         if (this.shuttingDown) {
@@ -1044,6 +1327,62 @@ export class SessionManager {
     })();
 
     this.pendingWorktrees.set(threadId, promise);
+  }
+
+  private startWorktreeRemoval(
+    effect: Extract<OutboxEffect, { effectType: "REMOVE_WORKTREE" }>,
+  ): void {
+    const { threadId, repoId, force } = effect.payload;
+    const projectId = effect.projectId;
+    this.safeUpdateOutboxStatus(effect.id, "processing", null);
+
+    const promise = (async (): Promise<void> => {
+      try {
+        // Wait for any in-flight worktree creation for this thread first
+        const pendingCreate = this.pendingWorktrees.get(threadId);
+        if (pendingCreate) {
+          await pendingCreate.catch(() => undefined);
+        }
+
+        // Dispose any active ACP session bound to the archived thread before deleting its worktree
+        const activeSession = this.sessions.get(threadId);
+        if (activeSession) {
+          this.sessions.delete(threadId);
+          await this.disposeSessionHandle(activeSession);
+        }
+
+        const state = this.commandQueue.getState();
+        const repo = state.repositories[repoId];
+        const worktree = this.mainDb.getThreadWorktree(threadId, repoId);
+
+        if (repo && worktree && existsSync(repo.rootPath)) {
+          await this.gitWorktree.removeWorktree({
+            repoPath: repo.rootPath,
+            repoId: repo.id,
+            worktreePath: worktree.worktreePath,
+            branchName: worktree.branchName,
+            force: force ?? true,
+          });
+          await this.commandQueue.enqueue({
+            source: "runtime",
+            command: {
+              type: "RecordWorktreeRemoved",
+              projectId,
+              threadId,
+              repoId,
+            },
+          });
+        }
+        this.safeUpdateOutboxStatus(effect.id, "done", null);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        this.safeUpdateOutboxStatus(effect.id, "failed", detail);
+      } finally {
+        this.pendingWorktreeRemovals.delete(threadId);
+      }
+    })();
+
+    this.pendingWorktreeRemovals.set(threadId, promise);
   }
 
   private safeUpdateOutboxStatus(
@@ -1140,6 +1479,34 @@ export class SessionManager {
       const thread = state.threads[threadId];
       if (!thread) {
         throw new Error(`Thread ${threadId} not found`);
+      }
+
+      // Circuit Breaker gate: never dispatch turns to an engine whose circuit breaker is open!
+      if (!canDispatchEngine(state.engineCircuits, thread.preferredEngine)) {
+        const circuit = state.engineCircuits[thread.preferredEngine];
+        const reason = `Engine "${thread.preferredEngine}" circuit breaker is open${circuit?.lastError ? ` (${circuit.lastError})` : ""}`;
+        const currentTurn = state.turns[turnId];
+        if (
+          currentTurn &&
+          (currentTurn.status === "requested" ||
+            currentTurn.status === "dispatched" ||
+            currentTurn.status === "streaming")
+        ) {
+          await this.commandQueue.enqueue({
+            source: "runtime",
+            command: {
+              type: "FailTurn",
+              projectId,
+              threadId,
+              turnId,
+              errorKind: "QuotaExceededError",
+              errorDetail: reason,
+            },
+          });
+        }
+        this.safeDeleteJournalByTurn(turnId);
+        this.safeUpdateOutboxStatus(outboxId, "failed", reason);
+        return;
       }
 
       const currentTurnRecord = state.turns[turnId];
@@ -1449,8 +1816,10 @@ export class SessionManager {
       // Worker `finish` Auto-Nudge (docs/03 §2.3):
       // If a Worker ends with `end_turn` without calling `finish`, dispatch ONE `finish_nudge` turn;
       // if the nudge turn also ends without `finish`, mark `needs_input` and notify Coordinator.
+      // (Read-only `/btw --read-only` quick answers do not require calling `finish`.)
       if (
         thread.role === "worker" &&
+        thread.readOnly !== true &&
         this.enableWorkerFinishNudge &&
         promptRes.stopReason === "end_turn" &&
         !this.shuttingDown
@@ -1479,6 +1848,34 @@ export class SessionManager {
       const errorKind = err instanceof AcpEngineError ? err.kind : "UnknownEngineError";
       const errorDetail = err instanceof Error ? err.message : String(err);
 
+      // On QuotaExceededError, capture a best-effort checkpoint so Handoff preserves filesystem state
+      let endCheckpointRef: string | null = null;
+      const latestState = this.commandQueue.getState();
+      const failedThread = latestState.threads[threadId];
+      if (errorKind === "QuotaExceededError" && failedThread) {
+        const wt = this.mainDb.getThreadWorktree(threadId);
+        const repo = wt
+          ? latestState.repositories[wt.repoId]
+          : Object.values(latestState.repositories).find(
+              (r) => r.projectId === projectId && r.isPrimary,
+            );
+        const cpCwd = wt?.worktreePath ?? repo?.rootPath;
+        if (repo && cpCwd && existsSync(cpCwd)) {
+          try {
+            const cp = await this.gitCheckpoint.createCheckpoint({
+              repoId: repo.id,
+              worktreePath: cpCwd,
+              threadId,
+              turnId: `${turnId}-quota`,
+              message: `anyprojects quota failover checkpoint thread=${threadId} turn=${turnId}`,
+            });
+            endCheckpointRef = cp.refName;
+          } catch {
+            endCheckpointRef = null;
+          }
+        }
+      }
+
       const currentTurn = this.commandQueue.getState().turns[turnId];
       if (
         currentTurn &&
@@ -1496,6 +1893,7 @@ export class SessionManager {
               turnId,
               errorKind,
               errorDetail,
+              ...(endCheckpointRef !== null ? { endCheckpointRef } : {}),
             },
           });
         } catch {
@@ -1505,6 +1903,28 @@ export class SessionManager {
 
       this.safeDeleteJournalByTurn(turnId);
       this.safeUpdateOutboxStatus(outboxId, "failed", errorDetail);
+
+      // Phase 4: On QuotaExceededError, open Engine Circuit Breaker and emit FailoverSuggested (or auto-failover if opted in)
+      if (errorKind === "QuotaExceededError" && failedThread && !this.shuttingDown) {
+        try {
+          await this.commandQueue.enqueue({
+            source: "runtime",
+            command: {
+              type: "RecordQuotaFailure",
+              projectId,
+              threadId,
+              engine: failedThread.preferredEngine,
+              errorDetail,
+              suggestionId: this.nextId(),
+              turnId,
+              failoverTurnId: this.nextId(),
+              failoverUserMessageId: this.nextId(),
+            },
+          });
+        } catch {
+          // Ignore if project/thread was concurrently removed
+        }
+      }
     }
   }
 
@@ -1702,14 +2122,164 @@ export class SessionManager {
       ? [`[Priority] ${priorityDirective}`, ...rawInboxLines]
       : rawInboxLines;
 
+    // Phase 4: `/btw` direct launch uses the 7-section Brief Packet on its initial turn
+    if (thread.origin === "btw" && priorTurns.length === 0 && !session.needsRehydration) {
+      const state = this.commandQueue.getState();
+      const btwMeta = this.btwLaunchMetaByThread.get(thread.id);
+      const coordThreadId =
+        btwMeta?.coordinatorThreadId ??
+        thread.parentThreadId ??
+        Object.values(state.threads).find(
+          (t) => t.projectId === thread.projectId && t.role === "coordinator",
+        )?.id ??
+        null;
+
+      const repo = worktree
+        ? state.repositories[worktree.repoId]
+        : Object.values(state.repositories).find(
+            (r) => r.projectId === thread.projectId && r.isPrimary,
+          );
+
+      const coordMessages = coordThreadId ? this.mainDb.listMessagesForThread(coordThreadId) : [];
+      const resolvedMentions = resolveBtwMentions(
+        userText,
+        btwMeta?.mentions,
+        repo?.rootPath ?? cwd,
+      );
+
+      let selectedWorker: BriefSelectedWorkerSummary | null = null;
+      if (btwMeta?.selectedWorkerThreadId) {
+        const sw = state.threads[btwMeta.selectedWorkerThreadId];
+        if (sw) {
+          selectedWorker = {
+            threadId: sw.id,
+            title: sw.title,
+            engine: sw.preferredEngine,
+            status: sw.status,
+            latestCheckpointSummary: sw.latestCheckpointSummary,
+            latestCheckpointNextSteps: sw.finishNextSteps,
+            latestCheckpointRef: sw.latestCheckpointRef,
+          };
+        }
+      }
+
+      const activeWorkers: BriefActiveWorkerEntry[] = [];
+      for (const sibling of Object.values(state.threads)) {
+        if (
+          sibling.projectId !== thread.projectId ||
+          sibling.role !== "worker" ||
+          sibling.id === thread.id ||
+          sibling.status === "archived"
+        ) {
+          continue;
+        }
+        const siblingWt = this.mainDb.getThreadWorktree(sibling.id);
+        let modifiedFiles: readonly string[] = [];
+        if (
+          repo &&
+          siblingWt?.baseCommit &&
+          sibling.latestCheckpointRef &&
+          existsSync(repo.rootPath)
+        ) {
+          try {
+            const stat = await this.gitWorktree.getDiffStat({
+              repoPath: repo.rootPath,
+              baseCommit: siblingWt.baseCommit,
+              headRef: sibling.latestCheckpointRef,
+            });
+            modifiedFiles = stat.changedFiles;
+          } catch {
+            modifiedFiles = [];
+          }
+        }
+        activeWorkers.push({
+          threadId: sibling.id,
+          title: sibling.title,
+          engine: sibling.preferredEngine,
+          status: sibling.status,
+          branchName: siblingWt?.branchName ?? null,
+          modifiedFiles,
+        });
+      }
+
+      const baseCommit =
+        worktree?.baseCommit ??
+        (existsSync(cwd)
+          ? await runReadOnlyGit(cwd, ["rev-parse", "--verify", "HEAD^{commit}"])
+          : null);
+
+      const readOnly = thread.readOnly === true || btwMeta?.readOnly === true;
+      const fromWorker = btwMeta?.fromThreadId ? state.threads[btwMeta.fromThreadId] : undefined;
+
+      const brief = composeBriefPacket({
+        workerThreadId: thread.id,
+        workerTitle: thread.title,
+        contractVersion: this.contractVersion,
+        contextVersion: sharedContext.version,
+        contextSnapshotText: sharedContext.snapshotText,
+        btwPrompt: userText,
+        resolvedMentions,
+        coordinatorMessages: coordMessages.map((m) => ({
+          id: m.id,
+          turnId: m.turnId,
+          role: m.role,
+          status: m.status,
+          text: m.text,
+          ordinal: m.ordinal ?? 0,
+        })),
+        selectedWorker,
+        activeWorkers,
+        baseBranch: worktree?.baseBranch ?? repo?.defaultBaseBranch ?? null,
+        baseCommit,
+        fromWorkerId: btwMeta?.fromThreadId ?? null,
+        fromCheckpointRef: fromWorker?.latestCheckpointRef ?? null,
+        readOnly,
+      });
+
+      const systemPromptAppend =
+        caps.systemPrompt === "append"
+          ? readOnly
+            ? buildReadOnlyBtwRoleContract(this.contractVersion)
+            : buildRoleContract("worker", this.contractVersion)
+          : null;
+
+      return {
+        preamble: brief.packet,
+        body: brief.packet,
+        roleContractInjected: true,
+        contextInjectedMode: "full" as const,
+        injectedContractVersion: this.contractVersion,
+        injectedContextVersion: sharedContext.version,
+        systemPromptAppend,
+      };
+    }
+
     let rehydrationPacket: string | null = null;
     if (session.needsRehydration) {
-      const priorMessages = this.mainDb
+      let priorMessages = this.mainDb
         .listMessagesForThread(thread.id)
         .filter((m) => m.turnId !== turnId);
-      const priorTools = this.mainDb
+      let priorTools = this.mainDb
         .listToolCallsForThread(thread.id)
         .filter((tc) => tc.turnId !== turnId);
+
+      // For `/fork` deterministic Rehydration, seed history from the source thread when the fork has no own prior history yet
+      if (
+        session.rehydrationReason === "fork" &&
+        priorMessages.length === 0 &&
+        thread.parentThreadId
+      ) {
+        const parentMessages = this.mainDb.listMessagesForThread(thread.parentThreadId);
+        const parentTools = this.mainDb.listToolCallsForThread(thread.parentThreadId);
+        const maxSeq = thread.forkFromSeq;
+        if (maxSeq !== null && maxSeq > 0) {
+          priorMessages = parentMessages.filter((m) => (m.ordinal ?? 0) <= maxSeq);
+          priorTools = parentTools.filter((tc) => (tc.ordinal ?? 0) <= maxSeq);
+        } else {
+          priorMessages = parentMessages;
+          priorTools = parentTools;
+        }
+      }
 
       const firstUserMessage = priorMessages.find((m) => m.role === "user");
       const checkpointRef = thread.latestCheckpointRef ?? previousTurn?.endCheckpointRef ?? null;
@@ -1897,8 +2467,12 @@ export class SessionManager {
       engine,
       cwd,
       spawnOptions,
+      thread.readOnly === true,
     );
-    const roleContractAppend = buildRoleContract(thread.role, this.contractVersion);
+    const roleContractAppend =
+      thread.readOnly === true
+        ? buildReadOnlyBtwRoleContract(this.contractVersion)
+        : buildRoleContract(thread.role, this.contractVersion);
 
     // Inject built-in `"anyprojects"` stdio<->UDS MCP server for BOTH Coordinator & Worker
     // on both `session/new` AND `session/load` (docs/03 §2.1).
@@ -1977,6 +2551,75 @@ export class SessionManager {
         }
       }
 
+      // Phase 4 `/fork` fast path: same engine & `caps.fork` & `caps.load` on initial forked session
+      const isInitialFork =
+        thread.origin === "fork" &&
+        thread.parentThreadId !== null &&
+        latestDbSession === null &&
+        explicitRehydrationReason === null;
+      if (isInitialFork && thread.parentThreadId) {
+        const parentSession = this.mainDb.getLatestEngineSession(thread.parentThreadId);
+        const canFastFork =
+          parentSession !== null &&
+          parentSession.engine === engine &&
+          parentSession.acpSessionId !== null &&
+          caps.fork &&
+          caps.load;
+        if (canFastFork && parentSession.acpSessionId) {
+          try {
+            await client.loadSession({
+              sessionId: parentSession.acpSessionId,
+              cwd,
+              ...(mcpServers !== undefined ? { mcpServers } : {}),
+              systemPromptAppend,
+              _meta: {
+                fork: true,
+                forkFromSessionId: parentSession.acpSessionId,
+                ...(thread.forkFromSeq !== null ? { forkFromSeq: thread.forkFromSeq } : {}),
+              },
+              timeoutMs: this.initTimeoutMs,
+            });
+            const generation = this.mainDb.getNextEngineSessionGeneration(threadId);
+            const engineSessionId = this.nextId();
+            const dbRow = this.mainDb.createEngineSession({
+              id: engineSessionId,
+              threadId,
+              engine,
+              acpSessionId: parentSession.acpSessionId,
+              generation,
+              syncedThroughSeq: parentSession.syncedThroughSeq,
+              contractVersionInjected: this.contractVersion,
+              contextVersionInjected: parentSession.contextVersionInjected,
+              cliVersion: caps.agentVersion || "unknown",
+              status: "active",
+              createdAt: this.now(),
+            });
+            return this.registerSessionHandle({
+              threadId,
+              engine,
+              model: desiredModel,
+              effort: desiredEffort,
+              cwd,
+              client,
+              caps,
+              shimmed: shimmedRef,
+              dbRow,
+              needsRehydration: false,
+              rehydrationReason: null,
+              previousEngine: parentSession.engine,
+            });
+          } catch {
+            // Fast fork unsupported or expired -> fall back to deterministic Rehydration (`reason: "fork"`)
+            explicitRehydrationReason = "fork";
+            explicitPreviousEngine = parentSession.engine;
+          }
+        } else {
+          // Cross-engine `/fork` or engine without `caps.fork` (e.g., Grok) -> deterministic Rehydration
+          explicitRehydrationReason = "fork";
+          explicitPreviousEngine = parentSession?.engine ?? null;
+        }
+      }
+
       // Mandatory primary path: create next generation and inject Rehydration Packet whenever prior session/history exists
       const generation = this.mainDb.getNextEngineSessionGeneration(threadId);
       const engineSessionId = this.nextId();
@@ -1999,7 +2642,8 @@ export class SessionManager {
       }
 
       const priorMessageCount = this.mainDb.listMessagesForThread(threadId).length;
-      const hasPriorSessionOrHistory = latestDbSession !== null || priorMessageCount > 1;
+      const hasPriorSessionOrHistory =
+        latestDbSession !== null || priorMessageCount > 1 || explicitRehydrationReason === "fork";
       const rehydrationReason: RehydrationReason | null =
         explicitRehydrationReason ??
         (latestDbSession !== null
@@ -2073,6 +2717,7 @@ export class SessionManager {
     engine: EngineId,
     cwd: string,
     spawnOptions: EngineSpawnOptions,
+    readOnly = false,
   ): { readonly client: AcpSessionClient; readonly getShimmed: () => ShimmedProcess | null } {
     let shimmedRef: ShimmedProcess | null = null;
     const spawner: AcpProcessSpawner = this.createSpawnerOverride
@@ -2103,11 +2748,11 @@ export class SessionManager {
           return shimmed.child;
         };
 
-    // Layer 1 role profile env hints (Coordinator is strictly read-only)
+    // Layer 1 role profile env hints (Coordinator and read-only `/btw` are strictly read-only)
     const roleEnv: NodeJS.ProcessEnv = {
       ...(this.extraEnv ?? {}),
       ANYPROJECTS_ROLE: role,
-      ...(role === "coordinator" ? { ANYPROJECTS_READ_ONLY: "1" } : {}),
+      ...(role === "coordinator" || readOnly ? { ANYPROJECTS_READ_ONLY: "1" } : {}),
     };
 
     const dynamicSpec = this.engineSpecFactory?.(engine, spawnOptions);
@@ -2363,6 +3008,7 @@ export class SessionManager {
           toolKind: event.toolKind,
           rawInput: event.rawInput,
           worktreePath: worktree?.worktreePath ?? null,
+          ...(thread?.readOnly === true ? { readOnly: true } : {}),
         });
 
         if (policy === "auto_allow") {
