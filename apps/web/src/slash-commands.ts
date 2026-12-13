@@ -401,3 +401,147 @@ export function parseSlashCommand(input: string): ParsedSlashCommand {
       return { kind: "prompt", text: trimmed };
   }
 }
+
+export interface LeadingSlashMatch {
+  readonly token: string;
+  readonly hint: SlashCommandHint;
+  readonly isExact: boolean;
+}
+
+/**
+ * Matches a leading slash token against `SLASH_COMMAND_HINTS`, distinguishing
+ * exact executable commands (e.g. `/ask`) from incomplete prefixes (e.g. `/as`).
+ */
+export function matchLeadingSlashCommand(input: string): LeadingSlashMatch | null {
+  const trimmedStart = input.trimStart();
+  if (!trimmedStart.startsWith("/")) {
+    return null;
+  }
+  const first = readNextToken(trimmedStart, 0);
+  if (!first) {
+    return null;
+  }
+  const token = first.token.toLowerCase();
+  const hint = SLASH_COMMAND_HINTS.find((entry) => entry.command.startsWith(token));
+  if (!hint) {
+    return null;
+  }
+  return {
+    token,
+    hint,
+    isExact: token === hint.command,
+  };
+}
+
+function advanceSlashOptionsCursor(
+  commandName: "btw" | "ask" | "fork",
+  text: string,
+  startCursor: number,
+): number {
+  let cursor = startCursor;
+  while (cursor < text.length) {
+    const next = readNextToken(text, cursor);
+    if (!next) {
+      break;
+    }
+    const { token, nextIndex } = next;
+    if (token === "--") {
+      return nextIndex;
+    }
+    if (
+      (commandName === "btw" || commandName === "ask") &&
+      (token === "--read-only" || token === "--readonly")
+    ) {
+      cursor = nextIndex;
+      continue;
+    }
+    if (token === "--engine") {
+      const valueTok = readNextToken(text, nextIndex);
+      if (valueTok && normalizeEngineToken(valueTok.token) !== null) {
+        cursor = valueTok.nextIndex;
+        continue;
+      }
+      break;
+    }
+    if (token.startsWith("--engine=")) {
+      const rawVal = token.slice("--engine=".length);
+      if (normalizeEngineToken(rawVal) !== null) {
+        cursor = nextIndex;
+        continue;
+      }
+      break;
+    }
+    if (commandName === "btw" && token === "--from") {
+      const valueTok = readNextToken(text, nextIndex);
+      if (valueTok && !valueTok.token.startsWith("-")) {
+        cursor = valueTok.nextIndex;
+        continue;
+      }
+      break;
+    }
+    if (commandName === "btw" && token.startsWith("--from=")) {
+      const rawVal = token.slice("--from=".length).trim();
+      if (rawVal.length > 0 && !rawVal.startsWith("-")) {
+        cursor = nextIndex;
+        continue;
+      }
+      break;
+    }
+    break;
+  }
+  return cursor;
+}
+
+/**
+ * Strips a leading slash command (exact or partial) and any parser-recognized
+ * leading command arguments (valid `/arena` engine list or valid `--engine` /
+ * `--read-only` / `--from` options), preserving all unrecognized text and body.
+ */
+export function stripLeadingSlashCommandBody(input: string): string {
+  const trimmedStart = input.trimStart();
+  const matched = matchLeadingSlashCommand(trimmedStart);
+  if (!matched) {
+    return input;
+  }
+  let cursor = matched.token.length;
+  if (!matched.isExact) {
+    return trimmedStart.slice(cursor).trimStart();
+  }
+
+  switch (matched.hint.command) {
+    case "/btw":
+      cursor = advanceSlashOptionsCursor("btw", trimmedStart, cursor);
+      break;
+    case "/ask":
+      cursor = advanceSlashOptionsCursor("ask", trimmedStart, cursor);
+      break;
+    case "/fork":
+      cursor = advanceSlashOptionsCursor("fork", trimmedStart, cursor);
+      break;
+    case "/arena": {
+      const enginesTok = readNextToken(trimmedStart, cursor);
+      if (enginesTok && enginesTok.token.includes(",")) {
+        const parts = enginesTok.token.split(",").map((part) => part.trim());
+        const uniqueEngines = new Set<EngineId>();
+        let allValidEngines = parts.length > 0;
+        for (const part of parts) {
+          const normalized = part.length > 0 ? normalizeEngineToken(part) : null;
+          if (!normalized) {
+            allValidEngines = false;
+            break;
+          }
+          uniqueEngines.add(normalized);
+        }
+        if (allValidEngines && uniqueEngines.size >= 2 && uniqueEngines.size <= 4) {
+          cursor = enginesTok.nextIndex;
+          const afterEngines = readNextToken(trimmedStart, cursor);
+          if (afterEngines?.token === "--") {
+            cursor = afterEngines.nextIndex;
+          }
+        }
+      }
+      break;
+    }
+  }
+  return trimmedStart.slice(cursor).trimStart();
+}

@@ -10,6 +10,8 @@ import {
   type PullRequestInfo,
   previewProjectRoutingSlots,
   type RoutingPreset,
+  type SharedContextDocName,
+  type SharedContextEntryDocName,
   type SharedContextSection,
   type SharedContextState,
   type TaskItem,
@@ -45,11 +47,14 @@ import {
 import { formatReminderTime } from "./LeftSidebar.js";
 import {
   type AppendContextEntryInput,
+  type ArchEditSectionDraftState,
+  type ArchNewSectionDraftState,
+  type ContextEntryDraftState,
   type GoalDraftState,
   type ReplaceContextSectionInput,
   SharedContextPanel,
 } from "./SharedContextPanel.js";
-import { TaskBoard } from "./TaskBoard.js";
+import { TaskBoard, type TaskBoardViewMode } from "./TaskBoard.js";
 
 export type RightPaneTab = "inspector" | "tasks" | "context" | "diff";
 
@@ -165,11 +170,37 @@ export function reconcileSetupScriptSync(input: SetupScriptSyncInput): SetupScri
   };
 }
 
+export function formatRoutingCandidateLabel(candidate: {
+  readonly engine: EngineId;
+  readonly model?: string | null;
+  readonly effort?: string | null;
+}): string {
+  const details: string[] = [];
+  if (candidate.model) {
+    details.push(candidate.model);
+  }
+  if (candidate.effort) {
+    details.push(candidate.effort);
+  }
+  return details.length > 0 ? `${candidate.engine} (${details.join(" · ")})` : candidate.engine;
+}
+
+export function shouldClearSetupScriptDraftOnAck(
+  currentDraft: string | undefined,
+  submittedScript: string,
+): boolean {
+  if (currentDraft === undefined) {
+    return false;
+  }
+  return currentDraft === submittedScript;
+}
+
 export interface ProjectSettingsUpdateInput {
   readonly autoFailoverEnabled?: boolean;
   readonly worktreeSetupScript?: string | null;
   readonly routingPreset?: RoutingPreset;
   readonly requireIndependentReview?: boolean;
+  readonly targetProjectId?: string | undefined;
 }
 
 export interface RightInspectorProps {
@@ -202,14 +233,49 @@ export interface RightInspectorProps {
   readonly isCreatingPr: boolean;
   readonly activeTab?: RightPaneTab | undefined;
   readonly onActiveTabChange?: ((tab: RightPaneTab) => void) | undefined;
+  readonly selectedContextDoc?: SharedContextDocName | undefined;
+  readonly onSelectedContextDocChange?: ((doc: SharedContextDocName) => void) | undefined;
   readonly goalDraft?: GoalDraftState | undefined;
   readonly onGoalDraftChange?:
     | ((projectId: string, next: GoalDraftState | null) => void)
+    | undefined;
+  readonly archNewSectionDraft?: ArchNewSectionDraftState | undefined;
+  readonly onArchNewSectionDraftChange?:
+    | ((projectId: string, next: ArchNewSectionDraftState | null) => void)
+    | undefined;
+  readonly archEditSectionDraft?: ArchEditSectionDraftState | undefined;
+  readonly onArchEditSectionDraftChange?:
+    | ((projectId: string, next: ArchEditSectionDraftState | null) => void)
+    | undefined;
+  readonly entryDraftsByDoc?:
+    | Readonly<Partial<Record<SharedContextEntryDocName, ContextEntryDraftState>>>
+    | undefined;
+  readonly pendingEntryDocs?:
+    | Readonly<Partial<Record<SharedContextEntryDocName, boolean>>>
+    | undefined;
+  readonly onEntryDraftChange?:
+    | ((
+        projectId: string,
+        docName: SharedContextEntryDocName,
+        next: ContextEntryDraftState | null,
+      ) => void)
     | undefined;
   readonly prDraft?: PullRequestDraftState | undefined;
   readonly onPrDraftChange?:
     | ((key: string, next: PullRequestDraftState | null) => void)
     | undefined;
+  readonly setupScriptDraft?: string | undefined;
+  readonly isSavingSetupScript?: boolean | undefined;
+  readonly onSetupScriptDraftChange?:
+    | ((projectId: string, next: string | null) => void)
+    | undefined;
+  readonly taskViewMode?: TaskBoardViewMode | undefined;
+  readonly onTaskViewModeChange?: ((mode: TaskBoardViewMode) => void) | undefined;
+  readonly taskShowCancelled?: boolean | undefined;
+  readonly onTaskShowCancelledChange?: ((show: boolean) => void) | undefined;
+  readonly manualWorkerCount?: number | undefined;
+  readonly hasUnsavedContextDraft?: boolean | undefined;
+  readonly hasUnsavedPrDraft?: boolean | undefined;
   readonly onSelectThread: (threadId: string) => void;
   readonly onOpenCoordinatorForTask?: (() => void) | undefined;
   readonly onResolvePermission: (permissionId: string, decision: PermissionDecision) => void;
@@ -240,18 +306,36 @@ export function RightInspector(props: RightInspectorProps) {
       setLocalActiveTab(tab);
     }
   };
-  const [setupScriptDraft, setSetupScriptDraft] = createSignal("");
+  const [localSetupScriptDraft, setLocalSetupScriptDraft] = createSignal("");
   const [setupScriptDirty, setSetupScriptDirty] = createSignal(false);
   const [pendingSavedScript, setPendingSavedScript] = createSignal<string | null>(null);
+  const [localTaskViewMode, setLocalTaskViewMode] = createSignal<TaskBoardViewMode>("kanban");
+  const [localTaskShowCancelled, setLocalTaskShowCancelled] = createSignal(false);
+  const [localSelectedContextDoc, setLocalSelectedContextDoc] =
+    createSignal<SharedContextDocName>("goal");
   let lastSyncedProjectId: string | undefined;
 
   const selectedThread = createMemo(() =>
     props.selectedThreadId ? props.threads[props.selectedThreadId] : undefined,
   );
 
+  const serverSetupScript = () => props.activeProject?.worktreeSetupScript ?? "";
+
+  const effectiveSetupScriptDraft = () => {
+    if (props.onSetupScriptDraftChange) {
+      return props.setupScriptDraft ?? serverSetupScript();
+    }
+    return localSetupScriptDraft();
+  };
+
+  const hasUnsavedSetupScript = () => effectiveSetupScriptDraft() !== serverSetupScript();
+
   createEffect(() => {
+    if (props.onSetupScriptDraftChange) {
+      return;
+    }
     const projectId = props.activeProject?.id;
-    const serverScript = props.activeProject?.worktreeSetupScript ?? "";
+    const serverScript = serverSetupScript();
     const projectChanged = projectId !== lastSyncedProjectId;
     if (projectChanged) {
       lastSyncedProjectId = projectId;
@@ -259,14 +343,27 @@ export function RightInspector(props: RightInspectorProps) {
     const next = reconcileSetupScriptSync({
       projectChanged,
       serverScript,
-      currentDraft: untrack(setupScriptDraft),
+      currentDraft: untrack(localSetupScriptDraft),
       isDirty: untrack(setupScriptDirty),
       pendingSavedScript: untrack(pendingSavedScript),
     });
     setPendingSavedScript(next.pendingSavedScript);
     setSetupScriptDirty(next.isDirty);
-    setSetupScriptDraft(next.draft);
+    setLocalSetupScriptDraft(next.draft);
   });
+
+  const handleSetupScriptInput = (value: string) => {
+    const pid = props.activeProject?.id;
+    if (props.onSetupScriptDraftChange && pid) {
+      // While a save is awaiting ACK, keep an explicit draft even if reverted to the current server value
+      // so the in-flight ACK does not overwrite the user's latest edit.
+      const shouldClear = value === serverSetupScript() && !props.isSavingSetupScript;
+      props.onSetupScriptDraftChange(pid, shouldClear ? null : value);
+      return;
+    }
+    setSetupScriptDirty(true);
+    setLocalSetupScriptDraft(value);
+  };
 
   const handleSaveProjectSettings = (ev: SubmitEvent) => {
     ev.preventDefault();
@@ -274,17 +371,20 @@ export function RightInspector(props: RightInspectorProps) {
     if (!project || !props.isConnected) {
       return;
     }
-    const raw = setupScriptDraft();
+    const raw = effectiveSetupScriptDraft();
     const isBlank = raw.trim().length === 0;
     const normalizedScript = isBlank ? "" : raw;
-    if (normalizedScript === (project.worktreeSetupScript ?? "")) {
-      setPendingSavedScript(null);
-      setSetupScriptDirty(false);
-    } else {
-      setPendingSavedScript(normalizedScript);
+    if (!props.onSetupScriptDraftChange) {
+      if (normalizedScript === (project.worktreeSetupScript ?? "")) {
+        setPendingSavedScript(null);
+        setSetupScriptDirty(false);
+      } else {
+        setPendingSavedScript(normalizedScript);
+      }
     }
     props.onUpdateProjectSettings({
       worktreeSetupScript: isBlank ? null : raw,
+      targetProjectId: project.id,
     });
   };
 
@@ -446,6 +546,12 @@ export function RightInspector(props: RightInspectorProps) {
                 {pendingPermissions().length}
               </span>
             </Show>
+            <Show when={hasUnsavedSetupScript()}>
+              <span
+                title="Unsaved project settings draft"
+                class="h-1.5 w-1.5 rounded-full bg-amber-400"
+              />
+            </Show>
           </button>
           <button
             type="button"
@@ -479,6 +585,12 @@ export function RightInspector(props: RightInspectorProps) {
             }`}
           >
             <span class="truncate">Context</span>
+            <Show when={props.hasUnsavedContextDraft}>
+              <span
+                title="Unsaved Shared Context draft"
+                class="h-1.5 w-1.5 rounded-full bg-amber-400"
+              />
+            </Show>
             <Show when={pendingProposalCount() > 0}>
               <span class="rounded-full bg-amber-500/20 px-1 py-0.5 font-mono text-[9.5px] font-semibold text-amber-300">
                 {pendingProposalCount()}
@@ -498,6 +610,12 @@ export function RightInspector(props: RightInspectorProps) {
             }`}
           >
             <span class="truncate">Diff &amp; PR</span>
+            <Show when={props.hasUnsavedPrDraft}>
+              <span
+                title="Unsaved Pull Request draft"
+                class="h-1.5 w-1.5 rounded-full bg-amber-400"
+              />
+            </Show>
             <Show when={hasConflicts()}>
               <span
                 title="Worktree conflicts detected"
@@ -539,6 +657,23 @@ export function RightInspector(props: RightInspectorProps) {
               prsByThread={props.prsByThread}
               selectedThreadId={props.selectedThreadId}
               isConnected={props.isConnected}
+              viewMode={props.taskViewMode ?? localTaskViewMode()}
+              onViewModeChange={(mode) => {
+                if (props.onTaskViewModeChange) {
+                  props.onTaskViewModeChange(mode);
+                } else {
+                  setLocalTaskViewMode(mode);
+                }
+              }}
+              showCancelled={props.taskShowCancelled ?? localTaskShowCancelled()}
+              onShowCancelledChange={(show) => {
+                if (props.onTaskShowCancelledChange) {
+                  props.onTaskShowCancelledChange(show);
+                } else {
+                  setLocalTaskShowCancelled(show);
+                }
+              }}
+              manualWorkerCount={props.manualWorkerCount}
               onSelectThread={props.onSelectThread}
               onUpdateTaskStatus={props.onUpdateTaskStatus}
               onOpenCoordinatorForTask={props.onOpenCoordinatorForTask}
@@ -553,8 +688,23 @@ export function RightInspector(props: RightInspectorProps) {
               sharedContext={props.sharedContext}
               threads={props.threads}
               isConnected={props.isConnected}
+              selectedDoc={props.selectedContextDoc ?? localSelectedContextDoc()}
+              onSelectedDocChange={(doc) => {
+                if (props.onSelectedContextDocChange) {
+                  props.onSelectedContextDocChange(doc);
+                } else {
+                  setLocalSelectedContextDoc(doc);
+                }
+              }}
               goalDraft={props.goalDraft}
               onGoalDraftChange={props.onGoalDraftChange}
+              archNewSectionDraft={props.archNewSectionDraft}
+              onArchNewSectionDraftChange={props.onArchNewSectionDraftChange}
+              archEditSectionDraft={props.archEditSectionDraft}
+              onArchEditSectionDraftChange={props.onArchEditSectionDraftChange}
+              entryDraftsByDoc={props.entryDraftsByDoc}
+              pendingEntryDocs={props.pendingEntryDocs}
+              onEntryDraftChange={props.onEntryDraftChange}
               onUpdateGoalDocument={props.onUpdateGoalDocument}
               onReplaceContextSection={props.onReplaceContextSection}
               onAppendContextEntry={props.onAppendContextEntry}
@@ -634,6 +784,7 @@ export function RightInspector(props: RightInspectorProps) {
             {/* Connection & Turn Telemetry (compact when connected & idle/completed, auto-expanded when active/abnormal) */}
             <section class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2">
               <details
+                class="group"
                 open={
                   props.connectionStatus !== "connected" ||
                   props.activeTurn?.status === "requested" ||
@@ -644,11 +795,14 @@ export function RightInspector(props: RightInspectorProps) {
                 }
               >
                 <summary class="flex cursor-pointer list-none items-center justify-between gap-2 select-none">
-                  <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                    Daemon Sync
+                  <span class="flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-300">
+                    <span class="inline-block text-[10px] text-zinc-400 transition-transform group-open:rotate-90">
+                      ▸
+                    </span>
+                    <span>Daemon Sync</span>
                   </span>
                   <span
-                    class={`rounded-full border px-2 py-0.5 font-mono text-[10px] uppercase ${statusBadgeClass()}`}
+                    class={`rounded-full border px-2 py-0.5 font-mono text-[10.5px] uppercase ${statusBadgeClass()}`}
                   >
                     {props.connectionStatus}
                     {props.connectionStatus === "reconnecting" && props.reconnectAttempt > 0
@@ -845,13 +999,16 @@ export function RightInspector(props: RightInspectorProps) {
               aria-label="Engine Circuit Breakers"
               class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3"
             >
-              <details open={hasUnhealthyCircuit()}>
+              <details class="group" open={hasUnhealthyCircuit()}>
                 <summary class="flex cursor-pointer list-none items-center justify-between gap-2 select-none">
-                  <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                    Engine Circuit Breakers
+                  <span class="flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-300">
+                    <span class="inline-block text-[10px] text-zinc-400 transition-transform group-open:rotate-90">
+                      ▸
+                    </span>
+                    <span>Engine Circuit Breakers</span>
                   </span>
                   <span
-                    class={`font-mono text-[10px] ${
+                    class={`font-mono text-[10.5px] ${
                       hasUnhealthyCircuit() ? "text-amber-300" : "text-emerald-300/90"
                     }`}
                   >
@@ -980,89 +1137,115 @@ export function RightInspector(props: RightInspectorProps) {
                       Evaluated at spawn to exclude the implementation author&apos;s model family.
                     </p>
                   </div>
-                  <div
+                  <details
+                    class="group rounded-lg border border-zinc-800/80 bg-zinc-950/70 p-2"
                     data-routing-preview="true"
-                    class="rounded-lg border border-zinc-800/80 bg-zinc-950/70 p-2 space-y-1.5"
                   >
-                    <div class="flex items-center justify-between gap-2 text-[9.5px] font-semibold uppercase tracking-wider text-zinc-400">
-                      <span>New Worker Slot Candidates</span>
-                      <span class="font-mono font-normal normal-case text-zinc-500">
+                    <summary class="flex cursor-pointer list-none items-center justify-between gap-2 select-none text-[10.5px] font-semibold uppercase tracking-wider text-zinc-300">
+                      <span class="flex items-center gap-1.5">
+                        <span class="inline-block text-[10px] text-zinc-400 transition-transform group-open:rotate-90">
+                          ▸
+                        </span>
+                        <span>Routing Slot Preview</span>
+                      </span>
+                      <span class="font-mono text-[10.5px] font-normal normal-case text-zinc-400">
                         default: {project().defaultWorkerEngine}
                       </span>
-                    </div>
-                    <For
-                      each={previewProjectRoutingSlots({
-                        preset: project().routingPreset ?? "balanced",
-                        defaultWorkerEngine: project().defaultWorkerEngine,
-                        requireIndependentReview: project().requireIndependentReview !== false,
-                        engineCircuits: props.engineCircuits,
-                        ...(props.circuitNowMs !== undefined ? { nowMs: props.circuitNowMs } : {}),
-                      })}
-                    >
-                      {(entry) => (
-                        <div class="rounded border border-zinc-800/60 bg-zinc-900/40 px-2 py-1 space-y-0.5">
-                          <div class="flex items-center justify-between gap-2 text-[10.5px]">
-                            <span class="font-mono text-zinc-300">{entry.slot}</span>
-                            <Show
-                              when={entry.resolved}
-                              fallback={<span class="font-mono text-rose-400">unavailable</span>}
-                            >
-                              {(resolved) => (
-                                <span class="font-mono font-medium text-zinc-100">
-                                  {resolved().engine}
-                                  {resolved().effort ? ` · ${resolved().effort}` : ""}
-                                </span>
-                              )}
-                            </Show>
-                          </div>
-                          <div class="flex flex-wrap items-center justify-between gap-x-2 text-[9.5px] text-zinc-400">
-                            <span>{entry.selectionReason}</span>
-                            <Show when={entry.fallbacks.length > 0}>
-                              <span class="font-mono text-zinc-500">
-                                next: {entry.fallbacks.map((f) => f.engine).join(" → ")}
-                              </span>
-                            </Show>
-                          </div>
-                          <Show when={entry.skipped.length > 0}>
-                            <div class="font-mono text-[9.5px] text-amber-300/90">
-                              skipped:{" "}
-                              {entry.skipped.map((s) => `${s.engine} (${s.reason})`).join(", ")}
-                            </div>
-                          </Show>
-                        </div>
-                      )}
-                    </For>
-                  </div>
-                  <form onSubmit={handleSaveProjectSettings} class="space-y-1.5">
-                    <label
-                      for="project-worktree-setup-script"
-                      class="block text-[10.5px] text-zinc-400"
-                    >
-                      Worktree Setup Script
-                    </label>
-                    <div class="flex items-start gap-1.5">
-                      <textarea
-                        id="project-worktree-setup-script"
-                        rows={2}
-                        aria-label="Worktree Setup Script"
-                        placeholder="e.g. cp .env.example .env && pnpm install --offline"
-                        value={setupScriptDraft()}
-                        disabled={!props.isConnected}
-                        onInput={(ev) => {
-                          setSetupScriptDirty(true);
-                          setSetupScriptDraft(ev.currentTarget.value);
-                        }}
-                        class="min-w-0 flex-1 resize-y rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder-zinc-600 outline-none focus:border-sky-500 disabled:opacity-50"
-                      />
-                      <button
-                        type="submit"
-                        disabled={!props.isConnected}
-                        class="shrink-0 rounded-md border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+                    </summary>
+                    <div class="mt-2 space-y-1.5">
+                      <For
+                        each={previewProjectRoutingSlots({
+                          preset: project().routingPreset ?? "balanced",
+                          defaultWorkerEngine: project().defaultWorkerEngine,
+                          requireIndependentReview: project().requireIndependentReview !== false,
+                          engineCircuits: props.engineCircuits,
+                          ...(props.circuitNowMs !== undefined
+                            ? { nowMs: props.circuitNowMs }
+                            : {}),
+                        })}
                       >
-                        Save
-                      </button>
+                        {(entry) => (
+                          <div class="rounded border border-zinc-800/60 bg-zinc-900/50 px-2 py-1.5 space-y-1">
+                            <div class="flex items-center justify-between gap-2 text-[11px]">
+                              <span class="font-mono text-zinc-300">{entry.slot}</span>
+                              <Show
+                                when={entry.resolved}
+                                fallback={<span class="font-mono text-rose-400">unavailable</span>}
+                              >
+                                {(resolved) => (
+                                  <span class="font-mono font-medium text-zinc-100">
+                                    {resolved().engine}
+                                    {resolved().effort ? ` · ${resolved().effort}` : ""}
+                                  </span>
+                                )}
+                              </Show>
+                            </div>
+                            <div class="text-[10.5px] text-zinc-300">{entry.selectionReason}</div>
+                            <Show when={entry.fallbacks.length > 0}>
+                              <div class="font-mono text-[10.5px] text-zinc-400">
+                                next:{" "}
+                                {entry.fallbacks
+                                  .map((f) => formatRoutingCandidateLabel(f))
+                                  .join(" → ")}
+                              </div>
+                            </Show>
+                            <Show when={entry.skipped.length > 0}>
+                              <div class="font-mono text-[10.5px] text-amber-300/90">
+                                skipped:{" "}
+                                {entry.skipped.map((s) => `${s.engine} (${s.reason})`).join(", ")}
+                              </div>
+                            </Show>
+                          </div>
+                        )}
+                      </For>
                     </div>
-                  </form>
+                  </details>
+                  <details
+                    class="group rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-2"
+                    open={hasUnsavedSetupScript()}
+                  >
+                    <summary class="flex cursor-pointer list-none items-center justify-between gap-2 select-none text-[10.5px] font-medium text-zinc-300">
+                      <span class="flex items-center gap-1.5">
+                        <span class="inline-block text-[10px] text-zinc-400 transition-transform group-open:rotate-90">
+                          ▸
+                        </span>
+                        <span>Worktree Setup Script</span>
+                      </span>
+                      <Show
+                        when={hasUnsavedSetupScript()}
+                        fallback={
+                          <span class="font-mono text-[10px] text-zinc-400">
+                            {serverSetupScript().trim().length > 0 ? "Configured" : "None"}
+                          </span>
+                        }
+                      >
+                        <span class="rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-300">
+                          Unsaved
+                        </span>
+                      </Show>
+                    </summary>
+                    <form onSubmit={handleSaveProjectSettings} class="mt-2 space-y-1.5">
+                      <div class="flex items-start gap-1.5">
+                        <textarea
+                          id="project-worktree-setup-script"
+                          rows={2}
+                          aria-label="Worktree Setup Script"
+                          placeholder="e.g. cp .env.example .env && pnpm install --offline"
+                          value={effectiveSetupScriptDraft()}
+                          disabled={!props.isConnected}
+                          onInput={(ev) => handleSetupScriptInput(ev.currentTarget.value)}
+                          class="min-w-0 flex-1 resize-y rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder-zinc-400 outline-none focus:border-sky-500 disabled:opacity-50"
+                        />
+                        <button
+                          type="submit"
+                          disabled={!props.isConnected}
+                          class="shrink-0 rounded-md border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+                        >
+                          Save
+                        </button>
+                      </div>
+                    </form>
+                  </details>
                 </section>
               )}
             </Show>

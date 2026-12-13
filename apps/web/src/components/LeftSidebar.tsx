@@ -11,6 +11,7 @@ import {
 } from "@anyprojects/contracts";
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import type { ConnectionStatus } from "../ws-client.js";
+import { formatMiddleTruncate } from "./ChatTimeline.js";
 import { ConflictBadge, ENGINE_META, EngineBadge, ThreadStatusDot } from "./EngineBadge.js";
 
 const EFFORT_OPTIONS = ["", "low", "medium", "high", "xhigh"] as const;
@@ -66,6 +67,7 @@ export interface ProjectTreeThreadItem {
   readonly status: Thread["status"];
   readonly readOnly: boolean;
   readonly remindAt: number | null;
+  readonly worktreeBranch?: string | null;
   readonly pendingPermissionCount: number;
   readonly conflictCount: number;
   readonly createdAt: number;
@@ -228,6 +230,7 @@ export function groupProjectTreeThreads(params: {
       status: summary.status,
       readOnly: summary.readOnly === true,
       remindAt: summary.remindAt,
+      ...(summary.worktreeBranch !== undefined ? { worktreeBranch: summary.worktreeBranch } : {}),
       pendingPermissionCount: summary.pendingPermissionCount,
       conflictCount: summary.conflictCount,
       createdAt: summary.updatedAt,
@@ -287,12 +290,18 @@ export function areStringListsEqual(a: readonly string[], b: readonly string[]):
   return true;
 }
 
+export interface NewThreadEngineConfig {
+  readonly model: string;
+  readonly effort: string;
+}
+
 export interface NewThreadDraft {
   readonly open: boolean;
   readonly title: string;
   readonly engine: EngineId;
   readonly model: string;
   readonly effort: string;
+  readonly modelByEngine?: Readonly<Partial<Record<EngineId, NewThreadEngineConfig>>> | undefined;
   readonly createWorktree: boolean;
 }
 
@@ -324,14 +333,36 @@ export function patchNewThreadDraftMap(
   patch: Partial<NewThreadDraft>,
   defaultWorkerEngine: EngineId = "codex",
 ): Record<string, NewThreadDraft> {
+  const prev = map[projectId] ?? {
+    ...DEFAULT_NEW_THREAD_DRAFT,
+    engine: defaultWorkerEngine,
+  };
+  const nextByEngine: Partial<Record<EngineId, NewThreadEngineConfig>> = {
+    ...(prev.modelByEngine ?? {}),
+    [prev.engine]: { model: prev.model, effort: prev.effort },
+  };
+  const nextEngine = patch.engine ?? prev.engine;
+  const switchingEngine = patch.engine !== undefined && patch.engine !== prev.engine;
+  const restoredForNext = nextByEngine[nextEngine] ?? { model: "", effort: "" };
+  const nextModel =
+    patch.model !== undefined ? patch.model : switchingEngine ? restoredForNext.model : prev.model;
+  const nextEffort =
+    patch.effort !== undefined
+      ? patch.effort
+      : switchingEngine
+        ? restoredForNext.effort
+        : prev.effort;
+  nextByEngine[nextEngine] = { model: nextModel, effort: nextEffort };
+
   return {
     ...map,
     [projectId]: {
-      ...(map[projectId] ?? {
-        ...DEFAULT_NEW_THREAD_DRAFT,
-        engine: defaultWorkerEngine,
-      }),
+      ...prev,
       ...patch,
+      engine: nextEngine,
+      model: nextModel,
+      effort: nextEffort,
+      modelByEngine: patch.modelByEngine ?? nextByEngine,
     },
   };
 }
@@ -350,6 +381,7 @@ export function resetNewThreadDraftInMap(
       engine: defaultWorkerEngine,
       model: "",
       effort: "",
+      modelByEngine: {},
       createWorktree: true,
     },
     defaultWorkerEngine,
@@ -1033,6 +1065,10 @@ export function LeftSidebar(props: LeftSidebarProps) {
                               />
                               Isolated Git Worktree
                             </label>
+                            <p class="text-[10.5px] leading-snug text-zinc-400">
+                              Manual workers stay in this sidebar (not tracked on the Coordinator
+                              Task Board).
+                            </p>
                             <button
                               type="submit"
                               disabled={!props.isConnected}
@@ -1105,17 +1141,17 @@ export function LeftSidebar(props: LeftSidebarProps) {
                                         engine={item()?.preferredEngine ?? "codex"}
                                         compact
                                       />
-                                      <span class="shrink-0 font-mono text-[10.5px] text-zinc-400">
+                                      <span class="shrink-0 font-mono text-[11px] text-zinc-300">
                                         {item()?.status ?? "idle"}
                                       </span>
                                     </div>
-                                    <Show when={worktree()?.branchName}>
+                                    <Show when={worktree()?.branchName ?? item()?.worktreeBranch}>
                                       {(branch) => (
                                         <div
                                           title={branch()}
-                                          class="truncate pl-3.5 font-mono text-[10px] text-zinc-500"
+                                          class="truncate pl-3.5 font-mono text-[11px] text-zinc-300/90"
                                         >
-                                          ⑂ {branch()}
+                                          ⑂ {formatMiddleTruncate(branch(), 24)}
                                         </div>
                                       )}
                                     </Show>

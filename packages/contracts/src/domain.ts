@@ -126,6 +126,7 @@ export interface ProjectThreadSummary {
   readonly status: ThreadStatus;
   readonly readOnly?: boolean;
   readonly remindAt: number | null;
+  readonly worktreeBranch?: string | null;
   readonly pendingPermissionCount: number;
   readonly conflictCount: number;
   readonly updatedAt: number;

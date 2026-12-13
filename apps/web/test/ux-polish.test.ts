@@ -5,24 +5,37 @@ import {
   type WorkspaceProjectionSnapshot,
 } from "@anyprojects/contracts";
 import { describe, expect, it } from "vitest";
+import { COORDINATOR_TASK_DISPATCH_TEMPLATE, resolveCoordinatorTaskDraft } from "../src/App.js";
 import {
   applySlashCommandToDraft,
   buildEngineModelDraftKey,
+  formatMiddleTruncate,
   stripLeadingSlashCommand,
 } from "../src/components/ChatTimeline.js";
 import { buildPullRequestDraftKey, shouldClearPrDraftOnAck } from "../src/components/DiffViewer.js";
 import {
   getNewThreadDraftFromMap,
+  groupProjectTreeThreads,
   inferProjectNameFromPath,
+  patchNewThreadDraftMap,
   resetNewThreadDraftInMap,
   shouldResetNewProjectForm,
 } from "../src/components/LeftSidebar.js";
 import {
+  formatRoutingCandidateLabel,
+  shouldClearSetupScriptDraftOnAck,
+} from "../src/components/RightInspector.js";
+import {
+  buildContextEntryDraftKey,
   resolveGoalDraftForProject,
+  shouldClearArchEditSectionDraftOnAck,
+  shouldClearArchNewSectionDraftOnAck,
+  shouldClearContextEntryDraftOnAck,
   shouldClearGoalDraftOnAck,
 } from "../src/components/SharedContextPanel.js";
-import { SLASH_COMMAND_HINTS } from "../src/slash-commands.js";
+import { matchLeadingSlashCommand, SLASH_COMMAND_HINTS } from "../src/slash-commands.js";
 import { createWorkspaceStore } from "../src/store.js";
+import { loadPersistedUiSession, savePersistedUiSession } from "../src/ui-session-storage.js";
 
 function makeProject(id: string, name: string, createdAt: number): Project {
   return {
@@ -361,5 +374,196 @@ describe("Astra UX polish regression guards", () => {
       { commandId: "cmd-ok", ok: true },
       { commandId: "cmd-err", ok: false },
     ]);
+  });
+
+  it("distinguishes exact vs partial slash commands and strips only parser-valid command args on Clear", () => {
+    const partial = matchLeadingSlashCommand("/as 質問文");
+    expect(partial?.hint.command).toBe("/ask");
+    expect(partial?.isExact).toBe(false);
+
+    const exact = matchLeadingSlashCommand("/ask 質問文");
+    expect(exact?.hint.command).toBe("/ask");
+    expect(exact?.isExact).toBe(true);
+
+    expect(stripLeadingSlashCommand("/arena claude,codex 差分確認")).toBe("差分確認");
+    expect(stripLeadingSlashCommand("/arena foo,bar を比較")).toBe("foo,bar を比較");
+    expect(stripLeadingSlashCommand("/arena claude,claude 比較")).toBe("claude,claude 比較");
+    expect(stripLeadingSlashCommand("/arena agy,antigravity 比較")).toBe("agy,antigravity 比較");
+    expect(stripLeadingSlashCommand("/btw --engine grok --read-only 差分確認")).toBe("差分確認");
+    expect(stripLeadingSlashCommand("/ask --engine=claude 質問文")).toBe("質問文");
+    expect(stripLeadingSlashCommand("/fork --engine codex My Fork")).toBe("My Fork");
+  });
+
+  it("isolates New Worker form model/effort per engine and restores previous engine config on switch back", () => {
+    let drafts = patchNewThreadDraftMap({}, "proj-1", {
+      open: true,
+      engine: "codex",
+      model: "codex-only",
+      effort: "xhigh",
+    });
+    expect(drafts["proj-1"]?.model).toBe("codex-only");
+    expect(drafts["proj-1"]?.effort).toBe("xhigh");
+
+    drafts = patchNewThreadDraftMap(drafts, "proj-1", { engine: "claude" });
+    expect(drafts["proj-1"]?.engine).toBe("claude");
+    expect(drafts["proj-1"]?.model).toBe("");
+    expect(drafts["proj-1"]?.effort).toBe("");
+
+    drafts = patchNewThreadDraftMap(drafts, "proj-1", { model: "claude-opus", effort: "max" });
+    drafts = patchNewThreadDraftMap(drafts, "proj-1", { engine: "codex" });
+    expect(drafts["proj-1"]?.model).toBe("codex-only");
+    expect(drafts["proj-1"]?.effort).toBe("xhigh");
+  });
+
+  it("isolates Architecture, Decisions/Discoveries, and Setup Script drafts with ACK snapshot matching", () => {
+    expect(buildContextEntryDraftKey("proj-1", "decisions")).not.toBe(
+      buildContextEntryDraftKey("proj-1", "discoveries"),
+    );
+    expect(buildContextEntryDraftKey("proj-1", "decisions")).not.toBe(
+      buildContextEntryDraftKey("proj-2", "decisions"),
+    );
+
+    expect(
+      shouldClearArchNewSectionDraftOnAck(
+        { open: true, sectionId: "ap-int", heading: "AP", body: "only" },
+        { sectionId: "ap-int", heading: "AP", body: "only" },
+      ),
+    ).toBe(true);
+    expect(
+      shouldClearArchNewSectionDraftOnAck(
+        { open: true, sectionId: "ap-int", heading: "AP", body: "edited in flight" },
+        { sectionId: "ap-int", heading: "AP", body: "only" },
+      ),
+    ).toBe(false);
+
+    expect(
+      shouldClearArchEditSectionDraftOnAck(
+        { sectionId: "s1", heading: "H1", body: "B1" },
+        { sectionId: "s1", heading: "H1", body: "B1" },
+      ),
+    ).toBe(true);
+    expect(
+      shouldClearContextEntryDraftOnAck(
+        { title: "Decision 1", body: "Reason" },
+        { title: "Decision 1", body: "Reason" },
+      ),
+    ).toBe(true);
+    expect(
+      shouldClearContextEntryDraftOnAck(
+        { title: "Decision 2", body: "Reason" },
+        { title: "Decision 1", body: "Reason" },
+      ),
+    ).toBe(false);
+    expect(shouldClearSetupScriptDraftOnAck("pnpm install", "pnpm install")).toBe(true);
+    expect(shouldClearSetupScriptDraftOnAck("pnpm install && pnpm build", "pnpm install")).toBe(
+      false,
+    );
+  });
+
+  it("formats routing fallback candidates with effort, middle-truncates branches, preserves inactive worktree branches, and persists session drafts", () => {
+    const balanced = previewProjectRoutingSlots({
+      preset: "balanced",
+      defaultWorkerEngine: "codex",
+      requireIndependentReview: true,
+    });
+    const implHard = balanced.find((s) => s.slot === "implement_hard");
+    expect(implHard?.fallbacks.map((f) => formatRoutingCandidateLabel(f))).toEqual([
+      "codex (high)",
+      "claude (max)",
+      "claude (high)",
+    ]);
+
+    const branch = "ap/review-draft-isolation-t251e429";
+    const truncated = formatMiddleTruncate(branch, 24);
+    expect(truncated.length).toBeLessThanOrEqual(24);
+    expect(truncated.startsWith("ap/")).toBe(true);
+    expect(truncated.endsWith("t251e429")).toBe(true);
+
+    const p1 = makeProject("proj-1", "AnyProjects", 100);
+    const p2 = makeProject("proj-2", "Fern", 200);
+    const grouped = groupProjectTreeThreads({
+      projects: [p1, p2],
+      activeProjectId: "proj-2",
+      loadedProjectId: "proj-2",
+      activeThreads: [makeThread("p2-coord", "proj-2", "coordinator", 201)],
+      threadSummaries: {
+        "p1-worker": {
+          id: "p1-worker",
+          projectId: "proj-1",
+          role: "worker",
+          origin: "spawned",
+          title: "Review draft isolation",
+          preferredEngine: "codex",
+          status: "idle",
+          remindAt: null,
+          worktreeBranch: branch,
+          pendingPermissionCount: 0,
+          conflictCount: 0,
+          updatedAt: 102,
+        },
+      },
+      pendingPermissionCountByThread: {},
+      conflictsByThread: {},
+    });
+    expect(grouped["proj-1"]?.[0]?.worktreeBranch).toBe(branch);
+
+    expect(resolveCoordinatorTaskDraft("")).toBe(COORDINATOR_TASK_DISPATCH_TEMPLATE);
+    expect(resolveCoordinatorTaskDraft("existing user text")).toBe("existing user text");
+
+    const backing = new Map<string, string>();
+    const fakeStorage = {
+      getItem: (k: string) => backing.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        backing.set(k, v);
+      },
+      removeItem: (k: string) => {
+        backing.delete(k);
+      },
+      clear: () => {
+        backing.clear();
+      },
+      key: (_i: number) => null,
+      length: 0,
+    } as Storage;
+
+    savePersistedUiSession(
+      {
+        selectedProjectId: "proj-1",
+        selectedThreadId: "p1-worker",
+        rightTab: "context",
+        selectedContextDoc: "architecture",
+        taskViewMode: "list",
+        taskShowCancelled: true,
+        setupScriptDraftsByProject: { "proj-1": "pnpm install" },
+      },
+      fakeStorage,
+    );
+    const loaded = loadPersistedUiSession(fakeStorage);
+    expect(loaded.selectedProjectId).toBe("proj-1");
+    expect(loaded.selectedThreadId).toBe("p1-worker");
+    expect(loaded.taskViewMode).toBe("list");
+    expect(loaded.setupScriptDraftsByProject).toEqual({ "proj-1": "pnpm install" });
+
+    // Malformed per-entry sessionStorage drafts must be dropped without crashing valid entries
+    backing.set(
+      "anyprojects.ui.session.v1",
+      JSON.stringify({
+        archNewByProject: {
+          "proj-bad": { open: false },
+          "proj-ok": { open: true, sectionId: "s1", heading: "Valid", body: "Body" },
+        },
+        entryDraftsByKey: {
+          "proj-bad:decisions": { body: "missing title" },
+          "proj-ok:decisions": { title: "Valid", body: "Body" },
+        },
+      }),
+    );
+    const sanitized = loadPersistedUiSession(fakeStorage);
+    expect(sanitized.archNewByProject).toEqual({
+      "proj-ok": { open: true, sectionId: "s1", heading: "Valid", body: "Body" },
+    });
+    expect(sanitized.entryDraftsByKey).toEqual({
+      "proj-ok:decisions": { title: "Valid", body: "Body" },
+    });
   });
 });
