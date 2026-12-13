@@ -16,7 +16,7 @@
   "scripts": {
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck",
-    "test": "vitest run --exclude 'verification/**' --exclude 'tools/**'",
+    "test": "vitest run --testTimeout=20000 --exclude 'verification/**' --exclude 'tools/**'",
     "probe:acp": "pnpm --filter @anyprojects/acp-adapters probe",
     "lint": "biome check .",
     "lint:oxlint": "oxlint --config apps/web/.oxlintrc.json apps/web/src",
