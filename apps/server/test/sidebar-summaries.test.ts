@@ -1,0 +1,192 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ClientFrame, ServerFrame } from "@anyprojects/contracts";
+import { afterEach, describe, expect, it } from "vitest";
+import { WebSocket } from "ws";
+import { type AnyProjectsServerHandle, startAnyProjectsServer } from "../src/server.js";
+
+const tempDirs: string[] = [];
+const activeServers: AnyProjectsServerHandle[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function createTempGitRepo(baseDir: string, name: string): string {
+  const repoPath = join(baseDir, name);
+  execFileSync("git", ["init", "-b", "main", repoPath]);
+  execFileSync("git", ["-C", repoPath, "config", "user.name", "Sidebar Test"]);
+  execFileSync("git", ["-C", repoPath, "config", "user.email", "sidebar@anyprojects.local"]);
+  writeFileSync(join(repoPath, "README.md"), `${name}\n`, "utf8");
+  execFileSync("git", ["-C", repoPath, "add", "."]);
+  execFileSync("git", ["-C", repoPath, "commit", "-m", "init"]);
+  return repoPath;
+}
+
+class WsTestClient {
+  readonly ws: WebSocket;
+  readonly frames: ServerFrame[] = [];
+  private readonly waiters: Array<() => void> = [];
+
+  private constructor(ws: WebSocket) {
+    this.ws = ws;
+    ws.on("message", (raw) => {
+      const frame = JSON.parse(raw.toString("utf8")) as ServerFrame;
+      this.frames.push(frame);
+      while (this.waiters.length > 0) {
+        this.waiters.shift()?.();
+      }
+    });
+  }
+
+  static async connect(wsUrl: string): Promise<WsTestClient> {
+    const ws = new WebSocket(wsUrl);
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", (err) => reject(err));
+    });
+    return new WsTestClient(ws);
+  }
+
+  send(frame: ClientFrame): void {
+    this.ws.send(JSON.stringify(frame));
+  }
+
+  async waitFor(
+    predicate: (frame: ServerFrame) => boolean,
+    timeoutMs = 5_000,
+  ): Promise<ServerFrame> {
+    const existing = this.frames.find(predicate);
+    if (existing) {
+      return existing;
+    }
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await new Promise<void>((resolve) => {
+        const remaining = Math.max(10, deadline - Date.now());
+        const timer = setTimeout(resolve, Math.min(remaining, 100));
+        this.waiters.push(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+      const hit = this.frames.find(predicate);
+      if (hit) {
+        return hit;
+      }
+    }
+    throw new Error("Timed out waiting for matching WS frame");
+  }
+
+  close(): void {
+    this.ws.close();
+  }
+}
+
+afterEach(async () => {
+  while (activeServers.length > 0) {
+    const srv = activeServers.pop();
+    if (srv) {
+      await srv.shutdown();
+    }
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("Cross-project threadSummaries snapshots & WS push", () => {
+  it("populates snapshot.threadSummaries across all projects and pushes threadSummaries across project boundaries", async () => {
+    const baseDir = makeTempDir("anyprojects-sidebar-");
+    const repoA = createTempGitRepo(baseDir, "repo-a");
+    const repoB = createTempGitRepo(baseDir, "repo-b");
+
+    const server = await startAnyProjectsServer({
+      dataDir: join(baseDir, "data"),
+      port: 0,
+      enableControlSocket: false,
+      scanThreadMarkersOnStartup: false,
+    });
+    activeServers.push(server);
+
+    const client = await WsTestClient.connect(server.wsUrl);
+    try {
+      client.send({ t: "subscribe", projectId: "", liveThreads: [] });
+      await client.waitFor((f) => f.t === "snapshot");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-create-a",
+        payload: {
+          type: "CreateProject",
+          projectId: "proj-a",
+          repoId: "repo-a",
+          primaryThreadId: "coord-a",
+          name: "Project A",
+          rootPath: repoA,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-create-a");
+
+      // Subscribe explicitly to proj-a while creating proj-b and a worker in proj-b
+      client.send({ t: "subscribe", projectId: "proj-a", liveThreads: ["coord-a"] });
+      await client.waitFor((f) => f.t === "snapshot" && f.state.projectId === "proj-a");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-create-b",
+        payload: {
+          type: "CreateProject",
+          projectId: "proj-b",
+          repoId: "repo-b",
+          primaryThreadId: "coord-b",
+          name: "Project B",
+          rootPath: repoB,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "grok",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-create-b");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-worker-b",
+        payload: {
+          type: "CreateThread",
+          projectId: "proj-b",
+          threadId: "worker-b-1",
+          title: "Remote Worker B",
+          role: "worker",
+          origin: "spawned",
+          preferredEngine: "grok",
+          createWorktree: false,
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-worker-b");
+
+      const pushFrame = await client.waitFor(
+        (f) => f.t === "threadSummaries" && f.summaries.some((entry) => entry.id === "worker-b-1"),
+      );
+      expect(pushFrame.t).toBe("threadSummaries");
+
+      const snapshot = server.mainDb.readWorkspaceSnapshot("proj-a");
+      expect(snapshot.state.threadSummaries?.["coord-a"]?.projectId).toBe("proj-a");
+      expect(snapshot.state.threadSummaries?.["coord-b"]?.projectId).toBe("proj-b");
+      expect(snapshot.state.threadSummaries?.["worker-b-1"]?.title).toBe("Remote Worker B");
+      expect(snapshot.state.threadSummaries?.["worker-b-1"]?.preferredEngine).toBe("grok");
+    } finally {
+      client.close();
+    }
+  });
+});

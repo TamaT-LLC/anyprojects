@@ -9,6 +9,7 @@ import type {
   Permission,
   Project,
   ProjectRepository,
+  ProjectThreadSummary,
   PullRequestInfo,
   SharedContextDoc,
   SharedContextEntry,
@@ -122,6 +123,7 @@ export interface WorkspaceProjectionSnapshot {
   readonly projects: Readonly<Record<string, Project>>;
   readonly repositories: Readonly<Record<string, ProjectRepository>>;
   readonly threads: Readonly<Record<string, Thread>>;
+  readonly threadSummaries?: Readonly<Record<string, ProjectThreadSummary>>;
   readonly turns: Readonly<Record<string, Turn>>;
   readonly permissions: Readonly<Record<string, Permission>>;
   readonly timeline: Readonly<Record<string, readonly string[]>>;
@@ -185,6 +187,11 @@ export type ServerFrame =
       readonly commandId: string;
       readonly code: string;
       readonly message: string;
+    }
+  | {
+      readonly t: "threadSummaries";
+      readonly summaries: readonly ProjectThreadSummary[];
+      readonly projects?: readonly Project[];
     };
 
 export type ClientFrame =

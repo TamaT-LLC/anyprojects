@@ -17,7 +17,7 @@ Human- and agent-readable functional catalog for `@anyprojects/web`, paired with
 
 All harness interactions and manual checks use **ARIA roles, accessible names, labels, placeholders, and semantic attributes** rather than hashed CSS classes or brittle DOM indices:
 
-- **Active project selector**: `combobox` with accessible name `"Active Project"` (`select[aria-label="Active Project"]`)
+- **Project tree & selector**: collapsible project tree (`div[data-project-tree="true"]`), project nodes (`section[data-project-node]` with `data-active-project="true" | "false"`), and select button `"Select project <name>"`
 - **Thread engine selector**: `combobox` with accessible name `"Switch Thread Engine"` (`select[aria-label="Switch Thread Engine"]`)
 - **WebSocket connection indicator**: `<span title="WebSocket: connected | connecting | reconnecting | disconnected">` + status badge in `Daemon Sync`
 - **Thread heading**: `heading` level 1 (`main header h1`) displaying the currently selected thread title

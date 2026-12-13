@@ -247,6 +247,16 @@ export function App() {
     store.selectThread(threadId);
   };
 
+  const handleSelectProjectThread = (projectId: string, threadId: string) => {
+    if (store.state.projectId === projectId) {
+      store.selectThread(threadId);
+      return;
+    }
+    store.selectProjectThread(projectId, threadId);
+    lastSubscribedKey = `${projectId}:${threadId}`;
+    wsClient?.setSubscription(projectId, [threadId], true);
+  };
+
   const handleSelectArena = (arenaId: string) => {
     store.selectArena(arenaId);
   };
@@ -589,6 +599,7 @@ export function App() {
         activeProjectId={store.state.projectId}
         threads={projectThreads()}
         threadsById={store.state.threads}
+        threadSummaries={store.state.threadSummaries}
         arenas={projectArenas()}
         selectedThreadId={store.state.selectedThreadId}
         selectedArenaId={store.state.selectedArenaId}
@@ -599,6 +610,7 @@ export function App() {
         isConnected={isConnected()}
         onSelectProject={handleSelectProject}
         onSelectThread={handleSelectThread}
+        onSelectProjectThread={handleSelectProjectThread}
         onSelectArena={handleSelectArena}
         onCancelReminder={handleCancelReminder}
         onCreateProject={handleCreateProject}

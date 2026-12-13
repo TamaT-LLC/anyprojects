@@ -9,6 +9,7 @@ import type {
   Project,
   ProjectionOp,
   ProjectRepository,
+  ProjectThreadSummary,
   PullRequestInfo,
   SafeModeState,
   ServerFrame,
@@ -71,6 +72,7 @@ export interface WorkspaceStoreState {
   projects: Record<string, Project>;
   repositories: Record<string, ProjectRepository>;
   threads: Record<string, Thread>;
+  threadSummaries: Record<string, ProjectThreadSummary>;
   turns: Record<string, Turn>;
   permissions: Record<string, Permission>;
   timeline: Record<string, string[]>;
@@ -339,6 +341,7 @@ function createInitialState(): WorkspaceStoreState {
     projects: {},
     repositories: {},
     threads: {},
+    threadSummaries: {},
     turns: {},
     permissions: {},
     timeline: {},
@@ -447,6 +450,51 @@ export function createWorkspaceStore(
   let scheduledRafId: number | null = null;
   // Tracks IDs of messages confirmed by server (distinguishes server-confirmed vs optimistic-only)
   const confirmedMessageIds = new Set<string>();
+  let pendingThreadSelection: { readonly projectId: string; readonly threadId: string } | null =
+    null;
+
+  function buildThreadSummaryFromState(
+    thread: Thread,
+    permissions: Readonly<Record<string, Permission>>,
+    conflictsByThread: Readonly<Record<string, readonly ThreadConflictInfo[]>>,
+  ): ProjectThreadSummary {
+    let pendingPermissionCount = 0;
+    for (const perm of Object.values(permissions)) {
+      if (perm.threadId === thread.id && perm.status === "pending") {
+        pendingPermissionCount += 1;
+      }
+    }
+    const conflictCount =
+      conflictsByThread[thread.id]?.length ??
+      thread.conflictDetails?.length ??
+      thread.conflictThreadIds.length;
+    return {
+      id: thread.id,
+      projectId: thread.projectId,
+      role: thread.role,
+      origin: thread.origin,
+      title: thread.title,
+      preferredEngine: thread.preferredEngine,
+      status: thread.status,
+      ...(thread.readOnly ? { readOnly: true } : {}),
+      remindAt: thread.remindAt,
+      pendingPermissionCount,
+      conflictCount,
+      updatedAt: thread.updatedAt,
+    };
+  }
+
+  function syncActiveThreadSummary(threadId: string): void {
+    const thread = state.threads[threadId];
+    if (!thread) {
+      return;
+    }
+    setState(
+      "threadSummaries",
+      threadId,
+      buildThreadSummaryFromState(thread, state.permissions, state.conflicts),
+    );
+  }
 
   type MutableMessageField = "turnId" | "status" | "text" | "ordinal" | "createdAt";
 
@@ -639,6 +687,7 @@ export function createWorkspaceStore(
         ) {
           setState("selectedThreadId", op.thread.id);
         }
+        syncActiveThreadSummary(op.thread.id);
         break;
       }
 
@@ -655,6 +704,7 @@ export function createWorkspaceStore(
 
       case "permission.upserted": {
         setState("permissions", op.permission.id, { ...op.permission });
+        syncActiveThreadSummary(op.permission.threadId);
         break;
       }
 
@@ -696,6 +746,7 @@ export function createWorkspaceStore(
             conflictDetails: clonedConflicts,
           });
         }
+        syncActiveThreadSummary(op.threadId);
         break;
       }
 
@@ -837,6 +888,16 @@ export function createWorkspaceStore(
     const nextArenas = cloneArenasRecord(snap.arenas);
     const nextEngineCircuits = cloneEngineCircuits(snap.engineCircuits);
     const nextFailoverSuggestions = cloneFailoverSuggestions(snap.failoverSuggestions);
+    const nextThreadSummaries: Record<string, ProjectThreadSummary> = snap.threadSummaries
+      ? cloneRecordValues(snap.threadSummaries)
+      : cloneRecordValues(state.threadSummaries);
+    for (const thread of Object.values(nextThreads)) {
+      nextThreadSummaries[thread.id] = buildThreadSummaryFromState(
+        thread,
+        nextPermissions,
+        nextConflicts,
+      );
+    }
     const nextSafeMode: SafeModeState = snap.safeMode
       ? snap.safeMode.reason !== undefined
         ? { active: snap.safeMode.active, reason: snap.safeMode.reason }
@@ -867,11 +928,16 @@ export function createWorkspaceStore(
       }
     }
 
-    const nextSelectedThread = pickDefaultThreadId(
-      snap.projectId,
-      nextThreads,
-      isEpochReset ? null : state.selectedThreadId,
-    );
+    let requestedThread: string | null = isEpochReset ? null : state.selectedThreadId;
+    if (
+      pendingThreadSelection !== null &&
+      pendingThreadSelection.projectId === snap.projectId &&
+      nextThreads[pendingThreadSelection.threadId]
+    ) {
+      requestedThread = pendingThreadSelection.threadId;
+      pendingThreadSelection = null;
+    }
+    const nextSelectedThread = pickDefaultThreadId(snap.projectId, nextThreads, requestedThread);
     const nextSelectedArena =
       !isEpochReset &&
       state.selectedArenaId !== null &&
@@ -890,6 +956,7 @@ export function createWorkspaceStore(
       setState("projects", reconcile(nextProjects, reconcileOpts));
       setState("repositories", reconcile(nextRepositories, reconcileOpts));
       setState("threads", reconcile(nextThreads, reconcileOpts));
+      setState("threadSummaries", reconcile(nextThreadSummaries, reconcileOpts));
       setState("turns", reconcile(nextTurns, reconcileOpts));
       setState("permissions", reconcile(nextPermissions, reconcileOpts));
       setState("timeline", reconcile(nextTimeline, reconcileOpts));
@@ -1126,7 +1193,26 @@ export function createWorkspaceStore(
       case "command.error":
         onCommandError(frame);
         break;
+      case "threadSummaries":
+        applyThreadSummaries(frame.summaries, frame.projects);
+        break;
     }
+  }
+
+  function applyThreadSummaries(
+    summaries: readonly ProjectThreadSummary[],
+    projects?: readonly Project[],
+  ): void {
+    batch(() => {
+      if (projects) {
+        for (const project of projects) {
+          setState("projects", project.id, { ...project });
+        }
+      }
+      for (const summary of summaries) {
+        setState("threadSummaries", summary.id, { ...summary });
+      }
+    });
   }
 
   function addOptimisticUserMessage(input: OptimisticUserMessageInput): void {
@@ -1176,6 +1262,26 @@ export function createWorkspaceStore(
     });
   }
 
+  function selectProjectThread(projectId: string, threadId: string): void {
+    if (state.projectId === projectId && state.threads[threadId]) {
+      pendingThreadSelection = null;
+      selectThread(threadId);
+      return;
+    }
+    pendingThreadSelection = { projectId, threadId };
+    batch(() => {
+      setState("projectId", projectId);
+      const loadedTarget = state.threads[threadId];
+      setState(
+        "selectedThreadId",
+        loadedTarget?.projectId === projectId
+          ? threadId
+          : pickDefaultThreadId(projectId, state.threads, null),
+      );
+      setState("selectedArenaId", null);
+    });
+  }
+
   function clearError(): void {
     setState("lastError", null);
   }
@@ -1213,6 +1319,8 @@ export function createWorkspaceStore(
     selectThread,
     selectArena,
     selectProject,
+    selectProjectThread,
+    applyThreadSummaries,
     clearError,
     flushHiddenBuffer,
     getHiddenBufferSize,

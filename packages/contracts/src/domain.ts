@@ -111,6 +111,21 @@ export interface Thread {
   readonly updatedAt: number;
 }
 
+export interface ProjectThreadSummary {
+  readonly id: string;
+  readonly projectId: string;
+  readonly role: ThreadRole;
+  readonly origin: ThreadOrigin;
+  readonly title: string;
+  readonly preferredEngine: EngineId;
+  readonly status: ThreadStatus;
+  readonly readOnly?: boolean;
+  readonly remindAt: number | null;
+  readonly pendingPermissionCount: number;
+  readonly conflictCount: number;
+  readonly updatedAt: number;
+}
+
 export interface ThreadWorktreeInfo {
   readonly threadId: string;
   readonly repoId: string;

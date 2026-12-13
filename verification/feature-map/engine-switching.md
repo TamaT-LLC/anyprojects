@@ -6,7 +6,7 @@
 - `engine-composer-quick-switch`: Quick-switch buttons for all 4 engines (`claude`, `codex`, `agy`, `grok`) in the composer footer dispatch the same `SwitchEngine` command.
 - `thread-switch`: Selects between the Coordinator thread and Worker threads in `LeftSidebar`, updating `main header h1`, active timeline items, and `liveThreads` WebSocket subscriptions.
 - `thread-create-worker`: Expands the `"+ Thread"` inline form in `LeftSidebar`, supports engine (`claude`, `codex`, `antigravity`, `grok`), optional model/effort, and `"Isolated Git Worktree"` toggle, creates a new worker thread via `CreateThread`, and immediately selects it.
-- `project-switch-and-create`: Switches projects via `<select aria-label="Active Project">` or creates a new project (`"+ New"` -> `"Create Project"`) with its primary coordinator thread.
+- `project-switch-and-create`: Switches projects via the collapsible project tree (`section[data-project-node]` -> `"Select project <name>"`) or creates a new project (`"+ New"` -> `"Create Project"`) with its primary coordinator thread.
 
 ## How to get to it (user POV)
 
