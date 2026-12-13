@@ -38,6 +38,86 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function filterRecord<T>(
+  raw: unknown,
+  validate: (entry: unknown) => entry is T,
+): Record<string, T> | undefined {
+  if (!isPlainRecord(raw)) {
+    return undefined;
+  }
+  const out: Record<string, T> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (validate(value)) {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+function isString(value: unknown): value is string {
+  return typeof value === "string";
+}
+
+function isGoalDraftState(value: unknown): value is GoalDraftState {
+  return (
+    isPlainRecord(value) &&
+    typeof value["editing"] === "boolean" &&
+    typeof value["heading"] === "string" &&
+    typeof value["body"] === "string"
+  );
+}
+
+function isPrDraftState(value: unknown): value is PullRequestDraftState {
+  return (
+    isPlainRecord(value) &&
+    typeof value["title"] === "string" &&
+    typeof value["body"] === "string" &&
+    typeof value["baseBranch"] === "string" &&
+    typeof value["draft"] === "boolean"
+  );
+}
+
+function isArchNewSectionDraftState(value: unknown): value is ArchNewSectionDraftState {
+  return (
+    isPlainRecord(value) &&
+    typeof value["open"] === "boolean" &&
+    typeof value["sectionId"] === "string" &&
+    typeof value["heading"] === "string" &&
+    typeof value["body"] === "string"
+  );
+}
+
+function isArchEditSectionDraftState(value: unknown): value is ArchEditSectionDraftState {
+  return (
+    isPlainRecord(value) &&
+    typeof value["sectionId"] === "string" &&
+    typeof value["heading"] === "string" &&
+    typeof value["body"] === "string"
+  );
+}
+
+function isContextEntryDraftState(value: unknown): value is ContextEntryDraftState {
+  return (
+    isPlainRecord(value) && typeof value["title"] === "string" && typeof value["body"] === "string"
+  );
+}
+
+function isEngineModelDraft(value: unknown): value is EngineModelDraft {
+  return (
+    isPlainRecord(value) &&
+    typeof value["model"] === "string" &&
+    typeof value["effort"] === "string"
+  );
+}
+
+function isAppliedEngineConfig(value: unknown): value is AppliedEngineConfig {
+  return (
+    isPlainRecord(value) &&
+    (value["model"] === null || typeof value["model"] === "string") &&
+    (value["effort"] === null || typeof value["effort"] === "string")
+  );
+}
+
 function resolveDefaultStorage(): Storage | null {
   try {
     return typeof globalThis.sessionStorage !== "undefined" ? globalThis.sessionStorage : null;
@@ -60,6 +140,20 @@ export function loadPersistedUiSession(storage?: Storage | null): PersistedUiSes
     if (!isPlainRecord(parsed)) {
       return {};
     }
+
+    const draftsByThread = filterRecord(parsed["draftsByThread"], isString);
+    const goalDraftsByProject = filterRecord(parsed["goalDraftsByProject"], isGoalDraftState);
+    const prDraftsByKey = filterRecord(parsed["prDraftsByKey"], isPrDraftState);
+    const archNewByProject = filterRecord(parsed["archNewByProject"], isArchNewSectionDraftState);
+    const archEditByProject = filterRecord(
+      parsed["archEditByProject"],
+      isArchEditSectionDraftState,
+    );
+    const entryDraftsByKey = filterRecord(parsed["entryDraftsByKey"], isContextEntryDraftState);
+    const setupScriptDraftsByProject = filterRecord(parsed["setupScriptDraftsByProject"], isString);
+    const modelDraftsByKey = filterRecord(parsed["modelDraftsByKey"], isEngineModelDraft);
+    const appliedConfigByKey = filterRecord(parsed["appliedConfigByKey"], isAppliedEngineConfig);
+
     return {
       ...(typeof parsed["selectedProjectId"] === "string"
         ? { selectedProjectId: parsed["selectedProjectId"] }
@@ -80,52 +174,15 @@ export function loadPersistedUiSession(storage?: Storage | null): PersistedUiSes
       ...(typeof parsed["taskShowCancelled"] === "boolean"
         ? { taskShowCancelled: parsed["taskShowCancelled"] }
         : {}),
-      ...(isPlainRecord(parsed["draftsByThread"])
-        ? { draftsByThread: parsed["draftsByThread"] as Record<string, string> }
-        : {}),
-      ...(isPlainRecord(parsed["goalDraftsByProject"])
-        ? { goalDraftsByProject: parsed["goalDraftsByProject"] as Record<string, GoalDraftState> }
-        : {}),
-      ...(isPlainRecord(parsed["prDraftsByKey"])
-        ? { prDraftsByKey: parsed["prDraftsByKey"] as Record<string, PullRequestDraftState> }
-        : {}),
-      ...(isPlainRecord(parsed["archNewByProject"])
-        ? {
-            archNewByProject: parsed["archNewByProject"] as Record<
-              string,
-              ArchNewSectionDraftState
-            >,
-          }
-        : {}),
-      ...(isPlainRecord(parsed["archEditByProject"])
-        ? {
-            archEditByProject: parsed["archEditByProject"] as Record<
-              string,
-              ArchEditSectionDraftState
-            >,
-          }
-        : {}),
-      ...(isPlainRecord(parsed["entryDraftsByKey"])
-        ? {
-            entryDraftsByKey: parsed["entryDraftsByKey"] as Record<string, ContextEntryDraftState>,
-          }
-        : {}),
-      ...(isPlainRecord(parsed["setupScriptDraftsByProject"])
-        ? {
-            setupScriptDraftsByProject: parsed["setupScriptDraftsByProject"] as Record<
-              string,
-              string
-            >,
-          }
-        : {}),
-      ...(isPlainRecord(parsed["modelDraftsByKey"])
-        ? { modelDraftsByKey: parsed["modelDraftsByKey"] as Record<string, EngineModelDraft> }
-        : {}),
-      ...(isPlainRecord(parsed["appliedConfigByKey"])
-        ? {
-            appliedConfigByKey: parsed["appliedConfigByKey"] as Record<string, AppliedEngineConfig>,
-          }
-        : {}),
+      ...(draftsByThread !== undefined ? { draftsByThread } : {}),
+      ...(goalDraftsByProject !== undefined ? { goalDraftsByProject } : {}),
+      ...(prDraftsByKey !== undefined ? { prDraftsByKey } : {}),
+      ...(archNewByProject !== undefined ? { archNewByProject } : {}),
+      ...(archEditByProject !== undefined ? { archEditByProject } : {}),
+      ...(entryDraftsByKey !== undefined ? { entryDraftsByKey } : {}),
+      ...(setupScriptDraftsByProject !== undefined ? { setupScriptDraftsByProject } : {}),
+      ...(modelDraftsByKey !== undefined ? { modelDraftsByKey } : {}),
+      ...(appliedConfigByKey !== undefined ? { appliedConfigByKey } : {}),
     };
   } catch {
     return {};

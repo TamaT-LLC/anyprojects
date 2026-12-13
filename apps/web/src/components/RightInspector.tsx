@@ -250,6 +250,9 @@ export interface RightInspectorProps {
   readonly entryDraftsByDoc?:
     | Readonly<Partial<Record<SharedContextEntryDocName, ContextEntryDraftState>>>
     | undefined;
+  readonly pendingEntryDocs?:
+    | Readonly<Partial<Record<SharedContextEntryDocName, boolean>>>
+    | undefined;
   readonly onEntryDraftChange?:
     | ((
         projectId: string,
@@ -262,6 +265,7 @@ export interface RightInspectorProps {
     | ((key: string, next: PullRequestDraftState | null) => void)
     | undefined;
   readonly setupScriptDraft?: string | undefined;
+  readonly isSavingSetupScript?: boolean | undefined;
   readonly onSetupScriptDraftChange?:
     | ((projectId: string, next: string | null) => void)
     | undefined;
@@ -351,7 +355,10 @@ export function RightInspector(props: RightInspectorProps) {
   const handleSetupScriptInput = (value: string) => {
     const pid = props.activeProject?.id;
     if (props.onSetupScriptDraftChange && pid) {
-      props.onSetupScriptDraftChange(pid, value === serverSetupScript() ? null : value);
+      // While a save is awaiting ACK, keep an explicit draft even if reverted to the current server value
+      // so the in-flight ACK does not overwrite the user's latest edit.
+      const shouldClear = value === serverSetupScript() && !props.isSavingSetupScript;
+      props.onSetupScriptDraftChange(pid, shouldClear ? null : value);
       return;
     }
     setSetupScriptDirty(true);
@@ -696,6 +703,7 @@ export function RightInspector(props: RightInspectorProps) {
               archEditSectionDraft={props.archEditSectionDraft}
               onArchEditSectionDraftChange={props.onArchEditSectionDraftChange}
               entryDraftsByDoc={props.entryDraftsByDoc}
+              pendingEntryDocs={props.pendingEntryDocs}
               onEntryDraftChange={props.onEntryDraftChange}
               onUpdateGoalDocument={props.onUpdateGoalDocument}
               onReplaceContextSection={props.onReplaceContextSection}

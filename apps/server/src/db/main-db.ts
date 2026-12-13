@@ -1217,7 +1217,9 @@ export class MainDb {
 
     const worktrees: Record<string, ThreadWorktreeInfo> = {};
     for (const wt of this.listThreadWorktrees()) {
-      worktrees[wt.threadId] = wt;
+      if (!(wt.threadId in worktrees)) {
+        worktrees[wt.threadId] = wt;
+      }
     }
 
     const conflicts = this.readConflictsMap();
@@ -1550,7 +1552,7 @@ export class MainDb {
     if (threadIds.length > 0) {
       const threadIdSet = new Set(threadIds);
       for (const wt of this.listThreadWorktrees()) {
-        if (threadIdSet.has(wt.threadId)) {
+        if (threadIdSet.has(wt.threadId) && !(wt.threadId in worktrees)) {
           worktrees[wt.threadId] = wt;
         }
       }
@@ -1626,12 +1628,12 @@ export class MainDb {
   private mapRawThreadSummaries(
     rows: readonly RawThreadRow[],
     pendingCounts: ReadonlyMap<string, number>,
-    worktreeBranches: ReadonlyMap<string, string>,
+    worktreeBranches: ReadonlyMap<string, string | null>,
   ): ProjectThreadSummary[] {
     const out: ProjectThreadSummary[] = [];
     for (const row of rows) {
       const mapped = mapThread(row);
-      const branch = worktreeBranches.get(mapped.id);
+      const branch = worktreeBranches.get(mapped.id) ?? null;
       out.push({
         id: mapped.id,
         projectId: mapped.projectId,
@@ -1642,7 +1644,7 @@ export class MainDb {
         status: mapped.status,
         ...(mapped.readOnly ? { readOnly: true } : {}),
         remindAt: mapped.remindAt,
-        worktreeBranch: branch ?? null,
+        worktreeBranch: branch,
         pendingPermissionCount: pendingCounts.get(mapped.id) ?? 0,
         conflictCount: mapped.conflictThreadIds.length,
         updatedAt: mapped.updatedAt,
@@ -1661,16 +1663,24 @@ export class MainDb {
       )
       .all() as Array<{ thread_id: string; cnt: number }>;
     const wtRows = this.reader
-      .prepare(`SELECT thread_id, branch_name FROM thread_worktrees WHERE branch_name IS NOT NULL`)
-      .all() as Array<{ thread_id: string; branch_name: string }>;
+      .prepare(
+        `SELECT tw.thread_id, tw.branch_name
+         FROM thread_worktrees tw
+         LEFT JOIN project_repositories pr ON pr.id = tw.repo_id
+         ORDER BY tw.thread_id ASC, COALESCE(pr.is_primary, 0) DESC, tw.repo_id ASC`,
+      )
+      .all() as Array<{ thread_id: string; branch_name: string | null }>;
     const pendingCounts = new Map<string, number>();
     for (const row of permRows) {
       pendingCounts.set(row.thread_id, row.cnt);
     }
-    const worktreeBranches = new Map<string, string>();
+    const worktreeBranches = new Map<string, string | null>();
     for (const row of wtRows) {
-      if (row.branch_name.length > 0 && !worktreeBranches.has(row.thread_id)) {
-        worktreeBranches.set(row.thread_id, row.branch_name);
+      if (!worktreeBranches.has(row.thread_id)) {
+        worktreeBranches.set(
+          row.thread_id,
+          row.branch_name && row.branch_name.length > 0 ? row.branch_name : null,
+        );
       }
     }
     const out: Record<string, ProjectThreadSummary> = {};
@@ -1696,17 +1706,24 @@ export class MainDb {
       .all(...uniqueIds) as Array<{ thread_id: string; cnt: number }>;
     const wtRows = this.reader
       .prepare(
-        `SELECT thread_id, branch_name FROM thread_worktrees WHERE thread_id IN (${placeholders}) AND branch_name IS NOT NULL`,
+        `SELECT tw.thread_id, tw.branch_name
+         FROM thread_worktrees tw
+         LEFT JOIN project_repositories pr ON pr.id = tw.repo_id
+         WHERE tw.thread_id IN (${placeholders})
+         ORDER BY tw.thread_id ASC, COALESCE(pr.is_primary, 0) DESC, tw.repo_id ASC`,
       )
-      .all(...uniqueIds) as Array<{ thread_id: string; branch_name: string }>;
+      .all(...uniqueIds) as Array<{ thread_id: string; branch_name: string | null }>;
     const pendingCounts = new Map<string, number>();
     for (const row of permRows) {
       pendingCounts.set(row.thread_id, row.cnt);
     }
-    const worktreeBranches = new Map<string, string>();
+    const worktreeBranches = new Map<string, string | null>();
     for (const row of wtRows) {
-      if (row.branch_name.length > 0 && !worktreeBranches.has(row.thread_id)) {
-        worktreeBranches.set(row.thread_id, row.branch_name);
+      if (!worktreeBranches.has(row.thread_id)) {
+        worktreeBranches.set(
+          row.thread_id,
+          row.branch_name && row.branch_name.length > 0 ? row.branch_name : null,
+        );
       }
     }
     return this.mapRawThreadSummaries(threadRows, pendingCounts, worktreeBranches);
@@ -1873,7 +1890,14 @@ export class MainDb {
   }
 
   listThreadWorktrees(): ThreadWorktreeRow[] {
-    const rows = this.reader.prepare(`SELECT * FROM thread_worktrees`).all() as RawWorktreeRow[];
+    const rows = this.reader
+      .prepare(
+        `SELECT tw.*
+         FROM thread_worktrees tw
+         LEFT JOIN project_repositories pr ON pr.id = tw.repo_id
+         ORDER BY tw.thread_id ASC, COALESCE(pr.is_primary, 0) DESC, tw.repo_id ASC`,
+      )
+      .all() as RawWorktreeRow[];
     return rows.map((row) => ({
       threadId: row.thread_id,
       repoId: row.repo_id,

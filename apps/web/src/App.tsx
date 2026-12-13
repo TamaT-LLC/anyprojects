@@ -108,6 +108,15 @@ export function App() {
     null,
   );
   const [focusComposerTick, setFocusComposerTick] = createSignal(0);
+  const [pendingEntryCountsByKey, setPendingEntryCountsByKey] = createSignal<
+    Record<string, number>
+  >({});
+  const [pendingSetupScriptCountsByProject, setPendingSetupScriptCountsByProject] = createSignal<
+    Record<string, number>
+  >({});
+  const [restoredSavedSelection, setRestoredSavedSelection] = createSignal(
+    !initialSession.selectedProjectId,
+  );
 
   type PendingDraftSettlement =
     | {
@@ -168,6 +177,33 @@ export function App() {
         return;
       }
       pendingDraftSettlements.delete(commandId);
+      if (settlement.kind === "contextEntry") {
+        setPendingEntryCountsByKey((prev) => {
+          const cur = prev[settlement.key] ?? 0;
+          if (cur <= 1) {
+            if (!(settlement.key in prev)) {
+              return prev;
+            }
+            const copy = { ...prev };
+            delete copy[settlement.key];
+            return copy;
+          }
+          return { ...prev, [settlement.key]: cur - 1 };
+        });
+      } else if (settlement.kind === "setupScript") {
+        setPendingSetupScriptCountsByProject((prev) => {
+          const cur = prev[settlement.projectId] ?? 0;
+          if (cur <= 1) {
+            if (!(settlement.projectId in prev)) {
+              return prev;
+            }
+            const copy = { ...prev };
+            delete copy[settlement.projectId];
+            return copy;
+          }
+          return { ...prev, [settlement.projectId]: cur - 1 };
+        });
+      }
       if (!ok) {
         return;
       }
@@ -293,6 +329,25 @@ export function App() {
   const currentSetupScriptDraft = () => {
     const pid = store.state.projectId;
     return pid ? setupScriptDraftsByProject()[pid] : undefined;
+  };
+
+  const currentPendingEntryDocs = createMemo<Partial<Record<SharedContextEntryDocName, boolean>>>(
+    () => {
+      const pid = store.state.projectId;
+      if (!pid) {
+        return {};
+      }
+      const counts = pendingEntryCountsByKey();
+      return {
+        decisions: (counts[buildContextEntryDraftKey(pid, "decisions")] ?? 0) > 0,
+        discoveries: (counts[buildContextEntryDraftKey(pid, "discoveries")] ?? 0) > 0,
+      };
+    },
+  );
+
+  const isSavingCurrentSetupScript = () => {
+    const pid = store.state.projectId;
+    return pid ? (pendingSetupScriptCountsByProject()[pid] ?? 0) > 0 : false;
   };
 
   const currentPrDraft = () => {
@@ -456,21 +511,20 @@ export function App() {
   };
 
   // Restore saved project/thread selection once after the first server snapshot arrives
-  let restoredSavedSelection = false;
   createEffect(() => {
-    if (restoredSavedSelection) {
+    if (restoredSavedSelection()) {
       return;
     }
     const savedProjectId = initialSession.selectedProjectId;
     if (!savedProjectId) {
-      restoredSavedSelection = true;
+      setRestoredSavedSelection(true);
       return;
     }
     const projects = store.state.projects;
     if (Object.keys(projects).length === 0) {
       return;
     }
-    restoredSavedSelection = true;
+    setRestoredSavedSelection(true);
     if (!(savedProjectId in projects)) {
       return;
     }
@@ -494,8 +548,10 @@ export function App() {
 
   // Persist active UI location and unsaved drafts across same-tab reloads
   createEffect(() => {
-    const pid = store.state.projectId;
-    const tid = store.state.selectedThreadId;
+    const restored = restoredSavedSelection();
+    const pid = store.state.projectId || (restored ? "" : (initialSession.selectedProjectId ?? ""));
+    const tid =
+      store.state.selectedThreadId ?? (restored ? null : (initialSession.selectedThreadId ?? null));
     savePersistedUiSession({
       ...(pid ? { selectedProjectId: pid } : {}),
       ...(tid ? { selectedThreadId: tid } : {}),
@@ -1009,6 +1065,10 @@ export function App() {
           projectId,
           submittedScript: currentDraft,
         });
+        setPendingSetupScriptCountsByProject((prev) => ({
+          ...prev,
+          [projectId]: (prev[projectId] ?? 0) + 1,
+        }));
       }
     }
   };
@@ -1133,6 +1193,10 @@ export function App() {
     if (input.targetProjectId !== undefined && input.targetProjectId !== projectId) {
       return;
     }
+    const key = buildContextEntryDraftKey(projectId, input.docName);
+    if ((pendingEntryCountsByKey()[key] ?? 0) > 0) {
+      return;
+    }
     const res = wsClient?.appendContextEntry({
       projectId,
       docName: input.docName,
@@ -1141,13 +1205,16 @@ export function App() {
       sourceThreadId: store.state.selectedThreadId,
     });
     if (res?.sent) {
-      const key = buildContextEntryDraftKey(projectId, input.docName);
       const current = entryDraftsByKey()[key];
       pendingDraftSettlements.set(res.commandId, {
         kind: "contextEntry",
         key,
         submitted: current ?? { title: input.title, body: input.body },
       });
+      setPendingEntryCountsByKey((prev) => ({
+        ...prev,
+        [key]: (prev[key] ?? 0) + 1,
+      }));
     }
   };
 
@@ -1325,10 +1392,12 @@ export function App() {
         archEditSectionDraft={currentArchEditDraft()}
         onArchEditSectionDraftChange={handleArchEditDraftChange}
         entryDraftsByDoc={currentEntryDraftsByDoc()}
+        pendingEntryDocs={currentPendingEntryDocs()}
         onEntryDraftChange={handleEntryDraftChange}
         prDraft={currentPrDraft()}
         onPrDraftChange={handlePrDraftChange}
         setupScriptDraft={currentSetupScriptDraft()}
+        isSavingSetupScript={isSavingCurrentSetupScript()}
         onSetupScriptDraftChange={handleSetupScriptDraftChange}
         taskViewMode={taskViewMode()}
         onTaskViewModeChange={setTaskViewMode}

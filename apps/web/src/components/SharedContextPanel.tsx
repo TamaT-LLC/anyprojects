@@ -196,6 +196,9 @@ export interface SharedContextPanelProps {
   readonly entryDraftsByDoc?:
     | Readonly<Partial<Record<SharedContextEntryDocName, ContextEntryDraftState>>>
     | undefined;
+  readonly pendingEntryDocs?:
+    | Readonly<Partial<Record<SharedContextEntryDocName, boolean>>>
+    | undefined;
   readonly onEntryDraftChange?:
     | ((
         projectId: string,
@@ -509,6 +512,9 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
 
   const handleAppendEntry = (ev: SubmitEvent, docName: SharedContextEntryDocName) => {
     ev.preventDefault();
+    if (props.pendingEntryDocs?.[docName]) {
+      return;
+    }
     const draft = getEntryDraft(docName);
     const title = draft.title.trim();
     const body = draft.body.trim();
@@ -1126,12 +1132,13 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                     type="submit"
                     disabled={
                       !props.isConnected ||
+                      Boolean(props.pendingEntryDocs?.[activeEntryDoc()]) ||
                       getEntryDraft(activeEntryDoc()).title.trim().length === 0 ||
                       getEntryDraft(activeEntryDoc()).body.trim().length === 0
                     }
                     class="w-full rounded-lg bg-sky-600 px-3 py-1.5 text-[11.5px] font-semibold text-white transition-colors hover:bg-sky-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
                   >
-                    Append Entry
+                    {props.pendingEntryDocs?.[activeEntryDoc()] ? "Appending…" : "Append Entry"}
                   </button>
                 </form>
               </div>

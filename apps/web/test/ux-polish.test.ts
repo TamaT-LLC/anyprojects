@@ -387,6 +387,8 @@ describe("Astra UX polish regression guards", () => {
 
     expect(stripLeadingSlashCommand("/arena claude,codex 差分確認")).toBe("差分確認");
     expect(stripLeadingSlashCommand("/arena foo,bar を比較")).toBe("foo,bar を比較");
+    expect(stripLeadingSlashCommand("/arena claude,claude 比較")).toBe("claude,claude 比較");
+    expect(stripLeadingSlashCommand("/arena agy,antigravity 比較")).toBe("agy,antigravity 比較");
     expect(stripLeadingSlashCommand("/btw --engine grok --read-only 差分確認")).toBe("差分確認");
     expect(stripLeadingSlashCommand("/ask --engine=claude 質問文")).toBe("質問文");
     expect(stripLeadingSlashCommand("/fork --engine codex My Fork")).toBe("My Fork");
@@ -541,5 +543,27 @@ describe("Astra UX polish regression guards", () => {
     expect(loaded.selectedThreadId).toBe("p1-worker");
     expect(loaded.taskViewMode).toBe("list");
     expect(loaded.setupScriptDraftsByProject).toEqual({ "proj-1": "pnpm install" });
+
+    // Malformed per-entry sessionStorage drafts must be dropped without crashing valid entries
+    backing.set(
+      "anyprojects.ui.session.v1",
+      JSON.stringify({
+        archNewByProject: {
+          "proj-bad": { open: false },
+          "proj-ok": { open: true, sectionId: "s1", heading: "Valid", body: "Body" },
+        },
+        entryDraftsByKey: {
+          "proj-bad:decisions": { body: "missing title" },
+          "proj-ok:decisions": { title: "Valid", body: "Body" },
+        },
+      }),
+    );
+    const sanitized = loadPersistedUiSession(fakeStorage);
+    expect(sanitized.archNewByProject).toEqual({
+      "proj-ok": { open: true, sectionId: "s1", heading: "Valid", body: "Body" },
+    });
+    expect(sanitized.entryDraftsByKey).toEqual({
+      "proj-ok:decisions": { title: "Valid", body: "Body" },
+    });
   });
 });

@@ -522,10 +522,17 @@ export function stripLeadingSlashCommandBody(input: string): string {
       const enginesTok = readNextToken(trimmedStart, cursor);
       if (enginesTok && enginesTok.token.includes(",")) {
         const parts = enginesTok.token.split(",").map((part) => part.trim());
-        const allValidEngines =
-          parts.length > 0 &&
-          parts.every((part) => part.length > 0 && normalizeEngineToken(part) !== null);
-        if (allValidEngines) {
+        const uniqueEngines = new Set<EngineId>();
+        let allValidEngines = parts.length > 0;
+        for (const part of parts) {
+          const normalized = part.length > 0 ? normalizeEngineToken(part) : null;
+          if (!normalized) {
+            allValidEngines = false;
+            break;
+          }
+          uniqueEngines.add(normalized);
+        }
+        if (allValidEngines && uniqueEngines.size >= 2 && uniqueEngines.size <= 4) {
           cursor = enginesTok.nextIndex;
           const afterEngines = readNextToken(trimmedStart, cursor);
           if (afterEngines?.token === "--") {
