@@ -13,7 +13,16 @@ import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import type { ConnectionStatus } from "../ws-client.js";
 import { ConflictBadge, ENGINE_META, EngineBadge, ThreadStatusDot } from "./EngineBadge.js";
 
-const EFFORT_OPTIONS = ["", "low", "medium", "high"] as const;
+const EFFORT_OPTIONS = ["", "low", "medium", "high", "xhigh"] as const;
+
+export function inferProjectNameFromPath(rootPath: string): string {
+  const trimmed = rootPath.trim().replace(/[\\/]+$/, "");
+  if (!trimmed) {
+    return "";
+  }
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] ?? "";
+}
 
 export interface PartitionedWorkers {
   readonly activeWorkers: readonly Thread[];
@@ -299,19 +308,29 @@ export const DEFAULT_NEW_THREAD_DRAFT: NewThreadDraft = {
 export function getNewThreadDraftFromMap(
   map: Readonly<Record<string, NewThreadDraft>>,
   projectId: string,
+  defaultWorkerEngine: EngineId = "codex",
 ): NewThreadDraft {
-  return map[projectId] ?? DEFAULT_NEW_THREAD_DRAFT;
+  return (
+    map[projectId] ?? {
+      ...DEFAULT_NEW_THREAD_DRAFT,
+      engine: defaultWorkerEngine,
+    }
+  );
 }
 
 export function patchNewThreadDraftMap(
   map: Readonly<Record<string, NewThreadDraft>>,
   projectId: string,
   patch: Partial<NewThreadDraft>,
+  defaultWorkerEngine: EngineId = "codex",
 ): Record<string, NewThreadDraft> {
   return {
     ...map,
     [projectId]: {
-      ...(map[projectId] ?? DEFAULT_NEW_THREAD_DRAFT),
+      ...(map[projectId] ?? {
+        ...DEFAULT_NEW_THREAD_DRAFT,
+        engine: defaultWorkerEngine,
+      }),
       ...patch,
     },
   };
@@ -320,14 +339,21 @@ export function patchNewThreadDraftMap(
 export function resetNewThreadDraftInMap(
   map: Readonly<Record<string, NewThreadDraft>>,
   projectId: string,
+  defaultWorkerEngine: EngineId = "codex",
 ): Record<string, NewThreadDraft> {
-  return patchNewThreadDraftMap(map, projectId, {
-    open: false,
-    title: "",
-    model: "",
-    effort: "",
-    createWorktree: true,
-  });
+  return patchNewThreadDraftMap(
+    map,
+    projectId,
+    {
+      open: false,
+      title: "",
+      engine: defaultWorkerEngine,
+      model: "",
+      effort: "",
+      createWorktree: true,
+    },
+    defaultWorkerEngine,
+  );
 }
 
 export interface CreateWorkerThreadInput {
@@ -354,9 +380,12 @@ export interface LeftSidebarProps {
   readonly conflictsByThread: Readonly<Record<string, readonly ThreadConflictInfo[]>>;
   readonly worktreesByThread: Readonly<Record<string, ThreadWorktreeInfo>>;
   readonly isConnected: boolean;
+  readonly openNewProjectTick?: number;
+  readonly projectCreateResetTick?: number;
   readonly onSelectProject: (projectId: string) => void;
   readonly onSelectThread: (threadId: string) => void;
   readonly onSelectProjectThread: (projectId: string, threadId: string) => void;
+  readonly onSelectPermissionTarget?: (projectId: string, threadId?: string) => void;
   readonly onSelectArena: (arenaId: string) => void;
   readonly onCancelReminder: (threadId: string) => void;
   readonly onCreateProject: (input: {
@@ -365,27 +394,60 @@ export interface LeftSidebarProps {
     readonly defaultBaseBranch: string;
     readonly defaultCoordinatorEngine: EngineId;
     readonly defaultWorkerEngine: EngineId;
-  }) => void;
+  }) => { readonly sent?: boolean } | void;
   readonly onCreateThread: (input: CreateWorkerThreadInput) => void;
 }
 
 export function LeftSidebar(props: LeftSidebarProps) {
   const [showNewProject, setShowNewProject] = createSignal(false);
   const [projectName, setProjectName] = createSignal("");
+  const [projectNameEdited, setProjectNameEdited] = createSignal(false);
   const [projectPath, setProjectPath] = createSignal("");
   const [baseBranch, setBaseBranch] = createSignal("main");
   const [coordEngine, setCoordEngine] = createSignal<EngineId>("claude");
   const [workerEngine, setWorkerEngine] = createSignal<EngineId>("codex");
+  let projectPathInput: HTMLInputElement | undefined;
+  let lastOpenNewProjectTick = props.openNewProjectTick ?? 0;
+  let lastProjectCreateResetTick = props.projectCreateResetTick ?? 0;
+
+  createEffect(() => {
+    const tick = props.openNewProjectTick ?? 0;
+    if (tick > lastOpenNewProjectTick) {
+      lastOpenNewProjectTick = tick;
+      setShowNewProject(true);
+      projectPathInput?.focus();
+    }
+  });
+
+  createEffect(() => {
+    const tick = props.projectCreateResetTick ?? 0;
+    if (tick > lastProjectCreateResetTick) {
+      lastProjectCreateResetTick = tick;
+      setProjectName("");
+      setProjectNameEdited(false);
+      setProjectPath("");
+      setShowNewProject(false);
+    }
+  });
 
   const [newThreadDraftByProject, setNewThreadDraftByProject] = createSignal<
     Record<string, NewThreadDraft>
   >({});
 
+  const defaultWorkerEngineFor = (projectId: string): EngineId =>
+    projectById().get(projectId)?.defaultWorkerEngine ?? "codex";
+
   const getNewThreadDraft = (projectId: string): NewThreadDraft =>
-    getNewThreadDraftFromMap(newThreadDraftByProject(), projectId);
+    getNewThreadDraftFromMap(
+      newThreadDraftByProject(),
+      projectId,
+      defaultWorkerEngineFor(projectId),
+    );
 
   const updateNewThreadDraft = (projectId: string, patch: Partial<NewThreadDraft>): void => {
-    setNewThreadDraftByProject((prev) => patchNewThreadDraftMap(prev, projectId, patch));
+    setNewThreadDraftByProject((prev) =>
+      patchNewThreadDraftMap(prev, projectId, patch, defaultWorkerEngineFor(projectId)),
+    );
   };
 
   const partitionedWorkers = createMemo(() => partitionWorkerThreads(props.threads));
@@ -470,21 +532,31 @@ export function LeftSidebar(props: LeftSidebarProps) {
 
   const handleCreateProject = (ev: SubmitEvent) => {
     ev.preventDefault();
-    const name = projectName().trim();
+    if (!props.isConnected) {
+      return;
+    }
     const rootPath = projectPath().trim();
+    const name = projectName().trim() || inferProjectNameFromPath(rootPath);
     if (!name || !rootPath) {
       return;
     }
-    props.onCreateProject({
+    const result = props.onCreateProject({
       name,
       rootPath,
       defaultBaseBranch: baseBranch().trim() || "main",
       defaultCoordinatorEngine: coordEngine(),
       defaultWorkerEngine: workerEngine(),
     });
-    setProjectName("");
-    setProjectPath("");
-    setShowNewProject(false);
+    if (result && result.sent === false) {
+      return;
+    }
+    // When parent manages ack-based reset via projectCreateResetTick, keep form intact until acked.
+    if (props.projectCreateResetTick === undefined) {
+      setProjectName("");
+      setProjectNameEdited(false);
+      setProjectPath("");
+      setShowNewProject(false);
+    }
   };
 
   const handleCreateThread = (projectId: string, ev: SubmitEvent) => {
@@ -506,7 +578,9 @@ export function LeftSidebar(props: LeftSidebarProps) {
       ...(model.length > 0 ? { model } : {}),
       ...(effort.length > 0 ? { effort } : {}),
     });
-    setNewThreadDraftByProject((prev) => resetNewThreadDraftInMap(prev, projectId));
+    setNewThreadDraftByProject((prev) =>
+      resetNewThreadDraftInMap(prev, projectId, defaultWorkerEngineFor(projectId)),
+    );
   };
 
   const connDotClass = () => {
@@ -564,63 +638,84 @@ export function LeftSidebar(props: LeftSidebarProps) {
             class="mt-2.5 space-y-2 rounded-lg border border-zinc-800 bg-zinc-900/80 p-2.5"
           >
             <input
-              type="text"
-              placeholder="Project name"
-              value={projectName()}
-              onInput={(ev) => setProjectName(ev.currentTarget.value)}
-              class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[12px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-500"
-              required
-            />
-            <input
+              ref={projectPathInput}
               type="text"
               placeholder="/path/to/git/repo"
               value={projectPath()}
-              onInput={(ev) => setProjectPath(ev.currentTarget.value)}
+              onInput={(ev) => {
+                const nextPath = ev.currentTarget.value;
+                setProjectPath(nextPath);
+                if (!projectNameEdited()) {
+                  setProjectName(inferProjectNameFromPath(nextPath));
+                }
+              }}
               class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11.5px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-500"
               required
             />
-            <div class="grid grid-cols-2 gap-1.5">
-              <div>
-                <label for="new-project-coordinator-engine" class="block text-[10px] text-zinc-500">
-                  Coordinator
-                </label>
-                <select
-                  id="new-project-coordinator-engine"
-                  value={coordEngine()}
-                  onChange={(ev) => setCoordEngine(ev.currentTarget.value as EngineId)}
-                  class="mt-0.5 w-full rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 text-[11px] text-zinc-200"
-                >
-                  <For each={ALL_ENGINE_IDS}>
-                    {(id) => <option value={id}>{ENGINE_META[id].shortLabel}</option>}
-                  </For>
-                </select>
-              </div>
-              <div>
-                <label for="new-project-worker-engine" class="block text-[10px] text-zinc-500">
-                  Worker
-                </label>
-                <select
-                  id="new-project-worker-engine"
-                  value={workerEngine()}
-                  onChange={(ev) => setWorkerEngine(ev.currentTarget.value as EngineId)}
-                  class="mt-0.5 w-full rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 text-[11px] text-zinc-200"
-                >
-                  <For each={ALL_ENGINE_IDS}>
-                    {(id) => <option value={id}>{ENGINE_META[id].shortLabel}</option>}
-                  </For>
-                </select>
-              </div>
-            </div>
             <input
               type="text"
-              placeholder="Base branch (main)"
-              value={baseBranch()}
-              onInput={(ev) => setBaseBranch(ev.currentTarget.value)}
-              class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500"
+              placeholder="Project name"
+              value={projectName()}
+              onInput={(ev) => {
+                setProjectNameEdited(ev.currentTarget.value.trim().length > 0);
+                setProjectName(ev.currentTarget.value);
+              }}
+              class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[12px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-500"
+              required
             />
+            <details class="rounded border border-zinc-800/80 bg-zinc-950/50 px-2 py-1.5">
+              <summary class="cursor-pointer text-[10.5px] font-medium text-zinc-400 select-none hover:text-zinc-200">
+                Engines &amp; base branch ({coordEngine()} / {workerEngine()} · {baseBranch()})
+              </summary>
+              <div class="mt-2 space-y-2">
+                <div class="grid grid-cols-2 gap-1.5">
+                  <div>
+                    <label
+                      for="new-project-coordinator-engine"
+                      class="block text-[10px] text-zinc-400"
+                    >
+                      Coordinator
+                    </label>
+                    <select
+                      id="new-project-coordinator-engine"
+                      value={coordEngine()}
+                      onChange={(ev) => setCoordEngine(ev.currentTarget.value as EngineId)}
+                      class="mt-0.5 w-full rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 text-[11px] text-zinc-200"
+                    >
+                      <For each={ALL_ENGINE_IDS}>
+                        {(id) => <option value={id}>{ENGINE_META[id].shortLabel}</option>}
+                      </For>
+                    </select>
+                  </div>
+                  <div>
+                    <label for="new-project-worker-engine" class="block text-[10px] text-zinc-400">
+                      Worker
+                    </label>
+                    <select
+                      id="new-project-worker-engine"
+                      value={workerEngine()}
+                      onChange={(ev) => setWorkerEngine(ev.currentTarget.value as EngineId)}
+                      class="mt-0.5 w-full rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 text-[11px] text-zinc-200"
+                    >
+                      <For each={ALL_ENGINE_IDS}>
+                        {(id) => <option value={id}>{ENGINE_META[id].shortLabel}</option>}
+                      </For>
+                    </select>
+                  </div>
+                </div>
+                <input
+                  type="text"
+                  placeholder="Base branch (main)"
+                  value={baseBranch()}
+                  onInput={(ev) => setBaseBranch(ev.currentTarget.value)}
+                  class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500"
+                />
+              </div>
+            </details>
             <button
               type="submit"
-              class="w-full rounded bg-sky-600 px-2 py-1 text-[12px] font-medium text-white hover:bg-sky-500"
+              disabled={!props.isConnected}
+              class="w-full rounded bg-sky-600 px-2 py-1.5 text-[12px] font-medium text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
             >
               Create Project
             </button>
@@ -680,7 +775,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                         aria-expanded={expanded()}
                         aria-label={`Toggle project ${project()?.name ?? projectId}`}
                         onClick={() => toggleProjectExpanded(projectId)}
-                        class="flex h-5 w-4 shrink-0 items-center justify-center rounded text-[10px] text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+                        class="flex h-5 w-4 shrink-0 items-center justify-center rounded text-[11px] text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
                       >
                         {expanded() ? "▾" : "▸"}
                       </button>
@@ -689,7 +784,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                         aria-label={`Select project ${project()?.name ?? projectId}`}
                         onClick={() => handleSelectProjectRow(projectId)}
                         class={`truncate text-left text-[12px] font-semibold ${
-                          isActive() ? "text-zinc-100" : "text-zinc-400 hover:text-zinc-200"
+                          isActive() ? "text-zinc-100" : "text-zinc-300 hover:text-zinc-100"
                         }`}
                       >
                         {project()?.name ?? projectId}
@@ -707,12 +802,27 @@ export function LeftSidebar(props: LeftSidebarProps) {
                         </span>
                       </Show>
                       <Show when={stats().pendingPermissionCount > 0}>
-                        <span
-                          title={`${stats().pendingPermissionCount} awaiting permission`}
-                          class="rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-amber-300"
+                        <button
+                          type="button"
+                          title={`${stats().pendingPermissionCount} awaiting permission — click to review`}
+                          aria-label={`Review ${stats().pendingPermissionCount} pending permissions in ${project()?.name ?? projectId}`}
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            const awaitingItem = projectItems().find(
+                              (entry) => entry.pendingPermissionCount > 0,
+                            );
+                            if (props.onSelectPermissionTarget) {
+                              props.onSelectPermissionTarget(projectId, awaitingItem?.id);
+                            } else if (awaitingItem) {
+                              props.onSelectProjectThread(projectId, awaitingItem.id);
+                            } else {
+                              handleSelectProjectRow(projectId);
+                            }
+                          }}
+                          class="rounded-full bg-amber-500/25 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-200 hover:bg-amber-500/35"
                         >
                           {stats().pendingPermissionCount}
-                        </span>
+                        </button>
                       </Show>
                       <Show when={stats().conflictCount > 0}>
                         <span
@@ -824,7 +934,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                               onClick={() =>
                                 updateNewThreadDraft(projectId, { open: !threadDraft().open })
                               }
-                              class="rounded px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
+                              class="rounded px-1.5 py-0.5 text-[11px] font-medium text-sky-300 hover:bg-zinc-900 hover:text-sky-200"
                             >
                               {threadDraft().open ? "×" : "+ Thread"}
                             </button>
@@ -846,38 +956,30 @@ export function LeftSidebar(props: LeftSidebarProps) {
                               class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[12px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-500"
                               required
                             />
-                            <div class="flex items-center gap-1.5">
-                              <select
-                                aria-label="New Worker Engine"
-                                value={threadDraft().engine}
-                                onChange={(ev) =>
-                                  updateNewThreadDraft(projectId, {
-                                    engine: ev.currentTarget.value as EngineId,
-                                  })
-                                }
-                                class="flex-1 rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 text-[11px] text-zinc-200"
-                              >
-                                <For each={ALL_ENGINE_IDS}>
-                                  {(id) => <option value={id}>{ENGINE_META[id].label}</option>}
-                                </For>
-                              </select>
-                              <button
-                                type="submit"
-                                class="rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-500"
-                              >
-                                Add
-                              </button>
-                            </div>
-                            <div class="grid grid-cols-2 gap-1.5">
+                            <select
+                              aria-label="New Worker Engine"
+                              value={threadDraft().engine}
+                              onChange={(ev) =>
+                                updateNewThreadDraft(projectId, {
+                                  engine: ev.currentTarget.value as EngineId,
+                                })
+                              }
+                              class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 text-[11.5px] text-zinc-200"
+                            >
+                              <For each={ALL_ENGINE_IDS}>
+                                {(id) => <option value={id}>{ENGINE_META[id].label}</option>}
+                              </For>
+                            </select>
+                            <div class="space-y-1.5">
                               <input
                                 type="text"
                                 aria-label="New Worker Model"
-                                placeholder="Model (optional)"
+                                placeholder="Model override (optional)"
                                 value={threadDraft().model}
                                 onInput={(ev) =>
                                   updateNewThreadDraft(projectId, { model: ev.currentTarget.value })
                                 }
-                                class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 font-mono text-[10.5px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500"
+                                class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500"
                               />
                               <select
                                 aria-label="New Worker Effort"
@@ -887,12 +989,12 @@ export function LeftSidebar(props: LeftSidebarProps) {
                                     effort: ev.currentTarget.value,
                                   })
                                 }
-                                class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 font-mono text-[10.5px] text-zinc-200"
+                                class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 font-mono text-[11px] text-zinc-200"
                               >
                                 <For each={EFFORT_OPTIONS}>
                                   {(opt) => (
                                     <option value={opt}>
-                                      {opt === "" ? "Effort: default" : opt}
+                                      {opt === "" ? "Effort: default" : `Effort: ${opt}`}
                                     </option>
                                   )}
                                 </For>
@@ -912,6 +1014,13 @@ export function LeftSidebar(props: LeftSidebarProps) {
                               />
                               Isolated Git Worktree
                             </label>
+                            <button
+                              type="submit"
+                              disabled={!props.isConnected}
+                              class="w-full rounded bg-emerald-600 px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+                            >
+                              Add
+                            </button>
                           </form>
                         </Show>
 
@@ -977,10 +1086,20 @@ export function LeftSidebar(props: LeftSidebarProps) {
                                         engine={item()?.preferredEngine ?? "codex"}
                                         compact
                                       />
-                                      <span class="truncate font-mono text-[10px] text-zinc-500">
-                                        {worktree()?.branchName ?? item()?.status ?? "idle"}
+                                      <span class="shrink-0 font-mono text-[10.5px] text-zinc-400">
+                                        {item()?.status ?? "idle"}
                                       </span>
                                     </div>
+                                    <Show when={worktree()?.branchName}>
+                                      {(branch) => (
+                                        <div
+                                          title={branch()}
+                                          class="truncate pl-3.5 font-mono text-[10px] text-zinc-500"
+                                        >
+                                          ⑂ {branch()}
+                                        </div>
+                                      )}
+                                    </Show>
                                     <Show
                                       when={
                                         fullThread() !== undefined &&

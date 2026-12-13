@@ -531,28 +531,35 @@ export async function startAnyProjectsServer(
       simulateCrashForTest,
     };
   } catch (err) {
-    runtimeRefs.reminderScheduler?.close();
-    runtimeRefs.inboxScheduler?.close();
-    if (runtimeRefs.udsMcpServer) {
-      const srv = runtimeRefs.udsMcpServer;
-      runtimeRefs.udsMcpServer = null;
-      await srv.close().catch(() => undefined);
-    }
-    if (runtimeRefs.wsGateway) {
-      await runtimeRefs.wsGateway.close().catch(() => undefined);
-    }
+    // Keep the Node event loop ref'd while waiting on unref'd teardown promises
+    // so startup errors always propagate back to cli.ts instead of draining with exit 0.
+    const keepAlive = setInterval(() => {}, 60_000);
     try {
-      journalDb.close();
-    } catch {
-      // ignore
-    }
-    try {
-      mainDb.close();
-    } catch {
-      // ignore
-    }
-    if (runtimeRefs.fileLock) {
-      await runtimeRefs.fileLock.release().catch(() => undefined);
+      runtimeRefs.reminderScheduler?.close();
+      runtimeRefs.inboxScheduler?.close();
+      if (runtimeRefs.udsMcpServer) {
+        const srv = runtimeRefs.udsMcpServer;
+        runtimeRefs.udsMcpServer = null;
+        await srv.close().catch(() => undefined);
+      }
+      if (runtimeRefs.wsGateway) {
+        await runtimeRefs.wsGateway.close().catch(() => undefined);
+      }
+      try {
+        journalDb.close();
+      } catch {
+        // ignore
+      }
+      try {
+        mainDb.close();
+      } catch {
+        // ignore
+      }
+      if (runtimeRefs.fileLock) {
+        await runtimeRefs.fileLock.release().catch(() => undefined);
+      }
+    } finally {
+      clearInterval(keepAlive);
     }
     throw err;
   }

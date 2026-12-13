@@ -13,7 +13,11 @@ import {
   type Turn,
 } from "@anyprojects/contracts";
 import { createEffect, createMemo, createSignal, For, Match, on, Show, Switch } from "solid-js";
-import { parseSlashCommand, SLASH_COMMAND_HINTS } from "../slash-commands.js";
+import {
+  parseSlashCommand,
+  SLASH_COMMAND_HINTS,
+  type SlashCommandHint,
+} from "../slash-commands.js";
 import type { CommandErrorNotice } from "../store.js";
 import {
   ENGINE_META,
@@ -25,7 +29,72 @@ import {
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
 import { resolveEffectiveCircuitState } from "./RightInspector.js";
 
-const EFFORT_LEVELS = ["", "low", "medium", "high"] as const;
+const EFFORT_LEVELS = ["", "low", "medium", "high", "xhigh"] as const;
+
+export interface EngineModelDraft {
+  readonly model: string;
+  readonly effort: string;
+}
+
+export function buildEngineModelDraftKey(threadId: string, engine: EngineId): string {
+  return `${threadId}:${engine}`;
+}
+
+export function applySlashCommandToDraft(currentDraft: string, hint: SlashCommandHint): string {
+  const trimmedStart = currentDraft.trimStart();
+  if (trimmedStart.length === 0) {
+    return hint.template;
+  }
+  const existing = SLASH_COMMAND_HINTS.find(
+    (entry) =>
+      trimmedStart === entry.command ||
+      trimmedStart.startsWith(`${entry.command} `) ||
+      trimmedStart.startsWith(`${entry.command}\t`),
+  );
+  if (!existing) {
+    return `${hint.template}${trimmedStart}`;
+  }
+  if (existing.command === hint.command) {
+    return currentDraft;
+  }
+  let remainder = trimmedStart.slice(existing.command.length).trimStart();
+  if (existing.command === "/arena") {
+    // Strip the engine-list argument (e.g. "claude,codex") when replacing /arena with another command
+    const spaceIdx = remainder.search(/\s/);
+    if (spaceIdx === -1) {
+      remainder = remainder.includes(",") ? "" : remainder;
+    } else {
+      const firstArg = remainder.slice(0, spaceIdx);
+      if (firstArg.includes(",")) {
+        remainder = remainder.slice(spaceIdx).trimStart();
+      }
+    }
+  }
+  return remainder.length > 0 ? `${hint.template}${remainder}` : hint.template;
+}
+
+export function stripLeadingSlashCommand(currentDraft: string): string {
+  const trimmedStart = currentDraft.trimStart();
+  const existing = SLASH_COMMAND_HINTS.find(
+    (entry) =>
+      trimmedStart === entry.command ||
+      trimmedStart.startsWith(`${entry.command} `) ||
+      trimmedStart.startsWith(`${entry.command}\t`),
+  );
+  if (!existing) {
+    return currentDraft;
+  }
+  let remainder = trimmedStart.slice(existing.command.length).trimStart();
+  if (existing.command === "/arena") {
+    const spaceIdx = remainder.search(/\s/);
+    if (spaceIdx === -1) {
+      remainder = remainder.includes(",") ? "" : remainder;
+    } else if (remainder.slice(0, spaceIdx).includes(",")) {
+      remainder = remainder.slice(spaceIdx).trimStart();
+    }
+  }
+  return remainder;
+}
 
 export interface SwitchEngineInput {
   readonly engine: EngineId;
@@ -51,6 +120,9 @@ export interface ArenaSlashSubmitInput {
 }
 
 export interface ChatTimelineProps {
+  readonly projectName?: string | undefined;
+  readonly projectCount?: number | undefined;
+  readonly worktreeBranch?: string | undefined;
   readonly thread: Thread | undefined;
   readonly threads: Readonly<Record<string, Thread>>;
   readonly activeTurn: Turn | undefined;
@@ -67,6 +139,8 @@ export interface ChatTimelineProps {
   readonly autonomousPauseReason: string | null;
   readonly lastError: CommandErrorNotice | null;
   readonly isConnected: boolean;
+  readonly focusComposerTick?: number;
+  readonly onRequestCreateProject?: () => void;
   readonly onSendPrompt: (text: string) => void;
   readonly onBtwRequested: (input: BtwSlashSubmitInput) => void;
   readonly onForkThread: (input: ForkSlashSubmitInput) => void;
@@ -242,17 +316,85 @@ export function ChatTimeline(props: ChatTimelineProps) {
   };
   const [slashError, setSlashError] = createSignal<string | null>(null);
   const [showModelOptions, setShowModelOptions] = createSignal(false);
-  const [modelDraft, setModelDraft] = createSignal("");
-  const [effortDraft, setEffortDraft] = createSignal("");
+  const [modelDraftsByKey, setModelDraftsByKey] = createSignal<Record<string, EngineModelDraft>>(
+    {},
+  );
+  const [appliedConfigByKey, setAppliedConfigByKey] = createSignal<
+    Record<string, { readonly model: string | null; readonly effort: string | null }>
+  >({});
 
   let scrollContainer: HTMLDivElement | undefined;
+  let composerTextarea: HTMLTextAreaElement | undefined;
   let stickToBottom = true;
 
+  const activeEngineKey = createMemo(() => {
+    const t = props.thread;
+    return t ? buildEngineModelDraftKey(t.id, t.preferredEngine) : "";
+  });
+
+  const currentModelConfig = createMemo<EngineModelDraft>(() => {
+    const t = props.thread;
+    if (!t) {
+      return { model: "", effort: "" };
+    }
+    const key = buildEngineModelDraftKey(t.id, t.preferredEngine);
+    const savedDraft = modelDraftsByKey()[key];
+    if (savedDraft) {
+      return savedDraft;
+    }
+    return {
+      model: t.preferredModel ?? "",
+      effort: t.preferredEffort ?? "",
+    };
+  });
+
+  const modelDraft = () => currentModelConfig().model;
+  const effortDraft = () => currentModelConfig().effort;
+
+  const updateCurrentModelDraft = (patch: Partial<EngineModelDraft>) => {
+    const key = activeEngineKey();
+    if (!key) {
+      return;
+    }
+    const next: EngineModelDraft = { ...currentModelConfig(), ...patch };
+    setModelDraftsByKey((prev) => ({
+      ...prev,
+      [key]: next,
+    }));
+  };
+
+  // Remember server-confirmed model/effort per (threadId, engine) so switching back restores it
   createEffect(() => {
     const t = props.thread;
-    setModelDraft(t?.preferredModel ?? "");
-    setEffortDraft(t?.preferredEffort ?? "");
+    if (!t) {
+      return;
+    }
+    const key = buildEngineModelDraftKey(t.id, t.preferredEngine);
+    const model = t.preferredModel ?? null;
+    const effort = t.preferredEffort ?? null;
+    setAppliedConfigByKey((prev) => {
+      const existing = prev[key];
+      if (existing && existing.model === model && existing.effort === effort) {
+        return prev;
+      }
+      return {
+        ...prev,
+        [key]: { model, effort },
+      };
+    });
   });
+
+  createEffect(
+    on(
+      () => props.focusComposerTick,
+      (tick) => {
+        if (tick !== undefined && tick > 0) {
+          composerTextarea?.focus();
+        }
+      },
+      { defer: true },
+    ),
+  );
 
   createEffect(
     on(
@@ -263,6 +405,20 @@ export function ChatTimeline(props: ChatTimelineProps) {
       { defer: true },
     ),
   );
+
+  const switchThreadEngine = (nextEngine: EngineId) => {
+    const thread = props.thread;
+    if (!thread || !props.isConnected || thread.preferredEngine === nextEngine) {
+      return;
+    }
+    const targetKey = buildEngineModelDraftKey(thread.id, nextEngine);
+    const remembered = appliedConfigByKey()[targetKey];
+    props.onSwitchEngine({
+      engine: nextEngine,
+      model: remembered?.model ?? null,
+      effort: remembered?.effort ?? null,
+    });
+  };
 
   const currentEngineCircuitState = createMemo(() => {
     const eng = props.thread?.preferredEngine;
@@ -366,10 +522,19 @@ export function ChatTimeline(props: ChatTimelineProps) {
     }
     const model = modelDraft().trim();
     const effort = effortDraft().trim();
+    const key = buildEngineModelDraftKey(thread.id, thread.preferredEngine);
     props.onSwitchEngine({
       engine: thread.preferredEngine,
       model: model.length > 0 ? model : null,
       effort: effort.length > 0 ? effort : null,
+    });
+    setModelDraftsByKey((prev) => {
+      if (!(key in prev)) {
+        return prev;
+      }
+      const copy = { ...prev };
+      delete copy[key];
+      return copy;
     });
     setShowModelOptions(false);
   };
@@ -543,7 +708,28 @@ export function ChatTimeline(props: ChatTimelineProps) {
           {(t) => (
             <>
               <div class="flex min-w-0 items-center gap-2">
+                <Show when={props.projectName}>
+                  {(projName) => (
+                    <span
+                      data-header-project-name="true"
+                      class="hidden shrink-0 items-center gap-1.5 text-[12.5px] font-medium text-zinc-400 sm:inline-flex"
+                    >
+                      <span class="max-w-[160px] truncate text-zinc-300">{projName()}</span>
+                      <span class="text-zinc-600">/</span>
+                    </span>
+                  )}
+                </Show>
                 <h1 class="truncate text-[13.5px] font-semibold text-zinc-100">{t().title}</h1>
+                <Show when={props.worktreeBranch}>
+                  {(branch) => (
+                    <span
+                      title={`Worktree branch: ${branch()}`}
+                      class="hidden max-w-[150px] truncate rounded border border-zinc-800 bg-zinc-900/90 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300 lg:inline"
+                    >
+                      ⑂ {branch()}
+                    </span>
+                  )}
+                </Show>
                 <span class="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] uppercase text-zinc-400">
                   {t().role}
                 </span>
@@ -579,42 +765,57 @@ export function ChatTimeline(props: ChatTimelineProps) {
                   </span>
                 </Show>
                 <Show when={t().routing}>
-                  {(routing) => (
-                    <>
-                      <Show when={routing().slot !== "implement"}>
+                  {(routing) => {
+                    const rationale = () => {
+                      const parts = [
+                        `slot=${routing().slot}`,
+                        routing().slotReason,
+                        routing().skipped.length > 0
+                          ? `skipped: ${routing()
+                              .skipped.map((s) => `${s.engine} (${s.reason})`)
+                              .join(", ")}`
+                          : null,
+                        routing().independence !== null
+                          ? `independence: ${routing().independence}`
+                          : null,
+                      ].filter(Boolean);
+                      return parts.join(" · ");
+                    };
+                    return (
+                      <>
                         <span
-                          title={routing().slotReason}
+                          data-routing-rationale="true"
+                          title={rationale()}
                           class="rounded border border-zinc-700/80 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300"
                         >
                           {routing().slot}
                         </span>
-                      </Show>
-                      <Show when={routing().skipped.length > 0}>
-                        <span
-                          data-routing-fallback="true"
-                          title={routing()
-                            .skipped.map((s) => `${s.profileId}: ${s.reason}`)
-                            .join(", ")}
-                          class="rounded-full border border-sky-500/35 bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] text-sky-300"
-                        >
-                          ↪ {routing().engine} ({routing().skipped[0]?.engine}:{" "}
-                          {routing().skipped[0]?.reason})
-                        </span>
-                      </Show>
-                      <Show when={routing().slot === "review" && routing().independence !== null}>
-                        <span
-                          data-review-independence={routing().independence ?? "independent"}
-                          class={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${
-                            routing().independence === "independent"
-                              ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
-                              : "border-amber-500/35 bg-amber-500/15 text-amber-300"
-                          }`}
-                        >
-                          {routing().independence === "independent" ? "独立 ✓" : "⚠ 非独立"}
-                        </span>
-                      </Show>
-                    </>
-                  )}
+                        <Show when={routing().skipped.length > 0}>
+                          <span
+                            data-routing-fallback="true"
+                            title={rationale()}
+                            class="rounded-full border border-sky-500/35 bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] text-sky-300"
+                          >
+                            ↪ {routing().engine} ({routing().skipped[0]?.engine}:{" "}
+                            {routing().skipped[0]?.reason})
+                          </span>
+                        </Show>
+                        <Show when={routing().slot === "review" && routing().independence !== null}>
+                          <span
+                            data-review-independence={routing().independence ?? "independent"}
+                            title={rationale()}
+                            class={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                              routing().independence === "independent"
+                                ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
+                                : "border-amber-500/35 bg-amber-500/15 text-amber-300"
+                            }`}
+                          >
+                            {routing().independence === "independent" ? "独立 ✓" : "⚠ 非独立"}
+                          </span>
+                        </Show>
+                      </>
+                    );
+                  }}
                 </Show>
                 <Show when={props.activeTurn}>
                   {(turn) => <TurnStatusPill status={turn().status} />}
@@ -634,13 +835,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                   aria-label="Switch Thread Engine"
                   value={t().preferredEngine}
                   disabled={!props.isConnected}
-                  onChange={(ev) =>
-                    props.onSwitchEngine({
-                      engine: ev.currentTarget.value as EngineId,
-                      model: t().preferredModel,
-                      effort: t().preferredEffort,
-                    })
-                  }
+                  onChange={(ev) => switchThreadEngine(ev.currentTarget.value as EngineId)}
                   class="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11.5px] text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50"
                 >
                   <For each={ALL_ENGINE_IDS}>
@@ -651,6 +846,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 <button
                   type="button"
                   aria-label="Configure Model and Effort"
+                  aria-expanded={showModelOptions()}
                   disabled={!props.isConnected}
                   onClick={() => setShowModelOptions((v) => !v)}
                   class="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 font-mono text-[11px] text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
@@ -677,36 +873,49 @@ export function ChatTimeline(props: ChatTimelineProps) {
 
       {/* Optional Model / Effort Override Bar */}
       <Show when={showModelOptions() && props.thread}>
-        <form
-          onSubmit={handleApplyModelOptions}
-          class="flex flex-wrap items-center gap-2 border-b border-zinc-800/80 bg-zinc-900/60 px-4 py-2"
-        >
-          <input
-            type="text"
-            aria-label="Engine Model"
-            placeholder="Model override (e.g. gpt-5.3-codex, grok-code-fast)"
-            value={modelDraft()}
-            onInput={(ev) => setModelDraft(ev.currentTarget.value)}
-            class="min-w-[200px] flex-1 rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11.5px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500"
-          />
-          <select
-            aria-label="Engine Effort"
-            value={effortDraft()}
-            onChange={(ev) => setEffortDraft(ev.currentTarget.value)}
-            class="rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11.5px] text-zinc-200 outline-none focus:border-sky-500"
+        {(t) => (
+          <form
+            onSubmit={handleApplyModelOptions}
+            onKeyDown={(ev) => {
+              if (ev.key === "Escape") {
+                ev.preventDefault();
+                setShowModelOptions(false);
+              }
+            }}
+            class="flex flex-wrap items-center gap-2 border-b border-zinc-800/80 bg-zinc-900/60 px-4 py-2"
           >
-            <For each={EFFORT_LEVELS}>
-              {(level) => <option value={level}>{level === "" ? "Effort: default" : level}</option>}
-            </For>
-          </select>
-          <button
-            type="submit"
-            disabled={!props.isConnected}
-            class="rounded bg-sky-600 px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-sky-500 disabled:opacity-50"
-          >
-            Apply
-          </button>
-        </form>
+            <span class="shrink-0 font-mono text-[10.5px] text-zinc-400">
+              {ENGINE_META[t().preferredEngine].label}:
+            </span>
+            <input
+              type="text"
+              aria-label="Engine Model"
+              placeholder={`Model override for ${ENGINE_META[t().preferredEngine].label} (optional)`}
+              value={modelDraft()}
+              onInput={(ev) => updateCurrentModelDraft({ model: ev.currentTarget.value })}
+              class="min-w-[200px] flex-1 rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11.5px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500"
+            />
+            <select
+              aria-label="Engine Effort"
+              value={effortDraft()}
+              onChange={(ev) => updateCurrentModelDraft({ effort: ev.currentTarget.value })}
+              class="rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11.5px] text-zinc-200 outline-none focus:border-sky-500"
+            >
+              <For each={EFFORT_LEVELS}>
+                {(level) => (
+                  <option value={level}>{level === "" ? "Effort: default" : level}</option>
+                )}
+              </For>
+            </select>
+            <button
+              type="submit"
+              disabled={!props.isConnected}
+              class="rounded bg-sky-600 px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+            >
+              Apply
+            </button>
+          </form>
+        )}
       </Show>
 
       {/* Timeline Body */}
@@ -719,15 +928,28 @@ export function ChatTimeline(props: ChatTimelineProps) {
           when={props.thread}
           fallback={
             <div class="flex h-full flex-col items-center justify-center text-center">
-              <div class="max-w-sm space-y-2">
-                <div class="text-sm font-medium text-zinc-300">
+              <div class="max-w-sm space-y-3">
+                <div class="text-sm font-semibold text-zinc-200">
                   Local-First Multi-Agent Control Plane
                 </div>
-                <p class="text-[12.5px] leading-relaxed text-zinc-500">
-                  Create a project in the left pane to coordinate Claude Code, OpenAI Codex,
+                <p class="text-[12.5px] leading-relaxed text-zinc-400">
+                  Connect a local Git repository to coordinate Claude Code, OpenAI Codex,
                   Antigravity, and Grok Build over ACP with zero-flicker streaming and explicit
                   permission control.
                 </p>
+                <Show when={props.onRequestCreateProject}>
+                  {(openNewProject) => (
+                    <div class="pt-1">
+                      <button
+                        type="button"
+                        onClick={() => openNewProject()()}
+                        class="rounded-lg bg-sky-600 px-4 py-2 text-[12.5px] font-semibold text-white shadow-sm transition-colors hover:bg-sky-500"
+                      >
+                        + Add Local Repository
+                      </button>
+                    </div>
+                  )}
+                </Show>
               </div>
             </div>
           }
@@ -804,18 +1026,18 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 return (
                   <button
                     type="button"
-                    title={hint.syntax}
+                    title={`${hint.description} — ${hint.syntax}`}
+                    aria-pressed={active()}
                     disabled={!props.thread || !props.isConnected}
                     onClick={() => {
-                      if (draft().trim().length === 0) {
-                        setDraft(hint.template);
-                      }
+                      setDraft(applySlashCommandToDraft(draft(), hint));
                       setSlashError(null);
+                      composerTextarea?.focus();
                     }}
-                    class={`rounded-md border px-2 py-0.5 font-mono text-[10.5px] transition-colors disabled:opacity-45 ${
+                    class={`rounded-md border px-2 py-0.5 font-mono text-[11px] transition-colors disabled:opacity-45 ${
                       active()
                         ? "border-indigo-400/60 bg-indigo-500/20 text-indigo-200"
-                        : "border-zinc-800 bg-zinc-900/70 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                        : "border-zinc-700/80 bg-zinc-900/80 text-zinc-300 hover:border-zinc-600 hover:text-zinc-100"
                     }`}
                   >
                     {hint.command}
@@ -823,11 +1045,25 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 );
               }}
             </For>
+            <Show when={matchingSlashHint()}>
+              <button
+                type="button"
+                aria-label="Clear slash command"
+                onClick={() => {
+                  setDraft(stripLeadingSlashCommand(draft()));
+                  setSlashError(null);
+                  composerTextarea?.focus();
+                }}
+                class="rounded-md border border-zinc-800 px-1.5 py-0.5 text-[10.5px] text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+              >
+                Clear
+              </button>
+            </Show>
           </div>
           <Show when={matchingSlashHint()}>
             {(hint) => (
               <span class="truncate font-mono text-[10.5px] text-indigo-300/90">
-                {hint().syntax}
+                {hint().description} · {hint().syntax}
               </span>
             )}
           </Show>
@@ -848,6 +1084,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
 
         <div class="mx-auto max-w-3xl rounded-xl border border-zinc-800 bg-zinc-900/70 focus-within:border-sky-500/60">
           <textarea
+            ref={composerTextarea}
             rows={3}
             disabled={!props.thread || !props.isConnected}
             value={draft()}
@@ -863,7 +1100,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 ? "Waiting for daemon connection…"
                 : props.thread
                   ? `Message ${ENGINE_META[props.thread.preferredEngine].label}… or use /btw, /ask, /fork, /arena`
-                  : "Select a thread to start…"
+                  : (props.projectCount ?? 0) === 0
+                    ? "Create a project to start…"
+                    : "Select a thread to start…"
             }
             class="w-full resize-none bg-transparent px-3.5 pt-3 pb-2 text-[13px] text-zinc-100 placeholder-zinc-500 outline-none disabled:opacity-50"
           />
@@ -879,18 +1118,14 @@ export function ChatTimeline(props: ChatTimelineProps) {
                         return (
                           <button
                             type="button"
+                            title={`Switch thread engine to ${ENGINE_META[eng].label}`}
+                            aria-pressed={active()}
                             disabled={!props.isConnected}
-                            onClick={() =>
-                              props.onSwitchEngine({
-                                engine: eng,
-                                model: t().preferredModel,
-                                effort: t().preferredEffort,
-                              })
-                            }
+                            onClick={() => switchThreadEngine(eng)}
                             class={`rounded-md px-2 py-1 font-mono text-[11px] transition-colors ${
                               active()
                                 ? ENGINE_META[eng].badgeClass
-                                : "border border-transparent text-zinc-500 hover:bg-zinc-800 hover:text-zinc-300"
+                                : "border border-transparent text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
                             }`}
                           >
                             {ENGINE_META[eng].shortLabel}
@@ -898,6 +1133,14 @@ export function ChatTimeline(props: ChatTimelineProps) {
                         );
                       }}
                     </For>
+                    <Show when={t().preferredModel || t().preferredEffort}>
+                      <span
+                        title="Active thread model / effort override"
+                        class="ml-1 hidden truncate rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300 md:inline"
+                      >
+                        {[t().preferredModel, t().preferredEffort].filter(Boolean).join(" · ")}
+                      </span>
+                    </Show>
                   </div>
                 )}
               </Show>

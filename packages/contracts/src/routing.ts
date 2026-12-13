@@ -69,6 +69,9 @@ export interface WorkerRoutingMetadata {
 export interface RoutingSlotPreview {
   readonly slot: RoutingSlot;
   readonly resolved: ExecutionProfile | null;
+  readonly fallbacks: readonly ExecutionProfile[];
+  readonly selectionReason: string;
+  readonly prioritizedDefaultWorker: boolean;
   readonly skipped: readonly SkippedRouteCandidate[];
 }
 
@@ -776,6 +779,30 @@ export function previewProjectRoutingSlots(params: {
   const nowMs = params.nowMs ?? Date.now();
   const emptyFamilies = new Set<ModelFamily>();
 
+  const presetBaseFirstEngine: Record<RoutingPreset, Record<RoutingSlot, EngineId>> = {
+    balanced: {
+      implement: "codex",
+      implement_hard: "claude",
+      visual: "antigravity",
+      review: "claude",
+      explore: "grok",
+    },
+    speed: {
+      implement: "grok",
+      implement_hard: "codex",
+      visual: "antigravity",
+      review: "claude",
+      explore: "grok",
+    },
+    quality: {
+      implement: "claude",
+      implement_hard: "claude",
+      visual: "antigravity",
+      review: "claude",
+      explore: "grok",
+    },
+  };
+
   return ALL_ROUTING_SLOTS.map((slot) => {
     const filtered = filterCandidates({
       candidateIds: policy.slots[slot],
@@ -787,9 +814,38 @@ export function previewProjectRoutingSlots(params: {
       nowMs,
     });
     const ordered = [...filtered.closed, ...filtered.halfOpen];
+    const resolved = ordered[0] ?? null;
+    const fallbacks = ordered.slice(1);
+    const prioritizedDefaultWorker =
+      (slot === "implement" || slot === "implement_hard") &&
+      resolved !== null &&
+      resolved.engine === params.defaultWorkerEngine &&
+      presetBaseFirstEngine[params.preset][slot] !== resolved.engine;
+
+    let selectionReason: string;
+    if (resolved === null) {
+      selectionReason = "No eligible candidate available";
+    } else if (filtered.skipped.length > 0) {
+      const firstSkipped = filtered.skipped[0];
+      selectionReason = firstSkipped
+        ? `Fallback (${firstSkipped.engine}: ${firstSkipped.reason})`
+        : "Fallback candidate";
+    } else if (prioritizedDefaultWorker) {
+      selectionReason = "Default worker preference";
+    } else if (slot === "review") {
+      selectionReason = params.requireIndependentReview
+        ? "Preset default · independent family enforced at spawn"
+        : "Preset default · independent review optional";
+    } else {
+      selectionReason = "Preset default";
+    }
+
     return {
       slot,
-      resolved: ordered[0] ?? null,
+      resolved,
+      fallbacks,
+      selectionReason,
+      prioritizedDefaultWorker,
       skipped: filtered.skipped,
     };
   });

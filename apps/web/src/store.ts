@@ -106,6 +106,7 @@ export interface WorkspaceStoreState {
 export interface WorkspaceStoreCallbacks {
   readonly resubscribe: () => void;
   readonly requestBody: (mid: string) => void;
+  readonly onCommandSettled?: (commandId: string, ok: boolean) => void;
 }
 
 export interface WorkspaceStoreEnv {
@@ -455,6 +456,7 @@ export function createWorkspaceStore(
   const confirmedMessageIds = new Set<string>();
   let pendingThreadSelection: { readonly projectId: string; readonly threadId: string } | null =
     null;
+  const lastSelectedThreadByProject = new Map<string, string>();
 
   function buildThreadSummaryFromState(
     thread: Thread,
@@ -939,8 +941,16 @@ export function createWorkspaceStore(
     ) {
       requestedThread = pendingThreadSelection.threadId;
       pendingThreadSelection = null;
+    } else if (!requestedThread || nextThreads[requestedThread]?.projectId !== snap.projectId) {
+      const remembered = lastSelectedThreadByProject.get(snap.projectId) ?? null;
+      if (remembered && nextThreads[remembered]?.projectId === snap.projectId) {
+        requestedThread = remembered;
+      }
     }
     const nextSelectedThread = pickDefaultThreadId(snap.projectId, nextThreads, requestedThread);
+    if (snap.projectId && nextSelectedThread) {
+      lastSelectedThreadByProject.set(snap.projectId, nextSelectedThread);
+    }
     const nextSelectedArena =
       !isEpochReset &&
       state.selectedArenaId !== null &&
@@ -1133,6 +1143,7 @@ export function createWorkspaceStore(
         setState("lastError", null);
       }
     });
+    callbacks.onCommandSettled?.(frame.commandId, true);
   }
 
   function onCommandError(frame: Extract<ServerFrame, { t: "command.error" }>): void {
@@ -1169,6 +1180,7 @@ export function createWorkspaceStore(
         timestamp: now(),
       });
     });
+    callbacks.onCommandSettled?.(frame.commandId, false);
   }
 
   function applyFrame(frame: ServerFrame): void {
@@ -1248,6 +1260,9 @@ export function createWorkspaceStore(
 
   function selectThread(threadId: string | null): void {
     pendingThreadSelection = null;
+    if (state.projectId && threadId) {
+      lastSelectedThreadByProject.set(state.projectId, threadId);
+    }
     batch(() => {
       setState("selectedThreadId", threadId);
       setState("selectedArenaId", null);
@@ -1259,10 +1274,16 @@ export function createWorkspaceStore(
   }
 
   function selectProject(projectId: string): void {
-    pendingThreadSelection = null;
+    const remembered = lastSelectedThreadByProject.get(projectId) ?? null;
+    const isRememberedLoaded =
+      remembered !== null &&
+      state.loadedProjectId === projectId &&
+      state.threads[remembered]?.projectId === projectId;
+    pendingThreadSelection =
+      remembered !== null && !isRememberedLoaded ? { projectId, threadId: remembered } : null;
     batch(() => {
       setState("projectId", projectId);
-      const nextThread = pickDefaultThreadId(projectId, state.threads, null);
+      const nextThread = pickDefaultThreadId(projectId, state.threads, remembered);
       setState("selectedThreadId", nextThread);
       setState("selectedArenaId", null);
     });

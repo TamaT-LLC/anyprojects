@@ -155,6 +155,22 @@ function makeToolResult(
  *   resolved strictly to `{ projectId, threadId, role, trustLevel, turnId }`.
  * - Agent-supplied `threadId` arguments are NEVER used as caller identity.
  */
+export function validateUdsSocketPathLength(
+  sockPath: string,
+  platform: NodeJS.Platform = process.platform,
+): void {
+  if (platform === "win32") {
+    return;
+  }
+  const maxBytes = platform === "darwin" ? 103 : 107;
+  const byteLength = Buffer.byteLength(sockPath, "utf8");
+  if (byteLength > maxBytes) {
+    throw new Error(
+      `Unix domain socket path exceeds ${platform} sun_path limit (${byteLength} > ${maxBytes} bytes): ${sockPath}. Pass a shorter --data-dir (or ANYPROJECTS_DATA_DIR).`,
+    );
+  }
+}
+
 export class UdsMcpServer {
   readonly sockPath: string;
   private readonly mainDb: MainDb;
@@ -308,6 +324,7 @@ export class UdsMcpServer {
     if (this.server) {
       return;
     }
+    validateUdsSocketPathLength(this.sockPath);
     if (existsSync(this.sockPath)) {
       await rm(this.sockPath, { force: true });
     }

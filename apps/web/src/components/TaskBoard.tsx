@@ -103,6 +103,8 @@ export interface TaskBoardProps {
   readonly isConnected: boolean;
   readonly onSelectThread: (threadId: string) => void;
   readonly onUpdateTaskStatus: (taskId: string, status: TaskStatus) => void;
+  readonly onOpenCoordinatorForTask?: (() => void) | undefined;
+  readonly onOpenThreadDiff?: ((threadId: string) => void) | undefined;
 }
 
 function TaskCard(props: {
@@ -114,6 +116,7 @@ function TaskCard(props: {
   readonly isConnected: boolean;
   readonly onSelectThread: (threadId: string) => void;
   readonly onUpdateTaskStatus: (taskId: string, status: TaskStatus) => void;
+  readonly onOpenThreadDiff?: ((threadId: string) => void) | undefined;
 }) {
   const assignedThread = createMemo(() =>
     props.task.assignedThreadId ? props.threads[props.task.assignedThreadId] : undefined,
@@ -215,14 +218,28 @@ function TaskCard(props: {
         <div class="flex items-center gap-1.5">
           <Show when={props.task.assignedThreadId}>
             {(threadId) => (
-              <button
-                type="button"
-                aria-label={`Jump to thread for ${props.task.title}`}
-                onClick={() => props.onSelectThread(threadId())}
-                class="rounded border border-zinc-700/80 bg-zinc-800/90 px-2 py-0.5 text-[10.5px] font-medium text-zinc-200 transition-colors hover:bg-zinc-700"
-              >
-                Open Thread
-              </button>
+              <>
+                <button
+                  type="button"
+                  aria-label={`Jump to thread for ${props.task.title}`}
+                  onClick={() => props.onSelectThread(threadId())}
+                  class="rounded border border-zinc-700/80 bg-zinc-800/90 px-2 py-0.5 text-[10.5px] font-medium text-zinc-200 transition-colors hover:bg-zinc-700"
+                >
+                  Open Thread
+                </button>
+                <Show when={props.onOpenThreadDiff}>
+                  {(openDiff) => (
+                    <button
+                      type="button"
+                      aria-label={`View diff for ${props.task.title}`}
+                      onClick={() => openDiff()(threadId())}
+                      class="rounded border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 text-[10.5px] font-medium text-sky-300 transition-colors hover:bg-sky-500/20"
+                    >
+                      Diff
+                    </button>
+                  )}
+                </Show>
+              </>
             )}
           </Show>
 
@@ -336,8 +353,23 @@ export function TaskBoard(props: TaskBoardProps) {
       <Show
         when={visibleFlatTasks().length > 0}
         fallback={
-          <div class="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 px-3.5 py-5 text-center text-[12px] text-zinc-500">
-            No tasks tracked yet. Spawn a worker from the Coordinator to populate the board.
+          <div class="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 px-3.5 py-5 text-center space-y-2.5">
+            <p class="text-[12px] leading-relaxed text-zinc-400">
+              No Coordinator-tracked tasks yet. Manually created Worker threads stay in the left
+              sidebar; ask the Coordinator to dispatch tracked tasks onto this board.
+            </p>
+            <Show when={props.onOpenCoordinatorForTask}>
+              {(openCoord) => (
+                <button
+                  type="button"
+                  disabled={!props.isConnected}
+                  onClick={() => openCoord()()}
+                  class="rounded-md bg-sky-600/90 px-3 py-1.5 text-[11.5px] font-medium text-white transition-colors hover:bg-sky-500 disabled:opacity-50"
+                >
+                  Ask Coordinator to Dispatch Task
+                </button>
+              )}
+            </Show>
           </div>
         }
       >
@@ -356,6 +388,7 @@ export function TaskBoard(props: TaskBoardProps) {
                     isConnected={props.isConnected}
                     onSelectThread={props.onSelectThread}
                     onUpdateTaskStatus={props.onUpdateTaskStatus}
+                    onOpenThreadDiff={props.onOpenThreadDiff}
                   />
                 )}
               </For>
@@ -404,6 +437,7 @@ export function TaskBoard(props: TaskBoardProps) {
                               isConnected={props.isConnected}
                               onSelectThread={props.onSelectThread}
                               onUpdateTaskStatus={props.onUpdateTaskStatus}
+                              onOpenThreadDiff={props.onOpenThreadDiff}
                             />
                           )}
                         </For>
