@@ -14,6 +14,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   getContextEntriesByDoc,
   partitionContextProposals,
+  searchProjectContext,
 } from "../src/components/SharedContextPanel.js";
 import { groupTasksByStatus } from "../src/components/TaskBoard.js";
 import { createWorkspaceStore } from "../src/store.js";
@@ -489,4 +490,72 @@ describe("Phase 3 Shared Task Board, Shared Context, Autonomous Guard & WS Comma
 
     client.dispose();
   });
+});
+
+it("keeps the match in the snippet after Unicode expansion", () => {
+  const context = {
+    docs: {
+      goal: {
+        projectId: "p",
+        docName: "goal",
+        version: 1,
+        sections: [
+          { sectionId: "one", heading: "One", body: `${"ﬁ".repeat(200)}同期` },
+          { sectionId: "two", heading: "Two", body: `${"İ".repeat(200)}同期` },
+        ],
+      },
+    },
+    entries: [],
+    proposals: [],
+    overallVersion: 1,
+  } as const;
+  expect(searchProjectContext(context, "同期")).toMatchObject([
+    { id: "one", snippet: expect.stringContaining("同期") },
+    { id: "two", snippet: expect.stringContaining("同期") },
+  ]);
+});
+
+it("finds published notes and sections across scripts without exposing pending proposals", () => {
+  const context = {
+    docs: {
+      architecture: {
+        projectId: "p",
+        docName: "architecture",
+        version: 2,
+        sections: [{ sectionId: "s", heading: "ＡＰＩの設計", body: "モバイルで\nカードを表示" }],
+      },
+    },
+    entries: [
+      {
+        projectId: "p",
+        docName: "decisions",
+        id: "n",
+        authorRole: "user",
+        sourceThreadId: null,
+        title: "表示",
+        body: "確認用のAPIを追加する",
+        versionAdded: 3,
+        createdAt: 3,
+      },
+    ],
+    proposals: [
+      {
+        projectId: "p",
+        workerThreadId: "b",
+        targetDoc: "decisions",
+        id: "proposal",
+        status: "pending",
+        title: "API",
+        body: "未承認",
+        createdAt: 4,
+      },
+    ],
+    overallVersion: 3,
+  } as const;
+  expect(searchProjectContext(context, "  Api ").map((m) => m.id)).toEqual(["s", "n"]);
+  expect(searchProjectContext(context, "ｶｰﾄﾞ")).toMatchObject([
+    { doc: "architecture", id: "s", snippet: "モバイルで カードを表示" },
+  ]);
+  expect(searchProjectContext(context, "未承認")).toEqual([]);
+  expect(searchProjectContext(context, "  ")).toEqual([]);
 });

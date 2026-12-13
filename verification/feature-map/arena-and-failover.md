@@ -1,37 +1,26 @@
-# Arena Split Diff Comparison, Circuit Breaker & Quota Failover
+# Arena previews, summaries, decisions and failover
 
-## Sub-features
+## Start and resume
 
-- `arena-sidebar-list`: Lists project Arenas inside `section[aria-label="Arenas"]` in `LeftSidebar` (`button[data-arena-item]`) with status pills (`running`, `ready`, `adopted`, `discarded`) and competing engine badges.
-- `arena-split-view`: Clicking an Arena opens `ArenaSplitView` inside `<main aria-label="Arena Split Comparison">` with `<header><h1>{arena.title}</h1></header>`, `"← Back to Chat"` button, fairness snapshot metadata (`baseCommit` + `contextVersion`), `"Adoption Strategy"` (`Merge` vs `Create PR`), `"Discard Arena"` button, and side-by-side candidate columns (`article[data-arena-worker-id]`) displaying engine badge, turn status, `finish`/`checkpoint` summary, Shiki-highlighted unified diff (`.ap-diff-line`), and `"Adopt Winner"` button.
-- `quota-failover-banner`: Renders pending `FailoverSuggestion` entries inside `section[aria-label="Failover Suggestions"]` at the top of `ChatTimeline` with `"Switch to <engine> & Continue"` (`AcceptFailover`) and `"Dismiss"` (`DismissFailover`) buttons, or an all-engines rate-limited fallback notice when `suggestedEngine === null`.
-- `engine-circuit-breakers-and-settings`: Displays live circuit states (`Closed`, `Open (Cooldown)`, `Half-Open`) for all 4 engines inside `section[aria-label="Engine Circuit Breakers"]`, alongside a compact `section[aria-label="Project Settings"]` in `RightInspector` with the `"Auto-failover"` toggle and `"Worktree Setup Script"` input (`UpdateProjectSettings`).
+- Open **Compare** (`button[aria-label="Compare approaches"]`) in the composer. A dialog copies the current request. Change it, select two to four distinct engines, and choose whether to request a web preview. A single selection disables **Start comparison**. Cancel leaves the chat draft alone. A successful submission clears only an identical draft. The explicit `/arena` command still works.
+- Open a comparison from **Project progress**, **Inbox**, **Tasks**, or `section[aria-label="Arenas"] button[data-arena-item]`. The sidebar groups closed comparisons under **Past comparisons**.
+- `main[data-arena-view]` identifies the selected comparison. The request discloses the common base commit and context version. **Back to Chat** leaves the comparison. Each version links to its own conversation and **Back to comparison** returns from the conversation.
 
-## How to get to it (user POV)
+## Compare results
 
-1. In `LeftSidebar`, click an Arena under `Arenas (N)` (or start one with `/arena claude,codex <prompt>`).
-2. Compare candidate summaries and syntax-highlighted diffs side-by-side in the Center Pane, choose `Adopt: Merge` or `Adopt: Create PR`, and click `"Adopt Winner"` (or `"Discard Arena"` / `"← Back to Chat"`).
-3. When an engine hits a quota limit, review the amber `"Quota Failover"` banner in the Center Pane and click `"Switch to <engine> & Continue"` (or `"Dismiss"`).
-4. In `RightInspector` (`"Inspector & Permissions"`), inspect `"Engine Circuit Breakers"` pills and configure `"Auto-failover"` or `"Worktree Setup Script"` under `"Project Settings"`.
+1. The harness seeds `arena-seed-01`, **Conference schedule**, with two complete workers. The markup and diffs come from the same [standalone example pages](../bombadil/fixtures/arena). The harness uses the production preview server. No agent CLI or development server is started for a candidate.
+2. Inspect `article[data-arena-worker-id]` under `.ap-arena[data-mode="preview"]`. Each active page has its own `iframe[sandbox="allow-scripts"][referrerpolicy="no-referrer"]`. Save a talk in A and check that B has its own state. Toggle **Sync scroll**, scroll a page, and compare relative positions. Try **Mobile · 390 px**, **Desktop · 1280 px** and **Fit to pane**. Changing modes keeps the current interaction state.
+3. At a workspace width below 756px, switch versions in `fieldset[aria-label="Switch version"]`. Wider workspaces support expansion and, with three or four candidates, the **Left version** and **Right version** selectors. Picking the other side's version swaps sides.
+4. **Summary** includes the worker's report, next steps, warnings, recorded check commands from the latest turn, and file totals. A completed command is labeled **Ran**. Review its output separately. **Code** opens per-worker diffs. The current view is represented by `.ap-arena[data-mode]`.
+5. Without an artifact, review the summary first. **Set up a preview** offers an unsent draft for the worker. Only a user can attach a local server. External addresses, reserved ports and credentials are invalid. On a remote connection, the UI does not request or attach local previews.
 
-## Driving it with harness
+## Confirm or cancel
 
-- **Preconditions**:
-  - Connected to `verification/bombadil/harness-server.mjs` with active project `proj-harness-01`.
-  - Seed fixture includes `arena-seed-01` (`"Arena — Token Validator"`, `claude` vs `codex`, `status: ready`), open circuit on `grok`, and pending failover `failover-seed-01` (`grok` -> `codex`).
-- **Scenario 1 — Arena Split Comparison & Adoption**:
-  1. Click `aside button[data-arena-item]` to open `main[data-arena-view="arena-seed-01"]`.
-  2. Verify at least 2 `article[data-arena-worker-id]` columns render with candidate summaries and Shiki `.ap-diff-line` patches.
-  3. Click `main button[data-arena-adopt]` and confirm `harness-server.mjs` increments `arenas_adopted`, sets `data-arena-status="adopted"`, archives non-winner threads, and disables re-adoption.
-  4. Click `main button[aria-label="Back to Chat"]` to return to the chat timeline.
-- **Scenario 2 — Quota Failover Banner & Project Settings**:
-  1. Locate `[data-failover-id="failover-seed-01"]` inside `section[aria-label="Failover Suggestions"]`.
-  2. Click `button[data-failover-action="accept"]` (or `"dismiss"`), confirming the banner clears (`pendingFailoverCount === 0`) and `failovers_accepted` / `failovers_dismissed` increments.
-  3. Toggle `input[aria-label="Auto-failover"]` in `section[aria-label="Project Settings"]` and confirm `project_settings_updated` increments.
+- `button[data-arena-adopt]` opens a dialog with the worker summary and the **Adoption Strategy** selector. Cancel or press Escape and check that no action was sent. In the isolated harness, confirming with `button[data-confirm-arena="adopt"]` should increment `arenas_adopted` and mark the winning article with `data-arena-winner="true"`. A changed or stale target cannot be confirmed. **Discard Arena** has a separate `button[data-confirm-arena="discard"]`.
+- Close the comparison, change projects or disconnect. The old preview session must be released. Server and client tests also cover subscription scope, session replacement, late replies and timeouts.
+- The Chromium spec checks `exercisesArenaSplitView`, `exercisesLivePreview`, `previewFramesAreIsolated`, `exercisesArenaConfirmation` and `exercisesArenaAdoption`.
 
-## Invariants & Gotchas
+## Usage limits
 
-- **Bombadil properties**: `exercisesArenaSplitView`, `exercisesFailoverBanner`, `threePaneShellIntegrity`, `noJavascriptLinks`, `noNaNOrUndefinedText`, `noConsoleErrors`, `noUncaughtExceptions`.
-- **3-pane shell continuity in Arena mode**: `ArenaSplitView` renders as `<main>` with `<header><h1>{arena.title}</h1></header>` so `hasThreePanes` (`2 asides + 1 main`) and `hasActiveThread` (`main header h1` non-empty) remain true throughout Arena exploration.
-- **Distinct error vs failover dismissal**: Command error banners are marked with `data-command-error="true"` so Failover banner `"Dismiss"` buttons never false-positive `hasCommandError`.
-- **Irreversible adoption idempotency**: Once an Arena is `"adopted"` or `"discarded"`, `"Adopt Winner"` and `"Discard Arena"` disable immediately, and the harness acknowledges duplicate clicks idempotently without emitting errors.
+- The harness seeds a Grok limit and a pending handoff to Codex. Open **Inbox** to inspect `[data-failover-action="accept"]` and `[data-failover-action="dismiss"]`. Confirm that a decision clears the matching suggestion and its pending marker.
+- **Settings & status → General** contains `[aria-label="Auto-failover"]`, the collapsed worktree setup script, and the availability section with `[data-circuit-engine]` and `[data-circuit-state]`. Saved routing changes affect future assignments.

@@ -1,0 +1,219 @@
+import type {
+  ArenaGroup,
+  EngineId,
+  Thread,
+  ThreadDiffPayload,
+  ThreadWorktreeInfo,
+  ToolCallItem,
+  Turn,
+} from "@anyprojects/contracts";
+import { parseSlashCommand } from "./slash-commands.js";
+
+/** Only consume the draft that the user actually sent, regardless of checkbox order. */
+export function matchesArenaDraft(
+  draft: string,
+  input: { prompt: string; engines: readonly EngineId[] },
+) {
+  const parsed = parseSlashCommand(draft);
+  if (parsed.kind === "prompt") return parsed.text === input.prompt;
+  return (
+    parsed.kind === "arena" &&
+    parsed.prompt === input.prompt &&
+    parsed.engines.length === input.engines.length &&
+    parsed.engines.every((engine) => input.engines.includes(engine))
+  );
+}
+
+export type ArenaAdoptionStrategy = "merge" | "pr";
+
+export interface ArenaDiffTotals {
+  readonly fileCount: number;
+  readonly additions: number;
+  readonly deletions: number;
+}
+
+export interface ArenaWorkerEntry {
+  readonly threadId: string;
+  readonly engine: EngineId;
+  readonly thread: Thread | undefined;
+  readonly latestTurn: Turn | undefined;
+  readonly hasActiveTurn: boolean;
+  readonly diff: ThreadDiffPayload | undefined;
+  readonly diffLoading: boolean;
+  readonly diffError: string | null;
+  readonly hasAdoptableWorktree: boolean;
+  readonly isWinner: boolean;
+}
+
+export function computeArenaDiffTotals(diff: ThreadDiffPayload | undefined): ArenaDiffTotals {
+  if (!diff) {
+    return { fileCount: 0, additions: 0, deletions: 0 };
+  }
+  let additions = 0;
+  let deletions = 0;
+  for (const file of diff.files) {
+    additions += file.additions;
+    deletions += file.deletions;
+  }
+  return {
+    fileCount: diff.files.length,
+    additions,
+    deletions,
+  };
+}
+
+export function compareTurnsNewestFirst(a: Turn, b: Turn): number {
+  if (a.ordinal !== undefined && b.ordinal !== undefined && a.ordinal !== b.ordinal) {
+    return b.ordinal - a.ordinal;
+  }
+  if (b.startedAt !== a.startedAt) {
+    return b.startedAt - a.startedAt;
+  }
+  if (a.ordinal !== undefined || b.ordinal !== undefined) {
+    return (b.ordinal ?? -1) - (a.ordinal ?? -1);
+  }
+  return 0;
+}
+
+export function resolveTerminalFetchKey(turn: Turn | undefined): string | null {
+  if (
+    turn !== undefined &&
+    (turn.status === "completed" || turn.status === "failed" || turn.status === "interrupted")
+  ) {
+    return `${turn.id}:${turn.status}`;
+  }
+  return null;
+}
+
+export function isArenaDiffStale(entry: ArenaWorkerEntry, fetchedKey?: string | null): boolean {
+  if (!entry.diff) {
+    return false;
+  }
+  const terminalKey = resolveTerminalFetchKey(entry.latestTurn);
+  if (terminalKey === null) {
+    return false;
+  }
+  if (fetchedKey !== undefined) {
+    return fetchedKey !== terminalKey;
+  }
+  const expectedCheckpoint =
+    entry.latestTurn?.endCheckpointRef ?? entry.thread?.latestCheckpointRef ?? null;
+  if (expectedCheckpoint && entry.diff.headRef !== expectedCheckpoint) {
+    return true;
+  }
+  return false;
+}
+
+export function isArenaAdoptionDisabled(params: {
+  readonly isConnected: boolean;
+  readonly isFinalized: boolean;
+  readonly entry: Pick<ArenaWorkerEntry, "hasActiveTurn" | "hasAdoptableWorktree" | "diff"> & {
+    readonly diffLoading?: boolean;
+    readonly diffError?: string | null;
+    readonly latestTurn?: Turn | undefined;
+    readonly thread?: Pick<Thread, "status"> | undefined;
+  };
+  readonly isDiffStale: boolean;
+}): boolean {
+  const status = params.entry.thread?.status;
+  return (
+    !params.isConnected ||
+    params.isFinalized ||
+    params.entry.hasActiveTurn ||
+    Boolean(params.entry.diffLoading) ||
+    Boolean(params.entry.diffError) ||
+    status === "queued" ||
+    status === "awaiting_permission" ||
+    params.entry.latestTurn === undefined ||
+    params.isDiffStale ||
+    !params.entry.hasAdoptableWorktree ||
+    (params.entry.hasAdoptableWorktree && params.entry.diff === undefined)
+  );
+}
+
+export function buildArenaWorkerEntries(
+  arena: ArenaGroup,
+  threads: Readonly<Record<string, Thread>>,
+  turns: Readonly<Record<string, Turn>>,
+  diffs: Readonly<Record<string, ThreadDiffPayload>>,
+  diffLoading: Readonly<Record<string, boolean>>,
+  worktrees?: Readonly<Record<string, ThreadWorktreeInfo>>,
+  diffError: Readonly<Record<string, string | null>> = {},
+): readonly ArenaWorkerEntry[] {
+  const allTurns = Object.values(turns);
+  return arena.workerThreadIds.map((threadId, idx) => {
+    const thread = threads[threadId];
+    const engine = thread?.preferredEngine ?? arena.engines[idx] ?? "claude";
+    const threadTurns = allTurns
+      .filter((turn) => turn.threadId === threadId)
+      .sort(compareTurnsNewestFirst);
+    const latestTurn = threadTurns[0];
+    const hasActiveTurn = threadTurns.some(
+      (turn) =>
+        turn.status === "requested" || turn.status === "dispatched" || turn.status === "streaming",
+    );
+    const hasAdoptableWorktree = worktrees ? Boolean(worktrees[threadId]?.branchName) : true;
+    return {
+      threadId,
+      engine,
+      thread,
+      latestTurn,
+      hasActiveTurn,
+      diff: diffs[threadId],
+      diffLoading: Boolean(diffLoading[threadId]),
+      diffError: diffError[threadId] ?? null,
+      hasAdoptableWorktree,
+      isWinner: arena.winnerThreadId === threadId,
+    };
+  });
+}
+
+export function outcome(entry: ArenaWorkerEntry) {
+  return (
+    entry.thread?.finishSummary?.trim() ||
+    entry.thread?.latestCheckpointSummary?.trim() ||
+    entry.latestTurn?.errorDetail ||
+    (entry.hasActiveTurn ? "Work is in progress." : "No summary was recorded.")
+  );
+}
+
+/** Reuse the same findings on the result, the summary, and the final decision. */
+export function reviewCautions(entry: ArenaWorkerEntry, checks: readonly ToolCallItem[]) {
+  const findings: { label: string; detail: string }[] = [];
+  if (entry.thread?.conflictThreadIds.length) {
+    findings.push({
+      label: "Conflicts detected",
+      detail: "Another thread changed the same files. Review the overlap before merging.",
+    });
+  }
+  if (entry.latestTurn?.status === "failed" || entry.latestTurn?.status === "interrupted") {
+    findings.push({
+      label: `Run ${entry.latestTurn.status}`,
+      detail: "The latest run did not finish. Some changes may be incomplete.",
+    });
+  }
+  if (checks.some((check) => check.status === "failed")) {
+    findings.push({
+      label: "A check failed",
+      detail: "A check command failed in this run. Review its output in the conversation.",
+    });
+  }
+  if (entry.diff?.truncated) {
+    findings.push({
+      label: "Partial diff",
+      detail:
+        "The diff is too large to display in full. Review the remaining changes in the workspace.",
+    });
+  } else if (
+    entry.diff?.files.length === 0 &&
+    !entry.diffLoading &&
+    !entry.hasActiveTurn &&
+    entry.latestTurn
+  ) {
+    findings.push({
+      label: "No file changes",
+      detail: "No files appear in this diff. A generated preview may be excluded from Git.",
+    });
+  }
+  return findings;
+}

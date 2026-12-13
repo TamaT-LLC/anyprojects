@@ -1,0 +1,354 @@
+import type {
+  ArenaGroup,
+  FailoverSuggestion,
+  Permission,
+  SharedContextProposal,
+  SharedContextState,
+  TaskItem,
+  Thread,
+} from "@anyprojects/contracts";
+import { describe, expect, it } from "vitest";
+import {
+  chatComparisons,
+  contextForProject,
+  groupComparisonTasks,
+  nextProjectAction,
+  projectActivity,
+} from "../src/project-activity.js";
+
+function worker(id: string, status: Thread["status"], overrides: Partial<Thread> = {}): Thread {
+  return {
+    id,
+    title: id,
+    projectId: "a",
+    role: "worker",
+    origin: "spawned",
+    status,
+    preferredEngine: "codex",
+    preferredModel: null,
+    preferredEffort: null,
+    revision: 1,
+    arenaGroupId: null,
+    parentThreadId: null,
+    forkFromSeq: null,
+    remindAt: null,
+    finishSummary: null,
+    finishNextSteps: null,
+    latestCheckpointSummary: null,
+    latestCheckpointRef: null,
+    conflictThreadIds: [],
+    createdAt: 1,
+    updatedAt: 1,
+    ...overrides,
+  };
+}
+
+function task(id: string, status: TaskItem["status"], assignedThreadId: string | null): TaskItem {
+  return {
+    id,
+    status,
+    assignedThreadId,
+    title: id,
+    projectId: "a",
+    arenaGroupId: null,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+}
+
+const permission: Permission = {
+  id: "gate",
+  threadId: "blocked",
+  turnId: "turn",
+  engineGeneration: 1,
+  acpRequestId: "request",
+  toolName: "spawn_worker",
+  toolKind: "mcp",
+  inputSummary: "Review change",
+  trustLevel: "untrusted",
+  status: "pending",
+  createdAt: 1,
+  resolvedAt: null,
+};
+const failover: FailoverSuggestion = {
+  id: "switch",
+  projectId: "a",
+  threadId: "paused",
+  failedEngine: "claude",
+  suggestedEngine: "codex",
+  reason: "quota",
+  status: "pending",
+  createdAt: 1,
+  resolvedAt: null,
+};
+const proposal: SharedContextProposal = {
+  id: "update",
+  projectId: "a",
+  workerThreadId: "review",
+  targetDoc: "decisions",
+  title: "Decision",
+  body: "Use this approach",
+  status: "pending",
+  createdAt: 1,
+};
+const arena: ArenaGroup = {
+  id: "compare",
+  projectId: "a",
+  title: "Compare",
+  prompt: "Implement",
+  baseCommit: "abc",
+  contextVersion: 0,
+  sourceThreadId: "main",
+  sourceSeq: 1,
+  engines: ["claude", "codex"],
+  workerThreadIds: ["one", "two"],
+  status: "ready",
+  winnerThreadId: null,
+  createdAt: 1,
+  updatedAt: 1,
+};
+
+const empty = {
+  projectId: "a",
+  threads: [],
+  tasks: [],
+  arenas: [],
+  proposals: [],
+  failovers: [],
+  permissions: [],
+};
+
+describe("Project progress and inbox", () => {
+  it("counts assignments once, excludes cancelled work, and includes independent side tasks", () => {
+    const activity = projectActivity({
+      ...empty,
+      threads: [
+        worker("main", "running", { role: "coordinator", origin: "primary" }),
+        worker("assigned", "running"),
+        worker("side", "running", { origin: "btw" }),
+        worker("done", "completed"),
+        worker("cancelled", "completed"),
+        worker("later", "reminded"),
+        worker("old", "archived"),
+        worker("empty", "idle"),
+        worker("one", "completed", { origin: "arena", arenaGroupId: "compare" }),
+        worker("two", "completed", { origin: "arena" }),
+      ],
+      tasks: [
+        task("active", "in_progress", "assigned"),
+        task("queue", "queued", null),
+        task("finished", "merged", null),
+        task("ignore", "cancelled", "cancelled"),
+      ],
+    });
+    expect(activity.independent.map((t) => t.id)).toEqual(["side", "done"]);
+    expect(activity.tasks).toHaveLength(3);
+    expect(activity.manualWorkerCount).toBe(3); // includes the idle thread, unlike progress
+    expect(activity).toMatchObject({ inProgress: 2, queued: 1, done: 2, attention: 0 });
+  });
+
+  it("limits chat to two comparisons including any featured action, keeping the full queue", () => {
+    const another = { ...arena, id: "second" };
+    const running = { ...arena, id: "waiting", status: "running" as const };
+    const busy = projectActivity({ ...empty, arenas: [running, arena, another] });
+    expect(chatComparisons(busy, nextProjectAction(busy))).toEqual({
+      visible: [another],
+      total: 3,
+      hasMore: true,
+    });
+    expect(chatComparisons(busy, null).visible).toEqual([arena, another]);
+    expect(busy.comparing).toEqual([running]);
+    expect(busy.ready).toEqual([arena, another]);
+    const gated = projectActivity({
+      ...empty,
+      threads: [worker("blocked", "blocked")],
+      permissions: [permission],
+      arenas: [running, arena],
+    });
+    expect(chatComparisons(gated, nextProjectAction(gated))).toEqual({
+      visible: [arena, running],
+      total: 2,
+      hasMore: false,
+    });
+  });
+
+  it("counts a concrete request once, even when its worker is blocked", () => {
+    const activity = projectActivity({
+      ...empty,
+      threads: [
+        worker("blocked", "blocked"),
+        worker("paused", "failed"),
+        worker("question", "needs_input"),
+        worker("review", "completed"),
+      ],
+      tasks: [
+        task("standalone", "review", "review"),
+        { ...task("variants", "review", null), arenaGroupId: arena.id },
+      ],
+      permissions: [permission, { ...permission, id: "resolved", status: "approved" }],
+      failovers: [failover, { ...failover, id: "old", status: "dismissed" }],
+      arenas: [arena],
+      proposals: [proposal, { ...proposal, id: "closed", status: "accepted" }],
+    });
+    expect(activity.waiting.map((t) => t.id)).toEqual(["question"]);
+    expect(activity.review.map((t) => t.id)).toEqual(["standalone"]);
+    expect(activity.attention).toBe(6);
+    expect(activity.external).toBe(1);
+    expect(activity.permissions).toEqual([permission]);
+  });
+
+  it("isolates other projects, including unresolved permission owners", () => {
+    const activity = projectActivity({
+      projectId: "b",
+      threads: [worker("blocked", "blocked")],
+      tasks: [task("a", "review", "blocked")],
+      arenas: [arena],
+      proposals: [proposal],
+      failovers: [failover],
+      permissions: [permission, { ...permission, threadId: "unloaded" }],
+    });
+    expect(activity.byId.size).toBe(0);
+    expect(activity.tasks).toEqual([]);
+    expect(activity.attention).toBe(0);
+  });
+
+  it("does not show a previous project's goal, notes or proposals during a switch", () => {
+    const context: SharedContextState = {
+      docs: { goal: { projectId: "a", docName: "goal", version: 2, sections: [] } },
+      entries: [
+        {
+          id: "note",
+          projectId: "a",
+          docName: "decisions",
+          authorRole: "user",
+          sourceThreadId: null,
+          title: "A",
+          body: "A",
+          versionAdded: 1,
+          createdAt: 1,
+        },
+      ],
+      proposals: [proposal],
+      overallVersion: 3,
+    };
+    expect(contextForProject(context, "a")).toEqual(context);
+    expect(contextForProject(context, "b")).toEqual({
+      docs: {},
+      entries: [],
+      proposals: [],
+      overallVersion: 0,
+    });
+  });
+});
+
+describe("One next action per project", () => {
+  it("skips the open chat before choosing the next action and only offers each comparison once", () => {
+    const main = worker("main", "needs_input", { role: "coordinator" });
+    const other = worker("other", "needs_input");
+    const activity = projectActivity({ ...empty, threads: [main, other], arenas: [arena] });
+    expect(nextProjectAction(activity, main.id)).toMatchObject({ kind: "input", id: other.id });
+    expect(nextProjectAction(activity, other.id)).toBeNull();
+    const ready = projectActivity({ ...empty, threads: [main], arenas: [arena] });
+    const action = nextProjectAction(ready, main.id);
+    expect(action).toMatchObject({ kind: "comparison", id: arena.id });
+    expect(chatComparisons(ready, action).visible).toEqual([]);
+    expect(chatComparisons(ready, null).visible).toEqual([arena]);
+  });
+
+  it("surfaces only the most actionable outstanding decision", () => {
+    const inbox = {
+      ...empty,
+      threads: [
+        worker("blocked", "blocked"),
+        worker("paused", "failed"),
+        worker("question", "needs_input"),
+        worker("review", "completed"),
+      ],
+      tasks: [task("job", "review", "review")],
+      permissions: [permission],
+      failovers: [failover],
+      proposals: [proposal],
+      arenas: [arena],
+    };
+    const progress = projectActivity(inbox);
+    expect(nextProjectAction(progress, "paused")).toMatchObject({ kind: "limit", id: failover.id });
+    expect(nextProjectAction(progress, "blocked")).toMatchObject({
+      kind: "permission",
+      id: permission.id,
+    });
+    expect(nextProjectAction(progress, "review")).toBeNull();
+    expect(nextProjectAction(progress)).toMatchObject({
+      kind: "permission",
+      label: "1 request needs approval · 1 external",
+    });
+    progress.permissions = [];
+    expect(nextProjectAction(progress)?.kind).toBe("limit");
+    progress.failovers = [];
+    expect(nextProjectAction(progress)).toMatchObject({ kind: "input", id: "question" });
+    progress.waiting = [];
+    expect(nextProjectAction(progress)).toMatchObject({
+      kind: "comparison",
+      id: arena.id,
+      action: "Compare 2 versions",
+    });
+    progress.ready = [];
+    expect(nextProjectAction(progress)).toMatchObject({ kind: "review", id: "review" });
+    progress.review = [];
+    expect(nextProjectAction(progress)?.kind).toBe("context");
+    expect(nextProjectAction(projectActivity(empty))).toBeNull();
+  });
+
+  it.each([2, 3, 4])(
+    "counts %i parallel assignments as one decision, then exposes the adopted PR",
+    (size) => {
+      const workerThreadIds = ["one", "two", "three", "four"].slice(0, size);
+      const group = { ...arena, workerThreadIds };
+      const assignments = workerThreadIds.map((id) => ({
+        ...task(id, "review", id),
+        arenaGroupId: group.id,
+      }));
+      const input = {
+        ...empty,
+        tasks: assignments,
+        threads: workerThreadIds.map((id) =>
+          worker(id, "completed", { origin: "arena", arenaGroupId: group.id }),
+        ),
+      };
+      const running = projectActivity({ ...input, arenas: [{ ...group, status: "running" }] });
+      expect(running).toMatchObject({ attention: 0, inProgress: 1, tasks: [], independent: [] });
+      const ready = projectActivity({ ...input, arenas: [group] });
+      expect(ready).toMatchObject({ attention: 1, inProgress: 0, review: [] });
+      expect(nextProjectAction(ready)?.action).toBe(`Compare ${size} versions`);
+      const adopted = projectActivity({
+        ...input,
+        tasks: assignments.map((job) => (job.id === "one" ? job : { ...job, status: "cancelled" })),
+        arenas: [{ ...group, status: "adopted", winnerThreadId: "one" }],
+      });
+      expect(adopted).toMatchObject({
+        attention: 1,
+        inProgress: 0,
+        ready: [],
+        review: [assignments[0]],
+      });
+      expect(nextProjectAction(adopted)).toMatchObject({ kind: "review", id: "one" });
+    },
+  );
+});
+
+it("uses the same task count before and after the individual comparison tasks arrive", () => {
+  const single = task("normal", "in_progress", "w");
+  const candidates = arena.workerThreadIds.map((id) => ({
+    ...task(id, "review", id),
+    arenaGroupId: arena.id,
+  }));
+  const initial = groupComparisonTasks([single], [arena]);
+  const full = groupComparisonTasks([...candidates, single], [arena]);
+  expect(initial.count).toBe(2);
+  expect(full.count).toBe(initial.count);
+  expect(full.normal).toEqual([single]);
+  expect(full.groups.get(arena.id)).toEqual(candidates);
+  expect(
+    groupComparisonTasks([single, candidates[0] ?? single], [{ ...arena, status: "adopted" }])
+      .groups.size,
+  ).toBe(0);
+});

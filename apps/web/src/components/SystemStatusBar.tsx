@@ -30,11 +30,11 @@ export function SystemStatusBar(props: SystemStatusBarProps) {
           data-remote-supervisor="true"
           class="flex shrink-0 items-center justify-between gap-3 border-b border-amber-500/35 bg-amber-950/45 px-4 py-1.5 text-[12px] text-amber-100"
         >
-          <div class="flex min-w-0 items-center gap-2">
-            <span class="shrink-0 rounded bg-amber-500/25 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-amber-200">
+          <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+            <span class="rounded bg-amber-500/25 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-amber-200">
               Remote Supervisor — Read &amp; Approve/Deny Only
             </span>
-            <span class="truncate text-amber-200/90">
+            <span class="text-amber-200/90 wrap-anywhere">
               {props.remoteDeviceName
                 ? `Paired device: ${props.remoteDeviceName}. Prompts and project changes need a Full-scope token.`
                 : "Prompts and project changes need a Full-scope token."}

@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FORM 26 — Program</title>
+<style>
+  * {box-sizing:border-box}
+  body {margin:auto;color:#22232a;background:#faf9f7;font:14px system-ui,sans-serif;max-width:1080px;padding:0 clamp(18px,5.5vw,56px) 54px}
+  button {cursor:pointer;background:none;border:0;color:inherit;font:inherit}
+  header,nav,article,button {display:flex;align-items:center;gap:10px}
+  header {padding:22px 0;border-bottom:1px solid #25252b25;font-weight:600;font-size:12px}
+  header b {font-weight:850;font-size:20px;letter-spacing:-1px;margin-right:auto}
+  header svg {width:25px;height:25px}
+  h1 {font:normal clamp(35px,8vw,68px)/1.1 Georgia,serif;letter-spacing:-.045em;margin:28px 0 18px}
+  nav {gap:6px;overflow:auto;padding:2px 0 22px}
+  nav button {border-radius:24px;border:1px solid #24232b24;font-size:13px;min-height:34px;padding:0 13px;font-weight:500;white-space:nowrap}
+  article {min-height:97px;padding:18px 0;gap:20px;border-top:1px solid #28263220;align-items:flex-start}
+  time {font-variant-numeric:tabular-nums;font-size:13px;line-height:22px;font-weight:600;letter-spacing:-.02em}
+  h2 {font-size:16px;line-height:1.35;letter-spacing:-.025em;margin:0 0 6px}
+  small {display:block;color:#68686d;font-size:13px}
+  article button {border-radius:24px;justify-content:center;margin-left:auto;min-width:33px;height:33px;border:1px solid #25252b20;padding:0}
+  article em {font-style:normal;display:inline-block;font-size:11px;font-weight:580;background:#dfeee6;color:#205539;padding:3px 7px;border-radius:6px;margin-top:9px}
+  article em[data-topic=Code] {background:#dbebf8;color:#184567}
+  @media(min-width:760px){article {gap:38px}h2{font-size:21px}}
+  @media(max-width:390px){article {gap:10px}nav button{font-size:12px;padding:0 10px}}
+  body {background:#f4f3fb;color:#202036}
+  h1 {font:700 clamp(29px,6.9vw,56px)/1.1 system-ui;letter-spacing:-.055em}
+  main {display:grid;grid-template-columns:repeat(auto-fill,minmax(min(177px,100%),1fr));gap:14px}
+  article {border-radius:15px;overflow:hidden;position:relative;display:block;padding:0;border:1px solid #25252b10;background:white}
+  article div {padding:14px}
+  h2 {font-size:17px;margin:5px 0 7px}
+  article button {position:absolute;right:10px;top:10px;background:#fffffff2}
+  figure {margin:0;background:#bcc6ff;color:#4332bf;overflow:hidden;height:116px;position:relative}
+  figure[data-topic=Code] {background:#ffd5bb;color:#de5c31}
+  article:nth-child(3n) figure {background:#bce4de;color:#137766}
+  article:nth-child(4n) figure {background:#f8c5d9;color:#952d62}
+  figure svg {width:100%;height:100%;transform:rotate(var(--angle))}
+  time {font-size:12px;color:#656473}
+  @media(max-width:405px){main{grid-template-columns:1fr}}
+  article button svg {height:16px;width:16px}
+  article button[aria-pressed=true] svg {fill:currentColor}
+  button[aria-pressed=true] {background:#272829;color:#fff}
+  button[aria-pressed=true] {background:#4a3cd0}
+  button:hover {box-shadow:inset 0 0 0 1px currentColor}
+</style>
+<header>
+  <svg viewBox="0 0 30 30" aria-hidden="true"><path fill="currentColor" d="M0 0h14v14H0zM16 0h14a14 14 0 0 1-14 14zM0 16h14v14A14 14 0 0 1 0 16zM16 16h14a14 14 0 0 1-14 14z"/></svg>
+  <b>FORM ’26</b><span>Tokyo · Jun 18</span>
+</header>
+<h1>Explore sessions</h1>
+<nav aria-label="Talks"></nav>
+<main></main>
+<script>
+  const talks = [
+    ["09:00","Design","A language for motion","Mina Sato"],
+    ["10:00","Code","Designing with data","Leo Park"],
+    ["10:45","Design","The shape of a system","Emi Watanabe"],
+    ["11:30","Code","Tools for small teams","Felix Tan"],
+    ["13:00","Design","Making the invisible clear","Alex Chen"],
+    ["14:15","Code","Type on the web","Sara Patel"],
+    ["15:30","Design","From paper to pixels","Aoi Ishii"],
+    ["16:45","Code","A more open platform","Toru Yamada"],
+    ["17:30","Design","The art of doing less","June Mori"]
+  ];
+  const saved = new Set();
+  const filters = ["All","Design","Code","Saved"];
+  let current = "All";
+  const nav = document.querySelector("nav");
+  const main = document.querySelector("main");
+  for(const filter of filters) {
+    const btn = document.createElement("button");
+    btn.textContent = filter;
+    btn.onclick = () => { current = filter; render(); };
+    nav.append(btn);
+  }
+  function render() {
+    nav.querySelectorAll("button").forEach((btn, i) => {
+      btn.setAttribute("aria-pressed", filters[i] === current);
+    });
+    nav.lastElementChild.textContent = `Saved · ${saved.size}`;
+    main.replaceChildren();
+    talks.forEach(([time,topic,title,speaker],i) => {
+      if (current==="Saved" ? !saved.has(i) : current!=="All" && current!==topic) return;
+      const item = document.createElement("article");
+      item.dataset.index = i;
+      item.innerHTML = `<figure data-topic="${topic}" style="--angle:${i*45}deg">
+          <svg viewBox="-110 -60 220 120" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+            ${Array.from({length:18},(_,j) => `<ellipse cx="0" cy="0" rx="100" ry="28" fill="none" stroke="currentColor" stroke-width="2.6" transform="rotate(${i%2?j*10:j*5}) translate(${i%2?0:45},0)"/>`).join("")}
+          </svg>
+        </figure>
+        <div><time>${time} · ${topic}</time><h2>${title}</h2><small>${speaker}</small></div>
+        <button aria-label="Save ${title}" aria-pressed="${saved.has(i)}">
+          <svg aria-hidden="true" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" fill="none">
+            <path d="M6 3h12v18l-6-4-6 4z"/>
+          </svg>
+        </button>`;
+      item.querySelector("button").onclick = () => {
+        saved.has(i) ? saved.delete(i) : saved.add(i);
+        render();
+        main.querySelector(`[data-index="${i}"] button`)?.focus({preventScroll:true});
+      };
+      main.append(item);
+    });
+    if (!main.childElementCount) main.textContent = "Bookmark a talk to build your schedule.";
+  }
+  render();
+</script>
+</html>

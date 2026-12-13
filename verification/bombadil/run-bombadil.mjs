@@ -2,7 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { startHarnessServer } from "./harness-server.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -84,7 +84,7 @@ function buildWebIntoTempDir(tmpDistDir, wsUrl) {
   }
 }
 
-async function runDoctorChecks(origin) {
+async function runDoctorChecks(origin, distDir) {
   const healthRes = await fetch(new URL("/__harness/health", origin));
   if (healthRes.status !== 200) {
     throw new Error(`Doctor check failed: /__harness/health returned HTTP ${healthRes.status}`);
@@ -101,6 +101,19 @@ async function runDoctorChecks(origin) {
   const rootHtml = await rootRes.text();
   if (!rootHtml.includes('<div id="root">')) {
     throw new Error("Doctor check failed: / did not serve expected SPA index.html");
+  }
+
+  // An HTTP server hides root-relative asset errors that leave the desktop window blank.
+  const renderer = pathToFileURL(path.join(distDir, "index.html"));
+  const bundle = new URL(".", renderer).href;
+  const assets = rootHtml.matchAll(/<(?:script|link)\b[^>]*\s(?:src|href)=["']([^"']+)["']/gi);
+  for (const [, src] of assets) {
+    const url = new URL(src, renderer);
+    if (url.protocol === "file:" && (!url.href.startsWith(bundle) || !fs.existsSync(url))) {
+      throw new Error(
+        `Doctor check failed: desktop renderer cannot resolve ${src} from index.html`,
+      );
+    }
   }
 
   const missingAssetRes = await fetch(new URL("/assets/__doctor_missing_asset__.js", origin));
@@ -250,7 +263,7 @@ async function main() {
   console.log(`[bombadil-harness] building apps/web into ${tmpDistDir}`);
   buildWebIntoTempDir(tmpDistDir, wsOrigin);
 
-  await runDoctorChecks(harness.origin);
+  await runDoctorChecks(harness.origin, tmpDistDir);
   console.log("[bombadil-harness] doctor health checks passed");
 
   const bombadilCmd = resolveBombadilCommand();

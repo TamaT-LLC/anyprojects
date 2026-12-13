@@ -8,7 +8,8 @@ import {
   type TaskStatus,
   type Turn,
 } from "@anyprojects/contracts";
-import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, on, onCleanup, Show } from "solid-js";
+import { matchesArenaDraft } from "./arena-review.js";
 import { type ArenaAdoptionStrategy, ArenaSplitView } from "./components/ArenaSplitView.js";
 import {
   type AppliedEngineConfig,
@@ -60,6 +61,8 @@ import {
 import type { CreateSubscriptionInput } from "./components/SubscriptionsPanel.js";
 import { SystemStatusBar } from "./components/SystemStatusBar.js";
 import type { TaskBoardViewMode } from "./components/TaskBoard.js";
+import { createWorkspacePanels, WorkspaceHeader } from "./components/WorkspaceHeader.js";
+import { contextForProject, projectActivity } from "./project-activity.js";
 import {
   formatConnectionModeLabel,
   isRemoteSupervisorContext,
@@ -128,11 +131,18 @@ export function App() {
   const [rightTab, setRightTab] = createSignal<RightPaneTab>(
     initialSession.rightTab ?? "inspector",
   );
+  const panels = createWorkspacePanels();
+  const [reviewProposals, setReviewProposals] = createSignal(false);
+  const openPanel = (tab: RightPaneTab, proposals = false) => {
+    setReviewProposals(proposals);
+    setRightTab(tab);
+    panels.open("right");
+  };
   const [selectedContextDoc, setSelectedContextDoc] = createSignal<SharedContextDocName>(
     initialSession.selectedContextDoc ?? "goal",
   );
   const [taskViewMode, setTaskViewMode] = createSignal<TaskBoardViewMode>(
-    initialSession.taskViewMode ?? "kanban",
+    initialSession.taskViewMode ?? "list",
   );
   const [taskShowCancelled, setTaskShowCancelled] = createSignal<boolean>(
     initialSession.taskShowCancelled ?? false,
@@ -141,7 +151,9 @@ export function App() {
   const [projectCreateReset, setProjectCreateReset] = createSignal<ProjectCreateResetSignal | null>(
     null,
   );
-  const [focusComposerTick, setFocusComposerTick] = createSignal(0);
+  const [creatingProject, setCreatingProject] = createSignal(false);
+  const [projectCreateError, setProjectCreateError] = createSignal<string>();
+  const [focusThreadId, setFocusThreadId] = createSignal<string>();
   const [pendingEntryCountsByKey, setPendingEntryCountsByKey] = createSignal<
     Record<string, number>
   >({});
@@ -152,9 +164,21 @@ export function App() {
     !initialSession.selectedProjectId,
   );
 
+  const [startingComparison, setStartingComparison] = createSignal(false);
   type PendingDraftSettlement =
     | {
+        readonly kind: "comparison";
+        readonly projectId: string;
+        readonly sourceThreadId: string;
+        readonly prompt: string;
+        readonly draft: string | null;
+        readonly onSettled: ((ok: boolean) => void) | undefined;
+        readonly previous: ReadonlySet<string>;
+      }
+    | {
         readonly kind: "project";
+        readonly projectId: string;
+        readonly primaryThreadId: string;
         readonly submittedName: string;
         readonly submittedPath: string;
       }
@@ -211,6 +235,40 @@ export function App() {
         return;
       }
       pendingDraftSettlements.delete(commandId);
+      if (settlement.kind === "comparison") {
+        setStartingComparison(false);
+        settlement.onSettled?.(ok);
+        const { sourceThreadId, projectId, prompt, previous, draft } = settlement;
+        if (!ok) return;
+        setDraftsByThread((prev) =>
+          prev[sourceThreadId] === draft ? { ...prev, [sourceThreadId]: "" } : prev,
+        );
+        // Only navigate if we are still at the source and the server identified
+        // exactly one new comparison. Never steal focus after project navigation.
+        const created = Object.values(store.state.arenas).filter(
+          (arena) =>
+            !previous.has(arena.id) &&
+            arena.projectId === projectId &&
+            arena.sourceThreadId === sourceThreadId &&
+            arena.prompt === prompt,
+        );
+        if (
+          created.length === 1 &&
+          created[0] &&
+          store.state.projectId === projectId &&
+          store.state.selectedThreadId === sourceThreadId &&
+          !store.state.selectedArenaId
+        ) {
+          panels.close();
+          store.selectArena(created[0].id);
+        }
+        return;
+      }
+      if (settlement.kind === "project") {
+        setCreatingProject(false);
+        if (!ok)
+          setProjectCreateError(store.state.lastError?.message ?? "Unable to create the project.");
+      }
       if (settlement.kind === "contextEntry") {
         setPendingEntryCountsByKey((prev) => {
           const cur = prev[settlement.key] ?? 0;
@@ -242,12 +300,14 @@ export function App() {
         return;
       }
       if (settlement.kind === "project") {
+        store.selectProjectThread(settlement.projectId, settlement.primaryThreadId);
+        panels.close();
         setProjectCreateReset((prev) => ({
           tick: (prev?.tick ?? 0) + 1,
           submittedName: settlement.submittedName,
           submittedPath: settlement.submittedPath,
         }));
-        setFocusComposerTick((n) => n + 1);
+        setFocusThreadId(settlement.primaryThreadId);
       } else if (settlement.kind === "goal") {
         setGoalDraftsByProject((prev) => {
           if (!shouldClearGoalDraftOnAck(prev[settlement.projectId], settlement.submitted)) {
@@ -330,6 +390,16 @@ export function App() {
     const status = wsClient?.status();
     if (status === "disconnected" || status === "reconnecting") {
       for (const [cmdId, settlement] of pendingDraftSettlements.entries()) {
+        if (settlement.kind === "comparison") {
+          setStartingComparison(false);
+          settlement.onSettled?.(false);
+          pendingDraftSettlements.delete(cmdId);
+        }
+        if (settlement.kind === "project") {
+          setCreatingProject(false);
+          setProjectCreateError("Connection lost. Check the project list after reconnecting.");
+          pendingDraftSettlements.delete(cmdId);
+        }
         if (settlement.kind === "contextEntry" || settlement.kind === "setupScript") {
           pendingDraftSettlements.delete(cmdId);
         }
@@ -399,17 +469,44 @@ export function App() {
     return pid ? (pendingSetupScriptCountsByProject()[pid] ?? 0) > 0 : false;
   };
 
+  // Reviewing work should not switch the live chat subscription or its composer.
+  const [reviewTarget, setReviewTarget] = createSignal<string | null>(null);
+  createEffect(
+    on(
+      () => [store.state.projectId, store.state.selectedThreadId],
+      () => setReviewTarget(null),
+    ),
+  );
+  const reviewThread = createMemo(() => {
+    const id = reviewTarget() ?? store.state.selectedThreadId;
+    const thread = id ? store.state.threads[id] : undefined;
+    return thread?.projectId === store.state.projectId ? thread : undefined;
+  });
+  const reviewWorktree = createMemo(() => {
+    const id = reviewThread()?.id;
+    return id ? store.state.worktrees[id] : undefined;
+  });
+  const openThreadDiff = (id: string) => {
+    if (store.state.threads[id]?.projectId !== store.state.projectId) return;
+    setReviewTarget(id);
+    openPanel("diff");
+  };
+
   const currentPrDraft = () => {
     const pid = store.state.projectId;
-    const tid = store.state.selectedThreadId;
+    const tid = reviewThread()?.id;
     if (!pid || !tid) {
       return undefined;
     }
     return prDraftsByKey()[buildPullRequestDraftKey(pid, tid)];
   };
 
+  const projectContext = createMemo(() =>
+    contextForProject(store.state.sharedContext, store.state.projectId),
+  );
+
   const hasUnsavedContextDraft = createMemo(() => {
-    if (isGoalDraftDirty(currentGoalDraft(), store.state.sharedContext.docs.goal?.sections)) {
+    if (isGoalDraftDirty(currentGoalDraft(), projectContext().docs.goal?.sections)) {
       return true;
     }
     if (isArchNewSectionDraftDirty(currentArchNewDraft())) {
@@ -418,7 +515,7 @@ export function App() {
     if (
       isArchEditSectionDraftDirty(
         currentArchEditDraft(),
-        store.state.sharedContext.docs.architecture?.sections,
+        projectContext().docs.architecture?.sections,
       )
     ) {
       return true;
@@ -558,7 +655,7 @@ export function App() {
       return;
     }
     const projects = store.state.projects;
-    if (Object.keys(projects).length === 0) {
+    if (store.state.epoch === null) {
       return;
     }
     setRestoredSavedSelection(true);
@@ -608,23 +705,17 @@ export function App() {
     });
   });
 
-  // Sync liveThreads subscription whenever active project or selected thread changes
-  let lastSubscribedKey = "";
-  createEffect(() => {
-    const connected = wsClient?.status() === "connected";
-    const projectId = store.state.projectId;
-    const selectedThreadId = store.state.selectedThreadId;
-    if (!connected || !projectId) {
-      return;
-    }
-    const liveThreads = selectedThreadId ? [selectedThreadId] : [];
-    const key = `${projectId}:${liveThreads.join(",")}`;
-    if (key === lastSubscribedKey) {
-      return;
-    }
-    lastSubscribedKey = key;
-    wsClient?.setSubscription(projectId, liveThreads, false);
-  });
+  // One path drives both user selection and same-tab restoration. The socket
+  // already subscribes on open and reconnect, so only react to a changed target.
+  createEffect(
+    on(
+      [restoredSavedSelection, () => store.state.projectId, () => store.state.selectedThreadId],
+      ([restored, projectId, threadId]) => {
+        if (!restored || !projectId) return;
+        wsClient?.setSubscription(projectId, threadId ? [threadId] : []);
+      },
+    ),
+  );
 
   const projectsList = createMemo(() =>
     Object.values(store.state.projects).sort((a, b) => a.createdAt - b.createdAt),
@@ -686,12 +777,6 @@ export function App() {
     projectThreads().find((thread) => thread.role === "coordinator"),
   );
 
-  const manualWorkerCount = createMemo(
-    () =>
-      projectThreads().filter((thread) => thread.role === "worker" && thread.status !== "archived")
-        .length,
-  );
-
   const selectedThread = createMemo(() => {
     const tid = store.state.selectedThreadId;
     return tid ? store.state.threads[tid] : undefined;
@@ -705,17 +790,17 @@ export function App() {
   const hasUnsavedPrDraft = createMemo(() =>
     isPrDraftDirty(
       currentPrDraft(),
-      selectedWorktree()?.baseBranch ?? primaryRepository()?.defaultBaseBranch ?? "main",
+      reviewWorktree()?.baseBranch ?? primaryRepository()?.defaultBaseBranch ?? "main",
     ),
   );
 
   const selectedDiff = createMemo(() => {
-    const tid = store.state.selectedThreadId;
+    const tid = reviewThread()?.id;
     return tid ? store.state.diffs[tid] : undefined;
   });
 
   const selectedDiffLoading = createMemo(() => {
-    const tid = store.state.selectedThreadId;
+    const tid = reviewThread()?.id;
     return tid ? Boolean(store.state.diffLoading[tid]) : false;
   });
 
@@ -728,12 +813,12 @@ export function App() {
   });
 
   const selectedPrs = createMemo(() => {
-    const tid = store.state.selectedThreadId;
+    const tid = reviewThread()?.id;
     return tid ? (store.state.prs[tid] ?? []) : [];
   });
 
   const isCreatingPr = createMemo(() => {
-    const tid = store.state.selectedThreadId;
+    const tid = reviewThread()?.id;
     if (!tid) {
       return false;
     }
@@ -773,14 +858,23 @@ export function App() {
 
   const allPermissions = createMemo(() => {
     const pid = store.state.projectId;
-    return Object.values(store.state.permissions).filter((perm) => {
-      if (!pid) {
-        return true;
-      }
-      const thread = store.state.threads[perm.threadId];
-      return !thread || thread.projectId === pid;
-    });
+    if (!pid || pid !== store.state.loadedProjectId) return [];
+    return Object.values(store.state.permissions).filter(
+      (perm) => store.state.threads[perm.threadId]?.projectId === pid,
+    );
   });
+
+  const activity = createMemo(() =>
+    projectActivity({
+      projectId: store.state.projectId,
+      threads: projectThreads(),
+      tasks: projectTasks(),
+      arenas: projectArenas(),
+      permissions: allPermissions(),
+      proposals: projectContext().proposals,
+      failovers: pendingFailovers(),
+    }),
+  );
 
   const pendingPermissionCountByThread = createMemo<Record<string, number>>(() =>
     computePendingPermissionCountsForLoadedProject(
@@ -884,17 +978,18 @@ export function App() {
   };
 
   const handleSelectProject = (projectId: string) => {
+    panels.close();
     store.selectProject(projectId);
-    const tid = store.state.selectedThreadId;
-    lastSubscribedKey = `${projectId}:${tid ?? ""}`;
-    wsClient?.setSubscription(projectId, tid ? [tid] : [], true);
   };
 
   const handleSelectThread = (threadId: string) => {
+    panels.closeOverlay();
     store.selectThread(threadId);
   };
 
   const handleSelectProjectThread = (projectId: string, threadId: string) => {
+    if (store.state.projectId !== projectId) panels.close();
+    else panels.closeOverlay();
     if (store.state.projectId === projectId) {
       if (
         store.state.loadedProjectId === projectId &&
@@ -909,12 +1004,25 @@ export function App() {
       return;
     }
     store.selectProjectThread(projectId, threadId);
-    lastSubscribedKey = `${projectId}:${threadId}`;
-    wsClient?.setSubscription(projectId, [threadId], true);
   };
 
   const handleSelectArena = (arenaId: string) => {
+    panels.close();
     store.selectArena(arenaId);
+  };
+
+  const preparePreview = (threadId: string) => {
+    const current = draftsByThread()[threadId] ?? "";
+    const request =
+      "Please prepare a preview of the actual changes in this workspace using the project’s existing build, a self-contained preview.html, or a preview.png screenshot. Explain anything you couldn’t verify. Ask before installing dependencies or starting a server.";
+    if (!current.includes(request)) {
+      setDraftsByThread((prev) => ({
+        ...prev,
+        [threadId]: current ? `${current}\n\n${request}` : request,
+      }));
+    }
+    handleSelectThread(threadId);
+    setFocusThreadId(threadId);
   };
 
   const handleBackToChat = () => {
@@ -927,10 +1035,11 @@ export function App() {
     } else {
       handleSelectProject(projectId);
     }
-    setRightTab("inspector");
+    openPanel("inspector");
   };
 
   const handleOpenCoordinatorForTask = () => {
+    panels.close();
     const coord = coordinatorThread();
     if (coord) {
       store.selectThread(coord.id);
@@ -942,8 +1051,8 @@ export function App() {
         }
         return { ...prev, [coord.id]: next };
       });
+      setFocusThreadId(coord.id);
     }
-    setFocusComposerTick((n) => n + 1);
   };
 
   const handleCreateProject = (input: {
@@ -953,22 +1062,26 @@ export function App() {
     readonly defaultCoordinatorEngine: EngineId;
     readonly defaultWorkerEngine: EngineId;
   }) => {
+    if (creatingProject()) return { sent: false };
+    setProjectCreateError(undefined);
     const created = wsClient?.createProject(input);
     if (created?.sent) {
+      setCreatingProject(true);
       pendingDraftSettlements.set(created.commandId, {
         kind: "project",
+        projectId: created.projectId,
+        primaryThreadId: created.primaryThreadId,
         submittedName: input.name,
         submittedPath: input.rootPath,
       });
-      store.selectProject(created.projectId);
-      store.selectThread(created.primaryThreadId);
-      lastSubscribedKey = `${created.projectId}:${created.primaryThreadId}`;
-      wsClient?.setSubscription(created.projectId, [created.primaryThreadId], true);
+    } else {
+      setProjectCreateError("Unable to send. Check your connection and try again.");
     }
     return created;
   };
 
   const handleCreateThread = (input: CreateWorkerThreadInput) => {
+    panels.closeOverlay();
     const projectId = store.state.projectId;
     if (!projectId) {
       return;
@@ -985,6 +1098,7 @@ export function App() {
     });
     if (created?.sent) {
       store.selectThread(created.threadId);
+      setFocusThreadId(created.threadId);
     }
   };
 
@@ -1035,7 +1149,7 @@ export function App() {
   };
 
   const handleRequestDiff = () => {
-    const threadId = store.state.selectedThreadId;
+    const threadId = reviewThread()?.id;
     if (!threadId) {
       return;
     }
@@ -1078,22 +1192,41 @@ export function App() {
     });
   };
 
-  const handleStartArena = (input: ArenaSlashSubmitInput) => {
+  const handleStartArena = (input: ArenaSlashSubmitInput, onSettled?: (ok: boolean) => void) => {
     const projectId = store.state.projectId;
     const sourceThreadId = store.state.selectedThreadId ?? coordinatorThread()?.id;
-    if (!projectId || !sourceThreadId) {
+    if (!projectId || !sourceThreadId || startingComparison()) {
+      onSettled?.(false);
       return;
     }
     const promptChars = Array.from(input.prompt);
     const shortTitle =
       promptChars.length > 48 ? `${promptChars.slice(0, 48).join("").trim()}…` : input.prompt;
-    wsClient?.startArena({
+    const prompt = input.requestPreview
+      ? `${input.prompt}\n\nFor web changes, leave a preview of the actual result in the existing static build output, a standalone preview.html or a preview.png screenshot. Summarize checks and anything unverified. Ask before installing dependencies or starting a server.`
+      : input.prompt;
+    const draft = currentThreadDraft();
+    const res = wsClient?.startArena({
       projectId,
       sourceThreadId,
-      title: `Arena: ${shortTitle}`,
-      prompt: input.prompt,
+      title: shortTitle,
+      prompt,
       engines: input.engines,
     });
+    if (res?.sent) {
+      setStartingComparison(true);
+      pendingDraftSettlements.set(res.commandId, {
+        kind: "comparison",
+        projectId,
+        sourceThreadId,
+        prompt,
+        draft: matchesArenaDraft(draft, input) ? draft : null,
+        onSettled,
+        previous: new Set(Object.keys(store.state.arenas)),
+      });
+    } else {
+      onSettled?.(false);
+    }
   };
 
   const handleAdoptArenaWinner = (
@@ -1105,7 +1238,7 @@ export function App() {
     if (!projectId) {
       return;
     }
-    wsClient?.adoptArenaWinner({
+    return wsClient?.adoptArenaWinner({
       projectId,
       arenaGroupId,
       winnerThreadId,
@@ -1118,7 +1251,7 @@ export function App() {
     if (!projectId) {
       return;
     }
-    wsClient?.discardArena({
+    return wsClient?.discardArena({
       projectId,
       arenaGroupId,
     });
@@ -1210,7 +1343,7 @@ export function App() {
 
   const handleCreatePullRequest = (input: CreatePullRequestFormInput) => {
     const projectId = store.state.projectId;
-    const threadId = store.state.selectedThreadId;
+    const threadId = reviewThread()?.id;
     if (!projectId || !threadId) {
       return;
     }
@@ -1376,7 +1509,7 @@ export function App() {
   return (
     <div
       data-pending-failover-ids={projectPendingFailoverIds()}
-      class="flex h-screen w-screen flex-col overflow-hidden bg-zinc-950 text-zinc-100"
+      class="ap-root flex w-full flex-col overflow-hidden text-zinc-100"
     >
       <SystemStatusBar
         isRemoteSupervisor={isRemoteSupervisor()}
@@ -1390,8 +1523,22 @@ export function App() {
           wsClient?.forceInterruptAndDrain({ reason: "Forced by user from drain banner" })
         }
       />
-      <div class="flex min-h-0 w-full flex-1 overflow-hidden">
+      <div class="ap-workspace" inert={!!pendingAuthGate()} data-details-open={panels.right()}>
+        <Show when={panels.overlay()}>
+          <button
+            type="button"
+            aria-label="Close overlay"
+            class="ap-backdrop"
+            tabindex="-1"
+            onClick={panels.close}
+          />
+        </Show>
         <LeftSidebar
+          visible={panels.left()}
+          onClose={panels.toggleLeft}
+          onOpenPanel={openPanel}
+          canEdit={!isRemoteSupervisor()}
+          unsavedSettings={currentSetupScriptDraft() !== undefined}
           connectionStatus={wsClient.status()}
           projects={projectsList()}
           activeProjectId={store.state.projectId}
@@ -1402,15 +1549,15 @@ export function App() {
           arenas={projectArenas()}
           selectedThreadId={store.state.selectedThreadId}
           selectedArenaId={store.state.selectedArenaId}
-          inboxPendingCount={store.state.inboxPendingCount}
           pendingPermissionCountByThread={pendingPermissionCountByThread()}
           conflictsByThread={store.state.conflicts}
           worktreesByThread={store.state.worktrees}
           isConnected={isConnected()}
           openNewProjectTick={openNewProjectTick()}
           projectCreateReset={projectCreateReset()}
+          creatingProject={creatingProject()}
+          projectCreateError={projectCreateError()}
           onSelectProject={handleSelectProject}
-          onSelectThread={handleSelectThread}
           onSelectProjectThread={handleSelectProjectThread}
           onSelectPermissionTarget={handleSelectPermissionTarget}
           onSelectArena={handleSelectArena}
@@ -1420,94 +1567,144 @@ export function App() {
           subscriptions={projectSubscriptions()}
           connectionModeLabel={connectionModeLabel()}
           isDraining={isDraining()}
-          onOpenSubscriptions={() => setRightTab("subs")}
+          onOpenSubscriptions={() => openPanel("subs")}
         />
 
-        <Show
-          when={selectedArena()}
-          fallback={
-            <ChatTimeline
-              projectName={activeProject()?.name}
-              projectCount={projectsList().length}
-              worktreeBranch={selectedWorktree()?.branchName ?? undefined}
-              thread={selectedThread()}
-              threads={store.state.threads}
-              activeTurn={activeTurn()}
-              itemIds={activeTimelineIds()}
-              items={store.state.items}
-              pendingMessageIds={pendingMessageIds()}
-              safeMode={store.state.safeMode}
-              engineCircuits={store.state.engineCircuits}
-              circuitNowMs={store.circuitNowMs()}
-              pendingFailovers={pendingFailovers()}
-              inboxPendingCount={store.state.inboxPendingCount}
-              autonomousPaused={store.state.autonomousPaused}
-              autonomousTurnsSinceUser={store.state.autonomousTurnsSinceUser}
-              autonomousPauseReason={store.state.autonomousPauseReason}
-              lastError={store.state.lastError}
-              isConnected={isConnected()}
-              focusComposerTick={focusComposerTick()}
-              onRequestCreateProject={() => setOpenNewProjectTick((n) => n + 1)}
-              draft={currentThreadDraft()}
-              onDraftChange={handleDraftChange}
-              modelDraftsByKey={modelDraftsByKey()}
-              onModelDraftChange={(key, next) => {
-                setModelDraftsByKey((prev) => {
-                  if (next === null) {
-                    if (!(key in prev)) {
-                      return prev;
-                    }
-                    const copy = { ...prev };
-                    delete copy[key];
-                    return copy;
-                  }
-                  return { ...prev, [key]: next };
-                });
-              }}
-              appliedConfigByKey={appliedConfigByKey()}
-              onAppliedConfigChange={(key, next) => {
-                setAppliedConfigByKey((prev) => ({ ...prev, [key]: next }));
-              }}
-              onSendPrompt={handleSendPrompt}
-              onBtwRequested={handleBtwRequested}
-              onForkThread={handleForkThread}
-              onStartArena={handleStartArena}
-              onAcceptFailover={handleAcceptFailover}
-              onDismissFailover={handleDismissFailover}
-              onCancelTurn={handleCancelTurn}
-              onSwitchEngine={handleSwitchEngine}
-              onSelectThread={handleSelectThread}
-              onResumeAutonomousLoop={handleResumeAutonomousLoop}
-              onDismissError={() => store.clearError()}
-              canControlThread={canControlThread()}
-              composerBlockedReason={composerBlockedReason()}
-            />
-          }
+        <main
+          class="ap-main"
+          inert={panels.overlay()}
+          aria-label={selectedArena() ? "Arena Split Comparison" : "Project chat"}
+          data-thread-id={selectedThread()?.id}
+          data-arena-view={selectedArena()?.id}
+          data-arena-status={selectedArena()?.status}
         >
-          {(arena) => (
-            <ArenaSplitView
-              arena={arena()}
-              threads={store.state.threads}
-              turns={store.state.turns}
-              diffs={store.state.diffs}
-              diffLoading={store.state.diffLoading}
-              diffError={store.state.diffError}
-              diffReceivedCount={store.state.diffReceivedCount}
-              worktrees={store.state.worktrees}
-              safeMode={store.state.safeMode}
-              lastError={store.state.lastError}
-              isConnected={isConnected()}
-              onBackToChat={handleBackToChat}
-              onSelectThread={handleSelectThread}
-              onRequestDiff={handleRequestDiffForThread}
-              onAdoptWinner={handleAdoptArenaWinner}
-              onDiscardArena={handleDiscardArena}
-              onDismissError={() => store.clearError()}
-            />
-          )}
-        </Show>
-
+          <WorkspaceHeader
+            panels={panels}
+            projectGoal={projectContext().docs.goal?.sections[0]}
+            onOpenGoal={() => {
+              setSelectedContextDoc("goal");
+              openPanel("context");
+            }}
+            projectName={activeProject()?.name}
+            thread={selectedThread()}
+            coordinator={coordinatorThread()}
+            arenaTitle={selectedArena()?.title}
+            tab={rightTab()}
+            attention={activity().attention}
+            connected={isConnected()}
+            unsavedContext={hasUnsavedContextDraft()}
+            unsavedPr={hasUnsavedPrDraft()}
+            conflicts={selectedConflicts().length > 0}
+            onOpenPanel={openPanel}
+            onSelectThread={handleSelectThread}
+          />
+          <Show
+            when={selectedArena()}
+            fallback={
+              <ChatTimeline
+                activity={activity()}
+                onOpenPanel={openPanel}
+                onSelectArena={handleSelectArena}
+                onOpenDiff={openThreadDiff}
+                startingComparison={startingComparison()}
+                showApprovalNotice={!panels.right()}
+                onReconnect={() => wsClient?.connect()}
+                projectCount={projectsList().length}
+                worktreeBranch={selectedWorktree()?.branchName ?? undefined}
+                thread={selectedThread()}
+                threads={store.state.threads}
+                activeTurn={activeTurn()}
+                itemIds={activeTimelineIds()}
+                items={store.state.items}
+                pendingMessageIds={pendingMessageIds()}
+                safeMode={store.state.safeMode}
+                engineCircuits={store.state.engineCircuits}
+                circuitNowMs={store.circuitNowMs()}
+                autonomousPaused={store.state.autonomousPaused}
+                autonomousTurnsSinceUser={store.state.autonomousTurnsSinceUser}
+                autonomousPauseReason={store.state.autonomousPauseReason}
+                lastError={store.state.lastError}
+                isConnected={isConnected()}
+                focusComposer={!!focusThreadId() && focusThreadId() === selectedThread()?.id}
+                onComposerFocused={() => setFocusThreadId(undefined)}
+                hasProjectGoal={!!projectContext().docs.goal?.sections.length}
+                loadingProject={
+                  !!store.state.projectId && store.state.loadedProjectId !== store.state.projectId
+                }
+                onRequestCreateProject={() => setOpenNewProjectTick((n) => n + 1)}
+                draft={currentThreadDraft()}
+                onDraftChange={handleDraftChange}
+                modelDraftsByKey={modelDraftsByKey()}
+                onModelDraftChange={(key, next) => {
+                  setModelDraftsByKey((prev) => {
+                    if (next === null) {
+                      if (!(key in prev)) {
+                        return prev;
+                      }
+                      const copy = { ...prev };
+                      delete copy[key];
+                      return copy;
+                    }
+                    return { ...prev, [key]: next };
+                  });
+                }}
+                appliedConfigByKey={appliedConfigByKey()}
+                onAppliedConfigChange={(key, next) => {
+                  setAppliedConfigByKey((prev) => ({ ...prev, [key]: next }));
+                }}
+                onSendPrompt={handleSendPrompt}
+                onBtwRequested={handleBtwRequested}
+                onForkThread={handleForkThread}
+                onStartArena={handleStartArena}
+                onCancelTurn={handleCancelTurn}
+                onSwitchEngine={handleSwitchEngine}
+                onSelectThread={handleSelectThread}
+                onResumeAutonomousLoop={handleResumeAutonomousLoop}
+                onDismissError={() => store.clearError()}
+                canControlThread={canControlThread()}
+                composerBlockedReason={composerBlockedReason()}
+              />
+            }
+          >
+            {(arena) => (
+              <ArenaSplitView
+                arena={arena()}
+                threads={store.state.threads}
+                turns={store.state.turns}
+                diffs={store.state.diffs}
+                diffLoading={store.state.diffLoading}
+                diffError={store.state.diffError}
+                diffReceivedCount={store.state.diffReceivedCount}
+                worktrees={store.state.worktrees}
+                safeMode={store.state.safeMode}
+                lastError={store.state.lastError}
+                isConnected={isConnected()}
+                canManage={store.isCommandAllowed("AdoptArenaWinner")}
+                items={store.state.items}
+                canPreview={wsClient?.canPreview() ?? false}
+                observePreviews={(id, receive) =>
+                  wsClient?.observePreviews(id, receive) ?? (() => {})
+                }
+                wsUrl={wsClient?.wsUrl ?? ""}
+                onOpenInbox={() => openPanel("inspector")}
+                onPreparePreview={preparePreview}
+                onBackToChat={handleBackToChat}
+                onSelectThread={handleSelectThread}
+                onRequestDiff={handleRequestDiffForThread}
+                onAdoptWinner={handleAdoptArenaWinner}
+                onDiscardArena={handleDiscardArena}
+                onDismissError={() => store.clearError()}
+              />
+            )}
+          </Show>
+        </main>
         <RightInspector
+          visible={panels.right()}
+          onClose={panels.close}
+          activity={activity()}
+          onSelectArena={handleSelectArena}
+          onAcceptFailover={handleAcceptFailover}
+          onDismissFailover={handleDismissFailover}
           connectionStatus={wsClient.status()}
           reconnectAttempt={wsClient.reconnectAttempt()}
           wsUrl={wsClient.wsUrl}
@@ -1519,13 +1716,17 @@ export function App() {
           threads={store.state.threads}
           permissions={allPermissions()}
           tasks={projectTasks()}
-          sharedContext={store.state.sharedContext}
+          sharedContext={projectContext()}
           engineCircuits={store.state.engineCircuits}
           circuitNowMs={store.circuitNowMs()}
           inboxPendingCount={store.state.inboxPendingCount}
           autonomousPaused={store.state.autonomousPaused}
           autonomousTurnsSinceUser={store.state.autonomousTurnsSinceUser}
           worktree={selectedWorktree()}
+          reviewThread={reviewThread()}
+          reviewWorktree={reviewWorktree()}
+          onOpenThreadDiff={openThreadDiff}
+          diffError={store.state.diffError[reviewThread()?.id ?? ""]}
           diff={selectedDiff()}
           diffLoading={selectedDiffLoading()}
           conflicts={selectedConflicts()}
@@ -1535,8 +1736,10 @@ export function App() {
           defaultBaseBranch={primaryRepository()?.defaultBaseBranch ?? "main"}
           isConnected={isConnected()}
           isCreatingPr={isCreatingPr()}
+          reviewProposals={reviewProposals()}
+          onToggleProposals={() => openPanel("context", !reviewProposals())}
           activeTab={rightTab()}
-          onActiveTabChange={setRightTab}
+          onActiveTabChange={openPanel}
           selectedContextDoc={selectedContextDoc()}
           onSelectedContextDocChange={setSelectedContextDoc}
           goalDraft={currentGoalDraft()}
@@ -1557,7 +1760,7 @@ export function App() {
           onTaskViewModeChange={setTaskViewMode}
           taskShowCancelled={taskShowCancelled()}
           onTaskShowCancelledChange={setTaskShowCancelled}
-          manualWorkerCount={manualWorkerCount()}
+          manualWorkerCount={activity().manualWorkerCount}
           hasUnsavedContextDraft={hasUnsavedContextDraft()}
           hasUnsavedPrDraft={hasUnsavedPrDraft()}
           onSelectThread={handleSelectThread}

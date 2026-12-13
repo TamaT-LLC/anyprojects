@@ -18,6 +18,11 @@ import {
 import { batch, createSignal } from "solid-js";
 import { ulid } from "ulid";
 import {
+  isLocalPreviewConnection,
+  isPreviewResult,
+  type ObservePreviews,
+} from "./arena-preview.js";
+import {
   appendPairingTokenToWsUrl,
   consumePairingTokenFromWindow,
   isLoopbackHostname,
@@ -109,6 +114,16 @@ function isServerFrame(value: unknown): value is ServerFrame {
     return false;
   }
   const obj = value as { t?: unknown; requestId?: unknown };
+  if (obj.t === "arenaPreview") {
+    const frame = value as { arenaId?: unknown; previews?: unknown };
+    return (
+      typeof obj.requestId === "string" &&
+      typeof frame.arenaId === "string" &&
+      Array.isArray(frame.previews) &&
+      frame.previews.length <= 4 &&
+      frame.previews.every(isPreviewResult)
+    );
+  }
   if (obj.t === "diff") {
     return obj.requestId === undefined || typeof obj.requestId === "string";
   }
@@ -211,7 +226,13 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
           ? [store.state.selectedThreadId]
           : [];
 
-    if (!forceFullSnapshot && store.state.epoch !== null) {
+    // seq belongs to the loaded project. Never reuse it for a different project,
+    // including reconnects while a project switch is outstanding.
+    if (
+      !forceFullSnapshot &&
+      store.state.epoch !== null &&
+      store.state.loadedProjectId === projectId
+    ) {
       return {
         t: "subscribe",
         projectId,
@@ -237,15 +258,54 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     liveThreads: readonly string[],
     forceFullSnapshot = false,
   ): void {
+    const previous = activeProjectId || store.state.loadedProjectId;
+    if (previous !== projectId) forgetPreview(true);
     activeProjectId = projectId;
     activeLiveThreads = [...liveThreads];
-    sendSubscribe(forceFullSnapshot);
+    sendSubscribe(forceFullSnapshot || previous !== projectId);
   }
 
   function setLiveThreads(liveThreads: readonly string[]): void {
     activeLiveThreads = [...liveThreads];
     sendSubscribe(false);
   }
+
+  const localEndpoint = isLocalPreviewConnection(
+    wsUrl,
+    typeof window === "undefined" ? undefined : window.location,
+  );
+  const canPreview = () => localEndpoint && store.state.authContext.mode === "local";
+  let preview: {
+    requestId: string;
+    arenaId: string;
+    receive: Parameters<ObservePreviews>[1];
+    timer: ReturnType<typeof setTimeout>;
+  } | null = null;
+
+  function forgetPreview(release: boolean): void {
+    if (preview === null) return;
+    clearTimeout(preview.timer);
+    if (release) sendFrame({ t: "releaseArenaPreview", requestId: preview.requestId });
+    preview = null;
+  }
+
+  const observePreviews: ObservePreviews = (arenaId, receive) => {
+    forgetPreview(true);
+    const requestId = ulid();
+    if (!canPreview() || !sendFrame({ t: "requestArenaPreview", arenaId, requestId })) {
+      receive([]);
+      return () => {};
+    }
+    const timer = setTimeout(() => {
+      if (preview?.requestId !== requestId) return;
+      forgetPreview(true);
+      receive([]);
+    }, 8000);
+    preview = { requestId, arenaId, receive, timer };
+    return () => {
+      if (preview?.requestId === requestId) forgetPreview(true);
+    };
+  };
 
   function requestBody(mid: string): boolean {
     return sendFrame({ t: "requestBody", mid });
@@ -327,6 +387,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
 
     batch(() => {
       setStatus(reconnectAttempt() > 0 ? "reconnecting" : "connecting");
+      forgetPreview(false);
       latestDiffRequestIdByThread.clear();
       clearAllDiffTimers();
       store.clearDiffLoading();
@@ -339,10 +400,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       if (socket !== ws || disposed) {
         return;
       }
+      sendSubscribe(false);
       setStatus("connected");
       setReconnectAttempt(0);
       setAuthState("ok");
-      sendSubscribe(false);
     };
 
     ws.onmessage = (ev: MessageEvent) => {
@@ -359,6 +420,26 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         return;
       }
       if (!isServerFrame(parsed)) {
+        return;
+      }
+      // A late snapshot for a previous selection must not select that project
+      // again and trigger another subscription. The initial default is unscoped.
+      if (
+        parsed.t === "snapshot" &&
+        activeProjectId &&
+        parsed.state.projectId !== activeProjectId
+      ) {
+        return;
+      }
+      if (parsed.t === "arenaPreview") {
+        if (
+          preview?.requestId === parsed.requestId &&
+          preview.arenaId === parsed.arenaId &&
+          canPreview()
+        ) {
+          clearTimeout(preview.timer);
+          preview.receive(parsed.previews);
+        }
         return;
       }
       if (parsed.t === "diff") {
@@ -381,6 +462,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         return;
       }
       socket = null;
+      forgetPreview(false);
       latestDiffRequestIdByThread.clear();
       clearAllDiffTimers();
       store.clearDiffLoading();
@@ -448,6 +530,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     }
     batch(() => {
       setStatus("disconnected");
+      forgetPreview(false);
       latestDiffRequestIdByThread.clear();
       clearAllDiffTimers();
       store.clearDiffLoading();
@@ -525,10 +608,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     const commandId = ulid();
     store.trackPendingCommand({ commandId, type: "CreateProject" });
     const res = sendCommand(payload, commandId);
-    if (res.sent) {
-      activeProjectId = projectId;
-      activeLiveThreads = [primaryThreadId];
-    }
+    // The workspace selects the new project only after command.ack.
     return { ...res, projectId, repoId, primaryThreadId };
   }
 
@@ -1294,6 +1374,8 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     resubscribe,
     requestBody,
     requestDiff,
+    canPreview,
+    observePreviews,
     sendCommand,
     createProject,
     createThread,

@@ -6,7 +6,7 @@
 
 1. **[01-product-spec.md](./01-product-spec.md) — プロダクト・機能・UI 仕様書**
    - コア体験（Coordinator × Worker、`/btw`、`/fork` Arena、Reminders、Quota Handoff、Subscriptions）
-   - 3ペイン UI 構成とインタラクション仕様
+   - メイン会話、進捗・承認、資料検索、[Arena での成果物の比較](./01-product-spec.md#35-arena-での成果物の比較)、差分レビュー
    - セキュリティ境界（Untrusted トリガー隔離、Tailscale ペアリング権限）
 2. **[02-backend-and-data-spec.md](./02-backend-and-data-spec.md) — バックエンド・プロセストポロジ・SQLite データ仕様書**
    - macOS `launchd` 独立デーモン、ネイティブ lifeline `process-shim`、起動時7ステップリカバリ
@@ -14,6 +14,7 @@
    - SQLite 全テーブル DDL とイベントバージョニング
    - 一時 `GIT_INDEX_FILE` による不可視 Git Checkpoint Ref と `git merge-tree` 競合検知
    - `coordinator_inbox` スケジューラと Shared Context 構造化更新仕様
+   - [ローカル限定のプレビュー配信](./02-backend-and-data-spec.md#6-arena-プレビューの配信) とファイル読み取り境界
 3. **[03-acp-mcp-protocol-spec.md](./03-acp-mcp-protocol-spec.md) — ACP アダプタ・内蔵 MCP・プロンプト合成仕様書**
    - 4エンジン（Claude / Codex / Antigravity / Grok）の実測 Capability マトリクスと起動規約
    - トランスポート層 `_` 拡張フィルタ仕様

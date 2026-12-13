@@ -19,9 +19,11 @@
   * `{ t: "stream", mid, off, text }`: クライアントが `liveThreads` で購読宣言している表示中スレッドの進行中メッセージにのみ配信する。非表示 Worker の稼働プレビューは 1Hz の軽量サマリ更新のみとする。
   * `{ t: "stream.reset", mid, text }`: 表示スレッド切替時や一時切断からの delta catch-up 再接続時に、進行中メッセージの最新全文を一発で同期する（複雑な途中 offset 再開分岐を持たない）。
   * `{ t: "body", mid, text }`: 万一クライアント側で `text.length !== len` が発生した際の自己修復レスポンス。
+  * `{ t: "arenaPreview", requestId, arenaId, previews }` で各案の `threadId` と `kind` を返す。`site`・`image` のときは一時 URL、入口の相対パス `entry`、更新時刻 `modifiedAt` を含む。`unavailable` のときは `reason` で Worktree なし、ビルド待ち、成果物なし、読み取り不可を区別する。
 * **Client -> Server (`ClientFrame`)**:
   * `{ t: "subscribe", projectId, epoch?, lastSeq?, liveThreads }`
   * `{ t: "requestBody", mid }`
+  * `{ t: "requestArenaPreview", requestId, arenaId }` と `{ t: "releaseArenaPreview", requestId }` はローカル限定の一時的な要求。遅れて届いた古い応答・解放要求は無視する。
   * `{ t: "command", commandId, payload }`（ユーザー発話時はクライアント生成の ULID をそのまま正式 `messageId` 兼冪等キーとして渡す）
 
 ---
@@ -41,6 +43,12 @@
   * `items[id].text.length !== len` の場合のみ `requestBody(id)` で修復を要求。
   * 一致している通常時は **`text` に一切触れず `setStore("items", id, "status", "complete")` のみを実行**する。DOM のテキストノードが差し替わらないため、確定時の二重表示やスクロールジャンプが原理的に起きない。
 * **非表示タブ最適化**: `document.hidden` 中は WebSocket 受信データを plain Map に文字列連結するだけで止め、`requestAnimationFrame`（または `visibilitychange` 復帰時）に1回だけ `setStore` へ反映する。
+* **プロジェクトの切り替え**は、保存した選択の復元とユーザー操作で同じ購読処理を通す。他プロジェクトの `lastSeq` は使わず、切り替え中の再接続でも新しいスナップショットを要求する。後から届いた旧プロジェクトのスナップショットで現在の選択を巻き戻さない。
+* **差分レビュー**では対象スレッドに `requestDiff` を送り、会話の `liveThreads` はそのまま維持する。
+
+* **Arena のプレビュー** は [接続中だけ有効な配信](./02-backend-and-data-spec.md#6-arena-プレビューの配信) を使う。URL はコンポーネント内だけに置き、Store や `sessionStorage` に保存しない。プレビュー応答は現在の要求と比較 ID が一致し、形式検査を通過したときだけ表示する。8秒で応答がなければ解放し、要約から作業を続けられる。
+* iframe は `sandbox="allow-scripts"` と `referrerpolicy="no-referrer"` を指定し、初めて表示されるときに読み込む。表示モードやペイン幅の切り替えでは同一の iframe を維持する。同期対象は管理下のページのみ。送信元ウィンドウと不透明な Origin を確認し、0〜1 の有限なスクロール率だけを相手へ渡す。手動で添付できるのは `localhost`、`127.0.0.1`、`[::1]` のポート付き HTTP(S) URL に限る。認証情報・クエリ・フラグメント、UI・デーモンや他案と同じポートは拒否する。
+* **会話履歴** のグループ化は ID、発話の境界とツール状態から計算する。メッセージ本文のコピーを作らず、ストリーム更新で表示グループを作り直さない。
 
 ### 2.2 ストリーミング Markdown & Shiki レンダリング規約
 * ストリーミング中と確定後で別々のレンダラに切り替えるとレイアウトシフト（高さ変動によるチラつき）が発生するため、**最初から最後まで同一のブロック分割 Markdown レンダラ**を使用する。
@@ -77,7 +85,7 @@
 
 ### Phase 4: `/btw`・`/fork` Arena・Reminders・Quota Failover【完了】
 - [x] Brief Packet による `/btw` 直接起動・`btwChip` UI・read-only 即答バリアント
-- [x] Checkpoint Ref + `worktreeSetupScript` による異種エンジン同時 `/fork` Arena と Split Diff 比較・勝者採用 UI
+- [x] Checkpoint Ref + `worktreeSetupScript` による異種エンジン同時 `/fork` Arena とプレビュー・要約・コードの比較、採用確認 UI
 - [x] Reminders（wall-clock 再評価＆再浮上通知）
 - [x] エンジン単位 Circuit Breaker と Handoff Packet によるワンクリック（およびオプトイン自動）フェイルオーバー
 

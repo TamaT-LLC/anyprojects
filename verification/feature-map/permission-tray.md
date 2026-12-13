@@ -2,6 +2,8 @@
 
 ## Sub-features
 
+- Each card explains the requested action and shows the input, source and conversation. **Tool details** discloses the underlying tool. **Bulk actions** keeps trusted approvals separate from external requests. **Deny All** includes both.
+
 - `perm-pending-tray`: Displays pending tool execution permission requests across the active project in `RightInspector` under `"Permission Approval Tray"`, highlighting requests belonging to the currently selected thread.
 - `perm-resolve-decision`: Provides explicit `"Approve"` and `"Deny"` buttons for every pending permission, dispatching `ResolvePermission` over WebSocket.
 - `perm-recent-decisions`: Moves resolved permissions (`approved`, `denied`, `cancelled`, `expired`) into the `"Recent Decisions"` list and updates pending badge counts in both `LeftSidebar` and `RightInspector`.
@@ -9,10 +11,12 @@
 
 ## How to get to it (user POV)
 
-1. Look at the right pane (`"Permissions & Status"`).
-2. Confirm `"Daemon Sync"` shows `connected` along with a non-empty `epoch` and numeric `durable seq`.
-3. Under `"Permission Approval Tray"`, inspect each pending request card (`toolKind`, `toolName`, `Thread: ...`, and `inputSummary`).
+1. Open **Inbox** or the approval notice above **Message**.
+2. Verify the badge counts individual requests. The Inbox total also includes pending proposals, handoffs, blocked threads and reviews.
+3. In the approval tray, review the action, origin, conversation and input. Expand **Tool details** for the underlying tool name and kind.
 4. Click `"Approve"` or `"Deny"` on a pending card and confirm it moves out of the pending tray into `"Recent Decisions"` with an updated status badge.
+
+5. For connection diagnostics, open **Settings & status** or use **Project settings** in project details.
 
 ## Driving it with harness
 
@@ -20,11 +24,11 @@
   - Harness initializes with seed pending permission `perm-seed-01` (`shell.exec`) and emits additional pending `fs.write` permissions during `SendPrompt` turns (capped at 4 concurrent pending requests).
   - WebSocket is `connected`.
 - **Scenario 1 — Approve / Deny resolution**:
-  1. Verify `RightInspector` renders equal counts of `button` `"Approve"` and `button` `"Deny"`.
+  1. Open `button[data-open-inbox]` and verify `RightInspector` renders equal counts of `button` `"Approve"` and `button` `"Deny"`.
   2. Click `button` `"Approve"` or `button` `"Deny"` on a pending permission card.
   3. Assert the server receives `ResolvePermission`, broadcasts `permission.upserted`, and `"Recent Decisions"` becomes visible in `RightInspector`.
 - **Scenario 2 — Offline guard & reload persistence**:
-  1. When `Reload` executes, verify `"Daemon Sync"` converges back to `connected` within 5 seconds and preserves prior resolved decisions from the stub daemon snapshot.
+  1. Reload, open settings and verify `"Daemon Sync"` converges back to `connected` within 5 seconds and preserves prior resolved decisions from the stub daemon snapshot.
 
 ## Invariants & Gotchas
 

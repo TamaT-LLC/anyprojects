@@ -143,7 +143,7 @@ export function isCommandAllowedForAuthContext(
   return context.mode === "local" || isCommandAllowedForRemoteScope(commandType, context.scope);
 }
 
-/** Read/subscribe frames are always allowed; `command` frames defer to the command table. */
+/** Worktree previews are local capabilities. Commands defer to the command table. */
 export function isClientFrameAllowedForAuthContext(
   frame: ClientFrame,
   context: RemoteAuthContext,
@@ -153,6 +153,9 @@ export function isClientFrameAllowedForAuthContext(
     case "requestBody":
     case "requestDiff":
       return true;
+    case "requestArenaPreview":
+    case "releaseArenaPreview":
+      return context.mode === "local";
     case "command":
       return isCommandAllowedForAuthContext(frame.payload.type, context);
   }

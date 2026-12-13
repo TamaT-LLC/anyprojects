@@ -70,7 +70,8 @@ describe("WorkspaceWsClient", () => {
     expect(sockets).toHaveLength(1);
     expect(client.status()).toBe("connecting");
 
-    const ws1 = sockets[0]!;
+    const ws1 = sockets[0];
+    if (!ws1) throw new Error("Expected an initial connection");
     ws1.simulateOpen();
     expect(client.status()).toBe("connected");
     expect(ws1.sent[0]).toEqual({
@@ -153,7 +154,8 @@ describe("WorkspaceWsClient", () => {
 
     vi.advanceTimersByTime(500);
     expect(sockets).toHaveLength(2);
-    const ws2 = sockets[1]!;
+    const ws2 = sockets[1];
+    if (!ws2) throw new Error("Expected a reconnection");
     ws2.simulateOpen();
 
     expect(client.status()).toBe("connected");
@@ -165,6 +167,83 @@ describe("WorkspaceWsClient", () => {
       liveThreads: ["t-1"],
     });
 
+    client.dispose();
+  });
+
+  it("ignores superseded project snapshots and uses a fresh cursor after a switch or reconnect", () => {
+    vi.useFakeTimers();
+    const store = createWorkspaceStore({ resubscribe: () => {}, requestBody: () => {} });
+    const sockets: MockWebSocket[] = [];
+    const client = createWorkspaceWsClient({
+      store,
+      url: "ws://127.0.0.1:43120/ws",
+      createSocket: (url) => {
+        const ws = new MockWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+    const snapshot = (projectId: string, seq: number): ServerFrame => ({
+      t: "snapshot",
+      epoch: "ep",
+      seq,
+      state: {
+        projectId,
+        projects: {},
+        repositories: {},
+        threads: {},
+        turns: {},
+        permissions: {},
+        timeline: {},
+        items: {},
+      },
+    });
+    const first = sockets[0];
+    if (!first) throw new Error("Expected the initial connection");
+    first.simulateOpen();
+    first.simulateMessage(snapshot("default", 42));
+    store.selectProject("saved");
+    client.setSubscription("saved", ["saved-main"]);
+    expect(first.sent.at(-1)).toEqual({
+      t: "subscribe",
+      projectId: "saved",
+      liveThreads: ["saved-main"],
+    });
+    first.simulateMessage(snapshot("default", 43));
+    expect(store.state.projectId).toBe("saved");
+    expect(store.state.seq).toBe(42);
+    first.simulateClose();
+    vi.advanceTimersByTime(500);
+    const next = sockets[1];
+    if (!next) throw new Error("Expected a reconnection");
+    next.simulateOpen();
+    expect(next.sent[0]).toEqual({
+      t: "subscribe",
+      projectId: "saved",
+      liveThreads: ["saved-main"],
+    });
+    next.simulateMessage(snapshot("saved", 7));
+    expect(store.state.loadedProjectId).toBe("saved");
+    client.setSubscription("saved", ["worker"]);
+    expect(next.sent.at(-1)).toEqual({
+      t: "subscribe",
+      projectId: "saved",
+      liveThreads: ["worker"],
+      epoch: "ep",
+      lastSeq: 7,
+    });
+
+    // A fast A → B → A must also request a snapshot even if B has not loaded yet.
+    client.setSubscription("default", []);
+    client.setSubscription("saved", ["worker"]);
+    expect(next.sent.at(-1)).toEqual({
+      t: "subscribe",
+      projectId: "saved",
+      liveThreads: ["worker"],
+    });
+    next.simulateMessage(snapshot("default", 50));
+    expect(store.state.seq).toBe(7);
+    expect(store.state.projectId).toBe("saved");
     client.dispose();
   });
 
@@ -272,5 +351,116 @@ describe("WorkspaceWsClient", () => {
     expect(store.state.diffReceivedCount["w-arena-1"]).toBe(countAfterNew);
 
     client.dispose();
+  });
+});
+
+describe("Ephemeral Arena previews", () => {
+  afterEach(() => vi.useRealTimers());
+
+  function setup(url = "ws://localhost:43120/ws") {
+    vi.useFakeTimers();
+    const socket = new MockWebSocket(url);
+    const store = createWorkspaceStore({ resubscribe: () => {}, requestBody: () => {} });
+    const client = createWorkspaceWsClient({
+      url,
+      store,
+      initialProjectId: "project",
+      createSocket: () => socket,
+    });
+    socket.simulateOpen();
+    return { store, client, socket };
+  }
+  function latest(socket: MockWebSocket) {
+    const frame = socket.sent.at(-1);
+    if (frame?.t !== "requestArenaPreview") throw new Error("Expected preview request");
+    return {
+      ...frame,
+      t: "arenaPreview" as const,
+      previews: [
+        {
+          threadId: "a",
+          kind: "site" as const,
+          entry: "index.html",
+          url: `http://${"a".repeat(32)}.localhost:43225/`,
+          modifiedAt: 1,
+        },
+        { threadId: "b", kind: "unavailable" as const, reason: "build" as const },
+      ],
+    };
+  }
+
+  it("delivers to the latest observation only and releases each server once", () => {
+    const { client, socket, store } = setup();
+    const first = vi.fn();
+    const next = vi.fn();
+    const stopFirst = client.observePreviews("arena", first);
+    const old = latest(socket);
+    const stopNext = client.observePreviews("arena", next);
+    const current = latest(socket);
+    stopFirst();
+    socket.simulateMessage(old);
+    socket.simulateMessage({ ...current, arenaId: "other" });
+    expect(first).not.toHaveBeenCalled();
+    expect(next).not.toHaveBeenCalled();
+    const before = JSON.stringify(store.state);
+    socket.simulateMessage(current);
+    vi.advanceTimersByTime(10_000);
+    expect(next).toHaveBeenCalledExactlyOnceWith(current.previews);
+    expect(JSON.stringify(store.state)).toBe(before);
+    stopNext();
+    stopNext();
+    expect(socket.sent.filter((frame) => frame.t === "releaseArenaPreview")).toEqual([
+      { t: "releaseArenaPreview", requestId: old.requestId },
+      { t: "releaseArenaPreview", requestId: current.requestId },
+    ]);
+    client.disconnect();
+  });
+
+  it("falls back if a reply is malformed or late and does not reopen it", () => {
+    const { client, socket } = setup();
+    const receive = vi.fn();
+    client.observePreviews("arena", receive);
+    const current = latest(socket);
+    socket.simulateMessage({
+      ...current,
+      previews: [
+        {
+          threadId: "a",
+          kind: "site",
+          entry: "index.html",
+          url: "https://example.com/",
+          modifiedAt: 1,
+        },
+      ],
+    });
+    expect(receive).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(8000);
+    expect(socket.sent.at(-1)).toEqual({ t: "releaseArenaPreview", requestId: current.requestId });
+    socket.simulateMessage(current);
+    expect(receive).toHaveBeenCalledExactlyOnceWith([]);
+    client.disconnect();
+  });
+
+  it("does not carry observations into a different project or connection", () => {
+    const { client, socket } = setup();
+    const receive = vi.fn();
+    client.observePreviews("arena", receive);
+    const old = latest(socket);
+    client.setSubscription("two", []);
+    expect(socket.sent.at(-2)).toEqual({ t: "releaseArenaPreview", requestId: old.requestId });
+    socket.simulateMessage(old);
+    client.observePreviews("arena2", receive);
+    client.disconnect();
+    vi.advanceTimersByTime(9000);
+    expect(receive).not.toHaveBeenCalled();
+  });
+  it("sends nothing to a remote host even without pairing metadata", () => {
+    const { client, socket } = setup("wss://work.example.org/ws");
+    expect(client.canPreview()).toBe(false);
+    const receive = vi.fn();
+    client.observePreviews("arena", receive)();
+    expect(receive).toHaveBeenCalledExactlyOnceWith([]);
+    expect(socket.sent.map((f) => f.t)).toEqual(["subscribe"]);
+    client.disconnect();
   });
 });

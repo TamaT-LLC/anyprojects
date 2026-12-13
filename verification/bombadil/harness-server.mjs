@@ -4,6 +4,10 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
+import { ArenaPreviewSession } from "../../apps/server/src/ws/arena-preview.ts";
+
+// Only the two checked-in sample pages are reachable. No path comes from a WS frame.
+const SAMPLE_DIR = fileURLToPath(new URL("./fixtures/arena/", import.meta.url));
 
 const VALID_ENGINES = new Set(["claude", "codex", "antigravity", "grok"]);
 const VALID_DECISIONS = new Set(["approved", "denied"]);
@@ -129,6 +133,27 @@ function validateSubscriptionConfig(config) {
 
 function isPairedDeviceActive(device, nowMs) {
   return device.revokedAt === null && (device.expiresAt === null || nowMs < device.expiresAt);
+}
+
+// A ready candidate needs its terminal turn as well as a checkpoint. This lets
+// the browser exercise adoption through the same guard as the live workspace.
+function completedArenaTurn(thread) {
+  return {
+    id: `turn-${thread.id}`,
+    threadId: thread.id,
+    engineSessionId: `session-${thread.id}`,
+    triggerKind: "user",
+    trustLevel: "trusted",
+    status: "completed",
+    ordinal: 1,
+    preambleBlobSha256: null,
+    startCheckpointRef: null,
+    endCheckpointRef: thread.latestCheckpointRef,
+    errorKind: null,
+    errorDetail: null,
+    startedAt: thread.createdAt,
+    endedAt: thread.updatedAt,
+  };
 }
 
 function createInitialState(origin) {
@@ -409,16 +434,16 @@ function createInitialState(origin) {
     arenaGroupId: DEFAULT_FIXTURE.seedArenaId,
     parentThreadId: DEFAULT_FIXTURE.coordinatorThreadId,
     forkFromSeq: 1,
-    title: "Arena (Claude) — Token Validator",
+    title: "Conference schedule · A",
     preferredEngine: "claude",
     preferredModel: null,
     preferredEffort: null,
     status: "completed",
     remindAt: null,
     remindNote: null,
-    finishSummary: "Implemented strict token validation with constant-time HMAC verification.",
-    finishNextSteps: "Ready to adopt into main branch.",
-    latestCheckpointSummary: "Added HMAC verification & boundary tests",
+    finishSummary: "A time-ordered list lets you scan the full day and save talks in one click.",
+    finishNextSteps: "Check the saved view after bookmarking a talk.",
+    latestCheckpointSummary: "Compact, filterable agenda",
     latestCheckpointRef: "refs/anyprojects/checkpoints/thread-arena-claude/end",
     conflictThreadIds: [],
     revision: 1,
@@ -434,16 +459,16 @@ function createInitialState(origin) {
     arenaGroupId: DEFAULT_FIXTURE.seedArenaId,
     parentThreadId: DEFAULT_FIXTURE.coordinatorThreadId,
     forkFromSeq: 1,
-    title: "Arena (Codex) — Token Validator",
+    title: "Conference schedule · B",
     preferredEngine: "codex",
     preferredModel: null,
     preferredEffort: null,
     status: "completed",
     remindAt: null,
     remindNote: null,
-    finishSummary: "Refactored token validation with zero-allocation parser and full unit suite.",
-    finishNextSteps: "Benchmarked 2x faster on long headers.",
-    latestCheckpointSummary: "Zero-allocation token validator + 8 tests",
+    finishSummary: "Illustrated session cards highlight topics and speakers before the time slot.",
+    finishNextSteps: "Check the cards at mobile width.",
+    latestCheckpointSummary: "Responsive session cards",
     latestCheckpointRef: "refs/anyprojects/checkpoints/thread-arena-codex/end",
     conflictThreadIds: [],
     revision: 1,
@@ -479,8 +504,9 @@ function createInitialState(origin) {
   const seedArena = {
     id: DEFAULT_FIXTURE.seedArenaId,
     projectId: DEFAULT_FIXTURE.projectId,
-    title: "Arena — Token Validator",
-    prompt: "Compare Claude and Codex implementations of session token validation",
+    title: "Conference schedule",
+    prompt:
+      "Help people find and save talks at a design conference. Compare a compact list with a visual program.",
     baseCommit: "a1b2c3d4e5f67890",
     contextVersion: 2,
     sourceThreadId: DEFAULT_FIXTURE.coordinatorThreadId,
@@ -648,7 +674,11 @@ function createInitialState(origin) {
       [arenaCodexThread.id]: arenaCodexThread,
       [remindedWorkerThread.id]: remindedWorkerThread,
     },
-    turns: { [seedTurn.id]: seedTurn },
+    turns: Object.fromEntries(
+      [seedTurn, completedArenaTurn(arenaClaudeThread), completedArenaTurn(arenaCodexThread)].map(
+        (turn) => [turn.id, turn],
+      ),
+    ),
     permissions: {
       [seedPermission.id]: seedPermission,
       [seedUntrustedPermission.id]: seedUntrustedPermission,
@@ -995,6 +1025,35 @@ export async function startHarnessServer(options = {}) {
     const engine = thread?.preferredEngine ?? "claude";
     const headRef =
       thread?.latestCheckpointRef ?? `refs/anyprojects/checkpoints/${threadId}/head-01`;
+    if (thread?.arenaGroupId === DEFAULT_FIXTURE.seedArenaId) {
+      const html = fs
+        .readFileSync(path.join(SAMPLE_DIR, threadId, "preview.html"), "utf8")
+        .trim()
+        .split("\n");
+      return {
+        threadId,
+        baseCommit: state.arenas[DEFAULT_FIXTURE.seedArenaId].baseCommit,
+        headRef,
+        truncated: false,
+        files: [
+          {
+            path: "preview.html",
+            status: "added",
+            additions: html.length,
+            deletions: 0,
+            binary: false,
+            patch: [
+              "diff --git a/preview.html b/preview.html",
+              "--- /dev/null",
+              "+++ b/preview.html",
+              `@@ -0,0 +1,${html.length} @@`,
+              ...html.map((line) => `+${line}`),
+              "",
+            ].join("\n"),
+          },
+        ],
+      };
+    }
     return {
       threadId,
       baseCommit: "a1b2c3d4e5f67890",
@@ -1046,7 +1105,16 @@ export async function startHarnessServer(options = {}) {
     };
   }
 
+  const previews = new Map();
+  function clearPreview(ws) {
+    previews.get(ws)?.close();
+    previews.delete(ws);
+  }
   function broadcastDelta(ops) {
+    for (const [ws, session] of previews) {
+      if (["adopted", "discarded"].includes(state.arenas[session.arenaId]?.status))
+        clearPreview(ws);
+    }
     const prevSeq = state.seq;
     state.seq += 1;
     const frame = {
@@ -2364,7 +2432,10 @@ export async function startHarnessServer(options = {}) {
           state.threads[wid] = workerThread;
           state.timeline[wid] = [];
           state.worktrees[wid] = wt;
+          const turn = completedArenaTurn(workerThread);
+          state.turns[turn.id] = turn;
           ops.push({ op: "thread.upserted", thread: workerThread });
+          ops.push({ op: "turn.upserted", turn });
           ops.push({ op: "worktree.created", worktree: wt });
         }
         const arena = {
@@ -3183,6 +3254,7 @@ export async function startHarnessServer(options = {}) {
     }
     clientAuthContexts.set(ws, authContext);
 
+    let projectId;
     ws.on("message", (raw) => {
       try {
         const text = typeof raw === "string" ? raw : raw.toString("utf8");
@@ -3192,9 +3264,44 @@ export async function startHarnessServer(options = {}) {
           return;
         }
         if (frame.t === "subscribe") {
+          const next = frame.projectId || state.activeProjectId;
+          if (projectId !== next) clearPreview(ws);
+          projectId = next;
           counters.ws_subscribes += 1;
           subscribedClients.add(ws);
           safeSend(ws, buildSnapshot(frame.projectId, clientAuthContexts.get(ws)));
+          return;
+        }
+        if (frame.t === "releaseArenaPreview") {
+          if (previews.get(ws)?.requestId === frame.requestId) clearPreview(ws);
+          return;
+        }
+        if (frame.t === "requestArenaPreview" && authContext.mode === "local") {
+          clearPreview(ws);
+          const { arenaId, requestId } = frame;
+          const arena = state.arenas[arenaId];
+          const candidates =
+            arena?.projectId === projectId &&
+            arenaId === DEFAULT_FIXTURE.seedArenaId &&
+            arena?.status === "ready"
+              ? [DEFAULT_FIXTURE.seedArenaClaudeId, DEFAULT_FIXTURE.seedArenaCodexId].map(
+                  (threadId) => ({ threadId, worktreePath: path.join(SAMPLE_DIR, threadId) }),
+                )
+              : [];
+          const session = new ArenaPreviewSession(requestId, arenaId, candidates);
+          previews.set(ws, session);
+          void session.start().then((results) => {
+            if (previews.get(ws) !== session) return;
+            safeSend(ws, {
+              t: "arenaPreview",
+              arenaId,
+              requestId,
+              previews: results.map((result) => ({
+                ...result,
+                modifiedAt: state.threads[result.threadId].updatedAt,
+              })),
+            });
+          });
           return;
         }
         if (frame.t === "requestBody") {
@@ -3229,11 +3336,13 @@ export async function startHarnessServer(options = {}) {
     });
 
     ws.on("close", () => {
+      clearPreview(ws);
       subscribedClients.delete(ws);
     });
 
     ws.on("error", () => {
       counters.ws_errors += 1;
+      clearPreview(ws);
       subscribedClients.delete(ws);
     });
   });

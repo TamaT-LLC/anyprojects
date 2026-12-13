@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -865,5 +865,112 @@ describe("WsGateway Phase 5 remote authentication and scope enforcement", () => 
       code: WS_CLOSE_DEVICE_TOKEN_REVOKED,
       reason: WS_CLOSE_DEVICE_TOKEN_REVOKED_REASON,
     });
+  });
+});
+
+describe("WS Arena preview lifecycle", () => {
+  it("limits preview capabilities to the local subscriber, project and lifetime of the comparison", async () => {
+    const h = await createHarness();
+    const { projectId, coordThreadId } = await seedProjectWithPendingPermission(h.commandQueue);
+    const temp = mkdtempSync(join(tmpdir(), "ap-arena-gateway-"));
+    tempDirs.push(temp);
+    const arenaId = "compare";
+    const worktreePath = join(temp, projectId, "a");
+    mkdirSync(worktreePath, { recursive: true });
+    writeFileSync(join(worktreePath, "preview.html"), "<h1>Candidate A</h1>");
+    await h.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "StartArena",
+        projectId,
+        arenaGroupId: arenaId,
+        sourceThreadId: coordThreadId,
+        sourceSeq: 0,
+        title: "Compare",
+        prompt: "Improve the layout",
+        baseCommit: "abc",
+        contextVersion: 0,
+        engines: ["codex", "claude"],
+        workerThreadIds: ["a", "b"],
+        initialTurnIds: ["t-a", "t-b"],
+        initialUserMessageIds: ["m-a", "m-b"],
+      },
+    });
+    await h.commandQueue.enqueue({
+      source: "runtime",
+      command: {
+        type: "RecordWorktreeCreated",
+        projectId,
+        worktree: {
+          threadId: "a",
+          repoId: "repo-1",
+          worktreePath,
+          branchName: "a",
+          baseBranch: "main",
+          baseCommit: "abc",
+        },
+      },
+    });
+    const local = await TestWsClient.connect(h.wsUrl);
+    h.clients.push(local);
+    const issued = h.pairing.issueToken({ deviceName: "Remote", scope: "full" });
+    const remote = await TestWsClient.connect(`${h.wsUrl}?token=${issued.token}`, {
+      headers: { "Tailscale-User-Login": "tester" },
+    });
+    h.clients.push(remote);
+    const subscribe: ClientFrame = { t: "subscribe", projectId, liveThreads: [] };
+    const preview: ClientFrame = { t: "requestArenaPreview", arenaId, requestId: "first" };
+    remote.send(subscribe);
+    remote.send(preview);
+    remote.send(subscribe);
+    await remote.waitFor(
+      (f, all) => f.t === "snapshot" && all.filter((frame) => frame.t === "snapshot").length === 2,
+    );
+    expect(remote.frames.some((f) => f.t === "arenaPreview")).toBe(false);
+    const request = async (requestId: string) => {
+      local.send({ ...preview, requestId });
+      const result = await local.waitFor(
+        (f) => f.t === "arenaPreview" && f.requestId === requestId,
+      );
+      if (result.t !== "arenaPreview") throw new Error("Missing response");
+      const first = result.previews[0];
+      if (!first || first.kind === "unavailable") return null;
+      const { port, host } = new URL(first.url);
+      return () => httpGet(Number(port), "/", { host, Connection: "close" });
+    };
+    local.send({ ...subscribe, projectId: "different" });
+    expect(await request("wrong-project")).toBeNull();
+    local.send(subscribe);
+    const one = await request("one");
+    if (!one) throw new Error("No local preview");
+    expect(await one()).toMatchObject({
+      statusCode: 200,
+      body: expect.stringContaining("Candidate A"),
+    });
+    const two = await request("two");
+    if (!two) throw new Error("No replacement preview");
+    await expect(one()).rejects.toThrow();
+    local.send({ t: "releaseArenaPreview", requestId: "one" });
+    local.send(subscribe);
+    expect(await two()).toMatchObject({ statusCode: 200 });
+    local.send({ t: "releaseArenaPreview", requestId: "two" });
+    local.send(subscribe);
+    await local.waitFor((_, all) => all.filter((f) => f.t === "snapshot").length >= 4);
+    await expect(two()).rejects.toThrow();
+    const three = await request("three");
+    if (!three) throw new Error("No preview before project switch");
+    local.send({ ...subscribe, projectId: "another" });
+    await local.waitFor((f) => f.t === "snapshot" && f.state.projectId === "another");
+    await expect(three()).rejects.toThrow();
+    local.send(subscribe);
+    const four = await request("four");
+    if (!four) throw new Error("No preview before discard");
+    await h.commandQueue.enqueue({
+      source: "external",
+      command: { type: "DiscardArena", arenaGroupId: arenaId, projectId },
+    });
+    await expect(four()).rejects.toThrow();
+    expect(await request("discarded")).toBeNull();
+    expect(JSON.stringify(remote.frames)).not.toContain(".localhost:");
   });
 });

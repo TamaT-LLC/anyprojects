@@ -9,6 +9,7 @@ import {
   type SubscriptionSource,
 } from "@anyprojects/contracts";
 import { createMemo, createSignal, For, Match, Show, Switch } from "solid-js";
+import { ConfirmAction } from "./ConfirmationDialog.js";
 
 export const GITHUB_PR_EVENT_OPTIONS: readonly {
   readonly value: GithubPrSubscriptionEvent;
@@ -225,6 +226,7 @@ export interface SubscriptionsPanelProps {
 
 export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
   const [draft, setDraft] = createSignal<SubscriptionDraft>(DEFAULT_SUBSCRIPTION_DRAFT);
+  const [deleting, setDeleting] = createSignal<string>();
   const [showForm, setShowForm] = createSignal(false);
   const [submitError, setSubmitError] = createSignal<string | null>(null);
 
@@ -288,9 +290,12 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
         </button>
       </div>
 
+      <p class="ap-help">
+        Send new events to this project. Requests from external sources require individual approval.
+      </p>
       <Show when={!props.canManage}>
         <p class="rounded-lg border border-zinc-800 bg-zinc-900/50 px-2.5 py-1.5 text-[11px] text-zinc-400">
-          Read-only: managing subscriptions requires a local session or a Full-scope device.
+          You can manage subscriptions from the host or a device with full access.
         </p>
       </Show>
 
@@ -472,13 +477,7 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
                 }`}
               >
                 <div class="flex items-center justify-between gap-2">
-                  <div class="flex min-w-0 items-center gap-1.5">
-                    <SubscriptionSourceBadge source={sub.source} />
-                    <Show when={isUntrustedSubscription(sub)}>
-                      <UntrustedBadge />
-                    </Show>
-                    <span class="truncate text-[12px] font-medium text-zinc-100">{sub.name}</span>
-                  </div>
+                  <strong class="min-w-0 text-sm font-medium text-zinc-100">{sub.name}</strong>
                   <label class="flex shrink-0 items-center gap-1 text-[10.5px] text-zinc-400 select-none">
                     <input
                       type="checkbox"
@@ -495,11 +494,19 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
                     {sub.enabled ? "On" : "Off"}
                   </label>
                 </div>
-                <div class="truncate font-mono text-[10.5px] text-zinc-400">
-                  {summarizeSubscriptionConfig(sub.config)}
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <SubscriptionSourceBadge source={sub.source} />
+                  <Show when={isUntrustedSubscription(sub)}>
+                    <UntrustedBadge />
+                  </Show>
                 </div>
+                <div class="ap-help">{summarizeSubscriptionConfig(sub.config)}</div>
                 <div class="flex items-center justify-between gap-2 font-mono text-[10px] text-zinc-500">
-                  <span>last triggered: {formatSubscriptionTimestamp(sub.lastTriggeredAt)}</span>
+                  <span class="ap-help">
+                    {sub.lastTriggeredAt
+                      ? `Last triggered ${formatSubscriptionTimestamp(sub.lastTriggeredAt)}`
+                      : "No events yet"}
+                  </span>
                 </div>
                 <Show when={sub.lastError}>
                   {(err) => (
@@ -515,24 +522,34 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
                   <button
                     type="button"
                     data-subscription-poll={sub.id}
-                    aria-label={`Poll Now: ${sub.name}`}
+                    aria-label={`Check now: ${sub.name}`}
                     disabled={!canEdit() || !sub.enabled}
                     onClick={() => props.onPollNow(sub.id)}
                     class="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[10.5px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
                   >
-                    Poll Now
+                    Check now
                   </button>
                   <button
                     type="button"
                     data-subscription-delete={sub.id}
                     aria-label={`Delete subscription ${sub.name}`}
                     disabled={!canEdit()}
-                    onClick={() => props.onDelete(sub.id)}
+                    onClick={() => setDeleting(sub.id)}
                     class="rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10.5px] font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
                   >
                     Delete
                   </button>
                 </div>
+                <Show when={deleting() === sub.id}>
+                  <ConfirmAction
+                    title={`Delete “${sub.name}”?`}
+                    description="This removes the subscription. You can switch it off instead to keep its settings."
+                    action="Delete subscription"
+                    disabled={!canEdit()}
+                    onClose={() => setDeleting(undefined)}
+                    onConfirm={() => props.onDelete(sub.id)}
+                  />
+                </Show>
               </li>
             )}
           </For>

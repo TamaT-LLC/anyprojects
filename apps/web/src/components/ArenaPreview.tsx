@@ -1,0 +1,322 @@
+import type { ArenaPreviewResult } from "@anyprojects/contracts";
+import { AppWindow, Link2, MessageSquarePlus, Unlink } from "lucide";
+import { createMemo, createSignal, onCleanup, onMount, Show } from "solid-js";
+import {
+  localAppUrl,
+  type PreviewMode,
+  previewGeometry,
+  previewUnavailableMessage,
+  scrollRatio,
+} from "../arena-preview.js";
+import { Icon } from "./Icon.js";
+
+export function createPreviewBridge(sync: () => boolean) {
+  const frames = new Set<HTMLIFrameElement>();
+  // A phone shows one version at a time. The other frame may still be unloaded
+  // when a user scrolls, so align it when it first reports ready.
+  let position: number | undefined;
+  function align(frame: HTMLIFrameElement) {
+    if (position !== undefined && sync()) {
+      frame.contentWindow?.postMessage(
+        { type: "anyprojects.preview.scroll", ratio: position },
+        "*",
+      );
+    }
+  }
+  return (frame: HTMLIFrameElement, status: (value: "ready" | "error") => void) => {
+    frames.add(frame);
+    const receive = (event: MessageEvent) => {
+      if (event.source !== frame.contentWindow || event.origin !== "null") return;
+      if (event.data?.type === "anyprojects.preview.ready") {
+        status("ready");
+        align(frame);
+      }
+      if (event.data?.type === "anyprojects.preview.error") status("error");
+      const ratio = scrollRatio(event.data);
+      if (ratio === null || !sync()) return;
+      position = ratio;
+      for (const peer of frames) {
+        if (peer !== frame) align(peer);
+      }
+    };
+    window.addEventListener("message", receive);
+    return {
+      show: () => align(frame),
+      dispose() {
+        frames.delete(frame);
+        if (!frames.size) position = undefined;
+        window.removeEventListener("message", receive);
+      },
+    };
+  };
+}
+
+interface FrameProps {
+  url: string;
+  title: string;
+  mode: PreviewMode;
+  managed: boolean;
+  bridge: ReturnType<typeof createPreviewBridge>;
+  onRetry: () => void;
+}
+
+function PreviewFrame(props: FrameProps) {
+  let holder!: HTMLDivElement;
+  let frame!: HTMLIFrameElement;
+  const [status, setStatus] = createSignal<"loading" | "ready" | "error" | "timeout">("loading");
+  const [bounds, setBounds] = createSignal({ width: 0, height: 0 });
+  const geometry = createMemo(() => previewGeometry(props.mode, bounds().width, bounds().height));
+  onMount(() => {
+    const bridge = props.managed
+      ? props.bridge(frame, (value) => setStatus((prev) => (prev === "error" ? prev : value)))
+      : undefined;
+    let visible = false;
+    let started = false;
+    let deadline: AbortSignal | undefined;
+    const check = () => setStatus((prev) => (prev === "loading" ? "timeout" : prev));
+    const resize = new ResizeObserver(([box]) => {
+      const rect = box?.contentRect;
+      if (!rect || rect.width < 1 || rect.height < 1) {
+        visible = false;
+        return;
+      }
+      setBounds({ width: Math.floor(rect.width), height: Math.floor(rect.height) });
+      // Never start a hidden candidate at 0 × 0, or time it out before it's seen.
+      if (!visible && started) bridge?.show();
+      visible = true;
+      if (started) return;
+      started = true;
+      if (props.managed) {
+        deadline = AbortSignal.timeout(9000);
+        deadline.addEventListener("abort", check, { once: true });
+      }
+      frame.src = props.url;
+    });
+    resize.observe(holder);
+    onCleanup(() => {
+      resize.disconnect();
+      bridge?.dispose();
+      deadline?.removeEventListener("abort", check);
+    });
+  });
+  return (
+    <div class="ap-preview-frame" data-preview-state={status()} ref={holder}>
+      <iframe
+        title={props.title}
+        ref={frame}
+        sandbox="allow-scripts"
+        referrerpolicy="no-referrer"
+        onLoad={() => {
+          if (!props.managed) setStatus("ready");
+        }}
+        style={{
+          width: `${geometry().width}px`,
+          height: `${geometry().height}px`,
+          transform: `translateX(-50%) scale(${geometry().scale})`,
+        }}
+      />
+      <Show when={status() === "loading" && props.managed}>
+        <div class="ap-preview-progress" role="status">
+          Opening preview…
+        </div>
+      </Show>
+      <Show when={status() === "error" || status() === "timeout"}>
+        <div class="ap-preview-warning" role="status">
+          <span>
+            {status() === "error"
+              ? "Some scripts or styles failed to load."
+              : "This page didn’t respond."}
+          </span>
+          <button type="button" onClick={props.onRetry}>
+            Retry
+          </button>
+        </div>
+      </Show>
+    </div>
+  );
+}
+
+function PreviewImage(props: { url: string; label: string; onRetry: () => void }) {
+  const [failed, setFailed] = createSignal(false);
+  return (
+    <div class="ap-preview-image ap-scroll">
+      <Show
+        when={!failed()}
+        fallback={
+          <div role="status" class="ap-preview-warning">
+            <span>Couldn’t display this screenshot.</span>
+            <button type="button" onClick={props.onRetry}>
+              Retry
+            </button>
+          </div>
+        }
+      >
+        <img
+          src={props.url}
+          alt={`Screenshot of ${props.label}`}
+          referrerpolicy="no-referrer"
+          onError={() => setFailed(true)}
+        />
+      </Show>
+    </div>
+  );
+}
+
+export function ArenaPreview(props: {
+  label: string;
+  result: ArenaPreviewResult | undefined;
+  loading: boolean;
+  local: boolean;
+  connected: boolean;
+  canPrepare: boolean;
+  startedAt: number | undefined;
+  mode: PreviewMode;
+  bridge: ReturnType<typeof createPreviewBridge>;
+  attached: string | undefined;
+  version: number;
+  reserved: readonly string[];
+  onAttach: (url: string | undefined) => void;
+  onPrepare: () => void;
+  onReload: () => void;
+}) {
+  const [editing, setEditing] = createSignal(false);
+  const [invalid, setInvalid] = createSignal(false);
+  const source = createMemo(() => {
+    const result = props.result;
+    return result && result.kind !== "unavailable" ? result : undefined;
+  });
+  const display = createMemo(() =>
+    props.attached
+      ? { url: props.attached, version: props.version, kind: "attached" as const }
+      : source(),
+  );
+  const old = () => !props.attached && (source()?.modifiedAt ?? Infinity) < (props.startedAt ?? 0);
+  return (
+    <div class="ap-preview">
+      <Show
+        when={display()}
+        keyed
+        fallback={
+          <div class="ap-preview-empty ap-scroll">
+            <Icon name={AppWindow} size={26} />
+            <Show
+              when={!props.loading}
+              fallback={<span role="status">Looking for a preview…</span>}
+            >
+              <strong>
+                {!props.local
+                  ? "Preview on the host computer"
+                  : !props.connected
+                    ? "Reconnect to open this preview."
+                    : previewUnavailableMessage(props.result)}
+              </strong>
+              <Show when={props.local && props.connected}>
+                <p>
+                  Use a static build, a standalone <code>preview.html</code> or a{" "}
+                  <code>preview.png</code> screenshot in this version’s workspace.
+                </p>
+                <Show when={props.canPrepare}>
+                  <button type="button" class="ap-compare-button" onClick={props.onPrepare}>
+                    <Icon name={MessageSquarePlus} size={14} /> Draft a preview request
+                  </button>
+                </Show>
+              </Show>
+            </Show>
+          </div>
+        }
+      >
+        {(item) => (
+          <Show
+            when={item.kind !== "image"}
+            fallback={<PreviewImage url={item.url} label={props.label} onRetry={props.onReload} />}
+          >
+            <PreviewFrame
+              url={item.url}
+              title={`Preview of ${props.label}`}
+              mode={props.mode}
+              bridge={props.bridge}
+              managed={item.kind === "site"}
+              onRetry={props.onReload}
+            />
+          </Show>
+        )}
+      </Show>
+      <Show when={props.local && props.connected && !props.loading}>
+        <Show
+          when={editing()}
+          fallback={
+            <div class="ap-preview-caption">
+              <span classList={{ "ap-caution": old() }} title={props.attached ?? source()?.entry}>
+                {props.attached
+                  ? `Attached · ${props.attached}`
+                  : source()
+                    ? `${old() ? "Predates this run · " : ""}${source()?.kind === "image" ? "Screenshot" : "Interactive"} · ${source()?.entry}`
+                    : "Already running an app?"}
+              </span>
+              <Show
+                when={props.attached}
+                fallback={
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditing(true);
+                      setInvalid(false);
+                    }}
+                    aria-label={`Attach local app for ${props.label}`}
+                    title="Attach a local app"
+                  >
+                    <Icon name={Link2} size={14} /> Local app
+                  </button>
+                }
+              >
+                <button type="button" onClick={() => props.onAttach(undefined)}>
+                  <Icon name={Unlink} size={14} /> Detach
+                </button>
+              </Show>
+            </div>
+          }
+        >
+          <form
+            class="ap-attach-app"
+            onSubmit={(ev) => {
+              ev.preventDefault();
+              const input = String(new FormData(ev.currentTarget).get("url") ?? "");
+              const valid = localAppUrl(input, props.reserved);
+              if (!valid) {
+                setInvalid(true);
+                return;
+              }
+              props.onAttach(valid);
+              setEditing(false);
+            }}
+          >
+            <p>
+              Use a trusted server for {props.label}. It runs separately and may require browser
+              features blocked here.
+            </p>
+            <input
+              name="url"
+              type="url"
+              autocomplete="off"
+              required
+              aria-label="Local app URL"
+              placeholder="http://localhost:3000"
+              aria-invalid={invalid()}
+              onInput={() => setInvalid(false)}
+              ref={(input) => queueMicrotask(() => input.focus())}
+            />
+            <button type="submit">Attach</button>
+            <button type="button" onClick={() => setEditing(false)}>
+              Cancel
+            </button>
+            <Show when={invalid()}>
+              <p role="alert">
+                Use a different loopback port without credentials, query or fragment.
+              </p>
+            </Show>
+          </form>
+        </Show>
+      </Show>
+    </div>
+  );
+}

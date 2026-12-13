@@ -25,6 +25,7 @@ import { describeRemoteAuthState } from "../src/components/RemotePairingGate.js"
 import {
   describeUntrustedPermission,
   partitionPendingPermissionsByTrust,
+  permissionPrompt,
 } from "../src/components/RightInspector.js";
 import {
   buildSubscriptionConfigFromDraft,
@@ -302,7 +303,8 @@ describe("Phase 5 Web store, remote auth, subscriptions, and drain UX", () => {
       },
     });
     expect(store.state.daemonStatus?.phase).toBe("draining");
-    expect(formatDrainBannerText(store.state.daemonStatus!)).toBe(
+    if (!store.state.daemonStatus) throw new Error("Missing daemon status");
+    expect(formatDrainBannerText(store.state.daemonStatus)).toBe(
       "Draining for update... (1 active turn remaining)",
     );
 
@@ -619,4 +621,13 @@ describe("Phase 5 Web store, remote auth, subscriptions, and drain UX", () => {
       appendPairingTokenToWsUrl("wss://other.example/ws", "apd_tok", { allowTailscaleWss: true }),
     ).toBe("wss://other.example/ws");
   });
+});
+
+it("describes the actual permission and keeps unknown tool names visible", () => {
+  const generic = { toolName: "calendar", toolKind: "mcp" };
+  expect(permissionPrompt(generic)).toBe("Allow calendar?");
+  expect(permissionPrompt({ ...generic, toolKind: "EXECUTE" })).toBe("Run this command?");
+  expect(permissionPrompt({ ...generic, toolKind: "delete" })).toBe("Allow this deletion?");
+  expect(permissionPrompt({ ...generic, origin: "mcp_spawn_worker" })).toBe("Start a new worker?");
+  expect(permissionPrompt({ ...generic, origin: "mcp_fork_arena" })).toBe("Start a comparison?");
 });

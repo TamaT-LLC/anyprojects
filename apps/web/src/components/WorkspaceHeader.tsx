@@ -1,0 +1,242 @@
+import type { SharedContextSection, Thread } from "@anyprojects/contracts";
+import {
+  ArrowLeft,
+  BookOpen,
+  GitPullRequest,
+  Inbox,
+  ListChecks,
+  PanelLeft,
+  PanelRight,
+  Target,
+} from "lucide";
+import { batch, createSignal, For, onCleanup, Show } from "solid-js";
+import { Icon } from "./Icon.js";
+import type { RightPaneTab } from "./RightInspector.js";
+
+export function createWorkspacePanels() {
+  const compact = window.matchMedia("(max-width: 1059px)");
+  const [isCompact, setCompact] = createSignal(compact.matches);
+  const [left, setLeft] = createSignal(!compact.matches);
+  const [right, setRight] = createSignal(false);
+  const overlay = () => isCompact() && (left() || right());
+  let restoreFocus: HTMLElement | null = null;
+
+  const close = () => {
+    if (!overlay() && !right()) return;
+    if (isCompact()) setLeft(false);
+    setRight(false);
+    const target = restoreFocus;
+    restoreFocus = null;
+    if (
+      target?.isConnected &&
+      !target.closest("[hidden], [inert]") &&
+      target.checkVisibility({ visibilityProperty: true })
+    ) {
+      target.focus({ preventScroll: true });
+    } else {
+      document.querySelector<HTMLElement>("[data-open-details]")?.focus();
+    }
+  };
+  const focusProjects = () =>
+    document
+      .querySelector<HTMLElement>('[aria-controls="ap-left"]')
+      ?.focus({ preventScroll: true });
+  const resize = () => {
+    const focusInSidebar = document.activeElement?.closest("#ap-left");
+    // Settle the layout before deciding which trigger is still visible.
+    batch(() => {
+      setCompact(compact.matches);
+      setLeft(!compact.matches);
+    });
+    if (compact.matches && right()) close();
+    else if (compact.matches && focusInSidebar) focusProjects();
+    // An open right panel keeps its original trigger when expanding to desktop.
+    if (!right()) restoreFocus = null;
+  };
+  const open = (side: "left" | "right") => {
+    if (side === "left" ? left() : right()) return;
+    if (
+      (side === "right" || isCompact()) &&
+      document.activeElement instanceof HTMLElement &&
+      !overlay()
+    ) {
+      restoreFocus = document.activeElement;
+    }
+    if (side === "left" || isCompact()) setLeft(side === "left");
+    if (side === "right" || isCompact()) setRight(side === "right");
+    if (isCompact()) document.getElementById(`ap-${side}`)?.focus({ preventScroll: true });
+  };
+  const handleEscape = (ev: KeyboardEvent) => {
+    if (ev.key !== "Escape" || ev.defaultPrevented || ev.isComposing) return;
+    if (ev.target instanceof Element && ev.target.closest("dialog[open]")) return;
+    if (overlay() || right()) close();
+  };
+  compact.addEventListener("change", resize);
+  window.addEventListener("keydown", handleEscape);
+  onCleanup(() => {
+    compact.removeEventListener("change", resize);
+    window.removeEventListener("keydown", handleEscape);
+  });
+  return {
+    left,
+    right,
+    open,
+    close,
+    overlay,
+    toggleLeft: () => {
+      if (!left()) open("left");
+      else if (isCompact()) close();
+      else {
+        setLeft(false);
+        focusProjects();
+      }
+    },
+    closeOverlay: () => {
+      if (overlay()) close();
+    },
+  };
+}
+
+const shortcuts = [
+  { id: "tasks", label: "Tasks", icon: ListChecks },
+  { id: "context", label: "Context", icon: BookOpen },
+  { id: "diff", label: "Changes", icon: GitPullRequest },
+] as const;
+
+export function WorkspaceHeader(props: {
+  panels: ReturnType<typeof createWorkspacePanels>;
+  projectName: string | undefined;
+  projectGoal: SharedContextSection | undefined;
+  onOpenGoal: () => void;
+  thread: Thread | undefined;
+  coordinator: Thread | undefined;
+  arenaTitle: string | undefined;
+  tab: RightPaneTab;
+  attention: number;
+  connected: boolean;
+  unsavedContext: boolean;
+  unsavedPr: boolean;
+  conflicts: boolean;
+  onOpenPanel: (tab: RightPaneTab) => void;
+  onSelectThread: (id: string) => void;
+}) {
+  const worker = () => props.thread?.role === "worker" && !props.arenaTitle;
+  const selected = (tab: RightPaneTab) => props.panels.right() && props.tab === tab;
+  const toggle = (tab: RightPaneTab) =>
+    selected(tab) ? props.panels.close() : props.onOpenPanel(tab);
+  return (
+    <header class="ap-header">
+      <button
+        type="button"
+        class="ap-icon"
+        hidden={props.panels.left()}
+        aria-label="Toggle projects"
+        aria-controls="ap-left"
+        aria-expanded={props.panels.left()}
+        onClick={props.panels.toggleLeft}
+        title="Toggle projects"
+      >
+        <Icon name={PanelLeft} size={17} />
+      </button>
+      <Show when={worker() && props.coordinator}>
+        {(coord) => (
+          <button
+            type="button"
+            class="ap-icon"
+            aria-label="Back to main chat"
+            onClick={() => props.onSelectThread(coord().id)}
+            title="Back to main chat"
+          >
+            <Icon name={ArrowLeft} size={17} />
+          </button>
+        )}
+      </Show>
+      <div class="min-w-0 flex-1">
+        <Show when={worker() || props.arenaTitle}>
+          <div class="truncate text-xs text-zinc-400">{props.projectName}</div>
+        </Show>
+        <h1
+          class="truncate text-sm font-semibold"
+          title={props.arenaTitle ?? (worker() ? props.thread?.title : props.projectName)}
+        >
+          {props.arenaTitle ?? (worker() ? props.thread?.title : props.projectName) ?? "Workspace"}
+        </h1>
+        <Show when={!worker() && !props.arenaTitle && props.projectName}>
+          <button
+            type="button"
+            class="ap-goal"
+            title={props.projectGoal?.body || "View the project goal in shared context"}
+            onClick={props.onOpenGoal}
+          >
+            <Icon name={Target} size={12} />
+            <span class="truncate">{props.projectGoal?.heading || "Project goal"}</span>
+          </button>
+        </Show>
+      </div>
+      <Show when={!props.connected}>
+        <span role="status" class="text-xs text-amber-300">
+          Offline
+        </span>
+      </Show>
+      <nav aria-label="Project tools">
+        <Show when={props.projectName}>
+          <For each={shortcuts.filter((item) => !props.arenaTitle || item.id !== "diff")}>
+            {(tool) => (
+              <button
+                type="button"
+                aria-label={tool.label}
+                title={tool.label}
+                aria-pressed={selected(tool.id)}
+                onClick={() => toggle(tool.id)}
+                class="ap-shortcut"
+              >
+                <Icon name={tool.icon} size={16} />
+                <span>{tool.label}</span>
+                <Show
+                  when={
+                    (tool.id === "context" && props.unsavedContext) ||
+                    (tool.id === "diff" && props.unsavedPr)
+                  }
+                >
+                  <span class="ap-unsaved" title="Unsaved draft" />
+                </Show>
+                <Show when={tool.id === "diff" && props.conflicts}>
+                  <span class="ap-unsaved bg-rose-400" title="Worktree conflicts" />
+                </Show>
+              </button>
+            )}
+          </For>
+        </Show>
+        <button
+          type="button"
+          data-open-inbox="true"
+          class="ap-inbox"
+          aria-label={`Inbox, ${props.attention} pending`}
+          aria-pressed={selected("inspector")}
+          title="Inbox"
+          onClick={() => toggle("inspector")}
+        >
+          <Icon name={Inbox} size={17} />
+          <span>Inbox</span>
+          <Show when={props.attention}>
+            <strong aria-live="polite">{props.attention}</strong>
+          </Show>
+        </button>
+        <button
+          type="button"
+          class="ap-icon"
+          aria-controls="ap-right"
+          aria-expanded={props.panels.right()}
+          aria-label="Toggle project details"
+          title="Toggle project details"
+          data-open-details="true"
+          onClick={() =>
+            props.panels.right() ? props.panels.close() : props.onOpenPanel(props.tab)
+          }
+        >
+          <Icon name={PanelRight} size={17} />
+        </button>
+      </nav>
+    </header>
+  );
+}
