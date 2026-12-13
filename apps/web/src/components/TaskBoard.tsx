@@ -101,6 +101,11 @@ export interface TaskBoardProps {
   readonly prsByThread: Readonly<Record<string, readonly PullRequestInfo[]>>;
   readonly selectedThreadId: string | null;
   readonly isConnected: boolean;
+  readonly viewMode?: TaskBoardViewMode | undefined;
+  readonly onViewModeChange?: ((mode: TaskBoardViewMode) => void) | undefined;
+  readonly showCancelled?: boolean | undefined;
+  readonly onShowCancelledChange?: ((show: boolean) => void) | undefined;
+  readonly manualWorkerCount?: number | undefined;
   readonly onSelectThread: (threadId: string) => void;
   readonly onUpdateTaskStatus: (taskId: string, status: TaskStatus) => void;
   readonly onOpenCoordinatorForTask?: (() => void) | undefined;
@@ -276,8 +281,26 @@ function TaskCard(props: {
 }
 
 export function TaskBoard(props: TaskBoardProps) {
-  const [viewMode, setViewMode] = createSignal<TaskBoardViewMode>("kanban");
-  const [showCancelled, setShowCancelled] = createSignal(false);
+  const [localViewMode, setLocalViewMode] = createSignal<TaskBoardViewMode>("kanban");
+  const [localShowCancelled, setLocalShowCancelled] = createSignal(false);
+
+  const viewMode = () => props.viewMode ?? localViewMode();
+  const setViewMode = (mode: TaskBoardViewMode) => {
+    if (props.onViewModeChange) {
+      props.onViewModeChange(mode);
+    } else {
+      setLocalViewMode(mode);
+    }
+  };
+
+  const showCancelled = () => props.showCancelled ?? localShowCancelled();
+  const setShowCancelled = (next: boolean) => {
+    if (props.onShowCancelledChange) {
+      props.onShowCancelledChange(next);
+    } else {
+      setLocalShowCancelled(next);
+    }
+  };
 
   const visibleStatuses = createMemo<readonly TaskStatus[]>(() =>
     showCancelled() ? ALL_TASK_STATUSES : PRIMARY_TASK_STATUSES,
@@ -300,8 +323,8 @@ export function TaskBoard(props: TaskBoardProps) {
       {/* Header & Controls */}
       <div class="flex items-center justify-between gap-2">
         <div class="flex items-center gap-1.5">
-          <span class="text-[12px] font-semibold tracking-tight text-zinc-100">Task Board</span>
-          <span class="rounded-full bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
+          <span class="text-[12px] font-semibold tracking-tight text-zinc-100">Tracked Tasks</span>
+          <span class="rounded-full bg-zinc-800 px-1.5 py-0.5 font-mono text-[10.5px] text-zinc-300">
             {visibleFlatTasks().length}
           </span>
         </div>
@@ -375,10 +398,16 @@ export function TaskBoard(props: TaskBoardProps) {
             }
           >
             <div class="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 px-3.5 py-5 text-center space-y-2.5">
-              <p class="text-[12px] leading-relaxed text-zinc-400">
+              <p class="text-[12px] leading-relaxed text-zinc-300">
                 No Coordinator-tracked tasks yet. Manually created Worker threads stay in the left
                 sidebar; ask the Coordinator to dispatch tracked tasks onto this board.
               </p>
+              <Show when={(props.manualWorkerCount ?? 0) > 0}>
+                <p class="text-[11px] text-zinc-400">
+                  {props.manualWorkerCount} manual worker
+                  {props.manualWorkerCount === 1 ? "" : "s"} active in the left sidebar.
+                </p>
+              </Show>
               <Show when={props.onOpenCoordinatorForTask}>
                 {(openCoord) => (
                   <button

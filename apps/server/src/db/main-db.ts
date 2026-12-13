@@ -1626,10 +1626,12 @@ export class MainDb {
   private mapRawThreadSummaries(
     rows: readonly RawThreadRow[],
     pendingCounts: ReadonlyMap<string, number>,
+    worktreeBranches: ReadonlyMap<string, string>,
   ): ProjectThreadSummary[] {
     const out: ProjectThreadSummary[] = [];
     for (const row of rows) {
       const mapped = mapThread(row);
+      const branch = worktreeBranches.get(mapped.id);
       out.push({
         id: mapped.id,
         projectId: mapped.projectId,
@@ -1640,6 +1642,7 @@ export class MainDb {
         status: mapped.status,
         ...(mapped.readOnly ? { readOnly: true } : {}),
         remindAt: mapped.remindAt,
+        worktreeBranch: branch ?? null,
         pendingPermissionCount: pendingCounts.get(mapped.id) ?? 0,
         conflictCount: mapped.conflictThreadIds.length,
         updatedAt: mapped.updatedAt,
@@ -1657,12 +1660,21 @@ export class MainDb {
         `SELECT thread_id, COUNT(*) AS cnt FROM permissions WHERE status = 'pending' GROUP BY thread_id`,
       )
       .all() as Array<{ thread_id: string; cnt: number }>;
+    const wtRows = this.reader
+      .prepare(`SELECT thread_id, branch_name FROM thread_worktrees WHERE branch_name IS NOT NULL`)
+      .all() as Array<{ thread_id: string; branch_name: string }>;
     const pendingCounts = new Map<string, number>();
     for (const row of permRows) {
       pendingCounts.set(row.thread_id, row.cnt);
     }
+    const worktreeBranches = new Map<string, string>();
+    for (const row of wtRows) {
+      if (row.branch_name.length > 0 && !worktreeBranches.has(row.thread_id)) {
+        worktreeBranches.set(row.thread_id, row.branch_name);
+      }
+    }
     const out: Record<string, ProjectThreadSummary> = {};
-    for (const summary of this.mapRawThreadSummaries(threadRows, pendingCounts)) {
+    for (const summary of this.mapRawThreadSummaries(threadRows, pendingCounts, worktreeBranches)) {
       out[summary.id] = summary;
     }
     return out;
@@ -1682,11 +1694,22 @@ export class MainDb {
         `SELECT thread_id, COUNT(*) AS cnt FROM permissions WHERE thread_id IN (${placeholders}) AND status = 'pending' GROUP BY thread_id`,
       )
       .all(...uniqueIds) as Array<{ thread_id: string; cnt: number }>;
+    const wtRows = this.reader
+      .prepare(
+        `SELECT thread_id, branch_name FROM thread_worktrees WHERE thread_id IN (${placeholders}) AND branch_name IS NOT NULL`,
+      )
+      .all(...uniqueIds) as Array<{ thread_id: string; branch_name: string }>;
     const pendingCounts = new Map<string, number>();
     for (const row of permRows) {
       pendingCounts.set(row.thread_id, row.cnt);
     }
-    return this.mapRawThreadSummaries(threadRows, pendingCounts);
+    const worktreeBranches = new Map<string, string>();
+    for (const row of wtRows) {
+      if (row.branch_name.length > 0 && !worktreeBranches.has(row.thread_id)) {
+        worktreeBranches.set(row.thread_id, row.branch_name);
+      }
+    }
+    return this.mapRawThreadSummaries(threadRows, pendingCounts, worktreeBranches);
   }
 
   putBlob(

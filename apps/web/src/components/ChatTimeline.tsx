@@ -12,11 +12,23 @@ import {
   type ToolCallItem,
   type Turn,
 } from "@anyprojects/contracts";
-import { createEffect, createMemo, createSignal, For, Match, on, Show, Switch } from "solid-js";
 import {
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  Match,
+  on,
+  onCleanup,
+  Show,
+  Switch,
+} from "solid-js";
+import {
+  matchLeadingSlashCommand,
   parseSlashCommand,
   SLASH_COMMAND_HINTS,
   type SlashCommandHint,
+  stripLeadingSlashCommandBody,
 } from "../slash-commands.js";
 import type { CommandErrorNotice } from "../store.js";
 import {
@@ -45,21 +57,14 @@ export function buildEngineModelDraftKey(threadId: string, engine: EngineId): st
   return `${threadId}:${engine}`;
 }
 
-function matchLeadingSlashToken(trimmedStart: string): {
-  readonly token: string;
-  readonly hint: SlashCommandHint;
-  readonly isExact: boolean;
-} | null {
-  if (!trimmedStart.startsWith("/")) {
-    return null;
+export function formatMiddleTruncate(value: string, maxLength: number): string {
+  if (value.length <= maxLength || maxLength < 5) {
+    return value;
   }
-  const spaceIdx = trimmedStart.search(/\s/);
-  const token = (spaceIdx === -1 ? trimmedStart : trimmedStart.slice(0, spaceIdx)).toLowerCase();
-  const hint = SLASH_COMMAND_HINTS.find((entry) => entry.command.startsWith(token));
-  if (!hint) {
-    return null;
-  }
-  return { token, hint, isExact: token === hint.command };
+  const keep = maxLength - 1;
+  const tailLen = Math.ceil(keep * 0.45);
+  const headLen = keep - tailLen;
+  return `${value.slice(0, headLen)}…${value.slice(value.length - tailLen)}`;
 }
 
 export function applySlashCommandToDraft(currentDraft: string, hint: SlashCommandHint): string {
@@ -67,45 +72,19 @@ export function applySlashCommandToDraft(currentDraft: string, hint: SlashComman
   if (trimmedStart.length === 0) {
     return hint.template;
   }
-  const matched = matchLeadingSlashToken(trimmedStart);
+  const matched = matchLeadingSlashCommand(trimmedStart);
   if (!matched) {
     return `${hint.template}${trimmedStart}`;
   }
   if (matched.isExact && matched.hint.command === hint.command) {
     return currentDraft;
   }
-  let remainder = trimmedStart.slice(matched.token.length).trimStart();
-  if (matched.isExact && matched.hint.command === "/arena") {
-    // Strip the engine-list argument (e.g. "claude,codex") when replacing /arena with another command
-    const spaceIdx = remainder.search(/\s/);
-    if (spaceIdx === -1) {
-      remainder = remainder.includes(",") ? "" : remainder;
-    } else {
-      const firstArg = remainder.slice(0, spaceIdx);
-      if (firstArg.includes(",")) {
-        remainder = remainder.slice(spaceIdx).trimStart();
-      }
-    }
-  }
+  const remainder = stripLeadingSlashCommandBody(trimmedStart);
   return remainder.length > 0 ? `${hint.template}${remainder}` : hint.template;
 }
 
 export function stripLeadingSlashCommand(currentDraft: string): string {
-  const trimmedStart = currentDraft.trimStart();
-  const matched = matchLeadingSlashToken(trimmedStart);
-  if (!matched) {
-    return currentDraft;
-  }
-  let remainder = trimmedStart.slice(matched.token.length).trimStart();
-  if (matched.isExact && matched.hint.command === "/arena") {
-    const spaceIdx = remainder.search(/\s/);
-    if (spaceIdx === -1) {
-      remainder = remainder.includes(",") ? "" : remainder;
-    } else if (remainder.slice(0, spaceIdx).includes(",")) {
-      remainder = remainder.slice(spaceIdx).trimStart();
-    }
-  }
-  return remainder;
+  return stripLeadingSlashCommandBody(currentDraft);
 }
 
 export interface SwitchEngineInput {
@@ -344,7 +323,25 @@ export function ChatTimeline(props: ChatTimelineProps) {
 
   let scrollContainer: HTMLDivElement | undefined;
   let composerTextarea: HTMLTextAreaElement | undefined;
+  let modelInputRef: HTMLInputElement | undefined;
   let stickToBottom = true;
+
+  createEffect(() => {
+    if (!showModelOptions()) {
+      return;
+    }
+    modelInputRef?.focus();
+    const onWindowKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        setShowModelOptions(false);
+      }
+    };
+    window.addEventListener("keydown", onWindowKeyDown);
+    onCleanup(() => {
+      window.removeEventListener("keydown", onWindowKeyDown);
+    });
+  });
 
   const activeEngineKey = createMemo(() => {
     const t = props.thread;
@@ -453,9 +450,53 @@ export function ChatTimeline(props: ChatTimelineProps) {
     );
   });
 
-  const matchingSlashHint = createMemo(
-    () => matchLeadingSlashToken(draft().trimStart())?.hint ?? null,
+  const leadingSlashMatch = createMemo(() => matchLeadingSlashCommand(draft()));
+  const exactSlashHint = createMemo(() =>
+    leadingSlashMatch()?.isExact ? (leadingSlashMatch()?.hint ?? null) : null,
   );
+  const partialSlashHint = createMemo(() => {
+    const m = leadingSlashMatch();
+    return m && !m.isExact ? m.hint : null;
+  });
+
+  const composerModeSummary = createMemo<{
+    readonly label: string;
+    readonly badgeClass: string;
+  } | null>(() => {
+    const exact = exactSlashHint();
+    if (exact) {
+      switch (exact.command) {
+        case "/ask":
+          return {
+            label: "Read-only /ask",
+            badgeClass: "border-cyan-500/40 bg-cyan-500/15 text-cyan-200",
+          };
+        case "/btw":
+          return {
+            label: "Side Worker /btw",
+            badgeClass: "border-indigo-500/40 bg-indigo-500/15 text-indigo-200",
+          };
+        case "/fork":
+          return {
+            label: "Fork Worker /fork",
+            badgeClass: "border-violet-500/40 bg-violet-500/15 text-violet-200",
+          };
+        case "/arena":
+          return {
+            label: "Parallel /arena",
+            badgeClass: "border-amber-500/40 bg-amber-500/15 text-amber-200",
+          };
+      }
+    }
+    const partial = partialSlashHint();
+    if (partial) {
+      return {
+        label: `Plain prompt (Tab → ${partial.command})`,
+        badgeClass: "border-zinc-700 bg-zinc-900 text-zinc-300",
+      };
+    }
+    return null;
+  });
 
   const isTurnActive = () => {
     const status = props.activeTurn?.status;
@@ -528,6 +569,15 @@ export function ChatTimeline(props: ChatTimelineProps) {
   };
 
   const handleKeyDown = (ev: KeyboardEvent) => {
+    if (ev.key === "Tab" && !ev.shiftKey && !ev.isComposing) {
+      const partial = partialSlashHint();
+      if (partial) {
+        ev.preventDefault();
+        setDraft(applySlashCommandToDraft(draft(), partial));
+        setSlashError(null);
+        return;
+      }
+    }
     if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
       ev.preventDefault();
       submitPrompt();
@@ -748,9 +798,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
                   {(branch) => (
                     <span
                       title={`Worktree branch: ${branch()}`}
-                      class="hidden max-w-[150px] truncate rounded border border-zinc-800 bg-zinc-900/90 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300 lg:inline"
+                      class="hidden shrink-0 rounded border border-zinc-700/80 bg-zinc-900/90 px-1.5 py-0.5 font-mono text-[11px] text-zinc-200 lg:inline"
                     >
-                      ⑂ {branch()}
+                      ⑂ {formatMiddleTruncate(branch(), 28)}
                     </span>
                   )}
                 </Show>
@@ -784,7 +834,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                   </span>
                 </Show>
                 <Show when={t().preferredModel || t().preferredEffort}>
-                  <span class="hidden truncate rounded border border-zinc-800 bg-zinc-900/80 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400 xl:inline">
+                  <span class="hidden truncate rounded border border-zinc-700/80 bg-zinc-900/90 px-1.5 py-0.5 font-mono text-[11px] text-zinc-200 xl:inline">
                     {[t().preferredModel, t().preferredEffort].filter(Boolean).join(" · ")}
                   </span>
                 </Show>
@@ -912,12 +962,13 @@ export function ChatTimeline(props: ChatTimelineProps) {
               {ENGINE_META[t().preferredEngine].label}:
             </span>
             <input
+              ref={modelInputRef}
               type="text"
               aria-label="Engine Model"
               placeholder={`Model override for ${ENGINE_META[t().preferredEngine].label} (optional)`}
               value={modelDraft()}
               onInput={(ev) => updateCurrentModelDraft({ model: ev.currentTarget.value })}
-              class="min-w-[200px] flex-1 rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11.5px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500"
+              class="min-w-[200px] flex-1 rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11.5px] text-zinc-200 placeholder-zinc-400 outline-none focus:border-sky-500"
             />
             <select
               aria-label="Engine Effort"
@@ -1046,12 +1097,13 @@ export function ChatTimeline(props: ChatTimelineProps) {
           <div class="flex flex-wrap items-center gap-1.5">
             <For each={SLASH_COMMAND_HINTS}>
               {(hint) => {
-                const active = () => matchingSlashHint()?.command === hint.command;
+                const isExact = () => exactSlashHint()?.command === hint.command;
+                const isSuggestion = () => partialSlashHint()?.command === hint.command;
                 return (
                   <button
                     type="button"
                     title={`${hint.description} — ${hint.syntax}`}
-                    aria-pressed={active()}
+                    aria-pressed={isExact()}
                     disabled={!props.thread || !props.isConnected}
                     onClick={() => {
                       setDraft(applySlashCommandToDraft(draft(), hint));
@@ -1059,9 +1111,11 @@ export function ChatTimeline(props: ChatTimelineProps) {
                       composerTextarea?.focus();
                     }}
                     class={`rounded-md border px-2 py-0.5 font-mono text-[11px] transition-colors disabled:opacity-45 ${
-                      active()
-                        ? "border-indigo-400/60 bg-indigo-500/20 text-indigo-200"
-                        : "border-zinc-700/80 bg-zinc-900/80 text-zinc-300 hover:border-zinc-600 hover:text-zinc-100"
+                      isExact()
+                        ? "border-indigo-400/70 bg-indigo-500/25 text-indigo-100"
+                        : isSuggestion()
+                          ? "border-dashed border-sky-400/60 bg-sky-500/10 text-sky-200"
+                          : "border-zinc-700/80 bg-zinc-900/80 text-zinc-300 hover:border-zinc-600 hover:text-zinc-100"
                     }`}
                   >
                     {hint.command}
@@ -1069,7 +1123,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 );
               }}
             </For>
-            <Show when={matchingSlashHint()}>
+            <Show when={leadingSlashMatch()}>
               <button
                 type="button"
                 aria-label="Clear slash command"
@@ -1078,15 +1132,27 @@ export function ChatTimeline(props: ChatTimelineProps) {
                   setSlashError(null);
                   composerTextarea?.focus();
                 }}
-                class="rounded-md border border-zinc-800 px-1.5 py-0.5 text-[10.5px] text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                class="rounded-md border border-zinc-700/80 px-1.5 py-0.5 text-[10.5px] text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
               >
                 Clear
               </button>
             </Show>
           </div>
-          <Show when={matchingSlashHint()}>
+          <Show
+            when={exactSlashHint()}
+            fallback={
+              <Show when={partialSlashHint()}>
+                {(hint) => (
+                  <span class="truncate font-mono text-[10.5px] text-sky-300/90">
+                    Suggestion: {hint().command} (press Tab to complete · sends as plain prompt
+                    until completed)
+                  </span>
+                )}
+              </Show>
+            }
+          >
             {(hint) => (
-              <span class="truncate font-mono text-[10.5px] text-indigo-300/90">
+              <span class="truncate font-mono text-[10.5px] text-indigo-200">
                 {hint().description} · {hint().syntax}
               </span>
             )}
@@ -1128,7 +1194,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                     ? "Create a project to start…"
                     : "Select a thread to start…"
             }
-            class="w-full resize-none bg-transparent px-3.5 pt-3 pb-2 text-[13px] text-zinc-100 placeholder-zinc-500 outline-none disabled:opacity-50"
+            class="w-full resize-none bg-transparent px-3.5 pt-3 pb-2 text-[13px] text-zinc-100 placeholder-zinc-400 outline-none disabled:opacity-50"
           />
 
           <div class="flex items-center justify-between border-t border-zinc-800/70 px-3 py-2">
@@ -1160,7 +1226,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                     <Show when={t().preferredModel || t().preferredEffort}>
                       <span
                         title="Active thread model / effort override"
-                        class="ml-1 hidden truncate rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300 md:inline"
+                        class="ml-1 hidden truncate rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-0.5 font-mono text-[11px] text-zinc-200 md:inline"
                       >
                         {[t().preferredModel, t().preferredEffort].filter(Boolean).join(" · ")}
                       </span>
@@ -1171,7 +1237,17 @@ export function ChatTimeline(props: ChatTimelineProps) {
             </div>
 
             <div class="flex items-center gap-2">
-              <span class="hidden text-[11px] text-zinc-600 sm:inline">Enter ↵</span>
+              <Show when={composerModeSummary()}>
+                {(mode) => (
+                  <span
+                    data-composer-mode="true"
+                    class={`hidden rounded-md border px-2 py-0.5 font-mono text-[10.5px] sm:inline ${mode().badgeClass}`}
+                  >
+                    {mode().label}
+                  </span>
+                )}
+              </Show>
+              <span class="hidden text-[11px] text-zinc-400 sm:inline">Enter ↵</span>
               <button
                 type="button"
                 disabled={!props.thread || !props.isConnected || draft().trim().length === 0}

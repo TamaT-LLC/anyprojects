@@ -7,7 +7,7 @@ import type {
   SharedContextState,
   Thread,
 } from "@anyprojects/contracts";
-import { createEffect, createMemo, createSignal, For, Match, Show, Switch } from "solid-js";
+import { createMemo, createSignal, For, Match, Show, Switch } from "solid-js";
 
 export const SHARED_CONTEXT_DOC_NAMES: readonly SharedContextDocName[] = [
   "goal",
@@ -56,18 +56,58 @@ export interface ReplaceContextSectionInput {
   readonly heading: string;
   readonly body: string;
   readonly expectedVersion: number;
+  readonly targetProjectId?: string | undefined;
+  readonly isNewSection?: boolean | undefined;
 }
 
 export interface AppendContextEntryInput {
   readonly docName: SharedContextEntryDocName;
   readonly title: string;
   readonly body: string;
+  readonly targetProjectId?: string | undefined;
 }
 
 export interface GoalDraftState {
   readonly editing: boolean;
   readonly heading: string;
   readonly body: string;
+}
+
+export interface ArchNewSectionDraftState {
+  readonly open: boolean;
+  readonly sectionId: string;
+  readonly heading: string;
+  readonly body: string;
+}
+
+export interface ArchEditSectionDraftState {
+  readonly sectionId: string;
+  readonly heading: string;
+  readonly body: string;
+}
+
+export interface ContextEntryDraftState {
+  readonly title: string;
+  readonly body: string;
+}
+
+export const EMPTY_ARCH_NEW_SECTION_DRAFT: ArchNewSectionDraftState = {
+  open: false,
+  sectionId: "",
+  heading: "",
+  body: "",
+};
+
+export const EMPTY_CONTEXT_ENTRY_DRAFT: ContextEntryDraftState = {
+  title: "",
+  body: "",
+};
+
+export function buildContextEntryDraftKey(
+  projectId: string,
+  docName: SharedContextEntryDocName,
+): string {
+  return `${projectId}:${docName}`;
 }
 
 export function resolveGoalDraftForProject(
@@ -95,15 +135,73 @@ export function shouldClearGoalDraftOnAck(
   return current.heading === submitted.heading && current.body === submitted.body;
 }
 
+export function shouldClearArchNewSectionDraftOnAck(
+  current: ArchNewSectionDraftState | undefined,
+  submitted: { readonly sectionId: string; readonly heading: string; readonly body: string },
+): boolean {
+  if (!current) {
+    return false;
+  }
+  return (
+    current.sectionId === submitted.sectionId &&
+    current.heading === submitted.heading &&
+    current.body === submitted.body
+  );
+}
+
+export function shouldClearArchEditSectionDraftOnAck(
+  current: ArchEditSectionDraftState | undefined,
+  submitted: { readonly sectionId: string; readonly heading: string; readonly body: string },
+): boolean {
+  if (!current) {
+    return false;
+  }
+  return (
+    current.sectionId === submitted.sectionId &&
+    current.heading === submitted.heading &&
+    current.body === submitted.body
+  );
+}
+
+export function shouldClearContextEntryDraftOnAck(
+  current: ContextEntryDraftState | undefined,
+  submitted: ContextEntryDraftState,
+): boolean {
+  if (!current) {
+    return false;
+  }
+  return current.title === submitted.title && current.body === submitted.body;
+}
+
 export interface SharedContextPanelProps {
   readonly projectId?: string | undefined;
   readonly projectName?: string | undefined;
   readonly sharedContext: SharedContextState;
   readonly threads: Readonly<Record<string, Thread>>;
   readonly isConnected: boolean;
+  readonly selectedDoc?: SharedContextDocName | undefined;
+  readonly onSelectedDocChange?: ((doc: SharedContextDocName) => void) | undefined;
   readonly goalDraft?: GoalDraftState | undefined;
   readonly onGoalDraftChange?:
     | ((projectId: string, next: GoalDraftState | null) => void)
+    | undefined;
+  readonly archNewSectionDraft?: ArchNewSectionDraftState | undefined;
+  readonly onArchNewSectionDraftChange?:
+    | ((projectId: string, next: ArchNewSectionDraftState | null) => void)
+    | undefined;
+  readonly archEditSectionDraft?: ArchEditSectionDraftState | undefined;
+  readonly onArchEditSectionDraftChange?:
+    | ((projectId: string, next: ArchEditSectionDraftState | null) => void)
+    | undefined;
+  readonly entryDraftsByDoc?:
+    | Readonly<Partial<Record<SharedContextEntryDocName, ContextEntryDraftState>>>
+    | undefined;
+  readonly onEntryDraftChange?:
+    | ((
+        projectId: string,
+        docName: SharedContextEntryDocName,
+        next: ContextEntryDraftState | null,
+      ) => void)
     | undefined;
   readonly onUpdateGoalDocument: (
     sections: readonly SharedContextSection[],
@@ -147,25 +245,29 @@ function authorRoleBadgeClass(role: SharedContextEntry["authorRole"]): string {
 }
 
 export function SharedContextPanel(props: SharedContextPanelProps) {
-  const [selectedDoc, setSelectedDoc] = createSignal<SharedContextDocName>("goal");
+  const [localSelectedDoc, setLocalSelectedDoc] = createSignal<SharedContextDocName>("goal");
+  const selectedDoc = () => props.selectedDoc ?? localSelectedDoc();
+  const setSelectedDoc = (doc: SharedContextDocName) => {
+    if (props.onSelectedDocChange) {
+      props.onSelectedDocChange(doc);
+    } else {
+      setLocalSelectedDoc(doc);
+    }
+  };
 
-  // Local fallback Goal drafts keyed by projectId when parent does not lift state
+  // Local fallback drafts keyed by projectId / (projectId:docName) when parent does not lift state
   const [localGoalDraftsByProject, setLocalGoalDraftsByProject] = createSignal<
     Record<string, GoalDraftState>
   >({});
-
-  // Architecture optimistic-locked section editor state
-  const [editingSectionId, setEditingSectionId] = createSignal<string | null>(null);
-  const [sectionHeadingDraft, setSectionHeadingDraft] = createSignal("");
-  const [sectionBodyDraft, setSectionBodyDraft] = createSignal("");
-  const [addingArchSection, setAddingArchSection] = createSignal(false);
-  const [newSectionIdDraft, setNewSectionIdDraft] = createSignal("");
-  const [newSectionHeadingDraft, setNewSectionHeadingDraft] = createSignal("");
-  const [newSectionBodyDraft, setNewSectionBodyDraft] = createSignal("");
-
-  // Append-only entry form state (decisions / discoveries)
-  const [entryTitle, setEntryTitle] = createSignal("");
-  const [entryBody, setEntryBody] = createSignal("");
+  const [localArchNewByProject, setLocalArchNewByProject] = createSignal<
+    Record<string, ArchNewSectionDraftState>
+  >({});
+  const [localArchEditByProject, setLocalArchEditByProject] = createSignal<
+    Record<string, ArchEditSectionDraftState>
+  >({});
+  const [localEntryDraftsByKey, setLocalEntryDraftsByKey] = createSignal<
+    Record<string, ContextEntryDraftState>
+  >({});
 
   const goalDoc = createMemo(() => props.sharedContext.docs.goal);
   const archDoc = createMemo(() => props.sharedContext.docs.architecture);
@@ -203,6 +305,116 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
     });
   };
 
+  const currentArchNewDraft = createMemo<ArchNewSectionDraftState>(() => {
+    const raw = props.onArchNewSectionDraftChange
+      ? props.archNewSectionDraft
+      : localArchNewByProject()[activeProjectKey()];
+    return raw ?? EMPTY_ARCH_NEW_SECTION_DRAFT;
+  });
+
+  const addingArchSection = () => currentArchNewDraft().open;
+  const newSectionIdDraft = () => currentArchNewDraft().sectionId;
+  const newSectionHeadingDraft = () => currentArchNewDraft().heading;
+  const newSectionBodyDraft = () => currentArchNewDraft().body;
+
+  const updateArchNewDraft = (next: ArchNewSectionDraftState | null) => {
+    const pid = activeProjectKey();
+    if (props.onArchNewSectionDraftChange) {
+      props.onArchNewSectionDraftChange(pid, next);
+      return;
+    }
+    setLocalArchNewByProject((prev) => {
+      if (next === null) {
+        if (!(pid in prev)) {
+          return prev;
+        }
+        const copy = { ...prev };
+        delete copy[pid];
+        return copy;
+      }
+      return { ...prev, [pid]: next };
+    });
+  };
+
+  const currentArchEditDraft = createMemo<ArchEditSectionDraftState | undefined>(() =>
+    props.onArchEditSectionDraftChange
+      ? props.archEditSectionDraft
+      : localArchEditByProject()[activeProjectKey()],
+  );
+
+  const editingSectionId = () => currentArchEditDraft()?.sectionId ?? null;
+  const sectionHeadingDraft = () => currentArchEditDraft()?.heading ?? "";
+  const sectionBodyDraft = () => currentArchEditDraft()?.body ?? "";
+
+  const updateArchEditDraft = (next: ArchEditSectionDraftState | null) => {
+    const pid = activeProjectKey();
+    if (props.onArchEditSectionDraftChange) {
+      props.onArchEditSectionDraftChange(pid, next);
+      return;
+    }
+    setLocalArchEditByProject((prev) => {
+      if (next === null) {
+        if (!(pid in prev)) {
+          return prev;
+        }
+        const copy = { ...prev };
+        delete copy[pid];
+        return copy;
+      }
+      return { ...prev, [pid]: next };
+    });
+  };
+
+  const getEntryDraft = (docName: SharedContextEntryDocName): ContextEntryDraftState => {
+    if (props.onEntryDraftChange) {
+      return props.entryDraftsByDoc?.[docName] ?? EMPTY_CONTEXT_ENTRY_DRAFT;
+    }
+    const key = buildContextEntryDraftKey(activeProjectKey(), docName);
+    return localEntryDraftsByKey()[key] ?? EMPTY_CONTEXT_ENTRY_DRAFT;
+  };
+
+  const updateEntryDraft = (
+    docName: SharedContextEntryDocName,
+    next: ContextEntryDraftState | null,
+  ) => {
+    const pid = activeProjectKey();
+    const normalized =
+      next !== null && next.title.length === 0 && next.body.length === 0 ? null : next;
+    if (props.onEntryDraftChange) {
+      props.onEntryDraftChange(pid, docName, normalized);
+      return;
+    }
+    const key = buildContextEntryDraftKey(pid, docName);
+    setLocalEntryDraftsByKey((prev) => {
+      if (normalized === null) {
+        if (!(key in prev)) {
+          return prev;
+        }
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      }
+      return { ...prev, [key]: normalized };
+    });
+  };
+
+  const hasUnsavedDraftForDoc = (docName: SharedContextDocName): boolean => {
+    if (docName === "goal") {
+      return editingGoal();
+    }
+    if (docName === "architecture") {
+      const n = currentArchNewDraft();
+      const hasNew =
+        n.open ||
+        n.heading.trim().length > 0 ||
+        n.body.trim().length > 0 ||
+        n.sectionId.trim().length > 0;
+      return hasNew || currentArchEditDraft() !== undefined;
+    }
+    const entry = getEntryDraft(docName);
+    return entry.title.trim().length > 0 || entry.body.trim().length > 0;
+  };
+
   const decisionsEntries = createMemo(() =>
     getContextEntriesByDoc(props.sharedContext.entries, "decisions"),
   );
@@ -213,19 +425,6 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
   const partitionedProposals = createMemo(() =>
     partitionContextProposals(props.sharedContext.proposals),
   );
-
-  // Reset inline architecture/entry editors when switching projects to prevent cross-project bleed
-  let prevProjectId: string | undefined = props.projectId;
-  createEffect(() => {
-    const pid = props.projectId;
-    if (pid !== prevProjectId) {
-      prevProjectId = pid;
-      setEditingSectionId(null);
-      setAddingArchSection(false);
-      setEntryTitle("");
-      setEntryBody("");
-    }
-  });
 
   const handleSaveGoal = (ev: SubmitEvent) => {
     ev.preventDefault();
@@ -253,10 +452,14 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
   };
 
   const startEditArchSection = (section: SharedContextSection) => {
-    setAddingArchSection(false);
-    setEditingSectionId(section.sectionId);
-    setSectionHeadingDraft(section.heading);
-    setSectionBodyDraft(section.body);
+    if (addingArchSection()) {
+      updateArchNewDraft({ ...currentArchNewDraft(), open: false });
+    }
+    updateArchEditDraft({
+      sectionId: section.sectionId,
+      heading: section.heading,
+      body: section.body,
+    });
   };
 
   const handleSaveArchSection = (ev: SubmitEvent, sectionId: string) => {
@@ -273,8 +476,12 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
       heading,
       body,
       expectedVersion,
+      targetProjectId: props.projectId,
+      isNewSection: false,
     });
-    setEditingSectionId(null);
+    if (!props.onArchEditSectionDraftChange) {
+      updateArchEditDraft(null);
+    }
   };
 
   const handleAddArchSection = (ev: SubmitEvent) => {
@@ -292,23 +499,26 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
       heading,
       body,
       expectedVersion,
+      targetProjectId: props.projectId,
+      isNewSection: true,
     });
-    setNewSectionIdDraft("");
-    setNewSectionHeadingDraft("");
-    setNewSectionBodyDraft("");
-    setAddingArchSection(false);
+    if (!props.onArchNewSectionDraftChange) {
+      updateArchNewDraft(null);
+    }
   };
 
   const handleAppendEntry = (ev: SubmitEvent, docName: SharedContextEntryDocName) => {
     ev.preventDefault();
-    const title = entryTitle().trim();
-    const body = entryBody().trim();
+    const draft = getEntryDraft(docName);
+    const title = draft.title.trim();
+    const body = draft.body.trim();
     if (!props.isConnected || !title || !body) {
       return;
     }
-    props.onAppendContextEntry({ docName, title, body });
-    setEntryTitle("");
-    setEntryBody("");
+    props.onAppendContextEntry({ docName, title, body, targetProjectId: props.projectId });
+    if (!props.onEntryDraftChange) {
+      updateEntryDraft(docName, null);
+    }
   };
 
   const docVersionBadge = (name: SharedContextDocName): number =>
@@ -473,10 +683,13 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                     : "text-zinc-400 hover:text-zinc-200"
                 }`}
               >
-                <span>{SHARED_CONTEXT_DOC_LABELS[docName]}</span>
-                <span class="font-mono text-[9.5px] text-zinc-500">
-                  v{docVersionBadge(docName)}
+                <span class="flex items-center gap-1.5">
+                  <span>{SHARED_CONTEXT_DOC_LABELS[docName]}</span>
+                  <Show when={hasUnsavedDraftForDoc(docName)}>
+                    <span title="Unsaved draft" class="h-1.5 w-1.5 rounded-full bg-amber-400" />
+                  </Show>
                 </span>
+                <span class="font-mono text-[10px] text-zinc-400">v{docVersionBadge(docName)}</span>
               </button>
             );
           }}
@@ -605,8 +818,16 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                 type="button"
                 disabled={!props.isConnected}
                 onClick={() => {
-                  setEditingSectionId(null);
-                  setAddingArchSection((prev) => !prev);
+                  updateArchEditDraft(null);
+                  const current = currentArchNewDraft();
+                  if (current.open) {
+                    updateArchNewDraft(null);
+                  } else {
+                    updateArchNewDraft({
+                      ...current,
+                      open: true,
+                    });
+                  }
                 }}
                 class="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
               >
@@ -624,9 +845,15 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                   aria-label="New Section Heading"
                   placeholder="Section heading"
                   value={newSectionHeadingDraft()}
-                  onInput={(ev) => setNewSectionHeadingDraft(ev.currentTarget.value)}
+                  onInput={(ev) =>
+                    updateArchNewDraft({
+                      ...currentArchNewDraft(),
+                      open: true,
+                      heading: ev.currentTarget.value,
+                    })
+                  }
                   disabled={!props.isConnected}
-                  class="w-full rounded border border-zinc-700/80 bg-zinc-900 px-2 py-1 text-[11.5px] text-zinc-100 outline-none focus:border-sky-500"
+                  class="w-full rounded border border-zinc-700/80 bg-zinc-900 px-2 py-1 text-[11.5px] text-zinc-100 placeholder-zinc-400 outline-none focus:border-sky-500"
                   required
                 />
                 <input
@@ -634,18 +861,30 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                   aria-label="New Section ID"
                   placeholder="section-id (optional)"
                   value={newSectionIdDraft()}
-                  onInput={(ev) => setNewSectionIdDraft(ev.currentTarget.value)}
+                  onInput={(ev) =>
+                    updateArchNewDraft({
+                      ...currentArchNewDraft(),
+                      open: true,
+                      sectionId: ev.currentTarget.value,
+                    })
+                  }
                   disabled={!props.isConnected}
-                  class="w-full rounded border border-zinc-700/80 bg-zinc-900 px-2 py-1 font-mono text-[11px] text-zinc-300 outline-none focus:border-sky-500"
+                  class="w-full rounded border border-zinc-700/80 bg-zinc-900 px-2 py-1 font-mono text-[11px] text-zinc-300 placeholder-zinc-400 outline-none focus:border-sky-500"
                 />
                 <textarea
                   rows={3}
                   aria-label="New Section Body"
                   placeholder="Architecture details…"
                   value={newSectionBodyDraft()}
-                  onInput={(ev) => setNewSectionBodyDraft(ev.currentTarget.value)}
+                  onInput={(ev) =>
+                    updateArchNewDraft({
+                      ...currentArchNewDraft(),
+                      open: true,
+                      body: ev.currentTarget.value,
+                    })
+                  }
                   disabled={!props.isConnected}
-                  class="w-full resize-y rounded border border-zinc-700/80 bg-zinc-900 px-2 py-1.5 text-[11.5px] text-zinc-200 outline-none focus:border-sky-500"
+                  class="w-full resize-y rounded border border-zinc-700/80 bg-zinc-900 px-2 py-1.5 text-[11.5px] text-zinc-200 placeholder-zinc-400 outline-none focus:border-sky-500"
                 />
                 <button
                   type="submit"
@@ -715,7 +954,13 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                               type="text"
                               aria-label="Architecture Section Heading"
                               value={sectionHeadingDraft()}
-                              onInput={(ev) => setSectionHeadingDraft(ev.currentTarget.value)}
+                              onInput={(ev) =>
+                                updateArchEditDraft({
+                                  sectionId: section.sectionId,
+                                  heading: ev.currentTarget.value,
+                                  body: sectionBodyDraft(),
+                                })
+                              }
                               disabled={!props.isConnected}
                               class="w-full rounded border border-zinc-700/80 bg-zinc-900 px-2 py-1 text-[11.5px] text-zinc-100 outline-none focus:border-sky-500"
                               required
@@ -724,7 +969,13 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                               rows={3}
                               aria-label="Architecture Section Body"
                               value={sectionBodyDraft()}
-                              onInput={(ev) => setSectionBodyDraft(ev.currentTarget.value)}
+                              onInput={(ev) =>
+                                updateArchEditDraft({
+                                  sectionId: section.sectionId,
+                                  heading: sectionHeadingDraft(),
+                                  body: ev.currentTarget.value,
+                                })
+                              }
                               disabled={!props.isConnected}
                               class="w-full resize-y rounded border border-zinc-700/80 bg-zinc-900 px-2 py-1.5 text-[11.5px] text-zinc-200 outline-none focus:border-sky-500"
                             />
@@ -740,7 +991,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                               </button>
                               <button
                                 type="button"
-                                onClick={() => setEditingSectionId(null)}
+                                onClick={() => updateArchEditDraft(null)}
                                 class="rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-zinc-700"
                               >
                                 Cancel
@@ -834,35 +1085,49 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                   onSubmit={(ev) => handleAppendEntry(ev, activeEntryDoc())}
                   class="border-t border-zinc-800/80 pt-2.5 space-y-2"
                 >
-                  <div class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                  <div class="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400">
                     Append to {SHARED_CONTEXT_DOC_LABELS[activeEntryDoc()]}
                   </div>
                   <input
                     type="text"
                     aria-label="Context Entry Title"
-                    placeholder={`New ${activeEntryDoc().slice(0, -1)} title`}
-                    value={entryTitle()}
-                    onInput={(ev) => setEntryTitle(ev.currentTarget.value)}
+                    placeholder={
+                      activeEntryDoc() === "discoveries"
+                        ? "New discovery title"
+                        : "New decision title"
+                    }
+                    value={getEntryDraft(activeEntryDoc()).title}
+                    onInput={(ev) =>
+                      updateEntryDraft(activeEntryDoc(), {
+                        title: ev.currentTarget.value,
+                        body: getEntryDraft(activeEntryDoc()).body,
+                      })
+                    }
                     disabled={!props.isConnected}
-                    class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[11.5px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
+                    class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[11.5px] text-zinc-100 placeholder-zinc-400 outline-none focus:border-sky-500 disabled:opacity-50"
                     required
                   />
                   <textarea
                     rows={2}
                     aria-label="Context Entry Body"
                     placeholder="Record decision rationale or discovery notes…"
-                    value={entryBody()}
-                    onInput={(ev) => setEntryBody(ev.currentTarget.value)}
+                    value={getEntryDraft(activeEntryDoc()).body}
+                    onInput={(ev) =>
+                      updateEntryDraft(activeEntryDoc(), {
+                        title: getEntryDraft(activeEntryDoc()).title,
+                        body: ev.currentTarget.value,
+                      })
+                    }
                     disabled={!props.isConnected}
-                    class="w-full resize-none rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1.5 text-[11.5px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
+                    class="w-full resize-none rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1.5 text-[11.5px] text-zinc-200 placeholder-zinc-400 outline-none focus:border-sky-500 disabled:opacity-50"
                     required
                   />
                   <button
                     type="submit"
                     disabled={
                       !props.isConnected ||
-                      entryTitle().trim().length === 0 ||
-                      entryBody().trim().length === 0
+                      getEntryDraft(activeEntryDoc()).title.trim().length === 0 ||
+                      getEntryDraft(activeEntryDoc()).body.trim().length === 0
                     }
                     class="w-full rounded-lg bg-sky-600 px-3 py-1.5 text-[11.5px] font-semibold text-white transition-colors hover:bg-sky-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
                   >

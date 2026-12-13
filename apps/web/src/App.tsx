@@ -1,6 +1,8 @@
 import type {
   EngineId,
   PermissionDecision,
+  SharedContextDocName,
+  SharedContextEntryDocName,
   SharedContextSection,
   TaskStatus,
   Turn,
@@ -32,31 +34,75 @@ import {
   type ProjectSettingsUpdateInput,
   RightInspector,
   type RightPaneTab,
+  shouldClearSetupScriptDraftOnAck,
 } from "./components/RightInspector.js";
 import {
   type AppendContextEntryInput,
+  type ArchEditSectionDraftState,
+  type ArchNewSectionDraftState,
+  buildContextEntryDraftKey,
+  type ContextEntryDraftState,
   type GoalDraftState,
   type ReplaceContextSectionInput,
+  shouldClearArchEditSectionDraftOnAck,
+  shouldClearArchNewSectionDraftOnAck,
+  shouldClearContextEntryDraftOnAck,
   shouldClearGoalDraftOnAck,
 } from "./components/SharedContextPanel.js";
+import type { TaskBoardViewMode } from "./components/TaskBoard.js";
 import { createWorkspaceStore } from "./store.js";
+import { loadPersistedUiSession, savePersistedUiSession } from "./ui-session-storage.js";
 import { createWorkspaceWsClient, type WorkspaceWsClient } from "./ws-client.js";
+
+export const COORDINATOR_TASK_DISPATCH_TEMPLATE = "Create and dispatch a tracked task to: ";
+
+export function resolveCoordinatorTaskDraft(existingDraft: string): string {
+  return existingDraft.trim().length > 0 ? existingDraft : COORDINATOR_TASK_DISPATCH_TEMPLATE;
+}
 
 export function App() {
   let wsClient: WorkspaceWsClient | null = null;
+  const initialSession = loadPersistedUiSession();
 
-  const [draftsByThread, setDraftsByThread] = createSignal<Record<string, string>>({});
+  const [draftsByThread, setDraftsByThread] = createSignal<Record<string, string>>(
+    initialSession.draftsByThread ?? {},
+  );
   const [goalDraftsByProject, setGoalDraftsByProject] = createSignal<
     Record<string, GoalDraftState>
-  >({});
-  const [prDraftsByKey, setPrDraftsByKey] = createSignal<Record<string, PullRequestDraftState>>({});
+  >(initialSession.goalDraftsByProject ?? {});
+  const [archNewByProject, setArchNewByProject] = createSignal<
+    Record<string, ArchNewSectionDraftState>
+  >(initialSession.archNewByProject ?? {});
+  const [archEditByProject, setArchEditByProject] = createSignal<
+    Record<string, ArchEditSectionDraftState>
+  >(initialSession.archEditByProject ?? {});
+  const [entryDraftsByKey, setEntryDraftsByKey] = createSignal<
+    Record<string, ContextEntryDraftState>
+  >(initialSession.entryDraftsByKey ?? {});
+  const [prDraftsByKey, setPrDraftsByKey] = createSignal<Record<string, PullRequestDraftState>>(
+    initialSession.prDraftsByKey ?? {},
+  );
+  const [setupScriptDraftsByProject, setSetupScriptDraftsByProject] = createSignal<
+    Record<string, string>
+  >(initialSession.setupScriptDraftsByProject ?? {});
   const [modelDraftsByKey, setModelDraftsByKey] = createSignal<Record<string, EngineModelDraft>>(
-    {},
+    initialSession.modelDraftsByKey ?? {},
   );
   const [appliedConfigByKey, setAppliedConfigByKey] = createSignal<
     Record<string, AppliedEngineConfig>
-  >({});
-  const [rightTab, setRightTab] = createSignal<RightPaneTab>("inspector");
+  >(initialSession.appliedConfigByKey ?? {});
+  const [rightTab, setRightTab] = createSignal<RightPaneTab>(
+    initialSession.rightTab ?? "inspector",
+  );
+  const [selectedContextDoc, setSelectedContextDoc] = createSignal<SharedContextDocName>(
+    initialSession.selectedContextDoc ?? "goal",
+  );
+  const [taskViewMode, setTaskViewMode] = createSignal<TaskBoardViewMode>(
+    initialSession.taskViewMode ?? "kanban",
+  );
+  const [taskShowCancelled, setTaskShowCancelled] = createSignal<boolean>(
+    initialSession.taskShowCancelled ?? false,
+  );
   const [openNewProjectTick, setOpenNewProjectTick] = createSignal(0);
   const [projectCreateReset, setProjectCreateReset] = createSignal<ProjectCreateResetSignal | null>(
     null,
@@ -73,6 +119,34 @@ export function App() {
         readonly kind: "goal";
         readonly projectId: string;
         readonly submitted: { readonly heading: string; readonly body: string };
+      }
+    | {
+        readonly kind: "archNew";
+        readonly projectId: string;
+        readonly submitted: {
+          readonly sectionId: string;
+          readonly heading: string;
+          readonly body: string;
+        };
+      }
+    | {
+        readonly kind: "archEdit";
+        readonly projectId: string;
+        readonly submitted: {
+          readonly sectionId: string;
+          readonly heading: string;
+          readonly body: string;
+        };
+      }
+    | {
+        readonly kind: "contextEntry";
+        readonly key: string;
+        readonly submitted: ContextEntryDraftState;
+      }
+    | {
+        readonly kind: "setupScript";
+        readonly projectId: string;
+        readonly submittedScript: string;
       }
     | {
         readonly kind: "pr";
@@ -113,6 +187,51 @@ export function App() {
           delete copy[settlement.projectId];
           return copy;
         });
+      } else if (settlement.kind === "archNew") {
+        setArchNewByProject((prev) => {
+          if (
+            !shouldClearArchNewSectionDraftOnAck(prev[settlement.projectId], settlement.submitted)
+          ) {
+            return prev;
+          }
+          const copy = { ...prev };
+          delete copy[settlement.projectId];
+          return copy;
+        });
+      } else if (settlement.kind === "archEdit") {
+        setArchEditByProject((prev) => {
+          if (
+            !shouldClearArchEditSectionDraftOnAck(prev[settlement.projectId], settlement.submitted)
+          ) {
+            return prev;
+          }
+          const copy = { ...prev };
+          delete copy[settlement.projectId];
+          return copy;
+        });
+      } else if (settlement.kind === "contextEntry") {
+        setEntryDraftsByKey((prev) => {
+          if (!shouldClearContextEntryDraftOnAck(prev[settlement.key], settlement.submitted)) {
+            return prev;
+          }
+          const copy = { ...prev };
+          delete copy[settlement.key];
+          return copy;
+        });
+      } else if (settlement.kind === "setupScript") {
+        setSetupScriptDraftsByProject((prev) => {
+          if (
+            !shouldClearSetupScriptDraftOnAck(
+              prev[settlement.projectId],
+              settlement.submittedScript,
+            )
+          ) {
+            return prev;
+          }
+          const copy = { ...prev };
+          delete copy[settlement.projectId];
+          return copy;
+        });
       } else if (settlement.kind === "pr") {
         setPrDraftsByKey((prev) => {
           if (!shouldClearPrDraftOnAck(prev[settlement.key], settlement.submitted)) {
@@ -145,6 +264,37 @@ export function App() {
     return pid ? goalDraftsByProject()[pid] : undefined;
   };
 
+  const currentArchNewDraft = () => {
+    const pid = store.state.projectId;
+    return pid ? archNewByProject()[pid] : undefined;
+  };
+
+  const currentArchEditDraft = () => {
+    const pid = store.state.projectId;
+    return pid ? archEditByProject()[pid] : undefined;
+  };
+
+  const currentEntryDraftsByDoc = createMemo<
+    Partial<Record<SharedContextEntryDocName, ContextEntryDraftState>>
+  >(() => {
+    const pid = store.state.projectId;
+    if (!pid) {
+      return {};
+    }
+    const map = entryDraftsByKey();
+    const decisions = map[buildContextEntryDraftKey(pid, "decisions")];
+    const discoveries = map[buildContextEntryDraftKey(pid, "discoveries")];
+    return {
+      ...(decisions ? { decisions } : {}),
+      ...(discoveries ? { discoveries } : {}),
+    };
+  });
+
+  const currentSetupScriptDraft = () => {
+    const pid = store.state.projectId;
+    return pid ? setupScriptDraftsByProject()[pid] : undefined;
+  };
+
   const currentPrDraft = () => {
     const pid = store.state.projectId;
     const tid = store.state.selectedThreadId;
@@ -154,11 +304,117 @@ export function App() {
     return prDraftsByKey()[buildPullRequestDraftKey(pid, tid)];
   };
 
+  const hasUnsavedContextDraft = createMemo(() => {
+    const goal = currentGoalDraft();
+    if (goal?.editing) {
+      return true;
+    }
+    const archNew = currentArchNewDraft();
+    if (
+      archNew &&
+      (archNew.open ||
+        archNew.heading.trim().length > 0 ||
+        archNew.body.trim().length > 0 ||
+        archNew.sectionId.trim().length > 0)
+    ) {
+      return true;
+    }
+    if (currentArchEditDraft() !== undefined) {
+      return true;
+    }
+    const entries = currentEntryDraftsByDoc();
+    return Boolean(
+      (entries.decisions &&
+        (entries.decisions.title.trim().length > 0 || entries.decisions.body.trim().length > 0)) ||
+        (entries.discoveries &&
+          (entries.discoveries.title.trim().length > 0 ||
+            entries.discoveries.body.trim().length > 0)),
+    );
+  });
+
+  const hasUnsavedPrDraft = createMemo(() => {
+    const pr = currentPrDraft();
+    return Boolean(pr && (pr.title.trim().length > 0 || pr.body.trim().length > 0));
+  });
+
   const handleGoalDraftChange = (projectId: string, next: GoalDraftState | null) => {
     if (!projectId) {
       return;
     }
     setGoalDraftsByProject((prev) => {
+      if (next === null) {
+        if (!(projectId in prev)) {
+          return prev;
+        }
+        const copy = { ...prev };
+        delete copy[projectId];
+        return copy;
+      }
+      return { ...prev, [projectId]: next };
+    });
+  };
+
+  const handleArchNewDraftChange = (projectId: string, next: ArchNewSectionDraftState | null) => {
+    if (!projectId) {
+      return;
+    }
+    setArchNewByProject((prev) => {
+      if (next === null) {
+        if (!(projectId in prev)) {
+          return prev;
+        }
+        const copy = { ...prev };
+        delete copy[projectId];
+        return copy;
+      }
+      return { ...prev, [projectId]: next };
+    });
+  };
+
+  const handleArchEditDraftChange = (projectId: string, next: ArchEditSectionDraftState | null) => {
+    if (!projectId) {
+      return;
+    }
+    setArchEditByProject((prev) => {
+      if (next === null) {
+        if (!(projectId in prev)) {
+          return prev;
+        }
+        const copy = { ...prev };
+        delete copy[projectId];
+        return copy;
+      }
+      return { ...prev, [projectId]: next };
+    });
+  };
+
+  const handleEntryDraftChange = (
+    projectId: string,
+    docName: SharedContextEntryDocName,
+    next: ContextEntryDraftState | null,
+  ) => {
+    if (!projectId) {
+      return;
+    }
+    const key = buildContextEntryDraftKey(projectId, docName);
+    setEntryDraftsByKey((prev) => {
+      if (next === null) {
+        if (!(key in prev)) {
+          return prev;
+        }
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      }
+      return { ...prev, [key]: next };
+    });
+  };
+
+  const handleSetupScriptDraftChange = (projectId: string, next: string | null) => {
+    if (!projectId) {
+      return;
+    }
+    setSetupScriptDraftsByProject((prev) => {
       if (next === null) {
         if (!(projectId in prev)) {
           return prev;
@@ -198,6 +454,66 @@ export function App() {
       [tid]: value,
     }));
   };
+
+  // Restore saved project/thread selection once after the first server snapshot arrives
+  let restoredSavedSelection = false;
+  createEffect(() => {
+    if (restoredSavedSelection) {
+      return;
+    }
+    const savedProjectId = initialSession.selectedProjectId;
+    if (!savedProjectId) {
+      restoredSavedSelection = true;
+      return;
+    }
+    const projects = store.state.projects;
+    if (Object.keys(projects).length === 0) {
+      return;
+    }
+    restoredSavedSelection = true;
+    if (!(savedProjectId in projects)) {
+      return;
+    }
+    const savedThreadId = initialSession.selectedThreadId;
+    const hasSavedThread =
+      savedThreadId !== undefined &&
+      (store.state.threads[savedThreadId]?.projectId === savedProjectId ||
+        store.state.threadSummaries[savedThreadId]?.projectId === savedProjectId);
+    if (savedProjectId === store.state.projectId) {
+      if (hasSavedThread && savedThreadId && store.state.selectedThreadId !== savedThreadId) {
+        store.selectThread(savedThreadId);
+      }
+      return;
+    }
+    if (hasSavedThread && savedThreadId) {
+      store.selectProjectThread(savedProjectId, savedThreadId);
+    } else {
+      store.selectProject(savedProjectId);
+    }
+  });
+
+  // Persist active UI location and unsaved drafts across same-tab reloads
+  createEffect(() => {
+    const pid = store.state.projectId;
+    const tid = store.state.selectedThreadId;
+    savePersistedUiSession({
+      ...(pid ? { selectedProjectId: pid } : {}),
+      ...(tid ? { selectedThreadId: tid } : {}),
+      rightTab: rightTab(),
+      selectedContextDoc: selectedContextDoc(),
+      taskViewMode: taskViewMode(),
+      taskShowCancelled: taskShowCancelled(),
+      draftsByThread: draftsByThread(),
+      goalDraftsByProject: goalDraftsByProject(),
+      prDraftsByKey: prDraftsByKey(),
+      archNewByProject: archNewByProject(),
+      archEditByProject: archEditByProject(),
+      entryDraftsByKey: entryDraftsByKey(),
+      setupScriptDraftsByProject: setupScriptDraftsByProject(),
+      modelDraftsByKey: modelDraftsByKey(),
+      appliedConfigByKey: appliedConfigByKey(),
+    });
+  });
 
   // Sync liveThreads subscription whenever active project or selected thread changes
   let lastSubscribedKey = "";
@@ -275,6 +591,12 @@ export function App() {
 
   const coordinatorThread = createMemo(() =>
     projectThreads().find((thread) => thread.role === "coordinator"),
+  );
+
+  const manualWorkerCount = createMemo(
+    () =>
+      projectThreads().filter((thread) => thread.role === "worker" && thread.status !== "archived")
+        .length,
   );
 
   const selectedThread = createMemo(() => {
@@ -421,6 +743,14 @@ export function App() {
     const coord = coordinatorThread();
     if (coord) {
       store.selectThread(coord.id);
+      setDraftsByThread((prev) => {
+        const existing = prev[coord.id] ?? "";
+        const next = resolveCoordinatorTaskDraft(existing);
+        if (next === existing) {
+          return prev;
+        }
+        return { ...prev, [coord.id]: next };
+      });
     }
     setFocusComposerTick((n) => n + 1);
   };
@@ -655,7 +985,10 @@ export function App() {
     if (!projectId) {
       return;
     }
-    wsClient?.updateProjectSettings({
+    if (input.targetProjectId !== undefined && input.targetProjectId !== projectId) {
+      return;
+    }
+    const res = wsClient?.updateProjectSettings({
       projectId,
       ...(input.autoFailoverEnabled !== undefined
         ? { autoFailoverEnabled: input.autoFailoverEnabled }
@@ -668,6 +1001,16 @@ export function App() {
         ? { requireIndependentReview: input.requireIndependentReview }
         : {}),
     });
+    if (res?.sent && input.worktreeSetupScript !== undefined) {
+      const currentDraft = setupScriptDraftsByProject()[projectId];
+      if (currentDraft !== undefined) {
+        pendingDraftSettlements.set(res.commandId, {
+          kind: "setupScript",
+          projectId,
+          submittedScript: currentDraft,
+        });
+      }
+    }
   };
 
   const handleCreatePullRequest = (input: CreatePullRequestFormInput) => {
@@ -748,7 +1091,10 @@ export function App() {
     if (!projectId) {
       return;
     }
-    wsClient?.replaceContextSection({
+    if (input.targetProjectId !== undefined && input.targetProjectId !== projectId) {
+      return;
+    }
+    const res = wsClient?.replaceContextSection({
       projectId,
       docName: input.docName,
       sectionId: input.sectionId,
@@ -756,6 +1102,27 @@ export function App() {
       body: input.body,
       expectedVersion: input.expectedVersion,
     });
+    if (res?.sent && input.docName === "architecture") {
+      if (input.isNewSection) {
+        const current = archNewByProject()[projectId];
+        pendingDraftSettlements.set(res.commandId, {
+          kind: "archNew",
+          projectId,
+          submitted: current
+            ? { sectionId: current.sectionId, heading: current.heading, body: current.body }
+            : { sectionId: input.sectionId, heading: input.heading, body: input.body },
+        });
+      } else {
+        const current = archEditByProject()[projectId];
+        pendingDraftSettlements.set(res.commandId, {
+          kind: "archEdit",
+          projectId,
+          submitted: current
+            ? { sectionId: current.sectionId, heading: current.heading, body: current.body }
+            : { sectionId: input.sectionId, heading: input.heading, body: input.body },
+        });
+      }
+    }
   };
 
   const handleAppendContextEntry = (input: AppendContextEntryInput) => {
@@ -763,13 +1130,25 @@ export function App() {
     if (!projectId) {
       return;
     }
-    wsClient?.appendContextEntry({
+    if (input.targetProjectId !== undefined && input.targetProjectId !== projectId) {
+      return;
+    }
+    const res = wsClient?.appendContextEntry({
       projectId,
       docName: input.docName,
       title: input.title,
       body: input.body,
       sourceThreadId: store.state.selectedThreadId,
     });
+    if (res?.sent) {
+      const key = buildContextEntryDraftKey(projectId, input.docName);
+      const current = entryDraftsByKey()[key];
+      pendingDraftSettlements.set(res.commandId, {
+        kind: "contextEntry",
+        key,
+        submitted: current ?? { title: input.title, body: input.body },
+      });
+    }
   };
 
   const handleReviewContextProposal = (proposalId: string, decision: "accept" | "reject") => {
@@ -937,10 +1316,27 @@ export function App() {
         isCreatingPr={isCreatingPr()}
         activeTab={rightTab()}
         onActiveTabChange={setRightTab}
+        selectedContextDoc={selectedContextDoc()}
+        onSelectedContextDocChange={setSelectedContextDoc}
         goalDraft={currentGoalDraft()}
         onGoalDraftChange={handleGoalDraftChange}
+        archNewSectionDraft={currentArchNewDraft()}
+        onArchNewSectionDraftChange={handleArchNewDraftChange}
+        archEditSectionDraft={currentArchEditDraft()}
+        onArchEditSectionDraftChange={handleArchEditDraftChange}
+        entryDraftsByDoc={currentEntryDraftsByDoc()}
+        onEntryDraftChange={handleEntryDraftChange}
         prDraft={currentPrDraft()}
         onPrDraftChange={handlePrDraftChange}
+        setupScriptDraft={currentSetupScriptDraft()}
+        onSetupScriptDraftChange={handleSetupScriptDraftChange}
+        taskViewMode={taskViewMode()}
+        onTaskViewModeChange={setTaskViewMode}
+        taskShowCancelled={taskShowCancelled()}
+        onTaskShowCancelledChange={setTaskShowCancelled}
+        manualWorkerCount={manualWorkerCount()}
+        hasUnsavedContextDraft={hasUnsavedContextDraft()}
+        hasUnsavedPrDraft={hasUnsavedPrDraft()}
         onSelectThread={handleSelectThread}
         onOpenCoordinatorForTask={handleOpenCoordinatorForTask}
         onResolvePermission={handleResolvePermission}

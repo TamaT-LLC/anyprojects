@@ -746,6 +746,10 @@ export class WsGateway {
         summaryThreadIds.add(op.permission.threadId);
       } else if (op.op === "conflicts.updated") {
         summaryThreadIds.add(op.threadId);
+      } else if (op.op === "worktree.created") {
+        summaryThreadIds.add(op.worktree.threadId);
+      } else if (op.op === "worktree.removed") {
+        summaryThreadIds.add(op.threadId);
       } else if (op.op === "project.upserted") {
         upsertedProjects.set(op.project.id, op.project);
       }
