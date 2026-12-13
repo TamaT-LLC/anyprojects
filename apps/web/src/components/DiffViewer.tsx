@@ -18,14 +18,44 @@ import {
 import { getSharedShikiHighlightClient, type ShikiHighlightClient } from "../shiki-client.js";
 import { ConflictBadge, collectConflictFiles } from "./EngineBadge.js";
 
+export interface PullRequestDraftState {
+  readonly title: string;
+  readonly body: string;
+  readonly baseBranch: string;
+  readonly draft: boolean;
+}
+
+export function buildPullRequestDraftKey(projectId: string, threadId: string): string {
+  return `${projectId}:${threadId}`;
+}
+
+export function shouldClearPrDraftOnAck(
+  current: PullRequestDraftState | undefined,
+  submitted: PullRequestDraftState,
+): boolean {
+  if (!current) {
+    return false;
+  }
+  return (
+    current.title === submitted.title &&
+    current.body === submitted.body &&
+    current.baseBranch === submitted.baseBranch &&
+    current.draft === submitted.draft
+  );
+}
+
 export interface CreatePullRequestFormInput {
   readonly title: string;
   readonly body: string;
   readonly baseBranch?: string;
   readonly draft: boolean;
+  readonly targetProjectId?: string;
+  readonly targetThreadId?: string;
 }
 
 export interface DiffViewerProps {
+  readonly projectId?: string | undefined;
+  readonly projectName?: string | undefined;
   readonly thread: Thread | undefined;
   readonly worktree: ThreadWorktreeInfo | undefined;
   readonly diff: ThreadDiffPayload | undefined;
@@ -36,6 +66,10 @@ export interface DiffViewerProps {
   readonly defaultBaseBranch: string;
   readonly isConnected: boolean;
   readonly isCreatingPr: boolean;
+  readonly prDraft?: PullRequestDraftState | undefined;
+  readonly onPrDraftChange?:
+    | ((key: string, next: PullRequestDraftState | null) => void)
+    | undefined;
   readonly onRequestDiff: () => void;
   readonly onCreatePullRequest: (input: CreatePullRequestFormInput) => void;
   readonly highlightClient?: ShikiHighlightClient;
@@ -212,18 +246,55 @@ export function DiffViewer(props: DiffViewerProps) {
   const highlightClient = props.highlightClient ?? getSharedShikiHighlightClient();
 
   const [selectedFilePath, setSelectedFilePath] = createSignal<string | null>(null);
-  const [prTitle, setPrTitle] = createSignal("");
-  const [prBody, setPrBody] = createSignal("");
-  const [prBaseBranch, setPrBaseBranch] = createSignal("");
-  const [prDraft, setPrDraft] = createSignal(false);
+  const [localPrDraftsByKey, setLocalPrDraftsByKey] = createSignal<
+    Record<string, PullRequestDraftState>
+  >({});
 
-  // Sync default base branch and PR title hint when thread or worktree changes
-  createEffect(() => {
-    const base = props.worktree?.baseBranch || props.defaultBaseBranch || "main";
-    if (prBaseBranch().trim().length === 0) {
-      setPrBaseBranch(base);
-    }
+  const activeDraftKey = createMemo(() => {
+    const pid = props.projectId ?? props.thread?.projectId ?? "";
+    const tid = props.thread?.id ?? "";
+    return buildPullRequestDraftKey(pid, tid);
   });
+
+  const resolvedDefaultBase = () => props.worktree?.baseBranch || props.defaultBaseBranch || "main";
+
+  const currentPrDraft = createMemo<PullRequestDraftState>(() => {
+    const saved = props.onPrDraftChange ? props.prDraft : localPrDraftsByKey()[activeDraftKey()];
+    if (saved) {
+      return saved;
+    }
+    return {
+      title: "",
+      body: "",
+      baseBranch: resolvedDefaultBase(),
+      draft: false,
+    };
+  });
+
+  const prTitle = () => currentPrDraft().title;
+  const prBody = () => currentPrDraft().body;
+  const prBaseBranch = () => currentPrDraft().baseBranch;
+  const prDraft = () => currentPrDraft().draft;
+
+  const updatePrDraft = (patch: Partial<PullRequestDraftState> | null) => {
+    const key = activeDraftKey();
+    const nextValue = patch === null ? null : { ...currentPrDraft(), ...patch };
+    if (props.onPrDraftChange) {
+      props.onPrDraftChange(key, nextValue);
+      return;
+    }
+    setLocalPrDraftsByKey((prev) => {
+      if (nextValue === null) {
+        if (!(key in prev)) {
+          return prev;
+        }
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      }
+      return { ...prev, [key]: nextValue };
+    });
+  };
 
   const files = createMemo(() => props.diff?.files ?? []);
 
@@ -261,18 +332,23 @@ export function DiffViewer(props: DiffViewerProps) {
   const handleSubmitPr = (ev: SubmitEvent) => {
     ev.preventDefault();
     const title = prTitle().trim();
-    if (!title || !props.isConnected || props.isCreatingPr) {
+    const thread = props.thread;
+    if (!title || !thread || !props.isConnected || props.isCreatingPr) {
       return;
     }
+    const targetProjectId = props.projectId ?? thread.projectId;
     props.onCreatePullRequest({
       title,
       body: prBody().trim(),
       ...(prBaseBranch().trim().length > 0 ? { baseBranch: prBaseBranch().trim() } : {}),
       draft: prDraft(),
+      targetProjectId,
+      targetThreadId: thread.id,
     });
-    setPrTitle("");
-    setPrBody("");
-    setPrDraft(false);
+    // When parent lifts draft state, clear only after confirmed ack so failed PR creation preserves the draft.
+    if (!props.onPrDraftChange) {
+      updatePrDraft(null);
+    }
   };
 
   return (
@@ -476,12 +552,27 @@ export function DiffViewer(props: DiffViewerProps) {
         </Show>
 
         <form onSubmit={handleSubmitPr} class="space-y-2">
+          <Show when={props.thread}>
+            {(t) => (
+              <div class="flex items-center justify-between gap-2 text-[10.5px] text-zinc-400">
+                <span class="truncate font-mono">
+                  Target: {props.projectName ? `${props.projectName} / ` : ""}
+                  {t().title}
+                </span>
+                <Show when={files().length === 0}>
+                  <span class="shrink-0 text-[10px] text-zinc-500">
+                    0 diff files (branch PR ok)
+                  </span>
+                </Show>
+              </div>
+            )}
+          </Show>
           <input
             type="text"
             aria-label="PR Title"
             placeholder="Pull request title"
             value={prTitle()}
-            onInput={(ev) => setPrTitle(ev.currentTarget.value)}
+            onInput={(ev) => updatePrDraft({ title: ev.currentTarget.value })}
             disabled={!props.isConnected || !props.thread}
             class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2.5 py-1.5 text-[12px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
             required
@@ -491,7 +582,7 @@ export function DiffViewer(props: DiffViewerProps) {
             aria-label="PR Body"
             placeholder="Describe changes (optional)…"
             value={prBody()}
-            onInput={(ev) => setPrBody(ev.currentTarget.value)}
+            onInput={(ev) => updatePrDraft({ body: ev.currentTarget.value })}
             disabled={!props.isConnected || !props.thread}
             class="w-full resize-none rounded border border-zinc-700/80 bg-zinc-950 px-2.5 py-1.5 text-[11.5px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
           />
@@ -501,7 +592,7 @@ export function DiffViewer(props: DiffViewerProps) {
               aria-label="Base Branch"
               placeholder="Base branch (main)"
               value={prBaseBranch()}
-              onInput={(ev) => setPrBaseBranch(ev.currentTarget.value)}
+              onInput={(ev) => updatePrDraft({ baseBranch: ev.currentTarget.value })}
               disabled={!props.isConnected || !props.thread}
               class="flex-1 rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
             />
@@ -510,7 +601,7 @@ export function DiffViewer(props: DiffViewerProps) {
                 type="checkbox"
                 aria-label="Draft PR"
                 checked={prDraft()}
-                onChange={(ev) => setPrDraft(ev.currentTarget.checked)}
+                onChange={(ev) => updatePrDraft({ draft: ev.currentTarget.checked })}
                 disabled={!props.isConnected || !props.thread}
                 class="rounded border-zinc-700 bg-zinc-950 accent-sky-500"
               />

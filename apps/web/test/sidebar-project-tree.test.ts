@@ -312,11 +312,12 @@ describe("Multi-project sidebar tree & cross-project summaries", () => {
     });
     expect(store.state.selectedThreadId).toBe("t-p2-w2");
 
-    // Click proj-3 worker, then switch back to proj-2 via selectProject before proj-3 arrives
+    // Click proj-3 worker, then switch back to proj-2 via selectProject before proj-3 arrives:
+    // returning to proj-2 restores its previously selected thread (t-p2-w2) instead of resetting to coordinator.
     store.selectProjectThread("proj-3", "t-p3-w1");
     store.selectProject("proj-2");
     expect(store.state.projectId).toBe("proj-2");
-    expect(store.state.selectedThreadId).toBe("t-p2-coord");
+    expect(store.state.selectedThreadId).toBe("t-p2-w2");
 
     // Stale proj-3 snapshot must not resurrect pending t-p3-w1 once selectProject cleared it
     // (or if user explicitly selects proj-2 coordinator while proj-2 is active)

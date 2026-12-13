@@ -8,22 +8,36 @@ import type {
 import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js";
 import { type ArenaAdoptionStrategy, ArenaSplitView } from "./components/ArenaSplitView.js";
 import {
+  type AppliedEngineConfig,
   type ArenaSlashSubmitInput,
   type BtwSlashSubmitInput,
   ChatTimeline,
+  type EngineModelDraft,
   type ForkSlashSubmitInput,
   type SwitchEngineInput,
 } from "./components/ChatTimeline.js";
-import type { CreatePullRequestFormInput } from "./components/DiffViewer.js";
+import {
+  buildPullRequestDraftKey,
+  type CreatePullRequestFormInput,
+  type PullRequestDraftState,
+  shouldClearPrDraftOnAck,
+} from "./components/DiffViewer.js";
 import {
   type CreateWorkerThreadInput,
   computePendingPermissionCountsForLoadedProject,
   LeftSidebar,
+  type ProjectCreateResetSignal,
 } from "./components/LeftSidebar.js";
-import { type ProjectSettingsUpdateInput, RightInspector } from "./components/RightInspector.js";
-import type {
-  AppendContextEntryInput,
-  ReplaceContextSectionInput,
+import {
+  type ProjectSettingsUpdateInput,
+  RightInspector,
+  type RightPaneTab,
+} from "./components/RightInspector.js";
+import {
+  type AppendContextEntryInput,
+  type GoalDraftState,
+  type ReplaceContextSectionInput,
+  shouldClearGoalDraftOnAck,
 } from "./components/SharedContextPanel.js";
 import { createWorkspaceStore } from "./store.js";
 import { createWorkspaceWsClient, type WorkspaceWsClient } from "./ws-client.js";
@@ -31,12 +45,84 @@ import { createWorkspaceWsClient, type WorkspaceWsClient } from "./ws-client.js"
 export function App() {
   let wsClient: WorkspaceWsClient | null = null;
 
+  const [draftsByThread, setDraftsByThread] = createSignal<Record<string, string>>({});
+  const [goalDraftsByProject, setGoalDraftsByProject] = createSignal<
+    Record<string, GoalDraftState>
+  >({});
+  const [prDraftsByKey, setPrDraftsByKey] = createSignal<Record<string, PullRequestDraftState>>({});
+  const [modelDraftsByKey, setModelDraftsByKey] = createSignal<Record<string, EngineModelDraft>>(
+    {},
+  );
+  const [appliedConfigByKey, setAppliedConfigByKey] = createSignal<
+    Record<string, AppliedEngineConfig>
+  >({});
+  const [rightTab, setRightTab] = createSignal<RightPaneTab>("inspector");
+  const [openNewProjectTick, setOpenNewProjectTick] = createSignal(0);
+  const [projectCreateReset, setProjectCreateReset] = createSignal<ProjectCreateResetSignal | null>(
+    null,
+  );
+  const [focusComposerTick, setFocusComposerTick] = createSignal(0);
+
+  type PendingDraftSettlement =
+    | {
+        readonly kind: "project";
+        readonly submittedName: string;
+        readonly submittedPath: string;
+      }
+    | {
+        readonly kind: "goal";
+        readonly projectId: string;
+        readonly submitted: { readonly heading: string; readonly body: string };
+      }
+    | {
+        readonly kind: "pr";
+        readonly key: string;
+        readonly submitted: PullRequestDraftState;
+      };
+  const pendingDraftSettlements = new Map<string, PendingDraftSettlement>();
+
   const store = createWorkspaceStore({
     resubscribe: () => {
       wsClient?.resubscribe();
     },
     requestBody: (mid) => {
       wsClient?.requestBody(mid);
+    },
+    onCommandSettled: (commandId, ok) => {
+      const settlement = pendingDraftSettlements.get(commandId);
+      if (!settlement) {
+        return;
+      }
+      pendingDraftSettlements.delete(commandId);
+      if (!ok) {
+        return;
+      }
+      if (settlement.kind === "project") {
+        setProjectCreateReset((prev) => ({
+          tick: (prev?.tick ?? 0) + 1,
+          submittedName: settlement.submittedName,
+          submittedPath: settlement.submittedPath,
+        }));
+        setFocusComposerTick((n) => n + 1);
+      } else if (settlement.kind === "goal") {
+        setGoalDraftsByProject((prev) => {
+          if (!shouldClearGoalDraftOnAck(prev[settlement.projectId], settlement.submitted)) {
+            return prev;
+          }
+          const copy = { ...prev };
+          delete copy[settlement.projectId];
+          return copy;
+        });
+      } else if (settlement.kind === "pr") {
+        setPrDraftsByKey((prev) => {
+          if (!shouldClearPrDraftOnAck(prev[settlement.key], settlement.submitted)) {
+            return prev;
+          }
+          const copy = { ...prev };
+          delete copy[settlement.key];
+          return copy;
+        });
+      }
     },
   });
 
@@ -49,11 +135,57 @@ export function App() {
     wsClient?.dispose();
   });
 
-  const [draftsByThread, setDraftsByThread] = createSignal<Record<string, string>>({});
-
   const currentThreadDraft = () => {
     const tid = store.state.selectedThreadId;
     return tid ? (draftsByThread()[tid] ?? "") : "";
+  };
+
+  const currentGoalDraft = () => {
+    const pid = store.state.projectId;
+    return pid ? goalDraftsByProject()[pid] : undefined;
+  };
+
+  const currentPrDraft = () => {
+    const pid = store.state.projectId;
+    const tid = store.state.selectedThreadId;
+    if (!pid || !tid) {
+      return undefined;
+    }
+    return prDraftsByKey()[buildPullRequestDraftKey(pid, tid)];
+  };
+
+  const handleGoalDraftChange = (projectId: string, next: GoalDraftState | null) => {
+    if (!projectId) {
+      return;
+    }
+    setGoalDraftsByProject((prev) => {
+      if (next === null) {
+        if (!(projectId in prev)) {
+          return prev;
+        }
+        const copy = { ...prev };
+        delete copy[projectId];
+        return copy;
+      }
+      return { ...prev, [projectId]: next };
+    });
+  };
+
+  const handlePrDraftChange = (key: string, next: PullRequestDraftState | null) => {
+    if (!key) {
+      return;
+    }
+    setPrDraftsByKey((prev) => {
+      if (next === null) {
+        if (!(key in prev)) {
+          return prev;
+        }
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      }
+      return { ...prev, [key]: next };
+    });
   };
 
   const handleDraftChange = (value: string) => {
@@ -276,6 +408,23 @@ export function App() {
     store.selectArena(null);
   };
 
+  const handleSelectPermissionTarget = (projectId: string, threadId?: string) => {
+    if (threadId) {
+      handleSelectProjectThread(projectId, threadId);
+    } else {
+      handleSelectProject(projectId);
+    }
+    setRightTab("inspector");
+  };
+
+  const handleOpenCoordinatorForTask = () => {
+    const coord = coordinatorThread();
+    if (coord) {
+      store.selectThread(coord.id);
+    }
+    setFocusComposerTick((n) => n + 1);
+  };
+
   const handleCreateProject = (input: {
     readonly name: string;
     readonly rootPath: string;
@@ -285,11 +434,17 @@ export function App() {
   }) => {
     const created = wsClient?.createProject(input);
     if (created?.sent) {
+      pendingDraftSettlements.set(created.commandId, {
+        kind: "project",
+        submittedName: input.name,
+        submittedPath: input.rootPath,
+      });
       store.selectProject(created.projectId);
       store.selectThread(created.primaryThreadId);
       lastSubscribedKey = `${created.projectId}:${created.primaryThreadId}`;
       wsClient?.setSubscription(created.projectId, [created.primaryThreadId], true);
     }
+    return created;
   };
 
   const handleCreateThread = (input: CreateWorkerThreadInput) => {
@@ -521,7 +676,13 @@ export function App() {
     if (!projectId || !threadId) {
       return;
     }
-    wsClient?.createPullRequest({
+    if (
+      (input.targetProjectId !== undefined && input.targetProjectId !== projectId) ||
+      (input.targetThreadId !== undefined && input.targetThreadId !== threadId)
+    ) {
+      return;
+    }
+    const res = wsClient?.createPullRequest({
       projectId,
       threadId,
       title: input.title,
@@ -529,6 +690,20 @@ export function App() {
       ...(input.baseBranch !== undefined ? { baseBranch: input.baseBranch } : {}),
       draft: input.draft,
     });
+    if (res?.sent) {
+      const key = buildPullRequestDraftKey(projectId, threadId);
+      const currentDraft = prDraftsByKey()[key];
+      pendingDraftSettlements.set(res.commandId, {
+        kind: "pr",
+        key,
+        submitted: currentDraft ?? {
+          title: input.title,
+          body: input.body,
+          baseBranch: input.baseBranch ?? "",
+          draft: input.draft,
+        },
+      });
+    }
   };
 
   const handleUpdateTaskStatus = (taskId: string, status: TaskStatus) => {
@@ -542,16 +717,30 @@ export function App() {
   const handleUpdateGoalDocument = (
     sections: readonly SharedContextSection[],
     expectedVersion?: number,
+    targetProjectId?: string,
   ) => {
     const projectId = store.state.projectId;
     if (!projectId) {
       return;
     }
-    wsClient?.updateGoalDocument({
+    if (targetProjectId !== undefined && targetProjectId !== projectId) {
+      return;
+    }
+    const res = wsClient?.updateGoalDocument({
       projectId,
       sections,
       ...(expectedVersion !== undefined ? { expectedVersion } : {}),
     });
+    if (res?.sent) {
+      const currentDraft = goalDraftsByProject()[projectId];
+      pendingDraftSettlements.set(res.commandId, {
+        kind: "goal",
+        projectId,
+        submitted: currentDraft
+          ? { heading: currentDraft.heading, body: currentDraft.body }
+          : { heading: sections[0]?.heading ?? "", body: sections[0]?.body ?? "" },
+      });
+    }
   };
 
   const handleReplaceContextSection = (input: ReplaceContextSectionInput) => {
@@ -624,9 +813,12 @@ export function App() {
         conflictsByThread={store.state.conflicts}
         worktreesByThread={store.state.worktrees}
         isConnected={isConnected()}
+        openNewProjectTick={openNewProjectTick()}
+        projectCreateReset={projectCreateReset()}
         onSelectProject={handleSelectProject}
         onSelectThread={handleSelectThread}
         onSelectProjectThread={handleSelectProjectThread}
+        onSelectPermissionTarget={handleSelectPermissionTarget}
         onSelectArena={handleSelectArena}
         onCancelReminder={handleCancelReminder}
         onCreateProject={handleCreateProject}
@@ -637,6 +829,9 @@ export function App() {
         when={selectedArena()}
         fallback={
           <ChatTimeline
+            projectName={activeProject()?.name}
+            projectCount={projectsList().length}
+            worktreeBranch={selectedWorktree()?.branchName ?? undefined}
             thread={selectedThread()}
             threads={store.state.threads}
             activeTurn={activeTurn()}
@@ -653,8 +848,28 @@ export function App() {
             autonomousPauseReason={store.state.autonomousPauseReason}
             lastError={store.state.lastError}
             isConnected={isConnected()}
+            focusComposerTick={focusComposerTick()}
+            onRequestCreateProject={() => setOpenNewProjectTick((n) => n + 1)}
             draft={currentThreadDraft()}
             onDraftChange={handleDraftChange}
+            modelDraftsByKey={modelDraftsByKey()}
+            onModelDraftChange={(key, next) => {
+              setModelDraftsByKey((prev) => {
+                if (next === null) {
+                  if (!(key in prev)) {
+                    return prev;
+                  }
+                  const copy = { ...prev };
+                  delete copy[key];
+                  return copy;
+                }
+                return { ...prev, [key]: next };
+              });
+            }}
+            appliedConfigByKey={appliedConfigByKey()}
+            onAppliedConfigChange={(key, next) => {
+              setAppliedConfigByKey((prev) => ({ ...prev, [key]: next }));
+            }}
             onSendPrompt={handleSendPrompt}
             onBtwRequested={handleBtwRequested}
             onForkThread={handleForkThread}
@@ -720,7 +935,14 @@ export function App() {
         defaultBaseBranch={primaryRepository()?.defaultBaseBranch ?? "main"}
         isConnected={isConnected()}
         isCreatingPr={isCreatingPr()}
+        activeTab={rightTab()}
+        onActiveTabChange={setRightTab}
+        goalDraft={currentGoalDraft()}
+        onGoalDraftChange={handleGoalDraftChange}
+        prDraft={currentPrDraft()}
+        onPrDraftChange={handlePrDraftChange}
         onSelectThread={handleSelectThread}
+        onOpenCoordinatorForTask={handleOpenCoordinatorForTask}
         onResolvePermission={handleResolvePermission}
         onReconnect={() => wsClient?.connect()}
         onRequestDiff={handleRequestDiff}

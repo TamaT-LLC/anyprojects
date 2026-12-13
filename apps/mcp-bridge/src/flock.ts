@@ -247,6 +247,11 @@ export async function acquireFileLock(
       }
       let killTimer: NodeJS.Timeout | undefined;
       try {
+        try {
+          helper.ref();
+        } catch {
+          // ignore
+        }
         await new Promise<void>((resolve) => {
           killTimer = setTimeout(() => {
             if (!helperExited) {
@@ -257,7 +262,6 @@ export async function acquireFileLock(
               }
             }
           }, RELEASE_SIGKILL_FALLBACK_MS);
-          killTimer.unref();
           void helperExitPromise.then(() => resolve());
         });
       } finally {

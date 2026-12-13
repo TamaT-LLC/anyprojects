@@ -31,7 +31,11 @@ import {
   untrack,
 } from "solid-js";
 import type { ConnectionStatus } from "../ws-client.js";
-import { type CreatePullRequestFormInput, DiffViewer } from "./DiffViewer.js";
+import {
+  type CreatePullRequestFormInput,
+  DiffViewer,
+  type PullRequestDraftState,
+} from "./DiffViewer.js";
 import {
   ConflictBadge,
   ENGINE_META,
@@ -41,6 +45,7 @@ import {
 import { formatReminderTime } from "./LeftSidebar.js";
 import {
   type AppendContextEntryInput,
+  type GoalDraftState,
   type ReplaceContextSectionInput,
   SharedContextPanel,
 } from "./SharedContextPanel.js";
@@ -195,7 +200,18 @@ export interface RightInspectorProps {
   readonly defaultBaseBranch: string;
   readonly isConnected: boolean;
   readonly isCreatingPr: boolean;
+  readonly activeTab?: RightPaneTab | undefined;
+  readonly onActiveTabChange?: ((tab: RightPaneTab) => void) | undefined;
+  readonly goalDraft?: GoalDraftState | undefined;
+  readonly onGoalDraftChange?:
+    | ((projectId: string, next: GoalDraftState | null) => void)
+    | undefined;
+  readonly prDraft?: PullRequestDraftState | undefined;
+  readonly onPrDraftChange?:
+    | ((key: string, next: PullRequestDraftState | null) => void)
+    | undefined;
   readonly onSelectThread: (threadId: string) => void;
+  readonly onOpenCoordinatorForTask?: (() => void) | undefined;
   readonly onResolvePermission: (permissionId: string, decision: PermissionDecision) => void;
   readonly onReconnect: () => void;
   readonly onRequestDiff: () => void;
@@ -204,6 +220,7 @@ export interface RightInspectorProps {
   readonly onUpdateGoalDocument: (
     sections: readonly SharedContextSection[],
     expectedVersion?: number,
+    targetProjectId?: string,
   ) => void;
   readonly onReplaceContextSection: (input: ReplaceContextSectionInput) => void;
   readonly onAppendContextEntry: (input: AppendContextEntryInput) => void;
@@ -214,7 +231,15 @@ export interface RightInspectorProps {
 }
 
 export function RightInspector(props: RightInspectorProps) {
-  const [activeTab, setActiveTab] = createSignal<RightPaneTab>("inspector");
+  const [localActiveTab, setLocalActiveTab] = createSignal<RightPaneTab>("inspector");
+  const activeTab = () => props.activeTab ?? localActiveTab();
+  const setActiveTab = (tab: RightPaneTab) => {
+    if (props.onActiveTabChange) {
+      props.onActiveTabChange(tab);
+    } else {
+      setLocalActiveTab(tab);
+    }
+  };
   const [setupScriptDraft, setSetupScriptDraft] = createSignal("");
   const [setupScriptDirty, setSetupScriptDirty] = createSignal(false);
   const [pendingSavedScript, setPendingSavedScript] = createSignal<string | null>(null);
@@ -302,6 +327,84 @@ export function RightInspector(props: RightInspectorProps) {
 
   const pendingProposalCount = createMemo(
     () => props.sharedContext.proposals.filter((proposal) => proposal.status === "pending").length,
+  );
+
+  const hasUnhealthyCircuit = createMemo(() =>
+    ALL_ENGINE_IDS.some(
+      (engineId) =>
+        resolveEffectiveCircuitState(props.engineCircuits[engineId], props.circuitNowMs) !==
+        "closed",
+    ),
+  );
+
+  const handleOpenThreadDiff = (threadId: string) => {
+    props.onSelectThread(threadId);
+    setActiveTab("diff");
+  };
+
+  const renderPermissionCards = () => (
+    <div class="space-y-2.5">
+      <For each={pendingPermissions()}>
+        {(perm) => {
+          const threadTitle = () => props.threads[perm.threadId]?.title ?? perm.threadId.slice(-6);
+          const isCurrentThread = () => perm.threadId === props.selectedThreadId;
+          return (
+            <div
+              data-permission-card={perm.id}
+              class={`rounded-xl border p-3 space-y-2.5 ${
+                isCurrentThread()
+                  ? "border-amber-500/45 bg-amber-950/25"
+                  : "border-amber-500/25 bg-zinc-900/80"
+              }`}
+            >
+              <div class="flex items-start justify-between gap-2">
+                <div class="min-w-0">
+                  <div class="flex items-center gap-1.5">
+                    <span class="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-200">
+                      {perm.toolKind}
+                    </span>
+                    <span class="truncate font-mono text-[12px] font-semibold text-zinc-100">
+                      {perm.toolName}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => props.onSelectThread(perm.threadId)}
+                    class="mt-0.5 text-left text-[11px] text-zinc-400 hover:text-sky-300"
+                  >
+                    Thread: {threadTitle()}
+                  </button>
+                </div>
+                <PermissionStatusBadge status={perm.status} />
+              </div>
+
+              <div class="ap-scroll max-h-28 overflow-auto rounded-md border border-zinc-800/80 bg-zinc-950 px-2.5 py-2 font-mono text-[11.5px] leading-relaxed text-zinc-300 break-all">
+                {perm.inputSummary}
+              </div>
+
+              <div class="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={!props.isConnected}
+                  onClick={() => props.onResolvePermission(perm.id, "approved")}
+                  class="rounded-lg bg-emerald-600 px-3 py-1.5 text-[12px] font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-50"
+                >
+                  Approve
+                </button>
+                <button
+                  type="button"
+                  disabled={!props.isConnected}
+                  onClick={() => props.onResolvePermission(perm.id, "denied")}
+                  class="rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-[12px] font-semibold text-rose-200 transition-colors hover:bg-rose-500/25 disabled:opacity-50"
+                >
+                  Deny
+                </button>
+              </div>
+            </div>
+          );
+        }}
+      </For>
+    </div>
   );
 
   const statusBadgeClass = () => {
@@ -411,6 +514,22 @@ export function RightInspector(props: RightInspectorProps) {
       </div>
 
       <div class="ap-scroll flex-1 overflow-y-auto p-3.5 space-y-4">
+        <Show when={activeTab() !== "inspector" && pendingPermissions().length > 0}>
+          <div class="flex items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-950/30 px-3 py-2">
+            <span class="text-[11.5px] font-medium text-amber-200">
+              {pendingPermissions().length} approval{pendingPermissions().length === 1 ? "" : "s"}{" "}
+              waiting
+            </span>
+            <button
+              type="button"
+              onClick={() => setActiveTab("inspector")}
+              class="shrink-0 rounded-md bg-amber-500/25 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/35"
+            >
+              Review now
+            </button>
+          </div>
+        </Show>
+
         <Switch>
           <Match when={activeTab() === "tasks"}>
             <TaskBoard
@@ -422,14 +541,20 @@ export function RightInspector(props: RightInspectorProps) {
               isConnected={props.isConnected}
               onSelectThread={props.onSelectThread}
               onUpdateTaskStatus={props.onUpdateTaskStatus}
+              onOpenCoordinatorForTask={props.onOpenCoordinatorForTask}
+              onOpenThreadDiff={handleOpenThreadDiff}
             />
           </Match>
 
           <Match when={activeTab() === "context"}>
             <SharedContextPanel
+              projectId={props.activeProject?.id}
+              projectName={props.activeProject?.name}
               sharedContext={props.sharedContext}
               threads={props.threads}
               isConnected={props.isConnected}
+              goalDraft={props.goalDraft}
+              onGoalDraftChange={props.onGoalDraftChange}
               onUpdateGoalDocument={props.onUpdateGoalDocument}
               onReplaceContextSection={props.onReplaceContextSection}
               onAppendContextEntry={props.onAppendContextEntry}
@@ -439,6 +564,8 @@ export function RightInspector(props: RightInspectorProps) {
 
           <Match when={activeTab() === "diff"}>
             <DiffViewer
+              projectId={props.activeProject?.id}
+              projectName={props.activeProject?.name}
               thread={selectedThread()}
               worktree={props.worktree}
               diff={props.diff}
@@ -449,6 +576,8 @@ export function RightInspector(props: RightInspectorProps) {
               defaultBaseBranch={props.defaultBaseBranch}
               isConnected={props.isConnected}
               isCreatingPr={props.isCreatingPr}
+              prDraft={props.prDraft}
+              onPrDraftChange={props.onPrDraftChange}
               onRequestDiff={props.onRequestDiff}
               onCreatePullRequest={props.onCreatePullRequest}
             />
@@ -466,6 +595,19 @@ export function RightInspector(props: RightInspectorProps) {
                 </span>
               </Show>
             </div>
+
+            {/* Priority #1: Pending Approvals surface immediately at top of Perms tab */}
+            <Show when={pendingPermissions().length > 0}>
+              <section aria-label="Permission Approval Tray" class="space-y-2.5">
+                <div class="flex items-center justify-between px-0.5">
+                  <span class="text-[10.5px] font-semibold uppercase tracking-wider text-amber-300">
+                    Permission Approval Tray
+                  </span>
+                  <span class="font-mono text-[10px] text-amber-300/90">Action required</span>
+                </div>
+                {renderPermissionCards()}
+              </section>
+            </Show>
 
             <Show when={hasConflicts() && selectedThread()}>
               {(t) => (
@@ -489,109 +631,120 @@ export function RightInspector(props: RightInspectorProps) {
               )}
             </Show>
 
-            {/* Connection & Turn Telemetry */}
-            <section class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2.5">
-              <div class="flex items-center justify-between">
-                <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                  Daemon Sync
-                </span>
-                <span
-                  class={`rounded-full border px-2 py-0.5 font-mono text-[10px] uppercase ${statusBadgeClass()}`}
-                >
-                  {props.connectionStatus}
-                  {props.connectionStatus === "reconnecting" && props.reconnectAttempt > 0
-                    ? ` #${props.reconnectAttempt}`
-                    : ""}
-                </span>
-              </div>
+            {/* Connection & Turn Telemetry (compact when connected & idle/completed, auto-expanded when active/abnormal) */}
+            <section class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2">
+              <details
+                open={
+                  props.connectionStatus !== "connected" ||
+                  props.activeTurn?.status === "requested" ||
+                  props.activeTurn?.status === "dispatched" ||
+                  props.activeTurn?.status === "streaming" ||
+                  props.activeTurn?.status === "failed" ||
+                  props.activeTurn?.status === "interrupted"
+                }
+              >
+                <summary class="flex cursor-pointer list-none items-center justify-between gap-2 select-none">
+                  <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Daemon Sync
+                  </span>
+                  <span
+                    class={`rounded-full border px-2 py-0.5 font-mono text-[10px] uppercase ${statusBadgeClass()}`}
+                  >
+                    {props.connectionStatus}
+                    {props.connectionStatus === "reconnecting" && props.reconnectAttempt > 0
+                      ? ` #${props.reconnectAttempt}`
+                      : ""}
+                  </span>
+                </summary>
 
-              <div class="space-y-1 font-mono text-[11px]">
-                <div class="flex items-center justify-between gap-2 text-zinc-400">
-                  <span class="text-zinc-500">endpoint</span>
-                  <span class="truncate text-zinc-300">{props.wsUrl}</span>
+                <div class="mt-2.5 space-y-1 font-mono text-[11px]">
+                  <div class="flex items-center justify-between gap-2 text-zinc-400">
+                    <span class="text-zinc-500">endpoint</span>
+                    <span class="truncate text-zinc-300">{props.wsUrl}</span>
+                  </div>
+                  <div class="flex items-center justify-between gap-2 text-zinc-400">
+                    <span class="text-zinc-500">epoch</span>
+                    <span class="truncate text-zinc-300">
+                      {props.epoch ? props.epoch.slice(0, 12) : "—"}
+                    </span>
+                  </div>
+                  <div class="flex items-center justify-between gap-2 text-zinc-400">
+                    <span class="text-zinc-500">durable seq</span>
+                    <span class="text-zinc-200">{props.seq}</span>
+                  </div>
+                  <div class="flex items-center justify-between gap-2 text-zinc-400">
+                    <span class="text-zinc-500">inbox pending</span>
+                    <span class={props.inboxPendingCount > 0 ? "text-amber-300" : "text-zinc-300"}>
+                      {props.inboxPendingCount}
+                    </span>
+                  </div>
+                  <div class="flex items-center justify-between gap-2 text-zinc-400">
+                    <span class="text-zinc-500">autonomous</span>
+                    <span class={props.autonomousPaused ? "text-amber-300" : "text-zinc-300"}>
+                      {props.autonomousPaused
+                        ? `paused (${props.autonomousTurnsSinceUser})`
+                        : `${props.autonomousTurnsSinceUser} turns`}
+                    </span>
+                  </div>
+                  <Show when={props.worktree}>
+                    {(wt) => (
+                      <div class="flex items-center justify-between gap-2 text-zinc-400">
+                        <span class="text-zinc-500">worktree</span>
+                        <span class="truncate text-emerald-300/90">
+                          {wt().branchName ?? wt().worktreePath}
+                        </span>
+                      </div>
+                    )}
+                  </Show>
                 </div>
-                <div class="flex items-center justify-between gap-2 text-zinc-400">
-                  <span class="text-zinc-500">epoch</span>
-                  <span class="truncate text-zinc-300">
-                    {props.epoch ? props.epoch.slice(0, 12) : "—"}
-                  </span>
-                </div>
-                <div class="flex items-center justify-between gap-2 text-zinc-400">
-                  <span class="text-zinc-500">durable seq</span>
-                  <span class="text-zinc-200">{props.seq}</span>
-                </div>
-                <div class="flex items-center justify-between gap-2 text-zinc-400">
-                  <span class="text-zinc-500">inbox pending</span>
-                  <span class={props.inboxPendingCount > 0 ? "text-amber-300" : "text-zinc-300"}>
-                    {props.inboxPendingCount}
-                  </span>
-                </div>
-                <div class="flex items-center justify-between gap-2 text-zinc-400">
-                  <span class="text-zinc-500">autonomous</span>
-                  <span class={props.autonomousPaused ? "text-amber-300" : "text-zinc-300"}>
-                    {props.autonomousPaused
-                      ? `paused (${props.autonomousTurnsSinceUser})`
-                      : `${props.autonomousTurnsSinceUser} turns`}
-                  </span>
-                </div>
-                <Show when={props.worktree}>
-                  {(wt) => (
-                    <div class="flex items-center justify-between gap-2 text-zinc-400">
-                      <span class="text-zinc-500">worktree</span>
-                      <span class="truncate text-emerald-300/90">
-                        {wt().branchName ?? wt().worktreePath}
-                      </span>
+
+                <Show when={props.connectionStatus !== "connected"}>
+                  <button
+                    type="button"
+                    onClick={props.onReconnect}
+                    class="mt-2.5 w-full rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-[11.5px] font-medium text-zinc-200 hover:bg-zinc-700"
+                  >
+                    Reconnect Now
+                  </button>
+                </Show>
+
+                <Show when={props.activeTurn}>
+                  {(turn) => (
+                    <div class="mt-2.5 border-t border-zinc-800 pt-2.5 space-y-1.5">
+                      <div class="flex items-center justify-between">
+                        <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                          Latest Turn
+                        </span>
+                        <TurnStatusPill status={turn().status} />
+                      </div>
+                      <div class="space-y-1 font-mono text-[11px]">
+                        <div class="flex items-center justify-between gap-2">
+                          <span class="text-zinc-500">trigger</span>
+                          <span class="text-zinc-300">
+                            {turn().triggerKind} ({turn().trustLevel})
+                          </span>
+                        </div>
+                        <Show when={turn().endCheckpointRef || turn().startCheckpointRef}>
+                          <div class="flex items-center justify-between gap-2">
+                            <span class="text-zinc-500">checkpoint</span>
+                            <span class="truncate text-sky-400/90">
+                              {(turn().endCheckpointRef ?? turn().startCheckpointRef ?? "").slice(
+                                -16,
+                              )}
+                            </span>
+                          </div>
+                        </Show>
+                        <Show when={turn().errorDetail}>
+                          <div class="rounded border border-rose-500/30 bg-rose-950/40 px-2 py-1 text-[11px] text-rose-300 break-words">
+                            {turn().errorKind ? `[${turn().errorKind}] ` : ""}
+                            {turn().errorDetail}
+                          </div>
+                        </Show>
+                      </div>
                     </div>
                   )}
                 </Show>
-              </div>
-
-              <Show when={props.connectionStatus !== "connected"}>
-                <button
-                  type="button"
-                  onClick={props.onReconnect}
-                  class="w-full rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-[11.5px] font-medium text-zinc-200 hover:bg-zinc-700"
-                >
-                  Reconnect Now
-                </button>
-              </Show>
-
-              <Show when={props.activeTurn}>
-                {(turn) => (
-                  <div class="border-t border-zinc-800 pt-2.5 space-y-1.5">
-                    <div class="flex items-center justify-between">
-                      <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                        Latest Turn
-                      </span>
-                      <TurnStatusPill status={turn().status} />
-                    </div>
-                    <div class="space-y-1 font-mono text-[11px]">
-                      <div class="flex items-center justify-between gap-2">
-                        <span class="text-zinc-500">trigger</span>
-                        <span class="text-zinc-300">
-                          {turn().triggerKind} ({turn().trustLevel})
-                        </span>
-                      </div>
-                      <Show when={turn().endCheckpointRef || turn().startCheckpointRef}>
-                        <div class="flex items-center justify-between gap-2">
-                          <span class="text-zinc-500">checkpoint</span>
-                          <span class="truncate text-sky-400/90">
-                            {(turn().endCheckpointRef ?? turn().startCheckpointRef ?? "").slice(
-                              -16,
-                            )}
-                          </span>
-                        </div>
-                      </Show>
-                      <Show when={turn().errorDetail}>
-                        <div class="rounded border border-rose-500/30 bg-rose-950/40 px-2 py-1 text-[11px] text-rose-300 break-words">
-                          {turn().errorKind ? `[${turn().errorKind}] ` : ""}
-                          {turn().errorDetail}
-                        </div>
-                      </Show>
-                    </div>
-                  </div>
-                )}
-              </Show>
+              </details>
             </section>
 
             {/* Worker Reminder Controls */}
@@ -687,53 +840,66 @@ export function RightInspector(props: RightInspectorProps) {
               )}
             </Show>
 
-            {/* Engine Circuit Breakers */}
+            {/* Engine Circuit Breakers (compact when all closed, auto-expanded when unhealthy) */}
             <section
               aria-label="Engine Circuit Breakers"
-              class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2"
+              class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3"
             >
-              <div class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                Engine Circuit Breakers
-              </div>
-              <div class="grid grid-cols-2 gap-1.5">
-                <For each={ALL_ENGINE_IDS}>
-                  {(engineId) => {
-                    const circuit = () => props.engineCircuits[engineId];
-                    const circuitState = (): CircuitBreakerState =>
-                      resolveEffectiveCircuitState(circuit(), props.circuitNowMs);
-                    return (
-                      <div
-                        data-circuit-engine={engineId}
-                        data-circuit-state={circuitState()}
-                        class="flex items-center justify-between gap-1.5 rounded-lg border border-zinc-800/80 bg-zinc-950/70 px-2 py-1.5"
-                      >
-                        <span class="truncate font-mono text-[10.5px] text-zinc-300">
-                          {ENGINE_META[engineId].shortLabel}
-                        </span>
-                        <span
-                          title={circuit()?.lastError ?? formatCircuitStateLabel(circuitState())}
-                          class={`shrink-0 rounded-full border px-1.5 py-0.5 font-mono text-[9px] font-semibold ${circuitPillClass(
-                            circuitState(),
-                          )}`}
+              <details open={hasUnhealthyCircuit()}>
+                <summary class="flex cursor-pointer list-none items-center justify-between gap-2 select-none">
+                  <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Engine Circuit Breakers
+                  </span>
+                  <span
+                    class={`font-mono text-[10px] ${
+                      hasUnhealthyCircuit() ? "text-amber-300" : "text-emerald-300/90"
+                    }`}
+                  >
+                    {hasUnhealthyCircuit() ? "Degraded" : "All closed"}
+                  </span>
+                </summary>
+                <div class="mt-2 grid grid-cols-2 gap-1.5">
+                  <For each={ALL_ENGINE_IDS}>
+                    {(engineId) => {
+                      const circuit = () => props.engineCircuits[engineId];
+                      const circuitState = (): CircuitBreakerState =>
+                        resolveEffectiveCircuitState(circuit(), props.circuitNowMs);
+                      return (
+                        <div
+                          data-circuit-engine={engineId}
+                          data-circuit-state={circuitState()}
+                          class="flex items-center justify-between gap-1.5 rounded-lg border border-zinc-800/80 bg-zinc-950/70 px-2 py-1.5"
                         >
-                          {formatCircuitStateLabel(circuitState())}
-                        </span>
-                      </div>
-                    );
-                  }}
-                </For>
-              </div>
+                          <span class="truncate font-mono text-[10.5px] text-zinc-300">
+                            {ENGINE_META[engineId].shortLabel}
+                          </span>
+                          <span
+                            title={circuit()?.lastError ?? formatCircuitStateLabel(circuitState())}
+                            class={`shrink-0 rounded-full border px-1.5 py-0.5 font-mono text-[9px] font-semibold ${circuitPillClass(
+                              circuitState(),
+                            )}`}
+                          >
+                            {formatCircuitStateLabel(circuitState())}
+                          </span>
+                        </div>
+                      );
+                    }}
+                  </For>
+                </div>
+              </details>
             </section>
 
-            {/* Compact Project Settings */}
+            {/* Project Settings & New Worker Auto-Routing */}
             <Show when={props.activeProject}>
               {(project) => (
                 <section
                   aria-label="Project Settings"
                   class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2.5"
                 >
-                  <div class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                    Project Settings
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                      Project Settings · {project().name}
+                    </span>
                   </div>
                   <label class="flex items-center justify-between gap-2 text-[11.5px] text-zinc-200 select-none">
                     <span>Auto-failover on quota limit</span>
@@ -752,10 +918,19 @@ export function RightInspector(props: RightInspectorProps) {
                       class="rounded border-zinc-700 bg-zinc-950 accent-sky-500"
                     />
                   </label>
-                  <div class="space-y-1">
-                    <label for="project-routing-preset" class="block text-[10.5px] text-zinc-400">
-                      Routing Preset
-                    </label>
+                  <div class="space-y-1.5 border-t border-zinc-800/80 pt-2">
+                    <div>
+                      <label
+                        for="project-routing-preset"
+                        class="block text-[10.5px] font-medium text-zinc-300"
+                      >
+                        New Worker Auto-Routing Preset
+                      </label>
+                      <p class="text-[10px] text-zinc-400">
+                        Applies when Coordinator spawns new workers (does not change this
+                        thread&apos;s manual engine).
+                      </p>
+                    </div>
                     <select
                       id="project-routing-preset"
                       aria-label="Routing Preset"
@@ -783,29 +958,37 @@ export function RightInspector(props: RightInspectorProps) {
                       </For>
                     </select>
                   </div>
-                  <label class="flex items-center justify-between gap-2 text-[11.5px] text-zinc-200 select-none">
-                    <span>Require independent review</span>
-                    <input
-                      type="checkbox"
-                      aria-label="Require independent review"
-                      checked={project().requireIndependentReview !== false}
-                      disabled={!props.isConnected}
-                      onChange={(ev) => {
-                        const nextValue = ev.currentTarget.checked;
-                        ev.currentTarget.checked = project().requireIndependentReview !== false;
-                        props.onUpdateProjectSettings({
-                          requireIndependentReview: nextValue,
-                        });
-                      }}
-                      class="rounded border-zinc-700 bg-zinc-950 accent-emerald-500"
-                    />
-                  </label>
+                  <div class="space-y-0.5">
+                    <label class="flex items-center justify-between gap-2 text-[11.5px] text-zinc-200 select-none">
+                      <span>Require independent review</span>
+                      <input
+                        type="checkbox"
+                        aria-label="Require independent review"
+                        checked={project().requireIndependentReview !== false}
+                        disabled={!props.isConnected}
+                        onChange={(ev) => {
+                          const nextValue = ev.currentTarget.checked;
+                          ev.currentTarget.checked = project().requireIndependentReview !== false;
+                          props.onUpdateProjectSettings({
+                            requireIndependentReview: nextValue,
+                          });
+                        }}
+                        class="rounded border-zinc-700 bg-zinc-950 accent-emerald-500"
+                      />
+                    </label>
+                    <p class="text-[10px] leading-snug text-zinc-400">
+                      Evaluated at spawn to exclude the implementation author&apos;s model family.
+                    </p>
+                  </div>
                   <div
                     data-routing-preview="true"
-                    class="rounded-lg border border-zinc-800/80 bg-zinc-950/70 p-2 space-y-1"
+                    class="rounded-lg border border-zinc-800/80 bg-zinc-950/70 p-2 space-y-1.5"
                   >
-                    <div class="text-[9.5px] font-semibold uppercase tracking-wider text-zinc-500">
-                      Active Slot Routing Preview
+                    <div class="flex items-center justify-between gap-2 text-[9.5px] font-semibold uppercase tracking-wider text-zinc-400">
+                      <span>New Worker Slot Candidates</span>
+                      <span class="font-mono font-normal normal-case text-zinc-500">
+                        default: {project().defaultWorkerEngine}
+                      </span>
                     </div>
                     <For
                       each={previewProjectRoutingSlots({
@@ -817,18 +1000,34 @@ export function RightInspector(props: RightInspectorProps) {
                       })}
                     >
                       {(entry) => (
-                        <div class="flex items-center justify-between gap-2 text-[10.5px]">
-                          <span class="font-mono text-zinc-400">{entry.slot}</span>
-                          <Show
-                            when={entry.resolved}
-                            fallback={<span class="font-mono text-rose-400">unavailable</span>}
-                          >
-                            {(resolved) => (
-                              <span class="font-mono text-zinc-200">
-                                {resolved().engine}
-                                {resolved().effort ? ` · ${resolved().effort}` : ""}
+                        <div class="rounded border border-zinc-800/60 bg-zinc-900/40 px-2 py-1 space-y-0.5">
+                          <div class="flex items-center justify-between gap-2 text-[10.5px]">
+                            <span class="font-mono text-zinc-300">{entry.slot}</span>
+                            <Show
+                              when={entry.resolved}
+                              fallback={<span class="font-mono text-rose-400">unavailable</span>}
+                            >
+                              {(resolved) => (
+                                <span class="font-mono font-medium text-zinc-100">
+                                  {resolved().engine}
+                                  {resolved().effort ? ` · ${resolved().effort}` : ""}
+                                </span>
+                              )}
+                            </Show>
+                          </div>
+                          <div class="flex flex-wrap items-center justify-between gap-x-2 text-[9.5px] text-zinc-400">
+                            <span>{entry.selectionReason}</span>
+                            <Show when={entry.fallbacks.length > 0}>
+                              <span class="font-mono text-zinc-500">
+                                next: {entry.fallbacks.map((f) => f.engine).join(" → ")}
                               </span>
-                            )}
+                            </Show>
+                          </div>
+                          <Show when={entry.skipped.length > 0}>
+                            <div class="font-mono text-[9.5px] text-amber-300/90">
+                              skipped:{" "}
+                              {entry.skipped.map((s) => `${s.engine} (${s.reason})`).join(", ")}
+                            </div>
                           </Show>
                         </div>
                       )}
@@ -868,82 +1067,19 @@ export function RightInspector(props: RightInspectorProps) {
               )}
             </Show>
 
-            {/* Permission Approval Tray */}
-            <section class="space-y-2.5">
-              <div class="flex items-center justify-between px-0.5">
-                <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                  Permission Approval Tray
-                </span>
-              </div>
-
-              <Show
-                when={pendingPermissions().length > 0}
-                fallback={
-                  <div class="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 px-3.5 py-5 text-center text-[12px] text-zinc-500">
-                    No pending permission requests
-                  </div>
-                }
-              >
-                <div class="space-y-2.5">
-                  <For each={pendingPermissions()}>
-                    {(perm) => {
-                      const threadTitle = () =>
-                        props.threads[perm.threadId]?.title ?? perm.threadId.slice(-6);
-                      const isCurrentThread = () => perm.threadId === props.selectedThreadId;
-                      return (
-                        <div
-                          class={`rounded-xl border p-3 space-y-2.5 ${
-                            isCurrentThread()
-                              ? "border-amber-500/40 bg-amber-950/20"
-                              : "border-zinc-800 bg-zinc-900/70"
-                          }`}
-                        >
-                          <div class="flex items-start justify-between gap-2">
-                            <div class="min-w-0">
-                              <div class="flex items-center gap-1.5">
-                                <span class="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
-                                  {perm.toolKind}
-                                </span>
-                                <span class="truncate font-mono text-[12px] font-semibold text-zinc-100">
-                                  {perm.toolName}
-                                </span>
-                              </div>
-                              <div class="mt-0.5 text-[11px] text-zinc-500">
-                                Thread: {threadTitle()}
-                              </div>
-                            </div>
-                            <PermissionStatusBadge status={perm.status} />
-                          </div>
-
-                          <div class="ap-scroll max-h-28 overflow-auto rounded-md border border-zinc-800/80 bg-zinc-950 px-2.5 py-2 font-mono text-[11.5px] leading-relaxed text-zinc-300 break-all">
-                            {perm.inputSummary}
-                          </div>
-
-                          <div class="grid grid-cols-2 gap-2">
-                            <button
-                              type="button"
-                              disabled={!props.isConnected}
-                              onClick={() => props.onResolvePermission(perm.id, "approved")}
-                              class="rounded-lg bg-emerald-600 px-3 py-1.5 text-[12px] font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-50"
-                            >
-                              Approve
-                            </button>
-                            <button
-                              type="button"
-                              disabled={!props.isConnected}
-                              onClick={() => props.onResolvePermission(perm.id, "denied")}
-                              class="rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-[12px] font-semibold text-rose-200 transition-colors hover:bg-rose-500/25 disabled:opacity-50"
-                            >
-                              Deny
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    }}
-                  </For>
+            {/* Empty-state Permission Approval Tray when 0 pending (pending cards are shown at top) */}
+            <Show when={pendingPermissions().length === 0}>
+              <section aria-label="Permission Approval Tray" class="space-y-2.5">
+                <div class="flex items-center justify-between px-0.5">
+                  <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                    Permission Approval Tray
+                  </span>
                 </div>
-              </Show>
-            </section>
+                <div class="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 px-3.5 py-4 text-center text-[12px] text-zinc-500">
+                  No pending permission requests
+                </div>
+              </section>
+            </Show>
 
             {/* Recent Resolved Permissions */}
             <Show when={resolvedPermissions().length > 0}>

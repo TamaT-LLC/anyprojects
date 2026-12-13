@@ -64,13 +64,51 @@ export interface AppendContextEntryInput {
   readonly body: string;
 }
 
+export interface GoalDraftState {
+  readonly editing: boolean;
+  readonly heading: string;
+  readonly body: string;
+}
+
+export function resolveGoalDraftForProject(
+  draft: GoalDraftState | undefined,
+  goalSections: readonly SharedContextSection[] | undefined,
+): GoalDraftState {
+  if (draft) {
+    return draft;
+  }
+  const primary = goalSections?.[0];
+  return {
+    editing: false,
+    heading: primary?.heading ?? "Project Goal",
+    body: primary?.body ?? "",
+  };
+}
+
+export function shouldClearGoalDraftOnAck(
+  current: GoalDraftState | undefined,
+  submitted: { readonly heading: string; readonly body: string },
+): boolean {
+  if (!current) {
+    return false;
+  }
+  return current.heading === submitted.heading && current.body === submitted.body;
+}
+
 export interface SharedContextPanelProps {
+  readonly projectId?: string | undefined;
+  readonly projectName?: string | undefined;
   readonly sharedContext: SharedContextState;
   readonly threads: Readonly<Record<string, Thread>>;
   readonly isConnected: boolean;
+  readonly goalDraft?: GoalDraftState | undefined;
+  readonly onGoalDraftChange?:
+    | ((projectId: string, next: GoalDraftState | null) => void)
+    | undefined;
   readonly onUpdateGoalDocument: (
     sections: readonly SharedContextSection[],
     expectedVersion?: number,
+    targetProjectId?: string,
   ) => void;
   readonly onReplaceContextSection: (input: ReplaceContextSectionInput) => void;
   readonly onAppendContextEntry: (input: AppendContextEntryInput) => void;
@@ -111,10 +149,10 @@ function authorRoleBadgeClass(role: SharedContextEntry["authorRole"]): string {
 export function SharedContextPanel(props: SharedContextPanelProps) {
   const [selectedDoc, setSelectedDoc] = createSignal<SharedContextDocName>("goal");
 
-  // Goal document editor state (single primary section or multi-section edit)
-  const [goalHeading, setGoalHeading] = createSignal("Project Goal");
-  const [goalBody, setGoalBody] = createSignal("");
-  const [editingGoal, setEditingGoal] = createSignal(false);
+  // Local fallback Goal drafts keyed by projectId when parent does not lift state
+  const [localGoalDraftsByProject, setLocalGoalDraftsByProject] = createSignal<
+    Record<string, GoalDraftState>
+  >({});
 
   // Architecture optimistic-locked section editor state
   const [editingSectionId, setEditingSectionId] = createSignal<string | null>(null);
@@ -132,6 +170,39 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
   const goalDoc = createMemo(() => props.sharedContext.docs.goal);
   const archDoc = createMemo(() => props.sharedContext.docs.architecture);
 
+  const activeProjectKey = () => props.projectId ?? "";
+
+  const currentGoalDraft = createMemo<GoalDraftState>(() => {
+    const lifted = props.onGoalDraftChange ? props.goalDraft : undefined;
+    const rawDraft = props.onGoalDraftChange
+      ? lifted
+      : localGoalDraftsByProject()[activeProjectKey()];
+    return resolveGoalDraftForProject(rawDraft, goalDoc()?.sections);
+  });
+
+  const editingGoal = () => currentGoalDraft().editing;
+  const goalHeading = () => currentGoalDraft().heading;
+  const goalBody = () => currentGoalDraft().body;
+
+  const updateGoalDraft = (next: GoalDraftState | null) => {
+    const pid = activeProjectKey();
+    if (props.onGoalDraftChange) {
+      props.onGoalDraftChange(pid, next);
+      return;
+    }
+    setLocalGoalDraftsByProject((prev) => {
+      if (next === null) {
+        if (!(pid in prev)) {
+          return prev;
+        }
+        const copy = { ...prev };
+        delete copy[pid];
+        return copy;
+      }
+      return { ...prev, [pid]: next };
+    });
+  };
+
   const decisionsEntries = createMemo(() =>
     getContextEntriesByDoc(props.sharedContext.entries, "decisions"),
   );
@@ -143,12 +214,16 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
     partitionContextProposals(props.sharedContext.proposals),
   );
 
+  // Reset inline architecture/entry editors when switching projects to prevent cross-project bleed
+  let prevProjectId: string | undefined = props.projectId;
   createEffect(() => {
-    const doc = goalDoc();
-    if (!editingGoal()) {
-      const primary = doc?.sections[0];
-      setGoalHeading(primary?.heading ?? "Project Goal");
-      setGoalBody(primary?.body ?? "");
+    const pid = props.projectId;
+    if (pid !== prevProjectId) {
+      prevProjectId = pid;
+      setEditingSectionId(null);
+      setAddingArchSection(false);
+      setEntryTitle("");
+      setEntryBody("");
     }
   });
 
@@ -157,6 +232,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
     if (!props.isConnected) {
       return;
     }
+    const targetProjectId = props.projectId;
     const existingSections = goalDoc()?.sections ?? [];
     const primarySectionId = existingSections[0]?.sectionId ?? "goal-primary";
     const updatedPrimary: SharedContextSection = {
@@ -169,8 +245,11 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
         ? [updatedPrimary, ...existingSections.slice(1)]
         : [updatedPrimary];
 
-    props.onUpdateGoalDocument(nextSections, goalDoc()?.version);
-    setEditingGoal(false);
+    props.onUpdateGoalDocument(nextSections, goalDoc()?.version, targetProjectId);
+    // When parent lifts draft state, wait for server ack before clearing so failed saves keep the draft.
+    if (!props.onGoalDraftChange) {
+      updateGoalDraft(null);
+    }
   };
 
   const startEditArchSection = (section: SharedContextSection) => {
@@ -239,9 +318,21 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
     <section aria-label="Shared Context" class="space-y-3.5">
       {/* Header */}
       <div class="flex items-center justify-between gap-2">
-        <div class="flex items-center gap-1.5">
-          <span class="text-[12px] font-semibold tracking-tight text-zinc-100">Shared Context</span>
-          <span class="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+        <div class="flex min-w-0 items-center gap-1.5">
+          <span class="shrink-0 text-[12px] font-semibold tracking-tight text-zinc-100">
+            Shared Context
+          </span>
+          <Show when={props.projectName}>
+            {(name) => (
+              <span
+                title={`Applies to project ${name()}`}
+                class="truncate rounded border border-zinc-700/80 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300"
+              >
+                {name()}
+              </span>
+            )}
+          </Show>
+          <span class="shrink-0 rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
             v{props.sharedContext.overallVersion}
           </span>
         </div>
@@ -409,7 +500,18 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
               <button
                 type="button"
                 disabled={!props.isConnected}
-                onClick={() => setEditingGoal((prev) => !prev)}
+                onClick={() => {
+                  if (editingGoal()) {
+                    updateGoalDraft(null);
+                  } else {
+                    const current = currentGoalDraft();
+                    updateGoalDraft({
+                      editing: true,
+                      heading: current.heading,
+                      body: current.body,
+                    });
+                  }
+                }}
                 class="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
               >
                 {editingGoal() ? "Cancel" : "Edit Goal"}
@@ -450,7 +552,13 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                   aria-label="Goal Heading"
                   placeholder="Goal heading"
                   value={goalHeading()}
-                  onInput={(ev) => setGoalHeading(ev.currentTarget.value)}
+                  onInput={(ev) =>
+                    updateGoalDraft({
+                      editing: true,
+                      heading: ev.currentTarget.value,
+                      body: goalBody(),
+                    })
+                  }
                   disabled={!props.isConnected}
                   class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[11.5px] text-zinc-100 outline-none focus:border-sky-500 disabled:opacity-50"
                 />
@@ -459,7 +567,13 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                   aria-label="Goal Document Body"
                   placeholder="Describe the canonical project goal and constraints…"
                   value={goalBody()}
-                  onInput={(ev) => setGoalBody(ev.currentTarget.value)}
+                  onInput={(ev) =>
+                    updateGoalDraft({
+                      editing: true,
+                      heading: goalHeading(),
+                      body: ev.currentTarget.value,
+                    })
+                  }
                   disabled={!props.isConnected}
                   class="w-full resize-y rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1.5 text-[11.5px] text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50"
                 />
