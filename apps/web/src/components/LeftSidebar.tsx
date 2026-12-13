@@ -104,6 +104,25 @@ export function partitionProjectTreeThreads(items: readonly ProjectTreeThreadIte
   return { coordinators, activeWorkers, remindedWorkers, archivedWorkers };
 }
 
+export function computePendingPermissionCountsForLoadedProject(
+  permissions: Readonly<Record<string, { readonly threadId: string; readonly status: string }>>,
+  threadsById: Readonly<Record<string, Thread>>,
+  loadedProjectId: string | null,
+): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const perm of Object.values(permissions)) {
+    if (perm.status !== "pending") {
+      continue;
+    }
+    const thread = threadsById[perm.threadId];
+    if (loadedProjectId && thread && thread.projectId !== loadedProjectId) {
+      continue;
+    }
+    counts[perm.threadId] = (counts[perm.threadId] ?? 0) + 1;
+  }
+  return counts;
+}
+
 export function computeProjectAggregateStatus(
   items: readonly ProjectTreeThreadItem[],
 ): ProjectAggregateStatus {

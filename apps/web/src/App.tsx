@@ -15,7 +15,11 @@ import {
   type SwitchEngineInput,
 } from "./components/ChatTimeline.js";
 import type { CreatePullRequestFormInput } from "./components/DiffViewer.js";
-import { type CreateWorkerThreadInput, LeftSidebar } from "./components/LeftSidebar.js";
+import {
+  type CreateWorkerThreadInput,
+  computePendingPermissionCountsForLoadedProject,
+  LeftSidebar,
+} from "./components/LeftSidebar.js";
 import { type ProjectSettingsUpdateInput, RightInspector } from "./components/RightInspector.js";
 import type {
   AppendContextEntryInput,
@@ -224,15 +228,13 @@ export function App() {
     });
   });
 
-  const pendingPermissionCountByThread = createMemo<Record<string, number>>(() => {
-    const counts: Record<string, number> = {};
-    for (const perm of allPermissions()) {
-      if (perm.status === "pending") {
-        counts[perm.threadId] = (counts[perm.threadId] ?? 0) + 1;
-      }
-    }
-    return counts;
-  });
+  const pendingPermissionCountByThread = createMemo<Record<string, number>>(() =>
+    computePendingPermissionCountsForLoadedProject(
+      store.state.permissions,
+      store.state.threads,
+      store.state.loadedProjectId,
+    ),
+  );
 
   const isConnected = () => wsClient?.status() === "connected";
 

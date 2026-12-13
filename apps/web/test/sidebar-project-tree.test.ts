@@ -9,6 +9,7 @@ import { createMemo, createRoot, createSignal } from "solid-js";
 import { describe, expect, it, vi } from "vitest";
 import {
   areStringListsEqual,
+  computePendingPermissionCountsForLoadedProject,
   computeProjectAggregateStatus,
   getNewThreadDraftFromMap,
   groupProjectTreeThreads,
@@ -461,5 +462,57 @@ describe("Multi-project sidebar tree & cross-project summaries", () => {
     drafts = resetNewThreadDraftInMap(drafts, "proj-1");
     expect(getNewThreadDraftFromMap(drafts, "proj-1").open).toBe(false);
     expect(getNewThreadDraftFromMap(drafts, "proj-1").title).toBe("");
+  });
+
+  it("preserves loaded project pending permission counts in tree while switching projects", () => {
+    const p1 = makeProject("proj-1", "Alpha", 100);
+    const p2 = makeProject("proj-2", "Beta", 200);
+    const p1Worker = makeThread("t-p1-w1", "proj-1", "worker", {
+      status: "awaiting_permission",
+    });
+
+    // Simulate activeProjectId already switched to proj-2 while proj-1 full projection is still loaded
+    const counts = computePendingPermissionCountsForLoadedProject(
+      {
+        "perm-1": {
+          threadId: "t-p1-w1",
+          status: "pending",
+        },
+        "perm-resolved": {
+          threadId: "t-p1-w1",
+          status: "approved",
+        },
+      },
+      { "t-p1-w1": p1Worker },
+      "proj-1",
+    );
+    expect(counts).toEqual({ "t-p1-w1": 1 });
+
+    const grouped = groupProjectTreeThreads({
+      projects: [p1, p2],
+      activeProjectId: "proj-2",
+      loadedProjectId: "proj-1",
+      activeThreads: [p1Worker],
+      threadSummaries: {
+        "t-p1-w1": {
+          id: "t-p1-w1",
+          projectId: "proj-1",
+          role: "worker",
+          origin: "spawned",
+          title: "Alpha Worker",
+          preferredEngine: "codex",
+          status: "awaiting_permission",
+          remindAt: null,
+          pendingPermissionCount: 1,
+          conflictCount: 0,
+          updatedAt: 100,
+        },
+      },
+      pendingPermissionCountByThread: counts,
+      conflictsByThread: {},
+    });
+
+    expect(grouped["proj-1"]?.[0]?.pendingPermissionCount).toBe(1);
+    expect(computeProjectAggregateStatus(grouped["proj-1"] ?? []).pendingPermissionCount).toBe(1);
   });
 });
