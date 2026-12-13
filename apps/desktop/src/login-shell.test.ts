@@ -129,11 +129,34 @@ describe("resolveLoginShellEnv", () => {
     });
     expect(result.env["PATH"]).toBeTruthy();
   });
+
+  it("resolves promptly with fallback on timeout even if the runner never settles", async () => {
+    const neverSettlingRunner: CommandRunner = () => new Promise(() => undefined);
+    const startedAt = Date.now();
+    const result = await resolveLoginShellEnv({
+      env: { SHELL: "/bin/zsh", PATH: "/usr/local/bin:/usr/bin" },
+      runner: neverSettlingRunner,
+      timeoutMs: 30,
+    });
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+    expect(result).toMatchObject({ source: "fallback", failure: "timeout" });
+    expect(result.env["PATH"]).toBe("/usr/local/bin:/usr/bin");
+  });
 });
 
 describe("runCommand", () => {
   it("kills the child and reports timedOut when the deadline passes", async () => {
     const result = await runCommand("/bin/sh", ["-c", "sleep 5"], { timeoutMs: 50 });
+    expect(result).toMatchObject({ timedOut: true, exitCode: null });
+  });
+
+  it("settles promptly on timeout even when a grandchild keeps stdio open", async () => {
+    const startedAt = Date.now();
+    const result = await runCommand("/bin/sh", ["-c", "sleep 2 & wait"], {
+      timeoutMs: 40,
+      killProcessGroup: true,
+    });
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
     expect(result).toMatchObject({ timedOut: true, exitCode: null });
   });
 

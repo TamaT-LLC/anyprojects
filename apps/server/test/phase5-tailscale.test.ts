@@ -168,7 +168,7 @@ describe("TailscaleService.configureServe", () => {
     expect(status.serveActive).toBe(false);
   });
 
-  it("falls back to serve reset when off fails", async () => {
+  it("surfaces off failures without calling serve reset", async () => {
     const { runner, calls } = createRunner((args) => {
       const key = argsKey(args);
       if (key === "serve --https=443 off") {
@@ -177,11 +177,9 @@ describe("TailscaleService.configureServe", () => {
       return key === "status --json" ? ok(RUNNING_STATUS) : ok("{}");
     });
     const status = await new TailscaleService({ runner }).configureServe(false, 4317);
-    expect(calls.map((call) => argsKey(call.args)).slice(0, 2)).toEqual([
-      "serve --https=443 off",
-      "serve reset",
-    ]);
-    expect(status.error).toBeUndefined();
+    expect(calls.map((call) => argsKey(call.args))).not.toContain("serve reset");
+    expect(calls[0]?.args).toEqual(["serve", "--https=443", "off"]);
+    expect(status.error).toBe("handler does not exist");
   });
 
   it("surfaces enable failures in the returned status", async () => {

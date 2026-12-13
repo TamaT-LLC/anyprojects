@@ -29,6 +29,7 @@ export const MAX_CURSOR_IDS = 200;
 const MAX_BODY_CHARS = 8_000;
 const GH_TIMEOUT_MS = 30_000;
 const COMMENTS_PAGE_SIZE = 50;
+const MAX_COMMENT_PAGES = 20;
 const PR_LIST_LIMIT = 50;
 const RUN_LIST_LIMIT = 20;
 
@@ -135,32 +136,40 @@ async function runGhJsonArray(ctx: GhContext, args: readonly string[]): Promise<
   return parsed;
 }
 
-interface OpenPullRequest {
+interface PullRequestSummary {
   readonly number: number;
   readonly title: string;
   readonly url: string;
   readonly author: string;
   readonly createdAtMs: number;
   readonly baseRefName: string;
+  readonly state: string;
 }
 
-export async function listOpenPullRequests(
+interface PullRequestMeta {
+  readonly state: string;
+  readonly baseRefName: string;
+}
+
+async function listPullRequests(
   ctx: GhContext,
   repo: string,
-): Promise<OpenPullRequest[]> {
+  options: { readonly state: "open" | "all"; readonly baseBranch: string | null },
+): Promise<PullRequestSummary[]> {
   const rows = await runGhJsonArray(ctx, [
     "pr",
     "list",
     "--repo",
     repo,
     "--state",
-    "open",
+    options.state,
+    ...(options.baseBranch ? ["--base", options.baseBranch] : []),
     "--limit",
     String(PR_LIST_LIMIT),
     "--json",
-    "number,title,url,author,createdAt,updatedAt,baseRefName",
+    "number,title,url,author,createdAt,updatedAt,baseRefName,state",
   ]);
-  const prs: OpenPullRequest[] = [];
+  const prs: PullRequestSummary[] = [];
   for (const row of rows) {
     if (!isRecord(row)) {
       continue;
@@ -177,12 +186,20 @@ export async function listOpenPullRequests(
       author: loginOf(row.author),
       createdAtMs,
       baseRefName: asString(row.baseRefName) ?? "",
+      state: (asString(row.state) ?? "OPEN").toUpperCase(),
     });
   }
   return prs;
 }
 
-function openedEvents(repo: string, prs: readonly OpenPullRequest[]): ExternalEvent[] {
+export async function listOpenPullRequests(
+  ctx: GhContext,
+  repo: string,
+): Promise<PullRequestSummary[]> {
+  return listPullRequests(ctx, repo, { state: "open", baseBranch: null });
+}
+
+function openedEvents(repo: string, prs: readonly PullRequestSummary[]): ExternalEvent[] {
   return prs.map((pr) => ({
     id: String(pr.number),
     createdAtMs: pr.createdAtMs,
@@ -207,40 +224,60 @@ async function commentEvents(
   ctx: GhContext,
   repo: string,
   kind: "review_comment" | "issue_comment",
+  cursor?: StreamCursor,
 ): Promise<Array<ExternalEvent & { readonly prNumber: number }>> {
   const endpoint = kind === "review_comment" ? "pulls/comments" : "issues/comments";
-  const rows = await runGhJsonArray(ctx, [
-    "api",
-    `repos/${repo}/${endpoint}?sort=created&direction=desc&per_page=${COMMENTS_PAGE_SIZE}`,
-  ]);
   const events: Array<ExternalEvent & { readonly prNumber: number }> = [];
-  for (const row of rows) {
-    if (!isRecord(row)) {
-      continue;
+  for (let page = 1; page <= MAX_COMMENT_PAGES; page += 1) {
+    const rows = await runGhJsonArray(ctx, [
+      "api",
+      `repos/${repo}/${endpoint}?sort=created&direction=desc&per_page=${COMMENTS_PAGE_SIZE}&page=${page}`,
+    ]);
+    let oldestRowCreatedAtMs: number | null = null;
+    for (const row of rows) {
+      if (!isRecord(row)) {
+        continue;
+      }
+      const createdAtMs = parseTimestamp(row.created_at);
+      if (
+        createdAtMs !== null &&
+        (oldestRowCreatedAtMs === null || createdAtMs < oldestRowCreatedAtMs)
+      ) {
+        oldestRowCreatedAtMs = createdAtMs;
+      }
+      const id = asNumber(row.id);
+      const htmlUrl = asString(row.html_url);
+      const prNumber =
+        kind === "review_comment"
+          ? prNumberFrom(asString(row.pull_request_url), PULL_NUMBER_FROM_API_URL)
+          : prNumberFrom(htmlUrl, PULL_NUMBER_FROM_HTML_URL);
+      // Issue comments on plain issues (html_url without `/pull/`) are ignored.
+      if (id === null || createdAtMs === null || prNumber === null) {
+        continue;
+      }
+      const author = loginOf(row.user);
+      const path = asString(row.path);
+      const label = kind === "review_comment" ? "Review comment" : "Comment";
+      events.push({
+        id: String(id),
+        prNumber,
+        createdAtMs,
+        dedupeKey: `github_pr:${repo}:${kind}:${id}`,
+        summary: `${label} on ${repo}#${prNumber} by ${author}${path ? ` (${path})` : ""}`,
+        body: truncateBody(asString(row.body) ?? ""),
+        ...(htmlUrl ? { url: htmlUrl } : {}),
+      });
     }
-    const id = asNumber(row.id);
-    const createdAtMs = parseTimestamp(row.created_at);
-    const htmlUrl = asString(row.html_url);
-    const prNumber =
-      kind === "review_comment"
-        ? prNumberFrom(asString(row.pull_request_url), PULL_NUMBER_FROM_API_URL)
-        : prNumberFrom(htmlUrl, PULL_NUMBER_FROM_HTML_URL);
-    // Issue comments on plain issues (html_url without `/pull/`) are ignored.
-    if (id === null || createdAtMs === null || prNumber === null) {
-      continue;
+    if (rows.length < COMMENTS_PAGE_SIZE) {
+      break;
     }
-    const author = loginOf(row.user);
-    const path = asString(row.path);
-    const label = kind === "review_comment" ? "Review comment" : "Comment";
-    events.push({
-      id: String(id),
-      prNumber,
-      createdAtMs,
-      dedupeKey: `github_pr:${repo}:${kind}:${id}`,
-      summary: `${label} on ${repo}#${prNumber} by ${author}${path ? ` (${path})` : ""}`,
-      body: truncateBody(asString(row.body) ?? ""),
-      ...(htmlUrl ? { url: htmlUrl } : {}),
-    });
+    if (
+      cursor !== undefined &&
+      oldestRowCreatedAtMs !== null &&
+      oldestRowCreatedAtMs < cursor.since
+    ) {
+      break;
+    }
   }
   return events;
 }
@@ -254,18 +291,58 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+async function resolvePullRequestMeta(
+  ctx: GhContext,
+  repo: string,
+  prNumber: number,
+  cache: Map<number, PullRequestMeta>,
+): Promise<PullRequestMeta> {
+  const cached = cache.get(prNumber);
+  if (cached) {
+    return cached;
+  }
+  const parsed = await runGhJson(ctx, [
+    "pr",
+    "view",
+    String(prNumber),
+    "--repo",
+    repo,
+    "--json",
+    "state,baseRefName",
+  ]);
+  if (!isRecord(parsed)) {
+    throw new Error(`could not resolve PR metadata for ${repo}#${prNumber}`);
+  }
+  const baseRefName = asString(parsed.baseRefName);
+  const state = asString(parsed.state);
+  if (baseRefName === null || state === null) {
+    throw new Error(`incomplete PR metadata for ${repo}#${prNumber}`);
+  }
+  const meta: PullRequestMeta = {
+    state: state.toUpperCase(),
+    baseRefName,
+  };
+  cache.set(prNumber, meta);
+  return meta;
+}
+
 export async function fetchGithubPrStreams(
   ctx: GhContext,
   config: GithubPrSubscriptionConfig,
+  cursors?: ReadonlyMap<string, StreamCursor>,
 ): Promise<StreamFetchResult[]> {
   const kinds = [...new Set<GithubPrSubscriptionEvent>(config.events)];
-  const baseBranch = config.baseBranch ?? null;
-  const needsPrList = kinds.includes("opened") || (baseBranch !== null && kinds.length > 0);
-  let prs: OpenPullRequest[] | null = null;
+  const baseBranch = config.baseBranch?.trim() || null;
+  const prMetaCache = new Map<number, PullRequestMeta>();
+  let prs: PullRequestSummary[] | null = null;
   let prListError: string | null = null;
-  if (needsPrList) {
+  if (kinds.includes("opened")) {
     try {
-      prs = await listOpenPullRequests(ctx, config.repo);
+      // Include closed/merged PRs so PRs opened and merged between polls still emit `opened`.
+      prs = await listPullRequests(ctx, config.repo, { state: "all", baseBranch });
+      for (const pr of prs) {
+        prMetaCache.set(pr.number, { state: pr.state, baseRefName: pr.baseRefName });
+      }
     } catch (err) {
       prListError = errorMessage(err);
     }
@@ -283,18 +360,26 @@ export async function fetchGithubPrStreams(
       );
       continue;
     }
-    if (baseBranch !== null && matchingPrs === null) {
-      results.push({ stream: kind, error: prListFailure });
-      continue;
-    }
+    const streamCursor = cursors?.get(kind);
     try {
-      const events = await commentEvents(ctx, config.repo, kind);
-      // With a base-branch filter, only comments on open PRs targeting that base are kept.
-      const allowed = matchingPrs === null ? null : new Set(matchingPrs.map((pr) => pr.number));
-      results.push({
-        stream: kind,
-        events: allowed === null ? events : events.filter((e) => allowed.has(e.prNumber)),
-      });
+      const events = await commentEvents(ctx, config.repo, kind, streamCursor);
+      if (baseBranch === null) {
+        results.push({ stream: kind, events });
+        continue;
+      }
+      // With a base-branch filter, resolve each comment's PR state and base branch directly
+      // (with per-poll caching) instead of relying on a capped 50-PR list.
+      const candidates = streamCursor
+        ? events.filter((event) => isEventNew(streamCursor, event))
+        : events;
+      const filtered: ExternalEvent[] = [];
+      for (const event of candidates) {
+        const meta = await resolvePullRequestMeta(ctx, config.repo, event.prNumber, prMetaCache);
+        if (meta.state === "OPEN" && meta.baseRefName === baseBranch) {
+          filtered.push(event);
+        }
+      }
+      results.push({ stream: kind, events: filtered });
     } catch (err) {
       results.push({ stream: kind, error: errorMessage(err) });
     }
@@ -319,27 +404,51 @@ async function resolvePrHeadBranch(ctx: GhContext, repo: string, prNumber: numbe
   return branch;
 }
 
+async function resolveRepoDefaultBranch(ctx: GhContext, repo: string): Promise<string> {
+  const parsed = await runGhJson(ctx, ["repo", "view", repo, "--json", "defaultBranchRef"]);
+  const defaultBranchRef = isRecord(parsed) ? parsed.defaultBranchRef : null;
+  const branch = isRecord(defaultBranchRef) ? asString(defaultBranchRef.name) : null;
+  if (!branch) {
+    throw new Error(`could not resolve default branch of ${repo}`);
+  }
+  return branch;
+}
+
 export async function fetchGithubCiFailures(
   ctx: GhContext,
   config: GithubCiSubscriptionConfig,
 ): Promise<ExternalEvent[]> {
+  const explicitBranch = config.branch?.trim() || null;
   const branch =
-    config.branch ??
-    (config.prNumber ? await resolvePrHeadBranch(ctx, config.repo, config.prNumber) : null);
-  const rows = await runGhJsonArray(ctx, [
-    "run",
-    "list",
-    "--repo",
-    config.repo,
-    "--status",
-    "failure",
-    "--limit",
-    String(RUN_LIST_LIMIT),
-    "--json",
-    "databaseId,name,workflowName,headBranch,headSha,conclusion,createdAt,updatedAt,url,event",
-    ...(branch ? ["--branch", branch] : []),
-  ]);
-  const workflowNames = config.workflowNames ?? [];
+    explicitBranch ??
+    (config.prNumber
+      ? await resolvePrHeadBranch(ctx, config.repo, config.prNumber)
+      : await resolveRepoDefaultBranch(ctx, config.repo));
+  const workflowNames = [
+    ...new Set((config.workflowNames ?? []).map((name) => name.trim()).filter(Boolean)),
+  ];
+  const workflowQueries: ReadonlyArray<string | null> =
+    workflowNames.length > 0 ? workflowNames : [null];
+  const rows: unknown[] = [];
+  for (const workflowName of workflowQueries) {
+    const batch = await runGhJsonArray(ctx, [
+      "run",
+      "list",
+      "--repo",
+      config.repo,
+      "--status",
+      "failure",
+      "--limit",
+      String(RUN_LIST_LIMIT),
+      "--json",
+      "databaseId,name,workflowName,headBranch,headSha,conclusion,createdAt,updatedAt,url,event",
+      "--branch",
+      branch,
+      ...(workflowName !== null ? ["--workflow", workflowName] : []),
+    ]);
+    rows.push(...batch);
+  }
+  const seenRunIds = new Set<number>();
   const events: ExternalEvent[] = [];
   for (const row of rows) {
     if (!isRecord(row)) {
@@ -349,14 +458,15 @@ export async function fetchGithubCiFailures(
     // A run that started before the cursor but failed after it is still new: prefer updatedAt.
     const createdAtMs = parseTimestamp(row.updatedAt) ?? parseTimestamp(row.createdAt);
     const workflowName = asString(row.workflowName) ?? "";
-    if (runId === null || createdAtMs === null) {
+    if (runId === null || createdAtMs === null || seenRunIds.has(runId)) {
       continue;
     }
+    seenRunIds.add(runId);
     if (workflowNames.length > 0 && !workflowNames.includes(workflowName)) {
       continue;
     }
     const headBranch = asString(row.headBranch) ?? "";
-    if (branch && headBranch && headBranch !== branch) {
+    if (headBranch && headBranch !== branch) {
       continue;
     }
     const url = asString(row.url) ?? "";

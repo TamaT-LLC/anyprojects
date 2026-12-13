@@ -39,6 +39,9 @@ class FakeController implements ControlSocketDaemonController {
     return this.status;
   }
   async beginDrain(params: DrainBeginParams): Promise<DaemonStatusSnapshot> {
+    if (this.status.phase === "shutting_down") {
+      throw new ControlSocketMethodError("INVALID_PHASE", "Daemon is already shutting down");
+    }
     this.drainCalls.push(params);
     this.status = {
       ...this.status,
@@ -55,12 +58,18 @@ class FakeController implements ControlSocketDaemonController {
     if (this.failCancelWith) {
       throw this.failCancelWith;
     }
+    if (this.status.phase === "shutting_down") {
+      throw new ControlSocketMethodError("INVALID_PHASE", "Daemon is already shutting down");
+    }
     this.status = { ...BASE_STATUS, activeTurnCount: this.status.activeTurnCount };
     return this.status;
   }
   async forceInterruptAndDrain(): Promise<DaemonStatusSnapshot> {
     this.status = { ...this.status, phase: "draining", activeTurnCount: 0 };
     return this.status;
+  }
+  markShuttingDown(): void {
+    this.status = { ...this.status, phase: "shutting_down" };
   }
   requestShutdown(params: { readonly force: boolean }): void {
     this.shutdownRequests.push({ force: params.force });
@@ -388,5 +397,47 @@ describe("ControlSocketServer over a real UDS", () => {
       platform: "darwin",
     });
     await expect(server.listen(`/tmp/${"x".repeat(120)}.sock`)).rejects.toThrow(/sun_path/);
+  });
+
+  it("marks shutting_down synchronously on shutdown before pipelined drain.cancel can run", async () => {
+    const { controller, client } = await startServer();
+    controller.status = { ...controller.status, phase: "draining", activeTurnCount: 0 };
+
+    // Pipeline shutdown + drain.cancel in a single write
+    client.socket.write(
+      `${JSON.stringify({ kind: "request", id: "shut-sync", method: "shutdown" })}\n` +
+        `${JSON.stringify({ kind: "request", id: "cancel-after", method: "drain.cancel" })}\n`,
+    );
+
+    const first = await client.next();
+    const second = await client.next();
+    expect(first).toEqual({
+      kind: "response",
+      id: "shut-sync",
+      method: "shutdown",
+      ok: true,
+      result: { accepted: true },
+    });
+    expect(second).toMatchObject({
+      kind: "response",
+      id: "cancel-after",
+      method: "drain.cancel",
+      ok: false,
+      error: { code: "INVALID_PHASE" },
+    });
+    expect(controller.getStatus().phase).toBe("shutting_down");
+  });
+
+  it("closes active notification-subscribed sockets promptly on server.close()", async () => {
+    const { server, client, sockPath } = await startServer();
+    const sub = await client.request("sub-open", "notifications.subscribe");
+    expect(sub.ok).toBe(true);
+
+    const closed = new Promise<void>((resolve) => {
+      client.socket.once("close", () => resolve());
+    });
+    await server.close();
+    await closed;
+    await expect(stat(sockPath)).rejects.toThrow();
   });
 });

@@ -73,6 +73,15 @@ export interface PendingFailoverHandover {
   readonly trustLevel: TrustLevel;
 }
 
+/** Maximum keys kept in each generation of a subscription's bounded dedupe window. */
+export const MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS = 256;
+
+export interface SubscriptionDedupeState {
+  readonly current: Readonly<Record<string, string>>;
+  readonly currentCount: number;
+  readonly previous: Readonly<Record<string, string>>;
+}
+
 export interface OrchestratorState {
   readonly projects: Readonly<Record<string, Project>>;
   readonly repositories: Readonly<Record<string, ProjectRepository>>;
@@ -99,8 +108,8 @@ export interface OrchestratorState {
   readonly pendingHandoverByThread: Readonly<Record<string, PendingFailoverHandover>>;
   /** Phase 5: subscriptions keyed by subscription id (all projects). */
   readonly subscriptions: Readonly<Record<string, SubscriptionRecord>>;
-  /** Phase 5: accepted trigger dedupe keys, keyed by `buildSubscriptionDedupeStateKey`. */
-  readonly subscriptionDedupeKeys: Readonly<Record<string, string>>;
+  /** Phase 5: bounded per-subscription trigger dedupe windows keyed by `subscriptionId`. */
+  readonly subscriptionDedupeKeys: Readonly<Record<string, SubscriptionDedupeState>>;
 }
 
 export interface DecisionResult {
@@ -264,9 +273,52 @@ export function createEmptyOrchestratorState(): OrchestratorState {
   };
 }
 
-/** Composite key used to deduplicate subscription triggers per subscription. */
-export function buildSubscriptionDedupeStateKey(subscriptionId: string, dedupeKey: string): string {
-  return `${subscriptionId}\u0000${dedupeKey}`;
+/** Looks up an accepted trigger `inboxItemId` in the subscription's bounded dedupe window. */
+export function getSubscriptionDedupeInboxItemId(
+  state: Pick<OrchestratorState, "subscriptionDedupeKeys">,
+  subscriptionId: string,
+  dedupeKey: string,
+): string | undefined {
+  const bucket = state.subscriptionDedupeKeys[subscriptionId];
+  if (!bucket) {
+    return undefined;
+  }
+  if (Object.hasOwn(bucket.current, dedupeKey)) {
+    return bucket.current[dedupeKey];
+  }
+  if (Object.hasOwn(bucket.previous, dedupeKey)) {
+    return bucket.previous[dedupeKey];
+  }
+  return undefined;
+}
+
+export function recordSubscriptionDedupeKey(
+  existing: SubscriptionDedupeState | undefined,
+  dedupeKey: string,
+  inboxItemId: string,
+): SubscriptionDedupeState {
+  if (!existing) {
+    return {
+      current: { [dedupeKey]: inboxItemId },
+      currentCount: 1,
+      previous: {},
+    };
+  }
+  if (Object.hasOwn(existing.current, dedupeKey) || Object.hasOwn(existing.previous, dedupeKey)) {
+    return existing;
+  }
+  if (existing.currentCount >= MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS) {
+    return {
+      current: { [dedupeKey]: inboxItemId },
+      currentCount: 1,
+      previous: existing.current,
+    };
+  }
+  return {
+    current: { ...existing.current, [dedupeKey]: inboxItemId },
+    currentCount: existing.currentCount + 1,
+    previous: existing.previous,
+  };
 }
 
 export function getEngineCircuitStatus(
@@ -450,7 +502,6 @@ function isAutonomousTrigger(triggerKind: Turn["triggerKind"]): boolean {
 }
 
 const SUBSCRIPTION_NAME_MAX_CHARS = 200;
-const SUBSCRIPTION_INBOX_SUMMARY_MAX_CHARS = 600;
 const GITHUB_REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 /** Inbox `refId` for a subscription trigger: unique per external event (never coalesced). */
@@ -546,10 +597,7 @@ function buildSubscriptionInboxSummary(
   const bodyText = collapse(body);
   const label = trustLevel === "untrusted" ? "UNTRUSTED external data" : "body";
   const bodyPart = bodyText.length > 0 ? ` [${label}: ${bodyText}]` : "";
-  const full = `${head}${urlPart}${bodyPart}`;
-  return full.length > SUBSCRIPTION_INBOX_SUMMARY_MAX_CHARS
-    ? `${full.slice(0, SUBSCRIPTION_INBOX_SUMMARY_MAX_CHARS - 1)}…`
-    : full;
+  return `${head}${urlPart}${bodyPart}`;
 }
 
 function requireSubscription(
@@ -1375,29 +1423,34 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
       }
       const nextSubscriptions: Record<string, SubscriptionRecord> = { ...state.subscriptions };
       delete nextSubscriptions[subscriptionId];
-      const prefix = buildSubscriptionDedupeStateKey(subscriptionId, "");
-      const nextDedupe: Record<string, string> = {};
-      for (const [key, value] of Object.entries(state.subscriptionDedupeKeys)) {
-        if (!key.startsWith(prefix)) {
-          nextDedupe[key] = value;
-        }
+      if (!state.subscriptionDedupeKeys[subscriptionId]) {
+        return { ...state, subscriptions: nextSubscriptions };
       }
+      const nextDedupe: Record<string, SubscriptionDedupeState> = {
+        ...state.subscriptionDedupeKeys,
+      };
+      delete nextDedupe[subscriptionId];
       return { ...state, subscriptions: nextSubscriptions, subscriptionDedupeKeys: nextDedupe };
     }
 
     case "SubscriptionTriggered": {
       const { subscription, trigger, inboxItemId } = event.payload;
+      const nextSubscriptions = { ...state.subscriptions, [subscription.id]: subscription };
+      if (inboxItemId === null) {
+        return { ...state, subscriptions: nextSubscriptions };
+      }
+      const prevBucket = state.subscriptionDedupeKeys[subscription.id];
+      const nextBucket = recordSubscriptionDedupeKey(prevBucket, trigger.dedupeKey, inboxItemId);
+      if (nextBucket === prevBucket) {
+        return { ...state, subscriptions: nextSubscriptions };
+      }
       return {
         ...state,
-        subscriptions: { ...state.subscriptions, [subscription.id]: subscription },
-        ...(inboxItemId !== null
-          ? {
-              subscriptionDedupeKeys: {
-                ...state.subscriptionDedupeKeys,
-                [buildSubscriptionDedupeStateKey(subscription.id, trigger.dedupeKey)]: inboxItemId,
-              },
-            }
-          : {}),
+        subscriptions: nextSubscriptions,
+        subscriptionDedupeKeys: {
+          ...state.subscriptionDedupeKeys,
+          [subscription.id]: nextBucket,
+        },
       };
     }
 
@@ -6200,9 +6253,7 @@ export function decide(
       const normalizedTrigger = { ...trigger, trustLevel };
       const triggeredAt = command.triggeredAt ?? ctx.now;
       const isDuplicate =
-        state.subscriptionDedupeKeys[
-          buildSubscriptionDedupeStateKey(existing.id, trigger.dedupeKey)
-        ] !== undefined;
+        getSubscriptionDedupeInboxItemId(state, existing.id, trigger.dedupeKey) !== undefined;
       const subscription: SubscriptionRecord = {
         ...existing,
         cursorStateJson: command.cursorStateJson,

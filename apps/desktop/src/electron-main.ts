@@ -9,6 +9,7 @@ import {
   type ElectronAppLike,
   type ElectronHost,
   type IpcMainLike,
+  type WebContentsLike,
 } from "./electron-shell.js";
 import type { NativeNotificationSpec, NotificationHost } from "./notifications.js";
 import type { TrayActionId, TrayHost, TrayMenuItem, TrayPresentation } from "./tray.js";
@@ -58,6 +59,77 @@ interface ElectronModuleLike {
   readonly dialog: {
     showMessageBox(options: Record<string, unknown>): Promise<{ readonly response: number }>;
   };
+  readonly shell?: {
+    openExternal(url: string): Promise<void>;
+  };
+}
+
+/**
+ * Only the packaged renderer `file:` HTML entrypoint or the exact dev-server `http(s)` origin
+ * may navigate inside a preload-attached `BrowserWindow`.
+ */
+export function isTrustedAppNavigationUrl(
+  targetUrl: string,
+  allowedUrl: string | undefined,
+): boolean {
+  if (!allowedUrl) {
+    return false;
+  }
+  let target: URL;
+  let allowed: URL;
+  try {
+    target = new URL(targetUrl);
+    allowed = new URL(allowedUrl);
+  } catch {
+    return false;
+  }
+  if (allowed.protocol === "file:") {
+    return target.protocol === "file:" && target.pathname === allowed.pathname;
+  }
+  if (allowed.protocol === "http:" || allowed.protocol === "https:") {
+    return (
+      target.protocol === allowed.protocol &&
+      target.origin === allowed.origin &&
+      target.origin !== "null"
+    );
+  }
+  return false;
+}
+
+export function isSafeExternalUrl(targetUrl: string): boolean {
+  try {
+    const parsed = new URL(targetUrl);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+function attachWindowNavigationGuards(
+  webContents: WebContentsLike,
+  allowedUrl: string | undefined,
+  shell: ElectronModuleLike["shell"] | undefined,
+): void {
+  const openInExternalBrowser = (url: string): void => {
+    if (shell && isSafeExternalUrl(url)) {
+      void shell.openExternal(url).catch(() => undefined);
+    }
+  };
+  webContents.setWindowOpenHandler?.((details) => {
+    openInExternalBrowser(details.url);
+    return { action: "deny" };
+  });
+  webContents.on?.("will-navigate", (event, url) => {
+    if (!isTrustedAppNavigationUrl(url, allowedUrl)) {
+      event.preventDefault();
+      openInExternalBrowser(url);
+    }
+  });
+  webContents.on?.("will-redirect", (event, url) => {
+    if (!isTrustedAppNavigationUrl(url, allowedUrl)) {
+      event.preventDefault();
+    }
+  });
 }
 
 function toMenuTemplate(
@@ -114,8 +186,8 @@ export function createElectronHost(electron: ElectronModuleLike): ElectronHost {
     app: electron.app,
     ipcMain: electron.ipcMain,
     notifications: createElectronNotificationHost(electron),
-    createWindow: ({ preloadPath, title }) =>
-      new electron.BrowserWindow({
+    createWindow: ({ preloadPath, title, allowedUrl }) => {
+      const win = new electron.BrowserWindow({
         title,
         width: 1280,
         height: 860,
@@ -126,7 +198,10 @@ export function createElectronHost(electron: ElectronModuleLike): ElectronHost {
           nodeIntegration: false,
           sandbox: true,
         },
-      }),
+      });
+      attachWindowNavigationGuards(win.webContents, allowedUrl, electron.shell);
+      return win;
+    },
     createTray: () => createElectronTrayHost(electron),
     async confirm(request: ConfirmRequest) {
       const { response } = await electron.dialog.showMessageBox({

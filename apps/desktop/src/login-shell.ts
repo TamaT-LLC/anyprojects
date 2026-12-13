@@ -109,13 +109,30 @@ export async function resolveLoginShellEnv(
   const runner = options.runner ?? runCommand;
   const timeoutMs = options.timeoutMs ?? DEFAULT_LOGIN_SHELL_TIMEOUT_MS;
   let result: Awaited<ReturnType<CommandRunner>>;
+  let safetyTimer: ReturnType<typeof setTimeout> | null = null;
   try {
-    result = await runner(shell, ["-lic", LOGIN_SHELL_ENV_COMMAND], {
+    const runPromise = runner(shell, ["-lic", LOGIN_SHELL_ENV_COMMAND], {
       timeoutMs,
       env: { ...env, TERM: "dumb" },
+      killProcessGroup: true,
     });
+    const timeoutGuard = new Promise<Awaited<ReturnType<CommandRunner>>>((resolve) => {
+      safetyTimer = setTimeout(() => {
+        resolve({
+          exitCode: null,
+          stdout: "",
+          stderr: "",
+          timedOut: true,
+        });
+      }, timeoutMs + 100);
+    });
+    result = await Promise.race([runPromise, timeoutGuard]);
   } catch (error) {
     return fallback(shell, env, "spawn_failed", String(error));
+  } finally {
+    if (safetyTimer !== null) {
+      clearTimeout(safetyTimer);
+    }
   }
   if (result.timedOut) {
     return fallback(shell, env, "timeout", `${shell} did not exit within ${timeoutMs}ms`);

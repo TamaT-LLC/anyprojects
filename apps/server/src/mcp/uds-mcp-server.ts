@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, rm } from "node:fs/promises";
+import { chmod, lstat, mkdir, rm } from "node:fs/promises";
 import { createServer as createNetServer, type Server as NetServer, type Socket } from "node:net";
 import {
   type EngineId,
@@ -10,6 +10,7 @@ import {
   type McpUdsRequest,
   type McpUdsResponse,
   type ModelFamily,
+  type ResolvedDaemonSocketPath,
   type RetryLineageInfo,
   resolveWorkerRoute,
   type SharedContextDocName,
@@ -40,7 +41,6 @@ import {
   OrchestratorError,
 } from "../orchestrator/state-machine.js";
 import { type CommandQueue, CommandQueueError } from "../runtime/command-queue.js";
-import type { ControlSocketServer, ControlSocketSession } from "../runtime/control-socket.js";
 import { buildInboxPointer } from "../runtime/inbox-scheduler.js";
 
 const JSONRPC_INVALID_REQUEST = -32600;
@@ -97,8 +97,6 @@ export interface UdsMcpServerOptions {
   readonly gitWorktree: GitWorktreeService;
   readonly getHealth?: () => Record<string, unknown>;
   readonly getPendingNotifications?: (threadId: string) => readonly InboxNotificationPointer[];
-  /** Optional Phase 5 desktop control handler multiplexed onto the same `control.sock`. */
-  readonly controlSocketServer?: ControlSocketServer;
   /** Optional turn-admission guard (rejects untrusted spawns while daemon is draining). */
   readonly canSpawnWorker?: () => boolean;
   readonly onWorkerFinishCalled?: (
@@ -153,13 +151,39 @@ function makeToolResult(
 }
 
 /**
+ * Validates and prepares a short fallback socket directory with `0700` permissions,
+ * rejecting symlinks, non-directories, and directories owned by another UID.
+ */
+export async function ensureSecureFallbackSocketDir(
+  resolved: ResolvedDaemonSocketPath,
+): Promise<void> {
+  if (!resolved.usedShortFallback) {
+    return;
+  }
+  await mkdir(resolved.socketDir, { recursive: true, mode: 0o700 });
+  const dirStat = await lstat(resolved.socketDir);
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error(
+      `Refusing to bind socket in symlink or non-directory fallback path: ${resolved.socketDir}`,
+    );
+  }
+  if (typeof process.getuid === "function" && dirStat.uid !== process.getuid()) {
+    throw new Error(
+      `Refusing to bind socket in fallback directory not owned by current user: ${resolved.socketDir}`,
+    );
+  }
+  await chmod(resolved.socketDir, 0o700);
+}
+
+/**
  * Unix Domain Socket (`chmod 0600`) server hosting the built-in `"anyprojects"` MCP
- * tunnel (`apps/mcp-bridge` `bridge-cli`) plus control socket health checks (`PING`/`HEALTH`).
+ * tunnel (`apps/mcp-bridge` `bridge-cli`) plus socket health checks (`PING`/`HEALTH`).
  *
  * Security Invariant:
  * - Every MCP call is authenticated by a server-issued 256-bit random capability token
  *   resolved strictly to `{ projectId, threadId, role, trustLevel, turnId }`.
  * - Agent-supplied `threadId` arguments are NEVER used as caller identity.
+ * - Physically isolated on `mcp.sock`, separate from `control.sock`.
  */
 export function validateUdsSocketPathLength(
   sockPath: string,
@@ -186,7 +210,6 @@ export class UdsMcpServer {
   private readonly getPendingNotificationsOverride:
     | ((threadId: string) => readonly InboxNotificationPointer[])
     | undefined;
-  private controlSocketServer: ControlSocketServer | undefined;
   private canSpawnWorker: (() => boolean) | undefined;
   private onWorkerFinishCalled:
     | ((workerThreadId: string, turnId: string | null, status: WorkerFinishStatus) => void)
@@ -198,6 +221,7 @@ export class UdsMcpServer {
 
   private readonly tokens = new Map<string, CapabilityTokenGrant>();
   private readonly tokensByThread = new Map<string, Set<string>>();
+  private readonly activeSockets = new Set<Socket>();
   private server: NetServer | null = null;
   private closed = false;
 
@@ -208,7 +232,6 @@ export class UdsMcpServer {
     this.gitWorktree = options.gitWorktree;
     this.getHealth = options.getHealth ?? (() => ({ ok: true }));
     this.getPendingNotificationsOverride = options.getPendingNotifications;
-    this.controlSocketServer = options.controlSocketServer;
     this.canSpawnWorker = options.canSpawnWorker;
     this.onWorkerFinishCalled = options.onWorkerFinishCalled;
     this.onWorkerPendingLaunch = options.onWorkerPendingLaunch;
@@ -231,10 +254,6 @@ export class UdsMcpServer {
 
   setWorkerPendingLaunchCallback(cb: (request: PendingWorkerLaunchRequest) => void): void {
     this.onWorkerPendingLaunch = cb;
-  }
-
-  setControlSocketServer(server: ControlSocketServer): void {
-    this.controlSocketServer = server;
   }
 
   setCanSpawnWorker(guard: () => boolean): void {
@@ -370,6 +389,10 @@ export class UdsMcpServer {
     this.closed = true;
     this.tokens.clear();
     this.tokensByThread.clear();
+    for (const socket of this.activeSockets) {
+      socket.destroy();
+    }
+    this.activeSockets.clear();
 
     if (this.server) {
       const srv = this.server;
@@ -475,6 +498,7 @@ export class UdsMcpServer {
   }
 
   private handleSocketConnection(socket: Socket): void {
+    this.activeSockets.add(socket);
     let buffer = "";
     socket.setEncoding("utf8");
 
@@ -482,20 +506,6 @@ export class UdsMcpServer {
       if (!socket.destroyed && socket.writable) {
         socket.write(`${JSON.stringify(payload)}\n`);
       }
-    };
-    let controlSession: ControlSocketSession | null = null;
-    const ensureControlSession = (): ControlSocketSession | null => {
-      if (!this.controlSocketServer) {
-        return null;
-      }
-      if (!controlSession) {
-        controlSession = this.controlSocketServer.createSession((ndjsonLine) => {
-          if (!socket.destroyed && socket.writable) {
-            socket.write(ndjsonLine);
-          }
-        });
-      }
-      return controlSession;
     };
 
     const processLine = async (rawLine: string): Promise<void> => {
@@ -517,15 +527,6 @@ export class UdsMcpServer {
           error: { code: JSONRPC_INVALID_REQUEST, message: "Malformed JSON request" },
         });
         return;
-      }
-
-      // Desktop control.sock protocol messages carry `{ kind: "request", ... }` without `token`.
-      if (isPlainRecord(parsed) && parsed["kind"] === "request") {
-        const session = ensureControlSession();
-        if (session) {
-          await session.handleLine(line);
-          return;
-        }
       }
 
       if (
@@ -568,10 +569,10 @@ export class UdsMcpServer {
     });
 
     socket.on("error", () => {
-      controlSession?.close();
+      this.activeSockets.delete(socket);
     });
     socket.on("close", () => {
-      controlSession?.close();
+      this.activeSockets.delete(socket);
     });
   }
 

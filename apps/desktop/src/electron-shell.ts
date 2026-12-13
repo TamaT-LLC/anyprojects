@@ -1,6 +1,6 @@
 import type { DaemonStatusSnapshot, DesktopNotificationEvent } from "@anyprojects/contracts";
 import { DEFAULT_DAEMON_WS_PORT } from "./constants.js";
-import { ControlClient, type DaemonControl } from "./control-client.js";
+import { ControlClient, type ControlClientError, type DaemonControl } from "./control-client.js";
 import {
   defaultAppDataDir,
   defaultLaunchAgentPaths,
@@ -40,6 +40,17 @@ export interface PreventableEvent {
   preventDefault(): void;
 }
 
+export interface WebContentsLike {
+  send(channel: string, payload: unknown): void;
+  on?(
+    event: "will-navigate" | "will-redirect",
+    listener: (event: PreventableEvent, url: string) => void,
+  ): void;
+  setWindowOpenHandler?(
+    handler: (details: { readonly url: string }) => { readonly action: "deny" | "allow" },
+  ): void;
+}
+
 export interface BrowserWindowLike {
   show(): void;
   hide(): void;
@@ -47,7 +58,7 @@ export interface BrowserWindowLike {
   isDestroyed(): boolean;
   loadURL(url: string): Promise<void>;
   on(event: "close", listener: (event: PreventableEvent) => void): void;
-  readonly webContents: { send(channel: string, payload: unknown): void };
+  readonly webContents: WebContentsLike;
 }
 
 export interface ElectronAppLike {
@@ -76,6 +87,7 @@ export interface ElectronHost {
   createWindow(options: {
     readonly preloadPath: string;
     readonly title: string;
+    readonly allowedUrl?: string;
   }): BrowserWindowLike;
   createTray(): TrayHost;
   /** Native confirmation dialog; when absent, destructive actions proceed without prompting. */
@@ -205,9 +217,11 @@ export class AnyProjectsDesktopShell {
       existing.focus();
       return;
     }
+    const rendererUrl = this.options.resolveRendererUrl(this.status);
     const window = this.options.host.createWindow({
       preloadPath: this.options.preloadPath,
       title: "AnyProjects",
+      allowedUrl: rendererUrl,
     });
     window.on("close", (event) => {
       // Closing the window only hides it: the launchd daemon (and its agents) keep running.
@@ -217,7 +231,7 @@ export class AnyProjectsDesktopShell {
       }
     });
     this.window = window;
-    window.loadURL(this.options.resolveRendererUrl(this.status)).catch((error: unknown) => {
+    window.loadURL(rendererUrl).catch((error: unknown) => {
       this.logger.error(`failed to load renderer: ${describeError(error)}`);
     });
     window.show();
@@ -491,14 +505,21 @@ export class AnyProjectsDesktopShell {
           (status) => this.applyStatus(status),
         );
         this.closeSubscription = () => subscription.close();
-        // Poll after subscribing so nothing published in between is missed (dedup absorbs overlap).
-        await this.catchUpNotifications();
-        if (!this.stopped) {
-          const error = await subscription.closed;
-          this.closeSubscription = null;
-          if (!this.stopped && !this.options.updater.busy) {
-            this.setOffline(error ? error.message : "control socket closed");
+        let closeError: ControlClientError | null = null;
+        try {
+          // Poll after subscribing so nothing published in between is missed (dedup absorbs overlap).
+          if (!this.stopped) {
+            await this.catchUpNotifications();
           }
+          if (!this.stopped) {
+            closeError = await subscription.closed;
+          }
+        } finally {
+          this.closeSubscription = null;
+          await subscription.close().catch(() => undefined);
+        }
+        if (!this.stopped && !this.options.updater.busy) {
+          this.setOffline(closeError ? closeError.message : "control socket closed");
         }
       } catch (error) {
         this.closeSubscription = null;
@@ -547,7 +568,10 @@ export function createAnyProjectsDesktopShell(
 ): DesktopShellComponents {
   const dataDir = options.dataDir ?? defaultAppDataDir(options.homeDir);
   const wsPort = options.wsPort ?? DEFAULT_DAEMON_WS_PORT;
-  const paths = defaultLaunchAgentPaths(options.homeDir, dataDir);
+  const paths = defaultLaunchAgentPaths(options.homeDir, dataDir, {
+    uid: options.uid,
+    platform: process.platform,
+  });
   const launchd = new LaunchdAgentManager({ uid: options.uid, plistPath: paths.plistPath });
   const control = new ControlClient({ socketPath: paths.controlSocketPath });
   const buildLaunchConfig = async (): Promise<LaunchAgentConfig> => ({

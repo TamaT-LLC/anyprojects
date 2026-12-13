@@ -3,11 +3,15 @@ import { type RawData, WebSocket } from "ws";
 import { type ExternalEvent, isRecord, truncateBody } from "./github.js";
 
 export const SLACK_APP_TOKEN_ENV = "ANYPROJECTS_SLACK_APP_TOKEN";
+export const SLACK_BOT_TOKEN_ENV = "ANYPROJECTS_SLACK_BOT_TOKEN";
+export const SLACK_BOT_USER_ID_ENV = "ANYPROJECTS_SLACK_BOT_USER_ID";
 const SLACK_CONNECTIONS_OPEN_URL = "https://slack.com/api/apps.connections.open";
+const SLACK_AUTH_TEST_URL = "https://slack.com/api/auth.test";
 const SLACK_CONNECT_TIMEOUT_MS = 15_000;
 
 /** A live Socket Mode connection. */
 export interface SlackSocket {
+  readonly botUserId?: string | null;
   send(data: string): void;
   close(): void;
 }
@@ -51,10 +55,35 @@ function rawDataToString(data: RawData): string {
   return Buffer.from(data instanceof ArrayBuffer ? new Uint8Array(data) : data).toString("utf8");
 }
 
+/** Resolves the bot's own Slack user ID via `auth.test` when a bot token is available. */
+export async function resolveSlackBotUserId(botToken: string): Promise<string | null> {
+  try {
+    const response = await fetch(SLACK_AUTH_TEST_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${botToken}`,
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      signal: AbortSignal.timeout(SLACK_CONNECT_TIMEOUT_MS),
+    });
+    const payload: unknown = await response.json();
+    if (isRecord(payload) && payload.ok === true && typeof payload.user_id === "string") {
+      return payload.user_id;
+    }
+  } catch {
+    // Best-effort: `app_mention` events still work even without `auth.test`.
+  }
+  return null;
+}
+
 /** Default connector: `apps.connections.open` over HTTPS, then a `ws` WebSocket. */
 export const defaultSlackConnector: SlackConnector = {
   async connect(appToken, handlers) {
     const url = await openSocketModeUrl(appToken);
+    const botToken = process.env[SLACK_BOT_TOKEN_ENV];
+    const configuredBotUserId = process.env[SLACK_BOT_USER_ID_ENV]?.trim() || null;
+    const botUserId =
+      configuredBotUserId ?? (botToken ? await resolveSlackBotUserId(botToken) : null);
     const ws = new WebSocket(url);
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -75,6 +104,7 @@ export const defaultSlackConnector: SlackConnector = {
       // A `close` event always follows; reconnect is driven from there.
     });
     const socket: SlackSocket = {
+      ...(botUserId ? { botUserId } : {}),
       send: (data) => ws.send(data),
       close: () => ws.close(),
     };
@@ -97,8 +127,37 @@ export interface SlackMessageEvent {
 export interface ParsedSlackEnvelope {
   readonly envelopeId: string | null;
   readonly type: string;
+  readonly botUserId: string | null;
   /** Present only for human `message` / `app_mention` events (bot and subtype messages dropped). */
   readonly event: SlackMessageEvent | null;
+}
+
+function extractBotUserId(parsed: Record<string, unknown>, type: string): string | null {
+  if (type === "hello") {
+    if (typeof parsed.bot_user_id === "string" && parsed.bot_user_id.length > 0) {
+      return parsed.bot_user_id;
+    }
+    if (
+      isRecord(parsed.connection_info) &&
+      typeof parsed.connection_info.bot_user_id === "string" &&
+      parsed.connection_info.bot_user_id.length > 0
+    ) {
+      return parsed.connection_info.bot_user_id;
+    }
+    return null;
+  }
+  if (
+    type === "events_api" &&
+    isRecord(parsed.payload) &&
+    Array.isArray(parsed.payload.authorizations)
+  ) {
+    for (const auth of parsed.payload.authorizations) {
+      if (isRecord(auth) && typeof auth.user_id === "string" && auth.user_id.length > 0) {
+        return auth.user_id;
+      }
+    }
+  }
+  return null;
 }
 
 function parseMessageEvent(payload: unknown): SlackMessageEvent | null {
@@ -139,18 +198,31 @@ export function parseSlackEnvelope(raw: string): ParsedSlackEnvelope | null {
   return {
     envelopeId: typeof parsed.envelope_id === "string" ? parsed.envelope_id : null,
     type,
+    botUserId: extractBotUserId(parsed, type),
     event: type === "events_api" ? parseMessageEvent(parsed.payload) : null,
   };
+}
+
+function mentionsBotUser(text: string, botUserId: string | null | undefined): boolean {
+  if (!botUserId) {
+    return false;
+  }
+  return text.includes(`<@${botUserId}>`) || text.includes(`<@${botUserId}|`);
 }
 
 export function matchesSlackSubscription(
   config: SlackSubscriptionConfig,
   event: SlackMessageEvent,
+  botUserId?: string | null,
 ): boolean {
   if (event.channel !== config.channelId) {
     return false;
   }
-  if (config.mentionOnly && event.type !== "app_mention" && !event.text.includes("<@")) {
+  if (
+    config.mentionOnly &&
+    event.type !== "app_mention" &&
+    !mentionsBotUser(event.text, botUserId)
+  ) {
     return false;
   }
   const keywords = (config.keywords ?? []).map((k) => k.trim().toLowerCase()).filter(Boolean);

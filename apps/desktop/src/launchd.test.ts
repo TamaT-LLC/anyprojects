@@ -1,3 +1,9 @@
+import {
+  CONTROL_SOCKET_FILE_NAME,
+  MAX_UNIX_SOCKET_PATH_BYTES_DARWIN,
+  resolveDaemonSocketPath,
+  utf8ByteLength,
+} from "@anyprojects/contracts";
 import { describe, expect, it } from "vitest";
 import type { CommandResult, CommandRunner } from "./command-runner.js";
 import { MACOS_LAUNCHD_LABEL } from "./constants.js";
@@ -141,6 +147,35 @@ describe("buildLaunchAgentPlist", () => {
       "/Users/me/Library/LaunchAgents/com.tamat.anyprojects.server.plist",
     );
     expect(paths.controlSocketPath).toBe(`${dataDir}/control.sock`);
+  });
+
+  it("falls back to a deterministic <=103B socket path for long corporate home directories", () => {
+    const longHome = "/Volumes/CorporateData/ManagedAccounts/Engineering/qa-user";
+    const dataDir = defaultAppDataDir(longHome);
+    expect(utf8ByteLength(`${dataDir}/${CONTROL_SOCKET_FILE_NAME}`)).toBeGreaterThan(
+      MAX_UNIX_SOCKET_PATH_BYTES_DARWIN,
+    );
+
+    const paths = defaultLaunchAgentPaths(longHome, dataDir, {
+      platform: "darwin",
+      uid: 501,
+    });
+    const expected = resolveDaemonSocketPath({
+      dataDir,
+      fileName: CONTROL_SOCKET_FILE_NAME,
+      platform: "darwin",
+      uid: 501,
+    });
+    expect(paths.controlSocketPath).toBe(expected.socketPath);
+    expect(utf8ByteLength(paths.controlSocketPath)).toBeLessThanOrEqual(
+      MAX_UNIX_SOCKET_PATH_BYTES_DARWIN,
+    );
+    expect(paths.controlSocketPath.startsWith("/tmp/ap-501-")).toBe(true);
+    expect(paths.controlSocketPath.endsWith(`/${CONTROL_SOCKET_FILE_NAME}`)).toBe(true);
+    // Deterministic across repeated calls
+    expect(defaultLaunchAgentPaths(longHome, dataDir, { platform: "darwin", uid: 501 })).toEqual(
+      paths,
+    );
   });
 });
 

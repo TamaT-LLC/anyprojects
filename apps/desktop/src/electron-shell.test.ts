@@ -13,7 +13,11 @@ import type {
   DaemonControl,
   NotificationSubscription,
 } from "./control-client.js";
-import { createElectronHost } from "./electron-main.js";
+import {
+  createElectronHost,
+  isSafeExternalUrl,
+  isTrustedAppNavigationUrl,
+} from "./electron-main.js";
 import {
   AnyProjectsDesktopShell,
   type BrowserWindowLike,
@@ -489,6 +493,86 @@ describe("AnyProjectsDesktopShell", () => {
     expect(h.daemonCalls).toContain("bootout");
     expect(h.getQuitCount()).toBe(1);
   });
+
+  it("closes the notification subscription in finally when catchUpNotifications throws", async () => {
+    const h = createHarness();
+    let subscriptionCloses = 0;
+    let pollCalls = 0;
+    const pendingSubscribe: { resolve: ((sub: NotificationSubscription) => void) | null } = {
+      resolve: null,
+    };
+
+    const control: DaemonControl = {
+      getStatus: async () => makeStatus({ wsPort: 43125 }),
+      beginDrain: async () => makeStatus({ phase: "draining", wsPort: 43125 }),
+      cancelDrain: async () => makeStatus({ wsPort: 43125 }),
+      forceInterruptAndDrain: async () => makeStatus({ phase: "draining", wsPort: 43125 }),
+      shutdown: async () => ({ accepted: true }),
+      pollNotifications: async () => {
+        pollCalls += 1;
+        if (pollCalls === 1) {
+          throw new Error("poll failed");
+        }
+        return { events: [], cursor: null };
+      },
+      subscribeNotifications: async () => {
+        if (pollCalls >= 1) {
+          return new Promise<NotificationSubscription>((resolve) => {
+            pendingSubscribe.resolve = resolve;
+          });
+        }
+        let resolveClosed: ((error: ControlClientError | null) => void) | null = null;
+        const closed = new Promise<ControlClientError | null>((resolve) => {
+          resolveClosed = resolve;
+        });
+        return {
+          closed,
+          close: async () => {
+            subscriptionCloses += 1;
+            resolveClosed?.(null);
+          },
+        };
+      },
+    };
+
+    const shell = new AnyProjectsDesktopShell({
+      host: h.host,
+      control,
+      daemon: {
+        ensureRunning: async () => ({}),
+        kickstart: async () => undefined,
+        bootout: async () => undefined,
+      },
+      buildLaunchConfig: async () => launchConfig,
+      updater: new DrainSafeUpdateCoordinator({
+        control,
+        service: { waitForExit: async () => true, restart: async () => undefined },
+        applyUpdate: async () => undefined,
+        useStatusSubscription: false,
+      }),
+      preloadPath: "/app/preload.cjs",
+      resolveRendererUrl: (status) =>
+        buildRendererUrl("file:///app/web/index.html", status?.wsPort ?? 43120),
+      startHidden: true,
+      reconnectDelayMs: 5,
+    });
+
+    await shell.start();
+    await expect.poll(() => subscriptionCloses).toBe(1);
+    await expect.poll(() => pendingSubscribe.resolve !== null).toBe(true);
+
+    // Stopping while subscribeNotifications is in-flight must also close the resolved subscription.
+    let lateCloses = 0;
+    const disposePromise = shell.dispose();
+    pendingSubscribe.resolve?.({
+      closed: new Promise(() => undefined),
+      close: async () => {
+        lateCloses += 1;
+      },
+    });
+    await disposePromise;
+    expect(lateCloses).toBe(1);
+  });
 });
 
 describe("createElectronHost", () => {
@@ -592,5 +676,131 @@ describe("createElectronHost", () => {
     await expect(host.confirm?.({ message: "m", detail: "d", confirmLabel: "Yes" })).resolves.toBe(
       true,
     );
+  });
+
+  it("denies external window opens and blocks untrusted will-navigate / will-redirect", () => {
+    const openedExternal: string[] = [];
+    const navListeners = new Map<string, ((event: PreventableEvent, url: string) => void)[]>();
+    const windowOpen: {
+      handler:
+        | ((details: { readonly url: string }) => { readonly action: "deny" | "allow" })
+        | null;
+    } = { handler: null };
+
+    const fakeElectron = {
+      app: {
+        whenReady: async () => undefined,
+        on: () => undefined,
+        quit: () => undefined,
+        requestSingleInstanceLock: () => true,
+        getAppPath: () => "/app",
+        isPackaged: true,
+      },
+      ipcMain: {
+        handle: () => undefined,
+        removeHandler: () => undefined,
+      },
+      BrowserWindow: class {
+        readonly webContents = {
+          send: () => undefined,
+          on(
+            event: "will-navigate" | "will-redirect",
+            listener: (event: PreventableEvent, url: string) => void,
+          ) {
+            const list = navListeners.get(event) ?? [];
+            list.push(listener);
+            navListeners.set(event, list);
+          },
+          setWindowOpenHandler(
+            handler: (details: { readonly url: string }) => { readonly action: "deny" | "allow" },
+          ) {
+            windowOpen.handler = handler;
+          },
+        };
+        show() {}
+        hide() {}
+        focus() {}
+        isDestroyed() {
+          return false;
+        }
+        async loadURL() {}
+        on() {}
+      },
+      Tray: class {
+        setTitle() {}
+        setToolTip() {}
+        setContextMenu() {}
+        destroy() {}
+      },
+      Menu: { buildFromTemplate: (items: unknown[]) => items },
+      nativeImage: { createEmpty: () => ({}) },
+      Notification: class {
+        static isSupported() {
+          return true;
+        }
+        on() {}
+        show() {}
+      },
+      dialog: { showMessageBox: async () => ({ response: 0 }) },
+      shell: {
+        openExternal: async (url: string) => {
+          openedExternal.push(url);
+        },
+      },
+    };
+
+    const host = createElectronHost(fakeElectron);
+    host.createWindow({
+      preloadPath: "/app/preload.cjs",
+      title: "AnyProjects",
+      allowedUrl: "file:///app/web/index.html?port=43120",
+    });
+
+    expect(windowOpen.handler).not.toBeNull();
+    expect(windowOpen.handler?.({ url: "https://github.com/tamat-llc" })).toEqual({
+      action: "deny",
+    });
+    expect(windowOpen.handler?.({ url: "javascript:alert(1)" })).toEqual({ action: "deny" });
+    expect(windowOpen.handler?.({ url: "file:///etc/passwd" })).toEqual({ action: "deny" });
+    expect(openedExternal).toEqual(["https://github.com/tamat-llc"]);
+
+    const emitNav = (event: "will-navigate" | "will-redirect", url: string): boolean => {
+      let prevented = false;
+      for (const listener of navListeners.get(event) ?? []) {
+        listener(
+          {
+            preventDefault() {
+              prevented = true;
+            },
+          },
+          url,
+        );
+      }
+      return prevented;
+    };
+
+    // Exact packaged HTML entry with query/hash is allowed
+    expect(emitNav("will-navigate", "file:///app/web/index.html?port=43120#thread-1")).toBe(false);
+    // Arbitrary local files and external origins are blocked
+    expect(emitNav("will-navigate", "file:///etc/passwd")).toBe(true);
+    expect(emitNav("will-navigate", "https://evil.example/phish")).toBe(true);
+    expect(emitNav("will-navigate", "javascript:alert(1)")).toBe(true);
+    expect(emitNav("will-redirect", "https://evil.example/redirect")).toBe(true);
+    expect(openedExternal).toEqual(["https://github.com/tamat-llc", "https://evil.example/phish"]);
+
+    // Origin matching for dev server URLs and fail-closed when allowedUrl is missing
+    expect(
+      isTrustedAppNavigationUrl(
+        "http://127.0.0.1:5173/thread/1",
+        "http://127.0.0.1:5173/?port=43120",
+      ),
+    ).toBe(true);
+    expect(
+      isTrustedAppNavigationUrl("http://127.0.0.1:9999/", "http://127.0.0.1:5173/?port=43120"),
+    ).toBe(false);
+    expect(isTrustedAppNavigationUrl("https://evil.example", undefined)).toBe(false);
+    expect(isSafeExternalUrl("https://example.com")).toBe(true);
+    expect(isSafeExternalUrl("file:///etc/passwd")).toBe(false);
+    expect(isSafeExternalUrl("javascript:alert(1)")).toBe(false);
   });
 });

@@ -32,10 +32,12 @@ import {
   isExternalSubscriptionSource,
 } from "../src/components/SubscriptionsPanel.js";
 import {
+  appendPairingTokenToWsUrl,
   consumePairingTokenFromLocation,
   formatConnectionModeLabel,
   formatDrainBannerText,
   isPlausiblePairingToken,
+  isTrustedPairingTokenWsUrl,
 } from "../src/remote-auth.js";
 import { createWorkspaceStore } from "../src/store.js";
 import {
@@ -150,6 +152,7 @@ function createTestClient(pairingToken: string | null = null) {
 
 describe("Phase 5 Web store, remote auth, subscriptions, and drain UX", () => {
   afterEach(() => {
+    vi.unstubAllGlobals();
     vi.useRealTimers();
   });
 
@@ -509,5 +512,111 @@ describe("Phase 5 Web store, remote auth, subscriptions, and drain UX", () => {
     expect(resolvePairedDeviceStatus(expired, nowMs)).toBe("expired");
     expect(resolvePairedDeviceStatus(revoked, nowMs)).toBe("revoked");
     expect(sortPairedDevices([expired, revoked, active], nowMs).map((d) => d.id)[0]).toBe("d-act");
+  });
+
+  it("never attaches or accepts pairing tokens for untrusted third-party WS origins", () => {
+    const evilSockets: MockWebSocket[] = [];
+    const evilStore = createWorkspaceStore({
+      resubscribe: () => undefined,
+      requestBody: () => undefined,
+    });
+    const evilClient = createWorkspaceWsClient({
+      store: evilStore,
+      url: "wss://attacker.example/ws",
+      pairingToken: "apd_secretToken123",
+      createSocket: (url) => {
+        const ws = new MockWebSocket(url);
+        evilSockets.push(ws);
+        return ws;
+      },
+    });
+    expect(evilSockets[0]?.url).toBe("wss://attacker.example/ws");
+    expect(evilClient.hasPairingToken()).toBe(false);
+    // Simulates attacker closing with 4401 to phish pairing token via RemotePairingGate.
+    evilSockets[0]?.simulateClose(4401, "Auth required");
+    expect(evilClient.authenticateWithPairingToken("apd_userEnteredSecret")).toBe(false);
+    expect(evilSockets).toHaveLength(1);
+    expect(evilClient.hasPairingToken()).toBe(false);
+    evilClient.dispose();
+
+    // `?ws=wss://attacker.example/ws` on a legitimate Tailscale origin must not leak ?token=
+    const replacedUrls: string[] = [];
+    vi.stubGlobal("window", {
+      location: {
+        href: "https://mac.tail123.ts.net/?ws=wss://attacker.example/ws&token=apd_fromUrl",
+        protocol: "https:",
+        host: "mac.tail123.ts.net",
+        hostname: "mac.tail123.ts.net",
+        search: "?ws=wss://attacker.example/ws&token=apd_fromUrl",
+      },
+      history: {
+        state: null,
+        replaceState: (_data: unknown, _unused: string, url?: string | URL | null) => {
+          replacedUrls.push(String(url));
+        },
+      },
+    });
+    const querySockets: MockWebSocket[] = [];
+    const queryClient = createWorkspaceWsClient({
+      store: createWorkspaceStore({
+        resubscribe: () => undefined,
+        requestBody: () => undefined,
+      }),
+      createSocket: (url) => {
+        const ws = new MockWebSocket(url);
+        querySockets.push(ws);
+        return ws;
+      },
+    });
+    expect(querySockets[0]?.url).toBe("wss://attacker.example/ws");
+    expect(queryClient.authenticateWithPairingToken("apd_phished")).toBe(false);
+    expect(querySockets).toHaveLength(1);
+    queryClient.dispose();
+
+    // Same-origin remote Tailscale page DOES attach token to same-origin wss://.../ws
+    vi.stubGlobal("window", {
+      location: {
+        href: "https://mac.tail123.ts.net/?token=apd_legit",
+        protocol: "https:",
+        host: "mac.tail123.ts.net",
+        hostname: "mac.tail123.ts.net",
+        search: "?token=apd_legit",
+      },
+      history: {
+        state: null,
+        replaceState: (_data: unknown, _unused: string, url?: string | URL | null) => {
+          replacedUrls.push(String(url));
+        },
+      },
+    });
+    const sameOriginSockets: MockWebSocket[] = [];
+    const sameOriginClient = createWorkspaceWsClient({
+      store: createWorkspaceStore({
+        resubscribe: () => undefined,
+        requestBody: () => undefined,
+      }),
+      createSocket: (url) => {
+        const ws = new MockWebSocket(url);
+        sameOriginSockets.push(ws);
+        return ws;
+      },
+    });
+    expect(sameOriginSockets[0]?.url).toBe("wss://mac.tail123.ts.net/ws?token=apd_legit");
+    expect(replacedUrls).toContain("/");
+    sameOriginClient.dispose();
+
+    // Direct helper trust checks: loopback + configured Tailscale wss: vs untrusted ws:/third-party
+    expect(isTrustedPairingTokenWsUrl("ws://127.0.0.1:43120/ws")).toBe(true);
+    expect(isTrustedPairingTokenWsUrl("ws://localhost:43120/ws")).toBe(true);
+    expect(isTrustedPairingTokenWsUrl("ws://[::1]:43120/ws")).toBe(true);
+    expect(
+      isTrustedPairingTokenWsUrl("wss://box.tail123.ts.net/ws", { allowTailscaleWss: true }),
+    ).toBe(true);
+    expect(
+      isTrustedPairingTokenWsUrl("ws://box.tail123.ts.net/ws", { allowTailscaleWss: true }),
+    ).toBe(false);
+    expect(
+      appendPairingTokenToWsUrl("wss://other.example/ws", "apd_tok", { allowTailscaleWss: true }),
+    ).toBe("wss://other.example/ws");
   });
 });

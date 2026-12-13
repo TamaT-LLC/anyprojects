@@ -66,7 +66,28 @@ interface GhFixtures {
   issueComments: unknown[];
   runList: unknown[];
   prHead: string;
+  defaultBranch: string;
+  prViews: Map<number, { state: string; baseRefName: string; headRefName?: string }>;
   failing: Set<string>;
+  onCall?: (args: readonly string[]) => Promise<void> | void;
+}
+
+function argFlag(args: readonly string[], flag: string): string | null {
+  const idx = args.indexOf(flag);
+  return idx !== -1 && idx + 1 < args.length ? (args[idx + 1] ?? null) : null;
+}
+
+function paginateRows(rows: readonly unknown[], endpoint: string): unknown[] {
+  const url = new URL(`https://api.github.com/${endpoint}`);
+  const perPageRaw = url.searchParams.get("per_page");
+  const pageRaw = url.searchParams.get("page");
+  if (!perPageRaw && !pageRaw) {
+    return [...rows];
+  }
+  const perPage = perPageRaw ? Number(perPageRaw) : rows.length;
+  const page = pageRaw ? Number(pageRaw) : 1;
+  const start = Math.max(0, (page - 1) * perPage);
+  return rows.slice(start, start + perPage);
 }
 
 function createGh(): { fixtures: GhFixtures; calls: string[][]; runner: CommandRunner } {
@@ -76,27 +97,71 @@ function createGh(): { fixtures: GhFixtures; calls: string[][]; runner: CommandR
     issueComments: [],
     runList: [],
     prHead: "feature",
+    defaultBranch: "main",
+    prViews: new Map(),
     failing: new Set(),
   };
   const calls: string[][] = [];
   const runner: CommandRunner = async (file, args) => {
     expect(file).toBe("gh");
     calls.push([...args]);
-    const key =
-      args[0] === "api"
-        ? String(args[1]).includes("pulls/comments")
-          ? "reviewComments"
-          : "issueComments"
-        : `${args[0]} ${args[1]}`;
+    if (fixtures.onCall) {
+      await fixtures.onCall(args);
+    }
+    if (args[0] === "api") {
+      const endpoint = String(args[1] ?? "");
+      const key = endpoint.includes("pulls/comments") ? "reviewComments" : "issueComments";
+      const page = new URL(`https://api.github.com/${endpoint}`).searchParams.get("page");
+      if (fixtures.failing.has(key) || (page && fixtures.failing.has(`${key}:page=${page}`))) {
+        return { stdout: "", stderr: "HTTP 502: Bad Gateway", exitCode: 1 };
+      }
+      const rows = key === "reviewComments" ? fixtures.reviewComments : fixtures.issueComments;
+      return { stdout: JSON.stringify(paginateRows(rows, endpoint)), stderr: "", exitCode: 0 };
+    }
+    const key = `${args[0]} ${args[1]}`;
+    if (key === "pr view") {
+      const prNum = Number(args[2]);
+      if (fixtures.failing.has(key) || fixtures.failing.has(`pr view:${prNum}`)) {
+        return { stdout: "", stderr: "HTTP 502: Bad Gateway", exitCode: 1 };
+      }
+      const viewed = fixtures.prViews.get(prNum) ?? {
+        headRefName: fixtures.prHead,
+        state: "OPEN",
+        baseRefName: "main",
+      };
+      return { stdout: JSON.stringify(viewed), stderr: "", exitCode: 0 };
+    }
     if (fixtures.failing.has(key)) {
       return { stdout: "", stderr: "HTTP 502: Bad Gateway", exitCode: 1 };
     }
+    if (key === "repo view") {
+      const payload = fixtures.defaultBranch
+        ? { defaultBranchRef: { name: fixtures.defaultBranch } }
+        : { defaultBranchRef: null };
+      return { stdout: JSON.stringify(payload), stderr: "", exitCode: 0 };
+    }
+    if (key === "run list") {
+      const workflow = argFlag(args, "--workflow");
+      const branch = argFlag(args, "--branch");
+      const limitRaw = argFlag(args, "--limit");
+      const limit = limitRaw ? Number(limitRaw) : fixtures.runList.length;
+      const filtered = fixtures.runList.filter((row) => {
+        if (typeof row !== "object" || row === null) {
+          return false;
+        }
+        const rec = row as Record<string, unknown>;
+        if (workflow !== null && rec.workflowName !== workflow) {
+          return false;
+        }
+        if (branch !== null && rec.headBranch !== branch) {
+          return false;
+        }
+        return true;
+      });
+      return { stdout: JSON.stringify(filtered.slice(0, limit)), stderr: "", exitCode: 0 };
+    }
     const payload: Record<string, unknown> = {
-      reviewComments: fixtures.reviewComments,
-      issueComments: fixtures.issueComments,
       "pr list": fixtures.prList,
-      "run list": fixtures.runList,
-      "pr view": { headRefName: fixtures.prHead },
     };
     return { stdout: JSON.stringify(payload[key] ?? []), stderr: "", exitCode: 0 };
   };
@@ -107,6 +172,7 @@ class FakeSlack implements SlackConnector {
   readonly tokens: string[] = [];
   readonly sent: string[] = [];
   closed = 0;
+  botUserId: string | null = null;
   private handlers: SlackSocketHandlers | null = null;
   private readonly socket: SlackSocket = {
     send: (data) => this.sent.push(data),
@@ -118,7 +184,11 @@ class FakeSlack implements SlackConnector {
   async connect(appToken: string, handlers: SlackSocketHandlers): Promise<SlackSocket> {
     this.tokens.push(appToken);
     this.handlers = handlers;
-    return this.socket;
+    return {
+      ...(this.botUserId ? { botUserId: this.botUserId } : {}),
+      send: (data) => this.socket.send(data),
+      close: () => this.socket.close(),
+    };
   }
 
   push(envelope: object): void {
@@ -128,7 +198,7 @@ class FakeSlack implements SlackConnector {
 
 interface HarnessOptions {
   readonly env?: NodeJS.ProcessEnv;
-  readonly failRecordTrigger?: boolean;
+  readonly failRecordTrigger?: boolean | ((subscriptionId: string, dedupeKey: string) => boolean);
 }
 
 function createHarness(subscriptions: SubscriptionRecord[], options: HarnessOptions = {}) {
@@ -138,6 +208,7 @@ function createHarness(subscriptions: SubscriptionRecord[], options: HarnessOpti
   const state: { safeMode: boolean; phase: DaemonPhase } = { safeMode: false, phase: "running" };
   const gh = createGh();
   const slack = new FakeSlack();
+  let failTriggerPredicate = options.failRecordTrigger;
   const update = (id: string, patch: Partial<SubscriptionRecord>) => {
     const current = store.get(id);
     if (current) {
@@ -148,7 +219,11 @@ function createHarness(subscriptions: SubscriptionRecord[], options: HarnessOpti
     listSubscriptions: () => [...store.values()],
     getSubscription: (id) => store.get(id) ?? null,
     recordTrigger: async ({ subscription, trigger, cursorStateJson }) => {
-      if (options.failRecordTrigger) {
+      const shouldFail =
+        typeof failTriggerPredicate === "function"
+          ? failTriggerPredicate(subscription.id, trigger.dedupeKey)
+          : Boolean(failTriggerPredicate);
+      if (shouldFail) {
         throw new Error("dispatch rejected");
       }
       triggers.push({ subscriptionId: subscription.id, trigger, cursorStateJson });
@@ -168,7 +243,19 @@ function createHarness(subscriptions: SubscriptionRecord[], options: HarnessOpti
     env: options.env ?? { ANYPROJECTS_SLACK_APP_TOKEN: "xapp-test" },
     now: () => NOW,
   });
-  return { runner, store, triggers, pollStates, state, gh, slack, update };
+  return {
+    runner,
+    store,
+    triggers,
+    pollStates,
+    state,
+    gh,
+    slack,
+    update,
+    setFailRecordTrigger(next: boolean | ((subscriptionId: string, dedupeKey: string) => boolean)) {
+      failTriggerPredicate = next;
+    },
+  };
 }
 
 async function expectRunnerError(
@@ -251,7 +338,7 @@ describe("SubscriptionRunner github_pr", () => {
     }
     expect(h.triggers[0]?.trigger.url).toBe(`https://github.com/${REPO}/pull/2`);
     const prListCall = h.gh.calls.find((c) => c[0] === "pr" && c[1] === "list");
-    expect(prListCall).toEqual(expect.arrayContaining(["--repo", REPO, "--state", "open"]));
+    expect(prListCall).toEqual(expect.arrayContaining(["--repo", REPO, "--state", "all"]));
     expect(h.store.get("pr")?.cursorStateJson).toBe(h.triggers[2]?.cursorStateJson);
     expect(h.pollStates).toEqual([]);
 
@@ -337,6 +424,86 @@ describe("SubscriptionRunner github_pr", () => {
     await h.runner.tick(NOW + 300_000);
     expect(h.gh.calls).toHaveLength(2);
   });
+
+  it("paginates >50 comments past page 1 and keeps cursor unchanged if page 2 fails", async () => {
+    const h = createHarness([
+      record("pr", { source: "github_pr", repo: REPO, events: ["review_comment"] }),
+    ]);
+    // 55 comments sorted newest-first (GitHub `direction=desc`), all newer than CREATED_AT.
+    h.gh.fixtures.reviewComments = Array.from({ length: 55 }, (_, i) => {
+      const id = 1055 - i;
+      const ts = new Date(Date.parse(NEW) + id * 1_000).toISOString();
+      return reviewComment(id, 2, ts);
+    });
+    h.gh.fixtures.failing.add("reviewComments:page=2");
+
+    await h.runner.tick(NOW);
+    expect(h.triggers).toHaveLength(0);
+    expect(h.store.get("pr")?.cursorStateJson).toBeNull();
+    expect(h.store.get("pr")?.lastError).toContain("HTTP 502");
+
+    h.gh.fixtures.failing.clear();
+    h.gh.calls.length = 0;
+    await h.runner.tick(NOW + 60_000);
+    expect(h.gh.calls.some((c) => String(c[1]).includes("page=2"))).toBe(true);
+    expect(h.triggers).toHaveLength(55);
+    expect(h.triggers[0]?.trigger.dedupeKey).toBe(`github_pr:${REPO}:review_comment:1001`);
+    expect(h.triggers[54]?.trigger.dedupeKey).toBe(`github_pr:${REPO}:review_comment:1055`);
+    expect(h.store.get("pr")?.lastError).toBeNull();
+
+    // Next poll sees nothing new and does not re-fire the 51st..55th comments.
+    await h.runner.tick(NOW + 120_000);
+    expect(h.triggers).toHaveLength(55);
+  });
+
+  it("emits opened for PRs opened and already merged between polls, and resolves comments beyond 50 PRs via pr view", async () => {
+    const h = createHarness([record("pr", prConfig)]);
+    h.gh.fixtures.prList = [{ ...pr(40, NEW, "main"), state: "MERGED" }];
+    // Comment on PR #51 (not in prList), targeting main and OPEN -> resolved via `gh pr view 51`.
+    // Comment on PR #52 targeting dev -> ignored. Comment on PR #53 MERGED -> ignored.
+    h.gh.fixtures.prViews.set(51, { state: "OPEN", baseRefName: "main" });
+    h.gh.fixtures.prViews.set(52, { state: "OPEN", baseRefName: "dev" });
+    h.gh.fixtures.prViews.set(53, { state: "MERGED", baseRefName: "main" });
+    h.gh.fixtures.reviewComments = [
+      reviewComment(501, 51, NEW),
+      reviewComment(502, 51, NEWER),
+      reviewComment(503, 52, NEW),
+      reviewComment(504, 53, NEW),
+    ];
+
+    await h.runner.tick(NOW);
+    expect(h.triggers.map((t) => t.trigger.dedupeKey)).toEqual([
+      `github_pr:${REPO}#40:opened`,
+      `github_pr:${REPO}:review_comment:501`,
+      `github_pr:${REPO}:review_comment:502`,
+    ]);
+    // PR #51 metadata was cached per poll (only one `pr view 51` call for 2 comments).
+    expect(
+      h.gh.calls.filter((c) => c[0] === "pr" && c[1] === "view" && c[2] === "51"),
+    ).toHaveLength(1);
+
+    // If `pr view` fails for a new PR comment, fail the stream instead of dropping it.
+    h.gh.fixtures.failing.add("pr view:54");
+    h.gh.fixtures.issueComments = [issueComment(601, "pull/54", NEWER)];
+    await h.runner.tick(NOW + 60_000);
+    expect(h.store.get("pr")?.lastError).toContain("issue_comment");
+  });
+
+  it("discards stale poll results and cursor if subscription config changes mid-poll", async () => {
+    const initial = record("pr", { source: "github_pr", repo: REPO, events: ["opened"] });
+    const h = createHarness([initial]);
+    h.gh.fixtures.prList = [pr(2, NEW)];
+    h.gh.fixtures.onCall = () => {
+      h.update("pr", {
+        config: { source: "github_pr", repo: "acme/other", events: ["opened"] },
+        updatedAt: CREATED_AT + 5_000,
+      });
+    };
+
+    await h.runner.tick(NOW);
+    expect(h.triggers).toEqual([]);
+    expect(h.store.get("pr")?.cursorStateJson).toBeNull();
+  });
 });
 
 describe("SubscriptionRunner github_ci", () => {
@@ -378,6 +545,36 @@ describe("SubscriptionRunner github_ci", () => {
 
     await h.runner.tick(NOW + 60_000);
     expect(h.triggers).toHaveLength(1);
+  });
+
+  it("scopes to repo default branch when neither branch nor prNumber is specified, and passes --workflow per workflow", async () => {
+    const h = createHarness([
+      record("ci", { source: "github_ci", repo: REPO, workflowNames: ["CI"] }),
+    ]);
+    h.gh.fixtures.defaultBranch = "trunk";
+    // 25 noisy Lint failures would crowd out the CI failure if `--workflow CI` were not passed.
+    const noisyLintRuns = Array.from({ length: 25 }, (_, i) =>
+      run(100 + i, "Lint", NEWER, "trunk"),
+    );
+    h.gh.fixtures.runList = [
+      ...noisyLintRuns,
+      run(50, "CI", NEW, "trunk"),
+      run(51, "CI", NEW, "feature"),
+    ];
+
+    await h.runner.tick(NOW);
+    expect(h.gh.calls[0]).toEqual(["repo", "view", REPO, "--json", "defaultBranchRef"]);
+    expect(h.gh.calls[1]).toEqual(
+      expect.arrayContaining(["--branch", "trunk", "--workflow", "CI"]),
+    );
+    expect(h.triggers.map((t) => t.trigger.dedupeKey)).toEqual([`github_ci:${REPO}:run:50`]);
+
+    // If default branch cannot be resolved, fail the poll rather than watching all branches.
+    const hFail = createHarness([record("ci-fail", { source: "github_ci", repo: REPO })]);
+    hFail.gh.fixtures.failing.add("repo view");
+    await hFail.runner.tick(NOW);
+    expect(hFail.triggers).toEqual([]);
+    expect(hFail.store.get("ci-fail")?.lastError).toContain("HTTP 502");
   });
 });
 
@@ -517,6 +714,92 @@ describe("SubscriptionRunner slack", () => {
     expect(h.slack.closed).toBe(2);
     await h.runner.stop();
   });
+
+  it("matches mentionOnly strictly against the bot's own user ID", async () => {
+    const h = createHarness([record("mention", slackMentionConfig)]);
+    h.slack.botUserId = "U_BOT";
+    await h.runner.tick(NOW);
+
+    // Mentioning a different user or prefix-similar user must NOT fire.
+    h.slack.push(
+      slackEvent("m1", {
+        type: "message",
+        channel: "C1",
+        user: "U9",
+        text: "hey <@U_OTHER> check this",
+        ts: SLACK_TS_1,
+      }),
+    );
+    h.slack.push(
+      slackEvent("m2", {
+        type: "message",
+        channel: "C1",
+        user: "U9",
+        text: "hey <@U_BOT_2> check this",
+        ts: String(Date.parse(NEW) / 1000 + 1),
+      }),
+    );
+    // Mentioning the bot user itself in a `message` event DOES fire.
+    const botTs = String(Date.parse(NEW) / 1000 + 2);
+    h.slack.push(
+      slackEvent("m3", {
+        type: "message",
+        channel: "C1",
+        user: "U9",
+        text: "hey <@U_BOT> please deploy",
+        ts: botTs,
+      }),
+    );
+    await h.runner.tick(NOW);
+
+    expect(h.triggers.map((t) => t.trigger.dedupeKey)).toEqual([`slack:C1:${botTs}`]);
+  });
+
+  it("retries transiently failed Slack triggers per subscription without re-running succeeded ones", async () => {
+    const h = createHarness([
+      record("kw-ok", slackKeywordConfig),
+      record("kw-flaky", slackKeywordConfig),
+    ]);
+    h.setFailRecordTrigger((subId) => subId === "kw-flaky");
+    await h.runner.tick(NOW);
+
+    h.slack.push(
+      slackEvent("r1", {
+        type: "message",
+        channel: "C1",
+        user: "U9",
+        text: "deploy first",
+        ts: SLACK_TS_1,
+      }),
+    );
+    h.slack.push(
+      slackEvent("r2", {
+        type: "message",
+        channel: "C1",
+        user: "U9",
+        text: "deploy second",
+        ts: SLACK_TS_2,
+      }),
+    );
+    await h.runner.tick(NOW);
+
+    expect(h.triggers.map((t) => [t.subscriptionId, t.trigger.dedupeKey])).toEqual([
+      ["kw-ok", `slack:C1:${SLACK_TS_1}`],
+      ["kw-ok", `slack:C1:${SLACK_TS_2}`],
+    ]);
+    expect(h.store.get("kw-flaky")?.lastError).toContain("dispatch rejected");
+
+    // Transient failure clears: next tick retries kw-flaky in order without re-firing kw-ok.
+    h.setFailRecordTrigger(false);
+    await h.runner.tick(NOW + 15_000);
+    expect(h.triggers.map((t) => [t.subscriptionId, t.trigger.dedupeKey])).toEqual([
+      ["kw-ok", `slack:C1:${SLACK_TS_1}`],
+      ["kw-ok", `slack:C1:${SLACK_TS_2}`],
+      ["kw-flaky", `slack:C1:${SLACK_TS_1}`],
+      ["kw-flaky", `slack:C1:${SLACK_TS_2}`],
+    ]);
+    expect(h.store.get("kw-flaky")?.lastError).toBeNull();
+  });
 });
 
 describe("SubscriptionRunner cron", () => {
@@ -614,6 +897,28 @@ describe("SubscriptionRunner gating", () => {
     h.gh.fixtures.failing.add("pr list");
     await expectRunnerError(h.runner.triggerPoll("pr"), "poll_failed");
     expect(h.store.get("pr")?.lastError).toContain("HTTP 502");
+  });
+
+  it("re-validates eligibility in triggerPoll after awaiting an in-flight poll", async () => {
+    const h = createHarness([
+      record("pr", { source: "github_pr", repo: REPO, events: ["opened"] }),
+    ]);
+    let resolveInFlight!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      resolveInFlight = resolve;
+    });
+    h.gh.fixtures.onCall = async () => {
+      await gate;
+    };
+
+    const tickPromise = h.runner.tick(NOW);
+    const manualPromise = h.runner.triggerPoll("pr");
+    h.state.safeMode = true;
+    resolveInFlight();
+
+    await tickPromise;
+    await expectRunnerError(manualPromise, "safe_mode");
+    expect(h.gh.calls).toHaveLength(1);
   });
 
   it("does not advance the cursor when recording a trigger fails", async () => {

@@ -1,11 +1,8 @@
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { CONTROL_SOCKET_FILE_NAME, resolveDaemonSocketPath } from "@anyprojects/contracts";
 import { type CommandRunner, runCommand } from "./command-runner.js";
-import {
-  CONTROL_SOCKET_FILE_NAME,
-  DEFAULT_APP_DATA_DIR_NAME,
-  MACOS_LAUNCHD_LABEL,
-} from "./constants.js";
+import { DEFAULT_APP_DATA_DIR_NAME, MACOS_LAUNCHD_LABEL } from "./constants.js";
 
 /**
  * macOS `launchd` LaunchAgent management for the `apps/server` daemon
@@ -59,6 +56,13 @@ export interface LaunchAgentPaths {
   readonly controlSocketPath: string;
 }
 
+export interface LaunchAgentPathsOptions {
+  readonly label?: string;
+  readonly platform?: string;
+  readonly uid?: number;
+  readonly fallbackRootDir?: string;
+}
+
 /** `~/Library/Application Support/anyprojects`. */
 export function defaultAppDataDir(homeDir: string): string {
   return path.join(homeDir, "Library", "Application Support", DEFAULT_APP_DATA_DIR_NAME);
@@ -67,13 +71,24 @@ export function defaultAppDataDir(homeDir: string): string {
 export function defaultLaunchAgentPaths(
   homeDir: string,
   dataDir: string,
-  label: string = MACOS_LAUNCHD_LABEL,
+  labelOrOptions: string | LaunchAgentPathsOptions = MACOS_LAUNCHD_LABEL,
 ): LaunchAgentPaths {
+  const options: LaunchAgentPathsOptions =
+    typeof labelOrOptions === "string" ? { label: labelOrOptions } : labelOrOptions;
+  const label = options.label ?? MACOS_LAUNCHD_LABEL;
+  const uid = options.uid ?? (typeof process.getuid === "function" ? process.getuid() : undefined);
+  const resolved = resolveDaemonSocketPath({
+    dataDir,
+    fileName: CONTROL_SOCKET_FILE_NAME,
+    platform: options.platform ?? "darwin",
+    ...(uid !== undefined ? { uid } : {}),
+    ...(options.fallbackRootDir !== undefined ? { fallbackRootDir: options.fallbackRootDir } : {}),
+  });
   return {
     plistPath: path.join(homeDir, "Library", "LaunchAgents", `${label}.plist`),
     stdoutPath: path.join(dataDir, "logs", "server.out.log"),
     stderrPath: path.join(dataDir, "logs", "server.err.log"),
-    controlSocketPath: path.join(dataDir, CONTROL_SOCKET_FILE_NAME),
+    controlSocketPath: resolved.socketPath,
   };
 }
 

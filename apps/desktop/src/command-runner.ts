@@ -13,6 +13,8 @@ export interface CommandRunOptions {
   readonly timeoutMs?: number;
   /** Full environment for the child (not merged with `process.env`). */
   readonly env?: Readonly<Record<string, string | undefined>>;
+  /** Run in its own POSIX process group so timeouts terminate grandchild processes too. */
+  readonly killProcessGroup?: boolean;
 }
 
 /**
@@ -40,8 +42,10 @@ function appendBounded(chunks: Buffer[], size: { bytes: number }, chunk: Buffer)
 /** Production runner backed by `child_process.spawn` with `stdin` closed. */
 export const runCommand: CommandRunner = (command, args, options = {}) =>
   new Promise((resolve, reject) => {
+    const useProcessGroup = options.killProcessGroup === true && process.platform !== "win32";
     const child = spawn(command, [...args], {
       stdio: ["ignore", "pipe", "pipe"],
+      ...(useProcessGroup ? { detached: true } : {}),
       ...(options.env ? { env: { ...options.env } } : {}),
     });
     const stdout: Buffer[] = [];
@@ -55,7 +59,30 @@ export const runCommand: CommandRunner = (command, args, options = {}) =>
         ? null
         : setTimeout(() => {
             timedOut = true;
-            child.kill("SIGKILL");
+            if (useProcessGroup && child.pid !== undefined) {
+              try {
+                process.kill(-child.pid, "SIGKILL");
+              } catch {
+                // process group may already have exited
+              }
+            }
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // child may already have exited
+            }
+            if (!settled) {
+              settled = true;
+              child.stdout.destroy();
+              child.stderr.destroy();
+              child.unref();
+              resolve({
+                exitCode: null,
+                stdout: Buffer.concat(stdout).toString("utf8"),
+                stderr: Buffer.concat(stderr).toString("utf8"),
+                timedOut: true,
+              });
+            }
           }, options.timeoutMs);
     child.stdout.on("data", (chunk: Buffer) => appendBounded(stdout, stdoutSize, chunk));
     child.stderr.on("data", (chunk: Buffer) => appendBounded(stderr, stderrSize, chunk));

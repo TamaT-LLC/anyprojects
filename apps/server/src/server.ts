@@ -9,7 +9,14 @@ import {
   type EngineSpawnSpec,
   EngineSpawnStagger,
 } from "@anyprojects/acp-adapters";
-import { ALL_ENGINE_IDS, type EngineId, type TailscaleStatus } from "@anyprojects/contracts";
+import {
+  ALL_ENGINE_IDS,
+  CONTROL_SOCKET_FILE_NAME,
+  type EngineId,
+  MCP_SOCKET_FILE_NAME,
+  resolveDaemonSocketPath,
+  type TailscaleStatus,
+} from "@anyprojects/contracts";
 import {
   type FileLockHandle,
   reapOrphanProcesses,
@@ -22,7 +29,11 @@ import { MainDb } from "./db/main-db.js";
 import { GitCheckpointService } from "./git/checkpoint.js";
 import { type CommandRunner, GitHubPrService } from "./git/pr.js";
 import { GitWorktreeService } from "./git/worktree.js";
-import { UdsMcpServer, validateUdsSocketPathLength } from "./mcp/uds-mcp-server.js";
+import {
+  ensureSecureFallbackSocketDir,
+  UdsMcpServer,
+  validateUdsSocketPathLength,
+} from "./mcp/uds-mcp-server.js";
 import {
   CrashLoopDetector,
   FileCrashHistoryStore,
@@ -172,6 +183,7 @@ export interface AnyProjectsServerHandle {
   readonly port: number;
   readonly wsUrl: string;
   readonly controlSockPath: string | null;
+  readonly mcpSockPath: string | null;
   readonly recoveryReport: StartupRecoveryReport;
   readonly mainDb: MainDb;
   readonly journalDb: JournalDb;
@@ -209,13 +221,41 @@ export async function startAnyProjectsServer(
   options: StartServerOptions = {},
 ): Promise<AnyProjectsServerHandle> {
   const dataDir = options.dataDir ?? join(homedir(), ".anyprojects");
-  const controlSockPath =
-    options.enableControlSocket === false ? null : join(dataDir, "control.sock");
+  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  const resolvedControlSock =
+    options.enableControlSocket === false
+      ? null
+      : resolveDaemonSocketPath({
+          dataDir,
+          fileName: CONTROL_SOCKET_FILE_NAME,
+          platform: process.platform,
+          ...(uid !== undefined ? { uid } : {}),
+        });
+  const resolvedMcpSock =
+    options.enableControlSocket === false
+      ? null
+      : resolveDaemonSocketPath({
+          dataDir,
+          fileName: MCP_SOCKET_FILE_NAME,
+          platform: process.platform,
+          ...(uid !== undefined ? { uid } : {}),
+        });
+  const controlSockPath = resolvedControlSock?.socketPath ?? null;
+  const mcpSockPath = resolvedMcpSock?.socketPath ?? null;
   if (controlSockPath !== null) {
     // Fail fast before opening DBs, acquiring server.lock, or scanning/reaping orphan processes
     validateUdsSocketPathLength(controlSockPath);
   }
+  if (mcpSockPath !== null) {
+    validateUdsSocketPathLength(mcpSockPath);
+  }
   await mkdir(dataDir, { recursive: true });
+  if (resolvedControlSock) {
+    await ensureSecureFallbackSocketDir(resolvedControlSock);
+  }
+  if (resolvedMcpSock) {
+    await ensureSecureFallbackSocketDir(resolvedMcpSock);
+  }
 
   const host = options.host ?? "127.0.0.1";
   const requestedPort = options.port ?? 43120;
@@ -281,6 +321,7 @@ export async function startAnyProjectsServer(
     unwirePhase5: null,
   };
   let shutdownImpl: (() => Promise<void>) | null = null;
+  let pendingShutdownRequested = false;
   const startedAt = Date.now();
   let cachedTailscaleStatus: TailscaleStatus | null = null;
 
@@ -385,6 +426,8 @@ export async function startAnyProjectsServer(
           onShutdownRequested: () => {
             if (shutdownImpl) {
               void shutdownImpl().catch(() => undefined);
+            } else {
+              pendingShutdownRequested = true;
             }
           },
         });
@@ -415,13 +458,12 @@ export async function startAnyProjectsServer(
         inboxScheduler.setCanDispatchAutonomousTurn(() => daemonLifecycle.canAcceptNewTurns());
 
         let udsMcpServer: UdsMcpServer | null = null;
-        if (controlSockPath !== null) {
+        if (mcpSockPath !== null) {
           udsMcpServer = new UdsMcpServer({
-            sockPath: controlSockPath,
+            sockPath: mcpSockPath,
             mainDb,
             commandQueue,
             gitWorktree,
-            controlSocketServer,
             canSpawnWorker: () => daemonLifecycle.canAcceptNewTurns(),
             installedEngines: options.installedEngines ?? (() => detectInstalledEngines(options)),
             getHealth: () => ({
@@ -446,6 +488,7 @@ export async function startAnyProjectsServer(
           dataDir,
           spawnStagger,
           inboxScheduler,
+          canAcceptNewTurns: () => daemonLifecycle.canAcceptNewTurns(),
           ...(udsMcpServer !== null ? { udsMcpServer } : {}),
           ...(options.worktreesRoot !== undefined ? { worktreesRoot: options.worktreesRoot } : {}),
           ...(options.contractVersion !== undefined
@@ -510,6 +553,7 @@ export async function startAnyProjectsServer(
           commandQueue,
           wsGateway,
           inboxScheduler,
+          sessionManager,
           devicePairing,
           tailscale,
           daemonLifecycle,
@@ -625,6 +669,9 @@ export async function startAnyProjectsServer(
         if (controlSockPath && existsSync(controlSockPath)) {
           await rm(controlSockPath, { force: true });
         }
+        if (mcpSockPath && existsSync(mcpSockPath)) {
+          await rm(mcpSockPath, { force: true });
+        }
         await finalWs.close();
         journalDb.close();
         mainDb.close();
@@ -652,6 +699,11 @@ export async function startAnyProjectsServer(
       await cleanupSocketsAndLock();
     };
     shutdownImpl = shutdown;
+    if (pendingShutdownRequested) {
+      await shutdown();
+    } else if (controlSockPath !== null) {
+      await finalControlSocketServer.listen(controlSockPath);
+    }
 
     const simulateCrashForTest = async (): Promise<void> => {
       if (stopped) {
@@ -672,6 +724,7 @@ export async function startAnyProjectsServer(
       port: finalWs.port,
       wsUrl: finalWs.wsUrl,
       controlSockPath,
+      mcpSockPath,
       recoveryReport,
       mainDb,
       journalDb,

@@ -600,11 +600,162 @@ describe("WsGateway Phase 5 remote authentication and scope enforcement", () => 
     };
     h.gateway.broadcastSystemEvent(sysEvent);
 
-    for (const client of [issuer, otherLocal, otherRemote]) {
-      const received = await client.waitFor((f) => f.t === "system");
+    for (const client of [issuer, otherLocal]) {
+      const received = await client.waitFor(
+        (f) => f.t === "system" && f.event.type === "DeviceTokenIssued",
+      );
       expect(received).toEqual({ t: "system", event: sysEvent });
     }
+
+    const revokedEvent = {
+      type: "DeviceTokenRevoked" as const,
+      device: { ...minted.device, revokedAt: Date.now() },
+      at: Date.now(),
+    };
+    h.gateway.broadcastSystemEvent(revokedEvent);
+    for (const client of [issuer, otherLocal]) {
+      const received = await client.waitFor(
+        (f) => f.t === "system" && f.event.type === "DeviceTokenRevoked",
+      );
+      expect(received).toEqual({ t: "system", event: revokedEvent });
+    }
+
+    // Daemon-wide events still reach remote clients, while device events never do.
+    const drainEvent = {
+      type: "DaemonDrainChanged" as const,
+      status: {
+        phase: "draining" as const,
+        pid: 1,
+        version: "0.1.0",
+        protocolVersion: 1,
+        startedAt: 1,
+        wsPort: h.port,
+        safeMode: false,
+        activeTurnCount: 0,
+        pendingPermissionCount: 0,
+        activeWorkerCount: 0,
+      },
+      at: Date.now(),
+    };
+    h.gateway.broadcastSystemEvent(drainEvent);
+    const remoteDrain = await otherRemote.waitFor(
+      (f) => f.t === "system" && f.event.type === "DaemonDrainChanged",
+    );
+    expect(remoteDrain).toEqual({ t: "system", event: drainEvent });
+    expect(
+      otherRemote.frames.some(
+        (f) =>
+          f.t === "system" &&
+          (f.event.type === "DeviceTokenIssued" || f.event.type === "DeviceTokenRevoked"),
+      ),
+    ).toBe(false);
     expect(otherLocal.frames.some((f) => f.t === "device.tokenIssued")).toBe(false);
     expect(otherRemote.frames.some((f) => f.t === "device.tokenIssued")).toBe(false);
+  });
+
+  it("closes idle expired remote clients with 4403 before sending outbound frames", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ap-remote-exp-"));
+    tempDirs.push(dir);
+    const mainDb = new MainDb(join(dir, "main.db"));
+    const eventSink = new EventSink(mainDb);
+    const commandQueue = new CommandQueue({ mainDb, eventSink });
+    let nowMs = 10_000;
+    const pairing = new DevicePairingService({ store: mainDb, now: () => nowMs });
+    const remoteAuthenticator: RemoteAuthenticator = {
+      authenticate: (token) => pairing.authenticateToken(token, nowMs),
+      isDeviceActive: (id) => {
+        const row = mainDb.getDeviceToken(id);
+        return !!row && isPairedDeviceActive(toPairedDeviceRecord(row), nowMs);
+      },
+    };
+    const gateway = new WsGateway({
+      epoch: "epoch-exp",
+      mainDb,
+      commandQueue,
+      port: 0,
+      remoteAuthenticator,
+    });
+    const { wsUrl, port } = await gateway.start();
+    const h: Harness = {
+      mainDb,
+      commandQueue,
+      pairing,
+      gateway,
+      wsUrl,
+      port,
+      clients: [],
+    };
+    harnesses.push(h);
+
+    const { projectId, coordThreadId } = await seedProjectWithPendingPermission(commandQueue);
+    const shortLived = pairing.issueToken({
+      deviceName: "Short TTL",
+      scope: "supervisor",
+      ttlMs: 1_000,
+    });
+
+    const remote = await TestWsClient.connect(`${wsUrl}?token=${shortLived.token}`);
+    h.clients.push(remote);
+    remote.send({ t: "subscribe", projectId, liveThreads: [coordThreadId] });
+    await remote.waitFor((f) => f.t === "snapshot");
+
+    // Advance clock past TTL without any inbound frame from the client
+    nowMs += 2_000;
+    const closedPromise = remote.waitForClose();
+    gateway.registerLiveMessage("m-exp", projectId, coordThreadId, "turn-1");
+    gateway.appendStreamDelta("m-exp", projectId, coordThreadId, "secret-after-expiry");
+    gateway.flushAllStreams(true);
+    gateway.broadcastSystemEvent({
+      type: "TailscaleStatusUpdated",
+      status: {
+        installed: true,
+        running: true,
+        dnsName: "x.ts.net",
+        tailnetIp: "100.64.0.1",
+        serveUrl: "https://x.ts.net",
+        serveActive: true,
+      },
+      at: nowMs,
+    });
+
+    expect(await closedPromise).toEqual({
+      code: WS_CLOSE_DEVICE_TOKEN_REVOKED,
+      reason: WS_CLOSE_DEVICE_TOKEN_REVOKED_REASON,
+    });
+    expect(remote.frames.some((f) => f.t === "stream")).toBe(false);
+    expect(remote.frames.some((f) => f.t === "system")).toBe(false);
+  });
+
+  it("returns structured command.error on malformed command frames without crashing", async () => {
+    const h = await createHarness();
+    const client = await TestWsClient.connect(h.wsUrl);
+    h.clients.push(client);
+
+    client.ws.send(JSON.stringify({ t: "command", commandId: "bad-missing" }));
+    expect(
+      await client.waitFor((f) => f.t === "command.error" && f.commandId === "bad-missing"),
+    ).toMatchObject({
+      t: "command.error",
+      commandId: "bad-missing",
+      code: "INVALID_COMMAND",
+    });
+
+    client.ws.send(JSON.stringify({ t: "command", commandId: "bad-null", payload: null }));
+    expect(
+      await client.waitFor((f) => f.t === "command.error" && f.commandId === "bad-null"),
+    ).toMatchObject({
+      t: "command.error",
+      commandId: "bad-null",
+      code: "INVALID_COMMAND",
+    });
+
+    client.ws.send(JSON.stringify({ t: "command", commandId: "bad-type", payload: { type: 42 } }));
+    expect(
+      await client.waitFor((f) => f.t === "command.error" && f.commandId === "bad-type"),
+    ).toMatchObject({
+      t: "command.error",
+      commandId: "bad-type",
+      code: "INVALID_COMMAND",
+    });
   });
 });

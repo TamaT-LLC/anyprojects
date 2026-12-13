@@ -181,14 +181,7 @@ export class TailscaleService {
 
   private async disableServe(): Promise<string | null> {
     const off = await this.run(["serve", "--https=443", "off"]);
-    if (off.exitCode === 0) {
-      return null;
-    }
-    if (isMissingBinary(off)) {
-      return describeFailure(off);
-    }
-    const reset = await this.run(["serve", "reset"]);
-    return reset.exitCode === 0 ? null : describeFailure(reset);
+    return off.exitCode === 0 ? null : describeFailure(off);
   }
 
   private run(args: readonly string[]): Promise<CommandRunnerResult> {

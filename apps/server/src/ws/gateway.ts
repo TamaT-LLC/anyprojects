@@ -41,6 +41,7 @@ import {
 
 const DEFAULT_FLUSH_INTERVAL_MS = 16;
 const DEFAULT_HIGH_WATER_MARK_BYTES = 64 * 1024;
+const DEFAULT_AUTH_SWEEP_INTERVAL_MS = 15_000;
 const MAX_DELTA_REPLAY_BATCH = 200;
 
 interface LiveStreamEntry {
@@ -178,11 +179,14 @@ function isClientFrame(value: unknown): value is ClientFrame {
   if (!value || typeof value !== "object") {
     return false;
   }
-  const obj = value as { t?: unknown; requestId?: unknown };
+  const obj = value as { t?: unknown; requestId?: unknown; commandId?: unknown };
   if (obj.t === "requestDiff") {
     return obj.requestId === undefined || typeof obj.requestId === "string";
   }
-  return obj.t === "subscribe" || obj.t === "requestBody" || obj.t === "command";
+  if (obj.t === "command") {
+    return typeof obj.commandId === "string";
+  }
+  return obj.t === "subscribe" || obj.t === "requestBody";
 }
 
 /**
@@ -220,6 +224,7 @@ export class WsGateway {
   private wss: WebSocketServer | null = null;
   private listeningPort: number | null = null;
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
+  private authSweepTimer: ReturnType<typeof setInterval> | null = null;
   private closed = false;
 
   private readonly clients = new Map<WebSocket, ClientSubscriptionState>();
@@ -313,9 +318,13 @@ export class WsGateway {
     this.snapshotExtrasProvider = provider;
   }
 
-  /** Broadcasts a daemon-wide `{ t: "system" }` frame to every connected client. */
+  /** Broadcasts a daemon-wide `{ t: "system" }` frame (device events go to local clients only). */
   broadcastSystemEvent(event: SystemEvent): void {
-    for (const client of this.clients.values()) {
+    const localOnly = event.type === "DeviceTokenIssued" || event.type === "DeviceTokenRevoked";
+    for (const client of Array.from(this.clients.values())) {
+      if (localOnly && client.authContext.mode !== "local") {
+        continue;
+      }
       this.sendFrame(client.ws, { t: "system", event });
     }
   }
@@ -422,6 +431,10 @@ export class WsGateway {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
     }
+    if (this.authSweepTimer !== null) {
+      clearInterval(this.authSweepTimer);
+      this.authSweepTimer = null;
+    }
     let hasDeferredWork = false;
     for (const entry of this.liveBuffers.values()) {
       if (entry.completed) {
@@ -526,6 +539,15 @@ export class WsGateway {
       });
     });
 
+    if (this.authSweepTimer === null) {
+      this.authSweepTimer = setInterval(() => {
+        for (const client of Array.from(this.clients.values())) {
+          this.isClientStillAuthorized(client);
+        }
+      }, DEFAULT_AUTH_SWEEP_INTERVAL_MS);
+      this.authSweepTimer.unref();
+    }
+
     return { host: this.host, port: this.port, wsUrl: this.wsUrl };
   }
 
@@ -538,6 +560,10 @@ export class WsGateway {
     if (this.flushTimer !== null) {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
+    }
+    if (this.authSweepTimer !== null) {
+      clearInterval(this.authSweepTimer);
+      this.authSweepTimer = null;
     }
     if (this.unsubscribeQueue) {
       this.unsubscribeQueue();
@@ -588,6 +614,10 @@ export class WsGateway {
   }
 
   private sendFrame(ws: WebSocket, frame: ServerFrame): void {
+    const client = this.clients.get(ws);
+    if (client && !this.isClientStillAuthorized(client)) {
+      return;
+    }
     if (ws.readyState !== WebSocket.OPEN) {
       return;
     }
@@ -602,7 +632,10 @@ export class WsGateway {
     let anyDeferred = false;
     const totalLen = entry.text.length;
 
-    for (const client of this.clients.values()) {
+    for (const client of Array.from(this.clients.values())) {
+      if (!this.isClientStillAuthorized(client)) {
+        continue;
+      }
       if (!client.subscribed || client.ws.readyState !== WebSocket.OPEN) {
         continue;
       }
@@ -804,7 +837,10 @@ export class WsGateway {
         }
       }
 
-      for (const client of this.clients.values()) {
+      for (const client of Array.from(this.clients.values())) {
+        if (!this.isClientStillAuthorized(client)) {
+          continue;
+        }
         if (!client.subscribed || client.ws.readyState !== WebSocket.OPEN) {
           continue;
         }
@@ -890,7 +926,10 @@ export class WsGateway {
           summaries,
           ...(projects.length > 0 ? { projects } : {}),
         };
-        for (const client of this.clients.values()) {
+        for (const client of Array.from(this.clients.values())) {
+          if (!this.isClientStillAuthorized(client)) {
+            continue;
+          }
           if (client.subscribed && client.ws.readyState === WebSocket.OPEN) {
             this.sendFrame(client.ws, frame);
           }
@@ -920,6 +959,24 @@ export class WsGateway {
 
     if (!this.isClientStillAuthorized(client)) {
       return;
+    }
+
+    if (parsed.t === "command") {
+      const payload = (parsed as { readonly payload?: unknown }).payload;
+      if (
+        typeof payload !== "object" ||
+        payload === null ||
+        Array.isArray(payload) ||
+        typeof (payload as { readonly type?: unknown }).type !== "string"
+      ) {
+        this.sendFrame(client.ws, {
+          t: "command.error",
+          commandId: parsed.commandId,
+          code: "INVALID_COMMAND",
+          message: "Malformed command frame: payload must be an object with a string type",
+        });
+        return;
+      }
     }
 
     if (!isClientFrameAllowedForAuthContext(parsed, client.authContext)) {

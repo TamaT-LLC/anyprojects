@@ -33,10 +33,87 @@ export interface HistoryLike {
 }
 
 const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+const TAILSCALE_HOSTNAME_SUFFIX = ".ts.net";
+
+export interface WsTokenLocationLike {
+  readonly protocol: string;
+  readonly host: string;
+  readonly hostname?: string;
+}
+
+export interface WsTokenTrustOptions {
+  readonly location?: WsTokenLocationLike | null;
+  readonly trustedOrigins?: readonly string[];
+  readonly allowTailscaleWss?: boolean;
+}
 
 export function isLoopbackHostname(hostname: string): boolean {
   const normalized = hostname.trim().toLowerCase();
   return LOOPBACK_HOSTNAMES.has(normalized) || normalized.endsWith(".localhost");
+}
+
+export function isTailscaleHostname(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase();
+  return (
+    normalized.length > TAILSCALE_HOSTNAME_SUFFIX.length &&
+    normalized.endsWith(TAILSCALE_HOSTNAME_SUFFIX)
+  );
+}
+
+/**
+ * Checks whether a WebSocket URL is trusted to receive the in-memory pairing token.
+ * Rejects arbitrary third-party `?ws=` targets so malicious links cannot exfiltrate tokens.
+ */
+export function isTrustedPairingTokenWsUrl(
+  wsUrl: string,
+  options: WsTokenTrustOptions = {},
+): boolean {
+  let url: URL;
+  try {
+    url = new URL(wsUrl);
+  } catch {
+    return false;
+  }
+  if ((url.protocol !== "ws:" && url.protocol !== "wss:") || url.username || url.password) {
+    return false;
+  }
+  if (isLoopbackHostname(url.hostname)) {
+    return true;
+  }
+  const location =
+    options.location === undefined
+      ? typeof window !== "undefined"
+        ? window.location
+        : null
+      : options.location;
+  if (location && (location.protocol === "http:" || location.protocol === "https:")) {
+    const expectedProtocol = location.protocol === "https:" ? "wss:" : "ws:";
+    if (
+      url.host === location.host &&
+      (url.protocol === expectedProtocol ||
+        (location.protocol === "http:" && url.protocol === "wss:"))
+    ) {
+      return true;
+    }
+  }
+  if (options.allowTailscaleWss && url.protocol === "wss:" && isTailscaleHostname(url.hostname)) {
+    return true;
+  }
+  for (const rawOrigin of options.trustedOrigins ?? []) {
+    try {
+      const candidate = new URL(rawOrigin);
+      if (
+        (candidate.protocol === "ws:" || candidate.protocol === "wss:") &&
+        candidate.origin !== "null" &&
+        candidate.origin === url.origin
+      ) {
+        return true;
+      }
+    } catch {
+      // ignore invalid configured origin entries
+    }
+  }
+  return false;
 }
 
 /** `apd_` + at least one character, with no whitespace. */
@@ -87,19 +164,21 @@ export function consumePairingTokenFromWindow(): string | null {
   return consumePairingTokenFromLocation(window.location, window.history);
 }
 
-/** Appends `token=<token>` to a WS URL (browsers cannot set `Authorization` on WebSockets). */
-export function appendPairingTokenToWsUrl(wsUrl: string, token: string | null): string {
-  if (!token) {
+/**
+ * Appends `token=<token>` to a trusted WS URL (browsers cannot set `Authorization` on WebSockets).
+ * Untrusted targets never receive the pairing token.
+ */
+export function appendPairingTokenToWsUrl(
+  wsUrl: string,
+  token: string | null,
+  options: WsTokenTrustOptions = {},
+): string {
+  if (!token || !isTrustedPairingTokenWsUrl(wsUrl, options)) {
     return wsUrl;
   }
-  try {
-    const url = new URL(wsUrl);
-    url.searchParams.set(PAIRING_TOKEN_QUERY_PARAM, token);
-    return url.toString();
-  } catch {
-    const separator = wsUrl.includes("?") ? "&" : "?";
-    return `${wsUrl}${separator}${PAIRING_TOKEN_QUERY_PARAM}=${encodeURIComponent(token)}`;
-  }
+  const url = new URL(wsUrl);
+  url.searchParams.set(PAIRING_TOKEN_QUERY_PARAM, token);
+  return url.toString();
 }
 
 export function resolveRemoteAuthStateForCloseCode(code: number | undefined): RemoteAuthState {

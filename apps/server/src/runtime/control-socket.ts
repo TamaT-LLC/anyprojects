@@ -42,6 +42,7 @@ export interface ControlSocketDaemonController {
   beginDrain(params: DrainBeginParams): Promise<DaemonStatusSnapshot>;
   cancelDrain(): Promise<DaemonStatusSnapshot>;
   forceInterruptAndDrain(params: ForceInterruptParams): Promise<DaemonStatusSnapshot>;
+  markShuttingDown?(): void;
   requestShutdown(params: { readonly force: boolean }): void;
 }
 
@@ -428,6 +429,9 @@ export class ControlSocketServer {
         message: "shutdown requires a completed drain (or force: true)",
       };
     }
+    // Transition phase to `shutting_down` synchronously before sending the response so no
+    // concurrent `drain.cancel` or turn dispatch can sneak in before `setImmediate` runs.
+    this.controller.markShuttingDown?.();
     return {
       ok: true,
       result: { accepted: true },

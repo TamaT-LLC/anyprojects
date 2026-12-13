@@ -1,17 +1,28 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { EngineSpawnStagger } from "@anyprojects/acp-adapters";
 import {
   type ClientFrame,
+  CONTROL_SOCKET_FILE_NAME,
   type ControlSocketPush,
   type ControlSocketResponse,
   type ControlSocketServerMessage,
   type EngineId,
   encodeControlSocketLine,
+  MCP_SOCKET_FILE_NAME,
   parseControlSocketServerMessage,
   REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
+  resolveDaemonSocketPath,
   type ServerFrame,
 } from "@anyprojects/contracts";
 import { afterEach, describe, expect, it } from "vitest";
@@ -811,5 +822,381 @@ describe("Phase 5 server end-to-end integration", () => {
     udsClient.close();
     await remoteWs.close();
     await localWs.close();
+  });
+
+  it("physically isolates mcp.sock from control.sock and prepares secure fallback socket dirs", async () => {
+    const baseDir = makeShortTempDir("ap5-iso-");
+    const longDataDir = join(baseDir, "very-long-corporate-user-directory-segment-".repeat(3));
+    const repoPath = createTempGitRepo(baseDir);
+    const logPath = join(baseDir, "acp.log");
+    const scriptPath = writePhase5MockAcp(baseDir, logPath);
+
+    const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+    const expectedControl = resolveDaemonSocketPath({
+      dataDir: longDataDir,
+      fileName: CONTROL_SOCKET_FILE_NAME,
+      platform: process.platform,
+      ...(uid !== undefined ? { uid } : {}),
+    });
+    const expectedMcp = resolveDaemonSocketPath({
+      dataDir: longDataDir,
+      fileName: MCP_SOCKET_FILE_NAME,
+      platform: process.platform,
+      ...(uid !== undefined ? { uid } : {}),
+    });
+    expect(expectedControl.usedShortFallback).toBe(true);
+    expect(expectedMcp.usedShortFallback).toBe(true);
+
+    const server = await startAnyProjectsServer({
+      dataDir: longDataDir,
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      spawnStagger: new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 }),
+      engineSpecFactory: buildEngineSpecFactory(scriptPath),
+    });
+    activeServers.push(server);
+
+    expect(server.controlSockPath).toBe(expectedControl.socketPath);
+    expect(server.mcpSockPath).toBe(expectedMcp.socketPath);
+    expect(server.controlSockPath).not.toBe(server.mcpSockPath);
+    expect(statSync(expectedControl.socketDir).mode & 0o777).toBe(0o700);
+    expect(statSync(expectedControl.socketPath).mode & 0o777).toBe(0o600);
+    expect(statSync(expectedMcp.socketPath).mode & 0o777).toBe(0o600);
+
+    // Sending a control-socket request to mcp.sock MUST be rejected as an invalid MCP envelope
+    const mcpRejectsControl = await new Promise<Record<string, unknown>>((resolve, reject) => {
+      const sock = createConnection(expectedMcp.socketPath);
+      let buf = "";
+      sock.setEncoding("utf8");
+      sock.on("connect", () => {
+        sock.write(`${JSON.stringify({ kind: "request", id: "evil-1", method: "status" })}\n`);
+      });
+      sock.on("data", (chunk: string) => {
+        buf += chunk;
+        const nl = buf.indexOf("\n");
+        if (nl >= 0) {
+          const parsed = JSON.parse(buf.slice(0, nl)) as Record<string, unknown>;
+          sock.destroy();
+          resolve(parsed);
+        }
+      });
+      sock.on("error", reject);
+    });
+    expect(mcpRejectsControl["error"]).toBeDefined();
+
+    // Sending an MCP request to control.sock MUST be rejected by ControlSocketServer
+    const controlRejectsMcp = await new Promise<Record<string, unknown>>((resolve, reject) => {
+      const sock = createConnection(expectedControl.socketPath);
+      let buf = "";
+      sock.setEncoding("utf8");
+      sock.on("connect", () => {
+        sock.write(`${JSON.stringify({ id: 1, token: "t", method: "initialize" })}\n`);
+      });
+      sock.on("data", (chunk: string) => {
+        buf += chunk;
+        const nl = buf.indexOf("\n");
+        if (nl >= 0) {
+          const parsed = JSON.parse(buf.slice(0, nl)) as Record<string, unknown>;
+          sock.destroy();
+          resolve(parsed);
+        }
+      });
+      sock.on("error", reject);
+    });
+    expect(controlRejectsMcp).toMatchObject({
+      kind: "response",
+      ok: false,
+      error: { code: "BAD_REQUEST" },
+    });
+
+    await server.shutdown();
+    activeServers.pop();
+    rmSync(expectedControl.socketDir, { recursive: true, force: true });
+
+    // Symlink at fallback socketDir must be refused before binding
+    const symlinkTarget = join(baseDir, "real-target");
+    writeFileSync(join(baseDir, "marker"), "x", "utf8");
+    execFileSync("mkdir", ["-p", symlinkTarget]);
+    symlinkSync(symlinkTarget, expectedControl.socketDir);
+    await expect(
+      startAnyProjectsServer({
+        dataDir: longDataDir,
+        port: 0,
+        scanThreadMarkersOnStartup: false,
+        engineSpecFactory: buildEngineSpecFactory(scriptPath),
+      }),
+    ).rejects.toThrow(/symlink|non-directory/i);
+    rmSync(expectedControl.socketDir, { recursive: true, force: true });
+    expect(existsSync(repoPath)).toBe(true);
+  });
+
+  it("holds queued user prompts and approved untrusted workers during drain until drain.cancel, and isolates untrusted inbox items from trusted user turns", async () => {
+    const dataDir = makeShortTempDir("ap5-drain-q-");
+    const repoPath = createTempGitRepo(dataDir);
+    const logPath = join(dataDir, "acp.log");
+    const scriptPath = writePhase5MockAcp(dataDir, logPath);
+
+    const server = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      spawnStagger: new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 }),
+      engineSpecFactory: buildEngineSpecFactory(scriptPath),
+      inboxDebounceMs: 20,
+      enableWorkerFinishNudge: false,
+    });
+    activeServers.push(server);
+
+    const ws = await WsClient.connect(server.wsUrl);
+    ws.send({ t: "subscribe", projectId: "", liveThreads: [] });
+    await ws.waitForFrame((f) => f.t === "snapshot");
+
+    ws.send({
+      t: "command",
+      commandId: "c-proj",
+      payload: {
+        type: "CreateProject",
+        projectId: "p-q",
+        repoId: "r-q",
+        primaryThreadId: "c-q",
+        name: "QueueDrain",
+        rootPath: repoPath,
+      },
+    });
+    await ws.waitForFrame((f) => f.t === "command.ack" && f.commandId === "c-proj");
+
+    // 1. Hold user turn A on coordinator, then queue user prompt B behind it
+    ws.send({
+      t: "command",
+      commandId: "c-hold-a",
+      payload: {
+        type: "SendPrompt",
+        projectId: "p-q",
+        threadId: "c-q",
+        turnId: "turn-a",
+        userMessageId: "um-a",
+        text: "HOLD_TURN A",
+      },
+    });
+    await waitFor(
+      () => server.commandQueue.getState().turns["turn-a"]?.status === "streaming",
+      8_000,
+      "turn-a streaming",
+    );
+
+    ws.send({
+      t: "command",
+      commandId: "c-queue-b",
+      payload: {
+        type: "SendPrompt",
+        projectId: "p-q",
+        threadId: "c-q",
+        turnId: "turn-b",
+        userMessageId: "um-b",
+        text: "QUEUED_PROMPT_B",
+      },
+    });
+
+    // 2. Also create an untrusted pending worker approval while turn-a is held
+    const uds = server.udsMcpServer;
+    expect(uds).not.toBeNull();
+    // Create a held untrusted turn record to authorize spawn_worker
+    await server.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "CreateSubscription",
+        projectId: "p-q",
+        subscriptionId: "sub-q",
+        name: "Q Sub",
+        enabled: true,
+        config: { source: "github_pr", repo: "owner/repo", events: ["opened"] },
+      },
+    });
+    const grant = uds?.issueCapabilityToken({
+      projectId: "p-q",
+      threadId: "c-q",
+      role: "coordinator",
+      trustLevel: "untrusted",
+      turnId: "turn-a",
+    });
+    const spawnRes = await uds?.handleRequest({
+      id: "mcp-q-spawn",
+      token: grant?.token ?? "",
+      method: "tools/call",
+      params: {
+        name: "spawn_worker",
+        arguments: { taskTitle: "Queued Untrusted Worker", prompt: "UNTRUSTED_WORKER_RUN" },
+      },
+    });
+    const spawnPayload = (spawnRes?.result as { structuredContent?: Record<string, unknown> })
+      ?.structuredContent;
+    expect(spawnPayload?.["status"]).toBe("awaiting_permission");
+    const permId = String(spawnPayload?.["permissionId"]);
+    const workerId = String(spawnPayload?.["workerThreadId"]);
+    expect(permId).not.toBe("undefined");
+
+    // 3. Begin drain, approve untrusted worker AND cancel turn-a DURING drain
+    const udsClient = await UdsNdjsonClient.connect(server.controlSockPath as string);
+    await udsClient.request("d-begin", "drain.begin", { reason: "test" });
+
+    ws.send({
+      t: "command",
+      commandId: "c-approve-w",
+      payload: {
+        type: "ResolvePermission",
+        projectId: "p-q",
+        permissionId: permId,
+        decision: "approved",
+      },
+    });
+    await ws.waitForFrame((f) => f.t === "command.ack" && f.commandId === "c-approve-w");
+
+    ws.send({
+      t: "command",
+      commandId: "c-cancel-a",
+      payload: {
+        type: "CancelTurn",
+        projectId: "p-q",
+        threadId: "c-q",
+        turnId: "turn-a",
+        reason: "user_cancelled",
+      },
+    });
+    await ws.waitForFrame((f) => f.t === "command.ack" && f.commandId === "c-cancel-a");
+
+    // Neither queued prompt B nor approved worker may start while draining!
+    await new Promise((r) => setTimeout(r, 120));
+    expect(server.commandQueue.getState().turns["turn-b"]).toBeUndefined();
+    expect(
+      readLog(logPath).some((e) => e.event === "session/prompt" && e.threadId === workerId),
+    ).toBe(false);
+    expect(server.commandQueue.getState().permissions[permId]?.status).toBe("approved");
+
+    // 4. Cancel drain -> BOTH queued prompt B AND approved worker resume cleanly!
+    const cancelRes = await udsClient.request("d-cancel", "drain.cancel");
+    expect(cancelRes.ok).toBe(true);
+
+    await waitFor(
+      () => server.commandQueue.getState().turns["turn-b"]?.status === "completed",
+      8_000,
+      "queued user prompt B resumed after drain.cancel",
+    );
+    await waitFor(
+      () => readLog(logPath).some((e) => e.event === "session/prompt" && e.threadId === workerId),
+      8_000,
+      "approved untrusted worker resumed after drain.cancel",
+    );
+
+    // 5. Untrusted inbox item + user prompt: user turn stays trusted and untrusted item runs in its own untrusted turn!
+    await server.commandQueue.enqueue({
+      source: "runtime",
+      command: {
+        type: "RecordSubscriptionTrigger",
+        projectId: "p-q",
+        coordinatorThreadId: "c-q",
+        inboxItemId: "inb-untrusted-iso",
+        cursorStateJson: null,
+        trigger: {
+          subscriptionId: "sub-q",
+          source: "github_pr",
+          dedupeKey: "github_pr:owner/repo:opened:99",
+          summary: "Untrusted PR #99",
+          body: "UNTRUSTED_INBOX_PAYLOAD_SECRET",
+          trustLevel: "untrusted",
+        },
+      },
+    });
+
+    ws.send({
+      t: "command",
+      commandId: "c-trusted-user",
+      payload: {
+        type: "SendPrompt",
+        projectId: "p-q",
+        threadId: "c-q",
+        turnId: "turn-user-trusted",
+        userMessageId: "um-trusted",
+        text: "TRUSTED_USER_PROMPT",
+      },
+    });
+    await ws.waitForFrame((f) => f.t === "command.ack" && f.commandId === "c-trusted-user");
+
+    await waitFor(
+      () => server.commandQueue.getState().turns["turn-user-trusted"]?.status === "completed",
+      8_000,
+      "trusted user turn completed",
+    );
+    expect(server.commandQueue.getState().turns["turn-user-trusted"]?.trustLevel).toBe("trusted");
+    const userPromptLog = readLog(logPath).find(
+      (e) => e.event === "session/prompt" && e.prompt?.includes("TRUSTED_USER_PROMPT"),
+    );
+    expect(userPromptLog?.prompt).not.toContain("UNTRUSTED_INBOX_PAYLOAD_SECRET");
+
+    // Untrusted item runs afterward in its own untrusted turn with full body preserved
+    const untrustedFollowUp = await waitFor(
+      () =>
+        Object.values(server.commandQueue.getState().turns).find(
+          (t) =>
+            t.threadId === "c-q" &&
+            t.id !== "turn-user-trusted" &&
+            t.trustLevel === "untrusted" &&
+            t.status === "completed",
+        ),
+      8_000,
+      "untrusted inbox follow-up turn",
+    );
+    expect(untrustedFollowUp.trustLevel).toBe("untrusted");
+    expect(
+      readLog(logPath).some(
+        (e) => e.event === "session/prompt" && e.prompt?.includes("UNTRUSTED_INBOX_PAYLOAD_SECRET"),
+      ),
+    ).toBe(true);
+
+    udsClient.close();
+    await ws.close();
+  });
+
+  it("does not listen on control.sock until shutdown handler is ready and honors early shutdown", async () => {
+    const dataDir = makeShortTempDir("ap5-early-shut-");
+    const repoPath = createTempGitRepo(dataDir);
+    const logPath = join(dataDir, "acp.log");
+    const scriptPath = writePhase5MockAcp(dataDir, logPath);
+    const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+    const expectedControl = resolveDaemonSocketPath({
+      dataDir,
+      fileName: CONTROL_SOCKET_FILE_NAME,
+      platform: process.platform,
+      ...(uid !== undefined ? { uid } : {}),
+    });
+
+    let resolveTailscale!: (val: { exitCode: number; stderr: string; stdout: string }) => void;
+    const tailscaleGate = new Promise<{ exitCode: number; stderr: string; stdout: string }>(
+      (res) => {
+        resolveTailscale = res;
+      },
+    );
+
+    const serverPromise = startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      engineSpecFactory: buildEngineSpecFactory(scriptPath),
+      tailscaleRunner: () => tailscaleGate,
+    });
+
+    // While tailscaleRunner is still pending, control.sock must not yet accept connections
+    await new Promise((r) => setTimeout(r, 50));
+    expect(existsSync(expectedControl.socketPath)).toBe(false);
+
+    resolveTailscale({
+      exitCode: 0,
+      stderr: "",
+      stdout: JSON.stringify({ BackendState: "Stopped", Self: { DNSName: "" } }),
+    });
+
+    const server = await serverPromise;
+    activeServers.push(server);
+    expect(existsSync(expectedControl.socketPath)).toBe(true);
+    expect(existsSync(repoPath)).toBe(true);
   });
 });

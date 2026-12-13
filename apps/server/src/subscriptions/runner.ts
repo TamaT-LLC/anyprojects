@@ -31,7 +31,10 @@ import {
   defaultSlackConnector,
   matchesSlackSubscription,
   parseSlackEnvelope,
+  resolveSlackBotUserId,
   SLACK_APP_TOKEN_ENV,
+  SLACK_BOT_TOKEN_ENV,
+  SLACK_BOT_USER_ID_ENV,
   type SlackConnector,
   type SlackMessageEvent,
   type SlackSocket,
@@ -86,6 +89,13 @@ const SLACK_STREAM = "messages";
 const CI_STREAM = "failure";
 const SLACK_BACKOFF_BASE_MS = 1_000;
 const SLACK_BACKOFF_MAX_MS = 60_000;
+const MAX_SLACK_RETRY_QUEUE = 200;
+
+interface PendingSlackRetry {
+  readonly subscriptionId: string;
+  readonly event: SlackMessageEvent;
+  readonly external: ExternalEvent;
+}
 
 interface PollOutcome {
   readonly triggered: number;
@@ -161,8 +171,19 @@ function pollIntervalMs(subscription: SubscriptionRecord): number {
   return effective * 1000;
 }
 
+function hasSubscriptionConfigChanged(
+  initial: SubscriptionRecord,
+  current: SubscriptionRecord,
+): boolean {
+  return (
+    initial.source !== current.source ||
+    JSON.stringify(initial.config) !== JSON.stringify(current.config)
+  );
+}
+
 interface SlackConnectionState {
   socket: SlackSocket | null;
+  botUserId: string | null;
   connecting: Promise<void> | null;
   reconnectTimer: NodeJS.Timeout | null;
   attempt: number;
@@ -191,12 +212,14 @@ export class SubscriptionRunner {
   private readonly cronCache = new Map<string, ParsedCron | Error>();
   private readonly slack: SlackConnectionState = {
     socket: null,
+    botUserId: null,
     connecting: null,
     reconnectTimer: null,
     attempt: 0,
     generation: 0,
     lastError: null,
   };
+  private readonly slackRetryQueue: PendingSlackRetry[] = [];
   private slackQueue: Promise<void> = Promise.resolve();
   private tickTimer: NodeJS.Timeout | null = null;
   private abortController = new AbortController();
@@ -276,6 +299,9 @@ export class SubscriptionRunner {
       return;
     }
     const work: Promise<unknown>[] = [this.reconcileSlack()];
+    if (this.canFire() && this.slackRetryQueue.length > 0) {
+      this.slackQueue = this.slackQueue.then(() => this.flushSlackRetries());
+    }
     if (this.deps.getDaemonPhase() === "running") {
       for (const subscription of this.enabledSubscriptions()) {
         if (this.inFlight.has(subscription.id)) {
@@ -291,7 +317,10 @@ export class SubscriptionRunner {
     await this.slackQueue;
   }
 
-  async triggerPoll(subscriptionId: string): Promise<{ triggered: number }> {
+  private assertCanTriggerPoll(subscriptionId: string): SubscriptionRecord {
+    if (this.stopped) {
+      throw new SubscriptionRunnerError("daemon_draining", "subscription runner has stopped");
+    }
     const subscription = this.deps.getSubscription(subscriptionId);
     if (!subscription) {
       throw new SubscriptionRunnerError("not_found", `subscription ${subscriptionId} not found`);
@@ -308,7 +337,11 @@ export class SubscriptionRunner {
         "subscriptions are paused while the daemon is draining",
       );
     }
-    const now = this.now();
+    return subscription;
+  }
+
+  async triggerPoll(subscriptionId: string): Promise<{ triggered: number }> {
+    let subscription = this.assertCanTriggerPoll(subscriptionId);
     let outcome: PollOutcome;
     if (subscription.config.source === "slack") {
       await this.reconcileSlack();
@@ -317,14 +350,23 @@ export class SubscriptionRunner {
       while (this.inFlight.has(subscriptionId)) {
         await this.inFlight.get(subscriptionId);
       }
-      if (subscription.config.source !== "cron") {
-        this.lastPolledAt.set(subscriptionId, now);
+      // Re-validate eligibility and read the latest subscription record after waiting.
+      subscription = this.assertCanTriggerPoll(subscriptionId);
+      if (subscription.config.source === "slack") {
+        await this.reconcileSlack();
+        outcome = { triggered: 0, error: this.slack.lastError };
+      } else {
+        const freshSubscription = subscription;
+        const pollNow = this.now();
+        if (freshSubscription.config.source !== "cron") {
+          this.lastPolledAt.set(subscriptionId, pollNow);
+        }
+        outcome = await this.launch(subscriptionId, () =>
+          freshSubscription.config.source === "cron"
+            ? this.evaluateCron(freshSubscription, pollNow)
+            : this.pollGithub(freshSubscription),
+        );
       }
-      outcome = await this.launch(subscriptionId, () =>
-        subscription.config.source === "cron"
-          ? this.evaluateCron(subscription, now)
-          : this.pollGithub(subscription),
-      );
     }
     if (outcome.error !== null) {
       throw new SubscriptionRunnerError("poll_failed", outcome.error);
@@ -405,10 +447,13 @@ export class SubscriptionRunner {
     };
   }
 
-  private async fetchStreams(subscription: SubscriptionRecord): Promise<StreamFetchResult[]> {
+  private async fetchStreams(
+    subscription: SubscriptionRecord,
+    cursors: ReadonlyMap<string, StreamCursor>,
+  ): Promise<StreamFetchResult[]> {
     const config = subscription.config;
     if (config.source === "github_pr") {
-      return fetchGithubPrStreams(this.ghContext(), config);
+      return fetchGithubPrStreams(this.ghContext(), config, cursors);
     }
     if (config.source !== "github_ci") {
       return [];
@@ -421,9 +466,14 @@ export class SubscriptionRunner {
   }
 
   private async pollGithub(initial: SubscriptionRecord): Promise<PollOutcome> {
-    const results = await this.fetchStreams(initial);
-    const subscription = this.deps.getSubscription(initial.id) ?? initial;
-    if (!subscription.enabled) {
+    const initialStreams = readStreams(initial);
+    const results = await this.fetchStreams(initial, initialStreams);
+    const subscription = this.deps.getSubscription(initial.id);
+    if (
+      !subscription?.enabled ||
+      subscription.updatedAt !== initial.updatedAt ||
+      hasSubscriptionConfigChanged(initial, subscription)
+    ) {
       return EMPTY_OUTCOME;
     }
     const streams = readStreams(subscription);
@@ -439,18 +489,22 @@ export class SubscriptionRunner {
         if (!this.canFire()) {
           return { triggered, error: null };
         }
+        const current = this.deps.getSubscription(initial.id);
+        if (!current?.enabled || hasSubscriptionConfigChanged(initial, current)) {
+          return { triggered, error: null };
+        }
         cursor = advanceStreamCursor(cursor, event);
         streams.set(result.stream, cursor);
         try {
           await this.deps.recordTrigger({
-            subscription,
-            trigger: buildTrigger(subscription, event),
+            subscription: current,
+            trigger: buildTrigger(current, event),
             cursorStateJson: serializeStreams(streams),
           });
           triggered += 1;
         } catch (err) {
           const error = `recording trigger failed: ${errorMessage(err)}`;
-          await this.reportState(subscription, error);
+          await this.reportState(current, error);
           return { triggered, error };
         }
       }
@@ -478,11 +532,16 @@ export class SubscriptionRunner {
 
   /** Fires once per matching wall-clock minute slot; missed slots are never caught up. */
   private async evaluateCron(initial: SubscriptionRecord, now: number): Promise<PollOutcome> {
-    const subscription = this.deps.getSubscription(initial.id) ?? initial;
-    const config = subscription.config;
-    if (config.source !== "cron" || !subscription.enabled) {
+    const subscription = this.deps.getSubscription(initial.id);
+    if (
+      !subscription?.enabled ||
+      subscription.config.source !== "cron" ||
+      subscription.updatedAt !== initial.updatedAt ||
+      hasSubscriptionConfigChanged(initial, subscription)
+    ) {
       return EMPTY_OUTCOME;
     }
+    const config = subscription.config;
     let slot: string;
     let matches: boolean;
     try {
@@ -541,6 +600,7 @@ export class SubscriptionRunner {
     this.slack.generation += 1;
     const socket = this.slack.socket;
     this.slack.socket = null;
+    this.slack.botUserId = null;
     if (socket) {
       try {
         socket.close();
@@ -589,7 +649,18 @@ export class SubscriptionRunner {
         socket.close();
         return;
       }
+      const envBotUserId = this.env[SLACK_BOT_USER_ID_ENV]?.trim() || null;
+      const botToken = this.env[SLACK_BOT_TOKEN_ENV]?.trim() || null;
+      const botUserId =
+        socket.botUserId ??
+        envBotUserId ??
+        (botToken ? await resolveSlackBotUserId(botToken) : null);
+      if (generation !== this.slack.generation) {
+        socket.close();
+        return;
+      }
       this.slack.socket = socket;
+      this.slack.botUserId = botUserId;
       this.slack.attempt = 0;
       await this.reportSlackError(null);
     } catch (err) {
@@ -637,6 +708,9 @@ export class SubscriptionRunner {
     if (generation !== this.slack.generation) {
       return;
     }
+    if (envelope.botUserId && !this.slack.botUserId) {
+      this.slack.botUserId = envelope.botUserId;
+    }
     if (envelope.type === "disconnect") {
       this.dropSlackSocket();
       this.slack.attempt = 0;
@@ -649,20 +723,109 @@ export class SubscriptionRunner {
     }
   }
 
-  private async dispatchSlackEvent(event: SlackMessageEvent): Promise<void> {
-    for (const listed of this.enabledSlackSubscriptions()) {
-      if (!this.canFire()) {
-        return;
+  private hasPendingSlackRetry(subscriptionId: string): boolean {
+    return this.slackRetryQueue.some((item) => item.subscriptionId === subscriptionId);
+  }
+
+  private enqueueSlackRetry(item: PendingSlackRetry): void {
+    const duplicate = this.slackRetryQueue.some(
+      (queued) =>
+        queued.subscriptionId === item.subscriptionId &&
+        queued.external.dedupeKey === item.external.dedupeKey,
+    );
+    if (duplicate) {
+      return;
+    }
+    if (this.slackRetryQueue.length >= MAX_SLACK_RETRY_QUEUE) {
+      this.slackRetryQueue.shift();
+    }
+    this.slackRetryQueue.push(item);
+  }
+
+  private async flushSlackRetries(): Promise<void> {
+    if (this.slackRetryQueue.length === 0 || !this.canFire()) {
+      return;
+    }
+    const pending = this.slackRetryQueue.splice(0, this.slackRetryQueue.length);
+    const blockedSubs = new Set<string>();
+    const remaining: PendingSlackRetry[] = [];
+    for (let i = 0; i < pending.length; i += 1) {
+      const item = pending[i];
+      if (!item) {
+        continue;
       }
-      const subscription = this.deps.getSubscription(listed.id) ?? listed;
-      const config = subscription.config;
-      if (config.source !== "slack" || !matchesSlackSubscription(config, event)) {
+      if (!this.canFire()) {
+        remaining.push(...pending.slice(i));
+        break;
+      }
+      if (blockedSubs.has(item.subscriptionId)) {
+        remaining.push(item);
+        continue;
+      }
+      const subscription = this.deps.getSubscription(item.subscriptionId);
+      if (
+        !subscription?.enabled ||
+        subscription.config.source !== "slack" ||
+        !matchesSlackSubscription(subscription.config, item.event, this.slack.botUserId)
+      ) {
         continue;
       }
       const streams = readStreams(subscription);
       const cursor = streams.get(SLACK_STREAM) ?? initialStreamCursor(subscription.createdAt);
-      const external = slackEventToExternal(event);
+      if (!isEventNew(cursor, item.external)) {
+        continue;
+      }
+      streams.set(SLACK_STREAM, advanceStreamCursor(cursor, item.external, false));
+      try {
+        await this.deps.recordTrigger({
+          subscription,
+          trigger: buildTrigger(subscription, item.external),
+          cursorStateJson: serializeStreams(streams),
+        });
+        await this.reportState(subscription, null);
+      } catch (err) {
+        await this.reportState(subscription, `recording trigger failed: ${errorMessage(err)}`);
+        blockedSubs.add(item.subscriptionId);
+        remaining.push(item);
+      }
+    }
+    if (remaining.length > 0) {
+      const merged = [...remaining, ...this.slackRetryQueue];
+      this.slackRetryQueue.splice(
+        0,
+        this.slackRetryQueue.length,
+        ...merged.slice(-MAX_SLACK_RETRY_QUEUE),
+      );
+    }
+  }
+
+  private async dispatchSlackEvent(event: SlackMessageEvent): Promise<void> {
+    if (!this.canFire()) {
+      return;
+    }
+    const external = slackEventToExternal(event);
+    for (const listed of this.enabledSlackSubscriptions()) {
+      if (!this.canFire()) {
+        return;
+      }
+      const subscription = this.deps.getSubscription(listed.id);
+      if (!subscription?.enabled) {
+        continue;
+      }
+      const config = subscription.config;
+      if (
+        config.source !== "slack" ||
+        !matchesSlackSubscription(config, event, this.slack.botUserId)
+      ) {
+        continue;
+      }
+      const streams = readStreams(subscription);
+      const cursor = streams.get(SLACK_STREAM) ?? initialStreamCursor(subscription.createdAt);
       if (!isEventNew(cursor, external)) {
+        continue;
+      }
+      if (this.hasPendingSlackRetry(subscription.id)) {
+        this.enqueueSlackRetry({ subscriptionId: subscription.id, event, external });
         continue;
       }
       streams.set(SLACK_STREAM, advanceStreamCursor(cursor, external, false));
@@ -674,6 +837,7 @@ export class SubscriptionRunner {
         });
       } catch (err) {
         await this.reportState(subscription, `recording trigger failed: ${errorMessage(err)}`);
+        this.enqueueSlackRetry({ subscriptionId: subscription.id, event, external });
       }
     }
   }

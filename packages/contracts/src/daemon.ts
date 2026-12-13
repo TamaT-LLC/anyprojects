@@ -9,6 +9,114 @@ import { isUntrustedPermission, type Permission } from "./domain.js";
 
 export const CONTROL_SOCKET_PROTOCOL_VERSION = 1;
 
+export const CONTROL_SOCKET_FILE_NAME = "control.sock";
+export const MCP_SOCKET_FILE_NAME = "mcp.sock";
+
+/** Maximum UTF-8 byte length of a Unix domain socket path (`sun_path` minus NUL). */
+export const MAX_UNIX_SOCKET_PATH_BYTES_DARWIN = 103;
+export const MAX_UNIX_SOCKET_PATH_BYTES_LINUX = 107;
+
+/** Pure UTF-8 byte length helper (no Node `Buffer` dependency in contracts). */
+export function utf8ByteLength(value: string): number {
+  let bytes = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x7f) {
+      bytes += 1;
+    } else if (code <= 0x7ff) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+export function getMaxUnixSocketPathBytes(platform: string): number {
+  return platform === "darwin"
+    ? MAX_UNIX_SOCKET_PATH_BYTES_DARWIN
+    : MAX_UNIX_SOCKET_PATH_BYTES_LINUX;
+}
+
+function fnv1a64Hex(input: string): string {
+  let hash = 0xcbf29ce484222325n;
+  const prime = 0x100000001b3n;
+  const mask = 0xffffffffffffffffn;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= BigInt(input.charCodeAt(i));
+    hash = (hash * prime) & mask;
+  }
+  return hash.toString(16).padStart(16, "0");
+}
+
+function stripTrailingSlashes(path: string): string {
+  let end = path.length;
+  while (end > 1 && path.charCodeAt(end - 1) === 47) {
+    end -= 1;
+  }
+  return path.slice(0, end);
+}
+
+export interface ResolveDaemonSocketPathOptions {
+  readonly dataDir: string;
+  readonly fileName?: string;
+  readonly platform?: string;
+  readonly uid?: number;
+  /** Short fallback base directory used only when `<dataDir>/<fileName>` exceeds `sun_path`. */
+  readonly fallbackRootDir?: string;
+}
+
+export interface ResolvedDaemonSocketPath {
+  readonly socketPath: string;
+  readonly socketDir: string;
+  readonly usedShortFallback: boolean;
+  readonly maxBytes: number;
+}
+
+/**
+ * Shared deterministic Unix domain socket path rule for both `apps/desktop` and `apps/server`.
+ * Uses `<dataDir>/<fileName>` when it fits within `sun_path` (103B on darwin, 107B on linux);
+ * otherwise falls back to a short user-scoped directory `<fallbackRootDir>/ap-<uid>-<hash16>/<fileName>`
+ * so long home directories never fail daemon startup or drain/update control.
+ */
+export function resolveDaemonSocketPath(
+  options: ResolveDaemonSocketPathOptions,
+): ResolvedDaemonSocketPath {
+  const fileName = options.fileName ?? CONTROL_SOCKET_FILE_NAME;
+  const platform = options.platform ?? "darwin";
+  const maxBytes = getMaxUnixSocketPathBytes(platform);
+  const normalizedDataDir = stripTrailingSlashes(options.dataDir);
+  const directPath = `${normalizedDataDir}/${fileName}`;
+  if (utf8ByteLength(directPath) <= maxBytes) {
+    return {
+      socketPath: directPath,
+      socketDir: normalizedDataDir,
+      usedShortFallback: false,
+      maxBytes,
+    };
+  }
+  const fallbackRoot = stripTrailingSlashes(options.fallbackRootDir ?? "/tmp");
+  const uidPart =
+    options.uid !== undefined && Number.isFinite(options.uid) ? String(options.uid) : "u";
+  const hash = fnv1a64Hex(normalizedDataDir).slice(0, 12);
+  const socketDir = `${fallbackRoot}/ap-${uidPart}-${hash}`;
+  const socketPath = `${socketDir}/${fileName}`;
+  return {
+    socketPath,
+    socketDir,
+    usedShortFallback: true,
+    maxBytes,
+  };
+}
+
 export type DaemonPhase = "running" | "draining" | "shutting_down";
 
 export interface DaemonStatusSnapshot {

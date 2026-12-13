@@ -21,8 +21,10 @@ import {
   appendPairingTokenToWsUrl,
   consumePairingTokenFromWindow,
   isLoopbackHostname,
+  isTrustedPairingTokenWsUrl,
   type RemoteAuthState,
   resolveRemoteAuthStateForCloseCode,
+  type WsTokenTrustOptions,
 } from "./remote-auth.js";
 import type { WorkspaceStore } from "./store.js";
 
@@ -56,6 +58,10 @@ export interface WorkspaceWsClientOptions {
    * boot; `null` = no token. Kept in memory only (never written to Web Storage).
    */
   readonly pairingToken?: string | null;
+  /** Additional explicitly trusted `ws:` / `wss:` origins allowed to receive the pairing token. */
+  readonly trustedWsOrigins?: readonly string[];
+  /** Explicitly allows `wss://*.ts.net` targets to receive the pairing token when configured. */
+  readonly allowTailscaleWss?: boolean;
 }
 
 /**
@@ -137,18 +143,45 @@ export function resolveSameOriginRemoteWsUrl(location: {
   return `${scheme}://${location.host}/ws`;
 }
 
+function resolveConfiguredWsTrustOptions(options: WorkspaceWsClientOptions): WsTokenTrustOptions {
+  const envRecord = (import.meta as { env?: Record<string, string | undefined> }).env;
+  const trustedOrigins: string[] = [...(options.trustedWsOrigins ?? [])];
+  const envWs = envRecord?.VITE_WS_URL?.trim();
+  if (envWs) {
+    trustedOrigins.push(envWs);
+  }
+  const envTrusted = envRecord?.VITE_TRUSTED_WS_ORIGINS;
+  if (envTrusted) {
+    for (const entry of envTrusted.split(",")) {
+      const trimmed = entry.trim();
+      if (trimmed.length > 0) {
+        trustedOrigins.push(trimmed);
+      }
+    }
+  }
+  return {
+    ...(trustedOrigins.length > 0 ? { trustedOrigins } : {}),
+    allowTailscaleWss: options.allowTailscaleWss ?? envRecord?.VITE_ALLOW_TAILSCALE_WSS === "true",
+  };
+}
+
 export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   const { store } = options;
   const wsUrl = resolveWsUrl(options.url);
+  const wsTrustOptions = resolveConfiguredWsTrustOptions(options);
   const createSocket =
     options.createSocket ?? ((url: string) => new WebSocket(url) as unknown as WebSocketLike);
 
   const [status, setStatus] = createSignal<ConnectionStatus>("disconnected");
   const [reconnectAttempt, setReconnectAttempt] = createSignal(0);
   const [authState, setAuthState] = createSignal<RemoteAuthState>("ok");
-  // Memory-only pairing token; never persisted to localStorage/sessionStorage.
-  let pairingToken: string | null =
+  // Memory-only pairing token; never persisted to localStorage/sessionStorage and never held for untrusted WS targets.
+  const consumedToken =
     options.pairingToken !== undefined ? options.pairingToken : consumePairingTokenFromWindow();
+  let pairingToken: string | null =
+    consumedToken !== null && isTrustedPairingTokenWsUrl(wsUrl, wsTrustOptions)
+      ? consumedToken
+      : null;
   const [hasPairingToken, setHasPairingToken] = createSignal(pairingToken !== null);
 
   let socket: WebSocketLike | null = null;
@@ -299,7 +332,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       store.clearDiffLoading();
     });
 
-    const ws = createSocket(appendPairingTokenToWsUrl(wsUrl, pairingToken));
+    const ws = createSocket(appendPairingTokenToWsUrl(wsUrl, pairingToken, wsTrustOptions));
     socket = ws;
 
     ws.onopen = () => {
@@ -377,7 +410,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   /** Reconnect with a pairing token pasted into the Remote Pairing gate (memory only). */
   function authenticateWithPairingToken(token: string): boolean {
     const trimmed = token.trim();
-    if (trimmed.length === 0 || disposed) {
+    if (trimmed.length === 0 || disposed || !isTrustedPairingTokenWsUrl(wsUrl, wsTrustOptions)) {
       return false;
     }
     pairingToken = trimmed;

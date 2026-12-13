@@ -16,6 +16,7 @@ import { type CommandQueue, CommandQueueError } from "./runtime/command-queue.js
 import type { ControlSocketServer } from "./runtime/control-socket.js";
 import { DAEMON_DRAINING_ERROR_CODE, type DaemonLifecycle } from "./runtime/daemon-lifecycle.js";
 import type { InboxScheduler } from "./runtime/inbox-scheduler.js";
+import type { SessionManager } from "./runtime/session-manager.js";
 import type { SubscriptionRunner } from "./subscriptions/runner.js";
 import type { WsGateway } from "./ws/gateway.js";
 import type { RemoteAuthenticator } from "./ws/remote-auth.js";
@@ -66,6 +67,7 @@ export interface Phase5GatewayWiring {
   readonly commandQueue: CommandQueue;
   readonly wsGateway: WsGateway;
   readonly inboxScheduler: InboxScheduler;
+  readonly sessionManager?: Pick<SessionManager, "resumeQueuedWorkers">;
   readonly devicePairing: DevicePairingService;
   readonly tailscale: TailscaleService;
   readonly daemonLifecycle: DaemonLifecycle;
@@ -129,6 +131,7 @@ export function wirePhase5GatewayAndLifecycle(deps: Phase5GatewayWiring): () => 
     if (change === "phase") {
       if (status.phase === "running") {
         deps.inboxScheduler.resumePendingInboxes();
+        deps.sessionManager?.resumeQueuedWorkers();
       }
       deps.subscriptionRunner.refresh();
     }

@@ -51,9 +51,11 @@ import type {
 } from "@anyprojects/contracts";
 import Database from "better-sqlite3";
 import {
-  buildSubscriptionDedupeStateKey,
+  MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS,
   type OrchestratorState,
   type PendingFailoverHandover,
+  recordSubscriptionDedupeKey,
+  type SubscriptionDedupeState,
 } from "../orchestrator/state-machine.js";
 import type { DeviceTokenRow } from "../remote/pairing.js";
 import {
@@ -2497,12 +2499,34 @@ export class MainDb {
     return map;
   }
 
-  private readSubscriptionDedupeKeyMap(): Record<string, string> {
-    const map: Record<string, string> = {};
-    for (const row of this.reader
-      .prepare(`SELECT subscription_id, dedupe_key, inbox_item_id FROM subscription_trigger_dedupe`)
-      .all() as RawSubscriptionDedupeRow[]) {
-      map[buildSubscriptionDedupeStateKey(row.subscription_id, row.dedupe_key)] = row.inbox_item_id;
+  private readSubscriptionDedupeKeyMap(): Record<string, SubscriptionDedupeState> {
+    const map: Record<string, SubscriptionDedupeState> = {};
+    const rows = this.reader
+      .prepare(
+        `SELECT subscription_id, dedupe_key, inbox_item_id
+         FROM (
+           SELECT
+             subscription_id,
+             dedupe_key,
+             inbox_item_id,
+             triggered_at,
+             rowid,
+             ROW_NUMBER() OVER (
+               PARTITION BY subscription_id
+               ORDER BY triggered_at DESC, rowid DESC
+             ) AS rn
+           FROM subscription_trigger_dedupe
+         )
+         WHERE rn <= ?
+         ORDER BY subscription_id ASC, triggered_at ASC, rowid ASC`,
+      )
+      .all(MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS * 2) as RawSubscriptionDedupeRow[];
+    for (const row of rows) {
+      map[row.subscription_id] = recordSubscriptionDedupeKey(
+        map[row.subscription_id],
+        row.dedupe_key,
+        row.inbox_item_id,
+      );
     }
     return map;
   }

@@ -210,6 +210,8 @@ export interface SessionManagerOptions {
   readonly inboxScheduler?: InboxScheduler;
   /** Enable Worker automatic single finish nudge when ending turn without calling finish (default: true). */
   readonly enableWorkerFinishNudge?: boolean;
+  /** Optional turn-admission guard (pauses queued worker promotions while daemon is draining). */
+  readonly canAcceptNewTurns?: () => boolean;
   readonly now?: () => number;
   readonly nextId?: () => string;
 }
@@ -439,6 +441,7 @@ export class SessionManager {
   private readonly enableWorkerFinishNudge: boolean;
   private udsMcpServer: UdsMcpServer | undefined;
   private inboxScheduler: InboxScheduler | undefined;
+  private canAcceptNewTurns: (() => boolean) | undefined;
   private readonly now: () => number;
   private readonly nextId: () => string;
 
@@ -510,6 +513,7 @@ export class SessionManager {
     this.enableWorkerFinishNudge = options.enableWorkerFinishNudge ?? true;
     this.udsMcpServer = options.udsMcpServer;
     this.inboxScheduler = options.inboxScheduler;
+    this.canAcceptNewTurns = options.canAcceptNewTurns;
     this.now = options.now ?? (() => Date.now());
     this.nextId = options.nextId ?? (() => ulid());
 
@@ -524,6 +528,40 @@ export class SessionManager {
 
   setInboxScheduler(scheduler: InboxScheduler): void {
     this.inboxScheduler = scheduler;
+  }
+
+  setCanAcceptNewTurns(guard: () => boolean): void {
+    this.canAcceptNewTurns = guard;
+  }
+
+  private isDaemonAcceptingNewTurns(): boolean {
+    return this.canAcceptNewTurns ? this.canAcceptNewTurns() : true;
+  }
+
+  /** Re-evaluates queued workers & pending handovers (used when daemon drain is cancelled). */
+  resumeQueuedWorkers(): void {
+    if (this.shuttingDown || !this.isDaemonAcceptingNewTurns()) {
+      return;
+    }
+    const projectIds = new Set<string>();
+    for (const worker of this.queuedWorkers) {
+      projectIds.add(worker.projectId);
+    }
+    const state = this.commandQueue.getState();
+    for (const [pendingTid, pending] of Object.entries(state.pendingHandoverByThread)) {
+      const thread = state.threads[pendingTid];
+      if (
+        thread &&
+        thread.role === "worker" &&
+        thread.status !== "archived" &&
+        thread.preferredEngine === pending.targetEngine
+      ) {
+        projectIds.add(thread.projectId);
+      }
+    }
+    for (const projectId of projectIds) {
+      void this.tryPromoteQueuedWorkers(projectId);
+    }
   }
 
   markWorkerFinishCalled(workerThreadId: string, turnId: string | null): void {
@@ -2343,7 +2381,10 @@ export class SessionManager {
       }
 
       const runningCount = countRunningWorkers(postWtState, request.projectId);
-      if (project && runningCount >= project.maxConcurrentWorkers) {
+      if (
+        !this.isDaemonAcceptingNewTurns() ||
+        (project && runningCount >= project.maxConcurrentWorkers)
+      ) {
         // Keep the approved permissionId intact in SQLite so restart recovery still resumes cleanly
         if (!this.queuedWorkers.some((w) => w.workerThreadId === request.workerThreadId)) {
           this.queuedWorkers.push({
@@ -2360,7 +2401,7 @@ export class SessionManager {
   }
 
   private async tryPromoteQueuedWorkers(projectId: string): Promise<void> {
-    if (this.shuttingDown) {
+    if (this.shuttingDown || !this.isDaemonAcceptingNewTurns()) {
       return;
     }
     const state = this.commandQueue.getState();
@@ -2468,6 +2509,12 @@ export class SessionManager {
     if (this.shuttingDown) {
       return false;
     }
+    if (!this.isDaemonAcceptingNewTurns()) {
+      if (!this.queuedWorkers.some((w) => w.workerThreadId === request.workerThreadId)) {
+        this.queuedWorkers.push(request);
+      }
+      return false;
+    }
 
     const state = this.commandQueue.getState();
     const worker = state.threads[request.workerThreadId];
@@ -2511,6 +2558,12 @@ export class SessionManager {
     }
 
     const hasTask = Boolean(state.tasks[request.taskId]);
+    if (!this.isDaemonAcceptingNewTurns()) {
+      if (!this.queuedWorkers.some((w) => w.workerThreadId === request.workerThreadId)) {
+        this.queuedWorkers.push(request);
+      }
+      return false;
+    }
     try {
       await this.commandQueue.enqueue({
         source: "runtime",

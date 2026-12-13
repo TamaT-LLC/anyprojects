@@ -73,6 +73,7 @@ export class InboxScheduler {
   private readonly queuedUserPrompts = new Map<string, QueuedUserPrompt[]>();
   private readonly priorityDirectiveByTurn = new Map<string, string>();
   private readonly turnDeliveryPromises = new Map<string, Promise<void>>();
+  private readonly schedulerManagedTurns = new Set<string>();
   private readonly flushingThreads = new Set<string>();
   private readonly unsubscribeQueue: () => void;
   private closed = false;
@@ -98,15 +99,24 @@ export class InboxScheduler {
     this.canDispatchAutonomousTurn = guard;
   }
 
-  /** Re-evaluates all waking coordinator inboxes (used when a daemon drain is cancelled). */
+  /** Re-evaluates all waking coordinator inboxes and queued prompts (used when drain is cancelled). */
   resumePendingInboxes(): void {
     if (this.closed) {
       return;
     }
+    if (this.canDispatchAutonomousTurn && !this.canDispatchAutonomousTurn()) {
+      return;
+    }
     const state = this.commandQueue.getState();
     for (const thread of Object.values(state.threads)) {
-      if (thread.role === "coordinator") {
-        this.scheduleOrEvaluateCoordinator(thread.projectId, thread.id);
+      if (thread.role !== "coordinator") {
+        continue;
+      }
+      const hasActiveTurn = Object.values(state.turns).some(
+        (t) => t.threadId === thread.id && isTurnActive(t.status),
+      );
+      if (!hasActiveTurn) {
+        this.onCoordinatorIdle(thread.projectId, thread.id);
       }
     }
   }
@@ -134,11 +144,21 @@ export class InboxScheduler {
 
   /**
    * Lists pending inbox pointer summaries for piggybacking on Coordinator MCP tool responses (`_pendingNotifications`).
+   * Untrusted items are omitted while a trusted turn is active so untrusted bodies cannot enter a trusted turn.
    */
   getPendingNotificationPointers(threadId: string): InboxNotificationPointer[] {
     const state = this.commandQueue.getState();
+    const activeTurn = Object.values(state.turns).find(
+      (t) => t.threadId === threadId && isTurnActive(t.status),
+    );
+    const excludeUntrusted = activeTurn?.trustLevel === "trusted";
     const pending = Object.values(state.inboxItems)
-      .filter((item) => item.threadId === threadId && item.status === "pending")
+      .filter(
+        (item) =>
+          item.threadId === threadId &&
+          item.status === "pending" &&
+          (!excludeUntrusted || item.trustLevel !== "untrusted"),
+      )
       .sort((a, b) => a.createdSeq - b.createdSeq);
     return pending.map(buildInboxPointer);
   }
@@ -159,6 +179,9 @@ export class InboxScheduler {
 
     if (delivered.length > 0) {
       return delivered.map(formatInboxPointerLine);
+    }
+    if (this.schedulerManagedTurns.has(turnId)) {
+      return [];
     }
     return this.mainDb.listPendingInboxLines(threadId);
   }
@@ -251,6 +274,7 @@ export class InboxScheduler {
     this.queuedUserPrompts.clear();
     this.priorityDirectiveByTurn.clear();
     this.turnDeliveryPromises.clear();
+    this.schedulerManagedTurns.clear();
     this.unsubscribeQueue();
   }
 
@@ -263,8 +287,13 @@ export class InboxScheduler {
     if (priorityDirective) {
       this.priorityDirectiveByTurn.set(turnId, priorityDirective);
     }
+    this.schedulerManagedTurns.add(turnId);
 
-    const pendingIds = this.getPendingInboxIds(payload.threadId);
+    // Only bundle trusted pending inbox items into trusted user turns; untrusted items stay
+    // pending so they are evaluated in their own untrusted turn without escalating a user turn.
+    const pendingIds = this.getPendingInboxItems(payload.threadId)
+      .filter((item) => item.trustLevel !== "untrusted")
+      .map((item) => item.id);
 
     // Prepare delivery gate BEFORE enqueueing SendPrompt so SessionManager waits for DeliverInboxBatch
     let resolveDelivery!: () => void;
@@ -317,6 +346,7 @@ export class InboxScheduler {
         this.turnDeliveryPromises.delete(turnId);
       }
       this.priorityDirectiveByTurn.delete(turnId);
+      this.schedulerManagedTurns.delete(turnId);
       throw err;
     }
   }
@@ -326,10 +356,6 @@ export class InboxScheduler {
     return Object.values(state.inboxItems)
       .filter((item) => item.threadId === threadId && item.status === "pending")
       .sort((a, b) => a.createdSeq - b.createdSeq);
-  }
-
-  private getPendingInboxIds(threadId: string): string[] {
-    return this.getPendingInboxItems(threadId).map((item) => item.id);
   }
 
   private clearDebounceTimer(threadId: string): void {
@@ -378,9 +404,12 @@ export class InboxScheduler {
       return;
     }
 
-    // Drain any queued user message first (no debounce)
+    // Drain any queued user message first (no debounce), respecting daemon drain phase
     const queue = this.queuedUserPrompts.get(threadId);
     if (queue && queue.length > 0) {
+      if (this.canDispatchAutonomousTurn && !this.canDispatchAutonomousTurn()) {
+        return;
+      }
       const next = queue.shift();
       if (queue.length === 0) {
         this.queuedUserPrompts.delete(threadId);
@@ -521,6 +550,7 @@ export class InboxScheduler {
       const trustLevel: TrustLevel = pending.some((item) => item.trustLevel === "untrusted")
         ? "untrusted"
         : "trusted";
+      this.schedulerManagedTurns.add(turnId);
 
       const summaryPrompt = [
         `[Inbox Batch: ${pending.length} notification(s)]`,
