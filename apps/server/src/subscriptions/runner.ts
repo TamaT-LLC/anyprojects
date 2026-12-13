@@ -682,11 +682,13 @@ export class SubscriptionRunner {
       });
       if (generation !== this.slack.generation) {
         socket.close();
+        this.scheduleSlackReconnectIfNeeded();
         return;
       }
       const envBotUserId = this.env[SLACK_BOT_USER_ID_ENV]?.trim() || null;
       const botToken = this.env[SLACK_BOT_TOKEN_ENV]?.trim() || null;
-      const socketResolved = socket.botUserIdResolved === true || socket.botUserId !== undefined;
+      const socketResolved =
+        socket.botUserIdResolved === true || typeof socket.botUserId === "string";
       const botUserId =
         envBotUserId ??
         (socketResolved
@@ -696,27 +698,37 @@ export class SubscriptionRunner {
             : null);
       if (generation !== this.slack.generation) {
         socket.close();
+        this.scheduleSlackReconnectIfNeeded();
         return;
       }
       if (closedDuringSetup) {
-        if (
-          !this.stopped &&
-          !this.deps.isSafeMode() &&
-          this.enabledSlackSubscriptions().length > 0
-        ) {
-          this.scheduleSlackReconnect();
-        }
+        this.scheduleSlackReconnectIfNeeded();
         return;
       }
       this.slack.socket = socket;
       this.slack.botUserId = botUserId;
       this.slack.attempt = 0;
       await this.reportSlackError(null);
+      if (generation !== this.slack.generation) {
+        this.scheduleSlackReconnectIfNeeded();
+      }
     } catch (err) {
       if (generation !== this.slack.generation) {
+        this.scheduleSlackReconnectIfNeeded();
         return;
       }
       await this.reportSlackError(`Slack connection failed: ${errorMessage(err)}`);
+      this.scheduleSlackReconnect();
+    }
+  }
+
+  private scheduleSlackReconnectIfNeeded(): void {
+    if (
+      !this.stopped &&
+      !this.deps.isSafeMode() &&
+      !this.slack.socket &&
+      this.enabledSlackSubscriptions().length > 0
+    ) {
       this.scheduleSlackReconnect();
     }
   }

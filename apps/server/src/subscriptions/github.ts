@@ -322,6 +322,17 @@ async function commentEvents(
       `comment pagination exceeded ${MAX_COMMENT_PAGES} pages before reaching cursor boundary`,
     );
   }
+  const seenPageIds = new Set<number>();
+  for (const pageIds of pageRowIds.slice(0, MAX_COMMENT_PAGES)) {
+    for (const id of pageIds) {
+      if (seenPageIds.has(id)) {
+        throw new Error(
+          "comment pagination returned duplicate ids across pages; retrying next poll",
+        );
+      }
+      seenPageIds.add(id);
+    }
+  }
   if (pageRowIds.length > 1) {
     const laterIds = new Set<number>();
     for (let pageIndex = pageRowIds.length - 1; pageIndex >= 1; pageIndex -= 1) {
