@@ -173,6 +173,51 @@ export function shouldClearContextEntryDraftOnAck(
   return current.title === submitted.title && current.body === submitted.body;
 }
 
+export function isGoalDraftDirty(
+  draft: GoalDraftState | undefined,
+  canonicalSections: readonly SharedContextSection[] | undefined,
+): boolean {
+  if (!draft) {
+    return false;
+  }
+  const primary = canonicalSections?.[0];
+  const canonicalHeading = primary?.heading ?? "Project Goal";
+  const canonicalBody = primary?.body ?? "";
+  return draft.heading !== canonicalHeading || draft.body !== canonicalBody;
+}
+
+export function isArchNewSectionDraftDirty(draft: ArchNewSectionDraftState | undefined): boolean {
+  if (!draft) {
+    return false;
+  }
+  return (
+    draft.heading.trim().length > 0 ||
+    draft.sectionId.trim().length > 0 ||
+    draft.body.trim().length > 0
+  );
+}
+
+export function isArchEditSectionDraftDirty(
+  draft: ArchEditSectionDraftState | undefined,
+  canonicalSections: readonly SharedContextSection[] | undefined,
+): boolean {
+  if (!draft) {
+    return false;
+  }
+  const orig = canonicalSections?.find((s) => s.sectionId === draft.sectionId);
+  if (!orig) {
+    return draft.heading.trim().length > 0 || draft.body.trim().length > 0;
+  }
+  return draft.heading !== orig.heading || draft.body !== orig.body;
+}
+
+export function isContextEntryDraftDirty(draft: ContextEntryDraftState | undefined): boolean {
+  if (!draft) {
+    return false;
+  }
+  return draft.title.trim().length > 0 || draft.body.trim().length > 0;
+}
+
 export interface SharedContextPanelProps {
   readonly projectId?: string | undefined;
   readonly projectName?: string | undefined;
@@ -403,19 +448,18 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
 
   const hasUnsavedDraftForDoc = (docName: SharedContextDocName): boolean => {
     if (docName === "goal") {
-      return editingGoal();
+      const rawGoal = props.onGoalDraftChange
+        ? props.goalDraft
+        : localGoalDraftsByProject()[activeProjectKey()];
+      return isGoalDraftDirty(rawGoal, goalDoc()?.sections);
     }
     if (docName === "architecture") {
-      const n = currentArchNewDraft();
-      const hasNew =
-        n.open ||
-        n.heading.trim().length > 0 ||
-        n.body.trim().length > 0 ||
-        n.sectionId.trim().length > 0;
-      return hasNew || currentArchEditDraft() !== undefined;
+      return (
+        isArchNewSectionDraftDirty(currentArchNewDraft()) ||
+        isArchEditSectionDraftDirty(currentArchEditDraft(), archDoc()?.sections)
+      );
     }
-    const entry = getEntryDraft(docName);
-    return entry.title.trim().length > 0 || entry.body.trim().length > 0;
+    return isContextEntryDraftDirty(getEntryDraft(docName));
   };
 
   const decisionsEntries = createMemo(() =>

@@ -545,3 +545,39 @@ export function stripLeadingSlashCommandBody(input: string): string {
   }
   return trimmedStart.slice(cursor).trimStart();
 }
+
+/**
+ * Returns a live argument validation error for an exact slash command once the user
+ * has entered non-empty arguments (ignoring incomplete "Usage: ..." states while typing).
+ */
+export function getLiveSlashValidationError(input: string): string | null {
+  const trimmed = input.trim();
+  const matched = matchLeadingSlashCommand(trimmed);
+  if (!matched || !matched.isExact) {
+    return null;
+  }
+  const rest = trimmed.slice(matched.token.length).trim();
+  if (rest.length === 0) {
+    return null;
+  }
+  const parsed = parseSlashCommand(trimmed);
+  if (parsed.kind === "error" && !/^Usage:/i.test(parsed.message)) {
+    return parsed.message;
+  }
+  if (matched.hint.command === "/arena") {
+    const enginesTok = readNextToken(trimmed, matched.token.length);
+    if (enginesTok) {
+      const seen = new Set<EngineId>();
+      for (const rawPart of enginesTok.token.split(",")) {
+        const normalized = normalizeEngineToken(rawPart);
+        if (normalized) {
+          if (seen.has(normalized)) {
+            return `Duplicate engine "${normalized}" in /arena list. Use distinct engines (e.g. /arena claude,codex <prompt>).`;
+          }
+          seen.add(normalized);
+        }
+      }
+    }
+  }
+  return null;
+}

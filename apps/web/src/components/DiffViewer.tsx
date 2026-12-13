@@ -44,6 +44,23 @@ export function shouldClearPrDraftOnAck(
   );
 }
 
+export function isPrDraftDirty(
+  draft: PullRequestDraftState | undefined,
+  defaultBaseBranch: string,
+): boolean {
+  if (!draft) {
+    return false;
+  }
+  const baseTrimmed = draft.baseBranch.trim();
+  const baseChanged = baseTrimmed.length > 0 && baseTrimmed !== defaultBaseBranch;
+  return (
+    draft.title.trim().length > 0 ||
+    draft.body.trim().length > 0 ||
+    baseChanged ||
+    draft.draft === true
+  );
+}
+
 export interface CreatePullRequestFormInput {
   readonly title: string;
   readonly body: string;

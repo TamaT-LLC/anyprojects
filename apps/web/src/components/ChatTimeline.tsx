@@ -24,6 +24,7 @@ import {
   Switch,
 } from "solid-js";
 import {
+  getLiveSlashValidationError,
   matchLeadingSlashCommand,
   parseSlashCommand,
   SLASH_COMMAND_HINTS,
@@ -458,6 +459,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
     const m = leadingSlashMatch();
     return m && !m.isExact ? m.hint : null;
   });
+  const liveSlashValidationError = createMemo(() => getLiveSlashValidationError(draft()));
+  const displayedSlashError = createMemo(() => slashError() ?? liveSlashValidationError());
 
   const composerModeSummary = createMemo<{
     readonly label: string;
@@ -465,6 +468,12 @@ export function ChatTimeline(props: ChatTimelineProps) {
   } | null>(() => {
     const exact = exactSlashHint();
     if (exact) {
+      if (liveSlashValidationError()) {
+        return {
+          label: `Invalid ${exact.command} args`,
+          badgeClass: "border-amber-500/50 bg-amber-500/20 text-amber-200",
+        };
+      }
       switch (exact.command) {
         case "/ask":
           return {
@@ -770,7 +779,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
       </Show>
 
       {/* Center Header */}
-      <header class="flex h-12 shrink-0 items-center justify-between border-b border-zinc-800/90 px-4">
+      <header class="@container/header flex h-12 shrink-0 items-center justify-between gap-3 border-b border-zinc-800/90 px-4">
         <Show
           when={props.thread}
           fallback={
@@ -781,33 +790,40 @@ export function ChatTimeline(props: ChatTimelineProps) {
         >
           {(t) => (
             <>
-              <div class="flex min-w-0 items-center gap-2">
+              <div class="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
                 <Show when={props.projectName}>
                   {(projName) => (
                     <span
                       data-header-project-name="true"
-                      class="hidden shrink-0 items-center gap-1.5 text-[12.5px] font-medium text-zinc-400 sm:inline-flex"
+                      class="hidden shrink-0 items-center gap-1.5 text-[12.5px] font-medium text-zinc-400 @2xl/header:inline-flex"
                     >
-                      <span class="max-w-[160px] truncate text-zinc-300">{projName()}</span>
+                      <span class="max-w-[140px] truncate text-zinc-300">{projName()}</span>
                       <span class="text-zinc-600">/</span>
                     </span>
                   )}
                 </Show>
-                <h1 class="truncate text-[13.5px] font-semibold text-zinc-100">{t().title}</h1>
+                <h1
+                  title={t().title}
+                  class="min-w-[84px] truncate text-[13.5px] font-semibold text-zinc-100"
+                >
+                  {t().title}
+                </h1>
                 <Show when={props.worktreeBranch}>
                   {(branch) => (
                     <span
                       title={`Worktree branch: ${branch()}`}
-                      class="hidden shrink-0 rounded border border-zinc-700/80 bg-zinc-900/90 px-1.5 py-0.5 font-mono text-[11px] text-zinc-200 lg:inline"
+                      class="hidden shrink-0 rounded border border-zinc-700/80 bg-zinc-900/90 px-1.5 py-0.5 font-mono text-[11px] text-zinc-200 @lg/header:inline"
                     >
-                      ⑂ {formatMiddleTruncate(branch(), 28)}
+                      ⑂ {formatMiddleTruncate(branch(), 22)}
                     </span>
                   )}
                 </Show>
-                <span class="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] uppercase text-zinc-400">
+                <span class="hidden shrink-0 rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] uppercase text-zinc-400 @2xl/header:inline">
                   {t().role}
                 </span>
-                <EngineBadge engine={t().preferredEngine} />
+                <span class="hidden shrink-0 @4xl/header:inline-flex">
+                  <EngineBadge engine={t().preferredEngine} />
+                </span>
                 <Show when={currentEngineCircuitState() !== "closed"}>
                   <Show
                     when={currentEngineCircuitState() === "open"}
@@ -834,7 +850,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                   </span>
                 </Show>
                 <Show when={t().preferredModel || t().preferredEffort}>
-                  <span class="hidden truncate rounded border border-zinc-700/80 bg-zinc-900/90 px-1.5 py-0.5 font-mono text-[11px] text-zinc-200 xl:inline">
+                  <span class="hidden shrink-0 truncate rounded border border-zinc-700/80 bg-zinc-900/90 px-1.5 py-0.5 font-mono text-[11px] text-zinc-200 @4xl/header:inline">
                     {[t().preferredModel, t().preferredEffort].filter(Boolean).join(" · ")}
                   </span>
                 </Show>
@@ -904,13 +920,13 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 </Show>
               </div>
 
-              <div class="flex items-center gap-2">
+              <div class="flex shrink-0 items-center gap-2">
                 <select
                   aria-label="Switch Thread Engine"
                   value={t().preferredEngine}
                   disabled={!props.isConnected}
                   onChange={(ev) => switchThreadEngine(ev.currentTarget.value as EngineId)}
-                  class="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11.5px] text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50"
+                  class="max-w-[140px] rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11.5px] text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50"
                 >
                   <For each={ALL_ENGINE_IDS}>
                     {(id) => <option value={id}>{ENGINE_META[id].label}</option>}
@@ -1160,7 +1176,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
         </section>
 
         <div aria-live="polite" aria-atomic="true" class="mx-auto max-w-3xl">
-          <Show when={slashError()}>
+          <Show when={displayedSlashError()}>
             {(err) => (
               <div
                 data-slash-error="true"

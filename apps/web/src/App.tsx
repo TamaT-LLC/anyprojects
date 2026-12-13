@@ -21,6 +21,7 @@ import {
 import {
   buildPullRequestDraftKey,
   type CreatePullRequestFormInput,
+  isPrDraftDirty,
   type PullRequestDraftState,
   shouldClearPrDraftOnAck,
 } from "./components/DiffViewer.js";
@@ -43,6 +44,10 @@ import {
   buildContextEntryDraftKey,
   type ContextEntryDraftState,
   type GoalDraftState,
+  isArchEditSectionDraftDirty,
+  isArchNewSectionDraftDirty,
+  isContextEntryDraftDirty,
+  isGoalDraftDirty,
   type ReplaceContextSectionInput,
   shouldClearArchEditSectionDraftOnAck,
   shouldClearArchNewSectionDraftOnAck,
@@ -375,36 +380,24 @@ export function App() {
   };
 
   const hasUnsavedContextDraft = createMemo(() => {
-    const goal = currentGoalDraft();
-    if (goal?.editing) {
+    if (isGoalDraftDirty(currentGoalDraft(), store.state.sharedContext.docs.goal?.sections)) {
       return true;
     }
-    const archNew = currentArchNewDraft();
+    if (isArchNewSectionDraftDirty(currentArchNewDraft())) {
+      return true;
+    }
     if (
-      archNew &&
-      (archNew.open ||
-        archNew.heading.trim().length > 0 ||
-        archNew.body.trim().length > 0 ||
-        archNew.sectionId.trim().length > 0)
+      isArchEditSectionDraftDirty(
+        currentArchEditDraft(),
+        store.state.sharedContext.docs.architecture?.sections,
+      )
     ) {
       return true;
     }
-    if (currentArchEditDraft() !== undefined) {
-      return true;
-    }
     const entries = currentEntryDraftsByDoc();
-    return Boolean(
-      (entries.decisions &&
-        (entries.decisions.title.trim().length > 0 || entries.decisions.body.trim().length > 0)) ||
-        (entries.discoveries &&
-          (entries.discoveries.title.trim().length > 0 ||
-            entries.discoveries.body.trim().length > 0)),
+    return (
+      isContextEntryDraftDirty(entries.decisions) || isContextEntryDraftDirty(entries.discoveries)
     );
-  });
-
-  const hasUnsavedPrDraft = createMemo(() => {
-    const pr = currentPrDraft();
-    return Boolean(pr && (pr.title.trim().length > 0 || pr.body.trim().length > 0));
   });
 
   const handleGoalDraftChange = (projectId: string, next: GoalDraftState | null) => {
@@ -679,6 +672,13 @@ export function App() {
     const tid = store.state.selectedThreadId;
     return tid ? store.state.worktrees[tid] : undefined;
   });
+
+  const hasUnsavedPrDraft = createMemo(() =>
+    isPrDraftDirty(
+      currentPrDraft(),
+      selectedWorktree()?.baseBranch ?? primaryRepository()?.defaultBaseBranch ?? "main",
+    ),
+  );
 
   const selectedDiff = createMemo(() => {
     const tid = store.state.selectedThreadId;
