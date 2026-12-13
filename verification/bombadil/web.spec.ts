@@ -23,9 +23,14 @@ type PageSnapshot = {
   readonly hasActiveProject: boolean;
   readonly activeProjectId: string;
   readonly hasActiveThread: boolean;
-  readonly threadTitle: string;
+  readonly accessiblePanels: boolean;
+  readonly canCloseDetails: boolean;
+  readonly hasProjectDialog: boolean;
+  readonly reviewTargetMatches: boolean;
+  readonly reviewingOtherThread: boolean;
   readonly selectedEngine: string;
   readonly threadCount: number;
+  readonly workerCountsMatch: boolean;
   readonly userMessageCount: number;
   readonly assistantMessageCount: number;
   readonly streamingMessageCount: number;
@@ -59,6 +64,9 @@ type PageSnapshot = {
   readonly hasOpenableArena: boolean;
   readonly arenaWorkerColumnCount: number;
   readonly arenaAdopted: boolean;
+  readonly arenaPreviewReady: boolean;
+  readonly previewFramesIsolated: boolean;
+  readonly arenaDecisionOpen: boolean;
   readonly btwChipCount: number;
   readonly remindedCount: number;
   readonly hasSeedReminder: boolean;
@@ -113,9 +121,8 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   ).trim();
   const hasActiveProject = activeProjectId.length > 0;
 
-  const h1 = mainEl?.querySelector("header h1") ?? null;
-  const threadTitle = (h1?.textContent ?? "").trim();
-  const hasActiveThread = threadTitle.length > 0;
+  const activeThreadId = mainEl?.getAttribute("data-thread-id") ?? "";
+  const hasActiveThread = activeThreadId.length > 0;
 
   const engineSelect = doc.querySelector(
     'select[aria-label="Switch Thread Engine"]',
@@ -123,16 +130,31 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   const selectedEngine = (engineSelect?.value ?? "").trim();
 
   const leftAside = asides[0] ?? null;
-  const rightAside = asides[1] ?? null;
+  const rightAside = asides[1]?.hasAttribute("hidden") ? null : (asides[1] ?? null);
+  const canCloseDetails = Boolean(rightAside);
+  const hasProjectDialog = Boolean(doc.querySelector("dialog[open]"));
+  const accessiblePanels = Boolean(
+    (rightAside || doc.querySelector('button[data-open-details][aria-expanded="false"]')) &&
+      (!leftAside?.hasAttribute("hidden") ||
+        doc.querySelector('button[aria-label="Toggle projects"]:not([hidden])')) &&
+      (!mainEl?.hasAttribute("inert") || rightAside || !leftAside?.hasAttribute("hidden")),
+  );
 
   const threadButtons = leftAside
     ? Array.from(leftAside.querySelectorAll('button[data-thread-item="true"]'))
     : [];
   const threadCount = threadButtons.length;
+  const workerCountsMatch = Array.from(doc.querySelectorAll("[data-project-node]")).every(
+    (node) => {
+      const visibleCount = Number(node.querySelector("[data-worker-count]")?.textContent ?? 0);
+      return (
+        visibleCount ===
+        node.querySelectorAll('section[aria-label="Workers"] [data-thread-item]').length
+      );
+    },
+  );
 
-  const messageCards = mainEl
-    ? Array.from(mainEl.querySelectorAll("div.rounded-xl.border.px-4.py-3"))
-    : [];
+  const messageCards = mainEl ? Array.from(mainEl.querySelectorAll("[data-message-id]")) : [];
 
   let userMessageCount = 0;
   let assistantMessageCount = 0;
@@ -141,21 +163,16 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   let duplicateMessageIdCount = 0;
 
   for (const card of messageCards) {
-    const headerSpans = Array.from(card.querySelectorAll("span"));
-    const roleLabel = (headerSpans[0]?.textContent ?? "").trim();
-    if (roleLabel === "You") {
+    const role = card.getAttribute("data-message-role");
+    if (role === "user") {
       userMessageCount += 1;
-    } else if (roleLabel === "Agent") {
+    } else if (role === "assistant") {
       assistantMessageCount += 1;
     }
-
-    const isStreaming = headerSpans.some((s) => (s.textContent ?? "").trim() === "streaming");
-    if (isStreaming) {
+    if (card.getAttribute("data-message-status") === "streaming") {
       streamingMessageCount += 1;
     }
-
-    const idSpan = card.querySelector("span.font-mono.text-zinc-600");
-    const idText = (idSpan?.textContent ?? "").trim();
+    const idText = card.getAttribute("data-message-id") ?? "";
     if (idText.length > 0) {
       if (seenMessageIds.has(idText)) {
         duplicateMessageIdCount += 1;
@@ -223,46 +240,28 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   }
 
   const textarea = mainEl?.querySelector("textarea") as HTMLTextAreaElement | null;
-  const canSendPrompt = Boolean(textarea && !textarea.disabled && isConnected);
+  const canSendPrompt = Boolean(
+    textarea && !textarea.disabled && !mainEl?.hasAttribute("inert") && isConnected,
+  );
 
-  const diffTab = rightAside?.querySelector(
-    'button[role="tab"][aria-label="Diff & PR"]',
-  ) as HTMLButtonElement | null;
-  const tasksTab = rightAside?.querySelector(
-    'button[role="tab"][aria-label="Task Board"]',
-  ) as HTMLButtonElement | null;
-  const contextTab = rightAside?.querySelector(
-    'button[role="tab"][aria-label="Shared Context"]',
-  ) as HTMLButtonElement | null;
-  const subsTab = rightAside?.querySelector(
-    'button[role="tab"][aria-label="Subscriptions"]',
-  ) as HTMLButtonElement | null;
-  const remoteTab = rightAside?.querySelector(
-    'button[role="tab"][aria-label="Remote Access"]',
-  ) as HTMLButtonElement | null;
-
-  let activeRightTab = "inspector";
-  if (tasksTab?.getAttribute("aria-selected") === "true") {
-    activeRightTab = "tasks";
-  } else if (contextTab?.getAttribute("aria-selected") === "true") {
-    activeRightTab = "context";
-  } else if (diffTab?.getAttribute("aria-selected") === "true") {
-    activeRightTab = "diff";
-  } else if (subsTab?.getAttribute("aria-selected") === "true") {
-    activeRightTab = "subs";
-  } else if (remoteTab?.getAttribute("aria-selected") === "true") {
-    activeRightTab = "remote";
-  }
-
+  const activeRightTab = rightAside?.getAttribute("data-panel") ?? "closed";
   const diffSection = rightAside?.querySelector('section[aria-label="Diff and Pull Request"]');
   const hasDiffViewer = Boolean(diffSection);
+  const reviewTarget = diffSection?.getAttribute("data-review-thread-id") ?? "";
+  const targetSelect = rightAside?.querySelector<HTMLSelectElement>(
+    'select[aria-label="Review changes in"]',
+  );
+  const reviewTargetMatches = !diffSection || (targetSelect?.value ?? "") === reviewTarget;
+  const reviewingOtherThread = Boolean(
+    reviewTarget && activeThreadId && reviewTarget !== activeThreadId,
+  );
   const diffLineCount = diffSection ? diffSection.querySelectorAll(".ap-diff-line").length : 0;
   const prLinkCount = diffSection
     ? Array.from(diffSection.querySelectorAll("a[href]")).filter(
         (a) => (a.textContent ?? "").trim() === "Open PR ↗",
       ).length
     : 0;
-  const hasConflictBadge = bodyText.includes("! Conflicts:");
+  const hasConflictBadge = Boolean(doc.querySelector('[aria-label="Worktree conflicts"]'));
 
   const taskBoardSection = rightAside?.querySelector('section[aria-label="Shared Task Board"]');
   const hasTaskBoard = Boolean(taskBoardSection);
@@ -307,6 +306,25 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   const arenaWorkerColumnCount = mainEl
     ? mainEl.querySelectorAll("article[data-arena-worker-id]").length
     : 0;
+  const arenaPreviewReady = Boolean(
+    mainEl?.querySelector('.ap-arena[data-mode="preview"] [data-preview-state="ready"] iframe'),
+  );
+  // Every iframe must stay opaque and unprivileged, including when switching
+  // modes or resizing the inspector. No local app is attached by this harness.
+  const previewFramesIsolated = Array.from(mainEl?.querySelectorAll("iframe") ?? []).every(
+    (frame) => {
+      const src = frame.getAttribute("src");
+      return (
+        Boolean(frame.closest("article[data-arena-worker-id]")) &&
+        frame.getAttribute("sandbox") === "allow-scripts" &&
+        frame.getAttribute("referrerpolicy") === "no-referrer" &&
+        (!src || /^http:\/\/[0-9a-f]{32}\.localhost:\d+\/$/.test(src))
+      );
+    },
+  );
+  const arenaDecisionOpen = Boolean(
+    mainEl?.querySelector("dialog[open] button[data-confirm-arena]"),
+  );
   const arenaAdopted =
     mainEl?.getAttribute("data-arena-status") === "adopted" ||
     arenaButtons.some((btn) => btn.getAttribute("data-arena-status") === "adopted");
@@ -318,9 +336,11 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   const hasRemindLaterControls = Boolean(
     rightAside?.querySelector('section[aria-label="Remind Later"] button[data-remind-preset]'),
   );
-  const pendingFailoverCount = mainEl ? mainEl.querySelectorAll("[data-failover-id]").length : 0;
+  const pendingFailoverCount = rightAside
+    ? rightAside.querySelectorAll("[data-failover-id]").length
+    : 0;
   const hasSeedFailoverBanner = Boolean(
-    mainEl?.querySelector('[data-failover-id="failover-seed-01"]'),
+    rightAside?.querySelector('[data-failover-id="failover-seed-01"]'),
   );
   const pendingFailoverEl = doc.querySelector("[data-pending-failover-ids]");
   const hasPendingFailoverMarker = pendingFailoverEl !== null;
@@ -378,9 +398,14 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     hasActiveProject,
     activeProjectId,
     hasActiveThread,
-    threadTitle,
+    accessiblePanels,
+    canCloseDetails,
+    hasProjectDialog,
+    reviewTargetMatches,
+    reviewingOtherThread,
     selectedEngine,
     threadCount,
+    workerCountsMatch,
     userMessageCount,
     assistantMessageCount,
     streamingMessageCount,
@@ -414,6 +439,9 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     hasOpenableArena,
     arenaWorkerColumnCount,
     arenaAdopted,
+    arenaPreviewReady,
+    previewFramesIsolated,
+    arenaDecisionOpen,
     btwChipCount,
     remindedCount,
     hasSeedReminder,
@@ -490,7 +518,16 @@ const switchEngine = registerCustomAction("switchEngine", async (doc, _win, engi
 const selectThreadByIndex = registerCustomAction(
   "selectThreadByIndex",
   async (doc, _win, index: number) => {
-    const leftAside = doc.querySelector("aside");
+    if (doc.querySelector("main[inert]"))
+      doc
+        .querySelector<HTMLButtonElement>(
+          '#ap-right:not([hidden]) button[aria-label="Close details"]',
+        )
+        ?.click();
+    if (doc.querySelector("#ap-left[hidden]")) {
+      doc.querySelector<HTMLButtonElement>('button[aria-label="Toggle projects"]')?.click();
+    }
+    const leftAside = doc.querySelector("#ap-left:not([hidden])");
     if (!leftAside) {
       return;
     }
@@ -508,7 +545,16 @@ const selectThreadByIndex = registerCustomAction(
 const createWorkerThread = registerCustomAction(
   "createWorkerThread",
   async (doc, _win, title: string) => {
-    const leftAside = doc.querySelector("aside");
+    if (doc.querySelector("main[inert]"))
+      doc
+        .querySelector<HTMLButtonElement>(
+          '#ap-right:not([hidden]) button[aria-label="Close details"]',
+        )
+        ?.click();
+    if (doc.querySelector("#ap-left[hidden]")) {
+      doc.querySelector<HTMLButtonElement>('button[aria-label="Toggle projects"]')?.click();
+    }
+    const leftAside = doc.querySelector("#ap-left:not([hidden])");
     if (!leftAside) {
       return;
     }
@@ -549,22 +595,38 @@ const cancelActiveTurn = registerCustomAction("cancelActiveTurn", async (doc) =>
   stopBtn?.click();
 });
 
+const closeWorkspacePanel = registerCustomAction("closeWorkspacePanel", async (doc) => {
+  const button =
+    doc.querySelector<HTMLButtonElement>('dialog[open] [aria-label="Close new project"]') ??
+    doc.querySelector<HTMLButtonElement>(
+      '#ap-right:not([hidden]) button[aria-label="Close details"]',
+    ) ??
+    doc.querySelector<HTMLButtonElement>(
+      '#ap-left:not([hidden]) button[aria-label="Close projects"]',
+    );
+  button?.click();
+});
+
 const switchRightTab = registerCustomAction("switchRightTab", async (doc, _win, tab: string) => {
-  const ariaLabel =
-    tab === "diff"
-      ? "Diff & PR"
-      : tab === "tasks"
-        ? "Task Board"
-        : tab === "context"
-          ? "Shared Context"
-          : tab === "subs"
-            ? "Subscriptions"
-            : tab === "remote"
-              ? "Remote Access"
-              : "Inspector & Permissions";
-  const btn = doc.querySelector(
-    `button[role="tab"][aria-label="${ariaLabel}"]`,
-  ) as HTMLButtonElement | null;
+  if (doc.querySelector("main[inert]"))
+    doc
+      .querySelector<HTMLButtonElement>(
+        '#ap-left:not([hidden]) button[aria-label="Close projects"]',
+      )
+      ?.click();
+  if (doc.querySelector("#ap-right[hidden]")) {
+    doc.querySelector<HTMLButtonElement>("button[data-open-details]")?.click();
+  }
+  const isSettings =
+    doc.querySelector("#ap-right .ap-panel-tabs")?.getAttribute("data-settings") === "true";
+  if (isSettings !== (tab === "subs" || tab === "remote")) {
+    doc
+      .querySelector<HTMLButtonElement>(
+        '#ap-right button[aria-label="Project settings"],#ap-right button[aria-label="Back to project details"]',
+      )
+      ?.click();
+  }
+  const btn = doc.querySelector<HTMLButtonElement>(`#ap-right #tab-${tab}[role="tab"]`);
   btn?.click();
 });
 
@@ -596,6 +658,11 @@ const toggleTaskBoardView = registerCustomAction(
 const reviewFirstProposal = registerCustomAction(
   "reviewFirstProposal",
   async (doc, _win, decision: string) => {
+    doc
+      .querySelector<HTMLButtonElement>(
+        'section[aria-label="Shared Context"] button[aria-expanded="false"]',
+      )
+      ?.click();
     const queue = doc.querySelector('section[aria-label="Worker Proposals Queue"]');
     if (!queue) {
       return;
@@ -655,7 +722,7 @@ const appendContextEntry = registerCustomAction(
     bodyInput.dispatchEvent(new Event("input", { bubbles: true }));
 
     const submitBtn = Array.from(section.querySelectorAll('button[type="submit"]')).find(
-      (b) => (b.textContent ?? "").trim() === "Append Entry",
+      (b) => (b.textContent ?? "").trim() === "Save note",
     ) as HTMLButtonElement | undefined;
     if (submitBtn && !submitBtn.disabled) {
       submitBtn.click();
@@ -663,16 +730,28 @@ const appendContextEntry = registerCustomAction(
   },
 );
 
+const reviewAnotherThread = registerCustomAction("reviewAnotherThread", async (doc) => {
+  const select = doc.querySelector<HTMLSelectElement>('select[aria-label="Review changes in"]');
+  if (!select || select.options.length < 2) return;
+  select.selectedIndex = (select.selectedIndex + 1) % select.options.length;
+  select.dispatchEvent(new Event("change", { bubbles: true }));
+});
+
 const refreshDiff = registerCustomAction("refreshDiff", async (doc) => {
   const btn = doc.querySelector('button[aria-label="Refresh Diff"]') as HTMLButtonElement | null;
   if (btn && !btn.disabled) {
     btn.click();
   }
+  doc.querySelector<HTMLButtonElement>('button[data-review-file][aria-expanded="false"]')?.click();
 });
 
 const createPullRequest = registerCustomAction(
   "createPullRequest",
   async (doc, _win, title: string) => {
+    doc.querySelector<HTMLElement>("details[data-pr-form]:not([open]) summary")?.click();
+    doc
+      .querySelector<HTMLButtonElement>('button[data-review-file][aria-expanded="false"]')
+      ?.click();
     const titleInput = doc.querySelector('input[aria-label="PR Title"]') as HTMLInputElement | null;
     if (!titleInput || titleInput.disabled) {
       return;
@@ -708,17 +787,66 @@ const createPullRequest = registerCustomAction(
 );
 
 const openFirstArena = registerCustomAction("openFirstArena", async (doc) => {
-  const btn = doc.querySelector(
-    'aside button[data-arena-item]:not([data-arena-status="adopted"]):not([data-arena-status="discarded"])',
-  ) as HTMLButtonElement | null;
+  if (doc.querySelector("main[inert]"))
+    doc
+      .querySelector<HTMLButtonElement>(
+        '#ap-right:not([hidden]) button[aria-label="Close details"]',
+      )
+      ?.click();
+  if (doc.querySelector("#ap-left[hidden]"))
+    doc.querySelector<HTMLButtonElement>('button[aria-label="Toggle projects"]')?.click();
+  const btn =
+    doc.querySelector<HTMLButtonElement>(
+      'aside button[data-arena-item="arena-seed-01"][data-arena-status="ready"]',
+    ) ??
+    doc.querySelector<HTMLButtonElement>(
+      'aside button[data-arena-item]:not([data-arena-status="adopted"]):not([data-arena-status="discarded"])',
+    );
   btn?.click();
 });
 
-const adoptFirstArenaWinner = registerCustomAction("adoptFirstArenaWinner", async (doc) => {
-  const btn = doc.querySelector(
-    "main button[data-arena-adopt]:enabled",
-  ) as HTMLButtonElement | null;
-  btn?.click();
+const switchComparisonMode = registerCustomAction("switchComparisonMode", async (doc) => {
+  const group = doc.querySelector('main fieldset[aria-label="Compare by"]');
+  if (!group) return;
+  const choices = Array.from(group.querySelectorAll<HTMLButtonElement>("button"));
+  const current = choices.findIndex((btn) => btn.getAttribute("aria-pressed") === "true");
+  choices[(current + 1) % choices.length]?.click();
+});
+
+const changePreviewWidth = registerCustomAction("changePreviewWidth", async (doc) => {
+  doc
+    .querySelector<HTMLButtonElement>(
+      'main fieldset[aria-label="Preview width"] button[aria-pressed="false"]',
+    )
+    ?.click();
+  doc
+    .querySelector<HTMLButtonElement>(
+      'main fieldset[aria-label="Switch version"] button[aria-pressed="false"]',
+    )
+    ?.click();
+});
+
+const chooseFirstVersion = registerCustomAction("chooseFirstVersion", async (doc) => {
+  if (
+    doc.querySelector('main[data-arena-view="arena-seed-01"]') &&
+    !doc.querySelector('main [data-preview-state="ready"]')
+  )
+    return;
+  doc.querySelector<HTMLButtonElement>("main button[data-arena-adopt]:enabled")?.click();
+});
+
+const confirmArenaWinner = registerCustomAction("confirmArenaWinner", async (doc) => {
+  doc
+    .querySelector<HTMLButtonElement>(
+      'main dialog[open] button[data-confirm-arena="adopt"]:enabled',
+    )
+    ?.click();
+});
+
+const cancelArenaDecision = registerCustomAction("cancelArenaDecision", async (doc) => {
+  doc
+    .querySelector<HTMLButtonElement>('main dialog[open] button[aria-label="Close dialog"]')
+    ?.click();
 });
 
 const backFromArena = registerCustomAction("backFromArena", async (doc) => {
@@ -729,6 +857,14 @@ const backFromArena = registerCustomAction("backFromArena", async (doc) => {
 });
 
 const wakeFirstReminder = registerCustomAction("wakeFirstReminder", async (doc) => {
+  if (doc.querySelector("main[inert]"))
+    doc
+      .querySelector<HTMLButtonElement>(
+        '#ap-right:not([hidden]) button[aria-label="Close details"]',
+      )
+      ?.click();
+  if (doc.querySelector("#ap-left[hidden]"))
+    doc.querySelector<HTMLButtonElement>('button[aria-label="Toggle projects"]')?.click();
   const btn = doc.querySelector("aside button[data-reminder-wake]") as HTMLButtonElement | null;
   if (btn && !btn.disabled) {
     btn.click();
@@ -749,8 +885,8 @@ const resolveFailoverBanner = registerCustomAction(
   async (doc, _win, action: string) => {
     const selector =
       action === "accept"
-        ? 'main button[data-failover-action="accept"]'
-        : 'main button[data-failover-action="dismiss"]';
+        ? '#ap-right:not([hidden]) button[data-failover-action="accept"]'
+        : '#ap-right:not([hidden]) button[data-failover-action="dismiss"]';
     const btn = doc.querySelector(selector) as HTMLButtonElement | null;
     if (btn && !btn.disabled) {
       btn.click();
@@ -759,6 +895,7 @@ const resolveFailoverBanner = registerCustomAction(
 );
 
 const toggleAutoFailoverSetting = registerCustomAction("toggleAutoFailoverSetting", async (doc) => {
+  doc.querySelector<HTMLButtonElement>('button[aria-label="Project settings"]')?.click();
   const checkbox = doc.querySelector(
     'section[aria-label="Project Settings"] input[aria-label="Auto-failover"]',
   ) as HTMLInputElement | null;
@@ -857,6 +994,7 @@ const pollFirstSubscription = registerCustomAction("pollFirstSubscription", asyn
 const issueDeviceToken = registerCustomAction(
   "issueDeviceToken",
   async (doc, _win, deviceName: string) => {
+    doc.querySelector<HTMLElement>("details.ap-pair:not([open]) summary")?.click();
     const form = doc.querySelector(
       'section[aria-label="Remote Access Panel"] form[aria-label="Pair New Device"]',
     );
@@ -896,6 +1034,7 @@ const revokeExtraDevice = registerCustomAction("revokeExtraDevice", async (doc) 
     'section[aria-label="Paired Devices"] button[data-revoke-device]:not([data-revoke-device="device-seed-01"]):enabled',
   ) as HTMLButtonElement | null;
   btn?.click();
+  doc.querySelector<HTMLButtonElement>("dialog[open] button[data-confirm-action]:enabled")?.click();
 });
 
 const toggleTailscaleServe = registerCustomAction("toggleTailscaleServe", async (doc) => {
@@ -910,6 +1049,7 @@ const beginDaemonDrain = registerCustomAction("beginDaemonDrain", async (doc) =>
     'section[aria-label="Daemon Lifecycle"] button[aria-label="Begin Daemon Drain"]:enabled',
   ) as HTMLButtonElement | null;
   btn?.click();
+  doc.querySelector<HTMLButtonElement>("dialog[open] button[data-confirm-action]:enabled")?.click();
 });
 
 const cancelDaemonDrain = registerCustomAction("cancelDaemonDrain", async (doc) => {
@@ -984,9 +1124,11 @@ const arenaOpenActions = actions(() => [openFirstArena()]).when(
     !pageSnapshot.current.hasArenaView,
 );
 
-const arenaViewActions = actions(() => [adoptFirstArenaWinner(), backFromArena()]).when(
-  () => pageSnapshot.current.isConnected && pageSnapshot.current.hasArenaView,
-);
+const arenaViewActions = actions(() =>
+  pageSnapshot.current.arenaDecisionOpen
+    ? [confirmArenaWinner(), confirmArenaWinner(), cancelArenaDecision()]
+    : [chooseFirstVersion(), switchComparisonMode(), changePreviewWidth(), backFromArena()],
+).when(() => pageSnapshot.current.isConnected && pageSnapshot.current.hasArenaView);
 
 const reminderActions = actions(() => [wakeFirstReminder()]).when(
   () => pageSnapshot.current.isConnected && pageSnapshot.current.remindedCount > 0,
@@ -1091,6 +1233,9 @@ const sharedContextActions = actions(() => [
   appendContextEntry("Phase 3 Verification Decision"),
 ]).when(() => pageSnapshot.current.isConnected && pageSnapshot.current.hasSharedContext);
 
+const reviewThreadActions = actions(() => [reviewAnotherThread()]).when(
+  () => pageSnapshot.current.isConnected && pageSnapshot.current.hasDiffViewer,
+);
 const diffAndPrActions = actions(() => [
   refreshDiff(),
   createPullRequest("feat: verify Shiki diff viewer and PR flow"),
@@ -1101,7 +1246,12 @@ const diffAndPrActions = actions(() => [
     pageSnapshot.current.prLinkCount < 2,
 );
 
+const closePanelActions = actions(() => [closeWorkspacePanel()]).when(
+  () => pageSnapshot.current.canCloseDetails || pageSnapshot.current.hasProjectDialog,
+);
+
 export const workspaceActions = weighted([
+  [42, closePanelActions],
   [44, promptActions],
   [36, btwSlashActions],
   [38, permissionActions],
@@ -1119,6 +1269,7 @@ export const workspaceActions = weighted([
   [32, sharedContextActions],
   [26, openDiffTabActions],
   [26, diffAndPrActions],
+  [24, reviewThreadActions],
   [22, openInspectorTabActions],
   [28, openSubscriptionsTabActions],
   [30, subscriptionsPanelActions],
@@ -1143,9 +1294,15 @@ export const noUnexpectedHttp5xx = always(() => pageSnapshot.current.http5xxCoun
 
 export const threePaneShellIntegrity = always(() =>
   pageSnapshot.current.hasMountedRoot
-    ? pageSnapshot.current.hasThreePanes && !pageSnapshot.current.hasCommandError
+    ? pageSnapshot.current.hasThreePanes &&
+      pageSnapshot.current.accessiblePanels &&
+      !pageSnapshot.current.hasCommandError
     : true,
 );
+
+export const workerCountsMatchSidebar = always(() => pageSnapshot.current.workerCountsMatch);
+
+export const changesMatchReviewSelection = always(() => pageSnapshot.current.reviewTargetMatches);
 
 export const noJavascriptLinks = always(() => pageSnapshot.current.unsafeLinkCount === 0);
 
@@ -1229,6 +1386,10 @@ export const exercisesDiffAndPrTab = eventually(
     pageSnapshot.current.prLinkCount >= 1,
 );
 
+export const exercisesReviewAcrossThreads = eventually(
+  () => pageSnapshot.current.reviewingOtherThread,
+);
+
 export const exercisesTaskBoardTab = eventually(
   () =>
     pageSnapshot.current.hasTaskBoard &&
@@ -1245,6 +1406,12 @@ export const exercisesBtwSlashCommand = eventually(() => pageSnapshot.current.bt
 export const exercisesArenaSplitView = eventually(
   () => pageSnapshot.current.hasArenaView && pageSnapshot.current.arenaWorkerColumnCount >= 2,
 );
+
+export const previewFramesAreIsolated = always(() => pageSnapshot.current.previewFramesIsolated);
+export const exercisesLivePreview = eventually(() => pageSnapshot.current.arenaPreviewReady);
+export const exercisesArenaConfirmation = eventually(() => pageSnapshot.current.arenaDecisionOpen);
+
+export const exercisesArenaAdoption = eventually(() => pageSnapshot.current.arenaAdopted);
 
 export const exercisesReminders = eventually(() => {
   const seedProjectId = pageSnapshot.current.activeProjectId;

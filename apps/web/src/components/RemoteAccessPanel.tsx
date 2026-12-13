@@ -11,6 +11,7 @@ import {
 } from "@anyprojects/contracts";
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { formatConnectionModeLabel, PAIRING_TOKEN_QUERY_PARAM } from "../remote-auth.js";
+import { ConfirmAction } from "./ConfirmationDialog.js";
 
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -136,6 +137,8 @@ export interface RemoteAccessPanelProps {
 }
 
 export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
+  const [revoking, setRevoking] = createSignal<string>();
+  const [pause, setPause] = createSignal(false);
   const [deviceName, setDeviceName] = createSignal("");
   const [scope, setScope] = createSignal<RemoteScope>(DEFAULT_REMOTE_SCOPE);
   const [ttlOptionId, setTtlOptionId] = createSignal(DEFAULT_DEVICE_TTL_OPTION_ID);
@@ -229,35 +232,49 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
           fallback={<p class="text-[11px] text-zinc-500">Tailscale status not reported yet.</p>}
         >
           {(ts) => (
-            <dl class="space-y-1 font-mono text-[11px]">
-              <div class="flex items-center justify-between gap-2">
-                <dt class="text-zinc-500">installed</dt>
-                <dd class={ts().installed ? "text-emerald-300" : "text-rose-300"}>
-                  {ts().installed ? "yes" : "no"}
-                </dd>
-              </div>
-              <div class="flex items-center justify-between gap-2">
-                <dt class="text-zinc-500">running</dt>
-                <dd class={ts().running ? "text-emerald-300" : "text-amber-300"}>
-                  {ts().running ? "yes" : "no"}
-                </dd>
-              </div>
-              <div class="flex items-center justify-between gap-2">
-                <dt class="text-zinc-500">dns name</dt>
-                <dd class="truncate text-zinc-300">{ts().dnsName ?? "—"}</dd>
-              </div>
-              <div class="flex items-center justify-between gap-2">
-                <dt class="text-zinc-500">serve url</dt>
-                <dd class="truncate text-sky-300">{ts().serveUrl ?? "—"}</dd>
-              </div>
-              <Show when={ts().error}>
-                {(err) => (
-                  <div class="rounded border border-rose-500/30 bg-rose-950/40 px-2 py-1 text-[10.5px] text-rose-300 break-words">
-                    {err()}
+            <>
+              <p class="ap-help">
+                {!ts().installed
+                  ? "Install Tailscale on the host to use this connection."
+                  : !ts().running
+                    ? "Start Tailscale on the host to share this workspace."
+                    : serveActive()
+                      ? "Paired devices can connect through Tailscale."
+                      : "Enable Serve to let paired devices connect through Tailscale."}
+              </p>
+              <details class="ap-diagnostics" open={!!ts().error}>
+                <summary>Network details</summary>
+                <dl class="space-y-1 font-mono text-[11px]">
+                  <div class="flex items-center justify-between gap-2">
+                    <dt class="text-zinc-500">installed</dt>
+                    <dd class={ts().installed ? "text-emerald-300" : "text-rose-300"}>
+                      {ts().installed ? "yes" : "no"}
+                    </dd>
                   </div>
-                )}
-              </Show>
-            </dl>
+                  <div class="flex items-center justify-between gap-2">
+                    <dt class="text-zinc-500">running</dt>
+                    <dd class={ts().running ? "text-emerald-300" : "text-amber-300"}>
+                      {ts().running ? "yes" : "no"}
+                    </dd>
+                  </div>
+                  <div class="flex items-center justify-between gap-2">
+                    <dt class="text-zinc-500">dns name</dt>
+                    <dd class="truncate text-zinc-300">{ts().dnsName ?? "—"}</dd>
+                  </div>
+                  <div class="flex items-center justify-between gap-2">
+                    <dt class="text-zinc-500">serve url</dt>
+                    <dd class="truncate text-sky-300">{ts().serveUrl ?? "—"}</dd>
+                  </div>
+                  <Show when={ts().error}>
+                    {(err) => (
+                      <div class="rounded border border-rose-500/30 bg-rose-950/40 px-2 py-1 text-[10.5px] text-rose-300 break-words">
+                        {err()}
+                      </div>
+                    )}
+                  </Show>
+                </dl>
+              </details>
+            </>
           )}
         </Show>
         <button
@@ -274,9 +291,7 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
           {serveActive() ? "Disable Tailscale Serve" : "Enable Tailscale Serve"}
         </button>
         <Show when={!props.canConfigureTailscale}>
-          <p class="text-[10.5px] text-zinc-500">
-            Local-only: configure Serve on the host machine.
-          </p>
+          <p class="text-[10.5px] text-zinc-500">Configure Serve on the host computer.</p>
         </Show>
       </section>
 
@@ -327,59 +342,65 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
 
       {/* Pair new device (local only) */}
       <Show when={props.canIssueDeviceToken}>
-        <form
-          aria-label="Pair New Device"
-          onSubmit={handleIssue}
-          class="space-y-2 rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3"
-        >
-          <span class="block text-[10.5px] font-semibold uppercase tracking-wider text-zinc-300">
-            Pair New Device
-          </span>
-          <input
-            type="text"
-            aria-label="Device Name"
-            placeholder="e.g. iPhone — Takehiro"
-            value={deviceName()}
-            onInput={(ev) => setDeviceName(ev.currentTarget.value)}
-            class={fieldClass}
-          />
-          <fieldset aria-label="Device Scope" class="space-y-1">
-            <For each={REMOTE_SCOPE_OPTIONS}>
-              {(option) => (
-                <label class="flex items-center gap-1.5 text-[11px] text-zinc-300 select-none">
-                  <input
-                    type="radio"
-                    name="remote-device-scope"
-                    aria-label={`Scope: ${option.label}`}
-                    value={option.value}
-                    checked={scope() === option.value}
-                    onChange={() => setScope(option.value)}
-                    class="accent-sky-500"
-                  />
-                  <span class="font-medium">{option.label}</span>
-                  <span class="text-zinc-500">— {option.description}</span>
-                </label>
-              )}
-            </For>
-          </fieldset>
-          <select
-            aria-label="Token Lifetime"
-            value={ttlOptionId()}
-            onChange={(ev) => setTtlOptionId(ev.currentTarget.value)}
-            class={fieldClass}
+        <details class="ap-pair" open={props.pairedDevices.length === 0}>
+          <summary>Pair a device</summary>
+          <form
+            aria-label="Pair New Device"
+            onSubmit={handleIssue}
+            class="space-y-2 rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3"
           >
-            <For each={DEVICE_TTL_OPTIONS}>
-              {(option) => <option value={option.id}>{option.label}</option>}
-            </For>
-          </select>
-          <button
-            type="submit"
-            disabled={!canSubmitPairing()}
-            class="w-full rounded-md bg-sky-600 px-2.5 py-1.5 text-[11.5px] font-semibold text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
-          >
-            Generate Pairing Token
-          </button>
-        </form>
+            <span class="block text-[10.5px] font-semibold uppercase tracking-wider text-zinc-300">
+              Device name
+            </span>
+            <input
+              type="text"
+              aria-label="Device Name"
+              placeholder="e.g. Work phone"
+              value={deviceName()}
+              onInput={(ev) => setDeviceName(ev.currentTarget.value)}
+              class={fieldClass}
+            />
+            <fieldset aria-label="Device Scope" class="space-y-1">
+              <For each={REMOTE_SCOPE_OPTIONS}>
+                {(option) => (
+                  <label class="flex items-center gap-1.5 text-[11px] text-zinc-300 select-none">
+                    <input
+                      type="radio"
+                      name="remote-device-scope"
+                      aria-label={`Scope: ${option.label}`}
+                      value={option.value}
+                      checked={scope() === option.value}
+                      onChange={() => setScope(option.value)}
+                      class="accent-sky-500"
+                    />
+                    <span class="font-medium">{option.label}</span>
+                    <span class="text-zinc-500">— {option.description}</span>
+                  </label>
+                )}
+              </For>
+            </fieldset>
+            <label class="ap-help">
+              Access duration
+              <select
+                aria-label="Token Lifetime"
+                value={ttlOptionId()}
+                onChange={(ev) => setTtlOptionId(ev.currentTarget.value)}
+                class={fieldClass}
+              >
+                <For each={DEVICE_TTL_OPTIONS}>
+                  {(option) => <option value={option.id}>{option.label}</option>}
+                </For>
+              </select>
+            </label>
+            <button
+              type="submit"
+              disabled={!canSubmitPairing()}
+              class="w-full rounded-md bg-sky-600 px-2.5 py-1.5 text-[11.5px] font-semibold text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
+            >
+              Generate Pairing Token
+            </button>
+          </form>
+        </details>
       </Show>
 
       {/* Paired devices */}
@@ -432,10 +453,17 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                         </span>
                       </div>
                     </div>
-                    <div class="space-y-0.5 font-mono text-[10px] text-zinc-500">
-                      <div>token: {device.tokenPrefix}…</div>
-                      <div>last used: {formatTimestamp(device.lastUsedAt, "never")}</div>
-                      <div>expires: {formatTimestamp(device.expiresAt, "never")}</div>
+                    <div class="ap-help">
+                      <div>
+                        {device.lastUsedAt
+                          ? `Last used ${formatTimestamp(device.lastUsedAt, "")}`
+                          : "Never used"}
+                      </div>
+                      <div>
+                        {device.expiresAt
+                          ? `Expires ${formatTimestamp(device.expiresAt, "")}`
+                          : "No expiry"}
+                      </div>
                     </div>
                     <Show when={status() !== "revoked" && props.canRevokeDeviceToken}>
                       <button
@@ -443,11 +471,21 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                         data-revoke-device={device.id}
                         aria-label={`Revoke device ${device.deviceName}`}
                         disabled={!props.isConnected}
-                        onClick={() => props.onRevokeDeviceToken(device.id)}
+                        onClick={() => setRevoking(device.id)}
                         class="w-full rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10.5px] font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
                       >
-                        Revoke
+                        Revoke access
                       </button>
+                      <Show when={revoking() === device.id}>
+                        <ConfirmAction
+                          title={`Revoke access for ${device.deviceName}?`}
+                          description="The device will disconnect and will need a new pairing token to reconnect."
+                          action="Revoke access"
+                          disabled={!props.isConnected || !props.canRevokeDeviceToken}
+                          onClose={() => setRevoking(undefined)}
+                          onConfirm={() => props.onRevokeDeviceToken(device.id)}
+                        />
+                      </Show>
                     </Show>
                   </li>
                 );
@@ -464,7 +502,7 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
       >
         <div class="flex items-center justify-between gap-2">
           <span class="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-300">
-            Daemon
+            Host service
           </span>
           <span
             data-daemon-phase={props.daemonStatus?.phase ?? "unknown"}
@@ -480,7 +518,7 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
             <div class="grid grid-cols-3 gap-1.5 font-mono text-[10.5px] text-zinc-400">
               <span>turns {daemon().activeTurnCount}</span>
               <span>workers {daemon().activeWorkerCount}</span>
-              <span>perms {daemon().pendingPermissionCount}</span>
+              <span>approvals {daemon().pendingPermissionCount}</span>
             </div>
           )}
         </Show>
@@ -490,11 +528,23 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
           disabled={
             !props.isConnected || !props.canBeginDrain || isDraining() || !props.daemonStatus
           }
-          onClick={() => props.onBeginDrain()}
+          onClick={() => setPause(true)}
           class="w-full rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11.5px] font-medium text-amber-200 hover:bg-amber-500/20 disabled:opacity-50"
         >
-          {isDraining() ? "Draining…" : "Drain for Update"}
+          {isDraining() ? "Waiting for active work…" : "Pause new work for an update"}
         </button>
+        <Show when={pause()}>
+          <ConfirmAction
+            title="Pause new work on this host?"
+            description="Active work can finish. All projects will stop accepting new work until you resume."
+            action="Pause new work"
+            disabled={
+              !props.isConnected || !props.canBeginDrain || isDraining() || !props.daemonStatus
+            }
+            onClose={() => setPause(false)}
+            onConfirm={props.onBeginDrain}
+          />
+        </Show>
       </section>
     </section>
   );

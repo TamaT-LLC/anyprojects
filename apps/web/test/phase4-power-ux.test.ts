@@ -12,6 +12,7 @@ import type {
   WorkspaceProjectionSnapshot,
 } from "@anyprojects/contracts";
 import { describe, expect, it, vi } from "vitest";
+import { reviewCautions } from "../src/arena-review.js";
 import {
   buildArenaWorkerEntries,
   compareTurnsNewestFirst,
@@ -1089,6 +1090,21 @@ describe("Phase 4 Arena, Reminders, Circuit Breaker & Failover Store", () => {
       hasAdoptableWorktree: true,
       isWinner: false,
     };
+    expect(reviewCautions(baseStaleEntry, []).map((item) => item.label)).toEqual([
+      "No file changes",
+    ]);
+    expect(reviewCautions({ ...baseStaleEntry, hasActiveTurn: true }, [])).toEqual([]);
+    expect(
+      reviewCautions(
+        {
+          ...baseStaleEntry,
+          thread: { ...baseStaleEntry.thread, conflictThreadIds: ["other"] },
+          latestTurn: { ...baseStaleEntry.latestTurn, status: "interrupted" },
+          diff: { ...baseStaleEntry.diff, truncated: true },
+        },
+        [],
+      ).map((item) => item.label),
+    ).toEqual(["Conflicts detected", "Run interrupted", "Partial diff"]);
     expect(isArenaDiffStale(baseStaleEntry, "t1:completed")).toBe(true);
     expect(isArenaDiffStale(baseStaleEntry)).toBe(true);
     expect(isArenaDiffStale(baseStaleEntry, "t2:completed")).toBe(false);

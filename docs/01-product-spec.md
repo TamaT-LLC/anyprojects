@@ -36,13 +36,14 @@ Coordinator と議論中に思いついた別件の修正や調査を、Coordina
   * ファイル変更を伴わない即答質問用に、Worktree を切らず detached HEAD 参照のみで走る軽量モードを構文レベルで分離して提供する（意図判定に LLM を使わない）。
 
 ### 2.3 `/fork` と Arena（Best-of-N 異種エンジン同時比較）
-同じ前提条件から複数のアプローチや異なるエンジンを競わせ、出力と Diff を見比べて最良のものを採用する機能。
+同じ前提条件から複数のアプローチや異なるエンジンを競わせ、実際の成果物や作業結果を見比べて採用する案を決める機能。
 
 * **単一 `/fork`**: 指定したターン境界の Git Checkpoint Ref と会話時点（`fork_from_seq`）から新しい Worker Thread + Worktree を分岐する。同種エンジンかつ `caps.fork === true` の場合は ACP `session/fork` を fast path として利用し、異種エンジンまたは `fork` 非対応エンジン（Grok 等）では決定的 Rehydration を用いる。
 * **Arena 実行 (`fork_arena`)**:
   * 2〜4個のエンジン（例: `["claude", "codex"]`）に対し、**① 同一 `baseCommit`（Checkpoint Ref）、② 同一タスクプロンプト、③ 同一 `SharedContext` バージョン** を渡して並列実行する（公平性の3条件）。
   * **Worktree セットアップフック**: Worktree には `.env` や `node_modules` が引き継がれないため、Project 設定で `worktreeSetupScript`（例: `.env` シンボリックリンク作成、`pnpm install --offline` 等）を定義でき、Worktree 作成直後に自動実行する。
-  * **採用アクション**: Split Diff View で勝者を選択すると、勝者ブランチをベースへマージ（または PR 作成）し、敗者 Worktree とスレッドを `archived` としてクリーンアップする。
+  * **比較の開始** は会話の **Compare** から、依頼と2〜4個のエンジンを選ぶ。Web 変更のプレビューを依頼する場合、全候補のプロンプトに同じ条件を加える。送信前は編集・キャンセルできる。`/arena` で明示的に指定したプロンプトはそのまま渡す。
+  * **比較・採用** は [成果物の比較](#35-arena-での成果物の比較) で行う。採用時は勝者ブランチをベースにマージするか PR を作成し、他の候補をアーカイブして Worktree を片付ける。
 
 ### 2.4 Reminders（スレッドの一時保留と再浮上）
 * 進行中または確認待ちの Worker スレッドに対し、日時または相対時間（例: 2時間後、翌朝 9:00）を指定して `reminded` 状態へ退避できる。
@@ -55,12 +56,12 @@ Coordinator と議論中に思いついた別件の修正や調査を、Coordina
 
 ### 2.6 Shared Context と Shared Task Board
 * **Shared Context**:
-  * プロジェクト横断で蓄積する構造化ドキュメント（`goal`, `architecture`, `decisions`, `discoveries`）。
+  * プロジェクト内でスレッドをまたいで共有する構造化ドキュメント（`goal`, `architecture`, `decisions`, `discoveries`）。
   * SQLite を正本としてバージョン管理し、全エージェントのターン開始時に差分自動注入されるため、途中でエンジンを切り替えても前提知識が失われない。
   * 必要時はワンクリックでリポジトリ内の `docs/` 等へ一方向エクスポート（PR 用ファイル出力）が可能。
 * **Shared Task Board**:
-  * プロジェクト内の全タスク（`queued` / `in_progress` / `awaiting_permission` / `review` / `merged`）をカンバンおよびリスト形式で可視化。
-  * 各カードに担当エンジンアイコン、進捗要約（最新 `checkpoint`）、**他 Worker との未コミット込みファイル競合バッジ**、Permission 承認ボタン、ワンクリック `gh pr create` ボタンを表示する。
+  * プロジェクト内の全タスク（`queued` / `in_progress` / `review` / `merged` / `cancelled`）をカンバンおよびリスト形式で可視化。
+  * 各カードに担当エンジンアイコン、進捗要約（最新 `checkpoint`）、**他 Worker との未コミット込みファイル競合バッジ**を表示する。担当スレッドの差分と PR 作成画面を開くことができ、承認依頼は Inbox にまとめる。
 
 ### 2.7 Subscriptions（外部イベント駆動の自律トリガー）
 * **対応ソース**:
@@ -74,28 +75,42 @@ Coordinator と議論中に思いついた別件の修正や調査を、Coordina
 
 ---
 
-## 3. 3ペイン・ワークスペース UI 仕様
+## 3. 会話を中心にしたプロジェクト画面
 
-```text
-+-----------------------+----------------------------------------+-----------------------------+
-| Left Pane (240px)     | Center Pane (Flex)                     | Right Pane (340px)          |
-|                       |                                        |                             |
-| [Project Selector v]  | Coordinator Header (Engine/Model/State)| [Task Board] [Context] [Git]|
-|                       |----------------------------------------|-----------------------------|
-| * Coordinator Thread  | Timeline:                              | Permission Tray (Batch OK)  |
-|                       |  [User] Refactor auth middleware...    |-----------------------------|
-| Active Workers (3)    |  [Coordinator] Scoped into 2 tasks...  | In Progress:                |
-|  - [codex] auth-jwt   |  [btwChip: fix typo in login -> Done]  |  +-----------------------+  |
-|  - [grok]  audit-deps |  [Arena Card: claude vs codex]         |  | [codex] auth-jwt      |  |
-|  - [agy]   review-api |                                        |  | ! Conflicts: api-types|  |
-|                       |----------------------------------------|  | [View Diff] [Open PR] |  |
-| Arenas (1)            | Composer (Tiptap Headless):            |  +-----------------------+  |
-| Reminders (2)         |  Supports @file, /btw, /fork,          |                             |
-| Subscriptions (ON)    |  Engine & Effort quick-Overrides       | Review / Completed:         |
-+-----------------------+----------------------------------------+-----------------------------+
-```
+### 3.1 作業を始める
 
-### 主要 UI モード切替
-* **Center Pane — Coordinator / Worker 切替**: 左ペインで任意の Worker をクリックすると Center Pane でその Worker の詳細タイムライン・Tool Call・個別ターミナル出力を閲覧でき、直接追加指示（Steer）も送れる。
-* **Center Pane — Arena Split View**: Arena カードまたは左ペインの Arena 項目を開くと、Center Pane が左右（またはグリッド）に分割され、各エンジンの思考要約・テスト結果・Unified/Split Diff を並列比較し、`[Adopt This Implementation]` ボタンで勝者を確定できる。
-* **Remote View (Tailscale)**: リモートブラウザからデバイスペアリングトークンで接続した場合、既定ロールは **Supervisor Read + Permission Approve/Deny のみ** とし、任意プロンプト送信（フル操作）はペアリング時の明示スコープ許可を要する。
+初回は **Add local repository** または左上の **New** から、デーモンの動作するマシン上の Git リポジトリを登録する。フォルダ名をプロジェクト名の初期値とし、作成時に Coordinator、Worker、ベースブランチを変更できる。作成成功後にそのプロジェクトの **Main chat** を開く。
+
+プロジェクトごとに中心となる会話を1つ置く。初回の例文は下書きに入り、ユーザーが送信するまで作業を開始しない。入力欄の **Commands** から `/btw`、`/ask`、`/fork`、`/arena` を選べる。エンジンの選択、モデルと推論強度の変更、実行中ターンの停止も入力欄にまとめる。
+
+### 3.2 戻ってきたときに見るもの
+
+| 場所 | 表示と操作 |
+| --- | --- |
+| プロジェクト名の下 | 共有目標の見出しから **Context** の Goal を開く。Goal、Architecture、Decisions、Discoveries を横断検索して該当箇所に移動できる。未承認の提案は **Suggested updates** で個別に確認する。 |
+| メイン会話の末尾 | **Progress** で進行中・待機中・レビュー中・完了を確認する。タスクに割り当てられた Worker と Arena 候補は単独作業として重複集計しない。行を選ぶと担当スレッドやタスク一覧に移動する。 |
+| 入力欄の上 | メイン会話では次の操作を一つ提示する。承認、利用枠の引き継ぎ、入力が必要な会話、比較、変更レビュー、共有情報の提案の順に優先する。個別 Worker の会話では、その Worker に関わる承認と引き継ぎを案内する。 |
+| **Inbox** | 人による承認、エンジン引き継ぎ、入力待ち、比較、タスクのレビュー、共有情報への提案をまとめる。Coordinator 内部の `coordinator_inbox` は件数に含めない。承認時は操作の意味、出所、対象の会話、実際の入力を見せる。外部入力は個別に承認する。一括承認は信頼済みの依頼に限り、全件拒否は外部入力を含む。 |
+| 左の **Projects** | プロジェクト、メイン会話、個別 Worker、比較、リマインダー、アーカイブを切り替える。採用済み・破棄済みの比較は **Past comparisons** にまとめる。Worker からはヘッダーの戻るボタンでメイン会話に戻れる。 |
+
+### 3.3 作業の確認と実行管理
+
+* **Tasks** はリストとカンバンを切り替えられる。進行中・選択待ちの Arena は比較単位で1件と数える。各案の状態を調べるときは **Individual tasks** を開く。タスクの依頼はメイン会話の下書きを用意し、既存の下書きがあれば保持する。手動で作成した Worker は自動でタスクにはならない。
+* **Changes** では要約、次の作業、競合と変更範囲を先に確認し、必要なファイルを選んで差分を開く。進捗行の **Changes** から、会話の購読先を変えずに別の Worker の変更を確認できる。対象の選択、競合、差分、PR の作成先と下書きを同じスレッドに揃える。
+* **Settings & status** を開くと、**General** でエンジンや作業環境、**Subscriptions** で外部イベントと定期実行、**Remote access** でペアリングやホストの更新操作を管理できる。Remote Supervisor の操作範囲は `@anyprojects/contracts` に従う。
+
+### 3.4 レイアウトと入力の保持
+
+デスクトップでは左のナビゲーションと会話を表示し、詳細パネルは必要なときに右側に開く。幅 1059px 以下では会話を全幅にし、左右のパネルを一度に片方だけ重ねて表示する。閉じるボタンまたは Escape で戻る。会話をさかのぼっている間は新着で末尾へ移動せず、**Latest** から追従を再開できる。
+
+同一ターンで連続して完了したツール操作は1行にまとめ、開くと各操作の入力が読める。実行中、失敗、中止、メッセージ、別のターンの境界をまたいでまとめない。
+
+同じタブで再読み込みした際は、選択中のプロジェクトとスレッド、会話・共有情報・PR 等の下書きを復元する。ペアリングトークンを保存しない。
+
+### 3.5 Arena での成果物の比較
+
+1. **Comparisons**、進捗行、タスク、または **Inbox** から比較を開く。依頼文を展開すると共通の開始コミットと共有情報の版を確認できる。
+2. **Preview** では実際の静的な成果物を表示する。2案は横並びで、3〜4案は左右の見出しから表示対象を選ぶ。比較領域が 756px 未満のときは A〜D のボタンで1案ずつ切り替える。ページの幅をペインに合わせるか、デスクトップ幅（1280px）とモバイル幅（390px）に固定できる。管理下のインタラクティブなページ同士では、文書の縦方向のスクロール率を同期できる。クリックや入力、ページ内の独立したスクロール領域は同期しない。
+3. Web 成果物がない場合、リモート接続時、採用・破棄後は **Summary** を先に表示する。完了報告、未確認事項、直近ターンのチェックコマンドと実行状態、変更規模を読む。`Ran` はツール実行の完了を表し、テスト結果の判定は行わない。**Code** と会話へのリンクから詳細を調べられる。
+4. ローカルで **Set up a preview** を開くと、各案の会話にプレビュー依頼を下書きできる。既存の静的ビルド、単独で動く `preview.html`、または `preview.png` が利用できる。すでに手元で動かしているアプリは **Local app** に信頼できるループバック URL を明示的に入力する。認証、外部通信、ストレージ等が必要なページは正常に動作しないことがある。比較画面からビルドや開発サーバーを自動起動しない。
+5. **Choose** で選択した案の要約と注意点、適用先と他案の扱いを確認する。変更や実行状態が更新されたら内容を再確認する。マージ・PR 作成・全案破棄はそれぞれ最後に明示的に確定する。各案の会話から **Back to comparison** で戻れる。

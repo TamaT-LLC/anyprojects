@@ -1,4 +1,6 @@
 @import "tailwindcss";
+@import "./arena.css";
+@import "./inspector.css";
 
 @layer base {
   :root {
@@ -55,12 +57,1042 @@
   overflow-x: auto;
 }
 
+.ap-patch {
+  max-height: min(45dvh, 40rem);
+}
+.ap-version-code .ap-patch {
+  max-height: min(45dvh, 18rem);
+}
+.ap-patch:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: -2px;
+}
+
 /* Zero-layout-shift diff line styling (fixed monospace 20px row height) */
 .ap-diff-line {
+  min-width: max-content;
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 20px;
   min-height: 20px;
   tab-size: 2;
   white-space: pre;
+}
+
+/* The conversation owns the remaining width. Side panels stay mounted to retain drafts. */
+.ap-root {
+  --canvas: #17181b;
+  --panel: #111215;
+  --raised: #222428;
+  --line: #ffffff16;
+  --muted: #a4a7af;
+  --blue: #a2d5ff;
+  --measure: 752px;
+  --gutter: clamp(16px, 4cqi, 44px);
+  height: 100dvh;
+  background: var(--canvas);
+  font-size: 14px;
+}
+.ap-root :is(button, summary, select):not(:disabled) {
+  cursor: pointer;
+}
+.ap-root :is(button, summary, a, select, input, textarea):focus-visible {
+  outline: 2px solid #86c6ff;
+  outline-offset: 2px;
+}
+.ap-root svg {
+  flex-shrink: 0;
+  stroke-width: 1.75;
+}
+.ap-root [hidden] {
+  display: none;
+}
+.ap-workspace {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.ap-main,
+.ap-chat,
+.ap-sidebar,
+.ap-inspector {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.ap-sidebar,
+.ap-inspector {
+  flex: none;
+  background: var(--panel);
+  outline: none;
+}
+.ap-sidebar {
+  width: 252px;
+  border-right: 1px solid var(--line);
+}
+.ap-inspector {
+  width: clamp(388px, 32vw, 540px);
+  border-left: 1px solid var(--line);
+}
+.ap-inspector[data-panel="diff"] {
+  width: clamp(405px, 40vw, 780px);
+}
+.ap-main,
+.ap-chat {
+  flex: 1;
+}
+.ap-main {
+  container: workspace / inline-size;
+}
+.ap-icon,
+.ap-small,
+.ap-link,
+.ap-shortcut,
+.ap-inbox,
+.ap-jump,
+.ap-starters button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex: none;
+  position: relative;
+  border-radius: 8px;
+  min-height: 32px;
+  padding: 0 9px;
+  font-size: 13px;
+  font-weight: 500;
+  color: #c5c7cd;
+}
+.ap-icon {
+  width: 32px;
+  padding: 0;
+  color: var(--muted);
+}
+.ap-small,
+.ap-link {
+  min-height: 27px;
+  font-size: 12px;
+  padding: 0 6px;
+}
+.ap-link {
+  color: var(--blue);
+}
+.ap-unsaved {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+.ap-unsaved:not([class*="bg-"]) {
+  background: #f9c65d;
+}
+.ap-icon .ap-unsaved,
+.ap-header .ap-unsaved {
+  position: absolute;
+  top: 3px;
+  right: 2px;
+}
+.ap-header,
+.ap-pane-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  min-height: 56px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+}
+.ap-pane-head {
+  padding-left: 18px;
+}
+.ap-header nav {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+.ap-inbox {
+  border: 1px solid #ffffff1a;
+  margin: 0 4px;
+  gap: 7px;
+}
+.ap-inbox strong {
+  border-radius: 6px;
+  padding: 1px 5px;
+  background: #ffcd721c;
+  color: #ffd397;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.ap-thread-meta {
+  display: flex;
+  gap: 12px;
+  padding: 7px var(--gutter);
+  font-size: 12px;
+  color: #bec1c8;
+  align-items: center;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.ap-thread-meta .ap-link {
+  margin-left: auto;
+}
+.ap-sidebar {
+  font-size: 13px;
+}
+.ap-sidebar footer {
+  border-top: 1px solid var(--line);
+  padding: 10px 12px;
+}
+.ap-sidebar form :is(select, input:not([type="checkbox"]), button) {
+  min-height: 32px;
+  font-size: 12px;
+  border-radius: 6px;
+}
+.ap-sidebar form {
+  margin-bottom: 12px;
+}
+.ap-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 30px;
+  margin: 4px 0;
+  padding-left: 8px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+.ap-folder,
+.ap-thread-row {
+  display: flex;
+  align-items: center;
+  border-radius: 8px;
+  gap: 4px;
+}
+.ap-folder {
+  padding-right: 4px;
+  font-size: 13.5px;
+}
+.ap-folder .ap-icon {
+  background: transparent;
+}
+.ap-threads {
+  padding-left: 7px;
+  margin-left: 15px;
+  border-left: 1px solid #ffffff13;
+}
+.ap-thread-row > [data-thread-item],
+.ap-nav-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  min-height: 35px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  text-align: left;
+  color: #c6c9d0;
+}
+.ap-thread-row > [aria-current="page"],
+.ap-nav-row[aria-current="page"] {
+  background: #89baff1a;
+  color: #cbe5ff;
+}
+.ap-thread-row > [data-thread-item] {
+  flex: 1;
+}
+.ap-subscriptions {
+  border-top: 1px solid var(--line);
+  margin-top: 18px;
+  padding-top: 9px;
+}
+.ap-subscriptions details {
+  padding-left: 24px;
+}
+.ap-nav-row svg {
+  color: var(--muted);
+}
+
+/* Keep the timeline and the composer on one reading column. */
+.ap-history {
+  flex: 1;
+  min-height: 0;
+  padding: 30px var(--gutter) 22px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+.ap-messages,
+.ap-working,
+.ap-work {
+  max-width: var(--measure);
+  margin-inline: auto;
+}
+.ap-messages {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.ap-bubble {
+  max-width: 88%;
+  align-self: flex-end;
+  border-radius: 18px 18px 5px;
+  padding: 6px 16px;
+  background: #2a3039;
+}
+.ap-reply {
+  max-width: 100%;
+}
+.ap-author {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #dddfe4;
+}
+.ap-markdown :is(p, ul, ol, blockquote) {
+  font-size: 15px;
+  line-height: 1.65;
+}
+.ap-markdown pre {
+  max-width: 100%;
+}
+.ap-tool {
+  font-size: 12px;
+  color: var(--muted);
+  border-block: 1px solid var(--line);
+}
+.ap-tool summary,
+.ap-work summary {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 2px;
+  list-style: none;
+}
+.ap-root summary::-webkit-details-marker {
+  display: none;
+}
+.ap-working {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.ap-working span {
+  width: 7px;
+  height: 7px;
+  background: var(--blue);
+  border-radius: 50%;
+}
+.ap-work {
+  border: 1px solid #ffffff1e;
+  background: #ffffff03;
+  border-radius: 14px;
+  margin-top: 22px;
+  font-size: 13px;
+}
+.ap-work summary {
+  padding: 12px 15px;
+}
+.ap-work-row,
+.ap-compare {
+  display: flex;
+  padding: 9px 15px;
+  gap: 10px;
+  align-items: center;
+  border-top: 1px solid var(--line);
+  color: #dde0e5;
+}
+.ap-compare {
+  width: 100%;
+  color: var(--blue);
+}
+.ap-work-row:hover,
+.ap-compare:hover {
+  background: #ffffff05;
+}
+.ap-compare:first-child {
+  border: 0;
+}
+.ap-compare span {
+  color: #e7e8ed;
+}
+.ap-composer-wrap {
+  width: 100%;
+  max-width: calc(var(--measure) + 2 * var(--gutter));
+  margin-inline: auto;
+  padding: 4px var(--gutter) clamp(15px, 3vh, 32px);
+  flex: none;
+  max-height: 60%;
+  overflow-y: auto;
+}
+.ap-chat[data-welcome="true"] {
+  justify-content: center;
+}
+.ap-chat[data-welcome="true"] .ap-history {
+  display: none;
+}
+.ap-chat[data-welcome="true"] .ap-composer-wrap {
+  max-height: 100%;
+  padding-block: 32px clamp(32px, 11vh, 100px);
+}
+.ap-welcome,
+.ap-greeting {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  margin-inline: auto;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.ap-welcome {
+  min-height: 100%;
+  justify-content: center;
+  padding-block: 26px;
+}
+.ap-greeting {
+  margin-bottom: 25px;
+}
+.ap-welcome h2,
+.ap-greeting h2 {
+  font-size: clamp(24px, 4.5cqi, 34px);
+  letter-spacing: -0.038em;
+  line-height: 1.24;
+  font-weight: 550;
+}
+.ap-welcome p,
+.ap-greeting p {
+  color: #b1b3bd;
+  font-size: 14px;
+  max-width: 420px;
+  line-height: 1.6;
+}
+.ap-starters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 9px;
+  margin-top: 16px;
+  justify-content: center;
+}
+.ap-starters button {
+  border: 1px solid #ffffff20;
+  border-radius: 20px;
+  padding: 0 13px;
+  min-height: 34px;
+  font-weight: 400;
+}
+.ap-approval {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  border: 1px solid #f6b95533;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: #f6b9550a;
+  color: #f1d7a6;
+  margin-bottom: 10px;
+  width: 100%;
+  font-size: 13px;
+}
+.ap-approval[data-external="true"] {
+  color: #ffc2b5;
+  background: #fd96710c;
+  border-color: #fd967133;
+}
+.ap-approval:hover {
+  border-color: currentColor;
+}
+.ap-jump {
+  display: flex;
+  margin: 0 auto 8px;
+  background: #303237;
+  border-radius: 20px;
+}
+.ap-model {
+  padding: 10px 0;
+}
+.ap-composer {
+  background: var(--raised);
+  border: 1px solid #ffffff2b;
+  border-radius: 18px;
+  box-shadow: 0 4px 18px #0001;
+}
+.ap-composer:focus-within {
+  border-color: #8dbfea99;
+  box-shadow: 0 0 0 2px #99cfff0d;
+}
+.ap-root .ap-composer textarea {
+  display: block;
+  width: 100%;
+  resize: none;
+  padding: 16px 17px 8px;
+  outline: none;
+  border: none;
+  font-size: 15px;
+  line-height: 1.55;
+  field-sizing: content;
+  min-height: 76px;
+  max-height: 22dvh;
+}
+.ap-composer textarea::placeholder {
+  color: var(--muted);
+}
+.ap-controls {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  padding: 6px 11px 11px;
+}
+.ap-controls .ap-icon {
+  color: #c1c4cd;
+}
+.ap-engine {
+  min-width: 0;
+  position: relative;
+  display: flex;
+  align-items: center;
+  border-radius: 8px;
+  gap: 6px;
+  font-size: 13px;
+  color: #dfe1e6;
+}
+.ap-engine select {
+  min-width: 0;
+  text-overflow: ellipsis;
+  appearance: none;
+  padding: 6px 23px 6px 20px;
+  border-radius: 8px;
+}
+.ap-engine :is(svg, span) {
+  position: absolute;
+  pointer-events: none;
+}
+.ap-engine svg {
+  right: 5px;
+}
+.ap-engine span {
+  left: 8px;
+}
+.ap-config {
+  color: var(--muted);
+  font-size: 12px;
+}
+.ap-send,
+.ap-stop,
+.ap-primary {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  background: var(--blue);
+  color: #12233b;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+}
+.ap-send svg {
+  stroke-width: 2.3;
+}
+.ap-send:disabled {
+  background: #ffffff17;
+  color: #9497a0;
+}
+.ap-stop {
+  background: #e6e8ec;
+}
+.ap-primary {
+  width: auto;
+  border-radius: 10px;
+  padding: 0 16px;
+  height: 38px;
+  font-weight: 550;
+  margin-top: 8px;
+}
+.ap-primary:disabled {
+  opacity: 0.55;
+}
+
+.ap-panel-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--line);
+  gap: 3px;
+}
+.ap-panel-tabs button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  color: #b7bbc4;
+  border-radius: 7px;
+  min-height: 31px;
+  font-size: 12.5px;
+}
+.ap-inspector {
+  overflow-wrap: anywhere;
+}
+.ap-inspector :is(input:not([type="checkbox"]), textarea, select) {
+  min-width: 0;
+  max-width: 100%;
+}
+.ap-inspector [role="tabpanel"] {
+  overscroll-behavior: contain;
+}
+.ap-inspector .text-zinc-500 {
+  color: #a1a1aa;
+}
+.ap-queue {
+  border-radius: 12px;
+  background: var(--raised);
+}
+.ap-queue button {
+  position: relative;
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 12px 40px 12px 14px;
+  font-size: 13px;
+}
+.ap-queue button + button {
+  border-top: 1px solid var(--line);
+}
+.ap-queue button:hover {
+  color: var(--blue);
+}
+.ap-queue span {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+  margin-bottom: 3px;
+}
+.ap-queue button svg {
+  position: absolute;
+  right: 14px;
+  top: calc(50% - 8px);
+}
+.ap-backdrop {
+  position: absolute;
+  inset: 0;
+  background: #0008;
+  z-index: 5;
+}
+@media (max-width: 1059px) {
+  .ap-sidebar,
+  .ap-inspector {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    z-index: 6;
+    box-shadow: 0 12px 42px #0005;
+  }
+  .ap-sidebar {
+    left: 0;
+    width: min(300px, 90%);
+  }
+  .ap-inspector,
+  .ap-inspector[data-panel="diff"] {
+    right: 0;
+    width: min(480px, 100%);
+  }
+  .ap-inspector[data-panel="diff"] {
+    width: min(660px, 100%);
+  }
+}
+@container workspace (max-width: 820px) {
+  .ap-header .ap-shortcut > span:not(.ap-unsaved) {
+    display: none;
+  }
+  .ap-header {
+    padding-inline: 10px;
+  }
+  .ap-shortcut {
+    padding: 0 8px;
+  }
+}
+@container workspace (max-width: 540px) {
+  .ap-shortcut,
+  .ap-config {
+    display: none;
+  }
+  .ap-greeting {
+    gap: 10px;
+    margin-bottom: 20px;
+  }
+  .ap-greeting p {
+    font-size: 13px;
+  }
+  .ap-controls {
+    gap: 0;
+    padding: 5px 8px 9px;
+  }
+  .ap-controls .ap-actions {
+    flex-shrink: 0;
+    gap: 4px;
+  }
+  .ap-work-row,
+  .ap-compare,
+  .ap-work summary {
+    padding: 10px;
+    gap: 6px;
+    font-size: 12px;
+  }
+  .ap-work-row span.text-xs {
+    font-size: 11px;
+  }
+  .ap-root .ap-composer textarea {
+    font-size: 16px;
+  }
+  .ap-starters {
+    gap: 6px;
+  }
+  .ap-starters button {
+    padding: 0 10px;
+    font-size: 12px;
+  }
+  .ap-approval {
+    font-size: 12px;
+    padding: 9px 10px;
+    gap: 6px;
+  }
+  .ap-markdown :is(p, ul, ol, blockquote) {
+    font-size: 14px;
+  }
+  .ap-header {
+    gap: 4px;
+  }
+  .ap-thread-meta {
+    gap: 6px;
+  }
+}
+@media (max-width: 425px) {
+  .ap-panel-tabs {
+    padding: 6px;
+  }
+  .ap-panel-tabs button {
+    font-size: 12px;
+    gap: 3px;
+  }
+  .ap-inspector [role="tabpanel"] {
+    padding: 10px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ap-root .animate-pulse {
+    animation: none;
+  }
+  .ap-root * {
+    transition-duration: 0s;
+  }
+}
+
+.ap-review-target {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.ap-review-target span {
+  flex: none;
+}
+.ap-review-target select {
+  flex: 1;
+  background: var(--raised);
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  color: white;
+}
+
+.ap-goal {
+  display: flex;
+  max-width: 100%;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.ap-goal:hover {
+  color: var(--blue);
+}
+.ap-history-content {
+  display: flow-root;
+  min-height: 100%;
+}
+.ap-history-content:has(> .ap-welcome) {
+  display: grid;
+  align-items: center;
+}
+.ap-proposals {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 10px 12px;
+  background: #ffffff05;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font-size: 13px;
+  text-align: left;
+}
+.ap-proposals span:last-child {
+  color: var(--blue);
+}
+.ap-proposals:hover {
+  background: #ffffff09;
+}
+
+.ap-project-dialog {
+  margin: auto;
+  padding: clamp(18px, 4vw, 26px);
+  width: min(492px, calc(100% - 24px));
+  max-height: calc(100dvh - 36px);
+  color: #f4f4f6;
+  background: var(--canvas);
+  border-radius: 20px;
+  border: 1px solid #ffffff26;
+  box-shadow: 0 20px 90px #0006;
+}
+.ap-project-dialog::backdrop {
+  background: #040508ad;
+}
+.ap-project-dialog label {
+  margin: 18px 0 6px;
+  font-size: 13px;
+  display: block;
+  font-weight: 500;
+}
+.ap-project-dialog :is(input, select) {
+  background: var(--panel);
+  border: 1px solid #ffffff24;
+  border-radius: 9px;
+  width: 100%;
+  padding: 9px 11px;
+  color: #eee;
+}
+.ap-project-dialog p {
+  margin-top: 7px;
+  font-size: 13px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.ap-project-dialog [role="alert"] {
+  color: #ffc0bf;
+}
+.ap-project-dialog details {
+  border-top: 1px solid var(--line);
+  margin-top: 20px;
+}
+.ap-project-dialog summary {
+  padding: 16px 2px 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  list-style: none;
+  color: #e5e5e7;
+}
+.ap-project-dialog details[open] svg {
+  transform: rotate(180deg);
+}
+.ap-project-dialog .ap-primary {
+  margin: 0;
+}
+
+/* Interactive states shared across the navigation and project panels. */
+.ap-panel-tabs button span:not(.ap-unsaved) {
+  color: var(--blue);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.ap-tool summary:hover,
+.ap-work summary:hover {
+  color: white;
+}
+.ap-tool:not([open]) summary svg:last-child,
+.ap-work details:not([open]) summary svg:last-child {
+  transform: rotate(-90deg);
+}
+.ap-send:enabled:hover,
+.ap-primary:enabled:hover {
+  background: #c2e5ff;
+}
+:is(
+  .ap-icon,
+  .ap-small,
+  .ap-link,
+  .ap-shortcut,
+  .ap-inbox,
+  .ap-nav-row,
+  .ap-folder,
+  .ap-engine
+):hover,
+:is(.ap-thread-row, .ap-starters, .ap-panel-tabs) button:hover,
+.ap-engine:focus-within {
+  background: #ffffff0c;
+  color: white;
+}
+.ap-header button[aria-pressed="true"],
+.ap-icon[aria-pressed="true"],
+.ap-icon[aria-expanded="true"] {
+  background: #ffffff10;
+  color: #f2f3f6;
+}
+.ap-panel-tabs button[aria-selected="true"] {
+  background: #ffffff10;
+  color: #fbfbfc;
+  font-weight: 550;
+}
+[data-active-project="true"] .ap-folder .ap-icon {
+  color: var(--blue);
+}
+.ap-root button:disabled {
+  cursor: not-allowed;
+}
+@media (max-width: 540px) {
+  .ap-project-dialog summary {
+    flex-wrap: wrap;
+  }
+  .ap-project-dialog summary span + span {
+    order: 3;
+    width: 100%;
+  }
+  .ap-project-dialog summary svg {
+    margin-left: auto;
+  }
+  .ap-project-dialog :is(input, select) {
+    font-size: 16px;
+  }
+}
+.ap-command-label {
+  display: none;
+  font-size: 12px;
+}
+@container workspace (max-width: 369px) {
+  .ap-inbox > span {
+    display: none;
+  }
+}
+@container workspace (min-width: 370px) and (max-width: 619px) {
+  .ap-icon.ap-open-compare {
+    width: auto;
+    padding-inline: 6px;
+  }
+  .ap-open-compare .ap-command-label {
+    display: inline;
+  }
+}
+@container workspace (max-width: 422px) {
+  .ap-controls:has(.ap-stop) .ap-open-compare {
+    width: 38px;
+    padding: 0;
+  }
+  .ap-controls:has(.ap-stop) .ap-command-label {
+    display: none;
+  }
+}
+@container workspace (max-width: 380px) {
+  .ap-engine select {
+    font-size: 12px;
+    padding-inline: 15px 18px;
+  }
+  .ap-engine span {
+    left: 4px;
+  }
+  .ap-engine svg {
+    right: 2px;
+  }
+}
+@container workspace (min-width: 620px) {
+  .ap-icon.ap-command-toggle {
+    width: auto;
+    padding-inline: 9px;
+  }
+  .ap-command-label {
+    display: inline;
+  }
+}
+.ap-inspector [role="tabpanel"] :is(button, select, input:not([type="checkbox"], [type="radio"])) {
+  min-height: 32px;
+}
+.ap-inspector [role="tabpanel"] :is(button, select, textarea, input) {
+  font-size: 13px;
+}
+.ap-inspector [role="tabpanel"] :is(button, select, input, textarea):not(.ap-link) {
+  border-radius: 8px;
+}
+.ap-inspector
+  [role="tabpanel"]
+  :is(input:not([type="checkbox"], [type="radio"]), textarea, select) {
+  padding: 7px 9px;
+}
+.ap-inspector [role="tabpanel"] button[data-batch-approve-trusted],
+.ap-inspector [role="tabpanel"] button[data-batch-deny-all] {
+  font-size: 12px;
+}
+.ap-inspector :is(.text-zinc-600, .text-zinc-500) {
+  color: var(--muted);
+}
+.ap-inspector [data-permission-card] .font-mono {
+  overflow-wrap: anywhere;
+}
+.ap-inspector :is([data-task-id], [data-proposal-id]) {
+  padding: 14px;
+}
+.ap-inspector [data-task-id] .ap-link {
+  font-size: 13px;
+}
+.ap-inspector [data-task-id] select {
+  font-family: inherit;
+}
+.ap-inspector .ap-queue:empty {
+  display: none;
+}
+.ap-arena :is(button, select) {
+  min-height: 31px;
+  font-size: 12px;
+}
+@media (max-width: 650px) {
+  .ap-queue button {
+    min-height: 58px;
+  }
+  .ap-inspector .ap-panel-tabs button {
+    min-height: 36px;
+  }
+  .ap-inspector [role="tabpanel"] :is(button, select, input:not([type="checkbox"], [type="radio"])),
+  .ap-header .ap-icon,
+  .ap-header .ap-inbox,
+  .ap-controls :is(button, select),
+  .ap-arena :is(button, select),
+  .ap-pane-head .ap-icon,
+  .ap-sidebar .ap-nav-row {
+    min-height: 38px;
+  }
+  .ap-header .ap-icon,
+  .ap-controls :where(.ap-icon, .ap-stop, .ap-send),
+  .ap-pane-head .ap-icon {
+    width: 38px;
+  }
+  .ap-inspector [role="tabpanel"] :is(input:not([type="checkbox"], [type="radio"]), textarea),
+  .ap-sidebar form input:not([type="checkbox"]) {
+    font-size: 16px;
+  }
+  .ap-review-target {
+    flex-wrap: wrap;
+  }
+  .ap-review-target select {
+    flex-basis: 100%;
+  }
 }

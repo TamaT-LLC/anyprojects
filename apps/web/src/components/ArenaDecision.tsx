@@ -1,0 +1,107 @@
+import type { ArenaPreviewResult, ToolCallItem } from "@anyprojects/contracts";
+import { createSignal, For, Show } from "solid-js";
+import {
+  type ArenaAdoptionStrategy,
+  type ArenaWorkerEntry,
+  outcome,
+  reviewCautions,
+} from "../arena-review.js";
+import { ConfirmationDialog } from "./ConfirmationDialog.js";
+
+export function ArenaDecision(props: {
+  entry: ArenaWorkerEntry | undefined;
+  discard: boolean;
+  count: number;
+  labelFor: (entry: ArenaWorkerEntry) => string;
+  branch: string | null | undefined;
+  attached: boolean;
+  preview: ArenaPreviewResult | undefined;
+  checks: readonly ToolCallItem[];
+  valid: boolean;
+  onClose: () => void;
+  onConfirm: (strategy: ArenaAdoptionStrategy) => void;
+}) {
+  const [strategy, setStrategy] = createSignal<ArenaAdoptionStrategy>("merge");
+  const predatesRun = () => {
+    const site = props.preview;
+    return (
+      !props.attached &&
+      site &&
+      site.kind !== "unavailable" &&
+      site.modifiedAt < (props.entry?.latestTurn?.startedAt ?? 0)
+    );
+  };
+  const title = () => {
+    if (props.discard) return "Discard this comparison?";
+    const entry = props.entry;
+    return entry ? `Choose ${props.labelFor(entry)}?` : "Version unavailable";
+  };
+  return (
+    <ConfirmationDialog title={title()} onClose={props.onClose}>
+      <Show when={props.discard}>
+        <p>
+          All {props.count} versions will be archived. Their separate workspaces will be removed. No
+          version will be merged.
+        </p>
+      </Show>
+      <Show when={props.entry}>
+        {(entry) => (
+          <>
+            <p class="ap-review-outcome">{outcome(entry())}</p>
+            <For each={reviewCautions(entry(), props.checks)}>
+              {(item) => <p class="ap-caution">{item.detail}</p>}
+            </For>
+            <Show when={props.attached}>
+              <p class="ap-caution">
+                You attached your own preview. Check that it matches this version’s branch.
+              </p>
+            </Show>
+            <Show when={predatesRun()}>
+              <p class="ap-caution">
+                The preview was created before this run. Check the latest changes before proceeding.
+              </p>
+            </Show>
+            <label>
+              How should this version be applied?
+              <select
+                aria-label="Adoption Strategy"
+                value={strategy()}
+                onChange={(ev) => setStrategy(ev.currentTarget.value === "pr" ? "pr" : "merge")}
+              >
+                <option value="merge">Merge into {props.branch || "the base branch"}</option>
+                <option value="pr">Create or update a pull request</option>
+              </select>
+            </label>
+            <p>
+              {strategy() === "merge"
+                ? "This applies the changes to the local base branch."
+                : "This can push the branch and publish a pull request on GitHub."}{" "}
+              The other versions will be archived and their workspaces removed.
+            </p>
+          </>
+        )}
+      </Show>
+      <Show when={!props.valid}>
+        <p role="alert">This comparison changed. Cancel and review it again.</p>
+      </Show>
+      <footer>
+        <button type="button" class="ap-compare-button" onClick={props.onClose}>
+          Cancel
+        </button>
+        <button
+          type="button"
+          class={props.discard ? "ap-danger" : "ap-choose"}
+          data-confirm-arena={props.discard ? "discard" : "adopt"}
+          disabled={!props.valid}
+          onClick={() => props.onConfirm(strategy())}
+        >
+          {props.discard
+            ? "Discard all versions"
+            : strategy() === "merge"
+              ? "Confirm merge"
+              : "Confirm pull request"}
+        </button>
+      </footer>
+    </ConfirmationDialog>
+  );
+}

@@ -32,6 +32,7 @@ import {
   type ThreadWorktreeInfo,
   type Turn,
 } from "@anyprojects/contracts";
+import { ArrowLeft, ArrowUpRight, Settings2, X } from "lucide";
 import {
   createEffect,
   createMemo,
@@ -42,6 +43,7 @@ import {
   Switch,
   untrack,
 } from "solid-js";
+import { type ProjectActivity, THREAD_LABEL } from "../project-activity.js";
 import type { ConnectionStatus } from "../ws-client.js";
 import {
   type CreatePullRequestFormInput,
@@ -54,6 +56,7 @@ import {
   PermissionStatusBadge,
   TurnStatusPill,
 } from "./EngineBadge.js";
+import { Icon } from "./Icon.js";
 import { formatReminderTime } from "./LeftSidebar.js";
 import { type IssueDeviceTokenFormInput, RemoteAccessPanel } from "./RemoteAccessPanel.js";
 import {
@@ -67,13 +70,19 @@ import {
 } from "./SharedContextPanel.js";
 import {
   type CreateSubscriptionInput,
-  countEnabledSubscriptions,
   SubscriptionsPanel,
   UntrustedBadge,
 } from "./SubscriptionsPanel.js";
 import { TaskBoard, type TaskBoardViewMode } from "./TaskBoard.js";
 
-export type RightPaneTab = "inspector" | "tasks" | "context" | "diff" | "subs" | "remote";
+export type RightPaneTab =
+  | "inspector"
+  | "tasks"
+  | "context"
+  | "diff"
+  | "subs"
+  | "remote"
+  | "settings";
 
 export interface PendingPermissionsByTrust {
   readonly untrusted: readonly Permission[];
@@ -104,17 +113,40 @@ export function describeUntrustedPermission(
   subscriptionName: string | undefined,
 ): string {
   const source = subscriptionName
-    ? `External subscription "${subscriptionName}"`
+    ? `"${subscriptionName}"`
     : perm.subscriptionId
       ? "An external subscription"
       : "An untrusted turn";
   switch (perm.origin) {
     case "mcp_spawn_worker":
-      return `${source} asked the Coordinator to spawn a new worker. Nothing runs until a human explicitly approves.`;
+      return `${source} requested a new worker. It starts only after a person explicitly approves.`;
     case "mcp_fork_arena":
-      return `${source} asked the Coordinator to fork an arena. Nothing runs until a human explicitly approves.`;
+      return `${source} requested a comparison. It starts only after a person explicitly approves.`;
     default:
-      return `${source} triggered ${perm.toolName}. Review the request carefully before approving.`;
+      return `${source} requested ${perm.toolName}. Check the full request before approving.`;
+  }
+}
+
+export function permissionPrompt(
+  perm: Pick<Permission, "origin" | "toolKind" | "toolName">,
+): string {
+  if (perm.origin === "mcp_spawn_worker") return "Start a new worker?";
+  if (perm.origin === "mcp_fork_arena") return "Start a comparison?";
+  switch (perm.toolKind.toLowerCase()) {
+    case "exec":
+    case "execute":
+      return "Run this command?";
+    case "read":
+      return "Allow this read?";
+    case "edit":
+    case "write":
+      return "Allow these file changes?";
+    case "delete":
+      return "Allow this deletion?";
+    case "fetch":
+      return "Allow this network request?";
+    default:
+      return `Allow ${perm.toolName}?`;
   }
 }
 
@@ -264,6 +296,12 @@ export interface ProjectSettingsUpdateInput {
 }
 
 export interface RightInspectorProps {
+  readonly visible: boolean;
+  readonly onClose: () => void;
+  readonly activity: ProjectActivity;
+  readonly onSelectArena: (id: string) => void;
+  readonly onAcceptFailover: (suggestionId: string, targetEngine?: EngineId) => void;
+  readonly onDismissFailover: (suggestionId: string) => void;
   readonly connectionStatus: ConnectionStatus;
   readonly reconnectAttempt: number;
   readonly wsUrl: string;
@@ -276,12 +314,18 @@ export interface RightInspectorProps {
   readonly permissions: readonly Permission[];
   readonly tasks: readonly TaskItem[];
   readonly sharedContext: SharedContextState;
+  readonly reviewProposals: boolean;
+  readonly onToggleProposals: () => void;
   readonly engineCircuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
   readonly circuitNowMs?: number;
   readonly inboxPendingCount: number;
   readonly autonomousPaused: boolean;
   readonly autonomousTurnsSinceUser: number;
   readonly worktree: ThreadWorktreeInfo | undefined;
+  readonly reviewThread: Thread | undefined;
+  readonly reviewWorktree: ThreadWorktreeInfo | undefined;
+  readonly onOpenThreadDiff: (threadId: string) => void;
+  readonly diffError: string | null | undefined;
   readonly diff: ThreadDiffPayload | undefined;
   readonly diffLoading: boolean;
   readonly conflicts: readonly ThreadConflictInfo[];
@@ -472,12 +516,14 @@ export function RightInspector(props: RightInspectorProps) {
   // Auto-fetch diff when user opens Diff & PR tab on a thread with no cached diff yet
   createEffect(() => {
     const tab = activeTab();
-    const tid = props.selectedThreadId;
+    const tid = props.reviewThread?.id;
     if (
+      props.visible &&
       tab === "diff" &&
       tid &&
       props.isConnected &&
       props.diff === undefined &&
+      !props.diffError &&
       !props.diffLoading
     ) {
       props.onRequestDiff();
@@ -485,9 +531,7 @@ export function RightInspector(props: RightInspectorProps) {
   });
 
   const pendingPermissions = createMemo(() =>
-    props.permissions
-      .filter((p) => p.status === "pending")
-      .sort((a, b) => a.createdAt - b.createdAt),
+    [...props.activity.permissions].sort((a, b) => a.createdAt - b.createdAt),
   );
 
   const pendingByTrust = createMemo(() => partitionPendingPermissionsByTrust(pendingPermissions()));
@@ -498,7 +542,6 @@ export function RightInspector(props: RightInspectorProps) {
   const canEditProjectSettings = () => props.isConnected && isAllowed("UpdateProjectSettings");
 
   const subscriptionsList = (): readonly SubscriptionRecord[] => props.subscriptions ?? [];
-  const enabledSubscriptionCount = createMemo(() => countEnabledSubscriptions(subscriptionsList()));
   const isDaemonDraining = () => props.daemonStatus?.phase === "draining";
 
   const handleBatchResolve = (ids: readonly string[], decision: PermissionDecision) => {
@@ -526,14 +569,6 @@ export function RightInspector(props: RightInspectorProps) {
     return props.conflicts.length > 0 || (t?.conflictThreadIds.length ?? 0) > 0;
   });
 
-  const activeTaskCount = createMemo(
-    () => props.tasks.filter((task) => task.status !== "cancelled").length,
-  );
-
-  const pendingProposalCount = createMemo(
-    () => props.sharedContext.proposals.filter((proposal) => proposal.status === "pending").length,
-  );
-
   const hasUnhealthyCircuit = createMemo(() =>
     ALL_ENGINE_IDS.some(
       (engineId) =>
@@ -542,86 +577,61 @@ export function RightInspector(props: RightInspectorProps) {
     ),
   );
 
-  const handleOpenThreadDiff = (threadId: string) => {
-    props.onSelectThread(threadId);
-    setActiveTab("diff");
+  const reviewConflicts = () => {
+    const t = props.reviewThread;
+    return t ? (props.conflictsByThread[t.id] ?? t.conflictDetails ?? []) : [];
   };
 
   const renderPermissionCard = (perm: Permission) => {
     const threadTitle = () => props.threads[perm.threadId]?.title ?? perm.threadId.slice(-6);
-    const isCurrentThread = () => perm.threadId === props.selectedThreadId;
     const untrusted = isUntrustedPermission(perm);
     const subscriptionName = () =>
       perm.subscriptionId ? props.subscriptionsById?.[perm.subscriptionId]?.name : undefined;
     return (
       <div
+        tabindex="-1"
         data-permission-card={perm.id}
         data-permission-trust={untrusted ? "untrusted" : "trusted"}
-        class={`rounded-xl border p-3 space-y-2.5 ${
-          untrusted
-            ? "border-rose-500/60 bg-rose-950/30 ring-1 ring-rose-500/30"
-            : isCurrentThread()
-              ? "border-amber-500/45 bg-amber-950/25"
-              : "border-amber-500/25 bg-zinc-900/80"
-        }`}
+        class="ap-permission"
       >
+        <header>
+          <strong>{permissionPrompt(perm)}</strong>
+          <Show when={untrusted}>
+            <UntrustedBadge title="External request. Approve individually." />
+          </Show>
+        </header>
         <Show when={untrusted}>
-          <div
-            role="note"
-            data-untrusted-approval-gate="true"
-            class="space-y-1 rounded-lg border border-rose-500/45 bg-rose-500/10 px-2.5 py-2"
-          >
-            <div class="flex items-center gap-1.5">
-              <span class="rounded bg-rose-500/30 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wide text-rose-100">
-                UNTRUSTED APPROVAL GATE
-              </span>
-              <Show when={perm.origin}>
-                {(origin) => <span class="font-mono text-[10px] text-rose-200/90">{origin()}</span>}
-              </Show>
-            </div>
-            <p class="text-[11px] leading-snug text-rose-100/90">
-              {describeUntrustedPermission(perm, subscriptionName())}
-            </p>
-          </div>
+          <p role="note" data-untrusted-approval-gate="true">
+            {describeUntrustedPermission(perm, subscriptionName())}
+          </p>
         </Show>
-        <div class="flex items-start justify-between gap-2">
-          <div class="min-w-0">
-            <div class="flex items-center gap-1.5">
-              <span class="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-200">
-                {perm.toolKind}
-              </span>
-              <span class="truncate font-mono text-[12px] font-semibold text-zinc-100">
-                {perm.toolName}
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={() => props.onSelectThread(perm.threadId)}
-              class="mt-0.5 text-left text-[11px] text-zinc-400 hover:text-sky-300"
-            >
-              Thread: {threadTitle()}
-            </button>
-          </div>
-          <PermissionStatusBadge status={perm.status} />
-        </div>
-
-        <div class="ap-scroll max-h-28 overflow-auto rounded-md border border-zinc-800/80 bg-zinc-950 px-2.5 py-2 font-mono text-[11.5px] leading-relaxed text-zinc-300 break-all">
-          {perm.inputSummary}
-        </div>
-
+        <button
+          type="button"
+          class="ap-permission-source"
+          onClick={() => props.onSelectThread(perm.threadId)}
+        >
+          {threadTitle()} <Icon name={ArrowUpRight} size={14} />
+        </button>
+        <pre class="ap-scroll">{perm.inputSummary || perm.toolName}</pre>
+        <details>
+          <summary>Tool details</summary>
+          <code>{[perm.toolName, perm.toolKind, perm.origin].filter(Boolean).join(" · ")}</code>
+        </details>
         <div class="grid grid-cols-2 gap-2">
           <button
             type="button"
-            aria-label={untrusted ? `Approve untrusted ${perm.toolName}` : undefined}
+            aria-label={
+              untrusted ? `Approve untrusted ${perm.toolName}` : `Approve ${perm.toolName}`
+            }
             disabled={!props.isConnected || !isAllowed("ResolvePermission")}
             onClick={() => props.onResolvePermission(perm.id, "approved")}
-            class="rounded-lg bg-emerald-600 px-3 py-1.5 text-[12px] font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-50"
+            class="rounded-lg bg-emerald-700 px-3 py-1.5 text-[13px] font-semibold text-white transition-colors hover:bg-emerald-600 disabled:opacity-50"
           >
             Approve
           </button>
           <button
             type="button"
-            aria-label={untrusted ? `Deny untrusted ${perm.toolName}` : undefined}
+            aria-label={untrusted ? `Deny untrusted ${perm.toolName}` : `Deny ${perm.toolName}`}
             disabled={!props.isConnected || !isAllowed("ResolvePermission")}
             onClick={() => props.onResolvePermission(perm.id, "denied")}
             class="rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-[12px] font-semibold text-rose-200 transition-colors hover:bg-rose-500/25 disabled:opacity-50"
@@ -635,61 +645,53 @@ export function RightInspector(props: RightInspectorProps) {
 
   const renderPermissionCards = () => (
     <div class="space-y-2.5">
-      <Show when={pendingByTrust().untrusted.length > 0}>
-        <div class="flex items-center justify-between gap-2 px-0.5">
-          <span class="flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-rose-300">
-            <UntrustedBadge title="Triggered by an external subscription" />
-            External triggers ({pendingByTrust().untrusted.length})
-          </span>
-          <span class="font-mono text-[10px] text-rose-300/80">never batch-approved</span>
-        </div>
-        <For each={pendingByTrust().untrusted}>{(perm) => renderPermissionCard(perm)}</For>
-      </Show>
-      <Show when={pendingByTrust().untrusted.length > 0 && pendingByTrust().trusted.length > 0}>
-        <div class="px-0.5 pt-1 text-[10.5px] font-semibold uppercase tracking-wider text-amber-300">
-          Trusted requests ({pendingByTrust().trusted.length})
-        </div>
-      </Show>
+      <For each={pendingByTrust().untrusted}>{(perm) => renderPermissionCard(perm)}</For>
       <For each={pendingByTrust().trusted}>{(perm) => renderPermissionCard(perm)}</For>
     </div>
   );
 
   const renderBatchPermissionControls = () => (
     <Show when={pendingPermissions().length >= 2}>
-      <fieldset
-        aria-label="Batch Permission Controls"
-        class="m-0 grid min-w-0 grid-cols-2 gap-2 rounded-lg border border-zinc-800/80 bg-zinc-900/60 p-2"
-      >
-        <button
-          type="button"
-          data-batch-approve-trusted="true"
-          disabled={!props.isConnected || pendingByTrust().trusted.length === 0}
-          onClick={() =>
-            handleBatchResolve(
-              pendingByTrust().trusted.map((perm) => perm.id),
-              "approved",
-            )
-          }
-          title="Approves only trusted requests; untrusted gates must be approved one by one"
-          class="rounded-md border border-emerald-500/40 bg-emerald-600/20 px-2 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-600/30 disabled:opacity-50"
+      <details class="ap-batch">
+        <summary>Bulk actions</summary>
+        <Show when={pendingByTrust().untrusted.length}>
+          <p>External requests must be approved individually.</p>
+        </Show>
+        <fieldset
+          aria-label="Batch Permission Controls"
+          class="m-0 grid min-w-0 grid-cols-2 gap-2 rounded-lg border border-zinc-800/80 bg-zinc-900/60 p-2"
         >
-          Approve All Trusted ({pendingByTrust().trusted.length})
-        </button>
-        <button
-          type="button"
-          data-batch-deny-all="true"
-          disabled={!props.isConnected || pendingPermissions().length === 0}
-          onClick={() =>
-            handleBatchResolve(
-              pendingPermissions().map((perm) => perm.id),
-              "denied",
-            )
-          }
-          class="rounded-md border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
-        >
-          Deny All ({pendingPermissions().length})
-        </button>
-      </fieldset>
+          <button
+            type="button"
+            data-batch-approve-trusted="true"
+            disabled={!props.isConnected || pendingByTrust().trusted.length === 0}
+            onClick={() =>
+              handleBatchResolve(
+                pendingByTrust().trusted.map((perm) => perm.id),
+                "approved",
+              )
+            }
+            title="Each external request needs its own approval."
+            class="rounded-md border border-emerald-500/40 bg-emerald-600/20 px-2 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-600/30 disabled:opacity-50"
+          >
+            Approve All Trusted ({pendingByTrust().trusted.length})
+          </button>
+          <button
+            type="button"
+            data-batch-deny-all="true"
+            disabled={!props.isConnected || pendingPermissions().length === 0}
+            onClick={() =>
+              handleBatchResolve(
+                pendingPermissions().map((perm) => perm.id),
+                "denied",
+              )
+            }
+            class="rounded-md border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
+          >
+            Deny All ({pendingPermissions().length})
+          </button>
+        </fieldset>
+      </details>
     </Show>
   );
 
@@ -705,183 +707,169 @@ export function RightInspector(props: RightInspectorProps) {
     }
   };
 
-  return (
-    <aside class="flex h-full w-[388px] shrink-0 flex-col border-l border-zinc-800/90 bg-zinc-950">
-      {/* Header with 4-Tab Switcher */}
-      <div class="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-zinc-800/90 px-2.5">
-        <div
-          role="tablist"
-          aria-label="Right Inspector Tabs"
-          class="grid flex-1 grid-cols-6 items-center gap-0.5 rounded-lg bg-zinc-900/90 p-0.5"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab() === "inspector"}
-            aria-label="Inspector & Permissions"
-            onClick={() => setActiveTab("inspector")}
-            class={`flex items-center justify-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium transition-colors ${
-              activeTab() === "inspector"
-                ? "bg-zinc-800 text-zinc-100 shadow-sm"
-                : "text-zinc-400 hover:text-zinc-200"
-            }`}
-          >
-            <span class="truncate">Perms</span>
-            <Show when={pendingPermissions().length > 0}>
-              <span class="rounded-full bg-amber-500/20 px-1 py-0.5 font-mono text-[9.5px] font-semibold text-amber-300">
-                {pendingPermissions().length}
-              </span>
-            </Show>
-            <Show when={hasUnsavedSetupScript()}>
-              <span
-                title="Unsaved project settings draft"
-                class="h-1.5 w-1.5 rounded-full bg-amber-400"
-              />
-            </Show>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab() === "tasks"}
-            aria-label="Task Board"
-            onClick={() => setActiveTab("tasks")}
-            class={`flex items-center justify-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium transition-colors ${
-              activeTab() === "tasks"
-                ? "bg-zinc-800 text-zinc-100 shadow-sm"
-                : "text-zinc-400 hover:text-zinc-200"
-            }`}
-          >
-            <span class="truncate">Tasks</span>
-            <Show when={activeTaskCount() > 0}>
-              <span class="rounded-full bg-sky-500/20 px-1 py-0.5 font-mono text-[9.5px] font-semibold text-sky-300">
-                {activeTaskCount()}
-              </span>
-            </Show>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab() === "context"}
-            aria-label="Shared Context"
-            onClick={() => setActiveTab("context")}
-            class={`flex items-center justify-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium transition-colors ${
-              activeTab() === "context"
-                ? "bg-zinc-800 text-zinc-100 shadow-sm"
-                : "text-zinc-400 hover:text-zinc-200"
-            }`}
-          >
-            <span class="truncate">Context</span>
-            <Show when={props.hasUnsavedContextDraft}>
-              <span
-                title="Unsaved Shared Context draft"
-                class="h-1.5 w-1.5 rounded-full bg-amber-400"
-              />
-            </Show>
-            <Show when={pendingProposalCount() > 0}>
-              <span class="rounded-full bg-amber-500/20 px-1 py-0.5 font-mono text-[9.5px] font-semibold text-amber-300">
-                {pendingProposalCount()}
-              </span>
-            </Show>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab() === "diff"}
-            aria-label="Diff & PR"
-            onClick={() => setActiveTab("diff")}
-            class={`flex items-center justify-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium transition-colors ${
-              activeTab() === "diff"
-                ? "bg-zinc-800 text-zinc-100 shadow-sm"
-                : "text-zinc-400 hover:text-zinc-200"
-            }`}
-          >
-            <span class="truncate">Diff &amp; PR</span>
-            <Show when={props.hasUnsavedPrDraft}>
-              <span
-                title="Unsaved Pull Request draft"
-                class="h-1.5 w-1.5 rounded-full bg-amber-400"
-              />
-            </Show>
-            <Show when={hasConflicts()}>
-              <span
-                title="Worktree conflicts detected"
-                class="h-1.5 w-1.5 rounded-full bg-rose-400"
-              />
-            </Show>
-            <Show when={props.diff && props.diff.files.length > 0}>
-              <span class="rounded-full bg-sky-500/20 px-1 py-0.5 font-mono text-[9.5px] font-semibold text-sky-300">
-                {props.diff?.files.length}
-              </span>
-            </Show>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab() === "subs"}
-            aria-label="Subscriptions"
-            onClick={() => setActiveTab("subs")}
-            class={`flex items-center justify-center gap-1 rounded-md px-1 py-1 text-[11px] font-medium transition-colors ${
-              activeTab() === "subs"
-                ? "bg-zinc-800 text-zinc-100 shadow-sm"
-                : "text-zinc-400 hover:text-zinc-200"
-            }`}
-          >
-            <span class="truncate">Subs</span>
-            <Show when={enabledSubscriptionCount() > 0}>
-              <span class="rounded-full bg-violet-500/20 px-1 py-0.5 font-mono text-[9.5px] font-semibold text-violet-300">
-                {enabledSubscriptionCount()}
-              </span>
-            </Show>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab() === "remote"}
-            aria-label="Remote Access"
-            onClick={() => setActiveTab("remote")}
-            class={`flex items-center justify-center gap-1 rounded-md px-1 py-1 text-[11px] font-medium transition-colors ${
-              activeTab() === "remote"
-                ? "bg-zinc-800 text-zinc-100 shadow-sm"
-                : "text-zinc-400 hover:text-zinc-200"
-            }`}
-          >
-            <span class="truncate">Remote</span>
-            <Show when={isDaemonDraining() || props.issuedDeviceToken}>
-              <span
-                title={isDaemonDraining() ? "Daemon draining" : "Pairing token ready to copy"}
-                class="h-1.5 w-1.5 rounded-full bg-sky-400"
-              />
-            </Show>
-          </button>
-        </div>
-      </div>
+  let scrollPane: HTMLDivElement | undefined;
+  createEffect(() => {
+    // A different tab or project should never inherit the last panel's scroll position.
+    if (activeTab() === "diff") void props.reviewThread?.id;
+    if (activeTab() === "context") void props.reviewProposals;
+    void props.activeProject?.id;
+    if (props.visible && scrollPane) scrollPane.scrollTop = 0;
+  });
 
-      <div class="ap-scroll flex-1 overflow-y-auto p-3.5 space-y-4">
-        <Show when={activeTab() !== "inspector" && pendingPermissions().length > 0}>
-          <div class="flex items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-950/30 px-3 py-2">
-            <span class="text-[11.5px] font-medium text-amber-200">
-              {pendingPermissions().length} approval{pendingPermissions().length === 1 ? "" : "s"}{" "}
-              waiting
-            </span>
+  const projectTabs = [
+    { id: "inspector", label: "Inbox", name: "Inspector & Permissions" },
+    { id: "tasks", label: "Tasks", name: "Task Board" },
+    { id: "context", label: "Context", name: "Shared Context" },
+    { id: "diff", label: "Changes", name: "Diff & PR" },
+  ] as const;
+  const settingsTabs = [
+    { id: "settings", label: "General", name: "General settings" },
+    { id: "subs", label: "Subscriptions", name: "Subscriptions" },
+    { id: "remote", label: "Remote access", name: "Remote Access" },
+  ] as const;
+  const inSettings = () => settingsTabs.some((tab) => tab.id === activeTab());
+  const tabs = (): readonly ((typeof projectTabs)[number] | (typeof settingsTabs)[number])[] =>
+    inSettings() ? settingsTabs : projectTabs;
+  let previousProjectTab: RightPaneTab = "inspector";
+  createEffect(() => {
+    if (!inSettings()) previousProjectTab = activeTab();
+  });
+  const toggleSettings = () => setActiveTab(inSettings() ? previousProjectTab : "settings");
+  const tabKey = (ev: KeyboardEvent, index: number) => {
+    const next =
+      ev.key === "ArrowRight"
+        ? index + 1
+        : ev.key === "ArrowLeft"
+          ? index - 1
+          : ev.key === "Home"
+            ? 0
+            : ev.key === "End"
+              ? tabs().length - 1
+              : null;
+    if (next === null) return;
+    ev.preventDefault();
+    const tab = tabs()[(next + tabs().length) % tabs().length];
+    if (tab) {
+      setActiveTab(tab.id);
+      document.getElementById(`tab-${tab.id}`)?.focus();
+    }
+  };
+  return (
+    <aside
+      id="ap-right"
+      tabindex="-1"
+      hidden={!props.visible}
+      aria-label="Project details"
+      data-panel={activeTab()}
+      class="ap-inspector"
+    >
+      <div class="ap-pane-head">
+        <span class="truncate font-semibold">
+          {inSettings()
+            ? "Settings & status"
+            : activeTab() === "inspector"
+              ? "Project inbox"
+              : tabs().find((t) => t.id === activeTab())?.name}
+        </span>
+        <Show when={activeTab() !== "inspector" && pendingPermissions().length}>
+          <button
+            type="button"
+            class="ap-review-link"
+            onClick={() => setActiveTab("inspector")}
+            title="Review requests in inbox"
+          >
+            {pendingPermissions().length} approval{pendingPermissions().length === 1 ? "" : "s"}
+          </button>
+        </Show>
+        <button
+          type="button"
+          class="ap-icon ml-auto"
+          aria-label={inSettings() ? "Back to project details" : "Project settings"}
+          title={inSettings() ? "Back to project details" : "Settings & status"}
+          onClick={toggleSettings}
+        >
+          <Show when={inSettings()} fallback={<Icon name={Settings2} size={17} />}>
+            <Icon name={ArrowLeft} size={17} />
+          </Show>
+          <Show when={hasUnsavedSetupScript()}>
+            <span class="ap-unsaved" title="Unsaved project settings draft" />
+          </Show>
+        </button>
+        <button
+          type="button"
+          class="ap-icon"
+          aria-label="Close details"
+          title="Close details (Esc)"
+          onClick={props.onClose}
+        >
+          <Icon name={X} size={18} />
+        </button>
+      </div>
+      <div
+        role="tablist"
+        aria-label="Right Inspector Tabs"
+        class="ap-panel-tabs"
+        data-settings={inSettings()}
+      >
+        <For each={tabs()}>
+          {(tab, index) => (
             <button
               type="button"
-              onClick={() => setActiveTab("inspector")}
-              class="shrink-0 rounded-md bg-amber-500/25 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/35"
+              role="tab"
+              id={`tab-${tab.id}`}
+              tabindex={activeTab() === tab.id ? 0 : -1}
+              aria-selected={activeTab() === tab.id}
+              aria-label={tab.label}
+              aria-controls="ap-panel-content"
+              onKeyDown={(ev) => tabKey(ev, index())}
+              onClick={() => setActiveTab(tab.id)}
             >
-              Review now
+              {tab.label}
+              <Show when={tab.id === "inspector" && props.activity.attention}>
+                <span>{props.activity.attention}</span>
+              </Show>
+              <Show when={tab.id === "context" && props.hasUnsavedContextDraft}>
+                <span class="ap-unsaved" title="Unsaved Shared Context draft" />
+              </Show>
+              <Show when={tab.id === "diff" && props.hasUnsavedPrDraft}>
+                <span class="ap-unsaved" title="Unsaved Pull Request draft" />
+              </Show>
+              <Show
+                when={
+                  tab.id === "diff" &&
+                  (reviewConflicts().length || props.reviewThread?.conflictThreadIds.length)
+                }
+              >
+                <span class="ap-unsaved bg-rose-400" title="Worktree conflicts detected" />
+              </Show>
+              <Show when={tab.id === "remote" && (isDaemonDraining() || props.issuedDeviceToken)}>
+                <span
+                  class="ap-unsaved bg-sky-400"
+                  title={isDaemonDraining() ? "Daemon draining" : "Pairing token ready to copy"}
+                />
+              </Show>
             </button>
-          </div>
-        </Show>
-
+          )}
+        </For>
+      </div>
+      <div
+        ref={scrollPane}
+        id="ap-panel-content"
+        role="tabpanel"
+        aria-labelledby={`tab-${activeTab()}`}
+        class="ap-scroll min-h-0 flex-1 overflow-y-auto p-3.5 space-y-4"
+      >
         <Switch>
           <Match when={activeTab() === "tasks"}>
             <TaskBoard
               tasks={props.tasks}
+              comparisons={[...props.activity.ready, ...props.activity.comparing]}
+              onSelectArena={props.onSelectArena}
               threads={props.threads}
               conflictsByThread={props.conflictsByThread}
               prsByThread={props.prsByThread}
               selectedThreadId={props.selectedThreadId}
-              isConnected={props.isConnected}
+              isConnected={props.isConnected && isAllowed("UpdateTaskStatus")}
               viewMode={props.taskViewMode ?? localTaskViewMode()}
               onViewModeChange={(mode) => {
                 if (props.onTaskViewModeChange) {
@@ -902,17 +890,20 @@ export function RightInspector(props: RightInspectorProps) {
               onSelectThread={props.onSelectThread}
               onUpdateTaskStatus={props.onUpdateTaskStatus}
               onOpenCoordinatorForTask={props.onOpenCoordinatorForTask}
-              onOpenThreadDiff={handleOpenThreadDiff}
+              onOpenThreadDiff={props.onOpenThreadDiff}
             />
           </Match>
 
           <Match when={activeTab() === "context"}>
             <SharedContextPanel
+              visible={props.visible}
               projectId={props.activeProject?.id}
               projectName={props.activeProject?.name}
               sharedContext={props.sharedContext}
+              reviewProposals={props.reviewProposals}
+              onToggleProposals={props.onToggleProposals}
               threads={props.threads}
-              isConnected={props.isConnected}
+              isConnected={props.isConnected && isAllowed("ReviewContextProposal")}
               selectedDoc={props.selectedContextDoc ?? localSelectedContextDoc()}
               onSelectedDocChange={(doc) => {
                 if (props.onSelectedContextDocChange) {
@@ -938,19 +929,56 @@ export function RightInspector(props: RightInspectorProps) {
           </Match>
 
           <Match when={activeTab() === "diff"}>
+            <label class="ap-review-target">
+              <span>Review changes in</span>
+              <select
+                aria-label="Review changes in"
+                value={props.reviewThread?.id ?? ""}
+                onChange={(ev) => props.onOpenThreadDiff(ev.currentTarget.value)}
+              >
+                <For each={Array.from(props.activity.byId.values())}>
+                  {(thread) => (
+                    <option value={thread.id} selected={thread.id === props.reviewThread?.id}>
+                      {thread.title} · {ENGINE_META[thread.preferredEngine].label}
+                    </option>
+                  )}
+                </For>
+              </select>
+            </label>
+            <Show
+              when={
+                props.reviewThread?.arenaGroupId &&
+                props.activity.arenaIds.has(props.reviewThread.arenaGroupId) &&
+                props.reviewThread.arenaGroupId
+              }
+            >
+              {(id) => (
+                <button type="button" class="ap-link" onClick={() => props.onSelectArena(id())}>
+                  Compare all versions <Icon name={ArrowUpRight} size={14} />
+                </button>
+              )}
+            </Show>
+            <Show when={props.diffError}>
+              {(message) => (
+                <p role="alert" class="text-sm text-rose-300">
+                  {message()}
+                </p>
+              )}
+            </Show>
             <DiffViewer
               projectId={props.activeProject?.id}
               projectName={props.activeProject?.name}
-              thread={selectedThread()}
-              worktree={props.worktree}
+              thread={props.reviewThread}
+              worktree={props.reviewWorktree}
               diff={props.diff}
               diffLoading={props.diffLoading}
-              conflicts={props.conflicts}
+              conflicts={reviewConflicts()}
               threads={props.threads}
               prs={props.prs}
               defaultBaseBranch={props.defaultBaseBranch}
               isConnected={props.isConnected}
               isCreatingPr={props.isCreatingPr}
+              canCreatePr={isAllowed("CreatePullRequest")}
               prDraft={props.prDraft}
               onPrDraftChange={props.onPrDraftChange}
               onRequestDiff={props.onRequestDiff}
@@ -994,32 +1022,163 @@ export function RightInspector(props: RightInspectorProps) {
           </Match>
 
           <Match when={activeTab() === "inspector"}>
-            {/* Inspector Heading & Thread Conflict Alert */}
-            <div class="flex items-center justify-between px-0.5">
-              <span class="text-[12px] font-semibold tracking-tight text-zinc-100">
-                Permissions &amp; Status
-              </span>
-              <Show when={pendingPermissions().length > 0}>
-                <span class="rounded-full bg-amber-500/20 px-2 py-0.5 font-mono text-[10.5px] font-semibold text-amber-300">
-                  {pendingPermissions().length} pending
-                </span>
-              </Show>
-            </div>
-
-            {/* Priority #1: Pending Approvals surface immediately at top of Perms tab */}
+            <Show when={props.activity.attention === 0 && !pendingPermissions().length}>
+              <div class="py-7 text-center">
+                <h2 class="text-sm font-semibold">Nothing needs your attention</h2>
+                <p class="mt-1 text-xs text-zinc-400">
+                  Approvals and review requests will appear here.
+                </p>
+              </div>
+            </Show>
+            {/* Keep approvals first, with external requests outside batch approval. */}
             <Show when={pendingPermissions().length > 0}>
               <section aria-label="Permission Approval Tray" class="space-y-2.5">
                 <div class="flex items-center justify-between px-0.5">
-                  <span class="text-[10.5px] font-semibold uppercase tracking-wider text-amber-300">
-                    Permission Approval Tray
-                  </span>
-                  <span class="font-mono text-[10px] text-amber-300/90">Action required</span>
+                  <h2 class="text-sm font-semibold text-zinc-100">Approvals</h2>
+                  <span class="text-xs text-amber-200">{pendingPermissions().length} pending</span>
                 </div>
-                {renderBatchPermissionControls()}
                 {renderPermissionCards()}
+                {renderBatchPermissionControls()}
               </section>
             </Show>
 
+            {/* Usage limit Suggestion Banners */}
+            <Show when={props.activity.failovers.length > 0}>
+              <section aria-label="Failover Suggestions" class="space-y-2">
+                <For each={props.activity.failovers}>
+                  {(suggestion) => {
+                    const failedLabel = () => ENGINE_META[suggestion.failedEngine].label;
+                    const targetEngine = () => suggestion.suggestedEngine;
+                    const targetLabel = () => {
+                      const target = targetEngine();
+                      return target ? ENGINE_META[target].label : null;
+                    };
+                    const suggestionThread = () => props.threads[suggestion.threadId];
+                    const suggestionStaleOrArchived = () => {
+                      const th = suggestionThread();
+                      return (
+                        !th ||
+                        th.status === "archived" ||
+                        th.preferredEngine !== suggestion.failedEngine
+                      );
+                    };
+                    const threadTitle = () =>
+                      suggestionThread()?.title ?? suggestion.threadId.slice(-6);
+
+                    return (
+                      <div
+                        tabindex="-1"
+                        data-failover-id={suggestion.id}
+                        data-failover-status={suggestion.status}
+                        class="space-y-3 rounded-xl border border-amber-400/25 bg-amber-500/5 p-3 text-[13px] text-amber-100"
+                      >
+                        <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                          <span class="shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-amber-300">
+                            Usage limit
+                          </span>
+                          <span class="break-words text-zinc-200" title={suggestion.reason}>
+                            <Show
+                              when={targetLabel()}
+                              fallback={`${failedLabel()} paused “${threadTitle()}”. Wait for the limit to reset or choose another engine.`}
+                            >
+                              {(nextEngineLabel) =>
+                                `${failedLabel()} paused “${threadTitle()}”. ${nextEngineLabel()} can continue from the last saved state.`
+                              }
+                            </Show>
+                          </span>
+                        </div>
+
+                        <div class="flex flex-wrap items-center gap-1.5">
+                          <Show when={targetEngine()}>
+                            {(target) => {
+                              const targetBlocked = () =>
+                                resolveEffectiveCircuitState(
+                                  props.engineCircuits[target()],
+                                  props.circuitNowMs,
+                                ) === "open";
+                              return (
+                                <button
+                                  type="button"
+                                  data-failover-action="accept"
+                                  aria-label={`Switch to ${ENGINE_META[target()].label} & Continue`}
+                                  disabled={
+                                    !props.isConnected ||
+                                    !isAllowed("AcceptFailover") ||
+                                    isDaemonDraining() ||
+                                    targetBlocked() ||
+                                    suggestionStaleOrArchived()
+                                  }
+                                  onClick={() => props.onAcceptFailover(suggestion.id, target())}
+                                  class="rounded-md border border-emerald-400/40 bg-sky-700 px-2.5 py-1 text-[11.5px] font-semibold text-white transition-colors hover:bg-sky-600 disabled:opacity-50"
+                                >
+                                  Switch to {ENGINE_META[target()].label} &amp; Continue
+                                </button>
+                              );
+                            }}
+                          </Show>
+                          <button
+                            type="button"
+                            data-failover-action="dismiss"
+                            aria-label="Dismiss Failover"
+                            disabled={!props.isConnected || !isAllowed("DismissFailover")}
+                            onClick={() => props.onDismissFailover(suggestion.id)}
+                            class="rounded-md border border-amber-400/30 bg-amber-500/10 px-2 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/20 disabled:opacity-50"
+                          >
+                            Dismiss
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  }}
+                </For>
+              </section>
+            </Show>
+
+            <div class="ap-queue">
+              <For each={props.activity.waiting}>
+                {(thread) => (
+                  <button type="button" onClick={() => props.onSelectThread(thread.id)}>
+                    <span>{THREAD_LABEL[thread.status]}</span>
+                    {thread.title}
+                    <Icon name={ArrowUpRight} size={16} />
+                  </button>
+                )}
+              </For>
+              <For each={props.activity.ready}>
+                {(arena) => (
+                  <button type="button" onClick={() => props.onSelectArena(arena.id)}>
+                    <span>Compare {arena.workerThreadIds.length} versions</span>
+                    {arena.title}
+                    <Icon name={ArrowUpRight} size={16} />
+                  </button>
+                )}
+              </For>
+              <For each={props.activity.review}>
+                {(task) => (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      task.assignedThreadId && props.activity.byId.has(task.assignedThreadId)
+                        ? props.onOpenThreadDiff(task.assignedThreadId)
+                        : setActiveTab("tasks")
+                    }
+                  >
+                    <span>Ready for review</span>
+                    {task.title}
+                    <Icon name={ArrowUpRight} size={16} />
+                  </button>
+                )}
+              </For>
+              <Show when={props.activity.proposals.length}>
+                {(count) => (
+                  <button type="button" onClick={props.onToggleProposals}>
+                    <span>Shared context</span>Review {count()} proposed{" "}
+                    {count() === 1 ? "update" : "updates"}
+                    <Icon name={ArrowUpRight} size={16} />
+                  </button>
+                )}
+              </Show>
+            </div>
             <Show when={hasConflicts() && selectedThread()}>
               {(t) => (
                 <div class="flex items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-950/30 px-3 py-2">
@@ -1033,7 +1192,7 @@ export function RightInspector(props: RightInspectorProps) {
                   </div>
                   <button
                     type="button"
-                    onClick={() => setActiveTab("diff")}
+                    onClick={() => props.onOpenThreadDiff(t().id)}
                     class="shrink-0 rounded border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 text-[10.5px] font-medium text-rose-200 hover:bg-rose-500/25"
                   >
                     View Diff
@@ -1041,126 +1200,6 @@ export function RightInspector(props: RightInspectorProps) {
                 </div>
               )}
             </Show>
-
-            {/* Connection & Turn Telemetry (compact when connected & idle/completed, auto-expanded when active/abnormal) */}
-            <section class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2">
-              <details
-                class="group"
-                open={
-                  props.connectionStatus !== "connected" ||
-                  props.activeTurn?.status === "requested" ||
-                  props.activeTurn?.status === "dispatched" ||
-                  props.activeTurn?.status === "streaming" ||
-                  props.activeTurn?.status === "failed" ||
-                  props.activeTurn?.status === "interrupted"
-                }
-              >
-                <summary class="flex cursor-pointer list-none items-center justify-between gap-2 select-none">
-                  <span class="flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-300">
-                    <span class="inline-block text-[10px] text-zinc-400 transition-transform group-open:rotate-90">
-                      ▸
-                    </span>
-                    <span>Daemon Sync</span>
-                  </span>
-                  <span
-                    class={`rounded-full border px-2 py-0.5 font-mono text-[10.5px] uppercase ${statusBadgeClass()}`}
-                  >
-                    {props.connectionStatus}
-                    {props.connectionStatus === "reconnecting" && props.reconnectAttempt > 0
-                      ? ` #${props.reconnectAttempt}`
-                      : ""}
-                  </span>
-                </summary>
-
-                <div class="mt-2.5 space-y-1 font-mono text-[11px]">
-                  <div class="flex items-center justify-between gap-2 text-zinc-400">
-                    <span class="text-zinc-500">endpoint</span>
-                    <span class="truncate text-zinc-300">{props.wsUrl}</span>
-                  </div>
-                  <div class="flex items-center justify-between gap-2 text-zinc-400">
-                    <span class="text-zinc-500">epoch</span>
-                    <span class="truncate text-zinc-300">
-                      {props.epoch ? props.epoch.slice(0, 12) : "—"}
-                    </span>
-                  </div>
-                  <div class="flex items-center justify-between gap-2 text-zinc-400">
-                    <span class="text-zinc-500">durable seq</span>
-                    <span class="text-zinc-200">{props.seq}</span>
-                  </div>
-                  <div class="flex items-center justify-between gap-2 text-zinc-400">
-                    <span class="text-zinc-500">inbox pending</span>
-                    <span class={props.inboxPendingCount > 0 ? "text-amber-300" : "text-zinc-300"}>
-                      {props.inboxPendingCount}
-                    </span>
-                  </div>
-                  <div class="flex items-center justify-between gap-2 text-zinc-400">
-                    <span class="text-zinc-500">autonomous</span>
-                    <span class={props.autonomousPaused ? "text-amber-300" : "text-zinc-300"}>
-                      {props.autonomousPaused
-                        ? `paused (${props.autonomousTurnsSinceUser})`
-                        : `${props.autonomousTurnsSinceUser} turns`}
-                    </span>
-                  </div>
-                  <Show when={props.worktree}>
-                    {(wt) => (
-                      <div class="flex items-center justify-between gap-2 text-zinc-400">
-                        <span class="text-zinc-500">worktree</span>
-                        <span class="truncate text-emerald-300/90">
-                          {wt().branchName ?? wt().worktreePath}
-                        </span>
-                      </div>
-                    )}
-                  </Show>
-                </div>
-
-                <Show when={props.connectionStatus !== "connected"}>
-                  <button
-                    type="button"
-                    onClick={props.onReconnect}
-                    class="mt-2.5 w-full rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-[11.5px] font-medium text-zinc-200 hover:bg-zinc-700"
-                  >
-                    Reconnect Now
-                  </button>
-                </Show>
-
-                <Show when={props.activeTurn}>
-                  {(turn) => (
-                    <div class="mt-2.5 border-t border-zinc-800 pt-2.5 space-y-1.5">
-                      <div class="flex items-center justify-between">
-                        <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                          Latest Turn
-                        </span>
-                        <TurnStatusPill status={turn().status} />
-                      </div>
-                      <div class="space-y-1 font-mono text-[11px]">
-                        <div class="flex items-center justify-between gap-2">
-                          <span class="text-zinc-500">trigger</span>
-                          <span class="text-zinc-300">
-                            {turn().triggerKind} ({turn().trustLevel})
-                          </span>
-                        </div>
-                        <Show when={turn().endCheckpointRef || turn().startCheckpointRef}>
-                          <div class="flex items-center justify-between gap-2">
-                            <span class="text-zinc-500">checkpoint</span>
-                            <span class="truncate text-sky-400/90">
-                              {(turn().endCheckpointRef ?? turn().startCheckpointRef ?? "").slice(
-                                -16,
-                              )}
-                            </span>
-                          </div>
-                        </Show>
-                        <Show when={turn().errorDetail}>
-                          <div class="rounded border border-rose-500/30 bg-rose-950/40 px-2 py-1 text-[11px] text-rose-300 break-words">
-                            {turn().errorKind ? `[${turn().errorKind}] ` : ""}
-                            {turn().errorDetail}
-                          </div>
-                        </Show>
-                      </div>
-                    </div>
-                  )}
-                </Show>
-              </details>
-            </section>
 
             {/* Worker Reminder Controls */}
             <Show
@@ -1192,7 +1231,7 @@ export function RightInspector(props: RightInspectorProps) {
                       <button
                         type="button"
                         aria-label="Wake Worker Now"
-                        disabled={!props.isConnected}
+                        disabled={!props.isConnected || !isAllowed("ScheduleReminder")}
                         onClick={() => props.onCancelReminder(worker().id)}
                         class="w-full rounded-md border border-violet-500/40 bg-violet-500/15 px-2.5 py-1.5 text-[11.5px] font-semibold text-violet-200 hover:bg-violet-500/25 disabled:opacity-50"
                       >
@@ -1205,7 +1244,7 @@ export function RightInspector(props: RightInspectorProps) {
                         type="button"
                         data-remind-preset="15m"
                         aria-label="Remind in +15m"
-                        disabled={!props.isConnected}
+                        disabled={!props.isConnected || !isAllowed("ScheduleReminder")}
                         onClick={() =>
                           props.onScheduleReminder(
                             worker().id,
@@ -1221,7 +1260,7 @@ export function RightInspector(props: RightInspectorProps) {
                         type="button"
                         data-remind-preset="1h"
                         aria-label="Remind in +1h"
-                        disabled={!props.isConnected}
+                        disabled={!props.isConnected || !isAllowed("ScheduleReminder")}
                         onClick={() =>
                           props.onScheduleReminder(
                             worker().id,
@@ -1237,7 +1276,7 @@ export function RightInspector(props: RightInspectorProps) {
                         type="button"
                         data-remind-preset="tomorrow_9am"
                         aria-label="Remind Tomorrow 9:00"
-                        disabled={!props.isConnected}
+                        disabled={!props.isConnected || !isAllowed("ScheduleReminder")}
                         onClick={() =>
                           props.onScheduleReminder(
                             worker().id,
@@ -1255,58 +1294,31 @@ export function RightInspector(props: RightInspectorProps) {
               )}
             </Show>
 
-            {/* Engine Circuit Breakers (compact when all closed, auto-expanded when unhealthy) */}
-            <section
-              aria-label="Engine Circuit Breakers"
-              class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3"
-            >
-              <details class="group" open={hasUnhealthyCircuit()}>
-                <summary class="flex cursor-pointer list-none items-center justify-between gap-2 select-none">
-                  <span class="flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-300">
-                    <span class="inline-block text-[10px] text-zinc-400 transition-transform group-open:rotate-90">
-                      ▸
-                    </span>
-                    <span>Engine Circuit Breakers</span>
-                  </span>
-                  <span
-                    class={`font-mono text-[10.5px] ${
-                      hasUnhealthyCircuit() ? "text-amber-300" : "text-emerald-300/90"
-                    }`}
-                  >
-                    {hasUnhealthyCircuit() ? "Degraded" : "All closed"}
-                  </span>
-                </summary>
-                <div class="mt-2 grid grid-cols-2 gap-1.5">
-                  <For each={ALL_ENGINE_IDS}>
-                    {(engineId) => {
-                      const circuit = () => props.engineCircuits[engineId];
-                      const circuitState = (): CircuitBreakerState =>
-                        resolveEffectiveCircuitState(circuit(), props.circuitNowMs);
-                      return (
-                        <div
-                          data-circuit-engine={engineId}
-                          data-circuit-state={circuitState()}
-                          class="flex items-center justify-between gap-1.5 rounded-lg border border-zinc-800/80 bg-zinc-950/70 px-2 py-1.5"
-                        >
-                          <span class="truncate font-mono text-[10.5px] text-zinc-300">
-                            {ENGINE_META[engineId].shortLabel}
+            {/* Recent Resolved Permissions */}
+            <Show when={resolvedPermissions().length > 0}>
+              <details class="ap-batch space-y-2">
+                <summary>Recent Decisions ({resolvedPermissions().length})</summary>
+                <div class="space-y-1.5">
+                  <For each={resolvedPermissions()}>
+                    {(perm) => (
+                      <div class="rounded-lg border border-zinc-800/70 bg-zinc-900/40 px-2.5 py-2">
+                        <div class="flex items-center justify-between gap-2">
+                          <span class="truncate font-mono text-[11.5px] text-zinc-300">
+                            {perm.toolName}
                           </span>
-                          <span
-                            title={circuit()?.lastError ?? formatCircuitStateLabel(circuitState())}
-                            class={`shrink-0 rounded-full border px-1.5 py-0.5 font-mono text-[9px] font-semibold ${circuitPillClass(
-                              circuitState(),
-                            )}`}
-                          >
-                            {formatCircuitStateLabel(circuitState())}
-                          </span>
+                          <PermissionStatusBadge status={perm.status} />
                         </div>
-                      );
-                    }}
+                        <div class="mt-1 truncate font-mono text-[10.5px] text-zinc-500">
+                          {perm.inputSummary}
+                        </div>
+                      </div>
+                    )}
                   </For>
                 </div>
               </details>
-            </section>
-
+            </Show>
+          </Match>
+          <Match when={activeTab() === "settings"}>
             {/* Project Settings & New Worker Auto-Routing */}
             <Show when={props.activeProject}>
               {(project) => (
@@ -1320,7 +1332,7 @@ export function RightInspector(props: RightInspectorProps) {
                     </span>
                   </div>
                   <label class="flex items-center justify-between gap-2 text-[11.5px] text-zinc-200 select-none">
-                    <span>Auto-failover on quota limit</span>
+                    <span>Switch engines automatically at usage limits</span>
                     <input
                       type="checkbox"
                       aria-label="Auto-failover"
@@ -1342,11 +1354,10 @@ export function RightInspector(props: RightInspectorProps) {
                         for="project-routing-preset"
                         class="block text-[10.5px] font-medium text-zinc-300"
                       >
-                        New Worker Auto-Routing Preset
+                        Engine selection for new workers
                       </label>
                       <p class="text-[10px] text-zinc-400">
-                        Applies when Coordinator spawns new workers (does not change this
-                        thread&apos;s manual engine).
+                        Existing conversations keep their current engine.
                       </p>
                     </div>
                     <select
@@ -1395,7 +1406,7 @@ export function RightInspector(props: RightInspectorProps) {
                       />
                     </label>
                     <p class="text-[10px] leading-snug text-zinc-400">
-                      Evaluated at spawn to exclude the implementation author&apos;s model family.
+                      Assign reviews to a different model family from the one that wrote the code.
                     </p>
                   </div>
                   <details
@@ -1407,7 +1418,7 @@ export function RightInspector(props: RightInspectorProps) {
                         <span class="inline-block text-[10px] text-zinc-400 transition-transform group-open:rotate-90">
                           ▸
                         </span>
-                        <span>Routing Slot Preview</span>
+                        <span>See which engine handles each task</span>
                       </span>
                       <span class="font-mono text-[10.5px] font-normal normal-case text-zinc-400">
                         default: {project().defaultWorkerEngine}
@@ -1510,46 +1521,181 @@ export function RightInspector(props: RightInspectorProps) {
                 </section>
               )}
             </Show>
-
-            {/* Empty-state Permission Approval Tray when 0 pending (pending cards are shown at top) */}
-            <Show when={pendingPermissions().length === 0}>
-              <section aria-label="Permission Approval Tray" class="space-y-2.5">
-                <div class="flex items-center justify-between px-0.5">
-                  <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                    Permission Approval Tray
+            {/* Connection & Turn Telemetry (compact when connected & idle/completed, auto-expanded when active/abnormal) */}
+            <section class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2">
+              <details
+                class="group"
+                open={
+                  props.connectionStatus !== "connected" ||
+                  props.activeTurn?.status === "requested" ||
+                  props.activeTurn?.status === "dispatched" ||
+                  props.activeTurn?.status === "streaming" ||
+                  props.activeTurn?.status === "failed" ||
+                  props.activeTurn?.status === "interrupted"
+                }
+              >
+                <summary class="flex cursor-pointer list-none items-center justify-between gap-2 select-none">
+                  <span class="flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-300">
+                    <span class="inline-block text-[10px] text-zinc-400 transition-transform group-open:rotate-90">
+                      ▸
+                    </span>
+                    <span>Connection details</span>
                   </span>
-                </div>
-                <div class="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 px-3.5 py-4 text-center text-[12px] text-zinc-500">
-                  No pending permission requests
-                </div>
-              </section>
-            </Show>
+                  <span
+                    class={`rounded-full border px-2 py-0.5 font-mono text-[10.5px] uppercase ${statusBadgeClass()}`}
+                  >
+                    {props.connectionStatus}
+                    {props.connectionStatus === "reconnecting" && props.reconnectAttempt > 0
+                      ? ` #${props.reconnectAttempt}`
+                      : ""}
+                  </span>
+                </summary>
 
-            {/* Recent Resolved Permissions */}
-            <Show when={resolvedPermissions().length > 0}>
-              <section class="space-y-2">
-                <div class="px-0.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                  Recent Decisions
-                </div>
-                <div class="space-y-1.5">
-                  <For each={resolvedPermissions()}>
-                    {(perm) => (
-                      <div class="rounded-lg border border-zinc-800/70 bg-zinc-900/40 px-2.5 py-2">
-                        <div class="flex items-center justify-between gap-2">
-                          <span class="truncate font-mono text-[11.5px] text-zinc-300">
-                            {perm.toolName}
-                          </span>
-                          <PermissionStatusBadge status={perm.status} />
-                        </div>
-                        <div class="mt-1 truncate font-mono text-[10.5px] text-zinc-500">
-                          {perm.inputSummary}
-                        </div>
+                <div class="mt-2.5 space-y-1 font-mono text-[11px]">
+                  <div class="flex items-center justify-between gap-2 text-zinc-400">
+                    <span class="text-zinc-500">endpoint</span>
+                    <span class="truncate text-zinc-300">{props.wsUrl}</span>
+                  </div>
+                  <div class="flex items-center justify-between gap-2 text-zinc-400">
+                    <span class="text-zinc-500">epoch</span>
+                    <span class="truncate text-zinc-300">
+                      {props.epoch ? props.epoch.slice(0, 12) : "—"}
+                    </span>
+                  </div>
+                  <div class="flex items-center justify-between gap-2 text-zinc-400">
+                    <span class="text-zinc-500">durable seq</span>
+                    <span class="text-zinc-200">{props.seq}</span>
+                  </div>
+                  <div class="flex items-center justify-between gap-2 text-zinc-400">
+                    <span class="text-zinc-500">inbox pending</span>
+                    <span class={props.inboxPendingCount > 0 ? "text-amber-300" : "text-zinc-300"}>
+                      {props.inboxPendingCount}
+                    </span>
+                  </div>
+                  <div class="flex items-center justify-between gap-2 text-zinc-400">
+                    <span class="text-zinc-500">autonomous</span>
+                    <span class={props.autonomousPaused ? "text-amber-300" : "text-zinc-300"}>
+                      {props.autonomousPaused
+                        ? `paused (${props.autonomousTurnsSinceUser})`
+                        : `${props.autonomousTurnsSinceUser} turns`}
+                    </span>
+                  </div>
+                  <Show when={props.worktree}>
+                    {(wt) => (
+                      <div class="flex items-center justify-between gap-2 text-zinc-400">
+                        <span class="text-zinc-500">worktree</span>
+                        <span class="truncate text-emerald-300/90">
+                          {wt().branchName ?? wt().worktreePath}
+                        </span>
                       </div>
                     )}
+                  </Show>
+                </div>
+
+                <Show when={props.connectionStatus !== "connected"}>
+                  <button
+                    type="button"
+                    onClick={props.onReconnect}
+                    class="mt-2.5 w-full rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-[11.5px] font-medium text-zinc-200 hover:bg-zinc-700"
+                  >
+                    Reconnect Now
+                  </button>
+                </Show>
+
+                <Show when={props.activeTurn}>
+                  {(turn) => (
+                    <div class="mt-2.5 border-t border-zinc-800 pt-2.5 space-y-1.5">
+                      <div class="flex items-center justify-between">
+                        <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                          Latest Turn
+                        </span>
+                        <TurnStatusPill status={turn().status} />
+                      </div>
+                      <div class="space-y-1 font-mono text-[11px]">
+                        <div class="flex items-center justify-between gap-2">
+                          <span class="text-zinc-500">trigger</span>
+                          <span class="text-zinc-300">
+                            {turn().triggerKind} ({turn().trustLevel})
+                          </span>
+                        </div>
+                        <Show when={turn().endCheckpointRef || turn().startCheckpointRef}>
+                          <div class="flex items-center justify-between gap-2">
+                            <span class="text-zinc-500">checkpoint</span>
+                            <span class="truncate text-sky-400/90">
+                              {(turn().endCheckpointRef ?? turn().startCheckpointRef ?? "").slice(
+                                -16,
+                              )}
+                            </span>
+                          </div>
+                        </Show>
+                        <Show when={turn().errorDetail}>
+                          <div class="rounded border border-rose-500/30 bg-rose-950/40 px-2 py-1 text-[11px] text-rose-300 break-words">
+                            {turn().errorKind ? `[${turn().errorKind}] ` : ""}
+                            {turn().errorDetail}
+                          </div>
+                        </Show>
+                      </div>
+                    </div>
+                  )}
+                </Show>
+              </details>
+            </section>
+
+            {/* Engine Circuit Breakers (compact when all closed, auto-expanded when unhealthy) */}
+            <section
+              aria-label="Engine Circuit Breakers"
+              class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3"
+            >
+              <details class="group" open={hasUnhealthyCircuit()}>
+                <summary class="flex cursor-pointer list-none items-center justify-between gap-2 select-none">
+                  <span class="flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-300">
+                    <span class="inline-block text-[10px] text-zinc-400 transition-transform group-open:rotate-90">
+                      ▸
+                    </span>
+                    <span>Engine availability</span>
+                  </span>
+                  <span
+                    class={`font-mono text-[10.5px] ${
+                      hasUnhealthyCircuit() ? "text-amber-300" : "text-emerald-300/90"
+                    }`}
+                  >
+                    {hasUnhealthyCircuit() ? "Some limited" : "All available"}
+                  </span>
+                </summary>
+                <div class="mt-2 grid gap-1.5">
+                  <For each={ALL_ENGINE_IDS}>
+                    {(engineId) => {
+                      const circuit = () => props.engineCircuits[engineId];
+                      const circuitState = (): CircuitBreakerState =>
+                        resolveEffectiveCircuitState(circuit(), props.circuitNowMs);
+                      return (
+                        <div
+                          data-circuit-engine={engineId}
+                          data-circuit-state={circuitState()}
+                          class="flex items-center justify-between gap-1.5 rounded-lg border border-zinc-800/80 bg-zinc-950/70 px-2 py-1.5"
+                        >
+                          <span class="truncate text-xs text-zinc-300">
+                            {ENGINE_META[engineId].label}
+                          </span>
+                          <span
+                            title={circuit()?.lastError ?? formatCircuitStateLabel(circuitState())}
+                            class={`shrink-0 rounded-full border px-1.5 py-0.5 font-mono text-[9px] font-semibold ${circuitPillClass(
+                              circuitState(),
+                            )}`}
+                          >
+                            {circuitState() === "closed"
+                              ? "Available"
+                              : circuitState() === "open"
+                                ? "Limited"
+                                : "Retry"}
+                          </span>
+                        </div>
+                      );
+                    }}
                   </For>
                 </div>
-              </section>
-            </Show>
+              </details>
+            </section>
           </Match>
         </Switch>
       </div>

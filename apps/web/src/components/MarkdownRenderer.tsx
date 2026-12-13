@@ -44,7 +44,7 @@ function InlineContent(props: { text: string }) {
   );
 }
 
-function BlockView(props: { block: MarkdownBlock }) {
+function BlockView(props: { block: MarkdownBlock; streaming: boolean }) {
   return (
     <Switch>
       <Match when={props.block.type === "heading" && props.block}>
@@ -72,7 +72,9 @@ function BlockView(props: { block: MarkdownBlock }) {
           <div class="my-2 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950/90">
             <div class="flex items-center justify-between border-b border-zinc-800/80 bg-zinc-900/70 px-3 py-1 text-[11px] text-zinc-400">
               <span class="font-mono uppercase tracking-wider">{b().lang || "text"}</span>
-              {!b().closed && <span class="text-sky-400/80 font-mono">streaming…</span>}
+              {props.streaming && !b().closed && (
+                <span class="text-sky-400/80 font-mono">streaming…</span>
+              )}
             </div>
             <pre class="ap-code-block ap-scroll px-3 py-2.5 text-zinc-200">
               <code>{b().code}</code>
@@ -134,15 +136,19 @@ function BlockView(props: { block: MarkdownBlock }) {
  * Single zero-layout-shift Markdown renderer used identically during streaming and after completion.
  * Sealed blocks stay stable in their own For list while only the trailing open block updates.
  */
-export function MarkdownRenderer(props: { text: string }) {
+export function MarkdownRenderer(props: { text: string; streaming?: boolean }) {
   const parsed = createMemo<IncrementalParseState>((prev) =>
     parseMarkdownIncremental(prev, props.text),
   );
 
   return (
     <div class="ap-markdown min-w-0">
-      <For each={parsed().sealedBlocks}>{(block) => <BlockView block={block} />}</For>
-      <For each={parsed().tailBlocks}>{(block) => <BlockView block={block} />}</For>
+      <For each={parsed().sealedBlocks}>
+        {(block) => <BlockView block={block} streaming={props.streaming === true} />}
+      </For>
+      <For each={parsed().tailBlocks}>
+        {(block) => <BlockView block={block} streaming={props.streaming === true} />}
+      </For>
     </div>
   );
 }

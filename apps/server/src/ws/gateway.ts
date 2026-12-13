@@ -29,6 +29,7 @@ import {
   CommandQueueError,
   type ExecutedCommandResult,
 } from "../runtime/command-queue.js";
+import { ArenaPreviewSession, previewCandidates } from "./arena-preview.js";
 import {
   authenticateConnection,
   classifyConnection,
@@ -57,6 +58,7 @@ interface LiveStreamEntry {
 interface ClientSubscriptionState {
   readonly ws: WebSocket;
   readonly authContext: RemoteAuthContext;
+  preview: ArenaPreviewSession | null;
   subscribed: boolean;
   projectId: string;
   liveThreads: Set<string>;
@@ -182,7 +184,16 @@ function isClientFrame(value: unknown): value is ClientFrame {
   if (!value || typeof value !== "object") {
     return false;
   }
-  const obj = value as { t?: unknown; requestId?: unknown; commandId?: unknown };
+  const obj = value as { t?: unknown; requestId?: unknown; commandId?: unknown; arenaId?: unknown };
+  if (obj.t === "requestArenaPreview" || obj.t === "releaseArenaPreview") {
+    return (
+      typeof obj.requestId === "string" &&
+      obj.requestId.length > 0 &&
+      obj.requestId.length <= 128 &&
+      (obj.t === "releaseArenaPreview" ||
+        (typeof obj.arenaId === "string" && obj.arenaId.length > 0 && obj.arenaId.length <= 128))
+    );
+  }
   if (obj.t === "requestDiff") {
     return obj.requestId === undefined || typeof obj.requestId === "string";
   }
@@ -515,6 +526,7 @@ export class WsGateway {
       const client: ClientSubscriptionState = {
         ws,
         authContext: auth.context,
+        preview: null,
         subscribed: false,
         projectId: "",
         liveThreads: new Set(),
@@ -528,10 +540,12 @@ export class WsGateway {
       });
 
       ws.on("close", () => {
+        this.releasePreview(client);
         this.clients.delete(ws);
       });
 
       ws.on("error", () => {
+        this.releasePreview(client);
         this.clients.delete(ws);
       });
     });
@@ -578,6 +592,7 @@ export class WsGateway {
     }
 
     for (const client of this.clients.values()) {
+      this.releasePreview(client);
       try {
         client.ws.close(1001, "server shutting down");
       } catch {
@@ -721,6 +736,12 @@ export class WsGateway {
         }
         this.liveBuffers.delete(op.id);
         this.completedMessages.add(op.id);
+      }
+    }
+
+    for (const client of this.clients.values()) {
+      if (client.preview && !client.preview.isCurrent(result.state, client.projectId)) {
+        this.releasePreview(client);
       }
     }
 
@@ -1005,6 +1026,12 @@ export class WsGateway {
       case "requestBody":
         this.handleRequestBody(client, parsed.mid);
         break;
+      case "requestArenaPreview":
+        void this.handlePreview(client, parsed);
+        break;
+      case "releaseArenaPreview":
+        if (client.preview?.requestId === parsed.requestId) this.releasePreview(client);
+        break;
       case "requestDiff":
         void this.handleRequestDiff(client, parsed.threadId, parsed.requestId);
         break;
@@ -1012,6 +1039,28 @@ export class WsGateway {
         void this.handleClientCommand(client, parsed.commandId, parsed.payload);
         break;
     }
+  }
+
+  private releasePreview(client: ClientSubscriptionState): void {
+    client.preview?.close();
+    client.preview = null;
+  }
+
+  private async handlePreview(
+    client: ClientSubscriptionState,
+    { arenaId, requestId }: Extract<ClientFrame, { t: "requestArenaPreview" }>,
+  ): Promise<void> {
+    if (client.authContext.mode !== "local" || !client.subscribed) return;
+    this.releasePreview(client);
+    const candidates = previewCandidates(this.commandQueue.getState(), client.projectId, arenaId);
+    const session = new ArenaPreviewSession(requestId, arenaId, candidates);
+    client.preview = session;
+    const previews = await session.start().catch(() => {
+      session.close();
+      return [];
+    });
+    if (client.preview !== session || client.ws.readyState !== WebSocket.OPEN) return;
+    this.sendFrame(client.ws, { t: "arenaPreview", arenaId, requestId, previews });
   }
 
   private handleSubscribe(
@@ -1028,6 +1077,7 @@ export class WsGateway {
       targetProjectId = existingProjects[0]?.id ?? "";
     }
 
+    if (targetProjectId !== prevProjectId) this.releasePreview(client);
     const nextLiveThreads = new Set(frame.liveThreads);
     const sameEpoch = frame.epoch === this.epoch;
     const sameProject =

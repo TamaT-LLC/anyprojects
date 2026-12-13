@@ -37,6 +37,7 @@ const VALID_RIGHT_TABS = new Set<string>([
   "diff",
   "subs",
   "remote",
+  "settings",
 ]);
 const VALID_CONTEXT_DOCS = new Set<string>(["goal", "architecture", "decisions", "discoveries"]);
 const VALID_TASK_VIEWS = new Set<string>(["kanban", "list"]);

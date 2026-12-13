@@ -3,7 +3,6 @@ import {
   type BtwChipItem,
   type EngineCircuitStatus,
   type EngineId,
-  type FailoverSuggestion,
   type MessageItem,
   type SafeModeState,
   type Thread,
@@ -12,6 +11,21 @@ import {
   type ToolCallItem,
   type Turn,
 } from "@anyprojects/contracts";
+import {
+  ArrowUp,
+  Blocks,
+  ChevronDown,
+  CodeXml,
+  FolderGit2,
+  GitBranch,
+  GitCompare,
+  ListTodo,
+  ScanSearch,
+  SlidersHorizontal,
+  Square,
+  Terminal,
+  X,
+} from "lucide";
 import {
   createEffect,
   createMemo,
@@ -32,15 +46,20 @@ import {
   stripLeadingSlashCommandBody,
 } from "../slash-commands.js";
 import type { CommandErrorNotice } from "../store.js";
-import {
-  ENGINE_META,
-  EngineBadge,
-  ThreadStatusDot,
-  ToolCallStatusBadge,
-  TurnStatusPill,
-} from "./EngineBadge.js";
+import { groupCompletedSteps } from "../timeline-groups.js";
+import { CompareDialog } from "./CompareDialog.js";
+import { ENGINE_META, EngineBadge, ThreadStatusDot, ToolCallStatusBadge } from "./EngineBadge.js";
+import { Icon } from "./Icon.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
+import { NextAction, type ProjectActions, WorkSummary } from "./ProjectActivity.js";
 import { resolveEffectiveCircuitState } from "./RightInspector.js";
+
+const commandLabels: Record<string, string> = {
+  "/btw": "Side task",
+  "/ask": "Ask read-only",
+  "/fork": "Fork thread",
+  "/arena": "Compare engines",
+};
 
 const EFFORT_LEVELS = ["", "low", "medium", "high", "xhigh"] as const;
 
@@ -107,12 +126,15 @@ export interface ForkSlashSubmitInput {
 }
 
 export interface ArenaSlashSubmitInput {
+  readonly requestPreview?: boolean;
   readonly engines: readonly EngineId[];
   readonly prompt: string;
 }
 
-export interface ChatTimelineProps {
-  readonly projectName?: string | undefined;
+export interface ChatTimelineProps extends ProjectActions {
+  readonly showApprovalNotice: boolean;
+  readonly startingComparison: boolean;
+  readonly onReconnect: () => void;
   readonly projectCount?: number | undefined;
   readonly worktreeBranch?: string | undefined;
   readonly thread: Thread | undefined;
@@ -124,24 +146,22 @@ export interface ChatTimelineProps {
   readonly safeMode: SafeModeState;
   readonly engineCircuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
   readonly circuitNowMs?: number;
-  readonly pendingFailovers: readonly FailoverSuggestion[];
-  readonly inboxPendingCount: number;
   readonly autonomousPaused: boolean;
   readonly autonomousTurnsSinceUser: number;
   readonly autonomousPauseReason: string | null;
   readonly lastError: CommandErrorNotice | null;
   readonly isConnected: boolean;
-  readonly focusComposerTick?: number;
+  readonly focusComposer: boolean;
+  readonly onComposerFocused: () => void;
+  readonly hasProjectGoal: boolean;
+  readonly loadingProject: boolean;
   readonly onRequestCreateProject?: () => void;
   readonly onSendPrompt: (text: string) => void;
   readonly onBtwRequested: (input: BtwSlashSubmitInput) => void;
   readonly onForkThread: (input: ForkSlashSubmitInput) => void;
-  readonly onStartArena: (input: ArenaSlashSubmitInput) => void;
-  readonly onAcceptFailover: (suggestionId: string, targetEngine?: EngineId) => void;
-  readonly onDismissFailover: (suggestionId: string) => void;
+  readonly onStartArena: (input: ArenaSlashSubmitInput, onSettled?: (ok: boolean) => void) => void;
   readonly onCancelTurn: (turnId: string) => void;
   readonly onSwitchEngine: (input: SwitchEngineInput) => void;
-  readonly onSelectThread: (threadId: string) => void;
   readonly onResumeAutonomousLoop: () => void;
   readonly onDismissError: () => void;
   readonly draft?: string;
@@ -167,7 +187,12 @@ function MessageCard(props: { item: MessageItem; isPendingAck: boolean }) {
     <Show
       when={!isThought()}
       fallback={
-        <div class="my-1.5 rounded-lg border border-zinc-800/70 bg-zinc-900/40 px-3.5 py-2.5">
+        <div
+          data-message-id={props.item.id}
+          data-message-role={props.item.role}
+          data-message-status={props.item.status}
+          class="my-1.5 rounded-lg border border-zinc-800/70 bg-zinc-900/40 px-3.5 py-2.5"
+        >
           <div class="mb-1 flex items-center gap-2 text-[11px] font-mono text-zinc-500">
             <span>Thought</span>
             <Show when={props.item.status === "streaming"}>
@@ -181,68 +206,72 @@ function MessageCard(props: { item: MessageItem; isPendingAck: boolean }) {
       }
     >
       <div
-        class={`rounded-xl border px-4 py-3 ${
-          isUser()
-            ? "ml-10 border-sky-500/25 bg-sky-950/25"
-            : "mr-4 border-zinc-800/80 bg-zinc-900/60"
-        }`}
+        data-message-id={props.item.id}
+        data-message-role={props.item.role}
+        data-message-status={props.item.status}
+        class={isUser() ? "ap-bubble" : "ap-reply"}
       >
-        <div class="mb-1.5 flex items-center justify-between gap-2">
-          <div class="flex items-center gap-2">
-            <span
-              class={`text-[11px] font-semibold uppercase tracking-wider ${
-                isUser() ? "text-sky-300" : "text-zinc-300"
-              }`}
-            >
-              {isUser() ? "You" : "Agent"}
+        <div class="flex items-center gap-2">
+          <Show when={!isUser()} fallback={<span class="sr-only">You</span>}>
+            <span class="ap-author">
+              <Icon name={Blocks} size={17} class="text-sky-300" />
+              AnyProjects
             </span>
-            <Show when={props.isPendingAck}>
-              <span class="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
-                sending…
-              </span>
-            </Show>
-            <Show when={props.item.status === "streaming"}>
-              <span class="inline-flex items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
-                <span class="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" />
-                streaming
-              </span>
-            </Show>
-            <Show when={props.item.status === "interrupted"}>
-              <span class="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
-                interrupted
-              </span>
-            </Show>
-          </div>
-          <span class="font-mono text-[10px] text-zinc-600">{props.item.id.slice(-6)}</span>
+          </Show>
+          <Show when={props.isPendingAck}>
+            <span class="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+              sending…
+            </span>
+          </Show>
+          <Show when={props.item.status === "streaming"}>
+            <span class="inline-flex items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+              <span class="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" />
+              streaming
+            </span>
+          </Show>
+          <Show when={props.item.status === "interrupted"}>
+            <span class="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+              interrupted
+            </span>
+          </Show>
         </div>
 
         {/* Single text field rendered identically during streaming & after completion */}
-        <MarkdownRenderer text={props.item.text} />
+        <MarkdownRenderer text={props.item.text} streaming={props.item.status === "streaming"} />
       </div>
     </Show>
   );
 }
 
-function ToolCallCard(props: { item: ToolCallItem }) {
+function ToolCallCard(props: { item: ToolCallItem; group: readonly ToolCallItem[] | undefined }) {
   return (
-    <div class="my-1.5 mr-4 rounded-lg border border-zinc-800/90 bg-zinc-950/80 px-3.5 py-2.5">
-      <div class="flex items-center justify-between gap-2">
-        <div class="flex items-center gap-2 min-w-0">
-          <span class="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
-            {props.item.toolKind}
-          </span>
-          <span class="truncate font-mono text-[12px] font-medium text-zinc-200">
-            {props.item.toolName}
-          </span>
-        </div>
-        <ToolCallStatusBadge status={props.item.status} />
-      </div>
-      <Show when={props.item.inputSummary.length > 0}>
-        <div class="mt-1.5 rounded bg-zinc-900/90 px-2.5 py-1.5 font-mono text-[11.5px] text-zinc-400 break-all">
-          {props.item.inputSummary}
-        </div>
-      </Show>
-    </div>
+    <details class="ap-tool" open={props.item.status === "failed"}>
+      <summary>
+        <Icon name={Terminal} size={15} />
+        <Show
+          when={props.group}
+          fallback={
+            <>
+              <span class="truncate">{props.item.toolName}</span>
+              <ToolCallStatusBadge status={props.item.status} />
+            </>
+          }
+        >
+          {(group) => <span>{group().length} steps completed</span>}
+        </Show>
+        <Icon name={ChevronDown} class="ml-auto" size={15} />
+      </summary>
+      <ol class="ap-scroll max-h-60 overflow-auto">
+        <For each={props.group ?? [props.item]}>
+          {(call) => (
+            <li class="break-words whitespace-pre-wrap px-3 py-2 font-mono text-xs text-zinc-300">
+              <strong>{call.toolName}</strong> · {call.toolKind}
+              <div class="break-all mt-1 text-zinc-400">{call.inputSummary}</div>
+            </li>
+          )}
+        </For>
+      </ol>
+    </details>
   );
 }
 
@@ -307,7 +336,49 @@ function BtwChipCard(props: {
   );
 }
 
+const starters = (hasProjectGoal: boolean) => [
+  {
+    title: "Explore code",
+    icon: CodeXml,
+    draft: "Explain how this project works and point me to the most important files.",
+  },
+  {
+    title: hasProjectGoal ? "Plan this goal" : "Plan a change",
+    icon: ListTodo,
+    draft: hasProjectGoal
+      ? "Read the shared project goal and break it into tasks. Show which tasks can run in parallel and wait for my review before editing files."
+      : "Help me plan the following change before editing any files: ",
+  },
+  {
+    title: "Review code",
+    icon: ScanSearch,
+    draft: "Review the latest commit for regressions and suggest tests for anything at risk.",
+  },
+];
+
 export function ChatTimeline(props: ChatTimelineProps) {
+  const [comparing, setComparing] = createSignal(false);
+  createEffect(
+    on(
+      () => props.thread?.id,
+      () => setComparing(false),
+    ),
+  );
+  const timeline = createMemo(() => groupCompletedSteps(props.itemIds, props.items));
+  const suggestions = createMemo(() => starters(props.hasProjectGoal));
+  const [commandMenu, setShowCommands] = createSignal<boolean | undefined>();
+  const showCommands = () => commandMenu() ?? !!leadingSlashMatch();
+  const [awayFromBottom, setAwayFromBottom] = createSignal(false);
+  const isMain = () => props.thread?.role === "coordinator";
+  const welcome = () =>
+    isMain() &&
+    !props.itemIds.length &&
+    !props.activity.tasks.length &&
+    !props.activity.independent.length &&
+    !props.activity.comparing.length &&
+    !props.activity.ready.length &&
+    !isTurnActive();
+
   const [localDraft, setLocalDraft] = createSignal("");
   const draft = () => props.draft ?? localDraft();
   const setDraft = (value: string) => {
@@ -330,26 +401,22 @@ export function ChatTimeline(props: ChatTimelineProps) {
   const appliedConfigByKey = () => props.appliedConfigByKey ?? localAppliedConfigByKey();
 
   let scrollContainer: HTMLDivElement | undefined;
+  let historyContent: HTMLDivElement | undefined;
   let composerTextarea: HTMLTextAreaElement | undefined;
   let modelInputRef: HTMLInputElement | undefined;
   let stickToBottom = true;
 
   createEffect(() => {
-    if (!showModelOptions()) {
-      return;
-    }
-    modelInputRef?.focus();
-    const onWindowKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
-        ev.preventDefault();
-        setShowModelOptions(false);
-      }
-    };
-    window.addEventListener("keydown", onWindowKeyDown);
-    onCleanup(() => {
-      window.removeEventListener("keydown", onWindowKeyDown);
-    });
+    if (showModelOptions()) modelInputRef?.focus();
   });
+
+  const dismissComposerOptions = (ev: KeyboardEvent) => {
+    if (ev.key !== "Escape" || ev.isComposing || (!showCommands() && !showModelOptions())) return;
+    ev.preventDefault();
+    setShowCommands(false);
+    setShowModelOptions(false);
+    composerTextarea?.focus();
+  };
 
   const activeEngineKey = createMemo(() => {
     const t = props.thread;
@@ -414,22 +481,22 @@ export function ChatTimeline(props: ChatTimelineProps) {
     }
   });
 
-  createEffect(
-    on(
-      () => props.focusComposerTick,
-      (tick) => {
-        if (tick !== undefined && tick > 0) {
-          composerTextarea?.focus();
-        }
-      },
-      { defer: true },
-    ),
-  );
+  // A project or worker can be acknowledged before its timeline is mounted.
+  createEffect(() => {
+    if (!props.focusComposer || !props.thread || !props.isConnected) return;
+    composerTextarea?.focus();
+    props.onComposerFocused();
+  });
 
   createEffect(
     on(
       () => props.thread?.id,
       () => {
+        setShowCommands(undefined);
+        setShowModelOptions(false);
+        stickToBottom = true;
+        setAwayFromBottom(false);
+        if (scrollContainer) scrollContainer.scrollTop = scrollContainer.scrollHeight;
         setSlashError(null);
       },
       { defer: true },
@@ -535,20 +602,21 @@ export function ChatTimeline(props: ChatTimelineProps) {
     const distanceFromBottom =
       scrollContainer.scrollHeight - scrollContainer.scrollTop - scrollContainer.clientHeight;
     stickToBottom = distanceFromBottom < 80;
+    setAwayFromBottom(!stickToBottom);
   };
 
-  // Auto-scroll gently when new items or tail text append while anchored near bottom
+  // Observe both content and viewport. Deltas, progress updates, a growing draft
+  // and opening a panel all change the bottom without necessarily adding a message.
   createEffect(() => {
-    const ids = props.itemIds;
-    const lastId = ids[ids.length - 1];
-    const lastItem = lastId ? props.items[lastId] : undefined;
-    // Track last item's text length so streaming keeps scroll pinned when sticky
-    if (lastItem && lastItem.kind === "message") {
-      void lastItem.text.length;
-    }
-    if (stickToBottom && scrollContainer) {
-      scrollContainer.scrollTop = scrollContainer.scrollHeight;
-    }
+    if (!scrollContainer || !historyContent) return;
+    const viewport = scrollContainer;
+    const observer = new ResizeObserver(() => {
+      if (stickToBottom) viewport.scrollTop = viewport.scrollHeight;
+      else handleScroll();
+    });
+    observer.observe(viewport);
+    observer.observe(historyContent);
+    onCleanup(() => observer.disconnect());
   });
 
   const submitPrompt = () => {
@@ -579,22 +647,30 @@ export function ChatTimeline(props: ChatTimelineProps) {
         });
         break;
       case "arena":
+        if (props.startingComparison) return;
         props.onStartArena({
           engines: parsed.engines,
           prompt: parsed.prompt,
         });
-        break;
+        setShowCommands(false);
+        return;
       case "prompt":
         props.onSendPrompt(parsed.text);
         break;
     }
 
     setDraft("");
+    setShowCommands(undefined);
     stickToBottom = true;
+    setAwayFromBottom(false);
   };
 
   const handleKeyDown = (ev: KeyboardEvent) => {
-    if (ev.key === "Tab" && !ev.shiftKey && !ev.isComposing) {
+    if (ev.key === "Escape") {
+      dismissComposerOptions(ev);
+      return;
+    }
+    if (ev.key === "Tab" && !ev.shiftKey && !ev.isComposing && showCommands()) {
       const partial = partialSlashHint();
       if (partial) {
         ev.preventDefault();
@@ -612,7 +688,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
   const handleApplyModelOptions = (ev: SubmitEvent) => {
     ev.preventDefault();
     const thread = props.thread;
-    if (!thread || !props.isConnected) {
+    if (!thread || !props.isConnected || !canControlThread()) {
       return;
     }
     const model = modelDraft().trim();
@@ -639,7 +715,18 @@ export function ChatTimeline(props: ChatTimelineProps) {
   };
 
   return (
-    <main class="flex h-full min-w-0 flex-1 flex-col bg-zinc-950">
+    <div class="ap-chat" data-welcome={welcome()}>
+      <Show when={!props.isConnected}>
+        <div
+          role="status"
+          class="flex items-center justify-center gap-4 bg-amber-500/10 p-2 text-sm text-amber-100"
+        >
+          Waiting for connection…
+          <button type="button" class="ap-link" onClick={props.onReconnect}>
+            Reconnect Now
+          </button>
+        </div>
+      </Show>
       {/* Safe Mode Alert Banner */}
       <Show when={props.safeMode.active}>
         <div class="flex items-center justify-between border-b border-amber-500/30 bg-amber-950/50 px-4 py-2 text-[12px] text-amber-200">
@@ -682,96 +769,6 @@ export function ChatTimeline(props: ChatTimelineProps) {
         </div>
       </Show>
 
-      {/* Quota Failover Suggestion Banners */}
-      <Show when={props.pendingFailovers.length > 0}>
-        <section
-          aria-label="Failover Suggestions"
-          class="divide-y divide-amber-500/25 border-b border-amber-500/35 bg-amber-950/45"
-        >
-          <For each={props.pendingFailovers}>
-            {(suggestion) => {
-              const failedLabel = () => ENGINE_META[suggestion.failedEngine].label;
-              const targetEngine = () => suggestion.suggestedEngine;
-              const targetLabel = () => {
-                const target = targetEngine();
-                return target ? ENGINE_META[target].label : null;
-              };
-              const suggestionThread = () => props.threads[suggestion.threadId];
-              const suggestionStaleOrArchived = () => {
-                const th = suggestionThread();
-                return (
-                  !th || th.status === "archived" || th.preferredEngine !== suggestion.failedEngine
-                );
-              };
-              const threadTitle = () => suggestionThread()?.title ?? suggestion.threadId.slice(-6);
-
-              return (
-                <div
-                  data-failover-id={suggestion.id}
-                  data-failover-status={suggestion.status}
-                  class="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-[12px] text-amber-100"
-                >
-                  <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-                    <span class="shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-amber-300">
-                      Quota Failover
-                    </span>
-                    <span class="truncate text-amber-100/95">
-                      <Show
-                        when={targetLabel()}
-                        fallback={`${failedLabel()} reached quota on ${threadTitle()} — no healthy automatic fallback engine is available right now. Wait for cooldown or switch engines manually.`}
-                      >
-                        {(nextEngineLabel) =>
-                          `${failedLabel()} reached quota on ${threadTitle()} (${suggestion.reason}). Continue with ${nextEngineLabel()} using current worktree & checkpoint?`
-                        }
-                      </Show>
-                    </span>
-                  </div>
-
-                  <div class="flex shrink-0 items-center gap-1.5">
-                    <Show when={targetEngine()}>
-                      {(target) => {
-                        const targetBlocked = () =>
-                          resolveEffectiveCircuitState(
-                            props.engineCircuits[target()],
-                            props.circuitNowMs,
-                          ) === "open";
-                        return (
-                          <button
-                            type="button"
-                            data-failover-action="accept"
-                            aria-label={`Switch to ${ENGINE_META[target()].label} & Continue`}
-                            disabled={
-                              !props.isConnected ||
-                              !canControlThread() ||
-                              targetBlocked() ||
-                              suggestionStaleOrArchived()
-                            }
-                            onClick={() => props.onAcceptFailover(suggestion.id, target())}
-                            class="rounded-md border border-emerald-400/40 bg-emerald-600/90 px-2.5 py-1 text-[11.5px] font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-50"
-                          >
-                            Switch to {ENGINE_META[target()].label} &amp; Continue
-                          </button>
-                        );
-                      }}
-                    </Show>
-                    <button
-                      type="button"
-                      data-failover-action="dismiss"
-                      aria-label="Dismiss Failover"
-                      disabled={!props.isConnected || !canControlThread()}
-                      onClick={() => props.onDismissFailover(suggestion.id)}
-                      class="rounded-md border border-amber-400/30 bg-amber-500/10 px-2 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/20 disabled:opacity-50"
-                    >
-                      Dismiss
-                    </button>
-                  </div>
-                </div>
-              );
-            }}
-          </For>
-        </section>
-      </Show>
-
       {/* Command Error Banner */}
       <Show when={props.lastError}>
         {(err) => (
@@ -797,522 +794,599 @@ export function ChatTimeline(props: ChatTimelineProps) {
         )}
       </Show>
 
-      {/* Center Header */}
-      <header class="@container/header flex h-12 shrink-0 items-center justify-between gap-3 border-b border-zinc-800/90 px-4">
-        <Show
-          when={props.thread}
-          fallback={
-            <div class="text-[13px] text-zinc-500">
-              Select or create a project to start a session
-            </div>
-          }
-        >
-          {(t) => (
-            <>
-              <div class="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
-                <Show when={props.projectName}>
-                  {(projName) => (
-                    <span
-                      data-header-project-name="true"
-                      class="hidden shrink-0 items-center gap-1.5 text-[12.5px] font-medium text-zinc-400 @2xl/header:inline-flex"
-                    >
-                      <span class="max-w-[140px] truncate text-zinc-300">{projName()}</span>
-                      <span class="text-zinc-600">/</span>
-                    </span>
-                  )}
-                </Show>
-                <h1
-                  title={t().title}
-                  class="min-w-[84px] truncate text-[13.5px] font-semibold text-zinc-100"
-                >
-                  {t().title}
-                </h1>
-                <Show when={props.worktreeBranch}>
-                  {(branch) => (
-                    <span
-                      title={`Worktree branch: ${branch()}`}
-                      class="hidden shrink-0 rounded border border-zinc-700/80 bg-zinc-900/90 px-1.5 py-0.5 font-mono text-[11px] text-zinc-200 @lg/header:inline"
-                    >
-                      ⑂ {formatMiddleTruncate(branch(), 22)}
-                    </span>
-                  )}
-                </Show>
-                <span class="hidden shrink-0 rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] uppercase text-zinc-400 @2xl/header:inline">
-                  {t().role}
+      <Show
+        when={
+          props.thread &&
+          (!isMain() || props.thread.readOnly || currentEngineCircuitState() !== "closed") &&
+          props.thread
+        }
+      >
+        {(t) => (
+          <div class="ap-thread-meta">
+            <Show when={props.worktreeBranch}>
+              {(branch) => (
+                <span class="flex min-w-0 items-center gap-1" title={branch()}>
+                  <Icon name={GitBranch} size={14} />
+                  {formatMiddleTruncate(branch(), 35)}
                 </span>
-                <span class="hidden shrink-0 @4xl/header:inline-flex">
-                  <EngineBadge engine={t().preferredEngine} />
-                </span>
-                <Show when={currentEngineCircuitState() !== "closed"}>
-                  <Show
-                    when={currentEngineCircuitState() === "open"}
-                    fallback={
+              )}
+            </Show>
+            <Show when={t().readOnly}>
+              <span class="text-sky-300">Read only</span>
+            </Show>
+            <Show when={currentEngineCircuitState() !== "closed"}>
+              <button
+                type="button"
+                onClick={() => props.onOpenPanel("settings")}
+                class="text-amber-300"
+              >
+                {currentEngineCircuitState() === "open" ? "Usage limit reached" : "Ready to retry"}
+              </button>
+            </Show>
+            <Show
+              when={
+                t().arenaGroupId &&
+                props.activity.arenaIds.has(t().arenaGroupId ?? "") &&
+                t().arenaGroupId
+              }
+            >
+              {(id) => (
+                <button type="button" class="ap-link" onClick={() => props.onSelectArena(id())}>
+                  <Icon name={GitCompare} size={14} /> Back to comparison
+                </button>
+              )}
+            </Show>
+            <Show when={!isMain()}>
+              <button type="button" class="ap-link" onClick={() => props.onOpenDiff(t().id)}>
+                View changes
+              </button>
+            </Show>
+            <Show when={t().routing}>
+              {(routing) => {
+                const rationale = () => {
+                  const parts = [
+                    `slot=${routing().slot}`,
+                    routing().slotReason,
+                    routing().skipped.length > 0
+                      ? `skipped: ${routing()
+                          .skipped.map((s) => `${s.engine} (${s.reason})`)
+                          .join(", ")}`
+                      : null,
+                    routing().independence !== null
+                      ? `independence: ${routing().independence}`
+                      : null,
+                  ].filter(Boolean);
+                  return parts.join(" · ");
+                };
+                return (
+                  <>
+                    <span
+                      data-routing-rationale="true"
+                      title={rationale()}
+                      class="rounded border border-zinc-700/80 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300"
+                    >
+                      {routing().slot}
+                    </span>
+                    <Show when={routing().skipped.length > 0}>
                       <span
-                        title="Circuit breaker cooldown expired; half-open probe ready"
-                        class="rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-300"
+                        data-routing-fallback="true"
+                        title={rationale()}
+                        class="rounded-full border border-sky-500/35 bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] text-sky-300"
                       >
-                        Half-Open
+                        ↪ {routing().engine} ({routing().skipped[0]?.engine}:{" "}
+                        {routing().skipped[0]?.reason})
                       </span>
-                    }
-                  >
-                    <span
-                      title="Circuit breaker open due to quota limit"
-                      class="rounded-full border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-rose-300"
+                    </Show>
+                    <Show when={routing().slot === "review" && routing().independence !== null}>
+                      <span
+                        data-review-independence={routing().independence ?? "independent"}
+                        title={rationale()}
+                        class={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                          routing().independence === "independent"
+                            ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
+                            : "border-amber-500/35 bg-amber-500/15 text-amber-300"
+                        }`}
+                      >
+                        {routing().independence === "independent" ? "独立 ✓" : "⚠ 非独立"}
+                      </span>
+                    </Show>
+                  </>
+                );
+              }}
+            </Show>
+          </div>
+        )}
+      </Show>
+
+      <div ref={scrollContainer} onScroll={handleScroll} class="ap-history ap-scroll">
+        <div ref={historyContent} class="ap-history-content">
+          <Show
+            when={props.thread}
+            fallback={
+              <div class="ap-welcome">
+                <Show
+                  when={!props.loadingProject}
+                  fallback={<span role="status">Opening project…</span>}
+                >
+                  <Icon name={FolderGit2} size={34} class="text-sky-300" />
+                  <h2>
+                    {(props.projectCount ?? 0) > 0 ? "Open a project" : "Start with a repository"}
+                  </h2>
+                  <p>
+                    Select a local Git repository to plan work, run tasks and review changes in one
+                    conversation.
+                  </p>
+                  <Show when={props.onRequestCreateProject && canControlThread()}>
+                    <button
+                      type="button"
+                      disabled={!props.isConnected}
+                      class="ap-primary"
+                      onClick={() => props.onRequestCreateProject?.()}
                     >
-                      Open (Cooldown)
-                    </span>
+                      Add local repository
+                    </button>
                   </Show>
                 </Show>
-                <Show when={t().readOnly}>
-                  <span class="rounded border border-cyan-500/35 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] uppercase text-cyan-300">
-                    read-only
-                  </span>
-                </Show>
-                <Show when={t().preferredModel || t().preferredEffort}>
-                  <span class="hidden shrink-0 truncate rounded border border-zinc-700/80 bg-zinc-900/90 px-1.5 py-0.5 font-mono text-[11px] text-zinc-200 @4xl/header:inline">
-                    {[t().preferredModel, t().preferredEffort].filter(Boolean).join(" · ")}
-                  </span>
-                </Show>
-                <Show when={t().routing}>
-                  {(routing) => {
-                    const rationale = () => {
-                      const parts = [
-                        `slot=${routing().slot}`,
-                        routing().slotReason,
-                        routing().skipped.length > 0
-                          ? `skipped: ${routing()
-                              .skipped.map((s) => `${s.engine} (${s.reason})`)
-                              .join(", ")}`
-                          : null,
-                        routing().independence !== null
-                          ? `independence: ${routing().independence}`
-                          : null,
-                      ].filter(Boolean);
-                      return parts.join(" · ");
-                    };
+              </div>
+            }
+          >
+            <Show when={props.itemIds.length > 0}>
+              <div class="ap-messages">
+                <For each={timeline().visible}>
+                  {(itemId) => {
+                    const item = () => props.items[itemId];
                     return (
-                      <>
-                        <span
-                          data-routing-rationale="true"
-                          title={rationale()}
-                          class="rounded border border-zinc-700/80 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300"
-                        >
-                          {routing().slot}
-                        </span>
-                        <Show when={routing().skipped.length > 0}>
-                          <span
-                            data-routing-fallback="true"
-                            title={rationale()}
-                            class="rounded-full border border-sky-500/35 bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] text-sky-300"
-                          >
-                            ↪ {routing().engine} ({routing().skipped[0]?.engine}:{" "}
-                            {routing().skipped[0]?.reason})
-                          </span>
-                        </Show>
-                        <Show when={routing().slot === "review" && routing().independence !== null}>
-                          <span
-                            data-review-independence={routing().independence ?? "independent"}
-                            title={rationale()}
-                            class={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${
-                              routing().independence === "independent"
-                                ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
-                                : "border-amber-500/35 bg-amber-500/15 text-amber-300"
-                            }`}
-                          >
-                            {routing().independence === "independent" ? "独立 ✓" : "⚠ 非独立"}
-                          </span>
-                        </Show>
-                      </>
+                      <Show when={item()}>
+                        {(resolved) => (
+                          <Switch>
+                            <Match when={resolved().kind === "message" && resolved()}>
+                              {(msg) => (
+                                <MessageCard
+                                  item={msg() as MessageItem}
+                                  isPendingAck={props.pendingMessageIds.has(itemId)}
+                                />
+                              )}
+                            </Match>
+                            <Match when={resolved().kind === "toolCall" && resolved()}>
+                              {(tc) => (
+                                <ToolCallCard
+                                  item={tc() as ToolCallItem}
+                                  group={timeline().groups.get(itemId)}
+                                />
+                              )}
+                            </Match>
+                            <Match when={resolved().kind === "btwChip" && resolved()}>
+                              {(chip) => {
+                                const btwItem = () => chip() as BtwChipItem;
+                                return (
+                                  <BtwChipCard
+                                    chip={btwItem()}
+                                    workerThread={props.threads[btwItem().workerThreadId]}
+                                    onSelectThread={props.onSelectThread}
+                                  />
+                                );
+                              }}
+                            </Match>
+                          </Switch>
+                        )}
+                      </Show>
                     );
                   }}
-                </Show>
-                <Show when={props.activeTurn}>
-                  {(turn) => <TurnStatusPill status={turn().status} />}
-                </Show>
-                <Show when={t().role === "coordinator" && props.inboxPendingCount > 0}>
-                  <span
-                    title="Coordinator Inbox Pending"
-                    class="inline-flex items-center gap-1 rounded-full border border-indigo-500/35 bg-indigo-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-indigo-300"
-                  >
-                    Inbox {props.inboxPendingCount}
-                  </span>
-                </Show>
+                </For>
               </div>
+            </Show>
+            <Show when={!props.itemIds.length && !isMain()}>
+              <div class="ap-welcome">
+                <h2>{props.thread?.title}</h2>
+                <p>
+                  {props.thread?.finishSummary ||
+                    props.thread?.latestCheckpointSummary ||
+                    "Send an instruction to this worker to get started."}
+                </p>
+                <Show when={props.thread?.finishNextSteps}>{(steps) => <p>{steps()}</p>}</Show>
+              </div>
+            </Show>
+            <Show when={isTurnActive()}>
+              <div class="ap-working" role="status">
+                <span class="animate-pulse" />
+                Working…
+              </div>
+            </Show>
+            <Show when={isMain()}>
+              <WorkSummary
+                showNext={props.showApprovalNotice}
+                activity={props.activity}
+                onOpenDiff={props.onOpenDiff}
+                onOpenPanel={props.onOpenPanel}
+                onSelectThread={props.onSelectThread}
+                onSelectArena={props.onSelectArena}
+              />
+            </Show>
+          </Show>
+        </div>
+      </div>
 
-              <div class="flex shrink-0 items-center gap-2">
+      <Show when={props.thread}>
+        <div class="ap-composer-wrap ap-scroll">
+          <Show when={awayFromBottom()}>
+            <button
+              type="button"
+              class="ap-jump"
+              onClick={() => {
+                stickToBottom = true;
+                setAwayFromBottom(false);
+                if (scrollContainer) scrollContainer.scrollTop = scrollContainer.scrollHeight;
+              }}
+            >
+              <Icon name={ChevronDown} size={15} /> Latest
+            </button>
+          </Show>
+          <Show when={welcome()}>
+            <div class="ap-greeting">
+              <Icon name={Blocks} size={32} class="text-sky-300" />
+              <Show when={canControlThread()} fallback={<h2>No messages yet</h2>}>
+                <h2>What would you like to work on?</h2>
+                <p>
+                  Describe a goal. Your coordinator can split it into tasks and bring the results
+                  back here.
+                </p>
+              </Show>
+            </div>
+          </Show>
+          <Show when={props.showApprovalNotice}>
+            <NextAction
+              activity={props.activity}
+              onOpenPanel={props.onOpenPanel}
+              threadId={props.thread?.id ?? null}
+              onSelectArena={props.onSelectArena}
+              onSelectThread={props.onSelectThread}
+              onOpenDiff={props.onOpenDiff}
+            />
+          </Show>
+          {/* Optional Model / Effort Override Bar */}
+          <Show when={canControlThread() && showModelOptions() && props.thread}>
+            {(t) => (
+              <form
+                onSubmit={handleApplyModelOptions}
+                onKeyDown={dismissComposerOptions}
+                class="flex flex-wrap items-center gap-2 ap-model"
+              >
+                <span class="shrink-0 font-mono text-[10.5px] text-zinc-400">
+                  {ENGINE_META[t().preferredEngine].label}:
+                </span>
+                <input
+                  ref={modelInputRef}
+                  type="text"
+                  aria-label="Engine Model"
+                  placeholder={`Model override for ${ENGINE_META[t().preferredEngine].label} (optional)`}
+                  value={modelDraft()}
+                  onInput={(ev) => updateCurrentModelDraft({ model: ev.currentTarget.value })}
+                  class="min-w-36 flex-1 rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11.5px] text-zinc-200 placeholder-zinc-400 outline-none focus:border-sky-500"
+                />
                 <select
-                  aria-label="Switch Thread Engine"
-                  value={t().preferredEngine}
-                  disabled={!props.isConnected || !canControlThread()}
-                  onChange={(ev) => switchThreadEngine(ev.currentTarget.value as EngineId)}
-                  class="max-w-[140px] rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11.5px] text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50"
+                  aria-label="Engine Effort"
+                  value={effortDraft()}
+                  onChange={(ev) => updateCurrentModelDraft({ effort: ev.currentTarget.value })}
+                  class="rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11.5px] text-zinc-200 outline-none focus:border-sky-500"
                 >
-                  <For each={ALL_ENGINE_IDS}>
-                    {(id) => <option value={id}>{ENGINE_META[id].label}</option>}
+                  <For each={EFFORT_LEVELS}>
+                    {(level) => (
+                      <option value={level}>{level === "" ? "Effort: default" : level}</option>
+                    )}
                   </For>
                 </select>
+                <button
+                  type="submit"
+                  disabled={!props.isConnected || !canControlThread()}
+                  class="rounded bg-sky-600 px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+                >
+                  Apply
+                </button>
+              </form>
+            )}
+          </Show>
 
+          <Show when={canControlThread() && showCommands()}>
+            {/* Quick Slash Command Hints */}
+            <section
+              aria-label="Slash Command Hints"
+              class="mx-auto mb-2 flex max-w-3xl flex-wrap items-center justify-between gap-2"
+            >
+              <div class="flex flex-wrap items-center gap-1.5">
+                <For each={SLASH_COMMAND_HINTS}>
+                  {(hint) => {
+                    const isExact = () => exactSlashHint()?.command === hint.command;
+                    const isSuggestion = () => partialSlashHint()?.command === hint.command;
+                    return (
+                      <button
+                        type="button"
+                        title={`${hint.description} — ${hint.syntax}`}
+                        onKeyDown={dismissComposerOptions}
+                        aria-pressed={isExact()}
+                        disabled={!props.thread || !props.isConnected || isComposerBlocked()}
+                        onClick={() => {
+                          setDraft(applySlashCommandToDraft(draft(), hint));
+                          setShowCommands(undefined);
+                          setSlashError(null);
+                          composerTextarea?.focus();
+                        }}
+                        class={`rounded-md border px-2 py-1.5 font-mono text-xs transition-colors disabled:opacity-45 ${
+                          isExact()
+                            ? "border-indigo-400/70 bg-indigo-500/25 text-indigo-100"
+                            : isSuggestion()
+                              ? "border-dashed border-sky-400/60 bg-sky-500/10 text-sky-200"
+                              : "border-zinc-700/80 bg-zinc-900/80 text-zinc-300 hover:border-zinc-600 hover:text-zinc-100"
+                        }`}
+                      >
+                        {hint.command}
+                        <Show when={!leadingSlashMatch()}>
+                          <span class="ml-1.5 font-sans text-xs">
+                            {commandLabels[hint.command]}
+                          </span>
+                        </Show>
+                      </button>
+                    );
+                  }}
+                </For>
+                <Show when={leadingSlashMatch()}>
+                  <button
+                    type="button"
+                    aria-label="Clear slash command"
+                    onClick={() => {
+                      setDraft(stripLeadingSlashCommand(draft()));
+                      setShowCommands(undefined);
+                      setSlashError(null);
+                      composerTextarea?.focus();
+                    }}
+                    class="rounded-md border border-zinc-700/80 px-1.5 py-0.5 text-[10.5px] text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
+                  >
+                    Clear
+                  </button>
+                </Show>
+              </div>
+              <Show
+                when={exactSlashHint()}
+                fallback={
+                  <Show when={partialSlashHint()}>
+                    {(hint) => (
+                      <span class="text-xs text-sky-300/90">
+                        Suggestion: {hint().command} (press Tab to complete · sends as plain prompt
+                        until completed)
+                      </span>
+                    )}
+                  </Show>
+                }
+              >
+                {(hint) => (
+                  <span class="text-xs text-zinc-400">
+                    {hint().description} · {hint().syntax}
+                  </span>
+                )}
+              </Show>
+            </section>
+          </Show>
+
+          <div
+            aria-live="polite"
+            aria-atomic="true"
+            class="mx-auto max-w-3xl"
+            hidden={!canControlThread()}
+          >
+            <Show when={composerBlockedReason()}>
+              {(reason) => (
+                <div
+                  role="note"
+                  data-composer-blocked="true"
+                  class="mb-2 rounded-lg border border-amber-500/35 bg-amber-950/35 px-3 py-1.5 text-[11.5px] text-amber-200"
+                >
+                  {reason()}
+                </div>
+              )}
+            </Show>
+            <Show when={displayedSlashError()}>
+              {(err) => (
+                <div
+                  data-slash-error="true"
+                  class="mb-2 rounded-lg border border-amber-500/35 bg-amber-950/35 px-3 py-1.5 font-mono text-[11px] text-amber-200"
+                >
+                  {err()}
+                </div>
+              )}
+            </Show>
+          </div>
+
+          <div class="ap-composer" hidden={!canControlThread()}>
+            <textarea
+              ref={composerTextarea}
+              rows={2}
+              aria-label="Message"
+              disabled={!props.thread || !props.isConnected || isComposerBlocked()}
+              value={draft()}
+              onInput={(ev) => {
+                if (!leadingSlashMatch()) setShowCommands(undefined);
+                setDraft(ev.currentTarget.value);
+                if (slashError() !== null) {
+                  setSlashError(null);
+                }
+              }}
+              onKeyDown={handleKeyDown}
+              placeholder={
+                !props.isConnected
+                  ? "Waiting for daemon connection…"
+                  : isComposerBlocked()
+                    ? "Messages unavailable"
+                    : isMain()
+                      ? "Ask a question or describe a task…"
+                      : "Message this worker…"
+              }
+            />
+            <div class="ap-controls">
+              <button
+                type="button"
+                class="ap-icon ap-command-toggle"
+                aria-label="Commands"
+                title="Commands"
+                aria-expanded={showCommands()}
+                disabled={!props.isConnected || isComposerBlocked()}
+                onClick={() => {
+                  setShowCommands(!showCommands());
+                  setShowModelOptions(false);
+                  composerTextarea?.focus();
+                }}
+              >
+                <Icon name={Terminal} size={17} />
+                <span class="ap-command-label">Commands</span>
+              </button>
+              <Show when={canControlThread()}>
                 <button
                   type="button"
-                  aria-label="Configure Model and Effort"
-                  aria-expanded={showModelOptions()}
-                  disabled={!props.isConnected || !canControlThread()}
-                  onClick={() => setShowModelOptions((v) => !v)}
-                  class="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 font-mono text-[11px] text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+                  class="ap-icon ap-command-toggle ap-open-compare"
+                  aria-label="Compare approaches"
+                  title="Compare approaches in Arena"
+                  aria-haspopup="dialog"
+                  disabled={!props.isConnected || isComposerBlocked() || props.startingComparison}
+                  onClick={() => {
+                    setShowCommands(false);
+                    setShowModelOptions(false);
+                    setComparing(true);
+                  }}
                 >
-                  {showModelOptions() ? "Close" : "Model"}
+                  <Icon name={GitCompare} size={16} />
+                  <span class="ap-command-label">
+                    {props.startingComparison ? "Starting…" : "Compare"}
+                  </span>
                 </button>
-
+              </Show>
+              <Show when={props.thread}>
+                {(t) => (
+                  <>
+                    <label class="ap-engine">
+                      <span
+                        class={`h-1.5 w-1.5 shrink-0 rounded-full ${ENGINE_META[t().preferredEngine].dotClass}`}
+                      />
+                      <select
+                        aria-label="Switch Thread Engine"
+                        value={t().preferredEngine}
+                        disabled={!props.isConnected || !canControlThread()}
+                        onChange={(ev) => switchThreadEngine(ev.currentTarget.value as EngineId)}
+                      >
+                        <For each={ALL_ENGINE_IDS}>
+                          {(id) => <option value={id}>{ENGINE_META[id].label}</option>}
+                        </For>
+                      </select>
+                      <Icon name={ChevronDown} size={14} />
+                    </label>
+                    <button
+                      type="button"
+                      aria-label="Configure Model and Effort"
+                      aria-expanded={showModelOptions()}
+                      disabled={!props.isConnected || !canControlThread()}
+                      title="Model and effort"
+                      class="ap-icon"
+                      onClick={() => {
+                        setShowCommands(false);
+                        setShowModelOptions((v) => !v);
+                      }}
+                    >
+                      <Show
+                        when={showModelOptions()}
+                        fallback={<Icon name={SlidersHorizontal} size={15} />}
+                      >
+                        <Icon name={X} size={16} />
+                      </Show>
+                      <Show when={modelDraftsByKey()[activeEngineKey()]}>
+                        <span class="ap-unsaved" title="Unsaved model settings" />
+                      </Show>
+                    </button>
+                    <Show when={t().preferredModel || t().preferredEffort}>
+                      <span title="Active model and effort" class="ap-config truncate">
+                        {[t().preferredModel, t().preferredEffort].filter(Boolean).join(" · ")}
+                      </span>
+                    </Show>
+                  </>
+                )}
+              </Show>
+              <div class="ap-actions ml-auto flex min-w-0 items-center gap-2">
+                <Show when={composerModeSummary()}>
+                  {(mode) => (
+                    <span
+                      data-composer-mode="true"
+                      class={`ap-config truncate rounded-md border px-2 py-0.5 ${mode().badgeClass}`}
+                    >
+                      {mode().label}
+                    </span>
+                  )}
+                </Show>
                 <Show when={isTurnActive() && canControlThread() && props.activeTurn}>
                   {(turn) => (
                     <button
                       type="button"
+                      class="ap-stop"
+                      aria-label="Stop Turn"
+                      title="Stop turn"
+                      disabled={!props.isConnected}
                       onClick={() => props.onCancelTurn(turn().id)}
-                      class="rounded-md border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11.5px] font-medium text-rose-200 hover:bg-rose-500/25"
                     >
-                      Stop Turn
+                      <Icon name={Square} size={13} fill="currentColor" />
+                      <span class="sr-only">Stop Turn</span>
                     </button>
                   )}
                 </Show>
+                <button
+                  type="button"
+                  class="ap-send"
+                  aria-label="Send"
+                  title="Send (Enter) · New line (Shift + Enter)"
+                  disabled={
+                    !props.thread || !props.isConnected || isComposerBlocked() || !draft().trim()
+                  }
+                  onClick={submitPrompt}
+                >
+                  <Icon name={ArrowUp} size={19} />
+                  <span class="sr-only">Send</span>
+                </button>
               </div>
-            </>
-          )}
-        </Show>
-      </header>
-
-      {/* Optional Model / Effort Override Bar */}
-      <Show when={showModelOptions() && props.thread}>
-        {(t) => (
-          <form
-            onSubmit={handleApplyModelOptions}
-            onKeyDown={(ev) => {
-              if (ev.key === "Escape") {
-                ev.preventDefault();
-                setShowModelOptions(false);
+            </div>
+          </div>
+          <Show when={comparing()}>
+            <CompareDialog
+              draft={draft()}
+              onClose={() => setComparing(false)}
+              circuits={props.engineCircuits}
+              now={props.circuitNowMs}
+              blocked={
+                !props.isConnected ||
+                isComposerBlocked() ||
+                !canControlThread() ||
+                props.startingComparison
               }
-            }}
-            class="flex flex-wrap items-center gap-2 border-b border-zinc-800/80 bg-zinc-900/60 px-4 py-2"
-          >
-            <span class="shrink-0 font-mono text-[10.5px] text-zinc-400">
-              {ENGINE_META[t().preferredEngine].label}:
-            </span>
-            <input
-              ref={modelInputRef}
-              type="text"
-              aria-label="Engine Model"
-              placeholder={`Model override for ${ENGINE_META[t().preferredEngine].label} (optional)`}
-              value={modelDraft()}
-              onInput={(ev) => updateCurrentModelDraft({ model: ev.currentTarget.value })}
-              class="min-w-[200px] flex-1 rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11.5px] text-zinc-200 placeholder-zinc-400 outline-none focus:border-sky-500"
+              pending={props.startingComparison}
+              error={props.lastError?.message}
+              onStart={props.onStartArena}
             />
-            <select
-              aria-label="Engine Effort"
-              value={effortDraft()}
-              onChange={(ev) => updateCurrentModelDraft({ effort: ev.currentTarget.value })}
-              class="rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11.5px] text-zinc-200 outline-none focus:border-sky-500"
-            >
-              <For each={EFFORT_LEVELS}>
-                {(level) => (
-                  <option value={level}>{level === "" ? "Effort: default" : level}</option>
-                )}
-              </For>
-            </select>
-            <button
-              type="submit"
-              disabled={!props.isConnected}
-              class="rounded bg-sky-600 px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-sky-500 disabled:opacity-50"
-            >
-              Apply
-            </button>
-          </form>
-        )}
-      </Show>
-
-      {/* Timeline Body */}
-      <div
-        ref={scrollContainer}
-        onScroll={handleScroll}
-        class="ap-scroll flex-1 overflow-y-auto px-5 py-4"
-      >
-        <Show
-          when={props.thread}
-          fallback={
-            <div class="flex h-full flex-col items-center justify-center text-center">
-              <div class="max-w-sm space-y-3">
-                <div class="text-sm font-semibold text-zinc-200">
-                  Local-First Multi-Agent Control Plane
-                </div>
-                <p class="text-[12.5px] leading-relaxed text-zinc-400">
-                  Connect a local Git repository to coordinate Claude Code, OpenAI Codex,
-                  Antigravity, and Grok Build over ACP with zero-flicker streaming and explicit
-                  permission control.
-                </p>
-                <Show when={props.onRequestCreateProject}>
-                  {(openNewProject) => (
-                    <div class="pt-1">
-                      <button
-                        type="button"
-                        onClick={() => openNewProject()()}
-                        class="rounded-lg bg-sky-600 px-4 py-2 text-[12.5px] font-semibold text-white shadow-sm transition-colors hover:bg-sky-500"
-                      >
-                        + Add Local Repository
-                      </button>
-                    </div>
-                  )}
-                </Show>
-              </div>
-            </div>
-          }
-        >
-          <Show
-            when={props.itemIds.length > 0}
-            fallback={
-              <div class="flex h-full flex-col items-center justify-center text-center">
-                <div class="max-w-md space-y-1.5">
-                  <p class="text-[13px] font-medium text-zinc-300">
-                    Ready on {props.thread ? ENGINE_META[props.thread.preferredEngine].label : ""}
-                  </p>
-                  <p class="text-[12px] text-zinc-500">
-                    Send a prompt below to dispatch a turn. Switch between Claude, Codex,
-                    Antigravity, and Grok anytime from the header or composer.
-                  </p>
-                </div>
-              </div>
-            }
-          >
-            <div class="mx-auto flex max-w-3xl flex-col gap-3">
-              <For each={props.itemIds}>
-                {(itemId) => {
-                  const item = () => props.items[itemId];
-                  return (
-                    <Show when={item()}>
-                      {(resolved) => (
-                        <Switch>
-                          <Match when={resolved().kind === "message" && resolved()}>
-                            {(msg) => (
-                              <MessageCard
-                                item={msg() as MessageItem}
-                                isPendingAck={props.pendingMessageIds.has(itemId)}
-                              />
-                            )}
-                          </Match>
-                          <Match when={resolved().kind === "toolCall" && resolved()}>
-                            {(tc) => <ToolCallCard item={tc() as ToolCallItem} />}
-                          </Match>
-                          <Match when={resolved().kind === "btwChip" && resolved()}>
-                            {(chip) => {
-                              const btwItem = () => chip() as BtwChipItem;
-                              return (
-                                <BtwChipCard
-                                  chip={btwItem()}
-                                  workerThread={props.threads[btwItem().workerThreadId]}
-                                  onSelectThread={props.onSelectThread}
-                                />
-                              );
-                            }}
-                          </Match>
-                        </Switch>
-                      )}
-                    </Show>
-                  );
-                }}
-              </For>
-            </div>
           </Show>
-        </Show>
-      </div>
-
-      {/* Composer */}
-      <div class="shrink-0 border-t border-zinc-800/90 bg-zinc-950/95 px-4 py-3">
-        {/* Quick Slash Command Hints */}
-        <section
-          aria-label="Slash Command Hints"
-          class="mx-auto mb-2 flex max-w-3xl flex-wrap items-center justify-between gap-2"
-        >
-          <div class="flex flex-wrap items-center gap-1.5">
-            <For each={SLASH_COMMAND_HINTS}>
-              {(hint) => {
-                const isExact = () => exactSlashHint()?.command === hint.command;
-                const isSuggestion = () => partialSlashHint()?.command === hint.command;
-                return (
+          <Show when={welcome() && !isComposerBlocked()}>
+            <div class="ap-starters" classList={{ invisible: !!draft().trim() }}>
+              <For each={suggestions()}>
+                {(starter) => (
                   <button
                     type="button"
-                    title={`${hint.description} — ${hint.syntax}`}
-                    aria-pressed={isExact()}
-                    disabled={!props.thread || !props.isConnected || isComposerBlocked()}
+                    disabled={!props.isConnected}
+                    title={starter.draft}
                     onClick={() => {
-                      setDraft(applySlashCommandToDraft(draft(), hint));
-                      setSlashError(null);
+                      setDraft(starter.draft);
                       composerTextarea?.focus();
                     }}
-                    class={`rounded-md border px-2 py-0.5 font-mono text-[11px] transition-colors disabled:opacity-45 ${
-                      isExact()
-                        ? "border-indigo-400/70 bg-indigo-500/25 text-indigo-100"
-                        : isSuggestion()
-                          ? "border-dashed border-sky-400/60 bg-sky-500/10 text-sky-200"
-                          : "border-zinc-700/80 bg-zinc-900/80 text-zinc-300 hover:border-zinc-600 hover:text-zinc-100"
-                    }`}
                   >
-                    {hint.command}
+                    <Icon name={starter.icon} size={15} />
+                    {starter.title}
                   </button>
-                );
-              }}
-            </For>
-            <Show when={leadingSlashMatch()}>
-              <button
-                type="button"
-                aria-label="Clear slash command"
-                onClick={() => {
-                  setDraft(stripLeadingSlashCommand(draft()));
-                  setSlashError(null);
-                  composerTextarea?.focus();
-                }}
-                class="rounded-md border border-zinc-700/80 px-1.5 py-0.5 text-[10.5px] text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
-              >
-                Clear
-              </button>
-            </Show>
-          </div>
-          <Show
-            when={exactSlashHint()}
-            fallback={
-              <Show when={partialSlashHint()}>
-                {(hint) => (
-                  <span class="truncate font-mono text-[10.5px] text-sky-300/90">
-                    Suggestion: {hint().command} (press Tab to complete · sends as plain prompt
-                    until completed)
-                  </span>
                 )}
-              </Show>
-            }
-          >
-            {(hint) => (
-              <span class="truncate font-mono text-[10.5px] text-indigo-200">
-                {hint().description} · {hint().syntax}
-              </span>
-            )}
-          </Show>
-        </section>
-
-        <div aria-live="polite" aria-atomic="true" class="mx-auto max-w-3xl">
-          <Show when={composerBlockedReason()}>
-            {(reason) => (
-              <div
-                role="note"
-                data-composer-blocked="true"
-                class="mb-2 rounded-lg border border-amber-500/35 bg-amber-950/35 px-3 py-1.5 text-[11.5px] text-amber-200"
-              >
-                {reason()}
-              </div>
-            )}
-          </Show>
-          <Show when={displayedSlashError()}>
-            {(err) => (
-              <div
-                data-slash-error="true"
-                class="mb-2 rounded-lg border border-amber-500/35 bg-amber-950/35 px-3 py-1.5 font-mono text-[11px] text-amber-200"
-              >
-                {err()}
-              </div>
-            )}
+              </For>
+            </div>
           </Show>
         </div>
-
-        <div class="mx-auto max-w-3xl rounded-xl border border-zinc-800 bg-zinc-900/70 focus-within:border-sky-500/60">
-          <textarea
-            ref={composerTextarea}
-            rows={3}
-            disabled={!props.thread || !props.isConnected || isComposerBlocked()}
-            value={draft()}
-            onInput={(ev) => {
-              setDraft(ev.currentTarget.value);
-              if (slashError() !== null) {
-                setSlashError(null);
-              }
-            }}
-            onKeyDown={handleKeyDown}
-            placeholder={
-              !props.isConnected
-                ? "Waiting for daemon connection…"
-                : isComposerBlocked()
-                  ? (composerBlockedReason() ?? "")
-                  : props.thread
-                    ? `Message ${ENGINE_META[props.thread.preferredEngine].label}… or use /btw, /ask, /fork, /arena`
-                    : (props.projectCount ?? 0) === 0
-                      ? "Create a project to start…"
-                      : "Select a thread to start…"
-            }
-            class="w-full resize-none bg-transparent px-3.5 pt-3 pb-2 text-[13px] text-zinc-100 placeholder-zinc-400 outline-none disabled:opacity-50"
-          />
-
-          <div class="flex items-center justify-between border-t border-zinc-800/70 px-3 py-2">
-            <div class="flex items-center gap-1.5">
-              <Show when={props.thread}>
-                {(t) => (
-                  <div class="flex flex-wrap items-center gap-1">
-                    <For each={ALL_ENGINE_IDS}>
-                      {(eng) => {
-                        const active = () => t().preferredEngine === eng;
-                        return (
-                          <button
-                            type="button"
-                            title={`Switch thread engine to ${ENGINE_META[eng].label}`}
-                            aria-pressed={active()}
-                            disabled={!props.isConnected || !canControlThread()}
-                            onClick={() => switchThreadEngine(eng)}
-                            class={`rounded-md px-2 py-1 font-mono text-[11px] transition-colors ${
-                              active()
-                                ? ENGINE_META[eng].badgeClass
-                                : "border border-transparent text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
-                            }`}
-                          >
-                            {ENGINE_META[eng].shortLabel}
-                          </button>
-                        );
-                      }}
-                    </For>
-                    <Show when={t().preferredModel || t().preferredEffort}>
-                      <span
-                        title="Active thread model / effort override"
-                        class="ml-1 hidden truncate rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-0.5 font-mono text-[11px] text-zinc-200 md:inline"
-                      >
-                        {[t().preferredModel, t().preferredEffort].filter(Boolean).join(" · ")}
-                      </span>
-                    </Show>
-                  </div>
-                )}
-              </Show>
-            </div>
-
-            <div class="flex items-center gap-2">
-              <Show when={composerModeSummary()}>
-                {(mode) => (
-                  <span
-                    data-composer-mode="true"
-                    class={`hidden rounded-md border px-2 py-0.5 font-mono text-[10.5px] sm:inline ${mode().badgeClass}`}
-                  >
-                    {mode().label}
-                  </span>
-                )}
-              </Show>
-              <span class="hidden text-[11px] text-zinc-400 sm:inline">Enter ↵</span>
-              <button
-                type="button"
-                disabled={
-                  !props.thread ||
-                  !props.isConnected ||
-                  isComposerBlocked() ||
-                  draft().trim().length === 0
-                }
-                onClick={submitPrompt}
-                class="rounded-lg bg-sky-600 px-3.5 py-1.5 text-[12px] font-semibold text-white transition-colors hover:bg-sky-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
-              >
-                Send
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </main>
+      </Show>
+    </div>
   );
 }

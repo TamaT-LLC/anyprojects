@@ -1,177 +1,66 @@
 import type {
   ArenaGroup,
-  ArenaStatus,
+  ArenaPreviewResult,
   DiffFileEntry,
-  EngineId,
   SafeModeState,
   Thread,
   ThreadDiffPayload,
   ThreadWorktreeInfo,
+  TimelineItem,
   Turn,
 } from "@anyprojects/contracts";
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import {
+  ArrowLeft,
+  Code2,
+  Columns2,
+  FileText,
+  Maximize2,
+  MessageSquare,
+  Minimize2,
+  Monitor,
+  PanelTop,
+  RefreshCw,
+  Smartphone,
+  Trash2,
+  UnfoldVertical,
+} from "lucide";
+import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
+import type { ObservePreviews, PreviewMode } from "../arena-preview.js";
+import { recordedChecks } from "../arena-preview.js";
+import {
+  type ArenaAdoptionStrategy,
+  type ArenaWorkerEntry,
+  buildArenaWorkerEntries,
+  compareTurnsNewestFirst,
+  computeArenaDiffTotals,
+  isArenaAdoptionDisabled,
+  isArenaDiffStale,
+  outcome,
+  resolveTerminalFetchKey,
+  reviewCautions,
+} from "../arena-review.js";
 import { detectShikiLang } from "../diff-parser.js";
+import { THREAD_LABEL } from "../project-activity.js";
 import { getSharedShikiHighlightClient, type ShikiHighlightClient } from "../shiki-client.js";
 import type { CommandErrorNotice } from "../store.js";
+import { ArenaDecision } from "./ArenaDecision.js";
+import { ArenaPreview, createPreviewBridge } from "./ArenaPreview.js";
 import { statusBadgeStyle, UnifiedFilePatch } from "./DiffViewer.js";
-import { ENGINE_META, EngineBadge, ThreadStatusDot, TurnStatusPill } from "./EngineBadge.js";
+import { ENGINE_META } from "./EngineBadge.js";
+import { Icon } from "./Icon.js";
 
-export type ArenaAdoptionStrategy = "merge" | "pr";
-
-export interface ArenaDiffTotals {
-  readonly fileCount: number;
-  readonly additions: number;
-  readonly deletions: number;
-}
-
-export interface ArenaWorkerEntry {
-  readonly threadId: string;
-  readonly engine: EngineId;
-  readonly thread: Thread | undefined;
-  readonly latestTurn: Turn | undefined;
-  readonly hasActiveTurn: boolean;
-  readonly diff: ThreadDiffPayload | undefined;
-  readonly diffLoading: boolean;
-  readonly diffError: string | null;
-  readonly hasAdoptableWorktree: boolean;
-  readonly isWinner: boolean;
-}
-
-export function computeArenaDiffTotals(diff: ThreadDiffPayload | undefined): ArenaDiffTotals {
-  if (!diff) {
-    return { fileCount: 0, additions: 0, deletions: 0 };
-  }
-  let additions = 0;
-  let deletions = 0;
-  for (const file of diff.files) {
-    additions += file.additions;
-    deletions += file.deletions;
-  }
-  return {
-    fileCount: diff.files.length,
-    additions,
-    deletions,
-  };
-}
-
-export function compareTurnsNewestFirst(a: Turn, b: Turn): number {
-  if (a.ordinal !== undefined && b.ordinal !== undefined && a.ordinal !== b.ordinal) {
-    return b.ordinal - a.ordinal;
-  }
-  if (b.startedAt !== a.startedAt) {
-    return b.startedAt - a.startedAt;
-  }
-  if (a.ordinal !== undefined || b.ordinal !== undefined) {
-    return (b.ordinal ?? -1) - (a.ordinal ?? -1);
-  }
-  return 0;
-}
-
-export function resolveTerminalFetchKey(turn: Turn | undefined): string | null {
-  if (
-    turn !== undefined &&
-    (turn.status === "completed" || turn.status === "failed" || turn.status === "interrupted")
-  ) {
-    return `${turn.id}:${turn.status}`;
-  }
-  return null;
-}
-
-export function isArenaDiffStale(entry: ArenaWorkerEntry, fetchedKey?: string | null): boolean {
-  if (!entry.diff) {
-    return false;
-  }
-  const terminalKey = resolveTerminalFetchKey(entry.latestTurn);
-  if (terminalKey === null) {
-    return false;
-  }
-  if (fetchedKey !== undefined) {
-    return fetchedKey !== terminalKey;
-  }
-  const expectedCheckpoint =
-    entry.latestTurn?.endCheckpointRef ?? entry.thread?.latestCheckpointRef ?? null;
-  if (expectedCheckpoint && entry.diff.headRef !== expectedCheckpoint) {
-    return true;
-  }
-  return false;
-}
-
-export function isArenaAdoptionDisabled(params: {
-  readonly isConnected: boolean;
-  readonly isFinalized: boolean;
-  readonly entry: Pick<ArenaWorkerEntry, "hasActiveTurn" | "hasAdoptableWorktree" | "diff"> & {
-    readonly diffLoading?: boolean;
-    readonly diffError?: string | null;
-    readonly latestTurn?: Turn | undefined;
-    readonly thread?: Pick<Thread, "status"> | undefined;
-  };
-  readonly isDiffStale: boolean;
-}): boolean {
-  const status = params.entry.thread?.status;
-  return (
-    !params.isConnected ||
-    params.isFinalized ||
-    params.entry.hasActiveTurn ||
-    Boolean(params.entry.diffLoading) ||
-    Boolean(params.entry.diffError) ||
-    status === "queued" ||
-    status === "awaiting_permission" ||
-    params.entry.latestTurn === undefined ||
-    params.isDiffStale ||
-    !params.entry.hasAdoptableWorktree ||
-    (params.entry.hasAdoptableWorktree && params.entry.diff === undefined)
-  );
-}
-
-export function buildArenaWorkerEntries(
-  arena: ArenaGroup,
-  threads: Readonly<Record<string, Thread>>,
-  turns: Readonly<Record<string, Turn>>,
-  diffs: Readonly<Record<string, ThreadDiffPayload>>,
-  diffLoading: Readonly<Record<string, boolean>>,
-  worktrees?: Readonly<Record<string, ThreadWorktreeInfo>>,
-  diffError: Readonly<Record<string, string | null>> = {},
-): readonly ArenaWorkerEntry[] {
-  const allTurns = Object.values(turns);
-  return arena.workerThreadIds.map((threadId, idx) => {
-    const thread = threads[threadId];
-    const engine = thread?.preferredEngine ?? arena.engines[idx] ?? "claude";
-    const threadTurns = allTurns
-      .filter((turn) => turn.threadId === threadId)
-      .sort(compareTurnsNewestFirst);
-    const latestTurn = threadTurns[0];
-    const hasActiveTurn = threadTurns.some(
-      (turn) =>
-        turn.status === "requested" || turn.status === "dispatched" || turn.status === "streaming",
-    );
-    const hasAdoptableWorktree = worktrees ? Boolean(worktrees[threadId]?.branchName) : true;
-    return {
-      threadId,
-      engine,
-      thread,
-      latestTurn,
-      hasActiveTurn,
-      diff: diffs[threadId],
-      diffLoading: Boolean(diffLoading[threadId]),
-      diffError: diffError[threadId] ?? null,
-      hasAdoptableWorktree,
-      isWinner: arena.winnerThreadId === threadId,
-    };
-  });
-}
-
-function arenaStatusClass(status: ArenaStatus): string {
-  switch (status) {
-    case "running":
-      return "border-sky-500/35 bg-sky-500/15 text-sky-300";
-    case "ready":
-      return "border-indigo-500/35 bg-indigo-500/15 text-indigo-200";
-    case "adopted":
-      return "border-emerald-500/40 bg-emerald-500/15 text-emerald-300";
-    case "discarded":
-      return "border-zinc-700 bg-zinc-800/80 text-zinc-400";
-  }
-}
+// Existing consumers import these helpers from this module.
+export {
+  type ArenaAdoptionStrategy,
+  type ArenaDiffTotals,
+  type ArenaWorkerEntry,
+  buildArenaWorkerEntries,
+  compareTurnsNewestFirst,
+  computeArenaDiffTotals,
+  isArenaAdoptionDisabled,
+  isArenaDiffStale,
+  resolveTerminalFetchKey,
+} from "../arena-review.js";
 
 export interface ArenaSplitViewProps {
   readonly arena: ArenaGroup;
@@ -183,8 +72,15 @@ export interface ArenaSplitViewProps {
   readonly diffReceivedCount?: Readonly<Record<string, number>>;
   readonly worktrees?: Readonly<Record<string, ThreadWorktreeInfo>>;
   readonly safeMode: SafeModeState;
+  readonly canPreview: boolean;
+  readonly observePreviews: ObservePreviews;
+  readonly onPreparePreview: (threadId: string) => void;
+  readonly items: Readonly<Record<string, TimelineItem>>;
+  readonly wsUrl: string;
+  readonly onOpenInbox: () => void;
   readonly lastError: CommandErrorNotice | null;
   readonly isConnected: boolean;
+  readonly canManage: boolean;
   readonly onBackToChat: () => void;
   readonly onSelectThread: (threadId: string) => void;
   readonly onRequestDiff: (threadId: string) => boolean;
@@ -198,21 +94,12 @@ export interface ArenaSplitViewProps {
   readonly highlightClient?: ShikiHighlightClient;
 }
 
-function ArenaWorkerColumn(props: {
-  readonly arena: ArenaGroup;
+function CandidateCode(props: {
   readonly entry: ArenaWorkerEntry;
   readonly isDiffStale: boolean;
-  readonly isFinalized: boolean;
-  readonly strategy: ArenaAdoptionStrategy;
   readonly isConnected: boolean;
-  readonly highlightClient: ShikiHighlightClient;
-  readonly onSelectThread: (threadId: string) => void;
   readonly onRequestDiff: (threadId: string) => boolean;
-  readonly onAdoptWinner: (
-    arenaGroupId: string,
-    winnerThreadId: string,
-    strategy: ArenaAdoptionStrategy,
-  ) => void;
+  readonly highlightClient: ShikiHighlightClient;
 }) {
   const [selectedFilePath, setSelectedFilePath] = createSignal<string | null>(null);
 
@@ -234,234 +121,195 @@ function ArenaWorkerColumn(props: {
     return list[0];
   });
 
-  const summaryText = () =>
-    props.entry.thread?.finishSummary ??
-    props.entry.thread?.latestCheckpointSummary ??
-    "Awaiting checkpoint or finish summary…";
-
-  const engineLabel = () => ENGINE_META[props.entry.engine].label;
-
-  const isDiffMissing = () => props.entry.hasAdoptableWorktree && props.entry.diff === undefined;
-
   return (
-    <article
-      data-arena-worker-id={props.entry.threadId}
-      data-arena-engine={props.entry.engine}
-      data-arena-winner={props.entry.isWinner ? "true" : "false"}
-      class={`flex min-w-0 flex-col rounded-xl border bg-zinc-900/45 ${
-        props.entry.isWinner
-          ? "border-emerald-500/50 ring-1 ring-emerald-500/30"
-          : "border-zinc-800/90"
-      }`}
-    >
-      {/* Column Header */}
-      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 px-3.5 py-2.5">
-        <div class="flex min-w-0 items-center gap-2">
-          <ThreadStatusDot status={props.entry.thread?.status ?? "queued"} />
-          <EngineBadge engine={props.entry.engine} />
-          <Show when={props.entry.latestTurn}>
-            {(turn) => <TurnStatusPill status={turn().status} />}
-          </Show>
-          <Show when={props.entry.isWinner}>
-            <span class="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold uppercase text-emerald-300">
-              Winner
-            </span>
-          </Show>
-          <Show when={props.entry.thread?.status === "archived" && !props.entry.isWinner}>
-            <span class="rounded border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-zinc-400">
-              archived
-            </span>
-          </Show>
+    <div class="flex flex-1 flex-col gap-2.5 p-3.5">
+      <div class="flex items-center justify-between gap-2">
+        <div class="flex items-center gap-2 font-mono text-[11px]">
+          <span class="text-zinc-400">
+            {totals().fileCount} {totals().fileCount === 1 ? "file" : "files"}
+          </span>
+          <span class="text-emerald-400">+{totals().additions}</span>
+          <span class="text-rose-400">-{totals().deletions}</span>
         </div>
-
         <button
           type="button"
-          onClick={() => props.onSelectThread(props.entry.threadId)}
-          class="rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] font-medium text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
+          disabled={!props.isConnected || props.entry.diffLoading}
+          onClick={() => props.onRequestDiff(props.entry.threadId)}
+          class="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[10.5px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
         >
-          Open Thread
+          {props.entry.diffLoading ? "Loading…" : "Refresh Diff"}
         </button>
       </div>
 
-      {/* Finish / Checkpoint Summary */}
-      <div class="border-b border-zinc-800/70 bg-zinc-950/50 px-3.5 py-2.5 space-y-1">
-        <div class="flex items-center justify-between gap-2">
-          <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-            {props.entry.thread?.finishSummary ? "Finish Summary" : "Checkpoint Summary"}
-          </span>
-          <span class="font-mono text-[10px] text-zinc-500">
-            {props.entry.thread?.status ?? "queued"}
-          </span>
-        </div>
-        <p class="text-[12px] leading-relaxed text-zinc-200">{summaryText()}</p>
-        <Show when={props.entry.thread?.finishNextSteps}>
-          {(next) => (
-            <p class="text-[11px] text-zinc-400">
-              <span class="font-semibold text-zinc-500">Next:</span> {next()}
-            </p>
-          )}
-        </Show>
-      </div>
-
-      {/* Diff Header & File Switcher */}
-      <div class="flex flex-1 flex-col gap-2.5 p-3.5">
-        <div class="flex items-center justify-between gap-2">
-          <div class="flex items-center gap-2 font-mono text-[11px]">
-            <span class="text-zinc-400">
-              {totals().fileCount} {totals().fileCount === 1 ? "file" : "files"}
-            </span>
-            <span class="text-emerald-400">+{totals().additions}</span>
-            <span class="text-rose-400">-{totals().deletions}</span>
-          </div>
-          <button
-            type="button"
-            disabled={!props.isConnected || props.entry.diffLoading}
-            onClick={() => props.onRequestDiff(props.entry.threadId)}
-            class="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[10.5px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
-          >
-            {props.entry.diffLoading ? "Loading…" : "Refresh Diff"}
-          </button>
-        </div>
-
-        <Show when={props.entry.diffError}>
-          {(errMsg) => (
-            <div
-              role="alert"
-              class="flex items-center justify-between gap-2 rounded border border-rose-500/35 bg-rose-950/35 px-2.5 py-1.5 text-[11px] text-rose-200"
-            >
-              <span class="min-w-0 truncate">{errMsg()}</span>
-              <button
-                type="button"
-                disabled={!props.isConnected || props.entry.diffLoading}
-                onClick={() => props.onRequestDiff(props.entry.threadId)}
-                class="shrink-0 rounded border border-rose-500/40 bg-rose-500/20 px-2 py-0.5 text-[10.5px] font-medium text-rose-100 hover:bg-rose-500/30 disabled:opacity-50"
-              >
-                Retry Diff
-              </button>
-            </div>
-          )}
-        </Show>
-
-        <Show when={props.isDiffStale}>
+      <Show when={props.entry.diffError}>
+        {(errMsg) => (
           <div
-            role="status"
-            data-arena-diff-stale={props.entry.threadId}
-            class="rounded border border-amber-500/35 bg-amber-950/35 px-2.5 py-1.5 text-[11px] text-amber-200"
+            role="alert"
+            class="flex items-center justify-between gap-2 rounded border border-rose-500/35 bg-rose-950/35 px-2.5 py-1.5 text-[11px] text-rose-200"
           >
-            Diff is from an earlier turn/checkpoint — refresh or wait for the latest turn diff
-            before adopting.
+            <span class="min-w-0 truncate">{errMsg()}</span>
+            <button
+              type="button"
+              disabled={!props.isConnected || props.entry.diffLoading}
+              onClick={() => props.onRequestDiff(props.entry.threadId)}
+              class="shrink-0 rounded border border-rose-500/40 bg-rose-500/20 px-2 py-0.5 text-[10.5px] font-medium text-rose-100 hover:bg-rose-500/30 disabled:opacity-50"
+            >
+              Retry Diff
+            </button>
           </div>
-        </Show>
+        )}
+      </Show>
 
-        <Show when={props.entry.diff?.truncated}>
-          <div class="rounded border border-amber-500/30 bg-amber-950/30 px-2 py-1 text-[11px] text-amber-200">
-            Diff output truncated for size safety. Inspect full diff locally before adopting.
-          </div>
-        </Show>
-
-        <Show
-          when={files().length > 0}
-          fallback={
-            <div class="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/60 px-3 py-4 text-center text-[11.5px] text-zinc-500">
-              {props.entry.diffLoading
-                ? "Loading checkpoint diff…"
-                : props.entry.diff
-                  ? "No file changes yet"
-                  : "Click Refresh Diff to inspect candidate patch"}
-            </div>
-          }
+      <Show when={props.isDiffStale}>
+        <div
+          role="status"
+          data-arena-diff-stale={props.entry.threadId}
+          class="rounded border border-amber-500/35 bg-amber-950/35 px-2.5 py-1.5 text-[11px] text-amber-200"
         >
-          <div class="flex flex-wrap gap-1">
-            <For each={files()}>
-              {(file) => {
-                const badge = () => statusBadgeStyle(file.status);
-                const selected = () => activeFile()?.path === file.path;
-                return (
-                  <button
-                    type="button"
-                    aria-pressed={selected()}
-                    onClick={() => setSelectedFilePath(file.path)}
-                    class={`inline-flex max-w-full items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-[10.5px] transition-colors ${
-                      selected()
-                        ? "border-sky-500/50 bg-zinc-800 text-zinc-100"
-                        : "border-zinc-800 bg-zinc-950/60 text-zinc-400 hover:text-zinc-200"
-                    }`}
+          Diff is from an earlier turn/checkpoint — refresh or wait for the latest turn diff before
+          adopting.
+        </div>
+      </Show>
+
+      <Show when={props.entry.diff?.truncated}>
+        <div class="rounded border border-amber-500/30 bg-amber-950/30 px-2 py-1 text-[11px] text-amber-200">
+          Diff output truncated for size safety. Inspect full diff locally before adopting.
+        </div>
+      </Show>
+
+      <Show
+        when={files().length > 0}
+        fallback={
+          <div class="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/60 px-3 py-4 text-center text-[11.5px] text-zinc-400">
+            {props.entry.diffLoading
+              ? "Loading checkpoint diff…"
+              : props.entry.diff
+                ? "No file changes yet"
+                : "Click Refresh Diff to inspect candidate patch"}
+          </div>
+        }
+      >
+        <div class="flex flex-wrap gap-1">
+          <For each={files()}>
+            {(file) => {
+              const badge = () => statusBadgeStyle(file.status);
+              const selected = () => activeFile()?.path === file.path;
+              return (
+                <button
+                  type="button"
+                  aria-pressed={selected()}
+                  onClick={() => setSelectedFilePath(file.path)}
+                  class={`inline-flex max-w-full items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-[10.5px] transition-colors ${
+                    selected()
+                      ? "border-sky-500/50 bg-zinc-800 text-zinc-100"
+                      : "border-zinc-800 bg-zinc-950/60 text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  <span
+                    class={`inline-flex h-3.5 w-3.5 items-center justify-center rounded border text-[9px] font-bold ${badge().cls}`}
                   >
-                    <span
-                      class={`inline-flex h-3.5 w-3.5 items-center justify-center rounded border text-[9px] font-bold ${badge().cls}`}
-                    >
-                      {badge().label}
-                    </span>
-                    <span class="truncate">{file.path}</span>
-                  </button>
-                );
-              }}
-            </For>
-          </div>
-
-          <Show when={activeFile()}>
-            {(file) => (
-              <div class="overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950">
-                <div class="flex items-center justify-between border-b border-zinc-800/80 bg-zinc-900/70 px-2.5 py-1">
-                  <span class="truncate font-mono text-[10.5px] text-zinc-200">{file().path}</span>
-                  <span class="shrink-0 font-mono text-[9.5px] uppercase text-zinc-500">
-                    {detectShikiLang(file().path)}
+                    {badge().label}
                   </span>
-                </div>
-                <div class="max-h-72 overflow-y-auto ap-scroll">
-                  <UnifiedFilePatch file={file()} highlightClient={props.highlightClient} />
-                </div>
-              </div>
-            )}
-          </Show>
-        </Show>
-      </div>
+                  <span class="truncate">{file.path}</span>
+                </button>
+              );
+            }}
+          </For>
+        </div>
 
-      {/* Adopt Footer */}
-      <div class="flex items-center justify-between gap-2 border-t border-zinc-800/80 px-3.5 py-2.5">
-        <button
-          type="button"
-          data-arena-adopt={props.entry.threadId}
-          aria-label={`Adopt Winner: ${engineLabel()}`}
-          title={
-            props.entry.hasActiveTurn
-              ? "Cannot adopt while this worker turn is still running"
-              : props.entry.thread?.status === "queued" ||
-                  props.entry.thread?.status === "awaiting_permission"
-                ? "Cannot adopt a candidate that has not started running yet"
-                : props.isDiffStale
-                  ? "Cannot adopt while displayed diff is stale; wait for or refresh latest diff"
-                  : !props.entry.hasAdoptableWorktree
-                    ? "Cannot adopt without a worker worktree and branch"
-                    : isDiffMissing()
-                      ? "Cannot adopt until a candidate diff has been loaded; click Refresh Diff"
-                      : undefined
-          }
-          disabled={isArenaAdoptionDisabled({
-            isConnected: props.isConnected,
-            isFinalized: props.isFinalized,
-            entry: props.entry,
-            isDiffStale: props.isDiffStale,
-          })}
-          onClick={() => props.onAdoptWinner(props.arena.id, props.entry.threadId, props.strategy)}
-          class="flex-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-[12px] font-semibold text-white transition-colors hover:bg-emerald-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
-        >
-          {props.entry.isWinner
-            ? "Adopted Winner"
-            : props.entry.hasActiveTurn
-              ? "Running…"
-              : props.strategy === "pr"
-                ? "Adopt Winner (PR)"
-                : "Adopt Winner"}
-        </button>
-      </div>
-    </article>
+        <Show when={activeFile()}>
+          {(file) => (
+            <div class="overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950">
+              <div class="flex items-center justify-between border-b border-zinc-800/80 bg-zinc-900/70 px-2.5 py-1">
+                <span class="truncate font-mono text-[10.5px] text-zinc-200">{file().path}</span>
+                <span class="shrink-0 font-mono text-[11px] uppercase text-zinc-400">
+                  {detectShikiLang(file().path)}
+                </span>
+              </div>
+              <UnifiedFilePatch file={file()} highlightClient={props.highlightClient} />
+            </div>
+          )}
+        </Show>
+      </Show>
+    </div>
   );
 }
 
+type View = "preview" | "summary" | "code";
+const views = [
+  { id: "preview", label: "Preview", icon: PanelTop },
+  { id: "summary", label: "Summary", icon: FileText },
+  { id: "code", label: "Code", icon: Code2 },
+] as const;
+const modes = [
+  { id: "fit", label: "Fit to pane", icon: Columns2 },
+  { id: "desktop", label: "Desktop · 1280 px", icon: Monitor },
+  { id: "mobile", label: "Mobile · 390 px", icon: Smartphone },
+] as const;
+
+function CandidateSummary(props: {
+  entry: ArenaWorkerEntry;
+  checks: ReturnType<typeof recordedChecks>;
+  onCode: () => void;
+}) {
+  const totals = createMemo(() => computeArenaDiffTotals(props.entry.diff));
+  return (
+    <div class="ap-result ap-scroll">
+      <h3>What changed</h3>
+      <p>{outcome(props.entry)}</p>
+      <For each={reviewCautions(props.entry, props.checks)}>
+        {(item) => <p class="ap-caution mt-2 text-[13px]">{item.detail}</p>}
+      </For>
+      <Show when={props.entry.thread?.finishNextSteps}>
+        <h3>Next step</h3>
+        <p>{props.entry.thread?.finishNextSteps}</p>
+      </Show>
+      <h3>Checks in this run</h3>
+      <Show
+        when={props.checks.length}
+        fallback={<p class="ap-secondary">No check commands recorded.</p>}
+      >
+        <For each={props.checks}>
+          {(check) => (
+            <div class="ap-check-line">
+              <code>{check.inputSummary}</code>
+              <span classList={{ "ap-caution": check.status === "failed" }}>
+                {check.status === "completed" ? "Ran" : check.status}
+              </span>
+            </div>
+          )}
+        </For>
+        <p class="ap-secondary">Open the conversation to verify the output.</p>
+      </Show>
+      <Show when={props.entry.diff}>
+        <h3>Scope</h3>
+        <button type="button" class="ap-link" onClick={props.onCode}>
+          {totals().fileCount} {totals().fileCount === 1 ? "file" : "files"} · +{totals().additions}{" "}
+          −{totals().deletions} · View code
+        </button>
+      </Show>
+    </div>
+  );
+}
+
+function adoptionReason(
+  entry: ArenaWorkerEntry,
+  stale: boolean,
+  props: ArenaSplitViewProps,
+): string | null {
+  if (!props.canManage) return "Full access is required to choose a version.";
+  if (!props.isConnected) return "Reconnect to choose a version.";
+  if (entry.thread?.status === "awaiting_permission") return "Waiting for approval.";
+  if (entry.hasActiveTurn) return "Still working.";
+  if (!entry.latestTurn || entry.thread?.status === "queued") return "Waiting to start.";
+  if (!entry.hasAdoptableWorktree) return "No branch available to adopt.";
+  if (entry.diffLoading) return "Checking changes…";
+  if (!entry.diff || entry.diffError || stale) return "Changes need refreshing.";
+  return null;
+}
+
 export function ArenaSplitView(props: ArenaSplitViewProps) {
-  const highlightClient = props.highlightClient ?? getSharedShikiHighlightClient();
-  const [adoptStrategy, setAdoptStrategy] = createSignal<ArenaAdoptionStrategy>("merge");
+  const highlightClient = () => props.highlightClient ?? getSharedShikiHighlightClient();
 
   const entries = createMemo(() =>
     buildArenaWorkerEntries(
@@ -574,13 +422,140 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
     }
   });
 
+  const [chosenView, setView] = createSignal<View>();
+  const [mode, setMode] = createSignal<PreviewMode>("fit");
+  const [synced, setSynced] = createSignal(true);
+  const [version, refresh] = createSignal(0);
+  const [sources, setSources] = createSignal<readonly ArenaPreviewResult[]>();
+  const [attachments, attach] = createSignal<Record<string, string | undefined>>({});
+  const [expanded, setExpanded] = createSignal<number | null>(null);
+  const [single, setSingle] = createSignal(0);
+  const [pair, setPair] = createSignal([0, 1]);
+  const [decision, setDecision] = createSignal<
+    { threadId: string; revision: string } | "discard"
+  >();
+  const [pending, setPending] = createSignal(false);
+  const selected = createMemo(() => {
+    const target = decision();
+    return target && target !== "discard" ? entriesById()[target.threadId] : undefined;
+  });
+  const canSeePreview = () => props.isConnected && props.canPreview && !isFinalized();
+  const sourceFor = (threadId: string) => sources()?.find((item) => item.threadId === threadId);
+  const hasSite = createMemo(
+    () =>
+      !isFinalized() &&
+      (sources()?.some((item) => item.kind !== "unavailable") ||
+        Object.values(attachments()).some(Boolean)),
+  );
+  const view = createMemo<View>(() =>
+    isFinalized() || !props.canPreview
+      ? chosenView() === "code"
+        ? "code"
+        : "summary"
+      : (chosenView() ??
+        (canSeePreview() && (sources() === undefined || hasSite()) ? "preview" : "summary")),
+  );
+  const pairIds = () => pair().map((index) => props.arena.workerThreadIds[index] ?? "");
+  const interactive = () =>
+    pairIds().some((id) => sourceFor(id)?.kind === "site" || !!attachments()[id]);
+  const syncable = () =>
+    pairIds().every((id) => sourceFor(id)?.kind === "site" && !attachments()[id]);
+  const bridge = createPreviewBridge(() => synced() && syncable());
+  const reviewable = () => props.canManage && props.isConnected && !isFinalized() && !pending();
+  const letter = (index: number) => String.fromCharCode(65 + index);
+  const label = (entry: ArenaWorkerEntry) => ENGINE_META[entry.engine].label;
+  const stateLabel = (entry: ArenaWorkerEntry) =>
+    entry.isWinner ? "Adopted" : THREAD_LABEL[entry.thread?.status ?? "queued"];
+  const labelFor = (entry: ArenaWorkerEntry) =>
+    `${letter(props.arena.workerThreadIds.indexOf(entry.threadId))} · ${label(entry)}`;
+  const stale = (entry: ArenaWorkerEntry) =>
+    isArenaDiffStale(entry, fetchedKeys()[entry.threadId] ?? null);
+  const locked = (entry: ArenaWorkerEntry) =>
+    !reviewable() ||
+    isArenaAdoptionDisabled({
+      isConnected: props.isConnected,
+      isFinalized: isFinalized(),
+      entry,
+      isDiffStale: stale(entry),
+    });
+  const revision = (entry: ArenaWorkerEntry) =>
+    JSON.stringify([
+      entry.latestTurn?.id,
+      entry.latestTurn?.status,
+      entry.thread?.revision,
+      entry.diff?.headRef,
+      props.diffReceivedCount?.[entry.threadId],
+      props.worktrees?.[entry.threadId]?.branchName,
+    ]);
+  const validDecision = () => {
+    const target = decision();
+    const entry = selected();
+    if (target === "discard") return reviewable();
+    return Boolean(entry && target && !locked(entry) && target.revision === revision(entry));
+  };
+  const confirm = (strategy: ArenaAdoptionStrategy) => {
+    if (!validDecision()) return;
+    const entry = selected();
+    setPending(true);
+    setDecision(undefined);
+    if (entry) props.onAdoptWinner(props.arena.id, entry.threadId, strategy);
+    else props.onDiscardArena(props.arena.id);
+  };
+  const allItems = createMemo(() => Object.values(props.items));
+  const previewKey = createMemo(() =>
+    canSeePreview()
+      ? JSON.stringify([
+          props.arena.id,
+          version(),
+          ...entries().map((e) => [
+            e.threadId,
+            props.worktrees?.[e.threadId]?.worktreePath,
+            resolveTerminalFetchKey(e.latestTurn),
+          ]),
+        ])
+      : null,
+  );
+  createEffect(
+    on(previewKey, (key) => {
+      setSources(key ? undefined : []);
+      if (key) onCleanup(props.observePreviews(props.arena.id, setSources));
+      else attach({});
+    }),
+  );
+  createEffect(
+    on(
+      () => props.arena.id,
+      () => {
+        setView(undefined);
+        setSingle(0);
+        setPair([0, 1]);
+        setExpanded(null);
+        setDecision(undefined);
+        setPending(false);
+        attach({});
+      },
+    ),
+  );
+  createEffect(() => {
+    if (isFinalized() || !props.isConnected || !props.canManage) {
+      setDecision(undefined);
+      setPending(false);
+    }
+    if (props.lastError) setPending(false);
+  });
+  function selectPair(side: number, index: number) {
+    setPair((prev) => {
+      const next = [...prev];
+      if (next[1 - side] === index) next[1 - side] = prev[side] ?? 0;
+      next[side] = index;
+      return next;
+    });
+    setExpanded(null);
+    setSingle(index);
+  }
+
   return (
-    <main
-      aria-label="Arena Split Comparison"
-      data-arena-view={props.arena.id}
-      data-arena-status={props.arena.status}
-      class="flex h-full min-w-0 flex-1 flex-col bg-zinc-950"
-    >
+    <div class="ap-arena flex min-h-0 min-w-0 flex-1 flex-col" data-mode={view()}>
       {/* Safe Mode Alert Banner */}
       <Show when={props.safeMode.active}>
         <div class="flex items-center justify-between border-b border-amber-500/30 bg-amber-950/50 px-4 py-2 text-[12px] text-amber-200">
@@ -589,8 +564,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
               Safe Mode
             </span>
             <span>
-              {props.safeMode.reason ??
-                "Crash-loop detected; autonomous outbox workers and subscriptions are paused."}
+              {props.safeMode.reason ?? "Automatic work is paused. Check Settings for details."}
             </span>
           </div>
         </div>
@@ -608,7 +582,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
               <span class="rounded bg-rose-500/20 px-1.5 py-0.5 font-mono text-[10px] uppercase text-rose-300">
                 {err().code}
               </span>
-              <span class="truncate">{err().message}</span>
+              <span class="break-words">{err().message}</span>
             </div>
             <button
               type="button"
@@ -621,94 +595,411 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
         )}
       </Show>
 
-      {/* Arena Split Header */}
-      <header class="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-zinc-800/90 px-4">
-        <div class="flex min-w-0 items-center gap-2">
-          <button
-            type="button"
-            aria-label="Back to Chat"
-            onClick={props.onBackToChat}
-            class="shrink-0 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11.5px] font-medium text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
+      <header class="ap-compare-tools">
+        <button
+          type="button"
+          class="ap-icon"
+          aria-label="Back to Chat"
+          title="Back to chat"
+          onClick={props.onBackToChat}
+        >
+          <Icon name={ArrowLeft} size={16} />
+          <span class="ap-wide-label">Chat</span>
+        </button>
+        <fieldset class="ap-segment" aria-label="Compare by">
+          <For
+            each={views.filter((v) => v.id !== "preview" || (props.canPreview && !isFinalized()))}
           >
-            ← Back to Chat
-          </button>
-          <h1 class="truncate text-[13.5px] font-semibold text-zinc-100">{props.arena.title}</h1>
-          <span
-            class={`shrink-0 rounded-full border px-2 py-0.5 font-mono text-[10px] uppercase tracking-wider ${arenaStatusClass(
-              props.arena.status,
-            )}`}
-          >
-            {props.arena.status}
-          </span>
-          <span class="hidden shrink-0 rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400 xl:inline">
-            base {props.arena.baseCommit.slice(0, 8)} · ctx v{props.arena.contextVersion}
-          </span>
-        </div>
-
-        <div class="flex shrink-0 items-center gap-2">
-          <select
-            aria-label="Adoption Strategy"
-            value={adoptStrategy()}
-            disabled={!props.isConnected || isFinalized()}
-            onChange={(ev) => setAdoptStrategy(ev.currentTarget.value as ArenaAdoptionStrategy)}
-            class="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50"
-          >
-            <option value="merge">Adopt: Merge</option>
-            <option value="pr">Adopt: Create PR</option>
-          </select>
-
-          <button
-            type="button"
-            aria-label="Discard Arena"
-            disabled={!props.isConnected || isFinalized()}
-            onClick={() => props.onDiscardArena(props.arena.id)}
-            class="rounded-md border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11.5px] font-medium text-rose-200 transition-colors hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-45"
-          >
-            Discard Arena
-          </button>
-        </div>
-      </header>
-
-      {/* Shared Fairness Prompt Strip */}
-      <div class="shrink-0 border-b border-zinc-800/80 bg-zinc-900/40 px-4 py-2">
-        <div class="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
-          <div class="min-w-0 flex-1 text-zinc-300">
-            <span class="mr-2 font-mono text-[10px] font-semibold uppercase tracking-wider text-indigo-300">
-              Arena Prompt
-            </span>
-            <span>{props.arena.prompt}</span>
-          </div>
-          <span class="shrink-0 font-mono text-[10.5px] text-zinc-500">
-            {props.arena.engines.length} engines · shared snapshot
-          </span>
-        </div>
-      </div>
-
-      {/* Side-by-Side Comparison Columns */}
-      <div class="ap-scroll flex-1 overflow-y-auto p-4">
-        <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
-          <For each={props.arena.workerThreadIds}>
-            {(workerId) => (
-              <Show when={entriesById()[workerId]}>
-                {(entryAccessor) => (
-                  <ArenaWorkerColumn
-                    arena={props.arena}
-                    entry={entryAccessor()}
-                    isDiffStale={isArenaDiffStale(entryAccessor(), fetchedKeys()[workerId] ?? null)}
-                    isFinalized={isFinalized()}
-                    strategy={adoptStrategy()}
-                    isConnected={props.isConnected}
-                    highlightClient={highlightClient}
-                    onSelectThread={props.onSelectThread}
-                    onRequestDiff={handleRequestDiff}
-                    onAdoptWinner={props.onAdoptWinner}
-                  />
-                )}
-              </Show>
+            {(item) => (
+              <button
+                type="button"
+                aria-pressed={view() === item.id}
+                onClick={() => setView(item.id)}
+              >
+                <Icon name={item.icon} size={15} />
+                {item.label}
+              </button>
             )}
           </For>
+        </fieldset>
+        <Show when={view() === "preview" && canSeePreview()}>
+          <div class="ap-preview-tools">
+            <Show when={interactive()}>
+              <fieldset class="ap-segment" aria-label="Preview width">
+                <For each={modes}>
+                  {(size) => (
+                    <button
+                      type="button"
+                      aria-pressed={mode() === size.id}
+                      onClick={() => setMode(size.id)}
+                      aria-label={size.label}
+                      title={size.label}
+                    >
+                      <Icon name={size.icon} size={16} />
+                    </button>
+                  )}
+                </For>
+              </fieldset>
+              <button
+                type="button"
+                class="ap-icon"
+                disabled={!syncable()}
+                aria-label="Sync scroll"
+                aria-pressed={syncable() && synced()}
+                title={
+                  syncable()
+                    ? "Sync scroll position between previews"
+                    : "Requires two interactive builds"
+                }
+                onClick={() => setSynced((value) => !value)}
+              >
+                <Icon name={UnfoldVertical} size={15} />
+                <span class="ap-wide-label">Sync scroll</span>
+              </button>
+            </Show>
+            <button
+              type="button"
+              class="ap-icon"
+              aria-label="Reload previews"
+              title="Look for updated previews"
+              onClick={() => refresh((n) => n + 1)}
+            >
+              <Icon name={RefreshCw} size={15} />
+            </button>
+          </div>
+        </Show>
+        <Show when={!isFinalized() && props.canManage}>
+          <button
+            type="button"
+            class="ap-icon ap-discard"
+            aria-label="Discard Arena"
+            title="Discard comparison…"
+            disabled={!reviewable()}
+            onClick={() => setDecision("discard")}
+          >
+            <Icon name={Trash2} size={15} />
+          </button>
+        </Show>
+      </header>
+      <details class="ap-compare-prompt ap-scroll">
+        <summary>
+          <span>
+            {isFinalized()
+              ? props.arena.status === "adopted"
+                ? "Adopted"
+                : "Discarded"
+              : `${entries().length} versions`}
+          </span>
+          <span>{props.arena.prompt}</span>
+        </summary>
+        <p>
+          Same starting commit <code>{props.arena.baseCommit.slice(0, 8) || "unavailable"}</code> ·
+          Shared context v{props.arena.contextVersion}
+        </p>
+      </details>
+      <Show when={!hasSite() && !isFinalized() && view() === "summary" && sources()}>
+        <div class="ap-no-preview">
+          {!props.canPreview
+            ? "Previews are available on the host computer."
+            : !props.isConnected
+              ? "Previews are offline."
+              : "No web preview available."}
+          <Show when={canSeePreview()}>
+            <button type="button" class="ap-link" onClick={() => setView("preview")}>
+              Set up a preview
+            </button>
+          </Show>
         </div>
+      </Show>
+      <Show when={pending()}>
+        <div role="status" class="ap-no-preview">
+          Applying your decision…
+        </div>
+      </Show>
+      <div class="ap-single-bar">
+        <fieldset class="ap-single-picker ap-segment" aria-label="Switch version">
+          <For each={props.arena.workerThreadIds}>
+            {(id, index) => (
+              <button
+                type="button"
+                aria-pressed={single() === index()}
+                onClick={() => {
+                  if (!pair().includes(index()))
+                    selectPair(pair().indexOf(single()) === 1 ? 1 : 0, index());
+                  else {
+                    setExpanded(null);
+                    setSingle(index());
+                  }
+                }}
+                aria-label={`View ${letter(index())} · ${ENGINE_META[entriesById()[id]?.engine ?? "claude"].label}`}
+              >
+                {letter(index())}
+              </button>
+            )}
+          </For>
+        </fieldset>
+        <Show when={entries()[single()]}>
+          {(entry) => (
+            <>
+              <div class="flex-1 min-w-0">
+                <strong class="block truncate text-[13px]">{label(entry())}</strong>
+                <span class="ap-version-state block truncate">{stateLabel(entry())}</span>
+              </div>
+              <button
+                type="button"
+                class="ap-icon"
+                aria-label={`Open conversation for ${labelFor(entry())}`}
+                title="Open conversation"
+                onClick={() => props.onSelectThread(entry().threadId)}
+              >
+                <Icon name={MessageSquare} size={15} />
+              </button>
+            </>
+          )}
+        </Show>
       </div>
-    </main>
+
+      <div class="ap-comparison ap-scroll">
+        <For each={props.arena.workerThreadIds}>
+          {(workerId, index) => (
+            <Show when={entriesById()[workerId]}>
+              {(entry) => {
+                const reason = () => adoptionReason(entry(), stale(entry()), props);
+                const checks = createMemo(() =>
+                  recordedChecks(allItems(), workerId, entry().latestTurn?.id),
+                );
+                const warnings = createMemo(() => reviewCautions(entry(), checks()));
+                const large = () => expanded() === index();
+                const toggleFocus = () => {
+                  setExpanded(large() ? null : index());
+                  setSingle(index());
+                };
+                return (
+                  <article
+                    data-arena-worker-id={workerId}
+                    data-arena-engine={entry().engine}
+                    data-arena-winner={entry().isWinner ? "true" : "false"}
+                    data-single={single() === index() ? "true" : "false"}
+                    data-in-pair={
+                      (expanded() === null ? pair().includes(index()) : large()) ? "true" : "false"
+                    }
+                    aria-label={labelFor(entry())}
+                    style={{ order: pair().indexOf(index()) }}
+                  >
+                    <header class="ap-version-head">
+                      <Show
+                        when={
+                          entries().length > 2 && expanded() === null && pair().includes(index())
+                        }
+                        fallback={
+                          <>
+                            <span class="ap-version-letter">{letter(index())}</span>
+                            <strong>{label(entry())}</strong>
+                          </>
+                        }
+                      >
+                        <select
+                          class="ap-engine-select"
+                          aria-label={pair()[0] === index() ? "Left version" : "Right version"}
+                          onChange={(ev) => {
+                            const target = Number(ev.currentTarget.value);
+                            ev.currentTarget.value = String(index());
+                            const side = pair().indexOf(index());
+                            selectPair(side, target);
+                            const name = side === 0 ? "Left version" : "Right version";
+                            queueMicrotask(() =>
+                              document
+                                .querySelector<HTMLSelectElement>(
+                                  `.ap-engine-select[aria-label="${name}"]`,
+                                )
+                                ?.focus({ preventScroll: true }),
+                            );
+                          }}
+                        >
+                          <For each={props.arena.workerThreadIds}>
+                            {(id, option) => (
+                              <option value={option()} selected={option() === index()}>
+                                {letter(option())} ·{" "}
+                                {ENGINE_META[entriesById()[id]?.engine ?? "claude"].label}
+                              </option>
+                            )}
+                          </For>
+                        </select>
+                      </Show>
+                      <span class="ap-version-state">{stateLabel(entry())}</span>
+                      <button
+                        type="button"
+                        class="ap-icon"
+                        aria-label={`Open conversation for ${labelFor(entry())}`}
+                        title="Open conversation"
+                        onClick={() => props.onSelectThread(workerId)}
+                      >
+                        <Icon name={MessageSquare} size={15} />
+                      </button>
+                      <button
+                        type="button"
+                        class="ap-icon ap-expand-version"
+                        aria-label={
+                          large() ? "Compare side by side" : `Expand ${labelFor(entry())}`
+                        }
+                        title={large() ? "Compare side by side" : "Expand version"}
+                        onClick={toggleFocus}
+                      >
+                        <Show when={large()} fallback={<Icon name={Maximize2} size={15} />}>
+                          <Icon name={Minimize2} size={15} />
+                        </Show>
+                      </button>
+                    </header>
+                    <div class="ap-version-view" hidden={view() !== "preview"}>
+                      <Show when={!isFinalized()}>
+                        <ArenaPreview
+                          label={labelFor(entry())}
+                          result={sourceFor(workerId)}
+                          loading={canSeePreview() && !sources()}
+                          connected={props.isConnected}
+                          local={props.canPreview}
+                          canPrepare={
+                            props.canManage &&
+                            !!entry().thread &&
+                            !entry().hasActiveTurn &&
+                            !!props.worktrees?.[workerId]
+                          }
+                          startedAt={entry().latestTurn?.startedAt}
+                          mode={mode()}
+                          bridge={bridge}
+                          attached={attachments()[workerId]}
+                          version={version()}
+                          reserved={[
+                            props.wsUrl,
+                            window.location.href,
+                            ...Object.entries(attachments()).flatMap(([id, url]) =>
+                              url && id !== workerId ? [url] : [],
+                            ),
+                          ]}
+                          onAttach={(url) => attach((prev) => ({ ...prev, [workerId]: url }))}
+                          onPrepare={() => props.onPreparePreview(workerId)}
+                          onReload={() => refresh((n) => n + 1)}
+                        />
+                      </Show>
+                    </div>
+                    <Show when={view() === "summary"}>
+                      <CandidateSummary
+                        entry={entry()}
+                        checks={checks()}
+                        onCode={() => setView("code")}
+                      />
+                    </Show>
+                    <Show when={view() === "code"}>
+                      <div class="ap-version-code ap-scroll">
+                        <CandidateCode
+                          entry={entry()}
+                          isDiffStale={stale(entry())}
+                          highlightClient={highlightClient()}
+                          isConnected={props.isConnected}
+                          onRequestDiff={handleRequestDiff}
+                        />
+                      </div>
+                    </Show>
+                    <footer class="ap-version-footer">
+                      <div>
+                        <Show when={view() !== "summary" && warnings()[0]}>
+                          <button
+                            type="button"
+                            class="ap-caution"
+                            onClick={() => setView("summary")}
+                          >
+                            {warnings()[0]?.label}
+                            {warnings().length > 1 ? ` +${warnings().length - 1}` : ""}
+                          </button>
+                        </Show>
+                        <Show when={view() === "preview"}>
+                          <button
+                            type="button"
+                            class="ap-brief"
+                            title="Read full summary"
+                            onClick={() => setView("summary")}
+                          >
+                            {outcome(entry())}
+                          </button>
+                        </Show>
+                        <Show when={view() !== "preview"}>
+                          <button
+                            type="button"
+                            class="ap-link"
+                            onClick={() => props.onSelectThread(workerId)}
+                          >
+                            Open conversation
+                          </button>
+                        </Show>
+                        <Show when={!isFinalized() && reason()}>
+                          <div class="ap-choose-reason">
+                            {reason()}
+                            <Show when={entry().thread?.status === "awaiting_permission"}>
+                              <button type="button" class="ap-link" onClick={props.onOpenInbox}>
+                                Open inbox
+                              </button>
+                            </Show>
+                            <Show
+                              when={
+                                props.isConnected &&
+                                !entry().diffLoading &&
+                                (stale(entry()) || entry().diffError)
+                              }
+                            >
+                              <button
+                                type="button"
+                                class="ap-link"
+                                onClick={() => handleRequestDiff(workerId)}
+                              >
+                                Retry
+                              </button>
+                            </Show>
+                          </div>
+                        </Show>
+                      </div>
+                      <Show when={!isFinalized() && props.canManage}>
+                        <button
+                          type="button"
+                          data-arena-adopt={workerId}
+                          class="ap-choose"
+                          disabled={locked(entry())}
+                          aria-label={`Choose ${labelFor(entry())}`}
+                          aria-haspopup="dialog"
+                          onClick={() => {
+                            setDecision({ threadId: workerId, revision: revision(entry()) });
+                          }}
+                        >
+                          Choose {letter(index())}
+                        </button>
+                      </Show>
+                    </footer>
+                  </article>
+                );
+              }}
+            </Show>
+          )}
+        </For>
+      </div>
+
+      <Show when={decision()}>
+        <ArenaDecision
+          entry={selected()}
+          discard={decision() === "discard"}
+          count={entries().length}
+          labelFor={labelFor}
+          branch={props.worktrees?.[selected()?.threadId ?? ""]?.baseBranch}
+          attached={!!attachments()[selected()?.threadId ?? ""]}
+          preview={sourceFor(selected()?.threadId ?? "")}
+          checks={recordedChecks(
+            allItems(),
+            selected()?.threadId ?? "",
+            selected()?.latestTurn?.id,
+          )}
+          valid={validDecision()}
+          onClose={() => setDecision(undefined)}
+          onConfirm={confirm}
+        />
+      </Show>
+    </div>
   );
 }

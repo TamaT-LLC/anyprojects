@@ -161,7 +161,28 @@ export interface WorkspaceProjectionSnapshot {
   readonly authContext?: RemoteAuthContext;
 }
 
+/** Ephemeral, connection-scoped capabilities. Never part of the workspace projection. */
+export type ArenaPreviewResult =
+  | {
+      readonly threadId: string;
+      readonly kind: "site" | "image";
+      readonly url: string;
+      readonly entry: string;
+      readonly modifiedAt: number;
+    }
+  | {
+      readonly threadId: string;
+      readonly kind: "unavailable";
+      readonly reason: "no-worktree" | "build" | "missing" | "unreadable";
+    };
+
 export type ServerFrame =
+  | {
+      readonly t: "arenaPreview";
+      readonly requestId: string;
+      readonly arenaId: string;
+      readonly previews: readonly ArenaPreviewResult[];
+    }
   | {
       readonly t: "snapshot";
       readonly epoch: string;
@@ -225,6 +246,15 @@ export type ServerFrame =
     };
 
 export type ClientFrame =
+  | {
+      readonly t: "requestArenaPreview";
+      readonly requestId: string;
+      readonly arenaId: string;
+    }
+  | {
+      readonly t: "releaseArenaPreview";
+      readonly requestId: string;
+    }
   | {
       readonly t: "subscribe";
       readonly projectId: string;

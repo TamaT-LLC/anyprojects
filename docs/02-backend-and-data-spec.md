@@ -384,3 +384,12 @@ CREATE TABLE inflight_messages (
 ### 暴走防止ガード
 * ユーザー発話を挟まない連続 `inbox` ターン数が `projects.max_autonomous_turns`（既定 6）に達した場合、自動起動を一時停止して UI に「自律継続の確認」を求める。
 * `running` 状態の Worker 数が `projects.max_concurrent_workers`（既定 4）に達している場合、新規 `spawn_worker` / `/btw` は `status = 'queued'` で待機し、空きが出た順に Outbox から起動する。
+
+## 6. Arena プレビューの配信
+
+`WsGateway` は購読済みローカル接続から Arena ID を受け取り、現在のプロジェクトで進行中・選択待ちの比較に所属する Worker、リポジトリと Worktree を再確認する。パスや起動コマンドはクライアントから受け取らない。リモート接続では `full` も含めてこの機能を利用できない。
+
+* `ArenaPreviewSession` は接続ごとに最大1つ。成果物が見つかると 127.0.0.1 の動的ポートを使い、案ごとに128ビットのランダム値を含む `<hex>.localhost` を割り当てる。ゲートウェイの購読先変更、置き換え、解放、比較の終了、Worktree の変更、切断、サーバー停止時に破棄する。URL はイベント、SQLite、Outbox、投影状態に含めない。
+* 探索順は `preview.html`、`preview/index.html`、`dist`・`build`・`out`・`apps/web/dist`・`web/dist` 内の `index.html`、`preview.png`・`preview.webp`・`preview.jpg`、ルートの `index.html`。ビルド前のソースを参照する入口はスキップする。自動検出できるパスと拡張子は [配信実装](../apps/server/src/ws/arena-preview.ts) で限定する。
+* 許可された Host に対する GET と HEAD だけを処理する。正規パス、ファイル種別、リンクとサイズを検査し、隠しパス、`node_modules`、シンボリックリンク・ハードリンクなどは配信しない。上限は HTML が 2 MiB、その他が 12 MiB。ルート直下の入口には静的アセットの追加制限を適用する。
+* HTTP の CSP とブラウザの iframe sandbox でスクリプトの実行範囲を制限する。管理ページの通信先は同じプレビュー配信元に限定し、フォーム送信、親画面の DOM へのアクセス、外部のスクリプト読み込みを許可しない。認証情報やトークンの注入はしない。ユーザーが手で指定するローカルアプリには iframe 側の制約を適用し、この配信サーバーは経由しない。

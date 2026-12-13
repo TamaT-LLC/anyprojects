@@ -14,6 +14,7 @@
   },
   "dependencies": {
     "@anyprojects/contracts": "workspace:*",
+    "lucide": "1.91.0",
     "shiki": "^3.4.0",
     "solid-js": "^1.9.9",
     "ulid": "^3.0.2"
