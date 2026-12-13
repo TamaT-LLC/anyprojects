@@ -174,6 +174,8 @@ export interface StartServerOptions {
   readonly tailscaleRunner?: CommandRunner;
   /** Phase 5: daemon version reported on `control.sock` status (default "0.1.0"). */
   readonly version?: string;
+  /** Phase 5 test hook: invoked once `DaemonLifecycle` is created during startup. */
+  readonly onDaemonLifecycleReady?: (lifecycle: DaemonLifecycle) => void;
 }
 
 export interface AnyProjectsServerHandle {
@@ -435,6 +437,7 @@ export async function startAnyProjectsServer(
           controller: daemonLifecycle,
           notifications: notificationHub,
         });
+        options.onDaemonLifecycleReady?.(daemonLifecycle);
 
         const subscriptionCallbacks = buildSubscriptionRunnerCallbacks(commandQueue);
         const ghRunner = options.subscriptionGhRunner ?? options.prRunner;
@@ -749,9 +752,11 @@ export async function startAnyProjectsServer(
     };
   } catch (err) {
     runtimeRefs.unwirePhase5?.();
+    runtimeRefs.daemonLifecycle?.markShuttingDown();
     await runtimeRefs.subscriptionRunner?.stop().catch(() => undefined);
     runtimeRefs.reminderScheduler?.close();
     runtimeRefs.inboxScheduler?.close();
+    await runtimeRefs.sessionManager?.gracefulShutdown().catch(() => undefined);
     await runtimeRefs.controlSocketServer?.close().catch(() => undefined);
     runtimeRefs.daemonLifecycle?.close();
     if (runtimeRefs.udsMcpServer) {

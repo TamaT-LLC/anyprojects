@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { EventSink } from "../src/db/event-sink.js";
 import { MainDb } from "../src/db/main-db.js";
 import {
+  decide,
   getSubscriptionDedupeInboxItemId,
   MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS,
   OrchestratorError,
@@ -762,13 +763,170 @@ describe("Phase 5 subscriptions state machine + SQLite persistence", () => {
     ctx.db.close();
     const reopened = reopenQueue(ctx.dbPath);
     const reopenedState = reopened.db.readOrchestratorState();
+    expect(reopenedState.subscriptionDedupeKeys["sub-a"]).toEqual(bucketA);
     expect(
       getSubscriptionDedupeInboxItemId(reopenedState, "sub-a", `cron:sub-a:${totalForA - 1}`),
     ).toBe(`inbox-a-${totalForA - 1}`);
     expect(
+      getSubscriptionDedupeInboxItemId(
+        reopenedState,
+        "sub-a",
+        `cron:sub-a:${MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS}`,
+      ),
+    ).toBe(`inbox-a-${MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS}`);
+    expect(
+      getSubscriptionDedupeInboxItemId(
+        reopenedState,
+        "sub-a",
+        `cron:sub-a:${MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS - 1}`,
+      ),
+    ).toBeUndefined();
+    expect(
       getSubscriptionDedupeInboxItemId(reopenedState, "sub-b", "cron:sub-b:2026-12-13T00:00"),
     ).toBe("inbox-b-1");
+
+    const nextKey = `cron:sub-a:${totalForA}`;
+    const nextCmd = {
+      type: "RecordSubscriptionTrigger",
+      projectId: "proj",
+      coordinatorThreadId: "coord-proj",
+      inboxItemId: `inbox-a-${totalForA}`,
+      cursorStateJson: null,
+      triggeredAt: ctx.advanceClock(1),
+      trigger: {
+        subscriptionId: "sub-a",
+        source: "cron",
+        dedupeKey: nextKey,
+        summary: `A ${totalForA}`,
+        body: "Check",
+        trustLevel: "trusted",
+      },
+    } as const;
+    const inMemoryAfterOne = decide(stateAfter, nextCmd, {
+      commandId: "cmd-in-mem-next",
+      now: nextCmd.triggeredAt,
+      nextId: () => "evt-in-mem-next",
+    }).nextState;
+    await reopened.queue.enqueue({ source: "runtime", command: nextCmd });
+    const reopenedAfterOne = reopened.queue.getState();
+    expect(reopenedAfterOne.subscriptionDedupeKeys["sub-a"]).toEqual(
+      inMemoryAfterOne.subscriptionDedupeKeys["sub-a"],
+    );
+    expect(
+      getSubscriptionDedupeInboxItemId(
+        reopenedAfterOne,
+        "sub-a",
+        `cron:sub-a:${MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS}`,
+      ),
+    ).toBe(`inbox-a-${MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS}`);
+    expect(
+      getSubscriptionDedupeInboxItemId(
+        reopenedAfterOne,
+        "sub-a",
+        `cron:sub-a:${MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS - 1}`,
+      ),
+    ).toBeUndefined();
+
+    // Re-accepting an evicted key at the same timestamp replaces its inboxItemId cleanly on reopen.
+    const sameTimestamp = nextCmd.triggeredAt;
+    await reopened.queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "RecordSubscriptionTrigger",
+        projectId: "proj",
+        coordinatorThreadId: "coord-proj",
+        inboxItemId: "inbox-a-0-reaccepted",
+        cursorStateJson: null,
+        triggeredAt: sameTimestamp,
+        trigger: {
+          subscriptionId: "sub-a",
+          source: "cron",
+          dedupeKey: "cron:sub-a:0",
+          summary: "A 0 reaccepted",
+          body: "Check",
+          trustLevel: "trusted",
+        },
+      },
+    });
     reopened.db.close();
+    const reopenedAgain = reopenQueue(ctx.dbPath);
+    const stateAfterReaccept = reopenedAgain.db.readOrchestratorState();
+    expect(getSubscriptionDedupeInboxItemId(stateAfterReaccept, "sub-a", "cron:sub-a:0")).toBe(
+      "inbox-a-0-reaccepted",
+    );
+    reopenedAgain.db.close();
+  });
+
+  it("rejects stale triggers and ignores stale poll state when expectedConfig no longer matches", async () => {
+    const ctx = await createCtx("proj-stale");
+    const initialConfig: SubscriptionConfig = {
+      source: "github_pr",
+      repo: "acme/old",
+      events: ["opened"],
+    };
+    const updatedConfig: SubscriptionConfig = {
+      source: "github_pr",
+      repo: "acme/new",
+      events: ["opened"],
+    };
+    await ctx.queue.enqueue({
+      source: "external",
+      command: {
+        type: "CreateSubscription",
+        projectId: "proj-stale",
+        subscriptionId: "sub-stale",
+        name: "PRs",
+        config: initialConfig,
+        enabled: true,
+      },
+    });
+    await ctx.queue.enqueue({
+      source: "external",
+      command: {
+        type: "UpdateSubscription",
+        projectId: "proj-stale",
+        subscriptionId: "sub-stale",
+        config: updatedConfig,
+      },
+    });
+
+    await expectOrchestratorError(
+      ctx.queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordSubscriptionTrigger",
+          projectId: "proj-stale",
+          coordinatorThreadId: "coord-proj-stale",
+          inboxItemId: "inbox-stale-1",
+          cursorStateJson: '{"streams":{"opened":{"since":1,"ids":["1"]}}}',
+          expectedConfig: initialConfig,
+          trigger: {
+            subscriptionId: "sub-stale",
+            source: "github_pr",
+            dedupeKey: "github_pr:acme/old#1:opened",
+            summary: "PR #1",
+            body: "Old repo",
+            trustLevel: "untrusted",
+          },
+        },
+      }),
+      "INVALID_STATE",
+    );
+    expect(ctx.db.getSubscription("sub-stale")?.cursorStateJson).toBeNull();
+    expect(ctx.db.listAllInboxItems()).toHaveLength(0);
+
+    await ctx.queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "RecordSubscriptionPollState",
+        projectId: "proj-stale",
+        subscriptionId: "sub-stale",
+        lastError: "old repo 502",
+        expectedConfig: initialConfig,
+      },
+    });
+    expect(ctx.db.getSubscription("sub-stale")?.lastError).toBeNull();
+    ctx.db.close();
   });
 
   it("migrates an old-schema database idempotently across repeated MainDb opens", () => {

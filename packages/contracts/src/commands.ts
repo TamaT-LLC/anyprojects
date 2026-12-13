@@ -609,6 +609,8 @@ export interface RecordSubscriptionTriggerCommand {
   readonly inboxItemId: string;
   readonly cursorStateJson: string | null;
   readonly triggeredAt?: number;
+  /** Config snapshot when the trigger was detected; rejects stale triggers after updates. */
+  readonly expectedConfig?: SubscriptionConfig;
 }
 
 /** Watcher-internal: persist cursor progress and/or the last poll error without a trigger. */
@@ -618,6 +620,8 @@ export interface RecordSubscriptionPollStateCommand {
   readonly subscriptionId: string;
   readonly cursorStateJson?: string | null;
   readonly lastError: string | null;
+  /** Config snapshot when polling started; ignores stale poll state after updates. */
+  readonly expectedConfig?: SubscriptionConfig;
 }
 
 export type Command =

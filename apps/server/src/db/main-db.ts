@@ -904,7 +904,19 @@ export class MainDb {
     );
     ensureColumn(this.writer, "subscriptions", "last_triggered_at", "INTEGER");
     ensureColumn(this.writer, "subscriptions", "last_error", "TEXT");
+    ensureColumn(
+      this.writer,
+      "subscriptions",
+      "dedupe_accepted_count",
+      "INTEGER NOT NULL DEFAULT 0",
+    );
     ensureColumn(this.writer, "subscriptions", "created_at", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn(
+      this.writer,
+      "subscription_trigger_dedupe",
+      "event_seq",
+      "INTEGER NOT NULL DEFAULT 0",
+    );
 
     if (dbPath !== ":memory:") {
       this.reader = new Database(dbPath, { readonly: true, fileMustExist: true });
@@ -2500,33 +2512,81 @@ export class MainDb {
   }
 
   private readSubscriptionDedupeKeyMap(): Record<string, SubscriptionDedupeState> {
-    const map: Record<string, SubscriptionDedupeState> = {};
+    interface DedupeRowWithCount extends RawSubscriptionDedupeRow {
+      dedupe_accepted_count: number | null;
+    }
     const rows = this.reader
       .prepare(
-        `SELECT subscription_id, dedupe_key, inbox_item_id
+        `SELECT
+           d.subscription_id,
+           d.dedupe_key,
+           d.inbox_item_id,
+           s.dedupe_accepted_count
          FROM (
            SELECT
              subscription_id,
              dedupe_key,
              inbox_item_id,
+             event_seq,
              triggered_at,
              rowid,
              ROW_NUMBER() OVER (
                PARTITION BY subscription_id
-               ORDER BY triggered_at DESC, rowid DESC
+               ORDER BY event_seq DESC, triggered_at DESC, rowid DESC
              ) AS rn
            FROM subscription_trigger_dedupe
-         )
-         WHERE rn <= ?
-         ORDER BY subscription_id ASC, triggered_at ASC, rowid ASC`,
+         ) d
+         LEFT JOIN subscriptions s ON s.id = d.subscription_id
+         WHERE d.rn <= ?
+         ORDER BY d.subscription_id ASC, d.event_seq ASC, d.triggered_at ASC, d.rowid ASC`,
       )
-      .all(MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS * 2) as RawSubscriptionDedupeRow[];
+      .all(MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS * 2) as DedupeRowWithCount[];
+
+    const bySub = new Map<string, DedupeRowWithCount[]>();
     for (const row of rows) {
-      map[row.subscription_id] = recordSubscriptionDedupeKey(
-        map[row.subscription_id],
-        row.dedupe_key,
-        row.inbox_item_id,
-      );
+      const list = bySub.get(row.subscription_id);
+      if (list) {
+        list.push(row);
+      } else {
+        bySub.set(row.subscription_id, [row]);
+      }
+    }
+
+    const map: Record<string, SubscriptionDedupeState> = {};
+    for (const [subscriptionId, subRows] of bySub) {
+      const acceptedCount = subRows[0]?.dedupe_accepted_count ?? 0;
+      if (acceptedCount <= 0) {
+        let bucket: SubscriptionDedupeState | undefined;
+        for (const row of subRows) {
+          bucket = recordSubscriptionDedupeKey(bucket, row.dedupe_key, row.inbox_item_id);
+        }
+        if (bucket) {
+          map[subscriptionId] = bucket;
+        }
+        continue;
+      }
+
+      const currentSize = ((acceptedCount - 1) % MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS) + 1;
+      const previousSize =
+        acceptedCount > MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS
+          ? MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS
+          : 0;
+      const relevant = subRows.slice(-(currentSize + previousSize));
+      const splitAt = Math.max(0, relevant.length - currentSize);
+      const previous: Record<string, string> = {};
+      for (const row of relevant.slice(0, splitAt)) {
+        previous[row.dedupe_key] = row.inbox_item_id;
+      }
+      const current: Record<string, string> = {};
+      const currentRows = relevant.slice(splitAt);
+      for (const row of currentRows) {
+        current[row.dedupe_key] = row.inbox_item_id;
+      }
+      map[subscriptionId] = {
+        current,
+        currentCount: currentRows.length,
+        previous,
+      };
     }
     return map;
   }

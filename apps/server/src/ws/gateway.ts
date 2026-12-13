@@ -32,6 +32,7 @@ import {
 import {
   authenticateConnection,
   classifyConnection,
+  isAllowedLocalOrigin,
   type RemoteAuthenticator,
   WS_CLOSE_DEVICE_TOKEN_REVOKED,
   WS_CLOSE_DEVICE_TOKEN_REVOKED_REASON,
@@ -153,6 +154,8 @@ export interface WsGatewayOptions {
   readonly discardArena?: DiscardArenaHandler;
   /** Phase 5: validates remote device tokens. `null`/omitted = every remote connection is rejected. */
   readonly remoteAuthenticator?: RemoteAuthenticator | null;
+  /** Interval in ms between periodic device-token expiry sweeps (default: 15_000ms). */
+  readonly authSweepIntervalMs?: number;
 }
 
 /**
@@ -207,6 +210,7 @@ export class WsGateway {
   private readonly streamFlushIntervalMs: number;
   private readonly bufferedAmountHighWaterMark: number;
   private readonly maxStreamChunkChars: number | undefined;
+  private readonly authSweepIntervalMs: number;
 
   private safeMode: SafeModeState;
   private getThreadDiffHandler: ThreadDiffHandler | undefined;
@@ -252,6 +256,7 @@ export class WsGateway {
     this.adoptArenaWinnerHandler = options.adoptArenaWinner;
     this.discardArenaHandler = options.discardArena;
     this.remoteAuthenticator = options.remoteAuthenticator ?? null;
+    this.authSweepIntervalMs = options.authSweepIntervalMs ?? DEFAULT_AUTH_SWEEP_INTERVAL_MS;
 
     this.unsubscribeQueue = this.commandQueue.onCommitted((result) => {
       this.handleCommittedCommand(result);
@@ -431,10 +436,6 @@ export class WsGateway {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
     }
-    if (this.authSweepTimer !== null) {
-      clearInterval(this.authSweepTimer);
-      this.authSweepTimer = null;
-    }
     let hasDeferredWork = false;
     for (const entry of this.liveBuffers.values()) {
       if (entry.completed) {
@@ -493,6 +494,12 @@ export class WsGateway {
         socket.destroy();
         return;
       }
+      const classification = classifyConnection(req);
+      if (classification.kind === "local" && !isAllowedLocalOrigin(req.headers.origin)) {
+        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+        socket.destroy();
+        return;
+      }
       wss.handleUpgrade(req, socket, head, (ws) => {
         wss.emit("connection", ws, req);
       });
@@ -544,7 +551,7 @@ export class WsGateway {
         for (const client of Array.from(this.clients.values())) {
           this.isClientStillAuthorized(client);
         }
-      }, DEFAULT_AUTH_SWEEP_INTERVAL_MS);
+      }, this.authSweepIntervalMs);
       this.authSweepTimer.unref();
     }
 
@@ -1307,7 +1314,11 @@ export class WsGateway {
   private authenticateRequest(
     req: IncomingMessage,
   ): { readonly ok: true; readonly context: RemoteAuthContext } | { readonly ok: false } {
-    const outcome = authenticateConnection(classifyConnection(req), this.remoteAuthenticator);
+    const classification = classifyConnection(req);
+    if (classification.kind === "local" && !isAllowedLocalOrigin(req.headers.origin)) {
+      return { ok: false };
+    }
+    const outcome = authenticateConnection(classification, this.remoteAuthenticator);
     return outcome.ok ? { ok: true, context: outcome.context } : { ok: false };
   }
 

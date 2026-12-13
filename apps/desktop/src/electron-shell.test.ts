@@ -319,7 +319,7 @@ describe("AnyProjectsDesktopShell", () => {
 
     expect(h.daemonCalls).toEqual(["ensureRunning"]);
     expect(h.windows).toHaveLength(1);
-    expect(h.windows[0]?.loadedUrls[0]).toBe("file:///app/web/index.html?port=43120");
+    expect(h.windows[0]?.loadedUrls[0]).toBe("file:///app/web/index.html?port=43125");
     // Initial backlog event was primed, not popped up as an OS notification.
     expect(h.shownNotifications).toHaveLength(0);
 
@@ -572,6 +572,107 @@ describe("AnyProjectsDesktopShell", () => {
     });
     await disposePromise;
     expect(lateCloses).toBe(1);
+  });
+
+  it("reloads renderer URL if daemon comes online later with a different wsPort, and keeps pre-subscribe cursor on catch-up", async () => {
+    const h = createHarness();
+    let statusAttempt = 0;
+    const pollAfterIds: (string | null | undefined)[] = [];
+    let pushDuringSubscribe: ((event: DesktopNotificationEvent) => void) | null = null;
+    const firstSub: { close: ((error: ControlClientError | null) => void) | null } = {
+      close: null,
+    };
+    let secondSub = false;
+
+    const control: DaemonControl = {
+      getStatus: async () => {
+        statusAttempt += 1;
+        if (statusAttempt === 1) {
+          throw new Error("daemon starting");
+        }
+        return makeStatus({ wsPort: 43999 });
+      },
+      beginDrain: async () => makeStatus({ phase: "draining", wsPort: 43999 }),
+      cancelDrain: async () => makeStatus({ wsPort: 43999 }),
+      forceInterruptAndDrain: async () => makeStatus({ phase: "draining", wsPort: 43999 }),
+      shutdown: async () => ({ accepted: true }),
+      pollNotifications: async (params) => {
+        pollAfterIds.push(params?.afterId);
+        if (pollAfterIds.length === 1) {
+          return { events: [makeEvent({ id: "ev-1" })], cursor: "ev-1" };
+        }
+        return {
+          events: [makeEvent({ id: "ev-2" }), makeEvent({ id: "ev-3" })],
+          cursor: "ev-3",
+        };
+      },
+      subscribeNotifications: async (onEvent) => {
+        pushDuringSubscribe = onEvent;
+        if (!secondSub) {
+          secondSub = true;
+          return {
+            closed: new Promise<ControlClientError | null>((resolve) => {
+              firstSub.close = resolve;
+            }),
+            close: async () => {
+              firstSub.close?.(null);
+            },
+          };
+        }
+        // Simulate a push arriving right after resubscribe before pollNotifications runs.
+        queueMicrotask(() => {
+          onEvent(makeEvent({ id: "ev-3", kind: "worker_finished", title: "Live push" }));
+        });
+        let resolveSecondClosed: ((error: ControlClientError | null) => void) | null = null;
+        return {
+          closed: new Promise<ControlClientError | null>((resolve) => {
+            resolveSecondClosed = resolve;
+          }),
+          close: async () => {
+            resolveSecondClosed?.(null);
+          },
+        };
+      },
+    };
+
+    const shell = new AnyProjectsDesktopShell({
+      host: h.host,
+      control,
+      daemon: {
+        ensureRunning: async () => ({}),
+        kickstart: async () => undefined,
+        bootout: async () => undefined,
+      },
+      buildLaunchConfig: async () => launchConfig,
+      updater: new DrainSafeUpdateCoordinator({
+        control,
+        service: { waitForExit: async () => true, restart: async () => undefined },
+        applyUpdate: async () => undefined,
+        useStatusSubscription: false,
+      }),
+      preloadPath: "/app/preload.cjs",
+      resolveRendererUrl: (status) =>
+        buildRendererUrl("file:///app/web/index.html", status?.wsPort ?? 43120),
+      reconnectDelayMs: 5,
+    });
+
+    await shell.start();
+    // Offline on boot opened with fallback port, then reloaded to daemon's actual port 43999.
+    expect(h.windows[0]?.loadedUrls[0]).toBe("file:///app/web/index.html?port=43120");
+    await expect
+      .poll(() => h.windows[0]?.loadedUrls.includes("file:///app/web/index.html?port=43999"))
+      .toBe(true);
+    await expect.poll(() => pollAfterIds.length).toBe(1);
+    expect(pushDuringSubscribe).not.toBeNull();
+
+    // Disconnect and reconnect: push "ev-3" arrives before catchUpNotifications runs,
+    // yet pollNotifications must still receive the pre-subscribe cursor "ev-1" so "ev-2" is not skipped.
+    firstSub.close?.(null);
+    await expect.poll(() => pollAfterIds.length).toBe(2);
+    expect(pollAfterIds[1]).toBe("ev-1");
+    expect(h.shownNotifications.map((n) => n.spec.title)).toContain("Live push");
+
+    await shell.dispose();
   });
 });
 

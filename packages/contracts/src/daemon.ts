@@ -109,6 +109,11 @@ export function resolveDaemonSocketPath(
   const hash = fnv1a64Hex(normalizedDataDir).slice(0, 12);
   const socketDir = `${fallbackRoot}/ap-${uidPart}-${hash}`;
   const socketPath = `${socketDir}/${fileName}`;
+  if (utf8ByteLength(socketPath) > maxBytes) {
+    throw new Error(
+      `Resolved daemon socket path exceeds ${maxBytes} UTF-8 bytes (${utf8ByteLength(socketPath)}B): ${socketPath}`,
+    );
+  }
   return {
     socketPath,
     socketDir,

@@ -36,6 +36,41 @@ export function isLoopbackAddress(address: string | undefined | null): boolean {
   return typeof address === "string" && LOOPBACK_ADDRESSES.has(address);
 }
 
+/**
+ * Validates the `Origin` header for requests that would otherwise be treated as `local`.
+ * CLI/native clients omit `Origin`; local Electron/browser UIs may only connect from loopback
+ * `http(s)` or packaged `file://` origins so cross-site pages cannot reach local daemon privileges.
+ */
+export function isAllowedLocalOrigin(origin: string | string[] | undefined): boolean {
+  const raw = Array.isArray(origin) ? origin[0] : origin;
+  if (raw === undefined) {
+    return true;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.toLowerCase() === "null") {
+    return false;
+  }
+  if (trimmed.toLowerCase() === "file://") {
+    return true;
+  }
+  if (trimmed.endsWith("/")) {
+    return false;
+  }
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    return false;
+  }
+  if (url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
+    return false;
+  }
+  return LOOPBACK_HOSTNAMES.has(url.hostname.toLowerCase());
+}
+
 /** Extracts the hostname part of a `Host` header (handles `[::1]:port`). */
 export function parseHostHeaderHostname(host: string | undefined): string | null {
   if (typeof host !== "string" || host.trim().length === 0) {

@@ -2412,7 +2412,11 @@ export class SessionManager {
     let runningCount = countRunningWorkers(state, projectId);
     const attemptedInPass = new Set<string>();
 
-    while (runningCount < project.maxConcurrentWorkers) {
+    while (
+      !this.shuttingDown &&
+      this.isDaemonAcceptingNewTurns() &&
+      runningCount < project.maxConcurrentWorkers
+    ) {
       const idx = this.queuedWorkers.findIndex(
         (w) => w.projectId === projectId && !attemptedInPass.has(w.workerThreadId),
       );
@@ -2429,7 +2433,7 @@ export class SessionManager {
         runningCount += 1;
       }
     }
-    if (!this.shuttingDown) {
+    if (!this.shuttingDown && this.isDaemonAcceptingNewTurns()) {
       const latestState = this.commandQueue.getState();
       const latestProject = latestState.projects[projectId];
       if (latestProject) {
@@ -2438,7 +2442,11 @@ export class SessionManager {
         for (const [pendingThreadId, pending] of Object.entries(
           latestState.pendingHandoverByThread,
         )) {
-          if (this.shuttingDown || runningCount >= latestProject.maxConcurrentWorkers) {
+          if (
+            this.shuttingDown ||
+            !this.isDaemonAcceptingNewTurns() ||
+            runningCount >= latestProject.maxConcurrentWorkers
+          ) {
             break;
           }
           const thread = latestState.threads[pendingThreadId];

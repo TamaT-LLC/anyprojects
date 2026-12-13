@@ -62,7 +62,6 @@ export function formatInboxPointerLine(item: CoordinatorInboxItem): string {
  * - Autonomous guard -> halts auto-wake when autonomousTurnsSinceUser >= maxAutonomousTurns until user resume.
  */
 export class InboxScheduler {
-  private readonly mainDb: MainDb;
   private readonly commandQueue: CommandQueue;
   private readonly debounceMs: number;
   private waitForTurnSettled: ((threadId: string, timeoutMs?: number) => Promise<void>) | undefined;
@@ -79,7 +78,6 @@ export class InboxScheduler {
   private closed = false;
 
   constructor(options: InboxSchedulerOptions) {
-    this.mainDb = options.mainDb;
     this.commandQueue = options.commandQueue;
     this.debounceMs = options.debounceMs ?? DEFAULT_INBOX_DEBOUNCE_MS;
     this.waitForTurnSettled = options.waitForTurnSettled;
@@ -183,7 +181,15 @@ export class InboxScheduler {
     if (this.schedulerManagedTurns.has(turnId)) {
       return [];
     }
-    return this.mainDb.listPendingInboxLines(threadId);
+    const turn = state.turns[turnId];
+    const excludeUntrusted = turn?.trustLevel !== "untrusted";
+    return this.getPendingInboxItems(threadId)
+      .filter((item) => !excludeUntrusted || item.trustLevel !== "untrusted")
+      .map(formatInboxPointerLine);
+  }
+
+  getQueuedUserPromptCount(threadId: string): number {
+    return this.queuedUserPrompts.get(threadId)?.length ?? 0;
   }
 
   /**

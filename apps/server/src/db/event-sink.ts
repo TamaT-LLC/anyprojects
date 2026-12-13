@@ -1443,11 +1443,22 @@ export class EventSink {
         if (inboxItemId !== null) {
           this.db.writer
             .prepare(
-              `INSERT OR IGNORE INTO subscription_trigger_dedupe
-                 (subscription_id, dedupe_key, inbox_item_id, triggered_at)
-               VALUES (?, ?, ?, ?)`,
+              `INSERT INTO subscription_trigger_dedupe
+                 (subscription_id, dedupe_key, inbox_item_id, triggered_at, event_seq)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT (subscription_id, dedupe_key) DO UPDATE SET
+                 inbox_item_id = excluded.inbox_item_id,
+                 triggered_at = excluded.triggered_at,
+                 event_seq = excluded.event_seq`,
             )
-            .run(subscription.id, trigger.dedupeKey, inboxItemId, event.createdAt);
+            .run(subscription.id, trigger.dedupeKey, inboxItemId, event.createdAt, eventSeq);
+          this.db.writer
+            .prepare(
+              `UPDATE subscriptions
+               SET dedupe_accepted_count = dedupe_accepted_count + 1
+               WHERE id = ?`,
+            )
+            .run(subscription.id);
         }
         ops.push({ op: "subscription.upserted", subscription });
         break;
@@ -1458,10 +1469,22 @@ export class EventSink {
   private upsertSubscriptionRow(subscription: SubscriptionRecord): void {
     this.db.writer
       .prepare(
-        `INSERT OR REPLACE INTO subscriptions
+        `INSERT INTO subscriptions
            (id, project_id, name, source, config_json, cursor_state_json, enabled,
             trust_level, last_triggered_at, last_error, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           project_id = excluded.project_id,
+           name = excluded.name,
+           source = excluded.source,
+           config_json = excluded.config_json,
+           cursor_state_json = excluded.cursor_state_json,
+           enabled = excluded.enabled,
+           trust_level = excluded.trust_level,
+           last_triggered_at = excluded.last_triggered_at,
+           last_error = excluded.last_error,
+           created_at = excluded.created_at,
+           updated_at = excluded.updated_at`,
       )
       .run(
         subscription.id,

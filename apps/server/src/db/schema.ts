@@ -271,6 +271,7 @@ CREATE TABLE IF NOT EXISTS subscriptions (
   trust_level TEXT NOT NULL DEFAULT 'untrusted' CHECK (trust_level IN ('trusted', 'untrusted')),
   last_triggered_at INTEGER,
   last_error TEXT,
+  dedupe_accepted_count INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL
 );
@@ -282,6 +283,7 @@ CREATE TABLE IF NOT EXISTS subscription_trigger_dedupe (
   dedupe_key TEXT NOT NULL,
   inbox_item_id TEXT NOT NULL,
   triggered_at INTEGER NOT NULL,
+  event_seq INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (subscription_id, dedupe_key)
 );
 

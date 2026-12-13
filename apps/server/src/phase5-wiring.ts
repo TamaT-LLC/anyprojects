@@ -3,6 +3,7 @@ import {
   type PairedDeviceRecord,
   REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
   type RemoteAuthContext,
+  type SubscriptionConfig,
   type SubscriptionTriggerPayload,
   type SystemClientCommandPayload,
   type TailscaleStatus,
@@ -227,12 +228,20 @@ async function dispatchSystemCommand(
 /** Creates the SubscriptionRunner record callbacks wired to `CommandQueue`. */
 export function buildSubscriptionRunnerCallbacks(commandQueue: CommandQueue): {
   readonly recordTrigger: (input: {
-    readonly subscription: { readonly id: string; readonly projectId: string };
+    readonly subscription: {
+      readonly id: string;
+      readonly projectId: string;
+      readonly config?: SubscriptionConfig;
+    };
     readonly trigger: SubscriptionTriggerPayload;
     readonly cursorStateJson: string | null;
   }) => Promise<void>;
   readonly recordPollState: (input: {
-    readonly subscription: { readonly id: string; readonly projectId: string };
+    readonly subscription: {
+      readonly id: string;
+      readonly projectId: string;
+      readonly config?: SubscriptionConfig;
+    };
     readonly cursorStateJson?: string | null;
     readonly lastError: string | null;
   }) => Promise<void>;
@@ -258,6 +267,7 @@ export function buildSubscriptionRunnerCallbacks(commandQueue: CommandQueue): {
           coordinatorThreadId: coordinator.id,
           inboxItemId: ulid(),
           cursorStateJson,
+          ...(subscription.config !== undefined ? { expectedConfig: subscription.config } : {}),
         },
       });
     },
@@ -270,6 +280,7 @@ export function buildSubscriptionRunnerCallbacks(commandQueue: CommandQueue): {
           subscriptionId: subscription.id,
           ...(cursorStateJson !== undefined ? { cursorStateJson } : {}),
           lastError,
+          ...(subscription.config !== undefined ? { expectedConfig: subscription.config } : {}),
         },
       });
     },

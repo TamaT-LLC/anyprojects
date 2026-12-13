@@ -758,4 +758,112 @@ describe("WsGateway Phase 5 remote authentication and scope enforcement", () => 
       code: "INVALID_COMMAND",
     });
   });
+
+  it("rejects cross-origin local WS upgrades and /health requests while allowing loopback/file:// and remote token origins", async () => {
+    const h = await createHarness();
+    const issued = h.pairing.issueToken({ deviceName: "Remote Origin", scope: "supervisor" });
+
+    for (const origin of [
+      "http://127.0.0.1:5173",
+      "https://localhost:8443",
+      "http://[::1]:5173",
+      "file://",
+    ]) {
+      const client = await TestWsClient.connect(h.wsUrl, { headers: { Origin: origin } });
+      h.clients.push(client);
+      client.send({ t: "subscribe", projectId: "", liveThreads: [] });
+      const snap = await client.waitFor((f) => f.t === "snapshot");
+      expect(snap.t).toBe("snapshot");
+      if (snap.t === "snapshot") {
+        expect(snap.state.authContext).toEqual({ mode: "local", scope: "local" });
+      }
+      const health = await httpGet(h.port, "/health", { Origin: origin });
+      expect(health.statusCode).toBe(200);
+    }
+
+    for (const badOrigin of [
+      "https://evil.example",
+      "http://evil.example:43120",
+      "http://127.0.0.1.evil.example",
+      "null",
+      "",
+    ]) {
+      await expect(
+        TestWsClient.connect(h.wsUrl, { headers: { Origin: badOrigin } }),
+      ).rejects.toThrow(/403|Unexpected server response/);
+      const health = await httpGet(h.port, "/health", { Origin: badOrigin });
+      expect(health.statusCode).toBe(401);
+    }
+
+    // Remote Tailscale browser origin with a valid device token is still authenticated as remote.
+    const remoteClient = await TestWsClient.connect(
+      `${h.wsUrl}?token=${encodeURIComponent(issued.token)}`,
+      {
+        headers: {
+          Host: "mac.tailnet.ts.net",
+          Origin: "https://mac.tailnet.ts.net",
+        },
+      },
+    );
+    h.clients.push(remoteClient);
+    remoteClient.send({ t: "subscribe", projectId: "", liveThreads: [] });
+    const remoteSnap = await remoteClient.waitFor((f) => f.t === "snapshot");
+    expect(remoteSnap.t).toBe("snapshot");
+    if (remoteSnap.t === "snapshot") {
+      expect(remoteSnap.state.authContext?.mode).toBe("remote");
+      expect(remoteSnap.state.pairedDevices).toBeUndefined();
+    }
+  });
+
+  it("keeps authSweepTimer running after flushAllStreams so idle expired clients still disconnect", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ap-remote-sweep-"));
+    tempDirs.push(dir);
+    const mainDb = new MainDb(join(dir, "main.db"));
+    const eventSink = new EventSink(mainDb);
+    const commandQueue = new CommandQueue({ mainDb, eventSink });
+    let nowMs = 10_000;
+    const pairing = new DevicePairingService({ store: mainDb, now: () => nowMs });
+    const remoteAuthenticator: RemoteAuthenticator = {
+      authenticate: (token) => pairing.authenticateToken(token, nowMs),
+      isDeviceActive: (id) => {
+        const row = mainDb.getDeviceToken(id);
+        return !!row && isPairedDeviceActive(toPairedDeviceRecord(row), nowMs);
+      },
+    };
+    const gateway = new WsGateway({
+      epoch: "epoch-sweep",
+      mainDb,
+      commandQueue,
+      port: 0,
+      remoteAuthenticator,
+      authSweepIntervalMs: 25,
+    });
+    const { wsUrl, port } = await gateway.start();
+    harnesses.push({
+      mainDb,
+      commandQueue,
+      pairing,
+      gateway,
+      wsUrl,
+      port,
+      clients: [],
+    });
+
+    const shortLived = pairing.issueToken({
+      deviceName: "Sweep TTL",
+      scope: "supervisor",
+      ttlMs: 1_000,
+    });
+    const remote = await TestWsClient.connect(`${wsUrl}?token=${shortLived.token}`);
+    harnesses[harnesses.length - 1]?.clients.push(remote);
+
+    // Flushing streams must not clear authSweepTimer.
+    gateway.flushAllStreams(true);
+    const closedPromise = remote.waitForClose();
+    nowMs += 2_000;
+    expect(await closedPromise).toEqual({
+      code: WS_CLOSE_DEVICE_TOKEN_REVOKED,
+      reason: WS_CLOSE_DEVICE_TOKEN_REVOKED_REASON,
+    });
+  });
 });

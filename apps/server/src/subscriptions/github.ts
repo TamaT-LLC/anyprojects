@@ -227,16 +227,22 @@ async function commentEvents(
   cursor?: StreamCursor,
 ): Promise<Array<ExternalEvent & { readonly prNumber: number }>> {
   const endpoint = kind === "review_comment" ? "pulls/comments" : "issues/comments";
+  const pageUrl = (page: number) =>
+    `repos/${repo}/${endpoint}?sort=created&direction=desc&per_page=${COMMENTS_PAGE_SIZE}&page=${page}`;
   const events: Array<ExternalEvent & { readonly prNumber: number }> = [];
+  const pageRowIds: Array<Set<number>> = [];
+  let reachedBoundary = false;
   for (let page = 1; page <= MAX_COMMENT_PAGES; page += 1) {
-    const rows = await runGhJsonArray(ctx, [
-      "api",
-      `repos/${repo}/${endpoint}?sort=created&direction=desc&per_page=${COMMENTS_PAGE_SIZE}&page=${page}`,
-    ]);
+    const rows = await runGhJsonArray(ctx, ["api", pageUrl(page)]);
+    const rowIds = new Set<number>();
     let oldestRowCreatedAtMs: number | null = null;
     for (const row of rows) {
       if (!isRecord(row)) {
         continue;
+      }
+      const id = asNumber(row.id);
+      if (id !== null) {
+        rowIds.add(id);
       }
       const createdAtMs = parseTimestamp(row.created_at);
       if (
@@ -245,7 +251,6 @@ async function commentEvents(
       ) {
         oldestRowCreatedAtMs = createdAtMs;
       }
-      const id = asNumber(row.id);
       const htmlUrl = asString(row.html_url);
       const prNumber =
         kind === "review_comment"
@@ -268,7 +273,9 @@ async function commentEvents(
         ...(htmlUrl ? { url: htmlUrl } : {}),
       });
     }
+    pageRowIds.push(rowIds);
     if (rows.length < COMMENTS_PAGE_SIZE) {
+      reachedBoundary = true;
       break;
     }
     if (
@@ -276,7 +283,44 @@ async function commentEvents(
       oldestRowCreatedAtMs !== null &&
       oldestRowCreatedAtMs < cursor.since
     ) {
+      reachedBoundary = true;
       break;
+    }
+  }
+  if (!reachedBoundary) {
+    throw new Error(
+      `comment pagination exceeded ${MAX_COMMENT_PAGES} pages before reaching cursor boundary`,
+    );
+  }
+  if (pageRowIds.length > 1) {
+    const laterIds = new Set<number>();
+    for (let pageIndex = pageRowIds.length - 1; pageIndex >= 1; pageIndex -= 1) {
+      const currentIds = pageRowIds[pageIndex];
+      if (currentIds) {
+        for (const id of currentIds) {
+          laterIds.add(id);
+        }
+      }
+      const prevIds = pageRowIds[pageIndex - 1];
+      if (!prevIds) {
+        continue;
+      }
+      const verifyRows = await runGhJsonArray(ctx, ["api", pageUrl(pageIndex)]);
+      const verifyIds = new Set<number>();
+      for (const row of verifyRows) {
+        if (!isRecord(row)) {
+          continue;
+        }
+        const id = asNumber(row.id);
+        if (id !== null) {
+          verifyIds.add(id);
+        }
+      }
+      for (const id of prevIds) {
+        if (!verifyIds.has(id) && !laterIds.has(id)) {
+          throw new Error("comment pagination shifted between pages; retrying next poll");
+        }
+      }
     }
   }
   return events;

@@ -148,9 +148,11 @@ export class AnyProjectsDesktopShell {
   private connectedOnce = false;
   private readonly router: NotificationRouter;
   private readonly logger: DesktopLogger;
+  private loadedRendererUrl: string | null = null;
   private wakeReconnect: (() => void) | null = null;
   private connectLoop: Promise<void> | null = null;
   private closeSubscription: (() => Promise<void>) | null = null;
+  private resolveInitialStatusWait: (() => void) | null = null;
 
   constructor(private readonly options: AnyProjectsDesktopShellOptions) {
     this.logger = options.logger ?? silentLogger;
@@ -191,9 +193,15 @@ export class AnyProjectsDesktopShell {
     });
     this.registerIpc();
     await this.ensureDaemon();
+    const initialStatusSettled = new Promise<void>((resolve) => {
+      this.resolveInitialStatusWait = resolve;
+    });
     this.connectLoop = this.runConnectLoop();
     if (!this.options.startHidden) {
-      this.openWindow();
+      await initialStatusSettled;
+      if (!this.stopped) {
+        this.openWindow();
+      }
     }
     return true;
   }
@@ -231,6 +239,7 @@ export class AnyProjectsDesktopShell {
       }
     });
     this.window = window;
+    this.loadedRendererUrl = rendererUrl;
     window.loadURL(rendererUrl).catch((error: unknown) => {
       this.logger.error(`failed to load renderer: ${describeError(error)}`);
     });
@@ -395,6 +404,16 @@ export class AnyProjectsDesktopShell {
     this.options.host.app.dock?.setBadge(
       status.pendingPermissionCount > 0 ? String(status.pendingPermissionCount) : "",
     );
+    const window = this.window;
+    if (window && !window.isDestroyed()) {
+      const nextUrl = this.options.resolveRendererUrl(status);
+      if (this.loadedRendererUrl !== nextUrl) {
+        this.loadedRendererUrl = nextUrl;
+        window.loadURL(nextUrl).catch((error: unknown) => {
+          this.logger.error(`failed to reload renderer: ${describeError(error)}`);
+        });
+      }
+    }
     this.broadcastStatus();
   }
 
@@ -403,6 +422,7 @@ export class AnyProjectsDesktopShell {
       return;
     }
     this.stopped = true;
+    this.settleInitialStatusWait();
     this.wakeReconnect?.();
     await this.closeSubscription?.().catch(() => undefined);
     await this.connectLoop?.catch(() => undefined);
@@ -482,9 +502,16 @@ export class AnyProjectsDesktopShell {
     });
   }
 
-  private async catchUpNotifications(): Promise<void> {
+  private settleInitialStatusWait(): void {
+    if (this.resolveInitialStatusWait) {
+      this.resolveInitialStatusWait();
+      this.resolveInitialStatusWait = null;
+    }
+  }
+
+  private async catchUpNotifications(afterId: string | null): Promise<void> {
     const { events, cursor } = await this.options.control.pollNotifications({
-      afterId: this.router.lastEventId,
+      afterId,
     });
     if (this.connectedOnce) {
       this.router.routeBatch(events, cursor);
@@ -500,6 +527,8 @@ export class AnyProjectsDesktopShell {
     while (!this.stopped) {
       try {
         this.applyStatus(await this.options.control.getStatus());
+        this.settleInitialStatusWait();
+        const cursorBeforeSubscribe = this.router.lastEventId;
         const subscription = await this.options.control.subscribeNotifications(
           (event) => this.handleNotification(event),
           (status) => this.applyStatus(status),
@@ -507,9 +536,9 @@ export class AnyProjectsDesktopShell {
         this.closeSubscription = () => subscription.close();
         let closeError: ControlClientError | null = null;
         try {
-          // Poll after subscribing so nothing published in between is missed (dedup absorbs overlap).
+          // Poll after subscribing using the pre-subscribe cursor so pushes in between never skip backlog.
           if (!this.stopped) {
-            await this.catchUpNotifications();
+            await this.catchUpNotifications(cursorBeforeSubscribe);
           }
           if (!this.stopped) {
             closeError = await subscription.closed;
@@ -522,6 +551,7 @@ export class AnyProjectsDesktopShell {
           this.setOffline(closeError ? closeError.message : "control socket closed");
         }
       } catch (error) {
+        this.settleInitialStatusWait();
         this.closeSubscription = null;
         if (!this.stopped && !this.options.updater.busy) {
           this.setOffline(describeError(error));
@@ -531,6 +561,7 @@ export class AnyProjectsDesktopShell {
         await this.sleepUntilWoken(delay);
       }
     }
+    this.settleInitialStatusWait();
   }
 }
 

@@ -176,6 +176,15 @@ describe("buildLaunchAgentPlist", () => {
     expect(defaultLaunchAgentPaths(longHome, dataDir, { platform: "darwin", uid: 501 })).toEqual(
       paths,
     );
+
+    // Rejects fallbackRootDir overrides that still exceed sun_path
+    expect(() =>
+      defaultLaunchAgentPaths(longHome, dataDir, {
+        platform: "darwin",
+        uid: 501,
+        fallbackRootDir: `/${"x".repeat(90)}`,
+      }),
+    ).toThrow(/exceeds 103 UTF-8 bytes/);
   });
 });
 

@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -942,7 +943,7 @@ describe("Phase 5 server end-to-end integration", () => {
       scanThreadMarkersOnStartup: false,
       spawnStagger: new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 }),
       engineSpecFactory: buildEngineSpecFactory(scriptPath),
-      inboxDebounceMs: 20,
+      inboxDebounceMs: 5_000,
       enableWorkerFinishNudge: false,
     });
     activeServers.push(server);
@@ -996,6 +997,11 @@ describe("Phase 5 server end-to-end integration", () => {
         text: "QUEUED_PROMPT_B",
       },
     });
+    await waitFor(
+      () => server.inboxScheduler.getQueuedUserPromptCount("c-q") === 1,
+      5_000,
+      "c-queue-b queued before drain.begin",
+    );
 
     // 2. Also create an untrusted pending worker approval while turn-a is held
     const uds = server.udsMcpServer;
@@ -1127,12 +1133,16 @@ describe("Phase 5 server end-to-end integration", () => {
       "trusted user turn completed",
     );
     expect(server.commandQueue.getState().turns["turn-user-trusted"]?.trustLevel).toBe("trusted");
+    // Must still be pending right after the trusted turn completes (proving the filter ran while pending).
+    expect(server.commandQueue.getState().inboxItems["inb-untrusted-iso"]?.status).toBe("pending");
     const userPromptLog = readLog(logPath).find(
       (e) => e.event === "session/prompt" && e.prompt?.includes("TRUSTED_USER_PROMPT"),
     );
     expect(userPromptLog?.prompt).not.toContain("UNTRUSTED_INBOX_PAYLOAD_SECRET");
+    expect(userPromptLog?.prompt).not.toContain("Untrusted PR #99");
 
     // Untrusted item runs afterward in its own untrusted turn with full body preserved
+    await server.inboxScheduler.flushInboxNow("p-q", "c-q");
     const untrustedFollowUp = await waitFor(
       () =>
         Object.values(server.commandQueue.getState().turns).find(
@@ -1156,7 +1166,7 @@ describe("Phase 5 server end-to-end integration", () => {
     await ws.close();
   });
 
-  it("does not listen on control.sock until shutdown handler is ready and honors early shutdown", async () => {
+  it("does not listen on control.sock until shutdown handler is ready", async () => {
     const dataDir = makeShortTempDir("ap5-early-shut-");
     const repoPath = createTempGitRepo(dataDir);
     const logPath = join(dataDir, "acp.log");
@@ -1198,5 +1208,224 @@ describe("Phase 5 server end-to-end integration", () => {
     activeServers.push(server);
     expect(existsSync(expectedControl.socketPath)).toBe(true);
     expect(existsSync(repoPath)).toBe(true);
+  });
+
+  it("honors a shutdown requested before shutdownImpl is ready and never publishes control.sock", async () => {
+    const dataDir = makeShortTempDir("ap5-pend-shut-");
+    createTempGitRepo(dataDir);
+    const logPath = join(dataDir, "acp.log");
+    const scriptPath = writePhase5MockAcp(dataDir, logPath);
+    const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+    const expectedControl = resolveDaemonSocketPath({
+      dataDir,
+      fileName: CONTROL_SOCKET_FILE_NAME,
+      platform: process.platform,
+      ...(uid !== undefined ? { uid } : {}),
+    });
+
+    let resolveTailscale!: (val: { exitCode: number; stderr: string; stdout: string }) => void;
+    const tailscaleGate = new Promise<{ exitCode: number; stderr: string; stdout: string }>(
+      (res) => {
+        resolveTailscale = res;
+      },
+    );
+    const lifecycleHolder: { current: AnyProjectsServerHandle["daemonLifecycle"] | null } = {
+      current: null,
+    };
+
+    const serverPromise = startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      engineSpecFactory: buildEngineSpecFactory(scriptPath),
+      tailscaleRunner: () => tailscaleGate,
+      onDaemonLifecycleReady: (lifecycle) => {
+        lifecycleHolder.current = lifecycle;
+      },
+    });
+
+    await waitFor(() => lifecycleHolder.current !== null, 5_000, "daemonLifecycle ready");
+    expect(existsSync(expectedControl.socketPath)).toBe(false);
+    lifecycleHolder.current?.requestShutdown({ force: true });
+
+    resolveTailscale({
+      exitCode: 0,
+      stderr: "",
+      stdout: JSON.stringify({ BackendState: "Stopped", Self: { DNSName: "" } }),
+    });
+
+    const server = await serverPromise;
+    expect(server.daemonLifecycle.getStatus().phase).toBe("shutting_down");
+    expect(existsSync(expectedControl.socketPath)).toBe(false);
+    expect(existsSync(join(dataDir, "clean-shutdown.flag"))).toBe(true);
+  });
+
+  it("filters untrusted pending inbox lines from unmanaged trusted turns (e.g. failover) while preserving them for untrusted turns", async () => {
+    const dataDir = makeShortTempDir("ap5-unmanaged-iso-");
+    const repoPath = createTempGitRepo(dataDir);
+    const logPath = join(dataDir, "acp.log");
+    const scriptPath = writePhase5MockAcp(dataDir, logPath);
+
+    const server = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      engineSpecFactory: buildEngineSpecFactory(scriptPath),
+      inboxDebounceMs: 5_000,
+    });
+    activeServers.push(server);
+
+    await server.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "CreateProject",
+        projectId: "p-iso",
+        repoId: "r-iso",
+        primaryThreadId: "c-iso",
+        name: "UnmanagedIso",
+        rootPath: repoPath,
+        defaultBaseBranch: "main",
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "codex",
+      },
+    });
+    await server.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "CreateSubscription",
+        projectId: "p-iso",
+        subscriptionId: "sub-iso",
+        name: "Cron Sub",
+        enabled: true,
+        config: { source: "cron", schedule: "0 9 * * *", prompt: "check" },
+      },
+    });
+    await server.commandQueue.enqueue({
+      source: "runtime",
+      command: {
+        type: "RecordSubscriptionTrigger",
+        projectId: "p-iso",
+        coordinatorThreadId: "c-iso",
+        inboxItemId: "inb-trusted",
+        cursorStateJson: null,
+        trigger: {
+          subscriptionId: "sub-iso",
+          source: "cron",
+          dedupeKey: "cron:sub-iso:1",
+          summary: "Trusted Cron Tick",
+          body: "trusted body",
+          trustLevel: "trusted",
+        },
+      },
+    });
+    await server.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "CreateSubscription",
+        projectId: "p-iso",
+        subscriptionId: "sub-iso-gh",
+        name: "GitHub Sub",
+        enabled: true,
+        config: { source: "github_pr", repo: "owner/repo", events: ["opened"] },
+      },
+    });
+    await server.commandQueue.enqueue({
+      source: "runtime",
+      command: {
+        type: "RecordSubscriptionTrigger",
+        projectId: "p-iso",
+        coordinatorThreadId: "c-iso",
+        inboxItemId: "inb-untrusted",
+        cursorStateJson: null,
+        trigger: {
+          subscriptionId: "sub-iso-gh",
+          source: "github_pr",
+          dedupeKey: "gh:1",
+          summary: "Untrusted External PR",
+          body: "untrusted body",
+          trustLevel: "untrusted",
+        },
+      },
+    });
+
+    // Direct CommandQueue SendPrompt simulates an unmanaged (non-schedulerManagedTurns) turn such as AcceptFailover.
+    await server.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "SendPrompt",
+        projectId: "p-iso",
+        threadId: "c-iso",
+        turnId: "turn-unmanaged-trusted",
+        userMessageId: "um-ut",
+        text: "trusted unmanaged",
+        trustLevel: "trusted",
+      },
+    });
+    const trustedLines = server.inboxScheduler.getInboxLinesForTurn(
+      "c-iso",
+      "turn-unmanaged-trusted",
+    );
+    expect(trustedLines.some((l) => l.includes("Trusted Cron Tick"))).toBe(true);
+    expect(trustedLines.some((l) => l.includes("Untrusted External PR"))).toBe(false);
+
+    await waitFor(
+      () => server.commandQueue.getState().turns["turn-unmanaged-trusted"]?.status === "completed",
+      8_000,
+      "turn-unmanaged-trusted completed",
+    );
+
+    await server.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "SendPrompt",
+        projectId: "p-iso",
+        threadId: "c-iso",
+        turnId: "turn-unmanaged-untrusted",
+        userMessageId: "um-uu",
+        text: "untrusted unmanaged",
+        trustLevel: "untrusted",
+      },
+    });
+    const untrustedLines = server.inboxScheduler.getInboxLinesForTurn(
+      "c-iso",
+      "turn-unmanaged-untrusted",
+    );
+    expect(untrustedLines.some((l) => l.includes("Untrusted External PR"))).toBe(true);
+  });
+
+  it("cleans up started runtime resources and releases server.lock if control.sock listen fails", async () => {
+    const dataDir = makeShortTempDir("ap5-sock-fail-");
+    createTempGitRepo(dataDir);
+    const logPath = join(dataDir, "acp.log");
+    const scriptPath = writePhase5MockAcp(dataDir, logPath);
+    const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+    const expectedControl = resolveDaemonSocketPath({
+      dataDir,
+      fileName: CONTROL_SOCKET_FILE_NAME,
+      platform: process.platform,
+      ...(uid !== undefined ? { uid } : {}),
+    });
+
+    // Block control.sock path with a directory so controlSocketServer.listen fails after startup recovery.
+    mkdirSync(expectedControl.socketPath, { recursive: true });
+    await expect(
+      startAnyProjectsServer({
+        dataDir,
+        port: 0,
+        scanThreadMarkersOnStartup: false,
+        engineSpecFactory: buildEngineSpecFactory(scriptPath),
+      }),
+    ).rejects.toThrow();
+
+    // After removing the blocking directory, a new server can acquire server.lock cleanly.
+    rmSync(expectedControl.socketPath, { recursive: true, force: true });
+    const recovered = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      engineSpecFactory: buildEngineSpecFactory(scriptPath),
+    });
+    activeServers.push(recovered);
+    expect(existsSync(expectedControl.socketPath)).toBe(true);
   });
 });

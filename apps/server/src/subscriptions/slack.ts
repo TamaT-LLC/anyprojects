@@ -76,45 +76,50 @@ export async function resolveSlackBotUserId(botToken: string): Promise<string | 
   return null;
 }
 
+/** Creates a Socket Mode connector reading bot identity settings from `env`. */
+export function createSlackConnector(env: NodeJS.ProcessEnv = process.env): SlackConnector {
+  return {
+    async connect(appToken, handlers) {
+      const url = await openSocketModeUrl(appToken);
+      const botToken = env[SLACK_BOT_TOKEN_ENV]?.trim() || null;
+      const configuredBotUserId = env[SLACK_BOT_USER_ID_ENV]?.trim() || null;
+      const botUserId =
+        configuredBotUserId ?? (botToken ? await resolveSlackBotUserId(botToken) : null);
+      const ws = new WebSocket(url);
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          ws.terminate();
+          reject(new Error("Slack Socket Mode connection timed out"));
+        }, SLACK_CONNECT_TIMEOUT_MS);
+        timer.unref();
+        ws.once("open", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+        ws.once("error", (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+      });
+      ws.on("error", () => {
+        // A `close` event always follows; reconnect is driven from there.
+      });
+      const socket: SlackSocket = {
+        ...(botUserId ? { botUserId } : {}),
+        send: (data) => ws.send(data),
+        close: () => ws.close(),
+      };
+      ws.on("message", (data) => handlers.onMessage(rawDataToString(data), socket));
+      ws.once("close", (code, reason) => {
+        handlers.onClose(`closed (${code}${reason.length > 0 ? `: ${reason.toString()}` : ""})`);
+      });
+      return socket;
+    },
+  };
+}
+
 /** Default connector: `apps.connections.open` over HTTPS, then a `ws` WebSocket. */
-export const defaultSlackConnector: SlackConnector = {
-  async connect(appToken, handlers) {
-    const url = await openSocketModeUrl(appToken);
-    const botToken = process.env[SLACK_BOT_TOKEN_ENV];
-    const configuredBotUserId = process.env[SLACK_BOT_USER_ID_ENV]?.trim() || null;
-    const botUserId =
-      configuredBotUserId ?? (botToken ? await resolveSlackBotUserId(botToken) : null);
-    const ws = new WebSocket(url);
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        ws.terminate();
-        reject(new Error("Slack Socket Mode connection timed out"));
-      }, SLACK_CONNECT_TIMEOUT_MS);
-      timer.unref();
-      ws.once("open", () => {
-        clearTimeout(timer);
-        resolve();
-      });
-      ws.once("error", (err) => {
-        clearTimeout(timer);
-        reject(err);
-      });
-    });
-    ws.on("error", () => {
-      // A `close` event always follows; reconnect is driven from there.
-    });
-    const socket: SlackSocket = {
-      ...(botUserId ? { botUserId } : {}),
-      send: (data) => ws.send(data),
-      close: () => ws.close(),
-    };
-    ws.on("message", (data) => handlers.onMessage(rawDataToString(data), socket));
-    ws.once("close", (code, reason) => {
-      handlers.onClose(`closed (${code}${reason.length > 0 ? `: ${reason.toString()}` : ""})`);
-    });
-    return socket;
-  },
-};
+export const defaultSlackConnector: SlackConnector = createSlackConnector();
 
 export interface SlackMessageEvent {
   readonly type: "message" | "app_mention";
@@ -152,7 +157,12 @@ function extractBotUserId(parsed: Record<string, unknown>, type: string): string
     Array.isArray(parsed.payload.authorizations)
   ) {
     for (const auth of parsed.payload.authorizations) {
-      if (isRecord(auth) && typeof auth.user_id === "string" && auth.user_id.length > 0) {
+      if (
+        isRecord(auth) &&
+        auth.is_bot === true &&
+        typeof auth.user_id === "string" &&
+        auth.user_id.length > 0
+      ) {
         return auth.user_id;
       }
     }

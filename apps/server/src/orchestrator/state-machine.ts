@@ -573,6 +573,35 @@ export function validateSubscriptionConfig(config: SubscriptionConfig): void {
   }
 }
 
+function plainValuesEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) {
+    return true;
+  }
+  if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return (
+      Array.isArray(a) &&
+      Array.isArray(b) &&
+      a.length === b.length &&
+      a.every((item, idx) => plainValuesEqual(item, b[idx]))
+    );
+  }
+  const recA = a as Record<string, unknown>;
+  const recB = b as Record<string, unknown>;
+  const keysA = Object.keys(recA).filter((k) => recA[k] !== undefined);
+  const keysB = Object.keys(recB).filter((k) => recB[k] !== undefined);
+  if (keysA.length !== keysB.length) {
+    return false;
+  }
+  return keysA.every((k) => Object.hasOwn(recB, k) && plainValuesEqual(recA[k], recB[k]));
+}
+
+export function subscriptionConfigsEqual(a: SubscriptionConfig, b: SubscriptionConfig): boolean {
+  return plainValuesEqual(a, b);
+}
+
 function normalizeSubscriptionName(name: string): string {
   const trimmed = name.trim();
   if (trimmed.length === 0 || trimmed.length > SUBSCRIPTION_NAME_MAX_CHARS) {
@@ -6228,6 +6257,15 @@ export function decide(
           `Trigger source ${trigger.source} does not match subscription source ${existing.source}`,
         );
       }
+      if (
+        command.expectedConfig !== undefined &&
+        !subscriptionConfigsEqual(existing.config, command.expectedConfig)
+      ) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Subscription ${existing.id} config changed before trigger could be recorded`,
+        );
+      }
       if (trigger.dedupeKey.trim().length === 0) {
         throw new OrchestratorError("INVALID_STATE", "Subscription trigger requires a dedupeKey");
       }
@@ -6325,6 +6363,12 @@ export function decide(
 
     case "RecordSubscriptionPollState": {
       const existing = requireSubscription(state, command.projectId, command.subscriptionId);
+      if (
+        command.expectedConfig !== undefined &&
+        !subscriptionConfigsEqual(existing.config, command.expectedConfig)
+      ) {
+        return finalizeDecision(state, events, outboxEffects);
+      }
       const nextCursor =
         command.cursorStateJson !== undefined ? command.cursorStateJson : existing.cursorStateJson;
       if (nextCursor === existing.cursorStateJson && command.lastError === existing.lastError) {

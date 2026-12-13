@@ -8,9 +8,12 @@ import {
   type DaemonStatusSnapshot,
   encodeControlSocketLine,
   isDaemonDrainReady,
+  MAX_UNIX_SOCKET_PATH_BYTES_DARWIN,
   parseControlSocketRequest,
   parseControlSocketServerMessage,
+  resolveDaemonSocketPath,
   resolvePermissionNotificationKind,
+  utf8ByteLength,
 } from "./daemon.js";
 import { isUntrustedPermission } from "./domain.js";
 import {
@@ -337,5 +340,44 @@ describe("control.sock NDJSON", () => {
     expect(
       parseControlSocketServerMessage(JSON.stringify({ kind: "request", id: "1" })),
     ).toBeNull();
+  });
+});
+
+describe("resolveDaemonSocketPath", () => {
+  it("accepts default /tmp and fitting fallbackRootDir, and rejects fallback paths exceeding sun_path", () => {
+    const longDataDir =
+      "/Volumes/CorporateData/ManagedAccounts/Engineering/qa-user/Library/Application Support/anyprojects";
+    const defaultResolved = resolveDaemonSocketPath({
+      dataDir: longDataDir,
+      platform: "darwin",
+      uid: 501,
+    });
+    expect(defaultResolved.usedShortFallback).toBe(true);
+    expect(utf8ByteLength(defaultResolved.socketPath)).toBeLessThanOrEqual(
+      MAX_UNIX_SOCKET_PATH_BYTES_DARWIN,
+    );
+
+    const fittingFallback = "/tmp/ap-fit";
+    const fitResolved = resolveDaemonSocketPath({
+      dataDir: longDataDir,
+      platform: "darwin",
+      uid: 501,
+      fallbackRootDir: fittingFallback,
+    });
+    expect(fitResolved.usedShortFallback).toBe(true);
+    expect(fitResolved.socketPath.startsWith(`${fittingFallback}/ap-501-`)).toBe(true);
+    expect(utf8ByteLength(fitResolved.socketPath)).toBeLessThanOrEqual(
+      MAX_UNIX_SOCKET_PATH_BYTES_DARWIN,
+    );
+
+    const tooLongFallback = `/${"a".repeat(90)}`;
+    expect(() =>
+      resolveDaemonSocketPath({
+        dataDir: longDataDir,
+        platform: "darwin",
+        uid: 501,
+        fallbackRootDir: tooLongFallback,
+      }),
+    ).toThrow(/exceeds 103 UTF-8 bytes/);
   });
 });

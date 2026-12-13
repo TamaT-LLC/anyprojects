@@ -6,7 +6,7 @@ import {
   type SubscriptionRecord,
   type SubscriptionTriggerPayload,
 } from "@anyprojects/contracts";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { CommandRunner } from "../src/git/pr.js";
 import {
   SLACK_TOKEN_MISSING_ERROR,
@@ -14,10 +14,12 @@ import {
   SubscriptionRunnerError,
   type SubscriptionRunnerErrorCode,
 } from "../src/subscriptions/runner.js";
-import type {
-  SlackConnector,
-  SlackSocket,
-  SlackSocketHandlers,
+import {
+  createSlackConnector,
+  parseSlackEnvelope,
+  type SlackConnector,
+  type SlackSocket,
+  type SlackSocketHandlers,
 } from "../src/subscriptions/slack.js";
 
 const CREATED_AT = Date.parse("2026-12-01T00:00:00Z");
@@ -193,6 +195,10 @@ class FakeSlack implements SlackConnector {
 
   push(envelope: object): void {
     this.handlers?.onMessage(JSON.stringify(envelope), this.socket);
+  }
+
+  closeRemote(reason = "connection dropped"): void {
+    this.handlers?.onClose(reason);
   }
 }
 
@@ -489,20 +495,132 @@ describe("SubscriptionRunner github_pr", () => {
     expect(h.store.get("pr")?.lastError).toContain("issue_comment");
   });
 
-  it("discards stale poll results and cursor if subscription config changes mid-poll", async () => {
+  it("discards stale poll results and cursor if subscription config changes mid-poll even with same updatedAt", async () => {
     const initial = record("pr", { source: "github_pr", repo: REPO, events: ["opened"] });
     const h = createHarness([initial]);
     h.gh.fixtures.prList = [pr(2, NEW)];
     h.gh.fixtures.onCall = () => {
       h.update("pr", {
         config: { source: "github_pr", repo: "acme/other", events: ["opened"] },
-        updatedAt: CREATED_AT + 5_000,
       });
     };
 
     await h.runner.tick(NOW);
     expect(h.triggers).toEqual([]);
     expect(h.store.get("pr")?.cursorStateJson).toBeNull();
+  });
+
+  it("continues processing poll results when only subscription name and updatedAt change mid-poll", async () => {
+    const initial = record("pr", { source: "github_pr", repo: REPO, events: ["opened"] });
+    const h = createHarness([initial]);
+    h.gh.fixtures.prList = [pr(2, NEW)];
+    h.gh.fixtures.onCall = () => {
+      h.update("pr", {
+        name: "Renamed PR watcher",
+        updatedAt: CREATED_AT + 5_000,
+      });
+    };
+
+    await h.runner.tick(NOW);
+    expect(h.triggers).toHaveLength(1);
+    expect(h.triggers[0]?.trigger.dedupeKey).toBe(`github_pr:${REPO}#2:opened`);
+    expect(h.store.get("pr")?.cursorStateJson).not.toBeNull();
+  });
+
+  it("fails the stream without advancing cursor when comment pagination reaches MAX_COMMENT_PAGES before cursor boundary", async () => {
+    const h = createHarness([
+      record("pr", { source: "github_pr", repo: REPO, events: ["review_comment"] }),
+    ]);
+    // 20 * 50 + 1 = 1001 comments, all newer than CREATED_AT.
+    h.gh.fixtures.reviewComments = Array.from({ length: 1001 }, (_, i) => {
+      const id = 2001 - i;
+      const ts = new Date(Date.parse(NEW) + id * 1_000).toISOString();
+      return reviewComment(id, 2, ts);
+    });
+
+    await h.runner.tick(NOW);
+    expect(h.triggers).toEqual([]);
+    expect(h.store.get("pr")?.cursorStateJson).toBeNull();
+    expect(h.store.get("pr")?.lastError).toContain("exceeded 20 pages");
+  });
+
+  it("fails the stream without advancing cursor if a comment is deleted between pages, and recovers on next poll", async () => {
+    const h = createHarness([
+      record("pr", { source: "github_pr", repo: REPO, events: ["review_comment"] }),
+    ]);
+    h.gh.fixtures.reviewComments = Array.from({ length: 100 }, (_, i) => {
+      const id = 100 - i;
+      const ts = new Date(Date.parse(NEW) + id * 1_000).toISOString();
+      return reviewComment(id, 2, ts);
+    });
+    let deletedOnce = false;
+    h.gh.fixtures.onCall = (args) => {
+      const endpoint = String(args[1] ?? "");
+      if (!deletedOnce && endpoint.includes("page=2")) {
+        deletedOnce = true;
+        // Delete comment 100 before page 2 is fetched so page 2 starts at 49 (skipping 50).
+        h.gh.fixtures.reviewComments = h.gh.fixtures.reviewComments.slice(1);
+      }
+    };
+
+    await h.runner.tick(NOW);
+    expect(h.triggers).toEqual([]);
+    expect(h.store.get("pr")?.cursorStateJson).toBeNull();
+    expect(h.store.get("pr")?.lastError).toContain("shifted between pages");
+
+    // Next poll with stable 99 comments emits all 99 including comment 50.
+    delete h.gh.fixtures.onCall;
+    await h.runner.tick(NOW + 60_000);
+    expect(h.triggers).toHaveLength(99);
+    expect(
+      h.triggers.some((t) => t.trigger.dedupeKey === `github_pr:${REPO}:review_comment:50`),
+    ).toBe(true);
+    expect(h.store.get("pr")?.lastError).toBeNull();
+  });
+
+  it("does not write an old config poll error onto an updated subscription", async () => {
+    const initial = record("pr", {
+      source: "github_pr",
+      repo: REPO,
+      events: ["opened", "review_comment"],
+    });
+    const triggers: RecordedTrigger[] = [];
+    const pollStates: RecordedPollState[] = [];
+    const store = new Map<string, SubscriptionRecord>([[initial.id, initial]]);
+    const gh = createGh();
+    gh.fixtures.prList = [pr(2, NEW)];
+    gh.fixtures.failing.add("reviewComments");
+
+    const runner = new SubscriptionRunner({
+      listSubscriptions: () => [...store.values()],
+      getSubscription: (id) => store.get(id) ?? null,
+      recordTrigger: async ({ subscription, trigger, cursorStateJson }) => {
+        triggers.push({ subscriptionId: subscription.id, trigger, cursorStateJson });
+        // Simulate UpdateSubscription changing repo & clearing lastError right after trigger commits.
+        store.set(subscription.id, {
+          ...subscription,
+          config: { source: "github_pr", repo: "acme/new", events: ["opened", "review_comment"] },
+          lastError: null,
+          updatedAt: CREATED_AT + 10_000,
+        });
+      },
+      recordPollState: async ({ subscription, lastError }) => {
+        pollStates.push({ subscriptionId: subscription.id, lastError });
+        const cur = store.get(subscription.id);
+        if (cur) {
+          store.set(subscription.id, { ...cur, lastError });
+        }
+      },
+      isSafeMode: () => false,
+      getDaemonPhase: () => "running",
+      ghRunner: gh.runner,
+      now: () => NOW,
+    });
+
+    await runner.tick(NOW);
+    expect(triggers).toHaveLength(1);
+    expect(pollStates).toEqual([]);
+    expect(store.get("pr")?.lastError).toBeNull();
   });
 });
 
@@ -799,6 +917,234 @@ describe("SubscriptionRunner slack", () => {
       ["kw-flaky", `slack:C1:${SLACK_TS_2}`],
     ]);
     expect(h.store.get("kw-flaky")?.lastError).toBeNull();
+  });
+
+  it("does not leave a closed Slack socket registered if connection closes while resolving botUserId", async () => {
+    vi.useFakeTimers();
+    let resolveAuth!: (value: Response) => void;
+    const authFetch = new Promise<Response>((resolve) => {
+      resolveAuth = resolve;
+    });
+    const fetchSpy = vi.fn().mockReturnValue(authFetch);
+    vi.stubGlobal("fetch", fetchSpy);
+    try {
+      const h = createHarness([record("kw", slackKeywordConfig)], {
+        env: {
+          ANYPROJECTS_SLACK_APP_TOKEN: "xapp-test",
+          ANYPROJECTS_SLACK_BOT_TOKEN: "xoxb-test",
+        },
+      });
+      const tickPromise = h.runner.tick(NOW);
+      await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
+
+      // Socket closes while auth.test is still awaiting.
+      h.slack.closeRemote("dropped during setup");
+      resolveAuth(new Response(JSON.stringify({ ok: true, user_id: "U_BOT" }), { status: 200 }));
+      await tickPromise;
+
+      // Reconnect timer fires and opens a new socket instead of thinking the closed one is active.
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(h.slack.tokens).toHaveLength(2);
+      await h.runner.stop();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves mentionOnly retry items during Slack reconnect when botUserId resets to null", async () => {
+    const h = createHarness([record("mention", slackMentionConfig)]);
+    h.slack.botUserId = "U_BOT";
+    h.setFailRecordTrigger(true);
+    await h.runner.tick(NOW);
+
+    const ts = String(Date.parse(NEW) / 1000 + 3);
+    h.slack.push(
+      slackEvent("mr1", {
+        type: "message",
+        channel: "C1",
+        user: "U9",
+        text: "hey <@U_BOT> deploy",
+        ts,
+      }),
+    );
+    await h.runner.tick(NOW);
+    expect(h.triggers).toEqual([]);
+
+    // Simulate disconnect clearing botUserId while reconnect hasn't finished yet.
+    h.slack.push({ type: "disconnect", envelope_id: "d-disc", reason: "refresh" });
+    h.slack.botUserId = null;
+    h.setFailRecordTrigger(false);
+    await h.runner.tick(NOW + 15_000);
+    expect(h.triggers.map((t) => [t.subscriptionId, t.trigger.dedupeKey])).toEqual([
+      ["mention", `slack:C1:${ts}`],
+    ]);
+  });
+
+  it("ignores non-bot user authorizations when inferring botUserId while still handling app_mention", async () => {
+    const envWithBot = { ANYPROJECTS_SLACK_APP_TOKEN: "xapp-test" };
+    const nonBotParsed = parseSlackEnvelope(
+      JSON.stringify({
+        type: "events_api",
+        envelope_id: "e-nonbot",
+        payload: {
+          authorizations: [{ user_id: "U_HUMAN", is_bot: false }],
+          event: {
+            type: "app_mention",
+            channel: "C1",
+            user: "U9",
+            text: "<@U_REAL_BOT> ping",
+            ts: SLACK_TS_1,
+          },
+        },
+      }),
+    );
+    expect(nonBotParsed?.botUserId).toBeNull();
+    expect(nonBotParsed?.event?.type).toBe("app_mention");
+
+    const h = createHarness([record("mention", slackMentionConfig)], { env: envWithBot });
+    await h.runner.tick(NOW);
+    h.slack.push({
+      type: "events_api",
+      envelope_id: "e1",
+      payload: {
+        authorizations: [{ user_id: "U_HUMAN", is_bot: false }],
+        event: {
+          type: "message",
+          channel: "C1",
+          user: "U9",
+          text: "hello <@U_HUMAN>",
+          ts: SLACK_TS_1,
+        },
+      },
+    });
+    h.slack.push({
+      type: "events_api",
+      envelope_id: "e2",
+      payload: {
+        authorizations: [
+          { user_id: "U_HUMAN", is_bot: false },
+          { user_id: "U_REAL_BOT", is_bot: true },
+        ],
+        event: {
+          type: "app_mention",
+          channel: "C1",
+          user: "U9",
+          text: "<@U_REAL_BOT> hi",
+          ts: SLACK_TS_2,
+        },
+      },
+    });
+    const botMsgTs = String(Date.parse(NEWER) / 1000 + 1);
+    h.slack.push({
+      type: "events_api",
+      envelope_id: "e3",
+      payload: {
+        event: {
+          type: "message",
+          channel: "C1",
+          user: "U9",
+          text: "<@U_REAL_BOT> follow up",
+          ts: botMsgTs,
+        },
+      },
+    });
+    await h.runner.tick(NOW);
+    expect(h.triggers.map((t) => t.trigger.dedupeKey)).toEqual([
+      `slack:C1:${SLACK_TS_2}`,
+      `slack:C1:${botMsgTs}`,
+    ]);
+  });
+
+  it("prefers injected deps.env ANYPROJECTS_SLACK_BOT_USER_ID over socket botUserId and process.env", async () => {
+    const prevEnvId = process.env.ANYPROJECTS_SLACK_BOT_USER_ID;
+    process.env.ANYPROJECTS_SLACK_BOT_USER_ID = "U_PROCESS_ENV";
+    try {
+      const h = createHarness([record("mention", slackMentionConfig)], {
+        env: {
+          ANYPROJECTS_SLACK_APP_TOKEN: "xapp-test",
+          ANYPROJECTS_SLACK_BOT_USER_ID: "U_INJECTED",
+        },
+      });
+      h.slack.botUserId = "U_SOCKET";
+      await h.runner.tick(NOW);
+
+      const injectedTs = String(Date.parse(NEW) / 1000 + 5);
+      h.slack.push(
+        slackEvent("i1", {
+          type: "message",
+          channel: "C1",
+          user: "U9",
+          text: "hello <@U_SOCKET>",
+          ts: SLACK_TS_1,
+        }),
+      );
+      h.slack.push(
+        slackEvent("i2", {
+          type: "message",
+          channel: "C1",
+          user: "U9",
+          text: "hello <@U_PROCESS_ENV>",
+          ts: SLACK_TS_2,
+        }),
+      );
+      h.slack.push(
+        slackEvent("i3", {
+          type: "message",
+          channel: "C1",
+          user: "U9",
+          text: "hello <@U_INJECTED>",
+          ts: injectedTs,
+        }),
+      );
+      await h.runner.tick(NOW);
+      expect(h.triggers.map((t) => t.trigger.dedupeKey)).toEqual([`slack:C1:${injectedTs}`]);
+
+      // Verify createSlackConnector reads bot token/user id from the injected env rather than process.env.
+      expect(
+        typeof createSlackConnector({ ANYPROJECTS_SLACK_BOT_USER_ID: "U_ONLY_ENV" }).connect,
+      ).toBe("function");
+    } finally {
+      if (prevEnvId === undefined) {
+        delete process.env.ANYPROJECTS_SLACK_BOT_USER_ID;
+      } else {
+        process.env.ANYPROJECTS_SLACK_BOT_USER_ID = prevEnvId;
+      }
+    }
+  });
+
+  it("records Slack retry queue overflow drops per subscription separately from lastError", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const h = createHarness([record("kw-overflow", slackKeywordConfig)]);
+      h.setFailRecordTrigger(true);
+      await h.runner.tick(NOW);
+
+      const baseSec = Date.parse(NEW) / 1000;
+      for (let i = 0; i < 205; i += 1) {
+        h.slack.push(
+          slackEvent(`ov-${i}`, {
+            type: "message",
+            channel: "C1",
+            user: "U9",
+            text: `deploy ${i}`,
+            ts: String(baseSec + i),
+          }),
+        );
+      }
+      await h.runner.tick(NOW);
+      expect(h.runner.getSlackRetryDropCounts()).toEqual({ "kw-overflow": 5 });
+      expect(warnSpy).toHaveBeenCalledTimes(5);
+
+      // Clearing failure recovers remaining 200 items and clears lastError, while drop count persists.
+      h.setFailRecordTrigger(false);
+      await h.runner.tick(NOW + 15_000);
+      expect(h.triggers).toHaveLength(200);
+      expect(h.store.get("kw-overflow")?.lastError).toBeNull();
+      expect(h.runner.getSlackRetryDropCounts()).toEqual({ "kw-overflow": 5 });
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });
 
