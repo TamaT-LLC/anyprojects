@@ -2035,6 +2035,7 @@ export class SessionManager {
           slug: worker.title || "worker",
           baseBranch: request.baseBranch ?? repo.defaultBaseBranch,
           ...(request.baseRemoteRef ? { baseRemoteRef: request.baseRemoteRef } : {}),
+          ...(worker.requiresDetachedWorktree ? { detached: true } : {}),
           ...(request.fromCommit ? { fromCommit: request.fromCommit } : {}),
           ...(project?.worktreeSetupScript ? { setupScript: project.worktreeSetupScript } : {}),
         });

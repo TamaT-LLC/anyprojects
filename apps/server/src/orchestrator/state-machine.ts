@@ -1,36 +1,39 @@
-import type {
-  ArenaGroup,
-  BtwChipItem,
-  CircuitBreakerState,
-  Command,
-  CoordinatorInboxItem,
-  CoordinatorViolation,
-  DomainEvent,
-  EngineCircuitStatus,
-  EngineId,
-  FailoverSuggestion,
-  InboxItemKind,
-  MessageItem,
-  OutboxEffect,
-  Permission,
-  Project,
-  ProjectRepository,
-  PullRequestInfo,
-  SharedContextDoc,
-  SharedContextDocName,
-  SharedContextEntry,
-  SharedContextProposal,
-  SharedContextSection,
-  SharedContextState,
-  TaskItem,
-  Thread,
-  ThreadConflictInfo,
-  ThreadStatus,
-  ThreadWorktreeInfo,
-  ToolCallItem,
-  TrustLevel,
-  Turn,
-  TurnStatus,
+import {
+  ALL_ROUTING_PRESETS,
+  type ArenaGroup,
+  type BtwChipItem,
+  type CircuitBreakerState,
+  type Command,
+  type CoordinatorInboxItem,
+  type CoordinatorViolation,
+  type DomainEvent,
+  type EngineCircuitStatus,
+  type EngineId,
+  type FailoverSuggestion,
+  type InboxItemKind,
+  inferModelFamily,
+  type MessageItem,
+  type OutboxEffect,
+  type Permission,
+  type Project,
+  type ProjectRepository,
+  type PullRequestInfo,
+  type RoutingPreset,
+  type SharedContextDoc,
+  type SharedContextDocName,
+  type SharedContextEntry,
+  type SharedContextProposal,
+  type SharedContextSection,
+  type SharedContextState,
+  type TaskItem,
+  type Thread,
+  type ThreadConflictInfo,
+  type ThreadStatus,
+  type ThreadWorktreeInfo,
+  type ToolCallItem,
+  type TrustLevel,
+  type Turn,
+  type TurnStatus,
 } from "@anyprojects/contracts";
 
 export const ENGINE_PRIORITY_ORDER: readonly EngineId[] = [
@@ -102,7 +105,11 @@ export type OrchestratorErrorCode =
   | "INVALID_STATE"
   | "THREAD_BUSY"
   | "FORBIDDEN"
-  | "VERSION_CONFLICT";
+  | "VERSION_CONFLICT"
+  | "INVALID_PROFILE"
+  | "NO_ROUTE"
+  | "NO_INDEPENDENT_REVIEWER"
+  | "ESCALATION_EXHAUSTED";
 
 export class OrchestratorError extends Error {
   readonly code: OrchestratorErrorCode;
@@ -1148,6 +1155,24 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
       };
     }
 
+    case "WorkerRouted": {
+      const existing = state.threads[event.payload.threadId];
+      if (!existing) {
+        return state;
+      }
+      return {
+        ...state,
+        threads: {
+          ...state.threads,
+          [existing.id]: {
+            ...existing,
+            routing: event.payload.routing,
+            updatedAt: event.createdAt,
+          },
+        },
+      };
+    }
+
     case "BtwSpawned": {
       const { chip, ordinal } = event.payload;
       const currentNext = state.nextOrdinalByThread[chip.threadId] ?? 0;
@@ -1611,6 +1636,8 @@ export function decide(
         maxConcurrentWorkers: 4,
         maxAutonomousTurns: 6,
         worktreeSetupScript: command.worktreeSetupScript ?? null,
+        routingPreset: "balanced",
+        requireIndependentReview: true,
         createdAt: ctx.now,
         updatedAt: ctx.now,
       };
@@ -1749,6 +1776,40 @@ export function decide(
         },
       });
       if (command.engine !== thread.preferredEngine) {
+        if (thread.routing?.slot === "review" && thread.routing.reviewOfThreadId) {
+          const targetThread = state.threads[thread.routing.reviewOfThreadId];
+          if (targetThread) {
+            const newFamily = inferModelFamily(command.engine, command.model ?? null);
+            const targetFamilies = new Set([
+              inferModelFamily(targetThread.preferredEngine, targetThread.preferredModel),
+              ...(targetThread.routing ? [targetThread.routing.family] : []),
+              ...(thread.routing.reviewAuthorFamilies ?? []),
+            ]);
+            const nextIndependence = targetFamilies.has(newFamily) ? "degraded" : "independent";
+            events.push({
+              eventId: ctx.nextId(),
+              projectId: command.projectId,
+              repoId: null,
+              aggregateKind: "thread",
+              aggregateId: thread.id,
+              eventType: "WorkerRouted",
+              eventVersion: 1,
+              commandId: ctx.commandId,
+              createdAt: ctx.now,
+              payload: {
+                threadId: thread.id,
+                routing: {
+                  ...thread.routing,
+                  engine: command.engine,
+                  model: command.model ?? null,
+                  effort: command.effort ?? null,
+                  family: newFamily,
+                  independence: nextIndependence,
+                },
+              },
+            });
+          }
+        }
         for (const suggestion of Object.values(state.failoverSuggestions)) {
           if (
             suggestion.projectId === command.projectId &&
@@ -3325,6 +3386,9 @@ export function decide(
         preferredModel: command.model ?? null,
         preferredEffort: command.effort ?? null,
         status: workerStatus,
+        ...(command.readOnly ? { readOnly: true } : {}),
+        ...(command.requiresDetachedWorktree ? { requiresDetachedWorktree: true } : {}),
+        ...(command.routing ? { routing: command.routing } : {}),
         remindAt: null,
         finishSummary: null,
         finishNextSteps: null,
@@ -3372,6 +3436,25 @@ export function decide(
           createdAt: ctx.now,
           payload: { task },
         },
+        ...(command.routing
+          ? [
+              {
+                eventId: ctx.nextId(),
+                projectId: command.projectId,
+                repoId: null,
+                aggregateKind: "thread" as const,
+                aggregateId: workerThread.id,
+                eventType: "WorkerRouted" as const,
+                eventVersion: 1,
+                commandId: ctx.commandId,
+                createdAt: ctx.now,
+                payload: {
+                  threadId: workerThread.id,
+                  routing: command.routing,
+                },
+              },
+            ]
+          : []),
       );
 
       const primaryRepo = Object.values(state.repositories).find(
@@ -3418,6 +3501,7 @@ export function decide(
               threadId: workerThread.id,
               repoId: primaryRepo.id,
               baseBranch: command.baseBranch ?? primaryRepo.defaultBaseBranch,
+              ...(command.requiresDetachedWorktree ? { detached: true } : {}),
             },
           });
         }
@@ -5444,6 +5528,16 @@ export function decide(
         );
       }
 
+      if (
+        command.routingPreset !== undefined &&
+        !ALL_ROUTING_PRESETS.includes(command.routingPreset as RoutingPreset)
+      ) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Invalid routingPreset: ${String(command.routingPreset)}`,
+        );
+      }
+
       const updatedProject: Project = {
         ...project,
         autoFailoverEnabled:
@@ -5462,6 +5556,14 @@ export function decide(
           command.maxAutonomousTurns !== undefined
             ? command.maxAutonomousTurns
             : project.maxAutonomousTurns,
+        routingPreset:
+          command.routingPreset !== undefined
+            ? command.routingPreset
+            : (project.routingPreset ?? "balanced"),
+        requireIndependentReview:
+          command.requireIndependentReview !== undefined
+            ? command.requireIndependentReview
+            : (project.requireIndependentReview ?? true),
         updatedAt: ctx.now,
       };
       events.push({

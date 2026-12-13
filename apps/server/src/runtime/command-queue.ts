@@ -492,6 +492,10 @@ export function normalizeClientCommand(
         ...(payload.maxAutonomousTurns !== undefined
           ? { maxAutonomousTurns: payload.maxAutonomousTurns }
           : {}),
+        ...(payload.routingPreset !== undefined ? { routingPreset: payload.routingPreset } : {}),
+        ...(payload.requireIndependentReview !== undefined
+          ? { requireIndependentReview: payload.requireIndependentReview }
+          : {}),
       };
     }
   }

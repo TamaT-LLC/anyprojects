@@ -1,0 +1,778 @@
+import type { CircuitBreakerState, EngineCircuitStatus } from "./domain.js";
+import type { EngineId } from "./engines.js";
+
+export type ModelFamily = "anthropic" | "openai" | "google" | "xai";
+
+export type WorkerIntentRole = "implement" | "review" | "explore";
+
+export type WorkerWorkClass = "standard" | "high_repair_cost" | "visual";
+
+export type RoutingSlot = "implement" | "implement_hard" | "visual" | "review" | "explore";
+
+export type RoutingPreset = "balanced" | "speed" | "quality";
+
+export type RouteSkipReason =
+  | "not_installed"
+  | "unauthenticated"
+  | "breaker_open"
+  | "model_not_advertised"
+  | "separation_conflict";
+
+export type ReviewIndependence = "independent" | "degraded";
+
+export interface ExecutionProfile {
+  readonly id: string;
+  readonly engine: EngineId;
+  readonly model: string | null;
+  readonly effort: string | null;
+  readonly family: ModelFamily;
+}
+
+export interface RoutingPolicy {
+  readonly version: 1;
+  readonly preset: RoutingPreset;
+  readonly defaultWorkerEngine: EngineId;
+  readonly profiles: Readonly<Record<string, ExecutionProfile>>;
+  readonly slots: Readonly<Record<RoutingSlot, readonly string[]>>;
+  readonly requireIndependentReview: boolean;
+  readonly highRiskGlobs: readonly string[];
+}
+
+export interface SkippedRouteCandidate {
+  readonly profileId: string;
+  readonly engine: EngineId;
+  readonly family: ModelFamily;
+  readonly reason: RouteSkipReason;
+  readonly retryAt?: number | null;
+}
+
+export interface WorkerRoutingMetadata {
+  readonly slot: RoutingSlot;
+  readonly slotReason: string;
+  readonly preset: RoutingPreset;
+  readonly policyHash: string;
+  readonly profileId: string;
+  readonly engine: EngineId;
+  readonly model: string | null;
+  readonly effort: string | null;
+  readonly family: ModelFamily;
+  readonly requestedProfileId?: string | null;
+  readonly workClass?: WorkerWorkClass | null;
+  readonly workClassReason?: string | null;
+  readonly reviewOfThreadId?: string | null;
+  readonly reviewAuthorFamilies?: readonly ModelFamily[];
+  readonly retryOfThreadId?: string | null;
+  readonly independence: ReviewIndependence | null;
+  readonly skipped: readonly SkippedRouteCandidate[];
+}
+
+export interface RoutingSlotPreview {
+  readonly slot: RoutingSlot;
+  readonly resolved: ExecutionProfile | null;
+  readonly skipped: readonly SkippedRouteCandidate[];
+}
+
+export interface RetryLineageInfo {
+  readonly threadId: string;
+  readonly heldSlot?: RoutingSlot | null;
+  readonly failureKind: "quality" | "availability" | "none";
+}
+
+export interface ResolveWorkerRouteInput {
+  readonly role: WorkerIntentRole;
+  readonly workClass?: WorkerWorkClass;
+  readonly workClassReason?: string | null;
+  readonly targetPaths?: readonly string[];
+  readonly profileId?: string | null;
+  readonly reviewOfThreadId?: string | null;
+  readonly retryOf?: RetryLineageInfo | null;
+  readonly authorFamilies?: readonly ModelFamily[];
+  readonly preset?: RoutingPreset;
+  readonly defaultWorkerEngine: EngineId;
+  readonly requireIndependentReview?: boolean;
+  readonly highRiskGlobs?: readonly string[];
+  readonly engineCircuits?: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
+  readonly installedEngines?: Readonly<Partial<Record<EngineId, boolean>>>;
+  readonly nowMs?: number;
+}
+
+export type RouteResolutionFailureCode =
+  | "INVALID_PROFILE"
+  | "NO_ROUTE"
+  | "NO_INDEPENDENT_REVIEWER"
+  | "ESCALATION_EXHAUSTED";
+
+export type ResolveWorkerRouteResult =
+  | {
+      readonly ok: true;
+      readonly routing: WorkerRoutingMetadata;
+      readonly readOnly: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly code: RouteResolutionFailureCode;
+      readonly message: string;
+      readonly skipped: readonly SkippedRouteCandidate[];
+      readonly validProfiles?: readonly string[];
+    };
+
+export const ALL_ROUTING_PRESETS: readonly RoutingPreset[] = [
+  "balanced",
+  "speed",
+  "quality",
+] as const;
+
+export const ALL_ROUTING_SLOTS: readonly RoutingSlot[] = [
+  "implement",
+  "implement_hard",
+  "visual",
+  "review",
+  "explore",
+] as const;
+
+export const DEFAULT_HIGH_RISK_GLOBS: readonly string[] = [
+  "**/migrations/**",
+  "**/*migration*",
+  "**/auth/**",
+  "**/security/**",
+  "**/schema.*",
+] as const;
+
+export const BUILTIN_EXECUTION_PROFILES: Readonly<Record<string, ExecutionProfile>> = {
+  "impl-claude-high": {
+    id: "impl-claude-high",
+    engine: "claude",
+    model: null,
+    effort: "high",
+    family: "anthropic",
+  },
+  "impl-claude-max": {
+    id: "impl-claude-max",
+    engine: "claude",
+    model: null,
+    effort: "max",
+    family: "anthropic",
+  },
+  "impl-codex-high": {
+    id: "impl-codex-high",
+    engine: "codex",
+    model: null,
+    effort: "high",
+    family: "openai",
+  },
+  "impl-codex-xhigh": {
+    id: "impl-codex-xhigh",
+    engine: "codex",
+    model: null,
+    effort: "xhigh",
+    family: "openai",
+  },
+  "impl-agy-high": {
+    id: "impl-agy-high",
+    engine: "antigravity",
+    model: null,
+    effort: "high",
+    family: "google",
+  },
+  "impl-grok-high": {
+    id: "impl-grok-high",
+    engine: "grok",
+    model: null,
+    effort: "high",
+    family: "xai",
+  },
+  "visual-agy": {
+    id: "visual-agy",
+    engine: "antigravity",
+    model: null,
+    effort: "high",
+    family: "google",
+  },
+  "visual-claude-high": {
+    id: "visual-claude-high",
+    engine: "claude",
+    model: null,
+    effort: "high",
+    family: "anthropic",
+  },
+  "review-claude-high": {
+    id: "review-claude-high",
+    engine: "claude",
+    model: null,
+    effort: "high",
+    family: "anthropic",
+  },
+  "review-codex-xhigh": {
+    id: "review-codex-xhigh",
+    engine: "codex",
+    model: null,
+    effort: "xhigh",
+    family: "openai",
+  },
+  "review-agy": {
+    id: "review-agy",
+    engine: "antigravity",
+    model: null,
+    effort: "high",
+    family: "google",
+  },
+  "review-grok-high": {
+    id: "review-grok-high",
+    engine: "grok",
+    model: null,
+    effort: "high",
+    family: "xai",
+  },
+  "explore-grok-fast": {
+    id: "explore-grok-fast",
+    engine: "grok",
+    model: null,
+    effort: "low",
+    family: "xai",
+  },
+  "explore-agy": {
+    id: "explore-agy",
+    engine: "antigravity",
+    model: null,
+    effort: "low",
+    family: "google",
+  },
+  "explore-claude-low": {
+    id: "explore-claude-low",
+    engine: "claude",
+    model: null,
+    effort: "low",
+    family: "anthropic",
+  },
+  "explore-codex-low": {
+    id: "explore-codex-low",
+    engine: "codex",
+    model: null,
+    effort: "low",
+    family: "openai",
+  },
+};
+
+export function inferModelFamily(engine: EngineId, model?: string | null): ModelFamily {
+  const lower = (model ?? "").toLowerCase();
+  if (
+    lower.includes("claude") ||
+    lower.includes("opus") ||
+    lower.includes("sonnet") ||
+    lower.includes("haiku")
+  ) {
+    return "anthropic";
+  }
+  if (
+    lower.includes("gpt") ||
+    lower.includes("codex") ||
+    lower.includes("o3") ||
+    lower.includes("o4")
+  ) {
+    return "openai";
+  }
+  if (lower.includes("gemini") || lower.includes("agy") || lower.includes("antigravity")) {
+    return "google";
+  }
+  if (lower.includes("grok")) {
+    return "xai";
+  }
+  switch (engine) {
+    case "claude":
+      return "anthropic";
+    case "codex":
+      return "openai";
+    case "antigravity":
+      return "google";
+    case "grok":
+      return "xai";
+  }
+}
+
+export function isAvailabilityErrorKind(errorKind: string | null | undefined): boolean {
+  if (!errorKind) {
+    return false;
+  }
+  return (
+    errorKind === "QuotaExceededError" ||
+    errorKind === "AuthExpiredError" ||
+    errorKind === "ProcessCrashedError" ||
+    errorKind === "quota_exceeded" ||
+    errorKind === "rate_limited" ||
+    errorKind === "auth_required" ||
+    errorKind === "process_crashed" ||
+    errorKind === "timeout"
+  );
+}
+
+function stablePrioritizeEngine(
+  profileIds: readonly string[],
+  preferredEngine: EngineId,
+  profiles: Readonly<Record<string, ExecutionProfile>>,
+): readonly string[] {
+  const preferred: string[] = [];
+  const rest: string[] = [];
+  for (const id of profileIds) {
+    const profile = profiles[id];
+    if (profile?.engine === preferredEngine) {
+      preferred.push(id);
+    } else {
+      rest.push(id);
+    }
+  }
+  return [...preferred, ...rest];
+}
+
+export function buildPresetPolicy(
+  preset: RoutingPreset,
+  defaultWorkerEngine: EngineId,
+  requireIndependentReview = true,
+  highRiskGlobs: readonly string[] = DEFAULT_HIGH_RISK_GLOBS,
+): RoutingPolicy {
+  const profiles = BUILTIN_EXECUTION_PROFILES;
+  const reviewBase = ["review-claude-high", "review-codex-xhigh", "review-agy", "review-grok-high"];
+
+  let rawSlots: Record<RoutingSlot, readonly string[]>;
+  if (preset === "speed") {
+    rawSlots = {
+      implement: stablePrioritizeEngine(
+        ["impl-grok-high", "impl-codex-high", "impl-agy-high", "impl-claude-high"],
+        defaultWorkerEngine,
+        profiles,
+      ),
+      implement_hard: stablePrioritizeEngine(
+        ["impl-codex-xhigh", "impl-claude-max", "impl-claude-high", "impl-grok-high"],
+        defaultWorkerEngine,
+        profiles,
+      ),
+      visual: ["visual-agy", "visual-claude-high"],
+      review: reviewBase,
+      explore: ["explore-grok-fast", "explore-agy", "explore-claude-low", "explore-codex-low"],
+    };
+  } else if (preset === "quality") {
+    rawSlots = {
+      implement: stablePrioritizeEngine(
+        ["impl-claude-max", "impl-codex-xhigh", "impl-claude-high", "impl-codex-high"],
+        defaultWorkerEngine,
+        profiles,
+      ),
+      implement_hard: stablePrioritizeEngine(
+        ["impl-claude-max", "impl-codex-xhigh"],
+        defaultWorkerEngine,
+        profiles,
+      ),
+      visual: ["visual-agy", "visual-claude-high"],
+      review: reviewBase,
+      explore: ["explore-grok-fast", "explore-claude-low", "explore-agy", "explore-codex-low"],
+    };
+  } else {
+    rawSlots = {
+      implement: stablePrioritizeEngine(
+        ["impl-codex-high", "impl-claude-high", "impl-grok-high", "impl-agy-high"],
+        defaultWorkerEngine,
+        profiles,
+      ),
+      implement_hard: stablePrioritizeEngine(
+        ["impl-claude-max", "impl-codex-xhigh", "impl-claude-high", "impl-codex-high"],
+        defaultWorkerEngine,
+        profiles,
+      ),
+      visual: ["visual-agy", "visual-claude-high"],
+      review: reviewBase,
+      explore: ["explore-grok-fast", "explore-agy", "explore-claude-low", "explore-codex-low"],
+    };
+  }
+
+  return {
+    version: 1,
+    preset,
+    defaultWorkerEngine,
+    profiles,
+    slots: rawSlots,
+    requireIndependentReview,
+    highRiskGlobs,
+  };
+}
+
+function fnv1a32Hex(input: string, seed: number): string {
+  let hash = seed >>> 0;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
+export function computeRoutingPolicyHash(policy: RoutingPolicy): string {
+  const canonical = JSON.stringify({
+    version: policy.version,
+    preset: policy.preset,
+    defaultWorkerEngine: policy.defaultWorkerEngine,
+    slots: policy.slots,
+    requireIndependentReview: policy.requireIndependentReview,
+    highRiskGlobs: policy.highRiskGlobs,
+  });
+  return `${fnv1a32Hex(canonical, 0x811c9dc5)}${fnv1a32Hex(canonical, 0x9e3779b9)}`;
+}
+
+function globToRegExp(glob: string): RegExp {
+  const normalized = glob.replaceAll("\\", "/").trim();
+  let regexStr = "^";
+  let i = 0;
+  while (i < normalized.length) {
+    const ch = normalized[i] ?? "";
+    if (ch === "*") {
+      const next = normalized[i + 1];
+      const afterNext = normalized[i + 2];
+      if (next === "*" && afterNext === "/") {
+        regexStr += "(?:.*/)?";
+        i += 3;
+        continue;
+      }
+      if (next === "*") {
+        regexStr += ".*";
+        i += 2;
+        continue;
+      }
+      regexStr += "[^/]*";
+      i += 1;
+      continue;
+    }
+    if (ch === "?") {
+      regexStr += "[^/]";
+      i += 1;
+      continue;
+    }
+    if (/[.+^${}()|[\]\\]/.test(ch)) {
+      regexStr += `\\${ch}`;
+    } else {
+      regexStr += ch;
+    }
+    i += 1;
+  }
+  regexStr += "$";
+  return new RegExp(regexStr);
+}
+
+export function findMatchingHighRiskGlob(
+  targetPaths: readonly string[] | undefined,
+  highRiskGlobs: readonly string[],
+): string | null {
+  if (!targetPaths || targetPaths.length === 0 || highRiskGlobs.length === 0) {
+    return null;
+  }
+  const compiled = highRiskGlobs.map((pattern) => ({ pattern, re: globToRegExp(pattern) }));
+  for (const rawPath of targetPaths) {
+    const normalizedPath = rawPath.replaceAll("\\", "/").replace(/^\.\//, "");
+    for (const entry of compiled) {
+      if (entry.re.test(normalizedPath)) {
+        return entry.pattern;
+      }
+    }
+  }
+  return null;
+}
+
+function resolveEffectiveCircuit(
+  circuit: EngineCircuitStatus | undefined,
+  nowMs: number,
+): CircuitBreakerState {
+  if (!circuit) {
+    return "closed";
+  }
+  if (circuit.state === "open") {
+    if (circuit.cooldownUntil !== null && nowMs >= circuit.cooldownUntil) {
+      return "half_open";
+    }
+    return "open";
+  }
+  return circuit.state;
+}
+
+function implementSlotRank(slot: RoutingSlot): number {
+  switch (slot) {
+    case "implement_hard":
+      return 2;
+    case "visual":
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+function determineSlot(
+  input: ResolveWorkerRouteInput,
+  highRiskGlobs: readonly string[],
+):
+  | { readonly ok: true; readonly slot: RoutingSlot; readonly slotReason: string }
+  | { readonly ok: false; readonly message: string } {
+  if (input.role === "explore") {
+    return { ok: true, slot: "explore", slotReason: "role:explore" };
+  }
+  if (input.role === "review") {
+    return { ok: true, slot: "review", slotReason: "role:review" };
+  }
+
+  let slot: RoutingSlot = "implement";
+  let slotReason = "workClass:standard";
+
+  if (input.workClass === "visual") {
+    slot = "visual";
+    slotReason = "workClass:visual";
+  } else if (input.workClass === "high_repair_cost") {
+    slot = "implement_hard";
+    slotReason = "workClass:high_repair_cost";
+  }
+
+  const matchedGlob = findMatchingHighRiskGlob(input.targetPaths, highRiskGlobs);
+  if (matchedGlob && implementSlotRank(slot) < implementSlotRank("implement_hard")) {
+    slot = "implement_hard";
+    slotReason = `path_rule:${matchedGlob}`;
+  }
+
+  const retry = input.retryOf;
+  if (retry) {
+    if (retry.heldSlot && implementSlotRank(retry.heldSlot) > implementSlotRank(slot)) {
+      slot = retry.heldSlot;
+      slotReason = `retry_held:${retry.heldSlot}`;
+    }
+    if (retry.failureKind === "quality" && !input.profileId) {
+      if (slot === "implement" || slot === "visual") {
+        slot = "implement_hard";
+        slotReason = "retry_quality_escalation";
+      } else if (slot === "implement_hard") {
+        return {
+          ok: false,
+          message:
+            "Previous implement_hard worker failed with a quality error; escalation exhausted. Use fork_arena or consult the user.",
+        };
+      }
+    }
+  }
+
+  return { ok: true, slot, slotReason };
+}
+
+function filterCandidates(params: {
+  readonly candidateIds: readonly string[];
+  readonly policy: RoutingPolicy;
+  readonly installedEngines: Readonly<Partial<Record<EngineId, boolean>>>;
+  readonly engineCircuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
+  readonly enforceSeparation: boolean;
+  readonly authorFamilies: ReadonlySet<ModelFamily>;
+  readonly nowMs: number;
+}): {
+  readonly closed: ExecutionProfile[];
+  readonly halfOpen: ExecutionProfile[];
+  readonly skipped: SkippedRouteCandidate[];
+  readonly hadSeparationConflict: boolean;
+} {
+  const closed: ExecutionProfile[] = [];
+  const halfOpen: ExecutionProfile[] = [];
+  const skipped: SkippedRouteCandidate[] = [];
+  let hadSeparationConflict = false;
+
+  for (const profileId of params.candidateIds) {
+    const profile = params.policy.profiles[profileId];
+    if (!profile) {
+      continue;
+    }
+    if (params.installedEngines[profile.engine] === false) {
+      skipped.push({
+        profileId: profile.id,
+        engine: profile.engine,
+        family: profile.family,
+        reason: "not_installed",
+      });
+      continue;
+    }
+
+    const circuit = params.engineCircuits[profile.engine];
+    const effectiveCircuit = resolveEffectiveCircuit(circuit, params.nowMs);
+    if (effectiveCircuit === "open") {
+      skipped.push({
+        profileId: profile.id,
+        engine: profile.engine,
+        family: profile.family,
+        reason: "breaker_open",
+        retryAt: circuit?.cooldownUntil ?? null,
+      });
+      continue;
+    }
+
+    if (params.enforceSeparation && params.authorFamilies.has(profile.family)) {
+      hadSeparationConflict = true;
+      skipped.push({
+        profileId: profile.id,
+        engine: profile.engine,
+        family: profile.family,
+        reason: "separation_conflict",
+      });
+      continue;
+    }
+
+    if (effectiveCircuit === "half_open") {
+      halfOpen.push(profile);
+    } else {
+      closed.push(profile);
+    }
+  }
+
+  return { closed, halfOpen, skipped, hadSeparationConflict };
+}
+
+export function resolveWorkerRoute(input: ResolveWorkerRouteInput): ResolveWorkerRouteResult {
+  const preset = input.preset ?? "balanced";
+  const requireIndependentReview = input.requireIndependentReview ?? true;
+  const highRiskGlobs = input.highRiskGlobs ?? DEFAULT_HIGH_RISK_GLOBS;
+  const policy = buildPresetPolicy(
+    preset,
+    input.defaultWorkerEngine,
+    requireIndependentReview,
+    highRiskGlobs,
+  );
+  const policyHash = computeRoutingPolicyHash(policy);
+  const readOnly = input.role === "review" || input.role === "explore";
+  const installedEngines = input.installedEngines ?? {};
+  const engineCircuits = input.engineCircuits ?? {};
+  const nowMs = input.nowMs ?? Date.now();
+  const authorFamilies = new Set<ModelFamily>(input.authorFamilies ?? []);
+
+  const slotResult = determineSlot(input, highRiskGlobs);
+  if (!slotResult.ok) {
+    return {
+      ok: false,
+      code: "ESCALATION_EXHAUSTED",
+      message: slotResult.message,
+      skipped: [],
+    };
+  }
+
+  let candidateIds: readonly string[];
+  if (input.profileId) {
+    if (!policy.profiles[input.profileId]) {
+      return {
+        ok: false,
+        code: "INVALID_PROFILE",
+        message: `Unknown profile "${input.profileId}".`,
+        skipped: [],
+        validProfiles: Object.keys(policy.profiles),
+      };
+    }
+    candidateIds = [input.profileId];
+  } else {
+    candidateIds = policy.slots[slotResult.slot];
+  }
+
+  const enforceSeparation = input.role === "review" && authorFamilies.size > 0;
+  const filtered = filterCandidates({
+    candidateIds,
+    policy,
+    installedEngines,
+    engineCircuits,
+    enforceSeparation,
+    authorFamilies,
+    nowMs,
+  });
+
+  const ordered = [...filtered.closed, ...filtered.halfOpen];
+  let chosen = ordered[0] ?? null;
+  let independence: ReviewIndependence | null = input.role === "review" ? "independent" : null;
+  let finalSkipped: readonly SkippedRouteCandidate[] = filtered.skipped;
+
+  if (!chosen && enforceSeparation && !requireIndependentReview) {
+    const degradedFiltered = filterCandidates({
+      candidateIds,
+      policy,
+      installedEngines,
+      engineCircuits,
+      enforceSeparation: false,
+      authorFamilies,
+      nowMs,
+    });
+    const degradedOrdered = [...degradedFiltered.closed, ...degradedFiltered.halfOpen];
+    chosen = degradedOrdered[0] ?? null;
+    if (chosen) {
+      independence = "degraded";
+      finalSkipped = degradedFiltered.skipped;
+    }
+  }
+
+  if (!chosen) {
+    const code: RouteResolutionFailureCode = filtered.hadSeparationConflict
+      ? "NO_INDEPENDENT_REVIEWER"
+      : "NO_ROUTE";
+    return {
+      ok: false,
+      code,
+      message:
+        code === "NO_INDEPENDENT_REVIEWER"
+          ? "No available reviewer with an independent model family satisfies the separation requirement."
+          : `No available profile for slot "${slotResult.slot}".`,
+      skipped: finalSkipped,
+    };
+  }
+
+  return {
+    ok: true,
+    readOnly,
+    routing: {
+      slot: slotResult.slot,
+      slotReason: slotResult.slotReason,
+      preset,
+      policyHash,
+      profileId: chosen.id,
+      engine: chosen.engine,
+      model: chosen.model,
+      effort: chosen.effort,
+      family: chosen.family,
+      ...(input.profileId ? { requestedProfileId: input.profileId } : {}),
+      ...(input.workClass ? { workClass: input.workClass } : {}),
+      ...(input.workClassReason ? { workClassReason: input.workClassReason } : {}),
+      ...(input.reviewOfThreadId ? { reviewOfThreadId: input.reviewOfThreadId } : {}),
+      ...(input.role === "review" && authorFamilies.size > 0
+        ? { reviewAuthorFamilies: Array.from(authorFamilies) }
+        : {}),
+      ...(input.retryOf ? { retryOfThreadId: input.retryOf.threadId } : {}),
+      independence,
+      skipped: finalSkipped,
+    },
+  };
+}
+
+export function previewProjectRoutingSlots(params: {
+  readonly preset: RoutingPreset;
+  readonly defaultWorkerEngine: EngineId;
+  readonly requireIndependentReview: boolean;
+  readonly engineCircuits?: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
+  readonly installedEngines?: Readonly<Partial<Record<EngineId, boolean>>>;
+  readonly nowMs?: number;
+}): readonly RoutingSlotPreview[] {
+  const policy = buildPresetPolicy(
+    params.preset,
+    params.defaultWorkerEngine,
+    params.requireIndependentReview,
+  );
+  const installedEngines = params.installedEngines ?? {};
+  const engineCircuits = params.engineCircuits ?? {};
+  const nowMs = params.nowMs ?? Date.now();
+  const emptyFamilies = new Set<ModelFamily>();
+
+  return ALL_ROUTING_SLOTS.map((slot) => {
+    const filtered = filterCandidates({
+      candidateIds: policy.slots[slot],
+      policy,
+      installedEngines,
+      engineCircuits,
+      enforceSeparation: false,
+      authorFamilies: emptyFamilies,
+      nowMs,
+    });
+    const ordered = [...filtered.closed, ...filtered.halfOpen];
+    return {
+      slot,
+      resolved: ordered[0] ?? null,
+      skipped: filtered.skipped,
+    };
+  });
+}

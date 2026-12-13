@@ -1,5 +1,6 @@
 import {
   ALL_ENGINE_IDS,
+  ALL_ROUTING_PRESETS,
   type CircuitBreakerState,
   type EngineCircuitStatus,
   type EngineId,
@@ -7,6 +8,8 @@ import {
   type PermissionDecision,
   type Project,
   type PullRequestInfo,
+  previewProjectRoutingSlots,
+  type RoutingPreset,
   type SharedContextSection,
   type SharedContextState,
   type TaskItem,
@@ -150,6 +153,8 @@ export function reconcileSetupScriptSync(input: SetupScriptSyncInput): SetupScri
 export interface ProjectSettingsUpdateInput {
   readonly autoFailoverEnabled?: boolean;
   readonly worktreeSetupScript?: string | null;
+  readonly routingPreset?: RoutingPreset;
+  readonly requireIndependentReview?: boolean;
 }
 
 export interface RightInspectorProps {
@@ -737,6 +742,85 @@ export function RightInspector(props: RightInspectorProps) {
                       class="rounded border-zinc-700 bg-zinc-950 accent-sky-500"
                     />
                   </label>
+                  <div class="space-y-1">
+                    <label for="project-routing-preset" class="block text-[10.5px] text-zinc-400">
+                      Routing Preset
+                    </label>
+                    <select
+                      id="project-routing-preset"
+                      aria-label="Routing Preset"
+                      value={project().routingPreset ?? "balanced"}
+                      disabled={!props.isConnected}
+                      onChange={(ev) => {
+                        const preset = ev.currentTarget.value as RoutingPreset;
+                        props.onUpdateProjectSettings({ routingPreset: preset });
+                      }}
+                      class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50"
+                    >
+                      <For each={ALL_ROUTING_PRESETS}>
+                        {(preset) => (
+                          <option value={preset}>
+                            {preset === "balanced"
+                              ? "Balanced"
+                              : preset === "speed"
+                                ? "Speed-First"
+                                : "Quality-First"}
+                          </option>
+                        )}
+                      </For>
+                    </select>
+                  </div>
+                  <label class="flex items-center justify-between gap-2 text-[11.5px] text-zinc-200 select-none">
+                    <span>Require independent review</span>
+                    <input
+                      type="checkbox"
+                      aria-label="Require independent review"
+                      checked={project().requireIndependentReview !== false}
+                      disabled={!props.isConnected}
+                      onChange={(ev) => {
+                        const nextValue = ev.currentTarget.checked;
+                        ev.currentTarget.checked = project().requireIndependentReview !== false;
+                        props.onUpdateProjectSettings({
+                          requireIndependentReview: nextValue,
+                        });
+                      }}
+                      class="rounded border-zinc-700 bg-zinc-950 accent-emerald-500"
+                    />
+                  </label>
+                  <div
+                    data-routing-preview="true"
+                    class="rounded-lg border border-zinc-800/80 bg-zinc-950/70 p-2 space-y-1"
+                  >
+                    <div class="text-[9.5px] font-semibold uppercase tracking-wider text-zinc-500">
+                      Active Slot Routing Preview
+                    </div>
+                    <For
+                      each={previewProjectRoutingSlots({
+                        preset: project().routingPreset ?? "balanced",
+                        defaultWorkerEngine: project().defaultWorkerEngine,
+                        requireIndependentReview: project().requireIndependentReview !== false,
+                        engineCircuits: props.engineCircuits,
+                        ...(props.circuitNowMs !== undefined ? { nowMs: props.circuitNowMs } : {}),
+                      })}
+                    >
+                      {(entry) => (
+                        <div class="flex items-center justify-between gap-2 text-[10.5px]">
+                          <span class="font-mono text-zinc-400">{entry.slot}</span>
+                          <Show
+                            when={entry.resolved}
+                            fallback={<span class="font-mono text-rose-400">unavailable</span>}
+                          >
+                            {(resolved) => (
+                              <span class="font-mono text-zinc-200">
+                                {resolved().engine}
+                                {resolved().effort ? ` · ${resolved().effort}` : ""}
+                              </span>
+                            )}
+                          </Show>
+                        </div>
+                      )}
+                    </For>
+                  </div>
                   <form onSubmit={handleSaveProjectSettings} class="space-y-1.5">
                     <label
                       for="project-worktree-setup-script"

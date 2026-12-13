@@ -61,6 +61,8 @@ function createInitialState(origin) {
     maxConcurrentWorkers: 4,
     maxAutonomousTurns: 12,
     worktreeSetupScript: null,
+    routingPreset: "balanced",
+    requireIndependentReview: true,
     createdAt: now - 60_000,
     updatedAt: now - 60_000,
   };
@@ -2507,6 +2509,14 @@ export async function startHarnessServer(options = {}) {
             : {}),
           ...(typeof payload.maxAutonomousTurns === "number"
             ? { maxAutonomousTurns: payload.maxAutonomousTurns }
+            : {}),
+          ...(payload.routingPreset === "balanced" ||
+          payload.routingPreset === "speed" ||
+          payload.routingPreset === "quality"
+            ? { routingPreset: payload.routingPreset }
+            : {}),
+          ...(typeof payload.requireIndependentReview === "boolean"
+            ? { requireIndependentReview: payload.requireIndependentReview }
             : {}),
           updatedAt: now,
         };

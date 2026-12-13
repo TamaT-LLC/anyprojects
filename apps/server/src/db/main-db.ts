@@ -21,6 +21,7 @@ import type {
   Project,
   ProjectRepository,
   PullRequestInfo,
+  RoutingPreset,
   SafeModeState,
   SharedContextAuthorRole,
   SharedContextDoc,
@@ -42,6 +43,7 @@ import type {
   ToolCallItem,
   TrustLevel,
   Turn,
+  WorkerRoutingMetadata,
   WorkspaceProjectionSnapshot,
 } from "@anyprojects/contracts";
 import Database from "better-sqlite3";
@@ -163,6 +165,8 @@ interface RawProjectRow {
   max_concurrent_workers: number;
   max_autonomous_turns: number;
   worktree_setup_script: string | null;
+  routing_preset?: string | null;
+  require_independent_review?: number | null;
   created_at: number;
   updated_at: number;
 }
@@ -190,6 +194,7 @@ interface RawThreadRow {
   status: Thread["status"];
   read_only?: number;
   requires_detached_worktree?: number;
+  routing_json?: string | null;
   remind_at: number | null;
   remind_note?: string | null;
   finish_summary: string | null;
@@ -459,6 +464,11 @@ function mapProject(row: RawProjectRow): Project {
     maxConcurrentWorkers: row.max_concurrent_workers,
     maxAutonomousTurns: row.max_autonomous_turns,
     worktreeSetupScript: row.worktree_setup_script,
+    routingPreset: (row.routing_preset as RoutingPreset | null | undefined) ?? "balanced",
+    requireIndependentReview:
+      row.require_independent_review !== undefined && row.require_independent_review !== null
+        ? row.require_independent_review !== 0
+        : true,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -484,6 +494,21 @@ function mapThread(row: RawThreadRow): Thread {
   } catch {
     conflictThreadIds = [];
   }
+  let routing: WorkerRoutingMetadata | null = null;
+  if (typeof row.routing_json === "string" && row.routing_json.length > 0) {
+    try {
+      const parsedRouting = JSON.parse(row.routing_json) as WorkerRoutingMetadata;
+      if (
+        parsedRouting &&
+        typeof parsedRouting === "object" &&
+        typeof parsedRouting.profileId === "string"
+      ) {
+        routing = parsedRouting;
+      }
+    } catch {
+      routing = null;
+    }
+  }
   return {
     id: row.id,
     projectId: row.project_id,
@@ -501,6 +526,7 @@ function mapThread(row: RawThreadRow): Thread {
     ...(row.requires_detached_worktree !== undefined && row.requires_detached_worktree !== 0
       ? { requiresDetachedWorktree: true }
       : {}),
+    ...(routing !== null ? { routing } : {}),
     remindAt: row.remind_at,
     ...(row.remind_note !== undefined ? { remindNote: row.remind_note } : {}),
     finishSummary: row.finish_summary,
@@ -799,6 +825,14 @@ export class MainDb {
       "TEXT CHECK (trust_level IN ('trusted', 'untrusted'))",
     );
     ensureColumn(this.writer, "turns", "ordinal", "INTEGER");
+    ensureColumn(this.writer, "projects", "routing_preset", "TEXT NOT NULL DEFAULT 'balanced'");
+    ensureColumn(
+      this.writer,
+      "projects",
+      "require_independent_review",
+      "INTEGER NOT NULL DEFAULT 1",
+    );
+    ensureColumn(this.writer, "threads", "routing_json", "TEXT");
 
     if (dbPath !== ":memory:") {
       this.reader = new Database(dbPath, { readonly: true, fileMustExist: true });

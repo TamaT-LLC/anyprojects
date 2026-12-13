@@ -3,6 +3,7 @@ import type {
   ClientFrame,
   EngineId,
   PermissionDecision,
+  RoutingPreset,
   ServerFrame,
   SharedContextEntryDocName,
   SharedContextSection,
@@ -941,6 +942,8 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     readonly worktreeSetupScript?: string | null;
     readonly maxConcurrentWorkers?: number;
     readonly maxAutonomousTurns?: number;
+    readonly routingPreset?: RoutingPreset;
+    readonly requireIndependentReview?: boolean;
   }) {
     const commandId = ulid();
     store.trackPendingCommand({
@@ -962,6 +965,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
           : {}),
         ...(input.maxAutonomousTurns !== undefined
           ? { maxAutonomousTurns: input.maxAutonomousTurns }
+          : {}),
+        ...(input.routingPreset !== undefined ? { routingPreset: input.routingPreset } : {}),
+        ...(input.requireIndependentReview !== undefined
+          ? { requireIndependentReview: input.requireIndependentReview }
           : {}),
       },
       commandId,

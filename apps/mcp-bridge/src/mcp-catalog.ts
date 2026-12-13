@@ -86,18 +86,43 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
           type: "string",
           description: "Complete self-contained task brief and acceptance criteria for the Worker.",
         },
-        engine: {
+        role: {
           type: "string",
-          enum: ENGINE_ENUM,
-          description: "Optional engine override (defaults to project defaultWorkerEngine).",
+          enum: ["implement", "review", "explore"],
+          description:
+            "Worker intent role: 'implement' (editable worktree), 'review' (read-only code review), or 'explore' (read-only research).",
         },
-        model: {
+        workClass: {
           type: "string",
-          description: "Optional model identifier override for the Worker.",
+          enum: ["standard", "high_repair_cost", "visual"],
+          description:
+            "Only for role='implement': repair cost class ('standard', 'high_repair_cost' for concurrency/migrations/critical state, or 'visual' for UI/layout).",
         },
-        effort: {
+        workClassReason: {
           type: "string",
-          description: "Optional reasoning effort level override for the Worker.",
+          description:
+            "Required 1-line justification whenever workClass is 'high_repair_cost' or 'visual'.",
+        },
+        reviewOf: {
+          type: "string",
+          description:
+            "For role='review': target Worker threadId whose output is being reviewed (enforces independent model-family separation).",
+        },
+        retryOf: {
+          type: "string",
+          description:
+            "Previous Worker threadId when retrying a failed task (quality failures escalate; availability failures preserve slot).",
+        },
+        targetPaths: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Optional file/directory paths expected to be touched (high-risk globs promote implement -> implement_hard).",
+        },
+        profile: {
+          type: "string",
+          description:
+            "Explicit ExecutionProfile id ONLY when the user explicitly names a specific engine/profile to use.",
         },
         baseBranch: {
           type: "string",
@@ -404,6 +429,7 @@ const COORDINATOR_INSTRUCTIONS = [
   "4. Inspect Worker results with list_workers, inspect_worker, and git_summary; follow up via steer_worker or cancel_worker.",
   "5. Maintain Shared Context via read_shared_context, append_context_entry (decisions/discoveries), replace_context_section (architecture only; goal is user-only), and review_context_proposals.",
   "6. If a tool response includes _pendingNotifications, incorporate those updates before finishing your turn.",
+  "7. Routing: the server deterministically selects Worker profiles. Fallback entries in routing.skipped are normal operation — do NOT respawn or retry on fallback. Only escalate to the user on NO_ROUTE, NO_INDEPENDENT_REVIEWER, or ESCALATION_EXHAUSTED (consider fork_arena or ask the user). Use role='review' with reviewOf=<workerThreadId> for reviews, retryOf=<workerThreadId> for retries, and role='explore' for read-only investigation.",
 ].join("\n");
 
 const WORKER_INSTRUCTIONS = [

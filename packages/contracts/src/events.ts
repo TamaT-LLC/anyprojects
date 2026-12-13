@@ -25,6 +25,7 @@ import type {
   WorkerFinishStatus,
 } from "./domain.js";
 import type { EngineErrorKind, EngineId } from "./engines.js";
+import type { WorkerRoutingMetadata } from "./routing.js";
 
 export interface DomainEventBase<TType extends string, TPayload> {
   readonly eventId: string;
@@ -453,6 +454,14 @@ export type FailoverResolvedEvent = DomainEventBase<
   }
 >;
 
+export type WorkerRoutedEvent = DomainEventBase<
+  "WorkerRouted",
+  {
+    readonly threadId: string;
+    readonly routing: WorkerRoutingMetadata;
+  }
+>;
+
 export type DomainEvent =
   | ProjectCreatedEvent
   | ProjectSettingsUpdatedEvent
@@ -500,7 +509,8 @@ export type DomainEvent =
   | ReminderTriggeredEvent
   | EngineCircuitUpdatedEvent
   | FailoverSuggestedEvent
-  | FailoverResolvedEvent;
+  | FailoverResolvedEvent
+  | WorkerRoutedEvent;
 
 export type OutboxEffect =
   | {

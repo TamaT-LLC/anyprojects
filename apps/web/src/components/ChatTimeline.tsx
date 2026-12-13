@@ -578,6 +578,44 @@ export function ChatTimeline(props: ChatTimelineProps) {
                     {[t().preferredModel, t().preferredEffort].filter(Boolean).join(" · ")}
                   </span>
                 </Show>
+                <Show when={t().routing}>
+                  {(routing) => (
+                    <>
+                      <Show when={routing().slot !== "implement"}>
+                        <span
+                          title={routing().slotReason}
+                          class="rounded border border-zinc-700/80 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300"
+                        >
+                          {routing().slot}
+                        </span>
+                      </Show>
+                      <Show when={routing().skipped.length > 0}>
+                        <span
+                          data-routing-fallback="true"
+                          title={routing()
+                            .skipped.map((s) => `${s.profileId}: ${s.reason}`)
+                            .join(", ")}
+                          class="rounded-full border border-sky-500/35 bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] text-sky-300"
+                        >
+                          ↪ {routing().engine} ({routing().skipped[0]?.engine}:{" "}
+                          {routing().skipped[0]?.reason})
+                        </span>
+                      </Show>
+                      <Show when={routing().slot === "review" && routing().independence !== null}>
+                        <span
+                          data-review-independence={routing().independence ?? "independent"}
+                          class={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                            routing().independence === "independent"
+                              ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
+                              : "border-amber-500/35 bg-amber-500/15 text-amber-300"
+                          }`}
+                        >
+                          {routing().independence === "independent" ? "独立 ✓" : "⚠ 非独立"}
+                        </span>
+                      </Show>
+                    </>
+                  )}
+                </Show>
                 <Show when={props.activeTurn}>
                   {(turn) => <TurnStatusPill status={turn().status} />}
                 </Show>

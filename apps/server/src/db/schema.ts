@@ -54,6 +54,8 @@ CREATE TABLE IF NOT EXISTS projects (
   max_concurrent_workers INTEGER NOT NULL DEFAULT 4,
   max_autonomous_turns INTEGER NOT NULL DEFAULT 6,
   worktree_setup_script TEXT,
+  routing_preset TEXT NOT NULL DEFAULT 'balanced',
+  require_independent_review INTEGER NOT NULL DEFAULT 1,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -85,6 +87,7 @@ CREATE TABLE IF NOT EXISTS threads (
   )),
   read_only INTEGER NOT NULL DEFAULT 0,
   requires_detached_worktree INTEGER NOT NULL DEFAULT 0,
+  routing_json TEXT,
   remind_at INTEGER,
   remind_note TEXT,
   finish_summary TEXT,
