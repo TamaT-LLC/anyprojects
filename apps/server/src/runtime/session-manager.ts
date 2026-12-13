@@ -362,6 +362,36 @@ async function runReadOnlyGit(cwd: string, args: readonly string[]): Promise<str
   }
 }
 
+function resolveAppliedRuntimeConfig(
+  switchRes: {
+    readonly applied: boolean;
+    readonly requiresRespawn: boolean;
+    readonly appliedModel?: boolean;
+    readonly appliedEffort?: boolean;
+  },
+  desiredModel: string | null,
+  desiredEffort: string | null,
+  fallbackModel: string | null,
+  fallbackEffort: string | null,
+): { readonly model: string | null; readonly effort: string | null } {
+  if (switchRes.requiresRespawn) {
+    return { model: fallbackModel, effort: fallbackEffort };
+  }
+  const modelApplied =
+    desiredModel === null
+      ? switchRes.applied
+      : switchRes.appliedModel === true || (switchRes.applied && switchRes.appliedModel !== false);
+  const effortApplied =
+    desiredEffort === null
+      ? switchRes.applied
+      : switchRes.appliedEffort === true ||
+        (switchRes.applied && switchRes.appliedEffort !== false);
+  return {
+    model: modelApplied ? desiredModel : fallbackModel,
+    effort: effortApplied ? desiredEffort : fallbackEffort,
+  };
+}
+
 function conflictsEqual(
   left: readonly ThreadConflictInfo[],
   right: readonly ThreadConflictInfo[],
@@ -4289,30 +4319,24 @@ export class SessionManager {
                 timeoutMs: this.initTimeoutMs,
               })
               .catch(() => ({ applied: false, requiresRespawn: false }));
-            if (!switchRes.requiresRespawn) {
-              const appliedModelFlag =
-                "appliedModel" in switchRes ? switchRes.appliedModel : undefined;
-              const appliedEffortFlag =
-                "appliedEffort" in switchRes ? switchRes.appliedEffort : undefined;
-              if (
-                desiredModel === null
-                  ? switchRes.applied
-                  : appliedModelFlag === true || (switchRes.applied && appliedModelFlag !== false)
-              ) {
-                appliedModel = desiredModel;
-                if (appliedModel !== (persistedDbRow.model ?? null)) {
-                  this.mainDb.updateEngineSessionSync(persistedDbRow.id, {
-                    model: appliedModel,
-                  });
-                  persistedDbRow = { ...persistedDbRow, model: appliedModel };
-                }
-              }
-              if (
-                desiredEffort === null
-                  ? switchRes.applied
-                  : appliedEffortFlag === true || (switchRes.applied && appliedEffortFlag !== false)
-              ) {
-                appliedEffort = desiredEffort;
+            const resolved = resolveAppliedRuntimeConfig(
+              switchRes,
+              desiredModel,
+              desiredEffort,
+              appliedModel,
+              appliedEffort,
+            );
+            appliedModel = resolved.model;
+            appliedEffort = resolved.effort;
+            if (appliedModel !== (persistedDbRow.model ?? null)) {
+              try {
+                this.mainDb.updateEngineSessionSync(persistedDbRow.id, {
+                  model: appliedModel,
+                });
+                persistedDbRow = { ...persistedDbRow, model: appliedModel };
+              } catch {
+                // Keep persistedDbRow.model untouched so SessionHandle.persistedModel !== SessionHandle.model
+                // retries persistence on the next turn without wrongly expiring the loaded session.
               }
             }
           }
@@ -4396,10 +4420,15 @@ export class SessionManager {
                   timeoutMs: this.initTimeoutMs,
                 })
                 .catch(() => ({ applied: false, requiresRespawn: false }));
-              if (switchRes.applied && !switchRes.requiresRespawn) {
-                appliedModel = desiredModel;
-                appliedEffort = desiredEffort;
-              }
+              const resolved = resolveAppliedRuntimeConfig(
+                switchRes,
+                desiredModel,
+                desiredEffort,
+                appliedModel,
+                appliedEffort,
+              );
+              appliedModel = resolved.model;
+              appliedEffort = resolved.effort;
             }
             const generation = this.mainDb.getNextEngineSessionGeneration(threadId);
             const engineSessionId = this.nextId();
@@ -4468,25 +4497,15 @@ export class SessionManager {
             timeoutMs: this.initTimeoutMs,
           })
           .catch(() => ({ applied: false, requiresRespawn: false }));
-        if (!switchRes.requiresRespawn) {
-          const appliedModelFlag = "appliedModel" in switchRes ? switchRes.appliedModel : undefined;
-          const appliedEffortFlag =
-            "appliedEffort" in switchRes ? switchRes.appliedEffort : undefined;
-          if (
-            desiredModel === null
-              ? switchRes.applied
-              : appliedModelFlag === true || (switchRes.applied && appliedModelFlag !== false)
-          ) {
-            appliedModel = desiredModel;
-          }
-          if (
-            desiredEffort === null
-              ? switchRes.applied
-              : appliedEffortFlag === true || (switchRes.applied && appliedEffortFlag !== false)
-          ) {
-            appliedEffort = desiredEffort;
-          }
-        }
+        const resolved = resolveAppliedRuntimeConfig(
+          switchRes,
+          desiredModel,
+          desiredEffort,
+          appliedModel,
+          appliedEffort,
+        );
+        appliedModel = resolved.model;
+        appliedEffort = resolved.effort;
       }
 
       const priorMessageCount = this.mainDb.listMessagesForThread(threadId).length;

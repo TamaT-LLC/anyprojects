@@ -677,14 +677,14 @@ export class UdsMcpServer {
         if (a.ordinal !== undefined && b.ordinal !== undefined && a.ordinal !== b.ordinal) {
           return b.ordinal - a.ordinal;
         }
-        if (b.startedAt !== a.startedAt) {
-          return b.startedAt - a.startedAt;
-        }
         if (a.ordinal !== undefined && b.ordinal === undefined) {
           return -1;
         }
         if (a.ordinal === undefined && b.ordinal !== undefined) {
           return 1;
+        }
+        if (b.startedAt !== a.startedAt) {
+          return b.startedAt - a.startedAt;
         }
         return b.id.localeCompare(a.id);
       });
@@ -756,10 +756,7 @@ export class UdsMcpServer {
       throw new Error('Invalid argument "baseBranch": expected non-empty branch name');
     }
 
-    let reviewOfThreadId = optionalString(args, "reviewOf")?.trim() || null;
-    if (role === "review" && !reviewOfThreadId) {
-      reviewOfThreadId = this.autoBindReviewTarget(grant.projectId, baseBranch) ?? null;
-    }
+    const requestedReviewOf = optionalString(args, "reviewOf")?.trim() || null;
     const retryOfThreadId = optionalString(args, "retryOf")?.trim() || null;
 
     const stateSnapshot = this.commandQueue.getState();
@@ -777,7 +774,7 @@ export class UdsMcpServer {
       ...(targetPaths ? { targetPaths } : {}),
       profileId,
       baseBranch: baseBranch ? normalizeBranchName(baseBranch) : null,
-      reviewOfThreadId,
+      reviewOfThreadId: requestedReviewOf,
       retryOfThreadId,
     });
     const dedupKey = buildSpawnDedupKey(
@@ -831,6 +828,11 @@ export class UdsMcpServer {
         throw new OrchestratorError("NOT_FOUND", `Project ${grant.projectId} not found`);
       }
 
+      const reviewOfThreadId =
+        requestedReviewOf ??
+        (role === "review"
+          ? (this.autoBindReviewTarget(grant.projectId, baseBranch) ?? null)
+          : null);
       const authorFamilies =
         role === "review" && reviewOfThreadId
           ? this.collectAuthorFamilies(grant.projectId, reviewOfThreadId)

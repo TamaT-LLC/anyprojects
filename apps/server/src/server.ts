@@ -1,4 +1,4 @@
-import { accessSync, existsSync, constants as fsConstants } from "node:fs";
+import { accessSync, existsSync, constants as fsConstants, statSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -38,6 +38,9 @@ import { WsGateway } from "./ws/gateway.js";
 function isCommandExecutable(command: string, pathEnv: string): boolean {
   const checkFile = (filePath: string): boolean => {
     try {
+      if (!statSync(filePath).isFile()) {
+        return false;
+      }
       accessSync(filePath, fsConstants.X_OK);
       return true;
     } catch {

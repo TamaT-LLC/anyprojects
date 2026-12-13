@@ -3553,11 +3553,12 @@ export function decide(
           }
           if (
             committedFamilies.has(effectiveRouting.family) &&
-            effectiveRouting.independence !== "degraded"
+            (effectiveRouting.independence !== "degraded" ||
+              (project.requireIndependentReview ?? true))
           ) {
             throw new OrchestratorError(
               "STALE_REVIEW_AUTHOR_HISTORY",
-              "Author model family history changed before review worker commit; re-resolve route.",
+              "Author model family history or review independence policy changed before review worker commit; re-resolve route.",
             );
           }
           effectiveRouting = {

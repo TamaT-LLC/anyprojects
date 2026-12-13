@@ -14,7 +14,11 @@ import { GitWorktreeService } from "../src/git/worktree.js";
 import { UdsMcpServer } from "../src/mcp/uds-mcp-server.js";
 import { decide, OrchestratorError } from "../src/orchestrator/state-machine.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
-import { type AnyProjectsServerHandle, startAnyProjectsServer } from "../src/server.js";
+import {
+  type AnyProjectsServerHandle,
+  detectInstalledEngines,
+  startAnyProjectsServer,
+} from "../src/server.js";
 
 const tempDirs: string[] = [];
 const activeServers: AnyProjectsServerHandle[] = [];
@@ -1378,7 +1382,8 @@ describe("MCP spawn_worker deterministic routing integration & event replay", ()
           engine: "claude",
         },
       });
-      expect(() =>
+      let staleError: unknown;
+      try {
         decide(
           tieQueue.getState(),
           {
@@ -1415,8 +1420,118 @@ describe("MCP spawn_worker deterministic routing integration & event replay", ()
             },
           },
           { now: 2000, commandId: "cmd-stale", nextId: () => "id-stale" },
-        ),
-      ).toThrowError(OrchestratorError);
+        );
+      } catch (err) {
+        staleError = err;
+      }
+      expect(staleError).toBeInstanceOf(OrchestratorError);
+      expect((staleError as OrchestratorError).code).toBe("STALE_REVIEW_AUTHOR_HISTORY");
+
+      // Finding #3 (r3): degraded review routing is also rejected if requireIndependentReview became true before commit
+      let degradedPolicyError: unknown;
+      try {
+        decide(
+          tieQueue.getState(),
+          {
+            type: "SpawnWorkerFromMcp",
+            projectId: "proj-tie",
+            coordinatorThreadId: "coord-tie",
+            coordinatorTurnId: "turn-tie-coord",
+            callerRole: "coordinator",
+            trustLevel: "trusted",
+            workerThreadId: "w-stale-deg",
+            taskId: "task-stale-deg",
+            initialTurnId: "turn-stale-deg",
+            initialUserMessageId: "msg-stale-deg",
+            taskTitle: "Degraded Review Under Strict Policy",
+            prompt: "Review",
+            promptHash: "hash-deg",
+            engine: "claude",
+            readOnly: true,
+            requiresDetachedWorktree: true,
+            routing: {
+              slot: "review",
+              slotReason: "role:review",
+              preset: "balanced",
+              policyHash: "0123456701234567",
+              profileId: "review-claude-high",
+              engine: "claude",
+              model: null,
+              effort: "high",
+              family: "anthropic",
+              reviewOfThreadId: "w-tie",
+              reviewAuthorFamilies: ["openai", "anthropic"],
+              independence: "degraded",
+              skipped: [],
+            },
+          },
+          { now: 2001, commandId: "cmd-deg", nextId: () => "id-deg" },
+        );
+      } catch (err) {
+        degradedPolicyError = err;
+      }
+      expect(degradedPolicyError).toBeInstanceOf(OrchestratorError);
+      expect((degradedPolicyError as OrchestratorError).code).toBe("STALE_REVIEW_AUTHOR_HISTORY");
+
+      // Finding #6 (r3): detectInstalledEngines rejects searchable directories as executables
+      const detectedWithDir = detectInstalledEngines({
+        engineSpecs: {
+          codex: { engine: "codex", command: tieDir, args: [] },
+          claude: { engine: "claude", command: process.execPath, args: [] },
+        },
+      });
+      expect(detectedWithDir.codex).toBe(false);
+      expect(detectedWithDir.claude).toBe(true);
+
+      // Finding #2 (r3): omitted reviewOf dedup stays stable even if auto-bind target appears before retry
+      const callTieTool = async (args: Record<string, unknown>) => {
+        const res = await tieMcp.handleRequest({
+          id: 2,
+          token: tieGrant.token,
+          method: "tools/call",
+          params: { name: "spawn_worker", arguments: args },
+        });
+        const resultObj = res.result as {
+          isError?: boolean;
+          content?: Array<{ text?: string }>;
+        };
+        return {
+          isError: Boolean(resultObj.isError),
+          payload: JSON.parse(resultObj.content?.[0]?.text ?? "{}") as Record<string, unknown>,
+        };
+      };
+      const autoBindFirst = await callTieTool({
+        taskTitle: "Auto-bind Review Dedup",
+        prompt: "Review branch feature-z",
+        role: "review",
+        baseBranch: "ap/feature-z",
+      });
+      expect(autoBindFirst.isError).toBe(false);
+      const firstAutoWorkerId = String(autoBindFirst.payload["workerThreadId"]);
+      await tieQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordWorktreeCreated",
+          projectId: "proj-tie",
+          worktree: {
+            threadId: "w-tie",
+            repoId: "repo-tie",
+            worktreePath: join(baseDir, "wt-feature-z"),
+            branchName: "ap/feature-z",
+            baseBranch: "main",
+            baseCommit: "def456",
+          },
+        },
+      });
+      const autoBindRetry = await callTieTool({
+        taskTitle: "Auto-bind Review Dedup",
+        prompt: "Review branch feature-z",
+        role: "review",
+        baseBranch: "ap/feature-z",
+      });
+      expect(autoBindRetry.isError).toBe(false);
+      expect(autoBindRetry.payload["deduplicated"]).toBe(true);
+      expect(autoBindRetry.payload["workerThreadId"]).toBe(firstAutoWorkerId);
     } finally {
       await tieMcp.close();
       tieDb.close();
