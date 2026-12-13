@@ -1764,5 +1764,35 @@ rl.on("line", (line) => {
         "medium",
       ),
     ).toEqual({ model: "claude-opus-4-1", effort: "medium" });
+
+    expect(
+      resolveAppliedRuntimeConfig(
+        { applied: false, requiresRespawn: true, appliedModel: true, appliedEffort: false },
+        "claude-opus-4-1",
+        "high",
+        "claude-sonnet-4-6",
+        "medium",
+      ),
+    ).toEqual({ model: "claude-opus-4-1", effort: "medium" });
+
+    expect(
+      resolveAppliedRuntimeConfig(
+        { applied: false, requiresRespawn: true, appliedModel: false, appliedEffort: false },
+        "claude-opus-4-1",
+        "high",
+        "claude-sonnet-4-6",
+        "medium",
+      ),
+    ).toEqual({ model: "claude-sonnet-4-6", effort: "medium" });
+
+    expect(
+      resolveAppliedRuntimeConfig(
+        { applied: true, requiresRespawn: true },
+        "claude-opus-4-1",
+        "high",
+        "claude-sonnet-4-6",
+        "medium",
+      ),
+    ).toEqual({ model: "claude-sonnet-4-6", effort: "medium" });
   });
 });

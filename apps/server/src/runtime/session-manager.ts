@@ -374,18 +374,17 @@ export function resolveAppliedRuntimeConfig(
   fallbackModel: string | null,
   fallbackEffort: string | null,
 ): { readonly model: string | null; readonly effort: string | null } {
-  if (switchRes.requiresRespawn) {
-    return { model: fallbackModel, effort: fallbackEffort };
-  }
+  const canInferFromApplied = switchRes.applied && !switchRes.requiresRespawn;
   const modelApplied =
     desiredModel === null
       ? false
-      : switchRes.appliedModel === true || (switchRes.applied && switchRes.appliedModel !== false);
+      : switchRes.appliedModel === true ||
+        (canInferFromApplied && switchRes.appliedModel !== false);
   const effortApplied =
     desiredEffort === null
       ? false
       : switchRes.appliedEffort === true ||
-        (switchRes.applied && switchRes.appliedEffort !== false);
+        (canInferFromApplied && switchRes.appliedEffort !== false);
   return {
     model: modelApplied ? desiredModel : fallbackModel,
     effort: effortApplied ? desiredEffort : fallbackEffort,
