@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ClientFrame, ServerFrame } from "@anyprojects/contracts";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, assert, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import {
   type AnyProjectsServerHandle,
@@ -313,8 +313,8 @@ describe("Phase 1 Server E2E Integration (Runtime + WS Gateway + Process Shim + 
     activeServers.push(server);
 
     // Verify control.sock exists with strict 0600 permissions
-    expect(server.controlSockPath).not.toBeNull();
-    const sockStat = statSync(server.controlSockPath!);
+    assert.exists(server.controlSockPath, "Expected a control socket path");
+    const sockStat = statSync(server.controlSockPath);
     expect(sockStat.mode & 0o777).toBe(0o600);
 
     // Verify flock single-instance exclusion prevents a second server on the same dataDir
@@ -744,7 +744,8 @@ describe("Phase 1 Server E2E Integration (Runtime + WS Gateway + Process Shim + 
         expect(snap.state.turns["turn-cr-1"]?.status).toBe("interrupted");
         expect(snap.state.threads["th-cr-worker"]?.status).toBe("idle");
 
-        const promotedId = server2.recoveryReport.promotedMessageIds[0]!;
+        const [promotedId] = server2.recoveryReport.promotedMessageIds;
+        assert.exists(promotedId, "Expected a promoted message ID after recovery");
         const restoredMsg = snap.state.items[promotedId];
         expect(restoredMsg?.kind).toBe("message");
         if (restoredMsg?.kind === "message") {
@@ -752,7 +753,8 @@ describe("Phase 1 Server E2E Integration (Runtime + WS Gateway + Process Shim + 
           expect(restoredMsg.text).toBe("Surviving partial text ");
         }
 
-        const expiredPermId = server2.recoveryReport.expiredPermissionIds[0]!;
+        const [expiredPermId] = server2.recoveryReport.expiredPermissionIds;
+        assert.exists(expiredPermId, "Expected an expired permission ID after recovery");
         expect(snap.state.permissions[expiredPermId]?.status).toBe("expired");
       }
     } finally {

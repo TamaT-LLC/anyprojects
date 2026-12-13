@@ -520,7 +520,7 @@ export function stripLeadingSlashCommandBody(input: string): string {
       break;
     case "/arena": {
       const enginesTok = readNextToken(trimmedStart, cursor);
-      if (enginesTok && enginesTok.token.includes(",")) {
+      if (enginesTok?.token.includes(",")) {
         const parts = enginesTok.token.split(",").map((part) => part.trim());
         const uniqueEngines = new Set<EngineId>();
         let allValidEngines = parts.length > 0;
@@ -553,7 +553,7 @@ export function stripLeadingSlashCommandBody(input: string): string {
 export function getLiveSlashValidationError(input: string): string | null {
   const trimmed = input.trim();
   const matched = matchLeadingSlashCommand(trimmed);
-  if (!matched || !matched.isExact) {
+  if (!matched?.isExact) {
     return null;
   }
   const rest = trimmed.slice(matched.token.length).trim();
