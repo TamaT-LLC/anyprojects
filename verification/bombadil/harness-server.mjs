@@ -121,7 +121,7 @@ function createInitialState(origin) {
     parentThreadId: DEFAULT_FIXTURE.coordinatorThreadId,
     forkFromSeq: null,
     title: "Worker — Verify Streaming",
-    preferredEngine: "codex",
+    preferredEngine: "grok",
     preferredModel: null,
     preferredEffort: null,
     status: "idle",
@@ -144,6 +144,7 @@ function createInitialState(origin) {
     triggerKind: "user",
     trustLevel: "trusted",
     status: "completed",
+    ordinal: 1,
     preambleBlobSha256: null,
     startCheckpointRef: "refs/anyprojects/checkpoints/coord/seed-start",
     endCheckpointRef: "refs/anyprojects/checkpoints/coord/seed-end",
@@ -643,6 +644,20 @@ export async function startHarnessServer(options = {}) {
     return handle;
   }
 
+  function nextTurnOrdinal(threadId) {
+    let maxOrdinal = 0;
+    for (const turn of Object.values(state.turns)) {
+      if (
+        turn.threadId === threadId &&
+        typeof turn.ordinal === "number" &&
+        turn.ordinal > maxOrdinal
+      ) {
+        maxOrdinal = turn.ordinal;
+      }
+    }
+    return maxOrdinal + 1;
+  }
+
   function clearTurnTimers(turnId) {
     const entry = activeTurns.get(turnId);
     if (!entry) {
@@ -655,6 +670,49 @@ export async function startHarnessServer(options = {}) {
     entry.cancelled = true;
     activeTurns.delete(turnId);
     return entry;
+  }
+
+  function cancelActiveTurnsForThread(threadId, ops, now) {
+    for (const [turnId, entry] of [...activeTurns.entries()]) {
+      if (entry.threadId !== threadId) {
+        continue;
+      }
+      const control = clearTurnTimers(turnId);
+      if (control) {
+        const msg = state.items[control.assistantMessageId];
+        if (msg && msg.kind === "message" && msg.status === "streaming") {
+          const interrupted = { ...msg, status: "interrupted" };
+          state.items[msg.id] = interrupted;
+          ops.push({
+            op: "message.interrupted",
+            id: interrupted.id,
+            text: interrupted.text,
+          });
+        }
+      }
+      const existingTurn = state.turns[turnId];
+      if (existingTurn && existingTurn.status !== "completed" && existingTurn.status !== "failed") {
+        const interruptedTurn = {
+          ...existingTurn,
+          status: "interrupted",
+          errorDetail: "archived",
+          endedAt: now,
+        };
+        state.turns[turnId] = interruptedTurn;
+        ops.push({ op: "turn.upserted", turn: interruptedTurn });
+      }
+    }
+    for (const perm of Object.values(state.permissions)) {
+      if (perm.threadId === threadId && perm.status === "pending") {
+        const cancelledPerm = {
+          ...perm,
+          status: "cancelled",
+          resolvedAt: now,
+        };
+        state.permissions[perm.id] = cancelledPerm;
+        ops.push({ op: "permission.upserted", permission: cancelledPerm });
+      }
+    }
   }
 
   function safeSend(ws, frame) {
@@ -1043,6 +1101,7 @@ export async function startHarnessServer(options = {}) {
           triggerKind: "user",
           trustLevel: "trusted",
           status: "streaming",
+          ordinal: nextTurnOrdinal(thread.id),
           preambleBlobSha256: null,
           startCheckpointRef: `refs/anyprojects/checkpoints/${thread.id}/${turnId}-start`,
           endCheckpointRef: null,
@@ -1163,7 +1222,11 @@ export async function startHarnessServer(options = {}) {
           );
           const settledThread = {
             ...currentThread,
-            status: hasPendingForThread ? "awaiting_permission" : "idle",
+            status: hasPendingForThread
+              ? "awaiting_permission"
+              : currentThread.remindAt !== null && currentThread.remindAt !== undefined
+                ? "reminded"
+                : "idle",
             updatedAt: completedAt,
           };
 
@@ -1217,9 +1280,11 @@ export async function startHarnessServer(options = {}) {
             (p) => p.threadId === thread.id && p.status === "pending",
           );
           if (!remaining) {
-            const idleThread = { ...thread, status: "idle", updatedAt: now };
-            state.threads[thread.id] = idleThread;
-            ops.push({ op: "thread.upserted", thread: idleThread });
+            const settledStatus =
+              thread.remindAt !== null && thread.remindAt !== undefined ? "reminded" : "idle";
+            const nextThread = { ...thread, status: settledStatus, updatedAt: now };
+            state.threads[thread.id] = nextThread;
+            ops.push({ op: "thread.upserted", thread: nextThread });
           }
         }
 
@@ -1331,7 +1396,22 @@ export async function startHarnessServer(options = {}) {
         state.threads[thread.id] = updatedThread;
         counters.engine_switches += 1;
 
-        const seq = broadcastDelta([{ op: "thread.upserted", thread: updatedThread }]);
+        const ops = [{ op: "thread.upserted", thread: updatedThread }];
+        if (payload.engine !== thread.preferredEngine) {
+          for (const suggestion of Object.values(state.failoverSuggestions)) {
+            if (suggestion.threadId === thread.id && suggestion.status === "pending") {
+              const dismissed = {
+                ...suggestion,
+                status: "dismissed",
+                resolvedAt: now,
+              };
+              state.failoverSuggestions[suggestion.id] = dismissed;
+              ops.push({ op: "failover.upserted", suggestion: dismissed });
+            }
+          }
+        }
+
+        const seq = broadcastDelta(ops);
         safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
         return;
       }
@@ -1684,13 +1764,27 @@ export async function startHarnessServer(options = {}) {
       case "BtwRequested": {
         const project = state.projects[payload.projectId];
         const coord = state.threads[payload.coordinatorThreadId];
+        const fromThread =
+          payload.fromThreadId !== undefined && payload.fromThreadId !== null
+            ? state.threads[payload.fromThreadId]
+            : null;
         const text = String(payload.text ?? "").trim();
-        if (!project || !coord || !text) {
+        if (
+          !project ||
+          !coord ||
+          coord.projectId !== project.id ||
+          coord.role !== "coordinator" ||
+          (payload.fromThreadId !== undefined &&
+            payload.fromThreadId !== null &&
+            (!fromThread || fromThread.projectId !== project.id)) ||
+          !text
+        ) {
           safeSend(ws, {
             t: "command.error",
             commandId,
             code: "INVALID_BTW",
-            message: "Valid projectId, coordinatorThreadId, and text are required for /btw.",
+            message:
+              "Valid projectId, coordinator thread in project, and text are required for /btw.",
           });
           return;
         }
@@ -1805,6 +1899,21 @@ export async function startHarnessServer(options = {}) {
           });
           return;
         }
+        if (
+          payload.fromSeq !== undefined &&
+          (typeof payload.fromSeq !== "number" ||
+            !Number.isInteger(payload.fromSeq) ||
+            payload.fromSeq !== state.seq ||
+            !source.latestCheckpointRef)
+        ) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_STATE",
+            message: `Historical or non-current fromSeq fork (${String(payload.fromSeq)}) is not supported without a matching checkpoint in the Bombadil harness.`,
+          });
+          return;
+        }
         const forkId = nextId("thread-fork");
         const engine = VALID_ENGINES.has(payload.engine) ? payload.engine : source.preferredEngine;
         const title =
@@ -1867,16 +1976,34 @@ export async function startHarnessServer(options = {}) {
 
       case "StartArena": {
         const project = state.projects[payload.projectId];
-        const engines = Array.isArray(payload.engines)
-          ? payload.engines.filter((e) => VALID_ENGINES.has(e))
-          : [];
+        const rawEngines = Array.isArray(payload.engines) ? payload.engines : null;
+        const allValidEngines =
+          rawEngines?.every((e) => typeof e === "string" && VALID_ENGINES.has(e)) ?? false;
+        const engines = allValidEngines && rawEngines ? rawEngines : [];
+        const uniqueEngines = new Set(engines);
         const prompt = String(payload.prompt ?? "").trim();
-        if (!project || engines.length < 2 || engines.length > 4 || !prompt) {
+        const resolvedSourceThread =
+          typeof payload.sourceThreadId === "string" && payload.sourceThreadId.length > 0
+            ? state.threads[payload.sourceThreadId]
+            : Object.values(state.threads).find(
+                (t) => t.projectId === payload.projectId && t.role === "coordinator",
+              );
+        if (
+          !project ||
+          !resolvedSourceThread ||
+          resolvedSourceThread.projectId !== project.id ||
+          !allValidEngines ||
+          uniqueEngines.size !== engines.length ||
+          engines.length < 2 ||
+          engines.length > 4 ||
+          !prompt
+        ) {
           safeSend(ws, {
             t: "command.error",
             commandId,
             code: "INVALID_ARENA",
-            message: "StartArena requires valid projectId, 2-4 engines, and prompt.",
+            message:
+              "StartArena requires valid projectId, matching source thread, 2-4 distinct valid engines, and prompt.",
           });
           return;
         }
@@ -1895,7 +2022,16 @@ export async function startHarnessServer(options = {}) {
           null;
         const arenaRepoId = targetArenaRepo?.id ?? DEFAULT_FIXTURE.repoId;
         const arenaRepoRoot = targetArenaRepo?.rootPath ?? DEFAULT_FIXTURE.repoPath;
-        const arenaBaseBranch = targetArenaRepo?.defaultBaseBranch ?? "main";
+        const rawPayloadBaseBranch =
+          typeof payload.baseBranch === "string"
+            ? payload.baseBranch.trim().replace(/^refs\/heads\//i, "")
+            : "";
+        const explicitArenaBaseBranch =
+          rawPayloadBaseBranch.length > 0 && !rawPayloadBaseBranch.startsWith("-")
+            ? rawPayloadBaseBranch
+            : "";
+        const arenaBaseBranch =
+          explicitArenaBaseBranch || targetArenaRepo?.defaultBaseBranch || "main";
         for (const eng of engines) {
           const wid = nextId(`thread-arena-${eng}`);
           workerThreadIds.push(wid);
@@ -1905,7 +2041,7 @@ export async function startHarnessServer(options = {}) {
             role: "worker",
             origin: "arena",
             arenaGroupId: arenaId,
-            parentThreadId: payload.sourceThreadId ?? DEFAULT_FIXTURE.coordinatorThreadId,
+            parentThreadId: resolvedSourceThread.id,
             forkFromSeq: state.seq,
             title: `${title} (${eng})`,
             preferredEngine: eng,
@@ -1944,7 +2080,7 @@ export async function startHarnessServer(options = {}) {
           prompt,
           baseCommit: "a1b2c3d4e5f67890",
           contextVersion: state.sharedContext.overallVersion,
-          sourceThreadId: payload.sourceThreadId ?? DEFAULT_FIXTURE.coordinatorThreadId,
+          sourceThreadId: resolvedSourceThread.id,
           sourceSeq: state.seq,
           engines,
           workerThreadIds,
@@ -1977,6 +2113,24 @@ export async function startHarnessServer(options = {}) {
           safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
           return;
         }
+        const winnerHasActiveTurn =
+          [...activeTurns.values()].some(
+            (entry) => entry.threadId === payload.winnerThreadId && !entry.cancelled,
+          ) ||
+          Object.values(state.turns).some(
+            (t) =>
+              t.threadId === payload.winnerThreadId &&
+              (t.status === "requested" || t.status === "dispatched" || t.status === "streaming"),
+          );
+        if (winnerHasActiveTurn) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_STATE",
+            message: "Cannot adopt Arena winner while its turn is still active.",
+          });
+          return;
+        }
         const updatedArena = {
           ...arena,
           status: "adopted",
@@ -1989,11 +2143,17 @@ export async function startHarnessServer(options = {}) {
           if (wid === payload.winnerThreadId) {
             continue;
           }
+          cancelActiveTurnsForThread(wid, ops, now);
           const loser = state.threads[wid];
           if (loser) {
             const archived = { ...loser, status: "archived", updatedAt: now };
             state.threads[wid] = archived;
             ops.push({ op: "thread.upserted", thread: archived });
+          }
+          const loserWt = state.worktrees[wid];
+          if (loserWt) {
+            delete state.worktrees[wid];
+            ops.push({ op: "worktree.removed", threadId: wid, repoId: loserWt.repoId });
           }
         }
         if (payload.strategy === "pr") {
@@ -2032,6 +2192,24 @@ export async function startHarnessServer(options = {}) {
           safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
           return;
         }
+        const winnerHasActiveTurn =
+          [...activeTurns.values()].some(
+            (entry) => entry.threadId === payload.winnerThreadId && !entry.cancelled,
+          ) ||
+          Object.values(state.turns).some(
+            (t) =>
+              t.threadId === payload.winnerThreadId &&
+              (t.status === "requested" || t.status === "dispatched" || t.status === "streaming"),
+          );
+        if (winnerHasActiveTurn) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_STATE",
+            message: "Cannot adopt Arena winner while its turn is still active.",
+          });
+          return;
+        }
         const discarded = {
           ...arena,
           status: "discarded",
@@ -2040,11 +2218,17 @@ export async function startHarnessServer(options = {}) {
         state.arenas[arena.id] = discarded;
         const ops = [{ op: "arena.upserted", arena: discarded }];
         for (const wid of arena.workerThreadIds) {
+          cancelActiveTurnsForThread(wid, ops, now);
           const worker = state.threads[wid];
           if (worker) {
             const archived = { ...worker, status: "archived", updatedAt: now };
             state.threads[wid] = archived;
             ops.push({ op: "thread.upserted", thread: archived });
+          }
+          const discardedWt = state.worktrees[wid];
+          if (discardedWt) {
+            delete state.worktrees[wid];
+            ops.push({ op: "worktree.removed", threadId: wid, repoId: discardedWt.repoId });
           }
         }
         counters.arenas_discarded += 1;
@@ -2065,9 +2249,18 @@ export async function startHarnessServer(options = {}) {
           });
           return;
         }
+        const hasActiveTurnForThread = [...activeTurns.values()].some(
+          (entry) => entry.threadId === thread.id && !entry.cancelled,
+        );
         const reminded = {
           ...thread,
-          status: "reminded",
+          status:
+            thread.status === "running" ||
+            thread.status === "awaiting_permission" ||
+            thread.status === "queued" ||
+            hasActiveTurnForThread
+              ? thread.status
+              : "reminded",
           remindAt: payload.remindAt,
           remindNote:
             typeof payload.note === "string" && payload.note.trim().length > 0
@@ -2127,6 +2320,46 @@ export async function startHarnessServer(options = {}) {
         const targetEngine = VALID_ENGINES.has(payload.targetEngine)
           ? payload.targetEngine
           : suggestion.suggestedEngine;
+        if (
+          !targetEngine ||
+          !VALID_ENGINES.has(targetEngine) ||
+          targetEngine === suggestion.failedEngine ||
+          (state.engineCircuits[targetEngine]?.state ?? "closed") !== "closed"
+        ) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_FAILOVER",
+            message: `Failover target engine ${String(targetEngine)} is not eligible or its circuit is not closed.`,
+          });
+          return;
+        }
+        const thread = state.threads[suggestion.threadId];
+        if (
+          !thread ||
+          thread.status === "archived" ||
+          thread.preferredEngine !== suggestion.failedEngine
+        ) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_STATE",
+            message:
+              !thread || thread.status === "archived"
+                ? "Cannot accept failover for unavailable or archived thread."
+                : "Failover suggestion no longer matches thread's current engine.",
+          });
+          return;
+        }
+        const hasActiveThreadTurn =
+          [...activeTurns.values()].some(
+            (entry) => entry.threadId === thread.id && !entry.cancelled,
+          ) ||
+          Object.values(state.turns).some(
+            (t) =>
+              t.threadId === thread.id &&
+              (t.status === "requested" || t.status === "dispatched" || t.status === "streaming"),
+          );
         const accepted = {
           ...suggestion,
           status: "accepted",
@@ -2134,7 +2367,6 @@ export async function startHarnessServer(options = {}) {
         };
         state.failoverSuggestions[suggestion.id] = accepted;
         const ops = [{ op: "failover.upserted", suggestion: accepted }];
-        const thread = state.threads[suggestion.threadId];
         if (thread && targetEngine && VALID_ENGINES.has(targetEngine)) {
           const switched = {
             ...thread,
@@ -2144,6 +2376,64 @@ export async function startHarnessServer(options = {}) {
           };
           state.threads[thread.id] = switched;
           ops.push({ op: "thread.upserted", thread: switched });
+
+          if (!hasActiveThreadTurn) {
+            const handoverTurnId = nextId("turn-handover");
+            const handoverUserId = nextId("msg-user");
+            const handoverAsstId = nextId("msg-asst");
+            const handoverText = `Failover accepted: switching from ${suggestion.failedEngine} to ${targetEngine}. Continue from the current worktree and latest checkpoint.`;
+            const asstText = `Resumed thread on ${targetEngine} via failover handover.`;
+
+            const handoverTurn = {
+              id: handoverTurnId,
+              threadId: thread.id,
+              engineSessionId: `sess-${targetEngine}`,
+              triggerKind: "handover",
+              trustLevel: "trusted",
+              status: "completed",
+              ordinal: nextTurnOrdinal(thread.id),
+              preambleBlobSha256: null,
+              startCheckpointRef: `refs/anyprojects/checkpoints/${thread.id}/${handoverTurnId}-start`,
+              endCheckpointRef: `refs/anyprojects/checkpoints/${thread.id}/${handoverTurnId}-end`,
+              errorKind: null,
+              errorDetail: null,
+              startedAt: now,
+              endedAt: now + 5,
+            };
+            const handoverUserMsg = {
+              kind: "message",
+              id: handoverUserId,
+              threadId: thread.id,
+              turnId: handoverTurnId,
+              role: "user",
+              status: "complete",
+              text: handoverText,
+              createdAt: now,
+            };
+            const handoverAsstMsg = {
+              kind: "message",
+              id: handoverAsstId,
+              threadId: thread.id,
+              turnId: handoverTurnId,
+              role: "assistant",
+              status: "complete",
+              text: asstText,
+              createdAt: now + 1,
+            };
+            state.turns[handoverTurnId] = handoverTurn;
+            state.items[handoverUserId] = handoverUserMsg;
+            state.items[handoverAsstId] = handoverAsstMsg;
+            ensureTimelineEntry(thread.id, handoverUserId);
+            ensureTimelineEntry(thread.id, handoverAsstId);
+            counters.turns_completed += 1;
+
+            ops.push(
+              { op: "message.started", item: handoverUserMsg },
+              { op: "message.started", item: handoverAsstMsg },
+              { op: "message.completed", id: handoverAsstId, len: asstText.length },
+              { op: "turn.upserted", turn: handoverTurn },
+            );
+          }
         }
         counters.failovers_accepted += 1;
 
@@ -2188,6 +2478,19 @@ export async function startHarnessServer(options = {}) {
             commandId,
             code: "INVALID_PROJECT",
             message: "Unknown projectId for UpdateProjectSettings.",
+          });
+          return;
+        }
+        if (
+          payload.worktreeSetupScript !== undefined &&
+          payload.worktreeSetupScript !== null &&
+          typeof payload.worktreeSetupScript !== "string"
+        ) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_SETTINGS",
+            message: "worktreeSetupScript must be a string or null.",
           });
           return;
         }
@@ -2259,7 +2562,11 @@ export async function startHarnessServer(options = {}) {
             typeof frame.threadId === "string" && frame.threadId.length > 0
               ? frame.threadId
               : DEFAULT_FIXTURE.coordinatorThreadId;
-          safeSend(ws, { t: "diff", diff: buildDeterministicDiff(targetThreadId) });
+          safeSend(ws, {
+            t: "diff",
+            ...(typeof frame.requestId === "string" ? { requestId: frame.requestId } : {}),
+            diff: buildDeterministicDiff(targetThreadId),
+          });
           return;
         }
         if (frame.t === "command") {

@@ -342,8 +342,10 @@ function parseArena(rest: string, startCursor: number): ParsedSlashCommand {
     };
   }
 
-  const prompt = rest.slice(enginesTok.nextIndex).trim();
-  if (prompt.startsWith(",")) {
+  const trimmedAfter = rest.slice(enginesTok.nextIndex).trim();
+  const hasExplicitSeparator = trimmedAfter === "--" || /^--\s/.test(trimmedAfter);
+  const prompt = hasExplicitSeparator ? trimmedAfter.replace(/^--\s*/, "").trim() : trimmedAfter;
+  if (!hasExplicitSeparator && prompt.startsWith(",")) {
     return {
       kind: "error",
       command: "/arena",

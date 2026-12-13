@@ -17,7 +17,16 @@ import {
   type ThreadWorktreeInfo,
   type Turn,
 } from "@anyprojects/contracts";
-import { createEffect, createMemo, createSignal, For, Match, Show, Switch } from "solid-js";
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  Match,
+  Show,
+  Switch,
+  untrack,
+} from "solid-js";
 import type { ConnectionStatus } from "../ws-client.js";
 import { type CreatePullRequestFormInput, DiffViewer } from "./DiffViewer.js";
 import {
@@ -95,6 +104,49 @@ function circuitPillClass(state: CircuitBreakerState): string {
   }
 }
 
+export interface SetupScriptSyncInput {
+  readonly projectChanged: boolean;
+  readonly serverScript: string;
+  readonly currentDraft: string;
+  readonly isDirty: boolean;
+  readonly pendingSavedScript: string | null;
+}
+
+export interface SetupScriptSyncResult {
+  readonly draft: string;
+  readonly isDirty: boolean;
+  readonly pendingSavedScript: string | null;
+}
+
+export function reconcileSetupScriptSync(input: SetupScriptSyncInput): SetupScriptSyncResult {
+  if (input.projectChanged) {
+    return {
+      draft: input.serverScript,
+      isDirty: false,
+      pendingSavedScript: null,
+    };
+  }
+  if (input.pendingSavedScript !== null && input.serverScript === input.pendingSavedScript) {
+    return {
+      draft: input.currentDraft,
+      isDirty: input.currentDraft !== input.serverScript,
+      pendingSavedScript: null,
+    };
+  }
+  if (!input.isDirty) {
+    return {
+      draft: input.serverScript,
+      isDirty: false,
+      pendingSavedScript: input.pendingSavedScript,
+    };
+  }
+  return {
+    draft: input.currentDraft,
+    isDirty: input.isDirty,
+    pendingSavedScript: input.pendingSavedScript,
+  };
+}
+
 export interface ProjectSettingsUpdateInput {
   readonly autoFailoverEnabled?: boolean;
   readonly worktreeSetupScript?: string | null;
@@ -114,6 +166,7 @@ export interface RightInspectorProps {
   readonly tasks: readonly TaskItem[];
   readonly sharedContext: SharedContextState;
   readonly engineCircuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
+  readonly circuitNowMs?: number;
   readonly inboxPendingCount: number;
   readonly autonomousPaused: boolean;
   readonly autonomousTurnsSinceUser: number;
@@ -148,13 +201,31 @@ export interface RightInspectorProps {
 export function RightInspector(props: RightInspectorProps) {
   const [activeTab, setActiveTab] = createSignal<RightPaneTab>("inspector");
   const [setupScriptDraft, setSetupScriptDraft] = createSignal("");
+  const [setupScriptDirty, setSetupScriptDirty] = createSignal(false);
+  const [pendingSavedScript, setPendingSavedScript] = createSignal<string | null>(null);
+  let lastSyncedProjectId: string | undefined;
 
   const selectedThread = createMemo(() =>
     props.selectedThreadId ? props.threads[props.selectedThreadId] : undefined,
   );
 
   createEffect(() => {
-    setSetupScriptDraft(props.activeProject?.worktreeSetupScript ?? "");
+    const projectId = props.activeProject?.id;
+    const serverScript = props.activeProject?.worktreeSetupScript ?? "";
+    const projectChanged = projectId !== lastSyncedProjectId;
+    if (projectChanged) {
+      lastSyncedProjectId = projectId;
+    }
+    const next = reconcileSetupScriptSync({
+      projectChanged,
+      serverScript,
+      currentDraft: untrack(setupScriptDraft),
+      isDirty: untrack(setupScriptDirty),
+      pendingSavedScript: untrack(pendingSavedScript),
+    });
+    setPendingSavedScript(next.pendingSavedScript);
+    setSetupScriptDirty(next.isDirty);
+    setSetupScriptDraft(next.draft);
   });
 
   const handleSaveProjectSettings = (ev: SubmitEvent) => {
@@ -165,6 +236,13 @@ export function RightInspector(props: RightInspectorProps) {
     }
     const raw = setupScriptDraft();
     const isBlank = raw.trim().length === 0;
+    const normalizedScript = isBlank ? "" : raw;
+    if (normalizedScript === (project.worktreeSetupScript ?? "")) {
+      setPendingSavedScript(null);
+      setSetupScriptDirty(false);
+    } else {
+      setPendingSavedScript(normalizedScript);
+    }
     props.onUpdateProjectSettings({
       worktreeSetupScript: isBlank ? null : raw,
     });
@@ -502,7 +580,13 @@ export function RightInspector(props: RightInspectorProps) {
             </section>
 
             {/* Worker Reminder Controls */}
-            <Show when={selectedThread()?.role === "worker" && selectedThread()}>
+            <Show
+              when={
+                selectedThread()?.role === "worker" &&
+                selectedThread()?.status !== "archived" &&
+                selectedThread()
+              }
+            >
               {(worker) => (
                 <section
                   aria-label="Remind Later"
@@ -601,7 +685,7 @@ export function RightInspector(props: RightInspectorProps) {
                   {(engineId) => {
                     const circuit = () => props.engineCircuits[engineId];
                     const circuitState = (): CircuitBreakerState =>
-                      resolveEffectiveCircuitState(circuit());
+                      resolveEffectiveCircuitState(circuit(), props.circuitNowMs);
                     return (
                       <div
                         data-circuit-engine={engineId}
@@ -668,7 +752,10 @@ export function RightInspector(props: RightInspectorProps) {
                         placeholder="e.g. cp .env.example .env && pnpm install --offline"
                         value={setupScriptDraft()}
                         disabled={!props.isConnected}
-                        onInput={(ev) => setSetupScriptDraft(ev.currentTarget.value)}
+                        onInput={(ev) => {
+                          setSetupScriptDirty(true);
+                          setSetupScriptDraft(ev.currentTarget.value);
+                        }}
                         class="min-w-0 flex-1 resize-y rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder-zinc-600 outline-none focus:border-sky-500 disabled:opacity-50"
                       />
                       <button

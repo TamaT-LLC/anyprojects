@@ -72,6 +72,7 @@ export interface PendingWorkerLaunchRequest {
   readonly taskId: string;
   readonly prompt: string;
   readonly baseBranch: string | null;
+  readonly baseRemoteRef?: string | null;
   readonly fromCommit?: string | null;
   readonly reason: "queued" | "untrusted_approval";
   readonly permissionId: string | null;
@@ -211,6 +212,23 @@ export class UdsMcpServer {
     set.add(token);
     this.tokensByThread.set(params.threadId, set);
     return grant;
+  }
+
+  /**
+   * Updates the active turnId & trustLevel for the single session token.
+   */
+  updateTokenTurnContext(
+    token: string,
+    context: { readonly turnId: string | null; readonly trustLevel?: TrustLevel },
+  ): void {
+    const grant = this.tokens.get(token);
+    if (!grant) {
+      return;
+    }
+    grant.turnId = context.turnId;
+    if (context.trustLevel !== undefined) {
+      grant.trustLevel = context.trustLevel;
+    }
   }
 
   /**
@@ -588,8 +606,11 @@ export class UdsMcpServer {
     const model = optionalString(args, "model") ?? null;
     const effort = optionalString(args, "effort") ?? null;
     const rawBaseBranch = optionalString(args, "baseBranch") ?? null;
-    const baseBranch = rawBaseBranch !== null ? normalizeBranchName(rawBaseBranch) : null;
-    if (rawBaseBranch !== null && (!baseBranch || baseBranch.length === 0)) {
+    const baseBranch = rawBaseBranch !== null ? rawBaseBranch.trim() : null;
+    if (
+      rawBaseBranch !== null &&
+      (!baseBranch || baseBranch.startsWith("-") || normalizeBranchName(baseBranch).length === 0)
+    ) {
       throw new Error('Invalid argument "baseBranch": expected non-empty branch name');
     }
 
@@ -709,7 +730,10 @@ export class UdsMcpServer {
     const prompt = requireNonEmptyString(args, "prompt");
     const rawBaseBranch = optionalString(args, "baseBranch") ?? null;
     const baseBranch = rawBaseBranch !== null ? normalizeBranchName(rawBaseBranch) : null;
-    if (rawBaseBranch !== null && (!baseBranch || baseBranch.length === 0)) {
+    if (
+      rawBaseBranch !== null &&
+      (!baseBranch || baseBranch.length === 0 || baseBranch.startsWith("-"))
+    ) {
       throw new Error('Invalid argument "baseBranch": expected non-empty branch name');
     }
     const rawEngines = args["engines"];
@@ -726,12 +750,14 @@ export class UdsMcpServer {
     }
 
     const state = this.commandQueue.getState();
+    const preGitSourceSeq = this.mainDb.readLatestSeq(grant.projectId);
+    const preGitSharedContextState = this.mainDb.readSharedContextState(grant.projectId);
     const sourceThread = state.threads[grant.threadId];
     const repo = Object.values(state.repositories).find(
       (r) => r.projectId === grant.projectId && r.isPrimary,
     );
     const hasExplicitBaseBranch = baseBranch !== null;
-    const effectiveBaseBranch = baseBranch ?? repo?.defaultBaseBranch ?? "main";
+    let effectiveBaseBranch = baseBranch ?? repo?.defaultBaseBranch ?? "main";
     const coordinatorTurnId = requestTurnId ?? this.resolveCoordinatorTurnId(grant);
     const arenaDedupKey = sha256Hex(
       JSON.stringify({
@@ -742,6 +768,7 @@ export class UdsMcpServer {
         prompt,
         engines,
         explicitBaseBranch: hasExplicitBaseBranch,
+        explicitLocalRef: rawBaseBranch?.trim().startsWith("refs/heads/") ?? false,
         baseBranch: effectiveBaseBranch,
       }),
     );
@@ -768,39 +795,74 @@ export class UdsMcpServer {
     }
 
     let baseCommit = "";
-    if (hasExplicitBaseBranch) {
+    let baseRemoteRef: string | null = null;
+    if (hasExplicitBaseBranch && rawBaseBranch !== null) {
       if (repo && existsSync(repo.rootPath)) {
-        const resolved = await this.gitWorktree.resolveCommit(repo.rootPath, effectiveBaseBranch);
-        if (!resolved) {
+        try {
+          const target = await this.gitWorktree.resolveBranchStartTarget(
+            repo.rootPath,
+            rawBaseBranch,
+          );
+          baseCommit = target.commit;
+          effectiveBaseBranch = target.baseBranch;
+          baseRemoteRef = target.remoteTrackingRef;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
           throw new OrchestratorError(
             "INVALID_STATE",
-            `Failed to resolve explicit baseBranch ${JSON.stringify(effectiveBaseBranch)}`,
+            `Failed to resolve explicit baseBranch ${JSON.stringify(effectiveBaseBranch)}: ${msg}`,
           );
         }
-        baseCommit = resolved;
+      }
+    } else if (repo && existsSync(repo.rootPath)) {
+      const candidates = [
+        sourceThread?.latestCheckpointRef,
+        state.worktrees[grant.threadId]?.baseCommit,
+      ];
+      for (const candidate of candidates) {
+        if (!candidate || candidate.trim().length === 0) {
+          continue;
+        }
+        const resolved = await this.gitWorktree
+          .resolveCommit(repo.rootPath, candidate)
+          .catch(() => null);
+        if (resolved) {
+          baseCommit = resolved;
+          break;
+        }
+      }
+      if (!baseCommit) {
+        try {
+          const target = await this.gitWorktree.resolveBranchStartTarget(
+            repo.rootPath,
+            effectiveBaseBranch,
+          );
+          baseCommit = target.commit;
+          effectiveBaseBranch = target.baseBranch;
+          baseRemoteRef = target.remoteTrackingRef;
+        } catch {
+          baseCommit =
+            (await this.gitWorktree.resolveCommit(repo.rootPath, "HEAD").catch(() => null)) ?? "";
+        }
       }
     } else {
       baseCommit =
         sourceThread?.latestCheckpointRef ?? state.worktrees[grant.threadId]?.baseCommit ?? "";
-      if (!baseCommit && repo && existsSync(repo.rootPath)) {
-        try {
-          baseCommit =
-            (await this.gitWorktree.resolveCommit(repo.rootPath, effectiveBaseBranch)) ?? "";
-        } catch {
-          baseCommit = "";
-        }
-      }
     }
 
     const arenaCreatedAt = this.now();
-    const sharedContextState = this.mainDb.readSharedContextState(grant.projectId);
+    const sourceSeq = hasExplicitBaseBranch
+      ? this.mainDb.readLatestSeq(grant.projectId)
+      : preGitSourceSeq;
+    const sharedContextState = hasExplicitBaseBranch
+      ? this.mainDb.readSharedContextState(grant.projectId)
+      : preGitSharedContextState;
     const contextVersion = sharedContextState.version;
     const contextSnapshotSha256 =
       sharedContextState.snapshotText !== null
         ? this.mainDb.putBlob(sharedContextState.snapshotText, "text/markdown", arenaCreatedAt)
             .sha256
         : null;
-    const sourceSeq = this.mainDb.readLatestSeq(grant.projectId);
 
     const arenaGroupId = this.nextId();
     const workerThreadIds = engines.map(() => this.nextId());
@@ -828,6 +890,7 @@ export class UdsMcpServer {
         initialUserMessageIds,
         taskIds,
         baseBranch: effectiveBaseBranch,
+        ...(baseRemoteRef ? { baseRemoteRef } : {}),
         dedupKey: arenaDedupKey,
         trustLevel: requestTrustLevel,
         permissionId,
@@ -855,6 +918,7 @@ export class UdsMcpServer {
               taskId: assignedTask?.id ?? (taskIds[idx] as string) ?? wId,
               prompt,
               baseBranch: effectiveBaseBranch,
+              ...(baseRemoteRef ? { baseRemoteRef } : {}),
               fromCommit: baseCommit || null,
               reason: st === "awaiting_permission" ? "untrusted_approval" : "queued",
               permissionId: st === "awaiting_permission" ? permissionId : null,
@@ -894,6 +958,7 @@ export class UdsMcpServer {
           taskId,
           prompt,
           baseBranch: effectiveBaseBranch,
+          ...(baseRemoteRef ? { baseRemoteRef } : {}),
           fromCommit: baseCommit || null,
           reason: status === "awaiting_permission" ? "untrusted_approval" : "queued",
           permissionId: status === "awaiting_permission" ? permissionId : null,

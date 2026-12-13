@@ -84,6 +84,7 @@ CREATE TABLE IF NOT EXISTS threads (
     'reminded', 'needs_input', 'blocked', 'completed', 'failed', 'archived'
   )),
   read_only INTEGER NOT NULL DEFAULT 0,
+  requires_detached_worktree INTEGER NOT NULL DEFAULT 0,
   remind_at INTEGER,
   remind_note TEXT,
   finish_summary TEXT,
@@ -102,6 +103,7 @@ CREATE TABLE IF NOT EXISTS thread_worktrees (
   worktree_path TEXT NOT NULL,
   branch_name TEXT,
   base_branch TEXT NOT NULL,
+  base_remote_ref TEXT,
   base_commit TEXT NOT NULL,
   PRIMARY KEY (thread_id, repo_id)
 );
@@ -128,6 +130,7 @@ CREATE TABLE IF NOT EXISTS turns (
   trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('user', 'inbox', 'handover', 'subscription', 'finish_nudge')),
   trust_level TEXT NOT NULL CHECK (trust_level IN ('trusted', 'untrusted')),
   status TEXT NOT NULL CHECK (status IN ('requested', 'dispatched', 'streaming', 'completed', 'failed', 'interrupted')),
+  ordinal INTEGER,
   preamble_blob_sha256 TEXT REFERENCES blobs(sha256),
   start_checkpoint_ref TEXT,
   end_checkpoint_ref TEXT,
@@ -304,6 +307,7 @@ CREATE TABLE IF NOT EXISTS failover_suggestions (
   suggested_engine TEXT,
   reason TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'dismissed')),
+  trust_level TEXT CHECK (trust_level IN ('trusted', 'untrusted')),
   created_at INTEGER NOT NULL,
   resolved_at INTEGER
 );
@@ -328,6 +332,7 @@ CREATE TABLE IF NOT EXISTS pending_worker_launches (
   task_id TEXT NOT NULL,
   prompt TEXT NOT NULL,
   base_branch TEXT,
+  base_remote_ref TEXT,
   from_commit TEXT,
   reason TEXT NOT NULL CHECK (reason IN ('queued', 'untrusted_approval')),
   permission_id TEXT,

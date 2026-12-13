@@ -26,7 +26,7 @@ import type {
   Turn,
   WorkspaceProjectionSnapshot,
 } from "@anyprojects/contracts";
-import { batch } from "solid-js";
+import { batch, createSignal } from "solid-js";
 import { createStore, produce, reconcile } from "solid-js/store";
 
 export type StreamApplyResult =
@@ -80,6 +80,8 @@ export interface WorkspaceStoreState {
   prs: Record<string, PullRequestInfo[]>;
   diffs: Record<string, ThreadDiffPayload>;
   diffLoading: Record<string, boolean>;
+  diffError: Record<string, string | null>;
+  diffReceivedCount: Record<string, number>;
   tasks: Record<string, TaskItem>;
   sharedContext: MutableSharedContextState;
   inboxPendingCount: number;
@@ -346,6 +348,8 @@ function createInitialState(): WorkspaceStoreState {
     prs: {},
     diffs: {},
     diffLoading: {},
+    diffError: {},
+    diffReceivedCount: {},
     tasks: {},
     sharedContext: createEmptySharedContext(),
     inboxPendingCount: 0,
@@ -394,6 +398,49 @@ export function createWorkspaceStore(
     });
 
   const now = env.now ?? (() => Date.now());
+  const [circuitNowMs, setCircuitNowMs] = createSignal<number>(now());
+  let circuitCooldownTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+
+  function clearCircuitCooldownTimer(): void {
+    if (circuitCooldownTimer !== null) {
+      globalThis.clearTimeout(circuitCooldownTimer);
+      circuitCooldownTimer = null;
+    }
+  }
+
+  function scheduleCircuitCooldownTick(
+    circuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>,
+  ): void {
+    clearCircuitCooldownTimer();
+    const currentMs = now();
+    setCircuitNowMs(currentMs);
+    let earliestRemainingMs: number | null = null;
+    for (const circuit of Object.values(circuits)) {
+      if (circuit?.state === "open" && circuit.cooldownUntil !== null) {
+        const remainingMs = circuit.cooldownUntil - currentMs;
+        if (remainingMs > 0) {
+          earliestRemainingMs =
+            earliestRemainingMs === null ? remainingMs : Math.min(earliestRemainingMs, remainingMs);
+        }
+      }
+    }
+    if (earliestRemainingMs !== null) {
+      const delayMs = Math.min(earliestRemainingMs + 25, 2_147_483_647);
+      const timer = globalThis.setTimeout(() => {
+        circuitCooldownTimer = null;
+        scheduleCircuitCooldownTick(state.engineCircuits);
+      }, delayMs);
+      if (
+        typeof timer === "object" &&
+        timer !== null &&
+        "unref" in timer &&
+        typeof (timer as { unref?: () => void }).unref === "function"
+      ) {
+        (timer as { unref: () => void }).unref();
+      }
+      circuitCooldownTimer = timer;
+    }
+  }
 
   // Plain Map for hidden-tab stream coalescing (zero reactive writes while hidden)
   const hiddenStreamBuffer = new Map<string, string>();
@@ -748,6 +795,7 @@ export function createWorkspaceStore(
 
       case "circuit.updated": {
         setState("engineCircuits", op.circuit.engine, { ...op.circuit });
+        scheduleCircuitCooldownTick(state.engineCircuits);
         break;
       }
 
@@ -868,11 +916,14 @@ export function createWorkspaceStore(
         setState("pendingCommands", reconcile({}, { merge: false }));
         setState("diffs", reconcile({}, { merge: false }));
         setState("diffLoading", reconcile({}, { merge: false }));
+        setState("diffError", reconcile({}, { merge: false }));
+        setState("diffReceivedCount", reconcile({}, { merge: false }));
         setState("inboxPendingByThread", reconcile({}, { merge: false }));
         setState("coordinatorViolations", []);
         setState("lastError", null);
       }
     });
+    scheduleCircuitCooldownTick(nextEngineCircuits);
 
     return { reset: isEpochReset };
   }
@@ -968,13 +1019,28 @@ export function createWorkspaceStore(
 
   function onDiff(frame: Extract<ServerFrame, { t: "diff" }>): void {
     batch(() => {
-      setState("diffs", frame.diff.threadId, cloneDiffPayload(frame.diff));
-      setState("diffLoading", frame.diff.threadId, false);
+      const tid = frame.diff.threadId;
+      setState("diffs", tid, cloneDiffPayload(frame.diff));
+      setState("diffLoading", tid, false);
+      setState("diffError", tid, null);
+      setState("diffReceivedCount", tid, (state.diffReceivedCount[tid] ?? 0) + 1);
     });
   }
 
   function markDiffLoading(threadId: string, loading = true): void {
-    setState("diffLoading", threadId, loading);
+    batch(() => {
+      setState("diffLoading", threadId, loading);
+      if (loading) {
+        setState("diffError", threadId, null);
+      }
+    });
+  }
+
+  function markDiffError(threadId: string, message: string): void {
+    batch(() => {
+      setState("diffLoading", threadId, false);
+      setState("diffError", threadId, message);
+    });
   }
 
   function onCommandAck(frame: Extract<ServerFrame, { t: "command.ack" }>): void {
@@ -1124,10 +1190,12 @@ export function createWorkspaceStore(
 
   function dispose(): void {
     clearHiddenBuffer();
+    clearCircuitCooldownTimer();
   }
 
   return {
     state,
+    circuitNowMs,
     applyFrame,
     onSnapshot,
     onDelta,
@@ -1136,6 +1204,7 @@ export function createWorkspaceStore(
     onBody,
     onDiff,
     markDiffLoading,
+    markDiffError,
     clearDiffLoading,
     onCommandAck,
     onCommandError,

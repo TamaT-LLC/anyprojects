@@ -128,6 +128,7 @@ export type TurnInterruptedEvent = DomainEventBase<
     readonly turnId: string;
     readonly threadId: string;
     readonly reason: string;
+    readonly clearPendingHandover?: boolean;
     readonly endedAt: number;
   }
 >;
@@ -523,6 +524,7 @@ export type OutboxEffect =
         readonly threadId: string;
         readonly repoId: string;
         readonly baseBranch: string;
+        readonly baseRemoteRef?: string | null;
         readonly detached?: boolean;
         readonly fromCommit?: string;
         readonly setupScript?: string | null;
@@ -537,6 +539,8 @@ export type OutboxEffect =
         readonly threadId: string;
         readonly repoId: string;
         readonly force?: boolean;
+        readonly branchName?: string | null;
+        readonly worktreePath?: string | null;
       };
     }
   | {

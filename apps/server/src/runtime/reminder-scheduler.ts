@@ -139,7 +139,6 @@ export class ReminderScheduler {
               projectId: thread.projectId,
               threadId: thread.id,
               inboxItemId: this.nextId(),
-              triggeredAt: currentNow,
               ...(thread.remindAt !== null ? { expectedRemindAt: thread.remindAt } : {}),
             },
           });
@@ -156,6 +155,9 @@ export class ReminderScheduler {
               remindNote: triggeredEvent.payload.note ?? null,
               triggeredAt: triggeredEvent.payload.triggeredAt,
             });
+            if (this.closed) {
+              break;
+            }
           }
         } catch {
           // Thread may have been woken/cancelled/resumed concurrently
@@ -182,6 +184,7 @@ export class ReminderScheduler {
                   engine: circuit.engine,
                   state: "half_open",
                   expectedOpenedAt: circuit.openedAt,
+                  expectedConsecutiveQuotaErrors: circuit.consecutiveQuotaErrors,
                 },
               });
             } catch {

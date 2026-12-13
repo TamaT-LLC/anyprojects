@@ -30,6 +30,7 @@ const WS_OPEN = 1;
 const DEFAULT_SERVER_PORT = "43120";
 const INITIAL_RECONNECT_MS = 500;
 const MAX_RECONNECT_MS = 5_000;
+const DEFAULT_DIFF_REQUEST_TIMEOUT_MS = 10_000;
 
 export interface WorkspaceWsClientOptions {
   readonly store: WorkspaceStore;
@@ -37,6 +38,7 @@ export interface WorkspaceWsClientOptions {
   readonly initialProjectId?: string;
   readonly createSocket?: (url: string) => WebSocketLike;
   readonly autoConnect?: boolean;
+  readonly diffRequestTimeoutMs?: number;
 }
 
 /**
@@ -77,14 +79,17 @@ function isServerFrame(value: unknown): value is ServerFrame {
   if (!value || typeof value !== "object") {
     return false;
   }
-  const t = (value as { t?: unknown }).t;
+  const obj = value as { t?: unknown; requestId?: unknown };
+  if (obj.t === "diff") {
+    return obj.requestId === undefined || typeof obj.requestId === "string";
+  }
+  const t = obj.t;
   return (
     t === "snapshot" ||
     t === "delta" ||
     t === "stream" ||
     t === "stream.reset" ||
     t === "body" ||
-    t === "diff" ||
     t === "command.ack" ||
     t === "command.error"
   );
@@ -101,6 +106,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
 
   let socket: WebSocketLike | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  const diffTimeoutTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const latestDiffRequestIdByThread = new Map<string, string>();
+  let nextDiffRequestSeq = 0;
+  const diffRequestTimeoutMs = options.diffRequestTimeoutMs ?? DEFAULT_DIFF_REQUEST_TIMEOUT_MS;
   let disposed = false;
   let activeProjectId = options.initialProjectId ?? "";
   let activeLiveThreads: string[] = [];
@@ -162,10 +171,35 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     return sendFrame({ t: "requestBody", mid });
   }
 
+  function clearDiffTimer(threadId: string): void {
+    const existing = diffTimeoutTimers.get(threadId);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      diffTimeoutTimers.delete(threadId);
+    }
+  }
+
+  function clearAllDiffTimers(): void {
+    for (const timer of diffTimeoutTimers.values()) {
+      clearTimeout(timer);
+    }
+    diffTimeoutTimers.clear();
+  }
+
   function requestDiff(threadId: string): boolean {
-    const sent = sendFrame({ t: "requestDiff", threadId });
+    const requestId = `diff-${++nextDiffRequestSeq}`;
+    const sent = sendFrame({ t: "requestDiff", threadId, requestId });
     if (sent) {
+      latestDiffRequestIdByThread.set(threadId, requestId);
+      clearDiffTimer(threadId);
       store.markDiffLoading(threadId, true);
+      const timer = setTimeout(() => {
+        diffTimeoutTimers.delete(threadId);
+        if (!disposed && latestDiffRequestIdByThread.get(threadId) === requestId) {
+          store.markDiffError(threadId, "Diff refresh timed out. Retry to fetch latest changes.");
+        }
+      }, diffRequestTimeoutMs);
+      diffTimeoutTimers.set(threadId, timer);
     }
     return sent;
   }
@@ -211,7 +245,12 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       socket = null;
     }
 
-    setStatus(reconnectAttempt() > 0 ? "reconnecting" : "connecting");
+    batch(() => {
+      setStatus(reconnectAttempt() > 0 ? "reconnecting" : "connecting");
+      latestDiffRequestIdByThread.clear();
+      clearAllDiffTimers();
+      store.clearDiffLoading();
+    });
 
     const ws = createSocket(wsUrl);
     socket = ws;
@@ -241,6 +280,14 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       if (!isServerFrame(parsed)) {
         return;
       }
+      if (parsed.t === "diff") {
+        const tid = parsed.diff.threadId;
+        const latestId = latestDiffRequestIdByThread.get(tid);
+        if (parsed.requestId !== undefined && parsed.requestId !== latestId) {
+          return;
+        }
+        clearDiffTimer(tid);
+      }
       store.applyFrame(parsed);
     };
 
@@ -253,6 +300,8 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         return;
       }
       socket = null;
+      latestDiffRequestIdByThread.clear();
+      clearAllDiffTimers();
       store.clearDiffLoading();
       if (disposed) {
         setStatus("disconnected");
@@ -282,6 +331,8 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     }
     batch(() => {
       setStatus("disconnected");
+      latestDiffRequestIdByThread.clear();
+      clearAllDiffTimers();
       store.clearDiffLoading();
     });
   }

@@ -172,6 +172,7 @@ export type ServerFrame =
   | {
       readonly t: "diff";
       readonly diff: ThreadDiffPayload;
+      readonly requestId?: string;
     }
   | {
       readonly t: "command.ack";
@@ -201,6 +202,7 @@ export type ClientFrame =
   | {
       readonly t: "requestDiff";
       readonly threadId: string;
+      readonly requestId?: string;
     }
   | {
       readonly t: "command";

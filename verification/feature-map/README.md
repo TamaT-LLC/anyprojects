@@ -9,7 +9,7 @@ Human- and agent-readable functional catalog for `@anyprojects/web`, paired with
 | Route / Region | Kind | Visible Landmark / Heading | Primary Role |
 | --- | --- | --- | --- |
 | `/` — Left Pane | Always mounted (`<aside>` #1) | Brand `AnyProjects`, `Project`, `Coordinator`, `Workers (N)`, `Arenas (N)`, `Reminders (N)` | Connection indicator, project selector/creation, coordinator inbox badge & thread switching, worker creation, Arena launcher, and scheduled Reminders with `"Wake Now"` |
-| `/` — Center Pane | Always mounted (`<main>`) | `<header><h1>{thread.title | arena.title}</h1></header>` (or empty-state prompt) | Safe Mode / Autonomous Loop Paused / Quota Failover / command error banners, Chat Timeline (`btwChip`, Markdown, slash-command hints & parser) OR Arena Split Comparison (`ArenaSplitView`) |
+| `/` — Center Pane | Always mounted (`<main>`) | `<header><h1>{thread.title} / {arena.title}</h1></header>` (or empty-state prompt) | Safe Mode / Autonomous Loop Paused / Quota Failover / command error banners, Chat Timeline (`btwChip`, Markdown, slash-command hints & parser) OR Arena Split Comparison (`ArenaSplitView`) |
 | `/` — Right Pane | Always mounted (`<aside>` #2) | 4 Tabs: `Inspector & Permissions`, `Task Board`, `Shared Context`, and `Diff & PR` | Live WebSocket sync telemetry, Worker `"Remind Later"`, `"Engine Circuit Breakers"`, `"Project Settings"`, pending permissions, Shared Task Board, Shared Context, and Shiki Diff & PR viewer |
 | `/` — Disconnected / Empty State | Transient / unconfigured | `Waiting for daemon connection…`, `Reconnect Now` button | Disables prompt/engine/permission mutations while offline and allows manual reconnect |
 

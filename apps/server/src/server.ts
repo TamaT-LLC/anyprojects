@@ -234,7 +234,7 @@ export async function startAnyProjectsServer(
         }
         return { reapedPids };
       },
-      startListeners: async ({ safeMode }) => {
+      startListeners: async ({ safeMode, resumableOutbox }) => {
         const commandQueue = new CommandQueue({ mainDb, eventSink });
         const wsGateway = new WsGateway({
           epoch,
@@ -373,6 +373,9 @@ export async function startAnyProjectsServer(
 
         // Restore persisted worker queue / untrusted-approval waits only after listeners have bound cleanly
         sessionManager.restorePendingWorkerLaunches({ promoteQueued: !safeMode.active });
+        if (!safeMode.active && resumableOutbox.length > 0) {
+          sessionManager.resumePendingOutboxEffects(resumableOutbox);
+        }
 
         // Start wall-clock reminder evaluation immediately on boot (catches missed reminders after sleep/restart)
         reminderScheduler.start();

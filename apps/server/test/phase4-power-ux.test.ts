@@ -1,10 +1,15 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { connect as connectNet } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { EngineId } from "@anyprojects/contracts";
+import type { EngineId, ProjectionOp, ServerFrame } from "@anyprojects/contracts";
 import { afterEach, describe, expect, it } from "vitest";
+import { WebSocket } from "ws";
 import { EventSink } from "../src/db/event-sink.js";
 import { MainDb } from "../src/db/main-db.js";
+import { createIsolatedGitEnv, GitWorktreeService } from "../src/git/index.js";
+import { UdsMcpServer } from "../src/mcp/uds-mcp-server.js";
 import {
   canDispatchEngine,
   countRunningWorkers,
@@ -18,6 +23,7 @@ import {
 import { composeBriefPacket } from "../src/prompt/composer.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
 import { ReminderScheduler } from "../src/runtime/reminder-scheduler.js";
+import { evaluatePermissionPolicy } from "../src/runtime/session-manager.js";
 import { WsGateway } from "../src/ws/gateway.js";
 
 const tempDirs: string[] = [];
@@ -1163,12 +1169,21 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
     it("keeps reminders valid across work turns, defers while running, re-evaluates on CompleteTurn, and delivers committed note", async () => {
       const h = await createPowerUxTestHarness();
       const notices: Array<{ remindNote: string | null; triggeredAt: number }> = [];
+      let resolveSecondTrigger:
+        | ((notice: { remindNote: string | null; triggeredAt: number }) => void)
+        | null = null;
       const scheduler = new ReminderScheduler({
         commandQueue: h.queue,
         pollIntervalMs: 60_000,
         now: () => h.getClock(),
         onReminderTriggered: (n) => {
-          notices.push({ remindNote: n.remindNote, triggeredAt: n.triggeredAt });
+          const item = { remindNote: n.remindNote, triggeredAt: n.triggeredAt };
+          notices.push(item);
+          if (resolveSecondTrigger) {
+            const resolve = resolveSecondTrigger;
+            resolveSecondTrigger = null;
+            resolve(item);
+          }
         },
       });
       scheduler.start();
@@ -1288,6 +1303,12 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
             summary: "Work complete",
           },
         });
+        const noticeDeliveredPromise = new Promise<{
+          remindNote: string | null;
+          triggeredAt: number;
+        }>((resolve) => {
+          resolveSecondTrigger = resolve;
+        });
         await h.queue.enqueue({
           source: "runtime",
           command: {
@@ -1298,10 +1319,11 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
           },
         });
         await h.queue.drain();
-        await new Promise((r) => setTimeout(r, 20));
+        const delivered = await noticeDeliveredPromise;
 
         expect(h.queue.getState().threads["w-rem-decouple"]?.status).toBe("completed");
         expect(h.queue.getState().threads["w-rem-decouple"]?.remindAt).toBeNull();
+        expect(delivered.remindNote).toBe("Committed note B");
         expect(notices.some((n) => n.remindNote === "Committed note B")).toBe(true);
       } finally {
         scheduler.close();
@@ -1457,7 +1479,10 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
             arenaGroupId: "missing",
             winnerThreadId: "w-1",
           }),
-        ).rejects.toThrow(/not configured/i);
+        ).rejects.toMatchObject({
+          code: "UNSUPPORTED",
+          message: expect.stringMatching(/not configured/i),
+        });
         await expect(
           (
             gateway as unknown as {
@@ -1468,7 +1493,10 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
             projectId: "proj-cr",
             arenaGroupId: "missing",
           }),
-        ).rejects.toThrow(/not configured/i);
+        ).rejects.toMatchObject({
+          code: "UNSUPPORTED",
+          message: expect.stringMatching(/not configured/i),
+        });
 
         let discardCalled = false;
         const configuredGateway = new WsGateway({
@@ -1549,7 +1577,7 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
         ).rejects.toThrow(/active turn/i);
         expect(h.db.listPendingWorkerLaunches()).toHaveLength(1);
 
-        // Once active turn completes and SendPrompt succeeds, pending row deletion + TurnRequested commit atomically
+        // Once active turn completes, deleting pending row + throwing in beforeCommitHook rolls back BOTH pending deletion & turn
         await h.queue.enqueue({
           source: "external",
           command: {
@@ -1559,6 +1587,42 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
             turnId: "t-q-busy",
           },
         });
+        await expect(
+          h.queue.enqueue({
+            source: "runtime",
+            command: {
+              type: "SendPrompt",
+              projectId: "proj-cr",
+              threadId: "btw-q-1",
+              turnId: "t-q-abort",
+              userMessageId: "m-q-abort",
+              text: "Aborted beforeCommitHook prompt",
+              promoteTaskId: "task-q-1",
+            },
+            beforeCommitHook: () => {
+              h.db.deletePendingWorkerLaunch("btw-q-1");
+              throw new Error("simulated hook abort");
+            },
+          }),
+        ).rejects.toThrow(/simulated hook abort/);
+        expect(h.db.listPendingWorkerLaunches()).toHaveLength(1);
+        expect(h.queue.getState().turns["t-q-abort"]).toBeUndefined();
+        const reloadedDb = new MainDb(join(h.dir, "main.db"));
+        try {
+          const reloadedQueue = new CommandQueue({
+            mainDb: reloadedDb,
+            eventSink: new EventSink(reloadedDb),
+          });
+          expect(reloadedDb.listPendingWorkerLaunches()).toHaveLength(1);
+          expect(reloadedQueue.getState().turns["t-q-abort"]).toBeUndefined();
+          expect(reloadedDb.listTurnsForThread("btw-q-1").some((t) => t.id === "t-q-abort")).toBe(
+            false,
+          );
+        } finally {
+          reloadedDb.close();
+        }
+
+        // Clean SendPrompt deletes pending row + commits TurnRequested atomically
         await h.queue.enqueue({
           source: "runtime",
           command: {
@@ -1973,6 +2037,4826 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
           },
         });
         expect(h.queue.getState().engineCircuits.claude?.state).toBe("closed");
+      } finally {
+        h.db.close();
+      }
+    });
+
+    it("fails queued/awaiting_permission Arena workers on UpdateTaskStatus, honors suppressAutoFailover, and reconstructs fork history strictly up to seq", async () => {
+      const h = await createPowerUxTestHarness(20_000);
+      try {
+        // 1. Queued/awaiting_permission Arena worker threads fail cleanly on UpdateTaskStatus and unblock Arena ready transition
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "UpdateProjectSettings",
+            projectId: "proj-cr",
+            maxConcurrentWorkers: 1,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "StartArena",
+            projectId: "proj-cr",
+            arenaGroupId: "arena-fail-queued",
+            sourceThreadId: "coord-cr",
+            sourceSeq: 5,
+            title: "Queued Failure",
+            prompt: "Compare",
+            baseCommit: "abc1234",
+            contextVersion: 1,
+            engines: ["claude", "codex", "grok"],
+            workerThreadIds: ["w-fq-1", "w-fq-2", "w-fq-3"],
+            initialTurnIds: ["t-fq-1", "t-fq-2", "t-fq-3"],
+            initialUserMessageIds: ["m-fq-1", "m-fq-2", "m-fq-3"],
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "InterruptTurn",
+            projectId: "proj-cr",
+            threadId: "w-fq-1",
+            turnId: "t-fq-1",
+            reason: "done",
+          },
+        });
+        const taskFq2 = Object.values(h.queue.getState().tasks).find(
+          (t) => t.projectId === "proj-cr" && t.assignedThreadId === "w-fq-2",
+        );
+        const taskFq3 = Object.values(h.queue.getState().tasks).find(
+          (t) => t.projectId === "proj-cr" && t.assignedThreadId === "w-fq-3",
+        );
+        expect(taskFq2).toBeDefined();
+        expect(taskFq3).toBeDefined();
+        if (!taskFq2 || !taskFq3) {
+          throw new Error("Expected worker tasks for queued Arena threads");
+        }
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "UpdateTaskStatus",
+            projectId: "proj-cr",
+            taskId: taskFq2.id,
+            status: "cancelled",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "UpdateTaskStatus",
+            projectId: "proj-cr",
+            taskId: taskFq3.id,
+            status: "cancelled",
+          },
+        });
+        expect(h.queue.getState().threads["w-fq-2"]?.status).toBe("failed");
+        expect(h.queue.getState().threads["w-fq-3"]?.status).toBe("failed");
+        expect(h.queue.getState().arenas["arena-fail-queued"]?.status).toBe("ready");
+
+        // 2. suppressAutoFailover prevents auto-switching & auto-turn even when autoFailoverEnabled=true
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "UpdateProjectSettings",
+            projectId: "proj-cr",
+            autoFailoverEnabled: true,
+          },
+        });
+        const turnsBeforeSuppressedFailover = Object.values(h.queue.getState().turns).filter(
+          (t) => t.threadId === "w-fq-1",
+        ).length;
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordQuotaFailure",
+            projectId: "proj-cr",
+            threadId: "w-fq-1",
+            engine: "claude",
+            errorDetail: "429 during adoption",
+            suggestionId: "sug-suppressed-adopt",
+            cooldownMs: 5_000,
+            suppressAutoFailover: true,
+          },
+        });
+        expect(h.queue.getState().engineCircuits.claude?.state).toBe("open");
+        expect(h.queue.getState().threads["w-fq-1"]?.preferredEngine).toBe("claude");
+        expect(h.queue.getState().failoverSuggestions["sug-suppressed-adopt"]?.status).toBe(
+          "pending",
+        );
+        expect(
+          Object.values(h.queue.getState().turns).filter((t) => t.threadId === "w-fq-1"),
+        ).toHaveLength(turnsBeforeSuppressedFailover);
+
+        // 3. reconstructThreadHistoryUpToSeq excludes message completions and tool updates committed after maxSeq
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cr",
+            threadId: "th-hist-src",
+            role: "worker",
+            origin: "spawned",
+            title: "History Source",
+            preferredEngine: "codex",
+            createWorktree: false,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-cr",
+            threadId: "th-hist-src",
+            turnId: "t-hist-1",
+            userMessageId: "m-hist-user-1",
+            text: "First prompt",
+          },
+        });
+        h.db.createEngineSession({
+          id: "es-hist-1",
+          threadId: "th-hist-src",
+          engine: "codex",
+          acpSessionId: "acp-hist-1",
+          generation: 1,
+          syncedThroughSeq: 0,
+          contractVersionInjected: 1,
+          contextVersionInjected: 0,
+          cliVersion: "1.0.0",
+          status: "active",
+          createdAt: h.getClock(),
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "DispatchTurn",
+            projectId: "proj-cr",
+            threadId: "th-hist-src",
+            turnId: "t-hist-1",
+            engineSessionId: "es-hist-1",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "StartMessage",
+            projectId: "proj-cr",
+            threadId: "th-hist-src",
+            turnId: "t-hist-1",
+            messageId: "m-hist-ast-1",
+            role: "assistant",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordToolCallStarted",
+            projectId: "proj-cr",
+            threadId: "th-hist-src",
+            turnId: "t-hist-1",
+            toolCallId: "tc-hist-1",
+            acpToolCallId: "acp-tc-hist-1",
+            toolName: "read_file",
+            toolKind: "read",
+            inputSummary: "README.md",
+          },
+        });
+        const forkPointSeq = h.db.readLatestSeq("proj-cr");
+
+        // Post-fork updates that MUST NOT appear when reconstructing history at forkPointSeq
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "CompleteMessage",
+            projectId: "proj-cr",
+            threadId: "th-hist-src",
+            turnId: "t-hist-1",
+            messageId: "m-hist-ast-1",
+            text: "POST_FORK_SECRET_BODY",
+          },
+        });
+        const postForkBlob = h.db.putBlob("POST_FORK_TOOL_OUTPUT", "text/plain", h.getClock());
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordToolCallCompleted",
+            projectId: "proj-cr",
+            threadId: "th-hist-src",
+            turnId: "t-hist-1",
+            toolCallId: "tc-hist-1",
+            status: "completed",
+            outputBlobSha256: postForkBlob.sha256,
+          },
+        });
+
+        const forkSnapshotHistory = h.db.reconstructThreadHistoryUpToSeq(
+          "proj-cr",
+          "th-hist-src",
+          forkPointSeq,
+        );
+        const astAtFork = forkSnapshotHistory.messages.find((m) => m.id === "m-hist-ast-1");
+        const tcAtFork = forkSnapshotHistory.toolCalls.find((tc) => tc.id === "tc-hist-1");
+        expect(astAtFork?.text).toBe("");
+        expect(astAtFork?.status).toBe("streaming");
+        expect(tcAtFork?.outputBlobSha256).toBeNull();
+        expect(tcAtFork?.status).toBe("running");
+
+        // 4. RecordWorkerFinished MUST reject archived worker threads
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "StartArena",
+            projectId: "proj-cr",
+            arenaGroupId: "arena-arch-finish",
+            sourceThreadId: "coord-cr",
+            sourceSeq: 6,
+            title: "Archived Worker Guard",
+            prompt: "Test",
+            baseCommit: "abc1234",
+            contextVersion: 1,
+            engines: ["claude", "codex"],
+            workerThreadIds: ["w-af-1", "w-af-2"],
+            initialTurnIds: ["t-af-1", "t-af-2"],
+            initialUserMessageIds: ["m-af-1", "m-af-2"],
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "DiscardArena",
+            projectId: "proj-cr",
+            arenaGroupId: "arena-arch-finish",
+          },
+        });
+        expect(h.queue.getState().threads["w-af-1"]?.status).toBe("archived");
+        const inboxCountBeforeArchivedFinish = Object.keys(h.queue.getState().inboxItems).length;
+        await expect(
+          h.queue.enqueue({
+            source: "runtime",
+            command: {
+              type: "RecordWorkerFinished",
+              projectId: "proj-cr",
+              workerThreadId: "w-af-1",
+              turnId: "t-af-1",
+              status: "done",
+              summary: "Late finish after archive",
+            },
+          }),
+        ).rejects.toThrow(/archived/i);
+        expect(h.queue.getState().threads["w-af-1"]?.status).toBe("archived");
+        expect(Object.keys(h.queue.getState().inboxItems)).toHaveLength(
+          inboxCountBeforeArchivedFinish,
+        );
+
+        // 5. Accepting a failover while an active turn is running defers the single handover turn until the active turn ends
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "UpdateProjectSettings",
+            projectId: "proj-cr",
+            maxConcurrentWorkers: 4,
+            autoFailoverEnabled: false,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cr",
+            threadId: "th-def-ho",
+            role: "worker",
+            origin: "spawned",
+            title: "Deferred Handover",
+            preferredEngine: "codex",
+            createWorktree: false,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-cr",
+            threadId: "th-def-ho",
+            turnId: "t-def-1",
+            userMessageId: "m-def-1",
+            text: "Initial active turn",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordQuotaFailure",
+            projectId: "proj-cr",
+            threadId: "th-def-ho",
+            engine: "codex",
+            errorDetail: "429 while turn active",
+            suggestionId: "sug-def-ho",
+            cooldownMs: 5_000,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "AcceptFailover",
+            projectId: "proj-cr",
+            suggestionId: "sug-def-ho",
+            targetEngine: "grok",
+          },
+        });
+        expect(h.queue.getState().threads["th-def-ho"]?.preferredEngine).toBe("grok");
+        expect(h.queue.getState().pendingHandoverByThread["th-def-ho"]?.targetEngine).toBe("grok");
+        // No handover turn yet while t-def-1 is still active
+        expect(
+          Object.values(h.queue.getState().turns).filter(
+            (t) => t.threadId === "th-def-ho" && t.triggerKind === "handover",
+          ),
+        ).toHaveLength(0);
+
+        // Replay from SQLite preserves pendingHandoverByThread!
+        const replayDb = new MainDb(join(h.dir, "main.db"));
+        try {
+          const replayed = new CommandQueue({
+            mainDb: replayDb,
+            eventSink: new EventSink(replayDb),
+          });
+          expect(replayed.getState().pendingHandoverByThread["th-def-ho"]?.targetEngine).toBe(
+            "grok",
+          );
+        } finally {
+          replayDb.close();
+        }
+
+        // Internal InterruptTurn triggers the single handover turn immediately and clears pendingHandoverByThread
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "InterruptTurn",
+            projectId: "proj-cr",
+            threadId: "th-def-ho",
+            turnId: "t-def-1",
+            reason: "stop_before_handover",
+            inflightMessages: [],
+          },
+        });
+        const handoverTurns = Object.values(h.queue.getState().turns).filter(
+          (t) => t.threadId === "th-def-ho" && t.triggerKind === "handover",
+        );
+        expect(handoverTurns).toHaveLength(1);
+        expect(h.queue.getState().pendingHandoverByThread["th-def-ho"]).toBeUndefined();
+        expect(h.queue.getState().threads["th-def-ho"]?.status).toBe("running");
+
+        // Completing the handover turn must NOT fire a second handover turn
+        const hoTurnId = handoverTurns[0]?.id ?? "";
+        h.db.createEngineSession({
+          id: "es-def-ho",
+          threadId: "th-def-ho",
+          engine: "grok",
+          acpSessionId: "acp-def-ho",
+          generation: 1,
+          syncedThroughSeq: 0,
+          contractVersionInjected: 1,
+          contextVersionInjected: 0,
+          cliVersion: "1.0.0",
+          status: "active",
+          createdAt: h.getClock(),
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "DispatchTurn",
+            projectId: "proj-cr",
+            threadId: "th-def-ho",
+            turnId: hoTurnId,
+            engineSessionId: "es-def-ho",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "CompleteTurn",
+            projectId: "proj-cr",
+            threadId: "th-def-ho",
+            turnId: hoTurnId,
+          },
+        });
+        expect(
+          Object.values(h.queue.getState().turns).filter(
+            (t) => t.threadId === "th-def-ho" && t.triggerKind === "handover",
+          ),
+        ).toHaveLength(1);
+
+        // 6. SendPrompt on a worker in a `ready` Arena reopens Arena to `running`
+        expect(h.queue.getState().arenas["arena-fail-queued"]?.status).toBe("ready");
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-cr",
+            threadId: "w-fq-1",
+            turnId: "t-reopen-1",
+            userMessageId: "m-reopen-1",
+            text: "Steer ready participant",
+          },
+        });
+        expect(h.queue.getState().arenas["arena-fail-queued"]?.status).toBe("running");
+
+        // 7. ResetCircuitBreaker fires pending handover preserved after old turn finished while target circuit was open,
+        //    and DB replay NEVER resurrects a handover cancelled by manual SwitchEngine!
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cr",
+            threadId: "th-ho-circuit",
+            role: "worker",
+            origin: "spawned",
+            title: "Handover After Circuit Reset",
+            preferredEngine: "codex",
+            createWorktree: false,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-cr",
+            threadId: "th-ho-circuit",
+            turnId: "t-hoc-1",
+            userMessageId: "m-hoc-1",
+            text: "Active work",
+          },
+        });
+        // Open grok circuit & suggest codex->grok failover while turn active, then accept failover
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordQuotaFailure",
+            projectId: "proj-cr",
+            threadId: "coord-cr",
+            engine: "grok",
+            errorDetail: "grok 429",
+            suggestionId: "sug-open-grok",
+            cooldownMs: 5_000,
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordQuotaFailure",
+            projectId: "proj-cr",
+            threadId: "th-ho-circuit",
+            engine: "codex",
+            errorDetail: "codex 429",
+            suggestionId: "sug-hoc-1",
+            cooldownMs: 5_000,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "AcceptFailover",
+            projectId: "proj-cr",
+            suggestionId: "sug-hoc-1",
+            targetEngine: "antigravity",
+          },
+        });
+        // Now open antigravity BEFORE old turn ends
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordQuotaFailure",
+            projectId: "proj-cr",
+            threadId: "coord-cr",
+            engine: "antigravity",
+            errorDetail: "agy 429",
+            suggestionId: "sug-open-agy",
+            cooldownMs: 5_000,
+          },
+        });
+        const agyOpenedAt = h.queue.getState().engineCircuits.antigravity?.openedAt ?? undefined;
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "InterruptTurn",
+            projectId: "proj-cr",
+            threadId: "th-ho-circuit",
+            turnId: "t-hoc-1",
+            reason: "stop",
+            inflightMessages: [],
+          },
+        });
+        // Old turn ended while antigravity was open -> no handover yet, pending preserved even across restart!
+        expect(h.queue.getState().pendingHandoverByThread["th-ho-circuit"]?.targetEngine).toBe(
+          "antigravity",
+        );
+        const replayOpenDb = new MainDb(join(h.dir, "main.db"));
+        try {
+          const replayedQueue = new CommandQueue({
+            mainDb: replayOpenDb,
+            eventSink: new EventSink(replayOpenDb),
+          });
+          expect(
+            replayedQueue.getState().pendingHandoverByThread["th-ho-circuit"]?.targetEngine,
+          ).toBe("antigravity");
+
+          // ResetCircuitBreaker immediately dispatches the pending handover turn!
+          await replayedQueue.enqueue({
+            source: "runtime",
+            command: {
+              type: "ResetCircuitBreaker",
+              projectId: "proj-cr",
+              engine: "antigravity",
+              state: "closed",
+              ...(agyOpenedAt !== undefined ? { expectedOpenedAt: agyOpenedAt } : {}),
+            },
+          });
+          expect(
+            Object.values(replayedQueue.getState().turns).filter(
+              (t) => t.threadId === "th-ho-circuit" && t.triggerKind === "handover",
+            ),
+          ).toHaveLength(1);
+        } finally {
+          replayOpenDb.close();
+        }
+        h.queue.reloadStateFromDb();
+
+        // Manual SwitchEngine cancels pending handover and DB reload MUST NOT resurrect it when switched back
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "ResetCircuitBreaker",
+            projectId: "proj-cr",
+            engine: "claude",
+            state: "closed",
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cr",
+            threadId: "th-cancel-ho",
+            role: "worker",
+            origin: "spawned",
+            title: "Cancel Handover Check",
+            preferredEngine: "codex",
+            createWorktree: false,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-cr",
+            threadId: "th-cancel-ho",
+            turnId: "t-cho-1",
+            userMessageId: "m-cho-1",
+            text: "Active",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordQuotaFailure",
+            projectId: "proj-cr",
+            threadId: "th-cancel-ho",
+            engine: "codex",
+            errorDetail: "codex 429",
+            suggestionId: "sug-cho-1",
+            cooldownMs: 5_000,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "AcceptFailover",
+            projectId: "proj-cr",
+            suggestionId: "sug-cho-1",
+            targetEngine: "claude",
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SwitchEngine",
+            projectId: "proj-cr",
+            threadId: "th-cancel-ho",
+            engine: "codex",
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SwitchEngine",
+            projectId: "proj-cr",
+            threadId: "th-cancel-ho",
+            engine: "claude",
+          },
+        });
+        const cancelReplayDb = new MainDb(join(h.dir, "main.db"));
+        try {
+          const cancelReplayed = new CommandQueue({
+            mainDb: cancelReplayDb,
+            eventSink: new EventSink(cancelReplayDb),
+          });
+          expect(cancelReplayed.getState().pendingHandoverByThread["th-cancel-ho"]).toBeUndefined();
+        } finally {
+          cancelReplayDb.close();
+        }
+      } finally {
+        h.db.close();
+      }
+    });
+
+    it("handles reminded Arena participants, untrusted failover trustLevel, ResetCircuitBreaker adoption guard & cross-project handover, and StartArena baseBranch UNSUPPORTED", async () => {
+      const h = await createPowerUxTestHarness();
+      try {
+        // 1. Arena with reminded participant A while B completes -> transitions cleanly to ready;
+        //    also ReminderCancelled transitions a reminded participant cleanly to ready.
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "StartArena",
+            projectId: "proj-cr",
+            arenaGroupId: "arena-rem",
+            sourceThreadId: "coord-cr",
+            sourceSeq: 0,
+            title: "Reminder Arena",
+            prompt: "Run checks",
+            baseCommit: "abc",
+            contextVersion: 0,
+            engines: ["claude", "codex"],
+            workerThreadIds: ["w-rem-1", "w-rem-2"],
+            initialTurnIds: ["t-rem-1", "t-rem-2"],
+            initialUserMessageIds: ["m-rem-1", "m-rem-2"],
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "CancelTurn",
+            projectId: "proj-cr",
+            threadId: "w-rem-1",
+            turnId: "t-rem-1",
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "ScheduleReminder",
+            projectId: "proj-cr",
+            threadId: "w-rem-1",
+            remindAt: h.getClock() + 60_000,
+            note: "Snooze A while B finishes",
+          },
+        });
+        expect(h.queue.getState().threads["w-rem-1"]?.status).toBe("reminded");
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "CancelTurn",
+            projectId: "proj-cr",
+            threadId: "w-rem-2",
+            turnId: "t-rem-2",
+          },
+        });
+        expect(h.queue.getState().arenas["arena-rem"]?.status).toBe("ready");
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CancelReminder",
+            projectId: "proj-cr",
+            threadId: "w-rem-1",
+          },
+        });
+        expect(h.queue.getState().threads["w-rem-1"]?.status).toBe("idle");
+        expect(h.queue.getState().arenas["arena-rem"]?.status).toBe("ready");
+
+        // 2. Untrusted turn preserves trustLevel across BOTH immediate auto-failover AND deferred pending handover
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "UpdateProjectSettings",
+            projectId: "proj-cr",
+            autoFailoverEnabled: true,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cr",
+            threadId: "th-untrusted-imm",
+            role: "worker",
+            origin: "spawned",
+            title: "Untrusted Immediate Auto FO",
+            preferredEngine: "claude",
+            createWorktree: false,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-cr",
+            threadId: "th-untrusted-imm",
+            turnId: "t-u-imm-1",
+            userMessageId: "m-u-imm-1",
+            text: "Immediate untrusted turn",
+            trustLevel: "untrusted",
+          },
+        });
+        h.db.createEngineSession({
+          id: "es-u-imm-1",
+          threadId: "th-untrusted-imm",
+          engine: "claude",
+          acpSessionId: "acp-u-imm-1",
+          generation: 1,
+          syncedThroughSeq: 0,
+          contractVersionInjected: 1,
+          contextVersionInjected: 0,
+          cliVersion: "1.0.0",
+          status: "active",
+          createdAt: h.getClock(),
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "DispatchTurn",
+            projectId: "proj-cr",
+            threadId: "th-untrusted-imm",
+            turnId: "t-u-imm-1",
+            engineSessionId: "es-u-imm-1",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "FailTurn",
+            projectId: "proj-cr",
+            threadId: "th-untrusted-imm",
+            turnId: "t-u-imm-1",
+            errorKind: "QuotaExceededError",
+            errorDetail: "claude 429",
+          },
+        });
+        const immQuotaRes = await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordQuotaFailure",
+            projectId: "proj-cr",
+            threadId: "th-untrusted-imm",
+            engine: "claude",
+            errorDetail: "claude 429",
+            suggestionId: "sug-u-imm",
+            turnId: "t-u-imm-1",
+            cooldownMs: 5_000,
+          },
+        });
+        const immHandoverReq = immQuotaRes.events.find((e) => e.eventType === "TurnRequested");
+        expect(immHandoverReq?.eventType).toBe("TurnRequested");
+        if (immHandoverReq?.eventType === "TurnRequested") {
+          expect(immHandoverReq.payload.turn.trustLevel).toBe("untrusted");
+        }
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "ResetCircuitBreaker",
+            projectId: "proj-cr",
+            engine: "claude",
+            state: "closed",
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cr",
+            threadId: "th-untrusted-fo",
+            role: "worker",
+            origin: "spawned",
+            title: "Untrusted Auto FO",
+            preferredEngine: "claude",
+            createWorktree: false,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-cr",
+            threadId: "th-untrusted-fo",
+            turnId: "t-u-1",
+            userMessageId: "m-u-1",
+            text: "Active untrusted turn",
+            trustLevel: "untrusted",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordQuotaFailure",
+            projectId: "proj-cr",
+            threadId: "th-untrusted-fo",
+            engine: "claude",
+            errorDetail: "claude 429",
+            suggestionId: "sug-u-1",
+            turnId: "t-u-1",
+            cooldownMs: 5_000,
+          },
+        });
+        expect(h.queue.getState().pendingHandoverByThread["th-untrusted-fo"]?.trustLevel).toBe(
+          "untrusted",
+        );
+
+        const untrustedReplayDb = new MainDb(join(h.dir, "main.db"));
+        try {
+          const untrustedReplayed = new CommandQueue({
+            mainDb: untrustedReplayDb,
+            eventSink: new EventSink(untrustedReplayDb),
+          });
+          expect(
+            untrustedReplayed.getState().pendingHandoverByThread["th-untrusted-fo"]?.trustLevel,
+          ).toBe("untrusted");
+          const doneRes = await untrustedReplayed.enqueue({
+            source: "runtime",
+            command: {
+              type: "InterruptTurn",
+              projectId: "proj-cr",
+              threadId: "th-untrusted-fo",
+              turnId: "t-u-1",
+              reason: "quota_interrupted_handover",
+              inflightMessages: [],
+            },
+          });
+          const handoverTurnReq = doneRes.events.find((e) => e.eventType === "TurnRequested");
+          expect(handoverTurnReq?.eventType).toBe("TurnRequested");
+          if (handoverTurnReq?.eventType === "TurnRequested") {
+            expect(handoverTurnReq.payload.turn.trustLevel).toBe("untrusted");
+          }
+        } finally {
+          untrustedReplayDb.close();
+        }
+        h.queue.reloadStateFromDb();
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "ResetCircuitBreaker",
+            projectId: "proj-cr",
+            engine: "claude",
+            state: "closed",
+          },
+        });
+
+        // 3. ResetCircuitBreaker skips adoptingThreads, FlushPendingFailoverHandover resumes after release,
+        //    AND ResetCircuitBreaker re-evaluates cross-project pending handovers without cross-project WS leakage
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "UpdateProjectSettings",
+            projectId: "proj-cr",
+            maxConcurrentWorkers: 4,
+            autoFailoverEnabled: false,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateProject",
+            projectId: "proj-other",
+            repoId: "repo-other",
+            primaryThreadId: "coord-other",
+            name: "Other Project",
+            rootPath: "/tmp/repo-other",
+            defaultBaseBranch: "main",
+            defaultCoordinatorEngine: "claude",
+            defaultWorkerEngine: "codex",
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "UpdateProjectSettings",
+            projectId: "proj-other",
+            autoFailoverEnabled: false,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "BtwRequested",
+            projectId: "proj-other",
+            coordinatorThreadId: "coord-other",
+            workerThreadId: "th-other-ho",
+            chipId: "chip-other-ho",
+            initialTurnId: "t-other-1",
+            initialUserMessageId: "m-other-1",
+            engine: "codex",
+            text: "Open codex while active",
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-cr",
+            threadId: "w-rem-1",
+            turnId: "t-w1-hold",
+            userMessageId: "m-w1-hold",
+            text: "Hold turn while accepting antigravity failover",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordQuotaFailure",
+            projectId: "proj-cr",
+            threadId: "w-rem-1",
+            engine: "claude",
+            errorDetail: "claude 429",
+            suggestionId: "sug-w1-block",
+            cooldownMs: 5_000,
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordQuotaFailure",
+            projectId: "proj-other",
+            threadId: "th-other-ho",
+            engine: "codex",
+            errorDetail: "codex 429",
+            suggestionId: "sug-other-codex",
+            cooldownMs: 5_000,
+          },
+        });
+        // Accept failover toward antigravity on BOTH active threads while antigravity circuit is still closed
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "AcceptFailover",
+            projectId: "proj-cr",
+            suggestionId: "sug-w1-block",
+            targetEngine: "antigravity",
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "AcceptFailover",
+            projectId: "proj-other",
+            suggestionId: "sug-other-codex",
+            targetEngine: "antigravity",
+          },
+        });
+        // Now open antigravity circuit before active turns finish -> pending handovers wait on circuit
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordQuotaFailure",
+            projectId: "proj-other",
+            threadId: "coord-other",
+            engine: "antigravity",
+            errorDetail: "agy 429",
+            suggestionId: "sug-open-agy",
+            cooldownMs: 5_000,
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "InterruptTurn",
+            projectId: "proj-cr",
+            threadId: "w-rem-1",
+            turnId: "t-w1-hold",
+            reason: "agy_circuit_open",
+            inflightMessages: [],
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "InterruptTurn",
+            projectId: "proj-other",
+            threadId: "th-other-ho",
+            turnId: "t-other-1",
+            reason: "agy_circuit_open",
+            inflightMessages: [],
+          },
+        });
+        expect(h.queue.getState().pendingHandoverByThread["w-rem-1"]?.targetEngine).toBe(
+          "antigravity",
+        );
+        expect(h.queue.getState().pendingHandoverByThread["th-other-ho"]?.targetEngine).toBe(
+          "antigravity",
+        );
+
+        // Subscribe BOTH proj-cr and proj-other BEFORE ResetCircuitBreaker so circuit broadcasts and
+        // cross-project btw.updated/handover routing are verified simultaneously!
+        const gwCross = new WsGateway({
+          epoch: "e-cross-iso",
+          mainDb: h.db,
+          commandQueue: h.queue,
+        });
+        const { wsUrl: crossWsUrl } = await gwCross.start();
+        const framesA: ServerFrame[] = [];
+        const framesB: ServerFrame[] = [];
+        let wsCrossA: WebSocket | undefined;
+        let wsCrossB: WebSocket | undefined;
+        let releaseWinner: (() => void) | undefined;
+        const openSubscribedSocket = async (
+          projectId: string,
+          bucket: ServerFrame[],
+        ): Promise<WebSocket> => {
+          const sock = new WebSocket(crossWsUrl);
+          await new Promise<void>((resolve, reject) => {
+            sock.once("open", () => {
+              sock.send(
+                JSON.stringify({
+                  t: "subscribe",
+                  projectId,
+                  liveThreads: [],
+                }),
+              );
+            });
+            sock.on("message", (raw) => {
+              const frame = JSON.parse(String(raw)) as ServerFrame;
+              bucket.push(frame);
+              if (frame.t === "snapshot") {
+                resolve();
+              }
+            });
+            sock.once("error", reject);
+          });
+          return sock;
+        };
+        try {
+          wsCrossA = await openSubscribedSocket("proj-cr", framesA);
+          wsCrossB = await openSubscribedSocket("proj-other", framesB);
+          framesA.length = 0;
+          framesB.length = 0;
+
+          // Reserve Arena winner w-rem-1 BEFORE ResetCircuitBreaker(projectId: "proj-cr", engine: "antigravity")
+          releaseWinner = await h.queue.reserveArenaWinner("proj-cr", "arena-rem", "w-rem-1");
+          await h.queue.enqueue({
+            source: "runtime",
+            command: {
+              type: "ResetCircuitBreaker",
+              projectId: "proj-cr",
+              engine: "antigravity",
+              state: "closed",
+            },
+          });
+
+          const collectDeltaOps = (frames: ServerFrame[]): ProjectionOp[] =>
+            frames
+              .filter((f): f is Extract<ServerFrame, { t: "delta" }> => f.t === "delta")
+              .flatMap((f) => f.ops);
+
+          const deadline = Date.now() + 2_000;
+          while (Date.now() < deadline) {
+            const currentOpsA = collectDeltaOps(framesA);
+            const currentOpsB = collectDeltaOps(framesB);
+            const readyA = currentOpsA.some(
+              (o) =>
+                o.op === "circuit.updated" &&
+                o.circuit.engine === "antigravity" &&
+                o.circuit.state === "closed",
+            );
+            const readyB =
+              currentOpsB.some(
+                (o) =>
+                  o.op === "circuit.updated" &&
+                  o.circuit.engine === "antigravity" &&
+                  o.circuit.state === "closed",
+              ) &&
+              currentOpsB.some(
+                (o) =>
+                  o.op === "btw.updated" &&
+                  o.chip.id === "chip-other-ho" &&
+                  o.chip.status === "running",
+              ) &&
+              currentOpsB.some(
+                (o) =>
+                  o.op === "turn.upserted" &&
+                  o.turn.threadId === "th-other-ho" &&
+                  o.turn.triggerKind === "handover",
+              );
+            if (readyA && readyB) {
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 5));
+          }
+
+          // Commit a follow-up A-side event and wait for wsCrossA to receive it so any earlier leak would already be flushed
+          await h.queue.enqueue({
+            source: "external",
+            command: {
+              type: "CreateThread",
+              projectId: "proj-cr",
+              threadId: "th-proj-a-barrier",
+              role: "worker",
+              origin: "spawned",
+              title: "Proj A Barrier",
+              preferredEngine: "codex",
+              createWorktree: false,
+            },
+          });
+          const barrierDeadline = Date.now() + 2_000;
+          let sawBarrier = false;
+          while (Date.now() < barrierDeadline) {
+            if (
+              collectDeltaOps(framesA).some(
+                (o) => o.op === "thread.upserted" && o.thread.id === "th-proj-a-barrier",
+              )
+            ) {
+              sawBarrier = true;
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 5));
+          }
+          expect(sawBarrier).toBe(true);
+
+          const opsA: ProjectionOp[] = collectDeltaOps(framesA);
+          const opsB: ProjectionOp[] = collectDeltaOps(framesB);
+
+          expect(
+            opsA.some(
+              (o) =>
+                o.op === "circuit.updated" &&
+                o.circuit.engine === "antigravity" &&
+                o.circuit.state === "closed",
+            ),
+          ).toBe(true);
+          expect(
+            opsB.some(
+              (o) =>
+                o.op === "circuit.updated" &&
+                o.circuit.engine === "antigravity" &&
+                o.circuit.state === "closed",
+            ),
+          ).toBe(true);
+
+          // Project B handover ops (thread, turn, message, btw.updated) MUST reach proj-other ONLY
+          expect(
+            opsB.some((o) => o.op === "thread.upserted" && o.thread.id === "th-other-ho"),
+          ).toBe(true);
+          expect(
+            opsB.some(
+              (o) =>
+                o.op === "turn.upserted" &&
+                o.turn.threadId === "th-other-ho" &&
+                o.turn.triggerKind === "handover",
+            ),
+          ).toBe(true);
+          expect(
+            opsB.some((o) => o.op === "message.started" && o.item.threadId === "th-other-ho"),
+          ).toBe(true);
+          expect(
+            opsB.some(
+              (o) =>
+                o.op === "btw.updated" &&
+                o.chip.id === "chip-other-ho" &&
+                o.chip.status === "running",
+            ),
+          ).toBe(true);
+
+          // Project A MUST NOT receive any proj-other thread/turn/message/btw ops
+          expect(
+            opsA.some(
+              (o) =>
+                (o.op === "thread.upserted" && o.thread.id === "th-other-ho") ||
+                (o.op === "turn.upserted" && o.turn.threadId === "th-other-ho") ||
+                (o.op === "message.started" && o.item.threadId === "th-other-ho") ||
+                (o.op === "btw.updated" && o.chip.id === "chip-other-ho"),
+            ),
+          ).toBe(false);
+
+          // Cross-project pending handover in proj-other MUST fire!
+          expect(h.queue.getState().pendingHandoverByThread["th-other-ho"]).toBeUndefined();
+          expect(
+            Object.values(h.queue.getState().turns).some(
+              (t) => t.threadId === "th-other-ho" && t.triggerKind === "handover",
+            ),
+          ).toBe(true);
+          // Reserved Arena winner w-rem-1 MUST NOT start handover while reserved!
+          expect(h.queue.getState().pendingHandoverByThread["w-rem-1"]?.targetEngine).toBe(
+            "antigravity",
+          );
+        } finally {
+          wsCrossA?.close();
+          wsCrossB?.close();
+          await gwCross.close();
+          releaseWinner?.();
+        }
+        // Flushing after release immediately starts the pending handover for w-rem-1
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "FlushPendingFailoverHandover",
+            projectId: "proj-cr",
+            threadId: "w-rem-1",
+          },
+        });
+        expect(h.queue.getState().pendingHandoverByThread["w-rem-1"]).toBeUndefined();
+        expect(
+          Object.values(h.queue.getState().turns).some(
+            (t) => t.threadId === "w-rem-1" && t.triggerKind === "handover",
+          ),
+        ).toBe(true);
+
+        // 4. WsGateway without startArenaHandler MUST reject StartArena (with OR without baseBranch) as UNSUPPORTED
+        const gwNoArena = new WsGateway({
+          epoch: "e-arena-gw",
+          mainDb: h.db,
+          commandQueue: h.queue,
+        });
+        const sentFrames: string[] = [];
+        const callGwCommand = async (cmdId: string, cmdPayload: unknown) => {
+          await (
+            gwNoArena as unknown as {
+              handleClientCommand: (
+                client: {
+                  ws: { readyState: number; send: (s: string) => void };
+                  projectId: string;
+                },
+                commandId: string,
+                payload: unknown,
+              ) => Promise<void>;
+            }
+          ).handleClientCommand(
+            {
+              ws: { readyState: 1, send: (raw) => sentFrames.push(raw) },
+              projectId: "proj-cr",
+            },
+            cmdId,
+            cmdPayload,
+          );
+        };
+        await callGwCommand("cmd-start-arena-unsupported-branch", {
+          type: "StartArena",
+          projectId: "proj-cr",
+          sourceThreadId: "coord-cr",
+          title: "Explicit branch Arena",
+          prompt: "Compare",
+          engines: ["claude", "codex"],
+          baseBranch: "release",
+        });
+        await callGwCommand("cmd-start-arena-unsupported-plain", {
+          type: "StartArena",
+          projectId: "proj-cr",
+          sourceThreadId: "coord-cr",
+          title: "Plain Arena",
+          prompt: "Compare",
+          engines: ["claude", "codex"],
+        });
+        expect(JSON.parse(sentFrames[0] ?? "{}")).toMatchObject({
+          t: "command.error",
+          commandId: "cmd-start-arena-unsupported-branch",
+          code: "UNSUPPORTED",
+        });
+        expect(JSON.parse(sentFrames[1] ?? "{}")).toMatchObject({
+          t: "command.error",
+          commandId: "cmd-start-arena-unsupported-plain",
+          code: "UNSUPPORTED",
+        });
+
+        // 5. Global EngineCircuitUpdated syncs across disconnected Project B reconnect catch-up
+        const liveProjBFrames: Array<Record<string, unknown>> = [];
+        const wsProjB = {
+          readyState: 1,
+          send: (raw: string) => {
+            liveProjBFrames.push(JSON.parse(raw) as Record<string, unknown>);
+          },
+        };
+        const subProjB = {
+          ws: wsProjB,
+          subscribed: false,
+          projectId: "",
+          liveThreads: new Set<string>(),
+          sentOff: new Map<string, number>(),
+          lastSentSeq: 0,
+        };
+        const handleSub = (gw: WsGateway, c: unknown, f: unknown) =>
+          (
+            gw as unknown as {
+              handleSubscribe: (client: unknown, frame: unknown) => void;
+            }
+          ).handleSubscribe(c, f);
+        handleSub(gwNoArena, subProjB, {
+          t: "subscribe",
+          projectId: "proj-other",
+          epoch: "e-arena-gw",
+          liveThreads: [],
+        });
+        const snapProjB = liveProjBFrames.find((f) => f["t"] === "snapshot");
+        const seqBeforeCircuit = Number(snapProjB?.["seq"] ?? 0);
+        // Simulate Project B client disconnected while Project A opens circuit for codex
+        wsProjB.readyState = 3;
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordQuotaFailure",
+            projectId: "proj-cr",
+            threadId: "coord-cr",
+            engine: "codex",
+            errorDetail: "codex circuit open across projects",
+            suggestionId: "sug-cross-sync",
+            cooldownMs: 5_000,
+          },
+        });
+        liveProjBFrames.length = 0;
+        wsProjB.readyState = 1;
+        handleSub(gwNoArena, subProjB, {
+          t: "subscribe",
+          projectId: "proj-other",
+          epoch: "e-arena-gw",
+          lastSeq: seqBeforeCircuit,
+          liveThreads: [],
+        });
+        const catchUpDelta = liveProjBFrames.find((f) => f["t"] === "delta");
+        expect(catchUpDelta).toBeDefined();
+        expect(
+          (
+            catchUpDelta?.["ops"] as Array<{
+              op: string;
+              circuit?: { engine: string; state: string };
+            }>
+          )?.some(
+            (o) =>
+              o.op === "circuit.updated" &&
+              o.circuit?.engine === "codex" &&
+              o.circuit?.state === "open",
+          ),
+        ).toBe(true);
+
+        // 6. SendPrompt with promoteTaskId enforces status === "queued", task not cancelled, and maxConcurrentWorkers
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cr",
+            threadId: "w-promote-src",
+            role: "worker",
+            origin: "spawned",
+            title: "Promote Guard Worker",
+            preferredEngine: "codex",
+            createWorktree: false,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "UpsertTask",
+            projectId: "proj-cr",
+            task: {
+              id: "task-promote-guard",
+              projectId: "proj-cr",
+              title: "Promote Guard",
+              assignedThreadId: "w-promote-src",
+              arenaGroupId: null,
+              status: "cancelled",
+              createdAt: 100,
+              updatedAt: 100,
+            },
+          },
+        });
+        await expect(
+          h.queue.enqueue({
+            source: "runtime",
+            command: {
+              type: "SendPrompt",
+              projectId: "proj-cr",
+              threadId: "w-promote-src",
+              turnId: "t-pg-1",
+              userMessageId: "m-pg-1",
+              text: "Run",
+              promoteTaskId: "task-promote-guard",
+            },
+          }),
+        ).rejects.toMatchObject({ code: "INVALID_STATE" });
+
+        // 7. ForkThread with historical fromSeq resolves checkpoint <= fromSeq (NOT future latestCheckpointRef)
+        const cpSeq1TurnRes = await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-cr",
+            threadId: "w-promote-src",
+            turnId: "t-hist-1",
+            userMessageId: "m-hist-1",
+            text: "First checkpointed turn",
+          },
+        });
+        h.db.createEngineSession({
+          id: "es-hist-1",
+          threadId: "w-promote-src",
+          engine: "codex",
+          acpSessionId: "acp-hist-1",
+          generation: 1,
+          syncedThroughSeq: 0,
+          contractVersionInjected: 1,
+          contextVersionInjected: 1,
+          cliVersion: "1.0.0",
+          status: "active",
+          createdAt: h.getClock(),
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "DispatchTurn",
+            projectId: "proj-cr",
+            threadId: "w-promote-src",
+            turnId: "t-hist-1",
+            engineSessionId: "es-hist-1",
+            startCheckpointRef: null,
+            preambleBlobSha256: null,
+          },
+        });
+        const hist1Done = await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "CompleteTurn",
+            projectId: "proj-cr",
+            threadId: "w-promote-src",
+            turnId: "t-hist-1",
+            endCheckpointRef: "refs/anyprojects/checkpoints/w-promote-src/t-hist-1",
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-cr",
+            threadId: "w-promote-src",
+            turnId: "t-hist-2",
+            userMessageId: "m-hist-2",
+            text: "Second checkpointed turn",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "DispatchTurn",
+            projectId: "proj-cr",
+            threadId: "w-promote-src",
+            turnId: "t-hist-2",
+            engineSessionId: "es-hist-1",
+            startCheckpointRef: null,
+            preambleBlobSha256: null,
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "CompleteTurn",
+            projectId: "proj-cr",
+            threadId: "w-promote-src",
+            turnId: "t-hist-2",
+            endCheckpointRef: "refs/anyprojects/checkpoints/w-promote-src/t-hist-2",
+          },
+        });
+        expect(h.queue.getState().threads["w-promote-src"]?.latestCheckpointRef).toBe(
+          "refs/anyprojects/checkpoints/w-promote-src/t-hist-2",
+        );
+
+        const forkAtTurn1 = await h.queue.enqueueClientCommand("cmd-fork-hist-1", {
+          type: "ForkThread",
+          projectId: "proj-cr",
+          sourceThreadId: "w-promote-src",
+          fromSeq: hist1Done.seq,
+          title: "Fork at Turn 1",
+        });
+        if (forkAtTurn1.command.type === "ForkThread") {
+          expect(
+            forkAtTurn1.state.threads[forkAtTurn1.command.newThreadId]?.latestCheckpointRef,
+          ).toBe("refs/anyprojects/checkpoints/w-promote-src/t-hist-1");
+        }
+        await expect(
+          h.queue.enqueueClientCommand("cmd-fork-before-cp", {
+            type: "ForkThread",
+            projectId: "proj-cr",
+            sourceThreadId: "w-promote-src",
+            fromSeq: cpSeq1TurnRes.seq,
+            title: "Fork Before Any Checkpoint",
+          }),
+        ).rejects.toThrow(/no checkpoint or base commit/i);
+      } finally {
+        h.db.close();
+      }
+    });
+
+    it("clears pending handover on explicit CancelTurn, enforces maxConcurrentWorkers on failover, and validates read-only /btw & historical fork/arena fromSeq", async () => {
+      // 1. Explicit CancelTurn clears pendingHandoverByThread and NEVER emits START_TURN;
+      //    capacity-constrained AcceptFailover defers handover until a slot opens via FlushPendingFailoverHandover
+      const h = await createPowerUxTestHarness(25_000);
+      try {
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateProject",
+            projectId: "proj-cap",
+            name: "Cap",
+            rootPath: "/tmp/cap-repo",
+            repoId: "repo-cap",
+            primaryThreadId: "coord-cap",
+            defaultBaseBranch: "main",
+            defaultCoordinatorEngine: "claude",
+            defaultWorkerEngine: "codex",
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "UpdateProjectSettings",
+            projectId: "proj-cap",
+            maxConcurrentWorkers: 1,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cap",
+            threadId: "w-cancel",
+            title: "Cancel Worker",
+            preferredEngine: "claude",
+            role: "worker",
+            origin: "fork",
+            createWorktree: false,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-cap",
+            threadId: "w-cancel",
+            turnId: "t-cancel-1",
+            userMessageId: "m-cancel-1",
+            text: "Working",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordQuotaFailure",
+            projectId: "proj-cap",
+            threadId: "w-cancel",
+            turnId: "t-cancel-1",
+            engine: "claude",
+            errorDetail: "claude 429",
+            suggestionId: "sug-cancel-1",
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "AcceptFailover",
+            projectId: "proj-cap",
+            suggestionId: "sug-cancel-1",
+            targetEngine: "grok",
+          },
+        });
+        expect(h.queue.getState().pendingHandoverByThread["w-cancel"]?.targetEngine).toBe("grok");
+
+        const cancelRes = await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CancelTurn",
+            projectId: "proj-cap",
+            threadId: "w-cancel",
+            turnId: "t-cancel-1",
+            reason: "user_changed_mind",
+          },
+        });
+        expect(cancelRes.outboxEffects.some((e) => e.effectType === "START_TURN")).toBe(false);
+        expect(h.queue.getState().pendingHandoverByThread["w-cancel"]).toBeUndefined();
+        expect(h.queue.getState().threads["w-cancel"]?.status).toBe("idle");
+
+        // Close circuit for Capacity test (claude was opened above; use codex for worker A)
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "ResetCircuitBreaker",
+            projectId: "proj-cap",
+            engine: "claude",
+            state: "closed",
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cap",
+            threadId: "w-busy",
+            title: "Busy Worker",
+            preferredEngine: "codex",
+            role: "worker",
+            origin: "fork",
+            createWorktree: false,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-cap",
+            threadId: "w-busy",
+            turnId: "t-busy-1",
+            userMessageId: "m-busy-1",
+            text: "Occupying slot 1/1",
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cap",
+            threadId: "w-fo",
+            title: "Failover Worker",
+            preferredEngine: "claude",
+            role: "worker",
+            origin: "fork",
+            createWorktree: false,
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordQuotaFailure",
+            projectId: "proj-cap",
+            threadId: "w-fo",
+            engine: "claude",
+            errorDetail: "claude 429",
+            suggestionId: "sug-cap-1",
+          },
+        });
+        const acceptWhileFull = await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "AcceptFailover",
+            projectId: "proj-cap",
+            suggestionId: "sug-cap-1",
+            targetEngine: "grok",
+          },
+        });
+        expect(acceptWhileFull.outboxEffects.some((e) => e.effectType === "START_TURN")).toBe(
+          false,
+        );
+        expect(h.queue.getState().pendingHandoverByThread["w-fo"]?.targetEngine).toBe("grok");
+        expect(countRunningWorkers(h.queue.getState(), "proj-cap")).toBe(1);
+
+        // Persists across replay while capacity-deferred
+        const capReplayDb = new MainDb(join(h.dir, "main.db"));
+        try {
+          const capReplayed = new CommandQueue({
+            mainDb: capReplayDb,
+            eventSink: new EventSink(capReplayDb),
+          });
+          expect(capReplayed.getState().pendingHandoverByThread["w-fo"]?.targetEngine).toBe("grok");
+        } finally {
+          capReplayDb.close();
+        }
+
+        // Complete Busy Worker -> FlushPendingFailoverHandover dispatches w-fo handover turn
+        h.db.createEngineSession({
+          id: "es-busy-1",
+          threadId: "w-busy",
+          engine: "codex",
+          acpSessionId: "acp-busy-1",
+          generation: 1,
+          syncedThroughSeq: 0,
+          contractVersionInjected: 1,
+          contextVersionInjected: 0,
+          cliVersion: "1.0.0",
+          status: "active",
+          createdAt: h.getClock(),
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "DispatchTurn",
+            projectId: "proj-cap",
+            threadId: "w-busy",
+            turnId: "t-busy-1",
+            engineSessionId: "es-busy-1",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "CompleteTurn",
+            projectId: "proj-cap",
+            threadId: "w-busy",
+            turnId: "t-busy-1",
+          },
+        });
+        const flushed = await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "FlushPendingFailoverHandover",
+            projectId: "proj-cap",
+            threadId: "w-fo",
+          },
+        });
+        expect(flushed.outboxEffects.some((e) => e.effectType === "START_TURN")).toBe(true);
+        expect(h.queue.getState().pendingHandoverByThread["w-fo"]).toBeUndefined();
+        expect(h.queue.getState().threads["w-fo"]?.status).toBe("running");
+
+        // Free slot held by w-fo before subsequent single-slot worker setup
+        const flushedTurnId =
+          Object.values(flushed.state.turns).find(
+            (t) => t.threadId === "w-fo" && t.status === "requested",
+          )?.id ?? "";
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "CancelTurn",
+            projectId: "proj-cap",
+            threadId: "w-fo",
+            turnId: flushedTurnId,
+            reason: "free slot after handover verification",
+          },
+        });
+
+        // 2. Read-only /btw --from rejects when source thread has neither checkpoint nor baseCommit
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cap",
+            threadId: "w-no-cp",
+            title: "No Checkpoint",
+            preferredEngine: "claude",
+            role: "worker",
+            origin: "fork",
+            createWorktree: false,
+          },
+        });
+        await expect(
+          h.queue.enqueueClientCommand("cmd-btw-ro-missing-cp", {
+            type: "BtwRequested",
+            projectId: "proj-cap",
+            coordinatorThreadId: "coord-cap",
+            fromThreadId: "w-no-cp",
+            text: "Read missing state",
+            readOnly: true,
+          }),
+        ).rejects.toThrow(/no checkpoint or base commit/i);
+
+        // 3. ForkThread with fromSeq resolves ThreadCreated.latestCheckpointRef, and rejects missing commits when primary repo exists;
+        //    StartArena with fromSeq resolves <= fromSeq or rejects when missing.
+        const forkedSrc = await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "ForkThread",
+            projectId: "proj-cap",
+            sourceThreadId: "coord-cap",
+            newThreadId: "w-with-created-cp",
+            fromCommit: "commit-created-1",
+            engine: "claude",
+            title: "Forked with created cp",
+          },
+        });
+        const forkAtCreatedSeq = await h.queue.enqueueClientCommand("cmd-fork-created-cp", {
+          type: "ForkThread",
+          projectId: "proj-cap",
+          sourceThreadId: "w-with-created-cp",
+          fromSeq: forkedSrc.seq,
+          title: "Fork from ThreadCreated cp",
+        });
+        if (forkAtCreatedSeq.command.type === "ForkThread") {
+          expect(
+            forkAtCreatedSeq.state.threads[forkAtCreatedSeq.command.newThreadId]
+              ?.latestCheckpointRef,
+          ).toBe("commit-created-1");
+        }
+
+        await expect(
+          h.queue.enqueueClientCommand("cmd-fork-missing-cp", {
+            type: "ForkThread",
+            projectId: "proj-cap",
+            sourceThreadId: "w-no-cp",
+            fromSeq: forkedSrc.seq,
+            title: "Fork without cp must reject",
+          }),
+        ).rejects.toThrow(/no checkpoint or base commit/i);
+
+        await expect(
+          h.queue.enqueueClientCommand("cmd-arena-missing-cp", {
+            type: "StartArena",
+            projectId: "proj-cap",
+            sourceThreadId: "w-no-cp",
+            fromSeq: forkedSrc.seq,
+            title: "Arena without cp must reject",
+            prompt: "Run",
+            engines: ["claude"],
+          }),
+        ).rejects.toThrow(/no checkpoint or base commit/i);
+
+        // 4. Duplicate AcceptFailover commandId returns duplicate=true via saved receipt instead of INVALID_STATE;
+        //    capacity-deferred AcceptFailover after an untrusted turn persists trustLevel across SQLite replay;
+        //    WorktreeCreated baseCommit is eligible only when recorded at or before fromSeq.
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "UpdateProjectSettings",
+            projectId: "proj-cap",
+            maxConcurrentWorkers: 1,
+            autoFailoverEnabled: false,
+          },
+        });
+
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cap",
+            threadId: "w-trusted-then-untrusted",
+            title: "Mixed Trust",
+            preferredEngine: "claude",
+            role: "worker",
+            origin: "fork",
+            createWorktree: false,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-cap",
+            threadId: "w-trusted-then-untrusted",
+            turnId: "t-mix-trusted",
+            userMessageId: "m-mix-trusted",
+            text: "Trusted turn",
+            trustLevel: "trusted",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordQuotaFailure",
+            projectId: "proj-cap",
+            threadId: "w-trusted-then-untrusted",
+            turnId: "t-mix-trusted",
+            engine: "claude",
+            errorDetail: "claude 429",
+            suggestionId: "sug-mix-1",
+            cooldownMs: 5_000,
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "FailTurn",
+            projectId: "proj-cap",
+            threadId: "w-trusted-then-untrusted",
+            turnId: "t-mix-trusted",
+            errorKind: "QuotaExceededError",
+            errorDetail: "429",
+          },
+        });
+        // Later completed untrusted turn makes resolveFailoverTrustLevel -> "untrusted"
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-cap",
+            threadId: "w-trusted-then-untrusted",
+            turnId: "t-mix-untrusted",
+            userMessageId: "m-mix-untrusted",
+            text: "Untrusted turn",
+            trustLevel: "untrusted",
+          },
+        });
+        h.db.createEngineSession({
+          id: "es-mix-untrusted",
+          threadId: "w-trusted-then-untrusted",
+          engine: "claude",
+          acpSessionId: "acp-mix-u",
+          generation: 1,
+          syncedThroughSeq: 0,
+          contractVersionInjected: 1,
+          contextVersionInjected: 0,
+          cliVersion: "1.0.0",
+          status: "active",
+          createdAt: h.getClock(),
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "DispatchTurn",
+            projectId: "proj-cap",
+            threadId: "w-trusted-then-untrusted",
+            turnId: "t-mix-untrusted",
+            engineSessionId: "es-mix-untrusted",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "CompleteTurn",
+            projectId: "proj-cap",
+            threadId: "w-trusted-then-untrusted",
+            turnId: "t-mix-untrusted",
+          },
+        });
+
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cap",
+            threadId: "w-occupy-1",
+            title: "Occupy Cap",
+            preferredEngine: "codex",
+            role: "worker",
+            origin: "fork",
+            createWorktree: false,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-cap",
+            threadId: "w-occupy-1",
+            turnId: "t-occupy-1",
+            userMessageId: "m-occupy-1",
+            text: "Occupy slot",
+          },
+        });
+
+        const acceptAckFirst = await h.queue.enqueueClientCommand("cmd-accept-retry", {
+          type: "AcceptFailover",
+          projectId: "proj-cap",
+          suggestionId: "sug-mix-1",
+          targetEngine: "grok",
+        });
+        expect(acceptAckFirst.duplicate).toBe(false);
+        expect(
+          acceptAckFirst.state.pendingHandoverByThread["w-trusted-then-untrusted"]?.trustLevel,
+        ).toBe("untrusted");
+        // Retry with the same commandId MUST ACK as duplicate instead of throwing INVALID_STATE!
+        const acceptAckRetry = await h.queue.enqueueClientCommand("cmd-accept-retry", {
+          type: "AcceptFailover",
+          projectId: "proj-cap",
+          suggestionId: "sug-mix-1",
+          targetEngine: "grok",
+        });
+        expect(acceptAckRetry.duplicate).toBe(true);
+
+        // Reload DB -> persisted trustLevel on FailoverResolved keeps "untrusted"!
+        const mixReplayDb = new MainDb(join(h.dir, "main.db"));
+        try {
+          const mixReplayed = new CommandQueue({
+            mainDb: mixReplayDb,
+            eventSink: new EventSink(mixReplayDb),
+          });
+          expect(
+            mixReplayed.getState().pendingHandoverByThread["w-trusted-then-untrusted"]?.trustLevel,
+          ).toBe("untrusted");
+        } finally {
+          mixReplayDb.close();
+        }
+
+        // Guarded ResetCircuitBreaker half_open rejects mismatched consecutiveQuotaErrors OR premature cooldownUntil
+        const openedClaude = h.queue.getState().engineCircuits.claude;
+        const mismatchGen = await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "ResetCircuitBreaker",
+            projectId: "proj-cap",
+            engine: "claude",
+            state: "half_open",
+            expectedOpenedAt: openedClaude?.openedAt ?? 0,
+            expectedConsecutiveQuotaErrors: (openedClaude?.consecutiveQuotaErrors ?? 0) + 99,
+          },
+        });
+        expect(mismatchGen.events).toHaveLength(0);
+        const prematureHalfOpen = await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "ResetCircuitBreaker",
+            projectId: "proj-cap",
+            engine: "claude",
+            state: "half_open",
+            expectedOpenedAt: openedClaude?.openedAt ?? 0,
+            expectedConsecutiveQuotaErrors: openedClaude?.consecutiveQuotaErrors ?? 1,
+          },
+        });
+        expect(prematureHalfOpen.events).toHaveLength(0);
+        h.advanceClock(6_000);
+        const readyHalfOpen = await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "ResetCircuitBreaker",
+            projectId: "proj-cap",
+            engine: "claude",
+            state: "half_open",
+            expectedOpenedAt: openedClaude?.openedAt ?? 0,
+            expectedConsecutiveQuotaErrors: openedClaude?.consecutiveQuotaErrors ?? 1,
+          },
+        });
+        expect(readyHalfOpen.state.engineCircuits.claude?.state).toBe("half_open");
+
+        // Queued /btw persists pending_worker_launches atomically inside beforeCommitHook
+        const queuedBtwRes = await h.queue.enqueueClientCommand("cmd-btw-queued-atomic", {
+          type: "BtwRequested",
+          projectId: "proj-cap",
+          coordinatorThreadId: "coord-cap",
+          text: "Queued /btw task",
+        });
+        expect(
+          h.db
+            .listPendingWorkerLaunches()
+            .some(
+              (r) =>
+                r.workerThreadId ===
+                (queuedBtwRes.command.type === "BtwRequested"
+                  ? queuedBtwRes.command.workerThreadId
+                  : ""),
+            ),
+        ).toBe(true);
+
+        // WorktreeCreated recorded AFTER seqAfterCreate is ignored for fromSeq=seqAfterCreate, and used at seqAfterWt
+        const createdAfter = await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cap",
+            threadId: "w-wt-seq",
+            title: "Worktree seq test",
+            preferredEngine: "codex",
+            role: "worker",
+            origin: "fork",
+            createWorktree: false,
+          },
+        });
+        const seqBeforeWt = createdAfter.seq;
+        const wtRecRes = await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordWorktreeCreated",
+            projectId: "proj-cap",
+            worktree: {
+              threadId: "w-wt-seq",
+              repoId: "repo-cap",
+              worktreePath: "/tmp/wt-seq",
+              branchName: "ap/wt-seq",
+              baseBranch: "main",
+              baseCommit: "wt-base-commit-1",
+            },
+          },
+        });
+        await expect(
+          h.queue.enqueueClientCommand("cmd-fork-before-wt", {
+            type: "ForkThread",
+            projectId: "proj-cap",
+            sourceThreadId: "w-wt-seq",
+            fromSeq: seqBeforeWt,
+            title: "Must reject pre-worktree seq",
+          }),
+        ).rejects.toThrow(/no checkpoint or base commit/i);
+        const forkAtWt = await h.queue.enqueueClientCommand("cmd-fork-at-wt", {
+          type: "ForkThread",
+          projectId: "proj-cap",
+          sourceThreadId: "w-wt-seq",
+          fromSeq: wtRecRes.seq,
+          title: "Uses worktree baseCommit at seq",
+        });
+        expect(
+          forkAtWt.command.type === "ForkThread"
+            ? forkAtWt.state.threads[forkAtWt.command.newThreadId]?.latestCheckpointRef
+            : null,
+        ).toBe("wt-base-commit-1");
+      } finally {
+        h.db.close();
+      }
+    });
+
+    it("enforces archived SendPrompt rejection, RecordWorkerFinished handover slot reuse, shutdown preservePendingHandover, taskless read-only /btw promotion, and reminder BTW chip sync", async () => {
+      const h = await createPowerUxTestHarness();
+      try {
+        // 1. SendPrompt rejects archived threads regardless of promoteTaskId
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateProject",
+            projectId: "proj-arch-send",
+            repoId: "repo-arch-send",
+            primaryThreadId: "coord-arch-send",
+            name: "ArchSend",
+            rootPath: "/tmp/arch-send-repo",
+            defaultBaseBranch: "main",
+            defaultCoordinatorEngine: "claude",
+            defaultWorkerEngine: "codex",
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "StartArena",
+            projectId: "proj-arch-send",
+            arenaGroupId: "arena-arch-send",
+            sourceThreadId: "coord-arch-send",
+            sourceSeq: 1,
+            title: "Archived Worker Arena",
+            prompt: "Build",
+            baseCommit: "abc1234",
+            contextVersion: 1,
+            engines: ["codex", "claude"],
+            workerThreadIds: ["w-archived-send", "w-archived-send-2"],
+            initialTurnIds: ["t-arch-init-1", "t-arch-init-2"],
+            initialUserMessageIds: ["m-arch-init-1", "m-arch-init-2"],
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "DiscardArena",
+            projectId: "proj-arch-send",
+            arenaGroupId: "arena-arch-send",
+          },
+        });
+        expect(h.queue.getState().threads["w-archived-send"]?.status).toBe("archived");
+        await expect(
+          h.queue.enqueue({
+            source: "external",
+            command: {
+              type: "SendPrompt",
+              projectId: "proj-arch-send",
+              threadId: "w-archived-send",
+              turnId: "t-arch-send-1",
+              userMessageId: "m-arch-send-1",
+              text: "Should reject",
+            },
+          }),
+        ).rejects.toThrow(/archived/i);
+        await expect(
+          h.queue.enqueue({
+            source: "external",
+            command: {
+              type: "SendPrompt",
+              projectId: "proj-arch-send",
+              threadId: "w-archived-send",
+              turnId: "t-arch-send-2",
+              userMessageId: "m-arch-send-2",
+              text: "Should reject with promoteTaskId",
+              promoteTaskId: "task-arch-send",
+            },
+          }),
+        ).rejects.toThrow(/archived/i);
+
+        // 2. Fresh single-slot project for handover slot reuse, shutdown preservation, taskless /btw, and reminder sync
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateProject",
+            projectId: "proj-run7",
+            repoId: "repo-run7",
+            primaryThreadId: "coord-run7",
+            name: "Run7",
+            rootPath: "/tmp/run7-repo",
+            defaultBaseBranch: "main",
+            defaultCoordinatorEngine: "claude",
+            defaultWorkerEngine: "codex",
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "UpdateProjectSettings",
+            projectId: "proj-run7",
+            maxConcurrentWorkers: 1,
+            autoFailoverEnabled: false,
+          },
+        });
+
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-run7",
+            threadId: "w-fin-ho",
+            title: "Finished With Pending Handover",
+            preferredEngine: "codex",
+            role: "worker",
+            origin: "fork",
+            createWorktree: false,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-run7",
+            threadId: "w-fin-ho",
+            turnId: "t-fin-ho-1",
+            userMessageId: "m-fin-ho-1",
+            text: "Will finish then failover",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordQuotaFailure",
+            projectId: "proj-run7",
+            threadId: "w-fin-ho",
+            turnId: "t-fin-ho-1",
+            engine: "codex",
+            errorDetail: "codex 429",
+            suggestionId: "sug-fin-ho",
+            cooldownMs: 5_000,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "AcceptFailover",
+            projectId: "proj-run7",
+            suggestionId: "sug-fin-ho",
+            targetEngine: "grok",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordWorkerFinished",
+            projectId: "proj-run7",
+            workerThreadId: "w-fin-ho",
+            turnId: "t-fin-ho-1",
+            status: "done",
+            summary: "Done before turn ends",
+          },
+        });
+        expect(h.queue.getState().threads["w-fin-ho"]?.status).toBe("completed");
+        h.db.createEngineSession({
+          id: "es-fin-ho",
+          threadId: "w-fin-ho",
+          engine: "codex",
+          acpSessionId: "acp-fin-ho",
+          generation: 1,
+          syncedThroughSeq: 0,
+          contractVersionInjected: 1,
+          contextVersionInjected: 0,
+          cliVersion: "1.0.0",
+          status: "active",
+          createdAt: h.getClock(),
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "DispatchTurn",
+            projectId: "proj-run7",
+            threadId: "w-fin-ho",
+            turnId: "t-fin-ho-1",
+            engineSessionId: "es-fin-ho",
+          },
+        });
+        const finishHandoverRes = await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "CompleteTurn",
+            projectId: "proj-run7",
+            threadId: "w-fin-ho",
+            turnId: "t-fin-ho-1",
+          },
+        });
+        expect(finishHandoverRes.outboxEffects.some((e) => e.effectType === "START_TURN")).toBe(
+          true,
+        );
+
+        // preservePendingHandover on shutdown InterruptTurn leaves pendingHandoverByThread intact
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "ResetCircuitBreaker",
+            projectId: "proj-run7",
+            engine: "codex",
+            state: "closed",
+          },
+        });
+        const handoverTurnFin = Object.values(h.queue.getState().turns).find(
+          (t) => t.threadId === "w-fin-ho" && t.triggerKind === "handover",
+        );
+        expect(handoverTurnFin).toBeDefined();
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordQuotaFailure",
+            projectId: "proj-run7",
+            threadId: "w-fin-ho",
+            turnId: handoverTurnFin?.id ?? "",
+            engine: "grok",
+            errorDetail: "grok 429",
+            suggestionId: "sug-shut-preserve",
+            cooldownMs: 5_000,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "AcceptFailover",
+            projectId: "proj-run7",
+            suggestionId: "sug-shut-preserve",
+            targetEngine: "codex",
+          },
+        });
+        const shutdownInt = await h.queue.enqueue({
+          source: "shutdown",
+          command: {
+            type: "InterruptTurn",
+            projectId: "proj-run7",
+            threadId: "w-fin-ho",
+            turnId: handoverTurnFin?.id ?? "",
+            reason: "graceful_shutdown",
+            preservePendingHandover: true,
+            inflightMessages: [],
+          },
+        });
+        expect(shutdownInt.outboxEffects.some((e) => e.effectType === "START_TURN")).toBe(false);
+        expect(shutdownInt.state.pendingHandoverByThread["w-fin-ho"]?.targetEngine).toBe("codex");
+
+        // BTW chip status tracks ScheduleReminder -> CancelReminder -> ScheduleReminder -> TriggerDueReminder,
+        // and taskless read-only /btw queued worker promotes cleanly once slot is free!
+        const roBtwBusy = await h.queue.enqueueClientCommand("cmd-ro-btw-rem", {
+          type: "BtwRequested",
+          projectId: "proj-run7",
+          coordinatorThreadId: "coord-run7",
+          text: "Read-only /btw queued while busy",
+          readOnly: true,
+        });
+        const roBtwId =
+          roBtwBusy.command.type === "BtwRequested" ? roBtwBusy.command.workerThreadId : "";
+        expect(roBtwBusy.state.threads[roBtwId]?.status).toBe("running");
+
+        const queuedRoBtw = await h.queue.enqueueClientCommand("cmd-ro-btw-q", {
+          type: "BtwRequested",
+          projectId: "proj-run7",
+          coordinatorThreadId: "coord-run7",
+          text: "Taskless queued ro /btw",
+          readOnly: true,
+        });
+        const queuedRoId =
+          queuedRoBtw.command.type === "BtwRequested" ? queuedRoBtw.command.workerThreadId : "";
+        expect(queuedRoBtw.state.threads[queuedRoId]?.status).toBe("queued");
+
+        // While roBtwId is still running (1/1), taskless promoteQueued rejects with THREAD_BUSY
+        await expect(
+          h.queue.enqueue({
+            source: "runtime",
+            command: {
+              type: "SendPrompt",
+              projectId: "proj-run7",
+              threadId: queuedRoId,
+              turnId: "t-ro-q-busy",
+              userMessageId: "m-ro-q-busy",
+              text: "Taskless queued ro /btw",
+              promoteQueued: true,
+            },
+          }),
+        ).rejects.toThrow(/maxConcurrentWorkers/);
+
+        // Interrupt roBtwId, then promote queuedRoId WITHOUT promoteTaskId -> succeeds!
+        const roFirstTurn =
+          roBtwBusy.command.type === "BtwRequested" ? roBtwBusy.command.initialTurnId : "";
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "InterruptTurn",
+            projectId: "proj-run7",
+            threadId: roBtwId,
+            turnId: roFirstTurn,
+            reason: "done",
+            inflightMessages: [],
+          },
+        });
+        const promotedRo = await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-run7",
+            threadId: queuedRoId,
+            turnId: "t-ro-q-ok",
+            userMessageId: "m-ro-q-ok",
+            text: "Taskless queued ro /btw",
+            promoteQueued: true,
+          },
+        });
+        expect(promotedRo.state.threads[queuedRoId]?.status).toBe("running");
+
+        // Verify BTW chip status sync on ScheduleReminder / CancelReminder / TriggerDueReminder
+        const btwChipForRo = Object.values(promotedRo.state.btwChips).find(
+          (c) => c.workerThreadId === roBtwId,
+        );
+        expect(btwChipForRo).toBeDefined();
+        const schedRes = await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "ScheduleReminder",
+            projectId: "proj-run7",
+            threadId: roBtwId,
+            remindAt: h.getClock() + 1_000,
+            note: "Wake ro",
+          },
+        });
+        expect(schedRes.state.btwChips[btwChipForRo?.id ?? ""]?.status).toBe("reminded");
+        const cancelRemRes = await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CancelReminder",
+            projectId: "proj-run7",
+            threadId: roBtwId,
+          },
+        });
+        expect(cancelRemRes.state.btwChips[btwChipForRo?.id ?? ""]?.status).toBe("idle");
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "ScheduleReminder",
+            projectId: "proj-run7",
+            threadId: roBtwId,
+            remindAt: h.getClock() + 500,
+            note: "Wake ro 2",
+          },
+        });
+        const trigRes = await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "TriggerDueReminder",
+            projectId: "proj-run7",
+            threadId: roBtwId,
+            inboxItemId: "inbox-wake-ro",
+            triggeredAt: h.getClock() + 600,
+          },
+        });
+        expect(trigRes.state.btwChips[btwChipForRo?.id ?? ""]?.status).toBe("idle");
+      } finally {
+        h.db.close();
+      }
+    });
+
+    it("re-checks reminder expiry on queue wall-clock, omits post-fromSeq fork summaries, restricts non-promotion SendPrompt on awaiting/queued threads, and resolves TurnDispatched checkpoints", async () => {
+      const h = await createPowerUxTestHarness(50_000);
+      try {
+        // 1. ReminderScheduler re-checks due reminders on queue clock when clock steps backward mid-loop
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cr",
+            threadId: "w-clk-1",
+            role: "worker",
+            origin: "spawned",
+            title: "Clock Worker 1",
+            preferredEngine: "codex",
+            createWorktree: false,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cr",
+            threadId: "w-clk-2",
+            role: "worker",
+            origin: "spawned",
+            title: "Clock Worker 2",
+            preferredEngine: "codex",
+            createWorktree: false,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "ScheduleReminder",
+            projectId: "proj-cr",
+            threadId: "w-clk-1",
+            remindAt: 50_100,
+            note: "First due",
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "ScheduleReminder",
+            projectId: "proj-cr",
+            threadId: "w-clk-2",
+            remindAt: 50_200,
+            note: "Second due later",
+          },
+        });
+        h.advanceClock(300); // 50_300
+        const clockScheduler = new ReminderScheduler({
+          commandQueue: h.queue,
+          now: h.getClock,
+          onReminderTriggered: () => {
+            if (h.getClock() > 50_150) {
+              h.advanceClock(-150); // step clock back to 50_150 < 50_200
+            }
+          },
+        });
+        const firedIds = await clockScheduler.evaluateDueReminders();
+        clockScheduler.close();
+        expect(firedIds).toEqual(["w-clk-1"]);
+        expect(h.queue.getState().threads["w-clk-2"]?.status).toBe("reminded");
+        expect(h.queue.getState().threads["w-clk-2"]?.remindAt).toBe(50_200);
+
+        // 2. resolveThreadCheckpointAtSeq resolves TurnDispatched startCheckpointRef, and historical
+        //    ForkThread with fromSeq omits newer source latestCheckpointSummary while live fork keeps it
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordWorktreeCreated",
+            projectId: "proj-cr",
+            worktree: {
+              threadId: "w-clk-1",
+              repoId: "repo-cr",
+              worktreePath: "/tmp/wt-clk-1",
+              branchName: "ap/clk-1",
+              baseBranch: "main",
+              baseCommit: "wt-base-clk-1",
+            },
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-cr",
+            threadId: "w-clk-1",
+            turnId: "t-clk-disp",
+            userMessageId: "m-clk-disp",
+            text: "Dispatch with start checkpoint",
+          },
+        });
+        h.db.createEngineSession({
+          id: "es-clk-disp",
+          threadId: "w-clk-1",
+          engine: "codex",
+          acpSessionId: "acp-clk-disp",
+          generation: 1,
+          syncedThroughSeq: 0,
+          contractVersionInjected: 1,
+          contextVersionInjected: 0,
+          cliVersion: "1.0.0",
+          status: "active",
+          createdAt: h.getClock(),
+        });
+        const dispRes = await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "DispatchTurn",
+            projectId: "proj-cr",
+            threadId: "w-clk-1",
+            turnId: "t-clk-disp",
+            engineSessionId: "es-clk-disp",
+            startCheckpointRef: "refs/anyprojects/checkpoints/w-clk-1/start-disp",
+          },
+        });
+        const dispSeq = dispRes.seq;
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "CompleteTurn",
+            projectId: "proj-cr",
+            threadId: "w-clk-1",
+            turnId: "t-clk-disp",
+            endCheckpointRef: "refs/anyprojects/checkpoints/w-clk-1/end-disp",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordWorkerCheckpoint",
+            projectId: "proj-cr",
+            workerThreadId: "w-clk-1",
+            summary: "Later post-fromSeq summary",
+            nextSteps: "Continue",
+          },
+        });
+        expect(h.db.resolveThreadCheckpointAtSeq("proj-cr", "w-clk-1", dispSeq)).toBe(
+          "refs/anyprojects/checkpoints/w-clk-1/start-disp",
+        );
+
+        const histFork = await h.queue.enqueueClientCommand("cmd-hist-fork-sum", {
+          type: "ForkThread",
+          projectId: "proj-cr",
+          sourceThreadId: "w-clk-1",
+          fromSeq: dispSeq,
+          title: "Historical fork omits newer summary",
+        });
+        const histForkId =
+          histFork.command.type === "ForkThread" ? histFork.command.newThreadId : "";
+        expect(histFork.state.threads[histForkId]?.latestCheckpointRef).toBe(
+          "refs/anyprojects/checkpoints/w-clk-1/start-disp",
+        );
+        expect(histFork.state.threads[histForkId]?.latestCheckpointSummary).toBeNull();
+
+        const liveFork = await h.queue.enqueueClientCommand("cmd-live-fork-sum", {
+          type: "ForkThread",
+          projectId: "proj-cr",
+          sourceThreadId: "w-clk-1",
+          title: "Live fork retains latest summary",
+        });
+        const liveForkId =
+          liveFork.command.type === "ForkThread" ? liveFork.command.newThreadId : "";
+        expect(liveFork.state.threads[liveForkId]?.latestCheckpointSummary).toBe(
+          "Later post-fromSeq summary",
+        );
+
+        // 3. Non-promotion SendPrompt rejects awaiting_permission threads AND queued workers when at capacity
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "UpdateProjectSettings",
+            projectId: "proj-cr",
+            maxConcurrentWorkers: 1,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-cr",
+            threadId: "w-clk-2",
+            turnId: "t-fill-slot",
+            userMessageId: "m-fill-slot",
+            text: "Occupy single worker slot",
+          },
+        });
+        const qBtw = await h.queue.enqueueClientCommand("cmd-q-nonpromo", {
+          type: "BtwRequested",
+          projectId: "proj-cr",
+          coordinatorThreadId: "coord-cr",
+          text: "Queued worker for non-promotion guard",
+        });
+        const qWorkerId = qBtw.command.type === "BtwRequested" ? qBtw.command.workerThreadId : "";
+        expect(qBtw.state.threads[qWorkerId]?.status).toBe("queued");
+        await expect(
+          h.queue.enqueue({
+            source: "external",
+            command: {
+              type: "SendPrompt",
+              projectId: "proj-cr",
+              threadId: qWorkerId,
+              turnId: "t-q-bypass",
+              userMessageId: "m-q-bypass",
+              text: "Must reject non-promotion while at capacity",
+            },
+          }),
+        ).rejects.toThrow(/maxConcurrentWorkers/);
+
+        // Interrupt w-clk-2 to free slot, complete qWorkerId later, and test untrusted arena awaiting_permission guard
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "InterruptTurn",
+            projectId: "proj-cr",
+            threadId: "w-clk-2",
+            turnId: "t-fill-slot",
+            reason: "done",
+            inflightMessages: [],
+          },
+        });
+        const untrustedArena = await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "StartArena",
+            projectId: "proj-cr",
+            arenaGroupId: "arena-await-guard",
+            sourceThreadId: "coord-cr",
+            sourceSeq: 1,
+            title: "Untrusted guard arena",
+            prompt: "Compare safely",
+            baseCommit: "abc1234",
+            contextVersion: 1,
+            engines: ["codex", "claude"],
+            workerThreadIds: ["w-await-1", "w-await-2"],
+            initialTurnIds: ["t-await-1", "t-await-2"],
+            initialUserMessageIds: ["m-await-1", "m-await-2"],
+            trustLevel: "untrusted",
+          },
+        });
+        expect(untrustedArena.state.threads["w-await-1"]?.status).toBe("awaiting_permission");
+        await expect(
+          h.queue.enqueue({
+            source: "external",
+            command: {
+              type: "SendPrompt",
+              projectId: "proj-cr",
+              threadId: "w-await-1",
+              turnId: "t-await-bypass",
+              userMessageId: "m-await-bypass",
+              text: "Must not bypass pending startup approval",
+            },
+          }),
+        ).rejects.toThrow(/awaiting permission/);
+      } finally {
+        h.db.close();
+      }
+    });
+
+    it("enforces readOnly worktree boundary checks and preserves explicit trustLevel on failover suggestions across DB readback", async () => {
+      // 1. readOnly worker permission policy checks
+      expect(
+        evaluatePermissionPolicy({
+          role: "worker",
+          readOnly: true,
+          toolName: "Read",
+          toolKind: "read",
+          rawInput: { path: "/etc/passwd" },
+          worktreePath: "/tmp/wt-ro",
+        }),
+      ).toBe("escalate");
+      expect(
+        evaluatePermissionPolicy({
+          role: "worker",
+          readOnly: true,
+          toolName: "Read",
+          toolKind: "read",
+          rawInput: { path: "/tmp/wt-ro/src/a.ts" },
+          worktreePath: "/tmp/wt-ro",
+        }),
+      ).toBe("auto_allow");
+      expect(
+        evaluatePermissionPolicy({
+          role: "worker",
+          readOnly: true,
+          toolName: "Edit",
+          toolKind: "edit",
+          rawInput: { path: "/tmp/wt-ro/src/a.ts" },
+          worktreePath: "/tmp/wt-ro",
+        }),
+      ).toBe("deny_coordinator");
+
+      // 2. MainDb.listFailoverSuggestions preserves both explicit "trusted" and "untrusted"
+      const h = await createPowerUxTestHarness(60_000);
+      try {
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cr",
+            threadId: "w-sugg-trusted",
+            role: "worker",
+            origin: "spawned",
+            title: "Trusted suggestion worker",
+            preferredEngine: "claude",
+            createWorktree: false,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-cr",
+            threadId: "w-sugg-trusted",
+            turnId: "t-sugg-trusted",
+            userMessageId: "m-sugg-trusted",
+            text: "Trusted work",
+            trustLevel: "trusted",
+          },
+        });
+        h.sink.commit({
+          commandId: "cmd-sugg-trusted-explicit",
+          commandType: "RecordQuotaFailure",
+          projectId: "proj-cr",
+          now: 60_100,
+          outboxEffects: [],
+          events: [
+            {
+              eventId: "ev-sugg-trusted-explicit",
+              projectId: "proj-cr",
+              repoId: null,
+              aggregateKind: "failover",
+              aggregateId: "sugg-trusted-db",
+              eventType: "FailoverSuggested",
+              eventVersion: 1,
+              commandId: "cmd-sugg-trusted-explicit",
+              createdAt: 60_100,
+              payload: {
+                suggestion: {
+                  id: "sugg-trusted-db",
+                  projectId: "proj-cr",
+                  threadId: "w-sugg-trusted",
+                  failedEngine: "claude",
+                  suggestedEngine: "codex",
+                  reason: "Explicit trusted suggestion",
+                  status: "pending",
+                  trustLevel: "trusted",
+                  createdAt: 60_100,
+                  resolvedAt: null,
+                },
+              },
+            },
+          ],
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordQuotaFailure",
+            projectId: "proj-cr",
+            threadId: "w-sugg-trusted",
+            engine: "claude",
+            errorDetail: "HTTP 429 quota exceeded",
+            suggestionId: "sugg-omitted-db",
+            cooldownMs: 60_000,
+          },
+        });
+
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cr",
+            threadId: "w-sugg-untrusted",
+            role: "worker",
+            origin: "spawned",
+            title: "Untrusted suggestion worker",
+            preferredEngine: "codex",
+            createWorktree: false,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-cr",
+            threadId: "w-sugg-untrusted",
+            turnId: "t-sugg-untrusted",
+            userMessageId: "m-sugg-untrusted",
+            text: "Untrusted work",
+            trustLevel: "untrusted",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordQuotaFailure",
+            projectId: "proj-cr",
+            threadId: "w-sugg-untrusted",
+            engine: "codex",
+            errorDetail: "HTTP 429 quota exceeded",
+            suggestionId: "sugg-untrusted-db",
+            cooldownMs: 60_000,
+          },
+        });
+
+        const suggestions = h.db.listFailoverSuggestions("proj-cr");
+        const trustedRow = suggestions.find((s) => s.id === "sugg-trusted-db");
+        const omittedRow = suggestions.find((s) => s.id === "sugg-omitted-db");
+        const untrustedRow = suggestions.find((s) => s.id === "sugg-untrusted-db");
+        expect(trustedRow?.trustLevel).toBe("trusted");
+        expect(omittedRow).toBeDefined();
+        expect(omittedRow?.trustLevel).toBeUndefined();
+        expect(untrustedRow?.trustLevel).toBe("untrusted");
+      } finally {
+        h.db.close();
+      }
+    });
+
+    it("covers Run-11 regressions: queue commandId reservation, zero-delta reconnect cursor, btw_chips reminder sync, and repo-scoped checkpoint lookup", async () => {
+      const h = await createPowerUxTestHarness(70_000);
+      try {
+        // #1 Queue-wide commandId reservation blocks conflicting commands until released
+        const reservation = await h.queue.reserveCommandId(
+          "cmd-reserved-shared",
+          "FinalizeArenaAdoption",
+          "proj-cr:arena-res:w-res-1",
+          () => false,
+        );
+        try {
+          await expect(
+            h.queue.enqueue({
+              commandId: "cmd-reserved-shared",
+              source: "external",
+              command: {
+                type: "CreateThread",
+                projectId: "proj-cr",
+                threadId: "th-conflict-res",
+                role: "worker",
+                origin: "spawned",
+                title: "Must reject",
+                preferredEngine: "codex",
+                createWorktree: false,
+              },
+            }),
+          ).rejects.toThrow(/reserved/i);
+        } finally {
+          reservation.release();
+        }
+        await h.queue.enqueue({
+          commandId: "cmd-reserved-shared",
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cr",
+            threadId: "th-after-release",
+            role: "worker",
+            origin: "spawned",
+            title: "Allowed after release",
+            preferredEngine: "codex",
+            createWorktree: false,
+          },
+        });
+        expect(h.queue.getState().threads["th-after-release"]?.id).toBe("th-after-release");
+
+        // #7 ReminderScheduled / ReminderCancelled sync btw_chips DB rows and emit btw.updated
+        const btwRes = await h.queue.enqueueClientCommand("cmd-btw-rem-db", {
+          type: "BtwRequested",
+          projectId: "proj-cr",
+          coordinatorThreadId: "coord-cr",
+          text: "Check reminder projection sync",
+        });
+        const btwWorkerId =
+          btwRes.command.type === "BtwRequested" ? btwRes.command.workerThreadId : "";
+        const btwTurnId =
+          btwRes.command.type === "BtwRequested" ? btwRes.command.initialTurnId : "";
+        const btwChipId = btwRes.command.type === "BtwRequested" ? btwRes.command.chipId : "";
+        h.db.createEngineSession({
+          id: "es-btw-rem-db",
+          threadId: btwWorkerId,
+          engine: "codex",
+          acpSessionId: "acp-btw-rem-db",
+          generation: 1,
+          syncedThroughSeq: 0,
+          contractVersionInjected: 1,
+          contextVersionInjected: 0,
+          cliVersion: "1.0.0",
+          status: "active",
+          createdAt: h.getClock(),
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "DispatchTurn",
+            projectId: "proj-cr",
+            threadId: btwWorkerId,
+            turnId: btwTurnId,
+            engineSessionId: "es-btw-rem-db",
+            startCheckpointRef: null,
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "CompleteTurn",
+            projectId: "proj-cr",
+            threadId: btwWorkerId,
+            turnId: btwTurnId,
+            endCheckpointRef: null,
+          },
+        });
+        const schedRes = await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "ScheduleReminder",
+            projectId: "proj-cr",
+            threadId: btwWorkerId,
+            remindAt: 75_000,
+            note: "Wake chip",
+          },
+        });
+        expect(
+          schedRes.ops.some(
+            (op) =>
+              op.op === "btw.updated" && op.chip.id === btwChipId && op.chip.status === "reminded",
+          ),
+        ).toBe(true);
+        expect(h.db.listBtwChips("coord-cr").find((c) => c.id === btwChipId)?.status).toBe(
+          "reminded",
+        );
+
+        const cancelRes = await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CancelReminder",
+            projectId: "proj-cr",
+            threadId: btwWorkerId,
+          },
+        });
+        expect(
+          cancelRes.ops.some(
+            (op) =>
+              op.op === "btw.updated" && op.chip.id === btwChipId && op.chip.status === "idle",
+          ),
+        ).toBe(true);
+        expect(h.db.listBtwChips("coord-cr").find((c) => c.id === btwChipId)?.status).toBe("idle");
+
+        // #16 resolveThreadCheckpointAtSeq filters WorktreeCreated by repoId
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cr",
+            threadId: "th-multi-repo",
+            role: "worker",
+            origin: "spawned",
+            title: "Multi-repo worker",
+            preferredEngine: "codex",
+            createWorktree: false,
+          },
+        });
+        h.db.writer
+          .prepare(
+            `INSERT INTO project_repositories (id, project_id, root_path, default_base_branch, is_primary)
+             VALUES (?, ?, ?, ?, ?)`,
+          )
+          .run("repo-cr-2", "proj-cr", "/tmp/repo-cr-2", "main", 0);
+        const wtASeq = await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordWorktreeCreated",
+            projectId: "proj-cr",
+            worktree: {
+              threadId: "th-multi-repo",
+              repoId: "repo-cr",
+              worktreePath: "/tmp/wt-repo-a",
+              branchName: "ap/repo-a",
+              baseBranch: "main",
+              baseCommit: "commit-repo-a",
+            },
+          },
+        });
+        const wtBSeq = await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordWorktreeCreated",
+            projectId: "proj-cr",
+            worktree: {
+              threadId: "th-multi-repo",
+              repoId: "repo-cr-2",
+              worktreePath: "/tmp/wt-repo-b",
+              branchName: "ap/repo-b",
+              baseBranch: "main",
+              baseCommit: "commit-repo-b",
+            },
+          },
+        });
+        expect(
+          h.db.resolveThreadCheckpointAtSeq("proj-cr", "th-multi-repo", wtBSeq.seq, "repo-cr"),
+        ).toBe("commit-repo-a");
+        expect(
+          h.db.resolveThreadCheckpointAtSeq("proj-cr", "th-multi-repo", wtBSeq.seq, "repo-cr-2"),
+        ).toBe("commit-repo-b");
+        expect(wtBSeq.seq).toBeGreaterThan(wtASeq.seq);
+
+        // #4 Zero-delta reconnect (lastSeq === latestSeq) seeds cursor so cross-project delta has prevSeq === latestSeq (not 0)
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateProject",
+            projectId: "proj-other-zd",
+            repoId: "repo-other-zd",
+            primaryThreadId: "coord-other-zd",
+            name: "Other Zero Delta",
+            rootPath: "/tmp/repo-other-zd",
+            defaultBaseBranch: "main",
+            defaultCoordinatorEngine: "claude",
+            defaultWorkerEngine: "codex",
+          },
+        });
+        const latestBeforeReconnect = h.db.readLatestSeq("proj-cr");
+        expect(latestBeforeReconnect).toBeGreaterThan(0);
+        const gwZeroDelta = new WsGateway({
+          epoch: "e-zero-delta",
+          mainDb: h.db,
+          commandQueue: h.queue,
+        });
+        const { wsUrl } = await gwZeroDelta.start();
+        let wsClient: WebSocket | undefined;
+        try {
+          const receivedFrames: ServerFrame[] = [];
+          wsClient = new WebSocket(wsUrl);
+          await new Promise<void>((resolve, reject) => {
+            wsClient?.once("open", () => {
+              wsClient?.send(
+                JSON.stringify({
+                  t: "subscribe",
+                  projectId: "proj-cr",
+                  epoch: "e-zero-delta",
+                  lastSeq: latestBeforeReconnect,
+                  liveThreads: [],
+                }),
+              );
+              wsClient?.once("pong", () => resolve());
+              wsClient?.ping();
+            });
+            wsClient?.on("message", (raw) => {
+              receivedFrames.push(JSON.parse(String(raw)) as ServerFrame);
+            });
+            wsClient?.once("error", reject);
+          });
+          expect(receivedFrames).toHaveLength(0);
+
+          await h.queue.enqueue({
+            source: "runtime",
+            command: {
+              type: "RecordQuotaFailure",
+              projectId: "proj-other-zd",
+              threadId: "coord-other-zd",
+              engine: "codex",
+              errorDetail: "HTTP 429 quota",
+              suggestionId: "sugg-zero-delta",
+              cooldownMs: 60_000,
+            },
+          });
+
+          const waitDeadline = Date.now() + 2_000;
+          while (Date.now() < waitDeadline && receivedFrames.length === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 5));
+          }
+          expect(receivedFrames[0]?.t).toBe("delta");
+          if (receivedFrames[0]?.t === "delta") {
+            expect(receivedFrames[0].prevSeq).toBe(latestBeforeReconnect);
+            expect(receivedFrames[0].prevSeq).toBeGreaterThan(0);
+          }
+        } finally {
+          wsClient?.close();
+          await gwZeroDelta.close();
+        }
+      } finally {
+        h.db.close();
+      }
+    });
+
+    it("covers Run-12 regressions: idle worker concurrency limit, cancelled-turn quota failover suppression, multi-repo turn checkpoint attribution, and fork activity guard", async () => {
+      const h = await createPowerUxTestHarness(80_000);
+      try {
+        // #1 Idle worker enforces maxConcurrentWorkers while Coordinator remains exempt
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "UpdateProjectSettings",
+            projectId: "proj-cr",
+            maxConcurrentWorkers: 1,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cr",
+            threadId: "w-run12-busy",
+            role: "worker",
+            origin: "spawned",
+            title: "Busy Worker",
+            preferredEngine: "codex",
+            createWorktree: false,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-cr",
+            threadId: "w-run12-busy",
+            turnId: "t-run12-busy",
+            userMessageId: "m-run12-busy",
+            text: "Occupy slot",
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cr",
+            threadId: "w-run12-idle",
+            role: "worker",
+            origin: "spawned",
+            title: "Idle Worker",
+            preferredEngine: "codex",
+            createWorktree: false,
+          },
+        });
+        await expect(
+          h.queue.enqueue({
+            source: "external",
+            command: {
+              type: "SendPrompt",
+              projectId: "proj-cr",
+              threadId: "w-run12-idle",
+              turnId: "t-run12-idle",
+              userMessageId: "m-run12-idle",
+              text: "Must respect concurrency cap",
+            },
+          }),
+        ).rejects.toThrow(/maxConcurrentWorkers/);
+
+        // Coordinator stays exempt from worker concurrency cap
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "CancelTurn",
+            projectId: "proj-cr",
+            threadId: "coord-cr",
+            turnId: "turn-coord-cr",
+            reason: "free coord turn before testing exemption",
+          },
+        });
+        await expect(
+          h.queue.enqueue({
+            source: "external",
+            command: {
+              type: "SendPrompt",
+              projectId: "proj-cr",
+              threadId: "coord-cr",
+              turnId: "t-run12-coord",
+              userMessageId: "m-run12-coord",
+              text: "Coordinator remains runnable",
+            },
+          }),
+        ).resolves.toMatchObject({ duplicate: false });
+
+        // #3 RecordQuotaFailure for an already-cancelled turn opens circuit but suppresses auto-failover
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "CancelTurn",
+            projectId: "proj-cr",
+            threadId: "w-run12-busy",
+            turnId: "t-run12-busy",
+            reason: "free slot",
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "UpdateProjectSettings",
+            projectId: "proj-cr",
+            autoFailoverEnabled: true,
+            maxConcurrentWorkers: 4,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cr",
+            threadId: "w-run12-qcancel",
+            role: "worker",
+            origin: "spawned",
+            title: "Cancelled Quota Worker",
+            preferredEngine: "claude",
+            createWorktree: false,
+          },
+        });
+        h.db.createEngineSession({
+          id: "es-run12-qcancel",
+          threadId: "w-run12-qcancel",
+          engine: "claude",
+          acpSessionId: "acp-run12-qcancel",
+          generation: 1,
+          syncedThroughSeq: 0,
+          contractVersionInjected: 1,
+          contextVersionInjected: 0,
+          cliVersion: "1.0.0",
+          status: "active",
+          createdAt: h.getClock(),
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-cr",
+            threadId: "w-run12-qcancel",
+            turnId: "t-run12-qcancel",
+            userMessageId: "m-run12-qcancel",
+            text: "Start before cancel",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "DispatchTurn",
+            projectId: "proj-cr",
+            threadId: "w-run12-qcancel",
+            turnId: "t-run12-qcancel",
+            engineSessionId: "es-run12-qcancel",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "CancelTurn",
+            projectId: "proj-cr",
+            threadId: "w-run12-qcancel",
+            turnId: "t-run12-qcancel",
+            reason: "user cancelled mid-checkpoint",
+          },
+        });
+        const quotaAfterCancel = await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordQuotaFailure",
+            projectId: "proj-cr",
+            threadId: "w-run12-qcancel",
+            turnId: "t-run12-qcancel",
+            engine: "claude",
+            errorDetail: "HTTP 429 quota exceeded",
+            suggestionId: "sugg-run12-cancelled",
+            failoverTurnId: "t-run12-should-not-exist",
+            failoverUserMessageId: "m-run12-should-not-exist",
+            cooldownMs: 60_000,
+          },
+        });
+        expect(quotaAfterCancel.state.engineCircuits.claude?.state).toBe("open");
+        expect(quotaAfterCancel.state.failoverSuggestions["sugg-run12-cancelled"]).toBeUndefined();
+        expect(quotaAfterCancel.state.turns["t-run12-should-not-exist"]).toBeUndefined();
+        expect(quotaAfterCancel.state.pendingHandoverByThread["w-run12-qcancel"]).toBeUndefined();
+
+        // #7 & #8 Multi-repo turn checkpoint attribution & post-seq activity detection
+        h.db.writer
+          .prepare(
+            `INSERT INTO project_repositories (id, project_id, root_path, default_base_branch, is_primary)
+             VALUES (?, ?, ?, ?, ?)`,
+          )
+          .run("repo-cr-secondary", "proj-cr", "/tmp/repo-cr-secondary", "main", 0);
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cr",
+            threadId: "th-run12-mr",
+            role: "worker",
+            origin: "spawned",
+            title: "Multi-repo turn attribution",
+            preferredEngine: "codex",
+            createWorktree: false,
+          },
+        });
+        h.db.createEngineSession({
+          id: "es-run12-mr",
+          threadId: "th-run12-mr",
+          engine: "codex",
+          acpSessionId: "acp-run12-mr",
+          generation: 1,
+          syncedThroughSeq: 0,
+          contractVersionInjected: 1,
+          contextVersionInjected: 0,
+          cliVersion: "1.0.0",
+          status: "active",
+          createdAt: h.getClock(),
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordWorktreeCreated",
+            projectId: "proj-cr",
+            worktree: {
+              threadId: "th-run12-mr",
+              repoId: "repo-cr",
+              worktreePath: "/tmp/wt-run12-primary",
+              branchName: "ap/run12-p",
+              baseBranch: "main",
+              baseCommit: "base-run12-primary",
+            },
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-cr",
+            threadId: "th-run12-mr",
+            turnId: "t-run12-mr-1",
+            userMessageId: "m-run12-mr-1",
+            text: "Primary repo turn",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "DispatchTurn",
+            projectId: "proj-cr",
+            threadId: "th-run12-mr",
+            turnId: "t-run12-mr-1",
+            engineSessionId: "es-run12-mr",
+            repoId: "repo-cr",
+            startCheckpointRef: "refs/anyprojects/checkpoints/th-run12-mr/repo-cr-start",
+          },
+        });
+        const comp1 = await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "CompleteTurn",
+            projectId: "proj-cr",
+            threadId: "th-run12-mr",
+            turnId: "t-run12-mr-1",
+            repoId: "repo-cr",
+            endCheckpointRef: "refs/anyprojects/checkpoints/th-run12-mr/repo-cr-end",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordWorktreeCreated",
+            projectId: "proj-cr",
+            worktree: {
+              threadId: "th-run12-mr",
+              repoId: "repo-cr-secondary",
+              worktreePath: "/tmp/wt-run12-secondary",
+              branchName: "ap/run12-s",
+              baseBranch: "main",
+              baseCommit: "base-run12-secondary",
+            },
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-cr",
+            threadId: "th-run12-mr",
+            turnId: "t-run12-mr-2",
+            userMessageId: "m-run12-mr-2",
+            text: "Secondary repo turn",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "DispatchTurn",
+            projectId: "proj-cr",
+            threadId: "th-run12-mr",
+            turnId: "t-run12-mr-2",
+            engineSessionId: "es-run12-mr",
+            repoId: "repo-cr-secondary",
+            startCheckpointRef: "refs/anyprojects/checkpoints/th-run12-mr/repo-sec-start",
+          },
+        });
+        const comp2 = await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "CompleteTurn",
+            projectId: "proj-cr",
+            threadId: "th-run12-mr",
+            turnId: "t-run12-mr-2",
+            repoId: "repo-cr-secondary",
+            endCheckpointRef: "refs/anyprojects/checkpoints/th-run12-mr/repo-sec-end",
+          },
+        });
+        expect(
+          h.db.resolveThreadCheckpointAtSeq("proj-cr", "th-run12-mr", comp2.seq, "repo-cr"),
+        ).toBe("refs/anyprojects/checkpoints/th-run12-mr/repo-cr-end");
+        expect(
+          h.db.resolveThreadCheckpointAtSeq(
+            "proj-cr",
+            "th-run12-mr",
+            comp2.seq,
+            "repo-cr-secondary",
+          ),
+        ).toBe("refs/anyprojects/checkpoints/th-run12-mr/repo-sec-end");
+        expect(h.db.hasThreadActivityAfterSeq("proj-cr", "th-run12-mr", comp1.seq)).toBe(true);
+        expect(h.db.hasThreadActivityAfterSeq("proj-cr", "th-run12-mr", comp2.seq)).toBe(false);
+
+        // Run-13 Finding #2: SendPrompt on idle worker respects awaiting_permission workers toward maxConcurrentWorkers
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateProject",
+            projectId: "proj-perm-cap",
+            repoId: "repo-perm-cap",
+            primaryThreadId: "coord-perm-cap",
+            name: "PermCap",
+            rootPath: "/tmp/perm-cap",
+            defaultBaseBranch: "main",
+            defaultCoordinatorEngine: "claude",
+            defaultWorkerEngine: "codex",
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "UpdateProjectSettings",
+            projectId: "proj-perm-cap",
+            maxConcurrentWorkers: 1,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-perm-cap",
+            threadId: "w-perm-1",
+            title: "Worker 1",
+            preferredEngine: "codex",
+            role: "worker",
+            origin: "fork",
+            createWorktree: false,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-perm-cap",
+            threadId: "w-perm-2",
+            title: "Worker 2",
+            preferredEngine: "codex",
+            role: "worker",
+            origin: "fork",
+            createWorktree: false,
+          },
+        });
+        h.db.createEngineSession({
+          id: "es-perm-1",
+          threadId: "w-perm-1",
+          engine: "codex",
+          acpSessionId: "acp-perm-1",
+          generation: 1,
+          syncedThroughSeq: 0,
+          contractVersionInjected: 1,
+          contextVersionInjected: 0,
+          cliVersion: "1.0.0",
+          status: "active",
+          createdAt: h.getClock(),
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-perm-cap",
+            threadId: "w-perm-1",
+            turnId: "t-perm-1",
+            userMessageId: "m-perm-1",
+            text: "Start work",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "DispatchTurn",
+            projectId: "proj-perm-cap",
+            threadId: "w-perm-1",
+            turnId: "t-perm-1",
+            engineSessionId: "es-perm-1",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RequestPermission",
+            projectId: "proj-perm-cap",
+            threadId: "w-perm-1",
+            turnId: "t-perm-1",
+            permissionId: "perm-block-1",
+            engineGeneration: 1,
+            acpRequestId: "acp-block-1",
+            toolName: "bash",
+            toolKind: "execute",
+            inputSummary: "ls",
+          },
+        });
+        expect(h.queue.getState().threads["w-perm-1"]?.status).toBe("awaiting_permission");
+        await expect(
+          h.queue.enqueue({
+            source: "external",
+            command: {
+              type: "SendPrompt",
+              projectId: "proj-perm-cap",
+              threadId: "w-perm-2",
+              turnId: "t-perm-2",
+              userMessageId: "m-perm-2",
+              text: "Should exceed concurrency cap",
+            },
+          }),
+        ).rejects.toThrow(/maxConcurrentWorkers=1/);
+
+        // Run-13 Finding #5: later WorktreeCreated baseCommit must not overwrite an earlier turn checkpoint for the same repo
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cr",
+            threadId: "th-r13-wt-after-cp",
+            title: "WT after checkpoint",
+            preferredEngine: "codex",
+            role: "worker",
+            origin: "fork",
+            createWorktree: false,
+          },
+        });
+        h.db.createEngineSession({
+          id: "es-r13-cp",
+          threadId: "th-r13-wt-after-cp",
+          engine: "codex",
+          acpSessionId: "acp-r13-cp",
+          generation: 1,
+          syncedThroughSeq: 0,
+          contractVersionInjected: 1,
+          contextVersionInjected: 0,
+          cliVersion: "1.0.0",
+          status: "active",
+          createdAt: h.getClock(),
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-cr",
+            threadId: "th-r13-wt-after-cp",
+            turnId: "t-r13-cp-1",
+            userMessageId: "m-r13-cp-1",
+            text: "Turn 1",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "DispatchTurn",
+            projectId: "proj-cr",
+            threadId: "th-r13-wt-after-cp",
+            turnId: "t-r13-cp-1",
+            engineSessionId: "es-r13-cp",
+            repoId: "repo-cr",
+            startCheckpointRef: "refs/anyprojects/checkpoints/th-r13-wt-after-cp/start",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "CompleteTurn",
+            projectId: "proj-cr",
+            threadId: "th-r13-wt-after-cp",
+            turnId: "t-r13-cp-1",
+            repoId: "repo-cr",
+            endCheckpointRef: "refs/anyprojects/checkpoints/th-r13-wt-after-cp/cp-C",
+          },
+        });
+        const wtAfterCp = await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordWorktreeCreated",
+            projectId: "proj-cr",
+            worktree: {
+              threadId: "th-r13-wt-after-cp",
+              repoId: "repo-cr",
+              worktreePath: "/tmp/wt-r13-after",
+              branchName: "ap/r13-after",
+              baseBranch: "main",
+              baseCommit: "base-commit-A",
+            },
+          },
+        });
+        expect(
+          h.db.resolveThreadCheckpointAtSeq(
+            "proj-cr",
+            "th-r13-wt-after-cp",
+            wtAfterCp.seq,
+            "repo-cr",
+          ),
+        ).toBe("refs/anyprojects/checkpoints/th-r13-wt-after-cp/cp-C");
+
+        // Run-13 Finding #6: MCP start_arena verifies/resolves broken latestCheckpointRef via Git before setting StartArena baseCommit
+        const mcpGitDir = makeTempDir("anyprojects-mcp-r13-git-");
+        const mcpRepoPath = join(mcpGitDir, "repo");
+        const gitEnv = createIsolatedGitEnv();
+        execFileSync("git", ["init", "-b", "main", mcpRepoPath], { env: gitEnv });
+        execFileSync("git", ["-C", mcpRepoPath, "config", "user.name", "MCP Test"], {
+          env: gitEnv,
+        });
+        execFileSync("git", ["-C", mcpRepoPath, "config", "user.email", "mcp@test.local"], {
+          env: gitEnv,
+        });
+        writeFileSync(join(mcpRepoPath, "README.md"), "init\n", "utf8");
+        execFileSync("git", ["-C", mcpRepoPath, "add", "."], { env: gitEnv });
+        execFileSync("git", ["-C", mcpRepoPath, "commit", "-m", "init"], { env: gitEnv });
+        const mcpHeadCommit = execFileSync("git", ["-C", mcpRepoPath, "rev-parse", "HEAD"], {
+          encoding: "utf8",
+          env: gitEnv,
+        }).trim();
+
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateProject",
+            projectId: "proj-mcp-r13",
+            repoId: "repo-mcp-r13",
+            primaryThreadId: "coord-mcp-r13",
+            name: "McpR13",
+            rootPath: mcpRepoPath,
+            defaultBaseBranch: "main",
+            defaultCoordinatorEngine: "claude",
+            defaultWorkerEngine: "codex",
+          },
+        });
+        h.db.createEngineSession({
+          id: "es-mcp-r13",
+          threadId: "coord-mcp-r13",
+          engine: "claude",
+          acpSessionId: "acp-mcp-r13",
+          generation: 1,
+          syncedThroughSeq: 0,
+          contractVersionInjected: 1,
+          contextVersionInjected: 0,
+          cliVersion: "1.0.0",
+          status: "active",
+          createdAt: h.getClock(),
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-mcp-r13",
+            threadId: "coord-mcp-r13",
+            turnId: "t-mcp-r13-seed",
+            userMessageId: "m-mcp-r13-seed",
+            text: "Seed stale checkpoint",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "DispatchTurn",
+            projectId: "proj-mcp-r13",
+            threadId: "coord-mcp-r13",
+            turnId: "t-mcp-r13-seed",
+            engineSessionId: "es-mcp-r13",
+            repoId: "repo-mcp-r13",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "CompleteTurn",
+            projectId: "proj-mcp-r13",
+            threadId: "coord-mcp-r13",
+            turnId: "t-mcp-r13-seed",
+            repoId: "repo-mcp-r13",
+            endCheckpointRef: "refs/anyprojects/checkpoints/deleted/missing-turn",
+          },
+        });
+
+        const sockPath = join(mcpGitDir, "mcp.sock");
+        const udsMcp = new UdsMcpServer({
+          sockPath,
+          mainDb: h.db,
+          commandQueue: h.queue,
+          gitWorktree: new GitWorktreeService(),
+        });
+        await udsMcp.start();
+        try {
+          const grant = udsMcp.issueCapabilityToken({
+            projectId: "proj-mcp-r13",
+            threadId: "coord-mcp-r13",
+            role: "coordinator",
+            trustLevel: "trusted",
+          });
+          const mcpResult = await new Promise<{ arenaGroupId: string }>((resolve, reject) => {
+            const client = connectNet(sockPath);
+            let buf = "";
+            client.on("connect", () => {
+              client.write(
+                `${JSON.stringify({
+                  id: 1,
+                  token: grant.token,
+                  method: "tools/call",
+                  params: {
+                    name: "fork_arena",
+                    arguments: {
+                      taskTitle: "Verify stale ref fallback",
+                      prompt: "Compare approaches",
+                      engines: ["codex", "claude"],
+                    },
+                  },
+                })}\n`,
+              );
+            });
+            client.on("data", (chunk) => {
+              buf += chunk.toString("utf8");
+              const nl = buf.indexOf("\n");
+              if (nl >= 0) {
+                const parsed = JSON.parse(buf.slice(0, nl)) as {
+                  result?: { structuredContent?: { arenaGroupId: string }; isError?: boolean };
+                  error?: { message?: string };
+                };
+                client.destroy();
+                if (parsed.error) {
+                  reject(new Error(parsed.error.message ?? "MCP error"));
+                } else if (parsed.result?.isError || !parsed.result?.structuredContent) {
+                  reject(new Error(JSON.stringify(parsed)));
+                } else {
+                  resolve(parsed.result.structuredContent);
+                }
+              }
+            });
+            client.on("error", reject);
+          });
+          const createdArena = h.queue.getState().arenas[mcpResult.arenaGroupId];
+          expect(createdArena?.baseCommit).toBe(mcpHeadCommit);
+        } finally {
+          await udsMcp.close();
+        }
+
+        // Run-14 Finding #14: reconnecting client receives global circuit update committed on Project B before Project A's next event
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateProject",
+            projectId: "proj-reconnect-b",
+            repoId: "repo-reconnect-b",
+            primaryThreadId: "coord-reconnect-b",
+            name: "ReconnectB",
+            rootPath: "/tmp/reconnect-b",
+            defaultBaseBranch: "main",
+            defaultCoordinatorEngine: "claude",
+            defaultWorkerEngine: "codex",
+          },
+        });
+        const gwReconnectB = new WsGateway({
+          epoch: "e-r14-reconnect",
+          mainDb: h.db,
+          commandQueue: h.queue,
+        });
+        const { wsUrl: reconnectWsUrl } = await gwReconnectB.start();
+        try {
+          const connA = await new Promise<WebSocket>((resolve, reject) => {
+            const ws = new WebSocket(reconnectWsUrl);
+            ws.once("open", () => resolve(ws));
+            ws.once("error", reject);
+          });
+          connA.send(
+            JSON.stringify({
+              t: "subscribe",
+              projectId: "proj-cr",
+              liveThreads: [],
+            }),
+          );
+          const snapA = await new Promise<{ seq: number; epoch: string }>((resolve) => {
+            connA.on("message", (raw) => {
+              const frame = JSON.parse(String(raw)) as { t: string; seq: number; epoch: string };
+              if (frame.t === "snapshot") {
+                resolve(frame);
+              }
+            });
+          });
+          connA.close();
+          await new Promise((r) => setTimeout(r, 20));
+
+          await h.queue.enqueue({
+            source: "runtime",
+            command: {
+              type: "RecordQuotaFailure",
+              projectId: "proj-reconnect-b",
+              threadId: "coord-reconnect-b",
+              engine: "grok",
+              errorDetail: "429 quota exceeded on proj B",
+              suggestionId: "sugg-cross-proj-circuit",
+              cooldownMs: 60_000,
+            },
+          });
+          await h.queue.enqueue({
+            source: "external",
+            command: {
+              type: "CreateThread",
+              projectId: "proj-cr",
+              threadId: "th-cross-proj-followup",
+              title: "Followup on A after B circuit event",
+              preferredEngine: "codex",
+              role: "worker",
+              origin: "fork",
+              createWorktree: false,
+            },
+          });
+
+          const connA2 = await new Promise<WebSocket>((resolve, reject) => {
+            const ws = new WebSocket(reconnectWsUrl);
+            ws.once("open", () => resolve(ws));
+            ws.once("error", reject);
+          });
+          try {
+            const framesOnReconnect = await new Promise<
+              Array<{
+                t: string;
+                ops?: ProjectionOp[];
+                state?: { engineCircuits?: Record<string, { state?: string }> };
+              }>
+            >((resolve) => {
+              const collected: Array<{
+                t: string;
+                ops?: ProjectionOp[];
+                state?: { engineCircuits?: Record<string, { state?: string }> };
+              }> = [];
+              connA2.on("message", (raw) => {
+                const frame = JSON.parse(String(raw)) as {
+                  t: string;
+                  ops?: ProjectionOp[];
+                  state?: { engineCircuits?: Record<string, { state?: string }> };
+                };
+                collected.push(frame);
+                const hasCircuit =
+                  (frame.t === "snapshot" && frame.state?.engineCircuits?.grok?.state === "open") ||
+                  (frame.t === "delta" &&
+                    frame.ops?.some(
+                      (op) =>
+                        op.op === "circuit.updated" &&
+                        op.circuit.engine === "grok" &&
+                        op.circuit.state === "open",
+                    ));
+                if (hasCircuit) {
+                  resolve(collected);
+                }
+              });
+              connA2.send(
+                JSON.stringify({
+                  t: "subscribe",
+                  projectId: "proj-cr",
+                  epoch: snapA.epoch,
+                  lastSeq: snapA.seq,
+                  liveThreads: [],
+                }),
+              );
+            });
+            expect(framesOnReconnect.length).toBeGreaterThan(0);
+          } finally {
+            connA2.close();
+          }
+        } finally {
+          await gwReconnectB.close();
+        }
+
+        // Run-14 Finding #3: ReminderScheduler invokes onReminderTriggered when close() races after TriggerDueReminder enqueue
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cr",
+            threadId: "w-r14-sched-close",
+            title: "Sched Close Worker",
+            preferredEngine: "codex",
+            role: "worker",
+            origin: "fork",
+            createWorktree: false,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "ScheduleReminder",
+            projectId: "proj-cr",
+            threadId: "w-r14-sched-close",
+            remindAt: h.getClock() - 10,
+            note: "Fire even if closing mid-commit",
+          },
+        });
+        const triggeredDuringClose: string[] = [];
+        let schedCloseRef: ReminderScheduler | null = null;
+        const origEnqueue = h.queue.enqueue.bind(h.queue);
+        const spyQueue = Object.assign(Object.create(Object.getPrototypeOf(h.queue)), h.queue, {
+          enqueue: (input: Parameters<typeof h.queue.enqueue>[0]) => {
+            schedCloseRef?.close();
+            return origEnqueue(input);
+          },
+        }) as typeof h.queue;
+        const r14Sched = new ReminderScheduler({
+          commandQueue: spyQueue,
+          now: () => h.getClock(),
+          nextId: () => `r14-inbox-${Date.now()}`,
+          onReminderTriggered: (ev) => {
+            triggeredDuringClose.push(ev.threadId);
+          },
+        });
+        schedCloseRef = r14Sched;
+        const firedIds = await r14Sched.evaluateDueReminders();
+        expect(firedIds).toContain("w-r14-sched-close");
+        expect(triggeredDuringClose).toContain("w-r14-sched-close");
+
+        // Run-15 Finding #2: command receipt for DiscardArena A must NOT authorize reusing commandId for DiscardArena B
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "StartArena",
+            projectId: "proj-cr",
+            arenaGroupId: "arena-rec-A",
+            sourceThreadId: "coord-cr",
+            sourceSeq: 1,
+            title: "Arena Receipt A",
+            prompt: "Build A",
+            baseCommit: "abc",
+            contextVersion: 1,
+            engines: ["codex", "claude"],
+            workerThreadIds: ["w-rec-a1", "w-rec-a2"],
+            initialTurnIds: ["t-rec-a1", "t-rec-a2"],
+            initialUserMessageIds: ["m-rec-a1", "m-rec-a2"],
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "StartArena",
+            projectId: "proj-cr",
+            arenaGroupId: "arena-rec-B",
+            sourceThreadId: "coord-cr",
+            sourceSeq: 1,
+            title: "Arena Receipt B",
+            prompt: "Build B",
+            baseCommit: "abc",
+            contextVersion: 1,
+            engines: ["codex", "claude"],
+            workerThreadIds: ["w-rec-b1", "w-rec-b2"],
+            initialTurnIds: ["t-rec-b1", "t-rec-b2"],
+            initialUserMessageIds: ["m-rec-b1", "m-rec-b2"],
+          },
+        });
+        await h.queue.enqueue({
+          commandId: "cmd-discard-A-only",
+          source: "external",
+          command: {
+            type: "DiscardArena",
+            projectId: "proj-cr",
+            arenaGroupId: "arena-rec-A",
+          },
+        });
+        await h.queue.enqueue({
+          commandId: "cmd-discard-B-only",
+          source: "external",
+          command: {
+            type: "DiscardArena",
+            projectId: "proj-cr",
+            arenaGroupId: "arena-rec-B",
+          },
+        });
+        await expect(
+          h.queue.enqueue({
+            commandId: "cmd-discard-A-only",
+            source: "external",
+            command: {
+              type: "DiscardArena",
+              projectId: "proj-cr",
+              arenaGroupId: "arena-rec-B",
+            },
+          }),
+        ).rejects.toThrow(/already used/i);
+
+        // Run-15 Finding #8: updateTokenTurnContext updates only the target session's capability token
+        const mcpScoped = new UdsMcpServer({
+          sockPath: join(makeTempDir("anyprojects-tok-"), "mcp.sock"),
+          mainDb: h.db,
+          commandQueue: h.queue,
+          gitWorktree: new GitWorktreeService(),
+        });
+        const tokOld = mcpScoped.issueCapabilityToken({
+          projectId: "proj-cr",
+          threadId: "coord-cr",
+          role: "coordinator",
+          trustLevel: "trusted",
+          turnId: "turn-old",
+        });
+        const tokNew = mcpScoped.issueCapabilityToken({
+          projectId: "proj-cr",
+          threadId: "coord-cr",
+          role: "coordinator",
+          trustLevel: "untrusted",
+          turnId: null,
+        });
+        mcpScoped.updateTokenTurnContext(tokNew.token, {
+          turnId: "turn-new",
+          trustLevel: "trusted",
+        });
+        expect(mcpScoped.resolveToken(tokOld.token)?.turnId).toBe("turn-old");
+        expect(mcpScoped.resolveToken(tokNew.token)?.turnId).toBe("turn-new");
+        expect(mcpScoped.resolveToken(tokNew.token)?.trustLevel).toBe("trusted");
+        mcpScoped.revokeToken(tokOld.token);
+        expect(mcpScoped.resolveToken(tokOld.token)).toBeUndefined();
+      } finally {
+        h.db.close();
+      }
+    });
+
+    it("covers Run-16 regressions: client receipt order, historic fork repo alignment, trimmed refs/heads/, task-cancel permission guard, and interrupt handover ordinal", async () => {
+      const h = await createPowerUxTestHarness(90_000);
+      try {
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "UpdateProjectSettings",
+            projectId: "proj-cr",
+            maxConcurrentWorkers: 16,
+          },
+        });
+        // Set up secondary repo + multi-repo checkpoint history on th-r16-mr
+        h.db.writer
+          .prepare(
+            `INSERT INTO project_repositories (id, project_id, root_path, default_base_branch, is_primary)
+             VALUES (?, ?, ?, ?, ?)`,
+          )
+          .run("repo-cr-secondary", "proj-cr", "/tmp/repo-cr-secondary", "main", 0);
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cr",
+            threadId: "th-r16-mr",
+            role: "worker",
+            origin: "spawned",
+            title: "R16 Multi-repo source",
+            preferredEngine: "codex",
+            createWorktree: false,
+          },
+        });
+        h.db.createEngineSession({
+          id: "es-r16-mr",
+          threadId: "th-r16-mr",
+          engine: "codex",
+          acpSessionId: "acp-r16-mr",
+          generation: 1,
+          syncedThroughSeq: 0,
+          contractVersionInjected: 1,
+          contextVersionInjected: 0,
+          cliVersion: "1.0.0",
+          status: "active",
+          createdAt: h.getClock(),
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-cr",
+            threadId: "th-r16-mr",
+            turnId: "t-r16-mr-1",
+            userMessageId: "m-r16-mr-1",
+            text: "Primary commit",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "DispatchTurn",
+            projectId: "proj-cr",
+            threadId: "th-r16-mr",
+            turnId: "t-r16-mr-1",
+            engineSessionId: "es-r16-mr",
+            repoId: "repo-cr",
+            startCheckpointRef: "refs/anyprojects/checkpoints/th-r16-mr/repo-cr-start",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "CompleteTurn",
+            projectId: "proj-cr",
+            threadId: "th-r16-mr",
+            turnId: "t-r16-mr-1",
+            repoId: "repo-cr",
+            endCheckpointRef: "refs/anyprojects/checkpoints/th-r16-mr/repo-cr-end",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordWorktreeCreated",
+            projectId: "proj-cr",
+            worktree: {
+              threadId: "th-r16-mr",
+              repoId: "repo-cr-secondary",
+              worktreePath: "/tmp/wt-r16-sec",
+              branchName: "ap/r16-s",
+              baseBranch: "main",
+              baseCommit: "base-r16-sec",
+            },
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-cr",
+            threadId: "th-r16-mr",
+            turnId: "t-r16-mr-2",
+            userMessageId: "m-r16-mr-2",
+            text: "Secondary commit",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "DispatchTurn",
+            projectId: "proj-cr",
+            threadId: "th-r16-mr",
+            turnId: "t-r16-mr-2",
+            engineSessionId: "es-r16-mr",
+            repoId: "repo-cr-secondary",
+            startCheckpointRef: "refs/anyprojects/checkpoints/th-r16-mr/repo-sec-start",
+          },
+        });
+        const compSec = await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "CompleteTurn",
+            projectId: "proj-cr",
+            threadId: "th-r16-mr",
+            turnId: "t-r16-mr-2",
+            repoId: "repo-cr-secondary",
+            endCheckpointRef: "refs/anyprojects/checkpoints/th-r16-mr/repo-sec-end",
+          },
+        });
+
+        // #1 enqueueClientCommand checks receipt BEFORE historical normalization & rejects reserved Arena command reuse
+        const r16StartRes = await h.queue.enqueueClientCommand("cmd-r16-start-receipt", {
+          type: "StartArena",
+          projectId: "proj-cr",
+          sourceThreadId: "th-r16-mr",
+          fromSeq: compSec.seq,
+          title: "R16 Start Receipt",
+          prompt: "Compare solutions",
+          engines: ["codex", "claude"],
+        });
+        expect(r16StartRes.duplicate).toBe(false);
+        const r16DupRes = await h.queue.enqueueClientCommand(
+          "cmd-r16-start-receipt",
+          {
+            type: "StartArena",
+            projectId: "proj-cr",
+            sourceThreadId: "th-r16-mr",
+            fromSeq: compSec.seq,
+            title: "R16 Start Receipt",
+            prompt: "Compare solutions",
+            engines: ["codex", "claude"],
+          },
+          () => {
+            throw new Error("beforeNormalize must not run on committed duplicate commandId");
+          },
+        );
+        expect(r16DupRes.duplicate).toBe(true);
+        expect(r16DupRes.seq).toBe(r16StartRes.seq);
+
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "StartArena",
+            projectId: "proj-cr",
+            arenaGroupId: "arena-r16-disc",
+            sourceThreadId: "coord-cr",
+            sourceSeq: 0,
+            title: "Discard Guard Arena",
+            prompt: "Build",
+            baseCommit: "abc",
+            contextVersion: 0,
+            engines: ["codex", "claude"],
+            workerThreadIds: ["w-r16-d1", "w-r16-d2"],
+            initialTurnIds: ["t-r16-d1", "t-r16-d2"],
+            initialUserMessageIds: ["m-r16-d1", "m-r16-d2"],
+          },
+        });
+        await h.queue.enqueue({
+          commandId: "cmd-r16-discard-reserved",
+          source: "external",
+          command: {
+            type: "DiscardArena",
+            projectId: "proj-cr",
+            arenaGroupId: "arena-r16-disc",
+          },
+        });
+        await expect(
+          h.queue.enqueueClientCommand("cmd-r16-discard-reserved", {
+            type: "CreateThread",
+            projectId: "proj-cr",
+            title: "Cannot reuse DiscardArena ID",
+          }),
+        ).rejects.toThrow(/already used/i);
+
+        // #2 Historic ForkThread resolves checkpoint strictly from primary repo even if source worktree is on secondary repo
+        const r16ForkRes = await h.queue.enqueueClientCommand("cmd-r16-fork-primary", {
+          type: "ForkThread",
+          projectId: "proj-cr",
+          sourceThreadId: "th-r16-mr",
+          fromSeq: compSec.seq,
+          title: "Fork primary alignment",
+        });
+        expect(r16ForkRes.command.type).toBe("ForkThread");
+        if (r16ForkRes.command.type === "ForkThread") {
+          expect(r16ForkRes.command.fromCommit).toBe(
+            "refs/anyprojects/checkpoints/th-r16-mr/repo-cr-end",
+          );
+        }
+
+        // #9 StartArena preserves explicit refs/heads/ prefix
+        const r16ArenaRefRes = await h.queue.enqueueClientCommand("cmd-r16-arena-refheads", {
+          type: "StartArena",
+          projectId: "proj-cr",
+          sourceThreadId: "coord-cr",
+          title: "Preserve refs/heads",
+          prompt: "Check ref prefix",
+          engines: ["codex", "claude"],
+          baseBranch: "  refs/heads/local-only-branch  ",
+        });
+        const r16CreateWt = r16ArenaRefRes.outboxEffects.find(
+          (e) => e.effectType === "CREATE_WORKTREE",
+        );
+        expect(r16CreateWt?.payload.baseBranch).toBe("refs/heads/local-only-branch");
+
+        // #5 UpdateTaskStatus(cancelled) marks pre-launch awaiting_permission worker failed, NOT in-turn awaiting_permission worker
+        // Create explicit coordinator source thread & untrusted source turn then StartArena for prelaunch awaiting_permission worker
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cr",
+            threadId: "coord-r16-src",
+            title: "R16 Source Coordinator",
+            preferredEngine: "claude",
+            role: "coordinator",
+            origin: "spawned",
+            createWorktree: false,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-cr",
+            threadId: "coord-r16-src",
+            turnId: "t-r16-untrusted-src",
+            userMessageId: "m-r16-untrusted-src",
+            text: "Untrusted request",
+            trustLevel: "untrusted",
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "StartArena",
+            projectId: "proj-cr",
+            arenaGroupId: "arena-r16-cancel-2",
+            sourceThreadId: "coord-r16-src",
+            sourceTurnId: "t-r16-untrusted-src",
+            sourceSeq: 0,
+            title: "Cancel Prelaunch",
+            prompt: "Run checks",
+            baseCommit: "abc",
+            contextVersion: 1,
+            engines: ["codex", "claude"],
+            workerThreadIds: ["w-r16-prelaunch-1", "w-r16-prelaunch-2"],
+            initialTurnIds: ["t-r16-prelaunch-1", "t-r16-prelaunch-2"],
+            initialUserMessageIds: ["m-r16-prelaunch-1", "m-r16-prelaunch-2"],
+            taskIds: ["task-r16-prelaunch-1", "task-r16-prelaunch-2"],
+            trustLevel: "untrusted",
+          },
+        });
+        expect(h.queue.getState().threads["w-r16-prelaunch-1"]?.status).toBe("awaiting_permission");
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "UpdateTaskStatus",
+            projectId: "proj-cr",
+            taskId: "task-r16-prelaunch-1",
+            status: "cancelled",
+          },
+        });
+        expect(h.queue.getState().threads["w-r16-prelaunch-1"]?.status).toBe("failed");
+
+        // In-turn awaiting_permission worker MUST remain awaiting_permission when its task is cancelled
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cr",
+            threadId: "w-r16-inturn-perm",
+            title: "In-turn Permission Worker",
+            preferredEngine: "codex",
+            role: "worker",
+            origin: "spawned",
+            createWorktree: false,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "UpsertTask",
+            projectId: "proj-cr",
+            task: {
+              id: "task-r16-inturn",
+              projectId: "proj-cr",
+              title: "In-turn Task",
+              assignedThreadId: "w-r16-inturn-perm",
+              arenaGroupId: null,
+              status: "in_progress",
+              createdAt: h.getClock(),
+              updatedAt: h.getClock(),
+            },
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-cr",
+            threadId: "w-r16-inturn-perm",
+            turnId: "t-r16-inturn",
+            userMessageId: "m-r16-inturn",
+            text: "Execute tool",
+          },
+        });
+        h.db.createEngineSession({
+          id: "es-r16-inturn",
+          threadId: "w-r16-inturn-perm",
+          engine: "codex",
+          acpSessionId: "acp-r16-inturn",
+          generation: 1,
+          syncedThroughSeq: 0,
+          contractVersionInjected: 1,
+          contextVersionInjected: 0,
+          cliVersion: "1.0.0",
+          status: "active",
+          createdAt: h.getClock(),
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "DispatchTurn",
+            projectId: "proj-cr",
+            threadId: "w-r16-inturn-perm",
+            turnId: "t-r16-inturn",
+            engineSessionId: "es-r16-inturn",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RequestPermission",
+            projectId: "proj-cr",
+            threadId: "w-r16-inturn-perm",
+            turnId: "t-r16-inturn",
+            permissionId: "perm-r16-inturn",
+            engineGeneration: 1,
+            acpRequestId: "acp-req-r16",
+            toolName: "shell",
+            toolKind: "command",
+            inputSummary: "ls -la",
+          },
+        });
+        expect(h.queue.getState().threads["w-r16-inturn-perm"]?.status).toBe("awaiting_permission");
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "UpdateTaskStatus",
+            projectId: "proj-cr",
+            taskId: "task-r16-inturn",
+            status: "cancelled",
+          },
+        });
+        expect(h.queue.getState().threads["w-r16-inturn-perm"]?.status).toBe("awaiting_permission");
+
+        // #7 InterruptTurn with inflight message + pending failover handover assigns strictly increasing ordinals
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateThread",
+            projectId: "proj-cr",
+            threadId: "w-r16-int-ho",
+            title: "Interrupt Handover Ordinal",
+            preferredEngine: "codex",
+            role: "worker",
+            origin: "spawned",
+            createWorktree: false,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-cr",
+            threadId: "w-r16-int-ho",
+            turnId: "t-r16-int-ho-1",
+            userMessageId: "m-r16-int-ho-u1",
+            text: "Start task",
+          },
+        });
+        h.db.createEngineSession({
+          id: "es-r16-int-ho",
+          threadId: "w-r16-int-ho",
+          engine: "codex",
+          acpSessionId: "acp-r16-int-ho",
+          generation: 1,
+          syncedThroughSeq: 0,
+          contractVersionInjected: 1,
+          contextVersionInjected: 0,
+          cliVersion: "1.0.0",
+          status: "active",
+          createdAt: h.getClock(),
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "DispatchTurn",
+            projectId: "proj-cr",
+            threadId: "w-r16-int-ho",
+            turnId: "t-r16-int-ho-1",
+            engineSessionId: "es-r16-int-ho",
+          },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordQuotaFailure",
+            projectId: "proj-cr",
+            threadId: "w-r16-int-ho",
+            engine: "codex",
+            errorDetail: "HTTP 429 rate limited",
+            suggestionId: "sugg-r16-int-ho",
+            cooldownMs: 60_000,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "AcceptFailover",
+            projectId: "proj-cr",
+            suggestionId: "sugg-r16-int-ho",
+            targetEngine: "claude",
+          },
+        });
+        const intHoRes = await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "InterruptTurn",
+            projectId: "proj-cr",
+            threadId: "w-r16-int-ho",
+            turnId: "t-r16-int-ho-1",
+            reason: "failover_handover",
+            inflightMessages: [{ messageId: "m-r16-int-ho-a1", text: "Partial streamed reply" }],
+          },
+        });
+        const hoMsgs = Object.values(intHoRes.state.messages)
+          .filter((m) => m.threadId === "w-r16-int-ho")
+          .map((m) => m.ordinal ?? -1)
+          .sort((a, b) => a - b);
+        expect(hoMsgs).toEqual([0, 1, 2]);
+        expect(new Set(hoMsgs).size).toBe(hoMsgs.length);
+
+        // #3 MCP fork_arena trims leading whitespace on refs/heads/ when building dedupKey
+        const mcpTrimSockPath = join(makeTempDir("anyprojects-trim-"), "mcp.sock");
+        const mcpTrimSock = new UdsMcpServer({
+          sockPath: mcpTrimSockPath,
+          mainDb: h.db,
+          commandQueue: h.queue,
+          gitWorktree: new GitWorktreeService(),
+        });
+        await mcpTrimSock.start();
+        try {
+          const trimTok = mcpTrimSock.issueCapabilityToken({
+            projectId: "proj-cr",
+            threadId: "coord-r16-src",
+            role: "coordinator",
+            trustLevel: "trusted",
+            turnId: "t-r16-untrusted-src",
+          });
+          const callForkArena = (args: Record<string, unknown>) =>
+            new Promise<{ arenaGroupId: string; deduplicated?: boolean }>((resolve, reject) => {
+              const client = connectNet(mcpTrimSockPath);
+              let buf = "";
+              client.on("connect", () => {
+                client.write(
+                  `${JSON.stringify({
+                    id: 1,
+                    token: trimTok.token,
+                    method: "tools/call",
+                    params: { name: "fork_arena", arguments: args },
+                  })}\n`,
+                );
+              });
+              client.on("data", (chunk) => {
+                buf += chunk.toString("utf8");
+                const nl = buf.indexOf("\n");
+                if (nl >= 0) {
+                  const parsed = JSON.parse(buf.slice(0, nl)) as {
+                    result?: {
+                      structuredContent?: { arenaGroupId: string; deduplicated?: boolean };
+                      isError?: boolean;
+                    };
+                    error?: { message?: string };
+                  };
+                  client.destroy();
+                  if (parsed.error) {
+                    reject(new Error(parsed.error.message ?? "MCP error"));
+                  } else if (parsed.result?.isError || !parsed.result?.structuredContent) {
+                    reject(new Error(JSON.stringify(parsed)));
+                  } else {
+                    resolve(parsed.result.structuredContent);
+                  }
+                }
+              });
+              client.on("error", reject);
+            });
+          const firstForkRes = await callForkArena({
+            taskTitle: "Trimmed ref arena",
+            prompt: "Compare",
+            engines: ["codex", "claude"],
+            baseBranch: "refs/heads/main",
+          });
+          const secondForkRes = await callForkArena({
+            taskTitle: "Trimmed ref arena",
+            prompt: "Compare",
+            engines: ["codex", "claude"],
+            baseBranch: "  refs/heads/main  ",
+          });
+          expect(secondForkRes.deduplicated).toBe(true);
+          expect(secondForkRes.arenaGroupId).toBe(firstForkRes.arenaGroupId);
+        } finally {
+          await mcpTrimSock.close();
+        }
+
+        // Run-17 Finding #7: non-object event_log payload_json rows ('null', '[]') are skipped safely during readOrchestratorState
+        const nextMalformedSeq = h.db.readLatestSeq("proj-cr") + 1;
+        h.db.writer
+          .prepare(
+            `INSERT INTO event_log (seq, event_id, project_id, repo_id, aggregate_kind, aggregate_id, event_type, event_version, command_id, payload_json, created_at)
+             VALUES (?, ?, ?, NULL, 'turn', ?, 'TurnRequested', 1, ?, ?, ?)`,
+          )
+          .run(
+            nextMalformedSeq,
+            "ev-r17-null",
+            "proj-cr",
+            "turn-r17-null",
+            "cmd-r17-null",
+            "null",
+            h.getClock(),
+          );
+        h.db.writer
+          .prepare(
+            `INSERT INTO event_log (seq, event_id, project_id, repo_id, aggregate_kind, aggregate_id, event_type, event_version, command_id, payload_json, created_at)
+             VALUES (?, ?, ?, NULL, 'turn', ?, 'TurnRequested', 1, ?, ?, ?)`,
+          )
+          .run(
+            nextMalformedSeq + 1,
+            "ev-r17-arr",
+            "proj-cr",
+            "turn-r17-arr",
+            "cmd-r17-arr",
+            "[]",
+            h.getClock(),
+          );
+        expect(() => h.db.readOrchestratorState()).not.toThrow();
+        expect(() =>
+          h.db.reconstructThreadHistoryUpToSeq("proj-cr", "coord-cr", nextMalformedSeq + 1),
+        ).not.toThrow();
+        expect(() => h.db.hasThreadActivityAfterSeq("proj-cr", "coord-cr", 0)).not.toThrow();
+
+        // Run-18 Finding #3: queued unstarted Arena participant cannot be adopted as winner
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateProject",
+            projectId: "proj-r18-q",
+            repoId: "repo-r18-q",
+            primaryThreadId: "coord-r18-q",
+            name: "Queued Adopt Guard",
+            rootPath: "/tmp/repo-r18-q",
+            defaultBaseBranch: "main",
+            defaultCoordinatorEngine: "claude",
+            defaultWorkerEngine: "codex",
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "UpdateProjectSettings",
+            projectId: "proj-r18-q",
+            maxConcurrentWorkers: 1,
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "StartArena",
+            projectId: "proj-r18-q",
+            arenaGroupId: "arena-r18-q",
+            sourceThreadId: "coord-r18-q",
+            sourceSeq: 0,
+            title: "Queued Guard Arena",
+            prompt: "Run only 1 at a time",
+            baseCommit: "abc",
+            contextVersion: 0,
+            engines: ["codex", "claude"],
+            workerThreadIds: ["w-r18-q-running", "w-r18-q-queued"],
+            initialTurnIds: ["t-r18-q-1", "t-r18-q-2"],
+            initialUserMessageIds: ["m-r18-q-1", "m-r18-q-2"],
+          },
+        });
+        expect(h.queue.getState().threads["w-r18-q-queued"]?.status).toBe("queued");
+        await expect(
+          h.queue.enqueue({
+            source: "external",
+            command: {
+              type: "AdoptArenaWinner",
+              projectId: "proj-r18-q",
+              arenaGroupId: "arena-r18-q",
+              winnerThreadId: "w-r18-q-queued",
+              strategy: "merge",
+            },
+          }),
+        ).rejects.toThrow(/before execution starts/i);
+        await expect(
+          h.queue.reserveArenaWinner("proj-r18-q", "arena-r18-q", "w-r18-q-queued"),
+        ).rejects.toThrow(/before execution starts/i);
+
+        // Run-21 Finding #2: cancelling a queued Arena participant marks it failed with 0 turns; must still be rejected as unstarted
+        const queuedTask = Object.values(h.queue.getState().tasks).find(
+          (t) => t.assignedThreadId === "w-r18-q-queued",
+        );
+        expect(queuedTask).toBeDefined();
+        if (queuedTask) {
+          await h.queue.enqueue({
+            source: "external",
+            command: {
+              type: "UpdateTaskStatus",
+              projectId: "proj-r18-q",
+              taskId: queuedTask.id,
+              status: "cancelled",
+            },
+          });
+        }
+        expect(h.queue.getState().threads["w-r18-q-queued"]?.status).toBe("failed");
+        await expect(
+          h.queue.enqueue({
+            source: "external",
+            command: {
+              type: "AdoptArenaWinner",
+              projectId: "proj-r18-q",
+              arenaGroupId: "arena-r18-q",
+              winnerThreadId: "w-r18-q-queued",
+              strategy: "merge",
+            },
+          }),
+        ).rejects.toThrow(/before execution starts/i);
+        await expect(
+          h.queue.reserveArenaWinner("proj-r18-q", "arena-r18-q", "w-r18-q-queued"),
+        ).rejects.toThrow(/before execution starts/i);
+
+        // Run-20 Finding #8: untrusted StartArena rejects cancelled sourceTurnId or turn from another thread
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-r18-q",
+            threadId: "coord-r18-q",
+            turnId: "t-r20-cancelled-src",
+            userMessageId: "m-r20-cancelled-src",
+            text: "Untrusted turn to cancel",
+            trustLevel: "untrusted",
+          },
+        });
+        await h.queue.enqueue({
+          source: "external",
+          command: {
+            type: "CancelTurn",
+            projectId: "proj-r18-q",
+            threadId: "coord-r18-q",
+            turnId: "t-r20-cancelled-src",
+            reason: "cancelled before arena",
+          },
+        });
+        await expect(
+          h.queue.enqueue({
+            source: "external",
+            command: {
+              type: "StartArena",
+              projectId: "proj-r18-q",
+              arenaGroupId: "arena-r20-cancelled",
+              sourceThreadId: "coord-r18-q",
+              sourceTurnId: "t-r20-cancelled-src",
+              sourceSeq: 0,
+              title: "Cancelled Source Turn Arena",
+              prompt: "Should reject cancelled source turn",
+              baseCommit: "abc",
+              contextVersion: 0,
+              engines: ["codex", "claude"],
+              workerThreadIds: ["w-r20-c-1", "w-r20-c-2"],
+              initialTurnIds: ["t-r20-c-1", "t-r20-c-2"],
+              initialUserMessageIds: ["m-r20-c-1", "m-r20-c-2"],
+              trustLevel: "untrusted",
+            },
+          }),
+        ).rejects.toThrow(/active source turn on the source thread/i);
+        await expect(
+          h.queue.enqueue({
+            source: "external",
+            command: {
+              type: "StartArena",
+              projectId: "proj-r18-q",
+              arenaGroupId: "arena-r20-cross-thread",
+              sourceThreadId: "coord-r18-q",
+              sourceTurnId: "t-r18-q-1",
+              sourceSeq: 0,
+              title: "Wrong Thread Source Turn Arena",
+              prompt: "Should reject turn from another thread",
+              baseCommit: "abc",
+              contextVersion: 0,
+              engines: ["codex", "claude"],
+              workerThreadIds: ["w-r20-x-1", "w-r20-x-2"],
+              initialTurnIds: ["t-r20-x-1", "t-r20-x-2"],
+              initialUserMessageIds: ["m-r20-x-1", "m-r20-x-2"],
+              trustLevel: "untrusted",
+            },
+          }),
+        ).rejects.toThrow(/active source turn on the source thread/i);
+        expect(h.queue.getState().threads["w-r20-c-1"]).toBeUndefined();
+        expect(h.queue.getState().threads["w-r20-x-1"]).toBeUndefined();
       } finally {
         h.db.close();
       }

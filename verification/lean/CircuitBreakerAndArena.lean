@@ -329,21 +329,17 @@ theorem arena_fairness_shared_snapshot
   have hW2 := hValid.2 w₂ h₂
   exact ⟨hW1.1.trans hW2.1.symm, hW1.2.1.trans hW2.2.1.symm⟩
 
-/--
-Invariant 5 (`adopt_produces_unique_winner`):
-Adopting a participating worker in a `ValidArena` produces `status = adopted` with
-`winnerId = some chosenId`, exactly one `.winner` worker record, every non-winner worker
-`archived`, and the chosen winner worker `winner`.
--/
-theorem adopt_produces_unique_winner
+private theorem adoptWinner_eq_some
     (arena next : Arena) (chosenId : Nat)
-    (hValid : ValidArena arena)
     (hAdopt : adoptWinner arena chosenId = some next) :
-    next.status = .adopted ∧
-    next.winnerId = some chosenId ∧
-    (next.workers.filter (fun w => decide (w.status = .winner))).length = 1 ∧
-    (∀ w ∈ next.workers, w.workerId ≠ chosenId → w.status = .archived) ∧
-    (∀ w ∈ next.workers, w.workerId = chosenId → w.status = .winner) := by
+    (arena.status = .running ∨ arena.status = .comparing) ∧
+    isParticipant arena chosenId = true ∧
+    next = {
+      arena with
+      status := .adopted
+      winnerId := some chosenId
+      workers := arena.workers.map (finalizeArenaWorker chosenId)
+    } := by
   unfold adoptWinner at hAdopt
   cases hSt : arena.status with
   | adopted =>
@@ -361,21 +357,7 @@ theorem adopt_produces_unique_winner
     | true =>
       rw [hPart] at hAdopt
       simp at hAdopt
-      subst hAdopt
-      refine ⟨rfl, rfl, ?_, ?_, ?_⟩
-      · exact length_filter_finalize_winner_eq_one arena.workers chosenId hValid.1 hPart
-      · intro w hMem hNe
-        rcases List.mem_map.mp hMem with ⟨orig, _, rfl⟩
-        unfold finalizeArenaWorker at hNe ⊢
-        by_cases hEq : orig.workerId = chosenId
-        · simp [hEq] at hNe
-        · simp [hEq]
-      · intro w hMem hEqW
-        rcases List.mem_map.mp hMem with ⟨orig, _, rfl⟩
-        unfold finalizeArenaWorker at hEqW ⊢
-        by_cases hEq : orig.workerId = chosenId
-        · simp [hEq]
-        · simp [hEq] at hEqW
+      exact ⟨Or.inl rfl, rfl, hAdopt.symm⟩
   | comparing =>
     rw [hSt] at hAdopt
     cases hPart : isParticipant arena chosenId with
@@ -385,21 +367,38 @@ theorem adopt_produces_unique_winner
     | true =>
       rw [hPart] at hAdopt
       simp at hAdopt
-      subst hAdopt
-      refine ⟨rfl, rfl, ?_, ?_, ?_⟩
-      · exact length_filter_finalize_winner_eq_one arena.workers chosenId hValid.1 hPart
-      · intro w hMem hNe
-        rcases List.mem_map.mp hMem with ⟨orig, _, rfl⟩
-        unfold finalizeArenaWorker at hNe ⊢
-        by_cases hEq : orig.workerId = chosenId
-        · simp [hEq] at hNe
-        · simp [hEq]
-      · intro w hMem hEqW
-        rcases List.mem_map.mp hMem with ⟨orig, _, rfl⟩
-        unfold finalizeArenaWorker at hEqW ⊢
-        by_cases hEq : orig.workerId = chosenId
-        · simp [hEq]
-        · simp [hEq] at hEqW
+      exact ⟨Or.inr rfl, rfl, hAdopt.symm⟩
+
+/--
+Invariant 5 (`adopt_produces_unique_winner`):
+Adopting a participating worker in a `ValidArena` produces `status = adopted` with
+`winnerId = some chosenId`, exactly one `.winner` worker record, every non-winner worker
+`archived`, and the chosen winner worker `winner`.
+-/
+theorem adopt_produces_unique_winner
+    (arena next : Arena) (chosenId : Nat)
+    (hValid : ValidArena arena)
+    (hAdopt : adoptWinner arena chosenId = some next) :
+    next.status = .adopted ∧
+    next.winnerId = some chosenId ∧
+    (next.workers.filter (fun w => decide (w.status = .winner))).length = 1 ∧
+    (∀ w ∈ next.workers, w.workerId ≠ chosenId → w.status = .archived) ∧
+    (∀ w ∈ next.workers, w.workerId = chosenId → w.status = .winner) := by
+  rcases adoptWinner_eq_some arena next chosenId hAdopt with ⟨_, hPart, rfl⟩
+  refine ⟨rfl, rfl, ?_, ?_, ?_⟩
+  · exact length_filter_finalize_winner_eq_one arena.workers chosenId hValid.1 hPart
+  · intro w hMem hNe
+    rcases List.mem_map.mp hMem with ⟨orig, _, rfl⟩
+    unfold finalizeArenaWorker at hNe ⊢
+    by_cases hEq : orig.workerId = chosenId
+    · simp [hEq] at hNe
+    · simp [hEq]
+  · intro w hMem hEqW
+    rcases List.mem_map.mp hMem with ⟨orig, _, rfl⟩
+    unfold finalizeArenaWorker at hEqW ⊢
+    by_cases hEq : orig.workerId = chosenId
+    · simp [hEq]
+    · simp [hEq] at hEqW
 
 /--
 Invariant 6 (`adopted_arena_irreversible`):
@@ -478,50 +477,15 @@ theorem adoptWinner_preserves_validArena
       by_cases h : x.workerId = chosenId <;> simp [finalizeArenaWorker, h]
     rw [hEq]
     exact hP
-  unfold adoptWinner at hAdopt
-  cases hSt : arena.status with
-  | adopted =>
-    rw [hSt] at hAdopt
-    cases hAdopt
-  | cancelled =>
-    rw [hSt] at hAdopt
-    cases hAdopt
-  | running =>
-    rw [hSt] at hAdopt
-    cases hPart : isParticipant arena chosenId with
-    | false =>
-      rw [hPart] at hAdopt
-      simp at hAdopt
-    | true =>
-      rw [hPart] at hAdopt
-      simp at hAdopt
-      subst hAdopt
-      refine ⟨hPairNext arena.workers hValid.1, ?_⟩
-      intro w hMem
-      rcases List.mem_map.mp hMem with ⟨orig, hOrigMem, rfl⟩
-      have hOrig := hValid.2 orig hOrigMem
-      unfold finalizeArenaWorker
-      by_cases hEq : orig.workerId = chosenId
-      · simp [hEq, hOrig]
-      · simp [hEq, hOrig]
-  | comparing =>
-    rw [hSt] at hAdopt
-    cases hPart : isParticipant arena chosenId with
-    | false =>
-      rw [hPart] at hAdopt
-      simp at hAdopt
-    | true =>
-      rw [hPart] at hAdopt
-      simp at hAdopt
-      subst hAdopt
-      refine ⟨hPairNext arena.workers hValid.1, ?_⟩
-      intro w hMem
-      rcases List.mem_map.mp hMem with ⟨orig, hOrigMem, rfl⟩
-      have hOrig := hValid.2 orig hOrigMem
-      unfold finalizeArenaWorker
-      by_cases hEq : orig.workerId = chosenId
-      · simp [hEq, hOrig]
-      · simp [hEq, hOrig]
+  rcases adoptWinner_eq_some arena next chosenId hAdopt with ⟨_, _, rfl⟩
+  refine ⟨hPairNext arena.workers hValid.1, ?_⟩
+  intro w hMem
+  rcases List.mem_map.mp hMem with ⟨orig, hOrigMem, rfl⟩
+  have hOrig := hValid.2 orig hOrigMem
+  unfold finalizeArenaWorker
+  by_cases hEq : orig.workerId = chosenId
+  · simp [hEq, hOrig]
+  · simp [hEq, hOrig]
 
 /--
 Two-step irreversibility (`adoptWinner_twice_fails`):
@@ -532,22 +496,8 @@ theorem adoptWinner_twice_fails
     (arena first : Arena) (firstWinner secondWinner : Nat)
     (hFirst : adoptWinner arena firstWinner = some first) :
     adoptWinner first secondWinner = none := by
-  have hAdopted : first.status = .adopted := by
-    unfold adoptWinner at hFirst
-    cases hSt : arena.status with
-    | adopted => rw [hSt] at hFirst; cases hFirst
-    | cancelled => rw [hSt] at hFirst; cases hFirst
-    | running =>
-      rw [hSt] at hFirst
-      cases hPart : isParticipant arena firstWinner with
-      | false => rw [hPart] at hFirst; simp at hFirst
-      | true => rw [hPart] at hFirst; simp at hFirst; subst hFirst; rfl
-    | comparing =>
-      rw [hSt] at hFirst
-      cases hPart : isParticipant arena firstWinner with
-      | false => rw [hPart] at hFirst; simp at hFirst
-      | true => rw [hPart] at hFirst; simp at hFirst; subst hFirst; rfl
-  exact adopted_arena_irreversible first secondWinner hAdopted
+  rcases adoptWinner_eq_some arena first firstWinner hFirst with ⟨_, _, rfl⟩
+  exact adopted_arena_irreversible _ secondWinner rfl
 
 /-! ## 3. Master Bundled Safety Contract -/
 

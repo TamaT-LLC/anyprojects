@@ -124,8 +124,11 @@ function isClientFrame(value: unknown): value is ClientFrame {
   if (!value || typeof value !== "object") {
     return false;
   }
-  const t = (value as { t?: unknown }).t;
-  return t === "subscribe" || t === "requestBody" || t === "requestDiff" || t === "command";
+  const obj = value as { t?: unknown; requestId?: unknown };
+  if (obj.t === "requestDiff") {
+    return obj.requestId === undefined || typeof obj.requestId === "string";
+  }
+  return obj.t === "subscribe" || obj.t === "requestBody" || obj.t === "command";
 }
 
 /**
@@ -164,6 +167,7 @@ export class WsGateway {
   private readonly liveBuffers = new Map<string, LiveStreamEntry>();
   private readonly completedMessages = new Set<string>();
   private readonly deltaHistory = new Map<string, DeltaHistoryEntry[]>();
+  private readonly lastSeqByProject = new Map<string, number>();
   private unsubscribeQueue: (() => void) | null = null;
 
   constructor(options: WsGatewayOptions) {
@@ -523,7 +527,6 @@ export class WsGateway {
   }
 
   private handleCommittedCommand(result: ExecutedCommandResult): void {
-    const projectId = result.command.projectId;
     const ops = result.ops;
     if (ops.length === 0) {
       return;
@@ -550,57 +553,185 @@ export class WsGateway {
       }
     }
 
-    // Record delta history for fast same-epoch delta catch-up
-    const history = this.deltaHistory.get(projectId) ?? [];
-    history.push({
-      projectId,
-      prevSeq: result.prevSeq,
-      seq: result.seq,
-      ops,
-    });
-    if (history.length > MAX_DELTA_REPLAY_BATCH) {
-      history.splice(0, history.length - MAX_DELTA_REPLAY_BATCH);
-    }
-    this.deltaHistory.set(projectId, history);
-
-    // If a new streaming message started, register live buffer (Invariant I1: delta goes out now!)
-    for (const op of ops) {
-      if (op.op === "message.started" && op.item.status === "streaming") {
-        this.registerLiveMessage(op.item.id, projectId, op.item.threadId, op.item.turnId);
+    const defaultProjectId = result.command.projectId;
+    const resolveOpProjectId = (op: ProjectionOp): string | null => {
+      switch (op.op) {
+        case "circuit.updated":
+          return null;
+        case "project.upserted":
+          return op.project.id;
+        case "thread.upserted":
+          return op.thread.projectId;
+        case "turn.upserted":
+          return result.state.threads[op.turn.threadId]?.projectId ?? defaultProjectId;
+        case "message.started":
+          return result.state.threads[op.item.threadId]?.projectId ?? defaultProjectId;
+        case "message.completed":
+        case "message.interrupted": {
+          const msg = result.state.messages[op.id];
+          return (
+            (msg ? result.state.threads[msg.threadId]?.projectId : undefined) ?? defaultProjectId
+          );
+        }
+        case "toolCall.upserted":
+          return result.state.threads[op.item.threadId]?.projectId ?? defaultProjectId;
+        case "permission.upserted":
+          return result.state.threads[op.permission.threadId]?.projectId ?? defaultProjectId;
+        case "btw.spawned":
+        case "btw.updated":
+          return (
+            result.state.threads[op.chip.threadId]?.projectId ??
+            result.state.threads[op.chip.workerThreadId]?.projectId ??
+            defaultProjectId
+          );
+        case "task.upserted":
+          return op.task.projectId;
+        case "arena.upserted":
+          return op.arena.projectId;
+        case "failover.upserted":
+          return op.suggestion.projectId;
+        case "pr.created":
+          return result.state.threads[op.pr.threadId]?.projectId ?? defaultProjectId;
+        case "worktree.created":
+          return result.state.threads[op.worktree.threadId]?.projectId ?? defaultProjectId;
+        case "worktree.removed":
+        case "conflicts.updated":
+        case "inbox.summaryUpdated":
+          return result.state.threads[op.threadId]?.projectId ?? defaultProjectId;
+        case "context.docUpdated":
+          return op.doc.projectId;
+        case "context.entryAppended":
+          return op.entry.projectId;
+        case "context.proposalUpserted":
+          return op.proposal.projectId;
+        case "coordinator.violationRecorded":
+          return op.violation.projectId;
+        default:
+          return defaultProjectId;
       }
-    }
-
-    const deltaFrame: ServerFrame = {
-      t: "delta",
-      prevSeq: result.prevSeq,
-      seq: result.seq,
-      ops,
     };
 
-    for (const client of this.clients.values()) {
-      if (!client.subscribed || client.ws.readyState !== WebSocket.OPEN) {
+    const opsByProject = new Map<string, ProjectionOp[]>();
+    const globalCircuitOps: ProjectionOp[] = [];
+    for (const op of ops) {
+      const targetProj = resolveOpProjectId(op);
+      if (targetProj === null) {
+        globalCircuitOps.push(op);
         continue;
       }
+      const list = opsByProject.get(targetProj) ?? [];
+      list.push(op);
+      opsByProject.set(targetProj, list);
+    }
 
-      // If client was subscribed to empty "" before any project existed and a project was just created,
-      // attach them to the newly created project automatically so they receive the delta seamlessly.
-      if (client.projectId === "" && result.command.type === "CreateProject") {
-        client.projectId = projectId;
-        client.liveThreads.add(result.command.primaryThreadId);
+    if (globalCircuitOps.length > 0) {
+      const targetProjects = new Set<string>([
+        defaultProjectId,
+        ...opsByProject.keys(),
+        ...Object.keys(result.state.projects),
+      ]);
+      for (const client of this.clients.values()) {
+        if (client.subscribed && client.ws.readyState === WebSocket.OPEN && client.projectId) {
+          targetProjects.add(client.projectId);
+        }
       }
-
-      if (client.projectId !== projectId) {
-        continue;
+      for (const projId of targetProjects) {
+        const list = opsByProject.get(projId) ?? [];
+        opsByProject.set(projId, [...globalCircuitOps, ...list]);
       }
+    }
 
-      this.sendFrame(client.ws, deltaFrame);
-      client.lastSentSeq = result.seq;
+    const singleProjectSameCommand = opsByProject.size === 1 && opsByProject.has(defaultProjectId);
+    const firstCommitSeq = Math.max(1, result.seq - Math.max(0, result.events.length - 1));
 
-      for (const op of ops) {
+    for (const [projId, projOps] of opsByProject.entries()) {
+      const projSeq = singleProjectSameCommand ? result.seq : this.mainDb.readLatestSeq(projId);
+      const trackedPrevSeq = this.lastSeqByProject.get(projId);
+      const projPrevSeq =
+        projId === defaultProjectId
+          ? result.prevSeq
+          : this.mainDb.readLatestSeqBefore(projId, firstCommitSeq);
+
+      if (projPrevSeq !== undefined && projPrevSeq < projSeq) {
+        const history = this.deltaHistory.get(projId) ?? [];
+        history.push({
+          projectId: projId,
+          prevSeq: projPrevSeq,
+          seq: projSeq,
+          ops: projOps,
+        });
+        if (history.length > MAX_DELTA_REPLAY_BATCH) {
+          history.splice(0, history.length - MAX_DELTA_REPLAY_BATCH);
+        }
+        this.deltaHistory.set(projId, history);
+      }
+      this.lastSeqByProject.set(projId, Math.max(trackedPrevSeq ?? 0, projSeq));
+
+      for (const op of projOps) {
         if (op.op === "message.started" && op.item.status === "streaming") {
-          client.sentOff.set(op.item.id, op.item.text.length);
-        } else if (op.op === "message.completed" || op.op === "message.interrupted") {
-          client.sentOff.delete(op.id);
+          this.registerLiveMessage(op.item.id, projId, op.item.threadId, op.item.turnId);
+        }
+      }
+
+      for (const client of this.clients.values()) {
+        if (!client.subscribed || client.ws.readyState !== WebSocket.OPEN) {
+          continue;
+        }
+
+        // If client was subscribed to empty "" before any project existed and a project was just created,
+        // attach them to the newly created project automatically so they receive the delta seamlessly.
+        if (
+          client.projectId === "" &&
+          result.command.type === "CreateProject" &&
+          projId === defaultProjectId
+        ) {
+          client.projectId = projId;
+          client.liveThreads.add(result.command.primaryThreadId);
+        }
+
+        if (client.projectId !== projId) {
+          continue;
+        }
+
+        if (
+          projPrevSeq !== undefined &&
+          projPrevSeq < projSeq &&
+          client.lastSentSeq === projPrevSeq
+        ) {
+          const deltaFrame: ServerFrame = {
+            t: "delta",
+            prevSeq: projPrevSeq,
+            seq: projSeq,
+            ops: projOps,
+          };
+          this.sendFrame(client.ws, deltaFrame);
+          client.lastSentSeq = projSeq;
+
+          for (const op of projOps) {
+            if (op.op === "message.started" && op.item.status === "streaming") {
+              client.sentOff.set(op.item.id, op.item.text.length);
+            } else if (op.op === "message.completed" || op.op === "message.interrupted") {
+              client.sentOff.delete(op.id);
+            }
+          }
+        } else if (client.lastSentSeq < projSeq) {
+          const snap = this.mainDb.readWorkspaceSnapshot(
+            projId,
+            this.getLiveTextMap(),
+            this.safeMode,
+          );
+          this.sendFrame(client.ws, {
+            t: "snapshot",
+            epoch: this.epoch,
+            seq: snap.seq,
+            state: snap.state,
+          });
+          client.lastSentSeq = snap.seq;
+          this.lastSeqByProject.set(
+            projId,
+            Math.max(this.lastSeqByProject.get(projId) ?? 0, snap.seq),
+          );
+          client.sentOff.clear();
         }
       }
     }
@@ -633,7 +764,7 @@ export class WsGateway {
         this.handleRequestBody(client, parsed.mid);
         break;
       case "requestDiff":
-        void this.handleRequestDiff(client, parsed.threadId);
+        void this.handleRequestDiff(client, parsed.threadId, parsed.requestId);
         break;
       case "command":
         void this.handleClientCommand(client, parsed.commandId, parsed.payload);
@@ -677,8 +808,12 @@ export class WsGateway {
             seq: delta.seq,
             ops: delta.ops,
           });
-          client.lastSentSeq = delta.seq;
         }
+        client.lastSentSeq = latestSeq;
+        this.lastSeqByProject.set(
+          targetProjectId,
+          Math.max(this.lastSeqByProject.get(targetProjectId) ?? 0, latestSeq),
+        );
 
         // Send `stream.reset` for any live streaming message in subscribed liveThreads
         // that was newly subscribed or during reconnect catch-up.
@@ -716,6 +851,12 @@ export class WsGateway {
     client.projectId = targetProjectId;
     client.liveThreads = nextLiveThreads;
     client.lastSentSeq = seq;
+    if (targetProjectId) {
+      this.lastSeqByProject.set(
+        targetProjectId,
+        Math.max(this.lastSeqByProject.get(targetProjectId) ?? 0, seq),
+      );
+    }
     client.sentOff.clear();
 
     // Seed sentOff for every streaming item included in the snapshot so subsequent stream frames
@@ -764,6 +905,18 @@ export class WsGateway {
     if (expectedPrev !== latestSeq) {
       return null;
     }
+    const circuitSeqs = this.mainDb.readCircuitEventSeqsInRange(lastSeq, latestSeq);
+    for (const cSeq of circuitSeqs) {
+      const covered = matching.some(
+        (entry) =>
+          entry.prevSeq < cSeq &&
+          cSeq <= entry.seq &&
+          entry.ops.some((op) => op.op === "circuit.updated"),
+      );
+      if (!covered) {
+        return null;
+      }
+    }
     return matching;
   }
 
@@ -780,6 +933,7 @@ export class WsGateway {
   private async handleRequestDiff(
     client: ClientSubscriptionState,
     threadId: string,
+    requestId?: string,
   ): Promise<void> {
     let diff: ThreadDiffPayload;
     if (this.getThreadDiffHandler) {
@@ -806,6 +960,7 @@ export class WsGateway {
     this.sendFrame(client.ws, {
       t: "diff",
       diff,
+      ...(requestId !== undefined ? { requestId } : {}),
     });
   }
 
@@ -826,8 +981,8 @@ export class WsGateway {
       let result: ExecutedCommandResult;
       if (payload.type === "CreatePullRequest") {
         result = await this.executeCreatePullRequest(commandId, payload);
-      } else if (payload.type === "StartArena" && this.startArenaHandler) {
-        result = await this.startArenaHandler(commandId, payload);
+      } else if (payload.type === "StartArena") {
+        result = await this.executeStartArena(commandId, payload);
       } else if (payload.type === "AdoptArenaWinner") {
         result = await this.executeAdoptArenaWinner(commandId, payload);
       } else if (payload.type === "DiscardArena") {
@@ -873,6 +1028,19 @@ export class WsGateway {
       );
     }
     return this.createPullRequestHandler(commandId, payload);
+  }
+
+  private async executeStartArena(
+    commandId: string,
+    payload: Extract<ClientCommandPayload, { type: "StartArena" }>,
+  ): Promise<ExecutedCommandResult> {
+    if (!this.startArenaHandler) {
+      throw new CommandQueueError(
+        "UNSUPPORTED",
+        "StartArena handler is not configured on this server",
+      );
+    }
+    return this.startArenaHandler(commandId, payload);
   }
 
   private async executeAdoptArenaWinner(

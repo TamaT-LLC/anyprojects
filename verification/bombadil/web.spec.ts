@@ -65,6 +65,7 @@ type PageSnapshot = {
   readonly hasRemindLaterControls: boolean;
   readonly pendingFailoverCount: number;
   readonly hasSeedFailoverBanner: boolean;
+  readonly hasPendingFailoverMarker: boolean;
   readonly seedFailoverPendingInProject: boolean;
   readonly openCircuitCount: number;
 };
@@ -293,9 +294,9 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   const hasSeedFailoverBanner = Boolean(
     mainEl?.querySelector('[data-failover-id="failover-seed-01"]'),
   );
-  const pendingFailoverAttr =
-    doc.querySelector("[data-pending-failover-ids]")?.getAttribute("data-pending-failover-ids") ??
-    "";
+  const pendingFailoverEl = doc.querySelector("[data-pending-failover-ids]");
+  const hasPendingFailoverMarker = pendingFailoverEl !== null;
+  const pendingFailoverAttr = pendingFailoverEl?.getAttribute("data-pending-failover-ids") ?? "";
   const seedFailoverPendingInProject = pendingFailoverAttr
     .split(",")
     .map((v) => v.trim())
@@ -354,6 +355,7 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     hasRemindLaterControls,
     pendingFailoverCount,
     hasSeedFailoverBanner,
+    hasPendingFailoverMarker,
     seedFailoverPendingInProject,
     openCircuitCount,
   };
@@ -631,10 +633,10 @@ const openFirstArena = registerCustomAction("openFirstArena", async (doc) => {
 });
 
 const adoptFirstArenaWinner = registerCustomAction("adoptFirstArenaWinner", async (doc) => {
-  const btn = doc.querySelector("main button[data-arena-adopt]") as HTMLButtonElement | null;
-  if (btn && !btn.disabled) {
-    btn.click();
-  }
+  const btn = doc.querySelector(
+    "main button[data-arena-adopt]:enabled",
+  ) as HTMLButtonElement | null;
+  btn?.click();
 });
 
 const backFromArena = registerCustomAction("backFromArena", async (doc) => {
@@ -745,8 +747,7 @@ const arenaOpenActions = actions(() => [openFirstArena()]).when(
   () =>
     pageSnapshot.current.isConnected &&
     pageSnapshot.current.hasOpenableArena &&
-    !pageSnapshot.current.hasArenaView &&
-    !pageSnapshot.current.arenaAdopted,
+    !pageSnapshot.current.hasArenaView,
 );
 
 const arenaViewActions = actions(() => [adoptFirstArenaWinner(), backFromArena()]).when(
@@ -992,6 +993,7 @@ export const exercisesFailoverBanner = eventually(() => {
         pageSnapshot.current.isConnected &&
         pageSnapshot.current.hasActiveProject &&
         pageSnapshot.current.activeProjectId === seedProjectId &&
+        pageSnapshot.current.hasPendingFailoverMarker &&
         !pageSnapshot.current.seedFailoverPendingInProject,
     ),
   );

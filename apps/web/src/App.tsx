@@ -345,8 +345,8 @@ export function App() {
     wsClient?.requestDiff(threadId);
   };
 
-  const handleRequestDiffForThread = (threadId: string) => {
-    wsClient?.requestDiff(threadId);
+  const handleRequestDiffForThread = (threadId: string): boolean => {
+    return wsClient?.requestDiff(threadId) ?? false;
   };
 
   const handleBtwRequested = (input: BtwSlashSubmitInput) => {
@@ -387,8 +387,9 @@ export function App() {
     if (!projectId || !sourceThreadId) {
       return;
     }
+    const promptChars = Array.from(input.prompt);
     const shortTitle =
-      input.prompt.length > 48 ? `${input.prompt.slice(0, 48).trim()}…` : input.prompt;
+      promptChars.length > 48 ? `${promptChars.slice(0, 48).join("").trim()}…` : input.prompt;
     wsClient?.startArena({
       projectId,
       sourceThreadId,
@@ -616,6 +617,7 @@ export function App() {
             pendingMessageIds={pendingMessageIds()}
             safeMode={store.state.safeMode}
             engineCircuits={store.state.engineCircuits}
+            circuitNowMs={store.circuitNowMs()}
             pendingFailovers={pendingFailovers()}
             inboxPendingCount={store.state.inboxPendingCount}
             autonomousPaused={store.state.autonomousPaused}
@@ -646,6 +648,9 @@ export function App() {
             turns={store.state.turns}
             diffs={store.state.diffs}
             diffLoading={store.state.diffLoading}
+            diffError={store.state.diffError}
+            diffReceivedCount={store.state.diffReceivedCount}
+            worktrees={store.state.worktrees}
             safeMode={store.state.safeMode}
             lastError={store.state.lastError}
             isConnected={isConnected()}
@@ -673,6 +678,7 @@ export function App() {
         tasks={projectTasks()}
         sharedContext={store.state.sharedContext}
         engineCircuits={store.state.engineCircuits}
+        circuitNowMs={store.circuitNowMs()}
         inboxPendingCount={store.state.inboxPendingCount}
         autonomousPaused={store.state.autonomousPaused}
         autonomousTurnsSinceUser={store.state.autonomousTurnsSinceUser}

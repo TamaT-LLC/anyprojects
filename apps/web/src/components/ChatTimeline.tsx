@@ -23,6 +23,7 @@ import {
   TurnStatusPill,
 } from "./EngineBadge.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
+import { resolveEffectiveCircuitState } from "./RightInspector.js";
 
 const EFFORT_LEVELS = ["", "low", "medium", "high"] as const;
 
@@ -58,6 +59,7 @@ export interface ChatTimelineProps {
   readonly pendingMessageIds: ReadonlySet<string>;
   readonly safeMode: SafeModeState;
   readonly engineCircuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
+  readonly circuitNowMs?: number;
   readonly pendingFailovers: readonly FailoverSuggestion[];
   readonly inboxPendingCount: number;
   readonly autonomousPaused: boolean;
@@ -262,9 +264,12 @@ export function ChatTimeline(props: ChatTimelineProps) {
     ),
   );
 
-  const currentEngineCircuit = createMemo(() => {
+  const currentEngineCircuitState = createMemo(() => {
     const eng = props.thread?.preferredEngine;
-    return eng ? props.engineCircuits[eng] : undefined;
+    return resolveEffectiveCircuitState(
+      eng ? props.engineCircuits[eng] : undefined,
+      props.circuitNowMs,
+    );
   });
 
   const matchingSlashHint = createMemo(() => {
@@ -427,8 +432,14 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 const target = targetEngine();
                 return target ? ENGINE_META[target].label : null;
               };
-              const threadTitle = () =>
-                props.threads[suggestion.threadId]?.title ?? suggestion.threadId.slice(-6);
+              const suggestionThread = () => props.threads[suggestion.threadId];
+              const suggestionStaleOrArchived = () => {
+                const th = suggestionThread();
+                return (
+                  !th || th.status === "archived" || th.preferredEngine !== suggestion.failedEngine
+                );
+              };
+              const threadTitle = () => suggestionThread()?.title ?? suggestion.threadId.slice(-6);
 
               return (
                 <div
@@ -454,18 +465,27 @@ export function ChatTimeline(props: ChatTimelineProps) {
 
                   <div class="flex shrink-0 items-center gap-1.5">
                     <Show when={targetEngine()}>
-                      {(target) => (
-                        <button
-                          type="button"
-                          data-failover-action="accept"
-                          aria-label={`Switch to ${ENGINE_META[target()].label} & Continue`}
-                          disabled={!props.isConnected}
-                          onClick={() => props.onAcceptFailover(suggestion.id, target())}
-                          class="rounded-md border border-emerald-400/40 bg-emerald-600/90 px-2.5 py-1 text-[11.5px] font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-50"
-                        >
-                          Switch to {ENGINE_META[target()].label} &amp; Continue
-                        </button>
-                      )}
+                      {(target) => {
+                        const targetBlocked = () =>
+                          resolveEffectiveCircuitState(
+                            props.engineCircuits[target()],
+                            props.circuitNowMs,
+                          ) === "open";
+                        return (
+                          <button
+                            type="button"
+                            data-failover-action="accept"
+                            aria-label={`Switch to ${ENGINE_META[target()].label} & Continue`}
+                            disabled={
+                              !props.isConnected || targetBlocked() || suggestionStaleOrArchived()
+                            }
+                            onClick={() => props.onAcceptFailover(suggestion.id, target())}
+                            class="rounded-md border border-emerald-400/40 bg-emerald-600/90 px-2.5 py-1 text-[11.5px] font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-50"
+                          >
+                            Switch to {ENGINE_META[target()].label} &amp; Continue
+                          </button>
+                        );
+                      }}
                     </Show>
                     <button
                       type="button"
@@ -528,13 +548,25 @@ export function ChatTimeline(props: ChatTimelineProps) {
                   {t().role}
                 </span>
                 <EngineBadge engine={t().preferredEngine} />
-                <Show when={currentEngineCircuit()?.state === "open"}>
-                  <span
-                    title="Circuit breaker open due to quota limit"
-                    class="rounded-full border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-rose-300"
+                <Show when={currentEngineCircuitState() !== "closed"}>
+                  <Show
+                    when={currentEngineCircuitState() === "open"}
+                    fallback={
+                      <span
+                        title="Circuit breaker cooldown expired; half-open probe ready"
+                        class="rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-300"
+                      >
+                        Half-Open
+                      </span>
+                    }
                   >
-                    Open (Cooldown)
-                  </span>
+                    <span
+                      title="Circuit breaker open due to quota limit"
+                      class="rounded-full border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-rose-300"
+                    >
+                      Open (Cooldown)
+                    </span>
+                  </Show>
                 </Show>
                 <Show when={t().readOnly}>
                   <span class="rounded border border-cyan-500/35 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] uppercase text-cyan-300">

@@ -6,6 +6,7 @@ import type {
   SafeModeState,
   Thread,
   ThreadDiffPayload,
+  ThreadWorktreeInfo,
   Turn,
 } from "@anyprojects/contracts";
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
@@ -31,6 +32,8 @@ export interface ArenaWorkerEntry {
   readonly hasActiveTurn: boolean;
   readonly diff: ThreadDiffPayload | undefined;
   readonly diffLoading: boolean;
+  readonly diffError: string | null;
+  readonly hasAdoptableWorktree: boolean;
   readonly isWinner: boolean;
 }
 
@@ -51,12 +54,83 @@ export function computeArenaDiffTotals(diff: ThreadDiffPayload | undefined): Are
   };
 }
 
+export function compareTurnsNewestFirst(a: Turn, b: Turn): number {
+  if (a.ordinal !== undefined && b.ordinal !== undefined && a.ordinal !== b.ordinal) {
+    return b.ordinal - a.ordinal;
+  }
+  if (b.startedAt !== a.startedAt) {
+    return b.startedAt - a.startedAt;
+  }
+  if (a.ordinal !== undefined || b.ordinal !== undefined) {
+    return (b.ordinal ?? -1) - (a.ordinal ?? -1);
+  }
+  return 0;
+}
+
+export function resolveTerminalFetchKey(turn: Turn | undefined): string | null {
+  if (
+    turn !== undefined &&
+    (turn.status === "completed" || turn.status === "failed" || turn.status === "interrupted")
+  ) {
+    return `${turn.id}:${turn.status}`;
+  }
+  return null;
+}
+
+export function isArenaDiffStale(entry: ArenaWorkerEntry, fetchedKey?: string | null): boolean {
+  if (!entry.diff) {
+    return false;
+  }
+  const terminalKey = resolveTerminalFetchKey(entry.latestTurn);
+  if (terminalKey === null) {
+    return false;
+  }
+  if (fetchedKey !== undefined) {
+    return fetchedKey !== terminalKey;
+  }
+  const expectedCheckpoint =
+    entry.latestTurn?.endCheckpointRef ?? entry.thread?.latestCheckpointRef ?? null;
+  if (expectedCheckpoint && entry.diff.headRef !== expectedCheckpoint) {
+    return true;
+  }
+  return false;
+}
+
+export function isArenaAdoptionDisabled(params: {
+  readonly isConnected: boolean;
+  readonly isFinalized: boolean;
+  readonly entry: Pick<ArenaWorkerEntry, "hasActiveTurn" | "hasAdoptableWorktree" | "diff"> & {
+    readonly diffLoading?: boolean;
+    readonly diffError?: string | null;
+    readonly latestTurn?: Turn | undefined;
+    readonly thread?: Pick<Thread, "status"> | undefined;
+  };
+  readonly isDiffStale: boolean;
+}): boolean {
+  const status = params.entry.thread?.status;
+  return (
+    !params.isConnected ||
+    params.isFinalized ||
+    params.entry.hasActiveTurn ||
+    Boolean(params.entry.diffLoading) ||
+    Boolean(params.entry.diffError) ||
+    status === "queued" ||
+    status === "awaiting_permission" ||
+    params.entry.latestTurn === undefined ||
+    params.isDiffStale ||
+    !params.entry.hasAdoptableWorktree ||
+    (params.entry.hasAdoptableWorktree && params.entry.diff === undefined)
+  );
+}
+
 export function buildArenaWorkerEntries(
   arena: ArenaGroup,
   threads: Readonly<Record<string, Thread>>,
   turns: Readonly<Record<string, Turn>>,
   diffs: Readonly<Record<string, ThreadDiffPayload>>,
   diffLoading: Readonly<Record<string, boolean>>,
+  worktrees?: Readonly<Record<string, ThreadWorktreeInfo>>,
+  diffError: Readonly<Record<string, string | null>> = {},
 ): readonly ArenaWorkerEntry[] {
   const allTurns = Object.values(turns);
   return arena.workerThreadIds.map((threadId, idx) => {
@@ -64,12 +138,13 @@ export function buildArenaWorkerEntries(
     const engine = thread?.preferredEngine ?? arena.engines[idx] ?? "claude";
     const threadTurns = allTurns
       .filter((turn) => turn.threadId === threadId)
-      .sort((a, b) => b.startedAt - a.startedAt);
+      .sort(compareTurnsNewestFirst);
     const latestTurn = threadTurns[0];
     const hasActiveTurn = threadTurns.some(
       (turn) =>
         turn.status === "requested" || turn.status === "dispatched" || turn.status === "streaming",
     );
+    const hasAdoptableWorktree = worktrees ? Boolean(worktrees[threadId]?.branchName) : true;
     return {
       threadId,
       engine,
@@ -78,6 +153,8 @@ export function buildArenaWorkerEntries(
       hasActiveTurn,
       diff: diffs[threadId],
       diffLoading: Boolean(diffLoading[threadId]),
+      diffError: diffError[threadId] ?? null,
+      hasAdoptableWorktree,
       isWinner: arena.winnerThreadId === threadId,
     };
   });
@@ -102,12 +179,15 @@ export interface ArenaSplitViewProps {
   readonly turns: Readonly<Record<string, Turn>>;
   readonly diffs: Readonly<Record<string, ThreadDiffPayload>>;
   readonly diffLoading: Readonly<Record<string, boolean>>;
+  readonly diffError?: Readonly<Record<string, string | null>>;
+  readonly diffReceivedCount?: Readonly<Record<string, number>>;
+  readonly worktrees?: Readonly<Record<string, ThreadWorktreeInfo>>;
   readonly safeMode: SafeModeState;
   readonly lastError: CommandErrorNotice | null;
   readonly isConnected: boolean;
   readonly onBackToChat: () => void;
   readonly onSelectThread: (threadId: string) => void;
-  readonly onRequestDiff: (threadId: string) => void;
+  readonly onRequestDiff: (threadId: string) => boolean;
   readonly onAdoptWinner: (
     arenaGroupId: string,
     winnerThreadId: string,
@@ -121,12 +201,13 @@ export interface ArenaSplitViewProps {
 function ArenaWorkerColumn(props: {
   readonly arena: ArenaGroup;
   readonly entry: ArenaWorkerEntry;
+  readonly isDiffStale: boolean;
   readonly isFinalized: boolean;
   readonly strategy: ArenaAdoptionStrategy;
   readonly isConnected: boolean;
   readonly highlightClient: ShikiHighlightClient;
   readonly onSelectThread: (threadId: string) => void;
-  readonly onRequestDiff: (threadId: string) => void;
+  readonly onRequestDiff: (threadId: string) => boolean;
   readonly onAdoptWinner: (
     arenaGroupId: string,
     winnerThreadId: string,
@@ -159,6 +240,8 @@ function ArenaWorkerColumn(props: {
     "Awaiting checkpoint or finish summary…";
 
   const engineLabel = () => ENGINE_META[props.entry.engine].label;
+
+  const isDiffMissing = () => props.entry.hasAdoptableWorktree && props.entry.diff === undefined;
 
   return (
     <article
@@ -240,6 +323,36 @@ function ArenaWorkerColumn(props: {
           </button>
         </div>
 
+        <Show when={props.entry.diffError}>
+          {(errMsg) => (
+            <div
+              role="alert"
+              class="flex items-center justify-between gap-2 rounded border border-rose-500/35 bg-rose-950/35 px-2.5 py-1.5 text-[11px] text-rose-200"
+            >
+              <span class="min-w-0 truncate">{errMsg()}</span>
+              <button
+                type="button"
+                disabled={!props.isConnected || props.entry.diffLoading}
+                onClick={() => props.onRequestDiff(props.entry.threadId)}
+                class="shrink-0 rounded border border-rose-500/40 bg-rose-500/20 px-2 py-0.5 text-[10.5px] font-medium text-rose-100 hover:bg-rose-500/30 disabled:opacity-50"
+              >
+                Retry Diff
+              </button>
+            </div>
+          )}
+        </Show>
+
+        <Show when={props.isDiffStale}>
+          <div
+            role="status"
+            data-arena-diff-stale={props.entry.threadId}
+            class="rounded border border-amber-500/35 bg-amber-950/35 px-2.5 py-1.5 text-[11px] text-amber-200"
+          >
+            Diff is from an earlier turn/checkpoint — refresh or wait for the latest turn diff
+            before adopting.
+          </div>
+        </Show>
+
         <Show when={props.entry.diff?.truncated}>
           <div class="rounded border border-amber-500/30 bg-amber-950/30 px-2 py-1 text-[11px] text-amber-200">
             Diff output truncated for size safety. Inspect full diff locally before adopting.
@@ -266,6 +379,7 @@ function ArenaWorkerColumn(props: {
                 return (
                   <button
                     type="button"
+                    aria-pressed={selected()}
                     onClick={() => setSelectedFilePath(file.path)}
                     class={`inline-flex max-w-full items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-[10.5px] transition-colors ${
                       selected()
@@ -312,9 +426,23 @@ function ArenaWorkerColumn(props: {
           title={
             props.entry.hasActiveTurn
               ? "Cannot adopt while this worker turn is still running"
-              : undefined
+              : props.entry.thread?.status === "queued" ||
+                  props.entry.thread?.status === "awaiting_permission"
+                ? "Cannot adopt a candidate that has not started running yet"
+                : props.isDiffStale
+                  ? "Cannot adopt while displayed diff is stale; wait for or refresh latest diff"
+                  : !props.entry.hasAdoptableWorktree
+                    ? "Cannot adopt without a worker worktree and branch"
+                    : isDiffMissing()
+                      ? "Cannot adopt until a candidate diff has been loaded; click Refresh Diff"
+                      : undefined
           }
-          disabled={!props.isConnected || props.isFinalized || props.entry.hasActiveTurn}
+          disabled={isArenaAdoptionDisabled({
+            isConnected: props.isConnected,
+            isFinalized: props.isFinalized,
+            entry: props.entry,
+            isDiffStale: props.isDiffStale,
+          })}
           onClick={() => props.onAdoptWinner(props.arena.id, props.entry.threadId, props.strategy)}
           class="flex-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-[12px] font-semibold text-white transition-colors hover:bg-emerald-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
         >
@@ -342,6 +470,8 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
       props.turns,
       props.diffs,
       props.diffLoading,
+      props.worktrees,
+      props.diffError,
     ),
   );
   const entriesById = createMemo<Record<string, ArenaWorkerEntry>>(() => {
@@ -356,55 +486,90 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
     () => props.arena.status === "adopted" || props.arena.status === "discarded",
   );
 
-  const fetchedTerminalTurnByWorker = new Map<string, string>();
+  const inFlightFetchByWorker = new Map<
+    string,
+    { readonly key: string; readonly baselineCount: number }
+  >();
+  const [fetchedKeys, setFetchedKeys] = createSignal<Readonly<Record<string, string>>>({});
+  const failedKeyByWorker = new Map<string, string>();
   let trackedArenaId: string | null = null;
 
-  // Auto-request diffs for arena candidates when uncached or after a turn reaches a terminal state
-  createEffect(() => {
-    const arenaId = props.arena.id;
-    if (trackedArenaId !== arenaId) {
-      fetchedTerminalTurnByWorker.clear();
-      trackedArenaId = arenaId;
-    }
-    if (!props.isConnected) {
-      fetchedTerminalTurnByWorker.clear();
-      return;
-    }
-    const latestTurnByWorker = new Map<string, Turn>();
+  const resolveLatestTurnByWorker = (): Map<string, Turn> => {
+    const map = new Map<string, Turn>();
     for (const turn of Object.values(props.turns)) {
       if (!props.arena.workerThreadIds.includes(turn.threadId)) {
         continue;
       }
-      const prev = latestTurnByWorker.get(turn.threadId);
-      if (!prev || turn.startedAt > prev.startedAt) {
-        latestTurnByWorker.set(turn.threadId, turn);
+      const prev = map.get(turn.threadId);
+      if (!prev || compareTurnsNewestFirst(turn, prev) < 0) {
+        map.set(turn.threadId, turn);
       }
     }
+    return map;
+  };
+
+  const handleRequestDiff = (workerId: string): boolean => {
+    failedKeyByWorker.delete(workerId);
+    const baselineCount = props.diffReceivedCount?.[workerId] ?? 0;
+    const latestTurn = resolveLatestTurnByWorker().get(workerId);
+    const key = resolveTerminalFetchKey(latestTurn) ?? "manual";
+    const sent = props.onRequestDiff(workerId);
+    if (sent) {
+      inFlightFetchByWorker.set(workerId, { key, baselineCount });
+    }
+    return sent;
+  };
+
+  // Auto-request diffs for arena candidates when uncached or after a turn reaches a terminal state.
+  // Distinguishes in-flight requests from completed responses so failures/timeouts keep retryability.
+  createEffect(() => {
+    const arenaId = props.arena.id;
+    let currentFetched = fetchedKeys();
+    if (trackedArenaId !== arenaId || !props.isConnected) {
+      inFlightFetchByWorker.clear();
+      if (Object.keys(currentFetched).length > 0) {
+        setFetchedKeys({});
+        currentFetched = {};
+      }
+      failedKeyByWorker.clear();
+      trackedArenaId = arenaId;
+      if (!props.isConnected) {
+        return;
+      }
+    }
+    const latestTurnByWorker = resolveLatestTurnByWorker();
     for (const workerId of props.arena.workerThreadIds) {
-      if (props.diffLoading[workerId]) {
-        continue;
-      }
-      const latestTurn = latestTurnByWorker.get(workerId);
-      const isTerminal =
-        latestTurn !== undefined &&
-        (latestTurn.status === "completed" ||
-          latestTurn.status === "failed" ||
-          latestTurn.status === "interrupted");
-      const terminalKey = isTerminal ? `${latestTurn.id}:${latestTurn.status}` : null;
-
-      if (props.diffs[workerId] === undefined) {
-        if (terminalKey !== null) {
-          fetchedTerminalTurnByWorker.set(workerId, terminalKey);
-        } else {
-          fetchedTerminalTurnByWorker.delete(workerId);
+      const inFlight = inFlightFetchByWorker.get(workerId);
+      const receivedCount = props.diffReceivedCount?.[workerId] ?? 0;
+      const isLoading = Boolean(props.diffLoading[workerId]);
+      let fetchedForWorker = currentFetched[workerId];
+      if (inFlight) {
+        if (receivedCount > inFlight.baselineCount) {
+          inFlightFetchByWorker.delete(workerId);
+          fetchedForWorker = inFlight.key;
+          setFetchedKeys((prev) => ({ ...prev, [workerId]: inFlight.key }));
+          failedKeyByWorker.delete(workerId);
+        } else if (!isLoading) {
+          inFlightFetchByWorker.delete(workerId);
+          failedKeyByWorker.set(workerId, inFlight.key);
         }
-        props.onRequestDiff(workerId);
+      }
+
+      if (isLoading || inFlightFetchByWorker.has(workerId)) {
         continue;
       }
 
-      if (terminalKey !== null && fetchedTerminalTurnByWorker.get(workerId) !== terminalKey) {
-        fetchedTerminalTurnByWorker.set(workerId, terminalKey);
-        props.onRequestDiff(workerId);
+      const terminalKey = resolveTerminalFetchKey(latestTurnByWorker.get(workerId));
+      const desiredKey =
+        props.diffs[workerId] === undefined ? (terminalKey ?? "initial") : terminalKey;
+      if (desiredKey === null) {
+        continue;
+      }
+      if (fetchedForWorker === desiredKey || failedKeyByWorker.get(workerId) === desiredKey) {
+        continue;
+      }
+      if (props.onRequestDiff(workerId)) {
+        inFlightFetchByWorker.set(workerId, { key: desiredKey, baselineCount: receivedCount });
       }
     }
   });
@@ -529,12 +694,13 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                   <ArenaWorkerColumn
                     arena={props.arena}
                     entry={entryAccessor()}
+                    isDiffStale={isArenaDiffStale(entryAccessor(), fetchedKeys()[workerId] ?? null)}
                     isFinalized={isFinalized()}
                     strategy={adoptStrategy()}
                     isConnected={props.isConnected}
                     highlightClient={highlightClient}
                     onSelectThread={props.onSelectThread}
-                    onRequestDiff={props.onRequestDiff}
+                    onRequestDiff={handleRequestDiff}
                     onAdoptWinner={props.onAdoptWinner}
                   />
                 )}

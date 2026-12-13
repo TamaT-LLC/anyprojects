@@ -14,12 +14,16 @@ import type {
 import { describe, expect, it, vi } from "vitest";
 import {
   buildArenaWorkerEntries,
+  compareTurnsNewestFirst,
   computeArenaDiffTotals,
+  isArenaAdoptionDisabled,
+  isArenaDiffStale,
 } from "../src/components/ArenaSplitView.js";
 import { formatReminderTime, partitionWorkerThreads } from "../src/components/LeftSidebar.js";
 import {
   computeReminderTimestamp,
   formatCircuitStateLabel,
+  reconcileSetupScriptSync,
   resolveEffectiveCircuitState,
 } from "../src/components/RightInspector.js";
 import {
@@ -198,6 +202,22 @@ describe("Phase 4 Slash Command Parser", () => {
       engines: ["claude", "codex", "antigravity", "grok"],
       prompt: "Compare parser designs",
     });
+
+    expect(parseSlashCommand("/arena claude,codex -- ,grok style refactor")).toEqual({
+      kind: "arena",
+      engines: ["claude", "codex"],
+      prompt: ",grok style refactor",
+    });
+
+    expect(parseSlashCommand("/arena claude,codex ,please refactor carefully")).toMatchObject({
+      kind: "error",
+      command: "/arena",
+    });
+    expect(parseSlashCommand("/arena claude,codex -- ,please refactor carefully")).toEqual({
+      kind: "arena",
+      engines: ["claude", "codex"],
+      prompt: ",please refactor carefully",
+    });
   });
 
   it("returns structured errors for malformed commands and passes normal text/paths through", () => {
@@ -225,6 +245,28 @@ describe("Phase 4 Slash Command Parser", () => {
     expect(parseSlashCommand("/arena claude,codex ,grok Compare")).toMatchObject({
       kind: "error",
       command: "/arena",
+    });
+    expect(parseSlashCommand("/arena claude,codex ,grok,agy Compare")).toMatchObject({
+      kind: "error",
+      command: "/arena",
+    });
+    expect(parseSlashCommand("/arena claude,codex ,unknown Compare")).toMatchObject({
+      kind: "error",
+      command: "/arena",
+    });
+    expect(parseSlashCommand("/arena claude,codex ,grok.ts Compare")).toMatchObject({
+      kind: "error",
+      command: "/arena",
+    });
+    expect(parseSlashCommand("/arena claude,codex -- ,grok.ts Compare")).toEqual({
+      kind: "arena",
+      engines: ["claude", "codex"],
+      prompt: ",grok.ts Compare",
+    });
+    expect(parseSlashCommand("/arena claude,codex -- ,grok,agy")).toEqual({
+      kind: "arena",
+      engines: ["claude", "codex"],
+      prompt: ",grok,agy",
     });
     expect(parseSlashCommand("/etc/hosts check file")).toEqual({
       kind: "prompt",
@@ -395,6 +437,26 @@ describe("Phase 4 Arena, Reminders, Circuit Breaker & Failover Store", () => {
     expect(entries).toHaveLength(2);
     expect(entries[1]?.latestTurn?.status).toBe("completed");
     expect(entries[1]?.hasActiveTurn).toBe(false);
+    expect(entries[1]?.hasAdoptableWorktree).toBe(true);
+    const worktreeGatedEntries = buildArenaWorkerEntries(
+      initialArena,
+      store.state.threads,
+      { [sampleTurn.id]: sampleTurn },
+      {},
+      {},
+      {
+        "t-arena-codex": {
+          threadId: "t-arena-codex",
+          repoId: "repo-1",
+          worktreePath: "/tmp/wt-codex",
+          branchName: "ap/arena-codex",
+          baseBranch: "main",
+          baseCommit: "abc123",
+        },
+      },
+    );
+    expect(worktreeGatedEntries[0]?.hasAdoptableWorktree).toBe(false);
+    expect(worktreeGatedEntries[1]?.hasAdoptableWorktree).toBe(true);
     for (const activeStatus of ["requested", "dispatched", "streaming"] as const) {
       const activeEntries = buildArenaWorkerEntries(
         initialArena,
@@ -479,6 +541,43 @@ describe("Phase 4 Arena, Reminders, Circuit Breaker & Failover Store", () => {
     expect(formatCircuitStateLabel("open")).toBe("Open (Cooldown)");
     expect(formatCircuitStateLabel("half_open")).toBe("Half-Open");
     expect(formatCircuitStateLabel("closed")).toBe("Closed");
+
+    // Zero-flicker completion: streaming text length matches `len`, status flips without calling requestBody or clobbering text
+    store.onDelta({
+      t: "delta",
+      prevSeq: 2,
+      seq: 3,
+      ops: [
+        {
+          op: "message.started",
+          item: {
+            kind: "message",
+            id: "m-zf-1",
+            threadId: "t-coord",
+            turnId: "turn-zf-1",
+            role: "assistant",
+            status: "streaming",
+            text: "",
+            ordinal: 10,
+            createdAt: 3100,
+          },
+        },
+      ],
+    });
+    store.onStream({ t: "stream", mid: "m-zf-1", off: 0, text: "streamed hello" });
+    store.onDelta({
+      t: "delta",
+      prevSeq: 3,
+      seq: 4,
+      ops: [{ op: "message.completed", id: "m-zf-1", len: "streamed hello".length }],
+    });
+    const completedMsg = store.state.items["m-zf-1"];
+    expect(completedMsg?.kind).toBe("message");
+    if (completedMsg?.kind === "message") {
+      expect(completedMsg.status).toBe("complete");
+      expect(completedMsg.text).toBe("streamed hello");
+    }
+    expect(requestBody).not.toHaveBeenCalled();
 
     // Epoch reset clears selectedArenaId and replaces arenas cleanly
     store.selectArena("arena-1");
@@ -740,6 +839,461 @@ describe("Phase 4 Arena, Reminders, Circuit Breaker & Failover Store", () => {
     expect(ws2.sent.length).toBe(sentCountBefore);
     expect(callOrder).toEqual(["socket.close", "clearDiffLoading:ready=3:status=disconnected"]);
 
+    // connect() also resets stale diffLoading state
+    store.markDiffLoading("w-arena-1", true);
+    client.connect();
+    expect(store.state.diffLoading["w-arena-1"]).toBeUndefined();
+
     client.dispose();
+  });
+
+  it("advances store.circuitNowMs() automatically when an open circuit cooldown expires", () => {
+    vi.useFakeTimers();
+    try {
+      const store = createWorkspaceStore(
+        { resubscribe: () => {}, requestBody: () => {} },
+        { now: () => Date.now() },
+      );
+      const startMs = Date.now();
+      store.applyFrame({
+        t: "delta",
+        prevSeq: 0,
+        seq: 1,
+        ops: [
+          {
+            op: "circuit.updated",
+            circuit: {
+              engine: "codex",
+              state: "open",
+              consecutiveQuotaErrors: 1,
+              cooldownUntil: startMs + 5_000,
+              openedAt: startMs,
+              lastError: "429",
+            },
+          },
+        ],
+      });
+      expect(
+        resolveEffectiveCircuitState(store.state.engineCircuits.codex, store.circuitNowMs()),
+      ).toBe("open");
+
+      vi.advanceTimersByTime(5_100);
+      expect(
+        resolveEffectiveCircuitState(store.state.engineCircuits.codex, store.circuitNowMs()),
+      ).toBe("half_open");
+      store.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("requires explicit -- separator for comma-prefixed /arena prompts and rejects space-before-comma typos", () => {
+    const missingSeparator = parseSlashCommand("/arena claude,codex ,grok.ts を確認");
+    expect(missingSeparator).toMatchObject({ kind: "error", command: "/arena" });
+    const okFileWithSeparator = parseSlashCommand("/arena claude,codex -- ,grok.ts を確認");
+    expect(okFileWithSeparator).toEqual({
+      kind: "arena",
+      engines: ["claude", "codex"],
+      prompt: ",grok.ts を確認",
+    });
+
+    const badSpaceBeforeComma = parseSlashCommand("/arena claude,codex ,grok Compare");
+    expect(badSpaceBeforeComma).toMatchObject({ kind: "error", command: "/arena" });
+
+    const badMixedWhitespaceCommas = parseSlashCommand("/arena claude,codex ,,grok Compare");
+    expect(badMixedWhitespaceCommas).toMatchObject({ kind: "error", command: "/arena" });
+
+    const badOnlyCommasAndSpaces = parseSlashCommand("/arena claude,codex ,, ");
+    expect(badOnlyCommasAndSpaces).toMatchObject({ kind: "error", command: "/arena" });
+
+    const okExplicitSeparator = parseSlashCommand("/arena claude,codex -- ,grok Compare");
+    expect(okExplicitSeparator).toEqual({
+      kind: "arena",
+      engines: ["claude", "codex"],
+      prompt: ",grok Compare",
+    });
+  });
+
+  it("orders equal-startedAt Arena turns deterministically by higher turn ordinal", () => {
+    const arena: ArenaGroup = {
+      id: "arena-tie",
+      projectId: "proj-1",
+      title: "Tie Break",
+      prompt: "Compare",
+      baseCommit: "abc123",
+      contextVersion: 1,
+      sourceThreadId: "coord-1",
+      sourceSeq: 1,
+      engines: ["claude"],
+      workerThreadIds: ["w-tie-1"],
+      status: "running",
+      winnerThreadId: null,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    };
+    const worker: Thread = {
+      id: "w-tie-1",
+      projectId: "proj-1",
+      role: "worker",
+      origin: "arena",
+      arenaGroupId: "arena-tie",
+      parentThreadId: "coord-1",
+      forkFromSeq: 1,
+      title: "Tie Worker",
+      preferredEngine: "claude",
+      preferredModel: null,
+      preferredEffort: null,
+      status: "completed",
+      remindAt: null,
+      remindNote: null,
+      finishSummary: null,
+      finishNextSteps: null,
+      latestCheckpointSummary: null,
+      latestCheckpointRef: null,
+      conflictThreadIds: [],
+      revision: 1,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    };
+    const olderSameMs: Turn = {
+      id: "01ARZ3NDEKTSV4RRFFQ69G5FB1",
+      threadId: "w-tie-1",
+      engineSessionId: "s-1",
+      ordinal: 1,
+      triggerKind: "user",
+      trustLevel: "trusted",
+      status: "completed",
+      preambleBlobSha256: null,
+      startCheckpointRef: null,
+      endCheckpointRef: null,
+      errorKind: null,
+      errorDetail: null,
+      startedAt: 5_000,
+      endedAt: 5_001,
+    };
+    const newerSameMs: Turn = {
+      ...olderSameMs,
+      id: "01ARZ3NDEKTSV4RRFFQ69G5FA0",
+      ordinal: 2,
+      triggerKind: "handover",
+      status: "completed",
+    };
+
+    const entries = buildArenaWorkerEntries(
+      arena,
+      { "w-tie-1": worker },
+      {
+        [olderSameMs.id]: olderSameMs,
+        [newerSameMs.id]: newerSameMs,
+      },
+      {},
+      {},
+    );
+    expect(entries[0]?.latestTurn?.id).toBe(newerSameMs.id);
+  });
+
+  it("tracks diffReceivedCount and preserves prior cached diff when markDiffError fires", () => {
+    const store = createWorkspaceStore({
+      resubscribe: () => undefined,
+      requestBody: () => undefined,
+    });
+    const firstDiff: ThreadDiffPayload = {
+      threadId: "w-diff-err",
+      baseCommit: "abc123",
+      headRef: "refs/heads/ap/w-diff-err",
+      files: [
+        {
+          path: "src/app.ts",
+          status: "modified",
+          binary: false,
+          additions: 1,
+          deletions: 0,
+          patch: "+export const ok = true;",
+        },
+      ],
+      truncated: false,
+    };
+    store.onDiff({ t: "diff", diff: firstDiff });
+    expect(store.state.diffReceivedCount["w-diff-err"]).toBe(1);
+    expect(store.state.diffError["w-diff-err"]).toBeNull();
+    expect(store.state.diffLoading["w-diff-err"]).toBe(false);
+
+    store.markDiffLoading("w-diff-err", true);
+    store.markDiffError("w-diff-err", "Diff refresh timed out");
+    expect(store.state.diffLoading["w-diff-err"]).toBe(false);
+    expect(store.state.diffError["w-diff-err"]).toBe("Diff refresh timed out");
+    expect(store.state.diffReceivedCount["w-diff-err"]).toBe(1);
+    expect(store.state.diffs["w-diff-err"]?.files[0]?.path).toBe("src/app.ts");
+
+    store.onDiff({
+      t: "diff",
+      diff: { ...firstDiff, baseCommit: "def456" },
+    });
+    expect(store.state.diffReceivedCount["w-diff-err"]).toBe(2);
+    expect(store.state.diffError["w-diff-err"]).toBeNull();
+    expect(store.state.diffs["w-diff-err"]?.baseCommit).toBe("def456");
+
+    // Run-15 Finding #10: stale checkpoint diff detection for ArenaSplitView
+    const baseStaleEntry = {
+      threadId: "w-stale",
+      engine: "codex" as const,
+      thread: {
+        id: "w-stale",
+        projectId: "proj-1",
+        role: "worker" as const,
+        origin: "arena" as const,
+        arenaGroupId: "arena-1",
+        parentThreadId: "coord-1",
+        forkFromSeq: 1,
+        title: "Worker",
+        preferredEngine: "codex" as const,
+        preferredModel: null,
+        preferredEffort: null,
+        status: "idle" as const,
+        remindAt: null,
+        remindNote: null,
+        finishSummary: null,
+        finishNextSteps: null,
+        latestCheckpointSummary: null,
+        latestCheckpointRef: "refs/anyprojects/checkpoints/w-stale/t2-end",
+        conflictThreadIds: [],
+        revision: 2,
+        createdAt: 1,
+        updatedAt: 2,
+      },
+      latestTurn: {
+        id: "t2",
+        threadId: "w-stale",
+        engineSessionId: "es-1",
+        triggerKind: "user" as const,
+        trustLevel: "trusted" as const,
+        status: "completed" as const,
+        preambleBlobSha256: null,
+        startCheckpointRef: "refs/anyprojects/checkpoints/w-stale/t2-start",
+        endCheckpointRef: "refs/anyprojects/checkpoints/w-stale/t2-end",
+        errorKind: null,
+        errorDetail: null,
+        startedAt: 20,
+        endedAt: 30,
+      },
+      hasActiveTurn: false,
+      diff: {
+        threadId: "w-stale",
+        baseCommit: "base-0",
+        headRef: "refs/anyprojects/checkpoints/w-stale/t1-end",
+        files: [],
+        truncated: false,
+      },
+      diffLoading: false,
+      diffError: null,
+      hasAdoptableWorktree: true,
+      isWinner: false,
+    };
+    expect(isArenaDiffStale(baseStaleEntry, "t1:completed")).toBe(true);
+    expect(isArenaDiffStale(baseStaleEntry)).toBe(true);
+    expect(isArenaDiffStale(baseStaleEntry, "t2:completed")).toBe(false);
+    expect(
+      isArenaDiffStale({
+        ...baseStaleEntry,
+        diff: {
+          ...baseStaleEntry.diff,
+          headRef: "refs/anyprojects/checkpoints/w-stale/t2-end",
+        },
+      }),
+    ).toBe(false);
+
+    // Run-16 Finding #14: Adopt Winner disabled when worktree exists but diff failed/has not loaded yet
+    expect(
+      isArenaAdoptionDisabled({
+        isConnected: true,
+        isFinalized: false,
+        entry: { ...baseStaleEntry, diff: undefined, hasAdoptableWorktree: true },
+        isDiffStale: false,
+      }),
+    ).toBe(true);
+    expect(
+      isArenaAdoptionDisabled({
+        isConnected: true,
+        isFinalized: false,
+        entry: {
+          ...baseStaleEntry,
+          diff: { ...baseStaleEntry.diff, files: [] },
+          hasAdoptableWorktree: true,
+        },
+        isDiffStale: false,
+      }),
+    ).toBe(false);
+
+    // Run-18 Finding #3: queued / awaiting_permission unstarted candidates cannot be adopted
+    expect(
+      isArenaAdoptionDisabled({
+        isConnected: true,
+        isFinalized: false,
+        entry: {
+          ...baseStaleEntry,
+          thread: { ...baseStaleEntry.thread, status: "queued" },
+          diff: { ...baseStaleEntry.diff, headRef: baseStaleEntry.latestTurn.endCheckpointRef },
+          hasAdoptableWorktree: true,
+        },
+        isDiffStale: false,
+      }),
+    ).toBe(true);
+    expect(
+      isArenaAdoptionDisabled({
+        isConnected: true,
+        isFinalized: false,
+        entry: {
+          ...baseStaleEntry,
+          thread: { ...baseStaleEntry.thread, status: "awaiting_permission" },
+          diff: { ...baseStaleEntry.diff, headRef: baseStaleEntry.latestTurn.endCheckpointRef },
+          hasAdoptableWorktree: true,
+        },
+        isDiffStale: false,
+      }),
+    ).toBe(true);
+    expect(
+      isArenaAdoptionDisabled({
+        isConnected: true,
+        isFinalized: false,
+        entry: {
+          ...baseStaleEntry,
+          latestTurn: undefined,
+          thread: { ...baseStaleEntry.thread, status: "failed" },
+          diff: { ...baseStaleEntry.diff, files: [] },
+          hasAdoptableWorktree: true,
+        },
+        isDiffStale: false,
+      }),
+    ).toBe(true);
+
+    // Run-16 Finding #15: setupScriptDirty stays set until server confirms matching script, preserving in-flight edits
+    const staleInFlight = reconcileSetupScriptSync({
+      projectChanged: false,
+      serverScript: "",
+      currentDraft: "pnpm install",
+      isDirty: true,
+      pendingSavedScript: "pnpm install",
+    });
+    expect(staleInFlight).toEqual({
+      draft: "pnpm install",
+      isDirty: true,
+      pendingSavedScript: "pnpm install",
+    });
+    const confirmedNoExtraEdits = reconcileSetupScriptSync({
+      projectChanged: false,
+      serverScript: "pnpm install",
+      currentDraft: "pnpm install",
+      isDirty: true,
+      pendingSavedScript: "pnpm install",
+    });
+    expect(confirmedNoExtraEdits).toEqual({
+      draft: "pnpm install",
+      isDirty: false,
+      pendingSavedScript: null,
+    });
+    const confirmedWithNewEdits = reconcileSetupScriptSync({
+      projectChanged: false,
+      serverScript: "pnpm install",
+      currentDraft: "pnpm install && pnpm build",
+      isDirty: true,
+      pendingSavedScript: "pnpm install",
+    });
+    expect(confirmedWithNewEdits).toEqual({
+      draft: "pnpm install && pnpm build",
+      isDirty: true,
+      pendingSavedScript: null,
+    });
+
+    // Run-19 Finding #9: fetchedKey=null marks cached diff stale on terminal turn & diffLoading blocks adoption
+    expect(
+      isArenaDiffStale(
+        {
+          ...baseStaleEntry,
+          diff: {
+            ...baseStaleEntry.diff,
+            headRef: baseStaleEntry.latestTurn.endCheckpointRef,
+          },
+        },
+        null,
+      ),
+    ).toBe(true);
+    expect(
+      isArenaAdoptionDisabled({
+        isConnected: true,
+        isFinalized: false,
+        entry: {
+          ...baseStaleEntry,
+          diff: {
+            ...baseStaleEntry.diff,
+            headRef: baseStaleEntry.latestTurn.endCheckpointRef,
+          },
+          diffLoading: true,
+          hasAdoptableWorktree: true,
+        },
+        isDiffStale: false,
+      }),
+    ).toBe(true);
+    expect(
+      isArenaAdoptionDisabled({
+        isConnected: true,
+        isFinalized: false,
+        entry: {
+          ...baseStaleEntry,
+          diff: {
+            ...baseStaleEntry.diff,
+            headRef: baseStaleEntry.latestTurn.endCheckpointRef,
+          },
+          diffError: "Diff request timed out",
+          hasAdoptableWorktree: true,
+        },
+        isDiffStale: false,
+      }),
+    ).toBe(true);
+
+    // Run-20 Finding #9: compareTurnsNewestFirst prefers ordinal over startedAt on backward clock jumps
+    const turnOlderOrdinalHigherClock: Turn = {
+      ...baseStaleEntry.latestTurn,
+      id: "turn-t1",
+      ordinal: 1,
+      startedAt: 5000,
+    };
+    const turnNewerOrdinalLowerClock: Turn = {
+      ...baseStaleEntry.latestTurn,
+      id: "turn-t2",
+      ordinal: 2,
+      startedAt: 4900,
+    };
+    expect(
+      compareTurnsNewestFirst(turnOlderOrdinalHigherClock, turnNewerOrdinalLowerClock),
+    ).toBeGreaterThan(0);
+    expect(
+      compareTurnsNewestFirst(turnNewerOrdinalLowerClock, turnOlderOrdinalHigherClock),
+    ).toBeLessThan(0);
+    const orderedArenaEntries = buildArenaWorkerEntries(
+      {
+        id: "arena-r20-clock",
+        projectId: "proj-1",
+        title: "Clock Skew Arena",
+        prompt: "Check turn ordering",
+        baseCommit: "abc123",
+        contextVersion: 0,
+        sourceThreadId: "th-coord",
+        sourceSeq: 0,
+        engines: ["codex"],
+        workerThreadIds: ["w-stale"],
+        status: "ready",
+        winnerThreadId: null,
+        createdAt: 1000,
+        updatedAt: 5000,
+      },
+      { "w-stale": baseStaleEntry.thread },
+      {
+        "turn-t1": turnOlderOrdinalHigherClock,
+        "turn-t2": turnNewerOrdinalLowerClock,
+      },
+      {},
+      {},
+    );
+    expect(orderedArenaEntries[0]?.latestTurn?.id).toBe("turn-t2");
   });
 });

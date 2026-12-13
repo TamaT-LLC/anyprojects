@@ -97,6 +97,7 @@ export interface Thread {
   readonly preferredEffort: string | null;
   readonly status: ThreadStatus;
   readonly readOnly?: boolean;
+  readonly requiresDetachedWorktree?: boolean;
   readonly remindAt: number | null;
   readonly remindNote?: string | null;
   readonly finishSummary: string | null;
@@ -116,6 +117,7 @@ export interface ThreadWorktreeInfo {
   readonly worktreePath: string;
   readonly branchName: string | null;
   readonly baseBranch: string;
+  readonly baseRemoteRef?: string | null;
   readonly baseCommit: string;
 }
 
@@ -161,6 +163,7 @@ export interface Turn {
   readonly triggerKind: TurnTriggerKind;
   readonly trustLevel: TrustLevel;
   readonly status: TurnStatus;
+  readonly ordinal?: number;
   readonly preambleBlobSha256: string | null;
   readonly startCheckpointRef: string | null;
   readonly endCheckpointRef: string | null;
@@ -384,6 +387,7 @@ export interface FailoverSuggestion {
   readonly suggestedEngine: EngineId | null;
   readonly reason: string;
   readonly status: FailoverSuggestionStatus;
+  readonly trustLevel?: TrustLevel;
   readonly createdAt: number;
   readonly resolvedAt: number | null;
 }

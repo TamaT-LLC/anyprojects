@@ -11,6 +11,7 @@ import type { MainDb } from "../db/main-db.js";
 import { normalizeBranchName } from "../git/worktree.js";
 import {
   decide,
+  hasThreadStartedExecution,
   isTurnActive,
   OrchestratorError,
   type OrchestratorState,
@@ -57,6 +58,63 @@ export type InflightMessagesProvider = (
   turnId: string,
 ) => readonly { readonly messageId: string; readonly text: string }[];
 
+export type CheckpointAtSeqResolver = (
+  projectId: string,
+  threadId: string,
+  maxSeq: number,
+  repoId?: string,
+) => string | null;
+
+type ReservableCommandType = "FinalizeArenaAdoption" | "DiscardArena";
+
+function getReservedCommandTargetKey(command: Command): string | null {
+  switch (command.type) {
+    case "FinalizeArenaAdoption": {
+      const strategy =
+        command.strategy ??
+        (typeof command.prUrl === "string" && command.prUrl.length > 0 ? "pr" : "merge");
+      return `${command.projectId}:${command.arenaGroupId}:${command.winnerThreadId}:${strategy}`;
+    }
+    case "DiscardArena":
+      return `${command.projectId}:${command.arenaGroupId}`;
+    default:
+      return null;
+  }
+}
+
+function doesReceiptMatchReservedCommand(
+  command: Command,
+  receipt: { readonly commandType: string; readonly targetKey: string | null },
+  state: OrchestratorState,
+): boolean {
+  const expectedTargetKey = getReservedCommandTargetKey(command);
+  if (command.type === "FinalizeArenaAdoption") {
+    const arena = state.arenas[command.arenaGroupId];
+    return (
+      receipt.commandType === "FinalizeArenaAdoption" &&
+      receipt.targetKey === expectedTargetKey &&
+      arena !== undefined &&
+      arena.projectId === command.projectId &&
+      arena.status === "adopted" &&
+      arena.winnerThreadId === command.winnerThreadId
+    );
+  }
+  if (command.type === "DiscardArena") {
+    const arena = state.arenas[command.arenaGroupId];
+    return (
+      receipt.commandType === "DiscardArena" &&
+      receipt.targetKey === expectedTargetKey &&
+      arena !== undefined &&
+      arena.projectId === command.projectId &&
+      arena.status === "discarded"
+    );
+  }
+  if (receipt.commandType === "FinalizeArenaAdoption" || receipt.commandType === "DiscardArena") {
+    return false;
+  }
+  return true;
+}
+
 export interface CommandQueueOptions {
   readonly mainDb: MainDb;
   readonly eventSink: EventSink;
@@ -73,6 +131,8 @@ export function normalizeClientCommand(
   state: OrchestratorState,
   nextId: () => string,
   getInflightMessagesForTurn?: InflightMessagesProvider,
+  resolveCheckpointAtSeq?: CheckpointAtSeqResolver,
+  options?: { readonly skipHistoricalValidation?: boolean },
 ): Command {
   switch (payload.type) {
     case "CreateProject": {
@@ -236,6 +296,10 @@ export function normalizeClientCommand(
 
     case "BtwRequested": {
       const fromThread = payload.fromThreadId ? state.threads[payload.fromThreadId] : undefined;
+      const fromCommit =
+        fromThread?.latestCheckpointRef ??
+        (payload.fromThreadId ? state.worktrees[payload.fromThreadId]?.baseCommit : undefined) ??
+        undefined;
       return {
         type: "BtwRequested",
         projectId: payload.projectId,
@@ -252,7 +316,7 @@ export function normalizeClientCommand(
         ...(payload.model !== undefined ? { model: payload.model } : {}),
         ...(payload.effort !== undefined ? { effort: payload.effort } : {}),
         ...(payload.fromThreadId !== undefined ? { fromThreadId: payload.fromThreadId } : {}),
-        ...(fromThread?.latestCheckpointRef ? { fromCommit: fromThread.latestCheckpointRef } : {}),
+        ...(fromCommit ? { fromCommit } : {}),
         ...(payload.readOnly !== undefined ? { readOnly: payload.readOnly } : {}),
         ...(payload.selectedWorkerThreadId !== undefined
           ? { selectedWorkerThreadId: payload.selectedWorkerThreadId }
@@ -262,6 +326,21 @@ export function normalizeClientCommand(
 
     case "ForkThread": {
       const sourceThread = state.threads[payload.sourceThreadId];
+      // ForkThread's CREATE_WORKTREE effect always targets the project's primary repository.
+      const primaryRepoId = Object.values(state.repositories).find(
+        (r) => r.projectId === payload.projectId && r.isPrimary,
+      )?.id;
+      const checkpointAtSeq =
+        payload.fromSeq !== undefined
+          ? options?.skipHistoricalValidation
+            ? undefined
+            : (resolveCheckpointAtSeq?.(
+                payload.projectId,
+                payload.sourceThreadId,
+                payload.fromSeq,
+                primaryRepoId,
+              ) ?? undefined)
+          : (sourceThread?.latestCheckpointRef ?? undefined);
       return {
         type: "ForkThread",
         projectId: payload.projectId,
@@ -269,9 +348,7 @@ export function normalizeClientCommand(
         newThreadId: nextId(),
         taskId: nextId(),
         ...(payload.fromSeq !== undefined ? { fromSeq: payload.fromSeq } : {}),
-        ...(sourceThread?.latestCheckpointRef
-          ? { fromCommit: sourceThread.latestCheckpointRef }
-          : {}),
+        ...(checkpointAtSeq ? { fromCommit: checkpointAtSeq } : {}),
         ...(payload.engine !== undefined ? { engine: payload.engine } : {}),
         ...(payload.model !== undefined ? { model: payload.model } : {}),
         ...(payload.effort !== undefined ? { effort: payload.effort } : {}),
@@ -281,14 +358,43 @@ export function normalizeClientCommand(
 
     case "StartArena": {
       const sourceThread = state.threads[payload.sourceThreadId];
+      const sourceWorktree = state.worktrees[payload.sourceThreadId];
+      // StartArena's CREATE_WORKTREE effects always target the project's primary repository.
+      const primaryRepoId = Object.values(state.repositories).find(
+        (r) => r.projectId === payload.projectId && r.isPrimary,
+      )?.id;
+      const rawBaseBranch = typeof payload.baseBranch === "string" ? payload.baseBranch.trim() : "";
       const normalizedBaseBranch =
-        typeof payload.baseBranch === "string" ? normalizeBranchName(payload.baseBranch) : "";
+        rawBaseBranch.length > 0 ? normalizeBranchName(rawBaseBranch) : "";
       const hasExplicitBaseBranch = normalizedBaseBranch.length > 0;
+      const effectiveBaseBranch =
+        hasExplicitBaseBranch && rawBaseBranch.startsWith("refs/heads/")
+          ? rawBaseBranch
+          : normalizedBaseBranch;
       const baseCommit = hasExplicitBaseBranch
         ? ""
-        : (sourceThread?.latestCheckpointRef ??
-          state.worktrees[payload.sourceThreadId]?.baseCommit ??
-          "");
+        : payload.fromSeq !== undefined
+          ? options?.skipHistoricalValidation
+            ? ""
+            : (resolveCheckpointAtSeq?.(
+                payload.projectId,
+                payload.sourceThreadId,
+                payload.fromSeq,
+                primaryRepoId,
+              ) ?? "")
+          : (sourceThread?.latestCheckpointRef ?? sourceWorktree?.baseCommit ?? "");
+      if (
+        !options?.skipHistoricalValidation &&
+        payload.fromSeq !== undefined &&
+        !hasExplicitBaseBranch &&
+        !baseCommit &&
+        primaryRepoId !== undefined
+      ) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Cannot start Arena from sequence ${payload.fromSeq}: no checkpoint or base commit found at or before seq ${payload.fromSeq}`,
+        );
+      }
       const contextVersion = state.sharedContextByProject[payload.projectId]?.overallVersion ?? 0;
       const workerThreadIds = payload.engines.map(() => nextId());
       const initialTurnIds = payload.engines.map(() => nextId());
@@ -309,7 +415,7 @@ export function normalizeClientCommand(
         initialTurnIds,
         initialUserMessageIds,
         taskIds,
-        ...(hasExplicitBaseBranch ? { baseBranch: normalizedBaseBranch } : {}),
+        ...(hasExplicitBaseBranch ? { baseBranch: effectiveBaseBranch } : {}),
       };
     }
 
@@ -407,6 +513,10 @@ export class CommandQueue {
   private rejectingExternal = false;
   private readonly listeners = new Set<CommandCommittedListener>();
   private readonly adoptingThreads = new Set<string>();
+  private readonly reservedCommandIds = new Map<
+    string,
+    { readonly commandType: ReservableCommandType; readonly targetKey: string }
+  >();
 
   constructor(options: CommandQueueOptions) {
     this.mainDb = options.mainDb;
@@ -445,8 +555,91 @@ export class CommandQueue {
     };
   }
 
+  private assertCommandIdAvailable(commandId: string, command: Command): void {
+    const reserved = this.reservedCommandIds.get(commandId);
+    if (!reserved) {
+      return;
+    }
+    if (
+      command.type !== reserved.commandType ||
+      getReservedCommandTargetKey(command) !== reserved.targetKey
+    ) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Command ID ${commandId} is reserved for an in-flight ${reserved.commandType} operation`,
+      );
+    }
+  }
+
+  /**
+   * Reserves a commandId + type + target across the entire queue before asynchronous Git mutations
+   * so no interleaved command can commit under the same ID mid-flight.
+   */
+  reserveCommandId(
+    commandId: string,
+    commandType: ReservableCommandType,
+    targetKey: string,
+    matchesCommittedState: (state: OrchestratorState) => boolean,
+  ): Promise<{
+    readonly alreadyCommitted: boolean;
+    readonly receiptSeq: number;
+    readonly release: () => void;
+  }> {
+    const run = () => {
+      if (this.reservedCommandIds.has(commandId)) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Command ID ${commandId} is already reserved for another in-flight operation`,
+        );
+      }
+      const existingReceipt = this.mainDb.getCommandReceipt(commandId);
+      if (existingReceipt) {
+        if (
+          existingReceipt.commandType === commandType &&
+          existingReceipt.targetKey === targetKey &&
+          matchesCommittedState(this.state)
+        ) {
+          return {
+            alreadyCommitted: true,
+            receiptSeq: existingReceipt.resultSeq,
+            release: () => undefined,
+          };
+        }
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Command ID ${commandId} was already used by ${existingReceipt.commandType}`,
+        );
+      }
+      this.reservedCommandIds.set(commandId, { commandType, targetKey });
+      let released = false;
+      return {
+        alreadyCommitted: false,
+        receiptSeq: 0,
+        release: () => {
+          if (!released) {
+            released = true;
+            const current = this.reservedCommandIds.get(commandId);
+            if (current?.commandType === commandType && current.targetKey === targetKey) {
+              this.reservedCommandIds.delete(commandId);
+            }
+          }
+        },
+      };
+    };
+
+    const nextPromise = this.tail.then(run, run);
+    this.tail = nextPromise.then(
+      () => undefined,
+      () => undefined,
+    );
+    return nextPromise;
+  }
+
   private assertThreadNotBeingAdopted(command: Command, state: OrchestratorState): void {
-    if (command.type === "SendPrompt" && this.adoptingThreads.has(command.threadId)) {
+    if (
+      (command.type === "SendPrompt" || command.type === "FlushPendingFailoverHandover") &&
+      this.adoptingThreads.has(command.threadId)
+    ) {
       throw new OrchestratorError(
         "THREAD_BUSY",
         `Thread ${command.threadId} is currently being adopted as an Arena winner`,
@@ -507,6 +700,13 @@ export class CommandQueue {
           `Cannot adopt Arena winner ${winnerThreadId} while turn ${activeTurn.id} is still active (${activeTurn.status})`,
         );
       }
+      const winnerThread = this.state.threads[winnerThreadId];
+      if (!hasThreadStartedExecution(this.state, winnerThreadId)) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Cannot adopt Arena winner ${winnerThreadId} before execution starts (status=${winnerThread?.status ?? "missing"})`,
+        );
+      }
       if (this.adoptingThreads.has(winnerThreadId)) {
         throw new OrchestratorError(
           "INVALID_STATE",
@@ -531,6 +731,81 @@ export class CommandQueue {
     return nextPromise;
   }
 
+  private persistPendingWorkerLaunchForCommand(
+    decisionCommand: Command,
+    decision: ReturnType<typeof decide>,
+    ts: number,
+  ): void {
+    if (decision.events.length === 0) {
+      return;
+    }
+    if (decisionCommand.type === "StartArena") {
+      const permEv = decision.events.find((e) => e.eventType === "PermissionRequested");
+      const arenaPermId =
+        permEv?.eventType === "PermissionRequested" ? permEv.payload.permission.id : null;
+      for (let i = 0; i < decisionCommand.workerThreadIds.length; i += 1) {
+        const wid = decisionCommand.workerThreadIds[i] as string;
+        const wThread = decision.nextState.threads[wid];
+        if (wThread?.status === "queued" || wThread?.status === "awaiting_permission") {
+          const assignedTask = Object.values(decision.nextState.tasks).find(
+            (t) => t.assignedThreadId === wid,
+          );
+          const isAwaitingPerm = wThread.status === "awaiting_permission";
+          this.mainDb.upsertPendingWorkerLaunch({
+            workerThreadId: wid,
+            projectId: decisionCommand.projectId,
+            taskId: assignedTask?.id ?? decisionCommand.taskIds?.[i] ?? wid,
+            prompt: decisionCommand.prompt,
+            baseBranch: decisionCommand.baseBranch ?? null,
+            ...(decisionCommand.baseRemoteRef
+              ? { baseRemoteRef: decisionCommand.baseRemoteRef }
+              : {}),
+            fromCommit: decisionCommand.baseCommit || null,
+            reason: isAwaitingPerm ? "untrusted_approval" : "queued",
+            permissionId: isAwaitingPerm ? arenaPermId : null,
+            btwMetaJson: null,
+            createdAt: ts,
+          });
+        }
+      }
+      return;
+    }
+    if (decisionCommand.type === "BtwRequested") {
+      const wThread = decision.nextState.threads[decisionCommand.workerThreadId];
+      if (wThread?.status !== "queued") {
+        return;
+      }
+      const assignedTask = Object.values(decision.nextState.tasks).find(
+        (t) => t.assignedThreadId === decisionCommand.workerThreadId,
+      );
+      const requiresStackedWorktree = decision.outboxEffects.some(
+        (e) =>
+          e.effectType === "CREATE_WORKTREE" &&
+          e.payload.threadId === decisionCommand.workerThreadId,
+      );
+      const btwMetaJson = JSON.stringify({
+        coordinatorThreadId: decisionCommand.coordinatorThreadId,
+        mentions: decisionCommand.mentions ?? [],
+        selectedWorkerThreadId: decisionCommand.selectedWorkerThreadId ?? null,
+        fromThreadId: decisionCommand.fromThreadId ?? null,
+        readOnly: decisionCommand.readOnly === true,
+        requiresStackedWorktree,
+      });
+      this.mainDb.upsertPendingWorkerLaunch({
+        workerThreadId: decisionCommand.workerThreadId,
+        projectId: decisionCommand.projectId,
+        taskId: assignedTask?.id ?? decisionCommand.taskId ?? decisionCommand.workerThreadId,
+        prompt: decisionCommand.text,
+        baseBranch: decisionCommand.baseBranch ?? null,
+        fromCommit: decisionCommand.fromCommit ?? null,
+        reason: "queued",
+        permissionId: null,
+        btwMetaJson,
+        createdAt: ts,
+      });
+    }
+  }
+
   enqueue(input: EnqueueCommandInput): Promise<ExecutedCommandResult> {
     const run = (): ExecutedCommandResult => {
       if (input.source === "external" && this.rejectingExternal) {
@@ -540,29 +815,68 @@ export class CommandQueue {
         );
       }
 
+      const commandId = input.commandId ?? this.nextId();
+      this.assertCommandIdAvailable(commandId, input.command);
+      const existingReceipt = this.mainDb.getCommandReceipt(commandId);
+      if (existingReceipt) {
+        if (!doesReceiptMatchReservedCommand(input.command, existingReceipt, this.state)) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `Command ID ${commandId} was already used by ${existingReceipt.commandType}`,
+          );
+        }
+        return {
+          commandId,
+          command: input.command,
+          source: input.source,
+          duplicate: true,
+          prevSeq: existingReceipt.resultSeq,
+          seq: existingReceipt.resultSeq,
+          events: [],
+          outboxEffects: [],
+          ops: [],
+          state: this.state,
+        };
+      }
+
       this.assertThreadNotBeingAdopted(input.command, this.state);
 
-      const commandId = input.commandId ?? this.nextId();
       const ts = this.now();
 
-      const decision = decide(this.state, input.command, {
+      const decisionCommand =
+        input.command.type === "RecordQuotaFailure" &&
+        this.adoptingThreads.has(input.command.threadId)
+          ? { ...input.command, suppressAutoFailover: true }
+          : input.command.type === "ResetCircuitBreaker" && this.adoptingThreads.size > 0
+            ? {
+                ...input.command,
+                skipThreadIds: Array.from(
+                  new Set([...(input.command.skipThreadIds ?? []), ...this.adoptingThreads]),
+                ),
+              }
+            : input.command;
+
+      const decision = decide(this.state, decisionCommand, {
         now: ts,
         commandId,
         nextId: this.nextId,
       });
 
+      const effectiveBeforeCommitHook =
+        input.beforeCommitHook !== undefined
+          ? () => input.beforeCommitHook?.(decision.nextState, decision.events)
+          : decisionCommand.type === "StartArena" || decisionCommand.type === "BtwRequested"
+            ? () => this.persistPendingWorkerLaunchForCommand(decisionCommand, decision, ts)
+            : undefined;
+
       const commitRes: EventSinkCommitResult = this.eventSink.commit({
         commandId,
-        commandType: input.command.type,
-        projectId: input.command.projectId,
+        commandType: decisionCommand.type,
+        projectId: decisionCommand.projectId,
         events: decision.events,
         outboxEffects: decision.outboxEffects,
         now: ts,
-        ...(input.beforeCommitHook
-          ? {
-              beforeCommitHook: () => input.beforeCommitHook?.(decision.nextState, decision.events),
-            }
-          : {}),
+        ...(effectiveBeforeCommitHook ? { beforeCommitHook: effectiveBeforeCommitHook } : {}),
       });
 
       if (!commitRes.duplicate) {
@@ -611,6 +925,36 @@ export class CommandQueue {
           "Server is shutting down and not accepting new external commands",
         );
       }
+      const existingReceipt = this.mainDb.getCommandReceipt(commandId);
+      if (existingReceipt) {
+        const duplicateCommand = normalizeClientCommand(
+          payload,
+          this.state,
+          this.nextId,
+          this.getInflightMessagesForTurn,
+          undefined,
+          { skipHistoricalValidation: true },
+        );
+        this.assertCommandIdAvailable(commandId, duplicateCommand);
+        if (!doesReceiptMatchReservedCommand(duplicateCommand, existingReceipt, this.state)) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `Command ID ${commandId} was already used by ${existingReceipt.commandType}`,
+          );
+        }
+        return {
+          commandId,
+          command: duplicateCommand,
+          source: "external",
+          duplicate: true,
+          prevSeq: existingReceipt.resultSeq,
+          seq: existingReceipt.resultSeq,
+          events: [],
+          outboxEffects: [],
+          ops: [],
+          state: this.state,
+        };
+      }
       if (beforeNormalize) {
         beforeNormalize(this.state);
       }
@@ -619,23 +963,41 @@ export class CommandQueue {
         this.state,
         this.nextId,
         this.getInflightMessagesForTurn,
+        (projId, thId, maxSeq, repoId) =>
+          this.mainDb.resolveThreadCheckpointAtSeq(projId, thId, maxSeq, repoId),
       );
+      this.assertCommandIdAvailable(commandId, command);
       this.assertThreadNotBeingAdopted(command, this.state);
       const ts = this.now();
+      const decisionCommand =
+        command.type === "ResetCircuitBreaker" && this.adoptingThreads.size > 0
+          ? {
+              ...command,
+              skipThreadIds: Array.from(
+                new Set([...(command.skipThreadIds ?? []), ...this.adoptingThreads]),
+              ),
+            }
+          : command;
 
-      const decision = decide(this.state, command, {
+      const decision = decide(this.state, decisionCommand, {
         now: ts,
         commandId,
         nextId: this.nextId,
       });
 
+      const beforeCommitHook =
+        decisionCommand.type === "StartArena" || decisionCommand.type === "BtwRequested"
+          ? () => this.persistPendingWorkerLaunchForCommand(decisionCommand, decision, ts)
+          : undefined;
+
       const commitRes = this.eventSink.commit({
         commandId,
-        commandType: command.type,
-        projectId: command.projectId,
+        commandType: decisionCommand.type,
+        projectId: decisionCommand.projectId,
         events: decision.events,
         outboxEffects: decision.outboxEffects,
         now: ts,
+        ...(beforeCommitHook ? { beforeCommitHook } : {}),
       });
 
       if (!commitRes.duplicate) {

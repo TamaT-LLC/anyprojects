@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   access,
   copyFile,
@@ -6,6 +7,7 @@ import {
   mkdtemp,
   readFile,
   realpath,
+  rename,
   rm,
   writeFile,
 } from "node:fs/promises";
@@ -20,11 +22,19 @@ import type {
 } from "@anyprojects/contracts";
 import {
   BASE_COMMIT_MARKER,
+  chunkPathsByByteBudget,
+  computeFileFingerprint,
+  createIsolatedGitEnv,
+  filterUnchangedStagedSetupArtifactPaths,
+  findDivergentStagedWorktreePaths,
   type GitExecResult,
+  inspectWorktreeArtifactEntries,
   RepoSemaphorePool,
-  readWorktreeSetupArtifactsFromGitDir,
+  readWorktreeSetupArtifactRecordsFromGitDir,
+  resolvePhysicalRepoLockKey,
   SETUP_ARTIFACTS_MARKER,
   SETUP_STATUS_MARKER,
+  type SetupArtifactRecord,
 } from "./checkpoint.js";
 
 const execFileAsync = promisify(execFile);
@@ -36,8 +46,26 @@ const DEFAULT_SETUP_SCRIPT_TIMEOUT_MS = 30_000;
 const MIN_SETUP_SCRIPT_TIMEOUT_MS = 100;
 const MAX_SETUP_SCRIPT_TIMEOUT_MS = 300_000;
 const SETUP_SCRIPT_MAX_BUFFER = 4 * 1024 * 1024;
+const DEFAULT_LOCAL_GIT_TIMEOUT_MS = 30_000;
+
+export interface GitExecOptions {
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
+}
 
 export type GitCommandObserver = (args: readonly string[], cwd: string) => void;
+
+export class WorktreeBranchDeleteError extends Error {
+  readonly branchName: string;
+  readonly worktreeRemoved: boolean;
+
+  constructor(branchName: string, worktreeRemoved: boolean, message: string) {
+    super(message);
+    this.name = "WorktreeBranchDeleteError";
+    this.branchName = branchName;
+    this.worktreeRemoved = worktreeRemoved;
+  }
+}
 
 export interface GitWorktreeServiceOptions {
   readonly semaphores?: RepoSemaphorePool;
@@ -57,6 +85,7 @@ export interface CreateWorktreeOptions {
   readonly threadId: string;
   readonly slug: string;
   readonly baseBranch: string;
+  readonly baseRemoteRef?: string | null;
   readonly fromCommit?: string;
   readonly setupScript?: string | null;
   readonly setupTimeoutMs?: number;
@@ -68,6 +97,7 @@ export interface WorktreeCreationResult {
   readonly worktreePath: string;
   readonly branchName: string;
   readonly baseBranch: string;
+  readonly baseRemoteRef?: string | null;
   readonly baseCommit: string;
   readonly alreadyExisted: boolean;
   readonly setupOutput?: string;
@@ -110,10 +140,14 @@ export interface AdoptWorktreeBranchOptions {
   readonly repoPath: string;
   readonly repoId?: string;
   readonly baseBranch: string;
+  readonly baseRemoteRef?: string | null;
   readonly winnerBranch: string;
   readonly winnerCheckpointRef?: string | null;
   readonly worktreePath?: string | null;
   readonly commitMessage?: string;
+  readonly adoptionId?: string;
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
 }
 
 export interface AdoptWorktreeBranchResult {
@@ -170,6 +204,8 @@ export interface RemoveWorktreeResult {
 export interface ExtractDiffOptions {
   readonly repoPath: string;
   readonly threadId?: string;
+  readonly worktreePath?: string;
+  readonly repoId?: string;
   readonly baseCommit: string;
   readonly headRef: string;
   readonly maxPatchBytes?: number;
@@ -477,19 +513,160 @@ export class GitWorktreeService {
     return repoId ?? resolve(repoPath);
   }
 
+  private resolveLockKey(repoPath: string, repoId?: string): Promise<string> {
+    return resolvePhysicalRepoLockKey(repoPath, this.getLockKey(repoPath, repoId));
+  }
+
+  private async resolveSymbolicRemoteRef(repoPath: string, remoteRef: string): Promise<string> {
+    let current = remoteRef;
+    for (let depth = 0; depth < 8; depth += 1) {
+      const symRes = await this.runGit(repoPath, ["symbolic-ref", "-q", current], true);
+      const target = symRes.exitCode === 0 ? symRes.stdout.trim() : "";
+      if (!target?.startsWith("refs/remotes/") || target === current) {
+        break;
+      }
+      current = target;
+    }
+    return current;
+  }
+
+  private async deriveLocalBranchFromRemotePath(
+    repoPath: string,
+    remotePath: string,
+  ): Promise<string> {
+    const resolvedRef = await this.resolveSymbolicRemoteRef(repoPath, `refs/remotes/${remotePath}`);
+    const concretePath = resolvedRef.startsWith("refs/remotes/")
+      ? resolvedRef.slice("refs/remotes/".length)
+      : remotePath;
+    const remotesRes = await this.runGit(repoPath, ["remote"], true);
+    const remotes =
+      remotesRes.exitCode === 0
+        ? remotesRes.stdout
+            .split(/\r?\n/)
+            .map((r) => r.trim())
+            .filter(Boolean)
+            .sort((a, b) => b.length - a.length)
+        : [];
+    const matchedRemote = remotes.find((r) => concretePath.startsWith(`${r}/`));
+    const strippedBranch = matchedRemote
+      ? concretePath.slice(matchedRemote.length + 1)
+      : concretePath.includes("/")
+        ? concretePath.slice(concretePath.indexOf("/") + 1)
+        : concretePath;
+    return strippedBranch.length > 0 && !strippedBranch.startsWith("-")
+      ? strippedBranch
+      : concretePath;
+  }
+
+  async resolveBranchStartTarget(
+    repoPath: string,
+    rawBranch: string,
+  ): Promise<{
+    readonly commit: string;
+    readonly baseBranch: string;
+    readonly remoteTrackingRef: string | null;
+  }> {
+    const trimmedRaw = rawBranch.trim();
+    if (trimmedRaw === "HEAD") {
+      const headCommitRes = await this.runGit(
+        repoPath,
+        ["rev-parse", "--verify", "HEAD^{commit}"],
+        true,
+      );
+      if (headCommitRes.exitCode === 0 && headCommitRes.stdout.trim().length > 0) {
+        const symbolicRes = await this.runGit(repoPath, ["symbolic-ref", "-q", "HEAD"], true);
+        const rawSymRef = symbolicRes.exitCode === 0 ? symbolicRes.stdout.trim() : "";
+        const symbolicBranch = rawSymRef.startsWith("refs/heads/")
+          ? rawSymRef.slice("refs/heads/".length)
+          : "HEAD";
+        return {
+          commit: headCommitRes.stdout.trim(),
+          baseBranch: symbolicBranch,
+          remoteTrackingRef: null,
+        };
+      }
+      throw new Error(
+        `Failed to resolve baseBranch ${JSON.stringify(rawBranch)} in ${repoPath}: ${headCommitRes.stderr}`,
+      );
+    }
+    if (trimmedRaw.startsWith("refs/remotes/")) {
+      const resolvedRemoteRef = await this.resolveSymbolicRemoteRef(repoPath, trimmedRaw);
+      const remoteBranchRes = await this.runGit(
+        repoPath,
+        ["rev-parse", "--verify", `${resolvedRemoteRef}^{commit}`],
+        true,
+      );
+      if (remoteBranchRes.exitCode === 0 && remoteBranchRes.stdout.trim().length > 0) {
+        const remotePath = resolvedRemoteRef.slice("refs/remotes/".length);
+        const targetLocalBranch = await this.deriveLocalBranchFromRemotePath(repoPath, remotePath);
+        return {
+          commit: remoteBranchRes.stdout.trim(),
+          baseBranch: targetLocalBranch,
+          remoteTrackingRef: resolvedRemoteRef,
+        };
+      }
+      throw new Error(
+        `Failed to resolve baseBranch ${JSON.stringify(rawBranch)} in ${repoPath}: ${remoteBranchRes.stderr}`,
+      );
+    }
+
+    const cleanBranch = normalizeBranchName(rawBranch);
+    const localBranchRes = await this.runGit(
+      repoPath,
+      ["rev-parse", "--verify", `refs/heads/${cleanBranch}^{commit}`],
+      true,
+    );
+    if (localBranchRes.exitCode === 0 && localBranchRes.stdout.trim().length > 0) {
+      return {
+        commit: localBranchRes.stdout.trim(),
+        baseBranch: cleanBranch,
+        remoteTrackingRef: null,
+      };
+    }
+    if (!trimmedRaw.startsWith("refs/heads/") && cleanBranch.includes("/")) {
+      const remoteRef = `refs/remotes/${cleanBranch}`;
+      const resolvedRemoteRef = await this.resolveSymbolicRemoteRef(repoPath, remoteRef);
+      const remoteBranchRes = await this.runGit(
+        repoPath,
+        ["rev-parse", "--verify", `${resolvedRemoteRef}^{commit}`],
+        true,
+      );
+      if (remoteBranchRes.exitCode === 0 && remoteBranchRes.stdout.trim().length > 0) {
+        const remotePath = resolvedRemoteRef.slice("refs/remotes/".length);
+        const targetLocalBranch = await this.deriveLocalBranchFromRemotePath(repoPath, remotePath);
+        return {
+          commit: remoteBranchRes.stdout.trim(),
+          baseBranch: targetLocalBranch,
+          remoteTrackingRef: resolvedRemoteRef,
+        };
+      }
+    }
+    throw new Error(
+      `Failed to resolve baseBranch ${JSON.stringify(rawBranch)} in ${repoPath}: ${localBranchRes.stderr}`,
+    );
+  }
+
+  async resolveBranchStartCommit(repoPath: string, rawBranch: string): Promise<string> {
+    const resolved = await this.resolveBranchStartTarget(repoPath, rawBranch);
+    return resolved.commit;
+  }
+
   private async runGit(
     cwd: string,
     args: readonly string[],
     allowNonZero = false,
     trimOutput = true,
     env?: NodeJS.ProcessEnv,
+    execOpts?: GitExecOptions,
   ): Promise<GitExecResult> {
     this.onGitCommand?.(args, cwd);
     try {
       const { stdout, stderr } = await execFileAsync("git", [...args], {
         cwd,
-        env: env ?? process.env,
+        env: env ?? createIsolatedGitEnv(),
         maxBuffer: 32 * 1024 * 1024,
+        ...(execOpts?.signal ? { signal: execOpts.signal } : {}),
+        ...(execOpts?.timeoutMs !== undefined ? { timeout: execOpts.timeoutMs } : {}),
       });
       return {
         stdout: trimOutput ? stdout.trimEnd() : stdout,
@@ -501,7 +678,16 @@ export class GitWorktreeService {
         stdout?: string;
         stderr?: string;
         code?: number | string;
+        killed?: boolean;
       };
+      if (
+        execOpts?.signal?.aborted ||
+        execErr.name === "AbortError" ||
+        execErr.code === "ABORT_ERR" ||
+        execErr.killed
+      ) {
+        throw err instanceof Error ? err : new Error(String(err));
+      }
       const exitCode = typeof execErr.code === "number" ? execErr.code : 1;
       if (allowNonZero) {
         return {
@@ -516,17 +702,34 @@ export class GitWorktreeService {
     }
   }
 
-  private async buildCommitIdentityEnv(cwd: string): Promise<NodeJS.ProcessEnv> {
-    const env: NodeJS.ProcessEnv = { ...process.env };
+  private async buildCommitIdentityEnv(
+    cwd: string,
+    execOpts?: GitExecOptions,
+  ): Promise<NodeJS.ProcessEnv> {
+    const env: NodeJS.ProcessEnv = createIsolatedGitEnv();
     if (!env.GIT_AUTHOR_NAME || !env.GIT_COMMITTER_NAME) {
-      const nameRes = await this.runGit(cwd, ["config", "--get", "user.name"], true);
+      const nameRes = await this.runGit(
+        cwd,
+        ["config", "--get", "user.name"],
+        true,
+        true,
+        undefined,
+        execOpts,
+      );
       if (nameRes.exitCode !== 0 || !nameRes.stdout.trim()) {
         env.GIT_AUTHOR_NAME = env.GIT_AUTHOR_NAME ?? "AnyProjects";
         env.GIT_COMMITTER_NAME = env.GIT_COMMITTER_NAME ?? "AnyProjects";
       }
     }
     if (!env.GIT_AUTHOR_EMAIL || !env.GIT_COMMITTER_EMAIL) {
-      const emailRes = await this.runGit(cwd, ["config", "--get", "user.email"], true);
+      const emailRes = await this.runGit(
+        cwd,
+        ["config", "--get", "user.email"],
+        true,
+        true,
+        undefined,
+        execOpts,
+      );
       if (emailRes.exitCode !== 0 || !emailRes.stdout.trim()) {
         env.GIT_AUTHOR_EMAIL = env.GIT_AUTHOR_EMAIL ?? "arena@anyprojects.local";
         env.GIT_COMMITTER_EMAIL = env.GIT_COMMITTER_EMAIL ?? "arena@anyprojects.local";
@@ -551,7 +754,7 @@ export class GitWorktreeService {
     const shell = process.platform === "win32" ? "cmd.exe" : "/bin/sh";
     const shellArgs = process.platform === "win32" ? ["/d", "/s", "/c", script] : ["-c", script];
     const env: NodeJS.ProcessEnv = {
-      ...process.env,
+      ...createIsolatedGitEnv(),
       ANYPROJECTS_WORKTREE_PATH: worktreePath,
       ANYPROJECTS_REPO_ROOT: repoPath,
     };
@@ -575,6 +778,7 @@ export class GitWorktreeService {
       let timeoutHardCapTimer: ReturnType<typeof setTimeout> | null = null;
       let groupPollTimer: ReturnType<typeof setInterval> | null = null;
       let groupForceTimer: ReturnType<typeof setTimeout> | null = null;
+      let win32KillPromise: Promise<void> | null = null;
 
       const clearAllTimers = () => {
         clearTimeout(timeoutTimer);
@@ -613,6 +817,41 @@ export class GitWorktreeService {
         return { setupOutput: parts.join("\n"), setupExitCode: 124 };
       };
 
+      const runWin32Taskkill = (): Promise<void> => {
+        if (win32KillPromise) {
+          return win32KillPromise;
+        }
+        if (child.pid === undefined) {
+          return Promise.resolve();
+        }
+        const pid = child.pid;
+        win32KillPromise = new Promise<void>((resolveKill) => {
+          try {
+            const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+              stdio: "ignore",
+              windowsHide: true,
+            });
+            killer.on("close", () => resolveKill());
+            killer.on("error", () => {
+              try {
+                child.kill("SIGKILL");
+              } catch {
+                // ignore
+              }
+              resolveKill();
+            });
+          } catch {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+            resolveKill();
+          }
+        });
+        return win32KillPromise;
+      };
+
       const killProcessGroup = (signal: NodeJS.Signals) => {
         if (child.pid === undefined) {
           return;
@@ -625,17 +864,9 @@ export class GitWorktreeService {
           }
           return;
         }
-        if (process.platform === "win32" && signal === "SIGKILL") {
-          try {
-            const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
-              stdio: "ignore",
-              windowsHide: true,
-            });
-            killer.on("error", () => undefined);
-            killer.unref();
-          } catch {
-            // ignore
-          }
+        if (process.platform === "win32") {
+          void runWin32Taskkill();
+          return;
         }
         try {
           child.kill(signal);
@@ -648,6 +879,16 @@ export class GitWorktreeService {
         if (child.pid === undefined) {
           return;
         }
+        if (process.platform === "win32") {
+          void runWin32Taskkill();
+          timeoutHardCapTimer = setTimeout(() => {
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+            finish(buildTimeoutOutput());
+          }, 2_500);
+          timeoutHardCapTimer.unref();
+          return;
+        }
         killProcessGroup("SIGTERM");
         const sigkillGraceMs = Math.min(500, Math.max(150, clampedTimeout));
         sigkillTimer = setTimeout(() => {
@@ -655,7 +896,7 @@ export class GitWorktreeService {
         }, sigkillGraceMs);
         sigkillTimer.unref();
 
-        // Hard cap independent of stdio close (protects Windows & pipe-holding descendants)
+        // Hard cap independent of stdio close (protects pipe-holding descendants)
         timeoutHardCapTimer = setTimeout(() => {
           killProcessGroup("SIGKILL");
           child.stdout?.destroy();
@@ -701,6 +942,13 @@ export class GitWorktreeService {
         if (timedOut) {
           parts.push(`worktree setup script timed out after ${clampedTimeout}ms`);
           const timeoutResult = { setupOutput: parts.join("\n"), setupExitCode: 124 };
+          if (process.platform === "win32") {
+            const pendingKill = win32KillPromise ?? runWin32Taskkill();
+            void pendingKill.then(() => {
+              finish(timeoutResult);
+            });
+            return;
+          }
           if (!useDetachedGroup || child.pid === undefined || !isProcessGroupAlive(child.pid)) {
             finish(timeoutResult);
             return;
@@ -747,12 +995,23 @@ export class GitWorktreeService {
     return realpath(abs);
   }
 
+  private async atomicWriteFile(targetPath: string, content: string): Promise<void> {
+    const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      await writeFile(tmpPath, content, "utf8");
+      await rename(tmpPath, targetPath);
+    } catch (err) {
+      await rm(tmpPath, { force: true }).catch(() => undefined);
+      throw err;
+    }
+  }
+
   private async writeWorktreeBaseCommitMarker(
     worktreePath: string,
     baseCommit: string,
   ): Promise<void> {
     const gitDir = await this.resolveWorktreeGitDir(worktreePath);
-    await writeFile(join(gitDir, BASE_COMMIT_MARKER), `${baseCommit}\n`, "utf8");
+    await this.atomicWriteFile(join(gitDir, BASE_COMMIT_MARKER), `${baseCommit}\n`);
   }
 
   private async readWorktreeBaseCommitMarker(worktreePath: string): Promise<string | null> {
@@ -801,10 +1060,35 @@ export class GitWorktreeService {
       true,
       false,
     );
-    if (othersRes.exitCode === 0 && othersRes.stdout.length > 0) {
+    if (othersRes.exitCode !== 0) {
+      throw new Error(
+        `Failed to enumerate untracked files in ${worktreePath}: ${othersRes.stderr || othersRes.stdout}`,
+      );
+    }
+    if (othersRes.stdout.length > 0) {
       for (const entry of othersRes.stdout.split("\0")) {
         if (entry.length > 0) {
           paths.add(entry);
+        }
+      }
+    }
+
+    const ignoredRes = await this.runGit(
+      worktreePath,
+      ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
+      true,
+      false,
+    );
+    if (ignoredRes.exitCode !== 0) {
+      throw new Error(
+        `Failed to enumerate ignored files in ${worktreePath}: ${ignoredRes.stderr || ignoredRes.stdout}`,
+      );
+    }
+    if (ignoredRes.stdout.length > 0) {
+      for (const entry of ignoredRes.stdout.split("\0")) {
+        const normalized = entry.replace(/\/+$/, "");
+        if (normalized.length > 0) {
+          paths.add(normalized);
         }
       }
     }
@@ -814,13 +1098,40 @@ export class GitWorktreeService {
       headRes.exitCode === 0
         ? await this.runGit(
             worktreePath,
-            ["diff", "--cached", "--name-only", "--diff-filter=A", "-z"],
+            ["diff", "--cached", "--no-renames", "--name-only", "--diff-filter=A", "-z"],
             true,
             false,
           )
         : await this.runGit(worktreePath, ["ls-files", "--cached", "-z"], true, false);
-    if (stagedRes.exitCode === 0 && stagedRes.stdout.length > 0) {
+    if (stagedRes.exitCode !== 0) {
+      throw new Error(
+        `Failed to enumerate staged files in ${worktreePath}: ${stagedRes.stderr || stagedRes.stdout}`,
+      );
+    }
+    if (stagedRes.stdout.length > 0) {
       for (const entry of stagedRes.stdout.split("\0")) {
+        if (entry.length > 0) {
+          paths.add(entry);
+        }
+      }
+    }
+
+    const trackedRes =
+      headRes.exitCode === 0
+        ? await this.runGit(
+            worktreePath,
+            ["diff", "--no-renames", "--name-only", "-z", "HEAD"],
+            true,
+            false,
+          )
+        : await this.runGit(worktreePath, ["ls-files", "--modified", "-z"], true, false);
+    if (trackedRes.exitCode !== 0) {
+      throw new Error(
+        `Failed to enumerate modified tracked files in ${worktreePath}: ${trackedRes.stderr || trackedRes.stdout}`,
+      );
+    }
+    if (trackedRes.stdout.length > 0) {
+      for (const entry of trackedRes.stdout.split("\0")) {
         if (entry.length > 0) {
           paths.add(entry);
         }
@@ -829,37 +1140,111 @@ export class GitWorktreeService {
     return paths;
   }
 
+  private async collectBaselineFingerprints(
+    worktreePath: string,
+  ): Promise<Record<string, string | null>> {
+    const paths = [...(await this.collectCandidateArtifactPaths(worktreePath))];
+    const entries = await inspectWorktreeArtifactEntries(worktreePath, paths);
+    const out = Object.create(null) as Record<string, string | null>;
+    for (const p of paths) {
+      const entry = entries.get(p);
+      out[p] = entry?.gitOid ? `${entry.gitOid}:${entry.mode ?? ""}` : null;
+    }
+    return out;
+  }
+
   private async recordSetupArtifacts(
     worktreePath: string,
-    preExistingPaths?: ReadonlySet<string>,
+    preExistingFingerprints?: ReadonlyMap<string, string | null | undefined>,
   ): Promise<void> {
     const gitDir = await this.resolveWorktreeGitDir(worktreePath);
-    const existing = await readWorktreeSetupArtifactsFromGitDir(gitDir);
-    const merged = new Set<string>(existing);
-    const currentPaths = await this.collectCandidateArtifactPaths(worktreePath);
+    const existing = await readWorktreeSetupArtifactRecordsFromGitDir(gitDir);
+    const existingMap = new Map<string, SetupArtifactRecord>();
+    const merged = new Map<string, SetupArtifactRecord>();
+    for (const record of existing) {
+      existingMap.set(record.path, record);
+      merged.set(record.path, record);
+    }
+    const currentPaths = [...(await this.collectCandidateArtifactPaths(worktreePath))];
+    const currentEntries = await inspectWorktreeArtifactEntries(worktreePath, currentPaths);
+    const pathsToRecord: string[] = [];
     for (const p of currentPaths) {
-      if (!preExistingPaths?.has(p)) {
-        merged.add(p);
+      const hadPreExisting = preExistingFingerprints?.has(p) === true;
+      if (!hadPreExisting) {
+        pathsToRecord.push(p);
+        continue;
       }
+      const prevRecord = existingMap.get(p);
+      if (prevRecord) {
+        const preAttemptFp = preExistingFingerprints?.get(p);
+        const ownedUnmodifiedBySetup =
+          prevRecord.gitOid !== undefined
+            ? prevRecord.mode !== undefined
+              ? preAttemptFp ===
+                (prevRecord.gitOid ? `${prevRecord.gitOid}:${prevRecord.mode ?? ""}` : null)
+              : (typeof preAttemptFp === "string"
+                  ? (preAttemptFp.split(":")[0] ?? null)
+                  : preAttemptFp) === prevRecord.gitOid
+            : prevRecord.sha256 === undefined;
+        if (ownedUnmodifiedBySetup) {
+          pathsToRecord.push(p);
+        }
+      }
+    }
+    for (const p of pathsToRecord) {
+      const sha256 = await computeFileFingerprint(join(worktreePath, p));
+      const inspected = currentEntries.get(p);
+      const gitOid = inspected?.gitOid ?? null;
+      const mode = inspected?.mode ?? null;
+      merged.set(p, { path: p, gitOid, mode, sha256 });
     }
     if (merged.size === 0) {
       return;
     }
-    await writeFile(join(gitDir, SETUP_ARTIFACTS_MARKER), JSON.stringify([...merged]), "utf8");
+    await this.atomicWriteFile(
+      join(gitDir, SETUP_ARTIFACTS_MARKER),
+      JSON.stringify([...merged.values()]),
+    );
   }
 
-  private async readWorktreeSetupStatus(
-    worktreePath: string,
-  ): Promise<{ readonly completed: boolean; readonly baselinePaths: readonly string[] } | null> {
+  private async readWorktreeSetupStatus(worktreePath: string): Promise<{
+    readonly completed: boolean;
+    readonly artifactsRecorded: boolean;
+    readonly baselinePaths: readonly string[];
+    readonly baselineFingerprints?: Readonly<Record<string, string | null>>;
+  } | null> {
     const gitDir = await this.resolveWorktreeGitDir(worktreePath);
     try {
       const raw = await readFile(join(gitDir, SETUP_STATUS_MARKER), "utf8");
-      const parsed = JSON.parse(raw) as { completed?: unknown; baselinePaths?: unknown };
+      const parsed = JSON.parse(raw) as {
+        completed?: unknown;
+        artifactsRecorded?: unknown;
+        baselinePaths?: unknown;
+        baselineFingerprints?: unknown;
+      };
       if (parsed && typeof parsed.completed === "boolean") {
         const baselinePaths = Array.isArray(parsed.baselinePaths)
           ? parsed.baselinePaths.filter((p): p is string => typeof p === "string" && p.length > 0)
           : [];
-        return { completed: parsed.completed, baselinePaths };
+        let baselineFingerprints: Record<string, string | null> | undefined;
+        if (
+          parsed.baselineFingerprints !== null &&
+          typeof parsed.baselineFingerprints === "object" &&
+          !Array.isArray(parsed.baselineFingerprints)
+        ) {
+          baselineFingerprints = Object.create(null) as Record<string, string | null>;
+          for (const [k, v] of Object.entries(parsed.baselineFingerprints)) {
+            if (k.length > 0 && (v === null || typeof v === "string")) {
+              baselineFingerprints[k] = v;
+            }
+          }
+        }
+        return {
+          completed: parsed.completed,
+          artifactsRecorded: parsed.artifactsRecorded === true,
+          baselinePaths,
+          ...(baselineFingerprints ? { baselineFingerprints } : {}),
+        };
       }
       return null;
     } catch {
@@ -869,51 +1254,226 @@ export class GitWorktreeService {
 
   private async writeWorktreeSetupStatus(
     worktreePath: string,
-    status: { readonly completed: boolean; readonly baselinePaths?: readonly string[] },
+    status: {
+      readonly completed: boolean;
+      readonly artifactsRecorded?: boolean;
+      readonly baselinePaths?: readonly string[];
+      readonly baselineFingerprints?: Readonly<Record<string, string | null>>;
+    },
   ): Promise<void> {
     const gitDir = await this.resolveWorktreeGitDir(worktreePath);
-    await writeFile(join(gitDir, SETUP_STATUS_MARKER), JSON.stringify(status), "utf8");
+    await this.atomicWriteFile(join(gitDir, SETUP_STATUS_MARKER), JSON.stringify(status));
+  }
+
+  private async stageCleanWorktreeTree(
+    worktreePath: string,
+    parentCommit: string | undefined,
+    gitExecOpts?: GitExecOptions,
+    options?: { readonly rejectDivergentStagedChanges?: boolean },
+  ): Promise<{ readonly treeSha: string; readonly hasUncommittedChanges: boolean }> {
+    const statusRes = await this.runGit(
+      worktreePath,
+      ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+      true,
+      false,
+      undefined,
+      gitExecOpts,
+    );
+    if (statusRes.exitCode !== 0) {
+      throw new Error(
+        `Failed to inspect worktree ${worktreePath}: ${statusRes.stderr || statusRes.stdout}`,
+      );
+    }
+    if (statusRes.stdout.replace(/\0/g, "").trim().length === 0) {
+      const baseTreeRef = parentCommit ? `${parentCommit}^{tree}` : "HEAD^{tree}";
+      const treeRes = await this.runGit(
+        worktreePath,
+        ["rev-parse", "--verify", baseTreeRef],
+        true,
+        true,
+        undefined,
+        gitExecOpts,
+      );
+      if (treeRes.exitCode !== 0 || treeRes.stdout.trim().length === 0) {
+        throw new Error(`Failed to resolve clean worktree tree in ${worktreePath}`);
+      }
+      return { treeSha: treeRes.stdout.trim(), hasUncommittedChanges: false };
+    }
+    if (options?.rejectDivergentStagedChanges) {
+      const gitDir = await this.resolveWorktreeGitDir(worktreePath);
+      const setupRecords = await readWorktreeSetupArtifactRecordsFromGitDir(gitDir, {
+        strict: true,
+      });
+      let unchangedSetup: ReadonlySet<string> | undefined;
+      if (setupRecords.length > 0) {
+        let resolvedParent = parentCommit;
+        if (!resolvedParent) {
+          const headRes = await this.runGit(
+            worktreePath,
+            ["rev-parse", "--verify", "HEAD^{commit}"],
+            true,
+            true,
+            undefined,
+            gitExecOpts,
+          );
+          resolvedParent = headRes.exitCode === 0 ? headRes.stdout.trim() : undefined;
+        }
+        unchangedSetup = new Set(
+          await filterUnchangedStagedSetupArtifactPaths(
+            worktreePath,
+            setupRecords,
+            (args) => this.runGit(worktreePath, args, true, false, undefined, gitExecOpts),
+            undefined,
+            resolvedParent ?? null,
+          ),
+        );
+      }
+      const divergent = findDivergentStagedWorktreePaths(statusRes.stdout, unchangedSetup);
+      if (divergent.length > 0) {
+        throw new Error(
+          `Cannot adopt worktree ${worktreePath}: staged index changes differ from the working tree (${divergent.join(", ")}); commit or unstage them before adopting`,
+        );
+      }
+    }
+    const identityEnv = await this.buildCommitIdentityEnv(worktreePath, gitExecOpts);
+    const indexPathRes = await this.runGit(
+      worktreePath,
+      ["rev-parse", "--git-path", "index"],
+      false,
+      true,
+      undefined,
+      gitExecOpts,
+    );
+    const realIndexPath = isAbsolute(indexPathRes.stdout)
+      ? indexPathRes.stdout
+      : resolve(worktreePath, indexPathRes.stdout);
+    const tmpDir = await mkdtemp(join(tmpdir(), "anyprojects-wt-tree-"));
+    const tmpIndexPath = join(tmpDir, "index");
+    try {
+      if (await pathExists(realIndexPath)) {
+        await copyFile(realIndexPath, tmpIndexPath);
+      }
+      const tempEnv: NodeJS.ProcessEnv = {
+        ...identityEnv,
+        GIT_INDEX_FILE: tmpIndexPath,
+      };
+      await this.runGit(worktreePath, ["add", "-A"], false, true, tempEnv, gitExecOpts);
+      await this.unstageSetupArtifacts(worktreePath, tempEnv, parentCommit, gitExecOpts);
+      const stagedTreeRes = await this.runGit(
+        worktreePath,
+        ["write-tree"],
+        false,
+        true,
+        tempEnv,
+        gitExecOpts,
+      );
+      return { treeSha: stagedTreeRes.stdout.trim(), hasUncommittedChanges: true };
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
   }
 
   private async unstageSetupArtifacts(
     worktreePath: string,
     gitEnv?: NodeJS.ProcessEnv,
+    parentCommit?: string,
+    execOpts?: GitExecOptions,
   ): Promise<void> {
     const gitDir = await this.resolveWorktreeGitDir(worktreePath);
-    const setupArtifacts = await readWorktreeSetupArtifactsFromGitDir(gitDir);
+    const setupRecords = await readWorktreeSetupArtifactRecordsFromGitDir(gitDir, {
+      strict: true,
+    });
+    if (setupRecords.length === 0) {
+      return;
+    }
+    let resetTarget = parentCommit;
+    if (!resetTarget) {
+      const headRes = await this.runGit(
+        worktreePath,
+        ["rev-parse", "--verify", "HEAD^{commit}"],
+        true,
+        true,
+        undefined,
+        execOpts,
+      );
+      resetTarget = headRes.exitCode === 0 ? headRes.stdout.trim() : undefined;
+    }
+    const setupArtifacts = await filterUnchangedStagedSetupArtifactPaths(
+      worktreePath,
+      setupRecords,
+      (args) => this.runGit(worktreePath, args, true, false, gitEnv, execOpts),
+      gitEnv,
+      resetTarget ?? null,
+    );
     if (setupArtifacts.length === 0) {
       return;
     }
-    const headRes = await this.runGit(worktreePath, ["rev-parse", "--verify", "HEAD"], true);
-    const hasHead = headRes.exitCode === 0;
-    for (let i = 0; i < setupArtifacts.length; i += 100) {
-      const chunk = setupArtifacts.slice(i, i + 100);
+    for (const chunk of chunkPathsByByteBudget(setupArtifacts)) {
+      const recordedPaths = new Set(chunk);
       const cachedRes = await this.runGit(
         worktreePath,
         ["--literal-pathspecs", "ls-files", "--cached", "-z", "--", ...chunk],
         false,
         false,
         gitEnv,
+        execOpts,
       );
-      const stagedPaths = cachedRes.stdout.split("\0").filter((entry) => entry.length > 0);
-      if (stagedPaths.length === 0) {
+      const pathSet = new Set(
+        cachedRes.stdout.split("\0").filter((entry) => recordedPaths.has(entry)),
+      );
+      if (resetTarget) {
+        const parentTreeRes = await this.runGit(
+          worktreePath,
+          [
+            "--literal-pathspecs",
+            "ls-tree",
+            "--name-only",
+            "-r",
+            "-z",
+            resetTarget,
+            "--",
+            ...chunk,
+          ],
+          false,
+          false,
+          gitEnv,
+          execOpts,
+        );
+        for (const entry of parentTreeRes.stdout.split("\0")) {
+          if (recordedPaths.has(entry)) {
+            pathSet.add(entry);
+          }
+        }
+      }
+      const pathsToRestore = [...pathSet];
+      if (pathsToRestore.length === 0) {
         continue;
       }
-      if (hasHead) {
+      if (resetTarget) {
         await this.runGit(
           worktreePath,
-          ["--literal-pathspecs", "reset", "-q", "HEAD", "--", ...stagedPaths],
+          ["--literal-pathspecs", "reset", "-q", resetTarget, "--", ...pathsToRestore],
           false,
           true,
           gitEnv,
+          execOpts,
         );
       } else {
         await this.runGit(
           worktreePath,
-          ["--literal-pathspecs", "rm", "--cached", "--ignore-unmatch", "-q", "--", ...stagedPaths],
+          [
+            "--literal-pathspecs",
+            "rm",
+            "--cached",
+            "--ignore-unmatch",
+            "-q",
+            "--",
+            ...pathsToRestore,
+          ],
           false,
           true,
           gitEnv,
+          execOpts,
         );
       }
     }
@@ -933,12 +1493,15 @@ export class GitWorktreeService {
   private async findCheckedOutWorktreeForBranch(
     repoPath: string,
     branchName: string,
+    execOpts?: GitExecOptions,
   ): Promise<string | null> {
     const listRes = await this.runGit(
       repoPath,
       ["worktree", "list", "--porcelain", "-z"],
       true,
       false,
+      undefined,
+      execOpts,
     );
     if (listRes.exitCode !== 0 || listRes.stdout.length === 0) {
       return null;
@@ -969,7 +1532,7 @@ export class GitWorktreeService {
     return new Promise((resolvePromise, rejectPromise) => {
       const child = spawn("git", [...args], {
         cwd,
-        env: process.env,
+        env: createIsolatedGitEnv(),
         stdio: ["ignore", "pipe", "pipe"],
       });
 
@@ -1036,11 +1599,16 @@ export class GitWorktreeService {
       assertSafeGitRefArg("fromCommit", fromCommitArg);
     }
 
+    const explicitBaseRemoteRef = options.baseRemoteRef?.trim() || null;
+    if (explicitBaseRemoteRef) {
+      assertSafeGitRefArg("baseRemoteRef", explicitBaseRemoteRef);
+    }
+
     const repoPath = resolve(options.repoPath);
     const repoId = this.getLockKey(repoPath, options.repoId);
+    const lockKey = await this.resolveLockKey(repoPath, options.repoId);
     const worktreePath = resolve(options.worktreesRoot, options.projectId, options.threadId);
     const expectedBranchName = buildWorktreeBranchName(options.slug, options.threadId);
-    const startRef = fromCommitArg && fromCommitArg.length > 0 ? fromCommitArg : options.baseBranch;
     const trimmedScript = options.setupScript?.trim();
     const hasSetupScript = Boolean(trimmedScript && trimmedScript.length > 0);
 
@@ -1059,23 +1627,33 @@ export class GitWorktreeService {
     this.inFlightCreations.set(worktreePath, creationBarrier);
 
     try {
-      let pendingSetupRetry = false;
-      let setupBaselinePaths: readonly string[] = [];
-      const created = await this.semaphores.runExclusive(repoId, async () => {
+      return await this.semaphores.runExclusive(lockKey, async () => {
         await this.runGit(repoPath, ["config", "gc.auto", "0"]);
 
-        const baseCommitRes = await this.runGit(
-          repoPath,
-          ["rev-parse", "--verify", `${startRef}^{commit}`],
-          true,
-        );
-        if (baseCommitRes.exitCode !== 0 || baseCommitRes.stdout.trim().length === 0) {
-          const label = fromCommitArg ? "fromCommit" : "baseBranch";
-          throw new Error(
-            `Failed to resolve ${label} ${JSON.stringify(startRef)} in ${repoPath}: ${baseCommitRes.stderr}`,
+        const hasFromCommit = Boolean(fromCommitArg && fromCommitArg.length > 0);
+        let explicitFromCommitSha: string | null = null;
+        if (hasFromCommit && fromCommitArg) {
+          const baseCommitRes = await this.runGit(
+            repoPath,
+            ["rev-parse", "--verify", `${fromCommitArg}^{commit}`],
+            true,
           );
+          if (baseCommitRes.exitCode !== 0 || baseCommitRes.stdout.trim().length === 0) {
+            throw new Error(
+              `Failed to resolve fromCommit ${JSON.stringify(fromCommitArg)} in ${repoPath}: ${baseCommitRes.stderr}`,
+            );
+          }
+          explicitFromCommitSha = baseCommitRes.stdout.trim();
         }
-        const baseCommit = baseCommitRes.stdout.trim();
+        const repoCommonDir = await this.resolveGitCommonDirRealpath(repoPath);
+        const pendingIntentPath = join(
+          repoCommonDir,
+          `anyprojects-setup-pending-${options.projectId}-${options.threadId}.json`,
+        );
+
+        let pendingSetupRetry = false;
+        const setupBaselineFingerprints = new Map<string, string | null | undefined>();
+        let createdResult: WorktreeCreationResult | null = null;
 
         if (await pathExists(worktreePath)) {
           const insideRes = await this.runGit(
@@ -1084,116 +1662,286 @@ export class GitWorktreeService {
             true,
           );
           if (insideRes.exitCode === 0 && insideRes.stdout.trim() === "true") {
-            if (fromCommitArg && fromCommitArg.length > 0) {
-              await this.verifyExistingWorktreeBaseCommit(worktreePath, baseCommit);
+            const existingCommonDir = await this.resolveGitCommonDirRealpath(worktreePath);
+            if (existingCommonDir !== repoCommonDir) {
+              throw new Error(
+                `Existing worktree at ${worktreePath} belongs to repository ${existingCommonDir}, not ${repoCommonDir}`,
+              );
             }
-            const recordedBase = await this.readWorktreeBaseCommitMarker(worktreePath);
-            if (hasSetupScript) {
-              const setupStatus = await this.readWorktreeSetupStatus(worktreePath);
-              if (setupStatus?.completed === false) {
-                pendingSetupRetry = true;
-                setupBaselinePaths = setupStatus.baselinePaths;
-              }
+            if (explicitFromCommitSha) {
+              await this.verifyExistingWorktreeBaseCommit(worktreePath, explicitFromCommitSha);
             }
             const existingBranchRes = await this.runGit(
               worktreePath,
               ["rev-parse", "--abbrev-ref", "HEAD"],
               true,
             );
-            const existingBranch =
-              existingBranchRes.exitCode === 0 &&
-              existingBranchRes.stdout.trim().length > 0 &&
-              existingBranchRes.stdout.trim() !== "HEAD"
-                ? existingBranchRes.stdout.trim()
-                : expectedBranchName;
+            const rawBranch = existingBranchRes.stdout.trim();
+            if (
+              existingBranchRes.exitCode !== 0 ||
+              rawBranch.length === 0 ||
+              rawBranch === "HEAD"
+            ) {
+              throw new Error(
+                `Existing worktree at ${worktreePath} is in detached HEAD state; expected branch ${expectedBranchName}`,
+              );
+            }
+            if (rawBranch !== expectedBranchName) {
+              throw new Error(
+                `Existing worktree at ${worktreePath} is on branch ${JSON.stringify(rawBranch)}; expected branch ${expectedBranchName}`,
+              );
+            }
+            const recordedBase = await this.readWorktreeBaseCommitMarker(worktreePath);
+            if (hasSetupScript) {
+              const setupStatus = await this.readWorktreeSetupStatus(worktreePath);
+              if (setupStatus?.completed === false) {
+                pendingSetupRetry = true;
+                if (setupStatus.artifactsRecorded) {
+                  const collected = await this.collectBaselineFingerprints(worktreePath);
+                  for (const [k, v] of Object.entries(collected)) {
+                    setupBaselineFingerprints.set(k, v);
+                  }
+                  await this.writeWorktreeSetupStatus(worktreePath, {
+                    completed: false,
+                    artifactsRecorded: false,
+                    baselinePaths: Object.keys(collected),
+                    baselineFingerprints: collected,
+                  });
+                } else if (setupStatus.baselineFingerprints) {
+                  for (const [k, v] of Object.entries(setupStatus.baselineFingerprints)) {
+                    setupBaselineFingerprints.set(k, v);
+                  }
+                } else {
+                  for (const p of setupStatus.baselinePaths) {
+                    setupBaselineFingerprints.set(p, undefined);
+                  }
+                }
+                await rm(pendingIntentPath, { force: true }).catch(() => undefined);
+              } else if (setupStatus === null && (await pathExists(pendingIntentPath))) {
+                pendingSetupRetry = true;
+                const collected = await this.collectBaselineFingerprints(worktreePath);
+                for (const [k, v] of Object.entries(collected)) {
+                  setupBaselineFingerprints.set(k, v);
+                }
+                await this.writeWorktreeSetupStatus(worktreePath, {
+                  completed: false,
+                  artifactsRecorded: false,
+                  baselinePaths: Object.keys(collected),
+                  baselineFingerprints: collected,
+                });
+                await rm(pendingIntentPath, { force: true }).catch(() => undefined);
+              }
+            }
+            const resolvedTarget = await this.resolveBranchStartTarget(
+              repoPath,
+              explicitBaseRemoteRef ?? options.baseBranch,
+            ).catch(() => null);
+            const resolvedTargetBaseBranch =
+              resolvedTarget?.baseBranch ?? normalizeBranchName(options.baseBranch);
+            const resolvedRemoteTrackingRef =
+              resolvedTarget?.remoteTrackingRef ?? explicitBaseRemoteRef ?? null;
+            let existingBaseCommit = recordedBase ?? explicitFromCommitSha;
+            if (!existingBaseCommit) {
+              const headRes = await this.runGit(
+                worktreePath,
+                ["rev-parse", "--verify", "HEAD^{commit}"],
+                true,
+              );
+              existingBaseCommit = headRes.stdout.trim() || resolvedTarget?.commit || "";
+            }
 
-            return {
+            createdResult = {
               threadId: options.threadId,
               repoId,
               worktreePath,
-              branchName: existingBranch,
-              baseBranch: options.baseBranch,
-              baseCommit: recordedBase ?? baseCommit,
+              branchName: rawBranch,
+              baseBranch: resolvedTargetBaseBranch,
+              ...(resolvedRemoteTrackingRef ? { baseRemoteRef: resolvedRemoteTrackingRef } : {}),
+              baseCommit: existingBaseCommit,
               alreadyExisted: true,
             };
           }
         }
 
-        await mkdir(dirname(worktreePath), { recursive: true });
-        await this.runGit(repoPath, ["worktree", "prune"]);
-
-        const branchExistsRes = await this.runGit(
-          repoPath,
-          ["show-ref", "--verify", "--quiet", `refs/heads/${expectedBranchName}`],
-          true,
-        );
-
-        if (branchExistsRes.exitCode === 0) {
-          if (fromCommitArg && fromCommitArg.length > 0) {
-            const existingTipRes = await this.runGit(
+        if (!createdResult) {
+          const branchExistsRes = await this.runGit(
+            repoPath,
+            ["show-ref", "--verify", "--quiet", `refs/heads/${expectedBranchName}`],
+            true,
+          );
+          let baseCommit = "";
+          let resolvedTargetBaseBranch = normalizeBranchName(options.baseBranch);
+          let resolvedRemoteTrackingRef: string | null = explicitBaseRemoteRef;
+          if (explicitFromCommitSha) {
+            baseCommit = explicitFromCommitSha;
+            const resolvedTarget = await this.resolveBranchStartTarget(
               repoPath,
-              ["rev-parse", "--verify", `refs/heads/${expectedBranchName}^{commit}`],
+              explicitBaseRemoteRef ?? options.baseBranch,
+            ).catch(() => null);
+            resolvedTargetBaseBranch =
+              resolvedTarget?.baseBranch ?? normalizeBranchName(options.baseBranch);
+            resolvedRemoteTrackingRef =
+              resolvedTarget?.remoteTrackingRef ?? explicitBaseRemoteRef ?? null;
+          } else if (branchExistsRes.exitCode === 0) {
+            const resolvedTarget = await this.resolveBranchStartTarget(
+              repoPath,
+              explicitBaseRemoteRef ?? options.baseBranch,
+            ).catch(() => null);
+            resolvedTargetBaseBranch =
+              resolvedTarget?.baseBranch ?? normalizeBranchName(options.baseBranch);
+            resolvedRemoteTrackingRef =
+              resolvedTarget?.remoteTrackingRef ?? explicitBaseRemoteRef ?? null;
+
+            const storedBaseRes = await this.runGit(
+              repoPath,
+              ["config", "--local", "--get", `branch.${expectedBranchName}.anyprojectsBaseCommit`],
               true,
             );
-            const existingTip = existingTipRes.stdout.trim();
-            if (existingTipRes.exitCode !== 0 || existingTip !== baseCommit) {
-              throw new Error(
-                `Existing branch ${JSON.stringify(expectedBranchName)} points to ${existingTip || "unknown"}, which does not match requested fromCommit ${baseCommit}`,
+            const storedBaseCandidate =
+              storedBaseRes.exitCode === 0 ? storedBaseRes.stdout.trim() : "";
+            if (storedBaseCandidate.length > 0) {
+              const verifiedStoredRes = await this.runGit(
+                repoPath,
+                ["rev-parse", "--verify", `${storedBaseCandidate}^{commit}`],
+                true,
+              );
+              if (verifiedStoredRes.exitCode === 0 && verifiedStoredRes.stdout.trim().length > 0) {
+                baseCommit = verifiedStoredRes.stdout.trim();
+              }
+            }
+            if (!baseCommit && resolvedTarget?.commit) {
+              const mergeBaseRes = await this.runGit(
+                repoPath,
+                ["merge-base", `refs/heads/${expectedBranchName}`, resolvedTarget.commit],
+                true,
+              );
+              if (mergeBaseRes.exitCode === 0 && mergeBaseRes.stdout.trim().length > 0) {
+                baseCommit = mergeBaseRes.stdout.trim();
+              }
+            }
+            if (!baseCommit) {
+              const tipRes = await this.runGit(
+                repoPath,
+                ["rev-parse", "--verify", `refs/heads/${expectedBranchName}^{commit}`],
+                true,
+              );
+              baseCommit = tipRes.stdout.trim();
+            }
+          } else {
+            const resolvedTarget = await this.resolveBranchStartTarget(
+              repoPath,
+              explicitBaseRemoteRef ?? options.baseBranch,
+            );
+            baseCommit = resolvedTarget.commit;
+            resolvedTargetBaseBranch = resolvedTarget.baseBranch;
+            resolvedRemoteTrackingRef = resolvedTarget.remoteTrackingRef ?? explicitBaseRemoteRef;
+          }
+
+          await mkdir(dirname(worktreePath), { recursive: true });
+          await this.runGit(repoPath, ["worktree", "prune"]);
+
+          if (hasSetupScript) {
+            await this.atomicWriteFile(
+              pendingIntentPath,
+              JSON.stringify({ threadId: options.threadId, baselinePaths: [] }),
+            );
+          }
+
+          try {
+            if (branchExistsRes.exitCode === 0) {
+              if (explicitFromCommitSha) {
+                const existingTipRes = await this.runGit(
+                  repoPath,
+                  ["rev-parse", "--verify", `refs/heads/${expectedBranchName}^{commit}`],
+                  true,
+                );
+                const existingTip = existingTipRes.stdout.trim();
+                if (existingTipRes.exitCode !== 0 || existingTip !== baseCommit) {
+                  throw new Error(
+                    `Existing branch ${JSON.stringify(expectedBranchName)} points to ${existingTip || "unknown"}, which does not match requested fromCommit ${baseCommit}`,
+                  );
+                }
+              }
+              await this.runGit(repoPath, ["worktree", "add", worktreePath, expectedBranchName]);
+            } else {
+              await this.runGit(repoPath, [
+                "worktree",
+                "add",
+                "-b",
+                expectedBranchName,
+                worktreePath,
+                baseCommit,
+              ]);
+              await this.runGit(
+                repoPath,
+                [
+                  "config",
+                  "--local",
+                  `branch.${expectedBranchName}.anyprojectsBaseCommit`,
+                  baseCommit,
+                ],
+                true,
               );
             }
+
+            await this.writeWorktreeBaseCommitMarker(worktreePath, baseCommit);
+            if (hasSetupScript) {
+              const collected = await this.collectBaselineFingerprints(worktreePath);
+              for (const [k, v] of Object.entries(collected)) {
+                setupBaselineFingerprints.set(k, v);
+              }
+              await this.writeWorktreeSetupStatus(worktreePath, {
+                completed: false,
+                artifactsRecorded: false,
+                baselinePaths: Object.keys(collected),
+                baselineFingerprints: collected,
+              });
+              await rm(pendingIntentPath, { force: true }).catch(() => undefined);
+            }
+          } catch (err) {
+            if (!(await pathExists(worktreePath))) {
+              await rm(pendingIntentPath, { force: true }).catch(() => undefined);
+            }
+            throw err;
           }
-          await this.runGit(repoPath, ["worktree", "add", worktreePath, expectedBranchName]);
-        } else {
-          await this.runGit(repoPath, [
-            "worktree",
-            "add",
-            "-b",
-            expectedBranchName,
+
+          createdResult = {
+            threadId: options.threadId,
+            repoId,
             worktreePath,
+            branchName: expectedBranchName,
+            baseBranch: resolvedTargetBaseBranch,
+            ...(resolvedRemoteTrackingRef ? { baseRemoteRef: resolvedRemoteTrackingRef } : {}),
             baseCommit,
-          ]);
+            alreadyExisted: false,
+          };
         }
 
-        await this.writeWorktreeBaseCommitMarker(worktreePath, baseCommit);
-        if (hasSetupScript) {
-          setupBaselinePaths = [...(await this.collectCandidateArtifactPaths(worktreePath))];
-          await this.writeWorktreeSetupStatus(worktreePath, {
-            completed: false,
-            baselinePaths: setupBaselinePaths,
+        if (
+          (!createdResult.alreadyExisted || pendingSetupRetry) &&
+          hasSetupScript &&
+          trimmedScript
+        ) {
+          const setupRes = await this.runWorktreeSetupScript(
+            createdResult.worktreePath,
+            repoPath,
+            trimmedScript,
+            options.setupTimeoutMs,
+          );
+          await this.recordSetupArtifacts(createdResult.worktreePath, setupBaselineFingerprints);
+          await this.writeWorktreeSetupStatus(createdResult.worktreePath, {
+            completed: setupRes.setupExitCode === 0,
+            ...(setupRes.setupExitCode === 0 ? {} : { artifactsRecorded: true }),
           });
+          return {
+            ...createdResult,
+            setupOutput: setupRes.setupOutput,
+            setupExitCode: setupRes.setupExitCode,
+          };
         }
 
-        return {
-          threadId: options.threadId,
-          repoId,
-          worktreePath,
-          branchName: expectedBranchName,
-          baseBranch: options.baseBranch,
-          baseCommit,
-          alreadyExisted: false,
-        };
+        return createdResult;
       });
-
-      if ((!created.alreadyExisted || pendingSetupRetry) && hasSetupScript && trimmedScript) {
-        const preExistingSet = new Set(setupBaselinePaths);
-        const setupRes = await this.runWorktreeSetupScript(
-          created.worktreePath,
-          repoPath,
-          trimmedScript,
-          options.setupTimeoutMs,
-        );
-        await this.semaphores.runExclusive(repoId, async () => {
-          await this.recordSetupArtifacts(created.worktreePath, preExistingSet);
-          await this.writeWorktreeSetupStatus(created.worktreePath, { completed: true });
-        });
-        return {
-          ...created,
-          setupOutput: setupRes.setupOutput,
-          setupExitCode: setupRes.setupExitCode,
-        };
-      }
-
-      return created;
     } finally {
       if (this.inFlightCreations.get(worktreePath) === creationBarrier) {
         this.inFlightCreations.delete(worktreePath);
@@ -1224,24 +1972,29 @@ export class GitWorktreeService {
 
     const repoPath = resolve(options.repoPath);
     const repoId = this.getLockKey(repoPath, options.repoId);
+    const lockKey = await this.resolveLockKey(repoPath, options.repoId);
     const worktreePath = resolve(options.worktreesRoot, options.projectId, directoryName);
-    const startRef = fromCommitArg && fromCommitArg.length > 0 ? fromCommitArg : options.baseBranch;
 
-    return this.semaphores.runExclusive(repoId, async () => {
+    return this.semaphores.runExclusive(lockKey, async () => {
       await this.runGit(repoPath, ["config", "gc.auto", "0"]);
 
-      const baseCommitRes = await this.runGit(
-        repoPath,
-        ["rev-parse", "--verify", `${startRef}^{commit}`],
-        true,
-      );
-      if (baseCommitRes.exitCode !== 0 || baseCommitRes.stdout.trim().length === 0) {
-        const label = fromCommitArg ? "fromCommit" : "baseBranch";
-        throw new Error(
-          `Failed to resolve ${label} ${JSON.stringify(startRef)} in ${repoPath}: ${baseCommitRes.stderr}`,
+      const hasFromCommit = Boolean(fromCommitArg && fromCommitArg.length > 0);
+      let baseCommit: string;
+      if (hasFromCommit && fromCommitArg) {
+        const baseCommitRes = await this.runGit(
+          repoPath,
+          ["rev-parse", "--verify", `${fromCommitArg}^{commit}`],
+          true,
         );
+        if (baseCommitRes.exitCode !== 0 || baseCommitRes.stdout.trim().length === 0) {
+          throw new Error(
+            `Failed to resolve fromCommit ${JSON.stringify(fromCommitArg)} in ${repoPath}: ${baseCommitRes.stderr}`,
+          );
+        }
+        baseCommit = baseCommitRes.stdout.trim();
+      } else {
+        baseCommit = await this.resolveBranchStartCommit(repoPath, options.baseBranch);
       }
-      const baseCommit = baseCommitRes.stdout.trim();
 
       if (await pathExists(worktreePath)) {
         const insideRes = await this.runGit(
@@ -1250,6 +2003,25 @@ export class GitWorktreeService {
           true,
         );
         if (insideRes.exitCode === 0 && insideRes.stdout.trim() === "true") {
+          const [repoCommonDir, existingCommonDir] = await Promise.all([
+            this.resolveGitCommonDirRealpath(repoPath),
+            this.resolveGitCommonDirRealpath(worktreePath),
+          ]);
+          if (existingCommonDir !== repoCommonDir) {
+            throw new Error(
+              `Existing worktree at ${worktreePath} belongs to repository ${existingCommonDir}, not ${repoCommonDir}`,
+            );
+          }
+          const headRefRes = await this.runGit(
+            worktreePath,
+            ["rev-parse", "--abbrev-ref", "HEAD"],
+            true,
+          );
+          if (headRefRes.exitCode !== 0 || headRefRes.stdout.trim() !== "HEAD") {
+            throw new Error(
+              `Existing worktree at ${worktreePath} is attached to branch ${JSON.stringify(headRefRes.stdout.trim())}; refusing to reuse as detached read-only worktree`,
+            );
+          }
           const headRes = await this.runGit(
             worktreePath,
             ["rev-parse", "--verify", "HEAD^{commit}"],
@@ -1269,7 +2041,7 @@ export class GitWorktreeService {
             repoId,
             worktreePath,
             branchName: null,
-            baseBranch: options.baseBranch,
+            baseBranch: normalizeBranchName(options.baseBranch),
             baseCommit: currentHead,
             alreadyExisted: true,
           };
@@ -1285,7 +2057,7 @@ export class GitWorktreeService {
         repoId,
         worktreePath,
         branchName: null,
-        baseBranch: options.baseBranch,
+        baseBranch: normalizeBranchName(options.baseBranch),
         baseCommit,
         alreadyExisted: false,
       };
@@ -1317,8 +2089,8 @@ export class GitWorktreeService {
     assertSafeGitRefArg("baseBranch", options.baseBranch);
     assertSafeGitRefArg("winnerBranch", options.winnerBranch);
 
-    const baseBranch = options.baseBranch.trim();
-    const winnerBranch = options.winnerBranch.trim();
+    const baseBranch = normalizeBranchName(options.baseBranch);
+    const winnerBranch = normalizeBranchName(options.winnerBranch);
     if (winnerBranch === baseBranch) {
       throw new Error(
         `Winner branch (${JSON.stringify(winnerBranch)}) must differ from baseBranch (${JSON.stringify(baseBranch)})`,
@@ -1329,183 +2101,250 @@ export class GitWorktreeService {
     if (checkpointRef) {
       assertSafeGitRefArg("winnerCheckpointRef", checkpointRef);
     }
+    const explicitRemoteRef = options.baseRemoteRef?.trim() || null;
+    if (explicitRemoteRef) {
+      assertSafeGitRefArg("baseRemoteRef", explicitRemoteRef);
+    }
 
     const repoPath = resolve(options.repoPath);
-    const repoId = this.getLockKey(repoPath, options.repoId);
+    const adoptionId = options.adoptionId?.trim() || null;
+    const lockKey = await this.resolveLockKey(repoPath, options.repoId);
     const commitMessage = (
       options.commitMessage ?? `Adopt arena winner ${winnerBranch} into ${baseBranch}`
     ).trim();
 
-    return this.semaphores.runExclusive(repoId, async () => {
-      const baseCommitRes = await this.runGit(
-        repoPath,
-        ["rev-parse", "--verify", `refs/heads/${baseBranch}^{commit}`],
-        true,
-      );
-      if (baseCommitRes.exitCode !== 0 || baseCommitRes.stdout.trim().length === 0) {
-        throw new Error(
-          `Failed to resolve baseBranch ${JSON.stringify(baseBranch)} in ${repoPath}: ${baseCommitRes.stderr}`,
-        );
-      }
-      const baseCommit = baseCommitRes.stdout.trim();
+    const gitExecOpts: GitExecOptions = {
+      ...(options.signal ? { signal: options.signal } : {}),
+      timeoutMs: options.timeoutMs ?? DEFAULT_LOCAL_GIT_TIMEOUT_MS,
+    };
 
-      // Pre-validate base worktree cleanliness BEFORE staging/committing winner worktree so failed retries leave winner branch clean
-      const checkedOutBaseEarly = await this.findCheckedOutWorktreeForBranch(repoPath, baseBranch);
-      if (checkedOutBaseEarly) {
-        const earlyStatusRes = await this.runGit(
-          checkedOutBaseEarly,
-          ["status", "--porcelain"],
+    return this.semaphores.runExclusive(
+      lockKey,
+      async () => {
+        const localBaseRes = await this.runGit(
+          repoPath,
+          ["rev-parse", "--verify", `refs/heads/${baseBranch}^{commit}`],
           true,
-          false,
-        );
-        if (earlyStatusRes.exitCode !== 0) {
-          throw new Error(
-            `Failed to inspect target base worktree ${checkedOutBaseEarly}: ${earlyStatusRes.stderr || earlyStatusRes.stdout}`,
-          );
-        }
-        if (earlyStatusRes.stdout.trim().length > 0) {
-          throw new Error(
-            `Cannot adopt ${winnerBranch} into ${baseBranch}: working tree at ${checkedOutBaseEarly} has uncommitted changes`,
-          );
-        }
-      }
-
-      const winnerBranchRes = await this.runGit(
-        repoPath,
-        ["rev-parse", "--verify", `refs/heads/${winnerBranch}^{commit}`],
-        true,
-      );
-      if (winnerBranchRes.exitCode !== 0 || winnerBranchRes.stdout.trim().length === 0) {
-        throw new Error(
-          `Failed to resolve winnerBranch ${JSON.stringify(winnerBranch)} in ${repoPath}: ${winnerBranchRes.stderr}`,
-        );
-      }
-      const winnerBranchCommit = winnerBranchRes.stdout.trim();
-      let sourceCommit = winnerBranchCommit;
-      let committedWorktreeChanges = false;
-      const resolvedWinnerWorktree = options.worktreePath ? resolve(options.worktreePath) : null;
-
-      if (resolvedWinnerWorktree && (await pathExists(resolvedWinnerWorktree))) {
-        const [repoCommonDir, winnerCommonDir] = await Promise.all([
-          this.resolveGitCommonDirRealpath(repoPath),
-          this.resolveGitCommonDirRealpath(resolvedWinnerWorktree),
-        ]);
-        if (winnerCommonDir !== repoCommonDir) {
-          throw new Error(
-            `Winner worktree ${resolvedWinnerWorktree} does not belong to repository ${repoPath}`,
-          );
-        }
-
-        const winnerHeadRefRes = await this.runGit(
-          resolvedWinnerWorktree,
-          ["symbolic-ref", "--quiet", "HEAD"],
           true,
+          undefined,
+          gitExecOpts,
         );
-        const winnerHeadRef = winnerHeadRefRes.stdout.trim();
-        if (winnerHeadRefRes.exitCode !== 0 || winnerHeadRef !== `refs/heads/${winnerBranch}`) {
-          throw new Error(
-            `Winner worktree ${resolvedWinnerWorktree} is on ${winnerHeadRef || "detached HEAD"}, expected refs/heads/${winnerBranch}`,
-          );
-        }
+        const baseBranchExistsLocally =
+          localBaseRes.exitCode === 0 && localBaseRes.stdout.trim().length > 0;
+        const localBaseCommit = baseBranchExistsLocally ? localBaseRes.stdout.trim() : null;
 
-        const statusRes = await this.runGit(
-          resolvedWinnerWorktree,
-          ["status", "--porcelain"],
-          true,
-          false,
-        );
-        if (statusRes.exitCode !== 0) {
-          throw new Error(
-            `Failed to inspect winner worktree ${resolvedWinnerWorktree}: ${statusRes.stderr || statusRes.stdout}`,
+        let adoptionReceiptPath: string | null = null;
+        if (adoptionId) {
+          adoptionReceiptPath = await this.resolveAdoptionReceiptPath(
+            repoPath,
+            adoptionId,
+            gitExecOpts,
           );
-        }
-        if (statusRes.stdout.trim().length > 0) {
-          // Build uncommitted candidate commit in temporary index so real index & winnerBranch stay untouched on conflict
-          const identityEnv = await this.buildCommitIdentityEnv(resolvedWinnerWorktree);
-          const indexPathRes = await this.runGit(resolvedWinnerWorktree, [
-            "rev-parse",
-            "--git-path",
-            "index",
-          ]);
-          const realIndexPath = isAbsolute(indexPathRes.stdout)
-            ? indexPathRes.stdout
-            : resolve(resolvedWinnerWorktree, indexPathRes.stdout);
-          const tmpDir = await mkdtemp(join(tmpdir(), "anyprojects-adopt-idx-"));
-          const tmpIndexPath = join(tmpDir, "index");
-          try {
-            if (await pathExists(realIndexPath)) {
-              await copyFile(realIndexPath, tmpIndexPath);
+          if (baseBranchExistsLocally && localBaseCommit) {
+            const matchedReceipt = await this.tryReadMatchingAdoptionReceipt(
+              adoptionReceiptPath,
+              adoptionId,
+              baseBranch,
+              winnerBranch,
+              repoPath,
+              localBaseCommit,
+              gitExecOpts,
+            );
+            if (matchedReceipt) {
+              return matchedReceipt;
             }
-            const tempEnv: NodeJS.ProcessEnv = {
-              ...identityEnv,
-              GIT_INDEX_FILE: tmpIndexPath,
-            };
-            await this.runGit(resolvedWinnerWorktree, ["add", "-A"], false, true, tempEnv);
-            await this.unstageSetupArtifacts(resolvedWinnerWorktree, tempEnv);
-            const [stagedTreeRes, winnerTreeRes] = await Promise.all([
-              this.runGit(resolvedWinnerWorktree, ["write-tree"], false, true, tempEnv),
-              this.runGit(repoPath, ["rev-parse", `${winnerBranchCommit}^{tree}`]),
-            ]);
-            const stagedTreeSha = stagedTreeRes.stdout.trim();
-            if (stagedTreeSha !== winnerTreeRes.stdout.trim()) {
-              const commitTreeRes = await this.runGit(
-                repoPath,
-                ["commit-tree", stagedTreeSha, "-p", winnerBranchCommit, "-m", commitMessage],
-                false,
-                true,
-                identityEnv,
-              );
-              sourceCommit = commitTreeRes.stdout.trim();
-              committedWorktreeChanges = true;
-            }
-          } finally {
-            await rm(tmpDir, { recursive: true, force: true });
           }
         }
-      }
 
-      if (checkpointRef && !committedWorktreeChanges) {
-        const cpCommitRes = await this.runGit(
-          repoPath,
-          ["rev-parse", "--verify", `${checkpointRef}^{commit}`],
-          true,
-        );
-        if (cpCommitRes.exitCode !== 0 || cpCommitRes.stdout.trim().length === 0) {
+        const finishWithReceipt = async (
+          res: AdoptWorktreeBranchResult,
+        ): Promise<AdoptWorktreeBranchResult> => {
+          if (adoptionId && adoptionReceiptPath) {
+            await this.persistAdoptionReceipt(adoptionReceiptPath, {
+              adoptionId,
+              baseBranch,
+              winnerBranch,
+              status: "committed",
+              previousBaseCommit: localBaseCommit,
+              ...res,
+            });
+          }
+          return res;
+        };
+
+        let baseCommitRes = localBaseRes;
+        if (explicitRemoteRef) {
+          const explicitRemoteRes = await this.runGit(
+            repoPath,
+            ["rev-parse", "--verify", `${explicitRemoteRef}^{commit}`],
+            true,
+            true,
+            undefined,
+            gitExecOpts,
+          );
+          if (explicitRemoteRes.exitCode !== 0 || explicitRemoteRes.stdout.trim().length === 0) {
+            throw new Error(
+              `Failed to resolve baseBranch ${JSON.stringify(baseBranch)} (baseRemoteRef ${JSON.stringify(explicitRemoteRef)}) in ${repoPath}: ${explicitRemoteRes.stderr}`,
+            );
+          }
+          const explicitRemoteCommit = explicitRemoteRes.stdout.trim();
+          if (
+            baseBranchExistsLocally &&
+            localBaseCommit &&
+            localBaseCommit !== explicitRemoteCommit
+          ) {
+            const localAncestorOfRemote = await this.runGit(
+              repoPath,
+              ["merge-base", "--is-ancestor", localBaseCommit, explicitRemoteCommit],
+              true,
+              true,
+              undefined,
+              gitExecOpts,
+            );
+            if (localAncestorOfRemote.exitCode !== 0) {
+              throw new Error(
+                `Cannot adopt ${winnerBranch} into ${baseBranch}: local branch refs/heads/${baseBranch} (${localBaseCommit}) has diverged from or is ahead of explicit baseRemoteRef ${explicitRemoteRef} (${explicitRemoteCommit}); align ${baseBranch} before adopting`,
+              );
+            }
+          }
+          baseCommitRes = explicitRemoteRes;
+        } else if (!baseBranchExistsLocally) {
+          const originRemoteRes = await this.runGit(
+            repoPath,
+            ["rev-parse", "--verify", `refs/remotes/origin/${baseBranch}^{commit}`],
+            true,
+            true,
+            undefined,
+            gitExecOpts,
+          );
+          if (originRemoteRes.exitCode === 0 && originRemoteRes.stdout.trim().length > 0) {
+            baseCommitRes = originRemoteRes;
+          } else {
+            const remoteRefsRes = await this.runGit(
+              repoPath,
+              ["for-each-ref", "--format=%(objectname)", `refs/remotes/*/${baseBranch}`],
+              true,
+              true,
+              undefined,
+              gitExecOpts,
+            );
+            const candidateOids =
+              remoteRefsRes.exitCode === 0
+                ? remoteRefsRes.stdout
+                    .split(/\r?\n/)
+                    .map((s) => s.trim())
+                    .filter(Boolean)
+                : [];
+            if (candidateOids.length === 1 && candidateOids[0]) {
+              baseCommitRes = { stdout: candidateOids[0], stderr: "", exitCode: 0 };
+            }
+          }
+        }
+        if (baseCommitRes.exitCode !== 0 || baseCommitRes.stdout.trim().length === 0) {
           throw new Error(
-            `Failed to resolve winnerCheckpointRef ${JSON.stringify(checkpointRef)} in ${repoPath}: ${cpCommitRes.stderr}`,
+            `Failed to resolve baseBranch ${JSON.stringify(baseBranch)} in ${repoPath}: ${baseCommitRes.stderr}`,
           );
         }
-        const cpCommit = cpCommitRes.stdout.trim();
+        const baseCommit = baseCommitRes.stdout.trim();
 
-        if (cpCommit !== winnerBranchCommit) {
-          const cpAlreadyMerged = await this.runGit(
-            repoPath,
-            ["merge-base", "--is-ancestor", cpCommit, winnerBranchCommit],
+        // Pre-validate base worktree cleanliness BEFORE staging/committing winner worktree so failed retries leave winner branch clean
+        const checkedOutBaseEarly = await this.findCheckedOutWorktreeForBranch(
+          repoPath,
+          baseBranch,
+          gitExecOpts,
+        );
+        if (checkedOutBaseEarly) {
+          const earlyStatusRes = await this.runGit(
+            checkedOutBaseEarly,
+            ["status", "--porcelain", "--untracked-files=normal"],
             true,
+            false,
+            undefined,
+            gitExecOpts,
           );
-          if (cpAlreadyMerged.exitCode !== 0) {
-            const [cpTreeRes, winnerTreeRes] = await Promise.all([
-              this.runGit(repoPath, ["rev-parse", `${cpCommit}^{tree}`]),
-              this.runGit(repoPath, ["rev-parse", `${winnerBranchCommit}^{tree}`]),
-            ]);
-            if (cpTreeRes.stdout.trim() !== winnerTreeRes.stdout.trim()) {
-              const cpParentRes = await this.runGit(
-                repoPath,
-                ["rev-parse", "--verify", `${cpCommit}^1`],
-                true,
+          if (earlyStatusRes.exitCode !== 0) {
+            throw new Error(
+              `Failed to inspect target base worktree ${checkedOutBaseEarly}: ${earlyStatusRes.stderr || earlyStatusRes.stdout}`,
+            );
+          }
+          if (earlyStatusRes.stdout.trim().length > 0) {
+            throw new Error(
+              `Cannot adopt ${winnerBranch} into ${baseBranch}: working tree at ${checkedOutBaseEarly} has uncommitted changes`,
+            );
+          }
+        }
+
+        const winnerBranchRes = await this.runGit(
+          repoPath,
+          ["rev-parse", "--verify", `refs/heads/${winnerBranch}^{commit}`],
+          true,
+          true,
+          undefined,
+          gitExecOpts,
+        );
+        if (winnerBranchRes.exitCode !== 0 || winnerBranchRes.stdout.trim().length === 0) {
+          throw new Error(
+            `Failed to resolve winnerBranch ${JSON.stringify(winnerBranch)} in ${repoPath}: ${winnerBranchRes.stderr}`,
+          );
+        }
+        const winnerBranchCommit = winnerBranchRes.stdout.trim();
+        let sourceCommit = winnerBranchCommit;
+        let committedWorktreeChanges = false;
+        let inspectedLiveWorktree = false;
+        const resolvedWinnerWorktree = options.worktreePath ? resolve(options.worktreePath) : null;
+
+        if (resolvedWinnerWorktree && (await pathExists(resolvedWinnerWorktree))) {
+          inspectedLiveWorktree = true;
+          const [repoCommonDir, winnerCommonDir] = await Promise.all([
+            this.resolveGitCommonDirRealpath(repoPath),
+            this.resolveGitCommonDirRealpath(resolvedWinnerWorktree),
+          ]);
+          if (winnerCommonDir !== repoCommonDir) {
+            throw new Error(
+              `Winner worktree ${resolvedWinnerWorktree} does not belong to repository ${repoPath}`,
+            );
+          }
+
+          const winnerHeadRefRes = await this.runGit(
+            resolvedWinnerWorktree,
+            ["symbolic-ref", "--quiet", "HEAD"],
+            true,
+            true,
+            undefined,
+            gitExecOpts,
+          );
+          const winnerHeadRef = winnerHeadRefRes.stdout.trim();
+          if (winnerHeadRefRes.exitCode !== 0 || winnerHeadRef !== `refs/heads/${winnerBranch}`) {
+            throw new Error(
+              `Winner worktree ${resolvedWinnerWorktree} is on ${winnerHeadRef || "detached HEAD"}, expected refs/heads/${winnerBranch}`,
+            );
+          }
+
+          const liveSnapshot = await this.stageCleanWorktreeTree(
+            resolvedWinnerWorktree,
+            winnerBranchCommit,
+            gitExecOpts,
+            { rejectDivergentStagedChanges: true },
+          );
+          if (liveSnapshot.hasUncommittedChanges) {
+            const winnerTreeRes = await this.runGit(
+              repoPath,
+              ["rev-parse", `${winnerBranchCommit}^{tree}`],
+              false,
+              true,
+              undefined,
+              gitExecOpts,
+            );
+            if (liveSnapshot.treeSha !== winnerTreeRes.stdout.trim()) {
+              const identityEnv = await this.buildCommitIdentityEnv(
+                resolvedWinnerWorktree,
+                gitExecOpts,
               );
-              const cpParent = cpParentRes.exitCode === 0 ? cpParentRes.stdout.trim() : null;
-              if (cpParent !== null && cpParent !== winnerBranchCommit) {
-                throw new Error(
-                  `Winner branch ${JSON.stringify(winnerBranch)} (${winnerBranchCommit}) has newer commits past checkpoint ${checkpointRef} (parent=${cpParent}); refusing to overwrite newer commits`,
-                );
-              }
-              const identityEnv = await this.buildCommitIdentityEnv(repoPath);
               const commitTreeRes = await this.runGit(
                 repoPath,
                 [
                   "commit-tree",
-                  cpTreeRes.stdout.trim(),
+                  liveSnapshot.treeSha,
                   "-p",
                   winnerBranchCommit,
                   "-m",
@@ -1514,143 +2353,505 @@ export class GitWorktreeService {
                 false,
                 true,
                 identityEnv,
+                gitExecOpts,
               );
               sourceCommit = commitTreeRes.stdout.trim();
               committedWorktreeChanges = true;
             }
           }
         }
-      }
 
-      if (sourceCommit === baseCommit) {
-        return {
-          adoptedCommit: baseCommit,
-          mergedIntoBranch: baseBranch,
-          fastForward: true,
-          committedWorktreeChanges,
-        };
-      }
+        if (checkpointRef && !committedWorktreeChanges) {
+          const cpCommitRes = await this.runGit(
+            repoPath,
+            ["rev-parse", "--verify", `${checkpointRef}^{commit}`],
+            true,
+            true,
+            undefined,
+            gitExecOpts,
+          );
+          if (cpCommitRes.exitCode !== 0 || cpCommitRes.stdout.trim().length === 0) {
+            throw new Error(
+              `Failed to resolve winnerCheckpointRef ${JSON.stringify(checkpointRef)} in ${repoPath}: ${cpCommitRes.stderr}`,
+            );
+          }
+          const cpCommit = cpCommitRes.stdout.trim();
 
-      const alreadyInBase = await this.runGit(
-        repoPath,
-        ["merge-base", "--is-ancestor", sourceCommit, baseCommit],
-        true,
-      );
-      if (alreadyInBase.exitCode === 0) {
-        return {
-          adoptedCommit: baseCommit,
-          mergedIntoBranch: baseBranch,
-          fastForward: true,
-          committedWorktreeChanges: false,
-        };
-      }
+          if (cpCommit !== winnerBranchCommit) {
+            const cpAlreadyMerged = await this.runGit(
+              repoPath,
+              ["merge-base", "--is-ancestor", cpCommit, winnerBranchCommit],
+              true,
+              true,
+              undefined,
+              gitExecOpts,
+            );
+            if (cpAlreadyMerged.exitCode !== 0) {
+              const [cpTreeRes, winnerTreeRes] = await Promise.all([
+                this.runGit(
+                  repoPath,
+                  ["rev-parse", `${cpCommit}^{tree}`],
+                  false,
+                  true,
+                  undefined,
+                  gitExecOpts,
+                ),
+                this.runGit(
+                  repoPath,
+                  ["rev-parse", `${winnerBranchCommit}^{tree}`],
+                  false,
+                  true,
+                  undefined,
+                  gitExecOpts,
+                ),
+              ]);
+              if (cpTreeRes.stdout.trim() !== winnerTreeRes.stdout.trim()) {
+                const cpParentRes = await this.runGit(
+                  repoPath,
+                  ["rev-parse", "--verify", `${cpCommit}^1`],
+                  true,
+                  true,
+                  undefined,
+                  gitExecOpts,
+                );
+                const cpParent = cpParentRes.exitCode === 0 ? cpParentRes.stdout.trim() : null;
+                if (cpParent !== null && cpParent !== winnerBranchCommit) {
+                  throw new Error(
+                    `Winner branch ${JSON.stringify(winnerBranch)} (${winnerBranchCommit}) has newer commits past checkpoint ${checkpointRef} (parent=${cpParent}); refusing to overwrite newer commits`,
+                  );
+                }
+                if (!inspectedLiveWorktree) {
+                  const identityEnv = await this.buildCommitIdentityEnv(repoPath, gitExecOpts);
+                  const commitTreeRes = await this.runGit(
+                    repoPath,
+                    [
+                      "commit-tree",
+                      cpTreeRes.stdout.trim(),
+                      "-p",
+                      winnerBranchCommit,
+                      "-m",
+                      commitMessage,
+                    ],
+                    false,
+                    true,
+                    identityEnv,
+                    gitExecOpts,
+                  );
+                  sourceCommit = commitTreeRes.stdout.trim();
+                  committedWorktreeChanges = true;
+                }
+              }
+            }
+          }
+        }
 
-      const ffCheck = await this.runGit(
-        repoPath,
-        ["merge-base", "--is-ancestor", baseCommit, sourceCommit],
-        true,
-      );
-      const isFastForward = ffCheck.exitCode === 0;
+        if (
+          baseBranchExistsLocally &&
+          localBaseCommit === baseCommit &&
+          sourceCommit === baseCommit
+        ) {
+          return await finishWithReceipt({
+            adoptedCommit: baseCommit,
+            mergedIntoBranch: baseBranch,
+            fastForward: true,
+            committedWorktreeChanges,
+          });
+        }
 
-      let targetCommit = sourceCommit;
-      if (!isFastForward) {
-        const mergeTreeRes = await this.runGit(
+        const alreadyInBase = await this.runGit(
           repoPath,
-          ["merge-tree", "--write-tree", baseCommit, sourceCommit],
+          ["merge-base", "--is-ancestor", sourceCommit, baseCommit],
           true,
+          true,
+          undefined,
+          gitExecOpts,
         );
-        if (mergeTreeRes.exitCode !== 0) {
-          throw new Error(
-            `Failed to merge ${winnerBranch} into ${baseBranch} (conflict): ${(mergeTreeRes.stdout || mergeTreeRes.stderr).trim()}`,
-          );
-        }
-
-        const mergedTreeSha = mergeTreeRes.stdout.split(/\r?\n/)[0]?.trim();
-        if (!mergedTreeSha) {
-          throw new Error(
-            `git merge-tree returned empty tree SHA for ${winnerBranch} -> ${baseBranch}`,
-          );
-        }
-
-        const baseTreeRes = await this.runGit(repoPath, ["rev-parse", `${baseCommit}^{tree}`]);
-        if (mergedTreeSha === baseTreeRes.stdout.trim()) {
-          return {
+        if (
+          baseBranchExistsLocally &&
+          localBaseCommit === baseCommit &&
+          alreadyInBase.exitCode === 0
+        ) {
+          return await finishWithReceipt({
             adoptedCommit: baseCommit,
             mergedIntoBranch: baseBranch,
             fastForward: true,
             committedWorktreeChanges: false,
-          };
+          });
         }
 
-        const identityEnv = await this.buildCommitIdentityEnv(repoPath);
-        const mergeCommitRes = await this.runGit(
+        const isAlreadyCovered = alreadyInBase.exitCode === 0;
+        const ffCheck = isAlreadyCovered
+          ? { exitCode: 0 }
+          : await this.runGit(
+              repoPath,
+              ["merge-base", "--is-ancestor", baseCommit, sourceCommit],
+              true,
+              true,
+              undefined,
+              gitExecOpts,
+            );
+        const isFastForward = ffCheck.exitCode === 0;
+
+        let targetCommit = isAlreadyCovered ? baseCommit : sourceCommit;
+        let skipEquivalentMergeCommit = false;
+        if (!isFastForward) {
+          const mergeTreeRes = await this.runGit(
+            repoPath,
+            ["merge-tree", "--write-tree", baseCommit, sourceCommit],
+            true,
+            true,
+            undefined,
+            gitExecOpts,
+          );
+          if (mergeTreeRes.exitCode !== 0) {
+            throw new Error(
+              `Failed to merge ${winnerBranch} into ${baseBranch} (conflict): ${(mergeTreeRes.stdout || mergeTreeRes.stderr).trim()}`,
+            );
+          }
+
+          const mergedTreeSha = mergeTreeRes.stdout.split(/\r?\n/)[0]?.trim();
+          if (!mergedTreeSha) {
+            throw new Error(
+              `git merge-tree returned empty tree SHA for ${winnerBranch} -> ${baseBranch}`,
+            );
+          }
+
+          const baseTreeRes = await this.runGit(
+            repoPath,
+            ["rev-parse", `${baseCommit}^{tree}`],
+            false,
+            true,
+            undefined,
+            gitExecOpts,
+          );
+          const baseTreeSha = baseTreeRes.stdout.trim();
+          if (mergedTreeSha === baseTreeSha) {
+            const baseSecondParentRes = await this.runGit(
+              repoPath,
+              ["rev-parse", "--verify", `${baseCommit}^2^{commit}`],
+              true,
+              true,
+              undefined,
+              gitExecOpts,
+            );
+            if (baseSecondParentRes.exitCode === 0) {
+              const p2Commit = baseSecondParentRes.stdout.trim();
+              const [p2TreeRes, srcTreeRes, p2ParentRes] = await Promise.all([
+                this.runGit(
+                  repoPath,
+                  ["rev-parse", `${p2Commit}^{tree}`],
+                  false,
+                  true,
+                  undefined,
+                  gitExecOpts,
+                ),
+                this.runGit(
+                  repoPath,
+                  ["rev-parse", `${sourceCommit}^{tree}`],
+                  false,
+                  true,
+                  undefined,
+                  gitExecOpts,
+                ),
+                this.runGit(
+                  repoPath,
+                  ["rev-parse", "--verify", `${p2Commit}^1`],
+                  true,
+                  true,
+                  undefined,
+                  gitExecOpts,
+                ),
+              ]);
+              const p2FirstParent = p2ParentRes.exitCode === 0 ? p2ParentRes.stdout.trim() : null;
+              if (
+                p2TreeRes.stdout.trim() === srcTreeRes.stdout.trim() &&
+                (p2Commit === winnerBranchCommit || p2FirstParent === winnerBranchCommit)
+              ) {
+                if (baseBranchExistsLocally && localBaseCommit === baseCommit) {
+                  return await finishWithReceipt({
+                    adoptedCommit: baseCommit,
+                    mergedIntoBranch: baseBranch,
+                    fastForward: true,
+                    committedWorktreeChanges: false,
+                  });
+                }
+                targetCommit = baseCommit;
+                skipEquivalentMergeCommit = true;
+              }
+            } else if (committedWorktreeChanges) {
+              const [srcTreeRes, baseFirstParentRes] = await Promise.all([
+                this.runGit(
+                  repoPath,
+                  ["rev-parse", `${sourceCommit}^{tree}`],
+                  false,
+                  true,
+                  undefined,
+                  gitExecOpts,
+                ),
+                this.runGit(
+                  repoPath,
+                  ["rev-parse", "--verify", `${baseCommit}^1`],
+                  true,
+                  true,
+                  undefined,
+                  gitExecOpts,
+                ),
+              ]);
+              const baseFirstParent =
+                baseFirstParentRes.exitCode === 0 ? baseFirstParentRes.stdout.trim() : null;
+              if (
+                baseTreeSha === srcTreeRes.stdout.trim() &&
+                baseFirstParent === winnerBranchCommit
+              ) {
+                if (baseBranchExistsLocally && localBaseCommit === baseCommit) {
+                  return await finishWithReceipt({
+                    adoptedCommit: baseCommit,
+                    mergedIntoBranch: baseBranch,
+                    fastForward: true,
+                    committedWorktreeChanges: false,
+                  });
+                }
+                targetCommit = baseCommit;
+                skipEquivalentMergeCommit = true;
+              }
+            }
+          }
+
+          if (!skipEquivalentMergeCommit) {
+            const identityEnv = await this.buildCommitIdentityEnv(repoPath, gitExecOpts);
+            const mergeCommitRes = await this.runGit(
+              repoPath,
+              [
+                "commit-tree",
+                mergedTreeSha,
+                "-p",
+                baseCommit,
+                "-p",
+                sourceCommit,
+                "-m",
+                commitMessage,
+              ],
+              false,
+              true,
+              identityEnv,
+              gitExecOpts,
+            );
+            targetCommit = mergeCommitRes.stdout.trim();
+          }
+        }
+
+        const checkedOutBaseWorktree = await this.findCheckedOutWorktreeForBranch(
           repoPath,
-          ["commit-tree", mergedTreeSha, "-p", baseCommit, "-p", sourceCommit, "-m", commitMessage],
+          baseBranch,
+          gitExecOpts,
+        );
+
+        if (checkedOutBaseWorktree) {
+          const baseStatusRes = await this.runGit(
+            checkedOutBaseWorktree,
+            ["status", "--porcelain", "--untracked-files=normal"],
+            true,
+            false,
+            undefined,
+            gitExecOpts,
+          );
+          if (baseStatusRes.exitCode !== 0) {
+            throw new Error(
+              `Failed to inspect target base worktree ${checkedOutBaseWorktree}: ${baseStatusRes.stderr || baseStatusRes.stdout}`,
+            );
+          }
+          if (baseStatusRes.stdout.trim().length > 0) {
+            throw new Error(
+              `Cannot adopt ${winnerBranch} into ${baseBranch}: working tree at ${checkedOutBaseWorktree} has uncommitted changes`,
+            );
+          }
+        }
+
+        // Persist write-ahead intent BEFORE push so if push succeeds and post-push receipt write fails, retry still reconciles
+        if (adoptionId && adoptionReceiptPath) {
+          await this.persistAdoptionReceipt(adoptionReceiptPath, {
+            adoptionId,
+            baseBranch,
+            winnerBranch,
+            status: "pending",
+            previousBaseCommit: localBaseCommit,
+            adoptedCommit: targetCommit,
+            mergedIntoBranch: baseBranch,
+            fastForward: isFastForward,
+            committedWorktreeChanges,
+          });
+        }
+
+        // Always push atomically with updateInstead + force-with-lease so concurrent checkouts stay synchronized
+        const pushTarget = checkedOutBaseWorktree ?? repoPath;
+        const leaseExpectation = baseBranchExistsLocally && localBaseCommit ? localBaseCommit : "";
+        await this.runGit(
+          repoPath,
+          [
+            "push",
+            "--quiet",
+            "--receive-pack=git -c receive.denyCurrentBranch=updateInstead receive-pack",
+            `--force-with-lease=refs/heads/${baseBranch}:${leaseExpectation}`,
+            pushTarget,
+            `${targetCommit}:refs/heads/${baseBranch}`,
+          ],
           false,
           true,
-          identityEnv,
+          undefined,
+          gitExecOpts,
         );
-        targetCommit = mergeCommitRes.stdout.trim();
-      }
 
-      const checkedOutBaseWorktree = await this.findCheckedOutWorktreeForBranch(
+        return await finishWithReceipt({
+          adoptedCommit: targetCommit,
+          mergedIntoBranch: baseBranch,
+          fastForward: isFastForward,
+          committedWorktreeChanges,
+        });
+      },
+      options.signal,
+    );
+  }
+
+  private async resolveAdoptionReceiptPath(
+    repoPath: string,
+    adoptionId: string,
+    gitExecOpts: GitExecOptions,
+  ): Promise<string> {
+    const commonDirRes = await this.runGit(
+      repoPath,
+      ["rev-parse", "--git-common-dir"],
+      false,
+      true,
+      undefined,
+      gitExecOpts,
+    );
+    const rawCommonDir = resolve(repoPath, commonDirRes.stdout.trim());
+    const commonDir = await realpath(rawCommonDir).catch(() => rawCommonDir);
+    const digest = createHash("sha256").update(adoptionId).digest("hex");
+    return join(commonDir, "anyprojects", "adoptions", `${digest}.json`);
+  }
+
+  private async tryReadMatchingAdoptionReceipt(
+    receiptPath: string,
+    adoptionId: string,
+    baseBranch: string,
+    winnerBranch: string,
+    repoPath: string,
+    localBaseCommit: string,
+    gitExecOpts: GitExecOptions,
+  ): Promise<AdoptWorktreeBranchResult | null> {
+    try {
+      const raw = await readFile(receiptPath, "utf8");
+      const parsed = JSON.parse(raw) as unknown;
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        return null;
+      }
+      const rec = parsed as Record<string, unknown>;
+      if (
+        rec.adoptionId !== adoptionId ||
+        rec.baseBranch !== baseBranch ||
+        rec.winnerBranch !== winnerBranch ||
+        typeof rec.adoptedCommit !== "string" ||
+        rec.adoptedCommit.length === 0
+      ) {
+        return null;
+      }
+      if (rec.status === "pending") {
+        const hasValidPrev =
+          rec.previousBaseCommit === null || typeof rec.previousBaseCommit === "string";
+        if (!hasValidPrev || rec.adoptedCommit === rec.previousBaseCommit) {
+          return null;
+        }
+        if (rec.previousBaseCommit !== null && localBaseCommit === rec.previousBaseCommit) {
+          return null;
+        }
+      } else if (rec.status !== undefined && rec.status !== "committed") {
+        return null;
+      }
+      const ancRes = await this.runGit(
         repoPath,
-        baseBranch,
+        ["merge-base", "--is-ancestor", rec.adoptedCommit, localBaseCommit],
+        true,
+        true,
+        undefined,
+        gitExecOpts,
       );
-
-      if (checkedOutBaseWorktree) {
-        const baseStatusRes = await this.runGit(
-          checkedOutBaseWorktree,
-          ["status", "--porcelain"],
-          true,
-          false,
-        );
-        if (baseStatusRes.exitCode !== 0) {
-          throw new Error(
-            `Failed to inspect target base worktree ${checkedOutBaseWorktree}: ${baseStatusRes.stderr || baseStatusRes.stdout}`,
-          );
-        }
-        if (baseStatusRes.stdout.trim().length > 0) {
-          throw new Error(
-            `Cannot adopt ${winnerBranch} into ${baseBranch}: working tree at ${checkedOutBaseWorktree} has uncommitted changes`,
-          );
-        }
-
-        // Single-process atomic push with updateInstead updates ONLY refs/heads/<baseBranch>
-        // (and its working tree if still checked out) without racing against concurrent checkout switches
-        await this.runGit(repoPath, [
-          "push",
-          "--quiet",
-          "--receive-pack=git -c receive.denyCurrentBranch=updateInstead receive-pack",
-          `--force-with-lease=refs/heads/${baseBranch}:${baseCommit}`,
-          checkedOutBaseWorktree,
-          `${targetCommit}:refs/heads/${baseBranch}`,
-        ]);
-      } else {
-        await this.runGit(repoPath, [
-          "update-ref",
-          `refs/heads/${baseBranch}`,
-          targetCommit,
-          baseCommit,
-        ]);
+      if (ancRes.exitCode !== 0) {
+        return null;
       }
-
-      return {
-        adoptedCommit: targetCommit,
+      const matchedResult: AdoptWorktreeBranchResult = {
+        adoptedCommit: rec.adoptedCommit,
         mergedIntoBranch: baseBranch,
-        fastForward: isFastForward,
-        committedWorktreeChanges,
+        fastForward: rec.fastForward === true,
+        committedWorktreeChanges: rec.committedWorktreeChanges === true,
       };
-    });
+      if (rec.status === "pending") {
+        try {
+          await this.persistAdoptionReceipt(receiptPath, {
+            ...matchedResult,
+            adoptionId,
+            baseBranch,
+            winnerBranch,
+            status: "committed",
+            previousBaseCommit: (rec.previousBaseCommit as string | null | undefined) ?? null,
+          });
+        } catch {
+          // Receipt is already reconciled against localBaseCommit; preserve matchedResult even if write fails
+        }
+      }
+      return matchedResult;
+    } catch {
+      return null;
+    }
+  }
+
+  private async persistAdoptionReceipt(
+    receiptPath: string,
+    receipt: AdoptWorktreeBranchResult & {
+      readonly adoptionId: string;
+      readonly baseBranch: string;
+      readonly winnerBranch: string;
+      readonly status: "pending" | "committed";
+      readonly previousBaseCommit: string | null;
+    },
+  ): Promise<void> {
+    await mkdir(dirname(receiptPath), { recursive: true });
+    const tmpPath = `${receiptPath}.tmp-${process.pid}-${Date.now()}`;
+    await writeFile(tmpPath, JSON.stringify(receipt), "utf8");
+    await rename(tmpPath, receiptPath);
   }
 
   /**
    * Coordinator Layer 2 post-turn defense: inspects `git status --porcelain`; if non-empty,
    * discards all tracked edits (`git checkout -- .`) and untracked files (`git clean -fd`).
+   * Refuses unless target is a detached linked worktree (never the main checkout).
    */
   async inspectAndRevertDirtyWorktree(worktreePath: string): Promise<DirtyWorktreeCheckResult> {
     const resolvedPath = resolve(worktreePath);
-    const statusRes = await this.runGit(resolvedPath, ["status", "--porcelain"], true, false);
+    const [gitDirRes, commonDirRes, symRefRes] = await Promise.all([
+      this.runGit(resolvedPath, ["rev-parse", "--git-dir"], true, false),
+      this.runGit(resolvedPath, ["rev-parse", "--git-common-dir"], true, false),
+      this.runGit(resolvedPath, ["symbolic-ref", "-q", "HEAD"], true, false),
+    ]);
+    if (gitDirRes.exitCode !== 0 || commonDirRes.exitCode !== 0) {
+      throw new Error(`Refusing dirty-worktree revert outside git worktree: ${resolvedPath}`);
+    }
+    const gitDirPath = resolve(resolvedPath, gitDirRes.stdout.trim());
+    const commonDirPath = resolve(resolvedPath, commonDirRes.stdout.trim());
+    const [canonicalGitDir, canonicalCommonDir] = await Promise.all([
+      realpath(gitDirPath).catch(() => gitDirPath),
+      realpath(commonDirPath).catch(() => commonDirPath),
+    ]);
+    if (canonicalGitDir === canonicalCommonDir || symRefRes.exitCode === 0) {
+      throw new Error(`Refusing to revert non-detached or main-repo worktree: ${resolvedPath}`);
+    }
+
+    const statusRes = await this.runGit(
+      resolvedPath,
+      ["status", "--porcelain", "--untracked-files=normal"],
+      true,
+      false,
+    );
     const rawStatus = statusRes.stdout.trimEnd();
     if (statusRes.exitCode !== 0 || rawStatus.length === 0) {
       return {
@@ -1733,10 +2934,10 @@ export class GitWorktreeService {
    */
   async removeWorktree(options: RemoveWorktreeOptions): Promise<RemoveWorktreeResult> {
     const repoPath = resolve(options.repoPath);
-    const repoId = this.getLockKey(repoPath, options.repoId);
+    const lockKey = await this.resolveLockKey(repoPath, options.repoId);
     const worktreePath = resolve(options.worktreePath);
 
-    return this.semaphores.runExclusive(repoId, async () => {
+    return this.semaphores.runExclusive(lockKey, async () => {
       let removed = false;
       if (await pathExists(worktreePath)) {
         const removeArgs = ["worktree", "remove"];
@@ -1772,7 +2973,10 @@ export class GitWorktreeService {
             true,
           );
           if (deleteRes.exitCode !== 0) {
-            throw new Error(
+            const worktreeStillExists = await pathExists(worktreePath);
+            throw new WorktreeBranchDeleteError(
+              options.branchName,
+              removed || !worktreeStillExists,
               `Failed to delete worktree branch ${JSON.stringify(options.branchName)}: ${deleteRes.stderr || deleteRes.stdout}`,
             );
           }
@@ -1799,17 +3003,80 @@ export class GitWorktreeService {
     const repoPath = resolve(options.repoPath);
     const threadId = options.threadId ?? "";
     const maxPatchBytes = Math.max(1024, options.maxPatchBytes ?? DEFAULT_MAX_PATCH_BYTES);
+    const resolvedWorktreePath = options.worktreePath ? resolve(options.worktreePath) : null;
+
+    if (resolvedWorktreePath && (await pathExists(resolvedWorktreePath))) {
+      const lockKey = await this.resolveLockKey(repoPath, options.repoId);
+      return this.semaphores.runExclusive(lockKey, async () => {
+        if (!(await pathExists(resolvedWorktreePath))) {
+          return this.buildDiffFromRefs({
+            repoPath,
+            threadId,
+            baseCommit: options.baseCommit,
+            diffTargetRef: options.headRef,
+            reportedHeadRef: options.headRef,
+            maxPatchBytes,
+          });
+        }
+        const wtHeadRes = await this.runGit(
+          resolvedWorktreePath,
+          ["rev-parse", "--verify", "HEAD^{commit}"],
+          true,
+        );
+        const wtHeadCommit =
+          wtHeadRes.exitCode === 0 && wtHeadRes.stdout.trim().length > 0
+            ? wtHeadRes.stdout.trim()
+            : undefined;
+        const liveSnapshot = await this.stageCleanWorktreeTree(resolvedWorktreePath, wtHeadCommit);
+        const headTreeRes = await this.runGit(
+          repoPath,
+          ["rev-parse", "--verify", `${options.headRef}^{tree}`],
+          true,
+        );
+        const headTreeSha = headTreeRes.exitCode === 0 ? headTreeRes.stdout.trim() : "";
+        const matchesCheckpoint = headTreeSha.length > 0 && headTreeSha === liveSnapshot.treeSha;
+        return this.buildDiffFromRefs({
+          repoPath,
+          threadId,
+          baseCommit: options.baseCommit,
+          diffTargetRef: liveSnapshot.treeSha,
+          reportedHeadRef: matchesCheckpoint ? options.headRef : liveSnapshot.treeSha,
+          maxPatchBytes,
+        });
+      });
+    }
+
+    return this.buildDiffFromRefs({
+      repoPath,
+      threadId,
+      baseCommit: options.baseCommit,
+      diffTargetRef: options.headRef,
+      reportedHeadRef: options.headRef,
+      maxPatchBytes,
+    });
+  }
+
+  private async buildDiffFromRefs(params: {
+    readonly repoPath: string;
+    readonly threadId: string;
+    readonly baseCommit: string;
+    readonly diffTargetRef: string;
+    readonly reportedHeadRef: string;
+    readonly maxPatchBytes: number;
+  }): Promise<ThreadDiffPayload> {
+    const { repoPath, threadId, baseCommit, diffTargetRef, reportedHeadRef, maxPatchBytes } =
+      params;
 
     const [nameStatusRes, numstatRes] = await Promise.all([
       this.runGit(
         repoPath,
-        ["diff", "--name-status", "-M", "-z", options.baseCommit, options.headRef],
+        ["diff", "--name-status", "-M", "-z", baseCommit, diffTargetRef],
         false,
         false,
       ),
       this.runGit(
         repoPath,
-        ["diff", "--numstat", "-M", "-z", options.baseCommit, options.headRef],
+        ["diff", "--numstat", "-M", "-z", baseCommit, diffTargetRef],
         false,
         false,
       ),
@@ -1821,8 +3088,8 @@ export class GitWorktreeService {
     if (nameStatusEntries.length === 0 && numstatEntries.length === 0) {
       return {
         threadId,
-        baseCommit: options.baseCommit,
-        headRef: options.headRef,
+        baseCommit,
+        headRef: reportedHeadRef,
         files: [],
         truncated: false,
       };
@@ -1844,8 +3111,8 @@ export class GitWorktreeService {
         "-M",
         "--no-color",
         "--no-ext-diff",
-        options.baseCommit,
-        options.headRef,
+        baseCommit,
+        diffTargetRef,
       ],
       hardCapBytes,
     );
@@ -1920,8 +3187,8 @@ export class GitWorktreeService {
 
     return {
       threadId,
-      baseCommit: options.baseCommit,
-      headRef: options.headRef,
+      baseCommit,
+      headRef: reportedHeadRef,
       files,
       truncated,
     };
@@ -1977,7 +3244,7 @@ export class GitWorktreeService {
     options: DetectAllWorktreeConflictsOptions,
   ): Promise<DetectAllConflictsResult> {
     const repoPath = resolve(options.repoPath);
-    const repoId = this.getLockKey(repoPath, options.repoId);
+    const lockKey = await this.resolveLockKey(repoPath, options.repoId);
     const checkpoints = options.checkpoints;
 
     const mutableConflicts = new Map<string, ThreadConflictInfo[]>();
@@ -2043,7 +3310,7 @@ export class GitWorktreeService {
         }
 
         mergeTreeCalls += 1;
-        const conflictingFiles = await this.semaphores.runExclusive(repoId, async () => {
+        const conflictingFiles = await this.semaphores.runExclusive(lockKey, async () => {
           const mergeRes = await this.runGit(
             repoPath,
             ["merge-tree", "--write-tree", "--name-only", left.checkpointRef, right.checkpointRef],

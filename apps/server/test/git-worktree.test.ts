@@ -1,5 +1,7 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -14,13 +16,23 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   buildDetachedReadOnlyDirName,
   buildWorktreeBranchName,
+  computeFileFingerprint,
+  createIsolatedGitEnv,
   GitCheckpointService,
   GitWorktreeService,
   RepoSemaphorePool,
   SETUP_ARTIFACTS_MARKER,
   SETUP_STATUS_MARKER,
   sanitizeBranchSlug,
+  WorktreeBranchDeleteError,
 } from "../src/git/index.js";
+
+function runGitSync(args: readonly string[]): string {
+  return execFileSync("git", args, {
+    encoding: "utf8",
+    env: createIsolatedGitEnv(),
+  });
+}
 
 const tempDirs: string[] = [];
 
@@ -33,20 +45,18 @@ function makeTempDir(prefix: string): string {
 function createTempRepo(): { repoPath: string; baseCommit: string } {
   const repoPath = makeTempDir("anyprojects-wt-repo-");
 
-  execFileSync("git", ["init", "-b", "main", repoPath]);
-  execFileSync("git", ["-C", repoPath, "config", "user.name", "AnyProjects Test"]);
-  execFileSync("git", ["-C", repoPath, "config", "user.email", "test@anyprojects.local"]);
+  runGitSync(["init", "-b", "main", repoPath]);
+  runGitSync(["-C", repoPath, "config", "user.name", "AnyProjects Test"]);
+  runGitSync(["-C", repoPath, "config", "user.email", "test@anyprojects.local"]);
 
   writeFileSync(join(repoPath, "shared.txt"), "alpha\nbeta\ngamma\n");
   writeFileSync(join(repoPath, "rename-me.txt"), "line1\nline2\nline3\nline4\n");
   writeFileSync(join(repoPath, "delete-me.txt"), "obsolete\n");
 
-  execFileSync("git", ["-C", repoPath, "add", "."]);
-  execFileSync("git", ["-C", repoPath, "commit", "-m", "initial commit"]);
+  runGitSync(["-C", repoPath, "add", "."]);
+  runGitSync(["-C", repoPath, "commit", "-m", "initial commit"]);
 
-  const baseCommit = execFileSync("git", ["-C", repoPath, "rev-parse", "HEAD"], {
-    encoding: "utf8",
-  }).trim();
+  const baseCommit = runGitSync(["-C", repoPath, "rev-parse", "HEAD"]).trim();
 
   return { repoPath, baseCommit };
 }
@@ -93,9 +103,7 @@ describe("GitWorktreeService", () => {
     expect(existsSync(join(created.worktreePath, "shared.txt"))).toBe(true);
 
     // Verify gc.auto=0 was configured on the repo
-    const gcAuto = execFileSync("git", ["-C", repoPath, "config", "--get", "gc.auto"], {
-      encoding: "utf8",
-    }).trim();
+    const gcAuto = runGitSync(["-C", repoPath, "config", "--get", "gc.auto"]).trim();
     expect(gcAuto).toBe("0");
 
     // Calling createWorktree again for the same thread is idempotent
@@ -151,9 +159,7 @@ describe("GitWorktreeService", () => {
     writeFileSync(join(repoPath, "added file.txt"), "hello world\n");
     writeFileSync(join(repoPath, "asset.bin"), Buffer.from([0x00, 0x01, 0x02, 0xff, 0xfe, 0x00]));
 
-    const statusBefore = execFileSync("git", ["-C", repoPath, "status", "--porcelain"], {
-      encoding: "utf8",
-    });
+    const statusBefore = runGitSync(["-C", repoPath, "status", "--porcelain"]);
     const indexBefore = readFileSync(join(repoPath, ".git", "index"));
 
     const cp = await checkpoints.createCheckpoint({
@@ -211,11 +217,7 @@ describe("GitWorktreeService", () => {
     expect(binary?.patch).toContain("Binary file differs");
 
     // Verify extractDiff did NOT touch working tree or .git/index
-    expect(
-      execFileSync("git", ["-C", repoPath, "status", "--porcelain"], {
-        encoding: "utf8",
-      }),
-    ).toBe(statusBefore);
+    expect(runGitSync(["-C", repoPath, "status", "--porcelain"])).toBe(statusBefore);
     expect(readFileSync(join(repoPath, ".git", "index")).equals(indexBefore)).toBe(true);
   });
 
@@ -431,9 +433,7 @@ describe("GitWorktreeService", () => {
       "captured in ref\n",
     );
 
-    const forkedHead = execFileSync("git", ["-C", forked.worktreePath, "rev-parse", "HEAD"], {
-      encoding: "utf8",
-    }).trim();
+    const forkedHead = runGitSync(["-C", forked.worktreePath, "rev-parse", "HEAD"]).trim();
     expect(forkedHead).toBe(cp.commitSha);
 
     // Main checkout remains untouched
@@ -552,9 +552,7 @@ describe("GitWorktreeService", () => {
     expect(adopted1.mergedIntoBranch).toBe("main");
     expect(adopted1.fastForward).toBe(true);
     expect(adopted1.committedWorktreeChanges).toBe(true);
-    const mainHead1 = execFileSync("git", ["-C", repoPath, "rev-parse", "refs/heads/main"], {
-      encoding: "utf8",
-    }).trim();
+    const mainHead1 = runGitSync(["-C", repoPath, "rev-parse", "refs/heads/main"]).trim();
     expect(mainHead1).toBe(adopted1.adoptedCommit);
     expect(readFileSync(join(repoPath, "arena-winner.txt"), "utf8")).toBe("codex solution\n");
 
@@ -578,8 +576,8 @@ describe("GitWorktreeService", () => {
 
     // Advance main on a disjoint file so merge is non-FF
     writeFileSync(join(repoPath, "main-concurrent.txt"), "main moved forward\n");
-    execFileSync("git", ["-C", repoPath, "add", "main-concurrent.txt"]);
-    execFileSync("git", ["-C", repoPath, "commit", "-m", "main concurrent change"]);
+    runGitSync(["-C", repoPath, "add", "main-concurrent.txt"]);
+    runGitSync(["-C", repoPath, "commit", "-m", "main concurrent change"]);
 
     const adopted2 = await worktrees.adoptWorktreeBranch({
       repoPath,
@@ -601,7 +599,7 @@ describe("GitWorktreeService", () => {
     );
 
     // 3. Adopt into main while repoPath is checked out on a different branch (no checkout disturbance)
-    execFileSync("git", ["-C", repoPath, "checkout", "-b", "user-other-branch"]);
+    runGitSync(["-C", repoPath, "checkout", "-b", "user-other-branch"]);
     const winner3 = await worktrees.createWorktree({
       repoPath,
       repoId: "repo-1",
@@ -623,19 +621,15 @@ describe("GitWorktreeService", () => {
     });
 
     expect(adopted3.mergedIntoBranch).toBe("main");
-    expect(
-      execFileSync("git", ["-C", repoPath, "rev-parse", "--abbrev-ref", "HEAD"], {
-        encoding: "utf8",
-      }).trim(),
-    ).toBe("user-other-branch");
-    expect(
-      execFileSync("git", ["-C", repoPath, "show", `${adopted3.adoptedCommit}:grok-work.txt`], {
-        encoding: "utf8",
-      }),
-    ).toBe("grok solution\n");
+    expect(runGitSync(["-C", repoPath, "rev-parse", "--abbrev-ref", "HEAD"]).trim()).toBe(
+      "user-other-branch",
+    );
+    expect(runGitSync(["-C", repoPath, "show", `${adopted3.adoptedCommit}:grok-work.txt`])).toBe(
+      "grok solution\n",
+    );
 
     // 4. Conflict aborts cleanly leaving main checkout clean
-    execFileSync("git", ["-C", repoPath, "checkout", "main"]);
+    runGitSync(["-C", repoPath, "checkout", "main"]);
     const conflicting = await worktrees.createWorktree({
       repoPath,
       repoId: "repo-1",
@@ -647,8 +641,8 @@ describe("GitWorktreeService", () => {
     });
     writeFileSync(join(conflicting.worktreePath, "shared.txt"), "alpha\nwinner-conflict\ngamma\n");
     writeFileSync(join(repoPath, "shared.txt"), "alpha\nmain-conflict\ngamma\n");
-    execFileSync("git", ["-C", repoPath, "add", "shared.txt"]);
-    execFileSync("git", ["-C", repoPath, "commit", "-m", "main conflicting edit"]);
+    runGitSync(["-C", repoPath, "add", "shared.txt"]);
+    runGitSync(["-C", repoPath, "commit", "-m", "main conflicting edit"]);
 
     await expect(
       worktrees.adoptWorktreeBranch({
@@ -662,11 +656,7 @@ describe("GitWorktreeService", () => {
     ).rejects.toThrow(/Failed to merge/);
 
     // Verify merge was aborted cleanly (no conflict markers or dirty index on main)
-    expect(
-      execFileSync("git", ["-C", repoPath, "status", "--porcelain"], {
-        encoding: "utf8",
-      }).trim(),
-    ).toBe("");
+    expect(runGitSync(["-C", repoPath, "status", "--porcelain"]).trim()).toBe("");
   });
 
   it("creates detached read-only worktrees for /btw --read-only without creating a branch", async () => {
@@ -697,11 +687,9 @@ describe("GitWorktreeService", () => {
     expect(existsSync(join(ro.worktreePath, "shared.txt"))).toBe(true);
 
     // HEAD is detached
-    expect(
-      execFileSync("git", ["-C", ro.worktreePath, "rev-parse", "--abbrev-ref", "HEAD"], {
-        encoding: "utf8",
-      }).trim(),
-    ).toBe("HEAD");
+    expect(runGitSync(["-C", ro.worktreePath, "rev-parse", "--abbrev-ref", "HEAD"]).trim()).toBe(
+      "HEAD",
+    );
 
     // Idempotent second call
     const roAgain = await worktrees.createDetachedReadOnlyWorktree({
@@ -720,22 +708,18 @@ describe("GitWorktreeService", () => {
     const parent = makeTempDir("anyprojects-wt-hardening-");
     const repoPath = join(parent, "開発-repo");
     mkdirSync(repoPath, { recursive: true });
-    execFileSync("git", ["init", "-b", "main", repoPath]);
-    execFileSync("git", ["-C", repoPath, "config", "user.name", "Test"]);
-    execFileSync("git", ["-C", repoPath, "config", "user.email", "test@example.com"]);
+    runGitSync(["init", "-b", "main", repoPath]);
+    runGitSync(["-C", repoPath, "config", "user.name", "Test"]);
+    runGitSync(["-C", repoPath, "config", "user.email", "test@example.com"]);
     writeFileSync(join(repoPath, "shared.txt"), "base\n", "utf8");
-    execFileSync("git", ["-C", repoPath, "add", "."]);
-    execFileSync("git", ["-C", repoPath, "commit", "-m", "initial"]);
-    const baseCommit = execFileSync("git", ["-C", repoPath, "rev-parse", "HEAD"], {
-      encoding: "utf8",
-    }).trim();
+    runGitSync(["-C", repoPath, "add", "."]);
+    runGitSync(["-C", repoPath, "commit", "-m", "initial"]);
+    const baseCommit = runGitSync(["-C", repoPath, "rev-parse", "HEAD"]).trim();
 
     writeFileSync(join(repoPath, "shared.txt"), "second\n", "utf8");
-    execFileSync("git", ["-C", repoPath, "add", "shared.txt"]);
-    execFileSync("git", ["-C", repoPath, "commit", "-m", "second"]);
-    const secondCommit = execFileSync("git", ["-C", repoPath, "rev-parse", "HEAD"], {
-      encoding: "utf8",
-    }).trim();
+    runGitSync(["-C", repoPath, "add", "shared.txt"]);
+    runGitSync(["-C", repoPath, "commit", "-m", "second"]);
+    const secondCommit = runGitSync(["-C", repoPath, "rev-parse", "HEAD"]).trim();
 
     const worktreesRoot = makeTempDir("anyprojects-wt-hardening-out-");
     const worktrees = new GitWorktreeService();
@@ -769,11 +753,9 @@ describe("GitWorktreeService", () => {
         fromCommit: secondCommit,
       }),
     ).rejects.toThrow(/does not match requested fromCommit/);
-    expect(
-      execFileSync("git", ["-C", repoPath, "rev-parse", mismatchWt.branchName], {
-        encoding: "utf8",
-      }).trim(),
-    ).toBe(baseCommit);
+    expect(runGitSync(["-C", repoPath, "rev-parse", mismatchWt.branchName]).trim()).toBe(
+      baseCommit,
+    );
 
     // 2. Non-ASCII repo checkout path is detected cleanly by --porcelain -z when adopting
     const asciiSafeWt = await worktrees.createWorktree({
@@ -787,8 +769,8 @@ describe("GitWorktreeService", () => {
       fromCommit: secondCommit,
     });
     writeFileSync(join(asciiSafeWt.worktreePath, "feature.txt"), "unicode-ok\n", "utf8");
-    execFileSync("git", ["-C", asciiSafeWt.worktreePath, "add", "feature.txt"]);
-    execFileSync("git", ["-C", asciiSafeWt.worktreePath, "commit", "-m", "unicode feature"]);
+    runGitSync(["-C", asciiSafeWt.worktreePath, "add", "feature.txt"]);
+    runGitSync(["-C", asciiSafeWt.worktreePath, "commit", "-m", "unicode feature"]);
     const adoptedUnicode = await worktrees.adoptWorktreeBranch({
       repoPath,
       repoId: "repo-h1",
@@ -811,21 +793,19 @@ describe("GitWorktreeService", () => {
       baseBranch: "main",
     });
     writeFileSync(join(winnerWt.worktreePath, "old-cp.txt"), "cp\n", "utf8");
-    execFileSync("git", ["-C", winnerWt.worktreePath, "add", "old-cp.txt"]);
-    execFileSync("git", ["-C", winnerWt.worktreePath, "commit", "-m", "cp commit"]);
+    runGitSync(["-C", winnerWt.worktreePath, "add", "old-cp.txt"]);
+    runGitSync(["-C", winnerWt.worktreePath, "commit", "-m", "cp commit"]);
     const staleCpRef = "refs/anyprojects/checkpoints/th-stale-cp/t1";
-    const cpSha = execFileSync("git", ["-C", repoPath, "rev-parse", winnerWt.branchName], {
-      encoding: "utf8",
-    }).trim();
-    execFileSync("git", ["-C", repoPath, "update-ref", staleCpRef, cpSha]);
+    const cpSha = runGitSync(["-C", repoPath, "rev-parse", winnerWt.branchName]).trim();
+    runGitSync(["-C", repoPath, "update-ref", staleCpRef, cpSha]);
 
-    execFileSync("git", ["-C", winnerWt.worktreePath, "reset", "--hard", "HEAD~1"]);
+    runGitSync(["-C", winnerWt.worktreePath, "reset", "--hard", "HEAD~1"]);
     writeFileSync(join(winnerWt.worktreePath, "fix.txt"), "real fix\n", "utf8");
-    execFileSync("git", ["-C", winnerWt.worktreePath, "add", "fix.txt"]);
-    execFileSync("git", ["-C", winnerWt.worktreePath, "commit", "-m", "winner fix 1"]);
+    runGitSync(["-C", winnerWt.worktreePath, "add", "fix.txt"]);
+    runGitSync(["-C", winnerWt.worktreePath, "commit", "-m", "winner fix 1"]);
     writeFileSync(join(winnerWt.worktreePath, "fix2.txt"), "real fix 2\n", "utf8");
-    execFileSync("git", ["-C", winnerWt.worktreePath, "add", "fix2.txt"]);
-    execFileSync("git", ["-C", winnerWt.worktreePath, "commit", "-m", "winner fix 2"]);
+    runGitSync(["-C", winnerWt.worktreePath, "add", "fix2.txt"]);
+    runGitSync(["-C", winnerWt.worktreePath, "commit", "-m", "winner fix 2"]);
 
     await expect(
       worktrees.adoptWorktreeBranch({
@@ -842,7 +822,9 @@ describe("GitWorktreeService", () => {
     // 4. Setup script timeout terminates child process tree before resolving setupExitCode 124
     if (process.platform !== "win32") {
       const pidPath = join(worktreesRoot, "late-child.pid");
-      const timeoutWt = await worktrees.createWorktree({
+      const pidTmpPath = join(worktreesRoot, "late-child.pid.tmp");
+      const readyPath = join(worktreesRoot, "late-child.ready");
+      const createTimeoutWorktree = worktrees.createWorktree({
         repoPath,
         repoId: "repo-h1",
         worktreesRoot,
@@ -851,20 +833,20 @@ describe("GitWorktreeService", () => {
         slug: "timeout-tree",
         baseBranch: "main",
         // Redirected stdio + trapped SIGTERM child outliving /bin/sh must still be SIGKILLed before setup finishes
-        setupScript: `sh -c 'trap "" TERM; sleep 30 & child=$!; echo "$$ $child" > "${pidPath}"; wait' </dev/null >/dev/null 2>&1 & wait`,
-        setupTimeoutMs: 120,
+        setupScript: `sh -c 'trap "" TERM; sleep 30 & child=$!; printf "%s %s\\n" "$$" "$child" > "${pidTmpPath}" && mv "${pidTmpPath}" "${pidPath}" && : > "${readyPath}"; wait' </dev/null >/dev/null 2>&1 & wait`,
+        setupTimeoutMs: 1_500,
       });
-      expect(timeoutWt.setupExitCode).toBe(124);
-      expect(existsSync(pidPath)).toBe(true);
-      const recordedPids = readFileSync(pidPath, "utf8")
-        .trim()
-        .split(/\s+/)
-        .map((v) => Number.parseInt(v, 10));
-      expect(recordedPids).toHaveLength(2);
-      for (const pid of recordedPids) {
-        expect(Number.isInteger(pid) && pid > 0).toBe(true);
-      }
-
+      let createSettled = false;
+      void createTimeoutWorktree.then(
+        () => {
+          createSettled = true;
+        },
+        () => {
+          createSettled = true;
+        },
+      );
+      const safetyDeadline = Date.now() + 10_000;
+      const recordedPids: number[] = [];
       const isPidAlive = (pid: number): boolean => {
         try {
           process.kill(pid, 0);
@@ -880,17 +862,50 @@ describe("GitWorktreeService", () => {
               return false;
             }
           } catch {
-            return false;
+            try {
+              process.kill(pid, 0);
+              return true;
+            } catch (err) {
+              return (err as NodeJS.ErrnoException).code !== "ESRCH";
+            }
           }
         }
         return true;
       };
-      const deadline = Date.now() + 2_000;
-      while (recordedPids.some((pid) => isPidAlive(pid)) && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 25));
-      }
-      for (const pid of recordedPids) {
-        expect(isPidAlive(pid)).toBe(false);
+      try {
+        while (!existsSync(readyPath) && !createSettled && Date.now() < safetyDeadline) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        expect(existsSync(readyPath)).toBe(true);
+        const timeoutWt = await createTimeoutWorktree;
+        expect(timeoutWt.setupExitCode).toBe(124);
+        expect(existsSync(pidPath)).toBe(true);
+        for (const raw of readFileSync(pidPath, "utf8").trim().split(/\s+/)) {
+          recordedPids.push(Number.parseInt(raw, 10));
+        }
+        expect(recordedPids).toHaveLength(2);
+        for (const pid of recordedPids) {
+          expect(Number.isInteger(pid) && pid > 0).toBe(true);
+          expect(isPidAlive(pid)).toBe(false);
+        }
+      } finally {
+        if (recordedPids.length === 0 && existsSync(pidPath)) {
+          for (const raw of readFileSync(pidPath, "utf8").trim().split(/\s+/)) {
+            const parsed = Number.parseInt(raw, 10);
+            if (Number.isInteger(parsed) && parsed > 0) {
+              recordedPids.push(parsed);
+            }
+          }
+        }
+        for (const pid of recordedPids) {
+          if (Number.isInteger(pid) && pid > 0 && isPidAlive(pid)) {
+            try {
+              process.kill(pid, "SIGKILL");
+            } catch {
+              // already exited
+            }
+          }
+        }
       }
     }
   });
@@ -903,12 +918,10 @@ describe("GitWorktreeService", () => {
     const checkpoints = new GitCheckpointService(semaphores);
 
     writeFileSync(join(repoPath, "commit-b.txt"), "B\n", "utf8");
-    execFileSync("git", ["-C", repoPath, "add", "commit-b.txt"]);
-    execFileSync("git", ["-C", repoPath, "commit", "-m", "commit B"]);
-    const commitB = execFileSync("git", ["-C", repoPath, "rev-parse", "HEAD"], {
-      encoding: "utf8",
-    }).trim();
-    execFileSync("git", ["-C", repoPath, "checkout", "-q", "-B", "main", commitA]);
+    runGitSync(["-C", repoPath, "add", "commit-b.txt"]);
+    runGitSync(["-C", repoPath, "commit", "-m", "commit B"]);
+    const commitB = runGitSync(["-C", repoPath, "rev-parse", "HEAD"]).trim();
+    runGitSync(["-C", repoPath, "checkout", "-q", "-B", "main", commitA]);
 
     // 1. Create worktree from commitA with setupScript producing unignored .env
     const envSourcePath = join(worktreesRoot, ".env.local.src");
@@ -933,8 +946,8 @@ describe("GitWorktreeService", () => {
 
     // Worker creates normal source file + subsequent commit on top of commitA
     writeFileSync(join(wtA.worktreePath, "feature.ts"), "export const ok = true;\n", "utf8");
-    execFileSync("git", ["-C", wtA.worktreePath, "add", "feature.ts"]);
-    execFileSync("git", ["-C", wtA.worktreePath, "commit", "-m", "worker feature commit"]);
+    runGitSync(["-C", wtA.worktreePath, "add", "feature.ts"]);
+    runGitSync(["-C", wtA.worktreePath, "commit", "-m", "worker feature commit"]);
 
     // Reuse with SAME initial fromCommit A succeeds even with newer worker commits; different fromCommit B rejects
     const reusedSame = await worktrees.createWorktree({
@@ -951,7 +964,7 @@ describe("GitWorktreeService", () => {
     expect(reusedSame.baseCommit).toBe(commitA);
 
     // Even if main advances to commitB and no fromCommit is passed, reuse returns original commitA
-    execFileSync("git", ["-C", repoPath, "reset", "--hard", commitB]);
+    runGitSync(["-C", repoPath, "reset", "--hard", commitB]);
     const reusedWithoutFromCommit = await worktrees.createWorktree({
       repoPath,
       repoId: "repo-h2",
@@ -963,7 +976,7 @@ describe("GitWorktreeService", () => {
     });
     expect(reusedWithoutFromCommit.alreadyExisted).toBe(true);
     expect(reusedWithoutFromCommit.baseCommit).toBe(commitA);
-    execFileSync("git", ["-C", repoPath, "reset", "--hard", commitA]);
+    runGitSync(["-C", repoPath, "reset", "--hard", commitA]);
     await expect(
       worktrees.createWorktree({
         repoPath,
@@ -985,18 +998,12 @@ describe("GitWorktreeService", () => {
       threadId: "th-reuse-base",
       turnId: "turn-1",
     });
-    const cpTree = execFileSync(
-      "git",
-      ["-C", repoPath, "ls-tree", "-r", "--name-only", cp.refName],
-      {
-        encoding: "utf8",
-      },
-    );
+    const cpTree = runGitSync(["-C", repoPath, "ls-tree", "-r", "--name-only", cp.refName]);
     expect(cpTree).toContain("extra.ts");
     expect(cpTree).not.toContain(".env");
 
     // 3. Winner worktree checked out on wrong branch must be rejected before commit
-    execFileSync("git", ["-C", wtA.worktreePath, "checkout", "-b", "wrong-branch"]);
+    runGitSync(["-C", wtA.worktreePath, "checkout", "-b", "wrong-branch"]);
     await expect(
       worktrees.adoptWorktreeBranch({
         repoPath,
@@ -1007,7 +1014,7 @@ describe("GitWorktreeService", () => {
         commitMessage: "Adopt wrong branch",
       }),
     ).rejects.toThrow(/expected refs\/heads\//);
-    execFileSync("git", ["-C", wtA.worktreePath, "checkout", wtA.branchName]);
+    runGitSync(["-C", wtA.worktreePath, "checkout", wtA.branchName]);
 
     // 4. Clean adoption commits extra.ts + feature.ts into main and EXCLUDES unignored setup .env
     const adoptRes = await worktrees.adoptWorktreeBranch({
@@ -1019,9 +1026,7 @@ describe("GitWorktreeService", () => {
       commitMessage: "Adopt clean worker",
     });
     expect(adoptRes.mergedIntoBranch).toBe("main");
-    const mainTree = execFileSync("git", ["-C", repoPath, "ls-tree", "-r", "--name-only", "main"], {
-      encoding: "utf8",
-    });
+    const mainTree = runGitSync(["-C", repoPath, "ls-tree", "-r", "--name-only", "main"]);
     expect(mainTree).toContain("feature.ts");
     expect(mainTree).toContain("extra.ts");
     expect(mainTree).not.toContain(".env");
@@ -1058,9 +1063,7 @@ describe("GitWorktreeService", () => {
 
     // Simulate interrupted setup crash AFTER setup wrote artifacts but BEFORE SETUP_ARTIFACTS_MARKER persisted:
     // baselinePaths holds pre-setup candidates (`[]` on fresh worktree) and must stay preserved across retries.
-    const wtGitDir = execFileSync("git", ["-C", wt.worktreePath, "rev-parse", "--git-dir"], {
-      encoding: "utf8",
-    }).trim();
+    const wtGitDir = runGitSync(["-C", wt.worktreePath, "rev-parse", "--git-dir"]).trim();
     const resolvedWtGitDir =
       wtGitDir.startsWith("/") || /^[A-Za-z]:[\\/]/.test(wtGitDir)
         ? wtGitDir
@@ -1070,8 +1073,17 @@ describe("GitWorktreeService", () => {
       completed: boolean;
     };
     expect(prevStatus.completed).toBe(true);
+    writeFileSync(
+      join(wt.worktreePath, "preexisting-untracked.txt"),
+      "user untracked before setup\n",
+      "utf8",
+    );
     rmSync(join(resolvedWtGitDir, SETUP_ARTIFACTS_MARKER), { force: true });
-    writeFileSync(setupStatusPath, JSON.stringify({ completed: false, baselinePaths: [] }), "utf8");
+    writeFileSync(
+      setupStatusPath,
+      JSON.stringify({ completed: false, baselinePaths: ["preexisting-untracked.txt"] }),
+      "utf8",
+    );
     const setupRerunMarker = join(worktreesRoot, "setup-rerun.ok");
     const recoveredWt = await worktrees.createWorktree({
       repoPath,
@@ -1082,13 +1094,16 @@ describe("GitWorktreeService", () => {
       slug: "lit-setup",
       baseBranch: "main",
       fromCommit: baseCommit,
-      setupScript: `echo rerun > "${setupRerunMarker}"`,
+      setupScript:
+        process.platform === "win32"
+          ? `echo rerun > "${setupRerunMarker}" && echo setup > setup-created.txt`
+          : `printf "rerun\\n" > "${setupRerunMarker}" && printf "setup\\n" > setup-created.txt`,
     });
     expect(recoveredWt.alreadyExisted).toBe(true);
     expect(recoveredWt.setupExitCode).toBe(0);
     expect(existsSync(setupRerunMarker)).toBe(true);
 
-    // 2. Worker writes `report1.txt` (matches `?` wildcard if unescaped on POSIX!) -> excluded baseline artifacts stay excluded even after crash recovery
+    // 2. Worker writes `report1.txt` (matches `?` wildcard if unescaped on POSIX!) -> pre-existing baseline file is included, setup files excluded
     writeFileSync(join(wt.worktreePath, "report1.txt"), "real worker output\n", "utf8");
     const cp = await checkpoints.createCheckpoint({
       repoId: "repo-h3",
@@ -1096,12 +1111,10 @@ describe("GitWorktreeService", () => {
       threadId: "th-lit-setup",
       turnId: "turn-lit-1",
     });
-    const cpTree = execFileSync(
-      "git",
-      ["-C", repoPath, "ls-tree", "-r", "--name-only", cp.refName],
-      { encoding: "utf8" },
-    );
+    const cpTree = runGitSync(["-C", repoPath, "ls-tree", "-r", "--name-only", cp.refName]);
     expect(cpTree).toContain("report1.txt");
+    expect(cpTree).toContain("preexisting-untracked.txt");
+    expect(cpTree).not.toContain("setup-created.txt");
     expect(cpTree).not.toContain(".env-first");
     expect(cpTree).not.toContain(".env-staged");
     if (process.platform !== "win32") {
@@ -1125,25 +1138,19 @@ describe("GitWorktreeService", () => {
 
     // Switch checked-out repo away from `main` to `feature` BEFORE retrying adoption:
     // ONLY `main` must advance to the adopted commit; `feature` must stay on baseCommit!
-    execFileSync("git", ["-C", repoPath, "checkout", "-q", "-b", "feature", baseCommit]);
+    // Omit worktreePath so adoptWorktreeBranch genuinely resolves & adopts via winnerCheckpointRef.
+    runGitSync(["-C", repoPath, "checkout", "-q", "-b", "feature", baseCommit]);
     const retryAdopt = await worktrees.adoptWorktreeBranch({
       repoPath,
       repoId: "repo-h3",
       baseBranch: "main",
       winnerBranch: wt.branchName,
       winnerCheckpointRef: cp.refName,
-      worktreePath: wt.worktreePath,
       commitMessage: "Adopt lit worker retry",
     });
     expect(retryAdopt.mergedIntoBranch).toBe("main");
-    expect(
-      execFileSync("git", ["-C", repoPath, "rev-parse", "refs/heads/feature"], {
-        encoding: "utf8",
-      }).trim(),
-    ).toBe(baseCommit);
-    const mainTree = execFileSync("git", ["-C", repoPath, "ls-tree", "-r", "--name-only", "main"], {
-      encoding: "utf8",
-    });
+    expect(runGitSync(["-C", repoPath, "rev-parse", "refs/heads/feature"]).trim()).toBe(baseCommit);
+    const mainTree = runGitSync(["-C", repoPath, "ls-tree", "-r", "--name-only", "main"]);
     expect(mainTree).toContain("report1.txt");
     expect(mainTree).not.toContain(".env-first");
     expect(mainTree).not.toContain(".env-staged");
@@ -1169,20 +1176,19 @@ describe("GitWorktreeService", () => {
       threadId: "th-conflict-retry",
       turnId: "turn-conflict-1",
     });
-    const winnerHeadBefore = execFileSync(
-      "git",
-      ["-C", repoPath, "rev-parse", `refs/heads/${wtConflict.branchName}`],
-      { encoding: "utf8" },
-    ).trim();
+    const winnerHeadBefore = runGitSync([
+      "-C",
+      repoPath,
+      "rev-parse",
+      `refs/heads/${wtConflict.branchName}`,
+    ]).trim();
 
     // Advance main with a conflicting change on shared.txt
-    execFileSync("git", ["-C", repoPath, "checkout", "-q", "main"]);
-    const preConflictMain = execFileSync("git", ["-C", repoPath, "rev-parse", "HEAD"], {
-      encoding: "utf8",
-    }).trim();
+    runGitSync(["-C", repoPath, "checkout", "-q", "main"]);
+    const preConflictMain = runGitSync(["-C", repoPath, "rev-parse", "HEAD"]).trim();
     writeFileSync(join(repoPath, "shared.txt"), "main-conflicting-version\n", "utf8");
-    execFileSync("git", ["-C", repoPath, "add", "shared.txt"]);
-    execFileSync("git", ["-C", repoPath, "commit", "-m", "main conflict commit"]);
+    runGitSync(["-C", repoPath, "add", "shared.txt"]);
+    runGitSync(["-C", repoPath, "commit", "-m", "main conflict commit"]);
 
     await expect(
       worktrees.adoptWorktreeBranch({
@@ -1194,37 +1200,29 @@ describe("GitWorktreeService", () => {
         worktreePath: wtConflict.worktreePath,
         commitMessage: "Adopt conflicting winner",
       }),
-    ).rejects.toThrow();
+    ).rejects.toThrow(/conflict/i);
 
     // winnerBranch must NOT have been mutated with an unmerged/re-indexed commit!
     expect(
-      execFileSync("git", ["-C", repoPath, "rev-parse", `refs/heads/${wtConflict.branchName}`], {
-        encoding: "utf8",
-      }).trim(),
+      runGitSync(["-C", repoPath, "rev-parse", `refs/heads/${wtConflict.branchName}`]).trim(),
     ).toBe(winnerHeadBefore);
 
     // Reset main back to preConflictMain and retry with the EXACT SAME winnerCheckpointRef
-    execFileSync("git", ["-C", repoPath, "reset", "--hard", preConflictMain]);
+    // Omit worktreePath so checkpoint resolution path is exercised directly.
+    runGitSync(["-C", repoPath, "reset", "--hard", preConflictMain]);
     const conflictRetryOk = await worktrees.adoptWorktreeBranch({
       repoPath,
       repoId: "repo-h3-c",
       baseBranch: "main",
       winnerBranch: wtConflict.branchName,
       winnerCheckpointRef: cpConflict.refName,
-      worktreePath: wtConflict.worktreePath,
       commitMessage: "Adopt winner after conflict resolved",
     });
     expect(conflictRetryOk.mergedIntoBranch).toBe("main");
     expect(readFileSync(join(repoPath, "shared.txt"), "utf8")).toBe("worker-version\n");
 
     // 5. Repeating adoptWorktreeBranch after main already landed the adopted commit is a no-op (no duplicate merge commit)
-    const revCountBeforeRepeat = execFileSync(
-      "git",
-      ["-C", repoPath, "rev-list", "--count", "main"],
-      {
-        encoding: "utf8",
-      },
-    ).trim();
+    const revCountBeforeRepeat = runGitSync(["-C", repoPath, "rev-list", "--count", "main"]).trim();
     const repeatedAdopt = await worktrees.adoptWorktreeBranch({
       repoPath,
       repoId: "repo-h3-c",
@@ -1235,11 +1233,9 @@ describe("GitWorktreeService", () => {
       commitMessage: "Adopt winner repeat should be idempotent",
     });
     expect(repeatedAdopt.adoptedCommit).toBe(conflictRetryOk.adoptedCommit);
-    expect(
-      execFileSync("git", ["-C", repoPath, "rev-list", "--count", "main"], {
-        encoding: "utf8",
-      }).trim(),
-    ).toBe(revCountBeforeRepeat);
+    expect(runGitSync(["-C", repoPath, "rev-list", "--count", "main"]).trim()).toBe(
+      revCountBeforeRepeat,
+    );
   });
 
   it("distinguishes missing branches from failed branch deletions during removeWorktree", async () => {
@@ -1268,7 +1264,7 @@ describe("GitWorktreeService", () => {
     expect(missingRes.deletedBranch).toBe(false);
 
     // Checked-out branch in repoPath cannot be deleted (`git branch -D` fails) -> removeWorktree throws
-    execFileSync("git", ["-C", repoPath, "checkout", "-q", wt.branchName]);
+    runGitSync(["-C", repoPath, "checkout", "-q", wt.branchName]);
     await expect(
       worktrees.removeWorktree({
         repoPath,
@@ -1279,4 +1275,1643 @@ describe("GitWorktreeService", () => {
       }),
     ).rejects.toThrow(/Failed to delete worktree branch/);
   });
+
+  it("rejects detached HEAD on non-detached worktree reuse and creates a two-parent merge when trees match a non-ancestor winner", async () => {
+    const { repoPath } = createTempRepo();
+    const worktreesRoot = makeTempDir("anyprojects-wt-two-parent-");
+    const worktrees = new GitWorktreeService();
+
+    const wt = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-tp",
+      worktreesRoot,
+      projectId: "proj-tp",
+      threadId: "th-tp-1",
+      slug: "tp-1",
+      baseBranch: "main",
+    });
+
+    // Reusing a branch-mode worktree whose HEAD was manually detached MUST throw explicitly
+    runGitSync(["-C", wt.worktreePath, "checkout", "--detach", "HEAD"]);
+    await expect(
+      worktrees.createWorktree({
+        repoPath,
+        repoId: "repo-tp",
+        worktreesRoot,
+        projectId: "proj-tp",
+        threadId: "th-tp-1",
+        slug: "tp-1",
+        baseBranch: "main",
+      }),
+    ).rejects.toThrow(/detached HEAD/i);
+
+    // Advance main independently so adoptWorktreeBranch takes the non-fast-forward merge-tree path,
+    // then reattach branch and create a commit + revert commit so mergedTreeSha === baseTreeSha!
+    writeFileSync(join(repoPath, "other-main.txt"), "main progress\n", "utf8");
+    runGitSync(["-C", repoPath, "add", "other-main.txt"]);
+    runGitSync(["-C", repoPath, "commit", "-m", "main progress"]);
+
+    runGitSync(["-C", wt.worktreePath, "checkout", "-q", wt.branchName]);
+    writeFileSync(join(wt.worktreePath, "temp.txt"), "changed\n", "utf8");
+    runGitSync(["-C", wt.worktreePath, "add", "temp.txt"]);
+    runGitSync(["-C", wt.worktreePath, "commit", "-m", "add temp"]);
+    runGitSync(["-C", wt.worktreePath, "rm", "temp.txt"]);
+    runGitSync(["-C", wt.worktreePath, "commit", "-m", "revert temp"]);
+    const winnerTip = runGitSync(["-C", wt.worktreePath, "rev-parse", "HEAD"]).trim();
+
+    const adoptRes = await worktrees.adoptWorktreeBranch({
+      repoPath,
+      repoId: "repo-tp",
+      baseBranch: "main",
+      winnerBranch: wt.branchName,
+      worktreePath: wt.worktreePath,
+      commitMessage: "Adopt reverted non-ancestor winner",
+    });
+    const parents = runGitSync([
+      "-C",
+      repoPath,
+      "rev-list",
+      "--parents",
+      "-n",
+      "1",
+      adoptRes.adoptedCommit,
+    ])
+      .trim()
+      .split(/\s+/);
+    // [commit, parent1, parent2] -> 2 parents and winnerTip is now an ancestor of main!
+    expect(parents).toHaveLength(3);
+    expect(parents[2]).toBe(winnerTip);
+    const isAncestor = runGitSync([
+      "-C",
+      repoPath,
+      "merge-base",
+      "--is-ancestor",
+      winnerTip,
+      "refs/heads/main",
+    ]);
+    expect(isAncestor).toBe("");
+  });
+
+  it("refuses attached-branch reuse as detached read-only worktree and resolves local branch over same-named tag", async () => {
+    const { repoPath, baseCommit } = createTempRepo();
+    const worktreesRoot = makeTempDir("anyprojects-wt-branch-vs-tag-");
+    const worktrees = new GitWorktreeService();
+
+    // 1. Existing attached branch worktree pointing at fromCommit MUST still be rejected when reused as detached read-only
+    const branchWt = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-bv",
+      worktreesRoot,
+      projectId: "proj-bv",
+      threadId: "th-attached",
+      slug: "attached",
+      baseBranch: "main",
+    });
+    await expect(
+      worktrees.createDetachedReadOnlyWorktree({
+        repoPath,
+        repoId: "repo-bv",
+        worktreesRoot,
+        projectId: "proj-bv",
+        threadId: "th-attached-ro",
+        baseBranch: "main",
+        fromCommit: baseCommit,
+        directoryName: "th-attached",
+      }),
+    ).rejects.toThrow(/attached to branch/i);
+    expect(branchWt.branchName).toBeTruthy();
+
+    // 2. Same-named branch vs tag: `refs/heads/release` MUST win over `refs/tags/release`
+    runGitSync(["-C", repoPath, "checkout", "-q", "-b", "release"]);
+    writeFileSync(join(repoPath, "branch-release.txt"), "from branch\n", "utf8");
+    runGitSync(["-C", repoPath, "add", "branch-release.txt"]);
+    runGitSync(["-C", repoPath, "commit", "-m", "branch release"]);
+    const releaseBranchCommit = runGitSync(["-C", repoPath, "rev-parse", "HEAD"]).trim();
+
+    runGitSync(["-C", repoPath, "checkout", "-q", "main"]);
+    writeFileSync(join(repoPath, "tag-release.txt"), "from tag\n", "utf8");
+    runGitSync(["-C", repoPath, "add", "tag-release.txt"]);
+    runGitSync(["-C", repoPath, "commit", "-m", "tag target"]);
+    runGitSync(["-C", repoPath, "tag", "release"]);
+
+    const spawnFromRelease = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-bv",
+      worktreesRoot,
+      projectId: "proj-bv",
+      threadId: "th-rel-branch",
+      slug: "rel-branch",
+      baseBranch: "release",
+    });
+    expect(spawnFromRelease.baseCommit).toBe(releaseBranchCommit);
+    expect(existsSync(join(spawnFromRelease.worktreePath, "branch-release.txt"))).toBe(true);
+    expect(existsSync(join(spawnFromRelease.worktreePath, "tag-release.txt"))).toBe(false);
+
+    // 3. Reusing an existing worktree checked out to a different branch MUST fail loudly
+    runGitSync(["-C", branchWt.worktreePath, "checkout", "-q", "-b", "unexpected-branch"]);
+    await expect(
+      worktrees.createWorktree({
+        repoPath,
+        repoId: "repo-bv",
+        worktreesRoot,
+        projectId: "proj-bv",
+        threadId: "th-attached",
+        slug: "attached",
+        baseBranch: "main",
+      }),
+    ).rejects.toThrow(/expected branch/);
+    runGitSync(["-C", branchWt.worktreePath, "checkout", "-q", branchWt.branchName]);
+
+    // 4. adoptWorktreeBranch normalizes refs/heads/ inputs + retries fast-forward of synthetic uncommitted commit idempotently
+    writeFileSync(join(branchWt.worktreePath, "synthetic-ff.txt"), "synthetic ff\n", "utf8");
+    const firstFfAdopt = await worktrees.adoptWorktreeBranch({
+      repoPath,
+      repoId: "repo-bv",
+      baseBranch: "refs/heads/main",
+      winnerBranch: `refs/heads/${branchWt.branchName}`,
+      worktreePath: branchWt.worktreePath,
+      commitMessage: "Adopt synthetic ff",
+    });
+    const revCountAfterFirstFf = runGitSync([
+      "-C",
+      repoPath,
+      "rev-list",
+      "--count",
+      "refs/heads/main",
+    ]).trim();
+    const secondFfAdopt = await worktrees.adoptWorktreeBranch({
+      repoPath,
+      repoId: "repo-bv",
+      baseBranch: "refs/heads/main",
+      winnerBranch: `refs/heads/${branchWt.branchName}`,
+      worktreePath: branchWt.worktreePath,
+      commitMessage: "Retry synthetic ff",
+    });
+    expect(secondFfAdopt.adoptedCommit).toBe(firstFfAdopt.adoptedCommit);
+    expect(runGitSync(["-C", repoPath, "rev-list", "--count", "refs/heads/main"]).trim()).toBe(
+      revCountAfterFirstFf,
+    );
+
+    // 5. Setup-deleted tracked file MUST be restored from HEAD in checkpoint, while post-setup deletion
+    //    of a tracked file that had a non-null setup fingerprint MUST be preserved as a worker deletion
+    writeFileSync(join(repoPath, ".env.keep"), "KEEP=1\n", "utf8");
+    writeFileSync(join(repoPath, "config.del.json"), '{"mode":"repo"}\n', "utf8");
+    runGitSync(["-C", repoPath, "add", ".env.keep", "config.del.json"]);
+    runGitSync(["-C", repoPath, "commit", "-m", "commit .env.keep and config.del.json"]);
+    const trackedSetupWt = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-bv",
+      worktreesRoot,
+      projectId: "proj-bv",
+      threadId: "th-del-setup",
+      slug: "del-setup",
+      baseBranch: "main",
+      setupScript:
+        process.platform === "win32"
+          ? 'del /q .env.keep && echo {"mode":"setup"}>config.del.json'
+          : 'rm -f .env.keep && printf \'{"mode":"setup"}\\n\' > config.del.json',
+    });
+    unlinkSync(join(trackedSetupWt.worktreePath, "config.del.json"));
+    writeFileSync(join(trackedSetupWt.worktreePath, "worker-code.txt"), "ok\n", "utf8");
+    const checkpoints = new GitCheckpointService();
+    const delCp = await checkpoints.createCheckpoint({
+      repoId: "repo-bv",
+      worktreePath: trackedSetupWt.worktreePath,
+      threadId: "th-del-setup",
+      turnId: "t-del-1",
+    });
+    const delCpFiles = runGitSync(["-C", repoPath, "ls-tree", "-r", "--name-only", delCp.refName]);
+    expect(delCpFiles).toContain("worker-code.txt");
+    expect(delCpFiles).toContain(".env.keep");
+    expect(delCpFiles).not.toContain("config.del.json");
+  });
+
+  it("records gitignored setup artifacts and adopts remote-tracking origin/<branch> targets locally", async () => {
+    const { repoPath, baseCommit } = createTempRepo();
+    const worktreesRoot = makeTempDir("anyprojects-wt-ignored-setup-");
+    const remoteBare = makeTempDir("anyprojects-wt-remote-bare-");
+    runGitSync(["init", "--bare", remoteBare]);
+
+    // Pre-existing ignored file before setup + .gitignore
+    writeFileSync(join(repoPath, ".gitignore"), ".env\npreignored.log\nignored-dir/\n", "utf8");
+    runGitSync(["-C", repoPath, "add", ".gitignore"]);
+    runGitSync(["-C", repoPath, "commit", "-m", "add gitignore"]);
+    writeFileSync(join(repoPath, "preignored.log"), "keep-me\n", "utf8");
+
+    // Push remote-only branch `origin/remote-target`
+    runGitSync(["-C", repoPath, "checkout", "-q", "-b", "remote-target"]);
+    writeFileSync(join(repoPath, "remote-base.txt"), "remote base\n", "utf8");
+    runGitSync(["-C", repoPath, "add", "remote-base.txt"]);
+    runGitSync(["-C", repoPath, "commit", "-m", "remote-target base"]);
+    const remoteTargetCommit = runGitSync(["-C", repoPath, "rev-parse", "HEAD"]).trim();
+    runGitSync(["-C", repoPath, "remote", "add", "origin", remoteBare]);
+    runGitSync(["-C", repoPath, "push", "origin", "remote-target"]);
+    runGitSync(["-C", repoPath, "checkout", "-q", "main"]);
+    runGitSync(["-C", repoPath, "branch", "-D", "remote-target"]);
+    runGitSync(["-C", repoPath, "fetch", "origin"]);
+
+    const worktrees = new GitWorktreeService();
+    const checkpoints = new GitCheckpointService();
+
+    // 1. Setup creates `.env` (currently gitignored) and `ignored-dir/tmp.txt` -> still recorded as setup artifacts!
+    const wt = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-ig",
+      worktreesRoot,
+      projectId: "proj-ig",
+      threadId: "th-ig-1",
+      slug: "ig-setup",
+      baseBranch: "origin/remote-target",
+      setupScript:
+        process.platform === "win32"
+          ? "echo SECRET=1>.env && mkdir ignored-dir && echo x>ignored-dir\\tmp.txt"
+          : 'printf "SECRET=1\\n" > .env && mkdir -p ignored-dir && printf "x\\n" > ignored-dir/tmp.txt',
+    });
+    expect(wt.baseCommit).toBe(remoteTargetCommit);
+    expect(wt.baseCommit).not.toBe(baseCommit);
+
+    // Even if .gitignore is removed during work, `.env` and `ignored-dir` stay excluded from checkpoints!
+    unlinkSync(join(wt.worktreePath, ".gitignore"));
+    writeFileSync(join(wt.worktreePath, "winner-work.txt"), "winner code\n", "utf8");
+    const cp = await checkpoints.createCheckpoint({
+      repoId: "repo-ig",
+      worktreePath: wt.worktreePath,
+      threadId: "th-ig-1",
+      turnId: "turn-ig-1",
+    });
+    const cpTree = runGitSync(["-C", repoPath, "ls-tree", "-r", "--name-only", cp.refName]);
+    expect(cpTree).toContain("winner-work.txt");
+    expect(cpTree).not.toContain(".env");
+    expect(cpTree).not.toContain("ignored-dir/tmp.txt");
+
+    // 2. resolveBranchStartTarget normalizes `origin/remote-target` -> baseBranch `remote-target`
+    //    and adoptWorktreeBranch creates local `refs/heads/remote-target` seamlessly
+    const target = await worktrees.resolveBranchStartTarget(repoPath, "origin/remote-target");
+    expect(target.commit).toBe(remoteTargetCommit);
+    expect(target.baseBranch).toBe("remote-target");
+    expect(target.remoteTrackingRef).toBe("refs/remotes/origin/remote-target");
+
+    const adopted = await worktrees.adoptWorktreeBranch({
+      repoPath,
+      repoId: "repo-ig",
+      baseBranch: target.baseBranch,
+      winnerBranch: wt.branchName,
+      winnerCheckpointRef: cp.refName,
+      commitMessage: "Adopt into remote-tracking target",
+    });
+    expect(adopted.mergedIntoBranch).toBe("remote-target");
+    expect(
+      runGitSync(["-C", repoPath, "rev-parse", "--verify", "refs/heads/remote-target"]).trim(),
+    ).toBe(adopted.adoptedCommit);
+    const adoptedFiles = runGitSync([
+      "-C",
+      repoPath,
+      "ls-tree",
+      "-r",
+      "--name-only",
+      "refs/heads/remote-target",
+    ]);
+    expect(adoptedFiles).toContain("winner-work.txt");
+    expect(adoptedFiles).not.toContain(".env");
+  }, 15_000);
+
+  it("rejects cross-repo worktree reuse, tracks tracked-file setup edits, retries failed setup, isolates explicit baseRemoteRef, and honors untracked detection with showUntrackedFiles=no", async () => {
+    const worktrees = new GitWorktreeService();
+    const checkpoints = new GitCheckpointService(worktrees.semaphores);
+
+    // 1. Cross-repo worktree reuse rejection in both createWorktree and createDetachedReadOnlyWorktree
+    const { repoPath: repoA } = createTempRepo();
+    const repoB = makeTempDir("anyprojects-wt-cross-b-");
+    runGitSync(["-C", repoB, "init", "--initial-branch=main"]);
+    runGitSync(["-C", repoB, "config", "user.name", "Test"]);
+    runGitSync(["-C", repoB, "config", "user.email", "test@example.com"]);
+    writeFileSync(join(repoB, "b.txt"), "repo B\n", "utf8");
+    runGitSync(["-C", repoB, "add", "b.txt"]);
+    runGitSync(["-C", repoB, "commit", "-m", "init B"]);
+
+    const crossRoot = makeTempDir("anyprojects-wt-cross-root-");
+    const wtA = await worktrees.createWorktree({
+      repoPath: repoA,
+      repoId: "repo-a",
+      worktreesRoot: crossRoot,
+      projectId: "proj-cross",
+      threadId: "th-cross-1",
+      slug: "cross",
+      baseBranch: "main",
+    });
+    await expect(
+      worktrees.createWorktree({
+        repoPath: repoB,
+        repoId: "repo-b",
+        worktreesRoot: crossRoot,
+        projectId: "proj-cross",
+        threadId: "th-cross-1",
+        slug: "cross",
+        baseBranch: "main",
+      }),
+    ).rejects.toThrow(/belongs to repository/);
+
+    const roA = await worktrees.createDetachedReadOnlyWorktree({
+      repoPath: repoA,
+      repoId: "repo-a",
+      worktreesRoot: crossRoot,
+      projectId: "proj-cross",
+      threadId: "th-cross-ro",
+      baseBranch: "main",
+    });
+    expect(existsSync(roA.worktreePath)).toBe(true);
+    await expect(
+      worktrees.createDetachedReadOnlyWorktree({
+        repoPath: repoB,
+        repoId: "repo-b",
+        worktreesRoot: crossRoot,
+        projectId: "proj-cross",
+        threadId: "th-cross-ro",
+        baseBranch: "main",
+      }),
+    ).rejects.toThrow(/belongs to repository/);
+
+    // 2. Setup script modifying a tracked file + failing once then retrying cleanly on subsequent createWorktree
+    const { repoPath: retryRepo } = createTempRepo();
+    writeFileSync(join(retryRepo, "config.local"), "template=default\n", "utf8");
+    runGitSync(["-C", retryRepo, "add", "config.local"]);
+    runGitSync(["-C", retryRepo, "commit", "-m", "add config.local template"]);
+    const retryRoot = makeTempDir("anyprojects-wt-retry-root-");
+    const markerGate = join(retryRoot, "allow-pass");
+    const retryScript =
+      process.platform === "win32"
+        ? `echo template=local-override>config.local & if not exist "${markerGate}" exit 1`
+        : `printf "template=local-override\\n" > config.local && test -f "${markerGate}"`;
+
+    const firstAttempt = await worktrees.createWorktree({
+      repoPath: retryRepo,
+      repoId: "repo-retry",
+      worktreesRoot: retryRoot,
+      projectId: "proj-retry",
+      threadId: "th-retry-1",
+      slug: "retry",
+      baseBranch: "main",
+      setupScript: retryScript,
+    });
+    expect(firstAttempt.setupExitCode).toBe(1);
+    const statusJsonPath = join(
+      runGitSync(["-C", firstAttempt.worktreePath, "rev-parse", "--git-dir"]).trim(),
+      SETUP_STATUS_MARKER,
+    );
+    expect(JSON.parse(readFileSync(statusJsonPath, "utf8")).completed).toBe(false);
+
+    // Enable pass and retry createWorktree -> script reruns and marks completed: true while config.local remains excluded
+    writeFileSync(markerGate, "ok\n", "utf8");
+    const secondAttempt = await worktrees.createWorktree({
+      repoPath: retryRepo,
+      repoId: "repo-retry",
+      worktreesRoot: retryRoot,
+      projectId: "proj-retry",
+      threadId: "th-retry-1",
+      slug: "retry",
+      baseBranch: "main",
+      setupScript: retryScript,
+    });
+    expect(secondAttempt.alreadyExisted).toBe(true);
+    expect(secondAttempt.setupExitCode).toBe(0);
+    expect(JSON.parse(readFileSync(statusJsonPath, "utf8")).completed).toBe(true);
+
+    writeFileSync(join(secondAttempt.worktreePath, "feature.txt"), "real feature\n", "utf8");
+    const retryCp = await checkpoints.createCheckpoint({
+      repoId: "repo-retry",
+      worktreePath: secondAttempt.worktreePath,
+      threadId: "th-retry-1",
+      turnId: "turn-retry-1",
+    });
+    expect(runGitSync(["-C", retryRepo, "show", `${retryCp.refName}:config.local`])).toBe(
+      "template=default\n",
+    );
+    expect(runGitSync(["-C", retryRepo, "show", `${retryCp.refName}:feature.txt`])).toBe(
+      "real feature\n",
+    );
+
+    // 3. Explicit upstream/release vs divergent origin/release: preserves baseRemoteRef & never falls back to origin
+    const { repoPath: multiRemoteRepo, baseCommit: mainCommit } = createTempRepo();
+    runGitSync(["-C", multiRemoteRepo, "checkout", "-q", "-b", "origin-release-tmp"]);
+    writeFileSync(join(multiRemoteRepo, "origin-only.txt"), "origin\n", "utf8");
+    runGitSync(["-C", multiRemoteRepo, "add", "origin-only.txt"]);
+    runGitSync(["-C", multiRemoteRepo, "commit", "-m", "origin release"]);
+    const originReleaseCommit = runGitSync(["-C", multiRemoteRepo, "rev-parse", "HEAD"]).trim();
+    runGitSync([
+      "-C",
+      multiRemoteRepo,
+      "update-ref",
+      "refs/remotes/origin/release",
+      originReleaseCommit,
+    ]);
+
+    runGitSync(["-C", multiRemoteRepo, "checkout", "-q", mainCommit]);
+    runGitSync(["-C", multiRemoteRepo, "checkout", "-q", "-b", "upstream-release-tmp"]);
+    writeFileSync(join(multiRemoteRepo, "upstream-only.txt"), "upstream\n", "utf8");
+    runGitSync(["-C", multiRemoteRepo, "add", "upstream-only.txt"]);
+    runGitSync(["-C", multiRemoteRepo, "commit", "-m", "upstream release"]);
+    const upstreamReleaseCommit = runGitSync(["-C", multiRemoteRepo, "rev-parse", "HEAD"]).trim();
+    runGitSync([
+      "-C",
+      multiRemoteRepo,
+      "update-ref",
+      "refs/remotes/upstream/release",
+      upstreamReleaseCommit,
+    ]);
+
+    runGitSync(["-C", multiRemoteRepo, "checkout", "-q", "main"]);
+    runGitSync([
+      "-C",
+      multiRemoteRepo,
+      "branch",
+      "-D",
+      "origin-release-tmp",
+      "upstream-release-tmp",
+    ]);
+
+    const multiRoot = makeTempDir("anyprojects-wt-multi-remote-");
+    const wtUpstream = await worktrees.createWorktree({
+      repoPath: multiRemoteRepo,
+      repoId: "repo-multi",
+      worktreesRoot: multiRoot,
+      projectId: "proj-multi",
+      threadId: "th-upstream",
+      slug: "up-rel",
+      baseBranch: "upstream/release",
+    });
+    expect(wtUpstream.baseBranch).toBe("release");
+    expect(wtUpstream.baseRemoteRef).toBe("refs/remotes/upstream/release");
+    expect(wtUpstream.baseCommit).toBe(upstreamReleaseCommit);
+
+    // Winner adds an untracked file even when status.showUntrackedFiles=no
+    runGitSync(["-C", wtUpstream.worktreePath, "config", "status.showUntrackedFiles", "no"]);
+    writeFileSync(join(wtUpstream.worktreePath, "won.txt"), "winner\n", "utf8");
+
+    // If stored baseRemoteRef is missing in git, adoptWorktreeBranch MUST fail rather than falling back to origin/release
+    await expect(
+      worktrees.adoptWorktreeBranch({
+        repoPath: multiRemoteRepo,
+        repoId: "repo-multi",
+        baseBranch: wtUpstream.baseBranch,
+        baseRemoteRef: "refs/remotes/upstream/deleted-branch",
+        winnerBranch: wtUpstream.branchName,
+        worktreePath: wtUpstream.worktreePath,
+      }),
+    ).rejects.toThrow(/Failed to resolve baseBranch/);
+
+    const adoptedUpstream = await worktrees.adoptWorktreeBranch({
+      repoPath: multiRemoteRepo,
+      repoId: "repo-multi",
+      baseBranch: wtUpstream.baseBranch,
+      baseRemoteRef: wtUpstream.baseRemoteRef ?? null,
+      winnerBranch: wtUpstream.branchName,
+      worktreePath: wtUpstream.worktreePath,
+      commitMessage: "Adopt into upstream/release target",
+    });
+    expect(adoptedUpstream.mergedIntoBranch).toBe("release");
+    const adoptedFilesList = runGitSync([
+      "-C",
+      multiRemoteRepo,
+      "ls-tree",
+      "-r",
+      "--name-only",
+      "refs/heads/release",
+    ]);
+    expect(adoptedFilesList).toContain("upstream-only.txt");
+    expect(adoptedFilesList).toContain("won.txt");
+    expect(adoptedFilesList).not.toContain("origin-only.txt");
+
+    // 4. Deleting base branch ref after initial creation MUST still allow reusing existing worktree & retrying setup,
+    //    and retrying setup recomputes fresh baseline so files created between attempts stay preserved in checkpoints!
+    const { repoPath: delBaseRepo } = createTempRepo();
+    runGitSync(["-C", delBaseRepo, "checkout", "-q", "-b", "temp-feature"]);
+    writeFileSync(join(delBaseRepo, "temp-base.txt"), "base\n", "utf8");
+    runGitSync(["-C", delBaseRepo, "add", "temp-base.txt"]);
+    runGitSync(["-C", delBaseRepo, "commit", "-m", "temp feature base"]);
+    runGitSync(["-C", delBaseRepo, "checkout", "-q", "main"]);
+
+    const delBaseRoot = makeTempDir("anyprojects-wt-del-base-");
+    const retryGate = join(delBaseRoot, "gate-pass");
+    const retryOnceScript =
+      process.platform === "win32"
+        ? `echo ARTIFACT=1>.setup-env & if exist "${retryGate}" (echo ARTIFACT=2>.setup-env-2) else (exit 1)`
+        : `printf "ARTIFACT=1\\n" > .setup-env && test -f "${retryGate}" && printf "ARTIFACT=2\\n" > .setup-env-2`;
+
+    const wtBeforeDelete = await worktrees.createWorktree({
+      repoPath: delBaseRepo,
+      repoId: "repo-del-base",
+      worktreesRoot: delBaseRoot,
+      projectId: "proj-del-base",
+      threadId: "th-del-base",
+      slug: "del-base",
+      baseBranch: "temp-feature",
+      setupScript: retryOnceScript,
+    });
+    expect(wtBeforeDelete.setupExitCode).toBe(1);
+
+    // Delete `temp-feature` branch AND create a worker file between setup attempts
+    runGitSync(["-C", delBaseRepo, "branch", "-D", "temp-feature"]);
+    writeFileSync(join(wtBeforeDelete.worktreePath, "worker-between.txt"), "keep me!\n", "utf8");
+    writeFileSync(retryGate, "ok\n", "utf8");
+
+    const wtAfterDelete = await worktrees.createWorktree({
+      repoPath: delBaseRepo,
+      repoId: "repo-del-base",
+      worktreesRoot: delBaseRoot,
+      projectId: "proj-del-base",
+      threadId: "th-del-base",
+      slug: "del-base",
+      baseBranch: "temp-feature",
+      setupScript: retryOnceScript,
+    });
+    expect(wtAfterDelete.alreadyExisted).toBe(true);
+    expect(wtAfterDelete.setupExitCode).toBe(0);
+
+    const cpAfterRetry = await checkpoints.createCheckpoint({
+      repoId: "repo-del-base",
+      worktreePath: wtAfterDelete.worktreePath,
+      threadId: "th-del-base",
+      turnId: "turn-del-base-1",
+    });
+    const cpFilesAfterRetry = runGitSync([
+      "-C",
+      delBaseRepo,
+      "ls-tree",
+      "-r",
+      "--name-only",
+      cpAfterRetry.refName,
+    ]);
+    expect(cpFilesAfterRetry).toContain("worker-between.txt");
+    expect(cpFilesAfterRetry).not.toContain(".setup-env");
+    expect(cpFilesAfterRetry).not.toContain(".setup-env-2");
+
+    // 5. Setup script renaming a tracked file (`config.example` -> `config.local`) must exclude BOTH
+    //    the deletion of `config.example` and the new `config.local` from checkpoints!
+    const { repoPath: renameRepo } = createTempRepo();
+    writeFileSync(join(renameRepo, "config.example"), "DEFAULT=true\n", "utf8");
+    runGitSync(["-C", renameRepo, "add", "config.example"]);
+    runGitSync(["-C", renameRepo, "commit", "-m", "add config.example"]);
+    const renameRoot = makeTempDir("anyprojects-wt-rename-setup-");
+    const wtRename = await worktrees.createWorktree({
+      repoPath: renameRepo,
+      repoId: "repo-rename-setup",
+      worktreesRoot: renameRoot,
+      projectId: "proj-rename-setup",
+      threadId: "th-rename-setup",
+      slug: "rename-setup",
+      baseBranch: "main",
+      setupScript:
+        process.platform === "win32"
+          ? "move /Y config.example config.local"
+          : "mv config.example config.local",
+    });
+    expect(wtRename.setupExitCode).toBe(0);
+    expect(existsSync(join(wtRename.worktreePath, "config.example"))).toBe(false);
+    expect(existsSync(join(wtRename.worktreePath, "config.local"))).toBe(true);
+    writeFileSync(join(wtRename.worktreePath, "feature.txt"), "feature change\n", "utf8");
+    const cpRename = await checkpoints.createCheckpoint({
+      repoId: "repo-rename-setup",
+      worktreePath: wtRename.worktreePath,
+      threadId: "th-rename-setup",
+      turnId: "turn-rename-setup-1",
+    });
+    const cpRenameFiles = runGitSync([
+      "-C",
+      renameRepo,
+      "ls-tree",
+      "-r",
+      "--name-only",
+      cpRename.refName,
+    ]);
+    expect(cpRenameFiles).toContain("config.example");
+    expect(cpRenameFiles).toContain("feature.txt");
+    expect(cpRenameFiles).not.toContain("config.local");
+
+    // 6. Restoring worktree from an existing worker branch preserves original baseCommit A
+    //    even after baseBranch `main` advances to commit B!
+    const { repoPath: restoreBaseRepo } = createTempRepo();
+    const commitA = runGitSync(["-C", restoreBaseRepo, "rev-parse", "HEAD"]).trim();
+    const restoreBaseRoot = makeTempDir("anyprojects-wt-restore-base-");
+    const wtOrigBase = await worktrees.createWorktree({
+      repoPath: restoreBaseRepo,
+      repoId: "repo-restore-base",
+      worktreesRoot: restoreBaseRoot,
+      projectId: "proj-restore-base",
+      threadId: "th-restore-base",
+      slug: "restore-base",
+      baseBranch: "main",
+    });
+    expect(wtOrigBase.baseCommit).toBe(commitA);
+
+    runGitSync(["-C", restoreBaseRepo, "worktree", "remove", "--force", wtOrigBase.worktreePath]);
+    runGitSync(["-C", restoreBaseRepo, "worktree", "prune"]);
+    writeFileSync(join(restoreBaseRepo, "main-moved.txt"), "commit B\n", "utf8");
+    runGitSync(["-C", restoreBaseRepo, "add", "main-moved.txt"]);
+    runGitSync(["-C", restoreBaseRepo, "commit", "-m", "advance main to B"]);
+    const commitB = runGitSync(["-C", restoreBaseRepo, "rev-parse", "HEAD"]).trim();
+    expect(commitB).not.toBe(commitA);
+
+    const wtRestoredBase = await worktrees.createWorktree({
+      repoPath: restoreBaseRepo,
+      repoId: "repo-restore-base",
+      worktreesRoot: restoreBaseRoot,
+      projectId: "proj-restore-base",
+      threadId: "th-restore-base",
+      slug: "restore-base",
+      baseBranch: "main",
+    });
+    expect(wtRestoredBase.baseCommit).toBe(commitA);
+    writeFileSync(join(wtRestoredBase.worktreePath, "worker-only.txt"), "worker work\n", "utf8");
+    const cpRestoredBase = await checkpoints.createCheckpoint({
+      repoId: "repo-restore-base",
+      worktreePath: wtRestoredBase.worktreePath,
+      threadId: "th-restore-base",
+      turnId: "turn-restore-base-1",
+    });
+    const restoredDiff = await worktrees.extractDiff({
+      repoPath: restoreBaseRepo,
+      threadId: "th-restore-base",
+      baseCommit: wtRestoredBase.baseCommit,
+      headRef: cpRestoredBase.refName,
+    });
+    expect(restoredDiff.files.map((f) => f.path)).toEqual(["worker-only.txt"]);
+
+    // 7. Run-11: initial creation and reuse with fromCommit + baseRemoteRef + remote/branch return identical baseBranch & baseRemoteRef,
+    //    and unforced branch delete failure throws WorktreeBranchDeleteError with worktreeRemoved=true.
+    const { repoPath: symRepo } = createTempRepo();
+    const bareUpstream = makeTempDir("anyprojects-wt-upstream-bare-");
+    runGitSync(["init", "--bare", bareUpstream]);
+    runGitSync(["-C", symRepo, "remote", "add", "upstream", bareUpstream]);
+    runGitSync(["-C", symRepo, "checkout", "-b", "release"]);
+    writeFileSync(join(symRepo, "rel.txt"), "release base\n", "utf8");
+    runGitSync(["-C", symRepo, "add", "rel.txt"]);
+    runGitSync(["-C", symRepo, "commit", "-m", "release commit"]);
+    const relSha = runGitSync(["-C", symRepo, "rev-parse", "HEAD"]).trim();
+    runGitSync(["-C", symRepo, "push", "upstream", "release"]);
+    runGitSync(["-C", symRepo, "fetch", "upstream"]);
+    runGitSync(["-C", symRepo, "checkout", "main"]);
+    runGitSync(["-C", symRepo, "branch", "-D", "release"]);
+
+    const symWtRoot = makeTempDir("anyprojects-wt-sym-");
+    const createdSym = await worktrees.createWorktree({
+      repoPath: symRepo,
+      repoId: "repo-sym",
+      worktreesRoot: symWtRoot,
+      projectId: "proj-sym",
+      threadId: "th-sym-1",
+      slug: "sym",
+      baseBranch: "upstream/release",
+      baseRemoteRef: "refs/remotes/upstream/release",
+      fromCommit: relSha,
+    });
+    const reusedSym = await worktrees.createWorktree({
+      repoPath: symRepo,
+      repoId: "repo-sym",
+      worktreesRoot: symWtRoot,
+      projectId: "proj-sym",
+      threadId: "th-sym-1",
+      slug: "sym",
+      baseBranch: "upstream/release",
+      baseRemoteRef: "refs/remotes/upstream/release",
+      fromCommit: relSha,
+    });
+    expect(createdSym.baseBranch).toBe("release");
+    expect(reusedSym.baseBranch).toBe("release");
+    expect(createdSym.baseRemoteRef).toBe("refs/remotes/upstream/release");
+    expect(reusedSym.baseRemoteRef).toBe("refs/remotes/upstream/release");
+
+    writeFileSync(join(createdSym.worktreePath, "unmerged.txt"), "unmerged\n", "utf8");
+    runGitSync(["-C", createdSym.worktreePath, "add", "unmerged.txt"]);
+    runGitSync(["-C", createdSym.worktreePath, "commit", "-m", "unmerged worker commit"]);
+    let deleteErr: unknown;
+    try {
+      await worktrees.removeWorktree({
+        repoPath: symRepo,
+        repoId: "repo-sym",
+        worktreePath: createdSym.worktreePath,
+        branchName: createdSym.branchName,
+        force: false,
+      });
+    } catch (err) {
+      deleteErr = err;
+    }
+    expect(deleteErr).toBeInstanceOf(WorktreeBranchDeleteError);
+    if (deleteErr instanceof WorktreeBranchDeleteError) {
+      expect(deleteErr.worktreeRemoved).toBe(true);
+    }
+    expect(existsSync(createdSym.worktreePath)).toBe(false);
+
+    // 8. Run-12: setup-modified tracked files keep worker edits when fingerprinted by content hash,
+    //    while untouched setup artifacts stay excluded; aborted AbortSignal cancels adoptWorktreeBranch immediately.
+    const { repoPath: fpRepo } = createTempRepo();
+    writeFileSync(join(fpRepo, "config.json"), '{"mode":"repo"}\n', "utf8");
+    runGitSync(["-C", fpRepo, "add", "config.json"]);
+    runGitSync(["-C", fpRepo, "commit", "-m", "add config.json"]);
+    const fpRoot = makeTempDir("anyprojects-wt-fp-");
+    const wtFp = await worktrees.createWorktree({
+      repoPath: fpRepo,
+      repoId: "repo-fp",
+      worktreesRoot: fpRoot,
+      projectId: "proj-fp",
+      threadId: "th-fp-1",
+      slug: "fp",
+      baseBranch: "main",
+      setupScript:
+        process.platform === "win32"
+          ? 'echo {"mode":"setup"} > config.json && echo SECRET=1 > .env'
+          : "printf '{\"mode\":\"setup\"}\\n' > config.json && printf 'SECRET=1\\n' > .env",
+    });
+    expect(wtFp.setupExitCode).toBe(0);
+
+    // Untouched setup edits remain excluded from checkpoint
+    writeFileSync(join(wtFp.worktreePath, "feature.txt"), "step1\n", "utf8");
+    const cpBeforeWorkerEdit = await checkpoints.createCheckpoint({
+      repoId: "repo-fp",
+      worktreePath: wtFp.worktreePath,
+      threadId: "th-fp-1",
+      turnId: "turn-fp-1",
+    });
+    const cpBeforeConfig = runGitSync([
+      "-C",
+      fpRepo,
+      "show",
+      `${cpBeforeWorkerEdit.refName}:config.json`,
+    ]);
+    expect(cpBeforeConfig).toContain('"repo"');
+
+    // Now worker modifies config.json while .env remains untouched
+    writeFileSync(join(wtFp.worktreePath, "config.json"), '{"mode":"worker"}\n', "utf8");
+    const cpAfterWorkerEdit = await checkpoints.createCheckpoint({
+      repoId: "repo-fp",
+      worktreePath: wtFp.worktreePath,
+      threadId: "th-fp-1",
+      turnId: "turn-fp-2",
+    });
+    const cpAfterConfig = runGitSync([
+      "-C",
+      fpRepo,
+      "show",
+      `${cpAfterWorkerEdit.refName}:config.json`,
+    ]);
+    expect(cpAfterConfig).toContain('"worker"');
+    const cpAfterFiles = runGitSync([
+      "-C",
+      fpRepo,
+      "ls-tree",
+      "-r",
+      "--name-only",
+      cpAfterWorkerEdit.refName,
+    ]);
+    expect(cpAfterFiles).not.toContain(".env");
+
+    // Pre-aborted AbortSignal rejects adoptWorktreeBranch without hanging
+    const abortCtrl = new AbortController();
+    abortCtrl.abort(new Error("shutdown abort"));
+    await expect(
+      worktrees.adoptWorktreeBranch({
+        repoPath: fpRepo,
+        repoId: "repo-fp",
+        baseBranch: "main",
+        winnerBranch: wtFp.branchName,
+        worktreePath: wtFp.worktreePath,
+        signal: abortCtrl.signal,
+      }),
+    ).rejects.toThrow(/shutdown abort/i);
+
+    // Normal adoption preserves worker's config.json edits while excluding untouched .env
+    const fpAdopted = await worktrees.adoptWorktreeBranch({
+      repoPath: fpRepo,
+      repoId: "repo-fp",
+      baseBranch: "main",
+      winnerBranch: wtFp.branchName,
+      winnerCheckpointRef: cpAfterWorkerEdit.refName,
+      worktreePath: wtFp.worktreePath,
+      commitMessage: "Adopt with worker config edits",
+    });
+    expect(readFileSync(join(fpRepo, "config.json"), "utf8")).toContain('"worker"');
+    const adoptedFiles = runGitSync([
+      "-C",
+      fpRepo,
+      "ls-tree",
+      "-r",
+      "--name-only",
+      fpAdopted.adoptedCommit,
+    ]);
+    expect(adoptedFiles).not.toContain(".env");
+  }, 15_000);
+
+  it("handles setup-retry overwritten artifacts, ignored-dir files, explicit refs/remotes/ targets, and baseRemoteRef start commits", async () => {
+    const { repoPath } = createTempRepo();
+    const worktreesRoot = makeTempDir("anyprojects-wt-run13-");
+    const worktrees = new GitWorktreeService();
+    const checkpoints = new GitCheckpointService();
+
+    // Finding #1: setup retry overwrites config.local (A -> B) while preserving worker edit to another artifact made before retry
+    const retryScript =
+      process.platform === "win32"
+        ? "if exist .retry-ok (echo B>config.local & exit /b 0) else (echo A>config.local & echo S1>worker-edit.local & exit /b 1)"
+        : "if [ -f .retry-ok ]; then printf 'B\\n' > config.local; exit 0; else printf 'A\\n' > config.local; printf 'S1\\n' > worker-edit.local; exit 1; fi";
+
+    const firstAttempt = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-r13",
+      worktreesRoot,
+      projectId: "proj-r13",
+      threadId: "th-r13-retry",
+      slug: "r13-retry",
+      baseBranch: "main",
+      setupScript: retryScript,
+    });
+    expect(firstAttempt.setupExitCode).toBe(1);
+    expect(readFileSync(join(firstAttempt.worktreePath, "config.local"), "utf8").trim()).toBe("A");
+
+    // Simulate worker modifying worker-edit.local between failed setup attempt 1 and retry, then trigger retry
+    writeFileSync(join(firstAttempt.worktreePath, "worker-edit.local"), "WORKER\n", "utf8");
+    writeFileSync(join(firstAttempt.worktreePath, ".retry-ok"), "1\n", "utf8");
+
+    const retryAttempt = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-r13",
+      worktreesRoot,
+      projectId: "proj-r13",
+      threadId: "th-r13-retry",
+      slug: "r13-retry",
+      baseBranch: "main",
+      setupScript: retryScript,
+    });
+    expect(retryAttempt.setupExitCode).toBe(0);
+    expect(readFileSync(join(retryAttempt.worktreePath, "config.local"), "utf8").trim()).toBe("B");
+
+    writeFileSync(join(retryAttempt.worktreePath, "app.ts"), "export const ok = true;\n", "utf8");
+    const retryCp = await checkpoints.createCheckpoint({
+      repoId: "repo-r13",
+      worktreePath: retryAttempt.worktreePath,
+      threadId: "th-r13-retry",
+      turnId: "t-r13-1",
+    });
+    const retryCpFiles = runGitSync([
+      "-C",
+      repoPath,
+      "ls-tree",
+      "-r",
+      "--name-only",
+      retryCp.refName,
+    ]);
+    expect(retryCpFiles).toContain("app.ts");
+    expect(retryCpFiles).toContain("worker-edit.local");
+    expect(retryCpFiles).not.toContain("config.local");
+
+    // Verify gitOid fingerprint is persisted in SETUP_ARTIFACTS_MARKER
+    const retryGitDir = runGitSync([
+      "-C",
+      retryAttempt.worktreePath,
+      "rev-parse",
+      "--git-dir",
+    ]).trim();
+    const retryRecords = JSON.parse(
+      readFileSync(join(retryGitDir, SETUP_ARTIFACTS_MARKER), "utf8"),
+    ) as Array<{ path: string; gitOid?: string | null }>;
+    const configRec = retryRecords.find((r) => r.path === "config.local");
+    expect(typeof configRec?.gitOid).toBe("string");
+    expect((configRec?.gitOid ?? "").length).toBeGreaterThanOrEqual(40);
+
+    // Finding #4: ignored directory enumerates individual files rather than directory path
+    writeFileSync(join(repoPath, ".gitignore"), "ignored-dir/*\n", "utf8");
+    runGitSync(["-C", repoPath, "add", ".gitignore"]);
+    runGitSync(["-C", repoPath, "commit", "-m", "ignore dir contents"]);
+    const igWt = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-r13",
+      worktreesRoot,
+      projectId: "proj-r13",
+      threadId: "th-r13-ig",
+      slug: "r13-ig",
+      baseBranch: "main",
+      setupScript:
+        process.platform === "win32"
+          ? "mkdir ignored-dir & echo tmp>ignored-dir\\tmp.txt"
+          : "mkdir -p ignored-dir && printf 'tmp\\n' > ignored-dir/tmp.txt",
+    });
+    expect(igWt.setupExitCode).toBe(0);
+    writeFileSync(
+      join(igWt.worktreePath, ".gitignore"),
+      "ignored-dir/*\n!ignored-dir/feature.ts\n",
+    );
+    writeFileSync(join(igWt.worktreePath, "ignored-dir", "feature.ts"), "export const f = 1;\n");
+    const igCp = await checkpoints.createCheckpoint({
+      repoId: "repo-r13",
+      worktreePath: igWt.worktreePath,
+      threadId: "th-r13-ig",
+      turnId: "t-r13-ig-1",
+    });
+    const igCpFiles = runGitSync(["-C", repoPath, "ls-tree", "-r", "--name-only", igCp.refName]);
+    expect(igCpFiles).toContain("ignored-dir/feature.ts");
+    expect(igCpFiles).not.toContain("ignored-dir/tmp.txt");
+
+    // Findings #3 & #7: explicit refs/remotes/... resolves directly without double prefix, and createWorktree honors baseRemoteRef without fromCommit
+    const upstreamBare = makeTempDir("anyprojects-upstream-r13-");
+    runGitSync(["init", "--bare", upstreamBare]);
+    runGitSync(["-C", repoPath, "checkout", "-q", "-b", "release"]);
+    writeFileSync(join(repoPath, "release.txt"), "release commit\n", "utf8");
+    runGitSync(["-C", repoPath, "add", "release.txt"]);
+    runGitSync(["-C", repoPath, "commit", "-m", "release commit"]);
+    const releaseCommit = runGitSync(["-C", repoPath, "rev-parse", "HEAD"]).trim();
+    runGitSync(["-C", repoPath, "remote", "add", "upstream", upstreamBare]);
+    runGitSync(["-C", repoPath, "push", "upstream", "release"]);
+    runGitSync(["-C", repoPath, "checkout", "-q", "main"]);
+    runGitSync(["-C", repoPath, "branch", "-D", "release"]);
+    runGitSync(["-C", repoPath, "fetch", "upstream"]);
+
+    const resolvedExplicitRemote = await worktrees.resolveBranchStartTarget(
+      repoPath,
+      "refs/remotes/upstream/release",
+    );
+    expect(resolvedExplicitRemote).toEqual({
+      commit: releaseCommit,
+      baseBranch: "release",
+      remoteTrackingRef: "refs/remotes/upstream/release",
+    });
+
+    const remoteWt = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-r13",
+      worktreesRoot,
+      projectId: "proj-r13",
+      threadId: "th-r13-remote",
+      slug: "r13-remote",
+      baseBranch: "main",
+      baseRemoteRef: "refs/remotes/upstream/release",
+    });
+    expect(remoteWt.baseCommit).toBe(releaseCommit);
+    expect(remoteWt.baseBranch).toBe("release");
+    expect(remoteWt.baseRemoteRef).toBe("refs/remotes/upstream/release");
+    expect(runGitSync(["-C", remoteWt.worktreePath, "rev-parse", "HEAD"]).trim()).toBe(
+      releaseCommit,
+    );
+
+    // Run-14 Finding #16: replacing untracked setup file `config` with directory `config/feature.ts` preserves `config/feature.ts` across checkpoint & adopt
+    const replaceDirWt = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-r13",
+      worktreesRoot,
+      projectId: "proj-r13",
+      threadId: "th-r14-dir",
+      slug: "r14-dir",
+      baseBranch: "main",
+      setupScript:
+        process.platform === "win32" ? "echo setup-cfg>config" : "printf 'setup-cfg\\n' > config",
+    });
+    expect(replaceDirWt.setupExitCode).toBe(0);
+    unlinkSync(join(replaceDirWt.worktreePath, "config"));
+    mkdirSync(join(replaceDirWt.worktreePath, "config"), { recursive: true });
+    writeFileSync(
+      join(replaceDirWt.worktreePath, "config", "feature.ts"),
+      "export const cfgDir = true;\n",
+      "utf8",
+    );
+    const replaceDirCp = await checkpoints.createCheckpoint({
+      repoId: "repo-r13",
+      worktreePath: replaceDirWt.worktreePath,
+      threadId: "th-r14-dir",
+      turnId: "t-r14-dir-1",
+    });
+    expect(
+      runGitSync(["-C", repoPath, "ls-tree", "-r", "--name-only", replaceDirCp.refName]),
+    ).toContain("config/feature.ts");
+    const adoptedDirRes = await worktrees.adoptWorktreeBranch({
+      repoPath,
+      repoId: "repo-r13",
+      baseBranch: "main",
+      winnerBranch: replaceDirWt.branchName,
+      winnerCheckpointRef: replaceDirCp.refName,
+      worktreePath: replaceDirWt.worktreePath,
+      commitMessage: "Adopt config dir replacement",
+    });
+    expect(
+      runGitSync(["-C", repoPath, "ls-tree", "-r", "--name-only", adoptedDirRes.adoptedCommit]),
+    ).toContain("config/feature.ts");
+
+    // Run-14 Finding #2: record with `gitOid: null` falls back to `sha256` comparison and still excludes unchanged `.env`
+    const nullOidWt = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-r13",
+      worktreesRoot,
+      projectId: "proj-r13",
+      threadId: "th-r14-nulloid",
+      slug: "r14-nulloid",
+      baseBranch: "main",
+      setupScript: process.platform === "win32" ? "echo KEEP=1>.env" : "printf 'KEEP=1\\n' > .env",
+    });
+    const nullOidGitDir = runGitSync([
+      "-C",
+      nullOidWt.worktreePath,
+      "rev-parse",
+      "--git-dir",
+    ]).trim();
+    const existingMarker = JSON.parse(
+      readFileSync(join(nullOidGitDir, SETUP_ARTIFACTS_MARKER), "utf8"),
+    ) as Array<{ path: string; sha256?: string | null; gitOid?: string | null }>;
+    writeFileSync(
+      join(nullOidGitDir, SETUP_ARTIFACTS_MARKER),
+      JSON.stringify(existingMarker.map((r) => ({ path: r.path, sha256: r.sha256, gitOid: null }))),
+      "utf8",
+    );
+    writeFileSync(join(nullOidWt.worktreePath, "real.ts"), "export const x = 1;\n", "utf8");
+    const nullOidCp = await checkpoints.createCheckpoint({
+      repoId: "repo-r13",
+      worktreePath: nullOidWt.worktreePath,
+      threadId: "th-r14-nulloid",
+      turnId: "t-r14-nulloid-1",
+    });
+    const nullOidCpFiles = runGitSync([
+      "-C",
+      repoPath,
+      "ls-tree",
+      "-r",
+      "--name-only",
+      nullOidCp.refName,
+    ]);
+    expect(nullOidCpFiles).toContain("real.ts");
+    expect(nullOidCpFiles).not.toContain(".env");
+
+    // Run-15 Finding #9: baseBranch="HEAD" resolves cleanly for Coordinator read-only worktree
+    const headResolved = await worktrees.resolveBranchStartTarget(repoPath, "HEAD");
+    expect(headResolved.commit).toMatch(/^[0-9a-f]{40}$/);
+    const roHeadWt = await worktrees.createCoordinatorReadOnlyWorktree({
+      repoPath,
+      repoId: "repo-r13",
+      worktreesRoot,
+      projectId: "proj-r13",
+      threadId: "coord-head-test",
+      baseBranch: "HEAD",
+    });
+    expect(roHeadWt.baseCommit).toBe(headResolved.commit);
+
+    // Run-15 Finding #6: adoptWorktreeBranch honors explicit baseRemoteRef over local branch when behind, and rejects if diverged
+    runGitSync(["-C", repoPath, "checkout", "-q", "main"]);
+    const upstreamDivBare = makeTempDir("anyprojects-upstream-div-");
+    runGitSync(["init", "--bare", upstreamDivBare]);
+    runGitSync(["-C", repoPath, "remote", "add", "upstream-adopt", upstreamDivBare]);
+    runGitSync(["-C", repoPath, "checkout", "-q", "-b", "topic-ahead"]);
+    writeFileSync(join(repoPath, "ahead.txt"), "ahead on upstream\n", "utf8");
+    runGitSync(["-C", repoPath, "add", "ahead.txt"]);
+    runGitSync(["-C", repoPath, "commit", "-m", "upstream ahead"]);
+    const upstreamAheadCommit = runGitSync(["-C", repoPath, "rev-parse", "HEAD"]).trim();
+    runGitSync(["-C", repoPath, "push", "upstream-adopt", "topic-ahead:refs/heads/main"]);
+    runGitSync(["-C", repoPath, "checkout", "-q", "main"]);
+    runGitSync(["-C", repoPath, "branch", "-D", "topic-ahead"]);
+    runGitSync(["-C", repoPath, "fetch", "upstream-adopt"]);
+
+    const adoptFromRemoteWt = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-r13",
+      worktreesRoot,
+      projectId: "proj-r13",
+      threadId: "th-r15-adopt-rem",
+      slug: "r15-adopt-rem",
+      baseBranch: "main",
+      baseRemoteRef: "refs/remotes/upstream-adopt/main",
+    });
+    expect(adoptFromRemoteWt.baseCommit).toBe(upstreamAheadCommit);
+    writeFileSync(join(adoptFromRemoteWt.worktreePath, "rem-win.txt"), "winner\n", "utf8");
+    const adoptedRemRes = await worktrees.adoptWorktreeBranch({
+      repoPath,
+      repoId: "repo-r13",
+      baseBranch: "main",
+      baseRemoteRef: "refs/remotes/upstream-adopt/main",
+      winnerBranch: adoptFromRemoteWt.branchName,
+      worktreePath: adoptFromRemoteWt.worktreePath,
+      commitMessage: "Adopt onto upstream-adopt/main",
+    });
+    expect(
+      runGitSync(["-C", repoPath, "ls-tree", "-r", "--name-only", adoptedRemRes.adoptedCommit]),
+    ).toContain("rem-win.txt");
+
+    // Now advance local main so it diverges from refs/remotes/upstream-adopt/main and expect clean rejection
+    writeFileSync(join(repoPath, "local-diverge.txt"), "diverge\n", "utf8");
+    runGitSync(["-C", repoPath, "add", "local-diverge.txt"]);
+    runGitSync(["-C", repoPath, "commit", "-m", "local diverged"]);
+    const divWt = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-r13",
+      worktreesRoot,
+      projectId: "proj-r13",
+      threadId: "th-r15-adopt-div",
+      slug: "r15-adopt-div",
+      baseBranch: "main",
+      baseRemoteRef: "refs/remotes/upstream-adopt/main",
+    });
+    writeFileSync(join(divWt.worktreePath, "div-win.txt"), "win\n", "utf8");
+    await expect(
+      worktrees.adoptWorktreeBranch({
+        repoPath,
+        repoId: "repo-r13",
+        baseBranch: "main",
+        baseRemoteRef: "refs/remotes/upstream-adopt/main",
+        winnerBranch: divWt.branchName,
+        worktreePath: divWt.worktreePath,
+        commitMessage: "Must fail diverged",
+      }),
+    ).rejects.toThrow(/diverged from or is ahead of explicit baseRemoteRef/i);
+  }, 15_000);
+
+  it("handles Run-16 and Run-17 git mode, symbolic HEAD, and live diff regressions", async () => {
+    const { repoPath } = createTempRepo();
+    const worktreesRoot = makeTempDir("anyprojects-wt-r16r17-");
+    const worktrees = new GitWorktreeService();
+    const checkpoints = new GitCheckpointService();
+
+    // Run-16 Finding #4: worker chmod +x on setup-created script is preserved in checkpoint & adoption
+    if (process.platform !== "win32") {
+      const modeWt = await worktrees.createWorktree({
+        repoPath,
+        repoId: "repo-r16",
+        worktreesRoot,
+        projectId: "proj-r16",
+        threadId: "th-r16-mode",
+        slug: "r16-mode",
+        baseBranch: "main",
+        setupScript: "printf '#!/bin/sh\\necho ok\\n' > run-tool.sh && chmod 644 run-tool.sh",
+      });
+      chmodSync(join(modeWt.worktreePath, "run-tool.sh"), 0o755);
+      const modeCp = await checkpoints.createCheckpoint({
+        repoId: "repo-r16",
+        worktreePath: modeWt.worktreePath,
+        threadId: "th-r16-mode",
+        turnId: "turn-r16-mode",
+      });
+      expect(modeCp.commitSha.length).toBeGreaterThan(0);
+      const cpModeLine = runGitSync([
+        "-C",
+        repoPath,
+        "ls-tree",
+        modeCp.refName,
+        "--",
+        "run-tool.sh",
+      ]).trim();
+      expect(cpModeLine.startsWith("100755 blob ")).toBe(true);
+    }
+
+    // Run-17 Finding #1: resolveBranchStartTarget resolves symbolic refs/remotes/origin/HEAD -> main
+    const originBare = makeTempDir("anyprojects-origin-sym-");
+    runGitSync(["init", "--bare", originBare]);
+    runGitSync(["-C", repoPath, "remote", "add", "origin", originBare]);
+    runGitSync(["-C", repoPath, "push", "-u", "origin", "main"]);
+    runGitSync(["-C", repoPath, "fetch", "origin"]);
+    runGitSync([
+      "-C",
+      repoPath,
+      "symbolic-ref",
+      "refs/remotes/origin/HEAD",
+      "refs/remotes/origin/main",
+    ]);
+    const resolvedFullHead = await worktrees.resolveBranchStartTarget(
+      repoPath,
+      "refs/remotes/origin/HEAD",
+    );
+    expect(resolvedFullHead.baseBranch).toBe("main");
+    expect(resolvedFullHead.remoteTrackingRef).toBe("refs/remotes/origin/main");
+    const resolvedShortHead = await worktrees.resolveBranchStartTarget(repoPath, "origin/HEAD");
+    expect(resolvedShortHead.baseBranch).toBe("main");
+    expect(resolvedShortHead.remoteTrackingRef).toBe("refs/remotes/origin/main");
+
+    // Run-17 Finding #4 & Unverified #1: extractDiff reflects live worktree additions (excluding setup artifacts) AND reverted checkpoints without resurrecting them on adopt
+    const liveWt = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-r16",
+      worktreesRoot,
+      projectId: "proj-r16",
+      threadId: "th-r17-live-diff",
+      slug: "r17-live-diff",
+      baseBranch: "main",
+      setupScript: "printf 'SECRET=1\\n' > .env.r17",
+    });
+    writeFileSync(join(liveWt.worktreePath, "reverted.txt"), "temporary work\n", "utf8");
+    const cpWithReverted = await checkpoints.createCheckpoint({
+      repoId: "repo-r16",
+      worktreePath: liveWt.worktreePath,
+      threadId: "th-r17-live-diff",
+      turnId: "turn-r17-1",
+    });
+    // Revert reverted.txt in the live worktree and add a new uncommitted file post-cp.txt
+    unlinkSync(join(liveWt.worktreePath, "reverted.txt"));
+    writeFileSync(join(liveWt.worktreePath, "post-cp.txt"), "uncommitted new file\n", "utf8");
+
+    const liveDiff = await worktrees.extractDiff({
+      repoPath,
+      repoId: "repo-r16",
+      worktreePath: liveWt.worktreePath,
+      threadId: "th-r17-live-diff",
+      baseCommit: liveWt.baseCommit,
+      headRef: cpWithReverted.refName,
+    });
+    const liveDiffPaths = liveDiff.files.map((f) => f.path);
+    expect(liveDiffPaths).toContain("post-cp.txt");
+    expect(liveDiffPaths).not.toContain("reverted.txt");
+    expect(liveDiffPaths).not.toContain(".env.r17");
+
+    // Now remove post-cp.txt so live worktree cleanly matches winnerBranchCommit (with reverted.txt reverted)
+    unlinkSync(join(liveWt.worktreePath, "post-cp.txt"));
+    const revertedDiff = await worktrees.extractDiff({
+      repoPath,
+      repoId: "repo-r16",
+      worktreePath: liveWt.worktreePath,
+      threadId: "th-r17-live-diff",
+      baseCommit: liveWt.baseCommit,
+      headRef: cpWithReverted.refName,
+    });
+    expect(revertedDiff.files).toHaveLength(0);
+
+    const adoptedReverted = await worktrees.adoptWorktreeBranch({
+      repoPath,
+      repoId: "repo-r16",
+      baseBranch: "main",
+      winnerBranch: liveWt.branchName,
+      winnerCheckpointRef: cpWithReverted.refName,
+      worktreePath: liveWt.worktreePath,
+      commitMessage: "Do not resurrect reverted checkpoint",
+    });
+    const adoptedRevertedTree = runGitSync([
+      "-C",
+      repoPath,
+      "ls-tree",
+      "-r",
+      "--name-only",
+      adoptedReverted.adoptedCommit,
+    ]);
+    expect(adoptedRevertedTree).not.toContain("reverted.txt");
+
+    // Run-18 Finding #2: createWorktree (new + reuse) resolves symbolic baseRemoteRef refs/remotes/origin/HEAD -> refs/remotes/origin/main
+    const symNewWt = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-r16",
+      worktreesRoot,
+      projectId: "proj-r16",
+      threadId: "th-r18-sym",
+      slug: "r18-sym",
+      baseBranch: "main",
+      baseRemoteRef: "refs/remotes/origin/HEAD",
+    });
+    expect(symNewWt.baseBranch).toBe("main");
+    expect(symNewWt.baseRemoteRef).toBe("refs/remotes/origin/main");
+    const symReuseWt = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-r16",
+      worktreesRoot,
+      projectId: "proj-r16",
+      threadId: "th-r18-sym",
+      slug: "r18-sym",
+      baseBranch: "main",
+      baseRemoteRef: "refs/remotes/origin/HEAD",
+    });
+    expect(symReuseWt.alreadyExisted).toBe(true);
+    expect(symReuseWt.baseBranch).toBe("main");
+    expect(symReuseWt.baseRemoteRef).toBe("refs/remotes/origin/main");
+
+    // Run-18 Finding #4: setup deleting tracked config/default.json while worker creates regular file `config` keeps `config` in checkpoint
+    mkdirSync(join(repoPath, "config"), { recursive: true });
+    writeFileSync(join(repoPath, "config/default.json"), '{"env":"prod"}\n', "utf8");
+    runGitSync(["-C", repoPath, "add", "config/default.json"]);
+    runGitSync(["-C", repoPath, "commit", "-m", "track config/default.json"]);
+    const ancWt = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-r16",
+      worktreesRoot,
+      projectId: "proj-r16",
+      threadId: "th-r18-anc",
+      slug: "r18-anc",
+      baseBranch: "main",
+      setupScript: process.platform === "win32" ? "rmdir /s /q config" : "rm -rf config",
+    });
+    expect(ancWt.setupExitCode).toBe(0);
+    writeFileSync(join(ancWt.worktreePath, "config"), "worker-regular-file\n", "utf8");
+    const ancCp = await checkpoints.createCheckpoint({
+      repoId: "repo-r16",
+      worktreePath: ancWt.worktreePath,
+      threadId: "th-r18-anc",
+      turnId: "turn-r18-anc",
+    });
+    const ancTree = runGitSync(["-C", repoPath, "ls-tree", ancCp.refName, "--", "config"]).trim();
+    expect(ancTree.startsWith("100644 blob ")).toBe(true);
+
+    // Run-18 Finding #5: setup artifacts with group exec 0o670 (no owner exec) and core.filemode=false remain excluded
+    if (process.platform !== "win32") {
+      const grpWt = await worktrees.createWorktree({
+        repoPath,
+        repoId: "repo-r16",
+        worktreesRoot,
+        projectId: "proj-r16",
+        threadId: "th-r18-grpexec",
+        slug: "r18-grpexec",
+        baseBranch: "main",
+        setupScript: "printf 'KEY=1\\n' > .env.grpexec && chmod 0670 .env.grpexec",
+      });
+      writeFileSync(join(grpWt.worktreePath, "real-edit.txt"), "worker edit\n", "utf8");
+      const grpCp = await checkpoints.createCheckpoint({
+        repoId: "repo-r16",
+        worktreePath: grpWt.worktreePath,
+        threadId: "th-r18-grpexec",
+        turnId: "turn-r18-grp",
+      });
+      const grpFiles = runGitSync(["-C", repoPath, "ls-tree", "-r", "--name-only", grpCp.refName]);
+      expect(grpFiles).toContain("real-edit.txt");
+      expect(grpFiles).not.toContain(".env.grpexec");
+
+      const fmDir = createTempRepo().repoPath;
+      runGitSync(["-C", fmDir, "config", "core.filemode", "false"]);
+      const fmWtRoot = makeTempDir("anyprojects-wt-r18-fm-");
+      const fmWt = await worktrees.createWorktree({
+        repoPath: fmDir,
+        repoId: "repo-r18-fm",
+        worktreesRoot: fmWtRoot,
+        projectId: "proj-r18-fm",
+        threadId: "th-r18-fm",
+        slug: "r18-fm",
+        baseBranch: "main",
+        setupScript: "printf '#!/bin/sh\\necho hi\\n' > setup-exec.sh && chmod 0755 setup-exec.sh",
+      });
+      writeFileSync(join(fmWt.worktreePath, "worker-fm.txt"), "ok\n", "utf8");
+      const fmCp = await checkpoints.createCheckpoint({
+        repoId: "repo-r18-fm",
+        worktreePath: fmWt.worktreePath,
+        threadId: "th-r18-fm",
+        turnId: "turn-r18-fm",
+      });
+      const fmFiles = runGitSync(["-C", fmDir, "ls-tree", "-r", "--name-only", fmCp.refName]);
+      expect(fmFiles).toContain("worker-fm.txt");
+      expect(fmFiles).not.toContain("setup-exec.sh");
+    }
+  }, 15_000);
+
+  it("protects main/attached worktrees in inspectAndRevertDirtyWorktree, persists adoptionId receipts, and restores tracked files replaced by setup dirs", async () => {
+    const worktrees = new GitWorktreeService();
+    const checkpoints = new GitCheckpointService();
+
+    // Run-19 Finding #4: inspectAndRevertDirtyWorktree refuses main repo and attached branch worktree
+    const { repoPath: mainRepo } = createTempRepo();
+    writeFileSync(join(mainRepo, "README.md"), "user dirty edit\n", "utf8");
+    writeFileSync(join(mainRepo, "user-untracked.txt"), "keep me\n", "utf8");
+    await expect(worktrees.inspectAndRevertDirtyWorktree(mainRepo)).rejects.toThrow(
+      /non-detached or main-repo worktree/i,
+    );
+    expect(readFileSync(join(mainRepo, "README.md"), "utf8")).toBe("user dirty edit\n");
+    expect(readFileSync(join(mainRepo, "user-untracked.txt"), "utf8")).toBe("keep me\n");
+
+    const { repoPath: coordRepo } = createTempRepo();
+    const wtRoot = makeTempDir("anyprojects-wt-r19-");
+    const workerWt = await worktrees.createWorktree({
+      repoPath: coordRepo,
+      repoId: "repo-r19-guard",
+      worktreesRoot: wtRoot,
+      projectId: "proj-r19-guard",
+      threadId: "th-r19-worker",
+      slug: "attached-worker",
+      baseBranch: "main",
+    });
+    writeFileSync(join(workerWt.worktreePath, "worker-draft.txt"), "keep worker work\n", "utf8");
+    await expect(worktrees.inspectAndRevertDirtyWorktree(workerWt.worktreePath)).rejects.toThrow(
+      /non-detached or main-repo worktree/i,
+    );
+    expect(existsSync(join(workerWt.worktreePath, "worker-draft.txt"))).toBe(true);
+
+    const coordRo = await worktrees.createCoordinatorReadOnlyWorktree({
+      repoPath: coordRepo,
+      repoId: "repo-r19-guard",
+      worktreesRoot: wtRoot,
+      projectId: "proj-r19-guard",
+      threadId: "th-r19-coord",
+      baseBranch: "main",
+    });
+    writeFileSync(join(coordRo.worktreePath, "coord-leak.txt"), "revert me\n", "utf8");
+    const roCheck = await worktrees.inspectAndRevertDirtyWorktree(coordRo.worktreePath);
+    expect(roCheck.dirty).toBe(true);
+    expect(roCheck.reverted).toBe(true);
+    expect(existsSync(join(coordRo.worktreePath, "coord-leak.txt"))).toBe(false);
+
+    // Run-19 Finding #7: adoptionId receipt allows idempotent retry when local base is ahead of explicit baseRemoteRef
+    const bareOrigin = makeTempDir("anyprojects-r19-origin-");
+    runGitSync(["init", "--bare", bareOrigin]);
+    const { repoPath: adoptRepo } = createTempRepo();
+    runGitSync(["-C", adoptRepo, "remote", "add", "origin", bareOrigin]);
+    runGitSync(["-C", adoptRepo, "push", "-u", "origin", "main"]);
+    const adoptWtRoot = makeTempDir("anyprojects-wt-r19-adopt-");
+    const winWt = await worktrees.createWorktree({
+      repoPath: adoptRepo,
+      repoId: "repo-r19-adopt",
+      worktreesRoot: adoptWtRoot,
+      projectId: "proj-r19-adopt",
+      threadId: "th-r19-win",
+      slug: "win-r19",
+      baseBranch: "main",
+      baseRemoteRef: "refs/remotes/origin/main",
+    });
+    writeFileSync(join(winWt.worktreePath, "winner-r19.txt"), "winner change\n", "utf8");
+    const firstAdopt = await worktrees.adoptWorktreeBranch({
+      adoptionId: "cmd-r19-adopt-1",
+      repoPath: adoptRepo,
+      repoId: "repo-r19-adopt",
+      baseBranch: "main",
+      baseRemoteRef: "refs/remotes/origin/main",
+      winnerBranch: winWt.branchName,
+      worktreePath: winWt.worktreePath,
+      commitMessage: "Adopt r19 winner",
+    });
+    const retrySameId = await worktrees.adoptWorktreeBranch({
+      adoptionId: "cmd-r19-adopt-1",
+      repoPath: adoptRepo,
+      repoId: "repo-r19-adopt",
+      baseBranch: "main",
+      baseRemoteRef: "refs/remotes/origin/main",
+      winnerBranch: winWt.branchName,
+      worktreePath: winWt.worktreePath,
+      commitMessage: "Adopt r19 winner",
+    });
+    expect(retrySameId.adoptedCommit).toBe(firstAdopt.adoptedCommit);
+    await expect(
+      worktrees.adoptWorktreeBranch({
+        adoptionId: "cmd-r19-adopt-different",
+        repoPath: adoptRepo,
+        repoId: "repo-r19-adopt",
+        baseBranch: "main",
+        baseRemoteRef: "refs/remotes/origin/main",
+        winnerBranch: winWt.branchName,
+        worktreePath: winWt.worktreePath,
+        commitMessage: "Should reject different adoptionId while main is ahead of origin/main",
+      }),
+    ).rejects.toThrow(/diverged from or is ahead of explicit baseRemoteRef/);
+
+    // Run-20 Finding #3: write-ahead pending receipt reconciles after successful push AND unpushed pending never short-circuits
+    const adoptDigest = createHash("sha256").update("cmd-r19-adopt-1").digest("hex");
+    const adoptReceiptFile = join(
+      adoptRepo,
+      ".git",
+      "anyprojects",
+      "adoptions",
+      `${adoptDigest}.json`,
+    );
+    const savedReceipt = JSON.parse(readFileSync(adoptReceiptFile, "utf8")) as Record<
+      string,
+      unknown
+    >;
+    expect(savedReceipt.status).toBe("committed");
+    const preAdoptMain = runGitSync([
+      "-C",
+      adoptRepo,
+      "rev-parse",
+      "refs/remotes/origin/main",
+    ]).trim();
+    writeFileSync(
+      adoptReceiptFile,
+      JSON.stringify({
+        ...savedReceipt,
+        status: "pending",
+        previousBaseCommit: preAdoptMain,
+      }),
+      "utf8",
+    );
+    const retryFromPending = await worktrees.adoptWorktreeBranch({
+      adoptionId: "cmd-r19-adopt-1",
+      repoPath: adoptRepo,
+      repoId: "repo-r19-adopt",
+      baseBranch: "main",
+      baseRemoteRef: "refs/remotes/origin/main",
+      winnerBranch: winWt.branchName,
+      worktreePath: winWt.worktreePath,
+      commitMessage: "Retry from pending intent after push completed",
+    });
+    expect(retryFromPending.adoptedCommit).toBe(firstAdopt.adoptedCommit);
+    expect(
+      (JSON.parse(readFileSync(adoptReceiptFile, "utf8")) as Record<string, unknown>).status,
+    ).toBe("committed");
+
+    const { repoPath: unpushedRepo } = createTempRepo();
+    const unpushedPreMain = runGitSync(["-C", unpushedRepo, "rev-parse", "refs/heads/main"]).trim();
+    const unpushedWtRoot = makeTempDir("anyprojects-wt-r20-unpushed-");
+    const unpushedWt = await worktrees.createWorktree({
+      repoPath: unpushedRepo,
+      repoId: "repo-r20-unpushed",
+      worktreesRoot: unpushedWtRoot,
+      projectId: "proj-r20-unpushed",
+      threadId: "th-r20-unpushed",
+      slug: "unpushed",
+      baseBranch: "main",
+    });
+    writeFileSync(join(unpushedWt.worktreePath, "real-win.txt"), "winner\n", "utf8");
+    const unpushedDigest = createHash("sha256").update("cmd-r20-unpushed").digest("hex");
+    const unpushedReceiptFile = join(
+      unpushedRepo,
+      ".git",
+      "anyprojects",
+      "adoptions",
+      `${unpushedDigest}.json`,
+    );
+    mkdirSync(join(unpushedRepo, ".git", "anyprojects", "adoptions"), { recursive: true });
+    writeFileSync(
+      unpushedReceiptFile,
+      JSON.stringify({
+        adoptionId: "cmd-r20-unpushed",
+        baseBranch: "main",
+        winnerBranch: unpushedWt.branchName,
+        status: "pending",
+        previousBaseCommit: unpushedPreMain,
+        adoptedCommit: unpushedPreMain,
+        mergedIntoBranch: "main",
+        fastForward: false,
+        committedWorktreeChanges: false,
+      }),
+      "utf8",
+    );
+    const unpushedAdopted = await worktrees.adoptWorktreeBranch({
+      adoptionId: "cmd-r20-unpushed",
+      repoPath: unpushedRepo,
+      repoId: "repo-r20-unpushed",
+      baseBranch: "main",
+      winnerBranch: unpushedWt.branchName,
+      worktreePath: unpushedWt.worktreePath,
+      commitMessage: "Must not short-circuit on unpushed pending receipt",
+    });
+    expect(unpushedAdopted.adoptedCommit).not.toBe(unpushedPreMain);
+
+    // Run-20 Finding #7: adoptWorktreeBranch rejects staged-vs-working-tree mismatch and D + ?? before git add -A
+    const divWtRoot = makeTempDir("anyprojects-wt-r20-div-");
+    const divWt = await worktrees.createWorktree({
+      repoPath: adoptRepo,
+      repoId: "repo-r19-adopt",
+      worktreesRoot: divWtRoot,
+      projectId: "proj-r19-adopt",
+      threadId: "th-r20-div",
+      slug: "div-adopt",
+      baseBranch: "main",
+    });
+    const origShared = readFileSync(join(divWt.worktreePath, "shared.txt"), "utf8");
+    writeFileSync(join(divWt.worktreePath, "shared.txt"), "staged B\n", "utf8");
+    runGitSync(["-C", divWt.worktreePath, "add", "shared.txt"]);
+    writeFileSync(join(divWt.worktreePath, "shared.txt"), origShared, "utf8");
+    await expect(
+      worktrees.adoptWorktreeBranch({
+        repoPath: adoptRepo,
+        repoId: "repo-r19-adopt",
+        baseBranch: "main",
+        winnerBranch: divWt.branchName,
+        worktreePath: divWt.worktreePath,
+        commitMessage: "Should reject staged mismatch",
+      }),
+    ).rejects.toThrow(/staged index changes differ from the working tree/i);
+
+    runGitSync(["-C", divWt.worktreePath, "reset", "--hard", "HEAD"]);
+    runGitSync(["-C", divWt.worktreePath, "rm", "--cached", "shared.txt"]);
+    writeFileSync(join(divWt.worktreePath, "shared.txt"), "recreated\n", "utf8");
+    await expect(
+      worktrees.adoptWorktreeBranch({
+        repoPath: adoptRepo,
+        repoId: "repo-r19-adopt",
+        baseBranch: "main",
+        winnerBranch: divWt.branchName,
+        worktreePath: divWt.worktreePath,
+        commitMessage: "Should reject D + ?? mismatch",
+      }),
+    ).rejects.toThrow(/staged index changes differ from the working tree/i);
+
+    // Run-19 Finding #8: setup replacing tracked `config` file with `config/generated.json` restores `config` on checkpoint
+    const { repoPath: dfRepo } = createTempRepo();
+    writeFileSync(join(dfRepo, "config"), "tracked-config=1\n", "utf8");
+    runGitSync(["-C", dfRepo, "add", "config"]);
+    runGitSync(["-C", dfRepo, "commit", "-m", "add tracked config file"]);
+    const dfWtRoot = makeTempDir("anyprojects-wt-r19-df-");
+    const dfWt = await worktrees.createWorktree({
+      repoPath: dfRepo,
+      repoId: "repo-r19-df",
+      worktreesRoot: dfWtRoot,
+      projectId: "proj-r19-df",
+      threadId: "th-r19-df",
+      slug: "r19-df",
+      baseBranch: "main",
+      setupScript:
+        process.platform === "win32"
+          ? "del /f /q config && mkdir config && echo {} > config\\generated.json"
+          : 'rm -f config && mkdir -p config && printf "{}\\n" > config/generated.json',
+    });
+    expect(dfWt.setupExitCode).toBe(0);
+    writeFileSync(join(dfWt.worktreePath, "feature.txt"), "real edit\n", "utf8");
+    const dfCp = await checkpoints.createCheckpoint({
+      repoId: "repo-r19-df",
+      worktreePath: dfWt.worktreePath,
+      threadId: "th-r19-df",
+      turnId: "turn-r19-df",
+    });
+    const dfFiles = runGitSync(["-C", dfRepo, "ls-tree", "-r", "--name-only", dfCp.refName])
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    expect(dfFiles).toContain("feature.txt");
+    expect(dfFiles).toContain("config");
+    expect(dfFiles).not.toContain("config/generated.json");
+
+    // Run-21 Finding #3: computeFileFingerprint streams large multi-chunk files identically to buffered SHA-256
+    const largeFile = join(wtRoot, "multi-chunk-artifact.bin");
+    const largePayload = Buffer.alloc(300 * 1024, 0x61);
+    writeFileSync(largeFile, largePayload);
+    const expectedDigest = createHash("sha256").update(largePayload).digest("hex");
+    await expect(computeFileFingerprint(largeFile)).resolves.toBe(expectedDigest);
+  }, 20_000);
 });

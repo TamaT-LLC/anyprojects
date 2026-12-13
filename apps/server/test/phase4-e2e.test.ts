@@ -13,7 +13,16 @@ import { EngineSpawnStagger } from "@anyprojects/acp-adapters";
 import type { ClientFrame, EngineId, ServerFrame } from "@anyprojects/contracts";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
+import { createIsolatedGitEnv } from "../src/git/index.js";
+import { OrchestratorError } from "../src/orchestrator/state-machine.js";
 import { type AnyProjectsServerHandle, startAnyProjectsServer } from "../src/server.js";
+
+function runGitSync(args: readonly string[]): string {
+  return execFileSync("git", args, {
+    encoding: "utf8",
+    env: createIsolatedGitEnv(),
+  });
+}
 
 const tempDirs: string[] = [];
 const activeServers: AnyProjectsServerHandle[] = [];
@@ -26,13 +35,13 @@ function makeTempDir(prefix: string): string {
 
 function createTempGitRepo(baseDir: string): string {
   const repoPath = join(baseDir, "repo");
-  execFileSync("git", ["init", "-b", "main", repoPath]);
-  execFileSync("git", ["-C", repoPath, "config", "user.name", "Phase4 Test"]);
-  execFileSync("git", ["-C", repoPath, "config", "user.email", "phase4@anyprojects.local"]);
+  runGitSync(["init", "-b", "main", repoPath]);
+  runGitSync(["-C", repoPath, "config", "user.name", "Phase4 Test"]);
+  runGitSync(["-C", repoPath, "config", "user.email", "phase4@anyprojects.local"]);
   writeFileSync(join(repoPath, "README.md"), "phase4 baseline\n", "utf8");
   writeFileSync(join(repoPath, ".env.example"), "API_MODE=test\n", "utf8");
-  execFileSync("git", ["-C", repoPath, "add", "."]);
-  execFileSync("git", ["-C", repoPath, "commit", "-m", "init"]);
+  runGitSync(["-C", repoPath, "add", "."]);
+  runGitSync(["-C", repoPath, "commit", "-m", "init"]);
   return repoPath;
 }
 
@@ -260,17 +269,25 @@ rl.on("line", (line) => {
       return;
     }
 
-    const writeMatch = promptText.match(/WRITE_FILE:([A-Za-z0-9._-]+):([A-Za-z0-9._-]+)/);
+    const requestSeparator = "\\n\\n---\\n\\n";
+    const currentRequestText = promptText.includes(requestSeparator)
+      ? promptText.slice(promptText.lastIndexOf(requestSeparator) + requestSeparator.length)
+      : promptText;
+
+    const writeMatch = currentRequestText.match(/WRITE_FILE:([A-Za-z0-9._-]+):([A-Za-z0-9._-]+)/);
     if (writeMatch) {
       const fileName = writeMatch[1].replace("ENGINE", ENGINE);
       const body = writeMatch[2].replace("ENGINE", ENGINE);
       writeFileSync(join(process.cwd(), fileName), body + "\\n", "utf8");
     }
 
-    if (promptText.includes("READONLY_PROBE") || promptText.includes("PERM_BEFORE_END")) {
+    if (
+      promptText.includes("READONLY_PROBE") ||
+      currentRequestText.includes("PERM_BEFORE_END")
+    ) {
       const reqId = "perm-" + (permSeq++);
       pendingPerms.set(reqId, (res) => {
-        log({ event: "permission_outcome", decision: res });
+        log({ event: "permission_outcome", sessionId: activeSessionId, decision: res });
         send({
           jsonrpc: "2.0",
           method: "session/update",
@@ -287,7 +304,14 @@ rl.on("line", (line) => {
         method: "session/request_permission",
         params: {
           sessionId: activeSessionId,
-          toolCall: { toolCallId: "tc-edit-1", title: "Edit file", kind: "edit", rawInput: { path: "README.md" } },
+          toolCall: {
+            toolCallId: "tc-edit-1",
+            title: currentRequestText.includes("PERM_BEFORE_END") ? "Run command" : "Edit file",
+            kind: currentRequestText.includes("PERM_BEFORE_END") ? "execute" : "edit",
+            rawInput: currentRequestText.includes("PERM_BEFORE_END")
+              ? { command: "echo test" }
+              : { path: "README.md" },
+          },
           options: [
             { optionId: "allow_once", name: "Allow", kind: "allow_once" },
             { optionId: "reject_once", name: "Deny", kind: "reject_once" },
@@ -543,9 +567,9 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
       // Confirm NO worktree was created for read-only /btw and write permission was denied!
       expect(server.mainDb.getThreadWorktree(roWorkerId)).toBeNull();
       // Turn 2 on plain read-only /btw (after turn 1 created a checkpoint) must STILL succeed!
-      expect(
-        server.commandQueue.getState().threads[roWorkerId]?.latestCheckpointRef,
-      ).not.toBeNull();
+      const roCheckpointRef =
+        server.commandQueue.getState().threads[roWorkerId]?.latestCheckpointRef;
+      expect(typeof roCheckpointRef === "string" && roCheckpointRef.trim().length > 0).toBe(true);
       client.send({
         t: "command",
         commandId: "cmd-btw-ro-turn2",
@@ -775,10 +799,10 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
 
       const loserWorktreePath = wtLoser?.worktreePath ?? "";
 
-      // Adopt codex while simultaneously sending a competing adoption before the first completes -> second MUST fail with INVALID_STATE!
+      // Reusing a commandId committed for another command (cmd-ctx) MUST reject BEFORE git adopt mutations!
       client.send({
         t: "command",
-        commandId: "cmd-adopt",
+        commandId: "cmd-ctx",
         payload: {
           type: "AdoptArenaWinner",
           projectId: "proj-arena",
@@ -787,22 +811,121 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
           strategy: "merge",
         },
       });
-      client.send({
-        t: "command",
-        commandId: "cmd-adopt-concurrent",
-        payload: {
-          type: "AdoptArenaWinner",
-          projectId: "proj-arena",
-          arenaGroupId: arenaId,
-          winnerThreadId: loserId,
-          strategy: "merge",
-        },
-      });
-      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-adopt");
-      const concurrentErr = await client.waitFor(
-        (f) => f.t === "command.error" && f.commandId === "cmd-adopt-concurrent",
+      const reusedIdErr = await client.waitFor(
+        (f) => f.t === "command.error" && f.commandId === "cmd-ctx",
       );
-      expect(concurrentErr.t === "command.error" && concurrentErr.code).toBe("INVALID_STATE");
+      expect(reusedIdErr.t === "command.error" && reusedIdErr.code).toBe("INVALID_STATE");
+      expect(server.commandQueue.getState().arenas[arenaId]?.status).toBe("ready");
+      expect(existsSync(join(repoPath, "impl-codex.txt"))).toBe(false);
+
+      // Adopt codex while pausing git adoption mid-flight -> competing adoption while in progress MUST fail with INVALID_STATE!
+      const origAdoptWorktreeBranch = server.gitWorktree.adoptWorktreeBranch.bind(
+        server.gitWorktree,
+      );
+      let signalAdoptEntered!: () => void;
+      const adoptEntered = new Promise<void>((resolve) => {
+        signalAdoptEntered = resolve;
+      });
+      let releaseAdopt!: () => void;
+      const adoptGate = new Promise<void>((resolve) => {
+        releaseAdopt = resolve;
+      });
+      (
+        server.gitWorktree as {
+          adoptWorktreeBranch: typeof server.gitWorktree.adoptWorktreeBranch;
+        }
+      ).adoptWorktreeBranch = async (...args) => {
+        signalAdoptEntered();
+        await adoptGate;
+        return origAdoptWorktreeBranch(...args);
+      };
+
+      try {
+        client.send({
+          t: "command",
+          commandId: "cmd-adopt",
+          payload: {
+            type: "AdoptArenaWinner",
+            projectId: "proj-arena",
+            arenaGroupId: arenaId,
+            winnerThreadId: winnerId,
+            strategy: "merge",
+          },
+        });
+        await new Promise<void>((resolve, reject) => {
+          let settled = false;
+          const finish = (err?: Error) => {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            clearTimeout(timer);
+            if (err) {
+              reject(err);
+            } else {
+              resolve();
+            }
+          };
+          const timer = setTimeout(
+            () => finish(new Error("Timed out waiting for adoptWorktreeBranch")),
+            5_000,
+          );
+          void adoptEntered.then(() => finish());
+          void client
+            .waitFor(
+              (f) => (f.t === "command.error" && f.commandId === "cmd-adopt") || settled,
+              5_000,
+            )
+            .then(
+              (f) => {
+                if (!settled && f.t === "command.error" && f.commandId === "cmd-adopt") {
+                  finish(new Error(`cmd-adopt failed before reaching git: ${f.message}`));
+                }
+              },
+              (err) => finish(err instanceof Error ? err : new Error(String(err))),
+            );
+        });
+        expect(server.commandQueue.getState().arenas[arenaId]?.status).not.toBe("adopted");
+
+        // Same commandId for a DIFFERENT target while cmd-adopt is in progress MUST reject immediately
+        await expect(
+          server.sessionManager.adoptArenaWinner("cmd-adopt", {
+            type: "AdoptArenaWinner",
+            projectId: "proj-arena",
+            arenaGroupId: arenaId,
+            winnerThreadId: loserId,
+            strategy: "merge",
+          }),
+        ).rejects.toThrow(/already in progress for another Arena operation/);
+
+        client.send({
+          t: "command",
+          commandId: "cmd-adopt-concurrent",
+          payload: {
+            type: "AdoptArenaWinner",
+            projectId: "proj-arena",
+            arenaGroupId: arenaId,
+            winnerThreadId: loserId,
+            strategy: "merge",
+          },
+        });
+        const concurrentErr = await client.waitFor(
+          (f) => f.t === "command.error" && f.commandId === "cmd-adopt-concurrent",
+        );
+        expect(concurrentErr.t === "command.error" && concurrentErr.code).toBe("INVALID_STATE");
+        expect(concurrentErr.t === "command.error" && concurrentErr.message).toMatch(
+          /in progress/i,
+        );
+        expect(server.commandQueue.getState().arenas[arenaId]?.status).not.toBe("adopted");
+      } finally {
+        releaseAdopt();
+        (
+          server.gitWorktree as {
+            adoptWorktreeBranch: typeof server.gitWorktree.adoptWorktreeBranch;
+          }
+        ).adoptWorktreeBranch = origAdoptWorktreeBranch;
+      }
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-adopt");
 
       // Wait for loser REMOVE_WORKTREE outbox to remove loser worktree from disk
       await client.waitFor(
@@ -820,7 +943,36 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
       expect(existsSync(join(repoPath, "impl-codex.txt"))).toBe(true);
       expect(readFileSync(join(repoPath, "impl-codex.txt"), "utf8").trim()).toBe("winner-codex");
 
-      // Double adoption MUST be rejected with INVALID_STATE
+      // Re-sending the SAME commandId MUST return an idempotent command.ack (dropped-ACK retry safety)
+      const prevAdoptResponses = client.frames.filter(
+        (f) => (f.t === "command.ack" || f.t === "command.error") && f.commandId === "cmd-adopt",
+      ).length;
+      client.send({
+        t: "command",
+        commandId: "cmd-adopt",
+        payload: {
+          type: "AdoptArenaWinner",
+          projectId: "proj-arena",
+          arenaGroupId: arenaId,
+          winnerThreadId: winnerId,
+          strategy: "merge",
+        },
+      });
+      await client.waitFor(
+        (_f, all) =>
+          all.filter(
+            (x) =>
+              (x.t === "command.ack" || x.t === "command.error") && x.commandId === "cmd-adopt",
+          ).length > prevAdoptResponses,
+      );
+      const latestAdoptResponse = client.frames
+        .filter(
+          (x) => (x.t === "command.ack" || x.t === "command.error") && x.commandId === "cmd-adopt",
+        )
+        .at(-1);
+      expect(latestAdoptResponse?.t).toBe("command.ack");
+
+      // Double adoption with a NEW commandId MUST be rejected with INVALID_STATE
       client.send({
         t: "command",
         commandId: "cmd-adopt-twice",
@@ -888,6 +1040,9 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
       expect(forkPromptLog?.prompt).toContain("[Rehydration Handoff Packet");
       expect(forkPromptLog?.prompt).toContain("reason=fork");
       expect(forkPromptLog?.prompt).toContain("Build cache layer");
+      const forkWt = server.mainDb.getThreadWorktree(forkedId);
+      expect(forkWt).not.toBeNull();
+      expect(existsSync(join(forkWt?.worktreePath ?? "", "impl-grok.txt"))).toBe(false);
 
       // Same-engine /fork (claude -> claude) MUST fall back to Rehydration when session/load echoes parent sessionId (F12)
       client.send({
@@ -941,6 +1096,20 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
       const childDbSess = server.mainDb.getLatestEngineSession(sameForkId);
       expect(childDbSess?.acpSessionId).toBeTruthy();
       expect(childDbSess?.acpSessionId).not.toBe(parentDbSess?.acpSessionId);
+      const sameEngineLogs = readLog(logPath);
+      expect(
+        sameEngineLogs.some(
+          (e) => e.event === "session/load" && e.sessionId === parentDbSess?.acpSessionId,
+        ),
+      ).toBe(true);
+      expect(
+        sameEngineLogs.some(
+          (e) =>
+            e.event === "session/prompt" &&
+            e.sessionId === childDbSess?.acpSessionId &&
+            e.prompt?.includes("Verify isolated child session"),
+        ),
+      ).toBe(true);
     } finally {
       await client.close();
     }
@@ -1528,18 +1697,14 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
   it("E2E 6: pins Shared Context snapshot across queued Arena workers and respects explicit baseBranch over Coordinator checkpoint", async () => {
     const dir = makeTempDir("ap-e2e6-");
     const repoPath = createTempGitRepo(dir);
-    const mainCommit = execFileSync("git", ["-C", repoPath, "rev-parse", "HEAD"], {
-      encoding: "utf8",
-    }).trim();
-    execFileSync("git", ["-C", repoPath, "checkout", "-q", "-b", "release-base"]);
+    const mainCommit = runGitSync(["-C", repoPath, "rev-parse", "HEAD"]).trim();
+    runGitSync(["-C", repoPath, "checkout", "-q", "-b", "release-base"]);
     writeFileSync(join(repoPath, "release-base.txt"), "release branch base\n", "utf8");
-    execFileSync("git", ["-C", repoPath, "add", "release-base.txt"]);
-    execFileSync("git", ["-C", repoPath, "commit", "-m", "release branch commit"]);
-    const releaseBaseCommit = execFileSync("git", ["-C", repoPath, "rev-parse", "HEAD"], {
-      encoding: "utf8",
-    }).trim();
+    runGitSync(["-C", repoPath, "add", "release-base.txt"]);
+    runGitSync(["-C", repoPath, "commit", "-m", "release branch commit"]);
+    const releaseBaseCommit = runGitSync(["-C", repoPath, "rev-parse", "HEAD"]).trim();
     expect(releaseBaseCommit).not.toBe(mainCommit);
-    execFileSync("git", ["-C", repoPath, "checkout", "-q", "main"]);
+    runGitSync(["-C", repoPath, "checkout", "-q", "main"]);
 
     const dataDir = join(dir, "d");
     const logPath = join(dir, "acp.log.jsonl");
@@ -1602,9 +1767,11 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
               op.turn.status === "completed",
           ),
       );
+      const coordE2e6CheckpointRef =
+        server.commandQueue.getState().threads["coord-e2e6"]?.latestCheckpointRef;
       expect(
-        server.commandQueue.getState().threads["coord-e2e6"]?.latestCheckpointRef,
-      ).not.toBeNull();
+        typeof coordE2e6CheckpointRef === "string" && coordE2e6CheckpointRef.trim().length > 0,
+      ).toBe(true);
 
       // 1. fork_arena with explicit baseBranch="release-base" MUST beat Coordinator's `main` checkpoint!
       const coordGrant = server.udsMcpServer?.issueCapabilityToken({
@@ -1657,6 +1824,12 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
       }
 
       // F14: Adopting winner onto normalized `release-base` succeeds without refs/heads/refs/heads/... failure
+      const mainHeadBeforeAdopt = runGitSync([
+        "-C",
+        repoPath,
+        "rev-parse",
+        "refs/heads/main",
+      ]).trim();
       const adoptReleaseWinnerId = branchWorkerIds[0] ?? "";
       const wtAdoptRelease = server.mainDb.getThreadWorktree(adoptReleaseWinnerId);
       writeFileSync(
@@ -1685,9 +1858,21 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
               op.arena.status === "adopted",
           ),
       );
+      const releaseBaseFilesAfterAdopt = runGitSync([
+        "-C",
+        repoPath,
+        "ls-tree",
+        "-r",
+        "--name-only",
+        "refs/heads/release-base",
+      ]);
+      expect(releaseBaseFilesAfterAdopt).toContain("adopted-on-release.txt");
+      expect(runGitSync(["-C", repoPath, "rev-parse", "refs/heads/main"]).trim()).toBe(
+        mainHeadBeforeAdopt,
+      );
 
       // F5: Deleting `release-base` then resending the identical fork_arena MUST return deduplicated existing Arena instead of INVALID_STATE
-      execFileSync("git", ["-C", repoPath, "branch", "-D", "release-base"]);
+      runGitSync(["-C", repoPath, "branch", "-D", "release-base"]);
       const forkRespRetry = await server.udsMcpServer?.handleRequest({
         id: "mcp-fork-arena-branch-retry",
         token: coordGrant?.token ?? "",
@@ -2038,4 +2223,1368 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
       await client.close();
     }
   }, 25_000);
+
+  it("E2E 7: resolves refs/heads before same-named tags & remote-tracking branches in fork_arena, and denies both untrusted workers cleanly", async () => {
+    const dir = makeTempDir("ap-e2e7-");
+    const repoPath = createTempGitRepo(dir);
+    // Create branch `release` and conflicting tag `release` at different commits
+    runGitSync(["-C", repoPath, "checkout", "-q", "-b", "release"]);
+    writeFileSync(join(repoPath, "branch-release.txt"), "branch commit\n", "utf8");
+    runGitSync(["-C", repoPath, "add", "branch-release.txt"]);
+    runGitSync(["-C", repoPath, "commit", "-m", "branch release commit"]);
+    const releaseBranchCommit = runGitSync(["-C", repoPath, "rev-parse", "HEAD"]).trim();
+
+    runGitSync(["-C", repoPath, "checkout", "-q", "main"]);
+    writeFileSync(join(repoPath, "tag-release.txt"), "tag commit\n", "utf8");
+    runGitSync(["-C", repoPath, "add", "tag-release.txt"]);
+    runGitSync(["-C", repoPath, "commit", "-m", "tag release commit"]);
+    runGitSync(["-C", repoPath, "tag", "release"]);
+    const mainTagCommit = runGitSync(["-C", repoPath, "rev-parse", "HEAD"]).trim();
+    expect(releaseBranchCommit).not.toBe(mainTagCommit);
+
+    // Create remote-only branch `refs/remotes/origin/remote-only`
+    const remoteRepo = join(dir, "remote.git");
+    runGitSync(["init", "--bare", remoteRepo]);
+    runGitSync(["-C", repoPath, "checkout", "-q", "-b", "remote-only"]);
+    writeFileSync(join(repoPath, "remote-only.txt"), "remote only\n", "utf8");
+    runGitSync(["-C", repoPath, "add", "remote-only.txt"]);
+    runGitSync(["-C", repoPath, "commit", "-m", "remote only commit"]);
+    const remoteOnlyCommit = runGitSync(["-C", repoPath, "rev-parse", "HEAD"]).trim();
+    runGitSync(["-C", repoPath, "remote", "add", "origin", remoteRepo]);
+    runGitSync(["-C", repoPath, "push", "origin", "remote-only"]);
+    runGitSync(["-C", repoPath, "checkout", "-q", "main"]);
+    runGitSync(["-C", repoPath, "branch", "-D", "remote-only"]);
+    runGitSync(["-C", repoPath, "fetch", "origin"]);
+
+    const dataDir = join(dir, "d");
+    const logPath = join(dir, "acp.log.jsonl");
+    const scriptPath = writePhase4MockAcp(dir, logPath);
+    const server = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      enableControlSocket: true,
+      enableWorkerFinishNudge: false,
+      scanThreadMarkersOnStartup: false,
+      spawnStagger: new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 }),
+      engineSpecFactory: buildEngineSpecFactory(scriptPath),
+    });
+    activeServers.push(server);
+
+    const client = await TestWsClient.connect(server.wsUrl);
+    try {
+      client.send({ t: "subscribe", projectId: "", liveThreads: [] });
+      await client.waitFor((f) => f.t === "snapshot");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-proj-e2e7",
+        payload: {
+          type: "CreateProject",
+          projectId: "proj-e2e7",
+          repoId: "repo-e2e7",
+          primaryThreadId: "coord-e2e7",
+          name: "E2E7",
+          rootPath: repoPath,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-proj-e2e7");
+
+      // Active coordinator turn for gating untrusted Arena
+      client.send({
+        t: "command",
+        commandId: "cmd-coord-e2e7",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-e2e7",
+          threadId: "coord-e2e7",
+          turnId: "turn-coord-e2e7",
+          userMessageId: "u-coord-e2e7",
+          text: "HOLD_WORKER Coordinate e2e7",
+        },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.id === "turn-coord-e2e7" &&
+              op.turn.status === "streaming",
+          ),
+      );
+
+      const trustedGrant = server.udsMcpServer?.issueCapabilityToken({
+        projectId: "proj-e2e7",
+        threadId: "coord-e2e7",
+        role: "coordinator",
+        trustLevel: "trusted",
+        turnId: "turn-coord-e2e7",
+      });
+      expect(trustedGrant).toBeDefined();
+
+      // 1. fork_arena with baseBranch="release" resolves refs/heads/release over refs/tags/release
+      const relArenaResp = await server.udsMcpServer?.handleRequest({
+        id: "mcp-e2e7-release",
+        token: trustedGrant?.token ?? "",
+        method: "tools/call",
+        params: {
+          name: "fork_arena",
+          arguments: {
+            taskTitle: "Branch Over Tag",
+            prompt: "Verify branch priority",
+            engines: ["claude", "codex"],
+            baseBranch: "release",
+          },
+        },
+      });
+      expect(relArenaResp?.error).toBeUndefined();
+      const relResult = JSON.parse(
+        (relArenaResp?.result as { content?: Array<{ text: string }> } | undefined)?.content?.[0]
+          ?.text ?? "{}",
+      ) as { baseCommit: string };
+      expect(relResult.baseCommit).toBe(releaseBranchCommit);
+
+      // 2. fork_arena with baseBranch="origin/remote-only" resolves refs/remotes/origin/remote-only
+      const remoteArenaResp = await server.udsMcpServer?.handleRequest({
+        id: "mcp-e2e7-remote",
+        token: trustedGrant?.token ?? "",
+        method: "tools/call",
+        params: {
+          name: "fork_arena",
+          arguments: {
+            taskTitle: "Remote Tracking Base",
+            prompt: "Verify origin/ branch resolution",
+            engines: ["claude", "codex"],
+            baseBranch: "origin/remote-only",
+          },
+        },
+      });
+      expect(remoteArenaResp?.error).toBeUndefined();
+      const remoteResult = JSON.parse(
+        (remoteArenaResp?.result as { content?: Array<{ text: string }> } | undefined)?.content?.[0]
+          ?.text ?? "{}",
+      ) as { arenaGroupId: string; workerThreadIds: [string, string]; baseCommit: string };
+      expect(remoteResult.baseCommit).toBe(remoteOnlyCommit);
+
+      // Explicit refs/heads/origin/remote-only MUST NOT deduplicate against remote-tracking origin/remote-only;
+      // since local branch `origin/remote-only` does not exist, it rejects instead of returning remoteResult.
+      const localRefResp = await server.udsMcpServer?.handleRequest({
+        id: "mcp-e2e7-local-prefix",
+        token: trustedGrant?.token ?? "",
+        method: "tools/call",
+        params: {
+          name: "fork_arena",
+          arguments: {
+            taskTitle: "Remote Tracking Base",
+            prompt: "Verify origin/ branch resolution",
+            engines: ["claude", "codex"],
+            baseBranch: "refs/heads/origin/remote-only",
+          },
+        },
+      });
+      const localRefResult = localRefResp?.result as
+        | { isError?: boolean; content?: Array<{ text: string }> }
+        | undefined;
+      expect(localRefResult?.isError).toBe(true);
+      expect(localRefResult?.content?.[0]?.text).toContain("Failed to resolve explicit baseBranch");
+
+      // Adopting the remote-tracking Arena winner locally MUST materialize refs/heads/remote-only cleanly!
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "arena.upserted" &&
+              op.arena.id === remoteResult.arenaGroupId &&
+              op.arena.status === "ready",
+          ),
+      );
+      const remoteWinnerId = remoteResult.workerThreadIds[0];
+      expect(server.mainDb.getThreadWorktree(remoteWinnerId)?.baseBranch).toBe("remote-only");
+      client.send({
+        t: "command",
+        commandId: "cmd-adopt-remote-only",
+        payload: {
+          type: "AdoptArenaWinner",
+          projectId: "proj-e2e7",
+          arenaGroupId: remoteResult.arenaGroupId,
+          winnerThreadId: remoteWinnerId,
+          strategy: "merge",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-adopt-remote-only");
+      expect(
+        runGitSync(["-C", repoPath, "ls-tree", "-r", "--name-only", "refs/heads/remote-only"]),
+      ).toContain("remote-only.txt");
+
+      // 3. Untrusted fork_arena creates 2 awaiting_permission workers sharing one permissionId;
+      //    denying that permission clears awaiting_permission on BOTH workers
+      const untrustedGrant = server.udsMcpServer?.issueCapabilityToken({
+        projectId: "proj-e2e7",
+        threadId: "coord-e2e7",
+        role: "coordinator",
+        trustLevel: "untrusted",
+        turnId: "turn-coord-e2e7",
+      });
+      const untrustedArenaResp = await server.udsMcpServer?.handleRequest({
+        id: "mcp-e2e7-untrusted",
+        token: untrustedGrant?.token ?? "",
+        method: "tools/call",
+        params: {
+          name: "fork_arena",
+          arguments: {
+            taskTitle: "Untrusted Arena Deny",
+            prompt: "Requires approval",
+            engines: ["claude", "codex"],
+          },
+        },
+      });
+      expect(untrustedArenaResp?.error).toBeUndefined();
+      const untrustedPayload = JSON.parse(
+        (untrustedArenaResp?.result as { content?: Array<{ text: string }> } | undefined)
+          ?.content?.[0]?.text ?? "{}",
+      ) as {
+        arenaGroupId: string;
+        workerThreadIds: [string, string];
+        tasks: Array<{ status: string }>;
+      };
+      expect(untrustedPayload.tasks.map((t) => t.status)).toEqual([
+        "awaiting_permission",
+        "awaiting_permission",
+      ]);
+
+      const permEntry = Object.values(server.commandQueue.getState().permissions).find(
+        (p) =>
+          p.acpRequestId === `mcp:fork_arena:${untrustedPayload.arenaGroupId}` &&
+          p.status === "pending",
+      );
+      expect(permEntry).toBeDefined();
+      client.send({
+        t: "command",
+        commandId: "cmd-deny-untrusted-arena",
+        payload: {
+          type: "ResolvePermission",
+          projectId: "proj-e2e7",
+          permissionId: permEntry?.id ?? "",
+          decision: "denied",
+        },
+      });
+      await client.waitFor(
+        (f) => f.t === "command.ack" && f.commandId === "cmd-deny-untrusted-arena",
+      );
+      await client.waitFor(() => {
+        const st = server.commandQueue.getState();
+        return untrustedPayload.workerThreadIds.every((id) => st.threads[id]?.status === "failed");
+      });
+
+      // 4. Cancelling the Coordinator turn while an untrusted fork_arena permission is pending
+      //    MUST also fail the waiting Arena participants via PermissionCancelled (never leaving them stuck in awaiting_permission)
+      const cancelUntrustedResp = await server.udsMcpServer?.handleRequest({
+        id: "mcp-e2e7-untrusted-cancel",
+        token: untrustedGrant?.token ?? "",
+        method: "tools/call",
+        params: {
+          name: "fork_arena",
+          arguments: {
+            taskTitle: "Untrusted Arena CancelTurn",
+            prompt: "Cancel waiting permission",
+            engines: ["claude", "codex"],
+          },
+        },
+      });
+      expect(cancelUntrustedResp?.error).toBeUndefined();
+      const cancelUntrustedPayload = JSON.parse(
+        (cancelUntrustedResp?.result as { content?: Array<{ text: string }> } | undefined)
+          ?.content?.[0]?.text ?? "{}",
+      ) as {
+        workerThreadIds: string[];
+      };
+      expect(cancelUntrustedPayload.workerThreadIds).toHaveLength(2);
+      const untrustedW1 = cancelUntrustedPayload.workerThreadIds[0] ?? "";
+      const untrustedW2 = cancelUntrustedPayload.workerThreadIds[1] ?? "";
+      expect(untrustedW1.length).toBeGreaterThan(0);
+      expect(untrustedW2.length).toBeGreaterThan(0);
+      expect(untrustedW1).not.toBe(untrustedW2);
+      await client.waitFor(() => {
+        const st = server.commandQueue.getState();
+        return (
+          st.threads[untrustedW1]?.status === "awaiting_permission" &&
+          st.threads[untrustedW2]?.status === "awaiting_permission"
+        );
+      });
+      client.send({
+        t: "command",
+        commandId: "cmd-cancel-coord-untrusted-arena",
+        payload: {
+          type: "CancelTurn",
+          projectId: "proj-e2e7",
+          threadId: "coord-e2e7",
+          turnId: "turn-coord-e2e7",
+          reason: "user_cancelled",
+        },
+      });
+      await client.waitFor(
+        (f) => f.t === "command.ack" && f.commandId === "cmd-cancel-coord-untrusted-arena",
+      );
+      await client.waitFor(() => {
+        const st = server.commandQueue.getState();
+        return (
+          st.threads[untrustedW1]?.status === "failed" &&
+          st.threads[untrustedW2]?.status === "failed"
+        );
+      });
+    } finally {
+      await client.close();
+    }
+  }, 25_000);
+
+  it("E2E 8: resolves historical StartArena.fromSeq & stale checkpoints, preserves pending permissions across engine switch, and disables fast /fork past forkFromSeq", async () => {
+    const dir = makeTempDir("anyprojects-p4-e2e-cr5-");
+    const repoPath = createTempGitRepo(dir);
+    const dataDir = join(dir, "data");
+    const logPath = join(dir, "acp-cr5.log.jsonl");
+    const scriptPath = writePhase4MockAcp(dir, logPath);
+
+    const server = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      enableControlSocket: false,
+      enableWorkerFinishNudge: false,
+      scanThreadMarkersOnStartup: false,
+      spawnStagger: new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 }),
+      engineSpecFactory: buildEngineSpecFactory(scriptPath),
+    });
+    activeServers.push(server);
+
+    const client = await TestWsClient.connect(server.wsUrl);
+    try {
+      client.send({ t: "subscribe", projectId: "", liveThreads: [] });
+      await client.waitFor((f) => f.t === "snapshot");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-p8-create",
+        payload: {
+          type: "CreateProject",
+          projectId: "proj-e2e8",
+          repoId: "repo-e2e8",
+          primaryThreadId: "coord-e2e8",
+          name: "E2E8",
+          rootPath: repoPath,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-p8-create");
+
+      // 1. Run 2 sequential turns on a worker so we have 2 distinct checkpoints at different seqs
+      client.send({
+        t: "command",
+        commandId: "cmd-p8-th",
+        payload: {
+          type: "CreateThread",
+          projectId: "proj-e2e8",
+          threadId: "w-src-8",
+          title: "Source Worker",
+          preferredEngine: "claude",
+          role: "worker",
+          origin: "fork",
+          createWorktree: true,
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-p8-th");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-p8-t1",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-e2e8",
+          threadId: "w-src-8",
+          turnId: "turn-p8-1",
+          userMessageId: "msg-p8-1",
+          text: "WRITE_FILE:step1.txt:one",
+        },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.threadId === "w-src-8" &&
+              op.turn.status === "completed",
+          ),
+      );
+      const seqAfterT1 = server.mainDb.readLatestSeq("proj-e2e8");
+      const cp1 = server.commandQueue.getState().threads["w-src-8"]?.latestCheckpointRef ?? "";
+      expect(cp1).toContain("refs/anyprojects/checkpoints/w-src-8/");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-p8-t2",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-e2e8",
+          threadId: "w-src-8",
+          turnId: "turn-p8-2",
+          userMessageId: "msg-p8-2",
+          text: "WRITE_FILE:step2.txt:two",
+        },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.threadId === "w-src-8" &&
+              op.turn.status === "completed" &&
+              op.turn.endCheckpointRef !== cp1,
+          ),
+      );
+      const cp2 = server.commandQueue.getState().threads["w-src-8"]?.latestCheckpointRef ?? "";
+      expect(cp2).not.toBe(cp1);
+
+      // StartArena with historical fromSeq = seqAfterT1 MUST start from cp1 SHA (not cp2)!
+      const cp1Sha = runGitSync([
+        "-C",
+        repoPath,
+        "rev-parse",
+        "--verify",
+        `${cp1}^{commit}`,
+      ]).trim();
+      client.send({
+        t: "command",
+        commandId: "cmd-p8-arena-hist",
+        payload: {
+          type: "StartArena",
+          projectId: "proj-e2e8",
+          sourceThreadId: "w-src-8",
+          fromSeq: seqAfterT1,
+          title: "Historical Arena",
+          prompt: "Verify checkpoint 1",
+          engines: ["codex"],
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-p8-arena-hist");
+      const histArena = Object.values(server.commandQueue.getState().arenas).find(
+        (a) => a.title === "Historical Arena",
+      );
+      expect(histArena?.baseCommit).toBe(cp1Sha);
+
+      // Fast /fork at seqAfterT1 MUST fall back to Rehydration (reason=fork) because parentSession.syncedThroughSeq > seqAfterT1!
+      client.send({
+        t: "command",
+        commandId: "cmd-p8-fork-hist",
+        payload: {
+          type: "ForkThread",
+          projectId: "proj-e2e8",
+          sourceThreadId: "w-src-8",
+          fromSeq: seqAfterT1,
+          engine: "claude",
+          title: "Hist Fork No FastPath",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-p8-fork-hist");
+      const histForkThread = Object.values(server.commandQueue.getState().threads).find(
+        (t) => t.origin === "fork" && t.title === "Hist Fork No FastPath",
+      );
+      expect(histForkThread).toBeDefined();
+      client.send({
+        t: "command",
+        commandId: "cmd-p8-fork-prompt",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-e2e8",
+          threadId: histForkThread?.id ?? "",
+          turnId: "turn-p8-fork-1",
+          userMessageId: "msg-p8-fork-1",
+          text: "Continue from historical seq",
+        },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.threadId === histForkThread?.id &&
+              op.turn.status === "completed",
+          ),
+      );
+      const forkLogs = readLog(logPath);
+      expect(forkLogs.some((l) => l.event === "session/load" && l.meta?.fork === true)).toBe(false);
+      expect(
+        forkLogs.some(
+          (l) =>
+            l.event === "session/prompt" &&
+            l.prompt?.includes("[Rehydration Handoff Packet") &&
+            l.prompt?.includes("reason=fork"),
+        ),
+      ).toBe(true);
+
+      // Unresolvable deleted latestCheckpointRef on source thread falls back cleanly to main HEAD instead of failing worktree creation
+      runGitSync(["-C", repoPath, "update-ref", "-d", cp2]);
+      const mainHeadSha = runGitSync(["-C", repoPath, "rev-parse", "--verify", "main"]).trim();
+      client.send({
+        t: "command",
+        commandId: "cmd-p8-arena-stale-cp",
+        payload: {
+          type: "StartArena",
+          projectId: "proj-e2e8",
+          sourceThreadId: "w-src-8",
+          title: "Fallback After Deleted Checkpoint",
+          prompt: "Fallback to main",
+          engines: ["codex"],
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-p8-arena-stale-cp");
+      const staleArena = Object.values(server.commandQueue.getState().arenas).find(
+        (a) => a.title === "Fallback After Deleted Checkpoint",
+      );
+      expect(staleArena?.baseCommit).toBe(mainHeadSha);
+
+      // 2. Engine switch during pending permission: ResolvePermission still reaches the old deferred session handle!
+      client.send({
+        t: "command",
+        commandId: "cmd-p8-perm-th",
+        payload: {
+          type: "CreateThread",
+          projectId: "proj-e2e8",
+          threadId: "w-perm-switch",
+          title: "Perm Switch Worker",
+          preferredEngine: "claude",
+          role: "worker",
+          origin: "fork",
+          createWorktree: true,
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-p8-perm-th");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-p8-perm-prompt",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-e2e8",
+          threadId: "w-perm-switch",
+          turnId: "turn-p8-perm-1",
+          userMessageId: "msg-p8-perm-1",
+          text: "PERM_BEFORE_END",
+        },
+      });
+      let pendingPermId = "";
+      await client.waitFor((f) => {
+        if (f.t !== "delta") return false;
+        for (const op of f.ops) {
+          if (
+            op.op === "permission.upserted" &&
+            op.permission.threadId === "w-perm-switch" &&
+            op.permission.status === "pending"
+          ) {
+            pendingPermId = op.permission.id;
+            return true;
+          }
+        }
+        return false;
+      });
+
+      // Trigger engine switch while turn + permission are active -> old claude session moves out of sessions map into deferredSessionDisposals
+      await server.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordQuotaFailure",
+          projectId: "proj-e2e8",
+          threadId: "w-perm-switch",
+          engine: "claude",
+          errorDetail: "429 mid-permission",
+          suggestionId: "sug-perm-switch",
+        },
+      });
+      client.send({
+        t: "command",
+        commandId: "cmd-p8-accept-switch",
+        payload: {
+          type: "AcceptFailover",
+          projectId: "proj-e2e8",
+          suggestionId: "sug-perm-switch",
+          targetEngine: "grok",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-p8-accept-switch");
+      expect(server.commandQueue.getState().threads["w-perm-switch"]?.preferredEngine).toBe("grok");
+
+      const oldClaudeSessionId =
+        server.mainDb.listEngineSessions("w-perm-switch").find((s) => s.engine === "claude")
+          ?.acpSessionId ?? "";
+      expect(oldClaudeSessionId.length).toBeGreaterThan(0);
+
+      // Now approve the pending permission -> MUST still route to the old claude handle so the active turn completes cleanly!
+      client.send({
+        t: "command",
+        commandId: "cmd-p8-resolve-perm",
+        payload: {
+          type: "ResolvePermission",
+          projectId: "proj-e2e8",
+          permissionId: pendingPermId,
+          decision: "approved",
+        },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.threadId === "w-perm-switch" &&
+              op.turn.triggerKind === "handover" &&
+              op.turn.status === "completed",
+          ),
+      );
+      expect(
+        readLog(logPath).some((l) => {
+          const dec = l.decision as { outcome?: { optionId?: string } } | undefined;
+          return (
+            l.event === "permission_outcome" &&
+            l.engine === "claude" &&
+            l.sessionId === oldClaudeSessionId &&
+            dec?.outcome?.optionId === "allow_once"
+          );
+        }),
+      ).toBe(true);
+    } finally {
+      await client.close();
+    }
+  }, 30_000);
+
+  it("E2E 9: keeps queued promotion retry timer alive when sibling worker launches in the same pass", async () => {
+    const dir = makeTempDir("anyprojects-p4-e2e-retry-");
+    const repoPath = createTempGitRepo(dir);
+    const dataDir = join(dir, "data");
+    const logPath = join(dir, "acp-retry.log.jsonl");
+    const scriptPath = writePhase4MockAcp(dir, logPath);
+
+    const server = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      enableControlSocket: false,
+      enableWorkerFinishNudge: false,
+      scanThreadMarkersOnStartup: false,
+      spawnStagger: new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 }),
+      engineSpecFactory: buildEngineSpecFactory(scriptPath),
+    });
+    activeServers.push(server);
+
+    const client = await TestWsClient.connect(server.wsUrl);
+    const origEnqueue = server.commandQueue.enqueue.bind(server.commandQueue);
+    let releaseWorkerBComplete: (() => void) | undefined;
+    try {
+      client.send({ t: "subscribe", projectId: "", liveThreads: [] });
+      await client.waitFor((f) => f.t === "snapshot");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-e2e9-proj",
+        payload: {
+          type: "CreateProject",
+          projectId: "proj-e2e9",
+          repoId: "repo-e2e9",
+          primaryThreadId: "coord-e2e9",
+          name: "Retry Preserve",
+          rootPath: repoPath,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-e2e9-proj");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-e2e9-cap1",
+        payload: {
+          type: "UpdateProjectSettings",
+          projectId: "proj-e2e9",
+          maxConcurrentWorkers: 1,
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-e2e9-cap1");
+
+      // Hold the single slot via a worker whose user prompt triggers HOLD_WORKER without polluting sibling titles
+      const blkThreadId = "w-e2e9-blk";
+      const blkTurnId = "turn-e2e9-blk";
+      client.send({
+        t: "command",
+        commandId: "cmd-e2e9-blk-thread",
+        payload: {
+          type: "CreateThread",
+          projectId: "proj-e2e9",
+          threadId: blkThreadId,
+          title: "Blocker Worker",
+          preferredEngine: "codex",
+          role: "worker",
+          origin: "fork",
+          createWorktree: false,
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-e2e9-blk-thread");
+      client.send({
+        t: "command",
+        commandId: "cmd-e2e9-blocker",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-e2e9",
+          threadId: blkThreadId,
+          turnId: blkTurnId,
+          userMessageId: "msg-e2e9-blk",
+          text: "HOLD_WORKER",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-e2e9-blocker");
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.threadId === blkThreadId &&
+              op.turn.status === "streaming",
+          ),
+      );
+
+      // Queue two workers behind the single occupied slot
+      client.send({
+        t: "command",
+        commandId: "cmd-e2e9-q-a",
+        payload: {
+          type: "BtwRequested",
+          projectId: "proj-e2e9",
+          coordinatorThreadId: "coord-e2e9",
+          text: "Worker A transient failure then retry",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-e2e9-q-a");
+      client.send({
+        t: "command",
+        commandId: "cmd-e2e9-q-b",
+        payload: {
+          type: "BtwRequested",
+          projectId: "proj-e2e9",
+          coordinatorThreadId: "coord-e2e9",
+          text: "Worker B succeeds in same pass",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-e2e9-q-b");
+      const workerThreads = Object.values(server.commandQueue.getState().threads).filter(
+        (t) => t.projectId === "proj-e2e9" && t.role === "worker" && t.id !== blkThreadId,
+      );
+      const workerAId = workerThreads[0]?.id ?? "";
+      const workerBId = workerThreads[1]?.id ?? "";
+      expect(workerAId.length).toBeGreaterThan(0);
+      expect(workerBId.length).toBeGreaterThan(0);
+      expect(server.commandQueue.getState().threads[workerAId]?.status).toBe("queued");
+      expect(server.commandQueue.getState().threads[workerBId]?.status).toBe("queued");
+
+      // Inject a single transient failure for workerAId while holding Worker B's CompleteTurn BEFORE raising cap
+      // so ProjectSettingsUpdated itself promotes both workers and A promotes strictly via the preserved retry timer.
+      let injectedFailure = false;
+      let workerBPromoted = false;
+      let workerBPromotedBeforeARetry = false;
+      let workerAPromotedBeforeBCompleted = false;
+      const workerBCompleteGate = new Promise<void>((resolve) => {
+        releaseWorkerBComplete = resolve;
+      });
+      (server.commandQueue as { enqueue: typeof server.commandQueue.enqueue }).enqueue = async (
+        input,
+      ) => {
+        if (
+          input.command.type === "SendPrompt" &&
+          input.command.threadId === workerAId &&
+          input.command.promoteQueued === true
+        ) {
+          if (!injectedFailure) {
+            injectedFailure = true;
+            throw new OrchestratorError("THREAD_BUSY", "simulated transient promotion error");
+          }
+          const res = await origEnqueue(input);
+          workerBPromotedBeforeARetry = workerBPromoted;
+          workerAPromotedBeforeBCompleted = true;
+          releaseWorkerBComplete?.();
+          return res;
+        }
+        if (
+          input.command.type === "SendPrompt" &&
+          input.command.threadId === workerBId &&
+          input.command.promoteQueued === true
+        ) {
+          const res = await origEnqueue(input);
+          workerBPromoted = true;
+          return res;
+        }
+        if (input.command.type === "CompleteTurn" && input.command.threadId === workerBId) {
+          await workerBCompleteGate;
+        }
+        return origEnqueue(input);
+      };
+
+      // Raise concurrency cap from 1 to 3 so ProjectSettingsUpdated opens two free slots while blocker runs
+      client.send({
+        t: "command",
+        commandId: "cmd-e2e9-cap3",
+        payload: {
+          type: "UpdateProjectSettings",
+          projectId: "proj-e2e9",
+          maxConcurrentWorkers: 3,
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-e2e9-cap3");
+
+      // Both Worker B AND Worker A MUST complete via ProjectSettingsUpdated, with Worker A promoted before Worker B finishes!
+      await client.waitFor(() => {
+        const st = server.commandQueue.getState();
+        const turnA = Object.values(st.turns).find((t) => t.threadId === workerAId);
+        const turnB = Object.values(st.turns).find((t) => t.threadId === workerBId);
+        return turnA?.status === "completed" && turnB?.status === "completed";
+      }, 15_000);
+      // Cleanly cancel the held blocker turn AFTER verifying ProjectSettingsUpdated promotion
+      client.send({
+        t: "command",
+        commandId: "cmd-e2e9-cancel-blk",
+        payload: {
+          type: "CancelTurn",
+          projectId: "proj-e2e9",
+          threadId: blkThreadId,
+          turnId: blkTurnId ?? "",
+          reason: "cleanup after promotion test",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-e2e9-cancel-blk");
+      expect(injectedFailure).toBe(true);
+      expect(workerBPromoted).toBe(true);
+      expect(workerBPromotedBeforeARetry).toBe(true);
+      expect(workerAPromotedBeforeBCompleted).toBe(true);
+
+      // #5 Run-11 & Run-16 Finding #12 + #6: failed adoptArenaWinner releases in-flight reservation so retry with same commandId succeeds,
+      // and committed merge adoption rejects same commandId reused with strategy: "pr"
+      const failRetryWt = await server.gitWorktree.createWorktree({
+        repoPath,
+        repoId: "repo-e2e9",
+        worktreesRoot: join(dir, "wt-nocache"),
+        projectId: "proj-e2e9",
+        threadId: "w-e2e9-nocache-1",
+        slug: "nocache-1",
+        baseBranch: "main",
+      });
+      await server.commandQueue.enqueue({
+        source: "external",
+        command: {
+          type: "StartArena",
+          projectId: "proj-e2e9",
+          arenaGroupId: "arena-e2e9-nocache",
+          sourceThreadId: "coord-e2e9",
+          sourceSeq: 0,
+          title: "No cache arena",
+          prompt: "Implement feature",
+          baseCommit: failRetryWt.baseCommit,
+          contextVersion: 0,
+          engines: ["codex", "claude"],
+          workerThreadIds: ["w-e2e9-nocache-1", "w-e2e9-nocache-2"],
+          initialTurnIds: ["t-e2e9-nocache-1", "t-e2e9-nocache-2"],
+          initialUserMessageIds: ["m-e2e9-nocache-1", "m-e2e9-nocache-2"],
+        },
+      });
+      await server.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordWorktreeCreated",
+          projectId: "proj-e2e9",
+          worktree: {
+            threadId: "w-e2e9-nocache-1",
+            repoId: "repo-e2e9",
+            worktreePath: failRetryWt.worktreePath,
+            branchName: failRetryWt.branchName,
+            baseBranch: failRetryWt.baseBranch,
+            baseCommit: failRetryWt.baseCommit,
+          },
+        },
+      });
+      // First complete turn or mark idle so adoptArenaWinner reaches Git adoption, while keeping base repo dirty on tracked file to fail inside reserveCommandId
+      await server.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "InterruptTurn",
+          projectId: "proj-e2e9",
+          threadId: "w-e2e9-nocache-1",
+          turnId: "t-e2e9-nocache-1",
+          reason: "ready_for_adopt",
+        },
+      });
+      writeFileSync(join(failRetryWt.worktreePath, "nocache-win.txt"), "winner change\n", "utf8");
+      const dirtyTracked =
+        runGitSync(["-C", repoPath, "ls-files"])
+          .split("\n")
+          .find((l) => l.trim().length > 0)
+          ?.trim() ?? "README.md";
+      const origTrackedContent = existsSync(join(repoPath, dirtyTracked))
+        ? readFileSync(join(repoPath, dirtyTracked), "utf8")
+        : "";
+      if (origTrackedContent.length > 0) {
+        writeFileSync(
+          join(repoPath, dirtyTracked),
+          `${origTrackedContent}\n// dirty-block\n`,
+          "utf8",
+        );
+      } else {
+        writeFileSync(join(repoPath, "README.md"), "uncommitted conflict\n", "utf8");
+      }
+      await expect(
+        server.sessionManager.adoptArenaWinner("cmd-e2e9-nocache", {
+          type: "AdoptArenaWinner",
+          projectId: "proj-e2e9",
+          arenaGroupId: "arena-e2e9-nocache",
+          winnerThreadId: "w-e2e9-nocache-1",
+          strategy: "merge",
+        }),
+      ).rejects.toThrow();
+      runGitSync(["-C", repoPath, "checkout", "--", dirtyTracked]);
+
+      // Retrying with the SAME commandId and strategy now succeeds!
+      const retriedAdopt = await server.sessionManager.adoptArenaWinner("cmd-e2e9-nocache", {
+        type: "AdoptArenaWinner",
+        projectId: "proj-e2e9",
+        arenaGroupId: "arena-e2e9-nocache",
+        winnerThreadId: "w-e2e9-nocache-1",
+        strategy: "merge",
+      });
+      expect(retriedAdopt.duplicate).toBe(false);
+      expect(retriedAdopt.state.arenas["arena-e2e9-nocache"]?.status).toBe("adopted");
+
+      // Reusing same commandId with a DIFFERENT strategy ("pr" vs committed "merge") MUST reject
+      await expect(
+        server.sessionManager.adoptArenaWinner("cmd-e2e9-nocache", {
+          type: "AdoptArenaWinner",
+          projectId: "proj-e2e9",
+          arenaGroupId: "arena-e2e9-nocache",
+          winnerThreadId: "w-e2e9-nocache-1",
+          strategy: "pr",
+        }),
+      ).rejects.toThrow(/already used/i);
+
+      // Reusing same commandId & strategy returns idempotent duplicate
+      await expect(
+        server.sessionManager.adoptArenaWinner("cmd-e2e9-nocache", {
+          type: "AdoptArenaWinner",
+          projectId: "proj-e2e9",
+          arenaGroupId: "arena-e2e9-nocache",
+          winnerThreadId: "w-e2e9-nocache-1",
+          strategy: "merge",
+        }),
+      ).resolves.toMatchObject({ duplicate: true });
+
+      // Still create w-e2e9-after-fail for outbox cleanup check below
+      await server.commandQueue.enqueue({
+        commandId: "cmd-e2e9-after-fail-create",
+        source: "external",
+        command: {
+          type: "CreateThread",
+          projectId: "proj-e2e9",
+          threadId: "w-e2e9-after-fail",
+          role: "worker",
+          origin: "spawned",
+          title: "Retry commandId unlocked",
+          preferredEngine: "codex",
+          createWorktree: false,
+        },
+      });
+
+      // #2 Run-12: WorktreeBranchDeleteError preserves lingering branch cleanup in pending outbox across DB worktree removal
+      const remWt = await server.gitWorktree.createWorktree({
+        repoPath,
+        repoId: "repo-e2e9",
+        worktreesRoot: join(dir, "wt-rem"),
+        projectId: "proj-e2e9",
+        threadId: "w-e2e9-after-fail",
+        slug: "branch-retry",
+        baseBranch: "main",
+      });
+      await server.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordWorktreeCreated",
+          projectId: "proj-e2e9",
+          worktree: {
+            threadId: "w-e2e9-after-fail",
+            repoId: "repo-e2e9",
+            worktreePath: remWt.worktreePath,
+            branchName: remWt.branchName,
+            baseBranch: remWt.baseBranch,
+            baseCommit: remWt.baseCommit,
+          },
+        },
+      });
+      writeFileSync(join(remWt.worktreePath, "unmerged-retry.txt"), "keep branch alive\n", "utf8");
+      runGitSync(["-C", remWt.worktreePath, "add", "unmerged-retry.txt"]);
+      runGitSync(["-C", remWt.worktreePath, "commit", "-m", "unmerged commit"]);
+
+      const outboxId = "outbox-rem-retry-1";
+      server.mainDb.writer
+        .prepare(
+          `INSERT INTO outbox (id, project_id, effect_type, idempotency_class, payload_json, status, attempts, created_seq, updated_at)
+           VALUES (?, ?, 'REMOVE_WORKTREE', 'idempotent', ?, 'pending', 0, ?, ?)`,
+        )
+        .run(
+          outboxId,
+          "proj-e2e9",
+          JSON.stringify({
+            threadId: "w-e2e9-after-fail",
+            repoId: "repo-e2e9",
+            force: false,
+          }),
+          server.mainDb.readLatestSeq("proj-e2e9"),
+          Date.now(),
+        );
+      server.sessionManager.resumePendingOutboxEffects(
+        server.mainDb.listResumableIdempotentOutbox().filter((r) => r.id === outboxId),
+      );
+      const waitForDbCondition = async (cond: () => boolean, timeoutMs = 5_000): Promise<void> => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (cond()) {
+            return;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        throw new Error(`Timed out waiting for outbox cleanup condition for ${outboxId}`);
+      };
+      await waitForDbCondition(() => {
+        const row = server.mainDb.listAllOutbox().find((r) => r.id === outboxId);
+        return (
+          row?.status === "pending" &&
+          row.attempts >= 1 &&
+          server.mainDb.getThreadWorktree("w-e2e9-after-fail", "repo-e2e9") === null
+        );
+      });
+      expect(existsSync(remWt.worktreePath)).toBe(false);
+      const pendingRow = server.mainDb.listAllOutbox().find((r) => r.id === outboxId);
+      expect(pendingRow?.payloadJson).toContain(remWt.branchName);
+
+      // Re-running the same outbox effect with force=true deletes the lingering branch and marks done
+      server.mainDb.updateOutboxPayloadAndStatus(
+        outboxId,
+        JSON.stringify({
+          threadId: "w-e2e9-after-fail",
+          repoId: "repo-e2e9",
+          force: true,
+          branchName: remWt.branchName,
+          worktreePath: remWt.worktreePath,
+        }),
+        "pending",
+        null,
+        Date.now(),
+      );
+      server.sessionManager.resumePendingOutboxEffects(
+        server.mainDb.listResumableIdempotentOutbox().filter((r) => r.id === outboxId),
+      );
+      await waitForDbCondition(
+        () => server.mainDb.listAllOutbox().find((r) => r.id === outboxId)?.status === "done",
+      );
+      expect(runGitSync(["-C", repoPath, "branch", "--list", remWt.branchName]).trim()).toBe("");
+
+      // Run-17 Finding #6: StartArena committed receipt resend succeeds even after explicit baseBranch is deleted
+      runGitSync(["-C", repoPath, "branch", "ephemeral-r17-base", "main"]);
+      const firstR17Arena = await server.sessionManager.startArena("cmd-r17-arena-resend", {
+        type: "StartArena",
+        projectId: "proj-e2e9",
+        sourceThreadId: "coord-e2e9",
+        title: "Ephemeral Base Arena",
+        prompt: "Implement feature",
+        engines: ["codex", "claude"],
+        baseBranch: "ephemeral-r17-base",
+      });
+      expect(firstR17Arena.duplicate).toBe(false);
+      runGitSync(["-C", repoPath, "branch", "-D", "ephemeral-r17-base"]);
+      const resendR17Arena = await server.sessionManager.startArena("cmd-r17-arena-resend", {
+        type: "StartArena",
+        projectId: "proj-e2e9",
+        sourceThreadId: "coord-e2e9",
+        title: "Ephemeral Base Arena",
+        prompt: "Implement feature",
+        engines: ["codex", "claude"],
+        baseBranch: "ephemeral-r17-base",
+      });
+      expect(resendR17Arena.duplicate).toBe(true);
+      expect(resendR17Arena.seq).toBe(firstR17Arena.seq);
+
+      // Mismatched command type reusing StartArena commandId rejects cleanly
+      await expect(
+        server.sessionManager.startArena("cmd-e2e9-after-fail-create", {
+          type: "StartArena",
+          projectId: "proj-e2e9",
+          sourceThreadId: "coord-e2e9",
+          title: "Wrong type",
+          prompt: "Implement feature",
+          engines: ["codex", "claude"],
+        }),
+      ).rejects.toThrow(/already used/i);
+
+      // Run-17 Finding #5: cancelling one untrusted Arena participant before permission approval skips worktree creation & setup script for that participant
+      const setupMarkerFile = join(dir, "r17-setup-marker.log");
+      await server.commandQueue.enqueue({
+        source: "external",
+        command: {
+          type: "UpdateProjectSettings",
+          projectId: "proj-e2e9",
+          worktreeSetupScript:
+            process.platform === "win32"
+              ? `echo %ANYPROJECTS_WORKTREE_PATH%>>"${setupMarkerFile}"`
+              : `printf '%s\\n' "$ANYPROJECTS_WORKTREE_PATH" >> "${setupMarkerFile}"`,
+        },
+      });
+      await server.commandQueue.enqueue({
+        source: "external",
+        command: {
+          type: "SendPrompt",
+          projectId: "proj-e2e9",
+          threadId: "coord-e2e9",
+          turnId: "t-r17-untrusted-coord",
+          userMessageId: "m-r17-untrusted-coord",
+          text: "HOLD_COORDINATOR Trigger untrusted arena",
+          trustLevel: "untrusted",
+        },
+      });
+      await client.waitFor(
+        () => server.commandQueue.getState().turns["t-r17-untrusted-coord"]?.status === "streaming",
+      );
+      await server.sessionManager.startArena("cmd-r17-perm-cancel", {
+        type: "StartArena",
+        projectId: "proj-e2e9",
+        sourceThreadId: "coord-e2e9",
+        title: "Untrusted Partial Cancel Arena",
+        prompt: "Work safely",
+        engines: ["codex", "claude"],
+      });
+      const r17Arena = Object.values(server.commandQueue.getState().arenas).find(
+        (a) => a.projectId === "proj-e2e9" && a.title === "Untrusted Partial Cancel Arena",
+      );
+      expect(r17Arena).toBeDefined();
+      const cancelledWorkerId = r17Arena?.workerThreadIds[0] ?? "";
+      const keptWorkerId = r17Arena?.workerThreadIds[1] ?? "";
+      const cancelledTask = Object.values(server.commandQueue.getState().tasks).find(
+        (t) => t.assignedThreadId === cancelledWorkerId,
+      );
+      const pendingPerm = Object.values(server.commandQueue.getState().permissions).find(
+        (p) => p.threadId === "coord-e2e9" && p.status === "pending",
+      );
+      expect(cancelledTask).toBeDefined();
+      expect(pendingPerm).toBeDefined();
+      if (cancelledTask && pendingPerm) {
+        await server.commandQueue.enqueue({
+          source: "external",
+          command: {
+            type: "UpdateTaskStatus",
+            projectId: "proj-e2e9",
+            taskId: cancelledTask.id,
+            status: "cancelled",
+          },
+        });
+        await server.commandQueue.enqueue({
+          source: "external",
+          command: {
+            type: "ResolvePermission",
+            projectId: "proj-e2e9",
+            permissionId: pendingPerm.id,
+            decision: "approved",
+          },
+        });
+        await waitForDbCondition(
+          () => server.mainDb.getThreadWorktree(keptWorkerId, "repo-e2e9") !== null,
+        );
+        expect(server.mainDb.getThreadWorktree(cancelledWorkerId, "repo-e2e9")).toBeNull();
+        const markerLines = existsSync(setupMarkerFile)
+          ? readFileSync(setupMarkerFile, "utf8")
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .filter(Boolean)
+          : [];
+        expect(markerLines.length).toBe(1);
+        expect(markerLines.some((l) => l.includes(cancelledWorkerId))).toBe(false);
+        expect(markerLines.some((l) => l.includes(keptWorkerId))).toBe(true);
+      }
+      client.send({
+        t: "command",
+        commandId: "cmd-r17-coord-cancel",
+        payload: {
+          type: "CancelTurn",
+          projectId: "proj-e2e9",
+          threadId: "coord-e2e9",
+          turnId: "t-r17-untrusted-coord",
+          reason: "cleanup held coordinator turn",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-r17-coord-cancel");
+    } finally {
+      releaseWorkerBComplete?.();
+      (server.commandQueue as { enqueue: typeof server.commandQueue.enqueue }).enqueue =
+        origEnqueue;
+      await client.close();
+    }
+  }, 25_000);
+
+  it("Run-19 #5: UpdateProjectSettings increasing maxConcurrentWorkers promotes queued worker immediately", async () => {
+    const dir = makeTempDir("anyprojects-p4-r19-cap-");
+    const repoPath = createTempGitRepo(dir);
+    const dataDir = join(dir, "data");
+    const logPath = join(dir, "acp-r19-cap.log.jsonl");
+    const scriptPath = writePhase4MockAcp(dir, logPath);
+
+    const server = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      enableControlSocket: false,
+      enableWorkerFinishNudge: false,
+      scanThreadMarkersOnStartup: false,
+      spawnStagger: new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 }),
+      engineSpecFactory: buildEngineSpecFactory(scriptPath),
+    });
+    activeServers.push(server);
+
+    const client = await TestWsClient.connect(server.wsUrl);
+    try {
+      client.send({ t: "subscribe", projectId: "", liveThreads: [] });
+      await client.waitFor((f) => f.t === "snapshot");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-r19-cap-proj",
+        payload: {
+          type: "CreateProject",
+          projectId: "proj-r19-cap",
+          repoId: "repo-r19-cap",
+          primaryThreadId: "coord-r19-cap",
+          name: "Cap Promote",
+          rootPath: repoPath,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-r19-cap-proj");
+
+      client.send({
+        t: "command",
+        commandId: "cmd-r19-cap-1",
+        payload: {
+          type: "UpdateProjectSettings",
+          projectId: "proj-r19-cap",
+          maxConcurrentWorkers: 1,
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-r19-cap-1");
+
+      // Occupy slot 1 with HOLD_WORKER
+      client.send({
+        t: "command",
+        commandId: "cmd-r19-blk-th",
+        payload: {
+          type: "CreateThread",
+          projectId: "proj-r19-cap",
+          threadId: "w-r19-blk",
+          title: "Blocker",
+          preferredEngine: "codex",
+          role: "worker",
+          origin: "fork",
+          createWorktree: false,
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-r19-blk-th");
+      client.send({
+        t: "command",
+        commandId: "cmd-r19-blk-send",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-r19-cap",
+          threadId: "w-r19-blk",
+          turnId: "turn-r19-blk",
+          userMessageId: "msg-r19-blk",
+          text: "HOLD_WORKER",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-r19-blk-send");
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.threadId === "w-r19-blk" &&
+              op.turn.status === "streaming",
+          ),
+      );
+
+      // Enqueue a queued worker via BtwRequested while slot 1 is still held
+      client.send({
+        t: "command",
+        commandId: "cmd-r19-q",
+        payload: {
+          type: "BtwRequested",
+          projectId: "proj-r19-cap",
+          coordinatorThreadId: "coord-r19-cap",
+          text: "Promote me when maxConcurrentWorkers rises",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-r19-q");
+      const queuedWorker = Object.values(server.commandQueue.getState().threads).find(
+        (t) => t.projectId === "proj-r19-cap" && t.role === "worker" && t.id !== "w-r19-blk",
+      );
+      expect(queuedWorker?.status).toBe("queued");
+      const queuedId = queuedWorker?.id ?? "";
+      expect(queuedId.length).toBeGreaterThan(0);
+
+      // Increase maxConcurrentWorkers to 2 while blocker is still streaming -> queued worker promotes immediately
+      client.send({
+        t: "command",
+        commandId: "cmd-r19-cap-2",
+        payload: {
+          type: "UpdateProjectSettings",
+          projectId: "proj-r19-cap",
+          maxConcurrentWorkers: 2,
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-r19-cap-2");
+
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" &&
+              op.turn.threadId === queuedId &&
+              op.turn.status === "completed",
+          ),
+      );
+      expect(server.commandQueue.getState().turns["turn-r19-blk"]?.status).toBe("streaming");
+      expect(server.commandQueue.getState().threads["w-r19-blk"]?.status).not.toBe("completed");
+      expect(server.commandQueue.getState().threads[queuedId]?.status).not.toBe("queued");
+
+      // Cleanly cancel held blocker before shutdown
+      client.send({
+        t: "command",
+        commandId: "cmd-r19-blk-cancel",
+        payload: {
+          type: "CancelTurn",
+          projectId: "proj-r19-cap",
+          threadId: "w-r19-blk",
+          turnId: "turn-r19-blk",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-r19-blk-cancel");
+    } finally {
+      await client.close();
+    }
+  }, 20_000);
 });

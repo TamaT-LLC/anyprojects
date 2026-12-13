@@ -59,6 +59,7 @@ export interface SendPromptCommand {
   readonly triggerKind?: TurnTriggerKind;
   readonly trustLevel?: TrustLevel;
   readonly promoteTaskId?: string;
+  readonly promoteQueued?: boolean;
 }
 
 export interface SwitchEngineCommand {
@@ -76,6 +77,7 @@ export interface DispatchTurnCommand {
   readonly threadId: string;
   readonly turnId: string;
   readonly engineSessionId: string | null;
+  readonly repoId?: string | null;
   readonly startCheckpointRef?: string | null;
   readonly preambleBlobSha256?: string | null;
 }
@@ -164,6 +166,7 @@ export interface CompleteTurnCommand {
   readonly projectId: string;
   readonly threadId: string;
   readonly turnId: string;
+  readonly repoId?: string | null;
   readonly endCheckpointRef?: string | null;
 }
 
@@ -174,6 +177,7 @@ export interface FailTurnCommand {
   readonly turnId: string;
   readonly errorKind: EngineErrorKind | string;
   readonly errorDetail: string;
+  readonly repoId?: string | null;
   readonly endCheckpointRef?: string | null;
 }
 
@@ -183,6 +187,7 @@ export interface InterruptTurnCommand {
   readonly threadId: string;
   readonly turnId: string;
   readonly reason: string;
+  readonly preservePendingHandover?: boolean;
   readonly inflightMessages?: readonly {
     readonly messageId: string;
     readonly text: string;
@@ -437,6 +442,7 @@ export interface StartArenaCommand {
   readonly initialUserMessageIds: readonly string[];
   readonly taskIds?: readonly string[];
   readonly baseBranch?: string | null;
+  readonly baseRemoteRef?: string | null;
   readonly dedupKey?: string;
   readonly trustLevel?: TrustLevel;
   readonly permissionId?: string;
@@ -458,6 +464,7 @@ export interface FinalizeArenaAdoptionCommand {
   readonly projectId: string;
   readonly arenaGroupId: string;
   readonly winnerThreadId: string;
+  readonly strategy?: "merge" | "pr";
   readonly adoptedCommit?: string | null;
   readonly mergedIntoBranch?: string | null;
   readonly prUrl?: string | null;
@@ -503,6 +510,7 @@ export interface RecordQuotaFailureCommand {
   readonly turnId?: string | null;
   readonly failoverTurnId?: string;
   readonly failoverUserMessageId?: string;
+  readonly suppressAutoFailover?: boolean;
 }
 
 export interface ResetCircuitBreakerCommand {
@@ -512,6 +520,13 @@ export interface ResetCircuitBreakerCommand {
   readonly state?: CircuitBreakerState;
   readonly expectedOpenedAt?: number | null;
   readonly expectedConsecutiveQuotaErrors?: number;
+  readonly skipThreadIds?: readonly string[];
+}
+
+export interface FlushPendingFailoverHandoverCommand {
+  readonly type: "FlushPendingFailoverHandover";
+  readonly projectId: string;
+  readonly threadId: string;
 }
 
 export interface AcceptFailoverCommand {
@@ -587,6 +602,7 @@ export type Command =
   | TriggerDueReminderCommand
   | RecordQuotaFailureCommand
   | ResetCircuitBreakerCommand
+  | FlushPendingFailoverHandoverCommand
   | AcceptFailoverCommand
   | DismissFailoverCommand
   | UpdateProjectSettingsCommand;

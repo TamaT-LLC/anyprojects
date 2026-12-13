@@ -188,7 +188,9 @@ export class EventSink {
        VALUES (?, ?, ?, ?)`,
     );
     this.stmtMaxProjectSeq = w.prepare(
-      `SELECT COALESCE(MAX(seq), 0) AS max_seq FROM event_log WHERE project_id = ?`,
+      `SELECT COALESCE(MAX(seq), 0) AS max_seq
+       FROM event_log
+       WHERE project_id = ? OR event_type = 'EngineCircuitUpdated'`,
     );
     this.stmtInsertEvent = w.prepare(
       `INSERT INTO event_log
@@ -219,10 +221,10 @@ export class EventSink {
       `INSERT INTO threads
          (id, project_id, role, origin, arena_group_id, parent_thread_id,
           fork_from_seq, title, preferred_engine, preferred_model, preferred_effort,
-          status, read_only, remind_at, remind_note, finish_summary, finish_next_steps,
+          status, read_only, requires_detached_worktree, remind_at, remind_note, finish_summary, finish_next_steps,
           latest_checkpoint_summary, latest_checkpoint_ref, conflict_thread_ids_json,
           revision, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtUpdateThreadEngine = w.prepare(
       `UPDATE threads
@@ -249,8 +251,8 @@ export class EventSink {
 
     this.stmtUpsertWorktree = w.prepare(
       `INSERT OR REPLACE INTO thread_worktrees
-         (thread_id, repo_id, worktree_path, branch_name, base_branch, base_commit)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+         (thread_id, repo_id, worktree_path, branch_name, base_branch, base_remote_ref, base_commit)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtDeleteWorktree = w.prepare(
       `DELETE FROM thread_worktrees WHERE thread_id = ? AND repo_id = ?`,
@@ -314,9 +316,9 @@ export class EventSink {
     this.stmtInsertTurn = w.prepare(
       `INSERT INTO turns
          (id, thread_id, engine_session_id, trigger_kind, trust_level, status,
-          preamble_blob_sha256, start_checkpoint_ref, end_checkpoint_ref,
+          ordinal, preamble_blob_sha256, start_checkpoint_ref, end_checkpoint_ref,
           error_kind, error_detail, started_at, ended_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtUpdateTurnDispatched = w.prepare(
       `UPDATE turns
@@ -418,8 +420,8 @@ export class EventSink {
     this.stmtUpsertFailoverSuggestion = w.prepare(
       `INSERT OR REPLACE INTO failover_suggestions
          (id, project_id, thread_id, failed_engine, suggested_engine, reason,
-          status, created_at, resolved_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          status, trust_level, created_at, resolved_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtUpsertBtwChip = w.prepare(
       `INSERT OR REPLACE INTO btw_chips
@@ -574,6 +576,9 @@ export class EventSink {
       preferredEffort: (row.preferred_effort as string | null) ?? null,
       status: row.status as Thread["status"],
       ...(Number(row.read_only ?? 0) !== 0 ? { readOnly: true } : {}),
+      ...(Number(row.requires_detached_worktree ?? 0) !== 0
+        ? { requiresDetachedWorktree: true }
+        : {}),
       remindAt: (row.remind_at as number | null) ?? null,
       ...(row.remind_note !== undefined
         ? { remindNote: (row.remind_note as string | null) ?? null }
@@ -740,28 +745,7 @@ export class EventSink {
         if (updated) {
           ops.push({ op: "thread.upserted", thread: updated });
         }
-        const btwChange = this.stmtUpdateBtwChipsStatusByWorker.run(
-          event.payload.status,
-          event.payload.threadId,
-        );
-        if (btwChange.changes > 0) {
-          const chipRows = this.stmtSelectBtwChipsByWorker.all(event.payload.threadId) as Array<
-            Record<string, unknown>
-          >;
-          for (const row of chipRows) {
-            const chip: BtwChipItem = {
-              kind: "btwChip",
-              id: String(row.id),
-              threadId: String(row.thread_id),
-              workerThreadId: String(row.worker_thread_id),
-              title: String(row.title),
-              readOnly: Number(row.read_only ?? 0) !== 0,
-              ...(row.engine ? { engine: row.engine as EngineId } : {}),
-              ...(row.status ? { status: row.status as ThreadStatus } : {}),
-            };
-            ops.push({ op: "btw.updated", chip });
-          }
-        }
+        this.syncBtwChipStatusProjection(event.payload.threadId, event.payload.status, ops);
         break;
       }
 
@@ -774,6 +758,7 @@ export class EventSink {
           turn.triggerKind,
           turn.trustLevel,
           turn.status,
+          turn.ordinal ?? null,
           turn.preambleBlobSha256,
           turn.startCheckpointRef,
           turn.endCheckpointRef,
@@ -998,6 +983,7 @@ export class EventSink {
           worktree.worktreePath,
           worktree.branchName,
           worktree.baseBranch,
+          worktree.baseRemoteRef ?? null,
           worktree.baseCommit,
         );
         ops.push({ op: "worktree.created", worktree });
@@ -1275,6 +1261,7 @@ export class EventSink {
         const updated = this.readThreadProjection(event.payload.threadId);
         if (updated) {
           ops.push({ op: "thread.upserted", thread: updated });
+          this.syncBtwChipStatusProjection(event.payload.threadId, updated.status, ops);
         }
         break;
       }
@@ -1284,6 +1271,7 @@ export class EventSink {
         const updated = this.readThreadProjection(event.payload.threadId);
         if (updated) {
           ops.push({ op: "thread.upserted", thread: updated });
+          this.syncBtwChipStatusProjection(event.payload.threadId, updated.status, ops);
         }
         break;
       }
@@ -1293,6 +1281,7 @@ export class EventSink {
         const updated = this.readThreadProjection(event.payload.threadId);
         if (updated) {
           ops.push({ op: "thread.upserted", thread: updated });
+          this.syncBtwChipStatusProjection(event.payload.threadId, updated.status, ops);
         }
         break;
       }
@@ -1322,12 +1311,40 @@ export class EventSink {
           suggestion.suggestedEngine,
           suggestion.reason,
           suggestion.status,
+          suggestion.trustLevel ?? null,
           suggestion.createdAt,
           suggestion.resolvedAt,
         );
         ops.push({ op: "failover.upserted", suggestion });
         break;
       }
+    }
+  }
+
+  private syncBtwChipStatusProjection(
+    workerThreadId: string,
+    status: ThreadStatus,
+    ops: ProjectionOp[],
+  ): void {
+    const btwChange = this.stmtUpdateBtwChipsStatusByWorker.run(status, workerThreadId);
+    if (btwChange.changes <= 0) {
+      return;
+    }
+    const chipRows = this.stmtSelectBtwChipsByWorker.all(workerThreadId) as Array<
+      Record<string, unknown>
+    >;
+    for (const row of chipRows) {
+      const chip: BtwChipItem = {
+        kind: "btwChip",
+        id: String(row.id),
+        threadId: String(row.thread_id),
+        workerThreadId: String(row.worker_thread_id),
+        title: String(row.title),
+        readOnly: Number(row.read_only ?? 0) !== 0,
+        ...(row.engine ? { engine: row.engine as EngineId } : {}),
+        ...(row.status ? { status: row.status as ThreadStatus } : {}),
+      };
+      ops.push({ op: "btw.updated", chip });
     }
   }
 
@@ -1367,6 +1384,7 @@ export class EventSink {
       thread.preferredEffort,
       thread.status,
       thread.readOnly ? 1 : 0,
+      thread.requiresDetachedWorktree ? 1 : 0,
       thread.remindAt,
       thread.remindNote ?? null,
       thread.finishSummary,
