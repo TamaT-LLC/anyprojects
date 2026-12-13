@@ -37,6 +37,7 @@ import {
   Show,
   Switch,
 } from "solid-js";
+import { nextProjectAction } from "../project-activity.js";
 import {
   getLiveSlashValidationError,
   matchLeadingSlashCommand,
@@ -370,6 +371,11 @@ export function ChatTimeline(props: ChatTimelineProps) {
   const showCommands = () => commandMenu() ?? !!leadingSlashMatch();
   const [awayFromBottom, setAwayFromBottom] = createSignal(false);
   const isMain = () => props.thread?.role === "coordinator";
+  const next = createMemo(() =>
+    props.showApprovalNotice && props.thread
+      ? nextProjectAction(props.activity, props.thread.id)
+      : null,
+  );
   const welcome = () =>
     isMain() &&
     !props.itemIds.length &&
@@ -411,7 +417,14 @@ export function ChatTimeline(props: ChatTimelineProps) {
   });
 
   const dismissComposerOptions = (ev: KeyboardEvent) => {
-    if (ev.key !== "Escape" || ev.isComposing || (!showCommands() && !showModelOptions())) return;
+    if (
+      ev.key !== "Escape" ||
+      ev.isComposing ||
+      ev.defaultPrevented ||
+      (!showCommands() && !showModelOptions())
+    )
+      return;
+    if (ev.target instanceof Element && ev.target.closest("dialog[open]")) return;
     ev.preventDefault();
     setShowCommands(false);
     setShowModelOptions(false);
@@ -612,7 +625,6 @@ export function ChatTimeline(props: ChatTimelineProps) {
     const viewport = scrollContainer;
     const observer = new ResizeObserver(() => {
       if (stickToBottom) viewport.scrollTop = viewport.scrollHeight;
-      else handleScroll();
     });
     observer.observe(viewport);
     observer.observe(historyContent);
@@ -666,10 +678,6 @@ export function ChatTimeline(props: ChatTimelineProps) {
   };
 
   const handleKeyDown = (ev: KeyboardEvent) => {
-    if (ev.key === "Escape") {
-      dismissComposerOptions(ev);
-      return;
-    }
     if (ev.key === "Tab" && !ev.shiftKey && !ev.isComposing && showCommands()) {
       const partial = partialSlashHint();
       if (partial) {
@@ -994,7 +1002,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
             </Show>
             <Show when={isMain()}>
               <WorkSummary
-                showNext={props.showApprovalNotice}
+                next={next()}
                 activity={props.activity}
                 onOpenDiff={props.onOpenDiff}
                 onOpenPanel={props.onOpenPanel}
@@ -1007,7 +1015,11 @@ export function ChatTimeline(props: ChatTimelineProps) {
       </div>
 
       <Show when={props.thread}>
-        <div class="ap-composer-wrap ap-scroll">
+        <fieldset
+          class="ap-composer-wrap ap-scroll min-w-0"
+          aria-label="Message composer"
+          onKeyDown={dismissComposerOptions}
+        >
           <Show when={awayFromBottom()}>
             <button
               type="button"
@@ -1033,22 +1045,18 @@ export function ChatTimeline(props: ChatTimelineProps) {
               </Show>
             </div>
           </Show>
-          <Show when={props.showApprovalNotice}>
-            <NextAction
-              activity={props.activity}
-              onOpenPanel={props.onOpenPanel}
-              threadId={props.thread?.id ?? null}
-              onSelectArena={props.onSelectArena}
-              onSelectThread={props.onSelectThread}
-              onOpenDiff={props.onOpenDiff}
-            />
-          </Show>
+          <NextAction
+            next={next()}
+            onOpenPanel={props.onOpenPanel}
+            onSelectArena={props.onSelectArena}
+            onSelectThread={props.onSelectThread}
+            onOpenDiff={props.onOpenDiff}
+          />
           {/* Optional Model / Effort Override Bar */}
           <Show when={canControlThread() && showModelOptions() && props.thread}>
             {(t) => (
               <form
                 onSubmit={handleApplyModelOptions}
-                onKeyDown={dismissComposerOptions}
                 class="flex flex-wrap items-center gap-2 ap-model"
               >
                 <span class="shrink-0 font-mono text-[10.5px] text-zinc-400">
@@ -1101,7 +1109,6 @@ export function ChatTimeline(props: ChatTimelineProps) {
                       <button
                         type="button"
                         title={`${hint.description} — ${hint.syntax}`}
-                        onKeyDown={dismissComposerOptions}
                         aria-pressed={isExact()}
                         disabled={!props.thread || !props.isConnected || isComposerBlocked()}
                         onClick={() => {
@@ -1385,7 +1392,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
               </For>
             </div>
           </Show>
-        </div>
+        </fieldset>
       </Show>
     </div>
   );

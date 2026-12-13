@@ -12,7 +12,7 @@ import type {
   WorkspaceProjectionSnapshot,
 } from "@anyprojects/contracts";
 import { describe, expect, it, vi } from "vitest";
-import { reviewCautions } from "../src/arena-review.js";
+import { matchesArenaDraft, reviewCautions } from "../src/arena-review.js";
 import {
   buildArenaWorkerEntries,
   compareTurnsNewestFirst,
@@ -132,6 +132,16 @@ function makeSnapshot(
 }
 
 describe("Phase 4 Slash Command Parser", () => {
+  it("only consumes a matching comparison draft, independent of engine order", () => {
+    const input = { prompt: "Test", engines: ["claude", "codex"] } as const;
+    expect(matchesArenaDraft(" Test ", input)).toBe(true);
+    expect(matchesArenaDraft("/arena codex,claude Test", input)).toBe(true);
+    expect(matchesArenaDraft("/arena claude,agy Test", input)).toBe(false);
+    expect(matchesArenaDraft("/arena claude,codex,grok Test", input)).toBe(false);
+    expect(matchesArenaDraft("/arena claude,codex Other", input)).toBe(false);
+    expect(matchesArenaDraft("/ask Test", { ...input, prompt: "/ask Test" })).toBe(false);
+  });
+
   it("parses /btw with optional --engine, --read-only, and --from flags", () => {
     expect(parseSlashCommand("/btw Fix typo in README")).toEqual({
       kind: "btw",

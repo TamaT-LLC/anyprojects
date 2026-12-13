@@ -522,7 +522,7 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
                   <button
                     type="button"
                     data-subscription-poll={sub.id}
-                    aria-label={`Poll Now: ${sub.name}`}
+                    aria-label={`Check now: ${sub.name}`}
                     disabled={!canEdit() || !sub.enabled}
                     onClick={() => props.onPollNow(sub.id)}
                     class="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[10.5px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"

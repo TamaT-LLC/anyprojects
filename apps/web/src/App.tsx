@@ -9,6 +9,7 @@ import {
   type Turn,
 } from "@anyprojects/contracts";
 import { createEffect, createMemo, createSignal, on, onCleanup, Show } from "solid-js";
+import { matchesArenaDraft } from "./arena-review.js";
 import { type ArenaAdoptionStrategy, ArenaSplitView } from "./components/ArenaSplitView.js";
 import {
   type AppliedEngineConfig,
@@ -67,7 +68,6 @@ import {
   isRemoteSupervisorContext,
   type RemoteAuthState,
 } from "./remote-auth.js";
-import { parseSlashCommand } from "./slash-commands.js";
 import { createWorkspaceStore } from "./store.js";
 import { loadPersistedUiSession, savePersistedUiSession } from "./ui-session-storage.js";
 import { createWorkspaceWsClient, type WorkspaceWsClient } from "./ws-client.js";
@@ -1206,11 +1206,6 @@ export function App() {
       ? `${input.prompt}\n\nFor web changes, leave a preview of the actual result in the existing static build output, a standalone preview.html or a preview.png screenshot. Summarize checks and anything unverified. Ask before installing dependencies or starting a server.`
       : input.prompt;
     const draft = currentThreadDraft();
-    // A comparison can be started alongside an unrelated unsent chat or slash
-    // command. Acknowledge only an identical prompt, leaving other drafts intact.
-    const parsed = parseSlashCommand(draft.trim());
-    const matches =
-      parsed.kind === "arena" ? parsed.prompt === input.prompt : draft.trim() === input.prompt;
     const res = wsClient?.startArena({
       projectId,
       sourceThreadId,
@@ -1225,7 +1220,7 @@ export function App() {
         projectId,
         sourceThreadId,
         prompt,
-        draft: matches ? draft : null,
+        draft: matchesArenaDraft(draft, input) ? draft : null,
         onSettled,
         previous: new Set(Object.keys(store.state.arenas)),
       });
@@ -1243,7 +1238,7 @@ export function App() {
     if (!projectId) {
       return;
     }
-    wsClient?.adoptArenaWinner({
+    return wsClient?.adoptArenaWinner({
       projectId,
       arenaGroupId,
       winnerThreadId,
@@ -1256,7 +1251,7 @@ export function App() {
     if (!projectId) {
       return;
     }
-    wsClient?.discardArena({
+    return wsClient?.discardArena({
       projectId,
       arenaGroupId,
     });

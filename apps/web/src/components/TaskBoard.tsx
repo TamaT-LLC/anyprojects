@@ -374,7 +374,7 @@ export function TaskBoard(props: TaskBoardProps) {
         </div>
       </div>
 
-      <Show when={visibleFlatTasks().length > 0 && props.onOpenCoordinatorForTask}>
+      <Show when={(board().count > 0 || props.tasks.length > 0) && props.onOpenCoordinatorForTask}>
         {(openCoord) => (
           <button
             type="button"

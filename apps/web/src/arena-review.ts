@@ -7,6 +7,22 @@ import type {
   ToolCallItem,
   Turn,
 } from "@anyprojects/contracts";
+import { parseSlashCommand } from "./slash-commands.js";
+
+/** Only consume the draft that the user actually sent, regardless of checkbox order. */
+export function matchesArenaDraft(
+  draft: string,
+  input: { prompt: string; engines: readonly EngineId[] },
+) {
+  const parsed = parseSlashCommand(draft);
+  if (parsed.kind === "prompt") return parsed.text === input.prompt;
+  return (
+    parsed.kind === "arena" &&
+    parsed.prompt === input.prompt &&
+    parsed.engines.length === input.engines.length &&
+    parsed.engines.every((engine) => input.engines.includes(engine))
+  );
+}
 
 export type ArenaAdoptionStrategy = "merge" | "pr";
 

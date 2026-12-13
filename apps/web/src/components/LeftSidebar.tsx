@@ -716,7 +716,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
     const status = () => item()?.status ?? "idle";
     const coordinator = () => item()?.role === "coordinator";
     const title = () => item()?.title ?? id;
-    const reminder = () => item()?.remindAt;
+    const reminder = () => (status() === "archived" ? null : item()?.remindAt);
     const conflicts = () =>
       props.conflictsByThread[id]?.flatMap((c) => c.conflictingFiles).join(", ");
     return (

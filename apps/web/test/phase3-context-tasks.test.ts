@@ -492,6 +492,29 @@ describe("Phase 3 Shared Task Board, Shared Context, Autonomous Guard & WS Comma
   });
 });
 
+it("keeps the match in the snippet after Unicode expansion", () => {
+  const context = {
+    docs: {
+      goal: {
+        projectId: "p",
+        docName: "goal",
+        version: 1,
+        sections: [
+          { sectionId: "one", heading: "One", body: `${"ﬁ".repeat(200)}同期` },
+          { sectionId: "two", heading: "Two", body: `${"İ".repeat(200)}同期` },
+        ],
+      },
+    },
+    entries: [],
+    proposals: [],
+    overallVersion: 1,
+  } as const;
+  expect(searchProjectContext(context, "同期")).toMatchObject([
+    { id: "one", snippet: expect.stringContaining("同期") },
+    { id: "two", snippet: expect.stringContaining("同期") },
+  ]);
+});
+
 it("finds published notes and sections across scripts without exposing pending proposals", () => {
   const context = {
     docs: {

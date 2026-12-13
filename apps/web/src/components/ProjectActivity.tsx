@@ -13,7 +13,7 @@ import {
 import { createMemo, For, Show } from "solid-js";
 import {
   chatComparisons,
-  nextProjectAction,
+  type ProjectAction,
   type ProjectActivity,
   THREAD_LABEL,
 } from "../project-activity.js";
@@ -29,13 +29,9 @@ export interface ProjectActions {
   onSelectThread: (id: string) => void;
 }
 
-export function NextAction(props: ProjectActions & { threadId: string | null }) {
-  const next = createMemo(() => {
-    const thread = props.threadId ? props.activity.byId.get(props.threadId) : undefined;
-    return nextProjectAction(props.activity, thread?.role === "worker" ? thread.id : undefined);
-  });
+export function NextAction(props: Omit<ProjectActions, "activity"> & { next: ProjectAction }) {
   function open() {
-    const target = next();
+    const target = props.next;
     if (!target) return;
     switch (target.kind) {
       case "permission":
@@ -61,44 +57,42 @@ export function NextAction(props: ProjectActions & { threadId: string | null }) 
     }
   }
   return (
-    <Show when={next()} keyed>
+    <Show when={props.next} keyed>
       {(action) => (
-        <Show when={action.kind !== "input" || action.id !== props.threadId}>
-          <button
-            type="button"
-            class="ap-approval"
-            data-priority={action.kind}
-            data-external={action.kind === "permission" && action.external > 0}
-            onClick={open}
-          >
-            <Icon
-              name={
-                {
-                  permission:
-                    action.kind === "permission" && action.external ? ShieldAlert : ShieldCheck,
-                  limit: Inbox,
-                  input: MessageSquare,
-                  comparison: GitCompare,
-                  review: FileSearch,
-                  context: BookOpen,
-                }[action.kind]
-              }
-              size={16}
-            />
-            <span class="min-w-0 flex-1 truncate text-left" title={action.label}>
-              {action.label}
-            </span>
-            <span class="shrink-0 font-semibold">{action.action}</span>
-            <Icon name={ArrowUpRight} size={14} />
-          </button>
-        </Show>
+        <button
+          type="button"
+          class="ap-approval"
+          data-priority={action.kind}
+          data-external={action.kind === "permission" && action.external > 0}
+          onClick={open}
+        >
+          <Icon
+            name={
+              {
+                permission:
+                  action.kind === "permission" && action.external ? ShieldAlert : ShieldCheck,
+                limit: Inbox,
+                input: MessageSquare,
+                comparison: GitCompare,
+                review: FileSearch,
+                context: BookOpen,
+              }[action.kind]
+            }
+            size={16}
+          />
+          <span class="min-w-0 flex-1 truncate text-left" title={action.label}>
+            {action.label}
+          </span>
+          <span class="shrink-0 font-semibold">{action.action}</span>
+          <Icon name={ArrowUpRight} size={14} />
+        </button>
       )}
     </Show>
   );
 }
 
-export function WorkSummary(props: ProjectActions & { showNext: boolean }) {
-  const comparisons = createMemo(() => chatComparisons(props.activity, props.showNext));
+export function WorkSummary(props: ProjectActions & { next: ProjectAction }) {
+  const comparisons = createMemo(() => chatComparisons(props.activity, props.next));
   const work = () => props.activity;
   const total = () => work().tasks.length + work().independent.length;
   const rows = createMemo(() =>

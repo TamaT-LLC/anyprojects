@@ -77,6 +77,7 @@ export interface DiffViewerProps {
   readonly worktree: ThreadWorktreeInfo | undefined;
   readonly diff: ThreadDiffPayload | undefined;
   readonly diffLoading: boolean;
+  readonly diffError: string | null | undefined;
   readonly conflicts: readonly ThreadConflictInfo[];
   readonly threads: Readonly<Record<string, Thread>>;
   readonly prs: readonly PullRequestInfo[];
@@ -320,6 +321,11 @@ export function DiffViewer(props: DiffViewerProps) {
   };
 
   const files = createMemo(() => props.diff?.files ?? []);
+  const confirmedEmpty = () =>
+    !props.diffLoading &&
+    !props.diffError &&
+    props.diff?.truncated === false &&
+    files().length === 0;
 
   const totals = createMemo(() => {
     let additions = 0;
@@ -479,9 +485,11 @@ export function DiffViewer(props: DiffViewerProps) {
           <div class="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 px-3.5 py-5 text-center text-[12px] text-zinc-500">
             {props.diffLoading
               ? "Looking for changes…"
-              : props.diff
+              : confirmedEmpty()
                 ? "No changed files in this thread"
-                : "Refresh to check for changes."}
+                : props.diff?.truncated && !props.diffError
+                  ? "The diff was truncated before any files could be shown."
+                  : "Refresh to check for changes."}
           </div>
         }
       >
@@ -601,7 +609,7 @@ export function DiffViewer(props: DiffViewerProps) {
                       {props.projectName ? `${props.projectName} / ` : ""}
                       {t().title}
                     </span>
-                    <Show when={files().length === 0}>
+                    <Show when={confirmedEmpty()}>
                       <span class="shrink-0 text-[10px] text-zinc-500">No local changes</span>
                     </Show>
                   </div>

@@ -21,20 +21,28 @@ export function createWorkspacePanels() {
   const overlay = () => isCompact() && (left() || right());
   let restoreFocus: HTMLElement | null = null;
 
-  const resize = () => {
-    setCompact(compact.matches);
-    setLeft(!compact.matches);
-    if (compact.matches) setRight(false);
-    restoreFocus = null;
-  };
   const close = () => {
     if (!overlay() && !right()) return;
     if (isCompact()) setLeft(false);
     setRight(false);
     const target = restoreFocus;
     restoreFocus = null;
-    if (target?.isConnected && !target.closest("[hidden]")) target.focus({ preventScroll: true });
-    else document.querySelector<HTMLElement>("[data-open-details]")?.focus();
+    if (
+      target?.isConnected &&
+      !target.closest("[hidden], [inert]") &&
+      target.checkVisibility({ visibilityProperty: true })
+    ) {
+      target.focus({ preventScroll: true });
+    } else {
+      document.querySelector<HTMLElement>("[data-open-details]")?.focus();
+    }
+  };
+  const resize = () => {
+    // An open right panel survives a switch to desktop. Keep its original trigger.
+    if (compact.matches && right()) close();
+    setCompact(compact.matches);
+    setLeft(!compact.matches);
+    if (!right()) restoreFocus = null;
   };
   const open = (side: "left" | "right") => {
     if (side === "left" ? left() : right()) return;

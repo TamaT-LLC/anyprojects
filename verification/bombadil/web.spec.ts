@@ -137,7 +137,8 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     (rightAside || doc.querySelector('button[data-open-details][aria-expanded="false"]')) &&
       (!leftAside?.hasAttribute("hidden") ||
         doc.querySelector('button[aria-label="Toggle projects"]:not([hidden])')) &&
-      (!mainEl?.hasAttribute("inert") || rightAside || !leftAside?.hasAttribute("hidden")),
+      (!mainEl?.hasAttribute("inert") || rightAside || !leftAside?.hasAttribute("hidden")) &&
+      (!doc.querySelector(".ap-backdrop") || doc.querySelector(".ap-header")?.closest("[inert]")),
   );
 
   const threadButtons = leftAside

@@ -62,6 +62,8 @@ export {
   resolveTerminalFetchKey,
 } from "../arena-review.js";
 
+type DecisionRequest = { readonly sent: boolean; readonly commandId: string };
+
 export interface ArenaSplitViewProps {
   readonly arena: ArenaGroup;
   readonly threads: Readonly<Record<string, Thread>>;
@@ -88,8 +90,8 @@ export interface ArenaSplitViewProps {
     arenaGroupId: string,
     winnerThreadId: string,
     strategy: ArenaAdoptionStrategy,
-  ) => void;
-  readonly onDiscardArena: (arenaGroupId: string) => void;
+  ) => DecisionRequest | undefined;
+  readonly onDiscardArena: (arenaGroupId: string) => DecisionRequest | undefined;
   readonly onDismissError: () => void;
   readonly highlightClient?: ShikiHighlightClient;
 }
@@ -434,7 +436,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
   const [decision, setDecision] = createSignal<
     { threadId: string; revision: string } | "discard"
   >();
-  const [pending, setPending] = createSignal(false);
+  const [pendingId, setPendingId] = createSignal<string>();
   const selected = createMemo(() => {
     const target = decision();
     return target && target !== "discard" ? entriesById()[target.threadId] : undefined;
@@ -461,7 +463,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
   const syncable = () =>
     pairIds().every((id) => sourceFor(id)?.kind === "site" && !attachments()[id]);
   const bridge = createPreviewBridge(() => synced() && syncable());
-  const reviewable = () => props.canManage && props.isConnected && !isFinalized() && !pending();
+  const reviewable = () => props.canManage && props.isConnected && !isFinalized() && !pendingId();
   const letter = (index: number) => String.fromCharCode(65 + index);
   const label = (entry: ArenaWorkerEntry) => ENGINE_META[entry.engine].label;
   const stateLabel = (entry: ArenaWorkerEntry) =>
@@ -496,10 +498,11 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
   const confirm = (strategy: ArenaAdoptionStrategy) => {
     if (!validDecision()) return;
     const entry = selected();
-    setPending(true);
+    const request = entry
+      ? props.onAdoptWinner(props.arena.id, entry.threadId, strategy)
+      : props.onDiscardArena(props.arena.id);
     setDecision(undefined);
-    if (entry) props.onAdoptWinner(props.arena.id, entry.threadId, strategy);
-    else props.onDiscardArena(props.arena.id);
+    if (request?.sent) setPendingId(request.commandId);
   };
   const allItems = createMemo(() => Object.values(props.items));
   const previewKey = createMemo(() =>
@@ -531,7 +534,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
         setPair([0, 1]);
         setExpanded(null);
         setDecision(undefined);
-        setPending(false);
+        setPendingId(undefined);
         attach({});
       },
     ),
@@ -539,9 +542,11 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
   createEffect(() => {
     if (isFinalized() || !props.isConnected || !props.canManage) {
       setDecision(undefined);
-      setPending(false);
+      setPendingId(undefined);
     }
-    if (props.lastError) setPending(false);
+    // Solid can merge successive errors into the same store object.
+    const failedId = props.lastError?.commandId;
+    if (failedId && failedId === pendingId()) setPendingId(undefined);
   });
   function selectPair(side: number, index: number) {
     setPair((prev) => {
@@ -711,7 +716,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
           </Show>
         </div>
       </Show>
-      <Show when={pending()}>
+      <Show when={pendingId()}>
         <div role="status" class="ap-no-preview">
           Applying your decision…
         </div>

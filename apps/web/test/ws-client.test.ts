@@ -376,7 +376,16 @@ describe("Ephemeral Arena previews", () => {
     return {
       ...frame,
       t: "arenaPreview" as const,
-      previews: [{ threadId: "a", kind: "unavailable" as const, reason: "build" as const }],
+      previews: [
+        {
+          threadId: "a",
+          kind: "site" as const,
+          entry: "index.html",
+          url: `http://${"a".repeat(32)}.localhost:43225/`,
+          modifiedAt: 1,
+        },
+        { threadId: "b", kind: "unavailable" as const, reason: "build" as const },
+      ],
     };
   }
 

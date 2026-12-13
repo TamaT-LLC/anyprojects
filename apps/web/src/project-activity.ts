@@ -132,7 +132,9 @@ export function projectActivity(input: ActivityInput) {
 }
 
 /** One direct next step; the full list remains available in the project inbox. */
-export function nextProjectAction(work: ProjectActivity, workerId?: string) {
+export function nextProjectAction(work: ProjectActivity, currentThreadId?: string) {
+  const thread = currentThreadId ? work.byId.get(currentThreadId) : undefined;
+  const workerId = thread?.role === "worker" ? thread.id : undefined;
   const belongs = (item: { threadId: string }) => !workerId || item.threadId === workerId;
   const requests = work.permissions.filter(belongs);
   const external = requests.filter(isUntrustedPermission);
@@ -155,12 +157,12 @@ export function nextProjectAction(work: ProjectActivity, workerId?: string) {
       action: "Review options",
     };
   if (workerId) return null;
-  const thread = work.waiting[0];
-  if (thread)
+  const waiting = work.waiting.find((t) => t.id !== currentThreadId);
+  if (waiting)
     return {
       kind: "input" as const,
-      id: thread.id,
-      label: `${THREAD_LABEL[thread.status]} · ${thread.title}`,
+      id: waiting.id,
+      label: `${THREAD_LABEL[waiting.status]} · ${waiting.title}`,
       action: "Open chat",
     };
   const comparison = work.ready[0];
@@ -191,9 +193,10 @@ export function nextProjectAction(work: ProjectActivity, workerId?: string) {
   return null;
 }
 
+export type ProjectAction = ReturnType<typeof nextProjectAction>;
+
 /** Keep long queues from pushing the conversation off screen. The Tasks view lists all groups. */
-export function chatComparisons(work: ProjectActivity, showNext: boolean) {
-  const next = showNext ? nextProjectAction(work) : null;
+export function chatComparisons(work: ProjectActivity, next: ProjectAction) {
   const groups = [...work.ready, ...work.comparing];
   // An Arena already offered above the composer takes one of the two visible slots.
   const offset = next?.kind === "comparison" ? 1 : 0;

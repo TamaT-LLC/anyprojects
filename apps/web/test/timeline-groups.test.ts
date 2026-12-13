@@ -32,6 +32,14 @@ describe("Chat activity", () => {
     expect(summary.groups.get("a")).toEqual(first);
     expect(summary.groups.get("e")).toEqual(last);
   });
+  it("keeps turns distinct within the same thread", () => {
+    const first = [call("a"), call("b")];
+    const next = [call("c", { turnId: "next" }), call("d", { turnId: "next" })];
+    const summary = group([...first, ...next]);
+    expect(summary.visible).toEqual(["a", "c"]);
+    expect(summary.groups.get("a")).toEqual(first);
+    expect(summary.groups.get("c")).toEqual(next);
+  });
   it.each(["failed", "cancelled", "running"] as const)("keeps a %s step visible", (status) => {
     const summary = group([call("a"), call("b"), call("alert", { status }), call("d"), call("e")]);
     expect(summary.visible).toEqual(["a", "alert", "d"]);

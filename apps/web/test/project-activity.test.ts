@@ -151,8 +151,12 @@ describe("Project progress and inbox", () => {
     const another = { ...arena, id: "second" };
     const running = { ...arena, id: "waiting", status: "running" as const };
     const busy = projectActivity({ ...empty, arenas: [running, arena, another] });
-    expect(chatComparisons(busy, true)).toEqual({ visible: [another], total: 3, hasMore: true });
-    expect(chatComparisons(busy, false).visible).toEqual([arena, another]);
+    expect(chatComparisons(busy, nextProjectAction(busy))).toEqual({
+      visible: [another],
+      total: 3,
+      hasMore: true,
+    });
+    expect(chatComparisons(busy, null).visible).toEqual([arena, another]);
     expect(busy.comparing).toEqual([running]);
     expect(busy.ready).toEqual([arena, another]);
     const gated = projectActivity({
@@ -161,7 +165,7 @@ describe("Project progress and inbox", () => {
       permissions: [permission],
       arenas: [running, arena],
     });
-    expect(chatComparisons(gated, true)).toEqual({
+    expect(chatComparisons(gated, nextProjectAction(gated))).toEqual({
       visible: [arena, running],
       total: 2,
       hasMore: false,
@@ -238,6 +242,19 @@ describe("Project progress and inbox", () => {
 });
 
 describe("One next action per project", () => {
+  it("skips the open chat before choosing the next action and only offers each comparison once", () => {
+    const main = worker("main", "needs_input", { role: "coordinator" });
+    const other = worker("other", "needs_input");
+    const activity = projectActivity({ ...empty, threads: [main, other], arenas: [arena] });
+    expect(nextProjectAction(activity, main.id)).toMatchObject({ kind: "input", id: other.id });
+    expect(nextProjectAction(activity, other.id)).toBeNull();
+    const ready = projectActivity({ ...empty, threads: [main], arenas: [arena] });
+    const action = nextProjectAction(ready, main.id);
+    expect(action).toMatchObject({ kind: "comparison", id: arena.id });
+    expect(chatComparisons(ready, action).visible).toEqual([]);
+    expect(chatComparisons(ready, null).visible).toEqual([arena]);
+  });
+
   it("surfaces only the most actionable outstanding decision", () => {
     const inbox = {
       ...empty,

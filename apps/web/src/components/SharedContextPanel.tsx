@@ -7,7 +7,17 @@ import type {
   SharedContextState,
   Thread,
 } from "@anyprojects/contracts";
-import { createEffect, createMemo, createSignal, For, Match, on, Show, Switch } from "solid-js";
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  Match,
+  on,
+  Show,
+  Switch,
+  untrack,
+} from "solid-js";
 
 export const SHARED_CONTEXT_DOC_NAMES: readonly SharedContextDocName[] = [
   "goal",
@@ -37,8 +47,11 @@ export function searchProjectContext(context: SharedContextState, query: string)
   if (!needle) return [];
   const matches: ContextMatch[] = [];
   function consider(doc: SharedContextDocName, id: string, title: string, body: string) {
-    const line = body.replace(/\s+/g, " ").trim();
-    const offset = normalize(line).indexOf(needle);
+    const text = body.normalize("NFKC").replace(/\s+/g, " ").trim();
+    const folded = text.toLowerCase();
+    // Preserve casing when case conversion keeps the same UTF-16 offsets.
+    const line = folded.length === text.length ? text : folded;
+    const offset = folded.indexOf(needle);
     if (offset < 0 && !normalize(title).includes(needle)) return;
     const start = Math.max(offset - 28, 0);
     matches.push({
@@ -624,9 +637,12 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
     setQuery("");
     if (props.reviewProposals) props.onToggleProposals();
     queueMicrotask(() => {
-      const node = Array.from(panel.querySelectorAll<HTMLElement>("[data-context-hit]")).find(
-        (el) => el.dataset.contextHit === (match.doc === "goal" ? "goal" : match.id),
+      const section = Array.from(panel.querySelectorAll<HTMLElement>("[data-context-hit]")).find(
+        (el) => el.dataset.contextHit === match.id,
       );
+      const node =
+        section ??
+        (match.doc === "goal" ? panel.querySelector<HTMLElement>("[data-goal-document]") : null);
       node?.focus({ preventScroll: true });
       node?.scrollIntoView({ block: "nearest" });
     });
@@ -824,7 +840,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
           {/* 1. Goal Document (User-Editable) */}
           <Match when={selectedDoc() === "goal"}>
             <div
-              data-context-hit="goal"
+              data-goal-document="true"
               tabIndex={-1}
               class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2.5"
             >
@@ -867,7 +883,11 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                     <div class="space-y-2">
                       <For each={goalDoc()?.sections ?? []}>
                         {(section) => (
-                          <div class="space-y-1 py-1">
+                          <div
+                            data-context-hit={section.sectionId}
+                            tabIndex={-1}
+                            class="space-y-1 py-1"
+                          >
                             <div class="text-sm font-semibold text-zinc-100">{section.heading}</div>
                             <p class="text-[13px] leading-relaxed text-zinc-300 whitespace-pre-wrap break-words">
                               {section.body}
@@ -950,7 +970,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                 </button>
               </div>
 
-              <Show when={addingArchSection()}>
+              <Show when={addingArchSection() && activeProjectKey()} keyed>
                 <form
                   onSubmit={handleAddArchSection}
                   class="rounded-lg border border-sky-500/35 bg-zinc-950/90 p-2.5 space-y-2"
@@ -971,7 +991,13 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                     class="w-full rounded border border-zinc-700/80 bg-zinc-900 px-2 py-1 text-[11.5px] text-zinc-100 placeholder-zinc-400 outline-none focus:border-sky-500"
                     required
                   />
-                  <details class="text-xs text-zinc-400" open={Boolean(newSectionIdDraft())}>
+                  {/* Seed the disclosure once per draft. Clearing the ID should leave it open. */}
+                  <details
+                    class="text-xs text-zinc-400"
+                    ref={(details) => {
+                      details.open = Boolean(untrack(newSectionIdDraft));
+                    }}
+                  >
                     <summary>Custom section ID (optional)</summary>
                     <input
                       type="text"

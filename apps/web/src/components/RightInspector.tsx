@@ -539,13 +539,14 @@ export function RightInspector(props: RightInspectorProps) {
   const authContext = (): RemoteAuthContext => props.authContext ?? LOCAL_AUTH_CONTEXT;
   const isAllowed = (type: ClientCommandType): boolean =>
     isCommandAllowedForAuthContext(type, authContext());
+  const canResolvePermissions = () => props.isConnected && isAllowed("ResolvePermission");
   const canEditProjectSettings = () => props.isConnected && isAllowed("UpdateProjectSettings");
 
   const subscriptionsList = (): readonly SubscriptionRecord[] => props.subscriptions ?? [];
   const isDaemonDraining = () => props.daemonStatus?.phase === "draining";
 
   const handleBatchResolve = (ids: readonly string[], decision: PermissionDecision) => {
-    if (ids.length === 0 || !props.isConnected) {
+    if (ids.length === 0 || !canResolvePermissions()) {
       return;
     }
     if (props.onBatchResolvePermissions && isAllowed("BatchResolvePermissions")) {
@@ -623,7 +624,7 @@ export function RightInspector(props: RightInspectorProps) {
             aria-label={
               untrusted ? `Approve untrusted ${perm.toolName}` : `Approve ${perm.toolName}`
             }
-            disabled={!props.isConnected || !isAllowed("ResolvePermission")}
+            disabled={!canResolvePermissions()}
             onClick={() => props.onResolvePermission(perm.id, "approved")}
             class="rounded-lg bg-emerald-700 px-3 py-1.5 text-[13px] font-semibold text-white transition-colors hover:bg-emerald-600 disabled:opacity-50"
           >
@@ -632,7 +633,7 @@ export function RightInspector(props: RightInspectorProps) {
           <button
             type="button"
             aria-label={untrusted ? `Deny untrusted ${perm.toolName}` : `Deny ${perm.toolName}`}
-            disabled={!props.isConnected || !isAllowed("ResolvePermission")}
+            disabled={!canResolvePermissions()}
             onClick={() => props.onResolvePermission(perm.id, "denied")}
             class="rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-[12px] font-semibold text-rose-200 transition-colors hover:bg-rose-500/25 disabled:opacity-50"
           >
@@ -664,7 +665,7 @@ export function RightInspector(props: RightInspectorProps) {
           <button
             type="button"
             data-batch-approve-trusted="true"
-            disabled={!props.isConnected || pendingByTrust().trusted.length === 0}
+            disabled={!canResolvePermissions() || pendingByTrust().trusted.length === 0}
             onClick={() =>
               handleBatchResolve(
                 pendingByTrust().trusted.map((perm) => perm.id),
@@ -679,7 +680,7 @@ export function RightInspector(props: RightInspectorProps) {
           <button
             type="button"
             data-batch-deny-all="true"
-            disabled={!props.isConnected || pendingPermissions().length === 0}
+            disabled={!canResolvePermissions() || pendingPermissions().length === 0}
             onClick={() =>
               handleBatchResolve(
                 pendingPermissions().map((perm) => perm.id),
@@ -972,6 +973,7 @@ export function RightInspector(props: RightInspectorProps) {
               worktree={props.reviewWorktree}
               diff={props.diff}
               diffLoading={props.diffLoading}
+              diffError={props.diffError}
               conflicts={reviewConflicts()}
               threads={props.threads}
               prs={props.prs}
