@@ -1,0 +1,277 @@
+import { describe, expect, it } from "vitest";
+import type { CommandResult, CommandRunner } from "./command-runner.js";
+import { MACOS_LAUNCHD_LABEL } from "./constants.js";
+import {
+  buildLaunchAgentPlist,
+  defaultAppDataDir,
+  defaultLaunchAgentPaths,
+  escapePlistXml,
+  type LaunchAgentConfig,
+  LaunchctlError,
+  LaunchdAgentManager,
+  type LaunchdFileSystem,
+  PlistValueError,
+  parseLaunchctlPrint,
+} from "./launchd.js";
+
+const baseConfig: LaunchAgentConfig = {
+  electronExecutablePath: "/Applications/AnyProjects.app/Contents/MacOS/AnyProjects",
+  serverEntryPath: "/Applications/AnyProjects.app/Contents/Resources/app/server/cli.js",
+  dataDir: "/Users/me/Library/Application Support/anyprojects",
+  wsPort: 43120,
+  resolvedPath: "/Users/me/.local/bin:/opt/homebrew/bin:/usr/bin:/bin",
+  stdoutPath: "/Users/me/Library/Application Support/anyprojects/logs/server.out.log",
+  stderrPath: "/Users/me/Library/Application Support/anyprojects/logs/server.err.log",
+};
+
+function ok(stdout = ""): CommandResult {
+  return { exitCode: 0, stdout, stderr: "", timedOut: false };
+}
+
+function fail(exitCode: number, stderr: string): CommandResult {
+  return { exitCode, stdout: "", stderr, timedOut: false };
+}
+
+const RUNNING_PRINT = `${MACOS_LAUNCHD_LABEL} = {\n\tactive count = 1\n\tstate = running\n\tpid = 4242\n\tlast exit code = 0\n}`;
+const STOPPED_PRINT = `${MACOS_LAUNCHD_LABEL} = {\n\tstate = not running\n\tlast exit code = 0\n}`;
+
+interface Harness {
+  readonly manager: LaunchdAgentManager;
+  readonly calls: string[][];
+  readonly files: Map<string, { contents: string; mode: number }>;
+  readonly dirs: Map<string, number>;
+}
+
+function createHarness(respond: (args: readonly string[]) => CommandResult): Harness {
+  const calls: string[][] = [];
+  const files = new Map<string, { contents: string; mode: number }>();
+  const dirs = new Map<string, number>();
+  const runner: CommandRunner = async (command, args) => {
+    calls.push([command, ...args]);
+    return respond(args);
+  };
+  const fs: LaunchdFileSystem = {
+    mkdir: async (dir, mode) => {
+      dirs.set(dir, mode);
+    },
+    writeFile: async (file, contents, mode) => {
+      files.set(file, { contents, mode });
+    },
+    readFile: async (file) => files.get(file)?.contents ?? null,
+    remove: async (file) => {
+      files.delete(file);
+    },
+  };
+  const manager = new LaunchdAgentManager({
+    uid: 501,
+    plistPath: "/Users/me/Library/LaunchAgents/com.tamat.anyprojects.server.plist",
+    runner,
+    fs,
+  });
+  return { manager, calls, files, dirs };
+}
+
+describe("buildLaunchAgentPlist", () => {
+  it("renders label, program arguments, KeepAlive and ELECTRON_RUN_AS_NODE", () => {
+    const xml = buildLaunchAgentPlist(baseConfig);
+    expect(xml.startsWith('<?xml version="1.0" encoding="UTF-8"?>')).toBe(true);
+    expect(xml).toContain(`<key>Label</key>\n\t<string>${MACOS_LAUNCHD_LABEL}</string>`);
+    expect(xml).toContain(
+      [
+        "\t<array>",
+        `\t\t<string>${baseConfig.electronExecutablePath}</string>`,
+        `\t\t<string>${baseConfig.serverEntryPath}</string>`,
+        "\t\t<string>--data-dir</string>",
+        `\t\t<string>${baseConfig.dataDir}</string>`,
+        "\t\t<string>--port</string>",
+        "\t\t<string>43120</string>",
+        "\t</array>",
+      ].join("\n"),
+    );
+    expect(xml).toContain("<key>ELECTRON_RUN_AS_NODE</key>\n\t\t<string>1</string>");
+    expect(xml).toContain(`<key>PATH</key>\n\t\t<string>${baseConfig.resolvedPath}</string>`);
+    expect(xml).toContain(
+      "<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>",
+    );
+    expect(xml).toContain("<key>RunAtLoad</key>\n\t<true/>");
+    expect(xml).toContain("<key>ProcessType</key>\n\t<string>Background</string>");
+    expect(xml).toContain(
+      `<key>StandardOutPath</key>\n\t<string>${baseConfig.stdoutPath}</string>`,
+    );
+    expect(xml).toContain(
+      `<key>StandardErrorPath</key>\n\t<string>${baseConfig.stderrPath}</string>`,
+    );
+  });
+
+  it("escapes XML special characters in every value", () => {
+    const xml = buildLaunchAgentPlist({
+      ...baseConfig,
+      dataDir: "/tmp/a&b <c> \"d\" 'e'",
+      extraEnv: { ANYPROJECTS_NOTE: "x<y&z" },
+    });
+    expect(xml).toContain("<string>/tmp/a&amp;b &lt;c&gt; &quot;d&quot; &apos;e&apos;</string>");
+    expect(xml).toContain("<string>x&lt;y&amp;z</string>");
+    expect(xml).not.toContain("a&b");
+  });
+
+  it("never lets extraEnv override ELECTRON_RUN_AS_NODE or PATH", () => {
+    const xml = buildLaunchAgentPlist({
+      ...baseConfig,
+      extraEnv: { ELECTRON_RUN_AS_NODE: "0", PATH: "/evil", ANYPROJECTS_PORT: "1" },
+    });
+    expect(xml).toContain("<key>ELECTRON_RUN_AS_NODE</key>\n\t\t<string>1</string>");
+    expect(xml).not.toContain("/evil");
+    expect(xml).toContain("<key>ANYPROJECTS_PORT</key>");
+  });
+
+  it("rejects invalid env names, control characters and ports", () => {
+    expect(() => buildLaunchAgentPlist({ ...baseConfig, extraEnv: { "BAD KEY": "1" } })).toThrow(
+      PlistValueError,
+    );
+    expect(() => escapePlistXml("a\u0001b")).toThrow(PlistValueError);
+    expect(escapePlistXml("tab\tnewline\n")).toBe("tab\tnewline\n");
+    expect(() => buildLaunchAgentPlist({ ...baseConfig, wsPort: 70000 })).toThrow(PlistValueError);
+  });
+
+  it("derives default macOS paths", () => {
+    const dataDir = defaultAppDataDir("/Users/me");
+    expect(dataDir).toBe("/Users/me/Library/Application Support/anyprojects");
+    const paths = defaultLaunchAgentPaths("/Users/me", dataDir);
+    expect(paths.plistPath).toBe(
+      "/Users/me/Library/LaunchAgents/com.tamat.anyprojects.server.plist",
+    );
+    expect(paths.controlSocketPath).toBe(`${dataDir}/control.sock`);
+  });
+});
+
+describe("parseLaunchctlPrint", () => {
+  it("extracts pid, state and last exit code", () => {
+    expect(parseLaunchctlPrint(RUNNING_PRINT)).toEqual({
+      pid: 4242,
+      state: "running",
+      running: true,
+      lastExitCode: 0,
+    });
+    expect(parseLaunchctlPrint(STOPPED_PRINT)).toMatchObject({ pid: null, running: false });
+  });
+});
+
+describe("LaunchdAgentManager", () => {
+  it("issues launchctl commands against gui/<uid>", async () => {
+    const h = createHarness(() => ok());
+    await h.manager.bootstrap();
+    await h.manager.kickstart();
+    await h.manager.bootout();
+    expect(h.calls).toEqual([
+      [
+        "/bin/launchctl",
+        "bootstrap",
+        "gui/501",
+        "/Users/me/Library/LaunchAgents/com.tamat.anyprojects.server.plist",
+      ],
+      ["/bin/launchctl", "kickstart", "-k", `gui/501/${MACOS_LAUNCHD_LABEL}`],
+      ["/bin/launchctl", "bootout", `gui/501/${MACOS_LAUNCHD_LABEL}`],
+    ]);
+  });
+
+  it("writes the plist 0644 and creates directories 0755", async () => {
+    const h = createHarness(() => ok());
+    const first = await h.manager.writePlist(baseConfig);
+    expect(first.changed).toBe(true);
+    const plist = h.files.get(h.manager.plistPath);
+    expect(plist?.mode).toBe(0o644);
+    expect(plist?.contents).toContain("ELECTRON_RUN_AS_NODE");
+    expect(h.dirs.get("/Users/me/Library/LaunchAgents")).toBe(0o755);
+    expect(h.dirs.get("/Users/me/Library/Application Support/anyprojects/logs")).toBe(0o755);
+    expect((await h.manager.writePlist(baseConfig)).changed).toBe(false);
+  });
+
+  it("ensureRunning bootstraps an unloaded service", async () => {
+    let loaded = false;
+    const h = createHarness((args) => {
+      if (args[0] === "print") {
+        return loaded ? ok(RUNNING_PRINT) : fail(113, "Could not find service");
+      }
+      if (args[0] === "bootstrap") {
+        loaded = true;
+      }
+      return ok();
+    });
+    const info = await h.manager.ensureRunning(baseConfig);
+    expect(info).toMatchObject({ loaded: true, running: true, pid: 4242 });
+    expect(h.calls.map((call) => call[1])).toEqual(["print", "bootstrap", "print"]);
+  });
+
+  it("ensureRunning never restarts a running daemon", async () => {
+    const h = createHarness((args) => (args[0] === "print" ? ok(RUNNING_PRINT) : ok()));
+    await h.manager.ensureRunning(baseConfig);
+    expect(h.calls.map((call) => call[1])).toEqual(["print", "print"]);
+  });
+
+  it("ensureRunning kickstarts a loaded but stopped service with an unchanged plist", async () => {
+    let running = false;
+    const h = createHarness((args) => {
+      if (args[0] === "print") {
+        return ok(running ? RUNNING_PRINT : STOPPED_PRINT);
+      }
+      if (args[0] === "kickstart") {
+        running = true;
+      }
+      return ok();
+    });
+    await h.manager.writePlist(baseConfig);
+    await h.manager.ensureRunning(baseConfig);
+    expect(h.calls.map((call) => call.slice(1).join(" "))).toEqual([
+      `print gui/501/${MACOS_LAUNCHD_LABEL}`,
+      `kickstart gui/501/${MACOS_LAUNCHD_LABEL}`,
+      `print gui/501/${MACOS_LAUNCHD_LABEL}`,
+    ]);
+  });
+
+  it("treats already-loaded bootstrap and missing-service bootout as success", async () => {
+    const h = createHarness((args) => {
+      if (args[0] === "bootstrap") {
+        return fail(5, "Bootstrap failed: 5: Input/output error");
+      }
+      if (args[0] === "bootout") {
+        return fail(3, "Boot-out failed: 3: No such process");
+      }
+      return ok(RUNNING_PRINT);
+    });
+    await expect(h.manager.bootstrap()).resolves.toBeUndefined();
+    await expect(h.manager.bootout()).resolves.toBeUndefined();
+  });
+
+  it("surfaces real launchctl failures", async () => {
+    const h = createHarness((args) =>
+      args[0] === "print" ? fail(113, "Could not find service") : fail(1, "permission denied"),
+    );
+    await expect(h.manager.bootstrap()).rejects.toBeInstanceOf(LaunchctlError);
+    await expect(h.manager.kickstart()).rejects.toThrow(/permission denied/);
+  });
+
+  it("reinstall rewrites the plist and reloads it; uninstall removes it", async () => {
+    let loaded = true;
+    const h = createHarness((args) => {
+      if (args[0] === "bootout") {
+        loaded = false;
+      }
+      if (args[0] === "bootstrap") {
+        loaded = true;
+      }
+      if (args[0] === "print") {
+        return loaded ? ok(RUNNING_PRINT) : fail(113, "Could not find service");
+      }
+      return ok();
+    });
+    await h.manager.reinstall({ ...baseConfig, wsPort: 43121 });
+    expect(h.files.get(h.manager.plistPath)?.contents).toContain("<string>43121</string>");
+    expect(h.calls.map((call) => call[1])).toEqual(["bootout", "bootstrap", "print"]);
+    await h.manager.uninstall();
+    expect(h.files.has(h.manager.plistPath)).toBe(false);
+  });
+
+  it("rejects invalid uids", () => {
+    expect(() => new LaunchdAgentManager({ uid: -1, plistPath: "/x.plist" })).toThrow(RangeError);
+  });
+});

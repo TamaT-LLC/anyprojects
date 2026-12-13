@@ -3,6 +3,7 @@ import type {
   CoordinatorViolationKind,
   InboxItemKind,
   PermissionDecision,
+  PermissionOrigin,
   PullRequestInfo,
   SharedContextAuthorRole,
   SharedContextEntryDocName,
@@ -19,7 +20,9 @@ import type {
   WorkerFinishStatus,
 } from "./domain.js";
 import type { EngineErrorKind, EngineId } from "./engines.js";
+import type { RemoteScope } from "./remote.js";
 import type { RoutingPreset, WorkerRoutingMetadata } from "./routing.js";
+import type { SubscriptionConfig, SubscriptionTriggerPayload } from "./subscriptions.js";
 
 export interface CreateProjectCommand {
   readonly type: "CreateProject";
@@ -141,6 +144,11 @@ export interface RequestPermissionCommand {
   readonly toolName: string;
   readonly toolKind: string;
   readonly inputSummary: string;
+  /** Omitted = `"trusted"`. */
+  readonly trustLevel?: TrustLevel;
+  /** Omitted = `"acp"`. */
+  readonly origin?: PermissionOrigin;
+  readonly subscriptionId?: string | null;
 }
 
 export interface ResolvePermissionCommand {
@@ -560,6 +568,58 @@ export interface UpdateProjectSettingsCommand {
   readonly requireIndependentReview?: boolean;
 }
 
+export interface BatchResolvePermissionsCommand {
+  readonly type: "BatchResolvePermissions";
+  readonly projectId: string;
+  readonly permissionIds: readonly string[];
+  readonly decision: PermissionDecision;
+}
+
+export interface CreateSubscriptionCommand {
+  readonly type: "CreateSubscription";
+  readonly projectId: string;
+  readonly subscriptionId: string;
+  readonly name: string;
+  readonly config: SubscriptionConfig;
+  readonly enabled: boolean;
+}
+
+export interface UpdateSubscriptionCommand {
+  readonly type: "UpdateSubscription";
+  readonly projectId: string;
+  readonly subscriptionId: string;
+  readonly name?: string;
+  /** Must keep the same `source` as the existing record. */
+  readonly config?: SubscriptionConfig;
+  readonly enabled?: boolean;
+}
+
+export interface DeleteSubscriptionCommand {
+  readonly type: "DeleteSubscription";
+  readonly projectId: string;
+  readonly subscriptionId: string;
+}
+
+/** Watcher-internal: an external event fired; enqueues an inbox item for the Coordinator. */
+export interface RecordSubscriptionTriggerCommand {
+  readonly type: "RecordSubscriptionTrigger";
+  readonly projectId: string;
+  readonly trigger: SubscriptionTriggerPayload;
+  readonly coordinatorThreadId: string;
+  readonly inboxItemId: string;
+  readonly cursorStateJson: string | null;
+  readonly triggeredAt?: number;
+}
+
+/** Watcher-internal: persist cursor progress and/or the last poll error without a trigger. */
+export interface RecordSubscriptionPollStateCommand {
+  readonly type: "RecordSubscriptionPollState";
+  readonly projectId: string;
+  readonly subscriptionId: string;
+  readonly cursorStateJson?: string | null;
+  readonly lastError: string | null;
+}
+
 export type Command =
   | CreateProjectCommand
   | CreateThreadCommand
@@ -612,7 +672,13 @@ export type Command =
   | FlushPendingFailoverHandoverCommand
   | AcceptFailoverCommand
   | DismissFailoverCommand
-  | UpdateProjectSettingsCommand;
+  | UpdateProjectSettingsCommand
+  | BatchResolvePermissionsCommand
+  | CreateSubscriptionCommand
+  | UpdateSubscriptionCommand
+  | DeleteSubscriptionCommand
+  | RecordSubscriptionTriggerCommand
+  | RecordSubscriptionPollStateCommand;
 
 export type ClientCommandPayload =
   | {
@@ -797,4 +863,109 @@ export type ClientCommandPayload =
       readonly maxAutonomousTurns?: number;
       readonly routingPreset?: RoutingPreset;
       readonly requireIndependentReview?: boolean;
+    }
+  | {
+      readonly type: "BatchResolvePermissions";
+      readonly projectId: string;
+      readonly permissionIds: readonly string[];
+      readonly decision: PermissionDecision;
+    }
+  | {
+      readonly type: "CreateSubscription";
+      readonly projectId: string;
+      readonly name: string;
+      readonly config: SubscriptionConfig;
+      readonly enabled?: boolean;
+      readonly subscriptionId?: string;
+    }
+  | {
+      readonly type: "UpdateSubscription";
+      readonly projectId: string;
+      readonly subscriptionId: string;
+      readonly name?: string;
+      readonly config?: SubscriptionConfig;
+      readonly enabled?: boolean;
+    }
+  | {
+      readonly type: "DeleteSubscription";
+      readonly projectId: string;
+      readonly subscriptionId: string;
+    }
+  | {
+      /** Runtime-only (no domain event): ask the watcher to poll now. */
+      readonly type: "TriggerSubscriptionPoll";
+      readonly projectId: string;
+      readonly subscriptionId: string;
+    }
+  | {
+      /** System (daemon-wide, local-only). Success replies with a `device.tokenIssued` frame. */
+      readonly type: "IssueDeviceToken";
+      readonly deviceName: string;
+      readonly scope?: RemoteScope;
+      /** `null` = never expires; omitted = `DEFAULT_DEVICE_TOKEN_TTL_MS`. */
+      readonly ttlMs?: number | null;
+    }
+  | {
+      /** System (daemon-wide, local-only). */
+      readonly type: "RevokeDeviceToken";
+      readonly deviceId: string;
+    }
+  | {
+      /** System (daemon-wide, local-only): run `tailscale serve` on/off for the WS port. */
+      readonly type: "ConfigureTailscaleServe";
+      readonly enabled: boolean;
+    }
+  | {
+      /** System (daemon-wide): stop accepting new turns and wait for in-flight turns. */
+      readonly type: "BeginDaemonDrain";
+      readonly reason?: string;
+      readonly pendingUpdateVersion?: string;
+    }
+  | {
+      /** System (daemon-wide): return from `draining` to `running`. */
+      readonly type: "CancelDaemonDrain";
+    }
+  | {
+      /** System (daemon-wide): cancel every in-flight turn, then continue draining. */
+      readonly type: "ForceInterruptAndDrain";
+      readonly reason?: string;
     };
+
+/** Alias kept for Phase 5 briefs that refer to `ClientCommand`. */
+export type ClientCommand = ClientCommandPayload;
+
+export type ClientCommandType = ClientCommandPayload["type"];
+
+/** Client commands that are daemon-wide (no `projectId`, never go through `decide`). */
+export type SystemClientCommandType =
+  | "IssueDeviceToken"
+  | "RevokeDeviceToken"
+  | "ConfigureTailscaleServe"
+  | "BeginDaemonDrain"
+  | "CancelDaemonDrain"
+  | "ForceInterruptAndDrain";
+
+export type SystemClientCommandPayload = Extract<
+  ClientCommandPayload,
+  { readonly type: SystemClientCommandType }
+>;
+
+export type ProjectClientCommandPayload = Exclude<
+  ClientCommandPayload,
+  { readonly type: SystemClientCommandType }
+>;
+
+export const SYSTEM_CLIENT_COMMAND_TYPES: readonly SystemClientCommandType[] = [
+  "IssueDeviceToken",
+  "RevokeDeviceToken",
+  "ConfigureTailscaleServe",
+  "BeginDaemonDrain",
+  "CancelDaemonDrain",
+  "ForceInterruptAndDrain",
+] as const;
+
+export function isSystemClientCommand(
+  payload: ClientCommandPayload,
+): payload is SystemClientCommandPayload {
+  return (SYSTEM_CLIENT_COMMAND_TYPES as readonly string[]).includes(payload.type);
+}

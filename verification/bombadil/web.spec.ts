@@ -68,6 +68,19 @@ type PageSnapshot = {
   readonly hasPendingFailoverMarker: boolean;
   readonly seedFailoverPendingInProject: boolean;
   readonly openCircuitCount: number;
+  readonly hasSubscriptionsPanel: boolean;
+  readonly subscriptionCount: number;
+  readonly sidebarSubscriptionCount: number;
+  readonly hasRemotePanel: boolean;
+  readonly pairedDeviceCount: number;
+  readonly revokedDeviceCount: number;
+  readonly hasIssuedTokenCard: boolean;
+  readonly tailscaleServeActive: boolean;
+  readonly untrustedPermissionCount: number;
+  readonly untrustedCalloutCount: number;
+  readonly seedUntrustedPending: boolean;
+  readonly drainBannerVisible: boolean;
+  readonly connectionMode: string;
 };
 
 const UNSAFE_HREF_RE = /^\s*(javascript|vbscript|data\s*:\s*text\/html)/i;
@@ -221,6 +234,12 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   const contextTab = rightAside?.querySelector(
     'button[role="tab"][aria-label="Shared Context"]',
   ) as HTMLButtonElement | null;
+  const subsTab = rightAside?.querySelector(
+    'button[role="tab"][aria-label="Subscriptions"]',
+  ) as HTMLButtonElement | null;
+  const remoteTab = rightAside?.querySelector(
+    'button[role="tab"][aria-label="Remote Access"]',
+  ) as HTMLButtonElement | null;
 
   let activeRightTab = "inspector";
   if (tasksTab?.getAttribute("aria-selected") === "true") {
@@ -229,6 +248,10 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     activeRightTab = "context";
   } else if (diffTab?.getAttribute("aria-selected") === "true") {
     activeRightTab = "diff";
+  } else if (subsTab?.getAttribute("aria-selected") === "true") {
+    activeRightTab = "subs";
+  } else if (remoteTab?.getAttribute("aria-selected") === "true") {
+    activeRightTab = "remote";
   }
 
   const diffSection = rightAside?.querySelector('section[aria-label="Diff and Pull Request"]');
@@ -309,6 +332,43 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   const openCircuitCount = rightAside
     ? rightAside.querySelectorAll('[data-circuit-state="open"]').length
     : 0;
+  const subsSection = rightAside?.querySelector('section[aria-label="Subscriptions Panel"]');
+  const hasSubscriptionsPanel = Boolean(subsSection);
+  const subscriptionCount = subsSection
+    ? subsSection.querySelectorAll("li[data-subscription-id]").length
+    : 0;
+  const sidebarSubscriptionCount = leftAside
+    ? leftAside.querySelectorAll("button[data-sidebar-subscription]").length
+    : 0;
+  const remoteSection = rightAside?.querySelector('section[aria-label="Remote Access Panel"]');
+  const hasRemotePanel = Boolean(remoteSection);
+  const pairedDeviceCount = remoteSection
+    ? remoteSection.querySelectorAll("li[data-paired-device-id]").length
+    : 0;
+  const revokedDeviceCount = remoteSection
+    ? remoteSection.querySelectorAll('li[data-paired-device-status="revoked"]').length
+    : 0;
+  const hasIssuedTokenCard = Boolean(
+    remoteSection?.querySelector('section[aria-label="Issued Pairing Token"]'),
+  );
+  const tailscaleServeActive =
+    remoteSection
+      ?.querySelector("[data-tailscale-serve-active]")
+      ?.getAttribute("data-tailscale-serve-active") === "true";
+  const untrustedPermissionCount = rightAside
+    ? rightAside.querySelectorAll('[data-permission-trust="untrusted"]').length
+    : 0;
+  const untrustedCalloutCount = rightAside
+    ? rightAside.querySelectorAll('[data-untrusted-approval-gate="true"]').length
+    : 0;
+  const seedUntrustedPending = Boolean(
+    rightAside?.querySelector('[data-permission-card="perm-untrusted-01"]'),
+  );
+  const drainBannerVisible = Boolean(
+    doc.querySelector('[aria-label="Daemon Drain Banner"][data-daemon-draining="true"]'),
+  );
+  const connectionMode =
+    leftAside?.querySelector("[data-connection-mode]")?.getAttribute("data-connection-mode") ?? "";
 
   return {
     hasMountedRoot,
@@ -363,6 +423,19 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     hasPendingFailoverMarker,
     seedFailoverPendingInProject,
     openCircuitCount,
+    hasSubscriptionsPanel,
+    subscriptionCount,
+    sidebarSubscriptionCount,
+    hasRemotePanel,
+    pairedDeviceCount,
+    revokedDeviceCount,
+    hasIssuedTokenCard,
+    tailscaleServeActive,
+    untrustedPermissionCount,
+    untrustedCalloutCount,
+    seedUntrustedPending,
+    drainBannerVisible,
+    connectionMode,
   };
 });
 
@@ -484,7 +557,11 @@ const switchRightTab = registerCustomAction("switchRightTab", async (doc, _win, 
         ? "Task Board"
         : tab === "context"
           ? "Shared Context"
-          : "Inspector & Permissions";
+          : tab === "subs"
+            ? "Subscriptions"
+            : tab === "remote"
+              ? "Remote Access"
+              : "Inspector & Permissions";
   const btn = doc.querySelector(
     `button[role="tab"][aria-label="${ariaLabel}"]`,
   ) as HTMLButtonElement | null;
@@ -690,6 +767,158 @@ const toggleAutoFailoverSetting = registerCustomAction("toggleAutoFailoverSettin
   }
 });
 
+const createCronSubscription = registerCustomAction(
+  "createCronSubscription",
+  async (doc, _win, name: string) => {
+    const panel = doc.querySelector('section[aria-label="Subscriptions Panel"]');
+    if (!panel) {
+      return;
+    }
+    let form = panel.querySelector('form[aria-label="Create Subscription"]');
+    if (!form) {
+      const toggleBtn = panel.querySelector(
+        'button[aria-label="Toggle Create Subscription Form"]',
+      ) as HTMLButtonElement | null;
+      toggleBtn?.click();
+      form = panel.querySelector('form[aria-label="Create Subscription"]');
+    }
+    if (!form) {
+      return;
+    }
+    const sourceSelect = form.querySelector(
+      'select[aria-label="Subscription Source"]',
+    ) as HTMLSelectElement | null;
+    if (sourceSelect && sourceSelect.value !== "cron") {
+      sourceSelect.value = "cron";
+      sourceSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    const inputSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    const taSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+
+    const nameInput = form.querySelector(
+      'input[aria-label="Subscription Name"]',
+    ) as HTMLInputElement | null;
+    if (nameInput) {
+      if (inputSetter) {
+        inputSetter.call(nameInput, name);
+      } else {
+        nameInput.value = name;
+      }
+      nameInput.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+
+    const scheduleInput = form.querySelector(
+      'input[aria-label="Cron Schedule"]',
+    ) as HTMLInputElement | null;
+    if (scheduleInput) {
+      if (inputSetter) {
+        inputSetter.call(scheduleInput, "*/15 * * * *");
+      } else {
+        scheduleInput.value = "*/15 * * * *";
+      }
+      scheduleInput.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+
+    const promptInput = form.querySelector(
+      'textarea[aria-label="Cron Prompt"]',
+    ) as HTMLTextAreaElement | null;
+    if (promptInput) {
+      if (taSetter) {
+        taSetter.call(promptInput, "Run periodic verification audit");
+      } else {
+        promptInput.value = "Run periodic verification audit";
+      }
+      promptInput.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+
+    const submitBtn = form.querySelector('button[type="submit"]') as HTMLButtonElement | null;
+    if (submitBtn && !submitBtn.disabled) {
+      submitBtn.click();
+    }
+  },
+);
+
+const toggleFirstSubscription = registerCustomAction("toggleFirstSubscription", async (doc) => {
+  const checkbox = doc.querySelector(
+    'section[aria-label="Subscriptions Panel"] li[data-subscription-id] input[type="checkbox"]',
+  ) as HTMLInputElement | null;
+  if (checkbox && !checkbox.disabled) {
+    checkbox.click();
+  }
+});
+
+const pollFirstSubscription = registerCustomAction("pollFirstSubscription", async (doc) => {
+  const btn = doc.querySelector(
+    'section[aria-label="Subscriptions Panel"] button[data-subscription-poll]:enabled',
+  ) as HTMLButtonElement | null;
+  btn?.click();
+});
+
+const issueDeviceToken = registerCustomAction(
+  "issueDeviceToken",
+  async (doc, _win, deviceName: string) => {
+    const form = doc.querySelector(
+      'section[aria-label="Remote Access Panel"] form[aria-label="Pair New Device"]',
+    );
+    if (!form) {
+      return;
+    }
+    const nameInput = form.querySelector(
+      'input[aria-label="Device Name"]',
+    ) as HTMLInputElement | null;
+    if (!nameInput || nameInput.disabled) {
+      return;
+    }
+    const inputSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    if (inputSetter) {
+      inputSetter.call(nameInput, deviceName);
+    } else {
+      nameInput.value = deviceName;
+    }
+    nameInput.dispatchEvent(new Event("input", { bubbles: true }));
+
+    const submitBtn = form.querySelector('button[type="submit"]') as HTMLButtonElement | null;
+    if (submitBtn && !submitBtn.disabled) {
+      submitBtn.click();
+    }
+  },
+);
+
+const dismissIssuedToken = registerCustomAction("dismissIssuedToken", async (doc) => {
+  const btn = doc.querySelector(
+    'section[aria-label="Issued Pairing Token"] button[aria-label="Dismiss Token"]',
+  ) as HTMLButtonElement | null;
+  btn?.click();
+});
+
+const revokeExtraDevice = registerCustomAction("revokeExtraDevice", async (doc) => {
+  const btn = doc.querySelector(
+    'section[aria-label="Paired Devices"] button[data-revoke-device]:not([data-revoke-device="device-seed-01"]):enabled',
+  ) as HTMLButtonElement | null;
+  btn?.click();
+});
+
+const toggleTailscaleServe = registerCustomAction("toggleTailscaleServe", async (doc) => {
+  const btn = doc.querySelector(
+    'section[aria-label="Tailscale Status"] button:enabled',
+  ) as HTMLButtonElement | null;
+  btn?.click();
+});
+
+const beginDaemonDrain = registerCustomAction("beginDaemonDrain", async (doc) => {
+  const btn = doc.querySelector(
+    'section[aria-label="Daemon Lifecycle"] button[aria-label="Begin Daemon Drain"]:enabled',
+  ) as HTMLButtonElement | null;
+  btn?.click();
+});
+
+const cancelDaemonDrain = registerCustomAction("cancelDaemonDrain", async (doc) => {
+  const btn = doc.querySelector(
+    '[aria-label="Daemon Drain Banner"] button[aria-label="Cancel Drain"]:enabled',
+  ) as HTMLButtonElement | null;
+  btn?.click();
+});
+
 const promptActions = actions(() => [
   sendPrompt("Inspect workspace invariants and stream Markdown"),
   sendPrompt("Verify permission approval flow for tool execution"),
@@ -804,6 +1033,43 @@ const openInspectorTabActions = actions(() => [switchRightTab("inspector")]).whe
   () => pageSnapshot.current.activeRightTab !== "inspector",
 );
 
+const openSubscriptionsTabActions = actions(() => [switchRightTab("subs")]).when(
+  () =>
+    pageSnapshot.current.isConnected &&
+    pageSnapshot.current.hasActiveThread &&
+    pageSnapshot.current.activeRightTab !== "subs",
+);
+
+const openRemoteTabActions = actions(() => [switchRightTab("remote")]).when(
+  () =>
+    pageSnapshot.current.isConnected &&
+    pageSnapshot.current.hasActiveThread &&
+    pageSnapshot.current.activeRightTab !== "remote",
+);
+
+const subscriptionsPanelActions = actions(() => [
+  createCronSubscription("Bombadil Cron Audit"),
+  toggleFirstSubscription(),
+  pollFirstSubscription(),
+]).when(
+  () =>
+    pageSnapshot.current.isConnected &&
+    pageSnapshot.current.hasSubscriptionsPanel &&
+    pageSnapshot.current.subscriptionCount < 5,
+);
+
+const remotePanelActions = actions(() => [
+  issueDeviceToken("iPad — Bombadil Audit"),
+  dismissIssuedToken(),
+  revokeExtraDevice(),
+  toggleTailscaleServe(),
+  beginDaemonDrain(),
+]).when(() => pageSnapshot.current.isConnected && pageSnapshot.current.hasRemotePanel);
+
+const cancelDrainActions = actions(() => [cancelDaemonDrain()]).when(
+  () => pageSnapshot.current.isConnected && pageSnapshot.current.drainBannerVisible,
+);
+
 const taskBoardActions = actions(() => [
   updateFirstTaskStatus("review"),
   updateFirstTaskStatus("merged"),
@@ -854,6 +1120,11 @@ export const workspaceActions = weighted([
   [26, openDiffTabActions],
   [26, diffAndPrActions],
   [22, openInspectorTabActions],
+  [28, openSubscriptionsTabActions],
+  [30, subscriptionsPanelActions],
+  [28, openRemoteTabActions],
+  [30, remotePanelActions],
+  [38, cancelDrainActions],
   [12, createThreadActions],
   [10, cancelTurnActions],
   [12, clicks],
@@ -890,6 +1161,17 @@ export const permissionButtonsSymmetric = always(
 
 export const safeModeNotUnexpectedlyActive = always(
   () => !pageSnapshot.current.safeModeBannerVisible,
+);
+
+export const untrustedPermissionsAlwaysHaveGateCallout = always(
+  () =>
+    pageSnapshot.current.untrustedPermissionCount === pageSnapshot.current.untrustedCalloutCount,
+);
+
+export const localConnectionModeDisplayed = always(() =>
+  pageSnapshot.current.hasMountedRoot && pageSnapshot.current.isConnected
+    ? pageSnapshot.current.connectionMode === "Local"
+    : true,
 );
 
 // --- Temporal Convergence Properties ---
@@ -1000,6 +1282,39 @@ export const exercisesFailoverBanner = eventually(() => {
         pageSnapshot.current.activeProjectId === seedProjectId &&
         pageSnapshot.current.hasPendingFailoverMarker &&
         !pageSnapshot.current.seedFailoverPendingInProject,
+    ),
+  );
+});
+
+export const exercisesSubscriptionsPanel = eventually(
+  () =>
+    pageSnapshot.current.hasSubscriptionsPanel &&
+    pageSnapshot.current.subscriptionCount >= 3 &&
+    pageSnapshot.current.sidebarSubscriptionCount >= 3,
+);
+
+export const exercisesRemotePairingAndDrain = eventually(
+  () =>
+    pageSnapshot.current.hasRemotePanel &&
+    pageSnapshot.current.pairedDeviceCount >= 2 &&
+    pageSnapshot.current.revokedDeviceCount >= 1 &&
+    pageSnapshot.current.drainBannerVisible,
+);
+
+export const exercisesUntrustedPermissionGate = eventually(() => {
+  const seedProjectId = pageSnapshot.current.activeProjectId;
+  return now(
+    () =>
+      seedProjectId.length > 0 &&
+      pageSnapshot.current.isConnected &&
+      pageSnapshot.current.seedUntrustedPending,
+  ).and(
+    eventually(
+      () =>
+        pageSnapshot.current.isConnected &&
+        pageSnapshot.current.activeProjectId === seedProjectId &&
+        !pageSnapshot.current.seedUntrustedPending &&
+        pageSnapshot.current.hasRecentDecisions,
     ),
   );
 });

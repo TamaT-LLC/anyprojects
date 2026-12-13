@@ -498,6 +498,58 @@ export function normalizeClientCommand(
           : {}),
       };
     }
+
+    case "BatchResolvePermissions": {
+      return {
+        type: "BatchResolvePermissions",
+        projectId: payload.projectId,
+        permissionIds: payload.permissionIds,
+        decision: payload.decision,
+      };
+    }
+
+    case "CreateSubscription": {
+      return {
+        type: "CreateSubscription",
+        projectId: payload.projectId,
+        subscriptionId: payload.subscriptionId ?? nextId(),
+        name: payload.name,
+        config: payload.config,
+        enabled: payload.enabled ?? true,
+      };
+    }
+
+    case "UpdateSubscription": {
+      return {
+        type: "UpdateSubscription",
+        projectId: payload.projectId,
+        subscriptionId: payload.subscriptionId,
+        ...(payload.name !== undefined ? { name: payload.name } : {}),
+        ...(payload.config !== undefined ? { config: payload.config } : {}),
+        ...(payload.enabled !== undefined ? { enabled: payload.enabled } : {}),
+      };
+    }
+
+    case "DeleteSubscription": {
+      return {
+        type: "DeleteSubscription",
+        projectId: payload.projectId,
+        subscriptionId: payload.subscriptionId,
+      };
+    }
+
+    case "TriggerSubscriptionPoll":
+    case "IssueDeviceToken":
+    case "RevokeDeviceToken":
+    case "ConfigureTailscaleServe":
+    case "BeginDaemonDrain":
+    case "CancelDaemonDrain":
+    case "ForceInterruptAndDrain": {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `${payload.type} is a runtime/daemon-wide command handled by the gateway, not the orchestrator`,
+      );
+    }
   }
 }
 

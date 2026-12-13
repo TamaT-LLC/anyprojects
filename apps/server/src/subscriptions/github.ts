@@ -1,0 +1,384 @@
+import type {
+  GithubCiSubscriptionConfig,
+  GithubPrSubscriptionConfig,
+  GithubPrSubscriptionEvent,
+} from "@anyprojects/contracts";
+import type { CommandRunner } from "../git/pr.js";
+
+/** A normalized external event before it is turned into a trigger payload. */
+export interface ExternalEvent {
+  /** Unique id within its stream (PR number, comment id, run id, ...). */
+  readonly id: string;
+  readonly createdAtMs: number;
+  readonly dedupeKey: string;
+  readonly summary: string;
+  readonly body: string;
+  readonly url?: string;
+}
+
+/**
+ * Per-stream progress: fire only events with `createdAtMs >= since` whose id is not in `ids`.
+ * `ids` is bounded to {@link MAX_CURSOR_IDS} most recent entries.
+ */
+export interface StreamCursor {
+  readonly since: number;
+  readonly ids: readonly string[];
+}
+
+export const MAX_CURSOR_IDS = 200;
+const MAX_BODY_CHARS = 8_000;
+const GH_TIMEOUT_MS = 30_000;
+const COMMENTS_PAGE_SIZE = 50;
+const PR_LIST_LIMIT = 50;
+const RUN_LIST_LIMIT = 20;
+
+export function initialStreamCursor(createdAt: number): StreamCursor {
+  return { since: createdAt, ids: [] };
+}
+
+export function parseStreamCursor(value: unknown, createdAt: number): StreamCursor {
+  if (!isRecord(value)) {
+    return initialStreamCursor(createdAt);
+  }
+  const since = typeof value.since === "number" ? value.since : createdAt;
+  const ids = Array.isArray(value.ids)
+    ? value.ids.filter((id): id is string => typeof id === "string")
+    : [];
+  return { since, ids: ids.slice(-MAX_CURSOR_IDS) };
+}
+
+export function isEventNew(cursor: StreamCursor, event: ExternalEvent): boolean {
+  return event.createdAtMs >= cursor.since && !cursor.ids.includes(event.id);
+}
+
+/**
+ * Records `event` as seen. `advanceSince: false` keeps the watermark (used for push streams
+ * such as Slack, where deliveries may arrive slightly out of order).
+ */
+export function advanceStreamCursor(
+  cursor: StreamCursor,
+  event: ExternalEvent,
+  advanceSince = true,
+): StreamCursor {
+  const ids = [...cursor.ids.filter((id) => id !== event.id), event.id].slice(-MAX_CURSOR_IDS);
+  return { since: advanceSince ? Math.max(cursor.since, event.createdAtMs) : cursor.since, ids };
+}
+
+/** New events of a stream in chronological order. */
+export function selectNewEvents(
+  cursor: StreamCursor,
+  events: readonly ExternalEvent[],
+): ExternalEvent[] {
+  return events
+    .filter((event) => isEventNew(cursor, event))
+    .sort((a, b) => a.createdAtMs - b.createdAtMs || a.id.localeCompare(b.id));
+}
+
+export interface GhContext {
+  readonly runner: CommandRunner;
+  readonly cwd: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly signal?: AbortSignal;
+}
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function asString(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+function asNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function parseTimestamp(value: unknown): number | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function loginOf(value: unknown): string {
+  return isRecord(value) ? (asString(value.login) ?? "unknown") : "unknown";
+}
+
+export function truncateBody(text: string): string {
+  return text.length > MAX_BODY_CHARS ? `${text.slice(0, MAX_BODY_CHARS)}\n…(truncated)` : text;
+}
+
+async function runGhJson(ctx: GhContext, args: readonly string[]): Promise<unknown> {
+  const result = await ctx.runner("gh", args, {
+    cwd: ctx.cwd,
+    env: ctx.env,
+    timeoutMs: GH_TIMEOUT_MS,
+    ...(ctx.signal ? { signal: ctx.signal } : {}),
+  });
+  if (result.exitCode !== 0) {
+    const detail = (result.stderr || result.stdout).trim() || `exit code ${result.exitCode}`;
+    throw new Error(`gh ${args.slice(0, 2).join(" ")} failed: ${detail}`);
+  }
+  try {
+    return JSON.parse(result.stdout.trim() || "null");
+  } catch {
+    throw new Error(`gh ${args.slice(0, 2).join(" ")} returned invalid JSON`);
+  }
+}
+
+async function runGhJsonArray(ctx: GhContext, args: readonly string[]): Promise<unknown[]> {
+  const parsed = await runGhJson(ctx, args);
+  if (!Array.isArray(parsed)) {
+    throw new Error(`gh ${args.slice(0, 2).join(" ")} returned a non-array response`);
+  }
+  return parsed;
+}
+
+interface OpenPullRequest {
+  readonly number: number;
+  readonly title: string;
+  readonly url: string;
+  readonly author: string;
+  readonly createdAtMs: number;
+  readonly baseRefName: string;
+}
+
+export async function listOpenPullRequests(
+  ctx: GhContext,
+  repo: string,
+): Promise<OpenPullRequest[]> {
+  const rows = await runGhJsonArray(ctx, [
+    "pr",
+    "list",
+    "--repo",
+    repo,
+    "--state",
+    "open",
+    "--limit",
+    String(PR_LIST_LIMIT),
+    "--json",
+    "number,title,url,author,createdAt,updatedAt,baseRefName",
+  ]);
+  const prs: OpenPullRequest[] = [];
+  for (const row of rows) {
+    if (!isRecord(row)) {
+      continue;
+    }
+    const number = asNumber(row.number);
+    const createdAtMs = parseTimestamp(row.createdAt);
+    if (number === null || createdAtMs === null) {
+      continue;
+    }
+    prs.push({
+      number,
+      title: asString(row.title) ?? "",
+      url: asString(row.url) ?? "",
+      author: loginOf(row.author),
+      createdAtMs,
+      baseRefName: asString(row.baseRefName) ?? "",
+    });
+  }
+  return prs;
+}
+
+function openedEvents(repo: string, prs: readonly OpenPullRequest[]): ExternalEvent[] {
+  return prs.map((pr) => ({
+    id: String(pr.number),
+    createdAtMs: pr.createdAtMs,
+    dedupeKey: `github_pr:${repo}#${pr.number}:opened`,
+    summary: `PR #${pr.number} opened in ${repo} by ${pr.author}: ${pr.title}`,
+    body: truncateBody(
+      `Pull request #${pr.number} "${pr.title}" opened by ${pr.author} targeting ${pr.baseRefName}.\n${pr.url}`,
+    ),
+    ...(pr.url ? { url: pr.url } : {}),
+  }));
+}
+
+const PULL_NUMBER_FROM_API_URL = /\/pulls\/(\d+)$/;
+const PULL_NUMBER_FROM_HTML_URL = /\/pull\/(\d+)/;
+
+function prNumberFrom(url: string | null, pattern: RegExp): number | null {
+  const match = url === null ? null : pattern.exec(url);
+  return match?.[1] === undefined ? null : Number(match[1]);
+}
+
+async function commentEvents(
+  ctx: GhContext,
+  repo: string,
+  kind: "review_comment" | "issue_comment",
+): Promise<Array<ExternalEvent & { readonly prNumber: number }>> {
+  const endpoint = kind === "review_comment" ? "pulls/comments" : "issues/comments";
+  const rows = await runGhJsonArray(ctx, [
+    "api",
+    `repos/${repo}/${endpoint}?sort=created&direction=desc&per_page=${COMMENTS_PAGE_SIZE}`,
+  ]);
+  const events: Array<ExternalEvent & { readonly prNumber: number }> = [];
+  for (const row of rows) {
+    if (!isRecord(row)) {
+      continue;
+    }
+    const id = asNumber(row.id);
+    const createdAtMs = parseTimestamp(row.created_at);
+    const htmlUrl = asString(row.html_url);
+    const prNumber =
+      kind === "review_comment"
+        ? prNumberFrom(asString(row.pull_request_url), PULL_NUMBER_FROM_API_URL)
+        : prNumberFrom(htmlUrl, PULL_NUMBER_FROM_HTML_URL);
+    // Issue comments on plain issues (html_url without `/pull/`) are ignored.
+    if (id === null || createdAtMs === null || prNumber === null) {
+      continue;
+    }
+    const author = loginOf(row.user);
+    const path = asString(row.path);
+    const label = kind === "review_comment" ? "Review comment" : "Comment";
+    events.push({
+      id: String(id),
+      prNumber,
+      createdAtMs,
+      dedupeKey: `github_pr:${repo}:${kind}:${id}`,
+      summary: `${label} on ${repo}#${prNumber} by ${author}${path ? ` (${path})` : ""}`,
+      body: truncateBody(asString(row.body) ?? ""),
+      ...(htmlUrl ? { url: htmlUrl } : {}),
+    });
+  }
+  return events;
+}
+
+/** Events per configured stream; a stream whose fetch failed carries its error instead. */
+export type StreamFetchResult =
+  | { readonly stream: string; readonly events: readonly ExternalEvent[] }
+  | { readonly stream: string; readonly error: string };
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+export async function fetchGithubPrStreams(
+  ctx: GhContext,
+  config: GithubPrSubscriptionConfig,
+): Promise<StreamFetchResult[]> {
+  const kinds = [...new Set<GithubPrSubscriptionEvent>(config.events)];
+  const baseBranch = config.baseBranch ?? null;
+  const needsPrList = kinds.includes("opened") || (baseBranch !== null && kinds.length > 0);
+  let prs: OpenPullRequest[] | null = null;
+  let prListError: string | null = null;
+  if (needsPrList) {
+    try {
+      prs = await listOpenPullRequests(ctx, config.repo);
+    } catch (err) {
+      prListError = errorMessage(err);
+    }
+  }
+  const matchingPrs =
+    prs === null ? null : prs.filter((pr) => baseBranch === null || pr.baseRefName === baseBranch);
+  const results: StreamFetchResult[] = [];
+  const prListFailure = prListError ?? "gh pr list failed";
+  for (const kind of kinds) {
+    if (kind === "opened") {
+      results.push(
+        matchingPrs === null
+          ? { stream: kind, error: prListFailure }
+          : { stream: kind, events: openedEvents(config.repo, matchingPrs) },
+      );
+      continue;
+    }
+    if (baseBranch !== null && matchingPrs === null) {
+      results.push({ stream: kind, error: prListFailure });
+      continue;
+    }
+    try {
+      const events = await commentEvents(ctx, config.repo, kind);
+      // With a base-branch filter, only comments on open PRs targeting that base are kept.
+      const allowed = matchingPrs === null ? null : new Set(matchingPrs.map((pr) => pr.number));
+      results.push({
+        stream: kind,
+        events: allowed === null ? events : events.filter((e) => allowed.has(e.prNumber)),
+      });
+    } catch (err) {
+      results.push({ stream: kind, error: errorMessage(err) });
+    }
+  }
+  return results;
+}
+
+async function resolvePrHeadBranch(ctx: GhContext, repo: string, prNumber: number) {
+  const parsed = await runGhJson(ctx, [
+    "pr",
+    "view",
+    String(prNumber),
+    "--repo",
+    repo,
+    "--json",
+    "headRefName",
+  ]);
+  const branch = isRecord(parsed) ? asString(parsed.headRefName) : null;
+  if (!branch) {
+    throw new Error(`could not resolve head branch of ${repo}#${prNumber}`);
+  }
+  return branch;
+}
+
+export async function fetchGithubCiFailures(
+  ctx: GhContext,
+  config: GithubCiSubscriptionConfig,
+): Promise<ExternalEvent[]> {
+  const branch =
+    config.branch ??
+    (config.prNumber ? await resolvePrHeadBranch(ctx, config.repo, config.prNumber) : null);
+  const rows = await runGhJsonArray(ctx, [
+    "run",
+    "list",
+    "--repo",
+    config.repo,
+    "--status",
+    "failure",
+    "--limit",
+    String(RUN_LIST_LIMIT),
+    "--json",
+    "databaseId,name,workflowName,headBranch,headSha,conclusion,createdAt,updatedAt,url,event",
+    ...(branch ? ["--branch", branch] : []),
+  ]);
+  const workflowNames = config.workflowNames ?? [];
+  const events: ExternalEvent[] = [];
+  for (const row of rows) {
+    if (!isRecord(row)) {
+      continue;
+    }
+    const runId = asNumber(row.databaseId);
+    // A run that started before the cursor but failed after it is still new: prefer updatedAt.
+    const createdAtMs = parseTimestamp(row.updatedAt) ?? parseTimestamp(row.createdAt);
+    const workflowName = asString(row.workflowName) ?? "";
+    if (runId === null || createdAtMs === null) {
+      continue;
+    }
+    if (workflowNames.length > 0 && !workflowNames.includes(workflowName)) {
+      continue;
+    }
+    const headBranch = asString(row.headBranch) ?? "";
+    if (branch && headBranch && headBranch !== branch) {
+      continue;
+    }
+    const url = asString(row.url) ?? "";
+    const name = asString(row.name) ?? workflowName;
+    events.push({
+      id: String(runId),
+      createdAtMs,
+      dedupeKey: `github_ci:${config.repo}:run:${runId}`,
+      summary: `CI failed in ${config.repo}: ${workflowName || name} on ${headBranch || "unknown branch"}`,
+      body: truncateBody(
+        [
+          `Workflow: ${workflowName}`,
+          `Run: ${name}`,
+          `Branch: ${headBranch}`,
+          `Commit: ${asString(row.headSha) ?? ""}`,
+          `Conclusion: ${asString(row.conclusion) ?? "failure"}`,
+          `Event: ${asString(row.event) ?? ""}`,
+          url,
+        ].join("\n"),
+      ),
+      ...(url ? { url } : {}),
+    });
+  }
+  return events;
+}

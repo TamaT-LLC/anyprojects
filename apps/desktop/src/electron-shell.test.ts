@@ -1,0 +1,596 @@
+import type {
+  DaemonStatusSnapshot,
+  DesktopNotificationEvent,
+  DrainBeginParams,
+  ForceInterruptParams,
+  NotificationsPollParams,
+  NotificationsPollResult,
+  ShutdownParams,
+} from "@anyprojects/contracts";
+import { describe, expect, it } from "vitest";
+import type {
+  ControlClientError,
+  DaemonControl,
+  NotificationSubscription,
+} from "./control-client.js";
+import { createElectronHost } from "./electron-main.js";
+import {
+  AnyProjectsDesktopShell,
+  type BrowserWindowLike,
+  buildRendererUrl,
+  type ConfirmRequest,
+  type DesktopDaemonService,
+  type ElectronHost,
+  type PreventableEvent,
+} from "./electron-shell.js";
+import type { LaunchAgentConfig } from "./launchd.js";
+import type { NativeNotificationSpec } from "./notifications.js";
+import { DESKTOP_IPC_CHANNELS } from "./preload.js";
+import { makeEvent, makeStatus } from "./test-fixtures.js";
+import type { TrayActionId, TrayHost, TrayPresentation } from "./tray.js";
+import { DrainSafeUpdateCoordinator } from "./updater.js";
+
+const launchConfig: LaunchAgentConfig = {
+  electronExecutablePath: "/Applications/AnyProjects.app/Contents/MacOS/AnyProjects",
+  serverEntryPath: "/Applications/AnyProjects.app/Contents/Resources/app/server/cli.js",
+  dataDir: "/tmp/anyprojects-test",
+  wsPort: 43120,
+  resolvedPath: "/usr/bin:/bin",
+  stdoutPath: "/tmp/anyprojects-test/out.log",
+  stderrPath: "/tmp/anyprojects-test/err.log",
+};
+
+interface FakeWindow extends BrowserWindowLike {
+  visible: boolean;
+  focused: number;
+  loadedUrls: string[];
+  sent: { channel: string; payload: unknown }[];
+  triggerClose(): boolean;
+}
+
+function createHarness(
+  options: {
+    readonly singleInstance?: boolean;
+    readonly confirmResult?: boolean;
+    readonly initialStatus?: DaemonStatusSnapshot;
+    readonly backlog?: DesktopNotificationEvent[];
+  } = {},
+) {
+  const appListeners = new Map<string, (() => void)[]>();
+  const ipcHandlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
+  const dockBadges: string[] = [];
+  const trayRenders: TrayPresentation[] = [];
+  const shownNotifications: { spec: NativeNotificationSpec; onClick: () => void }[] = [];
+  const confirms: ConfirmRequest[] = [];
+  const windows: FakeWindow[] = [];
+  let quitCount = 0;
+  let trayAction: ((id: TrayActionId) => void) | null = null;
+  let trayDestroyed = false;
+
+  const host: ElectronHost = {
+    app: {
+      whenReady: async () => undefined,
+      on(event, listener) {
+        const list = appListeners.get(event) ?? [];
+        list.push(listener);
+        appListeners.set(event, list);
+      },
+      quit() {
+        quitCount += 1;
+      },
+      requestSingleInstanceLock: () => options.singleInstance ?? true,
+      dock: {
+        setBadge(text) {
+          dockBadges.push(text);
+        },
+      },
+    },
+    ipcMain: {
+      handle(channel, handler) {
+        ipcHandlers.set(channel, handler);
+      },
+      removeHandler(channel) {
+        ipcHandlers.delete(channel);
+      },
+    },
+    notifications: {
+      isSupported: () => true,
+      show(spec, handlers) {
+        shownNotifications.push({ spec, onClick: handlers.onClick });
+      },
+    },
+    createWindow() {
+      const closeListeners: ((event: PreventableEvent) => void)[] = [];
+      const win: FakeWindow = {
+        visible: false,
+        focused: 0,
+        loadedUrls: [],
+        sent: [],
+        show() {
+          win.visible = true;
+        },
+        hide() {
+          win.visible = false;
+        },
+        focus() {
+          win.focused += 1;
+        },
+        isDestroyed: () => false,
+        async loadURL(url) {
+          win.loadedUrls.push(url);
+        },
+        on(_event, listener) {
+          closeListeners.push(listener);
+        },
+        webContents: {
+          send(channel, payload) {
+            win.sent.push({ channel, payload });
+          },
+        },
+        triggerClose() {
+          let prevented = false;
+          for (const listener of closeListeners) {
+            listener({
+              preventDefault() {
+                prevented = true;
+              },
+            });
+          }
+          return prevented;
+        },
+      };
+      windows.push(win);
+      return win;
+    },
+    createTray(): TrayHost {
+      return {
+        render(presentation, onAction) {
+          trayRenders.push(presentation);
+          trayAction = onAction;
+        },
+        destroy() {
+          trayDestroyed = true;
+        },
+      };
+    },
+    async confirm(request) {
+      confirms.push(request);
+      return options.confirmResult ?? true;
+    },
+  };
+
+  let currentStatus = options.initialStatus ?? makeStatus({ wsPort: 43125 });
+  let pushEvent: ((event: DesktopNotificationEvent) => void) | null = null;
+  let pushStatus: ((status: DaemonStatusSnapshot) => void) | null = null;
+  let closeSub: ((error: ControlClientError | null) => void) | null = null;
+  const controlCalls: string[] = [];
+
+  const control: DaemonControl & { close(): Promise<void> } = {
+    async getStatus() {
+      controlCalls.push("status");
+      return currentStatus;
+    },
+    async beginDrain(params?: DrainBeginParams) {
+      controlCalls.push(`drain.begin:${params?.reason ?? ""}`);
+      currentStatus = {
+        ...currentStatus,
+        phase: "draining",
+        ...(params?.reason ? { drainReason: params.reason } : {}),
+      };
+      return currentStatus;
+    },
+    async cancelDrain() {
+      controlCalls.push("drain.cancel");
+      currentStatus = { ...currentStatus, phase: "running" };
+      return currentStatus;
+    },
+    async forceInterruptAndDrain(params?: ForceInterruptParams) {
+      controlCalls.push(`drain.force_interrupt:${params?.reason ?? ""}`);
+      currentStatus = { ...currentStatus, phase: "draining", activeTurnCount: 0 };
+      return currentStatus;
+    },
+    async shutdown(_params?: ShutdownParams) {
+      controlCalls.push("shutdown");
+      currentStatus = { ...currentStatus, phase: "shutting_down" };
+      return { accepted: true };
+    },
+    async pollNotifications(_params?: NotificationsPollParams): Promise<NotificationsPollResult> {
+      controlCalls.push("notifications.poll");
+      const events = options.backlog ?? [];
+      const last = events.at(-1);
+      return { events, cursor: last ? last.id : null };
+    },
+    async subscribeNotifications(onEvent, onStatus): Promise<NotificationSubscription> {
+      controlCalls.push("notifications.subscribe");
+      pushEvent = onEvent;
+      pushStatus = onStatus ?? null;
+      const closed = new Promise<ControlClientError | null>((resolve) => {
+        closeSub = resolve;
+      });
+      return {
+        closed,
+        async close() {
+          closeSub?.(null);
+        },
+      };
+    },
+    async close() {
+      controlCalls.push("close");
+    },
+  };
+
+  const daemonCalls: string[] = [];
+  const daemon: DesktopDaemonService = {
+    async ensureRunning() {
+      daemonCalls.push("ensureRunning");
+      return { loaded: true, running: true, pid: 4242, state: "running", lastExitCode: null };
+    },
+    async kickstart() {
+      daemonCalls.push("kickstart");
+    },
+    async bootout() {
+      daemonCalls.push("bootout");
+    },
+  };
+
+  const appliedUpdates: string[] = [];
+  const updater = new DrainSafeUpdateCoordinator({
+    control,
+    service: {
+      waitForExit: async () => true,
+      restart: async () => {
+        currentStatus = makeStatus({ version: "2.0.0", wsPort: 43125 });
+      },
+    },
+    applyUpdate: async (version) => {
+      appliedUpdates.push(version);
+    },
+    pollIntervalMs: 5,
+    healthTimeoutMs: 200,
+    useStatusSubscription: false,
+  });
+
+  const shell = new AnyProjectsDesktopShell({
+    host,
+    control,
+    daemon,
+    buildLaunchConfig: async () => launchConfig,
+    updater,
+    preloadPath: "/app/preload.cjs",
+    resolveRendererUrl: (status) =>
+      buildRendererUrl("file:///app/web/index.html", status?.wsPort ?? 43120),
+    reconnectDelayMs: 50,
+  });
+
+  return {
+    shell,
+    host,
+    windows,
+    dockBadges,
+    trayRenders,
+    shownNotifications,
+    confirms,
+    controlCalls,
+    daemonCalls,
+    appliedUpdates,
+    ipcHandlers,
+    getQuitCount: () => quitCount,
+    getTrayDestroyed: () => trayDestroyed,
+    triggerTrayAction: (id: TrayActionId) => trayAction?.(id),
+    emitApp: (event: string) => {
+      for (const listener of appListeners.get(event) ?? []) {
+        listener();
+      }
+    },
+    pushNotification: (event: DesktopNotificationEvent) => pushEvent?.(event),
+    pushStatus: (status: DaemonStatusSnapshot) => {
+      currentStatus = status;
+      pushStatus?.(status);
+    },
+  };
+}
+
+describe("buildRendererUrl", () => {
+  it("sets the port query parameter on the renderer URL", () => {
+    expect(buildRendererUrl("file:///app/index.html", 43125)).toBe(
+      "file:///app/index.html?port=43125",
+    );
+  });
+});
+
+describe("AnyProjectsDesktopShell", () => {
+  it("quits immediately if another instance already holds the lock", async () => {
+    const h = createHarness({ singleInstance: false });
+    await expect(h.shell.start()).resolves.toBe(false);
+    expect(h.getQuitCount()).toBe(1);
+    expect(h.daemonCalls).toEqual([]);
+  });
+
+  it("bootstraps launchd, primes backlog without flooding, hides window on close, and keeps daemon alive on quitUi", async () => {
+    const h = createHarness({
+      backlog: [makeEvent({ id: "old-1" })],
+    });
+    await expect(h.shell.start()).resolves.toBe(true);
+    await expect.poll(() => h.controlCalls.includes("notifications.poll")).toBe(true);
+
+    expect(h.daemonCalls).toEqual(["ensureRunning"]);
+    expect(h.windows).toHaveLength(1);
+    expect(h.windows[0]?.loadedUrls[0]).toBe("file:///app/web/index.html?port=43120");
+    // Initial backlog event was primed, not popped up as an OS notification.
+    expect(h.shownNotifications).toHaveLength(0);
+
+    // Closing the window hides it to the tray without quitting or stopping launchd.
+    expect(h.windows[0]?.triggerClose()).toBe(true);
+    expect(h.windows[0]?.visible).toBe(false);
+    expect(h.getQuitCount()).toBe(0);
+
+    // Re-activating re-shows the existing window.
+    h.emitApp("activate");
+    expect(h.windows[0]?.visible).toBe(true);
+
+    // Quit UI keeps the launchd daemon running (bootout is NOT called).
+    await h.shell.quitUi();
+    expect(h.daemonCalls).not.toContain("bootout");
+    expect(h.getQuitCount()).toBe(1);
+    expect(h.getTrayDestroyed()).toBe(true);
+    expect(h.ipcHandlers.size).toBe(0);
+  });
+
+  it("routes live notifications to OS alerts and navigates renderer on click", async () => {
+    const h = createHarness();
+    await h.shell.start();
+    await expect.poll(() => h.controlCalls.includes("notifications.subscribe")).toBe(true);
+
+    h.windows[0]?.hide();
+    h.pushNotification(
+      makeEvent({
+        id: "n-untrusted",
+        kind: "untrusted_approval",
+        projectId: "proj-7",
+        threadId: "thread-9",
+        title: "GitHub PR wants bash",
+      }),
+    );
+    expect(h.shownNotifications).toHaveLength(1);
+    expect(h.shownNotifications[0]?.spec.urgency).toBe("critical");
+
+    h.shownNotifications[0]?.onClick();
+    expect(h.windows[0]?.visible).toBe(true);
+    expect(h.windows[0]?.sent.at(-1)).toEqual({
+      channel: DESKTOP_IPC_CHANNELS.navigate,
+      payload: { projectId: "proj-7", threadId: "thread-9", notificationId: "n-untrusted" },
+    });
+
+    h.pushStatus(makeStatus({ pendingPermissionCount: 4, wsPort: 43125 }));
+    expect(h.dockBadges.at(-1)).toBe("4");
+    await h.shell.dispose();
+  });
+
+  it("opens window lazily with live wsPort when started hidden", async () => {
+    const h = createHarness({
+      initialStatus: makeStatus({ wsPort: 43125 }),
+    });
+    const hiddenShell = new AnyProjectsDesktopShell({
+      host: h.host,
+      control: {
+        getStatus: async () => makeStatus({ wsPort: 43125 }),
+        beginDrain: async () => makeStatus({ phase: "draining", wsPort: 43125 }),
+        cancelDrain: async () => makeStatus({ wsPort: 43125 }),
+        forceInterruptAndDrain: async () => makeStatus({ phase: "draining", wsPort: 43125 }),
+        shutdown: async () => ({ accepted: true }),
+        pollNotifications: async () => ({ events: [], cursor: null }),
+        subscribeNotifications: async () => {
+          let resolveClosed: ((error: ControlClientError | null) => void) | null = null;
+          const closed = new Promise<ControlClientError | null>((resolve) => {
+            resolveClosed = resolve;
+          });
+          return {
+            closed,
+            close: async () => {
+              resolveClosed?.(null);
+            },
+          };
+        },
+      },
+      daemon: {
+        ensureRunning: async () => ({}),
+        kickstart: async () => undefined,
+        bootout: async () => undefined,
+      },
+      buildLaunchConfig: async () => launchConfig,
+      updater: new DrainSafeUpdateCoordinator({
+        control: {
+          getStatus: async () => makeStatus({ wsPort: 43125 }),
+          beginDrain: async () => makeStatus({ phase: "draining", wsPort: 43125 }),
+          cancelDrain: async () => makeStatus({ wsPort: 43125 }),
+          forceInterruptAndDrain: async () => makeStatus({ phase: "draining", wsPort: 43125 }),
+          shutdown: async () => ({ accepted: true }),
+        },
+        service: { waitForExit: async () => true, restart: async () => undefined },
+        applyUpdate: async () => undefined,
+        useStatusSubscription: false,
+      }),
+      preloadPath: "/app/preload.cjs",
+      resolveRendererUrl: (status) =>
+        buildRendererUrl("file:///app/web/index.html", status?.wsPort ?? 43120),
+      startHidden: true,
+    });
+    await hiddenShell.start();
+    expect(h.windows).toHaveLength(0);
+    await expect.poll(() => hiddenShell.daemonStatus?.wsPort).toBe(43125);
+    hiddenShell.openWindow();
+    expect(h.windows).toHaveLength(1);
+    expect(h.windows[0]?.loadedUrls[0]).toBe("file:///app/web/index.html?port=43125");
+    await hiddenShell.dispose();
+  });
+
+  it("runs drain-safe update from tray/IPC and supports user cancel and force-interrupt confirmation", async () => {
+    const h = createHarness({ initialStatus: makeStatus({ activeTurnCount: 1, wsPort: 43125 }) });
+    await h.shell.start();
+    await expect.poll(() => h.controlCalls.includes("notifications.poll")).toBe(true);
+
+    const getStatusHandler = h.ipcHandlers.get(DESKTOP_IPC_CHANNELS.getStatus);
+    expect(getStatusHandler?.({})).toMatchObject({ online: true, update: { kind: "none" } });
+
+    h.shell.setAvailableUpdate("2.0.0");
+    expect(
+      h.trayRenders.at(-1)?.menu.find((m) => m.kind === "action" && m.id === "drain_and_update"),
+    ).toMatchObject({
+      enabled: true,
+    });
+
+    const updatePromise = h.shell.runUpdate();
+    await expect.poll(() => h.controlCalls.includes("drain.begin:update")).toBe(true);
+    const cancelHandler = h.ipcHandlers.get(DESKTOP_IPC_CHANNELS.cancelDrain);
+    await expect(cancelHandler?.({})).resolves.toEqual({ ok: true });
+    const cancelledResult = await updatePromise;
+    expect(cancelledResult).toMatchObject({ outcome: "cancelled", reason: "user_cancelled" });
+    expect(h.appliedUpdates).toEqual([]);
+
+    // Confirmation denial blocks force interrupt.
+    const declined = createHarness({ confirmResult: false });
+    await declined.shell.start();
+    await expect(declined.shell.forceInterruptAndDrain()).resolves.toEqual({
+      ok: false,
+      message: "cancelled by user",
+    });
+    expect(declined.confirms).toHaveLength(1);
+    await declined.shell.dispose();
+
+    // Confirmed force interrupt completes update.
+    const secondUpdate = h.shell.runUpdate();
+    await expect
+      .poll(() => h.controlCalls.filter((c) => c.startsWith("drain.begin")).length)
+      .toBe(2);
+    await expect(h.shell.forceInterruptAndDrain("manual")).resolves.toEqual({ ok: true });
+    await expect(secondUpdate).resolves.toMatchObject({ outcome: "completed", version: "2.0.0" });
+    expect(h.appliedUpdates).toEqual(["2.0.0"]);
+
+    await h.shell.dispose();
+  });
+
+  it("guards restartDaemon when turns are active and drains before stopDaemonAndQuit", async () => {
+    const h = createHarness({ initialStatus: makeStatus({ activeTurnCount: 1, wsPort: 43125 }) });
+    await h.shell.start();
+    await expect.poll(() => h.controlCalls.includes("notifications.poll")).toBe(true);
+
+    await expect(h.shell.restartDaemon()).resolves.toEqual({
+      ok: false,
+      message: "turns are running; drain first",
+    });
+
+    h.pushStatus(makeStatus({ activeTurnCount: 0, wsPort: 43125 }));
+    await expect(h.shell.restartDaemon()).resolves.toEqual({ ok: true });
+    expect(h.daemonCalls).toContain("kickstart");
+
+    await expect(h.shell.stopDaemonAndQuit()).resolves.toEqual({ ok: true });
+    expect(h.controlCalls).toContain("drain.begin:quit");
+    expect(h.controlCalls).toContain("shutdown");
+    expect(h.daemonCalls).toContain("bootout");
+    expect(h.getQuitCount()).toBe(1);
+  });
+});
+
+describe("createElectronHost", () => {
+  it("adapts BrowserWindow, Tray, Notification and dialog onto ElectronHost", async () => {
+    const trayTitles: string[] = [];
+    const shownTitles: string[] = [];
+    const windowOptions: Record<string, unknown>[] = [];
+    const fakeElectron = {
+      app: {
+        whenReady: async () => undefined,
+        on: () => undefined,
+        quit: () => undefined,
+        requestSingleInstanceLock: () => true,
+        getAppPath: () => "/app",
+        isPackaged: true,
+      },
+      ipcMain: {
+        handle: () => undefined,
+        removeHandler: () => undefined,
+      },
+      BrowserWindow: class {
+        readonly webContents = { send: () => undefined };
+        constructor(options: Record<string, unknown>) {
+          windowOptions.push(options);
+        }
+        show() {}
+        hide() {}
+        focus() {}
+        isDestroyed() {
+          return false;
+        }
+        async loadURL() {}
+        on() {}
+      },
+      Tray: class {
+        setTitle(title: string) {
+          trayTitles.push(title);
+        }
+        setToolTip() {}
+        setContextMenu() {}
+        destroy() {}
+      },
+      Menu: {
+        buildFromTemplate: (items: unknown[]) => items,
+      },
+      nativeImage: {
+        createEmpty: () => ({}),
+      },
+      Notification: class {
+        static isSupported() {
+          return true;
+        }
+        constructor(private readonly opts: Record<string, unknown>) {}
+        on() {}
+        show() {
+          shownTitles.push(String(this.opts["title"]));
+        }
+      },
+      dialog: {
+        showMessageBox: async () => ({ response: 0 }),
+      },
+    };
+
+    const host = createElectronHost(fakeElectron);
+    host.createWindow({ preloadPath: "/app/preload.cjs", title: "AnyProjects" });
+    expect(windowOptions[0]).toMatchObject({
+      title: "AnyProjects",
+      webPreferences: {
+        preload: "/app/preload.cjs",
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    });
+
+    const tray = host.createTray();
+    tray.render(
+      {
+        title: "2",
+        tooltip: "AnyProjects",
+        badge: null,
+        severity: "normal",
+        menu: [{ kind: "separator" }, { kind: "status", id: "s", label: "Running" }],
+      },
+      () => undefined,
+    );
+    expect(trayTitles).toEqual(["2"]);
+
+    host.notifications.show(
+      {
+        id: "1",
+        kind: "permission_requested",
+        title: "Permission Requested",
+        body: "Approve?",
+        urgency: "normal",
+        silent: false,
+      },
+      { onClick: () => undefined },
+    );
+    expect(shownTitles).toEqual(["Permission Requested"]);
+    await expect(host.confirm?.({ message: "m", detail: "d", confirmLabel: "Yes" })).resolves.toBe(
+      true,
+    );
+  });
+});

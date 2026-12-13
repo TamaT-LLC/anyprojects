@@ -25,6 +25,7 @@ import type {
   ThreadDiffPayload,
   ThreadRole,
   ThreadWorktreeInfo,
+  TrustLevel,
 } from "@anyprojects/contracts";
 import {
   ANYPROJECTS_MCP_SERVER_NAME,
@@ -288,8 +289,11 @@ export function evaluatePermissionPolicy(params: {
   readonly rawInput?: unknown;
   readonly worktreePath: string | null;
   readonly readOnly?: boolean;
+  /** Trust of the active turn; `untrusted` never auto-allows mutating/external tools. */
+  readonly trustLevel?: TrustLevel;
 }): PermissionPolicyOutcome {
   if (isAnyProjectsMcpToolName(params.toolName)) {
+    // AnyProjects MCP tools enforce the untrusted spawn/arena approval gate server-side.
     return "auto_allow";
   }
 
@@ -305,7 +309,8 @@ export function evaluatePermissionPolicy(params: {
   // - Auto-allow reads/writes strictly inside the assigned worktreePath
   // - Escalate writes outside worktreePath, execute (git push / destructive cmds), fetch, or unknown
   if (WORKER_FILE_WRITE_TOOL_KINDS.has(params.toolKind)) {
-    if (!params.worktreePath) {
+    if (!params.worktreePath || params.trustLevel === "untrusted") {
+      // Untrusted turns (Lean `evaluateToolPolicy .worker .untrusted .write`) require a human.
       return "escalate";
     }
     const paths = extractCandidatePathsFromRawInput(params.rawInput);
@@ -751,6 +756,42 @@ export class SessionManager {
 
   getActiveTurnCount(): number {
     return this.activeTurns.size;
+  }
+
+  /**
+   * Cancels every active turn cleanly without shutting down the daemon (`ForceInterruptAndDrain`).
+   */
+  async interruptAllActiveTurns(reason = "daemon_drain_force_interrupt"): Promise<number> {
+    const state = this.commandQueue.getState();
+    const activeTurns = Object.values(state.turns).filter(
+      (turn) =>
+        turn.status === "requested" || turn.status === "dispatched" || turn.status === "streaming",
+    );
+    let interrupted = 0;
+    for (const turn of activeTurns) {
+      const thread = state.threads[turn.threadId];
+      if (!thread) {
+        continue;
+      }
+      const inflight = this.wsGateway.getInflightMessagesForTurn(turn.id);
+      try {
+        await this.commandQueue.enqueue({
+          source: "runtime",
+          command: {
+            type: "CancelTurn",
+            projectId: thread.projectId,
+            threadId: turn.threadId,
+            turnId: turn.id,
+            reason,
+            ...(inflight.length > 0 ? { inflightMessages: inflight } : {}),
+          },
+        });
+        interrupted += 1;
+      } catch {
+        // Turn may have transitioned concurrently; ignore.
+      }
+    }
+    return interrupted;
   }
 
   getActiveSessionEngines(): ReadonlyMap<string, EngineId> {
@@ -2305,7 +2346,11 @@ export class SessionManager {
       if (project && runningCount >= project.maxConcurrentWorkers) {
         // Keep the approved permissionId intact in SQLite so restart recovery still resumes cleanly
         if (!this.queuedWorkers.some((w) => w.workerThreadId === request.workerThreadId)) {
-          this.queuedWorkers.push({ ...request, reason: "queued" });
+          this.queuedWorkers.push({
+            ...request,
+            reason: "queued",
+            trustLevel: request.trustLevel ?? "untrusted",
+          });
         }
         continue;
       }
@@ -2477,7 +2522,9 @@ export class SessionManager {
           userMessageId: this.nextId(),
           text: request.prompt,
           triggerKind: "user",
-          trustLevel: "trusted",
+          trustLevel:
+            request.trustLevel ??
+            (request.reason === "untrusted_approval" ? "untrusted" : "trusted"),
           promoteQueued: true,
           ...(hasTask ? { promoteTaskId: request.taskId } : {}),
         },
@@ -4894,6 +4941,7 @@ export class SessionManager {
         const thread = this.commandQueue.getState().threads[threadId];
         const role: ThreadRole = thread?.role ?? "worker";
         const worktree = this.mainDb.getThreadWorktree(threadId);
+        const activeTurnTrust = this.commandQueue.getState().turns[turnId]?.trustLevel ?? "trusted";
         const policy = evaluatePermissionPolicy({
           role,
           toolName: event.toolName,
@@ -4901,6 +4949,7 @@ export class SessionManager {
           rawInput: event.rawInput,
           worktreePath: worktree?.worktreePath ?? null,
           ...(thread?.readOnly === true ? { readOnly: true } : {}),
+          trustLevel: activeTurnTrust,
         });
 
         if (policy === "auto_allow") {
@@ -4946,6 +4995,8 @@ export class SessionManager {
             toolName: event.toolName,
             toolKind: event.toolKind,
             inputSummary: summarizeInput(event.title, event.rawInput),
+            trustLevel: activeTurnTrust,
+            origin: "acp",
           },
         });
         break;

@@ -150,6 +150,13 @@ export interface ChatTimelineProps {
   readonly onModelDraftChange?: ((key: string, next: EngineModelDraft | null) => void) | undefined;
   readonly appliedConfigByKey?: Readonly<Record<string, AppliedEngineConfig>> | undefined;
   readonly onAppliedConfigChange?: ((key: string, next: AppliedEngineConfig) => void) | undefined;
+  /**
+   * Phase 5: `false` when the connection may not issue thread-control commands (remote
+   * supervisor scope). Timeline browsing and the autonomous-continue approval stay available.
+   */
+  readonly canControlThread?: boolean | undefined;
+  /** Phase 5: non-null disables prompt submission and explains why (supervisor / drain). */
+  readonly composerBlockedReason?: string | null | undefined;
 }
 
 function MessageCard(props: { item: MessageItem; isPendingAck: boolean }) {
@@ -431,7 +438,12 @@ export function ChatTimeline(props: ChatTimelineProps) {
 
   const switchThreadEngine = (nextEngine: EngineId) => {
     const thread = props.thread;
-    if (!thread || !props.isConnected || thread.preferredEngine === nextEngine) {
+    if (
+      !thread ||
+      !props.isConnected ||
+      !canControlThread() ||
+      thread.preferredEngine === nextEngine
+    ) {
       return;
     }
     const targetKey = buildEngineModelDraftKey(thread.id, nextEngine);
@@ -512,6 +524,10 @@ export function ChatTimeline(props: ChatTimelineProps) {
     return status === "requested" || status === "dispatched" || status === "streaming";
   };
 
+  const canControlThread = () => props.canControlThread !== false;
+  const composerBlockedReason = () => props.composerBlockedReason ?? null;
+  const isComposerBlocked = () => composerBlockedReason() !== null;
+
   const handleScroll = () => {
     if (!scrollContainer) {
       return;
@@ -537,7 +553,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
 
   const submitPrompt = () => {
     const text = draft().trim();
-    if (!text || !props.thread || !props.isConnected) {
+    if (!text || !props.thread || !props.isConnected || isComposerBlocked()) {
       return;
     }
     const parsed = parseSlashCommand(text);
@@ -725,7 +741,10 @@ export function ChatTimeline(props: ChatTimelineProps) {
                             data-failover-action="accept"
                             aria-label={`Switch to ${ENGINE_META[target()].label} & Continue`}
                             disabled={
-                              !props.isConnected || targetBlocked() || suggestionStaleOrArchived()
+                              !props.isConnected ||
+                              !canControlThread() ||
+                              targetBlocked() ||
+                              suggestionStaleOrArchived()
                             }
                             onClick={() => props.onAcceptFailover(suggestion.id, target())}
                             class="rounded-md border border-emerald-400/40 bg-emerald-600/90 px-2.5 py-1 text-[11.5px] font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-50"
@@ -739,7 +758,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                       type="button"
                       data-failover-action="dismiss"
                       aria-label="Dismiss Failover"
-                      disabled={!props.isConnected}
+                      disabled={!props.isConnected || !canControlThread()}
                       onClick={() => props.onDismissFailover(suggestion.id)}
                       class="rounded-md border border-amber-400/30 bg-amber-500/10 px-2 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/20 disabled:opacity-50"
                     >
@@ -924,7 +943,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 <select
                   aria-label="Switch Thread Engine"
                   value={t().preferredEngine}
-                  disabled={!props.isConnected}
+                  disabled={!props.isConnected || !canControlThread()}
                   onChange={(ev) => switchThreadEngine(ev.currentTarget.value as EngineId)}
                   class="max-w-[140px] rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11.5px] text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50"
                 >
@@ -937,14 +956,14 @@ export function ChatTimeline(props: ChatTimelineProps) {
                   type="button"
                   aria-label="Configure Model and Effort"
                   aria-expanded={showModelOptions()}
-                  disabled={!props.isConnected}
+                  disabled={!props.isConnected || !canControlThread()}
                   onClick={() => setShowModelOptions((v) => !v)}
                   class="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 font-mono text-[11px] text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
                 >
                   {showModelOptions() ? "Close" : "Model"}
                 </button>
 
-                <Show when={isTurnActive() && props.activeTurn}>
+                <Show when={isTurnActive() && canControlThread() && props.activeTurn}>
                   {(turn) => (
                     <button
                       type="button"
@@ -1120,7 +1139,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                     type="button"
                     title={`${hint.description} — ${hint.syntax}`}
                     aria-pressed={isExact()}
-                    disabled={!props.thread || !props.isConnected}
+                    disabled={!props.thread || !props.isConnected || isComposerBlocked()}
                     onClick={() => {
                       setDraft(applySlashCommandToDraft(draft(), hint));
                       setSlashError(null);
@@ -1176,6 +1195,17 @@ export function ChatTimeline(props: ChatTimelineProps) {
         </section>
 
         <div aria-live="polite" aria-atomic="true" class="mx-auto max-w-3xl">
+          <Show when={composerBlockedReason()}>
+            {(reason) => (
+              <div
+                role="note"
+                data-composer-blocked="true"
+                class="mb-2 rounded-lg border border-amber-500/35 bg-amber-950/35 px-3 py-1.5 text-[11.5px] text-amber-200"
+              >
+                {reason()}
+              </div>
+            )}
+          </Show>
           <Show when={displayedSlashError()}>
             {(err) => (
               <div
@@ -1192,7 +1222,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
           <textarea
             ref={composerTextarea}
             rows={3}
-            disabled={!props.thread || !props.isConnected}
+            disabled={!props.thread || !props.isConnected || isComposerBlocked()}
             value={draft()}
             onInput={(ev) => {
               setDraft(ev.currentTarget.value);
@@ -1204,11 +1234,13 @@ export function ChatTimeline(props: ChatTimelineProps) {
             placeholder={
               !props.isConnected
                 ? "Waiting for daemon connection…"
-                : props.thread
-                  ? `Message ${ENGINE_META[props.thread.preferredEngine].label}… or use /btw, /ask, /fork, /arena`
-                  : (props.projectCount ?? 0) === 0
-                    ? "Create a project to start…"
-                    : "Select a thread to start…"
+                : isComposerBlocked()
+                  ? (composerBlockedReason() ?? "")
+                  : props.thread
+                    ? `Message ${ENGINE_META[props.thread.preferredEngine].label}… or use /btw, /ask, /fork, /arena`
+                    : (props.projectCount ?? 0) === 0
+                      ? "Create a project to start…"
+                      : "Select a thread to start…"
             }
             class="w-full resize-none bg-transparent px-3.5 pt-3 pb-2 text-[13px] text-zinc-100 placeholder-zinc-400 outline-none disabled:opacity-50"
           />
@@ -1226,7 +1258,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                             type="button"
                             title={`Switch thread engine to ${ENGINE_META[eng].label}`}
                             aria-pressed={active()}
-                            disabled={!props.isConnected}
+                            disabled={!props.isConnected || !canControlThread()}
                             onClick={() => switchThreadEngine(eng)}
                             class={`rounded-md px-2 py-1 font-mono text-[11px] transition-colors ${
                               active()
@@ -1266,7 +1298,12 @@ export function ChatTimeline(props: ChatTimelineProps) {
               <span class="hidden text-[11px] text-zinc-400 sm:inline">Enter ↵</span>
               <button
                 type="button"
-                disabled={!props.thread || !props.isConnected || draft().trim().length === 0}
+                disabled={
+                  !props.thread ||
+                  !props.isConnected ||
+                  isComposerBlocked() ||
+                  draft().trim().length === 0
+                }
                 onClick={submitPrompt}
                 class="rounded-lg bg-sky-600 px-3.5 py-1.5 text-[12px] font-semibold text-white transition-colors hover:bg-sky-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
               >

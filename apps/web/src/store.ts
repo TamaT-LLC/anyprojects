@@ -1,31 +1,42 @@
-import type {
-  ArenaGroup,
-  CoordinatorViolation,
-  EngineCircuitStatus,
-  EngineId,
-  FailoverSuggestion,
-  MessageItem,
-  Permission,
-  Project,
-  ProjectionOp,
-  ProjectRepository,
-  ProjectThreadSummary,
-  PullRequestInfo,
-  SafeModeState,
-  ServerFrame,
-  SharedContextDoc,
-  SharedContextDocName,
-  SharedContextEntry,
-  SharedContextProposal,
-  SharedContextState,
-  TaskItem,
-  Thread,
-  ThreadConflictInfo,
-  ThreadDiffPayload,
-  ThreadWorktreeInfo,
-  TimelineItem,
-  Turn,
-  WorkspaceProjectionSnapshot,
+import {
+  type ArenaGroup,
+  type ClientCommandType,
+  type CoordinatorViolation,
+  type DaemonStatusSnapshot,
+  type EngineCircuitStatus,
+  type EngineId,
+  type FailoverSuggestion,
+  type IssuedDeviceToken,
+  isCommandAllowedForAuthContext,
+  LOCAL_AUTH_CONTEXT,
+  type MessageItem,
+  type PairedDeviceRecord,
+  type Permission,
+  type Project,
+  type ProjectionOp,
+  type ProjectRepository,
+  type ProjectThreadSummary,
+  type PullRequestInfo,
+  type RemoteAuthContext,
+  type SafeModeState,
+  type ServerFrame,
+  type SharedContextDoc,
+  type SharedContextDocName,
+  type SharedContextEntry,
+  type SharedContextProposal,
+  type SharedContextState,
+  type SubscriptionConfig,
+  type SubscriptionRecord,
+  type SystemEvent,
+  type TailscaleStatus,
+  type TaskItem,
+  type Thread,
+  type ThreadConflictInfo,
+  type ThreadDiffPayload,
+  type ThreadWorktreeInfo,
+  type TimelineItem,
+  type Turn,
+  type WorkspaceProjectionSnapshot,
 } from "@anyprojects/contracts";
 import { batch, createSignal } from "solid-js";
 import { createStore, produce, reconcile } from "solid-js/store";
@@ -101,6 +112,19 @@ export interface WorkspaceStoreState {
   selectedArenaId: string | null;
   pendingCommands: Record<string, PendingCommandEntry>;
   lastError: CommandErrorNotice | null;
+  /** Phase 5: subscriptions of the loaded project keyed by id. */
+  subscriptions: Record<string, SubscriptionRecord>;
+  /** Phase 5 (daemon-wide): paired remote devices keyed by id (never includes raw tokens). */
+  pairedDevices: Record<string, PairedDeviceRecord>;
+  tailscaleStatus: TailscaleStatus | null;
+  daemonStatus: DaemonStatusSnapshot | null;
+  /** How THIS connection is authenticated (omitted in snapshot = local). */
+  authContext: RemoteAuthContext;
+  /**
+   * One-time raw device token returned to the issuing local client. Transient in-memory UI
+   * state only: never persisted, cleared by `dismissIssuedToken()`.
+   */
+  issuedDeviceToken: IssuedDeviceToken | null;
 }
 
 export interface WorkspaceStoreCallbacks {
@@ -318,6 +342,44 @@ function cloneFailoverSuggestions(
   return out;
 }
 
+function cloneSubscriptionConfig(config: SubscriptionConfig): SubscriptionConfig {
+  switch (config.source) {
+    case "github_pr":
+      return { ...config, events: [...config.events] };
+    case "github_ci":
+      return config.workflowNames !== undefined
+        ? { ...config, workflowNames: [...config.workflowNames] }
+        : { ...config };
+    case "slack":
+      return config.keywords !== undefined
+        ? { ...config, keywords: [...config.keywords] }
+        : { ...config };
+    case "cron":
+      return { ...config };
+  }
+}
+
+export function cloneSubscriptionRecord(record: SubscriptionRecord): SubscriptionRecord {
+  return { ...record, config: cloneSubscriptionConfig(record.config) };
+}
+
+function cloneSubscriptionsRecord(
+  record: Readonly<Record<string, SubscriptionRecord>> | undefined,
+): Record<string, SubscriptionRecord> {
+  const out: Record<string, SubscriptionRecord> = {};
+  if (!record) {
+    return out;
+  }
+  for (const [k, v] of Object.entries(record)) {
+    out[k] = cloneSubscriptionRecord(v);
+  }
+  return out;
+}
+
+function cloneAuthContext(context: RemoteAuthContext | undefined): RemoteAuthContext {
+  return context ? { ...context } : { ...LOCAL_AUTH_CONTEXT };
+}
+
 const MAX_RETAINED_VIOLATIONS = 20;
 
 function pickDefaultThreadId(
@@ -373,6 +435,12 @@ function createInitialState(): WorkspaceStoreState {
     selectedArenaId: null,
     pendingCommands: {},
     lastError: null,
+    subscriptions: {},
+    pairedDevices: {},
+    tailscaleStatus: null,
+    daemonStatus: null,
+    authContext: { ...LOCAL_AUTH_CONTEXT },
+    issuedDeviceToken: null,
   };
 }
 
@@ -859,7 +927,63 @@ export function createWorkspaceStore(
         setState("failoverSuggestions", op.suggestion.id, { ...op.suggestion });
         break;
       }
+
+      case "subscription.upserted": {
+        setState("subscriptions", op.subscription.id, cloneSubscriptionRecord(op.subscription));
+        break;
+      }
+
+      case "subscription.removed": {
+        setState(
+          "subscriptions",
+          produce((draft) => {
+            delete draft[op.subscriptionId];
+          }),
+        );
+        break;
+      }
     }
+  }
+
+  function upsertPairedDevice(device: PairedDeviceRecord): void {
+    setState("pairedDevices", device.id, { ...device });
+  }
+
+  function onSystemEvent(event: SystemEvent): void {
+    switch (event.type) {
+      case "DeviceTokenIssued":
+      case "DeviceTokenRevoked":
+        upsertPairedDevice(event.device);
+        break;
+      case "TailscaleStatusUpdated":
+        setState("tailscaleStatus", reconcile({ ...event.status }, { merge: false }));
+        break;
+      case "DaemonDrainChanged":
+        setState("daemonStatus", reconcile({ ...event.status }, { merge: false }));
+        break;
+    }
+  }
+
+  function onDeviceTokenIssued(frame: Extract<ServerFrame, { t: "device.tokenIssued" }>): void {
+    batch(() => {
+      upsertPairedDevice(frame.issued.device);
+      setState(
+        "issuedDeviceToken",
+        reconcile(
+          { device: { ...frame.issued.device }, token: frame.issued.token },
+          { merge: false },
+        ),
+      );
+    });
+  }
+
+  function dismissIssuedToken(): void {
+    setState("issuedDeviceToken", null);
+  }
+
+  /** Single source of truth for UI gating: `isCommandAllowedForAuthContext` from contracts. */
+  function isCommandAllowed(commandType: ClientCommandType): boolean {
+    return isCommandAllowedForAuthContext(commandType, state.authContext);
   }
 
   function onSnapshot(frame: Extract<ServerFrame, { t: "snapshot" }>): { readonly reset: boolean } {
@@ -903,6 +1027,11 @@ export function createWorkspaceStore(
         nextConflicts,
       );
     }
+    const nextSubscriptions = cloneSubscriptionsRecord(snap.subscriptions);
+    const nextPairedDevices = snap.pairedDevices ? cloneRecordValues(snap.pairedDevices) : {};
+    const nextTailscaleStatus = snap.tailscaleStatus ? { ...snap.tailscaleStatus } : null;
+    const nextDaemonStatus = snap.daemonStatus ? { ...snap.daemonStatus } : null;
+    const nextAuthContext = cloneAuthContext(snap.authContext);
     const nextSafeMode: SafeModeState = snap.safeMode
       ? snap.safeMode.reason !== undefined
         ? { active: snap.safeMode.active, reason: snap.safeMode.reason }
@@ -990,6 +1119,23 @@ export function createWorkspaceStore(
       setState("engineCircuits", reconcile(nextEngineCircuits, reconcileOpts));
       setState("failoverSuggestions", reconcile(nextFailoverSuggestions, reconcileOpts));
       setState("safeMode", reconcile(nextSafeMode, reconcileOpts));
+      setState("subscriptions", reconcile(nextSubscriptions, reconcileOpts));
+      setState("pairedDevices", reconcile(nextPairedDevices, reconcileOpts));
+      if (nextTailscaleStatus) {
+        setState("tailscaleStatus", reconcile(nextTailscaleStatus, { merge: false }));
+      } else {
+        setState("tailscaleStatus", null);
+      }
+      if (nextDaemonStatus) {
+        setState("daemonStatus", reconcile(nextDaemonStatus, { merge: false }));
+      } else {
+        setState("daemonStatus", null);
+      }
+      setState("authContext", reconcile(nextAuthContext, { merge: false }));
+      if (nextAuthContext.mode === "remote") {
+        // A raw device token is only ever shown to the local issuer.
+        setState("issuedDeviceToken", null);
+      }
       setState("selectedThreadId", nextSelectedThread);
       setState("selectedArenaId", nextSelectedArena);
 
@@ -1212,6 +1358,12 @@ export function createWorkspaceStore(
       case "threadSummaries":
         applyThreadSummaries(frame.summaries, frame.projects);
         break;
+      case "system":
+        onSystemEvent(frame.event);
+        break;
+      case "device.tokenIssued":
+        onDeviceTokenIssued(frame);
+        break;
     }
   }
 
@@ -1352,6 +1504,10 @@ export function createWorkspaceStore(
     selectProject,
     selectProjectThread,
     applyThreadSummaries,
+    onSystemEvent,
+    onDeviceTokenIssued,
+    dismissIssuedToken,
+    isCommandAllowed,
     clearError,
     flushHiddenBuffer,
     getHiddenBufferSize,

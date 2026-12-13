@@ -30,7 +30,14 @@ export interface PersistedUiSessionState {
   readonly appliedConfigByKey?: Record<string, AppliedEngineConfig>;
 }
 
-const VALID_RIGHT_TABS = new Set<string>(["inspector", "tasks", "context", "diff"]);
+const VALID_RIGHT_TABS = new Set<string>([
+  "inspector",
+  "tasks",
+  "context",
+  "diff",
+  "subs",
+  "remote",
+]);
 const VALID_CONTEXT_DOCS = new Set<string>(["goal", "architecture", "decisions", "discoveries"]);
 const VALID_TASK_VIEWS = new Set<string>(["kanban", "list"]);
 

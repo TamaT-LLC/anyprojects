@@ -1,0 +1,245 @@
+import { isUntrustedPermission, type Permission } from "./domain.js";
+
+/**
+ * Phase 5 daemon lifecycle and `control.sock` IPC (docs/02-backend-and-data-spec.md §1, §1.2, §1.4).
+ *
+ * `apps/desktop` (Electron main) talks to the `apps/server` daemon ONLY through this NDJSON
+ * protocol over the `0600` Unix domain socket: one JSON object per `\n`-terminated line.
+ */
+
+export const CONTROL_SOCKET_PROTOCOL_VERSION = 1;
+
+export type DaemonPhase = "running" | "draining" | "shutting_down";
+
+export interface DaemonStatusSnapshot {
+  readonly phase: DaemonPhase;
+  readonly pid: number;
+  readonly version: string;
+  readonly protocolVersion: number;
+  readonly startedAt: number;
+  readonly wsPort: number;
+  readonly safeMode: boolean;
+  readonly activeTurnCount: number;
+  readonly pendingPermissionCount: number;
+  readonly activeWorkerCount: number;
+  readonly drainReason?: string;
+  readonly drainStartedAt?: number;
+  readonly pendingUpdateVersion?: string;
+}
+
+/** New turns (user, inbox, subscription) may only be dispatched while `running`. */
+export function canDaemonAcceptNewTurns(phase: DaemonPhase): boolean {
+  return phase === "running";
+}
+
+/** Drain is complete (safe to `shutdown` and swap binaries) once no turn is in flight. */
+export function isDaemonDrainReady(status: DaemonStatusSnapshot): boolean {
+  return status.phase === "draining" && status.activeTurnCount === 0;
+}
+
+export type DesktopNotificationKind =
+  | "permission_requested"
+  | "untrusted_approval"
+  | "worker_finished"
+  | "worker_failed"
+  | "conflict_detected"
+  | "drain_ready";
+
+/** Untrusted requests get the dedicated `untrusted_approval` notification. */
+export function resolvePermissionNotificationKind(
+  permission: Pick<Permission, "trustLevel">,
+): "permission_requested" | "untrusted_approval" {
+  return isUntrustedPermission(permission) ? "untrusted_approval" : "permission_requested";
+}
+
+export interface DesktopNotificationEvent {
+  readonly id: string;
+  readonly kind: DesktopNotificationKind;
+  /** `null` only for daemon-wide notifications such as `drain_ready`. */
+  readonly projectId: string | null;
+  readonly threadId?: string;
+  readonly title: string;
+  readonly body: string;
+  readonly createdAt: number;
+}
+
+export interface DrainBeginParams {
+  readonly reason?: string;
+  readonly pendingUpdateVersion?: string;
+}
+
+export interface ForceInterruptParams {
+  readonly reason?: string;
+}
+
+export interface ShutdownParams {
+  /** `false` (default) rejects with `INVALID_PHASE` unless the drain is ready. */
+  readonly force?: boolean;
+}
+
+export interface NotificationsPollParams {
+  /** Return events strictly after this id; `null`/omitted = all retained events. */
+  readonly afterId?: string | null;
+  readonly limit?: number;
+}
+
+export interface ControlSocketParamsMap {
+  readonly status: undefined;
+  readonly "drain.begin": DrainBeginParams;
+  readonly "drain.cancel": undefined;
+  readonly "drain.force_interrupt": ForceInterruptParams;
+  readonly shutdown: ShutdownParams;
+  readonly "notifications.poll": NotificationsPollParams;
+  readonly "notifications.subscribe": undefined;
+}
+
+export interface NotificationsPollResult {
+  readonly events: readonly DesktopNotificationEvent[];
+  /** Pass back as `afterId` on the next poll; `null` when no event has ever been retained. */
+  readonly cursor: string | null;
+}
+
+export interface ControlSocketResultMap {
+  readonly status: DaemonStatusSnapshot;
+  readonly "drain.begin": DaemonStatusSnapshot;
+  readonly "drain.cancel": DaemonStatusSnapshot;
+  readonly "drain.force_interrupt": DaemonStatusSnapshot;
+  readonly shutdown: { readonly accepted: true };
+  readonly "notifications.poll": NotificationsPollResult;
+  readonly "notifications.subscribe": { readonly subscribed: true };
+}
+
+export type ControlSocketMethod = keyof ControlSocketParamsMap;
+
+export const ALL_CONTROL_SOCKET_METHODS: readonly ControlSocketMethod[] = [
+  "status",
+  "drain.begin",
+  "drain.cancel",
+  "drain.force_interrupt",
+  "shutdown",
+  "notifications.poll",
+  "notifications.subscribe",
+] as const;
+
+type ControlSocketRequestFor<M extends ControlSocketMethod> =
+  ControlSocketParamsMap[M] extends undefined
+    ? { readonly kind: "request"; readonly id: string; readonly method: M }
+    : {
+        readonly kind: "request";
+        readonly id: string;
+        readonly method: M;
+        readonly params?: ControlSocketParamsMap[M];
+      };
+
+export type ControlSocketRequest = {
+  readonly [M in ControlSocketMethod]: ControlSocketRequestFor<M>;
+}[ControlSocketMethod];
+
+export type ControlSocketErrorCode =
+  | "BAD_REQUEST"
+  | "UNKNOWN_METHOD"
+  | "INVALID_PHASE"
+  | "UNSUPPORTED_PROTOCOL"
+  | "INTERNAL";
+
+export interface ControlSocketError {
+  readonly code: ControlSocketErrorCode;
+  readonly message: string;
+}
+
+export type ControlSocketResponse =
+  | {
+      readonly [M in ControlSocketMethod]: {
+        readonly kind: "response";
+        readonly id: string;
+        readonly method: M;
+        readonly ok: true;
+        readonly result: ControlSocketResultMap[M];
+      };
+    }[ControlSocketMethod]
+  | {
+      readonly kind: "response";
+      readonly id: string;
+      readonly method: ControlSocketMethod | null;
+      readonly ok: false;
+      readonly error: ControlSocketError;
+    };
+
+/** Unsolicited server -> desktop lines, sent only after `notifications.subscribe`. */
+export type ControlSocketPush =
+  | {
+      readonly kind: "push";
+      readonly topic: "notification";
+      readonly event: DesktopNotificationEvent;
+    }
+  | { readonly kind: "push"; readonly topic: "status"; readonly status: DaemonStatusSnapshot };
+
+export type ControlSocketServerMessage = ControlSocketResponse | ControlSocketPush;
+
+/** Serializes one NDJSON line (always `\n`-terminated, never containing a raw newline). */
+export function encodeControlSocketLine(
+  message: ControlSocketRequest | ControlSocketServerMessage,
+): string {
+  return `${JSON.stringify(message)}\n`;
+}
+
+function isPlainObject(value: unknown): value is Readonly<Record<string, unknown>> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseJsonObject(line: string): Readonly<Record<string, unknown>> | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  return isPlainObject(value) ? value : null;
+}
+
+export function isControlSocketMethod(value: unknown): value is ControlSocketMethod {
+  return (
+    typeof value === "string" && (ALL_CONTROL_SOCKET_METHODS as readonly string[]).includes(value)
+  );
+}
+
+/**
+ * Parses one desktop -> daemon NDJSON line. Returns `null` for malformed JSON, a non-request
+ * envelope, an unknown method, or non-object `params`. Field-level param validation stays with
+ * the handler.
+ */
+export function parseControlSocketRequest(line: string): ControlSocketRequest | null {
+  const obj = parseJsonObject(line);
+  if (obj?.["kind"] !== "request" || typeof obj["id"] !== "string") {
+    return null;
+  }
+  if (!isControlSocketMethod(obj["method"])) {
+    return null;
+  }
+  const params = obj["params"];
+  if (params !== undefined && !isPlainObject(params)) {
+    return null;
+  }
+  return obj as unknown as ControlSocketRequest;
+}
+
+/** Parses one daemon -> desktop NDJSON line (response or push). */
+export function parseControlSocketServerMessage(line: string): ControlSocketServerMessage | null {
+  const obj = parseJsonObject(line);
+  if (!obj) {
+    return null;
+  }
+  if (obj["kind"] === "response") {
+    if (typeof obj["id"] !== "string" || typeof obj["ok"] !== "boolean") {
+      return null;
+    }
+    return obj as unknown as ControlSocketResponse;
+  }
+  if (obj["kind"] === "push") {
+    const validTopic =
+      (obj["topic"] === "notification" && isPlainObject(obj["event"])) ||
+      (obj["topic"] === "status" && isPlainObject(obj["status"]));
+    return validTopic ? (obj as unknown as ControlSocketPush) : null;
+  }
+  return null;
+}

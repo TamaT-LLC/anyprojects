@@ -20,6 +20,8 @@ export interface InboxSchedulerOptions {
   readonly debounceMs?: number;
   /** Optional hook waiting for a cancelled ACP turn to settle before launching the interrupting turn. */
   readonly waitForTurnSettled?: (threadId: string, timeoutMs?: number) => Promise<void>;
+  /** Optional turn-admission guard (pauses autonomous wakeups while daemon is draining). */
+  readonly canDispatchAutonomousTurn?: () => boolean;
   readonly nextId?: () => string;
 }
 
@@ -64,6 +66,7 @@ export class InboxScheduler {
   private readonly commandQueue: CommandQueue;
   private readonly debounceMs: number;
   private waitForTurnSettled: ((threadId: string, timeoutMs?: number) => Promise<void>) | undefined;
+  private canDispatchAutonomousTurn: (() => boolean) | undefined;
   private readonly nextId: () => string;
 
   private readonly debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -79,6 +82,7 @@ export class InboxScheduler {
     this.commandQueue = options.commandQueue;
     this.debounceMs = options.debounceMs ?? DEFAULT_INBOX_DEBOUNCE_MS;
     this.waitForTurnSettled = options.waitForTurnSettled;
+    this.canDispatchAutonomousTurn = options.canDispatchAutonomousTurn;
     this.nextId = options.nextId ?? (() => ulid());
 
     this.unsubscribeQueue = this.commandQueue.onCommitted((result) => {
@@ -88,6 +92,23 @@ export class InboxScheduler {
 
   setWaitForTurnSettled(handler: (threadId: string, timeoutMs?: number) => Promise<void>): void {
     this.waitForTurnSettled = handler;
+  }
+
+  setCanDispatchAutonomousTurn(guard: () => boolean): void {
+    this.canDispatchAutonomousTurn = guard;
+  }
+
+  /** Re-evaluates all waking coordinator inboxes (used when a daemon drain is cancelled). */
+  resumePendingInboxes(): void {
+    if (this.closed) {
+      return;
+    }
+    const state = this.commandQueue.getState();
+    for (const thread of Object.values(state.threads)) {
+      if (thread.role === "coordinator") {
+        this.scheduleOrEvaluateCoordinator(thread.projectId, thread.id);
+      }
+    }
   }
 
   /**
@@ -378,7 +399,7 @@ export class InboxScheduler {
   }
 
   private scheduleOrEvaluateCoordinator(projectId: string, threadId: string): void {
-    if (this.closed) {
+    if (this.closed || (this.canDispatchAutonomousTurn && !this.canDispatchAutonomousTurn())) {
       return;
     }
 
@@ -444,7 +465,11 @@ export class InboxScheduler {
     projectId: string,
     threadId: string,
   ): Promise<ExecutedCommandResult | null> {
-    if (this.closed || this.flushingThreads.has(threadId)) {
+    if (
+      this.closed ||
+      this.flushingThreads.has(threadId) ||
+      (this.canDispatchAutonomousTurn && !this.canDispatchAutonomousTurn())
+    ) {
       return null;
     }
 

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { hydrateLoginShellPath } from "./runtime/login-shell-path.js";
 import { ServerAlreadyRunningError, startAnyProjectsServer } from "./server.js";
 
 function parseArgs(argv: readonly string[]): {
@@ -12,17 +13,18 @@ function parseArgs(argv: readonly string[]): {
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if ((arg === "--port" || arg === "-p") && argv[i + 1]) {
-      const parsed = Number.parseInt(argv[i + 1]!, 10);
+    const next = argv[i + 1];
+    if ((arg === "--port" || arg === "-p") && next) {
+      const parsed = Number.parseInt(next, 10);
       if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 65535) {
         port = parsed;
       }
       i += 1;
-    } else if (arg === "--host" && argv[i + 1]) {
-      host = argv[i + 1]!;
+    } else if (arg === "--host" && next) {
+      host = next;
       i += 1;
-    } else if (arg === "--data-dir" && argv[i + 1]) {
-      dataDir = argv[i + 1]!;
+    } else if (arg === "--data-dir" && next) {
+      dataDir = next;
       i += 1;
     }
   }
@@ -35,6 +37,7 @@ function parseArgs(argv: readonly string[]): {
 }
 
 async function main(): Promise<void> {
+  hydrateLoginShellPath({ env: process.env });
   const args = parseArgs(process.argv.slice(2));
   const envPort = process.env["ANYPROJECTS_PORT"];
   const parsedEnvPort = envPort && /^\d+$/.test(envPort) ? Number.parseInt(envPort, 10) : undefined;

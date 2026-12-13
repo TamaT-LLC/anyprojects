@@ -1,13 +1,25 @@
-import { createServer, type Server as HttpServer } from "node:http";
+import { createServer, type Server as HttpServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
-import type {
-  ClientCommandPayload,
-  ClientFrame,
-  Project,
-  ProjectionOp,
-  SafeModeState,
-  ServerFrame,
-  ThreadDiffPayload,
+import {
+  type ClientCommandPayload,
+  type ClientFrame,
+  type DaemonStatusSnapshot,
+  type IssuedDeviceToken,
+  isClientFrameAllowedForAuthContext,
+  isSystemClientCommand,
+  LOCAL_AUTH_CONTEXT,
+  type PairedDeviceRecord,
+  type Project,
+  type ProjectionOp,
+  REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
+  type RemoteAuthContext,
+  type SafeModeState,
+  type ServerFrame,
+  type SystemClientCommandPayload,
+  type SystemEvent,
+  type TailscaleStatus,
+  type ThreadDiffPayload,
+  type WorkspaceProjectionSnapshot,
 } from "@anyprojects/contracts";
 import { WebSocket, WebSocketServer } from "ws";
 import type { MainDb } from "../db/main-db.js";
@@ -17,6 +29,15 @@ import {
   CommandQueueError,
   type ExecutedCommandResult,
 } from "../runtime/command-queue.js";
+import {
+  authenticateConnection,
+  classifyConnection,
+  type RemoteAuthenticator,
+  WS_CLOSE_DEVICE_TOKEN_REVOKED,
+  WS_CLOSE_DEVICE_TOKEN_REVOKED_REASON,
+  WS_CLOSE_REMOTE_AUTH_REQUIRED,
+  WS_CLOSE_REMOTE_AUTH_REQUIRED_REASON,
+} from "./remote-auth.js";
 
 const DEFAULT_FLUSH_INTERVAL_MS = 16;
 const DEFAULT_HIGH_WATER_MARK_BYTES = 64 * 1024;
@@ -33,6 +54,7 @@ interface LiveStreamEntry {
 
 interface ClientSubscriptionState {
   readonly ws: WebSocket;
+  readonly authContext: RemoteAuthContext;
   subscribed: boolean;
   projectId: string;
   liveThreads: Set<string>;
@@ -74,6 +96,35 @@ export type DiscardArenaHandler = (
   payload: Extract<ClientCommandPayload, { type: "DiscardArena" }>,
 ) => Promise<ExecutedCommandResult>;
 
+/** Outcome of a daemon-wide (system) command handled outside the orchestrator. */
+export interface SystemCommandOutcome {
+  /** Present for `IssueDeviceToken`: delivered ONLY to the issuing client before its ack. */
+  readonly issued?: IssuedDeviceToken;
+}
+
+export type SystemCommandHandler = (
+  commandId: string,
+  payload: SystemClientCommandPayload,
+  authContext: RemoteAuthContext,
+) => Promise<SystemCommandOutcome>;
+
+export type SubscriptionPollHandler = (
+  commandId: string,
+  payload: Extract<ClientCommandPayload, { type: "TriggerSubscriptionPoll" }>,
+) => Promise<void>;
+
+/** Throws (e.g. `CommandQueueError("daemon_draining")`) to reject a client command up front. */
+export type CommandAdmissionGuard = (payload: ClientCommandPayload) => void;
+
+/** Daemon-wide snapshot extras merged into every `WorkspaceProjectionSnapshot`. */
+export interface SnapshotExtras {
+  readonly pairedDevices?: Readonly<Record<string, PairedDeviceRecord>>;
+  readonly tailscaleStatus?: TailscaleStatus | null;
+  readonly daemonStatus?: DaemonStatusSnapshot | null;
+}
+
+export type SnapshotExtrasProvider = () => SnapshotExtras;
+
 export interface WsGatewayOptions {
   readonly epoch: string;
   readonly mainDb: MainDb;
@@ -99,6 +150,8 @@ export interface WsGatewayOptions {
   readonly adoptArenaWinner?: AdoptArenaWinnerHandler;
   /** Optional handler discarding an Arena with mutual exclusion against active adoption. */
   readonly discardArena?: DiscardArenaHandler;
+  /** Phase 5: validates remote device tokens. `null`/omitted = every remote connection is rejected. */
+  readonly remoteAuthenticator?: RemoteAuthenticator | null;
 }
 
 /**
@@ -158,6 +211,11 @@ export class WsGateway {
   private startArenaHandler: StartArenaHandler | undefined;
   private adoptArenaWinnerHandler: AdoptArenaWinnerHandler | undefined;
   private discardArenaHandler: DiscardArenaHandler | undefined;
+  private remoteAuthenticator: RemoteAuthenticator | null;
+  private systemCommandHandler: SystemCommandHandler | undefined;
+  private subscriptionPollHandler: SubscriptionPollHandler | undefined;
+  private commandAdmissionGuard: CommandAdmissionGuard | undefined;
+  private snapshotExtrasProvider: SnapshotExtrasProvider | undefined;
   private httpServer: HttpServer | null = null;
   private wss: WebSocketServer | null = null;
   private listeningPort: number | null = null;
@@ -188,6 +246,7 @@ export class WsGateway {
     this.startArenaHandler = options.startArena;
     this.adoptArenaWinnerHandler = options.adoptArenaWinner;
     this.discardArenaHandler = options.discardArena;
+    this.remoteAuthenticator = options.remoteAuthenticator ?? null;
 
     this.unsubscribeQueue = this.commandQueue.onCommitted((result) => {
       this.handleCommittedCommand(result);
@@ -232,6 +291,59 @@ export class WsGateway {
 
   setDiscardArenaHandler(handler: DiscardArenaHandler): void {
     this.discardArenaHandler = handler;
+  }
+
+  setRemoteAuthenticator(authenticator: RemoteAuthenticator | null): void {
+    this.remoteAuthenticator = authenticator;
+  }
+
+  setSystemCommandHandler(handler: SystemCommandHandler): void {
+    this.systemCommandHandler = handler;
+  }
+
+  setSubscriptionPollHandler(handler: SubscriptionPollHandler): void {
+    this.subscriptionPollHandler = handler;
+  }
+
+  setCommandAdmissionGuard(guard: CommandAdmissionGuard): void {
+    this.commandAdmissionGuard = guard;
+  }
+
+  setSnapshotExtrasProvider(provider: SnapshotExtrasProvider): void {
+    this.snapshotExtrasProvider = provider;
+  }
+
+  /** Broadcasts a daemon-wide `{ t: "system" }` frame to every connected client. */
+  broadcastSystemEvent(event: SystemEvent): void {
+    for (const client of this.clients.values()) {
+      this.sendFrame(client.ws, { t: "system", event });
+    }
+  }
+
+  /** Immediately closes every connection authenticated by `deviceId` (token revocation). */
+  disconnectDevice(
+    deviceId: string,
+    code = WS_CLOSE_DEVICE_TOKEN_REVOKED,
+    reason = WS_CLOSE_DEVICE_TOKEN_REVOKED_REASON,
+  ): number {
+    let closed = 0;
+    for (const client of Array.from(this.clients.values())) {
+      if (client.authContext.mode === "remote" && client.authContext.deviceId === deviceId) {
+        this.clients.delete(client.ws);
+        try {
+          client.ws.close(code, reason);
+        } catch {
+          client.ws.terminate();
+        }
+        closed += 1;
+      }
+    }
+    return closed;
+  }
+
+  /** Auth contexts of currently connected clients (diagnostics/tests). */
+  listClientAuthContexts(): RemoteAuthContext[] {
+    return Array.from(this.clients.values(), (client) => client.authContext);
   }
 
   /** Returns a point-in-time map of active streaming message texts for synchronous snapshot merging. */
@@ -331,13 +443,24 @@ export class WsGateway {
     }
 
     const httpServer = createServer((req, res) => {
-      if (req.url === "/health") {
+      const auth = this.authenticateRequest(req);
+      if (!auth.ok) {
+        res.writeHead(401, {
+          "content-type": "application/json",
+          "www-authenticate": 'Bearer realm="anyprojects"',
+        });
+        res.end(JSON.stringify({ ok: false, error: WS_CLOSE_REMOTE_AUTH_REQUIRED_REASON }));
+        return;
+      }
+      const pathname = new URL(req.url ?? "/", "http://localhost").pathname;
+      if (pathname === "/health") {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
           JSON.stringify({
             ok: true,
             epoch: this.epoch,
             safeMode: this.safeMode,
+            authContext: auth.context,
           }),
         );
         return;
@@ -362,9 +485,16 @@ export class WsGateway {
       });
     });
 
-    wss.on("connection", (ws) => {
+    wss.on("connection", (ws, req: IncomingMessage) => {
+      const auth = this.authenticateRequest(req);
+      if (!auth.ok) {
+        // Browsers cannot read an HTTP 401 on upgrade, so accept and close with an app code.
+        ws.close(WS_CLOSE_REMOTE_AUTH_REQUIRED, WS_CLOSE_REMOTE_AUTH_REQUIRED_REASON);
+        return;
+      }
       const client: ClientSubscriptionState = {
         ws,
+        authContext: auth.context,
         subscribed: false,
         projectId: "",
         liveThreads: new Set(),
@@ -716,11 +846,7 @@ export class WsGateway {
             }
           }
         } else if (client.lastSentSeq < projSeq) {
-          const snap = this.mainDb.readWorkspaceSnapshot(
-            projId,
-            this.getLiveTextMap(),
-            this.safeMode,
-          );
+          const snap = this.readClientSnapshot(client, projId);
           this.sendFrame(client.ws, {
             t: "snapshot",
             epoch: this.epoch,
@@ -789,6 +915,22 @@ export class WsGateway {
     }
 
     if (!isClientFrame(parsed)) {
+      return;
+    }
+
+    if (!this.isClientStillAuthorized(client)) {
+      return;
+    }
+
+    if (!isClientFrameAllowedForAuthContext(parsed, client.authContext)) {
+      if (parsed.t === "command") {
+        this.sendFrame(client.ws, {
+          t: "command.error",
+          commandId: parsed.commandId,
+          code: REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
+          message: `Command ${parsed.payload.type} is not allowed for remote scope "${client.authContext.scope}"`,
+        });
+      }
       return;
     }
 
@@ -888,12 +1030,7 @@ export class WsGateway {
     }
 
     // Full synchronous snapshot with in-memory live streaming text merged in same event loop tick
-    const liveMap = this.getLiveTextMap();
-    const { seq, state } = this.mainDb.readWorkspaceSnapshot(
-      targetProjectId,
-      liveMap,
-      this.safeMode,
-    );
+    const { seq, state } = this.readClientSnapshot(client, targetProjectId);
 
     client.subscribed = true;
     client.projectId = targetProjectId;
@@ -1027,6 +1164,27 @@ export class WsGateway {
       }
 
       let result: ExecutedCommandResult;
+      this.commandAdmissionGuard?.(payload);
+      if (isSystemClientCommand(payload)) {
+        await this.executeSystemCommand(client, commandId, payload);
+        return;
+      }
+      if (payload.type === "TriggerSubscriptionPoll") {
+        if (!this.subscriptionPollHandler) {
+          throw new CommandQueueError(
+            "UNSUPPORTED",
+            "Subscription runner is not configured on this server",
+          );
+        }
+        await this.subscriptionPollHandler(commandId, payload);
+        this.sendFrame(client.ws, {
+          t: "command.ack",
+          commandId,
+          seq: this.mainDb.readLatestSeq(payload.projectId),
+          ok: true,
+        });
+        return;
+      }
       if (payload.type === "CreatePullRequest") {
         result = await this.executeCreatePullRequest(commandId, payload);
       } else if (payload.type === "StartArena") {
@@ -1063,6 +1221,73 @@ export class WsGateway {
         message,
       });
     }
+  }
+
+  private async executeSystemCommand(
+    client: ClientSubscriptionState,
+    commandId: string,
+    payload: SystemClientCommandPayload,
+  ): Promise<void> {
+    if (!this.systemCommandHandler) {
+      throw new CommandQueueError(
+        "UNSUPPORTED",
+        `${payload.type} handler is not configured on this server`,
+      );
+    }
+    const outcome = await this.systemCommandHandler(commandId, payload, client.authContext);
+    if (outcome.issued) {
+      // The raw token goes ONLY to the issuing client, strictly before its ack.
+      this.sendFrame(client.ws, { t: "device.tokenIssued", commandId, issued: outcome.issued });
+    }
+    this.sendFrame(client.ws, {
+      t: "command.ack",
+      commandId,
+      seq: client.projectId ? this.mainDb.readLatestSeq(client.projectId) : 0,
+      ok: true,
+    });
+  }
+
+  private authenticateRequest(
+    req: IncomingMessage,
+  ): { readonly ok: true; readonly context: RemoteAuthContext } | { readonly ok: false } {
+    const outcome = authenticateConnection(classifyConnection(req), this.remoteAuthenticator);
+    return outcome.ok ? { ok: true, context: outcome.context } : { ok: false };
+  }
+
+  /** Remote devices are re-validated on every frame so expiry/revocation is enforced live. */
+  private isClientStillAuthorized(client: ClientSubscriptionState): boolean {
+    const ctx = client.authContext;
+    if (ctx.mode === "local") {
+      return true;
+    }
+    if (this.remoteAuthenticator?.isDeviceActive(ctx.deviceId)) {
+      return true;
+    }
+    this.disconnectDevice(ctx.deviceId);
+    return false;
+  }
+
+  private readClientSnapshot(
+    client: ClientSubscriptionState,
+    projectId: string,
+  ): { readonly seq: number; readonly state: WorkspaceProjectionSnapshot } {
+    const snap = this.mainDb.readWorkspaceSnapshot(projectId, this.getLiveTextMap(), this.safeMode);
+    const extras = this.snapshotExtrasProvider?.() ?? {};
+    // Test stubs calling private `handleSubscribe` directly may omit `authContext`.
+    const authContext: RemoteAuthContext =
+      (client as { readonly authContext?: RemoteAuthContext }).authContext ?? LOCAL_AUTH_CONTEXT;
+    const isLocal = authContext.mode === "local";
+    const state: WorkspaceProjectionSnapshot = {
+      ...snap.state,
+      // Paired device management is local-only; remote clients never see other devices.
+      ...(isLocal && extras.pairedDevices !== undefined
+        ? { pairedDevices: extras.pairedDevices }
+        : {}),
+      ...(extras.tailscaleStatus !== undefined ? { tailscaleStatus: extras.tailscaleStatus } : {}),
+      ...(extras.daemonStatus !== undefined ? { daemonStatus: extras.daemonStatus } : {}),
+      authContext,
+    };
+    return { seq: snap.seq, state };
   }
 
   private async executeCreatePullRequest(

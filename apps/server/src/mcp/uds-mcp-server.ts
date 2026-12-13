@@ -39,7 +39,8 @@ import {
   isTurnActive,
   OrchestratorError,
 } from "../orchestrator/state-machine.js";
-import type { CommandQueue } from "../runtime/command-queue.js";
+import { type CommandQueue, CommandQueueError } from "../runtime/command-queue.js";
+import type { ControlSocketServer, ControlSocketSession } from "../runtime/control-socket.js";
 import { buildInboxPointer } from "../runtime/inbox-scheduler.js";
 
 const JSONRPC_INVALID_REQUEST = -32600;
@@ -86,6 +87,7 @@ export interface PendingWorkerLaunchRequest {
   readonly fromCommit?: string | null;
   readonly reason: "queued" | "untrusted_approval";
   readonly permissionId: string | null;
+  readonly trustLevel?: TrustLevel;
 }
 
 export interface UdsMcpServerOptions {
@@ -95,6 +97,10 @@ export interface UdsMcpServerOptions {
   readonly gitWorktree: GitWorktreeService;
   readonly getHealth?: () => Record<string, unknown>;
   readonly getPendingNotifications?: (threadId: string) => readonly InboxNotificationPointer[];
+  /** Optional Phase 5 desktop control handler multiplexed onto the same `control.sock`. */
+  readonly controlSocketServer?: ControlSocketServer;
+  /** Optional turn-admission guard (rejects untrusted spawns while daemon is draining). */
+  readonly canSpawnWorker?: () => boolean;
   readonly onWorkerFinishCalled?: (
     workerThreadId: string,
     turnId: string | null,
@@ -180,6 +186,8 @@ export class UdsMcpServer {
   private readonly getPendingNotificationsOverride:
     | ((threadId: string) => readonly InboxNotificationPointer[])
     | undefined;
+  private controlSocketServer: ControlSocketServer | undefined;
+  private canSpawnWorker: (() => boolean) | undefined;
   private onWorkerFinishCalled:
     | ((workerThreadId: string, turnId: string | null, status: WorkerFinishStatus) => void)
     | undefined;
@@ -200,6 +208,8 @@ export class UdsMcpServer {
     this.gitWorktree = options.gitWorktree;
     this.getHealth = options.getHealth ?? (() => ({ ok: true }));
     this.getPendingNotificationsOverride = options.getPendingNotifications;
+    this.controlSocketServer = options.controlSocketServer;
+    this.canSpawnWorker = options.canSpawnWorker;
     this.onWorkerFinishCalled = options.onWorkerFinishCalled;
     this.onWorkerPendingLaunch = options.onWorkerPendingLaunch;
     const optInstalled = options.installedEngines;
@@ -221,6 +231,14 @@ export class UdsMcpServer {
 
   setWorkerPendingLaunchCallback(cb: (request: PendingWorkerLaunchRequest) => void): void {
     this.onWorkerPendingLaunch = cb;
+  }
+
+  setControlSocketServer(server: ControlSocketServer): void {
+    this.controlSocketServer = server;
+  }
+
+  setCanSpawnWorker(guard: () => boolean): void {
+    this.canSpawnWorker = guard;
   }
 
   /**
@@ -465,6 +483,20 @@ export class UdsMcpServer {
         socket.write(`${JSON.stringify(payload)}\n`);
       }
     };
+    let controlSession: ControlSocketSession | null = null;
+    const ensureControlSession = (): ControlSocketSession | null => {
+      if (!this.controlSocketServer) {
+        return null;
+      }
+      if (!controlSession) {
+        controlSession = this.controlSocketServer.createSession((ndjsonLine) => {
+          if (!socket.destroyed && socket.writable) {
+            socket.write(ndjsonLine);
+          }
+        });
+      }
+      return controlSession;
+    };
 
     const processLine = async (rawLine: string): Promise<void> => {
       const line = rawLine.trim();
@@ -485,6 +517,15 @@ export class UdsMcpServer {
           error: { code: JSONRPC_INVALID_REQUEST, message: "Malformed JSON request" },
         });
         return;
+      }
+
+      // Desktop control.sock protocol messages carry `{ kind: "request", ... }` without `token`.
+      if (isPlainRecord(parsed) && parsed["kind"] === "request") {
+        const session = ensureControlSession();
+        if (session) {
+          await session.handleLine(line);
+          return;
+        }
       }
 
       if (
@@ -527,7 +568,10 @@ export class UdsMcpServer {
     });
 
     socket.on("error", () => {
-      // Ignore transient client disconnects
+      controlSession?.close();
+    });
+    socket.on("close", () => {
+      controlSession?.close();
     });
   }
 
@@ -818,6 +862,12 @@ export class UdsMcpServer {
       };
     };
 
+    if (this.canSpawnWorker && !this.canSpawnWorker()) {
+      throw new CommandQueueError(
+        "daemon_draining",
+        "Daemon is draining; cannot spawn new workers",
+      );
+    }
     const existingBefore = stateSnapshot.spawnDedupKeys[dedupKey];
     if (existingBefore) {
       return formatExistingWorker(existingBefore, stateSnapshot);
@@ -1151,6 +1201,12 @@ export class UdsMcpServer {
     const canonicalBaseRef = baseRemoteRef ?? `refs/heads/${effectiveBaseBranch}`;
     const arenaDedupKey = buildForkDedupKey(canonicalBaseRef);
 
+    if (this.canSpawnWorker && !this.canSpawnWorker()) {
+      throw new CommandQueueError(
+        "daemon_draining",
+        "Daemon is draining; cannot start a new Arena",
+      );
+    }
     const latestStateAfterGit = this.commandQueue.getState();
     const existingBefore = Object.values(latestStateAfterGit.arenas).find(
       (a) => a.projectId === grant.projectId && a.dedupKey === arenaDedupKey,

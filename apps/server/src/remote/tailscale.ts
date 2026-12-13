@@ -1,0 +1,201 @@
+import type { TailscaleStatus } from "@anyprojects/contracts";
+import { type CommandRunner, type CommandRunnerResult, defaultExecFileRunner } from "../git/pr.js";
+
+const DEFAULT_TAILSCALE_BINARY = "tailscale";
+const DEFAULT_TAILSCALE_TIMEOUT_MS = 15_000;
+const COMMAND_NOT_FOUND_EXIT_CODE = 127;
+const RUNNING_BACKEND_STATE = "Running";
+const LOOPBACK_HOST = "127.0.0.1";
+
+export interface TailscaleServiceOptions {
+  /** Defaults to `defaultExecFileRunner` with the full `process.env` (not the isolated git env). */
+  readonly runner?: CommandRunner;
+  readonly binary?: string;
+  readonly timeoutMs?: number;
+}
+
+interface ParsedTailscaleSelf {
+  readonly backendState: string | null;
+  readonly dnsName: string | null;
+  readonly tailnetIp: string | null;
+}
+
+function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseJsonRecord(text: string): Readonly<Record<string, unknown>> | null {
+  // The macOS app may print diagnostics before the JSON body; start at the first brace.
+  const start = text.indexOf("{");
+  if (start < 0) {
+    return null;
+  }
+  try {
+    const value: unknown = JSON.parse(text.slice(start));
+    return isRecord(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function isNonEmptyRecord(value: unknown): boolean {
+  return isRecord(value) && Object.keys(value).length > 0;
+}
+
+function isMissingBinary(result: CommandRunnerResult): boolean {
+  if (result.exitCode === COMMAND_NOT_FOUND_EXIT_CODE) {
+    return true;
+  }
+  return result.executionError === true && /ENOENT|not found/i.test(result.stderr);
+}
+
+function describeFailure(result: CommandRunnerResult): string {
+  const detail = result.stderr.trim() || result.stdout.trim();
+  return detail.length > 0 ? detail : `exit code ${result.exitCode}`;
+}
+
+function parseTailscaleSelf(stdout: string): ParsedTailscaleSelf | null {
+  const status = parseJsonRecord(stdout);
+  if (!status) {
+    return null;
+  }
+  const backendState = typeof status["BackendState"] === "string" ? status["BackendState"] : null;
+  const self = isRecord(status["Self"]) ? status["Self"] : null;
+  const rawDns = self && typeof self["DNSName"] === "string" ? self["DNSName"] : "";
+  const dnsName = rawDns.replace(/\.+$/, "");
+  const selfIps = self && Array.isArray(self["TailscaleIPs"]) ? self["TailscaleIPs"] : [];
+  const topIps = Array.isArray(status["TailscaleIPs"]) ? status["TailscaleIPs"] : [];
+  const firstIp = [...selfIps, ...topIps].find((ip): ip is string => typeof ip === "string");
+  return {
+    backendState,
+    dnsName: dnsName.length > 0 ? dnsName : null,
+    tailnetIp: firstIp ?? null,
+  };
+}
+
+/** `tailscale serve status --json` is active when it has any TCP or Web handler. */
+function parseServeActive(stdout: string): boolean {
+  const serve = parseJsonRecord(stdout);
+  if (!serve) {
+    return false;
+  }
+  return isNonEmptyRecord(serve["TCP"]) || isNonEmptyRecord(serve["Web"]);
+}
+
+function missingStatus(error: string): TailscaleStatus {
+  return {
+    installed: false,
+    running: false,
+    dnsName: null,
+    tailnetIp: null,
+    serveUrl: null,
+    serveActive: false,
+    error,
+  };
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * Reads Tailscale state and toggles `tailscale serve` for the local WebSocket/HTTP port.
+ * Never throws: failures are reported through `TailscaleStatus.error`.
+ */
+export class TailscaleService {
+  private readonly runner: CommandRunner;
+  private readonly binary: string;
+  private readonly timeoutMs: number;
+
+  constructor(options: TailscaleServiceOptions = {}) {
+    this.runner = options.runner ?? defaultExecFileRunner;
+    this.binary = options.binary ?? DEFAULT_TAILSCALE_BINARY;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TAILSCALE_TIMEOUT_MS;
+  }
+
+  async getStatus(): Promise<TailscaleStatus> {
+    try {
+      return await this.readStatus();
+    } catch (err) {
+      return missingStatus(errorMessage(err));
+    }
+  }
+
+  async configureServe(enabled: boolean, port: number): Promise<TailscaleStatus> {
+    let failure: string | null = null;
+    try {
+      failure = enabled ? await this.enableServe(port) : await this.disableServe();
+    } catch (err) {
+      failure = errorMessage(err);
+    }
+    const status = await this.getStatus();
+    if (failure === null || status.error !== undefined) {
+      return status;
+    }
+    return { ...status, error: failure };
+  }
+
+  private async readStatus(): Promise<TailscaleStatus> {
+    const statusResult = await this.run(["status", "--json"]);
+    if (isMissingBinary(statusResult)) {
+      return missingStatus(describeFailure(statusResult));
+    }
+    const self = parseTailscaleSelf(statusResult.stdout);
+    if (!self) {
+      return {
+        installed: true,
+        running: false,
+        dnsName: null,
+        tailnetIp: null,
+        serveUrl: null,
+        serveActive: false,
+        error: describeFailure(statusResult),
+      };
+    }
+    const running = self.backendState === RUNNING_BACKEND_STATE;
+    const serveActive = running ? await this.readServeActive() : false;
+    return {
+      installed: true,
+      running,
+      dnsName: self.dnsName,
+      tailnetIp: self.tailnetIp,
+      serveUrl: serveActive && self.dnsName ? `https://${self.dnsName}` : null,
+      serveActive,
+      ...(statusResult.exitCode !== 0 && !running ? { error: describeFailure(statusResult) } : {}),
+    };
+  }
+
+  private async readServeActive(): Promise<boolean> {
+    const result = await this.run(["serve", "status", "--json"]);
+    return result.exitCode === 0 && parseServeActive(result.stdout);
+  }
+
+  /** Returns `null` on success, otherwise an error description. */
+  private async enableServe(port: number): Promise<string | null> {
+    if (!Number.isInteger(port) || port <= 0 || port > 65_535) {
+      return `invalid port: ${port}`;
+    }
+    const result = await this.run(["serve", "--bg", `http://${LOOPBACK_HOST}:${port}`]);
+    return result.exitCode === 0 ? null : describeFailure(result);
+  }
+
+  private async disableServe(): Promise<string | null> {
+    const off = await this.run(["serve", "--https=443", "off"]);
+    if (off.exitCode === 0) {
+      return null;
+    }
+    if (isMissingBinary(off)) {
+      return describeFailure(off);
+    }
+    const reset = await this.run(["serve", "reset"]);
+    return reset.exitCode === 0 ? null : describeFailure(reset);
+  }
+
+  private run(args: readonly string[]): Promise<CommandRunnerResult> {
+    return this.runner(this.binary, args, {
+      cwd: process.cwd(),
+      env: process.env,
+      timeoutMs: this.timeoutMs,
+    });
+  }
+}

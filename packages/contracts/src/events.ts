@@ -1,3 +1,4 @@
+import type { DaemonStatusSnapshot } from "./daemon.js";
 import type {
   AggregateKind,
   ArenaGroup,
@@ -25,7 +26,9 @@ import type {
   WorkerFinishStatus,
 } from "./domain.js";
 import type { EngineErrorKind, EngineId } from "./engines.js";
+import type { PairedDeviceRecord, TailscaleStatus } from "./remote.js";
 import type { WorkerRoutingMetadata } from "./routing.js";
+import type { SubscriptionRecord, SubscriptionTriggerPayload } from "./subscriptions.js";
 
 export interface DomainEventBase<TType extends string, TPayload> {
   readonly eventId: string;
@@ -462,6 +465,38 @@ export type WorkerRoutedEvent = DomainEventBase<
   }
 >;
 
+export type SubscriptionCreatedEvent = DomainEventBase<
+  "SubscriptionCreated",
+  {
+    readonly subscription: SubscriptionRecord;
+  }
+>;
+
+export type SubscriptionUpdatedEvent = DomainEventBase<
+  "SubscriptionUpdated",
+  {
+    readonly subscription: SubscriptionRecord;
+  }
+>;
+
+export type SubscriptionDeletedEvent = DomainEventBase<
+  "SubscriptionDeleted",
+  {
+    readonly subscriptionId: string;
+  }
+>;
+
+export type SubscriptionTriggeredEvent = DomainEventBase<
+  "SubscriptionTriggered",
+  {
+    /** Record after applying `lastTriggeredAt` / cursor / `lastError: null`. */
+    readonly subscription: SubscriptionRecord;
+    readonly trigger: SubscriptionTriggerPayload;
+    /** `null` when the trigger was deduplicated and no inbox item was enqueued. */
+    readonly inboxItemId: string | null;
+  }
+>;
+
 export type DomainEvent =
   | ProjectCreatedEvent
   | ProjectSettingsUpdatedEvent
@@ -510,7 +545,43 @@ export type DomainEvent =
   | EngineCircuitUpdatedEvent
   | FailoverSuggestedEvent
   | FailoverResolvedEvent
-  | WorkerRoutedEvent;
+  | WorkerRoutedEvent
+  | SubscriptionCreatedEvent
+  | SubscriptionUpdatedEvent
+  | SubscriptionDeletedEvent
+  | SubscriptionTriggeredEvent;
+
+/**
+ * Daemon-wide (non-project) events. They are NOT appended to the per-project `event_log` and
+ * carry no `seq`; the gateway broadcasts them to clients as `{ t: "system", event }` frames.
+ */
+export interface SystemEventBase<TType extends string> {
+  readonly type: TType;
+  readonly at: number;
+}
+
+export interface DeviceTokenIssuedEvent extends SystemEventBase<"DeviceTokenIssued"> {
+  /** Never includes the raw token (see `IssuedDeviceToken`). */
+  readonly device: PairedDeviceRecord;
+}
+
+export interface DeviceTokenRevokedEvent extends SystemEventBase<"DeviceTokenRevoked"> {
+  readonly device: PairedDeviceRecord;
+}
+
+export interface TailscaleStatusUpdatedEvent extends SystemEventBase<"TailscaleStatusUpdated"> {
+  readonly status: TailscaleStatus;
+}
+
+export interface DaemonDrainChangedEvent extends SystemEventBase<"DaemonDrainChanged"> {
+  readonly status: DaemonStatusSnapshot;
+}
+
+export type SystemEvent =
+  | DeviceTokenIssuedEvent
+  | DeviceTokenRevokedEvent
+  | TailscaleStatusUpdatedEvent
+  | DaemonDrainChangedEvent;
 
 export type OutboxEffect =
   | {

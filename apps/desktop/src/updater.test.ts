@@ -1,0 +1,416 @@
+import type {
+  DaemonPhase,
+  DaemonStatusSnapshot,
+  DrainBeginParams,
+  ForceInterruptParams,
+  ShutdownParams,
+} from "@anyprojects/contracts";
+import { describe, expect, it } from "vitest";
+import { ControlClientError, type NotificationSubscription } from "./control-client.js";
+import type { LaunchdServiceInfo } from "./launchd.js";
+import { makeStatus } from "./test-fixtures.js";
+import {
+  createLaunchdServiceController,
+  type DaemonServiceController,
+  type DrainControl,
+  DrainSafeUpdateCoordinator,
+  type DrainSafeUpdaterOptions,
+  type UpdateProgress,
+} from "./updater.js";
+
+/** In-memory daemon honouring the drain/shutdown phase rules of the control protocol. */
+class FakeDaemon implements DrainControl {
+  phase: DaemonPhase = "running";
+  activeTurnCount = 1;
+  alive = true;
+  version = "1.0.0";
+  failBeginDrain = false;
+  failShutdown = false;
+  readonly calls: string[] = [];
+  readonly drainParams: (DrainBeginParams | undefined)[] = [];
+  readonly shutdownParams: (ShutdownParams | undefined)[] = [];
+  readonly forceParams: (ForceInterruptParams | undefined)[] = [];
+  onStatusPoll: (() => void) | null = null;
+  pushStatus: ((status: DaemonStatusSnapshot) => void) | null = null;
+
+  snapshot(): DaemonStatusSnapshot {
+    return makeStatus({
+      phase: this.phase,
+      activeTurnCount: this.activeTurnCount,
+      version: this.version,
+    });
+  }
+
+  private ensureAlive(): void {
+    if (!this.alive) {
+      throw new ControlClientError("CONNECT_FAILED", "connect ENOENT control.sock");
+    }
+  }
+
+  async getStatus(): Promise<DaemonStatusSnapshot> {
+    this.ensureAlive();
+    this.calls.push("status");
+    this.onStatusPoll?.();
+    return this.snapshot();
+  }
+
+  async beginDrain(params?: DrainBeginParams): Promise<DaemonStatusSnapshot> {
+    this.ensureAlive();
+    this.calls.push("drain.begin");
+    this.drainParams.push(params);
+    if (this.failBeginDrain) {
+      throw new ControlClientError("INTERNAL", "boom", "drain.begin");
+    }
+    this.phase = "draining";
+    return this.snapshot();
+  }
+
+  async cancelDrain(): Promise<DaemonStatusSnapshot> {
+    this.ensureAlive();
+    this.calls.push("drain.cancel");
+    this.phase = "running";
+    return this.snapshot();
+  }
+
+  async forceInterruptAndDrain(params?: ForceInterruptParams): Promise<DaemonStatusSnapshot> {
+    this.ensureAlive();
+    this.calls.push("drain.force_interrupt");
+    this.forceParams.push(params);
+    this.phase = "draining";
+    this.activeTurnCount = 0;
+    return this.snapshot();
+  }
+
+  async shutdown(params?: ShutdownParams): Promise<{ readonly accepted: true }> {
+    this.ensureAlive();
+    this.calls.push("shutdown");
+    this.shutdownParams.push(params);
+    if (this.failShutdown || this.phase !== "draining" || this.activeTurnCount !== 0) {
+      throw new ControlClientError("INVALID_PHASE", "drain not ready", "shutdown");
+    }
+    this.phase = "shutting_down";
+    this.alive = false;
+    return { accepted: true };
+  }
+}
+
+interface Scenario {
+  readonly daemon: FakeDaemon;
+  readonly service: DaemonServiceController & { restarts: number };
+  readonly progress: UpdateProgress[];
+  readonly applied: string[];
+  readonly rolledBack: string[];
+  readonly coordinator: DrainSafeUpdateCoordinator;
+}
+
+function createScenario(
+  overrides: Partial<DrainSafeUpdaterOptions> & { readonly installedVersion?: string } = {},
+): Scenario {
+  const daemon = new FakeDaemon();
+  const applied: string[] = [];
+  const rolledBack: string[] = [];
+  const progress: UpdateProgress[] = [];
+  let installed = daemon.version;
+  const service = {
+    restarts: 0,
+    async waitForExit() {
+      return !daemon.alive;
+    },
+    async restart() {
+      service.restarts += 1;
+      daemon.calls.push("restart");
+      daemon.alive = true;
+      daemon.phase = "running";
+      daemon.activeTurnCount = 0;
+      daemon.version = installed;
+    },
+  };
+  const coordinator = new DrainSafeUpdateCoordinator({
+    control: daemon,
+    service,
+    applyUpdate: async (version) => {
+      daemon.calls.push("apply");
+      applied.push(version);
+      installed = overrides.installedVersion ?? version;
+    },
+    rollbackUpdate: async (version) => {
+      daemon.calls.push("rollback");
+      rolledBack.push(version);
+      installed = "1.0.0";
+    },
+    pollIntervalMs: 5,
+    healthTimeoutMs: 200,
+    onProgress: (entry) => progress.push(entry),
+    ...overrides,
+  });
+  return { daemon, service, progress, applied, rolledBack, coordinator };
+}
+
+describe("DrainSafeUpdateCoordinator", () => {
+  it("waits for in-flight turns to finish, then shuts down, swaps and restarts", async () => {
+    const { daemon, coordinator, applied, progress } = createScenario();
+    let polls = 0;
+    daemon.onStatusPoll = () => {
+      polls += 1;
+      if (polls === 3) {
+        daemon.activeTurnCount = 0;
+      }
+    };
+    const result = await coordinator.runUpdate("2.0.0");
+    expect(result).toMatchObject({ outcome: "completed", version: "2.0.0" });
+    expect(daemon.drainParams).toEqual([{ reason: "update", pendingUpdateVersion: "2.0.0" }]);
+    expect(daemon.shutdownParams).toEqual([{ force: false }]);
+    expect(daemon.calls).not.toContain("drain.force_interrupt");
+    const order = daemon.calls.filter((call) => call !== "status");
+    expect(order).toEqual(["drain.begin", "shutdown", "apply", "restart"]);
+    expect(applied).toEqual(["2.0.0"]);
+    expect(progress.map((entry) => entry.stage)).toEqual(
+      expect.arrayContaining(["draining", "shutting_down", "applying", "restarting", "verifying"]),
+    );
+    expect(progress.at(-1)?.stage).toBe("idle");
+    expect(coordinator.busy).toBe(false);
+  });
+
+  it("wakes on status pushes from the subscription instead of waiting for the poll", async () => {
+    const scenario = createScenario({ pollIntervalMs: 60_000 });
+    const { daemon, coordinator } = scenario;
+    let closed = false;
+    const control: DrainControl = {
+      getStatus: () => daemon.getStatus(),
+      beginDrain: (params) => daemon.beginDrain(params),
+      cancelDrain: () => daemon.cancelDrain(),
+      forceInterruptAndDrain: (params) => daemon.forceInterruptAndDrain(params),
+      shutdown: (params) => daemon.shutdown(params),
+      subscribeNotifications: async (_onEvent, onStatus) => {
+        setTimeout(() => {
+          daemon.activeTurnCount = 0;
+          onStatus?.(daemon.snapshot());
+        }, 10);
+        const subscription: NotificationSubscription = {
+          closed: new Promise(() => undefined),
+          close: async () => {
+            closed = true;
+          },
+        };
+        return subscription;
+      },
+    };
+    const pushed = new DrainSafeUpdateCoordinator({
+      control,
+      service: scenario.service,
+      applyUpdate: async () => undefined,
+      pollIntervalMs: 60_000,
+      healthTimeoutMs: 200,
+    });
+    const started = Date.now();
+    const result = await pushed.runUpdate("2.0.0");
+    expect(result.outcome).toBe("completed");
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(closed).toBe(true);
+    expect(coordinator.busy).toBe(false);
+  });
+
+  it("cancels mid-drain on explicit user request without shutting down", async () => {
+    const { daemon, coordinator, applied } = createScenario();
+    daemon.onStatusPoll = () => {
+      if (daemon.calls.filter((call) => call === "status").length === 2) {
+        expect(coordinator.cancel()).toBe(true);
+      }
+    };
+    const result = await coordinator.runUpdate("2.0.0");
+    expect(result).toMatchObject({ outcome: "cancelled", reason: "user_cancelled" });
+    expect(daemon.calls).toContain("drain.cancel");
+    expect(daemon.calls).not.toContain("shutdown");
+    expect(daemon.phase).toBe("running");
+    expect(daemon.activeTurnCount).toBe(1);
+    expect(applied).toEqual([]);
+  });
+
+  it("force-interrupts only on explicit user request and then completes", async () => {
+    const { daemon, coordinator } = createScenario();
+    daemon.onStatusPoll = () => {
+      if (daemon.calls.filter((call) => call === "status").length === 2) {
+        expect(coordinator.forceInterrupt("user clicked interrupt")).toBe(true);
+      }
+    };
+    const result = await coordinator.runUpdate("2.0.0");
+    expect(result.outcome).toBe("completed");
+    expect(daemon.forceParams).toEqual([{ reason: "user clicked interrupt" }]);
+    expect(daemon.calls.indexOf("drain.force_interrupt")).toBeLessThan(
+      daemon.calls.indexOf("shutdown"),
+    );
+  });
+
+  it("gives up after the drain timeout by resuming the daemon, never killing turns", async () => {
+    const { daemon, coordinator, applied } = createScenario({ drainTimeoutMs: 30 });
+    const result = await coordinator.runUpdate("2.0.0");
+    expect(result).toMatchObject({ outcome: "cancelled", reason: "drain_timeout" });
+    expect(daemon.calls).not.toContain("drain.force_interrupt");
+    expect(daemon.calls).not.toContain("shutdown");
+    expect(daemon.calls).toContain("drain.cancel");
+    expect(daemon.phase).toBe("running");
+    expect(applied).toEqual([]);
+  });
+
+  it("treats a drain cancelled elsewhere (web UI) as cancelled", async () => {
+    const { daemon, coordinator } = createScenario();
+    daemon.onStatusPoll = () => {
+      daemon.phase = "running";
+    };
+    const result = await coordinator.runUpdate("2.0.0");
+    expect(result).toMatchObject({ outcome: "cancelled", reason: "drain_cancelled_externally" });
+    expect(daemon.calls).not.toContain("shutdown");
+  });
+
+  it("rolls back and recovers the old daemon when applyUpdate fails", async () => {
+    const scenario = createScenario({
+      applyUpdate: async () => {
+        throw new Error("disk full");
+      },
+    });
+    scenario.daemon.activeTurnCount = 0;
+    const result = await scenario.coordinator.runUpdate("2.0.0");
+    expect(result).toMatchObject({
+      outcome: "failed",
+      stage: "applying",
+      rolledBack: true,
+      daemonRecovered: true,
+    });
+    expect(result.outcome === "failed" && result.message).toContain("disk full");
+    expect(scenario.rolledBack).toEqual(["2.0.0"]);
+    expect(scenario.service.restarts).toBe(1);
+    expect(scenario.daemon.alive).toBe(true);
+    expect(scenario.daemon.version).toBe("1.0.0");
+  });
+
+  it("rolls back when the new daemon does not come back healthy", async () => {
+    const scenario = createScenario({ requireVersionMatch: true, installedVersion: "1.9.9" });
+    scenario.daemon.activeTurnCount = 0;
+    const result = await scenario.coordinator.runUpdate("2.0.0");
+    expect(result).toMatchObject({
+      outcome: "failed",
+      stage: "verifying",
+      rolledBack: true,
+      daemonRecovered: true,
+    });
+    expect(result.outcome === "failed" && result.message).toContain("expected v2.0.0");
+    expect(scenario.service.restarts).toBe(2);
+  });
+
+  it("reports drain.begin failures without touching the daemon", async () => {
+    const scenario = createScenario();
+    scenario.daemon.failBeginDrain = true;
+    const result = await scenario.coordinator.runUpdate("2.0.0");
+    expect(result).toMatchObject({ outcome: "failed", stage: "draining", daemonRecovered: true });
+    expect(scenario.daemon.calls).not.toContain("shutdown");
+  });
+
+  it("resumes the daemon when shutdown is rejected", async () => {
+    const scenario = createScenario();
+    scenario.daemon.activeTurnCount = 0;
+    scenario.daemon.failShutdown = true;
+    const result = await scenario.coordinator.runUpdate("2.0.0");
+    expect(result).toMatchObject({
+      outcome: "failed",
+      stage: "shutting_down",
+      daemonRecovered: true,
+    });
+    expect(scenario.daemon.phase).toBe("running");
+    expect(scenario.applied).toEqual([]);
+  });
+
+  it("fails without swapping when the daemon never exits", async () => {
+    const scenario = createScenario({
+      service: { waitForExit: async () => false, restart: async () => undefined },
+    });
+    scenario.daemon.activeTurnCount = 0;
+    const result = await scenario.coordinator.runUpdate("2.0.0");
+    expect(result).toMatchObject({ outcome: "failed", stage: "shutting_down" });
+    expect(scenario.applied).toEqual([]);
+  });
+
+  it("drainAndStop drains and shuts down without applying or restarting", async () => {
+    const scenario = createScenario();
+    scenario.daemon.onStatusPoll = () => {
+      scenario.daemon.activeTurnCount = 0;
+    };
+    await expect(scenario.coordinator.drainAndStop()).resolves.toEqual({ outcome: "stopped" });
+    expect(scenario.daemon.drainParams).toEqual([{ reason: "quit" }]);
+    expect(scenario.service.restarts).toBe(0);
+    expect(scenario.applied).toEqual([]);
+  });
+
+  it("rejects concurrent runs and ignores cancel/force outside the drain wait", async () => {
+    const scenario = createScenario({ drainTimeoutMs: 50 });
+    expect(scenario.coordinator.cancel()).toBe(false);
+    expect(scenario.coordinator.forceInterrupt()).toBe(false);
+    const first = scenario.coordinator.runUpdate("2.0.0");
+    await expect(scenario.coordinator.runUpdate("2.0.0")).rejects.toThrow(/already in progress/);
+    await first;
+  });
+});
+
+describe("createLaunchdServiceController", () => {
+  it("polls launchctl print until the daemon exits and reinstalls on restart", async () => {
+    const infos: LaunchdServiceInfo[] = [
+      { loaded: true, running: true, pid: 1, state: "running", lastExitCode: null },
+      { loaded: true, running: true, pid: 1, state: "running", lastExitCode: null },
+      { loaded: true, running: false, pid: null, state: "not running", lastExitCode: 0 },
+    ];
+    const reinstalled: number[] = [];
+    const controller = createLaunchdServiceController({
+      manager: {
+        print: async () => {
+          const next = infos.length > 1 ? infos.shift() : infos[0];
+          if (!next) {
+            throw new Error("no launchctl print fixture");
+          }
+          return next;
+        },
+        reinstall: async (config) => {
+          reinstalled.push(config.wsPort);
+          return { loaded: true, running: true, pid: 2, state: "running", lastExitCode: null };
+        },
+      },
+      buildConfig: async () => ({
+        electronExecutablePath: "/e",
+        serverEntryPath: "/s",
+        dataDir: "/d",
+        wsPort: 43120,
+        resolvedPath: "/usr/bin",
+        stdoutPath: "/d/o",
+        stderrPath: "/d/e",
+      }),
+      pollIntervalMs: 1,
+    });
+    await expect(controller.waitForExit(1_000)).resolves.toBe(true);
+    await controller.restart();
+    expect(reinstalled).toEqual([43120]);
+  });
+
+  it("returns false when the daemon keeps running past the timeout", async () => {
+    const controller = createLaunchdServiceController({
+      manager: {
+        print: async () => ({
+          loaded: true,
+          running: true,
+          pid: 1,
+          state: "running",
+          lastExitCode: null,
+        }),
+        reinstall: async () => ({
+          loaded: true,
+          running: true,
+          pid: 1,
+          state: "running",
+          lastExitCode: null,
+        }),
+      },
+      buildConfig: async () => {
+        throw new Error("unused");
+      },
+      pollIntervalMs: 1,
+    });
+    await expect(controller.waitForExit(20)).resolves.toBe(false);
+  });
+});

@@ -12,6 +12,7 @@ import {
   type FailoverSuggestion,
   type InboxItemKind,
   inferModelFamily,
+  isValidCronExpression,
   type MessageItem,
   type ModelFamily,
   type OutboxEffect,
@@ -21,12 +22,16 @@ import {
   type PullRequestInfo,
   type ReviewIndependence,
   type RoutingPreset,
+  resolveSubscriptionConfigTrustLevel,
+  resolveSubscriptionTrustLevel,
   type SharedContextDoc,
   type SharedContextDocName,
   type SharedContextEntry,
   type SharedContextProposal,
   type SharedContextSection,
   type SharedContextState,
+  type SubscriptionConfig,
+  type SubscriptionRecord,
   type TaskItem,
   type Thread,
   type ThreadConflictInfo,
@@ -92,6 +97,10 @@ export interface OrchestratorState {
   readonly engineCircuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
   readonly failoverSuggestions: Readonly<Record<string, FailoverSuggestion>>;
   readonly pendingHandoverByThread: Readonly<Record<string, PendingFailoverHandover>>;
+  /** Phase 5: subscriptions keyed by subscription id (all projects). */
+  readonly subscriptions: Readonly<Record<string, SubscriptionRecord>>;
+  /** Phase 5: accepted trigger dedupe keys, keyed by `buildSubscriptionDedupeStateKey`. */
+  readonly subscriptionDedupeKeys: Readonly<Record<string, string>>;
 }
 
 export interface DecisionResult {
@@ -250,7 +259,14 @@ export function createEmptyOrchestratorState(): OrchestratorState {
     engineCircuits: {},
     failoverSuggestions: {},
     pendingHandoverByThread: {},
+    subscriptions: {},
+    subscriptionDedupeKeys: {},
   };
+}
+
+/** Composite key used to deduplicate subscription triggers per subscription. */
+export function buildSubscriptionDedupeStateKey(subscriptionId: string, dedupeKey: string): string {
+  return `${subscriptionId}\u0000${dedupeKey}`;
 }
 
 export function getEngineCircuitStatus(
@@ -431,6 +447,124 @@ function findCoalescableInboxIds(
 
 function isAutonomousTrigger(triggerKind: Turn["triggerKind"]): boolean {
   return triggerKind === "inbox" || triggerKind === "subscription";
+}
+
+const SUBSCRIPTION_NAME_MAX_CHARS = 200;
+const SUBSCRIPTION_INBOX_SUMMARY_MAX_CHARS = 600;
+const GITHUB_REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+/** Inbox `refId` for a subscription trigger: unique per external event (never coalesced). */
+export function buildSubscriptionInboxRefId(subscriptionId: string, dedupeKey: string): string {
+  return `${subscriptionId}:${dedupeKey}`;
+}
+
+/** Resolves the Subscription that woke `turnId` (via inbox items delivered to that turn). */
+export function findTurnSubscriptionId(state: OrchestratorState, turnId: string): string | null {
+  for (const item of Object.values(state.inboxItems)) {
+    if (item.kind === "subscription" && item.deliveredTurnId === turnId) {
+      const sep = item.refId.indexOf(":");
+      const subscriptionId = sep === -1 ? item.refId : item.refId.slice(0, sep);
+      if (state.subscriptions[subscriptionId]) {
+        return subscriptionId;
+      }
+    }
+  }
+  return null;
+}
+
+/** Pure validation of a subscription config (throws `OrchestratorError("INVALID_STATE")`). */
+export function validateSubscriptionConfig(config: SubscriptionConfig): void {
+  const fail = (message: string): never => {
+    throw new OrchestratorError("INVALID_STATE", `Invalid subscription config: ${message}`);
+  };
+  const checkInterval = (seconds: number | undefined): void => {
+    if (seconds !== undefined && (!Number.isInteger(seconds) || seconds < 10 || seconds > 86_400)) {
+      fail("pollIntervalSeconds must be an integer between 10 and 86400");
+    }
+  };
+  switch (config.source) {
+    case "github_pr": {
+      if (!GITHUB_REPO_PATTERN.test(config.repo)) {
+        fail(`repo must be "owner/name" (got "${config.repo}")`);
+      }
+      if (!Array.isArray(config.events) || config.events.length === 0) {
+        fail("github_pr requires at least one event");
+      }
+      checkInterval(config.pollIntervalSeconds);
+      return;
+    }
+    case "github_ci": {
+      if (!GITHUB_REPO_PATTERN.test(config.repo)) {
+        fail(`repo must be "owner/name" (got "${config.repo}")`);
+      }
+      checkInterval(config.pollIntervalSeconds);
+      return;
+    }
+    case "slack": {
+      if (typeof config.channelId !== "string" || config.channelId.trim().length === 0) {
+        fail("slack requires channelId");
+      }
+      return;
+    }
+    case "cron": {
+      if (!isValidCronExpression(config.schedule)) {
+        fail(`invalid 5-field cron schedule "${config.schedule}"`);
+      }
+      if (typeof config.prompt !== "string" || config.prompt.trim().length === 0) {
+        fail("cron requires a non-empty prompt");
+      }
+      return;
+    }
+    default: {
+      const unknownSource: never = config;
+      fail(`unknown source ${String((unknownSource as { source?: unknown }).source)}`);
+    }
+  }
+}
+
+function normalizeSubscriptionName(name: string): string {
+  const trimmed = name.trim();
+  if (trimmed.length === 0 || trimmed.length > SUBSCRIPTION_NAME_MAX_CHARS) {
+    throw new OrchestratorError(
+      "INVALID_STATE",
+      `Subscription name must be 1-${SUBSCRIPTION_NAME_MAX_CHARS} characters`,
+    );
+  }
+  return trimmed;
+}
+
+function buildSubscriptionInboxSummary(
+  subscription: SubscriptionRecord,
+  summary: string,
+  body: string,
+  url: string | undefined,
+  trustLevel: TrustLevel,
+): string {
+  const collapse = (text: string): string => text.replace(/\s+/g, " ").trim();
+  const head = `Subscription "${subscription.name}" (${subscription.source}): ${collapse(summary)}`;
+  const urlPart = url ? ` <${url}>` : "";
+  const bodyText = collapse(body);
+  const label = trustLevel === "untrusted" ? "UNTRUSTED external data" : "body";
+  const bodyPart = bodyText.length > 0 ? ` [${label}: ${bodyText}]` : "";
+  const full = `${head}${urlPart}${bodyPart}`;
+  return full.length > SUBSCRIPTION_INBOX_SUMMARY_MAX_CHARS
+    ? `${full.slice(0, SUBSCRIPTION_INBOX_SUMMARY_MAX_CHARS - 1)}…`
+    : full;
+}
+
+function requireSubscription(
+  state: OrchestratorState,
+  projectId: string,
+  subscriptionId: string,
+): SubscriptionRecord {
+  const subscription = state.subscriptions[subscriptionId];
+  if (!subscription || subscription.projectId !== projectId) {
+    throw new OrchestratorError(
+      "NOT_FOUND",
+      `Subscription ${subscriptionId} not found in project ${projectId}`,
+    );
+  }
+  return subscription;
 }
 
 function getNextOrdinal(state: OrchestratorState, threadId: string, offset = 0): number {
@@ -1222,6 +1356,48 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
           ...state.projects,
           [project.id]: project,
         },
+      };
+    }
+
+    case "SubscriptionCreated":
+    case "SubscriptionUpdated": {
+      const { subscription } = event.payload;
+      return {
+        ...state,
+        subscriptions: { ...state.subscriptions, [subscription.id]: subscription },
+      };
+    }
+
+    case "SubscriptionDeleted": {
+      const { subscriptionId } = event.payload;
+      if (!state.subscriptions[subscriptionId]) {
+        return state;
+      }
+      const nextSubscriptions: Record<string, SubscriptionRecord> = { ...state.subscriptions };
+      delete nextSubscriptions[subscriptionId];
+      const prefix = buildSubscriptionDedupeStateKey(subscriptionId, "");
+      const nextDedupe: Record<string, string> = {};
+      for (const [key, value] of Object.entries(state.subscriptionDedupeKeys)) {
+        if (!key.startsWith(prefix)) {
+          nextDedupe[key] = value;
+        }
+      }
+      return { ...state, subscriptions: nextSubscriptions, subscriptionDedupeKeys: nextDedupe };
+    }
+
+    case "SubscriptionTriggered": {
+      const { subscription, trigger, inboxItemId } = event.payload;
+      return {
+        ...state,
+        subscriptions: { ...state.subscriptions, [subscription.id]: subscription },
+        ...(inboxItemId !== null
+          ? {
+              subscriptionDedupeKeys: {
+                ...state.subscriptionDedupeKeys,
+                [buildSubscriptionDedupeStateKey(subscription.id, trigger.dedupeKey)]: inboxItemId,
+              },
+            }
+          : {}),
       };
     }
 
@@ -2491,6 +2667,14 @@ export function decide(
           `Cannot request permission on inactive turn ${turn.id} (${turn.status})`,
         );
       }
+      // Never downgrade: an untrusted turn always raises untrusted permissions.
+      const permissionTrustLevel: TrustLevel =
+        command.trustLevel === "untrusted" || turn.trustLevel === "untrusted"
+          ? "untrusted"
+          : "trusted";
+      const permissionSubscriptionId =
+        command.subscriptionId ??
+        (permissionTrustLevel === "untrusted" ? findTurnSubscriptionId(state, turn.id) : null);
       const permission: Permission = {
         id: command.permissionId,
         threadId: command.threadId,
@@ -2503,6 +2687,11 @@ export function decide(
         status: "pending",
         createdAt: ctx.now,
         resolvedAt: null,
+        ...(permissionTrustLevel === "untrusted" || command.trustLevel !== undefined
+          ? { trustLevel: permissionTrustLevel }
+          : {}),
+        ...(command.origin !== undefined ? { origin: command.origin } : {}),
+        ...(permissionSubscriptionId ? { subscriptionId: permissionSubscriptionId } : {}),
       };
       events.push(
         {
@@ -3687,6 +3876,8 @@ export function decide(
       if (effectiveTrustLevel === "untrusted") {
         // Untrusted turn approval gate: require human approval before creating worktree or starting turn
         permissionId = command.permissionId ?? ctx.nextId();
+        const spawnSubscriptionId = findTurnSubscriptionId(state, command.coordinatorTurnId);
+        const promptExcerpt = command.prompt.replace(/\s+/g, " ").trim().slice(0, 240);
         const permission: Permission = {
           id: permissionId,
           threadId: command.coordinatorThreadId,
@@ -3694,11 +3885,14 @@ export function decide(
           engineGeneration: 0,
           acpRequestId: `mcp:spawn_worker:${workerThread.id}`,
           toolName: "spawn_worker",
-          toolKind: "execute",
-          inputSummary: `Approve untrusted worker spawn "${command.taskTitle}" (${workerThread.preferredEngine})`,
+          toolKind: "mcp_spawn_worker",
+          inputSummary: `Approve untrusted worker spawn "${command.taskTitle}" (${workerThread.preferredEngine}): ${promptExcerpt}`,
           status: "pending",
           createdAt: ctx.now,
           resolvedAt: null,
+          trustLevel: "untrusted",
+          origin: "mcp_spawn_worker",
+          ...(spawnSubscriptionId ? { subscriptionId: spawnSubscriptionId } : {}),
         };
         events.push({
           eventId: ctx.nextId(),
@@ -4801,6 +4995,8 @@ export function decide(
 
       if (isUntrusted && sourceTurnId) {
         const permId = command.permissionId ?? ctx.nextId();
+        const arenaSubscriptionId = findTurnSubscriptionId(state, sourceTurnId);
+        const arenaPromptExcerpt = command.prompt.replace(/\s+/g, " ").trim().slice(0, 240);
         const permission: Permission = {
           id: permId,
           threadId: command.sourceThreadId,
@@ -4808,11 +5004,14 @@ export function decide(
           engineGeneration: 0,
           acpRequestId: `mcp:fork_arena:${arena.id}`,
           toolName: "fork_arena",
-          toolKind: "other",
-          inputSummary: `Approve untrusted Arena "${command.title}" (${command.engines.join(", ")})`,
+          toolKind: "mcp_fork_arena",
+          inputSummary: `Approve untrusted Arena "${command.title}" (${command.engines.join(", ")}): ${arenaPromptExcerpt}`,
           status: "pending",
           createdAt: ctx.now,
           resolvedAt: null,
+          trustLevel: "untrusted",
+          origin: "mcp_fork_arena",
+          ...(arenaSubscriptionId ? { subscriptionId: arenaSubscriptionId } : {}),
         };
         events.push({
           eventId: ctx.nextId(),
@@ -5801,6 +6000,303 @@ export function decide(
         commandId: ctx.commandId,
         createdAt: ctx.now,
         payload: { project: updatedProject },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "BatchResolvePermissions": {
+      const uniqueIds = Array.from(new Set(command.permissionIds));
+      const resolvable: Permission[] = [];
+      for (const permissionId of uniqueIds) {
+        const permission = state.permissions[permissionId];
+        if (!permission) {
+          throw new OrchestratorError("NOT_FOUND", `Permission ${permissionId} not found`);
+        }
+        const thread = state.threads[permission.threadId];
+        if (!thread || thread.projectId !== command.projectId) {
+          throw new OrchestratorError(
+            "NOT_FOUND",
+            `Permission ${permissionId} not found in project ${command.projectId}`,
+          );
+        }
+        // Concurrent resolution from another client is tolerated (skipped).
+        if (permission.status === "pending") {
+          resolvable.push(permission);
+        }
+      }
+      if (resolvable.length === 0) {
+        throw new OrchestratorError("INVALID_STATE", "No pending permissions to resolve");
+      }
+      const batchIds = new Set(resolvable.map((p) => p.id));
+      const resumedThreads = new Set<string>();
+      for (const permission of resolvable) {
+        events.push({
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "turn",
+          aggregateId: permission.turnId,
+          eventType: "PermissionResolved",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: {
+            permissionId: permission.id,
+            threadId: permission.threadId,
+            turnId: permission.turnId,
+            decision: command.decision,
+            resolvedAt: ctx.now,
+          },
+        });
+      }
+      for (const permission of resolvable) {
+        const turn = state.turns[permission.turnId];
+        if (
+          turn &&
+          isTurnActive(turn.status) &&
+          !resumedThreads.has(permission.threadId) &&
+          !hasOtherPendingPermissions(state, permission.threadId, batchIds)
+        ) {
+          resumedThreads.add(permission.threadId);
+          events.push(
+            makeThreadStatusEvent(ctx, command.projectId, permission.threadId, "running"),
+          );
+        }
+      }
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "CreateSubscription": {
+      if (!state.projects[command.projectId]) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
+      }
+      if (state.subscriptions[command.subscriptionId]) {
+        throw new OrchestratorError(
+          "ALREADY_EXISTS",
+          `Subscription ${command.subscriptionId} already exists`,
+        );
+      }
+      validateSubscriptionConfig(command.config);
+      const subscription: SubscriptionRecord = {
+        id: command.subscriptionId,
+        projectId: command.projectId,
+        name: normalizeSubscriptionName(command.name),
+        source: command.config.source,
+        config: command.config,
+        cursorStateJson: null,
+        enabled: command.enabled,
+        trustLevel: resolveSubscriptionConfigTrustLevel(command.config),
+        lastTriggeredAt: null,
+        lastError: null,
+        createdAt: ctx.now,
+        updatedAt: ctx.now,
+      };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "subscription",
+        aggregateId: subscription.id,
+        eventType: "SubscriptionCreated",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { subscription },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "UpdateSubscription": {
+      const existing = requireSubscription(state, command.projectId, command.subscriptionId);
+      if (command.config !== undefined) {
+        if (command.config.source !== existing.source) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `Subscription source cannot change (${existing.source} -> ${command.config.source})`,
+          );
+        }
+        validateSubscriptionConfig(command.config);
+      }
+      const nextConfig = command.config ?? existing.config;
+      const subscription: SubscriptionRecord = {
+        ...existing,
+        name: command.name !== undefined ? normalizeSubscriptionName(command.name) : existing.name,
+        config: nextConfig,
+        enabled: command.enabled ?? existing.enabled,
+        trustLevel: resolveSubscriptionConfigTrustLevel(nextConfig),
+        lastError:
+          command.config !== undefined || command.enabled !== undefined ? null : existing.lastError,
+        updatedAt: ctx.now,
+      };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "subscription",
+        aggregateId: subscription.id,
+        eventType: "SubscriptionUpdated",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { subscription },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "DeleteSubscription": {
+      const existing = requireSubscription(state, command.projectId, command.subscriptionId);
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "subscription",
+        aggregateId: existing.id,
+        eventType: "SubscriptionDeleted",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { subscriptionId: existing.id },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "RecordSubscriptionTrigger": {
+      const { trigger } = command;
+      const existing = requireSubscription(state, command.projectId, trigger.subscriptionId);
+      if (!existing.enabled) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Subscription ${existing.id} is disabled and cannot trigger`,
+        );
+      }
+      if (trigger.source !== existing.source) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Trigger source ${trigger.source} does not match subscription source ${existing.source}`,
+        );
+      }
+      if (trigger.dedupeKey.trim().length === 0) {
+        throw new OrchestratorError("INVALID_STATE", "Subscription trigger requires a dedupeKey");
+      }
+      const coordinator = state.threads[command.coordinatorThreadId];
+      if (
+        !coordinator ||
+        coordinator.projectId !== command.projectId ||
+        coordinator.role !== "coordinator"
+      ) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Coordinator thread ${command.coordinatorThreadId} not found in project ${command.projectId}`,
+        );
+      }
+      // Trust is resolved from the subscription source, never from the watcher payload:
+      // github_pr / github_ci / slack are ALWAYS untrusted; a trigger may only downgrade.
+      const sourceTrust =
+        existing.config.source === "cron"
+          ? resolveSubscriptionConfigTrustLevel(existing.config)
+          : resolveSubscriptionTrustLevel(existing.source);
+      const trustLevel: TrustLevel =
+        sourceTrust === "untrusted" || trigger.trustLevel === "untrusted" ? "untrusted" : "trusted";
+      const normalizedTrigger = { ...trigger, trustLevel };
+      const triggeredAt = command.triggeredAt ?? ctx.now;
+      const isDuplicate =
+        state.subscriptionDedupeKeys[
+          buildSubscriptionDedupeStateKey(existing.id, trigger.dedupeKey)
+        ] !== undefined;
+      const subscription: SubscriptionRecord = {
+        ...existing,
+        cursorStateJson: command.cursorStateJson,
+        lastError: null,
+        lastTriggeredAt: isDuplicate ? existing.lastTriggeredAt : triggeredAt,
+        updatedAt: ctx.now,
+      };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "subscription",
+        aggregateId: subscription.id,
+        eventType: "SubscriptionTriggered",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          subscription,
+          trigger: normalizedTrigger,
+          inboxItemId: isDuplicate ? null : command.inboxItemId,
+        },
+      });
+      if (!isDuplicate) {
+        const refId = buildSubscriptionInboxRefId(existing.id, trigger.dedupeKey);
+        const supersededItemIds = findCoalescableInboxIds(
+          state,
+          coordinator.id,
+          "subscription",
+          refId,
+        );
+        const pendingCount =
+          countPendingInboxForThread(state, coordinator.id, new Set(supersededItemIds)) + 1;
+        const item: CoordinatorInboxItem = {
+          id: command.inboxItemId,
+          projectId: command.projectId,
+          threadId: coordinator.id,
+          kind: "subscription",
+          refId,
+          refRev: 0,
+          wakes: true,
+          trustLevel,
+          status: "pending",
+          deliveredTurnId: null,
+          createdSeq: 0,
+          summary: buildSubscriptionInboxSummary(
+            existing,
+            trigger.summary,
+            trigger.body,
+            trigger.url,
+            trustLevel,
+          ),
+        };
+        events.push({
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "thread",
+          aggregateId: coordinator.id,
+          eventType: "InboxItemEnqueued",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: { item, supersededItemIds, pendingCount },
+        });
+      }
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "RecordSubscriptionPollState": {
+      const existing = requireSubscription(state, command.projectId, command.subscriptionId);
+      const nextCursor =
+        command.cursorStateJson !== undefined ? command.cursorStateJson : existing.cursorStateJson;
+      if (nextCursor === existing.cursorStateJson && command.lastError === existing.lastError) {
+        // Nothing changed: avoid appending a no-op event on every poll.
+        return finalizeDecision(state, events, outboxEffects);
+      }
+      const subscription: SubscriptionRecord = {
+        ...existing,
+        cursorStateJson: nextCursor,
+        lastError: command.lastError,
+        updatedAt: ctx.now,
+      };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "subscription",
+        aggregateId: subscription.id,
+        eventType: "SubscriptionUpdated",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { subscription },
       });
       return finalizeDecision(state, events, outboxEffects);
     }
