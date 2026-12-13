@@ -867,6 +867,18 @@ export class WsGateway {
             client.sentOff.set(entry.messageId, entry.text.length);
           }
         }
+
+        // Complement reconnect delta catch-up with fresh cross-project summaries & projects
+        // without altering per-project seq cursors.
+        const summaries = Object.values(this.mainDb.readAllThreadSummaries());
+        const projects = Object.values(this.commandQueue.getState().projects);
+        if (summaries.length > 0 || projects.length > 0) {
+          this.sendFrame(client.ws, {
+            t: "threadSummaries",
+            summaries,
+            ...(projects.length > 0 ? { projects } : {}),
+          });
+        }
         return;
       }
     }

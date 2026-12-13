@@ -73,10 +73,12 @@ export interface ProjectAggregateStatus {
 export function partitionProjectTreeThreads(items: readonly ProjectTreeThreadItem[]): {
   readonly coordinators: readonly ProjectTreeThreadItem[];
   readonly activeWorkers: readonly ProjectTreeThreadItem[];
+  readonly remindedWorkers: readonly ProjectTreeThreadItem[];
   readonly archivedWorkers: readonly ProjectTreeThreadItem[];
 } {
   const coordinators: ProjectTreeThreadItem[] = [];
   const activeWorkers: ProjectTreeThreadItem[] = [];
+  const remindedWorkers: ProjectTreeThreadItem[] = [];
   const archivedWorkers: ProjectTreeThreadItem[] = [];
 
   for (const item of items) {
@@ -86,12 +88,20 @@ export function partitionProjectTreeThreads(items: readonly ProjectTreeThreadIte
     }
     if (item.status === "archived") {
       archivedWorkers.push(item);
-    } else if (item.status !== "reminded" || item.remindAt === null) {
+    } else if (item.status === "reminded" && item.remindAt !== null) {
+      remindedWorkers.push(item);
+    } else {
       activeWorkers.push(item);
     }
   }
 
-  return { coordinators, activeWorkers, archivedWorkers };
+  remindedWorkers.sort(
+    (a, b) =>
+      (a.remindAt ?? Number.MAX_SAFE_INTEGER) - (b.remindAt ?? Number.MAX_SAFE_INTEGER) ||
+      a.id.localeCompare(b.id),
+  );
+
+  return { coordinators, activeWorkers, remindedWorkers, archivedWorkers };
 }
 
 export function computeProjectAggregateStatus(
@@ -119,6 +129,7 @@ export function computeProjectAggregateStatus(
 export function groupProjectTreeThreads(params: {
   readonly projects: readonly Project[];
   readonly activeProjectId: string;
+  readonly loadedProjectId?: string | null;
   readonly activeThreads: readonly Thread[];
   readonly threadSummaries: Readonly<Record<string, ProjectThreadSummary>>;
   readonly pendingPermissionCountByThread: Readonly<Record<string, number>>;
@@ -129,13 +140,19 @@ export function groupProjectTreeThreads(params: {
     byProject[project.id] = [];
   }
 
-  const activeThreadMap = new Map<string, Thread>();
-  for (const t of params.activeThreads) {
-    activeThreadMap.set(t.id, t);
-  }
+  const effectiveLoadedProjectId =
+    params.loadedProjectId !== undefined ? params.loadedProjectId : params.activeProjectId;
 
   const seenIds = new Set<string>();
   for (const thread of params.activeThreads) {
+    if (
+      params.loadedProjectId !== undefined &&
+      (effectiveLoadedProjectId === null ||
+        effectiveLoadedProjectId === "" ||
+        thread.projectId !== effectiveLoadedProjectId)
+    ) {
+      continue;
+    }
     seenIds.add(thread.id);
     const conflictCount =
       params.conflictsByThread[thread.id]?.length ??
@@ -165,7 +182,11 @@ export function groupProjectTreeThreads(params: {
   }
 
   for (const summary of Object.values(params.threadSummaries)) {
-    if (seenIds.has(summary.id) || summary.projectId === params.activeProjectId) {
+    const isLoadedProject =
+      effectiveLoadedProjectId !== null &&
+      effectiveLoadedProjectId !== "" &&
+      summary.projectId === effectiveLoadedProjectId;
+    if (seenIds.has(summary.id) || isLoadedProject) {
       continue;
     }
     seenIds.add(summary.id);
@@ -226,6 +247,70 @@ function arenaBadgeClass(status: ArenaStatus): string {
   }
 }
 
+export function areStringListsEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export interface NewThreadDraft {
+  readonly open: boolean;
+  readonly title: string;
+  readonly engine: EngineId;
+  readonly model: string;
+  readonly effort: string;
+  readonly createWorktree: boolean;
+}
+
+export const DEFAULT_NEW_THREAD_DRAFT: NewThreadDraft = {
+  open: false,
+  title: "",
+  engine: "codex",
+  model: "",
+  effort: "",
+  createWorktree: true,
+};
+
+export function getNewThreadDraftFromMap(
+  map: Readonly<Record<string, NewThreadDraft>>,
+  projectId: string,
+): NewThreadDraft {
+  return map[projectId] ?? DEFAULT_NEW_THREAD_DRAFT;
+}
+
+export function patchNewThreadDraftMap(
+  map: Readonly<Record<string, NewThreadDraft>>,
+  projectId: string,
+  patch: Partial<NewThreadDraft>,
+): Record<string, NewThreadDraft> {
+  return {
+    ...map,
+    [projectId]: {
+      ...(map[projectId] ?? DEFAULT_NEW_THREAD_DRAFT),
+      ...patch,
+    },
+  };
+}
+
+export function resetNewThreadDraftInMap(
+  map: Readonly<Record<string, NewThreadDraft>>,
+  projectId: string,
+): Record<string, NewThreadDraft> {
+  return patchNewThreadDraftMap(map, projectId, {
+    open: false,
+    title: "",
+    model: "",
+    effort: "",
+    createWorktree: true,
+  });
+}
+
 export interface CreateWorkerThreadInput {
   readonly title: string;
   readonly preferredEngine: EngineId;
@@ -238,6 +323,7 @@ export interface LeftSidebarProps {
   readonly connectionStatus: ConnectionStatus;
   readonly projects: readonly Project[];
   readonly activeProjectId: string;
+  readonly loadedProjectId?: string | null;
   readonly threads: readonly Thread[];
   readonly threadsById: Readonly<Record<string, Thread>>;
   readonly threadSummaries: Readonly<Record<string, ProjectThreadSummary>>;
@@ -272,12 +358,16 @@ export function LeftSidebar(props: LeftSidebarProps) {
   const [coordEngine, setCoordEngine] = createSignal<EngineId>("claude");
   const [workerEngine, setWorkerEngine] = createSignal<EngineId>("codex");
 
-  const [showNewThread, setShowNewThread] = createSignal(false);
-  const [threadTitle, setThreadTitle] = createSignal("");
-  const [threadEngine, setThreadEngine] = createSignal<EngineId>("codex");
-  const [threadModel, setThreadModel] = createSignal("");
-  const [threadEffort, setThreadEffort] = createSignal("");
-  const [createWorktree, setCreateWorktree] = createSignal(true);
+  const [newThreadDraftByProject, setNewThreadDraftByProject] = createSignal<
+    Record<string, NewThreadDraft>
+  >({});
+
+  const getNewThreadDraft = (projectId: string): NewThreadDraft =>
+    getNewThreadDraftFromMap(newThreadDraftByProject(), projectId);
+
+  const updateNewThreadDraft = (projectId: string, patch: Partial<NewThreadDraft>): void => {
+    setNewThreadDraftByProject((prev) => patchNewThreadDraftMap(prev, projectId, patch));
+  };
 
   const partitionedWorkers = createMemo(() => partitionWorkerThreads(props.threads));
   const remindedThreads = () => partitionedWorkers().remindedWorkers;
@@ -294,16 +384,56 @@ export function LeftSidebar(props: LeftSidebarProps) {
     setCollapsedByProject((prev) => (prev[activePid] ? { ...prev, [activePid]: false } : prev));
   });
 
+  const effectiveLoadedProjectId = () =>
+    props.loadedProjectId !== undefined ? props.loadedProjectId : props.activeProjectId;
+
+  const loadedActiveThreads = createMemo(() => {
+    const lid = effectiveLoadedProjectId();
+    if (!lid) {
+      return [];
+    }
+    const fromMap = Object.values(props.threadsById)
+      .filter((thread) => thread.projectId === lid)
+      .sort((a, b) => a.createdAt - b.createdAt);
+    if (fromMap.length > 0 || props.loadedProjectId !== undefined) {
+      return fromMap;
+    }
+    return props.threads;
+  });
+
   const treeByProject = createMemo(() =>
     groupProjectTreeThreads({
       projects: props.projects,
       activeProjectId: props.activeProjectId,
-      activeThreads: props.threads,
+      loadedProjectId: effectiveLoadedProjectId(),
+      activeThreads: loadedActiveThreads(),
       threadSummaries: props.threadSummaries,
       pendingPermissionCountByThread: props.pendingPermissionCountByThread,
       conflictsByThread: props.conflictsByThread,
     }),
   );
+
+  const projectById = createMemo(() => {
+    const map = new Map<string, Project>();
+    for (const project of props.projects) {
+      map.set(project.id, project);
+    }
+    return map;
+  });
+
+  const projectIds = createMemo(() => props.projects.map((p) => p.id), undefined, {
+    equals: areStringListsEqual,
+  });
+
+  const treeItemById = createMemo(() => {
+    const map = new Map<string, ProjectTreeThreadItem>();
+    for (const list of Object.values(treeByProject())) {
+      for (const item of list) {
+        map.set(item.id, item);
+      }
+    }
+    return map;
+  });
 
   const isProjectExpanded = (projectId: string) => collapsedByProject()[projectId] !== true;
 
@@ -338,26 +468,26 @@ export function LeftSidebar(props: LeftSidebarProps) {
     setShowNewProject(false);
   };
 
-  const handleCreateThread = (ev: SubmitEvent) => {
+  const handleCreateThread = (projectId: string, ev: SubmitEvent) => {
     ev.preventDefault();
-    const title = threadTitle().trim();
+    if (projectId !== props.activeProjectId) {
+      return;
+    }
+    const draft = getNewThreadDraft(projectId);
+    const title = draft.title.trim();
     if (!title) {
       return;
     }
-    const model = threadModel().trim();
-    const effort = threadEffort().trim();
+    const model = draft.model.trim();
+    const effort = draft.effort.trim();
     props.onCreateThread({
       title,
-      preferredEngine: threadEngine(),
-      createWorktree: createWorktree(),
+      preferredEngine: draft.engine,
+      createWorktree: draft.createWorktree,
       ...(model.length > 0 ? { model } : {}),
       ...(effort.length > 0 ? { effort } : {}),
     });
-    setThreadTitle("");
-    setThreadModel("");
-    setThreadEffort("");
-    setCreateWorktree(true);
-    setShowNewThread(false);
+    setNewThreadDraftByProject((prev) => resetNewThreadDraftInMap(prev, projectId));
   };
 
   const connDotClass = () => {
@@ -482,18 +612,40 @@ export function LeftSidebar(props: LeftSidebarProps) {
       {/* Collapsible Multi-Project Thread Tree & Active Project Sections */}
       <div class="ap-scroll flex-1 overflow-y-auto p-2.5 space-y-4">
         <div data-project-tree="true" class="space-y-2.5">
-          <For each={props.projects}>
-            {(project) => {
-              const isActive = () => project.id === props.activeProjectId;
-              const expanded = () => isProjectExpanded(project.id);
-              const projectItems = () => treeByProject()[project.id] ?? [];
+          <For each={projectIds()}>
+            {(projectId) => {
+              const project = () => projectById().get(projectId);
+              const isActive = () => projectId === props.activeProjectId;
+              const expanded = () => isProjectExpanded(projectId);
+              const projectItems = () => treeByProject()[projectId] ?? [];
               const partitioned = createMemo(() => partitionProjectTreeThreads(projectItems()));
+              const coordinatorIds = createMemo(
+                () => partitioned().coordinators.map((i) => i.id),
+                undefined,
+                { equals: areStringListsEqual },
+              );
+              const activeWorkerIds = createMemo(
+                () => partitioned().activeWorkers.map((i) => i.id),
+                undefined,
+                { equals: areStringListsEqual },
+              );
+              const remindedWorkerIds = createMemo(
+                () => partitioned().remindedWorkers.map((i) => i.id),
+                undefined,
+                { equals: areStringListsEqual },
+              );
+              const archivedWorkerIds = createMemo(
+                () => partitioned().archivedWorkers.map((i) => i.id),
+                undefined,
+                { equals: areStringListsEqual },
+              );
               const stats = createMemo(() => computeProjectAggregateStatus(projectItems()));
-              const archivedOpen = () => archivedOpenByProject()[project.id] === true;
+              const archivedOpen = () => archivedOpenByProject()[projectId] === true;
+              const threadDraft = () => getNewThreadDraft(projectId);
 
               return (
                 <section
-                  data-project-node={project.id}
+                  data-project-node={projectId}
                   data-active-project={isActive() ? "true" : "false"}
                   class={`rounded-lg border transition-colors ${
                     isActive()
@@ -507,21 +659,21 @@ export function LeftSidebar(props: LeftSidebarProps) {
                       <button
                         type="button"
                         aria-expanded={expanded()}
-                        aria-label={`Toggle project ${project.name}`}
-                        onClick={() => toggleProjectExpanded(project.id)}
+                        aria-label={`Toggle project ${project()?.name ?? projectId}`}
+                        onClick={() => toggleProjectExpanded(projectId)}
                         class="flex h-5 w-4 shrink-0 items-center justify-center rounded text-[10px] text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
                       >
                         {expanded() ? "▾" : "▸"}
                       </button>
                       <button
                         type="button"
-                        aria-label={`Select project ${project.name}`}
-                        onClick={() => handleSelectProjectRow(project.id)}
+                        aria-label={`Select project ${project()?.name ?? projectId}`}
+                        onClick={() => handleSelectProjectRow(projectId)}
                         class={`truncate text-left text-[12px] font-semibold ${
                           isActive() ? "text-zinc-100" : "text-zinc-400 hover:text-zinc-200"
                         }`}
                       >
-                        {project.name}
+                        {project()?.name ?? projectId}
                       </button>
                     </div>
 
@@ -562,24 +714,25 @@ export function LeftSidebar(props: LeftSidebarProps) {
                         <div class="px-1 text-[9.5px] font-semibold uppercase tracking-wider text-zinc-500">
                           Coordinator
                         </div>
-                        <For each={partitioned().coordinators}>
-                          {(item) => {
+                        <For each={coordinatorIds()}>
+                          {(threadId) => {
+                            const item = () => treeItemById().get(threadId);
                             const selected = () =>
                               isActive() &&
                               props.selectedArenaId === null &&
-                              props.selectedThreadId === item.id;
-                            const fullThread = () => item.thread;
+                              props.selectedThreadId === threadId;
+                            const fullThread = () => item()?.thread;
                             const conflicts = () =>
-                              props.conflictsByThread[item.id] ??
+                              props.conflictsByThread[threadId] ??
                               fullThread()?.conflictDetails ??
                               [];
                             return (
                               <button
                                 type="button"
                                 data-thread-item="true"
-                                data-thread-id={item.id}
-                                data-project-id={project.id}
-                                onClick={() => props.onSelectProjectThread(project.id, item.id)}
+                                data-thread-id={threadId}
+                                data-project-id={projectId}
+                                onClick={() => props.onSelectProjectThread(projectId, threadId)}
                                 class={`group flex w-full flex-col gap-1 rounded-md px-2 py-1.5 text-left transition-colors ${
                                   selected()
                                     ? "bg-zinc-800/90 text-zinc-50 ring-1 ring-zinc-700/80"
@@ -588,9 +741,9 @@ export function LeftSidebar(props: LeftSidebarProps) {
                               >
                                 <div class="flex items-center justify-between gap-2">
                                   <div class="flex min-w-0 items-center gap-2">
-                                    <ThreadStatusDot status={item.status} />
+                                    <ThreadStatusDot status={item()?.status ?? "idle"} />
                                     <span class="truncate text-[12px] font-medium">
-                                      {item.title}
+                                      {item()?.title ?? ""}
                                     </span>
                                   </div>
                                   <div class="flex items-center gap-1">
@@ -602,17 +755,20 @@ export function LeftSidebar(props: LeftSidebarProps) {
                                         {props.inboxPendingCount}
                                       </span>
                                     </Show>
-                                    <Show when={item.pendingPermissionCount > 0}>
+                                    <Show when={(item()?.pendingPermissionCount ?? 0) > 0}>
                                       <span class="rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
-                                        {item.pendingPermissionCount}
+                                        {item()?.pendingPermissionCount ?? 0}
                                       </span>
                                     </Show>
                                   </div>
                                 </div>
                                 <div class="flex items-center justify-between pl-4">
-                                  <EngineBadge engine={item.preferredEngine} compact />
+                                  <EngineBadge
+                                    engine={item()?.preferredEngine ?? "claude"}
+                                    compact
+                                  />
                                   <span class="font-mono text-[10px] text-zinc-500">
-                                    {item.status}
+                                    {item()?.status ?? "idle"}
                                   </span>
                                 </div>
                                 <Show
@@ -641,38 +797,44 @@ export function LeftSidebar(props: LeftSidebarProps) {
                       <div>
                         <div class="mb-1 flex items-center justify-between px-1">
                           <span class="text-[9.5px] font-semibold uppercase tracking-wider text-zinc-500">
-                            Workers ({partitioned().activeWorkers.length})
+                            Workers ({activeWorkerIds().length})
                           </span>
                           <Show when={isActive()}>
                             <button
                               type="button"
-                              onClick={() => setShowNewThread((v) => !v)}
+                              onClick={() =>
+                                updateNewThreadDraft(projectId, { open: !threadDraft().open })
+                              }
                               class="rounded px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
                             >
-                              {showNewThread() ? "×" : "+ Thread"}
+                              {threadDraft().open ? "×" : "+ Thread"}
                             </button>
                           </Show>
                         </div>
 
-                        <Show when={isActive() && showNewThread()}>
+                        <Show when={isActive() && threadDraft().open}>
                           <form
-                            onSubmit={handleCreateThread}
+                            onSubmit={(ev) => handleCreateThread(projectId, ev)}
                             class="mb-2 space-y-2 rounded-lg border border-zinc-800 bg-zinc-900/80 p-2"
                           >
                             <input
                               type="text"
                               placeholder="Worker task title"
-                              value={threadTitle()}
-                              onInput={(ev) => setThreadTitle(ev.currentTarget.value)}
+                              value={threadDraft().title}
+                              onInput={(ev) =>
+                                updateNewThreadDraft(projectId, { title: ev.currentTarget.value })
+                              }
                               class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[12px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-500"
                               required
                             />
                             <div class="flex items-center gap-1.5">
                               <select
                                 aria-label="New Worker Engine"
-                                value={threadEngine()}
+                                value={threadDraft().engine}
                                 onChange={(ev) =>
-                                  setThreadEngine(ev.currentTarget.value as EngineId)
+                                  updateNewThreadDraft(projectId, {
+                                    engine: ev.currentTarget.value as EngineId,
+                                  })
                                 }
                                 class="flex-1 rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 text-[11px] text-zinc-200"
                               >
@@ -692,14 +854,20 @@ export function LeftSidebar(props: LeftSidebarProps) {
                                 type="text"
                                 aria-label="New Worker Model"
                                 placeholder="Model (optional)"
-                                value={threadModel()}
-                                onInput={(ev) => setThreadModel(ev.currentTarget.value)}
+                                value={threadDraft().model}
+                                onInput={(ev) =>
+                                  updateNewThreadDraft(projectId, { model: ev.currentTarget.value })
+                                }
                                 class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 font-mono text-[10.5px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500"
                               />
                               <select
                                 aria-label="New Worker Effort"
-                                value={threadEffort()}
-                                onChange={(ev) => setThreadEffort(ev.currentTarget.value)}
+                                value={threadDraft().effort}
+                                onChange={(ev) =>
+                                  updateNewThreadDraft(projectId, {
+                                    effort: ev.currentTarget.value,
+                                  })
+                                }
                                 class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 font-mono text-[10.5px] text-zinc-200"
                               >
                                 <For each={EFFORT_OPTIONS}>
@@ -715,8 +883,12 @@ export function LeftSidebar(props: LeftSidebarProps) {
                               <input
                                 type="checkbox"
                                 aria-label="Create Isolated Worktree"
-                                checked={createWorktree()}
-                                onChange={(ev) => setCreateWorktree(ev.currentTarget.checked)}
+                                checked={threadDraft().createWorktree}
+                                onChange={(ev) =>
+                                  updateNewThreadDraft(projectId, {
+                                    createWorktree: ev.currentTarget.checked,
+                                  })
+                                }
                                 class="rounded border-zinc-700 bg-zinc-950 accent-emerald-500"
                               />
                               Isolated Git Worktree
@@ -726,32 +898,35 @@ export function LeftSidebar(props: LeftSidebarProps) {
 
                         <div class="space-y-1">
                           <Show
-                            when={partitioned().activeWorkers.length > 0}
+                            when={activeWorkerIds().length > 0}
                             fallback={
-                              <p class="px-1.5 py-0.5 text-[11px] text-zinc-600">
-                                No active worker threads
-                              </p>
+                              <Show when={remindedWorkerIds().length === 0}>
+                                <p class="px-1.5 py-0.5 text-[11px] text-zinc-600">
+                                  No active worker threads
+                                </p>
+                              </Show>
                             }
                           >
-                            <For each={partitioned().activeWorkers}>
-                              {(item) => {
+                            <For each={activeWorkerIds()}>
+                              {(threadId) => {
+                                const item = () => treeItemById().get(threadId);
                                 const selected = () =>
                                   isActive() &&
                                   props.selectedArenaId === null &&
-                                  props.selectedThreadId === item.id;
-                                const fullThread = () => item.thread;
+                                  props.selectedThreadId === threadId;
+                                const fullThread = () => item()?.thread;
                                 const conflicts = () =>
-                                  props.conflictsByThread[item.id] ??
+                                  props.conflictsByThread[threadId] ??
                                   fullThread()?.conflictDetails ??
                                   [];
-                                const worktree = () => props.worktreesByThread[item.id];
+                                const worktree = () => props.worktreesByThread[threadId];
                                 return (
                                   <button
                                     type="button"
                                     data-thread-item="true"
-                                    data-thread-id={item.id}
-                                    data-project-id={project.id}
-                                    onClick={() => props.onSelectProjectThread(project.id, item.id)}
+                                    data-thread-id={threadId}
+                                    data-project-id={projectId}
+                                    onClick={() => props.onSelectProjectThread(projectId, threadId)}
                                     class={`flex w-full flex-col gap-1 rounded-md px-2 py-1.5 text-left transition-colors ${
                                       selected()
                                         ? "bg-zinc-800/90 text-zinc-50 ring-1 ring-zinc-700/80"
@@ -760,28 +935,31 @@ export function LeftSidebar(props: LeftSidebarProps) {
                                   >
                                     <div class="flex items-center justify-between gap-1.5">
                                       <div class="flex min-w-0 items-center gap-1.5">
-                                        <ThreadStatusDot status={item.status} />
+                                        <ThreadStatusDot status={item()?.status ?? "idle"} />
                                         <span class="truncate text-[12px] font-medium">
-                                          {item.title}
+                                          {item()?.title ?? ""}
                                         </span>
                                       </div>
                                       <div class="flex shrink-0 items-center gap-1">
-                                        <Show when={item.readOnly}>
+                                        <Show when={item()?.readOnly === true}>
                                           <span class="rounded border border-cyan-500/30 bg-cyan-500/10 px-1 py-0.5 font-mono text-[9px] uppercase text-cyan-300">
                                             ro
                                           </span>
                                         </Show>
-                                        <Show when={item.pendingPermissionCount > 0}>
+                                        <Show when={(item()?.pendingPermissionCount ?? 0) > 0}>
                                           <span class="rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
-                                            {item.pendingPermissionCount}
+                                            {item()?.pendingPermissionCount ?? 0}
                                           </span>
                                         </Show>
                                       </div>
                                     </div>
                                     <div class="flex items-center justify-between gap-1 pl-3.5">
-                                      <EngineBadge engine={item.preferredEngine} compact />
+                                      <EngineBadge
+                                        engine={item()?.preferredEngine ?? "codex"}
+                                        compact
+                                      />
                                       <span class="truncate font-mono text-[10px] text-zinc-500">
-                                        {worktree()?.branchName ?? item.status}
+                                        {worktree()?.branchName ?? item()?.status ?? "idle"}
                                       </span>
                                     </div>
                                     <Show
@@ -807,7 +985,62 @@ export function LeftSidebar(props: LeftSidebarProps) {
                           </Show>
                         </div>
 
-                        <Show when={partitioned().archivedWorkers.length > 0}>
+                        <Show when={remindedWorkerIds().length > 0}>
+                          <div class="mt-1.5 space-y-1">
+                            <div class="px-1 text-[9.5px] font-semibold uppercase tracking-wider text-violet-400/80">
+                              Reminded ({remindedWorkerIds().length})
+                            </div>
+                            <For each={remindedWorkerIds()}>
+                              {(threadId) => {
+                                const item = () => treeItemById().get(threadId);
+                                const selected = () =>
+                                  isActive() &&
+                                  props.selectedArenaId === null &&
+                                  props.selectedThreadId === threadId;
+                                return (
+                                  <button
+                                    type="button"
+                                    data-thread-item="true"
+                                    data-thread-id={threadId}
+                                    data-project-id={projectId}
+                                    data-reminded-worker={threadId}
+                                    onClick={() => props.onSelectProjectThread(projectId, threadId)}
+                                    class={`flex w-full flex-col gap-1 rounded-md px-2 py-1.5 text-left transition-colors ${
+                                      selected()
+                                        ? "bg-violet-950/40 text-zinc-50 ring-1 ring-violet-500/40"
+                                        : "text-zinc-300 hover:bg-zinc-900/90"
+                                    }`}
+                                  >
+                                    <div class="flex items-center justify-between gap-1.5">
+                                      <div class="flex min-w-0 items-center gap-1.5">
+                                        <ThreadStatusDot status={item()?.status ?? "reminded"} />
+                                        <span class="truncate text-[12px] font-medium">
+                                          {item()?.title ?? ""}
+                                        </span>
+                                      </div>
+                                      <Show when={(item()?.pendingPermissionCount ?? 0) > 0}>
+                                        <span class="shrink-0 rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+                                          {item()?.pendingPermissionCount ?? 0}
+                                        </span>
+                                      </Show>
+                                    </div>
+                                    <div class="flex items-center justify-between gap-1 pl-3.5">
+                                      <EngineBadge
+                                        engine={item()?.preferredEngine ?? "codex"}
+                                        compact
+                                      />
+                                      <span class="truncate font-mono text-[10px] text-violet-300">
+                                        {formatReminderTime(item()?.remindAt ?? null)}
+                                      </span>
+                                    </div>
+                                  </button>
+                                );
+                              }}
+                            </For>
+                          </div>
+                        </Show>
+
+                        <Show when={archivedWorkerIds().length > 0}>
                           <div class="mt-1.5">
                             <button
                               type="button"
@@ -815,30 +1048,31 @@ export function LeftSidebar(props: LeftSidebarProps) {
                               onClick={() =>
                                 setArchivedOpenByProject((prev) => ({
                                   ...prev,
-                                  [project.id]: prev[project.id] !== true,
+                                  [projectId]: prev[projectId] !== true,
                                 }))
                               }
                               class="flex w-full items-center justify-between rounded px-1.5 py-1 text-[10.5px] font-medium text-zinc-500 hover:bg-zinc-900/70 hover:text-zinc-300"
                             >
-                              <span>Archived ({partitioned().archivedWorkers.length})</span>
+                              <span>Archived ({archivedWorkerIds().length})</span>
                               <span class="font-mono text-[10px]">
                                 {archivedOpen() ? "−" : "+"}
                               </span>
                             </button>
                             <Show when={archivedOpen()}>
                               <div class="mt-1 space-y-1">
-                                <For each={partitioned().archivedWorkers}>
-                                  {(item) => {
+                                <For each={archivedWorkerIds()}>
+                                  {(threadId) => {
+                                    const item = () => treeItemById().get(threadId);
                                     const selected = () =>
                                       isActive() &&
                                       props.selectedArenaId === null &&
-                                      props.selectedThreadId === item.id;
+                                      props.selectedThreadId === threadId;
                                     return (
                                       <button
                                         type="button"
-                                        data-archived-worker={item.id}
+                                        data-archived-worker={threadId}
                                         onClick={() =>
-                                          props.onSelectProjectThread(project.id, item.id)
+                                          props.onSelectProjectThread(projectId, threadId)
                                         }
                                         class={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-[11.5px] transition-colors ${
                                           selected()
@@ -846,8 +1080,11 @@ export function LeftSidebar(props: LeftSidebarProps) {
                                             : "text-zinc-400 hover:bg-zinc-900/80 hover:text-zinc-200"
                                         }`}
                                       >
-                                        <span class="truncate">{item.title}</span>
-                                        <EngineBadge engine={item.preferredEngine} compact />
+                                        <span class="truncate">{item()?.title ?? ""}</span>
+                                        <EngineBadge
+                                          engine={item()?.preferredEngine ?? "codex"}
+                                          compact
+                                        />
                                       </button>
                                     );
                                   }}

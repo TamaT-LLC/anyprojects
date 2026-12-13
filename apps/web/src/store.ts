@@ -69,6 +69,7 @@ export interface WorkspaceStoreState {
   epoch: string | null;
   seq: number;
   projectId: string;
+  loadedProjectId: string | null;
   projects: Record<string, Project>;
   repositories: Record<string, ProjectRepository>;
   threads: Record<string, Thread>;
@@ -338,6 +339,7 @@ function createInitialState(): WorkspaceStoreState {
     epoch: null,
     seq: 0,
     projectId: "",
+    loadedProjectId: null,
     projects: {},
     repositories: {},
     threads: {},
@@ -949,6 +951,7 @@ export function createWorkspaceStore(
       setState("epoch", frame.epoch);
       setState("seq", frame.seq);
       setState("projectId", snap.projectId);
+      setState("loadedProjectId", snap.projectId);
 
       // When epoch matches, use reconcile with merge: true to preserve stable references & zero flicker.
       // When epoch changes, reset cleanly (merge: false) and clear stale pending commands/errors.
@@ -1206,11 +1209,11 @@ export function createWorkspaceStore(
     batch(() => {
       if (projects) {
         for (const project of projects) {
-          setState("projects", project.id, { ...project });
+          setState("projects", project.id, reconcile(project, { merge: true }));
         }
       }
       for (const summary of summaries) {
-        setState("threadSummaries", summary.id, { ...summary });
+        setState("threadSummaries", summary.id, reconcile(summary, { merge: true }));
       }
     });
   }
@@ -1243,6 +1246,7 @@ export function createWorkspaceStore(
   }
 
   function selectThread(threadId: string | null): void {
+    pendingThreadSelection = null;
     batch(() => {
       setState("selectedThreadId", threadId);
       setState("selectedArenaId", null);
@@ -1254,6 +1258,7 @@ export function createWorkspaceStore(
   }
 
   function selectProject(projectId: string): void {
+    pendingThreadSelection = null;
     batch(() => {
       setState("projectId", projectId);
       const nextThread = pickDefaultThreadId(projectId, state.threads, null);
@@ -1263,7 +1268,11 @@ export function createWorkspaceStore(
   }
 
   function selectProjectThread(projectId: string, threadId: string): void {
-    if (state.projectId === projectId && state.threads[threadId]) {
+    if (
+      state.projectId === projectId &&
+      state.loadedProjectId === projectId &&
+      state.threads[threadId]?.projectId === projectId
+    ) {
       pendingThreadSelection = null;
       selectThread(threadId);
       return;

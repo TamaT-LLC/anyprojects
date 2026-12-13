@@ -249,7 +249,16 @@ export function App() {
 
   const handleSelectProjectThread = (projectId: string, threadId: string) => {
     if (store.state.projectId === projectId) {
-      store.selectThread(threadId);
+      if (
+        store.state.loadedProjectId === projectId &&
+        store.state.threads[threadId]?.projectId === projectId
+      ) {
+        store.selectThread(threadId);
+      } else {
+        // Snapshot for this project is still in flight or thread was picked from summary:
+        // overwrite any pending thread selection with this latest choice.
+        store.selectProjectThread(projectId, threadId);
+      }
       return;
     }
     store.selectProjectThread(projectId, threadId);
@@ -597,6 +606,7 @@ export function App() {
         connectionStatus={wsClient.status()}
         projects={projectsList()}
         activeProjectId={store.state.projectId}
+        loadedProjectId={store.state.loadedProjectId}
         threads={projectThreads()}
         threadsById={store.state.threads}
         threadSummaries={store.state.threadSummaries}

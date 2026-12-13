@@ -189,4 +189,110 @@ describe("Cross-project threadSummaries snapshots & WS push", () => {
       client.close();
     }
   });
+
+  it("complements zero-delta reconnect with fresh cross-project threadSummaries without bumping project seq", async () => {
+    const baseDir = makeTempDir("anyprojects-sidebar-reconnect-");
+    const repoA = createTempGitRepo(baseDir, "repo-a");
+    const repoB = createTempGitRepo(baseDir, "repo-b");
+
+    const server = await startAnyProjectsServer({
+      dataDir: join(baseDir, "data"),
+      port: 0,
+      enableControlSocket: false,
+      scanThreadMarkersOnStartup: false,
+    });
+    activeServers.push(server);
+
+    const setupClient = await WsTestClient.connect(server.wsUrl);
+    let seqA = 0;
+    try {
+      setupClient.send({ t: "subscribe", projectId: "", liveThreads: [] });
+      await setupClient.waitFor((f) => f.t === "snapshot");
+
+      setupClient.send({
+        t: "command",
+        commandId: "cmd-a",
+        payload: {
+          type: "CreateProject",
+          projectId: "proj-a",
+          repoId: "repo-a",
+          primaryThreadId: "coord-a",
+          name: "Project A",
+          rootPath: repoA,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await setupClient.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-a");
+
+      setupClient.send({
+        t: "command",
+        commandId: "cmd-b",
+        payload: {
+          type: "CreateProject",
+          projectId: "proj-b",
+          repoId: "repo-b",
+          primaryThreadId: "coord-b",
+          name: "Project B",
+          rootPath: repoB,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "grok",
+        },
+      });
+      await setupClient.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-b");
+      seqA = server.mainDb.readLatestSeq("proj-a");
+    } finally {
+      setupClient.close();
+    }
+
+    // While client A is disconnected, another client updates proj-b
+    const remoteClient = await WsTestClient.connect(server.wsUrl);
+    try {
+      remoteClient.send({ t: "subscribe", projectId: "proj-b", liveThreads: [] });
+      await remoteClient.waitFor((f) => f.t === "snapshot" && f.state.projectId === "proj-b");
+      remoteClient.send({
+        t: "command",
+        commandId: "cmd-b-worker",
+        payload: {
+          type: "CreateThread",
+          projectId: "proj-b",
+          threadId: "worker-b-reconnect",
+          title: "Completed Offline Worker",
+          role: "worker",
+          origin: "spawned",
+          preferredEngine: "grok",
+          createWorktree: false,
+        },
+      });
+      await remoteClient.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-b-worker");
+    } finally {
+      remoteClient.close();
+    }
+
+    // Reconnect client viewing proj-a with matching lastSeq & server epoch -> empty delta catch-up
+    const reconnectClient = await WsTestClient.connect(server.wsUrl);
+    try {
+      reconnectClient.send({
+        t: "subscribe",
+        projectId: "proj-a",
+        liveThreads: ["coord-a"],
+        epoch: server.epoch,
+        lastSeq: seqA,
+      });
+      const summaryFrame = await reconnectClient.waitFor(
+        (f) =>
+          f.t === "threadSummaries" &&
+          f.summaries.some((entry) => entry.id === "worker-b-reconnect"),
+      );
+      expect(summaryFrame.t).toBe("threadSummaries");
+      if (summaryFrame.t === "threadSummaries") {
+        expect(summaryFrame.projects?.some((p) => p.id === "proj-b")).toBe(true);
+      }
+      expect(server.mainDb.readLatestSeq("proj-a")).toBe(seqA);
+    } finally {
+      reconnectClient.close();
+    }
+  });
 });

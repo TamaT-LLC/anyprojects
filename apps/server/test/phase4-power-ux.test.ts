@@ -5151,7 +5151,9 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
             });
             wsClient?.once("error", reject);
           });
-          expect(receivedFrames).toHaveLength(0);
+          expect(receivedFrames.filter((f) => f.t === "delta" || f.t === "snapshot")).toHaveLength(
+            0,
+          );
 
           await h.queue.enqueue({
             source: "runtime",
@@ -5167,13 +5169,16 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
           });
 
           const waitDeadline = Date.now() + 2_000;
-          while (Date.now() < waitDeadline && receivedFrames.length === 0) {
+          while (Date.now() < waitDeadline && !receivedFrames.some((f) => f.t === "delta")) {
             await new Promise((resolve) => setTimeout(resolve, 5));
           }
-          expect(receivedFrames[0]?.t).toBe("delta");
-          if (receivedFrames[0]?.t === "delta") {
-            expect(receivedFrames[0].prevSeq).toBe(latestBeforeReconnect);
-            expect(receivedFrames[0].prevSeq).toBeGreaterThan(0);
+          const deltaFrame = receivedFrames.find(
+            (f): f is Extract<ServerFrame, { t: "delta" }> => f.t === "delta",
+          );
+          expect(deltaFrame).toBeDefined();
+          if (deltaFrame) {
+            expect(deltaFrame.prevSeq).toBe(latestBeforeReconnect);
+            expect(deltaFrame.prevSeq).toBeGreaterThan(0);
           }
         } finally {
           wsClient?.close();
