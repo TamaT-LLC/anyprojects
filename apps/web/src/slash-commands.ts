@@ -561,11 +561,23 @@ export function getLiveSlashValidationError(input: string): string | null {
     return null;
   }
   const parsed = parseSlashCommand(trimmed);
-  if (parsed.kind !== "error") {
-    return null;
+  if (parsed.kind === "error" && !/^Usage:/i.test(parsed.message)) {
+    return parsed.message;
   }
-  if (/^Usage:/i.test(parsed.message)) {
-    return null;
+  if (matched.hint.command === "/arena") {
+    const enginesTok = readNextToken(trimmed, matched.token.length);
+    if (enginesTok) {
+      const seen = new Set<EngineId>();
+      for (const rawPart of enginesTok.token.split(",")) {
+        const normalized = normalizeEngineToken(rawPart);
+        if (normalized) {
+          if (seen.has(normalized)) {
+            return `Duplicate engine "${normalized}" in /arena list. Use distinct engines (e.g. /arena claude,codex <prompt>).`;
+          }
+          seen.add(normalized);
+        }
+      }
+    }
   }
-  return parsed.message;
+  return null;
 }

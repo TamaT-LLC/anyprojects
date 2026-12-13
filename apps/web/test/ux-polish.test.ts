@@ -624,6 +624,12 @@ describe("Astra UX polish regression guards", () => {
     expect(getLiveSlashValidationError("/arena claude,claude 比較")).toMatch(
       /between 2 and 4 distinct engines/i,
     );
+    expect(getLiveSlashValidationError("/arena claude,codex,claude Compare")).toMatch(
+      /Duplicate engine "claude"/i,
+    );
+    expect(getLiveSlashValidationError("/arena agy,antigravity,claude Compare")).toMatch(
+      /Duplicate engine "antigravity"/i,
+    );
     expect(getLiveSlashValidationError("/btw --unknown-flag test")).toMatch(/Unknown option/i);
     expect(getLiveSlashValidationError("/as 質問")).toBeNull();
   });

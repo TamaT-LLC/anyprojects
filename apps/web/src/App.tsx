@@ -639,10 +639,6 @@ export function App() {
     return repos.find((r) => r.isPrimary) ?? repos[0];
   });
 
-  const hasUnsavedPrDraft = createMemo(() =>
-    isPrDraftDirty(currentPrDraft(), primaryRepository()?.defaultBaseBranch ?? "main"),
-  );
-
   const projectThreads = createMemo(() => {
     const pid = store.state.projectId;
     return Object.values(store.state.threads)
@@ -676,6 +672,13 @@ export function App() {
     const tid = store.state.selectedThreadId;
     return tid ? store.state.worktrees[tid] : undefined;
   });
+
+  const hasUnsavedPrDraft = createMemo(() =>
+    isPrDraftDirty(
+      currentPrDraft(),
+      selectedWorktree()?.baseBranch ?? primaryRepository()?.defaultBaseBranch ?? "main",
+    ),
+  );
 
   const selectedDiff = createMemo(() => {
     const tid = store.state.selectedThreadId;
