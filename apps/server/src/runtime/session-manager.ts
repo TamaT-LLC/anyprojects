@@ -4200,12 +4200,21 @@ export class SessionManager {
             timeoutMs: this.initTimeoutMs,
           });
           if (switchRes.applied && !switchRes.requiresRespawn) {
-            existing.model = desiredModel;
-            existing.effort = desiredEffort;
-            this.mainDb.updateEngineSessionSync(existing.engineSessionId, {
-              model: desiredModel,
-            });
-            existing.persistedModel = desiredModel;
+            const appliedConfig = resolveAppliedRuntimeConfig(
+              switchRes,
+              desiredModel,
+              desiredEffort,
+              existing.model,
+              existing.effort,
+            );
+            existing.model = appliedConfig.model;
+            existing.effort = appliedConfig.effort;
+            if (existing.persistedModel !== appliedConfig.model) {
+              this.mainDb.updateEngineSessionSync(existing.engineSessionId, {
+                model: appliedConfig.model,
+              });
+              existing.persistedModel = appliedConfig.model;
+            }
             return existing;
           }
         }

@@ -1714,6 +1714,32 @@ rl.on("line", (line) => {
     });
     expect(await waitTurnSettled("t-mp-3")).toBe("completed");
     expect(server.mainDb.getLatestEngineSession("coord-mp")?.model).toBe("claude-sonnet-4-6");
+
+    // Effort-only switch (model: null, effort: "high") on reused runtime session must preserve existing model
+    await server.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "SwitchEngine",
+        projectId: "proj-mp",
+        threadId: "coord-mp",
+        engine: "claude",
+        model: null,
+        effort: "high",
+      },
+    });
+    await server.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "SendPrompt",
+        projectId: "proj-mp",
+        threadId: "coord-mp",
+        turnId: "t-mp-4",
+        userMessageId: "m-mp-4",
+        text: "turn 4 effort-only switch preserves model",
+      },
+    });
+    expect(await waitTurnSettled("t-mp-4")).toBe("completed");
+    expect(server.mainDb.getLatestEngineSession("coord-mp")?.model).toBe("claude-sonnet-4-6");
   }, 15_000);
 
   it("preserves fallbackModel when desiredModel is null during effort-only switch", async () => {
