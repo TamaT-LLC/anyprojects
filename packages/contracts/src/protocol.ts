@@ -1,4 +1,5 @@
 import type { ClientCommandPayload } from "./commands.js";
+import type { DaemonStatusSnapshot } from "./daemon.js";
 import type {
   ArenaGroup,
   BtwChipItem,
@@ -25,6 +26,14 @@ import type {
   Turn,
 } from "./domain.js";
 import type { EngineId } from "./engines.js";
+import type { SystemEvent } from "./events.js";
+import type {
+  IssuedDeviceToken,
+  PairedDeviceRecord,
+  RemoteAuthContext,
+  TailscaleStatus,
+} from "./remote.js";
+import type { SubscriptionRecord } from "./subscriptions.js";
 
 export type ProjectionOp =
   | { readonly op: "message.started"; readonly item: MessageItem }
@@ -88,7 +97,9 @@ export type ProjectionOp =
     }
   | { readonly op: "arena.upserted"; readonly arena: ArenaGroup }
   | { readonly op: "circuit.updated"; readonly circuit: EngineCircuitStatus }
-  | { readonly op: "failover.upserted"; readonly suggestion: FailoverSuggestion };
+  | { readonly op: "failover.upserted"; readonly suggestion: FailoverSuggestion }
+  | { readonly op: "subscription.upserted"; readonly subscription: SubscriptionRecord }
+  | { readonly op: "subscription.removed"; readonly subscriptionId: string };
 
 export type McpUdsMethod = "initialize" | "tools/list" | "tools/call";
 
@@ -140,6 +151,14 @@ export interface WorkspaceProjectionSnapshot {
   readonly arenas?: Readonly<Record<string, ArenaGroup>>;
   readonly engineCircuits?: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
   readonly failoverSuggestions?: Readonly<Record<string, FailoverSuggestion>>;
+  /** Phase 5: subscriptions of `projectId`, keyed by subscription id. */
+  readonly subscriptions?: Readonly<Record<string, SubscriptionRecord>>;
+  /** Phase 5 (daemon-wide): paired remote devices keyed by device id. Never includes tokens. */
+  readonly pairedDevices?: Readonly<Record<string, PairedDeviceRecord>>;
+  readonly tailscaleStatus?: TailscaleStatus | null;
+  readonly daemonStatus?: DaemonStatusSnapshot | null;
+  /** How THIS connection is authenticated; omitted = local (Phase 1-4 behavior). */
+  readonly authContext?: RemoteAuthContext;
 }
 
 export type ServerFrame =
@@ -192,6 +211,17 @@ export type ServerFrame =
       readonly t: "threadSummaries";
       readonly summaries: readonly ProjectThreadSummary[];
       readonly projects?: readonly Project[];
+    }
+  | {
+      /** Daemon-wide event broadcast; independent of project `seq` gap detection. */
+      readonly t: "system";
+      readonly event: SystemEvent;
+    }
+  | {
+      /** Sent ONLY to the client that issued `IssueDeviceToken`, before its `command.ack`. */
+      readonly t: "device.tokenIssued";
+      readonly commandId: string;
+      readonly issued: IssuedDeviceToken;
     };
 
 export type ClientFrame =

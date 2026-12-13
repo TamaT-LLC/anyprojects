@@ -1,0 +1,141 @@
+import { describe, expect, it } from "vitest";
+import {
+  BoundedIdSet,
+  buildNativeNotificationSpec,
+  type NativeNotificationSpec,
+  type NotificationHost,
+  type NotificationNavigationTarget,
+  NotificationRouter,
+} from "./notifications.js";
+import { makeEvent } from "./test-fixtures.js";
+
+function createHost(supported = true) {
+  const shown: { spec: NativeNotificationSpec; onClick: () => void }[] = [];
+  const host: NotificationHost = {
+    isSupported: () => supported,
+    show: (spec, handlers) => {
+      shown.push({ spec, onClick: handlers.onClick });
+    },
+  };
+  return { host, shown };
+}
+
+describe("buildNativeNotificationSpec", () => {
+  it("highlights untrusted approvals as critical", () => {
+    const spec = buildNativeNotificationSpec(
+      makeEvent({ id: "u1", kind: "untrusted_approval", title: "PR #12 asks to run tests" }),
+    );
+    expect(spec).toMatchObject({
+      title: "Untrusted Approval Required",
+      subtitle: "PR #12 asks to run tests",
+      urgency: "critical",
+      silent: false,
+    });
+  });
+
+  it("keeps worker_finished quiet and uses the event title", () => {
+    const spec = buildNativeNotificationSpec(
+      makeEvent({ id: "w1", kind: "worker_finished", title: "Worker A finished" }),
+    );
+    expect(spec).toMatchObject({ title: "Worker A finished", urgency: "low", silent: true });
+    expect(spec).not.toHaveProperty("subtitle");
+  });
+
+  it("maps every kind", () => {
+    for (const kind of [
+      "permission_requested",
+      "worker_failed",
+      "conflict_detected",
+      "drain_ready",
+    ] as const) {
+      expect(buildNativeNotificationSpec(makeEvent({ id: kind, kind })).kind).toBe(kind);
+    }
+  });
+});
+
+describe("BoundedIdSet", () => {
+  it("evicts the oldest ids beyond capacity", () => {
+    const set = new BoundedIdSet(2);
+    expect(set.add("a")).toBe(true);
+    expect(set.add("a")).toBe(false);
+    set.add("b");
+    set.add("c");
+    expect(set.size).toBe(2);
+    expect(set.has("a")).toBe(false);
+    expect(set.has("c")).toBe(true);
+    expect(() => new BoundedIdSet(0)).toThrow(RangeError);
+  });
+});
+
+describe("NotificationRouter", () => {
+  it("deduplicates by event id across push and poll", () => {
+    const { host, shown } = createHost();
+    const router = new NotificationRouter({ host, onNavigate: () => undefined });
+    const event = makeEvent({ id: "e1" });
+    expect(router.route(event)).toBe("shown");
+    expect(router.route(event)).toBe("duplicate");
+    expect(router.routeBatch([event, makeEvent({ id: "e2" })], "e2")).toEqual([
+      "duplicate",
+      "shown",
+    ]);
+    expect(shown.map((entry) => entry.spec.id)).toEqual(["e1", "e2"]);
+    expect(router.lastEventId).toBe("e2");
+  });
+
+  it("forgets old ids once the bounded memory is full", () => {
+    const { host } = createHost();
+    const router = new NotificationRouter({ host, onNavigate: () => undefined, dedupCapacity: 2 });
+    router.route(makeEvent({ id: "a" }));
+    router.route(makeEvent({ id: "b" }));
+    router.route(makeEvent({ id: "c" }));
+    expect(router.route(makeEvent({ id: "a" }))).toBe("shown");
+    expect(router.route(makeEvent({ id: "c" }))).toBe("duplicate");
+  });
+
+  it("routes clicks to the event's project and thread", () => {
+    const { host, shown } = createHost();
+    const targets: NotificationNavigationTarget[] = [];
+    const router = new NotificationRouter({ host, onNavigate: (target) => targets.push(target) });
+    router.route(
+      makeEvent({ id: "x", kind: "untrusted_approval", projectId: "p9", threadId: "t9" }),
+    );
+    router.route({
+      id: "d",
+      kind: "drain_ready",
+      projectId: null,
+      title: "Ready to Install Update",
+      body: "All turns finished",
+      createdAt: 1_700_000_000_000,
+    });
+    for (const entry of shown) {
+      entry.onClick();
+    }
+    expect(targets).toEqual([
+      { eventId: "x", kind: "untrusted_approval", projectId: "p9", threadId: "t9" },
+      { eventId: "d", kind: "drain_ready", projectId: null, threadId: null },
+    ]);
+  });
+
+  it("honours per-kind opt-out and unsupported hosts without re-showing later", () => {
+    const { host, shown } = createHost(false);
+    const router = new NotificationRouter({
+      host,
+      onNavigate: () => undefined,
+      isKindEnabled: (kind) => kind !== "worker_finished",
+    });
+    expect(router.route(makeEvent({ id: "f", kind: "worker_finished" }))).toBe("disabled");
+    expect(router.route(makeEvent({ id: "p" }))).toBe("unsupported");
+    expect(router.route(makeEvent({ id: "p" }))).toBe("duplicate");
+    expect(shown).toHaveLength(0);
+  });
+
+  it("primes a backlog without showing it", () => {
+    const { host, shown } = createHost();
+    const router = new NotificationRouter({ host, onNavigate: () => undefined });
+    router.prime([makeEvent({ id: "old1" }), makeEvent({ id: "old2" })], "old2");
+    expect(router.lastEventId).toBe("old2");
+    expect(router.route(makeEvent({ id: "old1" }))).toBe("duplicate");
+    expect(router.route(makeEvent({ id: "new" }))).toBe("shown");
+    expect(shown).toHaveLength(1);
+  });
+});

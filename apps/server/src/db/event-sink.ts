@@ -8,6 +8,7 @@ import {
   type OutboxEffect,
   type Permission,
   type ProjectionOp,
+  type SubscriptionRecord,
   type Thread,
   type ThreadStatus,
   type ToolCallItem,
@@ -16,6 +17,7 @@ import {
 } from "@anyprojects/contracts";
 import type Database from "better-sqlite3";
 import type { MainDb, StoredEventRow } from "./main-db.js";
+import { mapPermissionPhase5Fields } from "./phase5-rows.js";
 
 export interface EventUpcaster<TIn = unknown, TOut = unknown> {
   readonly eventType: string;
@@ -306,8 +308,8 @@ export class EventSink {
     );
     this.stmtInsertInboxItem = w.prepare(
       `INSERT OR REPLACE INTO coordinator_inbox
-         (id, thread_id, kind, ref_id, ref_rev, wakes, trust_level, status, delivered_turn_id, created_seq)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, thread_id, kind, ref_id, ref_rev, wakes, trust_level, status, delivered_turn_id, created_seq, summary)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtSupersedeInboxItem = w.prepare(
       `UPDATE coordinator_inbox SET status = 'superseded' WHERE id = ?`,
@@ -377,8 +379,9 @@ export class EventSink {
     this.stmtInsertPermission = w.prepare(
       `INSERT INTO permissions
          (id, thread_id, turn_id, engine_generation, acp_request_id,
-          tool_name, tool_kind, input_summary, status, created_at, resolved_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          tool_name, tool_kind, input_summary, status, created_at, resolved_at,
+          trust_level, origin, subscription_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtUpdatePermissionStatus = w.prepare(
       `UPDATE permissions SET status = ?, resolved_at = ? WHERE id = ?`,
@@ -705,6 +708,11 @@ export class EventSink {
       status: row.status as Permission["status"],
       createdAt: Number(row.created_at),
       resolvedAt: (row.resolved_at as number | null) ?? null,
+      ...mapPermissionPhase5Fields({
+        trust_level: (row.trust_level as string | null | undefined) ?? null,
+        origin: (row.origin as string | null | undefined) ?? null,
+        subscription_id: (row.subscription_id as string | null | undefined) ?? null,
+      }),
     };
   }
 
@@ -994,6 +1002,9 @@ export class EventSink {
           permission.status,
           permission.createdAt,
           permission.resolvedAt,
+          permission.trustLevel ?? null,
+          permission.origin ?? null,
+          permission.subscriptionId ?? null,
         );
         ops.push({ op: "permission.upserted", permission });
         break;
@@ -1221,6 +1232,7 @@ export class EventSink {
           item.status,
           item.deliveredTurnId,
           item.createdSeq > 0 ? item.createdSeq : eventSeq,
+          item.summary ?? null,
         );
         ops.push({ op: "inbox.summaryUpdated", threadId: item.threadId, pendingCount });
         break;
@@ -1406,7 +1418,88 @@ export class EventSink {
         }
         break;
       }
+
+      case "SubscriptionCreated":
+      case "SubscriptionUpdated": {
+        const { subscription } = event.payload;
+        this.upsertSubscriptionRow(subscription);
+        ops.push({ op: "subscription.upserted", subscription });
+        break;
+      }
+
+      case "SubscriptionDeleted": {
+        const { subscriptionId } = event.payload;
+        this.db.writer.prepare(`DELETE FROM subscriptions WHERE id = ?`).run(subscriptionId);
+        this.db.writer
+          .prepare(`DELETE FROM subscription_trigger_dedupe WHERE subscription_id = ?`)
+          .run(subscriptionId);
+        ops.push({ op: "subscription.removed", subscriptionId });
+        break;
+      }
+
+      case "SubscriptionTriggered": {
+        const { subscription, trigger, inboxItemId } = event.payload;
+        this.upsertSubscriptionRow(subscription);
+        if (inboxItemId !== null) {
+          this.db.writer
+            .prepare(
+              `INSERT INTO subscription_trigger_dedupe
+                 (subscription_id, dedupe_key, inbox_item_id, triggered_at, event_seq)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT (subscription_id, dedupe_key) DO UPDATE SET
+                 inbox_item_id = excluded.inbox_item_id,
+                 triggered_at = excluded.triggered_at,
+                 event_seq = excluded.event_seq`,
+            )
+            .run(subscription.id, trigger.dedupeKey, inboxItemId, event.createdAt, eventSeq);
+          this.db.writer
+            .prepare(
+              `UPDATE subscriptions
+               SET dedupe_accepted_count = dedupe_accepted_count + 1
+               WHERE id = ?`,
+            )
+            .run(subscription.id);
+        }
+        ops.push({ op: "subscription.upserted", subscription });
+        break;
+      }
     }
+  }
+
+  private upsertSubscriptionRow(subscription: SubscriptionRecord): void {
+    this.db.writer
+      .prepare(
+        `INSERT INTO subscriptions
+           (id, project_id, name, source, config_json, cursor_state_json, enabled,
+            trust_level, last_triggered_at, last_error, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           project_id = excluded.project_id,
+           name = excluded.name,
+           source = excluded.source,
+           config_json = excluded.config_json,
+           cursor_state_json = excluded.cursor_state_json,
+           enabled = excluded.enabled,
+           trust_level = excluded.trust_level,
+           last_triggered_at = excluded.last_triggered_at,
+           last_error = excluded.last_error,
+           created_at = excluded.created_at,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        subscription.id,
+        subscription.projectId,
+        subscription.name,
+        subscription.source,
+        JSON.stringify(subscription.config),
+        subscription.cursorStateJson,
+        subscription.enabled ? 1 : 0,
+        subscription.trustLevel,
+        subscription.lastTriggeredAt,
+        subscription.lastError,
+        subscription.createdAt,
+        subscription.updatedAt,
+      );
   }
 
   private syncBtwChipStatusProjection(

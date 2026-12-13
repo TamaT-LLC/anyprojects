@@ -1,8 +1,13 @@
-import { execFile } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFile, spawn } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
+import {
+  CONTROL_SOCKET_FILE_NAME,
+  MCP_SOCKET_FILE_NAME,
+  resolveDaemonSocketPath,
+} from "@anyprojects/contracts";
 import { afterEach, describe, expect, it } from "vitest";
 import { validateUdsSocketPathLength } from "../src/mcp/uds-mcp-server.js";
 
@@ -34,33 +39,97 @@ describe("CLI startup failure reporting & UDS path length validation", () => {
     );
   });
 
-  it("exits non-zero with diagnostic stderr when --data-dir produces an overlong control.sock path", async () => {
+  it("starts cleanly via short fallback socket dir for a long --data-dir and reports duplicate-lock startup failures", async () => {
     if (process.platform === "win32") {
       return;
     }
     const baseDir = mkdtempSync(join(tmpdir(), "anyp-cli-uds-"));
     tempDirs.push(baseDir);
     const longDataDir = join(baseDir, "very-long-directory-segment-".repeat(4));
+    const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+    const expectedControl = resolveDaemonSocketPath({
+      dataDir: longDataDir,
+      fileName: CONTROL_SOCKET_FILE_NAME,
+      platform: process.platform,
+      ...(uid !== undefined ? { uid } : {}),
+    });
+    const expectedMcp = resolveDaemonSocketPath({
+      dataDir: longDataDir,
+      fileName: MCP_SOCKET_FILE_NAME,
+      platform: process.platform,
+      ...(uid !== undefined ? { uid } : {}),
+    });
+    tempDirs.push(expectedControl.socketDir);
 
     const tsxBin = resolve(import.meta.dirname, "../node_modules/.bin/tsx");
     const cliEntry = resolve(import.meta.dirname, "../src/cli.ts");
 
-    let exitCode: number | string | undefined;
+    const child = spawn(tsxBin, [cliEntry, "--port", "0", "--data-dir", longDataDir], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
     let stderr = "";
-    try {
-      await execFileAsync(tsxBin, [cliEntry, "--port", "0", "--data-dir", longDataDir], {
-        timeout: 15_000,
-      });
-      exitCode = 0;
-    } catch (err) {
-      const execErr = err as { code?: number | string; stderr?: string };
-      exitCode = execErr.code;
-      stderr = execErr.stderr ?? "";
-    }
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8");
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
 
-    expect(exitCode).toBe(1);
-    expect(stderr).toMatch(/fatal startup error/i);
-    expect(stderr).toMatch(/sun_path limit/i);
-    expect(stderr).toMatch(/--data-dir/i);
+    try {
+      await new Promise<void>((resolveReady, rejectReady) => {
+        const timer = setTimeout(() => {
+          rejectReady(
+            new Error(`Timed out waiting for CLI startup. stdout=${stdout} stderr=${stderr}`),
+          );
+        }, 12_000);
+        const check = () => {
+          if (stdout.includes("[anyprojects] listening on")) {
+            clearTimeout(timer);
+            resolveReady();
+          }
+        };
+        child.stdout?.on("data", check);
+        child.once("exit", (code) => {
+          clearTimeout(timer);
+          rejectReady(new Error(`CLI exited early (${code}): ${stderr}`));
+        });
+      });
+
+      expect(existsSync(expectedControl.socketPath)).toBe(true);
+      expect(existsSync(expectedMcp.socketPath)).toBe(true);
+
+      // Second instance against the same --data-dir fails cleanly with exit 1
+      let dupCode: number | string | undefined;
+      let dupStderr = "";
+      try {
+        await execFileAsync(tsxBin, [cliEntry, "--port", "0", "--data-dir", longDataDir], {
+          timeout: 12_000,
+        });
+        dupCode = 0;
+      } catch (err) {
+        const execErr = err as { code?: number | string; stderr?: string };
+        dupCode = execErr.code;
+        dupStderr = execErr.stderr ?? "";
+      }
+      expect(dupCode).toBe(1);
+      expect(dupStderr).toMatch(/already holds/i);
+    } finally {
+      child.kill("SIGTERM");
+      await new Promise<void>((resolveExit) => {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          resolveExit();
+          return;
+        }
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL");
+          resolveExit();
+        }, 5_000);
+        child.once("exit", () => {
+          clearTimeout(timer);
+          resolveExit();
+        });
+      });
+    }
   });
 });

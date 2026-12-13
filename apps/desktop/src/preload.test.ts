@@ -1,0 +1,107 @@
+import { describe, expect, it } from "vitest";
+import {
+  type ContextBridgeLike,
+  createDesktopBridge,
+  DESKTOP_BRIDGE_GLOBAL,
+  DESKTOP_IPC_CHANNELS,
+  type DesktopNavigateRequest,
+  type DesktopStatusPayload,
+  exposeDesktopBridge,
+  type IpcRendererLike,
+} from "./preload.js";
+import { makeStatus } from "./test-fixtures.js";
+
+function createFakeIpc() {
+  const invoked: { channel: string; args: unknown[] }[] = [];
+  const listeners = new Map<string, Set<(event: unknown, payload: unknown) => void>>();
+  let nextResult: unknown = { ok: true };
+
+  const ipc: IpcRendererLike = {
+    async invoke(channel, ...args) {
+      invoked.push({ channel, args });
+      return nextResult;
+    },
+    on(channel, listener) {
+      let set = listeners.get(channel);
+      if (!set) {
+        set = new Set();
+        listeners.set(channel, set);
+      }
+      set.add(listener);
+    },
+    removeListener(channel, listener) {
+      listeners.get(channel)?.delete(listener);
+    },
+  };
+
+  return {
+    ipc,
+    invoked,
+    listeners,
+    setNextResult(value: unknown) {
+      nextResult = value;
+    },
+    emit(channel: string, payload: unknown) {
+      for (const listener of listeners.get(channel) ?? []) {
+        listener({}, payload);
+      }
+    },
+  };
+}
+
+describe("preload desktop bridge", () => {
+  it("forwards typed IPC invocations and event subscriptions", async () => {
+    const fake = createFakeIpc();
+    const bridge = createDesktopBridge(fake.ipc);
+
+    const statusPayload: DesktopStatusPayload = {
+      daemon: makeStatus({ activeWorkerCount: 2 }),
+      online: true,
+      update: { kind: "available", version: "2.0.0" },
+    };
+    fake.setNextResult(statusPayload);
+    await expect(bridge.getStatus()).resolves.toEqual(statusPayload);
+
+    fake.setNextResult({ ok: true });
+    await expect(bridge.drainAndInstallUpdate()).resolves.toEqual({ ok: true });
+    await expect(bridge.cancelDrain()).resolves.toEqual({ ok: true });
+    await expect(bridge.forceInterruptAndDrain("manual")).resolves.toEqual({ ok: true });
+
+    expect(fake.invoked).toEqual([
+      { channel: DESKTOP_IPC_CHANNELS.getStatus, args: [] },
+      { channel: DESKTOP_IPC_CHANNELS.drainAndInstallUpdate, args: [] },
+      { channel: DESKTOP_IPC_CHANNELS.cancelDrain, args: [] },
+      { channel: DESKTOP_IPC_CHANNELS.forceInterruptAndDrain, args: ["manual"] },
+    ]);
+
+    const statuses: DesktopStatusPayload[] = [];
+    const navigates: DesktopNavigateRequest[] = [];
+    const stopStatus = bridge.onStatus((payload) => statuses.push(payload));
+    const stopNavigate = bridge.onNavigate((payload) => navigates.push(payload));
+
+    const nav: DesktopNavigateRequest = { projectId: "p1", threadId: "t1", notificationId: "n1" };
+    fake.emit(DESKTOP_IPC_CHANNELS.status, statusPayload);
+    fake.emit(DESKTOP_IPC_CHANNELS.navigate, nav);
+    stopStatus();
+    stopNavigate();
+    fake.emit(DESKTOP_IPC_CHANNELS.status, statusPayload);
+    fake.emit(DESKTOP_IPC_CHANNELS.navigate, nav);
+
+    expect(statuses).toEqual([statusPayload]);
+    expect(navigates).toEqual([nav]);
+    expect(fake.listeners.get(DESKTOP_IPC_CHANNELS.status)?.size).toBe(0);
+    expect(fake.listeners.get(DESKTOP_IPC_CHANNELS.navigate)?.size).toBe(0);
+  });
+
+  it("exposes the bridge on the configured global key", () => {
+    const fake = createFakeIpc();
+    const exposed = new Map<string, unknown>();
+    const contextBridge: ContextBridgeLike = {
+      exposeInMainWorld(key, api) {
+        exposed.set(key, api);
+      },
+    };
+    const bridge = exposeDesktopBridge(contextBridge, fake.ipc);
+    expect(exposed.get(DESKTOP_BRIDGE_GLOBAL)).toBe(bridge);
+  });
+});

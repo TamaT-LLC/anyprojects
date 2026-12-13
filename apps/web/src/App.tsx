@@ -1,11 +1,12 @@
-import type {
-  EngineId,
-  PermissionDecision,
-  SharedContextDocName,
-  SharedContextEntryDocName,
-  SharedContextSection,
-  TaskStatus,
-  Turn,
+import {
+  canDaemonAcceptNewTurns,
+  type EngineId,
+  type PermissionDecision,
+  type SharedContextDocName,
+  type SharedContextEntryDocName,
+  type SharedContextSection,
+  type TaskStatus,
+  type Turn,
 } from "@anyprojects/contracts";
 import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js";
 import { type ArenaAdoptionStrategy, ArenaSplitView } from "./components/ArenaSplitView.js";
@@ -31,6 +32,8 @@ import {
   LeftSidebar,
   type ProjectCreateResetSignal,
 } from "./components/LeftSidebar.js";
+import type { IssueDeviceTokenFormInput } from "./components/RemoteAccessPanel.js";
+import { RemotePairingGate } from "./components/RemotePairingGate.js";
 import {
   type ProjectSettingsUpdateInput,
   RightInspector,
@@ -54,7 +57,14 @@ import {
   shouldClearContextEntryDraftOnAck,
   shouldClearGoalDraftOnAck,
 } from "./components/SharedContextPanel.js";
+import type { CreateSubscriptionInput } from "./components/SubscriptionsPanel.js";
+import { SystemStatusBar } from "./components/SystemStatusBar.js";
 import type { TaskBoardViewMode } from "./components/TaskBoard.js";
+import {
+  formatConnectionModeLabel,
+  isRemoteSupervisorContext,
+  type RemoteAuthState,
+} from "./remote-auth.js";
 import { createWorkspaceStore } from "./store.js";
 import { loadPersistedUiSession, savePersistedUiSession } from "./ui-session-storage.js";
 import { createWorkspaceWsClient, type WorkspaceWsClient } from "./ws-client.js";
@@ -63,6 +73,25 @@ export const COORDINATOR_TASK_DISPATCH_TEMPLATE = "Create and dispatch a tracked
 
 export function resolveCoordinatorTaskDraft(existingDraft: string): string {
   return existingDraft.trim().length > 0 ? existingDraft : COORDINATOR_TASK_DISPATCH_TEMPLATE;
+}
+
+export const SUPERVISOR_COMPOSER_BLOCKED_REASON =
+  "Remote Supervisor mode: read & approve/deny only. Sending prompts requires a Full-scope pairing token.";
+
+export const DRAINING_COMPOSER_BLOCKED_REASON =
+  "Daemon is draining for an update: new turns are paused until it restarts or the drain is cancelled.";
+
+export function resolveComposerBlockedReason(input: {
+  readonly canSendPrompt: boolean;
+  readonly daemonAcceptsTurns: boolean;
+}): string | null {
+  if (!input.canSendPrompt) {
+    return SUPERVISOR_COMPOSER_BLOCKED_REASON;
+  }
+  if (!input.daemonAcceptsTurns) {
+    return DRAINING_COMPOSER_BLOCKED_REASON;
+  }
+  return null;
 }
 
 export function App() {
@@ -763,6 +792,97 @@ export function App() {
 
   const isConnected = () => wsClient?.status() === "connected";
 
+  // --- Phase 5: remote auth / supervisor scope / subscriptions / daemon drain ---
+  const authState = (): RemoteAuthState => wsClient?.authState() ?? "ok";
+  const pendingAuthGate = createMemo((): Exclude<RemoteAuthState, "ok"> | null => {
+    const current = authState();
+    return current === "ok" ? null : current;
+  });
+  const authContext = () => store.state.authContext;
+  const connectionModeLabel = createMemo(() => formatConnectionModeLabel(authContext()));
+  const isRemoteSupervisor = createMemo(() => isRemoteSupervisorContext(authContext()));
+  const remoteDeviceName = createMemo(() => {
+    const ctx = authContext();
+    return ctx.mode === "remote" ? ctx.deviceName : null;
+  });
+  const isDraining = createMemo(() => store.state.daemonStatus?.phase === "draining");
+  const daemonAcceptsTurns = createMemo(() => {
+    const status = store.state.daemonStatus;
+    return !status || canDaemonAcceptNewTurns(status.phase);
+  });
+  const composerBlockedReason = createMemo(() =>
+    resolveComposerBlockedReason({
+      canSendPrompt: store.isCommandAllowed("SendPrompt"),
+      daemonAcceptsTurns: daemonAcceptsTurns(),
+    }),
+  );
+  const canControlThread = createMemo(() => store.isCommandAllowed("SwitchEngine"));
+  const projectSubscriptions = createMemo(() => {
+    const pid = store.state.projectId;
+    return Object.values(store.state.subscriptions)
+      .filter((sub) => pid === "" || sub.projectId === pid)
+      .sort((a, b) => a.createdAt - b.createdAt);
+  });
+  const pairedDevicesList = createMemo(() => Object.values(store.state.pairedDevices));
+
+  const handleCreateSubscription = (input: CreateSubscriptionInput): boolean => {
+    const projectId = store.state.projectId;
+    if (!projectId) {
+      return false;
+    }
+    const res = wsClient?.createSubscription({
+      projectId,
+      name: input.name,
+      config: input.config,
+      enabled: input.enabled,
+    });
+    return res?.sent ?? false;
+  };
+
+  const handleToggleSubscription = (subscriptionId: string, enabled: boolean) => {
+    const projectId = store.state.projectId;
+    if (!projectId) {
+      return;
+    }
+    wsClient?.updateSubscription({ projectId, subscriptionId, enabled });
+  };
+
+  const handlePollSubscription = (subscriptionId: string) => {
+    const projectId = store.state.projectId;
+    if (!projectId) {
+      return;
+    }
+    wsClient?.triggerSubscriptionPoll({ projectId, subscriptionId });
+  };
+
+  const handleDeleteSubscription = (subscriptionId: string) => {
+    const projectId = store.state.projectId;
+    if (!projectId) {
+      return;
+    }
+    wsClient?.deleteSubscription({ projectId, subscriptionId });
+  };
+
+  const handleBatchResolvePermissions = (
+    permissionIds: readonly string[],
+    decision: PermissionDecision,
+  ) => {
+    const projectId = store.state.projectId;
+    if (!projectId || permissionIds.length === 0) {
+      return;
+    }
+    wsClient?.batchResolvePermissions({ projectId, permissionIds, decision });
+  };
+
+  const handleIssueDeviceToken = (input: IssueDeviceTokenFormInput): boolean => {
+    const res = wsClient?.issueDeviceToken({
+      deviceName: input.deviceName,
+      scope: input.scope,
+      ttlMs: input.ttlMs,
+    });
+    return res?.sent ?? false;
+  };
+
   const handleSelectProject = (projectId: string) => {
     store.selectProject(projectId);
     const tid = store.state.selectedThreadId;
@@ -1256,186 +1376,233 @@ export function App() {
   return (
     <div
       data-pending-failover-ids={projectPendingFailoverIds()}
-      class="flex h-screen w-screen overflow-hidden bg-zinc-950 text-zinc-100"
+      class="flex h-screen w-screen flex-col overflow-hidden bg-zinc-950 text-zinc-100"
     >
-      <LeftSidebar
-        connectionStatus={wsClient.status()}
-        projects={projectsList()}
-        activeProjectId={store.state.projectId}
-        loadedProjectId={store.state.loadedProjectId}
-        threads={projectThreads()}
-        threadsById={store.state.threads}
-        threadSummaries={store.state.threadSummaries}
-        arenas={projectArenas()}
-        selectedThreadId={store.state.selectedThreadId}
-        selectedArenaId={store.state.selectedArenaId}
-        inboxPendingCount={store.state.inboxPendingCount}
-        pendingPermissionCountByThread={pendingPermissionCountByThread()}
-        conflictsByThread={store.state.conflicts}
-        worktreesByThread={store.state.worktrees}
+      <SystemStatusBar
+        isRemoteSupervisor={isRemoteSupervisor()}
+        remoteDeviceName={remoteDeviceName()}
+        daemonStatus={store.state.daemonStatus}
         isConnected={isConnected()}
-        openNewProjectTick={openNewProjectTick()}
-        projectCreateReset={projectCreateReset()}
-        onSelectProject={handleSelectProject}
-        onSelectThread={handleSelectThread}
-        onSelectProjectThread={handleSelectProjectThread}
-        onSelectPermissionTarget={handleSelectPermissionTarget}
-        onSelectArena={handleSelectArena}
-        onCancelReminder={handleCancelReminder}
-        onCreateProject={handleCreateProject}
-        onCreateThread={handleCreateThread}
-      />
-
-      <Show
-        when={selectedArena()}
-        fallback={
-          <ChatTimeline
-            projectName={activeProject()?.name}
-            projectCount={projectsList().length}
-            worktreeBranch={selectedWorktree()?.branchName ?? undefined}
-            thread={selectedThread()}
-            threads={store.state.threads}
-            activeTurn={activeTurn()}
-            itemIds={activeTimelineIds()}
-            items={store.state.items}
-            pendingMessageIds={pendingMessageIds()}
-            safeMode={store.state.safeMode}
-            engineCircuits={store.state.engineCircuits}
-            circuitNowMs={store.circuitNowMs()}
-            pendingFailovers={pendingFailovers()}
-            inboxPendingCount={store.state.inboxPendingCount}
-            autonomousPaused={store.state.autonomousPaused}
-            autonomousTurnsSinceUser={store.state.autonomousTurnsSinceUser}
-            autonomousPauseReason={store.state.autonomousPauseReason}
-            lastError={store.state.lastError}
-            isConnected={isConnected()}
-            focusComposerTick={focusComposerTick()}
-            onRequestCreateProject={() => setOpenNewProjectTick((n) => n + 1)}
-            draft={currentThreadDraft()}
-            onDraftChange={handleDraftChange}
-            modelDraftsByKey={modelDraftsByKey()}
-            onModelDraftChange={(key, next) => {
-              setModelDraftsByKey((prev) => {
-                if (next === null) {
-                  if (!(key in prev)) {
-                    return prev;
-                  }
-                  const copy = { ...prev };
-                  delete copy[key];
-                  return copy;
-                }
-                return { ...prev, [key]: next };
-              });
-            }}
-            appliedConfigByKey={appliedConfigByKey()}
-            onAppliedConfigChange={(key, next) => {
-              setAppliedConfigByKey((prev) => ({ ...prev, [key]: next }));
-            }}
-            onSendPrompt={handleSendPrompt}
-            onBtwRequested={handleBtwRequested}
-            onForkThread={handleForkThread}
-            onStartArena={handleStartArena}
-            onAcceptFailover={handleAcceptFailover}
-            onDismissFailover={handleDismissFailover}
-            onCancelTurn={handleCancelTurn}
-            onSwitchEngine={handleSwitchEngine}
-            onSelectThread={handleSelectThread}
-            onResumeAutonomousLoop={handleResumeAutonomousLoop}
-            onDismissError={() => store.clearError()}
-          />
+        canCancelDrain={store.isCommandAllowed("CancelDaemonDrain")}
+        canForceInterrupt={store.isCommandAllowed("ForceInterruptAndDrain")}
+        onCancelDrain={() => wsClient?.cancelDaemonDrain()}
+        onForceInterrupt={() =>
+          wsClient?.forceInterruptAndDrain({ reason: "Forced by user from drain banner" })
         }
-      >
-        {(arena) => (
-          <ArenaSplitView
-            arena={arena()}
-            threads={store.state.threads}
-            turns={store.state.turns}
-            diffs={store.state.diffs}
-            diffLoading={store.state.diffLoading}
-            diffError={store.state.diffError}
-            diffReceivedCount={store.state.diffReceivedCount}
-            worktrees={store.state.worktrees}
-            safeMode={store.state.safeMode}
-            lastError={store.state.lastError}
-            isConnected={isConnected()}
-            onBackToChat={handleBackToChat}
-            onSelectThread={handleSelectThread}
-            onRequestDiff={handleRequestDiffForThread}
-            onAdoptWinner={handleAdoptArenaWinner}
-            onDiscardArena={handleDiscardArena}
-            onDismissError={() => store.clearError()}
+      />
+      <div class="flex min-h-0 w-full flex-1 overflow-hidden">
+        <LeftSidebar
+          connectionStatus={wsClient.status()}
+          projects={projectsList()}
+          activeProjectId={store.state.projectId}
+          loadedProjectId={store.state.loadedProjectId}
+          threads={projectThreads()}
+          threadsById={store.state.threads}
+          threadSummaries={store.state.threadSummaries}
+          arenas={projectArenas()}
+          selectedThreadId={store.state.selectedThreadId}
+          selectedArenaId={store.state.selectedArenaId}
+          inboxPendingCount={store.state.inboxPendingCount}
+          pendingPermissionCountByThread={pendingPermissionCountByThread()}
+          conflictsByThread={store.state.conflicts}
+          worktreesByThread={store.state.worktrees}
+          isConnected={isConnected()}
+          openNewProjectTick={openNewProjectTick()}
+          projectCreateReset={projectCreateReset()}
+          onSelectProject={handleSelectProject}
+          onSelectThread={handleSelectThread}
+          onSelectProjectThread={handleSelectProjectThread}
+          onSelectPermissionTarget={handleSelectPermissionTarget}
+          onSelectArena={handleSelectArena}
+          onCancelReminder={handleCancelReminder}
+          onCreateProject={handleCreateProject}
+          onCreateThread={handleCreateThread}
+          subscriptions={projectSubscriptions()}
+          connectionModeLabel={connectionModeLabel()}
+          isDraining={isDraining()}
+          onOpenSubscriptions={() => setRightTab("subs")}
+        />
+
+        <Show
+          when={selectedArena()}
+          fallback={
+            <ChatTimeline
+              projectName={activeProject()?.name}
+              projectCount={projectsList().length}
+              worktreeBranch={selectedWorktree()?.branchName ?? undefined}
+              thread={selectedThread()}
+              threads={store.state.threads}
+              activeTurn={activeTurn()}
+              itemIds={activeTimelineIds()}
+              items={store.state.items}
+              pendingMessageIds={pendingMessageIds()}
+              safeMode={store.state.safeMode}
+              engineCircuits={store.state.engineCircuits}
+              circuitNowMs={store.circuitNowMs()}
+              pendingFailovers={pendingFailovers()}
+              inboxPendingCount={store.state.inboxPendingCount}
+              autonomousPaused={store.state.autonomousPaused}
+              autonomousTurnsSinceUser={store.state.autonomousTurnsSinceUser}
+              autonomousPauseReason={store.state.autonomousPauseReason}
+              lastError={store.state.lastError}
+              isConnected={isConnected()}
+              focusComposerTick={focusComposerTick()}
+              onRequestCreateProject={() => setOpenNewProjectTick((n) => n + 1)}
+              draft={currentThreadDraft()}
+              onDraftChange={handleDraftChange}
+              modelDraftsByKey={modelDraftsByKey()}
+              onModelDraftChange={(key, next) => {
+                setModelDraftsByKey((prev) => {
+                  if (next === null) {
+                    if (!(key in prev)) {
+                      return prev;
+                    }
+                    const copy = { ...prev };
+                    delete copy[key];
+                    return copy;
+                  }
+                  return { ...prev, [key]: next };
+                });
+              }}
+              appliedConfigByKey={appliedConfigByKey()}
+              onAppliedConfigChange={(key, next) => {
+                setAppliedConfigByKey((prev) => ({ ...prev, [key]: next }));
+              }}
+              onSendPrompt={handleSendPrompt}
+              onBtwRequested={handleBtwRequested}
+              onForkThread={handleForkThread}
+              onStartArena={handleStartArena}
+              onAcceptFailover={handleAcceptFailover}
+              onDismissFailover={handleDismissFailover}
+              onCancelTurn={handleCancelTurn}
+              onSwitchEngine={handleSwitchEngine}
+              onSelectThread={handleSelectThread}
+              onResumeAutonomousLoop={handleResumeAutonomousLoop}
+              onDismissError={() => store.clearError()}
+              canControlThread={canControlThread()}
+              composerBlockedReason={composerBlockedReason()}
+            />
+          }
+        >
+          {(arena) => (
+            <ArenaSplitView
+              arena={arena()}
+              threads={store.state.threads}
+              turns={store.state.turns}
+              diffs={store.state.diffs}
+              diffLoading={store.state.diffLoading}
+              diffError={store.state.diffError}
+              diffReceivedCount={store.state.diffReceivedCount}
+              worktrees={store.state.worktrees}
+              safeMode={store.state.safeMode}
+              lastError={store.state.lastError}
+              isConnected={isConnected()}
+              onBackToChat={handleBackToChat}
+              onSelectThread={handleSelectThread}
+              onRequestDiff={handleRequestDiffForThread}
+              onAdoptWinner={handleAdoptArenaWinner}
+              onDiscardArena={handleDiscardArena}
+              onDismissError={() => store.clearError()}
+            />
+          )}
+        </Show>
+
+        <RightInspector
+          connectionStatus={wsClient.status()}
+          reconnectAttempt={wsClient.reconnectAttempt()}
+          wsUrl={wsClient.wsUrl}
+          epoch={store.state.epoch}
+          seq={store.state.seq}
+          activeProject={activeProject()}
+          activeTurn={activeTurn()}
+          selectedThreadId={store.state.selectedThreadId}
+          threads={store.state.threads}
+          permissions={allPermissions()}
+          tasks={projectTasks()}
+          sharedContext={store.state.sharedContext}
+          engineCircuits={store.state.engineCircuits}
+          circuitNowMs={store.circuitNowMs()}
+          inboxPendingCount={store.state.inboxPendingCount}
+          autonomousPaused={store.state.autonomousPaused}
+          autonomousTurnsSinceUser={store.state.autonomousTurnsSinceUser}
+          worktree={selectedWorktree()}
+          diff={selectedDiff()}
+          diffLoading={selectedDiffLoading()}
+          conflicts={selectedConflicts()}
+          conflictsByThread={store.state.conflicts}
+          prs={selectedPrs()}
+          prsByThread={store.state.prs}
+          defaultBaseBranch={primaryRepository()?.defaultBaseBranch ?? "main"}
+          isConnected={isConnected()}
+          isCreatingPr={isCreatingPr()}
+          activeTab={rightTab()}
+          onActiveTabChange={setRightTab}
+          selectedContextDoc={selectedContextDoc()}
+          onSelectedContextDocChange={setSelectedContextDoc}
+          goalDraft={currentGoalDraft()}
+          onGoalDraftChange={handleGoalDraftChange}
+          archNewSectionDraft={currentArchNewDraft()}
+          onArchNewSectionDraftChange={handleArchNewDraftChange}
+          archEditSectionDraft={currentArchEditDraft()}
+          onArchEditSectionDraftChange={handleArchEditDraftChange}
+          entryDraftsByDoc={currentEntryDraftsByDoc()}
+          pendingEntryDocs={currentPendingEntryDocs()}
+          onEntryDraftChange={handleEntryDraftChange}
+          prDraft={currentPrDraft()}
+          onPrDraftChange={handlePrDraftChange}
+          setupScriptDraft={currentSetupScriptDraft()}
+          isSavingSetupScript={isSavingCurrentSetupScript()}
+          onSetupScriptDraftChange={handleSetupScriptDraftChange}
+          taskViewMode={taskViewMode()}
+          onTaskViewModeChange={setTaskViewMode}
+          taskShowCancelled={taskShowCancelled()}
+          onTaskShowCancelledChange={setTaskShowCancelled}
+          manualWorkerCount={manualWorkerCount()}
+          hasUnsavedContextDraft={hasUnsavedContextDraft()}
+          hasUnsavedPrDraft={hasUnsavedPrDraft()}
+          onSelectThread={handleSelectThread}
+          onOpenCoordinatorForTask={handleOpenCoordinatorForTask}
+          onResolvePermission={handleResolvePermission}
+          onReconnect={() => wsClient?.connect()}
+          onRequestDiff={handleRequestDiff}
+          onCreatePullRequest={handleCreatePullRequest}
+          onUpdateTaskStatus={handleUpdateTaskStatus}
+          onUpdateGoalDocument={handleUpdateGoalDocument}
+          onReplaceContextSection={handleReplaceContextSection}
+          onAppendContextEntry={handleAppendContextEntry}
+          onReviewContextProposal={handleReviewContextProposal}
+          onScheduleReminder={handleScheduleReminder}
+          onCancelReminder={handleCancelReminder}
+          onUpdateProjectSettings={handleUpdateProjectSettings}
+          authContext={authContext()}
+          subscriptions={projectSubscriptions()}
+          subscriptionsById={store.state.subscriptions}
+          pairedDevices={pairedDevicesList()}
+          tailscaleStatus={store.state.tailscaleStatus}
+          daemonStatus={store.state.daemonStatus}
+          issuedDeviceToken={store.state.issuedDeviceToken}
+          onBatchResolvePermissions={handleBatchResolvePermissions}
+          onCreateSubscription={handleCreateSubscription}
+          onToggleSubscription={handleToggleSubscription}
+          onPollSubscription={handlePollSubscription}
+          onDeleteSubscription={handleDeleteSubscription}
+          onConfigureTailscaleServe={(enabled) => wsClient?.configureTailscaleServe({ enabled })}
+          onIssueDeviceToken={handleIssueDeviceToken}
+          onRevokeDeviceToken={(deviceId) => wsClient?.revokeDeviceToken({ deviceId })}
+          onDismissIssuedToken={() => wsClient?.dismissIssuedToken()}
+          onBeginDrain={() => wsClient?.beginDaemonDrain({ reason: "update" })}
+        />
+      </div>
+
+      <Show when={pendingAuthGate()}>
+        {(state) => (
+          <RemotePairingGate
+            authState={state()}
+            hadToken={wsClient?.hasPairingToken() ?? false}
+            onSubmitToken={(token) => wsClient?.authenticateWithPairingToken(token)}
           />
         )}
       </Show>
-
-      <RightInspector
-        connectionStatus={wsClient.status()}
-        reconnectAttempt={wsClient.reconnectAttempt()}
-        wsUrl={wsClient.wsUrl}
-        epoch={store.state.epoch}
-        seq={store.state.seq}
-        activeProject={activeProject()}
-        activeTurn={activeTurn()}
-        selectedThreadId={store.state.selectedThreadId}
-        threads={store.state.threads}
-        permissions={allPermissions()}
-        tasks={projectTasks()}
-        sharedContext={store.state.sharedContext}
-        engineCircuits={store.state.engineCircuits}
-        circuitNowMs={store.circuitNowMs()}
-        inboxPendingCount={store.state.inboxPendingCount}
-        autonomousPaused={store.state.autonomousPaused}
-        autonomousTurnsSinceUser={store.state.autonomousTurnsSinceUser}
-        worktree={selectedWorktree()}
-        diff={selectedDiff()}
-        diffLoading={selectedDiffLoading()}
-        conflicts={selectedConflicts()}
-        conflictsByThread={store.state.conflicts}
-        prs={selectedPrs()}
-        prsByThread={store.state.prs}
-        defaultBaseBranch={primaryRepository()?.defaultBaseBranch ?? "main"}
-        isConnected={isConnected()}
-        isCreatingPr={isCreatingPr()}
-        activeTab={rightTab()}
-        onActiveTabChange={setRightTab}
-        selectedContextDoc={selectedContextDoc()}
-        onSelectedContextDocChange={setSelectedContextDoc}
-        goalDraft={currentGoalDraft()}
-        onGoalDraftChange={handleGoalDraftChange}
-        archNewSectionDraft={currentArchNewDraft()}
-        onArchNewSectionDraftChange={handleArchNewDraftChange}
-        archEditSectionDraft={currentArchEditDraft()}
-        onArchEditSectionDraftChange={handleArchEditDraftChange}
-        entryDraftsByDoc={currentEntryDraftsByDoc()}
-        pendingEntryDocs={currentPendingEntryDocs()}
-        onEntryDraftChange={handleEntryDraftChange}
-        prDraft={currentPrDraft()}
-        onPrDraftChange={handlePrDraftChange}
-        setupScriptDraft={currentSetupScriptDraft()}
-        isSavingSetupScript={isSavingCurrentSetupScript()}
-        onSetupScriptDraftChange={handleSetupScriptDraftChange}
-        taskViewMode={taskViewMode()}
-        onTaskViewModeChange={setTaskViewMode}
-        taskShowCancelled={taskShowCancelled()}
-        onTaskShowCancelledChange={setTaskShowCancelled}
-        manualWorkerCount={manualWorkerCount()}
-        hasUnsavedContextDraft={hasUnsavedContextDraft()}
-        hasUnsavedPrDraft={hasUnsavedPrDraft()}
-        onSelectThread={handleSelectThread}
-        onOpenCoordinatorForTask={handleOpenCoordinatorForTask}
-        onResolvePermission={handleResolvePermission}
-        onReconnect={() => wsClient?.connect()}
-        onRequestDiff={handleRequestDiff}
-        onCreatePullRequest={handleCreatePullRequest}
-        onUpdateTaskStatus={handleUpdateTaskStatus}
-        onUpdateGoalDocument={handleUpdateGoalDocument}
-        onReplaceContextSection={handleReplaceContextSection}
-        onAppendContextEntry={handleAppendContextEntry}
-        onReviewContextProposal={handleReviewContextProposal}
-        onScheduleReminder={handleScheduleReminder}
-        onCancelReminder={handleCancelReminder}
-        onUpdateProjectSettings={handleUpdateProjectSettings}
-      />
     </div>
   );
 }

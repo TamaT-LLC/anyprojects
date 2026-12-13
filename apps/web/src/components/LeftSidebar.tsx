@@ -5,14 +5,21 @@ import {
   type EngineId,
   type Project,
   type ProjectThreadSummary,
+  type SubscriptionRecord,
   type Thread,
   type ThreadConflictInfo,
   type ThreadWorktreeInfo,
 } from "@anyprojects/contracts";
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import type { ConnectionModeLabel } from "../remote-auth.js";
 import type { ConnectionStatus } from "../ws-client.js";
 import { formatMiddleTruncate } from "./ChatTimeline.js";
 import { ConflictBadge, ENGINE_META, EngineBadge, ThreadStatusDot } from "./EngineBadge.js";
+import {
+  countEnabledSubscriptions,
+  isUntrustedSubscription,
+  SubscriptionSourceBadge,
+} from "./SubscriptionsPanel.js";
 
 const EFFORT_OPTIONS = ["", "low", "medium", "high", "xhigh"] as const;
 
@@ -446,6 +453,11 @@ export interface LeftSidebarProps {
     readonly defaultWorkerEngine: EngineId;
   }) => { readonly sent?: boolean } | void;
   readonly onCreateThread: (input: CreateWorkerThreadInput) => void;
+  // --- Phase 5 (optional for Phase 1-4 callers) ---
+  readonly subscriptions?: readonly SubscriptionRecord[] | undefined;
+  readonly connectionModeLabel?: ConnectionModeLabel | undefined;
+  readonly isDraining?: boolean | undefined;
+  readonly onOpenSubscriptions?: (() => void) | undefined;
 }
 
 export function LeftSidebar(props: LeftSidebarProps) {
@@ -647,6 +659,20 @@ export function LeftSidebar(props: LeftSidebarProps) {
     }
   };
 
+  const subscriptionList = (): readonly SubscriptionRecord[] => props.subscriptions ?? [];
+  const enabledSubscriptionCount = createMemo(() => countEnabledSubscriptions(subscriptionList()));
+  const modeLabel = (): ConnectionModeLabel => props.connectionModeLabel ?? "Local";
+  const modePillClass = () => {
+    switch (modeLabel()) {
+      case "Local":
+        return "border-zinc-700 bg-zinc-900 text-zinc-300";
+      case "Remote: Full":
+        return "border-sky-500/40 bg-sky-500/15 text-sky-200";
+      case "Remote: Supervisor":
+        return "border-amber-500/40 bg-amber-500/15 text-amber-200";
+    }
+  };
+
   return (
     <aside class="flex h-full w-[260px] shrink-0 flex-col border-r border-zinc-800/90 bg-zinc-950">
       {/* Top Brand Header */}
@@ -661,6 +687,28 @@ export function LeftSidebar(props: LeftSidebarProps) {
           title={`WebSocket: ${props.connectionStatus}`}
           class={`h-2 w-2 rounded-full ${connDotClass()}`}
         />
+      </div>
+
+      {/* Phase 5 connection mode + daemon drain indicator */}
+      <div
+        role="status"
+        aria-label="Connection Mode"
+        class="flex items-center justify-between gap-2 border-b border-zinc-800/80 px-3.5 py-1.5"
+      >
+        <span
+          data-connection-mode={modeLabel()}
+          class={`truncate rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${modePillClass()}`}
+        >
+          {modeLabel()}
+        </span>
+        <Show when={props.isDraining}>
+          <span
+            data-draining-badge="true"
+            class="shrink-0 rounded-full border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-sky-200"
+          >
+            Draining
+          </span>
+        </Show>
       </div>
 
       {/* Project Tree Header & Create Form */}
@@ -1409,11 +1457,73 @@ export function LeftSidebar(props: LeftSidebarProps) {
             </Show>
           </div>
         </section>
+
+        {/* Subscriptions Section (Phase 5) */}
+        <section aria-label="Subscriptions">
+          <div class="mb-1.5 flex items-center justify-between px-1.5">
+            <span
+              data-subscription-summary={`${enabledSubscriptionCount()}/${subscriptionList().length}`}
+              class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500"
+            >
+              Subscriptions ({enabledSubscriptionCount()}/{subscriptionList().length})
+            </span>
+            <Show when={props.onOpenSubscriptions}>
+              <button
+                type="button"
+                aria-label="Manage Subscriptions"
+                onClick={() => props.onOpenSubscriptions?.()}
+                class="rounded px-1.5 py-0.5 text-[10.5px] font-medium text-sky-400 hover:bg-zinc-900 hover:text-sky-300"
+              >
+                Manage
+              </button>
+            </Show>
+          </div>
+          <div class="space-y-1">
+            <Show
+              when={subscriptionList().length > 0}
+              fallback={<p class="px-2 py-1 text-[11px] text-zinc-600">No subscriptions</p>}
+            >
+              <For each={subscriptionList()}>
+                {(sub) => (
+                  <button
+                    type="button"
+                    data-sidebar-subscription={sub.id}
+                    aria-label={`Subscription: ${sub.name}`}
+                    onClick={() => props.onOpenSubscriptions?.()}
+                    class={`flex w-full items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-zinc-900/90 ${
+                      sub.enabled ? "text-zinc-300" : "text-zinc-500"
+                    }`}
+                  >
+                    <span
+                      class={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                        sub.lastError
+                          ? "bg-rose-400"
+                          : sub.enabled
+                            ? "bg-emerald-400"
+                            : "bg-zinc-600"
+                      }`}
+                    />
+                    <SubscriptionSourceBadge source={sub.source} />
+                    <span class="min-w-0 flex-1 truncate text-[11.5px]">{sub.name}</span>
+                    <Show when={isUntrustedSubscription(sub)}>
+                      <span
+                        title="Untrusted external source"
+                        class="shrink-0 font-mono text-[9px] font-bold text-rose-300"
+                      >
+                        UNTRUSTED
+                      </span>
+                    </Show>
+                  </button>
+                )}
+              </For>
+            </Show>
+          </div>
+        </section>
       </div>
 
       {/* Footer Hints */}
       <div class="flex items-center justify-between gap-2 border-t border-zinc-800/80 px-3 py-2 text-[10px] text-zinc-500">
-        <span class="whitespace-nowrap">ACP Phase 4</span>
+        <span class="whitespace-nowrap">ACP Phase 5</span>
         <span class="whitespace-nowrap font-mono text-zinc-600">Claude · Codex · Agy · Grok</span>
       </div>
     </aside>

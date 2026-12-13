@@ -81,7 +81,7 @@
 - [x] Reminders（wall-clock 再評価＆再浮上通知）
 - [x] エンジン単位 Circuit Breaker と Handoff Packet によるワンクリック（およびオプトイン自動）フェイルオーバー
 
-### Phase 5: Electron Thin Shell (`launchd`)・Tailscale リモート・Subscriptions
-- [ ] `apps/desktop`（Electron）による `ELECTRON_RUN_AS_NODE=1` `launchd` エージェント登録、トレイ常駐、OS ネイティブ通知、drain アップデート
-- [ ] デバイスペアリングトークン認証付き Tailscale リモート監視モード
-- [ ] Untrusted 人間承認ゲート付きの Subscriptions（GitHub PR/CI、Slack Socket Mode、Cron）
+### Phase 5: Electron Thin Shell (`launchd`)・Tailscale リモート・Subscriptions【完了】
+- [x] `apps/desktop`（Electron）による `ELECTRON_RUN_AS_NODE=1` `launchd` エージェント登録、トレイ常駐、OS ネイティブ通知、drain アップデート
+- [x] デバイスペアリングトークン認証付き Tailscale リモート監視モード
+- [x] Untrusted 人間承認ゲート付きの Subscriptions（GitHub PR/CI、Slack Socket Mode、Cron）

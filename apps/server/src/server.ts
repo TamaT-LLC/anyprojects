@@ -9,7 +9,14 @@ import {
   type EngineSpawnSpec,
   EngineSpawnStagger,
 } from "@anyprojects/acp-adapters";
-import { ALL_ENGINE_IDS, type EngineId } from "@anyprojects/contracts";
+import {
+  ALL_ENGINE_IDS,
+  CONTROL_SOCKET_FILE_NAME,
+  type EngineId,
+  MCP_SOCKET_FILE_NAME,
+  resolveDaemonSocketPath,
+  type TailscaleStatus,
+} from "@anyprojects/contracts";
 import {
   type FileLockHandle,
   reapOrphanProcesses,
@@ -22,17 +29,31 @@ import { MainDb } from "./db/main-db.js";
 import { GitCheckpointService } from "./git/checkpoint.js";
 import { type CommandRunner, GitHubPrService } from "./git/pr.js";
 import { GitWorktreeService } from "./git/worktree.js";
-import { UdsMcpServer, validateUdsSocketPathLength } from "./mcp/uds-mcp-server.js";
+import {
+  ensureSecureFallbackSocketDir,
+  UdsMcpServer,
+  validateUdsSocketPathLength,
+} from "./mcp/uds-mcp-server.js";
 import {
   CrashLoopDetector,
   FileCrashHistoryStore,
   runStartupRecovery,
   type StartupRecoveryReport,
 } from "./orchestrator/recovery.js";
+import {
+  buildSubscriptionRunnerCallbacks,
+  wirePhase5GatewayAndLifecycle,
+} from "./phase5-wiring.js";
+import { DevicePairingService } from "./remote/pairing.js";
+import { TailscaleService } from "./remote/tailscale.js";
 import { CommandQueue } from "./runtime/command-queue.js";
+import { ControlSocketServer, DesktopNotificationHub } from "./runtime/control-socket.js";
+import { DaemonLifecycle } from "./runtime/daemon-lifecycle.js";
 import { InboxScheduler } from "./runtime/inbox-scheduler.js";
 import { ReminderScheduler } from "./runtime/reminder-scheduler.js";
 import { SessionManager } from "./runtime/session-manager.js";
+import { SubscriptionRunner } from "./subscriptions/runner.js";
+import type { SlackConnector } from "./subscriptions/slack.js";
 import { WsGateway } from "./ws/gateway.js";
 
 function isCommandExecutable(command: string, pathEnv: string): boolean {
@@ -143,6 +164,18 @@ export interface StartServerOptions {
   readonly coordinatorTurnBudgetMs?: number;
   /** Enable Worker automatic single finish nudge on end_turn without finish (default true). */
   readonly enableWorkerFinishNudge?: boolean;
+  /** Phase 5: injectable `gh` runner for SubscriptionRunner (falls back to `prRunner`). */
+  readonly subscriptionGhRunner?: CommandRunner;
+  /** Phase 5: injectable Slack Socket Mode connector for SubscriptionRunner. */
+  readonly slackConnector?: SlackConnector;
+  /** Phase 5: subscription tick interval in ms (default 15,000ms). */
+  readonly subscriptionTickIntervalMs?: number;
+  /** Phase 5: injectable `tailscale` CLI runner. */
+  readonly tailscaleRunner?: CommandRunner;
+  /** Phase 5: daemon version reported on `control.sock` status (default "0.1.0"). */
+  readonly version?: string;
+  /** Phase 5 test hook: invoked once `DaemonLifecycle` is created during startup. */
+  readonly onDaemonLifecycleReady?: (lifecycle: DaemonLifecycle) => void;
 }
 
 export interface AnyProjectsServerHandle {
@@ -152,6 +185,7 @@ export interface AnyProjectsServerHandle {
   readonly port: number;
   readonly wsUrl: string;
   readonly controlSockPath: string | null;
+  readonly mcpSockPath: string | null;
   readonly recoveryReport: StartupRecoveryReport;
   readonly mainDb: MainDb;
   readonly journalDb: JournalDb;
@@ -165,6 +199,12 @@ export interface AnyProjectsServerHandle {
   readonly udsMcpServer: UdsMcpServer | null;
   readonly wsGateway: WsGateway;
   readonly sessionManager: SessionManager;
+  readonly devicePairing: DevicePairingService;
+  readonly tailscale: TailscaleService;
+  readonly notificationHub: DesktopNotificationHub;
+  readonly daemonLifecycle: DaemonLifecycle;
+  readonly controlSocketServer: ControlSocketServer;
+  readonly subscriptionRunner: SubscriptionRunner;
   /** Runs docs/02 §1.4 Graceful Shutdown sequence cleanly and releases server.lock. */
   shutdown(): Promise<void>;
   /**
@@ -183,13 +223,41 @@ export async function startAnyProjectsServer(
   options: StartServerOptions = {},
 ): Promise<AnyProjectsServerHandle> {
   const dataDir = options.dataDir ?? join(homedir(), ".anyprojects");
-  const controlSockPath =
-    options.enableControlSocket === false ? null : join(dataDir, "control.sock");
+  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  const resolvedControlSock =
+    options.enableControlSocket === false
+      ? null
+      : resolveDaemonSocketPath({
+          dataDir,
+          fileName: CONTROL_SOCKET_FILE_NAME,
+          platform: process.platform,
+          ...(uid !== undefined ? { uid } : {}),
+        });
+  const resolvedMcpSock =
+    options.enableControlSocket === false
+      ? null
+      : resolveDaemonSocketPath({
+          dataDir,
+          fileName: MCP_SOCKET_FILE_NAME,
+          platform: process.platform,
+          ...(uid !== undefined ? { uid } : {}),
+        });
+  const controlSockPath = resolvedControlSock?.socketPath ?? null;
+  const mcpSockPath = resolvedMcpSock?.socketPath ?? null;
   if (controlSockPath !== null) {
     // Fail fast before opening DBs, acquiring server.lock, or scanning/reaping orphan processes
     validateUdsSocketPathLength(controlSockPath);
   }
+  if (mcpSockPath !== null) {
+    validateUdsSocketPathLength(mcpSockPath);
+  }
   await mkdir(dataDir, { recursive: true });
+  if (resolvedControlSock) {
+    await ensureSecureFallbackSocketDir(resolvedControlSock);
+  }
+  if (resolvedMcpSock) {
+    await ensureSecureFallbackSocketDir(resolvedMcpSock);
+  }
 
   const host = options.host ?? "127.0.0.1";
   const requestedPort = options.port ?? 43120;
@@ -231,6 +299,13 @@ export async function startAnyProjectsServer(
     reminderScheduler: ReminderScheduler | null;
     wsGateway: WsGateway | null;
     sessionManager: SessionManager | null;
+    devicePairing: DevicePairingService | null;
+    tailscale: TailscaleService | null;
+    notificationHub: DesktopNotificationHub | null;
+    daemonLifecycle: DaemonLifecycle | null;
+    controlSocketServer: ControlSocketServer | null;
+    subscriptionRunner: SubscriptionRunner | null;
+    unwirePhase5: (() => void) | null;
   } = {
     fileLock: null,
     udsMcpServer: null,
@@ -239,7 +314,18 @@ export async function startAnyProjectsServer(
     reminderScheduler: null,
     wsGateway: null,
     sessionManager: null,
+    devicePairing: null,
+    tailscale: null,
+    notificationHub: null,
+    daemonLifecycle: null,
+    controlSocketServer: null,
+    subscriptionRunner: null,
+    unwirePhase5: null,
   };
+  let shutdownImpl: (() => Promise<void>) | null = null;
+  let pendingShutdownRequested = false;
+  const startedAt = Date.now();
+  let cachedTailscaleStatus: TailscaleStatus | null = null;
 
   // Keep the Node event loop ref'd across the entire startup recovery and error teardown
   // sequence (which awaits unref'd flock/reaper handles) so startup never drains with exit 0.
@@ -325,13 +411,63 @@ export async function startAnyProjectsServer(
             : {}),
         });
 
+        const devicePairing = new DevicePairingService({ store: mainDb });
+        const tailscale = new TailscaleService(
+          options.tailscaleRunner !== undefined ? { runner: options.tailscaleRunner } : {},
+        );
+        const notificationHub = new DesktopNotificationHub();
+        const daemonLifecycle: DaemonLifecycle = new DaemonLifecycle({
+          commandQueue,
+          notifications: notificationHub,
+          version: options.version ?? "0.1.0",
+          startedAt,
+          getWsPort: () => wsGateway.port,
+          isSafeMode: () => safeMode.active,
+          interruptActiveTurns: (reason): Promise<number> =>
+            sessionManager.interruptAllActiveTurns(reason),
+          onShutdownRequested: () => {
+            if (shutdownImpl) {
+              void shutdownImpl().catch(() => undefined);
+            } else {
+              pendingShutdownRequested = true;
+            }
+          },
+        });
+        const controlSocketServer: ControlSocketServer = new ControlSocketServer({
+          controller: daemonLifecycle,
+          notifications: notificationHub,
+        });
+        options.onDaemonLifecycleReady?.(daemonLifecycle);
+
+        const subscriptionCallbacks = buildSubscriptionRunnerCallbacks(commandQueue);
+        const ghRunner = options.subscriptionGhRunner ?? options.prRunner;
+        const subscriptionRunner = new SubscriptionRunner({
+          listSubscriptions: () => mainDb.listSubscriptions(),
+          getSubscription: (id) => mainDb.getSubscription(id),
+          recordTrigger: subscriptionCallbacks.recordTrigger,
+          recordPollState: subscriptionCallbacks.recordPollState,
+          isSafeMode: () => safeMode.active,
+          getDaemonPhase: () => daemonLifecycle.getPhase(),
+          ...(ghRunner !== undefined ? { ghRunner } : {}),
+          ...(options.slackConnector !== undefined
+            ? { slackConnector: options.slackConnector }
+            : {}),
+          ...(options.env !== undefined ? { env: options.env } : {}),
+          ...(options.subscriptionTickIntervalMs !== undefined
+            ? { tickIntervalMs: options.subscriptionTickIntervalMs }
+            : {}),
+        });
+
+        inboxScheduler.setCanDispatchAutonomousTurn(() => daemonLifecycle.canAcceptNewTurns());
+
         let udsMcpServer: UdsMcpServer | null = null;
-        if (controlSockPath !== null) {
+        if (mcpSockPath !== null) {
           udsMcpServer = new UdsMcpServer({
-            sockPath: controlSockPath,
+            sockPath: mcpSockPath,
             mainDb,
             commandQueue,
             gitWorktree,
+            canSpawnWorker: () => daemonLifecycle.canAcceptNewTurns(),
             installedEngines: options.installedEngines ?? (() => detectInstalledEngines(options)),
             getHealth: () => ({
               ok: true,
@@ -344,7 +480,7 @@ export async function startAnyProjectsServer(
           });
         }
 
-        const sessionManager = new SessionManager({
+        const sessionManager: SessionManager = new SessionManager({
           mainDb,
           journalDb,
           commandQueue,
@@ -355,6 +491,7 @@ export async function startAnyProjectsServer(
           dataDir,
           spawnStagger,
           inboxScheduler,
+          canAcceptNewTurns: () => daemonLifecycle.canAcceptNewTurns(),
           ...(udsMcpServer !== null ? { udsMcpServer } : {}),
           ...(options.worktreesRoot !== undefined ? { worktreesRoot: options.worktreesRoot } : {}),
           ...(options.contractVersion !== undefined
@@ -414,17 +551,56 @@ export async function startAnyProjectsServer(
           sessionManager.discardArena(commandId, payload),
         );
 
+        const unwirePhase5 = wirePhase5GatewayAndLifecycle({
+          mainDb,
+          commandQueue,
+          wsGateway,
+          inboxScheduler,
+          sessionManager,
+          devicePairing,
+          tailscale,
+          daemonLifecycle,
+          controlSocketServer,
+          subscriptionRunner,
+          getCachedTailscaleStatus: () => cachedTailscaleStatus,
+          setCachedTailscaleStatus: (status) => {
+            cachedTailscaleStatus = status;
+          },
+        });
+
         runtimeRefs.commandQueue = commandQueue;
         runtimeRefs.inboxScheduler = inboxScheduler;
         runtimeRefs.reminderScheduler = reminderScheduler;
         runtimeRefs.udsMcpServer = udsMcpServer;
         runtimeRefs.wsGateway = wsGateway;
         runtimeRefs.sessionManager = sessionManager;
+        runtimeRefs.devicePairing = devicePairing;
+        runtimeRefs.tailscale = tailscale;
+        runtimeRefs.notificationHub = notificationHub;
+        runtimeRefs.daemonLifecycle = daemonLifecycle;
+        runtimeRefs.controlSocketServer = controlSocketServer;
+        runtimeRefs.subscriptionRunner = subscriptionRunner;
+        runtimeRefs.unwirePhase5 = unwirePhase5;
 
         await wsGateway.start();
 
         if (udsMcpServer !== null) {
           await udsMcpServer.start();
+        }
+
+        const refreshTailscale = async (): Promise<void> => {
+          const status = await tailscale.getStatus();
+          cachedTailscaleStatus = status;
+          wsGateway.broadcastSystemEvent({
+            type: "TailscaleStatusUpdated",
+            status,
+            at: Date.now(),
+          });
+        };
+        if (options.tailscaleRunner !== undefined) {
+          await refreshTailscale();
+        } else {
+          void refreshTailscale().catch(() => undefined);
         }
 
         // Restore persisted worker queue / untrusted-approval waits only after listeners have bound cleanly
@@ -433,8 +609,9 @@ export async function startAnyProjectsServer(
           sessionManager.resumePendingOutboxEffects(resumableOutbox);
         }
 
-        // Start wall-clock reminder evaluation immediately on boot (catches missed reminders after sleep/restart)
+        // Start wall-clock reminder evaluation and subscription runner immediately on boot
         reminderScheduler.start();
+        subscriptionRunner.start();
       },
     });
 
@@ -452,12 +629,24 @@ export async function startAnyProjectsServer(
     const finalReminderScheduler = runtimeRefs.reminderScheduler;
     const finalWs = runtimeRefs.wsGateway;
     const finalSessionManager = runtimeRefs.sessionManager;
+    const finalDevicePairing = runtimeRefs.devicePairing;
+    const finalTailscale = runtimeRefs.tailscale;
+    const finalNotificationHub = runtimeRefs.notificationHub;
+    const finalDaemonLifecycle = runtimeRefs.daemonLifecycle;
+    const finalControlSocketServer = runtimeRefs.controlSocketServer;
+    const finalSubscriptionRunner = runtimeRefs.subscriptionRunner;
     if (
       !finalQueue ||
       !finalInboxScheduler ||
       !finalReminderScheduler ||
       !finalWs ||
-      !finalSessionManager
+      !finalSessionManager ||
+      !finalDevicePairing ||
+      !finalTailscale ||
+      !finalNotificationHub ||
+      !finalDaemonLifecycle ||
+      !finalControlSocketServer ||
+      !finalSubscriptionRunner
     ) {
       throw new Error("Server listeners failed to initialize");
     }
@@ -468,8 +657,13 @@ export async function startAnyProjectsServer(
       // Keep the Node event loop ref'd while waiting on unref'd native lock/shim teardown promises
       const keepAlive = setInterval(() => {}, 60_000);
       try {
+        runtimeRefs.unwirePhase5?.();
+        runtimeRefs.unwirePhase5 = null;
+        await finalSubscriptionRunner.stop();
         finalReminderScheduler.close();
         finalInboxScheduler.close();
+        await finalControlSocketServer.close();
+        finalDaemonLifecycle.close();
         if (runtimeRefs.udsMcpServer) {
           const srv = runtimeRefs.udsMcpServer;
           runtimeRefs.udsMcpServer = null;
@@ -477,6 +671,9 @@ export async function startAnyProjectsServer(
         }
         if (controlSockPath && existsSync(controlSockPath)) {
           await rm(controlSockPath, { force: true });
+        }
+        if (mcpSockPath && existsSync(mcpSockPath)) {
+          await rm(mcpSockPath, { force: true });
         }
         await finalWs.close();
         journalDb.close();
@@ -496,18 +693,27 @@ export async function startAnyProjectsServer(
         return;
       }
       stopped = true;
+      finalDaemonLifecycle.markShuttingDown();
+      await finalSubscriptionRunner.stop();
       finalReminderScheduler.close();
       finalInboxScheduler.close();
       await finalSessionManager.gracefulShutdown();
       await writeFile(cleanShutdownFlagPath, `${Date.now()}\n`, "utf8");
       await cleanupSocketsAndLock();
     };
+    shutdownImpl = shutdown;
+    if (pendingShutdownRequested) {
+      await shutdown();
+    } else if (controlSockPath !== null) {
+      await finalControlSocketServer.listen(controlSockPath);
+    }
 
     const simulateCrashForTest = async (): Promise<void> => {
       if (stopped) {
         return;
       }
       stopped = true;
+      await finalSubscriptionRunner.stop();
       finalReminderScheduler.close();
       finalInboxScheduler.close();
       await finalSessionManager.abortAllSessionsForTest();
@@ -521,6 +727,7 @@ export async function startAnyProjectsServer(
       port: finalWs.port,
       wsUrl: finalWs.wsUrl,
       controlSockPath,
+      mcpSockPath,
       recoveryReport,
       mainDb,
       journalDb,
@@ -534,12 +741,24 @@ export async function startAnyProjectsServer(
       udsMcpServer: runtimeRefs.udsMcpServer,
       wsGateway: finalWs,
       sessionManager: finalSessionManager,
+      devicePairing: finalDevicePairing,
+      tailscale: finalTailscale,
+      notificationHub: finalNotificationHub,
+      daemonLifecycle: finalDaemonLifecycle,
+      controlSocketServer: finalControlSocketServer,
+      subscriptionRunner: finalSubscriptionRunner,
       shutdown,
       simulateCrashForTest,
     };
   } catch (err) {
+    runtimeRefs.unwirePhase5?.();
+    runtimeRefs.daemonLifecycle?.markShuttingDown();
+    await runtimeRefs.subscriptionRunner?.stop().catch(() => undefined);
     runtimeRefs.reminderScheduler?.close();
     runtimeRefs.inboxScheduler?.close();
+    await runtimeRefs.sessionManager?.gracefulShutdown().catch(() => undefined);
+    await runtimeRefs.controlSocketServer?.close().catch(() => undefined);
+    runtimeRefs.daemonLifecycle?.close();
     if (runtimeRefs.udsMcpServer) {
       const srv = runtimeRefs.udsMcpServer;
       runtimeRefs.udsMcpServer = null;

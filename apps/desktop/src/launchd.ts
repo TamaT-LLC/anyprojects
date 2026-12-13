@@ -1,0 +1,416 @@
+import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { CONTROL_SOCKET_FILE_NAME, resolveDaemonSocketPath } from "@anyprojects/contracts";
+import { type CommandRunner, runCommand } from "./command-runner.js";
+import { DEFAULT_APP_DATA_DIR_NAME, MACOS_LAUNCHD_LABEL } from "./constants.js";
+
+/**
+ * macOS `launchd` LaunchAgent management for the `apps/server` daemon
+ * (docs/02-backend-and-data-spec.md §1, §1.2). The daemon is the Electron binary itself running
+ * with `ELECTRON_RUN_AS_NODE=1`, registered in the `gui/$UID` domain, so closing the UI never
+ * stops agents and a crash is restarted by `launchd` (`KeepAlive.SuccessfulExit = false`).
+ */
+
+export const LAUNCHCTL_PATH = "/bin/launchctl";
+export const PLIST_FILE_MODE = 0o644;
+export const LAUNCH_AGENT_DIR_MODE = 0o755;
+const DEFAULT_LAUNCHCTL_TIMEOUT_MS = 15_000;
+const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const TAB = 0x09;
+const LINE_FEED = 0x0a;
+const CARRIAGE_RETURN = 0x0d;
+const FIRST_PRINTABLE = 0x20;
+
+/** XML 1.0 forbids C0 controls other than TAB/LF/CR and U+FFFE/U+FFFF, even when escaped. */
+function containsXmlForbiddenChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    const allowedControl = code === TAB || code === LINE_FEED || code === CARRIAGE_RETURN;
+    if ((code < FIRST_PRINTABLE && !allowedControl) || code === 0xfffe || code === 0xffff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface LaunchAgentConfig {
+  readonly label?: string;
+  /** Electron executable (`process.execPath` of the app bundle). */
+  readonly electronExecutablePath: string;
+  /** Bundled `apps/server` entry script. */
+  readonly serverEntryPath: string;
+  readonly dataDir: string;
+  readonly wsPort: number;
+  /** `PATH` captured from the login shell (see `resolveLoginShellPath`). */
+  readonly resolvedPath: string;
+  readonly extraEnv?: Readonly<Record<string, string>>;
+  readonly stdoutPath: string;
+  readonly stderrPath: string;
+  readonly workingDirectory?: string;
+}
+
+export interface LaunchAgentPaths {
+  readonly plistPath: string;
+  readonly stdoutPath: string;
+  readonly stderrPath: string;
+  readonly controlSocketPath: string;
+}
+
+export interface LaunchAgentPathsOptions {
+  readonly label?: string;
+  readonly platform?: string;
+  readonly uid?: number;
+  readonly fallbackRootDir?: string;
+}
+
+/** `~/Library/Application Support/anyprojects`. */
+export function defaultAppDataDir(homeDir: string): string {
+  return path.join(homeDir, "Library", "Application Support", DEFAULT_APP_DATA_DIR_NAME);
+}
+
+export function defaultLaunchAgentPaths(
+  homeDir: string,
+  dataDir: string,
+  labelOrOptions: string | LaunchAgentPathsOptions = MACOS_LAUNCHD_LABEL,
+): LaunchAgentPaths {
+  const options: LaunchAgentPathsOptions =
+    typeof labelOrOptions === "string" ? { label: labelOrOptions } : labelOrOptions;
+  const label = options.label ?? MACOS_LAUNCHD_LABEL;
+  const uid = options.uid ?? (typeof process.getuid === "function" ? process.getuid() : undefined);
+  const resolved = resolveDaemonSocketPath({
+    dataDir,
+    fileName: CONTROL_SOCKET_FILE_NAME,
+    platform: options.platform ?? "darwin",
+    ...(uid !== undefined ? { uid } : {}),
+    ...(options.fallbackRootDir !== undefined ? { fallbackRootDir: options.fallbackRootDir } : {}),
+  });
+  return {
+    plistPath: path.join(homeDir, "Library", "LaunchAgents", `${label}.plist`),
+    stdoutPath: path.join(dataDir, "logs", "server.out.log"),
+    stderrPath: path.join(dataDir, "logs", "server.err.log"),
+    controlSocketPath: resolved.socketPath,
+  };
+}
+
+export class PlistValueError extends Error {
+  override readonly name = "PlistValueError";
+}
+
+/** Escapes text content for a plist `<string>`; throws on characters XML cannot carry. */
+export function escapePlistXml(value: string): string {
+  if (containsXmlForbiddenChar(value)) {
+    throw new PlistValueError(`plist value contains a control character: ${JSON.stringify(value)}`);
+  }
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&apos;");
+}
+
+function plistString(value: string, indent: string): string {
+  return `${indent}<string>${escapePlistXml(value)}</string>`;
+}
+
+function plistKey(key: string, indent: string): string {
+  return `${indent}<key>${escapePlistXml(key)}</key>`;
+}
+
+/** Final daemon environment: `ELECTRON_RUN_AS_NODE=1` and the login `PATH` always win. */
+export function buildLaunchAgentEnvironment(config: LaunchAgentConfig): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(config.extraEnv ?? {})) {
+    if (!ENV_KEY.test(key)) {
+      throw new PlistValueError(`invalid environment variable name: ${JSON.stringify(key)}`);
+    }
+    env[key] = value;
+  }
+  env["ELECTRON_RUN_AS_NODE"] = "1";
+  env["PATH"] = config.resolvedPath;
+  return env;
+}
+
+export function buildLaunchAgentProgramArguments(config: LaunchAgentConfig): string[] {
+  if (!Number.isInteger(config.wsPort) || config.wsPort < 0 || config.wsPort > 65_535) {
+    throw new PlistValueError(`invalid wsPort: ${config.wsPort}`);
+  }
+  return [
+    config.electronExecutablePath,
+    config.serverEntryPath,
+    "--data-dir",
+    config.dataDir,
+    "--port",
+    String(config.wsPort),
+  ];
+}
+
+/** Renders the LaunchAgent property list XML. Deterministic (env keys sorted). */
+export function buildLaunchAgentPlist(config: LaunchAgentConfig): string {
+  const label = config.label ?? MACOS_LAUNCHD_LABEL;
+  const env = buildLaunchAgentEnvironment(config);
+  const envLines = Object.keys(env)
+    .sort()
+    .flatMap((key) => [plistKey(key, "\t\t"), plistString(env[key] ?? "", "\t\t")]);
+  const lines = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+    '<plist version="1.0">',
+    "<dict>",
+    plistKey("Label", "\t"),
+    plistString(label, "\t"),
+    plistKey("ProgramArguments", "\t"),
+    "\t<array>",
+    ...buildLaunchAgentProgramArguments(config).map((arg) => plistString(arg, "\t\t")),
+    "\t</array>",
+    plistKey("EnvironmentVariables", "\t"),
+    "\t<dict>",
+    ...envLines,
+    "\t</dict>",
+    plistKey("KeepAlive", "\t"),
+    "\t<dict>",
+    plistKey("SuccessfulExit", "\t\t"),
+    "\t\t<false/>",
+    "\t</dict>",
+    plistKey("RunAtLoad", "\t"),
+    "\t<true/>",
+    plistKey("ProcessType", "\t"),
+    plistString("Background", "\t"),
+    ...(config.workingDirectory
+      ? [plistKey("WorkingDirectory", "\t"), plistString(config.workingDirectory, "\t")]
+      : []),
+    plistKey("StandardOutPath", "\t"),
+    plistString(config.stdoutPath, "\t"),
+    plistKey("StandardErrorPath", "\t"),
+    plistString(config.stderrPath, "\t"),
+    "</dict>",
+    "</plist>",
+    "",
+  ];
+  return lines.join("\n");
+}
+
+/** Filesystem surface used by the manager (injectable for tests). */
+export interface LaunchdFileSystem {
+  mkdir(dir: string, mode: number): Promise<void>;
+  writeFile(file: string, contents: string, mode: number): Promise<void>;
+  readFile(file: string): Promise<string | null>;
+  remove(file: string): Promise<void>;
+}
+
+function isMissingFileError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === "ENOENT"
+  );
+}
+
+export const nodeLaunchdFileSystem: LaunchdFileSystem = {
+  async mkdir(dir, mode) {
+    await mkdir(dir, { recursive: true, mode });
+  },
+  async writeFile(file, contents, mode) {
+    await writeFile(file, contents, { encoding: "utf8", mode });
+    // `mode` only applies on creation; enforce it for pre-existing files too.
+    await chmod(file, mode);
+  },
+  async readFile(file) {
+    try {
+      return await readFile(file, "utf8");
+    } catch (error) {
+      if (isMissingFileError(error)) {
+        return null;
+      }
+      throw error;
+    }
+  },
+  async remove(file) {
+    await rm(file, { force: true });
+  },
+};
+
+export class LaunchctlError extends Error {
+  override readonly name = "LaunchctlError";
+  constructor(
+    readonly args: readonly string[],
+    readonly exitCode: number | null,
+    readonly stderr: string,
+  ) {
+    super(`launchctl ${args.join(" ")} failed (exit ${exitCode ?? "timeout"}): ${stderr.trim()}`);
+  }
+}
+
+export interface LaunchdServiceInfo {
+  readonly loaded: boolean;
+  readonly running: boolean;
+  readonly pid: number | null;
+  readonly state: string | null;
+  readonly lastExitCode: number | null;
+}
+
+/** Parses the subset of `launchctl print gui/<uid>/<label>` output we care about. */
+export function parseLaunchctlPrint(output: string): Omit<LaunchdServiceInfo, "loaded"> {
+  const pidMatch = /^\s*pid = (\d+)\s*$/m.exec(output);
+  const stateMatch = /^\s*state = (\S+)\s*$/m.exec(output);
+  const exitMatch = /^\s*last exit code = (-?\d+)/m.exec(output);
+  const pid = pidMatch?.[1] ? Number.parseInt(pidMatch[1], 10) : null;
+  const state = stateMatch?.[1] ?? null;
+  return {
+    pid,
+    state,
+    running: state === "running" || (state === null && pid !== null),
+    lastExitCode: exitMatch?.[1] ? Number.parseInt(exitMatch[1], 10) : null,
+  };
+}
+
+const NOT_LOADED_PATTERN = /could not find service|no such process|not loaded|not find/i;
+const ALREADY_LOADED_PATTERN = /already (loaded|bootstrapped)|service is already/i;
+
+export interface LaunchdAgentManagerOptions {
+  readonly uid: number;
+  readonly plistPath: string;
+  readonly label?: string;
+  readonly runner?: CommandRunner;
+  readonly fs?: LaunchdFileSystem;
+  readonly launchctlPath?: string;
+  readonly timeoutMs?: number;
+}
+
+export class LaunchdAgentManager {
+  readonly label: string;
+  readonly plistPath: string;
+  readonly uid: number;
+  private readonly runner: CommandRunner;
+  private readonly fs: LaunchdFileSystem;
+  private readonly launchctlPath: string;
+  private readonly timeoutMs: number;
+
+  constructor(options: LaunchdAgentManagerOptions) {
+    if (!Number.isInteger(options.uid) || options.uid < 0) {
+      throw new RangeError(`invalid uid: ${options.uid}`);
+    }
+    this.uid = options.uid;
+    this.plistPath = options.plistPath;
+    this.label = options.label ?? MACOS_LAUNCHD_LABEL;
+    this.runner = options.runner ?? runCommand;
+    this.fs = options.fs ?? nodeLaunchdFileSystem;
+    this.launchctlPath = options.launchctlPath ?? LAUNCHCTL_PATH;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_LAUNCHCTL_TIMEOUT_MS;
+  }
+
+  get domainTarget(): string {
+    return `gui/${this.uid}`;
+  }
+
+  get serviceTarget(): string {
+    return `${this.domainTarget}/${this.label}`;
+  }
+
+  private async launchctl(args: readonly string[]) {
+    return this.runner(this.launchctlPath, args, { timeoutMs: this.timeoutMs });
+  }
+
+  /** Writes the plist (`0644`) and creates its directory and log directories (`0755`). */
+  async writePlist(config: LaunchAgentConfig): Promise<{ readonly changed: boolean }> {
+    const contents = buildLaunchAgentPlist({ ...config, label: this.label });
+    const dirs = new Set([
+      path.dirname(this.plistPath),
+      path.dirname(config.stdoutPath),
+      path.dirname(config.stderrPath),
+    ]);
+    for (const dir of dirs) {
+      await this.fs.mkdir(dir, LAUNCH_AGENT_DIR_MODE);
+    }
+    const previous = await this.fs.readFile(this.plistPath);
+    await this.fs.writeFile(this.plistPath, contents, PLIST_FILE_MODE);
+    return { changed: previous !== contents };
+  }
+
+  async print(): Promise<LaunchdServiceInfo> {
+    const result = await this.launchctl(["print", this.serviceTarget]);
+    if (result.exitCode !== 0) {
+      return { loaded: false, running: false, pid: null, state: null, lastExitCode: null };
+    }
+    return { loaded: true, ...parseLaunchctlPrint(result.stdout) };
+  }
+
+  async bootstrap(): Promise<void> {
+    const args = ["bootstrap", this.domainTarget, this.plistPath];
+    const result = await this.launchctl(args);
+    if (result.exitCode === 0) {
+      return;
+    }
+    // `bootstrap` of an already-loaded service fails (often with a vague "Input/output error").
+    if (ALREADY_LOADED_PATTERN.test(result.stderr) || (await this.print()).loaded) {
+      return;
+    }
+    throw new LaunchctlError(args, result.exitCode, result.stderr);
+  }
+
+  /** Unloads the service (launchd sends `SIGTERM`). Missing services are not an error. */
+  async bootout(): Promise<void> {
+    const args = ["bootout", this.serviceTarget];
+    const result = await this.launchctl(args);
+    if (result.exitCode === 0 || NOT_LOADED_PATTERN.test(result.stderr)) {
+      return;
+    }
+    if (!(await this.print()).loaded) {
+      return;
+    }
+    throw new LaunchctlError(args, result.exitCode, result.stderr);
+  }
+
+  /** `kickstart -k`: (re)starts the loaded service, killing a running instance first. */
+  async kickstart(options: { readonly kill?: boolean } = {}): Promise<void> {
+    const args = ["kickstart", ...(options.kill === false ? [] : ["-k"]), this.serviceTarget];
+    const result = await this.launchctl(args);
+    if (result.exitCode !== 0) {
+      throw new LaunchctlError(args, result.exitCode, result.stderr);
+    }
+  }
+
+  /**
+   * Idempotent startup path: writes the plist, bootstraps when unloaded, reloads when the plist
+   * changed while the daemon is stopped, and starts a loaded-but-stopped service. A running
+   * daemon is never restarted here (that would interrupt turns; use the drain updater instead).
+   */
+  async ensureRunning(config: LaunchAgentConfig): Promise<LaunchdServiceInfo> {
+    const { changed } = await this.writePlist(config);
+    const info = await this.print();
+    if (!info.loaded) {
+      await this.bootstrap();
+    } else if (!info.running) {
+      if (changed) {
+        await this.bootout();
+        await this.bootstrap();
+      } else {
+        await this.kickstart({ kill: false });
+      }
+    }
+    return this.print();
+  }
+
+  /**
+   * Rewrites the plist and reloads the service from it. Only call this once the daemon has
+   * drained and exited (updater) or was never running: `bootout` terminates a live daemon.
+   */
+  async reinstall(config: LaunchAgentConfig): Promise<LaunchdServiceInfo> {
+    await this.writePlist(config);
+    await this.bootout();
+    await this.bootstrap();
+    const info = await this.print();
+    if (info.loaded && !info.running) {
+      await this.kickstart({ kill: false });
+      return this.print();
+    }
+    return info;
+  }
+
+  /** Unloads the service and deletes the plist so it no longer starts at login. */
+  async uninstall(): Promise<void> {
+    await this.bootout();
+    await this.fs.remove(this.plistPath);
+  }
+}

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -46,7 +47,89 @@ export const DEFAULT_FIXTURE = {
   seedArenaCodexId: "thread-arena-codex",
   seedRemindedThreadId: "thread-reminded-01",
   seedFailoverId: "failover-seed-01",
+  seedUntrustedPermissionId: "perm-untrusted-01",
+  seedSubscriptionPrId: "sub-seed-github-pr",
+  seedSubscriptionCronId: "sub-seed-cron",
+  seedDeviceId: "device-seed-01",
+  seedSupervisorToken: "apd_harnessSupervisorToken0001",
+  tailscaleDnsName: "anyprojects-harness.tail1234.ts.net",
 };
+
+const DEVICE_TOKEN_PREFIX_LENGTH = 12;
+const DEFAULT_DEVICE_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const VALID_SUBSCRIPTION_SOURCES = new Set(["github_pr", "github_ci", "slack", "cron"]);
+const VALID_REMOTE_SCOPES = new Set(["supervisor", "full"]);
+/** Mirrors `REMOTE_COMMAND_ACCESS` in packages/contracts/src/remote.ts. */
+const SUPERVISOR_COMMANDS = new Set([
+  "ResolvePermission",
+  "BatchResolvePermissions",
+  "ResumeAutonomousLoop",
+]);
+const LOCAL_ONLY_COMMANDS = new Set([
+  "IssueDeviceToken",
+  "RevokeDeviceToken",
+  "ConfigureTailscaleServe",
+]);
+const LOCAL_AUTH_CONTEXT = Object.freeze({ mode: "local", scope: "local" });
+
+function isCommandAllowedForHarnessAuth(type, authContext) {
+  if (!authContext || authContext.mode === "local") {
+    return true;
+  }
+  if (LOCAL_ONLY_COMMANDS.has(type)) {
+    return false;
+  }
+  return authContext.scope === "full" || SUPERVISOR_COMMANDS.has(type);
+}
+
+function resolveSubscriptionTrustLevel(config) {
+  if (config.source === "cron") {
+    return config.trustLevel === "untrusted" ? "untrusted" : "trusted";
+  }
+  return "untrusted";
+}
+
+function isValidHarnessCronExpression(expression) {
+  const fields = String(expression ?? "")
+    .trim()
+    .split(/\s+/);
+  return fields.length === 5 && fields.every((field) => /^[\d*,/-]+$/.test(field));
+}
+
+function validateSubscriptionConfig(config) {
+  if (!config || typeof config !== "object" || !VALID_SUBSCRIPTION_SOURCES.has(config.source)) {
+    return "config.source must be github_pr | github_ci | slack | cron";
+  }
+  switch (config.source) {
+    case "github_pr":
+      return typeof config.repo === "string" &&
+        config.repo.includes("/") &&
+        Array.isArray(config.events) &&
+        config.events.length > 0
+        ? null
+        : "github_pr requires repo and events";
+    case "github_ci":
+      return typeof config.repo === "string" && config.repo.includes("/")
+        ? null
+        : "github_ci requires repo";
+    case "slack":
+      return typeof config.channelId === "string" && config.channelId.length > 0
+        ? null
+        : "slack requires channelId";
+    case "cron":
+      return isValidHarnessCronExpression(config.schedule) &&
+        typeof config.prompt === "string" &&
+        config.prompt.trim().length > 0
+        ? null
+        : "cron requires a 5-field schedule and prompt";
+    default:
+      return "unsupported source";
+  }
+}
+
+function isPairedDeviceActive(device, nowMs) {
+  return device.revokedAt === null && (device.expiresAt === null || nowMs < device.expiresAt);
+}
 
 function createInitialState(origin) {
   const now = Date.now();
@@ -457,10 +540,105 @@ function createInitialState(origin) {
     resolvedAt: null,
   };
 
+  const seedUntrustedPermission = {
+    id: DEFAULT_FIXTURE.seedUntrustedPermissionId,
+    threadId: DEFAULT_FIXTURE.coordinatorThreadId,
+    turnId: seedTurn.id,
+    engineGeneration: 1,
+    acpRequestId: "mcp-perm-untrusted-01",
+    toolName: "spawn_worker",
+    toolKind: "mcp_spawn_worker",
+    inputSummary:
+      'spawn_worker(engine: "codex", task: "Address review comment on PR #42: tighten token validation")',
+    status: "pending",
+    createdAt: now - 41_000,
+    resolvedAt: null,
+    trustLevel: "untrusted",
+    origin: "mcp_spawn_worker",
+    subscriptionId: DEFAULT_FIXTURE.seedSubscriptionPrId,
+  };
+
+  const subscriptions = {
+    [DEFAULT_FIXTURE.seedSubscriptionPrId]: {
+      id: DEFAULT_FIXTURE.seedSubscriptionPrId,
+      projectId: DEFAULT_FIXTURE.projectId,
+      name: "PR reviews · tamat-llc/anyprojects",
+      source: "github_pr",
+      config: {
+        source: "github_pr",
+        repo: "tamat-llc/anyprojects",
+        events: ["opened", "review_comment"],
+      },
+      cursorStateJson: '{"lastCommentId":345}',
+      enabled: true,
+      trustLevel: "untrusted",
+      lastTriggeredAt: now - 45_000,
+      lastError: null,
+      createdAt: now - 58_000,
+      updatedAt: now - 45_000,
+    },
+    [DEFAULT_FIXTURE.seedSubscriptionCronId]: {
+      id: DEFAULT_FIXTURE.seedSubscriptionCronId,
+      projectId: DEFAULT_FIXTURE.projectId,
+      name: "Weekday standup digest",
+      source: "cron",
+      config: {
+        source: "cron",
+        schedule: "0 9 * * 1-5",
+        prompt: "Summarize open worker threads and blockers",
+      },
+      cursorStateJson: null,
+      enabled: false,
+      trustLevel: "trusted",
+      lastTriggeredAt: null,
+      lastError: null,
+      createdAt: now - 57_000,
+      updatedAt: now - 57_000,
+    },
+  };
+
+  const seedDevice = {
+    id: DEFAULT_FIXTURE.seedDeviceId,
+    deviceName: "iPhone — Harness Supervisor",
+    scope: "supervisor",
+    tokenPrefix: DEFAULT_FIXTURE.seedSupervisorToken.slice(0, DEVICE_TOKEN_PREFIX_LENGTH),
+    createdAt: now - 3_600_000,
+    expiresAt: now + DEFAULT_DEVICE_TOKEN_TTL_MS,
+    lastUsedAt: now - 600_000,
+    revokedAt: null,
+  };
+
+  const tailscaleStatus = {
+    installed: true,
+    running: true,
+    dnsName: DEFAULT_FIXTURE.tailscaleDnsName,
+    tailnetIp: "100.101.102.103",
+    serveUrl: null,
+    serveActive: false,
+  };
+
+  const daemonStatus = {
+    phase: "running",
+    pid: 4242,
+    version: "0.5.0-harness",
+    protocolVersion: 1,
+    startedAt: now - 120_000,
+    wsPort: 0,
+    safeMode: false,
+    activeTurnCount: 0,
+    pendingPermissionCount: 2,
+    activeWorkerCount: 1,
+  };
+
   return {
     epoch: DEFAULT_FIXTURE.epoch,
     seq: 1,
     activeProjectId: DEFAULT_FIXTURE.projectId,
+    subscriptions,
+    pairedDevices: { [seedDevice.id]: seedDevice },
+    deviceTokens: { [DEFAULT_FIXTURE.seedSupervisorToken]: seedDevice.id },
+    tailscaleStatus,
+    daemonStatus,
     projects: { [project.id]: project },
     repositories: { [repository.id]: repository },
     threads: {
@@ -471,7 +649,10 @@ function createInitialState(origin) {
       [remindedWorkerThread.id]: remindedWorkerThread,
     },
     turns: { [seedTurn.id]: seedTurn },
-    permissions: { [seedPermission.id]: seedPermission },
+    permissions: {
+      [seedPermission.id]: seedPermission,
+      [seedUntrustedPermission.id]: seedUntrustedPermission,
+    },
     timeline: {
       [coordThread.id]: [welcomeMessage.id, seedToolCall.id],
       [workerThread.id]: [],
@@ -592,7 +773,7 @@ export async function startHarnessServer(options = {}) {
     threads_created: 0,
     prompts_sent: 0,
     stream_chunks_sent: 0,
-    permissions_requested: 1,
+    permissions_requested: 2,
     permissions_resolved: 0,
     turns_completed: 0,
     turns_cancelled: 0,
@@ -614,6 +795,19 @@ export async function startHarnessServer(options = {}) {
     failovers_accepted: 0,
     failovers_dismissed: 0,
     project_settings_updated: 0,
+    subscriptions_created: 0,
+    subscriptions_updated: 0,
+    subscriptions_deleted: 0,
+    subscription_polls: 0,
+    permissions_batch_resolved: 0,
+    device_tokens_issued: 0,
+    device_tokens_revoked: 0,
+    tailscale_serve_toggles: 0,
+    drains_begun: 0,
+    drains_cancelled: 0,
+    drains_forced: 0,
+    remote_auth_rejections: 0,
+    remote_scope_rejections: 0,
   };
 
   let idCounter = 100;
@@ -628,6 +822,7 @@ export async function startHarnessServer(options = {}) {
   let state = createInitialState(origin);
 
   const subscribedClients = new Set();
+  const clientAuthContexts = new WeakMap();
   const activeTimers = new Set();
   const activeTurns = new Map();
 
@@ -728,9 +923,39 @@ export async function startHarnessServer(options = {}) {
     }
   }
 
-  function buildSnapshot(projectId) {
+  function syncDaemonStatusSnapshot() {
+    let activeWorkerCount = 0;
+    for (const thread of Object.values(state.threads)) {
+      if (thread.role === "worker" && thread.status !== "archived") {
+        activeWorkerCount += 1;
+      }
+    }
+    state.daemonStatus = {
+      ...state.daemonStatus,
+      activeTurnCount: activeTurns.size,
+      pendingPermissionCount: countPendingPermissions(),
+      activeWorkerCount,
+    };
+    return state.daemonStatus;
+  }
+
+  function broadcastSystemEvent(event) {
+    const frame = { t: "system", event };
+    for (const client of subscribedClients) {
+      safeSend(client, frame);
+    }
+  }
+
+  function buildSnapshot(projectId, authContext = LOCAL_AUTH_CONTEXT) {
     const targetProjectId =
       projectId && state.projects[projectId] ? projectId : state.activeProjectId;
+    const projectSubscriptions = {};
+    for (const [id, sub] of Object.entries(state.subscriptions)) {
+      if (sub.projectId === targetProjectId) {
+        projectSubscriptions[id] = sub;
+      }
+    }
+    const snapshotDaemonStatus = syncDaemonStatusSnapshot();
     return {
       t: "snapshot",
       epoch: state.epoch,
@@ -756,6 +981,11 @@ export async function startHarnessServer(options = {}) {
         autonomousPaused: state.autonomousPaused,
         autonomousTurnsSinceUser: state.autonomousTurnsSinceUser,
         safeMode: state.safeMode,
+        subscriptions: projectSubscriptions,
+        ...(authContext.mode === "local" ? { pairedDevices: state.pairedDevices } : {}),
+        tailscaleStatus: state.tailscaleStatus,
+        daemonStatus: snapshotDaemonStatus,
+        authContext,
       },
     };
   }
@@ -858,6 +1088,41 @@ export async function startHarnessServer(options = {}) {
     return count;
   }
 
+  function resolvePermissionsBatch(permissionIds, decision, now) {
+    const ops = [];
+    const touchedThreads = new Set();
+    for (const permissionId of permissionIds) {
+      const perm = state.permissions[permissionId];
+      if (perm?.status !== "pending") {
+        continue;
+      }
+      const resolvedPerm = {
+        ...perm,
+        status: decision,
+        resolvedAt: now,
+      };
+      state.permissions[perm.id] = resolvedPerm;
+      ops.push({ op: "permission.upserted", permission: resolvedPerm });
+      touchedThreads.add(perm.threadId);
+    }
+    for (const threadId of touchedThreads) {
+      const thread = state.threads[threadId];
+      if (thread && thread.status === "awaiting_permission") {
+        const remaining = Object.values(state.permissions).some(
+          (p) => p.threadId === thread.id && p.status === "pending",
+        );
+        if (!remaining) {
+          const settledStatus =
+            thread.remindAt !== null && thread.remindAt !== undefined ? "reminded" : "idle";
+          const nextThread = { ...thread, status: settledStatus, updatedAt: now };
+          state.threads[thread.id] = nextThread;
+          ops.push({ op: "thread.upserted", thread: nextThread });
+        }
+      }
+    }
+    return ops;
+  }
+
   function handleCommand(ws, commandId, payload) {
     if (!payload || typeof payload !== "object" || typeof payload.type !== "string") {
       safeSend(ws, {
@@ -869,7 +1134,34 @@ export async function startHarnessServer(options = {}) {
       return;
     }
 
+    const authContext = clientAuthContexts.get(ws) ?? LOCAL_AUTH_CONTEXT;
+    if (!isCommandAllowedForHarnessAuth(payload.type, authContext)) {
+      counters.remote_scope_rejections += 1;
+      safeSend(ws, {
+        t: "command.error",
+        commandId,
+        code: "REMOTE_SCOPE_FORBIDDEN",
+        message: `${payload.type} is not allowed for remote scope ${authContext.scope}.`,
+      });
+      return;
+    }
+
     const now = Date.now();
+
+    if (
+      state.daemonStatus.phase !== "running" &&
+      (payload.type === "SendPrompt" ||
+        payload.type === "BtwRequested" ||
+        payload.type === "StartArena")
+    ) {
+      safeSend(ws, {
+        t: "command.error",
+        commandId,
+        code: "daemon_draining",
+        message: "Daemon is draining for an update and is not accepting new turns.",
+      });
+      return;
+    }
 
     switch (payload.type) {
       case "CreateProject": {
@@ -2528,6 +2820,324 @@ export async function startHarnessServer(options = {}) {
         return;
       }
 
+      case "BatchResolvePermissions": {
+        if (!Array.isArray(payload.permissionIds) || !VALID_DECISIONS.has(payload.decision)) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_PERMISSION",
+            message: "BatchResolvePermissions requires permissionIds array and valid decision.",
+          });
+          return;
+        }
+        const ops = resolvePermissionsBatch(payload.permissionIds, payload.decision, now);
+        if (ops.length === 0) {
+          safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
+          return;
+        }
+        counters.permissions_resolved += ops.filter(
+          (entry) => entry.op === "permission.upserted",
+        ).length;
+        counters.permissions_batch_resolved += 1;
+        const seq = broadcastDelta(ops);
+        broadcastSystemEvent({
+          type: "DaemonDrainChanged",
+          status: syncDaemonStatusSnapshot(),
+          at: now,
+        });
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
+      case "CreateSubscription": {
+        const project = state.projects[payload.projectId];
+        if (!project) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_PROJECT",
+            message: "Unknown projectId for CreateSubscription.",
+          });
+          return;
+        }
+        const name = String(payload.name ?? "").trim();
+        const configErr = validateSubscriptionConfig(payload.config);
+        if (!name || configErr) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_SUBSCRIPTION",
+            message: configErr ?? "Subscription name is required.",
+          });
+          return;
+        }
+        const subscriptionId =
+          typeof payload.subscriptionId === "string" && payload.subscriptionId.length > 0
+            ? payload.subscriptionId
+            : nextId("sub");
+        const record = {
+          id: subscriptionId,
+          projectId: project.id,
+          name,
+          source: payload.config.source,
+          config: payload.config,
+          cursorStateJson: null,
+          enabled: typeof payload.enabled === "boolean" ? payload.enabled : true,
+          trustLevel: resolveSubscriptionTrustLevel(payload.config),
+          lastTriggeredAt: null,
+          lastError: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        state.subscriptions[subscriptionId] = record;
+        counters.subscriptions_created += 1;
+        const seq = broadcastDelta([{ op: "subscription.upserted", subscription: record }]);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
+      case "UpdateSubscription": {
+        const existing = state.subscriptions[payload.subscriptionId];
+        if (!existing || existing.projectId !== payload.projectId) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_SUBSCRIPTION",
+            message: "Unknown subscriptionId.",
+          });
+          return;
+        }
+        if (payload.config !== undefined) {
+          if (payload.config.source !== existing.source) {
+            safeSend(ws, {
+              t: "command.error",
+              commandId,
+              code: "INVALID_SUBSCRIPTION",
+              message: "Subscription source cannot change.",
+            });
+            return;
+          }
+          const configErr = validateSubscriptionConfig(payload.config);
+          if (configErr) {
+            safeSend(ws, {
+              t: "command.error",
+              commandId,
+              code: "INVALID_SUBSCRIPTION",
+              message: configErr,
+            });
+            return;
+          }
+        }
+        const nextConfig = payload.config ?? existing.config;
+        const updated = {
+          ...existing,
+          ...(typeof payload.name === "string" && payload.name.trim().length > 0
+            ? { name: payload.name.trim() }
+            : {}),
+          config: nextConfig,
+          trustLevel: resolveSubscriptionTrustLevel(nextConfig),
+          ...(typeof payload.enabled === "boolean" ? { enabled: payload.enabled } : {}),
+          updatedAt: now,
+        };
+        state.subscriptions[existing.id] = updated;
+        counters.subscriptions_updated += 1;
+        const seq = broadcastDelta([{ op: "subscription.upserted", subscription: updated }]);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
+      case "DeleteSubscription": {
+        const existing = state.subscriptions[payload.subscriptionId];
+        if (!existing || existing.projectId !== payload.projectId) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_SUBSCRIPTION",
+            message: "Unknown subscriptionId.",
+          });
+          return;
+        }
+        delete state.subscriptions[existing.id];
+        counters.subscriptions_deleted += 1;
+        const seq = broadcastDelta([{ op: "subscription.removed", subscriptionId: existing.id }]);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
+      case "TriggerSubscriptionPoll": {
+        const existing = state.subscriptions[payload.subscriptionId];
+        if (!existing || existing.projectId !== payload.projectId) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_SUBSCRIPTION",
+            message: "Unknown subscriptionId.",
+          });
+          return;
+        }
+        const updated = {
+          ...existing,
+          lastTriggeredAt: now,
+          lastError: null,
+          updatedAt: now,
+        };
+        state.subscriptions[existing.id] = updated;
+        counters.subscription_polls += 1;
+        const seq = broadcastDelta([{ op: "subscription.upserted", subscription: updated }]);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
+      case "IssueDeviceToken": {
+        const deviceName = String(payload.deviceName ?? "").trim();
+        if (!deviceName) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_DEVICE",
+            message: "deviceName is required.",
+          });
+          return;
+        }
+        const scope = VALID_REMOTE_SCOPES.has(payload.scope) ? payload.scope : "supervisor";
+        const ttlMs =
+          payload.ttlMs === null
+            ? null
+            : typeof payload.ttlMs === "number" && payload.ttlMs > 0
+              ? payload.ttlMs
+              : DEFAULT_DEVICE_TOKEN_TTL_MS;
+        const token = `apd_${crypto.randomBytes(24).toString("base64url")}`;
+        const deviceId = nextId("device");
+        const device = {
+          id: deviceId,
+          deviceName,
+          scope,
+          tokenPrefix: token.slice(0, DEVICE_TOKEN_PREFIX_LENGTH),
+          createdAt: now,
+          expiresAt: ttlMs === null ? null : now + ttlMs,
+          lastUsedAt: null,
+          revokedAt: null,
+        };
+        state.pairedDevices[deviceId] = device;
+        state.deviceTokens[token] = deviceId;
+        counters.device_tokens_issued += 1;
+        safeSend(ws, {
+          t: "device.tokenIssued",
+          commandId,
+          issued: { device, token },
+        });
+        safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
+        broadcastSystemEvent({ type: "DeviceTokenIssued", device, at: now });
+        return;
+      }
+
+      case "RevokeDeviceToken": {
+        const existing = state.pairedDevices[payload.deviceId];
+        if (!existing) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_DEVICE",
+            message: "Unknown deviceId.",
+          });
+          return;
+        }
+        const revoked = existing.revokedAt !== null ? existing : { ...existing, revokedAt: now };
+        state.pairedDevices[existing.id] = revoked;
+        counters.device_tokens_revoked += 1;
+        for (const client of wss.clients) {
+          const ctx = clientAuthContexts.get(client);
+          if (ctx?.mode === "remote" && ctx.deviceId === existing.id) {
+            try {
+              client.close(4403, "Device token revoked");
+            } catch {
+              // ignore close error
+            }
+          }
+        }
+        safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
+        broadcastSystemEvent({ type: "DeviceTokenRevoked", device: revoked, at: now });
+        return;
+      }
+
+      case "ConfigureTailscaleServe": {
+        const enabled = Boolean(payload.enabled);
+        const nextStatus = {
+          ...state.tailscaleStatus,
+          serveActive: enabled,
+          serveUrl: enabled ? `https://${DEFAULT_FIXTURE.tailscaleDnsName}` : null,
+        };
+        state.tailscaleStatus = nextStatus;
+        counters.tailscale_serve_toggles += 1;
+        safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
+        broadcastSystemEvent({ type: "TailscaleStatusUpdated", status: nextStatus, at: now });
+        return;
+      }
+
+      case "BeginDaemonDrain": {
+        state.daemonStatus = {
+          ...syncDaemonStatusSnapshot(),
+          phase: "draining",
+          drainReason:
+            typeof payload.reason === "string" && payload.reason.trim().length > 0
+              ? payload.reason.trim()
+              : "update",
+          drainStartedAt: state.daemonStatus.drainStartedAt ?? now,
+          ...(typeof payload.pendingUpdateVersion === "string"
+            ? { pendingUpdateVersion: payload.pendingUpdateVersion }
+            : {}),
+        };
+        counters.drains_begun += 1;
+        safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
+        broadcastSystemEvent({ type: "DaemonDrainChanged", status: state.daemonStatus, at: now });
+        return;
+      }
+
+      case "CancelDaemonDrain": {
+        const {
+          drainReason: _r,
+          drainStartedAt: _s,
+          pendingUpdateVersion: _v,
+          ...rest
+        } = syncDaemonStatusSnapshot();
+        state.daemonStatus = { ...rest, phase: "running" };
+        counters.drains_cancelled += 1;
+        safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
+        broadcastSystemEvent({ type: "DaemonDrainChanged", status: state.daemonStatus, at: now });
+        return;
+      }
+
+      case "ForceInterruptAndDrain": {
+        const ops = [];
+        const interruptedThreadIds = new Set();
+        for (const entry of [...activeTurns.values()]) {
+          interruptedThreadIds.add(entry.threadId);
+        }
+        for (const threadId of interruptedThreadIds) {
+          cancelActiveTurnsForThread(threadId, ops, now);
+          const thread = state.threads[threadId];
+          if (thread) {
+            const nextThread = { ...thread, status: "idle", updatedAt: now };
+            state.threads[threadId] = nextThread;
+            ops.push({ op: "thread.upserted", thread: nextThread });
+          }
+        }
+        const seq = ops.length > 0 ? broadcastDelta(ops) : state.seq;
+        state.daemonStatus = {
+          ...syncDaemonStatusSnapshot(),
+          phase: "draining",
+          drainReason:
+            typeof payload.reason === "string" && payload.reason.trim().length > 0
+              ? payload.reason.trim()
+              : "force_interrupt",
+          drainStartedAt: state.daemonStatus.drainStartedAt ?? now,
+        };
+        counters.drains_forced += 1;
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        broadcastSystemEvent({ type: "DaemonDrainChanged", status: state.daemonStatus, at: now });
+        return;
+      }
+
       default: {
         safeSend(ws, {
           t: "command.error",
@@ -2541,8 +3151,37 @@ export async function startHarnessServer(options = {}) {
 
   const wss = new WebSocketServer({ noServer: true });
 
-  wss.on("connection", (ws) => {
+  wss.on("connection", (ws, req) => {
     counters.ws_connections += 1;
+    const reqUrl = new URL(req?.url ?? "/", origin);
+    const tokenParam = reqUrl.searchParams.get("token");
+    const authHeader = req?.headers?.authorization ?? "";
+    const bearerToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : null;
+    const suppliedToken = tokenParam ?? bearerToken;
+    const hasRemoteHeaders = Boolean(
+      req?.headers?.["tailscale-user-login"] ||
+        req?.headers?.["x-forwarded-for"] ||
+        req?.headers?.["x-anyprojects-remote"],
+    );
+    let authContext = LOCAL_AUTH_CONTEXT;
+    if (hasRemoteHeaders || suppliedToken !== null) {
+      const deviceId = suppliedToken ? state.deviceTokens[suppliedToken] : undefined;
+      const device = deviceId ? state.pairedDevices[deviceId] : undefined;
+      if (!device || !isPairedDeviceActive(device, Date.now())) {
+        counters.remote_auth_rejections += 1;
+        ws.close(4401, "Remote authentication required");
+        return;
+      }
+      const updated = { ...device, lastUsedAt: Date.now() };
+      state.pairedDevices[device.id] = updated;
+      authContext = {
+        mode: "remote",
+        scope: device.scope,
+        deviceId: device.id,
+        deviceName: device.deviceName,
+      };
+    }
+    clientAuthContexts.set(ws, authContext);
 
     ws.on("message", (raw) => {
       try {
@@ -2555,7 +3194,7 @@ export async function startHarnessServer(options = {}) {
         if (frame.t === "subscribe") {
           counters.ws_subscribes += 1;
           subscribedClients.add(ws);
-          safeSend(ws, buildSnapshot(frame.projectId));
+          safeSend(ws, buildSnapshot(frame.projectId, clientAuthContexts.get(ws)));
           return;
         }
         if (frame.t === "requestBody") {

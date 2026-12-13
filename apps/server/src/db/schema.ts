@@ -183,7 +183,10 @@ CREATE TABLE IF NOT EXISTS permissions (
   input_summary TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied', 'cancelled', 'expired')),
   created_at INTEGER NOT NULL,
-  resolved_at INTEGER
+  resolved_at INTEGER,
+  trust_level TEXT CHECK (trust_level IN ('trusted', 'untrusted')),
+  origin TEXT,
+  subscription_id TEXT
 );
 
 -- 5. Coordinator Durable Inbox
@@ -200,7 +203,8 @@ CREATE TABLE IF NOT EXISTS coordinator_inbox (
   trust_level TEXT NOT NULL DEFAULT 'trusted',
   status TEXT NOT NULL CHECK (status IN ('pending', 'delivered', 'superseded')),
   delivered_turn_id TEXT REFERENCES turns(id),
-  created_seq INTEGER NOT NULL
+  created_seq INTEGER NOT NULL,
+  summary TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_inbox_pending ON coordinator_inbox(thread_id, status, created_seq);
 
@@ -259,11 +263,41 @@ CREATE TABLE IF NOT EXISTS shared_context_proposals (
 CREATE TABLE IF NOT EXISTS subscriptions (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(id),
+  name TEXT NOT NULL DEFAULT '',
   source TEXT NOT NULL CHECK (source IN ('github_pr', 'github_ci', 'slack', 'cron')),
   config_json TEXT NOT NULL,
   cursor_state_json TEXT,
   enabled INTEGER NOT NULL DEFAULT 1,
+  trust_level TEXT NOT NULL DEFAULT 'untrusted' CHECK (trust_level IN ('trusted', 'untrusted')),
+  last_triggered_at INTEGER,
+  last_error TEXT,
+  dedupe_accepted_count INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_subscriptions_project ON subscriptions(project_id);
+
+-- Phase 5: accepted subscription trigger dedupe keys (one inbox item per external event)
+CREATE TABLE IF NOT EXISTS subscription_trigger_dedupe (
+  subscription_id TEXT NOT NULL,
+  dedupe_key TEXT NOT NULL,
+  inbox_item_id TEXT NOT NULL,
+  triggered_at INTEGER NOT NULL,
+  event_seq INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (subscription_id, dedupe_key)
+);
+
+-- Phase 5: paired remote devices. Only SHA-256 hashes of device tokens are stored.
+CREATE TABLE IF NOT EXISTS device_tokens (
+  id TEXT PRIMARY KEY,
+  device_name TEXT NOT NULL,
+  scope TEXT NOT NULL CHECK (scope IN ('supervisor', 'full')),
+  token_hash TEXT NOT NULL UNIQUE,
+  token_prefix TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER,
+  last_used_at INTEGER,
+  revoked_at INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS processes (

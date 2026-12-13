@@ -1,0 +1,383 @@
+import { describe, expect, it } from "vitest";
+import type { ClientCommandType } from "./commands.js";
+import { isSystemClientCommand } from "./commands.js";
+import {
+  type ControlSocketRequest,
+  type ControlSocketServerMessage,
+  canDaemonAcceptNewTurns,
+  type DaemonStatusSnapshot,
+  encodeControlSocketLine,
+  isDaemonDrainReady,
+  MAX_UNIX_SOCKET_PATH_BYTES_DARWIN,
+  parseControlSocketRequest,
+  parseControlSocketServerMessage,
+  resolveDaemonSocketPath,
+  resolvePermissionNotificationKind,
+  utf8ByteLength,
+} from "./daemon.js";
+import { isUntrustedPermission } from "./domain.js";
+import {
+  deriveDeviceTokenPrefix,
+  isClientFrameAllowedForAuthContext,
+  isCommandAllowedForAuthContext,
+  isCommandAllowedForRemoteScope,
+  isPairedDeviceActive,
+  LOCAL_AUTH_CONTEXT,
+  type PairedDeviceRecord,
+  REMOTE_COMMAND_ACCESS,
+  type RemoteAuthContext,
+} from "./remote.js";
+import {
+  ALL_SUBSCRIPTION_SOURCES,
+  isSubscriptionSource,
+  isValidCronExpression,
+  resolveSubscriptionConfigTrustLevel,
+  resolveSubscriptionTrustLevel,
+} from "./subscriptions.js";
+
+describe("resolveSubscriptionTrustLevel", () => {
+  it("always returns untrusted for external sources, even when trusted is requested", () => {
+    for (const source of ["github_pr", "github_ci", "slack"] as const) {
+      expect(resolveSubscriptionTrustLevel(source)).toBe("untrusted");
+      expect(resolveSubscriptionTrustLevel(source, "trusted")).toBe("untrusted");
+    }
+  });
+
+  it("returns trusted for cron unless untrusted is explicitly requested", () => {
+    expect(resolveSubscriptionTrustLevel("cron")).toBe("trusted");
+    expect(resolveSubscriptionTrustLevel("cron", "trusted")).toBe("trusted");
+    expect(resolveSubscriptionTrustLevel("cron", "untrusted")).toBe("untrusted");
+  });
+
+  it("reads the cron trust override from a full config", () => {
+    expect(
+      resolveSubscriptionConfigTrustLevel({
+        source: "cron",
+        schedule: "0 9 * * 1",
+        prompt: "audit",
+      }),
+    ).toBe("trusted");
+    expect(
+      resolveSubscriptionConfigTrustLevel({
+        source: "cron",
+        schedule: "0 9 * * 1",
+        prompt: "audit",
+        trustLevel: "untrusted",
+      }),
+    ).toBe("untrusted");
+    expect(
+      resolveSubscriptionConfigTrustLevel({ source: "slack", channelId: "C1", mentionOnly: true }),
+    ).toBe("untrusted");
+  });
+
+  it("recognizes subscription sources", () => {
+    expect(ALL_SUBSCRIPTION_SOURCES.every(isSubscriptionSource)).toBe(true);
+    expect(isSubscriptionSource("email")).toBe(false);
+    expect(isSubscriptionSource(3)).toBe(false);
+  });
+});
+
+describe("isValidCronExpression", () => {
+  it("accepts standard 5-field expressions", () => {
+    for (const expr of [
+      "* * * * *",
+      "*/15 * * * *",
+      "0 9 * * 1-5",
+      "0,30 8-18/2 1 1,6 0",
+      "5 4 * * 7",
+    ]) {
+      expect(isValidCronExpression(expr)).toBe(true);
+    }
+  });
+
+  it("rejects malformed or out-of-range expressions", () => {
+    for (const expr of [
+      "",
+      "* * * *",
+      "* * * * * *",
+      "60 * * * *",
+      "* 24 * * *",
+      "* * 0 * *",
+      "* * * 13 *",
+      "* * * * 8",
+      "*/0 * * * *",
+      "5-1 * * * *",
+      "@daily",
+      "a * * * *",
+    ]) {
+      expect(isValidCronExpression(expr)).toBe(false);
+    }
+  });
+});
+
+describe("remote scope gating", () => {
+  const supervisorAllowed: readonly ClientCommandType[] = [
+    "ResolvePermission",
+    "BatchResolvePermissions",
+    "ResumeAutonomousLoop",
+  ];
+
+  it("supervisor allows only permission resolution and autonomous-continue approval", () => {
+    const allowed = (Object.keys(REMOTE_COMMAND_ACCESS) as ClientCommandType[]).filter((type) =>
+      isCommandAllowedForRemoteScope(type, "supervisor"),
+    );
+    expect(allowed.sort()).toEqual([...supervisorAllowed].sort());
+  });
+
+  it("full allows every non-local command", () => {
+    expect(isCommandAllowedForRemoteScope("SendPrompt", "full")).toBe(true);
+    expect(isCommandAllowedForRemoteScope("CreateSubscription", "full")).toBe(true);
+    expect(isCommandAllowedForRemoteScope("BeginDaemonDrain", "full")).toBe(true);
+    expect(isCommandAllowedForRemoteScope("SendPrompt", "supervisor")).toBe(false);
+  });
+
+  it("never allows pairing or Tailscale configuration remotely", () => {
+    for (const type of [
+      "IssueDeviceToken",
+      "RevokeDeviceToken",
+      "ConfigureTailscaleServe",
+    ] as const) {
+      expect(isCommandAllowedForRemoteScope(type, "full")).toBe(false);
+      expect(isCommandAllowedForAuthContext(type, LOCAL_AUTH_CONTEXT)).toBe(true);
+    }
+  });
+
+  it("rejects unknown command types arriving from the wire", () => {
+    expect(isCommandAllowedForRemoteScope("toString" as ClientCommandType, "full")).toBe(false);
+  });
+
+  it("always allows read/subscribe frames and gates command frames", () => {
+    const remote: RemoteAuthContext = {
+      mode: "remote",
+      scope: "supervisor",
+      deviceId: "dev-1",
+      deviceName: "iPhone",
+    };
+    expect(
+      isClientFrameAllowedForAuthContext(
+        { t: "subscribe", projectId: "p1", liveThreads: [] },
+        remote,
+      ),
+    ).toBe(true);
+    expect(isClientFrameAllowedForAuthContext({ t: "requestBody", mid: "m1" }, remote)).toBe(true);
+    expect(
+      isClientFrameAllowedForAuthContext(
+        {
+          t: "command",
+          commandId: "c1",
+          payload: {
+            type: "SendPrompt",
+            projectId: "p1",
+            threadId: "t1",
+            userMessageId: "u",
+            text: "x",
+          },
+        },
+        remote,
+      ),
+    ).toBe(false);
+    expect(
+      isClientFrameAllowedForAuthContext(
+        {
+          t: "command",
+          commandId: "c2",
+          payload: {
+            type: "ResolvePermission",
+            projectId: "p1",
+            permissionId: "perm",
+            decision: "approved",
+          },
+        },
+        remote,
+      ),
+    ).toBe(true);
+  });
+});
+
+describe("paired devices", () => {
+  const device: PairedDeviceRecord = {
+    id: "dev-1",
+    deviceName: "iPad",
+    scope: "supervisor",
+    tokenPrefix: "apd_abcdefgh",
+    createdAt: 1_000,
+    expiresAt: 5_000,
+    lastUsedAt: null,
+    revokedAt: null,
+  };
+
+  it("is active only before expiry and while not revoked", () => {
+    expect(isPairedDeviceActive(device, 4_999)).toBe(true);
+    expect(isPairedDeviceActive(device, 5_000)).toBe(false);
+    expect(isPairedDeviceActive({ ...device, expiresAt: null }, 1e15)).toBe(true);
+    expect(isPairedDeviceActive({ ...device, revokedAt: 2_000 }, 1_500)).toBe(false);
+  });
+
+  it("derives a fixed-length token prefix", () => {
+    expect(deriveDeviceTokenPrefix("apd_abcdefghijklmnop")).toBe("apd_abcdefgh");
+  });
+});
+
+describe("system commands and untrusted permissions", () => {
+  it("classifies daemon-wide client commands", () => {
+    expect(isSystemClientCommand({ type: "CancelDaemonDrain" })).toBe(true);
+    expect(isSystemClientCommand({ type: "IssueDeviceToken", deviceName: "phone" })).toBe(true);
+    expect(
+      isSystemClientCommand({ type: "DeleteSubscription", projectId: "p", subscriptionId: "s" }),
+    ).toBe(false);
+  });
+
+  it("treats only explicit untrusted permissions as approval gates", () => {
+    expect(isUntrustedPermission({})).toBe(false);
+    expect(isUntrustedPermission({ trustLevel: "trusted" })).toBe(false);
+    expect(isUntrustedPermission({ trustLevel: "untrusted" })).toBe(true);
+    expect(resolvePermissionNotificationKind({ trustLevel: "untrusted" })).toBe(
+      "untrusted_approval",
+    );
+    expect(resolvePermissionNotificationKind({})).toBe("permission_requested");
+  });
+});
+
+describe("daemon drain", () => {
+  const base: DaemonStatusSnapshot = {
+    phase: "draining",
+    pid: 42,
+    version: "0.5.0",
+    protocolVersion: 1,
+    startedAt: 0,
+    wsPort: 4000,
+    safeMode: false,
+    activeTurnCount: 0,
+    pendingPermissionCount: 0,
+    activeWorkerCount: 0,
+  };
+
+  it("accepts new turns only while running", () => {
+    expect(canDaemonAcceptNewTurns("running")).toBe(true);
+    expect(canDaemonAcceptNewTurns("draining")).toBe(false);
+    expect(canDaemonAcceptNewTurns("shutting_down")).toBe(false);
+  });
+
+  it("is drain-ready once draining with no in-flight turns", () => {
+    expect(isDaemonDrainReady(base)).toBe(true);
+    expect(isDaemonDrainReady({ ...base, activeTurnCount: 1 })).toBe(false);
+    expect(isDaemonDrainReady({ ...base, phase: "running" })).toBe(false);
+  });
+});
+
+describe("control.sock NDJSON", () => {
+  it("round-trips requests", () => {
+    const requests: readonly ControlSocketRequest[] = [
+      { kind: "request", id: "1", method: "status" },
+      {
+        kind: "request",
+        id: "2",
+        method: "drain.begin",
+        params: { reason: "update", pendingUpdateVersion: "0.6.0" },
+      },
+      {
+        kind: "request",
+        id: "3",
+        method: "notifications.poll",
+        params: { afterId: null, limit: 10 },
+      },
+      { kind: "request", id: "4", method: "shutdown" },
+    ];
+    for (const request of requests) {
+      const line = encodeControlSocketLine(request);
+      expect(line.endsWith("\n")).toBe(true);
+      expect(line.slice(0, -1).includes("\n")).toBe(false);
+      expect(parseControlSocketRequest(line)).toEqual(request);
+    }
+  });
+
+  it("rejects malformed requests", () => {
+    for (const line of [
+      "not json",
+      "[]",
+      "null",
+      JSON.stringify({ kind: "request", id: 1, method: "status" }),
+      JSON.stringify({ kind: "request", id: "1", method: "rm -rf" }),
+      JSON.stringify({ kind: "response", id: "1", method: "status" }),
+      JSON.stringify({ kind: "request", id: "1", method: "drain.begin", params: "x" }),
+      JSON.stringify({ kind: "request", id: "1", method: "drain.begin", params: [] }),
+    ]) {
+      expect(parseControlSocketRequest(line)).toBeNull();
+    }
+  });
+
+  it("round-trips responses and pushes", () => {
+    const messages: readonly ControlSocketServerMessage[] = [
+      { kind: "response", id: "1", method: "shutdown", ok: true, result: { accepted: true } },
+      {
+        kind: "response",
+        id: "2",
+        method: "drain.begin",
+        ok: false,
+        error: { code: "INVALID_PHASE", message: "already shutting down" },
+      },
+      {
+        kind: "push",
+        topic: "notification",
+        event: {
+          id: "n1",
+          kind: "drain_ready",
+          projectId: null,
+          title: "Ready to update",
+          body: "All turns finished",
+          createdAt: 1,
+        },
+      },
+    ];
+    for (const message of messages) {
+      expect(parseControlSocketServerMessage(encodeControlSocketLine(message))).toEqual(message);
+    }
+    expect(
+      parseControlSocketServerMessage(
+        JSON.stringify({ kind: "push", topic: "status", status: null }),
+      ),
+    ).toBeNull();
+    expect(
+      parseControlSocketServerMessage(JSON.stringify({ kind: "request", id: "1" })),
+    ).toBeNull();
+  });
+});
+
+describe("resolveDaemonSocketPath", () => {
+  it("accepts default /tmp and fitting fallbackRootDir, and rejects fallback paths exceeding sun_path", () => {
+    const longDataDir =
+      "/Volumes/CorporateData/ManagedAccounts/Engineering/qa-user/Library/Application Support/anyprojects";
+    const defaultResolved = resolveDaemonSocketPath({
+      dataDir: longDataDir,
+      platform: "darwin",
+      uid: 501,
+    });
+    expect(defaultResolved.usedShortFallback).toBe(true);
+    expect(utf8ByteLength(defaultResolved.socketPath)).toBeLessThanOrEqual(
+      MAX_UNIX_SOCKET_PATH_BYTES_DARWIN,
+    );
+
+    const fittingFallback = "/tmp/ap-fit";
+    const fitResolved = resolveDaemonSocketPath({
+      dataDir: longDataDir,
+      platform: "darwin",
+      uid: 501,
+      fallbackRootDir: fittingFallback,
+    });
+    expect(fitResolved.usedShortFallback).toBe(true);
+    expect(fitResolved.socketPath.startsWith(`${fittingFallback}/ap-501-`)).toBe(true);
+    expect(utf8ByteLength(fitResolved.socketPath)).toBeLessThanOrEqual(
+      MAX_UNIX_SOCKET_PATH_BYTES_DARWIN,
+    );
+
+    const tooLongFallback = `/${"a".repeat(90)}`;
+    expect(() =>
+      resolveDaemonSocketPath({
+        dataDir: longDataDir,
+        platform: "darwin",
+        uid: 501,
+        fallbackRootDir: tooLongFallback,
+      }),
+    ).toThrow(/exceeds 103 UTF-8 bytes/);
+  });
+});

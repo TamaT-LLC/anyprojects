@@ -2,18 +2,28 @@ import {
   ALL_ENGINE_IDS,
   ALL_ROUTING_PRESETS,
   type CircuitBreakerState,
+  type ClientCommandType,
+  type DaemonStatusSnapshot,
   type EngineCircuitStatus,
   type EngineId,
+  type IssuedDeviceToken,
+  isCommandAllowedForAuthContext,
+  isUntrustedPermission,
+  LOCAL_AUTH_CONTEXT,
+  type PairedDeviceRecord,
   type Permission,
   type PermissionDecision,
   type Project,
   type PullRequestInfo,
   previewProjectRoutingSlots,
+  type RemoteAuthContext,
   type RoutingPreset,
   type SharedContextDocName,
   type SharedContextEntryDocName,
   type SharedContextSection,
   type SharedContextState,
+  type SubscriptionRecord,
+  type TailscaleStatus,
   type TaskItem,
   type TaskStatus,
   type Thread,
@@ -45,6 +55,7 @@ import {
   TurnStatusPill,
 } from "./EngineBadge.js";
 import { formatReminderTime } from "./LeftSidebar.js";
+import { type IssueDeviceTokenFormInput, RemoteAccessPanel } from "./RemoteAccessPanel.js";
 import {
   type AppendContextEntryInput,
   type ArchEditSectionDraftState,
@@ -54,9 +65,58 @@ import {
   type ReplaceContextSectionInput,
   SharedContextPanel,
 } from "./SharedContextPanel.js";
+import {
+  type CreateSubscriptionInput,
+  countEnabledSubscriptions,
+  SubscriptionsPanel,
+  UntrustedBadge,
+} from "./SubscriptionsPanel.js";
 import { TaskBoard, type TaskBoardViewMode } from "./TaskBoard.js";
 
-export type RightPaneTab = "inspector" | "tasks" | "context" | "diff";
+export type RightPaneTab = "inspector" | "tasks" | "context" | "diff" | "subs" | "remote";
+
+export interface PendingPermissionsByTrust {
+  readonly untrusted: readonly Permission[];
+  readonly trusted: readonly Permission[];
+}
+
+/** Untrusted (external-subscription) gates are kept apart so batch approve never includes them. */
+export function partitionPendingPermissionsByTrust(
+  permissions: readonly Permission[],
+): PendingPermissionsByTrust {
+  const untrusted: Permission[] = [];
+  const trusted: Permission[] = [];
+  for (const perm of permissions) {
+    if (perm.status !== "pending") {
+      continue;
+    }
+    if (isUntrustedPermission(perm)) {
+      untrusted.push(perm);
+    } else {
+      trusted.push(perm);
+    }
+  }
+  return { untrusted, trusted };
+}
+
+export function describeUntrustedPermission(
+  perm: Pick<Permission, "origin" | "subscriptionId" | "toolName">,
+  subscriptionName: string | undefined,
+): string {
+  const source = subscriptionName
+    ? `External subscription "${subscriptionName}"`
+    : perm.subscriptionId
+      ? "An external subscription"
+      : "An untrusted turn";
+  switch (perm.origin) {
+    case "mcp_spawn_worker":
+      return `${source} asked the Coordinator to spawn a new worker. Nothing runs until a human explicitly approves.`;
+    case "mcp_fork_arena":
+      return `${source} asked the Coordinator to fork an arena. Nothing runs until a human explicitly approves.`;
+    default:
+      return `${source} triggered ${perm.toolName}. Review the request carefully before approving.`;
+  }
+}
 
 export function handleRoutingPresetSelectChange(
   selectEl: { value: string },
@@ -294,6 +354,27 @@ export interface RightInspectorProps {
   readonly onScheduleReminder: (threadId: string, remindAt: number, note?: string) => void;
   readonly onCancelReminder: (threadId: string) => void;
   readonly onUpdateProjectSettings: (input: ProjectSettingsUpdateInput) => void;
+  // --- Phase 5 (all optional so Phase 1-4 callers keep compiling) ---
+  readonly authContext?: RemoteAuthContext | undefined;
+  readonly subscriptions?: readonly SubscriptionRecord[] | undefined;
+  readonly subscriptionsById?: Readonly<Record<string, SubscriptionRecord>> | undefined;
+  readonly pairedDevices?: readonly PairedDeviceRecord[] | undefined;
+  readonly tailscaleStatus?: TailscaleStatus | null | undefined;
+  readonly daemonStatus?: DaemonStatusSnapshot | null | undefined;
+  readonly issuedDeviceToken?: IssuedDeviceToken | null | undefined;
+  readonly nowMs?: number | undefined;
+  readonly onBatchResolvePermissions?:
+    | ((permissionIds: readonly string[], decision: PermissionDecision) => void)
+    | undefined;
+  readonly onCreateSubscription?: ((input: CreateSubscriptionInput) => boolean) | undefined;
+  readonly onToggleSubscription?: ((subscriptionId: string, enabled: boolean) => void) | undefined;
+  readonly onPollSubscription?: ((subscriptionId: string) => void) | undefined;
+  readonly onDeleteSubscription?: ((subscriptionId: string) => void) | undefined;
+  readonly onConfigureTailscaleServe?: ((enabled: boolean) => void) | undefined;
+  readonly onIssueDeviceToken?: ((input: IssueDeviceTokenFormInput) => boolean) | undefined;
+  readonly onRevokeDeviceToken?: ((deviceId: string) => void) | undefined;
+  readonly onDismissIssuedToken?: (() => void) | undefined;
+  readonly onBeginDrain?: (() => void) | undefined;
 }
 
 export function RightInspector(props: RightInspectorProps) {
@@ -409,6 +490,30 @@ export function RightInspector(props: RightInspectorProps) {
       .sort((a, b) => a.createdAt - b.createdAt),
   );
 
+  const pendingByTrust = createMemo(() => partitionPendingPermissionsByTrust(pendingPermissions()));
+
+  const authContext = (): RemoteAuthContext => props.authContext ?? LOCAL_AUTH_CONTEXT;
+  const isAllowed = (type: ClientCommandType): boolean =>
+    isCommandAllowedForAuthContext(type, authContext());
+  const canEditProjectSettings = () => props.isConnected && isAllowed("UpdateProjectSettings");
+
+  const subscriptionsList = (): readonly SubscriptionRecord[] => props.subscriptions ?? [];
+  const enabledSubscriptionCount = createMemo(() => countEnabledSubscriptions(subscriptionsList()));
+  const isDaemonDraining = () => props.daemonStatus?.phase === "draining";
+
+  const handleBatchResolve = (ids: readonly string[], decision: PermissionDecision) => {
+    if (ids.length === 0 || !props.isConnected) {
+      return;
+    }
+    if (props.onBatchResolvePermissions && isAllowed("BatchResolvePermissions")) {
+      props.onBatchResolvePermissions(ids, decision);
+      return;
+    }
+    for (const id of ids) {
+      props.onResolvePermission(id, decision);
+    }
+  };
+
   const resolvedPermissions = createMemo(() =>
     props.permissions
       .filter((p) => p.status !== "pending")
@@ -442,69 +547,150 @@ export function RightInspector(props: RightInspectorProps) {
     setActiveTab("diff");
   };
 
+  const renderPermissionCard = (perm: Permission) => {
+    const threadTitle = () => props.threads[perm.threadId]?.title ?? perm.threadId.slice(-6);
+    const isCurrentThread = () => perm.threadId === props.selectedThreadId;
+    const untrusted = isUntrustedPermission(perm);
+    const subscriptionName = () =>
+      perm.subscriptionId ? props.subscriptionsById?.[perm.subscriptionId]?.name : undefined;
+    return (
+      <div
+        data-permission-card={perm.id}
+        data-permission-trust={untrusted ? "untrusted" : "trusted"}
+        class={`rounded-xl border p-3 space-y-2.5 ${
+          untrusted
+            ? "border-rose-500/60 bg-rose-950/30 ring-1 ring-rose-500/30"
+            : isCurrentThread()
+              ? "border-amber-500/45 bg-amber-950/25"
+              : "border-amber-500/25 bg-zinc-900/80"
+        }`}
+      >
+        <Show when={untrusted}>
+          <div
+            role="note"
+            data-untrusted-approval-gate="true"
+            class="space-y-1 rounded-lg border border-rose-500/45 bg-rose-500/10 px-2.5 py-2"
+          >
+            <div class="flex items-center gap-1.5">
+              <span class="rounded bg-rose-500/30 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wide text-rose-100">
+                UNTRUSTED APPROVAL GATE
+              </span>
+              <Show when={perm.origin}>
+                {(origin) => <span class="font-mono text-[10px] text-rose-200/90">{origin()}</span>}
+              </Show>
+            </div>
+            <p class="text-[11px] leading-snug text-rose-100/90">
+              {describeUntrustedPermission(perm, subscriptionName())}
+            </p>
+          </div>
+        </Show>
+        <div class="flex items-start justify-between gap-2">
+          <div class="min-w-0">
+            <div class="flex items-center gap-1.5">
+              <span class="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-200">
+                {perm.toolKind}
+              </span>
+              <span class="truncate font-mono text-[12px] font-semibold text-zinc-100">
+                {perm.toolName}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => props.onSelectThread(perm.threadId)}
+              class="mt-0.5 text-left text-[11px] text-zinc-400 hover:text-sky-300"
+            >
+              Thread: {threadTitle()}
+            </button>
+          </div>
+          <PermissionStatusBadge status={perm.status} />
+        </div>
+
+        <div class="ap-scroll max-h-28 overflow-auto rounded-md border border-zinc-800/80 bg-zinc-950 px-2.5 py-2 font-mono text-[11.5px] leading-relaxed text-zinc-300 break-all">
+          {perm.inputSummary}
+        </div>
+
+        <div class="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            aria-label={untrusted ? `Approve untrusted ${perm.toolName}` : undefined}
+            disabled={!props.isConnected || !isAllowed("ResolvePermission")}
+            onClick={() => props.onResolvePermission(perm.id, "approved")}
+            class="rounded-lg bg-emerald-600 px-3 py-1.5 text-[12px] font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-50"
+          >
+            Approve
+          </button>
+          <button
+            type="button"
+            aria-label={untrusted ? `Deny untrusted ${perm.toolName}` : undefined}
+            disabled={!props.isConnected || !isAllowed("ResolvePermission")}
+            onClick={() => props.onResolvePermission(perm.id, "denied")}
+            class="rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-[12px] font-semibold text-rose-200 transition-colors hover:bg-rose-500/25 disabled:opacity-50"
+          >
+            Deny
+          </button>
+        </div>
+      </div>
+    );
+  };
+
   const renderPermissionCards = () => (
     <div class="space-y-2.5">
-      <For each={pendingPermissions()}>
-        {(perm) => {
-          const threadTitle = () => props.threads[perm.threadId]?.title ?? perm.threadId.slice(-6);
-          const isCurrentThread = () => perm.threadId === props.selectedThreadId;
-          return (
-            <div
-              data-permission-card={perm.id}
-              class={`rounded-xl border p-3 space-y-2.5 ${
-                isCurrentThread()
-                  ? "border-amber-500/45 bg-amber-950/25"
-                  : "border-amber-500/25 bg-zinc-900/80"
-              }`}
-            >
-              <div class="flex items-start justify-between gap-2">
-                <div class="min-w-0">
-                  <div class="flex items-center gap-1.5">
-                    <span class="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-200">
-                      {perm.toolKind}
-                    </span>
-                    <span class="truncate font-mono text-[12px] font-semibold text-zinc-100">
-                      {perm.toolName}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => props.onSelectThread(perm.threadId)}
-                    class="mt-0.5 text-left text-[11px] text-zinc-400 hover:text-sky-300"
-                  >
-                    Thread: {threadTitle()}
-                  </button>
-                </div>
-                <PermissionStatusBadge status={perm.status} />
-              </div>
-
-              <div class="ap-scroll max-h-28 overflow-auto rounded-md border border-zinc-800/80 bg-zinc-950 px-2.5 py-2 font-mono text-[11.5px] leading-relaxed text-zinc-300 break-all">
-                {perm.inputSummary}
-              </div>
-
-              <div class="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  disabled={!props.isConnected}
-                  onClick={() => props.onResolvePermission(perm.id, "approved")}
-                  class="rounded-lg bg-emerald-600 px-3 py-1.5 text-[12px] font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-50"
-                >
-                  Approve
-                </button>
-                <button
-                  type="button"
-                  disabled={!props.isConnected}
-                  onClick={() => props.onResolvePermission(perm.id, "denied")}
-                  class="rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-[12px] font-semibold text-rose-200 transition-colors hover:bg-rose-500/25 disabled:opacity-50"
-                >
-                  Deny
-                </button>
-              </div>
-            </div>
-          );
-        }}
-      </For>
+      <Show when={pendingByTrust().untrusted.length > 0}>
+        <div class="flex items-center justify-between gap-2 px-0.5">
+          <span class="flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-rose-300">
+            <UntrustedBadge title="Triggered by an external subscription" />
+            External triggers ({pendingByTrust().untrusted.length})
+          </span>
+          <span class="font-mono text-[10px] text-rose-300/80">never batch-approved</span>
+        </div>
+        <For each={pendingByTrust().untrusted}>{(perm) => renderPermissionCard(perm)}</For>
+      </Show>
+      <Show when={pendingByTrust().untrusted.length > 0 && pendingByTrust().trusted.length > 0}>
+        <div class="px-0.5 pt-1 text-[10.5px] font-semibold uppercase tracking-wider text-amber-300">
+          Trusted requests ({pendingByTrust().trusted.length})
+        </div>
+      </Show>
+      <For each={pendingByTrust().trusted}>{(perm) => renderPermissionCard(perm)}</For>
     </div>
+  );
+
+  const renderBatchPermissionControls = () => (
+    <Show when={pendingPermissions().length >= 2}>
+      <fieldset
+        aria-label="Batch Permission Controls"
+        class="m-0 grid min-w-0 grid-cols-2 gap-2 rounded-lg border border-zinc-800/80 bg-zinc-900/60 p-2"
+      >
+        <button
+          type="button"
+          data-batch-approve-trusted="true"
+          disabled={!props.isConnected || pendingByTrust().trusted.length === 0}
+          onClick={() =>
+            handleBatchResolve(
+              pendingByTrust().trusted.map((perm) => perm.id),
+              "approved",
+            )
+          }
+          title="Approves only trusted requests; untrusted gates must be approved one by one"
+          class="rounded-md border border-emerald-500/40 bg-emerald-600/20 px-2 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-600/30 disabled:opacity-50"
+        >
+          Approve All Trusted ({pendingByTrust().trusted.length})
+        </button>
+        <button
+          type="button"
+          data-batch-deny-all="true"
+          disabled={!props.isConnected || pendingPermissions().length === 0}
+          onClick={() =>
+            handleBatchResolve(
+              pendingPermissions().map((perm) => perm.id),
+              "denied",
+            )
+          }
+          class="rounded-md border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
+        >
+          Deny All ({pendingPermissions().length})
+        </button>
+      </fieldset>
+    </Show>
   );
 
   const statusBadgeClass = () => {
@@ -526,7 +712,7 @@ export function RightInspector(props: RightInspectorProps) {
         <div
           role="tablist"
           aria-label="Right Inspector Tabs"
-          class="grid flex-1 grid-cols-4 items-center gap-0.5 rounded-lg bg-zinc-900/90 p-0.5"
+          class="grid flex-1 grid-cols-6 items-center gap-0.5 rounded-lg bg-zinc-900/90 p-0.5"
         >
           <button
             type="button"
@@ -626,6 +812,45 @@ export function RightInspector(props: RightInspectorProps) {
               <span class="rounded-full bg-sky-500/20 px-1 py-0.5 font-mono text-[9.5px] font-semibold text-sky-300">
                 {props.diff?.files.length}
               </span>
+            </Show>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab() === "subs"}
+            aria-label="Subscriptions"
+            onClick={() => setActiveTab("subs")}
+            class={`flex items-center justify-center gap-1 rounded-md px-1 py-1 text-[11px] font-medium transition-colors ${
+              activeTab() === "subs"
+                ? "bg-zinc-800 text-zinc-100 shadow-sm"
+                : "text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            <span class="truncate">Subs</span>
+            <Show when={enabledSubscriptionCount() > 0}>
+              <span class="rounded-full bg-violet-500/20 px-1 py-0.5 font-mono text-[9.5px] font-semibold text-violet-300">
+                {enabledSubscriptionCount()}
+              </span>
+            </Show>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab() === "remote"}
+            aria-label="Remote Access"
+            onClick={() => setActiveTab("remote")}
+            class={`flex items-center justify-center gap-1 rounded-md px-1 py-1 text-[11px] font-medium transition-colors ${
+              activeTab() === "remote"
+                ? "bg-zinc-800 text-zinc-100 shadow-sm"
+                : "text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            <span class="truncate">Remote</span>
+            <Show when={isDaemonDraining() || props.issuedDeviceToken}>
+              <span
+                title={isDaemonDraining() ? "Daemon draining" : "Pairing token ready to copy"}
+                class="h-1.5 w-1.5 rounded-full bg-sky-400"
+              />
             </Show>
           </button>
         </div>
@@ -733,6 +958,41 @@ export function RightInspector(props: RightInspectorProps) {
             />
           </Match>
 
+          <Match when={activeTab() === "subs"}>
+            <SubscriptionsPanel
+              projectId={props.activeProject?.id}
+              projectName={props.activeProject?.name}
+              subscriptions={subscriptionsList()}
+              isConnected={props.isConnected}
+              canManage={isAllowed("CreateSubscription")}
+              onCreate={(input) => props.onCreateSubscription?.(input) ?? false}
+              onToggleEnabled={(id, enabled) => props.onToggleSubscription?.(id, enabled)}
+              onPollNow={(id) => props.onPollSubscription?.(id)}
+              onDelete={(id) => props.onDeleteSubscription?.(id)}
+            />
+          </Match>
+
+          <Match when={activeTab() === "remote"}>
+            <RemoteAccessPanel
+              authContext={authContext()}
+              tailscaleStatus={props.tailscaleStatus ?? null}
+              daemonStatus={props.daemonStatus ?? null}
+              pairedDevices={props.pairedDevices ?? []}
+              issuedDeviceToken={props.issuedDeviceToken ?? null}
+              isConnected={props.isConnected}
+              nowMs={props.nowMs ?? Date.now()}
+              canConfigureTailscale={isAllowed("ConfigureTailscaleServe")}
+              canIssueDeviceToken={isAllowed("IssueDeviceToken")}
+              canRevokeDeviceToken={isAllowed("RevokeDeviceToken")}
+              canBeginDrain={isAllowed("BeginDaemonDrain")}
+              onConfigureTailscaleServe={(enabled) => props.onConfigureTailscaleServe?.(enabled)}
+              onIssueDeviceToken={(input) => props.onIssueDeviceToken?.(input) ?? false}
+              onRevokeDeviceToken={(id) => props.onRevokeDeviceToken?.(id)}
+              onDismissIssuedToken={() => props.onDismissIssuedToken?.()}
+              onBeginDrain={() => props.onBeginDrain?.()}
+            />
+          </Match>
+
           <Match when={activeTab() === "inspector"}>
             {/* Inspector Heading & Thread Conflict Alert */}
             <div class="flex items-center justify-between px-0.5">
@@ -755,6 +1015,7 @@ export function RightInspector(props: RightInspectorProps) {
                   </span>
                   <span class="font-mono text-[10px] text-amber-300/90">Action required</span>
                 </div>
+                {renderBatchPermissionControls()}
                 {renderPermissionCards()}
               </section>
             </Show>
@@ -1064,7 +1325,7 @@ export function RightInspector(props: RightInspectorProps) {
                       type="checkbox"
                       aria-label="Auto-failover"
                       checked={project().autoFailoverEnabled}
-                      disabled={!props.isConnected}
+                      disabled={!canEditProjectSettings()}
                       onChange={(ev) => {
                         const nextValue = ev.currentTarget.checked;
                         ev.currentTarget.checked = project().autoFailoverEnabled;
@@ -1092,7 +1353,7 @@ export function RightInspector(props: RightInspectorProps) {
                       id="project-routing-preset"
                       aria-label="Routing Preset"
                       value={project().routingPreset ?? "balanced"}
-                      disabled={!props.isConnected}
+                      disabled={!canEditProjectSettings()}
                       onChange={(ev) => {
                         handleRoutingPresetSelectChange(
                           ev.currentTarget,
@@ -1122,7 +1383,7 @@ export function RightInspector(props: RightInspectorProps) {
                         type="checkbox"
                         aria-label="Require independent review"
                         checked={project().requireIndependentReview !== false}
-                        disabled={!props.isConnected}
+                        disabled={!canEditProjectSettings()}
                         onChange={(ev) => {
                           const nextValue = ev.currentTarget.checked;
                           ev.currentTarget.checked = project().requireIndependentReview !== false;
@@ -1232,13 +1493,13 @@ export function RightInspector(props: RightInspectorProps) {
                           aria-label="Worktree Setup Script"
                           placeholder="e.g. cp .env.example .env && pnpm install --offline"
                           value={effectiveSetupScriptDraft()}
-                          disabled={!props.isConnected}
+                          disabled={!canEditProjectSettings()}
                           onInput={(ev) => handleSetupScriptInput(ev.currentTarget.value)}
                           class="min-w-0 flex-1 resize-y rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder-zinc-400 outline-none focus:border-sky-500 disabled:opacity-50"
                         />
                         <button
                           type="submit"
-                          disabled={!props.isConnected}
+                          disabled={!canEditProjectSettings()}
                           class="shrink-0 rounded-md border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
                         >
                           Save

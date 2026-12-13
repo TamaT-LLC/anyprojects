@@ -59,7 +59,8 @@ export type AggregateKind =
   | "context"
   | "arena"
   | "circuit"
-  | "failover";
+  | "failover"
+  | "subscription";
 
 export type EngineSessionStatus = "active" | "superseded" | "expired" | "crashed";
 
@@ -194,6 +195,13 @@ export interface Turn {
   readonly endedAt: number | null;
 }
 
+/**
+ * Where a Permission request came from. `acp` = engine `request_permission` (Phase 1-4 default
+ * when omitted); `mcp_spawn_worker` / `mcp_fork_arena` = Coordinator MCP tool calls held behind
+ * the human approval gate because the originating turn is `untrusted` (§2.7).
+ */
+export type PermissionOrigin = "acp" | "mcp_spawn_worker" | "mcp_fork_arena";
+
 export interface Permission {
   readonly id: string;
   readonly threadId: string;
@@ -206,6 +214,17 @@ export interface Permission {
   readonly status: PermissionStatus;
   readonly createdAt: number;
   readonly resolvedAt: number | null;
+  /** Trust of the turn that raised the request; omitted = `"trusted"` (Phase 1-4 rows). */
+  readonly trustLevel?: TrustLevel;
+  /** Omitted = `"acp"`. */
+  readonly origin?: PermissionOrigin;
+  /** Set when the originating turn was triggered by a Subscription. */
+  readonly subscriptionId?: string | null;
+}
+
+/** `true` when this request must be surfaced as an untrusted human approval gate. */
+export function isUntrustedPermission(permission: Pick<Permission, "trustLevel">): boolean {
+  return permission.trustLevel === "untrusted";
 }
 
 export interface MessageItem {

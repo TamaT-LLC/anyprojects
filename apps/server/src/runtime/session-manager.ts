@@ -25,6 +25,7 @@ import type {
   ThreadDiffPayload,
   ThreadRole,
   ThreadWorktreeInfo,
+  TrustLevel,
 } from "@anyprojects/contracts";
 import {
   ANYPROJECTS_MCP_SERVER_NAME,
@@ -209,6 +210,8 @@ export interface SessionManagerOptions {
   readonly inboxScheduler?: InboxScheduler;
   /** Enable Worker automatic single finish nudge when ending turn without calling finish (default: true). */
   readonly enableWorkerFinishNudge?: boolean;
+  /** Optional turn-admission guard (pauses queued worker promotions while daemon is draining). */
+  readonly canAcceptNewTurns?: () => boolean;
   readonly now?: () => number;
   readonly nextId?: () => string;
 }
@@ -288,8 +291,11 @@ export function evaluatePermissionPolicy(params: {
   readonly rawInput?: unknown;
   readonly worktreePath: string | null;
   readonly readOnly?: boolean;
+  /** Trust of the active turn; `untrusted` never auto-allows mutating/external tools. */
+  readonly trustLevel?: TrustLevel;
 }): PermissionPolicyOutcome {
   if (isAnyProjectsMcpToolName(params.toolName)) {
+    // AnyProjects MCP tools enforce the untrusted spawn/arena approval gate server-side.
     return "auto_allow";
   }
 
@@ -305,7 +311,8 @@ export function evaluatePermissionPolicy(params: {
   // - Auto-allow reads/writes strictly inside the assigned worktreePath
   // - Escalate writes outside worktreePath, execute (git push / destructive cmds), fetch, or unknown
   if (WORKER_FILE_WRITE_TOOL_KINDS.has(params.toolKind)) {
-    if (!params.worktreePath) {
+    if (!params.worktreePath || params.trustLevel === "untrusted") {
+      // Untrusted turns (Lean `evaluateToolPolicy .worker .untrusted .write`) require a human.
       return "escalate";
     }
     const paths = extractCandidatePathsFromRawInput(params.rawInput);
@@ -434,6 +441,7 @@ export class SessionManager {
   private readonly enableWorkerFinishNudge: boolean;
   private udsMcpServer: UdsMcpServer | undefined;
   private inboxScheduler: InboxScheduler | undefined;
+  private canAcceptNewTurns: (() => boolean) | undefined;
   private readonly now: () => number;
   private readonly nextId: () => string;
 
@@ -459,6 +467,16 @@ export class SessionManager {
   private readonly btwLaunchMetaByThread = new Map<string, BtwLaunchMeta>();
   private readonly workerFinishCalledTurns = new Set<string>();
   private readonly workerFinishCalledThreads = new Set<string>();
+  private readonly deferredWorkerNudges = new Map<
+    string,
+    {
+      readonly projectId: string;
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly triggerKind: "user" | "inbox" | "handover" | "subscription";
+      readonly trustLevel: "trusted" | "untrusted";
+    }
+  >();
   private readonly queuedWorkers: PendingWorkerLaunchRequest[] = [];
   private readonly untrustedWorkersByPermissionId = new Map<string, PendingWorkerLaunchRequest[]>();
   private readonly deferredSessionDisposals = new Map<string, SessionHandle[]>();
@@ -505,6 +523,7 @@ export class SessionManager {
     this.enableWorkerFinishNudge = options.enableWorkerFinishNudge ?? true;
     this.udsMcpServer = options.udsMcpServer;
     this.inboxScheduler = options.inboxScheduler;
+    this.canAcceptNewTurns = options.canAcceptNewTurns;
     this.now = options.now ?? (() => Date.now());
     this.nextId = options.nextId ?? (() => ulid());
 
@@ -519,6 +538,63 @@ export class SessionManager {
 
   setInboxScheduler(scheduler: InboxScheduler): void {
     this.inboxScheduler = scheduler;
+  }
+
+  setCanAcceptNewTurns(guard: () => boolean): void {
+    this.canAcceptNewTurns = guard;
+  }
+
+  private isDaemonAcceptingNewTurns(): boolean {
+    return this.canAcceptNewTurns ? this.canAcceptNewTurns() : true;
+  }
+
+  /** Re-evaluates queued workers & pending handovers (used when daemon drain is cancelled). */
+  resumeQueuedWorkers(): void {
+    if (this.shuttingDown || !this.isDaemonAcceptingNewTurns()) {
+      return;
+    }
+    if (this.deferredWorkerNudges.size > 0) {
+      const nudges = [...this.deferredWorkerNudges.values()];
+      this.deferredWorkerNudges.clear();
+      const nudgeState = this.commandQueue.getState();
+      for (const nudge of nudges) {
+        const thread = nudgeState.threads[nudge.threadId];
+        const hasActiveTurn =
+          this.activeTurns.has(nudge.threadId) ||
+          Object.values(nudgeState.turns).some(
+            (t) => t.threadId === nudge.threadId && isTurnActive(t.status),
+          );
+        if (thread?.role !== "worker" || thread.status === "archived" || hasActiveTurn) {
+          continue;
+        }
+        void this.handleWorkerEndTurnFinishCheck(
+          nudge.projectId,
+          nudge.threadId,
+          nudge.turnId,
+          nudge.triggerKind,
+          nudge.trustLevel,
+        );
+      }
+    }
+    const projectIds = new Set<string>();
+    for (const worker of this.queuedWorkers) {
+      projectIds.add(worker.projectId);
+    }
+    const state = this.commandQueue.getState();
+    for (const [pendingTid, pending] of Object.entries(state.pendingHandoverByThread)) {
+      const thread = state.threads[pendingTid];
+      if (
+        thread &&
+        thread.role === "worker" &&
+        thread.status !== "archived" &&
+        thread.preferredEngine === pending.targetEngine
+      ) {
+        projectIds.add(thread.projectId);
+      }
+    }
+    for (const projectId of projectIds) {
+      void this.tryPromoteQueuedWorkers(projectId);
+    }
   }
 
   markWorkerFinishCalled(workerThreadId: string, turnId: string | null): void {
@@ -751,6 +827,42 @@ export class SessionManager {
 
   getActiveTurnCount(): number {
     return this.activeTurns.size;
+  }
+
+  /**
+   * Cancels every active turn cleanly without shutting down the daemon (`ForceInterruptAndDrain`).
+   */
+  async interruptAllActiveTurns(reason = "daemon_drain_force_interrupt"): Promise<number> {
+    const state = this.commandQueue.getState();
+    const activeTurns = Object.values(state.turns).filter(
+      (turn) =>
+        turn.status === "requested" || turn.status === "dispatched" || turn.status === "streaming",
+    );
+    let interrupted = 0;
+    for (const turn of activeTurns) {
+      const thread = state.threads[turn.threadId];
+      if (!thread) {
+        continue;
+      }
+      const inflight = this.wsGateway.getInflightMessagesForTurn(turn.id);
+      try {
+        await this.commandQueue.enqueue({
+          source: "runtime",
+          command: {
+            type: "CancelTurn",
+            projectId: thread.projectId,
+            threadId: turn.threadId,
+            turnId: turn.id,
+            reason,
+            ...(inflight.length > 0 ? { inflightMessages: inflight } : {}),
+          },
+        });
+        interrupted += 1;
+      } catch {
+        // Turn may have transitioned concurrently; ignore.
+      }
+    }
+    return interrupted;
   }
 
   getActiveSessionEngines(): ReadonlyMap<string, EngineId> {
@@ -1419,6 +1531,7 @@ export class SessionManager {
           releaseWinner();
           if (
             !this.shuttingDown &&
+            this.isDaemonAcceptingNewTurns() &&
             this.commandQueue.getState().pendingHandoverByThread[payload.winnerThreadId]
           ) {
             await this.commandQueue
@@ -1593,6 +1706,7 @@ export class SessionManager {
     }
     this.queuedPromotionRetryTimers.clear();
     this.queuedPromotionRetryAttempts.clear();
+    this.deferredWorkerNudges.clear();
 
     // Step 1: Reject new external commands
     this.commandQueue.setRejectingExternalCommands(true);
@@ -2302,10 +2416,17 @@ export class SessionManager {
       }
 
       const runningCount = countRunningWorkers(postWtState, request.projectId);
-      if (project && runningCount >= project.maxConcurrentWorkers) {
+      if (
+        !this.isDaemonAcceptingNewTurns() ||
+        (project && runningCount >= project.maxConcurrentWorkers)
+      ) {
         // Keep the approved permissionId intact in SQLite so restart recovery still resumes cleanly
         if (!this.queuedWorkers.some((w) => w.workerThreadId === request.workerThreadId)) {
-          this.queuedWorkers.push({ ...request, reason: "queued" });
+          this.queuedWorkers.push({
+            ...request,
+            reason: "queued",
+            trustLevel: request.trustLevel ?? "untrusted",
+          });
         }
         continue;
       }
@@ -2315,7 +2436,7 @@ export class SessionManager {
   }
 
   private async tryPromoteQueuedWorkers(projectId: string): Promise<void> {
-    if (this.shuttingDown) {
+    if (this.shuttingDown || !this.isDaemonAcceptingNewTurns()) {
       return;
     }
     const state = this.commandQueue.getState();
@@ -2326,7 +2447,11 @@ export class SessionManager {
     let runningCount = countRunningWorkers(state, projectId);
     const attemptedInPass = new Set<string>();
 
-    while (runningCount < project.maxConcurrentWorkers) {
+    while (
+      !this.shuttingDown &&
+      this.isDaemonAcceptingNewTurns() &&
+      runningCount < project.maxConcurrentWorkers
+    ) {
       const idx = this.queuedWorkers.findIndex(
         (w) => w.projectId === projectId && !attemptedInPass.has(w.workerThreadId),
       );
@@ -2343,7 +2468,7 @@ export class SessionManager {
         runningCount += 1;
       }
     }
-    if (!this.shuttingDown) {
+    if (!this.shuttingDown && this.isDaemonAcceptingNewTurns()) {
       const latestState = this.commandQueue.getState();
       const latestProject = latestState.projects[projectId];
       if (latestProject) {
@@ -2352,7 +2477,11 @@ export class SessionManager {
         for (const [pendingThreadId, pending] of Object.entries(
           latestState.pendingHandoverByThread,
         )) {
-          if (this.shuttingDown || runningCount >= latestProject.maxConcurrentWorkers) {
+          if (
+            this.shuttingDown ||
+            !this.isDaemonAcceptingNewTurns() ||
+            runningCount >= latestProject.maxConcurrentWorkers
+          ) {
             break;
           }
           const thread = latestState.threads[pendingThreadId];
@@ -2423,6 +2552,12 @@ export class SessionManager {
     if (this.shuttingDown) {
       return false;
     }
+    if (!this.isDaemonAcceptingNewTurns()) {
+      if (!this.queuedWorkers.some((w) => w.workerThreadId === request.workerThreadId)) {
+        this.queuedWorkers.push(request);
+      }
+      return false;
+    }
 
     const state = this.commandQueue.getState();
     const worker = state.threads[request.workerThreadId];
@@ -2466,6 +2601,12 @@ export class SessionManager {
     }
 
     const hasTask = Boolean(state.tasks[request.taskId]);
+    if (!this.isDaemonAcceptingNewTurns()) {
+      if (!this.queuedWorkers.some((w) => w.workerThreadId === request.workerThreadId)) {
+        this.queuedWorkers.push(request);
+      }
+      return false;
+    }
     try {
       await this.commandQueue.enqueue({
         source: "runtime",
@@ -2477,7 +2618,9 @@ export class SessionManager {
           userMessageId: this.nextId(),
           text: request.prompt,
           triggerKind: "user",
-          trustLevel: "trusted",
+          trustLevel:
+            request.trustLevel ??
+            (request.reason === "untrusted_approval" ? "untrusted" : "trusted"),
           promoteQueued: true,
           ...(hasTask ? { promoteTaskId: request.taskId } : {}),
         },
@@ -3719,6 +3862,16 @@ export class SessionManager {
     }
 
     if (triggerKind !== "finish_nudge") {
+      if (!this.isDaemonAcceptingNewTurns()) {
+        this.deferredWorkerNudges.set(threadId, {
+          projectId,
+          threadId,
+          turnId,
+          triggerKind,
+          trustLevel,
+        });
+        return;
+      }
       try {
         await this.commandQueue.enqueue({
           source: "runtime",
@@ -4894,6 +5047,7 @@ export class SessionManager {
         const thread = this.commandQueue.getState().threads[threadId];
         const role: ThreadRole = thread?.role ?? "worker";
         const worktree = this.mainDb.getThreadWorktree(threadId);
+        const activeTurnTrust = this.commandQueue.getState().turns[turnId]?.trustLevel ?? "trusted";
         const policy = evaluatePermissionPolicy({
           role,
           toolName: event.toolName,
@@ -4901,6 +5055,7 @@ export class SessionManager {
           rawInput: event.rawInput,
           worktreePath: worktree?.worktreePath ?? null,
           ...(thread?.readOnly === true ? { readOnly: true } : {}),
+          trustLevel: activeTurnTrust,
         });
 
         if (policy === "auto_allow") {
@@ -4946,6 +5101,8 @@ export class SessionManager {
             toolName: event.toolName,
             toolKind: event.toolKind,
             inputSummary: summarizeInput(event.title, event.rawInput),
+            trustLevel: activeTurnTrust,
+            origin: "acp",
           },
         });
         break;

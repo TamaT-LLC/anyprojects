@@ -1,0 +1,516 @@
+import { existsSync } from "node:fs";
+import { chmod, rm } from "node:fs/promises";
+import { createServer as createNetServer, type Server, type Socket } from "node:net";
+import {
+  type ControlSocketErrorCode,
+  type ControlSocketMethod,
+  type ControlSocketRequest,
+  type ControlSocketServerMessage,
+  type DaemonStatusSnapshot,
+  type DesktopNotificationEvent,
+  type DrainBeginParams,
+  encodeControlSocketLine,
+  type ForceInterruptParams,
+  isControlSocketMethod,
+  isDaemonDrainReady,
+  type NotificationsPollParams,
+  type NotificationsPollResult,
+  parseControlSocketRequest,
+} from "@anyprojects/contracts";
+import { monotonicFactory } from "ulid";
+import { validateUdsSocketPathLength } from "../mcp/uds-mcp-server.js";
+
+const DEFAULT_NOTIFICATION_CAPACITY = 200;
+const DEFAULT_POLL_LIMIT = 100;
+const SOCKET_FILE_MODE = 0o600;
+/** Drops a client whose single NDJSON line grows beyond this many bytes without a newline. */
+const MAX_LINE_BYTES = 1024 * 1024;
+
+export class ControlSocketMethodError extends Error {
+  constructor(
+    readonly code: ControlSocketErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = "ControlSocketMethodError";
+  }
+}
+
+/** Daemon operations behind `control.sock`. Methods may throw `ControlSocketMethodError`. */
+export interface ControlSocketDaemonController {
+  getStatus(): DaemonStatusSnapshot;
+  beginDrain(params: DrainBeginParams): Promise<DaemonStatusSnapshot>;
+  cancelDrain(): Promise<DaemonStatusSnapshot>;
+  forceInterruptAndDrain(params: ForceInterruptParams): Promise<DaemonStatusSnapshot>;
+  markShuttingDown?(): void;
+  requestShutdown(params: { readonly force: boolean }): void;
+}
+
+export type DesktopNotificationInput = Omit<DesktopNotificationEvent, "id" | "createdAt"> & {
+  readonly createdAt?: number;
+};
+
+export interface DesktopNotificationHubOptions {
+  readonly capacity?: number;
+  readonly now?: () => number;
+  /** Must be monotonic and lexicographically sortable (default: ulid `monotonicFactory`). */
+  readonly nextId?: () => string;
+}
+
+/** Bounded ring buffer of desktop notifications with cursor polling and live subscribers. */
+export class DesktopNotificationHub {
+  private readonly capacity: number;
+  private readonly now: () => number;
+  private readonly nextId: () => string;
+  private readonly events: DesktopNotificationEvent[] = [];
+  private readonly listeners = new Set<(event: DesktopNotificationEvent) => void>();
+
+  constructor(options: DesktopNotificationHubOptions = {}) {
+    const capacity = options.capacity ?? DEFAULT_NOTIFICATION_CAPACITY;
+    this.capacity = Number.isInteger(capacity) && capacity > 0 ? capacity : 1;
+    this.now = options.now ?? Date.now;
+    if (options.nextId) {
+      this.nextId = options.nextId;
+    } else {
+      const factory = monotonicFactory();
+      this.nextId = () => factory();
+    }
+  }
+
+  publish(input: DesktopNotificationInput): DesktopNotificationEvent {
+    const { createdAt, ...rest } = input;
+    const event: DesktopNotificationEvent = {
+      ...rest,
+      id: this.nextId(),
+      createdAt: createdAt ?? this.now(),
+    };
+    this.events.push(event);
+    if (this.events.length > this.capacity) {
+      this.events.splice(0, this.events.length - this.capacity);
+    }
+    for (const listener of [...this.listeners]) {
+      try {
+        listener(event);
+      } catch {
+        // A failing subscriber must not block the others or the publisher.
+      }
+    }
+    return event;
+  }
+
+  poll(params: NotificationsPollParams = {}): NotificationsPollResult {
+    const afterId = params.afterId ?? null;
+    const limit = normalizePollLimit(params.limit);
+    const pending =
+      afterId === null ? this.events : this.events.filter((event) => event.id > afterId);
+    const events = pending.slice(0, limit);
+    const last = events.at(-1);
+    const cursor = last ? last.id : afterId !== null ? afterId : (this.events.at(-1)?.id ?? null);
+    return { events, cursor };
+  }
+
+  subscribe(listener: (event: DesktopNotificationEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+}
+
+function normalizePollLimit(limit: number | undefined): number {
+  if (limit === undefined || !Number.isFinite(limit)) {
+    return DEFAULT_POLL_LIMIT;
+  }
+  return Math.max(1, Math.floor(limit));
+}
+
+export interface ControlSocketSession {
+  handleLine(line: string): Promise<void>;
+  close(): void;
+}
+
+export interface ControlSocketServerOptions {
+  readonly controller: ControlSocketDaemonController;
+  readonly notifications: DesktopNotificationHub;
+  readonly platform?: NodeJS.Platform;
+}
+
+type MethodOutcome =
+  | { readonly ok: true; readonly result: unknown; readonly after?: () => void }
+  | { readonly ok: false; readonly code: ControlSocketErrorCode; readonly message: string };
+
+interface RejectedLine {
+  readonly id: string;
+  readonly code: ControlSocketErrorCode;
+  readonly message: string;
+}
+
+/** Classifies a line `parseControlSocketRequest` rejected: unknown method vs malformed. */
+function classifyRejectedLine(line: string): RejectedLine {
+  let value: unknown;
+  try {
+    value = JSON.parse(line);
+  } catch {
+    return { id: "", code: "BAD_REQUEST", message: "control socket line is not valid JSON" };
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return { id: "", code: "BAD_REQUEST", message: "control socket line must be a JSON object" };
+  }
+  const obj = value as Readonly<Record<string, unknown>>;
+  const id = typeof obj["id"] === "string" ? obj["id"] : "";
+  const method = obj["method"];
+  const params = obj["params"];
+  const paramsValid =
+    params === undefined ||
+    (typeof params === "object" && params !== null && !Array.isArray(params));
+  if (
+    obj["kind"] === "request" &&
+    typeof obj["id"] === "string" &&
+    typeof method === "string" &&
+    !isControlSocketMethod(method) &&
+    paramsValid
+  ) {
+    return { id, code: "UNKNOWN_METHOD", message: `unknown method: ${method}` };
+  }
+  return { id, code: "BAD_REQUEST", message: "malformed control socket request" };
+}
+
+function requestParams(request: ControlSocketRequest): Readonly<Record<string, unknown>> {
+  const params: unknown = "params" in request ? request.params : undefined;
+  return typeof params === "object" && params !== null && !Array.isArray(params)
+    ? (params as Readonly<Record<string, unknown>>)
+    : {};
+}
+
+function optionalString(
+  params: Readonly<Record<string, unknown>>,
+  key: string,
+): string | undefined | null {
+  const value = params[key];
+  if (value === undefined) {
+    return undefined;
+  }
+  return typeof value === "string" ? value : null;
+}
+
+/**
+ * Transport-agnostic NDJSON request handler for `control.sock`
+ * (`@anyprojects/contracts` daemon.ts). `listen()` hosts it on a standalone `0600` UDS.
+ */
+export class ControlSocketServer {
+  private readonly controller: ControlSocketDaemonController;
+  private readonly notifications: DesktopNotificationHub;
+  private readonly platform: NodeJS.Platform;
+  private readonly sessions = new Set<SessionState>();
+  private server: Server | null = null;
+  private sockPath: string | null = null;
+
+  constructor(options: ControlSocketServerOptions) {
+    this.controller = options.controller;
+    this.notifications = options.notifications;
+    this.platform = options.platform ?? process.platform;
+  }
+
+  createSession(write: (line: string) => void): ControlSocketSession {
+    return this.openSession(write).session;
+  }
+
+  private openSession(write: (line: string) => void): {
+    readonly state: SessionState;
+    readonly session: ControlSocketSession;
+  } {
+    const state = new SessionState(write);
+    this.sessions.add(state);
+    const session: ControlSocketSession = {
+      handleLine: (line) => this.handleLine(state, line),
+      close: () => {
+        state.close();
+        this.sessions.delete(state);
+      },
+    };
+    return { state, session };
+  }
+
+  pushStatus(status: DaemonStatusSnapshot): void {
+    for (const state of this.sessions) {
+      if (state.subscribed) {
+        state.send({ kind: "push", topic: "status", status });
+      }
+    }
+  }
+
+  async listen(sockPath: string): Promise<void> {
+    if (this.server) {
+      return;
+    }
+    validateUdsSocketPathLength(sockPath, this.platform);
+    if (existsSync(sockPath)) {
+      await rm(sockPath, { force: true });
+    }
+    const server = createNetServer((socket) => {
+      this.attachSocket(socket);
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(sockPath, () => {
+        server.off("error", reject);
+        resolve();
+      });
+    });
+    await chmod(sockPath, SOCKET_FILE_MODE);
+    this.server = server;
+    this.sockPath = sockPath;
+  }
+
+  async close(): Promise<void> {
+    for (const state of this.sessions) {
+      state.close();
+    }
+    this.sessions.clear();
+    const server = this.server;
+    this.server = null;
+    if (server) {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+    }
+    const sockPath = this.sockPath;
+    this.sockPath = null;
+    if (sockPath) {
+      await rm(sockPath, { force: true });
+    }
+  }
+
+  private attachSocket(socket: Socket): void {
+    const { state, session } = this.openSession((line) => {
+      if (!socket.destroyed && socket.writable) {
+        socket.write(line);
+      }
+    });
+    state.onClose(() => {
+      socket.destroy();
+    });
+    let buffer = "";
+    let chain = Promise.resolve();
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk: string) => {
+      buffer += chunk;
+      if (Buffer.byteLength(buffer, "utf8") > MAX_LINE_BYTES && !buffer.includes("\n")) {
+        socket.destroy();
+        return;
+      }
+      let newline = buffer.indexOf("\n");
+      while (newline >= 0) {
+        const line = buffer.slice(0, newline);
+        buffer = buffer.slice(newline + 1);
+        if (line.trim().length > 0) {
+          chain = chain.then(() => session.handleLine(line));
+        }
+        newline = buffer.indexOf("\n");
+      }
+    });
+    socket.on("error", () => {
+      session.close();
+    });
+    socket.on("close", () => {
+      session.close();
+    });
+  }
+
+  private async handleLine(state: SessionState, line: string): Promise<void> {
+    if (state.closed) {
+      return;
+    }
+    const request = parseControlSocketRequest(line);
+    if (!request) {
+      const rejected = classifyRejectedLine(line);
+      state.send({
+        kind: "response",
+        id: rejected.id,
+        method: null,
+        ok: false,
+        error: { code: rejected.code, message: rejected.message },
+      });
+      return;
+    }
+    const outcome = await this.dispatch(state, request);
+    if (outcome.ok) {
+      state.send({
+        kind: "response",
+        id: request.id,
+        method: request.method,
+        ok: true,
+        result: outcome.result,
+      } as ControlSocketServerMessage);
+      if (outcome.after) {
+        setImmediate(outcome.after);
+      }
+      return;
+    }
+    state.send({
+      kind: "response",
+      id: request.id,
+      method: request.method,
+      ok: false,
+      error: { code: outcome.code, message: outcome.message },
+    });
+  }
+
+  private async dispatch(
+    state: SessionState,
+    request: ControlSocketRequest,
+  ): Promise<MethodOutcome> {
+    try {
+      return await this.invoke(state, request.method, requestParams(request));
+    } catch (err) {
+      if (err instanceof ControlSocketMethodError) {
+        return { ok: false, code: err.code, message: err.message };
+      }
+      return {
+        ok: false,
+        code: "INTERNAL",
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  private async invoke(
+    state: SessionState,
+    method: ControlSocketMethod,
+    params: Readonly<Record<string, unknown>>,
+  ): Promise<MethodOutcome> {
+    switch (method) {
+      case "status":
+        return { ok: true, result: this.controller.getStatus() };
+      case "drain.begin": {
+        const reason = optionalString(params, "reason");
+        const pendingUpdateVersion = optionalString(params, "pendingUpdateVersion");
+        if (reason === null || pendingUpdateVersion === null) {
+          return badRequest("reason and pendingUpdateVersion must be strings");
+        }
+        const result = await this.controller.beginDrain({
+          ...(reason !== undefined ? { reason } : {}),
+          ...(pendingUpdateVersion !== undefined ? { pendingUpdateVersion } : {}),
+        });
+        return { ok: true, result };
+      }
+      case "drain.cancel":
+        return { ok: true, result: await this.controller.cancelDrain() };
+      case "drain.force_interrupt": {
+        const reason = optionalString(params, "reason");
+        if (reason === null) {
+          return badRequest("reason must be a string");
+        }
+        const result = await this.controller.forceInterruptAndDrain(
+          reason !== undefined ? { reason } : {},
+        );
+        return { ok: true, result };
+      }
+      case "shutdown":
+        return this.handleShutdown(params);
+      case "notifications.poll":
+        return this.handlePoll(params);
+      case "notifications.subscribe":
+        state.subscribe(this.notifications);
+        return { ok: true, result: { subscribed: true } };
+    }
+  }
+
+  private handleShutdown(params: Readonly<Record<string, unknown>>): MethodOutcome {
+    const force = params["force"];
+    if (force !== undefined && typeof force !== "boolean") {
+      return badRequest("force must be a boolean");
+    }
+    const forced = force === true;
+    if (!forced && !isDaemonDrainReady(this.controller.getStatus())) {
+      return {
+        ok: false,
+        code: "INVALID_PHASE",
+        message: "shutdown requires a completed drain (or force: true)",
+      };
+    }
+    // Transition phase to `shutting_down` synchronously before sending the response so no
+    // concurrent `drain.cancel` or turn dispatch can sneak in before `setImmediate` runs.
+    this.controller.markShuttingDown?.();
+    return {
+      ok: true,
+      result: { accepted: true },
+      after: () => {
+        try {
+          this.controller.requestShutdown({ force: forced });
+        } catch {
+          // The response was already sent; shutdown failures are logged by the controller.
+        }
+      },
+    };
+  }
+
+  private handlePoll(params: Readonly<Record<string, unknown>>): MethodOutcome {
+    const afterId = params["afterId"];
+    const limit = params["limit"];
+    if (afterId !== undefined && afterId !== null && typeof afterId !== "string") {
+      return badRequest("afterId must be a string or null");
+    }
+    if (limit !== undefined && (typeof limit !== "number" || !Number.isFinite(limit))) {
+      return badRequest("limit must be a finite number");
+    }
+    return {
+      ok: true,
+      result: this.notifications.poll({
+        ...(afterId !== undefined ? { afterId } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+      }),
+    };
+  }
+}
+
+function badRequest(message: string): MethodOutcome {
+  return { ok: false, code: "BAD_REQUEST", message };
+}
+
+class SessionState {
+  closed = false;
+  subscribed = false;
+  private unsubscribe: (() => void) | null = null;
+  private readonly closeListeners: Array<() => void> = [];
+
+  constructor(private readonly write: (line: string) => void) {}
+
+  send(message: ControlSocketServerMessage): void {
+    if (this.closed) {
+      return;
+    }
+    try {
+      this.write(encodeControlSocketLine(message));
+    } catch {
+      this.close();
+    }
+  }
+
+  subscribe(hub: DesktopNotificationHub): void {
+    this.subscribed = true;
+    if (this.unsubscribe) {
+      return;
+    }
+    this.unsubscribe = hub.subscribe((event) => {
+      this.send({ kind: "push", topic: "notification", event });
+    });
+  }
+
+  onClose(listener: () => void): void {
+    this.closeListeners.push(listener);
+  }
+
+  close(): void {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    this.subscribed = false;
+    this.unsubscribe?.();
+    this.unsubscribe = null;
+    for (const listener of this.closeListeners.splice(0)) {
+      listener();
+    }
+  }
+}

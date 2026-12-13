@@ -35,6 +35,7 @@ import type {
   SharedContextProposalTargetDoc,
   SharedContextSection,
   SharedContextState,
+  SubscriptionRecord,
   TaskItem,
   TaskStatus,
   Thread,
@@ -49,7 +50,22 @@ import type {
   WorkspaceProjectionSnapshot,
 } from "@anyprojects/contracts";
 import Database from "better-sqlite3";
-import type { OrchestratorState, PendingFailoverHandover } from "../orchestrator/state-machine.js";
+import {
+  MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS,
+  type OrchestratorState,
+  type PendingFailoverHandover,
+  recordSubscriptionDedupeKey,
+  type SubscriptionDedupeState,
+} from "../orchestrator/state-machine.js";
+import type { DeviceTokenRow } from "../remote/pairing.js";
+import {
+  mapDeviceTokenRow,
+  mapPermissionPhase5Fields,
+  mapSubscriptionRow,
+  type RawDeviceTokenRow,
+  type RawSubscriptionDedupeRow,
+  type RawSubscriptionRow,
+} from "./phase5-rows.js";
 import { MAIN_DB_SCHEMA_SQL } from "./schema.js";
 
 export interface StoredEventRow {
@@ -265,6 +281,9 @@ interface RawPermissionRow {
   status: Permission["status"];
   created_at: number;
   resolved_at: number | null;
+  trust_level?: string | null;
+  origin?: string | null;
+  subscription_id?: string | null;
 }
 
 interface RawEventRow {
@@ -359,6 +378,7 @@ interface RawInboxRow {
   status: string;
   delivered_turn_id: string | null;
   created_seq: number;
+  summary?: string | null;
 }
 
 interface RawTaskRow {
@@ -628,6 +648,7 @@ function mapPermission(row: RawPermissionRow): Permission {
     status: row.status,
     createdAt: row.created_at,
     resolvedAt: row.resolved_at,
+    ...mapPermissionPhase5Fields(row),
   };
 }
 
@@ -701,6 +722,9 @@ function parseSharedContextSections(sectionsJson: string): SharedContextSection[
 }
 
 function mapInboxRow(row: RawInboxRow, projectId?: string, summary?: string): CoordinatorInboxItem {
+  const effectiveSummary =
+    summary ??
+    (typeof row.summary === "string" && row.summary.length > 0 ? row.summary : undefined);
   return {
     id: row.id,
     ...(projectId !== undefined ? { projectId } : {}),
@@ -713,7 +737,7 @@ function mapInboxRow(row: RawInboxRow, projectId?: string, summary?: string): Co
     status: row.status as InboxItemStatus,
     deliveredTurnId: row.delivered_turn_id,
     createdSeq: row.created_seq,
-    ...(summary !== undefined ? { summary } : {}),
+    ...(effectiveSummary !== undefined ? { summary: effectiveSummary } : {}),
   };
 }
 
@@ -861,6 +885,38 @@ export class MainDb {
     ensureColumn(this.writer, "threads", "routing_json", "TEXT");
     ensureColumn(this.writer, "threads", "used_families_json", "TEXT");
     ensureColumn(this.writer, "engine_sessions", "model", "TEXT");
+    // Phase 5: untrusted approval metadata, subscription columns, persisted inbox summaries.
+    ensureColumn(
+      this.writer,
+      "permissions",
+      "trust_level",
+      "TEXT CHECK (trust_level IN ('trusted', 'untrusted'))",
+    );
+    ensureColumn(this.writer, "permissions", "origin", "TEXT");
+    ensureColumn(this.writer, "permissions", "subscription_id", "TEXT");
+    ensureColumn(this.writer, "coordinator_inbox", "summary", "TEXT");
+    ensureColumn(this.writer, "subscriptions", "name", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn(
+      this.writer,
+      "subscriptions",
+      "trust_level",
+      "TEXT NOT NULL DEFAULT 'untrusted' CHECK (trust_level IN ('trusted', 'untrusted'))",
+    );
+    ensureColumn(this.writer, "subscriptions", "last_triggered_at", "INTEGER");
+    ensureColumn(this.writer, "subscriptions", "last_error", "TEXT");
+    ensureColumn(
+      this.writer,
+      "subscriptions",
+      "dedupe_accepted_count",
+      "INTEGER NOT NULL DEFAULT 0",
+    );
+    ensureColumn(this.writer, "subscriptions", "created_at", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn(
+      this.writer,
+      "subscription_trigger_dedupe",
+      "event_seq",
+      "INTEGER NOT NULL DEFAULT 0",
+    );
 
     if (dbPath !== ":memory:") {
       this.reader = new Database(dbPath, { readonly: true, fileMustExist: true });
@@ -1424,6 +1480,8 @@ export class MainDb {
       engineCircuits,
       failoverSuggestions,
       pendingHandoverByThread,
+      subscriptions: this.readSubscriptionsMap(),
+      subscriptionDedupeKeys: this.readSubscriptionDedupeKeyMap(),
     };
   }
 
@@ -1619,6 +1677,7 @@ export class MainDb {
       arenas,
       engineCircuits,
       failoverSuggestions,
+      subscriptions: this.readSubscriptionsMap(projectId || undefined),
       ...(safeMode !== undefined ? { safeMode } : {}),
     };
 
@@ -2410,6 +2469,180 @@ export class MainDb {
       .prepare(`SELECT * FROM coordinator_inbox ORDER BY created_seq ASC`)
       .all() as RawInboxRow[];
     return rows.map((row) => mapInboxRow(row));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Phase 5: Subscriptions (projected by EventSink) and paired device tokens
+  // (daemon-wide, written directly; only SHA-256 hashes are ever stored).
+  // ---------------------------------------------------------------------------
+
+  listSubscriptions(projectId?: string): SubscriptionRecord[] {
+    const rows = (
+      projectId !== undefined
+        ? this.reader
+            .prepare(
+              `SELECT * FROM subscriptions WHERE project_id = ? ORDER BY created_at ASC, id ASC`,
+            )
+            .all(projectId)
+        : this.reader.prepare(`SELECT * FROM subscriptions ORDER BY created_at ASC, id ASC`).all()
+    ) as RawSubscriptionRow[];
+    const out: SubscriptionRecord[] = [];
+    for (const row of rows) {
+      const mapped = mapSubscriptionRow(row);
+      if (mapped) {
+        out.push(mapped);
+      }
+    }
+    return out;
+  }
+
+  getSubscription(subscriptionId: string): SubscriptionRecord | null {
+    const row = this.reader
+      .prepare(`SELECT * FROM subscriptions WHERE id = ?`)
+      .get(subscriptionId) as RawSubscriptionRow | undefined;
+    return row ? mapSubscriptionRow(row) : null;
+  }
+
+  readSubscriptionsMap(projectId?: string): Record<string, SubscriptionRecord> {
+    const map: Record<string, SubscriptionRecord> = {};
+    for (const sub of this.listSubscriptions(projectId)) {
+      map[sub.id] = sub;
+    }
+    return map;
+  }
+
+  private readSubscriptionDedupeKeyMap(): Record<string, SubscriptionDedupeState> {
+    interface DedupeRowWithCount extends RawSubscriptionDedupeRow {
+      dedupe_accepted_count: number | null;
+    }
+    const rows = this.reader
+      .prepare(
+        `SELECT
+           d.subscription_id,
+           d.dedupe_key,
+           d.inbox_item_id,
+           s.dedupe_accepted_count
+         FROM (
+           SELECT
+             subscription_id,
+             dedupe_key,
+             inbox_item_id,
+             event_seq,
+             triggered_at,
+             rowid,
+             ROW_NUMBER() OVER (
+               PARTITION BY subscription_id
+               ORDER BY event_seq DESC, triggered_at DESC, rowid DESC
+             ) AS rn
+           FROM subscription_trigger_dedupe
+         ) d
+         LEFT JOIN subscriptions s ON s.id = d.subscription_id
+         WHERE d.rn <= ?
+         ORDER BY d.subscription_id ASC, d.event_seq ASC, d.triggered_at ASC, d.rowid ASC`,
+      )
+      .all(MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS * 2) as DedupeRowWithCount[];
+
+    const bySub = new Map<string, DedupeRowWithCount[]>();
+    for (const row of rows) {
+      const list = bySub.get(row.subscription_id);
+      if (list) {
+        list.push(row);
+      } else {
+        bySub.set(row.subscription_id, [row]);
+      }
+    }
+
+    const map: Record<string, SubscriptionDedupeState> = {};
+    for (const [subscriptionId, subRows] of bySub) {
+      const acceptedCount = subRows[0]?.dedupe_accepted_count ?? 0;
+      if (acceptedCount <= 0) {
+        let bucket: SubscriptionDedupeState | undefined;
+        for (const row of subRows) {
+          bucket = recordSubscriptionDedupeKey(bucket, row.dedupe_key, row.inbox_item_id);
+        }
+        if (bucket) {
+          map[subscriptionId] = bucket;
+        }
+        continue;
+      }
+
+      const currentSize = ((acceptedCount - 1) % MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS) + 1;
+      const previousSize =
+        acceptedCount > MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS
+          ? MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS
+          : 0;
+      const relevant = subRows.slice(-(currentSize + previousSize));
+      const splitAt = Math.max(0, relevant.length - currentSize);
+      const previous: Record<string, string> = {};
+      for (const row of relevant.slice(0, splitAt)) {
+        previous[row.dedupe_key] = row.inbox_item_id;
+      }
+      const current: Record<string, string> = {};
+      const currentRows = relevant.slice(splitAt);
+      for (const row of currentRows) {
+        current[row.dedupe_key] = row.inbox_item_id;
+      }
+      map[subscriptionId] = {
+        current,
+        currentCount: currentRows.length,
+        previous,
+      };
+    }
+    return map;
+  }
+
+  insertDeviceToken(row: DeviceTokenRow): void {
+    this.writer
+      .prepare(
+        `INSERT INTO device_tokens
+           (id, device_name, scope, token_hash, token_prefix, created_at, expires_at, last_used_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        row.id,
+        row.deviceName,
+        row.scope,
+        row.tokenHash,
+        row.tokenPrefix,
+        row.createdAt,
+        row.expiresAt,
+        row.lastUsedAt,
+        row.revokedAt,
+      );
+  }
+
+  getDeviceToken(id: string): DeviceTokenRow | null {
+    const row = this.writer.prepare(`SELECT * FROM device_tokens WHERE id = ?`).get(id) as
+      | RawDeviceTokenRow
+      | undefined;
+    return row ? mapDeviceTokenRow(row) : null;
+  }
+
+  /** Exact-match lookup by SHA-256 hex; callers re-verify with a timing-safe comparison. */
+  findDeviceTokenByHash(tokenHash: string): DeviceTokenRow | null {
+    const row = this.writer
+      .prepare(`SELECT * FROM device_tokens WHERE token_hash = ?`)
+      .get(tokenHash) as RawDeviceTokenRow | undefined;
+    return row ? mapDeviceTokenRow(row) : null;
+  }
+
+  listDeviceTokens(): DeviceTokenRow[] {
+    const rows = this.writer
+      .prepare(`SELECT * FROM device_tokens ORDER BY created_at ASC, id ASC`)
+      .all() as RawDeviceTokenRow[];
+    return rows.map(mapDeviceTokenRow);
+  }
+
+  touchDeviceToken(id: string, lastUsedAt: number): void {
+    this.writer
+      .prepare(`UPDATE device_tokens SET last_used_at = ? WHERE id = ?`)
+      .run(lastUsedAt, id);
+  }
+
+  revokeDeviceToken(id: string, revokedAt: number): void {
+    this.writer
+      .prepare(`UPDATE device_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?`)
+      .run(revokedAt, id);
   }
 
   listInboxItems(threadId: string, status?: InboxItemStatus): CoordinatorInboxItem[] {

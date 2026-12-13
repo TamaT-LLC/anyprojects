@@ -252,16 +252,20 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     });
     activeServers.push(server);
 
-    // 1. Verify control.sock exists with strict chmod 0600
-    const sockPath = server.controlSockPath;
+    // 1. Verify mcp.sock and control.sock are separate and both have strict chmod 0600
+    const sockPath = server.mcpSockPath;
+    const controlSockPath = server.controlSockPath;
     const udsMcpServer = server.udsMcpServer;
     expect(sockPath).not.toBeNull();
+    expect(controlSockPath).not.toBeNull();
+    expect(sockPath).not.toBe(controlSockPath);
     expect(udsMcpServer).not.toBeNull();
-    if (!sockPath || !udsMcpServer) {
-      throw new Error("Expected controlSockPath and udsMcpServer");
+    if (!sockPath || !controlSockPath || !udsMcpServer) {
+      throw new Error("Expected mcpSockPath, controlSockPath, and udsMcpServer");
     }
     const mode = statSync(sockPath).mode & 0o777;
     expect(mode).toBe(0o600);
+    expect(statSync(controlSockPath).mode & 0o777).toBe(0o600);
 
     // Create Project + initial goal document
     await server.commandQueue.enqueue({
