@@ -1,5 +1,5 @@
 import type { EngineErrorKind, EngineId } from "./engines.js";
-import type { RoutingPreset, WorkerRoutingMetadata } from "./routing.js";
+import type { ModelFamily, RoutingPreset, WorkerRoutingMetadata } from "./routing.js";
 
 export type ThreadRole = "coordinator" | "worker";
 
@@ -102,6 +102,7 @@ export interface Thread {
   readonly readOnly?: boolean;
   readonly requiresDetachedWorktree?: boolean;
   readonly routing?: WorkerRoutingMetadata | null;
+  readonly usedFamilies?: readonly ModelFamily[];
   readonly remindAt: number | null;
   readonly remindNote?: string | null;
   readonly finishSummary: string | null;

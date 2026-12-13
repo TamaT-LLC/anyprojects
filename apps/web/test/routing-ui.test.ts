@@ -1,5 +1,6 @@
 import { previewProjectRoutingSlots } from "@anyprojects/contracts";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { handleRoutingPresetSelectChange } from "../src/components/RightInspector.js";
 
 describe("Routing settings UI preview helper", () => {
   it("computes live 5-slot preview reacting to preset, defaultWorkerEngine, and circuit breakers", () => {
@@ -36,5 +37,19 @@ describe("Routing settings UI preview helper", () => {
       },
     });
     expect(withOpenGrok.find((e) => e.slot === "explore")?.resolved?.engine).toBe("antigravity");
+  });
+
+  it("reverts routing preset select value back to saved preset before submitting update command", () => {
+    const fakeSelect = { value: "speed" };
+    const onUpdate = vi.fn();
+    handleRoutingPresetSelectChange(fakeSelect, "balanced", onUpdate);
+    expect(fakeSelect.value).toBe("balanced");
+    expect(onUpdate).toHaveBeenCalledWith({ routingPreset: "speed" });
+
+    // Defaults to balanced when savedPreset is undefined
+    fakeSelect.value = "quality";
+    handleRoutingPresetSelectChange(fakeSelect, undefined, onUpdate);
+    expect(fakeSelect.value).toBe("balanced");
+    expect(onUpdate).toHaveBeenLastCalledWith({ routingPreset: "quality" });
   });
 });

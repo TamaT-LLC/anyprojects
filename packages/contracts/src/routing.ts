@@ -305,6 +305,13 @@ export function isAvailabilityErrorKind(errorKind: string | null | undefined): b
   );
 }
 
+function getOwnProfile(
+  profiles: Readonly<Record<string, ExecutionProfile>>,
+  profileId: string,
+): ExecutionProfile | undefined {
+  return Object.hasOwn(profiles, profileId) ? profiles[profileId] : undefined;
+}
+
 function stablePrioritizeEngine(
   profileIds: readonly string[],
   preferredEngine: EngineId,
@@ -313,7 +320,7 @@ function stablePrioritizeEngine(
   const preferred: string[] = [];
   const rest: string[] = [];
   for (const id of profileIds) {
-    const profile = profiles[id];
+    const profile = getOwnProfile(profiles, id);
     if (profile?.engine === preferredEngine) {
       preferred.push(id);
     } else {
@@ -421,6 +428,16 @@ function globToRegExp(glob: string): RegExp {
   let i = 0;
   while (i < normalized.length) {
     const ch = normalized[i] ?? "";
+    if (
+      ch === "/" &&
+      normalized[i + 1] === "*" &&
+      normalized[i + 2] === "*" &&
+      i + 3 === normalized.length
+    ) {
+      regexStr += "(?:/.*)?";
+      i += 3;
+      continue;
+    }
     if (ch === "*") {
       const next = normalized[i + 1];
       const afterNext = normalized[i + 2];
@@ -463,7 +480,7 @@ export function findMatchingHighRiskGlob(
   }
   const compiled = highRiskGlobs.map((pattern) => ({ pattern, re: globToRegExp(pattern) }));
   for (const rawPath of targetPaths) {
-    const normalizedPath = rawPath.replaceAll("\\", "/").replace(/^\.\//, "");
+    const normalizedPath = rawPath.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
     for (const entry of compiled) {
       if (entry.re.test(normalizedPath)) {
         return entry.pattern;
@@ -537,15 +554,16 @@ function determineSlot(
       slotReason = `retry_held:${retry.heldSlot}`;
     }
     if (retry.failureKind === "quality" && !input.profileId) {
-      if (slot === "implement" || slot === "visual") {
-        slot = "implement_hard";
-        slotReason = "retry_quality_escalation";
-      } else if (slot === "implement_hard") {
+      if (retry.heldSlot === "implement_hard") {
         return {
           ok: false,
           message:
             "Previous implement_hard worker failed with a quality error; escalation exhausted. Use fork_arena or consult the user.",
         };
+      }
+      if (slot === "implement" || slot === "visual") {
+        slot = "implement_hard";
+        slotReason = "retry_quality_escalation";
       }
     }
   }
@@ -573,7 +591,7 @@ function filterCandidates(params: {
   let hadSeparationConflict = false;
 
   for (const profileId of params.candidateIds) {
-    const profile = params.policy.profiles[profileId];
+    const profile = getOwnProfile(params.policy.profiles, profileId);
     if (!profile) {
       continue;
     }
@@ -650,7 +668,7 @@ export function resolveWorkerRoute(input: ResolveWorkerRouteInput): ResolveWorke
 
   let candidateIds: readonly string[];
   if (input.profileId) {
-    if (!policy.profiles[input.profileId]) {
+    if (!getOwnProfile(policy.profiles, input.profileId)) {
       return {
         ok: false,
         code: "INVALID_PROFILE",

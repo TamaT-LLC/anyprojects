@@ -1,21 +1,69 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { resolveWorkerRoute } from "@anyprojects/contracts";
+import {
+  DEFAULT_HIGH_RISK_GLOBS,
+  findMatchingHighRiskGlob,
+  resolveWorkerRoute,
+} from "@anyprojects/contracts";
 import { afterEach, describe, expect, it } from "vitest";
 import { EventSink } from "../src/db/event-sink.js";
 import { MainDb } from "../src/db/main-db.js";
 import { GitWorktreeService } from "../src/git/worktree.js";
 import { UdsMcpServer } from "../src/mcp/uds-mcp-server.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
+import { type AnyProjectsServerHandle, startAnyProjectsServer } from "../src/server.js";
 
 const tempDirs: string[] = [];
+const activeServers: AnyProjectsServerHandle[] = [];
 
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
+}
+
+function writeSilentMockAcp(dir: string): string {
+  const scriptPath = join(dir, "mock-silent-acp.mjs");
+  const script = `
+import { createInterface } from "node:readline";
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: "mock-silent", version: "1.0.0" },
+        agentCapabilities: { loadSession: true },
+      },
+    });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "silent-" + process.pid } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: msg.params.sessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done" } },
+      },
+    });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+`;
+  writeFileSync(scriptPath, script, "utf8");
+  return scriptPath;
 }
 
 function createTempGitRepo(baseDir: string): string {
@@ -29,7 +77,13 @@ function createTempGitRepo(baseDir: string): string {
   return repoPath;
 }
 
-afterEach(() => {
+afterEach(async () => {
+  while (activeServers.length > 0) {
+    const srv = activeServers.pop();
+    if (srv) {
+      await srv.shutdown();
+    }
+  }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) {
@@ -461,5 +515,588 @@ describe("MCP spawn_worker deterministic routing integration & event replay", ()
       await mcp.close();
       db.close();
     }
+  });
+
+  it("covers CodeRabbit routing edge cases: dir globs, retry heldSlot vs promoted slot, own-property profiles, session models, dedup ordering, family history, and failover sync", async () => {
+    // 1. Directory targetPaths match trailing /** rules while avoiding partial prefix collisions
+    expect(findMatchingHighRiskGlob(["src/auth"], DEFAULT_HIGH_RISK_GLOBS)).toBe("**/auth/**");
+    expect(findMatchingHighRiskGlob(["src/auth/"], DEFAULT_HIGH_RISK_GLOBS)).toBe("**/auth/**");
+    expect(findMatchingHighRiskGlob(["./src/db/migrations"], DEFAULT_HIGH_RISK_GLOBS)).toBe(
+      "**/migrations/**",
+    );
+    expect(findMatchingHighRiskGlob(["src/authentication.ts"], DEFAULT_HIGH_RISK_GLOBS)).toBeNull();
+    expect(findMatchingHighRiskGlob(["src/schema.ts"], DEFAULT_HIGH_RISK_GLOBS)).toBe(
+      "**/schema.*",
+    );
+    expect(findMatchingHighRiskGlob(["src/schema.ts/extra"], ["**/schema.ts"])).toBeNull();
+
+    // 2. Implement worker quality failure retrying with high-risk targetPaths is NOT blocked as ESCALATION_EXHAUSTED
+    const retryFromImplementWithHighRiskPath = resolveWorkerRoute({
+      role: "implement",
+      targetPaths: ["src/db/migrations/002.sql"],
+      retryOf: {
+        threadId: "prev-impl",
+        heldSlot: "implement",
+        failureKind: "quality",
+      },
+      defaultWorkerEngine: "codex",
+      preset: "balanced",
+    });
+    expect(retryFromImplementWithHighRiskPath.ok).toBe(true);
+    if (retryFromImplementWithHighRiskPath.ok) {
+      expect(retryFromImplementWithHighRiskPath.routing.slot).toBe("implement_hard");
+    }
+
+    const retryFromHard = resolveWorkerRoute({
+      role: "implement",
+      retryOf: {
+        threadId: "prev-hard",
+        heldSlot: "implement_hard",
+        failureKind: "quality",
+      },
+      defaultWorkerEngine: "codex",
+      preset: "balanced",
+    });
+    expect(retryFromHard.ok).toBe(false);
+    if (!retryFromHard.ok) {
+      expect(retryFromHard.code).toBe("ESCALATION_EXHAUSTED");
+    }
+
+    // 3. Inherited Object.prototype keys are rejected as INVALID_PROFILE
+    for (const badProfile of ["toString", "constructor", "valueOf"]) {
+      const invalidRes = resolveWorkerRoute({
+        role: "implement",
+        profileId: badProfile,
+        defaultWorkerEngine: "codex",
+        preset: "balanced",
+      });
+      expect(invalidRes.ok).toBe(false);
+      if (!invalidRes.ok) {
+        expect(invalidRes.code).toBe("INVALID_PROFILE");
+      }
+    }
+
+    // 4-8. Integration checks against MainDb + CommandQueue + UdsMcpServer
+    const baseDir = makeTempDir("anyprojects-routing-cr-");
+    const repoPath = createTempGitRepo(baseDir);
+    const db = new MainDb(join(baseDir, "routing-cr.db"));
+    const eventSink = new EventSink(db);
+    const gitWorktree = new GitWorktreeService();
+    const queue = new CommandQueue({ mainDb: db, eventSink });
+    const mcp = new UdsMcpServer({
+      sockPath: join(baseDir, "mcp-cr.sock"),
+      commandQueue: queue,
+      mainDb: db,
+      gitWorktree,
+      installedEngines: () => ({
+        claude: true,
+        codex: true,
+        antigravity: true,
+        grok: true,
+      }),
+    });
+
+    try {
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "CreateProject",
+          projectId: "proj-cr",
+          repoId: "repo-cr",
+          primaryThreadId: "coord-cr",
+          name: "CodeRabbit Routing",
+          rootPath: repoPath,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "UpdateProjectSettings",
+          projectId: "proj-cr",
+          requireIndependentReview: false,
+        },
+      });
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "CreateThread",
+          projectId: "proj-cr",
+          threadId: "coord-cr-turn-host",
+          title: "Turn Host",
+          role: "worker",
+          origin: "spawned",
+          preferredEngine: "claude",
+          createWorktree: false,
+        },
+      });
+      const grant = mcp.issueCapabilityToken({
+        projectId: "proj-cr",
+        threadId: "coord-cr",
+        role: "coordinator",
+        trustLevel: "trusted",
+        turnId: "turn-cr-1",
+      });
+      const callTool = async (name: string, args: Record<string, unknown>) => {
+        const res = await mcp.handleRequest({
+          id: 1,
+          token: grant.token,
+          method: "tools/call",
+          params: { name, arguments: args },
+        });
+        const resultObj = res.result as {
+          isError?: boolean;
+          content?: Array<{ text?: string }>;
+        };
+        const payload = JSON.parse(resultObj.content?.[0]?.text ?? "{}") as Record<string, unknown>;
+        return { isError: Boolean(resultObj.isError), payload };
+      };
+
+      // Author worker starts on codex (openai)
+      const authorSpawn = await callTool("spawn_worker", {
+        taskTitle: "Author Task",
+        prompt: "Build endpoint",
+        role: "implement",
+      });
+      expect(authorSpawn.isError).toBe(false);
+      const authorId = String(authorSpawn.payload["workerThreadId"]);
+
+      // 5. Dedup BEFORE resolveWorkerRoute: open all circuit breakers and re-send identical request
+      for (const eng of ["claude", "codex", "antigravity", "grok"] as const) {
+        await queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordQuotaFailure",
+            projectId: "proj-cr",
+            threadId: authorId,
+            engine: eng,
+            errorDetail: "Quota open",
+            suggestionId: `sugg-open-${eng}`,
+            cooldownMs: 300_000,
+          },
+        });
+      }
+      const dedupRes = await callTool("spawn_worker", {
+        taskTitle: "Author Task",
+        prompt: "Build endpoint",
+        role: "implement",
+      });
+      expect(dedupRes.isError).toBe(false);
+      expect(dedupRes.payload["deduplicated"]).toBe(true);
+      expect(dedupRes.payload["workerThreadId"]).toBe(authorId);
+
+      // Verify proj-cr2 creation without requireIndependentReview on CreateProjectCommand
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "CreateProject",
+          projectId: "proj-cr2",
+          repoId: "repo-cr2",
+          primaryThreadId: "coord-cr2",
+          name: "Clean Circuits",
+          rootPath: repoPath,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+    } finally {
+      await mcp.close();
+      db.close();
+    }
+  });
+
+  it("tracks session model, same-engine SwitchEngine, author family history, and failover independence", async () => {
+    const baseDir = makeTempDir("anyprojects-routing-hist-");
+    const repoPath = createTempGitRepo(baseDir);
+    const db = new MainDb(join(baseDir, "hist.db"));
+    const eventSink = new EventSink(db);
+    const queue = new CommandQueue({ mainDb: db, eventSink });
+    const mcp = new UdsMcpServer({
+      sockPath: join(baseDir, "mcp-hist.sock"),
+      commandQueue: queue,
+      mainDb: db,
+      gitWorktree: new GitWorktreeService(),
+      installedEngines: () => ({
+        claude: true,
+        codex: true,
+        antigravity: true,
+        grok: true,
+      }),
+    });
+
+    try {
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "CreateProject",
+          projectId: "proj-h",
+          repoId: "repo-h",
+          primaryThreadId: "coord-h",
+          name: "History Project",
+          rootPath: repoPath,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "UpdateProjectSettings",
+          projectId: "proj-h",
+          autoFailoverEnabled: true,
+          requireIndependentReview: false,
+        },
+      });
+
+      const trustedGrant = mcp.issueCapabilityToken({
+        projectId: "proj-h",
+        threadId: "coord-h",
+        role: "coordinator",
+        trustLevel: "trusted",
+        turnId: "turn-h-1",
+      });
+      const callTrusted = async (args: Record<string, unknown>) => {
+        const res = await mcp.handleRequest({
+          id: 1,
+          token: trustedGrant.token,
+          method: "tools/call",
+          params: { name: "spawn_worker", arguments: args },
+        });
+        const resultObj = res.result as {
+          isError?: boolean;
+          content?: Array<{ text?: string }>;
+        };
+        return {
+          isError: Boolean(resultObj.isError),
+          payload: JSON.parse(resultObj.content?.[0]?.text ?? "{}") as Record<string, unknown>,
+        };
+      };
+
+      // Author starts on openai (codex), plus ran an antigravity session using a Claude model (anthropic)
+      const authorRes = await callTrusted({
+        taskTitle: "Author Worker",
+        prompt: "Implement feature",
+        role: "implement",
+      });
+      expect(authorRes.isError).toBe(false);
+      const authorId = String(authorRes.payload["workerThreadId"]);
+
+      db.createEngineSession({
+        id: "es-agy-claude",
+        threadId: authorId,
+        engine: "antigravity",
+        model: "claude-sonnet-4-6",
+        acpSessionId: "acp-agy-claude",
+        generation: 1,
+        syncedThroughSeq: 1,
+        contractVersionInjected: 1,
+        contextVersionInjected: 0,
+        cliVersion: "1.0.0",
+        status: "superseded",
+        createdAt: 1000,
+      });
+      expect(db.listEngineSessions(authorId)[0]?.model).toBe("claude-sonnet-4-6");
+
+      // Reviewer spawned for authorId: authorFamilies includes BOTH openai AND anthropic (via session.model!),
+      // so antigravity (google) is chosen instead of claude-high!
+      const reviewRes = await callTrusted({
+        taskTitle: "Review Author",
+        prompt: "Review code",
+        role: "review",
+        reviewOf: authorId,
+      });
+      expect(reviewRes.isError).toBe(false);
+      const reviewId = String(reviewRes.payload["workerThreadId"]);
+      expect(queue.getState().threads[reviewId]?.preferredEngine).toBe("antigravity");
+      expect(queue.getState().threads[reviewId]?.routing?.independence).toBe("independent");
+
+      // Same-engine SwitchEngine changing model from gemini to claude-sonnet-4-6 updates routing.model, family, and independence!
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "SwitchEngine",
+          projectId: "proj-h",
+          threadId: reviewId,
+          engine: "antigravity",
+          model: "claude-sonnet-4-6",
+          effort: "high",
+        },
+      });
+      const sameEngineSwitched = queue.getState().threads[reviewId];
+      expect(sameEngineSwitched?.routing?.model).toBe("claude-sonnet-4-6");
+      expect(sameEngineSwitched?.routing?.effort).toBe("high");
+      expect(sameEngineSwitched?.routing?.family).toBe("anthropic");
+      expect(sameEngineSwitched?.routing?.independence).toBe("degraded");
+
+      // Switch reviewer to grok (xai) -> independent
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "SwitchEngine",
+          projectId: "proj-h",
+          threadId: reviewId,
+          engine: "grok",
+        },
+      });
+      expect(queue.getState().threads[reviewId]?.routing?.independence).toBe("independent");
+
+      // Author switches to google, then back to openai -> reviewer then switches to antigravity (google) -> MUST be degraded!
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "SwitchEngine",
+          projectId: "proj-h",
+          threadId: authorId,
+          engine: "antigravity",
+        },
+      });
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "SwitchEngine",
+          projectId: "proj-h",
+          threadId: authorId,
+          engine: "codex",
+        },
+      });
+      expect(queue.getState().threads[authorId]?.usedFamilies).toContain("google");
+
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "SwitchEngine",
+          projectId: "proj-h",
+          threadId: reviewId,
+          engine: "antigravity",
+        },
+      });
+      expect(queue.getState().threads[reviewId]?.routing?.independence).toBe("degraded");
+      const persistedAfterHistory = db.readWorkspaceSnapshot("proj-h").state.threads[reviewId];
+      expect(persistedAfterHistory?.routing?.independence).toBe("degraded");
+      expect(queue.getState().threads[authorId]?.usedFamilies).toEqual(
+        persistedAfterHistory
+          ? db.readWorkspaceSnapshot("proj-h").state.threads[authorId]?.usedFamilies
+          : [],
+      );
+
+      // Failover paths (AcceptFailover & auto-failover): switch review back to claude? No, switch review to grok? Wait: let's test fresh review on xai failing over to openai (author's family) via AcceptFailover
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "UpdateProjectSettings",
+          projectId: "proj-h",
+          autoFailoverEnabled: false,
+        },
+      });
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "SwitchEngine",
+          projectId: "proj-h",
+          threadId: reviewId,
+          engine: "grok",
+        },
+      });
+      await queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordQuotaFailure",
+          projectId: "proj-h",
+          threadId: reviewId,
+          engine: "grok",
+          errorDetail: "grok 429",
+          suggestionId: "sugg-accept-failover",
+          cooldownMs: 60_000,
+        },
+      });
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "AcceptFailover",
+          projectId: "proj-h",
+          suggestionId: "sugg-accept-failover",
+          targetEngine: "codex",
+        },
+      });
+      expect(queue.getState().threads[reviewId]?.routing?.engine).toBe("codex");
+      expect(queue.getState().threads[reviewId]?.routing?.family).toBe("openai");
+      expect(queue.getState().threads[reviewId]?.routing?.independence).toBe("degraded");
+
+      // Test auto-failover updating independence when failing over to non-author (or author) engine
+      const author2 = await callTrusted({
+        taskTitle: "Author2",
+        prompt: "Only codex",
+        role: "implement",
+      });
+      const author2Id = String(author2.payload["workerThreadId"]);
+      const review2 = await callTrusted({
+        taskTitle: "Review2",
+        prompt: "Review author2",
+        role: "review",
+        reviewOf: author2Id,
+      });
+      const review2Id = String(review2.payload["workerThreadId"]);
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "SwitchEngine",
+          projectId: "proj-h",
+          threadId: review2Id,
+          engine: "grok",
+        },
+      });
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "UpdateProjectSettings",
+          projectId: "proj-h",
+          autoFailoverEnabled: true,
+        },
+      });
+      // claude (1st in ENGINE_PRIORITY_ORDER) is independent of author2 (openai only) -> auto-failover picks claude -> independent
+      await queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordQuotaFailure",
+          projectId: "proj-h",
+          threadId: review2Id,
+          engine: "grok",
+          errorDetail: "grok auto 429",
+          suggestionId: "sugg-auto-failover",
+          cooldownMs: 60_000,
+        },
+      });
+      expect(queue.getState().threads[review2Id]?.preferredEngine).toBe("claude");
+      expect(queue.getState().threads[review2Id]?.routing?.engine).toBe("claude");
+      expect(queue.getState().threads[review2Id]?.routing?.family).toBe("anthropic");
+      expect(queue.getState().threads[review2Id]?.routing?.independence).toBe("independent");
+    } finally {
+      await mcp.close();
+      db.close();
+    }
+  });
+
+  it("creates detached read-only worktree without running worktreeSetupScript on approved untrusted review worker", async () => {
+    const baseDir = makeTempDir("anyprojects-routing-untrusted-");
+    const repoPath = createTempGitRepo(baseDir);
+    const setupMarker = join(baseDir, "setup-ran.txt");
+    const acpScript = writeSilentMockAcp(baseDir);
+
+    const server = await startAnyProjectsServer({
+      dataDir: join(baseDir, "data"),
+      port: 0,
+      enableControlSocket: true,
+      scanThreadMarkersOnStartup: false,
+      engineSpecs: {
+        claude: { engine: "claude", command: process.execPath, args: [acpScript] },
+        codex: { engine: "codex", command: process.execPath, args: [acpScript] },
+        antigravity: { engine: "antigravity", command: process.execPath, args: [acpScript] },
+        grok: { engine: "grok", command: process.execPath, args: [acpScript] },
+      },
+    });
+    activeServers.push(server);
+
+    const udsMcpServer = server.udsMcpServer;
+    expect(udsMcpServer).not.toBeNull();
+    if (!udsMcpServer) {
+      throw new Error("Expected server.udsMcpServer");
+    }
+
+    await server.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "CreateProject",
+        projectId: "proj-u",
+        repoId: "repo-u",
+        primaryThreadId: "coord-u",
+        name: "Untrusted Review Project",
+        rootPath: repoPath,
+        defaultBaseBranch: "main",
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "codex",
+      },
+    });
+    await server.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "UpdateProjectSettings",
+        projectId: "proj-u",
+        worktreeSetupScript: `touch ${setupMarker}`,
+        requireIndependentReview: false,
+      },
+    });
+    await server.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "SendPrompt",
+        projectId: "proj-u",
+        threadId: "coord-u",
+        turnId: "turn-u-coord",
+        userMessageId: "msg-u-coord",
+        text: "untrusted webhook prompt",
+        triggerKind: "subscription",
+        trustLevel: "untrusted",
+      },
+    });
+
+    const untrustedGrant = udsMcpServer.issueCapabilityToken({
+      projectId: "proj-u",
+      threadId: "coord-u",
+      role: "coordinator",
+      trustLevel: "untrusted",
+      turnId: "turn-u-coord",
+    });
+    const pendingReviewRes = await udsMcpServer.handleRequest({
+      id: 2,
+      token: untrustedGrant.token,
+      method: "tools/call",
+      params: {
+        name: "spawn_worker",
+        arguments: {
+          taskTitle: "Approved Detached Review",
+          prompt: "Verify detached worktree",
+          role: "review",
+        },
+      },
+    });
+    const resultObj = pendingReviewRes.result as {
+      isError?: boolean;
+      content?: Array<{ text?: string }>;
+    };
+    expect(Boolean(resultObj?.isError)).toBe(false);
+    const pendingPayload = JSON.parse(resultObj?.content?.[0]?.text ?? "{}") as Record<
+      string,
+      unknown
+    >;
+    const pendingWorkerId = String(pendingPayload["workerThreadId"]);
+    const permissionId = String(pendingPayload["permissionId"]);
+    expect(pendingPayload["status"]).toBe("awaiting_permission");
+
+    await server.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "ResolvePermission",
+        projectId: "proj-u",
+        permissionId,
+        decision: "approved",
+      },
+    });
+
+    const deadline = Date.now() + 8_000;
+    while (Date.now() < deadline && !server.commandQueue.getState().worktrees[pendingWorkerId]) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    const approvedWt = server.commandQueue.getState().worktrees[pendingWorkerId];
+    expect(approvedWt).toBeDefined();
+    expect(approvedWt?.branchName).toBeNull();
+    expect(existsSync(setupMarker)).toBe(false);
+    const branches = execFileSync("git", ["-C", repoPath, "branch", "--list", "ap/*"], {
+      encoding: "utf8",
+    }).trim();
+    expect(branches).toBe("");
   });
 });

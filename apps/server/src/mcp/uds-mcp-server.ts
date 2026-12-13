@@ -650,13 +650,13 @@ export class UdsMcpServer {
         `reviewOf thread "${targetThreadId}" not found in project ${projectId}`,
       );
     }
-    const families = new Set<ModelFamily>();
+    const families = new Set<ModelFamily>(target.usedFamilies ?? []);
     families.add(inferModelFamily(target.preferredEngine, target.preferredModel));
     if (target.routing) {
       families.add(target.routing.family);
     }
     for (const session of this.mainDb.listEngineSessions(targetThreadId)) {
-      families.add(inferModelFamily(session.engine, null));
+      families.add(inferModelFamily(session.engine, session.model ?? null));
     }
     return Array.from(families);
   }
@@ -753,6 +753,23 @@ export class UdsMcpServer {
       throw new OrchestratorError("NOT_FOUND", `Project ${grant.projectId} not found`);
     }
 
+    const coordinatorTurnId = this.resolveCoordinatorTurnId(grant);
+    const promptHash = sha256Hex(prompt);
+    const dedupKey = buildSpawnDedupKey(grant.projectId, coordinatorTurnId, taskTitle, promptHash);
+
+    const existingBefore = stateSnapshot.spawnDedupKeys[dedupKey];
+    if (existingBefore) {
+      const existingThread = stateSnapshot.threads[existingBefore.workerThreadId];
+      return {
+        workerThreadId: existingBefore.workerThreadId,
+        taskId: existingBefore.taskId,
+        status: existingBefore.status,
+        deduplicated: true,
+        ...(existingBefore.permissionId ? { permissionId: existingBefore.permissionId } : {}),
+        ...(existingThread?.routing ? { routing: existingThread.routing } : {}),
+      };
+    }
+
     const authorFamilies =
       role === "review" && reviewOfThreadId
         ? this.collectAuthorFamilies(grant.projectId, reviewOfThreadId)
@@ -787,22 +804,6 @@ export class UdsMcpServer {
     }
 
     const { routing, readOnly } = routeResult;
-    const coordinatorTurnId = this.resolveCoordinatorTurnId(grant);
-    const promptHash = sha256Hex(prompt);
-    const dedupKey = buildSpawnDedupKey(grant.projectId, coordinatorTurnId, taskTitle, promptHash);
-
-    const existingBefore = stateSnapshot.spawnDedupKeys[dedupKey];
-    if (existingBefore) {
-      const existingThread = stateSnapshot.threads[existingBefore.workerThreadId];
-      return {
-        workerThreadId: existingBefore.workerThreadId,
-        taskId: existingBefore.taskId,
-        status: existingBefore.status,
-        deduplicated: true,
-        ...(existingBefore.permissionId ? { permissionId: existingBefore.permissionId } : {}),
-        ...(existingThread?.routing ? { routing: existingThread.routing } : { routing }),
-      };
-    }
 
     const workerThreadId = this.nextId();
     const taskId = this.nextId();

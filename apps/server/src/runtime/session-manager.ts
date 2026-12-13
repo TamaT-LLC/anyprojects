@@ -2026,19 +2026,29 @@ export class SessionManager {
       readonly outcome: "ready" | "aborted" | "failed" | "fallback";
     }> => {
       try {
-        const created = await this.gitWorktree.createWorktree({
-          repoPath: repo.rootPath,
-          repoId: repo.id,
-          worktreesRoot: this.worktreesRoot,
-          projectId: request.projectId,
-          threadId: request.workerThreadId,
-          slug: worker.title || "worker",
-          baseBranch: request.baseBranch ?? repo.defaultBaseBranch,
-          ...(request.baseRemoteRef ? { baseRemoteRef: request.baseRemoteRef } : {}),
-          ...(worker.requiresDetachedWorktree ? { detached: true } : {}),
-          ...(request.fromCommit ? { fromCommit: request.fromCommit } : {}),
-          ...(project?.worktreeSetupScript ? { setupScript: project.worktreeSetupScript } : {}),
-        });
+        const baseBranch = request.baseBranch ?? repo.defaultBaseBranch;
+        const created = worker.requiresDetachedWorktree
+          ? await this.gitWorktree.createDetachedReadOnlyWorktree({
+              repoPath: repo.rootPath,
+              repoId: repo.id,
+              worktreesRoot: this.worktreesRoot,
+              projectId: request.projectId,
+              threadId: request.workerThreadId,
+              baseBranch,
+              ...(request.fromCommit ? { fromCommit: request.fromCommit } : {}),
+            })
+          : await this.gitWorktree.createWorktree({
+              repoPath: repo.rootPath,
+              repoId: repo.id,
+              worktreesRoot: this.worktreesRoot,
+              projectId: request.projectId,
+              threadId: request.workerThreadId,
+              slug: worker.title || "worker",
+              baseBranch,
+              ...(request.baseRemoteRef ? { baseRemoteRef: request.baseRemoteRef } : {}),
+              ...(request.fromCommit ? { fromCommit: request.fromCommit } : {}),
+              ...(project?.worktreeSetupScript ? { setupScript: project.worktreeSetupScript } : {}),
+            });
 
         const latestState = this.commandQueue.getState();
         const latestWorker = latestState.threads[request.workerThreadId];
@@ -2076,7 +2086,9 @@ export class SessionManager {
           worktreePath: created.worktreePath,
           branchName: created.branchName,
           baseBranch: created.baseBranch,
-          ...(created.baseRemoteRef ? { baseRemoteRef: created.baseRemoteRef } : {}),
+          ...("baseRemoteRef" in created && created.baseRemoteRef
+            ? { baseRemoteRef: created.baseRemoteRef }
+            : {}),
           baseCommit: created.baseCommit,
         };
         await this.commandQueue.enqueue({
@@ -2087,7 +2099,11 @@ export class SessionManager {
             worktree,
           },
         });
-        if (created.setupExitCode !== undefined && created.setupExitCode !== 0) {
+        if (
+          "setupExitCode" in created &&
+          created.setupExitCode !== undefined &&
+          created.setupExitCode !== 0
+        ) {
           await this.notifySetupScriptFailure(
             request.projectId,
             request.workerThreadId,
@@ -4148,6 +4164,9 @@ export class SessionManager {
           if (switchRes.applied && !switchRes.requiresRespawn) {
             existing.model = desiredModel;
             existing.effort = desiredEffort;
+            this.mainDb.updateEngineSessionSync(existing.engineSessionId, {
+              model: desiredModel,
+            });
             return existing;
           }
         }
@@ -4349,6 +4368,7 @@ export class SessionManager {
               id: engineSessionId,
               threadId,
               engine,
+              model: appliedModel,
               acpSessionId: loadRes.returnedSessionId,
               generation,
               syncedThroughSeq:
@@ -4435,6 +4455,7 @@ export class SessionManager {
           id: engineSessionId,
           threadId,
           engine,
+          model: desiredModel,
           acpSessionId: newSessRes.sessionId,
           generation,
           syncedThroughSeq: latestDbSession?.syncedThroughSeq ?? 0,

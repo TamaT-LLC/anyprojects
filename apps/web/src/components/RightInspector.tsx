@@ -48,6 +48,16 @@ import { TaskBoard } from "./TaskBoard.js";
 
 export type RightPaneTab = "inspector" | "tasks" | "context" | "diff";
 
+export function handleRoutingPresetSelectChange(
+  selectEl: { value: string },
+  savedPreset: RoutingPreset | undefined,
+  onUpdate: (patch: { readonly routingPreset: RoutingPreset }) => void,
+): void {
+  const preset = selectEl.value as RoutingPreset;
+  selectEl.value = savedPreset ?? "balanced";
+  onUpdate({ routingPreset: preset });
+}
+
 export type ReminderPreset = "15m" | "1h" | "tomorrow_9am";
 
 const FIFTEEN_MINUTES_MS = 15 * 60 * 1000;
@@ -752,8 +762,11 @@ export function RightInspector(props: RightInspectorProps) {
                       value={project().routingPreset ?? "balanced"}
                       disabled={!props.isConnected}
                       onChange={(ev) => {
-                        const preset = ev.currentTarget.value as RoutingPreset;
-                        props.onUpdateProjectSettings({ routingPreset: preset });
+                        handleRoutingPresetSelectChange(
+                          ev.currentTarget,
+                          project().routingPreset,
+                          props.onUpdateProjectSettings,
+                        );
                       }}
                       class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50"
                     >

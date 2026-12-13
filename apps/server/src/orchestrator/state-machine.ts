@@ -13,11 +13,13 @@ import {
   type InboxItemKind,
   inferModelFamily,
   type MessageItem,
+  type ModelFamily,
   type OutboxEffect,
   type Permission,
   type Project,
   type ProjectRepository,
   type PullRequestInfo,
+  type ReviewIndependence,
   type RoutingPreset,
   type SharedContextDoc,
   type SharedContextDocName,
@@ -469,9 +471,20 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
 
     case "ThreadCreated": {
       const { thread } = event.payload;
+      const usedFamilies = mergeModelFamilies(
+        thread.usedFamilies,
+        inferModelFamily(thread.preferredEngine, thread.preferredModel),
+        thread.routing?.family,
+      );
       return {
         ...state,
-        threads: { ...state.threads, [thread.id]: thread },
+        threads: {
+          ...state.threads,
+          [thread.id]: {
+            ...thread,
+            usedFamilies,
+          },
+        },
         nextOrdinalByThread: {
           ...state.nextOrdinalByThread,
           [thread.id]: state.nextOrdinalByThread[thread.id] ?? 0,
@@ -484,6 +497,11 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
       if (!existing) {
         return state;
       }
+      const usedFamilies = mergeModelFamilies(
+        existing.usedFamilies,
+        inferModelFamily(existing.preferredEngine, existing.preferredModel),
+        inferModelFamily(event.payload.engine, event.payload.model),
+      );
       let nextBtwChips = state.btwChips;
       for (const chip of Object.values(state.btwChips)) {
         if (chip.workerThreadId === existing.id && chip.engine !== event.payload.engine) {
@@ -515,6 +533,7 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
             preferredEngine: event.payload.engine,
             preferredModel: event.payload.model,
             preferredEffort: event.payload.effort,
+            usedFamilies,
             revision: existing.revision + 1,
             updatedAt: event.createdAt,
           },
@@ -1160,6 +1179,11 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
       if (!existing) {
         return state;
       }
+      const usedFamilies = mergeModelFamilies(
+        existing.usedFamilies,
+        inferModelFamily(existing.preferredEngine, existing.preferredModel),
+        event.payload.routing.family,
+      );
       return {
         ...state,
         threads: {
@@ -1167,6 +1191,7 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
           [existing.id]: {
             ...existing,
             routing: event.payload.routing,
+            usedFamilies,
             updatedAt: event.createdAt,
           },
         },
@@ -1576,6 +1601,149 @@ function maybeEmitArenaReadyEvent(
   }
 }
 
+function mergeModelFamilies(
+  existing: readonly ModelFamily[] | undefined,
+  ...additions: readonly (ModelFamily | null | undefined)[]
+): ModelFamily[] {
+  const seen = new Set<ModelFamily>(existing ?? []);
+  for (const family of additions) {
+    if (family) {
+      seen.add(family);
+    }
+  }
+  return Array.from(seen);
+}
+
+function collectThreadFamilyHistory(thread: Thread): ModelFamily[] {
+  return mergeModelFamilies(
+    thread.usedFamilies,
+    inferModelFamily(thread.preferredEngine, thread.preferredModel),
+    thread.routing?.family,
+  );
+}
+
+function emitRoutingUpdatesForEngineSwitch(
+  state: OrchestratorState,
+  ctx: DecisionContext,
+  thread: Thread,
+  nextEngine: EngineId,
+  nextModel: string | null,
+  nextEffort: string | null,
+  events: DomainEvent[],
+): void {
+  const newFamily = inferModelFamily(nextEngine, nextModel);
+
+  if (thread.routing) {
+    if (thread.routing.slot === "review" && thread.routing.reviewOfThreadId) {
+      const targetThread = state.threads[thread.routing.reviewOfThreadId];
+      const targetFamilies = new Set<ModelFamily>(thread.routing.reviewAuthorFamilies ?? []);
+      if (targetThread) {
+        for (const family of collectThreadFamilyHistory(targetThread)) {
+          targetFamilies.add(family);
+        }
+      }
+      const nextIndependence: ReviewIndependence = targetFamilies.has(newFamily)
+        ? "degraded"
+        : "independent";
+      const nextReviewAuthorFamilies = Array.from(targetFamilies);
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: thread.projectId,
+        repoId: null,
+        aggregateKind: "thread",
+        aggregateId: thread.id,
+        eventType: "WorkerRouted",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          threadId: thread.id,
+          routing: {
+            ...thread.routing,
+            engine: nextEngine,
+            model: nextModel,
+            effort: nextEffort,
+            family: newFamily,
+            independence: nextIndependence,
+            reviewAuthorFamilies: nextReviewAuthorFamilies,
+          },
+        },
+      });
+    } else if (
+      thread.routing.engine !== nextEngine ||
+      thread.routing.model !== nextModel ||
+      thread.routing.effort !== nextEffort ||
+      thread.routing.family !== newFamily
+    ) {
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: thread.projectId,
+        repoId: null,
+        aggregateKind: "thread",
+        aggregateId: thread.id,
+        eventType: "WorkerRouted",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          threadId: thread.id,
+          routing: {
+            ...thread.routing,
+            engine: nextEngine,
+            model: nextModel,
+            effort: nextEffort,
+            family: newFamily,
+          },
+        },
+      });
+    }
+  }
+
+  for (const candidate of Object.values(state.threads)) {
+    if (
+      candidate.id === thread.id ||
+      candidate.projectId !== thread.projectId ||
+      candidate.routing?.slot !== "review" ||
+      candidate.routing.reviewOfThreadId !== thread.id
+    ) {
+      continue;
+    }
+    const existingFamilies = candidate.routing.reviewAuthorFamilies ?? [];
+    const targetFamilies = new Set<ModelFamily>(existingFamilies);
+    for (const family of collectThreadFamilyHistory(thread)) {
+      targetFamilies.add(family);
+    }
+    targetFamilies.add(newFamily);
+    const nextIndependence: ReviewIndependence = targetFamilies.has(candidate.routing.family)
+      ? "degraded"
+      : "independent";
+    if (
+      targetFamilies.size !== existingFamilies.length ||
+      nextIndependence !== candidate.routing.independence
+    ) {
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: candidate.projectId,
+        repoId: null,
+        aggregateKind: "thread",
+        aggregateId: candidate.id,
+        eventType: "WorkerRouted",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          threadId: candidate.id,
+          routing: {
+            ...candidate.routing,
+            reviewAuthorFamilies: Array.from(targetFamilies),
+            independence: nextIndependence,
+          },
+        },
+      });
+    }
+  }
+}
+
 function finalizeDecision(
   state: OrchestratorState,
   events: readonly DomainEvent[],
@@ -1775,41 +1943,16 @@ export function decide(
           effort: command.effort ?? null,
         },
       });
+      emitRoutingUpdatesForEngineSwitch(
+        state,
+        ctx,
+        thread,
+        command.engine,
+        command.model ?? null,
+        command.effort ?? null,
+        events,
+      );
       if (command.engine !== thread.preferredEngine) {
-        if (thread.routing?.slot === "review" && thread.routing.reviewOfThreadId) {
-          const targetThread = state.threads[thread.routing.reviewOfThreadId];
-          if (targetThread) {
-            const newFamily = inferModelFamily(command.engine, command.model ?? null);
-            const targetFamilies = new Set([
-              inferModelFamily(targetThread.preferredEngine, targetThread.preferredModel),
-              ...(targetThread.routing ? [targetThread.routing.family] : []),
-              ...(thread.routing.reviewAuthorFamilies ?? []),
-            ]);
-            const nextIndependence = targetFamilies.has(newFamily) ? "degraded" : "independent";
-            events.push({
-              eventId: ctx.nextId(),
-              projectId: command.projectId,
-              repoId: null,
-              aggregateKind: "thread",
-              aggregateId: thread.id,
-              eventType: "WorkerRouted",
-              eventVersion: 1,
-              commandId: ctx.commandId,
-              createdAt: ctx.now,
-              payload: {
-                threadId: thread.id,
-                routing: {
-                  ...thread.routing,
-                  engine: command.engine,
-                  model: command.model ?? null,
-                  effort: command.effort ?? null,
-                  family: newFamily,
-                  independence: nextIndependence,
-                },
-              },
-            });
-          }
-        }
         for (const suggestion of Object.values(state.failoverSuggestions)) {
           if (
             suggestion.projectId === command.projectId &&
@@ -5151,6 +5294,7 @@ export function decide(
             },
           },
         );
+        emitRoutingUpdatesForEngineSwitch(state, ctx, thread, suggestedEngine, null, null, events);
 
         const activeTurn = findActiveTurnForThread(state, thread.id);
         if (
@@ -5432,6 +5576,7 @@ export function decide(
           },
         },
       );
+      emitRoutingUpdatesForEngineSwitch(state, ctx, thread, targetEngine, null, null, events);
 
       const activeTurn = findActiveTurnForThread(state, thread.id);
       if (

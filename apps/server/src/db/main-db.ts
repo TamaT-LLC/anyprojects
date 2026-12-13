@@ -15,6 +15,7 @@ import type {
   InboxItemKind,
   InboxItemStatus,
   MessageItem,
+  ModelFamily,
   OutboxEffectType,
   OutboxStatus,
   Permission,
@@ -100,6 +101,7 @@ export interface EngineSessionRow {
   readonly id: string;
   readonly threadId: string;
   readonly engine: EngineId;
+  readonly model?: string | null;
   readonly acpSessionId: string | null;
   readonly generation: number;
   readonly syncedThroughSeq: number;
@@ -195,6 +197,7 @@ interface RawThreadRow {
   read_only?: number;
   requires_detached_worktree?: number;
   routing_json?: string | null;
+  used_families_json?: string | null;
   remind_at: number | null;
   remind_note?: string | null;
   finish_summary: string | null;
@@ -313,6 +316,7 @@ interface RawEngineSessionRow {
   id: string;
   thread_id: string;
   engine: EngineId;
+  model?: string | null;
   acp_session_id: string | null;
   generation: number;
   synced_through_seq: number;
@@ -484,6 +488,24 @@ function mapRepo(row: RawRepoRow): ProjectRepository {
   };
 }
 
+function parseUsedFamiliesJson(raw: unknown): ModelFamily[] | null {
+  if (typeof raw !== "string" || raw.length === 0) {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      return null;
+    }
+    const families = parsed.filter(
+      (v): v is ModelFamily => v === "anthropic" || v === "openai" || v === "google" || v === "xai",
+    );
+    return families.length > 0 ? families : null;
+  } catch {
+    return null;
+  }
+}
+
 function mapThread(row: RawThreadRow): Thread {
   let conflictThreadIds: string[] = [];
   try {
@@ -509,6 +531,7 @@ function mapThread(row: RawThreadRow): Thread {
       routing = null;
     }
   }
+  const usedFamilies = parseUsedFamiliesJson(row.used_families_json);
   return {
     id: row.id,
     projectId: row.project_id,
@@ -527,6 +550,7 @@ function mapThread(row: RawThreadRow): Thread {
       ? { requiresDetachedWorktree: true }
       : {}),
     ...(routing !== null ? { routing } : {}),
+    ...(usedFamilies !== null ? { usedFamilies } : {}),
     remindAt: row.remind_at,
     ...(row.remind_note !== undefined ? { remindNote: row.remind_note } : {}),
     finishSummary: row.finish_summary,
@@ -626,6 +650,7 @@ function mapEngineSession(row: RawEngineSessionRow): EngineSessionRow {
     id: row.id,
     threadId: row.thread_id,
     engine: row.engine,
+    model: row.model ?? null,
     acpSessionId: row.acp_session_id,
     generation: row.generation,
     syncedThroughSeq: row.synced_through_seq,
@@ -833,6 +858,8 @@ export class MainDb {
       "INTEGER NOT NULL DEFAULT 1",
     );
     ensureColumn(this.writer, "threads", "routing_json", "TEXT");
+    ensureColumn(this.writer, "threads", "used_families_json", "TEXT");
+    ensureColumn(this.writer, "engine_sessions", "model", "TEXT");
 
     if (dbPath !== ":memory:") {
       this.reader = new Database(dbPath, { readonly: true, fileMustExist: true });
@@ -1858,17 +1885,19 @@ export class MainDb {
   }
 
   createEngineSession(input: EngineSessionRow): EngineSessionRow {
+    const model = input.model ?? null;
     this.writer
       .prepare(
         `INSERT INTO engine_sessions
-           (id, thread_id, engine, acp_session_id, generation, synced_through_seq,
+           (id, thread_id, engine, model, acp_session_id, generation, synced_through_seq,
             contract_version_injected, context_version_injected, cli_version, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.id,
         input.threadId,
         input.engine,
+        model,
         input.acpSessionId,
         input.generation,
         input.syncedThroughSeq,
@@ -1878,7 +1907,10 @@ export class MainDb {
         input.status,
         input.createdAt,
       );
-    return input;
+    return {
+      ...input,
+      model,
+    };
   }
 
   supersedeActiveEngineSessions(
@@ -1907,6 +1939,7 @@ export class MainDb {
       readonly contextVersionInjected?: number | null;
       readonly acpSessionId?: string | null;
       readonly cliVersion?: string;
+      readonly model?: string | null;
     },
   ): void {
     const sets: string[] = [];
@@ -1930,6 +1963,10 @@ export class MainDb {
     if (update.cliVersion !== undefined) {
       sets.push("cli_version = ?");
       params.push(update.cliVersion);
+    }
+    if (update.model !== undefined) {
+      sets.push("model = ?");
+      params.push(update.model);
     }
     if (sets.length === 0) {
       return;
