@@ -929,6 +929,18 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
 
     case "WorktreeCreated": {
       const { worktree } = event.payload;
+      const existing = state.worktrees[worktree.threadId];
+      if (existing && existing.repoId !== worktree.repoId) {
+        const candidatePrimary = state.repositories[worktree.repoId]?.isPrimary ? 1 : 0;
+        const existingPrimary = state.repositories[existing.repoId]?.isPrimary ? 1 : 0;
+        const preferCandidate =
+          candidatePrimary !== existingPrimary
+            ? candidatePrimary > existingPrimary
+            : worktree.repoId < existing.repoId;
+        if (!preferCandidate) {
+          return state;
+        }
+      }
       return {
         ...state,
         worktrees: {

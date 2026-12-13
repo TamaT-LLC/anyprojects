@@ -290,6 +290,21 @@ export function App() {
     wsClient?.dispose();
   });
 
+  // Release unsettled append-entry / setup-script pending locks on disconnect so reconnect
+  // never wedges the UI; keep drafts intact so the user can decide whether to resend.
+  createEffect(() => {
+    const status = wsClient?.status();
+    if (status === "disconnected" || status === "reconnecting") {
+      for (const [cmdId, settlement] of pendingDraftSettlements.entries()) {
+        if (settlement.kind === "contextEntry" || settlement.kind === "setupScript") {
+          pendingDraftSettlements.delete(cmdId);
+        }
+      }
+      setPendingEntryCountsByKey({});
+      setPendingSetupScriptCountsByProject({});
+    }
+  });
+
   const currentThreadDraft = () => {
     const tid = store.state.selectedThreadId;
     return tid ? (draftsByThread()[tid] ?? "") : "";
