@@ -709,9 +709,7 @@ export class SubscriptionRunner {
       this.slack.botUserId = botUserId;
       this.slack.attempt = 0;
       await this.reportSlackError(null);
-      if (generation !== this.slack.generation) {
-        this.scheduleSlackReconnectIfNeeded();
-      }
+      this.scheduleSlackReconnectIfNeeded();
     } catch (err) {
       if (generation !== this.slack.generation) {
         this.scheduleSlackReconnectIfNeeded();
