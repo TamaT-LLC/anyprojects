@@ -362,7 +362,7 @@ async function runReadOnlyGit(cwd: string, args: readonly string[]): Promise<str
   }
 }
 
-function resolveAppliedRuntimeConfig(
+export function resolveAppliedRuntimeConfig(
   switchRes: {
     readonly applied: boolean;
     readonly requiresRespawn: boolean;
@@ -379,11 +379,11 @@ function resolveAppliedRuntimeConfig(
   }
   const modelApplied =
     desiredModel === null
-      ? switchRes.applied
+      ? false
       : switchRes.appliedModel === true || (switchRes.applied && switchRes.appliedModel !== false);
   const effortApplied =
     desiredEffort === null
-      ? switchRes.applied
+      ? false
       : switchRes.appliedEffort === true ||
         (switchRes.applied && switchRes.appliedEffort !== false);
   return {

@@ -1715,4 +1715,28 @@ rl.on("line", (line) => {
     expect(await waitTurnSettled("t-mp-3")).toBe("completed");
     expect(server.mainDb.getLatestEngineSession("coord-mp")?.model).toBe("claude-sonnet-4-6");
   }, 15_000);
+
+  it("preserves fallbackModel when desiredModel is null during effort-only switch", async () => {
+    const { resolveAppliedRuntimeConfig } = await import("../src/runtime/session-manager.js");
+
+    expect(
+      resolveAppliedRuntimeConfig(
+        { applied: true, requiresRespawn: false, appliedEffort: true },
+        null,
+        "high",
+        "claude-sonnet-4-6",
+        null,
+      ),
+    ).toEqual({ model: "claude-sonnet-4-6", effort: "high" });
+
+    expect(
+      resolveAppliedRuntimeConfig(
+        { applied: true, requiresRespawn: false, appliedModel: true },
+        "claude-opus-4-1",
+        null,
+        "claude-sonnet-4-6",
+        "medium",
+      ),
+    ).toEqual({ model: "claude-opus-4-1", effort: "medium" });
+  });
 });
