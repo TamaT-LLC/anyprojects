@@ -9,7 +9,7 @@ import {
   PanelRight,
   Target,
 } from "lucide";
-import { createSignal, For, onCleanup, Show } from "solid-js";
+import { batch, createSignal, For, onCleanup, Show } from "solid-js";
 import { Icon } from "./Icon.js";
 import type { RightPaneTab } from "./RightInspector.js";
 
@@ -37,11 +37,20 @@ export function createWorkspacePanels() {
       document.querySelector<HTMLElement>("[data-open-details]")?.focus();
     }
   };
+  const focusProjects = () =>
+    document
+      .querySelector<HTMLElement>('[aria-controls="ap-left"]')
+      ?.focus({ preventScroll: true });
   const resize = () => {
-    // An open right panel survives a switch to desktop. Keep its original trigger.
+    const focusInSidebar = document.activeElement?.closest("#ap-left");
+    // Settle the layout before deciding which trigger is still visible.
+    batch(() => {
+      setCompact(compact.matches);
+      setLeft(!compact.matches);
+    });
     if (compact.matches && right()) close();
-    setCompact(compact.matches);
-    setLeft(!compact.matches);
+    else if (compact.matches && focusInSidebar) focusProjects();
+    // An open right panel keeps its original trigger when expanding to desktop.
     if (!right()) restoreFocus = null;
   };
   const open = (side: "left" | "right") => {
@@ -79,7 +88,7 @@ export function createWorkspacePanels() {
       else if (isCompact()) close();
       else {
         setLeft(false);
-        document.querySelector<HTMLElement>('[aria-controls="ap-left"]')?.focus();
+        focusProjects();
       }
     },
     closeOverlay: () => {

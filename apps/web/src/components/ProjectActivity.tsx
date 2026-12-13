@@ -29,7 +29,20 @@ export interface ProjectActions {
   onSelectThread: (id: string) => void;
 }
 
+const actionIcons = {
+  permission: ShieldCheck,
+  limit: Inbox,
+  input: MessageSquare,
+  comparison: GitCompare,
+  review: FileSearch,
+  context: BookOpen,
+} as const;
+
 export function NextAction(props: Omit<ProjectActions, "activity"> & { next: ProjectAction }) {
+  const external = () => {
+    const action = props.next;
+    return action?.kind === "permission" && action.external > 0;
+  };
   function open() {
     const target = props.next;
     if (!target) return;
@@ -57,33 +70,23 @@ export function NextAction(props: Omit<ProjectActions, "activity"> & { next: Pro
     }
   }
   return (
-    <Show when={props.next} keyed>
+    <Show when={props.next}>
       {(action) => (
         <button
           type="button"
           class="ap-approval"
-          data-priority={action.kind}
-          data-external={action.kind === "permission" && action.external > 0}
+          data-priority={action().kind}
+          data-external={external()}
           onClick={open}
         >
-          <Icon
-            name={
-              {
-                permission:
-                  action.kind === "permission" && action.external ? ShieldAlert : ShieldCheck,
-                limit: Inbox,
-                input: MessageSquare,
-                comparison: GitCompare,
-                review: FileSearch,
-                context: BookOpen,
-              }[action.kind]
-            }
-            size={16}
-          />
-          <span class="min-w-0 flex-1 truncate text-left" title={action.label}>
-            {action.label}
+          {/* Recreate just the SVG when its glyph changes. Keep the focused button in place. */}
+          <Show when={external() ? ShieldAlert : actionIcons[action().kind]} keyed>
+            {(icon) => <Icon name={icon} size={16} />}
+          </Show>
+          <span class="min-w-0 flex-1 truncate text-left" title={action().label}>
+            {action().label}
           </span>
-          <span class="shrink-0 font-semibold">{action.action}</span>
+          <span class="shrink-0 font-semibold">{action().action}</span>
           <Icon name={ArrowUpRight} size={14} />
         </button>
       )}
