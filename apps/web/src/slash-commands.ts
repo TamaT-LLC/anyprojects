@@ -545,3 +545,27 @@ export function stripLeadingSlashCommandBody(input: string): string {
   }
   return trimmedStart.slice(cursor).trimStart();
 }
+
+/**
+ * Returns a live argument validation error for an exact slash command once the user
+ * has entered non-empty arguments (ignoring incomplete "Usage: ..." states while typing).
+ */
+export function getLiveSlashValidationError(input: string): string | null {
+  const trimmed = input.trim();
+  const matched = matchLeadingSlashCommand(trimmed);
+  if (!matched || !matched.isExact) {
+    return null;
+  }
+  const rest = trimmed.slice(matched.token.length).trim();
+  if (rest.length === 0) {
+    return null;
+  }
+  const parsed = parseSlashCommand(trimmed);
+  if (parsed.kind !== "error") {
+    return null;
+  }
+  if (/^Usage:/i.test(parsed.message)) {
+    return null;
+  }
+  return parsed.message;
+}

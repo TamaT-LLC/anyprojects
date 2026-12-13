@@ -12,7 +12,11 @@ import {
   formatMiddleTruncate,
   stripLeadingSlashCommand,
 } from "../src/components/ChatTimeline.js";
-import { buildPullRequestDraftKey, shouldClearPrDraftOnAck } from "../src/components/DiffViewer.js";
+import {
+  buildPullRequestDraftKey,
+  isPrDraftDirty,
+  shouldClearPrDraftOnAck,
+} from "../src/components/DiffViewer.js";
 import {
   getNewThreadDraftFromMap,
   groupProjectTreeThreads,
@@ -27,13 +31,21 @@ import {
 } from "../src/components/RightInspector.js";
 import {
   buildContextEntryDraftKey,
+  isArchEditSectionDraftDirty,
+  isArchNewSectionDraftDirty,
+  isContextEntryDraftDirty,
+  isGoalDraftDirty,
   resolveGoalDraftForProject,
   shouldClearArchEditSectionDraftOnAck,
   shouldClearArchNewSectionDraftOnAck,
   shouldClearContextEntryDraftOnAck,
   shouldClearGoalDraftOnAck,
 } from "../src/components/SharedContextPanel.js";
-import { matchLeadingSlashCommand, SLASH_COMMAND_HINTS } from "../src/slash-commands.js";
+import {
+  getLiveSlashValidationError,
+  matchLeadingSlashCommand,
+  SLASH_COMMAND_HINTS,
+} from "../src/slash-commands.js";
 import { createWorkspaceStore } from "../src/store.js";
 import { loadPersistedUiSession, savePersistedUiSession } from "../src/ui-session-storage.js";
 
@@ -565,5 +577,54 @@ describe("Astra UX polish regression guards", () => {
     expect(sanitized.entryDraftsByKey).toEqual({
       "proj-ok:decisions": { title: "Valid", body: "Body" },
     });
+  });
+
+  it("aligns unsaved dot dirtiness across Goal, Architecture, Entries, and PR and validates live slash args", () => {
+    // Opening Goal or Architecture editor without changes is NOT dirty
+    expect(isGoalDraftDirty({ editing: true, heading: "Project Goal", body: "" }, undefined)).toBe(
+      false,
+    );
+    expect(
+      isGoalDraftDirty({ editing: true, heading: "Project Goal", body: "Updated body" }, undefined),
+    ).toBe(true);
+    expect(isArchNewSectionDraftDirty({ open: true, sectionId: "", heading: "", body: "" })).toBe(
+      false,
+    );
+    expect(
+      isArchNewSectionDraftDirty({ open: true, sectionId: "", heading: "API", body: "" }),
+    ).toBe(true);
+    expect(
+      isArchEditSectionDraftDirty({ sectionId: "s1", heading: "Core", body: "Details" }, [
+        { sectionId: "s1", heading: "Core", body: "Details" },
+      ]),
+    ).toBe(false);
+    expect(
+      isArchEditSectionDraftDirty({ sectionId: "s1", heading: "Core", body: "Modified" }, [
+        { sectionId: "s1", heading: "Core", body: "Details" },
+      ]),
+    ).toBe(true);
+    expect(isContextEntryDraftDirty({ title: "  ", body: "" })).toBe(false);
+    expect(isContextEntryDraftDirty({ title: "D1", body: "" })).toBe(true);
+
+    // PR baseBranch change or draft toggle IS dirty even when title/body are empty
+    expect(isPrDraftDirty({ title: "", body: "", baseBranch: "main", draft: false }, "main")).toBe(
+      false,
+    );
+    expect(
+      isPrDraftDirty({ title: "", body: "", baseBranch: "review-base", draft: false }, "main"),
+    ).toBe(true);
+    expect(isPrDraftDirty({ title: "", body: "", baseBranch: "main", draft: true }, "main")).toBe(
+      true,
+    );
+
+    // Live slash command argument validation
+    expect(getLiveSlashValidationError("/arena claude,codex ")).toBeNull();
+    expect(getLiveSlashValidationError("/arena claude,codex Compare diffs")).toBeNull();
+    expect(getLiveSlashValidationError("/arena foo,bar を比較")).toMatch(/Unknown engine/i);
+    expect(getLiveSlashValidationError("/arena claude,claude 比較")).toMatch(
+      /between 2 and 4 distinct engines/i,
+    );
+    expect(getLiveSlashValidationError("/btw --unknown-flag test")).toMatch(/Unknown option/i);
+    expect(getLiveSlashValidationError("/as 質問")).toBeNull();
   });
 });
