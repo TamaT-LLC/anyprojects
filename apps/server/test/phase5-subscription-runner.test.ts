@@ -1,3 +1,4 @@
+import type { AddressInfo } from "node:net";
 import {
   type CronSubscriptionConfig,
   type DaemonPhase,
@@ -7,6 +8,7 @@ import {
   type SubscriptionTriggerPayload,
 } from "@anyprojects/contracts";
 import { describe, expect, it, vi } from "vitest";
+import { WebSocketServer } from "ws";
 import type { CommandRunner } from "../src/git/pr.js";
 import {
   SLACK_TOKEN_MISSING_ERROR,
@@ -544,6 +546,24 @@ describe("SubscriptionRunner github_pr", () => {
     expect(h.store.get("pr")?.lastError).toContain("exceeded 20 pages");
   });
 
+  it("succeeds when comment pagination reaches exact MAX_COMMENT_PAGES full pages with empty page 21", async () => {
+    const h = createHarness([
+      record("pr", { source: "github_pr", repo: REPO, events: ["review_comment"] }),
+    ]);
+    // Exactly 20 * 50 = 1000 comments, all newer than CREATED_AT; page 21 is [].
+    h.gh.fixtures.reviewComments = Array.from({ length: 1000 }, (_, i) => {
+      const id = 1000 - i;
+      const ts = new Date(Date.parse(NEW) + id * 1_000).toISOString();
+      return reviewComment(id, 2, ts);
+    });
+
+    await h.runner.tick(NOW);
+    expect(h.triggers).toHaveLength(1000);
+    expect(h.store.get("pr")?.cursorStateJson).not.toBeNull();
+    expect(h.store.get("pr")?.lastError).toBeNull();
+    expect(h.gh.calls.some((c) => c[0] === "api" && String(c[1]).includes("page=21"))).toBe(true);
+  });
+
   it("fails the stream without advancing cursor if a comment is deleted between pages, and recovers on next poll", async () => {
     const h = createHarness([
       record("pr", { source: "github_pr", repo: REPO, events: ["review_comment"] }),
@@ -952,6 +972,150 @@ describe("SubscriptionRunner slack", () => {
     }
   });
 
+  it("schedules reconnect immediately when setup closes after the initial reconnect timer already fired", async () => {
+    vi.useFakeTimers();
+    let resolveAuth!: (value: Response) => void;
+    const authFetch = new Promise<Response>((resolve) => {
+      resolveAuth = resolve;
+    });
+    const fetchSpy = vi.fn().mockReturnValue(authFetch);
+    vi.stubGlobal("fetch", fetchSpy);
+    try {
+      const h = createHarness([record("kw", slackKeywordConfig)], {
+        env: {
+          ANYPROJECTS_SLACK_APP_TOKEN: "xapp-test",
+          ANYPROJECTS_SLACK_BOT_TOKEN: "xoxb-test",
+        },
+      });
+      const tickPromise = h.runner.tick(NOW);
+      await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
+
+      // Close during setup (schedules reconnect timer #1 for 1,000ms), then let timer #1 fire
+      // BEFORE auth.test resolves so reconcileSlack sees the in-flight connection and does not connect yet.
+      h.slack.closeRemote("dropped during setup");
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(h.slack.tokens).toHaveLength(1);
+
+      resolveAuth(new Response(JSON.stringify({ ok: true, user_id: "U_BOT" }), { status: 200 }));
+      await tickPromise;
+
+      // Without calling tick(), the closedDuringSetup branch must schedule timer #2 (2,000ms).
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(h.slack.tokens).toHaveLength(2);
+      await h.runner.stop();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it("discards queued Slack retry items when subscription config changes before retry flush", async () => {
+    const h = createHarness([record("kw", slackKeywordConfig)]);
+    h.setFailRecordTrigger(true);
+    await h.runner.tick(NOW);
+
+    h.slack.push(
+      slackEvent("cfg-1", {
+        type: "message",
+        channel: "C1",
+        user: "U9",
+        text: "deploy staging",
+        ts: SLACK_TS_1,
+      }),
+    );
+    await h.runner.tick(NOW);
+    expect(h.triggers).toEqual([]);
+
+    // Edit the subscription config so the queued message would still match the new keywords;
+    // the retry item must be discarded because it was accepted under the old config.
+    h.update("kw", {
+      config: { source: "slack", channelId: "C1", keywords: ["staging"], mentionOnly: false },
+      updatedAt: CREATED_AT + 5_000,
+    });
+    h.setFailRecordTrigger(false);
+    await h.runner.tick(NOW + 15_000);
+    expect(h.triggers).toEqual([]);
+  });
+
+  it("calls auth.test at most once per connection even when auth.test fails, and still handles app_mention", async () => {
+    const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve) => wss.once("listening", () => resolve()));
+    const address = wss.address() as AddressInfo;
+    const wsUrl = `ws://127.0.0.1:${address.port}`;
+    const serverSockets = new Set<import("ws").WebSocket>();
+    wss.on("connection", (ws) => {
+      serverSockets.add(ws);
+    });
+
+    let authTestCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes("apps.connections.open")) {
+          return new Response(JSON.stringify({ ok: true, url: wsUrl }), { status: 200 });
+        }
+        authTestCalls += 1;
+        return new Response(JSON.stringify({ ok: false, error: "invalid_auth" }), { status: 200 });
+      }),
+    );
+
+    const store = new Map<string, SubscriptionRecord>([
+      ["mention", record("mention", slackMentionConfig)],
+    ]);
+    const triggers: RecordedTrigger[] = [];
+    const env = {
+      ANYPROJECTS_SLACK_APP_TOKEN: "xapp-test",
+      ANYPROJECTS_SLACK_BOT_TOKEN: "xoxb-test",
+    };
+    const runner = new SubscriptionRunner({
+      listSubscriptions: () => [...store.values()],
+      getSubscription: (id) => store.get(id) ?? null,
+      recordTrigger: async ({ subscription, trigger, cursorStateJson }) => {
+        triggers.push({ subscriptionId: subscription.id, trigger, cursorStateJson });
+      },
+      recordPollState: async () => undefined,
+      isSafeMode: () => false,
+      getDaemonPhase: () => "running",
+      env,
+      now: () => NOW,
+    });
+
+    try {
+      await runner.tick(NOW);
+      expect(authTestCalls).toBe(1);
+
+      const serverWs = [...serverSockets][0];
+      expect(serverWs).toBeDefined();
+      serverWs?.send(
+        JSON.stringify({
+          type: "events_api",
+          envelope_id: "env-mention",
+          payload: {
+            event: {
+              type: "app_mention",
+              channel: "C1",
+              user: "U9",
+              text: "<@U_ANY_BOT> hello",
+              ts: SLACK_TS_1,
+            },
+          },
+        }),
+      );
+      await vi.waitFor(() => expect(triggers).toHaveLength(1));
+      expect(triggers[0]?.trigger.dedupeKey).toBe(`slack:C1:${SLACK_TS_1}`);
+      expect(authTestCalls).toBe(1);
+    } finally {
+      await runner.stop();
+      for (const ws of serverSockets) {
+        ws.close();
+      }
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("preserves mentionOnly retry items during Slack reconnect when botUserId resets to null", async () => {
     const h = createHarness([record("mention", slackMentionConfig)]);
     h.slack.botUserId = "U_BOT";
@@ -971,9 +1135,10 @@ describe("SubscriptionRunner slack", () => {
     await h.runner.tick(NOW);
     expect(h.triggers).toEqual([]);
 
-    // Simulate disconnect clearing botUserId while reconnect hasn't finished yet.
-    h.slack.push({ type: "disconnect", envelope_id: "d-disc", reason: "refresh" });
+    // Clear botUserId before reconnect begins so the reconnected socket has botUserId=null
+    // and retry must fall back to the item's saved matchedBotUserId.
     h.slack.botUserId = null;
+    h.slack.push({ type: "disconnect", envelope_id: "d-disc", reason: "refresh" });
     h.setFailRecordTrigger(false);
     await h.runner.tick(NOW + 15_000);
     expect(h.triggers.map((t) => [t.subscriptionId, t.trigger.dedupeKey])).toEqual([
@@ -1101,9 +1266,59 @@ describe("SubscriptionRunner slack", () => {
       expect(h.triggers.map((t) => t.trigger.dedupeKey)).toEqual([`slack:C1:${injectedTs}`]);
 
       // Verify createSlackConnector reads bot token/user id from the injected env rather than process.env.
-      expect(
-        typeof createSlackConnector({ ANYPROJECTS_SLACK_BOT_USER_ID: "U_ONLY_ENV" }).connect,
-      ).toBe("function");
+      const prevEnvToken = process.env.ANYPROJECTS_SLACK_BOT_TOKEN;
+      process.env.ANYPROJECTS_SLACK_BOT_TOKEN = "xoxb-process-env";
+      const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+      await new Promise<void>((resolve) => wss.once("listening", () => resolve()));
+      const address = wss.address() as AddressInfo;
+      const wsUrl = `ws://127.0.0.1:${address.port}`;
+      const authTokensSeen: string[] = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+          const url =
+            typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          if (url.includes("apps.connections.open")) {
+            return new Response(JSON.stringify({ ok: true, url: wsUrl }), { status: 200 });
+          }
+          const headers = new Headers(init?.headers);
+          authTokensSeen.push(headers.get("authorization") ?? "");
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              user_id:
+                headers.get("authorization") === "Bearer xoxb-injected-token"
+                  ? "U_FROM_INJECTED_TOKEN"
+                  : "U_FROM_PROCESS_TOKEN",
+            }),
+            { status: 200 },
+          );
+        }),
+      );
+      try {
+        const socketById = await createSlackConnector({
+          ANYPROJECTS_SLACK_BOT_USER_ID: "U_ONLY_ENV",
+        }).connect("xapp-test", { onMessage: () => undefined, onClose: () => undefined });
+        expect(socketById.botUserId).toBe("U_ONLY_ENV");
+        expect(socketById.botUserIdResolved).toBe(true);
+        socketById.close();
+
+        const socketByToken = await createSlackConnector({
+          ANYPROJECTS_SLACK_BOT_TOKEN: "xoxb-injected-token",
+        }).connect("xapp-test", { onMessage: () => undefined, onClose: () => undefined });
+        expect(authTokensSeen).toEqual(["Bearer xoxb-injected-token"]);
+        expect(socketByToken.botUserId).toBe("U_FROM_INJECTED_TOKEN");
+        expect(socketByToken.botUserIdResolved).toBe(true);
+        socketByToken.close();
+      } finally {
+        vi.unstubAllGlobals();
+        await new Promise<void>((resolve) => wss.close(() => resolve()));
+        if (prevEnvToken === undefined) {
+          delete process.env.ANYPROJECTS_SLACK_BOT_TOKEN;
+        } else {
+          process.env.ANYPROJECTS_SLACK_BOT_TOKEN = prevEnvToken;
+        }
+      }
     } finally {
       if (prevEnvId === undefined) {
         delete process.env.ANYPROJECTS_SLACK_BOT_USER_ID;

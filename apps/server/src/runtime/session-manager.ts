@@ -467,6 +467,16 @@ export class SessionManager {
   private readonly btwLaunchMetaByThread = new Map<string, BtwLaunchMeta>();
   private readonly workerFinishCalledTurns = new Set<string>();
   private readonly workerFinishCalledThreads = new Set<string>();
+  private readonly deferredWorkerNudges = new Map<
+    string,
+    {
+      readonly projectId: string;
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly triggerKind: "user" | "inbox" | "handover" | "subscription";
+      readonly trustLevel: "trusted" | "untrusted";
+    }
+  >();
   private readonly queuedWorkers: PendingWorkerLaunchRequest[] = [];
   private readonly untrustedWorkersByPermissionId = new Map<string, PendingWorkerLaunchRequest[]>();
   private readonly deferredSessionDisposals = new Map<string, SessionHandle[]>();
@@ -542,6 +552,29 @@ export class SessionManager {
   resumeQueuedWorkers(): void {
     if (this.shuttingDown || !this.isDaemonAcceptingNewTurns()) {
       return;
+    }
+    if (this.deferredWorkerNudges.size > 0) {
+      const nudges = [...this.deferredWorkerNudges.values()];
+      this.deferredWorkerNudges.clear();
+      const nudgeState = this.commandQueue.getState();
+      for (const nudge of nudges) {
+        const thread = nudgeState.threads[nudge.threadId];
+        const hasActiveTurn =
+          this.activeTurns.has(nudge.threadId) ||
+          Object.values(nudgeState.turns).some(
+            (t) => t.threadId === nudge.threadId && isTurnActive(t.status),
+          );
+        if (thread?.role !== "worker" || thread.status === "archived" || hasActiveTurn) {
+          continue;
+        }
+        void this.handleWorkerEndTurnFinishCheck(
+          nudge.projectId,
+          nudge.threadId,
+          nudge.turnId,
+          nudge.triggerKind,
+          nudge.trustLevel,
+        );
+      }
     }
     const projectIds = new Set<string>();
     for (const worker of this.queuedWorkers) {
@@ -1498,6 +1531,7 @@ export class SessionManager {
           releaseWinner();
           if (
             !this.shuttingDown &&
+            this.isDaemonAcceptingNewTurns() &&
             this.commandQueue.getState().pendingHandoverByThread[payload.winnerThreadId]
           ) {
             await this.commandQueue
@@ -1672,6 +1706,7 @@ export class SessionManager {
     }
     this.queuedPromotionRetryTimers.clear();
     this.queuedPromotionRetryAttempts.clear();
+    this.deferredWorkerNudges.clear();
 
     // Step 1: Reject new external commands
     this.commandQueue.setRejectingExternalCommands(true);
@@ -3827,6 +3862,16 @@ export class SessionManager {
     }
 
     if (triggerKind !== "finish_nudge") {
+      if (!this.isDaemonAcceptingNewTurns()) {
+        this.deferredWorkerNudges.set(threadId, {
+          projectId,
+          threadId,
+          turnId,
+          triggerKind,
+          trustLevel,
+        });
+        return;
+      }
       try {
         await this.commandQueue.enqueue({
           source: "runtime",

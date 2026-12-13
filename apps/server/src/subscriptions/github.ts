@@ -288,6 +288,36 @@ async function commentEvents(
     }
   }
   if (!reachedBoundary) {
+    const nextRows = await runGhJsonArray(ctx, ["api", pageUrl(MAX_COMMENT_PAGES + 1)]);
+    const nextIds = new Set<number>();
+    let newestNextCreatedAtMs: number | null = null;
+    for (const row of nextRows) {
+      if (!isRecord(row)) {
+        continue;
+      }
+      const id = asNumber(row.id);
+      if (id !== null) {
+        nextIds.add(id);
+      }
+      const createdAtMs = parseTimestamp(row.created_at);
+      if (
+        createdAtMs !== null &&
+        (newestNextCreatedAtMs === null || createdAtMs > newestNextCreatedAtMs)
+      ) {
+        newestNextCreatedAtMs = createdAtMs;
+      }
+    }
+    pageRowIds.push(nextIds);
+    if (
+      nextRows.length === 0 ||
+      (cursor !== undefined &&
+        newestNextCreatedAtMs !== null &&
+        newestNextCreatedAtMs < cursor.since)
+    ) {
+      reachedBoundary = true;
+    }
+  }
+  if (!reachedBoundary) {
     throw new Error(
       `comment pagination exceeded ${MAX_COMMENT_PAGES} pages before reaching cursor boundary`,
     );

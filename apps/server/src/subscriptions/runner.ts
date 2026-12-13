@@ -2,6 +2,7 @@ import {
   type DaemonPhase,
   DEFAULT_SUBSCRIPTION_POLL_INTERVAL_SECONDS,
   resolveSubscriptionConfigTrustLevel,
+  type SubscriptionConfig,
   type SubscriptionRecord,
   type SubscriptionTriggerPayload,
 } from "@anyprojects/contracts";
@@ -94,6 +95,7 @@ const MAX_SLACK_RETRY_QUEUE = 200;
 
 interface PendingSlackRetry {
   readonly subscriptionId: string;
+  readonly acceptedConfig: SubscriptionConfig;
   readonly event: SlackMessageEvent;
   readonly external: ExternalEvent;
   readonly matchedBotUserId: string | null;
@@ -684,15 +686,26 @@ export class SubscriptionRunner {
       }
       const envBotUserId = this.env[SLACK_BOT_USER_ID_ENV]?.trim() || null;
       const botToken = this.env[SLACK_BOT_TOKEN_ENV]?.trim() || null;
+      const socketResolved = socket.botUserIdResolved === true || socket.botUserId !== undefined;
       const botUserId =
         envBotUserId ??
-        socket.botUserId ??
-        (botToken ? await resolveSlackBotUserId(botToken) : null);
+        (socketResolved
+          ? (socket.botUserId ?? null)
+          : botToken
+            ? await resolveSlackBotUserId(botToken)
+            : null);
       if (generation !== this.slack.generation) {
         socket.close();
         return;
       }
       if (closedDuringSetup) {
+        if (
+          !this.stopped &&
+          !this.deps.isSafeMode() &&
+          this.enabledSlackSubscriptions().length > 0
+        ) {
+          this.scheduleSlackReconnect();
+        }
         return;
       }
       this.slack.socket = socket;
@@ -810,7 +823,11 @@ export class SubscriptionRunner {
         continue;
       }
       const subscription = this.deps.getSubscription(item.subscriptionId);
-      if (!subscription?.enabled || subscription.config.source !== "slack") {
+      if (
+        !subscription?.enabled ||
+        subscription.config.source !== "slack" ||
+        !subscriptionConfigsEqual(item.acceptedConfig, subscription.config)
+      ) {
         continue;
       }
       const effectiveBotUserId = this.slack.botUserId ?? item.matchedBotUserId;
@@ -891,6 +908,7 @@ export class SubscriptionRunner {
       if (this.hasPendingSlackRetry(subscription.id)) {
         this.enqueueSlackRetry({
           subscriptionId: subscription.id,
+          acceptedConfig: structuredClone(subscription.config),
           event,
           external,
           matchedBotUserId,
@@ -912,6 +930,7 @@ export class SubscriptionRunner {
         await this.reportState(latest, `recording trigger failed: ${errorMessage(err)}`);
         this.enqueueSlackRetry({
           subscriptionId: subscription.id,
+          acceptedConfig: structuredClone(subscription.config),
           event,
           external,
           matchedBotUserId,

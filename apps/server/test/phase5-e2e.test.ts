@@ -28,8 +28,12 @@ import {
 } from "@anyprojects/contracts";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
+import { EventSink } from "../src/db/event-sink.js";
+import { MainDb } from "../src/db/main-db.js";
 import { createIsolatedGitEnv } from "../src/git/index.js";
+import { CommandQueue } from "../src/runtime/command-queue.js";
 import { DAEMON_DRAINING_ERROR_CODE } from "../src/runtime/daemon-lifecycle.js";
+import { InboxScheduler, RESPOND_TO_USER_FIRST_DIRECTIVE } from "../src/runtime/inbox-scheduler.js";
 import { type AnyProjectsServerHandle, startAnyProjectsServer } from "../src/server.js";
 
 const tempDirs: string[] = [];
@@ -1427,5 +1431,224 @@ describe("Phase 5 server end-to-end integration", () => {
     });
     activeServers.push(recovered);
     expect(existsSync(expectedControl.socketPath)).toBe(true);
+  });
+
+  it("holds Case 2 interrupting user prompt if daemon enters drain while waiting for autonomous turn to settle, then resumes on drain.cancel", async () => {
+    const dir = makeShortTempDir("ap5-case2-drain-");
+    const repoPath = createTempGitRepo(dir);
+    const db = new MainDb(join(dir, "main.db"));
+    const sink = new EventSink(db);
+    const queue = new CommandQueue({ mainDb: db, eventSink: sink, now: () => 10_000 });
+    await queue.enqueue({
+      source: "external",
+      command: {
+        type: "CreateProject",
+        projectId: "p-case2",
+        repoId: "r-case2",
+        primaryThreadId: "c-case2",
+        name: "Case2Drain",
+        rootPath: repoPath,
+        defaultBaseBranch: "main",
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "codex",
+      },
+    });
+    await queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "SendPrompt",
+        projectId: "p-case2",
+        threadId: "c-case2",
+        turnId: "t-auto",
+        userMessageId: "um-auto",
+        text: "autonomous batch",
+        triggerKind: "inbox",
+      },
+    });
+
+    let accepting = true;
+    const scheduler = new InboxScheduler({
+      mainDb: db,
+      commandQueue: queue,
+      canDispatchAutonomousTurn: () => accepting,
+      waitForTurnSettled: async () => {
+        // Simulate daemon entering drain while waiting for the cancelled autonomous turn to settle.
+        accepting = false;
+      },
+    });
+
+    try {
+      const promptPromise = scheduler.handleCoordinatorUserPrompt("cmd-case2-u", {
+        type: "SendPrompt",
+        projectId: "p-case2",
+        threadId: "c-case2",
+        turnId: "t-user-case2",
+        userMessageId: "um-user-case2",
+        text: "user interrupt",
+      });
+
+      await waitFor(
+        () => scheduler.getQueuedUserPromptCount("c-case2") === 1,
+        2_000,
+        "Case 2 user prompt queued during drain",
+      );
+      await new Promise((r) => setTimeout(r, 40));
+      expect(queue.getState().turns["t-user-case2"]).toBeUndefined();
+
+      accepting = true;
+      scheduler.resumePendingInboxes();
+      await promptPromise;
+
+      expect(queue.getState().turns["t-user-case2"]).toBeDefined();
+      expect(scheduler.consumePriorityDirective("t-user-case2")).toBe(
+        RESPOND_TO_USER_FIRST_DIRECTIVE,
+      );
+    } finally {
+      scheduler.close();
+      db.close();
+    }
+  });
+
+  it("defers worker finish nudge during daemon drain and dispatches it when drain is cancelled", async () => {
+    const dataDir = makeShortTempDir("ap5-nudge-drain-");
+    const repoPath = createTempGitRepo(dataDir);
+    const logPath = join(dataDir, "acp.log");
+    const scriptPath = writePhase5MockAcp(dataDir, logPath);
+
+    const server = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      spawnStagger: new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 }),
+      engineSpecFactory: buildEngineSpecFactory(scriptPath),
+      inboxDebounceMs: 5_000,
+    });
+    activeServers.push(server);
+
+    const ws = await WsClient.connect(server.wsUrl);
+    ws.send({ t: "subscribe", projectId: "", liveThreads: [] });
+    await ws.waitForFrame((f) => f.t === "snapshot");
+
+    ws.send({
+      t: "command",
+      commandId: "c-proj-n",
+      payload: {
+        type: "CreateProject",
+        projectId: "p-nudge",
+        repoId: "r-nudge",
+        primaryThreadId: "c-nudge",
+        name: "NudgeDrain",
+        rootPath: repoPath,
+      },
+    });
+    await ws.waitForFrame((f) => f.t === "command.ack" && f.commandId === "c-proj-n");
+
+    ws.send({
+      t: "command",
+      commandId: "c-hold-nudge",
+      payload: {
+        type: "SendPrompt",
+        projectId: "p-nudge",
+        threadId: "c-nudge",
+        turnId: "turn-nudge-coord",
+        userMessageId: "um-nudge-coord",
+        text: "HOLD_TURN coord",
+      },
+    });
+    await waitFor(
+      () => server.commandQueue.getState().turns["turn-nudge-coord"]?.status === "streaming",
+      8_000,
+      "turn-nudge-coord streaming",
+    );
+
+    const uds = server.udsMcpServer;
+    expect(uds).not.toBeNull();
+    const grant = uds?.issueCapabilityToken({
+      projectId: "p-nudge",
+      threadId: "c-nudge",
+      role: "coordinator",
+      trustLevel: "untrusted",
+      turnId: "turn-nudge-coord",
+    });
+    const spawnRes = await uds?.handleRequest({
+      id: "mcp-nudge-spawn",
+      token: grant?.token ?? "",
+      method: "tools/call",
+      params: {
+        name: "spawn_worker",
+        arguments: { taskTitle: "Nudge Worker", prompt: "REQUEST_WRITE_PERM" },
+      },
+    });
+    const spawnPayload = (spawnRes?.result as { structuredContent?: Record<string, unknown> })
+      ?.structuredContent;
+    const spawnPermId = String(spawnPayload?.["permissionId"]);
+    const workerId = String(spawnPayload?.["workerThreadId"]);
+    expect(spawnPermId).not.toBe("undefined");
+    expect(workerId).not.toBe("undefined");
+
+    ws.send({
+      t: "command",
+      commandId: "c-spawn-n",
+      payload: {
+        type: "ResolvePermission",
+        projectId: "p-nudge",
+        permissionId: spawnPermId,
+        decision: "approved",
+      },
+    });
+    await ws.waitForFrame((f) => f.t === "command.ack" && f.commandId === "c-spawn-n");
+
+    const pendingPerm = await waitFor(
+      () =>
+        Object.values(server.commandQueue.getState().permissions).find(
+          (p) => p.threadId === workerId && p.status === "pending",
+        ),
+      8_000,
+      "worker write permission pending",
+    );
+
+    const udsClient = await UdsNdjsonClient.connect(server.controlSockPath as string);
+    await udsClient.request("d-n-begin", "drain.begin", { reason: "test-nudge" });
+
+    // Approve permission while draining -> worker ends turn with end_turn without calling finish.
+    ws.send({
+      t: "command",
+      commandId: "c-perm-n",
+      payload: {
+        type: "ResolvePermission",
+        projectId: "p-nudge",
+        permissionId: pendingPerm.id,
+        decision: "approved",
+      },
+    });
+    await ws.waitForFrame((f) => f.t === "command.ack" && f.commandId === "c-perm-n");
+
+    await waitFor(
+      () =>
+        Object.values(server.commandQueue.getState().turns).some(
+          (t) => t.threadId === workerId && t.status === "completed",
+        ),
+      8_000,
+      "initial worker turn completed during drain",
+    );
+
+    await new Promise((r) => setTimeout(r, 120));
+    expect(
+      Object.values(server.commandQueue.getState().turns).filter((t) => t.threadId === workerId),
+    ).toHaveLength(1);
+
+    // Cancel drain -> deferred finish_nudge turn runs now.
+    const cancelRes = await udsClient.request("d-n-cancel", "drain.cancel");
+    expect(cancelRes.ok).toBe(true);
+
+    await waitFor(
+      () =>
+        Object.values(server.commandQueue.getState().turns).filter(
+          (t) =>
+            t.threadId === workerId && t.triggerKind === "finish_nudge" && t.status === "completed",
+        ).length === 1,
+      8_000,
+      "deferred worker finish_nudge turn completed after drain.cancel",
+    );
   });
 });

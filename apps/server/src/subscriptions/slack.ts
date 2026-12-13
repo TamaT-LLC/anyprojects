@@ -12,6 +12,7 @@ const SLACK_CONNECT_TIMEOUT_MS = 15_000;
 /** A live Socket Mode connection. */
 export interface SlackSocket {
   readonly botUserId?: string | null;
+  readonly botUserIdResolved?: boolean;
   send(data: string): void;
   close(): void;
 }
@@ -105,7 +106,8 @@ export function createSlackConnector(env: NodeJS.ProcessEnv = process.env): Slac
         // A `close` event always follows; reconnect is driven from there.
       });
       const socket: SlackSocket = {
-        ...(botUserId ? { botUserId } : {}),
+        botUserId,
+        botUserIdResolved: true,
         send: (data) => ws.send(data),
         close: () => ws.close(),
       };

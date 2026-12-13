@@ -28,6 +28,7 @@ export interface InboxSchedulerOptions {
 interface QueuedUserPrompt {
   readonly commandId: string;
   readonly payload: Extract<ClientCommandPayload, { type: "SendPrompt" }>;
+  readonly priorityDirective: string | null;
   readonly resolve: (result: ExecutedCommandResult) => void;
   readonly reject: (error: unknown) => void;
 }
@@ -240,6 +241,24 @@ export class InboxScheduler {
         await this.waitForTurnSettled(threadId, 1_500);
       }
 
+      if (this.closed) {
+        throw new Error("InboxScheduler closed before queued user prompt could run");
+      }
+
+      if (this.canDispatchAutonomousTurn && !this.canDispatchAutonomousTurn()) {
+        return new Promise<ExecutedCommandResult>((resolve, reject) => {
+          const queue = this.queuedUserPrompts.get(threadId) ?? [];
+          queue.push({
+            commandId,
+            payload,
+            priorityDirective: RESPOND_TO_USER_FIRST_DIRECTIVE,
+            resolve,
+            reject,
+          });
+          this.queuedUserPrompts.set(threadId, queue);
+        });
+      }
+
       return this.dispatchUserPromptWithPendingInbox(
         commandId,
         payload,
@@ -250,7 +269,7 @@ export class InboxScheduler {
     // Case 3: Running user turn -> queue behind active user turn and launch immediately upon completion
     return new Promise<ExecutedCommandResult>((resolve, reject) => {
       const queue = this.queuedUserPrompts.get(threadId) ?? [];
-      queue.push({ commandId, payload, resolve, reject });
+      queue.push({ commandId, payload, priorityDirective: null, resolve, reject });
       this.queuedUserPrompts.set(threadId, queue);
     });
   }
@@ -421,10 +440,11 @@ export class InboxScheduler {
         this.queuedUserPrompts.delete(threadId);
       }
       if (next) {
-        void this.dispatchUserPromptWithPendingInbox(next.commandId, next.payload, null).then(
-          next.resolve,
-          next.reject,
-        );
+        void this.dispatchUserPromptWithPendingInbox(
+          next.commandId,
+          next.payload,
+          next.priorityDirective,
+        ).then(next.resolve, next.reject);
         return;
       }
     }
