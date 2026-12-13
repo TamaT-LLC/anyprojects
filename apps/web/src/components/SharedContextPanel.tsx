@@ -85,6 +85,16 @@ export function resolveGoalDraftForProject(
   };
 }
 
+export function shouldClearGoalDraftOnAck(
+  current: GoalDraftState | undefined,
+  submitted: { readonly heading: string; readonly body: string },
+): boolean {
+  if (!current) {
+    return false;
+  }
+  return current.heading === submitted.heading && current.body === submitted.body;
+}
+
 export interface SharedContextPanelProps {
   readonly projectId?: string | undefined;
   readonly projectName?: string | undefined;

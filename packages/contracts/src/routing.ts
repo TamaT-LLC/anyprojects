@@ -822,11 +822,20 @@ export function previewProjectRoutingSlots(params: {
       resolved.engine === params.defaultWorkerEngine &&
       presetBaseFirstEngine[params.preset][slot] !== resolved.engine;
 
+    const resolvedIdx = resolved ? policy.slots[slot].indexOf(resolved.id) : -1;
+    const priorSkipped =
+      resolved === null
+        ? filtered.skipped
+        : filtered.skipped.filter((item) => {
+            const skippedIdx = policy.slots[slot].indexOf(item.profileId);
+            return skippedIdx >= 0 && skippedIdx < resolvedIdx;
+          });
+
     let selectionReason: string;
     if (resolved === null) {
       selectionReason = "No eligible candidate available";
-    } else if (filtered.skipped.length > 0) {
-      const firstSkipped = filtered.skipped[0];
+    } else if (priorSkipped.length > 0) {
+      const firstSkipped = priorSkipped[0];
       selectionReason = firstSkipped
         ? `Fallback (${firstSkipped.engine}: ${firstSkipped.reason})`
         : "Fallback candidate";

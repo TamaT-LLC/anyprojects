@@ -36,8 +36,30 @@ export interface EngineModelDraft {
   readonly effort: string;
 }
 
+export interface AppliedEngineConfig {
+  readonly model: string | null;
+  readonly effort: string | null;
+}
+
 export function buildEngineModelDraftKey(threadId: string, engine: EngineId): string {
   return `${threadId}:${engine}`;
+}
+
+function matchLeadingSlashToken(trimmedStart: string): {
+  readonly token: string;
+  readonly hint: SlashCommandHint;
+  readonly isExact: boolean;
+} | null {
+  if (!trimmedStart.startsWith("/")) {
+    return null;
+  }
+  const spaceIdx = trimmedStart.search(/\s/);
+  const token = (spaceIdx === -1 ? trimmedStart : trimmedStart.slice(0, spaceIdx)).toLowerCase();
+  const hint = SLASH_COMMAND_HINTS.find((entry) => entry.command.startsWith(token));
+  if (!hint) {
+    return null;
+  }
+  return { token, hint, isExact: token === hint.command };
 }
 
 export function applySlashCommandToDraft(currentDraft: string, hint: SlashCommandHint): string {
@@ -45,20 +67,15 @@ export function applySlashCommandToDraft(currentDraft: string, hint: SlashComman
   if (trimmedStart.length === 0) {
     return hint.template;
   }
-  const existing = SLASH_COMMAND_HINTS.find(
-    (entry) =>
-      trimmedStart === entry.command ||
-      trimmedStart.startsWith(`${entry.command} `) ||
-      trimmedStart.startsWith(`${entry.command}\t`),
-  );
-  if (!existing) {
+  const matched = matchLeadingSlashToken(trimmedStart);
+  if (!matched) {
     return `${hint.template}${trimmedStart}`;
   }
-  if (existing.command === hint.command) {
+  if (matched.isExact && matched.hint.command === hint.command) {
     return currentDraft;
   }
-  let remainder = trimmedStart.slice(existing.command.length).trimStart();
-  if (existing.command === "/arena") {
+  let remainder = trimmedStart.slice(matched.token.length).trimStart();
+  if (matched.isExact && matched.hint.command === "/arena") {
     // Strip the engine-list argument (e.g. "claude,codex") when replacing /arena with another command
     const spaceIdx = remainder.search(/\s/);
     if (spaceIdx === -1) {
@@ -75,17 +92,12 @@ export function applySlashCommandToDraft(currentDraft: string, hint: SlashComman
 
 export function stripLeadingSlashCommand(currentDraft: string): string {
   const trimmedStart = currentDraft.trimStart();
-  const existing = SLASH_COMMAND_HINTS.find(
-    (entry) =>
-      trimmedStart === entry.command ||
-      trimmedStart.startsWith(`${entry.command} `) ||
-      trimmedStart.startsWith(`${entry.command}\t`),
-  );
-  if (!existing) {
+  const matched = matchLeadingSlashToken(trimmedStart);
+  if (!matched) {
     return currentDraft;
   }
-  let remainder = trimmedStart.slice(existing.command.length).trimStart();
-  if (existing.command === "/arena") {
+  let remainder = trimmedStart.slice(matched.token.length).trimStart();
+  if (matched.isExact && matched.hint.command === "/arena") {
     const spaceIdx = remainder.search(/\s/);
     if (spaceIdx === -1) {
       remainder = remainder.includes(",") ? "" : remainder;
@@ -154,6 +166,10 @@ export interface ChatTimelineProps {
   readonly onDismissError: () => void;
   readonly draft?: string;
   readonly onDraftChange?: (value: string) => void;
+  readonly modelDraftsByKey?: Readonly<Record<string, EngineModelDraft>> | undefined;
+  readonly onModelDraftChange?: ((key: string, next: EngineModelDraft | null) => void) | undefined;
+  readonly appliedConfigByKey?: Readonly<Record<string, AppliedEngineConfig>> | undefined;
+  readonly onAppliedConfigChange?: ((key: string, next: AppliedEngineConfig) => void) | undefined;
 }
 
 function MessageCard(props: { item: MessageItem; isPendingAck: boolean }) {
@@ -316,12 +332,15 @@ export function ChatTimeline(props: ChatTimelineProps) {
   };
   const [slashError, setSlashError] = createSignal<string | null>(null);
   const [showModelOptions, setShowModelOptions] = createSignal(false);
-  const [modelDraftsByKey, setModelDraftsByKey] = createSignal<Record<string, EngineModelDraft>>(
-    {},
-  );
-  const [appliedConfigByKey, setAppliedConfigByKey] = createSignal<
-    Record<string, { readonly model: string | null; readonly effort: string | null }>
+  const [localModelDraftsByKey, setLocalModelDraftsByKey] = createSignal<
+    Record<string, EngineModelDraft>
   >({});
+  const [localAppliedConfigByKey, setLocalAppliedConfigByKey] = createSignal<
+    Record<string, AppliedEngineConfig>
+  >({});
+
+  const modelDraftsByKey = () => props.modelDraftsByKey ?? localModelDraftsByKey();
+  const appliedConfigByKey = () => props.appliedConfigByKey ?? localAppliedConfigByKey();
 
   let scrollContainer: HTMLDivElement | undefined;
   let composerTextarea: HTMLTextAreaElement | undefined;
@@ -357,10 +376,14 @@ export function ChatTimeline(props: ChatTimelineProps) {
       return;
     }
     const next: EngineModelDraft = { ...currentModelConfig(), ...patch };
-    setModelDraftsByKey((prev) => ({
-      ...prev,
-      [key]: next,
-    }));
+    if (props.onModelDraftChange) {
+      props.onModelDraftChange(key, next);
+    } else {
+      setLocalModelDraftsByKey((prev) => ({
+        ...prev,
+        [key]: next,
+      }));
+    }
   };
 
   // Remember server-confirmed model/effort per (threadId, engine) so switching back restores it
@@ -372,16 +395,18 @@ export function ChatTimeline(props: ChatTimelineProps) {
     const key = buildEngineModelDraftKey(t.id, t.preferredEngine);
     const model = t.preferredModel ?? null;
     const effort = t.preferredEffort ?? null;
-    setAppliedConfigByKey((prev) => {
-      const existing = prev[key];
-      if (existing && existing.model === model && existing.effort === effort) {
-        return prev;
-      }
-      return {
+    const existing = appliedConfigByKey()[key];
+    if (existing && existing.model === model && existing.effort === effort) {
+      return;
+    }
+    if (props.onAppliedConfigChange) {
+      props.onAppliedConfigChange(key, { model, effort });
+    } else {
+      setLocalAppliedConfigByKey((prev) => ({
         ...prev,
         [key]: { model, effort },
-      };
-    });
+      }));
+    }
   });
 
   createEffect(
@@ -428,14 +453,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
     );
   });
 
-  const matchingSlashHint = createMemo(() => {
-    const trimmed = draft().trimStart();
-    if (!trimmed.startsWith("/")) {
-      return null;
-    }
-    const token = trimmed.split(/\s+/)[0]?.toLowerCase() ?? "";
-    return SLASH_COMMAND_HINTS.find((hint) => hint.command.startsWith(token)) ?? null;
-  });
+  const matchingSlashHint = createMemo(
+    () => matchLeadingSlashToken(draft().trimStart())?.hint ?? null,
+  );
 
   const isTurnActive = () => {
     const status = props.activeTurn?.status;
@@ -528,14 +548,18 @@ export function ChatTimeline(props: ChatTimelineProps) {
       model: model.length > 0 ? model : null,
       effort: effort.length > 0 ? effort : null,
     });
-    setModelDraftsByKey((prev) => {
-      if (!(key in prev)) {
-        return prev;
-      }
-      const copy = { ...prev };
-      delete copy[key];
-      return copy;
-    });
+    if (props.onModelDraftChange) {
+      props.onModelDraftChange(key, null);
+    } else {
+      setLocalModelDraftsByKey((prev) => {
+        if (!(key in prev)) {
+          return prev;
+        }
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      });
+    }
     setShowModelOptions(false);
   };
 

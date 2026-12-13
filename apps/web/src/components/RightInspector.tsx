@@ -631,9 +631,18 @@ export function RightInspector(props: RightInspectorProps) {
               )}
             </Show>
 
-            {/* Connection & Turn Telemetry (compact when connected, auto-expanded on disconnect) */}
+            {/* Connection & Turn Telemetry (compact when connected & idle/completed, auto-expanded when active/abnormal) */}
             <section class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2">
-              <details open={props.connectionStatus !== "connected" || Boolean(props.activeTurn)}>
+              <details
+                open={
+                  props.connectionStatus !== "connected" ||
+                  props.activeTurn?.status === "requested" ||
+                  props.activeTurn?.status === "dispatched" ||
+                  props.activeTurn?.status === "streaming" ||
+                  props.activeTurn?.status === "failed" ||
+                  props.activeTurn?.status === "interrupted"
+                }
+              >
                 <summary class="flex cursor-pointer list-none items-center justify-between gap-2 select-none">
                   <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
                     Daemon Sync

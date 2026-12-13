@@ -353,24 +353,46 @@ export function TaskBoard(props: TaskBoardProps) {
       <Show
         when={visibleFlatTasks().length > 0}
         fallback={
-          <div class="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 px-3.5 py-5 text-center space-y-2.5">
-            <p class="text-[12px] leading-relaxed text-zinc-400">
-              No Coordinator-tracked tasks yet. Manually created Worker threads stay in the left
-              sidebar; ask the Coordinator to dispatch tracked tasks onto this board.
-            </p>
-            <Show when={props.onOpenCoordinatorForTask}>
-              {(openCoord) => (
-                <button
-                  type="button"
-                  disabled={!props.isConnected}
-                  onClick={() => openCoord()()}
-                  class="rounded-md bg-sky-600/90 px-3 py-1.5 text-[11.5px] font-medium text-white transition-colors hover:bg-sky-500 disabled:opacity-50"
-                >
-                  Ask Coordinator to Dispatch Task
-                </button>
-              )}
-            </Show>
-          </div>
+          <Show
+            when={props.tasks.length === 0}
+            fallback={
+              <div class="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 px-3.5 py-5 text-center space-y-2.5">
+                <p class="text-[12px] leading-relaxed text-zinc-400">
+                  All {props.tasks.length} tracked task{props.tasks.length === 1 ? "" : "s"} are
+                  hidden because cancelled tasks are filtered out. Enable{" "}
+                  <span class="font-medium text-zinc-200">Show cancelled</span> to view them.
+                </p>
+                <Show when={!showCancelled() && cancelledCount() > 0}>
+                  <button
+                    type="button"
+                    onClick={() => setShowCancelled(true)}
+                    class="rounded-md border border-zinc-700 bg-zinc-800/90 px-3 py-1.5 text-[11.5px] font-medium text-zinc-100 transition-colors hover:bg-zinc-700"
+                  >
+                    Show cancelled ({cancelledCount()})
+                  </button>
+                </Show>
+              </div>
+            }
+          >
+            <div class="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 px-3.5 py-5 text-center space-y-2.5">
+              <p class="text-[12px] leading-relaxed text-zinc-400">
+                No Coordinator-tracked tasks yet. Manually created Worker threads stay in the left
+                sidebar; ask the Coordinator to dispatch tracked tasks onto this board.
+              </p>
+              <Show when={props.onOpenCoordinatorForTask}>
+                {(openCoord) => (
+                  <button
+                    type="button"
+                    disabled={!props.isConnected}
+                    onClick={() => openCoord()()}
+                    class="rounded-md bg-sky-600/90 px-3 py-1.5 text-[11.5px] font-medium text-white transition-colors hover:bg-sky-500 disabled:opacity-50"
+                  >
+                    Ask Coordinator to Dispatch Task
+                  </button>
+                )}
+              </Show>
+            </div>
+          </Show>
         }
       >
         <Show

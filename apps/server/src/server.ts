@@ -22,7 +22,7 @@ import { MainDb } from "./db/main-db.js";
 import { GitCheckpointService } from "./git/checkpoint.js";
 import { type CommandRunner, GitHubPrService } from "./git/pr.js";
 import { GitWorktreeService } from "./git/worktree.js";
-import { UdsMcpServer } from "./mcp/uds-mcp-server.js";
+import { UdsMcpServer, validateUdsSocketPathLength } from "./mcp/uds-mcp-server.js";
 import {
   CrashLoopDetector,
   FileCrashHistoryStore,
@@ -183,6 +183,12 @@ export async function startAnyProjectsServer(
   options: StartServerOptions = {},
 ): Promise<AnyProjectsServerHandle> {
   const dataDir = options.dataDir ?? join(homedir(), ".anyprojects");
+  const controlSockPath =
+    options.enableControlSocket === false ? null : join(dataDir, "control.sock");
+  if (controlSockPath !== null) {
+    // Fail fast before opening DBs, acquiring server.lock, or scanning/reaping orphan processes
+    validateUdsSocketPathLength(controlSockPath);
+  }
   await mkdir(dataDir, { recursive: true });
 
   const host = options.host ?? "127.0.0.1";
@@ -190,8 +196,6 @@ export async function startAnyProjectsServer(
   const mainDbPath = join(dataDir, "main.db");
   const journalDbPath = join(dataDir, "journal.db");
   const lockPath = join(dataDir, "server.lock");
-  const controlSockPath =
-    options.enableControlSocket === false ? null : join(dataDir, "control.sock");
   const cleanShutdownFlagPath = join(dataDir, "clean-shutdown.flag");
   const crashHistoryPath = join(dataDir, "crash-history.json");
 
@@ -237,6 +241,9 @@ export async function startAnyProjectsServer(
     sessionManager: null,
   };
 
+  // Keep the Node event loop ref'd across the entire startup recovery and error teardown
+  // sequence (which awaits unref'd flock/reaper handles) so startup never drains with exit 0.
+  const startupKeepAlive = setInterval(() => {}, 60_000);
   try {
     const recoveryReport = await runStartupRecovery({
       mainDb,
@@ -531,36 +538,31 @@ export async function startAnyProjectsServer(
       simulateCrashForTest,
     };
   } catch (err) {
-    // Keep the Node event loop ref'd while waiting on unref'd teardown promises
-    // so startup errors always propagate back to cli.ts instead of draining with exit 0.
-    const keepAlive = setInterval(() => {}, 60_000);
+    runtimeRefs.reminderScheduler?.close();
+    runtimeRefs.inboxScheduler?.close();
+    if (runtimeRefs.udsMcpServer) {
+      const srv = runtimeRefs.udsMcpServer;
+      runtimeRefs.udsMcpServer = null;
+      await srv.close().catch(() => undefined);
+    }
+    if (runtimeRefs.wsGateway) {
+      await runtimeRefs.wsGateway.close().catch(() => undefined);
+    }
     try {
-      runtimeRefs.reminderScheduler?.close();
-      runtimeRefs.inboxScheduler?.close();
-      if (runtimeRefs.udsMcpServer) {
-        const srv = runtimeRefs.udsMcpServer;
-        runtimeRefs.udsMcpServer = null;
-        await srv.close().catch(() => undefined);
-      }
-      if (runtimeRefs.wsGateway) {
-        await runtimeRefs.wsGateway.close().catch(() => undefined);
-      }
-      try {
-        journalDb.close();
-      } catch {
-        // ignore
-      }
-      try {
-        mainDb.close();
-      } catch {
-        // ignore
-      }
-      if (runtimeRefs.fileLock) {
-        await runtimeRefs.fileLock.release().catch(() => undefined);
-      }
-    } finally {
-      clearInterval(keepAlive);
+      journalDb.close();
+    } catch {
+      // ignore
+    }
+    try {
+      mainDb.close();
+    } catch {
+      // ignore
+    }
+    if (runtimeRefs.fileLock) {
+      await runtimeRefs.fileLock.release().catch(() => undefined);
     }
     throw err;
+  } finally {
+    clearInterval(startupKeepAlive);
   }
 }

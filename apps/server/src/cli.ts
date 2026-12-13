@@ -39,6 +39,7 @@ async function main(): Promise<void> {
   const envPort = process.env["ANYPROJECTS_PORT"];
   const parsedEnvPort = envPort && /^\d+$/.test(envPort) ? Number.parseInt(envPort, 10) : undefined;
 
+  const startupKeepAlive = setInterval(() => {}, 60_000);
   try {
     const handle = await startAnyProjectsServer({
       ...(args.host !== undefined ? { host: args.host } : {}),
@@ -53,6 +54,7 @@ async function main(): Promise<void> {
           ? { dataDir: process.env["ANYPROJECTS_DATA_DIR"] }
           : {}),
     });
+    clearInterval(startupKeepAlive);
 
     process.stdout.write(
       `[anyprojects] listening on ${handle.wsUrl} (epoch=${handle.epoch}, safeMode=${handle.recoveryReport.safeMode.active})\n`,
@@ -68,6 +70,7 @@ async function main(): Promise<void> {
     process.once("SIGINT", () => onSignal("SIGINT"));
     process.once("SIGTERM", () => onSignal("SIGTERM"));
   } catch (err) {
+    clearInterval(startupKeepAlive);
     if (err instanceof ServerAlreadyRunningError) {
       process.stderr.write(`[anyprojects] ${err.message}\n`);
       process.exit(1);

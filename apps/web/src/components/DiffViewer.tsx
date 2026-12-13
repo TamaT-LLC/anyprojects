@@ -29,6 +29,21 @@ export function buildPullRequestDraftKey(projectId: string, threadId: string): s
   return `${projectId}:${threadId}`;
 }
 
+export function shouldClearPrDraftOnAck(
+  current: PullRequestDraftState | undefined,
+  submitted: PullRequestDraftState,
+): boolean {
+  if (!current) {
+    return false;
+  }
+  return (
+    current.title === submitted.title &&
+    current.body === submitted.body &&
+    current.baseBranch === submitted.baseBranch &&
+    current.draft === submitted.draft
+  );
+}
+
 export interface CreatePullRequestFormInput {
   readonly title: string;
   readonly body: string;

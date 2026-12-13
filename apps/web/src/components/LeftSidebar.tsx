@@ -356,6 +356,24 @@ export function resetNewThreadDraftInMap(
   );
 }
 
+export interface ProjectCreateResetSignal {
+  readonly tick: number;
+  readonly submittedName: string;
+  readonly submittedPath: string;
+}
+
+export function shouldResetNewProjectForm(
+  current: { readonly name: string; readonly rootPath: string },
+  reset: ProjectCreateResetSignal,
+): boolean {
+  const currentPath = current.rootPath.trim();
+  if (currentPath !== reset.submittedPath.trim()) {
+    return false;
+  }
+  const effectiveName = current.name.trim() || inferProjectNameFromPath(currentPath);
+  return effectiveName === reset.submittedName.trim();
+}
+
 export interface CreateWorkerThreadInput {
   readonly title: string;
   readonly preferredEngine: EngineId;
@@ -381,7 +399,7 @@ export interface LeftSidebarProps {
   readonly worktreesByThread: Readonly<Record<string, ThreadWorktreeInfo>>;
   readonly isConnected: boolean;
   readonly openNewProjectTick?: number;
-  readonly projectCreateResetTick?: number;
+  readonly projectCreateReset?: ProjectCreateResetSignal | null | undefined;
   readonly onSelectProject: (projectId: string) => void;
   readonly onSelectThread: (threadId: string) => void;
   readonly onSelectProjectThread: (projectId: string, threadId: string) => void;
@@ -408,7 +426,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
   const [workerEngine, setWorkerEngine] = createSignal<EngineId>("codex");
   let projectPathInput: HTMLInputElement | undefined;
   let lastOpenNewProjectTick = props.openNewProjectTick ?? 0;
-  let lastProjectCreateResetTick = props.projectCreateResetTick ?? 0;
+  let lastProjectCreateResetTick = props.projectCreateReset?.tick ?? 0;
 
   createEffect(() => {
     const tick = props.openNewProjectTick ?? 0;
@@ -420,13 +438,15 @@ export function LeftSidebar(props: LeftSidebarProps) {
   });
 
   createEffect(() => {
-    const tick = props.projectCreateResetTick ?? 0;
-    if (tick > lastProjectCreateResetTick) {
-      lastProjectCreateResetTick = tick;
-      setProjectName("");
-      setProjectNameEdited(false);
-      setProjectPath("");
-      setShowNewProject(false);
+    const reset = props.projectCreateReset;
+    if (reset && reset.tick > lastProjectCreateResetTick) {
+      lastProjectCreateResetTick = reset.tick;
+      if (shouldResetNewProjectForm({ name: projectName(), rootPath: projectPath() }, reset)) {
+        setProjectName("");
+        setProjectNameEdited(false);
+        setProjectPath("");
+        setShowNewProject(false);
+      }
     }
   });
 
@@ -550,8 +570,8 @@ export function LeftSidebar(props: LeftSidebarProps) {
     if (result && result.sent === false) {
       return;
     }
-    // When parent manages ack-based reset via projectCreateResetTick, keep form intact until acked.
-    if (props.projectCreateResetTick === undefined) {
+    // When parent manages ack-based reset via projectCreateReset, keep form intact until acked.
+    if (props.projectCreateReset === undefined) {
       setProjectName("");
       setProjectNameEdited(false);
       setProjectPath("");
@@ -654,14 +674,13 @@ export function LeftSidebar(props: LeftSidebarProps) {
             />
             <input
               type="text"
-              placeholder="Project name"
+              placeholder="Project name (optional — defaults to folder name)"
               value={projectName()}
               onInput={(ev) => {
                 setProjectNameEdited(ev.currentTarget.value.trim().length > 0);
                 setProjectName(ev.currentTarget.value);
               }}
               class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[12px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-500"
-              required
             />
             <details class="rounded border border-zinc-800/80 bg-zinc-950/50 px-2 py-1.5">
               <summary class="cursor-pointer text-[10.5px] font-medium text-zinc-400 select-none hover:text-zinc-200">

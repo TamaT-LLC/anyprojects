@@ -10,13 +10,17 @@ import {
   buildEngineModelDraftKey,
   stripLeadingSlashCommand,
 } from "../src/components/ChatTimeline.js";
-import { buildPullRequestDraftKey } from "../src/components/DiffViewer.js";
+import { buildPullRequestDraftKey, shouldClearPrDraftOnAck } from "../src/components/DiffViewer.js";
 import {
   getNewThreadDraftFromMap,
   inferProjectNameFromPath,
   resetNewThreadDraftInMap,
+  shouldResetNewProjectForm,
 } from "../src/components/LeftSidebar.js";
-import { resolveGoalDraftForProject } from "../src/components/SharedContextPanel.js";
+import {
+  resolveGoalDraftForProject,
+  shouldClearGoalDraftOnAck,
+} from "../src/components/SharedContextPanel.js";
 import { SLASH_COMMAND_HINTS } from "../src/slash-commands.js";
 import { createWorkspaceStore } from "../src/store.js";
 
@@ -142,6 +146,54 @@ describe("Astra UX polish regression guards", () => {
     );
     expect(stripLeadingSlashCommand("/ask Check sidebar contrast")).toBe("Check sidebar contrast");
     expect(stripLeadingSlashCommand("/arena claude,codex Compare diff UX")).toBe("Compare diff UX");
+    // Partial slash prefixes recognized by matchingSlashHint() must also clear cleanly
+    expect(stripLeadingSlashCommand("/as")).toBe("");
+    expect(stripLeadingSlashCommand("/as Check sidebar contrast")).toBe("Check sidebar contrast");
+    expect(applySlashCommandToDraft("/as Check sidebar contrast", ask)).toBe(
+      "/ask Check sidebar contrast",
+    );
+    expect(stripLeadingSlashCommand("/unknown keep me")).toBe("/unknown keep me");
+  });
+
+  it("only clears Goal, PR, and New Project drafts on ACK when no newer edits occurred in flight", () => {
+    expect(
+      shouldClearGoalDraftOnAck(
+        { editing: true, heading: "Goal A", body: "Body A" },
+        { heading: "Goal A", body: "Body A" },
+      ),
+    ).toBe(true);
+    expect(
+      shouldClearGoalDraftOnAck(
+        { editing: true, heading: "Goal A", body: "Body B edited in flight" },
+        { heading: "Goal A", body: "Body A" },
+      ),
+    ).toBe(false);
+
+    expect(
+      shouldClearPrDraftOnAck(
+        { title: "PR A", body: "Desc A", baseBranch: "main", draft: false },
+        { title: "PR A", body: "Desc A", baseBranch: "main", draft: false },
+      ),
+    ).toBe(true);
+    expect(
+      shouldClearPrDraftOnAck(
+        { title: "PR B edited in flight", body: "Desc A", baseBranch: "main", draft: false },
+        { title: "PR A", body: "Desc A", baseBranch: "main", draft: false },
+      ),
+    ).toBe(false);
+
+    expect(
+      shouldResetNewProjectForm(
+        { name: "", rootPath: "/repos/project-a" },
+        { tick: 1, submittedName: "project-a", submittedPath: "/repos/project-a" },
+      ),
+    ).toBe(true);
+    expect(
+      shouldResetNewProjectForm(
+        { name: "project-b", rootPath: "/repos/project-b" },
+        { tick: 1, submittedName: "project-a", submittedPath: "/repos/project-a" },
+      ),
+    ).toBe(false);
   });
 
   it("infers project name from repository path and initializes worker draft from project default engine", () => {
@@ -195,6 +247,49 @@ describe("Astra UX polish regression guards", () => {
 
     const reviewSlot = speed.find((s) => s.slot === "review");
     expect(reviewSlot?.selectionReason).toMatch(/independent family enforced at spawn/i);
+
+    // Lower-priority breaker_open must NOT label the primary candidate as a Fallback
+    const withLowerPriorityOpen = previewProjectRoutingSlots({
+      preset: "balanced",
+      defaultWorkerEngine: "codex",
+      requireIndependentReview: true,
+      nowMs: 1_000,
+      engineCircuits: {
+        grok: {
+          engine: "grok",
+          state: "open",
+          consecutiveQuotaErrors: 3,
+          openedAt: 500,
+          cooldownUntil: 60_000,
+          lastError: "429",
+        },
+      },
+    });
+    const implLowerOpen = withLowerPriorityOpen.find((s) => s.slot === "implement");
+    expect(implLowerOpen?.resolved?.engine).toBe("codex");
+    expect(implLowerOpen?.selectionReason).toBe("Preset default");
+    expect(implLowerOpen?.skipped.some((s) => s.engine === "grok")).toBe(true);
+
+    // Primary candidate breaker_open MUST report Fallback
+    const withPrimaryOpen = previewProjectRoutingSlots({
+      preset: "balanced",
+      defaultWorkerEngine: "codex",
+      requireIndependentReview: true,
+      nowMs: 1_000,
+      engineCircuits: {
+        codex: {
+          engine: "codex",
+          state: "open",
+          consecutiveQuotaErrors: 3,
+          openedAt: 500,
+          cooldownUntil: 60_000,
+          lastError: "429",
+        },
+      },
+    });
+    const implPrimaryOpen = withPrimaryOpen.find((s) => s.slot === "implement");
+    expect(implPrimaryOpen?.resolved?.engine).toBe("claude");
+    expect(implPrimaryOpen?.selectionReason).toBe("Fallback (codex: breaker_open)");
   });
 
   it("restores last selected thread when returning to a project and notifies onCommandSettled", () => {
