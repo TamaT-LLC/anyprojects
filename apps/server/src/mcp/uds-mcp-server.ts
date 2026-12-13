@@ -34,6 +34,7 @@ import { ulid } from "ulid";
 import type { MainDb } from "../db/main-db.js";
 import { type GitWorktreeService, normalizeBranchName } from "../git/worktree.js";
 import {
+  buildNormalizedSpawnIntentKey,
   buildSpawnDedupKey,
   isTurnActive,
   OrchestratorError,
@@ -672,7 +673,21 @@ export class UdsMcpServer {
     }
     const turns = Object.values(state.turns)
       .filter((t) => t.threadId === retryOfThreadId)
-      .sort((a, b) => b.startedAt - a.startedAt);
+      .sort((a, b) => {
+        if (a.ordinal !== undefined && b.ordinal !== undefined && a.ordinal !== b.ordinal) {
+          return b.ordinal - a.ordinal;
+        }
+        if (b.startedAt !== a.startedAt) {
+          return b.startedAt - a.startedAt;
+        }
+        if (a.ordinal !== undefined && b.ordinal === undefined) {
+          return -1;
+        }
+        if (a.ordinal === undefined && b.ordinal !== undefined) {
+          return 1;
+        }
+        return b.id.localeCompare(a.id);
+      });
     const latestTurn = turns[0];
     let failureKind: RetryLineageInfo["failureKind"] = "none";
     if (latestTurn?.status === "failed") {
@@ -755,120 +770,185 @@ export class UdsMcpServer {
 
     const coordinatorTurnId = this.resolveCoordinatorTurnId(grant);
     const promptHash = sha256Hex(prompt);
-    const dedupKey = buildSpawnDedupKey(grant.projectId, coordinatorTurnId, taskTitle, promptHash);
-
-    const existingBefore = stateSnapshot.spawnDedupKeys[dedupKey];
-    if (existingBefore) {
-      const existingThread = stateSnapshot.threads[existingBefore.workerThreadId];
-      return {
-        workerThreadId: existingBefore.workerThreadId,
-        taskId: existingBefore.taskId,
-        status: existingBefore.status,
-        deduplicated: true,
-        ...(existingBefore.permissionId ? { permissionId: existingBefore.permissionId } : {}),
-        ...(existingThread?.routing ? { routing: existingThread.routing } : {}),
-      };
-    }
-
-    const authorFamilies =
-      role === "review" && reviewOfThreadId
-        ? this.collectAuthorFamilies(grant.projectId, reviewOfThreadId)
-        : [];
-    const retryOf =
-      retryOfThreadId !== null ? this.collectRetryLineage(grant.projectId, retryOfThreadId) : null;
-
-    const routeResult = resolveWorkerRoute({
+    const dedupIntentKey = buildNormalizedSpawnIntentKey({
       role,
       workClass,
       workClassReason,
       ...(targetPaths ? { targetPaths } : {}),
       profileId,
+      baseBranch: baseBranch ? normalizeBranchName(baseBranch) : null,
       reviewOfThreadId,
-      retryOf,
-      authorFamilies,
-      preset: project.routingPreset ?? "balanced",
-      defaultWorkerEngine: project.defaultWorkerEngine,
-      requireIndependentReview: project.requireIndependentReview ?? true,
-      engineCircuits: stateSnapshot.engineCircuits,
-      ...(this.installedEnginesProvider
-        ? { installedEngines: this.installedEnginesProvider() }
-        : {}),
-      nowMs: this.now(),
+      retryOfThreadId,
     });
+    const dedupKey = buildSpawnDedupKey(
+      grant.projectId,
+      coordinatorTurnId,
+      taskTitle,
+      promptHash,
+      dedupIntentKey,
+    );
 
-    if (!routeResult.ok) {
-      throw new OrchestratorError(routeResult.code, routeResult.message, {
-        skipped: routeResult.skipped,
-        ...(routeResult.validProfiles ? { validProfiles: routeResult.validProfiles } : {}),
-      });
+    const formatExistingWorker = (
+      existingBefore: NonNullable<(typeof stateSnapshot.spawnDedupKeys)[string]>,
+      snap: typeof stateSnapshot,
+    ) => {
+      const existingThread = snap.threads[existingBefore.workerThreadId];
+      return {
+        workerThreadId: existingBefore.workerThreadId,
+        taskId: existingBefore.taskId,
+        status: existingBefore.status,
+        deduplicated: true,
+        readOnly: existingThread?.readOnly === true,
+        ...(existingBefore.permissionId ? { permissionId: existingBefore.permissionId } : {}),
+        ...(existingThread?.routing ? { routing: existingThread.routing } : {}),
+      };
+    };
+
+    const existingBefore = stateSnapshot.spawnDedupKeys[dedupKey];
+    if (existingBefore) {
+      return formatExistingWorker(existingBefore, stateSnapshot);
     }
 
-    const { routing, readOnly } = routeResult;
-
+    const maxAttempts = 3;
+    let latestResult: Awaited<ReturnType<CommandQueue["enqueue"]>> | undefined;
+    let resolvedReadOnly = role === "review" || role === "explore";
+    let resolvedRouting: ReturnType<typeof resolveWorkerRoute> | null = null;
     const workerThreadId = this.nextId();
     const taskId = this.nextId();
     const initialTurnId = this.nextId();
     const initialUserMessageId = this.nextId();
     const permissionId = this.nextId();
-
     const createdAt = this.now();
-    const result = await this.commandQueue.enqueue({
-      source: "external",
-      command: {
-        type: "SpawnWorkerFromMcp",
-        projectId: grant.projectId,
-        coordinatorThreadId: grant.threadId,
-        coordinatorTurnId,
-        callerRole: grant.role,
-        trustLevel: grant.trustLevel,
-        workerThreadId,
-        taskId,
-        initialTurnId,
-        initialUserMessageId,
-        taskTitle,
-        prompt,
-        promptHash,
-        engine: routing.engine,
-        model: routing.model,
-        effort: routing.effort,
-        baseBranch,
-        origin: "spawned",
-        permissionId,
-        ...(readOnly ? { readOnly: true, requiresDetachedWorktree: true } : {}),
-        routing,
-      },
-      beforeCommitHook: (nextState, committedEvents) => {
-        if (committedEvents.length === 0) {
-          return;
-        }
-        const entryAfter = nextState.spawnDedupKeys[dedupKey];
-        const wId = entryAfter?.workerThreadId ?? workerThreadId;
-        const tId = entryAfter?.taskId ?? taskId;
-        const st = entryAfter?.status ?? nextState.threads[wId]?.status ?? "running";
-        if (st === "queued" || st === "awaiting_permission") {
-          this.mainDb.upsertPendingWorkerLaunch({
-            workerThreadId: wId,
-            projectId: grant.projectId,
-            taskId: tId,
-            prompt,
-            baseBranch: baseBranch ?? null,
-            fromCommit: null,
-            reason: st === "awaiting_permission" ? "untrusted_approval" : "queued",
-            permissionId: st === "awaiting_permission" ? (entryAfter?.permissionId ?? null) : null,
-            btwMetaJson: null,
-            createdAt,
-          });
-        }
-      },
-    });
 
-    const entry = result.state.spawnDedupKeys[dedupKey];
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const currentSnapshot = attempt === 0 ? stateSnapshot : this.commandQueue.getState();
+      const currentDedup = currentSnapshot.spawnDedupKeys[dedupKey];
+      if (currentDedup) {
+        return formatExistingWorker(currentDedup, currentSnapshot);
+      }
+      const currentProject = currentSnapshot.projects[grant.projectId];
+      if (!currentProject) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${grant.projectId} not found`);
+      }
+
+      const authorFamilies =
+        role === "review" && reviewOfThreadId
+          ? this.collectAuthorFamilies(grant.projectId, reviewOfThreadId)
+          : [];
+      const retryOf =
+        retryOfThreadId !== null
+          ? this.collectRetryLineage(grant.projectId, retryOfThreadId)
+          : null;
+
+      const routeResult = resolveWorkerRoute({
+        role,
+        workClass,
+        workClassReason,
+        ...(targetPaths ? { targetPaths } : {}),
+        profileId,
+        reviewOfThreadId,
+        retryOf,
+        authorFamilies,
+        preset: currentProject.routingPreset ?? "balanced",
+        defaultWorkerEngine: currentProject.defaultWorkerEngine,
+        requireIndependentReview: currentProject.requireIndependentReview ?? true,
+        engineCircuits: currentSnapshot.engineCircuits,
+        ...(this.installedEnginesProvider
+          ? { installedEngines: this.installedEnginesProvider() }
+          : {}),
+        nowMs: this.now(),
+      });
+
+      if (!routeResult.ok) {
+        throw new OrchestratorError(routeResult.code, routeResult.message, {
+          skipped: routeResult.skipped,
+          ...(routeResult.validProfiles ? { validProfiles: routeResult.validProfiles } : {}),
+        });
+      }
+
+      resolvedRouting = routeResult;
+      resolvedReadOnly = routeResult.readOnly;
+      const { routing, readOnly } = routeResult;
+
+      try {
+        latestResult = await this.commandQueue.enqueue({
+          source: "external",
+          command: {
+            type: "SpawnWorkerFromMcp",
+            projectId: grant.projectId,
+            coordinatorThreadId: grant.threadId,
+            coordinatorTurnId,
+            callerRole: grant.role,
+            trustLevel: grant.trustLevel,
+            workerThreadId,
+            taskId,
+            initialTurnId,
+            initialUserMessageId,
+            taskTitle,
+            prompt,
+            promptHash,
+            dedupIntentKey,
+            engine: routing.engine,
+            model: routing.model,
+            effort: routing.effort,
+            baseBranch,
+            origin: "spawned",
+            permissionId,
+            ...(readOnly ? { readOnly: true, requiresDetachedWorktree: true } : {}),
+            routing,
+          },
+          beforeCommitHook: (nextState, committedEvents) => {
+            if (committedEvents.length === 0) {
+              return;
+            }
+            const entryAfter = nextState.spawnDedupKeys[dedupKey];
+            const wId = entryAfter?.workerThreadId ?? workerThreadId;
+            const tId = entryAfter?.taskId ?? taskId;
+            const st = entryAfter?.status ?? nextState.threads[wId]?.status ?? "running";
+            if (st === "queued" || st === "awaiting_permission") {
+              this.mainDb.upsertPendingWorkerLaunch({
+                workerThreadId: wId,
+                projectId: grant.projectId,
+                taskId: tId,
+                prompt,
+                baseBranch: baseBranch ?? null,
+                fromCommit: null,
+                reason: st === "awaiting_permission" ? "untrusted_approval" : "queued",
+                permissionId:
+                  st === "awaiting_permission" ? (entryAfter?.permissionId ?? null) : null,
+                btwMetaJson: null,
+                createdAt,
+              });
+            }
+          },
+        });
+        break;
+      } catch (err) {
+        if (
+          err instanceof OrchestratorError &&
+          err.code === "STALE_REVIEW_AUTHOR_HISTORY" &&
+          attempt + 1 < maxAttempts
+        ) {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    if (!latestResult || !resolvedRouting?.ok) {
+      throw new OrchestratorError("NO_ROUTE", "Unable to resolve a route for spawn_worker.");
+    }
+
+    const entry = latestResult.state.spawnDedupKeys[dedupKey];
     const finalWorkerId = entry?.workerThreadId ?? workerThreadId;
     const finalTaskId = entry?.taskId ?? taskId;
-    const finalStatus = entry?.status ?? result.state.threads[finalWorkerId]?.status ?? "running";
+    const finalStatus =
+      entry?.status ?? latestResult.state.threads[finalWorkerId]?.status ?? "running";
     const finalPermId = entry?.permissionId ?? null;
-    const finalRouting = result.state.threads[finalWorkerId]?.routing ?? routing;
-    const deduplicated = result.events.length === 0;
+    const finalThread = latestResult.state.threads[finalWorkerId];
+    const finalRouting = finalThread?.routing ?? resolvedRouting.routing;
+    const finalReadOnly = finalThread?.readOnly ?? resolvedReadOnly;
+    const deduplicated = latestResult.events.length === 0;
 
     if (!deduplicated && (finalStatus === "queued" || finalStatus === "awaiting_permission")) {
       this.onWorkerPendingLaunch?.({
@@ -887,7 +967,7 @@ export class UdsMcpServer {
       taskId: finalTaskId,
       status: finalStatus,
       deduplicated,
-      readOnly,
+      readOnly: finalReadOnly,
       routing: finalRouting,
       ...(finalPermId ? { permissionId: finalPermId } : {}),
     };

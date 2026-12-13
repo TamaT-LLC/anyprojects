@@ -1,14 +1,15 @@
-import { existsSync } from "node:fs";
+import { accessSync, existsSync, constants as fsConstants } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import {
   type AcpProcessSpawner,
+  buildEngineSpawnSpec,
   type EngineSpawnOptions,
   type EngineSpawnSpec,
   EngineSpawnStagger,
 } from "@anyprojects/acp-adapters";
-import type { EngineId } from "@anyprojects/contracts";
+import { ALL_ENGINE_IDS, type EngineId } from "@anyprojects/contracts";
 import {
   type FileLockHandle,
   reapOrphanProcesses,
@@ -33,6 +34,48 @@ import { InboxScheduler } from "./runtime/inbox-scheduler.js";
 import { ReminderScheduler } from "./runtime/reminder-scheduler.js";
 import { SessionManager } from "./runtime/session-manager.js";
 import { WsGateway } from "./ws/gateway.js";
+
+function isCommandExecutable(command: string, pathEnv: string): boolean {
+  const checkFile = (filePath: string): boolean => {
+    try {
+      accessSync(filePath, fsConstants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (command.includes("/") || command.includes("\\")) {
+    return checkFile(command);
+  }
+  if (!pathEnv) {
+    return false;
+  }
+  for (const dir of pathEnv.split(delimiter)) {
+    if (!dir) {
+      continue;
+    }
+    if (checkFile(join(dir, command))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function detectInstalledEngines(
+  options: Pick<StartServerOptions, "createSpawner" | "engineSpecFactory" | "engineSpecs" | "env">,
+): Partial<Record<EngineId, boolean>> {
+  const pathEnv = options.env?.PATH ?? process.env.PATH ?? "";
+  const availability: Partial<Record<EngineId, boolean>> = {};
+  for (const engine of ALL_ENGINE_IDS) {
+    if (options.createSpawner || options.engineSpecFactory) {
+      availability[engine] = true;
+      continue;
+    }
+    const spec = options.engineSpecs?.[engine] ?? buildEngineSpawnSpec(engine);
+    availability[engine] = isCommandExecutable(spec.command, pathEnv);
+  }
+  return availability;
+}
 
 export class ServerAlreadyRunningError extends Error {
   readonly lockPath: string;
@@ -70,6 +113,8 @@ export interface StartServerOptions {
   ) => EngineSpawnSpec | undefined;
   /** Optional custom spawner factory (defaults to native process-shim). */
   readonly createSpawner?: (threadId: string, engine: EngineId) => AcpProcessSpawner;
+  /** Optional override for reporting which engines are installed on this host. */
+  readonly installedEngines?: () => Partial<Record<EngineId, boolean>>;
   /** Optional override for managed worktrees root directory (default `<dataDir>/worktrees`). */
   readonly worktreesRoot?: string;
   /** Optional injectable command runner for `GitHubPrService` (deterministic PR tests). */
@@ -277,6 +322,7 @@ export async function startAnyProjectsServer(
             mainDb,
             commandQueue,
             gitWorktree,
+            installedEngines: options.installedEngines ?? (() => detectInstalledEngines(options)),
             getHealth: () => ({
               ok: true,
               epoch,

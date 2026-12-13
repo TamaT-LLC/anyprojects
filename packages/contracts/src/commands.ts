@@ -318,6 +318,7 @@ export interface SpawnWorkerFromMcpCommand {
   readonly taskTitle: string;
   readonly prompt: string;
   readonly promptHash: string;
+  readonly dedupIntentKey?: string;
   readonly engine?: EngineId;
   readonly model?: string | null;
   readonly effort?: string | null;

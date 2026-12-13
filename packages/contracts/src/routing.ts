@@ -695,7 +695,7 @@ export function resolveWorkerRoute(input: ResolveWorkerRouteInput): ResolveWorke
 
   const ordered = [...filtered.closed, ...filtered.halfOpen];
   let chosen = ordered[0] ?? null;
-  let independence: ReviewIndependence | null = input.role === "review" ? "independent" : null;
+  let independence: ReviewIndependence | null = enforceSeparation ? "independent" : null;
   let finalSkipped: readonly SkippedRouteCandidate[] = filtered.skipped;
 
   if (!chosen && enforceSeparation && !requireIndependentReview) {

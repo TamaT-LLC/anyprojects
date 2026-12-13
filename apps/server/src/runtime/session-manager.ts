@@ -82,6 +82,7 @@ interface SessionHandle {
   readonly threadId: string;
   readonly engine: EngineId;
   model: string | null;
+  persistedModel: string | null;
   effort: string | null;
   readonly cwd: string;
   readonly client: AcpSessionClient;
@@ -4150,7 +4151,14 @@ export class SessionManager {
     if (existing && !existing.client.isClosed()) {
       if (existing.engine === engine) {
         const configChanged = existing.model !== desiredModel || existing.effort !== desiredEffort;
+        const modelPersistencePending = existing.persistedModel !== existing.model;
         if (!configChanged) {
+          if (modelPersistencePending) {
+            this.mainDb.updateEngineSessionSync(existing.engineSessionId, {
+              model: existing.model,
+            });
+            existing.persistedModel = existing.model;
+          }
           return existing;
         }
 
@@ -4167,6 +4175,7 @@ export class SessionManager {
             this.mainDb.updateEngineSessionSync(existing.engineSessionId, {
               model: desiredModel,
             });
+            existing.persistedModel = desiredModel;
             return existing;
           }
         }
@@ -4268,21 +4277,51 @@ export class SessionManager {
             persistedDbRow = { ...latestDbSession, acpSessionId: loadRes.sessionId };
           }
 
+          let appliedModel: string | null =
+            caps.modelSwitch === "spawn-arg" ? desiredModel : (persistedDbRow.model ?? null);
+          let appliedEffort: string | null =
+            caps.modelSwitch === "spawn-arg" ? desiredEffort : null;
           if (caps.modelSwitch === "runtime" && (desiredModel || desiredEffort)) {
-            await client
+            const switchRes = await client
               .setModelAndEffort({
                 model: desiredModel,
                 effort: desiredEffort,
                 timeoutMs: this.initTimeoutMs,
               })
-              .catch(() => undefined);
+              .catch(() => ({ applied: false, requiresRespawn: false }));
+            if (!switchRes.requiresRespawn) {
+              const appliedModelFlag =
+                "appliedModel" in switchRes ? switchRes.appliedModel : undefined;
+              const appliedEffortFlag =
+                "appliedEffort" in switchRes ? switchRes.appliedEffort : undefined;
+              if (
+                desiredModel === null
+                  ? switchRes.applied
+                  : appliedModelFlag === true || (switchRes.applied && appliedModelFlag !== false)
+              ) {
+                appliedModel = desiredModel;
+                if (appliedModel !== (persistedDbRow.model ?? null)) {
+                  this.mainDb.updateEngineSessionSync(persistedDbRow.id, {
+                    model: appliedModel,
+                  });
+                  persistedDbRow = { ...persistedDbRow, model: appliedModel };
+                }
+              }
+              if (
+                desiredEffort === null
+                  ? switchRes.applied
+                  : appliedEffortFlag === true || (switchRes.applied && appliedEffortFlag !== false)
+              ) {
+                appliedEffort = desiredEffort;
+              }
+            }
           }
 
           return this.registerSessionHandle({
             threadId,
             engine,
-            model: desiredModel,
-            effort: desiredEffort,
+            model: appliedModel,
+            effort: appliedEffort,
             cwd,
             client,
             caps,
@@ -4419,14 +4458,35 @@ export class SessionManager {
         timeoutMs: this.initTimeoutMs,
       });
 
+      let appliedModel: string | null = caps.modelSwitch === "spawn-arg" ? desiredModel : null;
+      let appliedEffort: string | null = caps.modelSwitch === "spawn-arg" ? desiredEffort : null;
       if (caps.modelSwitch === "runtime" && (desiredModel || desiredEffort)) {
-        await client
+        const switchRes = await client
           .setModelAndEffort({
             model: desiredModel,
             effort: desiredEffort,
             timeoutMs: this.initTimeoutMs,
           })
-          .catch(() => undefined);
+          .catch(() => ({ applied: false, requiresRespawn: false }));
+        if (!switchRes.requiresRespawn) {
+          const appliedModelFlag = "appliedModel" in switchRes ? switchRes.appliedModel : undefined;
+          const appliedEffortFlag =
+            "appliedEffort" in switchRes ? switchRes.appliedEffort : undefined;
+          if (
+            desiredModel === null
+              ? switchRes.applied
+              : appliedModelFlag === true || (switchRes.applied && appliedModelFlag !== false)
+          ) {
+            appliedModel = desiredModel;
+          }
+          if (
+            desiredEffort === null
+              ? switchRes.applied
+              : appliedEffortFlag === true || (switchRes.applied && appliedEffortFlag !== false)
+          ) {
+            appliedEffort = desiredEffort;
+          }
+        }
       }
 
       const priorMessageCount = this.mainDb.listMessagesForThread(threadId).length;
@@ -4455,7 +4515,7 @@ export class SessionManager {
           id: engineSessionId,
           threadId,
           engine,
-          model: desiredModel,
+          model: appliedModel,
           acpSessionId: newSessRes.sessionId,
           generation,
           syncedThroughSeq: latestDbSession?.syncedThroughSeq ?? 0,
@@ -4470,8 +4530,8 @@ export class SessionManager {
       return this.registerSessionHandle({
         threadId,
         engine,
-        model: desiredModel,
-        effort: desiredEffort,
+        model: appliedModel,
+        effort: appliedEffort,
         cwd,
         client,
         caps,
@@ -4602,6 +4662,7 @@ export class SessionManager {
       threadId,
       engine,
       model,
+      persistedModel: dbRow.model ?? null,
       effort,
       cwd,
       client,

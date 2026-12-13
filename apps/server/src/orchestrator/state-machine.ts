@@ -111,6 +111,7 @@ export type OrchestratorErrorCode =
   | "INVALID_PROFILE"
   | "NO_ROUTE"
   | "NO_INDEPENDENT_REVIEWER"
+  | "STALE_REVIEW_AUTHOR_HISTORY"
   | "ESCALATION_EXHAUSTED";
 
 export class OrchestratorError extends Error {
@@ -177,13 +178,51 @@ export function createEmptySharedContextState(): SharedContextState {
   };
 }
 
+export interface SpawnDedupIntent {
+  readonly role?: string;
+  readonly workClass?: string;
+  readonly workClassReason?: string | null;
+  readonly targetPaths?: readonly string[];
+  readonly profileId?: string | null;
+  readonly baseBranch?: string | null;
+  readonly reviewOfThreadId?: string | null;
+  readonly retryOfThreadId?: string | null;
+}
+
+export function buildNormalizedSpawnIntentKey(intent: SpawnDedupIntent): string {
+  const normalizedPaths = Array.from(
+    new Set(
+      (intent.targetPaths ?? [])
+        .map((p) =>
+          p
+            .trim()
+            .replaceAll("\\", "/")
+            .replace(/^(?:\.\/)+/, ""),
+        )
+        .filter((p) => p.length > 0),
+    ),
+  ).sort();
+  return JSON.stringify({
+    role: intent.role ?? "implement",
+    workClass: intent.workClass ?? "standard",
+    workClassReason: intent.workClassReason?.trim() || null,
+    targetPaths: normalizedPaths,
+    profileId: intent.profileId?.trim() || null,
+    baseBranch: intent.baseBranch?.trim() || null,
+    reviewOfThreadId: intent.reviewOfThreadId?.trim() || null,
+    retryOfThreadId: intent.retryOfThreadId?.trim() || null,
+  });
+}
+
 export function buildSpawnDedupKey(
   projectId: string,
   coordinatorTurnId: string,
   taskTitle: string,
   promptHash: string,
+  intentKey?: string,
 ): string {
-  return `${projectId}::${coordinatorTurnId}::${taskTitle}::${promptHash}`;
+  const base = `${projectId}::${coordinatorTurnId}::${taskTitle}::${promptHash}`;
+  return intentKey ? `${base}::${intentKey}` : base;
 }
 
 export function createEmptyOrchestratorState(): OrchestratorState {
@@ -3483,12 +3522,13 @@ export function decide(
         );
       }
 
-      // Invariant: idempotency dedup by (turnId, taskTitle, promptHash)
+      // Invariant: idempotency dedup by (turnId, taskTitle, promptHash, normalized intent)
       const dedupKey = buildSpawnDedupKey(
         command.projectId,
         command.coordinatorTurnId,
         command.taskTitle,
         command.promptHash,
+        command.dedupIntentKey,
       );
       if (state.spawnDedupKeys[dedupKey]) {
         return { events: [], outboxEffects: [], nextState: state };
@@ -3499,6 +3539,32 @@ export function decide(
           "ALREADY_EXISTS",
           `Worker thread ${command.workerThreadId} already exists`,
         );
+      }
+
+      let effectiveRouting = command.routing ?? null;
+      if (effectiveRouting?.slot === "review" && effectiveRouting.reviewOfThreadId) {
+        const targetThread = state.threads[effectiveRouting.reviewOfThreadId];
+        if (targetThread) {
+          const committedFamilies = new Set<ModelFamily>(
+            effectiveRouting.reviewAuthorFamilies ?? [],
+          );
+          for (const family of collectThreadFamilyHistory(targetThread)) {
+            committedFamilies.add(family);
+          }
+          if (
+            committedFamilies.has(effectiveRouting.family) &&
+            effectiveRouting.independence !== "degraded"
+          ) {
+            throw new OrchestratorError(
+              "STALE_REVIEW_AUTHOR_HISTORY",
+              "Author model family history changed before review worker commit; re-resolve route.",
+            );
+          }
+          effectiveRouting = {
+            ...effectiveRouting,
+            reviewAuthorFamilies: Array.from(committedFamilies),
+          };
+        }
       }
 
       const coordTurn = state.turns[command.coordinatorTurnId];
@@ -3531,7 +3597,7 @@ export function decide(
         status: workerStatus,
         ...(command.readOnly ? { readOnly: true } : {}),
         ...(command.requiresDetachedWorktree ? { requiresDetachedWorktree: true } : {}),
-        ...(command.routing ? { routing: command.routing } : {}),
+        ...(effectiveRouting ? { routing: effectiveRouting } : {}),
         remindAt: null,
         finishSummary: null,
         finishNextSteps: null,
@@ -3579,7 +3645,7 @@ export function decide(
           createdAt: ctx.now,
           payload: { task },
         },
-        ...(command.routing
+        ...(effectiveRouting
           ? [
               {
                 eventId: ctx.nextId(),
@@ -3593,7 +3659,7 @@ export function decide(
                 createdAt: ctx.now,
                 payload: {
                   threadId: workerThread.id,
-                  routing: command.routing,
+                  routing: effectiveRouting,
                 },
               },
             ]

@@ -7,11 +7,12 @@ import {
   findMatchingHighRiskGlob,
   resolveWorkerRoute,
 } from "@anyprojects/contracts";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventSink } from "../src/db/event-sink.js";
 import { MainDb } from "../src/db/main-db.js";
 import { GitWorktreeService } from "../src/git/worktree.js";
 import { UdsMcpServer } from "../src/mcp/uds-mcp-server.js";
+import { decide, OrchestratorError } from "../src/orchestrator/state-machine.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
 import { type AnyProjectsServerHandle, startAnyProjectsServer } from "../src/server.js";
 
@@ -1098,5 +1099,505 @@ describe("MCP spawn_worker deterministic routing integration & event replay", ()
       encoding: "utf8",
     }).trim();
     expect(branches).toBe("");
-  });
+  }, 15_000);
+
+  it("handles second-round CodeRabbit fixes: unknown-author independence=null, tied startedAt turn ordinal, intent-aware dedup, committed author recheck, and server installedEngines", async () => {
+    // Finding #9: unknown-author review has independence: null rather than "independent"
+    const unknownAuthorReview = resolveWorkerRoute({
+      role: "review",
+      authorFamilies: [],
+      defaultWorkerEngine: "codex",
+      requireIndependentReview: true,
+    });
+    expect(unknownAuthorReview.ok).toBe(true);
+    if (unknownAuthorReview.ok) {
+      expect(unknownAuthorReview.routing.independence).toBeNull();
+    }
+    const knownAuthorReview = resolveWorkerRoute({
+      role: "review",
+      authorFamilies: ["openai"],
+      defaultWorkerEngine: "codex",
+      requireIndependentReview: true,
+    });
+    expect(knownAuthorReview.ok).toBe(true);
+    if (knownAuthorReview.ok) {
+      expect(knownAuthorReview.routing.independence).toBe("independent");
+    }
+
+    // Setup server with non-executable codex binary & executable claude binary (Finding #5)
+    const baseDir = makeTempDir("anyprojects-routing-r2-");
+    const repoPath = createTempGitRepo(baseDir);
+    const acpScript = writeSilentMockAcp(baseDir);
+    const server = await startAnyProjectsServer({
+      dataDir: join(baseDir, "data"),
+      port: 0,
+      enableControlSocket: true,
+      scanThreadMarkersOnStartup: false,
+      engineSpecs: {
+        claude: { engine: "claude", command: process.execPath, args: [acpScript] },
+        codex: { engine: "codex", command: join(baseDir, "missing-codex-bin"), args: [] },
+        antigravity: { engine: "antigravity", command: process.execPath, args: [acpScript] },
+        grok: { engine: "grok", command: process.execPath, args: [acpScript] },
+      },
+    });
+    activeServers.push(server);
+
+    const mcp = server.udsMcpServer;
+    expect(mcp).not.toBeNull();
+    if (!mcp) {
+      throw new Error("Expected server.udsMcpServer");
+    }
+    const { commandQueue: queue } = server;
+
+    await queue.enqueue({
+      source: "external",
+      command: {
+        type: "CreateProject",
+        projectId: "proj-r2",
+        repoId: "repo-r2",
+        primaryThreadId: "coord-r2",
+        name: "Round 2 Project",
+        rootPath: repoPath,
+        defaultBaseBranch: "main",
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "codex",
+      },
+    });
+
+    const grant = mcp.issueCapabilityToken({
+      projectId: "proj-r2",
+      threadId: "coord-r2",
+      role: "coordinator",
+      trustLevel: "trusted",
+      turnId: "turn-r2-1",
+    });
+    const callTool = async (args: Record<string, unknown>) => {
+      const res = await mcp.handleRequest({
+        id: 1,
+        token: grant.token,
+        method: "tools/call",
+        params: { name: "spawn_worker", arguments: args },
+      });
+      const resultObj = res.result as {
+        isError?: boolean;
+        content?: Array<{ text?: string }>;
+      };
+      return {
+        isError: Boolean(resultObj.isError),
+        payload: JSON.parse(resultObj.content?.[0]?.text ?? "{}") as Record<string, unknown>,
+      };
+    };
+
+    // Finding #5: balanced default codex is missing on disk, so detectInstalledEngines skips codex and picks claude
+    const implRes = await callTool({
+      taskTitle: "Shared Prompt Title",
+      prompt: "Shared body text",
+      role: "implement",
+    });
+    expect(implRes.isError).toBe(false);
+    expect(implRes.payload["readOnly"]).toBe(false);
+    const implId = String(implRes.payload["workerThreadId"]);
+    expect(queue.getState().threads[implId]?.preferredEngine).toBe("claude");
+    expect(
+      queue
+        .getState()
+        .threads[implId]?.routing?.skipped.some(
+          (s) => s.engine === "codex" && s.reason === "not_installed",
+        ),
+    ).toBe(true);
+
+    // Findings #2 & #3: reusing taskTitle + prompt in same turn with DIFFERENT role ("review") does NOT dedup onto writable implId,
+    // and resending identical review request returns deduplicated=true & readOnly=true even with all circuits open.
+    const reviewRes = await callTool({
+      taskTitle: "Shared Prompt Title",
+      prompt: "Shared body text",
+      role: "review",
+      reviewOf: implId,
+    });
+    expect(reviewRes.isError).toBe(false);
+    const reviewId = String(reviewRes.payload["workerThreadId"]);
+    expect(reviewId).not.toBe(implId);
+    expect(reviewRes.payload["readOnly"]).toBe(true);
+
+    for (const eng of ["claude", "codex", "antigravity", "grok"] as const) {
+      await queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordQuotaFailure",
+          projectId: "proj-r2",
+          threadId: implId,
+          engine: eng,
+          errorDetail: "quota open",
+          suggestionId: `sugg-r2-open-${eng}`,
+          cooldownMs: 300_000,
+        },
+      });
+    }
+    const reviewDedup = await callTool({
+      taskTitle: "Shared Prompt Title",
+      prompt: "Shared body text",
+      role: "review",
+      reviewOf: implId,
+    });
+    expect(reviewDedup.isError).toBe(false);
+    expect(reviewDedup.payload["deduplicated"]).toBe(true);
+    expect(reviewDedup.payload["workerThreadId"]).toBe(reviewId);
+    expect(reviewDedup.payload["readOnly"]).toBe(true);
+
+    // Clear circuits by expiring via a clean project on same MCP/queue? No: test Finding #1 & #4 directly on isolated DB/state
+    const tieDir = makeTempDir("anyprojects-routing-tie-");
+    const tieDb = new MainDb(join(tieDir, "tie.db"));
+    const tieSink = new EventSink(tieDb);
+    const sharedNow = 1_700_000_000_000;
+    const tieQueue = new CommandQueue({ mainDb: tieDb, eventSink: tieSink, now: () => sharedNow });
+    const tieMcp = new UdsMcpServer({
+      sockPath: join(tieDir, "tie.sock"),
+      commandQueue: tieQueue,
+      mainDb: tieDb,
+      gitWorktree: new GitWorktreeService(),
+      installedEngines: () => ({
+        claude: true,
+        codex: true,
+        antigravity: true,
+        grok: true,
+      }),
+    });
+    try {
+      await tieQueue.enqueue({
+        source: "external",
+        command: {
+          type: "CreateProject",
+          projectId: "proj-tie",
+          repoId: "repo-tie",
+          primaryThreadId: "coord-tie",
+          name: "Tie Project",
+          rootPath: repoPath,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await tieQueue.enqueue({
+        source: "external",
+        command: {
+          type: "CreateThread",
+          projectId: "proj-tie",
+          threadId: "w-tie",
+          title: "Tie Worker",
+          role: "worker",
+          origin: "spawned",
+          preferredEngine: "codex",
+          createWorktree: false,
+        },
+      });
+      // Seed engine_session so DispatchTurn succeeds, and two turns with IDENTICAL startedAt (ordinal 1=quality fail, ordinal 2=availability fail)
+      tieDb.createEngineSession({
+        id: "es-tie-1",
+        threadId: "w-tie",
+        engine: "codex",
+        acpSessionId: "acp-tie-1",
+        generation: 1,
+        syncedThroughSeq: 1,
+        contractVersionInjected: 1,
+        contextVersionInjected: 0,
+        cliVersion: "1.0.0",
+        status: "active",
+        createdAt: 1000,
+      });
+      for (const [turnId, msgId, errKind] of [
+        ["turn-q", "msg-q", "UnknownEngineError"],
+        ["turn-a", "msg-a", "quota_exceeded"],
+      ] as const) {
+        await tieQueue.enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-tie",
+            threadId: "w-tie",
+            turnId,
+            userMessageId: msgId,
+            text: turnId,
+          },
+        });
+        await tieQueue.enqueue({
+          source: "runtime",
+          command: {
+            type: "DispatchTurn",
+            projectId: "proj-tie",
+            threadId: "w-tie",
+            turnId,
+            engineSessionId: "es-tie-1",
+          },
+        });
+        await tieQueue.enqueue({
+          source: "runtime",
+          command: {
+            type: "FailTurn",
+            projectId: "proj-tie",
+            threadId: "w-tie",
+            turnId,
+            errorKind: errKind,
+            errorDetail: errKind,
+          },
+        });
+      }
+      const tieGrant = tieMcp.issueCapabilityToken({
+        projectId: "proj-tie",
+        threadId: "coord-tie",
+        role: "coordinator",
+        trustLevel: "trusted",
+        turnId: "turn-tie-coord",
+      });
+      const retryTieRes = await tieMcp.handleRequest({
+        id: 1,
+        token: tieGrant.token,
+        method: "tools/call",
+        params: {
+          name: "spawn_worker",
+          arguments: {
+            taskTitle: "Retry Tie",
+            prompt: "Retry after quota_exceeded with same startedAt",
+            role: "implement",
+            retryOf: "w-tie",
+          },
+        },
+      });
+      const retryTiePayload = JSON.parse(
+        (retryTieRes.result as { content?: Array<{ text?: string }> }).content?.[0]?.text ?? "{}",
+      ) as Record<string, unknown>;
+      const retryRouting = retryTiePayload["routing"] as { slot?: string };
+      expect(retryRouting.slot).toBe("implement");
+
+      // Finding #4: SpawnWorkerFromMcp rejects stale review routing if author thread gained that family in committed state
+      await tieQueue.enqueue({
+        source: "external",
+        command: {
+          type: "SwitchEngine",
+          projectId: "proj-tie",
+          threadId: "w-tie",
+          engine: "claude",
+        },
+      });
+      expect(() =>
+        decide(
+          tieQueue.getState(),
+          {
+            type: "SpawnWorkerFromMcp",
+            projectId: "proj-tie",
+            coordinatorThreadId: "coord-tie",
+            coordinatorTurnId: "turn-tie-coord",
+            callerRole: "coordinator",
+            trustLevel: "trusted",
+            workerThreadId: "w-stale-rev",
+            taskId: "task-stale-rev",
+            initialTurnId: "turn-stale-rev",
+            initialUserMessageId: "msg-stale-rev",
+            taskTitle: "Stale Review",
+            prompt: "Review",
+            promptHash: "hash-stale",
+            engine: "claude",
+            readOnly: true,
+            requiresDetachedWorktree: true,
+            routing: {
+              slot: "review",
+              slotReason: "role:review",
+              preset: "balanced",
+              policyHash: "0123456701234567",
+              profileId: "review-claude-high",
+              engine: "claude",
+              model: null,
+              effort: "high",
+              family: "anthropic",
+              reviewOfThreadId: "w-tie",
+              reviewAuthorFamilies: ["openai"],
+              independence: "independent",
+              skipped: [],
+            },
+          },
+          { now: 2000, commandId: "cmd-stale", nextId: () => "id-stale" },
+        ),
+      ).toThrowError(OrchestratorError);
+    } finally {
+      await tieMcp.close();
+      tieDb.close();
+    }
+  }, 15_000);
+
+  it("handles runtime model rejection and retries DB persistence on updateEngineSessionSync failure", async () => {
+    const baseDir = makeTempDir("anyprojects-routing-model-persist-");
+    const repoPath = createTempGitRepo(baseDir);
+    const rejectModelScript = join(baseDir, "mock-runtime-reject.mjs");
+    writeFileSync(
+      rejectModelScript,
+      `
+import { createInterface } from "node:readline";
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: "mock-runtime", version: "1.0.0" },
+        agentCapabilities: { loadSession: true },
+      },
+    });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "rt-sess-" + process.pid } });
+    return;
+  }
+  if (msg.method === "session/set_model" || msg.method === "session/set_config_option") {
+    if (
+      msg.params?.modelId === "rejected-model" ||
+      msg.params?.model === "rejected-model" ||
+      msg.params?.value === "rejected-model"
+    ) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "unsupported model" } });
+      return;
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: msg.params.sessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OK" } },
+      },
+    });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+`,
+      "utf8",
+    );
+
+    const server = await startAnyProjectsServer({
+      dataDir: join(baseDir, "data"),
+      port: 0,
+      enableControlSocket: false,
+      scanThreadMarkersOnStartup: false,
+      engineSpecs: {
+        claude: { engine: "claude", command: process.execPath, args: [rejectModelScript] },
+        codex: { engine: "codex", command: process.execPath, args: [rejectModelScript] },
+        antigravity: {
+          engine: "antigravity",
+          command: process.execPath,
+          args: [rejectModelScript],
+        },
+        grok: { engine: "grok", command: process.execPath, args: [rejectModelScript] },
+      },
+    });
+    activeServers.push(server);
+
+    await server.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "CreateProject",
+        projectId: "proj-mp",
+        repoId: "repo-mp",
+        primaryThreadId: "coord-mp",
+        name: "Model Persist",
+        rootPath: repoPath,
+        defaultBaseBranch: "main",
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "claude",
+      },
+    });
+
+    // Finding #7: new runtime session rejects "rejected-model" -> DB must store null, NOT "rejected-model"
+    await server.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "SwitchEngine",
+        projectId: "proj-mp",
+        threadId: "coord-mp",
+        engine: "claude",
+        model: "rejected-model",
+      },
+    });
+    await server.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "SendPrompt",
+        projectId: "proj-mp",
+        threadId: "coord-mp",
+        turnId: "t-mp-1",
+        userMessageId: "m-mp-1",
+        text: "turn 1",
+      },
+    });
+    const waitTurnSettled = async (turnId: string) => {
+      const deadline = Date.now() + 8_000;
+      while (Date.now() < deadline) {
+        const st = server.commandQueue.getState().turns[turnId]?.status;
+        if (st === "completed" || st === "failed" || st === "interrupted") {
+          return st;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      throw new Error(`Timed out waiting for turn ${turnId}`);
+    };
+    expect(await waitTurnSettled("t-mp-1")).toBe("completed");
+    expect(server.mainDb.getLatestEngineSession("coord-mp")?.model).toBeNull();
+
+    // Finding #6: runtime model switch succeeds on ACP, updateEngineSessionSync throws once for model update -> retry same model persists it!
+    const origUpdateSync = server.mainDb.updateEngineSessionSync.bind(server.mainDb);
+    let threwModelSyncOnce = false;
+    vi.spyOn(server.mainDb, "updateEngineSessionSync").mockImplementation((id, update) => {
+      if (!threwModelSyncOnce && update.model === "claude-sonnet-4-6") {
+        threwModelSyncOnce = true;
+        throw new Error("Transient DB error saving model");
+      }
+      origUpdateSync(id, update);
+    });
+
+    await server.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "SwitchEngine",
+        projectId: "proj-mp",
+        threadId: "coord-mp",
+        engine: "claude",
+        model: "claude-sonnet-4-6",
+      },
+    });
+    await server.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "SendPrompt",
+        projectId: "proj-mp",
+        threadId: "coord-mp",
+        turnId: "t-mp-2",
+        userMessageId: "m-mp-2",
+        text: "turn 2 fails DB save",
+      },
+    });
+    expect(await waitTurnSettled("t-mp-2")).toBe("failed");
+    expect(threwModelSyncOnce).toBe(true);
+    expect(server.mainDb.getLatestEngineSession("coord-mp")?.model).toBeNull();
+
+    // Retry with same model -> session handle retries DB update and completes!
+    await server.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "SendPrompt",
+        projectId: "proj-mp",
+        threadId: "coord-mp",
+        turnId: "t-mp-3",
+        userMessageId: "m-mp-3",
+        text: "turn 3 retries DB save",
+      },
+    });
+    expect(await waitTurnSettled("t-mp-3")).toBe("completed");
+    expect(server.mainDb.getLatestEngineSession("coord-mp")?.model).toBe("claude-sonnet-4-6");
+  }, 15_000);
 });
