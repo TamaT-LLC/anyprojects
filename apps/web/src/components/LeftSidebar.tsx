@@ -4,11 +4,12 @@ import {
   type ArenaStatus,
   type EngineId,
   type Project,
+  type ProjectThreadSummary,
   type Thread,
   type ThreadConflictInfo,
   type ThreadWorktreeInfo,
 } from "@anyprojects/contracts";
-import { createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import type { ConnectionStatus } from "../ws-client.js";
 import { ConflictBadge, ENGINE_META, EngineBadge, ThreadStatusDot } from "./EngineBadge.js";
 
@@ -46,6 +47,197 @@ export function partitionWorkerThreads(threads: readonly Thread[]): PartitionedW
   return { activeWorkers, remindedWorkers, archivedWorkers };
 }
 
+export interface ProjectTreeThreadItem {
+  readonly id: string;
+  readonly projectId: string;
+  readonly role: Thread["role"];
+  readonly origin: Thread["origin"];
+  readonly title: string;
+  readonly preferredEngine: EngineId;
+  readonly status: Thread["status"];
+  readonly readOnly: boolean;
+  readonly remindAt: number | null;
+  readonly pendingPermissionCount: number;
+  readonly conflictCount: number;
+  readonly createdAt: number;
+  readonly thread?: Thread;
+}
+
+export interface ProjectAggregateStatus {
+  readonly workerCount: number;
+  readonly runningCount: number;
+  readonly pendingPermissionCount: number;
+  readonly conflictCount: number;
+}
+
+export function partitionProjectTreeThreads(items: readonly ProjectTreeThreadItem[]): {
+  readonly coordinators: readonly ProjectTreeThreadItem[];
+  readonly activeWorkers: readonly ProjectTreeThreadItem[];
+  readonly remindedWorkers: readonly ProjectTreeThreadItem[];
+  readonly archivedWorkers: readonly ProjectTreeThreadItem[];
+} {
+  const coordinators: ProjectTreeThreadItem[] = [];
+  const activeWorkers: ProjectTreeThreadItem[] = [];
+  const remindedWorkers: ProjectTreeThreadItem[] = [];
+  const archivedWorkers: ProjectTreeThreadItem[] = [];
+
+  for (const item of items) {
+    if (item.role === "coordinator") {
+      coordinators.push(item);
+      continue;
+    }
+    if (item.status === "archived") {
+      archivedWorkers.push(item);
+    } else if (item.status === "reminded" && item.remindAt !== null) {
+      remindedWorkers.push(item);
+    } else {
+      activeWorkers.push(item);
+    }
+  }
+
+  remindedWorkers.sort(
+    (a, b) =>
+      (a.remindAt ?? Number.MAX_SAFE_INTEGER) - (b.remindAt ?? Number.MAX_SAFE_INTEGER) ||
+      a.id.localeCompare(b.id),
+  );
+
+  return { coordinators, activeWorkers, remindedWorkers, archivedWorkers };
+}
+
+export function computePendingPermissionCountsForLoadedProject(
+  permissions: Readonly<Record<string, { readonly threadId: string; readonly status: string }>>,
+  threadsById: Readonly<Record<string, Thread>>,
+  loadedProjectId: string | null,
+): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const perm of Object.values(permissions)) {
+    if (perm.status !== "pending") {
+      continue;
+    }
+    const thread = threadsById[perm.threadId];
+    if (loadedProjectId && thread && thread.projectId !== loadedProjectId) {
+      continue;
+    }
+    counts[perm.threadId] = (counts[perm.threadId] ?? 0) + 1;
+  }
+  return counts;
+}
+
+export function computeProjectAggregateStatus(
+  items: readonly ProjectTreeThreadItem[],
+): ProjectAggregateStatus {
+  let workerCount = 0;
+  let runningCount = 0;
+  let pendingPermissionCount = 0;
+  let conflictCount = 0;
+
+  for (const item of items) {
+    if (item.role === "worker" && item.status !== "archived") {
+      workerCount += 1;
+    }
+    if (item.status === "running" || item.status === "queued") {
+      runningCount += 1;
+    }
+    pendingPermissionCount += item.pendingPermissionCount;
+    conflictCount += item.conflictCount;
+  }
+
+  return { workerCount, runningCount, pendingPermissionCount, conflictCount };
+}
+
+export function groupProjectTreeThreads(params: {
+  readonly projects: readonly Project[];
+  readonly activeProjectId: string;
+  readonly loadedProjectId?: string | null;
+  readonly activeThreads: readonly Thread[];
+  readonly threadSummaries: Readonly<Record<string, ProjectThreadSummary>>;
+  readonly pendingPermissionCountByThread: Readonly<Record<string, number>>;
+  readonly conflictsByThread: Readonly<Record<string, readonly ThreadConflictInfo[]>>;
+}): Record<string, ProjectTreeThreadItem[]> {
+  const byProject: Record<string, ProjectTreeThreadItem[]> = {};
+  for (const project of params.projects) {
+    byProject[project.id] = [];
+  }
+
+  const effectiveLoadedProjectId =
+    params.loadedProjectId !== undefined ? params.loadedProjectId : params.activeProjectId;
+
+  const seenIds = new Set<string>();
+  for (const thread of params.activeThreads) {
+    if (
+      params.loadedProjectId !== undefined &&
+      (effectiveLoadedProjectId === null ||
+        effectiveLoadedProjectId === "" ||
+        thread.projectId !== effectiveLoadedProjectId)
+    ) {
+      continue;
+    }
+    seenIds.add(thread.id);
+    const conflictCount =
+      params.conflictsByThread[thread.id]?.length ??
+      thread.conflictDetails?.length ??
+      thread.conflictThreadIds.length;
+    const item: ProjectTreeThreadItem = {
+      id: thread.id,
+      projectId: thread.projectId,
+      role: thread.role,
+      origin: thread.origin,
+      title: thread.title,
+      preferredEngine: thread.preferredEngine,
+      status: thread.status,
+      readOnly: thread.readOnly === true,
+      remindAt: thread.remindAt,
+      pendingPermissionCount: params.pendingPermissionCountByThread[thread.id] ?? 0,
+      conflictCount,
+      createdAt: thread.createdAt,
+      thread,
+    };
+    const existingList = byProject[thread.projectId];
+    if (existingList) {
+      existingList.push(item);
+    } else {
+      byProject[thread.projectId] = [item];
+    }
+  }
+
+  for (const summary of Object.values(params.threadSummaries)) {
+    const isLoadedProject =
+      effectiveLoadedProjectId !== null &&
+      effectiveLoadedProjectId !== "" &&
+      summary.projectId === effectiveLoadedProjectId;
+    if (seenIds.has(summary.id) || isLoadedProject) {
+      continue;
+    }
+    seenIds.add(summary.id);
+    const summaryItem: ProjectTreeThreadItem = {
+      id: summary.id,
+      projectId: summary.projectId,
+      role: summary.role,
+      origin: summary.origin,
+      title: summary.title,
+      preferredEngine: summary.preferredEngine,
+      status: summary.status,
+      readOnly: summary.readOnly === true,
+      remindAt: summary.remindAt,
+      pendingPermissionCount: summary.pendingPermissionCount,
+      conflictCount: summary.conflictCount,
+      createdAt: summary.updatedAt,
+    };
+    const existingList = byProject[summary.projectId];
+    if (existingList) {
+      existingList.push(summaryItem);
+    } else {
+      byProject[summary.projectId] = [summaryItem];
+    }
+  }
+
+  for (const list of Object.values(byProject)) {
+    list.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+  }
+
+  return byProject;
+}
+
 export function formatReminderTime(remindAt: number | null): string {
   if (remindAt === null || !Number.isFinite(remindAt)) {
     return "Scheduled";
@@ -74,6 +266,70 @@ function arenaBadgeClass(status: ArenaStatus): string {
   }
 }
 
+export function areStringListsEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export interface NewThreadDraft {
+  readonly open: boolean;
+  readonly title: string;
+  readonly engine: EngineId;
+  readonly model: string;
+  readonly effort: string;
+  readonly createWorktree: boolean;
+}
+
+export const DEFAULT_NEW_THREAD_DRAFT: NewThreadDraft = {
+  open: false,
+  title: "",
+  engine: "codex",
+  model: "",
+  effort: "",
+  createWorktree: true,
+};
+
+export function getNewThreadDraftFromMap(
+  map: Readonly<Record<string, NewThreadDraft>>,
+  projectId: string,
+): NewThreadDraft {
+  return map[projectId] ?? DEFAULT_NEW_THREAD_DRAFT;
+}
+
+export function patchNewThreadDraftMap(
+  map: Readonly<Record<string, NewThreadDraft>>,
+  projectId: string,
+  patch: Partial<NewThreadDraft>,
+): Record<string, NewThreadDraft> {
+  return {
+    ...map,
+    [projectId]: {
+      ...(map[projectId] ?? DEFAULT_NEW_THREAD_DRAFT),
+      ...patch,
+    },
+  };
+}
+
+export function resetNewThreadDraftInMap(
+  map: Readonly<Record<string, NewThreadDraft>>,
+  projectId: string,
+): Record<string, NewThreadDraft> {
+  return patchNewThreadDraftMap(map, projectId, {
+    open: false,
+    title: "",
+    model: "",
+    effort: "",
+    createWorktree: true,
+  });
+}
+
 export interface CreateWorkerThreadInput {
   readonly title: string;
   readonly preferredEngine: EngineId;
@@ -86,8 +342,10 @@ export interface LeftSidebarProps {
   readonly connectionStatus: ConnectionStatus;
   readonly projects: readonly Project[];
   readonly activeProjectId: string;
+  readonly loadedProjectId?: string | null;
   readonly threads: readonly Thread[];
   readonly threadsById: Readonly<Record<string, Thread>>;
+  readonly threadSummaries: Readonly<Record<string, ProjectThreadSummary>>;
   readonly arenas: readonly ArenaGroup[];
   readonly selectedThreadId: string | null;
   readonly selectedArenaId: string | null;
@@ -98,6 +356,7 @@ export interface LeftSidebarProps {
   readonly isConnected: boolean;
   readonly onSelectProject: (projectId: string) => void;
   readonly onSelectThread: (threadId: string) => void;
+  readonly onSelectProjectThread: (projectId: string, threadId: string) => void;
   readonly onSelectArena: (arenaId: string) => void;
   readonly onCancelReminder: (threadId: string) => void;
   readonly onCreateProject: (input: {
@@ -118,21 +377,96 @@ export function LeftSidebar(props: LeftSidebarProps) {
   const [coordEngine, setCoordEngine] = createSignal<EngineId>("claude");
   const [workerEngine, setWorkerEngine] = createSignal<EngineId>("codex");
 
-  const [showNewThread, setShowNewThread] = createSignal(false);
-  const [threadTitle, setThreadTitle] = createSignal("");
-  const [threadEngine, setThreadEngine] = createSignal<EngineId>("codex");
-  const [threadModel, setThreadModel] = createSignal("");
-  const [threadEffort, setThreadEffort] = createSignal("");
-  const [createWorktree, setCreateWorktree] = createSignal(true);
+  const [newThreadDraftByProject, setNewThreadDraftByProject] = createSignal<
+    Record<string, NewThreadDraft>
+  >({});
 
-  const coordinatorThreads = createMemo(() =>
-    props.threads.filter((t) => t.role === "coordinator"),
-  );
+  const getNewThreadDraft = (projectId: string): NewThreadDraft =>
+    getNewThreadDraftFromMap(newThreadDraftByProject(), projectId);
+
+  const updateNewThreadDraft = (projectId: string, patch: Partial<NewThreadDraft>): void => {
+    setNewThreadDraftByProject((prev) => patchNewThreadDraftMap(prev, projectId, patch));
+  };
+
   const partitionedWorkers = createMemo(() => partitionWorkerThreads(props.threads));
-  const workerThreads = () => partitionedWorkers().activeWorkers;
   const remindedThreads = () => partitionedWorkers().remindedWorkers;
-  const archivedThreads = () => partitionedWorkers().archivedWorkers;
-  const [showArchivedWorkers, setShowArchivedWorkers] = createSignal(false);
+  const [archivedOpenByProject, setArchivedOpenByProject] = createSignal<Record<string, boolean>>(
+    {},
+  );
+  const [collapsedByProject, setCollapsedByProject] = createSignal<Record<string, boolean>>({});
+
+  createEffect(() => {
+    const activePid = props.activeProjectId;
+    if (!activePid) {
+      return;
+    }
+    setCollapsedByProject((prev) => (prev[activePid] ? { ...prev, [activePid]: false } : prev));
+  });
+
+  const effectiveLoadedProjectId = () =>
+    props.loadedProjectId !== undefined ? props.loadedProjectId : props.activeProjectId;
+
+  const loadedActiveThreads = createMemo(() => {
+    const lid = effectiveLoadedProjectId();
+    if (!lid) {
+      return [];
+    }
+    const fromMap = Object.values(props.threadsById)
+      .filter((thread) => thread.projectId === lid)
+      .sort((a, b) => a.createdAt - b.createdAt);
+    if (fromMap.length > 0 || props.loadedProjectId !== undefined) {
+      return fromMap;
+    }
+    return props.threads;
+  });
+
+  const treeByProject = createMemo(() =>
+    groupProjectTreeThreads({
+      projects: props.projects,
+      activeProjectId: props.activeProjectId,
+      loadedProjectId: effectiveLoadedProjectId(),
+      activeThreads: loadedActiveThreads(),
+      threadSummaries: props.threadSummaries,
+      pendingPermissionCountByThread: props.pendingPermissionCountByThread,
+      conflictsByThread: props.conflictsByThread,
+    }),
+  );
+
+  const projectById = createMemo(() => {
+    const map = new Map<string, Project>();
+    for (const project of props.projects) {
+      map.set(project.id, project);
+    }
+    return map;
+  });
+
+  const projectIds = createMemo(() => props.projects.map((p) => p.id), undefined, {
+    equals: areStringListsEqual,
+  });
+
+  const treeItemById = createMemo(() => {
+    const map = new Map<string, ProjectTreeThreadItem>();
+    for (const list of Object.values(treeByProject())) {
+      for (const item of list) {
+        map.set(item.id, item);
+      }
+    }
+    return map;
+  });
+
+  const isProjectExpanded = (projectId: string) => collapsedByProject()[projectId] !== true;
+
+  const toggleProjectExpanded = (projectId: string) => {
+    setCollapsedByProject((prev) => ({
+      ...prev,
+      [projectId]: prev[projectId] !== true,
+    }));
+  };
+
+  const handleSelectProjectRow = (projectId: string) => {
+    setCollapsedByProject((prev) => ({ ...prev, [projectId]: false }));
+    props.onSelectProject(projectId);
+  };
 
   const handleCreateProject = (ev: SubmitEvent) => {
     ev.preventDefault();
@@ -153,26 +487,26 @@ export function LeftSidebar(props: LeftSidebarProps) {
     setShowNewProject(false);
   };
 
-  const handleCreateThread = (ev: SubmitEvent) => {
+  const handleCreateThread = (projectId: string, ev: SubmitEvent) => {
     ev.preventDefault();
-    const title = threadTitle().trim();
+    if (projectId !== props.activeProjectId) {
+      return;
+    }
+    const draft = getNewThreadDraft(projectId);
+    const title = draft.title.trim();
     if (!title) {
       return;
     }
-    const model = threadModel().trim();
-    const effort = threadEffort().trim();
+    const model = draft.model.trim();
+    const effort = draft.effort.trim();
     props.onCreateThread({
       title,
-      preferredEngine: threadEngine(),
-      createWorktree: createWorktree(),
+      preferredEngine: draft.engine,
+      createWorktree: draft.createWorktree,
       ...(model.length > 0 ? { model } : {}),
       ...(effort.length > 0 ? { effort } : {}),
     });
-    setThreadTitle("");
-    setThreadModel("");
-    setThreadEffort("");
-    setCreateWorktree(true);
-    setShowNewThread(false);
+    setNewThreadDraftByProject((prev) => resetNewThreadDraftInMap(prev, projectId));
   };
 
   const connDotClass = () => {
@@ -203,11 +537,11 @@ export function LeftSidebar(props: LeftSidebarProps) {
         />
       </div>
 
-      {/* Project Selector */}
+      {/* Project Tree Header & Create Form */}
       <div class="border-b border-zinc-800/80 p-3">
-        <div class="mb-1.5 flex items-center justify-between">
+        <div class="flex items-center justify-between">
           <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-            Project
+            Projects ({props.projects.length})
           </span>
           <button
             type="button"
@@ -218,24 +552,10 @@ export function LeftSidebar(props: LeftSidebarProps) {
           </button>
         </div>
 
-        <Show
-          when={props.projects.length > 0}
-          fallback={
-            <div class="rounded-md border border-dashed border-zinc-800 bg-zinc-900/40 px-2.5 py-2 text-[12px] text-zinc-500">
-              No projects yet
-            </div>
-          }
-        >
-          <select
-            aria-label="Active Project"
-            value={props.activeProjectId}
-            onChange={(ev) => props.onSelectProject(ev.currentTarget.value)}
-            class="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-[12.5px] font-medium text-zinc-100 outline-none focus:border-sky-500/70"
-          >
-            <For each={props.projects}>
-              {(project) => <option value={project.id}>{project.name}</option>}
-            </For>
-          </select>
+        <Show when={props.projects.length === 0 && !showNewProject()}>
+          <div class="mt-1.5 rounded-md border border-dashed border-zinc-800 bg-zinc-900/40 px-2.5 py-2 text-[12px] text-zinc-500">
+            No projects yet
+          </div>
         </Show>
 
         <Show when={showNewProject()}>
@@ -308,254 +628,497 @@ export function LeftSidebar(props: LeftSidebarProps) {
         </Show>
       </div>
 
-      {/* Thread List */}
+      {/* Collapsible Multi-Project Thread Tree & Active Project Sections */}
       <div class="ap-scroll flex-1 overflow-y-auto p-2.5 space-y-4">
-        {/* Coordinator Section */}
-        <div>
-          <div class="mb-1.5 px-1.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-            Coordinator
-          </div>
-          <div class="space-y-1">
-            <For each={coordinatorThreads()}>
-              {(thread) => {
-                const selected = () =>
-                  props.selectedArenaId === null && props.selectedThreadId === thread.id;
-                const permCount = () => props.pendingPermissionCountByThread[thread.id] ?? 0;
-                const conflicts = () =>
-                  props.conflictsByThread[thread.id] ?? thread.conflictDetails ?? [];
-                return (
-                  <button
-                    type="button"
-                    data-thread-item="true"
-                    data-thread-id={thread.id}
-                    onClick={() => props.onSelectThread(thread.id)}
-                    class={`group flex w-full flex-col gap-1 rounded-lg px-2.5 py-2 text-left transition-colors ${
-                      selected()
-                        ? "bg-zinc-800/90 text-zinc-50 ring-1 ring-zinc-700/80"
-                        : "text-zinc-300 hover:bg-zinc-900/90"
-                    }`}
-                  >
-                    <div class="flex items-center justify-between gap-2">
-                      <div class="flex min-w-0 items-center gap-2">
-                        <ThreadStatusDot status={thread.status} />
-                        <span class="truncate text-[12.5px] font-medium">{thread.title}</span>
-                      </div>
-                      <div class="flex items-center gap-1">
-                        <Show when={props.inboxPendingCount > 0}>
-                          <span
-                            title={`Coordinator inbox: ${props.inboxPendingCount} pending`}
-                            class="rounded-full bg-indigo-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-300"
-                          >
-                            {props.inboxPendingCount}
-                          </span>
-                        </Show>
-                        <Show when={permCount() > 0}>
-                          <span class="rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
-                            {permCount()}
-                          </span>
-                        </Show>
-                      </div>
+        <div data-project-tree="true" class="space-y-2.5">
+          <For each={projectIds()}>
+            {(projectId) => {
+              const project = () => projectById().get(projectId);
+              const isActive = () => projectId === props.activeProjectId;
+              const expanded = () => isProjectExpanded(projectId);
+              const projectItems = () => treeByProject()[projectId] ?? [];
+              const partitioned = createMemo(() => partitionProjectTreeThreads(projectItems()));
+              const coordinatorIds = createMemo(
+                () => partitioned().coordinators.map((i) => i.id),
+                undefined,
+                { equals: areStringListsEqual },
+              );
+              const activeWorkerIds = createMemo(
+                () => partitioned().activeWorkers.map((i) => i.id),
+                undefined,
+                { equals: areStringListsEqual },
+              );
+              const remindedWorkerIds = createMemo(
+                () => partitioned().remindedWorkers.map((i) => i.id),
+                undefined,
+                { equals: areStringListsEqual },
+              );
+              const archivedWorkerIds = createMemo(
+                () => partitioned().archivedWorkers.map((i) => i.id),
+                undefined,
+                { equals: areStringListsEqual },
+              );
+              const stats = createMemo(() => computeProjectAggregateStatus(projectItems()));
+              const archivedOpen = () => archivedOpenByProject()[projectId] === true;
+              const threadDraft = () => getNewThreadDraft(projectId);
+
+              return (
+                <section
+                  data-project-node={projectId}
+                  data-active-project={isActive() ? "true" : "false"}
+                  class={`rounded-lg border transition-colors ${
+                    isActive()
+                      ? "border-zinc-700/90 bg-zinc-900/50"
+                      : "border-zinc-800/70 bg-zinc-950/60"
+                  }`}
+                >
+                  {/* Project Tree Node Header */}
+                  <div class="flex items-center justify-between gap-1 px-2 py-1.5">
+                    <div class="flex min-w-0 flex-1 items-center gap-1">
+                      <button
+                        type="button"
+                        aria-expanded={expanded()}
+                        aria-label={`Toggle project ${project()?.name ?? projectId}`}
+                        onClick={() => toggleProjectExpanded(projectId)}
+                        class="flex h-5 w-4 shrink-0 items-center justify-center rounded text-[10px] text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+                      >
+                        {expanded() ? "▾" : "▸"}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Select project ${project()?.name ?? projectId}`}
+                        onClick={() => handleSelectProjectRow(projectId)}
+                        class={`truncate text-left text-[12px] font-semibold ${
+                          isActive() ? "text-zinc-100" : "text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        {project()?.name ?? projectId}
+                      </button>
                     </div>
-                    <div class="flex items-center justify-between pl-4">
-                      <EngineBadge engine={thread.preferredEngine} compact />
-                      <span class="font-mono text-[10px] text-zinc-500">{thread.status}</span>
-                    </div>
-                    <Show when={thread.conflictThreadIds.length > 0 || conflicts().length > 0}>
-                      <div class="pl-4 pt-0.5">
-                        <ConflictBadge
-                          conflictThreadIds={thread.conflictThreadIds}
-                          conflictDetails={conflicts()}
-                          threads={props.threadsById}
-                          compact
-                        />
-                      </div>
-                    </Show>
-                  </button>
-                );
-              }}
-            </For>
-          </div>
-        </div>
 
-        {/* Workers Section */}
-        <div>
-          <div class="mb-1.5 flex items-center justify-between px-1.5">
-            <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-              Workers ({workerThreads().length})
-            </span>
-            <Show when={props.activeProjectId !== ""}>
-              <button
-                type="button"
-                onClick={() => setShowNewThread((v) => !v)}
-                class="rounded px-1.5 py-0.5 text-[11px] font-medium text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
-              >
-                {showNewThread() ? "×" : "+ Thread"}
-              </button>
-            </Show>
-          </div>
-
-          <Show when={showNewThread()}>
-            <form
-              onSubmit={handleCreateThread}
-              class="mb-2 space-y-2 rounded-lg border border-zinc-800 bg-zinc-900/80 p-2"
-            >
-              <input
-                type="text"
-                placeholder="Worker task title"
-                value={threadTitle()}
-                onInput={(ev) => setThreadTitle(ev.currentTarget.value)}
-                class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[12px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-500"
-                required
-              />
-              <div class="flex items-center gap-1.5">
-                <select
-                  aria-label="New Worker Engine"
-                  value={threadEngine()}
-                  onChange={(ev) => setThreadEngine(ev.currentTarget.value as EngineId)}
-                  class="flex-1 rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 text-[11px] text-zinc-200"
-                >
-                  <For each={ALL_ENGINE_IDS}>
-                    {(id) => <option value={id}>{ENGINE_META[id].label}</option>}
-                  </For>
-                </select>
-                <button
-                  type="submit"
-                  class="rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-500"
-                >
-                  Add
-                </button>
-              </div>
-              <div class="grid grid-cols-2 gap-1.5">
-                <input
-                  type="text"
-                  aria-label="New Worker Model"
-                  placeholder="Model (optional)"
-                  value={threadModel()}
-                  onInput={(ev) => setThreadModel(ev.currentTarget.value)}
-                  class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 font-mono text-[10.5px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500"
-                />
-                <select
-                  aria-label="New Worker Effort"
-                  value={threadEffort()}
-                  onChange={(ev) => setThreadEffort(ev.currentTarget.value)}
-                  class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 font-mono text-[10.5px] text-zinc-200"
-                >
-                  <For each={EFFORT_OPTIONS}>
-                    {(opt) => <option value={opt}>{opt === "" ? "Effort: default" : opt}</option>}
-                  </For>
-                </select>
-              </div>
-              <label class="flex items-center gap-1.5 text-[11px] text-zinc-300 select-none">
-                <input
-                  type="checkbox"
-                  aria-label="Create Isolated Worktree"
-                  checked={createWorktree()}
-                  onChange={(ev) => setCreateWorktree(ev.currentTarget.checked)}
-                  class="rounded border-zinc-700 bg-zinc-950 accent-emerald-500"
-                />
-                Isolated Git Worktree
-              </label>
-            </form>
-          </Show>
-
-          <div class="space-y-1">
-            <Show
-              when={workerThreads().length > 0}
-              fallback={
-                <p class="px-2 py-1 text-[11.5px] text-zinc-600">No active worker threads</p>
-              }
-            >
-              <For each={workerThreads()}>
-                {(thread) => {
-                  const selected = () =>
-                    props.selectedArenaId === null && props.selectedThreadId === thread.id;
-                  const permCount = () => props.pendingPermissionCountByThread[thread.id] ?? 0;
-                  const conflicts = () =>
-                    props.conflictsByThread[thread.id] ?? thread.conflictDetails ?? [];
-                  const worktree = () => props.worktreesByThread[thread.id];
-                  return (
-                    <button
-                      type="button"
-                      data-thread-item="true"
-                      data-thread-id={thread.id}
-                      onClick={() => props.onSelectThread(thread.id)}
-                      class={`flex w-full flex-col gap-1 rounded-lg px-2.5 py-2 text-left transition-colors ${
-                        selected()
-                          ? "bg-zinc-800/90 text-zinc-50 ring-1 ring-zinc-700/80"
-                          : "text-zinc-300 hover:bg-zinc-900/90"
-                      }`}
-                    >
-                      <div class="flex items-center justify-between gap-2">
-                        <div class="flex min-w-0 items-center gap-2">
-                          <ThreadStatusDot status={thread.status} />
-                          <span class="truncate text-[12.5px] font-medium">{thread.title}</span>
-                        </div>
-                        <Show when={permCount() > 0}>
-                          <span class="rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
-                            {permCount()}
-                          </span>
-                        </Show>
-                      </div>
-                      <div class="flex items-center justify-between gap-1 pl-4">
-                        <EngineBadge engine={thread.preferredEngine} compact />
-                        <span class="truncate font-mono text-[10px] text-zinc-500">
-                          {worktree()?.branchName ?? thread.origin}
-                        </span>
-                      </div>
-                      <Show when={thread.conflictThreadIds.length > 0 || conflicts().length > 0}>
-                        <div class="pl-4 pt-0.5">
-                          <ConflictBadge
-                            conflictThreadIds={thread.conflictThreadIds}
-                            conflictDetails={conflicts()}
-                            threads={props.threadsById}
-                            compact
-                          />
-                        </div>
-                      </Show>
-                    </button>
-                  );
-                }}
-              </For>
-            </Show>
-          </div>
-          <Show when={archivedThreads().length > 0}>
-            <div class="mt-2">
-              <button
-                type="button"
-                aria-expanded={showArchivedWorkers()}
-                onClick={() => setShowArchivedWorkers((v) => !v)}
-                class="flex w-full items-center justify-between rounded px-2 py-1 text-[10.5px] font-medium text-zinc-500 hover:bg-zinc-900/70 hover:text-zinc-300"
-              >
-                <span>Archived ({archivedThreads().length})</span>
-                <span class="font-mono text-[10px]">{showArchivedWorkers() ? "−" : "+"}</span>
-              </button>
-              <Show when={showArchivedWorkers()}>
-                <div class="mt-1 space-y-1">
-                  <For each={archivedThreads()}>
-                    {(thread) => {
-                      const selected = () =>
-                        props.selectedArenaId === null && props.selectedThreadId === thread.id;
-                      return (
-                        <button
-                          type="button"
-                          data-archived-worker={thread.id}
-                          onClick={() => props.onSelectThread(thread.id)}
-                          class={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11.5px] transition-colors ${
-                            selected()
-                              ? "bg-zinc-800/80 text-zinc-100 ring-1 ring-zinc-700/80"
-                              : "text-zinc-400 hover:bg-zinc-900/80 hover:text-zinc-200"
-                          }`}
+                    <div class="flex shrink-0 items-center gap-1">
+                      <Show when={stats().runningCount > 0}>
+                        <span
+                          title={`${stats().runningCount} running`}
+                          class="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-sky-300"
                         >
-                          <span class="truncate">{thread.title}</span>
-                          <EngineBadge engine={thread.preferredEngine} compact />
-                        </button>
-                      );
-                    }}
-                  </For>
-                </div>
-              </Show>
-            </div>
-          </Show>
+                          <span class="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" />
+                          {stats().runningCount}
+                        </span>
+                      </Show>
+                      <Show when={stats().pendingPermissionCount > 0}>
+                        <span
+                          title={`${stats().pendingPermissionCount} awaiting permission`}
+                          class="rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-amber-300"
+                        >
+                          {stats().pendingPermissionCount}
+                        </span>
+                      </Show>
+                      <Show when={stats().conflictCount > 0}>
+                        <span
+                          title={`${stats().conflictCount} conflicts`}
+                          class="rounded-full bg-rose-500/20 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-rose-300"
+                        >
+                          !
+                        </span>
+                      </Show>
+                    </div>
+                  </div>
+
+                  {/* Expanded Project Threads */}
+                  <Show when={expanded()}>
+                    <div class="border-t border-zinc-800/70 px-1.5 pb-2 pt-1.5 space-y-2">
+                      {/* Coordinator Row(s) */}
+                      <div class="space-y-1">
+                        <div class="px-1 text-[9.5px] font-semibold uppercase tracking-wider text-zinc-500">
+                          Coordinator
+                        </div>
+                        <For each={coordinatorIds()}>
+                          {(threadId) => {
+                            const item = () => treeItemById().get(threadId);
+                            const selected = () =>
+                              isActive() &&
+                              props.selectedArenaId === null &&
+                              props.selectedThreadId === threadId;
+                            const fullThread = () => item()?.thread;
+                            const conflicts = () =>
+                              props.conflictsByThread[threadId] ??
+                              fullThread()?.conflictDetails ??
+                              [];
+                            return (
+                              <button
+                                type="button"
+                                data-thread-item="true"
+                                data-thread-id={threadId}
+                                data-project-id={projectId}
+                                onClick={() => props.onSelectProjectThread(projectId, threadId)}
+                                class={`group flex w-full flex-col gap-1 rounded-md px-2 py-1.5 text-left transition-colors ${
+                                  selected()
+                                    ? "bg-zinc-800/90 text-zinc-50 ring-1 ring-zinc-700/80"
+                                    : "text-zinc-300 hover:bg-zinc-900/90"
+                                }`}
+                              >
+                                <div class="flex items-center justify-between gap-2">
+                                  <div class="flex min-w-0 items-center gap-2">
+                                    <ThreadStatusDot status={item()?.status ?? "idle"} />
+                                    <span class="truncate text-[12px] font-medium">
+                                      {item()?.title ?? ""}
+                                    </span>
+                                  </div>
+                                  <div class="flex items-center gap-1">
+                                    <Show when={isActive() && props.inboxPendingCount > 0}>
+                                      <span
+                                        title={`Coordinator inbox: ${props.inboxPendingCount} pending`}
+                                        class="rounded-full bg-indigo-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-300"
+                                      >
+                                        {props.inboxPendingCount}
+                                      </span>
+                                    </Show>
+                                    <Show when={(item()?.pendingPermissionCount ?? 0) > 0}>
+                                      <span class="rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+                                        {item()?.pendingPermissionCount ?? 0}
+                                      </span>
+                                    </Show>
+                                  </div>
+                                </div>
+                                <div class="flex items-center justify-between pl-4">
+                                  <EngineBadge
+                                    engine={item()?.preferredEngine ?? "claude"}
+                                    compact
+                                  />
+                                  <span class="font-mono text-[10px] text-zinc-500">
+                                    {item()?.status ?? "idle"}
+                                  </span>
+                                </div>
+                                <Show
+                                  when={
+                                    fullThread() !== undefined &&
+                                    ((fullThread()?.conflictThreadIds.length ?? 0) > 0 ||
+                                      conflicts().length > 0)
+                                  }
+                                >
+                                  <div class="pl-4 pt-0.5">
+                                    <ConflictBadge
+                                      conflictThreadIds={fullThread()?.conflictThreadIds ?? []}
+                                      conflictDetails={conflicts()}
+                                      threads={props.threadsById}
+                                      compact
+                                    />
+                                  </div>
+                                </Show>
+                              </button>
+                            );
+                          }}
+                        </For>
+                      </div>
+
+                      {/* Workers Section */}
+                      <div>
+                        <div class="mb-1 flex items-center justify-between px-1">
+                          <span class="text-[9.5px] font-semibold uppercase tracking-wider text-zinc-500">
+                            Workers ({activeWorkerIds().length})
+                          </span>
+                          <Show when={isActive()}>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateNewThreadDraft(projectId, { open: !threadDraft().open })
+                              }
+                              class="rounded px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
+                            >
+                              {threadDraft().open ? "×" : "+ Thread"}
+                            </button>
+                          </Show>
+                        </div>
+
+                        <Show when={isActive() && threadDraft().open}>
+                          <form
+                            onSubmit={(ev) => handleCreateThread(projectId, ev)}
+                            class="mb-2 space-y-2 rounded-lg border border-zinc-800 bg-zinc-900/80 p-2"
+                          >
+                            <input
+                              type="text"
+                              placeholder="Worker task title"
+                              value={threadDraft().title}
+                              onInput={(ev) =>
+                                updateNewThreadDraft(projectId, { title: ev.currentTarget.value })
+                              }
+                              class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[12px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-500"
+                              required
+                            />
+                            <div class="flex items-center gap-1.5">
+                              <select
+                                aria-label="New Worker Engine"
+                                value={threadDraft().engine}
+                                onChange={(ev) =>
+                                  updateNewThreadDraft(projectId, {
+                                    engine: ev.currentTarget.value as EngineId,
+                                  })
+                                }
+                                class="flex-1 rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 text-[11px] text-zinc-200"
+                              >
+                                <For each={ALL_ENGINE_IDS}>
+                                  {(id) => <option value={id}>{ENGINE_META[id].label}</option>}
+                                </For>
+                              </select>
+                              <button
+                                type="submit"
+                                class="rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-500"
+                              >
+                                Add
+                              </button>
+                            </div>
+                            <div class="grid grid-cols-2 gap-1.5">
+                              <input
+                                type="text"
+                                aria-label="New Worker Model"
+                                placeholder="Model (optional)"
+                                value={threadDraft().model}
+                                onInput={(ev) =>
+                                  updateNewThreadDraft(projectId, { model: ev.currentTarget.value })
+                                }
+                                class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 font-mono text-[10.5px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500"
+                              />
+                              <select
+                                aria-label="New Worker Effort"
+                                value={threadDraft().effort}
+                                onChange={(ev) =>
+                                  updateNewThreadDraft(projectId, {
+                                    effort: ev.currentTarget.value,
+                                  })
+                                }
+                                class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 font-mono text-[10.5px] text-zinc-200"
+                              >
+                                <For each={EFFORT_OPTIONS}>
+                                  {(opt) => (
+                                    <option value={opt}>
+                                      {opt === "" ? "Effort: default" : opt}
+                                    </option>
+                                  )}
+                                </For>
+                              </select>
+                            </div>
+                            <label class="flex items-center gap-1.5 text-[11px] text-zinc-300 select-none">
+                              <input
+                                type="checkbox"
+                                aria-label="Create Isolated Worktree"
+                                checked={threadDraft().createWorktree}
+                                onChange={(ev) =>
+                                  updateNewThreadDraft(projectId, {
+                                    createWorktree: ev.currentTarget.checked,
+                                  })
+                                }
+                                class="rounded border-zinc-700 bg-zinc-950 accent-emerald-500"
+                              />
+                              Isolated Git Worktree
+                            </label>
+                          </form>
+                        </Show>
+
+                        <div class="space-y-1">
+                          <Show
+                            when={activeWorkerIds().length > 0}
+                            fallback={
+                              <Show when={remindedWorkerIds().length === 0}>
+                                <p class="px-1.5 py-0.5 text-[11px] text-zinc-600">
+                                  No active worker threads
+                                </p>
+                              </Show>
+                            }
+                          >
+                            <For each={activeWorkerIds()}>
+                              {(threadId) => {
+                                const item = () => treeItemById().get(threadId);
+                                const selected = () =>
+                                  isActive() &&
+                                  props.selectedArenaId === null &&
+                                  props.selectedThreadId === threadId;
+                                const fullThread = () => item()?.thread;
+                                const conflicts = () =>
+                                  props.conflictsByThread[threadId] ??
+                                  fullThread()?.conflictDetails ??
+                                  [];
+                                const worktree = () => props.worktreesByThread[threadId];
+                                return (
+                                  <button
+                                    type="button"
+                                    data-thread-item="true"
+                                    data-thread-id={threadId}
+                                    data-project-id={projectId}
+                                    onClick={() => props.onSelectProjectThread(projectId, threadId)}
+                                    class={`flex w-full flex-col gap-1 rounded-md px-2 py-1.5 text-left transition-colors ${
+                                      selected()
+                                        ? "bg-zinc-800/90 text-zinc-50 ring-1 ring-zinc-700/80"
+                                        : "text-zinc-300 hover:bg-zinc-900/90"
+                                    }`}
+                                  >
+                                    <div class="flex items-center justify-between gap-1.5">
+                                      <div class="flex min-w-0 items-center gap-1.5">
+                                        <ThreadStatusDot status={item()?.status ?? "idle"} />
+                                        <span class="truncate text-[12px] font-medium">
+                                          {item()?.title ?? ""}
+                                        </span>
+                                      </div>
+                                      <div class="flex shrink-0 items-center gap-1">
+                                        <Show when={item()?.readOnly === true}>
+                                          <span class="rounded border border-cyan-500/30 bg-cyan-500/10 px-1 py-0.5 font-mono text-[9px] uppercase text-cyan-300">
+                                            ro
+                                          </span>
+                                        </Show>
+                                        <Show when={(item()?.pendingPermissionCount ?? 0) > 0}>
+                                          <span class="rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+                                            {item()?.pendingPermissionCount ?? 0}
+                                          </span>
+                                        </Show>
+                                      </div>
+                                    </div>
+                                    <div class="flex items-center justify-between gap-1 pl-3.5">
+                                      <EngineBadge
+                                        engine={item()?.preferredEngine ?? "codex"}
+                                        compact
+                                      />
+                                      <span class="truncate font-mono text-[10px] text-zinc-500">
+                                        {worktree()?.branchName ?? item()?.status ?? "idle"}
+                                      </span>
+                                    </div>
+                                    <Show
+                                      when={
+                                        fullThread() !== undefined &&
+                                        ((fullThread()?.conflictThreadIds.length ?? 0) > 0 ||
+                                          conflicts().length > 0)
+                                      }
+                                    >
+                                      <div class="pl-3.5 pt-0.5">
+                                        <ConflictBadge
+                                          conflictThreadIds={fullThread()?.conflictThreadIds ?? []}
+                                          conflictDetails={conflicts()}
+                                          threads={props.threadsById}
+                                          compact
+                                        />
+                                      </div>
+                                    </Show>
+                                  </button>
+                                );
+                              }}
+                            </For>
+                          </Show>
+                        </div>
+
+                        <Show when={remindedWorkerIds().length > 0}>
+                          <div class="mt-1.5 space-y-1">
+                            <div class="px-1 text-[9.5px] font-semibold uppercase tracking-wider text-violet-400/80">
+                              Reminded ({remindedWorkerIds().length})
+                            </div>
+                            <For each={remindedWorkerIds()}>
+                              {(threadId) => {
+                                const item = () => treeItemById().get(threadId);
+                                const selected = () =>
+                                  isActive() &&
+                                  props.selectedArenaId === null &&
+                                  props.selectedThreadId === threadId;
+                                return (
+                                  <button
+                                    type="button"
+                                    data-thread-item="true"
+                                    data-thread-id={threadId}
+                                    data-project-id={projectId}
+                                    data-reminded-worker={threadId}
+                                    onClick={() => props.onSelectProjectThread(projectId, threadId)}
+                                    class={`flex w-full flex-col gap-1 rounded-md px-2 py-1.5 text-left transition-colors ${
+                                      selected()
+                                        ? "bg-violet-950/40 text-zinc-50 ring-1 ring-violet-500/40"
+                                        : "text-zinc-300 hover:bg-zinc-900/90"
+                                    }`}
+                                  >
+                                    <div class="flex items-center justify-between gap-1.5">
+                                      <div class="flex min-w-0 items-center gap-1.5">
+                                        <ThreadStatusDot status={item()?.status ?? "reminded"} />
+                                        <span class="truncate text-[12px] font-medium">
+                                          {item()?.title ?? ""}
+                                        </span>
+                                      </div>
+                                      <Show when={(item()?.pendingPermissionCount ?? 0) > 0}>
+                                        <span class="shrink-0 rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+                                          {item()?.pendingPermissionCount ?? 0}
+                                        </span>
+                                      </Show>
+                                    </div>
+                                    <div class="flex items-center justify-between gap-1 pl-3.5">
+                                      <EngineBadge
+                                        engine={item()?.preferredEngine ?? "codex"}
+                                        compact
+                                      />
+                                      <span class="truncate font-mono text-[10px] text-violet-300">
+                                        {formatReminderTime(item()?.remindAt ?? null)}
+                                      </span>
+                                    </div>
+                                  </button>
+                                );
+                              }}
+                            </For>
+                          </div>
+                        </Show>
+
+                        <Show when={archivedWorkerIds().length > 0}>
+                          <div class="mt-1.5">
+                            <button
+                              type="button"
+                              aria-expanded={archivedOpen()}
+                              onClick={() =>
+                                setArchivedOpenByProject((prev) => ({
+                                  ...prev,
+                                  [projectId]: prev[projectId] !== true,
+                                }))
+                              }
+                              class="flex w-full items-center justify-between rounded px-1.5 py-1 text-[10.5px] font-medium text-zinc-500 hover:bg-zinc-900/70 hover:text-zinc-300"
+                            >
+                              <span>Archived ({archivedWorkerIds().length})</span>
+                              <span class="font-mono text-[10px]">
+                                {archivedOpen() ? "−" : "+"}
+                              </span>
+                            </button>
+                            <Show when={archivedOpen()}>
+                              <div class="mt-1 space-y-1">
+                                <For each={archivedWorkerIds()}>
+                                  {(threadId) => {
+                                    const item = () => treeItemById().get(threadId);
+                                    const selected = () =>
+                                      isActive() &&
+                                      props.selectedArenaId === null &&
+                                      props.selectedThreadId === threadId;
+                                    return (
+                                      <button
+                                        type="button"
+                                        data-archived-worker={threadId}
+                                        onClick={() =>
+                                          props.onSelectProjectThread(projectId, threadId)
+                                        }
+                                        class={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-[11.5px] transition-colors ${
+                                          selected()
+                                            ? "bg-zinc-800/80 text-zinc-100 ring-1 ring-zinc-700/80"
+                                            : "text-zinc-400 hover:bg-zinc-900/80 hover:text-zinc-200"
+                                        }`}
+                                      >
+                                        <span class="truncate">{item()?.title ?? ""}</span>
+                                        <EngineBadge
+                                          engine={item()?.preferredEngine ?? "codex"}
+                                          compact
+                                        />
+                                      </button>
+                                    );
+                                  }}
+                                </For>
+                              </div>
+                            </Show>
+                          </div>
+                        </Show>
+                      </div>
+                    </div>
+                  </Show>
+                </section>
+              );
+            }}
+          </For>
         </div>
 
         {/* Arenas Section */}
@@ -675,9 +1238,9 @@ export function LeftSidebar(props: LeftSidebarProps) {
       </div>
 
       {/* Footer Hints */}
-      <div class="border-t border-zinc-800/80 px-3 py-2 text-[10.5px] text-zinc-500 flex items-center justify-between">
-        <span>ACP Phase 4</span>
-        <span class="font-mono text-zinc-600">Claude · Codex · Agy · Grok</span>
+      <div class="flex items-center justify-between gap-2 border-t border-zinc-800/80 px-3 py-2 text-[10px] text-zinc-500">
+        <span class="whitespace-nowrap">ACP Phase 4</span>
+        <span class="whitespace-nowrap font-mono text-zinc-600">Claude · Codex · Agy · Grok</span>
       </div>
     </aside>
   );

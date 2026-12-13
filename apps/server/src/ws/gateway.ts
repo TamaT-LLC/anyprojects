@@ -3,6 +3,7 @@ import type { AddressInfo } from "node:net";
 import type {
   ClientCommandPayload,
   ClientFrame,
+  Project,
   ProjectionOp,
   SafeModeState,
   ServerFrame,
@@ -735,6 +736,37 @@ export class WsGateway {
         }
       }
     }
+
+    const summaryThreadIds = new Set<string>();
+    const upsertedProjects = new Map<string, Project>();
+    for (const op of ops) {
+      if (op.op === "thread.upserted") {
+        summaryThreadIds.add(op.thread.id);
+      } else if (op.op === "permission.upserted") {
+        summaryThreadIds.add(op.permission.threadId);
+      } else if (op.op === "conflicts.updated") {
+        summaryThreadIds.add(op.threadId);
+      } else if (op.op === "project.upserted") {
+        upsertedProjects.set(op.project.id, op.project);
+      }
+    }
+
+    if (summaryThreadIds.size > 0 || upsertedProjects.size > 0) {
+      const summaries = this.mainDb.readThreadSummariesByIds(Array.from(summaryThreadIds));
+      const projects = Array.from(upsertedProjects.values());
+      if (summaries.length > 0 || projects.length > 0) {
+        const frame: ServerFrame = {
+          t: "threadSummaries",
+          summaries,
+          ...(projects.length > 0 ? { projects } : {}),
+        };
+        for (const client of this.clients.values()) {
+          if (client.subscribed && client.ws.readyState === WebSocket.OPEN) {
+            this.sendFrame(client.ws, frame);
+          }
+        }
+      }
+    }
   }
 
   private handleClientRawMessage(client: ClientSubscriptionState, raw: WebSocket.RawData): void {
@@ -834,6 +866,18 @@ export class WsGateway {
             });
             client.sentOff.set(entry.messageId, entry.text.length);
           }
+        }
+
+        // Complement reconnect delta catch-up with fresh cross-project summaries & projects
+        // without altering per-project seq cursors.
+        const summaries = Object.values(this.mainDb.readAllThreadSummaries());
+        const projects = Object.values(this.commandQueue.getState().projects);
+        if (summaries.length > 0 || projects.length > 0) {
+          this.sendFrame(client.ws, {
+            t: "threadSummaries",
+            summaries,
+            ...(projects.length > 0 ? { projects } : {}),
+          });
         }
         return;
       }

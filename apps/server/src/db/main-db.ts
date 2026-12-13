@@ -20,6 +20,7 @@ import type {
   Permission,
   Project,
   ProjectRepository,
+  ProjectThreadSummary,
   PullRequestInfo,
   SafeModeState,
   SharedContextAuthorRole,
@@ -1532,11 +1533,14 @@ export class MainDb {
       failoverSuggestions[suggestion.id] = suggestion;
     }
 
+    const threadSummaries = this.readAllThreadSummaries();
+
     const state: WorkspaceProjectionSnapshot = {
       projectId,
       projects,
       repositories,
       threads,
+      threadSummaries,
       turns,
       permissions,
       timeline,
@@ -1556,6 +1560,72 @@ export class MainDb {
     };
 
     return { seq, state };
+  }
+
+  private mapRawThreadSummaries(
+    rows: readonly RawThreadRow[],
+    pendingCounts: ReadonlyMap<string, number>,
+  ): ProjectThreadSummary[] {
+    const out: ProjectThreadSummary[] = [];
+    for (const row of rows) {
+      const mapped = mapThread(row);
+      out.push({
+        id: mapped.id,
+        projectId: mapped.projectId,
+        role: mapped.role,
+        origin: mapped.origin,
+        title: mapped.title,
+        preferredEngine: mapped.preferredEngine,
+        status: mapped.status,
+        ...(mapped.readOnly ? { readOnly: true } : {}),
+        remindAt: mapped.remindAt,
+        pendingPermissionCount: pendingCounts.get(mapped.id) ?? 0,
+        conflictCount: mapped.conflictThreadIds.length,
+        updatedAt: mapped.updatedAt,
+      });
+    }
+    return out;
+  }
+
+  readAllThreadSummaries(): Record<string, ProjectThreadSummary> {
+    const threadRows = this.reader
+      .prepare(`SELECT * FROM threads ORDER BY created_at ASC`)
+      .all() as RawThreadRow[];
+    const permRows = this.reader
+      .prepare(
+        `SELECT thread_id, COUNT(*) AS cnt FROM permissions WHERE status = 'pending' GROUP BY thread_id`,
+      )
+      .all() as Array<{ thread_id: string; cnt: number }>;
+    const pendingCounts = new Map<string, number>();
+    for (const row of permRows) {
+      pendingCounts.set(row.thread_id, row.cnt);
+    }
+    const out: Record<string, ProjectThreadSummary> = {};
+    for (const summary of this.mapRawThreadSummaries(threadRows, pendingCounts)) {
+      out[summary.id] = summary;
+    }
+    return out;
+  }
+
+  readThreadSummariesByIds(threadIds: readonly string[]): ProjectThreadSummary[] {
+    const uniqueIds = Array.from(new Set(threadIds.filter((id) => id.length > 0)));
+    if (uniqueIds.length === 0) {
+      return [];
+    }
+    const placeholders = uniqueIds.map(() => "?").join(", ");
+    const threadRows = this.reader
+      .prepare(`SELECT * FROM threads WHERE id IN (${placeholders}) ORDER BY created_at ASC`)
+      .all(...uniqueIds) as RawThreadRow[];
+    const permRows = this.reader
+      .prepare(
+        `SELECT thread_id, COUNT(*) AS cnt FROM permissions WHERE thread_id IN (${placeholders}) AND status = 'pending' GROUP BY thread_id`,
+      )
+      .all(...uniqueIds) as Array<{ thread_id: string; cnt: number }>;
+    const pendingCounts = new Map<string, number>();
+    for (const row of permRows) {
+      pendingCounts.set(row.thread_id, row.cnt);
+    }
+    return this.mapRawThreadSummaries(threadRows, pendingCounts);
   }
 
   putBlob(

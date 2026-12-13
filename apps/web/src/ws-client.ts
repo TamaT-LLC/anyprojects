@@ -91,7 +91,8 @@ function isServerFrame(value: unknown): value is ServerFrame {
     t === "stream.reset" ||
     t === "body" ||
     t === "command.ack" ||
-    t === "command.error"
+    t === "command.error" ||
+    t === "threadSummaries"
   );
 }
 

@@ -89,10 +89,15 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     : "unknown";
   const isConnected = connectionStatus === "connected";
 
+  const activeProjectNode = doc.querySelector('[data-project-node][data-active-project="true"]');
   const projectSelect = doc.querySelector(
     'select[aria-label="Active Project"]',
   ) as HTMLSelectElement | null;
-  const activeProjectId = (projectSelect?.value ?? "").trim();
+  const activeProjectId = (
+    activeProjectNode?.getAttribute("data-project-node") ??
+    projectSelect?.value ??
+    ""
+  ).trim();
   const hasActiveProject = activeProjectId.length > 0;
 
   const h1 = mainEl?.querySelector("header h1") ?? null;
