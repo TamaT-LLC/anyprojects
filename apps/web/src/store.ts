@@ -157,7 +157,7 @@ export function computeStreamAppend(
   off: number,
   chunkText: string,
 ): StreamApplyResult {
-  if (!current || current.status !== "streaming") {
+  if (current?.status !== "streaming") {
     return { action: "noop" };
   }
   const have = current.text.length;
@@ -616,7 +616,7 @@ export function createWorkspaceStore(
           continue;
         }
         const existing = state.items[mid];
-        if (!existing || existing.kind !== "message" || existing.status !== "streaming") {
+        if (existing?.kind !== "message" || existing.status !== "streaming") {
           continue;
         }
         appendMessageText(mid, bufferedText);
@@ -698,7 +698,7 @@ export function createWorkspaceStore(
       case "message.completed": {
         confirmedMessageIds.add(op.id);
         const existing = state.items[op.id];
-        if (!existing || existing.kind !== "message") {
+        if (existing?.kind !== "message") {
           callbacks.requestBody(op.id);
           break;
         }
@@ -1180,7 +1180,7 @@ export function createWorkspaceStore(
 
   function onStream(frame: Extract<ServerFrame, { t: "stream" }>): OnStreamResult {
     const existing = state.items[frame.mid];
-    if (!existing || existing.kind !== "message" || existing.status !== "streaming") {
+    if (existing?.kind !== "message" || existing.status !== "streaming") {
       return { action: "noop" };
     }
 
@@ -1225,7 +1225,7 @@ export function createWorkspaceStore(
   function onStreamReset(frame: Extract<ServerFrame, { t: "stream.reset" }>): void {
     hiddenStreamBuffer.delete(frame.mid);
     const existing = state.items[frame.mid];
-    if (!existing || existing.kind !== "message" || existing.status !== "streaming") {
+    if (existing?.kind !== "message" || existing.status !== "streaming") {
       return;
     }
     if (existing.text !== frame.text) {
@@ -1236,7 +1236,7 @@ export function createWorkspaceStore(
   function onBody(frame: Extract<ServerFrame, { t: "body" }>): void {
     hiddenStreamBuffer.delete(frame.mid);
     const existing = state.items[frame.mid];
-    if (!existing || existing.kind !== "message") {
+    if (existing?.kind !== "message") {
       return;
     }
     if (existing.text !== frame.text) {

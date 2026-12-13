@@ -293,7 +293,7 @@ function parseSlice(
   let sealCount = 0;
   for (let i = 0; i < blocks.length; i++) {
     const blk = blocks[i];
-    if (blk && blk.closed) {
+    if (blk?.closed) {
       sealCount = i + 1;
     } else {
       break;

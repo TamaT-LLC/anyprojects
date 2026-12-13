@@ -1603,6 +1603,7 @@ describe("GitWorktreeService", () => {
       slug: "cross",
       baseBranch: "main",
     });
+    expect(existsSync(wtA.worktreePath)).toBe(true);
     await expect(
       worktrees.createWorktree({
         repoPath: repoB,
