@@ -19,6 +19,7 @@ import type {
   WorkerFinishStatus,
 } from "./domain.js";
 import type { EngineErrorKind, EngineId } from "./engines.js";
+import type { RoutingPreset, WorkerRoutingMetadata } from "./routing.js";
 
 export interface CreateProjectCommand {
   readonly type: "CreateProject";
@@ -317,6 +318,7 @@ export interface SpawnWorkerFromMcpCommand {
   readonly taskTitle: string;
   readonly prompt: string;
   readonly promptHash: string;
+  readonly dedupIntentKey?: string;
   readonly engine?: EngineId;
   readonly model?: string | null;
   readonly effort?: string | null;
@@ -324,6 +326,9 @@ export interface SpawnWorkerFromMcpCommand {
   readonly origin?: ThreadOrigin;
   readonly arenaGroupId?: string | null;
   readonly permissionId?: string;
+  readonly readOnly?: boolean;
+  readonly requiresDetachedWorktree?: boolean;
+  readonly routing?: WorkerRoutingMetadata | null;
 }
 
 export interface RecordWorkerFinishedCommand {
@@ -551,6 +556,8 @@ export interface UpdateProjectSettingsCommand {
   readonly worktreeSetupScript?: string | null;
   readonly maxConcurrentWorkers?: number;
   readonly maxAutonomousTurns?: number;
+  readonly routingPreset?: RoutingPreset;
+  readonly requireIndependentReview?: boolean;
 }
 
 export type Command =
@@ -788,4 +795,6 @@ export type ClientCommandPayload =
       readonly worktreeSetupScript?: string | null;
       readonly maxConcurrentWorkers?: number;
       readonly maxAutonomousTurns?: number;
+      readonly routingPreset?: RoutingPreset;
+      readonly requireIndependentReview?: boolean;
     };

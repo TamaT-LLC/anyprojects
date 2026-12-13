@@ -82,6 +82,7 @@ interface SessionHandle {
   readonly threadId: string;
   readonly engine: EngineId;
   model: string | null;
+  persistedModel: string | null;
   effort: string | null;
   readonly cwd: string;
   readonly client: AcpSessionClient;
@@ -359,6 +360,35 @@ async function runReadOnlyGit(cwd: string, args: readonly string[]): Promise<str
   } catch {
     return null;
   }
+}
+
+export function resolveAppliedRuntimeConfig(
+  switchRes: {
+    readonly applied: boolean;
+    readonly requiresRespawn: boolean;
+    readonly appliedModel?: boolean;
+    readonly appliedEffort?: boolean;
+  },
+  desiredModel: string | null,
+  desiredEffort: string | null,
+  fallbackModel: string | null,
+  fallbackEffort: string | null,
+): { readonly model: string | null; readonly effort: string | null } {
+  const canInferFromApplied = switchRes.applied && !switchRes.requiresRespawn;
+  const modelApplied =
+    desiredModel === null
+      ? false
+      : switchRes.appliedModel === true ||
+        (canInferFromApplied && switchRes.appliedModel !== false);
+  const effortApplied =
+    desiredEffort === null
+      ? false
+      : switchRes.appliedEffort === true ||
+        (canInferFromApplied && switchRes.appliedEffort !== false);
+  return {
+    model: modelApplied ? desiredModel : fallbackModel,
+    effort: effortApplied ? desiredEffort : fallbackEffort,
+  };
 }
 
 function conflictsEqual(
@@ -2026,18 +2056,29 @@ export class SessionManager {
       readonly outcome: "ready" | "aborted" | "failed" | "fallback";
     }> => {
       try {
-        const created = await this.gitWorktree.createWorktree({
-          repoPath: repo.rootPath,
-          repoId: repo.id,
-          worktreesRoot: this.worktreesRoot,
-          projectId: request.projectId,
-          threadId: request.workerThreadId,
-          slug: worker.title || "worker",
-          baseBranch: request.baseBranch ?? repo.defaultBaseBranch,
-          ...(request.baseRemoteRef ? { baseRemoteRef: request.baseRemoteRef } : {}),
-          ...(request.fromCommit ? { fromCommit: request.fromCommit } : {}),
-          ...(project?.worktreeSetupScript ? { setupScript: project.worktreeSetupScript } : {}),
-        });
+        const baseBranch = request.baseBranch ?? repo.defaultBaseBranch;
+        const created = worker.requiresDetachedWorktree
+          ? await this.gitWorktree.createDetachedReadOnlyWorktree({
+              repoPath: repo.rootPath,
+              repoId: repo.id,
+              worktreesRoot: this.worktreesRoot,
+              projectId: request.projectId,
+              threadId: request.workerThreadId,
+              baseBranch,
+              ...(request.fromCommit ? { fromCommit: request.fromCommit } : {}),
+            })
+          : await this.gitWorktree.createWorktree({
+              repoPath: repo.rootPath,
+              repoId: repo.id,
+              worktreesRoot: this.worktreesRoot,
+              projectId: request.projectId,
+              threadId: request.workerThreadId,
+              slug: worker.title || "worker",
+              baseBranch,
+              ...(request.baseRemoteRef ? { baseRemoteRef: request.baseRemoteRef } : {}),
+              ...(request.fromCommit ? { fromCommit: request.fromCommit } : {}),
+              ...(project?.worktreeSetupScript ? { setupScript: project.worktreeSetupScript } : {}),
+            });
 
         const latestState = this.commandQueue.getState();
         const latestWorker = latestState.threads[request.workerThreadId];
@@ -2075,7 +2116,9 @@ export class SessionManager {
           worktreePath: created.worktreePath,
           branchName: created.branchName,
           baseBranch: created.baseBranch,
-          ...(created.baseRemoteRef ? { baseRemoteRef: created.baseRemoteRef } : {}),
+          ...("baseRemoteRef" in created && created.baseRemoteRef
+            ? { baseRemoteRef: created.baseRemoteRef }
+            : {}),
           baseCommit: created.baseCommit,
         };
         await this.commandQueue.enqueue({
@@ -2086,7 +2129,11 @@ export class SessionManager {
             worktree,
           },
         });
-        if (created.setupExitCode !== undefined && created.setupExitCode !== 0) {
+        if (
+          "setupExitCode" in created &&
+          created.setupExitCode !== undefined &&
+          created.setupExitCode !== 0
+        ) {
           await this.notifySetupScriptFailure(
             request.projectId,
             request.workerThreadId,
@@ -4133,7 +4180,14 @@ export class SessionManager {
     if (existing && !existing.client.isClosed()) {
       if (existing.engine === engine) {
         const configChanged = existing.model !== desiredModel || existing.effort !== desiredEffort;
+        const modelPersistencePending = existing.persistedModel !== existing.model;
         if (!configChanged) {
+          if (modelPersistencePending) {
+            this.mainDb.updateEngineSessionSync(existing.engineSessionId, {
+              model: existing.model,
+            });
+            existing.persistedModel = existing.model;
+          }
           return existing;
         }
 
@@ -4145,8 +4199,21 @@ export class SessionManager {
             timeoutMs: this.initTimeoutMs,
           });
           if (switchRes.applied && !switchRes.requiresRespawn) {
-            existing.model = desiredModel;
-            existing.effort = desiredEffort;
+            const appliedConfig = resolveAppliedRuntimeConfig(
+              switchRes,
+              desiredModel,
+              desiredEffort,
+              existing.model,
+              existing.effort,
+            );
+            existing.model = appliedConfig.model;
+            existing.effort = appliedConfig.effort;
+            if (existing.persistedModel !== appliedConfig.model) {
+              this.mainDb.updateEngineSessionSync(existing.engineSessionId, {
+                model: appliedConfig.model,
+              });
+              existing.persistedModel = appliedConfig.model;
+            }
             return existing;
           }
         }
@@ -4248,21 +4315,45 @@ export class SessionManager {
             persistedDbRow = { ...latestDbSession, acpSessionId: loadRes.sessionId };
           }
 
+          let appliedModel: string | null =
+            caps.modelSwitch === "spawn-arg" ? desiredModel : (persistedDbRow.model ?? null);
+          let appliedEffort: string | null =
+            caps.modelSwitch === "spawn-arg" ? desiredEffort : null;
           if (caps.modelSwitch === "runtime" && (desiredModel || desiredEffort)) {
-            await client
+            const switchRes = await client
               .setModelAndEffort({
                 model: desiredModel,
                 effort: desiredEffort,
                 timeoutMs: this.initTimeoutMs,
               })
-              .catch(() => undefined);
+              .catch(() => ({ applied: false, requiresRespawn: false }));
+            const resolved = resolveAppliedRuntimeConfig(
+              switchRes,
+              desiredModel,
+              desiredEffort,
+              appliedModel,
+              appliedEffort,
+            );
+            appliedModel = resolved.model;
+            appliedEffort = resolved.effort;
+            if (appliedModel !== (persistedDbRow.model ?? null)) {
+              try {
+                this.mainDb.updateEngineSessionSync(persistedDbRow.id, {
+                  model: appliedModel,
+                });
+                persistedDbRow = { ...persistedDbRow, model: appliedModel };
+              } catch {
+                // Keep persistedDbRow.model untouched so SessionHandle.persistedModel !== SessionHandle.model
+                // retries persistence on the next turn without wrongly expiring the loaded session.
+              }
+            }
           }
 
           return this.registerSessionHandle({
             threadId,
             engine,
-            model: desiredModel,
-            effort: desiredEffort,
+            model: appliedModel,
+            effort: appliedEffort,
             cwd,
             client,
             caps,
@@ -4337,10 +4428,15 @@ export class SessionManager {
                   timeoutMs: this.initTimeoutMs,
                 })
                 .catch(() => ({ applied: false, requiresRespawn: false }));
-              if (switchRes.applied && !switchRes.requiresRespawn) {
-                appliedModel = desiredModel;
-                appliedEffort = desiredEffort;
-              }
+              const resolved = resolveAppliedRuntimeConfig(
+                switchRes,
+                desiredModel,
+                desiredEffort,
+                appliedModel,
+                appliedEffort,
+              );
+              appliedModel = resolved.model;
+              appliedEffort = resolved.effort;
             }
             const generation = this.mainDb.getNextEngineSessionGeneration(threadId);
             const engineSessionId = this.nextId();
@@ -4348,6 +4444,7 @@ export class SessionManager {
               id: engineSessionId,
               threadId,
               engine,
+              model: appliedModel,
               acpSessionId: loadRes.returnedSessionId,
               generation,
               syncedThroughSeq:
@@ -4398,14 +4495,25 @@ export class SessionManager {
         timeoutMs: this.initTimeoutMs,
       });
 
+      let appliedModel: string | null = caps.modelSwitch === "spawn-arg" ? desiredModel : null;
+      let appliedEffort: string | null = caps.modelSwitch === "spawn-arg" ? desiredEffort : null;
       if (caps.modelSwitch === "runtime" && (desiredModel || desiredEffort)) {
-        await client
+        const switchRes = await client
           .setModelAndEffort({
             model: desiredModel,
             effort: desiredEffort,
             timeoutMs: this.initTimeoutMs,
           })
-          .catch(() => undefined);
+          .catch(() => ({ applied: false, requiresRespawn: false }));
+        const resolved = resolveAppliedRuntimeConfig(
+          switchRes,
+          desiredModel,
+          desiredEffort,
+          appliedModel,
+          appliedEffort,
+        );
+        appliedModel = resolved.model;
+        appliedEffort = resolved.effort;
       }
 
       const priorMessageCount = this.mainDb.listMessagesForThread(threadId).length;
@@ -4434,6 +4542,7 @@ export class SessionManager {
           id: engineSessionId,
           threadId,
           engine,
+          model: appliedModel,
           acpSessionId: newSessRes.sessionId,
           generation,
           syncedThroughSeq: latestDbSession?.syncedThroughSeq ?? 0,
@@ -4448,8 +4557,8 @@ export class SessionManager {
       return this.registerSessionHandle({
         threadId,
         engine,
-        model: desiredModel,
-        effort: desiredEffort,
+        model: appliedModel,
+        effort: appliedEffort,
         cwd,
         client,
         caps,
@@ -4580,6 +4689,7 @@ export class SessionManager {
       threadId,
       engine,
       model,
+      persistedModel: dbRow.model ?? null,
       effort,
       cwd,
       client,

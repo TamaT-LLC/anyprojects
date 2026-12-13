@@ -192,6 +192,7 @@ function clonePrsRecord(
 function cloneThread(v: Thread): Thread {
   return {
     ...v,
+    ...(v.usedFamilies !== undefined ? { usedFamilies: [...v.usedFamilies] } : {}),
     conflictThreadIds: [...v.conflictThreadIds],
     ...(v.conflictDetails !== undefined
       ? { conflictDetails: cloneConflictList(v.conflictDetails) }

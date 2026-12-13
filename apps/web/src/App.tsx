@@ -508,6 +508,10 @@ export function App() {
       ...(input.worktreeSetupScript !== undefined
         ? { worktreeSetupScript: input.worktreeSetupScript }
         : {}),
+      ...(input.routingPreset !== undefined ? { routingPreset: input.routingPreset } : {}),
+      ...(input.requireIndependentReview !== undefined
+        ? { requireIndependentReview: input.requireIndependentReview }
+        : {}),
     });
   };
 

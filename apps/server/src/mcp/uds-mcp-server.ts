@@ -2,18 +2,25 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, rm } from "node:fs/promises";
 import { createServer as createNetServer, type Server as NetServer, type Socket } from "node:net";
-import type {
-  EngineId,
-  InboxNotificationPointer,
-  McpUdsRequest,
-  McpUdsResponse,
-  SharedContextDocName,
-  SharedContextEntryDocName,
-  SharedContextProposalTargetDoc,
-  ThreadRole,
-  ThreadStatus,
-  TrustLevel,
-  WorkerFinishStatus,
+import {
+  type EngineId,
+  type InboxNotificationPointer,
+  inferModelFamily,
+  isAvailabilityErrorKind,
+  type McpUdsRequest,
+  type McpUdsResponse,
+  type ModelFamily,
+  type RetryLineageInfo,
+  resolveWorkerRoute,
+  type SharedContextDocName,
+  type SharedContextEntryDocName,
+  type SharedContextProposalTargetDoc,
+  type ThreadRole,
+  type ThreadStatus,
+  type TrustLevel,
+  type WorkerFinishStatus,
+  type WorkerIntentRole,
+  type WorkerWorkClass,
 } from "@anyprojects/contracts";
 import {
   ANYPROJECTS_MCP_PROTOCOL_VERSION,
@@ -27,6 +34,7 @@ import { ulid } from "ulid";
 import type { MainDb } from "../db/main-db.js";
 import { type GitWorktreeService, normalizeBranchName } from "../git/worktree.js";
 import {
+  buildNormalizedSpawnIntentKey,
   buildSpawnDedupKey,
   isTurnActive,
   OrchestratorError,
@@ -42,6 +50,8 @@ const JSONRPC_FORBIDDEN = -32004;
 const JSONRPC_INTERNAL_ERROR = -32603;
 
 const VALID_ENGINES = new Set<EngineId>(["claude", "codex", "antigravity", "grok"]);
+const VALID_WORKER_INTENT_ROLES = new Set<WorkerIntentRole>(["implement", "review", "explore"]);
+const VALID_WORK_CLASSES = new Set<WorkerWorkClass>(["standard", "high_repair_cost", "visual"]);
 const VALID_CONTEXT_DOCS = new Set<SharedContextDocName>([
   "goal",
   "architecture",
@@ -91,6 +101,9 @@ export interface UdsMcpServerOptions {
     status: WorkerFinishStatus,
   ) => void;
   readonly onWorkerPendingLaunch?: (request: PendingWorkerLaunchRequest) => void;
+  readonly installedEngines?:
+    | Partial<Record<EngineId, boolean>>
+    | (() => Partial<Record<EngineId, boolean>>);
   readonly nextId?: () => string;
   readonly now?: () => number;
 }
@@ -155,6 +168,7 @@ export class UdsMcpServer {
     | ((workerThreadId: string, turnId: string | null, status: WorkerFinishStatus) => void)
     | undefined;
   private onWorkerPendingLaunch: ((request: PendingWorkerLaunchRequest) => void) | undefined;
+  private readonly installedEnginesProvider: (() => Partial<Record<EngineId, boolean>>) | undefined;
   private readonly nextId: () => string;
   private readonly now: () => number;
 
@@ -172,6 +186,13 @@ export class UdsMcpServer {
     this.getPendingNotificationsOverride = options.getPendingNotifications;
     this.onWorkerFinishCalled = options.onWorkerFinishCalled;
     this.onWorkerPendingLaunch = options.onWorkerPendingLaunch;
+    const optInstalled = options.installedEngines;
+    this.installedEnginesProvider =
+      typeof optInstalled === "function"
+        ? optInstalled
+        : optInstalled !== undefined
+          ? () => optInstalled
+          : undefined;
     this.nextId = options.nextId ?? (() => ulid());
     this.now = options.now ?? (() => Date.now());
   }
@@ -596,15 +617,136 @@ export class UdsMcpServer {
     return activeTurn?.id ?? `mcp-turn-${this.nextId()}`;
   }
 
+  private autoBindReviewTarget(projectId: string, baseBranch: string | null): string | undefined {
+    if (!baseBranch) {
+      return undefined;
+    }
+    const normalized = normalizeBranchName(baseBranch);
+    if (!normalized) {
+      return undefined;
+    }
+    const state = this.commandQueue.getState();
+    for (const wt of this.mainDb.listThreadWorktrees()) {
+      if (!wt.branchName) {
+        continue;
+      }
+      const owner = state.threads[wt.threadId];
+      if (
+        owner &&
+        owner.projectId === projectId &&
+        normalizeBranchName(wt.branchName) === normalized
+      ) {
+        return owner.id;
+      }
+    }
+    return undefined;
+  }
+
+  private collectAuthorFamilies(projectId: string, targetThreadId: string): ModelFamily[] {
+    const state = this.commandQueue.getState();
+    const target = state.threads[targetThreadId];
+    if (!target || target.projectId !== projectId) {
+      throw new OrchestratorError(
+        "NOT_FOUND",
+        `reviewOf thread "${targetThreadId}" not found in project ${projectId}`,
+      );
+    }
+    const families = new Set<ModelFamily>(target.usedFamilies ?? []);
+    families.add(inferModelFamily(target.preferredEngine, target.preferredModel));
+    if (target.routing) {
+      families.add(target.routing.family);
+    }
+    for (const session of this.mainDb.listEngineSessions(targetThreadId)) {
+      families.add(inferModelFamily(session.engine, session.model ?? null));
+    }
+    return Array.from(families);
+  }
+
+  private collectRetryLineage(projectId: string, retryOfThreadId: string): RetryLineageInfo {
+    const state = this.commandQueue.getState();
+    const prevThread = state.threads[retryOfThreadId];
+    if (!prevThread || prevThread.projectId !== projectId) {
+      throw new OrchestratorError(
+        "NOT_FOUND",
+        `retryOf thread "${retryOfThreadId}" not found in project ${projectId}`,
+      );
+    }
+    const turns = Object.values(state.turns)
+      .filter((t) => t.threadId === retryOfThreadId)
+      .sort((a, b) => {
+        if (a.ordinal !== undefined && b.ordinal !== undefined && a.ordinal !== b.ordinal) {
+          return b.ordinal - a.ordinal;
+        }
+        if (a.ordinal !== undefined && b.ordinal === undefined) {
+          return -1;
+        }
+        if (a.ordinal === undefined && b.ordinal !== undefined) {
+          return 1;
+        }
+        if (b.startedAt !== a.startedAt) {
+          return b.startedAt - a.startedAt;
+        }
+        return b.id.localeCompare(a.id);
+      });
+    const latestTurn = turns[0];
+    let failureKind: RetryLineageInfo["failureKind"] = "none";
+    if (latestTurn?.status === "failed") {
+      failureKind = isAvailabilityErrorKind(latestTurn.errorKind) ? "availability" : "quality";
+    } else if (prevThread.status === "failed" || prevThread.status === "blocked") {
+      failureKind = "quality";
+    }
+    return {
+      threadId: retryOfThreadId,
+      heldSlot: prevThread.routing?.slot ?? null,
+      failureKind,
+    };
+  }
+
   private async handleSpawnWorker(
     grant: CapabilityTokenGrant,
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
     const taskTitle = requireNonEmptyString(args, "taskTitle");
     const prompt = requireNonEmptyString(args, "prompt");
-    const rawEngine = optionalString(args, "engine");
-    const model = optionalString(args, "model") ?? null;
-    const effort = optionalString(args, "effort") ?? null;
+    if (args.engine !== undefined || args.model !== undefined || args.effort !== undefined) {
+      throw new Error(
+        'Direct "engine", "model", and "effort" overrides are removed from spawn_worker; declare "role", "workClass", or explicit "profile" instead',
+      );
+    }
+
+    const rawRole = optionalString(args, "role") ?? "implement";
+    if (!VALID_WORKER_INTENT_ROLES.has(rawRole as WorkerIntentRole)) {
+      throw new Error(`Invalid argument "role": "${rawRole}"`);
+    }
+    const role = rawRole as WorkerIntentRole;
+
+    const rawWorkClass = optionalString(args, "workClass");
+    let workClass: WorkerWorkClass = "standard";
+    if (rawWorkClass !== undefined) {
+      if (!VALID_WORK_CLASSES.has(rawWorkClass as WorkerWorkClass)) {
+        throw new Error(`Invalid argument "workClass": "${rawWorkClass}"`);
+      }
+      workClass = rawWorkClass as WorkerWorkClass;
+    }
+    if (role !== "implement" && workClass !== "standard") {
+      throw new Error('Argument "workClass" is only valid when role="implement"');
+    }
+
+    const workClassReason = optionalString(args, "workClassReason")?.trim() ?? null;
+    if (workClass !== "standard" && (!workClassReason || workClassReason.length === 0)) {
+      throw new Error(`Argument "workClassReason" is required when workClass="${workClass}"`);
+    }
+
+    const rawTargetPaths = args.targetPaths;
+    let targetPaths: string[] | undefined;
+    if (rawTargetPaths !== undefined && rawTargetPaths !== null) {
+      if (!Array.isArray(rawTargetPaths) || rawTargetPaths.some((p) => typeof p !== "string")) {
+        throw new Error('Invalid argument "targetPaths": expected string[]');
+      }
+      targetPaths = rawTargetPaths.map((p) => p.trim()).filter((p) => p.length > 0);
+    }
+
+    const profileId = optionalString(args, "profile")?.trim() || null;
     const rawBaseBranch = optionalString(args, "baseBranch") ?? null;
     const baseBranch = rawBaseBranch !== null ? rawBaseBranch.trim() : null;
     if (
@@ -614,90 +756,201 @@ export class UdsMcpServer {
       throw new Error('Invalid argument "baseBranch": expected non-empty branch name');
     }
 
-    let engine: EngineId | undefined;
-    if (rawEngine !== undefined) {
-      if (!VALID_ENGINES.has(rawEngine as EngineId)) {
-        throw new Error(`Invalid engine "${rawEngine}"`);
-      }
-      engine = rawEngine as EngineId;
+    const requestedReviewOf = optionalString(args, "reviewOf")?.trim() || null;
+    const retryOfThreadId = optionalString(args, "retryOf")?.trim() || null;
+
+    const stateSnapshot = this.commandQueue.getState();
+    const project = stateSnapshot.projects[grant.projectId];
+    if (!project) {
+      throw new OrchestratorError("NOT_FOUND", `Project ${grant.projectId} not found`);
     }
 
     const coordinatorTurnId = this.resolveCoordinatorTurnId(grant);
     const promptHash = sha256Hex(prompt);
-    const dedupKey = buildSpawnDedupKey(grant.projectId, coordinatorTurnId, taskTitle, promptHash);
+    const dedupIntentKey = buildNormalizedSpawnIntentKey({
+      role,
+      workClass,
+      workClassReason,
+      ...(targetPaths ? { targetPaths } : {}),
+      profileId,
+      baseBranch: baseBranch ? normalizeBranchName(baseBranch) : null,
+      reviewOfThreadId: requestedReviewOf,
+      retryOfThreadId,
+    });
+    const dedupKey = buildSpawnDedupKey(
+      grant.projectId,
+      coordinatorTurnId,
+      taskTitle,
+      promptHash,
+      dedupIntentKey,
+    );
 
-    const existingBefore = this.commandQueue.getState().spawnDedupKeys[dedupKey];
-    if (existingBefore) {
+    const formatExistingWorker = (
+      existingBefore: NonNullable<(typeof stateSnapshot.spawnDedupKeys)[string]>,
+      snap: typeof stateSnapshot,
+    ) => {
+      const existingThread = snap.threads[existingBefore.workerThreadId];
       return {
         workerThreadId: existingBefore.workerThreadId,
         taskId: existingBefore.taskId,
         status: existingBefore.status,
         deduplicated: true,
+        readOnly: existingThread?.readOnly === true,
         ...(existingBefore.permissionId ? { permissionId: existingBefore.permissionId } : {}),
+        ...(existingThread?.routing ? { routing: existingThread.routing } : {}),
       };
+    };
+
+    const existingBefore = stateSnapshot.spawnDedupKeys[dedupKey];
+    if (existingBefore) {
+      return formatExistingWorker(existingBefore, stateSnapshot);
     }
 
+    const maxAttempts = 3;
+    let latestResult: Awaited<ReturnType<CommandQueue["enqueue"]>> | undefined;
+    let resolvedReadOnly = role === "review" || role === "explore";
+    let resolvedRouting: ReturnType<typeof resolveWorkerRoute> | null = null;
     const workerThreadId = this.nextId();
     const taskId = this.nextId();
     const initialTurnId = this.nextId();
     const initialUserMessageId = this.nextId();
     const permissionId = this.nextId();
-
     const createdAt = this.now();
-    const result = await this.commandQueue.enqueue({
-      source: "external",
-      command: {
-        type: "SpawnWorkerFromMcp",
-        projectId: grant.projectId,
-        coordinatorThreadId: grant.threadId,
-        coordinatorTurnId,
-        callerRole: grant.role,
-        trustLevel: grant.trustLevel,
-        workerThreadId,
-        taskId,
-        initialTurnId,
-        initialUserMessageId,
-        taskTitle,
-        prompt,
-        promptHash,
-        ...(engine !== undefined ? { engine } : {}),
-        model,
-        effort,
-        baseBranch,
-        origin: "spawned",
-        permissionId,
-      },
-      beforeCommitHook: (nextState, committedEvents) => {
-        if (committedEvents.length === 0) {
-          return;
-        }
-        const entryAfter = nextState.spawnDedupKeys[dedupKey];
-        const wId = entryAfter?.workerThreadId ?? workerThreadId;
-        const tId = entryAfter?.taskId ?? taskId;
-        const st = entryAfter?.status ?? nextState.threads[wId]?.status ?? "running";
-        if (st === "queued" || st === "awaiting_permission") {
-          this.mainDb.upsertPendingWorkerLaunch({
-            workerThreadId: wId,
-            projectId: grant.projectId,
-            taskId: tId,
-            prompt,
-            baseBranch: baseBranch ?? null,
-            fromCommit: null,
-            reason: st === "awaiting_permission" ? "untrusted_approval" : "queued",
-            permissionId: st === "awaiting_permission" ? (entryAfter?.permissionId ?? null) : null,
-            btwMetaJson: null,
-            createdAt,
-          });
-        }
-      },
-    });
 
-    const entry = result.state.spawnDedupKeys[dedupKey];
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const currentSnapshot = attempt === 0 ? stateSnapshot : this.commandQueue.getState();
+      const currentDedup = currentSnapshot.spawnDedupKeys[dedupKey];
+      if (currentDedup) {
+        return formatExistingWorker(currentDedup, currentSnapshot);
+      }
+      const currentProject = currentSnapshot.projects[grant.projectId];
+      if (!currentProject) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${grant.projectId} not found`);
+      }
+
+      const reviewOfThreadId =
+        requestedReviewOf ??
+        (role === "review"
+          ? (this.autoBindReviewTarget(grant.projectId, baseBranch) ?? null)
+          : null);
+      const authorFamilies =
+        role === "review" && reviewOfThreadId
+          ? this.collectAuthorFamilies(grant.projectId, reviewOfThreadId)
+          : [];
+      const retryOf =
+        retryOfThreadId !== null
+          ? this.collectRetryLineage(grant.projectId, retryOfThreadId)
+          : null;
+
+      const routeResult = resolveWorkerRoute({
+        role,
+        workClass,
+        workClassReason,
+        ...(targetPaths ? { targetPaths } : {}),
+        profileId,
+        reviewOfThreadId,
+        retryOf,
+        authorFamilies,
+        preset: currentProject.routingPreset ?? "balanced",
+        defaultWorkerEngine: currentProject.defaultWorkerEngine,
+        requireIndependentReview: currentProject.requireIndependentReview ?? true,
+        engineCircuits: currentSnapshot.engineCircuits,
+        ...(this.installedEnginesProvider
+          ? { installedEngines: this.installedEnginesProvider() }
+          : {}),
+        nowMs: this.now(),
+      });
+
+      if (!routeResult.ok) {
+        throw new OrchestratorError(routeResult.code, routeResult.message, {
+          skipped: routeResult.skipped,
+          ...(routeResult.validProfiles ? { validProfiles: routeResult.validProfiles } : {}),
+        });
+      }
+
+      resolvedRouting = routeResult;
+      resolvedReadOnly = routeResult.readOnly;
+      const { routing, readOnly } = routeResult;
+
+      try {
+        latestResult = await this.commandQueue.enqueue({
+          source: "external",
+          command: {
+            type: "SpawnWorkerFromMcp",
+            projectId: grant.projectId,
+            coordinatorThreadId: grant.threadId,
+            coordinatorTurnId,
+            callerRole: grant.role,
+            trustLevel: grant.trustLevel,
+            workerThreadId,
+            taskId,
+            initialTurnId,
+            initialUserMessageId,
+            taskTitle,
+            prompt,
+            promptHash,
+            dedupIntentKey,
+            engine: routing.engine,
+            model: routing.model,
+            effort: routing.effort,
+            baseBranch,
+            origin: "spawned",
+            permissionId,
+            ...(readOnly ? { readOnly: true, requiresDetachedWorktree: true } : {}),
+            routing,
+          },
+          beforeCommitHook: (nextState, committedEvents) => {
+            if (committedEvents.length === 0) {
+              return;
+            }
+            const entryAfter = nextState.spawnDedupKeys[dedupKey];
+            const wId = entryAfter?.workerThreadId ?? workerThreadId;
+            const tId = entryAfter?.taskId ?? taskId;
+            const st = entryAfter?.status ?? nextState.threads[wId]?.status ?? "running";
+            if (st === "queued" || st === "awaiting_permission") {
+              this.mainDb.upsertPendingWorkerLaunch({
+                workerThreadId: wId,
+                projectId: grant.projectId,
+                taskId: tId,
+                prompt,
+                baseBranch: baseBranch ?? null,
+                fromCommit: null,
+                reason: st === "awaiting_permission" ? "untrusted_approval" : "queued",
+                permissionId:
+                  st === "awaiting_permission" ? (entryAfter?.permissionId ?? null) : null,
+                btwMetaJson: null,
+                createdAt,
+              });
+            }
+          },
+        });
+        break;
+      } catch (err) {
+        if (
+          err instanceof OrchestratorError &&
+          err.code === "STALE_REVIEW_AUTHOR_HISTORY" &&
+          attempt + 1 < maxAttempts
+        ) {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    if (!latestResult || !resolvedRouting?.ok) {
+      throw new OrchestratorError("NO_ROUTE", "Unable to resolve a route for spawn_worker.");
+    }
+
+    const entry = latestResult.state.spawnDedupKeys[dedupKey];
     const finalWorkerId = entry?.workerThreadId ?? workerThreadId;
     const finalTaskId = entry?.taskId ?? taskId;
-    const finalStatus = entry?.status ?? result.state.threads[finalWorkerId]?.status ?? "running";
+    const finalStatus =
+      entry?.status ?? latestResult.state.threads[finalWorkerId]?.status ?? "running";
     const finalPermId = entry?.permissionId ?? null;
-    const deduplicated = result.events.length === 0;
+    const finalThread = latestResult.state.threads[finalWorkerId];
+    const finalRouting = finalThread?.routing ?? resolvedRouting.routing;
+    const finalReadOnly = finalThread?.readOnly ?? resolvedReadOnly;
+    const deduplicated = latestResult.events.length === 0;
 
     if (!deduplicated && (finalStatus === "queued" || finalStatus === "awaiting_permission")) {
       this.onWorkerPendingLaunch?.({
@@ -716,6 +969,8 @@ export class UdsMcpServer {
       taskId: finalTaskId,
       status: finalStatus,
       deduplicated,
+      readOnly: finalReadOnly,
+      routing: finalRouting,
       ...(finalPermId ? { permissionId: finalPermId } : {}),
     };
   }

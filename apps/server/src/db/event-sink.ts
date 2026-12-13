@@ -1,15 +1,18 @@
-import type {
-  ArenaGroup,
-  BtwChipItem,
-  DomainEvent,
-  EngineId,
-  OutboxEffect,
-  Permission,
-  ProjectionOp,
-  Thread,
-  ThreadStatus,
-  ToolCallItem,
-  Turn,
+import {
+  type ArenaGroup,
+  type BtwChipItem,
+  type DomainEvent,
+  type EngineId,
+  inferModelFamily,
+  type ModelFamily,
+  type OutboxEffect,
+  type Permission,
+  type ProjectionOp,
+  type Thread,
+  type ThreadStatus,
+  type ToolCallItem,
+  type Turn,
+  type WorkerRoutingMetadata,
 } from "@anyprojects/contracts";
 import type Database from "better-sqlite3";
 import type { MainDb, StoredEventRow } from "./main-db.js";
@@ -164,6 +167,8 @@ export class EventSink {
   private readonly stmtSelectPermission: Database.Statement;
 
   private readonly stmtUpdateProjectSettings: Database.Statement;
+  private readonly stmtUpdateThreadRouting: Database.Statement;
+  private readonly stmtUpdateThreadUsedFamilies: Database.Statement;
   private readonly stmtUpdateThreadReminderScheduled: Database.Statement;
   private readonly stmtUpdateThreadReminderCancelled: Database.Statement;
   private readonly stmtUpdateThreadReminderTriggered: Database.Statement;
@@ -209,8 +214,9 @@ export class EventSink {
       `INSERT INTO projects
          (id, name, default_coordinator_engine, default_worker_engine,
           auto_failover_enabled, max_concurrent_workers, max_autonomous_turns,
-          worktree_setup_script, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          worktree_setup_script, routing_preset, require_independent_review,
+          created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtInsertRepo = w.prepare(
       `INSERT INTO project_repositories
@@ -221,10 +227,10 @@ export class EventSink {
       `INSERT INTO threads
          (id, project_id, role, origin, arena_group_id, parent_thread_id,
           fork_from_seq, title, preferred_engine, preferred_model, preferred_effort,
-          status, read_only, requires_detached_worktree, remind_at, remind_note, finish_summary, finish_next_steps,
+          status, read_only, requires_detached_worktree, routing_json, used_families_json, remind_at, remind_note, finish_summary, finish_next_steps,
           latest_checkpoint_summary, latest_checkpoint_ref, conflict_thread_ids_json,
           revision, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtUpdateThreadEngine = w.prepare(
       `UPDATE threads
@@ -382,7 +388,18 @@ export class EventSink {
     this.stmtUpdateProjectSettings = w.prepare(
       `UPDATE projects
        SET auto_failover_enabled = ?, worktree_setup_script = ?,
-           max_concurrent_workers = ?, max_autonomous_turns = ?, updated_at = ?
+           max_concurrent_workers = ?, max_autonomous_turns = ?,
+           routing_preset = ?, require_independent_review = ?, updated_at = ?
+       WHERE id = ?`,
+    );
+    this.stmtUpdateThreadRouting = w.prepare(
+      `UPDATE threads
+       SET routing_json = ?, updated_at = ?
+       WHERE id = ?`,
+    );
+    this.stmtUpdateThreadUsedFamilies = w.prepare(
+      `UPDATE threads
+       SET used_families_json = ?
        WHERE id = ?`,
     );
     this.stmtUpdateThreadReminderScheduled = w.prepare(
@@ -562,6 +579,38 @@ export class EventSink {
     } catch {
       conflictThreadIds = [];
     }
+    let routing: WorkerRoutingMetadata | null = null;
+    if (typeof row.routing_json === "string" && row.routing_json.length > 0) {
+      try {
+        const parsedRouting = JSON.parse(row.routing_json) as WorkerRoutingMetadata;
+        if (
+          parsedRouting &&
+          typeof parsedRouting === "object" &&
+          typeof parsedRouting.profileId === "string"
+        ) {
+          routing = parsedRouting;
+        }
+      } catch {
+        routing = null;
+      }
+    }
+    let usedFamilies: ModelFamily[] | null = null;
+    if (typeof row.used_families_json === "string" && row.used_families_json.length > 0) {
+      try {
+        const parsedFamilies: unknown = JSON.parse(row.used_families_json);
+        if (Array.isArray(parsedFamilies)) {
+          const valid = parsedFamilies.filter(
+            (v): v is ModelFamily =>
+              v === "anthropic" || v === "openai" || v === "google" || v === "xai",
+          );
+          if (valid.length > 0) {
+            usedFamilies = valid;
+          }
+        }
+      } catch {
+        usedFamilies = null;
+      }
+    }
     return {
       id: String(row.id),
       projectId: String(row.project_id),
@@ -579,6 +628,8 @@ export class EventSink {
       ...(Number(row.requires_detached_worktree ?? 0) !== 0
         ? { requiresDetachedWorktree: true }
         : {}),
+      ...(routing !== null ? { routing } : {}),
+      ...(usedFamilies !== null ? { usedFamilies } : {}),
       remindAt: (row.remind_at as number | null) ?? null,
       ...(row.remind_note !== undefined
         ? { remindNote: (row.remind_note as string | null) ?? null }
@@ -674,6 +725,8 @@ export class EventSink {
           project.maxConcurrentWorkers,
           project.maxAutonomousTurns,
           project.worktreeSetupScript,
+          project.routingPreset ?? "balanced",
+          project.requireIndependentReview === false ? 0 : 1,
           project.createdAt,
           project.updatedAt,
         );
@@ -699,6 +752,7 @@ export class EventSink {
       }
 
       case "ThreadEngineSwitched": {
+        const prev = this.readThreadProjection(event.payload.threadId);
         this.stmtUpdateThreadEngine.run(
           event.payload.engine,
           event.payload.model,
@@ -706,6 +760,15 @@ export class EventSink {
           event.createdAt,
           event.payload.threadId,
         );
+        if (prev) {
+          const mergedFamilies = new Set<ModelFamily>(prev.usedFamilies ?? []);
+          mergedFamilies.add(inferModelFamily(prev.preferredEngine, prev.preferredModel));
+          mergedFamilies.add(inferModelFamily(event.payload.engine, event.payload.model));
+          this.stmtUpdateThreadUsedFamilies.run(
+            JSON.stringify(Array.from(mergedFamilies)),
+            event.payload.threadId,
+          );
+        }
         const updated = this.readThreadProjection(event.payload.threadId);
         if (updated) {
           ops.push({ op: "thread.upserted", thread: updated });
@@ -1216,6 +1279,8 @@ export class EventSink {
           project.worktreeSetupScript,
           project.maxConcurrentWorkers,
           project.maxAutonomousTurns,
+          project.routingPreset ?? "balanced",
+          project.requireIndependentReview === false ? 0 : 1,
           project.updatedAt,
           project.id,
         );
@@ -1318,6 +1383,29 @@ export class EventSink {
         ops.push({ op: "failover.upserted", suggestion });
         break;
       }
+
+      case "WorkerRouted": {
+        const prev = this.readThreadProjection(event.payload.threadId);
+        this.stmtUpdateThreadRouting.run(
+          JSON.stringify(event.payload.routing),
+          event.createdAt,
+          event.payload.threadId,
+        );
+        if (prev) {
+          const mergedFamilies = new Set<ModelFamily>(prev.usedFamilies ?? []);
+          mergedFamilies.add(inferModelFamily(prev.preferredEngine, prev.preferredModel));
+          mergedFamilies.add(event.payload.routing.family);
+          this.stmtUpdateThreadUsedFamilies.run(
+            JSON.stringify(Array.from(mergedFamilies)),
+            event.payload.threadId,
+          );
+        }
+        const updated = this.readThreadProjection(event.payload.threadId);
+        if (updated) {
+          ops.push({ op: "thread.upserted", thread: updated });
+        }
+        break;
+      }
     }
   }
 
@@ -1370,6 +1458,11 @@ export class EventSink {
   }
 
   private insertThreadRow(thread: Thread): void {
+    const families = new Set<ModelFamily>(thread.usedFamilies ?? []);
+    families.add(inferModelFamily(thread.preferredEngine, thread.preferredModel));
+    if (thread.routing) {
+      families.add(thread.routing.family);
+    }
     this.stmtInsertThread.run(
       thread.id,
       thread.projectId,
@@ -1385,6 +1478,8 @@ export class EventSink {
       thread.status,
       thread.readOnly ? 1 : 0,
       thread.requiresDetachedWorktree ? 1 : 0,
+      thread.routing ? JSON.stringify(thread.routing) : null,
+      JSON.stringify(Array.from(families)),
       thread.remindAt,
       thread.remindNote ?? null,
       thread.finishSummary,

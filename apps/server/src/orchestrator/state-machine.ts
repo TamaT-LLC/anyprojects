@@ -1,36 +1,41 @@
-import type {
-  ArenaGroup,
-  BtwChipItem,
-  CircuitBreakerState,
-  Command,
-  CoordinatorInboxItem,
-  CoordinatorViolation,
-  DomainEvent,
-  EngineCircuitStatus,
-  EngineId,
-  FailoverSuggestion,
-  InboxItemKind,
-  MessageItem,
-  OutboxEffect,
-  Permission,
-  Project,
-  ProjectRepository,
-  PullRequestInfo,
-  SharedContextDoc,
-  SharedContextDocName,
-  SharedContextEntry,
-  SharedContextProposal,
-  SharedContextSection,
-  SharedContextState,
-  TaskItem,
-  Thread,
-  ThreadConflictInfo,
-  ThreadStatus,
-  ThreadWorktreeInfo,
-  ToolCallItem,
-  TrustLevel,
-  Turn,
-  TurnStatus,
+import {
+  ALL_ROUTING_PRESETS,
+  type ArenaGroup,
+  type BtwChipItem,
+  type CircuitBreakerState,
+  type Command,
+  type CoordinatorInboxItem,
+  type CoordinatorViolation,
+  type DomainEvent,
+  type EngineCircuitStatus,
+  type EngineId,
+  type FailoverSuggestion,
+  type InboxItemKind,
+  inferModelFamily,
+  type MessageItem,
+  type ModelFamily,
+  type OutboxEffect,
+  type Permission,
+  type Project,
+  type ProjectRepository,
+  type PullRequestInfo,
+  type ReviewIndependence,
+  type RoutingPreset,
+  type SharedContextDoc,
+  type SharedContextDocName,
+  type SharedContextEntry,
+  type SharedContextProposal,
+  type SharedContextSection,
+  type SharedContextState,
+  type TaskItem,
+  type Thread,
+  type ThreadConflictInfo,
+  type ThreadStatus,
+  type ThreadWorktreeInfo,
+  type ToolCallItem,
+  type TrustLevel,
+  type Turn,
+  type TurnStatus,
 } from "@anyprojects/contracts";
 
 export const ENGINE_PRIORITY_ORDER: readonly EngineId[] = [
@@ -102,7 +107,12 @@ export type OrchestratorErrorCode =
   | "INVALID_STATE"
   | "THREAD_BUSY"
   | "FORBIDDEN"
-  | "VERSION_CONFLICT";
+  | "VERSION_CONFLICT"
+  | "INVALID_PROFILE"
+  | "NO_ROUTE"
+  | "NO_INDEPENDENT_REVIEWER"
+  | "STALE_REVIEW_AUTHOR_HISTORY"
+  | "ESCALATION_EXHAUSTED";
 
 export class OrchestratorError extends Error {
   readonly code: OrchestratorErrorCode;
@@ -168,13 +178,51 @@ export function createEmptySharedContextState(): SharedContextState {
   };
 }
 
+export interface SpawnDedupIntent {
+  readonly role?: string;
+  readonly workClass?: string;
+  readonly workClassReason?: string | null;
+  readonly targetPaths?: readonly string[];
+  readonly profileId?: string | null;
+  readonly baseBranch?: string | null;
+  readonly reviewOfThreadId?: string | null;
+  readonly retryOfThreadId?: string | null;
+}
+
+export function buildNormalizedSpawnIntentKey(intent: SpawnDedupIntent): string {
+  const normalizedPaths = Array.from(
+    new Set(
+      (intent.targetPaths ?? [])
+        .map((p) =>
+          p
+            .trim()
+            .replaceAll("\\", "/")
+            .replace(/^(?:\.\/)+/, ""),
+        )
+        .filter((p) => p.length > 0),
+    ),
+  ).sort();
+  return JSON.stringify({
+    role: intent.role ?? "implement",
+    workClass: intent.workClass ?? "standard",
+    workClassReason: intent.workClassReason?.trim() || null,
+    targetPaths: normalizedPaths,
+    profileId: intent.profileId?.trim() || null,
+    baseBranch: intent.baseBranch?.trim() || null,
+    reviewOfThreadId: intent.reviewOfThreadId?.trim() || null,
+    retryOfThreadId: intent.retryOfThreadId?.trim() || null,
+  });
+}
+
 export function buildSpawnDedupKey(
   projectId: string,
   coordinatorTurnId: string,
   taskTitle: string,
   promptHash: string,
+  intentKey?: string,
 ): string {
-  return `${projectId}::${coordinatorTurnId}::${taskTitle}::${promptHash}`;
+  const base = `${projectId}::${coordinatorTurnId}::${taskTitle}::${promptHash}`;
+  return intentKey ? `${base}::${intentKey}` : base;
 }
 
 export function createEmptyOrchestratorState(): OrchestratorState {
@@ -462,9 +510,20 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
 
     case "ThreadCreated": {
       const { thread } = event.payload;
+      const usedFamilies = mergeModelFamilies(
+        thread.usedFamilies,
+        inferModelFamily(thread.preferredEngine, thread.preferredModel),
+        thread.routing?.family,
+      );
       return {
         ...state,
-        threads: { ...state.threads, [thread.id]: thread },
+        threads: {
+          ...state.threads,
+          [thread.id]: {
+            ...thread,
+            usedFamilies,
+          },
+        },
         nextOrdinalByThread: {
           ...state.nextOrdinalByThread,
           [thread.id]: state.nextOrdinalByThread[thread.id] ?? 0,
@@ -477,6 +536,11 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
       if (!existing) {
         return state;
       }
+      const usedFamilies = mergeModelFamilies(
+        existing.usedFamilies,
+        inferModelFamily(existing.preferredEngine, existing.preferredModel),
+        inferModelFamily(event.payload.engine, event.payload.model),
+      );
       let nextBtwChips = state.btwChips;
       for (const chip of Object.values(state.btwChips)) {
         if (chip.workerThreadId === existing.id && chip.engine !== event.payload.engine) {
@@ -508,6 +572,7 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
             preferredEngine: event.payload.engine,
             preferredModel: event.payload.model,
             preferredEffort: event.payload.effort,
+            usedFamilies,
             revision: existing.revision + 1,
             updatedAt: event.createdAt,
           },
@@ -1148,6 +1213,30 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
       };
     }
 
+    case "WorkerRouted": {
+      const existing = state.threads[event.payload.threadId];
+      if (!existing) {
+        return state;
+      }
+      const usedFamilies = mergeModelFamilies(
+        existing.usedFamilies,
+        inferModelFamily(existing.preferredEngine, existing.preferredModel),
+        event.payload.routing.family,
+      );
+      return {
+        ...state,
+        threads: {
+          ...state.threads,
+          [existing.id]: {
+            ...existing,
+            routing: event.payload.routing,
+            usedFamilies,
+            updatedAt: event.createdAt,
+          },
+        },
+      };
+    }
+
     case "BtwSpawned": {
       const { chip, ordinal } = event.payload;
       const currentNext = state.nextOrdinalByThread[chip.threadId] ?? 0;
@@ -1551,6 +1640,149 @@ function maybeEmitArenaReadyEvent(
   }
 }
 
+function mergeModelFamilies(
+  existing: readonly ModelFamily[] | undefined,
+  ...additions: readonly (ModelFamily | null | undefined)[]
+): ModelFamily[] {
+  const seen = new Set<ModelFamily>(existing ?? []);
+  for (const family of additions) {
+    if (family) {
+      seen.add(family);
+    }
+  }
+  return Array.from(seen);
+}
+
+function collectThreadFamilyHistory(thread: Thread): ModelFamily[] {
+  return mergeModelFamilies(
+    thread.usedFamilies,
+    inferModelFamily(thread.preferredEngine, thread.preferredModel),
+    thread.routing?.family,
+  );
+}
+
+function emitRoutingUpdatesForEngineSwitch(
+  state: OrchestratorState,
+  ctx: DecisionContext,
+  thread: Thread,
+  nextEngine: EngineId,
+  nextModel: string | null,
+  nextEffort: string | null,
+  events: DomainEvent[],
+): void {
+  const newFamily = inferModelFamily(nextEngine, nextModel);
+
+  if (thread.routing) {
+    if (thread.routing.slot === "review" && thread.routing.reviewOfThreadId) {
+      const targetThread = state.threads[thread.routing.reviewOfThreadId];
+      const targetFamilies = new Set<ModelFamily>(thread.routing.reviewAuthorFamilies ?? []);
+      if (targetThread) {
+        for (const family of collectThreadFamilyHistory(targetThread)) {
+          targetFamilies.add(family);
+        }
+      }
+      const nextIndependence: ReviewIndependence = targetFamilies.has(newFamily)
+        ? "degraded"
+        : "independent";
+      const nextReviewAuthorFamilies = Array.from(targetFamilies);
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: thread.projectId,
+        repoId: null,
+        aggregateKind: "thread",
+        aggregateId: thread.id,
+        eventType: "WorkerRouted",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          threadId: thread.id,
+          routing: {
+            ...thread.routing,
+            engine: nextEngine,
+            model: nextModel,
+            effort: nextEffort,
+            family: newFamily,
+            independence: nextIndependence,
+            reviewAuthorFamilies: nextReviewAuthorFamilies,
+          },
+        },
+      });
+    } else if (
+      thread.routing.engine !== nextEngine ||
+      thread.routing.model !== nextModel ||
+      thread.routing.effort !== nextEffort ||
+      thread.routing.family !== newFamily
+    ) {
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: thread.projectId,
+        repoId: null,
+        aggregateKind: "thread",
+        aggregateId: thread.id,
+        eventType: "WorkerRouted",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          threadId: thread.id,
+          routing: {
+            ...thread.routing,
+            engine: nextEngine,
+            model: nextModel,
+            effort: nextEffort,
+            family: newFamily,
+          },
+        },
+      });
+    }
+  }
+
+  for (const candidate of Object.values(state.threads)) {
+    if (
+      candidate.id === thread.id ||
+      candidate.projectId !== thread.projectId ||
+      candidate.routing?.slot !== "review" ||
+      candidate.routing.reviewOfThreadId !== thread.id
+    ) {
+      continue;
+    }
+    const existingFamilies = candidate.routing.reviewAuthorFamilies ?? [];
+    const targetFamilies = new Set<ModelFamily>(existingFamilies);
+    for (const family of collectThreadFamilyHistory(thread)) {
+      targetFamilies.add(family);
+    }
+    targetFamilies.add(newFamily);
+    const nextIndependence: ReviewIndependence = targetFamilies.has(candidate.routing.family)
+      ? "degraded"
+      : "independent";
+    if (
+      targetFamilies.size !== existingFamilies.length ||
+      nextIndependence !== candidate.routing.independence
+    ) {
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: candidate.projectId,
+        repoId: null,
+        aggregateKind: "thread",
+        aggregateId: candidate.id,
+        eventType: "WorkerRouted",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          threadId: candidate.id,
+          routing: {
+            ...candidate.routing,
+            reviewAuthorFamilies: Array.from(targetFamilies),
+            independence: nextIndependence,
+          },
+        },
+      });
+    }
+  }
+}
+
 function finalizeDecision(
   state: OrchestratorState,
   events: readonly DomainEvent[],
@@ -1611,6 +1843,8 @@ export function decide(
         maxConcurrentWorkers: 4,
         maxAutonomousTurns: 6,
         worktreeSetupScript: command.worktreeSetupScript ?? null,
+        routingPreset: "balanced",
+        requireIndependentReview: true,
         createdAt: ctx.now,
         updatedAt: ctx.now,
       };
@@ -1748,6 +1982,15 @@ export function decide(
           effort: command.effort ?? null,
         },
       });
+      emitRoutingUpdatesForEngineSwitch(
+        state,
+        ctx,
+        thread,
+        command.engine,
+        command.model ?? null,
+        command.effort ?? null,
+        events,
+      );
       if (command.engine !== thread.preferredEngine) {
         for (const suggestion of Object.values(state.failoverSuggestions)) {
           if (
@@ -3279,12 +3522,13 @@ export function decide(
         );
       }
 
-      // Invariant: idempotency dedup by (turnId, taskTitle, promptHash)
+      // Invariant: idempotency dedup by (turnId, taskTitle, promptHash, normalized intent)
       const dedupKey = buildSpawnDedupKey(
         command.projectId,
         command.coordinatorTurnId,
         command.taskTitle,
         command.promptHash,
+        command.dedupIntentKey,
       );
       if (state.spawnDedupKeys[dedupKey]) {
         return { events: [], outboxEffects: [], nextState: state };
@@ -3295,6 +3539,33 @@ export function decide(
           "ALREADY_EXISTS",
           `Worker thread ${command.workerThreadId} already exists`,
         );
+      }
+
+      let effectiveRouting = command.routing ?? null;
+      if (effectiveRouting?.slot === "review" && effectiveRouting.reviewOfThreadId) {
+        const targetThread = state.threads[effectiveRouting.reviewOfThreadId];
+        if (targetThread) {
+          const committedFamilies = new Set<ModelFamily>(
+            effectiveRouting.reviewAuthorFamilies ?? [],
+          );
+          for (const family of collectThreadFamilyHistory(targetThread)) {
+            committedFamilies.add(family);
+          }
+          if (
+            committedFamilies.has(effectiveRouting.family) &&
+            (effectiveRouting.independence !== "degraded" ||
+              (project.requireIndependentReview ?? true))
+          ) {
+            throw new OrchestratorError(
+              "STALE_REVIEW_AUTHOR_HISTORY",
+              "Author model family history or review independence policy changed before review worker commit; re-resolve route.",
+            );
+          }
+          effectiveRouting = {
+            ...effectiveRouting,
+            reviewAuthorFamilies: Array.from(committedFamilies),
+          };
+        }
       }
 
       const coordTurn = state.turns[command.coordinatorTurnId];
@@ -3325,6 +3596,9 @@ export function decide(
         preferredModel: command.model ?? null,
         preferredEffort: command.effort ?? null,
         status: workerStatus,
+        ...(command.readOnly ? { readOnly: true } : {}),
+        ...(command.requiresDetachedWorktree ? { requiresDetachedWorktree: true } : {}),
+        ...(effectiveRouting ? { routing: effectiveRouting } : {}),
         remindAt: null,
         finishSummary: null,
         finishNextSteps: null,
@@ -3372,6 +3646,25 @@ export function decide(
           createdAt: ctx.now,
           payload: { task },
         },
+        ...(effectiveRouting
+          ? [
+              {
+                eventId: ctx.nextId(),
+                projectId: command.projectId,
+                repoId: null,
+                aggregateKind: "thread" as const,
+                aggregateId: workerThread.id,
+                eventType: "WorkerRouted" as const,
+                eventVersion: 1,
+                commandId: ctx.commandId,
+                createdAt: ctx.now,
+                payload: {
+                  threadId: workerThread.id,
+                  routing: effectiveRouting,
+                },
+              },
+            ]
+          : []),
       );
 
       const primaryRepo = Object.values(state.repositories).find(
@@ -3418,6 +3711,7 @@ export function decide(
               threadId: workerThread.id,
               repoId: primaryRepo.id,
               baseBranch: command.baseBranch ?? primaryRepo.defaultBaseBranch,
+              ...(command.requiresDetachedWorktree ? { detached: true } : {}),
             },
           });
         }
@@ -5067,6 +5361,7 @@ export function decide(
             },
           },
         );
+        emitRoutingUpdatesForEngineSwitch(state, ctx, thread, suggestedEngine, null, null, events);
 
         const activeTurn = findActiveTurnForThread(state, thread.id);
         if (
@@ -5348,6 +5643,7 @@ export function decide(
           },
         },
       );
+      emitRoutingUpdatesForEngineSwitch(state, ctx, thread, targetEngine, null, null, events);
 
       const activeTurn = findActiveTurnForThread(state, thread.id);
       if (
@@ -5444,6 +5740,16 @@ export function decide(
         );
       }
 
+      if (
+        command.routingPreset !== undefined &&
+        !ALL_ROUTING_PRESETS.includes(command.routingPreset as RoutingPreset)
+      ) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Invalid routingPreset: ${String(command.routingPreset)}`,
+        );
+      }
+
       const updatedProject: Project = {
         ...project,
         autoFailoverEnabled:
@@ -5462,6 +5768,14 @@ export function decide(
           command.maxAutonomousTurns !== undefined
             ? command.maxAutonomousTurns
             : project.maxAutonomousTurns,
+        routingPreset:
+          command.routingPreset !== undefined
+            ? command.routingPreset
+            : (project.routingPreset ?? "balanced"),
+        requireIndependentReview:
+          command.requireIndependentReview !== undefined
+            ? command.requireIndependentReview
+            : (project.requireIndependentReview ?? true),
         updatedAt: ctx.now,
       };
       events.push({

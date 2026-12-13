@@ -376,18 +376,19 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     const spawn1 = await coordBridge.callTool("spawn_worker", {
       taskTitle: "Implement Feature X",
       prompt: "STAY_RUNNING Feature X",
-      engine: "codex",
+      role: "implement",
     });
     expect(spawn1.isError).toBe(false);
     expect(spawn1.elapsedMs).toBeLessThan(2_000);
     const worker1Id = String(spawn1.payload["workerThreadId"]);
     expect(worker1Id.length).toBeGreaterThan(0);
     expect(spawn1.payload["status"]).toBe("running");
+    expect((spawn1.payload["routing"] as { engine?: string } | undefined)?.engine).toBe("codex");
 
     const spawn1Dup = await coordBridge.callTool("spawn_worker", {
       taskTitle: "Implement Feature X",
       prompt: "STAY_RUNNING Feature X",
-      engine: "codex",
+      role: "implement",
     });
     expect(spawn1Dup.isError).toBe(false);
     expect(spawn1Dup.payload["workerThreadId"]).toBe(worker1Id);
