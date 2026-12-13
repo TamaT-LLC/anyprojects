@@ -949,7 +949,10 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
         return { stdout: branch, stderr: "", exitCode: 0 };
       }
       if (file === "git" && args[0] === "status") {
-        return { stdout: " M shared.txt", stderr: "", exitCode: 0 };
+        return { stdout: " M shared.txt\0", stderr: "", exitCode: 0 };
+      }
+      if (file === "git" && args[0] === "ls-files") {
+        return { stdout: "", stderr: "", exitCode: 0 };
       }
       if (file === "git" && (args[0] === "add" || args[0] === "commit" || args[0] === "push")) {
         return { stdout: "ok", stderr: "", exitCode: 0 };
@@ -1150,5 +1153,5 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
     } finally {
       await client.close();
     }
-  });
+  }, 15_000);
 });

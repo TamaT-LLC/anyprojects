@@ -759,39 +759,50 @@ export class UdsMcpServer {
     const hasExplicitBaseBranch = baseBranch !== null;
     let effectiveBaseBranch = baseBranch ?? repo?.defaultBaseBranch ?? "main";
     const coordinatorTurnId = requestTurnId ?? this.resolveCoordinatorTurnId(grant);
-    const arenaDedupKey = sha256Hex(
-      JSON.stringify({
-        kind: "fork_arena",
-        projectId: grant.projectId,
-        turnId: coordinatorTurnId,
-        taskTitle,
-        prompt,
-        engines,
-        explicitBaseBranch: hasExplicitBaseBranch,
-        explicitLocalRef: rawBaseBranch?.trim().startsWith("refs/heads/") ?? false,
-        baseBranch: effectiveBaseBranch,
-      }),
-    );
-
-    const existingBefore = Object.values(state.arenas).find(
-      (a) => a.projectId === grant.projectId && a.dedupKey === arenaDedupKey,
-    );
-    if (existingBefore) {
-      return {
-        arenaGroupId: existingBefore.id,
-        workerThreadIds: existingBefore.workerThreadIds,
-        baseCommit: existingBefore.baseCommit,
-        contextVersion: existingBefore.contextVersion,
-        deduplicated: true,
-        tasks: existingBefore.workerThreadIds.map((wid, idx) => {
-          const eng = existingBefore.engines[idx] ?? engines[idx] ?? "claude";
-          const assignedTask = Object.values(state.tasks).find(
-            (t) => t.projectId === grant.projectId && t.assignedThreadId === wid,
-          );
-          const st = state.threads[wid]?.status ?? "running";
-          return { workerThreadId: wid, taskId: assignedTask?.id ?? wid, engine: eng, status: st };
+    const buildForkDedupKey = (canonicalRef: string): string =>
+      sha256Hex(
+        JSON.stringify({
+          kind: "fork_arena",
+          projectId: grant.projectId,
+          turnId: coordinatorTurnId,
+          taskTitle,
+          prompt,
+          engines,
+          explicitBaseBranch: hasExplicitBaseBranch,
+          canonicalBaseRef: canonicalRef,
         }),
-      };
+      );
+    const formatExistingFork = (
+      existing: (typeof state.arenas)[string],
+      latestState: typeof state,
+    ) => ({
+      arenaGroupId: existing.id,
+      workerThreadIds: existing.workerThreadIds,
+      baseCommit: existing.baseCommit,
+      contextVersion: existing.contextVersion,
+      deduplicated: true,
+      tasks: existing.workerThreadIds.map((wid, idx) => {
+        const eng = existing.engines[idx] ?? engines[idx] ?? "claude";
+        const assignedTask = Object.values(latestState.tasks).find(
+          (t) => t.projectId === grant.projectId && t.assignedThreadId === wid,
+        );
+        const st = latestState.threads[wid]?.status ?? "running";
+        return { workerThreadId: wid, taskId: assignedTask?.id ?? wid, engine: eng, status: st };
+      }),
+    });
+
+    const trimmedRawBase = rawBaseBranch?.trim() ?? "";
+    if (
+      hasExplicitBaseBranch &&
+      (trimmedRawBase.startsWith("refs/heads/") || trimmedRawBase.startsWith("refs/remotes/"))
+    ) {
+      const preKey = buildForkDedupKey(trimmedRawBase);
+      const preMatch = Object.values(state.arenas).find(
+        (a) => a.projectId === grant.projectId && a.dedupKey === preKey,
+      );
+      if (preMatch) {
+        return formatExistingFork(preMatch, state);
+      }
     }
 
     let baseCommit = "";
@@ -807,6 +818,21 @@ export class UdsMcpServer {
           effectiveBaseBranch = target.baseBranch;
           baseRemoteRef = target.remoteTrackingRef;
         } catch (err) {
+          const fallbackKeys =
+            trimmedRawBase.startsWith("refs/heads/") || trimmedRawBase.startsWith("refs/remotes/")
+              ? [buildForkDedupKey(trimmedRawBase)]
+              : [
+                  buildForkDedupKey(`refs/heads/${effectiveBaseBranch}`),
+                  buildForkDedupKey(`refs/remotes/${effectiveBaseBranch}`),
+                ];
+          const latestOnErr = this.commandQueue.getState();
+          const existingOnErr = Object.values(latestOnErr.arenas).find(
+            (a) =>
+              a.projectId === grant.projectId && a.dedupKey && fallbackKeys.includes(a.dedupKey),
+          );
+          if (existingOnErr) {
+            return formatExistingFork(existingOnErr, latestOnErr);
+          }
           const msg = err instanceof Error ? err.message : String(err);
           throw new OrchestratorError(
             "INVALID_STATE",
@@ -848,6 +874,17 @@ export class UdsMcpServer {
     } else {
       baseCommit =
         sourceThread?.latestCheckpointRef ?? state.worktrees[grant.threadId]?.baseCommit ?? "";
+    }
+
+    const canonicalBaseRef = baseRemoteRef ?? `refs/heads/${effectiveBaseBranch}`;
+    const arenaDedupKey = buildForkDedupKey(canonicalBaseRef);
+
+    const latestStateAfterGit = this.commandQueue.getState();
+    const existingBefore = Object.values(latestStateAfterGit.arenas).find(
+      (a) => a.projectId === grant.projectId && a.dedupKey === arenaDedupKey,
+    );
+    if (existingBefore) {
+      return formatExistingFork(existingBefore, latestStateAfterGit);
     }
 
     const arenaCreatedAt = this.now();

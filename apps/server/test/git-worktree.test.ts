@@ -44,8 +44,12 @@ function makeTempDir(prefix: string): string {
 
 function createTempRepo(): { repoPath: string; baseCommit: string } {
   const repoPath = makeTempDir("anyprojects-wt-repo-");
+  const emptyExcludesDir = makeTempDir("anyprojects-wt-excludes-");
+  const emptyExcludesFile = join(emptyExcludesDir, "excludes");
+  writeFileSync(emptyExcludesFile, "", "utf8");
 
   runGitSync(["init", "-b", "main", repoPath]);
+  runGitSync(["-C", repoPath, "config", "core.excludesFile", emptyExcludesFile]);
   runGitSync(["-C", repoPath, "config", "user.name", "AnyProjects Test"]);
   runGitSync(["-C", repoPath, "config", "user.email", "test@anyprojects.local"]);
 

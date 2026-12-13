@@ -1279,6 +1279,7 @@ export class SessionManager {
                 ...(winnerWorktree.baseRemoteRef
                   ? { baseRemoteRef: winnerWorktree.baseRemoteRef }
                   : {}),
+                ...(existingPr.pushUrl ? { pushTargetUrl: existingPr.pushUrl } : {}),
                 allowSameBranchName: existingPr.isCrossRepo,
                 branchName: winnerWorktree.branchName,
                 autoCommitMessage: payload.prTitle ?? `Arena winner: ${arena.title}`,

@@ -35,7 +35,10 @@ function makeTempDir(prefix: string): string {
 
 function createTempGitRepo(baseDir: string): string {
   const repoPath = join(baseDir, "repo");
+  const emptyExcludesFile = join(baseDir, "empty-excludes");
+  writeFileSync(emptyExcludesFile, "", "utf8");
   runGitSync(["init", "-b", "main", repoPath]);
+  runGitSync(["-C", repoPath, "config", "core.excludesFile", emptyExcludesFile]);
   runGitSync(["-C", repoPath, "config", "user.name", "Phase4 Test"]);
   runGitSync(["-C", repoPath, "config", "user.email", "phase4@anyprojects.local"]);
   writeFileSync(join(repoPath, "README.md"), "phase4 baseline\n", "utf8");

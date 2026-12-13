@@ -72,7 +72,7 @@ describe("GitHubPrService", () => {
         return { stdout: "ap/diff-viewer-abcd1234", stderr: "", exitCode: 0 };
       }
       if (file === "git" && args[0] === "status") {
-        return { stdout: " M src/app.ts\n?? src/new.ts", stderr: "", exitCode: 0 };
+        return { stdout: " M src/app.ts\0?? src/new.ts\0", stderr: "", exitCode: 0 };
       }
       if (file === "git" && (args[0] === "add" || args[0] === "commit" || args[0] === "push")) {
         return { stdout: "", stderr: "", exitCode: 0 };
@@ -118,7 +118,14 @@ describe("GitHubPrService", () => {
       ["git", "remote", "get-url", "origin"],
       ["git", "rev-parse", "--is-inside-work-tree"],
       ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-      ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+      [
+        "git",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+      ],
       ["git", "add", "-A"],
       ["git", "commit", "-m", "wip: worker checkpoint commit"],
       ["git", "config", "--get", "branch.ap/diff-viewer-abcd1234.remote"],
@@ -291,6 +298,11 @@ describe("GitHubPrService", () => {
 
     runGitSync(["init", "--bare", bareRemote]);
     runGitSync(["init", "-b", "main", repoPath]);
+    const emptyExcludesDir = mkdtempSync(join(tmpdir(), "anyprojects-pr-empty-excludes-"));
+    tempDirs.push(emptyExcludesDir);
+    const emptyExcludesFile = join(emptyExcludesDir, "excludes");
+    writeFileSync(emptyExcludesFile, "", "utf8");
+    runGitSync(["-C", repoPath, "config", "core.excludesFile", emptyExcludesFile]);
     runGitSync(["-C", repoPath, "config", "user.name", "AnyProjects Test"]);
     runGitSync(["-C", repoPath, "config", "user.email", "test@anyprojects.local"]);
     writeFileSync(join(repoPath, "README.md"), "# test\n");
@@ -298,11 +310,6 @@ describe("GitHubPrService", () => {
     runGitSync(["-C", repoPath, "commit", "-m", "initial"]);
     runGitSync(["-C", repoPath, "remote", "add", "origin", bareRemote]);
     runGitSync(["-C", repoPath, "push", "-u", "origin", "main"]);
-    const emptyExcludesDir = mkdtempSync(join(tmpdir(), "anyprojects-pr-empty-excludes-"));
-    tempDirs.push(emptyExcludesDir);
-    const emptyExcludesFile = join(emptyExcludesDir, "excludes");
-    writeFileSync(emptyExcludesFile, "", "utf8");
-    runGitSync(["-C", repoPath, "config", "core.excludesFile", emptyExcludesFile]);
 
     const wtService = new GitWorktreeService();
     const wt = await wtService.createWorktree({
@@ -1671,7 +1678,7 @@ describe("GitHubPrService", () => {
           return { stdout: "origin\n", stderr: "", exitCode: 0 };
         }
         if (file === "git" && args[0] === "status") {
-          return { stdout: " M changed.ts\n", stderr: "", exitCode: 0 };
+          return { stdout: " M changed.ts\0", stderr: "", exitCode: 0 };
         }
         if (file === "git" && args[0] === "--literal-pathspecs" && args[1] === "ls-files") {
           const dashDashIdx = args.indexOf("--");
@@ -1709,6 +1716,41 @@ describe("GitHubPrService", () => {
       expect(chunkPaths.length).toBeLessThanOrEqual(100);
     }
     expect(flattenedResetPaths).toEqual(bigArtifacts);
+
+    // Byte-budget chunking with < 100 items exceeding 32 KiB must still split into >= 2 chunks
+    const longPaths = Array.from(
+      { length: 45 },
+      (_, idx) => `generated/long-${idx}-${"y".repeat(880)}.tmp`,
+    );
+    writeFileSync(
+      join(chunkGitDir, SETUP_ARTIFACTS_MARKER),
+      JSON.stringify(
+        longPaths.map((p) => ({
+          path: p,
+          gitOid: "0000000000000000000000000000000000000000",
+        })),
+      ),
+      "utf8",
+    );
+    resetChunkCalls.length = 0;
+    const byteChunkRes = await chunkService.syncAndPushBranch({
+      repoId: "repo-chunk",
+      worktreePath: chunkDir,
+      baseBranch: "main",
+      autoCommitMessage: "Byte budget chunking test",
+    });
+    expect(byteChunkRes.committed).toBe(true);
+    expect(resetChunkCalls.length).toBeGreaterThanOrEqual(2);
+    const flattenedLongPaths: string[] = [];
+    for (const callArgs of resetChunkCalls) {
+      const dashDashIdx = callArgs.indexOf("--");
+      const chunkPaths = dashDashIdx >= 0 ? callArgs.slice(dashDashIdx + 1) : [];
+      flattenedLongPaths.push(...chunkPaths);
+      const totalBytes = chunkPaths.reduce((acc, p) => acc + Buffer.byteLength(p, "utf8") + 1, 0);
+      expect(totalBytes).toBeLessThanOrEqual(32 * 1024);
+      expect(chunkPaths.length).toBeLessThanOrEqual(100);
+    }
+    expect(flattenedLongPaths).toEqual(longPaths);
 
     // 13. Run-12: syncAndPushBranch preserves worker edits to setup-modified tracked files while excluding untouched setup artifacts
     const fpPrDir = mkdtempSync(join(tmpdir(), "anyprojects-pr-fp-"));
@@ -2109,6 +2151,7 @@ describe("GitHubPrService", () => {
       state: "merged",
       isCrossRepo: true,
       headRefOid: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+      pushUrl: "git@github.com:alice/app.git",
     });
 
     const headSha = runGitSync(["-C", dirReplaceWt.worktreePath, "rev-parse", "HEAD"]).trim();

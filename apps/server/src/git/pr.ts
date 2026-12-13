@@ -43,6 +43,7 @@ export interface ExistingPullRequestMatch {
   readonly state: "open" | "merged";
   readonly isCrossRepo: boolean;
   readonly headRefOid: string | null;
+  readonly pushUrl?: string;
 }
 
 export type CommandRunner = (
@@ -63,6 +64,7 @@ export interface SyncAndPushBranchOptions {
   readonly baseBranch: string;
   readonly branchName?: string;
   readonly remote?: string;
+  readonly pushTargetUrl?: string;
   /**
    * When provided and the worktree has uncommitted tracked/untracked changes,
    * stages (`git add -A`) and commits them with this message before pushing.
@@ -77,13 +79,6 @@ export interface SyncAndPushBranchOptions {
   readonly allowSameBranchName?: boolean;
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
-}
-
-export interface ExistingPullRequestMatch {
-  readonly prUrl: string;
-  readonly state: "open" | "merged";
-  readonly isCrossRepo: boolean;
-  readonly headRefOid: string | null;
 }
 
 export interface SyncAndPushBranchResult {
@@ -120,6 +115,7 @@ export interface GitHubRepoTarget {
   readonly host: string;
   readonly ownerRepo: string;
   readonly repoSpecifier: string;
+  readonly pushUrl?: string;
 }
 
 function normalizeGitHubHost(rawHost: string): string {
@@ -564,12 +560,13 @@ export class GitHubPrService {
         }
       }
       const primaryPushUrl = pushUrls[0] ?? "";
-      return this.resolveTargetHost(
+      const target = await this.resolveTargetHost(
         parseGitHubRepoTarget(primaryPushUrl),
         primaryPushUrl,
         cwd,
         cmdOpts,
       );
+      return target ? { ...target, pushUrl: primaryPushUrl } : null;
     }
     const fetchUrlRes = await this.runRunner("git", ["remote", "get-url", remote], cwd, cmdOpts);
     if (fetchUrlRes.executionError) {
@@ -579,14 +576,17 @@ export class GitHubPrService {
         `exit code ${fetchUrlRes.exitCode}`;
       throw new Error(`git remote get-url ${remote} failed: ${detail}`);
     }
-    return fetchUrlRes.exitCode === 0
-      ? this.resolveTargetHost(
-          parseGitHubRepoTarget(fetchUrlRes.stdout),
-          fetchUrlRes.stdout,
-          cwd,
-          cmdOpts,
-        )
-      : null;
+    if (fetchUrlRes.exitCode !== 0) {
+      return null;
+    }
+    const trimmedFetchUrl = fetchUrlRes.stdout.trim();
+    const target = await this.resolveTargetHost(
+      parseGitHubRepoTarget(trimmedFetchUrl),
+      trimmedFetchUrl,
+      cwd,
+      cmdOpts,
+    );
+    return target ? { ...target, ...(trimmedFetchUrl ? { pushUrl: trimmedFetchUrl } : {}) } : null;
   }
 
   private async syncAndPushBranchLocked(
@@ -645,7 +645,7 @@ export class GitHubPrService {
     // 3. Check working tree cleanliness and auto-commit if configured/permitted
     const statusRes = await this.runChecked(
       "git",
-      ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+      ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"],
       worktreePath,
       cmdOpts,
     );
@@ -720,6 +720,9 @@ export class GitHubPrService {
               )
             : [];
         computedSetupArtifacts = setupArtifacts;
+        if (worktreeGitDir) {
+          await this.assertNoDirtySubmodulesBeforeCommit(worktreePath, cmdOpts);
+        }
         if (setupArtifacts.length > 0) {
           await this.unstageSetupArtifactPathspecs(
             worktreePath,
@@ -784,8 +787,11 @@ export class GitHubPrService {
       }
     }
 
-    // 4. Push branch safely via execFile (omit -u when pushing same branch name cross-repo or when another upstream remote is already tracked)
-    let pushSetUpstream = !options.allowSameBranchName;
+    // 4. Push branch safely via execFile (omit -u when pushing to explicit URL, same branch name cross-repo, or already-configured branch tracking)
+    const pushDestination = options.pushTargetUrl
+      ? assertNonEmptyFlagSafe("pushTargetUrl", options.pushTargetUrl)
+      : remote;
+    let pushSetUpstream = !options.allowSameBranchName && !options.pushTargetUrl;
     if (pushSetUpstream) {
       const existingRemoteRes = await this.runRunner(
         "git",
@@ -810,7 +816,7 @@ export class GitHubPrService {
       [
         "push",
         ...(pushSetUpstream ? ["-u"] : []),
-        remote,
+        pushDestination,
         `refs/heads/${branchName}:refs/heads/${branchName}`,
       ],
       worktreePath,
@@ -818,6 +824,62 @@ export class GitHubPrService {
     );
 
     return { branchName, baseBranch, committed };
+  }
+
+  private async assertNoDirtySubmodulesBeforeCommit(
+    worktreePath: string,
+    cmdOpts: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+  ): Promise<void> {
+    const lsFilesRes = await this.runRunner("git", ["ls-files", "-s", "-z"], worktreePath, cmdOpts);
+    if (lsFilesRes.executionError || lsFilesRes.exitCode !== 0) {
+      const detail =
+        lsFilesRes.stderr.trim() || lsFilesRes.stdout.trim() || `exit code ${lsFilesRes.exitCode}`;
+      throw new Error(`git ls-files -s -z failed in ${worktreePath}: ${detail}`);
+    }
+    const submodulePaths: string[] = [];
+    for (const [entryPath, entry] of parseStagedIndexEntries(lsFilesRes.stdout)) {
+      if (entry.mode === "160000") {
+        submodulePaths.push(entryPath);
+      }
+    }
+    if (submodulePaths.length === 0) {
+      return;
+    }
+    const dirtySubmodules: string[] = [];
+    for (const chunk of chunkPathsByByteBudget(submodulePaths)) {
+      const subStatusRes = await this.runRunner(
+        "git",
+        [
+          "--literal-pathspecs",
+          "status",
+          "--porcelain=v1",
+          "-z",
+          "--untracked-files=normal",
+          "--ignore-submodules=none",
+          "--",
+          ...chunk,
+        ],
+        worktreePath,
+        cmdOpts,
+      );
+      if (subStatusRes.executionError || subStatusRes.exitCode !== 0) {
+        const detail =
+          subStatusRes.stderr.trim() ||
+          subStatusRes.stdout.trim() ||
+          `exit code ${subStatusRes.exitCode}`;
+        throw new Error(`git status on submodules failed in ${worktreePath}: ${detail}`);
+      }
+      for (const token of subStatusRes.stdout.split("\0")) {
+        if (token.length >= 4 && token[1] !== " ") {
+          dirtySubmodules.push(token.slice(3));
+        }
+      }
+    }
+    if (dirtySubmodules.length > 0) {
+      throw new Error(
+        `Cannot commit or push worktree ${worktreePath}: submodule(s) (${dirtySubmodules.join(", ")}) have uncommitted changes that cannot be staged into the parent repository; commit or discard changes inside the submodule first`,
+      );
+    }
   }
 
   /**
@@ -1202,6 +1264,7 @@ export class GitHubPrService {
             state: "open",
             isCrossRepo,
             headRefOid: openMatch.headRefOid,
+            ...(expectedTarget.pushUrl ? { pushUrl: expectedTarget.pushUrl } : {}),
           };
         }
         const mergedMatch = await this.findPullRequestByState({
@@ -1219,6 +1282,7 @@ export class GitHubPrService {
               state: "merged",
               isCrossRepo,
               headRefOid: mergedMatch.headRefOid,
+              ...(expectedTarget.pushUrl ? { pushUrl: expectedTarget.pushUrl } : {}),
             }
           : null;
       },

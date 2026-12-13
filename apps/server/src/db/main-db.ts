@@ -2031,10 +2031,10 @@ export class MainDb {
 
     const messages = [...messagesById.values()]
       .sort((a, b) => a.ordinal - b.ordinal)
-      .map((entry) => entry.item);
+      .map((entry) => ({ ...entry.item, ordinal: entry.ordinal }));
     const toolCalls = [...toolCallsById.values()]
       .sort((a, b) => a.ordinal - b.ordinal)
-      .map((entry) => entry.item);
+      .map((entry) => ({ ...entry.item, ordinal: entry.ordinal }));
     return { messages, toolCalls };
   }
 

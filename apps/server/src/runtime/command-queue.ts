@@ -112,7 +112,7 @@ function doesReceiptMatchReservedCommand(
   if (receipt.commandType === "FinalizeArenaAdoption" || receipt.commandType === "DiscardArena") {
     return false;
   }
-  return true;
+  return receipt.commandType === command.type;
 }
 
 export interface CommandQueueOptions {
