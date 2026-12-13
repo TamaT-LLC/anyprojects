@@ -1,7 +1,10 @@
 import type { ClientCommandPayload } from "./commands.js";
 import type {
+  ArenaGroup,
   BtwChipItem,
   CoordinatorViolation,
+  EngineCircuitStatus,
+  FailoverSuggestion,
   MessageItem,
   Permission,
   Project,
@@ -20,12 +23,14 @@ import type {
   ToolCallItem,
   Turn,
 } from "./domain.js";
+import type { EngineId } from "./engines.js";
 
 export type ProjectionOp =
   | { readonly op: "message.started"; readonly item: MessageItem }
   | { readonly op: "message.completed"; readonly id: string; readonly len: number }
   | { readonly op: "message.interrupted"; readonly id: string; readonly text: string }
   | { readonly op: "btw.spawned"; readonly chip: BtwChipItem }
+  | { readonly op: "btw.updated"; readonly chip: BtwChipItem }
   | {
       readonly op: "project.upserted";
       readonly project: Project;
@@ -79,7 +84,10 @@ export type ProjectionOp =
   | {
       readonly op: "coordinator.violationRecorded";
       readonly violation: CoordinatorViolation;
-    };
+    }
+  | { readonly op: "arena.upserted"; readonly arena: ArenaGroup }
+  | { readonly op: "circuit.updated"; readonly circuit: EngineCircuitStatus }
+  | { readonly op: "failover.upserted"; readonly suggestion: FailoverSuggestion };
 
 export type McpUdsMethod = "initialize" | "tools/list" | "tools/call";
 
@@ -127,6 +135,9 @@ export interface WorkspaceProjectionSnapshot {
   readonly autonomousPaused?: boolean;
   readonly autonomousTurnsSinceUser?: number;
   readonly safeMode?: SafeModeState;
+  readonly arenas?: Readonly<Record<string, ArenaGroup>>;
+  readonly engineCircuits?: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
+  readonly failoverSuggestions?: Readonly<Record<string, FailoverSuggestion>>;
 }
 
 export type ServerFrame =
@@ -161,6 +172,7 @@ export type ServerFrame =
   | {
       readonly t: "diff";
       readonly diff: ThreadDiffPayload;
+      readonly requestId?: string;
     }
   | {
       readonly t: "command.ack";
@@ -190,6 +202,7 @@ export type ClientFrame =
   | {
       readonly t: "requestDiff";
       readonly threadId: string;
+      readonly requestId?: string;
     }
   | {
       readonly t: "command";

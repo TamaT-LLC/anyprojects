@@ -50,7 +50,15 @@ export type OutboxEffectType =
   | "START_TURN"
   | "RUN_MERGE_TREE";
 
-export type AggregateKind = "project" | "thread" | "turn" | "task" | "context";
+export type AggregateKind =
+  | "project"
+  | "thread"
+  | "turn"
+  | "task"
+  | "context"
+  | "arena"
+  | "circuit"
+  | "failover";
 
 export type EngineSessionStatus = "active" | "superseded" | "expired" | "crashed";
 
@@ -88,7 +96,10 @@ export interface Thread {
   readonly preferredModel: string | null;
   readonly preferredEffort: string | null;
   readonly status: ThreadStatus;
+  readonly readOnly?: boolean;
+  readonly requiresDetachedWorktree?: boolean;
   readonly remindAt: number | null;
+  readonly remindNote?: string | null;
   readonly finishSummary: string | null;
   readonly finishNextSteps: string | null;
   readonly latestCheckpointSummary: string | null;
@@ -106,6 +117,7 @@ export interface ThreadWorktreeInfo {
   readonly worktreePath: string;
   readonly branchName: string | null;
   readonly baseBranch: string;
+  readonly baseRemoteRef?: string | null;
   readonly baseCommit: string;
 }
 
@@ -151,6 +163,7 @@ export interface Turn {
   readonly triggerKind: TurnTriggerKind;
   readonly trustLevel: TrustLevel;
   readonly status: TurnStatus;
+  readonly ordinal?: number;
   readonly preambleBlobSha256: string | null;
   readonly startCheckpointRef: string | null;
   readonly endCheckpointRef: string | null;
@@ -207,6 +220,9 @@ export interface BtwChipItem {
   readonly threadId: string;
   readonly workerThreadId: string;
   readonly title: string;
+  readonly readOnly?: boolean;
+  readonly engine?: EngineId;
+  readonly status?: ThreadStatus;
 }
 
 export type TimelineItem = MessageItem | ToolCallItem | BtwChipItem;
@@ -327,4 +343,51 @@ export interface CoordinatorViolation {
   readonly detail: string;
   readonly revertedFiles?: readonly string[];
   readonly createdAt: number;
+}
+
+export type ArenaStatus = "running" | "ready" | "adopted" | "discarded";
+
+export interface ArenaGroup {
+  readonly id: string;
+  readonly projectId: string;
+  readonly title: string;
+  readonly prompt: string;
+  readonly baseCommit: string;
+  readonly contextVersion: number;
+  readonly contextSnapshotSha256?: string | null;
+  readonly sourceThreadId: string;
+  readonly sourceSeq: number;
+  readonly engines: readonly EngineId[];
+  readonly workerThreadIds: readonly string[];
+  readonly status: ArenaStatus;
+  readonly winnerThreadId: string | null;
+  readonly dedupKey?: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export type CircuitBreakerState = "closed" | "open" | "half_open";
+
+export interface EngineCircuitStatus {
+  readonly engine: EngineId;
+  readonly state: CircuitBreakerState;
+  readonly consecutiveQuotaErrors: number;
+  readonly openedAt: number | null;
+  readonly cooldownUntil: number | null;
+  readonly lastError: string | null;
+}
+
+export type FailoverSuggestionStatus = "pending" | "accepted" | "dismissed";
+
+export interface FailoverSuggestion {
+  readonly id: string;
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly failedEngine: EngineId;
+  readonly suggestedEngine: EngineId | null;
+  readonly reason: string;
+  readonly status: FailoverSuggestionStatus;
+  readonly trustLevel?: TrustLevel;
+  readonly createdAt: number;
+  readonly resolvedAt: number | null;
 }

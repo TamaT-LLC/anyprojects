@@ -5,11 +5,18 @@ import type {
   TaskStatus,
   Turn,
 } from "@anyprojects/contracts";
-import { createEffect, createMemo, onCleanup } from "solid-js";
-import { ChatTimeline, type SwitchEngineInput } from "./components/ChatTimeline.js";
+import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js";
+import { type ArenaAdoptionStrategy, ArenaSplitView } from "./components/ArenaSplitView.js";
+import {
+  type ArenaSlashSubmitInput,
+  type BtwSlashSubmitInput,
+  ChatTimeline,
+  type ForkSlashSubmitInput,
+  type SwitchEngineInput,
+} from "./components/ChatTimeline.js";
 import type { CreatePullRequestFormInput } from "./components/DiffViewer.js";
 import { type CreateWorkerThreadInput, LeftSidebar } from "./components/LeftSidebar.js";
-import { RightInspector } from "./components/RightInspector.js";
+import { type ProjectSettingsUpdateInput, RightInspector } from "./components/RightInspector.js";
 import type {
   AppendContextEntryInput,
   ReplaceContextSectionInput,
@@ -38,6 +45,24 @@ export function App() {
     wsClient?.dispose();
   });
 
+  const [draftsByThread, setDraftsByThread] = createSignal<Record<string, string>>({});
+
+  const currentThreadDraft = () => {
+    const tid = store.state.selectedThreadId;
+    return tid ? (draftsByThread()[tid] ?? "") : "";
+  };
+
+  const handleDraftChange = (value: string) => {
+    const tid = store.state.selectedThreadId;
+    if (!tid) {
+      return;
+    }
+    setDraftsByThread((prev) => ({
+      ...prev,
+      [tid]: value,
+    }));
+  };
+
   // Sync liveThreads subscription whenever active project or selected thread changes
   let lastSubscribedKey = "";
   createEffect(() => {
@@ -58,6 +83,36 @@ export function App() {
 
   const projectsList = createMemo(() =>
     Object.values(store.state.projects).sort((a, b) => a.createdAt - b.createdAt),
+  );
+
+  const activeProject = createMemo(() => {
+    const pid = store.state.projectId;
+    return pid ? store.state.projects[pid] : undefined;
+  });
+
+  const projectArenas = createMemo(() => {
+    const pid = store.state.projectId;
+    return Object.values(store.state.arenas)
+      .filter((arena) => pid === "" || arena.projectId === pid)
+      .sort((a, b) => b.createdAt - a.createdAt);
+  });
+
+  const selectedArena = createMemo(() => {
+    const aid = store.state.selectedArenaId;
+    return aid ? store.state.arenas[aid] : undefined;
+  });
+
+  const pendingFailovers = createMemo(() => {
+    const pid = store.state.projectId;
+    return Object.values(store.state.failoverSuggestions)
+      .filter((item) => item.status === "pending" && (pid === "" || item.projectId === pid))
+      .sort((a, b) => a.createdAt - b.createdAt);
+  });
+
+  const projectPendingFailoverIds = createMemo(() =>
+    pendingFailovers()
+      .map((item) => item.id)
+      .join(","),
   );
 
   const primaryRepository = createMemo(() => {
@@ -192,6 +247,14 @@ export function App() {
     store.selectThread(threadId);
   };
 
+  const handleSelectArena = (arenaId: string) => {
+    store.selectArena(arenaId);
+  };
+
+  const handleBackToChat = () => {
+    store.selectArena(null);
+  };
+
   const handleCreateProject = (input: {
     readonly name: string;
     readonly rootPath: string;
@@ -280,6 +343,151 @@ export function App() {
       return;
     }
     wsClient?.requestDiff(threadId);
+  };
+
+  const handleRequestDiffForThread = (threadId: string): boolean => {
+    return wsClient?.requestDiff(threadId) ?? false;
+  };
+
+  const handleBtwRequested = (input: BtwSlashSubmitInput) => {
+    const projectId = store.state.projectId;
+    const coordId = coordinatorThread()?.id ?? store.state.selectedThreadId;
+    if (!projectId || !coordId) {
+      return;
+    }
+    const current = selectedThread();
+    wsClient?.requestBtw({
+      projectId,
+      coordinatorThreadId: coordId,
+      text: input.prompt,
+      readOnly: input.readOnly,
+      ...(input.engine !== undefined ? { engine: input.engine } : {}),
+      ...(input.fromThreadId !== undefined ? { fromThreadId: input.fromThreadId } : {}),
+      ...(current?.role === "worker" ? { selectedWorkerThreadId: current.id } : {}),
+    });
+  };
+
+  const handleForkThread = (input: ForkSlashSubmitInput) => {
+    const projectId = store.state.projectId;
+    const sourceThreadId = store.state.selectedThreadId;
+    if (!projectId || !sourceThreadId) {
+      return;
+    }
+    wsClient?.forkThread({
+      projectId,
+      sourceThreadId,
+      ...(input.engine !== undefined ? { engine: input.engine } : {}),
+      ...(input.title !== undefined ? { title: input.title } : {}),
+    });
+  };
+
+  const handleStartArena = (input: ArenaSlashSubmitInput) => {
+    const projectId = store.state.projectId;
+    const sourceThreadId = store.state.selectedThreadId ?? coordinatorThread()?.id;
+    if (!projectId || !sourceThreadId) {
+      return;
+    }
+    const promptChars = Array.from(input.prompt);
+    const shortTitle =
+      promptChars.length > 48 ? `${promptChars.slice(0, 48).join("").trim()}…` : input.prompt;
+    wsClient?.startArena({
+      projectId,
+      sourceThreadId,
+      title: `Arena: ${shortTitle}`,
+      prompt: input.prompt,
+      engines: input.engines,
+    });
+  };
+
+  const handleAdoptArenaWinner = (
+    arenaGroupId: string,
+    winnerThreadId: string,
+    strategy: ArenaAdoptionStrategy,
+  ) => {
+    const projectId = store.state.projectId;
+    if (!projectId) {
+      return;
+    }
+    wsClient?.adoptArenaWinner({
+      projectId,
+      arenaGroupId,
+      winnerThreadId,
+      strategy,
+    });
+  };
+
+  const handleDiscardArena = (arenaGroupId: string) => {
+    const projectId = store.state.projectId;
+    if (!projectId) {
+      return;
+    }
+    wsClient?.discardArena({
+      projectId,
+      arenaGroupId,
+    });
+  };
+
+  const handleScheduleReminder = (threadId: string, remindAt: number, note?: string) => {
+    const projectId = store.state.projectId;
+    if (!projectId) {
+      return;
+    }
+    wsClient?.scheduleReminder({
+      projectId,
+      threadId,
+      remindAt,
+      ...(note !== undefined ? { note } : {}),
+    });
+  };
+
+  const handleCancelReminder = (threadId: string) => {
+    const projectId = store.state.projectId;
+    if (!projectId) {
+      return;
+    }
+    wsClient?.cancelReminder({
+      projectId,
+      threadId,
+    });
+  };
+
+  const handleAcceptFailover = (suggestionId: string, targetEngine?: EngineId) => {
+    const projectId = store.state.projectId;
+    if (!projectId) {
+      return;
+    }
+    wsClient?.acceptFailover({
+      projectId,
+      suggestionId,
+      ...(targetEngine !== undefined ? { targetEngine } : {}),
+    });
+  };
+
+  const handleDismissFailover = (suggestionId: string) => {
+    const projectId = store.state.projectId;
+    if (!projectId) {
+      return;
+    }
+    wsClient?.dismissFailover({
+      projectId,
+      suggestionId,
+    });
+  };
+
+  const handleUpdateProjectSettings = (input: ProjectSettingsUpdateInput) => {
+    const projectId = store.state.projectId;
+    if (!projectId) {
+      return;
+    }
+    wsClient?.updateProjectSettings({
+      projectId,
+      ...(input.autoFailoverEnabled !== undefined
+        ? { autoFailoverEnabled: input.autoFailoverEnabled }
+        : {}),
+      ...(input.worktreeSetupScript !== undefined
+        ? { worktreeSetupScript: input.worktreeSetupScript }
+        : {}),
+    });
   };
 
   const handleCreatePullRequest = (input: CreatePullRequestFormInput) => {
@@ -371,44 +579,90 @@ export function App() {
   };
 
   return (
-    <div class="flex h-screen w-screen overflow-hidden bg-zinc-950 text-zinc-100">
+    <div
+      data-pending-failover-ids={projectPendingFailoverIds()}
+      class="flex h-screen w-screen overflow-hidden bg-zinc-950 text-zinc-100"
+    >
       <LeftSidebar
         connectionStatus={wsClient.status()}
         projects={projectsList()}
         activeProjectId={store.state.projectId}
         threads={projectThreads()}
         threadsById={store.state.threads}
+        arenas={projectArenas()}
         selectedThreadId={store.state.selectedThreadId}
+        selectedArenaId={store.state.selectedArenaId}
         inboxPendingCount={store.state.inboxPendingCount}
         pendingPermissionCountByThread={pendingPermissionCountByThread()}
         conflictsByThread={store.state.conflicts}
         worktreesByThread={store.state.worktrees}
+        isConnected={isConnected()}
         onSelectProject={handleSelectProject}
         onSelectThread={handleSelectThread}
+        onSelectArena={handleSelectArena}
+        onCancelReminder={handleCancelReminder}
         onCreateProject={handleCreateProject}
         onCreateThread={handleCreateThread}
       />
 
-      <ChatTimeline
-        thread={selectedThread()}
-        activeTurn={activeTurn()}
-        itemIds={activeTimelineIds()}
-        items={store.state.items}
-        pendingMessageIds={pendingMessageIds()}
-        safeMode={store.state.safeMode}
-        inboxPendingCount={store.state.inboxPendingCount}
-        autonomousPaused={store.state.autonomousPaused}
-        autonomousTurnsSinceUser={store.state.autonomousTurnsSinceUser}
-        autonomousPauseReason={store.state.autonomousPauseReason}
-        lastError={store.state.lastError}
-        isConnected={isConnected()}
-        onSendPrompt={handleSendPrompt}
-        onCancelTurn={handleCancelTurn}
-        onSwitchEngine={handleSwitchEngine}
-        onSelectThread={handleSelectThread}
-        onResumeAutonomousLoop={handleResumeAutonomousLoop}
-        onDismissError={() => store.clearError()}
-      />
+      <Show
+        when={selectedArena()}
+        fallback={
+          <ChatTimeline
+            thread={selectedThread()}
+            threads={store.state.threads}
+            activeTurn={activeTurn()}
+            itemIds={activeTimelineIds()}
+            items={store.state.items}
+            pendingMessageIds={pendingMessageIds()}
+            safeMode={store.state.safeMode}
+            engineCircuits={store.state.engineCircuits}
+            circuitNowMs={store.circuitNowMs()}
+            pendingFailovers={pendingFailovers()}
+            inboxPendingCount={store.state.inboxPendingCount}
+            autonomousPaused={store.state.autonomousPaused}
+            autonomousTurnsSinceUser={store.state.autonomousTurnsSinceUser}
+            autonomousPauseReason={store.state.autonomousPauseReason}
+            lastError={store.state.lastError}
+            isConnected={isConnected()}
+            draft={currentThreadDraft()}
+            onDraftChange={handleDraftChange}
+            onSendPrompt={handleSendPrompt}
+            onBtwRequested={handleBtwRequested}
+            onForkThread={handleForkThread}
+            onStartArena={handleStartArena}
+            onAcceptFailover={handleAcceptFailover}
+            onDismissFailover={handleDismissFailover}
+            onCancelTurn={handleCancelTurn}
+            onSwitchEngine={handleSwitchEngine}
+            onSelectThread={handleSelectThread}
+            onResumeAutonomousLoop={handleResumeAutonomousLoop}
+            onDismissError={() => store.clearError()}
+          />
+        }
+      >
+        {(arena) => (
+          <ArenaSplitView
+            arena={arena()}
+            threads={store.state.threads}
+            turns={store.state.turns}
+            diffs={store.state.diffs}
+            diffLoading={store.state.diffLoading}
+            diffError={store.state.diffError}
+            diffReceivedCount={store.state.diffReceivedCount}
+            worktrees={store.state.worktrees}
+            safeMode={store.state.safeMode}
+            lastError={store.state.lastError}
+            isConnected={isConnected()}
+            onBackToChat={handleBackToChat}
+            onSelectThread={handleSelectThread}
+            onRequestDiff={handleRequestDiffForThread}
+            onAdoptWinner={handleAdoptArenaWinner}
+            onDiscardArena={handleDiscardArena}
+            onDismissError={() => store.clearError()}
+          />
+        )}
+      </Show>
 
       <RightInspector
         connectionStatus={wsClient.status()}
@@ -416,12 +670,15 @@ export function App() {
         wsUrl={wsClient.wsUrl}
         epoch={store.state.epoch}
         seq={store.state.seq}
+        activeProject={activeProject()}
         activeTurn={activeTurn()}
         selectedThreadId={store.state.selectedThreadId}
         threads={store.state.threads}
         permissions={allPermissions()}
         tasks={projectTasks()}
         sharedContext={store.state.sharedContext}
+        engineCircuits={store.state.engineCircuits}
+        circuitNowMs={store.circuitNowMs()}
         inboxPendingCount={store.state.inboxPendingCount}
         autonomousPaused={store.state.autonomousPaused}
         autonomousTurnsSinceUser={store.state.autonomousTurnsSinceUser}
@@ -445,6 +702,9 @@ export function App() {
         onReplaceContextSection={handleReplaceContextSection}
         onAppendContextEntry={handleAppendContextEntry}
         onReviewContextProposal={handleReviewContextProposal}
+        onScheduleReminder={handleScheduleReminder}
+        onCancelReminder={handleCancelReminder}
+        onUpdateProjectSettings={handleUpdateProjectSettings}
       />
     </div>
   );

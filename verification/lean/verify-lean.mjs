@@ -47,6 +47,12 @@ const PRIMARY_TARGETS = [
     theorem: "TurnContract.turnContractAndSafety_invariants",
     view: "TurnContractAndSafety.view.mjs",
   },
+  {
+    id: "circuit-arena",
+    file: "CircuitBreakerAndArena.lean",
+    theorem: "CircuitArena.circuitBreakerAndArena_invariants",
+    view: "CircuitBreakerAndArena.view.mjs",
+  },
 ];
 
 const AUXILIARY_AUDIT_TARGETS = [
@@ -79,6 +85,31 @@ const AUXILIARY_AUDIT_TARGETS = [
     id: "aux-coord-untrusted-human",
     file: "TurnContractAndSafety.lean",
     theorem: "TurnContract.coordinator_untrusted_spawn_waits_human",
+  },
+  {
+    id: "aux-circuit-trip",
+    file: "CircuitBreakerAndArena.lean",
+    theorem: "CircuitArena.tripCircuit_blocks_and_excludes_failed",
+  },
+  {
+    id: "aux-arena-spawn-valid",
+    file: "CircuitBreakerAndArena.lean",
+    theorem: "CircuitArena.spawnArena_valid",
+  },
+  {
+    id: "aux-arena-adopt-succeeds",
+    file: "CircuitBreakerAndArena.lean",
+    theorem: "CircuitArena.adoptWinner_succeeds_for_participant",
+  },
+  {
+    id: "aux-arena-adopt-valid",
+    file: "CircuitBreakerAndArena.lean",
+    theorem: "CircuitArena.adoptWinner_preserves_validArena",
+  },
+  {
+    id: "aux-arena-adopt-twice",
+    file: "CircuitBreakerAndArena.lean",
+    theorem: "CircuitArena.adoptWinner_twice_fails",
   },
 ];
 

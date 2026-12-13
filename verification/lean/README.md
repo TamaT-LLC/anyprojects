@@ -54,6 +54,26 @@ STATECHART_MISE_DATA_DIR="$HOME/.cache/anyprojects-statechart-mise/lean" pnpm ve
 | `TurnContract.safeMode_monotone_record`                | Auxiliary 監査                 | 既定閾値 (`3`)・既定ウィンドウ (`300000ms`) での異常終了追記 (`existing ++ [now]`) は Safe Mode を維持する |
 | `TurnContract.coordinator_untrusted_spawn_waits_human` | Auxiliary 監査                 | Coordinator の `untrusted` ターンからの `spawn_worker` は厳密に `requireHumanApproval` を返す              |
 
+### 3. `CircuitBreakerAndArena.lean` (`out/circuit-arena/`)
+
+対象: `docs/01-product-spec.md` (§2.3, §2.5)、`packages/contracts/src/{engines,domain}.ts`、`apps/server/src/mcp/uds-mcp-server.ts` (`handleForkArena`)。
+
+| 定理名                                                   | 区分                           | 証明内容                                                                                                                        |
+| :------------------------------------------------------- | :----------------------------- | :------------------------------------------------------------------------------------------------------------------------------ |
+| `CircuitArena.circuitBreakerAndArena_invariants`         | Primary (`out/circuit-arena/`) | 下記 6 つの Circuit Breaker・Quota フェイルオーバー・Arena 公平性/勝者採用不変条件を統合したマスター定理                        |
+| `CircuitArena.open_circuit_blocks_dispatch`              | Primary 配下                   | サーキット状態が `open` のエンジンへは `canDispatch` が常に `false` となり絶対にディスパッチされない                            |
+| `CircuitArena.failover_never_selects_failed_or_open`     | Primary 配下                   | `selectFailoverTarget` は失敗元エンジン自身および非 `closed`（`open` / `half_open`）のエンジンを絶対に選択しない                |
+| `CircuitArena.selectFailoverTarget_satisfies_candidate`  | Primary 配下                   | `selectFailoverTarget` が `some target` を返すとき `isFailoverCandidate` が真であることを示す配列走査補題                       |
+| `CircuitArena.all_open_returns_none`                     | Primary 配下                   | 全エンジンが非 `closed` のとき `selectFailoverTarget` は必ず `none` を返し、人間エスカレーションを強制し連鎖クォータ枯渇を防ぐ  |
+| `CircuitArena.arena_fairness_shared_snapshot`            | Primary 配下                   | `ValidArena` を満たす Arena 内の任意の 2 Worker は同一の `(baseCommit, contextVersion)` スナップショットを共有する              |
+| `CircuitArena.adopt_produces_unique_winner`              | Primary 配下                   | 参加 Worker の勝者採用により `status = adopted`・`winnerId = some chosenId` が確定し、非勝者全員が `archived`・勝者が `winner` になる |
+| `CircuitArena.adopted_arena_irreversible`                | Primary 配下                   | `status = adopted` 確定後の `adoptWinner` は任意の候補 ID に対して必ず `none` を返し、勝者差し替え・二重採用を許さない          |
+| `CircuitArena.tripCircuit_blocks_and_excludes_failed`    | Auxiliary 監査                 | `QuotaExceededError` による `tripCircuit` 後は失敗元へのディスパッチが遮断され、選択されたフェイルオーバー先は元の状態でも `closed` である |
+| `CircuitArena.spawnArena_valid`                          | Auxiliary 監査                 | `spawnArena` が構成する Arena は任意の参加者リストに対して常に `ValidArena`（同一スナップショット共有）を満たす                 |
+| `CircuitArena.adoptWinner_succeeds_for_participant`      | Auxiliary 監査                 | `running` / `comparing` 状態の Arena で参加 Worker を指定した `adoptWinner` は必ず `some next` で成功する（非空性保証）         |
+| `CircuitArena.adoptWinner_preserves_validArena`          | Auxiliary 監査                 | `adoptWinner` は Worker 状態のみを更新し、`ValidArena`（固定スナップショット不変条件）を保持する                                |
+| `CircuitArena.adoptWinner_twice_fails`                   | Auxiliary 監査                 | 1 回目の `adoptWinner` 成功後、2 回目の `adoptWinner` 呼び出しは任意の候補 ID に対して常に `none` を返す                        |
+
 ---
 
 ## 監査アーキテクチャ (`verify-lean.mjs`)
@@ -100,3 +120,15 @@ STATECHART_MISE_DATA_DIR="$HOME/.cache/anyprojects-statechart-mise/lean" pnpm ve
 4. **Coordinator Read-Only 防御および `untrusted` `spawn_worker` 承認ゲート（設計仕様モデルに対する証明）**:
    - `untrusted_spawn_requires_approval`・`coordinator_untrusted_spawn_waits_human`・`coordinator_readonly_denies_mutations` は **Phase 3 / Phase 5 設計仕様**（`docs/01-product-spec.md` §2.1, §3.4 および `docs/03-acp-mcp-protocol-spec.md` §2.2, §3.1）に対する先行形式証明である。
    - Phase 1 現行コードには `ThreadRole` / `TrustLevel` の型定義と `turns.trust_level` 永続化（既定 `"trusted"`）までが実装されており、内蔵 MCP ブリッジの `spawn_worker` 実行ゲートおよび Coordinator 向け ACP Permission 強制ハンドラは Phase 3 / Phase 5 で実装予定（未実装ギャップ）。
+
+### 3. `CircuitBreakerAndArena.lean` と現行実装・設計仕様
+
+1. **Engine Circuit Breaker & Quota Failover（設計仕様モデルに対する証明）**:
+   - `open_circuit_blocks_dispatch`・`failover_never_selects_failed_or_open`・`all_open_returns_none`・`tripCircuit_blocks_and_excludes_failed` は **Phase 4 設計仕様**（`docs/01-product-spec.md` §2.5）に対する先行形式証明である。
+   - 現行コードには `EngineId` / `EngineErrorKind`（`QuotaExceededError`）の型定義（`packages/contracts/src/engines.ts:1-18`）およびプロジェクト単位の `autoFailoverEnabled` フラグ（既定 `false`、`packages/contracts/src/domain.ts:62`・`apps/server/src/db/schema.ts:53`）が実装済みだが、エンジン単位 Circuit Breaker 状態機械（`closed` / `open` / `half_open`）と `selectFailoverTarget` / Handoff Packet 生成ランタイムは Phase 4 で実装予定（未実装ギャップ）。
+2. **Arena 公平性前提 `ValidArena` と現行 `handleForkArena` のギャップ (`apps/server/src/mcp/uds-mcp-server.ts:673-740`)**:
+   - `arena_fairness_shared_snapshot` は、Arena 起動時に解決・固定された単一の `(baseCommit, contextVersion, taskPrompt)` スナップショットを全 Worker へ渡す前提 `ValidArena`（`spawnArena_valid` で構成可能）の下で公平性を証明している。
+   - 現行 Phase 3 の `handleForkArena`（`uds-mcp-server.ts:703-736`）は共通の `arenaGroupId` と `baseBranch` を渡してエンジンごとに `SpawnWorkerFromMcp` を逐次 enqueue するのみで、起動前の `baseCommit` SHA および `SharedContext` バージョンの事前固定（スナップショットピン留め）は未実装である。ループ実行中にベースブランチや Shared Context が更新された場合、Worker 間で前提スナップショットがずれる実装ギャップがあるため、Phase 4 で `baseCommit` / `contextVersion` の事前解決・固定が必要。
+3. **Arena 単一勝者採用 (`adoptWinner`) の不可逆性（設計仕様モデルに対する証明）**:
+   - `adopt_produces_unique_winner`・`adopted_arena_irreversible`・`adoptWinner_twice_fails` は `docs/01-product-spec.md` §2.3 の採用アクション仕様に対する先行形式証明である。
+   - 現行コードには `threads.arena_group_id` / `tasks.arena_group_id` の永続化（`apps/server/src/db/schema.ts:75,203`）までが存在し、Split Diff View からの勝者確定（マージ/PR 作成・敗者 Worktree/Thread の `archived` 化・二重採用拒否）を司る Arena 状態テーブルおよび `adoptWinner` ハンドラは Phase 4 で実装予定（未実装ギャップ）。なお、本モデルは `adoptWinner` による原子的状態遷移を仮定しているため、実実装でも SQLite トランザクション／直列化 `CommandQueue` 経由で `status IN ('running', 'comparing')` の原子的検証と `archived` 一括遷移を強制する必要がある。

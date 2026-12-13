@@ -75,11 +75,11 @@
 - [x] `coordinator_inbox` スケジューラ（デバウンスバッチ、System ターン中のユーザー発話自動 cancel 割り込み、自律ターン上限ガード）
 - [x] SQLite 正本の Shared Context UI（`append_entry` / `replace_section` / `propose_context_update` 承認フロー）と Shared Task Board カンバン UI
 
-### Phase 4: `/btw`・`/fork` Arena・Reminders・Quota Failover
-- [ ] Brief Packet による `/btw` 直接起動・`btwChip` UI・read-only 即答バリアント
-- [ ] Checkpoint Ref + `worktreeSetupScript` による異種エンジン同時 `/fork` Arena と Split Diff 比較・勝者採用 UI
-- [ ] Reminders（wall-clock 再評価＆再浮上通知）
-- [ ] エンジン単位 Circuit Breaker と Handoff Packet によるワンクリック（およびオプトイン自動）フェイルオーバー
+### Phase 4: `/btw`・`/fork` Arena・Reminders・Quota Failover【完了】
+- [x] Brief Packet による `/btw` 直接起動・`btwChip` UI・read-only 即答バリアント
+- [x] Checkpoint Ref + `worktreeSetupScript` による異種エンジン同時 `/fork` Arena と Split Diff 比較・勝者採用 UI
+- [x] Reminders（wall-clock 再評価＆再浮上通知）
+- [x] エンジン単位 Circuit Breaker と Handoff Packet によるワンクリック（およびオプトイン自動）フェイルオーバー
 
 ### Phase 5: Electron Thin Shell (`launchd`)・Tailscale リモート・Subscriptions
 - [ ] `apps/desktop`（Electron）による `ELECTRON_RUN_AS_NODE=1` `launchd` エージェント登録、トレイ常駐、OS ネイティブ通知、drain アップデート

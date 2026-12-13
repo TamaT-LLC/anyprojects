@@ -1,7 +1,11 @@
 import type {
   AggregateKind,
+  ArenaGroup,
+  BtwChipItem,
   CoordinatorInboxItem,
   CoordinatorViolation,
+  EngineCircuitStatus,
+  FailoverSuggestion,
   MessageItem,
   Permission,
   PermissionDecision,
@@ -124,6 +128,7 @@ export type TurnInterruptedEvent = DomainEventBase<
     readonly turnId: string;
     readonly threadId: string;
     readonly reason: string;
+    readonly clearPendingHandover?: boolean;
     readonly endedAt: number;
   }
 >;
@@ -352,8 +357,105 @@ export type CoordinatorViolationRecordedEvent = DomainEventBase<
   }
 >;
 
+export type ProjectSettingsUpdatedEvent = DomainEventBase<
+  "ProjectSettingsUpdated",
+  {
+    readonly project: Project;
+  }
+>;
+
+export type BtwSpawnedEvent = DomainEventBase<
+  "BtwSpawned",
+  {
+    readonly chip: BtwChipItem;
+    readonly ordinal: number;
+  }
+>;
+
+export type ArenaStartedEvent = DomainEventBase<
+  "ArenaStarted",
+  {
+    readonly arena: ArenaGroup;
+  }
+>;
+
+export type ArenaUpdatedEvent = DomainEventBase<
+  "ArenaUpdated",
+  {
+    readonly arena: ArenaGroup;
+  }
+>;
+
+export type ArenaWinnerAdoptedEvent = DomainEventBase<
+  "ArenaWinnerAdopted",
+  {
+    readonly arena: ArenaGroup;
+    readonly winnerThreadId: string;
+    readonly loserThreadIds: readonly string[];
+    readonly strategy: "merge" | "pr";
+    readonly adoptedCommit?: string | null;
+    readonly mergedIntoBranch?: string | null;
+    readonly prUrl?: string | null;
+  }
+>;
+
+export type ArenaDiscardedEvent = DomainEventBase<
+  "ArenaDiscarded",
+  {
+    readonly arena: ArenaGroup;
+    readonly archivedThreadIds: readonly string[];
+  }
+>;
+
+export type ReminderScheduledEvent = DomainEventBase<
+  "ReminderScheduled",
+  {
+    readonly threadId: string;
+    readonly remindAt: number;
+    readonly note: string | null;
+  }
+>;
+
+export type ReminderCancelledEvent = DomainEventBase<
+  "ReminderCancelled",
+  {
+    readonly threadId: string;
+  }
+>;
+
+export type ReminderTriggeredEvent = DomainEventBase<
+  "ReminderTriggered",
+  {
+    readonly threadId: string;
+    readonly triggeredAt: number;
+    readonly note?: string | null;
+  }
+>;
+
+export type EngineCircuitUpdatedEvent = DomainEventBase<
+  "EngineCircuitUpdated",
+  {
+    readonly circuit: EngineCircuitStatus;
+  }
+>;
+
+export type FailoverSuggestedEvent = DomainEventBase<
+  "FailoverSuggested",
+  {
+    readonly suggestion: FailoverSuggestion;
+  }
+>;
+
+export type FailoverResolvedEvent = DomainEventBase<
+  "FailoverResolved",
+  {
+    readonly suggestion: FailoverSuggestion;
+  }
+>;
+
 export type DomainEvent =
   | ProjectCreatedEvent
+  | ProjectSettingsUpdatedEvent
   | ThreadCreatedEvent
   | ThreadEngineSwitchedEvent
   | ThreadStatusChangedEvent
@@ -387,7 +489,18 @@ export type DomainEvent =
   | InboxBatchRequeuedEvent
   | AutonomousLoopPausedEvent
   | AutonomousLoopResumedEvent
-  | CoordinatorViolationRecordedEvent;
+  | CoordinatorViolationRecordedEvent
+  | BtwSpawnedEvent
+  | ArenaStartedEvent
+  | ArenaUpdatedEvent
+  | ArenaWinnerAdoptedEvent
+  | ArenaDiscardedEvent
+  | ReminderScheduledEvent
+  | ReminderCancelledEvent
+  | ReminderTriggeredEvent
+  | EngineCircuitUpdatedEvent
+  | FailoverSuggestedEvent
+  | FailoverResolvedEvent;
 
 export type OutboxEffect =
   | {
@@ -411,7 +524,10 @@ export type OutboxEffect =
         readonly threadId: string;
         readonly repoId: string;
         readonly baseBranch: string;
+        readonly baseRemoteRef?: string | null;
         readonly detached?: boolean;
+        readonly fromCommit?: string;
+        readonly setupScript?: string | null;
       };
     }
   | {
@@ -422,6 +538,9 @@ export type OutboxEffect =
       readonly payload: {
         readonly threadId: string;
         readonly repoId: string;
+        readonly force?: boolean;
+        readonly branchName?: string | null;
+        readonly worktreePath?: string | null;
       };
     }
   | {

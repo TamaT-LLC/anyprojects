@@ -1,4 +1,22 @@
 export {
+  type ArenaAdoptionStrategy,
+  type ArenaDiffTotals,
+  type ArenaWorkerEntry,
+  buildArenaWorkerEntries,
+  computeArenaDiffTotals,
+} from "./components/ArenaSplitView.js";
+export {
+  formatReminderTime,
+  type PartitionedWorkers,
+  partitionWorkerThreads,
+} from "./components/LeftSidebar.js";
+export {
+  computeReminderTimestamp,
+  formatCircuitStateLabel,
+  type ProjectSettingsUpdateInput,
+  type ReminderPreset,
+} from "./components/RightInspector.js";
+export {
   getContextEntriesByDoc,
   partitionContextProposals,
   SHARED_CONTEXT_DOC_LABELS,
@@ -38,6 +56,13 @@ export {
   type ShikiHighlightClient,
   type ShikiWorkerLike,
 } from "./shiki-client.js";
+export {
+  normalizeEngineToken,
+  type ParsedSlashCommand,
+  parseSlashCommand,
+  SLASH_COMMAND_HINTS,
+  type SlashCommandHint,
+} from "./slash-commands.js";
 export {
   type CommandErrorNotice,
   computeStreamAppend,

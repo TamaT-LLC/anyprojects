@@ -1,5 +1,9 @@
 import type {
+  ArenaGroup,
   CoordinatorViolation,
+  EngineCircuitStatus,
+  EngineId,
+  FailoverSuggestion,
   MessageItem,
   Permission,
   Project,
@@ -22,7 +26,7 @@ import type {
   Turn,
   WorkspaceProjectionSnapshot,
 } from "@anyprojects/contracts";
-import { batch } from "solid-js";
+import { batch, createSignal } from "solid-js";
 import { createStore, produce, reconcile } from "solid-js/store";
 
 export type StreamApplyResult =
@@ -76,6 +80,8 @@ export interface WorkspaceStoreState {
   prs: Record<string, PullRequestInfo[]>;
   diffs: Record<string, ThreadDiffPayload>;
   diffLoading: Record<string, boolean>;
+  diffError: Record<string, string | null>;
+  diffReceivedCount: Record<string, number>;
   tasks: Record<string, TaskItem>;
   sharedContext: MutableSharedContextState;
   inboxPendingCount: number;
@@ -84,8 +90,12 @@ export interface WorkspaceStoreState {
   autonomousTurnsSinceUser: number;
   autonomousPauseReason: string | null;
   coordinatorViolations: CoordinatorViolation[];
+  arenas: Record<string, ArenaGroup>;
+  engineCircuits: Partial<Record<EngineId, EngineCircuitStatus>>;
+  failoverSuggestions: Record<string, FailoverSuggestion>;
   safeMode: SafeModeState;
   selectedThreadId: string | null;
+  selectedArenaId: string | null;
   pendingCommands: Record<string, PendingCommandEntry>;
   lastError: CommandErrorNotice | null;
 }
@@ -254,6 +264,55 @@ function cloneCoordinatorViolation(violation: CoordinatorViolation): Coordinator
   };
 }
 
+function cloneArenaGroup(arena: ArenaGroup): ArenaGroup {
+  return {
+    ...arena,
+    engines: [...arena.engines],
+    workerThreadIds: [...arena.workerThreadIds],
+  };
+}
+
+function cloneArenasRecord(
+  record: Readonly<Record<string, ArenaGroup>> | undefined,
+): Record<string, ArenaGroup> {
+  const out: Record<string, ArenaGroup> = {};
+  if (!record) {
+    return out;
+  }
+  for (const [k, v] of Object.entries(record)) {
+    out[k] = cloneArenaGroup(v);
+  }
+  return out;
+}
+
+function cloneEngineCircuits(
+  record: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>> | undefined,
+): Partial<Record<EngineId, EngineCircuitStatus>> {
+  const out: Partial<Record<EngineId, EngineCircuitStatus>> = {};
+  if (!record) {
+    return out;
+  }
+  for (const [k, v] of Object.entries(record)) {
+    if (v) {
+      out[k as EngineId] = { ...v };
+    }
+  }
+  return out;
+}
+
+function cloneFailoverSuggestions(
+  record: Readonly<Record<string, FailoverSuggestion>> | undefined,
+): Record<string, FailoverSuggestion> {
+  const out: Record<string, FailoverSuggestion> = {};
+  if (!record) {
+    return out;
+  }
+  for (const [k, v] of Object.entries(record)) {
+    out[k] = { ...v };
+  }
+  return out;
+}
+
 const MAX_RETAINED_VIOLATIONS = 20;
 
 function pickDefaultThreadId(
@@ -289,6 +348,8 @@ function createInitialState(): WorkspaceStoreState {
     prs: {},
     diffs: {},
     diffLoading: {},
+    diffError: {},
+    diffReceivedCount: {},
     tasks: {},
     sharedContext: createEmptySharedContext(),
     inboxPendingCount: 0,
@@ -297,8 +358,12 @@ function createInitialState(): WorkspaceStoreState {
     autonomousTurnsSinceUser: 0,
     autonomousPauseReason: null,
     coordinatorViolations: [],
+    arenas: {},
+    engineCircuits: {},
+    failoverSuggestions: {},
     safeMode: { active: false },
     selectedThreadId: null,
+    selectedArenaId: null,
     pendingCommands: {},
     lastError: null,
   };
@@ -333,6 +398,49 @@ export function createWorkspaceStore(
     });
 
   const now = env.now ?? (() => Date.now());
+  const [circuitNowMs, setCircuitNowMs] = createSignal<number>(now());
+  let circuitCooldownTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+
+  function clearCircuitCooldownTimer(): void {
+    if (circuitCooldownTimer !== null) {
+      globalThis.clearTimeout(circuitCooldownTimer);
+      circuitCooldownTimer = null;
+    }
+  }
+
+  function scheduleCircuitCooldownTick(
+    circuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>,
+  ): void {
+    clearCircuitCooldownTimer();
+    const currentMs = now();
+    setCircuitNowMs(currentMs);
+    let earliestRemainingMs: number | null = null;
+    for (const circuit of Object.values(circuits)) {
+      if (circuit?.state === "open" && circuit.cooldownUntil !== null) {
+        const remainingMs = circuit.cooldownUntil - currentMs;
+        if (remainingMs > 0) {
+          earliestRemainingMs =
+            earliestRemainingMs === null ? remainingMs : Math.min(earliestRemainingMs, remainingMs);
+        }
+      }
+    }
+    if (earliestRemainingMs !== null) {
+      const delayMs = Math.min(earliestRemainingMs + 25, 2_147_483_647);
+      const timer = globalThis.setTimeout(() => {
+        circuitCooldownTimer = null;
+        scheduleCircuitCooldownTick(state.engineCircuits);
+      }, delayMs);
+      if (
+        typeof timer === "object" &&
+        timer !== null &&
+        "unref" in timer &&
+        typeof (timer as { unref?: () => void }).unref === "function"
+      ) {
+        (timer as { unref: () => void }).unref();
+      }
+      circuitCooldownTimer = timer;
+    }
+  }
 
   // Plain Map for hidden-tab stream coalescing (zero reactive writes while hidden)
   const hiddenStreamBuffer = new Map<string, string>();
@@ -498,7 +606,8 @@ export function createWorkspaceStore(
         break;
       }
 
-      case "btw.spawned": {
+      case "btw.spawned":
+      case "btw.updated": {
         setState("items", op.chip.id, { ...op.chip });
         ensureTimelineContains(op.chip.threadId, op.chip.id);
         break;
@@ -678,6 +787,22 @@ export function createWorkspaceStore(
         setState("coordinatorViolations", next);
         break;
       }
+
+      case "arena.upserted": {
+        setState("arenas", op.arena.id, cloneArenaGroup(op.arena));
+        break;
+      }
+
+      case "circuit.updated": {
+        setState("engineCircuits", op.circuit.engine, { ...op.circuit });
+        scheduleCircuitCooldownTick(state.engineCircuits);
+        break;
+      }
+
+      case "failover.upserted": {
+        setState("failoverSuggestions", op.suggestion.id, { ...op.suggestion });
+        break;
+      }
     }
   }
 
@@ -709,6 +834,9 @@ export function createWorkspaceStore(
     const nextInboxPendingCount = snap.inboxPendingCount ?? 0;
     const nextAutonomousPaused = snap.autonomousPaused ?? false;
     const nextAutonomousTurnsSinceUser = snap.autonomousTurnsSinceUser ?? 0;
+    const nextArenas = cloneArenasRecord(snap.arenas);
+    const nextEngineCircuits = cloneEngineCircuits(snap.engineCircuits);
+    const nextFailoverSuggestions = cloneFailoverSuggestions(snap.failoverSuggestions);
     const nextSafeMode: SafeModeState = snap.safeMode
       ? snap.safeMode.reason !== undefined
         ? { active: snap.safeMode.active, reason: snap.safeMode.reason }
@@ -744,6 +872,12 @@ export function createWorkspaceStore(
       nextThreads,
       isEpochReset ? null : state.selectedThreadId,
     );
+    const nextSelectedArena =
+      !isEpochReset &&
+      state.selectedArenaId !== null &&
+      nextArenas[state.selectedArenaId]?.projectId === snap.projectId
+        ? state.selectedArenaId
+        : null;
 
     batch(() => {
       setState("epoch", frame.epoch);
@@ -771,18 +905,25 @@ export function createWorkspaceStore(
       if (!nextAutonomousPaused) {
         setState("autonomousPauseReason", null);
       }
+      setState("arenas", reconcile(nextArenas, reconcileOpts));
+      setState("engineCircuits", reconcile(nextEngineCircuits, reconcileOpts));
+      setState("failoverSuggestions", reconcile(nextFailoverSuggestions, reconcileOpts));
       setState("safeMode", reconcile(nextSafeMode, reconcileOpts));
       setState("selectedThreadId", nextSelectedThread);
+      setState("selectedArenaId", nextSelectedArena);
 
       if (isEpochReset) {
         setState("pendingCommands", reconcile({}, { merge: false }));
         setState("diffs", reconcile({}, { merge: false }));
         setState("diffLoading", reconcile({}, { merge: false }));
+        setState("diffError", reconcile({}, { merge: false }));
+        setState("diffReceivedCount", reconcile({}, { merge: false }));
         setState("inboxPendingByThread", reconcile({}, { merge: false }));
         setState("coordinatorViolations", []);
         setState("lastError", null);
       }
     });
+    scheduleCircuitCooldownTick(nextEngineCircuits);
 
     return { reset: isEpochReset };
   }
@@ -878,13 +1019,28 @@ export function createWorkspaceStore(
 
   function onDiff(frame: Extract<ServerFrame, { t: "diff" }>): void {
     batch(() => {
-      setState("diffs", frame.diff.threadId, cloneDiffPayload(frame.diff));
-      setState("diffLoading", frame.diff.threadId, false);
+      const tid = frame.diff.threadId;
+      setState("diffs", tid, cloneDiffPayload(frame.diff));
+      setState("diffLoading", tid, false);
+      setState("diffError", tid, null);
+      setState("diffReceivedCount", tid, (state.diffReceivedCount[tid] ?? 0) + 1);
     });
   }
 
   function markDiffLoading(threadId: string, loading = true): void {
-    setState("diffLoading", threadId, loading);
+    batch(() => {
+      setState("diffLoading", threadId, loading);
+      if (loading) {
+        setState("diffError", threadId, null);
+      }
+    });
+  }
+
+  function markDiffError(threadId: string, message: string): void {
+    batch(() => {
+      setState("diffLoading", threadId, false);
+      setState("diffError", threadId, message);
+    });
   }
 
   function onCommandAck(frame: Extract<ServerFrame, { t: "command.ack" }>): void {
@@ -1001,7 +1157,14 @@ export function createWorkspaceStore(
   }
 
   function selectThread(threadId: string | null): void {
-    setState("selectedThreadId", threadId);
+    batch(() => {
+      setState("selectedThreadId", threadId);
+      setState("selectedArenaId", null);
+    });
+  }
+
+  function selectArena(arenaId: string | null): void {
+    setState("selectedArenaId", arenaId);
   }
 
   function selectProject(projectId: string): void {
@@ -1009,11 +1172,16 @@ export function createWorkspaceStore(
       setState("projectId", projectId);
       const nextThread = pickDefaultThreadId(projectId, state.threads, null);
       setState("selectedThreadId", nextThread);
+      setState("selectedArenaId", null);
     });
   }
 
   function clearError(): void {
     setState("lastError", null);
+  }
+
+  function clearDiffLoading(): void {
+    setState("diffLoading", reconcile({}, { merge: false }));
   }
 
   function getHiddenBufferSize(): number {
@@ -1022,10 +1190,12 @@ export function createWorkspaceStore(
 
   function dispose(): void {
     clearHiddenBuffer();
+    clearCircuitCooldownTimer();
   }
 
   return {
     state,
+    circuitNowMs,
     applyFrame,
     onSnapshot,
     onDelta,
@@ -1034,11 +1204,14 @@ export function createWorkspaceStore(
     onBody,
     onDiff,
     markDiffLoading,
+    markDiffError,
+    clearDiffLoading,
     onCommandAck,
     onCommandError,
     addOptimisticUserMessage,
     trackPendingCommand,
     selectThread,
+    selectArena,
     selectProject,
     clearError,
     flushHiddenBuffer,

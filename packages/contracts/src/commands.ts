@@ -1,4 +1,5 @@
 import type {
+  CircuitBreakerState,
   CoordinatorViolationKind,
   InboxItemKind,
   PermissionDecision,
@@ -57,6 +58,8 @@ export interface SendPromptCommand {
   readonly text: string;
   readonly triggerKind?: TurnTriggerKind;
   readonly trustLevel?: TrustLevel;
+  readonly promoteTaskId?: string;
+  readonly promoteQueued?: boolean;
 }
 
 export interface SwitchEngineCommand {
@@ -74,6 +77,7 @@ export interface DispatchTurnCommand {
   readonly threadId: string;
   readonly turnId: string;
   readonly engineSessionId: string | null;
+  readonly repoId?: string | null;
   readonly startCheckpointRef?: string | null;
   readonly preambleBlobSha256?: string | null;
 }
@@ -162,6 +166,7 @@ export interface CompleteTurnCommand {
   readonly projectId: string;
   readonly threadId: string;
   readonly turnId: string;
+  readonly repoId?: string | null;
   readonly endCheckpointRef?: string | null;
 }
 
@@ -172,6 +177,7 @@ export interface FailTurnCommand {
   readonly turnId: string;
   readonly errorKind: EngineErrorKind | string;
   readonly errorDetail: string;
+  readonly repoId?: string | null;
   readonly endCheckpointRef?: string | null;
 }
 
@@ -181,6 +187,7 @@ export interface InterruptTurnCommand {
   readonly threadId: string;
   readonly turnId: string;
   readonly reason: string;
+  readonly preservePendingHandover?: boolean;
   readonly inflightMessages?: readonly {
     readonly messageId: string;
     readonly text: string;
@@ -380,6 +387,172 @@ export interface RecordCoordinatorViolationCommand {
   readonly revertedFiles?: readonly string[];
 }
 
+export interface BtwRequestedCommand {
+  readonly type: "BtwRequested";
+  readonly projectId: string;
+  readonly coordinatorThreadId: string;
+  readonly workerThreadId: string;
+  readonly chipId: string;
+  readonly initialTurnId: string;
+  readonly initialUserMessageId: string;
+  readonly text: string;
+  readonly title?: string;
+  readonly taskId?: string;
+  readonly inboxItemId?: string;
+  readonly mentions?: readonly string[];
+  readonly engine?: EngineId;
+  readonly model?: string | null;
+  readonly effort?: string | null;
+  readonly fromThreadId?: string | null;
+  readonly fromCommit?: string | null;
+  readonly readOnly?: boolean;
+  readonly selectedWorkerThreadId?: string | null;
+  readonly baseBranch?: string | null;
+}
+
+export interface ForkThreadCommand {
+  readonly type: "ForkThread";
+  readonly projectId: string;
+  readonly sourceThreadId: string;
+  readonly newThreadId: string;
+  readonly fromSeq?: number | null;
+  readonly fromCommit?: string | null;
+  readonly engine?: EngineId;
+  readonly model?: string | null;
+  readonly effort?: string | null;
+  readonly title?: string;
+  readonly baseBranch?: string | null;
+  readonly taskId?: string;
+}
+
+export interface StartArenaCommand {
+  readonly type: "StartArena";
+  readonly projectId: string;
+  readonly arenaGroupId: string;
+  readonly sourceThreadId: string;
+  readonly sourceSeq: number;
+  readonly title: string;
+  readonly prompt: string;
+  readonly baseCommit: string;
+  readonly contextVersion: number;
+  readonly contextSnapshotSha256?: string | null;
+  readonly engines: readonly EngineId[];
+  readonly workerThreadIds: readonly string[];
+  readonly initialTurnIds: readonly string[];
+  readonly initialUserMessageIds: readonly string[];
+  readonly taskIds?: readonly string[];
+  readonly baseBranch?: string | null;
+  readonly baseRemoteRef?: string | null;
+  readonly dedupKey?: string;
+  readonly trustLevel?: TrustLevel;
+  readonly permissionId?: string;
+  readonly sourceTurnId?: string;
+}
+
+export interface AdoptArenaWinnerCommand {
+  readonly type: "AdoptArenaWinner";
+  readonly projectId: string;
+  readonly arenaGroupId: string;
+  readonly winnerThreadId: string;
+  readonly strategy?: "merge" | "pr";
+  readonly prTitle?: string;
+  readonly prBody?: string;
+}
+
+export interface FinalizeArenaAdoptionCommand {
+  readonly type: "FinalizeArenaAdoption";
+  readonly projectId: string;
+  readonly arenaGroupId: string;
+  readonly winnerThreadId: string;
+  readonly strategy?: "merge" | "pr";
+  readonly adoptedCommit?: string | null;
+  readonly mergedIntoBranch?: string | null;
+  readonly prUrl?: string | null;
+}
+
+export interface DiscardArenaCommand {
+  readonly type: "DiscardArena";
+  readonly projectId: string;
+  readonly arenaGroupId: string;
+}
+
+export interface ScheduleReminderCommand {
+  readonly type: "ScheduleReminder";
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly remindAt: number;
+  readonly note?: string | null;
+}
+
+export interface CancelReminderCommand {
+  readonly type: "CancelReminder";
+  readonly projectId: string;
+  readonly threadId: string;
+}
+
+export interface TriggerDueReminderCommand {
+  readonly type: "TriggerDueReminder";
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly inboxItemId?: string;
+  readonly triggeredAt?: number;
+  readonly expectedRemindAt?: number;
+}
+
+export interface RecordQuotaFailureCommand {
+  readonly type: "RecordQuotaFailure";
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly engine: EngineId;
+  readonly errorDetail: string;
+  readonly suggestionId: string;
+  readonly cooldownMs?: number;
+  readonly turnId?: string | null;
+  readonly failoverTurnId?: string;
+  readonly failoverUserMessageId?: string;
+  readonly suppressAutoFailover?: boolean;
+}
+
+export interface ResetCircuitBreakerCommand {
+  readonly type: "ResetCircuitBreaker";
+  readonly projectId: string;
+  readonly engine: EngineId;
+  readonly state?: CircuitBreakerState;
+  readonly expectedOpenedAt?: number | null;
+  readonly expectedConsecutiveQuotaErrors?: number;
+  readonly skipThreadIds?: readonly string[];
+}
+
+export interface FlushPendingFailoverHandoverCommand {
+  readonly type: "FlushPendingFailoverHandover";
+  readonly projectId: string;
+  readonly threadId: string;
+}
+
+export interface AcceptFailoverCommand {
+  readonly type: "AcceptFailover";
+  readonly projectId: string;
+  readonly suggestionId: string;
+  readonly targetEngine?: EngineId;
+  readonly failoverTurnId?: string;
+  readonly failoverUserMessageId?: string;
+}
+
+export interface DismissFailoverCommand {
+  readonly type: "DismissFailover";
+  readonly projectId: string;
+  readonly suggestionId: string;
+}
+
+export interface UpdateProjectSettingsCommand {
+  readonly type: "UpdateProjectSettings";
+  readonly projectId: string;
+  readonly autoFailoverEnabled?: boolean;
+  readonly worktreeSetupScript?: string | null;
+  readonly maxConcurrentWorkers?: number;
+  readonly maxAutonomousTurns?: number;
+}
+
 export type Command =
   | CreateProjectCommand
   | CreateThreadCommand
@@ -417,7 +590,22 @@ export type Command =
   | EnqueueInboxItemCommand
   | DeliverInboxBatchCommand
   | RequeueInboxBatchCommand
-  | RecordCoordinatorViolationCommand;
+  | RecordCoordinatorViolationCommand
+  | BtwRequestedCommand
+  | ForkThreadCommand
+  | StartArenaCommand
+  | AdoptArenaWinnerCommand
+  | FinalizeArenaAdoptionCommand
+  | DiscardArenaCommand
+  | ScheduleReminderCommand
+  | CancelReminderCommand
+  | TriggerDueReminderCommand
+  | RecordQuotaFailureCommand
+  | ResetCircuitBreakerCommand
+  | FlushPendingFailoverHandoverCommand
+  | AcceptFailoverCommand
+  | DismissFailoverCommand
+  | UpdateProjectSettingsCommand;
 
 export type ClientCommandPayload =
   | {
@@ -522,4 +710,82 @@ export type ClientCommandPayload =
       readonly type: "ResumeAutonomousLoop";
       readonly projectId: string;
       readonly threadId?: string;
+    }
+  | {
+      readonly type: "BtwRequested";
+      readonly projectId: string;
+      readonly coordinatorThreadId: string;
+      readonly text: string;
+      readonly mentions?: readonly string[];
+      readonly engine?: EngineId;
+      readonly model?: string;
+      readonly effort?: string;
+      readonly fromThreadId?: string;
+      readonly readOnly?: boolean;
+      readonly selectedWorkerThreadId?: string;
+    }
+  | {
+      readonly type: "ForkThread";
+      readonly projectId: string;
+      readonly sourceThreadId: string;
+      readonly fromSeq?: number;
+      readonly engine?: EngineId;
+      readonly model?: string;
+      readonly effort?: string;
+      readonly title?: string;
+    }
+  | {
+      readonly type: "StartArena";
+      readonly projectId: string;
+      readonly sourceThreadId: string;
+      readonly title: string;
+      readonly prompt: string;
+      readonly engines: readonly EngineId[];
+      readonly fromSeq?: number;
+      readonly baseBranch?: string;
+    }
+  | {
+      readonly type: "AdoptArenaWinner";
+      readonly projectId: string;
+      readonly arenaGroupId: string;
+      readonly winnerThreadId: string;
+      readonly strategy?: "merge" | "pr";
+      readonly prTitle?: string;
+      readonly prBody?: string;
+    }
+  | {
+      readonly type: "DiscardArena";
+      readonly projectId: string;
+      readonly arenaGroupId: string;
+    }
+  | {
+      readonly type: "ScheduleReminder";
+      readonly projectId: string;
+      readonly threadId: string;
+      readonly remindAt: number;
+      readonly note?: string;
+    }
+  | {
+      readonly type: "CancelReminder";
+      readonly projectId: string;
+      readonly threadId: string;
+    }
+  | {
+      readonly type: "AcceptFailover";
+      readonly projectId: string;
+      readonly suggestionId: string;
+      readonly targetEngine?: EngineId;
+    }
+  | {
+      readonly type: "DismissFailover";
+      readonly projectId: string;
+      readonly suggestionId: string;
+    }
+  | {
+      readonly type: "UpdateProjectSettings";
+      readonly projectId: string;
+      readonly autoFailoverEnabled?: boolean;
+      readonly worktreeSetupScript?: string | null;
+      readonly maxConcurrentWorkers?: number;
+      readonly maxAutonomousTurns?: number;
     };

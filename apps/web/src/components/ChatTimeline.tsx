@@ -1,17 +1,29 @@
 import {
   ALL_ENGINE_IDS,
+  type BtwChipItem,
+  type EngineCircuitStatus,
   type EngineId,
+  type FailoverSuggestion,
   type MessageItem,
   type SafeModeState,
   type Thread,
+  type ThreadStatus,
   type TimelineItem,
   type ToolCallItem,
   type Turn,
 } from "@anyprojects/contracts";
-import { createEffect, createSignal, For, Match, Show, Switch } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Match, on, Show, Switch } from "solid-js";
+import { parseSlashCommand, SLASH_COMMAND_HINTS } from "../slash-commands.js";
 import type { CommandErrorNotice } from "../store.js";
-import { ENGINE_META, EngineBadge, ToolCallStatusBadge, TurnStatusPill } from "./EngineBadge.js";
+import {
+  ENGINE_META,
+  EngineBadge,
+  ThreadStatusDot,
+  ToolCallStatusBadge,
+  TurnStatusPill,
+} from "./EngineBadge.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
+import { resolveEffectiveCircuitState } from "./RightInspector.js";
 
 const EFFORT_LEVELS = ["", "low", "medium", "high"] as const;
 
@@ -21,13 +33,34 @@ export interface SwitchEngineInput {
   readonly effort?: string | null;
 }
 
+export interface BtwSlashSubmitInput {
+  readonly prompt: string;
+  readonly engine?: EngineId;
+  readonly readOnly: boolean;
+  readonly fromThreadId?: string;
+}
+
+export interface ForkSlashSubmitInput {
+  readonly engine?: EngineId;
+  readonly title?: string;
+}
+
+export interface ArenaSlashSubmitInput {
+  readonly engines: readonly EngineId[];
+  readonly prompt: string;
+}
+
 export interface ChatTimelineProps {
   readonly thread: Thread | undefined;
+  readonly threads: Readonly<Record<string, Thread>>;
   readonly activeTurn: Turn | undefined;
   readonly itemIds: readonly string[];
   readonly items: Readonly<Record<string, TimelineItem>>;
   readonly pendingMessageIds: ReadonlySet<string>;
   readonly safeMode: SafeModeState;
+  readonly engineCircuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
+  readonly circuitNowMs?: number;
+  readonly pendingFailovers: readonly FailoverSuggestion[];
   readonly inboxPendingCount: number;
   readonly autonomousPaused: boolean;
   readonly autonomousTurnsSinceUser: number;
@@ -35,11 +68,18 @@ export interface ChatTimelineProps {
   readonly lastError: CommandErrorNotice | null;
   readonly isConnected: boolean;
   readonly onSendPrompt: (text: string) => void;
+  readonly onBtwRequested: (input: BtwSlashSubmitInput) => void;
+  readonly onForkThread: (input: ForkSlashSubmitInput) => void;
+  readonly onStartArena: (input: ArenaSlashSubmitInput) => void;
+  readonly onAcceptFailover: (suggestionId: string, targetEngine?: EngineId) => void;
+  readonly onDismissFailover: (suggestionId: string) => void;
   readonly onCancelTurn: (turnId: string) => void;
   readonly onSwitchEngine: (input: SwitchEngineInput) => void;
   readonly onSelectThread: (threadId: string) => void;
   readonly onResumeAutonomousLoop: () => void;
   readonly onDismissError: () => void;
+  readonly draft?: string;
+  readonly onDraftChange?: (value: string) => void;
 }
 
 function MessageCard(props: { item: MessageItem; isPendingAck: boolean }) {
@@ -129,8 +169,78 @@ function ToolCallCard(props: { item: ToolCallItem }) {
   );
 }
 
+function btwStatusBadgeClass(status: ThreadStatus): string {
+  switch (status) {
+    case "running":
+      return "border-sky-500/35 bg-sky-500/15 text-sky-300";
+    case "completed":
+      return "border-emerald-500/35 bg-emerald-500/15 text-emerald-300";
+    case "awaiting_permission":
+    case "needs_input":
+      return "border-amber-500/35 bg-amber-500/15 text-amber-300";
+    case "failed":
+    case "blocked":
+      return "border-rose-500/35 bg-rose-500/15 text-rose-300";
+    case "reminded":
+      return "border-violet-500/35 bg-violet-500/15 text-violet-300";
+    default:
+      return "border-zinc-700 bg-zinc-800/80 text-zinc-300";
+  }
+}
+
+function BtwChipCard(props: {
+  readonly chip: BtwChipItem;
+  readonly workerThread: Thread | undefined;
+  readonly onSelectThread: (threadId: string) => void;
+}) {
+  const engine = () => props.workerThread?.preferredEngine ?? props.chip.engine;
+  const readOnly = () => Boolean(props.chip.readOnly ?? props.workerThread?.readOnly);
+  const status = (): ThreadStatus => props.workerThread?.status ?? props.chip.status ?? "queued";
+
+  return (
+    <button
+      type="button"
+      data-btw-chip-id={props.chip.id}
+      data-btw-worker-id={props.chip.workerThreadId}
+      data-btw-readonly={readOnly() ? "true" : "false"}
+      aria-label={`Open /btw thread: ${props.chip.title}`}
+      onClick={() => props.onSelectThread(props.chip.workerThreadId)}
+      class="group flex w-fit max-w-full flex-wrap items-center gap-2 rounded-xl border border-indigo-500/35 bg-indigo-950/30 px-3 py-1.5 text-left text-[12px] text-indigo-100 transition-colors hover:border-indigo-400/60 hover:bg-indigo-950/55"
+    >
+      <span class="rounded bg-indigo-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-indigo-300">
+        /btw
+      </span>
+      <Show when={engine()}>{(eng) => <EngineBadge engine={eng()} compact />}</Show>
+      <Show when={readOnly()}>
+        <span class="rounded border border-cyan-500/35 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase text-cyan-300">
+          read-only
+        </span>
+      </Show>
+      <span class="max-w-[320px] truncate font-medium text-zinc-100">{props.chip.title}</span>
+      <span
+        class={`inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 font-mono text-[9.5px] uppercase ${btwStatusBadgeClass(
+          status(),
+        )}`}
+      >
+        <ThreadStatusDot status={status()} />
+        {status()}
+      </span>
+      <span class="text-indigo-400 transition-transform group-hover:translate-x-0.5">→</span>
+    </button>
+  );
+}
+
 export function ChatTimeline(props: ChatTimelineProps) {
-  const [draft, setDraft] = createSignal("");
+  const [localDraft, setLocalDraft] = createSignal("");
+  const draft = () => props.draft ?? localDraft();
+  const setDraft = (value: string) => {
+    if (props.onDraftChange) {
+      props.onDraftChange(value);
+    } else {
+      setLocalDraft(value);
+    }
+  };
+  const [slashError, setSlashError] = createSignal<string | null>(null);
   const [showModelOptions, setShowModelOptions] = createSignal(false);
   const [modelDraft, setModelDraft] = createSignal("");
   const [effortDraft, setEffortDraft] = createSignal("");
@@ -142,6 +252,33 @@ export function ChatTimeline(props: ChatTimelineProps) {
     const t = props.thread;
     setModelDraft(t?.preferredModel ?? "");
     setEffortDraft(t?.preferredEffort ?? "");
+  });
+
+  createEffect(
+    on(
+      () => props.thread?.id,
+      () => {
+        setSlashError(null);
+      },
+      { defer: true },
+    ),
+  );
+
+  const currentEngineCircuitState = createMemo(() => {
+    const eng = props.thread?.preferredEngine;
+    return resolveEffectiveCircuitState(
+      eng ? props.engineCircuits[eng] : undefined,
+      props.circuitNowMs,
+    );
+  });
+
+  const matchingSlashHint = createMemo(() => {
+    const trimmed = draft().trimStart();
+    if (!trimmed.startsWith("/")) {
+      return null;
+    }
+    const token = trimmed.split(/\s+/)[0]?.toLowerCase() ?? "";
+    return SLASH_COMMAND_HINTS.find((hint) => hint.command.startsWith(token)) ?? null;
   });
 
   const isTurnActive = () => {
@@ -177,7 +314,39 @@ export function ChatTimeline(props: ChatTimelineProps) {
     if (!text || !props.thread || !props.isConnected) {
       return;
     }
-    props.onSendPrompt(text);
+    const parsed = parseSlashCommand(text);
+    if (parsed.kind === "error") {
+      setSlashError(parsed.message);
+      return;
+    }
+    setSlashError(null);
+
+    switch (parsed.kind) {
+      case "btw":
+        props.onBtwRequested({
+          prompt: parsed.prompt,
+          readOnly: parsed.readOnly,
+          ...(parsed.engine !== undefined ? { engine: parsed.engine } : {}),
+          ...(parsed.fromThreadId !== undefined ? { fromThreadId: parsed.fromThreadId } : {}),
+        });
+        break;
+      case "fork":
+        props.onForkThread({
+          ...(parsed.engine !== undefined ? { engine: parsed.engine } : {}),
+          ...(parsed.title !== undefined ? { title: parsed.title } : {}),
+        });
+        break;
+      case "arena":
+        props.onStartArena({
+          engines: parsed.engines,
+          prompt: parsed.prompt,
+        });
+        break;
+      case "prompt":
+        props.onSendPrompt(parsed.text);
+        break;
+    }
+
     setDraft("");
     stickToBottom = true;
   };
@@ -249,10 +418,101 @@ export function ChatTimeline(props: ChatTimelineProps) {
         </div>
       </Show>
 
+      {/* Quota Failover Suggestion Banners */}
+      <Show when={props.pendingFailovers.length > 0}>
+        <section
+          aria-label="Failover Suggestions"
+          class="divide-y divide-amber-500/25 border-b border-amber-500/35 bg-amber-950/45"
+        >
+          <For each={props.pendingFailovers}>
+            {(suggestion) => {
+              const failedLabel = () => ENGINE_META[suggestion.failedEngine].label;
+              const targetEngine = () => suggestion.suggestedEngine;
+              const targetLabel = () => {
+                const target = targetEngine();
+                return target ? ENGINE_META[target].label : null;
+              };
+              const suggestionThread = () => props.threads[suggestion.threadId];
+              const suggestionStaleOrArchived = () => {
+                const th = suggestionThread();
+                return (
+                  !th || th.status === "archived" || th.preferredEngine !== suggestion.failedEngine
+                );
+              };
+              const threadTitle = () => suggestionThread()?.title ?? suggestion.threadId.slice(-6);
+
+              return (
+                <div
+                  data-failover-id={suggestion.id}
+                  data-failover-status={suggestion.status}
+                  class="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-[12px] text-amber-100"
+                >
+                  <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                    <span class="shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-amber-300">
+                      Quota Failover
+                    </span>
+                    <span class="truncate text-amber-100/95">
+                      <Show
+                        when={targetLabel()}
+                        fallback={`${failedLabel()} reached quota on ${threadTitle()} — no healthy automatic fallback engine is available right now. Wait for cooldown or switch engines manually.`}
+                      >
+                        {(nextEngineLabel) =>
+                          `${failedLabel()} reached quota on ${threadTitle()} (${suggestion.reason}). Continue with ${nextEngineLabel()} using current worktree & checkpoint?`
+                        }
+                      </Show>
+                    </span>
+                  </div>
+
+                  <div class="flex shrink-0 items-center gap-1.5">
+                    <Show when={targetEngine()}>
+                      {(target) => {
+                        const targetBlocked = () =>
+                          resolveEffectiveCircuitState(
+                            props.engineCircuits[target()],
+                            props.circuitNowMs,
+                          ) === "open";
+                        return (
+                          <button
+                            type="button"
+                            data-failover-action="accept"
+                            aria-label={`Switch to ${ENGINE_META[target()].label} & Continue`}
+                            disabled={
+                              !props.isConnected || targetBlocked() || suggestionStaleOrArchived()
+                            }
+                            onClick={() => props.onAcceptFailover(suggestion.id, target())}
+                            class="rounded-md border border-emerald-400/40 bg-emerald-600/90 px-2.5 py-1 text-[11.5px] font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-50"
+                          >
+                            Switch to {ENGINE_META[target()].label} &amp; Continue
+                          </button>
+                        );
+                      }}
+                    </Show>
+                    <button
+                      type="button"
+                      data-failover-action="dismiss"
+                      aria-label="Dismiss Failover"
+                      disabled={!props.isConnected}
+                      onClick={() => props.onDismissFailover(suggestion.id)}
+                      class="rounded-md border border-amber-400/30 bg-amber-500/10 px-2 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/20 disabled:opacity-50"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              );
+            }}
+          </For>
+        </section>
+      </Show>
+
       {/* Command Error Banner */}
       <Show when={props.lastError}>
         {(err) => (
-          <div class="flex items-center justify-between border-b border-rose-500/30 bg-rose-950/40 px-4 py-2 text-[12px] text-rose-200">
+          <div
+            role="alert"
+            data-command-error="true"
+            class="flex items-center justify-between border-b border-rose-500/30 bg-rose-950/40 px-4 py-2 text-[12px] text-rose-200"
+          >
             <div class="flex items-center gap-2 min-w-0">
               <span class="rounded bg-rose-500/20 px-1.5 py-0.5 font-mono text-[10px] uppercase text-rose-300">
                 {err().code}
@@ -288,6 +548,31 @@ export function ChatTimeline(props: ChatTimelineProps) {
                   {t().role}
                 </span>
                 <EngineBadge engine={t().preferredEngine} />
+                <Show when={currentEngineCircuitState() !== "closed"}>
+                  <Show
+                    when={currentEngineCircuitState() === "open"}
+                    fallback={
+                      <span
+                        title="Circuit breaker cooldown expired; half-open probe ready"
+                        class="rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-300"
+                      >
+                        Half-Open
+                      </span>
+                    }
+                  >
+                    <span
+                      title="Circuit breaker open due to quota limit"
+                      class="rounded-full border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-rose-300"
+                    >
+                      Open (Cooldown)
+                    </span>
+                  </Show>
+                </Show>
+                <Show when={t().readOnly}>
+                  <span class="rounded border border-cyan-500/35 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] uppercase text-cyan-300">
+                    read-only
+                  </span>
+                </Show>
                 <Show when={t().preferredModel || t().preferredEffort}>
                   <span class="hidden truncate rounded border border-zinc-800 bg-zinc-900/80 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400 xl:inline">
                     {[t().preferredModel, t().preferredEffort].filter(Boolean).join(" · ")}
@@ -445,28 +730,16 @@ export function ChatTimeline(props: ChatTimelineProps) {
                             {(tc) => <ToolCallCard item={tc() as ToolCallItem} />}
                           </Match>
                           <Match when={resolved().kind === "btwChip" && resolved()}>
-                            {(chip) => (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const c = chip();
-                                  if (c.kind === "btwChip") {
-                                    props.onSelectThread(c.workerThreadId);
-                                  }
-                                }}
-                                class="inline-flex w-fit items-center gap-2 rounded-full border border-indigo-500/30 bg-indigo-500/10 px-3 py-1 text-[12px] text-indigo-200 hover:bg-indigo-500/20"
-                              >
-                                <span class="font-mono text-[10px] uppercase text-indigo-400">
-                                  /btw
-                                </span>
-                                <span>
-                                  {chip().kind === "btwChip"
-                                    ? (chip() as Extract<TimelineItem, { kind: "btwChip" }>).title
-                                    : ""}
-                                </span>
-                                <span class="text-indigo-400">→</span>
-                              </button>
-                            )}
+                            {(chip) => {
+                              const btwItem = () => chip() as BtwChipItem;
+                              return (
+                                <BtwChipCard
+                                  chip={btwItem()}
+                                  workerThread={props.threads[btwItem().workerThreadId]}
+                                  onSelectThread={props.onSelectThread}
+                                />
+                              );
+                            }}
                           </Match>
                         </Switch>
                       )}
@@ -481,18 +754,77 @@ export function ChatTimeline(props: ChatTimelineProps) {
 
       {/* Composer */}
       <div class="shrink-0 border-t border-zinc-800/90 bg-zinc-950/95 px-4 py-3">
+        {/* Quick Slash Command Hints */}
+        <section
+          aria-label="Slash Command Hints"
+          class="mx-auto mb-2 flex max-w-3xl flex-wrap items-center justify-between gap-2"
+        >
+          <div class="flex flex-wrap items-center gap-1.5">
+            <For each={SLASH_COMMAND_HINTS}>
+              {(hint) => {
+                const active = () => matchingSlashHint()?.command === hint.command;
+                return (
+                  <button
+                    type="button"
+                    title={hint.syntax}
+                    disabled={!props.thread || !props.isConnected}
+                    onClick={() => {
+                      if (draft().trim().length === 0) {
+                        setDraft(hint.template);
+                      }
+                      setSlashError(null);
+                    }}
+                    class={`rounded-md border px-2 py-0.5 font-mono text-[10.5px] transition-colors disabled:opacity-45 ${
+                      active()
+                        ? "border-indigo-400/60 bg-indigo-500/20 text-indigo-200"
+                        : "border-zinc-800 bg-zinc-900/70 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                    }`}
+                  >
+                    {hint.command}
+                  </button>
+                );
+              }}
+            </For>
+          </div>
+          <Show when={matchingSlashHint()}>
+            {(hint) => (
+              <span class="truncate font-mono text-[10.5px] text-indigo-300/90">
+                {hint().syntax}
+              </span>
+            )}
+          </Show>
+        </section>
+
+        <div aria-live="polite" aria-atomic="true" class="mx-auto max-w-3xl">
+          <Show when={slashError()}>
+            {(err) => (
+              <div
+                data-slash-error="true"
+                class="mb-2 rounded-lg border border-amber-500/35 bg-amber-950/35 px-3 py-1.5 font-mono text-[11px] text-amber-200"
+              >
+                {err()}
+              </div>
+            )}
+          </Show>
+        </div>
+
         <div class="mx-auto max-w-3xl rounded-xl border border-zinc-800 bg-zinc-900/70 focus-within:border-sky-500/60">
           <textarea
             rows={3}
             disabled={!props.thread || !props.isConnected}
             value={draft()}
-            onInput={(ev) => setDraft(ev.currentTarget.value)}
+            onInput={(ev) => {
+              setDraft(ev.currentTarget.value);
+              if (slashError() !== null) {
+                setSlashError(null);
+              }
+            }}
             onKeyDown={handleKeyDown}
             placeholder={
               !props.isConnected
                 ? "Waiting for daemon connection…"
                 : props.thread
-                  ? `Message ${ENGINE_META[props.thread.preferredEngine].label}… (Enter to send, Shift+Enter for newline)`
+                  ? `Message ${ENGINE_META[props.thread.preferredEngine].label}… or use /btw, /ask, /fork, /arena`
                   : "Select a thread to start…"
             }
             class="w-full resize-none bg-transparent px-3.5 pt-3 pb-2 text-[13px] text-zinc-100 placeholder-zinc-500 outline-none disabled:opacity-50"

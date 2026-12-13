@@ -1,7 +1,19 @@
-import { execFile } from "node:child_process";
-import { access, copyFile, mkdtemp, realpath, rm, unlink } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import {
+  access,
+  copyFile,
+  lstat,
+  mkdtemp,
+  readFile,
+  readlink,
+  realpath,
+  rm,
+  unlink,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -9,6 +21,632 @@ const execFileAsync = promisify(execFile);
 const SAFE_REF_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 export const CHECKPOINT_REF_PREFIX = "refs/anyprojects/checkpoints";
+export const BASE_COMMIT_MARKER = "anyprojects-base-commit";
+export const SETUP_ARTIFACTS_MARKER = "anyprojects-setup-artifacts.json";
+export const SETUP_STATUS_MARKER = "anyprojects-setup-status.json";
+
+const ISOLATED_GIT_ENV_KEYS = [
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_COMMON_DIR",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_PREFIX",
+  "GIT_SUPER_PREFIX",
+  "GIT_CONFIG",
+  "GIT_CONFIG_PARAMETERS",
+  "GIT_CONFIG_COUNT",
+  "GIT_LITERAL_PATHSPECS",
+  "GIT_GLOB_PATHSPECS",
+  "GIT_NOGLOB_PATHSPECS",
+  "GIT_ICASE_PATHSPECS",
+] as const;
+
+/**
+ * Strips repository/index/per-invocation config override variables inherited from parent
+ * git processes (e.g. git hooks) so commands with `-C <path>` always target `<path>`
+ * while keeping normal global identity and authentication env vars intact.
+ */
+export function createIsolatedGitEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const cleanEnv: NodeJS.ProcessEnv = { ...baseEnv };
+  for (const key of ISOLATED_GIT_ENV_KEYS) {
+    delete cleanEnv[key];
+  }
+  for (const key of Object.keys(cleanEnv)) {
+    if (key.startsWith("GIT_CONFIG_KEY_") || key.startsWith("GIT_CONFIG_VALUE_")) {
+      delete cleanEnv[key];
+    }
+  }
+  return cleanEnv;
+}
+
+export interface SetupArtifactRecord {
+  readonly path: string;
+  readonly sha256?: string | null;
+  readonly gitOid?: string | null;
+  readonly mode?: string | null;
+}
+
+export interface InspectedWorktreeArtifactEntry {
+  readonly gitOid: string | null;
+  readonly mode: string | null;
+}
+
+const DEFAULT_PATHSPEC_CHUNK_BYTES = 16 * 1024;
+const DEFAULT_PATHSPEC_CHUNK_ITEMS = 100;
+
+export function chunkPathsByByteBudget(
+  paths: readonly string[],
+  maxBytes = DEFAULT_PATHSPEC_CHUNK_BYTES,
+  maxItems = DEFAULT_PATHSPEC_CHUNK_ITEMS,
+): string[][] {
+  const chunks: string[][] = [];
+  let current: string[] = [];
+  let currentBytes = 0;
+  for (const entry of paths) {
+    // Include spacing, potential Win32 quoting, and NUL overhead per pathspec argument.
+    const entryBytes = Buffer.byteLength(entry, "utf8") + 4;
+    if (
+      current.length > 0 &&
+      (current.length >= maxItems || currentBytes + entryBytes > maxBytes)
+    ) {
+      chunks.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(entry);
+    currentBytes += entryBytes;
+  }
+  if (current.length > 0) {
+    chunks.push(current);
+  }
+  return chunks;
+}
+
+async function hashBufferWithGit(worktreePath: string, content: Buffer): Promise<string | null> {
+  return new Promise<string | null>((resolvePromise) => {
+    const child = spawn("git", ["hash-object", "--stdin"], {
+      cwd: worktreePath,
+      env: createIsolatedGitEnv(),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const outChunks: Buffer[] = [];
+    let settled = false;
+    const finish = (value: string | null) => {
+      if (!settled) {
+        settled = true;
+        resolvePromise(value);
+      }
+    };
+    child.stdout.on("data", (d: Buffer) => outChunks.push(d));
+    child.on("error", () => finish(null));
+    child.stdin.on("error", () => undefined);
+    child.on("close", (code) => {
+      if (code === 0) {
+        const oid = Buffer.concat(outChunks).toString("utf8").trim();
+        finish(oid.length > 0 ? oid : null);
+      } else {
+        finish(null);
+      }
+    });
+    child.stdin.end(content);
+  });
+}
+
+export async function inspectWorktreeArtifactEntries(
+  worktreePath: string,
+  paths: readonly string[],
+): Promise<Map<string, InspectedWorktreeArtifactEntry>> {
+  const result = new Map<string, InspectedWorktreeArtifactEntry>();
+  const regularFiles: string[] = [];
+  const regularModes = new Map<string, string>();
+  const fileModeRes = await runGit(
+    worktreePath,
+    ["config", "--type=bool", "--get", "core.filemode"],
+    undefined,
+    true,
+  );
+  const useFileMode =
+    fileModeRes.exitCode === 0
+      ? fileModeRes.stdout.trim() !== "false"
+      : process.platform !== "win32";
+  const existingIndexModes = new Map<string, string>();
+
+  for (const relPath of paths) {
+    try {
+      const absPath = join(worktreePath, relPath);
+      const st = await lstat(absPath);
+      if (st.isSymbolicLink()) {
+        const targetBuf = await readlink(absPath, { encoding: "buffer" });
+        result.set(relPath, {
+          gitOid: await hashBufferWithGit(worktreePath, targetBuf),
+          mode: "120000",
+        });
+      } else if (st.isFile()) {
+        regularFiles.push(relPath);
+        if (useFileMode) {
+          // Git determines executable mode solely from the owner execute bit when core.filemode is enabled.
+          regularModes.set(relPath, (st.mode & 0o100) !== 0 ? "100755" : "100644");
+        }
+      } else {
+        result.set(relPath, { gitOid: null, mode: null });
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        result.set(relPath, { gitOid: null, mode: null });
+      } else {
+        throw err;
+      }
+    }
+  }
+  if (!useFileMode && regularFiles.length > 0) {
+    for (const chunk of chunkPathsByByteBudget(regularFiles)) {
+      const lsRes = await runGit(
+        worktreePath,
+        ["--literal-pathspecs", "ls-files", "-s", "-z", "--", ...chunk],
+        undefined,
+        true,
+      );
+      if (lsRes.exitCode === 0) {
+        for (const [path, entry] of parseStagedIndexEntries(lsRes.stdout)) {
+          existingIndexModes.set(path, entry.mode);
+        }
+      }
+    }
+    for (const relPath of regularFiles) {
+      regularModes.set(relPath, existingIndexModes.get(relPath) ?? "100644");
+    }
+  }
+  for (const chunk of chunkPathsByByteBudget(regularFiles)) {
+    const batchRes = await runGit(worktreePath, ["hash-object", "--", ...chunk], undefined, true);
+    const lines =
+      batchRes.exitCode === 0
+        ? batchRes.stdout
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter((line) => line.length > 0)
+        : [];
+    if (batchRes.exitCode === 0 && lines.length === chunk.length) {
+      for (let i = 0; i < chunk.length; i += 1) {
+        const p = chunk[i];
+        const oid = lines[i];
+        if (p && oid) {
+          result.set(p, { gitOid: oid, mode: regularModes.get(p) ?? "100644" });
+        }
+      }
+      continue;
+    }
+    for (const p of chunk) {
+      const singleRes = await runGit(worktreePath, ["hash-object", "--", p], undefined, true);
+      const oid = singleRes.exitCode === 0 ? singleRes.stdout.trim() : "";
+      result.set(p, {
+        gitOid: oid.length > 0 ? oid : null,
+        mode: regularModes.get(p) ?? "100644",
+      });
+    }
+  }
+  return result;
+}
+
+export async function computeGitBlobOids(
+  worktreePath: string,
+  paths: readonly string[],
+): Promise<Map<string, string | null>> {
+  const inspected = await inspectWorktreeArtifactEntries(worktreePath, paths);
+  const result = new Map<string, string | null>();
+  for (const [p, entry] of inspected) {
+    result.set(p, entry.gitOid);
+  }
+  return result;
+}
+
+export async function computeFileFingerprint(absPath: string): Promise<string | null> {
+  try {
+    const st = await lstat(absPath);
+    if (st.isSymbolicLink()) {
+      const target = await readlink(absPath);
+      return `symlink:${createHash("sha256").update(target, "utf8").digest("hex")}`;
+    }
+    if (st.isFile()) {
+      const hash = createHash("sha256");
+      for await (const chunk of createReadStream(absPath)) {
+        hash.update(chunk);
+      }
+      return hash.digest("hex");
+    }
+    return null;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return null;
+    }
+    throw err;
+  }
+}
+
+export async function readWorktreeSetupArtifactRecordsFromGitDir(
+  gitDir: string,
+  options?: { readonly strict?: boolean },
+): Promise<readonly SetupArtifactRecord[]> {
+  const markerPath = join(gitDir, SETUP_ARTIFACTS_MARKER);
+  let raw: string;
+  try {
+    raw = await readFile(markerPath, "utf8");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return [];
+    }
+    if (options?.strict) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`Failed to read setup artifacts marker ${markerPath}: ${msg}`);
+    }
+    return [];
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    if (options?.strict) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`Failed to parse setup artifacts marker ${markerPath}: ${msg}`);
+    }
+    return [];
+  }
+  if (!Array.isArray(parsed)) {
+    if (options?.strict) {
+      throw new Error(`Malformed setup artifacts marker ${markerPath}: expected JSON array`);
+    }
+    return [];
+  }
+  const records: SetupArtifactRecord[] = [];
+  for (const item of parsed) {
+    if (typeof item === "string" && item.length > 0) {
+      records.push({ path: item });
+      continue;
+    }
+    if (
+      item !== null &&
+      typeof item === "object" &&
+      !Array.isArray(item) &&
+      typeof (item as { path?: unknown }).path === "string" &&
+      (item as { path: string }).path.length > 0
+    ) {
+      const rawHash = (item as { sha256?: unknown }).sha256;
+      if (rawHash !== undefined && rawHash !== null && typeof rawHash !== "string") {
+        if (options?.strict) {
+          throw new Error(`Malformed setup artifacts marker ${markerPath}: invalid sha256 field`);
+        }
+        continue;
+      }
+      const rawGitOid = (item as { gitOid?: unknown }).gitOid;
+      if (rawGitOid !== undefined && rawGitOid !== null && typeof rawGitOid !== "string") {
+        if (options?.strict) {
+          throw new Error(`Malformed setup artifacts marker ${markerPath}: invalid gitOid field`);
+        }
+        continue;
+      }
+      const rawMode = (item as { mode?: unknown }).mode;
+      if (rawMode !== undefined && rawMode !== null && typeof rawMode !== "string") {
+        if (options?.strict) {
+          throw new Error(`Malformed setup artifacts marker ${markerPath}: invalid mode field`);
+        }
+        continue;
+      }
+      records.push({
+        path: (item as { path: string }).path,
+        ...(rawHash !== undefined ? { sha256: rawHash as string | null } : {}),
+        ...(rawGitOid !== undefined ? { gitOid: rawGitOid as string | null } : {}),
+        ...(rawMode !== undefined ? { mode: rawMode as string | null } : {}),
+      });
+      continue;
+    }
+    if (options?.strict) {
+      throw new Error(
+        `Malformed setup artifacts marker ${markerPath}: expected array of non-empty paths or artifact records`,
+      );
+    }
+  }
+  return records;
+}
+
+export async function readWorktreeSetupArtifactsFromGitDir(
+  gitDir: string,
+  options?: { readonly strict?: boolean },
+): Promise<readonly string[]> {
+  const records = await readWorktreeSetupArtifactRecordsFromGitDir(gitDir, options);
+  return records.map((record) => record.path);
+}
+
+export interface StagedIndexEntry {
+  readonly mode: string;
+  readonly oid: string;
+}
+
+export type StagedGitRunner = (
+  args: readonly string[],
+) => Promise<{ readonly stdout: string; readonly stderr: string; readonly exitCode: number }>;
+
+export function parseStagedIndexEntries(stdout: string): Map<string, StagedIndexEntry> {
+  const entries = new Map<string, StagedIndexEntry>();
+  if (stdout.length === 0) {
+    return entries;
+  }
+  for (const record of stdout.split("\0")) {
+    if (record.length === 0) {
+      continue;
+    }
+    const tabIdx = record.indexOf("\t");
+    if (tabIdx <= 0) {
+      continue;
+    }
+    const meta = record.slice(0, tabIdx).trim().split(/\s+/);
+    const mode = meta[0] ?? "";
+    const oid = meta[1] ?? "";
+    const filePath = record.slice(tabIdx + 1);
+    if (mode.length > 0 && oid.length > 0 && filePath.length > 0) {
+      entries.set(filePath, { mode, oid });
+    }
+  }
+  return entries;
+}
+
+async function readStagedBlobSha256(
+  worktreePath: string,
+  entry: StagedIndexEntry,
+  gitEnv?: NodeJS.ProcessEnv,
+): Promise<string> {
+  return new Promise<string>((resolvePromise, rejectPromise) => {
+    const child = spawn("git", ["cat-file", "blob", entry.oid], {
+      cwd: worktreePath,
+      env: createIsolatedGitEnv(gitEnv ?? process.env),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const hash = createHash("sha256");
+    let stderrText = "";
+    let settled = false;
+    child.stdout.on("data", (chunk: Buffer) => {
+      hash.update(chunk);
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (stderrText.length < 4096) {
+        stderrText += chunk.toString("utf8");
+      }
+    });
+    child.on("error", (err) => {
+      if (!settled) {
+        settled = true;
+        rejectPromise(err);
+      }
+    });
+    child.on("close", (code) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (code !== 0) {
+        rejectPromise(
+          new Error(
+            `git cat-file blob ${entry.oid} failed with exit code ${String(code)}: ${stderrText.trim()}`,
+          ),
+        );
+        return;
+      }
+      const digest = hash.digest("hex");
+      resolvePromise(entry.mode === "120000" ? `symlink:${digest}` : digest);
+    });
+  });
+}
+
+export function findDivergentStagedWorktreePaths(
+  porcelainStdout: string,
+  ignorePaths?: ReadonlySet<string>,
+): string[] {
+  const divergent = new Set<string>();
+  const stagedDeleted = new Set<string>();
+  const untracked = new Set<string>();
+  const isNul = porcelainStdout.includes("\0");
+  const tokens = isNul ? porcelainStdout.split("\0") : porcelainStdout.split(/\r?\n/);
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (!token || token.length < 4) {
+      continue;
+    }
+    const x = token[0] ?? " ";
+    const y = token[1] ?? " ";
+    const entryPath = token.slice(3);
+    if (isNul && (x === "R" || x === "C")) {
+      const origPath = tokens[i + 1];
+      i += 1;
+      if (origPath) {
+        stagedDeleted.add(origPath);
+      }
+    }
+    const indexChanged = x !== " " && x !== "?" && x !== "!";
+    const worktreeChanged = y !== " " && y !== "?" && y !== "!";
+    if (indexChanged && worktreeChanged) {
+      divergent.add(entryPath);
+    }
+    if (x === "D") {
+      stagedDeleted.add(entryPath);
+    }
+    if (x === "?" && y === "?") {
+      untracked.add(entryPath);
+    }
+  }
+
+  for (const delPath of stagedDeleted) {
+    if (untracked.has(delPath)) {
+      divergent.add(delPath);
+      continue;
+    }
+    const delPrefix = `${delPath}/`;
+    for (const uPath of untracked) {
+      if (uPath.startsWith(delPrefix) || delPath.startsWith(`${uPath}/`)) {
+        divergent.add(delPath);
+        divergent.add(uPath);
+      }
+    }
+  }
+
+  return [...divergent].filter((p) => !ignorePaths?.has(p));
+}
+
+export async function filterUnchangedStagedSetupArtifactPaths(
+  worktreePath: string,
+  records: readonly SetupArtifactRecord[],
+  runGitInTargetIndex: StagedGitRunner,
+  gitEnv?: NodeJS.ProcessEnv,
+  parentRef?: string | null,
+): Promise<string[]> {
+  const unchanged: string[] = [];
+  const fingerprinted: SetupArtifactRecord[] = records.filter(
+    (record) => record.gitOid !== undefined || record.sha256 !== undefined,
+  );
+  if (fingerprinted.length === 0) {
+    return unchanged;
+  }
+
+  const stagedEntries = new Map<string, StagedIndexEntry>();
+  for (const chunk of chunkPathsByByteBudget(fingerprinted.map((r) => r.path))) {
+    const res = await runGitInTargetIndex([
+      "--literal-pathspecs",
+      "ls-files",
+      "-s",
+      "-z",
+      "--",
+      ...chunk,
+    ]);
+    if (res.exitCode !== 0) {
+      throw new Error(
+        `Failed to inspect staged setup artifacts in ${worktreePath}: ${res.stderr || res.stdout}`,
+      );
+    }
+    for (const [path, entry] of parseStagedIndexEntries(res.stdout)) {
+      stagedEntries.set(path, entry);
+    }
+  }
+
+  const maybeMissingFromIndex: string[] = [];
+  for (const record of fingerprinted) {
+    const entry = stagedEntries.get(record.path);
+    const hasPresenceFingerprint =
+      (typeof record.gitOid === "string" && record.gitOid.length > 0) ||
+      (typeof record.sha256 === "string" && record.sha256.length > 0);
+    if (!entry) {
+      if (!hasPresenceFingerprint) {
+        maybeMissingFromIndex.push(record.path);
+      }
+      continue;
+    }
+    const modeMatches = record.mode === undefined || entry.mode === record.mode;
+    if (!modeMatches) {
+      continue;
+    }
+    if (typeof record.gitOid === "string" && record.gitOid.length > 0) {
+      if (entry.oid === record.gitOid) {
+        unchanged.push(record.path);
+      }
+      continue;
+    }
+    if (typeof record.sha256 === "string" && record.sha256.length > 0) {
+      const stagedSha = await readStagedBlobSha256(worktreePath, entry, gitEnv);
+      if (stagedSha === record.sha256) {
+        unchanged.push(record.path);
+      }
+    }
+  }
+
+  const unchangedSet = new Set(unchanged);
+  const remainingStagedDirPrefixes = new Set<string>();
+  for (const stagedPath of stagedEntries.keys()) {
+    if (unchangedSet.has(stagedPath)) {
+      continue;
+    }
+    let slashIdx = stagedPath.indexOf("/");
+    while (slashIdx > 0) {
+      remainingStagedDirPrefixes.add(stagedPath.slice(0, slashIdx));
+      slashIdx = stagedPath.indexOf("/", slashIdx + 1);
+    }
+  }
+  const missingFromIndex = maybeMissingFromIndex.filter(
+    (relPath) => !remainingStagedDirPrefixes.has(relPath),
+  );
+
+  if (missingFromIndex.length > 0 && typeof parentRef === "string" && parentRef.length > 0) {
+    const ancestors = new Set<string>();
+    for (const relPath of missingFromIndex) {
+      let slashIdx = relPath.indexOf("/");
+      while (slashIdx > 0) {
+        ancestors.add(relPath.slice(0, slashIdx));
+        slashIdx = relPath.indexOf("/", slashIdx + 1);
+      }
+    }
+    const stagedAncestorFiles = new Set<string>();
+    if (ancestors.size > 0) {
+      for (const chunk of chunkPathsByByteBudget([...ancestors])) {
+        const ancRes = await runGitInTargetIndex([
+          "--literal-pathspecs",
+          "ls-files",
+          "-s",
+          "-z",
+          "--",
+          ...chunk,
+        ]);
+        if (ancRes.exitCode !== 0) {
+          throw new Error(
+            `Failed to inspect staged ancestor paths in ${worktreePath}: ${ancRes.stderr || ancRes.stdout}`,
+          );
+        }
+        for (const [stagedPath] of parseStagedIndexEntries(ancRes.stdout)) {
+          if (ancestors.has(stagedPath)) {
+            stagedAncestorFiles.add(stagedPath);
+          }
+        }
+      }
+    }
+    const eligibleMissing = missingFromIndex.filter((relPath) => {
+      if (stagedAncestorFiles.size === 0) {
+        return true;
+      }
+      let slashIdx = relPath.indexOf("/");
+      while (slashIdx > 0) {
+        if (stagedAncestorFiles.has(relPath.slice(0, slashIdx))) {
+          return false;
+        }
+        slashIdx = relPath.indexOf("/", slashIdx + 1);
+      }
+      return true;
+    });
+    for (const chunk of chunkPathsByByteBudget(eligibleMissing)) {
+      const missingSet = new Set(chunk);
+      const treeRes = await runGitInTargetIndex([
+        "--literal-pathspecs",
+        "ls-tree",
+        "--name-only",
+        "-r",
+        "-z",
+        parentRef,
+        "--",
+        ...chunk,
+      ]);
+      if (treeRes.exitCode !== 0) {
+        throw new Error(
+          `Failed to inspect parent tree ${parentRef} in ${worktreePath}: ${treeRes.stderr || treeRes.stdout}`,
+        );
+      }
+      for (const entry of treeRes.stdout.split("\0")) {
+        if (missingSet.has(entry)) {
+          unchanged.push(entry);
+        }
+      }
+    }
+  }
+  return unchanged;
+}
 
 export function buildCheckpointRefName(threadId: string, turnId: string): string {
   assertSafeRefSegment("threadId", threadId);
@@ -32,7 +670,7 @@ function assertSafeRefSegment(label: string, value: string): void {
  */
 export class AsyncSemaphore {
   private permits: number;
-  private readonly queue: Array<() => void> = [];
+  private readonly queue: Array<{ readonly resolve: () => void }> = [];
 
   constructor(permits = 1) {
     if (permits < 1) {
@@ -41,19 +679,54 @@ export class AsyncSemaphore {
     this.permits = permits;
   }
 
-  async acquire(): Promise<() => void> {
+  async acquire(signal?: AbortSignal): Promise<() => void> {
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new Error("Semaphore acquire aborted");
+    }
     if (this.permits > 0) {
       this.permits -= 1;
       return this.createRelease();
     }
-    await new Promise<void>((resolveWaiter) => {
-      this.queue.push(resolveWaiter);
+    return new Promise<() => void>((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        if (signal) {
+          signal.removeEventListener("abort", onAbort);
+        }
+      };
+      const waiter = {
+        resolve: () => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          cleanup();
+          resolve(this.createRelease());
+        },
+      };
+      const onAbort = () => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        const idx = this.queue.indexOf(waiter);
+        if (idx !== -1) {
+          this.queue.splice(idx, 1);
+        }
+        reject(
+          signal?.reason instanceof Error ? signal.reason : new Error("Semaphore acquire aborted"),
+        );
+      };
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      this.queue.push(waiter);
     });
-    return this.createRelease();
   }
 
-  async runExclusive<T>(fn: () => Promise<T>): Promise<T> {
-    const release = await this.acquire();
+  async runExclusive<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    const release = await this.acquire(signal);
     try {
       return await fn();
     } finally {
@@ -70,7 +743,7 @@ export class AsyncSemaphore {
       released = true;
       const next = this.queue.shift();
       if (next) {
-        next();
+        next.resolve();
       } else {
         this.permits += 1;
       }
@@ -90,8 +763,8 @@ export class RepoSemaphorePool {
     return sem;
   }
 
-  runExclusive<T>(repoId: string, fn: () => Promise<T>): Promise<T> {
-    return this.get(repoId).runExclusive(fn);
+  runExclusive<T>(repoId: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    return this.get(repoId).runExclusive(fn, signal);
   }
 }
 
@@ -110,7 +783,7 @@ async function runGit(
   try {
     const { stdout, stderr } = await execFileAsync("git", [...args], {
       cwd,
-      env: env ?? process.env,
+      env: env ?? createIsolatedGitEnv(),
       maxBuffer: 16 * 1024 * 1024,
     });
     return { stdout: stdout.trimEnd(), stderr: stderr.trimEnd(), exitCode: 0 };
@@ -176,6 +849,58 @@ export interface ConflictDetectionResult {
   readonly conflictingFiles: readonly string[];
 }
 
+export interface ResolvePhysicalRepoLockKeyOptions {
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
+}
+
+export async function resolvePhysicalRepoLockKey(
+  gitPath: string,
+  fallbackKey: string,
+  options?: ResolvePhysicalRepoLockKeyOptions,
+): Promise<string> {
+  if (options?.signal?.aborted) {
+    throw options.signal.reason instanceof Error
+      ? options.signal.reason
+      : new Error("Git lock key resolution aborted");
+  }
+  try {
+    const { stdout } = await execFileAsync("git", ["rev-parse", "--git-common-dir"], {
+      cwd: gitPath,
+      env: createIsolatedGitEnv(),
+      maxBuffer: 16 * 1024 * 1024,
+      ...(options?.signal ? { signal: options.signal } : {}),
+      ...(options?.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
+    });
+    const raw = stdout.trim();
+    if (raw.length > 0) {
+      const abs = isAbsolute(raw) ? raw : resolve(gitPath, raw);
+      return await realpath(abs);
+    }
+  } catch (err) {
+    if (options?.signal?.aborted) {
+      throw err;
+    }
+    const execErr = err as NodeJS.ErrnoException & {
+      stderr?: string;
+      killed?: boolean;
+      name?: string;
+    };
+    if (
+      execErr.killed === true ||
+      execErr.name === "AbortError" ||
+      execErr.code === "ABORT_ERR" ||
+      execErr.code === "ETIMEDOUT"
+    ) {
+      throw new Error(
+        `git rev-parse --git-common-dir aborted or timed out in ${gitPath}: ${(execErr.stderr ?? execErr.message).trim()}`,
+      );
+    }
+    // Fall back to logical key only when path is non-git, missing, or mocked
+  }
+  return fallbackKey;
+}
+
 export class GitCheckpointService {
   readonly semaphores: RepoSemaphorePool;
 
@@ -190,8 +915,9 @@ export class GitCheckpointService {
    */
   async createCheckpoint(options: CreateCheckpointOptions): Promise<CheckpointResult> {
     const refName = buildCheckpointRefName(options.threadId, options.turnId);
+    const lockKey = await resolvePhysicalRepoLockKey(options.worktreePath, options.repoId);
 
-    return this.semaphores.runExclusive(options.repoId, async () => {
+    return this.semaphores.runExclusive(lockKey, async () => {
       const worktreePath = options.worktreePath;
       const indexPathRes = await runGit(worktreePath, ["rev-parse", "--git-path", "index"]);
       const realIndexPath = isAbsolute(indexPathRes.stdout)
@@ -207,21 +933,93 @@ export class GitCheckpointService {
         }
 
         const tempEnv: NodeJS.ProcessEnv = {
-          ...process.env,
+          ...createIsolatedGitEnv(),
           GIT_INDEX_FILE: tmpIndexPath,
         };
-
-        await runGit(worktreePath, ["add", "-A"], tempEnv);
-        const treeRes = await runGit(worktreePath, ["write-tree"], tempEnv);
-        const treeSha = treeRes.stdout.trim();
 
         const headRes = await runGit(
           worktreePath,
           ["rev-parse", "--verify", "HEAD"],
-          process.env,
+          undefined,
           true,
         );
         const parentSha = headRes.exitCode === 0 ? headRes.stdout.trim() : null;
+
+        await runGit(worktreePath, ["add", "-A"], tempEnv);
+
+        const setupRecords = await readWorktreeSetupArtifactRecordsFromGitDir(
+          dirname(realIndexPath),
+          { strict: true },
+        );
+        const setupArtifacts = await filterUnchangedStagedSetupArtifactPaths(
+          worktreePath,
+          setupRecords,
+          (args) => runGit(worktreePath, args, tempEnv, true),
+          tempEnv,
+          parentSha,
+        );
+        if (setupArtifacts.length > 0) {
+          for (const chunk of chunkPathsByByteBudget(setupArtifacts)) {
+            const recordedPaths = new Set(chunk);
+            const cachedRes = await runGit(
+              worktreePath,
+              ["--literal-pathspecs", "ls-files", "--cached", "-z", "--", ...chunk],
+              tempEnv,
+            );
+            const pathSet = new Set(
+              cachedRes.stdout.split("\0").filter((entry) => recordedPaths.has(entry)),
+            );
+            if (parentSha) {
+              const parentTreeRes = await runGit(
+                worktreePath,
+                [
+                  "--literal-pathspecs",
+                  "ls-tree",
+                  "--name-only",
+                  "-r",
+                  "-z",
+                  parentSha,
+                  "--",
+                  ...chunk,
+                ],
+                tempEnv,
+              );
+              for (const entry of parentTreeRes.stdout.split("\0")) {
+                if (recordedPaths.has(entry)) {
+                  pathSet.add(entry);
+                }
+              }
+            }
+            const pathsToRestore = [...pathSet];
+            if (pathsToRestore.length === 0) {
+              continue;
+            }
+            if (parentSha) {
+              await runGit(
+                worktreePath,
+                ["--literal-pathspecs", "reset", "-q", parentSha, "--", ...pathsToRestore],
+                tempEnv,
+              );
+            } else {
+              await runGit(
+                worktreePath,
+                [
+                  "--literal-pathspecs",
+                  "rm",
+                  "--cached",
+                  "--ignore-unmatch",
+                  "-q",
+                  "--",
+                  ...pathsToRestore,
+                ],
+                tempEnv,
+              );
+            }
+          }
+        }
+
+        const treeRes = await runGit(worktreePath, ["write-tree"], tempEnv);
+        const treeSha = treeRes.stdout.trim();
 
         const commitEnv = await this.buildCommitIdentityEnv(worktreePath);
         const commitArgs = ["commit-tree", treeSha];
@@ -255,7 +1053,8 @@ export class GitCheckpointService {
    * Disables git auto-gc on a managed repository so GC only runs during idle maintenance.
    */
   async disableAutoGc(repoId: string, repoPath: string): Promise<void> {
-    await this.semaphores.runExclusive(repoId, async () => {
+    const lockKey = await resolvePhysicalRepoLockKey(repoPath, repoId);
+    await this.semaphores.runExclusive(lockKey, async () => {
       await runGit(repoPath, ["config", "gc.auto", "0"]);
     });
   }
@@ -265,7 +1064,8 @@ export class GitCheckpointService {
    * files ONLY inside managed worktree gitdirs (never touching unmanaged user checkouts).
    */
   async cleanupStaleLocks(options: CleanupStaleLocksOptions): Promise<CleanupStaleLocksResult> {
-    return this.semaphores.runExclusive(options.repoId, async () => {
+    const lockKey = await resolvePhysicalRepoLockKey(options.repoPath, options.repoId);
+    return this.semaphores.runExclusive(lockKey, async () => {
       if (!(await pathExists(options.repoPath))) {
         return { pruned: false, removedLockPaths: [] };
       }
@@ -273,7 +1073,7 @@ export class GitCheckpointService {
       const commonDirRes = await runGit(
         options.repoPath,
         ["rev-parse", "--git-common-dir"],
-        process.env,
+        undefined,
         true,
       );
       if (commonDirRes.exitCode !== 0 || !commonDirRes.stdout) {
@@ -294,7 +1094,7 @@ export class GitCheckpointService {
         if (!(await pathExists(wtPath))) {
           continue;
         }
-        const wtGitDirRes = await runGit(wtPath, ["rev-parse", "--git-dir"], process.env, true);
+        const wtGitDirRes = await runGit(wtPath, ["rev-parse", "--git-dir"], undefined, true);
         if (wtGitDirRes.exitCode !== 0 || !wtGitDirRes.stdout) {
           continue;
         }
@@ -368,7 +1168,7 @@ export class GitCheckpointService {
       const mergeRes = await runGit(
         repoPath,
         ["merge-tree", "--write-tree", "--name-only", leftCheckpointRef, rightCheckpointRef],
-        process.env,
+        undefined,
         true,
       );
       if (mergeRes.exitCode === 0) {
@@ -399,14 +1199,9 @@ export class GitCheckpointService {
   }
 
   private async buildCommitIdentityEnv(worktreePath: string): Promise<NodeJS.ProcessEnv> {
-    const env: NodeJS.ProcessEnv = { ...process.env };
+    const env: NodeJS.ProcessEnv = createIsolatedGitEnv();
     if (!env.GIT_AUTHOR_NAME || !env.GIT_COMMITTER_NAME) {
-      const nameRes = await runGit(
-        worktreePath,
-        ["config", "--get", "user.name"],
-        process.env,
-        true,
-      );
+      const nameRes = await runGit(worktreePath, ["config", "--get", "user.name"], undefined, true);
       if (nameRes.exitCode !== 0 || !nameRes.stdout.trim()) {
         env.GIT_AUTHOR_NAME = env.GIT_AUTHOR_NAME ?? "AnyProjects";
         env.GIT_COMMITTER_NAME = env.GIT_COMMITTER_NAME ?? "AnyProjects";
@@ -416,7 +1211,7 @@ export class GitCheckpointService {
       const emailRes = await runGit(
         worktreePath,
         ["config", "--get", "user.email"],
-        process.env,
+        undefined,
         true,
       );
       if (emailRes.exitCode !== 0 || !emailRes.stdout.trim()) {

@@ -1,9 +1,16 @@
 import { createHash } from "node:crypto";
 import type {
+  ArenaGroup,
+  ArenaStatus,
+  BtwChipItem,
+  CircuitBreakerState,
   CoordinatorInboxItem,
   CoordinatorViolation,
+  EngineCircuitStatus,
   EngineId,
   EngineSessionStatus,
+  FailoverSuggestion,
+  FailoverSuggestionStatus,
   IdempotencyClass,
   InboxItemKind,
   InboxItemStatus,
@@ -29,6 +36,7 @@ import type {
   TaskStatus,
   Thread,
   ThreadConflictInfo,
+  ThreadStatus,
   ThreadWorktreeInfo,
   TimelineItem,
   ToolCallItem,
@@ -37,7 +45,7 @@ import type {
   WorkspaceProjectionSnapshot,
 } from "@anyprojects/contracts";
 import Database from "better-sqlite3";
-import type { OrchestratorState } from "../orchestrator/state-machine.js";
+import type { OrchestratorState, PendingFailoverHandover } from "../orchestrator/state-machine.js";
 import { MAIN_DB_SCHEMA_SQL } from "./schema.js";
 
 export interface StoredEventRow {
@@ -82,6 +90,7 @@ export interface ThreadWorktreeRow {
   readonly worktreePath: string;
   readonly branchName: string | null;
   readonly baseBranch: string;
+  readonly baseRemoteRef?: string | null;
   readonly baseCommit: string;
 }
 
@@ -111,6 +120,20 @@ export interface SharedContextPromptSummary {
   readonly version: number;
   readonly snapshotText: string | null;
   readonly entries: readonly SharedContextEntryRow[];
+}
+
+export interface PendingWorkerLaunchRow {
+  readonly workerThreadId: string;
+  readonly projectId: string;
+  readonly taskId: string;
+  readonly prompt: string;
+  readonly baseBranch: string | null;
+  readonly baseRemoteRef?: string | null;
+  readonly fromCommit: string | null;
+  readonly reason: "queued" | "untrusted_approval";
+  readonly permissionId: string | null;
+  readonly btwMetaJson: string | null;
+  readonly createdAt: number;
 }
 
 export interface InflightTurnRecord {
@@ -165,7 +188,10 @@ interface RawThreadRow {
   preferred_model: string | null;
   preferred_effort: string | null;
   status: Thread["status"];
+  read_only?: number;
+  requires_detached_worktree?: number;
   remind_at: number | null;
+  remind_note?: string | null;
   finish_summary: string | null;
   finish_next_steps: string | null;
   latest_checkpoint_summary: string | null;
@@ -183,6 +209,7 @@ interface RawTurnRow {
   trigger_kind: Turn["triggerKind"];
   trust_level: Turn["trustLevel"];
   status: Turn["status"];
+  ordinal?: number | null;
   preamble_blob_sha256: string | null;
   start_checkpoint_ref: string | null;
   end_checkpoint_ref: string | null;
@@ -273,6 +300,7 @@ interface RawWorktreeRow {
   worktree_path: string;
   branch_name: string | null;
   base_branch: string;
+  base_remote_ref?: string | null;
   base_commit: string;
 }
 
@@ -353,6 +381,74 @@ interface RawBlobRow {
   created_at: number;
 }
 
+interface RawArenaRow {
+  id: string;
+  project_id: string;
+  title: string;
+  prompt: string;
+  base_commit: string;
+  context_version: number;
+  context_snapshot_sha256?: string | null;
+  source_thread_id: string;
+  source_seq: number;
+  engines_json: string;
+  worker_thread_ids_json: string;
+  status: ArenaStatus;
+  winner_thread_id: string | null;
+  dedup_key?: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+interface RawEngineCircuitRow {
+  engine: EngineId;
+  state: CircuitBreakerState;
+  consecutive_quota_errors: number;
+  opened_at: number | null;
+  cooldown_until: number | null;
+  last_error: string | null;
+}
+
+interface RawFailoverSuggestionRow {
+  id: string;
+  project_id: string;
+  thread_id: string;
+  failed_engine: EngineId;
+  suggested_engine: EngineId | null;
+  reason: string;
+  status: FailoverSuggestionStatus;
+  trust_level?: TrustLevel | null;
+  created_at: number;
+  resolved_at: number | null;
+}
+
+interface RawPendingWorkerLaunchRow {
+  worker_thread_id: string;
+  project_id: string;
+  task_id: string;
+  prompt: string;
+  base_branch: string | null;
+  base_remote_ref?: string | null;
+  from_commit: string | null;
+  reason: "queued" | "untrusted_approval";
+  permission_id: string | null;
+  btw_meta_json: string | null;
+  created_at: number;
+}
+
+interface RawBtwChipRow {
+  id: string;
+  project_id: string;
+  thread_id: string;
+  worker_thread_id: string;
+  title: string;
+  read_only: number;
+  engine: EngineId | null;
+  status: ThreadStatus | null;
+  ordinal: number;
+  created_at: number;
+}
+
 function mapProject(row: RawProjectRow): Project {
   return {
     id: row.id,
@@ -401,7 +497,12 @@ function mapThread(row: RawThreadRow): Thread {
     preferredModel: row.preferred_model,
     preferredEffort: row.preferred_effort,
     status: row.status,
+    ...(row.read_only !== undefined && row.read_only !== 0 ? { readOnly: true } : {}),
+    ...(row.requires_detached_worktree !== undefined && row.requires_detached_worktree !== 0
+      ? { requiresDetachedWorktree: true }
+      : {}),
     remindAt: row.remind_at,
+    ...(row.remind_note !== undefined ? { remindNote: row.remind_note } : {}),
     finishSummary: row.finish_summary,
     finishNextSteps: row.finish_next_steps,
     latestCheckpointSummary: row.latest_checkpoint_summary,
@@ -421,6 +522,7 @@ function mapTurn(row: RawTurnRow): Turn {
     triggerKind: row.trigger_kind,
     trustLevel: row.trust_level,
     status: row.status,
+    ...(row.ordinal !== null && row.ordinal !== undefined ? { ordinal: row.ordinal } : {}),
     preambleBlobSha256: row.preamble_blob_sha256,
     startCheckpointRef: row.start_checkpoint_ref,
     endCheckpointRef: row.end_checkpoint_ref,
@@ -563,6 +665,104 @@ function mapInboxRow(row: RawInboxRow, projectId?: string, summary?: string): Co
   };
 }
 
+function parseJsonRecord(json: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(json);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
+    }
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function parseStringArray(json: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(json);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((v): v is string => typeof v === "string");
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+function mapArenaRow(row: RawArenaRow): ArenaGroup {
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    title: row.title,
+    prompt: row.prompt,
+    baseCommit: row.base_commit,
+    contextVersion: row.context_version,
+    ...(row.context_snapshot_sha256 ? { contextSnapshotSha256: row.context_snapshot_sha256 } : {}),
+    sourceThreadId: row.source_thread_id,
+    sourceSeq: row.source_seq,
+    engines: parseStringArray(row.engines_json) as EngineId[],
+    workerThreadIds: parseStringArray(row.worker_thread_ids_json),
+    status: row.status,
+    winnerThreadId: row.winner_thread_id,
+    ...(row.dedup_key ? { dedupKey: row.dedup_key } : {}),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapEngineCircuitRow(row: RawEngineCircuitRow): EngineCircuitStatus {
+  return {
+    engine: row.engine,
+    state: row.state,
+    consecutiveQuotaErrors: row.consecutive_quota_errors,
+    openedAt: row.opened_at,
+    cooldownUntil: row.cooldown_until,
+    lastError: row.last_error,
+  };
+}
+
+function mapFailoverSuggestionRow(row: RawFailoverSuggestionRow): FailoverSuggestion {
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    threadId: row.thread_id,
+    failedEngine: row.failed_engine,
+    suggestedEngine: row.suggested_engine,
+    reason: row.reason,
+    status: row.status,
+    ...(row.trust_level === "trusted" || row.trust_level === "untrusted"
+      ? { trustLevel: row.trust_level }
+      : {}),
+    createdAt: row.created_at,
+    resolvedAt: row.resolved_at,
+  };
+}
+
+function mapBtwChipRow(row: RawBtwChipRow): BtwChipItem {
+  return {
+    kind: "btwChip",
+    id: row.id,
+    threadId: row.thread_id,
+    workerThreadId: row.worker_thread_id,
+    title: row.title,
+    ...(row.read_only !== 0 ? { readOnly: true } : { readOnly: false }),
+    ...(row.engine !== null ? { engine: row.engine } : {}),
+    ...(row.status !== null ? { status: row.status } : {}),
+  };
+}
+
+function ensureColumn(
+  db: Database.Database,
+  table: string,
+  column: string,
+  columnDef: string,
+): void {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${columnDef}`);
+  }
+}
+
 export class MainDb {
   readonly writer: Database.Database;
   readonly reader: Database.Database;
@@ -580,6 +780,25 @@ export class MainDb {
     this.writer.pragma("foreign_keys = ON");
     this.writer.pragma("busy_timeout = 5000");
     this.writer.exec(MAIN_DB_SCHEMA_SQL);
+    ensureColumn(this.writer, "threads", "read_only", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn(
+      this.writer,
+      "threads",
+      "requires_detached_worktree",
+      "INTEGER NOT NULL DEFAULT 0",
+    );
+    ensureColumn(this.writer, "threads", "remind_note", "TEXT");
+    ensureColumn(this.writer, "arenas", "dedup_key", "TEXT");
+    ensureColumn(this.writer, "arenas", "context_snapshot_sha256", "TEXT");
+    ensureColumn(this.writer, "thread_worktrees", "base_remote_ref", "TEXT");
+    ensureColumn(this.writer, "pending_worker_launches", "base_remote_ref", "TEXT");
+    ensureColumn(
+      this.writer,
+      "failover_suggestions",
+      "trust_level",
+      "TEXT CHECK (trust_level IN ('trusted', 'untrusted'))",
+    );
+    ensureColumn(this.writer, "turns", "ordinal", "INTEGER");
 
     if (dbPath !== ":memory:") {
       this.reader = new Database(dbPath, { readonly: true, fileMustExist: true });
@@ -597,10 +816,84 @@ export class MainDb {
     return String(row);
   }
 
+  getCommandReceipt(commandId: string): {
+    readonly commandType: string;
+    readonly resultSeq: number;
+    readonly targetKey: string | null;
+  } | null {
+    const row = this.reader
+      .prepare(`SELECT command_type, result_seq FROM command_receipts WHERE command_id = ?`)
+      .get(commandId) as { command_type: string; result_seq: number } | undefined;
+    if (!row) {
+      return null;
+    }
+    let targetKey: string | null = null;
+    if (row.command_type === "FinalizeArenaAdoption") {
+      const evRow = this.reader
+        .prepare(
+          `SELECT project_id, aggregate_id, payload_json
+           FROM event_log
+           WHERE command_id = ? AND event_type = 'ArenaWinnerAdopted'
+           LIMIT 1`,
+        )
+        .get(commandId) as
+        | { project_id: string; aggregate_id: string; payload_json: string }
+        | undefined;
+      if (evRow) {
+        const parsed = parseJsonRecord(evRow.payload_json) as {
+          arena?: { id?: unknown };
+          winnerThreadId?: unknown;
+          strategy?: unknown;
+          prUrl?: unknown;
+        } | null;
+        if (parsed) {
+          const arenaId =
+            typeof parsed.arena?.id === "string" ? parsed.arena.id : evRow.aggregate_id;
+          const winnerId = typeof parsed.winnerThreadId === "string" ? parsed.winnerThreadId : "";
+          const strategy =
+            parsed.strategy === "pr" || parsed.strategy === "merge"
+              ? parsed.strategy
+              : typeof parsed.prUrl === "string" && parsed.prUrl.length > 0
+                ? "pr"
+                : "merge";
+          if (arenaId.length > 0 && winnerId.length > 0) {
+            targetKey = `${evRow.project_id}:${arenaId}:${winnerId}:${strategy}`;
+          }
+        }
+      }
+    } else if (row.command_type === "DiscardArena") {
+      const evRow = this.reader
+        .prepare(
+          `SELECT project_id, aggregate_id, payload_json
+           FROM event_log
+           WHERE command_id = ? AND event_type = 'ArenaDiscarded'
+           LIMIT 1`,
+        )
+        .get(commandId) as
+        | { project_id: string; aggregate_id: string; payload_json: string }
+        | undefined;
+      if (evRow) {
+        const parsed = parseJsonRecord(evRow.payload_json) as { arena?: { id?: unknown } } | null;
+        if (parsed) {
+          const arenaId =
+            typeof parsed.arena?.id === "string" ? parsed.arena.id : evRow.aggregate_id;
+          if (arenaId.length > 0) {
+            targetKey = `${evRow.project_id}:${arenaId}`;
+          }
+        }
+      }
+    }
+    return { commandType: row.command_type, resultSeq: row.result_seq, targetKey };
+  }
+
   readLatestSeq(projectId?: string): number {
     if (projectId !== undefined) {
       const row = this.reader
-        .prepare(`SELECT COALESCE(MAX(seq), 0) AS max_seq FROM event_log WHERE project_id = ?`)
+        .prepare(
+          `SELECT COALESCE(MAX(seq), 0) AS max_seq
+           FROM event_log
+           WHERE project_id = ? OR event_type = 'EngineCircuitUpdated'`,
+        )
         .get(projectId) as { max_seq: number } | undefined;
       return row?.max_seq ?? 0;
     }
@@ -608,6 +901,166 @@ export class MainDb {
       .prepare(`SELECT COALESCE(MAX(seq), 0) AS max_seq FROM event_log`)
       .get() as { max_seq: number } | undefined;
     return row?.max_seq ?? 0;
+  }
+
+  readLatestSeqBefore(projectId: string, beforeSeq: number): number {
+    const row = this.reader
+      .prepare(
+        `SELECT COALESCE(MAX(seq), 0) AS max_seq
+         FROM event_log
+         WHERE seq < ? AND (project_id = ? OR event_type = 'EngineCircuitUpdated')`,
+      )
+      .get(beforeSeq, projectId) as { max_seq: number } | undefined;
+    return row?.max_seq ?? 0;
+  }
+
+  readCircuitEventSeqsInRange(afterSeq: number, upToSeq: number): number[] {
+    const rows = this.reader
+      .prepare(
+        `SELECT seq FROM event_log
+         WHERE event_type = 'EngineCircuitUpdated' AND seq > ? AND seq <= ?
+         ORDER BY seq ASC`,
+      )
+      .all(afterSeq, upToSeq) as Array<{ seq: number }>;
+    return rows.map((r) => r.seq);
+  }
+
+  resolveThreadCheckpointAtSeq(
+    projectId: string,
+    threadId: string,
+    maxSeq: number,
+    repoId?: string,
+  ): string | null {
+    const primaryRepoRow = this.reader
+      .prepare(
+        `SELECT id FROM project_repositories WHERE project_id = ? AND is_primary = 1 LIMIT 1`,
+      )
+      .get(projectId) as { id: string } | undefined;
+    const primaryRepoId = primaryRepoRow?.id ?? null;
+
+    const rows = this.reader
+      .prepare(
+        `SELECT repo_id, event_type, payload_json
+         FROM event_log
+         WHERE project_id = ? AND seq <= ?
+           AND event_type IN ('ThreadCreated', 'WorktreeCreated', 'TurnDispatched', 'TurnCompleted', 'TurnFailed')
+         ORDER BY seq ASC`,
+      )
+      .all(projectId, maxSeq) as Array<{
+      repo_id: string | null;
+      event_type: string;
+      payload_json: string;
+    }>;
+
+    let activeRepoId: string | null = null;
+    let latestTurnCheckpoint: string | null = null;
+    let latestWorktreeBaseCommit: string | null = null;
+
+    for (const row of rows) {
+      const parsed = parseJsonRecord(row.payload_json);
+      if (!parsed) {
+        continue;
+      }
+      if (row.event_type === "ThreadCreated") {
+        const threadObj = parsed["thread"] as
+          | { id?: unknown; latestCheckpointRef?: unknown }
+          | undefined;
+        if (
+          threadObj?.id === threadId &&
+          typeof threadObj.latestCheckpointRef === "string" &&
+          threadObj.latestCheckpointRef.trim().length > 0
+        ) {
+          const effectiveRepo = row.repo_id ?? primaryRepoId;
+          if (!repoId || effectiveRepo === repoId) {
+            latestTurnCheckpoint = threadObj.latestCheckpointRef.trim();
+          }
+        }
+        continue;
+      }
+      if (row.event_type === "WorktreeCreated") {
+        const wtObj = parsed["worktree"] as
+          | { threadId?: unknown; repoId?: unknown; baseCommit?: unknown }
+          | undefined;
+        if (wtObj?.threadId === threadId) {
+          const wtRepoId = typeof wtObj.repoId === "string" ? wtObj.repoId : row.repo_id;
+          if (wtRepoId) {
+            activeRepoId = wtRepoId;
+          }
+          if (
+            (!repoId || wtRepoId === repoId) &&
+            typeof wtObj.baseCommit === "string" &&
+            wtObj.baseCommit.trim().length > 0
+          ) {
+            latestWorktreeBaseCommit = wtObj.baseCommit.trim();
+          }
+        }
+        continue;
+      }
+      if (row.event_type === "TurnDispatched") {
+        if (
+          parsed["threadId"] === threadId &&
+          typeof parsed["startCheckpointRef"] === "string" &&
+          parsed["startCheckpointRef"].trim().length > 0
+        ) {
+          const effectiveRepo = row.repo_id ?? activeRepoId ?? primaryRepoId;
+          if (!repoId || effectiveRepo === repoId) {
+            latestTurnCheckpoint = parsed["startCheckpointRef"].trim();
+          }
+        }
+        continue;
+      }
+      if (
+        parsed["threadId"] === threadId &&
+        typeof parsed["endCheckpointRef"] === "string" &&
+        parsed["endCheckpointRef"].trim().length > 0
+      ) {
+        const effectiveRepo = row.repo_id ?? activeRepoId ?? primaryRepoId;
+        if (!repoId || effectiveRepo === repoId) {
+          latestTurnCheckpoint = parsed["endCheckpointRef"].trim();
+        }
+      }
+    }
+    return latestTurnCheckpoint ?? latestWorktreeBaseCommit;
+  }
+
+  hasThreadActivityAfterSeq(projectId: string, threadId: string, afterSeq: number): boolean {
+    const rows = this.reader
+      .prepare(
+        `SELECT aggregate_id, payload_json
+         FROM event_log
+         WHERE project_id = ? AND seq > ?
+           AND event_type IN (
+             'TurnRequested',
+             'TurnDispatched',
+             'TurnCompleted',
+             'TurnFailed',
+             'TurnInterrupted',
+             'MessageStarted',
+             'MessageCompleted'
+           )`,
+      )
+      .all(projectId, afterSeq) as Array<{ aggregate_id: string; payload_json: string }>;
+    for (const row of rows) {
+      if (row.aggregate_id === threadId) {
+        return true;
+      }
+      const parsed = parseJsonRecord(row.payload_json);
+      if (!parsed) {
+        continue;
+      }
+      if (parsed["threadId"] === threadId) {
+        return true;
+      }
+      const turnObj = parsed["turn"] as { threadId?: unknown } | undefined;
+      if (turnObj?.threadId === threadId) {
+        return true;
+      }
+      const itemObj = parsed["item"] as { threadId?: unknown } | undefined;
+      if (itemObj?.threadId === threadId) {
+        return true;
+      }
+    }
+    return false;
   }
 
   readEventsSince(projectId: string, afterSeq = 0): StoredEventRow[] {
@@ -743,6 +1196,146 @@ export class MainDb {
 
     const violations = this.readViolationsMap();
 
+    const btwChips: Record<string, BtwChipItem> = {};
+    for (const row of this.reader
+      .prepare(`SELECT * FROM btw_chips ORDER BY ordinal ASC`)
+      .all() as RawBtwChipRow[]) {
+      const chip = mapBtwChipRow(row);
+      btwChips[chip.id] = chip;
+      const cur = nextOrdinalByThread[chip.threadId] ?? 0;
+      nextOrdinalByThread[chip.threadId] = Math.max(cur, row.ordinal + 1);
+    }
+
+    const arenas: Record<string, ArenaGroup> = {};
+    for (const arena of this.listArenas()) {
+      arenas[arena.id] = arena;
+    }
+
+    const engineCircuits = this.readEngineCircuits();
+
+    const failoverSuggestions: Record<string, FailoverSuggestion> = {};
+    for (const suggestion of this.listFailoverSuggestions()) {
+      failoverSuggestions[suggestion.id] = suggestion;
+    }
+
+    const activeTurnsByThread = new Map<string, Set<string>>();
+    const activeTurnTrustByThread = new Map<string, TrustLevel>();
+    const pendingHandoverByThread: Record<string, PendingFailoverHandover> = {};
+    const handoverHistoryRows = this.reader
+      .prepare(
+        `SELECT event_type, payload_json
+         FROM event_log
+         WHERE event_type IN (
+           'TurnRequested',
+           'TurnCompleted',
+           'TurnInterrupted',
+           'TurnFailed',
+           'ThreadEngineSwitched',
+           'ThreadStatusChanged',
+           'FailoverSuggested',
+           'FailoverResolved'
+         )
+         ORDER BY seq ASC`,
+      )
+      .all() as Array<{ event_type: string; payload_json: string }>;
+    for (const row of handoverHistoryRows) {
+      const parsed = parseJsonRecord(row.payload_json);
+      if (!parsed) {
+        continue;
+      }
+      switch (row.event_type) {
+        case "TurnRequested": {
+          const turnObj = parsed["turn"] as
+            | { id?: unknown; threadId?: unknown; trustLevel?: unknown }
+            | undefined;
+          if (typeof turnObj?.threadId === "string" && typeof turnObj?.id === "string") {
+            let set = activeTurnsByThread.get(turnObj.threadId);
+            if (!set) {
+              set = new Set<string>();
+              activeTurnsByThread.set(turnObj.threadId, set);
+            }
+            set.add(turnObj.id);
+            const tl: TrustLevel = turnObj.trustLevel === "untrusted" ? "untrusted" : "trusted";
+            activeTurnTrustByThread.set(turnObj.threadId, tl);
+            delete pendingHandoverByThread[turnObj.threadId];
+          }
+          break;
+        }
+        case "TurnCompleted":
+        case "TurnInterrupted":
+        case "TurnFailed": {
+          const tid = parsed["threadId"];
+          const turnId = parsed["turnId"];
+          if (typeof tid === "string" && typeof turnId === "string") {
+            const set = activeTurnsByThread.get(tid);
+            set?.delete(turnId);
+            if (!set || set.size === 0) {
+              activeTurnTrustByThread.delete(tid);
+            }
+            if (
+              row.event_type === "TurnInterrupted" &&
+              (parsed["clearPendingHandover"] === true || parsed["reason"] === "cancelled_by_user")
+            ) {
+              delete pendingHandoverByThread[tid];
+            }
+          }
+          break;
+        }
+        case "ThreadEngineSwitched": {
+          const tid = parsed["threadId"];
+          const engine = parsed["engine"];
+          if (
+            typeof tid === "string" &&
+            typeof engine === "string" &&
+            pendingHandoverByThread[tid] &&
+            pendingHandoverByThread[tid].targetEngine !== engine
+          ) {
+            delete pendingHandoverByThread[tid];
+          }
+          break;
+        }
+        case "ThreadStatusChanged": {
+          const tid = parsed["threadId"];
+          const status = parsed["status"];
+          if (typeof tid === "string" && status === "archived") {
+            delete pendingHandoverByThread[tid];
+          }
+          break;
+        }
+        case "FailoverSuggested":
+        case "FailoverResolved": {
+          const sug = parsed["suggestion"] as FailoverSuggestion | undefined;
+          if (!sug || typeof sug.threadId !== "string" || typeof sug.id !== "string") {
+            break;
+          }
+          if (sug.status === "accepted" && sug.suggestedEngine !== null) {
+            const resolvedTrustLevel: TrustLevel =
+              sug.trustLevel === "untrusted"
+                ? "untrusted"
+                : sug.trustLevel === "trusted"
+                  ? "trusted"
+                  : activeTurnTrustByThread.get(sug.threadId) === "untrusted"
+                    ? "untrusted"
+                    : "trusted";
+            pendingHandoverByThread[sug.threadId] = {
+              suggestionId: sug.id,
+              failedEngine: sug.failedEngine,
+              targetEngine: sug.suggestedEngine,
+              reason: sug.reason,
+              isAuto: row.event_type === "FailoverSuggested",
+              trustLevel: resolvedTrustLevel,
+            };
+          } else if (
+            sug.status === "dismissed" &&
+            pendingHandoverByThread[sug.threadId]?.suggestionId === sug.id
+          ) {
+            delete pendingHandoverByThread[sug.threadId];
+          }
+          break;
+        }
+      }
+    }
+
     return {
       projects,
       repositories,
@@ -762,6 +1355,11 @@ export class MainDb {
       autonomousPausedByProject: autonomous.pausedByProject,
       spawnDedupKeys: {},
       violations,
+      btwChips,
+      arenas,
+      engineCircuits,
+      failoverSuggestions,
+      pendingHandoverByThread,
     };
   }
 
@@ -865,6 +1463,19 @@ export class MainDb {
           ordinal: row.ordinal,
         });
       }
+
+      for (const row of this.reader
+        .prepare(
+          `SELECT * FROM btw_chips WHERE thread_id IN (${placeholders}) ORDER BY ordinal ASC`,
+        )
+        .all(...threadIds) as RawBtwChipRow[]) {
+        const mapped = mapBtwChipRow(row);
+        items[mapped.id] = mapped;
+        timelineEntries[mapped.threadId]?.push({
+          id: mapped.id,
+          ordinal: row.ordinal,
+        });
+      }
     }
 
     const timeline: Record<string, string[]> = {};
@@ -909,6 +1520,18 @@ export class MainDb {
     const autonomousPaused = projectId ? (autonomous.pausedByProject[projectId] ?? false) : false;
     const autonomousTurnsSinceUser = projectId ? (autonomous.turnsByProject[projectId] ?? 0) : 0;
 
+    const arenas: Record<string, ArenaGroup> = {};
+    for (const arena of this.listArenas(projectId || undefined)) {
+      arenas[arena.id] = arena;
+    }
+
+    const engineCircuits = this.readEngineCircuits();
+
+    const failoverSuggestions: Record<string, FailoverSuggestion> = {};
+    for (const suggestion of this.listFailoverSuggestions(projectId || undefined)) {
+      failoverSuggestions[suggestion.id] = suggestion;
+    }
+
     const state: WorkspaceProjectionSnapshot = {
       projectId,
       projects,
@@ -926,6 +1549,9 @@ export class MainDb {
       inboxPendingCount,
       autonomousPaused,
       autonomousTurnsSinceUser,
+      arenas,
+      engineCircuits,
+      failoverSuggestions,
       ...(safeMode !== undefined ? { safeMode } : {}),
     };
 
@@ -1044,6 +1670,22 @@ export class MainDb {
       .run(status, lastError, now, id);
   }
 
+  updateOutboxPayloadAndStatus(
+    id: string,
+    payloadJson: string,
+    status: OutboxStatus,
+    lastError: string | null = null,
+    now = Date.now(),
+  ): void {
+    this.writer
+      .prepare(
+        `UPDATE outbox
+         SET payload_json = ?, status = ?, attempts = attempts + 1, last_error = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(payloadJson, status, lastError, now, id);
+  }
+
   listProcesses(): ProcessRow[] {
     const rows = this.reader
       .prepare(`SELECT * FROM processes ORDER BY recorded_at ASC`)
@@ -1084,6 +1726,7 @@ export class MainDb {
       worktreePath: row.worktree_path,
       branchName: row.branch_name,
       baseBranch: row.base_branch,
+      ...(row.base_remote_ref ? { baseRemoteRef: row.base_remote_ref } : {}),
       baseCommit: row.base_commit,
     }));
   }
@@ -1092,8 +1735,8 @@ export class MainDb {
     this.writer
       .prepare(
         `INSERT OR REPLACE INTO thread_worktrees
-           (thread_id, repo_id, worktree_path, branch_name, base_branch, base_commit)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+           (thread_id, repo_id, worktree_path, branch_name, base_branch, base_remote_ref, base_commit)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         row.threadId,
@@ -1101,6 +1744,7 @@ export class MainDb {
         row.worktreePath,
         row.branchName,
         row.baseBranch,
+        row.baseRemoteRef ?? null,
         row.baseCommit,
       );
   }
@@ -1124,6 +1768,7 @@ export class MainDb {
       worktreePath: row.worktree_path,
       branchName: row.branch_name,
       baseBranch: row.base_branch,
+      ...(row.base_remote_ref ? { baseRemoteRef: row.base_remote_ref } : {}),
       baseCommit: row.base_commit,
     };
   }
@@ -1282,6 +1927,117 @@ export class MainDb {
     return rows.map(mapToolCall);
   }
 
+  reconstructThreadHistoryUpToSeq(
+    projectId: string,
+    threadId: string,
+    maxSeq: number,
+  ): { readonly messages: MessageItem[]; readonly toolCalls: ToolCallItem[] } {
+    const messagesById = new Map<string, { ordinal: number; item: MessageItem }>();
+    const toolCallsById = new Map<string, { ordinal: number; item: ToolCallItem }>();
+    const rows = this.reader
+      .prepare(
+        `SELECT event_type, payload_json, created_at
+         FROM event_log
+         WHERE project_id = ? AND seq <= ?
+           AND event_type IN (
+             'MessageStarted',
+             'MessageCompleted',
+             'MessageInterrupted',
+             'ToolCallStarted',
+             'ToolCallCompleted'
+           )
+         ORDER BY seq ASC`,
+      )
+      .all(projectId, maxSeq) as Array<{
+      event_type: string;
+      payload_json: string;
+      created_at: number;
+    }>;
+
+    for (const row of rows) {
+      const parsed = parseJsonRecord(row.payload_json);
+      if (!parsed) {
+        continue;
+      }
+      switch (row.event_type) {
+        case "MessageStarted": {
+          const item = parsed["item"] as MessageItem | undefined;
+          const ordinal = typeof parsed["ordinal"] === "number" ? parsed["ordinal"] : 0;
+          if (item && item.threadId === threadId) {
+            messagesById.set(item.id, { ordinal, item });
+          }
+          break;
+        }
+        case "MessageCompleted": {
+          if (parsed["threadId"] !== threadId || typeof parsed["messageId"] !== "string") {
+            break;
+          }
+          const entry = messagesById.get(parsed["messageId"]);
+          if (entry) {
+            entry.item = {
+              ...entry.item,
+              text: typeof parsed["text"] === "string" ? parsed["text"] : entry.item.text,
+              status: "complete",
+            };
+          }
+          break;
+        }
+        case "MessageInterrupted": {
+          if (parsed["threadId"] !== threadId || typeof parsed["messageId"] !== "string") {
+            break;
+          }
+          const entry = messagesById.get(parsed["messageId"]);
+          if (entry) {
+            entry.item = {
+              ...entry.item,
+              text: typeof parsed["text"] === "string" ? parsed["text"] : entry.item.text,
+              status: "interrupted",
+            };
+          }
+          break;
+        }
+        case "ToolCallStarted": {
+          const item = parsed["item"] as ToolCallItem | undefined;
+          const ordinal = typeof parsed["ordinal"] === "number" ? parsed["ordinal"] : 0;
+          if (item && item.threadId === threadId) {
+            toolCallsById.set(item.id, { ordinal, item });
+          }
+          break;
+        }
+        case "ToolCallCompleted": {
+          if (parsed["threadId"] !== threadId || typeof parsed["toolCallId"] !== "string") {
+            break;
+          }
+          const entry = toolCallsById.get(parsed["toolCallId"]);
+          if (entry) {
+            const st = parsed["status"];
+            entry.item = {
+              ...entry.item,
+              status:
+                st === "completed" || st === "failed" || st === "cancelled"
+                  ? st
+                  : entry.item.status,
+              outputBlobSha256:
+                typeof parsed["outputBlobSha256"] === "string" ||
+                parsed["outputBlobSha256"] === null
+                  ? parsed["outputBlobSha256"]
+                  : entry.item.outputBlobSha256,
+            };
+          }
+          break;
+        }
+      }
+    }
+
+    const messages = [...messagesById.values()]
+      .sort((a, b) => a.ordinal - b.ordinal)
+      .map((entry) => ({ ...entry.item, ordinal: entry.ordinal }));
+    const toolCalls = [...toolCallsById.values()]
+      .sort((a, b) => a.ordinal - b.ordinal)
+      .map((entry) => ({ ...entry.item, ordinal: entry.ordinal }));
+    return { messages, toolCalls };
+  }
+
   listTurnsForThread(threadId: string): Turn[] {
     const rows = this.reader
       .prepare(`SELECT * FROM turns WHERE thread_id = ? ORDER BY started_at ASC`)
@@ -1381,13 +2137,15 @@ export class MainDb {
       )
       .get(projectId) as { payload_json: string } | undefined;
     if (latestCtxEv) {
-      try {
-        const parsed = JSON.parse(latestCtxEv.payload_json) as { overallVersion?: unknown };
-        if (typeof parsed.overallVersion === "number" && Number.isFinite(parsed.overallVersion)) {
-          eventOverallVersion = parsed.overallVersion;
-        }
-      } catch {
-        // ignore malformed row
+      const parsed = parseJsonRecord(latestCtxEv.payload_json) as {
+        overallVersion?: unknown;
+      } | null;
+      if (
+        parsed &&
+        typeof parsed.overallVersion === "number" &&
+        Number.isFinite(parsed.overallVersion)
+      ) {
+        eventOverallVersion = parsed.overallVersion;
       }
     }
 
@@ -1546,30 +2304,29 @@ export class MainDb {
     ) as Array<{ project_id: string; event_type: string; payload_json: string }>;
 
     for (const row of eventRows) {
-      try {
-        const parsed = JSON.parse(row.payload_json) as Record<string, unknown>;
-        if (row.event_type === "TurnRequested") {
-          const turn = parsed["turn"] as { threadId?: string; triggerKind?: string } | undefined;
-          if (turn?.threadId && coordThreads.has(turn.threadId)) {
-            if (turn.triggerKind === "user") {
-              turnsByProject[row.project_id] = 0;
-            } else if (turn.triggerKind === "inbox" || turn.triggerKind === "subscription") {
-              turnsByProject[row.project_id] = (turnsByProject[row.project_id] ?? 0) + 1;
-            }
-          }
-        } else if (row.event_type === "AutonomousLoopPaused") {
-          pausedByProject[row.project_id] = true;
-          if (typeof parsed["consecutiveTurns"] === "number") {
-            turnsByProject[row.project_id] = parsed["consecutiveTurns"];
-          }
-        } else if (row.event_type === "AutonomousLoopResumed") {
-          pausedByProject[row.project_id] = false;
-          if (typeof parsed["consecutiveTurns"] === "number") {
-            turnsByProject[row.project_id] = parsed["consecutiveTurns"];
+      const parsed = parseJsonRecord(row.payload_json);
+      if (!parsed) {
+        continue;
+      }
+      if (row.event_type === "TurnRequested") {
+        const turn = parsed["turn"] as { threadId?: string; triggerKind?: string } | undefined;
+        if (turn?.threadId && coordThreads.has(turn.threadId)) {
+          if (turn.triggerKind === "user") {
+            turnsByProject[row.project_id] = 0;
+          } else if (turn.triggerKind === "inbox" || turn.triggerKind === "subscription") {
+            turnsByProject[row.project_id] = (turnsByProject[row.project_id] ?? 0) + 1;
           }
         }
-      } catch {
-        // ignore malformed rows
+      } else if (row.event_type === "AutonomousLoopPaused") {
+        pausedByProject[row.project_id] = true;
+        if (typeof parsed["consecutiveTurns"] === "number") {
+          turnsByProject[row.project_id] = parsed["consecutiveTurns"];
+        }
+      } else if (row.event_type === "AutonomousLoopResumed") {
+        pausedByProject[row.project_id] = false;
+        if (typeof parsed["consecutiveTurns"] === "number") {
+          turnsByProject[row.project_id] = parsed["consecutiveTurns"];
+        }
       }
     }
 
@@ -1597,15 +2354,13 @@ export class MainDb {
 
     const map: Record<string, CoordinatorViolation[]> = {};
     for (const row of rows) {
-      try {
-        const parsed = JSON.parse(row.payload_json) as { violation?: CoordinatorViolation };
-        if (parsed.violation) {
-          const list = map[row.project_id] ?? [];
-          list.push(parsed.violation);
-          map[row.project_id] = list;
-        }
-      } catch {
-        // ignore malformed rows
+      const parsed = parseJsonRecord(row.payload_json) as {
+        violation?: CoordinatorViolation;
+      } | null;
+      if (parsed?.violation) {
+        const list = map[row.project_id] ?? [];
+        list.push(parsed.violation);
+        map[row.project_id] = list;
       }
     }
     return map;
@@ -1632,16 +2387,12 @@ export class MainDb {
 
     const map: Record<string, ThreadConflictInfo[]> = {};
     for (const row of rows) {
-      try {
-        const parsed = JSON.parse(row.payload_json) as {
-          threadId?: string;
-          conflicts?: ThreadConflictInfo[];
-        };
-        if (typeof parsed.threadId === "string" && Array.isArray(parsed.conflicts)) {
-          map[parsed.threadId] = parsed.conflicts;
-        }
-      } catch {
-        // ignore malformed rows
+      const parsed = parseJsonRecord(row.payload_json) as {
+        threadId?: string;
+        conflicts?: ThreadConflictInfo[];
+      } | null;
+      if (parsed && typeof parsed.threadId === "string" && Array.isArray(parsed.conflicts)) {
+        map[parsed.threadId] = parsed.conflicts;
       }
     }
     return map;
@@ -1668,20 +2419,111 @@ export class MainDb {
 
     const map: Record<string, PullRequestInfo[]> = {};
     for (const row of rows) {
-      try {
-        const parsed = JSON.parse(row.payload_json) as { pr?: PullRequestInfo };
-        const pr = parsed.pr;
-        if (pr && typeof pr.threadId === "string" && typeof pr.prUrl === "string") {
-          const existing = map[pr.threadId] ?? [];
-          const filtered = existing.filter((item) => item.prUrl !== pr.prUrl);
-          filtered.push(pr);
-          map[pr.threadId] = filtered;
-        }
-      } catch {
-        // ignore malformed rows
+      const parsed = parseJsonRecord(row.payload_json) as { pr?: PullRequestInfo } | null;
+      const pr = parsed?.pr;
+      if (pr && typeof pr.threadId === "string" && typeof pr.prUrl === "string") {
+        const existing = map[pr.threadId] ?? [];
+        const filtered = existing.filter((item) => item.prUrl !== pr.prUrl);
+        filtered.push(pr);
+        map[pr.threadId] = filtered;
       }
     }
     return map;
+  }
+
+  listArenas(projectId?: string): ArenaGroup[] {
+    const rows = (
+      projectId !== undefined
+        ? this.reader
+            .prepare(`SELECT * FROM arenas WHERE project_id = ? ORDER BY created_at ASC`)
+            .all(projectId)
+        : this.reader.prepare(`SELECT * FROM arenas ORDER BY created_at ASC`).all()
+    ) as RawArenaRow[];
+    return rows.map(mapArenaRow);
+  }
+
+  readEngineCircuits(): Partial<Record<EngineId, EngineCircuitStatus>> {
+    const rows = this.reader
+      .prepare(`SELECT * FROM engine_circuits`)
+      .all() as RawEngineCircuitRow[];
+    const out: Partial<Record<EngineId, EngineCircuitStatus>> = {};
+    for (const row of rows) {
+      const mapped = mapEngineCircuitRow(row);
+      out[mapped.engine] = mapped;
+    }
+    return out;
+  }
+
+  listFailoverSuggestions(projectId?: string): FailoverSuggestion[] {
+    const rows = (
+      projectId !== undefined
+        ? this.reader
+            .prepare(
+              `SELECT * FROM failover_suggestions WHERE project_id = ? ORDER BY created_at ASC`,
+            )
+            .all(projectId)
+        : this.reader.prepare(`SELECT * FROM failover_suggestions ORDER BY created_at ASC`).all()
+    ) as RawFailoverSuggestionRow[];
+    return rows.map(mapFailoverSuggestionRow);
+  }
+
+  listBtwChips(threadId?: string): BtwChipItem[] {
+    const rows = (
+      threadId !== undefined
+        ? this.reader
+            .prepare(`SELECT * FROM btw_chips WHERE thread_id = ? ORDER BY ordinal ASC`)
+            .all(threadId)
+        : this.reader.prepare(`SELECT * FROM btw_chips ORDER BY ordinal ASC`).all()
+    ) as RawBtwChipRow[];
+    return rows.map(mapBtwChipRow);
+  }
+
+  upsertPendingWorkerLaunch(row: PendingWorkerLaunchRow): void {
+    this.writer
+      .prepare(
+        `INSERT OR REPLACE INTO pending_worker_launches
+           (worker_thread_id, project_id, task_id, prompt, base_branch, base_remote_ref, from_commit,
+            reason, permission_id, btw_meta_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        row.workerThreadId,
+        row.projectId,
+        row.taskId,
+        row.prompt,
+        row.baseBranch,
+        row.baseRemoteRef ?? null,
+        row.fromCommit,
+        row.reason,
+        row.permissionId,
+        row.btwMetaJson,
+        row.createdAt,
+      );
+  }
+
+  deletePendingWorkerLaunch(workerThreadId: string): void {
+    this.writer
+      .prepare(`DELETE FROM pending_worker_launches WHERE worker_thread_id = ?`)
+      .run(workerThreadId);
+  }
+
+  listPendingWorkerLaunches(): PendingWorkerLaunchRow[] {
+    const rows = this.reader
+      .prepare(`SELECT * FROM pending_worker_launches ORDER BY created_at ASC`)
+      .all() as RawPendingWorkerLaunchRow[];
+    return rows.map((row) => ({
+      workerThreadId: row.worker_thread_id,
+      projectId: row.project_id,
+      taskId: row.task_id,
+      prompt: row.prompt,
+      baseBranch: row.base_branch,
+      ...(row.base_remote_ref ? { baseRemoteRef: row.base_remote_ref } : {}),
+      fromCommit: row.from_commit,
+      reason: row.reason,
+      permissionId: row.permission_id,
+      btwMetaJson: row.btw_meta_json,
+      createdAt: row.created_at,
+    }));
   }
 
   close(): void {

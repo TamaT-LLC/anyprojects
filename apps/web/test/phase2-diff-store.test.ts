@@ -271,7 +271,7 @@ describe("Phase 2 Store, Diff, Conflict Badges, and PR State", () => {
 
     expect(client.requestDiff("t-worker")).toBe(true);
     expect(store.state.diffLoading["t-worker"]).toBe(true);
-    expect(ws.sent[1]).toEqual({ t: "requestDiff", threadId: "t-worker" });
+    expect(ws.sent[1]).toEqual({ t: "requestDiff", threadId: "t-worker", requestId: "diff-1" });
 
     client.createThread({
       projectId: "proj-1",

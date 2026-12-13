@@ -7,7 +7,7 @@ import type {
   ThreadDiffPayload,
   ThreadWorktreeInfo,
 } from "@anyprojects/contracts";
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import {
   createPlainTokens,
   detectShikiLang,
@@ -41,7 +41,7 @@ export interface DiffViewerProps {
   readonly highlightClient?: ShikiHighlightClient;
 }
 
-function statusBadgeStyle(status: DiffFileStatus): { label: string; cls: string } {
+export function statusBadgeStyle(status: DiffFileStatus): { label: string; cls: string } {
   switch (status) {
     case "added":
       return {
@@ -74,7 +74,7 @@ function sanitizeSafeHttpUrl(url: string): string | null {
   return null;
 }
 
-function UnifiedFilePatch(props: {
+export function UnifiedFilePatch(props: {
   readonly file: DiffFileEntry;
   readonly highlightClient: ShikiHighlightClient;
 }) {
@@ -102,15 +102,14 @@ function UnifiedFilePatch(props: {
     }
 
     let cancelled = false;
+    onCleanup(() => {
+      cancelled = true;
+    });
     void props.highlightClient.highlightLines(lang, lines).then((tokens) => {
       if (!cancelled) {
         setHighlighted(tokens);
       }
     });
-
-    return () => {
-      cancelled = true;
-    };
   });
 
   const resolvedTokens = createMemo<HighlightedLines>(

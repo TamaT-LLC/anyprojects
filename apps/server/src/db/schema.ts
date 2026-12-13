@@ -83,7 +83,10 @@ CREATE TABLE IF NOT EXISTS threads (
     'idle', 'queued', 'running', 'awaiting_permission',
     'reminded', 'needs_input', 'blocked', 'completed', 'failed', 'archived'
   )),
+  read_only INTEGER NOT NULL DEFAULT 0,
+  requires_detached_worktree INTEGER NOT NULL DEFAULT 0,
   remind_at INTEGER,
+  remind_note TEXT,
   finish_summary TEXT,
   finish_next_steps TEXT,
   latest_checkpoint_summary TEXT,
@@ -100,6 +103,7 @@ CREATE TABLE IF NOT EXISTS thread_worktrees (
   worktree_path TEXT NOT NULL,
   branch_name TEXT,
   base_branch TEXT NOT NULL,
+  base_remote_ref TEXT,
   base_commit TEXT NOT NULL,
   PRIMARY KEY (thread_id, repo_id)
 );
@@ -126,6 +130,7 @@ CREATE TABLE IF NOT EXISTS turns (
   trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('user', 'inbox', 'handover', 'subscription', 'finish_nudge')),
   trust_level TEXT NOT NULL CHECK (trust_level IN ('trusted', 'untrusted')),
   status TEXT NOT NULL CHECK (status IN ('requested', 'dispatched', 'streaming', 'completed', 'failed', 'interrupted')),
+  ordinal INTEGER,
   preamble_blob_sha256 TEXT REFERENCES blobs(sha256),
   start_checkpoint_ref TEXT,
   end_checkpoint_ref TEXT,
@@ -263,6 +268,76 @@ CREATE TABLE IF NOT EXISTS processes (
   thread_id TEXT NOT NULL,
   engine TEXT NOT NULL,
   recorded_at INTEGER NOT NULL
+);
+
+-- 8. Phase 4: Arenas, Engine Circuit Breakers, Failover Suggestions & /btw Chips
+CREATE TABLE IF NOT EXISTS arenas (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  title TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  base_commit TEXT NOT NULL,
+  context_version INTEGER NOT NULL,
+  context_snapshot_sha256 TEXT,
+  source_thread_id TEXT NOT NULL,
+  source_seq INTEGER NOT NULL,
+  engines_json TEXT NOT NULL,
+  worker_thread_ids_json TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('running', 'ready', 'adopted', 'discarded')),
+  winner_thread_id TEXT,
+  dedup_key TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS engine_circuits (
+  engine TEXT PRIMARY KEY,
+  state TEXT NOT NULL CHECK (state IN ('closed', 'open', 'half_open')),
+  consecutive_quota_errors INTEGER NOT NULL DEFAULT 0,
+  opened_at INTEGER,
+  cooldown_until INTEGER,
+  last_error TEXT
+);
+
+CREATE TABLE IF NOT EXISTS failover_suggestions (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  failed_engine TEXT NOT NULL,
+  suggested_engine TEXT,
+  reason TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'dismissed')),
+  trust_level TEXT CHECK (trust_level IN ('trusted', 'untrusted')),
+  created_at INTEGER NOT NULL,
+  resolved_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS btw_chips (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  worker_thread_id TEXT NOT NULL REFERENCES threads(id),
+  title TEXT NOT NULL,
+  read_only INTEGER NOT NULL DEFAULT 0,
+  engine TEXT,
+  status TEXT,
+  ordinal INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_btw_chips_thread_ord ON btw_chips(thread_id, ordinal);
+
+CREATE TABLE IF NOT EXISTS pending_worker_launches (
+  worker_thread_id TEXT PRIMARY KEY REFERENCES threads(id),
+  project_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  base_branch TEXT,
+  base_remote_ref TEXT,
+  from_commit TEXT,
+  reason TEXT NOT NULL CHECK (reason IN ('queued', 'untrusted_approval')),
+  permission_id TEXT,
+  btw_meta_json TEXT,
+  created_at INTEGER NOT NULL
 );
 `;
 

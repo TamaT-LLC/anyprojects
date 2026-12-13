@@ -167,4 +167,110 @@ describe("WorkspaceWsClient", () => {
 
     client.dispose();
   });
+
+  it("clears diffLoading on requestDiff timeout so diffs remain retryable, and cancels timer when diff arrives", () => {
+    vi.useFakeTimers();
+    const sockets: MockWebSocket[] = [];
+    const store = createWorkspaceStore({
+      resubscribe: () => {},
+      requestBody: () => {},
+    });
+    const client = createWorkspaceWsClient({
+      store,
+      url: "ws://127.0.0.1:43120/ws",
+      diffRequestTimeoutMs: 50,
+      createSocket: (url) => {
+        const ws = new MockWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    const ws1 = sockets[0];
+    if (!ws1) {
+      throw new Error("Expected initial socket");
+    }
+    ws1.simulateOpen();
+
+    expect(client.requestDiff("w-arena-1")).toBe(true);
+    expect(store.state.diffLoading["w-arena-1"]).toBe(true);
+
+    // Timeout clears diffLoading so manual/later retry is unblocked
+    vi.advanceTimersByTime(50);
+    expect(store.state.diffLoading["w-arena-1"]).toBe(false);
+
+    // Retry succeeds and incoming diff clears timer before timeout
+    expect(client.requestDiff("w-arena-1")).toBe(true);
+    expect(store.state.diffLoading["w-arena-1"]).toBe(true);
+    ws1.simulateMessage({
+      t: "diff",
+      diff: {
+        threadId: "w-arena-1",
+        baseCommit: "abc",
+        headRef: "HEAD",
+        files: [],
+        truncated: false,
+      },
+    });
+    expect(store.state.diffLoading["w-arena-1"]).toBe(false);
+    expect(store.state.diffs["w-arena-1"]?.baseCommit).toBe("abc");
+
+    // Advance past timeout deadline to ensure timer was cleared upon diff receipt
+    vi.advanceTimersByTime(50);
+    expect(store.state.diffLoading["w-arena-1"]).toBe(false);
+    expect(store.state.diffError["w-arena-1"]).toBeNull();
+
+    // Finding #17: stale delayed diff response (requestId diff-1) does not overwrite newer request (diff-2)
+    expect(client.requestDiff("w-arena-1")).toBe(true);
+    const reqFrames = ws1.sent.filter(
+      (f): f is Extract<ClientFrame, { t: "requestDiff" }> => f.t === "requestDiff",
+    );
+    const olderReqId = reqFrames[reqFrames.length - 1]?.requestId;
+    if (!olderReqId) {
+      throw new Error("Expected requestId on initial requestDiff");
+    }
+
+    vi.advanceTimersByTime(50);
+    expect(store.state.diffError["w-arena-1"]).toContain("timed out");
+
+    expect(client.requestDiff("w-arena-1")).toBe(true);
+    const reqFramesAfter = ws1.sent.filter(
+      (f): f is Extract<ClientFrame, { t: "requestDiff" }> => f.t === "requestDiff",
+    );
+    const newerReqId = reqFramesAfter[reqFramesAfter.length - 1]?.requestId;
+    if (!newerReqId) {
+      throw new Error("Expected requestId on retried requestDiff");
+    }
+    expect(newerReqId).not.toBe(olderReqId);
+
+    ws1.simulateMessage({
+      t: "diff",
+      requestId: newerReqId,
+      diff: {
+        threadId: "w-arena-1",
+        baseCommit: "new-commit",
+        headRef: "HEAD",
+        files: [],
+        truncated: false,
+      },
+    });
+    expect(store.state.diffs["w-arena-1"]?.baseCommit).toBe("new-commit");
+    const countAfterNew = store.state.diffReceivedCount["w-arena-1"];
+
+    ws1.simulateMessage({
+      t: "diff",
+      requestId: olderReqId,
+      diff: {
+        threadId: "w-arena-1",
+        baseCommit: "stale-commit",
+        headRef: "HEAD",
+        files: [],
+        truncated: false,
+      },
+    });
+    expect(store.state.diffs["w-arena-1"]?.baseCommit).toBe("new-commit");
+    expect(store.state.diffReceivedCount["w-arena-1"]).toBe(countAfterNew);
+
+    client.dispose();
+  });
 });

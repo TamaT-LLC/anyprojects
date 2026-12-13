@@ -3,6 +3,8 @@ import type { EngineCaps, EngineId, ThreadOrigin, ThreadRole } from "@anyproject
 export const DEFAULT_CONTRACT_REINJECT_INTERVAL = 8;
 export const DEFAULT_VERBATIM_ASSISTANT_TURNS = 3;
 export const DEFAULT_MAX_DIGEST_CHARS = 24_000;
+export const DEFAULT_BTW_COORDINATOR_TURNS = 6;
+export const DEFAULT_BTW_MAX_CONTEXT_CHARS = 24_000;
 
 export const INTERRUPTED_TURN_PREAMBLE =
   "Previous turn was interrupted; verify git status before continuing.";
@@ -13,12 +15,19 @@ const ROLE_CONTRACT_COORDINATOR_BODY =
 const ROLE_CONTRACT_WORKER_BODY =
   "You are an isolated Worker running in a dedicated Git worktree. Always call finish({ status, summary, nextSteps }) before ending your final turn when the MCP tool is available, and call checkpoint({ summary, nextSteps }) at major milestones.";
 
+const ROLE_CONTRACT_READ_ONLY_BTW_BODY =
+  "You are a Read-Only Quick-Answer Worker spawned via /btw --read-only (or /ask). NEVER modify, create, or delete repository files or run mutating shell/git commands. Inspect code read-only and answer the user's question concisely and directly.";
+
 /**
  * Builds the concise (<400 tokens) Role Contract text injected across all 4 engines.
  */
 export function buildRoleContract(role: ThreadRole, contractVersion: number): string {
   const body = role === "coordinator" ? ROLE_CONTRACT_COORDINATOR_BODY : ROLE_CONTRACT_WORKER_BODY;
   return `[Role Contract v${contractVersion}] ${body}`;
+}
+
+export function buildReadOnlyBtwRoleContract(contractVersion: number): string {
+  return `[Role Contract v${contractVersion} — Read-Only] ${ROLE_CONTRACT_READ_ONLY_BTW_BODY}`;
 }
 
 export interface PromptComposeInput {
@@ -45,6 +54,8 @@ export interface PromptComposeInput {
   readonly previousInterruptReason?: string | null;
   /** Optional deterministic Rehydration Handoff Packet for the first turn of a new session generation. */
   readonly rehydrationPacket?: string | null;
+  /** True for read-only `/btw --read-only` or `/ask` workers so role contract forbids file edits. */
+  readonly readOnly?: boolean;
 }
 
 export interface ComposedTurnPrompt {
@@ -71,7 +82,9 @@ export function composeTurnPrompt(input: PromptComposeInput): ComposedTurnPrompt
   const interval = input.contractReinjectInterval ?? DEFAULT_CONTRACT_REINJECT_INTERVAL;
   const turnsSince = input.turnsSinceContractInjection ?? 0;
 
-  const roleContractText = buildRoleContract(input.role, input.contractVersion);
+  const roleContractText = input.readOnly
+    ? buildReadOnlyBtwRoleContract(input.contractVersion)
+    : buildRoleContract(input.role, input.contractVersion);
   const systemPromptAppend = input.caps.systemPrompt === "append" ? roleContractText : null;
 
   let roleContractInjected = false;
@@ -230,6 +243,8 @@ export interface RehydrationPacketInput {
   readonly maxDigestChars?: number;
   /** Pre-allocated path where the caller will write `spillContent` if `spilled` is true. */
   readonly spillFilePath?: string | null;
+  /** True for read-only `/btw --read-only` / `/ask` workers so rehydration preserves no-edit rules. */
+  readonly readOnly?: boolean;
 }
 
 export interface ComposedRehydrationPacket {
@@ -451,7 +466,9 @@ function buildConversationDigest(input: RehydrationPacketInput): {
  * 5. Resume Instructions (last checkpoint `nextSteps` + post-interruption verification)
  */
 export function composeRehydrationPacket(input: RehydrationPacketInput): ComposedRehydrationPacket {
-  const roleContract = buildRoleContract(input.role, input.contractVersion);
+  const roleContract = input.readOnly
+    ? buildReadOnlyBtwRoleContract(input.contractVersion)
+    : buildRoleContract(input.role, input.contractVersion);
   const contextText =
     input.contextSnapshotText && input.contextSnapshotText.trim().length > 0
       ? input.contextSnapshotText.trim()
@@ -535,6 +552,11 @@ export function composeRehydrationPacket(input: RehydrationPacketInput): Compose
         : "";
     resumeLines.push(`- IMPORTANT: ${INTERRUPTED_TURN_PREAMBLE}${reasonSuffix}`);
   }
+  if (input.readOnly) {
+    resumeLines.push(
+      "- Read-Only No-Edit Rule: Do NOT edit, create, or delete any files, and do NOT run mutating commands. Respond directly from read-only inspection.",
+    );
+  }
   resumeLines.push(
     "- Continue seamlessly from the state above without repeating already-completed work.",
   );
@@ -563,5 +585,377 @@ export function composeRehydrationPacket(input: RehydrationPacketInput): Compose
     verbatimAssistantCount: digest.verbatimAssistantCount,
     summarizedOlderAssistantCount: digest.summarizedOlderAssistantCount,
     toolCallCount: digest.toolCallCount,
+  };
+}
+
+export interface BriefCoordinatorMessageEntry {
+  readonly id: string;
+  readonly turnId: string;
+  readonly role: "user" | "assistant" | "thought";
+  readonly status?: "streaming" | "complete" | "interrupted";
+  readonly text: string;
+  readonly ordinal: number;
+  readonly seq?: number;
+}
+
+export interface BriefMentionedFile {
+  readonly mention: string;
+  readonly resolvedPath: string;
+}
+
+export interface BriefSelectedWorkerSummary {
+  readonly threadId: string;
+  readonly title: string;
+  readonly engine?: EngineId;
+  readonly status?: string;
+  readonly latestCheckpointSummary: string | null;
+  readonly latestCheckpointNextSteps?: string | null;
+  readonly latestCheckpointRef?: string | null;
+}
+
+export interface BriefActiveWorkerEntry {
+  readonly threadId: string;
+  readonly title: string;
+  readonly engine: EngineId;
+  readonly status: string;
+  readonly branchName?: string | null;
+  readonly modifiedFiles: readonly string[];
+}
+
+export interface BriefPacketInput {
+  readonly workerThreadId: string;
+  readonly workerTitle: string;
+  readonly contractVersion: number;
+  readonly contextVersion: number;
+  readonly contextSnapshotText: string | null;
+  /** Verbatim `/btw` user prompt. */
+  readonly btwPrompt: string;
+  /** Resolved `@file` mentions from the `/btw` prompt. */
+  readonly resolvedMentions?: readonly BriefMentionedFile[];
+  /** Chronologically ordered Coordinator messages for recent-K-turn excerpt. */
+  readonly coordinatorMessages: readonly BriefCoordinatorMessageEntry[];
+  /** Number of recent Coordinator turns to include verbatim (default 6). */
+  readonly recentCoordinatorTurns?: number;
+  /** Character cap for Section 4 Coordinator excerpt (~6,000 tokens / 24,000 chars default). */
+  readonly maxCoordinatorContextChars?: number;
+  /** Currently selected Worker in the UI, if any. */
+  readonly selectedWorker?: BriefSelectedWorkerSummary | null;
+  /** Currently active sibling Workers and their modified file sets for conflict awareness. */
+  readonly activeWorkers?: readonly BriefActiveWorkerEntry[];
+  /** Base branch / commit SHA (or stacked checkpoint ref when `--from <workerId>` was used). */
+  readonly baseBranch?: string | null;
+  readonly baseCommit: string | null;
+  readonly fromWorkerId?: string | null;
+  readonly fromCheckpointRef?: string | null;
+  /** True for `/ask` or `/btw --read-only` detached quick-answer mode (no worktree / no file edits). */
+  readonly readOnly?: boolean;
+  /** Whether the built-in `"anyprojects"` MCP server is available (`enableControlSocket !== false`). Defaults to `true`. */
+  readonly mcpAvailable?: boolean;
+}
+
+export interface ComposedBriefPacket {
+  readonly packet: string;
+  readonly readOnly: boolean;
+  readonly contextVersion: number;
+  readonly includedCoordinatorTurns: number;
+  readonly includedCoordinatorMessages: number;
+  readonly contextFromSeq: number | null;
+  readonly contextToSeq: number | null;
+  readonly truncatedCoordinatorContext: boolean;
+}
+
+function buildCoordinatorExcerpt(input: BriefPacketInput): {
+  readonly lines: readonly string[];
+  readonly includedTurns: number;
+  readonly includedMessages: number;
+  readonly contextFromSeq: number | null;
+  readonly contextToSeq: number | null;
+  readonly truncated: boolean;
+} {
+  const maxTurns = Math.max(0, input.recentCoordinatorTurns ?? DEFAULT_BTW_COORDINATOR_TURNS);
+  const maxChars = Math.max(256, input.maxCoordinatorContextChars ?? DEFAULT_BTW_MAX_CONTEXT_CHARS);
+
+  const visibleMessages = [...input.coordinatorMessages]
+    .filter((m) => m.role !== "thought")
+    .sort((a, b) => a.ordinal - b.ordinal);
+
+  if (visibleMessages.length === 0 || maxTurns === 0) {
+    return {
+      lines: ["(No prior Coordinator conversation messages.)"],
+      includedTurns: 0,
+      includedMessages: 0,
+      contextFromSeq: null,
+      contextToSeq: null,
+      truncated: false,
+    };
+  }
+
+  const distinctTurnIds: string[] = [];
+  for (const msg of visibleMessages) {
+    if (!distinctTurnIds.includes(msg.turnId)) {
+      distinctTurnIds.push(msg.turnId);
+    }
+  }
+  const selectedTurnIds = new Set(distinctTurnIds.slice(-maxTurns));
+  const candidateMessages = visibleMessages.filter((m) => selectedTurnIds.has(m.turnId));
+
+  const formatEntry = (msg: BriefCoordinatorMessageEntry): string => {
+    const seqVal = msg.seq ?? msg.ordinal;
+    const statusTag = msg.status === "interrupted" ? " [interrupted]" : "";
+    return `- [${msg.role.toUpperCase()} turn=${msg.turnId} seq=${seqVal}${statusTag}] ${msg.text}`;
+  };
+
+  // Walk backwards from the most recent message so the freshest Coordinator context is always preserved
+  const selectedEntries: Array<{
+    readonly msg: BriefCoordinatorMessageEntry;
+    readonly line: string;
+  }> = [];
+  let usedChars = 0;
+  let truncated = false;
+
+  for (let i = candidateMessages.length - 1; i >= 0; i -= 1) {
+    const msg = candidateMessages[i];
+    if (!msg) {
+      continue;
+    }
+    const line = formatEntry(msg);
+    const addition = selectedEntries.length > 0 ? line.length + 1 : line.length;
+    if (usedChars + addition <= maxChars) {
+      selectedEntries.unshift({ msg, line });
+      usedChars += addition;
+      continue;
+    }
+
+    truncated = true;
+    // If nothing has been included yet, include a clipped tail of the latest message so budget is respected
+    if (selectedEntries.length === 0) {
+      const seqVal = msg.seq ?? msg.ordinal;
+      const fullPrefix = `- [${msg.role.toUpperCase()} turn=${msg.turnId} seq=${seqVal}] `;
+      const fullMarker = "… [truncated to 6,000-token cap] ";
+      let chosenPrefix = fullPrefix;
+      let chosenMarker = fullMarker;
+      if (chosenPrefix.length + chosenMarker.length >= maxChars) {
+        chosenPrefix = `- [${msg.role.toUpperCase()}] `;
+        chosenMarker = "… ";
+      }
+      let clippedLine: string;
+      if (chosenPrefix.length + chosenMarker.length >= maxChars) {
+        const tailBudget = Math.max(0, maxChars - chosenMarker.length);
+        clippedLine =
+          tailBudget > 0
+            ? `${chosenMarker}${msg.text.slice(Math.max(0, msg.text.length - tailBudget))}`
+            : msg.text.slice(Math.max(0, msg.text.length - maxChars));
+      } else {
+        const available = maxChars - chosenPrefix.length - chosenMarker.length;
+        clippedLine = `${chosenPrefix}${chosenMarker}${msg.text.slice(Math.max(0, msg.text.length - available))}`;
+      }
+      selectedEntries.unshift({ msg, line: clippedLine });
+      usedChars += clippedLine.length;
+    }
+    break;
+  }
+
+  const includedTurnSet = new Set(selectedEntries.map((e) => e.msg.turnId));
+  let contextFromSeq: number | null = null;
+  let contextToSeq: number | null = null;
+  for (const entry of selectedEntries) {
+    const seqVal = entry.msg.seq ?? entry.msg.ordinal;
+    if (contextFromSeq === null || seqVal < contextFromSeq) {
+      contextFromSeq = seqVal;
+    }
+    if (contextToSeq === null || seqVal > contextToSeq) {
+      contextToSeq = seqVal;
+    }
+  }
+
+  const lines: string[] = [];
+  if (truncated) {
+    lines.push(
+      `> Coordinator excerpt capped at ${maxChars} chars (~6,000 tokens); older turns omitted.`,
+    );
+  }
+  for (const entry of selectedEntries) {
+    lines.push(entry.line);
+  }
+
+  return {
+    lines,
+    includedTurns: includedTurnSet.size,
+    includedMessages: selectedEntries.length,
+    contextFromSeq,
+    contextToSeq,
+    truncated,
+  };
+}
+
+/**
+ * Deterministic, strictly pure 7-section Brief Packet builder for `/btw` direct launch
+ * implementing docs/03-acp-mcp-protocol-spec.md §4.3:
+ * 1. Worker Role Contract (or read-only quick-answer contract when `readOnly: true`)
+ * 2. Shared Context Snapshot (fixed version)
+ * 3. Verbatim `/btw` prompt + resolved `@file` mentions
+ * 4. Last K turns of Coordinator conversation verbatim (capped at ~6,000 tokens / 24,000 chars) with `contextFromSeq..contextToSeq`
+ * 5. Selected Worker's latest `checkpoint` summary (if any)
+ * 6. Active Workers list with each worker's currently modified file set (conflict awareness)
+ * 7. `baseCommit` SHA + mandatory `finish(...)` rule (or read-only no-edit rule)
+ */
+export function composeBriefPacket(input: BriefPacketInput): ComposedBriefPacket {
+  const readOnly = input.readOnly === true;
+
+  // Section 1: Worker Role Contract (or read-only quick-answer contract)
+  const section1 = [
+    readOnly ? "## 1. Worker Role Contract (Read-Only Quick Answer)" : "## 1. Worker Role Contract",
+    readOnly
+      ? buildReadOnlyBtwRoleContract(input.contractVersion)
+      : buildRoleContract("worker", input.contractVersion),
+  ].join("\n");
+
+  // Section 2: Shared Context Snapshot (fixed version)
+  const contextText =
+    input.contextSnapshotText && input.contextSnapshotText.trim().length > 0
+      ? input.contextSnapshotText.trim()
+      : "(No shared context recorded yet.)";
+  const section2 = [
+    "## 2. Shared Context Snapshot",
+    `[Shared Context v${input.contextVersion}]`,
+    contextText,
+  ].join("\n");
+
+  // Section 3: Verbatim `/btw` prompt + resolved `@file` mentions
+  const section3Lines: string[] = [
+    "## 3. /btw Instruction & Resolved @file Mentions",
+    `- Worker: ${input.workerTitle} (${input.workerThreadId})`,
+    `- Mode: ${readOnly ? "read-only (detached, no file modifications)" : "isolated worktree"}`,
+    "",
+    "### Verbatim User Prompt",
+    input.btwPrompt,
+  ];
+  const mentions = input.resolvedMentions ?? [];
+  if (mentions.length > 0) {
+    section3Lines.push("", "### Resolved @file Mentions");
+    for (const m of mentions) {
+      section3Lines.push(`- ${m.mention} -> ${m.resolvedPath}`);
+    }
+  } else {
+    section3Lines.push("", "### Resolved @file Mentions", "(No @file mentions.)");
+  }
+  const section3 = section3Lines.join("\n");
+
+  // Section 4: Last K turns of Coordinator conversation verbatim (capped at ~6,000 tokens / 24,000 chars)
+  const excerpt = buildCoordinatorExcerpt(input);
+  const seqRangeLabel =
+    excerpt.contextFromSeq !== null && excerpt.contextToSeq !== null
+      ? `${excerpt.contextFromSeq}..${excerpt.contextToSeq}`
+      : "none";
+  const mcpAvailable = input.mcpAvailable !== false;
+  const ambiguityRule =
+    readOnly || !mcpAvailable
+      ? "If any implicit reference from the Coordinator conversation cannot be resolved unambiguously, explicitly ask for clarification in your answer rather than guessing."
+      : 'If any implicit reference from the Coordinator conversation cannot be resolved unambiguously, call finish({ status: "needs_input", summary, nextSteps }) to ask the user rather than guessing.';
+  const section4 = [
+    "## 4. Recent Coordinator Conversation Excerpt",
+    `- Included Turns: ${excerpt.includedTurns} (messages: ${excerpt.includedMessages}, contextSeq: ${seqRangeLabel})`,
+    `- Disambiguation Rule: ${ambiguityRule}`,
+    "",
+    ...excerpt.lines,
+  ].join("\n");
+
+  // Section 5: Selected Worker's latest checkpoint summary (if any)
+  const section5Lines: string[] = ["## 5. Selected Worker Checkpoint Summary"];
+  if (input.selectedWorker) {
+    const sw = input.selectedWorker;
+    const engineTag = sw.engine ? ` [${sw.engine}]` : "";
+    const statusTag = sw.status ? ` (${sw.status})` : "";
+    section5Lines.push(`- Selected Worker: ${sw.title} (${sw.threadId})${engineTag}${statusTag}`);
+    if (sw.latestCheckpointRef) {
+      section5Lines.push(`- Checkpoint Ref: ${sw.latestCheckpointRef}`);
+    }
+    section5Lines.push(
+      `- Latest Checkpoint Summary: ${sw.latestCheckpointSummary && sw.latestCheckpointSummary.trim().length > 0 ? sw.latestCheckpointSummary.trim() : "(No checkpoint summary recorded yet.)"}`,
+    );
+    if (sw.latestCheckpointNextSteps && sw.latestCheckpointNextSteps.trim().length > 0) {
+      section5Lines.push(`- Next Steps: ${sw.latestCheckpointNextSteps.trim()}`);
+    }
+  } else {
+    section5Lines.push("(No worker was selected when /btw was invoked.)");
+  }
+  const section5 = section5Lines.join("\n");
+
+  // Section 6: Active Workers list with each worker's currently modified file set (conflict awareness)
+  const section6Lines: string[] = ["## 6. Active Workers & Modified Files (Conflict Awareness)"];
+  const activeWorkers = input.activeWorkers ?? [];
+  if (activeWorkers.length === 0) {
+    section6Lines.push("(No other active workers running.)");
+  } else {
+    for (const w of activeWorkers) {
+      const branchTag = w.branchName ? ` branch=${w.branchName}` : "";
+      const filesLabel =
+        w.modifiedFiles.length > 0 ? w.modifiedFiles.join(", ") : "(no modified files yet)";
+      section6Lines.push(
+        `- ${w.title} (${w.threadId}, engine=${w.engine}, status=${w.status}${branchTag}): ${filesLabel}`,
+      );
+    }
+  }
+  const section6 = section6Lines.join("\n");
+
+  // Section 7: baseCommit SHA + mandatory finish(...) rule (or read-only no-edit rule)
+  const section7Lines: string[] = ["## 7. Base Commit & Completion Contract"];
+  section7Lines.push(
+    `- Base Commit SHA: ${input.baseCommit ?? "(uncommitted / non-git workspace)"}`,
+  );
+  if (input.baseBranch) {
+    section7Lines.push(`- Base Branch: ${input.baseBranch}`);
+  }
+  if (input.fromWorkerId) {
+    section7Lines.push(
+      `- Stacked From Worker: ${input.fromWorkerId}${input.fromCheckpointRef ? ` (${input.fromCheckpointRef})` : ""}`,
+    );
+  }
+  if (readOnly) {
+    section7Lines.push(
+      "- Read-Only No-Edit Rule: Do NOT edit, create, or delete any files, and do NOT run mutating commands. Provide a direct, self-contained answer based solely on read-only inspection.",
+    );
+  } else if (mcpAvailable) {
+    section7Lines.push(
+      '- Mandatory Completion Rule: You MUST call the built-in MCP tool `finish({ status: "done" | "blocked" | "needs_input", summary, nextSteps? })` before ending your final turn. Call `checkpoint({ summary, nextSteps })` at major milestones.',
+    );
+  } else {
+    section7Lines.push(
+      "- Completion Rule (MCP unavailable): Built-in MCP tools are not enabled in this server configuration; provide a concise summary of changes and next steps directly in your final response.",
+    );
+  }
+  const section7 = section7Lines.join("\n");
+
+  const header = readOnly
+    ? `[Brief Packet — /btw Read-Only Quick Answer (Context v${input.contextVersion})]`
+    : `[Brief Packet — /btw Direct Worker Launch (Context v${input.contextVersion})]`;
+
+  const packet = [
+    header,
+    "",
+    section1,
+    "",
+    section2,
+    "",
+    section3,
+    "",
+    section4,
+    "",
+    section5,
+    "",
+    section6,
+    "",
+    section7,
+  ].join("\n");
+
+  return {
+    packet,
+    readOnly,
+    contextVersion: input.contextVersion,
+    includedCoordinatorTurns: excerpt.includedTurns,
+    includedCoordinatorMessages: excerpt.includedMessages,
+    contextFromSeq: excerpt.contextFromSeq,
+    contextToSeq: excerpt.contextToSeq,
+    truncatedCoordinatorContext: excerpt.truncated,
   };
 }

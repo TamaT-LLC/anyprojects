@@ -21,6 +21,7 @@ type PageSnapshot = {
   readonly connectionStatus: string;
   readonly isConnected: boolean;
   readonly hasActiveProject: boolean;
+  readonly activeProjectId: string;
   readonly hasActiveThread: boolean;
   readonly threadTitle: string;
   readonly selectedEngine: string;
@@ -53,6 +54,20 @@ type PageSnapshot = {
   readonly resolvedProposalCount: number;
   readonly contextEntryCount: number;
   readonly autonomousPausedBannerVisible: boolean;
+  readonly hasArenaView: boolean;
+  readonly arenaCount: number;
+  readonly hasOpenableArena: boolean;
+  readonly arenaWorkerColumnCount: number;
+  readonly arenaAdopted: boolean;
+  readonly btwChipCount: number;
+  readonly remindedCount: number;
+  readonly hasSeedReminder: boolean;
+  readonly hasRemindLaterControls: boolean;
+  readonly pendingFailoverCount: number;
+  readonly hasSeedFailoverBanner: boolean;
+  readonly hasPendingFailoverMarker: boolean;
+  readonly seedFailoverPendingInProject: boolean;
+  readonly openCircuitCount: number;
 };
 
 const UNSAFE_HREF_RE = /^\s*(javascript|vbscript|data\s*:\s*text\/html)/i;
@@ -77,7 +92,8 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   const projectSelect = doc.querySelector(
     'select[aria-label="Active Project"]',
   ) as HTMLSelectElement | null;
-  const hasActiveProject = Boolean(projectSelect && projectSelect.value.trim().length > 0);
+  const activeProjectId = (projectSelect?.value ?? "").trim();
+  const hasActiveProject = activeProjectId.length > 0;
 
   const h1 = mainEl?.querySelector("header h1") ?? null;
   const threadTitle = (h1?.textContent ?? "").trim();
@@ -92,17 +108,7 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   const rightAside = asides[1] ?? null;
 
   const threadButtons = leftAside
-    ? Array.from(leftAside.querySelectorAll("button")).filter((btn) => {
-        const label = (btn.textContent ?? "").trim();
-        return (
-          label !== "+ New" &&
-          label !== "Cancel" &&
-          label !== "Create Project" &&
-          label !== "+ Thread" &&
-          label !== "×" &&
-          label !== "Add"
-        );
-      })
+    ? Array.from(leftAside.querySelectorAll('button[data-thread-item="true"]'))
     : [];
   const threadCount = threadButtons.length;
 
@@ -160,7 +166,7 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   const hasStopTurnButton = mainButtons.some(
     (btn) => (btn.textContent ?? "").trim() === "Stop Turn",
   );
-  const hasCommandError = mainButtons.some((btn) => (btn.textContent ?? "").trim() === "Dismiss");
+  const hasCommandError = Boolean(mainEl?.querySelector('[data-command-error="true"]'));
 
   const safeModeBannerVisible = mainEl
     ? Array.from(mainEl.querySelectorAll("span")).some(
@@ -261,12 +267,51 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     mainEl?.querySelector('div[role="status"][aria-label="Autonomous Loop Paused"]'),
   );
 
+  const hasArenaView = Boolean(mainEl?.getAttribute("data-arena-view"));
+  const arenaButtons = leftAside
+    ? Array.from(leftAside.querySelectorAll("button[data-arena-item]"))
+    : [];
+  const arenaCount = arenaButtons.length;
+  const hasOpenableArena = arenaButtons.some((btn) => {
+    const status = btn.getAttribute("data-arena-status");
+    return status !== "adopted" && status !== "discarded";
+  });
+  const arenaWorkerColumnCount = mainEl
+    ? mainEl.querySelectorAll("article[data-arena-worker-id]").length
+    : 0;
+  const arenaAdopted =
+    mainEl?.getAttribute("data-arena-status") === "adopted" ||
+    arenaButtons.some((btn) => btn.getAttribute("data-arena-status") === "adopted");
+  const btwChipCount = mainEl ? mainEl.querySelectorAll("button[data-btw-chip-id]").length : 0;
+  const remindedCount = leftAside ? leftAside.querySelectorAll("[data-reminder-thread]").length : 0;
+  const hasSeedReminder = Boolean(
+    leftAside?.querySelector('[data-reminder-thread="thread-reminded-01"]'),
+  );
+  const hasRemindLaterControls = Boolean(
+    rightAside?.querySelector('section[aria-label="Remind Later"] button[data-remind-preset]'),
+  );
+  const pendingFailoverCount = mainEl ? mainEl.querySelectorAll("[data-failover-id]").length : 0;
+  const hasSeedFailoverBanner = Boolean(
+    mainEl?.querySelector('[data-failover-id="failover-seed-01"]'),
+  );
+  const pendingFailoverEl = doc.querySelector("[data-pending-failover-ids]");
+  const hasPendingFailoverMarker = pendingFailoverEl !== null;
+  const pendingFailoverAttr = pendingFailoverEl?.getAttribute("data-pending-failover-ids") ?? "";
+  const seedFailoverPendingInProject = pendingFailoverAttr
+    .split(",")
+    .map((v) => v.trim())
+    .includes("failover-seed-01");
+  const openCircuitCount = rightAside
+    ? rightAside.querySelectorAll('[data-circuit-state="open"]').length
+    : 0;
+
   return {
     hasMountedRoot,
     hasThreePanes,
     connectionStatus,
     isConnected,
     hasActiveProject,
+    activeProjectId,
     hasActiveThread,
     threadTitle,
     selectedEngine,
@@ -299,6 +344,20 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     resolvedProposalCount,
     contextEntryCount,
     autonomousPausedBannerVisible,
+    hasArenaView,
+    arenaCount,
+    hasOpenableArena,
+    arenaWorkerColumnCount,
+    arenaAdopted,
+    btwChipCount,
+    remindedCount,
+    hasSeedReminder,
+    hasRemindLaterControls,
+    pendingFailoverCount,
+    hasSeedFailoverBanner,
+    hasPendingFailoverMarker,
+    seedFailoverPendingInProject,
+    openCircuitCount,
   };
 });
 
@@ -357,17 +416,9 @@ const selectThreadByIndex = registerCustomAction(
     if (!leftAside) {
       return;
     }
-    const threadButtons = Array.from(leftAside.querySelectorAll("button")).filter((btn) => {
-      const label = (btn.textContent ?? "").trim();
-      return (
-        label !== "+ New" &&
-        label !== "Cancel" &&
-        label !== "Create Project" &&
-        label !== "+ Thread" &&
-        label !== "×" &&
-        label !== "Add"
-      );
-    });
+    const threadButtons = Array.from(
+      leftAside.querySelectorAll<HTMLButtonElement>('button[data-thread-item="true"]'),
+    );
     if (threadButtons.length === 0) {
       return;
     }
@@ -574,6 +625,66 @@ const createPullRequest = registerCustomAction(
   },
 );
 
+const openFirstArena = registerCustomAction("openFirstArena", async (doc) => {
+  const btn = doc.querySelector(
+    'aside button[data-arena-item]:not([data-arena-status="adopted"]):not([data-arena-status="discarded"])',
+  ) as HTMLButtonElement | null;
+  btn?.click();
+});
+
+const adoptFirstArenaWinner = registerCustomAction("adoptFirstArenaWinner", async (doc) => {
+  const btn = doc.querySelector(
+    "main button[data-arena-adopt]:enabled",
+  ) as HTMLButtonElement | null;
+  btn?.click();
+});
+
+const backFromArena = registerCustomAction("backFromArena", async (doc) => {
+  const btn = doc.querySelector(
+    'main button[aria-label="Back to Chat"]',
+  ) as HTMLButtonElement | null;
+  btn?.click();
+});
+
+const wakeFirstReminder = registerCustomAction("wakeFirstReminder", async (doc) => {
+  const btn = doc.querySelector("aside button[data-reminder-wake]") as HTMLButtonElement | null;
+  if (btn && !btn.disabled) {
+    btn.click();
+  }
+});
+
+const scheduleWorkerReminder = registerCustomAction("scheduleWorkerReminder", async (doc) => {
+  const btn = doc.querySelector(
+    'section[aria-label="Remind Later"] button[data-remind-preset="15m"]',
+  ) as HTMLButtonElement | null;
+  if (btn && !btn.disabled) {
+    btn.click();
+  }
+});
+
+const resolveFailoverBanner = registerCustomAction(
+  "resolveFailoverBanner",
+  async (doc, _win, action: string) => {
+    const selector =
+      action === "accept"
+        ? 'main button[data-failover-action="accept"]'
+        : 'main button[data-failover-action="dismiss"]';
+    const btn = doc.querySelector(selector) as HTMLButtonElement | null;
+    if (btn && !btn.disabled) {
+      btn.click();
+    }
+  },
+);
+
+const toggleAutoFailoverSetting = registerCustomAction("toggleAutoFailoverSetting", async (doc) => {
+  const checkbox = doc.querySelector(
+    'section[aria-label="Project Settings"] input[aria-label="Auto-failover"]',
+  ) as HTMLInputElement | null;
+  if (checkbox && !checkbox.disabled) {
+    checkbox.click();
+  }
+});
+
 const promptActions = actions(() => [
   sendPrompt("Inspect workspace invariants and stream Markdown"),
   sendPrompt("Verify permission approval flow for tool execution"),
@@ -583,6 +694,16 @@ const promptActions = actions(() => [
     pageSnapshot.current.canSendPrompt &&
     !pageSnapshot.current.hasStopTurnButton &&
     pageSnapshot.current.streamingMessageCount === 0,
+);
+
+const btwSlashActions = actions(() => [
+  sendPrompt("/btw --engine codex --read-only Check Phase 4 chip rendering"),
+  sendPrompt("/ask --engine claude Summarize circuit breaker policy"),
+]).when(
+  () =>
+    pageSnapshot.current.canSendPrompt &&
+    !pageSnapshot.current.hasStopTurnButton &&
+    pageSnapshot.current.btwChipCount < 2,
 );
 
 const permissionActions = actions(() => [
@@ -595,7 +716,12 @@ const engineSwitchActions = actions(() => [
   switchEngine("claude"),
   switchEngine("antigravity"),
   switchEngine("grok"),
-]).when(() => pageSnapshot.current.isConnected && pageSnapshot.current.hasActiveThread);
+]).when(
+  () =>
+    pageSnapshot.current.isConnected &&
+    pageSnapshot.current.hasActiveThread &&
+    pageSnapshot.current.selectedEngine.length > 0,
+);
 
 const threadSwitchActions = actions(() => [
   selectThreadByIndex(0),
@@ -610,11 +736,42 @@ const createThreadActions = actions(() => [
   () =>
     pageSnapshot.current.isConnected &&
     pageSnapshot.current.hasActiveProject &&
-    pageSnapshot.current.threadCount < 5,
+    pageSnapshot.current.threadCount < 6,
 );
 
 const cancelTurnActions = actions(() => [cancelActiveTurn()]).when(
   () => pageSnapshot.current.hasStopTurnButton,
+);
+
+const arenaOpenActions = actions(() => [openFirstArena()]).when(
+  () =>
+    pageSnapshot.current.isConnected &&
+    pageSnapshot.current.hasOpenableArena &&
+    !pageSnapshot.current.hasArenaView,
+);
+
+const arenaViewActions = actions(() => [adoptFirstArenaWinner(), backFromArena()]).when(
+  () => pageSnapshot.current.isConnected && pageSnapshot.current.hasArenaView,
+);
+
+const reminderActions = actions(() => [wakeFirstReminder()]).when(
+  () => pageSnapshot.current.isConnected && pageSnapshot.current.remindedCount > 0,
+);
+
+const scheduleReminderActions = actions(() => [scheduleWorkerReminder()]).when(
+  () =>
+    pageSnapshot.current.isConnected &&
+    pageSnapshot.current.hasRemindLaterControls &&
+    pageSnapshot.current.remindedCount === 0,
+);
+
+const failoverActions = actions(() => [
+  resolveFailoverBanner("accept"),
+  resolveFailoverBanner("dismiss"),
+]).when(() => pageSnapshot.current.isConnected && pageSnapshot.current.pendingFailoverCount > 0);
+
+const projectSettingsActions = actions(() => [toggleAutoFailoverSetting()]).when(
+  () => pageSnapshot.current.isConnected && pageSnapshot.current.activeRightTab === "inspector",
 );
 
 const openDiffTabActions = actions(() => [switchRightTab("diff")]).when(
@@ -674,8 +831,15 @@ const diffAndPrActions = actions(() => [
 );
 
 export const workspaceActions = weighted([
-  [42, promptActions],
+  [44, promptActions],
+  [36, btwSlashActions],
   [38, permissionActions],
+  [38, failoverActions],
+  [34, arenaOpenActions],
+  [42, arenaViewActions],
+  [32, reminderActions],
+  [10, scheduleReminderActions],
+  [12, projectSettingsActions],
   [28, engineSwitchActions],
   [22, threadSwitchActions],
   [28, openTaskBoardTabActions],
@@ -687,8 +851,8 @@ export const workspaceActions = weighted([
   [22, openInspectorTabActions],
   [12, createThreadActions],
   [10, cancelTurnActions],
-  [16, clicks],
-  [5, scroll],
+  [12, clicks],
+  [4, scroll],
   [2, reload],
   [1, back],
   [1, forward],
@@ -788,3 +952,49 @@ export const exercisesTaskBoardTab = eventually(
 export const exercisesSharedContextProposals = eventually(
   () => pageSnapshot.current.hasSharedContext && pageSnapshot.current.resolvedProposalCount >= 1,
 );
+
+export const exercisesBtwSlashCommand = eventually(() => pageSnapshot.current.btwChipCount >= 1);
+
+export const exercisesArenaSplitView = eventually(
+  () => pageSnapshot.current.hasArenaView && pageSnapshot.current.arenaWorkerColumnCount >= 2,
+);
+
+export const exercisesReminders = eventually(() => {
+  const seedProjectId = pageSnapshot.current.activeProjectId;
+  return now(
+    () =>
+      seedProjectId.length > 0 &&
+      pageSnapshot.current.isConnected &&
+      pageSnapshot.current.hasActiveProject &&
+      pageSnapshot.current.hasSeedReminder,
+  ).and(
+    eventually(
+      () =>
+        pageSnapshot.current.isConnected &&
+        pageSnapshot.current.hasActiveProject &&
+        pageSnapshot.current.activeProjectId === seedProjectId &&
+        !pageSnapshot.current.hasSeedReminder,
+    ),
+  );
+});
+
+export const exercisesFailoverBanner = eventually(() => {
+  const seedProjectId = pageSnapshot.current.activeProjectId;
+  return now(
+    () =>
+      seedProjectId.length > 0 &&
+      pageSnapshot.current.isConnected &&
+      pageSnapshot.current.hasActiveProject &&
+      pageSnapshot.current.hasSeedFailoverBanner &&
+      pageSnapshot.current.seedFailoverPendingInProject,
+  ).and(
+    eventually(
+      () =>
+        pageSnapshot.current.isConnected &&
+        pageSnapshot.current.hasActiveProject &&
+        pageSnapshot.current.activeProjectId === seedProjectId &&
+        pageSnapshot.current.hasPendingFailoverMarker &&
+        !pageSnapshot.current.seedFailoverPendingInProject,
+    ),
+  );
+});
