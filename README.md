@@ -59,17 +59,20 @@ Requires Node.js `>=24.0.0` (see `.node-version`) and `pnpm >=10`.
 pnpm install
 pnpm --filter @anyprojects/mcp-bridge run build:shim
 
-# 2. Start the backend daemon (default 127.0.0.1:43120) and Web UI (Vite dev server)
+# 2. Start the backend daemon (default 127.0.0.1:43120)
 pnpm --filter @anyprojects/server dev
+
+# 3. Keep the backend running and start the Web UI (Vite dev server) in a second terminal
 pnpm --filter @anyprojects/web dev
 ```
 
 ### Verification & Live ACP Probe
 
 ```bash
-pnpm check              # Full quality & static/formal verification gate (Biome --error-on-warnings, Oxlint, typecheck, Vitest, web build, depgraph, TLA+, Lean 4, Bombadil typecheck)
-pnpm verify:ui          # Property-based Chromium UI exploration via Bombadil
-pnpm probe:acp          # Live ACP capability probe against locally installed agent CLIs
+pnpm check                     # Full local quality & static/formal verification gate (Biome, Oxlint, typecheck, Vitest, web build, depgraph, TLA+, Lean 4, Bombadil typecheck)
+pnpm lint --error-on-warnings  # Match CI's strict Biome check (CI fails on warnings)
+pnpm verify:ui                 # Property-based Chromium UI exploration via Bombadil
+pnpm probe:acp                 # Live ACP capability probe against locally installed agent CLIs
 ```
 
 ---
