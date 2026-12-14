@@ -658,7 +658,7 @@ export async function startAnyProjectsServer(
       throw new Error("Server listeners failed to initialize");
     }
 
-    let stopped = false;
+    let stopPromise: Promise<void> | undefined;
 
     const cleanupSocketsAndLock = async (): Promise<void> => {
       // Keep the Node event loop ref'd while waiting on unref'd native lock/shim teardown promises
@@ -695,18 +695,24 @@ export async function startAnyProjectsServer(
       }
     };
 
-    const shutdown = async (): Promise<void> => {
-      if (stopped) {
-        return;
-      }
-      stopped = true;
-      finalDaemonLifecycle.markShuttingDown();
+    const stop = async (mode: "shutdown" | "crash"): Promise<void> => {
+      if (mode === "shutdown") finalDaemonLifecycle.markShuttingDown();
       await finalSubscriptionRunner.stop();
       finalReminderScheduler.close();
       finalInboxScheduler.close();
-      await finalSessionManager.gracefulShutdown();
-      await writeFile(cleanShutdownFlagPath, `${Date.now()}\n`, "utf8");
+      if (mode === "shutdown") {
+        await finalSessionManager.gracefulShutdown();
+        await writeFile(cleanShutdownFlagPath, `${Date.now()}\n`, "utf8");
+      } else {
+        await finalSessionManager.abortAllSessionsForTest();
+      }
       await cleanupSocketsAndLock();
+    };
+
+    // 制御ソケットと呼び出し元からの同時終了では、後続の要求もロック解放まで待つ。
+    const shutdown = (): Promise<void> => {
+      stopPromise ??= stop("shutdown");
+      return stopPromise;
     };
     shutdownImpl = shutdown;
     if (pendingShutdownRequested) {
@@ -715,16 +721,9 @@ export async function startAnyProjectsServer(
       await finalControlSocketServer.listen(controlSockPath);
     }
 
-    const simulateCrashForTest = async (): Promise<void> => {
-      if (stopped) {
-        return;
-      }
-      stopped = true;
-      await finalSubscriptionRunner.stop();
-      finalReminderScheduler.close();
-      finalInboxScheduler.close();
-      await finalSessionManager.abortAllSessionsForTest();
-      await cleanupSocketsAndLock();
+    const simulateCrashForTest = (): Promise<void> => {
+      stopPromise ??= stop("crash");
+      return stopPromise;
     };
 
     return {

@@ -794,6 +794,29 @@ describe("Phase 5 server end-to-end integration", () => {
     await ws.close();
   });
 
+  it("終了要求が重なってもすべての呼び出し元がソケットと DB の解放を待つ", async () => {
+    const dataDir = makeShortTempDir("ap5-stop-");
+    const server = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      tailscaleRunner: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({ BackendState: "Stopped" }),
+        stderr: "",
+      }),
+    });
+    activeServers.push(server);
+    const first = server.shutdown();
+    await server.shutdown();
+    const finished =
+      existsSync(join(dataDir, "clean-shutdown.flag")) &&
+      !server.mainDb.writer.open &&
+      !existsSync(server.controlSockPath as string);
+    await first;
+    expect(finished).toBe(true);
+  });
+
   it("supports daemon drain lifecycle, control.sock 0600 NDJSON RPC, and remote pairing over startAnyProjectsServer", async () => {
     const dataDir = makeShortTempDir("ap5-drain-");
     const repoPath = createTempGitRepo(dataDir);
@@ -969,6 +992,9 @@ describe("Phase 5 server end-to-end integration", () => {
     udsClient.close();
     await remoteWs.close();
     await localWs.close();
+    await server.shutdown();
+    expect(server.mainDb.writer.open).toBe(false);
+    expect(existsSync(join(dataDir, "clean-shutdown.flag"))).toBe(true);
   });
 
   it("physically isolates mcp.sock from control.sock and prepares secure fallback socket dirs", async () => {
