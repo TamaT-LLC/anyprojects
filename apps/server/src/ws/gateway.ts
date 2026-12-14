@@ -53,6 +53,20 @@ const DEFAULT_HIGH_WATER_MARK_BYTES = 64 * 1024;
 const DEFAULT_AUTH_SWEEP_INTERVAL_MS = 15_000;
 const MAX_DELTA_REPLAY_BATCH = 200;
 const MAX_COMPLETED_MESSAGES = 10_000;
+const VALID_ENGINE_IDS: ReadonlySet<unknown> = new Set(ALL_ENGINE_IDS);
+
+interface CachedDbSnapshot {
+  readonly seq: number;
+  readonly state: WorkspaceProjectionSnapshot;
+  readonly streamingLengths: readonly (readonly [string, number])[];
+}
+
+interface SnapshotBroadcastCache {
+  liveTextMap?: ReadonlyMap<string, string>;
+  extras?: SnapshotExtras;
+  readonly dbSnapshots: Map<string, CachedDbSnapshot>;
+  readonly localSerializedFrames: Map<string, string>;
+}
 
 interface LiveStreamEntry {
   readonly messageId: string;
@@ -314,7 +328,7 @@ function isClientFrame(value: unknown): value is ClientFrame {
   if (obj.t === "requestModelCatalog") {
     const { threadId, engine } = value as { threadId?: unknown; engine?: unknown };
     return (
-      ALL_ENGINE_IDS.some((id) => id === engine) &&
+      VALID_ENGINE_IDS.has(engine) &&
       typeof obj.requestId === "string" &&
       obj.requestId.length > 0 &&
       obj.requestId.length <= 128 &&
@@ -370,6 +384,8 @@ export class WsGateway {
   private closed = false;
 
   private readonly getModelCatalog: WsGatewayOptions["getModelCatalog"];
+  private readonly localProjectsPath: string | undefined;
+  private readonly localChatsPath: string | undefined;
   private readonly clients = new Map<WebSocket, ClientSubscriptionState>();
   private readonly subscribedClients = new Set<ClientSubscriptionState>();
   private readonly clientsByProject = new Map<string, Set<ClientSubscriptionState>>();
@@ -386,6 +402,11 @@ export class WsGateway {
     this.getModelCatalog = options.getModelCatalog;
     this.epoch = options.epoch;
     this.mainDb = options.mainDb;
+    if (options.mainDb.dbPath && options.mainDb.dbPath !== ":memory:") {
+      const dbDir = dirname(options.mainDb.dbPath);
+      this.localProjectsPath = resolve(dbDir, "projects");
+      this.localChatsPath = resolve(dbDir, "chats");
+    }
     this.commandQueue = options.commandQueue;
     this.host = options.host ?? "127.0.0.1";
     this.requestedPort = options.port ?? 43120;
@@ -951,6 +972,34 @@ export class WsGateway {
     return anyDeferred;
   }
 
+  private createSnapshotBroadcastCache(): SnapshotBroadcastCache {
+    return {
+      dbSnapshots: new Map(),
+      localSerializedFrames: new Map(),
+    };
+  }
+
+  private createCommitAuthChecker(): (client: ClientSubscriptionState) => boolean {
+    let remoteAuthCache: Map<string, boolean> | null = null;
+    return (client: ClientSubscriptionState): boolean => {
+      const ctx = client.authContext;
+      if (ctx.mode === "local") {
+        return true;
+      }
+      if (remoteAuthCache !== null) {
+        const cached = remoteAuthCache.get(ctx.deviceId);
+        if (cached !== undefined) {
+          return cached;
+        }
+      } else {
+        remoteAuthCache = new Map();
+      }
+      const valid = this.isClientStillAuthorized(client);
+      remoteAuthCache.set(ctx.deviceId, valid);
+      return valid;
+    };
+  }
+
   private sidebarFrame(): Extract<ServerFrame, { t: "threadSummaries" }> {
     const { projects, threadSummaries, libraryItems } = this.mainDb.readSidebar();
     return {
@@ -962,32 +1011,57 @@ export class WsGateway {
   }
 
   private refreshLibrary(result: ExecutedCommandResult): void {
-    const affected = new Set(result.events.map((event) => event.projectId));
+    if (result.events.length === 0) {
+      return;
+    }
+    const affected = new Set<string>();
+    for (const event of result.events) {
+      affected.add(event.projectId);
+    }
+    const singleAffectedSameCommand = affected.size === 1 && affected.has(result.command.projectId);
     for (const id of affected) {
       this.deltaHistory.delete(id);
-      this.lastSeqByProject.set(id, this.mainDb.readLatestSeq(id));
+      this.lastSeqByProject.set(
+        id,
+        singleAffectedSameCommand ? result.seq : this.mainDb.readLatestSeq(id),
+      );
     }
-    let sidebar: ServerFrame | undefined;
-    for (const client of this.clients.values()) {
+    if (this.subscribedClients.size === 0) {
+      return;
+    }
+    const isAuthorizedInCommit = this.createCommitAuthChecker();
+    const snapshotCache = this.createSnapshotBroadcastCache();
+    let serializedSidebar: string | null = null;
+    for (const client of Array.from(this.subscribedClients)) {
       if (
         !client.subscribed ||
         client.ws.readyState !== WebSocket.OPEN ||
-        !this.isClientStillAuthorized(client)
-      )
+        !isAuthorizedInCommit(client)
+      ) {
         continue;
+      }
       if (affected.has(client.projectId)) {
-        this.handleSubscribe(client, {
-          t: "subscribe",
-          projectId: client.projectId,
-          liveThreads: [...client.liveThreads].filter(
-            (id) =>
-              result.state.threads[id]?.projectId === client.projectId &&
-              !isHidden(result.state.threads[id]),
-          ),
-        });
+        const liveThreads: string[] = [];
+        for (const id of client.liveThreads) {
+          const thread = result.state.threads[id];
+          if (thread?.projectId === client.projectId && !isHidden(thread)) {
+            liveThreads.push(id);
+          }
+        }
+        this.handleSubscribe(
+          client,
+          {
+            t: "subscribe",
+            projectId: client.projectId,
+            liveThreads,
+          },
+          { snapshotCache, preAuthorized: true },
+        );
       } else {
-        sidebar ??= this.sidebarFrame();
-        this.sendFrame(client.ws, sidebar);
+        if (serializedSidebar === null) {
+          serializedSidebar = JSON.stringify(this.sidebarFrame());
+        }
+        client.ws.send(serializedSidebar);
       }
     }
   }
@@ -1128,24 +1202,8 @@ export class WsGateway {
 
     const singleProjectSameCommand = opsByProject.size === 1 && opsByProject.has(defaultProjectId);
     const firstCommitSeq = Math.max(1, result.seq - Math.max(0, result.events.length - 1));
-    let remoteAuthCache: Map<string, boolean> | null = null;
-    const isAuthorizedInCommit = (client: ClientSubscriptionState): boolean => {
-      const ctx = client.authContext;
-      if (ctx.mode === "local") {
-        return true;
-      }
-      if (remoteAuthCache !== null) {
-        const cached = remoteAuthCache.get(ctx.deviceId);
-        if (cached !== undefined) {
-          return cached;
-        }
-      } else {
-        remoteAuthCache = new Map();
-      }
-      const valid = this.isClientStillAuthorized(client);
-      remoteAuthCache.set(ctx.deviceId, valid);
-      return valid;
-    };
+    const isAuthorizedInCommit = this.createCommitAuthChecker();
+    let snapshotCache: SnapshotBroadcastCache | undefined;
 
     for (const [projId, projOps] of opsByProject.entries()) {
       const projSeq = singleProjectSameCommand ? result.seq : this.mainDb.readLatestSeq(projId);
@@ -1238,15 +1296,9 @@ export class WsGateway {
             }
           }
         } else if (client.lastSentSeq < projSeq) {
-          const snap = this.readClientSnapshot(client, projId);
-          client.ws.send(
-            JSON.stringify({
-              t: "snapshot",
-              epoch: this.epoch,
-              seq: snap.seq,
-              state: snap.state,
-            }),
-          );
+          snapshotCache ??= this.createSnapshotBroadcastCache();
+          const snap = this.buildSerializedSnapshotFrame(client, projId, undefined, snapshotCache);
+          client.ws.send(snap.json);
           client.lastSentSeq = snap.seq;
           this.lastSeqByProject.set(
             projId,
@@ -1431,19 +1483,33 @@ export class WsGateway {
   private handleSubscribe(
     client: ClientSubscriptionState,
     frame: Extract<ClientFrame, { t: "subscribe" }>,
+    options?: {
+      readonly snapshotCache?: SnapshotBroadcastCache;
+      readonly preAuthorized?: boolean;
+    },
   ): void {
     const prevProjectId = client.projectId;
     const prevLiveThreads = new Set(client.liveThreads);
 
     // Resolve default project when client sends empty projectId on first connect
+    const currentState = this.commandQueue.getState();
     let targetProjectId = frame.projectId;
     if (!targetProjectId) {
-      const existingProjects = Object.values(this.commandQueue.getState().projects);
-      targetProjectId =
-        existingProjects.find((project) => !isHidden(project))?.id ??
-        (existingProjects.length ? CHAT_SCOPE : "");
+      let hasAnyProject = false;
+      for (const id in currentState.projects) {
+        const project = currentState.projects[id];
+        if (!project) continue;
+        hasAnyProject = true;
+        if (!isHidden(project)) {
+          targetProjectId = project.id;
+          break;
+        }
+      }
+      if (!targetProjectId && hasAnyProject) {
+        targetProjectId = CHAT_SCOPE;
+      }
     }
-    const redirected = isHidden(this.commandQueue.getState().projects[targetProjectId]);
+    const redirected = isHidden(currentState.projects[targetProjectId]);
     if (redirected) targetProjectId = CHAT_SCOPE;
 
     if (targetProjectId !== prevProjectId) this.releasePreview(client);
@@ -1504,24 +1570,27 @@ export class WsGateway {
     }
 
     // Full synchronous snapshot with in-memory live streaming text merged in same event loop tick
-    const { seq, state } = this.readClientSnapshot(client, targetProjectId);
+    const snap = this.buildSerializedSnapshotFrame(
+      client,
+      targetProjectId,
+      redirected ? frame.projectId : undefined,
+      options?.snapshotCache,
+    );
 
     this.updateClientSubscription(client, true, targetProjectId, nextLiveThreads);
-    client.lastSentSeq = seq;
+    client.lastSentSeq = snap.seq;
     if (targetProjectId) {
       this.lastSeqByProject.set(
         targetProjectId,
-        Math.max(this.lastSeqByProject.get(targetProjectId) ?? 0, seq),
+        Math.max(this.lastSeqByProject.get(targetProjectId) ?? 0, snap.seq),
       );
     }
     client.sentOff.clear();
 
     // Seed sentOff for every streaming item included in the snapshot so subsequent stream frames
     // resume seamlessly from the exact UTF-16 offset without duplication.
-    for (const item of Object.values(state.items)) {
-      if (item.kind === "message" && item.status === "streaming") {
-        client.sentOff.set(item.id, item.text.length);
-      }
+    for (const [mid, len] of snap.streamingLengths) {
+      client.sentOff.set(mid, len);
     }
 
     // If any live buffer in subscribed threads still has unsent text for this client
@@ -1542,13 +1611,19 @@ export class WsGateway {
       this.scheduleFlush();
     }
 
-    this.sendFrame(client.ws, {
-      t: "snapshot",
-      ...(redirected ? { redirectedFrom: frame.projectId } : {}),
-      epoch: this.epoch,
-      seq,
-      state,
-    });
+    if (options?.preAuthorized) {
+      if (client.ws.readyState === WebSocket.OPEN) {
+        client.ws.send(snap.json);
+      }
+      return;
+    }
+    const trackedClient = this.clients.get(client.ws);
+    if (trackedClient && !this.isClientStillAuthorized(trackedClient)) {
+      return;
+    }
+    if (client.ws.readyState === WebSocket.OPEN) {
+      client.ws.send(snap.json);
+    }
   }
 
   private findCatchUpDeltas(
@@ -1677,13 +1752,10 @@ export class WsGateway {
         !this.mainDb.getCommandReceipt(commandId)
       ) {
         if (payload.repoId !== undefined) assertSafeSegment("repoId", payload.repoId);
-        const state = this.commandQueue.getState();
         const projectId = payload.projectId;
         const roots =
-          payload.type === "AttachRepository"
-            ? Object.values(state.repositories)
-                .filter((r) => r.projectId === projectId)
-                .map((r) => r.rootPath)
+          payload.type === "AttachRepository" && projectId !== undefined
+            ? this.commandQueue.getRepositoriesForProject(projectId).map((r) => r.rootPath)
             : [];
         const checkout = await resolveRepositoryRoot(
           payload.rootPath ?? "",
@@ -1814,22 +1886,84 @@ export class WsGateway {
     return false;
   }
 
-  private readClientSnapshot(
+  private getCachedDbSnapshot(projectId: string, cache?: SnapshotBroadcastCache): CachedDbSnapshot {
+    const cached = cache?.dbSnapshots.get(projectId);
+    if (cached) {
+      return cached;
+    }
+    let liveTextMap: ReadonlyMap<string, string>;
+    if (cache) {
+      if (cache.liveTextMap === undefined) {
+        cache.liveTextMap = this.getLiveTextMap();
+      }
+      liveTextMap = cache.liveTextMap;
+    } else {
+      liveTextMap = this.getLiveTextMap();
+    }
+    const snap = this.mainDb.readWorkspaceSnapshot(projectId, liveTextMap, this.safeMode);
+    const streamingLengths: Array<readonly [string, number]> = [];
+    for (const itemId in snap.state.items) {
+      const item = snap.state.items[itemId];
+      if (item && item.kind === "message" && item.status === "streaming") {
+        streamingLengths.push([item.id, item.text.length]);
+      }
+    }
+    const entry: CachedDbSnapshot = {
+      seq: snap.seq,
+      state: snap.state,
+      streamingLengths,
+    };
+    cache?.dbSnapshots.set(projectId, entry);
+    return entry;
+  }
+
+  private buildSerializedSnapshotFrame(
     client: ClientSubscriptionState,
     projectId: string,
-  ): { readonly seq: number; readonly state: WorkspaceProjectionSnapshot } {
-    const snap = this.mainDb.readWorkspaceSnapshot(projectId, this.getLiveTextMap(), this.safeMode);
-    const extras = this.snapshotExtrasProvider?.() ?? {};
+    redirectedFrom: string | undefined,
+    cache?: SnapshotBroadcastCache,
+  ): {
+    readonly seq: number;
+    readonly streamingLengths: readonly (readonly [string, number])[];
+    readonly json: string;
+  } {
+    const baseSnap = this.getCachedDbSnapshot(projectId, cache);
     // Test stubs calling private `handleSubscribe` directly may omit `authContext`.
     const authContext: RemoteAuthContext =
       (client as { readonly authContext?: RemoteAuthContext }).authContext ?? LOCAL_AUTH_CONTEXT;
     const isLocal = authContext.mode === "local";
+    const localCacheKey =
+      isLocal && cache
+        ? redirectedFrom !== undefined
+          ? `${projectId}\0${redirectedFrom}`
+          : projectId
+        : undefined;
+    if (localCacheKey !== undefined) {
+      const cachedJson = cache?.localSerializedFrames.get(localCacheKey);
+      if (cachedJson !== undefined) {
+        return {
+          seq: baseSnap.seq,
+          streamingLengths: baseSnap.streamingLengths,
+          json: cachedJson,
+        };
+      }
+    }
+
+    let extras: SnapshotExtras;
+    if (cache) {
+      if (cache.extras === undefined) {
+        cache.extras = this.snapshotExtrasProvider?.() ?? {};
+      }
+      extras = cache.extras;
+    } else {
+      extras = this.snapshotExtrasProvider?.() ?? {};
+    }
     const state: WorkspaceProjectionSnapshot = {
-      ...snap.state,
-      ...(isLocal && this.mainDb.dbPath && this.mainDb.dbPath !== ":memory:"
+      ...baseSnap.state,
+      ...(isLocal && this.localProjectsPath !== undefined && this.localChatsPath !== undefined
         ? {
-            localProjectsPath: resolve(dirname(this.mainDb.dbPath), "projects"),
-            localChatsPath: resolve(dirname(this.mainDb.dbPath), "chats"),
+            localProjectsPath: this.localProjectsPath,
+            localChatsPath: this.localChatsPath,
           }
         : {}),
       // Paired device management is local-only; remote clients never see other devices.
@@ -1840,7 +1974,21 @@ export class WsGateway {
       ...(extras.daemonStatus !== undefined ? { daemonStatus: extras.daemonStatus } : {}),
       authContext,
     };
-    return { seq: snap.seq, state };
+    const json = JSON.stringify({
+      t: "snapshot",
+      ...(redirectedFrom !== undefined ? { redirectedFrom } : {}),
+      epoch: this.epoch,
+      seq: baseSnap.seq,
+      state,
+    });
+    if (localCacheKey !== undefined) {
+      cache?.localSerializedFrames.set(localCacheKey, json);
+    }
+    return {
+      seq: baseSnap.seq,
+      streamingLengths: baseSnap.streamingLengths,
+      json,
+    };
   }
 
   private async executeCreatePullRequest(

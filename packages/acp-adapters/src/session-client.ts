@@ -28,6 +28,12 @@ const MODEL_OR_EFFORT_CONFIG_IDS = new Set([
   "thought_level",
   "reasoning_effort",
 ]);
+const MODEL_CONFIG_CANDIDATE_IDS: readonly string[] = ["model"];
+const EFFORT_CONFIG_CANDIDATE_IDS: readonly string[] = [
+  "effort",
+  "thought_level",
+  "reasoning_effort",
+];
 
 export type AcpProcessSpawner = (
   spec: EngineSpawnSpec,
@@ -751,6 +757,8 @@ export class AcpSessionClient {
   private sessionId: string | undefined;
   private sessionModels: unknown;
   private sessionConfigOptions: readonly Record<string, unknown>[] = [];
+  private cachedModelConfigOption: Record<string, unknown> | undefined;
+  private cachedEffortConfigOption: Record<string, unknown> | undefined;
   private stderrChunks: string[] = [];
   private stderrChunkHead = 0;
   private stderrTotalChars = 0;
@@ -992,6 +1000,8 @@ export class AcpSessionClient {
     this.toolMetadata.clear();
     this.sessionModels = rawResult["models"];
     this.sessionConfigOptions = [];
+    this.cachedModelConfigOption = undefined;
+    this.cachedEffortConfigOption = undefined;
     this.captureConfigOptions(rawResult["configOptions"]);
 
     return {
@@ -1043,6 +1053,8 @@ export class AcpSessionClient {
       this.sessionId = effectiveSessionId;
       this.sessionModels = rawResult["models"];
       this.sessionConfigOptions = [];
+      this.cachedModelConfigOption = undefined;
+      this.cachedEffortConfigOption = undefined;
       this.captureConfigOptions(rawResult["configOptions"]);
       return {
         sessionId: effectiveSessionId,
@@ -1150,13 +1162,17 @@ export class AcpSessionClient {
     }
 
     const timeoutMs = options?.timeoutMs ?? this.defaultRequestTimeoutMs;
-    const modelConfigId = this.resolveConfigOptionId("model", ["model"]) ?? "model";
-    const recordModel = () => {
+    const modelConfigId =
+      this.resolveConfigOptionId("model", MODEL_CONFIG_CANDIDATE_IDS) ?? "model";
+    const recordModel = (updateConfigOptions: boolean) => {
       if (targetSessionId !== this.sessionId) return;
       this.sessionModels = { ...asRecord(this.sessionModels), currentModelId: trimmedModel };
-      this.sessionConfigOptions = this.sessionConfigOptions.map((option) =>
-        option["id"] === modelConfigId ? { ...option, currentValue: trimmedModel } : option,
-      );
+      if (updateConfigOptions) {
+        this.sessionConfigOptions = this.sessionConfigOptions.map((option) =>
+          option["id"] === modelConfigId ? { ...option, currentValue: trimmedModel } : option,
+        );
+        this.syncCachedConfigOptions();
+      }
     };
 
     try {
@@ -1169,9 +1185,11 @@ export class AcpSessionClient {
         },
         { timeoutMs },
       );
-      recordModel();
       const rawResult = asRecord(raw);
-      if (targetSessionId === this.sessionId && rawResult["configOptions"] !== undefined) {
+      const hasReturnedConfigOptions =
+        targetSessionId === this.sessionId && rawResult["configOptions"] !== undefined;
+      recordModel(!hasReturnedConfigOptions);
+      if (hasReturnedConfigOptions) {
         this.captureConfigOptions(rawResult["configOptions"]);
       }
       return {
@@ -1199,7 +1217,7 @@ export class AcpSessionClient {
         },
         { timeoutMs },
       );
-      recordModel();
+      recordModel(true);
       return {
         applied: true,
         requiresRespawn: false,
@@ -2051,18 +2069,21 @@ export class AcpSessionClient {
 
   /** 既存セッションの候補のみを参照し、一覧取得のためにセッションを作らない。 */
   getModelOptions() {
-    const option = (category: string, ids: string[]) => {
-      const id = this.resolveConfigOptionId(category, ids);
-      return id ? this.sessionConfigOptions.find((item) => item["id"] === id) : undefined;
-    };
-    const model = option("model", ["model"]);
+    const model = this.cachedModelConfigOption;
+    const sessionModels = isRecord(this.sessionModels) ? this.sessionModels : undefined;
     return {
-      currentModel: model?.["currentValue"] ?? asRecord(this.sessionModels)["currentModelId"],
-      models: model?.["options"] ?? asRecord(this.sessionModels)["availableModels"],
-      efforts: option("thought_level", ["effort", "thought_level", "reasoning_effort"])?.[
-        "options"
-      ],
+      currentModel: model?.["currentValue"] ?? sessionModels?.["currentModelId"],
+      models: model?.["options"] ?? sessionModels?.["availableModels"],
+      efforts: this.cachedEffortConfigOption?.["options"],
     };
+  }
+
+  private syncCachedConfigOptions(): void {
+    this.cachedModelConfigOption = this.findConfigOption("model", MODEL_CONFIG_CANDIDATE_IDS);
+    this.cachedEffortConfigOption = this.findConfigOption(
+      "thought_level",
+      EFFORT_CONFIG_CANDIDATE_IDS,
+    );
   }
 
   private captureConfigOptions(raw: unknown): void {
@@ -2070,26 +2091,35 @@ export class AcpSessionClient {
       return;
     }
     this.sessionConfigOptions = raw.filter(isRecord);
+    this.syncCachedConfigOptions();
+  }
+
+  private findConfigOption(
+    category: string,
+    candidateIds: readonly string[],
+  ): Record<string, unknown> | undefined {
+    for (const option of this.sessionConfigOptions) {
+      const id = typeof option["id"] === "string" ? option["id"] : undefined;
+      if (id && option["category"] === category) {
+        return option;
+      }
+    }
+    for (const candidate of candidateIds) {
+      for (const option of this.sessionConfigOptions) {
+        if (option["id"] === candidate) {
+          return option;
+        }
+      }
+    }
+    return undefined;
   }
 
   private resolveConfigOptionId(
     category: string,
     candidateIds: readonly string[],
   ): string | undefined {
-    for (const option of this.sessionConfigOptions) {
-      const id = typeof option["id"] === "string" ? option["id"] : undefined;
-      if (id && option["category"] === category) {
-        return id;
-      }
-    }
-    for (const candidate of candidateIds) {
-      for (const option of this.sessionConfigOptions) {
-        if (option["id"] === candidate) {
-          return candidate;
-        }
-      }
-    }
-    return undefined;
+    const option = this.findConfigOption(category, candidateIds);
+    return option && typeof option["id"] === "string" ? option["id"] : undefined;
   }
 
   private async applyEffortRuntime(
@@ -2108,14 +2138,8 @@ export class AcpSessionClient {
       });
     }
 
-    const advertisedId = this.resolveConfigOptionId("thought_level", [
-      "effort",
-      "thought_level",
-      "reasoning_effort",
-    ]);
-    const candidates = advertisedId
-      ? [advertisedId]
-      : ["effort", "thought_level", "reasoning_effort"];
+    const advertisedId = this.resolveConfigOptionId("thought_level", EFFORT_CONFIG_CANDIDATE_IDS);
+    const candidates = advertisedId ? [advertisedId] : EFFORT_CONFIG_CANDIDATE_IDS;
     const timeoutMs = options.timeoutMs ?? this.defaultRequestTimeoutMs;
 
     let lastUnsupportedReason: string | undefined;

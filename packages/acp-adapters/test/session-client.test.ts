@@ -1499,4 +1499,48 @@ describe("AcpSessionClient", () => {
     await Promise.all([c1.initialize(), c2.initialize(), c3.initialize()]);
     expect(sleeps).toEqual([250]);
   });
+
+  it("keeps cached getModelOptions synchronized across newSession, setModel, and loadSession resets", async () => {
+    const client = trackClient(
+      new AcpSessionClient({
+        engine: "codex",
+        cwd: process.cwd(),
+        spec: createMockSpec("codex"),
+        env: { MOCK_SCENARIO: "runtime_config_options" },
+      }),
+    );
+    await client.initialize();
+    await client.newSession({ cwd: process.cwd() });
+
+    expect(client.getModelOptions()).toEqual({
+      currentModel: "default",
+      models: undefined,
+      efforts: undefined,
+    });
+
+    await client.setModel("gpt-5.4");
+    expect(client.getModelOptions().currentModel).toBe("gpt-5.4");
+
+    // loadSession resets cached configOptions when the loaded session returns none
+    await client.loadSession({ sessionId: "sess-1", cwd: process.cwd() });
+    expect(client.getModelOptions()).toEqual({
+      models: undefined,
+      efforts: undefined,
+      currentModel: undefined,
+    });
+
+    const fallbackClient = trackClient(
+      new AcpSessionClient({
+        engine: "antigravity",
+        cwd: process.cwd(),
+        spec: createMockSpec("antigravity"),
+        env: { MOCK_SCENARIO: "set_model_only" },
+      }),
+    );
+    await fallbackClient.initialize();
+    await fallbackClient.newSession({ cwd: process.cwd() });
+    expect(fallbackClient.getModelOptions().currentModel).toBe("old");
+    await fallbackClient.setModel("gemini-2.5-pro");
+    expect(fallbackClient.getModelOptions().currentModel).toBe("gemini-2.5-pro");
+  });
 });

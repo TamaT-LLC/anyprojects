@@ -168,18 +168,29 @@ export class ReminderScheduler {
         }
       }
 
-      const defaultProjectId =
-        Object.values(state.projects).find((project) => !isHidden(project))?.id ?? CHAT_SCOPE;
       if (!this.closed) {
-        for (const circuit of Object.values(state.engineCircuits)) {
+        let defaultProjectId: string | undefined;
+        for (const key in state.engineCircuits) {
           if (this.closed) {
             break;
           }
+          const circuit = state.engineCircuits[key as keyof typeof state.engineCircuits];
           if (
+            circuit &&
             circuit.state === "open" &&
             circuit.cooldownUntil !== null &&
             currentNow >= circuit.cooldownUntil
           ) {
+            if (defaultProjectId === undefined) {
+              defaultProjectId = CHAT_SCOPE;
+              for (const projectId in state.projects) {
+                const project = state.projects[projectId];
+                if (project && !isHidden(project)) {
+                  defaultProjectId = project.id;
+                  break;
+                }
+              }
+            }
             try {
               await this.commandQueue.enqueue({
                 source: "runtime",

@@ -290,15 +290,14 @@ export async function startAnyProjectsServer(
   }
   await mkdir(dataDir, { recursive: true });
   // server.lock と同じ範囲で所有者を識別する。再起動やパスの別名で変化させない。
-  const processScope = createHash("sha256")
-    .update(await realpath(dataDir))
-    .digest("hex");
-  if (resolvedControlSock) {
-    await ensureSecureFallbackSocketDir(resolvedControlSock);
-  }
-  if (resolvedMcpSock) {
-    await ensureSecureFallbackSocketDir(resolvedMcpSock);
-  }
+  const [canonicalDataDir] = await Promise.all([
+    realpath(dataDir),
+    resolvedControlSock ? ensureSecureFallbackSocketDir(resolvedControlSock) : Promise.resolve(),
+    resolvedMcpSock && resolvedMcpSock.socketDir !== resolvedControlSock?.socketDir
+      ? ensureSecureFallbackSocketDir(resolvedMcpSock)
+      : Promise.resolve(),
+  ]);
+  const processScope = createHash("sha256").update(canonicalDataDir).digest("hex");
 
   const host = options.host ?? "127.0.0.1";
   const requestedPort = options.port ?? 43120;
@@ -490,10 +489,10 @@ export async function startAnyProjectsServer(
         const subscriptionCallbacks = buildSubscriptionRunnerCallbacks(commandQueue);
         const ghRunner = options.subscriptionGhRunner ?? options.prRunner;
         const subscriptionRunner = new SubscriptionRunner({
-          listSubscriptions: () =>
-            mainDb
-              .listSubscriptions()
-              .filter((sub) => !isHidden(commandQueue.getState().projects[sub.projectId])),
+          listSubscriptions: () => {
+            const projects = commandQueue.getState().projects;
+            return mainDb.listSubscriptions().filter((sub) => !isHidden(projects[sub.projectId]));
+          },
           getSubscription: (id) => {
             const sub = mainDb.getSubscription(id);
             return sub && !isHidden(commandQueue.getState().projects[sub.projectId]) ? sub : null;

@@ -1,4 +1,5 @@
 import type {
+  ArenaGroup,
   ClientCommandPayload,
   Command,
   CoordinatorInboxItem,
@@ -25,6 +26,8 @@ import {
   selectRepository,
   threadRepository,
 } from "../orchestrator/state-machine.js";
+
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 
 export type CommandSource = "external" | "runtime" | "recovery" | "shutdown";
 
@@ -171,6 +174,26 @@ export function resolveArenaTarget(
   return { repo, sourceCommit };
 }
 
+function isTurnNewer(candidate: Turn, current: Turn): boolean {
+  if (
+    candidate.ordinal !== undefined &&
+    current.ordinal !== undefined &&
+    candidate.ordinal !== current.ordinal
+  ) {
+    return candidate.ordinal > current.ordinal;
+  }
+  if (candidate.ordinal !== undefined && current.ordinal === undefined) {
+    return true;
+  }
+  if (candidate.ordinal === undefined && current.ordinal !== undefined) {
+    return false;
+  }
+  if (candidate.startedAt !== current.startedAt) {
+    return candidate.startedAt > current.startedAt;
+  }
+  return candidate.id.localeCompare(current.id) > 0;
+}
+
 /**
  * Normalizes a UI/RPC ClientCommandPayload into a canonical server Command.
  */
@@ -183,6 +206,7 @@ export function normalizeClientCommand(
   options?: {
     readonly skipHistoricalValidation?: boolean;
     readonly checkoutIdentity?: string | undefined;
+    readonly findActiveTurnForThread?: (threadId: string) => Turn | undefined;
   },
 ): Command {
   switch (payload.type) {
@@ -287,9 +311,11 @@ export function normalizeClientCommand(
     case "CancelTurn": {
       let turnId = payload.turnId;
       if (!turnId) {
-        const activeTurn = Object.values(state.turns).find(
-          (t) => t.threadId === payload.threadId && isTurnActive(t.status),
-        );
+        const activeTurn = options?.findActiveTurnForThread
+          ? options.findActiveTurnForThread(payload.threadId)
+          : Object.values(state.turns).find(
+              (t) => t.threadId === payload.threadId && isTurnActive(t.status),
+            );
         if (!activeTurn) {
           throw new OrchestratorError(
             "NOT_FOUND",
@@ -678,8 +704,12 @@ export class CommandQueue {
   private readonly activeWorkerIds = new Set<string>();
   private readonly remindedThreadIds = new Set<string>();
   private readonly primaryRepoByProject = new Map<string, ProjectRepository>();
+  private readonly repositoriesByProject = new Map<string, Map<string, ProjectRepository>>();
   private readonly coordinatorThreadIdsByProject = new Map<string, Set<string>>();
+  private readonly threadIdsByProject = new Map<string, Set<string>>();
   private readonly taskIdsByAssignedThread = new Map<string, Set<string>>();
+  private readonly arenaIdByProjectDedupKey = new Map<string, string>();
+  private readonly latestTurnByThread = new Map<string, Turn>();
 
   constructor(options: CommandQueueOptions) {
     this.mainDb = options.mainDb;
@@ -801,6 +831,27 @@ export class CommandQueue {
     return this.primaryRepoByProject.get(projectId);
   }
 
+  getRepositoriesForProject(projectId: string): ProjectRepository[] {
+    const map = this.repositoriesByProject.get(projectId);
+    return map && map.size > 0 ? Array.from(map.values()) : [];
+  }
+
+  getRepositoryCountForProject(projectId: string): number {
+    return this.repositoriesByProject.get(projectId)?.size ?? 0;
+  }
+
+  selectRepository(
+    projectId: string,
+    repoId?: string | null,
+    state: OrchestratorState = this.state,
+  ): ProjectRepository | undefined {
+    if (repoId === null) return undefined;
+    if (repoId === undefined && state === this.state) {
+      return this.primaryRepoByProject.get(projectId);
+    }
+    return selectRepository(state, projectId, repoId);
+  }
+
   getRepositoryForThread(
     thread: Thread,
     state: OrchestratorState = this.state,
@@ -809,6 +860,19 @@ export class CommandQueue {
       return this.primaryRepoByProject.get(thread.projectId);
     }
     return threadRepository(state, thread);
+  }
+
+  getThreadIdsForProject(projectId: string): ReadonlySet<string> {
+    return this.threadIdsByProject.get(projectId) ?? EMPTY_STRING_SET;
+  }
+
+  findArenaByDedupKey(projectId: string, dedupKey: string): ArenaGroup | undefined {
+    const arenaId = this.arenaIdByProjectDedupKey.get(`${projectId}\0${dedupKey}`);
+    return arenaId !== undefined ? this.state.arenas[arenaId] : undefined;
+  }
+
+  getLatestTurnForThread(threadId: string): Turn | undefined {
+    return this.latestTurnByThread.get(threadId);
   }
 
   getCoordinatorThreadForProject(projectId: string): Thread | undefined {
@@ -935,6 +999,15 @@ export class CommandQueue {
     nextThread: Thread | undefined,
     threadId: string,
   ): void {
+    if (prevThread && (!nextThread || nextThread.projectId !== prevThread.projectId)) {
+      const prevProjThreads = this.threadIdsByProject.get(prevThread.projectId);
+      if (prevProjThreads) {
+        prevProjThreads.delete(threadId);
+        if (prevProjThreads.size === 0) {
+          this.threadIdsByProject.delete(prevThread.projectId);
+        }
+      }
+    }
     if (
       prevThread?.role === "coordinator" &&
       (nextThread?.role !== "coordinator" || nextThread.projectId !== prevThread.projectId)
@@ -952,6 +1025,12 @@ export class CommandQueue {
       this.remindedThreadIds.delete(threadId);
       return;
     }
+    let projThreads = this.threadIdsByProject.get(nextThread.projectId);
+    if (!projThreads) {
+      projThreads = new Set();
+      this.threadIdsByProject.set(nextThread.projectId, projThreads);
+    }
+    projThreads.add(nextThread.id);
     if (
       nextThread.role === "worker" &&
       (nextThread.status === "running" || nextThread.status === "awaiting_permission")
@@ -972,6 +1051,32 @@ export class CommandQueue {
         this.coordinatorThreadIdsByProject.set(nextThread.projectId, set);
       }
       set.add(nextThread.id);
+    }
+  }
+
+  private setRepositoryIndex(repo: ProjectRepository): void {
+    let map = this.repositoriesByProject.get(repo.projectId);
+    if (!map) {
+      map = new Map();
+      this.repositoriesByProject.set(repo.projectId, map);
+    }
+    map.set(repo.id, repo);
+  }
+
+  private removeRepositoryIndex(projectId: string, repoId: string): void {
+    const map = this.repositoriesByProject.get(projectId);
+    if (map) {
+      map.delete(repoId);
+      if (map.size === 0) {
+        this.repositoriesByProject.delete(projectId);
+      }
+    }
+  }
+
+  private recordTurnInLatestIndex(turn: Turn): void {
+    const existing = this.latestTurnByThread.get(turn.threadId);
+    if (!existing || existing.id === turn.id || isTurnNewer(turn, existing)) {
+      this.latestTurnByThread.set(turn.threadId, turn);
     }
   }
 
@@ -1003,11 +1108,16 @@ export class CommandQueue {
     this.activeWorkerIds.clear();
     this.remindedThreadIds.clear();
     this.primaryRepoByProject.clear();
+    this.repositoriesByProject.clear();
     this.coordinatorThreadIdsByProject.clear();
+    this.threadIdsByProject.clear();
     this.taskIdsByAssignedThread.clear();
+    this.arenaIdByProjectDedupKey.clear();
+    this.latestTurnByThread.clear();
 
     const state = this.state;
     for (const repo of Object.values(state.repositories)) {
+      this.setRepositoryIndex(repo);
       if (repo.isPrimary && !this.primaryRepoByProject.has(repo.projectId)) {
         this.primaryRepoByProject.set(repo.projectId, repo);
       }
@@ -1016,6 +1126,7 @@ export class CommandQueue {
       this.syncThreadIndex(undefined, thread, thread.id);
     }
     for (const turn of Object.values(state.turns)) {
+      this.recordTurnInLatestIndex(turn);
       if (isTurnActive(turn.status)) {
         this.addActiveTurn(turn);
       }
@@ -1037,6 +1148,11 @@ export class CommandQueue {
         this.addTaskAssignment(task.assignedThreadId, task.id);
       }
     }
+    for (const arena of Object.values(state.arenas)) {
+      if (arena.dedupKey) {
+        this.arenaIdByProjectDedupKey.set(`${arena.projectId}\0${arena.dedupKey}`, arena.id);
+      }
+    }
   }
 
   private updateIndexesForEvents(
@@ -1050,6 +1166,7 @@ export class CommandQueue {
           const { repository, primaryThread } = event.payload;
           if (repository) {
             const nextRepo = nextState.repositories[repository.id] ?? repository;
+            this.setRepositoryIndex(nextRepo);
             if (nextRepo.isPrimary) {
               this.primaryRepoByProject.set(nextRepo.projectId, nextRepo);
             }
@@ -1064,7 +1181,29 @@ export class CommandQueue {
         case "RepositoryAttached":
         case "RepositoryDetached":
         case "PrimaryRepositoryChanged": {
-          const { primaryRepoId, resetCoordinatorIds } = event.payload;
+          const { repository, primaryRepoId, resetCoordinatorIds } = event.payload;
+          if (event.eventType === "RepositoryDetached") {
+            this.removeRepositoryIndex(event.projectId, repository.id);
+          } else {
+            const nextRepo = nextState.repositories[repository.id];
+            if (nextRepo) {
+              this.setRepositoryIndex(nextRepo);
+            }
+          }
+          const projRepos = this.repositoriesByProject.get(event.projectId);
+          if (projRepos) {
+            for (const repoId of projRepos.keys()) {
+              const latest = nextState.repositories[repoId];
+              if (latest) {
+                projRepos.set(repoId, latest);
+              } else {
+                projRepos.delete(repoId);
+              }
+            }
+            if (projRepos.size === 0) {
+              this.repositoriesByProject.delete(event.projectId);
+            }
+          }
           const primary = primaryRepoId ? nextState.repositories[primaryRepoId] : undefined;
           if (primary && primary.projectId === event.projectId && primary.isPrimary) {
             this.primaryRepoByProject.set(event.projectId, primary);
@@ -1140,6 +1279,9 @@ export class CommandQueue {
         }
         case "TurnRequested": {
           const turn = nextState.turns[event.payload.turn.id];
+          if (turn) {
+            this.recordTurnInLatestIndex(turn);
+          }
           if (turn && isTurnActive(turn.status)) {
             this.addActiveTurn(turn);
           } else {
@@ -1150,6 +1292,9 @@ export class CommandQueue {
         case "TurnDispatched":
         case "TurnStreaming": {
           const turn = nextState.turns[event.payload.turnId];
+          if (turn) {
+            this.recordTurnInLatestIndex(turn);
+          }
           if (turn && isTurnActive(turn.status)) {
             this.addActiveTurn(turn);
           } else {
@@ -1160,6 +1305,10 @@ export class CommandQueue {
         case "TurnCompleted":
         case "TurnFailed":
         case "TurnInterrupted": {
+          const turn = nextState.turns[event.payload.turnId];
+          if (turn) {
+            this.recordTurnInLatestIndex(turn);
+          }
           this.removeActiveTurn(event.payload.turnId, event.payload.threadId);
           break;
         }
@@ -1234,6 +1383,13 @@ export class CommandQueue {
           }
           break;
         }
+        case "ArenaStarted": {
+          const arena = nextState.arenas[event.payload.arena.id] ?? event.payload.arena;
+          if (arena.dedupKey) {
+            this.arenaIdByProjectDedupKey.set(`${arena.projectId}\0${arena.dedupKey}`, arena.id);
+          }
+          break;
+        }
         case "ChatLeft":
         case "ThreadEngineSwitched":
         case "MessageStarted":
@@ -1260,7 +1416,6 @@ export class CommandQueue {
         case "SubscriptionTriggered":
         case "WorkerRouted":
         case "BtwSpawned":
-        case "ArenaStarted":
         case "ArenaUpdated":
         case "ArenaWinnerAdopted":
         case "ArenaDiscarded":
@@ -1389,16 +1544,26 @@ export class CommandQueue {
     }
   }
 
+  private hasAdoptingThreadInProject(projectId: string, state: OrchestratorState): boolean {
+    if (this.adoptingThreads.size === 0) {
+      return false;
+    }
+    for (const id of this.adoptingThreads) {
+      if (state.threads[id]?.projectId === projectId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private assertNoConflictingOperations(command: Command, state: OrchestratorState): void {
     if (
       command.type === "ManageLibraryItem" &&
       command.target?.kind === "project" &&
       (command.action?.kind === "archive" || command.action?.kind === "trash") &&
       (this.activeProjectOperations.has(command.projectId) ||
-        this.mainDb.hasPendingProjectWork(command.projectId) ||
-        Array.from(this.adoptingThreads).some(
-          (id) => state.threads[id]?.projectId === command.projectId,
-        ))
+        this.hasAdoptingThreadInProject(command.projectId, state) ||
+        this.mainDb.hasPendingProjectWork(command.projectId))
     ) {
       throw new OrchestratorError(
         "THREAD_BUSY",
@@ -1523,9 +1688,13 @@ export class CommandQueue {
         const wid = decisionCommand.workerThreadIds[i] as string;
         const wThread = decision.nextState.threads[wid];
         if (wThread?.status === "queued" || wThread?.status === "awaiting_permission") {
-          const assignedTask = Object.values(decision.nextState.tasks).find(
-            (t) => t.assignedThreadId === wid,
-          );
+          const expectedTaskId = decisionCommand.taskIds?.[i];
+          const expectedTask =
+            expectedTaskId !== undefined ? decision.nextState.tasks[expectedTaskId] : undefined;
+          const assignedTask =
+            expectedTask?.assignedThreadId === wid
+              ? expectedTask
+              : Object.values(decision.nextState.tasks).find((t) => t.assignedThreadId === wid);
           const isAwaitingPerm = wThread.status === "awaiting_permission";
           this.mainDb.upsertPendingWorkerLaunch({
             workerThreadId: wid,
@@ -1551,9 +1720,15 @@ export class CommandQueue {
       if (wThread?.status !== "queued") {
         return;
       }
-      const assignedTask = Object.values(decision.nextState.tasks).find(
-        (t) => t.assignedThreadId === decisionCommand.workerThreadId,
-      );
+      const expectedTaskId = decisionCommand.taskId;
+      const expectedTask =
+        expectedTaskId !== undefined ? decision.nextState.tasks[expectedTaskId] : undefined;
+      const assignedTask =
+        expectedTask?.assignedThreadId === decisionCommand.workerThreadId
+          ? expectedTask
+          : Object.values(decision.nextState.tasks).find(
+              (t) => t.assignedThreadId === decisionCommand.workerThreadId,
+            );
       const requiresStackedWorktree = decision.outboxEffects.some(
         (e) =>
           e.effectType === "CREATE_WORKTREE" &&
@@ -1715,7 +1890,10 @@ export class CommandQueue {
           this.nextId,
           this.getInflightMessagesForTurn,
           undefined,
-          { skipHistoricalValidation: true },
+          {
+            skipHistoricalValidation: true,
+            findActiveTurnForThread: (tid) => this.getActiveTurnForThread(tid),
+          },
         );
         this.assertCommandIdAvailable(commandId, duplicateCommand);
         if (!doesReceiptMatchReservedCommand(duplicateCommand, existingReceipt, this.state)) {
@@ -1747,7 +1925,10 @@ export class CommandQueue {
         this.getInflightMessagesForTurn,
         (projId, thId, maxSeq, repoId) =>
           this.mainDb.resolveThreadCheckpointAtSeq(projId, thId, maxSeq, repoId),
-        { checkoutIdentity },
+        {
+          checkoutIdentity,
+          findActiveTurnForThread: (tid) => this.getActiveTurnForThread(tid),
+        },
       );
       this.assertCommandIdAvailable(commandId, command);
       this.assertNoConflictingOperations(command, this.state);

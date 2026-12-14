@@ -277,44 +277,129 @@ export async function resolveRepositoryRoot(
   if (!isAbsolute(path)) throw new Error("Enter the absolute path to a local Git repository");
   assertSafeGitRefArg("baseBranch", baseBranch);
   let root: string;
-  let topLevel: string;
-  let gitDir: string;
   try {
     root = await realpath(path);
-    const gitPath = async (flag: string) => {
-      const { stdout } = await execFileAsync("git", ["rev-parse", flag], {
-        cwd: root,
-        env: createIsolatedGitEnv(),
-        timeout: 5000,
-      });
-      // Git が付ける LF だけを取り除く。末尾の空白や改行もパスの一部。
-      return realpath(stdout.replace(/\n$/, ""));
-    };
-    [topLevel, gitDir] = await Promise.all([
-      gitPath("--show-toplevel"),
-      gitPath("--absolute-git-dir"),
-    ]);
   } catch {
     throw new Error("The local Git repository is unavailable. Check the path and permissions.");
   }
-  if (topLevel !== root) throw new Error("Choose the root folder of the Git repository");
-  try {
-    await new GitWorktreeService().resolveBranchStartTarget(root, baseBranch);
-  } catch {
-    throw new Error(
-      `Base branch "${baseBranch}" has no commit here. Choose an existing branch or HEAD.`,
-    );
+
+  const trimmedBranch = baseBranch.trim();
+  const directCommitSpec =
+    trimmedBranch === "HEAD"
+      ? "HEAD^{commit}"
+      : !trimmedBranch.startsWith("refs/remotes/")
+        ? `refs/heads/${normalizeBranchName(baseBranch)}^{commit}`
+        : null;
+
+  const gitEnv = createIsolatedGitEnv();
+  const connectedChecksPromise =
+    connectedRoots.length > 0
+      ? Promise.all(
+          connectedRoots.map((previous) =>
+            previous === root
+              ? Promise.resolve(true)
+              : realpath(previous).then(
+                  (resolved) => resolved === root,
+                  () => false,
+                ),
+          ),
+        )
+      : null;
+  const rootStatPromise = stat(root, { bigint: true });
+
+  let topLevel: string | undefined;
+  let gitDir: string | undefined;
+  let branchVerified = false;
+
+  // Fast path: resolve top-level, git-dir, and local/HEAD commit in one git invocation.
+  if (directCommitSpec !== null && !root.includes("\n") && !root.includes("\r")) {
+    try {
+      const { stdout } = await execFileAsync(
+        "git",
+        ["rev-parse", "--show-toplevel", "--absolute-git-dir", directCommitSpec, "--"],
+        { cwd: root, env: gitEnv, timeout: 5000 },
+      );
+      if (!stdout.includes("\r")) {
+        const lines = stdout.replace(/\n$/, "").split("\n");
+        if (
+          lines.length === 4 &&
+          lines[3] === "--" &&
+          lines[0] !== undefined &&
+          lines[1] !== undefined &&
+          lines[2] !== undefined &&
+          HEX_COMMIT_SHA_RE.test(lines[2])
+        ) {
+          const [resolvedTop, resolvedGitDir] = await Promise.all([
+            lines[0] === root ? Promise.resolve(root) : realpath(lines[0]),
+            realpath(lines[1]),
+          ]);
+          topLevel = resolvedTop;
+          gitDir = resolvedGitDir;
+          branchVerified = true;
+        }
+      }
+    } catch {
+      // Fall through to detailed checks so remote refs and canonical error precedence match identically.
+    }
   }
+
+  if (topLevel === undefined || gitDir === undefined) {
+    try {
+      const gitPath = async (flag: string) => {
+        const { stdout } = await execFileAsync("git", ["rev-parse", flag], {
+          cwd: root,
+          env: gitEnv,
+          timeout: 5000,
+        });
+        // Git が付ける LF だけを取り除く。末尾の空白や改行もパスの一部。
+        const raw = stdout.replace(/\n$/, "");
+        return raw === root ? root : realpath(raw);
+      };
+      [topLevel, gitDir] = await Promise.all([
+        gitPath("--show-toplevel"),
+        gitPath("--absolute-git-dir"),
+      ]);
+    } catch {
+      void connectedChecksPromise?.catch(() => undefined);
+      void rootStatPromise.catch(() => undefined);
+      throw new Error("The local Git repository is unavailable. Check the path and permissions.");
+    }
+  }
+
+  if (topLevel !== root) {
+    void connectedChecksPromise?.catch(() => undefined);
+    void rootStatPromise.catch(() => undefined);
+    throw new Error("Choose the root folder of the Git repository");
+  }
+
+  if (!branchVerified) {
+    try {
+      await new GitWorktreeService().resolveBranchStartTarget(root, baseBranch);
+    } catch {
+      void connectedChecksPromise?.catch(() => undefined);
+      void rootStatPromise.catch(() => undefined);
+      throw new Error(
+        `Base branch "${baseBranch}" has no commit here. Choose an existing branch or HEAD.`,
+      );
+    }
+  }
+
   // 旧版の別名は二重接続の検出にだけ使い、保存先や再接続先には採用しない。
-  for (const previous of connectedRoots) {
-    if (previous === root || (await realpath(previous).catch(() => null)) === root)
+  if (connectedChecksPromise !== null) {
+    const matches = await connectedChecksPromise;
+    if (matches.some(Boolean)) {
+      void rootStatPromise.catch(() => undefined);
       throw new Error("This repository is already connected");
+    }
   }
+
+  const [rootInfo, gitDirInfo] = await Promise.all([
+    rootStatPromise,
+    stat(gitDir, { bigint: true }),
+  ]);
   const identity = createHash("sha256");
-  for (const dir of [root, gitDir]) {
-    const info = await stat(dir, { bigint: true });
-    identity.update(`${dir}\0${info.dev}:${info.ino}:${info.birthtimeNs}\0`);
-  }
+  identity.update(`${root}\0${rootInfo.dev}:${rootInfo.ino}:${rootInfo.birthtimeNs}\0`);
+  identity.update(`${gitDir}\0${gitDirInfo.dev}:${gitDirInfo.ino}:${gitDirInfo.birthtimeNs}\0`);
   return { rootPath: root, checkoutIdentity: identity.digest("hex") };
 }
 
@@ -597,11 +682,18 @@ export class GitWorktreeService {
   private async deriveLocalBranchFromRemotePath(
     repoPath: string,
     remotePath: string,
+    alreadyResolved = false,
   ): Promise<string> {
-    const resolvedRef = await this.resolveSymbolicRemoteRef(repoPath, `refs/remotes/${remotePath}`);
-    const concretePath = resolvedRef.startsWith("refs/remotes/")
-      ? resolvedRef.slice("refs/remotes/".length)
-      : remotePath;
+    let resolvedConcretePath = remotePath;
+    if (!alreadyResolved) {
+      const resolvedRef = await this.resolveSymbolicRemoteRef(
+        repoPath,
+        `refs/remotes/${remotePath}`,
+      );
+      resolvedConcretePath = resolvedRef.startsWith("refs/remotes/")
+        ? resolvedRef.slice("refs/remotes/".length)
+        : remotePath;
+    }
     const remotesRes = await this.runGit(repoPath, ["remote"], true);
     const remotes =
       remotesRes.exitCode === 0
@@ -611,15 +703,15 @@ export class GitWorktreeService {
             .filter(Boolean)
             .sort((a, b) => b.length - a.length)
         : [];
-    const matchedRemote = remotes.find((r) => concretePath.startsWith(`${r}/`));
+    const matchedRemote = remotes.find((r) => resolvedConcretePath.startsWith(`${r}/`));
     const strippedBranch = matchedRemote
-      ? concretePath.slice(matchedRemote.length + 1)
-      : concretePath.includes("/")
-        ? concretePath.slice(concretePath.indexOf("/") + 1)
-        : concretePath;
+      ? resolvedConcretePath.slice(matchedRemote.length + 1)
+      : resolvedConcretePath.includes("/")
+        ? resolvedConcretePath.slice(resolvedConcretePath.indexOf("/") + 1)
+        : resolvedConcretePath;
     return strippedBranch.length > 0 && !strippedBranch.startsWith("-")
       ? strippedBranch
-      : concretePath;
+      : resolvedConcretePath;
   }
 
   async resolveBranchStartTarget(
@@ -632,13 +724,11 @@ export class GitWorktreeService {
   }> {
     const trimmedRaw = rawBranch.trim();
     if (trimmedRaw === "HEAD") {
-      const headCommitRes = await this.runGit(
-        repoPath,
-        ["rev-parse", "--verify", "HEAD^{commit}"],
-        true,
-      );
+      const [headCommitRes, symbolicRes] = await Promise.all([
+        this.runGit(repoPath, ["rev-parse", "--verify", "HEAD^{commit}"], true),
+        this.runGit(repoPath, ["symbolic-ref", "-q", "HEAD"], true),
+      ]);
       if (headCommitRes.exitCode === 0 && headCommitRes.stdout.trim().length > 0) {
-        const symbolicRes = await this.runGit(repoPath, ["symbolic-ref", "-q", "HEAD"], true);
         const rawSymRef = symbolicRes.exitCode === 0 ? symbolicRes.stdout.trim() : "";
         const symbolicBranch = rawSymRef.startsWith("refs/heads/")
           ? rawSymRef.slice("refs/heads/".length)
@@ -655,14 +745,12 @@ export class GitWorktreeService {
     }
     if (trimmedRaw.startsWith("refs/remotes/")) {
       const resolvedRemoteRef = await this.resolveSymbolicRemoteRef(repoPath, trimmedRaw);
-      const remoteBranchRes = await this.runGit(
-        repoPath,
-        ["rev-parse", "--verify", `${resolvedRemoteRef}^{commit}`],
-        true,
-      );
+      const remotePath = resolvedRemoteRef.slice("refs/remotes/".length);
+      const [remoteBranchRes, targetLocalBranch] = await Promise.all([
+        this.runGit(repoPath, ["rev-parse", "--verify", `${resolvedRemoteRef}^{commit}`], true),
+        this.deriveLocalBranchFromRemotePath(repoPath, remotePath, true),
+      ]);
       if (remoteBranchRes.exitCode === 0 && remoteBranchRes.stdout.trim().length > 0) {
-        const remotePath = resolvedRemoteRef.slice("refs/remotes/".length);
-        const targetLocalBranch = await this.deriveLocalBranchFromRemotePath(repoPath, remotePath);
         return {
           commit: remoteBranchRes.stdout.trim(),
           baseBranch: targetLocalBranch,
@@ -690,14 +778,12 @@ export class GitWorktreeService {
     if (!trimmedRaw.startsWith("refs/heads/") && cleanBranch.includes("/")) {
       const remoteRef = `refs/remotes/${cleanBranch}`;
       const resolvedRemoteRef = await this.resolveSymbolicRemoteRef(repoPath, remoteRef);
-      const remoteBranchRes = await this.runGit(
-        repoPath,
-        ["rev-parse", "--verify", `${resolvedRemoteRef}^{commit}`],
-        true,
-      );
+      const remotePath = resolvedRemoteRef.slice("refs/remotes/".length);
+      const [remoteBranchRes, targetLocalBranch] = await Promise.all([
+        this.runGit(repoPath, ["rev-parse", "--verify", `${resolvedRemoteRef}^{commit}`], true),
+        this.deriveLocalBranchFromRemotePath(repoPath, remotePath, true),
+      ]);
       if (remoteBranchRes.exitCode === 0 && remoteBranchRes.stdout.trim().length > 0) {
-        const remotePath = resolvedRemoteRef.slice("refs/remotes/".length);
-        const targetLocalBranch = await this.deriveLocalBranchFromRemotePath(repoPath, remotePath);
         return {
           commit: remoteBranchRes.stdout.trim(),
           baseBranch: targetLocalBranch,

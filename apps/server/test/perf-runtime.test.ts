@@ -1,10 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { CHAT_SCOPE, type ServerFrame } from "@anyprojects/contracts";
-import { afterEach, describe, expect, it } from "vitest";
+import { CHAT_SCOPE, type ModelCatalog, type ServerFrame } from "@anyprojects/contracts";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { EventSink } from "../src/db/event-sink.js";
 import { MainDb } from "../src/db/main-db.js";
@@ -14,7 +14,7 @@ import {
   resolveGitPathsFast,
   resolvePhysicalRepoLockKey,
 } from "../src/git/checkpoint.js";
-import { GitWorktreeService } from "../src/git/worktree.js";
+import { GitWorktreeService, resolveRepositoryRoot } from "../src/git/worktree.js";
 import { UdsMcpServer } from "../src/mcp/uds-mcp-server.js";
 import { isTurnActive } from "../src/orchestrator/state-machine.js";
 import {
@@ -22,9 +22,15 @@ import {
   type DeviceTokenRow,
   type DeviceTokenStore,
 } from "../src/remote/pairing.js";
-import { CommandQueue } from "../src/runtime/command-queue.js";
+import { CommandQueue, normalizeClientCommand } from "../src/runtime/command-queue.js";
 import { ControlSocketServer, DesktopNotificationHub } from "../src/runtime/control-socket.js";
-import { evaluatePermissionPolicy } from "../src/runtime/session-manager.js";
+import {
+  cliModels,
+  codexModels,
+  createModelCatalog,
+  withSessionModels,
+} from "../src/runtime/model-catalog.js";
+import { ensureWorkspace, evaluatePermissionPolicy } from "../src/runtime/session-manager.js";
 import {
   cronMatches,
   getZonedMinuteParts,
@@ -33,6 +39,7 @@ import {
 } from "../src/subscriptions/cron.js";
 import { type ExternalEvent, selectNewEvents } from "../src/subscriptions/github.js";
 import { WsGateway } from "../src/ws/gateway.js";
+import { FORCE_REMOTE_HEADER } from "../src/ws/remote-auth.js";
 
 const tempPaths: string[] = [];
 
@@ -93,10 +100,40 @@ function assertCommandQueueIndexParity(queue: CommandQueue): void {
     );
     expect(queue.getPrimaryRepositoryForProject(project.id)?.id).toBe(brutePrimaryRepo?.id);
 
+    const bruteRepos = Object.values(state.repositories)
+      .filter((r) => r.projectId === project.id)
+      .map((r) => r.id)
+      .sort();
+    expect(
+      queue
+        .getRepositoriesForProject(project.id)
+        .map((r) => r.id)
+        .sort(),
+    ).toEqual(bruteRepos);
+    expect(queue.getRepositoryCountForProject(project.id)).toBe(bruteRepos.length);
+
+    const bruteProjectThreads = Object.values(state.threads)
+      .filter((t) => t.projectId === project.id)
+      .map((t) => t.id)
+      .sort();
+    expect([...queue.getThreadIdsForProject(project.id)].sort()).toEqual(bruteProjectThreads);
+
     const bruteCoord = Object.values(state.threads).find(
       (t) => t.projectId === project.id && t.role === "coordinator",
     );
     expect(queue.getCoordinatorThreadForProject(project.id)?.id).toBe(bruteCoord?.id);
+  }
+
+  const bruteChatThreads = Object.values(state.threads)
+    .filter((t) => t.projectId === CHAT_SCOPE)
+    .map((t) => t.id)
+    .sort();
+  expect([...queue.getThreadIdsForProject(CHAT_SCOPE)].sort()).toEqual(bruteChatThreads);
+
+  for (const arena of Object.values(state.arenas)) {
+    if (arena.dedupKey) {
+      expect(queue.findArenaByDedupKey(arena.projectId, arena.dedupKey)?.id).toBe(arena.id);
+    }
   }
 
   for (const thread of Object.values(state.threads)) {
@@ -115,6 +152,19 @@ function assertCommandQueueIndexParity(queue: CommandQueue): void {
     } else {
       expect(queue.getActiveTurnForThread(thread.id)).toBeUndefined();
     }
+
+    const bruteThreadTurns = Object.values(state.turns)
+      .filter((t) => t.threadId === thread.id)
+      .sort((a, b) => {
+        if (a.ordinal !== undefined && b.ordinal !== undefined && a.ordinal !== b.ordinal) {
+          return b.ordinal - a.ordinal;
+        }
+        if (b.startedAt !== a.startedAt) {
+          return b.startedAt - a.startedAt;
+        }
+        return b.id.localeCompare(a.id);
+      });
+    expect(queue.getLatestTurnForThread(thread.id)?.id).toBe(bruteThreadTurns[0]?.id);
 
     const brutePendingInbox = Object.values(state.inboxItems).filter(
       (i) => i.threadId === thread.id && i.status === "pending",
@@ -269,6 +319,71 @@ describe("CommandQueue incremental runtime indexes", () => {
           endCheckpointRef: null,
         },
       });
+      assertCommandQueueIndexParity(queue);
+
+      // Second turn verifies latestTurnByThread ordinal progression + CancelTurn indexed normalization
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "SendPrompt",
+          projectId: "p1",
+          threadId: "w1",
+          turnId: "t2",
+          userMessageId: "um2",
+          text: "Do follow-up work",
+        },
+      });
+      assertCommandQueueIndexParity(queue);
+      const cancelWithIndex = normalizeClientCommand(
+        { type: "CancelTurn", projectId: "p1", threadId: "w1" },
+        queue.getState(),
+        () => "id",
+        undefined,
+        undefined,
+        { findActiveTurnForThread: (tid) => queue.getActiveTurnForThread(tid) },
+      );
+      const cancelWithScan = normalizeClientCommand(
+        { type: "CancelTurn", projectId: "p1", threadId: "w1" },
+        queue.getState(),
+        () => "id",
+      );
+      expect(cancelWithIndex).toEqual(cancelWithScan);
+      await queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "CancelTurn",
+          projectId: "p1",
+          threadId: "w1",
+          turnId: "t2",
+        },
+      });
+      assertCommandQueueIndexParity(queue);
+
+      // Arena creation verifies arenaIdByProjectDedupKey index + reloadStateFromDb parity
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "StartArena",
+          projectId: "p1",
+          repoId: "r1",
+          arenaGroupId: "arena-1",
+          sourceThreadId: "coord-1",
+          sourceSeq: 1,
+          title: "Compare",
+          prompt: "Implement feature",
+          baseCommit: "0123456789abcdef0123456789abcdef01234567",
+          contextVersion: 0,
+          contextSnapshotSha256: null,
+          engines: ["claude", "codex"],
+          workerThreadIds: ["aw-1", "aw-2"],
+          initialTurnIds: ["at-1", "at-2"],
+          initialUserMessageIds: ["aum-1", "aum-2"],
+          taskIds: ["atask-1", "atask-2"],
+          baseBranch: "main",
+          dedupKey: "dedup-arena-1",
+        },
+      });
+      expect(queue.findArenaByDedupKey("p1", "dedup-arena-1")?.id).toBe("arena-1");
       assertCommandQueueIndexParity(queue);
 
       // Inbox lifecycle: enqueue, supersede, deliver, requeue
@@ -725,6 +840,198 @@ describe("WsGateway chunked streaming, UTF-16 safety, and frame-cache isolation"
       mainDb.close();
     }
   });
+
+  it("shares DB snapshot reads and serialized frames across local clients while isolating remote authContext during refreshLibrary", async () => {
+    const dir = makeTempDir("anyprojects-perf-ws-lib-");
+    const repo1 = join(dir, "repo-1");
+    const repo2 = join(dir, "repo-2");
+    mkdirSync(repo1, { recursive: true });
+    mkdirSync(repo2, { recursive: true });
+    const mainDb = new MainDb(join(dir, "main.db"));
+    const eventSink = new EventSink(mainDb);
+    const commandQueue = new CommandQueue({ mainDb, eventSink });
+    const pairing = new DevicePairingService({ store: mainDb });
+    const issued = pairing.issueToken({ deviceName: "Remote Tablet", scope: "full" });
+    const isDeviceActive = vi.fn((id: string) => id === issued.device.id);
+    const extrasProvider = vi.fn(() => ({
+      pairedDevices: { [issued.device.id]: issued.device },
+    }));
+    const gw = new WsGateway({
+      epoch: "perf-ws-lib-epoch",
+      mainDb,
+      commandQueue,
+      port: 0,
+      remoteAuthenticator: {
+        authenticate: (token) => pairing.authenticateToken(token),
+        isDeviceActive,
+      },
+    });
+    gw.setSnapshotExtrasProvider(extrasProvider);
+
+    try {
+      for (const [projectId, repoId, coordId, rootPath] of [
+        ["p1", "r1", "coord-1", repo1],
+        ["p2", "r2", "coord-2", repo2],
+      ] as const) {
+        await commandQueue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateProject",
+            projectId,
+            repoId,
+            primaryThreadId: coordId,
+            name: `Project ${projectId}`,
+            rootPath,
+            defaultBaseBranch: "main",
+            defaultCoordinatorEngine: "claude",
+            defaultWorkerEngine: "codex",
+          },
+        });
+      }
+      await commandQueue.enqueue({
+        source: "external",
+        command: {
+          type: "StartChat",
+          projectId: "p1",
+          threadId: "chat-p1",
+          userMessageId: "um-p1",
+          turnId: "t-p1",
+          engine: "claude",
+          text: "Initial chat title",
+        },
+      });
+      await commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "DispatchTurn",
+          projectId: "p1",
+          threadId: "chat-p1",
+          turnId: "t-p1",
+          engineSessionId: null,
+          startCheckpointRef: null,
+          preambleBlobSha256: null,
+        },
+      });
+      await commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "CompleteTurn",
+          projectId: "p1",
+          threadId: "chat-p1",
+          turnId: "t-p1",
+          endCheckpointRef: null,
+        },
+      });
+      await gw.start();
+
+      const openClient = async (projectId: string, remote: boolean) => {
+        const ws = new WebSocket(
+          gw.wsUrl,
+          remote
+            ? {
+                headers: {
+                  [FORCE_REMOTE_HEADER]: "1",
+                  authorization: `Bearer ${issued.token}`,
+                },
+              }
+            : undefined,
+        );
+        const frames: ServerFrame[] = [];
+        await new Promise<void>((res, rej) => {
+          ws.once("open", () => res());
+          ws.once("error", rej);
+        });
+        ws.on("message", (raw) => {
+          frames.push(JSON.parse(raw.toString()) as ServerFrame);
+        });
+        ws.send(
+          JSON.stringify({
+            t: "subscribe",
+            projectId,
+            epoch: "perf-ws-lib-epoch",
+            liveThreads: [],
+          }),
+        );
+        await new Promise((r) => setTimeout(r, 40));
+        frames.length = 0;
+        return { ws, frames };
+      };
+
+      const localA = await openClient("p1", false);
+      const localB = await openClient("p1", false);
+      const remoteP1 = await openClient("p1", true);
+      const localP2 = await openClient("p2", false);
+      const remoteP2 = await openClient("p2", true);
+
+      const snapshotSpy = vi.spyOn(mainDb, "readWorkspaceSnapshot");
+      const sidebarSpy = vi.spyOn(mainDb, "readSidebar");
+      isDeviceActive.mockClear();
+      extrasProvider.mockClear();
+
+      const ver = commandQueue.getState().threads["chat-p1"]?.library?.version ?? 0;
+      await commandQueue.enqueue({
+        source: "external",
+        command: {
+          type: "ManageLibraryItem",
+          projectId: "p1",
+          target: { kind: "chat", threadId: "chat-p1" },
+          action: { kind: "rename", name: "Shared Broadcast Title" },
+          expectedVersion: ver,
+        },
+      });
+      await new Promise((r) => setTimeout(r, 50));
+
+      // Affected project p1 shares 1 DB snapshot read across 2 local + 1 remote clients;
+      // unaffected project p2 shares 1 sidebar read across both clients;
+      // both remote clients sharing deviceId reuse 1 isDeviceActive check per commit.
+      expect(snapshotSpy).toHaveBeenCalledTimes(1);
+      expect(sidebarSpy).toHaveBeenCalledTimes(1);
+      expect(isDeviceActive).toHaveBeenCalledTimes(1);
+      expect(extrasProvider).toHaveBeenCalledTimes(1);
+
+      const localASnap = localA.frames.find((f) => f.t === "snapshot");
+      const localBSnap = localB.frames.find((f) => f.t === "snapshot");
+      const remoteP1Snap = remoteP1.frames.find((f) => f.t === "snapshot");
+      expect(localASnap?.t).toBe("snapshot");
+      expect(localBSnap?.t).toBe("snapshot");
+      expect(remoteP1Snap?.t).toBe("snapshot");
+      if (
+        localASnap?.t === "snapshot" &&
+        localBSnap?.t === "snapshot" &&
+        remoteP1Snap?.t === "snapshot"
+      ) {
+        expect(localASnap.state.threads["chat-p1"]?.title).toBe("Shared Broadcast Title");
+        expect(localBSnap.state.threads["chat-p1"]?.title).toBe("Shared Broadcast Title");
+        expect(remoteP1Snap.state.threads["chat-p1"]?.title).toBe("Shared Broadcast Title");
+        expect(localASnap.state.authContext?.mode).toBe("local");
+        expect(localASnap.state.localProjectsPath).toBeTruthy();
+        expect(localASnap.state.pairedDevices?.[issued.device.id]?.id).toBe(issued.device.id);
+        expect(remoteP1Snap.state.authContext?.mode).toBe("remote");
+        expect(remoteP1Snap.state.localProjectsPath).toBeUndefined();
+        expect(remoteP1Snap.state.pairedDevices).toBeUndefined();
+      }
+
+      const localP2Sidebar = localP2.frames.find((f) => f.t === "threadSummaries");
+      const remoteP2Sidebar = remoteP2.frames.find((f) => f.t === "threadSummaries");
+      expect(localP2Sidebar?.t).toBe("threadSummaries");
+      expect(remoteP2Sidebar?.t).toBe("threadSummaries");
+      if (localP2Sidebar?.t === "threadSummaries" && remoteP2Sidebar?.t === "threadSummaries") {
+        expect(localP2Sidebar.summaries.find((s) => s.id === "chat-p1")?.title).toBe(
+          "Shared Broadcast Title",
+        );
+        expect(remoteP2Sidebar.summaries.find((s) => s.id === "chat-p1")?.title).toBe(
+          "Shared Broadcast Title",
+        );
+      }
+
+      for (const client of [localA, localB, remoteP1, localP2, remoteP2]) {
+        client.ws.close();
+      }
+    } finally {
+      await gw.close();
+      mainDb.close();
+    }
+  });
 });
 
 describe("UDS framing & DesktopNotificationHub optimizations", () => {
@@ -1152,5 +1459,201 @@ describe("Cron DST-safe jumping, GitHub selectNewEvents, and DevicePairing optim
     expect(auth?.lastUsedAt).toBe(6_000);
     expect(getCalls).toBe(0);
     expect(rows.get(issued.device.id)?.lastUsedAt).toBe(6_000);
+  });
+});
+
+describe("PR #16-#18 runtime optimizations: model-catalog, ensureWorkspace, and resolveRepositoryRoot", () => {
+  it("model-catalog deduplicates, bounds to 128, merges session models immutably, caches codex file by stat, and evicts failed loads", async () => {
+    const rawCodex = {
+      models: Array.from({ length: 150 }, (_, i) => ({
+        visibility: i === 0 ? "hide" : "list",
+        slug: i === 2 ? "gpt-1" : `gpt-${i}`,
+        display_name: `GPT ${i}`,
+        supported_reasoning_levels: [
+          { effort: "low" },
+          { effort: "low" },
+          { effort: "high" },
+          { effort: "bad effort!" },
+        ],
+      })),
+    };
+    const parsedCodex = codexModels(rawCodex);
+    expect(parsedCodex).toHaveLength(128);
+    expect(parsedCodex[0]).toEqual({ id: "gpt-1", label: "GPT 1", efforts: ["low", "high"] });
+    expect(parsedCodex.some((m) => m.id === "gpt-0")).toBe(false);
+
+    expect(
+      cliModels("antigravity", "m1\tModel One\nextra\nm1\tDuplicate\nm2\tModel Two\tignored-col\n"),
+    ).toEqual([
+      { id: "m1", label: "Model One" },
+      { id: "m2", label: "Model Two" },
+    ]);
+    expect(
+      cliModels("grok", "  - default\n  - grok-4 (default)\n  * grok-4\n  - grok-3\n"),
+    ).toEqual([
+      { id: "grok-4", label: "grok-4" },
+      { id: "grok-3", label: "grok-3" },
+    ]);
+
+    const baseCatalog: ModelCatalog = {
+      codex: {
+        models: [
+          { id: "gpt-5.3", label: "GPT 5.3", efforts: ["low", "medium"] },
+          { id: "gpt-5.4", label: "GPT 5.4", efforts: ["low", "high"] },
+        ],
+      },
+    };
+    const mergedEffortsOnly = withSessionModels(baseCatalog, {
+      engine: "codex",
+      models: null,
+      efforts: [{ value: "medium" }, { value: "xhigh" }],
+      currentModel: "gpt-5.4",
+    });
+    expect(mergedEffortsOnly.codex?.models).toEqual([
+      { id: "gpt-5.3", label: "GPT 5.3", efforts: ["low", "medium"] },
+      { id: "gpt-5.4", label: "GPT 5.4", efforts: ["medium", "xhigh"] },
+    ]);
+    // Must not mutate baseCatalog
+    expect(baseCatalog.codex?.models[1]?.efforts).toEqual(["low", "high"]);
+
+    const mergedWithSessionModels = withSessionModels(baseCatalog, {
+      engine: "codex",
+      models: [
+        {
+          options: [
+            { value: "default", name: "Default" },
+            { value: "gpt-5.3", name: "Session 5.3" },
+            { value: "gpt-5.4", name: "Session 5.4" },
+          ],
+        },
+      ],
+      efforts: [{ value: "xhigh" }],
+      currentModel: "gpt-5.4",
+    });
+    expect(mergedWithSessionModels.codex?.models).toEqual([
+      { id: "gpt-5.3", label: "Session 5.3", efforts: ["low", "medium"] },
+      { id: "gpt-5.4", label: "Session 5.4", efforts: ["xhigh"] },
+    ]);
+
+    // Rejection eviction in createModelCatalog
+    let attempts = 0;
+    const catalog = createModelCatalog(async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new Error("transient probe error");
+      }
+      return [{ id: "ok-model", label: "OK" }];
+    });
+    await expect(catalog("grok")).rejects.toThrow("transient probe error");
+    await expect(catalog("grok")).resolves.toEqual({
+      grok: { models: [{ id: "ok-model", label: "OK" }] },
+    });
+    expect(attempts).toBe(2);
+
+    // Codex cache file stat invalidation
+    const codexHome = makeTempDir("anyprojects-codex-cache-");
+    const prevCodexHome = process.env["CODEX_HOME"];
+    process.env["CODEX_HOME"] = codexHome;
+    try {
+      const cacheFile = join(codexHome, "models_cache.json");
+      writeFileSync(
+        cacheFile,
+        JSON.stringify({
+          models: [{ visibility: "list", slug: "gpt-cache-v1", display_name: "Cache V1" }],
+        }),
+      );
+      const first = await createModelCatalog()("codex");
+      expect(first.codex?.models).toEqual([{ id: "gpt-cache-v1", label: "Cache V1" }]);
+
+      writeFileSync(
+        cacheFile,
+        JSON.stringify({
+          models: [
+            { visibility: "list", slug: "gpt-cache-v2", display_name: "Cache V2 (Updated)" },
+          ],
+        }),
+      );
+      const second = await createModelCatalog()("codex");
+      expect(second.codex?.models).toEqual([{ id: "gpt-cache-v2", label: "Cache V2 (Updated)" }]);
+    } finally {
+      if (prevCodexHome === undefined) {
+        delete process.env["CODEX_HOME"];
+      } else {
+        process.env["CODEX_HOME"] = prevCodexHome;
+      }
+    }
+  });
+
+  it("ensureWorkspace uses parallel warm lstat fast path and rejects symlinks on intermediate or leaf segments", async () => {
+    const dataDir = makeTempDir("anyprojects-perf-ws-dir-");
+    const workerThread = { id: "worker-1", role: "worker" as const, projectId: "proj-1" };
+    const first = await ensureWorkspace(dataDir, workerThread);
+    const second = await ensureWorkspace(dataDir, workerThread);
+    expect(second).toBe(first);
+
+    // Leaf symlink rejected on warm fast path
+    const realTarget = makeTempDir("anyprojects-perf-ws-real-");
+    const symlinkChatDir = join(dataDir, "chats", "chat-sym");
+    mkdirSync(symlinkChatDir, { recursive: true });
+    symlinkSync(realTarget, join(symlinkChatDir, "workspace"));
+    await expect(
+      ensureWorkspace(dataDir, { id: "chat-sym", role: "chat", projectId: CHAT_SCOPE }),
+    ).rejects.toThrow("Workspace must be a local directory, not a symbolic link");
+
+    // Intermediate symlink rejected even when leaf does not exist yet
+    const symlinkProjParent = join(dataDir, "projects");
+    mkdirSync(symlinkProjParent, { recursive: true });
+    symlinkSync(realTarget, join(symlinkProjParent, "proj-sym"));
+    await expect(
+      ensureWorkspace(dataDir, { id: "coord-sym", role: "coordinator", projectId: "proj-sym" }),
+    ).rejects.toThrow("Workspace must be a local directory, not a symbolic link");
+  });
+
+  it("resolveRepositoryRoot fast single-rev-parse path and resolveBranchStartTarget handle HEAD, local branches, trailing spaces, symlinks, and error fallbacks", async () => {
+    const baseDir = makeTempDir("anyprojects-perf-repo-resolve-");
+    const repoDir = join(baseDir, "repo with space ");
+    const nonGitDir = join(baseDir, "plain-dir");
+    mkdirSync(nonGitDir, { recursive: true });
+    execFileSync("git", ["init", "-b", "main", repoDir]);
+    execFileSync("git", ["-C", repoDir, "config", "user.name", "PerfTest"]);
+    execFileSync("git", ["-C", repoDir, "config", "user.email", "perf@example.com"]);
+    mkdirSync(join(repoDir, "nested"), { recursive: true });
+    writeFileSync(join(repoDir, "nested", "file.txt"), "ok\n");
+    execFileSync("git", ["-C", repoDir, "add", "."]);
+    execFileSync("git", ["-C", repoDir, "commit", "-m", "init"]);
+    const expectedHead = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+
+    const resolvedHead = await resolveRepositoryRoot(repoDir, "HEAD", [nonGitDir]);
+    expect(resolvedHead.rootPath).toBe(realpathSync(repoDir));
+    expect(resolvedHead.checkoutIdentity).toMatch(/^[0-9a-f]{64}$/);
+
+    const resolvedMain = await resolveRepositoryRoot(repoDir, "main", [nonGitDir]);
+    expect(resolvedMain.rootPath).toBe(resolvedHead.rootPath);
+    expect(resolvedMain.checkoutIdentity).toBe(resolvedHead.checkoutIdentity);
+
+    // Symlink alias to an already-connected repo must be rejected
+    const symlinkRepo = join(baseDir, "repo-link");
+    symlinkSync(repoDir, symlinkRepo);
+    await expect(resolveRepositoryRoot(symlinkRepo, "main", [repoDir])).rejects.toThrow(
+      "already connected",
+    );
+
+    // Subdirectory, non-git, and missing branch fallbacks
+    await expect(resolveRepositoryRoot(join(repoDir, "nested"), "main")).rejects.toThrow(
+      "Choose the root folder of the Git repository",
+    );
+    await expect(resolveRepositoryRoot(nonGitDir, "main")).rejects.toThrow("Git repository");
+    await expect(resolveRepositoryRoot(repoDir, "missing-branch")).rejects.toThrow();
+
+    // Parallel HEAD resolution in resolveBranchStartTarget
+    const wtService = new GitWorktreeService();
+    const startTarget = await wtService.resolveBranchStartTarget(repoDir, "HEAD");
+    expect(startTarget).toEqual({
+      commit: expectedHead,
+      baseBranch: "main",
+      remoteTrackingRef: null,
+    });
   });
 });

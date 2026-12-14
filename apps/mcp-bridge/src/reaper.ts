@@ -390,7 +390,7 @@ async function fetchMarkerPsStdout(): Promise<string | null> {
         "-o",
         "pid=,pgid=,ppid=,lstart=,command=",
       ]
-    : ["-e", "-o", "pid=,pgid=,ppid=,lstart=,command="];
+    : [...(uid !== undefined ? ["-u", uid] : ["-e"]), "-o", "pid=,pgid=,ppid=,lstart=,command="];
 
   try {
     const result = await execFileAsync("ps", psArgs, {
@@ -402,6 +402,22 @@ async function fetchMarkerPsStdout(): Promise<string | null> {
   } catch {
     return null;
   }
+}
+
+function getDarwinMarkerNeedle(processScope?: string): string {
+  return processScope !== undefined
+    ? `${PROCESS_SCOPE_ENV_PREFIX}${processScope}`
+    : THREAD_MARKER_ENV_PREFIX;
+}
+
+function hasDarwinMarkerHit(stdout: string, processScope?: string): boolean {
+  if (stdout.indexOf(THREAD_MARKER_ENV_PREFIX) === -1) {
+    return false;
+  }
+  return (
+    processScope === undefined ||
+    stdout.indexOf(`${PROCESS_SCOPE_ENV_PREFIX}${processScope}`) !== -1
+  );
 }
 
 async function scanThreadMarkerProcessesWithProtected(
@@ -417,6 +433,70 @@ async function scanThreadMarkerProcessesWithProtected(
   }
 
   const matches: ThreadMarkerProcess[] = [];
+
+  if (isDarwin) {
+    // Fast-path over multi-MB `ps -Eww` stdout: jump directly to matching env markers via C++ indexOf
+    // so non-matching lines are never sliced or regex-parsed.
+    const needle = getDarwinMarkerNeedle(options?.processScope);
+    const len = stdout.length;
+    let searchPos = 0;
+    while (searchPos < len) {
+      const hit = stdout.indexOf(needle, searchPos);
+      if (hit === -1) {
+        break;
+      }
+      const lineStart = stdout.lastIndexOf("\n", hit) + 1;
+      let lineBreak = stdout.indexOf("\n", hit);
+      if (lineBreak === -1) {
+        lineBreak = len;
+      }
+      searchPos = lineBreak + 1;
+      const lineEnd =
+        lineBreak > lineStart && stdout.charCodeAt(lineBreak - 1) === 0x0d
+          ? lineBreak - 1
+          : lineBreak;
+      if (lineEnd <= lineStart) {
+        continue;
+      }
+      const rawLine = stdout.slice(lineStart, lineEnd);
+      if (options?.processScope !== undefined && !rawLine.includes(THREAD_MARKER_ENV_PREFIX)) {
+        continue;
+      }
+      const parsed = PS_ENV_LINE_RE.exec(rawLine);
+      if (!parsed?.[1] || !parsed[2] || !parsed[3] || !parsed[4] || parsed[5] === undefined) {
+        continue;
+      }
+      const pid = Number.parseInt(parsed[1], 10);
+      const pgid = Number.parseInt(parsed[2], 10);
+      if (protectedIds.pids.has(pid) || protectedIds.pgids.has(pgid)) {
+        continue;
+      }
+      const commandAndEnv = parsed[5];
+      if (
+        options?.processScope !== undefined &&
+        PROCESS_SCOPE_TOKEN_RE.exec(commandAndEnv)?.[1] !== options.processScope
+      ) {
+        continue;
+      }
+      const threadId = THREAD_MARKER_TOKEN_RE.exec(commandAndEnv)?.[1];
+      if (!threadId) {
+        continue;
+      }
+      if (options?.matchThreadId && !options.matchThreadId(threadId)) {
+        continue;
+      }
+      matches.push({
+        pid,
+        pgid,
+        ppid: Number.parseInt(parsed[3], 10),
+        startTime: parsed[4].trim(),
+        threadId,
+        command: commandAndEnv.slice(0, 200),
+      });
+    }
+    return matches;
+  }
+
   const linuxCandidates: Array<{
     readonly pid: number;
     readonly pgid: number;
@@ -437,16 +517,6 @@ async function scanThreadMarkerProcessesWithProtected(
     start = end + 1;
 
     if (rawLine.length === 0) {
-      continue;
-    }
-    if (isDarwin && !rawLine.includes(THREAD_MARKER_ENV_PREFIX)) {
-      continue;
-    }
-    if (
-      isDarwin &&
-      options?.processScope !== undefined &&
-      !rawLine.includes(PROCESS_SCOPE_ENV_PREFIX)
-    ) {
       continue;
     }
     const parsed = PS_ENV_LINE_RE.exec(rawLine);
@@ -532,11 +602,88 @@ async function scanThreadMarkerProcessesWithProtected(
 export async function scanThreadMarkerProcesses(
   options?: ScanThreadMarkersOptions,
 ): Promise<ThreadMarkerProcess[]> {
+  if (process.platform === "darwin") {
+    const markerStdout = await fetchMarkerPsStdout();
+    if (markerStdout === null || !hasDarwinMarkerHit(markerStdout, options?.processScope)) {
+      return [];
+    }
+    const protectedIds = await collectProtectedIdentities(
+      options?.excludePids,
+      options?.excludePgids,
+    );
+    return scanThreadMarkerProcessesWithProtected(protectedIds, options, markerStdout);
+  }
   const [protectedIds, markerStdout] = await Promise.all([
     collectProtectedIdentities(options?.excludePids, options?.excludePgids),
     fetchMarkerPsStdout(),
   ]);
   return scanThreadMarkerProcessesWithProtected(protectedIds, options, markerStdout);
+}
+
+async function reapDiscoveredMarkerProcesses(
+  markerProcesses: readonly ThreadMarkerProcess[],
+  protectedIds: { readonly pids: ReadonlySet<number>; readonly pgids: ReadonlySet<number> },
+  dryRun: boolean,
+  graceMs: number,
+  reusableTable?: ReadonlyMap<number, OsProcessInfo> | null,
+): Promise<ReapedMarkerOutcome[]> {
+  if (markerProcesses.length === 0) {
+    return [];
+  }
+  const markerOutcomes = new Array<ReapedMarkerOutcome>(markerProcesses.length);
+  const markerKillTasks: Array<Promise<void>> = [];
+  // 先行する回収の完了を待つ間に PID が再利用される場合がある。
+  // 複数対象時は単一 ps スナップショットで一括検証し、N 回の直列 ps 呼び出しを避ける。
+  const freshTable =
+    reusableTable !== undefined
+      ? reusableTable
+      : markerProcesses.length > 1
+        ? await snapshotOsProcesses()
+        : null;
+
+  for (let i = 0; i < markerProcesses.length; i += 1) {
+    const proc = markerProcesses[i];
+    if (!proc) {
+      continue;
+    }
+    if (protectedIds.pids.has(proc.pid) || protectedIds.pgids.has(proc.pgid)) {
+      markerOutcomes[i] = { process: proc, status: "skipped", reason: "protected_self" };
+      continue;
+    }
+
+    const actual =
+      freshTable !== null ? (freshTable.get(proc.pid) ?? null) : await inspectProcess(proc.pid);
+    if (!actual) {
+      markerOutcomes[i] = { process: proc, status: "skipped", reason: "already_dead" };
+      continue;
+    }
+    if (!verifyProcessIdentity(proc, actual)) {
+      markerOutcomes[i] = { process: proc, status: "skipped", reason: "identity_mismatch" };
+      continue;
+    }
+
+    if (dryRun) {
+      markerOutcomes[i] = { process: proc, status: "would_kill" };
+      continue;
+    }
+
+    // Only signal the whole process group when the orphan owns its own isolated pgid.
+    const ownsIsolatedGroup = proc.pgid === proc.pid && !protectedIds.pgids.has(proc.pgid);
+    const outcomeIndex = i;
+    markerKillTasks.push(
+      killProcessTarget(
+        { pid: proc.pid, pgid: proc.pgid, killGroup: ownsIsolatedGroup },
+        graceMs,
+      ).then((signal) => {
+        markerOutcomes[outcomeIndex] = { process: proc, status: "killed", signal };
+      }),
+    );
+  }
+
+  if (markerKillTasks.length > 0) {
+    await Promise.all(markerKillTasks);
+  }
+  return markerOutcomes;
 }
 
 /**
@@ -552,6 +699,38 @@ export async function reapOrphanProcesses(options?: ReapOptions): Promise<ReapRe
   const scanMarkers =
     options?.scanThreadMarkers !== false &&
     Boolean(options?.processScope || options?.matchThreadId);
+
+  if (recorded.length === 0 && !scanMarkers) {
+    return { recorded: [], markers: [] };
+  }
+
+  // On macOS with no recorded processes, avoid spawning `ps -ax` unless the marker scan
+  // actually finds a candidate carrying the thread/scope marker (99% of clean startups).
+  if (recorded.length === 0 && scanMarkers && process.platform === "darwin") {
+    const markerStdout = await fetchMarkerPsStdout();
+    if (markerStdout === null || !hasDarwinMarkerHit(markerStdout, options?.processScope)) {
+      return { recorded: [], markers: [] };
+    }
+    const freshTable = await snapshotOsProcesses();
+    const protectedIds = await collectProtectedIdentities(
+      options?.excludePids,
+      options?.excludePgids,
+      freshTable,
+    );
+    const markerProcesses = await scanThreadMarkerProcessesWithProtected(
+      protectedIds,
+      options,
+      markerStdout,
+    );
+    const markerOutcomes = await reapDiscoveredMarkerProcesses(
+      markerProcesses,
+      protectedIds,
+      dryRun,
+      graceMs,
+      freshTable,
+    );
+    return { recorded: [], markers: markerOutcomes };
+  }
 
   // When no recorded kills can mutate the live process table before marker scanning (empty recorded
   // list or dryRun), fetch the OS process snapshot and marker scan concurrently in one round-trip.
@@ -623,62 +802,19 @@ export async function reapOrphanProcesses(options?: ReapOptions): Promise<ReapRe
     await Promise.all(recordedKillTasks);
   }
 
-  const markerOutcomes: ReapedMarkerOutcome[] = [];
+  let markerOutcomes: ReapedMarkerOutcome[] = [];
   if (scanMarkers) {
     const markerProcesses = await scanThreadMarkerProcessesWithProtected(
       protectedIds,
       options,
       prefetchedMarkerStdout,
     );
-
-    markerOutcomes.length = markerProcesses.length;
-    const markerKillTasks: Array<Promise<void>> = [];
-    // 先行する回収の完了を待つ間に PID が再利用される場合がある。
-    // 複数対象時は単一 ps スナップショットで一括検証し、N 回の直列 ps 呼び出しを避ける。
-    const freshTable = markerProcesses.length > 1 ? await snapshotOsProcesses() : null;
-
-    for (let i = 0; i < markerProcesses.length; i += 1) {
-      const proc = markerProcesses[i];
-      if (!proc) {
-        continue;
-      }
-      if (protectedIds.pids.has(proc.pid) || protectedIds.pgids.has(proc.pgid)) {
-        markerOutcomes[i] = { process: proc, status: "skipped", reason: "protected_self" };
-        continue;
-      }
-
-      const actual =
-        freshTable !== null ? (freshTable.get(proc.pid) ?? null) : await inspectProcess(proc.pid);
-      if (!actual) {
-        markerOutcomes[i] = { process: proc, status: "skipped", reason: "already_dead" };
-        continue;
-      }
-      if (!verifyProcessIdentity(proc, actual)) {
-        markerOutcomes[i] = { process: proc, status: "skipped", reason: "identity_mismatch" };
-        continue;
-      }
-
-      if (dryRun) {
-        markerOutcomes[i] = { process: proc, status: "would_kill" };
-        continue;
-      }
-
-      // Only signal the whole process group when the orphan owns its own isolated pgid.
-      const ownsIsolatedGroup = proc.pgid === proc.pid && !protectedIds.pgids.has(proc.pgid);
-      const outcomeIndex = i;
-      markerKillTasks.push(
-        killProcessTarget(
-          { pid: proc.pid, pgid: proc.pgid, killGroup: ownsIsolatedGroup },
-          graceMs,
-        ).then((signal) => {
-          markerOutcomes[outcomeIndex] = { process: proc, status: "killed", signal };
-        }),
-      );
-    }
-
-    if (markerKillTasks.length > 0) {
-      await Promise.all(markerKillTasks);
-    }
+    markerOutcomes = await reapDiscoveredMarkerProcesses(
+      markerProcesses,
+      protectedIds,
+      dryRun,
+      graceMs,
+    );
   }
 
   return {

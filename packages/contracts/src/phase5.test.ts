@@ -15,7 +15,7 @@ import {
   resolvePermissionNotificationKind,
   utf8ByteLength,
 } from "./daemon.js";
-import { isUntrustedPermission } from "./domain.js";
+import { chatTitle, isUntrustedPermission } from "./domain.js";
 import {
   deriveDeviceTokenPrefix,
   isClientFrameAllowedForAuthContext,
@@ -422,5 +422,42 @@ describe("routing policy cache and glob matching edge cases", () => {
     mutableGlobs.push("**/billing/**");
     const hashAfter = computeRoutingPolicyHash(shallowFrozen);
     expect(hashAfter).not.toBe(hashBefore);
+  });
+});
+
+describe("chatTitle streaming scanner parity", () => {
+  function referenceChatTitle(text: string): string {
+    const first = text.trim().split(/\r?\n/, 1)[0]?.trim().replace(/\s+/g, " ") ?? "";
+    const chars = Array.from(first);
+    return chars.length > 56 ? `${chars.slice(0, 55).join("")}…` : first || "New chat";
+  }
+
+  it("matches the reference implementation across whitespace, CRLF, lone CR, surrogate pairs, boundary lengths, and large inputs", () => {
+    const cases = [
+      "",
+      "   \t\r\n\u3000\u00a0\ufeff  ",
+      "  \n\t  second line becomes first\nthird line",
+      "hello   world\t\u3000again\nignored",
+      "line1\r\nline2",
+      "line1\rstill-same-line\r\nline2",
+      "hello\r\r\nworld",
+      "a".repeat(55),
+      "a".repeat(56),
+      "a".repeat(57),
+      `${"a".repeat(55)} b`,
+      `${"a".repeat(54)} a b`,
+      `${"a".repeat(55)}   \nnext`,
+      `${"a".repeat(56)}   \nnext`,
+      `${"a".repeat(54)}🚀`,
+      `${"a".repeat(55)}🚀`,
+      `${"a".repeat(55)}🚀x`,
+      `${"🚀".repeat(56)}`,
+      `${"🚀".repeat(57)}`,
+      `  \u2003\u2028Hello\u00a0\u202fworld\u205f!  `,
+      `   Fix crash in parser: ${"x".repeat(200_000)}\nsecond line`,
+    ];
+    for (const input of cases) {
+      expect(chatTitle(input), JSON.stringify(input.slice(0, 80))).toBe(referenceChatTitle(input));
+    }
   });
 });

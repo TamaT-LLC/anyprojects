@@ -51,17 +51,19 @@ function truncate(text: string): string {
     : collapsed;
 }
 
-function workerNotificationTarget(state: OrchestratorState, threadId: string) {
+function workerNotificationTarget(
+  state: OrchestratorState,
+  threadId: string,
+  commandQueue: CommandQueue,
+) {
   const thread = state.threads[threadId];
   if (!thread) return threadId;
   if (thread.repoId === null) return `${thread.title} · Workspace`;
   const repo = thread.repoId ? state.repositories[thread.repoId] : undefined;
-  return repo &&
-    Object.values(state.repositories).some(
-      (r) => r.projectId === thread.projectId && r.id !== repo.id,
-    )
-    ? `${thread.title} · ${basename(repo.rootPath)}`
-    : thread.title;
+  if (!repo) return thread.title;
+  const repoCount = commandQueue.getRepositoryCountForProject(thread.projectId);
+  const hasOtherRepo = repo.projectId === thread.projectId ? repoCount > 1 : repoCount > 0;
+  return hasOtherRepo ? `${thread.title} · ${basename(repo.rootPath)}` : thread.title;
 }
 /**
  * Daemon drain state machine (docs/02-backend-and-data-spec.md §1.4) and desktop notification
@@ -260,7 +262,7 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
           projectId: event.projectId,
           threadId: event.payload.threadId,
           repoId: thread?.repoId ?? null,
-          title: `Worker ${event.payload.status}: ${workerNotificationTarget(state, event.payload.threadId)}`,
+          title: `Worker ${event.payload.status}: ${workerNotificationTarget(state, event.payload.threadId, this.options.commandQueue)}`,
           body: truncate(event.payload.summary),
         });
         return;
@@ -275,7 +277,7 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
           projectId: event.projectId,
           threadId: thread.id,
           repoId: thread.repoId ?? null,
-          title: `Worker failed: ${workerNotificationTarget(state, thread.id)}`,
+          title: `Worker failed: ${workerNotificationTarget(state, thread.id, this.options.commandQueue)}`,
           body: truncate(`${event.payload.errorKind}: ${event.payload.errorDetail}`),
         });
         return;
@@ -290,7 +292,7 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
           projectId: event.projectId,
           threadId: event.payload.threadId,
           repoId: thread?.repoId ?? null,
-          title: `Conflict detected: ${workerNotificationTarget(state, event.payload.threadId)}`,
+          title: `Conflict detected: ${workerNotificationTarget(state, event.payload.threadId, this.options.commandQueue)}`,
           body: `${event.payload.conflicts.length} overlapping worker change(s) detected`,
         });
         return;

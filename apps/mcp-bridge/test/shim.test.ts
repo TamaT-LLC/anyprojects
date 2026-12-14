@@ -569,4 +569,71 @@ describe("startup orphan reaper", () => {
       }
     }
   });
+
+  it("fast-exits when recorded is empty and marker scanning is disabled, and isolates exact processScope tokens", async () => {
+    const emptyReport = await reapOrphanProcesses({
+      recorded: [],
+      scanThreadMarkers: false,
+    });
+    expect(emptyReport).toEqual({ recorded: [], markers: [] });
+
+    const scopeBase = `scope_reaper_${process.pid}_${Date.now()}`;
+    const targetScope = `${scopeBase}_a`;
+    const prefixCollisionScope = `${scopeBase}_a_extra`;
+    const targetThread = `thr_target_${Date.now()}`;
+    const otherThread = `thr_other_${Date.now()}`;
+
+    const targetChild = spawn(
+      process.execPath,
+      ["-e", "process.stdin.resume(); console.log(process.pid)"],
+      {
+        detached: true,
+        env: {
+          ...process.env,
+          [THREAD_MARKER_ENV]: targetThread,
+          [PROCESS_SCOPE_ENV]: targetScope,
+        },
+      },
+    );
+    const otherChild = spawn(
+      process.execPath,
+      ["-e", "process.stdin.resume(); console.log(process.pid)"],
+      {
+        detached: true,
+        env: {
+          ...process.env,
+          [THREAD_MARKER_ENV]: otherThread,
+          [PROCESS_SCOPE_ENV]: prefixCollisionScope,
+        },
+      },
+    );
+
+    const targetPid = targetChild.pid ?? 0;
+    const otherPid = otherChild.pid ?? 0;
+    try {
+      expect(await readFirstJsonLine<number>(targetChild.stdout)).toBe(targetPid);
+      expect(await readFirstJsonLine<number>(otherChild.stdout)).toBe(otherPid);
+
+      const report = await reapOrphanProcesses({
+        recorded: [],
+        scanThreadMarkers: true,
+        processScope: targetScope,
+        graceMs: 500,
+      });
+      expect(report.markers.map((m) => m.process.pid)).toEqual([targetPid]);
+      expect(report.markers[0]?.status).toBe("killed");
+      expect(await waitForPidDead(targetPid)).toBe(true);
+      expect(isPidAlive(otherPid)).toBe(true);
+    } finally {
+      for (const pid of [targetPid, otherPid]) {
+        if (pid > 1 && isPidAlive(pid)) {
+          try {
+            process.kill(-pid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+  });
 });

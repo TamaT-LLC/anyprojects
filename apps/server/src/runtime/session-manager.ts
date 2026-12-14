@@ -52,7 +52,6 @@ import {
   hasThreadStartedExecution,
   isTurnActive,
   OrchestratorError,
-  threadRepository,
 } from "../orchestrator/state-machine.js";
 import {
   type BriefActiveWorkerEntry,
@@ -323,16 +322,38 @@ export async function ensureWorkspace(
           thread.projectId,
           ...(thread.role === "coordinator" ? ["workspace"] : ["workers", thread.id]),
         ];
+  const segmentPaths: string[] = [];
   let path = resolve(dataDir);
   for (const part of parts) {
     assertSafeSegment("workspace", part);
     path = join(path, part);
+    segmentPaths.push(path);
+  }
+  // Warm fast path: verify every segment via parallel lstat() without redundant mkdir(EEXIST) syscalls
+  try {
+    const stats = await Promise.all(segmentPaths.map((segmentPath) => lstat(segmentPath)));
+    for (const stat of stats) {
+      if (!stat.isDirectory()) {
+        throw new Error("Workspace must be a local directory, not a symbolic link");
+      }
+    }
+    return path;
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      error.message === "Workspace must be a local directory, not a symbolic link"
+    ) {
+      throw error;
+    }
+  }
+  // Cold path (first turn or missing intermediate directory): create each segment sequentially and reject symlinks
+  for (const segmentPath of segmentPaths) {
     try {
-      await mkdir(path, { mode: 0o700 });
+      await mkdir(segmentPath, { mode: 0o700 });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
-    if (!(await lstat(path)).isDirectory())
+    if (!(await lstat(segmentPath)).isDirectory())
       throw new Error("Workspace must be a local directory, not a symbolic link");
   }
   return path;
@@ -1237,14 +1258,17 @@ export class SessionManager {
           const wid = workerThreadIds[i] as string;
           const wThread = nextState.threads[wid];
           if (wThread?.status === "queued" || wThread?.status === "awaiting_permission") {
-            const assignedTask = Object.values(nextState.tasks).find(
-              (t) => t.assignedThreadId === wid,
-            );
+            const expectedTaskId = taskIds[i] as string;
+            const expectedTask = nextState.tasks[expectedTaskId];
+            const assignedTask =
+              expectedTask?.assignedThreadId === wid
+                ? expectedTask
+                : Object.values(nextState.tasks).find((t) => t.assignedThreadId === wid);
             const isAwaitingPerm = wThread.status === "awaiting_permission";
             this.mainDb.upsertPendingWorkerLaunch({
               workerThreadId: wid,
               projectId: payload.projectId,
-              taskId: assignedTask?.id ?? (taskIds[i] as string) ?? wid,
+              taskId: assignedTask?.id ?? expectedTaskId ?? wid,
               prompt: payload.prompt,
               baseBranch: baseBranch ?? null,
               baseRemoteRef,
@@ -2061,9 +2085,7 @@ export class SessionManager {
             ? [event.payload.threadId]
             : event.payload.target.kind === "chat"
               ? [event.payload.target.threadId]
-              : Object.values(result.state.threads)
-                  .filter((thread) => thread.projectId === event.projectId)
-                  .map((thread) => thread.id);
+              : this.commandQueue.getThreadIdsForProject(event.projectId);
         for (const id of ids) {
           this.udsMcpServer?.revokeThreadTokens(id);
           const previous = this.sessions.get(id);
@@ -2082,8 +2104,9 @@ export class SessionManager {
         continue;
       const ids = new Set(event.payload.resetCoordinatorIds);
       if (event.eventType === "RepositoryDetached") {
-        for (const th of Object.values(result.state.threads)) {
-          if (th.repoId === event.repoId) ids.add(th.id);
+        // Only live sessions need disposal/token revocation
+        for (const id of this.sessions.keys()) {
+          if (result.state.threads[id]?.repoId === event.repoId) ids.add(id);
         }
       }
       for (const id of ids) {
@@ -2516,35 +2539,56 @@ export class SessionManager {
     if (!project) {
       return;
     }
+    const hasQueuedForProject = this.queuedWorkers.some((w) => w.projectId === projectId);
+    let hasPendingHandovers = false;
+    for (const _ in state.pendingHandoverByThread) {
+      hasPendingHandovers = true;
+      break;
+    }
+    if (!hasQueuedForProject && !hasPendingHandovers) {
+      return;
+    }
     let runningCount = countRunningWorkers(state, projectId);
-    const attemptedInPass = new Set<string>();
+    if (hasQueuedForProject) {
+      const attemptedInPass = new Set<string>();
 
-    while (
-      !this.shuttingDown &&
-      this.isDaemonAcceptingNewTurns() &&
-      runningCount < project.maxConcurrentWorkers
-    ) {
-      const idx = this.queuedWorkers.findIndex(
-        (w) => w.projectId === projectId && !attemptedInPass.has(w.workerThreadId),
-      );
-      if (idx === -1) {
-        break;
-      }
-      const nextWorker = this.queuedWorkers.splice(idx, 1)[0];
-      if (!nextWorker) {
-        break;
-      }
-      attemptedInPass.add(nextWorker.workerThreadId);
-      const launched = await this.launchQueuedWorker(nextWorker);
-      if (launched) {
-        runningCount += 1;
+      while (
+        !this.shuttingDown &&
+        this.isDaemonAcceptingNewTurns() &&
+        runningCount < project.maxConcurrentWorkers
+      ) {
+        const idx = this.queuedWorkers.findIndex(
+          (w) => w.projectId === projectId && !attemptedInPass.has(w.workerThreadId),
+        );
+        if (idx === -1) {
+          break;
+        }
+        const nextWorker = this.queuedWorkers.splice(idx, 1)[0];
+        if (!nextWorker) {
+          break;
+        }
+        attemptedInPass.add(nextWorker.workerThreadId);
+        const launched = await this.launchQueuedWorker(nextWorker);
+        if (launched) {
+          runningCount += 1;
+        }
       }
     }
     if (!this.shuttingDown && this.isDaemonAcceptingNewTurns()) {
       const latestState = this.commandQueue.getState();
       const latestProject = latestState.projects[projectId];
       if (latestProject) {
-        runningCount = countRunningWorkers(latestState, projectId);
+        let latestHasPending = false;
+        for (const _ in latestState.pendingHandoverByThread) {
+          latestHasPending = true;
+          break;
+        }
+        if (!latestHasPending) {
+          return;
+        }
+        runningCount = hasQueuedForProject
+          ? countRunningWorkers(latestState, projectId)
+          : runningCount;
         const nowMs = this.now();
         for (const [pendingThreadId, pending] of Object.entries(
           latestState.pendingHandoverByThread,
@@ -2858,7 +2902,7 @@ export class SessionManager {
           !repo ||
           !thread ||
           thread.projectId !== projectId ||
-          threadRepository(state, thread)?.id !== repoId ||
+          this.commandQueue.getRepositoryForThread(thread, state)?.id !== repoId ||
           !existsSync(repo.rootPath)
         ) {
           this.safeUpdateOutboxStatus(
@@ -4005,25 +4049,16 @@ export class SessionManager {
   ): Promise<void> {
     try {
       const state = this.commandQueue.getState();
-      const worktrees = this.mainDb.listThreadWorktrees().filter((wt) => wt.repoId === repo.id);
-
-      if (worktrees.length === 0) {
-        return;
-      }
-
       const checkpoints: Array<{ readonly threadId: string; readonly checkpointRef: string }> = [];
       let baseCommit: string | null = null;
 
-      for (const wt of worktrees) {
-        const th = state.threads[wt.threadId];
-        if (
-          !th ||
-          th.projectId !== projectId ||
-          th.role !== "worker" ||
-          th.repoId !== repo.id ||
-          wt.branchName === null ||
-          th.status === "archived"
-        ) {
+      for (const tid of this.commandQueue.getThreadIdsForProject(projectId)) {
+        const th = state.threads[tid];
+        if (th?.role !== "worker" || th.repoId !== repo.id || th.status === "archived") {
+          continue;
+        }
+        const wt = state.worktrees[tid];
+        if (!wt || wt.repoId !== repo.id || wt.branchName === null) {
           continue;
         }
         if (!baseCommit && wt.baseCommit) {
@@ -4094,10 +4129,10 @@ export class SessionManager {
     };
 
     const targets = this.commandQueue.getState();
-    const workspace = !threadRepository(targets, thread);
+    const workspace = !this.commandQueue.getRepositoryForThread(thread, targets);
     const repositories =
       thread.role === "coordinator" || thread.role === "chat"
-        ? Object.values(targets.repositories).filter((r) => r.projectId === thread.projectId)
+        ? this.commandQueue.getRepositoriesForProject(thread.projectId)
         : [];
     let sharedContext = this.mainDb.readSharedContextState(thread.projectId);
     const contextStart = thread.chatContextStart ?? 0;
@@ -4173,13 +4208,12 @@ export class SessionManager {
       }
 
       const siblingCandidates: Thread[] = [];
-      for (const sibling of Object.values(state.threads)) {
-        if (
-          sibling.projectId !== thread.projectId ||
-          sibling.role !== "worker" ||
-          sibling.id === thread.id ||
-          sibling.status === "archived"
-        ) {
+      for (const tid of this.commandQueue.getThreadIdsForProject(thread.projectId)) {
+        if (tid === thread.id) {
+          continue;
+        }
+        const sibling = state.threads[tid];
+        if (sibling?.role !== "worker" || sibling.status === "archived") {
           continue;
         }
         siblingCandidates.push(sibling);
@@ -4198,12 +4232,11 @@ export class SessionManager {
             sibling.latestCheckpointRef
           ) {
             try {
-              const stat = await this.gitWorktree.getDiffStat({
-                repoPath: repo.rootPath,
-                baseCommit: siblingWt.baseCommit,
-                headRef: sibling.latestCheckpointRef,
-              });
-              modifiedFiles = stat.changedFiles;
+              modifiedFiles = await this.gitWorktree.getChangedFilesCached(
+                repo.rootPath,
+                siblingWt.baseCommit,
+                sibling.latestCheckpointRef,
+              );
             } catch {
               modifiedFiles = [];
             }
@@ -4680,7 +4713,7 @@ export class SessionManager {
         const canFastFork =
           parent?.projectId === thread.projectId &&
           parent.role !== "chat" &&
-          (threadRepository(state, parent)?.id ?? null) === thread.repoId &&
+          (this.commandQueue.getRepositoryForThread(parent, state)?.id ?? null) === thread.repoId &&
           parentSession !== null &&
           parentSession.status === "active" &&
           parentSession.engine === engine &&
@@ -4821,9 +4854,10 @@ export class SessionManager {
       }
 
       assertCurrentTurn();
-      const priorMessageCount = this.mainDb.listMessagesForThread(threadId).length;
       const hasPriorSessionOrHistory =
-        latestDbSession !== null || priorMessageCount > 1 || explicitRehydrationReason === "fork";
+        latestDbSession !== null ||
+        explicitRehydrationReason === "fork" ||
+        this.mainDb.listMessagesForThread(threadId).length > 1;
       const rehydrationReason: RehydrationReason | null =
         explicitRehydrationReason ??
         (latestDbSession !== null
