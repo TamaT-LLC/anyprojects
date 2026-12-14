@@ -9,6 +9,7 @@ import { createMemo, createRoot, createSignal } from "solid-js";
 import { describe, expect, it, vi } from "vitest";
 import {
   areStringListsEqual,
+  buildWorkerThreadInput,
   computePendingPermissionCountsForLoadedProject,
   computeProjectAggregateStatus,
   getNewThreadDraftFromMap,
@@ -338,6 +339,48 @@ describe("Multi-project sidebar tree & cross-project summaries", () => {
       ),
     });
     expect(store.state.selectedThreadId).toBe("t-p3-coord");
+  });
+
+  it("プロジェクト切り替え中は下書きを保持し、読み込み後に既定の作業先を使う", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const projects = { a: makeProject("a", "Alpha"), b: makeProject("b", "Beta") };
+    const repo = {
+      id: "git-b",
+      projectId: "b",
+      rootPath: "/b",
+      defaultBaseBranch: "main",
+      isPrimary: true,
+    };
+    const draft = { ...getNewThreadDraftFromMap({}, "b"), open: true, title: "Compare" };
+    const input = (current: NewThreadDraft) =>
+      buildWorkerThreadInput(
+        store.state.projectId,
+        store.state.loadedProjectId,
+        current,
+        Object.values(store.state.repositories),
+      );
+    store.applyFrame({
+      t: "snapshot",
+      epoch: "ep",
+      seq: 1,
+      state: makeSnapshot("a", projects, {}, {}),
+    });
+    expect(input(draft)).toMatchObject({ repoId: null, createWorktree: false });
+    store.selectProject("b");
+    expect(input(draft)).toBeUndefined();
+    expect(input({ ...draft, repoId: null })).toBeUndefined();
+    store.applyFrame({
+      t: "snapshot",
+      epoch: "ep",
+      seq: 2,
+      state: { ...makeSnapshot("b", projects, {}, {}), repositories: { [repo.id]: repo } },
+    });
+    expect(input(draft)).toMatchObject({ title: "Compare", repoId: "git-b", createWorktree: true });
+    expect(input({ ...draft, repoId: null })).toMatchObject({
+      repoId: null,
+      createWorktree: false,
+    });
+    expect(input({ ...draft, repoId: "disconnected" })).toBeUndefined();
   });
 
   it("includes reminded workers in tree partitions and preserves summary rows until target project snapshot loads", () => {

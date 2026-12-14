@@ -430,6 +430,35 @@ export interface CreateWorkerThreadInput {
   readonly effort?: string;
 }
 
+/** 読み込み待ちの空一覧を Git なしの選択と取り違えない。 */
+export function buildWorkerThreadInput(
+  projectId: string,
+  loadedProjectId: string | null,
+  draft: NewThreadDraft,
+  repositories: readonly ProjectRepository[],
+): CreateWorkerThreadInput | undefined {
+  if (projectId !== loadedProjectId || !draft.title.trim()) return undefined;
+  const repoId =
+    draft.repoId === undefined
+      ? (repositories.find((repo) => repo.projectId === projectId && repo.isPrimary)?.id ?? null)
+      : draft.repoId;
+  if (
+    repoId !== null &&
+    !repositories.some((repo) => repo.projectId === projectId && repo.id === repoId)
+  )
+    return undefined;
+  const model = draft.model.trim();
+  const effort = draft.effort.trim();
+  return {
+    repoId,
+    title: draft.title.trim(),
+    preferredEngine: draft.engine,
+    createWorktree: !!repoId && draft.createWorktree,
+    ...(model.length > 0 ? { model } : {}),
+    ...(effort.length > 0 ? { effort } : {}),
+  };
+}
+
 export interface LeftSidebarProps {
   readonly repositories: readonly ProjectRepository[];
   readonly startWithRepository: boolean;
@@ -650,31 +679,22 @@ export function LeftSidebar(props: LeftSidebarProps) {
     }
   };
 
+  const workerInput = (projectId: string) => {
+    if (!props.canEdit || !props.isConnected || projectId !== props.activeProjectId)
+      return undefined;
+    return buildWorkerThreadInput(
+      projectId,
+      effectiveLoadedProjectId(),
+      getNewThreadDraft(projectId),
+      props.repositories,
+    );
+  };
+
   const handleCreateThread = (projectId: string, ev: SubmitEvent) => {
     ev.preventDefault();
-    if (!props.canEdit || !props.isConnected || projectId !== props.activeProjectId) {
-      return;
-    }
-    const draft = getNewThreadDraft(projectId);
-    const title = draft.title.trim();
-    if (!title) {
-      return;
-    }
-    const model = draft.model.trim();
-    const effort = draft.effort.trim();
-    const repoId =
-      draft.repoId === undefined
-        ? (props.repositories.find((repo) => repo.isPrimary)?.id ?? null)
-        : draft.repoId;
-    if (repoId && !props.repositories.some((repo) => repo.id === repoId)) return;
-    props.onCreateThread({
-      repoId,
-      title,
-      preferredEngine: draft.engine,
-      createWorktree: !!repoId && draft.createWorktree,
-      ...(model.length > 0 ? { model } : {}),
-      ...(effort.length > 0 ? { effort } : {}),
-    });
+    const input = workerInput(projectId);
+    if (!input) return;
+    props.onCreateThread(input);
     setNewThreadDraftByProject((prev) =>
       resetNewThreadDraftInMap(prev, projectId, defaultWorkerEngineFor(projectId)),
     );
@@ -894,6 +914,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                 const stats = createMemo(() => computeProjectAggregateStatus(projectItems()));
                 const archivedOpen = () => archivedOpenByProject()[projectId] === true;
                 const threadDraft = () => getNewThreadDraft(projectId);
+                const loaded = () => projectId === effectiveLoadedProjectId();
 
                 return (
                   <section
@@ -1057,9 +1078,16 @@ export function LeftSidebar(props: LeftSidebarProps) {
                               </select>
                             </div>
                             <Show
-                              when={props.repositories.length > 0 || !!threadDraft().repoId}
+                              when={
+                                loaded() &&
+                                (props.repositories.length > 0 || !!threadDraft().repoId)
+                              }
                               fallback={
-                                <p class="text-xs text-zinc-400">Private workspace · No Git</p>
+                                <p class="text-xs text-zinc-400">
+                                  {loaded()
+                                    ? "Private workspace · No Git"
+                                    : "Loading repositories…"}
+                                </p>
                               }
                             >
                               <RepositorySelect
@@ -1070,7 +1098,11 @@ export function LeftSidebar(props: LeftSidebarProps) {
                               />
                             </Show>
                             <Show
-                              when={props.repositories.length > 0 && threadDraft().repoId !== null}
+                              when={
+                                loaded() &&
+                                props.repositories.length > 0 &&
+                                threadDraft().repoId !== null
+                              }
                             >
                               <label class="flex items-center gap-1.5 text-[11px] text-zinc-300 select-none">
                                 <input
@@ -1093,15 +1125,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                             </p>
                             <button
                               type="submit"
-                              disabled={
-                                !props.isConnected ||
-                                !props.canEdit ||
-                                !threadDraft().title.trim() ||
-                                (!!threadDraft().repoId &&
-                                  !props.repositories.some(
-                                    (repo) => repo.id === threadDraft().repoId,
-                                  ))
-                              }
+                              disabled={!workerInput(projectId)}
                               class="w-full rounded bg-emerald-600 px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
                             >
                               Add
