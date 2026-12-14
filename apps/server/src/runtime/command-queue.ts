@@ -1,9 +1,14 @@
 import type {
   ClientCommandPayload,
   Command,
+  CoordinatorInboxItem,
   DomainEvent,
   OutboxEffect,
   ProjectionOp,
+  ProjectRepository,
+  TaskItem,
+  Thread,
+  Turn,
 } from "@anyprojects/contracts";
 import { CHAT_SCOPE, isHidden } from "@anyprojects/contracts";
 import { ulid } from "ulid";
@@ -18,6 +23,7 @@ import {
   OrchestratorError,
   type OrchestratorState,
   selectRepository,
+  threadRepository,
 } from "../orchestrator/state-machine.js";
 
 export type CommandSource = "external" | "runtime" | "recovery" | "shutdown";
@@ -663,6 +669,18 @@ export class CommandQueue {
     { readonly commandType: ReservableCommandType; readonly targetKey: string }
   >();
 
+  // Incrementally maintained runtime indexes over `this.state` for O(1) lookups.
+  private readonly activeTurnsById = new Map<string, Turn>();
+  private readonly activeTurnIdsByThread = new Map<string, Set<string>>();
+  private readonly pendingInboxByThread = new Map<string, Map<string, CoordinatorInboxItem>>();
+  private readonly deliveredInboxByTurn = new Map<string, Map<string, CoordinatorInboxItem>>();
+  private readonly pendingPermissionIds = new Set<string>();
+  private readonly activeWorkerIds = new Set<string>();
+  private readonly remindedThreadIds = new Set<string>();
+  private readonly primaryRepoByProject = new Map<string, ProjectRepository>();
+  private readonly coordinatorThreadIdsByProject = new Map<string, Set<string>>();
+  private readonly taskIdsByAssignedThread = new Map<string, Set<string>>();
+
   constructor(options: CommandQueueOptions) {
     this.mainDb = options.mainDb;
     this.eventSink = options.eventSink;
@@ -671,6 +689,7 @@ export class CommandQueue {
     this.getInflightMessagesForTurn = options.getInflightMessagesForTurn;
     migrateChatThreads(this.mainDb.writer, this.eventSink);
     this.state = this.mainDb.readOrchestratorState();
+    this.rebuildIndexes();
   }
 
   setInflightMessagesProvider(provider: InflightMessagesProvider): void {
@@ -683,7 +702,579 @@ export class CommandQueue {
 
   reloadStateFromDb(): OrchestratorState {
     this.state = this.mainDb.readOrchestratorState();
+    this.rebuildIndexes();
     return this.state;
+  }
+
+  getActiveTurnCount(): number {
+    return this.activeTurnsById.size;
+  }
+
+  getActiveTurns(): IterableIterator<Turn> {
+    return this.activeTurnsById.values();
+  }
+
+  getActiveTurnForThread(threadId: string): Turn | undefined {
+    const ids = this.activeTurnIdsByThread.get(threadId);
+    if (!ids || ids.size === 0) {
+      return undefined;
+    }
+    const firstId = ids.values().next().value;
+    return firstId !== undefined ? this.activeTurnsById.get(firstId) : undefined;
+  }
+
+  hasActiveTurnForThread(threadId: string): boolean {
+    const ids = this.activeTurnIdsByThread.get(threadId);
+    return ids !== undefined && ids.size > 0;
+  }
+
+  getActiveTurnsForThread(threadId: string): Turn[] {
+    const ids = this.activeTurnIdsByThread.get(threadId);
+    if (!ids || ids.size === 0) {
+      return [];
+    }
+    const out: Turn[] = [];
+    for (const id of ids) {
+      const turn = this.activeTurnsById.get(id);
+      if (turn) {
+        out.push(turn);
+      }
+    }
+    return out;
+  }
+
+  getPendingInboxItemsForThread(threadId: string): CoordinatorInboxItem[] {
+    const map = this.pendingInboxByThread.get(threadId);
+    if (!map || map.size === 0) {
+      return [];
+    }
+    const items = Array.from(map.values());
+    if (items.length > 1) {
+      items.sort((a, b) => a.createdSeq - b.createdSeq);
+    }
+    return items;
+  }
+
+  hasWakingPendingInboxForThread(threadId: string): boolean {
+    const map = this.pendingInboxByThread.get(threadId);
+    if (!map || map.size === 0) {
+      return false;
+    }
+    for (const item of map.values()) {
+      if (item.wakes) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  getDeliveredInboxItemsForTurn(threadId: string, turnId: string): CoordinatorInboxItem[] {
+    const map = this.deliveredInboxByTurn.get(turnId);
+    if (!map || map.size === 0) {
+      return [];
+    }
+    const items: CoordinatorInboxItem[] = [];
+    for (const item of map.values()) {
+      if (item.threadId === threadId) {
+        items.push(item);
+      }
+    }
+    if (items.length > 1) {
+      items.sort((a, b) => a.createdSeq - b.createdSeq);
+    }
+    return items;
+  }
+
+  getPendingPermissionCount(): number {
+    return this.pendingPermissionIds.size;
+  }
+
+  getActiveWorkerCount(): number {
+    return this.activeWorkerIds.size;
+  }
+
+  getRemindedThreadIds(): ReadonlySet<string> {
+    return this.remindedThreadIds;
+  }
+
+  getPrimaryRepositoryForProject(projectId: string): ProjectRepository | undefined {
+    return this.primaryRepoByProject.get(projectId);
+  }
+
+  getRepositoryForThread(
+    thread: Thread,
+    state: OrchestratorState = this.state,
+  ): ProjectRepository | undefined {
+    if (thread.repoId === undefined && state === this.state) {
+      return this.primaryRepoByProject.get(thread.projectId);
+    }
+    return threadRepository(state, thread);
+  }
+
+  getCoordinatorThreadForProject(projectId: string): Thread | undefined {
+    const ids = this.coordinatorThreadIdsByProject.get(projectId);
+    if (!ids || ids.size === 0) {
+      return undefined;
+    }
+    for (const id of ids) {
+      const thread = this.state.threads[id];
+      if (thread) {
+        return thread;
+      }
+    }
+    return undefined;
+  }
+
+  getCoordinatorThreadsForProject(projectId: string): Thread[] {
+    const ids = this.coordinatorThreadIdsByProject.get(projectId);
+    if (!ids || ids.size === 0) {
+      return [];
+    }
+    const out: Thread[] = [];
+    for (const id of ids) {
+      const thread = this.state.threads[id];
+      if (thread) {
+        out.push(thread);
+      }
+    }
+    return out;
+  }
+
+  getCoordinatorThreads(): Thread[] {
+    const out: Thread[] = [];
+    for (const ids of this.coordinatorThreadIdsByProject.values()) {
+      for (const id of ids) {
+        const thread = this.state.threads[id];
+        if (thread) {
+          out.push(thread);
+        }
+      }
+    }
+    return out;
+  }
+
+  getAssignedTaskForThread(threadId: string, projectId?: string): TaskItem | undefined {
+    const ids = this.taskIdsByAssignedThread.get(threadId);
+    if (!ids || ids.size === 0) {
+      return undefined;
+    }
+    for (const id of ids) {
+      const task = this.state.tasks[id];
+      if (task && (projectId === undefined || task.projectId === projectId)) {
+        return task;
+      }
+    }
+    return undefined;
+  }
+
+  private addActiveTurn(turn: Turn): void {
+    this.activeTurnsById.set(turn.id, turn);
+    let set = this.activeTurnIdsByThread.get(turn.threadId);
+    if (!set) {
+      set = new Set();
+      this.activeTurnIdsByThread.set(turn.threadId, set);
+    }
+    set.add(turn.id);
+  }
+
+  private removeActiveTurn(turnId: string, threadId?: string): void {
+    const existing = this.activeTurnsById.get(turnId);
+    this.activeTurnsById.delete(turnId);
+    const tid = threadId ?? existing?.threadId;
+    if (tid !== undefined) {
+      const set = this.activeTurnIdsByThread.get(tid);
+      if (set) {
+        set.delete(turnId);
+        if (set.size === 0) {
+          this.activeTurnIdsByThread.delete(tid);
+        }
+      }
+    }
+  }
+
+  private addPendingInboxItem(item: CoordinatorInboxItem): void {
+    let map = this.pendingInboxByThread.get(item.threadId);
+    if (!map) {
+      map = new Map();
+      this.pendingInboxByThread.set(item.threadId, map);
+    }
+    map.set(item.id, item);
+  }
+
+  private removePendingInboxItem(threadId: string, itemId: string): void {
+    const map = this.pendingInboxByThread.get(threadId);
+    if (map) {
+      map.delete(itemId);
+      if (map.size === 0) {
+        this.pendingInboxByThread.delete(threadId);
+      }
+    }
+  }
+
+  private addDeliveredInboxItem(turnId: string, item: CoordinatorInboxItem): void {
+    let map = this.deliveredInboxByTurn.get(turnId);
+    if (!map) {
+      map = new Map();
+      this.deliveredInboxByTurn.set(turnId, map);
+    }
+    map.set(item.id, item);
+  }
+
+  private removeDeliveredInboxItem(turnId: string, itemId: string): void {
+    const map = this.deliveredInboxByTurn.get(turnId);
+    if (map) {
+      map.delete(itemId);
+      if (map.size === 0) {
+        this.deliveredInboxByTurn.delete(turnId);
+      }
+    }
+  }
+
+  private syncThreadIndex(
+    prevThread: Thread | undefined,
+    nextThread: Thread | undefined,
+    threadId: string,
+  ): void {
+    if (
+      prevThread?.role === "coordinator" &&
+      (nextThread?.role !== "coordinator" || nextThread.projectId !== prevThread.projectId)
+    ) {
+      const prevSet = this.coordinatorThreadIdsByProject.get(prevThread.projectId);
+      if (prevSet) {
+        prevSet.delete(threadId);
+        if (prevSet.size === 0) {
+          this.coordinatorThreadIdsByProject.delete(prevThread.projectId);
+        }
+      }
+    }
+    if (!nextThread) {
+      this.activeWorkerIds.delete(threadId);
+      this.remindedThreadIds.delete(threadId);
+      return;
+    }
+    if (
+      nextThread.role === "worker" &&
+      (nextThread.status === "running" || nextThread.status === "awaiting_permission")
+    ) {
+      this.activeWorkerIds.add(nextThread.id);
+    } else {
+      this.activeWorkerIds.delete(nextThread.id);
+    }
+    if (nextThread.remindAt !== null && nextThread.status !== "archived") {
+      this.remindedThreadIds.add(nextThread.id);
+    } else {
+      this.remindedThreadIds.delete(nextThread.id);
+    }
+    if (nextThread.role === "coordinator") {
+      let set = this.coordinatorThreadIdsByProject.get(nextThread.projectId);
+      if (!set) {
+        set = new Set();
+        this.coordinatorThreadIdsByProject.set(nextThread.projectId, set);
+      }
+      set.add(nextThread.id);
+    }
+  }
+
+  private addTaskAssignment(threadId: string, taskId: string): void {
+    let set = this.taskIdsByAssignedThread.get(threadId);
+    if (!set) {
+      set = new Set();
+      this.taskIdsByAssignedThread.set(threadId, set);
+    }
+    set.add(taskId);
+  }
+
+  private removeTaskAssignment(threadId: string, taskId: string): void {
+    const set = this.taskIdsByAssignedThread.get(threadId);
+    if (set) {
+      set.delete(taskId);
+      if (set.size === 0) {
+        this.taskIdsByAssignedThread.delete(threadId);
+      }
+    }
+  }
+
+  private rebuildIndexes(): void {
+    this.activeTurnsById.clear();
+    this.activeTurnIdsByThread.clear();
+    this.pendingInboxByThread.clear();
+    this.deliveredInboxByTurn.clear();
+    this.pendingPermissionIds.clear();
+    this.activeWorkerIds.clear();
+    this.remindedThreadIds.clear();
+    this.primaryRepoByProject.clear();
+    this.coordinatorThreadIdsByProject.clear();
+    this.taskIdsByAssignedThread.clear();
+
+    const state = this.state;
+    for (const repo of Object.values(state.repositories)) {
+      if (repo.isPrimary && !this.primaryRepoByProject.has(repo.projectId)) {
+        this.primaryRepoByProject.set(repo.projectId, repo);
+      }
+    }
+    for (const thread of Object.values(state.threads)) {
+      this.syncThreadIndex(undefined, thread, thread.id);
+    }
+    for (const turn of Object.values(state.turns)) {
+      if (isTurnActive(turn.status)) {
+        this.addActiveTurn(turn);
+      }
+    }
+    for (const perm of Object.values(state.permissions)) {
+      if (perm.status === "pending") {
+        this.pendingPermissionIds.add(perm.id);
+      }
+    }
+    for (const item of Object.values(state.inboxItems)) {
+      if (item.status === "pending") {
+        this.addPendingInboxItem(item);
+      } else if (item.status === "delivered" && item.deliveredTurnId !== null) {
+        this.addDeliveredInboxItem(item.deliveredTurnId, item);
+      }
+    }
+    for (const task of Object.values(state.tasks)) {
+      if (task.assignedThreadId) {
+        this.addTaskAssignment(task.assignedThreadId, task.id);
+      }
+    }
+  }
+
+  private updateIndexesForEvents(
+    prevState: OrchestratorState,
+    nextState: OrchestratorState,
+    events: readonly DomainEvent[],
+  ): void {
+    for (const event of events) {
+      switch (event.eventType) {
+        case "ProjectCreated": {
+          const { repository, primaryThread } = event.payload;
+          if (repository) {
+            const nextRepo = nextState.repositories[repository.id] ?? repository;
+            if (nextRepo.isPrimary) {
+              this.primaryRepoByProject.set(nextRepo.projectId, nextRepo);
+            }
+          }
+          this.syncThreadIndex(
+            prevState.threads[primaryThread.id],
+            nextState.threads[primaryThread.id],
+            primaryThread.id,
+          );
+          break;
+        }
+        case "RepositoryAttached":
+        case "RepositoryDetached":
+        case "PrimaryRepositoryChanged": {
+          const { primaryRepoId, resetCoordinatorIds } = event.payload;
+          const primary = primaryRepoId ? nextState.repositories[primaryRepoId] : undefined;
+          if (primary && primary.projectId === event.projectId && primary.isPrimary) {
+            this.primaryRepoByProject.set(event.projectId, primary);
+          } else {
+            this.primaryRepoByProject.delete(event.projectId);
+          }
+          for (const id of resetCoordinatorIds) {
+            this.syncThreadIndex(prevState.threads[id], nextState.threads[id], id);
+          }
+          break;
+        }
+        case "LibraryItemChanged": {
+          if (event.payload.target.kind === "chat") {
+            const tid = event.payload.target.threadId;
+            this.syncThreadIndex(prevState.threads[tid], nextState.threads[tid], tid);
+          }
+          break;
+        }
+        case "ChatMoved": {
+          const tid = event.payload.threadId;
+          this.syncThreadIndex(prevState.threads[tid], nextState.threads[tid], tid);
+          break;
+        }
+        case "MainChatMigrated": {
+          const { threadId, coordinator } = event.payload;
+          this.syncThreadIndex(prevState.threads[threadId], nextState.threads[threadId], threadId);
+          this.syncThreadIndex(
+            prevState.threads[coordinator.id],
+            nextState.threads[coordinator.id],
+            coordinator.id,
+          );
+          const prevPending = this.pendingInboxByThread.get(threadId);
+          if (prevPending) {
+            const migratedIds = Array.from(prevPending.keys());
+            this.pendingInboxByThread.delete(threadId);
+            for (const id of migratedIds) {
+              const nextItem = nextState.inboxItems[id];
+              if (nextItem?.status === "pending") {
+                this.addPendingInboxItem(nextItem);
+              }
+            }
+          }
+          for (const [turnId, deliveredMap] of Array.from(this.deliveredInboxByTurn.entries())) {
+            for (const [id, item] of Array.from(deliveredMap.entries())) {
+              if (item.threadId !== threadId) {
+                continue;
+              }
+              const nextItem = nextState.inboxItems[id];
+              if (nextItem?.status === "delivered" && nextItem.deliveredTurnId === turnId) {
+                deliveredMap.set(id, nextItem);
+              } else {
+                this.removeDeliveredInboxItem(turnId, id);
+                if (nextItem?.status === "delivered" && nextItem.deliveredTurnId !== null) {
+                  this.addDeliveredInboxItem(nextItem.deliveredTurnId, nextItem);
+                }
+              }
+            }
+          }
+          break;
+        }
+        case "ThreadCreated": {
+          const tid = event.payload.thread.id;
+          this.syncThreadIndex(prevState.threads[tid], nextState.threads[tid], tid);
+          break;
+        }
+        case "ThreadStatusChanged":
+        case "ReminderScheduled":
+        case "ReminderCancelled":
+        case "ReminderTriggered": {
+          const tid = event.payload.threadId;
+          this.syncThreadIndex(prevState.threads[tid], nextState.threads[tid], tid);
+          break;
+        }
+        case "TurnRequested": {
+          const turn = nextState.turns[event.payload.turn.id];
+          if (turn && isTurnActive(turn.status)) {
+            this.addActiveTurn(turn);
+          } else {
+            this.removeActiveTurn(event.payload.turn.id, event.payload.turn.threadId);
+          }
+          break;
+        }
+        case "TurnDispatched":
+        case "TurnStreaming": {
+          const turn = nextState.turns[event.payload.turnId];
+          if (turn && isTurnActive(turn.status)) {
+            this.addActiveTurn(turn);
+          } else {
+            this.removeActiveTurn(event.payload.turnId, event.payload.threadId);
+          }
+          break;
+        }
+        case "TurnCompleted":
+        case "TurnFailed":
+        case "TurnInterrupted": {
+          this.removeActiveTurn(event.payload.turnId, event.payload.threadId);
+          break;
+        }
+        case "PermissionRequested": {
+          const perm = nextState.permissions[event.payload.permission.id];
+          if (perm?.status === "pending") {
+            this.pendingPermissionIds.add(perm.id);
+          } else {
+            this.pendingPermissionIds.delete(event.payload.permission.id);
+          }
+          break;
+        }
+        case "PermissionResolved":
+        case "PermissionCancelled":
+        case "PermissionExpired": {
+          this.pendingPermissionIds.delete(event.payload.permissionId);
+          break;
+        }
+        case "InboxItemEnqueued": {
+          for (const oldId of event.payload.supersededItemIds) {
+            const oldItem = prevState.inboxItems[oldId] ?? nextState.inboxItems[oldId];
+            if (oldItem) {
+              this.removePendingInboxItem(oldItem.threadId, oldId);
+              if (oldItem.deliveredTurnId !== null) {
+                this.removeDeliveredInboxItem(oldItem.deliveredTurnId, oldId);
+              }
+            }
+          }
+          const item = nextState.inboxItems[event.payload.item.id];
+          if (item?.status === "pending") {
+            this.addPendingInboxItem(item);
+          } else if (item?.status === "delivered" && item.deliveredTurnId !== null) {
+            this.removePendingInboxItem(item.threadId, item.id);
+            this.addDeliveredInboxItem(item.deliveredTurnId, item);
+          }
+          break;
+        }
+        case "InboxBatchDelivered": {
+          const { threadId, itemIds } = event.payload;
+          for (const id of itemIds) {
+            this.removePendingInboxItem(threadId, id);
+            const item = nextState.inboxItems[id];
+            if (item?.status === "delivered" && item.deliveredTurnId !== null) {
+              this.addDeliveredInboxItem(item.deliveredTurnId, item);
+            }
+          }
+          break;
+        }
+        case "InboxBatchRequeued": {
+          const { deliveredTurnId, itemIds } = event.payload;
+          for (const id of itemIds) {
+            this.removeDeliveredInboxItem(deliveredTurnId, id);
+            const item = nextState.inboxItems[id];
+            if (item?.status === "pending") {
+              this.addPendingInboxItem(item);
+            }
+          }
+          break;
+        }
+        case "TaskUpserted": {
+          const taskId = event.payload.task.id;
+          const prevTask = prevState.tasks[taskId];
+          const nextTask = nextState.tasks[taskId];
+          if (
+            prevTask?.assignedThreadId &&
+            prevTask.assignedThreadId !== nextTask?.assignedThreadId
+          ) {
+            this.removeTaskAssignment(prevTask.assignedThreadId, taskId);
+          }
+          if (nextTask?.assignedThreadId) {
+            this.addTaskAssignment(nextTask.assignedThreadId, taskId);
+          }
+          break;
+        }
+        case "ChatLeft":
+        case "ThreadEngineSwitched":
+        case "MessageStarted":
+        case "MessageCompleted":
+        case "MessageInterrupted":
+        case "ToolCallStarted":
+        case "ToolCallCompleted":
+        case "WorktreeCreated":
+        case "WorktreeRemoved":
+        case "ConflictsUpdated":
+        case "PullRequestCreated":
+        case "WorkerFinished":
+        case "WorkerCheckpointRecorded":
+        case "SharedContextDocUpdated":
+        case "SharedContextEntryAppended":
+        case "SharedContextProposalUpserted":
+        case "AutonomousLoopPaused":
+        case "AutonomousLoopResumed":
+        case "CoordinatorViolationRecorded":
+        case "ProjectSettingsUpdated":
+        case "SubscriptionCreated":
+        case "SubscriptionUpdated":
+        case "SubscriptionDeleted":
+        case "SubscriptionTriggered":
+        case "WorkerRouted":
+        case "BtwSpawned":
+        case "ArenaStarted":
+        case "ArenaUpdated":
+        case "ArenaWinnerAdopted":
+        case "ArenaDiscarded":
+        case "EngineCircuitUpdated":
+        case "FailoverSuggested":
+        case "FailoverResolved":
+          break;
+        default: {
+          const exhaustive: never = event;
+          void exhaustive;
+          break;
+        }
+      }
+    }
   }
 
   setRejectingExternalCommands(reject: boolean): void {
@@ -878,9 +1469,7 @@ export class CommandQueue {
           `Thread ${winnerThreadId} is not a participant of arena ${arena.id}`,
         );
       }
-      const activeTurn = Object.values(this.state.turns).find(
-        (t) => t.threadId === winnerThreadId && isTurnActive(t.status),
-      );
+      const activeTurn = this.getActiveTurnForThread(winnerThreadId);
       if (activeTurn) {
         throw new OrchestratorError(
           "INVALID_STATE",
@@ -1068,7 +1657,9 @@ export class CommandQueue {
 
       const previousThreads = this.state.threads;
       if (!commitRes.duplicate) {
+        const prevState = this.state;
         this.state = decision.nextState;
+        this.updateIndexesForEvents(prevState, this.state, decision.events);
       }
 
       const result: ExecutedCommandResult = {
@@ -1194,7 +1785,9 @@ export class CommandQueue {
 
       const previousThreads = this.state.threads;
       if (!commitRes.duplicate) {
+        const prevState = this.state;
         this.state = decision.nextState;
+        this.updateIndexesForEvents(prevState, this.state, decision.events);
       }
 
       const result: ExecutedCommandResult = {

@@ -43,22 +43,83 @@ const ISOLATED_GIT_ENV_KEYS = [
   "GIT_ICASE_PATHSPECS",
 ] as const;
 
+const ISOLATED_GIT_ENV_KEY_SET: ReadonlySet<string> = new Set(ISOLATED_GIT_ENV_KEYS);
+
 /**
  * Strips repository/index/per-invocation config override variables inherited from parent
  * git processes (e.g. git hooks) so commands with `-C <path>` always target `<path>`
  * while keeping normal global identity and authentication env vars intact.
  */
 export function createIsolatedGitEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const cleanEnv: NodeJS.ProcessEnv = { ...baseEnv };
-  for (const key of ISOLATED_GIT_ENV_KEYS) {
-    delete cleanEnv[key];
-  }
-  for (const key of Object.keys(cleanEnv)) {
-    if (key.startsWith("GIT_CONFIG_KEY_") || key.startsWith("GIT_CONFIG_VALUE_")) {
-      delete cleanEnv[key];
+  const cleanEnv: NodeJS.ProcessEnv = {};
+  for (const key in baseEnv) {
+    if (!Object.hasOwn(baseEnv, key)) {
+      continue;
     }
+    if (
+      ISOLATED_GIT_ENV_KEY_SET.has(key) ||
+      key.startsWith("GIT_CONFIG_KEY_") ||
+      key.startsWith("GIT_CONFIG_VALUE_")
+    ) {
+      continue;
+    }
+    cleanEnv[key] = baseEnv[key];
   }
   return cleanEnv;
+}
+
+export async function runWithConcurrency<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) {
+    return;
+  }
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  let nextIndex = 0;
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const index = nextIndex;
+        nextIndex += 1;
+        if (index >= items.length) {
+          return;
+        }
+        await worker(items[index] as T, index);
+      }
+    }),
+  );
+}
+
+export function parseGitUserIdentityConfig(stdout: string): {
+  readonly hasName: boolean;
+  readonly hasEmail: boolean;
+} {
+  let lastName = "";
+  let lastEmail = "";
+  if (stdout.length > 0) {
+    for (const record of stdout.split("\0")) {
+      if (record.length === 0) {
+        continue;
+      }
+      const nl = record.indexOf("\n");
+      if (nl <= 0) {
+        continue;
+      }
+      const key = record.slice(0, nl).toLowerCase();
+      const value = record.slice(nl + 1);
+      if (key === "user.name") {
+        lastName = value;
+      } else if (key === "user.email") {
+        lastEmail = value;
+      }
+    }
+  }
+  return {
+    hasName: lastName.trim().length > 0,
+    hasEmail: lastEmail.trim().length > 0,
+  };
 }
 
 export interface SetupArtifactRecord {
@@ -152,32 +213,52 @@ export async function inspectWorktreeArtifactEntries(
       ? fileModeRes.stdout.trim() !== "false"
       : process.platform !== "win32";
   const existingIndexModes = new Map<string, string>();
+  type InspectedStatOutcome =
+    | { readonly kind: "symlink"; readonly gitOid: string | null }
+    | { readonly kind: "file"; readonly mode: string | null }
+    | { readonly kind: "absent" };
+  const outcomes = new Array<InspectedStatOutcome>(paths.length);
 
-  for (const relPath of paths) {
+  await runWithConcurrency(paths, 8, async (relPath, index) => {
     try {
       const absPath = join(worktreePath, relPath);
       const st = await lstat(absPath);
       if (st.isSymbolicLink()) {
         const targetBuf = await readlink(absPath, { encoding: "buffer" });
-        result.set(relPath, {
+        outcomes[index] = {
+          kind: "symlink",
           gitOid: await hashBufferWithGit(worktreePath, targetBuf),
-          mode: "120000",
-        });
+        };
       } else if (st.isFile()) {
-        regularFiles.push(relPath);
-        if (useFileMode) {
-          // Git determines executable mode solely from the owner execute bit when core.filemode is enabled.
-          regularModes.set(relPath, (st.mode & 0o100) !== 0 ? "100755" : "100644");
-        }
+        // Git determines executable mode solely from the owner execute bit when core.filemode is enabled.
+        outcomes[index] = {
+          kind: "file",
+          mode: useFileMode ? ((st.mode & 0o100) !== 0 ? "100755" : "100644") : null,
+        };
       } else {
-        result.set(relPath, { gitOid: null, mode: null });
+        outcomes[index] = { kind: "absent" };
       }
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === "ENOENT" || code === "ENOTDIR") {
-        result.set(relPath, { gitOid: null, mode: null });
+        outcomes[index] = { kind: "absent" };
       } else {
         throw err;
+      }
+    }
+  });
+
+  for (let index = 0; index < paths.length; index += 1) {
+    const relPath = paths[index] as string;
+    const outcome = outcomes[index];
+    if (!outcome || outcome.kind === "absent") {
+      result.set(relPath, { gitOid: null, mode: null });
+    } else if (outcome.kind === "symlink") {
+      result.set(relPath, { gitOid: outcome.gitOid, mode: "120000" });
+    } else {
+      regularFiles.push(relPath);
+      if (outcome.mode !== null) {
+        regularModes.set(relPath, outcome.mode);
       }
     }
   }
@@ -854,6 +935,89 @@ export interface ResolvePhysicalRepoLockKeyOptions {
   readonly timeoutMs?: number;
 }
 
+export interface ResolvedGitPaths {
+  readonly gitDir: string;
+  readonly commonDir: string;
+  readonly commonDirRealpath: string;
+  readonly indexPath: string;
+}
+
+/**
+ * Zero-subprocess fast path for resolving `.git` metadata directories (`gitDir`, `commonDir`, `indexPath`)
+ * when `gitPath` is a repository root or linked worktree root.
+ * Returns `null` for subdirectories, bare repos, symlinked `.git`, or unexpected formats so callers
+ * cleanly fall back to `git rev-parse`.
+ */
+export async function resolveGitPathsFast(gitPath: string): Promise<ResolvedGitPaths | null> {
+  const absGitPath = resolve(gitPath);
+  const dotGitPath = join(absGitPath, ".git");
+  let st: Awaited<ReturnType<typeof lstat>>;
+  try {
+    st = await lstat(dotGitPath);
+  } catch {
+    return null;
+  }
+
+  let gitDir: string;
+  if (st.isDirectory()) {
+    gitDir = dotGitPath;
+  } else if (st.isFile()) {
+    let content: string;
+    try {
+      content = await readFile(dotGitPath, "utf8");
+    } catch {
+      return null;
+    }
+    const firstNewline = content.indexOf("\n");
+    const firstLine = (firstNewline === -1 ? content : content.slice(0, firstNewline)).trim();
+    if (!firstLine.startsWith("gitdir:")) {
+      return null;
+    }
+    const rawTarget = firstLine.slice("gitdir:".length).trim();
+    if (rawTarget.length === 0) {
+      return null;
+    }
+    gitDir = isAbsolute(rawTarget) ? rawTarget : resolve(absGitPath, rawTarget);
+  } else {
+    return null;
+  }
+
+  if (!(await pathExists(join(gitDir, "HEAD")))) {
+    return null;
+  }
+
+  let commonDir = gitDir;
+  try {
+    const commonDirRaw = (await readFile(join(gitDir, "commondir"), "utf8")).trim();
+    if (commonDirRaw.length > 0) {
+      commonDir = isAbsolute(commonDirRaw) ? commonDirRaw : resolve(gitDir, commonDirRaw);
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      return null;
+    }
+  }
+
+  if (!(await pathExists(join(commonDir, "objects")))) {
+    return null;
+  }
+
+  let commonDirRealpath: string;
+  try {
+    commonDirRealpath = await realpath(commonDir);
+  } catch {
+    return null;
+  }
+
+  return {
+    gitDir,
+    commonDir,
+    commonDirRealpath,
+    indexPath: join(gitDir, "index"),
+  };
+}
+
 export async function resolvePhysicalRepoLockKey(
   gitPath: string,
   fallbackKey: string,
@@ -863,6 +1027,15 @@ export async function resolvePhysicalRepoLockKey(
     throw options.signal.reason instanceof Error
       ? options.signal.reason
       : new Error("Git lock key resolution aborted");
+  }
+  const fastPaths = await resolveGitPathsFast(gitPath);
+  if (fastPaths) {
+    if (options?.signal?.aborted) {
+      throw options.signal.reason instanceof Error
+        ? options.signal.reason
+        : new Error("Git lock key resolution aborted");
+    }
+    return fastPaths.commonDirRealpath;
   }
   try {
     const { stdout } = await execFileAsync("git", ["rev-parse", "--git-common-dir"], {
@@ -915,42 +1088,47 @@ export class GitCheckpointService {
    */
   async createCheckpoint(options: CreateCheckpointOptions): Promise<CheckpointResult> {
     const refName = buildCheckpointRefName(options.threadId, options.turnId);
-    const lockKey = await resolvePhysicalRepoLockKey(options.worktreePath, options.repoId);
+    const worktreePath = options.worktreePath;
+    const fastPaths = await resolveGitPathsFast(worktreePath);
+    const lockKey =
+      fastPaths?.commonDirRealpath ??
+      (await resolvePhysicalRepoLockKey(worktreePath, options.repoId));
 
     return this.semaphores.runExclusive(lockKey, async () => {
-      const worktreePath = options.worktreePath;
-      const indexPathRes = await runGit(worktreePath, ["rev-parse", "--git-path", "index"]);
-      const realIndexPath = isAbsolute(indexPathRes.stdout)
-        ? indexPathRes.stdout
-        : resolve(worktreePath, indexPathRes.stdout);
+      let realIndexPath = fastPaths?.indexPath ?? null;
+      if (realIndexPath === null) {
+        const indexPathRes = await runGit(worktreePath, ["rev-parse", "--git-path", "index"]);
+        realIndexPath = isAbsolute(indexPathRes.stdout)
+          ? indexPathRes.stdout
+          : resolve(worktreePath, indexPathRes.stdout);
+      }
 
       const tmpDir = await mkdtemp(join(tmpdir(), "anyprojects-idx-"));
       const tmpIndexPath = join(tmpDir, "index");
+      let stagePromise: Promise<void> | null = null;
 
       try {
-        if (await pathExists(realIndexPath)) {
-          await copyFile(realIndexPath, tmpIndexPath);
-        }
-
+        const baseEnv = createIsolatedGitEnv();
         const tempEnv: NodeJS.ProcessEnv = {
-          ...createIsolatedGitEnv(),
+          ...baseEnv,
           GIT_INDEX_FILE: tmpIndexPath,
         };
 
-        const headRes = await runGit(
-          worktreePath,
-          ["rev-parse", "--verify", "HEAD"],
-          undefined,
-          true,
-        );
+        // Run independent read-only lookups in parallel with temporary-index staging (`git add -A`)
+        stagePromise = (async () => {
+          if (await pathExists(realIndexPath)) {
+            await copyFile(realIndexPath, tmpIndexPath);
+          }
+          await runGit(worktreePath, ["add", "-A"], tempEnv);
+        })();
+        const [, headRes, setupRecords, commitEnv] = await Promise.all([
+          stagePromise,
+          runGit(worktreePath, ["rev-parse", "--verify", "HEAD"], baseEnv, true),
+          readWorktreeSetupArtifactRecordsFromGitDir(dirname(realIndexPath), { strict: true }),
+          this.buildCommitIdentityEnv(worktreePath, baseEnv),
+        ]);
         const parentSha = headRes.exitCode === 0 ? headRes.stdout.trim() : null;
 
-        await runGit(worktreePath, ["add", "-A"], tempEnv);
-
-        const setupRecords = await readWorktreeSetupArtifactRecordsFromGitDir(
-          dirname(realIndexPath),
-          { strict: true },
-        );
         const setupArtifacts = await filterUnchangedStagedSetupArtifactPaths(
           worktreePath,
           setupRecords,
@@ -1021,7 +1199,6 @@ export class GitCheckpointService {
         const treeRes = await runGit(worktreePath, ["write-tree"], tempEnv);
         const treeSha = treeRes.stdout.trim();
 
-        const commitEnv = await this.buildCommitIdentityEnv(worktreePath);
         const commitArgs = ["commit-tree", treeSha];
         if (parentSha) {
           commitArgs.push("-p", parentSha);
@@ -1035,7 +1212,7 @@ export class GitCheckpointService {
         const commitRes = await runGit(worktreePath, commitArgs, commitEnv);
         const commitSha = commitRes.stdout.trim();
 
-        await runGit(worktreePath, ["update-ref", refName, commitSha]);
+        await runGit(worktreePath, ["update-ref", refName, commitSha], baseEnv);
 
         return {
           refName,
@@ -1044,6 +1221,9 @@ export class GitCheckpointService {
           parentSha,
         };
       } finally {
+        if (stagePromise) {
+          await stagePromise.catch(() => undefined);
+        }
         await rm(tmpDir, { recursive: true, force: true });
       }
     });
@@ -1070,22 +1250,25 @@ export class GitCheckpointService {
         return { pruned: false, removedLockPaths: [] };
       }
 
-      const commonDirRes = await runGit(
-        options.repoPath,
-        ["rev-parse", "--git-common-dir"],
-        undefined,
-        true,
-      );
-      if (commonDirRes.exitCode !== 0 || !commonDirRes.stdout) {
-        return { pruned: false, removedLockPaths: [] };
+      let commonGitDir = (await resolveGitPathsFast(options.repoPath))?.commonDirRealpath ?? null;
+      if (commonGitDir === null) {
+        const commonDirRes = await runGit(
+          options.repoPath,
+          ["rev-parse", "--git-common-dir"],
+          undefined,
+          true,
+        );
+        if (commonDirRes.exitCode !== 0 || !commonDirRes.stdout) {
+          return { pruned: false, removedLockPaths: [] };
+        }
+        commonGitDir = await realpath(
+          isAbsolute(commonDirRes.stdout)
+            ? commonDirRes.stdout
+            : resolve(options.repoPath, commonDirRes.stdout),
+        );
       }
 
       await runGit(options.repoPath, ["worktree", "prune"]);
-      const commonGitDir = await realpath(
-        isAbsolute(commonDirRes.stdout)
-          ? commonDirRes.stdout
-          : resolve(options.repoPath, commonDirRes.stdout),
-      );
       const managedWorktreesGitRoot = join(commonGitDir, "worktrees");
 
       const removedLockPaths: string[] = [];
@@ -1094,13 +1277,17 @@ export class GitCheckpointService {
         if (!(await pathExists(wtPath))) {
           continue;
         }
-        const wtGitDirRes = await runGit(wtPath, ["rev-parse", "--git-dir"], undefined, true);
-        if (wtGitDirRes.exitCode !== 0 || !wtGitDirRes.stdout) {
-          continue;
+        let rawGitDir = (await resolveGitPathsFast(wtPath))?.gitDir ?? null;
+        if (rawGitDir === null) {
+          const wtGitDirRes = await runGit(wtPath, ["rev-parse", "--git-dir"], undefined, true);
+          if (wtGitDirRes.exitCode !== 0 || !wtGitDirRes.stdout) {
+            continue;
+          }
+          rawGitDir = isAbsolute(wtGitDirRes.stdout)
+            ? wtGitDirRes.stdout
+            : resolve(wtPath, wtGitDirRes.stdout);
         }
-        const resolvedGitDir = await realpath(
-          isAbsolute(wtGitDirRes.stdout) ? wtGitDirRes.stdout : resolve(wtPath, wtGitDirRes.stdout),
-        );
+        const resolvedGitDir = await realpath(rawGitDir);
 
         // Enforce invariant: only clean index.lock inside managed linked worktrees under .git/worktrees/
         const rel = relative(managedWorktreesGitRoot, resolvedGitDir);
@@ -1198,26 +1385,33 @@ export class GitCheckpointService {
     });
   }
 
-  private async buildCommitIdentityEnv(worktreePath: string): Promise<NodeJS.ProcessEnv> {
-    const env: NodeJS.ProcessEnv = createIsolatedGitEnv();
-    if (!env.GIT_AUTHOR_NAME || !env.GIT_COMMITTER_NAME) {
-      const nameRes = await runGit(worktreePath, ["config", "--get", "user.name"], undefined, true);
-      if (nameRes.exitCode !== 0 || !nameRes.stdout.trim()) {
-        env.GIT_AUTHOR_NAME = env.GIT_AUTHOR_NAME ?? "AnyProjects";
-        env.GIT_COMMITTER_NAME = env.GIT_COMMITTER_NAME ?? "AnyProjects";
-      }
+  private async buildCommitIdentityEnv(
+    worktreePath: string,
+    baseEnv?: NodeJS.ProcessEnv,
+  ): Promise<NodeJS.ProcessEnv> {
+    const env: NodeJS.ProcessEnv = baseEnv ? { ...baseEnv } : createIsolatedGitEnv();
+    const needsName = !env.GIT_AUTHOR_NAME || !env.GIT_COMMITTER_NAME;
+    const needsEmail = !env.GIT_AUTHOR_EMAIL || !env.GIT_COMMITTER_EMAIL;
+    if (!needsName && !needsEmail) {
+      return env;
     }
-    if (!env.GIT_AUTHOR_EMAIL || !env.GIT_COMMITTER_EMAIL) {
-      const emailRes = await runGit(
-        worktreePath,
-        ["config", "--get", "user.email"],
-        undefined,
-        true,
-      );
-      if (emailRes.exitCode !== 0 || !emailRes.stdout.trim()) {
-        env.GIT_AUTHOR_EMAIL = env.GIT_AUTHOR_EMAIL ?? "checkpoint@anyprojects.local";
-        env.GIT_COMMITTER_EMAIL = env.GIT_COMMITTER_EMAIL ?? "checkpoint@anyprojects.local";
-      }
+    const cfgRes = await runGit(
+      worktreePath,
+      ["config", "--null", "--get-regexp", "^user\\.(name|email)$"],
+      env,
+      true,
+    );
+    const { hasName, hasEmail } =
+      cfgRes.exitCode === 0
+        ? parseGitUserIdentityConfig(cfgRes.stdout)
+        : { hasName: false, hasEmail: false };
+    if (needsName && !hasName) {
+      env.GIT_AUTHOR_NAME = env.GIT_AUTHOR_NAME ?? "AnyProjects";
+      env.GIT_COMMITTER_NAME = env.GIT_COMMITTER_NAME ?? "AnyProjects";
+    }
+    if (needsEmail && !hasEmail) {
+      env.GIT_AUTHOR_EMAIL = env.GIT_AUTHOR_EMAIL ?? "checkpoint@anyprojects.local";
+      env.GIT_COMMITTER_EMAIL = env.GIT_COMMITTER_EMAIL ?? "checkpoint@anyprojects.local";
     }
     return env;
   }

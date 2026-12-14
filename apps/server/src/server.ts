@@ -60,29 +60,26 @@ import { SubscriptionRunner } from "./subscriptions/runner.js";
 import type { SlackConnector } from "./subscriptions/slack.js";
 import { WsGateway } from "./ws/gateway.js";
 
-function isCommandExecutable(command: string, pathEnv: string): boolean {
-  const checkFile = (filePath: string): boolean => {
-    try {
-      if (!statSync(filePath).isFile()) {
-        return false;
-      }
-      accessSync(filePath, fsConstants.X_OK);
-      return true;
-    } catch {
+const INSTALLED_ENGINES_CACHE_TTL_MS = 10_000;
+
+function checkExecutableFile(filePath: string): boolean {
+  try {
+    if (!statSync(filePath).isFile()) {
       return false;
     }
-  };
-  if (command.includes("/") || command.includes("\\")) {
-    return checkFile(command);
-  }
-  if (!pathEnv) {
+    accessSync(filePath, fsConstants.X_OK);
+    return true;
+  } catch {
     return false;
   }
-  for (const dir of pathEnv.split(delimiter)) {
-    if (!dir) {
-      continue;
-    }
-    if (checkFile(join(dir, command))) {
+}
+
+function isCommandExecutable(command: string, pathDirs: readonly string[]): boolean {
+  if (command.includes("/") || command.includes("\\")) {
+    return checkExecutableFile(command);
+  }
+  for (const dir of pathDirs) {
+    if (checkExecutableFile(join(dir, command))) {
       return true;
     }
   }
@@ -92,17 +89,53 @@ function isCommandExecutable(command: string, pathEnv: string): boolean {
 export function detectInstalledEngines(
   options: Pick<StartServerOptions, "createSpawner" | "engineSpecFactory" | "engineSpecs" | "env">,
 ): Partial<Record<EngineId, boolean>> {
-  const pathEnv = options.env?.PATH ?? process.env.PATH ?? "";
   const availability: Partial<Record<EngineId, boolean>> = {};
-  for (const engine of ALL_ENGINE_IDS) {
-    if (options.createSpawner || options.engineSpecFactory) {
+  if (options.createSpawner || options.engineSpecFactory) {
+    for (const engine of ALL_ENGINE_IDS) {
       availability[engine] = true;
-      continue;
     }
+    return availability;
+  }
+  const pathEnv = options.env?.PATH ?? process.env.PATH ?? "";
+  const seenDirs = new Set<string>();
+  const pathDirs: string[] = [];
+  if (pathEnv) {
+    for (const dir of pathEnv.split(delimiter)) {
+      if (dir && !seenDirs.has(dir)) {
+        seenDirs.add(dir);
+        pathDirs.push(dir);
+      }
+    }
+  }
+  for (const engine of ALL_ENGINE_IDS) {
     const spec = options.engineSpecs?.[engine] ?? buildEngineSpawnSpec(engine);
-    availability[engine] = isCommandExecutable(spec.command, pathEnv);
+    availability[engine] = isCommandExecutable(spec.command, pathDirs);
   }
   return availability;
+}
+
+function createCachedInstalledEnginesDetector(
+  options: Pick<StartServerOptions, "createSpawner" | "engineSpecFactory" | "engineSpecs" | "env">,
+): () => Partial<Record<EngineId, boolean>> {
+  let cached: {
+    readonly pathEnv: string;
+    readonly expiresAt: number;
+    readonly value: Partial<Record<EngineId, boolean>>;
+  } | null = null;
+  return () => {
+    const nowMs = Date.now();
+    const pathEnv = options.env?.PATH ?? process.env.PATH ?? "";
+    if (cached && cached.pathEnv === pathEnv && nowMs < cached.expiresAt) {
+      return cached.value;
+    }
+    const value = detectInstalledEngines(options);
+    cached = {
+      pathEnv,
+      expiresAt: nowMs + INSTALLED_ENGINES_CACHE_TTL_MS,
+      value,
+    };
+    return value;
+  };
 }
 
 export class ServerAlreadyRunningError extends Error {
@@ -489,7 +522,8 @@ export async function startAnyProjectsServer(
             commandQueue,
             gitWorktree,
             canSpawnWorker: () => daemonLifecycle.canAcceptNewTurns(),
-            installedEngines: options.installedEngines ?? (() => detectInstalledEngines(options)),
+            installedEngines:
+              options.installedEngines ?? createCachedInstalledEnginesDetector(options),
             getHealth: () => ({
               ok: true,
               epoch,

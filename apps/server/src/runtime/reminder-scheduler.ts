@@ -1,6 +1,5 @@
-import { CHAT_SCOPE, isHidden } from "@anyprojects/contracts";
+import { CHAT_SCOPE, isHidden, type Thread } from "@anyprojects/contracts";
 import { ulid } from "ulid";
-import { isTurnActive } from "../orchestrator/state-machine.js";
 import type { CommandQueue } from "./command-queue.js";
 
 export const DEFAULT_REMINDER_POLL_INTERVAL_MS = 10_000;
@@ -109,26 +108,28 @@ export class ReminderScheduler {
     try {
       const currentNow = this.now();
       const state = this.commandQueue.getState();
-      const activeTurnThreads = new Set<string>();
-      for (const turn of Object.values(state.turns)) {
-        if (isTurnActive(turn.status)) {
-          activeTurnThreads.add(turn.threadId);
+      const remindedIds = this.commandQueue.getRemindedThreadIds();
+      const dueThreads: Thread[] = [];
+      for (const tid of remindedIds) {
+        const thread = state.threads[tid];
+        if (
+          thread &&
+          !isHidden(thread) &&
+          !isHidden(state.projects[thread.projectId]) &&
+          thread.remindAt !== null &&
+          thread.remindAt <= currentNow &&
+          thread.status !== "archived" &&
+          thread.status !== "running" &&
+          thread.status !== "awaiting_permission" &&
+          thread.status !== "queued" &&
+          !this.commandQueue.hasActiveTurnForThread(thread.id)
+        ) {
+          dueThreads.push(thread);
         }
       }
-      const dueThreads = Object.values(state.threads)
-        .filter(
-          (thread) =>
-            !isHidden(thread) &&
-            !isHidden(state.projects[thread.projectId]) &&
-            thread.remindAt !== null &&
-            thread.remindAt <= currentNow &&
-            thread.status !== "archived" &&
-            thread.status !== "running" &&
-            thread.status !== "awaiting_permission" &&
-            thread.status !== "queued" &&
-            !activeTurnThreads.has(thread.id),
-        )
-        .sort((a, b) => (a.remindAt ?? 0) - (b.remindAt ?? 0));
+      if (dueThreads.length > 1) {
+        dueThreads.sort((a, b) => (a.remindAt ?? 0) - (b.remindAt ?? 0));
+      }
 
       for (const thread of dueThreads) {
         if (this.closed) {

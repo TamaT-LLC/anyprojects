@@ -231,62 +231,83 @@ function isAnyProjectsMcpToolName(toolName: string): boolean {
   );
 }
 
+const CANDIDATE_PATH_KEYS: readonly string[] = [
+  "path",
+  "filePath",
+  "file_path",
+  "targetPath",
+  "target_path",
+  "target",
+  "filename",
+  "file",
+  "sourcePath",
+  "destPath",
+];
+
 function extractCandidatePathsFromRawInput(rawInput: unknown): string[] {
   if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) {
     return [];
   }
   const rec = rawInput as Record<string, unknown>;
-  const keys = [
-    "path",
-    "filePath",
-    "file_path",
-    "targetPath",
-    "target_path",
-    "target",
-    "filename",
-    "file",
-    "sourcePath",
-    "destPath",
-  ];
   const paths: string[] = [];
-  for (const key of keys) {
+  for (const key of CANDIDATE_PATH_KEYS) {
     const val = rec[key];
-    if (typeof val === "string" && val.trim().length > 0) {
-      paths.push(val.trim());
+    if (typeof val === "string") {
+      const trimmed = val.trim();
+      if (trimmed.length > 0) {
+        paths.push(trimmed);
+      }
     }
   }
   if (Array.isArray(rec["paths"])) {
     for (const item of rec["paths"]) {
-      if (typeof item === "string" && item.trim().length > 0) {
-        paths.push(item.trim());
+      if (typeof item === "string") {
+        const trimmed = item.trim();
+        if (trimmed.length > 0) {
+          paths.push(trimmed);
+        }
       }
     }
   }
   return paths;
 }
 
-function canonicalizeForBoundaryCheck(targetPath: string): string {
+function canonicalizeForBoundaryCheck(targetPath: string, cache?: Map<string, string>): string {
   const abs = resolve(targetPath);
+  const cached = cache?.get(abs);
+  if (cached !== undefined) {
+    return cached;
+  }
+  let canonical: string;
   try {
-    return realpathSync(abs);
+    canonical = realpathSync(abs);
   } catch {
     // Target file may not exist yet; canonicalize nearest existing ancestor directory
     const parent = dirname(abs);
     if (parent === abs) {
-      return abs;
+      canonical = abs;
+    } else {
+      canonical = join(canonicalizeForBoundaryCheck(parent, cache), basename(abs));
     }
-    return join(canonicalizeForBoundaryCheck(parent), basename(abs));
   }
+  cache?.set(abs, canonical);
+  return canonical;
 }
 
-function isPathInsideDirectory(candidatePath: string, baseDir: string): boolean {
-  const resolvedBase = canonicalizeForBoundaryCheck(baseDir);
-  const rawTarget = isAbsolute(candidatePath)
-    ? resolve(candidatePath)
-    : resolve(resolvedBase, candidatePath);
-  const resolvedTarget = canonicalizeForBoundaryCheck(rawTarget);
-  const rel = relative(resolvedBase, resolvedTarget);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+function areAllPathsInsideDirectory(paths: readonly string[], baseDir: string): boolean {
+  const realpathCache = new Map<string, string>();
+  const resolvedBase = canonicalizeForBoundaryCheck(baseDir, realpathCache);
+  for (const candidatePath of paths) {
+    const rawTarget = isAbsolute(candidatePath)
+      ? resolve(candidatePath)
+      : resolve(resolvedBase, candidatePath);
+    const resolvedTarget = canonicalizeForBoundaryCheck(rawTarget, realpathCache);
+    const rel = relative(resolvedBase, resolvedTarget);
+    if (rel !== "" && (rel.startsWith("..") || isAbsolute(rel))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /** Git なしの作業場所はデーモンの起動ディレクトリや他の Worker と共有しない。 */
@@ -351,10 +372,7 @@ export function evaluatePermissionPolicy(params: {
       return "escalate";
     }
     const paths = extractCandidatePathsFromRawInput(params.rawInput);
-    if (
-      paths.length > 0 &&
-      paths.every((p) => isPathInsideDirectory(p, params.worktreePath as string))
-    ) {
+    if (paths.length > 0 && areAllPathsInsideDirectory(paths, params.worktreePath)) {
       return "auto_allow";
     }
     return "escalate";
@@ -365,10 +383,7 @@ export function evaluatePermissionPolicy(params: {
     if (paths.length === 0) {
       return "auto_allow";
     }
-    if (
-      params.worktreePath &&
-      paths.every((p) => isPathInsideDirectory(p, params.worktreePath as string))
-    ) {
+    if (params.worktreePath && areAllPathsInsideDirectory(paths, params.worktreePath)) {
       return "auto_allow";
     }
     return "escalate";
@@ -606,9 +621,7 @@ export class SessionManager {
         const thread = nudgeState.threads[nudge.threadId];
         const hasActiveTurn =
           this.activeTurns.has(nudge.threadId) ||
-          Object.values(nudgeState.turns).some(
-            (t) => t.threadId === nudge.threadId && isTurnActive(t.status),
-          );
+          this.commandQueue.hasActiveTurnForThread(nudge.threadId);
         if (thread?.role !== "worker" || thread.status === "archived" || hasActiveTurn) {
           continue;
         }
@@ -879,10 +892,7 @@ export class SessionManager {
    */
   async interruptAllActiveTurns(reason = "daemon_drain_force_interrupt"): Promise<number> {
     const state = this.commandQueue.getState();
-    const activeTurns = Object.values(state.turns).filter(
-      (turn) =>
-        turn.status === "requested" || turn.status === "dispatched" || turn.status === "streaming",
-    );
+    const activeTurns = this.commandQueue.getActiveTurns();
     let interrupted = 0;
     for (const turn of activeTurns) {
       const thread = state.threads[turn.threadId];
@@ -951,7 +961,7 @@ export class SessionManager {
     }
 
     const worktree = this.mainDb.getThreadWorktree(threadId);
-    const repo = threadRepository(state, thread);
+    const repo = this.commandQueue.getRepositoryForThread(thread, state);
     if (worktree && worktree.repoId !== repo?.id) throw new Error("Mismatched worktree");
     if (!repo || !existsSync(repo.rootPath)) {
       return {
@@ -1030,7 +1040,7 @@ export class SessionManager {
     }
 
     const worktree = this.mainDb.getThreadWorktree(payload.threadId);
-    const repo = threadRepository(this.commandQueue.getState(), thread);
+    const repo = this.commandQueue.getRepositoryForThread(thread);
     if (worktree && worktree.repoId !== repo?.id) throw new Error("Mismatched worktree");
     if (!repo) {
       throw new OrchestratorError(
@@ -1338,9 +1348,7 @@ export class SessionManager {
         `Thread ${payload.winnerThreadId} is not a participant of arena ${arena.id}`,
       );
     }
-    const activeTurnBefore = Object.values(state.turns).find(
-      (t) => t.threadId === payload.winnerThreadId && isTurnActive(t.status),
-    );
+    const activeTurnBefore = this.commandQueue.getActiveTurnForThread(payload.winnerThreadId);
     if (activeTurnBefore) {
       throw new OrchestratorError(
         "INVALID_STATE",
@@ -1982,9 +1990,7 @@ export class SessionManager {
       });
       const createdWorker = result.state.threads[cmd.workerThreadId];
       if (createdWorker?.status === "queued") {
-        const assignedTask = Object.values(result.state.tasks).find(
-          (t) => t.assignedThreadId === cmd.workerThreadId,
-        );
+        const assignedTask = this.commandQueue.getAssignedTaskForThread(cmd.workerThreadId);
         this.registerPendingWorkerLaunch(
           {
             projectId: cmd.projectId,
@@ -2010,9 +2016,7 @@ export class SessionManager {
         const wid = cmd.workerThreadIds[i] as string;
         const wThread = result.state.threads[wid];
         if (wThread?.status === "queued") {
-          const assignedTask = Object.values(result.state.tasks).find(
-            (t) => t.assignedThreadId === wid,
-          );
+          const assignedTask = this.commandQueue.getAssignedTaskForThread(wid);
           this.registerPendingWorkerLaunch(
             {
               projectId: cmd.projectId,
@@ -2028,9 +2032,7 @@ export class SessionManager {
             { persistToDb: false },
           );
         } else if (wThread?.status === "awaiting_permission" && arenaPermId) {
-          const assignedTask = Object.values(result.state.tasks).find(
-            (t) => t.assignedThreadId === wid,
-          );
+          const assignedTask = this.commandQueue.getAssignedTaskForThread(wid);
           this.registerPendingWorkerLaunch(
             {
               projectId: cmd.projectId,
@@ -2213,6 +2215,11 @@ export class SessionManager {
         const st = event.payload.status;
         if (st === "archived" || st === "completed" || st === "failed") {
           const tid = event.payload.threadId;
+          if (st === "archived") {
+            this.workerFinishCalledThreads.delete(tid);
+            this.btwLaunchMetaByThread.delete(tid);
+            this.deferredWorkerNudges.delete(tid);
+          }
           const qIdx = this.queuedWorkers.findIndex((w) => w.workerThreadId === tid);
           if (qIdx !== -1) {
             this.queuedWorkers.splice(qIdx, 1);
@@ -2463,7 +2470,7 @@ export class SessionManager {
       }
 
       const project = state.projects[request.projectId];
-      const repo = threadRepository(state, worker);
+      const repo = this.commandQueue.getRepositoryForThread(worker, state);
       const existingWt = this.mainDb.getThreadWorktree(request.workerThreadId);
       if (repo && (!existingWt || !existsSync(existingWt.worktreePath))) {
         const outcome = await this.ensureApprovedWorkerWorktree(request, worker, project, repo);
@@ -2557,9 +2564,7 @@ export class SessionManager {
             thread.status === "archived" ||
             thread.preferredEngine !== pending.targetEngine ||
             this.activeTurns.has(pendingThreadId) ||
-            Object.values(latestState.turns).some(
-              (t) => t.threadId === pendingThreadId && isTurnActive(t.status),
-            ) ||
+            this.commandQueue.hasActiveTurnForThread(pendingThreadId) ||
             !canDispatchEngine(latestState.engineCircuits, pending.targetEngine, nowMs)
           ) {
             continue;
@@ -2716,9 +2721,7 @@ export class SessionManager {
           ? latestState.arenas[latestWorker.arenaGroupId]
           : undefined;
         const latestTaskStatus = latestState.tasks[request.taskId]?.status;
-        const hasActiveTurn = Object.values(latestState.turns).some(
-          (t) => t.threadId === request.workerThreadId && isTurnActive(t.status),
-        );
+        const hasActiveTurn = this.commandQueue.hasActiveTurnForThread(request.workerThreadId);
         if (
           latestWorker &&
           latestWorker.status !== "archived" &&
@@ -2774,9 +2777,7 @@ export class SessionManager {
       return;
     }
     const state = this.commandQueue.getState();
-    const coord = Object.values(state.threads).find(
-      (t) => t.projectId === projectId && t.role === "coordinator",
-    );
+    const coord = this.commandQueue.getCoordinatorThreadForProject(projectId);
     if (!coord) {
       return;
     }
@@ -2811,9 +2812,7 @@ export class SessionManager {
       return;
     }
     const state = this.commandQueue.getState();
-    const coord = Object.values(state.threads).find(
-      (t) => t.projectId === projectId && t.role === "coordinator",
-    );
+    const coord = this.commandQueue.getCoordinatorThreadForProject(projectId);
     if (!coord) {
       return;
     }
@@ -3006,10 +3005,7 @@ export class SessionManager {
         }
 
         // Interrupt any active turn record for the thread before returning or removing its worktree
-        const stateBeforeInterrupt = this.commandQueue.getState();
-        const activeTurnRecords = Object.values(stateBeforeInterrupt.turns).filter(
-          (t) => t.threadId === threadId && isTurnActive(t.status),
-        );
+        const activeTurnRecords = this.commandQueue.getActiveTurnsForThread(threadId);
         for (const turnRec of activeTurnRecords) {
           try {
             await this.commandQueue.enqueue({
@@ -3226,6 +3222,9 @@ export class SessionManager {
         this.activeTurns.delete(threadId);
       }
       this.clearPendingPermissionsForTurn(turnId);
+      if (this.deferredWorkerNudges.get(threadId)?.turnId !== turnId) {
+        this.workerFinishCalledTurns.delete(turnId);
+      }
       const deferredHandles = this.deferredSessionDisposals.get(turnId);
       if (deferredHandles && deferredHandles.length > 0) {
         this.deferredSessionDisposals.delete(turnId);
@@ -3378,7 +3377,7 @@ export class SessionManager {
         this.safeUpdateOutboxStatus(outboxId, "failed", reason);
         return;
       }
-      const repo = threadRepository(state, thread);
+      const repo = this.commandQueue.getRepositoryForThread(thread, state);
       if (worktree && worktree.repoId !== repo?.id)
         throw new Error("Worktree belongs to a different repository");
       if (repo && !existsSync(repo.rootPath))
@@ -3823,7 +3822,7 @@ export class SessionManager {
       const failedThread = latestState.threads[threadId];
       if (errorKind === "QuotaExceededError" && failedThread) {
         const wt = this.mainDb.getThreadWorktree(threadId);
-        const repo = threadRepository(latestState, failedThread);
+        const repo = this.commandQueue.getRepositoryForThread(failedThread, latestState);
         const cpCwd =
           wt && wt.repoId === repo?.id
             ? wt.worktreePath
@@ -3945,6 +3944,7 @@ export class SessionManager {
       latestThread?.status === "needs_input";
 
     if (finishCalled) {
+      this.workerFinishCalledTurns.delete(turnId);
       return;
     }
 
@@ -4141,12 +4141,10 @@ export class SessionManager {
       const coordThreadId =
         btwMeta?.coordinatorThreadId ??
         thread.parentThreadId ??
-        Object.values(state.threads).find(
-          (t) => t.projectId === thread.projectId && t.role === "coordinator",
-        )?.id ??
+        this.commandQueue.getCoordinatorThreadForProject(thread.projectId)?.id ??
         null;
 
-      const repo = threadRepository(state, thread);
+      const repo = this.commandQueue.getRepositoryForThread(thread, state);
       const coordinator = coordThreadId ? state.threads[coordThreadId] : undefined;
       const coordMessages =
         coordinator?.role === "coordinator" && coordinator.projectId === thread.projectId
@@ -4174,7 +4172,7 @@ export class SessionManager {
         }
       }
 
-      const activeWorkers: BriefActiveWorkerEntry[] = [];
+      const siblingCandidates: Thread[] = [];
       for (const sibling of Object.values(state.threads)) {
         if (
           sibling.projectId !== thread.projectId ||
@@ -4184,35 +4182,42 @@ export class SessionManager {
         ) {
           continue;
         }
-        const siblingWt = this.mainDb.getThreadWorktree(sibling.id);
-        let modifiedFiles: readonly string[] = [];
-        if (
-          repo &&
-          siblingWt?.repoId === repo.id &&
-          siblingWt.baseCommit &&
-          sibling.latestCheckpointRef &&
-          existsSync(repo.rootPath)
-        ) {
-          try {
-            const stat = await this.gitWorktree.getDiffStat({
-              repoPath: repo.rootPath,
-              baseCommit: siblingWt.baseCommit,
-              headRef: sibling.latestCheckpointRef,
-            });
-            modifiedFiles = stat.changedFiles;
-          } catch {
-            modifiedFiles = [];
-          }
-        }
-        activeWorkers.push({
-          threadId: sibling.id,
-          title: sibling.title,
-          engine: sibling.preferredEngine,
-          status: sibling.status,
-          branchName: siblingWt?.branchName ?? null,
-          modifiedFiles,
-        });
+        siblingCandidates.push(sibling);
       }
+      const repoExists = Boolean(repo && existsSync(repo.rootPath));
+      const activeWorkers: BriefActiveWorkerEntry[] = await Promise.all(
+        siblingCandidates.map(async (sibling) => {
+          const siblingWt =
+            state.worktrees[sibling.id] ?? this.mainDb.getThreadWorktree(sibling.id);
+          let modifiedFiles: readonly string[] = [];
+          if (
+            repo &&
+            repoExists &&
+            siblingWt?.repoId === repo.id &&
+            siblingWt.baseCommit &&
+            sibling.latestCheckpointRef
+          ) {
+            try {
+              const stat = await this.gitWorktree.getDiffStat({
+                repoPath: repo.rootPath,
+                baseCommit: siblingWt.baseCommit,
+                headRef: sibling.latestCheckpointRef,
+              });
+              modifiedFiles = stat.changedFiles;
+            } catch {
+              modifiedFiles = [];
+            }
+          }
+          return {
+            threadId: sibling.id,
+            title: sibling.title,
+            engine: sibling.preferredEngine,
+            status: sibling.status,
+            branchName: siblingWt?.branchName ?? null,
+            modifiedFiles,
+          };
+        }),
+      );
 
       const baseCommit =
         worktree?.baseCommit ??
@@ -4308,18 +4313,16 @@ export class SessionManager {
       let gitDiffStat: string | null = null;
       let gitStatusShort: string | null = null;
       if ((worktree || thread.repoId) && existsSync(cwd)) {
-        if (baseCommit && checkpointRef) {
-          gitDiffStat = await runReadOnlyGit(cwd, [
-            "diff",
-            "--stat",
-            `${baseCommit}...${checkpointRef}`,
-          ]);
-        } else if (baseCommit) {
-          gitDiffStat = await runReadOnlyGit(cwd, ["diff", "--stat", baseCommit]);
-        } else {
-          gitDiffStat = await runReadOnlyGit(cwd, ["diff", "--stat"]);
-        }
-        gitStatusShort = await runReadOnlyGit(cwd, ["status", "--short"]);
+        const diffArgs =
+          baseCommit && checkpointRef
+            ? ["diff", "--stat", `${baseCommit}...${checkpointRef}`]
+            : baseCommit
+              ? ["diff", "--stat", baseCommit]
+              : ["diff", "--stat"];
+        [gitDiffStat, gitStatusShort] = await Promise.all([
+          runReadOnlyGit(cwd, diffArgs),
+          runReadOnlyGit(cwd, ["status", "--short"]),
+        ]);
       }
 
       const spillFilePath = join(
@@ -5168,7 +5171,10 @@ export class SessionManager {
         if (outputPayload !== undefined) {
           const serialized =
             typeof outputPayload === "string" ? outputPayload : JSON.stringify(outputPayload);
-          if (Buffer.byteLength(serialized, "utf8") > BLOB_INLINE_THRESHOLD_BYTES) {
+          if (
+            serialized.length * 3 > BLOB_INLINE_THRESHOLD_BYTES &&
+            Buffer.byteLength(serialized, "utf8") > BLOB_INLINE_THRESHOLD_BYTES
+          ) {
             outputBlobSha256 = this.mainDb.putBlob(
               serialized,
               "application/json",
@@ -5193,10 +5199,11 @@ export class SessionManager {
       }
 
       case "PermissionRequested": {
-        const thread = this.commandQueue.getState().threads[threadId];
+        const state = this.commandQueue.getState();
+        const thread = state.threads[threadId];
         const role: ThreadRole = thread?.role ?? "worker";
-        const worktree = this.mainDb.getThreadWorktree(threadId);
-        const activeTurnTrust = this.commandQueue.getState().turns[turnId]?.trustLevel ?? "trusted";
+        const worktree = state.worktrees[threadId] ?? this.mainDb.getThreadWorktree(threadId);
+        const activeTurnTrust = state.turns[turnId]?.trustLevel ?? "trusted";
         const policy = evaluatePermissionPolicy({
           role,
           toolName: event.toolName,

@@ -10,7 +10,7 @@ import {
   isDaemonDrainReady,
   resolvePermissionNotificationKind,
 } from "@anyprojects/contracts";
-import { isTurnActive, type OrchestratorState } from "../orchestrator/state-machine.js";
+import type { OrchestratorState } from "../orchestrator/state-machine.js";
 import type { CommandQueue, ExecutedCommandResult } from "./command-queue.js";
 import {
   type ControlSocketDaemonController,
@@ -63,17 +63,6 @@ function workerNotificationTarget(state: OrchestratorState, threadId: string) {
     ? `${thread.title} · ${basename(repo.rootPath)}`
     : thread.title;
 }
-
-function countActiveTurns(state: OrchestratorState): number {
-  let count = 0;
-  for (const turn of Object.values(state.turns)) {
-    if (isTurnActive(turn.status)) {
-      count += 1;
-    }
-  }
-  return count;
-}
-
 /**
  * Daemon drain state machine (docs/02-backend-and-data-spec.md §1.4) and desktop notification
  * fan-out. `running -> draining -> shutting_down`; `draining -> running` via cancel.
@@ -116,22 +105,7 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
   }
 
   getStatus(): DaemonStatusSnapshot {
-    const state = this.options.commandQueue.getState();
-    let pendingPermissionCount = 0;
-    for (const permission of Object.values(state.permissions)) {
-      if (permission.status === "pending") {
-        pendingPermissionCount += 1;
-      }
-    }
-    let activeWorkerCount = 0;
-    for (const thread of Object.values(state.threads)) {
-      if (
-        thread.role === "worker" &&
-        (thread.status === "running" || thread.status === "awaiting_permission")
-      ) {
-        activeWorkerCount += 1;
-      }
-    }
+    const queue = this.options.commandQueue;
     return {
       phase: this.phase,
       pid: this.options.pid ?? process.pid,
@@ -140,9 +114,9 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
       startedAt: this.options.startedAt,
       wsPort: this.options.getWsPort(),
       safeMode: this.options.isSafeMode(),
-      activeTurnCount: countActiveTurns(state),
-      pendingPermissionCount,
-      activeWorkerCount,
+      activeTurnCount: queue.getActiveTurnCount(),
+      pendingPermissionCount: queue.getPendingPermissionCount(),
+      activeWorkerCount: queue.getActiveWorkerCount(),
       ...(this.drainReason !== undefined ? { drainReason: this.drainReason } : {}),
       ...(this.drainStartedAt !== undefined ? { drainStartedAt: this.drainStartedAt } : {}),
       ...(this.pendingUpdateVersion !== undefined

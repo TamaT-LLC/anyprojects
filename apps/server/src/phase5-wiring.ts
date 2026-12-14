@@ -252,10 +252,7 @@ export function buildSubscriptionRunnerCallbacks(commandQueue: CommandQueue): {
 } {
   return {
     recordTrigger: async ({ subscription, trigger, cursorStateJson }) => {
-      const state = commandQueue.getState();
-      const coordinator = Object.values(state.threads).find(
-        (t) => t.projectId === subscription.projectId && t.role === "coordinator",
-      );
+      const coordinator = commandQueue.getCoordinatorThreadForProject(subscription.projectId);
       if (!coordinator) {
         throw new OrchestratorError(
           "NOT_FOUND",
