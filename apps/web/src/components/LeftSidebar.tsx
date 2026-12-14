@@ -778,7 +778,9 @@ export function LeftSidebar(props: LeftSidebarProps) {
                 {ENGINE_META[item()?.preferredEngine ?? "claude"].label} ·{" "}
                 {reminder() ? formatReminderTime(reminder() ?? null) : THREAD_LABEL[status()]}
                 {item()?.readOnly ? " · Read only" : ""}
-                <Show when={targetLabel()}>{(target) => ` · ${target()}`}</Show>
+                <Show when={targetLabel()} keyed>
+                  {(target) => ` · ${target}`}
+                </Show>
               </span>
             </Show>
           </span>

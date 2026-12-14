@@ -17,7 +17,7 @@
 
 - `CreateProject` の `rootPath` と `repoId` は省略可能。既存クライアントのパス付き作成も引き続き受け付ける。`AttachRepository`、`SetPrimaryRepository`、`DetachRepository` はローカルまたはリモートの `full` 権限で操作する。
 - `repositories.changed` は `projectId` と接続中の `repositories` 全件を返す。Store はその Project の一覧だけを置換する。既定変更時の `worktree.removed` と `thread.upserted` も同じ差分内で反映する。
-- `CreateThread` と `BtwRequested` では `repoId` の省略が既定、`null` が Workspace、文字列が明示選択を表す。Coordinator 作成時は `repoId` を指定できない。`--from` は Git の分岐元を必要とし、`ForkThread` は Workspace も含めて分岐元に従う。`StartArena` は選択した Git リポジトリ1件で比較する。
+- `CreateThread` と `BtwRequested` では `repoId` の省略が既定、`null` が Workspace、文字列が明示選択を表す。Coordinator 作成時は `repoId` を指定できない。`--from` は Git の分岐元を必要とし、`ForkThread` は Workspace も含めて分岐元に従う。`StartArena` は選択した Git リポジトリ1件で比較する。切断した Worker から別の接続先を指定した場合は、その接続先のブランチを起点にする。`fromSeq` を指定した比較には元の接続先が必要。
 
 * **Server -> Client (`ServerFrame`)**:
   * `{ t: "snapshot", epoch, seq, state }`: 初回接続・`epoch`（サーバー起動世代）不一致・大ギャップ時に送信。`better-sqlite3` の同期読み取りと同一イベントループ tick 内でメモリ上の live `stream` テキストをマージ済みの自己完結スナップショット。

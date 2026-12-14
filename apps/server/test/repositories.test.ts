@@ -308,6 +308,56 @@ describe("プロジェクトのリポジトリと Worker の対象", () => {
     ).rejects.toThrow(/source repository/);
   });
 
+  it("切断した Worker から明示した別のリポジトリでのみ Arena を開始できる", async () => {
+    const { send, attach, queue } = open();
+    await send(project);
+    await attach("a");
+    await attach("b");
+    await send({ ...worker, repoId: "a", createWorktree: false });
+    const { seq } = await queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "RecordWorktreeCreated",
+        projectId: "p",
+        worktree: {
+          threadId: "w",
+          repoId: "a",
+          branchName: "old",
+          worktreePath: "/repo/old",
+          baseCommit: "old-sha",
+          baseBranch: "base-a",
+        },
+      },
+    });
+    await send({ type: "DetachRepository", projectId: "p", repoId: "a" });
+    const compare = {
+      type: "StartArena",
+      projectId: "p",
+      sourceThreadId: "w",
+      title: "Compare",
+      prompt: "compare",
+      engines: ["codex", "claude"],
+    } as const;
+    await expect(send(compare)).rejects.toThrow(/not connected/);
+    await expect(send({ ...compare, repoId: "a" })).rejects.toThrow(/not connected/);
+    await expect(send({ ...compare, repoId: null })).rejects.toThrow(/Connect a repository/);
+    await expect(send({ ...compare, repoId: "b", fromSeq: seq })).rejects.toThrow(
+      /source repository/,
+    );
+    expect(queue.getState().arenas).toEqual({});
+    const result = await send({ ...compare, repoId: "b" });
+    expect(result.state.threads.w?.repoId).toBe("a");
+    expect(Object.values(result.state.arenas)).toMatchObject([{ repoId: "b", baseCommit: "" }]);
+    const effects = result.outboxEffects.filter(
+      (effect) => effect.effectType === "CREATE_WORKTREE",
+    );
+    expect(effects).toHaveLength(2);
+    for (const effect of effects) {
+      expect(effect.payload).toMatchObject({ repoId: "b", baseBranch: "base-b" });
+      expect(effect.payload.fromCommit).toBeUndefined();
+    }
+  });
+
   it("Workspace の /btw を許可し、Git の履歴が必要な --from は拒否する", async () => {
     const { send, attach } = open();
     await send(project);

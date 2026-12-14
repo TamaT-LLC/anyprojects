@@ -20,6 +20,7 @@ import {
   isArenaAdoptionDisabled,
   isArenaDiffStale,
 } from "../src/components/ArenaSplitView.js";
+import { resolveDraftRepository } from "../src/components/ChatTimeline.js";
 import { formatReminderTime, partitionWorkerThreads } from "../src/components/LeftSidebar.js";
 import {
   computeReminderTimestamp,
@@ -132,6 +133,36 @@ function makeSnapshot(
 }
 
 describe("Phase 4 Slash Command Parser", () => {
+  it("切断した Worker は再開せず、新しい下書きの作業先だけを選び直す", () => {
+    const worker = { id: "w", repoId: "old" };
+    for (const text of ["continue", "/fork copy", "/btw --from w copy"]) {
+      expect(resolveDraftRepository(worker, [], null, text).needsReconnect).toBe(true);
+    }
+    for (const text of ["/btw Draft", "/ASK Read"]) {
+      expect(resolveDraftRepository(worker, [], undefined, text)).toMatchObject({
+        showTarget: true,
+        repoId: "old",
+      });
+      expect(resolveDraftRepository(worker, [], null, text)).toMatchObject({
+        showTarget: true,
+        repoId: null,
+        needsReconnect: false,
+      });
+    }
+    expect(resolveDraftRepository(worker, [], undefined, "/btw --from w copy").showTarget).toBe(
+      false,
+    );
+    const connected = [{ id: "new", isPrimary: true }];
+    expect(
+      resolveDraftRepository(worker, connected, "new", "/ARENA claude,codex Compare"),
+    ).toMatchObject({
+      showTarget: true,
+      arenaRepoId: "new",
+      needsReconnect: false,
+    });
+    expect(worker.repoId).toBe("old");
+  });
+
   it("only consumes a matching comparison draft, independent of engine order", () => {
     const input = { prompt: "Test", engines: ["claude", "codex"] } as const;
     expect(matchesArenaDraft(" Test ", input)).toBe(true);

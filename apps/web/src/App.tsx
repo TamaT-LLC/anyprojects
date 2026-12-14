@@ -939,12 +939,10 @@ export function App() {
     return !status || canDaemonAcceptNewTurns(status.phase);
   });
   const composerBlockedReason = createMemo(() =>
-    selectedThread()?.repoId && !repositories().some((repo) => repo.id === selectedThread()?.repoId)
-      ? "Reconnect this repository in Settings to continue."
-      : resolveComposerBlockedReason({
-          canSendPrompt: store.isCommandAllowed("SendPrompt"),
-          daemonAcceptsTurns: daemonAcceptsTurns(),
-        }),
+    resolveComposerBlockedReason({
+      canSendPrompt: store.isCommandAllowed("SendPrompt"),
+      daemonAcceptsTurns: daemonAcceptsTurns(),
+    }),
   );
   const canControlThread = createMemo(() => store.isCommandAllowed("SwitchEngine"));
   const projectSubscriptions = createMemo(() => {

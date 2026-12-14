@@ -65,6 +65,44 @@ test("比較中・実行中の作業先を変更せず、対象が異なる操�
   assert.equal((await command(detach)).t, "command.ack");
 });
 
+test("切断した Worker への送信は保存前に拒否し、別の対象で新しい作業を許可する", {
+  timeout: 5000,
+}, async (t) => {
+  const { command, snapshot } = await connect(t);
+  const { repoId } = DEFAULT_FIXTURE;
+  const create = { type: "CreateThread", threadId: "w", title: "W", repoId: "other" };
+  const attach = { type: "AttachRepository", repoId: "other", rootPath: "/other" };
+  assert.equal((await command(attach)).t, "command.ack");
+  assert.equal((await command(create)).t, "command.ack");
+  assert.equal((await command({ type: "DetachRepository", repoId: "other" })).t, "command.ack");
+  const prompt = { type: "SendPrompt", threadId: "w", text: "Run" };
+  const blocked = await command({ ...prompt, userMessageId: "blocked", turnId: "blocked-turn" });
+  assert.equal(blocked.t, "command.error");
+  assert.equal(blocked.code, "NOT_FOUND");
+  const state = await snapshot();
+  assert.equal(state.items.blocked, undefined);
+  assert.equal(state.turns["blocked-turn"], undefined);
+  assert.equal(state.threads.w.repoId, "other");
+  const arena = {
+    type: "StartArena",
+    sourceThreadId: "w",
+    prompt: "Compare",
+    engines: ["claude", "codex"],
+  };
+  assert.equal((await command(arena)).t, "command.error");
+  assert.equal((await command({ ...arena, repoId: null })).t, "command.error");
+  assert.equal((await command({ ...arena, repoId, fromSeq: 1 })).t, "command.error");
+  assert.equal((await command({ ...arena, repoId })).t, "command.ack");
+  const comparison = Object.values((await snapshot()).arenas).find(
+    (entry) => entry.sourceThreadId === "w",
+  );
+  assert.equal(comparison?.repoId, repoId);
+  assert.equal((await command({ ...create, threadId: "docs", repoId: null })).t, "command.ack");
+  assert.equal((await command({ ...prompt, threadId: "docs" })).t, "command.ack");
+  assert.equal((await command(attach)).t, "command.ack");
+  assert.equal((await command(prompt)).t, "command.ack");
+});
+
 test("通常の /btw は Workspace を選べるが、--from には Git が必要", {
   timeout: 5000,
 }, async (t) => {

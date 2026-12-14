@@ -124,6 +124,39 @@ export interface CommandQueueOptions {
   readonly getInflightMessagesForTurn?: InflightMessagesProvider;
 }
 
+/** 比較先だけを接続確認し、元の履歴は同じリポジトリで比較するときだけ引き継ぐ。 */
+export function resolveArenaTarget(
+  state: OrchestratorState,
+  payload: Extract<ClientCommandPayload, { type: "StartArena" }>,
+) {
+  const source = state.threads[payload.sourceThreadId];
+  if (!source || source.projectId !== payload.projectId) {
+    throw new OrchestratorError(
+      "NOT_FOUND",
+      `Source thread ${payload.sourceThreadId} not found in project ${payload.projectId}`,
+    );
+  }
+  const repo = selectRepository(
+    state,
+    payload.projectId,
+    payload.repoId === undefined ? source.repoId : payload.repoId,
+  );
+  if (!repo)
+    throw new OrchestratorError("INVALID_STATE", "Connect a repository to compare Git changes");
+  const sameRepo = source.repoId === undefined ? repo.isPrimary : source.repoId === repo.id;
+  if (payload.fromSeq !== undefined && !sameRepo) {
+    throw new OrchestratorError(
+      "INVALID_STATE",
+      "Historical comparisons must use the source repository",
+    );
+  }
+  const worktree = state.worktrees[source.id];
+  const sourceCommit = sameRepo
+    ? (source.latestCheckpointRef ?? (worktree?.repoId === repo.id ? worktree.baseCommit : ""))
+    : "";
+  return { repo, sourceCommit };
+}
+
 /**
  * Normalizes a UI/RPC ClientCommandPayload into a canonical server Command.
  */
@@ -379,26 +412,9 @@ export function normalizeClientCommand(
     }
 
     case "StartArena": {
-      const sourceThread = state.threads[payload.sourceThreadId];
-      const sourceWorktree = state.worktrees[payload.sourceThreadId];
-      const sourceRepoId = options?.skipHistoricalValidation
+      const target = options?.skipHistoricalValidation
         ? undefined
-        : selectRepository(state, payload.projectId, sourceThread?.repoId)?.id;
-      const repoId =
-        options?.skipHistoricalValidation || payload.repoId === undefined
-          ? sourceRepoId
-          : selectRepository(state, payload.projectId, payload.repoId)?.id;
-      const useSource = repoId !== undefined && repoId === sourceRepoId;
-      if (
-        !options?.skipHistoricalValidation &&
-        payload.fromSeq !== undefined &&
-        repoId !== sourceRepoId
-      ) {
-        throw new OrchestratorError(
-          "INVALID_STATE",
-          "Historical comparisons must use the source repository",
-        );
-      }
+        : resolveArenaTarget(state, payload);
       const rawBaseBranch = typeof payload.baseBranch === "string" ? payload.baseBranch.trim() : "";
       const normalizedBaseBranch =
         rawBaseBranch.length > 0 ? normalizeBranchName(rawBaseBranch) : "";
@@ -416,19 +432,14 @@ export function normalizeClientCommand(
                 payload.projectId,
                 payload.sourceThreadId,
                 payload.fromSeq,
-                repoId,
+                target?.repo.id,
               ) ?? "")
-          : useSource
-            ? (sourceThread?.latestCheckpointRef ??
-              (sourceWorktree?.repoId === repoId ? sourceWorktree?.baseCommit : undefined) ??
-              "")
-            : "";
+          : (target?.sourceCommit ?? "");
       if (
         !options?.skipHistoricalValidation &&
         payload.fromSeq !== undefined &&
         !hasExplicitBaseBranch &&
-        !baseCommit &&
-        repoId !== undefined
+        !baseCommit
       ) {
         throw new OrchestratorError(
           "INVALID_STATE",

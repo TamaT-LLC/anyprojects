@@ -51,7 +51,6 @@ import {
   hasThreadStartedExecution,
   isTurnActive,
   OrchestratorError,
-  selectRepository,
   threadRepository,
 } from "../orchestrator/state-machine.js";
 import {
@@ -67,7 +66,11 @@ import {
   type RehydrationReason,
 } from "../prompt/composer.js";
 import type { WsGateway } from "../ws/gateway.js";
-import type { CommandQueue, ExecutedCommandResult } from "./command-queue.js";
+import {
+  type CommandQueue,
+  type ExecutedCommandResult,
+  resolveArenaTarget,
+} from "./command-queue.js";
 import type { InboxScheduler } from "./inbox-scheduler.js";
 
 const execFileAsync = promisify(execFile);
@@ -1074,27 +1077,7 @@ export class SessionManager {
     }
 
     const state = this.commandQueue.getState();
-    const sourceThread = state.threads[payload.sourceThreadId];
-    if (!sourceThread || sourceThread.projectId !== payload.projectId) {
-      throw new OrchestratorError(
-        "NOT_FOUND",
-        `Source thread ${payload.sourceThreadId} not found in project ${payload.projectId}`,
-      );
-    }
-
-    const sourceRepo = threadRepository(state, sourceThread);
-    const repo =
-      payload.repoId === undefined
-        ? sourceRepo
-        : selectRepository(state, payload.projectId, payload.repoId);
-    if (!repo)
-      throw new OrchestratorError("INVALID_STATE", "Connect a repository to compare Git changes");
-    if (payload.fromSeq !== undefined && repo.id !== sourceRepo?.id) {
-      throw new OrchestratorError(
-        "INVALID_STATE",
-        "Historical comparisons must use the source repository",
-      );
-    }
+    const { repo, sourceCommit } = resolveArenaTarget(state, payload);
     const preGitSnapshotSeq = this.mainDb.readLatestSeq(payload.projectId);
     const preGitSharedContextState = this.mainDb.readSharedContextState(payload.projectId);
     const rawExplicitBranch =
@@ -1146,12 +1129,7 @@ export class SessionManager {
         baseCommit = resolved;
       }
     } else {
-      baseCommit =
-        sourceRepo?.id === repo.id
-          ? (sourceThread.latestCheckpointRef ??
-            state.worktrees[payload.sourceThreadId]?.baseCommit ??
-            "")
-          : "";
+      baseCommit = sourceCommit;
       if (baseCommit && repo && existsSync(repo.rootPath)) {
         baseCommit =
           (await runReadOnlyGit(repo.rootPath, [

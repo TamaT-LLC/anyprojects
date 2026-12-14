@@ -362,6 +362,37 @@ const starters = (hasProjectGoal: boolean) => [
   },
 ];
 
+/** 切断した Worker 自体への送信と、独立した新しい作業の開始を区別する。 */
+export function resolveDraftRepository(
+  thread: Pick<Thread, "id" | "repoId"> | undefined,
+  repositories: readonly Pick<ProjectRepository, "id" | "isPrimary">[],
+  selected: string | null | undefined,
+  text: string,
+) {
+  const parsed = parseSlashCommand(text);
+  const primary = repositories.find((repo) => repo.isPrimary)?.id;
+  const inherited = thread?.repoId === undefined ? primary : thread.repoId;
+  const repoId = selected === undefined ? inherited : selected;
+  const disconnected = !!thread?.repoId && !repositories.some((repo) => repo.id === thread.repoId);
+  const needsReconnect =
+    disconnected &&
+    (parsed.kind === "prompt" ||
+      parsed.kind === "fork" ||
+      (parsed.kind === "btw" && parsed.fromThreadId === thread.id));
+  const isArena =
+    parsed.kind === "arena" || (parsed.kind === "error" && parsed.command === "/arena");
+  const sideTask =
+    parsed.kind === "btw"
+      ? !parsed.fromThreadId
+      : parsed.kind === "error" &&
+        (parsed.command === "/btw" || parsed.command === "/ask") &&
+        !/\s--from(?:=|\s|$)/.test(text);
+  const showTarget = isArena
+    ? repositories.length > 0
+    : sideTask && (repositories.length > 0 || disconnected || !!repoId);
+  return { parsed, repoId, arenaRepoId: repoId ?? primary, isArena, showTarget, needsReconnect };
+}
+
 export function ChatTimeline(props: ChatTimelineProps) {
   const [comparing, setComparing] = createSignal(false);
   createEffect(
@@ -420,14 +451,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
     }
   };
   const [target, setTarget] = createSignal<string | null>();
-  const defaultRepo = () => props.repositories.find((r) => r.isPrimary)?.id;
-  const currentTarget = () => {
-    const selected = target();
-    if (selected !== undefined) return selected;
-    return props.thread?.repoId === undefined ? defaultRepo() : props.thread.repoId;
-  };
-  const arenaTarget = () => currentTarget() ?? defaultRepo();
-  const isArenaDraft = () => /^\s*\/arena(?:\s|$)/i.test(draft());
+  const draftRepository = createMemo(() =>
+    resolveDraftRepository(props.thread, props.repositories, target(), draft()),
+  );
   const [slashError, setSlashError] = createSignal<string | null>(null);
   const [showModelOptions, setShowModelOptions] = createSignal(false);
   const [localModelDraftsByKey, setLocalModelDraftsByKey] = createSignal<
@@ -640,8 +666,12 @@ export function ChatTimeline(props: ChatTimelineProps) {
   };
 
   const canControlThread = () => props.canControlThread !== false;
-  const composerBlockedReason = () => props.composerBlockedReason ?? null;
-  const isComposerBlocked = () => composerBlockedReason() !== null;
+  const isComposerBlocked = () => props.composerBlockedReason != null;
+  const submissionBlockedReason = () =>
+    props.composerBlockedReason ??
+    (draftRepository().needsReconnect
+      ? "Reconnect this repository in Settings to continue this worker, or use /btw or /ask to start a new task."
+      : null);
 
   const handleScroll = () => {
     if (!scrollContainer) {
@@ -668,10 +698,10 @@ export function ChatTimeline(props: ChatTimelineProps) {
 
   const submitPrompt = () => {
     const text = draft().trim();
-    if (!text || !props.thread || !props.isConnected || isComposerBlocked()) {
+    if (!text || !props.thread || !props.isConnected || submissionBlockedReason()) {
       return;
     }
-    const parsed = parseSlashCommand(text);
+    const { parsed, repoId } = draftRepository();
     if (parsed.kind === "error") {
       setSlashError(parsed.message);
       return;
@@ -680,16 +710,12 @@ export function ChatTimeline(props: ChatTimelineProps) {
 
     switch (parsed.kind) {
       case "btw":
-        if (
-          !parsed.fromThreadId &&
-          currentTarget() &&
-          !props.repositories.some((r) => r.id === currentTarget())
-        ) {
+        if (!parsed.fromThreadId && repoId && !props.repositories.some((r) => r.id === repoId)) {
           setSlashError("Choose a connected repository or Workspace.");
           return;
         }
         props.onBtwRequested({
-          ...(!parsed.fromThreadId ? { repoId: currentTarget() ?? null } : {}),
+          ...(!parsed.fromThreadId ? { repoId: repoId ?? null } : {}),
           prompt: parsed.prompt,
           readOnly: parsed.readOnly,
           ...(parsed.engine !== undefined ? { engine: parsed.engine } : {}),
@@ -704,7 +730,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
         break;
       case "arena": {
         if (props.startingComparison) return;
-        const repoId = arenaTarget();
+        const repoId = draftRepository().arenaRepoId;
         if (!repoId || !props.repositories.some((r) => r.id === repoId)) {
           setSlashError("Connect a repository in Settings to compare changes.");
           return;
@@ -1254,7 +1280,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
             class="mx-auto max-w-3xl"
             hidden={!canControlThread()}
           >
-            <Show when={composerBlockedReason()}>
+            <Show when={submissionBlockedReason()}>
               {(reason) => (
                 <div
                   role="note"
@@ -1277,22 +1303,21 @@ export function ChatTimeline(props: ChatTimelineProps) {
             </Show>
           </div>
 
-          <Show
-            when={
-              canControlThread() &&
-              ((props.repositories.length > 0 && isArenaDraft()) ||
-                ((props.repositories.length > 0 || !!target()) &&
-                  /^\s*\/(?:btw|ask)(?:\s|$)/i.test(draft()) &&
-                  !/\s--from(?:=|\s)/.test(draft())))
-            }
-          >
+          <Show when={canControlThread() && draftRepository().showTarget}>
             <div class="mb-2">
               <RepositorySelect
                 label="Task target"
                 repositories={props.repositories}
-                value={isArenaDraft() ? arenaTarget() : currentTarget()}
-                gitOnly={isArenaDraft()}
-                onChange={setTarget}
+                value={
+                  draftRepository().isArena
+                    ? draftRepository().arenaRepoId
+                    : draftRepository().repoId
+                }
+                gitOnly={draftRepository().isArena}
+                onChange={(repoId) => {
+                  setTarget(repoId);
+                  setSlashError(null);
+                }}
               />
             </div>
           </Show>
@@ -1439,7 +1464,10 @@ export function ChatTimeline(props: ChatTimelineProps) {
                   aria-label="Send"
                   title="Send (Enter) · New line (Shift + Enter)"
                   disabled={
-                    !props.thread || !props.isConnected || isComposerBlocked() || !draft().trim()
+                    !props.thread ||
+                    !props.isConnected ||
+                    !!submissionBlockedReason() ||
+                    !draft().trim()
                   }
                   onClick={submitPrompt}
                 >
@@ -1453,7 +1481,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
             <CompareDialog
               draft={draft()}
               repositories={props.repositories}
-              initialRepoId={arenaTarget()}
+              initialRepoId={draftRepository().arenaRepoId}
               onClose={() => setComparing(false)}
               circuits={props.engineCircuits}
               now={props.circuitNowMs}

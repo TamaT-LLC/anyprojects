@@ -1253,11 +1253,14 @@ export async function startHarnessServer(options = {}) {
       return;
     }
 
-    const rejectRepository = (message = "Choose a connected repository in this project.") =>
+    const rejectRepository = (
+      message = "Choose a connected repository in this project.",
+      code = "INVALID_STATE",
+    ) =>
       safeSend(ws, {
         t: "command.error",
         commandId,
-        code: "INVALID_STATE",
+        code,
         message,
       });
     switch (payload.type) {
@@ -1524,6 +1527,16 @@ export async function startHarnessServer(options = {}) {
             message: "Valid threadId and non-empty prompt text are required.",
           });
           return;
+        }
+        if (
+          thread.role === "worker" &&
+          thread.repoId != null &&
+          !workerRepository(thread.projectId, thread.repoId)
+        ) {
+          return rejectRepository(
+            "Repository is not connected to this project. Reconnect it before continuing.",
+            "NOT_FOUND",
+          );
         }
 
         const turnId =
@@ -2478,9 +2491,15 @@ export async function startHarnessServer(options = {}) {
         const ops = [];
         const targetArenaRepo = workerRepository(
           project.id,
-          payload.repoId ?? resolvedSourceThread.repoId,
+          payload.repoId === undefined ? resolvedSourceThread.repoId : payload.repoId,
         );
         if (!targetArenaRepo) return rejectRepository();
+        if (
+          payload.fromSeq !== undefined &&
+          workerRepository(project.id, resolvedSourceThread.repoId)?.id !== targetArenaRepo.id
+        ) {
+          return rejectRepository("Historical comparisons must use the source repository");
+        }
         const { id: arenaRepoId, rootPath: arenaRepoRoot } = targetArenaRepo;
         const rawPayloadBaseBranch =
           typeof payload.baseBranch === "string"

@@ -1069,6 +1069,36 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
         userMessageId: "blocked",
       }),
     ).rejects.toThrow(/not connected/);
+
+    // 元の Worker は切断したまま、新しく選んだリポジトリの履歴だけで比較する。
+    await send({ type: "AttachRepository", projectId, repoId: "other", rootPath: first });
+    const compare = {
+      type: "StartArena",
+      projectId,
+      sourceThreadId: "dev",
+      title: "Compare from a disconnected worker",
+      prompt: "Compare",
+      engines: ["claude", "codex"],
+    } as const;
+    const manager = server.sessionManager;
+    await expect(manager.startArena("implicit", compare)).rejects.toThrow(/not connected/);
+    await expect(
+      manager.startArena("historical", { ...compare, repoId: "other", fromSeq: 1 }),
+    ).rejects.toThrow(/source repository/);
+    const started = await manager.startArena("explicit", { ...compare, repoId: "other" });
+    const tip = execFileSync("git", ["-C", first, "rev-parse", "main"], {
+      encoding: "utf8",
+    }).trim();
+    const [arena] = Object.values(started.state.arenas);
+    expect(arena).toMatchObject({ repoId: "other", baseCommit: tip });
+    if (!arena) throw new Error("Arena が作成されていません");
+    expect(arena.workerThreadIds).toHaveLength(2);
+    for (const id of arena.workerThreadIds) {
+      await expect
+        .poll(() => server.mainDb.getThreadWorktree(id), { timeout: 8000 })
+        .toMatchObject({ repoId: "other", baseCommit: tip });
+    }
+    expect(server.commandQueue.getState().threads.dev?.repoId).toBe("two");
   }, 30000);
 
   it("enforces Coordinator 4-layer defense: detached coordinator-ro auto-revert, mechanical deny, wall-clock budget, and Worker permission scoping", async () => {
