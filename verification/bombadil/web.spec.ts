@@ -30,6 +30,7 @@ type PageSnapshot = {
   readonly filedChatMatches: boolean;
   readonly startingFirstChat: boolean;
   readonly chatRowsUnique: boolean;
+  readonly libraryActionsValid: boolean;
   readonly accessiblePanels: boolean;
   readonly canCloseDetails: boolean;
   readonly hasProjectDialog: boolean;
@@ -155,6 +156,20 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   const chatRowsUnique =
     new Set(chatIds).size === chatIds.length &&
     !doc.querySelector('section[aria-label="Workers"] [data-chat-item]');
+
+  const libraryActionsValid =
+    !doc.querySelector('section[aria-label="Workers"] .ap-chat-menu') &&
+    Array.from(doc.querySelectorAll("dialog[open]")).every((dialog) => {
+      if (dialog.querySelector("h2")?.textContent !== "Move project to trash?") return true;
+      const choices = 'input[type="radio"][name="chats"]';
+      const description = dialog.querySelector(".ap-library-explainer")?.textContent ?? "";
+      return (
+        dialog.querySelectorAll(choices).length === 2 &&
+        dialog.querySelectorAll(`${choices}:checked`).length === 1 &&
+        description.includes("30 days") &&
+        description.includes("Git repositories, worktrees and local files stay on disk.")
+      );
+    });
 
   const engineSelect = doc.querySelector("main .ap-model-trigger");
   const selectedEngine = engineSelect?.getAttribute("data-engine") ?? "";
@@ -494,6 +509,7 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     filedChatMatches,
     startingFirstChat: !hasActiveProject && !filed && (composingChat || soloChat),
     chatRowsUnique,
+    libraryActionsValid,
     accessiblePanels,
     canCloseDetails,
     hasProjectDialog,
@@ -1542,6 +1558,7 @@ export const streamingTurnConverges = always(
 export const chatsAreUniqueAndSeparateFromWorkers = always(
   () => pageSnapshot.current.chatRowsUnique,
 );
+export const libraryActionsAreSafe = always(() => pageSnapshot.current.libraryActionsValid);
 export const exercisesUnfiledChat = eventually(
   () =>
     pageSnapshot.current.soloChat &&

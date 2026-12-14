@@ -5,7 +5,7 @@ import type {
   OutboxEffect,
   ProjectionOp,
 } from "@anyprojects/contracts";
-import { CHAT_SCOPE } from "@anyprojects/contracts";
+import { CHAT_SCOPE, isHidden } from "@anyprojects/contracts";
 import { ulid } from "ulid";
 import { migrateChatThreads } from "../db/chat-migration.js";
 import type { EventSink, EventSinkCommitResult } from "../db/event-sink.js";
@@ -194,6 +194,7 @@ export function normalizeClientCommand(
       };
     }
     case "MoveChat":
+    case "ManageLibraryItem":
       return payload;
     case "CreateProject": {
       return {
@@ -655,6 +656,7 @@ export class CommandQueue {
   private rejectingExternal = false;
   private readonly listeners = new Set<CommandCommittedListener>();
   private readonly adoptingThreads = new Set<string>();
+  private readonly activeProjectOperations = new Map<string, number>();
   private readonly reservedCommandIds = new Map<
     string,
     { readonly commandType: ReservableCommandType; readonly targetKey: string }
@@ -778,7 +780,39 @@ export class CommandQueue {
     return nextPromise;
   }
 
+  /** キューへの記録より先に始まる Git 操作や、Coordinator の送信待ちも非表示の判定に含める。 */
+  async withProjectOperation<T>(projectId: string, run: () => Promise<T>): Promise<T> {
+    if (isHidden(this.state.projects[projectId]))
+      throw new OrchestratorError("INVALID_STATE", "Restore this project before continuing.");
+    this.activeProjectOperations.set(
+      projectId,
+      (this.activeProjectOperations.get(projectId) ?? 0) + 1,
+    );
+    try {
+      return await run();
+    } finally {
+      const count = this.activeProjectOperations.get(projectId) ?? 0;
+      if (count > 1) this.activeProjectOperations.set(projectId, count - 1);
+      else this.activeProjectOperations.delete(projectId);
+    }
+  }
+
   private assertNoConflictingOperations(command: Command, state: OrchestratorState): void {
+    if (
+      command.type === "ManageLibraryItem" &&
+      command.target?.kind === "project" &&
+      (command.action?.kind === "archive" || command.action?.kind === "trash") &&
+      (this.activeProjectOperations.has(command.projectId) ||
+        this.mainDb.hasPendingProjectWork(command.projectId) ||
+        Array.from(this.adoptingThreads).some(
+          (id) => state.threads[id]?.projectId === command.projectId,
+        ))
+    ) {
+      throw new OrchestratorError(
+        "THREAD_BUSY",
+        "Wait for pending project operations to finish first.",
+      );
+    }
     if (
       command.type === "DetachRepository" &&
       this.mainDb.hasPendingWorktreeChange(command.projectId, command.repoId)

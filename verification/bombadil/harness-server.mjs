@@ -6,6 +6,11 @@ import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
 import { ArenaPreviewSession } from "../../apps/server/src/ws/arena-preview.ts";
 import { CHAT_SCOPE, chatTitle, newConversation } from "../../packages/contracts/src/domain.ts";
+import {
+  isHidden,
+  isTrashExpired,
+  LIBRARY_NAME_MAX_LENGTH,
+} from "../../packages/contracts/src/library.ts";
 
 // Only the two checked-in sample pages are reachable. No path comes from a WS frame.
 const SAMPLE_DIR = fileURLToPath(new URL("./fixtures/arena/", import.meta.url));
@@ -1020,6 +1025,7 @@ export async function startHarnessServer(options = {}) {
 
   function threadSummary(thread) {
     return {
+      library: thread.library,
       id: thread.id,
       projectId: thread.projectId,
       role: thread.role,
@@ -1038,18 +1044,47 @@ export async function startHarnessServer(options = {}) {
   }
 
   function buildSnapshot(projectId, authContext = LOCAL_AUTH_CONTEXT) {
-    const targetProjectId =
+    const requested =
       projectId === CHAT_SCOPE || (projectId && state.projects[projectId])
         ? projectId
         : state.activeProjectId;
+    const targetProjectId = isHidden(state.projects[requested]) ? CHAT_SCOPE : requested;
     const scoped = (records, accept) =>
       Object.fromEntries(Object.entries(records).filter(([key, val]) => accept(val, key)));
     const inProject = (row) => row.projectId === targetProjectId;
-    const threads = scoped(state.threads, inProject);
+    const threads = scoped(state.threads, (thread) => inProject(thread) && !isHidden(thread));
+    const libraryItems = [];
+    for (const project of Object.values(state.projects)) {
+      if (isHidden(project) && !isTrashExpired(project.library, Date.now())) {
+        libraryItems.push({
+          target: { kind: "project" },
+          projectId: project.id,
+          name: project.name,
+          library: project.library,
+        });
+      }
+    }
+    for (const chat of Object.values(state.threads)) {
+      if (
+        isHidden(chat) &&
+        !isHidden(state.projects[chat.projectId]) &&
+        !isTrashExpired(chat.library, Date.now())
+      ) {
+        libraryItems.push({
+          target: { kind: "chat", threadId: chat.id },
+          projectId: chat.projectId,
+          name: chat.title,
+          library: chat.library,
+        });
+      }
+    }
+    libraryItems.sort((a, b) => b.library.changedAt - a.library.changedAt);
     const inThread = (row) => !!threads[row.threadId];
     const byThread = (_, id) => !!threads[id];
     const threadSummaries = Object.fromEntries(
-      Object.values(state.threads).map((thread) => [thread.id, threadSummary(thread)]),
+      Object.values(state.threads)
+        .filter((thread) => !isHidden(thread) && !isHidden(state.projects[thread.projectId]))
+        .map((thread) => [thread.id, threadSummary(thread)]),
     );
     const projectSubscriptions = {};
     for (const [id, sub] of Object.entries(state.subscriptions)) {
@@ -1060,11 +1095,13 @@ export async function startHarnessServer(options = {}) {
     const snapshotDaemonStatus = syncDaemonStatusSnapshot();
     return {
       t: "snapshot",
+      ...(targetProjectId !== requested ? { redirectedFrom: requested } : {}),
       epoch: state.epoch,
       seq: state.seq,
       state: {
         projectId: targetProjectId,
-        projects: state.projects,
+        projects: scoped(state.projects, (project) => !isHidden(project)),
+        libraryItems,
         repositories: scoped(state.repositories, inProject),
         threads,
         threadSummaries,
@@ -1268,7 +1305,12 @@ export async function startHarnessServer(options = {}) {
 
   function canReadMessage(ws, item) {
     const thread = state.threads[item?.threadId];
-    return !!thread && thread.projectId === subscriptionsBySocket.get(ws);
+    return (
+      !!thread &&
+      !isHidden(thread) &&
+      !isHidden(state.projects[thread.projectId]) &&
+      thread.projectId === subscriptionsBySocket.get(ws)
+    );
   }
 
   function broadcastStream(mid, off, text) {
@@ -1345,6 +1387,20 @@ export async function startHarnessServer(options = {}) {
     );
   }
 
+  function refreshWorkspace(ws, commandId) {
+    state.seq += 1;
+    for (const client of subscribedClients) {
+      const frame = buildSnapshot(
+        subscriptionsBySocket.get(client),
+        clientAuthContexts.get(client),
+      );
+      if (frame.redirectedFrom) clearPreview(client);
+      subscriptionsBySocket.set(client, frame.state.projectId);
+      safeSend(client, frame);
+    }
+    safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
+  }
+
   function handleCommand(ws, commandId, payload) {
     if (!payload || typeof payload !== "object" || typeof payload.type !== "string") {
       safeSend(ws, {
@@ -1397,7 +1453,69 @@ export async function startHarnessServer(options = {}) {
         code,
         message,
       });
+    const parent = state.projects[payload.projectId];
+    if (
+      payload.type !== "ManageLibraryItem" &&
+      (isHidden(parent) || isHidden(state.threads[payload.threadId]))
+    )
+      return rejectRepository("Restore this item first.");
     switch (payload.type) {
+      case "ManageLibraryItem": {
+        const { projectId, target, action, expectedVersion } = payload;
+        const project = target?.kind === "project";
+        const item = project ? parent : state.threads[target?.threadId];
+        if (
+          !item ||
+          (!project &&
+            (target?.kind !== "chat" ||
+              item.role !== "chat" ||
+              item.projectId !== projectId ||
+              isHidden(parent))) ||
+          (item.library && isTrashExpired(item.library, now))
+        )
+          return rejectRepository("Item unavailable", "NOT_FOUND");
+        if (expectedVersion !== (item.library?.version ?? 0))
+          return rejectRepository("Item changed", "VERSION_CONFLICT");
+        if (action?.kind === "restore") {
+          if (!isHidden(item)) return rejectRepository("Already visible");
+        } else if (
+          isHidden(item) &&
+          !(action?.kind === "trash" && item.library.status === "archived")
+        ) {
+          return rejectRepository("Restore first");
+        } else if (action?.kind === "rename") {
+          const name = action.name?.trim();
+          if (!name || name.length > LIBRARY_NAME_MAX_LENGTH || /[\r\n]/.test(name))
+            return rejectRepository("Invalid name");
+          item[project ? "name" : "title"] = name;
+        } else if (action?.kind === "archive" || action?.kind === "trash") {
+          const affected = project
+            ? Object.values(state.threads).filter((t) => t.projectId === projectId)
+            : [item];
+          if (affected.some(isBusy)) return rejectRepository("Item busy", "THREAD_BUSY");
+          if (project && action.kind === "trash") {
+            if (!["keep", "trash"].includes(action.chats))
+              return rejectRepository("Choose what to do with chats");
+            if (action.chats === "keep") {
+              for (const chat of affected) {
+                if (chat.role !== "chat") continue;
+                chat.projectId = CHAT_SCOPE;
+                chat.revision += 1;
+                chat.updatedAt = now;
+              }
+            }
+          }
+        } else return rejectRepository("Invalid action");
+        item.updatedAt = now;
+        if (!project) item.revision += 1;
+        item.library = {
+          status:
+            action.kind === "archive" ? "archived" : action.kind === "trash" ? "trashed" : "active",
+          version: expectedVersion + 1,
+          changedAt: now,
+        };
+        return refreshWorkspace(ws, commandId);
+      }
       case "AttachRepository":
       case "SetPrimaryRepository":
       case "DetachRepository": {
@@ -1709,7 +1827,10 @@ export async function startHarnessServer(options = {}) {
           state.timeline[target.primaryThreadId] = [];
           counters.projects_created += 1;
         }
-        if (projectId !== CHAT_SCOPE && !state.projects[projectId])
+        if (
+          projectId !== CHAT_SCOPE &&
+          (!state.projects[projectId] || isHidden(state.projects[projectId]))
+        )
           return rejectRepository("No project", "NOT_FOUND");
         state.threads[thread.id] = {
           ...thread,
@@ -1717,16 +1838,8 @@ export async function startHarnessServer(options = {}) {
           revision: thread.revision + 1,
           updatedAt: now,
         };
-        state.seq += 1;
         counters.chats_moved += 1;
-        for (const client of subscribedClients) {
-          safeSend(
-            client,
-            buildSnapshot(subscriptionsBySocket.get(client), clientAuthContexts.get(client)),
-          );
-        }
-        safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
-        return;
+        return refreshWorkspace(ws, commandId);
       }
       case "StartChat":
       case "SendPrompt": {
@@ -3659,7 +3772,12 @@ export async function startHarnessServer(options = {}) {
             (authContext.mode !== "local" && authContext.scope !== "full")
           )
             return;
-          if (frame.threadId && state.threads[frame.threadId]?.projectId !== projectId) return;
+          if (
+            frame.threadId &&
+            (isHidden(state.threads[frame.threadId]) ||
+              state.threads[frame.threadId]?.projectId !== subscriptionsBySocket.get(ws))
+          )
+            return;
           if (!VALID_ENGINES.has(frame.engine)) return;
           const catalog = options.modelCatalog ?? {
             codex: {
@@ -3692,7 +3810,7 @@ export async function startHarnessServer(options = {}) {
           const { arenaId, requestId } = frame;
           const arena = state.arenas[arenaId];
           const candidates =
-            arena?.projectId === projectId &&
+            arena?.projectId === subscriptionsBySocket.get(ws) &&
             arenaId === DEFAULT_FIXTURE.seedArenaId &&
             arena?.status === "ready"
               ? [DEFAULT_FIXTURE.seedArenaClaudeId, DEFAULT_FIXTURE.seedArenaCodexId].map(

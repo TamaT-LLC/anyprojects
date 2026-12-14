@@ -40,7 +40,7 @@ Node.js でラッパーを書くと1プロセスあたり数十 MB のオーバ�
 ### 1.3 起動時リカバリの厳格な7ステップ
 1. `flock(server.lock, LOCK_EX | LOCK_NB)` を取得。取得失敗時は既に別インスタンスが稼働中とみなして即 exit する。
 2. **Reaper 実行**では、`processes` テーブルの `(pid, pgid, start_time)` を OS のプロセステーブルと照合し、一致した残存グループを回収する。環境変数による追加の走査では、自分と同じ `ANYPROJECTS_PROCESS_SCOPE` と有効な `ANYPROJECTS_THREAD_ID` を持つプロセスに限定し、終了シグナルを送る直前にも PID、グループ、開始時刻を再確認する。旧版で起動したプロセスは、スレッド ID だけでは所有者を特定できないため、DB の記録と照合できるものだけを回収する。
-3. **Git ロック清掃**: 管理下リポジトリ・worktree に対して `git worktree prune` を実行し、稼働プロセス不在の stale な `index.lock`（管理下 worktree 内のみ）を除去する。
+3. **Git ロック清掃**では、表示中のプロジェクトに接続されたリポジトリで `git worktree prune` を実行し、管理下の作業ツリーで稼働プロセスのない古い `index.lock` を除去する。アーカイブ済みとゴミ箱内のプロジェクトは対象から外し、復元後の次の起動から再開する。
 4. **中断ターンの確定**: `turns.status IN ('dispatched', 'streaming')` のターンは**絶対に再送せず**、`TurnInterrupted` イベントを発行する。`journal.db` に残っていた途中テキストは `MessageInterrupted` イベントとして `main.db` に昇格コミットし、`journal.db` を空にする。
 5. **未決 Permission の失効**: `permissions.status = 'pending'` をすべて `PermissionExpired` に遷移させる。
 6. **Crash-Loop Safe Mode 判定**: 直近5分以内に3回以上異常終了していた場合は **Safe Mode** で起動し、Outbox ワーカーと Subscriptions の自動実行を停止して UI に警告バナーを出す（自律ループによるクォータ焼失防止）。通常時は `idempotency_class = 'idempotent'` の未完了 Outbox のみ再開する。
@@ -82,6 +82,13 @@ Node.js でラッパーを書くと1プロセスあたり数十 MB のオーバ�
 - `StartChat` は `ThreadCreated` と最初の通常ターン、発話、Outbox、コマンドの受領記録を同じトランザクションに保存する。プロンプト配送は従来どおり最大1回。
 - `MoveChat` は移動元とリビジョン、実行状態を検証する。新規作成が必要なら `ProjectCreated` を先に記録し、移動元の `ChatLeft` と移動先の `ChatMoved` を一緒に確定する。スレッド ID と過去のイベントは保持する。所属変更を含む全体の再構築では全購読先のイベントを `seq` 順に再生する。移動時に旧セッションを失効させ、Project を離れるときは次のタイムライン番号を `chat_context_start` として保存する。
 - 旧 DB では起動時のロック取得と中断処理後に `threads` を再構築し、外部キーを検証してから確定する。履歴のある旧 Coordinator は `MainChatMigrated` で同じ ID の Chat に移行する。管理用の Coordinator を作成し、Inbox、作業ツリー、脇道タスク、予約済みの起動先を引き継ぐ。既存の分岐は元の会話 ID と履歴の上限を保持する。空の Coordinator はそのまま残す。旧 Project の作業ファイルやリポジトリをチャットの専用フォルダへ複製しない。
+
+#### チャットとプロジェクトの表示状態
+
+- `ManageLibraryItem` は対象の種別と所属、操作、`expectedVersion` を検証し、`LibraryItemChanged` を記録する。名前・状態・変更時刻・版を同じトランザクションで更新する。既存の行は `active`、版 0 から始める。`threads.status` は実行状態のまま保つ。
+- プロジェクトの削除で `chats: "keep"` を選んだときは、対象のチャットごとに `ChatLeft` と `ChatMoved` を同じコミットに含める。`chats: "trash"` とアーカイブでは所属を変えず、親の状態で表示を制御する。復元するときは対象を `active` に戻す。
+- ゴミ箱の期限はサーバー時刻で `library_changed_at + 30 × 24時間` とする。期限以降の一覧表示と復元を拒否する。論理削除のためイベントログと投影を保持する。リポジトリの登録や Git の参照を変更せず、作業ツリーを削除する Outbox も生成しない。
+- 非表示にする前に実行中のターン、承認・引き継ぎ待ち、Worker の起動待ち、進行中の作業ツリー操作を確認する。非表示の間は対象のセッションを閉じ、リマインダー、Inbox の自律起動、外部イベント購読を休止する。
 
 #### Project とリポジトリの対応
 
@@ -151,7 +158,10 @@ CREATE TABLE projects (
   routing_preset TEXT NOT NULL DEFAULT 'balanced',
   require_independent_review INTEGER NOT NULL DEFAULT 1,
   created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  library_status TEXT NOT NULL DEFAULT 'active' CHECK (library_status IN ('active','archived','trashed')),
+  library_changed_at INTEGER NOT NULL DEFAULT 0,
+  library_version INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE project_repositories (
@@ -198,6 +208,9 @@ CREATE TABLE threads (
   revision INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
+  library_status TEXT NOT NULL DEFAULT 'active' CHECK (library_status IN ('active','archived','trashed')),
+  library_changed_at INTEGER NOT NULL DEFAULT 0,
+  library_version INTEGER NOT NULL DEFAULT 0,
   CHECK (role = 'chat' OR project_id IS NOT NULL)
 );
 

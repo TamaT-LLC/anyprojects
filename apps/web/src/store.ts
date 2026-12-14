@@ -9,6 +9,8 @@ import {
   type FailoverSuggestion,
   type IssuedDeviceToken,
   isCommandAllowedForAuthContext,
+  isTrashExpired,
+  type LibraryItem,
   LOCAL_AUTH_CONTEXT,
   type MessageItem,
   type PairedDeviceRecord,
@@ -36,6 +38,7 @@ import {
   type ThreadDiffPayload,
   type ThreadWorktreeInfo,
   type TimelineItem,
+  TRASH_RETENTION_MS,
   type Turn,
   type WorkspaceProjectionSnapshot,
 } from "@anyprojects/contracts";
@@ -65,7 +68,9 @@ export interface PendingCommandEntry {
 
 // 切断時に必ず解放するため、ここに残るチャット操作は現在の接続で送信したもの。
 export function isPendingChatCommand(entry: PendingCommandEntry): boolean {
-  return entry.type === "StartChat" || entry.type === "MoveChat";
+  return (
+    entry.type === "StartChat" || entry.type === "MoveChat" || entry.type === "ManageLibraryItem"
+  );
 }
 
 export interface CommandErrorNotice {
@@ -93,6 +98,7 @@ export interface WorkspaceStoreState {
   repositories: Record<string, ProjectRepository>;
   threads: Record<string, Thread>;
   threadSummaries: Record<string, ProjectThreadSummary>;
+  libraryItems: LibraryItem[];
   turns: Record<string, Turn>;
   permissions: Record<string, Permission>;
   timeline: Record<string, string[]>;
@@ -419,6 +425,7 @@ function createInitialState(): WorkspaceStoreState {
     repositories: {},
     threads: {},
     threadSummaries: {},
+    libraryItems: [],
     turns: {},
     permissions: {},
     timeline: {},
@@ -485,6 +492,27 @@ export function createWorkspaceStore(
     });
 
   const now = env.now ?? (() => Date.now());
+  let trashExpiryTimer: ReturnType<typeof globalThis.setTimeout> | undefined;
+
+  function replaceLibraryItems(items: readonly LibraryItem[]): void {
+    globalThis.clearTimeout(trashExpiryTimer);
+    const current = now();
+    const visible = items.filter((item) => !isTrashExpired(item.library, current));
+    setState("libraryItems", visible);
+    let nextExpiry = Number.POSITIVE_INFINITY;
+    for (const { library } of visible) {
+      if (library.status === "trashed")
+        nextExpiry = Math.min(nextExpiry, library.changedAt + TRASH_RETENTION_MS);
+    }
+    if (!Number.isFinite(nextExpiry)) return;
+    // 30 日はタイマーの最大遅延を超える。期限までは分割し、復元可否はサーバーも検証する。
+    trashExpiryTimer = globalThis.setTimeout(
+      () => replaceLibraryItems(visible),
+      Math.min(nextExpiry - current, 2_147_483_647),
+    );
+    if (typeof trashExpiryTimer === "object") trashExpiryTimer.unref?.();
+  }
+
   const [circuitNowMs, setCircuitNowMs] = createSignal<number>(now());
   let circuitCooldownTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
 
@@ -558,6 +586,7 @@ export function createWorkspaceStore(
     return {
       id: thread.id,
       projectId: thread.projectId,
+      ...(thread.library ? { library: thread.library } : {}),
       role: thread.role,
       origin: thread.origin,
       title: thread.title,
@@ -1077,9 +1106,10 @@ export function createWorkspaceStore(
     const nextArenas = cloneArenasRecord(snap.arenas);
     const nextEngineCircuits = cloneEngineCircuits(snap.engineCircuits);
     const nextFailoverSuggestions = cloneFailoverSuggestions(snap.failoverSuggestions);
-    const nextThreadSummaries: Record<string, ProjectThreadSummary> = snap.threadSummaries
-      ? cloneRecordValues(snap.threadSummaries)
-      : cloneRecordValues(state.threadSummaries);
+    // 整理後の一覧を古いサマリーで埋め戻さない。旧サーバーだけは差分を引き継ぐ。
+    const nextThreadSummaries = cloneRecordValues<ProjectThreadSummary>(
+      snap.threadSummaries ?? (snap.libraryItems ? {} : state.threadSummaries),
+    );
     for (const thread of Object.values(nextThreads)) {
       nextThreadSummaries[thread.id] = buildThreadSummaryFromState(
         thread,
@@ -1142,7 +1172,20 @@ export function createWorkspaceStore(
       }
     }
     // 他端末の初回送信・所属変更や再接続で書きかけのチャットを選択し直さない。
-    const composing = state.composingChat && state.projectId === snap.projectId;
+    const selected = state.selectedThreadId;
+    const chatHidden =
+      !!selected &&
+      snap.libraryItems !== undefined &&
+      state.loadedProjectId === snap.projectId &&
+      state.threads[selected]?.role === "chat" &&
+      !nextThreadSummaries[selected];
+    const composing =
+      (state.composingChat && state.projectId === snap.projectId) ||
+      (frame.redirectedFrom ? !selected || !nextThreads[selected] : chatHidden);
+    if (composing && (chatHidden || frame.redirectedFrom)) {
+      pendingThreadSelection = null;
+      lastSelectedThreadByProject.delete(state.projectId);
+    }
     const nextSelectedThread = composing
       ? null
       : pickDefaultThreadId(snap.projectId, nextThreads, requestedThread);
@@ -1174,6 +1217,7 @@ export function createWorkspaceStore(
       setState("repositories", reconcile(nextRepositories, reconcileOpts));
       setState("threads", reconcile(nextThreads, reconcileOpts));
       setState("threadSummaries", reconcile(nextThreadSummaries, reconcileOpts));
+      replaceLibraryItems(snap.libraryItems ?? []);
       setState("turns", reconcile(nextTurns, reconcileOpts));
       setState("permissions", reconcile(nextPermissions, reconcileOpts));
       setState("timeline", reconcile(nextTimeline, reconcileOpts));
@@ -1456,7 +1500,7 @@ export function createWorkspaceStore(
         onCommandError(frame);
         break;
       case "threadSummaries":
-        applyThreadSummaries(frame.summaries, frame.projects);
+        applyThreadSummaries(frame.summaries, frame.projects, frame.libraryItems);
         break;
       case "system":
         onSystemEvent(frame.event);
@@ -1470,8 +1514,15 @@ export function createWorkspaceStore(
   function applyThreadSummaries(
     summaries: readonly ProjectThreadSummary[],
     projects?: readonly Project[],
+    libraryItems?: readonly LibraryItem[],
   ): void {
     batch(() => {
+      if (libraryItems !== undefined) {
+        setState("projects", reconcile(Object.fromEntries((projects ?? []).map((p) => [p.id, p]))));
+        setState("threadSummaries", reconcile(Object.fromEntries(summaries.map((t) => [t.id, t]))));
+        replaceLibraryItems(libraryItems);
+        return;
+      }
       if (projects) {
         for (const project of projects) {
           setState("projects", project.id, reconcile(project, { merge: true }));
@@ -1598,6 +1649,7 @@ export function createWorkspaceStore(
   function dispose(): void {
     clearHiddenBuffer();
     clearCircuitCooldownTimer();
+    globalThis.clearTimeout(trashExpiryTimer);
   }
 
   return {

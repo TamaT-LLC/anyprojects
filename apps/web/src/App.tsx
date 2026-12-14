@@ -221,7 +221,7 @@ export function App() {
         readonly previous: ReadonlySet<string>;
       }
     | {
-        readonly kind: "repository";
+        readonly kind: "repository" | "library";
         readonly settle: (error?: string) => void;
       }
     | {
@@ -322,6 +322,12 @@ export function App() {
           panels.close();
           store.selectProjectThread(settlement.projectId, settlement.threadId);
         }
+        return;
+      }
+      if (settlement.kind === "library") {
+        const error = store.state.lastError;
+        settlement.settle(ok ? undefined : (error?.message ?? "Could not update this item."));
+        if (!ok && error?.commandId === commandId) store.clearError();
         return;
       }
       if (settlement.kind === "repository") {
@@ -1796,6 +1802,15 @@ export function App() {
           modelHistory={modelHistory}
           onNewChat={handleNewChat}
           onMoveChat={requestMove}
+          libraryItems={store.state.libraryItems}
+          onManage={(command, settle) => {
+            const result = wsClient?.sendChatCommand(command);
+            if (!result?.sent) {
+              settle("Unable to send. Check your connection and try again.");
+              return;
+            }
+            pendingDraftSettlements.set(result.commandId, { kind: "library", settle });
+          }}
           movingChat={movingChat()}
           visible={panels.left()}
           onClose={panels.toggleLeft}

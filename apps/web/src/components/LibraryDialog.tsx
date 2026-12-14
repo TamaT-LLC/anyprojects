@@ -1,0 +1,321 @@
+import {
+  CHAT_SCOPE,
+  LIBRARY_NAME_MAX_LENGTH,
+  type LibraryAction,
+  type LibraryItem,
+  type LibraryTarget,
+  type ManageLibraryItemCommand,
+  type Project,
+  TRASH_RETENTION_MS,
+} from "@anyprojects/contracts";
+import { Archive, Folder, MessageSquare, Trash2 } from "lucide";
+import { createSignal, For, Show } from "solid-js";
+import { ConfirmationDialog } from "./ConfirmationDialog.js";
+import { Icon } from "./Icon.js";
+import { LibraryMenu } from "./LibraryMenu.js";
+import type { MovableChat } from "./MoveChatDialog.js";
+
+interface Selection {
+  readonly projectId: string;
+  readonly name: string;
+  readonly target: LibraryTarget;
+  readonly version: number;
+}
+
+export type LibraryView =
+  | { kind: "list"; status: "archived" | "trashed" }
+  | {
+      kind: "menu";
+      item: Selection;
+      anchor: HTMLButtonElement;
+      chat?: MovableChat;
+      blocked: () => boolean;
+    };
+
+type Page = LibraryView | { kind: "rename" | "trash"; item: Selection };
+export type ManageLibrary = (
+  command: ManageLibraryItemCommand,
+  settle: (error?: string) => void,
+) => void;
+
+const formatDate = (timestamp: number) =>
+  new Date(timestamp).toLocaleDateString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+  });
+
+function selection(item: LibraryItem): Selection {
+  return {
+    name: item.name,
+    projectId: item.projectId,
+    target: { ...item.target },
+    version: item.library.version,
+  };
+}
+
+export function LibraryDialog(props: {
+  initial: LibraryView;
+  items: readonly LibraryItem[];
+  projects: readonly Project[];
+  connected: boolean;
+  onManage: ManageLibrary;
+  onMove: (source: MovableChat) => void;
+  onClose: () => void;
+}) {
+  const [page, setPage] = createSignal<Page>(props.initial);
+  const [busy, setBusy] = createSignal(false);
+  const [error, setError] = createSignal<string>();
+  const disabled = () => busy() || !props.connected;
+  const message = () => (props.connected ? error() : "Reconnect to manage chats and projects.");
+  const go = (next: Page) => {
+    setError(undefined);
+    setPage(next);
+  };
+  const back = () => {
+    if (busy()) return;
+    if (props.initial.kind === "list" && page().kind === "trash") go(props.initial);
+    else props.onClose();
+  };
+  const submit = (item: Selection, action: LibraryAction) => {
+    if (disabled()) return;
+    setBusy(true);
+    setError(undefined);
+    props.onManage(
+      {
+        type: "ManageLibraryItem",
+        target: item.target,
+        projectId: item.projectId,
+        expectedVersion: item.version,
+        action,
+      },
+      (failure) => {
+        setBusy(false);
+        if (failure) setError(failure);
+        else if (page().kind !== "list") back();
+      },
+    );
+  };
+  const notice = () => (
+    <Show when={message()}>
+      <p role="alert">{message()}</p>
+    </Show>
+  );
+
+  return (
+    <Show when={page()} keyed>
+      {(view) => {
+        if (view.kind === "menu") {
+          return (
+            <LibraryMenu
+              anchor={view.anchor}
+              name={view.item.name}
+              projectId={view.item.projectId}
+              chat={!!view.chat}
+              blocked={view.blocked()}
+              disabled={disabled()}
+              error={message()}
+              onClose={back}
+              onSelect={(kind) => {
+                if (kind === "move") {
+                  if (view.chat) {
+                    props.onClose();
+                    props.onMove(view.chat);
+                  }
+                } else if (kind === "archive") submit(view.item, { kind });
+                else go({ kind, item: view.item });
+              }}
+            />
+          );
+        }
+        if (view.kind === "list") {
+          const trash = view.status === "trashed";
+          const entries = () => props.items.filter((entry) => entry.library.status === view.status);
+          const context = (entry: LibraryItem) => {
+            if (entry.target.kind === "project") return "Project";
+            if (entry.projectId === CHAT_SCOPE) return "Chat";
+            return props.projects.find((p) => p.id === entry.projectId)?.name ?? "Chat";
+          };
+          return (
+            <ConfirmationDialog title={trash ? "Trash" : "Archive"} onClose={back}>
+              <Show when={trash}>
+                <p>Items can be restored for 30 days. Repositories and files stay on disk.</p>
+              </Show>
+              {notice()}
+              <ul class="ap-library-list" aria-busy={busy()}>
+                <For
+                  each={entries()}
+                  fallback={
+                    <li class="ap-library-empty">
+                      <Icon name={trash ? Trash2 : Archive} size={24} />
+                      {trash ? "Trash is empty" : "No archived chats or projects"}
+                    </li>
+                  }
+                >
+                  {(entry) => (
+                    <li class="ap-library-row">
+                      <Icon
+                        name={entry.target.kind === "project" ? Folder : MessageSquare}
+                        size={17}
+                      />
+                      <div class="min-w-0 flex-1">
+                        <div class="truncate font-medium" title={entry.name}>
+                          {entry.name}
+                        </div>
+                        <small>
+                          <span class="truncate" title={context(entry)}>
+                            {context(entry)}
+                          </span>
+                          <span>
+                            ·{" "}
+                            {trash
+                              ? `Until ${formatDate(entry.library.changedAt + TRASH_RETENTION_MS)}`
+                              : formatDate(entry.library.changedAt)}
+                          </span>
+                        </small>
+                      </div>
+                      <button
+                        type="button"
+                        class="ap-small"
+                        aria-label={`Restore ${entry.name}`}
+                        disabled={disabled()}
+                        onClick={() => submit(selection(entry), { kind: "restore" })}
+                      >
+                        Restore
+                      </button>
+                      <Show when={!trash}>
+                        <button
+                          type="button"
+                          class="ap-icon ap-library-delete"
+                          title="Move to trash"
+                          aria-label={`Move ${entry.name} to trash`}
+                          disabled={disabled()}
+                          onClick={() => go({ kind: "trash", item: selection(entry) })}
+                        >
+                          <Icon name={Trash2} size={15} />
+                        </button>
+                      </Show>
+                    </li>
+                  )}
+                </For>
+              </ul>
+            </ConfirmationDialog>
+          );
+        }
+
+        const { item } = view;
+        const project = item.target.kind === "project";
+        if (view.kind === "rename") {
+          let input!: HTMLInputElement;
+          const [name, setName] = createSignal(item.name);
+          const invalid = () =>
+            disabled() ||
+            !name().trim() ||
+            item.name === name().trim() ||
+            name().trim().length > LIBRARY_NAME_MAX_LENGTH;
+          return (
+            <ConfirmationDialog
+              title={project ? "Rename project" : "Rename chat"}
+              onClose={back}
+              onOpen={() => {
+                input.focus();
+                input.select();
+              }}
+            >
+              <form
+                class="ap-library-edit"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  if (!invalid()) submit(item, { kind: "rename", name: name().trim() });
+                }}
+              >
+                <label>
+                  {project ? "Project name" : "Chat name"}
+                  <input
+                    type="text"
+                    ref={input}
+                    required
+                    maxlength={LIBRARY_NAME_MAX_LENGTH}
+                    value={name()}
+                    disabled={busy()}
+                    onInput={(event) => setName(event.currentTarget.value)}
+                  />
+                </label>
+                {notice()}
+                <footer>
+                  <button type="button" class="ap-compare-button" disabled={busy()} onClick={back}>
+                    Cancel
+                  </button>
+                  <button type="submit" class="ap-primary" disabled={invalid()}>
+                    {busy() ? "Saving…" : "Save"}
+                  </button>
+                </footer>
+              </form>
+            </ConfirmationDialog>
+          );
+        }
+        const [chats, setChats] = createSignal<"keep" | "trash">("keep");
+        return (
+          <ConfirmationDialog
+            title={project ? "Move project to trash?" : "Move chat to trash?"}
+            onClose={back}
+          >
+            <p class="ap-library-explainer">
+              You can restore <strong>{item.name}</strong> for 30 days.{" "}
+              {project
+                ? "Git repositories, worktrees and local files stay on disk."
+                : "Your local files stay on disk."}
+            </p>
+            <Show when={project}>
+              <fieldset class="ap-library-options" disabled={busy()}>
+                <legend>Chats in this project</legend>
+                <label>
+                  <input
+                    type="radio"
+                    name="chats"
+                    checked={chats() === "keep"}
+                    onChange={() => setChats("keep")}
+                  />
+                  <span>
+                    Keep chats
+                    <small>
+                      Move chats out of this project. They’ll stay separate if you restore it.
+                    </small>
+                  </span>
+                </label>
+                <label>
+                  <input
+                    type="radio"
+                    name="chats"
+                    checked={chats() === "trash"}
+                    onChange={() => setChats("trash")}
+                  />
+                  <span>
+                    Move chats to trash too
+                    <small>Restore the project to bring its chats back with it.</small>
+                  </span>
+                </label>
+              </fieldset>
+            </Show>
+            {notice()}
+            <footer>
+              <button type="button" class="ap-compare-button" disabled={busy()} onClick={back}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                class="ap-danger"
+                disabled={disabled()}
+                onClick={() =>
+                  submit(item, project ? { kind: "trash", chats: chats() } : { kind: "trash" })
+                }
+              >
+                {busy() ? "Moving…" : "Move to trash"}
+              </button>
+            </footer>
+          </ConfirmationDialog>
+        );
+      }}
+    </Show>
+  );
+}

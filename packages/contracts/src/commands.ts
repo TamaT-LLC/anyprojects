@@ -20,6 +20,7 @@ import type {
   WorkerFinishStatus,
 } from "./domain.js";
 import type { EngineErrorKind, EngineId } from "./engines.js";
+import type { LibraryAction, LibraryTarget } from "./library.js";
 import type { RemoteScope } from "./remote.js";
 import type { RoutingPreset, WorkerRoutingMetadata } from "./routing.js";
 import type { SubscriptionConfig, SubscriptionTriggerPayload } from "./subscriptions.js";
@@ -46,6 +47,14 @@ export type ChatDestination =
       readonly primaryThreadId: string;
       readonly name: string;
     };
+
+export interface ManageLibraryItemCommand {
+  readonly type: "ManageLibraryItem";
+  readonly projectId: string;
+  readonly target: LibraryTarget;
+  readonly action: LibraryAction;
+  readonly expectedVersion: number;
+}
 
 export interface MoveChatCommand {
   readonly type: "MoveChat";
@@ -678,6 +687,7 @@ export interface RecordSubscriptionPollStateCommand {
 export type Command =
   | StartChatCommand
   | MoveChatCommand
+  | ManageLibraryItemCommand
   | CreateProjectCommand
   | AttachRepositoryCommand
   | RepositorySelectionCommand
@@ -746,6 +756,7 @@ export type ClientCommandPayload =
       readonly engine?: EngineId;
     })
   | MoveChatCommand
+  | ManageLibraryItemCommand
   | (Omit<AttachRepositoryCommand, "repoId" | "defaultBaseBranch" | "checkoutIdentity"> & {
       readonly repoId?: string;
       readonly defaultBaseBranch?: string;

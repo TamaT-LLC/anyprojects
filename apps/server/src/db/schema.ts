@@ -1,3 +1,14 @@
+/** プロジェクトとチャットの整理状態は、Worker の実行状態と別に保存する。 */
+export const LIBRARY_COLUMNS = {
+  library_status:
+    "TEXT NOT NULL DEFAULT 'active' CHECK (library_status IN ('active','archived','trashed'))",
+  library_changed_at: "INTEGER NOT NULL DEFAULT 0",
+  library_version: "INTEGER NOT NULL DEFAULT 0",
+};
+const LIBRARY_COLUMNS_SQL = Object.entries(LIBRARY_COLUMNS)
+  .map(([column, type]) => `${column} ${type}`)
+  .join(",\n  ");
+
 export const THREAD_COLUMNS_SQL = `
   id TEXT PRIMARY KEY,
   project_id TEXT REFERENCES projects(id),
@@ -31,6 +42,7 @@ export const THREAD_COLUMNS_SQL = `
   revision INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
+  ${LIBRARY_COLUMNS_SQL},
   CHECK (role = 'chat' OR project_id IS NOT NULL)`;
 
 export const MAIN_DB_SCHEMA_SQL = `
@@ -92,7 +104,8 @@ CREATE TABLE IF NOT EXISTS projects (
   routing_preset TEXT NOT NULL DEFAULT 'balanced',
   require_independent_review INTEGER NOT NULL DEFAULT 1,
   created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  ${LIBRARY_COLUMNS_SQL}
 );
 
 CREATE TABLE IF NOT EXISTS project_repositories (

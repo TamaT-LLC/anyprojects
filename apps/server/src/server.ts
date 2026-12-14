@@ -14,6 +14,7 @@ import {
   ALL_ENGINE_IDS,
   CONTROL_SOCKET_FILE_NAME,
   type EngineId,
+  isHidden,
   MCP_SOCKET_FILE_NAME,
   resolveDaemonSocketPath,
   type TailscaleStatus,
@@ -456,8 +457,14 @@ export async function startAnyProjectsServer(
         const subscriptionCallbacks = buildSubscriptionRunnerCallbacks(commandQueue);
         const ghRunner = options.subscriptionGhRunner ?? options.prRunner;
         const subscriptionRunner = new SubscriptionRunner({
-          listSubscriptions: () => mainDb.listSubscriptions(),
-          getSubscription: (id) => mainDb.getSubscription(id),
+          listSubscriptions: () =>
+            mainDb
+              .listSubscriptions()
+              .filter((sub) => !isHidden(commandQueue.getState().projects[sub.projectId])),
+          getSubscription: (id) => {
+            const sub = mainDb.getSubscription(id);
+            return sub && !isHidden(commandQueue.getState().projects[sub.projectId]) ? sub : null;
+          },
           recordTrigger: subscriptionCallbacks.recordTrigger,
           recordPollState: subscriptionCallbacks.recordPollState,
           isSafeMode: () => safeMode.active,
@@ -550,19 +557,29 @@ export async function startAnyProjectsServer(
 
         wsGateway.setThreadDiffHandler((threadId) => sessionManager.getThreadDiff(threadId));
         wsGateway.setCreatePullRequestHandler((commandId, payload) =>
-          sessionManager.createPullRequest(commandId, payload),
+          commandQueue.withProjectOperation(payload.projectId, () =>
+            sessionManager.createPullRequest(commandId, payload),
+          ),
         );
         wsGateway.setCoordinatorPromptHandler((commandId, payload) =>
-          inboxScheduler.handleCoordinatorUserPrompt(commandId, payload),
+          commandQueue.withProjectOperation(payload.projectId, () =>
+            inboxScheduler.handleCoordinatorUserPrompt(commandId, payload),
+          ),
         );
         wsGateway.setStartArenaHandler((commandId, payload) =>
-          sessionManager.startArena(commandId, payload),
+          commandQueue.withProjectOperation(payload.projectId, () =>
+            sessionManager.startArena(commandId, payload),
+          ),
         );
         wsGateway.setAdoptArenaWinnerHandler((commandId, payload) =>
-          sessionManager.adoptArenaWinner(commandId, payload),
+          commandQueue.withProjectOperation(payload.projectId, () =>
+            sessionManager.adoptArenaWinner(commandId, payload),
+          ),
         );
         wsGateway.setDiscardArenaHandler((commandId, payload) =>
-          sessionManager.discardArena(commandId, payload),
+          commandQueue.withProjectOperation(payload.projectId, () =>
+            sessionManager.discardArena(commandId, payload),
+          ),
         );
 
         const unwirePhase5 = wirePhase5GatewayAndLifecycle({

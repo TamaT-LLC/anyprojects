@@ -1,4 +1,5 @@
 import type { EngineErrorKind, EngineId } from "./engines.js";
+import type { LibraryState } from "./library.js";
 import type { ModelFamily, RoutingPreset, WorkerRoutingMetadata } from "./routing.js";
 
 /** 未所属チャットの購読・イベント用の名前。projects の行は持たない。 */
@@ -75,6 +76,7 @@ export type AggregateKind =
 export type EngineSessionStatus = "active" | "superseded" | "expired" | "crashed";
 
 export interface Project {
+  readonly library?: LibraryState;
   readonly id: string;
   readonly name: string;
   readonly defaultCoordinatorEngine: EngineId;
@@ -100,6 +102,7 @@ export interface ProjectRepository {
 }
 
 export interface Thread {
+  readonly library?: LibraryState;
   /** チャットを他の Project に移したとき、ここより前の履歴は画面にのみ残す。 */
   readonly chatContextStart?: number;
   /** Worker 作成時に固定する。Chat は常に null。未指定は旧イベントまたは Coordinator。 */
@@ -165,6 +168,7 @@ export function newConversation(
 }
 
 export interface ProjectThreadSummary {
+  readonly library?: LibraryState;
   readonly id: string;
   readonly projectId: string;
   readonly role: ThreadRole;

@@ -11,6 +11,7 @@ import {
   FileCrashHistoryStore,
   runStartupRecovery,
 } from "../src/orchestrator/index.js";
+import { CommandQueue } from "../src/runtime/command-queue.js";
 
 const tempDirs: string[] = [];
 
@@ -97,6 +98,64 @@ describe("7-Step Startup Recovery & Crash-Loop Safe Mode", () => {
       expect(report.stepsExecuted).toEqual(["1_acquire_lock"]);
       expect(reaperSpy).not.toHaveBeenCalled();
       expect(listenSpy).not.toHaveBeenCalled();
+    } finally {
+      journalDb.close();
+      mainDb.close();
+    }
+  });
+
+  it("非表示のプロジェクトでは起動時の Git 清掃を行わず、復元後の起動で再開する", async () => {
+    const dir = makeTempDir("anyprojects-rec-hidden-");
+    const mainDb = new MainDb(join(dir, "main.db"));
+    const journalDb = new JournalDb(join(dir, "journal.db"));
+    const eventSink = new EventSink(mainDb);
+    const queue = new CommandQueue({ mainDb, eventSink });
+    const git = initTempGitRepoWithManagedWorktree();
+    const recover = () =>
+      runStartupRecovery({
+        mainDb,
+        journalDb,
+        eventSink,
+        acquireServerLock: () => ({ acquired: true }),
+      });
+    try {
+      await queue.enqueueClientCommand("create", {
+        type: "CreateProject",
+        projectId: "p",
+        primaryThreadId: "main",
+        name: "検証",
+        rootPath: git.repoPath,
+        repoId: "repo",
+      });
+      mainDb.upsertThreadWorktree({
+        threadId: "main",
+        repoId: "repo",
+        worktreePath: git.worktreePath,
+        branchName: "ap/worker-1",
+        baseBranch: "main",
+        baseCommit: git.baseCommit,
+      });
+      const actions = [
+        { kind: "archive" },
+        { kind: "trash", chats: "keep" },
+        { kind: "restore" },
+      ] as const;
+      for (const [expectedVersion, action] of actions.entries()) {
+        await queue.enqueueClientCommand(action.kind, {
+          type: "ManageLibraryItem",
+          projectId: "p",
+          target: { kind: "project" },
+          action,
+          expectedVersion,
+        });
+        const report = await recover();
+        const restored = action.kind === "restore";
+        expect(report.prunedRepoIds).toEqual(restored ? ["repo"] : []);
+        expect(existsSync(git.worktreeLockPath)).toBe(!restored);
+        expect(existsSync(git.mainLockPath)).toBe(true);
+        expect(existsSync(join(git.worktreePath, "README.md"))).toBe(true);
+        expect(mainDb.listRepositories("p")).toHaveLength(1);
+      }
     } finally {
       journalDb.close();
       mainDb.close();

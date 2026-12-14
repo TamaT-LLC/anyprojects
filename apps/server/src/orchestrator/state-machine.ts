@@ -14,7 +14,12 @@ import {
   type FailoverSuggestion,
   type InboxItemKind,
   inferModelFamily,
+  isHidden,
+  isTrashExpired,
   isValidCronExpression,
+  LIBRARY_NAME_MAX_LENGTH,
+  type LibraryState,
+  type ManageLibraryItemCommand,
   type MessageItem,
   type ModelFamily,
   newConversation,
@@ -825,6 +830,35 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
         delete worktrees[id];
       }
       return { ...state, repositories, detachedRepositories, threads, worktrees };
+    }
+    case "LibraryItemChanged": {
+      const { target, library, name } = event.payload;
+      if (target.kind === "project") {
+        const project = state.projects[event.projectId];
+        if (!project) return state;
+        return {
+          ...state,
+          projects: {
+            ...state.projects,
+            [project.id]: { ...project, name, library, updatedAt: event.createdAt },
+          },
+        };
+      }
+      const thread = state.threads[target.threadId];
+      if (!thread) return state;
+      return {
+        ...state,
+        threads: {
+          ...state.threads,
+          [thread.id]: {
+            ...thread,
+            title: name,
+            library,
+            revision: thread.revision + 1,
+            updatedAt: event.createdAt,
+          },
+        },
+      };
     }
     case "ChatLeft":
       // 旧購読先のカーソルを進める。所属の確定は同一コミットの ChatMoved で行う。
@@ -2288,20 +2322,161 @@ function isChatId(value: string): boolean {
   );
 }
 
-function assertChatCanMove(state: OrchestratorState, chat: Thread): void {
-  const busy = (thread: Thread) =>
-    ["running", "queued", "awaiting_permission"].includes(thread.status) ||
-    !!findActiveTurnForThread(state, thread.id) ||
-    !!state.pendingHandoverByThread[thread.id];
-  if (
-    busy(chat) ||
-    Object.values(state.permissions).some(
-      (p) => p.threadId === chat.id && p.status === "pending",
+function chatMoveEvents(
+  state: OrchestratorState,
+  thread: Thread,
+  target: string,
+  ctx: DecisionContext,
+): DomainEvent[] {
+  const { projectId, id: threadId } = thread;
+  const base = {
+    repoId: null,
+    aggregateKind: "thread" as const,
+    aggregateId: threadId,
+    eventVersion: 1,
+    commandId: ctx.commandId,
+    createdAt: ctx.now,
+  };
+  return [
+    { ...base, eventId: ctx.nextId(), projectId, eventType: "ChatLeft", payload: { threadId } },
+    {
+      ...base,
+      eventId: ctx.nextId(),
+      projectId: target,
+      eventType: "ChatMoved",
+      payload: {
+        threadId,
+        previousProjectId: projectId === CHAT_SCOPE ? null : projectId,
+        // 未所属の会話は所属後も引き継ぐ。離脱時は元の Project の情報を再注入しない。
+        chatContextStart:
+          projectId === CHAT_SCOPE
+            ? (thread.chatContextStart ?? 0)
+            : getNextOrdinal(state, threadId),
+      },
+    },
+  ];
+}
+
+/** プロジェクト全体の確認でも、過去のターンや承認を会話ごとに走査しない。 */
+function hasUnfinishedWork(state: OrchestratorState, threads: readonly Thread[]): boolean {
+  const ids = new Set(threads.map((thread) => thread.id));
+  return (
+    threads.some(
+      (thread) =>
+        ["running", "queued", "awaiting_permission"].includes(thread.status) ||
+        !!state.pendingHandoverByThread[thread.id],
     ) ||
+    Object.values(state.turns).some(
+      (turn) => isTurnActive(turn.status) && ids.has(turn.threadId),
+    ) ||
+    Object.values(state.permissions).some((p) => p.status === "pending" && ids.has(p.threadId)) ||
     Object.values(state.failoverSuggestions).some(
-      (s) => s.threadId === chat.id && s.status === "pending",
+      (s) => s.status === "pending" && ids.has(s.threadId),
     )
-  )
+  );
+}
+
+function decideLibraryChange(
+  state: OrchestratorState,
+  command: ManageLibraryItemCommand,
+  ctx: DecisionContext,
+): DecisionResult {
+  const { projectId, target, action, expectedVersion } = command;
+  if (typeof projectId !== "string" || !projectId || !target || !action)
+    throw new OrchestratorError("INVALID_STATE", "Choose a chat or project and an action.");
+  const project = Object.hasOwn(state.projects, projectId) ? state.projects[projectId] : undefined;
+  const chat =
+    target.kind === "chat" && typeof target.threadId === "string"
+      ? state.threads[target.threadId]
+      : undefined;
+  if (target.kind === "project") {
+    if (!project) throw new OrchestratorError("NOT_FOUND", "Project not found.");
+  } else if (
+    target.kind !== "chat" ||
+    chat?.role !== "chat" ||
+    chat.projectId !== projectId ||
+    (projectId !== CHAT_SCOPE && (!project || isHidden(project)))
+  ) {
+    throw new OrchestratorError("NOT_FOUND", "This chat is no longer here.");
+  }
+
+  const current = chat ?? project;
+  if (!current || (current.library && isTrashExpired(current.library, ctx.now)))
+    throw new OrchestratorError("NOT_FOUND", "This item is no longer available.");
+  if (expectedVersion !== (current.library?.version ?? 0))
+    throw new OrchestratorError("VERSION_CONFLICT", "This item changed. Reopen the menu.");
+
+  let name = chat?.title ?? project?.name ?? "";
+  let status: LibraryState["status"] = "active";
+  const events: DomainEvent[] = [];
+  if (action.kind === "restore") {
+    if (!isHidden(current))
+      throw new OrchestratorError("INVALID_STATE", "This item is already in the sidebar.");
+  } else if (
+    isHidden(current) &&
+    !(action.kind === "trash" && current.library?.status === "archived")
+  ) {
+    throw new OrchestratorError("INVALID_STATE", "Restore this item first.");
+  } else if (action.kind === "rename") {
+    name = typeof action.name === "string" ? action.name.trim() : "";
+    if (
+      !name ||
+      name.length > LIBRARY_NAME_MAX_LENGTH ||
+      /[\r\n]/.test(name) ||
+      name.includes("\0")
+    )
+      throw new OrchestratorError("INVALID_STATE", "Enter a valid, single-line name.");
+  } else if (action.kind === "archive" || action.kind === "trash") {
+    const affected = chat
+      ? [chat]
+      : Object.values(state.threads).filter((t) => t.projectId === projectId);
+    if (hasUnfinishedWork(state, affected))
+      throw new OrchestratorError(
+        "THREAD_BUSY",
+        "Finish running work and resolve pending requests first.",
+      );
+    status = action.kind === "archive" ? "archived" : "trashed";
+    if (action.kind === "trash" && !chat) {
+      if (action.chats !== "keep" && action.chats !== "trash")
+        throw new OrchestratorError("INVALID_STATE", "Choose what to do with the project's chats.");
+      // プロジェクトごと隠せば、復元時に個別のアーカイブ状態や期限もそのまま戻る。
+      // 残す場合だけ所属を外す。通常の移動と同じ境界でセッションを切り替える。
+      if (action.chats === "keep") {
+        for (const thread of affected) {
+          if (
+            thread.role === "chat" &&
+            !(thread.library && isTrashExpired(thread.library, ctx.now))
+          )
+            events.push(...chatMoveEvents(state, thread, CHAT_SCOPE, ctx));
+        }
+      }
+    }
+  } else {
+    throw new OrchestratorError("INVALID_STATE", "Unknown library action.");
+  }
+
+  events.push({
+    eventId: ctx.nextId(),
+    projectId,
+    repoId: null,
+    aggregateKind: chat ? "thread" : "project",
+    aggregateId: current.id,
+    eventType: "LibraryItemChanged",
+    eventVersion: 1,
+    commandId: ctx.commandId,
+    createdAt: ctx.now,
+    payload: {
+      operation: action.kind,
+      target: chat ? { kind: "chat", threadId: chat.id } : { kind: "project" },
+      name,
+      library: { status, version: expectedVersion + 1, changedAt: ctx.now },
+    },
+  });
+  return finalizeDecision(state, events, []);
+}
+
+function assertChatCanMove(state: OrchestratorState, chat: Thread): void {
+  if (hasUnfinishedWork(state, [chat]))
     throw new OrchestratorError(
       "THREAD_BUSY",
       "Finish the turn and resolve pending requests before moving this chat.",
@@ -2309,7 +2484,12 @@ function assertChatCanMove(state: OrchestratorState, chat: Thread): void {
   if (chat.projectId === CHAT_SCOPE) return;
   if (
     Object.values(state.threads).some(
-      (t) => t.projectId === chat.projectId && t.role === "worker" && busy(t),
+      (t) =>
+        t.projectId === chat.projectId &&
+        t.role === "worker" &&
+        (["running", "queued", "awaiting_permission"].includes(t.status) ||
+          !!findActiveTurnForThread(state, t.id) ||
+          !!state.pendingHandoverByThread[t.id]),
     )
   )
     throw new OrchestratorError(
@@ -2328,6 +2508,16 @@ export function decide(
 ): DecisionResult {
   const events: DomainEvent[] = [];
   const outboxEffects: OutboxEffect[] = [];
+
+  if (command.type === "ManageLibraryItem") return decideLibraryChange(state, command, ctx);
+  if (
+    isHidden(state.projects[command.projectId]) ||
+    ("threadId" in command && command.threadId && isHidden(state.threads[command.threadId])) ||
+    ("sourceThreadId" in command &&
+      command.sourceThreadId &&
+      isHidden(state.threads[command.sourceThreadId]))
+  )
+    throw new OrchestratorError("INVALID_STATE", "Restore this item before continuing.");
 
   switch (command.type) {
     case "StartChat": {
@@ -2426,35 +2616,13 @@ export function decide(
           ctx,
         );
         events.push(...project.events);
-      } else if (destination.kind === "project" && !Object.hasOwn(state.projects, target)) {
+      } else if (
+        destination.kind === "project" &&
+        (!Object.hasOwn(state.projects, target) || isHidden(state.projects[target]))
+      ) {
         throw new OrchestratorError("NOT_FOUND", "Destination project not found");
       }
-      const base = {
-        repoId: null,
-        aggregateKind: "thread" as const,
-        aggregateId: threadId,
-        eventVersion: 1,
-        commandId: ctx.commandId,
-        createdAt: ctx.now,
-      };
-      events.push(
-        { ...base, eventId: ctx.nextId(), projectId, eventType: "ChatLeft", payload: { threadId } },
-        {
-          ...base,
-          eventId: ctx.nextId(),
-          projectId: target,
-          eventType: "ChatMoved",
-          payload: {
-            threadId,
-            previousProjectId: projectId === CHAT_SCOPE ? null : projectId,
-            // 未所属の会話は所属後も引き継ぐ。離脱時は元の Project の情報を再注入しない。
-            chatContextStart:
-              projectId === CHAT_SCOPE
-                ? (thread.chatContextStart ?? 0)
-                : getNextOrdinal(state, threadId),
-          },
-        },
-      );
+      events.push(...chatMoveEvents(state, thread, target, ctx));
       return finalizeDecision(state, events, outboxEffects);
     }
     case "CreateProject": {

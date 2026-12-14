@@ -4,6 +4,7 @@ import type {
   InboxNotificationPointer,
   TrustLevel,
 } from "@anyprojects/contracts";
+import { isHidden } from "@anyprojects/contracts";
 import { ulid } from "ulid";
 import type { MainDb } from "../db/main-db.js";
 import { isTurnActive } from "../orchestrator/state-machine.js";
@@ -108,7 +109,7 @@ export class InboxScheduler {
     }
     const state = this.commandQueue.getState();
     for (const thread of Object.values(state.threads)) {
-      if (thread.role !== "coordinator") {
+      if (thread.role !== "coordinator" || isHidden(state.projects[thread.projectId])) {
         continue;
       }
       const hasActiveTurn = Object.values(state.turns).some(
@@ -397,7 +398,17 @@ export class InboxScheduler {
     }
 
     for (const event of result.events) {
-      if (event.eventType === "InboxItemEnqueued") {
+      if (
+        event.eventType === "LibraryItemChanged" &&
+        event.payload.target.kind === "project" &&
+        event.payload.operation !== "rename"
+      ) {
+        for (const thread of Object.values(result.state.threads)) {
+          if (thread.projectId !== event.projectId || thread.role !== "coordinator") continue;
+          if (isHidden(result.state.projects[event.projectId])) this.clearDebounceTimer(thread.id);
+          else this.scheduleOrEvaluateCoordinator(event.projectId, thread.id);
+        }
+      } else if (event.eventType === "InboxItemEnqueued") {
         const { item } = event.payload;
         if (item.wakes) {
           this.scheduleOrEvaluateCoordinator(event.projectId, item.threadId);
@@ -460,7 +471,7 @@ export class InboxScheduler {
 
     const state = this.commandQueue.getState();
     const thread = state.threads[threadId];
-    if (thread?.role !== "coordinator") {
+    if (thread?.role !== "coordinator" || isHidden(state.projects[projectId])) {
       return;
     }
 
@@ -532,7 +543,7 @@ export class InboxScheduler {
     try {
       const state = this.commandQueue.getState();
       const thread = state.threads[threadId];
-      if (thread?.role !== "coordinator") {
+      if (thread?.role !== "coordinator" || isHidden(state.projects[projectId])) {
         return null;
       }
 

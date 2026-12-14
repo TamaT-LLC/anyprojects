@@ -2,6 +2,7 @@
 @import "./arena.css";
 @import "./inspector.css";
 @import "./model-picker.css";
+@import "./library.css";
 
 @layer base {
   :root {
@@ -332,7 +333,8 @@
   background: #89baff12;
 }
 @media (hover: hover) {
-  .ap-thread-row:not(:hover, :focus-within, :has([aria-current])) .ap-chat-menu {
+  .ap-thread-row:not(:hover, :focus-within, :has([aria-current]))
+    .ap-chat-menu:not([aria-expanded="true"]) {
     opacity: 0;
   }
 }

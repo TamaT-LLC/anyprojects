@@ -27,7 +27,7 @@ import type {
   ThreadWorktreeInfo,
   TrustLevel,
 } from "@anyprojects/contracts";
-import { CHAT_SCOPE } from "@anyprojects/contracts";
+import { CHAT_SCOPE, isHidden } from "@anyprojects/contracts";
 import {
   ANYPROJECTS_MCP_SERVER_NAME,
   resolveMcpBridgeLaunchSpec,
@@ -2045,13 +2045,25 @@ export class SessionManager {
     }
 
     for (const event of result.events) {
-      if (event.eventType === "ChatMoved") {
-        const id = event.payload.threadId;
-        this.udsMcpServer?.revokeThreadTokens(id);
-        const previous = this.sessions.get(id);
-        if (previous) {
-          this.sessions.delete(id);
-          void this.trackSessionDisposal(previous);
+      if (
+        event.eventType === "ChatMoved" ||
+        (event.eventType === "LibraryItemChanged" && isHidden(event.payload))
+      ) {
+        const ids =
+          event.eventType === "ChatMoved"
+            ? [event.payload.threadId]
+            : event.payload.target.kind === "chat"
+              ? [event.payload.target.threadId]
+              : Object.values(result.state.threads)
+                  .filter((thread) => thread.projectId === event.projectId)
+                  .map((thread) => thread.id);
+        for (const id of ids) {
+          this.udsMcpServer?.revokeThreadTokens(id);
+          const previous = this.sessions.get(id);
+          if (previous) {
+            this.sessions.delete(id);
+            void this.trackSessionDisposal(previous);
+          }
         }
         continue;
       }

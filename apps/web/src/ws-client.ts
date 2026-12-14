@@ -484,12 +484,12 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       }
       // A late snapshot for a previous selection must not select that project
       // again and trigger another subscription. The initial default is unscoped.
-      if (
-        parsed.t === "snapshot" &&
-        activeProjectId &&
-        parsed.state.projectId !== activeProjectId
-      ) {
-        return;
+      if (parsed.t === "snapshot" && activeProjectId) {
+        if ((parsed.redirectedFrom ?? parsed.state.projectId) !== activeProjectId) return;
+        if (parsed.redirectedFrom) {
+          activeProjectId = parsed.state.projectId;
+          activeLiveThreads = [];
+        }
       }
       if (parsed.t === "modelCatalog") {
         for (const [engine, request] of catalogRequests) {
@@ -682,11 +682,18 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
 
   function sendChatCommand(
-    payload: Extract<ClientCommandPayload, { type: "StartChat" | "MoveChat" }>,
+    payload: Extract<
+      ClientCommandPayload,
+      { type: "StartChat" | "MoveChat" | "ManageLibraryItem" }
+    >,
   ) {
     const commandId = ulid();
     // メッセージの先行表示とは独立に、所属変更を含むコミットの応答を待つ。
-    store.trackPendingCommand({ commandId, type: payload.type, threadId: payload.threadId });
+    store.trackPendingCommand({
+      commandId,
+      type: payload.type,
+      ...("threadId" in payload ? { threadId: payload.threadId } : {}),
+    });
     return sendCommand(payload, commandId);
   }
 

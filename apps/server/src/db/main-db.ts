@@ -14,6 +14,8 @@ import type {
   IdempotencyClass,
   InboxItemKind,
   InboxItemStatus,
+  LibraryItem,
+  LibraryState,
   MessageItem,
   ModelFamily,
   OutboxEffectType,
@@ -49,7 +51,7 @@ import type {
   WorkerRoutingMetadata,
   WorkspaceProjectionSnapshot,
 } from "@anyprojects/contracts";
-import { CHAT_SCOPE } from "@anyprojects/contracts";
+import { CHAT_SCOPE, isHidden, isTrashExpired } from "@anyprojects/contracts";
 import Database from "better-sqlite3";
 import {
   MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS,
@@ -67,7 +69,7 @@ import {
   type RawSubscriptionDedupeRow,
   type RawSubscriptionRow,
 } from "./phase5-rows.js";
-import { MAIN_DB_SCHEMA_SQL } from "./schema.js";
+import { LIBRARY_COLUMNS, MAIN_DB_SCHEMA_SQL } from "./schema.js";
 
 export interface StoredEventRow {
   readonly seq: number;
@@ -176,7 +178,29 @@ export interface BlobRecord {
   readonly createdAt: number;
 }
 
-interface RawProjectRow {
+interface LibraryRow {
+  library_status: LibraryState["status"];
+  library_changed_at: number;
+  library_version: number;
+}
+
+export function libraryFields(row: LibraryRow | Record<string, unknown>): {
+  library?: LibraryState;
+} {
+  if (!row.library_version) return {};
+  return {
+    library: {
+      status: row.library_status as LibraryState["status"],
+      changedAt: Number(row.library_changed_at),
+      version: Number(row.library_version),
+    },
+  };
+}
+
+const VISIBLE_THREAD = `library_status = 'active' AND (project_id IS NULL OR project_id IN
+  (SELECT id FROM projects WHERE library_status = 'active'))`;
+
+interface RawProjectRow extends LibraryRow {
   id: string;
   name: string;
   default_coordinator_engine: string;
@@ -201,7 +225,7 @@ interface RawRepoRow {
   attached: number;
 }
 
-interface RawThreadRow {
+interface RawThreadRow extends LibraryRow {
   repo_id: string | null;
   id: string;
   project_id: string | null;
@@ -488,6 +512,7 @@ interface RawBtwChipRow {
 
 function mapProject(row: RawProjectRow): Project {
   return {
+    ...libraryFields(row),
     id: row.id,
     name: row.name,
     defaultCoordinatorEngine: row.default_coordinator_engine as EngineId,
@@ -562,6 +587,7 @@ function mapThread(row: RawThreadRow): Thread {
   }
   const usedFamilies = parseUsedFamiliesJson(row.used_families_json);
   return {
+    ...libraryFields(row),
     id: row.id,
     projectId: row.project_id ?? CHAT_SCOPE,
     ...(row.role === "chat" ? { repoId: null, chatContextStart: row.chat_context_start ?? 0 } : {}),
@@ -871,6 +897,10 @@ export class MainDb {
     this.writer.pragma("busy_timeout = 5000");
     this.writer.exec(MAIN_DB_SCHEMA_SQL);
     this.writer.transaction(() => {
+      for (const table of ["projects", "threads"]) {
+        for (const [column, type] of Object.entries(LIBRARY_COLUMNS))
+          ensureColumn(this.writer, table, column, type);
+      }
       ensureColumn(this.writer, "project_repositories", "attached", "INTEGER NOT NULL DEFAULT 1");
       ensureColumn(this.writer, "project_repositories", "checkout_identity", "TEXT");
       // 旧 Worker だけを一度移行する。以降の NULL は明示的な Git なしの指定。
@@ -1547,6 +1577,47 @@ export class MainDb {
     };
   }
 
+  /** 親が非表示なら、チャットごとの状態と期限を保ったまま親だけを一覧に出す。 */
+  readSidebar(now = Date.now()) {
+    const projects: Record<string, Project> = {};
+    const libraryItems: LibraryItem[] = [];
+    const hiddenProjects = new Set<string>();
+    for (const row of this.reader
+      .prepare("SELECT * FROM projects ORDER BY created_at ASC")
+      .all() as RawProjectRow[]) {
+      const project = mapProject(row);
+      if (project.library && isHidden(project)) {
+        hiddenProjects.add(project.id);
+        if (!isTrashExpired(project.library, now))
+          libraryItems.push({
+            target: { kind: "project" },
+            projectId: project.id,
+            name: project.name,
+            library: project.library,
+          });
+      } else {
+        projects[project.id] = project;
+      }
+    }
+    for (const row of this.reader
+      .prepare(
+        "SELECT id, project_id, title, library_status, library_changed_at, library_version FROM threads WHERE role = 'chat' AND library_status <> 'active'",
+      )
+      .all() as Pick<RawThreadRow, "id" | "project_id" | "title" | keyof LibraryRow>[]) {
+      const { library } = libraryFields(row);
+      const projectId = row.project_id ?? CHAT_SCOPE;
+      if (!library || hiddenProjects.has(projectId) || isTrashExpired(library, now)) continue;
+      libraryItems.push({
+        target: { kind: "chat", threadId: row.id },
+        projectId,
+        name: row.title,
+        library,
+      });
+    }
+    libraryItems.sort((a, b) => b.library.changedAt - a.library.changedAt);
+    return { projects, libraryItems, threadSummaries: this.readAllThreadSummaries() };
+  }
+
   /**
    * Builds a self-contained WorkspaceProjectionSnapshot on the read-only connection,
    * synchronously merging any in-memory live streaming text in the same event loop tick.
@@ -1556,15 +1627,15 @@ export class MainDb {
     liveInflightText?: ReadonlyMap<string, string>,
     safeMode?: SafeModeState,
   ): { readonly seq: number; readonly state: WorkspaceProjectionSnapshot } {
+    const { projects, libraryItems, threadSummaries } = this.readSidebar();
+    if (
+      projectId &&
+      projectId !== CHAT_SCOPE &&
+      !Object.hasOwn(projects, projectId) &&
+      this.reader.prepare("SELECT 1 FROM projects WHERE id = ?").get(projectId)
+    )
+      projectId = CHAT_SCOPE;
     const seq = this.readLatestSeq(projectId);
-
-    const projects: Record<string, Project> = {};
-    for (const row of this.reader
-      .prepare(`SELECT * FROM projects ORDER BY created_at ASC`)
-      .all() as RawProjectRow[]) {
-      const p = mapProject(row);
-      projects[p.id] = p;
-    }
 
     const repositories: Record<string, ProjectRepository> = {};
     const repoRows = (
@@ -1572,7 +1643,11 @@ export class MainDb {
         ? this.reader
             .prepare(`SELECT * FROM project_repositories WHERE attached = 1 AND project_id = ?`)
             .all(projectId)
-        : this.reader.prepare(`SELECT * FROM project_repositories WHERE attached = 1`).all()
+        : this.reader
+            .prepare(
+              `SELECT * FROM project_repositories WHERE attached = 1 AND project_id IN (SELECT id FROM projects WHERE library_status = 'active')`,
+            )
+            .all()
     ) as RawRepoRow[];
     for (const row of repoRows) {
       const r = mapRepo(row);
@@ -1583,9 +1658,13 @@ export class MainDb {
     const threadRows = (
       projectId
         ? this.reader
-            .prepare(`SELECT * FROM threads WHERE project_id IS ? ORDER BY created_at ASC`)
+            .prepare(
+              `SELECT * FROM threads WHERE project_id IS ? AND library_status = 'active' ORDER BY created_at ASC`,
+            )
             .all(projectId === CHAT_SCOPE ? null : projectId)
-        : this.reader.prepare(`SELECT * FROM threads ORDER BY created_at ASC`).all()
+        : this.reader
+            .prepare(`SELECT * FROM threads WHERE ${VISIBLE_THREAD} ORDER BY created_at ASC`)
+            .all()
     ) as RawThreadRow[];
     for (const row of threadRows) {
       const t = mapThread(row);
@@ -1716,10 +1795,9 @@ export class MainDb {
       failoverSuggestions[suggestion.id] = suggestion;
     }
 
-    const threadSummaries = this.readAllThreadSummaries();
-
     const state: WorkspaceProjectionSnapshot = {
       projectId,
+      libraryItems,
       projects,
       repositories,
       threads,
@@ -1756,6 +1834,7 @@ export class MainDb {
       const mapped = mapThread(row);
       const branch = worktreeBranches.get(mapped.id) ?? null;
       out.push({
+        ...libraryFields(row),
         id: mapped.id,
         projectId: mapped.projectId,
         role: mapped.role,
@@ -1776,7 +1855,7 @@ export class MainDb {
 
   readAllThreadSummaries(): Record<string, ProjectThreadSummary> {
     const threadRows = this.reader
-      .prepare(`SELECT * FROM threads ORDER BY created_at ASC`)
+      .prepare(`SELECT * FROM threads WHERE ${VISIBLE_THREAD} ORDER BY created_at ASC`)
       .all() as RawThreadRow[];
     const permRows = this.reader
       .prepare(
@@ -1818,7 +1897,9 @@ export class MainDb {
     }
     const placeholders = uniqueIds.map(() => "?").join(", ");
     const threadRows = this.reader
-      .prepare(`SELECT * FROM threads WHERE id IN (${placeholders}) ORDER BY created_at ASC`)
+      .prepare(
+        `SELECT * FROM threads WHERE id IN (${placeholders}) AND ${VISIBLE_THREAD} ORDER BY created_at ASC`,
+      )
       .all(...uniqueIds) as RawThreadRow[];
     const permRows = this.reader
       .prepare(
@@ -1914,6 +1995,14 @@ export class MainDb {
       permission: mapPermission(row),
       projectId: row._project_id ?? CHAT_SCOPE,
     }));
+  }
+
+  hasPendingProjectWork(projectId: string): boolean {
+    return !!this.reader
+      .prepare(`SELECT 1 FROM pending_worker_launches WHERE project_id = ?
+      UNION ALL SELECT 1 FROM outbox WHERE project_id = ? AND status IN ('pending','processing')
+        AND effect_type IN ('CREATE_WORKTREE','REMOVE_WORKTREE','RUN_MERGE_TREE') LIMIT 1`)
+      .get(projectId, projectId);
   }
 
   hasPendingWorktreeChange(projectId: string, repoId: string): boolean {

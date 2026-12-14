@@ -105,6 +105,42 @@ test("初回チャットを Project に追加すると本文は移動先だけ�
   assert.equal((await snapshot(scope)).items.u.text, "最初の会話");
 });
 
+test("チャットを保持してプロジェクトをゴミ箱へ移し、復元しても再所属させない", {
+  timeout: 5000,
+}, async (t) => {
+  const { command, snapshot } = await connect(t, { holdTurns: true });
+  const projectId = "workspace",
+    threadId = "first";
+  const project = {
+    type: "ManageLibraryItem",
+    target: { kind: "project" },
+    projectId,
+    expectedVersion: 0,
+  };
+  const chat = { ...project, target: { kind: "chat", threadId } };
+  assert.equal(
+    (await command({ type: "CreateProject", projectId, name: "整理" })).t,
+    "command.ack",
+  );
+  await command({ type: "StartChat", projectId, threadId, text: "相談", userMessageId: "u" });
+  const trash = { ...project, action: { kind: "trash", chats: "keep" } };
+  assert.equal((await command(trash)).code, "THREAD_BUSY");
+  await command({ type: "CancelTurn", projectId, threadId });
+  await command({ ...chat, action: { kind: "rename", name: "予定" } });
+  await command({ ...chat, expectedVersion: 1, action: { kind: "archive" } });
+  const archived = await snapshot(projectId);
+  assert.equal(archived.libraryItems[0].name, "予定");
+  assert.equal(archived.items.u, undefined);
+  assert.equal((await command(trash)).t, "command.ack");
+  const hidden = await snapshot(projectId);
+  assert.equal(hidden.projectId, "@chats");
+  assert.equal(hidden.libraryItems.length, 2);
+  await command({ ...project, expectedVersion: 1, action: { kind: "restore" } });
+  await command({ ...chat, projectId: "@chats", expectedVersion: 2, action: { kind: "restore" } });
+  assert.equal((await snapshot("@chats")).items.u.text, "相談");
+  assert.equal((await snapshot(projectId)).threads[threadId], undefined);
+});
+
 test("移動元の Worker が稼働中なら未所属に戻せず、停止後に同じチャットを移動できる", {
   timeout: 5000,
 }, async (t) => {

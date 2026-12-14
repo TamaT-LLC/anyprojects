@@ -3,6 +3,7 @@ import {
   type ArenaGroup,
   CHAT_SCOPE,
   type EngineId,
+  type LibraryItem,
   type Project,
   type ProjectRepository,
   type ProjectThreadSummary,
@@ -12,6 +13,7 @@ import {
   type ThreadWorktreeInfo,
 } from "@anyprojects/contracts";
 import {
+  Archive,
   Blocks,
   ChevronDown,
   Clock3,
@@ -25,6 +27,7 @@ import {
   Radio,
   Settings2,
   SquarePen,
+  Trash2,
   TriangleAlert,
   X,
 } from "lucide";
@@ -35,6 +38,7 @@ import type { ConnectionModeLabel } from "../remote-auth.js";
 import type { ConnectionStatus } from "../ws-client.js";
 import { ENGINE_META, ProviderIcon, ThreadStatusDot } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
+import { LibraryDialog, type LibraryView, type ManageLibrary } from "./LibraryDialog.js";
 import { ModelPicker } from "./ModelPicker.js";
 import { chatMoveBlockedReason, type MovableChat } from "./MoveChatDialog.js";
 import { RepositorySelect, repositoryName, threadTarget } from "./RepositoryControls.js";
@@ -475,6 +479,8 @@ export interface LeftSidebarProps {
   readonly onNewChat: (projectId?: string) => void;
   readonly onMoveChat: (source: MovableChat, target?: string) => void;
   readonly movingChat: boolean;
+  readonly libraryItems: readonly LibraryItem[];
+  readonly onManage: ManageLibrary;
   readonly repositories: readonly ProjectRepository[];
   readonly startWithRepository: boolean;
   readonly connectionStatus: ConnectionStatus;
@@ -528,6 +534,11 @@ const ARENA_STATUS = {
 } as const;
 
 export function LeftSidebar(props: LeftSidebarProps) {
+  const [libraryView, setLibraryView] = createSignal<LibraryView>();
+  const menuOpen = (projectId: string | undefined, threadId?: string) => {
+    const view = libraryView();
+    return view?.kind === "menu" && view.item.projectId === projectId && view.chat?.id === threadId;
+  };
   let projectDialog: HTMLDialogElement | undefined;
   const [projectName, setProjectName] = createSignal("");
   const [projectNameEdited, setProjectNameEdited] = createSignal(false);
@@ -935,13 +946,30 @@ export function LeftSidebar(props: LeftSidebarProps) {
           <button
             type="button"
             class="ap-icon ap-chat-menu"
-            aria-label={`Move chat ${title()}`}
-            aria-haspopup="dialog"
-            title={chatMoveBlockedReason(status()) ?? "Move chat"}
-            disabled={!canMove()}
-            onClick={() => {
+            aria-label={`Chat actions for ${title()}`}
+            aria-haspopup="menu"
+            aria-expanded={menuOpen(item()?.projectId, id)}
+            title="Chat actions"
+            disabled={!props.isConnected || props.movingChat}
+            onClick={(event) => {
               const t = source();
-              if (t) props.onMoveChat(t);
+              if (!t) return;
+              setLibraryView({
+                kind: "menu",
+                anchor: event.currentTarget,
+                chat: t,
+                item: {
+                  projectId: t.projectId,
+                  name: t.title,
+                  target: { kind: "chat", threadId: t.id },
+                  version:
+                    item()?.thread?.library?.version ??
+                    props.threadSummaries[id]?.library?.version ??
+                    0,
+                },
+                blocked: () =>
+                  !!chatMoveBlockedReason(status()) || !!item()?.pendingPermissionCount,
+              });
             }}
           >
             <Icon name={Ellipsis} size={16} />
@@ -1145,6 +1173,35 @@ export function LeftSidebar(props: LeftSidebarProps) {
                           >
                             !
                           </span>
+                        </Show>
+                        <Show when={props.canEdit}>
+                          <button
+                            type="button"
+                            class="ap-icon ap-project-menu"
+                            aria-label={`Project actions for ${project()?.name ?? projectId}`}
+                            title="Project actions"
+                            aria-haspopup="menu"
+                            aria-expanded={menuOpen(projectId)}
+                            disabled={!props.isConnected || props.movingChat}
+                            onClick={(event) => {
+                              const p = project();
+                              if (!p) return;
+                              setLibraryView({
+                                kind: "menu",
+                                anchor: event.currentTarget,
+                                item: {
+                                  projectId,
+                                  name: p.name,
+                                  target: { kind: "project" },
+                                  version: p.library?.version ?? 0,
+                                },
+                                blocked: () =>
+                                  stats().runningCount > 0 || stats().pendingPermissionCount > 0,
+                              });
+                            }}
+                          >
+                            <Icon name={Ellipsis} size={16} />
+                          </button>
                         </Show>
                       </div>
                     </div>
@@ -1399,6 +1456,28 @@ export function LeftSidebar(props: LeftSidebarProps) {
           </Show>
         </div>
         <footer>
+          <Show when={props.canEdit}>
+            <div class="ap-library-nav">
+              <button
+                type="button"
+                class="ap-nav-row"
+                aria-haspopup="dialog"
+                onClick={() => setLibraryView({ kind: "list", status: "archived" })}
+              >
+                <Icon name={Archive} size={16} />
+                Archive
+              </button>
+              <button
+                type="button"
+                class="ap-nav-row"
+                aria-haspopup="dialog"
+                onClick={() => setLibraryView({ kind: "list", status: "trashed" })}
+              >
+                <Icon name={Trash2} size={16} />
+                Trash
+              </button>
+            </div>
+          </Show>
           <button type="button" class="ap-nav-row" onClick={() => props.onOpenPanel("settings")}>
             <Icon name={Settings2} size={16} />
             Settings &amp; status
@@ -1427,6 +1506,19 @@ export function LeftSidebar(props: LeftSidebarProps) {
           </button>
         </footer>
       </aside>
+      <Show when={libraryView()} keyed>
+        {(initial) => (
+          <LibraryDialog
+            initial={initial}
+            items={props.libraryItems}
+            projects={props.projects}
+            connected={props.isConnected && props.canEdit}
+            onManage={props.onManage}
+            onMove={props.onMoveChat}
+            onClose={() => setLibraryView(undefined)}
+          />
+        )}
+      </Show>
       <dialog
         ref={projectDialog}
         class="ap-project-dialog ap-scroll"
