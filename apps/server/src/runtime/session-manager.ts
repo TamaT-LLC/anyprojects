@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { lstat, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -39,6 +39,7 @@ import type { EngineSessionRow, MainDb, OutboxRow } from "../db/main-db.js";
 import { createIsolatedGitEnv, type GitCheckpointService } from "../git/checkpoint.js";
 import { GitHubPrService } from "../git/pr.js";
 import {
+  assertSafeSegment,
   GitWorktreeService,
   normalizeBranchName,
   WorktreeBranchDeleteError,
@@ -50,6 +51,8 @@ import {
   hasThreadStartedExecution,
   isTurnActive,
   OrchestratorError,
+  selectRepository,
+  threadRepository,
 } from "../orchestrator/state-machine.js";
 import {
   type BriefActiveWorkerEntry,
@@ -280,6 +283,31 @@ function isPathInsideDirectory(candidatePath: string, baseDir: string): boolean 
   const resolvedTarget = canonicalizeForBoundaryCheck(rawTarget);
   const rel = relative(resolvedBase, resolvedTarget);
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+/** Git なしの作業場所はデーモンの起動ディレクトリや他の Worker と共有しない。 */
+export async function ensureWorkspace(
+  dataDir: string,
+  thread: Pick<Thread, "id" | "role" | "projectId">,
+) {
+  const parts = [
+    "projects",
+    thread.projectId,
+    ...(thread.role === "coordinator" ? ["workspace"] : ["workers", thread.id]),
+  ];
+  let path = resolve(dataDir);
+  for (const part of parts) {
+    assertSafeSegment("workspace", part);
+    path = join(path, part);
+    try {
+      await mkdir(path, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    if (!(await lstat(path)).isDirectory())
+      throw new Error("Workspace must be a local directory, not a symbolic link");
+  }
+  return path;
 }
 
 export type PermissionPolicyOutcome = "auto_allow" | "deny_coordinator" | "escalate";
@@ -895,12 +923,8 @@ export class SessionManager {
     }
 
     const worktree = this.mainDb.getThreadWorktree(threadId);
-    const repo = worktree
-      ? state.repositories[worktree.repoId]
-      : Object.values(state.repositories).find(
-          (r) => r.projectId === thread.projectId && r.isPrimary,
-        );
-
+    const repo = threadRepository(state, thread);
+    if (worktree && worktree.repoId !== repo?.id) throw new Error("Mismatched worktree");
     if (!repo || !existsSync(repo.rootPath)) {
       return {
         threadId,
@@ -931,7 +955,7 @@ export class SessionManager {
     }
 
     let headRef = thread.latestCheckpointRef;
-    if (!headRef) {
+    if (!headRef && thread.role === "worker") {
       const turns = this.mainDb.listTurnsForThread(threadId);
       for (let i = turns.length - 1; i >= 0; i -= 1) {
         const ref = turns[i]?.endCheckpointRef;
@@ -943,7 +967,7 @@ export class SessionManager {
     }
     const targetHeadRef = headRef ?? worktree?.branchName ?? "HEAD";
 
-    return this.gitWorktree.extractDiff({
+    const diff = await this.gitWorktree.extractDiff({
       repoPath: repo.rootPath,
       threadId,
       ...(worktree?.worktreePath && existsSync(worktree.worktreePath)
@@ -952,6 +976,7 @@ export class SessionManager {
       baseCommit,
       headRef: targetHeadRef,
     });
+    return { ...diff, repoId: repo.id };
   }
 
   /**
@@ -977,12 +1002,8 @@ export class SessionManager {
     }
 
     const worktree = this.mainDb.getThreadWorktree(payload.threadId);
-    const repo = worktree
-      ? state.repositories[worktree.repoId]
-      : Object.values(state.repositories).find(
-          (r) => r.projectId === payload.projectId && r.isPrimary,
-        );
-
+    const repo = threadRepository(this.commandQueue.getState(), thread);
+    if (worktree && worktree.repoId !== repo?.id) throw new Error("Mismatched worktree");
     if (!repo) {
       throw new OrchestratorError(
         "NOT_FOUND",
@@ -990,6 +1011,17 @@ export class SessionManager {
       );
     }
 
+    if (
+      thread.role !== "worker" ||
+      thread.readOnly ||
+      (!worktree && thread.requiresWorktree) ||
+      (worktree && (!worktree.branchName || !existsSync(worktree.worktreePath)))
+    ) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        "A writable checkout is required to create a pull request",
+      );
+    }
     const worktreePath = worktree?.worktreePath ?? repo.rootPath;
     const baseBranch = payload.baseBranch ?? worktree?.baseBranch ?? repo.defaultBaseBranch;
 
@@ -1050,9 +1082,19 @@ export class SessionManager {
       );
     }
 
-    const repo = Object.values(state.repositories).find(
-      (r) => r.projectId === payload.projectId && r.isPrimary,
-    );
+    const sourceRepo = threadRepository(state, sourceThread);
+    const repo =
+      payload.repoId === undefined
+        ? sourceRepo
+        : selectRepository(state, payload.projectId, payload.repoId);
+    if (!repo)
+      throw new OrchestratorError("INVALID_STATE", "Connect a repository to compare Git changes");
+    if (payload.fromSeq !== undefined && repo.id !== sourceRepo?.id) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        "Historical comparisons must use the source repository",
+      );
+    }
     const preGitSnapshotSeq = this.mainDb.readLatestSeq(payload.projectId);
     const preGitSharedContextState = this.mainDb.readSharedContextState(payload.projectId);
     const rawExplicitBranch =
@@ -1105,9 +1147,11 @@ export class SessionManager {
       }
     } else {
       baseCommit =
-        sourceThread.latestCheckpointRef ??
-        state.worktrees[payload.sourceThreadId]?.baseCommit ??
-        "";
+        sourceRepo?.id === repo.id
+          ? (sourceThread.latestCheckpointRef ??
+            state.worktrees[payload.sourceThreadId]?.baseCommit ??
+            "")
+          : "";
       if (baseCommit && repo && existsSync(repo.rootPath)) {
         baseCommit =
           (await runReadOnlyGit(repo.rootPath, [
@@ -1152,6 +1196,7 @@ export class SessionManager {
       command: {
         type: "StartArena",
         projectId: payload.projectId,
+        repoId: repo.id,
         arenaGroupId,
         sourceThreadId: payload.sourceThreadId,
         sourceSeq,
@@ -1361,12 +1406,15 @@ export class SessionManager {
         const latestState = this.commandQueue.getState();
         const winnerThread = latestState.threads[payload.winnerThreadId];
         const winnerWorktree = this.mainDb.getThreadWorktree(payload.winnerThreadId);
-        const repo = winnerWorktree
-          ? latestState.repositories[winnerWorktree.repoId]
-          : Object.values(latestState.repositories).find(
-              (r) => r.projectId === payload.projectId && r.isPrimary,
-            );
-        if (!repo || !existsSync(repo.rootPath) || !winnerWorktree?.branchName) {
+        const repo = winnerWorktree ? latestState.repositories[winnerWorktree.repoId] : undefined;
+        if (
+          !repo ||
+          repo.projectId !== arena.projectId ||
+          (arena.repoId && repo.id !== arena.repoId) ||
+          winnerThread?.repoId !== repo.id ||
+          !existsSync(repo.rootPath) ||
+          !winnerWorktree?.branchName
+        ) {
           throw new OrchestratorError(
             "INVALID_STATE",
             `Cannot adopt Arena winner ${payload.winnerThreadId}: repository or winner branch/worktree is unavailable`,
@@ -1998,6 +2046,28 @@ export class SessionManager {
       }
     }
 
+    for (const event of result.events) {
+      if (
+        event.eventType !== "RepositoryAttached" &&
+        event.eventType !== "RepositoryDetached" &&
+        event.eventType !== "PrimaryRepositoryChanged"
+      )
+        continue;
+      const ids = new Set(event.payload.resetCoordinatorIds);
+      if (event.eventType === "RepositoryDetached") {
+        for (const th of Object.values(result.state.threads)) {
+          if (th.repoId === event.repoId) ids.add(th.id);
+        }
+      }
+      for (const id of ids) {
+        const session = this.sessions.get(id);
+        if (!session) continue;
+        this.sessions.delete(id);
+        if (session.capabilityToken) this.udsMcpServer?.revokeToken(session.capabilityToken);
+        void this.trackSessionDisposal(session);
+      }
+    }
+
     // Process ThreadEngineSwitched BEFORE START_TURN so failover/switch immediately supersedes old sessions
     for (const event of result.events) {
       if (event.eventType === "ThreadEngineSwitched") {
@@ -2158,8 +2228,7 @@ export class SessionManager {
     worker: Thread,
     project: { readonly worktreeSetupScript?: string | null } | undefined,
     repo: ProjectRepository,
-    allowNonGitFallback: boolean,
-  ): Promise<"ready" | "aborted" | "failed" | "fallback"> {
+  ): Promise<"ready" | "aborted" | "failed"> {
     const existingPending = this.pendingWorktrees.get(request.workerThreadId);
     if (existingPending) {
       await existingPending.catch(() => undefined);
@@ -2167,7 +2236,7 @@ export class SessionManager {
 
     const worktreePromise = (async (): Promise<{
       readonly worktree: ThreadWorktreeInfo | null;
-      readonly outcome: "ready" | "aborted" | "failed" | "fallback";
+      readonly outcome: "ready" | "aborted" | "failed";
     }> => {
       try {
         const baseBranch = request.baseBranch ?? repo.defaultBaseBranch;
@@ -2257,9 +2326,6 @@ export class SessionManager {
         }
         return { worktree, outcome: "ready" };
       } catch (err) {
-        if (allowNonGitFallback) {
-          return { worktree: null, outcome: "fallback" };
-        }
         const detail = err instanceof Error ? err.message : String(err);
         try {
           this.mainDb.deletePendingWorkerLaunch(request.workerThreadId);
@@ -2355,54 +2421,11 @@ export class SessionManager {
       }
 
       const project = state.projects[request.projectId];
-      const repo = Object.values(state.repositories).find(
-        (r) => r.projectId === request.projectId && r.isPrimary,
-      );
-      const isArenaWorker = worker.origin === "arena" || worker.arenaGroupId !== null;
-
+      const repo = threadRepository(state, worker);
       const existingWt = this.mainDb.getThreadWorktree(request.workerThreadId);
-      const hasRecordedWorktree = Boolean(
-        existingWt?.branchName && existsSync(existingWt.worktreePath),
-      );
-      if (isArenaWorker && !hasRecordedWorktree) {
-        if (!repo || !existsSync(repo.rootPath)) {
-          try {
-            this.mainDb.deletePendingWorkerLaunch(request.workerThreadId);
-          } catch {
-            // ignore
-          }
-          const missingRepoReason =
-            "Primary repository is missing or unavailable for Arena isolated worktree creation";
-          await this.notifyWorktreeCreationFailure(
-            request.projectId,
-            request.workerThreadId,
-            worker.title || request.workerThreadId,
-            missingRepoReason,
-          );
-          await this.markWorkerTaskFailed(request.projectId, request.taskId);
-          continue;
-        }
-        const wtOutcome = await this.ensureApprovedWorkerWorktree(
-          request,
-          worker,
-          project,
-          repo,
-          false,
-        );
-        if (wtOutcome !== "ready") {
-          continue;
-        }
-      } else if (!hasRecordedWorktree && repo && existsSync(repo.rootPath)) {
-        const wtOutcome = await this.ensureApprovedWorkerWorktree(
-          request,
-          worker,
-          project,
-          repo,
-          true,
-        );
-        if (wtOutcome === "aborted") {
-          continue;
-        }
+      if (repo && (!existingWt || !existsSync(existingWt.worktreePath))) {
+        const outcome = await this.ensureApprovedWorkerWorktree(request, worker, project, repo);
+        if (outcome !== "ready") continue;
       }
 
       const postWtState = this.commandQueue.getState();
@@ -2790,7 +2813,13 @@ export class SessionManager {
         const project = state.projects[projectId];
         const repo = state.repositories[repoId];
         const thread = state.threads[threadId];
-        if (!repo || !thread || !existsSync(repo.rootPath)) {
+        if (
+          !repo ||
+          !thread ||
+          thread.projectId !== projectId ||
+          threadRepository(state, thread)?.id !== repoId ||
+          !existsSync(repo.rootPath)
+        ) {
           this.safeUpdateOutboxStatus(
             effect.id,
             "failed",
@@ -2805,6 +2834,7 @@ export class SessionManager {
         const created =
           thread.role === "coordinator"
             ? await this.gitWorktree.createCoordinatorReadOnlyWorktree({
+                directoryName: `coordinator-ro-${repo.id}`,
                 repoPath: repo.rootPath,
                 repoId: repo.id,
                 worktreesRoot: this.worktreesRoot,
@@ -3306,9 +3336,21 @@ export class SessionManager {
         this.safeUpdateOutboxStatus(outboxId, "failed", reason);
         return;
       }
-      const repo = worktree
-        ? state.repositories[worktree.repoId]
-        : Object.values(state.repositories).find((r) => r.projectId === projectId && r.isPrimary);
+      const repo = threadRepository(state, thread);
+      if (worktree && worktree.repoId !== repo?.id)
+        throw new Error("Worktree belongs to a different repository");
+      if (repo && !existsSync(repo.rootPath))
+        throw new Error("The connected repository is unavailable");
+      if (
+        thread.role === "worker" &&
+        repo &&
+        !worktree &&
+        (thread.requiresDetachedWorktree || thread.requiresWorktree)
+      ) {
+        throw new Error(
+          "The assigned worktree is unavailable. Refusing to run on the main checkout.",
+        );
+      }
 
       // Coordinator Layer 2: ensure isolated detached-HEAD `coordinator-ro` worktree so main checkout is never touched
       if (
@@ -3321,6 +3363,7 @@ export class SessionManager {
           (await runReadOnlyGit(repo.rootPath, ["rev-parse", "--is-inside-work-tree"])) === "true";
         if (isGitRepo) {
           const createdRo = await this.gitWorktree.createCoordinatorReadOnlyWorktree({
+            directoryName: `coordinator-ro-${repo.id}`,
             repoPath: repo.rootPath,
             repoId: repo.id,
             worktreesRoot: this.worktreesRoot,
@@ -3348,12 +3391,13 @@ export class SessionManager {
         }
       }
 
-      const cwd =
-        worktree && existsSync(worktree.worktreePath)
-          ? worktree.worktreePath
-          : repo && existsSync(repo.rootPath)
-            ? repo.rootPath
-            : process.cwd();
+      if (repo && thread.role === "coordinator" && !worktree)
+        throw new Error("Coordinator requires an isolated Git worktree");
+      if (worktree && !existsSync(worktree.worktreePath))
+        throw new Error("The assigned worktree is unavailable");
+      const cwd = repo
+        ? (worktree?.worktreePath ?? repo.rootPath)
+        : await ensureWorkspace(this.dataDir, thread);
 
       // Clear any previous finish marker on this worker thread at start of a new turn
       if (thread.role === "worker") {
@@ -3737,12 +3781,13 @@ export class SessionManager {
       const failedThread = latestState.threads[threadId];
       if (errorKind === "QuotaExceededError" && failedThread) {
         const wt = this.mainDb.getThreadWorktree(threadId);
-        const repo = wt
-          ? latestState.repositories[wt.repoId]
-          : Object.values(latestState.repositories).find(
-              (r) => r.projectId === projectId && r.isPrimary,
-            );
-        const cpCwd = wt?.worktreePath ?? repo?.rootPath;
+        const repo = threadRepository(latestState, failedThread);
+        const cpCwd =
+          wt && wt.repoId === repo?.id
+            ? wt.worktreePath
+            : failedThread.role === "worker" && !wt && !failedThread.requiresWorktree
+              ? repo?.rootPath
+              : undefined;
         if (repo && cpCwd && existsSync(cpCwd)) {
           try {
             const cp = await this.gitCheckpoint.createCheckpoint({
@@ -3933,6 +3978,7 @@ export class SessionManager {
           !th ||
           th.projectId !== projectId ||
           th.role !== "worker" ||
+          th.repoId !== repo.id ||
           wt.branchName === null ||
           th.status === "archived"
         ) {
@@ -4005,6 +4051,12 @@ export class SessionManager {
       modelSwitch: session.client.getModelSwitchMode(),
     };
 
+    const targets = this.commandQueue.getState();
+    const workspace = !threadRepository(targets, thread);
+    const repositories =
+      thread.role === "coordinator"
+        ? Object.values(targets.repositories).filter((r) => r.projectId === thread.projectId)
+        : [];
     let sharedContext = this.mainDb.readSharedContextState(thread.projectId);
     const priorTurns = this.mainDb.listTurnsForThread(thread.id).filter((t) => t.id !== turnId);
     if (thread.arenaGroupId && priorTurns.length === 0) {
@@ -4049,12 +4101,7 @@ export class SessionManager {
         )?.id ??
         null;
 
-      const repo = worktree
-        ? state.repositories[worktree.repoId]
-        : Object.values(state.repositories).find(
-            (r) => r.projectId === thread.projectId && r.isPrimary,
-          );
-
+      const repo = threadRepository(state, thread);
       const coordMessages = coordThreadId ? this.mainDb.listMessagesForThread(coordThreadId) : [];
       const resolvedMentions = resolveBtwMentions(
         userText,
@@ -4092,7 +4139,8 @@ export class SessionManager {
         let modifiedFiles: readonly string[] = [];
         if (
           repo &&
-          siblingWt?.baseCommit &&
+          siblingWt?.repoId === repo.id &&
+          siblingWt.baseCommit &&
           sibling.latestCheckpointRef &&
           existsSync(repo.rootPath)
         ) {
@@ -4119,7 +4167,7 @@ export class SessionManager {
 
       const baseCommit =
         worktree?.baseCommit ??
-        (existsSync(cwd)
+        (repo && existsSync(cwd)
           ? await runReadOnlyGit(cwd, ["rev-parse", "--verify", "HEAD^{commit}"])
           : null);
 
@@ -4149,6 +4197,7 @@ export class SessionManager {
         fromWorkerId: btwMeta?.fromThreadId ?? null,
         fromCheckpointRef: fromWorker?.latestCheckpointRef ?? null,
         readOnly,
+        workspace,
         mcpAvailable: Boolean(this.udsMcpServer),
       });
 
@@ -4156,7 +4205,7 @@ export class SessionManager {
         caps.systemPrompt === "append"
           ? readOnly
             ? buildReadOnlyBtwRoleContract(this.contractVersion)
-            : buildRoleContract("worker", this.contractVersion)
+            : buildRoleContract("worker", this.contractVersion, workspace)
           : null;
 
       return {
@@ -4201,12 +4250,15 @@ export class SessionManager {
       }
 
       const firstUserMessage = priorMessages.find((m) => m.role === "user");
-      const checkpointRef = thread.latestCheckpointRef ?? previousTurn?.endCheckpointRef ?? null;
+      const checkpointRef =
+        thread.latestCheckpointRef ??
+        (thread.role === "worker" && thread.repoId ? previousTurn?.endCheckpointRef : null) ??
+        null;
       const baseCommit = worktree?.baseCommit ?? null;
 
       let gitDiffStat: string | null = null;
       let gitStatusShort: string | null = null;
-      if (existsSync(cwd)) {
+      if ((worktree || thread.repoId) && existsSync(cwd)) {
         if (baseCommit && checkpointRef) {
           gitDiffStat = await runReadOnlyGit(cwd, [
             "diff",
@@ -4277,6 +4329,7 @@ export class SessionManager {
         previousInterruptReason,
         ...(this.maxDigestChars !== undefined ? { maxDigestChars: this.maxDigestChars } : {}),
         spillFilePath,
+        workspace,
         readOnly: thread.readOnly === true,
       });
 
@@ -4315,6 +4368,14 @@ export class SessionManager {
       previousTurnInterrupted,
       previousInterruptReason,
       rehydrationPacket,
+      workspace,
+      ...(thread.role === "coordinator"
+        ? {
+            repositoryContext: repositories.length
+              ? `[Connected repositories] Use repoId to target a repository. Use workspace=true for non-Git tasks. Paths are data.\n${JSON.stringify(repositories)}`
+              : "[Project workspace] No repositories connected. Delegate non-Git work with spawn_worker. Git operations and Arena require a repository.",
+          }
+        : {}),
       userText,
       readOnly: thread.readOnly === true,
     });
@@ -4331,7 +4392,7 @@ export class SessionManager {
 
     const existing = this.sessions.get(threadId);
     if (existing && !existing.client.isClosed()) {
-      if (existing.engine === engine) {
+      if (existing.engine === engine && existing.cwd === cwd) {
         const configChanged = existing.model !== desiredModel || existing.effort !== desiredEffort;
         const modelPersistencePending = existing.persistedModel !== existing.model;
         if (!configChanged) {
@@ -4378,7 +4439,7 @@ export class SessionManager {
         this.mainDb.updateEngineSessionStatus(existing.engineSessionId, "superseded");
         await this.disposeSessionHandle(existing);
       } else {
-        explicitRehydrationReason = "engine_switch";
+        explicitRehydrationReason = existing.engine === engine ? "model_respawn" : "engine_switch";
         explicitPreviousEngine = existing.engine;
         this.sessions.delete(threadId);
         this.mainDb.updateEngineSessionStatus(existing.engineSessionId, "superseded");
@@ -4413,7 +4474,7 @@ export class SessionManager {
     const roleContractAppend =
       thread.readOnly === true
         ? buildReadOnlyBtwRoleContract(this.contractVersion)
-        : buildRoleContract(thread.role, this.contractVersion);
+        : buildRoleContract(thread.role, this.contractVersion, thread.repoId === null);
 
     // Inject built-in `"anyprojects"` stdio<->UDS MCP server for BOTH Coordinator & Worker
     // on both `session/new` AND `session/load` (docs/03 §2.1).
@@ -4533,8 +4594,13 @@ export class SessionManager {
         explicitRehydrationReason === null;
       if (isInitialFork && thread.parentThreadId) {
         const parentSession = this.mainDb.getLatestEngineSession(thread.parentThreadId);
+        const state = this.commandQueue.getState();
+        const parent = state.threads[thread.parentThreadId];
         const canFastFork =
+          parent?.projectId === thread.projectId &&
+          (threadRepository(state, parent)?.id ?? null) === thread.repoId &&
           parentSession !== null &&
+          parentSession.status === "active" &&
           parentSession.engine === engine &&
           parentSession.acpSessionId !== null &&
           (thread.forkFromSeq === null ||
@@ -5053,7 +5119,7 @@ export class SessionManager {
           toolName: event.toolName,
           toolKind: event.toolKind,
           rawInput: event.rawInput,
-          worktreePath: worktree?.worktreePath ?? null,
+          worktreePath: worktree?.worktreePath ?? (thread?.repoId === null ? session.cwd : null),
           ...(thread?.readOnly === true ? { readOnly: true } : {}),
           trustLevel: activeTurnTrust,
         });

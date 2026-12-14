@@ -41,6 +41,82 @@ describe("WorkspaceWsClient", () => {
     vi.useRealTimers();
   });
 
+  it("未接続の作成、接続の完了通知、対象の明示と切断を同期する", () => {
+    const settled = vi.fn();
+    const store = createWorkspaceStore({
+      resubscribe: vi.fn(),
+      requestBody: vi.fn(),
+      onCommandSettled: settled,
+    });
+    const socket = new MockWebSocket("ws://127.0.0.1:43120/ws");
+    const client = createWorkspaceWsClient({ store, createSocket: () => socket });
+    try {
+      socket.simulateOpen();
+      const { projectId, primaryThreadId } = client.createProject({ name: "Research" });
+      const created = socket.sent.at(-1);
+      expect(created).toMatchObject({
+        t: "command",
+        payload: { type: "CreateProject", name: "Research" },
+      });
+      if (created?.t !== "command") throw new Error("Missing command");
+      expect(created.payload).not.toHaveProperty("repoId");
+      expect(created.payload).not.toHaveProperty("rootPath");
+      const connected = client.changeRepository({
+        type: "AttachRepository",
+        projectId,
+        rootPath: "/repo",
+      });
+      const repo = {
+        id: "a",
+        projectId,
+        isPrimary: true,
+        rootPath: "/repo",
+        defaultBaseBranch: "main",
+      };
+      socket.simulateMessage({
+        t: "delta",
+        prevSeq: 0,
+        seq: 1,
+        ops: [{ op: "repositories.changed", projectId, repositories: [repo] }],
+      });
+      expect(store.state.repositories.a).toEqual(repo);
+      socket.simulateMessage({
+        t: "command.ack",
+        commandId: connected.commandId,
+        seq: 1,
+        ok: true,
+      });
+      expect(settled).toHaveBeenCalledWith(connected.commandId, true);
+      client.requestBtw({
+        projectId,
+        coordinatorThreadId: primaryThreadId,
+        text: "draft",
+        repoId: null,
+      });
+      expect(socket.sent.at(-1)).toMatchObject({ payload: { type: "BtwRequested", repoId: null } });
+      client.createThread({ projectId, title: "UI", repoId: "a" });
+      expect(socket.sent.at(-1)).toMatchObject({ payload: { type: "CreateThread", repoId: "a" } });
+      client.startArena({
+        projectId,
+        sourceThreadId: primaryThreadId,
+        engines: ["claude", "codex"],
+        prompt: "A/B",
+        title: "Test",
+        repoId: "a",
+      });
+      expect(socket.sent.at(-1)).toMatchObject({ payload: { type: "StartArena", repoId: "a" } });
+      socket.simulateMessage({
+        t: "delta",
+        prevSeq: 1,
+        seq: 2,
+        ops: [{ op: "repositories.changed", projectId, repositories: [] }],
+      });
+      expect(store.state.repositories.a).toBeUndefined();
+    } finally {
+      client.dispose();
+    }
+  });
+
   it("subscribes on open, sends typed Phase 1 commands, and reconnects with epoch/lastSeq", () => {
     vi.useFakeTimers();
     const sockets: MockWebSocket[] = [];

@@ -3,6 +3,7 @@ import {
   type ArenaGroup,
   type EngineId,
   type Project,
+  type ProjectRepository,
   type ProjectThreadSummary,
   type SubscriptionRecord,
   type Thread,
@@ -31,6 +32,7 @@ import type { ConnectionModeLabel } from "../remote-auth.js";
 import type { ConnectionStatus } from "../ws-client.js";
 import { ENGINE_META, ThreadStatusDot } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
+import { RepositorySelect, repositoryName, threadTarget } from "./RepositoryControls.js";
 import type { RightPaneTab } from "./RightInspector.js";
 import {
   countEnabledSubscriptions,
@@ -307,6 +309,7 @@ export interface NewThreadEngineConfig {
 }
 
 export interface NewThreadDraft {
+  readonly repoId?: string | null | undefined;
   readonly open: boolean;
   readonly title: string;
   readonly engine: EngineId;
@@ -393,6 +396,7 @@ export function resetNewThreadDraftInMap(
       model: "",
       effort: "",
       modelByEngine: {},
+      repoId: undefined,
       createWorktree: true,
     },
     defaultWorkerEngine,
@@ -418,6 +422,7 @@ export function shouldResetNewProjectForm(
 }
 
 export interface CreateWorkerThreadInput {
+  readonly repoId: string | null;
   readonly title: string;
   readonly preferredEngine: EngineId;
   readonly createWorktree: boolean;
@@ -426,6 +431,8 @@ export interface CreateWorkerThreadInput {
 }
 
 export interface LeftSidebarProps {
+  readonly repositories: readonly ProjectRepository[];
+  readonly startWithRepository: boolean;
   readonly connectionStatus: ConnectionStatus;
   readonly projects: readonly Project[];
   readonly activeProjectId: string;
@@ -484,11 +491,12 @@ export function LeftSidebar(props: LeftSidebarProps) {
   const [baseBranch, setBaseBranch] = createSignal("main");
   const [coordEngine, setCoordEngine] = createSignal<EngineId>("claude");
   const [workerEngine, setWorkerEngine] = createSignal<EngineId>("codex");
+  let projectNameInput: HTMLInputElement | undefined;
   let projectPathInput: HTMLInputElement | undefined;
-  const openProjectDialog = () => {
+  const openProjectDialog = (focusPath = false) => {
     if (!props.canEdit || !projectDialog || projectDialog.open) return;
     projectDialog.showModal();
-    projectPathInput?.focus();
+    (focusPath ? projectPathInput : projectNameInput)?.focus();
   };
   let lastOpenNewProjectTick = props.openNewProjectTick ?? 0;
   let lastProjectCreateResetTick = props.projectCreateReset?.tick ?? 0;
@@ -497,7 +505,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
     const tick = props.openNewProjectTick ?? 0;
     if (tick > lastOpenNewProjectTick) {
       lastOpenNewProjectTick = tick;
-      openProjectDialog();
+      openProjectDialog(props.startWithRepository);
     }
   });
 
@@ -620,7 +628,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
     }
     const rootPath = projectPath().trim();
     const name = projectName().trim() || inferProjectNameFromPath(rootPath);
-    if (!name || !rootPath) {
+    if (!name) {
       return;
     }
     const result = props.onCreateProject({
@@ -654,10 +662,16 @@ export function LeftSidebar(props: LeftSidebarProps) {
     }
     const model = draft.model.trim();
     const effort = draft.effort.trim();
+    const repoId =
+      draft.repoId === undefined
+        ? (props.repositories.find((repo) => repo.isPrimary)?.id ?? null)
+        : draft.repoId;
+    if (repoId && !props.repositories.some((repo) => repo.id === repoId)) return;
     props.onCreateThread({
+      repoId,
       title,
       preferredEngine: draft.engine,
-      createWorktree: draft.createWorktree,
+      createWorktree: !!repoId && draft.createWorktree,
       ...(model.length > 0 ? { model } : {}),
       ...(effort.length > 0 ? { effort } : {}),
     });
@@ -704,6 +718,9 @@ export function LeftSidebar(props: LeftSidebarProps) {
         <span class="block truncate">{arena.title}</span>
         <span class="block truncate text-xs text-zinc-400">
           {arena.workerThreadIds.length} versions · {ARENA_STATUS[arena.status]}
+          <Show when={props.repositories.find((r) => r.id === arena.repoId)}>
+            {(repo) => ` · ${repositoryName(repo(), props.repositories)}`}
+          </Show>
         </span>
       </span>
     </button>
@@ -715,6 +732,13 @@ export function LeftSidebar(props: LeftSidebarProps) {
     const branch = () => props.worktreesByThread[id]?.branchName ?? item()?.worktreeBranch;
     const status = () => item()?.status ?? "idle";
     const coordinator = () => item()?.role === "coordinator";
+    const targetLabel = () => {
+      const thread = item()?.thread;
+      if (thread?.role !== "worker" || thread.projectId !== props.activeProjectId) return undefined;
+      if (props.repositories.length <= 1 && props.repositories.some((r) => r.id === thread.repoId))
+        return undefined;
+      return threadTarget(thread, props.repositories);
+    };
     const title = () => item()?.title ?? id;
     const reminder = () => (status() === "archived" ? null : item()?.remindAt);
     const conflicts = () =>
@@ -729,7 +753,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
           data-reminded-worker={reminder() ? id : undefined}
           data-archived-worker={status() === "archived" ? id : undefined}
           aria-current={selected() ? "page" : undefined}
-          title={[title(), branch(), item()?.thread?.remindNote, conflicts()]
+          title={[title(), targetLabel(), branch(), item()?.thread?.remindNote, conflicts()]
             .filter(Boolean)
             .join("\n")}
           onClick={() => {
@@ -754,6 +778,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                 {ENGINE_META[item()?.preferredEngine ?? "claude"].label} ·{" "}
                 {reminder() ? formatReminderTime(reminder() ?? null) : THREAD_LABEL[status()]}
                 {item()?.readOnly ? " · Read only" : ""}
+                <Show when={targetLabel()}>{(target) => ` · ${target()}`}</Show>
               </span>
             </Show>
           </span>
@@ -819,7 +844,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
               aria-label="New project"
               aria-haspopup="dialog"
               disabled={!props.canEdit}
-              onClick={openProjectDialog}
+              onClick={() => openProjectDialog()}
             >
               <Icon name={Plus} size={14} />
               New
@@ -1029,20 +1054,37 @@ export function LeftSidebar(props: LeftSidebarProps) {
                                 </For>
                               </select>
                             </div>
-                            <label class="flex items-center gap-1.5 text-[11px] text-zinc-300 select-none">
-                              <input
-                                type="checkbox"
-                                aria-label="Create Isolated Worktree"
-                                checked={threadDraft().createWorktree}
-                                onChange={(ev) =>
-                                  updateNewThreadDraft(projectId, {
-                                    createWorktree: ev.currentTarget.checked,
-                                  })
-                                }
-                                class="rounded border-zinc-700 bg-zinc-950 accent-emerald-500"
+                            <Show
+                              when={props.repositories.length > 0}
+                              fallback={
+                                <p class="text-xs text-zinc-400">Private workspace · No Git</p>
+                              }
+                            >
+                              <RepositorySelect
+                                label="Worker target"
+                                repositories={props.repositories}
+                                value={threadDraft().repoId}
+                                onChange={(repoId) => updateNewThreadDraft(projectId, { repoId })}
                               />
-                              Isolated Git Worktree
-                            </label>
+                            </Show>
+                            <Show
+                              when={props.repositories.length > 0 && threadDraft().repoId !== null}
+                            >
+                              <label class="flex items-center gap-1.5 text-[11px] text-zinc-300 select-none">
+                                <input
+                                  type="checkbox"
+                                  aria-label="Create Isolated Worktree"
+                                  checked={threadDraft().createWorktree}
+                                  onChange={(ev) =>
+                                    updateNewThreadDraft(projectId, {
+                                      createWorktree: ev.currentTarget.checked,
+                                    })
+                                  }
+                                  class="rounded border-zinc-700 bg-zinc-950 accent-emerald-500"
+                                />
+                                Isolated Git Worktree
+                              </label>
+                            </Show>
                             <p class="text-[10.5px] leading-snug text-zinc-400">
                               This creates a separate conversation without adding a task to the
                               board.
@@ -1050,7 +1092,13 @@ export function LeftSidebar(props: LeftSidebarProps) {
                             <button
                               type="submit"
                               disabled={
-                                !props.isConnected || !props.canEdit || !threadDraft().title.trim()
+                                !props.isConnected ||
+                                !props.canEdit ||
+                                !threadDraft().title.trim() ||
+                                (!!threadDraft().repoId &&
+                                  !props.repositories.some(
+                                    (repo) => repo.id === threadDraft().repoId,
+                                  ))
                               }
                               class="w-full rounded bg-emerald-600 px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
                             >
@@ -1220,7 +1268,21 @@ export function LeftSidebar(props: LeftSidebarProps) {
             </button>
           </div>
           <fieldset disabled={props.creatingProject}>
-            <label for="repo-path">Local repository path</label>
+            <label for="repo-name">Project name</label>
+            <input
+              ref={projectNameInput}
+              id="repo-name"
+              type="text"
+              placeholder="What are you working on?"
+              value={projectName()}
+              onInput={(ev) => {
+                setProjectNameEdited(ev.currentTarget.value.trim().length > 0);
+                setProjectName(ev.currentTarget.value);
+              }}
+            />
+            <label for="repo-path">
+              Local repository path <span class="font-normal text-zinc-400">(optional)</span>
+            </label>
             <input
               ref={projectPathInput}
               type="text"
@@ -1229,7 +1291,6 @@ export function LeftSidebar(props: LeftSidebarProps) {
               spellcheck={false}
               autocomplete="off"
               value={projectPath()}
-              required
               aria-describedby="repo-path-help"
               onInput={(ev) => {
                 const path = ev.currentTarget.value;
@@ -1238,25 +1299,15 @@ export function LeftSidebar(props: LeftSidebarProps) {
               }}
             />
             <p id="repo-path-help">
-              Use the full path to a Git repository on the machine running AnyProjects.
+              Leave blank to start in a private workspace. You can connect repositories later in
+              Settings.
             </p>
-            <label for="repo-name">Project name</label>
-            <input
-              id="repo-name"
-              type="text"
-              placeholder="Defaults to folder name"
-              value={projectName()}
-              onInput={(ev) => {
-                setProjectNameEdited(ev.currentTarget.value.trim().length > 0);
-                setProjectName(ev.currentTarget.value);
-              }}
-            />
             <details>
               <summary>
-                <span>Engines and base branch</span>
+                <span>{projectPath().trim() ? "Engines and base branch" : "Engines"}</span>
                 <span class="ml-auto min-w-0 truncate text-xs text-zinc-400">
                   {ENGINE_META[coordEngine()].shortLabel} / {ENGINE_META[workerEngine()].shortLabel}{" "}
-                  · {baseBranch() || "main"}
+                  {projectPath().trim() && `· ${baseBranch() || "main"}`}
                 </span>
                 <Icon name={ChevronDown} size={15} />
               </summary>
@@ -1286,14 +1337,16 @@ export function LeftSidebar(props: LeftSidebarProps) {
                   </select>
                 </div>
               </div>
-              <label for="new-project-branch">Base branch</label>
-              <input
-                type="text"
-                id="new-project-branch"
-                placeholder="main"
-                value={baseBranch()}
-                onInput={(ev) => setBaseBranch(ev.currentTarget.value)}
-              />
+              <Show when={projectPath().trim()}>
+                <label for="new-project-branch">Base branch</label>
+                <input
+                  type="text"
+                  id="new-project-branch"
+                  placeholder="main"
+                  value={baseBranch()}
+                  onInput={(ev) => setBaseBranch(ev.currentTarget.value)}
+                />
+              </Show>
             </details>
           </fieldset>
           <Show when={props.projectCreateError}>{(error) => <p role="alert">{error()}</p>}</Show>
@@ -1311,7 +1364,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                 props.creatingProject ||
                 !props.isConnected ||
                 !props.canEdit ||
-                !projectPath().trim()
+                !(projectName().trim() || inferProjectNameFromPath(projectPath()))
               }
             >
               {props.creatingProject ? "Creating…" : "Create Project"}

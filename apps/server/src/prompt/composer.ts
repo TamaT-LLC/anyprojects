@@ -12,8 +12,10 @@ export const INTERRUPTED_TURN_PREAMBLE =
 const ROLE_CONTRACT_COORDINATOR_BODY =
   "You are the Project Coordinator. Never edit repository files directly; delegate implementation via spawn_worker / fork_arena and coordinate via Shared Context. Role discipline is enforced primarily via MCP tool descriptions and reinforced via preamble.";
 
-const ROLE_CONTRACT_WORKER_BODY =
-  "You are an isolated Worker running in a dedicated Git worktree. Always call finish({ status, summary, nextSteps }) before ending your final turn when the MCP tool is available, and call checkpoint({ summary, nextSteps }) at major milestones.";
+function workerContract(workspace: boolean) {
+  const location = workspace ? "private non-Git workspace" : "dedicated Git worktree";
+  return `You are an isolated Worker running in a ${location}. Always call finish({ status, summary, nextSteps }) before ending your final turn when the MCP tool is available, and call checkpoint({ summary, nextSteps }) at major milestones.`;
+}
 
 const ROLE_CONTRACT_READ_ONLY_BTW_BODY =
   "You are a Read-Only Quick-Answer Worker spawned via /btw --read-only (or /ask). NEVER modify, create, or delete repository files or run mutating shell/git commands. Inspect code read-only and answer the user's question concisely and directly.";
@@ -21,8 +23,12 @@ const ROLE_CONTRACT_READ_ONLY_BTW_BODY =
 /**
  * Builds the concise (<400 tokens) Role Contract text injected across all 4 engines.
  */
-export function buildRoleContract(role: ThreadRole, contractVersion: number): string {
-  const body = role === "coordinator" ? ROLE_CONTRACT_COORDINATOR_BODY : ROLE_CONTRACT_WORKER_BODY;
+export function buildRoleContract(
+  role: ThreadRole,
+  contractVersion: number,
+  workspace = false,
+): string {
+  const body = role === "coordinator" ? ROLE_CONTRACT_COORDINATOR_BODY : workerContract(workspace);
   return `[Role Contract v${contractVersion}] ${body}`;
 }
 
@@ -31,6 +37,7 @@ export function buildReadOnlyBtwRoleContract(contractVersion: number): string {
 }
 
 export interface PromptComposeInput {
+  readonly repositoryContext?: string;
   readonly role: ThreadRole;
   readonly caps: EngineCaps;
   readonly contractVersion: number;
@@ -55,6 +62,7 @@ export interface PromptComposeInput {
   /** Optional deterministic Rehydration Handoff Packet for the first turn of a new session generation. */
   readonly rehydrationPacket?: string | null;
   /** True for read-only `/btw --read-only` or `/ask` workers so role contract forbids file edits. */
+  readonly workspace?: boolean;
   readonly readOnly?: boolean;
 }
 
@@ -84,7 +92,7 @@ export function composeTurnPrompt(input: PromptComposeInput): ComposedTurnPrompt
 
   const roleContractText = input.readOnly
     ? buildReadOnlyBtwRoleContract(input.contractVersion)
-    : buildRoleContract(input.role, input.contractVersion);
+    : buildRoleContract(input.role, input.contractVersion, input.workspace);
   const systemPromptAppend = input.caps.systemPrompt === "append" ? roleContractText : null;
 
   let roleContractInjected = false;
@@ -151,8 +159,12 @@ export function composeTurnPrompt(input: PromptComposeInput): ComposedTurnPrompt
       input.previousInterruptReason && input.previousInterruptReason.trim().length > 0
         ? ` (reason: ${input.previousInterruptReason.trim()})`
         : "";
-    preambleSections.push(`[Interruption Notice] ${INTERRUPTED_TURN_PREAMBLE}${reasonSuffix}`);
+    preambleSections.push(
+      `[Interruption Notice] ${input.workspace ? "Previous turn was interrupted; check workspace files before continuing." : INTERRUPTED_TURN_PREAMBLE}${reasonSuffix}`,
+    );
   }
+
+  if (input.repositoryContext) preambleSections.push(input.repositoryContext);
 
   if (input.inboxSummaryLines.length > 0) {
     preambleSections.push(`[Pending Inbox Notifications]\n${input.inboxSummaryLines.join("\n")}`);
@@ -244,6 +256,7 @@ export interface RehydrationPacketInput {
   /** Pre-allocated path where the caller will write `spillContent` if `spilled` is true. */
   readonly spillFilePath?: string | null;
   /** True for read-only `/btw --read-only` / `/ask` workers so rehydration preserves no-edit rules. */
+  readonly workspace?: boolean;
   readonly readOnly?: boolean;
 }
 
@@ -468,7 +481,7 @@ function buildConversationDigest(input: RehydrationPacketInput): {
 export function composeRehydrationPacket(input: RehydrationPacketInput): ComposedRehydrationPacket {
   const roleContract = input.readOnly
     ? buildReadOnlyBtwRoleContract(input.contractVersion)
-    : buildRoleContract(input.role, input.contractVersion);
+    : buildRoleContract(input.role, input.contractVersion, input.workspace);
   const contextText =
     input.contextSnapshotText && input.contextSnapshotText.trim().length > 0
       ? input.contextSnapshotText.trim()
@@ -530,7 +543,9 @@ export function composeRehydrationPacket(input: RehydrationPacketInput): Compose
       ? input.gitStatusShort.trim()
       : "(working tree clean)",
   );
-  const section4 = fsLines.join("\n");
+  const section4 = input.workspace
+    ? "## 4. Filesystem State\nPrivate workspace. No Git history or checkpoints."
+    : fsLines.join("\n");
 
   const transitionDesc = input.previousEngine
     ? `${input.previousEngine} -> ${input.targetEngine}`
@@ -550,7 +565,9 @@ export function composeRehydrationPacket(input: RehydrationPacketInput): Compose
       input.previousInterruptReason && input.previousInterruptReason.trim().length > 0
         ? ` (reason: ${input.previousInterruptReason.trim()})`
         : "";
-    resumeLines.push(`- IMPORTANT: ${INTERRUPTED_TURN_PREAMBLE}${reasonSuffix}`);
+    resumeLines.push(
+      `- IMPORTANT: ${input.workspace ? "Previous turn was interrupted; check workspace files before continuing." : INTERRUPTED_TURN_PREAMBLE}${reasonSuffix}`,
+    );
   }
   if (input.readOnly) {
     resumeLines.push(
@@ -648,6 +665,7 @@ export interface BriefPacketInput {
   readonly fromWorkerId?: string | null;
   readonly fromCheckpointRef?: string | null;
   /** True for `/ask` or `/btw --read-only` detached quick-answer mode (no worktree / no file edits). */
+  readonly workspace?: boolean;
   readonly readOnly?: boolean;
   /** Whether the built-in `"anyprojects"` MCP server is available (`enableControlSocket !== false`). Defaults to `true`. */
   readonly mcpAvailable?: boolean;
@@ -807,7 +825,7 @@ export function composeBriefPacket(input: BriefPacketInput): ComposedBriefPacket
     readOnly ? "## 1. Worker Role Contract (Read-Only Quick Answer)" : "## 1. Worker Role Contract",
     readOnly
       ? buildReadOnlyBtwRoleContract(input.contractVersion)
-      : buildRoleContract("worker", input.contractVersion),
+      : buildRoleContract("worker", input.contractVersion, input.workspace),
   ].join("\n");
 
   // Section 2: Shared Context Snapshot (fixed version)
@@ -825,7 +843,7 @@ export function composeBriefPacket(input: BriefPacketInput): ComposedBriefPacket
   const section3Lines: string[] = [
     "## 3. /btw Instruction & Resolved @file Mentions",
     `- Worker: ${input.workerTitle} (${input.workerThreadId})`,
-    `- Mode: ${readOnly ? "read-only (detached, no file modifications)" : "isolated worktree"}`,
+    `- Mode: ${readOnly ? "read-only (detached, no file modifications)" : input.workspace ? "private non-Git workspace" : "isolated worktree"}`,
     "",
     "### Verbatim User Prompt",
     input.btwPrompt,

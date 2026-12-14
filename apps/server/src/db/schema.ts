@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS outbox (
 );
 CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox(status, created_seq);
 
--- 2. Projects & Multi-Repository Projections (Phase 1 behavior enforces N=1)
+-- 2. Projects & Multi-Repository Projections
 CREATE TABLE IF NOT EXISTS projects (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -65,13 +65,15 @@ CREATE TABLE IF NOT EXISTS project_repositories (
   project_id TEXT NOT NULL REFERENCES projects(id),
   root_path TEXT NOT NULL,
   default_base_branch TEXT NOT NULL,
-  is_primary INTEGER NOT NULL DEFAULT 1
+  is_primary INTEGER NOT NULL DEFAULT 1,
+  attached INTEGER NOT NULL DEFAULT 1
 );
 
 -- 3. Threads, Worktrees, Engine Sessions & Turns
 CREATE TABLE IF NOT EXISTS threads (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(id),
+  repo_id TEXT REFERENCES project_repositories(id),
   role TEXT NOT NULL CHECK (role IN ('coordinator', 'worker')),
   origin TEXT NOT NULL CHECK (origin IN ('primary', 'spawned', 'btw', 'fork', 'arena')),
   arena_group_id TEXT,
@@ -86,6 +88,7 @@ CREATE TABLE IF NOT EXISTS threads (
     'reminded', 'needs_input', 'blocked', 'completed', 'failed', 'archived'
   )),
   read_only INTEGER NOT NULL DEFAULT 0,
+  requires_worktree INTEGER NOT NULL DEFAULT 0,
   requires_detached_worktree INTEGER NOT NULL DEFAULT 0,
   routing_json TEXT,
   used_families_json TEXT,
@@ -313,6 +316,7 @@ CREATE TABLE IF NOT EXISTS processes (
 CREATE TABLE IF NOT EXISTS arenas (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(id),
+  repo_id TEXT REFERENCES project_repositories(id),
   title TEXT NOT NULL,
   prompt TEXT NOT NULL,
   base_commit TEXT NOT NULL,

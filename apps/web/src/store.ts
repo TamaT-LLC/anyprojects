@@ -81,6 +81,7 @@ export interface WorkspaceStoreState {
   seq: number;
   projectId: string;
   loadedProjectId: string | null;
+  localProjectsPath: string | null;
   projects: Record<string, Project>;
   repositories: Record<string, ProjectRepository>;
   threads: Record<string, Thread>;
@@ -404,6 +405,7 @@ function createInitialState(): WorkspaceStoreState {
     seq: 0,
     projectId: "",
     loadedProjectId: null,
+    localProjectsPath: null,
     projects: {},
     repositories: {},
     threads: {},
@@ -734,6 +736,39 @@ export function createWorkspaceStore(
         break;
       }
 
+      case "repositories.changed": {
+        const previousPrimary = Object.values(state.repositories).find(
+          (r) => r.projectId === op.projectId && r.isPrimary,
+        )?.id;
+        const primaryChanged = previousPrimary !== op.repositories.find((r) => r.isPrimary)?.id;
+        const connected = new Set(op.repositories.map((r) => r.id));
+        for (const thread of Object.values(state.threads)) {
+          if (thread.projectId !== op.projectId) continue;
+          const invalidated =
+            thread.role === "coordinator"
+              ? primaryChanged
+              : thread.repoId && !connected.has(thread.repoId);
+          if (!invalidated) continue;
+          setState(
+            "diffs",
+            produce((draft) => {
+              delete draft[thread.id];
+            }),
+          );
+          setState("diffLoading", thread.id, false);
+          setState("diffError", thread.id, null);
+        }
+        setState(
+          "repositories",
+          produce((draft) => {
+            for (const repo of Object.values(draft)) {
+              if (repo.projectId === op.projectId) delete draft[repo.id];
+            }
+            for (const repo of op.repositories) draft[repo.id] = { ...repo };
+          }),
+        );
+        break;
+      }
       case "project.upserted": {
         setState("projects", op.project.id, { ...op.project });
         if (op.repository) {
@@ -1092,6 +1127,7 @@ export function createWorkspaceStore(
       setState("seq", frame.seq);
       setState("projectId", snap.projectId);
       setState("loadedProjectId", snap.projectId);
+      setState("localProjectsPath", snap.localProjectsPath ?? null);
 
       // When epoch matches, use reconcile with merge: true to preserve stable references & zero flicker.
       // When epoch changes, reset cleanly (merge: false) and clear stale pending commands/errors.
@@ -1247,6 +1283,16 @@ export function createWorkspaceStore(
   function onDiff(frame: Extract<ServerFrame, { t: "diff" }>): void {
     batch(() => {
       const tid = frame.diff.threadId;
+      const thread = state.threads[tid];
+      if (frame.diff.repoId && thread) {
+        const repo = state.repositories[frame.diff.repoId];
+        if (
+          !repo ||
+          repo.projectId !== thread.projectId ||
+          (thread.role === "coordinator" ? !repo.isPrimary : thread.repoId !== repo.id)
+        )
+          return;
+      }
       setState("diffs", tid, cloneDiffPayload(frame.diff));
       setState("diffLoading", tid, false);
       setState("diffError", tid, null);

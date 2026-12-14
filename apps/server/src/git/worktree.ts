@@ -244,7 +244,7 @@ interface ParsedNumstatEntry {
   readonly binary: boolean;
 }
 
-function assertSafeSegment(label: string, value: string): void {
+export function assertSafeSegment(label: string, value: string): void {
   if (
     !SAFE_SEGMENT_RE.test(value) ||
     value.includes("..") ||
@@ -260,6 +260,42 @@ function assertSafeGitRefArg(label: string, value: string): void {
   if (trimmed.length === 0 || trimmed.startsWith("-") || /\s/.test(trimmed)) {
     throw new Error(`Invalid git ref for ${label}: ${JSON.stringify(value)}`);
   }
+}
+
+/** 同じチェックアウトをシンボリックリンク経由で二重登録しない。 */
+export async function resolveRepositoryRoot(
+  path: string,
+  baseBranch: string,
+  knownRoots: readonly string[] = [],
+): Promise<string> {
+  if (!isAbsolute(path)) throw new Error("Enter the absolute path to a local Git repository");
+  assertSafeGitRefArg("baseBranch", baseBranch);
+  let root: string;
+  let topLevel: string;
+  try {
+    root = await realpath(path);
+    const result = await execFileAsync("git", ["rev-parse", "--show-toplevel"], {
+      cwd: root,
+      env: createIsolatedGitEnv(),
+      timeout: 5000,
+    });
+    topLevel = await realpath(result.stdout.trimEnd());
+  } catch {
+    throw new Error("The local Git repository is unavailable. Check the path and permissions.");
+  }
+  if (topLevel !== root) throw new Error("Choose the root folder of the Git repository");
+  try {
+    await new GitWorktreeService().resolveBranchStartTarget(root, baseBranch);
+  } catch {
+    throw new Error(
+      `Base branch "${baseBranch}" has no commit here. Choose an existing branch or HEAD.`,
+    );
+  }
+  // 旧版で別名のパスを登録した場合も同じ ID に戻す。
+  for (const previous of knownRoots) {
+    if (previous === root || (await realpath(previous).catch(() => null)) === root) return previous;
+  }
+  return root;
 }
 
 export function sanitizeBranchSlug(slug: string): string {

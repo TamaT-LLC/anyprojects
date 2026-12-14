@@ -479,6 +479,9 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     });
     expect(finishRes.isError).toBe(false);
     expect(finishRes.payload["workerThreadId"]).toBe(worker1Id);
+    expect(server.notificationHub.poll().events).toContainEqual(
+      expect.objectContaining({ kind: "worker_finished", threadId: worker1Id, repoId: "repo-mcp" }),
+    );
     expect(server.commandQueue.getState().threads[worker1Id]?.status).toBe("completed");
 
     // Coordinator Tool 8: inspect_worker (with includeDiffStat) + verify `_pendingNotifications` piggyback!

@@ -462,6 +462,19 @@ describe("Phase 5 server end-to-end integration", () => {
     });
     await ws.waitForFrame((f) => f.t === "command.ack" && f.commandId === "cmd-sub");
 
+    const secondaryPath = createTempGitRepo(makeShortTempDir("ap5-secondary-"));
+    ws.send({
+      t: "command",
+      commandId: "cmd-attach",
+      payload: {
+        type: "AttachRepository",
+        projectId: "proj-1",
+        repoId: "repo-2",
+        rootPath: secondaryPath,
+      },
+    });
+    await ws.waitForFrame((f) => f.t === "command.ack" && f.commandId === "cmd-attach");
+
     // 2. Fire subscription trigger -> creates untrusted inbox item -> wakes Coordinator in untrusted turn
     await server.commandQueue.enqueue({
       source: "runtime",
@@ -532,6 +545,7 @@ describe("Phase 5 server end-to-end integration", () => {
       params: {
         name: "spawn_worker",
         arguments: {
+          repoId: "repo-2",
           taskTitle: "REQUEST_WRITE_PERM fix typo",
           prompt: "REQUEST_WRITE_PERM",
         },
@@ -547,6 +561,15 @@ describe("Phase 5 server end-to-end integration", () => {
     const permBeforeApproval = server.commandQueue.getState().permissions[spawnPermId];
     expect(permBeforeApproval?.trustLevel).toBe("untrusted");
     expect(permBeforeApproval?.origin).toBe("mcp_spawn_worker");
+    expect(permBeforeApproval?.inputSummary).toContain("ap5-secondary-");
+    expect(server.commandQueue.getState().threads[workerId]?.repoId).toBe("repo-2");
+    await expect(
+      server.commandQueue.enqueueClientCommand("cmd-disconnect-pending", {
+        type: "DetachRepository",
+        projectId: "proj-1",
+        repoId: "repo-2",
+      }),
+    ).rejects.toThrow(/pending work/);
     expect(server.commandQueue.getState().threads[workerId]?.status).toBe("awaiting_permission");
     expect(
       readLog(logPath).some((e) => e.event === "session/prompt" && e.threadId === workerId),
@@ -554,7 +577,9 @@ describe("Phase 5 server end-to-end integration", () => {
 
     // Desktop notification hub emitted `untrusted_approval`
     const polled = server.notificationHub.poll();
-    expect(polled.events.some((e) => e.kind === "untrusted_approval")).toBe(true);
+    expect(
+      polled.events.some((e) => e.kind === "untrusted_approval" && e.repoId === "repo-2"),
+    ).toBe(true);
 
     // 4. Human approves -> worker spawns and runs, then its ACP write tool ALSO escalates because turn is untrusted!
     ws.send({
@@ -577,6 +602,7 @@ describe("Phase 5 server end-to-end integration", () => {
       8_000,
       "untrusted worker write permission escalation",
     );
+    expect(server.mainDb.getThreadWorktree(workerId)?.repoId).toBe("repo-2");
     expect(workerPerm.trustLevel).toBe("untrusted");
     expect(workerPerm.origin).toBe("acp");
 
@@ -608,6 +634,7 @@ describe("Phase 5 server end-to-end integration", () => {
       params: {
         name: "fork_arena",
         arguments: {
+          repoId: "repo-2",
           taskTitle: "Arena Untrusted",
           prompt: "Try arena from untrusted turn",
           engines: ["claude", "codex"],
@@ -621,6 +648,7 @@ describe("Phase 5 server end-to-end integration", () => {
     const arenaPerm = Object.values(server.commandQueue.getState().permissions).find(
       (p) => p.origin === "mcp_fork_arena" && p.status === "pending",
     );
+    expect(arenaPerm?.inputSummary).toContain("ap5-secondary-");
     expect(arenaPerm?.trustLevel).toBe("untrusted");
     for (const aw of arenaWorkers) {
       expect(readLog(logPath).some((e) => e.event === "session/prompt" && e.threadId === aw)).toBe(
@@ -695,6 +723,7 @@ describe("Phase 5 server end-to-end integration", () => {
     const snap = await localWs.waitForFrame(
       (f): f is Extract<ServerFrame, { t: "snapshot" }> => f.t === "snapshot",
     );
+    expect(snap.state.localProjectsPath).toBe(join(dataDir, "projects"));
     expect(snap.state.tailscaleStatus?.dnsName).toBe("mac.tail.ts.net");
     expect(snap.state.daemonStatus?.phase).toBe("running");
 
@@ -732,6 +761,7 @@ describe("Phase 5 server end-to-end integration", () => {
       (f): f is Extract<ServerFrame, { t: "snapshot" }> => f.t === "snapshot",
     );
     expect(remoteSnap.state.authContext?.mode).toBe("remote");
+    expect(remoteSnap.state.localProjectsPath).toBeUndefined();
 
     // Supervisor cannot send prompts
     remoteWs.send({

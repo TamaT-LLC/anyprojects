@@ -13,7 +13,7 @@ Standalone Lean 4 formalization of:
 2. Arena Fairness & Unique Winner Adoption (`docs/01-product-spec.md` §2.3;
    `handleForkArena` in `apps/server/src/mcp/uds-mcp-server.ts`):
    - `arena_fairness_shared_snapshot`: all workers spawned for a valid Arena share
-     identical `(baseCommit, contextVersion)`.
+     identical `(repoId, baseCommit, contextVersion)`.
    - `adopt_produces_unique_winner`: adopting a participating worker produces
      `status = adopted` with exactly that `winnerId`, and marks every non-winner
      worker `archived`.
@@ -194,6 +194,7 @@ inductive ArenaWorkerStatus where
 structure ArenaWorker where
   workerId : Nat
   engine : Engine
+  repoId : String
   baseCommit : String
   contextVersion : Nat
   taskPrompt : String
@@ -203,6 +204,7 @@ structure ArenaWorker where
 /-- Aggregate state of a Best-of-N Arena group (`docs/01-product-spec.md` §2.3). -/
 structure Arena where
   arenaGroupId : Nat
+  repoId : String
   baseCommit : String
   contextVersion : Nat
   taskPrompt : String
@@ -214,22 +216,24 @@ structure Arena where
 /--
 Fairness validity predicate for an Arena (`docs/01-product-spec.md` §2.3):
 participant worker IDs are pairwise distinct, and every participating worker was spawned
-from the exact same pinned `(baseCommit, contextVersion)` snapshot and identical `taskPrompt`.
+from the exact same pinned `(repoId, baseCommit, contextVersion)` snapshot and identical `taskPrompt`.
 -/
 def ValidArena (arena : Arena) : Prop :=
   (arena.workers.map ArenaWorker.workerId).Pairwise (· ≠ ·) ∧
   ∀ w ∈ arena.workers,
+    w.repoId = arena.repoId ∧
     w.baseCommit = arena.baseCommit ∧
     w.contextVersion = arena.contextVersion ∧
     w.taskPrompt = arena.taskPrompt
 
 /--
-Constructive Arena spawner (`fork_arena`) that pins a single `(baseCommit, contextVersion, taskPrompt)`
+Constructive Arena spawner (`fork_arena`) that pins a single `(repoId, baseCommit, contextVersion, taskPrompt)`
 snapshot across every spawned worker.
 -/
-def spawnArena (arenaGroupId : Nat) (baseCommit : String) (contextVersion : Nat)
+def spawnArena (arenaGroupId : Nat) (repoId baseCommit : String) (contextVersion : Nat)
     (taskPrompt : String) (participants : List (Nat × Engine)) : Arena :=
   { arenaGroupId := arenaGroupId
+    repoId := repoId
     baseCommit := baseCommit
     contextVersion := contextVersion
     taskPrompt := taskPrompt
@@ -237,6 +241,7 @@ def spawnArena (arenaGroupId : Nat) (baseCommit : String) (contextVersion : Nat)
     workers := participants.map (fun p =>
       { workerId := p.1
         engine := p.2
+        repoId := repoId
         baseCommit := baseCommit
         contextVersion := contextVersion
         taskPrompt := taskPrompt
@@ -317,17 +322,17 @@ def adoptWinner (arena : Arena) (chosenId : Nat) : Option Arena :=
 
 /--
 Invariant 4 (`arena_fairness_shared_snapshot`):
-All workers spawned for a valid Arena share identical `(baseCommit, contextVersion)`.
+All workers spawned for a valid Arena share identical `(repoId, baseCommit, contextVersion)`.
 -/
 theorem arena_fairness_shared_snapshot
     (arena : Arena) (w₁ w₂ : ArenaWorker)
     (hValid : ValidArena arena)
     (h₁ : w₁ ∈ arena.workers)
     (h₂ : w₂ ∈ arena.workers) :
-    w₁.baseCommit = w₂.baseCommit ∧ w₁.contextVersion = w₂.contextVersion := by
+    w₁.repoId = w₂.repoId ∧ w₁.baseCommit = w₂.baseCommit ∧ w₁.contextVersion = w₂.contextVersion := by
   have hW1 := hValid.2 w₁ h₁
   have hW2 := hValid.2 w₂ h₂
-  exact ⟨hW1.1.trans hW2.1.symm, hW1.2.1.trans hW2.2.1.symm⟩
+  exact ⟨hW1.1.trans hW2.1.symm, hW1.2.1.trans hW2.2.1.symm, hW1.2.2.1.trans hW2.2.2.1.symm⟩
 
 private theorem adoptWinner_eq_some
     (arena next : Arena) (chosenId : Nat)
@@ -413,20 +418,20 @@ theorem adopted_arena_irreversible
 /--
 Constructive fairness witness (`spawnArena_valid`):
 Any Arena constructed by `spawnArena` from unique participant IDs satisfies `ValidArena`,
-guaranteeing distinct worker IDs and identical `(baseCommit, contextVersion, taskPrompt)` snapshots.
+guaranteeing distinct worker IDs and identical `(repoId, baseCommit, contextVersion, taskPrompt)` snapshots.
 -/
 theorem spawnArena_valid
-    (arenaGroupId : Nat) (baseCommit : String) (contextVersion : Nat)
+    (arenaGroupId : Nat) (repoId baseCommit : String) (contextVersion : Nat)
     (taskPrompt : String) (participants : List (Nat × Engine))
     (hUnique : (participants.map Prod.fst).Pairwise (· ≠ ·)) :
-    ValidArena (spawnArena arenaGroupId baseCommit contextVersion taskPrompt participants) := by
+    ValidArena (spawnArena arenaGroupId repoId baseCommit contextVersion taskPrompt participants) := by
   refine ⟨?_, ?_⟩
   · simp only [spawnArena, List.map_map]
     exact hUnique
   · intro w hMem
     simp only [spawnArena] at hMem ⊢
     rcases List.mem_map.mp hMem with ⟨p, _, rfl⟩
-    exact ⟨rfl, rfl, rfl⟩
+    exact ⟨rfl, rfl, rfl, rfl⟩
 
 /--
 Liveness witness (`adoptWinner_succeeds_for_participant`):
@@ -457,7 +462,7 @@ theorem adoptWinner_succeeds_for_participant
 /--
 Snapshot preservation (`adoptWinner_preserves_validArena`):
 Adopting a winner only updates worker statuses and never mutates any worker's
-worker ID or pinned `(baseCommit, contextVersion, taskPrompt)` snapshot.
+worker ID or pinned `(repoId, baseCommit, contextVersion, taskPrompt)` snapshot.
 -/
 theorem adoptWinner_preserves_validArena
     (arena next : Arena) (chosenId : Nat)
@@ -518,7 +523,7 @@ theorem circuitBreakerAndArena_invariants
     ((∀ e : Engine, circuits e ≠ .closed) →
       selectFailoverTarget circuits failed priorityOrder = none) ∧
     (ValidArena arena → w₁ ∈ arena.workers → w₂ ∈ arena.workers →
-      w₁.baseCommit = w₂.baseCommit ∧ w₁.contextVersion = w₂.contextVersion) ∧
+      w₁.repoId = w₂.repoId ∧ w₁.baseCommit = w₂.baseCommit ∧ w₁.contextVersion = w₂.contextVersion) ∧
     (ValidArena arena → adoptWinner arena chosenId = some next →
       next.status = .adopted ∧
       next.winnerId = some chosenId ∧

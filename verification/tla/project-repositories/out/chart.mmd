@@ -1,0 +1,53 @@
+---
+title: "Project の接続先と Worker の実行先"
+---
+stateDiagram-v2
+  state "Legend" as legend {
+    lg0: 作成前
+    lg1: Gitなし
+    lg2: Gitあり
+    lg3: 再接続待ち
+  }
+  class lg0 blue
+  class lg1 purple
+  class lg2 teal
+  class lg3 orange
+  s0: 未接続
+  s1: 接続済み
+  s2: Workspace#12539;待機
+  s3: 既定#12539;待機
+  s4: Workspace#12539;実行中
+  s5: 既定以外#12539;待機
+  s6: 既定#12539;実行中
+  s7: Worker の対象が切断中
+  s8: 既定以外#12539;実行中
+  [*] --> s0
+  s0 --> s1: 接続
+  s0 --> s2: Worker を作成
+  s1 --> s0: 切断
+  s1 --> s3: Worker を作成
+  s1 --> s2: Worker を作成
+  s2 --> s4: Worker を開始
+  s1 --> s5: Worker を作成
+  s3 --> s6: Worker を開始
+  s3 --> s7: 切断
+  s4 --> s2: Worker を終了
+  s3 --> s5: 既定を変更
+  s5 --> s3: 切断 or 既定を変更
+  s5 --> s8: Worker を開始
+  s5 --> s7: 切断
+  s6 --> s3: Worker を終了
+  s7 --> s3: 接続
+  s6 --> s8: 既定を変更
+  s8 --> s5: Worker を終了
+  s8 --> s6: 切断 or 既定を変更
+  s7 --> s5: 接続
+  class s0 blue
+  class s1 blue
+  class s2 purple
+  class s3 teal
+  class s4 purple
+  class s5 teal
+  class s6 teal
+  class s7 orange
+  class s8 teal

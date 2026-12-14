@@ -17,6 +17,12 @@ Mix and match **Claude Code**, **OpenAI Codex**, **Google Antigravity (`agy`)**,
 
 ---
 
+## プロジェクトとリポジトリ
+
+**New project** は名前だけで始められます。**Open local repository** から始める場合は、Git リポジトリのルートとベースブランチを指定します。作成後も **Settings → Repositories** から接続を追加、変更、切断できます。
+
+たとえば Web と API の2件を接続し、実装はそれぞれのリポジトリに、調査は **Workspace · No Git** に割り当てられます。既定を変更しても既存の Worker の作業先は変わりません。詳しくは[作業の始め方](./docs/01-product-spec.md#31-作業を始める)を参照してください。
+
 ## Supported ACP Backends
 
 | Engine | Binary / Adapter | Transport |
@@ -40,7 +46,7 @@ apps/
   web/             # SolidJS + Vite + Tailwind CSS v4 + Shiki + Lucide zero-flicker workspace UI
   desktop/         # Thin Electron shell (macOS launchd daemon management, control.sock client, tray, native notifications, drain updater)
 verification/
-  tla/             # Layer 2: TLA+ & Statechart models (turn-outbox-recovery, ws-zero-flicker-sync, coordinator-inbox-scheduler)
+  tla/             # Layer 2: TLA+ & Statechart models (turn-outbox-recovery, ws-zero-flicker-sync, coordinator-inbox-scheduler, project-repositories)
   lean/            # Layer 3: Standalone Lean 4 proofs (StreamSyncInvariants, TurnContractAndSafety, CircuitBreakerAndArena)
   bombadil/        # Layer 4: Property-based Chromium UI verification harness & temporal specs
   feature-map/     # User-facing UI behavior & ARIA selector ledger

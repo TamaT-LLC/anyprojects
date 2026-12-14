@@ -15,6 +15,7 @@ import {
   isTurnActive,
   OrchestratorError,
   type OrchestratorState,
+  selectRepository,
 } from "../orchestrator/state-machine.js";
 
 export type CommandSource = "external" | "runtime" | "recovery" | "shutdown";
@@ -139,21 +140,34 @@ export function normalizeClientCommand(
       return {
         type: "CreateProject",
         projectId: payload.projectId ?? nextId(),
-        repoId: payload.repoId ?? nextId(),
+        ...(payload.rootPath?.trim()
+          ? { repoId: payload.repoId ?? nextId(), rootPath: payload.rootPath.trim() }
+          : {}),
         primaryThreadId: payload.primaryThreadId ?? nextId(),
         name: payload.name,
-        rootPath: payload.rootPath,
-        defaultBaseBranch: payload.defaultBaseBranch ?? "main",
+        defaultBaseBranch: payload.defaultBaseBranch?.trim() || "main",
         defaultCoordinatorEngine: payload.defaultCoordinatorEngine ?? "claude",
         defaultWorkerEngine: payload.defaultWorkerEngine ?? "codex",
       };
     }
 
+    case "AttachRepository":
+      return {
+        type: "AttachRepository",
+        projectId: payload.projectId,
+        repoId: payload.repoId ?? nextId(),
+        rootPath: payload.rootPath.trim(),
+        defaultBaseBranch: payload.defaultBaseBranch?.trim() || "main",
+      };
+    case "DetachRepository":
+    case "SetPrimaryRepository":
+      return { type: payload.type, projectId: payload.projectId, repoId: payload.repoId };
     case "CreateThread": {
       const project = state.projects[payload.projectId];
       const defaultEngine = project?.defaultWorkerEngine ?? "claude";
       return {
         type: "CreateThread",
+        ...(payload.repoId !== undefined ? { repoId: payload.repoId } : {}),
         projectId: payload.projectId,
         threadId: payload.threadId ?? nextId(),
         role: payload.role ?? "worker",
@@ -302,6 +316,7 @@ export function normalizeClientCommand(
         undefined;
       return {
         type: "BtwRequested",
+        ...(payload.repoId !== undefined ? { repoId: payload.repoId } : {}),
         projectId: payload.projectId,
         coordinatorThreadId: payload.coordinatorThreadId,
         workerThreadId: nextId(),
@@ -326,19 +341,18 @@ export function normalizeClientCommand(
 
     case "ForkThread": {
       const sourceThread = state.threads[payload.sourceThreadId];
-      // ForkThread's CREATE_WORKTREE effect always targets the project's primary repository.
-      const primaryRepoId = Object.values(state.repositories).find(
-        (r) => r.projectId === payload.projectId && r.isPrimary,
-      )?.id;
+      const sourceRepoId = options?.skipHistoricalValidation
+        ? undefined
+        : selectRepository(state, payload.projectId, sourceThread?.repoId)?.id;
       const checkpointAtSeq =
         payload.fromSeq !== undefined
-          ? options?.skipHistoricalValidation
+          ? !sourceRepoId || options?.skipHistoricalValidation
             ? undefined
             : (resolveCheckpointAtSeq?.(
                 payload.projectId,
                 payload.sourceThreadId,
                 payload.fromSeq,
-                primaryRepoId,
+                sourceRepoId,
               ) ?? undefined)
           : (sourceThread?.latestCheckpointRef ?? undefined);
       return {
@@ -359,10 +373,24 @@ export function normalizeClientCommand(
     case "StartArena": {
       const sourceThread = state.threads[payload.sourceThreadId];
       const sourceWorktree = state.worktrees[payload.sourceThreadId];
-      // StartArena's CREATE_WORKTREE effects always target the project's primary repository.
-      const primaryRepoId = Object.values(state.repositories).find(
-        (r) => r.projectId === payload.projectId && r.isPrimary,
-      )?.id;
+      const sourceRepoId = options?.skipHistoricalValidation
+        ? undefined
+        : selectRepository(state, payload.projectId, sourceThread?.repoId)?.id;
+      const repoId =
+        options?.skipHistoricalValidation || payload.repoId === undefined
+          ? sourceRepoId
+          : selectRepository(state, payload.projectId, payload.repoId)?.id;
+      const useSource = repoId !== undefined && repoId === sourceRepoId;
+      if (
+        !options?.skipHistoricalValidation &&
+        payload.fromSeq !== undefined &&
+        repoId !== sourceRepoId
+      ) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          "Historical comparisons must use the source repository",
+        );
+      }
       const rawBaseBranch = typeof payload.baseBranch === "string" ? payload.baseBranch.trim() : "";
       const normalizedBaseBranch =
         rawBaseBranch.length > 0 ? normalizeBranchName(rawBaseBranch) : "";
@@ -380,15 +408,19 @@ export function normalizeClientCommand(
                 payload.projectId,
                 payload.sourceThreadId,
                 payload.fromSeq,
-                primaryRepoId,
+                repoId,
               ) ?? "")
-          : (sourceThread?.latestCheckpointRef ?? sourceWorktree?.baseCommit ?? "");
+          : useSource
+            ? (sourceThread?.latestCheckpointRef ??
+              (sourceWorktree?.repoId === repoId ? sourceWorktree?.baseCommit : undefined) ??
+              "")
+            : "";
       if (
         !options?.skipHistoricalValidation &&
         payload.fromSeq !== undefined &&
         !hasExplicitBaseBranch &&
         !baseCommit &&
-        primaryRepoId !== undefined
+        repoId !== undefined
       ) {
         throw new OrchestratorError(
           "INVALID_STATE",
@@ -402,6 +434,7 @@ export function normalizeClientCommand(
       const taskIds = payload.engines.map(() => nextId());
       return {
         type: "StartArena",
+        ...(payload.repoId !== undefined ? { repoId: payload.repoId } : {}),
         projectId: payload.projectId,
         arenaGroupId: nextId(),
         sourceThreadId: payload.sourceThreadId,
@@ -691,7 +724,16 @@ export class CommandQueue {
     return nextPromise;
   }
 
-  private assertThreadNotBeingAdopted(command: Command, state: OrchestratorState): void {
+  private assertNoConflictingOperations(command: Command, state: OrchestratorState): void {
+    if (
+      command.type === "DetachRepository" &&
+      this.mainDb.hasPendingWorktreeChange(command.projectId, command.repoId)
+    ) {
+      throw new OrchestratorError(
+        "THREAD_BUSY",
+        "Wait for pending worktree changes to finish before disconnecting this repository",
+      );
+    }
     if (
       (command.type === "SendPrompt" || command.type === "FlushPendingFailoverHandover") &&
       this.adoptingThreads.has(command.threadId)
@@ -895,7 +937,7 @@ export class CommandQueue {
         };
       }
 
-      this.assertThreadNotBeingAdopted(input.command, this.state);
+      this.assertNoConflictingOperations(input.command, this.state);
 
       const ts = this.now();
 
@@ -1023,7 +1065,7 @@ export class CommandQueue {
           this.mainDb.resolveThreadCheckpointAtSeq(projId, thId, maxSeq, repoId),
       );
       this.assertCommandIdAvailable(commandId, command);
-      this.assertThreadNotBeingAdopted(command, this.state);
+      this.assertNoConflictingOperations(command, this.state);
       const ts = this.now();
       const decisionCommand =
         command.type === "ResetCircuitBreaker" && this.adoptingThreads.size > 0

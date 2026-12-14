@@ -226,6 +226,7 @@ function createInitialState(origin) {
     id: DEFAULT_FIXTURE.workerThreadId,
     projectId: DEFAULT_FIXTURE.projectId,
     role: "worker",
+    repoId: DEFAULT_FIXTURE.repoId,
     origin: "spawned",
     arenaGroupId: null,
     parentThreadId: DEFAULT_FIXTURE.coordinatorThreadId,
@@ -430,6 +431,7 @@ function createInitialState(origin) {
     id: DEFAULT_FIXTURE.seedArenaClaudeId,
     projectId: DEFAULT_FIXTURE.projectId,
     role: "worker",
+    repoId: DEFAULT_FIXTURE.repoId,
     origin: "arena",
     arenaGroupId: DEFAULT_FIXTURE.seedArenaId,
     parentThreadId: DEFAULT_FIXTURE.coordinatorThreadId,
@@ -455,6 +457,7 @@ function createInitialState(origin) {
     id: DEFAULT_FIXTURE.seedArenaCodexId,
     projectId: DEFAULT_FIXTURE.projectId,
     role: "worker",
+    repoId: DEFAULT_FIXTURE.repoId,
     origin: "arena",
     arenaGroupId: DEFAULT_FIXTURE.seedArenaId,
     parentThreadId: DEFAULT_FIXTURE.coordinatorThreadId,
@@ -480,6 +483,7 @@ function createInitialState(origin) {
     id: DEFAULT_FIXTURE.seedRemindedThreadId,
     projectId: DEFAULT_FIXTURE.projectId,
     role: "worker",
+    repoId: DEFAULT_FIXTURE.repoId,
     origin: "spawned",
     arenaGroupId: null,
     parentThreadId: DEFAULT_FIXTURE.coordinatorThreadId,
@@ -503,6 +507,7 @@ function createInitialState(origin) {
 
   const seedArena = {
     id: DEFAULT_FIXTURE.seedArenaId,
+    repoId: DEFAULT_FIXTURE.repoId,
     projectId: DEFAULT_FIXTURE.projectId,
     title: "Conference schedule",
     prompt:
@@ -1191,6 +1196,18 @@ export async function startHarnessServer(options = {}) {
     return ops;
   }
 
+  const disconnected = new Map();
+  function projectRepositories(projectId) {
+    return Object.values(state.repositories).filter((r) => r.projectId === projectId);
+  }
+
+  function workerRepository(projectId, repoId) {
+    if (repoId === null) return undefined;
+    return projectRepositories(projectId).find((repo) =>
+      repoId === undefined ? repo.isPrimary : repo.id === repoId,
+    );
+  }
+
   function handleCommand(ws, commandId, payload) {
     if (!payload || typeof payload !== "object" || typeof payload.type !== "string") {
       safeSend(ws, {
@@ -1231,16 +1248,61 @@ export async function startHarnessServer(options = {}) {
       return;
     }
 
+    const rejectRepository = () =>
+      safeSend(ws, {
+        t: "command.error",
+        commandId,
+        code: "INVALID_STATE",
+        message: "Choose a connected repository in this project.",
+      });
     switch (payload.type) {
+      case "AttachRepository":
+      case "SetPrimaryRepository":
+      case "DetachRepository": {
+        const { projectId, repoId } = payload;
+        if (!state.projects[projectId]) return rejectRepository();
+        const repos = projectRepositories(projectId);
+        const primary = repos.find((r) => r.isPrimary);
+        if (payload.type === "AttachRepository") {
+          const rootPath = payload.rootPath?.trim();
+          if (!rootPath || repos.some((r) => r.rootPath === rootPath)) return rejectRepository();
+          const key = JSON.stringify([projectId, rootPath]);
+          const id = disconnected.get(key) ?? repoId ?? nextId("repo");
+          disconnected.delete(key);
+          state.repositories[id] = {
+            id,
+            projectId,
+            rootPath,
+            defaultBaseBranch: payload.defaultBaseBranch || "main",
+            isPrimary: !primary,
+          };
+        } else {
+          const repo = repos.find((r) => r.id === repoId);
+          if (!repo) return rejectRepository();
+          if (payload.type === "DetachRepository") {
+            disconnected.set(JSON.stringify([projectId, repo.rootPath]), repoId);
+            delete state.repositories[repoId];
+            const next = projectRepositories(projectId).sort((a, b) => a.id.localeCompare(b.id))[0];
+            if (repo.isPrimary && next) next.isPrimary = true;
+          } else {
+            for (const item of repos) item.isPrimary = item.id === repoId;
+          }
+        }
+        const seq = broadcastDelta([
+          { op: "repositories.changed", projectId, repositories: projectRepositories(projectId) },
+        ]);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
       case "CreateProject": {
         const name = String(payload.name ?? "").trim();
         const rootPath = String(payload.rootPath ?? "").trim();
-        if (!name || !rootPath) {
+        if (!name) {
           safeSend(ws, {
             t: "command.error",
             commandId,
             code: "INVALID_PROJECT",
-            message: "Project name and rootPath are required.",
+            message: "Project name is required.",
           });
           return;
         }
@@ -1310,14 +1372,14 @@ export async function startHarnessServer(options = {}) {
         };
 
         state.projects[projectId] = project;
-        state.repositories[repoId] = repository;
+        if (rootPath) state.repositories[repoId] = repository;
         state.threads[primaryThreadId] = primaryThread;
         state.timeline[primaryThreadId] = [];
         state.activeProjectId = projectId;
         counters.projects_created += 1;
 
         const seq = broadcastDelta([
-          { op: "project.upserted", project, repository },
+          { op: "project.upserted", project, ...(rootPath ? { repository } : {}) },
           { op: "thread.upserted", thread: primaryThread },
         ]);
         safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
@@ -1343,9 +1405,12 @@ export async function startHarnessServer(options = {}) {
         const engine = VALID_ENGINES.has(payload.preferredEngine)
           ? payload.preferredEngine
           : project.defaultWorkerEngine;
+        const repo = workerRepository(project.id, payload.repoId);
+        if (payload.repoId && !repo) return rejectRepository();
         const thread = {
           id: threadId,
           projectId: project.id,
+          ...(payload.role === "coordinator" ? {} : { repoId: repo?.id ?? null }),
           role: payload.role === "coordinator" ? "coordinator" : "worker",
           origin:
             payload.origin === "primary" ||
@@ -1385,7 +1450,7 @@ export async function startHarnessServer(options = {}) {
         counters.threads_created += 1;
 
         const ops = [{ op: "thread.upserted", thread }];
-        if (payload.createWorktree) {
+        if (payload.createWorktree && repo) {
           const slug = title
             .toLowerCase()
             .replace(/[^a-z0-9]+/g, "-")
@@ -1393,13 +1458,13 @@ export async function startHarnessServer(options = {}) {
             .slice(0, 24);
           const worktree = {
             threadId,
-            repoId: DEFAULT_FIXTURE.repoId,
-            worktreePath: `${DEFAULT_FIXTURE.repoPath}/.worktrees/${threadId.slice(-6)}`,
+            repoId: repo.id,
+            worktreePath: `${repo.rootPath}/.worktrees/${threadId.slice(-6)}`,
             branchName: `ap/${slug || "worker"}-${threadId.slice(-4)}`,
             baseBranch:
               typeof payload.baseBranch === "string" && payload.baseBranch.trim().length > 0
                 ? payload.baseBranch.trim()
-                : "main",
+                : repo.defaultBaseBranch,
             baseCommit: "a1b2c3d4e5f67890",
           };
           state.worktrees[threadId] = worktree;
@@ -1790,13 +1855,15 @@ export async function startHarnessServer(options = {}) {
           });
           return;
         }
+        const target = workerRepository(thread.projectId, thread.repoId);
+        if (!target) return rejectRepository();
         counters.prs_created += 1;
         const prNumber = counters.prs_created;
         const worktree = state.worktrees[thread.id];
         const branchName = worktree?.branchName ?? `ap/${thread.id.slice(-8)}`;
         const pr = {
           threadId: thread.id,
-          repoId: worktree?.repoId ?? DEFAULT_FIXTURE.repoId,
+          repoId: target.id,
           prUrl: `${origin}/#pr-${prNumber}`,
           branchName,
           title,
@@ -2150,6 +2217,11 @@ export async function startHarnessServer(options = {}) {
           });
           return;
         }
+        const targetRepo = workerRepository(
+          project.id,
+          fromThread ? fromThread.repoId : payload.repoId,
+        );
+        if ((fromThread || payload.repoId) && !targetRepo) return rejectRepository();
         const workerThreadId = nextId("thread-btw");
         const chipId = nextId("btw-chip");
         const engine = VALID_ENGINES.has(payload.engine)
@@ -2162,6 +2234,7 @@ export async function startHarnessServer(options = {}) {
           projectId: project.id,
           role: "worker",
           origin: "btw",
+          repoId: targetRepo?.id ?? null,
           arenaGroupId: null,
           parentThreadId: payload.fromThreadId ?? coord.id,
           forkFromSeq: null,
@@ -2222,16 +2295,8 @@ export async function startHarnessServer(options = {}) {
           { op: "message.started", item: replyMsg },
           { op: "btw.spawned", chip },
         ];
-        if (!readOnly) {
-          const targetRepo =
-            Object.values(state.repositories).find(
-              (r) => r.projectId === project.id && r.isPrimary,
-            ) ??
-            Object.values(state.repositories).find((r) => r.projectId === project.id) ??
-            null;
-          const repoId = targetRepo?.id ?? DEFAULT_FIXTURE.repoId;
-          const repoRoot = targetRepo?.rootPath ?? DEFAULT_FIXTURE.repoPath;
-          const repoBaseBranch = targetRepo?.defaultBaseBranch ?? "main";
+        if (!readOnly && targetRepo) {
+          const { id: repoId, rootPath: repoRoot, defaultBaseBranch: repoBaseBranch } = targetRepo;
           const wt = {
             threadId: workerThreadId,
             repoId,
@@ -2282,7 +2347,10 @@ export async function startHarnessServer(options = {}) {
           typeof payload.title === "string" && payload.title.trim().length > 0
             ? payload.title.trim()
             : `Fork: ${source.title}`;
+        const targetForkRepo = workerRepository(project.id, source.repoId);
+        if (source.repoId && !targetForkRepo) return rejectRepository();
         const forkedThread = {
+          repoId: targetForkRepo?.id ?? null,
           id: forkId,
           projectId: project.id,
           role: "worker",
@@ -2306,32 +2374,23 @@ export async function startHarnessServer(options = {}) {
           createdAt: now,
           updatedAt: now,
         };
-        const targetForkRepo =
-          Object.values(state.repositories).find(
-            (r) => r.projectId === project.id && r.isPrimary,
-          ) ??
-          Object.values(state.repositories).find((r) => r.projectId === project.id) ??
-          null;
-        const forkRepoId = targetForkRepo?.id ?? DEFAULT_FIXTURE.repoId;
-        const forkRepoRoot = targetForkRepo?.rootPath ?? DEFAULT_FIXTURE.repoPath;
-        const forkBaseBranch = targetForkRepo?.defaultBaseBranch ?? "main";
-        const wt = {
-          threadId: forkId,
-          repoId: forkRepoId,
-          worktreePath: `${forkRepoRoot}/.worktrees/${forkId.slice(-6)}`,
-          branchName: `ap/fork-${forkId.slice(-4)}`,
-          baseBranch: forkBaseBranch,
-          baseCommit: "a1b2c3d4e5f67890",
-        };
         state.threads[forkId] = forkedThread;
         state.timeline[forkId] = [];
-        state.worktrees[forkId] = wt;
+        const ops = [{ op: "thread.upserted", thread: forkedThread }];
+        if (targetForkRepo) {
+          const wt = {
+            threadId: forkId,
+            repoId: targetForkRepo.id,
+            worktreePath: `${targetForkRepo.rootPath}/.worktrees/${forkId.slice(-6)}`,
+            branchName: `ap/fork-${forkId.slice(-4)}`,
+            baseBranch: targetForkRepo.defaultBaseBranch,
+            baseCommit: "a1b2c3d4e5f67890",
+          };
+          state.worktrees[forkId] = wt;
+          ops.push({ op: "worktree.created", worktree: wt });
+        }
         counters.threads_forked += 1;
-
-        const seq = broadcastDelta([
-          { op: "thread.upserted", thread: forkedThread },
-          { op: "worktree.created", worktree: wt },
-        ]);
+        const seq = broadcastDelta(ops);
         safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
         return;
       }
@@ -2376,14 +2435,12 @@ export async function startHarnessServer(options = {}) {
             : `Arena — ${prompt.slice(0, 32)}`;
         const workerThreadIds = [];
         const ops = [];
-        const targetArenaRepo =
-          Object.values(state.repositories).find(
-            (r) => r.projectId === project.id && r.isPrimary,
-          ) ??
-          Object.values(state.repositories).find((r) => r.projectId === project.id) ??
-          null;
-        const arenaRepoId = targetArenaRepo?.id ?? DEFAULT_FIXTURE.repoId;
-        const arenaRepoRoot = targetArenaRepo?.rootPath ?? DEFAULT_FIXTURE.repoPath;
+        const targetArenaRepo = workerRepository(
+          project.id,
+          payload.repoId ?? resolvedSourceThread.repoId,
+        );
+        if (!targetArenaRepo) return rejectRepository();
+        const { id: arenaRepoId, rootPath: arenaRepoRoot } = targetArenaRepo;
         const rawPayloadBaseBranch =
           typeof payload.baseBranch === "string"
             ? payload.baseBranch.trim().replace(/^refs\/heads\//i, "")
@@ -2402,6 +2459,7 @@ export async function startHarnessServer(options = {}) {
             projectId: project.id,
             role: "worker",
             origin: "arena",
+            repoId: arenaRepoId,
             arenaGroupId: arenaId,
             parentThreadId: resolvedSourceThread.id,
             forkFromSeq: state.seq,
@@ -2440,6 +2498,7 @@ export async function startHarnessServer(options = {}) {
         }
         const arena = {
           id: arenaId,
+          repoId: arenaRepoId,
           projectId: project.id,
           title,
           prompt,

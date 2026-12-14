@@ -196,9 +196,11 @@ interface RawRepoRow {
   root_path: string;
   default_base_branch: string;
   is_primary: number;
+  attached: number;
 }
 
 interface RawThreadRow {
+  repo_id: string | null;
   id: string;
   project_id: string;
   role: Thread["role"];
@@ -212,6 +214,7 @@ interface RawThreadRow {
   preferred_effort: string | null;
   status: Thread["status"];
   read_only?: number;
+  requires_worktree: number;
   requires_detached_worktree?: number;
   routing_json?: string | null;
   used_families_json?: string | null;
@@ -412,6 +415,7 @@ interface RawBlobRow {
 }
 
 interface RawArenaRow {
+  repo_id: string | null;
   id: string;
   project_id: string;
   title: string;
@@ -566,7 +570,9 @@ function mapThread(row: RawThreadRow): Thread {
     preferredModel: row.preferred_model,
     preferredEffort: row.preferred_effort,
     status: row.status,
+    ...(row.role === "worker" ? { repoId: row.repo_id } : {}),
     ...(row.read_only !== undefined && row.read_only !== 0 ? { readOnly: true } : {}),
+    ...(row.requires_worktree ? { requiresWorktree: true } : {}),
     ...(row.requires_detached_worktree !== undefined && row.requires_detached_worktree !== 0
       ? { requiresDetachedWorktree: true }
       : {}),
@@ -767,6 +773,7 @@ function parseStringArray(json: string): string[] {
 
 function mapArenaRow(row: RawArenaRow): ArenaGroup {
   return {
+    ...(row.repo_id ? { repoId: row.repo_id } : {}),
     id: row.id,
     projectId: row.project_id,
     title: row.title,
@@ -832,11 +839,13 @@ function ensureColumn(
   table: string,
   column: string,
   columnDef: string,
-): void {
+): boolean {
   const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
   if (!cols.some((c) => c.name === column)) {
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${columnDef}`);
+    return true;
   }
+  return false;
 }
 
 export class MainDb {
@@ -856,6 +865,35 @@ export class MainDb {
     this.writer.pragma("foreign_keys = ON");
     this.writer.pragma("busy_timeout = 5000");
     this.writer.exec(MAIN_DB_SCHEMA_SQL);
+    this.writer.transaction(() => {
+      ensureColumn(this.writer, "project_repositories", "attached", "INTEGER NOT NULL DEFAULT 1");
+      // 旧 Worker だけを一度移行する。以降の NULL は明示的な Git なしの指定。
+      if (
+        ensureColumn(this.writer, "threads", "repo_id", "TEXT REFERENCES project_repositories(id)")
+      ) {
+        this.writer.exec(`UPDATE threads SET repo_id = COALESCE(
+          (SELECT tw.repo_id FROM thread_worktrees tw JOIN project_repositories r ON tw.repo_id = r.id
+           WHERE tw.thread_id = threads.id AND r.project_id = threads.project_id
+           ORDER BY r.is_primary DESC, r.id LIMIT 1),
+          (SELECT id FROM project_repositories WHERE project_id = threads.project_id AND is_primary = 1 LIMIT 1)
+        ) WHERE role = 'worker'`);
+      }
+      if (ensureColumn(this.writer, "threads", "requires_worktree", "INTEGER NOT NULL DEFAULT 0")) {
+        this.writer.exec(`UPDATE threads SET requires_worktree = 1
+          WHERE role = 'worker' AND repo_id IS NOT NULL AND (
+            id IN (SELECT thread_id FROM thread_worktrees)
+            OR id IN (SELECT json_extract(payload_json, '$.threadId') FROM outbox WHERE effect_type = 'CREATE_WORKTREE')
+            OR id IN (SELECT worker_thread_id FROM pending_worker_launches WHERE reason = 'untrusted_approval')
+          )`);
+      }
+      if (
+        ensureColumn(this.writer, "arenas", "repo_id", "TEXT REFERENCES project_repositories(id)")
+      ) {
+        this.writer.exec(`UPDATE arenas SET repo_id = (SELECT repo_id FROM threads
+          WHERE project_id = arenas.project_id AND arena_group_id = arenas.id AND repo_id IS NOT NULL
+          ORDER BY id LIMIT 1)`);
+      }
+    })();
     ensureColumn(this.writer, "threads", "read_only", "INTEGER NOT NULL DEFAULT 0");
     ensureColumn(
       this.writer,
@@ -1049,19 +1087,13 @@ export class MainDb {
     maxSeq: number,
     repoId?: string,
   ): string | null {
-    const primaryRepoRow = this.reader
-      .prepare(
-        `SELECT id FROM project_repositories WHERE project_id = ? AND is_primary = 1 LIMIT 1`,
-      )
-      .get(projectId) as { id: string } | undefined;
-    const primaryRepoId = primaryRepoRow?.id ?? null;
-
     const rows = this.reader
       .prepare(
         `SELECT repo_id, event_type, payload_json
          FROM event_log
          WHERE project_id = ? AND seq <= ?
-           AND event_type IN ('ThreadCreated', 'WorktreeCreated', 'TurnDispatched', 'TurnCompleted', 'TurnFailed')
+           AND event_type IN ('ProjectCreated', 'RepositoryAttached', 'PrimaryRepositoryChanged', 'RepositoryDetached',
+             'ThreadCreated', 'WorktreeCreated', 'TurnDispatched', 'TurnCompleted', 'TurnFailed')
          ORDER BY seq ASC`,
       )
       .all(projectId, maxSeq) as Array<{
@@ -1070,6 +1102,8 @@ export class MainDb {
       payload_json: string;
     }>;
 
+    // v1 の repo_id 未設定イベントには、その時点の既定を使う。
+    let primaryRepoId: string | null = null;
     let activeRepoId: string | null = null;
     let latestTurnCheckpoint: string | null = null;
     let latestWorktreeBaseCommit: string | null = null;
@@ -1079,10 +1113,30 @@ export class MainDb {
       if (!parsed) {
         continue;
       }
+      if (row.event_type === "ProjectCreated") {
+        primaryRepoId = row.repo_id;
+        continue;
+      }
+      if (
+        row.event_type === "RepositoryAttached" ||
+        row.event_type === "RepositoryDetached" ||
+        row.event_type === "PrimaryRepositoryChanged"
+      ) {
+        primaryRepoId =
+          typeof parsed["primaryRepoId"] === "string" ? parsed["primaryRepoId"] : null;
+        const reset = parsed["resetCoordinatorIds"];
+        if (Array.isArray(reset) && reset.includes(threadId)) {
+          activeRepoId = null;
+          latestTurnCheckpoint = null;
+          latestWorktreeBaseCommit = null;
+        }
+        continue;
+      }
       if (row.event_type === "ThreadCreated") {
         const threadObj = parsed["thread"] as
           | { id?: unknown; latestCheckpointRef?: unknown }
           | undefined;
+        if (threadObj?.id === threadId) activeRepoId = row.repo_id ?? primaryRepoId;
         if (
           threadObj?.id === threadId &&
           typeof threadObj.latestCheckpointRef === "string" &&
@@ -1222,11 +1276,12 @@ export class MainDb {
     }
 
     const repositories: Record<string, ProjectRepository> = {};
+    const detachedRepositories: Record<string, ProjectRepository> = {};
     for (const row of this.reader
       .prepare(`SELECT * FROM project_repositories`)
       .all() as RawRepoRow[]) {
       const r = mapRepo(row);
-      repositories[r.id] = r;
+      (row.attached ? repositories : detachedRepositories)[r.id] = r;
     }
 
     const threads: Record<string, Thread> = {};
@@ -1459,6 +1514,7 @@ export class MainDb {
     return {
       projects,
       repositories,
+      detachedRepositories,
       threads,
       turns,
       messages,
@@ -1508,9 +1564,9 @@ export class MainDb {
     const repoRows = (
       projectId
         ? this.reader
-            .prepare(`SELECT * FROM project_repositories WHERE project_id = ?`)
+            .prepare(`SELECT * FROM project_repositories WHERE attached = 1 AND project_id = ?`)
             .all(projectId)
-        : this.reader.prepare(`SELECT * FROM project_repositories`).all()
+        : this.reader.prepare(`SELECT * FROM project_repositories WHERE attached = 1`).all()
     ) as RawRepoRow[];
     for (const row of repoRows) {
       const r = mapRepo(row);
@@ -1854,6 +1910,19 @@ export class MainDb {
     }));
   }
 
+  hasPendingWorktreeChange(projectId: string, repoId: string): boolean {
+    return Boolean(
+      this.reader
+        .prepare(
+          `SELECT 1 FROM outbox
+       WHERE project_id = ? AND effect_type IN ('CREATE_WORKTREE', 'REMOVE_WORKTREE')
+         AND status IN ('pending', 'processing') AND json_extract(payload_json,'$.repoId') = ?
+       LIMIT 1`,
+        )
+        .get(projectId, repoId),
+    );
+  }
+
   listResumableIdempotentOutbox(): OutboxRow[] {
     const rows = this.reader
       .prepare(
@@ -1943,8 +2012,16 @@ export class MainDb {
     this.writer.prepare(`DELETE FROM processes WHERE pid = ?`).run(pid);
   }
 
-  listRepositories(): ProjectRepository[] {
-    const rows = this.reader.prepare(`SELECT * FROM project_repositories`).all() as RawRepoRow[];
+  listRepositories(projectId?: string): ProjectRepository[] {
+    if (projectId) {
+      const rows = this.writer
+        .prepare(`SELECT * FROM project_repositories WHERE attached = 1 AND project_id = ?`)
+        .all(projectId) as RawRepoRow[];
+      return rows.map(mapRepo);
+    }
+    const rows = this.reader
+      .prepare(`SELECT * FROM project_repositories WHERE attached = 1`)
+      .all() as RawRepoRow[];
     return rows.map(mapRepo);
   }
 

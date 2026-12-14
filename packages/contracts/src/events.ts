@@ -47,10 +47,22 @@ export type ProjectCreatedEvent = DomainEventBase<
   "ProjectCreated",
   {
     readonly project: Project;
-    readonly repository: ProjectRepository;
+    readonly repository: ProjectRepository | null;
     readonly primaryThread: Thread;
   }
 >;
+
+type RepositoryChange = "RepositoryAttached" | "RepositoryDetached" | "PrimaryRepositoryChanged";
+export type RepositoryChangedEvent = {
+  [K in RepositoryChange]: DomainEventBase<
+    K,
+    {
+      readonly repository: ProjectRepository;
+      readonly primaryRepoId: string | null;
+      readonly resetCoordinatorIds: readonly string[];
+    }
+  >;
+}[RepositoryChange];
 
 export type ThreadCreatedEvent = DomainEventBase<
   "ThreadCreated",
@@ -499,6 +511,7 @@ export type SubscriptionTriggeredEvent = DomainEventBase<
 
 export type DomainEvent =
   | ProjectCreatedEvent
+  | RepositoryChangedEvent
   | ProjectSettingsUpdatedEvent
   | ThreadCreatedEvent
   | ThreadEngineSwitchedEvent

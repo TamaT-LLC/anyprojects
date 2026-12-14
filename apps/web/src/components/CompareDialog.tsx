@@ -1,15 +1,18 @@
-import type { EngineCircuitStatus, EngineId } from "@anyprojects/contracts";
+import type { EngineCircuitStatus, EngineId, ProjectRepository } from "@anyprojects/contracts";
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { parseSlashCommand } from "../slash-commands.js";
 import type { ArenaSlashSubmitInput } from "./ChatTimeline.js";
 import { ConfirmationDialog } from "./ConfirmationDialog.js";
 import { ENGINE_META } from "./EngineBadge.js";
+import { RepositorySelect } from "./RepositoryControls.js";
 import { resolveEffectiveCircuitState } from "./RightInspector.js";
 
 const engines = Object.keys(ENGINE_META) as EngineId[];
 
 export function CompareDialog(props: {
   draft: string;
+  repositories: readonly ProjectRepository[];
+  initialRepoId: string | undefined;
   onClose: () => void;
   blocked: boolean;
   circuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
@@ -29,9 +32,16 @@ export function CompareDialog(props: {
       ? parsed.engines
       : [...available, ...engines.filter((id) => !available.includes(id))].slice(0, 2),
   );
+  const [repoId, setRepoId] = createSignal(props.initialRepoId ?? "");
   const [failed, setFailed] = createSignal(false);
   const [preview, setPreview] = createSignal(true);
-  const disabled = createMemo(() => props.blocked || !prompt().trim() || selected().length < 2);
+  const disabled = createMemo(
+    () =>
+      props.blocked ||
+      !props.repositories.some((r) => r.id === repoId()) ||
+      !prompt().trim() ||
+      selected().length < 2,
+  );
   return (
     <ConfirmationDialog title="Compare approaches" onClose={props.onClose}>
       <form
@@ -41,6 +51,7 @@ export function CompareDialog(props: {
           setFailed(false);
           props.onStart(
             {
+              repoId: repoId(),
               engines: selected(),
               prompt: prompt().trim(),
               requestPreview: preview(),
@@ -56,6 +67,14 @@ export function CompareDialog(props: {
           Each engine works on the same task in a separate workspace. Try the results before
           choosing one.
         </p>
+        <RepositorySelect
+          repositories={props.repositories}
+          value={repoId()}
+          label="Comparison repository"
+          gitOnly
+          disabled={props.pending}
+          onChange={(id) => setRepoId(id ?? "")}
+        />
         <label>
           What should they work on?
           <textarea

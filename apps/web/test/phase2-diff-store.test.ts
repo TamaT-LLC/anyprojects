@@ -104,6 +104,49 @@ function makeSnapshot(
 }
 
 describe("Phase 2 Store, Diff, Conflict Badges, and PR State", () => {
+  it("既定の変更と切断で古い差分だけを破棄し、遅れた応答を無視する", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const projectId = "proj-1";
+    const a = { id: "a", rootPath: "/a", isPrimary: true, projectId, defaultBaseBranch: "main" };
+    const b = { ...a, id: "b", rootPath: "/b" };
+    const worker = { ...makeThread("w", "Pinned"), repoId: "a" };
+    const coord = makeThread("c", "Main", "coordinator");
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "e",
+      seq: 1,
+      state: makeSnapshot({
+        repositories: { a },
+        threads: { c: coord, w: worker },
+      }),
+    });
+    const diff = { repoId: "a", baseCommit: "old", headRef: "HEAD", truncated: false, files: [] };
+    const respond = (threadId: string) => store.onDiff({ t: "diff", diff: { ...diff, threadId } });
+    respond("c");
+    respond("w");
+    expect(store.state.diffs.c?.baseCommit).toBe("old");
+    store.onDelta({
+      t: "delta",
+      prevSeq: 1,
+      seq: 2,
+      ops: [
+        { op: "repositories.changed", projectId, repositories: [{ ...a, isPrimary: false }, b] },
+      ],
+    });
+    respond("c");
+    expect(store.state.diffs.c).toBeUndefined();
+    expect(store.state.diffs.w?.baseCommit).toBe("old");
+    store.onDelta({
+      t: "delta",
+      prevSeq: 2,
+      seq: 3,
+      ops: [{ op: "repositories.changed", projectId, repositories: [b] }],
+    });
+    respond("w");
+    expect(store.state.diffs.w).toBeUndefined();
+    store.dispose();
+  });
+
   it("applies worktree, conflict, PR projection ops and diff frames cleanly", () => {
     const store = createWorkspaceStore({
       resubscribe: vi.fn(),

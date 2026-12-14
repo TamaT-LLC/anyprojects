@@ -53,6 +53,7 @@ node verification/bombadil/harness-server.mjs --dist apps/web/dist --port 43199
 | ----------------------- | -------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
 | Health                  | `noUncaughtExceptions`, `noUnhandledPromiseRejections`, `noConsoleErrors`, `noHttpErrorCodes`, `noUnexpectedHttp5xx` | Zero runtime exceptions, rejected promises, console errors, HTTP error responses, or `>= 500` resource loads   |
 | Safety (`always`)       | `threePaneShellIntegrity`                                                                                            | Navigation and details remain reachable when hidden, the main landmark persists, and no command error appears           |
+| Safety (`always`) | `exactlyOnePrimaryWhenConnected` | 接続一覧に重複がなく、1件以上接続しているときだけ既定が1件ある |
 | Safety (`always`) | `workerCountsMatchSidebar` | Each expanded project shows the number of workers listed under Workers, including new threads added during a session |
 | Safety (`always`) | `changesMatchReviewSelection` | The diff and PR target always matches the review selector, including when chat is on another thread |
 | Safety (`always`)       | `noJavascriptLinks`                                                                                                  | Rendered Markdown never produces `<a href="javascript:...">` even when streamed `[click](javascript:alert(1))` |

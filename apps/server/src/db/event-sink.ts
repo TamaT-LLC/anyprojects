@@ -227,12 +227,12 @@ export class EventSink {
     );
     this.stmtInsertThread = w.prepare(
       `INSERT INTO threads
-         (id, project_id, role, origin, arena_group_id, parent_thread_id,
+         (id, project_id, repo_id, role, origin, arena_group_id, parent_thread_id,
           fork_from_seq, title, preferred_engine, preferred_model, preferred_effort,
-          status, read_only, requires_detached_worktree, routing_json, used_families_json, remind_at, remind_note, finish_summary, finish_next_steps,
+          status, read_only, requires_worktree, requires_detached_worktree, routing_json, used_families_json, remind_at, remind_note, finish_summary, finish_next_steps,
           latest_checkpoint_summary, latest_checkpoint_ref, conflict_thread_ids_json,
           revision, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtUpdateThreadEngine = w.prepare(
       `UPDATE threads
@@ -427,10 +427,10 @@ export class EventSink {
     );
     this.stmtUpsertArena = w.prepare(
       `INSERT OR REPLACE INTO arenas
-         (id, project_id, title, prompt, base_commit, context_version,
+         (id, project_id, repo_id, title, prompt, base_commit, context_version,
           context_snapshot_sha256, source_thread_id, source_seq, engines_json,
           worker_thread_ids_json, status, winner_thread_id, dedup_key, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtUpsertEngineCircuit = w.prepare(
       `INSERT OR REPLACE INTO engine_circuits
@@ -618,6 +618,7 @@ export class EventSink {
       id: String(row.id),
       projectId: String(row.project_id),
       role: row.role as Thread["role"],
+      ...(row.role === "worker" ? { repoId: (row.repo_id as string | null) ?? null } : {}),
       origin: row.origin as Thread["origin"],
       arenaGroupId: (row.arena_group_id as string | null) ?? null,
       parentThreadId: (row.parent_thread_id as string | null) ?? null,
@@ -628,6 +629,7 @@ export class EventSink {
       preferredEffort: (row.preferred_effort as string | null) ?? null,
       status: row.status as Thread["status"],
       ...(Number(row.read_only ?? 0) !== 0 ? { readOnly: true } : {}),
+      ...(row.requires_worktree ? { requiresWorktree: true } : {}),
       ...(Number(row.requires_detached_worktree ?? 0) !== 0
         ? { requiresDetachedWorktree: true }
         : {}),
@@ -738,21 +740,77 @@ export class EventSink {
           project.createdAt,
           project.updatedAt,
         );
-        this.stmtInsertRepo.run(
-          repository.id,
-          repository.projectId,
-          repository.rootPath,
-          repository.defaultBaseBranch,
-          repository.isPrimary ? 1 : 0,
-        );
+        if (repository)
+          this.stmtInsertRepo.run(
+            repository.id,
+            repository.projectId,
+            repository.rootPath,
+            repository.defaultBaseBranch,
+            repository.isPrimary ? 1 : 0,
+          );
         this.insertThreadRow(primaryThread);
         ops.push(
-          { op: "project.upserted", project, repository },
+          { op: "project.upserted", project, ...(repository ? { repository } : {}) },
           { op: "thread.upserted", thread: primaryThread },
         );
         break;
       }
 
+      case "RepositoryAttached":
+      case "RepositoryDetached":
+      case "PrimaryRepositoryChanged": {
+        const { repository, primaryRepoId, resetCoordinatorIds } = event.payload;
+        const writer = this.db.writer;
+        if (event.eventType === "RepositoryAttached") {
+          writer
+            .prepare(`INSERT INTO project_repositories (id, project_id, root_path, default_base_branch, is_primary, attached)
+            VALUES (?, ?, ?, ?, 0, 1)
+            ON CONFLICT(id) DO UPDATE SET attached = 1, default_base_branch = excluded.default_base_branch
+            WHERE attached = 0 AND project_id = excluded.project_id AND root_path = excluded.root_path`)
+            .run(
+              repository.id,
+              repository.projectId,
+              repository.rootPath,
+              repository.defaultBaseBranch,
+            );
+        } else if (event.eventType === "RepositoryDetached") {
+          writer
+            .prepare("UPDATE project_repositories SET attached = 0 WHERE id = ?")
+            .run(repository.id);
+        }
+        writer
+          .prepare(
+            "UPDATE project_repositories SET is_primary = CASE WHEN id = ? THEN 1 ELSE 0 END WHERE project_id = ?",
+          )
+          .run(primaryRepoId, repository.projectId);
+        for (const threadId of resetCoordinatorIds) {
+          writer
+            .prepare(
+              "UPDATE threads SET latest_checkpoint_ref = NULL, revision = revision + 1, updated_at = ? WHERE id = ?",
+            )
+            .run(event.createdAt, threadId);
+          writer
+            .prepare(
+              "UPDATE engine_sessions SET status = 'superseded' WHERE thread_id = ? AND status = 'active'",
+            )
+            .run(threadId);
+          const previous = writer
+            .prepare("SELECT repo_id FROM thread_worktrees WHERE thread_id = ?")
+            .all(threadId) as { repo_id: string }[];
+          for (const row of previous) {
+            this.stmtDeleteWorktree.run(threadId, row.repo_id);
+            ops.push({ op: "worktree.removed", threadId, repoId: row.repo_id });
+          }
+          const thread = this.readThreadProjection(threadId);
+          if (thread) ops.push({ op: "thread.upserted", thread });
+        }
+        ops.push({
+          op: "repositories.changed",
+          projectId: repository.projectId,
+          repositories: this.db.listRepositories(repository.projectId),
+        });
+        break;
+      }
       case "ThreadCreated": {
         this.insertThreadRow(event.payload.thread);
         ops.push({ op: "thread.upserted", thread: event.payload.thread });
@@ -1533,6 +1591,7 @@ export class EventSink {
     this.stmtUpsertArena.run(
       arena.id,
       arena.projectId,
+      arena.repoId ?? null,
       arena.title,
       arena.prompt,
       arena.baseCommit,
@@ -1559,6 +1618,7 @@ export class EventSink {
     this.stmtInsertThread.run(
       thread.id,
       thread.projectId,
+      thread.repoId ?? null,
       thread.role,
       thread.origin,
       thread.arenaGroupId,
@@ -1570,6 +1630,7 @@ export class EventSink {
       thread.preferredEffort,
       thread.status,
       thread.readOnly ? 1 : 0,
+      thread.requiresWorktree ? 1 : 0,
       thread.requiresDetachedWorktree ? 1 : 0,
       thread.routing ? JSON.stringify(thread.routing) : null,
       JSON.stringify(Array.from(families)),

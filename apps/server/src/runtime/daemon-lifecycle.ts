@@ -1,3 +1,4 @@
+import { basename } from "node:path";
 import {
   CONTROL_SOCKET_PROTOCOL_VERSION,
   canDaemonAcceptNewTurns,
@@ -48,6 +49,19 @@ function truncate(text: string): string {
   return collapsed.length > NOTIFICATION_BODY_MAX_CHARS
     ? `${collapsed.slice(0, NOTIFICATION_BODY_MAX_CHARS - 1)}…`
     : collapsed;
+}
+
+function workerNotificationTarget(state: OrchestratorState, threadId: string) {
+  const thread = state.threads[threadId];
+  if (!thread) return threadId;
+  if (thread.repoId === null) return `${thread.title} · Workspace`;
+  const repo = thread.repoId ? state.repositories[thread.repoId] : undefined;
+  return repo &&
+    Object.values(state.repositories).some(
+      (r) => r.projectId === thread.projectId && r.id !== repo.id,
+    )
+    ? `${thread.title} · ${basename(repo.rootPath)}`
+    : thread.title;
 }
 
 function countActiveTurns(state: OrchestratorState): number {
@@ -256,6 +270,7 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
           kind,
           projectId: event.projectId,
           threadId: permission.threadId,
+          repoId: event.repoId ?? state.threads[permission.threadId]?.repoId ?? null,
           title:
             kind === "untrusted_approval"
               ? `Approval required (untrusted): ${permission.toolName}`
@@ -270,7 +285,8 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
           kind: "worker_finished",
           projectId: event.projectId,
           threadId: event.payload.threadId,
-          title: `Worker ${event.payload.status}: ${thread?.title ?? event.payload.threadId}`,
+          repoId: thread?.repoId ?? null,
+          title: `Worker ${event.payload.status}: ${workerNotificationTarget(state, event.payload.threadId)}`,
           body: truncate(event.payload.summary),
         });
         return;
@@ -284,7 +300,8 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
           kind: "worker_failed",
           projectId: event.projectId,
           threadId: thread.id,
-          title: `Worker failed: ${thread.title}`,
+          repoId: thread.repoId ?? null,
+          title: `Worker failed: ${workerNotificationTarget(state, thread.id)}`,
           body: truncate(`${event.payload.errorKind}: ${event.payload.errorDetail}`),
         });
         return;
@@ -298,7 +315,8 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
           kind: "conflict_detected",
           projectId: event.projectId,
           threadId: event.payload.threadId,
-          title: `Conflict detected: ${thread?.title ?? event.payload.threadId}`,
+          repoId: thread?.repoId ?? null,
+          title: `Conflict detected: ${workerNotificationTarget(state, event.payload.threadId)}`,
           body: `${event.payload.conflicts.length} overlapping worker change(s) detected`,
         });
         return;

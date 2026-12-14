@@ -88,6 +88,8 @@ export interface ProjectRepository {
 }
 
 export interface Thread {
+  /** Worker 作成時に固定する。null は Git なし、未指定は旧イベントまたは Coordinator。 */
+  readonly repoId?: string | null;
   readonly id: string;
   readonly projectId: string;
   readonly role: ThreadRole;
@@ -101,6 +103,8 @@ export interface Thread {
   readonly preferredEffort: string | null;
   readonly status: ThreadStatus;
   readonly readOnly?: boolean;
+  /** Worktree を用意できないときに元のチェックアウトでの実行を防ぐ。 */
+  readonly requiresWorktree?: boolean;
   readonly requiresDetachedWorktree?: boolean;
   readonly routing?: WorkerRoutingMetadata | null;
   readonly usedFamilies?: readonly ModelFamily[];
@@ -162,6 +166,7 @@ export interface DiffFileEntry {
 }
 
 export interface ThreadDiffPayload {
+  readonly repoId?: string | null;
   readonly threadId: string;
   readonly baseCommit: string;
   readonly headRef: string;
@@ -388,6 +393,7 @@ export interface CoordinatorViolation {
 export type ArenaStatus = "running" | "ready" | "adopted" | "discarded";
 
 export interface ArenaGroup {
+  readonly repoId?: string;
   readonly id: string;
   readonly projectId: string;
   readonly title: string;

@@ -14,6 +14,7 @@ export function ArenaDecision(props: {
   count: number;
   labelFor: (entry: ArenaWorkerEntry) => string;
   branch: string | null | undefined;
+  repositoryPath: string | undefined;
   attached: boolean;
   preview: ArenaPreviewResult | undefined;
   checks: readonly ToolCallItem[];
@@ -38,6 +39,13 @@ export function ArenaDecision(props: {
   };
   return (
     <ConfirmationDialog title={title()} onClose={props.onClose}>
+      <Show when={props.repositoryPath}>
+        {(path) => (
+          <p class="break-all text-sm text-zinc-300">
+            Repository · <code>{path()}</code>
+          </p>
+        )}
+      </Show>
       <Show when={props.discard}>
         <p>
           All {props.count} versions will be archived. Their separate workspaces will be removed. No
