@@ -48,6 +48,8 @@ const ENGINE_SEARCH_SUFFIX: Record<EngineId, string> = {
 
 interface OptionSearchEntry {
   readonly engine: EngineId;
+  readonly id: string;
+  readonly label: string;
   readonly lowerId: string;
   readonly lowerLabel: string;
   readonly text: string;
@@ -60,7 +62,7 @@ const optionSearchCache = new WeakMap<ModelOption, OptionSearchEntry>();
 
 function getOptionSearchEntry(engine: EngineId, item: ModelOption): OptionSearchEntry {
   const cached = optionSearchCache.get(item);
-  if (cached && cached.engine === engine) {
+  if (cached && cached.engine === engine && cached.id === item.id && cached.label === item.label) {
     return cached;
   }
   const lowerId = item.id.toLowerCase();
@@ -68,6 +70,8 @@ function getOptionSearchEntry(engine: EngineId, item: ModelOption): OptionSearch
   const variant = modelVariant(engine, item.id);
   const entry: OptionSearchEntry = {
     engine,
+    id: item.id,
+    label: item.label,
     lowerId,
     lowerLabel,
     text: `${lowerId} ${lowerLabel} ${ENGINE_SEARCH_SUFFIX[engine]}`,
@@ -121,11 +125,16 @@ export function isModelCatalog(value: unknown): value is ModelCatalog {
 export function modelVariant(engine: EngineId, id: string | null) {
   if (engine !== "antigravity" || !id) return;
   const dash = id.lastIndexOf("-");
-  if (dash <= 0 || id.includes("\n")) return;
+  if (dash <= 0) return;
   const effort = id.slice(dash + 1);
-  if (VARIANT_EFFORT_INDEX.has(effort)) {
-    return { base: id.slice(0, dash), effort };
+  if (!VARIANT_EFFORT_INDEX.has(effort)) return;
+  for (let i = 0; i < dash; i += 1) {
+    const code = id.charCodeAt(i);
+    if (code === 10 || code === 13 || code === 0x2028 || code === 0x2029) {
+      return;
+    }
   }
+  return { base: id.slice(0, dash), effort };
 }
 
 function modelKey(engine: EngineId, id: string | null): string {

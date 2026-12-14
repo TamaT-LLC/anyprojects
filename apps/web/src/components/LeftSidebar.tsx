@@ -63,8 +63,10 @@ const NewProjectDialog = lazy(() =>
   import("./NewProjectDialog.js").then((m) => ({ default: m.NewProjectDialog })),
 );
 
-function compareIds(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
+export function buildLibraryMenuKey(projectId: string, threadId?: string): string {
+  return threadId !== undefined
+    ? `c:${projectId.length}:${projectId}:${threadId}`
+    : `p:${projectId}`;
 }
 
 export function areTreeItemsVisuallyEqual(
@@ -203,7 +205,7 @@ export function partitionProjectTreeThreads(items: readonly ProjectTreeThreadIte
     remindedWorkers.sort(
       (a, b) =>
         (a.remindAt ?? Number.MAX_SAFE_INTEGER) - (b.remindAt ?? Number.MAX_SAFE_INTEGER) ||
-        compareIds(a.id, b.id),
+        a.id.localeCompare(b.id),
     );
   }
 
@@ -211,7 +213,7 @@ export function partitionProjectTreeThreads(items: readonly ProjectTreeThreadIte
     chats.sort(
       (a, b) =>
         (b.thread?.updatedAt ?? b.createdAt) - (a.thread?.updatedAt ?? a.createdAt) ||
-        compareIds(b.id, a.id),
+        b.id.localeCompare(a.id),
     );
   }
   return { coordinators, chats, activeWorkers, remindedWorkers, archivedWorkers };
@@ -346,9 +348,10 @@ export function groupProjectTreeThreads(params: {
   }
 
   for (const projectId in byProject) {
+    if (!Object.hasOwn(byProject, projectId)) continue;
     const list = byProject[projectId];
     if (list && list.length > 1) {
-      list.sort((a, b) => a.createdAt - b.createdAt || compareIds(a.id, b.id));
+      list.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
     }
   }
 
@@ -602,7 +605,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
   const activeLibraryMenuKey = createMemo(() => {
     const view = libraryView();
     if (view?.kind !== "menu") return null;
-    return view.chat ? `c:${view.item.projectId}:${view.chat.id}` : `p:${view.item.projectId}`;
+    return buildLibraryMenuKey(view.item.projectId, view.chat?.id);
   });
   const isLibraryMenuOpen = createSelector(activeLibraryMenuKey);
   const [newProjectDialog, setNewProjectDialog] = createSignal<{
@@ -688,6 +691,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
     }
     const fromMap: Thread[] = [];
     for (const id in props.threadsById) {
+      if (!Object.hasOwn(props.threadsById, id)) continue;
       const thread = props.threadsById[id];
       if (thread && thread.projectId === lid) {
         fromMap.push(thread);
@@ -1058,7 +1062,10 @@ export function LeftSidebar(props: LeftSidebarProps) {
             class="ap-icon ap-chat-menu"
             aria-label={`Chat actions for ${title()}`}
             aria-haspopup="menu"
-            aria-expanded={isLibraryMenuOpen(`c:${item()?.projectId ?? ""}:${id}`)}
+            aria-expanded={(() => {
+              const pid = item()?.projectId;
+              return pid !== undefined && isLibraryMenuOpen(buildLibraryMenuKey(pid, id));
+            })()}
             title="Chat actions"
             disabled={!props.isConnected || props.movingChat}
             onClick={(event) => {
@@ -1507,7 +1514,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                             aria-label={`Project actions for ${project()?.name ?? projectId}`}
                             title="Project actions"
                             aria-haspopup="menu"
-                            aria-expanded={isLibraryMenuOpen(`p:${projectId}`)}
+                            aria-expanded={isLibraryMenuOpen(buildLibraryMenuKey(projectId))}
                             disabled={!props.isConnected || props.movingChat}
                             onClick={(event) => {
                               const p = project();

@@ -46,7 +46,11 @@ const MAX_CACHED_LABELS = 256;
 const EMBEDDED_EFFORT_LABEL_RE = /\s+\((none|low|medium|high|xhigh|max)\)$/i;
 
 function isCoarsePointer(): boolean {
-  return typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches;
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(pointer: coarse)").matches
+  );
 }
 
 function modelRowKey(engine: EngineId, id: string | null): string {

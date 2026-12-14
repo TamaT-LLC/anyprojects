@@ -115,6 +115,13 @@ describe("モデル選択", () => {
         recentModels: [null, selected],
       });
       expect(loadDesktopModelPreferences()).toEqual({ chatOptions: {}, recentModels: [selected] });
+      // __proto__ keys from JSON must not mutate prototype chain of chatOptions
+      saved =
+        '{"chatOptions":{"__proto__":{"engine":"claude","model":"opus","effort":"high"}},"recentModels":[]}';
+      const protoLoaded = loadDesktopModelPreferences();
+      expect(Object.getPrototypeOf(protoLoaded.chatOptions)).toBe(Object.prototype);
+      expect(Object.hasOwn(protoLoaded.chatOptions ?? {}, "__proto__")).toBe(true);
+      expect((protoLoaded.chatOptions as Record<string, unknown>)["engine"]).toBeUndefined();
       saved = "invalid";
       expect(loadDesktopModelPreferences()).toEqual({});
       vi.stubGlobal("location", { protocol: "https:" });
@@ -175,11 +182,47 @@ describe("モデル選択", () => {
       variantsFor(sharedCatalog, { engine: "antigravity", model: "gemini-high", effort: null }),
     ).toEqual([]);
 
-    // modelVariant boundary cases
+    // modelVariant boundary cases (including all ECMAScript line terminators excluded by `.`)
     expect(modelVariant("antigravity", "-high")).toBeUndefined();
     expect(modelVariant("antigravity", "a\nb-high")).toBeUndefined();
+    expect(modelVariant("antigravity", "a\rb-high")).toBeUndefined();
+    expect(modelVariant("antigravity", "a\u2028b-high")).toBeUndefined();
+    expect(modelVariant("antigravity", "a\u2029b-high")).toBeUndefined();
     expect(modelVariant("antigravity", "a-b-xhigh")).toEqual({ base: "a-b", effort: "xhigh" });
     expect(modelVariant("codex", "a-b-xhigh")).toBeUndefined();
+
+    // WeakMap search cache invalidates cleanly if a ModelOption object is mutated in place
+    const mutableOption = { id: "alpha-1", label: "Alpha One" };
+    const mutableCatalog = { codex: { models: [mutableOption] } };
+    expect(modelRows(mutableCatalog, "codex", "alpha", selected, []).map((r) => r.id)).toEqual([
+      "alpha-1",
+    ]);
+    mutableOption.id = "beta-2";
+    mutableOption.label = "Beta Two";
+    expect(modelRows(mutableCatalog, "codex", "alpha", selected, []).map((r) => r.id)).toEqual([]);
+    expect(modelRows(mutableCatalog, "codex", "beta", selected, []).map((r) => r.id)).toEqual([
+      "beta-2",
+    ]);
+
+    // Model IDs containing delimiter characters (`:` and `\0`) never collide
+    const delimiterCatalog = {
+      codex: {
+        models: [
+          { id: "1:foo", label: "Colon One" },
+          { id: "2:foo", label: "Colon Two" },
+          { id: "foo\0bar", label: "Null Key" },
+        ],
+      },
+    };
+    expect(modelRows(delimiterCatalog, "codex", "", selected, []).map((r) => r.id)).toContain(
+      "1:foo",
+    );
+    expect(modelRows(delimiterCatalog, "codex", "", selected, []).map((r) => r.id)).toContain(
+      "2:foo",
+    );
+    expect(modelRows(delimiterCatalog, "codex", "", selected, []).map((r) => r.id)).toContain(
+      "foo\0bar",
+    );
 
     // rememberModel caps at 6 entries and deduplicates variant bases
     let history = rememberModel([], { engine: "codex", model: "m-1", effort: null });

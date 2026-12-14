@@ -168,7 +168,14 @@ export function resolveComposerBlockedReason(input: {
 
 export function App() {
   let wsClient: WorkspaceWsClient | null = null;
-  const initialSession = { ...loadDesktopModelPreferences(), ...loadPersistedUiSession() };
+  const desktopModelPreferences = loadDesktopModelPreferences();
+  const persistedUiSession = loadPersistedUiSession();
+  const initialSession = { ...desktopModelPreferences, ...persistedUiSession };
+  const needsInitialDesktopModelSync =
+    (desktopModelPreferences.chatOptions === undefined &&
+      persistedUiSession.chatOptions !== undefined) ||
+    (desktopModelPreferences.recentModels === undefined &&
+      persistedUiSession.recentModels !== undefined);
   const [recentModels, setRecentModels] = createSignal<readonly ModelChoice[]>(
     initialSession.recentModels ?? [],
   );
@@ -258,7 +265,7 @@ export function App() {
       [chatOptions, recentModels],
       ([options, recent]) =>
         saveDesktopModelPreferences({ chatOptions: options, recentModels: recent }),
-      { defer: true },
+      { defer: !needsInitialDesktopModelSync },
     ),
   );
   const [startingComparison, setStartingComparison] = createSignal(false);
@@ -942,7 +949,10 @@ export function App() {
       appliedConfigByKey: appliedConfigByKey(),
     };
     if (typeof requestAnimationFrame !== "function") {
-      savePersistedUiSession(snapshot);
+      if (!arePersistedUiSnapshotsEqual(lastSavedPersistState, snapshot)) {
+        lastSavedPersistState = snapshot;
+        savePersistedUiSession(snapshot);
+      }
       return;
     }
     pendingPersistState = snapshot;
@@ -1013,6 +1023,7 @@ export function App() {
     if (!pid || pid === CHAT_SCOPE) return EMPTY_REPOSITORIES;
     const matched: ProjectRepository[] = [];
     for (const id in store.state.repositories) {
+      if (!Object.hasOwn(store.state.repositories, id)) continue;
       const repo = store.state.repositories[id];
       if (repo && repo.projectId === pid) matched.push(repo);
     }
@@ -1083,6 +1094,7 @@ export function App() {
     if (!tid) return false;
     const pending = store.state.pendingCommands;
     for (const key in pending) {
+      if (!Object.hasOwn(pending, key)) continue;
       const entry = pending[key];
       if (entry?.type === "SwitchEngine" && entry.threadId === tid) return true;
     }

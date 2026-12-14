@@ -1,12 +1,32 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
 import { defineConfig, type Plugin } from "vite";
 import solidPlugin from "vite-plugin-solid";
 
-const LUCIDE_IMPORT_RE = /import\s*\{([^}]+)\}\s*from\s*["']lucide["']\s*;?/g;
+const LUCIDE_IMPORT_RE = /(^|\n)([ \t]*)import\s*\{([^}]+)\}\s*from\s*["']lucide["']\s*;?/g;
 const LUCIDE_REEXPORT_RE = /export\s*\{([^}]+)\}\s*from\s*["'](\.[^"']+)["']\s*;/g;
+const JS_TS_MODULE_RE = /\.[cm]?[jt]sx?(?:\?|$)/;
+
+const CONTRACTS_SRC_PREFIXES: readonly string[] = (() => {
+  const logical = resolve(dirname(fileURLToPath(import.meta.url)), "../../packages/contracts/src");
+  const normalizedLogical = `${logical.replaceAll("\\", "/")}/`;
+  try {
+    const normalizedReal = `${realpathSync(logical).replaceAll("\\", "/")}/`;
+    return normalizedReal === normalizedLogical
+      ? [normalizedLogical]
+      : [normalizedLogical, normalizedReal];
+  } catch {
+    return [normalizedLogical];
+  }
+})();
+
+function isPureContractsModule(id: string): boolean {
+  const normalized = id.replaceAll("\\", "/");
+  return CONTRACTS_SRC_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+}
 
 function buildLucideExportMap(): ReadonlyMap<string, string> {
   const map = new Map<string, string>();
@@ -55,43 +75,53 @@ function directLucideImports(): Plugin {
         !exportMap ||
         exportMap.size === 0 ||
         id.includes("node_modules") ||
+        !JS_TS_MODULE_RE.test(id) ||
         !code.includes("lucide")
       ) {
         return null;
       }
 
       let changed = false;
-      const next = code.replace(LUCIDE_IMPORT_RE, (fullMatch, rawSpecifiers: string) => {
-        const directLines: string[] = [];
-        const fallbackSpecs: string[] = [];
+      const next = code.replace(
+        LUCIDE_IMPORT_RE,
+        (fullMatch, lineBreak: string, indent: string, rawSpecifiers: string) => {
+          const directLines: string[] = [];
+          const fallbackSpecs: string[] = [];
 
-        for (const entry of rawSpecifiers.split(",")) {
-          const spec = entry.trim();
-          if (!spec) continue;
-          const parts = spec.split(/\s+as\s+/);
-          const imported = parts[0]?.trim();
-          const local = (parts[1] ?? imported)?.trim();
-          if (!imported || !local) {
-            fallbackSpecs.push(spec);
-            continue;
+          for (const entry of rawSpecifiers.split(",")) {
+            const spec = entry.trim();
+            if (!spec) continue;
+            if (/^type\s+/.test(spec)) {
+              fallbackSpecs.push(spec);
+              continue;
+            }
+            const parts = spec.split(/\s+as\s+/);
+            const imported = parts[0]?.trim();
+            const local = (parts[1] ?? imported)?.trim();
+            if (!imported || !local) {
+              fallbackSpecs.push(spec);
+              continue;
+            }
+            const target = exportMap?.get(imported);
+            if (target) {
+              directLines.push(
+                `${indent}import ${local} from ${JSON.stringify(target.replaceAll("\\", "/"))};`,
+              );
+            } else {
+              fallbackSpecs.push(spec);
+            }
           }
-          const target = exportMap?.get(imported);
-          if (target) {
-            directLines.push(`import ${local} from ${JSON.stringify(target)};`);
-          } else {
-            fallbackSpecs.push(spec);
-          }
-        }
 
-        if (directLines.length === 0) {
-          return fullMatch;
-        }
-        changed = true;
-        if (fallbackSpecs.length > 0) {
-          directLines.push(`import { ${fallbackSpecs.join(", ")} } from "lucide";`);
-        }
-        return directLines.join("\n");
-      });
+          if (directLines.length === 0) {
+            return fullMatch;
+          }
+          changed = true;
+          if (fallbackSpecs.length > 0) {
+            directLines.push(`${indent}import { ${fallbackSpecs.join(", ")} } from "lucide";`);
+          }
+          return `${lineBreak}${directLines.join("\n")}`;
+        },
+      );
 
       return changed ? { code: next, map: null } : null;
     },
@@ -120,7 +150,7 @@ export default defineConfig({
         // `@anyprojects/contracts` is a pure types/constants/helpers barrel with no module side effects;
         // marking it pure lets Rollup keep routing-only exports (`routing.ts`) inside lazy Settings chunks.
         moduleSideEffects(id) {
-          return !id.replaceAll("\\", "/").includes("/packages/contracts/src/");
+          return !isPureContractsModule(id);
         },
       },
     },

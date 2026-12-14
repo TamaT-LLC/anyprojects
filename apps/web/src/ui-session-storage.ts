@@ -54,6 +54,19 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function setOwnProperty<T>(target: Record<string, T>, key: string, value: T): void {
+  if (key === "__proto__") {
+    Object.defineProperty(target, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  } else {
+    target[key] = value;
+  }
+}
+
 function filterRecord<T>(
   raw: unknown,
   validate: (entry: unknown) => entry is T,
@@ -64,7 +77,7 @@ function filterRecord<T>(
   const out: Record<string, T> = {};
   for (const [key, value] of Object.entries(raw)) {
     if (validate(value)) {
-      out[key] = value;
+      setOwnProperty(out, key, value);
     }
   }
   return out;
@@ -159,11 +172,11 @@ function desktopOptions(raw: unknown): Record<string, ModelChoice> {
     if (!Object.hasOwn(raw, key)) continue;
     const value = raw[key];
     if (isChatOptions(value)) {
-      out[key] = {
+      setOwnProperty(out, key, {
         engine: value.engine,
         model: value.model ?? null,
         effort: value.effort ?? null,
-      };
+      });
     }
   }
   return out;

@@ -97,30 +97,32 @@ function BlockView(props: { block: MarkdownBlock; streaming: boolean }) {
         )}
       </Match>
 
-      <Match when={props.block.type === "list" && props.block}>
-        {(b) =>
-          b().ordered ? (
-            <ol class="my-1.5 list-decimal space-y-1 pl-5 text-[13.5px] leading-relaxed text-zinc-200">
-              <Index each={b().items}>
-                {(item) => (
-                  <li>
-                    <InlineContent text={item()} />
-                  </li>
-                )}
-              </Index>
-            </ol>
-          ) : (
-            <ul class="my-1.5 list-disc space-y-1 pl-5 text-[13.5px] leading-relaxed text-zinc-200">
-              <Index each={b().items}>
-                {(item) => (
-                  <li>
-                    <InlineContent text={item()} />
-                  </li>
-                )}
-              </Index>
-            </ul>
-          )
-        }
+      <Match when={props.block.type === "list" && props.block.ordered && props.block}>
+        {(b) => (
+          <ol class="my-1.5 list-decimal space-y-1 pl-5 text-[13.5px] leading-relaxed text-zinc-200">
+            <Index each={b().items}>
+              {(item) => (
+                <li>
+                  <InlineContent text={item()} />
+                </li>
+              )}
+            </Index>
+          </ol>
+        )}
+      </Match>
+
+      <Match when={props.block.type === "list" && !props.block.ordered && props.block}>
+        {(b) => (
+          <ul class="my-1.5 list-disc space-y-1 pl-5 text-[13.5px] leading-relaxed text-zinc-200">
+            <Index each={b().items}>
+              {(item) => (
+                <li>
+                  <InlineContent text={item()} />
+                </li>
+              )}
+            </Index>
+          </ul>
+        )}
       </Match>
 
       <Match when={props.block.type === "blockquote" && props.block}>

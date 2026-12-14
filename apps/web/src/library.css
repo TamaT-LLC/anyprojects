@@ -101,7 +101,7 @@
   margin: 3px 0 0;
   accent-color: var(--blue);
 }
-.ap-library-options small {
+.ap-confirm-dialog .ap-library-options small {
   display: block;
   line-height: 1.45;
   margin-top: 3px;
@@ -130,7 +130,7 @@
 .ap-library-row > svg {
   color: var(--muted);
 }
-.ap-library-row small {
+.ap-confirm-dialog .ap-library-row small {
   display: flex;
   align-items: center;
   flex-wrap: wrap;

@@ -629,6 +629,24 @@ describe("Workspace SolidJS Store Sync Invariants", () => {
       expect(store.state.libraryItems).toHaveLength(0);
       expect(store.state.libraryItems).not.toBe(firstLibraryRef);
 
+      // Reschedules cleanly if wall-clock jumps past a previously clamped 24.85d timer fire time
+      const longItem: LibraryItem = {
+        target: { kind: "chat", threadId: "chat-long" },
+        projectId: "@chats",
+        name: "Fresh trash",
+        library: { status: "trashed", changedAt: clock, version: 1 },
+      };
+      const beforeLong = setTimeoutSpy.mock.calls.length;
+      store.applyThreadSummaries([], [], [longItem]);
+      expect(setTimeoutSpy.mock.calls.length).toBe(beforeLong + 1);
+      // Simulate wake after 29 days (wall-clock passed clamped 2_147_483_647ms fire time, 1 day left)
+      clock += TRASH_RETENTION_MS - 10_000;
+      store.applyThreadSummaries([], [], [longItem]);
+      expect(setTimeoutSpy.mock.calls.length).toBe(beforeLong + 2);
+      clock += 10_001;
+      vi.advanceTimersByTime(10_001);
+      expect(store.state.libraryItems).toHaveLength(0);
+
       store.dispose();
     } finally {
       setTimeoutSpy.mockRestore();

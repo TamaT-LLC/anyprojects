@@ -422,6 +422,19 @@ function cloneAuthContext(context: RemoteAuthContext | undefined): RemoteAuthCon
 
 const MAX_RETAINED_VIOLATIONS = 20;
 
+function setOwnRecordEntry<T>(target: Record<string, T>, key: string, value: T): void {
+  if (key === "__proto__") {
+    Object.defineProperty(target, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  } else {
+    target[key] = value;
+  }
+}
+
 function areLibraryItemsEqual(a: readonly LibraryItem[], b: readonly LibraryItem[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i += 1) {
@@ -455,6 +468,7 @@ function pickDefaultThreadId(
   }
   let firstThreadId: string | null = null;
   for (const id in threads) {
+    if (!Object.hasOwn(threads, id)) continue;
     const thread = threads[id];
     if (!thread || thread.projectId !== projectId) continue;
     if (thread.role === "coordinator") {
@@ -548,6 +562,7 @@ export function createWorkspaceStore(
   const now = env.now ?? (() => Date.now());
   let trashExpiryTimer: ReturnType<typeof globalThis.setTimeout> | undefined;
   let scheduledTrashExpiryAt: number | null = null;
+  let scheduledTrashFireAt: number | null = null;
 
   function replaceLibraryItems(items: readonly LibraryItem[]): void {
     const current = now();
@@ -571,18 +586,27 @@ export function createWorkspaceStore(
         trashExpiryTimer = undefined;
       }
       scheduledTrashExpiryAt = null;
+      scheduledTrashFireAt = null;
       return;
     }
     const delay = Math.min(nextExpiry - current, 2_147_483_647);
-    if (trashExpiryTimer !== undefined && scheduledTrashExpiryAt === nextExpiry && delay > 0) {
+    if (
+      trashExpiryTimer !== undefined &&
+      scheduledTrashExpiryAt === nextExpiry &&
+      scheduledTrashFireAt !== null &&
+      current < scheduledTrashFireAt &&
+      delay > 0
+    ) {
       return;
     }
     globalThis.clearTimeout(trashExpiryTimer);
     scheduledTrashExpiryAt = nextExpiry;
+    scheduledTrashFireAt = current + delay;
     // 30 日はタイマーの最大遅延を超える。期限までは分割し、復元可否はサーバーも検証する。
     trashExpiryTimer = globalThis.setTimeout(() => {
       trashExpiryTimer = undefined;
       scheduledTrashExpiryAt = null;
+      scheduledTrashFireAt = null;
       replaceLibraryItems(state.libraryItems);
     }, delay);
     if (typeof trashExpiryTimer === "object") trashExpiryTimer.unref?.();
@@ -677,6 +701,7 @@ export function createWorkspaceStore(
   ): number {
     let count = 0;
     for (const id in permissions) {
+      if (!Object.hasOwn(permissions, id)) continue;
       const perm = permissions[id];
       if (perm && perm.threadId === threadId && perm.status === "pending") {
         count += 1;
@@ -824,6 +849,7 @@ export function createWorkspaceStore(
     }
     let previousPrimary: string | undefined;
     for (const id in state.repositories) {
+      if (!Object.hasOwn(state.repositories, id)) continue;
       const repo = state.repositories[id];
       if (repo && repo.projectId === projectId && repo.isPrimary) {
         previousPrimary = repo.id;
@@ -840,6 +866,7 @@ export function createWorkspaceStore(
     }
     const toInvalidate: string[] = [];
     for (const id in threads) {
+      if (!Object.hasOwn(threads, id)) continue;
       const thread = threads[id];
       if (!thread || thread.projectId !== projectId) continue;
       const target = thread.role === "coordinator" ? primary : thread.repoId;
@@ -1709,13 +1736,13 @@ export function createWorkspaceStore(
         if (projects) {
           for (let i = 0; i < projects.length; i += 1) {
             const p = projects[i];
-            if (p) nextProjects[p.id] = p;
+            if (p) setOwnRecordEntry(nextProjects, p.id, p);
           }
         }
         const nextSummaries: Record<string, ProjectThreadSummary> = {};
         for (let i = 0; i < summaries.length; i += 1) {
           const t = summaries[i];
-          if (t) nextSummaries[t.id] = t;
+          if (t) setOwnRecordEntry(nextSummaries, t.id, t);
         }
         if ((projects && projects.length > 0) || Object.keys(state.projects).length > 0) {
           setState("projects", reconcile(nextProjects));
@@ -1857,6 +1884,7 @@ export function createWorkspaceStore(
     globalThis.clearTimeout(trashExpiryTimer);
     trashExpiryTimer = undefined;
     scheduledTrashExpiryAt = null;
+    scheduledTrashFireAt = null;
     timelineSetsByThread.clear();
   }
 
