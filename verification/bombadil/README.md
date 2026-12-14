@@ -27,6 +27,9 @@
 ## Commands
 
 ```bash
+# リポジトリ切断の拒否条件と /btw の対象を WebSocket 経由で確認する
+node --test verification/bombadil/harness-server.test.mjs
+
 # Typecheck web.spec.ts (fast, runs in standard CI)
 pnpm verify:ui:typecheck
 

@@ -449,6 +449,16 @@ export function RightInspector(props: RightInspectorProps) {
     props.selectedThreadId ? props.threads[props.selectedThreadId] : undefined,
   );
 
+  const hasReviewRepository = () =>
+    props.repositories.some((repo) =>
+      props.reviewThread?.repoId === undefined
+        ? repo.isPrimary
+        : repo.id === props.reviewThread.repoId,
+    );
+  const outcome = () =>
+    props.reviewThread?.finishSummary?.trim() ||
+    props.reviewThread?.latestCheckpointSummary?.trim();
+
   const reviewWorkspacePath = () => {
     const thread = props.reviewThread;
     if (!thread || thread.repoId || !props.localProjectsPath) return undefined;
@@ -532,6 +542,7 @@ export function RightInspector(props: RightInspectorProps) {
       props.visible &&
       tab === "diff" &&
       tid &&
+      hasReviewRepository() &&
       props.isConnected &&
       props.diff === undefined &&
       !props.diffError &&
@@ -972,7 +983,27 @@ export function RightInspector(props: RightInspectorProps) {
                 </button>
               )}
             </Show>
-            <Show when={props.diffError}>
+            <Show when={outcome() || props.reviewThread?.finishNextSteps}>
+              <section class="ap-review-summary" aria-label="Result summary">
+                <Show when={outcome()}>
+                  {(summary) => (
+                    <>
+                      <h3>What changed</h3>
+                      <p>{summary()}</p>
+                    </>
+                  )}
+                </Show>
+                <Show when={props.reviewThread?.finishNextSteps}>
+                  {(steps) => (
+                    <>
+                      <h3>Next step</h3>
+                      <p>{steps()}</p>
+                    </>
+                  )}
+                </Show>
+              </section>
+            </Show>
+            <Show when={hasReviewRepository() && props.diffError}>
               {(message) => (
                 <p role="alert" class="text-sm text-rose-300">
                   {message()}
@@ -980,11 +1011,7 @@ export function RightInspector(props: RightInspectorProps) {
               )}
             </Show>
             <Show
-              when={props.repositories.some((repo) =>
-                props.reviewThread?.repoId === undefined
-                  ? repo.isPrimary
-                  : repo.id === props.reviewThread.repoId,
-              )}
+              when={hasReviewRepository()}
               fallback={
                 <div class="space-y-2 text-xs leading-relaxed text-zinc-400">
                   <p>

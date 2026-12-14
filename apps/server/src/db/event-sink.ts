@@ -222,8 +222,8 @@ export class EventSink {
     );
     this.stmtInsertRepo = w.prepare(
       `INSERT INTO project_repositories
-         (id, project_id, root_path, default_base_branch, is_primary)
-       VALUES (?, ?, ?, ?, ?)`,
+         (id, project_id, root_path, checkout_identity, default_base_branch, is_primary)
+       VALUES (?, ?, ?, ?, ?, ?)`,
     );
     this.stmtInsertThread = w.prepare(
       `INSERT INTO threads
@@ -745,6 +745,7 @@ export class EventSink {
             repository.id,
             repository.projectId,
             repository.rootPath,
+            repository.checkoutIdentity ?? null,
             repository.defaultBaseBranch,
             repository.isPrimary ? 1 : 0,
           );
@@ -762,17 +763,21 @@ export class EventSink {
         const { repository, primaryRepoId, resetCoordinatorIds } = event.payload;
         const writer = this.db.writer;
         if (event.eventType === "RepositoryAttached") {
-          writer
-            .prepare(`INSERT INTO project_repositories (id, project_id, root_path, default_base_branch, is_primary, attached)
-            VALUES (?, ?, ?, ?, 0, 1)
+          const result = writer
+            .prepare(`INSERT INTO project_repositories (id, project_id, root_path, checkout_identity, default_base_branch, is_primary, attached)
+            VALUES (?, ?, ?, ?, ?, 0, 1)
             ON CONFLICT(id) DO UPDATE SET attached = 1, default_base_branch = excluded.default_base_branch
-            WHERE attached = 0 AND project_id = excluded.project_id AND root_path = excluded.root_path`)
+            WHERE attached = 0 AND project_id = excluded.project_id AND root_path = excluded.root_path
+              AND checkout_identity = excluded.checkout_identity`)
             .run(
               repository.id,
               repository.projectId,
               repository.rootPath,
+              repository.checkoutIdentity ?? null,
               repository.defaultBaseBranch,
             );
+          if (result.changes !== 1)
+            throw new Error("Repository checkout no longer matches its registration");
         } else if (event.eventType === "RepositoryDetached") {
           writer
             .prepare("UPDATE project_repositories SET attached = 0 WHERE id = ?")

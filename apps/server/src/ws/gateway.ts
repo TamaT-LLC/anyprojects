@@ -1274,6 +1274,7 @@ export class WsGateway {
   ): Promise<void> {
     try {
       this.commandAdmissionGuard?.(payload);
+      let checkoutIdentity: string | undefined;
       if (
         (payload.type === "AttachRepository" ||
           (payload.type === "CreateProject" && payload.rootPath?.trim())) &&
@@ -1284,16 +1285,17 @@ export class WsGateway {
         const projectId = payload.projectId;
         const roots =
           payload.type === "AttachRepository"
-            ? [...Object.values(state.repositories), ...Object.values(state.detachedRepositories)]
+            ? Object.values(state.repositories)
                 .filter((r) => r.projectId === projectId)
                 .map((r) => r.rootPath)
             : [];
-        const rootPath = await resolveRepositoryRoot(
-          payload.rootPath?.trim() ?? "",
+        const checkout = await resolveRepositoryRoot(
+          payload.rootPath ?? "",
           payload.defaultBaseBranch?.trim() || "main",
           roots,
         );
-        payload = { ...payload, rootPath };
+        payload = { ...payload, rootPath: checkout.rootPath };
+        checkoutIdentity = checkout.checkoutIdentity;
       }
       // Ensure client is auto-subscribed to newly created project before delta fires
       if (payload.type === "CreateProject" && client.projectId === "" && payload.projectId) {
@@ -1339,7 +1341,12 @@ export class WsGateway {
       ) {
         result = await this.coordinatorPromptHandler(commandId, payload);
       } else {
-        result = await this.commandQueue.enqueueClientCommand(commandId, payload);
+        result = await this.commandQueue.enqueueClientCommand(
+          commandId,
+          payload,
+          undefined,
+          checkoutIdentity,
+        );
       }
       this.sendFrame(client.ws, {
         t: "command.ack",

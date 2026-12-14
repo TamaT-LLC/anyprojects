@@ -840,11 +840,24 @@ export class UdsMcpServer {
       throw new Error("Choose workspace or repoId");
     const requestedId =
       args.workspace === true || args.repoId === null ? null : optionalString(args, "repoId");
-    const lineageId = requestedReviewOf ?? retryOfThreadId;
-    const lineage = lineageId ? stateSnapshot.threads[lineageId] : undefined;
-    const inherited = lineage?.projectId === grant.projectId ? lineage.repoId : undefined;
-    if (requestedId !== undefined && inherited !== undefined && requestedId !== inherited) {
-      throw new Error("Review and retry Workers must use the original target");
+    let inherited: string | null | undefined;
+    for (const id of [requestedReviewOf, retryOfThreadId]) {
+      if (!id) continue;
+      const source = stateSnapshot.threads[id];
+      if (!source || source.projectId !== grant.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Thread ${id} not found in project ${grant.projectId}`,
+        );
+      }
+      const target = threadRepository(stateSnapshot, source)?.id ?? null;
+      if (
+        (inherited !== undefined && target !== inherited) ||
+        (requestedId !== undefined && target !== requestedId)
+      ) {
+        throw new Error("Review and retry Workers must use the original target");
+      }
+      inherited = target;
     }
     const repoId =
       selectRepository(

@@ -626,7 +626,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
     if (!props.isConnected || !props.canEdit) {
       return;
     }
-    const rootPath = projectPath().trim();
+    const rootPath = projectPath().trimStart();
     const name = projectName().trim() || inferProjectNameFromPath(rootPath);
     if (!name) {
       return;
@@ -1055,7 +1055,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                               </select>
                             </div>
                             <Show
-                              when={props.repositories.length > 0}
+                              when={props.repositories.length > 0 || !!threadDraft().repoId}
                               fallback={
                                 <p class="text-xs text-zinc-400">Private workspace · No Git</p>
                               }

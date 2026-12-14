@@ -1010,6 +1010,7 @@ describe("Phase 4 Arena, Reminders, Circuit Breaker & Failover Store", () => {
     });
     const firstDiff: ThreadDiffPayload = {
       threadId: "w-diff-err",
+      repoId: "repo-1",
       baseCommit: "abc123",
       headRef: "refs/heads/ap/w-diff-err",
       files: [

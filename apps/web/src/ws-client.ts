@@ -591,7 +591,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     const payload: ClientCommandPayload = {
       type: "CreateProject",
       name: input.name,
-      ...(repoId && input.rootPath ? { rootPath: input.rootPath.trim(), repoId } : {}),
+      ...(repoId && input.rootPath ? { rootPath: input.rootPath, repoId } : {}),
       projectId,
       primaryThreadId,
       ...(input.defaultBaseBranch !== undefined

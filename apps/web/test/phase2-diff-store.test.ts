@@ -147,6 +147,70 @@ describe("Phase 2 Store, Diff, Conflict Badges, and PR State", () => {
     store.dispose();
   });
 
+  it("同じ epoch で再接続すると既定が変わったスレッドと切断した Worker の差分だけを破棄する", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const a = {
+      id: "a",
+      rootPath: "/a",
+      isPrimary: true,
+      projectId: "proj-1",
+      defaultBaseBranch: "main",
+    };
+    const b = { ...a, id: "b", rootPath: "/b" };
+    const c = makeThread("c", "Main", "coordinator");
+    const w = { ...makeThread("w", "Worker"), repoId: "a" };
+    const snapshot = (seq: number, repositories: WorkspaceProjectionSnapshot["repositories"]) =>
+      store.onSnapshot({
+        t: "snapshot",
+        epoch: "e",
+        seq,
+        state: makeSnapshot({ repositories, threads: { c, w } }),
+      });
+    snapshot(1, { a });
+    for (const threadId of ["c", "w"]) {
+      store.onDiff({
+        t: "diff",
+        diff: {
+          threadId,
+          repoId: "a",
+          baseCommit: "old",
+          headRef: "HEAD",
+          truncated: false,
+          files: [],
+        },
+      });
+      store.markDiffLoading(threadId);
+    }
+    snapshot(2, { a: { ...a, isPrimary: false }, b });
+    expect(store.state.diffs.c).toBeUndefined();
+    expect(store.state.diffLoading.c).toBe(false);
+    expect(store.state.diffError.c).toBeNull();
+    expect(store.state.diffs.w?.baseCommit).toBe("old");
+    store.markDiffError("w", "offline");
+    snapshot(3, { b });
+    expect(store.state.diffs.w).toBeUndefined();
+    expect(store.state.diffError.w).toBeNull();
+    store.dispose();
+  });
+
+  it("リポジトリを解決できなかった差分を成功扱いせず、再取得まで直前の内容を残す", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const empty = { threadId: "w", baseCommit: "", headRef: "HEAD", truncated: false, files: [] };
+    store.markDiffLoading("w");
+    store.onDiff({ t: "diff", diff: empty });
+    expect(store.state.diffs.w).toBeUndefined();
+    expect(store.state.diffLoading.w).toBe(false);
+    expect(store.state.diffError.w).toBeTruthy();
+    store.onDiff({ t: "diff", diff: { ...empty, repoId: "a", baseCommit: "previous" } });
+    expect(store.state.diffError.w).toBeNull();
+    store.markDiffLoading("w");
+    store.onDiff({ t: "diff", diff: empty });
+    expect(store.state.diffs.w?.baseCommit).toBe("previous");
+    expect(store.state.diffReceivedCount.w).toBe(1);
+    expect(store.state.diffError.w).toBeTruthy();
+    store.dispose();
+  });
+
   it("applies worktree, conflict, PR projection ops and diff frames cleanly", () => {
     const store = createWorkspaceStore({
       resubscribe: vi.fn(),
@@ -157,7 +221,18 @@ describe("Phase 2 Store, Diff, Conflict Badges, and PR State", () => {
       t: "snapshot",
       epoch: "ep-1",
       seq: 1,
-      state: makeSnapshot(),
+      state: makeSnapshot({
+        repositories: {
+          "repo-1": {
+            id: "repo-1",
+            projectId: "proj-1",
+            rootPath: "/repo",
+            defaultBaseBranch: "main",
+            isPrimary: true,
+          },
+        },
+        threads: { "t-worker": { ...makeThread("t-worker", "Auth Worker"), repoId: "repo-1" } },
+      }),
     });
 
     const wt: ThreadWorktreeInfo = {
@@ -220,6 +295,7 @@ describe("Phase 2 Store, Diff, Conflict Badges, and PR State", () => {
 
     const diffPayload: ThreadDiffPayload = {
       threadId: "t-worker",
+      repoId: "repo-1",
       baseCommit: "abc1234",
       headRef: "refs/anyprojects/checkpoints/t-worker/turn-1",
       truncated: false,
@@ -363,6 +439,7 @@ describe("Phase 2 Store, Diff, Conflict Badges, and PR State", () => {
       t: "diff",
       diff: {
         threadId: "t-worker",
+        repoId: "repo-1",
         baseCommit: "deadbeef",
         headRef: "refs/anyprojects/checkpoints/t-worker/t1",
         truncated: false,

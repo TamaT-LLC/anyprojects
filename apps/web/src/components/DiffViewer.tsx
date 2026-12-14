@@ -339,8 +339,6 @@ export function DiffViewer(props: DiffViewerProps) {
   });
 
   createEffect(on(activeDraftKey, () => setSelectedFilePath(null)));
-  const outcome = () =>
-    props.thread?.finishSummary?.trim() || props.thread?.latestCheckpointSummary?.trim();
 
   const conflictingFiles = createMemo(() => collectConflictFiles(props.conflicts));
   const conflictThreadIds = createMemo(() => props.thread?.conflictThreadIds ?? []);
@@ -383,27 +381,6 @@ export function DiffViewer(props: DiffViewerProps) {
       aria-label="Diff and Pull Request"
       class="space-y-3.5"
     >
-      <Show when={outcome() || props.thread?.finishNextSteps}>
-        <section class="ap-review-summary" aria-label="Result summary">
-          <Show when={outcome()}>
-            {(summary) => (
-              <>
-                <h3>What changed</h3>
-                <p>{summary()}</p>
-              </>
-            )}
-          </Show>
-          <Show when={props.thread?.finishNextSteps}>
-            {(steps) => (
-              <>
-                <h3>Next step</h3>
-                <p>{steps()}</p>
-              </>
-            )}
-          </Show>
-        </section>
-      </Show>
-
       {/* Conflict Warning Banner */}
       <Show when={hasConflicts()}>
         <div

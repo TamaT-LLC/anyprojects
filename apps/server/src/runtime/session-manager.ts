@@ -2217,7 +2217,10 @@ export class SessionManager {
         if (th?.role === "worker") {
           void this.tryPromoteQueuedWorkers(event.projectId);
         }
-      } else if (event.eventType === "ProjectSettingsUpdated") {
+      } else if (
+        event.eventType === "ProjectSettingsUpdated" ||
+        event.eventType === "RepositoryAttached"
+      ) {
         void this.tryPromoteQueuedWorkers(event.projectId);
       }
     }

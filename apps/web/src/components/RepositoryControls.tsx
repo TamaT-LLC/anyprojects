@@ -170,7 +170,7 @@ export function RepositorySettings(props: {
             if (path().trim())
               change({
                 type: "AttachRepository",
-                rootPath: path().trim(),
+                rootPath: path().trimStart(),
                 defaultBaseBranch: branch().trim() || "main",
               });
           }}
@@ -230,8 +230,10 @@ export function RepositorySettings(props: {
           >
             <p class="break-all">{repo().rootPath}</p>
             <p>
-              Files and history stay on disk. Workers using this repository will be unavailable
-              until you reconnect it.
+              Files and history stay on disk.{" "}
+              {repo().checkoutIdentity
+                ? "Workers can resume when you reconnect the same checkout at the same path."
+                : "This older connection has no checkout identity. Its Workers cannot resume after you disconnect it."}
             </p>
             <footer>
               <button

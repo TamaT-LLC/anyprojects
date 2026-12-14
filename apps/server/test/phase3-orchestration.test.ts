@@ -965,7 +965,7 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
     const first = createTempGitRepo(join(dir, "first"));
     const second = createTempGitRepo(join(dir, "second"));
     writeFileSync(join(second, "second.txt"), "second");
-    execFileSync("git", ["-C", second, "add", "."]);
+    execFileSync("git", ["-C", second, "add", "-f", "--", "second.txt"]);
     execFileSync("git", ["-C", second, "commit", "-m", "second"]);
     const dataDir = join(dir, "data");
     const logPath = join(dir, "targets.log");

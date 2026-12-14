@@ -79,7 +79,8 @@ Node.js でラッパーを書くと1プロセスあたり数十 MB のオーバ�
 #### Project とリポジトリの対応
 
 - `ProjectCreated` は最初の接続を含む従来の v1 と `repository = null` の v2 を受け付ける。`RepositoryAttached`、`RepositoryDetached`、`PrimaryRepositoryChanged` は接続先、変更後の既定 ID、作業先を切り替える Coordinator の ID を保存する。
-- `project_repositories.attached = 1` の行だけを接続一覧に含める。既定は接続があれば1件、なければ0件。既定を外した場合は残りの ID の昇順で先頭を選ぶ。切断した行は Worktree、PR、履歴との参照を保持し、同じ Project の同じパスを再接続すると旧 ID を使う。
+- `project_repositories.attached = 1` の行だけを接続一覧に含める。既定は接続があれば1件、なければ0件。既定を外した場合は残りの ID の昇順で先頭を選ぶ。切断した行は Worktree、PR、履歴との参照を保持する。
+- サーバーは接続時にチェックアウトと Git ディレクトリの実体パス、デバイス番号、inode、作成時刻をハッシュ化して `checkout_identity` に保存する。同じ Project 内で実体パスと登録済みの識別子がともに一致する場合だけ旧 ID を再利用し、保留中の引き継ぎを再評価する。旧データの識別子は NULL のままにし、現在のリンク先から過去の実体を推定しない。
 - Worker の `ThreadCreated` v2 は `thread.repoId` に対象の ID または Git なしを示す `null` を記録する。Coordinator ではこのフィールドを省略する。旧 DB に `threads.repo_id` を追加するトランザクションで、既存 Worker に Worktree の対象を優先し、なければ当時の既定を記入する。次の起動時に Git なしの Worker を上書きしない。隔離が必要な Worker には `requires_worktree` を記録し、Worktree を作れなければ実行を止める。
 - Worktree の作成・削除が終わるまでその接続を外せない。Arena は `repo_id` に1件の接続先を保存し、採用前に勝者と Worktree の対象が一致するか確認する。既定変更時は Coordinator の古いセッションを終了扱いにし、最新の Git チェックポイントと Worktree の対応を解除する。会話、Shared Context、Worker の割り当て、ディスク上のファイルは保持する。履歴を復元するときは対象リポジトリ内のチェックポイントに限定する。
 - Git なしの作業ディレクトリは初回利用時に `<dataDir>/projects/<projectId>/workspace`（Coordinator）または `<dataDir>/projects/<projectId>/workers/<threadId>`（Worker）に作る。Git の Outbox、チェックポイント、競合検出、PR 作成は利用しない。
@@ -150,6 +151,7 @@ CREATE TABLE project_repositories (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(id),
   root_path TEXT NOT NULL,
+  checkout_identity TEXT,
   default_base_branch TEXT NOT NULL,
   is_primary INTEGER NOT NULL DEFAULT 1,
   attached INTEGER NOT NULL DEFAULT 1

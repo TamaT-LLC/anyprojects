@@ -667,6 +667,38 @@ export function createWorkspaceStore(
     );
   }
 
+  function invalidateRepositoryDiffs(
+    projectId: string,
+    repositories: readonly ProjectRepository[],
+    threads: Readonly<Record<string, Thread>>,
+  ): void {
+    const previousPrimary = Object.values(state.repositories).find(
+      (r) => r.projectId === projectId && r.isPrimary,
+    )?.id;
+    const primary = repositories.find((r) => r.projectId === projectId && r.isPrimary)?.id;
+    const connected = new Set(
+      repositories.filter((r) => r.projectId === projectId).map((r) => r.id),
+    );
+    for (const thread of Object.values(threads)) {
+      if (thread.projectId !== projectId) continue;
+      const target = thread.role === "coordinator" ? primary : thread.repoId;
+      const cached = state.diffs[thread.id];
+      const changed =
+        (thread.role === "coordinator" && primary !== previousPrimary) ||
+        (target && !connected.has(target)) ||
+        (cached && cached.repoId !== target);
+      if (!changed) continue;
+      setState(
+        "diffs",
+        produce((draft) => {
+          delete draft[thread.id];
+        }),
+      );
+      setState("diffLoading", thread.id, false);
+      setState("diffError", thread.id, null);
+    }
+  }
+
   function applyOp(op: ProjectionOp): void {
     switch (op.op) {
       case "message.started": {
@@ -737,27 +769,7 @@ export function createWorkspaceStore(
       }
 
       case "repositories.changed": {
-        const previousPrimary = Object.values(state.repositories).find(
-          (r) => r.projectId === op.projectId && r.isPrimary,
-        )?.id;
-        const primaryChanged = previousPrimary !== op.repositories.find((r) => r.isPrimary)?.id;
-        const connected = new Set(op.repositories.map((r) => r.id));
-        for (const thread of Object.values(state.threads)) {
-          if (thread.projectId !== op.projectId) continue;
-          const invalidated =
-            thread.role === "coordinator"
-              ? primaryChanged
-              : thread.repoId && !connected.has(thread.repoId);
-          if (!invalidated) continue;
-          setState(
-            "diffs",
-            produce((draft) => {
-              delete draft[thread.id];
-            }),
-          );
-          setState("diffLoading", thread.id, false);
-          setState("diffError", thread.id, null);
-        }
+        invalidateRepositoryDiffs(op.projectId, op.repositories, state.threads);
         setState(
           "repositories",
           produce((draft) => {
@@ -1133,6 +1145,9 @@ export function createWorkspaceStore(
       // When epoch changes, reset cleanly (merge: false) and clear stale pending commands/errors.
       const reconcileOpts = { merge: sameEpoch };
       setState("projects", reconcile(nextProjects, reconcileOpts));
+      if (sameEpoch) {
+        invalidateRepositoryDiffs(snap.projectId, Object.values(nextRepositories), nextThreads);
+      }
       setState("repositories", reconcile(nextRepositories, reconcileOpts));
       setState("threads", reconcile(nextThreads, reconcileOpts));
       setState("threadSummaries", reconcile(nextThreadSummaries, reconcileOpts));
@@ -1284,7 +1299,11 @@ export function createWorkspaceStore(
     batch(() => {
       const tid = frame.diff.threadId;
       const thread = state.threads[tid];
-      if (frame.diff.repoId && thread) {
+      if (!frame.diff.repoId) {
+        markDiffError(tid, "Could not load the Git diff. Check the repository and refresh.");
+        return;
+      }
+      if (thread) {
         const repo = state.repositories[frame.diff.repoId];
         if (
           !repo ||

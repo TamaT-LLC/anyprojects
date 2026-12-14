@@ -4,6 +4,8 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -13,6 +15,7 @@ import { createConnection } from "node:net";
 import { join } from "node:path";
 import { EngineSpawnStagger } from "@anyprojects/acp-adapters";
 import {
+  type ClientCommandPayload,
   type ClientFrame,
   CONTROL_SOCKET_FILE_NAME,
   type ControlSocketPush,
@@ -409,6 +412,108 @@ afterEach(async () => {
 });
 
 describe("Phase 5 server end-to-end integration", () => {
+  it("同じチェックアウトを再接続したら保留中の引き継ぎを一度だけ実行する", async () => {
+    const dataDir = makeShortTempDir("ap5-resume-");
+    const root = makeShortTempDir("ap5-checkout-");
+    const checkout = join(root, "trailing space ");
+    renameSync(createTempGitRepo(root), checkout);
+    const alias = join(root, "alias");
+    symlinkSync(checkout, alias, "dir");
+    const logPath = join(dataDir, "acp.log");
+    const server = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      engineSpecFactory: buildEngineSpecFactory(writePhase5MockAcp(dataDir, logPath)),
+      enableWorkerFinishNudge: false,
+    });
+    activeServers.push(server);
+    const ws = await WsClient.connect(server.wsUrl);
+    const projectId = "proj-resume";
+    let nextId = 0;
+    const send = async (payload: ClientCommandPayload) => {
+      const commandId = `cmd-resume-${++nextId}`;
+      ws.send({ t: "command", commandId, payload });
+      const response = await ws.waitForFrame(
+        (f) => (f.t === "command.ack" || f.t === "command.error") && f.commandId === commandId,
+      );
+      expect(response).toMatchObject({ t: "command.ack" });
+    };
+    const state = () => server.commandQueue.getState();
+    try {
+      ws.send({ t: "subscribe", projectId: "", liveThreads: [] });
+      await ws.waitForFrame((f) => f.t === "snapshot");
+      await send({
+        type: "CreateProject",
+        name: "Reattach",
+        projectId,
+        primaryThreadId: "main",
+        repoId: "repo",
+        rootPath: alias,
+      });
+      expect(state().repositories.repo?.rootPath).toBe(realpathSync(checkout));
+      await send({ type: "UpdateProjectSettings", projectId, maxConcurrentWorkers: 1 });
+      await send({
+        type: "CreateThread",
+        projectId,
+        threadId: "busy",
+        title: "Busy",
+        repoId: null,
+      });
+      await send({
+        type: "CreateThread",
+        projectId,
+        threadId: "resume",
+        title: "Resume",
+        preferredEngine: "claude",
+      });
+      await send({
+        type: "SendPrompt",
+        projectId,
+        threadId: "busy",
+        turnId: "held",
+        userMessageId: "hold",
+        text: "HOLD_TURN",
+      });
+      await waitFor(
+        () => readLog(logPath).find((e) => e.event === "session/prompt"),
+        8000,
+        "先行 Worker の開始",
+      );
+      await server.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordQuotaFailure",
+          projectId,
+          threadId: "resume",
+          engine: "claude",
+          suggestionId: "quota",
+          errorDetail: "quota",
+        },
+      });
+      await send({
+        type: "AcceptFailover",
+        projectId,
+        suggestionId: "quota",
+        targetEngine: "codex",
+      });
+      expect(state().pendingHandoverByThread.resume?.targetEngine).toBe("codex");
+      await send({ type: "DetachRepository", projectId, repoId: "repo" });
+      await send({ type: "CancelTurn", projectId, threadId: "busy", turnId: "held" });
+      expect(state().pendingHandoverByThread.resume?.targetEngine).toBe("codex");
+      await send({ type: "AttachRepository", projectId, repoId: "new", rootPath: checkout });
+      expect(Object.keys(state().repositories)).toEqual(["repo"]);
+      const handovers = () =>
+        Object.values(state().turns).filter((turn) => turn.threadId === "resume");
+      await expect
+        .poll(() => handovers().map((turn) => turn.status), { timeout: 8000 })
+        .toEqual(["completed"]);
+      expect(state().pendingHandoverByThread.resume).toBeUndefined();
+    } finally {
+      await ws.close();
+    }
+  }, 20000);
+
   it("gates untrusted MCP spawn_worker/fork_arena and untrusted worker ACP write permissions behind human approval", async () => {
     const dataDir = makeShortTempDir("ap5-untrusted-");
     const repoPath = createTempGitRepo(dataDir);
@@ -463,6 +568,10 @@ describe("Phase 5 server end-to-end integration", () => {
     await ws.waitForFrame((f) => f.t === "command.ack" && f.commandId === "cmd-sub");
 
     const secondaryPath = createTempGitRepo(makeShortTempDir("ap5-secondary-"));
+    const env = createIsolatedGitEnv();
+    writeFileSync(join(secondaryPath, "secondary-only.txt"), "repo-2");
+    execFileSync("git", ["-C", secondaryPath, "add", "-f", "--", "secondary-only.txt"], { env });
+    execFileSync("git", ["-C", secondaryPath, "commit", "-m", "secondary only"], { env });
     ws.send({
       t: "command",
       commandId: "cmd-attach",
@@ -602,7 +711,10 @@ describe("Phase 5 server end-to-end integration", () => {
       8_000,
       "untrusted worker write permission escalation",
     );
-    expect(server.mainDb.getThreadWorktree(workerId)?.repoId).toBe("repo-2");
+    const approved = server.mainDb.getThreadWorktree(workerId);
+    expect(approved?.repoId).toBe("repo-2");
+    if (!approved) throw new Error("承認後の Worktree がありません");
+    expect(readFileSync(join(approved.worktreePath, "secondary-only.txt"), "utf8")).toBe("repo-2");
     expect(workerPerm.trustLevel).toBe("untrusted");
     expect(workerPerm.origin).toBe("acp");
 

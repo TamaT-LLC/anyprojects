@@ -194,6 +194,7 @@ interface RawRepoRow {
   id: string;
   project_id: string;
   root_path: string;
+  checkout_identity: string | null;
   default_base_branch: string;
   is_primary: number;
   attached: number;
@@ -508,6 +509,7 @@ function mapRepo(row: RawRepoRow): ProjectRepository {
     id: row.id,
     projectId: row.project_id,
     rootPath: row.root_path,
+    ...(row.checkout_identity ? { checkoutIdentity: row.checkout_identity } : {}),
     defaultBaseBranch: row.default_base_branch,
     isPrimary: row.is_primary !== 0,
   };
@@ -867,6 +869,7 @@ export class MainDb {
     this.writer.exec(MAIN_DB_SCHEMA_SQL);
     this.writer.transaction(() => {
       ensureColumn(this.writer, "project_repositories", "attached", "INTEGER NOT NULL DEFAULT 1");
+      ensureColumn(this.writer, "project_repositories", "checkout_identity", "TEXT");
       // 旧 Worker だけを一度移行する。以降の NULL は明示的な Git なしの指定。
       if (
         ensureColumn(this.writer, "threads", "repo_id", "TEXT REFERENCES project_repositories(id)")

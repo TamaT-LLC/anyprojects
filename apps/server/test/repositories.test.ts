@@ -1,6 +1,14 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -28,15 +36,19 @@ function open(path?: string) {
   databases.push(db);
   const eventSink = new EventSink(db);
   const queue = new CommandQueue({ mainDb: db, eventSink });
-  const send = (payload: ClientCommandPayload) => queue.enqueueClientCommand(randomUUID(), payload);
+  const send = (payload: ClientCommandPayload, checkoutIdentity?: string) =>
+    queue.enqueueClientCommand(randomUUID(), payload, undefined, checkoutIdentity);
   const attach = (id: string) =>
-    send({
-      type: "AttachRepository",
-      projectId: "p",
-      rootPath: `/repo/${id}`,
-      repoId: id,
-      defaultBaseBranch: `base-${id}`,
-    });
+    send(
+      {
+        type: "AttachRepository",
+        projectId: "p",
+        rootPath: `/repo/${id}`,
+        repoId: id,
+        defaultBaseBranch: `base-${id}`,
+      },
+      `checkout-${id}`,
+    );
   return { db, dir, queue, eventSink, send, attach };
 }
 
@@ -116,12 +128,15 @@ describe("プロジェクトのリポジトリと Worker の対象", () => {
         text: "continue",
       }),
     ).rejects.toThrow(/not connected/);
-    await reopened.send({
-      type: "AttachRepository",
-      projectId: "p",
-      repoId: "replacement",
-      rootPath: "/repo/a",
-    });
+    await reopened.send(
+      {
+        type: "AttachRepository",
+        projectId: "p",
+        repoId: "replacement",
+        rootPath: "/repo/a",
+      },
+      "checkout-a",
+    );
     expect(Object.keys(reopened.queue.getState().repositories)).toEqual(["a"]);
     await reopened.send({
       type: "SendPrompt",
@@ -149,7 +164,7 @@ describe("プロジェクトのリポジトリと Worker の対象", () => {
       engines: ["claude", "codex"],
     });
     db.writer.exec(
-      "ALTER TABLE arenas DROP COLUMN repo_id; ALTER TABLE threads DROP COLUMN repo_id; ALTER TABLE threads DROP COLUMN requires_worktree; ALTER TABLE project_repositories DROP COLUMN attached",
+      "ALTER TABLE arenas DROP COLUMN repo_id; ALTER TABLE threads DROP COLUMN repo_id; ALTER TABLE threads DROP COLUMN requires_worktree; ALTER TABLE project_repositories DROP COLUMN attached; ALTER TABLE project_repositories DROP COLUMN checkout_identity",
     );
     db.close();
     const migrated = open(dir);
@@ -187,6 +202,12 @@ describe("プロジェクトのリポジトリと Worker の対象", () => {
     ).rejects.toThrow(/repository/);
     await attach("a");
     await attach("b");
+    for (const repoId of ["a", "b", null]) {
+      await expect(
+        send({ ...worker, role: "coordinator", threadId: "extra", repoId }),
+      ).rejects.toThrow(/Coordinator/);
+    }
+    expect(queue.getState().threads.extra).toBeUndefined();
     await send({
       type: "SendPrompt",
       projectId: "p",
@@ -287,6 +308,22 @@ describe("プロジェクトのリポジトリと Worker の対象", () => {
     ).rejects.toThrow(/source repository/);
   });
 
+  it("Workspace の /btw を許可し、Git の履歴が必要な --from は拒否する", async () => {
+    const { send, attach } = open();
+    await send(project);
+    await attach("a");
+    await send({ ...worker, repoId: null });
+    const btw = {
+      type: "BtwRequested",
+      projectId: "p",
+      coordinatorThreadId: "main",
+      text: "read",
+    } as const;
+    const workspace = await send({ ...btw, repoId: null });
+    expect(workspace.outboxEffects.some((e) => e.effectType === "CREATE_WORKTREE")).toBe(false);
+    await expect(send({ ...btw, fromThreadId: "w" })).rejects.toThrow(/Git checkpoint/);
+  });
+
   it("MCP の同じ依頼を対象ごとに区別し、Git なしの明示指定を保持する", async () => {
     const { queue, db, dir, send, attach } = open();
     await send(project);
@@ -335,6 +372,15 @@ describe("プロジェクトのリポジトリと Worker の対象", () => {
         .filter((t) => t.role === "worker")
         .map((t) => t.repoId),
     ).toEqual(["a", "b", null]);
+    const review = { role: "review", reviewOf: second.structuredContent?.workerThreadId };
+    for (const retryOf of [primary, standalone]) {
+      expect(
+        (await call({ ...review, retryOf: retryOf.structuredContent?.workerThreadId })).isError,
+      ).toBe(true);
+    }
+    expect((await call({ ...review, repoId: "a" })).isError).toBe(true);
+    const retry = await call({ ...review, retryOf: second.structuredContent?.workerThreadId });
+    expect(retry.structuredContent?.repoId).toBe("b");
   });
 
   it("ワークスペースを分離し、パスの逸脱と Git 以外の接続を拒否する", async () => {
@@ -348,7 +394,11 @@ describe("プロジェクトのリポジトリと Worker の対象", () => {
     symlinkSync(join(dir, "other"), join(dir, "projects", "project", "workers", "link"), "dir");
     await expect(ensureWorkspace(dir, { ...t, id: "link" })).rejects.toThrow(/symbolic link/);
     await expect(resolveRepositoryRoot(dir, "main")).rejects.toThrow(/Git repository/);
-    const repo = join(dir, "repository");
+  });
+
+  it("別名や末尾空白を含むパスを解決し、同じチェックアウトだけを元の Worker に再接続する", async () => {
+    const { dir, send, queue, db } = open();
+    const repo = join(dir, "repository ");
     execFileSync("git", ["init", "-b", "trunk", repo]);
     await expect(resolveRepositoryRoot(repo, "trunk")).rejects.toThrow(/no commit/);
     execFileSync("git", [
@@ -365,12 +415,68 @@ describe("プロジェクトのリポジトリと Worker の対象", () => {
     ]);
     const alias = join(dir, "alias");
     symlinkSync(repo, alias, "dir");
-    expect(await resolveRepositoryRoot(repo, "trunk", [alias])).toBe(alias);
+    const original = await resolveRepositoryRoot(alias, "trunk");
+    expect(original.rootPath).toBe(realpathSync(repo));
+    expect(original.checkoutIdentity).toBeTruthy();
     await expect(resolveRepositoryRoot(alias, "missing")).rejects.toThrow(/no commit/);
-    expect(await resolveRepositoryRoot(alias, "HEAD")).toBe(
+    expect(await resolveRepositoryRoot(alias, "HEAD")).toEqual(
       await resolveRepositoryRoot(repo, "trunk"),
     );
     mkdirSync(join(repo, "sub"));
     await expect(resolveRepositoryRoot(join(repo, "sub"), "HEAD")).rejects.toThrow(/root folder/);
+
+    await expect(resolveRepositoryRoot(repo, "trunk", [alias])).rejects.toThrow(
+      /already connected/,
+    );
+    await send(
+      { ...project, repoId: "first", rootPath: original.rootPath },
+      original.checkoutIdentity,
+    );
+    await send({ ...worker, createWorktree: false });
+    await send({ type: "DetachRepository", projectId: "p", repoId: "first" });
+    expect(db.readOrchestratorState().detachedRepositories.first).toMatchObject(original);
+    const other = join(dir, "other-checkout");
+    execFileSync("git", ["clone", "--quiet", repo, other]);
+    unlinkSync(alias);
+    symlinkSync(other, alias, "dir");
+    const target = await resolveRepositoryRoot(alias, "HEAD");
+    expect(target.rootPath).toBe(realpathSync(other));
+    expect(target.checkoutIdentity).not.toBe(original.checkoutIdentity);
+    const attach = (repoId: string, rootPath: string, identity?: string) =>
+      send({ type: "AttachRepository", projectId: "p", repoId, rootPath }, identity);
+    await attach("second", target.rootPath, target.checkoutIdentity);
+    expect(queue.getState().repositories.first).toBeUndefined();
+    // 同じパスのチェックアウトを差し替えた場合も、履歴は元の実体にだけ紐づける。
+    const moved = join(dir, "original");
+    renameSync(repo, moved);
+    execFileSync("git", ["clone", "--quiet", moved, repo]);
+    const replacement = await resolveRepositoryRoot(repo, "HEAD");
+    expect(replacement.checkoutIdentity).not.toBe(original.checkoutIdentity);
+    await expect(attach("first", original.rootPath, replacement.checkoutIdentity)).rejects.toThrow(
+      /already in use/,
+    );
+    await attach("replacement", original.rootPath, replacement.checkoutIdentity);
+    expect(queue.getState().repositories.replacement?.rootPath).toBe(original.rootPath);
+    expect(queue.getState().repositories.first).toBeUndefined();
+    expect(queue.getState().threads.w?.repoId).toBe("first");
+    await send({ type: "DetachRepository", projectId: "p", repoId: "replacement" });
+    rmSync(repo, { recursive: true });
+    renameSync(moved, repo);
+    const restored = await resolveRepositoryRoot(repo, "HEAD");
+    await attach("restored", restored.rootPath, restored.checkoutIdentity);
+    expect(queue.getState().repositories.first).toMatchObject(original);
+  });
+
+  it("登録時の実体を確認できない旧データから ID を引き継がない", async () => {
+    const { send, queue } = open();
+    const rootPath = "/repo/legacy";
+    await send({ ...project, repoId: "old", rootPath });
+    await send({ type: "DetachRepository", projectId: "p", repoId: "old" });
+    await send(
+      { type: "AttachRepository", projectId: "p", repoId: "new", rootPath },
+      "new-identity",
+    );
+    expect(Object.keys(queue.getState().repositories)).toEqual(["new"]);
+    expect(queue.getState().detachedRepositories.old).toBeDefined();
   });
 });

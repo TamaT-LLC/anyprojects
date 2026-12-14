@@ -133,7 +133,10 @@ export function normalizeClientCommand(
   nextId: () => string,
   getInflightMessagesForTurn?: InflightMessagesProvider,
   resolveCheckpointAtSeq?: CheckpointAtSeqResolver,
-  options?: { readonly skipHistoricalValidation?: boolean },
+  options?: {
+    readonly skipHistoricalValidation?: boolean;
+    readonly checkoutIdentity?: string | undefined;
+  },
 ): Command {
   switch (payload.type) {
     case "CreateProject": {
@@ -141,7 +144,11 @@ export function normalizeClientCommand(
         type: "CreateProject",
         projectId: payload.projectId ?? nextId(),
         ...(payload.rootPath?.trim()
-          ? { repoId: payload.repoId ?? nextId(), rootPath: payload.rootPath.trim() }
+          ? {
+              repoId: payload.repoId ?? nextId(),
+              rootPath: payload.rootPath,
+              ...(options?.checkoutIdentity ? { checkoutIdentity: options.checkoutIdentity } : {}),
+            }
           : {}),
         primaryThreadId: payload.primaryThreadId ?? nextId(),
         name: payload.name,
@@ -156,7 +163,8 @@ export function normalizeClientCommand(
         type: "AttachRepository",
         projectId: payload.projectId,
         repoId: payload.repoId ?? nextId(),
-        rootPath: payload.rootPath.trim(),
+        rootPath: payload.rootPath,
+        ...(options?.checkoutIdentity ? { checkoutIdentity: options.checkoutIdentity } : {}),
         defaultBaseBranch: payload.defaultBaseBranch?.trim() || "main",
       };
     case "DetachRepository":
@@ -1015,6 +1023,8 @@ export class CommandQueue {
     commandId: string,
     payload: ClientCommandPayload,
     beforeNormalize?: (state: OrchestratorState) => void,
+    // ファイルシステムで検証した値だけを使い、クライアントの自己申告は受け取らない。
+    checkoutIdentity?: string,
   ): Promise<ExecutedCommandResult> {
     const run = (): ExecutedCommandResult => {
       if (this.rejectingExternal) {
@@ -1063,6 +1073,7 @@ export class CommandQueue {
         this.getInflightMessagesForTurn,
         (projId, thId, maxSeq, repoId) =>
           this.mainDb.resolveThreadCheckpointAtSeq(projId, thId, maxSeq, repoId),
+        { checkoutIdentity },
       );
       this.assertCommandIdAvailable(commandId, command);
       this.assertNoConflictingOperations(command, this.state);

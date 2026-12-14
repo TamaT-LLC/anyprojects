@@ -175,13 +175,25 @@ export function threadRepository(state: OrchestratorState, thread: Thread) {
   return selectRepository(state, thread.projectId, thread.repoId);
 }
 
+function sameCheckout(
+  previous: ProjectRepository,
+  current: Pick<ProjectRepository, "projectId" | "rootPath" | "checkoutIdentity">,
+) {
+  return (
+    previous.projectId === current.projectId &&
+    previous.rootPath === current.rootPath &&
+    !!previous.checkoutIdentity &&
+    previous.checkoutIdentity === current.checkoutIdentity
+  );
+}
+
 function validateRepository(state: OrchestratorState, repo: ProjectRepository) {
   const previous = state.detachedRepositories[repo.id];
   if (
     typeof repo.id !== "string" ||
     !repo.id.trim() ||
     state.repositories[repo.id] ||
-    (previous && (previous.projectId !== repo.projectId || previous.rootPath !== repo.rootPath))
+    (previous && !sameCheckout(previous, repo))
   ) {
     throw new OrchestratorError("ALREADY_EXISTS", "Repository ID is already in use");
   }
@@ -2233,6 +2245,7 @@ export function decide(
             id: command.repoId ?? ctx.nextId(),
             projectId: command.projectId,
             rootPath: command.rootPath,
+            ...(command.checkoutIdentity ? { checkoutIdentity: command.checkoutIdentity } : {}),
             defaultBaseBranch: command.defaultBaseBranch ?? "main",
             isPrimary: true,
           }
@@ -2290,13 +2303,14 @@ export function decide(
         if (connected.some((r) => r.rootPath === command.rootPath)) {
           throw new OrchestratorError("ALREADY_EXISTS", "This repository is already connected");
         }
-        const prior = Object.values(state.detachedRepositories).find(
-          (r) => r.projectId === projectId && r.rootPath === command.rootPath,
+        const prior = Object.values(state.detachedRepositories).find((r) =>
+          sameCheckout(r, command),
         );
         repository = {
           id: prior?.id ?? command.repoId,
           projectId,
           rootPath: command.rootPath,
+          ...(command.checkoutIdentity ? { checkoutIdentity: command.checkoutIdentity } : {}),
           defaultBaseBranch: command.defaultBaseBranch,
           isPrimary: previousId === null,
         };
@@ -2373,6 +2387,12 @@ export function decide(
       }
       if (state.threads[command.threadId]) {
         throw new OrchestratorError("ALREADY_EXISTS", `Thread ${command.threadId} already exists`);
+      }
+      if (command.role === "coordinator" && command.repoId !== undefined) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          "Coordinator threads always use the primary repository",
+        );
       }
       const repo = selectRepository(state, command.projectId, command.repoId);
       const thread: Thread = {

@@ -26,6 +26,7 @@ import type { SubscriptionConfig, SubscriptionTriggerPayload } from "./subscript
 
 export interface CreateProjectCommand {
   readonly type: "CreateProject";
+  readonly checkoutIdentity?: string;
   readonly projectId: string;
   readonly repoId?: string;
   readonly primaryThreadId: string;
@@ -39,6 +40,7 @@ export interface CreateProjectCommand {
 
 export interface AttachRepositoryCommand {
   readonly type: "AttachRepository";
+  readonly checkoutIdentity?: string;
   readonly projectId: string;
   readonly repoId: string;
   readonly rootPath: string;
@@ -704,7 +706,7 @@ export type Command =
   | RecordSubscriptionPollStateCommand;
 
 export type ClientCommandPayload =
-  | (Omit<AttachRepositoryCommand, "repoId" | "defaultBaseBranch"> & {
+  | (Omit<AttachRepositoryCommand, "repoId" | "defaultBaseBranch" | "checkoutIdentity"> & {
       readonly repoId?: string;
       readonly defaultBaseBranch?: string;
     })

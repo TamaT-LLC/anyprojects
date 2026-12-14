@@ -43,7 +43,7 @@ TCP ポート（`http://127.0.0.1:...`）はバインド事故・DNS rebinding�
 
 ### 2.2 Coordinator ロール公開ツール一覧
 
-Coordinator のプロンプトと `list_workers` から、同じ Project に接続したリポジトリの ID、パス、既定フラグ、ベースブランチが分かる。`repoId` にはこの一覧の ID を使う。未知、切断済み、別プロジェクトの ID は拒否する。`spawn_worker` で対象を省略すると通常は既定を使い、接続がなければ専用の Workspace を使う。レビューや再試行では元の Worker の割り当てを引き継ぐ。Git 接続がある状態でも `workspace=true` で Git なしを指定できる。
+Coordinator のプロンプトと `list_workers` から、同じ Project に接続したリポジトリの ID、パス、既定フラグ、ベースブランチが分かる。`repoId` にはこの一覧の ID を使う。未知、切断済み、別プロジェクトの ID は拒否する。`spawn_worker` で対象を省略すると通常は既定を使い、接続がなければ専用の Workspace を使う。レビューや再試行では元の Worker の割り当てを引き継ぐ。`reviewOf` と `retryOf` を併用する場合は、両方の作業先が一致する必要がある。Git 接続がある状態でも `workspace=true` で Git なしを指定できる。
 
 | ツール名 | 主な引数 | 動作・戻り値 |
 | :--- | :--- | :--- |

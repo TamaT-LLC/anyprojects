@@ -361,6 +361,7 @@ describe("WorkspaceWsClient", () => {
       t: "diff",
       diff: {
         threadId: "w-arena-1",
+        repoId: "repo-1",
         baseCommit: "abc",
         headRef: "HEAD",
         files: [],
@@ -403,6 +404,7 @@ describe("WorkspaceWsClient", () => {
       requestId: newerReqId,
       diff: {
         threadId: "w-arena-1",
+        repoId: "repo-1",
         baseCommit: "new-commit",
         headRef: "HEAD",
         files: [],
@@ -417,6 +419,7 @@ describe("WorkspaceWsClient", () => {
       requestId: olderReqId,
       diff: {
         threadId: "w-arena-1",
+        repoId: "repo-1",
         baseCommit: "stale-commit",
         headRef: "HEAD",
         files: [],

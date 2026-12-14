@@ -427,7 +427,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
     return props.thread?.repoId === undefined ? defaultRepo() : props.thread.repoId;
   };
   const arenaTarget = () => currentTarget() ?? defaultRepo();
-  const isArenaDraft = () => /^\s*\/arena(?:\s|$)/.test(draft());
+  const isArenaDraft = () => /^\s*\/arena(?:\s|$)/i.test(draft());
   const [slashError, setSlashError] = createSignal<string | null>(null);
   const [showModelOptions, setShowModelOptions] = createSignal(false);
   const [localModelDraftsByKey, setLocalModelDraftsByKey] = createSignal<
@@ -1280,9 +1280,10 @@ export function ChatTimeline(props: ChatTimelineProps) {
           <Show
             when={
               canControlThread() &&
-              props.repositories.length &&
-              (isArenaDraft() ||
-                (/^\s*\/(?:btw|ask)(?:\s|$)/.test(draft()) && !/\s--from(?:=|\s)/.test(draft())))
+              ((props.repositories.length > 0 && isArenaDraft()) ||
+                ((props.repositories.length > 0 || !!target()) &&
+                  /^\s*\/(?:btw|ask)(?:\s|$)/i.test(draft()) &&
+                  !/\s--from(?:=|\s)/.test(draft())))
             }
           >
             <div class="mb-2">

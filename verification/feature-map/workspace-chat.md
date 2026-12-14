@@ -22,7 +22,8 @@
 1. **New project** で名前だけを入力し、Main chat と Git なしの Worker が使えることを確認する。
 2. **Settings** の `section[aria-label="Repositories"]` で **Connect repository** から2件接続する。**Make primary** を選び、既定表示が1件だけであることを確認する。
 3. **New worker** の **Worker target** で既定以外を指定する。**Workspace · No Git** を選んだ別の Worker には Git 差分と PR 操作を表示しない。
-4. 対象を **Disconnect** して確認ダイアログで確定する。その Worker は送信できず、同じパスを再接続すると送信できる。既存の Workspace の Worker には影響しない。
+4. 対象を **Disconnect** して確認ダイアログで確定する。その Worker は送信できず、元のパスの同じチェックアウトを再接続すると送信できる。別のクローンへの差し替えや識別情報のない旧接続では元の Worker を再開しない。既存の Workspace の Worker には影響しない。
+5. **New worker** と `/ASK` の下書きで同じ接続先を明示的に選び、最後の接続を外す。両方の下書きで **Workspace · No Git** を選び直せる。作業完了後、**Changes** に要約が表示され、Git 操作は表示されない。
 
 ## Driving it with harness
 

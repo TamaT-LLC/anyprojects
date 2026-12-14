@@ -80,6 +80,8 @@ export interface Project {
 }
 
 export interface ProjectRepository {
+  /** 登録時の実体の識別子。未記録の旧データは自動で再接続しない。 */
+  readonly checkoutIdentity?: string;
   readonly id: string;
   readonly projectId: string;
   readonly rootPath: string;
