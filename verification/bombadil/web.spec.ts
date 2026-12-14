@@ -37,6 +37,7 @@ type PageSnapshot = {
   readonly reviewTargetMatches: boolean;
   readonly reviewingOtherThread: boolean;
   readonly selectedEngine: string;
+  readonly appLogoMatches: boolean;
   readonly providerIconsMatch: boolean;
   readonly threadCount: number;
   readonly workerCountsMatch: boolean;
@@ -201,6 +202,14 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   });
 
   const leftAside = asides[0] ?? null;
+  const appLogo = leftAside?.querySelector<HTMLImageElement>(".ap-pane-head img");
+  const appLogoMatches =
+    !hasMountedRoot ||
+    (!!appLogo &&
+      appLogo.src === doc.querySelector<HTMLLinkElement>('link[rel="icon"]')?.href &&
+      appLogo.getAttribute("alt") === "" &&
+      appLogo.getAttribute("aria-hidden") === "true" &&
+      (!appLogo.complete || appLogo.naturalWidth > 0));
   const rightAside = asides[1]?.hasAttribute("hidden") ? null : (asides[1] ?? null);
   const canCloseDetails = Boolean(rightAside);
   const hasProjectDialog = Boolean(doc.querySelector("dialog[open]"));
@@ -516,6 +525,7 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     reviewTargetMatches,
     reviewingOtherThread,
     selectedEngine,
+    appLogoMatches,
     providerIconsMatch,
     threadCount,
     workerCountsMatch,
@@ -1492,6 +1502,7 @@ export const exactlyOnePrimaryWhenConnected = always(
   () => pageSnapshot.current.repositoriesConsistent,
 );
 
+export const sidebarUsesAppLogo = always(() => pageSnapshot.current.appLogoMatches);
 export const providerIconsMatchEngine = always(() => pageSnapshot.current.providerIconsMatch);
 
 export const workerCountsMatchSidebar = always(() => pageSnapshot.current.workerCountsMatch);

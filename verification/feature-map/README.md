@@ -23,6 +23,7 @@ Use the header shortcuts when visible. On small screens, open project details to
 All harness interactions and manual checks use **ARIA roles, accessible names, labels, placeholders, and semantic attributes** rather than hashed CSS classes or brittle DOM indices:
 
 - **Project tree & selector**: collapsible project tree (`div[data-project-tree="true"]`), project nodes (`section[data-project-node]` with `data-active-project="true" | "false"`), and select button `"Select project <name>"`
+- **左上のロゴ** は `#ap-left .ap-pane-head img` にタブと同じ AnyProjects の画像を表示する。隣にアプリ名があるため、ロゴは読み上げ対象から外す。
 - **モデルと推論強度** は `button.ap-model-trigger` と `button.ap-effort-trigger` から選択する。
 - **WebSocket connection indicator**: `<span title="WebSocket: connected | connecting | reconnecting | disconnected">` + status badge in `Daemon Sync`
 - **Thread heading**: `heading` level 1 (`main header h1`) showing the project, worker or Arena title. Use `main[data-thread-id]` for chat identity

@@ -1001,7 +1001,15 @@ export function LeftSidebar(props: LeftSidebarProps) {
         aria-label="Project navigation"
       >
         <div class="ap-pane-head">
-          <Icon name={Blocks} class="text-sky-300" size={21} />
+          <img
+            src={`${import.meta.env.BASE_URL}anyprojects.svg`}
+            width={28}
+            height={28}
+            class="shrink-0 select-none"
+            alt=""
+            aria-hidden="true"
+            draggable={false}
+          />
           <span class="text-[15px] font-semibold tracking-tight">AnyProjects</span>
           <button
             type="button"
