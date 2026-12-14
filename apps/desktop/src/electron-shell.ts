@@ -149,6 +149,7 @@ export class AnyProjectsDesktopShell {
   private readonly router: NotificationRouter;
   private readonly logger: DesktopLogger;
   private loadedRendererUrl: string | null = null;
+  private lastDockBadge: string | null = null;
   private wakeReconnect: (() => void) | null = null;
   private connectLoop: Promise<void> | null = null;
   private closeSubscription: (() => Promise<void>) | null = null;
@@ -401,9 +402,12 @@ export class AnyProjectsDesktopShell {
     this.status = status;
     this.online = true;
     this.tray?.setStatus(status);
-    this.options.host.app.dock?.setBadge(
-      status.pendingPermissionCount > 0 ? String(status.pendingPermissionCount) : "",
-    );
+    const nextBadge =
+      status.pendingPermissionCount > 0 ? String(status.pendingPermissionCount) : "";
+    if (this.lastDockBadge !== nextBadge) {
+      this.lastDockBadge = nextBadge;
+      this.options.host.app.dock?.setBadge(nextBadge);
+    }
     const window = this.window;
     if (window && !window.isDestroyed()) {
       const nextUrl = this.options.resolveRendererUrl(status);

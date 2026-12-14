@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { CommandRunner } from "./command-runner.js";
 import { runCommand } from "./command-runner.js";
 import {
+  clearLoginShellEnvCache,
   isSafeShellPath,
   parseNulSeparatedEnv,
   resolveLoginShellEnv,
@@ -23,6 +24,7 @@ describe("parseNulSeparatedEnv", () => {
   it("ignores rc-file noise before env and exit-hook noise after it", () => {
     const output = `Welcome!\nmotd line\nHOME=/Users/me\0PATH=${LOGIN_PATH}\0bye from zlogout`;
     expect(parseNulSeparatedEnv(output)).toEqual({ HOME: "/Users/me", PATH: LOGIN_PATH });
+    expect(parseNulSeparatedEnv(`\0PATH=${LOGIN_PATH}\0`)).toEqual({ PATH: LOGIN_PATH });
   });
 });
 
@@ -122,12 +124,20 @@ describe("resolveLoginShellEnv", () => {
     );
   });
 
-  it("works end to end with the real runner and /bin/sh", async () => {
-    const result = await resolveLoginShellEnv({
-      env: { SHELL: "/bin/sh", PATH: "/usr/bin:/bin", HOME: "/tmp" },
-      timeoutMs: 10_000,
-    });
-    expect(result.env["PATH"]).toBeTruthy();
+  it("works end to end with the real runner and /bin/sh and isolates cache by full env", async () => {
+    clearLoginShellEnvCache();
+    const envA = { SHELL: "/bin/sh", PATH: "/usr/bin:/bin", HOME: "/tmp", EXTRA_TAG: "alpha" };
+    const envB = { SHELL: "/bin/sh", PATH: "/usr/bin:/bin", HOME: "/tmp", EXTRA_TAG: "beta" };
+    const first = await resolveLoginShellEnv({ env: envA, timeoutMs: 10_000 });
+    expect(first.env["PATH"]).toBeTruthy();
+    expect(first.env["EXTRA_TAG"]).toBe("alpha");
+    const originalPath = first.env["PATH"];
+    first.env["PATH"] = "/mutated";
+    const second = await resolveLoginShellEnv({ env: envA, timeoutMs: 10_000 });
+    expect(second.env["PATH"]).toBe(originalPath);
+    const other = await resolveLoginShellEnv({ env: envB, timeoutMs: 10_000 });
+    expect(other.env["EXTRA_TAG"]).toBe("beta");
+    clearLoginShellEnvCache();
   });
 
   it("resolves promptly with fallback on timeout even if the runner never settles", async () => {

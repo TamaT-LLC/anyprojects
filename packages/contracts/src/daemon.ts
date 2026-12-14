@@ -18,23 +18,26 @@ export const MAX_UNIX_SOCKET_PATH_BYTES_LINUX = 107;
 
 /** Pure UTF-8 byte length helper (no Node `Buffer` dependency in contracts). */
 export function utf8ByteLength(value: string): number {
-  let bytes = 0;
-  for (let i = 0; i < value.length; i += 1) {
+  const len = value.length;
+  let bytes = len;
+  for (let i = 0; i < len; i += 1) {
     const code = value.charCodeAt(i);
     if (code <= 0x7f) {
+      continue;
+    }
+    if (code <= 0x7ff) {
       bytes += 1;
-    } else if (code <= 0x7ff) {
-      bytes += 2;
-    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
       const next = value.charCodeAt(i + 1);
       if (next >= 0xdc00 && next <= 0xdfff) {
-        bytes += 4;
+        // Surrogate pair: 2 UTF-16 code units -> 4 UTF-8 bytes (+2 net over `len`).
+        bytes += 2;
         i += 1;
       } else {
-        bytes += 3;
+        bytes += 2;
       }
     } else {
-      bytes += 3;
+      bytes += 2;
     }
   }
   return bytes;
@@ -297,11 +300,30 @@ export function encodeControlSocketLine(
   return `${JSON.stringify(message)}\n`;
 }
 
+const CONTROL_SOCKET_METHOD_SET: ReadonlySet<string> = new Set(ALL_CONTROL_SOCKET_METHODS);
+
 function isPlainObject(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function parseJsonObject(line: string): Readonly<Record<string, unknown>> | null {
+  const len = line.length;
+  let start = 0;
+  while (start < len) {
+    const code = line.charCodeAt(start);
+    if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) {
+      start += 1;
+      continue;
+    }
+    // Avoid throwing SyntaxError (expensive stack capture) for obvious non-object lines.
+    if (code !== 0x7b) {
+      return null;
+    }
+    break;
+  }
+  if (start >= len) {
+    return null;
+  }
   let value: unknown;
   try {
     value = JSON.parse(line);
@@ -312,9 +334,7 @@ function parseJsonObject(line: string): Readonly<Record<string, unknown>> | null
 }
 
 export function isControlSocketMethod(value: unknown): value is ControlSocketMethod {
-  return (
-    typeof value === "string" && (ALL_CONTROL_SOCKET_METHODS as readonly string[]).includes(value)
-  );
+  return typeof value === "string" && CONTROL_SOCKET_METHOD_SET.has(value);
 }
 
 /**

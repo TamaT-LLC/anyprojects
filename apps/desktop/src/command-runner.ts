@@ -29,6 +29,16 @@ export type CommandRunner = (
 
 const MAX_CAPTURED_OUTPUT_BYTES = 4 * 1024 * 1024;
 
+function concatUtf8(chunks: readonly Buffer[]): string {
+  if (chunks.length === 0) {
+    return "";
+  }
+  if (chunks.length === 1) {
+    return chunks[0]?.toString("utf8") ?? "";
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
 function appendBounded(chunks: Buffer[], size: { bytes: number }, chunk: Buffer): void {
   if (size.bytes >= MAX_CAPTURED_OUTPUT_BYTES) {
     return;
@@ -78,8 +88,8 @@ export const runCommand: CommandRunner = (command, args, options = {}) =>
               child.unref();
               resolve({
                 exitCode: null,
-                stdout: Buffer.concat(stdout).toString("utf8"),
-                stderr: Buffer.concat(stderr).toString("utf8"),
+                stdout: concatUtf8(stdout),
+                stderr: concatUtf8(stderr),
                 timedOut: true,
               });
             }
@@ -105,8 +115,8 @@ export const runCommand: CommandRunner = (command, args, options = {}) =>
       settled = true;
       resolve({
         exitCode: timedOut ? null : code,
-        stdout: Buffer.concat(stdout).toString("utf8"),
-        stderr: Buffer.concat(stderr).toString("utf8"),
+        stdout: concatUtf8(stdout),
+        stderr: concatUtf8(stderr),
         timedOut,
       });
     });

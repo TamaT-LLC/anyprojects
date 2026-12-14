@@ -6,7 +6,10 @@ import { DEFAULT_SHIM_GRACE_MS, PROCESS_SCOPE_ENV, THREAD_MARKER_ENV } from "./s
 const execFileAsync = promisify(execFile);
 
 const PS_MAX_BUFFER = 32 * 1024 * 1024;
-const KILL_POLL_INTERVAL_MS = 25;
+const KILL_POLL_INITIAL_MS = 5;
+const KILL_POLL_MAX_MS = 25;
+const SIGKILL_CONFIRM_MAX_MS = 25;
+const LINUX_PROC_READ_CONCURRENCY = 32;
 const MAX_ANCESTOR_HOPS = 64;
 
 const PS_INFO_LINE_RE =
@@ -20,6 +23,7 @@ const THREAD_MARKER_TOKEN_RE = new RegExp(
 );
 const THREAD_MARKER_VALUE_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 const THREAD_MARKER_ENV_PREFIX = `${THREAD_MARKER_ENV}=`;
+const PROCESS_SCOPE_ENV_PREFIX = `${PROCESS_SCOPE_ENV}=`;
 const PROCESS_SCOPE_TOKEN_RE = new RegExp(`(?:^|\\s)${PROCESS_SCOPE_ENV}=(\\S+)`);
 
 export interface RecordedProcess {
@@ -171,9 +175,54 @@ export function verifyProcessIdentity(
   );
 }
 
+/**
+ * Captures a single-call OS process table snapshot (`pid -> OsProcessInfo`) via `ps`
+ * so ancestor protection walking and recorded-PID verification avoid N+M serial `ps` spawns.
+ */
+async function snapshotOsProcesses(): Promise<Map<number, OsProcessInfo> | null> {
+  const psArgs =
+    process.platform === "darwin"
+      ? ["-ax", "-o", "pid=,pgid=,ppid=,lstart="]
+      : ["-e", "-o", "pid=,pgid=,ppid=,lstart="];
+  try {
+    const { stdout } = await execFileAsync("ps", psArgs, {
+      env: { ...process.env, LC_ALL: "C" },
+      encoding: "utf8",
+      maxBuffer: PS_MAX_BUFFER,
+    });
+    const map = new Map<number, OsProcessInfo>();
+    let start = 0;
+    const len = stdout.length;
+    while (start < len) {
+      let end = stdout.indexOf("\n", start);
+      if (end === -1) {
+        end = len;
+      }
+      const lineEnd = end > start && stdout.charCodeAt(end - 1) === 0x0d ? end - 1 : end;
+      if (lineEnd > start) {
+        const match = PS_INFO_LINE_RE.exec(stdout.slice(start, lineEnd));
+        if (match?.[1] && match[2] && match[3] && match[4]) {
+          const pid = Number.parseInt(match[1], 10);
+          map.set(pid, {
+            pid,
+            pgid: Number.parseInt(match[2], 10),
+            ppid: Number.parseInt(match[3], 10),
+            startTime: match[4].trim(),
+          });
+        }
+      }
+      start = end + 1;
+    }
+    return map;
+  } catch {
+    return null;
+  }
+}
+
 async function collectProtectedIdentities(
   excludePids?: readonly number[],
   excludePgids?: readonly number[],
+  processTable?: ReadonlyMap<number, OsProcessInfo> | null,
 ): Promise<{ readonly pids: Set<number>; readonly pgids: Set<number> }> {
   const pids = new Set<number>([0, 1, process.pid, process.ppid]);
   const pgids = new Set<number>([0, 1]);
@@ -189,9 +238,10 @@ async function collectProtectedIdentities(
     }
   }
 
+  const table = processTable === undefined ? await snapshotOsProcesses() : processTable;
   let cursor = process.pid;
   for (let hop = 0; hop < MAX_ANCESTOR_HOPS && cursor > 1; hop++) {
-    const info = await inspectProcess(cursor);
+    const info = table !== null ? (table.get(cursor) ?? null) : await inspectProcess(cursor);
     if (!info) {
       break;
     }
@@ -250,6 +300,7 @@ export async function killProcessTarget(
   }
 
   const deadline = Date.now() + Math.max(0, graceMs);
+  let pollMs = KILL_POLL_INITIAL_MS;
   while (Date.now() < deadline) {
     const alive =
       isTargetAlive(target.pid, target.pgid, target.killGroup) ||
@@ -257,7 +308,8 @@ export async function killProcessTarget(
     if (!alive) {
       return "SIGTERM";
     }
-    await delay(Math.min(KILL_POLL_INTERVAL_MS, Math.max(1, deadline - Date.now())));
+    await delay(Math.min(pollMs, Math.max(1, deadline - Date.now())));
+    pollMs = Math.min(KILL_POLL_MAX_MS, pollMs * 2);
   }
 
   const stillAlive =
@@ -271,8 +323,19 @@ export async function killProcessTarget(
   if (target.killGroup) {
     sendSignalSafe(target.pid, "SIGKILL");
   }
-  // Brief yield so kernel reaps killed processes before returning.
-  await delay(KILL_POLL_INTERVAL_MS);
+  // Brief adaptive yield so kernel reaps killed processes before returning without always sleeping 25ms.
+  const confirmDeadline = Date.now() + SIGKILL_CONFIRM_MAX_MS;
+  let confirmPollMs = 2;
+  while (Date.now() < confirmDeadline) {
+    const aliveAfterKill =
+      isTargetAlive(target.pid, target.pgid, target.killGroup) ||
+      (target.killGroup && isTargetAlive(target.pid, target.pgid, false));
+    if (!aliveAfterKill) {
+      break;
+    }
+    await delay(Math.min(confirmPollMs, Math.max(1, confirmDeadline - Date.now())));
+    confirmPollMs = Math.min(10, confirmPollMs * 2);
+  }
   return "SIGKILL";
 }
 
@@ -282,18 +345,34 @@ async function readProcEnvironThreadId(
 ): Promise<string | undefined> {
   try {
     const raw = await readFile(`/proc/${pid}/environ`, "utf8");
-    const entries = raw.split("\0");
-    if (processScope !== undefined && !entries.includes(`${PROCESS_SCOPE_ENV}=${processScope}`)) {
-      return undefined;
-    }
-    for (const entry of entries) {
-      if (!entry.startsWith(THREAD_MARKER_ENV_PREFIX)) {
-        continue;
+    const expectedScope =
+      processScope !== undefined ? `${PROCESS_SCOPE_ENV_PREFIX}${processScope}` : undefined;
+    let scopeMatched = expectedScope === undefined;
+    let threadId: string | undefined;
+    let start = 0;
+    const len = raw.length;
+    while (start < len) {
+      let end = raw.indexOf("\0", start);
+      if (end === -1) {
+        end = len;
       }
-      const value = entry.slice(THREAD_MARKER_ENV_PREFIX.length);
-      if (THREAD_MARKER_VALUE_RE.test(value)) {
-        return value;
+      if (
+        !scopeMatched &&
+        expectedScope !== undefined &&
+        end - start === expectedScope.length &&
+        raw.startsWith(expectedScope, start)
+      ) {
+        scopeMatched = true;
+      } else if (threadId === undefined && raw.startsWith(THREAD_MARKER_ENV_PREFIX, start)) {
+        const value = raw.slice(start + THREAD_MARKER_ENV_PREFIX.length, end);
+        if (THREAD_MARKER_VALUE_RE.test(value)) {
+          threadId = value;
+        }
       }
+      if (scopeMatched && threadId !== undefined) {
+        return threadId;
+      }
+      start = end + 1;
     }
     return undefined;
   } catch {
@@ -301,19 +380,7 @@ async function readProcEnvironThreadId(
   }
 }
 
-/**
- * Safely scans the current user's processes for `ANYPROJECTS_THREAD_ID=<id>` environment
- * markers (`ps -Eww` on macOS, `/proc/<pid>/environ` on Linux) while excluding the
- * current process, its ancestors, and its own process group.
- */
-export async function scanThreadMarkerProcesses(
-  options?: ScanThreadMarkersOptions,
-): Promise<ThreadMarkerProcess[]> {
-  const protectedIds = await collectProtectedIdentities(
-    options?.excludePids,
-    options?.excludePgids,
-  );
-
+async function fetchMarkerPsStdout(): Promise<string | null> {
   const uid = typeof process.getuid === "function" ? String(process.getuid()) : undefined;
   const isDarwin = process.platform === "darwin";
   const psArgs = isDarwin
@@ -325,21 +392,61 @@ export async function scanThreadMarkerProcesses(
       ]
     : ["-e", "-o", "pid=,pgid=,ppid=,lstart=,command="];
 
-  let stdout: string;
   try {
     const result = await execFileAsync("ps", psArgs, {
       env: { ...process.env, LC_ALL: "C" },
       encoding: "utf8",
       maxBuffer: PS_MAX_BUFFER,
     });
-    stdout = result.stdout;
+    return result.stdout;
   } catch {
+    return null;
+  }
+}
+
+async function scanThreadMarkerProcessesWithProtected(
+  protectedIds: { readonly pids: ReadonlySet<number>; readonly pgids: ReadonlySet<number> },
+  options?: ScanThreadMarkersOptions,
+  preFetchedStdout?: string | null,
+): Promise<ThreadMarkerProcess[]> {
+  const isDarwin = process.platform === "darwin";
+  const isLinux = process.platform === "linux";
+  const stdout = preFetchedStdout !== undefined ? preFetchedStdout : await fetchMarkerPsStdout();
+  if (stdout === null) {
     return [];
   }
 
   const matches: ThreadMarkerProcess[] = [];
-  for (const rawLine of stdout.split(/\r?\n/)) {
+  const linuxCandidates: Array<{
+    readonly pid: number;
+    readonly pgid: number;
+    readonly ppid: number;
+    readonly startTime: string;
+    readonly command: string;
+  }> = [];
+
+  let start = 0;
+  const len = stdout.length;
+  while (start < len) {
+    let end = stdout.indexOf("\n", start);
+    if (end === -1) {
+      end = len;
+    }
+    const lineEnd = end > start && stdout.charCodeAt(end - 1) === 0x0d ? end - 1 : end;
+    const rawLine = stdout.slice(start, lineEnd);
+    start = end + 1;
+
+    if (rawLine.length === 0) {
+      continue;
+    }
     if (isDarwin && !rawLine.includes(THREAD_MARKER_ENV_PREFIX)) {
+      continue;
+    }
+    if (
+      isDarwin &&
+      options?.processScope !== undefined &&
+      !rawLine.includes(PROCESS_SCOPE_ENV_PREFIX)
+    ) {
       continue;
     }
     const parsed = PS_ENV_LINE_RE.exec(rawLine);
@@ -356,27 +463,31 @@ export async function scanThreadMarkerProcesses(
       continue;
     }
 
-    let threadId: string | undefined;
-    if (process.platform === "linux") {
+    if (isLinux) {
       // コマンドライン引数を環境変数として扱わない。
-      threadId = await readProcEnvironThreadId(pid, options?.processScope);
-    } else {
-      if (
-        options?.processScope !== undefined &&
-        PROCESS_SCOPE_TOKEN_RE.exec(commandAndEnv)?.[1] !== options.processScope
-      ) {
-        continue;
-      }
-      threadId = THREAD_MARKER_TOKEN_RE.exec(commandAndEnv)?.[1];
+      linuxCandidates.push({
+        pid,
+        pgid,
+        ppid,
+        startTime,
+        command: commandAndEnv.slice(0, 200),
+      });
+      continue;
     }
+
+    if (
+      options?.processScope !== undefined &&
+      PROCESS_SCOPE_TOKEN_RE.exec(commandAndEnv)?.[1] !== options.processScope
+    ) {
+      continue;
+    }
+    const threadId = THREAD_MARKER_TOKEN_RE.exec(commandAndEnv)?.[1];
     if (!threadId) {
       continue;
     }
-
     if (options?.matchThreadId && !options.matchThreadId(threadId)) {
       continue;
     }
-
     matches.push({
       pid,
       pgid,
@@ -387,7 +498,45 @@ export async function scanThreadMarkerProcesses(
     });
   }
 
+  if (linuxCandidates.length > 0) {
+    for (let i = 0; i < linuxCandidates.length; i += LINUX_PROC_READ_CONCURRENCY) {
+      const batch = linuxCandidates.slice(i, i + LINUX_PROC_READ_CONCURRENCY);
+      const threadIds = await Promise.all(
+        batch.map((candidate) => readProcEnvironThreadId(candidate.pid, options?.processScope)),
+      );
+      for (let j = 0; j < batch.length; j += 1) {
+        const candidate = batch[j];
+        const threadId = threadIds[j];
+        if (!candidate || !threadId) {
+          continue;
+        }
+        if (options?.matchThreadId && !options.matchThreadId(threadId)) {
+          continue;
+        }
+        matches.push({
+          ...candidate,
+          threadId,
+        });
+      }
+    }
+  }
+
   return matches;
+}
+
+/**
+ * Safely scans the current user's processes for `ANYPROJECTS_THREAD_ID=<id>` environment
+ * markers (`ps -Eww` on macOS, `/proc/<pid>/environ` on Linux) while excluding the
+ * current process, its ancestors, and its own process group.
+ */
+export async function scanThreadMarkerProcesses(
+  options?: ScanThreadMarkersOptions,
+): Promise<ThreadMarkerProcess[]> {
+  const [protectedIds, markerStdout] = await Promise.all([
+    collectProtectedIdentities(options?.excludePids, options?.excludePgids),
+    fetchMarkerPsStdout(),
+  ]);
+  return scanThreadMarkerProcessesWithProtected(protectedIds, options, markerStdout);
 }
 
 /**
@@ -399,15 +548,32 @@ export async function scanThreadMarkerProcesses(
 export async function reapOrphanProcesses(options?: ReapOptions): Promise<ReapReport> {
   const graceMs = options?.graceMs ?? DEFAULT_SHIM_GRACE_MS;
   const dryRun = options?.dryRun ?? false;
+  const recorded = options?.recorded ?? [];
+  const scanMarkers =
+    options?.scanThreadMarkers !== false &&
+    Boolean(options?.processScope || options?.matchThreadId);
+
+  // When no recorded kills can mutate the live process table before marker scanning (empty recorded
+  // list or dryRun), fetch the OS process snapshot and marker scan concurrently in one round-trip.
+  const canPrefetchMarkers = scanMarkers && (recorded.length === 0 || dryRun);
+  const [processTable, prefetchedMarkerStdout] = canPrefetchMarkers
+    ? await Promise.all([snapshotOsProcesses(), fetchMarkerPsStdout()])
+    : [await snapshotOsProcesses(), undefined];
+
   const protectedIds = await collectProtectedIdentities(
     options?.excludePids,
     options?.excludePgids,
+    processTable,
   );
 
-  const recordedOutcomes: ReapedRecordOutcome[] = [];
-  const recorded = options?.recorded ?? [];
+  const recordedOutcomes = new Array<ReapedRecordOutcome>(recorded.length);
+  const recordedKillTasks: Array<Promise<void>> = [];
 
-  for (const record of recorded) {
+  for (let i = 0; i < recorded.length; i += 1) {
+    const record = recorded[i];
+    if (!record) {
+      continue;
+    }
     if (
       !Number.isInteger(record.pid) ||
       record.pid <= 1 ||
@@ -415,71 +581,103 @@ export async function reapOrphanProcesses(options?: ReapOptions): Promise<ReapRe
       record.pgid <= 1 ||
       normalizeStartTime(record.startTime).length === 0
     ) {
-      recordedOutcomes.push({ record, status: "skipped", reason: "invalid_record" });
+      recordedOutcomes[i] = { record, status: "skipped", reason: "invalid_record" };
       continue;
     }
 
     if (protectedIds.pids.has(record.pid) || protectedIds.pgids.has(record.pgid)) {
-      recordedOutcomes.push({ record, status: "skipped", reason: "protected_self" });
+      recordedOutcomes[i] = { record, status: "skipped", reason: "protected_self" };
       continue;
     }
 
-    const actual = await inspectProcess(record.pid);
+    const actual =
+      processTable !== null
+        ? (processTable.get(record.pid) ?? null)
+        : await inspectProcess(record.pid);
     if (!actual) {
-      recordedOutcomes.push({ record, status: "skipped", reason: "not_found" });
+      recordedOutcomes[i] = { record, status: "skipped", reason: "not_found" };
       continue;
     }
 
     if (!verifyProcessIdentity(record, actual)) {
-      recordedOutcomes.push({ record, status: "skipped", reason: "identity_mismatch" });
+      recordedOutcomes[i] = { record, status: "skipped", reason: "identity_mismatch" };
       continue;
     }
 
     if (dryRun) {
-      recordedOutcomes.push({ record, status: "would_kill" });
+      recordedOutcomes[i] = { record, status: "would_kill" };
       continue;
     }
 
-    const signal = await killProcessTarget(
-      { pid: record.pid, pgid: record.pgid, killGroup: true },
-      graceMs,
+    const outcomeIndex = i;
+    recordedKillTasks.push(
+      killProcessTarget({ pid: record.pid, pgid: record.pgid, killGroup: true }, graceMs).then(
+        (signal) => {
+          recordedOutcomes[outcomeIndex] = { record, status: "killed", signal };
+        },
+      ),
     );
-    recordedOutcomes.push({ record, status: "killed", signal });
+  }
+
+  if (recordedKillTasks.length > 0) {
+    await Promise.all(recordedKillTasks);
   }
 
   const markerOutcomes: ReapedMarkerOutcome[] = [];
-  if (options?.scanThreadMarkers !== false && (options?.processScope || options?.matchThreadId)) {
-    const markerProcesses = await scanThreadMarkerProcesses(options);
+  if (scanMarkers) {
+    const markerProcesses = await scanThreadMarkerProcessesWithProtected(
+      protectedIds,
+      options,
+      prefetchedMarkerStdout,
+    );
 
-    for (const proc of markerProcesses) {
+    markerOutcomes.length = markerProcesses.length;
+    const markerKillTasks: Array<Promise<void>> = [];
+    // 先行する回収の完了を待つ間に PID が再利用される場合がある。
+    // 複数対象時は単一 ps スナップショットで一括検証し、N 回の直列 ps 呼び出しを避ける。
+    const freshTable = markerProcesses.length > 1 ? await snapshotOsProcesses() : null;
+
+    for (let i = 0; i < markerProcesses.length; i += 1) {
+      const proc = markerProcesses[i];
+      if (!proc) {
+        continue;
+      }
       if (protectedIds.pids.has(proc.pid) || protectedIds.pgids.has(proc.pgid)) {
-        markerOutcomes.push({ process: proc, status: "skipped", reason: "protected_self" });
+        markerOutcomes[i] = { process: proc, status: "skipped", reason: "protected_self" };
         continue;
       }
 
-      // 先行する回収の完了を待つ間に PID が再利用される場合がある。
-      const actual = await inspectProcess(proc.pid);
+      const actual =
+        freshTable !== null ? (freshTable.get(proc.pid) ?? null) : await inspectProcess(proc.pid);
       if (!actual) {
-        markerOutcomes.push({ process: proc, status: "skipped", reason: "already_dead" });
+        markerOutcomes[i] = { process: proc, status: "skipped", reason: "already_dead" };
         continue;
       }
       if (!verifyProcessIdentity(proc, actual)) {
-        markerOutcomes.push({ process: proc, status: "skipped", reason: "identity_mismatch" });
+        markerOutcomes[i] = { process: proc, status: "skipped", reason: "identity_mismatch" };
         continue;
       }
 
       if (dryRun) {
-        markerOutcomes.push({ process: proc, status: "would_kill" });
+        markerOutcomes[i] = { process: proc, status: "would_kill" };
         continue;
       }
 
       // Only signal the whole process group when the orphan owns its own isolated pgid.
       const ownsIsolatedGroup = proc.pgid === proc.pid && !protectedIds.pgids.has(proc.pgid);
-      const signal = await killProcessTarget(
-        { pid: proc.pid, pgid: proc.pgid, killGroup: ownsIsolatedGroup },
-        graceMs,
+      const outcomeIndex = i;
+      markerKillTasks.push(
+        killProcessTarget(
+          { pid: proc.pid, pgid: proc.pgid, killGroup: ownsIsolatedGroup },
+          graceMs,
+        ).then((signal) => {
+          markerOutcomes[outcomeIndex] = { process: proc, status: "killed", signal };
+        }),
       );
-      markerOutcomes.push({ process: proc, status: "killed", signal });
+    }
+
+    if (markerKillTasks.length > 0) {
+      await Promise.all(markerKillTasks);
     }
   }
 

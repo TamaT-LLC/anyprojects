@@ -282,12 +282,18 @@ export class DrainSafeUpdateCoordinator {
     const deadline = timeoutMs === null ? null : this.now() + timeoutMs;
     const pollIntervalMs = this.options.pollIntervalMs ?? DEFAULT_DRAIN_POLL_INTERVAL_MS;
     let latest = initial;
+    let pushedStatus: DaemonStatusSnapshot | null = null;
     const subscription = await this.subscribeStatus((status) => {
-      latest = status;
+      pushedStatus = status;
       this.waker.wake();
     });
     try {
       for (;;) {
+        if (pushedStatus !== null) {
+          latest = pushedStatus;
+          pushedStatus = null;
+          this.setStage("draining", latest);
+        }
         if (this.cancelRequested) {
           const status = await this.tryCancelDrainStatus();
           return { kind: "cancelled", reason: "user_cancelled", status };
@@ -314,9 +320,12 @@ export class DrainSafeUpdateCoordinator {
           const status = await this.tryCancelDrainStatus();
           return { kind: "cancelled", reason: "drain_timeout", status };
         }
+        if (pushedStatus !== null) {
+          continue;
+        }
         const remaining = deadline === null ? pollIntervalMs : Math.max(0, deadline - this.now());
         await this.waker.sleep(Math.min(pollIntervalMs, remaining));
-        if (this.cancelRequested || this.forceRequest) {
+        if (this.cancelRequested || this.forceRequest || pushedStatus !== null) {
           continue;
         }
         try {

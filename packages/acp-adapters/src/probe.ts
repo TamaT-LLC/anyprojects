@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process";
-import { createInterface } from "node:readline";
 import type { EngineCaps, EngineId } from "@anyprojects/contracts";
 import { deriveEngineCaps } from "./caps.js";
 import { type EngineSpawnSpec, getDefaultEngineSpawnSpec } from "./specs.js";
 import {
+  attachNdjsonLineSplitter,
   classifyAcpStdoutLine,
   DiagnosticRingBuffer,
   type ExtNotification,
@@ -52,12 +52,16 @@ export async function probeEngineInitialize(
       }
     });
 
+    let detachStdout: (() => void) | undefined;
+
     const finish = (report: EngineProbeReport): void => {
       if (settled) {
         return;
       }
       settled = true;
       clearTimeout(timer);
+      detachStdout?.();
+      detachStdout = undefined;
       if (!child.killed) {
         child.kill("SIGTERM");
       }
@@ -90,8 +94,7 @@ export async function probeEngineInitialize(
       });
     });
 
-    const rl = createInterface({ input: child.stdout });
-    rl.on("line", (line) => {
+    detachStdout = attachNdjsonLineSplitter(child.stdout, (line) => {
       const classified = classifyAcpStdoutLine(engine, line);
       switch (classified.kind) {
         case "empty":

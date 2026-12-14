@@ -207,6 +207,8 @@ describe("DrainSafeUpdateCoordinator", () => {
     expect(result.outcome).toBe("completed");
     expect(Date.now() - started).toBeLessThan(5_000);
     expect(closed).toBe(true);
+    // Only the post-restart health verification should poll getStatus; the push wake avoids an extra poll.
+    expect(daemon.calls.filter((call) => call === "status")).toHaveLength(1);
     expect(coordinator.busy).toBe(false);
   });
 

@@ -1,12 +1,16 @@
+import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vitest";
 import {
+  attachNdjsonLineSplitter,
   buildEngineSpawnSpec,
   classifyAcpStdoutLine,
   DEFAULT_SPAWN_STAGGER_MAX_MS,
   DEFAULT_SPAWN_STAGGER_MIN_MS,
+  DiagnosticRingBuffer,
   deriveEngineCaps,
   EngineSpawnStagger,
   getDefaultEngineSpawnSpec,
+  NdjsonLineSplitter,
 } from "../src/index.js";
 
 describe("ACP Transport Filter", () => {
@@ -55,6 +59,74 @@ describe("ACP Transport Filter", () => {
         },
       },
     });
+  });
+
+  it("handles whitespace, BOM, malformed brace lines, and id:null vendor requests", () => {
+    expect(classifyAcpStdoutLine("claude", "   \t\r ")).toEqual({ kind: "empty" });
+    expect(classifyAcpStdoutLine("claude", "  {not valid json}  ")).toEqual({
+      kind: "non_json",
+      rawLine: "{not valid json}",
+    });
+    expect(
+      classifyAcpStdoutLine("grok", '\uFEFF{"jsonrpc":"2.0","id":null,"method":"_vendor/ping"}'),
+    ).toEqual({
+      kind: "ext_request",
+      method: "_vendor/ping",
+      reply: {
+        jsonrpc: "2.0",
+        id: null,
+        error: {
+          code: -32601,
+          message: "Unsupported vendor extension request: _vendor/ping",
+        },
+      },
+    });
+  });
+
+  it("NdjsonLineSplitter reassembles split UTF-8 bytes, split CRLF, and trailing flush", () => {
+    const lines: string[] = [];
+    const splitter = new NdjsonLineSplitter((line) => lines.push(line));
+    const payload = Buffer.from('{"text":"日本語🚀"}\r\n{"n":2}\n{"tail":true}', "utf8");
+    // Split directly inside a multi-byte UTF-8 sequence and right between \r and \n.
+    const crIdx = payload.indexOf(0x0d);
+    const utf8Mid = payload.indexOf(Buffer.from("本", "utf8")) + 1;
+    splitter.push(payload.subarray(0, utf8Mid));
+    splitter.push(payload.subarray(utf8Mid, crIdx + 1));
+    splitter.push(payload.subarray(crIdx + 1));
+    splitter.flush();
+    expect(lines).toEqual(['{"text":"日本語🚀"}', '{"n":2}', '{"tail":true}']);
+  });
+
+  it("attachNdjsonLineSplitter aborts remaining lines in the same chunk when detached synchronously", () => {
+    const stream = new PassThrough();
+    const received: string[] = [];
+    let detach: (() => void) | undefined;
+    detach = attachNdjsonLineSplitter(stream, (line) => {
+      received.push(line);
+      if (line === "stop-here") {
+        detach?.();
+      }
+    });
+
+    stream.write(Buffer.from("first\nstop-here\nmust-not-fire\ntrailing", "utf8"));
+    stream.end();
+    expect(received).toEqual(["first", "stop-here"]);
+  });
+
+  it("DiagnosticRingBuffer preserves chronological order across circular wrap-around", () => {
+    const ring = new DiagnosticRingBuffer(3);
+    expect(ring.entries()).toEqual([]);
+    ring.push("a");
+    ring.push("b");
+    expect(ring.entries()).toEqual(["a", "b"]);
+    ring.push("c");
+    ring.push("d");
+    ring.push("e");
+    expect(ring.entries()).toEqual(["c", "d", "e"]);
+
+    const empty = new DiagnosticRingBuffer(0);
+    empty.push("ignored");
+    expect(empty.entries()).toEqual([]);
   });
 });
 

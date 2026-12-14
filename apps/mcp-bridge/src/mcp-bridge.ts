@@ -22,6 +22,7 @@ export interface McpBridgeLaunchSpec {
 
 const modulePath = fileURLToPath(import.meta.url);
 const moduleDir = path.dirname(modulePath);
+let cachedDefaultCliPath: string | null = null;
 
 /**
  * Resolves the bridge CLI entry path, supporting both Node 24 native TypeScript
@@ -35,6 +36,10 @@ export function resolveMcpBridgeCliPath(overridePath?: string): string {
     return overridePath;
   }
 
+  if (cachedDefaultCliPath !== null) {
+    return cachedDefaultCliPath;
+  }
+
   const preferJs = modulePath.endsWith(".js") || modulePath.endsWith(".mjs");
   const candidates = preferJs
     ? [path.join(moduleDir, "bridge-cli.js"), path.join(moduleDir, "bridge-cli.ts")]
@@ -42,6 +47,7 @@ export function resolveMcpBridgeCliPath(overridePath?: string): string {
 
   for (const candidate of candidates) {
     if (existsSync(candidate)) {
+      cachedDefaultCliPath = candidate;
       return candidate;
     }
   }

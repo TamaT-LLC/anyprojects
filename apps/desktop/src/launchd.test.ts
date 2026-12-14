@@ -218,16 +218,38 @@ describe("LaunchdAgentManager", () => {
     ]);
   });
 
-  it("writes the plist 0644 and creates directories 0755", async () => {
+  it("writes the plist 0644 and creates directories 0755, skipping redundant writes when unchanged", async () => {
+    let writeCount = 0;
     const h = createHarness(() => ok());
-    const first = await h.manager.writePlist(baseConfig);
+    const files = h.files;
+    const countingManager = new LaunchdAgentManager({
+      uid: 501,
+      plistPath: h.manager.plistPath,
+      runner: async () => ok(),
+      fs: {
+        mkdir: async (dir, mode) => {
+          h.dirs.set(dir, mode);
+        },
+        writeFile: async (file, contents, mode) => {
+          writeCount += 1;
+          files.set(file, { contents, mode });
+        },
+        readFile: async (file) => files.get(file)?.contents ?? null,
+        remove: async (file) => {
+          files.delete(file);
+        },
+      },
+    });
+    const first = await countingManager.writePlist(baseConfig);
     expect(first.changed).toBe(true);
-    const plist = h.files.get(h.manager.plistPath);
+    expect(writeCount).toBe(1);
+    const plist = files.get(countingManager.plistPath);
     expect(plist?.mode).toBe(0o644);
     expect(plist?.contents).toContain("ELECTRON_RUN_AS_NODE");
     expect(h.dirs.get("/Users/me/Library/LaunchAgents")).toBe(0o755);
     expect(h.dirs.get("/Users/me/Library/Application Support/anyprojects/logs")).toBe(0o755);
-    expect((await h.manager.writePlist(baseConfig)).changed).toBe(false);
+    expect((await countingManager.writePlist(baseConfig)).changed).toBe(false);
+    expect(writeCount).toBe(1);
   });
 
   it("ensureRunning bootstraps an unloaded service", async () => {
@@ -246,10 +268,10 @@ describe("LaunchdAgentManager", () => {
     expect(h.calls.map((call) => call[1])).toEqual(["print", "bootstrap", "print"]);
   });
 
-  it("ensureRunning never restarts a running daemon", async () => {
+  it("ensureRunning never restarts a running daemon and skips redundant print", async () => {
     const h = createHarness((args) => (args[0] === "print" ? ok(RUNNING_PRINT) : ok()));
     await h.manager.ensureRunning(baseConfig);
-    expect(h.calls.map((call) => call[1])).toEqual(["print", "print"]);
+    expect(h.calls.map((call) => call[1])).toEqual(["print"]);
   });
 
   it("ensureRunning kickstarts a loaded but stopped service with an unchanged plist", async () => {

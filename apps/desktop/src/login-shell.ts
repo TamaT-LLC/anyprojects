@@ -11,11 +11,27 @@ import { LAUNCHD_MINIMAL_PATH } from "./constants.js";
 
 export const DEFAULT_LOGIN_SHELL = "/bin/zsh";
 export const DEFAULT_LOGIN_SHELL_TIMEOUT_MS = 5_000;
+export const DEFAULT_LOGIN_SHELL_CACHE_TTL_MS = 60_000;
 export const LOGIN_SHELL_ENV_COMMAND = "env -0";
 
 /** Absolute path made only of safe characters; rejects `..` segments and shell metacharacters. */
 const SAFE_SHELL_PATH = /^\/[A-Za-z0-9._+\-/]+$/;
-const ENV_ENTRY = /^([A-Za-z_][A-Za-z0-9_]*)=([\s\S]*)$/;
+const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const MAX_LOGIN_SHELL_CACHE_ENTRIES = 16;
+
+interface CachedLoginShellEnv {
+  readonly expiresAt: number;
+  readonly result: Extract<LoginShellEnvResult, { readonly source: "login_shell" }>;
+}
+
+const loginShellEnvCache = new Map<string, CachedLoginShellEnv>();
+const loginShellEnvInFlight = new Map<string, Promise<LoginShellEnvResult>>();
+
+/** Clears the cached login-shell environment probes (useful for tests or explicit refresh). */
+export function clearLoginShellEnvCache(): void {
+  loginShellEnvCache.clear();
+  loginShellEnvInFlight.clear();
+}
 
 export type EnvLike = Readonly<Record<string, string | undefined>>;
 
@@ -26,6 +42,8 @@ export interface LoginShellEnvOptions {
   readonly shell?: string;
   readonly timeoutMs?: number;
   readonly runner?: CommandRunner;
+  /** Cache TTL in ms when using the default runner (`0` disables cache; default 60s). */
+  readonly cacheTtlMs?: number;
 }
 
 export type LoginShellEnvFailure =
@@ -55,16 +73,31 @@ export function isSafeShellPath(shell: string): boolean {
  * glued to the first entry, so only the text after its last newline is considered.
  */
 export function parseNulSeparatedEnv(output: string): Record<string, string> {
-  const segments = output.split("\0");
-  segments.pop();
   const env: Record<string, string> = {};
-  segments.forEach((segment, index) => {
-    const candidate = index === 0 ? segment.slice(segment.lastIndexOf("\n") + 1) : segment;
-    const match = ENV_ENTRY.exec(candidate);
-    if (match?.[1] !== undefined && match[2] !== undefined) {
-      env[match[1]] = match[2];
+  let start = 0;
+  let isFirst = true;
+  let nul = output.indexOf("\0", start);
+  while (nul !== -1) {
+    let entryStart = start;
+    if (isFirst) {
+      isFirst = false;
+      if (nul > entryStart) {
+        const lastNewline = output.lastIndexOf("\n", nul - 1);
+        if (lastNewline >= entryStart) {
+          entryStart = lastNewline + 1;
+        }
+      }
     }
-  });
+    const eq = output.indexOf("=", entryStart);
+    if (eq > entryStart && eq < nul) {
+      const key = output.slice(entryStart, eq);
+      if (ENV_KEY.test(key)) {
+        env[key] = output.slice(eq + 1, nul);
+      }
+    }
+    start = nul + 1;
+    nul = output.indexOf("\0", start);
+  }
   return env;
 }
 
@@ -97,17 +130,34 @@ function fallback(
   };
 }
 
-/** Runs `$SHELL -lic 'env -0'` once with a bounded timeout; falls back to the current env. */
-export async function resolveLoginShellEnv(
-  options: LoginShellEnvOptions = {},
-): Promise<LoginShellEnvResult> {
-  const env = options.env ?? process.env;
-  const shell = options.shell ?? env["SHELL"] ?? DEFAULT_LOGIN_SHELL;
-  if (!isSafeShellPath(shell)) {
-    return fallback(shell, env, "invalid_shell");
+function buildLoginShellCacheKey(shell: string, env: EnvLike): string {
+  const keys = Object.keys(env).sort();
+  let key = shell;
+  for (const k of keys) {
+    const value = env[k];
+    if (value !== undefined) {
+      key += `\0${k}=${value}`;
+    }
   }
-  const runner = options.runner ?? runCommand;
-  const timeoutMs = options.timeoutMs ?? DEFAULT_LOGIN_SHELL_TIMEOUT_MS;
+  return key;
+}
+
+function cloneLoginShellResult(
+  result: Extract<LoginShellEnvResult, { readonly source: "login_shell" }>,
+): LoginShellEnvResult {
+  return {
+    source: "login_shell",
+    shell: result.shell,
+    env: { ...result.env },
+  };
+}
+
+async function probeLoginShellEnv(
+  shell: string,
+  env: EnvLike,
+  runner: CommandRunner,
+  timeoutMs: number,
+): Promise<LoginShellEnvResult> {
   let result: Awaited<ReturnType<CommandRunner>>;
   let safetyTimer: ReturnType<typeof setTimeout> | null = null;
   try {
@@ -125,6 +175,7 @@ export async function resolveLoginShellEnv(
           timedOut: true,
         });
       }, timeoutMs + 100);
+      safetyTimer.unref();
     });
     result = await Promise.race([runPromise, timeoutGuard]);
   } catch (error) {
@@ -145,6 +196,69 @@ export async function resolveLoginShellEnv(
     return fallback(shell, env, "empty_output");
   }
   return { source: "login_shell", shell, env: parsed };
+}
+
+/** Runs `$SHELL -lic 'env -0'` once with a bounded timeout; falls back to the current env. */
+export async function resolveLoginShellEnv(
+  options: LoginShellEnvOptions = {},
+): Promise<LoginShellEnvResult> {
+  const env = options.env ?? process.env;
+  const shell = options.shell ?? env["SHELL"] ?? DEFAULT_LOGIN_SHELL;
+  if (!isSafeShellPath(shell)) {
+    return fallback(shell, env, "invalid_shell");
+  }
+  const timeoutMs = options.timeoutMs ?? DEFAULT_LOGIN_SHELL_TIMEOUT_MS;
+  if (options.runner !== undefined) {
+    return probeLoginShellEnv(shell, env, options.runner, timeoutMs);
+  }
+
+  const cacheTtlMs = options.cacheTtlMs ?? DEFAULT_LOGIN_SHELL_CACHE_TTL_MS;
+  if (cacheTtlMs <= 0) {
+    return probeLoginShellEnv(shell, env, runCommand, timeoutMs);
+  }
+
+  const cacheKey = buildLoginShellCacheKey(shell, env);
+  const now = Date.now();
+  const cached = loginShellEnvCache.get(cacheKey);
+  if (cached !== undefined) {
+    if (now < cached.expiresAt) {
+      return cloneLoginShellResult(cached.result);
+    }
+    loginShellEnvCache.delete(cacheKey);
+  }
+
+  const existing = loginShellEnvInFlight.get(cacheKey);
+  if (existing !== undefined) {
+    const resolved = await existing;
+    return resolved.source === "login_shell" ? cloneLoginShellResult(resolved) : resolved;
+  }
+
+  const promise = probeLoginShellEnv(shell, env, runCommand, timeoutMs);
+  loginShellEnvInFlight.set(cacheKey, promise);
+  try {
+    const resolved = await promise;
+    if (resolved.source === "login_shell") {
+      if (
+        !loginShellEnvCache.has(cacheKey) &&
+        loginShellEnvCache.size >= MAX_LOGIN_SHELL_CACHE_ENTRIES
+      ) {
+        const oldest = loginShellEnvCache.keys().next();
+        if (!oldest.done) {
+          loginShellEnvCache.delete(oldest.value);
+        }
+      }
+      loginShellEnvCache.set(cacheKey, {
+        expiresAt: Date.now() + cacheTtlMs,
+        result: resolved,
+      });
+      return cloneLoginShellResult(resolved);
+    }
+    return resolved;
+  } finally {
+    if (loginShellEnvInFlight.get(cacheKey) === promise) {
+      loginShellEnvInFlight.delete(cacheKey);
+    }
+  }
 }
 
 /** `PATH` from the login shell, or the current/minimal `PATH` when probing fails. */

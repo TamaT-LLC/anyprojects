@@ -28,6 +28,12 @@ import {
   type RemoteAuthContext,
 } from "./remote.js";
 import {
+  buildPresetPolicy,
+  computeRoutingPolicyHash,
+  DEFAULT_HIGH_RISK_GLOBS,
+  findMatchingHighRiskGlob,
+} from "./routing.js";
+import {
   ALL_SUBSCRIPTION_SOURCES,
   isSubscriptionSource,
   isValidCronExpression,
@@ -379,5 +385,42 @@ describe("resolveDaemonSocketPath", () => {
         fallbackRootDir: tooLongFallback,
       }),
     ).toThrow(/exceeds 103 UTF-8 bytes/);
+  });
+});
+
+describe("routing policy cache and glob matching edge cases", () => {
+  it("matches default and custom high-risk globs accurately with literal prefiltering", () => {
+    expect(findMatchingHighRiskGlob(["src/auth"], DEFAULT_HIGH_RISK_GLOBS)).toBe("**/auth/**");
+    expect(findMatchingHighRiskGlob(["src/auth/login.ts"], DEFAULT_HIGH_RISK_GLOBS)).toBe(
+      "**/auth/**",
+    );
+    expect(findMatchingHighRiskGlob(["src/authentication.ts"], DEFAULT_HIGH_RISK_GLOBS)).toBeNull();
+    expect(findMatchingHighRiskGlob(["./db\\migrations\\01.sql"], DEFAULT_HIGH_RISK_GLOBS)).toBe(
+      "**/migrations/**",
+    );
+    expect(findMatchingHighRiskGlob(["apps/a/b.ts"], ["**/*"])).toBe("**/*");
+    expect(findMatchingHighRiskGlob(["a/x/c"], ["a/?/c"])).toBe("a/?/c");
+    expect(findMatchingHighRiskGlob(["a/xy/c"], ["a/?/c"])).toBeNull();
+  });
+
+  it("produces identical routing policy hashes for cached default and custom-glob policies", () => {
+    const cached = buildPresetPolicy("balanced", "codex", true);
+    const uncached = buildPresetPolicy("balanced", "codex", true, [...DEFAULT_HIGH_RISK_GLOBS]);
+    expect(Object.isFrozen(DEFAULT_HIGH_RISK_GLOBS)).toBe(true);
+    expect(Object.isFrozen(cached)).toBe(true);
+    expect(Object.isFrozen(cached.slots)).toBe(true);
+    expect(computeRoutingPolicyHash(cached)).toBe(computeRoutingPolicyHash(uncached));
+    expect(computeRoutingPolicyHash(cached)).toMatch(/^[0-9a-f]{16}$/);
+
+    // Caller-created shallowly frozen policy with mutable nested arrays must never serve a stale hash.
+    const mutableGlobs = ["**/auth/**"];
+    const shallowFrozen = Object.freeze({
+      ...uncached,
+      highRiskGlobs: mutableGlobs,
+    });
+    const hashBefore = computeRoutingPolicyHash(shallowFrozen);
+    mutableGlobs.push("**/billing/**");
+    const hashAfter = computeRoutingPolicyHash(shallowFrozen);
+    expect(hashAfter).not.toBe(hashBefore);
   });
 });
