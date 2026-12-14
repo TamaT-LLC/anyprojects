@@ -1,5 +1,4 @@
 import {
-  ALL_ENGINE_IDS,
   type ArenaGroup,
   CHAT_SCOPE,
   type EngineId,
@@ -29,18 +28,26 @@ import {
   SquarePen,
   Trash2,
   TriangleAlert,
-  X,
 } from "lucide";
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import {
+  createEffect,
+  createMemo,
+  createSelector,
+  createSignal,
+  For,
+  lazy,
+  Show,
+  Suspense,
+} from "solid-js";
 import type { ModelHistory } from "../model-options.js";
 import { THREAD_LABEL } from "../project-activity.js";
 import type { ConnectionModeLabel } from "../remote-auth.js";
 import type { ConnectionStatus } from "../ws-client.js";
+import { chatMoveBlockedReason, type MovableChat } from "./chat-move.js";
 import { ENGINE_META, ProviderIcon, ThreadStatusDot } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
-import { LibraryDialog, type LibraryView, type ManageLibrary } from "./LibraryDialog.js";
+import type { LibraryView, ManageLibrary } from "./LibraryDialog.js";
 import { ModelPicker } from "./ModelPicker.js";
-import { chatMoveBlockedReason, type MovableChat } from "./MoveChatDialog.js";
 import { RepositorySelect, repositoryName, threadTarget } from "./RepositoryControls.js";
 import type { RightPaneTab } from "./RightInspector.js";
 import {
@@ -48,6 +55,17 @@ import {
   isUntrustedSubscription,
   SubscriptionSourceBadge,
 } from "./subscription-meta.js";
+
+const LibraryDialog = lazy(() =>
+  import("./LibraryDialog.js").then((m) => ({ default: m.LibraryDialog })),
+);
+const NewProjectDialog = lazy(() =>
+  import("./NewProjectDialog.js").then((m) => ({ default: m.NewProjectDialog })),
+);
+
+function compareIds(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
 
 export function areTreeItemsVisuallyEqual(
   a: ProjectTreeThreadItem | undefined,
@@ -181,14 +199,21 @@ export function partitionProjectTreeThreads(items: readonly ProjectTreeThreadIte
     }
   }
 
-  remindedWorkers.sort(
-    (a, b) =>
-      (a.remindAt ?? Number.MAX_SAFE_INTEGER) - (b.remindAt ?? Number.MAX_SAFE_INTEGER) ||
-      a.id.localeCompare(b.id),
-  );
+  if (remindedWorkers.length > 1) {
+    remindedWorkers.sort(
+      (a, b) =>
+        (a.remindAt ?? Number.MAX_SAFE_INTEGER) - (b.remindAt ?? Number.MAX_SAFE_INTEGER) ||
+        compareIds(a.id, b.id),
+    );
+  }
 
-  const updated = (item: ProjectTreeThreadItem) => item.thread?.updatedAt ?? item.createdAt;
-  chats.sort((a, b) => updated(b) - updated(a) || b.id.localeCompare(a.id));
+  if (chats.length > 1) {
+    chats.sort(
+      (a, b) =>
+        (b.thread?.updatedAt ?? b.createdAt) - (a.thread?.updatedAt ?? a.createdAt) ||
+        compareIds(b.id, a.id),
+    );
+  }
   return { coordinators, chats, activeWorkers, remindedWorkers, archivedWorkers };
 }
 
@@ -320,8 +345,11 @@ export function groupProjectTreeThreads(params: {
     }
   }
 
-  for (const list of Object.values(byProject)) {
-    list.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+  for (const projectId in byProject) {
+    const list = byProject[projectId];
+    if (list && list.length > 1) {
+      list.sort((a, b) => a.createdAt - b.createdAt || compareIds(a.id, b.id));
+    }
   }
 
   return byProject;
@@ -571,23 +599,24 @@ const ARENA_STATUS = {
 
 export function LeftSidebar(props: LeftSidebarProps) {
   const [libraryView, setLibraryView] = createSignal<LibraryView>();
-  const menuOpen = (projectId: string | undefined, threadId?: string) => {
+  const activeLibraryMenuKey = createMemo(() => {
     const view = libraryView();
-    return view?.kind === "menu" && view.item.projectId === projectId && view.chat?.id === threadId;
-  };
-  let projectDialog: HTMLDialogElement | undefined;
+    if (view?.kind !== "menu") return null;
+    return view.chat ? `c:${view.item.projectId}:${view.chat.id}` : `p:${view.item.projectId}`;
+  });
+  const isLibraryMenuOpen = createSelector(activeLibraryMenuKey);
+  const [newProjectDialog, setNewProjectDialog] = createSignal<{
+    readonly focusPath: boolean;
+  } | null>(null);
   const [projectName, setProjectName] = createSignal("");
   const [projectNameEdited, setProjectNameEdited] = createSignal(false);
   const [projectPath, setProjectPath] = createSignal("");
   const [baseBranch, setBaseBranch] = createSignal("main");
   const [coordEngine, setCoordEngine] = createSignal<EngineId>("claude");
   const [workerEngine, setWorkerEngine] = createSignal<EngineId>("codex");
-  let projectNameInput: HTMLInputElement | undefined;
-  let projectPathInput: HTMLInputElement | undefined;
   const openProjectDialog = (focusPath = false) => {
-    if (!props.canEdit || !projectDialog || projectDialog.open) return;
-    projectDialog.showModal();
-    (focusPath ? projectPathInput : projectNameInput)?.focus();
+    if (!props.canEdit || newProjectDialog()) return;
+    setNewProjectDialog({ focusPath });
   };
   let lastOpenNewProjectTick = props.openNewProjectTick ?? 0;
   let lastProjectCreateResetTick = props.projectCreateReset?.tick ?? 0;
@@ -608,7 +637,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
         setProjectName("");
         setProjectNameEdited(false);
         setProjectPath("");
-        projectDialog?.close();
+        setNewProjectDialog(null);
       }
     }
   });
@@ -649,14 +678,24 @@ export function LeftSidebar(props: LeftSidebarProps) {
   const effectiveLoadedProjectId = () =>
     props.loadedProjectId !== undefined ? props.loadedProjectId : props.activeProjectId;
 
-  const loadedActiveThreads = createMemo(() => {
+  const loadedActiveThreads = createMemo<readonly Thread[]>(() => {
     const lid = effectiveLoadedProjectId();
     if (!lid) {
       return [];
     }
-    const fromMap = Object.values(props.threadsById)
-      .filter((thread) => thread.projectId === lid)
-      .sort((a, b) => a.createdAt - b.createdAt);
+    if (lid === props.activeProjectId) {
+      return props.threads;
+    }
+    const fromMap: Thread[] = [];
+    for (const id in props.threadsById) {
+      const thread = props.threadsById[id];
+      if (thread && thread.projectId === lid) {
+        fromMap.push(thread);
+      }
+    }
+    if (fromMap.length > 1) {
+      fromMap.sort((a, b) => a.createdAt - b.createdAt);
+    }
     if (fromMap.length > 0 || props.loadedProjectId !== undefined) {
       return fromMap;
     }
@@ -704,6 +743,21 @@ export function LeftSidebar(props: LeftSidebarProps) {
   );
   const [dragging, setDragging] = createSignal<MovableChat>();
   const [dropTarget, setDropTarget] = createSignal<string>();
+  const isDropTarget = createSelector(dropTarget);
+  const isActiveProject = createSelector(() => props.activeProjectId);
+  const isArenaSelected = createSelector(() => props.selectedArenaId);
+  const activeSidebarThreadId = createMemo(() =>
+    props.selectedArenaId ? null : props.selectedThreadId,
+  );
+  const isThreadSelected = createSelector(activeSidebarThreadId);
+  const repoById = createMemo(() => {
+    const map = new Map<string, ProjectRepository>();
+    for (let i = 0; i < props.repositories.length; i += 1) {
+      const repo = props.repositories[i];
+      if (repo) map.set(repo.id, repo);
+    }
+    return map;
+  });
   const clearDrag = () => {
     setDragging(undefined);
     setDropTarget(undefined);
@@ -774,7 +828,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
       setProjectName("");
       setProjectNameEdited(false);
       setProjectPath("");
-      projectDialog?.close();
+      setNewProjectDialog(null);
     }
   };
 
@@ -845,7 +899,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
       class="ap-nav-row"
       data-arena-item={arena.id}
       data-arena-status={arena.status}
-      aria-current={props.selectedArenaId === arena.id ? "page" : undefined}
+      aria-current={isArenaSelected(arena.id) ? "page" : undefined}
       title={`${arena.title} · ${arena.engines.join(" / ")}`}
       aria-label={`Open Arena: ${arena.title}`}
       onClick={() => props.onSelectArena(arena.id)}
@@ -855,7 +909,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
         <span class="block truncate">{arena.title}</span>
         <span class="block truncate text-xs text-zinc-400">
           {arena.workerThreadIds.length} versions · {ARENA_STATUS[arena.status]}
-          <Show when={props.repositories.find((r) => r.id === arena.repoId)}>
+          <Show when={arena.repoId ? repoById().get(arena.repoId) : undefined}>
             {(repo) => ` · ${repositoryName(repo(), props.repositories)}`}
           </Show>
         </span>
@@ -867,7 +921,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
     const item = createMemo(() => treeItemById().get(id), undefined, {
       equals: areTreeItemsVisuallyEqual,
     });
-    const selected = () => !props.selectedArenaId && props.selectedThreadId === id;
+    const selected = () => isThreadSelected(id);
     const branch = () => props.worktreesByThread[id]?.branchName ?? item()?.worktreeBranch;
     const status = () => item()?.status ?? "idle";
     const coordinator = () => item()?.role === "coordinator";
@@ -1004,7 +1058,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
             class="ap-icon ap-chat-menu"
             aria-label={`Chat actions for ${title()}`}
             aria-haspopup="menu"
-            aria-expanded={menuOpen(item()?.projectId, id)}
+            aria-expanded={isLibraryMenuOpen(`c:${item()?.projectId ?? ""}:${id}`)}
             title="Chat actions"
             disabled={!props.isConnected || props.movingChat}
             onClick={(event) => {
@@ -1080,7 +1134,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
           <section
             aria-label="Chats"
             class="ap-unfiled"
-            data-drop-target={dropTarget() === CHAT_SCOPE}
+            data-drop-target={isDropTarget(CHAT_SCOPE)}
             {...dropZone(CHAT_SCOPE)}
           >
             <Show when={props.canEdit}>
@@ -1123,54 +1177,9 @@ export function LeftSidebar(props: LeftSidebarProps) {
             <For each={projectIds()}>
               {(projectId) => {
                 const project = () => projectById().get(projectId);
-                const isActive = () => projectId === props.activeProjectId;
+                const isActive = () => isActiveProject(projectId);
                 const expanded = () => isProjectExpanded(projectId);
                 const projectItems = () => treeByProject()[projectId] ?? [];
-                const partitioned = createMemo(() => partitionProjectTreeThreads(projectItems()));
-                const coordinatorIds = createMemo(
-                  () => partitioned().coordinators.map((i) => i.id),
-                  undefined,
-                  { equals: areStringListsEqual },
-                );
-                const chatIds = createMemo(() => partitioned().chats.map((t) => t.id), undefined, {
-                  equals: areStringListsEqual,
-                });
-                const activeWorkerIds = createMemo(
-                  () => {
-                    const workers = partitioned().activeWorkers;
-                    if (workers.length === 0) {
-                      return [];
-                    }
-                    const grouped = isActive() ? openArenaWorkerIds() : null;
-                    if (!grouped || grouped.size === 0) {
-                      return workers.map((w) => w.id);
-                    }
-                    const selectedId = props.selectedThreadId;
-                    const out: string[] = [];
-                    for (let i = 0; i < workers.length; i += 1) {
-                      const w = workers[i];
-                      if (
-                        w &&
-                        (!grouped.has(w.id) || selectedId === w.id || w.pendingPermissionCount > 0)
-                      ) {
-                        out.push(w.id);
-                      }
-                    }
-                    return out;
-                  },
-                  undefined,
-                  { equals: areStringListsEqual },
-                );
-                const remindedWorkerIds = createMemo(
-                  () => partitioned().remindedWorkers.map((i) => i.id),
-                  undefined,
-                  { equals: areStringListsEqual },
-                );
-                const archivedWorkerIds = createMemo(
-                  () => partitioned().archivedWorkers.map((i) => i.id),
-                  undefined,
-                  { equals: areStringListsEqual },
-                );
                 const stats = createMemo(
                   () => computeProjectAggregateStatus(projectItems()),
                   undefined,
@@ -1178,14 +1187,250 @@ export function LeftSidebar(props: LeftSidebarProps) {
                     equals: areAggregateStatusEqual,
                   },
                 );
-                const archivedOpen = () => archivedOpenByProject()[projectId] === true;
-                const threadDraft = () => getNewThreadDraft(projectId);
-                const loaded = () => projectId === effectiveLoadedProjectId();
+                const ExpandedProjectThreads = () => {
+                  const partitioned = createMemo(() => partitionProjectTreeThreads(projectItems()));
+                  const coordinatorIds = createMemo(
+                    () => partitioned().coordinators.map((i) => i.id),
+                    undefined,
+                    { equals: areStringListsEqual },
+                  );
+                  const chatIds = createMemo(
+                    () => partitioned().chats.map((t) => t.id),
+                    undefined,
+                    {
+                      equals: areStringListsEqual,
+                    },
+                  );
+                  const activeWorkerIds = createMemo(
+                    () => {
+                      const workers = partitioned().activeWorkers;
+                      if (workers.length === 0) {
+                        return [];
+                      }
+                      const grouped = isActive() ? openArenaWorkerIds() : null;
+                      if (!grouped || grouped.size === 0) {
+                        return workers.map((w) => w.id);
+                      }
+                      const selectedId = props.selectedThreadId;
+                      const out: string[] = [];
+                      for (let i = 0; i < workers.length; i += 1) {
+                        const w = workers[i];
+                        if (
+                          w &&
+                          (!grouped.has(w.id) ||
+                            selectedId === w.id ||
+                            w.pendingPermissionCount > 0)
+                        ) {
+                          out.push(w.id);
+                        }
+                      }
+                      return out;
+                    },
+                    undefined,
+                    { equals: areStringListsEqual },
+                  );
+                  const remindedWorkerIds = createMemo(
+                    () => partitioned().remindedWorkers.map((i) => i.id),
+                    undefined,
+                    { equals: areStringListsEqual },
+                  );
+                  const archivedWorkerIds = createMemo(
+                    () => partitioned().archivedWorkers.map((i) => i.id),
+                    undefined,
+                    { equals: areStringListsEqual },
+                  );
+                  const archivedOpen = () => archivedOpenByProject()[projectId] === true;
+                  const threadDraft = () => getNewThreadDraft(projectId);
+                  const loaded = () => projectId === effectiveLoadedProjectId();
+
+                  return (
+                    <div class="ap-threads">
+                      <For each={coordinatorIds()}>{threadRow}</For>
+                      <Show when={props.canEdit || chatIds().length}>
+                        <div class="ap-heading">
+                          <span>Chats</span>
+                          <Show when={props.canEdit}>
+                            <button
+                              type="button"
+                              class="ap-small"
+                              aria-label={`New chat in ${project()?.name ?? projectId}`}
+                              onClick={() => props.onNewChat(projectId)}
+                            >
+                              <Icon name={Plus} size={14} />
+                              Chat
+                            </button>
+                          </Show>
+                        </div>
+                        <For each={chatIds()}>{threadRow}</For>
+                      </Show>
+                      <div class="ap-heading">
+                        <span>
+                          Workers
+                          <Show when={activeWorkerIds().length > 0}>
+                            {" · "}
+                            <span data-worker-count="true">{activeWorkerIds().length}</span>
+                          </Show>
+                        </span>
+                        <Show when={isActive() && props.canEdit}>
+                          <button
+                            type="button"
+                            class="ap-small"
+                            aria-expanded={threadDraft().open}
+                            aria-label={threadDraft().open ? "Cancel new worker" : "New worker"}
+                            onClick={() => {
+                              updateNewThreadDraft(projectId, { open: !threadDraft().open });
+                              document.getElementById("new-worker-title")?.focus();
+                            }}
+                          >
+                            {threadDraft().open ? "Cancel" : "+ Thread"}
+                          </button>
+                        </Show>
+                      </div>
+                      <Show when={isActive() && threadDraft().open}>
+                        <form
+                          onSubmit={(ev) => handleCreateThread(projectId, ev)}
+                          class="mb-2 space-y-2 rounded-lg border border-zinc-800 bg-zinc-900/80 p-2"
+                        >
+                          <input
+                            type="text"
+                            id="new-worker-title"
+                            aria-label="Worker task title"
+                            placeholder="Worker task title"
+                            value={threadDraft().title}
+                            onInput={(ev) =>
+                              updateNewThreadDraft(projectId, { title: ev.currentTarget.value })
+                            }
+                            class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[12px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-500"
+                            required
+                          />
+                          <ModelPicker
+                            scope={projectId}
+                            history={props.modelHistory}
+                            value={{
+                              engine: threadDraft().engine,
+                              model: threadDraft().model || null,
+                              effort: threadDraft().effort || null,
+                            }}
+                            disabled={!props.isConnected || !props.canEdit}
+                            remembered={(engine) =>
+                              engine === threadDraft().engine
+                                ? threadDraft()
+                                : threadDraft().modelByEngine?.[engine]
+                            }
+                            onChoose={(next) =>
+                              updateNewThreadDraft(projectId, {
+                                engine: next.engine,
+                                model: next.model ?? "",
+                                effort: next.effort ?? "",
+                              })
+                            }
+                          />
+                          <Show
+                            when={
+                              loaded() && (props.repositories.length > 0 || !!threadDraft().repoId)
+                            }
+                            fallback={
+                              <p class="text-xs text-zinc-400">
+                                {loaded() ? "Private workspace · No Git" : "Loading repositories…"}
+                              </p>
+                            }
+                          >
+                            <RepositorySelect
+                              label="Worker target"
+                              repositories={props.repositories}
+                              value={threadDraft().repoId}
+                              onChange={(repoId) => updateNewThreadDraft(projectId, { repoId })}
+                            />
+                          </Show>
+                          <Show
+                            when={
+                              loaded() &&
+                              props.repositories.length > 0 &&
+                              threadDraft().repoId !== null
+                            }
+                          >
+                            <label class="flex items-center gap-1.5 text-[11px] text-zinc-300 select-none">
+                              <input
+                                type="checkbox"
+                                aria-label="Create Isolated Worktree"
+                                checked={threadDraft().createWorktree}
+                                onChange={(ev) =>
+                                  updateNewThreadDraft(projectId, {
+                                    createWorktree: ev.currentTarget.checked,
+                                  })
+                                }
+                                class="rounded border-zinc-700 bg-zinc-950 accent-emerald-500"
+                              />
+                              Isolated Git Worktree
+                            </label>
+                          </Show>
+                          <p class="text-[10.5px] leading-snug text-zinc-400">
+                            This creates a separate conversation without adding a task to the board.
+                          </p>
+                          <button
+                            type="submit"
+                            disabled={!workerInput(projectId)}
+                            class="w-full rounded bg-emerald-600 px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+                          >
+                            Add
+                          </button>
+                        </form>
+                      </Show>
+
+                      <section aria-label="Workers">
+                        <For each={activeWorkerIds()}>{threadRow}</For>
+                      </section>
+                      <Show when={isActive() && props.arenas.length}>
+                        <section aria-label="Arenas">
+                          <div class="ap-heading">Comparisons</div>
+                          <For each={openArenas()}>{arenaRow}</For>
+                          <Show when={pastArenas().length}>
+                            <details
+                              open={pastArenas().some(
+                                (arena) => arena.id === props.selectedArenaId,
+                              )}
+                            >
+                              <summary class="ap-heading">
+                                Past comparisons ({pastArenas().length})
+                              </summary>
+                              <For each={pastArenas()}>{arenaRow}</For>
+                            </details>
+                          </Show>
+                        </section>
+                      </Show>
+                      <Show when={remindedWorkerIds().length}>
+                        <section aria-label="Reminders">
+                          <div class="ap-heading">Reminders</div>
+                          <For each={remindedWorkerIds()}>{threadRow}</For>
+                        </section>
+                      </Show>
+                      <Show when={archivedWorkerIds().length}>
+                        <button
+                          type="button"
+                          class="ap-nav-row"
+                          aria-expanded={archivedOpen()}
+                          onClick={() =>
+                            setArchivedOpenByProject((prev) => ({
+                              ...prev,
+                              [projectId]: !archivedOpen(),
+                            }))
+                          }
+                        >
+                          <Icon name={ChevronDown} size={14} />
+                          Archived ({archivedWorkerIds().length})
+                        </button>
+                        <Show when={archivedOpen()}>
+                          <For each={archivedWorkerIds()}>{threadRow}</For>
+                        </Show>
+                      </Show>
+                    </div>
+                  );
+                };
 
                 return (
                   <section
                     data-project-node={projectId}
-                    data-drop-target={dropTarget() === projectId}
+                    data-drop-target={isDropTarget(projectId)}
                     {...dropZone(projectId)}
                     data-active-project={isActive() ? "true" : "false"}
                   >
@@ -1262,7 +1507,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                             aria-label={`Project actions for ${project()?.name ?? projectId}`}
                             title="Project actions"
                             aria-haspopup="menu"
-                            aria-expanded={menuOpen(projectId)}
+                            aria-expanded={isLibraryMenuOpen(`p:${projectId}`)}
                             disabled={!props.isConnected || props.movingChat}
                             onClick={(event) => {
                               const p = project();
@@ -1288,190 +1533,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                     </div>
 
                     <Show when={expanded()}>
-                      <div class="ap-threads">
-                        <For each={coordinatorIds()}>{threadRow}</For>
-                        <Show when={props.canEdit || chatIds().length}>
-                          <div class="ap-heading">
-                            <span>Chats</span>
-                            <Show when={props.canEdit}>
-                              <button
-                                type="button"
-                                class="ap-small"
-                                aria-label={`New chat in ${project()?.name ?? projectId}`}
-                                onClick={() => props.onNewChat(projectId)}
-                              >
-                                <Icon name={Plus} size={14} />
-                                Chat
-                              </button>
-                            </Show>
-                          </div>
-                          <For each={chatIds()}>{threadRow}</For>
-                        </Show>
-                        <div class="ap-heading">
-                          <span>
-                            Workers
-                            <Show when={activeWorkerIds().length > 0}>
-                              {" · "}
-                              <span data-worker-count="true">{activeWorkerIds().length}</span>
-                            </Show>
-                          </span>
-                          <Show when={isActive() && props.canEdit}>
-                            <button
-                              type="button"
-                              class="ap-small"
-                              aria-expanded={threadDraft().open}
-                              aria-label={threadDraft().open ? "Cancel new worker" : "New worker"}
-                              onClick={() => {
-                                updateNewThreadDraft(projectId, { open: !threadDraft().open });
-                                document.getElementById("new-worker-title")?.focus();
-                              }}
-                            >
-                              {threadDraft().open ? "Cancel" : "+ Thread"}
-                            </button>
-                          </Show>
-                        </div>
-                        <Show when={isActive() && threadDraft().open}>
-                          <form
-                            onSubmit={(ev) => handleCreateThread(projectId, ev)}
-                            class="mb-2 space-y-2 rounded-lg border border-zinc-800 bg-zinc-900/80 p-2"
-                          >
-                            <input
-                              type="text"
-                              id="new-worker-title"
-                              aria-label="Worker task title"
-                              placeholder="Worker task title"
-                              value={threadDraft().title}
-                              onInput={(ev) =>
-                                updateNewThreadDraft(projectId, { title: ev.currentTarget.value })
-                              }
-                              class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[12px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-500"
-                              required
-                            />
-                            <ModelPicker
-                              scope={projectId}
-                              history={props.modelHistory}
-                              value={{
-                                engine: threadDraft().engine,
-                                model: threadDraft().model || null,
-                                effort: threadDraft().effort || null,
-                              }}
-                              disabled={!props.isConnected || !props.canEdit}
-                              remembered={(engine) =>
-                                engine === threadDraft().engine
-                                  ? threadDraft()
-                                  : threadDraft().modelByEngine?.[engine]
-                              }
-                              onChoose={(next) =>
-                                updateNewThreadDraft(projectId, {
-                                  engine: next.engine,
-                                  model: next.model ?? "",
-                                  effort: next.effort ?? "",
-                                })
-                              }
-                            />
-                            <Show
-                              when={
-                                loaded() &&
-                                (props.repositories.length > 0 || !!threadDraft().repoId)
-                              }
-                              fallback={
-                                <p class="text-xs text-zinc-400">
-                                  {loaded()
-                                    ? "Private workspace · No Git"
-                                    : "Loading repositories…"}
-                                </p>
-                              }
-                            >
-                              <RepositorySelect
-                                label="Worker target"
-                                repositories={props.repositories}
-                                value={threadDraft().repoId}
-                                onChange={(repoId) => updateNewThreadDraft(projectId, { repoId })}
-                              />
-                            </Show>
-                            <Show
-                              when={
-                                loaded() &&
-                                props.repositories.length > 0 &&
-                                threadDraft().repoId !== null
-                              }
-                            >
-                              <label class="flex items-center gap-1.5 text-[11px] text-zinc-300 select-none">
-                                <input
-                                  type="checkbox"
-                                  aria-label="Create Isolated Worktree"
-                                  checked={threadDraft().createWorktree}
-                                  onChange={(ev) =>
-                                    updateNewThreadDraft(projectId, {
-                                      createWorktree: ev.currentTarget.checked,
-                                    })
-                                  }
-                                  class="rounded border-zinc-700 bg-zinc-950 accent-emerald-500"
-                                />
-                                Isolated Git Worktree
-                              </label>
-                            </Show>
-                            <p class="text-[10.5px] leading-snug text-zinc-400">
-                              This creates a separate conversation without adding a task to the
-                              board.
-                            </p>
-                            <button
-                              type="submit"
-                              disabled={!workerInput(projectId)}
-                              class="w-full rounded bg-emerald-600 px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
-                            >
-                              Add
-                            </button>
-                          </form>
-                        </Show>
-
-                        <section aria-label="Workers">
-                          <For each={activeWorkerIds()}>{threadRow}</For>
-                        </section>
-                        <Show when={isActive() && props.arenas.length}>
-                          <section aria-label="Arenas">
-                            <div class="ap-heading">Comparisons</div>
-                            <For each={openArenas()}>{arenaRow}</For>
-                            <Show when={pastArenas().length}>
-                              <details
-                                open={pastArenas().some(
-                                  (arena) => arena.id === props.selectedArenaId,
-                                )}
-                              >
-                                <summary class="ap-heading">
-                                  Past comparisons ({pastArenas().length})
-                                </summary>
-                                <For each={pastArenas()}>{arenaRow}</For>
-                              </details>
-                            </Show>
-                          </section>
-                        </Show>
-                        <Show when={remindedWorkerIds().length}>
-                          <section aria-label="Reminders">
-                            <div class="ap-heading">Reminders</div>
-                            <For each={remindedWorkerIds()}>{threadRow}</For>
-                          </section>
-                        </Show>
-                        <Show when={archivedWorkerIds().length}>
-                          <button
-                            type="button"
-                            class="ap-nav-row"
-                            aria-expanded={archivedOpen()}
-                            onClick={() =>
-                              setArchivedOpenByProject((prev) => ({
-                                ...prev,
-                                [projectId]: !archivedOpen(),
-                              }))
-                            }
-                          >
-                            <Icon name={ChevronDown} size={14} />
-                            Archived ({archivedWorkerIds().length})
-                          </button>
-                          <Show when={archivedOpen()}>
-                            <For each={archivedWorkerIds()}>{threadRow}</For>
-                          </Show>
-                        </Show>
-                      </div>
+                      <ExpandedProjectThreads />
                     </Show>
                   </section>
                 );
@@ -1589,142 +1651,51 @@ export function LeftSidebar(props: LeftSidebarProps) {
       </aside>
       <Show when={libraryView()} keyed>
         {(initial) => (
-          <LibraryDialog
-            initial={initial}
-            items={props.libraryItems}
-            projects={props.projects}
-            connected={props.isConnected && props.canEdit}
-            onManage={props.onManage}
-            onMove={props.onMoveChat}
-            onClose={() => setLibraryView(undefined)}
-          />
+          <Suspense>
+            <LibraryDialog
+              initial={initial}
+              items={props.libraryItems}
+              projects={props.projects}
+              connected={props.isConnected && props.canEdit}
+              onManage={props.onManage}
+              onMove={props.onMoveChat}
+              onClose={() => setLibraryView(undefined)}
+            />
+          </Suspense>
         )}
       </Show>
-      <dialog
-        ref={projectDialog}
-        class="ap-project-dialog ap-scroll"
-        aria-labelledby="new-project-title"
-      >
-        <form onSubmit={handleCreateProject} aria-busy={props.creatingProject}>
-          <div class="flex items-center gap-3">
-            <Icon name={FolderOpen} size={21} class="text-sky-300" />
-            <h2 id="new-project-title" class="text-lg font-semibold">
-              New project
-            </h2>
-            <button
-              type="button"
-              class="ap-icon ml-auto"
-              aria-label="Close new project"
-              onClick={() => projectDialog?.close()}
-            >
-              <Icon name={X} size={18} />
-            </button>
-          </div>
-          <fieldset disabled={props.creatingProject}>
-            <label for="repo-name">Project name</label>
-            <input
-              ref={projectNameInput}
-              id="repo-name"
-              type="text"
-              placeholder="What are you working on?"
-              value={projectName()}
-              onInput={(ev) => {
-                setProjectNameEdited(ev.currentTarget.value.trim().length > 0);
-                setProjectName(ev.currentTarget.value);
+      <Show when={newProjectDialog()} keyed>
+        {(dialogState) => (
+          <Suspense>
+            <NewProjectDialog
+              focusPath={dialogState.focusPath}
+              projectName={projectName()}
+              projectPath={projectPath()}
+              baseBranch={baseBranch()}
+              coordEngine={coordEngine()}
+              workerEngine={workerEngine()}
+              creatingProject={props.creatingProject}
+              projectCreateError={props.projectCreateError}
+              isConnected={props.isConnected}
+              canEdit={props.canEdit}
+              inferName={inferProjectNameFromPath}
+              onProjectNameInput={(value) => {
+                setProjectNameEdited(value.trim().length > 0);
+                setProjectName(value);
               }}
-            />
-            <label for="repo-path">
-              Local repository path <span class="font-normal text-zinc-400">(optional)</span>
-            </label>
-            <input
-              ref={projectPathInput}
-              type="text"
-              id="repo-path"
-              placeholder="/path/to/repository"
-              spellcheck={false}
-              autocomplete="off"
-              value={projectPath()}
-              aria-describedby="repo-path-help"
-              onInput={(ev) => {
-                const path = ev.currentTarget.value;
+              onProjectPathInput={(path) => {
                 setProjectPath(path);
                 if (!projectNameEdited()) setProjectName(inferProjectNameFromPath(path));
               }}
+              onBaseBranchInput={setBaseBranch}
+              onCoordEngineChange={setCoordEngine}
+              onWorkerEngineChange={setWorkerEngine}
+              onSubmit={handleCreateProject}
+              onClose={() => setNewProjectDialog(null)}
             />
-            <p id="repo-path-help">
-              Leave blank to start in a private workspace. You can connect repositories later in
-              Settings.
-            </p>
-            <details>
-              <summary>
-                <span>{projectPath().trim() ? "Engines and base branch" : "Engines"}</span>
-                <span class="ml-auto min-w-0 truncate text-xs text-zinc-400">
-                  {ENGINE_META[coordEngine()].shortLabel} / {ENGINE_META[workerEngine()].shortLabel}{" "}
-                  {projectPath().trim() && `· ${baseBranch() || "main"}`}
-                </span>
-                <Icon name={ChevronDown} size={15} />
-              </summary>
-              <div class="grid grid-cols-2 gap-3">
-                <div>
-                  <label for="new-project-coordinator-engine">Coordinator</label>
-                  <select
-                    id="new-project-coordinator-engine"
-                    value={coordEngine()}
-                    onChange={(ev) => setCoordEngine(ev.currentTarget.value as EngineId)}
-                  >
-                    <For each={ALL_ENGINE_IDS}>
-                      {(id) => <option value={id}>{ENGINE_META[id].label}</option>}
-                    </For>
-                  </select>
-                </div>
-                <div>
-                  <label for="new-project-worker-engine">Worker</label>
-                  <select
-                    id="new-project-worker-engine"
-                    value={workerEngine()}
-                    onChange={(ev) => setWorkerEngine(ev.currentTarget.value as EngineId)}
-                  >
-                    <For each={ALL_ENGINE_IDS}>
-                      {(id) => <option value={id}>{ENGINE_META[id].label}</option>}
-                    </For>
-                  </select>
-                </div>
-              </div>
-              <Show when={projectPath().trim()}>
-                <label for="new-project-branch">Base branch</label>
-                <input
-                  type="text"
-                  id="new-project-branch"
-                  placeholder="main"
-                  value={baseBranch()}
-                  onInput={(ev) => setBaseBranch(ev.currentTarget.value)}
-                />
-              </Show>
-            </details>
-          </fieldset>
-          <Show when={props.projectCreateError}>{(error) => <p role="alert">{error()}</p>}</Show>
-          <Show when={!props.isConnected}>
-            <p role="status">Waiting for connection…</p>
-          </Show>
-          <div class="mt-5 flex items-center justify-end gap-3">
-            <button type="button" class="ap-small" onClick={() => projectDialog?.close()}>
-              {props.creatingProject ? "Close" : "Cancel"}
-            </button>
-            <button
-              type="submit"
-              class="ap-primary"
-              disabled={
-                props.creatingProject ||
-                !props.isConnected ||
-                !props.canEdit ||
-                !(projectName().trim() || inferProjectNameFromPath(projectPath()))
-              }
-            >
-              {props.creatingProject ? "Creating…" : "Create Project"}
-            </button>
-          </div>
-        </form>
-      </dialog>
+          </Suspense>
+        )}
+      </Show>
     </>
   );
 }

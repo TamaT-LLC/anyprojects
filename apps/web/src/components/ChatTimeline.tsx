@@ -29,6 +29,7 @@ import {
 import {
   createEffect,
   createMemo,
+  createSelector,
   createSignal,
   For,
   lazy,
@@ -53,11 +54,11 @@ import type { CommandErrorNotice } from "../store.js";
 import { groupCompletedSteps } from "../timeline-groups.js";
 import { EngineBadge, ThreadStatusDot, ToolCallStatusBadge } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
+import { resolveEffectiveCircuitState } from "./inspector-helpers.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
 import { ModelPicker } from "./ModelPicker.js";
 import { NextAction, type ProjectActions, WorkSummary } from "./ProjectActivity.js";
 import { RepositorySelect, threadTarget } from "./RepositoryControls.js";
-import { resolveEffectiveCircuitState } from "./RightInspector.js";
 
 const CompareDialog = lazy(() =>
   import("./CompareDialog.js").then((m) => ({ default: m.CompareDialog })),
@@ -445,6 +446,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
       return item && item.kind !== "btwChip" && item.ordinal !== undefined && item.ordinal < start;
     });
   });
+  const isContextBoundary = createSelector(contextBoundary);
   const suggestions = createMemo(() =>
     props.newChat
       ? [
@@ -501,8 +503,14 @@ export function ChatTimeline(props: ChatTimelineProps) {
     }
   };
   const [target, setTarget] = createSignal<string | null>();
+  const hasDraftText = createMemo(() => draft().trim().length > 0);
+  const slashDraft = createMemo(() => {
+    if (isChat()) return "";
+    const text = draft();
+    return text.trimStart().startsWith("/") ? text : "";
+  });
   const draftRepository = createMemo(() =>
-    resolveDraftRepository(props.thread, props.repositories, target(), isChat() ? "" : draft()),
+    resolveDraftRepository(props.thread, props.repositories, target(), slashDraft()),
   );
   const [slashError, setSlashError] = createSignal<string | null>(null);
   const [localAppliedConfigByKey, setLocalAppliedConfigByKey] = createSignal<
@@ -577,7 +585,10 @@ export function ChatTimeline(props: ChatTimelineProps) {
     );
   });
 
-  const leadingSlashMatch = createMemo(() => (isChat() ? null : matchLeadingSlashCommand(draft())));
+  const leadingSlashMatch = createMemo(() => {
+    const text = slashDraft();
+    return text ? matchLeadingSlashCommand(text) : null;
+  });
   const exactSlashHint = createMemo(() =>
     leadingSlashMatch()?.isExact ? (leadingSlashMatch()?.hint ?? null) : null,
   );
@@ -585,9 +596,10 @@ export function ChatTimeline(props: ChatTimelineProps) {
     const m = leadingSlashMatch();
     return m && !m.isExact ? m.hint : null;
   });
-  const liveSlashValidationError = createMemo(() =>
-    isChat() ? null : getLiveSlashValidationError(draft()),
-  );
+  const liveSlashValidationError = createMemo(() => {
+    const text = slashDraft();
+    return text ? getLiveSlashValidationError(text) : null;
+  });
   const displayedSlashError = createMemo(() => slashError() ?? liveSlashValidationError());
 
   const composerModeSummary = createMemo<{
@@ -728,7 +740,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
         return;
       }
       case "prompt":
-        props.onSendPrompt(parsed.text);
+        props.onSendPrompt(text);
         break;
     }
 
@@ -1034,7 +1046,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                             </Switch>
                           )}
                         </Show>
-                        <Show when={itemId === contextBoundary()}>
+                        <Show when={isContextBoundary(itemId)}>
                           <p
                             role="note"
                             class="my-5 border-t border-zinc-700/70 pt-3 text-center text-xs leading-relaxed text-zinc-400"
@@ -1410,7 +1422,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                     !props.thread ||
                     !props.isConnected ||
                     !!submissionBlockedReason() ||
-                    !draft().trim()
+                    !hasDraftText()
                   }
                   onClick={submitPrompt}
                 >
@@ -1442,7 +1454,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
             </Suspense>
           </Show>
           <Show when={canControlThread() && welcome() && !isComposerBlocked()}>
-            <div class="ap-starters" classList={{ invisible: !!draft().trim() }}>
+            <div class="ap-starters" classList={{ invisible: hasDraftText() }}>
               <For each={suggestions()}>
                 {(starter) => (
                   <button

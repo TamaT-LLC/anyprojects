@@ -27,6 +27,7 @@ import {
   UnfoldVertical,
 } from "lucide";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
+import "../arena.css";
 import type { ObservePreviews, PreviewMode } from "../arena-preview.js";
 import { recordedChecks } from "../arena-preview.js";
 import {

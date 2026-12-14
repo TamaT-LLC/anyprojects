@@ -422,6 +422,29 @@ function cloneAuthContext(context: RemoteAuthContext | undefined): RemoteAuthCon
 
 const MAX_RETAINED_VIOLATIONS = 20;
 
+function areLibraryItemsEqual(a: readonly LibraryItem[], b: readonly LibraryItem[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const ai = a[i];
+    const bi = b[i];
+    if (!ai || !bi) return false;
+    if (
+      ai.projectId !== bi.projectId ||
+      ai.name !== bi.name ||
+      ai.target.kind !== bi.target.kind ||
+      (ai.target.kind === "chat" &&
+        bi.target.kind === "chat" &&
+        ai.target.threadId !== bi.target.threadId) ||
+      ai.library.status !== bi.library.status ||
+      ai.library.changedAt !== bi.library.changedAt ||
+      ai.library.version !== bi.library.version
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function pickDefaultThreadId(
   projectId: string,
   threads: Readonly<Record<string, Thread>>,
@@ -430,12 +453,18 @@ function pickDefaultThreadId(
   if (currentSelected && threads[currentSelected]?.projectId === projectId) {
     return currentSelected;
   }
-  const projectThreads = Object.values(threads).filter((t) => t.projectId === projectId);
-  const coordinator = projectThreads.find((t) => t.role === "coordinator");
-  if (coordinator) {
-    return coordinator.id;
+  let firstThreadId: string | null = null;
+  for (const id in threads) {
+    const thread = threads[id];
+    if (!thread || thread.projectId !== projectId) continue;
+    if (thread.role === "coordinator") {
+      return thread.id;
+    }
+    if (firstThreadId === null) {
+      firstThreadId = thread.id;
+    }
   }
-  return projectThreads[0]?.id ?? null;
+  return firstThreadId;
 }
 
 function createInitialState(): WorkspaceStoreState {
@@ -518,23 +547,44 @@ export function createWorkspaceStore(
 
   const now = env.now ?? (() => Date.now());
   let trashExpiryTimer: ReturnType<typeof globalThis.setTimeout> | undefined;
+  let scheduledTrashExpiryAt: number | null = null;
 
   function replaceLibraryItems(items: readonly LibraryItem[]): void {
-    globalThis.clearTimeout(trashExpiryTimer);
     const current = now();
-    const visible = items.filter((item) => !isTrashExpired(item.library, current));
-    setState("libraryItems", visible);
+    const visible: LibraryItem[] = [];
     let nextExpiry = Number.POSITIVE_INFINITY;
-    for (const { library } of visible) {
-      if (library.status === "trashed")
-        nextExpiry = Math.min(nextExpiry, library.changedAt + TRASH_RETENTION_MS);
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (!item || isTrashExpired(item.library, current)) continue;
+      visible.push(item);
+      if (item.library.status === "trashed") {
+        const expiry = item.library.changedAt + TRASH_RETENTION_MS;
+        if (expiry < nextExpiry) nextExpiry = expiry;
+      }
     }
-    if (!Number.isFinite(nextExpiry)) return;
+    if (!areLibraryItemsEqual(state.libraryItems, visible)) {
+      setState("libraryItems", visible);
+    }
+    if (!Number.isFinite(nextExpiry)) {
+      if (trashExpiryTimer !== undefined) {
+        globalThis.clearTimeout(trashExpiryTimer);
+        trashExpiryTimer = undefined;
+      }
+      scheduledTrashExpiryAt = null;
+      return;
+    }
+    const delay = Math.min(nextExpiry - current, 2_147_483_647);
+    if (trashExpiryTimer !== undefined && scheduledTrashExpiryAt === nextExpiry && delay > 0) {
+      return;
+    }
+    globalThis.clearTimeout(trashExpiryTimer);
+    scheduledTrashExpiryAt = nextExpiry;
     // 30 日はタイマーの最大遅延を超える。期限までは分割し、復元可否はサーバーも検証する。
-    trashExpiryTimer = globalThis.setTimeout(
-      () => replaceLibraryItems(visible),
-      Math.min(nextExpiry - current, 2_147_483_647),
-    );
+    trashExpiryTimer = globalThis.setTimeout(() => {
+      trashExpiryTimer = undefined;
+      scheduledTrashExpiryAt = null;
+      replaceLibraryItems(state.libraryItems);
+    }, delay);
     if (typeof trashExpiryTimer === "object") trashExpiryTimer.unref?.();
   }
 
@@ -626,8 +676,9 @@ export function createWorkspaceStore(
     permissions: Readonly<Record<string, Permission>>,
   ): number {
     let count = 0;
-    for (const perm of Object.values(permissions)) {
-      if (perm.threadId === threadId && perm.status === "pending") {
+    for (const id in permissions) {
+      const perm = permissions[id];
+      if (perm && perm.threadId === threadId && perm.status === "pending") {
         count += 1;
       }
     }
@@ -764,15 +815,33 @@ export function createWorkspaceStore(
     repositories: readonly ProjectRepository[],
     threads: Readonly<Record<string, Thread>>,
   ): void {
-    const previousPrimary = Object.values(state.repositories).find(
-      (r) => r.projectId === projectId && r.isPrimary,
-    )?.id;
-    const primary = repositories.find((r) => r.projectId === projectId && r.isPrimary)?.id;
-    const connected = new Set(
-      repositories.filter((r) => r.projectId === projectId).map((r) => r.id),
-    );
-    for (const thread of Object.values(threads)) {
-      if (thread.projectId !== projectId) continue;
+    if (
+      Object.keys(state.diffs).length === 0 &&
+      Object.keys(state.diffLoading).length === 0 &&
+      Object.keys(state.diffError).length === 0
+    ) {
+      return;
+    }
+    let previousPrimary: string | undefined;
+    for (const id in state.repositories) {
+      const repo = state.repositories[id];
+      if (repo && repo.projectId === projectId && repo.isPrimary) {
+        previousPrimary = repo.id;
+        break;
+      }
+    }
+    let primary: string | undefined;
+    const connected = new Set<string>();
+    for (let i = 0; i < repositories.length; i += 1) {
+      const repo = repositories[i];
+      if (!repo || repo.projectId !== projectId) continue;
+      connected.add(repo.id);
+      if (repo.isPrimary) primary = repo.id;
+    }
+    const toInvalidate: string[] = [];
+    for (const id in threads) {
+      const thread = threads[id];
+      if (!thread || thread.projectId !== projectId) continue;
       const target = thread.role === "coordinator" ? primary : thread.repoId;
       const cached = state.diffs[thread.id];
       const changed =
@@ -780,14 +849,28 @@ export function createWorkspaceStore(
         (target && !connected.has(target)) ||
         (cached && cached.repoId !== target);
       if (!changed) continue;
-      setState(
-        "diffs",
-        produce((draft) => {
-          delete draft[thread.id];
-        }),
-      );
-      setState("diffLoading", thread.id, false);
-      setState("diffError", thread.id, null);
+      if (
+        cached !== undefined ||
+        state.diffLoading[thread.id] ||
+        (state.diffError[thread.id] !== null && state.diffError[thread.id] !== undefined)
+      ) {
+        toInvalidate.push(thread.id);
+      }
+    }
+    if (toInvalidate.length === 0) return;
+    setState(
+      "diffs",
+      produce((draft) => {
+        for (const tid of toInvalidate) {
+          delete draft[tid];
+        }
+      }),
+    );
+    for (const tid of toInvalidate) {
+      if (state.diffLoading[tid]) setState("diffLoading", tid, false);
+      if (state.diffError[tid] !== null && state.diffError[tid] !== undefined) {
+        setState("diffError", tid, null);
+      }
     }
   }
 
@@ -1622,18 +1705,36 @@ export function createWorkspaceStore(
   ): void {
     batch(() => {
       if (libraryItems !== undefined) {
-        setState("projects", reconcile(Object.fromEntries((projects ?? []).map((p) => [p.id, p]))));
-        setState("threadSummaries", reconcile(Object.fromEntries(summaries.map((t) => [t.id, t]))));
+        const nextProjects: Record<string, Project> = {};
+        if (projects) {
+          for (let i = 0; i < projects.length; i += 1) {
+            const p = projects[i];
+            if (p) nextProjects[p.id] = p;
+          }
+        }
+        const nextSummaries: Record<string, ProjectThreadSummary> = {};
+        for (let i = 0; i < summaries.length; i += 1) {
+          const t = summaries[i];
+          if (t) nextSummaries[t.id] = t;
+        }
+        if ((projects && projects.length > 0) || Object.keys(state.projects).length > 0) {
+          setState("projects", reconcile(nextProjects));
+        }
+        if (summaries.length > 0 || Object.keys(state.threadSummaries).length > 0) {
+          setState("threadSummaries", reconcile(nextSummaries));
+        }
         replaceLibraryItems(libraryItems);
         return;
       }
       if (projects) {
-        for (const project of projects) {
-          setState("projects", project.id, reconcile(project, { merge: true }));
+        for (let i = 0; i < projects.length; i += 1) {
+          const project = projects[i];
+          if (project) setState("projects", project.id, reconcile(project, { merge: true }));
         }
       }
-      for (const summary of summaries) {
-        setState("threadSummaries", summary.id, reconcile(summary, { merge: true }));
+      for (let i = 0; i < summaries.length; i += 1) {
+        const summary = summaries[i];
+        if (summary) setState("threadSummaries", summary.id, reconcile(summary, { merge: true }));
       }
     });
   }
@@ -1754,6 +1855,8 @@ export function createWorkspaceStore(
     clearHiddenBuffer();
     clearCircuitCooldownTimer();
     globalThis.clearTimeout(trashExpiryTimer);
+    trashExpiryTimer = undefined;
+    scheduledTrashExpiryAt = null;
     timelineSetsByThread.clear();
   }
 

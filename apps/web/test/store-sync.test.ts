@@ -1,9 +1,11 @@
-import type {
-  MessageItem,
-  Permission,
-  Project,
-  Thread,
-  WorkspaceProjectionSnapshot,
+import {
+  type LibraryItem,
+  type MessageItem,
+  type Permission,
+  type Project,
+  type Thread,
+  TRASH_RETENTION_MS,
+  type WorkspaceProjectionSnapshot,
 } from "@anyprojects/contracts";
 import { describe, expect, it, vi } from "vitest";
 import { createWorkspaceStore } from "../src/store.js";
@@ -591,5 +593,46 @@ describe("Workspace SolidJS Store Sync Invariants", () => {
     });
 
     expect(store.state.permissions["perm-1"]?.status).toBe("approved");
+    store.dispose();
+  });
+
+  it("skips reactive libraryItems writes and timer churn when threadSummaries repeat unchanged library items, while still expiring trash on time", () => {
+    vi.useFakeTimers();
+    let clock = 1_000_000;
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    try {
+      const store = createWorkspaceStore(
+        { resubscribe: vi.fn(), requestBody: vi.fn() },
+        { now: () => clock },
+      );
+      const item: LibraryItem = {
+        target: { kind: "chat", threadId: "chat-trashed" },
+        projectId: "@chats",
+        name: "Old chat",
+        library: { status: "trashed", changedAt: clock - TRASH_RETENTION_MS + 5_000, version: 1 },
+      };
+
+      const initialTimers = setTimeoutSpy.mock.calls.length;
+      store.applyThreadSummaries([], [], [item]);
+      const firstLibraryRef = store.state.libraryItems;
+      expect(firstLibraryRef).toHaveLength(1);
+      expect(setTimeoutSpy.mock.calls.length).toBe(initialTimers + 1);
+
+      // Repeating an identical libraryItems payload must preserve reference identity and not reschedule the timer
+      store.applyThreadSummaries([], [], [{ ...item, library: { ...item.library } }]);
+      expect(store.state.libraryItems).toBe(firstLibraryRef);
+      expect(setTimeoutSpy.mock.calls.length).toBe(initialTimers + 1);
+
+      // Advancing past retention expires the trashed item cleanly
+      clock += 5_001;
+      vi.advanceTimersByTime(5_001);
+      expect(store.state.libraryItems).toHaveLength(0);
+      expect(store.state.libraryItems).not.toBe(firstLibraryRef);
+
+      store.dispose();
+    } finally {
+      setTimeoutSpy.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });

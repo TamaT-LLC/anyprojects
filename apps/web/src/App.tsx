@@ -5,6 +5,7 @@ import {
   type EngineId,
   newConversation,
   type PermissionDecision,
+  type ProjectRepository,
   type SharedContextDocName,
   type SharedContextEntryDocName,
   type SharedContextSection,
@@ -33,6 +34,7 @@ import {
   type ForkSlashSubmitInput,
   type SwitchEngineInput,
 } from "./components/ChatTimeline.js";
+import { chatDraftKey, type MovableChat } from "./components/chat-move.js";
 import {
   buildPullRequestDraftKey,
   type CreatePullRequestFormInput,
@@ -46,7 +48,6 @@ import {
   LeftSidebar,
   type ProjectCreateResetSignal,
 } from "./components/LeftSidebar.js";
-import { chatDraftKey, type MovableChat, MoveChatDialog } from "./components/MoveChatDialog.js";
 import type { IssueDeviceTokenFormInput } from "./components/RemoteAccessPanel.js";
 import type { ChangeRepository } from "./components/RepositoryControls.js";
 import {
@@ -96,9 +97,40 @@ import { createWorkspaceWsClient, type WorkspaceWsClient } from "./ws-client.js"
 const ArenaSplitView = lazy(() =>
   import("./components/ArenaSplitView.js").then((m) => ({ default: m.ArenaSplitView })),
 );
+const MoveChatDialog = lazy(() =>
+  import("./components/MoveChatDialog.js").then((m) => ({ default: m.MoveChatDialog })),
+);
 const RemotePairingGate = lazy(() =>
   import("./components/RemotePairingGate.js").then((m) => ({ default: m.RemotePairingGate })),
 );
+
+const EMPTY_REPOSITORIES: readonly ProjectRepository[] = [];
+
+function arePersistedUiSnapshotsEqual(
+  a: PersistedUiSessionState | null,
+  b: PersistedUiSessionState,
+): boolean {
+  if (!a) return false;
+  return (
+    a.selectedProjectId === b.selectedProjectId &&
+    a.selectedThreadId === b.selectedThreadId &&
+    a.rightTab === b.rightTab &&
+    a.selectedContextDoc === b.selectedContextDoc &&
+    a.taskViewMode === b.taskViewMode &&
+    a.taskShowCancelled === b.taskShowCancelled &&
+    a.draftsByThread === b.draftsByThread &&
+    a.chatOptions === b.chatOptions &&
+    a.recentModels === b.recentModels &&
+    a.goalDraftsByProject === b.goalDraftsByProject &&
+    a.prDraftsByKey === b.prDraftsByKey &&
+    a.archNewByProject === b.archNewByProject &&
+    a.archEditByProject === b.archEditByProject &&
+    a.entryDraftsByKey === b.entryDraftsByKey &&
+    a.setupScriptDraftsByProject === b.setupScriptDraftsByProject &&
+    a.modelDraftsByKey === b.modelDraftsByKey &&
+    a.appliedConfigByKey === b.appliedConfigByKey
+  );
+}
 
 function areStringSetsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
   if (a === b) return true;
@@ -221,8 +253,13 @@ export function App() {
   const [chatOptions, setChatOptions] = createSignal<Record<string, SwitchEngineInput>>(
     initialSession.chatOptions ?? {},
   );
-  createEffect(() =>
-    saveDesktopModelPreferences({ chatOptions: chatOptions(), recentModels: recentModels() }),
+  createEffect(
+    on(
+      [chatOptions, recentModels],
+      ([options, recent]) =>
+        saveDesktopModelPreferences({ chatOptions: options, recentModels: recent }),
+      { defer: true },
+    ),
   );
   const [startingComparison, setStartingComparison] = createSignal(false);
   type PendingDraftSettlement =
@@ -840,6 +877,7 @@ export function App() {
   // Persist active UI location and unsaved drafts across same-tab reloads.
   // Coalesce bursty typing/tab updates onto one rAF while flushing synchronously on unload/hide.
   let pendingPersistState: PersistedUiSessionState | null = null;
+  let lastSavedPersistState: PersistedUiSessionState | null = null;
   let persistRafId: number | null = null;
   const flushPersistedUiSession = () => {
     if (persistRafId !== null && typeof cancelAnimationFrame === "function") {
@@ -849,6 +887,10 @@ export function App() {
     if (pendingPersistState !== null) {
       const toSave = pendingPersistState;
       pendingPersistState = null;
+      if (arePersistedUiSnapshotsEqual(lastSavedPersistState, toSave)) {
+        return;
+      }
+      lastSavedPersistState = toSave;
       savePersistedUiSession(toSave);
     }
   };
@@ -966,14 +1008,26 @@ export function App() {
       .join(","),
   );
 
-  const repositories = createMemo(() =>
-    Object.values(store.state.repositories)
-      .filter((repo) => repo.projectId === store.state.projectId)
-      .sort(
+  const repositories = createMemo<readonly ProjectRepository[]>(() => {
+    const pid = store.state.projectId;
+    if (!pid || pid === CHAT_SCOPE) return EMPTY_REPOSITORIES;
+    const matched: ProjectRepository[] = [];
+    for (const id in store.state.repositories) {
+      const repo = store.state.repositories[id];
+      if (repo && repo.projectId === pid) matched.push(repo);
+    }
+    if (matched.length === 0) return EMPTY_REPOSITORIES;
+    if (matched.length > 1) {
+      matched.sort(
         (a, b) => Number(b.isPrimary) - Number(a.isPrimary) || a.rootPath.localeCompare(b.rootPath),
-      ),
-  );
-  const primaryRepository = createMemo(() => repositories().find((r) => r.isPrimary));
+      );
+    }
+    return matched;
+  });
+  const primaryRepository = createMemo(() => {
+    const first = repositories()[0];
+    return first?.isPrimary ? first : undefined;
+  });
   const reviewRepository = createMemo(() => {
     const thread = reviewThread();
     if (!thread || thread.role === "coordinator") return primaryRepository();
@@ -1004,10 +1058,11 @@ export function App() {
   });
 
   // 空の入力欄だけを表す。最初の送信までストアやサーバーに Thread を作らない。
+  const activeChatOption = createMemo(() => chatOptions()[store.state.projectId]);
   const composerThread = createMemo(() => {
     if (!store.state.composingChat) return selectedThread();
     const projectId = store.state.projectId;
-    const options = chatOptions()[projectId];
+    const options = activeChatOption();
     return {
       ...newConversation(
         {
@@ -1022,6 +1077,16 @@ export function App() {
       preferredModel: options?.model ?? null,
       preferredEffort: options?.effort ?? null,
     };
+  });
+  const isSwitchingModel = createMemo(() => {
+    const tid = composerThread()?.id;
+    if (!tid) return false;
+    const pending = store.state.pendingCommands;
+    for (const key in pending) {
+      const entry = pending[key];
+      if (entry?.type === "SwitchEngine" && entry.threadId === tid) return true;
+    }
+    return false;
   });
   const selectedWorktree = createMemo(() => {
     const tid = store.state.selectedThreadId;
@@ -1881,17 +1946,19 @@ export function App() {
         </Show>
         <Show when={moveSource()} keyed>
           {(source) => (
-            <MoveChatDialog
-              source={source}
-              projects={projectsList()}
-              busy={movingChat()}
-              error={moveError()}
-              connected={isConnected()}
-              onClose={() => {
-                if (!movingChat()) setMoveSource(undefined);
-              }}
-              onMove={(dest) => moveChat(source, dest)}
-            />
+            <Suspense>
+              <MoveChatDialog
+                source={source}
+                projects={projectsList()}
+                busy={movingChat()}
+                error={moveError()}
+                connected={isConnected()}
+                onClose={() => {
+                  if (!movingChat()) setMoveSource(undefined);
+                }}
+                onMove={(dest) => moveChat(source, dest)}
+              />
+            </Suspense>
           )}
         </Show>
         <LeftSidebar
@@ -1998,10 +2065,7 @@ export function App() {
             fallback={
               <ChatTimeline
                 modelHistory={modelHistory}
-                switchingModel={Object.values(store.state.pendingCommands).some(
-                  (entry) =>
-                    entry.type === "SwitchEngine" && entry.threadId === composerThread()?.id,
-                )}
+                switchingModel={isSwitchingModel()}
                 activity={activity()}
                 onOpenPanel={openPanel}
                 onSelectArena={handleSelectArena}

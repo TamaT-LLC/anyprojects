@@ -61,6 +61,7 @@ export function ProviderIcon(props: { engine: EngineId; size?: number }) {
         src={ENGINE_META[props.engine].icon}
         width={props.size ?? 16}
         height={props.size ?? 16}
+        decoding="async"
         class="select-none"
         classList={{ "scale-200": props.engine === "codex" }}
         alt=""

@@ -3,6 +3,7 @@ import { ArrowLeft, Check, ChevronDown, Clock3, Gauge, Pencil, Search, X } from 
 import {
   createEffect,
   createMemo,
+  createSelector,
   createSignal,
   createUniqueId,
   For,
@@ -40,6 +41,22 @@ interface PickerProps {
   onDraft?: (engine: EngineId, value: string | null) => void;
 }
 
+const EMPTY_MODEL_ROWS: readonly ModelRow[] = [];
+const MAX_CACHED_LABELS = 256;
+const EMBEDDED_EFFORT_LABEL_RE = /\s+\((none|low|medium|high|xhigh|max)\)$/i;
+
+function isCoarsePointer(): boolean {
+  return typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches;
+}
+
+function modelRowKey(engine: EngineId, id: string | null): string {
+  return id === null ? `${engine}:0` : `${engine}:1:${id}`;
+}
+
+function areModelChoicesEqual(a: ModelChoice, b: ModelChoice): boolean {
+  return a.engine === b.engine && a.model === b.model && a.effort === b.effort;
+}
+
 function PickerDialog(props: {
   anchor: HTMLButtonElement;
   title: string;
@@ -68,7 +85,7 @@ function PickerDialog(props: {
       );
     };
     // タッチ操作では検索をタップしてからキーボードを表示する。
-    const touch = window.matchMedia("(pointer: coarse)").matches;
+    const touch = isCoarsePointer();
     const focus =
       (touch && dialog.querySelector<HTMLElement>("[aria-pressed=true]")) ||
       dialog.querySelector<HTMLElement>("[data-initial]");
@@ -121,66 +138,82 @@ export function ModelPicker(props: PickerProps) {
   const [query, setQuery] = createSignal("");
   const [custom, setCustom] = createSignal<string | null>(null);
   const [highlight, setHighlight] = createSignal<string>();
-  const rowKey = (row: ModelRow) => JSON.stringify([row.engine, row.id]);
+  const rowKey = (row: ModelRow) => modelRowKey(row.engine, row.id);
   const [catalog, setCatalog] = createSignal<ModelCatalog>({});
   const [pending, setPending] = createSignal<EngineId[]>([]);
   const requested = new Set<EngineId>();
-  const loading = () => (query().trim() ? pending().length > 0 : pending().includes(engine()));
+  const hasQuery = createMemo(() => query().trim().length > 0);
+  const loading = () => (hasQuery() ? pending().length > 0 : pending().includes(engine()));
   const threadId = createMemo(() => props.threadId);
   const scope = createMemo(() => props.scope);
   let trigger!: HTMLButtonElement;
   let effortButton!: HTMLButtonElement;
   let search: HTMLInputElement | undefined;
   let request = 0;
-  const current = () => props.value;
+  const current = createMemo(() => props.value, undefined, { equals: areModelChoicesEqual });
   // 会話を移ったら候補一覧は破棄し、選択したモデルの表示名だけを再利用する。
   const labels = new Map<string, string>();
-  const labelKey = () => JSON.stringify([current().engine, current().model]);
+  const labelKey = () => modelRowKey(current().engine, current().model);
   const selectedLabel = createMemo(() => {
-    const item = choicesFor(catalog(), current().engine).find((m) => m.id === current().model);
-    return item?.label ?? labels.get(labelKey()) ?? current().model;
+    const cur = current();
+    const item = choicesFor(catalog(), cur.engine).find((m) => m.id === cur.model);
+    return item?.label ?? labels.get(modelRowKey(cur.engine, cur.model)) ?? cur.model;
   });
   createEffect(() => {
     const value = selectedLabel();
-    if (value && value !== current().model) labels.set(labelKey(), value);
+    const cur = current();
+    if (value && value !== cur.model) {
+      const key = labelKey();
+      if (!labels.has(key) && labels.size >= MAX_CACHED_LABELS) {
+        const oldest = labels.keys().next().value;
+        if (oldest !== undefined) labels.delete(oldest);
+      }
+      labels.set(key, value);
+    }
   });
   const variants = createMemo(() => variantsFor(catalog(), current()));
-  const variant = () => variants().find((v) => v.model.id === current().model);
-  const embedded = () =>
-    variant()?.effort ??
-    (!current().effort ? modelVariant(current().engine, current().model)?.effort : undefined);
+  const embedded = createMemo(() => {
+    const cur = current();
+    const matched = variants().find((v) => v.model.id === cur.model);
+    if (matched) return matched.effort;
+    return !cur.effort ? modelVariant(cur.engine, cur.model)?.effort : undefined;
+  });
   const effort = () => embedded() ?? current().effort;
-  const name = () =>
-    embedded()
-      ? selectedLabel()?.replace(/\s+\((none|low|medium|high|xhigh|max)\)$/i, "")
-      : selectedLabel();
+  const name = createMemo(() => {
+    const labelText = selectedLabel();
+    return embedded() ? labelText?.replace(EMBEDDED_EFFORT_LABEL_RE, "") : labelText;
+  });
   const label = () => `${ENGINE_META[current().engine].label} · ${name() ?? "Default"}`;
-  const rows = createMemo(() =>
-    modelRows(
+  const rows = createMemo<readonly ModelRow[]>(() => {
+    if (menu() !== "model") return EMPTY_MODEL_ROWS;
+    const activeEngine = engine();
+    return modelRows(
       catalog(),
-      engine(),
+      activeEngine,
       query(),
       current(),
       props.history.recent,
-      props.remembered(engine())?.model,
-    ),
-  );
-  const index = createMemo(() => {
-    const active = highlight();
-    if (active) {
-      const i = rows().findIndex((row) => rowKey(row) === active);
-      if (i >= 0) return i;
-    }
-    if (query().trim()) return 0;
-    return Math.max(
-      0,
-      rows().findIndex(
-        (row) =>
-          row.engine === engine() &&
-          row.id === (engine() === current().engine ? current().model : null),
-      ),
+      props.remembered(activeEngine)?.model,
     );
   });
+  const index = createMemo(() => {
+    if (menu() !== "model") return 0;
+    const list = rows();
+    const active = highlight();
+    if (active) {
+      const i = list.findIndex((row) => rowKey(row) === active);
+      if (i >= 0) return i;
+    }
+    if (hasQuery()) return 0;
+    const activeEngine = engine();
+    const cur = current();
+    const targetModel = activeEngine === cur.engine ? cur.model : null;
+    return Math.max(
+      0,
+      list.findIndex((row) => row.engine === activeEngine && row.id === targetModel),
+    );
+  });
+  const isHighlightedIndex = createSelector(index);
   const levels = createMemo(() => {
     if (embedded()) return variants().map((item) => item.effort);
     const offered = effortsFor(catalog(), current().engine, current().model);
@@ -438,13 +471,13 @@ export function ModelPicker(props: PickerProps) {
                 {(item) => (
                   <button
                     type="button"
-                    aria-pressed={!query().trim() && engine() === item}
+                    aria-pressed={!hasQuery() && engine() === item}
                     data-provider={item}
                     onClick={() => {
                       setEngine(item);
                       load(item);
                       updateSearch("");
-                      if (!window.matchMedia("(pointer: coarse)").matches) search?.focus();
+                      if (!isCoarsePointer()) search?.focus();
                     }}
                   >
                     <ProviderIcon engine={item} />
@@ -475,8 +508,8 @@ export function ModelPicker(props: PickerProps) {
                     tabIndex={-1}
                     id={`${id}-${i()}`}
                     aria-selected={selected(row)}
-                    data-recent={row.recent && !query().trim() ? "" : undefined}
-                    data-active={i() === index()}
+                    data-recent={row.recent && !hasQuery() ? "" : undefined}
+                    data-active={isHighlightedIndex(i())}
                     data-engine={row.engine}
                     data-model={row.id ?? ""}
                     title={row.id ?? row.label}
@@ -486,11 +519,11 @@ export function ModelPicker(props: PickerProps) {
                     onClick={() => select(row)}
                     class="ap-model-row"
                   >
-                    <Show when={row.recent || query().trim()}>
+                    <Show when={row.recent || hasQuery()}>
                       <ProviderIcon engine={row.engine} />
                     </Show>
                     <span class="truncate">{row.label}</span>
-                    <Show when={row.recent || query().trim()}>
+                    <Show when={row.recent || hasQuery()}>
                       <small>
                         <Show when={row.recent}>
                           <Icon name={Clock3} size={13} aria-label="Recent" />
@@ -508,7 +541,7 @@ export function ModelPicker(props: PickerProps) {
             <Show
               when={
                 rows().length &&
-                (loading() || (!query().trim() && !choicesFor(catalog(), engine()).length))
+                (loading() || (!hasQuery() && !choicesFor(catalog(), engine()).length))
               }
             >
               <p role="status" class="ap-model-note">

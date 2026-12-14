@@ -5,6 +5,7 @@ import {
   isModelCatalog,
   modelChoice,
   modelRows,
+  modelVariant,
   rememberModel,
   variantsFor,
 } from "../src/model-options.js";
@@ -129,5 +130,63 @@ describe("モデル選択", () => {
     expect(isModelCatalog({ other: { models: [] } })).toBe(false);
     expect(isModelCatalog({ codex: { models: [null] } })).toBe(false);
     expect(isModelCatalog({ codex: { models: [], efforts: [null] } })).toBe(false);
+  });
+  it("検索の完全一致優先、共有ModelOptionオブジェクトのエンジン分離、variant境界を正しく扱う", () => {
+    const sharedOption = { id: "gpt-5.4", label: "GPT-5.4" };
+    const sharedCatalog = {
+      codex: {
+        models: [{ id: "gpt-5.4-mini", label: "GPT-5.4 Mini" }, sharedOption],
+      },
+      grok: { models: [sharedOption] },
+      antigravity: {
+        models: [
+          { id: "gemini-max", label: "Gemini (Max)" },
+          { id: "gemini-none", label: "Gemini (None)" },
+          { id: "gemini-xhigh", label: "Gemini (Extra high)" },
+          { id: "gemini-low", label: "Gemini (Low)" },
+        ],
+      },
+    };
+
+    // Exact match promoted ahead of prefix matches, preserving relative order across engines
+    expect(
+      modelRows(sharedCatalog, "claude", "gpt-5.4", selected, []).map((r) => [r.engine, r.id]),
+    ).toEqual([
+      ["codex", "gpt-5.4"],
+      ["grok", "gpt-5.4"],
+      ["codex", "gpt-5.4-mini"],
+    ]);
+    // Repeated searches against the same ModelOption object keep engine-specific matching intact
+    expect(
+      modelRows(sharedCatalog, "claude", "grok gpt54", selected, []).map((r) => r.engine),
+    ).toEqual(["grok"]);
+    expect(
+      modelRows(sharedCatalog, "claude", "codex gpt54", selected, []).map((r) => r.engine),
+    ).toEqual(["codex", "codex"]);
+
+    // variantsFor sorts in canonical effort order (none -> low -> medium -> high -> xhigh -> max)
+    expect(
+      variantsFor(sharedCatalog, { engine: "antigravity", model: "gemini-low", effort: null }).map(
+        (v) => v.effort,
+      ),
+    ).toEqual(["none", "low", "xhigh", "max"]);
+    // Missing exact model returns empty
+    expect(
+      variantsFor(sharedCatalog, { engine: "antigravity", model: "gemini-high", effort: null }),
+    ).toEqual([]);
+
+    // modelVariant boundary cases
+    expect(modelVariant("antigravity", "-high")).toBeUndefined();
+    expect(modelVariant("antigravity", "a\nb-high")).toBeUndefined();
+    expect(modelVariant("antigravity", "a-b-xhigh")).toEqual({ base: "a-b", effort: "xhigh" });
+    expect(modelVariant("codex", "a-b-xhigh")).toBeUndefined();
+
+    // rememberModel caps at 6 entries and deduplicates variant bases
+    let history = rememberModel([], { engine: "codex", model: "m-1", effort: null });
+    for (let i = 2; i <= 8; i += 1) {
+      history = rememberModel(history, { engine: "codex", model: `m-${i}`, effort: null });
+    }
+    expect(history).toHaveLength(6);
+    expect(history.map((h) => h.model)).toEqual(["m-8", "m-7", "m-6", "m-5", "m-4", "m-3"]);
   });
 });
