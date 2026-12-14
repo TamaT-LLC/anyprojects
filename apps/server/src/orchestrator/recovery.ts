@@ -249,27 +249,32 @@ export async function runStartupRecovery(
   stepsExecuted.push("3_cleanup_git_locks");
   // 非表示中は登録だけを残し、起動のたびに Git のロックや作業ツリーを操作しない。
   const repos = deps.mainDb.listActiveProjectRepositories();
-  const worktrees = deps.mainDb.listThreadWorktrees();
-  const worktreesByRepo = new Map<string, string[]>();
-  for (const wt of worktrees) {
-    const list = worktreesByRepo.get(wt.repoId) ?? [];
-    list.push(wt.worktreePath);
-    worktreesByRepo.set(wt.repoId, list);
-  }
-
   const prunedRepoIds: string[] = [];
   const removedStaleLockPaths: string[] = [];
-  for (const repo of repos) {
-    const managedPaths = worktreesByRepo.get(repo.id) ?? [];
-    const cleanupRes = await gitService.cleanupStaleLocks({
-      repoId: repo.id,
-      repoPath: repo.rootPath,
-      managedWorktreePaths: managedPaths,
-    });
-    if (cleanupRes.pruned) {
-      prunedRepoIds.push(repo.id);
+  if (repos.length > 0) {
+    const worktrees = deps.mainDb.listThreadWorktrees();
+    const worktreesByRepo = new Map<string, string[]>();
+    for (const wt of worktrees) {
+      let list = worktreesByRepo.get(wt.repoId);
+      if (!list) {
+        list = [];
+        worktreesByRepo.set(wt.repoId, list);
+      }
+      list.push(wt.worktreePath);
     }
-    removedStaleLockPaths.push(...cleanupRes.removedLockPaths);
+
+    for (const repo of repos) {
+      const managedPaths = worktreesByRepo.get(repo.id) ?? [];
+      const cleanupRes = await gitService.cleanupStaleLocks({
+        repoId: repo.id,
+        repoPath: repo.rootPath,
+        managedWorktreePaths: managedPaths,
+      });
+      if (cleanupRes.pruned) {
+        prunedRepoIds.push(repo.id);
+      }
+      removedStaleLockPaths.push(...cleanupRes.removedLockPaths);
+    }
   }
 
   // Step 4: Interrupt dispatched/streaming turns (NEVER re-send) & promote journal.db rows

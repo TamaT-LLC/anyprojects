@@ -8,16 +8,24 @@ export const DEFAULT_BTW_MAX_CONTEXT_CHARS = 24_000;
 
 export const INTERRUPTED_TURN_PREAMBLE =
   "Previous turn was interrupted; verify git status before continuing.";
+const INTERRUPTED_WORKSPACE_PREAMBLE =
+  "Previous turn was interrupted; check workspace files before continuing.";
+const REHYDRATION_WORKSPACE_SECTION4 =
+  "## 4. Filesystem State\nPrivate workspace. No Git history or checkpoints.";
 
 const WHITESPACE_RE = /\s+/g;
 
 const ROLE_CONTRACT_COORDINATOR_BODY =
   "You are the Project Coordinator. Never edit repository files directly; delegate implementation via spawn_worker / fork_arena and coordinate via Shared Context. Role discipline is enforced primarily via MCP tool descriptions and reinforced via preamble.";
 
-function workerContract(workspace: boolean) {
-  const location = workspace ? "private non-Git workspace" : "dedicated Git worktree";
-  return `You are an isolated Worker running in a ${location}. Always call finish({ status, summary, nextSteps }) before ending your final turn when the MCP tool is available, and call checkpoint({ summary, nextSteps }) at major milestones.`;
-}
+const ROLE_CONTRACT_CHAT_BODY =
+  "You are the user's chat assistant. Answer directly. Create and edit files only in this chat's private workspace. Use project tools only when available, for read-only context. Project coordination belongs to the Coordinator. Do not call finish or checkpoint.";
+
+const ROLE_CONTRACT_WORKER_WORKTREE_BODY =
+  "You are an isolated Worker running in a dedicated Git worktree. Always call finish({ status, summary, nextSteps }) before ending your final turn when the MCP tool is available, and call checkpoint({ summary, nextSteps }) at major milestones.";
+
+const ROLE_CONTRACT_WORKER_WORKSPACE_BODY =
+  "You are an isolated Worker running in a private non-Git workspace. Always call finish({ status, summary, nextSteps }) before ending your final turn when the MCP tool is available, and call checkpoint({ summary, nextSteps }) at major milestones.";
 
 const ROLE_CONTRACT_READ_ONLY_BTW_BODY =
   "You are a Read-Only Quick-Answer Worker spawned via /btw --read-only (or /ask). NEVER modify, create, or delete repository files or run mutating shell/git commands. Inspect code read-only and answer the user's question concisely and directly.";
@@ -32,10 +40,12 @@ export function buildRoleContract(
 ): string {
   const body =
     role === "chat"
-      ? "You are the user's chat assistant. Answer directly. Create and edit files only in this chat's private workspace. Use project tools only when available, for read-only context. Project coordination belongs to the Coordinator. Do not call finish or checkpoint."
+      ? ROLE_CONTRACT_CHAT_BODY
       : role === "coordinator"
         ? ROLE_CONTRACT_COORDINATOR_BODY
-        : workerContract(workspace);
+        : workspace
+          ? ROLE_CONTRACT_WORKER_WORKSPACE_BODY
+          : ROLE_CONTRACT_WORKER_WORKTREE_BODY;
   return `[Role Contract v${contractVersion}] ${body}`;
 }
 
@@ -168,12 +178,10 @@ export function composeTurnPrompt(input: PromptComposeInput): ComposedTurnPrompt
   }
 
   if (input.previousTurnInterrupted && !hasRehydrationPacket) {
-    const reasonSuffix =
-      input.previousInterruptReason && input.previousInterruptReason.trim().length > 0
-        ? ` (reason: ${input.previousInterruptReason.trim()})`
-        : "";
+    const trimmedReason = input.previousInterruptReason?.trim() ?? "";
+    const reasonSuffix = trimmedReason.length > 0 ? ` (reason: ${trimmedReason})` : "";
     preambleSections.push(
-      `[Interruption Notice] ${input.workspace ? "Previous turn was interrupted; check workspace files before continuing." : INTERRUPTED_TURN_PREAMBLE}${reasonSuffix}`,
+      `[Interruption Notice] ${input.workspace ? INTERRUPTED_WORKSPACE_PREAMBLE : INTERRUPTED_TURN_PREAMBLE}${reasonSuffix}`,
     );
   }
 
@@ -553,10 +561,9 @@ export function composeRehydrationPacket(input: RehydrationPacketInput): Compose
   const roleContract = input.readOnly
     ? buildReadOnlyBtwRoleContract(input.contractVersion)
     : buildRoleContract(input.role, input.contractVersion, input.workspace);
+  const trimmedContext = input.contextSnapshotText?.trim() ?? "";
   const contextText =
-    input.contextSnapshotText && input.contextSnapshotText.trim().length > 0
-      ? input.contextSnapshotText.trim()
-      : "(No shared context recorded yet.)";
+    trimmedContext.length > 0 ? trimmedContext : "(No shared context recorded yet.)";
 
   const section1 = [
     "## 1. Role Contract & Shared Context",
@@ -577,9 +584,10 @@ export function composeRehydrationPacket(input: RehydrationPacketInput): Compose
     );
   }
   taskLines.push("");
+  const trimmedTaskDef = input.taskDefinition?.trim() ?? "";
   taskLines.push(
-    input.taskDefinition && input.taskDefinition.trim().length > 0
-      ? input.taskDefinition.trim()
+    trimmedTaskDef.length > 0
+      ? trimmedTaskDef
       : "(No explicit task definition recorded; follow the user messages below.)",
   );
   if (input.acceptanceCriteria && input.acceptanceCriteria.length > 0) {
@@ -592,31 +600,30 @@ export function composeRehydrationPacket(input: RehydrationPacketInput): Compose
   const section2 = taskLines.join("\n");
 
   const digest = buildConversationDigest(input);
-  const section3 = ["## 3. Conversation Digest", digest.sectionBody].join("\n");
+  const section3 = `## 3. Conversation Digest\n${digest.sectionBody}`;
 
-  const fsLines: string[] = ["## 4. Filesystem State"];
-  if (input.baseCommit || input.latestCheckpointRef) {
+  let section4: string;
+  if (input.workspace) {
+    section4 = REHYDRATION_WORKSPACE_SECTION4;
+  } else {
+    const fsLines: string[] = ["## 4. Filesystem State"];
+    if (input.baseCommit || input.latestCheckpointRef) {
+      fsLines.push(
+        `- Checkpoint range: ${input.baseCommit ?? "(unknown base)"} ... ${input.latestCheckpointRef ?? "(working tree)"}`,
+      );
+    }
+    const trimmedDiff = input.gitDiffStat?.trim() ?? "";
+    const trimmedStatus = input.gitStatusShort?.trim() ?? "";
     fsLines.push(
-      `- Checkpoint range: ${input.baseCommit ?? "(unknown base)"} ... ${input.latestCheckpointRef ?? "(working tree)"}`,
+      "",
+      "### git diff --stat",
+      trimmedDiff.length > 0 ? trimmedDiff : "(no diff from base)",
+      "",
+      "### git status --short",
+      trimmedStatus.length > 0 ? trimmedStatus : "(working tree clean)",
     );
+    section4 = fsLines.join("\n");
   }
-  fsLines.push("");
-  fsLines.push("### git diff --stat");
-  fsLines.push(
-    input.gitDiffStat && input.gitDiffStat.trim().length > 0
-      ? input.gitDiffStat.trim()
-      : "(no diff from base)",
-  );
-  fsLines.push("");
-  fsLines.push("### git status --short");
-  fsLines.push(
-    input.gitStatusShort && input.gitStatusShort.trim().length > 0
-      ? input.gitStatusShort.trim()
-      : "(working tree clean)",
-  );
-  const section4 = input.workspace
-    ? "## 4. Filesystem State\nPrivate workspace. No Git history or checkpoints."
-    : fsLines.join("\n");
 
   const transitionDesc = input.previousEngine
     ? `${input.previousEngine} -> ${input.targetEngine}`
@@ -625,19 +632,20 @@ export function composeRehydrationPacket(input: RehydrationPacketInput): Compose
     "## 5. Resume Instructions",
     `- Session Generation: ${input.generation} (${transitionDesc}, reason=${input.reason})`,
   ];
-  if (input.lastCheckpointSummary && input.lastCheckpointSummary.trim().length > 0) {
-    resumeLines.push(`- Last Checkpoint Summary: ${input.lastCheckpointSummary.trim()}`);
+  const trimmedLastSummary = input.lastCheckpointSummary?.trim() ?? "";
+  if (trimmedLastSummary.length > 0) {
+    resumeLines.push(`- Last Checkpoint Summary: ${trimmedLastSummary}`);
   }
-  if (input.lastCheckpointNextSteps && input.lastCheckpointNextSteps.trim().length > 0) {
-    resumeLines.push(`- Next Steps: ${input.lastCheckpointNextSteps.trim()}`);
+  const trimmedLastNext = input.lastCheckpointNextSteps?.trim() ?? "";
+  if (trimmedLastNext.length > 0) {
+    resumeLines.push(`- Next Steps: ${trimmedLastNext}`);
   }
   if (input.previousTurnInterrupted) {
+    const trimmedInterruptReason = input.previousInterruptReason?.trim() ?? "";
     const reasonSuffix =
-      input.previousInterruptReason && input.previousInterruptReason.trim().length > 0
-        ? ` (reason: ${input.previousInterruptReason.trim()})`
-        : "";
+      trimmedInterruptReason.length > 0 ? ` (reason: ${trimmedInterruptReason})` : "";
     resumeLines.push(
-      `- IMPORTANT: ${input.workspace ? "Previous turn was interrupted; check workspace files before continuing." : INTERRUPTED_TURN_PREAMBLE}${reasonSuffix}`,
+      `- IMPORTANT: ${input.workspace ? INTERRUPTED_WORKSPACE_PREAMBLE : INTERRUPTED_TURN_PREAMBLE}${reasonSuffix}`,
     );
   }
   if (input.readOnly) {
@@ -919,10 +927,9 @@ export function composeBriefPacket(input: BriefPacketInput): ComposedBriefPacket
   ].join("\n");
 
   // Section 2: Shared Context Snapshot (fixed version)
+  const trimmedBriefContext = input.contextSnapshotText?.trim() ?? "";
   const contextText =
-    input.contextSnapshotText && input.contextSnapshotText.trim().length > 0
-      ? input.contextSnapshotText.trim()
-      : "(No shared context recorded yet.)";
+    trimmedBriefContext.length > 0 ? trimmedBriefContext : "(No shared context recorded yet.)";
   const section2 = [
     "## 2. Shared Context Snapshot",
     `[Shared Context v${input.contextVersion}]`,
@@ -978,11 +985,13 @@ export function composeBriefPacket(input: BriefPacketInput): ComposedBriefPacket
     if (sw.latestCheckpointRef) {
       section5Lines.push(`- Checkpoint Ref: ${sw.latestCheckpointRef}`);
     }
+    const trimmedSwSummary = sw.latestCheckpointSummary?.trim() ?? "";
     section5Lines.push(
-      `- Latest Checkpoint Summary: ${sw.latestCheckpointSummary && sw.latestCheckpointSummary.trim().length > 0 ? sw.latestCheckpointSummary.trim() : "(No checkpoint summary recorded yet.)"}`,
+      `- Latest Checkpoint Summary: ${trimmedSwSummary.length > 0 ? trimmedSwSummary : "(No checkpoint summary recorded yet.)"}`,
     );
-    if (sw.latestCheckpointNextSteps && sw.latestCheckpointNextSteps.trim().length > 0) {
-      section5Lines.push(`- Next Steps: ${sw.latestCheckpointNextSteps.trim()}`);
+    const trimmedSwNext = sw.latestCheckpointNextSteps?.trim() ?? "";
+    if (trimmedSwNext.length > 0) {
+      section5Lines.push(`- Next Steps: ${trimmedSwNext}`);
     }
   } else {
     section5Lines.push("(No worker was selected when /btw was invoked.)");

@@ -71,7 +71,7 @@ import {
 } from "./phase5-rows.js";
 import { LIBRARY_COLUMNS, MAIN_DB_INDEXES_SQL, MAIN_DB_SCHEMA_SQL } from "./schema.js";
 
-const MAIN_DB_SCHEMA_VERSION = 3;
+const MAIN_DB_SCHEMA_VERSION = 4;
 function canFastSubstringMatchJson(value: string): boolean {
   if (value.length === 0) {
     return false;
@@ -233,10 +233,8 @@ export function libraryFields(row: LibraryRow | Record<string, unknown>): {
   };
 }
 
-const VISIBLE_THREAD = `library_status = 'active' AND (project_id IS NULL OR project_id IN
-  (SELECT id FROM projects WHERE library_status = 'active'))`;
-const VISIBLE_THREAD_TH = `th.library_status = 'active' AND (th.project_id IS NULL OR th.project_id IN
-  (SELECT id FROM projects WHERE library_status = 'active'))`;
+const VISIBLE_THREAD_JOIN = `LEFT JOIN projects p ON p.id = th.project_id AND p.library_status = 'active'`;
+const VISIBLE_THREAD_WHERE = `th.library_status = 'active' AND (th.project_id IS NULL OR p.id IS NOT NULL)`;
 
 interface RawProjectRow extends LibraryRow {
   id: string;
@@ -1624,9 +1622,7 @@ export class MainDb {
     }
 
     const messages: Record<string, MessageItem> = {};
-    for (const row of this.prepareRead(
-      `SELECT * FROM messages ORDER BY ordinal ASC`,
-    ).all() as RawMessageRow[]) {
+    for (const row of this.prepareRead(`SELECT * FROM messages`).all() as RawMessageRow[]) {
       const m = mapMessage(row);
       messages[m.id] = m;
       const cur = nextOrdinalByThread[m.threadId] ?? 0;
@@ -1636,9 +1632,7 @@ export class MainDb {
     }
 
     const toolCalls: Record<string, ToolCallItem> = {};
-    for (const row of this.prepareRead(
-      `SELECT * FROM tool_calls ORDER BY ordinal ASC`,
-    ).all() as RawToolCallRow[]) {
+    for (const row of this.prepareRead(`SELECT * FROM tool_calls`).all() as RawToolCallRow[]) {
       const tc = mapToolCall(row);
       toolCalls[tc.id] = tc;
       const cur = nextOrdinalByThread[tc.threadId] ?? 0;
@@ -1654,9 +1648,27 @@ export class MainDb {
     }
 
     const worktrees: Record<string, ThreadWorktreeInfo> = {};
-    for (const wt of this.listThreadWorktrees()) {
-      if (!(wt.threadId in worktrees)) {
-        worktrees[wt.threadId] = wt;
+    const worktreeIsPrimary = new Set<string>();
+    for (const row of this.prepareRead(
+      `SELECT tw.*, COALESCE(pr.is_primary, 0) AS _is_primary
+       FROM thread_worktrees tw
+       LEFT JOIN project_repositories pr ON pr.id = tw.repo_id
+       ORDER BY tw.thread_id ASC, tw.repo_id ASC`,
+    ).all() as Array<RawWorktreeRow & { _is_primary: number }>) {
+      const isPrimary = row._is_primary !== 0;
+      if (!(row.thread_id in worktrees) || (isPrimary && !worktreeIsPrimary.has(row.thread_id))) {
+        worktrees[row.thread_id] = {
+          threadId: row.thread_id,
+          repoId: row.repo_id,
+          worktreePath: row.worktree_path,
+          branchName: row.branch_name,
+          baseBranch: row.base_branch,
+          ...(row.base_remote_ref ? { baseRemoteRef: row.base_remote_ref } : {}),
+          baseCommit: row.base_commit,
+        };
+        if (isPrimary) {
+          worktreeIsPrimary.add(row.thread_id);
+        }
       }
     }
 
@@ -1704,9 +1716,7 @@ export class MainDb {
     const violations = this.readViolationsMap();
 
     const btwChips: Record<string, BtwChipItem> = {};
-    for (const row of this.prepareRead(
-      `SELECT * FROM btw_chips ORDER BY ordinal ASC`,
-    ).all() as RawBtwChipRow[]) {
+    for (const row of this.prepareRead(`SELECT * FROM btw_chips`).all() as RawBtwChipRow[]) {
       const chip = mapBtwChipRow(row);
       btwChips[chip.id] = chip;
       const cur = nextOrdinalByThread[chip.threadId] ?? 0;
@@ -1889,6 +1899,11 @@ export class MainDb {
   }
 
   private readSidebarImpl(now = Date.now()) {
+    const { projects, libraryItems, threadSummaries } = this.readSidebarInternal(now);
+    return { projects, libraryItems, threadSummaries };
+  }
+
+  private readSidebarInternal(now = Date.now()) {
     const projects: Record<string, Project> = {};
     const libraryItems: LibraryItem[] = [];
     const hiddenProjects = new Set<string>();
@@ -1910,7 +1925,7 @@ export class MainDb {
       }
     }
     for (const row of this.prepareRead(
-      "SELECT id, project_id, title, library_status, library_changed_at, library_version FROM threads WHERE role = 'chat' AND library_status <> 'active'",
+      "SELECT id, project_id, title, library_status, library_changed_at, library_version FROM threads WHERE role = 'chat' AND library_status <> 'active' ORDER BY library_changed_at DESC",
     ).all() as Pick<RawThreadRow, "id" | "project_id" | "title" | keyof LibraryRow>[]) {
       const { library } = libraryFields(row);
       const projectId = row.project_id ?? CHAT_SCOPE;
@@ -1922,8 +1937,15 @@ export class MainDb {
         library,
       });
     }
-    libraryItems.sort((a, b) => b.library.changedAt - a.library.changedAt);
-    return { projects, libraryItems, threadSummaries: this.readAllThreadSummariesImpl() };
+    if (libraryItems.length > 1) {
+      libraryItems.sort((a, b) => b.library.changedAt - a.library.changedAt);
+    }
+    return {
+      projects,
+      libraryItems,
+      threadSummaries: this.readAllThreadSummariesImpl(hiddenProjects.size === 0),
+      hiddenProjects,
+    };
   }
 
   /**
@@ -1943,31 +1965,33 @@ export class MainDb {
     liveInflightText?: ReadonlyMap<string, string>,
     safeMode?: SafeModeState,
   ): { readonly seq: number; readonly state: WorkspaceProjectionSnapshot } {
-    const { projects, libraryItems, threadSummaries } = this.readSidebarImpl();
+    const { projects, libraryItems, threadSummaries, hiddenProjects } = this.readSidebarInternal();
     let projectId = requestedProjectId;
-    if (
-      projectId &&
-      projectId !== CHAT_SCOPE &&
-      !Object.hasOwn(projects, projectId) &&
-      this.prepareRead("SELECT 1 FROM projects WHERE id = ?").get(projectId)
-    ) {
+    if (projectId && projectId !== CHAT_SCOPE && hiddenProjects.has(projectId)) {
       projectId = CHAT_SCOPE;
     }
+    // Foreign-key constrained project tables cannot hold rows for CHAT_SCOPE or nonexistent projects.
+    const isUnregisteredScope = projectId !== "" && !Object.hasOwn(projects, projectId);
     const seq = this.readLatestSeq(projectId);
 
     const repositories: Record<string, ProjectRepository> = {};
-    const repoRows = (
-      projectId
-        ? this.prepareRead(
-            `SELECT * FROM project_repositories WHERE attached = 1 AND project_id = ?`,
-          ).all(projectId)
-        : this.prepareRead(
-            `SELECT * FROM project_repositories WHERE attached = 1 AND project_id IN (SELECT id FROM projects WHERE library_status = 'active')`,
-          ).all()
-    ) as RawRepoRow[];
-    for (const row of repoRows) {
-      const r = mapRepo(row);
-      repositories[r.id] = r;
+    if (!isUnregisteredScope) {
+      const repoRows = (
+        projectId
+          ? this.prepareRead(
+              `SELECT * FROM project_repositories WHERE attached = 1 AND project_id = ?`,
+            ).all(projectId)
+          : this.prepareRead(
+              `SELECT r.*
+               FROM project_repositories r
+               INNER JOIN projects p ON p.id = r.project_id
+               WHERE r.attached = 1 AND p.library_status = 'active'`,
+            ).all()
+      ) as RawRepoRow[];
+      for (const row of repoRows) {
+        const r = mapRepo(row);
+        repositories[r.id] = r;
+      }
     }
 
     const threadProjectParam = projectId === CHAT_SCOPE ? null : projectId;
@@ -1977,11 +2001,31 @@ export class MainDb {
         ? this.prepareRead(
             `SELECT * FROM threads WHERE project_id IS ? AND library_status = 'active' ORDER BY created_at ASC`,
           ).all(threadProjectParam)
-        : this.prepareRead(
-            `SELECT * FROM threads WHERE ${VISIBLE_THREAD} ORDER BY created_at ASC`,
-          ).all()
+        : hiddenProjects.size === 0
+          ? this.prepareRead(
+              `SELECT * FROM threads WHERE library_status = 'active' ORDER BY created_at ASC`,
+            ).all()
+          : this.prepareRead(
+              `SELECT th.*
+               FROM threads th
+               ${VISIBLE_THREAD_JOIN}
+               WHERE ${VISIBLE_THREAD_WHERE}
+               ORDER BY th.created_at ASC`,
+            ).all()
     ) as RawThreadRow[];
     const timelineEntries: Record<string, Array<{ id: string; ordinal: number }>> = {};
+    const unsortedTimelineThreads = new Set<string>();
+    const pushTimelineEntry = (threadId: string, id: string, ordinal: number): void => {
+      const list = timelineEntries[threadId];
+      if (!list) {
+        return;
+      }
+      const prev = list[list.length - 1];
+      if (prev !== undefined && ordinal < prev.ordinal) {
+        unsortedTimelineThreads.add(threadId);
+      }
+      list.push({ id, ordinal });
+    };
     const coordThreadIds = new Set<string>();
     let primaryCoord: Thread | undefined;
     let threadCount = 0;
@@ -2011,15 +2055,14 @@ export class MainDb {
               `SELECT tu.*
                FROM turns tu
                INNER JOIN threads th ON th.id = tu.thread_id
-               WHERE th.project_id IS ? AND th.library_status = 'active'
-               ORDER BY tu.started_at ASC`,
+               WHERE th.project_id IS ? AND th.library_status = 'active'`,
             ).all(threadProjectParam)
           : this.prepareRead(
               `SELECT tu.*
                FROM turns tu
                INNER JOIN threads th ON th.id = tu.thread_id
-               WHERE ${VISIBLE_THREAD_TH}
-               ORDER BY tu.started_at ASC`,
+               ${VISIBLE_THREAD_JOIN}
+               WHERE ${VISIBLE_THREAD_WHERE}`,
             ).all()
       ) as RawTurnRow[];
       for (const row of turnRows) {
@@ -2033,17 +2076,19 @@ export class MainDb {
               `SELECT p.*
                FROM permissions p
                INNER JOIN threads th ON th.id = p.thread_id
-               WHERE th.project_id IS ? AND th.library_status = 'active'
-               ORDER BY p.created_at ASC`,
+               WHERE th.project_id IS ? AND th.library_status = 'active'`,
             ).all(threadProjectParam)
           : this.prepareRead(
-              `SELECT p.*
-               FROM permissions p
-               INNER JOIN threads th ON th.id = p.thread_id
-               WHERE ${VISIBLE_THREAD_TH}
-               ORDER BY p.created_at ASC`,
+              `SELECT perm.*
+               FROM permissions perm
+               INNER JOIN threads th ON th.id = perm.thread_id
+               ${VISIBLE_THREAD_JOIN}
+               WHERE ${VISIBLE_THREAD_WHERE}`,
             ).all()
       ) as RawPermissionRow[];
+      if (permRows.length > 1) {
+        permRows.sort((a, b) => a.created_at - b.created_at);
+      }
       for (const row of permRows) {
         const perm = mapPermission(row);
         permissions[perm.id] = perm;
@@ -2055,15 +2100,14 @@ export class MainDb {
               `SELECT m.*
                FROM messages m
                INNER JOIN threads th ON th.id = m.thread_id
-               WHERE th.project_id IS ? AND th.library_status = 'active'
-               ORDER BY m.ordinal ASC`,
+               WHERE th.project_id IS ? AND th.library_status = 'active'`,
             ).all(threadProjectParam)
           : this.prepareRead(
               `SELECT m.*
                FROM messages m
                INNER JOIN threads th ON th.id = m.thread_id
-               WHERE ${VISIBLE_THREAD_TH}
-               ORDER BY m.ordinal ASC`,
+               ${VISIBLE_THREAD_JOIN}
+               WHERE ${VISIBLE_THREAD_WHERE}`,
             ).all()
       ) as RawMessageRow[];
       for (const row of msgRows) {
@@ -2072,10 +2116,7 @@ export class MainDb {
           mapped.status === "streaming" ? liveInflightText?.get(mapped.id) : undefined;
         const merged: MessageItem = liveText !== undefined ? { ...mapped, text: liveText } : mapped;
         items[merged.id] = merged;
-        timelineEntries[merged.threadId]?.push({
-          id: merged.id,
-          ordinal: row.ordinal,
-        });
+        pushTimelineEntry(merged.threadId, merged.id, row.ordinal);
       }
 
       const toolCallRows = (
@@ -2084,92 +2125,101 @@ export class MainDb {
               `SELECT tc.*
                FROM tool_calls tc
                INNER JOIN threads th ON th.id = tc.thread_id
-               WHERE th.project_id IS ? AND th.library_status = 'active'
-               ORDER BY tc.ordinal ASC`,
+               WHERE th.project_id IS ? AND th.library_status = 'active'`,
             ).all(threadProjectParam)
           : this.prepareRead(
               `SELECT tc.*
                FROM tool_calls tc
                INNER JOIN threads th ON th.id = tc.thread_id
-               WHERE ${VISIBLE_THREAD_TH}
-               ORDER BY tc.ordinal ASC`,
+               ${VISIBLE_THREAD_JOIN}
+               WHERE ${VISIBLE_THREAD_WHERE}`,
             ).all()
       ) as RawToolCallRow[];
       for (const row of toolCallRows) {
         const mapped = mapToolCall(row);
         items[mapped.id] = mapped;
-        timelineEntries[mapped.threadId]?.push({
-          id: mapped.id,
-          ordinal: row.ordinal,
-        });
+        pushTimelineEntry(mapped.threadId, mapped.id, row.ordinal);
       }
 
-      const btwRows = (
-        projectId
-          ? this.prepareRead(
-              `SELECT b.*
-               FROM btw_chips b
-               INNER JOIN threads th ON th.id = b.thread_id
-               WHERE th.project_id IS ? AND th.library_status = 'active'
-               ORDER BY b.ordinal ASC`,
-            ).all(threadProjectParam)
-          : this.prepareRead(
-              `SELECT b.*
-               FROM btw_chips b
-               INNER JOIN threads th ON th.id = b.thread_id
-               WHERE ${VISIBLE_THREAD_TH}
-               ORDER BY b.ordinal ASC`,
-            ).all()
-      ) as RawBtwChipRow[];
-      for (const row of btwRows) {
-        const mapped = mapBtwChipRow(row);
-        items[mapped.id] = mapped;
-        timelineEntries[mapped.threadId]?.push({
-          id: mapped.id,
-          ordinal: row.ordinal,
-        });
-      }
+      if (!isUnregisteredScope) {
+        const btwRows = (
+          projectId
+            ? this.prepareRead(
+                `SELECT b.*
+                 FROM btw_chips b
+                 INNER JOIN threads th ON th.id = b.thread_id
+                 WHERE th.project_id IS ? AND th.library_status = 'active'`,
+              ).all(threadProjectParam)
+            : this.prepareRead(
+                `SELECT b.*
+                 FROM btw_chips b
+                 INNER JOIN threads th ON th.id = b.thread_id
+                 ${VISIBLE_THREAD_JOIN}
+                 WHERE ${VISIBLE_THREAD_WHERE}`,
+              ).all()
+        ) as RawBtwChipRow[];
+        for (const row of btwRows) {
+          const mapped = mapBtwChipRow(row);
+          items[mapped.id] = mapped;
+          pushTimelineEntry(mapped.threadId, mapped.id, row.ordinal);
+        }
 
-      const wtRows = (
-        projectId
-          ? this.prepareRead(
-              `SELECT tw.*
-               FROM thread_worktrees tw
-               INNER JOIN threads th ON th.id = tw.thread_id
-               LEFT JOIN project_repositories pr ON pr.id = tw.repo_id
-               WHERE th.project_id IS ? AND th.library_status = 'active'
-               ORDER BY tw.thread_id ASC, COALESCE(pr.is_primary, 0) DESC, tw.repo_id ASC`,
-            ).all(threadProjectParam)
-          : this.prepareRead(
-              `SELECT tw.*
-               FROM thread_worktrees tw
-               INNER JOIN threads th ON th.id = tw.thread_id
-               LEFT JOIN project_repositories pr ON pr.id = tw.repo_id
-               WHERE ${VISIBLE_THREAD_TH}
-               ORDER BY tw.thread_id ASC, COALESCE(pr.is_primary, 0) DESC, tw.repo_id ASC`,
-            ).all()
-      ) as RawWorktreeRow[];
-      for (const row of wtRows) {
-        if (!(row.thread_id in worktrees)) {
-          worktrees[row.thread_id] = {
-            threadId: row.thread_id,
-            repoId: row.repo_id,
-            worktreePath: row.worktree_path,
-            branchName: row.branch_name,
-            baseBranch: row.base_branch,
-            ...(row.base_remote_ref ? { baseRemoteRef: row.base_remote_ref } : {}),
-            baseCommit: row.base_commit,
-          };
+        const wtRows = (
+          projectId
+            ? this.prepareRead(
+                `SELECT tw.*, COALESCE(pr.is_primary, 0) AS _is_primary
+                 FROM thread_worktrees tw
+                 INNER JOIN threads th ON th.id = tw.thread_id
+                 LEFT JOIN project_repositories pr ON pr.id = tw.repo_id
+                 WHERE th.project_id IS ? AND th.library_status = 'active'`,
+              ).all(threadProjectParam)
+            : this.prepareRead(
+                `SELECT tw.*, COALESCE(pr.is_primary, 0) AS _is_primary
+                 FROM thread_worktrees tw
+                 INNER JOIN threads th ON th.id = tw.thread_id
+                 ${VISIBLE_THREAD_JOIN}
+                 LEFT JOIN project_repositories pr ON pr.id = tw.repo_id
+                 WHERE ${VISIBLE_THREAD_WHERE}`,
+              ).all()
+        ) as Array<RawWorktreeRow & { _is_primary: number }>;
+        const worktreeIsPrimary = new Set<string>();
+        for (const row of wtRows) {
+          const isPrimary = row._is_primary !== 0;
+          const existing = worktrees[row.thread_id];
+          const existingPrimary = worktreeIsPrimary.has(row.thread_id);
+          if (
+            !existing ||
+            (isPrimary && !existingPrimary) ||
+            (isPrimary === existingPrimary && row.repo_id < existing.repoId)
+          ) {
+            worktrees[row.thread_id] = {
+              threadId: row.thread_id,
+              repoId: row.repo_id,
+              worktreePath: row.worktree_path,
+              branchName: row.branch_name,
+              baseBranch: row.base_branch,
+              ...(row.base_remote_ref ? { baseRemoteRef: row.base_remote_ref } : {}),
+              baseCommit: row.base_commit,
+            };
+            if (isPrimary) {
+              worktreeIsPrimary.add(row.thread_id);
+            }
+          }
         }
       }
     }
 
     const timeline: Record<string, string[]> = {};
-    for (const [tid, entries] of Object.entries(timelineEntries)) {
-      if (entries.length > 1) {
+    for (const tid in timelineEntries) {
+      const entries = timelineEntries[tid] as Array<{ id: string; ordinal: number }>;
+      if (unsortedTimelineThreads.has(tid) && entries.length > 1) {
         entries.sort((a, b) => a.ordinal - b.ordinal);
       }
-      timeline[tid] = entries.map((e) => e.id);
+      const ids = new Array<string>(entries.length);
+      for (let i = 0; i < entries.length; i += 1) {
+        ids[i] = (entries[i] as { id: string; ordinal: number }).id;
+      }
+      timeline[tid] = ids;
     }
 
     const conflicts = this.readConflictsMap(projectId || undefined);
@@ -2183,34 +2233,41 @@ export class MainDb {
     const prs = this.readPullRequestsMap(projectId || undefined);
 
     const tasks: Record<string, TaskItem> = {};
-    for (const task of this.listTasks(projectId || undefined)) {
-      tasks[task.id] = task;
+    if (!isUnregisteredScope) {
+      for (const task of this.listTasks(projectId || undefined)) {
+        tasks[task.id] = task;
+      }
     }
 
-    const sharedContext = projectId
-      ? this.readSharedContextImpl(projectId)
-      : { docs: {}, entries: [], proposals: [], overallVersion: 0 };
+    const sharedContext =
+      projectId && !isUnregisteredScope
+        ? this.readSharedContextImpl(projectId)
+        : { docs: {}, entries: [], proposals: [], overallVersion: 0 };
 
     const inboxPendingCount = primaryCoord ? this.countPendingInboxItems(primaryCoord.id) : 0;
 
     let autonomousPaused = false;
     let autonomousTurnsSinceUser = 0;
-    if (projectId) {
+    if (projectId && projectId !== CHAT_SCOPE) {
       const autonomous = this.readAutonomousStateMapWithCoords(projectId, coordThreadIds);
       autonomousPaused = autonomous.pausedByProject[projectId] ?? false;
       autonomousTurnsSinceUser = autonomous.turnsByProject[projectId] ?? 0;
     }
 
     const arenas: Record<string, ArenaGroup> = {};
-    for (const arena of this.listArenas(projectId || undefined)) {
-      arenas[arena.id] = arena;
+    if (!isUnregisteredScope) {
+      for (const arena of this.listArenas(projectId || undefined)) {
+        arenas[arena.id] = arena;
+      }
     }
 
     const engineCircuits = this.readEngineCircuits();
 
     const failoverSuggestions: Record<string, FailoverSuggestion> = {};
-    for (const suggestion of this.listFailoverSuggestions(projectId || undefined)) {
-      failoverSuggestions[suggestion.id] = suggestion;
+    if (!isUnregisteredScope) {
+      for (const suggestion of this.listFailoverSuggestions(projectId || undefined)) {
+        failoverSuggestions[suggestion.id] = suggestion;
+      }
     }
 
     const state: WorkspaceProjectionSnapshot = {
@@ -2235,7 +2292,7 @@ export class MainDb {
       arenas,
       engineCircuits,
       failoverSuggestions,
-      subscriptions: this.readSubscriptionsMap(projectId || undefined),
+      subscriptions: isUnregisteredScope ? {} : this.readSubscriptionsMap(projectId || undefined),
       ...(safeMode !== undefined ? { safeMode } : {}),
     };
 
@@ -2274,35 +2331,60 @@ export class MainDb {
     return this.txReadAllThreadSummaries();
   }
 
-  private readAllThreadSummariesImpl(): Record<string, ProjectThreadSummary> {
-    const threadRows = this.prepareRead(
-      `SELECT id, project_id, role, origin, title, preferred_engine, status,
-              read_only, remind_at, conflict_thread_ids_json, updated_at,
-              library_status, library_changed_at, library_version
-       FROM threads
-       WHERE ${VISIBLE_THREAD}
-       ORDER BY created_at ASC`,
-    ).all() as RawThreadSummaryRow[];
+  private readAllThreadSummariesImpl(
+    noHiddenProjects = false,
+  ): Record<string, ProjectThreadSummary> {
+    const threadRows = (
+      noHiddenProjects
+        ? this.prepareRead(
+            `SELECT id, project_id, role, origin, title, preferred_engine, status,
+                    read_only, remind_at, conflict_thread_ids_json, updated_at,
+                    library_status, library_changed_at, library_version
+             FROM threads
+             WHERE library_status = 'active'
+             ORDER BY created_at ASC`,
+          ).all()
+        : this.prepareRead(
+            `SELECT th.id, th.project_id, th.role, th.origin, th.title, th.preferred_engine, th.status,
+                    th.read_only, th.remind_at, th.conflict_thread_ids_json, th.updated_at,
+                    th.library_status, th.library_changed_at, th.library_version
+             FROM threads th
+             ${VISIBLE_THREAD_JOIN}
+             WHERE ${VISIBLE_THREAD_WHERE}
+             ORDER BY th.created_at ASC`,
+          ).all()
+    ) as RawThreadSummaryRow[];
+    if (threadRows.length === 0) {
+      return {};
+    }
     const permRows = this.prepareRead(
       `SELECT thread_id, COUNT(*) AS cnt FROM permissions WHERE status = 'pending' GROUP BY thread_id`,
     ).all() as Array<{ thread_id: string; cnt: number }>;
     const wtRows = this.prepareRead(
-      `SELECT tw.thread_id, tw.branch_name
+      `SELECT tw.thread_id, tw.branch_name, COALESCE(pr.is_primary, 0) AS is_primary
        FROM thread_worktrees tw
        LEFT JOIN project_repositories pr ON pr.id = tw.repo_id
-       ORDER BY tw.thread_id ASC, COALESCE(pr.is_primary, 0) DESC, tw.repo_id ASC`,
-    ).all() as Array<{ thread_id: string; branch_name: string | null }>;
+       ORDER BY tw.thread_id ASC, tw.repo_id ASC`,
+    ).all() as Array<{ thread_id: string; branch_name: string | null; is_primary: number }>;
     const pendingCounts = new Map<string, number>();
     for (const row of permRows) {
       pendingCounts.set(row.thread_id, row.cnt);
     }
     const worktreeBranches = new Map<string, string | null>();
+    const worktreeIsPrimary = new Set<string>();
     for (const row of wtRows) {
-      if (!worktreeBranches.has(row.thread_id)) {
+      const isPrimary = row.is_primary !== 0;
+      if (
+        !worktreeBranches.has(row.thread_id) ||
+        (isPrimary && !worktreeIsPrimary.has(row.thread_id))
+      ) {
         worktreeBranches.set(
           row.thread_id,
           row.branch_name && row.branch_name.length > 0 ? row.branch_name : null,
         );
+        if (isPrimary) {
+          worktreeIsPrimary.add(row.thread_id);
+        }
       }
     }
     const out: Record<string, ProjectThreadSummary> = {};
@@ -2323,16 +2405,17 @@ export class MainDb {
   private readThreadSummariesByIdsImpl(uniqueIds: readonly string[]): ProjectThreadSummary[] {
     let threadRows: RawThreadSummaryRow[];
     let permRows: Array<{ thread_id: string; cnt: number }>;
-    let wtRows: Array<{ thread_id: string; branch_name: string | null }>;
+    let wtRows: Array<{ thread_id: string; branch_name: string | null; is_primary: number }>;
 
     if (uniqueIds.length === 1) {
       const id = uniqueIds[0] as string;
       const singleThread = this.prepareRead(
-        `SELECT id, project_id, role, origin, title, preferred_engine, status,
-                read_only, remind_at, conflict_thread_ids_json, updated_at,
-                library_status, library_changed_at, library_version
-         FROM threads
-         WHERE id = ? AND ${VISIBLE_THREAD}`,
+        `SELECT th.id, th.project_id, th.role, th.origin, th.title, th.preferred_engine, th.status,
+                th.read_only, th.remind_at, th.conflict_thread_ids_json, th.updated_at,
+                th.library_status, th.library_changed_at, th.library_version
+         FROM threads th
+         ${VISIBLE_THREAD_JOIN}
+         WHERE th.id = ? AND ${VISIBLE_THREAD_WHERE}`,
       ).get(id) as RawThreadSummaryRow | undefined;
       if (!singleThread) {
         return [];
@@ -2342,25 +2425,27 @@ export class MainDb {
         `SELECT COUNT(*) AS cnt FROM permissions WHERE thread_id = ? AND status = 'pending'`,
       ).get(id) as { cnt: number } | undefined;
       permRows = permRow && permRow.cnt > 0 ? [{ thread_id: id, cnt: permRow.cnt }] : [];
-      const wtRow = this.prepareRead(
-        `SELECT tw.thread_id, tw.branch_name
+      wtRows = this.prepareRead(
+        `SELECT tw.thread_id, tw.branch_name, COALESCE(pr.is_primary, 0) AS is_primary
          FROM thread_worktrees tw
          LEFT JOIN project_repositories pr ON pr.id = tw.repo_id
          WHERE tw.thread_id = ?
-         ORDER BY COALESCE(pr.is_primary, 0) DESC, tw.repo_id ASC
-         LIMIT 1`,
-      ).get(id) as { thread_id: string; branch_name: string | null } | undefined;
-      wtRows = wtRow ? [wtRow] : [];
+         ORDER BY tw.repo_id ASC`,
+      ).all(id) as Array<{ thread_id: string; branch_name: string | null; is_primary: number }>;
     } else {
       const idsJson = JSON.stringify(uniqueIds);
       threadRows = this.prepareRead(
-        `SELECT id, project_id, role, origin, title, preferred_engine, status,
-                read_only, remind_at, conflict_thread_ids_json, updated_at,
-                library_status, library_changed_at, library_version
-         FROM threads
-         WHERE id IN (SELECT value FROM json_each(?)) AND ${VISIBLE_THREAD}
-         ORDER BY created_at ASC`,
+        `SELECT th.id, th.project_id, th.role, th.origin, th.title, th.preferred_engine, th.status,
+                th.read_only, th.remind_at, th.conflict_thread_ids_json, th.updated_at,
+                th.library_status, th.library_changed_at, th.library_version
+         FROM threads th
+         ${VISIBLE_THREAD_JOIN}
+         WHERE th.id IN (SELECT value FROM json_each(?)) AND ${VISIBLE_THREAD_WHERE}
+         ORDER BY th.created_at ASC`,
       ).all(idsJson) as RawThreadSummaryRow[];
+      if (threadRows.length === 0) {
+        return [];
+      }
       permRows = this.prepareRead(
         `SELECT thread_id, COUNT(*) AS cnt
          FROM permissions
@@ -2368,12 +2453,16 @@ export class MainDb {
          GROUP BY thread_id`,
       ).all(idsJson) as Array<{ thread_id: string; cnt: number }>;
       wtRows = this.prepareRead(
-        `SELECT tw.thread_id, tw.branch_name
+        `SELECT tw.thread_id, tw.branch_name, COALESCE(pr.is_primary, 0) AS is_primary
          FROM thread_worktrees tw
          LEFT JOIN project_repositories pr ON pr.id = tw.repo_id
          WHERE tw.thread_id IN (SELECT value FROM json_each(?))
-         ORDER BY tw.thread_id ASC, COALESCE(pr.is_primary, 0) DESC, tw.repo_id ASC`,
-      ).all(idsJson) as Array<{ thread_id: string; branch_name: string | null }>;
+         ORDER BY tw.thread_id ASC, tw.repo_id ASC`,
+      ).all(idsJson) as Array<{
+        thread_id: string;
+        branch_name: string | null;
+        is_primary: number;
+      }>;
     }
 
     const pendingCounts = new Map<string, number>();
@@ -2381,12 +2470,20 @@ export class MainDb {
       pendingCounts.set(row.thread_id, row.cnt);
     }
     const worktreeBranches = new Map<string, string | null>();
+    const worktreeIsPrimary = new Set<string>();
     for (const row of wtRows) {
-      if (!worktreeBranches.has(row.thread_id)) {
+      const isPrimary = row.is_primary !== 0;
+      if (
+        !worktreeBranches.has(row.thread_id) ||
+        (isPrimary && !worktreeIsPrimary.has(row.thread_id))
+      ) {
         worktreeBranches.set(
           row.thread_id,
           row.branch_name && row.branch_name.length > 0 ? row.branch_name : null,
         );
+        if (isPrimary) {
+          worktreeIsPrimary.add(row.thread_id);
+        }
       }
     }
     return this.mapRawThreadSummaries(threadRows, pendingCounts, worktreeBranches);
@@ -2462,8 +2559,11 @@ export class MainDb {
     return Boolean(
       this.prepareRead(
         `SELECT 1 FROM outbox
-         WHERE project_id = ? AND effect_type IN ('CREATE_WORKTREE', 'REMOVE_WORKTREE')
-           AND status IN ('pending', 'processing') AND json_extract(payload_json,'$.repoId') = ?
+         WHERE project_id = ?
+           AND status IN ('pending', 'processing')
+           AND effect_type IN ('CREATE_WORKTREE', 'REMOVE_WORKTREE', 'RUN_MERGE_TREE')
+           AND effect_type <> 'RUN_MERGE_TREE'
+           AND json_extract(payload_json,'$.repoId') = ?
          LIMIT 1`,
       ).get(projectId, repoId),
     );
@@ -2916,10 +3016,14 @@ export class MainDb {
     const rows = (
       fromMessageOrdinal > 0
         ? this.prepareRead(
-            `SELECT * FROM turns WHERE thread_id = ?
-             AND id IN (SELECT turn_id FROM messages WHERE thread_id = ? AND ordinal >= ?)
-             ORDER BY started_at ASC`,
-          ).all(threadId, threadId, fromMessageOrdinal)
+            `SELECT t.*
+             FROM (
+               SELECT DISTINCT turn_id FROM messages WHERE thread_id = ? AND ordinal >= ?
+             ) m
+             INNER JOIN turns t ON t.id = m.turn_id
+             WHERE t.thread_id = ?
+             ORDER BY t.started_at ASC, t.rowid ASC`,
+          ).all(threadId, fromMessageOrdinal, threadId)
         : this.prepareRead(`SELECT * FROM turns WHERE thread_id = ? ORDER BY started_at ASC`).all(
             threadId,
           )
@@ -3503,7 +3607,9 @@ export class MainDb {
     let activeCoordThreads: ReadonlySet<string> = coordThreads;
     let activeCoordProjects: ReadonlySet<string> | undefined = coordProjects;
     let migratedProjects: Set<string> | null = null;
-    for (const row of eventRows) {
+    let migratedThreadIdsByIndex: Map<number, string> | null = null;
+    for (let i = 0; i < eventRows.length; i += 1) {
+      const row = eventRows[i] as { project_id: string; event_type: string; payload_json: string };
       if (row.event_type !== "MainChatMigrated") continue;
       const threadId = parseJsonRecord(row.payload_json)?.["threadId"];
       if (typeof threadId === "string") {
@@ -3515,6 +3621,10 @@ export class MainDb {
           migratedProjects = new Set();
         }
         migratedProjects.add(row.project_id);
+        if (!migratedThreadIdsByIndex) {
+          migratedThreadIdsByIndex = new Map();
+        }
+        migratedThreadIdsByIndex.set(i, threadId);
         if (activeCoordProjects && !activeCoordProjects.has(row.project_id)) {
           if (activeCoordProjects === coordProjects) {
             activeCoordProjects = new Set(coordProjects);
@@ -3523,11 +3633,11 @@ export class MainDb {
         }
       }
     }
-    for (const row of eventRows) {
+    for (let i = 0; i < eventRows.length; i += 1) {
+      const row = eventRows[i] as { project_id: string; event_type: string; payload_json: string };
       if (row.event_type === "MainChatMigrated") {
-        const parsed = parseJsonRecord(row.payload_json);
-        const threadId = parsed?.["threadId"];
-        if (typeof threadId === "string" && activeCoordThreads !== coordThreads) {
+        const threadId = migratedThreadIdsByIndex?.get(i);
+        if (threadId !== undefined && activeCoordThreads !== coordThreads) {
           (activeCoordThreads as Set<string>).delete(threadId);
         }
       } else if (row.event_type === "TurnRequested") {

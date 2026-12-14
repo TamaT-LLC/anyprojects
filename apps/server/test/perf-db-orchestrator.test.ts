@@ -1,12 +1,15 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { deriveEngineCaps } from "@anyprojects/acp-adapters";
 import { CHAT_SCOPE, type Command, newConversation } from "@anyprojects/contracts";
 import type Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { migrateChatThreads } from "../src/db/chat-migration.js";
 import { EventSink } from "../src/db/event-sink.js";
 import { JournalDb } from "../src/db/journal-db.js";
 import { MainDb } from "../src/db/main-db.js";
+import { THREAD_COLUMNS_SQL } from "../src/db/schema.js";
 import type { GitCheckpointService } from "../src/git/checkpoint.js";
 import { runStartupRecovery } from "../src/orchestrator/recovery.js";
 import {
@@ -22,6 +25,7 @@ import {
   type BriefCoordinatorMessageEntry,
   composeBriefPacket,
   composeRehydrationPacket,
+  composeTurnPrompt,
   type RehydrationMessageEntry,
   type RehydrationToolCallEntry,
 } from "../src/prompt/composer.js";
@@ -69,7 +73,7 @@ describe("DB PRAGMAs, Indexes, and Query Plan Invariants", () => {
       expect(db.writer.pragma("temp_store", { simple: true })).toBe(2);
       expect(db.reader.pragma("query_only", { simple: true })).toBe(1);
       expect(db.reader.pragma("temp_store", { simple: true })).toBe(2);
-      expect(Number(db.writer.pragma("user_version", { simple: true }))).toBeGreaterThanOrEqual(3);
+      expect(Number(db.writer.pragma("user_version", { simple: true }))).toBeGreaterThanOrEqual(4);
     } finally {
       db.close();
     }
@@ -79,7 +83,7 @@ describe("DB PRAGMAs, Indexes, and Query Plan Invariants", () => {
     try {
       expect(
         Number(reopened.writer.pragma("user_version", { simple: true })),
-      ).toBeGreaterThanOrEqual(3);
+      ).toBeGreaterThanOrEqual(4);
       expect(reopened.readAllThreadSummaries()).toEqual({});
     } finally {
       reopened.close();
@@ -190,14 +194,101 @@ describe("DB PRAGMAs, Indexes, and Query Plan Invariants", () => {
           `SELECT * FROM threads WHERE project_id IS ? AND library_status = 'active' ORDER BY created_at ASC`,
           "proj-1",
         ),
-      ).toContain("USING INDEX idx_threads_project_created");
+      ).toContain("USING INDEX idx_threads_active_project_created");
 
       expect(
         explain(
           `SELECT * FROM threads WHERE project_id IS ? AND library_status = 'active' ORDER BY created_at ASC`,
           null,
         ),
-      ).toContain("USING INDEX idx_threads_project_created");
+      ).toContain("USING INDEX idx_threads_active_project_created");
+
+      // PR #16-#18 targeted partial & covering index invariants
+      expect(
+        explain(
+          `SELECT id, project_id, title, library_status, library_changed_at, library_version
+           FROM threads WHERE role = 'chat' AND library_status <> 'active'
+           ORDER BY library_changed_at DESC`,
+        ),
+      ).toContain("USING INDEX idx_threads_hidden_chats");
+
+      const allSummaryPlan = explain(
+        `SELECT th.id, th.project_id
+         FROM threads th
+         LEFT JOIN projects p ON p.id = th.project_id AND p.library_status = 'active'
+         WHERE th.library_status = 'active' AND (th.project_id IS NULL OR p.id IS NOT NULL)
+         ORDER BY th.created_at ASC`,
+      );
+      expect(allSummaryPlan).toContain("USING INDEX idx_threads_active_created");
+      expect(allSummaryPlan).not.toContain("TEMP B-TREE");
+
+      const singleSummaryPlan = explain(
+        `SELECT th.id
+         FROM threads th
+         LEFT JOIN projects p ON p.id = th.project_id AND p.library_status = 'active'
+         WHERE th.id = ? AND th.library_status = 'active' AND (th.project_id IS NULL OR p.id IS NOT NULL)`,
+        "th-1",
+      );
+      expect(singleSummaryPlan).toContain("sqlite_autoindex_threads_1");
+      expect(singleSummaryPlan).not.toContain("SCAN projects");
+
+      const chatMsgsSnapPlan = explain(
+        `SELECT m.*
+         FROM messages m
+         INNER JOIN threads th ON th.id = m.thread_id
+         WHERE th.project_id IS ? AND th.library_status = 'active'`,
+        null,
+      );
+      expect(chatMsgsSnapPlan).toContain("USING COVERING INDEX idx_threads_active_project_created");
+      expect(chatMsgsSnapPlan).not.toContain("TEMP B-TREE");
+
+      const pendingProjectWorkPlan = explain(
+        `SELECT 1 FROM pending_worker_launches WHERE project_id = ?
+         UNION ALL
+         SELECT 1 FROM outbox
+         WHERE project_id = ? AND status IN ('pending','processing')
+           AND effect_type IN ('CREATE_WORKTREE','REMOVE_WORKTREE','RUN_MERGE_TREE')
+         LIMIT 1`,
+        "proj-1",
+        "proj-1",
+      );
+      expect(pendingProjectWorkPlan).toContain(
+        "USING COVERING INDEX idx_pending_worker_launches_project",
+      );
+      expect(pendingProjectWorkPlan).toContain("USING INDEX idx_outbox_active_worktree_project");
+
+      expect(
+        explain(
+          `SELECT 1 FROM outbox
+           WHERE project_id = ?
+             AND status IN ('pending', 'processing')
+             AND effect_type IN ('CREATE_WORKTREE', 'REMOVE_WORKTREE', 'RUN_MERGE_TREE')
+             AND effect_type <> 'RUN_MERGE_TREE'
+             AND json_extract(payload_json,'$.repoId') = ?
+           LIMIT 1`,
+          "proj-1",
+          "repo-1",
+        ),
+      ).toContain("USING INDEX idx_outbox_active_worktree_project");
+
+      expect(explain(`SELECT id, project_id FROM threads WHERE role = 'coordinator'`)).toContain(
+        "USING COVERING INDEX idx_threads_coordinators",
+      );
+
+      const listTurnsFromOrdPlan = explain(
+        `SELECT t.*
+         FROM (
+           SELECT DISTINCT turn_id FROM messages WHERE thread_id = ? AND ordinal >= ?
+         ) m
+         INNER JOIN turns t ON t.id = m.turn_id
+         WHERE t.thread_id = ?
+         ORDER BY t.started_at ASC, t.rowid ASC`,
+        "th-1",
+        10,
+        "th-1",
+      );
+      expect(listTurnsFromOrdPlan).toContain("USING INDEX idx_messages_thread_ord");
+      expect(listTurnsFromOrdPlan).toContain("sqlite_autoindex_turns_1");
     } finally {
       db.close();
     }
@@ -716,8 +807,223 @@ describe("DB Query Optimization Correctness & Edge Cases", () => {
       });
       expect(cleanedRepoIds).toEqual([]);
       expect(spyReadOrch).not.toHaveBeenCalled();
+
+      // Clean startup recovery with 0 active repos must also skip listThreadWorktrees().
+      const spyListWorktrees = vi.spyOn(db, "listThreadWorktrees");
+      await runStartupRecovery({
+        mainDb: db,
+        journalDb: journal,
+        eventSink: sink,
+        gitCheckpoint: mockGit,
+        acquireServerLock: () => ({ acquired: true }),
+      });
+      expect(spyListWorktrees).not.toHaveBeenCalled();
     } finally {
       journal.close();
+      db.close();
+    }
+  });
+
+  it("verifies hasPendingProjectWork, hasPendingWorktreeChange, listTurnsForThread(fromOrdinal), and multi-project chat migration", () => {
+    const dir = createTempDir();
+    const db = new MainDb(join(dir, "main.db"));
+    const sink = new EventSink(db);
+    const harness = createSequencedHarness();
+    let state = createEmptyOrchestratorState();
+
+    const commitCmd = (cmd: Command, projectId: string) => {
+      const ctx = harness.nextCtx();
+      const res = decide(state, cmd, ctx);
+      const committed = sink.commit({
+        commandId: ctx.commandId,
+        commandType: cmd.type,
+        projectId,
+        events: res.events,
+        outboxEffects: res.outboxEffects,
+        now: ctx.now,
+      });
+      state = res.nextState;
+      return committed;
+    };
+
+    try {
+      commitCmd(
+        {
+          type: "CreateProject",
+          projectId: "proj-q1",
+          repoId: "repo-q1",
+          primaryThreadId: "coord-q1",
+          name: "Q1",
+          rootPath: "/tmp/q1",
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+        "proj-q1",
+      );
+      commitCmd(
+        {
+          type: "CreateProject",
+          projectId: "proj-q2",
+          repoId: "repo-q2",
+          primaryThreadId: "coord-q2",
+          name: "Q2",
+          rootPath: "/tmp/q2",
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+        "proj-q2",
+      );
+
+      // START_TURN alone must NOT mark pending project worktree work
+      commitCmd(
+        {
+          type: "SendPrompt",
+          projectId: "proj-q1",
+          threadId: "coord-q1",
+          turnId: "turn-q1-1",
+          userMessageId: "msg-q1-1",
+          text: "first message",
+        },
+        "proj-q1",
+      );
+      commitCmd(
+        {
+          type: "DispatchTurn",
+          projectId: "proj-q1",
+          threadId: "coord-q1",
+          turnId: "turn-q1-1",
+          engineSessionId: null,
+        },
+        "proj-q1",
+      );
+      commitCmd(
+        {
+          type: "CompleteTurn",
+          projectId: "proj-q1",
+          threadId: "coord-q1",
+          turnId: "turn-q1-1",
+        },
+        "proj-q1",
+      );
+      expect(db.hasPendingProjectWork("proj-q1")).toBe(false);
+      expect(db.hasPendingWorktreeChange("proj-q1", "repo-q1")).toBe(false);
+
+      // RUN_MERGE_TREE counts as pending project work, NOT pending worktree change for repo-q1
+      db.writer
+        .prepare(
+          `INSERT INTO outbox (id, project_id, effect_type, idempotency_class, payload_json, status, created_seq, updated_at)
+           VALUES ('ob-merge', 'proj-q1', 'RUN_MERGE_TREE', 'idempotent', '{"repoId":"repo-q1"}', 'pending', 1, 1)`,
+        )
+        .run();
+      expect(db.hasPendingProjectWork("proj-q1")).toBe(true);
+      expect(db.hasPendingWorktreeChange("proj-q1", "repo-q1")).toBe(false);
+      db.updateOutboxStatus("ob-merge", "done");
+      expect(db.hasPendingProjectWork("proj-q1")).toBe(false);
+
+      // CREATE_WORKTREE counts for both hasPendingProjectWork and matching repoId in hasPendingWorktreeChange
+      commitCmd(
+        {
+          type: "CreateThread",
+          projectId: "proj-q1",
+          threadId: "w-q1",
+          title: "Worker Q1",
+          role: "worker",
+          origin: "spawned",
+          preferredEngine: "codex",
+          createWorktree: true,
+        },
+        "proj-q1",
+      );
+      expect(db.hasPendingProjectWork("proj-q1")).toBe(true);
+      expect(db.hasPendingWorktreeChange("proj-q1", "repo-q1")).toBe(true);
+      expect(db.hasPendingWorktreeChange("proj-q1", "other-repo")).toBe(false);
+      expect(db.hasPendingProjectWork("proj-q2")).toBe(false);
+
+      // Multi-turn listTurnsForThread(fromMessageOrdinal) returns exact sliced turns in started_at order
+      commitCmd(
+        {
+          type: "SendPrompt",
+          projectId: "proj-q1",
+          threadId: "coord-q1",
+          turnId: "turn-q1-2",
+          userMessageId: "msg-q1-2",
+          text: "second message",
+        },
+        "proj-q1",
+      );
+      commitCmd(
+        {
+          type: "DispatchTurn",
+          projectId: "proj-q1",
+          threadId: "coord-q1",
+          turnId: "turn-q1-2",
+          engineSessionId: null,
+        },
+        "proj-q1",
+      );
+      commitCmd(
+        {
+          type: "CompleteTurn",
+          projectId: "proj-q1",
+          threadId: "coord-q1",
+          turnId: "turn-q1-2",
+        },
+        "proj-q1",
+      );
+      expect(db.listTurnsForThread("coord-q1", 0).map((t) => t.id)).toEqual([
+        "turn-q1-1",
+        "turn-q1-2",
+      ]);
+      expect(db.listTurnsForThread("coord-q1", 1).map((t) => t.id)).toEqual(["turn-q1-2"]);
+      expect(db.listTurnsForThread("coord-q1", 99)).toEqual([]);
+
+      // Seed a user message on proj-q2 too, then simulate legacy threads table without chat_context_start
+      commitCmd(
+        {
+          type: "SendPrompt",
+          projectId: "proj-q2",
+          threadId: "coord-q2",
+          turnId: "turn-q2-1",
+          userMessageId: "msg-q2-1",
+          text: "hello q2",
+        },
+        "proj-q2",
+      );
+
+      // Fast-path: already migrated DB is a clean no-op
+      const seqBeforeNoop = db.readLatestSeq();
+      migrateChatThreads(db.writer, sink);
+      expect(db.readLatestSeq()).toBe(seqBeforeNoop);
+
+      // Legacy multi-project migration exercises cached MainChatMigrated statements across 2 projects
+      const legacySchema = THREAD_COLUMNS_SQL.replace(
+        "project_id TEXT REFERENCES",
+        "project_id TEXT NOT NULL REFERENCES",
+      )
+        .replace("  chat_context_start INTEGER NOT NULL DEFAULT 0,", "")
+        .replace(", 'chat'", "")
+        .split(",\n  CHECK (role")[0];
+      db.writer.pragma("foreign_keys = OFF");
+      db.writer.exec(`CREATE TABLE legacy_threads (${legacySchema})`);
+      const legacyCols = (db.writer.pragma("table_info(legacy_threads)") as { name: string }[])
+        .map((c) => c.name)
+        .join(",");
+      db.writer.exec(
+        `INSERT INTO legacy_threads SELECT ${legacyCols} FROM threads; DROP TABLE threads; ALTER TABLE legacy_threads RENAME TO threads;`,
+      );
+      db.writer.pragma("foreign_keys = ON");
+
+      migrateChatThreads(db.writer, sink);
+      const migrated = db.readOrchestratorState();
+      expect(migrated.threads["coord-q1"]?.role).toBe("chat");
+      expect(migrated.threads["coord-q2"]?.role).toBe("chat");
+      expect(Object.values(migrated.threads).filter((t) => t.role === "coordinator")).toHaveLength(
+        2,
+      );
+      expect(db.writer.pragma("foreign_key_check")).toEqual([]);
+    } finally {
       db.close();
     }
   });
@@ -1200,12 +1506,69 @@ describe("Orchestrator WeakMap StateIndex Differential & Immutability Verificati
         action: { kind: "restore" },
         expectedVersion: 2,
       },
+      // Re-attach detached repo matching checkoutIdentity (exercises detachedRepoIdsByProject)
+      {
+        type: "AttachRepository",
+        projectId: "p-gitless",
+        repoId: "gr-reattach-unused-id",
+        rootPath: "/tmp/gr-1",
+        checkoutIdentity: "cid-1",
+        defaultBaseBranch: "main",
+      },
+      // Add a second chat, move first chat out & back in, then trash project with chats: "keep"
+      // to prove StateIndex threadIdsByProject order parity after ChatMoved round-trip.
+      {
+        type: "StartChat",
+        projectId: "p-gitless",
+        threadId: "chat-diff-2",
+        turnId: "chat-turn-3",
+        userMessageId: "chat-msg-3",
+        text: "Second project chat",
+        engine: "codex",
+      },
+      {
+        type: "DispatchTurn",
+        projectId: "p-gitless",
+        threadId: "chat-diff-2",
+        turnId: "chat-turn-3",
+        engineSessionId: "sess-chat-3",
+      },
+      {
+        type: "CompleteTurn",
+        projectId: "p-gitless",
+        threadId: "chat-diff-2",
+        turnId: "chat-turn-3",
+      },
+      {
+        type: "MoveChat",
+        projectId: "p-gitless",
+        threadId: "chat-diff-1",
+        destination: { kind: "unfiled" },
+      },
+      {
+        type: "MoveChat",
+        projectId: CHAT_SCOPE,
+        threadId: "chat-diff-1",
+        destination: { kind: "project", projectId: "p-gitless" },
+      },
       {
         type: "ManageLibraryItem",
         projectId: "p-gitless",
         target: { kind: "project" },
         action: { kind: "trash", chats: "keep" },
         expectedVersion: 0,
+      },
+      // Promote unfiled chat into a brand-new project (exercises MoveChat destination.kind === "new")
+      {
+        type: "MoveChat",
+        projectId: CHAT_SCOPE,
+        threadId: "chat-diff-1",
+        destination: {
+          kind: "new",
+          projectId: "p-promoted",
+          primaryThreadId: "coord-promoted",
+          name: "Promoted Project",
+        },
       },
     ];
 
@@ -1417,5 +1780,53 @@ describe("Prompt Composer Edge Cases & Unsorted Input Determinism", () => {
     expect(a.includedCoordinatorMessages).toBeLessThan(coordinatorMessages.length);
     expect(a.truncatedCoordinatorContext).toBe(true);
     expect(b.truncatedCoordinatorContext).toBe(true);
+  });
+
+  it("composes chat role, repositoryContext, and workspace rehydration/brief prompts deterministically", () => {
+    const turnPrompt = composeTurnPrompt({
+      role: "chat",
+      caps: { ...deriveEngineCaps("antigravity", { protocolVersion: 1 }), systemPrompt: "append" },
+      contractVersion: 1,
+      contextVersion: 2,
+      injected: null,
+      contextSnapshotText: "  Shared project goal  ",
+      inboxSummaryLines: [],
+      previousTurnInterrupted: true,
+      previousInterruptReason: "  daemon_restarted  ",
+      workspace: true,
+      repositoryContext: '[Project resources] [{"repoId":"r1"}]',
+      userText: "Summarize repo status",
+    });
+    expect(turnPrompt.preamble).toContain("private workspace");
+    expect(turnPrompt.preamble).toContain("check workspace files before continuing.");
+    expect(turnPrompt.preamble).toContain("(reason: daemon_restarted)");
+    expect(turnPrompt.preamble).toContain('[Project resources] [{"repoId":"r1"}]');
+    expect(turnPrompt.systemPromptAppend).toContain("Do not call finish or checkpoint.");
+
+    const wsRehydration = composeRehydrationPacket({
+      threadId: "chat-ws",
+      threadTitle: "Workspace Chat",
+      role: "chat",
+      generation: 2,
+      targetEngine: "claude",
+      reason: "engine_switch",
+      contractVersion: 1,
+      contextVersion: 0,
+      contextSnapshotText: null,
+      taskDefinition: "  Draft plan  ",
+      messages: [],
+      gitDiffStat: "should be ignored in workspace mode",
+      gitStatusShort: "M ignored.ts",
+      workspace: true,
+      previousTurnInterrupted: true,
+      previousInterruptReason: "  crash  ",
+    });
+    expect(wsRehydration.packet).toContain(
+      "## 4. Filesystem State\nPrivate workspace. No Git history or checkpoints.",
+    );
+    expect(wsRehydration.packet).not.toContain("should be ignored in workspace mode");
+    expect(wsRehydration.packet).toContain(
+      "check workspace files before continuing. (reason: crash)",
+    );
   });
 });

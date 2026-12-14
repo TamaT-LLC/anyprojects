@@ -419,8 +419,23 @@ CREATE INDEX IF NOT EXISTS idx_event_log_type_project_seq
 -- Projection table indexes matching hot snapshot, summary, recovery, and EventSink queries
 CREATE INDEX IF NOT EXISTS idx_project_repos_project
   ON project_repositories(project_id, is_primary);
-CREATE INDEX IF NOT EXISTS idx_threads_project_created
-  ON threads(project_id, created_at);
+-- Replace legacy idx_threads_project_created with active-only covering index for snapshot joins
+-- and active-thread queries (both project-scoped and CHAT_SCOPE project_id IS NULL).
+DROP INDEX IF EXISTS idx_threads_project_created;
+CREATE INDEX IF NOT EXISTS idx_threads_active_project_created
+  ON threads(project_id, created_at, id) WHERE library_status = 'active';
+CREATE INDEX IF NOT EXISTS idx_threads_active_created
+  ON threads(created_at) WHERE library_status = 'active';
+CREATE INDEX IF NOT EXISTS idx_threads_hidden_chats
+  ON threads(library_changed_at DESC) WHERE role = 'chat' AND library_status <> 'active';
+CREATE INDEX IF NOT EXISTS idx_threads_coordinators
+  ON threads(project_id, id) WHERE role = 'coordinator';
+CREATE INDEX IF NOT EXISTS idx_pending_worker_launches_project
+  ON pending_worker_launches(project_id);
+CREATE INDEX IF NOT EXISTS idx_outbox_active_worktree_project
+  ON outbox(project_id, effect_type)
+  WHERE status IN ('pending', 'processing')
+    AND effect_type IN ('CREATE_WORKTREE', 'REMOVE_WORKTREE', 'RUN_MERGE_TREE');
 CREATE INDEX IF NOT EXISTS idx_turns_thread_started
   ON turns(thread_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_turns_engine_session

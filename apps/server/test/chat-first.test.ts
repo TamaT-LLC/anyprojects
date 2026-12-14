@@ -101,6 +101,13 @@ describe("チャットとプロジェクトの整理", () => {
     await cancel("a", "project-chat");
     const seq = db.readLatestSeq();
     for (const table of ["threads", "projects"]) {
+      for (const idx of db.writer
+        .prepare(
+          `SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL`,
+        )
+        .all(table) as Array<{ name: string }>) {
+        db.writer.exec(`DROP INDEX IF EXISTS "${idx.name}"`);
+      }
       for (const column of ["library_status", "library_version", "library_changed_at"])
         db.writer.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
     }

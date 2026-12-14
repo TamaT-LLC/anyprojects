@@ -247,6 +247,10 @@ interface StateIndex {
   readonly threadIdsWithTurns: ReadonlySet<string>;
   readonly runningStatusWorkersByProject: ReadonlyMap<string, ReadonlySet<string>>;
   readonly coordinatorThreadIdByProject: ReadonlyMap<string, string>;
+  readonly coordinatorThreadIdsByProject: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly threadIdsByProject: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly repoIdsByProject: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly detachedRepoIdsByProject: ReadonlyMap<string, ReadonlySet<string>>;
   readonly primaryRepoIdByProject: ReadonlyMap<string, string>;
   readonly pendingPermissionsByThread: ReadonlyMap<string, ReadonlySet<string>>;
   readonly pendingPermissionsByTurn: ReadonlyMap<string, ReadonlySet<string>>;
@@ -278,6 +282,10 @@ function createEmptyStateIndex(): StateIndex {
     threadIdsWithTurns: new Set(),
     runningStatusWorkersByProject: new Map(),
     coordinatorThreadIdByProject: new Map(),
+    coordinatorThreadIdsByProject: new Map(),
+    threadIdsByProject: new Map(),
+    repoIdsByProject: new Map(),
+    detachedRepoIdsByProject: new Map(),
     primaryRepoIdByProject: new Map(),
     pendingPermissionsByThread: new Map(),
     pendingPermissionsByTurn: new Map(),
@@ -298,6 +306,10 @@ function buildStateIndex(state: OrchestratorState): StateIndex {
   const threadIdsWithTurns = new Set<string>();
   const runningStatusWorkersByProject = new Map<string, Set<string>>();
   const coordinatorThreadIdByProject = new Map<string, string>();
+  const coordinatorThreadIdsByProject = new Map<string, Set<string>>();
+  const threadIdsByProject = new Map<string, Set<string>>();
+  const repoIdsByProject = new Map<string, Set<string>>();
+  const detachedRepoIdsByProject = new Map<string, Set<string>>();
   const primaryRepoIdByProject = new Map<string, string>();
   const pendingPermissionsByThread = new Map<string, Set<string>>();
   const pendingPermissionsByTurn = new Map<string, Set<string>>();
@@ -312,8 +324,19 @@ function buildStateIndex(state: OrchestratorState): StateIndex {
 
   for (const repoId in state.repositories) {
     const repo = state.repositories[repoId];
-    if (repo?.isPrimary && !primaryRepoIdByProject.has(repo.projectId)) {
+    if (!repo) {
+      continue;
+    }
+    addToSetMap(repoIdsByProject, repo.projectId, repo.id);
+    if (repo.isPrimary && !primaryRepoIdByProject.has(repo.projectId)) {
       primaryRepoIdByProject.set(repo.projectId, repo.id);
+    }
+  }
+
+  for (const repoId in state.detachedRepositories) {
+    const repo = state.detachedRepositories[repoId];
+    if (repo) {
+      addToSetMap(detachedRepoIdsByProject, repo.projectId, repo.id);
     }
   }
 
@@ -322,7 +345,9 @@ function buildStateIndex(state: OrchestratorState): StateIndex {
     if (!thread) {
       continue;
     }
+    addToSetMap(threadIdsByProject, thread.projectId, thread.id);
     if (thread.role === "coordinator") {
+      addToSetMap(coordinatorThreadIdsByProject, thread.projectId, thread.id);
       if (!coordinatorThreadIdByProject.has(thread.projectId)) {
         coordinatorThreadIdByProject.set(thread.projectId, thread.id);
       }
@@ -415,6 +440,10 @@ function buildStateIndex(state: OrchestratorState): StateIndex {
     threadIdsWithTurns,
     runningStatusWorkersByProject,
     coordinatorThreadIdByProject,
+    coordinatorThreadIdsByProject,
+    threadIdsByProject,
+    repoIdsByProject,
+    detachedRepoIdsByProject,
     primaryRepoIdByProject,
     pendingPermissionsByThread,
     pendingPermissionsByTurn,
@@ -1091,6 +1120,10 @@ function hasOtherPendingPermissions(
 class IndexDraft {
   private _activeTurnIdsByThread: SetMapDraft | null = null;
   private _runningStatusWorkersByProject: SetMapDraft | null = null;
+  private _coordinatorThreadIdsByProject: SetMapDraft | null = null;
+  private _threadIdsByProject: SetMapDraft | null = null;
+  private _repoIdsByProject: SetMapDraft | null = null;
+  private _detachedRepoIdsByProject: SetMapDraft | null = null;
   private _pendingPermissionsByThread: SetMapDraft | null = null;
   private _pendingPermissionsByTurn: SetMapDraft | null = null;
   private _streamingMessagesByTurn: SetMapDraft | null = null;
@@ -1126,6 +1159,46 @@ class IndexDraft {
       );
     }
     return this._runningStatusWorkersByProject;
+  }
+
+  get coordinatorThreadIdsByProject(): SetMapDraft {
+    this.dirty = true;
+    if (!this._coordinatorThreadIdsByProject) {
+      this._coordinatorThreadIdsByProject = new SetMapDraft(
+        this.prev.coordinatorThreadIdsByProject,
+      );
+    }
+    return this._coordinatorThreadIdsByProject;
+  }
+
+  get threadIdsByProject(): SetMapDraft {
+    this.dirty = true;
+    if (!this._threadIdsByProject) {
+      this._threadIdsByProject = new SetMapDraft(this.prev.threadIdsByProject);
+    }
+    return this._threadIdsByProject;
+  }
+
+  get repoIdsByProject(): SetMapDraft {
+    this.dirty = true;
+    if (!this._repoIdsByProject) {
+      this._repoIdsByProject = new SetMapDraft(this.prev.repoIdsByProject);
+    }
+    return this._repoIdsByProject;
+  }
+
+  getRepoIdsForProject(projectId: string): ReadonlySet<string> | undefined {
+    return this._repoIdsByProject
+      ? this._repoIdsByProject.get(projectId)
+      : this.prev.repoIdsByProject.get(projectId);
+  }
+
+  get detachedRepoIdsByProject(): SetMapDraft {
+    this.dirty = true;
+    if (!this._detachedRepoIdsByProject) {
+      this._detachedRepoIdsByProject = new SetMapDraft(this.prev.detachedRepoIdsByProject);
+    }
+    return this._detachedRepoIdsByProject;
   }
 
   get pendingPermissionsByThread(): SetMapDraft {
@@ -1349,6 +1422,18 @@ class IndexDraft {
         ? this._runningStatusWorkersByProject.finish()
         : this.prev.runningStatusWorkersByProject,
       coordinatorThreadIdByProject: this.coordinatorMap ?? this.prev.coordinatorThreadIdByProject,
+      coordinatorThreadIdsByProject: this._coordinatorThreadIdsByProject
+        ? this._coordinatorThreadIdsByProject.finish()
+        : this.prev.coordinatorThreadIdsByProject,
+      threadIdsByProject: this._threadIdsByProject
+        ? this._threadIdsByProject.finish()
+        : this.prev.threadIdsByProject,
+      repoIdsByProject: this._repoIdsByProject
+        ? this._repoIdsByProject.finish()
+        : this.prev.repoIdsByProject,
+      detachedRepoIdsByProject: this._detachedRepoIdsByProject
+        ? this._detachedRepoIdsByProject.finish()
+        : this.prev.detachedRepoIdsByProject,
       primaryRepoIdByProject: this.primaryRepoMap ?? this.prev.primaryRepoIdByProject,
       pendingPermissionsByThread: this._pendingPermissionsByThread
         ? this._pendingPermissionsByThread.finish()
@@ -1704,6 +1789,7 @@ function applyEventsToState(
     switch (event.eventType) {
       case "ProjectCreated": {
         const { project, repository, primaryThread } = event.payload;
+        const prevThread = threads[primaryThread.id];
         mutProjects()[project.id] = project;
         if (repository) {
           mutRepositories()[repository.id] = repository;
@@ -1715,11 +1801,19 @@ function applyEventsToState(
         mutAutonomousTurns()[project.id] = autonomousTurnsSinceUserByProject[project.id] ?? 0;
         mutAutonomousPaused()[project.id] = autonomousPausedByProject[project.id] ?? false;
         if (idx) {
-          if (repository?.isPrimary) {
-            idx.setPrimaryRepoIfAbsent(repository.projectId, repository.id);
+          if (repository) {
+            idx.repoIdsByProject.add(repository.projectId, repository.id);
+            if (repository.isPrimary) {
+              idx.setPrimaryRepoIfAbsent(repository.projectId, repository.id);
+            }
           }
+          if (prevThread && prevThread.projectId !== primaryThread.projectId) {
+            idx.threadIdsByProject.delete(prevThread.projectId, primaryThread.id);
+          }
+          idx.threadIdsByProject.add(primaryThread.projectId, primaryThread.id);
           if (primaryThread.role === "coordinator") {
             idx.setCoordinatorIfAbsent(primaryThread.projectId, primaryThread.id);
+            idx.coordinatorThreadIdsByProject.add(primaryThread.projectId, primaryThread.id);
           } else if (primaryThread.role === "worker" && primaryThread.status === "running") {
             idx.runningStatusWorkersByProject.add(primaryThread.projectId, primaryThread.id);
           }
@@ -1732,30 +1826,52 @@ function applyEventsToState(
       case "PrimaryRepositoryChanged": {
         const { repository, primaryRepoId, resetCoordinatorIds } = event.payload;
         const nextRepos = mutRepositories();
-        const nextDetached = mutDetachedRepositories();
         if (event.eventType === "RepositoryDetached") {
           delete nextRepos[repository.id];
-          nextDetached[repository.id] = { ...repository, isPrimary: false };
+          mutDetachedRepositories()[repository.id] = { ...repository, isPrimary: false };
+          if (idx) {
+            idx.repoIdsByProject.delete(repository.projectId, repository.id);
+            idx.detachedRepoIdsByProject.add(repository.projectId, repository.id);
+          }
         } else {
-          delete nextDetached[repository.id];
+          const prevDetached = detachedRepositories[repository.id];
+          if (prevDetached) {
+            delete mutDetachedRepositories()[repository.id];
+            if (idx) {
+              idx.detachedRepoIdsByProject.delete(prevDetached.projectId, repository.id);
+            }
+          }
           nextRepos[repository.id] = repository;
-        }
-        for (const repoId in nextRepos) {
-          const repo = nextRepos[repoId];
-          if (
-            repo &&
-            repo.projectId === event.projectId &&
-            repo.isPrimary !== (repo.id === primaryRepoId)
-          ) {
-            nextRepos[repo.id] = { ...repo, isPrimary: repo.id === primaryRepoId };
+          if (idx) {
+            idx.repoIdsByProject.add(repository.projectId, repository.id);
           }
         }
         if (idx) {
+          const projectRepoIds = idx.getRepoIdsForProject(event.projectId);
+          if (projectRepoIds) {
+            for (const repoId of projectRepoIds) {
+              const repo = nextRepos[repoId];
+              if (repo && repo.isPrimary !== (repo.id === primaryRepoId)) {
+                nextRepos[repo.id] = { ...repo, isPrimary: repo.id === primaryRepoId };
+              }
+            }
+          }
           const nextPrimaryId =
             primaryRepoId && nextRepos[primaryRepoId]?.projectId === event.projectId
               ? primaryRepoId
               : null;
           idx.setPrimaryRepo(event.projectId, nextPrimaryId);
+        } else {
+          for (const repoId in nextRepos) {
+            const repo = nextRepos[repoId];
+            if (
+              repo &&
+              repo.projectId === event.projectId &&
+              repo.isPrimary !== (repo.id === primaryRepoId)
+            ) {
+              nextRepos[repo.id] = { ...repo, isPrimary: repo.id === primaryRepoId };
+            }
+          }
         }
         for (const id of resetCoordinatorIds) {
           const thread = threads[id];
@@ -1816,14 +1932,16 @@ function applyEventsToState(
           revision: thread.revision + 1,
           updatedAt: event.createdAt,
         };
-        if (
-          idx &&
-          thread.role === "worker" &&
-          thread.status === "running" &&
-          thread.projectId !== event.projectId
-        ) {
-          idx.runningStatusWorkersByProject.delete(thread.projectId, threadId);
-          idx.runningStatusWorkersByProject.add(event.projectId, threadId);
+        if (idx && thread.projectId !== event.projectId) {
+          idx.threadIdsByProject.delete(thread.projectId, threadId);
+          idx.threadIdsByProject.add(event.projectId, threadId);
+          if (thread.role === "worker" && thread.status === "running") {
+            idx.runningStatusWorkersByProject.delete(thread.projectId, threadId);
+            idx.runningStatusWorkersByProject.add(event.projectId, threadId);
+          } else if (thread.role === "coordinator") {
+            idx.coordinatorThreadIdsByProject.delete(thread.projectId, threadId);
+            idx.coordinatorThreadIdsByProject.add(event.projectId, threadId);
+          }
         }
         break;
       }
@@ -1883,14 +2001,19 @@ function applyEventsToState(
         };
         mutNextOrdinal()[coordinator.id] = event.payload.nextChipOrdinal;
         if (idx) {
+          idx.threadIdsByProject.add(coordinator.projectId, coordinator.id);
           if (old.role === "worker" && old.status === "running") {
             idx.runningStatusWorkersByProject.delete(old.projectId, threadId);
+          }
+          if (old.role === "coordinator") {
+            idx.coordinatorThreadIdsByProject.delete(old.projectId, threadId);
           }
           if (idx.getCoordinator(old.projectId) === threadId) {
             idx.setCoordinator(old.projectId, null);
           }
           if (coordinator.role === "coordinator") {
             idx.setCoordinator(coordinator.projectId, coordinator.id);
+            idx.coordinatorThreadIdsByProject.add(coordinator.projectId, coordinator.id);
           } else if (coordinator.role === "worker" && coordinator.status === "running") {
             idx.runningStatusWorkersByProject.add(coordinator.projectId, coordinator.id);
           }
@@ -1900,6 +2023,7 @@ function applyEventsToState(
 
       case "ThreadCreated": {
         const { thread } = event.payload;
+        const prevThread = threads[thread.id];
         const usedFamilies = mergeModelFamilies(
           thread.usedFamilies,
           inferModelFamily(thread.preferredEngine, thread.preferredModel),
@@ -1914,8 +2038,13 @@ function applyEventsToState(
         };
         mutNextOrdinal()[thread.id] = nextOrdinalByThread[thread.id] ?? 0;
         if (idx) {
+          if (prevThread && prevThread.projectId !== thread.projectId) {
+            idx.threadIdsByProject.delete(prevThread.projectId, thread.id);
+          }
+          idx.threadIdsByProject.add(thread.projectId, thread.id);
           if (thread.role === "coordinator") {
             idx.setCoordinatorIfAbsent(thread.projectId, thread.id);
+            idx.coordinatorThreadIdsByProject.add(thread.projectId, thread.id);
           } else if (thread.role === "worker" && thread.status === "running") {
             idx.runningStatusWorkersByProject.add(thread.projectId, thread.id);
           }
@@ -3265,23 +3394,83 @@ function chatMoveEvents(
   ];
 }
 
-/** プロジェクト全体の確認でも、過去のターンや承認を会話ごとに走査しない。 */
-function hasUnfinishedWork(state: OrchestratorState, threads: readonly Thread[]): boolean {
-  const index = getStateIndex(state);
-  for (const thread of threads) {
-    if (
-      thread.status === "running" ||
-      thread.status === "queued" ||
-      thread.status === "awaiting_permission" ||
-      state.pendingHandoverByThread[thread.id] ||
-      (index.activeTurnIdsByThread.get(thread.id)?.size ?? 0) > 0 ||
-      (index.pendingPermissionsByThread.get(thread.id)?.size ?? 0) > 0 ||
-      (index.pendingFailoversByThread.get(thread.id)?.size ?? 0) > 0
-    ) {
-      return true;
-    }
+function isThreadUnfinished(state: OrchestratorState, index: StateIndex, thread: Thread): boolean {
+  return (
+    thread.status === "running" ||
+    thread.status === "queued" ||
+    thread.status === "awaiting_permission" ||
+    Boolean(state.pendingHandoverByThread[thread.id]) ||
+    (index.activeTurnIdsByThread.get(thread.id)?.size ?? 0) > 0 ||
+    (index.pendingPermissionsByThread.get(thread.id)?.size ?? 0) > 0 ||
+    (index.pendingFailoversByThread.get(thread.id)?.size ?? 0) > 0
+  );
+}
+
+function buildCreateProjectEvent(
+  state: OrchestratorState,
+  command: Extract<Command, { type: "CreateProject" }>,
+  ctx: DecisionContext,
+): DomainEvent {
+  if (
+    typeof command.projectId !== "string" ||
+    !command.projectId ||
+    command.projectId === CHAT_SCOPE
+  ) {
+    throw new OrchestratorError("INVALID_STATE", "Reserved project ID");
   }
-  return false;
+  if (state.projects[command.projectId]) {
+    throw new OrchestratorError("ALREADY_EXISTS", `Project ${command.projectId} already exists`);
+  }
+  const project: Project = {
+    id: command.projectId,
+    name: command.name,
+    defaultCoordinatorEngine: command.defaultCoordinatorEngine,
+    defaultWorkerEngine: command.defaultWorkerEngine,
+    autoFailoverEnabled: false,
+    maxConcurrentWorkers: 4,
+    maxAutonomousTurns: 6,
+    worktreeSetupScript: command.worktreeSetupScript ?? null,
+    routingPreset: "balanced",
+    requireIndependentReview: true,
+    createdAt: ctx.now,
+    updatedAt: ctx.now,
+  };
+  if (!project.name.trim() || state.threads[command.primaryThreadId]) {
+    throw new OrchestratorError("INVALID_STATE", "Provide a project name and a unique thread ID");
+  }
+  const repository: ProjectRepository | null = command.rootPath
+    ? {
+        id: command.repoId ?? ctx.nextId(),
+        projectId: command.projectId,
+        rootPath: command.rootPath,
+        ...(command.checkoutIdentity ? { checkoutIdentity: command.checkoutIdentity } : {}),
+        defaultBaseBranch: command.defaultBaseBranch ?? "main",
+        isPrimary: true,
+      }
+    : null;
+  if (repository) validateRepository(state, repository);
+  const primaryThread = newConversation(
+    {
+      id: command.primaryThreadId,
+      projectId: command.projectId,
+      role: "coordinator",
+      title: "Coordinator",
+      preferredEngine: command.defaultCoordinatorEngine,
+    },
+    ctx.now,
+  );
+  return {
+    eventId: ctx.nextId(),
+    projectId: command.projectId,
+    repoId: repository?.id ?? null,
+    aggregateKind: "project",
+    aggregateId: command.projectId,
+    eventType: "ProjectCreated",
+    eventVersion: repository ? 1 : 2,
+    commandId: ctx.commandId,
+    createdAt: ctx.now,
+    payload: { project, repository, primaryThread },
+  };
 }
 
 function decideLibraryChange(
@@ -3335,14 +3524,28 @@ function decideLibraryChange(
     )
       throw new OrchestratorError("INVALID_STATE", "Enter a valid, single-line name.");
   } else if (action.kind === "archive" || action.kind === "trash") {
-    const affected = chat
-      ? [chat]
-      : Object.values(state.threads).filter((t) => t.projectId === projectId);
-    if (hasUnfinishedWork(state, affected))
-      throw new OrchestratorError(
-        "THREAD_BUSY",
-        "Finish running work and resolve pending requests first.",
-      );
+    const index = getStateIndex(state);
+    if (chat) {
+      if (isThreadUnfinished(state, index, chat)) {
+        throw new OrchestratorError(
+          "THREAD_BUSY",
+          "Finish running work and resolve pending requests first.",
+        );
+      }
+    } else {
+      const projectThreadIds = index.threadIdsByProject.get(projectId);
+      if (projectThreadIds) {
+        for (const tid of projectThreadIds) {
+          const thread = state.threads[tid];
+          if (thread && isThreadUnfinished(state, index, thread)) {
+            throw new OrchestratorError(
+              "THREAD_BUSY",
+              "Finish running work and resolve pending requests first.",
+            );
+          }
+        }
+      }
+    }
     status = action.kind === "archive" ? "archived" : "trashed";
     if (action.kind === "trash" && !chat) {
       if (action.chats !== "keep" && action.chats !== "trash")
@@ -3350,12 +3553,27 @@ function decideLibraryChange(
       // プロジェクトごと隠せば、復元時に個別のアーカイブ状態や期限もそのまま戻る。
       // 残す場合だけ所属を外す。通常の移動と同じ境界でセッションを切り替える。
       if (action.chats === "keep") {
-        for (const thread of affected) {
-          if (
-            thread.role === "chat" &&
-            !(thread.library && isTrashExpired(thread.library, ctx.now))
-          )
+        const projectThreadIds = index.threadIdsByProject.get(projectId);
+        if (projectThreadIds) {
+          const chatsToKeep: Thread[] = [];
+          for (const tid of projectThreadIds) {
+            const thread = state.threads[tid];
+            if (
+              thread &&
+              thread.role === "chat" &&
+              !(thread.library && isTrashExpired(thread.library, ctx.now))
+            ) {
+              chatsToKeep.push(thread);
+            }
+          }
+          if (chatsToKeep.length > 1) {
+            chatsToKeep.sort(
+              (a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+            );
+          }
+          for (const thread of chatsToKeep) {
             events.push(...chatMoveEvents(state, thread, CHAT_SCOPE, ctx));
+          }
         }
       }
     }
@@ -3384,26 +3602,32 @@ function decideLibraryChange(
 }
 
 function assertChatCanMove(state: OrchestratorState, chat: Thread): void {
-  if (hasUnfinishedWork(state, [chat]))
+  const index = getStateIndex(state);
+  if (isThreadUnfinished(state, index, chat))
     throw new OrchestratorError(
       "THREAD_BUSY",
       "Finish the turn and resolve pending requests before moving this chat.",
     );
   if (chat.projectId === CHAT_SCOPE) return;
-  if (
-    Object.values(state.threads).some(
-      (t) =>
-        t.projectId === chat.projectId &&
-        t.role === "worker" &&
-        (["running", "queued", "awaiting_permission"].includes(t.status) ||
-          !!findActiveTurnForThread(state, t.id) ||
-          !!state.pendingHandoverByThread[t.id]),
-    )
-  )
-    throw new OrchestratorError(
-      "THREAD_BUSY",
-      "Wait for this project's workers to finish before moving the chat.",
-    );
+  const projectThreadIds = index.threadIdsByProject.get(chat.projectId);
+  if (!projectThreadIds) return;
+  for (const tid of projectThreadIds) {
+    const t = state.threads[tid];
+    if (
+      t &&
+      t.role === "worker" &&
+      (t.status === "running" ||
+        t.status === "queued" ||
+        t.status === "awaiting_permission" ||
+        (index.activeTurnIdsByThread.get(t.id)?.size ?? 0) > 0 ||
+        Boolean(state.pendingHandoverByThread[t.id]))
+    ) {
+      throw new OrchestratorError(
+        "THREAD_BUSY",
+        "Wait for this project's workers to finish before moving the chat.",
+      );
+    }
+  }
 }
 
 /**
@@ -3466,6 +3690,19 @@ export function decide(
         preferredModel: command.model?.trim() || null,
         preferredEffort: command.effort?.trim() || null,
       };
+      const activeTurn = findActiveTurnForThread(state, threadId);
+      if (activeTurn) {
+        throw new OrchestratorError(
+          "THREAD_BUSY",
+          `Thread ${threadId} already has active turn ${activeTurn.id} (${activeTurn.status})`,
+        );
+      }
+      if (state.turns[turnId]) {
+        throw new OrchestratorError("ALREADY_EXISTS", `Turn ${turnId} already exists`);
+      }
+      if (state.messages[userMessageId]) {
+        throw new OrchestratorError("ALREADY_EXISTS", `Message ${userMessageId} already exists`);
+      }
       const created: DomainEvent = {
         eventId: ctx.nextId(),
         projectId,
@@ -3478,13 +3715,76 @@ export function decide(
         createdAt: ctx.now,
         payload: { thread },
       };
-      // 最初の発話にも通常のターン状態機械と at-most-once 制約を適用する。
-      const first = decide(
-        applyEventToState(state, created),
-        { type: "SendPrompt", projectId, threadId, turnId, userMessageId, text },
-        ctx,
+      // 最初の発話にも通常のターン状態機械と at-most-once 制約を適用する (単一 applyEventsToState パスで確定)。
+      const ordinal = getNextOrdinal(state, threadId);
+      const turn: Turn = {
+        id: turnId,
+        threadId,
+        engineSessionId: null,
+        triggerKind: "user",
+        trustLevel: "trusted",
+        status: "requested",
+        ordinal: getNextTurnOrdinal(state, threadId),
+        preambleBlobSha256: null,
+        startCheckpointRef: null,
+        endCheckpointRef: null,
+        errorKind: null,
+        errorDetail: null,
+        startedAt: ctx.now,
+        endedAt: null,
+      };
+      const userMessage: MessageItem = {
+        kind: "message",
+        id: userMessageId,
+        threadId,
+        turnId,
+        role: "user",
+        status: "complete",
+        text,
+        ordinal,
+        createdAt: ctx.now,
+      };
+      events.push(
+        created,
+        {
+          eventId: ctx.nextId(),
+          projectId,
+          repoId: null,
+          aggregateKind: "turn",
+          aggregateId: turn.id,
+          eventType: "TurnRequested",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: { turn, userMessage },
+        },
+        {
+          eventId: ctx.nextId(),
+          projectId,
+          repoId: null,
+          aggregateKind: "turn",
+          aggregateId: turn.id,
+          eventType: "MessageStarted",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: { item: userMessage, ordinal },
+        },
+        makeThreadStatusEvent(ctx, projectId, threadId, "running"),
       );
-      return { ...first, events: [created, ...first.events] };
+      outboxEffects.push({
+        id: ctx.nextId(),
+        projectId,
+        effectType: "START_TURN",
+        idempotencyClass: "at-most-once",
+        payload: {
+          threadId,
+          turnId,
+          userMessageId,
+          text,
+        },
+      });
+      return finalizeDecision(state, events, outboxEffects);
     }
 
     case "MoveChat": {
@@ -3495,7 +3795,12 @@ export function decide(
       if (command.expectedRevision !== undefined && command.expectedRevision !== thread.revision)
         throw new OrchestratorError("VERSION_CONFLICT", "Chat changed. Reopen the move menu.");
       assertChatCanMove(state, thread);
-      if (!destination || !["project", "new", "unfiled"].includes(destination.kind))
+      if (
+        !destination ||
+        (destination.kind !== "project" &&
+          destination.kind !== "new" &&
+          destination.kind !== "unfiled")
+      )
         throw new OrchestratorError("INVALID_STATE", "Choose a chat destination");
       const target = destination.kind === "unfiled" ? CHAT_SCOPE : destination.projectId;
       if (
@@ -3511,19 +3816,20 @@ export function decide(
           typeof destination.name !== "string"
         )
           throw new OrchestratorError("INVALID_STATE", "Invalid project details");
-        const project = decide(
-          state,
-          {
-            type: "CreateProject",
-            projectId: target,
-            primaryThreadId: destination.primaryThreadId,
-            name: destination.name.trim(),
-            defaultCoordinatorEngine: thread.preferredEngine,
-            defaultWorkerEngine: "codex",
-          },
-          ctx,
+        events.push(
+          buildCreateProjectEvent(
+            state,
+            {
+              type: "CreateProject",
+              projectId: target,
+              primaryThreadId: destination.primaryThreadId,
+              name: destination.name.trim(),
+              defaultCoordinatorEngine: thread.preferredEngine,
+              defaultWorkerEngine: "codex",
+            },
+            ctx,
+          ),
         );
-        events.push(...project.events);
       } else if (
         destination.kind === "project" &&
         (!Object.hasOwn(state.projects, target) || isHidden(state.projects[target]))
@@ -3534,72 +3840,7 @@ export function decide(
       return finalizeDecision(state, events, outboxEffects);
     }
     case "CreateProject": {
-      if (
-        typeof command.projectId !== "string" ||
-        !command.projectId ||
-        command.projectId === CHAT_SCOPE
-      )
-        throw new OrchestratorError("INVALID_STATE", "Reserved project ID");
-      if (state.projects[command.projectId]) {
-        throw new OrchestratorError(
-          "ALREADY_EXISTS",
-          `Project ${command.projectId} already exists`,
-        );
-      }
-      const project: Project = {
-        id: command.projectId,
-        name: command.name,
-        defaultCoordinatorEngine: command.defaultCoordinatorEngine,
-        defaultWorkerEngine: command.defaultWorkerEngine,
-        autoFailoverEnabled: false,
-        maxConcurrentWorkers: 4,
-        maxAutonomousTurns: 6,
-        worktreeSetupScript: command.worktreeSetupScript ?? null,
-        routingPreset: "balanced",
-        requireIndependentReview: true,
-        createdAt: ctx.now,
-        updatedAt: ctx.now,
-      };
-      if (!project.name.trim() || state.threads[command.primaryThreadId]) {
-        throw new OrchestratorError(
-          "INVALID_STATE",
-          "Provide a project name and a unique thread ID",
-        );
-      }
-      const repository: ProjectRepository | null = command.rootPath
-        ? {
-            id: command.repoId ?? ctx.nextId(),
-            projectId: command.projectId,
-            rootPath: command.rootPath,
-            ...(command.checkoutIdentity ? { checkoutIdentity: command.checkoutIdentity } : {}),
-            defaultBaseBranch: command.defaultBaseBranch ?? "main",
-            isPrimary: true,
-          }
-        : null;
-      if (repository) validateRepository(state, repository);
-      const primaryThread = newConversation(
-        {
-          id: command.primaryThreadId,
-          projectId: command.projectId,
-          role: "coordinator",
-          title: "Coordinator",
-          preferredEngine: command.defaultCoordinatorEngine,
-        },
-        ctx.now,
-      );
-
-      events.push({
-        eventId: ctx.nextId(),
-        projectId: command.projectId,
-        repoId: repository?.id ?? null,
-        aggregateKind: "project",
-        aggregateId: command.projectId,
-        eventType: "ProjectCreated",
-        eventVersion: repository ? 1 : 2,
-        commandId: ctx.commandId,
-        createdAt: ctx.now,
-        payload: { project, repository, primaryThread },
-      });
+      events.push(buildCreateProjectEvent(state, command, ctx));
       return finalizeDecision(state, events, outboxEffects);
     }
 
@@ -3608,17 +3849,30 @@ export function decide(
     case "SetPrimaryRepository": {
       const { projectId } = command;
       if (!state.projects[projectId]) throw new OrchestratorError("NOT_FOUND", "Project not found");
+      const index = getStateIndex(state);
       const previousId = selectRepository(state, projectId)?.id ?? null;
       let primaryRepoId = previousId;
       let repository: ProjectRepository;
-      const connected = Object.values(state.repositories).filter((r) => r.projectId === projectId);
       if (command.type === "AttachRepository") {
-        if (connected.some((r) => r.rootPath === command.rootPath)) {
-          throw new OrchestratorError("ALREADY_EXISTS", "This repository is already connected");
+        const projectRepoIds = index.repoIdsByProject.get(projectId);
+        if (projectRepoIds) {
+          for (const rid of projectRepoIds) {
+            if (state.repositories[rid]?.rootPath === command.rootPath) {
+              throw new OrchestratorError("ALREADY_EXISTS", "This repository is already connected");
+            }
+          }
         }
-        const prior = Object.values(state.detachedRepositories).find((r) =>
-          sameCheckout(r, command),
-        );
+        let prior: ProjectRepository | undefined;
+        const detachedIds = index.detachedRepoIdsByProject.get(projectId);
+        if (detachedIds) {
+          for (const rid of detachedIds) {
+            const candidate = state.detachedRepositories[rid];
+            if (candidate && sameCheckout(candidate, command)) {
+              prior = candidate;
+              break;
+            }
+          }
+        }
         repository = {
           id: prior?.id ?? command.repoId,
           projectId,
@@ -3639,41 +3893,56 @@ export function decide(
         if (command.type === "SetPrimaryRepository") {
           primaryRepoId = selected.id;
         } else {
-          const busy = Object.values(state.threads).some(
-            (t) =>
-              t.projectId === projectId &&
-              t.role === "worker" &&
-              t.repoId === selected.id &&
-              (findActiveTurnForThread(state, t.id) ||
+          const projectThreadIds = index.threadIdsByProject.get(projectId);
+          if (projectThreadIds) {
+            for (const tid of projectThreadIds) {
+              const t = state.threads[tid];
+              if (t?.role !== "worker" || t.repoId !== selected.id) {
+                continue;
+              }
+              const arenaStatus = t.arenaGroupId ? state.arenas[t.arenaGroupId]?.status : undefined;
+              if (
+                (index.activeTurnIdsByThread.get(t.id)?.size ?? 0) > 0 ||
                 t.status === "queued" ||
                 t.status === "awaiting_permission" ||
-                (t.arenaGroupId &&
-                  ["running", "ready"].includes(state.arenas[t.arenaGroupId]?.status ?? ""))),
-          );
-          if (busy)
-            throw new OrchestratorError(
-              "INVALID_STATE",
-              "Finish pending work or comparisons before disconnecting this repository",
-            );
-          if (selected.isPrimary)
-            primaryRepoId =
-              connected
-                .map((r) => r.id)
-                .filter((id) => id !== selected.id)
-                .sort()[0] ?? null;
+                arenaStatus === "running" ||
+                arenaStatus === "ready"
+              ) {
+                throw new OrchestratorError(
+                  "INVALID_STATE",
+                  "Finish pending work or comparisons before disconnecting this repository",
+                );
+              }
+            }
+          }
+          if (selected.isPrimary) {
+            let nextPrimary: string | null = null;
+            const projectRepoIds = index.repoIdsByProject.get(projectId);
+            if (projectRepoIds) {
+              for (const rid of projectRepoIds) {
+                if (rid !== selected.id && (nextPrimary === null || rid < nextPrimary)) {
+                  nextPrimary = rid;
+                }
+              }
+            }
+            primaryRepoId = nextPrimary;
+          }
         }
       }
-      const resetCoordinatorIds =
-        previousId === primaryRepoId
-          ? []
-          : Object.values(state.threads)
-              .filter((t) => t.projectId === projectId && t.role === "coordinator")
-              .map((t) => t.id);
-      if (resetCoordinatorIds.some((id) => findActiveTurnForThread(state, id))) {
-        throw new OrchestratorError(
-          "INVALID_STATE",
-          "Wait for Main chat to finish before changing its repository",
-        );
+      const resetCoordinatorIds: string[] = [];
+      if (previousId !== primaryRepoId) {
+        const coordIds = index.coordinatorThreadIdsByProject.get(projectId);
+        if (coordIds) {
+          for (const cid of coordIds) {
+            if (findActiveTurnForThread(state, cid)) {
+              throw new OrchestratorError(
+                "INVALID_STATE",
+                "Wait for Main chat to finish before changing its repository",
+              );
+            }
+            resetCoordinatorIds.push(cid);
+          }
+        }
       }
       events.push({
         eventId: ctx.nextId(),
@@ -7348,14 +7617,16 @@ export function decide(
 
       if (nextState === "closed" || nextState === "half_open") {
         let evalState = applyEventToState(state, circuitUpdatedEvent);
-        const skippedThreads = new Set(command.skipThreadIds ?? []);
-        for (const [pendingThreadId, pending] of Object.entries(
-          evalState.pendingHandoverByThread,
-        )) {
-          if (pending.targetEngine !== command.engine) {
+        const skippedThreads =
+          command.skipThreadIds && command.skipThreadIds.length > 0
+            ? new Set(command.skipThreadIds)
+            : null;
+        for (const pendingThreadId in evalState.pendingHandoverByThread) {
+          const pending = evalState.pendingHandoverByThread[pendingThreadId];
+          if (!pending || pending.targetEngine !== command.engine) {
             continue;
           }
-          if (skippedThreads.has(pendingThreadId)) {
+          if (skippedThreads?.has(pendingThreadId)) {
             continue;
           }
           const pendingThread = evalState.threads[pendingThreadId];

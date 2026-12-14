@@ -131,11 +131,17 @@ export class EventSink {
   private readonly stmtSetPrimaryRepo: Database.Statement;
   private readonly stmtResetCoordinatorCheckpoint: Database.Statement;
   private readonly stmtSupersedeActiveSessions: Database.Statement;
-  private readonly stmtSelectThreadWorktreeRepos: Database.Statement;
+  private readonly stmtDeleteWorktreesByThread: Database.Statement;
   private readonly stmtUpdateProjectLibrary: Database.Statement;
   private readonly stmtUpdateChatLibrary: Database.Statement;
   private stmtMoveChat: Database.Statement | null = null;
   private readonly stmtMigrateMainChatThread: Database.Statement;
+  private stmtMigrateReassignInbox: Database.Statement | null = null;
+  private stmtMigrateReassignWorktrees: Database.Statement | null = null;
+  private stmtMigrateReassignBtwChips: Database.Statement | null = null;
+  private stmtMigrateReassignChildWorkers: Database.Statement | null = null;
+  private stmtMigrateSetForkSeq: Database.Statement | null = null;
+  private stmtMigrateReassignPendingBtw: Database.Statement | null = null;
   private readonly stmtInsertThread: Database.Statement;
   private readonly stmtUpdateThreadEngine: Database.Statement;
   private readonly stmtUpdateThreadStatus: Database.Statement;
@@ -250,7 +256,9 @@ export class EventSink {
     );
     this.stmtDetachRepo = w.prepare(`UPDATE project_repositories SET attached = 0 WHERE id = ?`);
     this.stmtSetPrimaryRepo = w.prepare(
-      `UPDATE project_repositories SET is_primary = CASE WHEN id = ? THEN 1 ELSE 0 END WHERE project_id = ?`,
+      `UPDATE project_repositories
+       SET is_primary = CASE WHEN id = ? THEN 1 ELSE 0 END
+       WHERE project_id = ? AND is_primary != CASE WHEN id = ? THEN 1 ELSE 0 END`,
     );
     this.stmtResetCoordinatorCheckpoint = w.prepare(
       `UPDATE threads SET latest_checkpoint_ref = NULL, revision = revision + 1, updated_at = ?
@@ -260,8 +268,8 @@ export class EventSink {
     this.stmtSupersedeActiveSessions = w.prepare(
       `UPDATE engine_sessions SET status = 'superseded' WHERE thread_id = ? AND status = 'active'`,
     );
-    this.stmtSelectThreadWorktreeRepos = w.prepare(
-      `SELECT repo_id FROM thread_worktrees WHERE thread_id = ?`,
+    this.stmtDeleteWorktreesByThread = w.prepare(
+      `DELETE FROM thread_worktrees WHERE thread_id = ? RETURNING repo_id`,
     );
     this.stmtUpdateProjectLibrary = w.prepare(
       `UPDATE projects
@@ -905,17 +913,16 @@ export class EventSink {
         } else if (event.eventType === "RepositoryDetached") {
           this.stmtDetachRepo.run(repository.id);
         }
-        this.stmtSetPrimaryRepo.run(primaryRepoId, repository.projectId);
+        this.stmtSetPrimaryRepo.run(primaryRepoId, repository.projectId, primaryRepoId);
         for (const threadId of resetCoordinatorIds) {
           const updatedRow = this.stmtResetCoordinatorCheckpoint.get(event.createdAt, threadId) as
             | Record<string, unknown>
             | undefined;
           this.stmtSupersedeActiveSessions.run(threadId);
-          const previous = this.stmtSelectThreadWorktreeRepos.all(threadId) as {
+          const removed = this.stmtDeleteWorktreesByThread.all(threadId) as {
             repo_id: string;
           }[];
-          for (const row of previous) {
-            this.stmtDeleteWorktree.run(threadId, row.repo_id);
+          for (const row of removed) {
             ops.push({ op: "worktree.removed", threadId, repoId: row.repo_id });
           }
           const thread = this.mapThreadRow(updatedRow);
@@ -969,26 +976,34 @@ export class EventSink {
           updatedRow = this.stmtMigrateMainChatThread.get(title, threadId) as
             | Record<string, unknown>
             | undefined;
-          for (const table of ["coordinator_inbox", "thread_worktrees", "btw_chips"]) {
-            writer
-              .prepare(`UPDATE ${table} SET thread_id=? WHERE thread_id=?`)
-              .run(coordinator.id, threadId);
-          }
-          writer
-            .prepare(
-              "UPDATE threads SET parent_thread_id=? WHERE parent_thread_id=? AND role='worker' AND origin!='fork'",
-            )
-            .run(coordinator.id, threadId);
-          writer
-            .prepare(`UPDATE threads SET fork_from_seq=?
-            WHERE parent_thread_id=? AND origin='fork' AND fork_from_seq IS NULL`)
-            .run(event.payload.historyThroughSeq, threadId);
-          writer
-            .prepare(`UPDATE pending_worker_launches
-            SET btw_meta_json=json_set(btw_meta_json, '$.coordinatorThreadId', ?)
-            WHERE project_id=? AND json_valid(btw_meta_json)
-            AND json_extract(btw_meta_json, '$.coordinatorThreadId')=?`)
-            .run(coordinator.id, event.projectId, threadId);
+          this.stmtMigrateReassignInbox ??= writer.prepare(
+            "UPDATE coordinator_inbox SET thread_id=? WHERE thread_id=?",
+          );
+          this.stmtMigrateReassignWorktrees ??= writer.prepare(
+            "UPDATE thread_worktrees SET thread_id=? WHERE thread_id=?",
+          );
+          this.stmtMigrateReassignBtwChips ??= writer.prepare(
+            "UPDATE btw_chips SET thread_id=? WHERE thread_id=?",
+          );
+          this.stmtMigrateReassignChildWorkers ??= writer.prepare(
+            "UPDATE threads SET parent_thread_id=? WHERE parent_thread_id=? AND role='worker' AND origin!='fork'",
+          );
+          this.stmtMigrateSetForkSeq ??= writer.prepare(
+            `UPDATE threads SET fork_from_seq=?
+             WHERE parent_thread_id=? AND origin='fork' AND fork_from_seq IS NULL`,
+          );
+          this.stmtMigrateReassignPendingBtw ??= writer.prepare(
+            `UPDATE pending_worker_launches
+             SET btw_meta_json=json_set(btw_meta_json, '$.coordinatorThreadId', ?)
+             WHERE project_id=? AND json_valid(btw_meta_json)
+             AND json_extract(btw_meta_json, '$.coordinatorThreadId')=?`,
+          );
+          this.stmtMigrateReassignInbox.run(coordinator.id, threadId);
+          this.stmtMigrateReassignWorktrees.run(coordinator.id, threadId);
+          this.stmtMigrateReassignBtwChips.run(coordinator.id, threadId);
+          this.stmtMigrateReassignChildWorkers.run(coordinator.id, threadId);
+          this.stmtMigrateSetForkSeq.run(event.payload.historyThroughSeq, threadId);
+          this.stmtMigrateReassignPendingBtw.run(coordinator.id, event.projectId, threadId);
           ops.push({ op: "thread.upserted", thread: coordinator });
         } else {
           // Lazily prepared because EventSink is constructed before migrateChatThreads adds chat_context_start on legacy DBs.
