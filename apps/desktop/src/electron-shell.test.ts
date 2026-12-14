@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import type {
   DaemonStatusSnapshot,
   DesktopNotificationEvent,
@@ -7,7 +10,7 @@ import type {
   NotificationsPollResult,
   ShutdownParams,
 } from "@anyprojects/contracts";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type {
   ControlClientError,
   DaemonControl,
@@ -903,5 +906,116 @@ describe("createElectronHost", () => {
     expect(isSafeExternalUrl("https://example.com")).toBe(true);
     expect(isSafeExternalUrl("file:///etc/passwd")).toBe(false);
     expect(isSafeExternalUrl("javascript:alert(1)")).toBe(false);
+  });
+
+  it("skips missing app icon in dev launches and applies dock icon when present", () => {
+    const makeElectron = (
+      appPath: string,
+      setIcon: (iconPath: string) => void,
+      windowOptions: Record<string, unknown>[],
+    ) => ({
+      app: {
+        whenReady: async () => undefined,
+        on: () => undefined,
+        quit: () => undefined,
+        requestSingleInstanceLock: () => true,
+        getAppPath: () => appPath,
+        isPackaged: false,
+        dock: { setBadge: () => undefined, setIcon },
+      },
+      ipcMain: {
+        handle: () => undefined,
+        removeHandler: () => undefined,
+      },
+      BrowserWindow: class {
+        readonly webContents = { send: () => undefined };
+        constructor(options: Record<string, unknown>) {
+          windowOptions.push(options);
+        }
+        show() {}
+        hide() {}
+        focus() {}
+        isDestroyed() {
+          return false;
+        }
+        async loadURL() {}
+        on() {}
+      },
+      Tray: class {
+        setTitle() {}
+        setToolTip() {}
+        setContextMenu() {}
+        destroy() {}
+      },
+      Menu: { buildFromTemplate: (items: unknown[]) => items },
+      nativeImage: { createEmpty: () => ({}) },
+      Notification: class {
+        static isSupported() {
+          return true;
+        }
+        on() {}
+        show() {}
+      },
+      dialog: { showMessageBox: async () => ({ response: 0 }) },
+    });
+
+    const tmpRoot = mkdtempSync(path.join(tmpdir(), "anyprojects-desktop-icon-"));
+    try {
+      // Dev launch: web/anyprojects.png is missing; dock.setIcon must not be called.
+      const missingWindowOptions: Record<string, unknown>[] = [];
+      const missingDockCalls: string[] = [];
+      const devHost = createElectronHost(
+        makeElectron(
+          tmpRoot,
+          (iconPath) => {
+            missingDockCalls.push(iconPath);
+            throw new Error(`Failed to load image from path '${iconPath}'`);
+          },
+          missingWindowOptions,
+        ),
+      );
+      devHost.createWindow({ preloadPath: "/app/preload.cjs", title: "AnyProjects" });
+      expect("icon" in (missingWindowOptions[0] ?? {})).toBe(false);
+      expect(() => devHost.createTray()).not.toThrow();
+      expect(missingDockCalls).toEqual([]);
+
+      // Packaged launch: web/anyprojects.png exists; dock.setIcon and BrowserWindow icon are set.
+      const iconDir = path.join(tmpRoot, "web");
+      const iconPath = path.join(iconDir, "anyprojects.png");
+      mkdirSync(iconDir, { recursive: true });
+      writeFileSync(iconPath, "png-placeholder");
+
+      const packagedWindowOptions: Record<string, unknown>[] = [];
+      const packagedDockCalls: string[] = [];
+      const packagedHost = createElectronHost(
+        makeElectron(
+          tmpRoot,
+          (p) => {
+            packagedDockCalls.push(p);
+          },
+          packagedWindowOptions,
+        ),
+      );
+      packagedHost.createWindow({ preloadPath: "/app/preload.cjs", title: "AnyProjects" });
+      expect(packagedWindowOptions[0]?.["icon"]).toBe(iconPath);
+      packagedHost.createTray();
+      expect(packagedDockCalls).toEqual([iconPath]);
+
+      // Corrupt/unreadable icon: dock.setIcon throw must not abort createTray().
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      try {
+        const failingHost = createElectronHost(
+          makeElectron(tmpRoot, () => {
+            throw new Error("corrupt png");
+          }, []),
+        );
+        expect(() => failingHost.createTray()).not.toThrow();
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        warnSpy.mockRestore();
+      }
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -182,15 +183,20 @@ function createElectronNotificationHost(electron: ElectronModuleLike): Notificat
   };
 }
 
+function resolveAppIconPath(appPath: string): string | undefined {
+  const candidate = path.join(appPath, "web", "anyprojects.png");
+  return existsSync(candidate) ? candidate : undefined;
+}
+
 export function createElectronHost(electron: ElectronModuleLike): ElectronHost {
-  const icon = path.join(electron.app.getAppPath(), "web", "anyprojects.png");
+  const icon = resolveAppIconPath(electron.app.getAppPath());
   return {
     app: electron.app,
     ipcMain: electron.ipcMain,
     notifications: createElectronNotificationHost(electron),
     createWindow: ({ preloadPath, title, allowedUrl }) => {
       const win = new electron.BrowserWindow({
-        icon,
+        ...(icon ? { icon } : {}),
         title,
         width: 1280,
         height: 860,
@@ -206,7 +212,13 @@ export function createElectronHost(electron: ElectronModuleLike): ElectronHost {
       return win;
     },
     createTray: () => {
-      electron.app.dock?.setIcon(icon);
+      if (icon) {
+        try {
+          electron.app.dock?.setIcon(icon);
+        } catch (error) {
+          consoleLogger.warn(`failed to set dock icon from ${icon}: ${String(error)}`);
+        }
+      }
       return createElectronTrayHost(electron);
     },
     async confirm(request: ConfirmRequest) {
