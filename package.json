@@ -15,6 +15,7 @@
   "packageManager": "pnpm@10.33.0",
   "scripts": {
     "build": "pnpm -r build",
+    "package:mac": "node tools/package-mac.mjs",
     "typecheck": "pnpm -r typecheck",
     "test": "vitest run --testTimeout=20000 --exclude 'verification/**' --exclude 'tools/**'",
     "probe:acp": "pnpm --filter @anyprojects/acp-adapters probe",
@@ -34,8 +35,11 @@
   "devDependencies": {
     "@antithesishq/bombadil": "^0.8.0",
     "@biomejs/biome": "^2.2.0",
+    "@electron/packager": "20.3.1",
     "@tamat-llc/depgraph": "^0.7.6",
     "@types/node": "^22.15.0",
+    "electron-sqlite": "npm:better-sqlite3@13.2.0",
+    "esbuild": "0.28.2",
     "oxlint": "^1.63.0",
     "typescript": "^5.8.3",
     "vitest": "^3.2.4",

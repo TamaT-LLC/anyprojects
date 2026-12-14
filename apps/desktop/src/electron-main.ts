@@ -45,6 +45,7 @@ interface ElectronModuleLike {
   readonly app: ElectronAppLike & {
     getAppPath(): string;
     readonly isPackaged: boolean;
+    readonly dock?: { setIcon(icon: string): void };
   };
   readonly ipcMain: IpcMainLike;
   readonly BrowserWindow: new (options: Record<string, unknown>) => BrowserWindowLike;
@@ -182,12 +183,14 @@ function createElectronNotificationHost(electron: ElectronModuleLike): Notificat
 }
 
 export function createElectronHost(electron: ElectronModuleLike): ElectronHost {
+  const icon = path.join(electron.app.getAppPath(), "web", "anyprojects.png");
   return {
     app: electron.app,
     ipcMain: electron.ipcMain,
     notifications: createElectronNotificationHost(electron),
     createWindow: ({ preloadPath, title, allowedUrl }) => {
       const win = new electron.BrowserWindow({
+        icon,
         title,
         width: 1280,
         height: 860,
@@ -202,7 +205,10 @@ export function createElectronHost(electron: ElectronModuleLike): ElectronHost {
       attachWindowNavigationGuards(win.webContents, allowedUrl, electron.shell);
       return win;
     },
-    createTray: () => createElectronTrayHost(electron),
+    createTray: () => {
+      electron.app.dock?.setIcon(icon);
+      return createElectronTrayHost(electron);
+    },
     async confirm(request: ConfirmRequest) {
       const { response } = await electron.dialog.showMessageBox({
         type: "warning",
