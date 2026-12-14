@@ -13,6 +13,12 @@
 
 ### 1.2 ワイヤフレーム定義（`@anyprojects/contracts` 準拠）
 
+#### リポジトリの接続と対象指定
+
+- `CreateProject` の `rootPath` と `repoId` は省略可能。既存クライアントのパス付き作成も引き続き受け付ける。`AttachRepository`、`SetPrimaryRepository`、`DetachRepository` はローカルまたはリモートの `full` 権限で操作する。
+- `repositories.changed` は `projectId` と接続中の `repositories` 全件を返す。Store はその Project の一覧だけを置換する。既定変更時の `worktree.removed` と `thread.upserted` も同じ差分内で反映する。
+- `CreateThread` と `BtwRequested` では `repoId` の省略が既定、`null` が Workspace、文字列が明示選択を表す。Coordinator 作成時は `repoId` を指定できない。`--from` は Git の分岐元を必要とし、`ForkThread` は Workspace も含めて分岐元に従う。`StartArena` は選択した Git リポジトリ1件で比較する。切断した Worker から別の接続先を指定した場合は、その接続先のブランチを起点にする。`fromSeq` を指定した比較には元の接続先が必要。
+
 * **Server -> Client (`ServerFrame`)**:
   * `{ t: "snapshot", epoch, seq, state }`: 初回接続・`epoch`（サーバー起動世代）不一致・大ギャップ時に送信。`better-sqlite3` の同期読み取りと同一イベントループ tick 内でメモリ上の live `stream` テキストをマージ済みの自己完結スナップショット。
   * `{ t: "delta", prevSeq, seq, ops }`: `event_log.seq` は全プロジェクト共通のグローバル連番であるため、単一 Project 購読時の欠落を正確に検知できるよう「この Project の直前 `seq`」である **`prevSeq`** を必ず含める。
@@ -44,7 +50,7 @@
   * 一致している通常時は **`text` に一切触れず `setStore("items", id, "status", "complete")` のみを実行**する。DOM のテキストノードが差し替わらないため、確定時の二重表示やスクロールジャンプが原理的に起きない。
 * **非表示タブ最適化**: `document.hidden` 中は WebSocket 受信データを plain Map に文字列連結するだけで止め、`requestAnimationFrame`（または `visibilitychange` 復帰時）に1回だけ `setStore` へ反映する。
 * **プロジェクトの切り替え**は、保存した選択の復元とユーザー操作で同じ購読処理を通す。他プロジェクトの `lastSeq` は使わず、切り替え中の再接続でも新しいスナップショットを要求する。後から届いた旧プロジェクトのスナップショットで現在の選択を巻き戻さない。
-* **差分レビュー**では対象スレッドに `requestDiff` を送り、会話の `liveThreads` はそのまま維持する。
+* **差分レビュー**では Git 接続のある対象スレッドに `requestDiff` を送り、会話の `liveThreads` はそのまま維持する。接続変更と再接続時のスナップショットのどちらでも、既定が変わった Coordinator と接続を失った Worker の古い差分を破棄する。`repoId` がない応答は取得失敗として扱い、直前に取得した差分を保持して再取得を案内する。
 
 * **Arena のプレビュー** は [接続中だけ有効な配信](./02-backend-and-data-spec.md#6-arena-プレビューの配信) を使う。URL はコンポーネント内だけに置き、Store や `sessionStorage` に保存しない。プレビュー応答は現在の要求と比較 ID が一致し、形式検査を通過したときだけ表示する。8秒で応答がなければ解放し、要約から作業を続けられる。
 * iframe は `sandbox="allow-scripts"` と `referrerpolicy="no-referrer"` を指定し、初めて表示されるときに読み込む。表示モードやペイン幅の切り替えでは同一の iframe を維持する。同期対象は管理下のページのみ。送信元ウィンドウと不透明な Origin を確認し、0〜1 の有限なスクロール率だけを相手へ渡す。手動で添付できるのは `localhost`、`127.0.0.1`、`[::1]` のポート付き HTTP(S) URL に限る。認証情報・クエリ・フラグメント、UI・デーモンや他案と同じポートは拒否する。

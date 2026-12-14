@@ -14,6 +14,12 @@ const EXPECTED_OUT_FILES = ["chart.mmd", "report.md"];
 
 const MODELS = [
   {
+    name: "project-repositories",
+    spec: "ProjectRepositories.tla",
+    config: "ProjectRepositories.cfg",
+    view: "ProjectRepositories.view.mjs",
+  },
+  {
     name: "turn-outbox-recovery",
     spec: "TurnOutboxRecovery.tla",
     config: "TurnOutboxRecovery.cfg",

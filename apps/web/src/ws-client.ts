@@ -580,20 +580,19 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
 
   function createProject(input: {
     readonly name: string;
-    readonly rootPath: string;
+    readonly rootPath?: string;
     readonly defaultBaseBranch?: string;
     readonly defaultCoordinatorEngine?: EngineId;
     readonly defaultWorkerEngine?: EngineId;
   }) {
     const projectId = ulid();
-    const repoId = ulid();
+    const repoId = input.rootPath?.trim() ? ulid() : null;
     const primaryThreadId = ulid();
     const payload: ClientCommandPayload = {
       type: "CreateProject",
       name: input.name,
-      rootPath: input.rootPath,
+      ...(repoId && input.rootPath ? { rootPath: input.rootPath, repoId } : {}),
       projectId,
-      repoId,
       primaryThreadId,
       ...(input.defaultBaseBranch !== undefined
         ? { defaultBaseBranch: input.defaultBaseBranch }
@@ -612,7 +611,19 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     return { ...res, projectId, repoId, primaryThreadId };
   }
 
+  function changeRepository(
+    payload: Extract<
+      ClientCommandPayload,
+      { type: "AttachRepository" | "SetPrimaryRepository" | "DetachRepository" }
+    >,
+  ) {
+    const commandId = ulid();
+    store.trackPendingCommand({ commandId, type: payload.type });
+    return sendCommand(payload, commandId);
+  }
+
   function createThread(input: {
+    readonly repoId?: string | null;
     readonly projectId: string;
     readonly title: string;
     readonly role?: ThreadRole;
@@ -628,6 +639,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     const payload: ClientCommandPayload = {
       type: "CreateThread",
       projectId: input.projectId,
+      ...(input.repoId !== undefined ? { repoId: input.repoId } : {}),
       title: input.title,
       threadId,
       ...(input.role !== undefined ? { role: input.role } : {}),
@@ -917,6 +929,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
 
   function requestBtw(input: {
+    readonly repoId?: string | null;
     readonly projectId: string;
     readonly coordinatorThreadId: string;
     readonly text: string;
@@ -938,6 +951,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       {
         type: "BtwRequested",
         projectId: input.projectId,
+        ...(input.repoId !== undefined ? { repoId: input.repoId } : {}),
         coordinatorThreadId: input.coordinatorThreadId,
         text: input.text,
         ...(input.mentions !== undefined ? { mentions: [...input.mentions] } : {}),
@@ -987,6 +1001,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
 
   function startArena(input: {
+    readonly repoId?: string | null;
     readonly projectId: string;
     readonly sourceThreadId: string;
     readonly title: string;
@@ -1005,6 +1020,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       {
         type: "StartArena",
         projectId: input.projectId,
+        ...(input.repoId !== undefined ? { repoId: input.repoId } : {}),
         sourceThreadId: input.sourceThreadId,
         title: input.title,
         prompt: input.prompt,
@@ -1378,6 +1394,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     observePreviews,
     sendCommand,
     createProject,
+    changeRepository,
     createThread,
     sendPrompt,
     resolvePermission,

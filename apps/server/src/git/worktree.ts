@@ -9,6 +9,7 @@ import {
   realpath,
   rename,
   rm,
+  stat,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -244,7 +245,7 @@ interface ParsedNumstatEntry {
   readonly binary: boolean;
 }
 
-function assertSafeSegment(label: string, value: string): void {
+export function assertSafeSegment(label: string, value: string): void {
   if (
     !SAFE_SEGMENT_RE.test(value) ||
     value.includes("..") ||
@@ -260,6 +261,56 @@ function assertSafeGitRefArg(label: string, value: string): void {
   if (trimmed.length === 0 || trimmed.startsWith("-") || /\s/.test(trimmed)) {
     throw new Error(`Invalid git ref for ${label}: ${JSON.stringify(value)}`);
   }
+}
+
+/** 同じチェックアウトをシンボリックリンク経由で二重登録しない。 */
+export async function resolveRepositoryRoot(
+  path: string,
+  baseBranch: string,
+  connectedRoots: readonly string[] = [],
+): Promise<{ rootPath: string; checkoutIdentity: string }> {
+  if (!isAbsolute(path)) throw new Error("Enter the absolute path to a local Git repository");
+  assertSafeGitRefArg("baseBranch", baseBranch);
+  let root: string;
+  let topLevel: string;
+  let gitDir: string;
+  try {
+    root = await realpath(path);
+    const gitPath = async (flag: string) => {
+      const { stdout } = await execFileAsync("git", ["rev-parse", flag], {
+        cwd: root,
+        env: createIsolatedGitEnv(),
+        timeout: 5000,
+      });
+      // Git が付ける LF だけを取り除く。末尾の空白や改行もパスの一部。
+      return realpath(stdout.replace(/\n$/, ""));
+    };
+    [topLevel, gitDir] = await Promise.all([
+      gitPath("--show-toplevel"),
+      gitPath("--absolute-git-dir"),
+    ]);
+  } catch {
+    throw new Error("The local Git repository is unavailable. Check the path and permissions.");
+  }
+  if (topLevel !== root) throw new Error("Choose the root folder of the Git repository");
+  try {
+    await new GitWorktreeService().resolveBranchStartTarget(root, baseBranch);
+  } catch {
+    throw new Error(
+      `Base branch "${baseBranch}" has no commit here. Choose an existing branch or HEAD.`,
+    );
+  }
+  // 旧版の別名は二重接続の検出にだけ使い、保存先や再接続先には採用しない。
+  for (const previous of connectedRoots) {
+    if (previous === root || (await realpath(previous).catch(() => null)) === root)
+      throw new Error("This repository is already connected");
+  }
+  const identity = createHash("sha256");
+  for (const dir of [root, gitDir]) {
+    const info = await stat(dir, { bigint: true });
+    identity.update(`${dir}\0${info.dev}:${info.ino}:${info.birthtimeNs}\0`);
+  }
+  return { rootPath: root, checkoutIdentity: identity.digest("hex") };
 }
 
 export function sanitizeBranchSlug(slug: string): string {

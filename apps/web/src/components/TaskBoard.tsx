@@ -1,5 +1,6 @@
 import type {
   ArenaGroup,
+  ProjectRepository,
   PullRequestInfo,
   TaskItem,
   TaskStatus,
@@ -9,6 +10,7 @@ import type {
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { groupComparisonTasks } from "../project-activity.js";
 import { ConflictBadge, ENGINE_META } from "./EngineBadge.js";
+import { repositoryName, threadTarget } from "./RepositoryControls.js";
 
 export type TaskBoardViewMode = "kanban" | "list";
 
@@ -100,6 +102,7 @@ export interface TaskBoardProps {
   readonly tasks: readonly TaskItem[];
   readonly comparisons: readonly ArenaGroup[];
   readonly onSelectArena: (id: string) => void;
+  readonly repositories: readonly ProjectRepository[];
   readonly threads: Readonly<Record<string, Thread>>;
   readonly conflictsByThread: Readonly<Record<string, readonly ThreadConflictInfo[]>>;
   readonly prsByThread: Readonly<Record<string, readonly PullRequestInfo[]>>;
@@ -118,6 +121,7 @@ export interface TaskBoardProps {
 
 function TaskCard(props: {
   readonly task: TaskItem;
+  readonly repositories: readonly ProjectRepository[];
   readonly threads: Readonly<Record<string, Thread>>;
   readonly conflictsByThread: Readonly<Record<string, readonly ThreadConflictInfo[]>>;
   readonly prsByThread: Readonly<Record<string, readonly PullRequestInfo[]>>;
@@ -190,7 +194,8 @@ function TaskCard(props: {
             {(thread) => (
               <div class="mt-1 flex flex-wrap items-center gap-1.5">
                 <span class="truncate text-xs text-zinc-400">
-                  {ENGINE_META[thread().preferredEngine].label}
+                  {ENGINE_META[thread().preferredEngine].label} ·{" "}
+                  {threadTarget(thread(), props.repositories)}
                   <Show when={thread().title !== props.task.title}> · {thread().title}</Show>
                 </span>
               </div>
@@ -243,7 +248,13 @@ function TaskCard(props: {
                   >
                     Conversation
                   </button>
-                  <Show when={!assignedThread()?.readOnly && props.onOpenThreadDiff}>
+                  <Show
+                    when={
+                      !assignedThread()?.readOnly &&
+                      props.repositories.some((r) => r.id === assignedThread()?.repoId) &&
+                      props.onOpenThreadDiff
+                    }
+                  >
                     {(openDiff) => (
                       <button
                         type="button"
@@ -318,6 +329,7 @@ export function TaskBoard(props: TaskBoardProps) {
   const renderCard = (task: TaskItem) => (
     <TaskCard
       task={task}
+      repositories={props.repositories}
       threads={props.threads}
       conflictsByThread={props.conflictsByThread}
       prsByThread={props.prsByThread}
@@ -462,7 +474,11 @@ export function TaskBoard(props: TaskBoardProps) {
                   <strong>{arena.title}</strong>
                   <span>
                     {arena.status === "ready" ? "Compare" : "Follow"} {arena.workerThreadIds.length}{" "}
-                    versions →
+                    versions
+                    <Show when={props.repositories.find((r) => r.id === arena.repoId)}>
+                      {(repo) => ` · ${repositoryName(repo(), props.repositories)}`}
+                    </Show>{" "}
+                    →
                   </span>
                 </button>
                 <Show when={assignments().length}>

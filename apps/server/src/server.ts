@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import { accessSync, existsSync, constants as fsConstants, statSync } from "node:fs";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import {
@@ -19,6 +20,7 @@ import {
 } from "@anyprojects/contracts";
 import {
   type FileLockHandle,
+  PROCESS_SCOPE_ENV,
   reapOrphanProcesses,
   tryAcquireFileLock,
 } from "@anyprojects/mcp-bridge";
@@ -119,7 +121,7 @@ export interface StartServerOptions {
   readonly port?: number;
   /** Override path to native process-shim binary. */
   readonly shimPath?: string;
-  /** Whether to scan OS processes for stray ANYPROJECTS_THREAD_ID markers on startup (default true). */
+  /** 起動時に同じデータディレクトリの孤児プロセスを探す。既定は有効。 */
   readonly scanThreadMarkersOnStartup?: boolean;
   /** Whether to bind the local Unix Domain Socket control.sock with mode 0600 (default true). */
   readonly enableControlSocket?: boolean;
@@ -252,6 +254,10 @@ export async function startAnyProjectsServer(
     validateUdsSocketPathLength(mcpSockPath);
   }
   await mkdir(dataDir, { recursive: true });
+  // server.lock と同じ範囲で所有者を識別する。再起動やパスの別名で変化させない。
+  const processScope = createHash("sha256")
+    .update(await realpath(dataDir))
+    .digest("hex");
   if (resolvedControlSock) {
     await ensureSecureFallbackSocketDir(resolvedControlSock);
   }
@@ -361,6 +367,7 @@ export async function startAnyProjectsServer(
             engine: row.engine,
           })),
           scanThreadMarkers: options.scanThreadMarkersOnStartup ?? true,
+          processScope,
         });
         const reapedPids: number[] = [];
         for (const r of reapReport.recorded) {
@@ -509,7 +516,7 @@ export async function startAnyProjectsServer(
             ? { engineSpecFactory: options.engineSpecFactory }
             : {}),
           ...(options.createSpawner !== undefined ? { createSpawner: options.createSpawner } : {}),
-          ...(options.env !== undefined ? { env: options.env } : {}),
+          env: { ...options.env, [PROCESS_SCOPE_ENV]: processScope },
           ...(options.promptTimeoutMs !== undefined
             ? { promptTimeoutMs: options.promptTimeoutMs }
             : {}),

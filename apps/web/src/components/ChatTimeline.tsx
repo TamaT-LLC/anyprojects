@@ -4,6 +4,7 @@ import {
   type EngineCircuitStatus,
   type EngineId,
   type MessageItem,
+  type ProjectRepository,
   type SafeModeState,
   type Thread,
   type ThreadStatus,
@@ -53,6 +54,7 @@ import { ENGINE_META, EngineBadge, ThreadStatusDot, ToolCallStatusBadge } from "
 import { Icon } from "./Icon.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
 import { NextAction, type ProjectActions, WorkSummary } from "./ProjectActivity.js";
+import { RepositorySelect, threadTarget } from "./RepositoryControls.js";
 import { resolveEffectiveCircuitState } from "./RightInspector.js";
 
 const commandLabels: Record<string, string> = {
@@ -115,6 +117,7 @@ export interface SwitchEngineInput {
 }
 
 export interface BtwSlashSubmitInput {
+  readonly repoId?: string | null;
   readonly prompt: string;
   readonly engine?: EngineId;
   readonly readOnly: boolean;
@@ -127,6 +130,7 @@ export interface ForkSlashSubmitInput {
 }
 
 export interface ArenaSlashSubmitInput {
+  readonly repoId?: string;
   readonly requestPreview?: boolean;
   readonly engines: readonly EngineId[];
   readonly prompt: string;
@@ -156,7 +160,8 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly onComposerFocused: () => void;
   readonly hasProjectGoal: boolean;
   readonly loadingProject: boolean;
-  readonly onRequestCreateProject?: () => void;
+  readonly onRequestCreateProject?: (connect: boolean) => void;
+  readonly repositories: readonly ProjectRepository[];
   readonly onSendPrompt: (text: string) => void;
   readonly onBtwRequested: (input: BtwSlashSubmitInput) => void;
   readonly onForkThread: (input: ForkSlashSubmitInput) => void;
@@ -357,6 +362,37 @@ const starters = (hasProjectGoal: boolean) => [
   },
 ];
 
+/** 切断した Worker 自体への送信と、独立した新しい作業の開始を区別する。 */
+export function resolveDraftRepository(
+  thread: Pick<Thread, "id" | "repoId"> | undefined,
+  repositories: readonly Pick<ProjectRepository, "id" | "isPrimary">[],
+  selected: string | null | undefined,
+  text: string,
+) {
+  const parsed = parseSlashCommand(text);
+  const primary = repositories.find((repo) => repo.isPrimary)?.id;
+  const inherited = thread?.repoId === undefined ? primary : thread.repoId;
+  const repoId = selected === undefined ? inherited : selected;
+  const disconnected = !!thread?.repoId && !repositories.some((repo) => repo.id === thread.repoId);
+  const needsReconnect =
+    disconnected &&
+    (parsed.kind === "prompt" ||
+      parsed.kind === "fork" ||
+      (parsed.kind === "btw" && parsed.fromThreadId === thread.id));
+  const isArena =
+    parsed.kind === "arena" || (parsed.kind === "error" && parsed.command === "/arena");
+  const sideTask =
+    parsed.kind === "btw"
+      ? !parsed.fromThreadId
+      : parsed.kind === "error" &&
+        (parsed.command === "/btw" || parsed.command === "/ask") &&
+        !/\s--from(?:=|\s|$)/.test(text);
+  const showTarget = isArena
+    ? repositories.length > 0
+    : sideTask && (repositories.length > 0 || disconnected || !!repoId);
+  return { parsed, repoId, arenaRepoId: repoId ?? primary, isArena, showTarget, needsReconnect };
+}
+
 export function ChatTimeline(props: ChatTimelineProps) {
   const [comparing, setComparing] = createSignal(false);
   createEffect(
@@ -366,7 +402,27 @@ export function ChatTimeline(props: ChatTimelineProps) {
     ),
   );
   const timeline = createMemo(() => groupCompletedSteps(props.itemIds, props.items));
-  const suggestions = createMemo(() => starters(props.hasProjectGoal));
+  const suggestions = createMemo(() =>
+    props.repositories.length
+      ? starters(props.hasProjectGoal)
+      : [
+          {
+            title: "Define a goal",
+            icon: Blocks,
+            draft: "Help me define a clear goal and success criteria for this project: ",
+          },
+          {
+            title: "Make a plan",
+            icon: ListTodo,
+            draft: "Break the project into tasks and identify which can run in parallel. ",
+          },
+          {
+            title: "Research a topic",
+            icon: ScanSearch,
+            draft: "Research the following question and summarize the evidence: ",
+          },
+        ],
+  );
   const [commandMenu, setShowCommands] = createSignal<boolean | undefined>();
   const showCommands = () => commandMenu() ?? !!leadingSlashMatch();
   const [awayFromBottom, setAwayFromBottom] = createSignal(false);
@@ -394,6 +450,10 @@ export function ChatTimeline(props: ChatTimelineProps) {
       setLocalDraft(value);
     }
   };
+  const [target, setTarget] = createSignal<string | null>();
+  const draftRepository = createMemo(() =>
+    resolveDraftRepository(props.thread, props.repositories, target(), draft()),
+  );
   const [slashError, setSlashError] = createSignal<string | null>(null);
   const [showModelOptions, setShowModelOptions] = createSignal(false);
   const [localModelDraftsByKey, setLocalModelDraftsByKey] = createSignal<
@@ -505,6 +565,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
     on(
       () => props.thread?.id,
       () => {
+        setTarget(undefined);
         setShowCommands(undefined);
         setShowModelOptions(false);
         stickToBottom = true;
@@ -605,8 +666,12 @@ export function ChatTimeline(props: ChatTimelineProps) {
   };
 
   const canControlThread = () => props.canControlThread !== false;
-  const composerBlockedReason = () => props.composerBlockedReason ?? null;
-  const isComposerBlocked = () => composerBlockedReason() !== null;
+  const isComposerBlocked = () => props.composerBlockedReason != null;
+  const submissionBlockedReason = () =>
+    props.composerBlockedReason ??
+    (draftRepository().needsReconnect
+      ? "Reconnect this repository in Settings to continue this worker, or use /btw or /ask to start a new task."
+      : null);
 
   const handleScroll = () => {
     if (!scrollContainer) {
@@ -633,10 +698,10 @@ export function ChatTimeline(props: ChatTimelineProps) {
 
   const submitPrompt = () => {
     const text = draft().trim();
-    if (!text || !props.thread || !props.isConnected || isComposerBlocked()) {
+    if (!text || !props.thread || !props.isConnected || submissionBlockedReason()) {
       return;
     }
-    const parsed = parseSlashCommand(text);
+    const { parsed, repoId } = draftRepository();
     if (parsed.kind === "error") {
       setSlashError(parsed.message);
       return;
@@ -645,7 +710,12 @@ export function ChatTimeline(props: ChatTimelineProps) {
 
     switch (parsed.kind) {
       case "btw":
+        if (!parsed.fromThreadId && repoId && !props.repositories.some((r) => r.id === repoId)) {
+          setSlashError("Choose a connected repository or Workspace.");
+          return;
+        }
         props.onBtwRequested({
+          ...(!parsed.fromThreadId ? { repoId: repoId ?? null } : {}),
           prompt: parsed.prompt,
           readOnly: parsed.readOnly,
           ...(parsed.engine !== undefined ? { engine: parsed.engine } : {}),
@@ -658,20 +728,28 @@ export function ChatTimeline(props: ChatTimelineProps) {
           ...(parsed.title !== undefined ? { title: parsed.title } : {}),
         });
         break;
-      case "arena":
+      case "arena": {
         if (props.startingComparison) return;
+        const repoId = draftRepository().arenaRepoId;
+        if (!repoId || !props.repositories.some((r) => r.id === repoId)) {
+          setSlashError("Connect a repository in Settings to compare changes.");
+          return;
+        }
         props.onStartArena({
+          repoId,
           engines: parsed.engines,
           prompt: parsed.prompt,
         });
         setShowCommands(false);
         return;
+      }
       case "prompt":
         props.onSendPrompt(parsed.text);
         break;
     }
 
     setDraft("");
+    setTarget(undefined);
     setShowCommands(undefined);
     stickToBottom = true;
     setAwayFromBottom(false);
@@ -805,12 +883,27 @@ export function ChatTimeline(props: ChatTimelineProps) {
       <Show
         when={
           props.thread &&
-          (!isMain() || props.thread.readOnly || currentEngineCircuitState() !== "closed") &&
+          (!isMain() ||
+            props.repositories.length !== 1 ||
+            props.thread.readOnly ||
+            currentEngineCircuitState() !== "closed") &&
           props.thread
         }
       >
         {(t) => (
           <div class="ap-thread-meta">
+            <button
+              type="button"
+              class="min-w-0 truncate hover:text-sky-300"
+              onClick={() => props.onOpenPanel("settings")}
+              title="Manage repositories"
+            >
+              {isMain()
+                ? props.repositories.length
+                  ? `${props.repositories.length} repositories · ${threadTarget(t(), props.repositories)} primary`
+                  : "Workspace · Connect repository"
+                : threadTarget(t(), props.repositories)}
+            </button>
             <Show when={props.worktreeBranch}>
               {(branch) => (
                 <span class="flex min-w-0 items-center gap-1" title={branch()}>
@@ -917,22 +1010,30 @@ export function ChatTimeline(props: ChatTimelineProps) {
                   fallback={<span role="status">Opening project…</span>}
                 >
                   <Icon name={FolderGit2} size={34} class="text-sky-300" />
-                  <h2>
-                    {(props.projectCount ?? 0) > 0 ? "Open a project" : "Start with a repository"}
-                  </h2>
+                  <h2>{(props.projectCount ?? 0) > 0 ? "Open a project" : "Start a project"}</h2>
                   <p>
-                    Select a local Git repository to plan work, run tasks and review changes in one
-                    conversation.
+                    Start with a goal or open a local Git repository. You can connect more
+                    repositories as you go.
                   </p>
                   <Show when={props.onRequestCreateProject && canControlThread()}>
-                    <button
-                      type="button"
-                      disabled={!props.isConnected}
-                      class="ap-primary"
-                      onClick={() => props.onRequestCreateProject?.()}
-                    >
-                      Add local repository
-                    </button>
+                    <div class="flex flex-wrap items-center justify-center gap-3">
+                      <button
+                        type="button"
+                        disabled={!props.isConnected}
+                        class="ap-primary"
+                        onClick={() => props.onRequestCreateProject?.(false)}
+                      >
+                        New project
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!props.isConnected}
+                        class="ap-small"
+                        onClick={() => props.onRequestCreateProject?.(true)}
+                      >
+                        Open local repository
+                      </button>
+                    </div>
                   </Show>
                 </Show>
               </div>
@@ -1179,7 +1280,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
             class="mx-auto max-w-3xl"
             hidden={!canControlThread()}
           >
-            <Show when={composerBlockedReason()}>
+            <Show when={submissionBlockedReason()}>
               {(reason) => (
                 <div
                   role="note"
@@ -1202,6 +1303,24 @@ export function ChatTimeline(props: ChatTimelineProps) {
             </Show>
           </div>
 
+          <Show when={canControlThread() && draftRepository().showTarget}>
+            <div class="mb-2">
+              <RepositorySelect
+                label="Task target"
+                repositories={props.repositories}
+                value={
+                  draftRepository().isArena
+                    ? draftRepository().arenaRepoId
+                    : draftRepository().repoId
+                }
+                gitOnly={draftRepository().isArena}
+                onChange={(repoId) => {
+                  setTarget(repoId);
+                  setSlashError(null);
+                }}
+              />
+            </div>
+          </Show>
           <div class="ap-composer" hidden={!canControlThread()}>
             <textarea
               ref={composerTextarea}
@@ -1244,7 +1363,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 <Icon name={Terminal} size={17} />
                 <span class="ap-command-label">Commands</span>
               </button>
-              <Show when={canControlThread()}>
+              <Show when={canControlThread() && props.repositories.length > 0}>
                 <button
                   type="button"
                   class="ap-icon ap-command-toggle ap-open-compare"
@@ -1345,7 +1464,10 @@ export function ChatTimeline(props: ChatTimelineProps) {
                   aria-label="Send"
                   title="Send (Enter) · New line (Shift + Enter)"
                   disabled={
-                    !props.thread || !props.isConnected || isComposerBlocked() || !draft().trim()
+                    !props.thread ||
+                    !props.isConnected ||
+                    !!submissionBlockedReason() ||
+                    !draft().trim()
                   }
                   onClick={submitPrompt}
                 >
@@ -1358,6 +1480,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
           <Show when={comparing()}>
             <CompareDialog
               draft={draft()}
+              repositories={props.repositories}
+              initialRepoId={draftRepository().arenaRepoId}
               onClose={() => setComparing(false)}
               circuits={props.engineCircuits}
               now={props.circuitNowMs}

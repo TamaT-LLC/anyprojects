@@ -30,7 +30,7 @@ Node.js でラッパーを書くと1プロセスあたり数十 MB のオーバ�
 1. `setsid()` を呼び出して新しいセッション・プロセスグループ（`pgid = pid`）を作成する。
 2. 親（`server`）から継承した `stdin` / `stdout` / `stderr` はそのまま対象エージェント CLI へ素通しし、別 fd（例: `fd 3`）として渡された **lifeline pipe の read 端** を監視スレッド（または `kqueue`）で見張る（エージェント本体を `fork` + `execvp` で起動し、`fd 3` には `FD_CLOEXEC` を設定して孫には漏らさない）。
 3. `server` がクラッシュまたは `SIGKILL` されてカーネルが lifeline pipe の write 端を閉じた瞬間（EOF 検知）、`kill(-child_pgid, SIGTERM)` を送出し、5秒経過しても生存していれば `kill(-child_pgid, SIGKILL)` でプロセスグループ全体を確実に回収する。
-4. 孫プロセスが独自に `setsid()` で別グループへ脱出したケースへの二段目の防御として、全子プロセス環境変数に `ANYPROJECTS_THREAD_ID=<id>` を注入し、次回起動時の reaper で回収する。
+4. 孫プロセスが独自に `setsid()` で別グループに移っても回収できるよう、エージェントとその子孫に `ANYPROJECTS_THREAD_ID` と `ANYPROJECTS_PROCESS_SCOPE` を環境変数で引き継ぐ。後者はデータディレクトリの実体パスを SHA-256 でハッシュした値とする。別名のパスで再起動しても値は変わらず、別のデータディレクトリで同じスレッド ID を使っても区別できる。
 
 ### 1.2 単一ランタイム・PATH 解決・アップデート
 * **単一ランタイム**: Electron アプリバンドル内のバイナリを `ELECTRON_RUN_AS_NODE=1` で起動して `apps/server` を動かす。Node バージョン不一致や `better-sqlite3` ネイティブアドオンの ABI 二重ビルド・コード署名問題を排除する。
@@ -39,7 +39,7 @@ Node.js でラッパーを書くと1プロセスあたり数十 MB のオーバ�
 
 ### 1.3 起動時リカバリの厳格な7ステップ
 1. `flock(server.lock, LOCK_EX | LOCK_NB)` を取得。取得失敗時は既に別インスタンスが稼働中とみなして即 exit する。
-2. **Reaper 実行**: `processes` テーブルの `(pid, pgid, start_time)` を OS のプロセステーブルと照合（PID 再利用誤殺防止のため `start_time` 必須）し、残存 `pgid` を kill する。併せて `ANYPROJECTS_THREAD_ID` 環境変数を持つ孤児プロセスを掃除する。
+2. **Reaper 実行**では、`processes` テーブルの `(pid, pgid, start_time)` を OS のプロセステーブルと照合し、一致した残存グループを回収する。環境変数による追加の走査では、自分と同じ `ANYPROJECTS_PROCESS_SCOPE` と有効な `ANYPROJECTS_THREAD_ID` を持つプロセスに限定し、終了シグナルを送る直前にも PID、グループ、開始時刻を再確認する。旧版で起動したプロセスは、スレッド ID だけでは所有者を特定できないため、DB の記録と照合できるものだけを回収する。
 3. **Git ロック清掃**: 管理下リポジトリ・worktree に対して `git worktree prune` を実行し、稼働プロセス不在の stale な `index.lock`（管理下 worktree 内のみ）を除去する。
 4. **中断ターンの確定**: `turns.status IN ('dispatched', 'streaming')` のターンは**絶対に再送せず**、`TurnInterrupted` イベントを発行する。`journal.db` に残っていた途中テキストは `MessageInterrupted` イベントとして `main.db` に昇格コミットし、`journal.db` を空にする。
 5. **未決 Permission の失効**: `permissions.status = 'pending'` をすべて `PermissionExpired` に遷移させる。
@@ -75,6 +75,15 @@ Node.js でラッパーを書くと1プロセスあたり数十 MB のオーバ�
 ## 3. SQLite スキーマ定義（DDL）
 
 ### 3.1 `main.db`（イベントログ・Outbox・Projections）
+
+#### Project とリポジトリの対応
+
+- `ProjectCreated` は最初の接続を含む従来の v1 と `repository = null` の v2 を受け付ける。`RepositoryAttached`、`RepositoryDetached`、`PrimaryRepositoryChanged` は接続先、変更後の既定 ID、作業先を切り替える Coordinator の ID を保存する。
+- `project_repositories.attached = 1` の行だけを接続一覧に含める。既定は接続があれば1件、なければ0件。既定を外した場合は残りの ID の昇順で先頭を選ぶ。切断した行は Worktree、PR、履歴との参照を保持する。
+- サーバーは接続時にチェックアウトと Git ディレクトリの実体パス、デバイス番号、inode、作成時刻をハッシュ化して `checkout_identity` に保存する。同じ Project 内で実体パスと登録済みの識別子がともに一致する場合だけ旧 ID を再利用し、保留中の引き継ぎを再評価する。旧データの識別子は NULL のままにし、現在のリンク先から過去の実体を推定しない。
+- Worker の `ThreadCreated` v2 は `thread.repoId` に対象の ID または Git なしを示す `null` を記録する。Coordinator ではこのフィールドを省略する。旧 DB に `threads.repo_id` を追加するトランザクションで、既存 Worker に Worktree の対象を優先し、なければ当時の既定を記入する。次の起動時に Git なしの Worker を上書きしない。隔離が必要な Worker には `requires_worktree` を記録し、Worktree を作れなければ実行を止める。
+- Worktree の作成・削除が終わるまでその接続を外せない。Arena は `repo_id` に1件の接続先を保存し、採用前に勝者と Worktree の対象が一致するか確認する。既定変更時は Coordinator の古いセッションを終了扱いにし、最新の Git チェックポイントと Worktree の対応を解除する。会話、Shared Context、Worker の割り当て、ディスク上のファイルは保持する。履歴を復元するときは対象リポジトリ内のチェックポイントに限定する。
+- Git なしの作業ディレクトリは初回利用時に `<dataDir>/projects/<projectId>/workspace`（Coordinator）または `<dataDir>/projects/<projectId>/workers/<threadId>`（Worker）に作る。Git の Outbox、チェックポイント、競合検出、PR 作成は利用しない。
 
 ```sql
 -- 1. Event Sourcing & Outbox Core
@@ -142,14 +151,18 @@ CREATE TABLE project_repositories (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(id),
   root_path TEXT NOT NULL,
+  checkout_identity TEXT,
   default_base_branch TEXT NOT NULL,
-  is_primary INTEGER NOT NULL DEFAULT 1
+  is_primary INTEGER NOT NULL DEFAULT 1,
+  attached INTEGER NOT NULL DEFAULT 1
 );
 
 -- 3. Threads, Worktrees, Engine Sessions & Turns
 CREATE TABLE threads (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(id),
+  repo_id TEXT REFERENCES project_repositories(id),
+  requires_worktree INTEGER NOT NULL DEFAULT 0,
   role TEXT NOT NULL CHECK (role IN ('coordinator', 'worker')),
   origin TEXT NOT NULL CHECK (origin IN ('primary', 'spawned', 'btw', 'fork', 'arena')),
   arena_group_id TEXT,
@@ -389,6 +402,7 @@ CREATE TABLE processes (
 CREATE TABLE arenas (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(id),
+  repo_id TEXT REFERENCES project_repositories(id),
   title TEXT NOT NULL,
   prompt TEXT NOT NULL,
   base_commit TEXT NOT NULL,

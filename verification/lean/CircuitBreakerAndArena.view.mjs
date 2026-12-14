@@ -20,7 +20,7 @@ const LEMMA_LABELS = {
     group: "Quota フェイルオーバー",
   },
   arena_fairness_shared_snapshot: {
-    label: "有効 Arena の全 Worker は同一 (baseCommit, contextVersion) を共有",
+    label: "有効 Arena の全 Worker は同一 (repoId, baseCommit, contextVersion) を共有",
     group: "Arena 公平性",
   },
   adopt_produces_unique_winner: {

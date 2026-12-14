@@ -2,6 +2,7 @@ import type {
   ArenaGroup,
   ArenaPreviewResult,
   DiffFileEntry,
+  ProjectRepository,
   SafeModeState,
   Thread,
   ThreadDiffPayload,
@@ -48,6 +49,7 @@ import { ArenaPreview, createPreviewBridge } from "./ArenaPreview.js";
 import { statusBadgeStyle, UnifiedFilePatch } from "./DiffViewer.js";
 import { ENGINE_META } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
+import { repositoryName } from "./RepositoryControls.js";
 
 // Existing consumers import these helpers from this module.
 export {
@@ -65,6 +67,7 @@ export {
 type DecisionRequest = { readonly sent: boolean; readonly commandId: string };
 
 export interface ArenaSplitViewProps {
+  readonly repositories: readonly ProjectRepository[];
   readonly arena: ArenaGroup;
   readonly threads: Readonly<Record<string, Thread>>;
   readonly turns: Readonly<Record<string, Turn>>;
@@ -311,6 +314,11 @@ function adoptionReason(
 }
 
 export function ArenaSplitView(props: ArenaSplitViewProps) {
+  const repository = () => props.repositories.find((r) => r.id === props.arena.repoId);
+  const target = () => {
+    const repo = repository();
+    return repo ? repositoryName(repo, props.repositories) : "Disconnected repository";
+  };
   const highlightClient = () => props.highlightClient ?? getSharedShikiHighlightClient();
 
   const entries = createMemo(() =>
@@ -493,7 +501,9 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
     const target = decision();
     const entry = selected();
     if (target === "discard") return reviewable();
-    return Boolean(entry && target && !locked(entry) && target.revision === revision(entry));
+    return Boolean(
+      repository() && entry && target && !locked(entry) && target.revision === revision(entry),
+    );
   };
   const confirm = (strategy: ArenaAdoptionStrategy) => {
     if (!validDecision()) return;
@@ -695,7 +705,9 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                 : "Discarded"
               : `${entries().length} versions`}
           </span>
-          <span>{props.arena.prompt}</span>
+          <span title={repository()?.rootPath}>
+            <strong>{target()}</strong> · {props.arena.prompt}
+          </span>
         </summary>
         <p>
           Same starting commit <code>{props.arena.baseCommit.slice(0, 8) || "unavailable"}</code> ·
@@ -992,6 +1004,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
           discard={decision() === "discard"}
           count={entries().length}
           labelFor={labelFor}
+          repositoryPath={repository()?.rootPath}
           branch={props.worktrees?.[selected()?.threadId ?? ""]?.baseBranch}
           attached={!!attachments()[selected()?.threadId ?? ""]}
           preview={sourceFor(selected()?.threadId ?? "")}

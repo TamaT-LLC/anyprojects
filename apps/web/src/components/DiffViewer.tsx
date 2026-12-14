@@ -85,6 +85,7 @@ export interface DiffViewerProps {
   readonly isConnected: boolean;
   readonly isCreatingPr: boolean;
   readonly canCreatePr?: boolean;
+  readonly writableCheckout?: boolean;
   readonly prDraft?: PullRequestDraftState | undefined;
   readonly onPrDraftChange?:
     | ((key: string, next: PullRequestDraftState | null) => void)
@@ -338,8 +339,6 @@ export function DiffViewer(props: DiffViewerProps) {
   });
 
   createEffect(on(activeDraftKey, () => setSelectedFilePath(null)));
-  const outcome = () =>
-    props.thread?.finishSummary?.trim() || props.thread?.latestCheckpointSummary?.trim();
 
   const conflictingFiles = createMemo(() => collectConflictFiles(props.conflicts));
   const conflictThreadIds = createMemo(() => props.thread?.conflictThreadIds ?? []);
@@ -356,6 +355,7 @@ export function DiffViewer(props: DiffViewerProps) {
       !thread ||
       !props.isConnected ||
       props.canCreatePr === false ||
+      props.writableCheckout === false ||
       props.isCreatingPr
     ) {
       return;
@@ -381,27 +381,6 @@ export function DiffViewer(props: DiffViewerProps) {
       aria-label="Diff and Pull Request"
       class="space-y-3.5"
     >
-      <Show when={outcome() || props.thread?.finishNextSteps}>
-        <section class="ap-review-summary" aria-label="Result summary">
-          <Show when={outcome()}>
-            {(summary) => (
-              <>
-                <h3>What changed</h3>
-                <p>{summary()}</p>
-              </>
-            )}
-          </Show>
-          <Show when={props.thread?.finishNextSteps}>
-            {(steps) => (
-              <>
-                <h3>Next step</h3>
-                <p>{steps()}</p>
-              </>
-            )}
-          </Show>
-        </section>
-      </Show>
-
       {/* Conflict Warning Banner */}
       <Show when={hasConflicts()}>
         <div
@@ -593,8 +572,14 @@ export function DiffViewer(props: DiffViewerProps) {
         </Show>
 
         <Show
-          when={props.canCreatePr !== false}
-          fallback={<p class="text-sm text-zinc-400">Pull requests require full access.</p>}
+          when={props.canCreatePr !== false && props.writableCheckout !== false}
+          fallback={
+            <p class="text-sm text-zinc-400">
+              {props.writableCheckout === false
+                ? "Choose a Worker with a writable checkout to prepare a pull request."
+                : "Pull requests require full access."}
+            </p>
+          }
         >
           <details
             data-pr-form="true"

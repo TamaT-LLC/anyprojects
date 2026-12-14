@@ -65,7 +65,7 @@ STATECHART_MISE_DATA_DIR="$HOME/.cache/anyprojects-statechart-mise/lean" pnpm ve
 | `CircuitArena.failover_never_selects_failed_or_open`     | Primary 配下                   | `selectFailoverTarget` は失敗元エンジン自身および非 `closed`（`open` / `half_open`）のエンジンを絶対に選択しない                |
 | `CircuitArena.selectFailoverTarget_satisfies_candidate`  | Primary 配下                   | `selectFailoverTarget` が `some target` を返すとき `isFailoverCandidate` が真であることを示す配列走査補題                       |
 | `CircuitArena.all_open_returns_none`                     | Primary 配下                   | 全エンジンが非 `closed` のとき `selectFailoverTarget` は必ず `none` を返し、人間エスカレーションを強制し連鎖クォータ枯渇を防ぐ  |
-| `CircuitArena.arena_fairness_shared_snapshot`            | Primary 配下                   | `ValidArena` を満たす Arena 内の任意の 2 Worker は同一の `(baseCommit, contextVersion)` スナップショットを共有する              |
+| `CircuitArena.arena_fairness_shared_snapshot`            | Primary 配下                   | `ValidArena` を満たす Arena 内の任意の 2 Worker は同一の `(repoId, baseCommit, contextVersion)` スナップショットを共有する              |
 | `CircuitArena.adopt_produces_unique_winner`              | Primary 配下                   | 参加 Worker の勝者採用により `status = adopted`・`winnerId = some chosenId` が確定し、非勝者全員が `archived`・勝者が `winner` になる |
 | `CircuitArena.adopted_arena_irreversible`                | Primary 配下                   | `status = adopted` 確定後の `adoptWinner` は任意の候補 ID に対して必ず `none` を返し、勝者差し替え・二重採用を許さない          |
 | `CircuitArena.tripCircuit_blocks_and_excludes_failed`    | Auxiliary 監査                 | `QuotaExceededError` による `tripCircuit` 後は失敗元へのディスパッチが遮断され、選択されたフェイルオーバー先は元の状態でも `closed` である |

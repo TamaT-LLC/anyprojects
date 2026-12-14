@@ -12,9 +12,10 @@
 ## 2. コア機能仕様
 
 ### 2.1 異種混合 Coordinator × Worker オーケストレーション
-* 各 Project は1つの継続的なメイン会話である **Coordinator Thread** を持つ。
+* 各 Project は1つの継続的なメイン会話である **Coordinator Thread** を持つ。会話、タスク、Shared Context は Project に属し、Git リポジトリは0件以上接続できる。
+* 接続があれば1件を既定とする。Main chat は既定に追従し、各 Worker は作成時に選んだ1件または Git なしの **Workspace** に固定する。複数のリポジトリにまたがる作業は対象ごとに Worker を分け、Coordinator が結果を取りまとめる。
 * **Coordinator の責務**: ユーザーとの対話、要件のスコープ分解、適切なエンジンを選んだ Worker の並列起動（`spawn_worker` / `fork_arena`）、Worker 成果物の検収、Shared Context の更新のみを行う。**自らリポジトリのコードを編集してはならない。**
-* **Worker の責務**: 割り当てられた独立 Git Worktree 内で実装・テスト・調査を遂行し、完了・ブロック・質問時に必ず内蔵 MCP の `finish` ツールを呼び出して構造化レポートを返す。
+* **Worker の責務**: 割り当てられた Git Worktree または専用の作業ディレクトリで実装・テスト・調査を遂行し、完了・ブロック・質問時に必ず内蔵 MCP の `finish` ツールを呼び出して構造化レポートを返す。
 * **エンジン適材適所編成**:
   * Project のデフォルト設定に加え、タスク単位でエンジン・モデル・Effort を指定可能（例: Coordinator = Claude Fable、全体調査 Worker = Grok Build、並列実装 Worker = Codex、クロスレビュー Worker = Antigravity）。
 
@@ -23,23 +24,24 @@ Coordinator と議論中に思いついた別件の修正や調査を、Coordina
 
 * **起動フロー**:
   1. ユーザーが Composer から `/btw [--engine <id>] [--from <workerId>] <指示>` を送信。
-  2. Server は **Coordinator の LLM ターンを回さず**、`BtwRequested` コマンドから直接 Worker Thread と Worktree を生成して起動する。
+  2. Server は **Coordinator の LLM ターンを回さず**、`BtwRequested` コマンドから直接 Worker を起動する。入力欄で接続先または Workspace を選ぶ。
   3. Coordinator の `coordinator_inbox` には `wakes: false` の `btw_spawned` アイテムのみを記録する（Coordinator を無理に起こさず、次回ターン時に「裏で `/btw` が走っている」事実だけプリアンブルで共有）。
 * **ブランチ起点ルール**:
-  * デフォルト: プロジェクトのローカル base branch が指す現在の commit SHA（ネットワーク `git fetch` は行わない）。
-  * `--from <workerId>` 明示時のみ: 指定 Worker の最新 Git Checkpoint Ref から stacked branch として分岐。
+  * Git を使う場合は選択したリポジトリのローカル base branch が指す現在の commit SHA（ネットワーク `git fetch` は行わない）。
+  * `--from <workerId>` では元の Worker のリポジトリを引き継ぎ、そのチェックポイントまたは Worktree の起点から分岐する。Workspace はこの指定に使えない。
   * メインチェックアウトの未コミット変更は含めない。
 * **UI 表現と通知**:
   * Coordinator チャットのタイムラインには会話メッセージではなくコンパクトな **`btwChip`**（ステータスバッジ＋クリックで該当 Worker を開く導線）のみを表示する。
   * `/btw` Worker の完了・質問は OS ネイティブ通知および Task Board でユーザーへ直接通知する。
 * **Read-Only バリアント (`/ask` または `/btw --read-only`)**:
-  * ファイル変更を伴わない即答質問用に、Worktree を切らず detached HEAD 参照のみで走る軽量モードを構文レベルで分離して提供する（意図判定に LLM を使わない）。
+  * 選択した作業先でファイル変更を許可しない。通常の Git 参照は新しい Worktree を作成せず、Git の履歴から分岐するときは読み取り専用の detached HEAD を使う。
 
 ### 2.3 `/fork` と Arena（Best-of-N 異種エンジン同時比較）
 同じ前提条件から複数のアプローチや異なるエンジンを競わせ、実際の成果物や作業結果を見比べて採用する案を決める機能。
 
-* **単一 `/fork`**: 指定したターン境界の Git Checkpoint Ref と会話時点（`fork_from_seq`）から新しい Worker Thread + Worktree を分岐する。同種エンジンかつ `caps.fork === true` の場合は ACP `session/fork` を fast path として利用し、異種エンジンまたは `fork` 非対応エンジン（Grok 等）では決定的 Rehydration を用いる。
+* **単一 `/fork`** は元の会話の対象を引き継ぐ。Git ありでは指定したターン境界の Git Checkpoint Ref と会話時点（`fork_from_seq`）から新しい Worker Thread + Worktree を分岐する。Workspace では会話を引き継ぎ、ファイルは複製しない。同種エンジンかつ `caps.fork === true` の場合は ACP `session/fork` を fast path として利用し、異種エンジンまたは `fork` 非対応エンジン（Grok 等）では決定的 Rehydration を用いる。
 * **Arena 実行 (`fork_arena`)**:
+  * 1つの Arena につき1件の接続先を選ぶ。異なるリポジトリのチェックポイントは使わない。Git の接続が0件の場合は比較・採用を開始できない。
   * 2〜4個のエンジン（例: `["claude", "codex"]`）に対し、**① 同一 `baseCommit`（Checkpoint Ref）、② 同一タスクプロンプト、③ 同一 `SharedContext` バージョン** を渡して並列実行する（公平性の3条件）。
   * **Worktree セットアップフック**: Worktree には `.env` や `node_modules` が引き継がれないため、Project 設定で `worktreeSetupScript`（例: `.env` シンボリックリンク作成、`pnpm install --offline` 等）を定義でき、Worktree 作成直後に自動実行する。
   * **比較の開始** は会話の **Compare** から、依頼と2〜4個のエンジンを選ぶ。Web 変更のプレビューを依頼する場合、全候補のプロンプトに同じ条件を加える。送信前は編集・キャンセルできる。`/arena` で明示的に指定したプロンプトはそのまま渡す。
@@ -79,7 +81,9 @@ Coordinator と議論中に思いついた別件の修正や調査を、Coordina
 
 ### 3.1 作業を始める
 
-初回は **Add local repository** または左上の **New** から、デーモンの動作するマシン上の Git リポジトリを登録する。フォルダ名をプロジェクト名の初期値とし、作成時に Coordinator、Worker、ベースブランチを変更できる。作成成功後にそのプロジェクトの **Main chat** を開く。
+初回は **New project** から名前だけで作成できる。**Open local repository** ではデーモンの動作するマシン上の Git リポジトリを指定し、フォルダ名をプロジェクト名の初期値にする。どちらも作成後は **Main chat** に進む。
+
+**Settings → Repositories** で接続、既定の変更、切断ができる。最初に接続した1件が既定になる。既定を切断すると残りから1件を選び、最後の1件を切断すると Workspace に戻る。Main chat の実行中は既定を変更できない。実行中、待機中、承認待ち、比較中の Worker が使うリポジトリは作業の終了後に切断する。切断してもファイルと履歴は残る。同じプロジェクトで元のパスにある同じチェックアウトを再接続すると、その Worker を再開できる。別のクローンに差し替えた場合や、旧版で登録したため実体を確認できない場合は新規接続として扱い、元の Worker は切断状態で残す。
 
 プロジェクトごとに中心となる会話を1つ置く。初回の例文は下書きに入り、ユーザーが送信するまで作業を開始しない。入力欄の **Commands** から `/btw`、`/ask`、`/fork`、`/arena` を選べる。エンジンの選択、モデルと推論強度の変更、実行中ターンの停止も入力欄にまとめる。
 
@@ -96,6 +100,7 @@ Coordinator と議論中に思いついた別件の修正や調査を、Coordina
 ### 3.3 作業の確認と実行管理
 
 * **Tasks** はリストとカンバンを切り替えられる。進行中・選択待ちの Arena は比較単位で1件と数える。各案の状態を調べるときは **Individual tasks** を開く。タスクの依頼はメイン会話の下書きを用意し、既存の下書きがあれば保持する。手動で作成した Worker は自動でタスクにはならない。
+* **Changes** で Workspace の Worker を選ぶと作業要約と次の作業を表示し、Git 差分と PR 操作は表示しない。ローカル画面では初回利用時に作成される保存先のパスを案内する。接続済みの Worker は自身のリポジトリとベースブランチを使う。
 * **Changes** では要約、次の作業、競合と変更範囲を先に確認し、必要なファイルを選んで差分を開く。進捗行の **Changes** から、会話の購読先を変えずに別の Worker の変更を確認できる。対象の選択、競合、差分、PR の作成先と下書きを同じスレッドに揃える。
 * **Settings & status** を開くと、**General** でエンジンや作業環境、**Subscriptions** で外部イベントと定期実行、**Remote access** でペアリングやホストの更新操作を管理できる。Remote Supervisor の操作範囲は `@anyprojects/contracts` に従う。
 

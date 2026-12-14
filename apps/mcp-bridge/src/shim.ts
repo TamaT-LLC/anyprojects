@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 export const THREAD_MARKER_ENV = "ANYPROJECTS_THREAD_ID";
+export const PROCESS_SCOPE_ENV = "ANYPROJECTS_PROCESS_SCOPE";
 export const PROCESS_SHIM_ENV = "ANYPROJECTS_PROCESS_SHIM_PATH";
 export const DEFAULT_SHIM_GRACE_MS = 5_000;
 

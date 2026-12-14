@@ -3055,6 +3055,7 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
         // Subscribe BOTH proj-cr and proj-other BEFORE ResetCircuitBreaker so circuit broadcasts and
         // cross-project btw.updated/handover routing are verified simultaneously!
         const gwCross = new WsGateway({
+          port: 0,
           epoch: "e-cross-iso",
           mainDb: h.db,
           commandQueue: h.queue,
@@ -5123,6 +5124,7 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
         const latestBeforeReconnect = h.db.readLatestSeq("proj-cr");
         expect(latestBeforeReconnect).toBeGreaterThan(0);
         const gwZeroDelta = new WsGateway({
+          port: 0,
           epoch: "e-zero-delta",
           mainDb: h.db,
           commandQueue: h.queue,
@@ -5874,6 +5876,7 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
           },
         });
         const gwReconnectB = new WsGateway({
+          port: 0,
           epoch: "e-r14-reconnect",
           mainDb: h.db,
           commandQueue: h.queue,

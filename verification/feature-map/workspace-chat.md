@@ -3,7 +3,7 @@
 ## Sub-features
 
 - The project name and goal link sit above Main chat. Use `main[data-thread-id]` to identify the live thread.
-- The empty workspace offers **Add local repository**. After creation, the starter buttons fill the **Message** field without sending. Once a goal is saved, **Plan this goal** prepares a request to break it into parallel tasks for review.
+- 初回の **New project** は名前のみで作成でき、**Open local repository** からは Git 付きで開始できる。作成後の例文は **Message** 欄に下書きとして入る。目標を保存すると **Plan this goal** で並列作業への分解を依頼できる。
 - Every message has `data-message-id`, `data-message-role` and `data-message-status`. Consecutive completed tools in the same turn share a single expandable row. Failed, running and cancelled tools stay separate. **Stop Turn** is available during active turns with sufficient scope.
 - **Project progress** groups tracked work and independent workers. Select a task to open its thread, **Changes** to review it in place, or **Compare** for an Arena. Chat shows up to two active comparisons, counting the action above the composer. **View all … comparisons in Tasks** opens the full queue.
 - **Inbox** counts outstanding human decisions for this project independently of the coordinator's machine queue. The main composer suggests one action at a time. The priority order is approval, usage limit, input, comparison, task review, and proposed updates.
@@ -16,6 +16,16 @@
 4. Draft another message, open a worker diff from progress and switch the target in **Review changes in**. Verify the draft and `main[data-thread-id]` stay unchanged.
 5. Use **New worker** under Workers and add a thread. The worker count matches the rows in `section[aria-label="Workers"]` and the new conversation receives focus.
 6. Switch projects and reload in the same tab. Check that the saved selection and draft return and subscriptions settle. A stale snapshot cannot switch back to the previous project.
+
+## リポジトリの接続確認
+
+1. **New project** で名前だけを入力し、Main chat と Git なしの Worker が使えることを確認する。
+2. **Settings** の `section[aria-label="Repositories"]` で **Connect repository** から2件接続する。**Make primary** を選び、既定表示が1件だけであることを確認する。
+3. **New worker** の **Worker target** で既定以外を指定する。**Workspace · No Git** を選んだ別の Worker には Git 差分と PR 操作を表示しない。
+4. 対象を **Disconnect** して確認ダイアログで確定する。その Worker は送信できず、元のパスの同じチェックアウトを再接続すると送信できる。別のクローンへの差し替えや識別情報のない旧接続では元の Worker を再開しない。既存の Workspace の Worker には影響しない。
+5. **New worker** と `/ASK` の下書きで同じ接続先を明示的に選び、最後の接続を外す。両方の下書きで **Workspace · No Git** を選び直せる。作業完了後、**Changes** に要約が表示され、Git 操作は表示されない。
+6. 切断済みの Worker で通常の送信と `/fork` が無効なことを確認する。`/btw` と `/ask` は **Task target** で Workspace を選べる。別のリポジトリを接続すると、そのリポジトリを指定して `/arena` を開始できる。元の Worker の作業先は変わらない。続けて元の接続先も再接続すると、サイドバーと会話ヘッダーの両方で **Disconnected repository** が元のリポジトリ名に変わり、通常の送信を再開できる。
+7. リポジトリのあるプロジェクトで **New worker** のタイトルを入力し、別プロジェクトへ移動してから戻る。読み込み中は **Add** と Enter で送信できない。読み込み後は下書きが残り、既定のリポジトリと **Isolated Git Worktree** が選択されている。
 
 ## Driving it with harness
 

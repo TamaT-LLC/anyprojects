@@ -14,6 +14,7 @@ import {
   type Permission,
   type PermissionDecision,
   type Project,
+  type ProjectRepository,
   type PullRequestInfo,
   previewProjectRoutingSlots,
   type RemoteAuthContext,
@@ -59,6 +60,7 @@ import {
 import { Icon } from "./Icon.js";
 import { formatReminderTime } from "./LeftSidebar.js";
 import { type IssueDeviceTokenFormInput, RemoteAccessPanel } from "./RemoteAccessPanel.js";
+import { type ChangeRepository, RepositorySettings, threadTarget } from "./RepositoryControls.js";
 import {
   type AppendContextEntryInput,
   type ArchEditSectionDraftState,
@@ -308,6 +310,9 @@ export interface RightInspectorProps {
   readonly epoch: string | null;
   readonly seq: number;
   readonly activeProject: Project | undefined;
+  readonly localProjectsPath: string | null;
+  readonly repositories: readonly ProjectRepository[];
+  readonly onRepositoryChange: ChangeRepository;
   readonly activeTurn: Turn | undefined;
   readonly selectedThreadId: string | null;
   readonly threads: Readonly<Record<string, Thread>>;
@@ -444,6 +449,22 @@ export function RightInspector(props: RightInspectorProps) {
     props.selectedThreadId ? props.threads[props.selectedThreadId] : undefined,
   );
 
+  const hasReviewRepository = () =>
+    props.repositories.some((repo) =>
+      props.reviewThread?.repoId === undefined
+        ? repo.isPrimary
+        : repo.id === props.reviewThread.repoId,
+    );
+  const outcome = () =>
+    props.reviewThread?.finishSummary?.trim() ||
+    props.reviewThread?.latestCheckpointSummary?.trim();
+
+  const reviewWorkspacePath = () => {
+    const thread = props.reviewThread;
+    if (!thread || thread.repoId || !props.localProjectsPath) return undefined;
+    const suffix = thread.role === "worker" ? `workers/${thread.id}` : "workspace";
+    return `${props.localProjectsPath}/${thread.projectId}/${suffix}`;
+  };
   const serverSetupScript = () => props.activeProject?.worktreeSetupScript ?? "";
 
   const effectiveSetupScriptDraft = () => {
@@ -521,6 +542,7 @@ export function RightInspector(props: RightInspectorProps) {
       props.visible &&
       tab === "diff" &&
       tid &&
+      hasReviewRepository() &&
       props.isConnected &&
       props.diff === undefined &&
       !props.diffError &&
@@ -863,6 +885,7 @@ export function RightInspector(props: RightInspectorProps) {
         <Switch>
           <Match when={activeTab() === "tasks"}>
             <TaskBoard
+              repositories={props.repositories}
               tasks={props.tasks}
               comparisons={[...props.activity.ready, ...props.activity.comparing]}
               onSelectArena={props.onSelectArena}
@@ -940,7 +963,8 @@ export function RightInspector(props: RightInspectorProps) {
                 <For each={Array.from(props.activity.byId.values())}>
                   {(thread) => (
                     <option value={thread.id} selected={thread.id === props.reviewThread?.id}>
-                      {thread.title} · {ENGINE_META[thread.preferredEngine].label}
+                      {thread.title} · {threadTarget(thread, props.repositories)} ·{" "}
+                      {ENGINE_META[thread.preferredEngine].label}
                     </option>
                   )}
                 </For>
@@ -959,33 +983,81 @@ export function RightInspector(props: RightInspectorProps) {
                 </button>
               )}
             </Show>
-            <Show when={props.diffError}>
+            <Show when={outcome() || props.reviewThread?.finishNextSteps}>
+              <section class="ap-review-summary" aria-label="Result summary">
+                <Show when={outcome()}>
+                  {(summary) => (
+                    <>
+                      <h3>What changed</h3>
+                      <p>{summary()}</p>
+                    </>
+                  )}
+                </Show>
+                <Show when={props.reviewThread?.finishNextSteps}>
+                  {(steps) => (
+                    <>
+                      <h3>Next step</h3>
+                      <p>{steps()}</p>
+                    </>
+                  )}
+                </Show>
+              </section>
+            </Show>
+            <Show when={hasReviewRepository() && props.diffError}>
               {(message) => (
                 <p role="alert" class="text-sm text-rose-300">
                   {message()}
                 </p>
               )}
             </Show>
-            <DiffViewer
-              projectId={props.activeProject?.id}
-              projectName={props.activeProject?.name}
-              thread={props.reviewThread}
-              worktree={props.reviewWorktree}
-              diff={props.diff}
-              diffLoading={props.diffLoading}
-              diffError={props.diffError}
-              conflicts={reviewConflicts()}
-              threads={props.threads}
-              prs={props.prs}
-              defaultBaseBranch={props.defaultBaseBranch}
-              isConnected={props.isConnected}
-              isCreatingPr={props.isCreatingPr}
-              canCreatePr={isAllowed("CreatePullRequest")}
-              prDraft={props.prDraft}
-              onPrDraftChange={props.onPrDraftChange}
-              onRequestDiff={props.onRequestDiff}
-              onCreatePullRequest={props.onCreatePullRequest}
-            />
+            <Show
+              when={hasReviewRepository()}
+              fallback={
+                <div class="space-y-2 text-xs leading-relaxed text-zinc-400">
+                  <p>
+                    {props.reviewThread?.repoId
+                      ? "Reconnect this repository to review changes."
+                      : "Workspace files have no Git diff or pull requests."}
+                  </p>
+                  <Show when={reviewWorkspacePath()}>
+                    {(path) => (
+                      <div>
+                        <p>Local folder · Created on first use</p>
+                        <code class="block select-all break-all text-zinc-200">{path()}</code>
+                      </div>
+                    )}
+                  </Show>
+                </div>
+              }
+            >
+              <DiffViewer
+                projectId={props.activeProject?.id}
+                projectName={props.activeProject?.name}
+                thread={props.reviewThread}
+                worktree={props.reviewWorktree}
+                diff={props.diff}
+                diffLoading={props.diffLoading}
+                diffError={props.diffError}
+                conflicts={reviewConflicts()}
+                threads={props.threads}
+                prs={props.prs}
+                defaultBaseBranch={props.defaultBaseBranch}
+                isConnected={props.isConnected}
+                isCreatingPr={props.isCreatingPr}
+                canCreatePr={isAllowed("CreatePullRequest")}
+                writableCheckout={
+                  props.reviewThread?.role === "worker" &&
+                  !props.reviewThread.readOnly &&
+                  (props.reviewWorktree
+                    ? Boolean(props.reviewWorktree.branchName)
+                    : !props.reviewThread.requiresWorktree)
+                }
+                prDraft={props.prDraft}
+                onPrDraftChange={props.onPrDraftChange}
+                onRequestDiff={props.onRequestDiff}
+                onCreatePullRequest={props.onCreatePullRequest}
+              />
+            </Show>
           </Match>
 
           <Match when={activeTab() === "subs"}>
@@ -1321,6 +1393,16 @@ export function RightInspector(props: RightInspectorProps) {
             </Show>
           </Match>
           <Match when={activeTab() === "settings"}>
+            <Show when={props.activeProject?.id} keyed>
+              {(projectId) => (
+                <RepositorySettings
+                  projectId={projectId}
+                  repositories={props.repositories}
+                  editable={props.isConnected && isAllowed("AttachRepository")}
+                  onChange={props.onRepositoryChange}
+                />
+              )}
+            </Show>
             {/* Project Settings & New Worker Auto-Routing */}
             <Show when={props.activeProject}>
               {(project) => (

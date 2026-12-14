@@ -31,6 +31,7 @@ type PageSnapshot = {
   readonly selectedEngine: string;
   readonly threadCount: number;
   readonly workerCountsMatch: boolean;
+  readonly repositoriesConsistent: boolean;
   readonly userMessageCount: number;
   readonly assistantMessageCount: number;
   readonly streamingMessageCount: number;
@@ -145,6 +146,16 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     ? Array.from(leftAside.querySelectorAll('button[data-thread-item="true"]'))
     : [];
   const threadCount = threadButtons.length;
+  const repositoriesConsistent = Array.from(
+    doc.querySelectorAll('section[aria-label="Repositories"]'),
+  ).every((panel) => {
+    const rows = Array.from(panel.querySelectorAll("[data-repository-id]"));
+    return (
+      rows.length === new Set(rows.map((r) => r.getAttribute("data-repository-id"))).size &&
+      rows.filter((r) => r.getAttribute("data-repository-primary") === "true").length ===
+        (rows.length ? 1 : 0)
+    );
+  });
   const workerCountsMatch = Array.from(doc.querySelectorAll("[data-project-node]")).every(
     (node) => {
       const visibleCount = Number(node.querySelector("[data-worker-count]")?.textContent ?? 0);
@@ -407,6 +418,7 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     selectedEngine,
     threadCount,
     workerCountsMatch,
+    repositoriesConsistent,
     userMessageCount,
     assistantMessageCount,
     streamingMessageCount,
@@ -1299,6 +1311,10 @@ export const threePaneShellIntegrity = always(() =>
       pageSnapshot.current.accessiblePanels &&
       !pageSnapshot.current.hasCommandError
     : true,
+);
+
+export const exactlyOnePrimaryWhenConnected = always(
+  () => pageSnapshot.current.repositoriesConsistent,
 );
 
 export const workerCountsMatchSidebar = always(() => pageSnapshot.current.workerCountsMatch);

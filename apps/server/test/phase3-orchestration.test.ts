@@ -1,8 +1,15 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ClientFrame, ServerFrame } from "@anyprojects/contracts";
+import type { ClientCommandPayload, ClientFrame, ServerFrame } from "@anyprojects/contracts";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import { EventSink } from "../src/db/event-sink.js";
@@ -953,6 +960,147 @@ describe("Phase 3 Pure Orchestrator & SQLite Hydration", () => {
 });
 
 describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbox Scheduler", () => {
+  it("Git なしからの接続、既定変更、再起動のあとも各 Worker の実行先を維持する", async () => {
+    const dir = makeTempDir("anyprojects-target-cwd-");
+    const first = createTempGitRepo(join(dir, "first"));
+    const second = createTempGitRepo(join(dir, "second"));
+    writeFileSync(join(second, "second.txt"), "second");
+    execFileSync("git", ["-C", second, "add", "-f", "--", "second.txt"]);
+    execFileSync("git", ["-C", second, "commit", "-m", "second"]);
+    const dataDir = join(dir, "data");
+    const logPath = join(dir, "targets.log");
+    const mockScript = writePhase3MockAcp(dir, logPath);
+    const start = async () => {
+      const server = await startAnyProjectsServer({
+        dataDir,
+        port: 0,
+        scanThreadMarkersOnStartup: false,
+        enableWorkerFinishNudge: false,
+        engineSpecs: {
+          claude: { engine: "claude", command: process.execPath, args: [mockScript] },
+          codex: { engine: "codex", command: process.execPath, args: [mockScript] },
+        },
+      });
+      activeServers.push(server);
+      return server;
+    };
+    let server = await start();
+    const projectId = "project";
+    let n = 0;
+    const send = (payload: ClientCommandPayload) =>
+      server.commandQueue.enqueueClientCommand(`command-${++n}`, payload);
+    const prompt = async (threadId: string, turnId: string) => {
+      await send({
+        type: "SendPrompt",
+        projectId,
+        threadId,
+        turnId,
+        userMessageId: `msg-${turnId}`,
+        text: turnId,
+      });
+      await expect
+        .poll(() => server.commandQueue.getState().turns[turnId]?.status, { timeout: 8000 })
+        .toBe("completed");
+      const entry = readJsonlLog(logPath).find(
+        (e) => e["event"] === "session_prompt" && String(e["promptText"]).includes(turnId),
+      );
+      if (!entry) throw new Error("Missing ACP session prompt");
+      return entry["cwd"];
+    };
+    await send({ type: "CreateProject", projectId, primaryThreadId: "main", name: "Mixed" });
+    await send({
+      type: "CreateThread",
+      projectId,
+      threadId: "docs",
+      title: "Docs",
+      createWorktree: true,
+    });
+    const mainPath = await prompt("main", "main-without-git");
+    const docsPath = await prompt("docs", "write-without-git");
+    expect(mainPath).toBe(realpathSync(join(dataDir, "projects", projectId, "workspace")));
+    expect(docsPath).toBe(realpathSync(join(dataDir, "projects", projectId, "workers", "docs")));
+    expect(server.commandQueue.getState().turns["write-without-git"]).toMatchObject({
+      startCheckpointRef: null,
+      endCheckpointRef: null,
+    });
+    for (const [repoId, rootPath] of [
+      ["one", first],
+      ["two", second],
+    ] as const) {
+      await send({ type: "AttachRepository", projectId, repoId, rootPath });
+    }
+    const firstMainPath = await prompt("main", "main-first-repo");
+    expect(server.mainDb.getThreadWorktree("main")?.repoId).toBe("one");
+    expect(firstMainPath).not.toBe(mainPath);
+    expect(existsSync(join(String(firstMainPath), "second.txt"))).toBe(false);
+    await send({
+      type: "CreateThread",
+      projectId,
+      threadId: "dev",
+      title: "Dev",
+      createWorktree: true,
+      repoId: "two",
+    });
+    const devPath = await prompt("dev", "edit-second-repo");
+    expect(readFileSync(join(String(devPath), "second.txt"), "utf8")).toBe("second");
+    expect(server.mainDb.getThreadWorktree("dev")?.repoId).toBe("two");
+    await send({ type: "SetPrimaryRepository", projectId, repoId: "two" });
+    expect(server.mainDb.getThreadWorktree("main")).toBeNull();
+    const secondMainPath = await prompt("main", "main-second-repo");
+    expect(readFileSync(join(String(secondMainPath), "second.txt"), "utf8")).toBe("second");
+    expect(secondMainPath).not.toBe(devPath);
+    await server.shutdown();
+    activeServers.pop();
+    server = await start();
+    await send({ type: "SetPrimaryRepository", projectId, repoId: "one" });
+    expect(await prompt("docs", "docs-after-restart")).toBe(docsPath);
+    expect(await prompt("dev", "dev-after-restart")).toBe(devPath);
+    expect(await prompt("main", "main-after-restart")).toBe(firstMainPath);
+    await send({ type: "DetachRepository", projectId, repoId: "one" });
+    await send({ type: "DetachRepository", projectId, repoId: "two" });
+    expect(await prompt("main", "main-return-home")).toBe(mainPath);
+    expect(server.mainDb.getThreadWorktree("dev")?.repoId).toBe("two");
+    await expect(
+      send({
+        type: "SendPrompt",
+        projectId,
+        threadId: "dev",
+        text: "blocked",
+        userMessageId: "blocked",
+      }),
+    ).rejects.toThrow(/not connected/);
+
+    // 元の Worker は切断したまま、新しく選んだリポジトリの履歴だけで比較する。
+    await send({ type: "AttachRepository", projectId, repoId: "other", rootPath: first });
+    const compare = {
+      type: "StartArena",
+      projectId,
+      sourceThreadId: "dev",
+      title: "Compare from a disconnected worker",
+      prompt: "Compare",
+      engines: ["claude", "codex"],
+    } as const;
+    const manager = server.sessionManager;
+    await expect(manager.startArena("implicit", compare)).rejects.toThrow(/not connected/);
+    await expect(
+      manager.startArena("historical", { ...compare, repoId: "other", fromSeq: 1 }),
+    ).rejects.toThrow(/source repository/);
+    const started = await manager.startArena("explicit", { ...compare, repoId: "other" });
+    const tip = execFileSync("git", ["-C", first, "rev-parse", "main"], {
+      encoding: "utf8",
+    }).trim();
+    const [arena] = Object.values(started.state.arenas);
+    expect(arena).toMatchObject({ repoId: "other", baseCommit: tip });
+    if (!arena) throw new Error("Arena が作成されていません");
+    expect(arena.workerThreadIds).toHaveLength(2);
+    for (const id of arena.workerThreadIds) {
+      await expect
+        .poll(() => server.mainDb.getThreadWorktree(id), { timeout: 8000 })
+        .toMatchObject({ repoId: "other", baseCommit: tip });
+    }
+    expect(server.commandQueue.getState().threads.dev?.repoId).toBe("two");
+  }, 30000);
+
   it("enforces Coordinator 4-layer defense: detached coordinator-ro auto-revert, mechanical deny, wall-clock budget, and Worker permission scoping", async () => {
     const dir = makeTempDir("anyprojects-p3-defense-");
     const repoPath = createTempGitRepo(dir);

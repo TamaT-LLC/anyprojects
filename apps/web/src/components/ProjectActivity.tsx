@@ -170,7 +170,7 @@ export function WorkSummary(props: ProjectActions & { next: ProjectAction }) {
                         </span>
                         <span class="text-right text-xs text-zinc-400">{row.status}</span>
                       </button>
-                      <Show when={thread && !thread.readOnly && thread}>
+                      <Show when={thread && thread.repoId !== null && !thread.readOnly && thread}>
                         {(t) => (
                           <button
                             type="button"

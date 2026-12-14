@@ -166,6 +166,7 @@ export function resolvePermissionNotificationKind(
 }
 
 export interface DesktopNotificationEvent {
+  readonly repoId?: string | null;
   readonly id: string;
   readonly kind: DesktopNotificationKind;
   /** `null` only for daemon-wide notifications such as `drain_ready`. */

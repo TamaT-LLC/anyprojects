@@ -1,8 +1,10 @@
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ClientFrame, ServerFrame } from "@anyprojects/contracts";
+import { PROCESS_SCOPE_ENV, THREAD_MARKER_ENV } from "@anyprojects/mcp-bridge";
 import { afterEach, assert, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import {
@@ -141,6 +143,13 @@ rl.on("line", async (line) => {
     const sessionId = msg.params.sessionId;
     const promptText = msg.params.prompt.map((b) => b.text ?? "").join("");
     activePromptRpcId = msg.id;
+
+    if (promptText.includes("SCENARIO:PROCESS_MARKERS")) {
+      log({
+        threadId: process.env.ANYPROJECTS_THREAD_ID,
+        scope: process.env.ANYPROJECTS_PROCESS_SCOPE,
+      });
+    }
 
     if (promptText.includes("SCENARIO:PERM_APPROVE")) {
       sendUpdate(sessionId, {
@@ -292,6 +301,91 @@ afterEach(async () => {
 });
 
 describe("Phase 1 Server E2E Integration (Runtime + WS Gateway + Process Shim + Recovery)", () => {
+  it("別デーモンの同名スレッドを保護し、再起動時に自分の孤児だけを回収する", async () => {
+    const dir = makeTempDir("anyprojects-e2e-reaper-");
+    const dataDir = join(dir, "first");
+    const logPath = join(dir, "markers.log");
+    const mock = writeMockAcpScript(dir, logPath);
+    const start = async (path: string) => {
+      const server = await startAnyProjectsServer({
+        dataDir: path,
+        port: 0,
+        enableControlSocket: false,
+        engineSpecs: {
+          claude: { engine: "claude", command: process.execPath, args: [mock] },
+        },
+      });
+      activeServers.push(server);
+      return server;
+    };
+    const run = async (server: AnyProjectsServerHandle) => {
+      await server.commandQueue.enqueueClientCommand("create", {
+        type: "CreateProject",
+        projectId: "project",
+        primaryThreadId: "shared",
+        name: "Test",
+      });
+      await server.commandQueue.enqueueClientCommand("prompt", {
+        type: "SendPrompt",
+        projectId: "project",
+        threadId: "shared",
+        turnId: "turn",
+        userMessageId: "msg",
+        text: "SCENARIO:PROCESS_MARKERS",
+      });
+      await expect
+        .poll(() => server.commandQueue.getState().turns.turn?.status, { timeout: 8000 })
+        .toBe("completed");
+    };
+
+    const first = await start(dataDir);
+    await run(first);
+    const markers = JSON.parse(readFileSync(logPath, "utf8")) as {
+      threadId: string;
+      scope: string;
+    };
+    expect(markers.threadId).toBe("shared");
+    expect(markers.scope).toMatch(/^[a-f0-9]{64}$/);
+    await first.shutdown();
+    activeServers.pop();
+
+    // 元のエージェントから環境を引き継ぎ、別のプロセスグループに残った子孫を再現する。
+    const escaped = spawn(
+      process.execPath,
+      ["-e", "process.stdin.resume(); process.stdout.write('ready')"],
+      {
+        detached: true,
+        env: {
+          ...process.env,
+          [THREAD_MARKER_ENV]: markers.threadId,
+          [PROCESS_SCOPE_ENV]: markers.scope,
+        },
+      },
+    );
+    const exited = once(escaped, "exit");
+    try {
+      await once(escaped.stdout, "data");
+      const second = await start(join(dir, "second"));
+      expect(second.recoveryReport.reapedPids).toEqual([]);
+      expect(escaped.signalCode).toBeNull();
+      await run(second);
+      const [live] = second.mainDb.listProcesses();
+      assert.exists(live);
+
+      const alias = join(dir, "alias");
+      symlinkSync(dataDir, alias, "dir");
+      const restarted = await start(alias);
+      expect(restarted.recoveryReport.reapedPids).toEqual([escaped.pid]);
+      expect(await exited).toEqual([null, "SIGTERM"]);
+      expect(process.kill(live.pid, 0)).toBe(true);
+    } finally {
+      if (escaped.exitCode === null && escaped.signalCode === null) {
+        escaped.kill();
+        await exited;
+      }
+    }
+  });
+
   it("runs CreateProject -> CreateThread -> SendPrompt -> streaming I1-I5 -> Permission approve -> message.completed -> Git checkpoint -> flock exclusion", async () => {
     const dir = makeTempDir("anyprojects-e2e-full-");
     const repoPath = createTempGitRepo(dir);

@@ -81,6 +81,7 @@ export interface WorkspaceStoreState {
   seq: number;
   projectId: string;
   loadedProjectId: string | null;
+  localProjectsPath: string | null;
   projects: Record<string, Project>;
   repositories: Record<string, ProjectRepository>;
   threads: Record<string, Thread>;
@@ -404,6 +405,7 @@ function createInitialState(): WorkspaceStoreState {
     seq: 0,
     projectId: "",
     loadedProjectId: null,
+    localProjectsPath: null,
     projects: {},
     repositories: {},
     threads: {},
@@ -665,6 +667,38 @@ export function createWorkspaceStore(
     );
   }
 
+  function invalidateRepositoryDiffs(
+    projectId: string,
+    repositories: readonly ProjectRepository[],
+    threads: Readonly<Record<string, Thread>>,
+  ): void {
+    const previousPrimary = Object.values(state.repositories).find(
+      (r) => r.projectId === projectId && r.isPrimary,
+    )?.id;
+    const primary = repositories.find((r) => r.projectId === projectId && r.isPrimary)?.id;
+    const connected = new Set(
+      repositories.filter((r) => r.projectId === projectId).map((r) => r.id),
+    );
+    for (const thread of Object.values(threads)) {
+      if (thread.projectId !== projectId) continue;
+      const target = thread.role === "coordinator" ? primary : thread.repoId;
+      const cached = state.diffs[thread.id];
+      const changed =
+        (thread.role === "coordinator" && primary !== previousPrimary) ||
+        (target && !connected.has(target)) ||
+        (cached && cached.repoId !== target);
+      if (!changed) continue;
+      setState(
+        "diffs",
+        produce((draft) => {
+          delete draft[thread.id];
+        }),
+      );
+      setState("diffLoading", thread.id, false);
+      setState("diffError", thread.id, null);
+    }
+  }
+
   function applyOp(op: ProjectionOp): void {
     switch (op.op) {
       case "message.started": {
@@ -734,6 +768,19 @@ export function createWorkspaceStore(
         break;
       }
 
+      case "repositories.changed": {
+        invalidateRepositoryDiffs(op.projectId, op.repositories, state.threads);
+        setState(
+          "repositories",
+          produce((draft) => {
+            for (const repo of Object.values(draft)) {
+              if (repo.projectId === op.projectId) delete draft[repo.id];
+            }
+            for (const repo of op.repositories) draft[repo.id] = { ...repo };
+          }),
+        );
+        break;
+      }
       case "project.upserted": {
         setState("projects", op.project.id, { ...op.project });
         if (op.repository) {
@@ -1092,11 +1139,15 @@ export function createWorkspaceStore(
       setState("seq", frame.seq);
       setState("projectId", snap.projectId);
       setState("loadedProjectId", snap.projectId);
+      setState("localProjectsPath", snap.localProjectsPath ?? null);
 
       // When epoch matches, use reconcile with merge: true to preserve stable references & zero flicker.
       // When epoch changes, reset cleanly (merge: false) and clear stale pending commands/errors.
       const reconcileOpts = { merge: sameEpoch };
       setState("projects", reconcile(nextProjects, reconcileOpts));
+      if (sameEpoch) {
+        invalidateRepositoryDiffs(snap.projectId, Object.values(nextRepositories), nextThreads);
+      }
       setState("repositories", reconcile(nextRepositories, reconcileOpts));
       setState("threads", reconcile(nextThreads, reconcileOpts));
       setState("threadSummaries", reconcile(nextThreadSummaries, reconcileOpts));
@@ -1247,6 +1298,20 @@ export function createWorkspaceStore(
   function onDiff(frame: Extract<ServerFrame, { t: "diff" }>): void {
     batch(() => {
       const tid = frame.diff.threadId;
+      const thread = state.threads[tid];
+      if (!frame.diff.repoId) {
+        markDiffError(tid, "Could not load the Git diff. Check the repository and refresh.");
+        return;
+      }
+      if (thread) {
+        const repo = state.repositories[frame.diff.repoId];
+        if (
+          !repo ||
+          repo.projectId !== thread.projectId ||
+          (thread.role === "coordinator" ? !repo.isPrimary : thread.repoId !== repo.id)
+        )
+          return;
+      }
       setState("diffs", tid, cloneDiffPayload(frame.diff));
       setState("diffLoading", tid, false);
       setState("diffError", tid, null);

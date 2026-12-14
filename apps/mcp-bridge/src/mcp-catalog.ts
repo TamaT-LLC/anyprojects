@@ -74,10 +74,20 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "spawn_worker",
     description:
-      "Delegate an implementation task to a new isolated Worker thread and Git worktree. Idempotent per (turnId, taskTitle, promptHash). Returns immediately with { workerThreadId, taskId, status } without waiting. Never edit files yourself; delegate via this tool.",
+      "Delegate a task to a new Worker in a Git worktree or an isolated non-Git workspace. Idempotent per turn, task, target, and prompt. Returns immediately with { workerThreadId, taskId, status } without waiting. Never edit files yourself; delegate via this tool.",
     inputSchema: {
       type: "object",
       properties: {
+        repoId: {
+          type: "string",
+          description:
+            "Connected repository ID from list_workers. Defaults to the primary repository or workspace if none is connected.",
+        },
+        workspace: {
+          type: "boolean",
+          description:
+            "Use a private non-Git workspace even when repositories are connected. Omit repoId and baseBranch.",
+        },
         taskTitle: {
           type: "string",
           description: "Short imperative title for the task board item and Worker thread.",
@@ -140,6 +150,11 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {
+        repoId: {
+          type: "string",
+          description:
+            "Connected repository ID for all candidates. Defaults to the primary repository.",
+        },
         taskTitle: {
           type: "string",
           description: "Task title shared across the Arena comparison group.",
@@ -165,7 +180,7 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "list_workers",
     description:
-      "List Workers in the current project with their status, revision, latest checkpoint summary, and any detected merge conflicts. Non-blocking snapshot; do not poll in a loop.",
+      "List connected repositories (IDs, paths and primary selection) and Workers in the current project with their status, revision, latest checkpoint summary, and any detected merge conflicts. Non-blocking snapshot; do not poll in a loop.",
     inputSchema: {
       type: "object",
       properties: {
@@ -246,6 +261,10 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {
+        repoId: {
+          type: "string",
+          description: "Connected repository ID. Defaults to the primary repository.",
+        },
         refRange: {
           type: "string",
           description: "Optional git revision range (e.g., main..HEAD) for log and diff --stat.",
@@ -423,8 +442,8 @@ export const WORKER_TOOL_NAMES: readonly string[] = WORKER_TOOLS.map((tool) => t
 
 const COORDINATOR_INSTRUCTIONS = [
   "ROLE CONTRACT (COORDINATOR - READ-ONLY ORCHESTRATOR):",
-  "1. NEVER edit files, create files, or run shell commands. You run in a detached-HEAD read-only worktree; writes are denied and reverted as violations.",
-  "2. Delegate all code edits, builds, and tests to Workers via spawn_worker or fork_arena.",
+  "1. NEVER edit files, create files, or run shell commands. You run in a read-only project workspace or detached HEAD worktree.",
+  "2. Delegate all code edits, builds, and tests to Workers via spawn_worker or fork_arena. Use list_workers for repository IDs. Each Worker has one target. Use workspace=true for non-Git tasks.",
   "3. All anyprojects MCP tools are non-blocking and return immediately. Do NOT poll or wait for Workers; end your turn and the inbox will wake you when Workers report back.",
   "4. Inspect Worker results with list_workers, inspect_worker, and git_summary; follow up via steer_worker or cancel_worker.",
   "5. Maintain Shared Context via read_shared_context, append_context_entry (decisions/discoveries), replace_context_section (architecture only; goal is user-only), and review_context_proposals.",
@@ -434,7 +453,7 @@ const COORDINATOR_INSTRUCTIONS = [
 
 const WORKER_INSTRUCTIONS = [
   "ROLE CONTRACT (WORKER - ISOLATED WORKTREE EXECUTOR):",
-  "1. Work strictly within your assigned Git worktree. Do not spawn sub-workers or mutate Shared Context directly.",
+  "1. Work strictly within your assigned Git worktree or private workspace. Do not spawn sub-workers or mutate Shared Context directly.",
   "2. MANDATORY: You MUST call finish({ status: 'done' | 'blocked' | 'needs_input', summary, nextSteps? }) before ending your turn.",
   "3. For multi-step tasks, call checkpoint({ summary, nextSteps }) at meaningful milestones to preserve handoff state.",
   "4. Use read_shared_context to consult goal, architecture, decisions, and discoveries, and use propose_context_update to submit new architectural findings or decisions for review.",

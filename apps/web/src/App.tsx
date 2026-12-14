@@ -35,6 +35,7 @@ import {
 } from "./components/LeftSidebar.js";
 import type { IssueDeviceTokenFormInput } from "./components/RemoteAccessPanel.js";
 import { RemotePairingGate } from "./components/RemotePairingGate.js";
+import type { ChangeRepository } from "./components/RepositoryControls.js";
 import {
   type ProjectSettingsUpdateInput,
   RightInspector,
@@ -147,6 +148,7 @@ export function App() {
   const [taskShowCancelled, setTaskShowCancelled] = createSignal<boolean>(
     initialSession.taskShowCancelled ?? false,
   );
+  const [startWithRepository, setStartWithRepository] = createSignal(false);
   const [openNewProjectTick, setOpenNewProjectTick] = createSignal(0);
   const [projectCreateReset, setProjectCreateReset] = createSignal<ProjectCreateResetSignal | null>(
     null,
@@ -174,6 +176,10 @@ export function App() {
         readonly draft: string | null;
         readonly onSettled: ((ok: boolean) => void) | undefined;
         readonly previous: ReadonlySet<string>;
+      }
+    | {
+        readonly kind: "repository";
+        readonly settle: (error?: string) => void;
       }
     | {
         readonly kind: "project";
@@ -235,6 +241,20 @@ export function App() {
         return;
       }
       pendingDraftSettlements.delete(commandId);
+      if (settlement.kind === "repository") {
+        settlement.settle(
+          ok ? undefined : (store.state.lastError?.message ?? "Could not update repositories"),
+        );
+        if (
+          !ok &&
+          store.state.lastError?.commandId === commandId &&
+          panels.right() &&
+          rightTab() === "settings"
+        ) {
+          store.clearError();
+        }
+        return;
+      }
       if (settlement.kind === "comparison") {
         setStartingComparison(false);
         settlement.onSettled?.(ok);
@@ -266,8 +286,10 @@ export function App() {
       }
       if (settlement.kind === "project") {
         setCreatingProject(false);
-        if (!ok)
+        if (!ok) {
           setProjectCreateError(store.state.lastError?.message ?? "Unable to create the project.");
+          if (store.state.lastError?.commandId === commandId) store.clearError();
+        }
       }
       if (settlement.kind === "contextEntry") {
         setPendingEntryCountsByKey((prev) => {
@@ -390,6 +412,10 @@ export function App() {
     const status = wsClient?.status();
     if (status === "disconnected" || status === "reconnecting") {
       for (const [cmdId, settlement] of pendingDraftSettlements.entries()) {
+        if (settlement.kind === "repository") {
+          settlement.settle("Connection lost. Check repositories after reconnecting.");
+          pendingDraftSettlements.delete(cmdId);
+        }
         if (settlement.kind === "comparison") {
           setStartingComparison(false);
           settlement.onSettled?.(false);
@@ -751,12 +777,18 @@ export function App() {
       .join(","),
   );
 
-  const primaryRepository = createMemo(() => {
-    const pid = store.state.projectId;
-    const repos = Object.values(store.state.repositories).filter(
-      (repo) => pid === "" || repo.projectId === pid,
-    );
-    return repos.find((r) => r.isPrimary) ?? repos[0];
+  const repositories = createMemo(() =>
+    Object.values(store.state.repositories)
+      .filter((repo) => repo.projectId === store.state.projectId)
+      .sort(
+        (a, b) => Number(b.isPrimary) - Number(a.isPrimary) || a.rootPath.localeCompare(b.rootPath),
+      ),
+  );
+  const primaryRepository = createMemo(() => repositories().find((r) => r.isPrimary));
+  const reviewRepository = createMemo(() => {
+    const thread = reviewThread();
+    if (!thread || thread.role === "coordinator") return primaryRepository();
+    return repositories().find((repo) => repo.id === thread.repoId);
   });
 
   const projectThreads = createMemo(() => {
@@ -790,7 +822,7 @@ export function App() {
   const hasUnsavedPrDraft = createMemo(() =>
     isPrDraftDirty(
       currentPrDraft(),
-      reviewWorktree()?.baseBranch ?? primaryRepository()?.defaultBaseBranch ?? "main",
+      reviewWorktree()?.baseBranch ?? reviewRepository()?.defaultBaseBranch ?? "main",
     ),
   );
 
@@ -814,7 +846,9 @@ export function App() {
 
   const selectedPrs = createMemo(() => {
     const tid = reviewThread()?.id;
-    return tid ? (store.state.prs[tid] ?? []) : [];
+    return tid
+      ? (store.state.prs[tid] ?? []).filter((pr) => pr.repoId === reviewRepository()?.id)
+      : [];
   });
 
   const isCreatingPr = createMemo(() => {
@@ -1055,6 +1089,15 @@ export function App() {
     }
   };
 
+  const handleRepositoryChange: ChangeRepository = (action, settle) => {
+    const projectId = store.state.projectId;
+    if (!projectId || projectId !== store.state.loadedProjectId)
+      return settle("Wait for the project to open.");
+    const result = wsClient?.changeRepository({ ...action, projectId });
+    if (!result?.sent) return settle("Unable to send. Check your connection.");
+    pendingDraftSettlements.set(result.commandId, { kind: "repository", settle });
+  };
+
   const handleCreateProject = (input: {
     readonly name: string;
     readonly rootPath: string;
@@ -1093,6 +1136,7 @@ export function App() {
       origin: "spawned",
       preferredEngine: input.preferredEngine,
       createWorktree: input.createWorktree,
+      repoId: input.repoId,
       ...(input.model !== undefined ? { model: input.model } : {}),
       ...(input.effort !== undefined ? { effort: input.effort } : {}),
     });
@@ -1169,6 +1213,7 @@ export function App() {
     const current = selectedThread();
     wsClient?.requestBtw({
       projectId,
+      ...(input.repoId !== undefined ? { repoId: input.repoId } : {}),
       coordinatorThreadId: coordId,
       text: input.prompt,
       readOnly: input.readOnly,
@@ -1208,6 +1253,7 @@ export function App() {
     const draft = currentThreadDraft();
     const res = wsClient?.startArena({
       projectId,
+      ...(input.repoId !== undefined ? { repoId: input.repoId } : {}),
       sourceThreadId,
       title: shortTitle,
       prompt,
@@ -1554,6 +1600,8 @@ export function App() {
           worktreesByThread={store.state.worktrees}
           isConnected={isConnected()}
           openNewProjectTick={openNewProjectTick()}
+          startWithRepository={startWithRepository()}
+          repositories={repositories()}
           projectCreateReset={projectCreateReset()}
           creatingProject={creatingProject()}
           projectCreateError={projectCreateError()}
@@ -1631,7 +1679,11 @@ export function App() {
                 loadingProject={
                   !!store.state.projectId && store.state.loadedProjectId !== store.state.projectId
                 }
-                onRequestCreateProject={() => setOpenNewProjectTick((n) => n + 1)}
+                repositories={repositories()}
+                onRequestCreateProject={(connect) => {
+                  setStartWithRepository(connect);
+                  setOpenNewProjectTick((n) => n + 1);
+                }}
                 draft={currentThreadDraft()}
                 onDraftChange={handleDraftChange}
                 modelDraftsByKey={modelDraftsByKey()}
@@ -1668,6 +1720,7 @@ export function App() {
           >
             {(arena) => (
               <ArenaSplitView
+                repositories={repositories()}
                 arena={arena()}
                 threads={store.state.threads}
                 turns={store.state.turns}
@@ -1711,6 +1764,8 @@ export function App() {
           epoch={store.state.epoch}
           seq={store.state.seq}
           activeProject={activeProject()}
+          repositories={repositories()}
+          onRepositoryChange={handleRepositoryChange}
           activeTurn={activeTurn()}
           selectedThreadId={store.state.selectedThreadId}
           threads={store.state.threads}
@@ -1723,6 +1778,7 @@ export function App() {
           autonomousPaused={store.state.autonomousPaused}
           autonomousTurnsSinceUser={store.state.autonomousTurnsSinceUser}
           worktree={selectedWorktree()}
+          localProjectsPath={store.state.localProjectsPath}
           reviewThread={reviewThread()}
           reviewWorktree={reviewWorktree()}
           onOpenThreadDiff={openThreadDiff}
@@ -1733,7 +1789,7 @@ export function App() {
           conflictsByThread={store.state.conflicts}
           prs={selectedPrs()}
           prsByThread={store.state.prs}
-          defaultBaseBranch={primaryRepository()?.defaultBaseBranch ?? "main"}
+          defaultBaseBranch={reviewRepository()?.defaultBaseBranch ?? "main"}
           isConnected={isConnected()}
           isCreatingPr={isCreatingPr()}
           reviewProposals={reviewProposals()}

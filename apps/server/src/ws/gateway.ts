@@ -1,5 +1,6 @@
 import { createServer, type Server as HttpServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
+import { dirname, resolve } from "node:path";
 import {
   type ClientCommandPayload,
   type ClientFrame,
@@ -23,6 +24,7 @@ import {
 } from "@anyprojects/contracts";
 import { WebSocket, WebSocketServer } from "ws";
 import type { MainDb } from "../db/main-db.js";
+import { assertSafeSegment, resolveRepositoryRoot } from "../git/worktree.js";
 import { OrchestratorError } from "../orchestrator/state-machine.js";
 import {
   type CommandQueue,
@@ -750,6 +752,8 @@ export class WsGateway {
       switch (op.op) {
         case "circuit.updated":
           return null;
+        case "repositories.changed":
+          return op.projectId;
         case "project.upserted":
           return op.project.id;
         case "thread.upserted":
@@ -1269,6 +1273,30 @@ export class WsGateway {
     payload: ClientCommandPayload,
   ): Promise<void> {
     try {
+      this.commandAdmissionGuard?.(payload);
+      let checkoutIdentity: string | undefined;
+      if (
+        (payload.type === "AttachRepository" ||
+          (payload.type === "CreateProject" && payload.rootPath?.trim())) &&
+        !this.mainDb.getCommandReceipt(commandId)
+      ) {
+        if (payload.repoId !== undefined) assertSafeSegment("repoId", payload.repoId);
+        const state = this.commandQueue.getState();
+        const projectId = payload.projectId;
+        const roots =
+          payload.type === "AttachRepository"
+            ? Object.values(state.repositories)
+                .filter((r) => r.projectId === projectId)
+                .map((r) => r.rootPath)
+            : [];
+        const checkout = await resolveRepositoryRoot(
+          payload.rootPath ?? "",
+          payload.defaultBaseBranch?.trim() || "main",
+          roots,
+        );
+        payload = { ...payload, rootPath: checkout.rootPath };
+        checkoutIdentity = checkout.checkoutIdentity;
+      }
       // Ensure client is auto-subscribed to newly created project before delta fires
       if (payload.type === "CreateProject" && client.projectId === "" && payload.projectId) {
         client.projectId = payload.projectId;
@@ -1278,7 +1306,6 @@ export class WsGateway {
       }
 
       let result: ExecutedCommandResult;
-      this.commandAdmissionGuard?.(payload);
       if (isSystemClientCommand(payload)) {
         await this.executeSystemCommand(client, commandId, payload);
         return;
@@ -1314,7 +1341,12 @@ export class WsGateway {
       ) {
         result = await this.coordinatorPromptHandler(commandId, payload);
       } else {
-        result = await this.commandQueue.enqueueClientCommand(commandId, payload);
+        result = await this.commandQueue.enqueueClientCommand(
+          commandId,
+          payload,
+          undefined,
+          checkoutIdentity,
+        );
       }
       this.sendFrame(client.ws, {
         t: "command.ack",
@@ -1397,6 +1429,9 @@ export class WsGateway {
     const isLocal = authContext.mode === "local";
     const state: WorkspaceProjectionSnapshot = {
       ...snap.state,
+      ...(isLocal && this.mainDb.dbPath && this.mainDb.dbPath !== ":memory:"
+        ? { localProjectsPath: resolve(dirname(this.mainDb.dbPath), "projects") }
+        : {}),
       // Paired device management is local-only; remote clients never see other devices.
       ...(isLocal && extras.pairedDevices !== undefined
         ? { pairedDevices: extras.pairedDevices }

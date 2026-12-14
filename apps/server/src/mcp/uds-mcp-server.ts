@@ -39,6 +39,8 @@ import {
   buildSpawnDedupKey,
   isTurnActive,
   OrchestratorError,
+  selectRepository,
+  threadRepository,
 } from "../orchestrator/state-machine.js";
 import { type CommandQueue, CommandQueueError } from "../runtime/command-queue.js";
 import { buildInboxPointer } from "../runtime/inbox-scheduler.js";
@@ -679,7 +681,11 @@ export class UdsMcpServer {
     return activeTurn?.id ?? `mcp-turn-${this.nextId()}`;
   }
 
-  private autoBindReviewTarget(projectId: string, baseBranch: string | null): string | undefined {
+  private autoBindReviewTarget(
+    projectId: string,
+    repoId: string | null,
+    baseBranch: string | null,
+  ): string | undefined {
     if (!baseBranch) {
       return undefined;
     }
@@ -689,7 +695,7 @@ export class UdsMcpServer {
     }
     const state = this.commandQueue.getState();
     for (const wt of this.mainDb.listThreadWorktrees()) {
-      if (!wt.branchName) {
+      if (!wt.branchName || wt.repoId !== repoId) {
         continue;
       }
       const owner = state.threads[wt.threadId];
@@ -827,9 +833,43 @@ export class UdsMcpServer {
       throw new OrchestratorError("NOT_FOUND", `Project ${grant.projectId} not found`);
     }
 
+    if (args.workspace !== undefined && typeof args.workspace !== "boolean") {
+      throw new Error("workspace must be a boolean");
+    }
+    if (args.workspace === true && args.repoId != null)
+      throw new Error("Choose workspace or repoId");
+    const requestedId =
+      args.workspace === true || args.repoId === null ? null : optionalString(args, "repoId");
+    let inherited: string | null | undefined;
+    for (const id of [requestedReviewOf, retryOfThreadId]) {
+      if (!id) continue;
+      const source = stateSnapshot.threads[id];
+      if (!source || source.projectId !== grant.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Thread ${id} not found in project ${grant.projectId}`,
+        );
+      }
+      const target = threadRepository(stateSnapshot, source)?.id ?? null;
+      if (
+        (inherited !== undefined && target !== inherited) ||
+        (requestedId !== undefined && target !== requestedId)
+      ) {
+        throw new Error("Review and retry Workers must use the original target");
+      }
+      inherited = target;
+    }
+    const repoId =
+      selectRepository(
+        stateSnapshot,
+        grant.projectId,
+        requestedId === undefined ? inherited : requestedId,
+      )?.id ?? null;
+    if (repoId === null && baseBranch) throw new Error("A base branch requires a repository");
     const coordinatorTurnId = this.resolveCoordinatorTurnId(grant);
     const promptHash = sha256Hex(prompt);
     const dedupIntentKey = buildNormalizedSpawnIntentKey({
+      repoId,
       role,
       workClass,
       workClassReason,
@@ -854,6 +894,7 @@ export class UdsMcpServer {
       const existingThread = snap.threads[existingBefore.workerThreadId];
       return {
         workerThreadId: existingBefore.workerThreadId,
+        repoId: existingThread?.repoId ?? null,
         taskId: existingBefore.taskId,
         status: existingBefore.status,
         deduplicated: true,
@@ -899,7 +940,7 @@ export class UdsMcpServer {
       const reviewOfThreadId =
         requestedReviewOf ??
         (role === "review"
-          ? (this.autoBindReviewTarget(grant.projectId, baseBranch) ?? null)
+          ? (this.autoBindReviewTarget(grant.projectId, repoId, baseBranch) ?? null)
           : null);
       const authorFamilies =
         role === "review" && reviewOfThreadId
@@ -945,6 +986,7 @@ export class UdsMcpServer {
           source: "external",
           command: {
             type: "SpawnWorkerFromMcp",
+            repoId,
             projectId: grant.projectId,
             coordinatorThreadId: grant.threadId,
             coordinatorTurnId,
@@ -964,7 +1006,7 @@ export class UdsMcpServer {
             baseBranch,
             origin: "spawned",
             permissionId,
-            ...(readOnly ? { readOnly: true, requiresDetachedWorktree: true } : {}),
+            ...(readOnly ? { readOnly: true, requiresDetachedWorktree: repoId !== null } : {}),
             routing,
           },
           beforeCommitHook: (nextState, committedEvents) => {
@@ -1034,6 +1076,7 @@ export class UdsMcpServer {
 
     return {
       workerThreadId: finalWorkerId,
+      repoId,
       taskId: finalTaskId,
       status: finalStatus,
       deduplicated,
@@ -1076,9 +1119,10 @@ export class UdsMcpServer {
     const preGitSourceSeq = this.mainDb.readLatestSeq(grant.projectId);
     const preGitSharedContextState = this.mainDb.readSharedContextState(grant.projectId);
     const sourceThread = state.threads[grant.threadId];
-    const repo = Object.values(state.repositories).find(
-      (r) => r.projectId === grant.projectId && r.isPrimary,
-    );
+    const repo = selectRepository(state, grant.projectId, optionalString(args, "repoId"));
+    if (!repo)
+      throw new OrchestratorError("NOT_FOUND", "Connect a repository before starting an Arena");
+    const useSource = sourceThread && threadRepository(state, sourceThread)?.id === repo.id;
     const hasExplicitBaseBranch = baseBranch !== null;
     let effectiveBaseBranch = baseBranch ?? repo?.defaultBaseBranch ?? "main";
     const coordinatorTurnId = requestTurnId ?? this.resolveCoordinatorTurnId(grant);
@@ -1086,6 +1130,7 @@ export class UdsMcpServer {
       sha256Hex(
         JSON.stringify({
           kind: "fork_arena",
+          repoId: repo.id,
           projectId: grant.projectId,
           turnId: coordinatorTurnId,
           taskTitle,
@@ -1164,10 +1209,9 @@ export class UdsMcpServer {
         }
       }
     } else if (repo && existsSync(repo.rootPath)) {
-      const candidates = [
-        sourceThread?.latestCheckpointRef,
-        state.worktrees[grant.threadId]?.baseCommit,
-      ];
+      const candidates = useSource
+        ? [sourceThread.latestCheckpointRef, state.worktrees[grant.threadId]?.baseCommit]
+        : [];
       for (const candidate of candidates) {
         if (!candidate || candidate.trim().length === 0) {
           continue;
@@ -1195,8 +1239,9 @@ export class UdsMcpServer {
         }
       }
     } else {
-      baseCommit =
-        sourceThread?.latestCheckpointRef ?? state.worktrees[grant.threadId]?.baseCommit ?? "";
+      baseCommit = useSource
+        ? (sourceThread.latestCheckpointRef ?? state.worktrees[grant.threadId]?.baseCommit ?? "")
+        : "";
     }
 
     const canonicalBaseRef = baseRemoteRef ?? `refs/heads/${effectiveBaseBranch}`;
@@ -1241,6 +1286,7 @@ export class UdsMcpServer {
       source: "external",
       command: {
         type: "StartArena",
+        repoId: repo.id,
         projectId: grant.projectId,
         arenaGroupId,
         sourceThreadId: grant.threadId,
@@ -1363,6 +1409,7 @@ export class UdsMcpServer {
       .sort((a, b) => a.createdAt - b.createdAt)
       .map((t) => ({
         workerThreadId: t.id,
+        repoId: t.repoId ?? null,
         title: t.title,
         engine: t.preferredEngine,
         status: t.status,
@@ -1374,7 +1421,12 @@ export class UdsMcpServer {
         hasConflicts: t.conflictThreadIds.length > 0,
       }));
 
-    return { workers };
+    return {
+      workers,
+      repositories: Object.values(state.repositories).filter(
+        (r) => r.projectId === grant.projectId,
+      ),
+    };
   }
 
   private async handleInspectWorker(
@@ -1406,12 +1458,8 @@ export class UdsMcpServer {
     let diffStat: { readonly stat: string; readonly changedFiles: readonly string[] } | undefined;
     if (includeDiffStat) {
       const worktree = this.mainDb.getThreadWorktree(workerThreadId);
-      const repo = worktree
-        ? state.repositories[worktree.repoId]
-        : Object.values(state.repositories).find(
-            (r) => r.projectId === grant.projectId && r.isPrimary,
-          );
-      if (repo && existsSync(repo.rootPath)) {
+      const repo = worker.repoId ? state.repositories[worker.repoId] : undefined;
+      if (repo && (!worktree || worktree.repoId === repo.id) && existsSync(repo.rootPath)) {
         const baseCommit = worktree?.baseCommit ?? repo.defaultBaseBranch;
         const headRef = worker.latestCheckpointRef ?? worktree?.branchName ?? "HEAD";
         try {
@@ -1428,6 +1476,7 @@ export class UdsMcpServer {
 
     return {
       workerThreadId: worker.id,
+      repoId: worker.repoId ?? null,
       title: worker.title,
       engine: worker.preferredEngine,
       status: worker.status,
@@ -1556,13 +1605,11 @@ export class UdsMcpServer {
         : undefined;
 
     const state = this.commandQueue.getState();
-    const repo = Object.values(state.repositories).find(
-      (r) => r.projectId === grant.projectId && r.isPrimary,
-    );
+    const repo = selectRepository(state, grant.projectId, optionalString(args, "repoId"));
     if (!repo || !existsSync(repo.rootPath)) {
       throw new OrchestratorError(
         "NOT_FOUND",
-        `Primary repository not found for project ${grant.projectId}`,
+        `Connected repository not found for project ${grant.projectId}`,
       );
     }
 

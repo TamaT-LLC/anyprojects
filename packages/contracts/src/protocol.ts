@@ -55,6 +55,11 @@ export type ProjectionOp =
       readonly active: boolean;
       readonly reason?: string;
     }
+  | {
+      readonly op: "repositories.changed";
+      readonly projectId: string;
+      readonly repositories: readonly ProjectRepository[];
+    }
   | { readonly op: "worktree.created"; readonly worktree: ThreadWorktreeInfo }
   | { readonly op: "worktree.removed"; readonly threadId: string; readonly repoId: string }
   | {
@@ -130,6 +135,8 @@ export interface SafeModeState {
 }
 
 export interface WorkspaceProjectionSnapshot {
+  /** ローカル画面にだけ返す、Git なしの作業先の親ディレクトリ。 */
+  readonly localProjectsPath?: string;
   readonly projectId: string;
   readonly projects: Readonly<Record<string, Project>>;
   readonly repositories: Readonly<Record<string, ProjectRepository>>;

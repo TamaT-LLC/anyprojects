@@ -4,6 +4,8 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -13,6 +15,7 @@ import { createConnection } from "node:net";
 import { join } from "node:path";
 import { EngineSpawnStagger } from "@anyprojects/acp-adapters";
 import {
+  type ClientCommandPayload,
   type ClientFrame,
   CONTROL_SOCKET_FILE_NAME,
   type ControlSocketPush,
@@ -409,6 +412,108 @@ afterEach(async () => {
 });
 
 describe("Phase 5 server end-to-end integration", () => {
+  it("同じチェックアウトを再接続したら保留中の引き継ぎを一度だけ実行する", async () => {
+    const dataDir = makeShortTempDir("ap5-resume-");
+    const root = makeShortTempDir("ap5-checkout-");
+    const checkout = join(root, "trailing space ");
+    renameSync(createTempGitRepo(root), checkout);
+    const alias = join(root, "alias");
+    symlinkSync(checkout, alias, "dir");
+    const logPath = join(dataDir, "acp.log");
+    const server = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      engineSpecFactory: buildEngineSpecFactory(writePhase5MockAcp(dataDir, logPath)),
+      enableWorkerFinishNudge: false,
+    });
+    activeServers.push(server);
+    const ws = await WsClient.connect(server.wsUrl);
+    const projectId = "proj-resume";
+    let nextId = 0;
+    const send = async (payload: ClientCommandPayload) => {
+      const commandId = `cmd-resume-${++nextId}`;
+      ws.send({ t: "command", commandId, payload });
+      const response = await ws.waitForFrame(
+        (f) => (f.t === "command.ack" || f.t === "command.error") && f.commandId === commandId,
+      );
+      expect(response).toMatchObject({ t: "command.ack" });
+    };
+    const state = () => server.commandQueue.getState();
+    try {
+      ws.send({ t: "subscribe", projectId: "", liveThreads: [] });
+      await ws.waitForFrame((f) => f.t === "snapshot");
+      await send({
+        type: "CreateProject",
+        name: "Reattach",
+        projectId,
+        primaryThreadId: "main",
+        repoId: "repo",
+        rootPath: alias,
+      });
+      expect(state().repositories.repo?.rootPath).toBe(realpathSync(checkout));
+      await send({ type: "UpdateProjectSettings", projectId, maxConcurrentWorkers: 1 });
+      await send({
+        type: "CreateThread",
+        projectId,
+        threadId: "busy",
+        title: "Busy",
+        repoId: null,
+      });
+      await send({
+        type: "CreateThread",
+        projectId,
+        threadId: "resume",
+        title: "Resume",
+        preferredEngine: "claude",
+      });
+      await send({
+        type: "SendPrompt",
+        projectId,
+        threadId: "busy",
+        turnId: "held",
+        userMessageId: "hold",
+        text: "HOLD_TURN",
+      });
+      await waitFor(
+        () => readLog(logPath).find((e) => e.event === "session/prompt"),
+        8000,
+        "先行 Worker の開始",
+      );
+      await server.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordQuotaFailure",
+          projectId,
+          threadId: "resume",
+          engine: "claude",
+          suggestionId: "quota",
+          errorDetail: "quota",
+        },
+      });
+      await send({
+        type: "AcceptFailover",
+        projectId,
+        suggestionId: "quota",
+        targetEngine: "codex",
+      });
+      expect(state().pendingHandoverByThread.resume?.targetEngine).toBe("codex");
+      await send({ type: "DetachRepository", projectId, repoId: "repo" });
+      await send({ type: "CancelTurn", projectId, threadId: "busy", turnId: "held" });
+      expect(state().pendingHandoverByThread.resume?.targetEngine).toBe("codex");
+      await send({ type: "AttachRepository", projectId, repoId: "new", rootPath: checkout });
+      expect(Object.keys(state().repositories)).toEqual(["repo"]);
+      const handovers = () =>
+        Object.values(state().turns).filter((turn) => turn.threadId === "resume");
+      await expect
+        .poll(() => handovers().map((turn) => turn.status), { timeout: 8000 })
+        .toEqual(["completed"]);
+      expect(state().pendingHandoverByThread.resume).toBeUndefined();
+    } finally {
+      await ws.close();
+    }
+  }, 20000);
+
   it("gates untrusted MCP spawn_worker/fork_arena and untrusted worker ACP write permissions behind human approval", async () => {
     const dataDir = makeShortTempDir("ap5-untrusted-");
     const repoPath = createTempGitRepo(dataDir);
@@ -461,6 +566,23 @@ describe("Phase 5 server end-to-end integration", () => {
       },
     });
     await ws.waitForFrame((f) => f.t === "command.ack" && f.commandId === "cmd-sub");
+
+    const secondaryPath = createTempGitRepo(makeShortTempDir("ap5-secondary-"));
+    const env = createIsolatedGitEnv();
+    writeFileSync(join(secondaryPath, "secondary-only.txt"), "repo-2");
+    execFileSync("git", ["-C", secondaryPath, "add", "-f", "--", "secondary-only.txt"], { env });
+    execFileSync("git", ["-C", secondaryPath, "commit", "-m", "secondary only"], { env });
+    ws.send({
+      t: "command",
+      commandId: "cmd-attach",
+      payload: {
+        type: "AttachRepository",
+        projectId: "proj-1",
+        repoId: "repo-2",
+        rootPath: secondaryPath,
+      },
+    });
+    await ws.waitForFrame((f) => f.t === "command.ack" && f.commandId === "cmd-attach");
 
     // 2. Fire subscription trigger -> creates untrusted inbox item -> wakes Coordinator in untrusted turn
     await server.commandQueue.enqueue({
@@ -532,6 +654,7 @@ describe("Phase 5 server end-to-end integration", () => {
       params: {
         name: "spawn_worker",
         arguments: {
+          repoId: "repo-2",
           taskTitle: "REQUEST_WRITE_PERM fix typo",
           prompt: "REQUEST_WRITE_PERM",
         },
@@ -547,6 +670,15 @@ describe("Phase 5 server end-to-end integration", () => {
     const permBeforeApproval = server.commandQueue.getState().permissions[spawnPermId];
     expect(permBeforeApproval?.trustLevel).toBe("untrusted");
     expect(permBeforeApproval?.origin).toBe("mcp_spawn_worker");
+    expect(permBeforeApproval?.inputSummary).toContain("ap5-secondary-");
+    expect(server.commandQueue.getState().threads[workerId]?.repoId).toBe("repo-2");
+    await expect(
+      server.commandQueue.enqueueClientCommand("cmd-disconnect-pending", {
+        type: "DetachRepository",
+        projectId: "proj-1",
+        repoId: "repo-2",
+      }),
+    ).rejects.toThrow(/pending work/);
     expect(server.commandQueue.getState().threads[workerId]?.status).toBe("awaiting_permission");
     expect(
       readLog(logPath).some((e) => e.event === "session/prompt" && e.threadId === workerId),
@@ -554,7 +686,9 @@ describe("Phase 5 server end-to-end integration", () => {
 
     // Desktop notification hub emitted `untrusted_approval`
     const polled = server.notificationHub.poll();
-    expect(polled.events.some((e) => e.kind === "untrusted_approval")).toBe(true);
+    expect(
+      polled.events.some((e) => e.kind === "untrusted_approval" && e.repoId === "repo-2"),
+    ).toBe(true);
 
     // 4. Human approves -> worker spawns and runs, then its ACP write tool ALSO escalates because turn is untrusted!
     ws.send({
@@ -577,6 +711,10 @@ describe("Phase 5 server end-to-end integration", () => {
       8_000,
       "untrusted worker write permission escalation",
     );
+    const approved = server.mainDb.getThreadWorktree(workerId);
+    expect(approved?.repoId).toBe("repo-2");
+    if (!approved) throw new Error("承認後の Worktree がありません");
+    expect(readFileSync(join(approved.worktreePath, "secondary-only.txt"), "utf8")).toBe("repo-2");
     expect(workerPerm.trustLevel).toBe("untrusted");
     expect(workerPerm.origin).toBe("acp");
 
@@ -608,6 +746,7 @@ describe("Phase 5 server end-to-end integration", () => {
       params: {
         name: "fork_arena",
         arguments: {
+          repoId: "repo-2",
           taskTitle: "Arena Untrusted",
           prompt: "Try arena from untrusted turn",
           engines: ["claude", "codex"],
@@ -621,6 +760,7 @@ describe("Phase 5 server end-to-end integration", () => {
     const arenaPerm = Object.values(server.commandQueue.getState().permissions).find(
       (p) => p.origin === "mcp_fork_arena" && p.status === "pending",
     );
+    expect(arenaPerm?.inputSummary).toContain("ap5-secondary-");
     expect(arenaPerm?.trustLevel).toBe("untrusted");
     for (const aw of arenaWorkers) {
       expect(readLog(logPath).some((e) => e.event === "session/prompt" && e.threadId === aw)).toBe(
@@ -695,6 +835,7 @@ describe("Phase 5 server end-to-end integration", () => {
     const snap = await localWs.waitForFrame(
       (f): f is Extract<ServerFrame, { t: "snapshot" }> => f.t === "snapshot",
     );
+    expect(snap.state.localProjectsPath).toBe(join(dataDir, "projects"));
     expect(snap.state.tailscaleStatus?.dnsName).toBe("mac.tail.ts.net");
     expect(snap.state.daemonStatus?.phase).toBe("running");
 
@@ -732,6 +873,7 @@ describe("Phase 5 server end-to-end integration", () => {
       (f): f is Extract<ServerFrame, { t: "snapshot" }> => f.t === "snapshot",
     );
     expect(remoteSnap.state.authContext?.mode).toBe("remote");
+    expect(remoteSnap.state.localProjectsPath).toBeUndefined();
 
     // Supervisor cannot send prompts
     remoteWs.send({

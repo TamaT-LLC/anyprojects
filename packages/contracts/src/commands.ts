@@ -26,19 +26,35 @@ import type { SubscriptionConfig, SubscriptionTriggerPayload } from "./subscript
 
 export interface CreateProjectCommand {
   readonly type: "CreateProject";
+  readonly checkoutIdentity?: string;
   readonly projectId: string;
-  readonly repoId: string;
+  readonly repoId?: string;
   readonly primaryThreadId: string;
   readonly name: string;
-  readonly rootPath: string;
-  readonly defaultBaseBranch: string;
+  readonly rootPath?: string;
+  readonly defaultBaseBranch?: string;
   readonly defaultCoordinatorEngine: EngineId;
   readonly defaultWorkerEngine: EngineId;
   readonly worktreeSetupScript?: string | null;
 }
 
+export interface AttachRepositoryCommand {
+  readonly type: "AttachRepository";
+  readonly checkoutIdentity?: string;
+  readonly projectId: string;
+  readonly repoId: string;
+  readonly rootPath: string;
+  readonly defaultBaseBranch: string;
+}
+
+export type RepositorySelectionCommand = {
+  readonly projectId: string;
+  readonly repoId: string;
+} & ({ readonly type: "DetachRepository" } | { readonly type: "SetPrimaryRepository" });
+
 export interface CreateThreadCommand {
   readonly type: "CreateThread";
+  readonly repoId?: string | null;
   readonly projectId: string;
   readonly threadId: string;
   readonly role: ThreadRole;
@@ -314,6 +330,7 @@ export interface PauseAutonomousLoopCommand {
 
 export interface SpawnWorkerFromMcpCommand {
   readonly type: "SpawnWorkerFromMcp";
+  readonly repoId?: string | null;
   readonly projectId: string;
   readonly coordinatorThreadId: string;
   readonly coordinatorTurnId: string;
@@ -402,6 +419,7 @@ export interface RecordCoordinatorViolationCommand {
 
 export interface BtwRequestedCommand {
   readonly type: "BtwRequested";
+  readonly repoId?: string | null;
   readonly projectId: string;
   readonly coordinatorThreadId: string;
   readonly workerThreadId: string;
@@ -440,6 +458,7 @@ export interface ForkThreadCommand {
 
 export interface StartArenaCommand {
   readonly type: "StartArena";
+  readonly repoId?: string | null;
   readonly projectId: string;
   readonly arenaGroupId: string;
   readonly sourceThreadId: string;
@@ -626,6 +645,8 @@ export interface RecordSubscriptionPollStateCommand {
 
 export type Command =
   | CreateProjectCommand
+  | AttachRepositoryCommand
+  | RepositorySelectionCommand
   | CreateThreadCommand
   | SendPromptCommand
   | SwitchEngineCommand
@@ -685,10 +706,15 @@ export type Command =
   | RecordSubscriptionPollStateCommand;
 
 export type ClientCommandPayload =
+  | (Omit<AttachRepositoryCommand, "repoId" | "defaultBaseBranch" | "checkoutIdentity"> & {
+      readonly repoId?: string;
+      readonly defaultBaseBranch?: string;
+    })
+  | RepositorySelectionCommand
   | {
       readonly type: "CreateProject";
       readonly name: string;
-      readonly rootPath: string;
+      readonly rootPath?: string;
       readonly defaultBaseBranch?: string;
       readonly defaultCoordinatorEngine?: EngineId;
       readonly defaultWorkerEngine?: EngineId;
@@ -698,6 +724,7 @@ export type ClientCommandPayload =
     }
   | {
       readonly type: "CreateThread";
+      readonly repoId?: string | null;
       readonly projectId: string;
       readonly title: string;
       readonly role?: ThreadRole;
@@ -790,6 +817,7 @@ export type ClientCommandPayload =
     }
   | {
       readonly type: "BtwRequested";
+      readonly repoId?: string | null;
       readonly projectId: string;
       readonly coordinatorThreadId: string;
       readonly text: string;
@@ -813,6 +841,7 @@ export type ClientCommandPayload =
     }
   | {
       readonly type: "StartArena";
+      readonly repoId?: string | null;
       readonly projectId: string;
       readonly sourceThreadId: string;
       readonly title: string;

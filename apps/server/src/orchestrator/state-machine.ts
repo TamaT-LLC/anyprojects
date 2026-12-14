@@ -85,6 +85,7 @@ export interface SubscriptionDedupeState {
 export interface OrchestratorState {
   readonly projects: Readonly<Record<string, Project>>;
   readonly repositories: Readonly<Record<string, ProjectRepository>>;
+  readonly detachedRepositories: Readonly<Record<string, ProjectRepository>>;
   readonly threads: Readonly<Record<string, Thread>>;
   readonly turns: Readonly<Record<string, Turn>>;
   readonly messages: Readonly<Record<string, MessageItem>>;
@@ -150,6 +151,71 @@ export class OrchestratorError extends Error {
   }
 }
 
+/** 未指定は既定、null は Git なし。明示された ID を別の接続先に読み替えない。 */
+export function selectRepository(
+  state: OrchestratorState,
+  projectId: string,
+  repoId?: string | null,
+): ProjectRepository | undefined {
+  if (repoId === null) return undefined;
+  if (repoId === undefined) {
+    return Object.values(state.repositories).find((r) => r.projectId === projectId && r.isPrimary);
+  }
+  const repo = typeof repoId === "string" ? state.repositories[repoId] : undefined;
+  if (!repo || repo.projectId !== projectId) {
+    throw new OrchestratorError(
+      "NOT_FOUND",
+      "Repository is not connected to this project. Reconnect it before continuing.",
+    );
+  }
+  return repo;
+}
+
+export function threadRepository(state: OrchestratorState, thread: Thread) {
+  return selectRepository(state, thread.projectId, thread.repoId);
+}
+
+function sameCheckout(
+  previous: ProjectRepository,
+  current: Pick<ProjectRepository, "projectId" | "rootPath" | "checkoutIdentity">,
+) {
+  return (
+    previous.projectId === current.projectId &&
+    previous.rootPath === current.rootPath &&
+    !!previous.checkoutIdentity &&
+    previous.checkoutIdentity === current.checkoutIdentity
+  );
+}
+
+function validateRepository(state: OrchestratorState, repo: ProjectRepository) {
+  const previous = state.detachedRepositories[repo.id];
+  if (
+    typeof repo.id !== "string" ||
+    !repo.id.trim() ||
+    state.repositories[repo.id] ||
+    (previous && !sameCheckout(previous, repo))
+  ) {
+    throw new OrchestratorError("ALREADY_EXISTS", "Repository ID is already in use");
+  }
+  if (!repo.rootPath.trim() || !repo.defaultBaseBranch.trim()) {
+    throw new OrchestratorError("INVALID_STATE", "Repository path and base branch are required");
+  }
+}
+
+/** 終了イベントは切断後でも元の作業先に記録する。 */
+function turnRepositoryId(
+  state: OrchestratorState,
+  command: {
+    readonly projectId: string;
+    readonly threadId: string;
+    readonly repoId?: string | null;
+  },
+) {
+  if (command.repoId !== undefined) return command.repoId;
+  const pinned = state.threads[command.threadId]?.repoId;
+  return pinned === undefined ? (selectRepository(state, command.projectId)?.id ?? null) : pinned;
+}
+
 export const ALLOWED_TURN_TRANSITIONS: Readonly<Record<TurnStatus, readonly TurnStatus[]>> = {
   requested: ["dispatched", "failed", "interrupted"],
   dispatched: ["streaming", "completed", "failed", "interrupted"],
@@ -197,6 +263,7 @@ export function createEmptySharedContextState(): SharedContextState {
 }
 
 export interface SpawnDedupIntent {
+  readonly repoId?: string | null;
   readonly role?: string;
   readonly workClass?: string;
   readonly workClassReason?: string | null;
@@ -221,6 +288,7 @@ export function buildNormalizedSpawnIntentKey(intent: SpawnDedupIntent): string 
     ),
   ).sort();
   return JSON.stringify({
+    repoId: intent.repoId,
     role: intent.role ?? "implement",
     workClass: intent.workClass ?? "standard",
     workClassReason: intent.workClassReason?.trim() || null,
@@ -247,6 +315,7 @@ export function createEmptyOrchestratorState(): OrchestratorState {
   return {
     projects: {},
     repositories: {},
+    detachedRepositories: {},
     threads: {},
     turns: {},
     messages: {},
@@ -698,7 +767,9 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
       return {
         ...state,
         projects: { ...state.projects, [project.id]: project },
-        repositories: { ...state.repositories, [repository.id]: repository },
+        repositories: repository
+          ? { ...state.repositories, [repository.id]: repository }
+          : state.repositories,
         threads: { ...state.threads, [primaryThread.id]: primaryThread },
         nextOrdinalByThread: {
           ...state.nextOrdinalByThread,
@@ -719,6 +790,39 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
       };
     }
 
+    case "RepositoryAttached":
+    case "RepositoryDetached":
+    case "PrimaryRepositoryChanged": {
+      const { repository, primaryRepoId, resetCoordinatorIds } = event.payload;
+      const repositories = { ...state.repositories };
+      const detachedRepositories = { ...state.detachedRepositories };
+      if (event.eventType === "RepositoryDetached") {
+        delete repositories[repository.id];
+        detachedRepositories[repository.id] = { ...repository, isPrimary: false };
+      } else {
+        delete detachedRepositories[repository.id];
+        repositories[repository.id] = repository;
+      }
+      for (const repo of Object.values(repositories)) {
+        if (repo.projectId === event.projectId && repo.isPrimary !== (repo.id === primaryRepoId)) {
+          repositories[repo.id] = { ...repo, isPrimary: repo.id === primaryRepoId };
+        }
+      }
+      const threads = { ...state.threads };
+      const worktrees = { ...state.worktrees };
+      for (const id of resetCoordinatorIds) {
+        const thread = threads[id];
+        if (thread)
+          threads[id] = {
+            ...thread,
+            latestCheckpointRef: null,
+            revision: thread.revision + 1,
+            updatedAt: event.createdAt,
+          };
+        delete worktrees[id];
+      }
+      return { ...state, repositories, detachedRepositories, threads, worktrees };
+    }
     case "ThreadCreated": {
       const { thread } = event.payload;
       const usedFamilies = mergeModelFamilies(
@@ -732,6 +836,9 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
           ...state.threads,
           [thread.id]: {
             ...thread,
+            ...(thread.role === "worker" && thread.repoId === undefined
+              ? { repoId: selectRepository(state, thread.projectId)?.id ?? null }
+              : {}),
             usedFamilies,
           },
         },
@@ -1528,11 +1635,15 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
     case "ArenaWinnerAdopted":
     case "ArenaDiscarded": {
       const { arena } = event.payload;
+      const repoId =
+        arena.repoId ??
+        state.arenas[arena.id]?.repoId ??
+        selectRepository(state, arena.projectId)?.id;
       return {
         ...state,
         arenas: {
           ...state.arenas,
-          [arena.id]: arena,
+          [arena.id]: !arena.repoId && repoId ? { ...arena, repoId } : arena,
         },
       };
     }
@@ -1782,7 +1893,12 @@ function maybeEmitPendingFailoverHandover(
     return false;
   }
   const thread = state.threads[threadId];
-  if (!thread || thread.status === "archived" || thread.preferredEngine !== pending.targetEngine) {
+  if (
+    !thread ||
+    thread.status === "archived" ||
+    thread.preferredEngine !== pending.targetEngine ||
+    (thread.repoId && !state.repositories[thread.repoId])
+  ) {
     return false;
   }
   const suggestion = state.failoverSuggestions[pending.suggestionId];
@@ -1836,11 +1952,11 @@ function maybeReopenReadyArenaForThread(
   events.push({
     eventId: ctx.nextId(),
     projectId,
-    repoId: null,
+    repoId: arena.repoId ?? null,
     aggregateKind: "arena",
     aggregateId: arena.id,
     eventType: "ArenaUpdated",
-    eventVersion: 1,
+    eventVersion: 2,
     commandId: ctx.commandId,
     createdAt: ctx.now,
     payload: {
@@ -1892,11 +2008,11 @@ function maybeEmitArenaReadyEvent(
     events.push({
       eventId: ctx.nextId(),
       projectId,
-      repoId: null,
+      repoId: arena.repoId ?? null,
       aggregateKind: "arena",
       aggregateId: arena.id,
       eventType: "ArenaUpdated",
-      eventVersion: 1,
+      eventVersion: 2,
       commandId: ctx.commandId,
       createdAt: ctx.now,
       payload: {
@@ -2118,13 +2234,23 @@ export function decide(
         createdAt: ctx.now,
         updatedAt: ctx.now,
       };
-      const repository: ProjectRepository = {
-        id: command.repoId,
-        projectId: command.projectId,
-        rootPath: command.rootPath,
-        defaultBaseBranch: command.defaultBaseBranch,
-        isPrimary: true,
-      };
+      if (!project.name.trim() || state.threads[command.primaryThreadId]) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          "Provide a project name and a unique thread ID",
+        );
+      }
+      const repository: ProjectRepository | null = command.rootPath
+        ? {
+            id: command.repoId ?? ctx.nextId(),
+            projectId: command.projectId,
+            rootPath: command.rootPath,
+            ...(command.checkoutIdentity ? { checkoutIdentity: command.checkoutIdentity } : {}),
+            defaultBaseBranch: command.defaultBaseBranch ?? "main",
+            isPrimary: true,
+          }
+        : null;
+      if (repository) validateRepository(state, repository);
       const primaryThread: Thread = {
         id: command.primaryThreadId,
         projectId: command.projectId,
@@ -2152,11 +2278,11 @@ export function decide(
       events.push({
         eventId: ctx.nextId(),
         projectId: command.projectId,
-        repoId: command.repoId,
+        repoId: repository?.id ?? null,
         aggregateKind: "project",
         aggregateId: command.projectId,
         eventType: "ProjectCreated",
-        eventVersion: 1,
+        eventVersion: repository ? 1 : 2,
         commandId: ctx.commandId,
         createdAt: ctx.now,
         payload: { project, repository, primaryThread },
@@ -2164,6 +2290,97 @@ export function decide(
       return finalizeDecision(state, events, outboxEffects);
     }
 
+    case "AttachRepository":
+    case "DetachRepository":
+    case "SetPrimaryRepository": {
+      const { projectId } = command;
+      if (!state.projects[projectId]) throw new OrchestratorError("NOT_FOUND", "Project not found");
+      const previousId = selectRepository(state, projectId)?.id ?? null;
+      let primaryRepoId = previousId;
+      let repository: ProjectRepository;
+      const connected = Object.values(state.repositories).filter((r) => r.projectId === projectId);
+      if (command.type === "AttachRepository") {
+        if (connected.some((r) => r.rootPath === command.rootPath)) {
+          throw new OrchestratorError("ALREADY_EXISTS", "This repository is already connected");
+        }
+        const prior = Object.values(state.detachedRepositories).find((r) =>
+          sameCheckout(r, command),
+        );
+        repository = {
+          id: prior?.id ?? command.repoId,
+          projectId,
+          rootPath: command.rootPath,
+          ...(command.checkoutIdentity ? { checkoutIdentity: command.checkoutIdentity } : {}),
+          defaultBaseBranch: command.defaultBaseBranch,
+          isPrimary: previousId === null,
+        };
+        validateRepository(state, repository);
+        primaryRepoId ??= repository.id;
+      } else {
+        const selected =
+          typeof command.repoId === "string" ? state.repositories[command.repoId] : undefined;
+        if (!selected || selected.projectId !== projectId) {
+          throw new OrchestratorError("NOT_FOUND", "Repository not found in this project");
+        }
+        repository = selected;
+        if (command.type === "SetPrimaryRepository") {
+          primaryRepoId = selected.id;
+        } else {
+          const busy = Object.values(state.threads).some(
+            (t) =>
+              t.projectId === projectId &&
+              t.role === "worker" &&
+              t.repoId === selected.id &&
+              (findActiveTurnForThread(state, t.id) ||
+                t.status === "queued" ||
+                t.status === "awaiting_permission" ||
+                (t.arenaGroupId &&
+                  ["running", "ready"].includes(state.arenas[t.arenaGroupId]?.status ?? ""))),
+          );
+          if (busy)
+            throw new OrchestratorError(
+              "INVALID_STATE",
+              "Finish pending work or comparisons before disconnecting this repository",
+            );
+          if (selected.isPrimary)
+            primaryRepoId =
+              connected
+                .map((r) => r.id)
+                .filter((id) => id !== selected.id)
+                .sort()[0] ?? null;
+        }
+      }
+      const resetCoordinatorIds =
+        previousId === primaryRepoId
+          ? []
+          : Object.values(state.threads)
+              .filter((t) => t.projectId === projectId && t.role === "coordinator")
+              .map((t) => t.id);
+      if (resetCoordinatorIds.some((id) => findActiveTurnForThread(state, id))) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          "Wait for Main chat to finish before changing its repository",
+        );
+      }
+      events.push({
+        eventId: ctx.nextId(),
+        projectId,
+        repoId: repository.id,
+        aggregateKind: "project",
+        aggregateId: projectId,
+        eventType:
+          command.type === "AttachRepository"
+            ? "RepositoryAttached"
+            : command.type === "DetachRepository"
+              ? "RepositoryDetached"
+              : "PrimaryRepositoryChanged",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { repository, primaryRepoId, resetCoordinatorIds },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
     case "CreateThread": {
       if (!state.projects[command.projectId]) {
         throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
@@ -2171,8 +2388,17 @@ export function decide(
       if (state.threads[command.threadId]) {
         throw new OrchestratorError("ALREADY_EXISTS", `Thread ${command.threadId} already exists`);
       }
+      if (command.role === "coordinator" && command.repoId !== undefined) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          "Coordinator threads always use the primary repository",
+        );
+      }
+      const repo = selectRepository(state, command.projectId, command.repoId);
       const thread: Thread = {
         id: command.threadId,
+        ...(command.role === "worker" ? { repoId: repo?.id ?? null } : {}),
+        ...(repo && command.createWorktree ? { requiresWorktree: true } : {}),
         projectId: command.projectId,
         role: command.role,
         origin: command.origin,
@@ -2197,32 +2423,27 @@ export function decide(
       events.push({
         eventId: ctx.nextId(),
         projectId: command.projectId,
-        repoId: null,
+        repoId: repo?.id ?? null,
         aggregateKind: "thread",
         aggregateId: command.threadId,
         eventType: "ThreadCreated",
-        eventVersion: 1,
+        eventVersion: 2,
         commandId: ctx.commandId,
         createdAt: ctx.now,
         payload: { thread },
       });
-      if (command.createWorktree) {
-        const repo = Object.values(state.repositories).find(
-          (r) => r.projectId === command.projectId && r.isPrimary,
-        );
-        if (repo) {
-          outboxEffects.push({
-            id: ctx.nextId(),
-            projectId: command.projectId,
-            effectType: "CREATE_WORKTREE",
-            idempotencyClass: "idempotent",
-            payload: {
-              threadId: command.threadId,
-              repoId: repo.id,
-              baseBranch: command.baseBranch ?? repo.defaultBaseBranch,
-            },
-          });
-        }
+      if (command.createWorktree && repo) {
+        outboxEffects.push({
+          id: ctx.nextId(),
+          projectId: command.projectId,
+          effectType: "CREATE_WORKTREE",
+          idempotencyClass: "idempotent",
+          payload: {
+            threadId: command.threadId,
+            repoId: repo.id,
+            baseBranch: command.baseBranch ?? repo.defaultBaseBranch,
+          },
+        });
       }
       return finalizeDecision(state, events, outboxEffects);
     }
@@ -2300,6 +2521,7 @@ export function decide(
           `Thread ${command.threadId} not found in project ${command.projectId}`,
         );
       }
+      threadRepository(state, thread);
       if (thread.status === "archived") {
         throw new OrchestratorError(
           "INVALID_STATE",
@@ -2515,17 +2737,10 @@ export function decide(
         throw new OrchestratorError("NOT_FOUND", `Turn ${command.turnId} not found`);
       }
       assertTurnTransition(turn, "dispatched");
-      const dispatchRepoId =
-        command.repoId ??
-        state.worktrees[command.threadId]?.repoId ??
-        Object.values(state.repositories).find(
-          (r) => r.projectId === command.projectId && r.isPrimary,
-        )?.id ??
-        null;
       events.push({
         eventId: ctx.nextId(),
         projectId: command.projectId,
-        repoId: dispatchRepoId,
+        repoId: turnRepositoryId(state, command),
         aggregateKind: "turn",
         aggregateId: turn.id,
         eventType: "TurnDispatched",
@@ -3019,17 +3234,10 @@ export function decide(
       }
       assertTurnTransition(turn, "completed");
       const thread = state.threads[turn.threadId];
-      const completeRepoId =
-        command.repoId ??
-        state.worktrees[turn.threadId]?.repoId ??
-        Object.values(state.repositories).find(
-          (r) => r.projectId === command.projectId && r.isPrimary,
-        )?.id ??
-        null;
       events.push({
         eventId: ctx.nextId(),
         projectId: command.projectId,
-        repoId: completeRepoId,
+        repoId: turnRepositoryId(state, command),
         aggregateKind: "turn",
         aggregateId: turn.id,
         eventType: "TurnCompleted",
@@ -3132,17 +3340,10 @@ export function decide(
       const currentThreadStatus = state.threads[turn.threadId]?.status;
       const nextThreadStatus: ThreadStatus =
         currentThreadStatus === "archived" ? "archived" : "failed";
-      const failRepoId =
-        command.repoId ??
-        state.worktrees[turn.threadId]?.repoId ??
-        Object.values(state.repositories).find(
-          (r) => r.projectId === command.projectId && r.isPrimary,
-        )?.id ??
-        null;
       events.push({
         eventId: ctx.nextId(),
         projectId: command.projectId,
-        repoId: failRepoId,
+        repoId: turnRepositoryId(state, command),
         aggregateKind: "turn",
         aggregateId: turn.id,
         eventType: "TurnFailed",
@@ -3866,8 +4067,10 @@ export function decide(
             ? "queued"
             : "running";
 
+      const repo = selectRepository(state, command.projectId, command.repoId);
       const workerThread: Thread = {
         id: command.workerThreadId,
+        repoId: repo?.id ?? null,
         projectId: command.projectId,
         role: "worker",
         origin: command.origin ?? "spawned",
@@ -3879,6 +4082,7 @@ export function decide(
         preferredModel: command.model ?? null,
         preferredEffort: command.effort ?? null,
         status: workerStatus,
+        ...(repo ? { requiresWorktree: true } : {}),
         ...(command.readOnly ? { readOnly: true } : {}),
         ...(command.requiresDetachedWorktree ? { requiresDetachedWorktree: true } : {}),
         ...(effectiveRouting ? { routing: effectiveRouting } : {}),
@@ -3908,11 +4112,11 @@ export function decide(
         {
           eventId: ctx.nextId(),
           projectId: command.projectId,
-          repoId: null,
+          repoId: repo?.id ?? null,
           aggregateKind: "thread",
           aggregateId: workerThread.id,
           eventType: "ThreadCreated",
-          eventVersion: 1,
+          eventVersion: 2,
           commandId: ctx.commandId,
           createdAt: ctx.now,
           payload: { thread: workerThread },
@@ -3950,10 +4154,6 @@ export function decide(
           : []),
       );
 
-      const primaryRepo = Object.values(state.repositories).find(
-        (r) => r.projectId === command.projectId && r.isPrimary,
-      );
-
       let permissionId: string | null = null;
       if (effectiveTrustLevel === "untrusted") {
         // Untrusted turn approval gate: require human approval before creating worktree or starting turn
@@ -3968,7 +4168,7 @@ export function decide(
           acpRequestId: `mcp:spawn_worker:${workerThread.id}`,
           toolName: "spawn_worker",
           toolKind: "mcp_spawn_worker",
-          inputSummary: `Approve untrusted worker spawn "${command.taskTitle}" (${workerThread.preferredEngine}): ${promptExcerpt}`,
+          inputSummary: `Approve untrusted worker spawn "${command.taskTitle}" (${workerThread.preferredEngine}, ${repo?.rootPath ?? "Workspace"}): ${promptExcerpt}`,
           status: "pending",
           createdAt: ctx.now,
           resolvedAt: null,
@@ -3979,7 +4179,7 @@ export function decide(
         events.push({
           eventId: ctx.nextId(),
           projectId: command.projectId,
-          repoId: null,
+          repoId: repo?.id ?? null,
           aggregateKind: "turn",
           aggregateId: command.coordinatorTurnId,
           eventType: "PermissionRequested",
@@ -3989,7 +4189,7 @@ export function decide(
           payload: { permission },
         });
       } else {
-        if (primaryRepo) {
+        if (repo) {
           outboxEffects.push({
             id: ctx.nextId(),
             projectId: command.projectId,
@@ -3997,8 +4197,8 @@ export function decide(
             idempotencyClass: "idempotent",
             payload: {
               threadId: workerThread.id,
-              repoId: primaryRepo.id,
-              baseBranch: command.baseBranch ?? primaryRepo.defaultBaseBranch,
+              repoId: repo.id,
+              baseBranch: command.baseBranch ?? repo.defaultBaseBranch,
               ...(command.requiresDetachedWorktree ? { detached: true } : {}),
             },
           });
@@ -4117,7 +4317,7 @@ export function decide(
         {
           eventId: ctx.nextId(),
           projectId: command.projectId,
-          repoId: null,
+          repoId: worker.repoId ?? null,
           aggregateKind: "thread",
           aggregateId: worker.id,
           eventType: "WorkerFinished",
@@ -4190,7 +4390,7 @@ export function decide(
           status: "pending",
           deliveredTurnId: null,
           createdSeq: 0,
-          summary: `[${command.status}] ${worker.title}: ${command.summary}`,
+          summary: `[${command.status}] ${worker.title} (${worker.repoId ?? "Workspace"}): ${command.summary}`,
         };
         events.push({
           eventId: ctx.nextId(),
@@ -4447,8 +4647,20 @@ export function decide(
         );
       }
 
+      const repo = fromThread
+        ? threadRepository(state, fromThread)
+        : selectRepository(state, command.projectId, command.repoId);
+      if (fromThread && command.repoId !== undefined && command.repoId !== (repo?.id ?? null)) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          "A stacked worker must use the source repository",
+        );
+      }
+      if (fromThread && !repo)
+        throw new OrchestratorError("INVALID_STATE", "Stacking requires a Git checkpoint");
       const workerThread: Thread = {
         id: command.workerThreadId,
+        repoId: repo?.id ?? null,
         projectId: command.projectId,
         role: "worker",
         origin: "btw",
@@ -4461,6 +4673,7 @@ export function decide(
         preferredEffort: command.effort ?? null,
         status: workerStatus,
         readOnly,
+        ...(repo && (!readOnly || fromCommit !== undefined) ? { requiresWorktree: true } : {}),
         ...(readOnly && fromCommit !== undefined && command.fromThreadId
           ? { requiresDetachedWorktree: true }
           : {}),
@@ -4479,11 +4692,11 @@ export function decide(
       events.push({
         eventId: ctx.nextId(),
         projectId: command.projectId,
-        repoId: null,
+        repoId: repo?.id ?? null,
         aggregateKind: "thread",
         aggregateId: workerThread.id,
         eventType: "ThreadCreated",
-        eventVersion: 1,
+        eventVersion: 2,
         commandId: ctx.commandId,
         createdAt: ctx.now,
         payload: { thread: workerThread },
@@ -4576,10 +4789,7 @@ export function decide(
         payload: { item: inboxItem, supersededItemIds, pendingCount },
       });
 
-      const primaryRepo = Object.values(state.repositories).find(
-        (r) => r.projectId === command.projectId && r.isPrimary,
-      );
-      if (!readOnly && primaryRepo) {
+      if (!readOnly && repo) {
         outboxEffects.push({
           id: ctx.nextId(),
           projectId: command.projectId,
@@ -4587,15 +4797,15 @@ export function decide(
           idempotencyClass: "idempotent",
           payload: {
             threadId: workerThread.id,
-            repoId: primaryRepo.id,
-            baseBranch: command.baseBranch ?? primaryRepo.defaultBaseBranch,
+            repoId: repo.id,
+            baseBranch: command.baseBranch ?? repo.defaultBaseBranch,
             ...(fromCommit !== undefined ? { fromCommit } : {}),
             ...(project.worktreeSetupScript !== null
               ? { setupScript: project.worktreeSetupScript }
               : {}),
           },
         });
-      } else if (readOnly && fromCommit !== undefined && primaryRepo) {
+      } else if (readOnly && fromCommit !== undefined && repo) {
         outboxEffects.push({
           id: ctx.nextId(),
           projectId: command.projectId,
@@ -4603,8 +4813,8 @@ export function decide(
           idempotencyClass: "idempotent",
           payload: {
             threadId: workerThread.id,
-            repoId: primaryRepo.id,
-            baseBranch: command.baseBranch ?? primaryRepo.defaultBaseBranch,
+            repoId: repo.id,
+            baseBranch: command.baseBranch ?? repo.defaultBaseBranch,
             detached: true,
             fromCommit,
           },
@@ -4705,10 +4915,8 @@ export function decide(
         command.fromSeq !== undefined
           ? (command.fromCommit ?? undefined)
           : (command.fromCommit ?? sourceThread.latestCheckpointRef ?? undefined);
-      const primaryRepo = Object.values(state.repositories).find(
-        (r) => r.projectId === command.projectId && r.isPrimary,
-      );
-      if (command.fromSeq !== undefined && !fromCommit && primaryRepo) {
+      const repo = threadRepository(state, sourceThread);
+      if (command.fromSeq !== undefined && !fromCommit && repo) {
         throw new OrchestratorError(
           "INVALID_STATE",
           `Cannot fork thread ${command.sourceThreadId} from sequence ${command.fromSeq}: no checkpoint or base commit found at or before seq ${command.fromSeq}`,
@@ -4718,6 +4926,8 @@ export function decide(
       const title = command.title?.trim() || `Fork: ${sourceThread.title}`;
 
       const forkedThread: Thread = {
+        ...(repo ? { requiresWorktree: true } : {}),
+        repoId: repo?.id ?? null,
         id: command.newThreadId,
         projectId: command.projectId,
         role: "worker",
@@ -4746,11 +4956,11 @@ export function decide(
       events.push({
         eventId: ctx.nextId(),
         projectId: command.projectId,
-        repoId: null,
+        repoId: repo?.id ?? null,
         aggregateKind: "thread",
         aggregateId: forkedThread.id,
         eventType: "ThreadCreated",
-        eventVersion: 1,
+        eventVersion: 2,
         commandId: ctx.commandId,
         createdAt: ctx.now,
         payload: { thread: forkedThread },
@@ -4779,7 +4989,7 @@ export function decide(
         payload: { task },
       });
 
-      if (primaryRepo) {
+      if (repo) {
         outboxEffects.push({
           id: ctx.nextId(),
           projectId: command.projectId,
@@ -4787,8 +4997,8 @@ export function decide(
           idempotencyClass: "idempotent",
           payload: {
             threadId: forkedThread.id,
-            repoId: primaryRepo.id,
-            baseBranch: command.baseBranch ?? primaryRepo.defaultBaseBranch,
+            repoId: repo.id,
+            baseBranch: command.baseBranch ?? repo.defaultBaseBranch,
             ...(fromCommit !== undefined ? { fromCommit } : {}),
             ...(project.worktreeSetupScript !== null
               ? { setupScript: project.worktreeSetupScript }
@@ -4863,8 +5073,15 @@ export function decide(
         }
       }
 
+      const repo =
+        command.repoId === undefined
+          ? threadRepository(state, sourceThread)
+          : selectRepository(state, command.projectId, command.repoId);
+      if (!repo)
+        throw new OrchestratorError("INVALID_STATE", "Connect a repository to compare Git changes");
       const arena: ArenaGroup = {
         id: command.arenaGroupId,
+        repoId: repo.id,
         projectId: command.projectId,
         title: command.title,
         prompt: command.prompt,
@@ -4887,19 +5104,16 @@ export function decide(
       events.push({
         eventId: ctx.nextId(),
         projectId: command.projectId,
-        repoId: null,
+        repoId: arena.repoId ?? null,
         aggregateKind: "arena",
         aggregateId: arena.id,
         eventType: "ArenaStarted",
-        eventVersion: 1,
+        eventVersion: 2,
         commandId: ctx.commandId,
         createdAt: ctx.now,
         payload: { arena },
       });
 
-      const primaryRepo = Object.values(state.repositories).find(
-        (r) => r.projectId === command.projectId && r.isPrimary,
-      );
       let availableSlots = isUntrusted
         ? 0
         : Math.max(0, project.maxConcurrentWorkers - countRunningWorkers(state, command.projectId));
@@ -4923,6 +5137,8 @@ export function decide(
 
         const workerThread: Thread = {
           id: workerThreadId,
+          repoId: repo.id,
+          requiresWorktree: true,
           projectId: command.projectId,
           role: "worker",
           origin: "arena",
@@ -4961,11 +5177,11 @@ export function decide(
           {
             eventId: ctx.nextId(),
             projectId: command.projectId,
-            repoId: null,
+            repoId: repo?.id ?? null,
             aggregateKind: "thread",
             aggregateId: workerThread.id,
             eventType: "ThreadCreated",
-            eventVersion: 1,
+            eventVersion: 2,
             commandId: ctx.commandId,
             createdAt: ctx.now,
             payload: { thread: workerThread },
@@ -4984,7 +5200,7 @@ export function decide(
           },
         );
 
-        if (!isUntrusted && primaryRepo) {
+        if (!isUntrusted && repo) {
           outboxEffects.push({
             id: ctx.nextId(),
             projectId: command.projectId,
@@ -4992,8 +5208,8 @@ export function decide(
             idempotencyClass: "idempotent",
             payload: {
               threadId: workerThread.id,
-              repoId: primaryRepo.id,
-              baseBranch: command.baseBranch ?? primaryRepo.defaultBaseBranch,
+              repoId: repo.id,
+              baseBranch: command.baseBranch ?? repo.defaultBaseBranch,
               ...(command.baseRemoteRef ? { baseRemoteRef: command.baseRemoteRef } : {}),
               ...(command.baseCommit ? { fromCommit: command.baseCommit } : {}),
               ...(project.worktreeSetupScript !== null
@@ -5087,7 +5303,7 @@ export function decide(
           acpRequestId: `mcp:fork_arena:${arena.id}`,
           toolName: "fork_arena",
           toolKind: "mcp_fork_arena",
-          inputSummary: `Approve untrusted Arena "${command.title}" (${command.engines.join(", ")}): ${arenaPromptExcerpt}`,
+          inputSummary: `Approve untrusted Arena "${command.title}" (${command.engines.join(", ")}, ${repo.rootPath}): ${arenaPromptExcerpt}`,
           status: "pending",
           createdAt: ctx.now,
           resolvedAt: null,
@@ -5098,7 +5314,7 @@ export function decide(
         events.push({
           eventId: ctx.nextId(),
           projectId: command.projectId,
-          repoId: null,
+          repoId: repo.id,
           aggregateKind: "turn",
           aggregateId: sourceTurnId,
           eventType: "PermissionRequested",
@@ -5170,11 +5386,11 @@ export function decide(
       events.push({
         eventId: ctx.nextId(),
         projectId: command.projectId,
-        repoId: null,
+        repoId: arena.repoId ?? null,
         aggregateKind: "arena",
         aggregateId: arena.id,
         eventType: "ArenaWinnerAdopted",
-        eventVersion: 1,
+        eventVersion: 2,
         commandId: ctx.commandId,
         createdAt: ctx.now,
         payload: {
@@ -5222,10 +5438,6 @@ export function decide(
         });
       }
 
-      const primaryRepo = Object.values(state.repositories).find(
-        (r) => r.projectId === command.projectId && r.isPrimary,
-      );
-
       // Archive all losing Arena workers and schedule REMOVE_WORKTREE cleanup
       for (const loserId of loserThreadIds) {
         const loserThread = state.threads[loserId];
@@ -5256,7 +5468,7 @@ export function decide(
           });
         }
         const loserWt = state.worktrees[loserId];
-        const repoId = loserWt?.repoId ?? primaryRepo?.id;
+        const repoId = loserWt?.repoId ?? loserThread?.repoId;
         if (repoId) {
           outboxEffects.push({
             id: ctx.nextId(),
@@ -5304,11 +5516,11 @@ export function decide(
       events.push({
         eventId: ctx.nextId(),
         projectId: command.projectId,
-        repoId: null,
+        repoId: arena.repoId ?? null,
         aggregateKind: "arena",
         aggregateId: arena.id,
         eventType: "ArenaDiscarded",
-        eventVersion: 1,
+        eventVersion: 2,
         commandId: ctx.commandId,
         createdAt: ctx.now,
         payload: {
@@ -5316,10 +5528,6 @@ export function decide(
           archivedThreadIds: [...arena.workerThreadIds],
         },
       });
-
-      const primaryRepo = Object.values(state.repositories).find(
-        (r) => r.projectId === command.projectId && r.isPrimary,
-      );
 
       for (const workerId of arena.workerThreadIds) {
         const workerThread = state.threads[workerId];
@@ -5350,7 +5558,7 @@ export function decide(
           });
         }
         const workerWt = state.worktrees[workerId];
-        const repoId = workerWt?.repoId ?? primaryRepo?.id;
+        const repoId = workerWt?.repoId ?? workerThread?.repoId;
         if (repoId) {
           outboxEffects.push({
             id: ctx.nextId(),
@@ -5883,6 +6091,7 @@ export function decide(
           `Thread ${suggestion.threadId} not found in project ${command.projectId}`,
         );
       }
+      threadRepository(state, thread);
       if (thread.status === "archived") {
         throw new OrchestratorError(
           "INVALID_STATE",

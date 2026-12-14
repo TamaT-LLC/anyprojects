@@ -9,6 +9,7 @@ AnyProjects の非同期オーケストレーション・Outbox 配送・障害�
 | モデル                 | 仕様ファイル                                                                                   |  到達状態数 / 遷移数   |                                 状態遷移図                                 | 主な検証対象                                                                                                                                                                                                                                                                                |
 | :--------------------- | :--------------------------------------------------------------------------------------------- | :--------------------: | :------------------------------------------------------------------------: | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **TurnOutboxRecovery** | [`turn-outbox-recovery/TurnOutboxRecovery.tla`](./turn-outbox-recovery/TurnOutboxRecovery.tla) | 44 状態 / 81 ステップ  | [`out/chart.mmd`](./turn-outbox-recovery/out/chart.mmd) (13 状態・27 矢印) | Phase 1 ターン状態機械 (`requested -> dispatched -> streaming -> completed \| failed \| interrupted`)、`at-most-once` `START_TURN` Outbox、非同期 Permission ライフサイクル、`CancelTurn`、任意タイミング障害 (`#15` 送信前クラッシュ含む) と 7 ステップ起動時リカバリ                      |
+| **ProjectRepositories** | [`project-repositories/ProjectRepositories.tla`](./project-repositories/ProjectRepositories.tla) | 62 状態 / 222 ステップ | [`out/chart.mmd`](./project-repositories/out/chart.mmd) (9 状態・20 矢印) | 接続、切断、既定変更、Main chat と Worker の実行先の不変条件 |
 | **WsZeroFlickerSync**  | [`ws-zero-flicker-sync/WsZeroFlickerSync.tla`](./ws-zero-flicker-sync/WsZeroFlickerSync.tla)   | 95 状態 / 198 ステップ | [`out/chart.mmd`](./ws-zero-flicker-sync/out/chart.mmd) (10 状態・22 矢印) | WebSocket サーバー不変条件 I1–I5、`prevSeq` ギャップ検知→再購読、`off > have` ストリームギャップ検知→再購読、UTF-16 オフセット冪等追記 (`computeStreamAppend`)、完了前末尾フラッシュ・完了後ストリーム遮断、切断→`stream.reset` / `snapshot` 復旧、長不一致時の `requestBody` / `body` 修復 |
 | **CoordinatorInboxScheduler** | [`coordinator-inbox-scheduler/CoordinatorInboxScheduler.tla`](./coordinator-inbox-scheduler/CoordinatorInboxScheduler.tla) | 110 状態 / 312 ステップ | [`out/chart.mmd`](./coordinator-inbox-scheduler/out/chart.mmd) (9 状態・23 矢印) | Phase 3 Coordinator Durable Inbox (`none \| pending_wake \| pending_nowake \| delivered`) と Turn Scheduler (`idle \| running_user \| running_system`)、`running_system` 中のユーザー割込 (`session/cancel` + 配送中 inbox の `pending_wake` 再キュー + 統合ユーザーターン即起動)、`running_user` 中の後続ユーザー発話キュー、連続自律ターン上限 `MaxAutonomousTurns` による `autonomousPaused` 暴走防止と人間再開リセット、Worker `finish` 自動催促（最大 1 回 → `needs_input` エスカレーション） |
 
@@ -49,6 +50,10 @@ AnyProjects の非同期オーケストレーション・Outbox 配送・障害�
 - **`PausedRequiresHumanToResume`** (`PROPERTY`, `[][...]_vars`): `autonomousPaused` 中は自律システムターンへ直接遷移できず、一時停止解除には人間による再開またはユーザーターン起動による連続カウンタ `0` リセットが必須であること。併せて、システムターン割込キャンセル時の `pending_wake` 再キューおよび Worker 催促回数の単調非減少を保証する。
 
 ---
+
+### 2.4 `ProjectRepositories`
+
+接続候補2件と Worker 1件の有限モデルで、接続があれば既定がその中の1件になること、Main chat の実行中は対象が変わらないこと、Worker が作成時の対象を維持することを検査する。切断後の Worker は同じ対象の再接続まで実行できない。Git なしの Worker は既定変更の影響を受けない。
 
 ## 3. 実行方法
 

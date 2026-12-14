@@ -43,15 +43,17 @@ TCP ポート（`http://127.0.0.1:...`）はバインド事故・DNS rebinding�
 
 ### 2.2 Coordinator ロール公開ツール一覧
 
+Coordinator のプロンプトと `list_workers` から、同じ Project に接続したリポジトリの ID、パス、既定フラグ、ベースブランチが分かる。`repoId` にはこの一覧の ID を使う。未知、切断済み、別プロジェクトの ID は拒否する。`spawn_worker` で対象を省略すると通常は既定を使い、接続がなければ専用の Workspace を使う。レビューや再試行では元の Worker の割り当てを引き継ぐ。`reviewOf` と `retryOf` を併用する場合は、両方の作業先が一致する必要がある。Git 接続がある状態でも `workspace=true` で Git なしを指定できる。
+
 | ツール名 | 主な引数 | 動作・戻り値 |
 | :--- | :--- | :--- |
-| `spawn_worker` | `{ taskTitle, prompt, engine?, model?, effort?, baseBranch? }` | `(turnId, taskTitle, sha256(prompt))` で冪等 dedup し、Worker Thread + Worktree を起動（またはキュー投入）。即座に `{ workerThreadId, taskId, status }` を返す。`untrusted` ターンでは人間承認待ちに入る |
-| `fork_arena` | `{ taskTitle, prompt, engines: string[], baseBranch? }` | 複数エンジンで同一 Checkpoint / Context から Arena Worker 群を一括起動し、`{ arenaGroupId, workerThreadIds }` を返す。`untrusted` ターンでは人間承認待ちに入る |
-| `list_workers` | `{ statusFilter? }` | プロジェクト内の Worker 一覧、現在ステータス、`revision`、最新 `checkpoint` 要約、競合有無を返す |
-| `inspect_worker` | `{ workerThreadId, includeDiffStat?: boolean }` | 指定 Worker の `finish` レポート、最新メッセージ抜粋、変更ファイル一覧（`git diff --stat`）を返す |
+| `spawn_worker` | `{ taskTitle, prompt, engine?, model?, effort?, baseBranch?, repoId?, workspace? }` | 対象を含む依頼内容で重複を判定し、Worker を起動またはキュー投入する。`workerThreadId`、`taskId`、`repoId`、`status` を返す。`untrusted` では人間の承認を待つ |
+| `fork_arena` | `{ taskTitle, prompt, engines: string[], baseBranch?, repoId? }` | 選択した1件のリポジトリで同じ起点から比較する。`untrusted` では人間の承認を待つ |
+| `list_workers` | `{ statusFilter? }` | 接続一覧と、各 Worker の対象、状態、`revision`、最新の進捗要約、競合有無を返す |
+| `inspect_worker` | `{ workerThreadId, includeDiffStat?: boolean }` | 指定 Worker の対象と結果を返す。差分は該当リポジトリに接続している場合だけ取得する |
 | `steer_worker` | `{ workerThreadId, feedbackPrompt }` | 完了・質問待ち・ブロック中の Worker に追加指示ターンを投入する |
 | `cancel_worker` | `{ workerThreadId, reason }` | 指定 Worker の実行中ターンをキャンセルする |
-| `git_summary` | `{ refRange?, maxCommits? }` | Coordinator に Bash を許さない代替として、`git log --oneline` やブランチ間の `diff --stat` を安全に読み取り専用で返す |
+| `git_summary` | `{ repoId?, refRange?, maxCommits? }` | Coordinator に Bash を許さない代替として、`git log --oneline` やブランチ間の `diff --stat` を安全に読み取り専用で返す |
 | `read_shared_context` | `{ docName }` | 指定ドキュメント（`goal` / `architecture` / `decisions` / `discoveries`）の現在版と本文を返す |
 | `append_context_entry` | `{ docName: "decisions" \| "discoveries", title, body }` | 追記型ドキュメントに ID 付きエントリを追加し、新 `contextVersion` を返す |
 | `replace_context_section` | `{ docName: "architecture", sectionId, heading, body, expectedVersion }` | 楽観ロック付きでセクションを更新。版不一致時は最新本文と現在版を返して再試行させる（`goal` はユーザー専用のため更新不可） |
@@ -72,12 +74,12 @@ TCP ポート（`http://127.0.0.1:...`）はバインド事故・DNS rebinding�
 
 ### 3.1 Coordinator のファイル書き換え防止（4層防御）
 1. **エンジン別プロファイル制限**: Write / Edit / Bash ツールを起動オプションまたはセッション設定で無効化（Codex は read-only sandbox を適用）。
-2. **Detached HEAD 専用 Worktree**: Coordinator の `cwd` はユーザーのメインチェックアウトではなく、`<appData>/worktrees/<projectId>/coordinator-ro`（detached HEAD）にする。万一グローバル MCP 等を経由してファイルを書き換えてもメインツリーは無傷であり、ターン終了時に `git status --porcelain` が非空なら `git checkout -- . && git clean -fd` で破棄して違反ログを残す。
+2. **作業場所の分離**。Git 接続時は `<dataDir>/worktrees/<projectId>/coordinator-ro-<repoId>` の detached HEAD で動かし、ターン終了時に意図しない変更を破棄して違反を記録する。Git なしでは専用の Workspace を使う。いずれもエンジンの読み取り専用設定と権限判定を適用する。
 3. **ACP Permission ハンドラ強制**: `tool_kind` が `read` / `search`（および `"anyprojects"` MCP）以外の要求は機械的に `deny` を返す。
 4. **Wall-Clock ターン予算**: Coordinator が自分で長時間のコード読解に没頭しないよう、1ターン 90秒を超過したら警告または委譲促進を行う。
 
 ### 3.2 Worker の既定 Permission ポリシー
-* **自動許可（`trusted` ターン）**: 自身の割り当て `worktree_path` 配下へのファイル読み書き、および `"anyprojects"` MCP ツール。
+* **自動許可（`trusted` ターン）**: 自身の割り当て `worktree_path` または専用 Workspace 配下へのファイル読み書き、および `"anyprojects"` MCP ツール。
 * **人間への非同期承認要求**（UI Permission Tray & OS 通知）: `worktree_path` 外への書き込み、`git push`、破壊的コマンド、外部ネットワーク送信、および **`trustLevel = "untrusted"` ターン（承認済み外部 Subscription 由来 Worker を含む）におけるファイル変更・外部通信**（Coordinator に同期承認させると循環待ちデッドロックになるため、承認主体は常に人間または事前定義ルールとする）。
 
 ---

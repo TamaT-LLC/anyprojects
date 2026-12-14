@@ -56,6 +56,7 @@ export {
   DEFAULT_SHIM_GRACE_MS,
   getProcessStartTime,
   getProcessStartTimeSync,
+  PROCESS_SCOPE_ENV,
   PROCESS_SHIM_ENV,
   type ProcessIdentity,
   resolveProcessShimPath,
