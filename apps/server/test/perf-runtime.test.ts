@@ -1,5 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -13,6 +21,7 @@ import {
   parseGitUserIdentityConfig,
   resolveGitPathsFast,
   resolvePhysicalRepoLockKey,
+  runWithConcurrency,
 } from "../src/git/checkpoint.js";
 import { GitWorktreeService, resolveRepositoryRoot } from "../src/git/worktree.js";
 import { UdsMcpServer } from "../src/mcp/uds-mcp-server.js";
@@ -37,7 +46,12 @@ import {
   nextCronOccurrence,
   parseCronExpression,
 } from "../src/subscriptions/cron.js";
-import { type ExternalEvent, selectNewEvents } from "../src/subscriptions/github.js";
+import {
+  type ExternalEvent,
+  fetchGithubPrStreams,
+  selectNewEvents,
+} from "../src/subscriptions/github.js";
+import { ArenaPreviewSession } from "../src/ws/arena-preview.js";
 import { WsGateway } from "../src/ws/gateway.js";
 import { FORCE_REMOTE_HEADER } from "../src/ws/remote-auth.js";
 
@@ -983,10 +997,10 @@ describe("WsGateway chunked streaming, UTF-16 safety, and frame-cache isolation"
 
       // Affected project p1 shares 1 DB snapshot read across 2 local + 1 remote clients;
       // unaffected project p2 shares 1 sidebar read across both clients;
-      // both remote clients sharing deviceId reuse 1 isDeviceActive check per commit.
+      // each remote frame re-validates authorization live via isDeviceActive (no commit-scoped auth reuse).
       expect(snapshotSpy).toHaveBeenCalledTimes(1);
       expect(sidebarSpy).toHaveBeenCalledTimes(1);
-      expect(isDeviceActive).toHaveBeenCalledTimes(1);
+      expect(isDeviceActive).toHaveBeenCalledTimes(2);
       expect(extrasProvider).toHaveBeenCalledTimes(1);
 
       const localASnap = localA.frames.find((f) => f.t === "snapshot");
@@ -1102,14 +1116,15 @@ describe("UDS framing & DesktopNotificationHub optimizations", () => {
       // 2. Fragmented multi-byte UTF-8 request + shared push to 2 ControlSocket subscribers
       const openCtrl = async () => {
         const sock = connect(ctrlSock);
+        sock.setEncoding("utf8");
         await new Promise<void>((res, rej) => {
           sock.once("connect", res);
           sock.once("error", rej);
         });
         const lines: unknown[] = [];
         let rem = "";
-        sock.on("data", (d: Buffer) => {
-          rem += d.toString("utf8");
+        sock.on("data", (d: string) => {
+          rem += d;
           let nl = rem.indexOf("\n");
           while (nl !== -1) {
             lines.push(JSON.parse(rem.slice(0, nl)));
@@ -1122,14 +1137,37 @@ describe("UDS framing & DesktopNotificationHub optimizations", () => {
 
       const s1 = await openCtrl();
       const s2 = await openCtrl();
-      const subReq = `${JSON.stringify({ kind: "request", id: "sub-1", method: "notifications.subscribe" })}\n`;
-      // Fragment in tiny chunks including UTF-8
-      for (let i = 0; i < subReq.length; i += 5) {
-        s1.sock.write(subReq.slice(i, i + 5));
+      const utf8Id = "購読-日本語-1";
+      const utf8SubReqBuf = Buffer.from(
+        `${JSON.stringify({ kind: "request", id: utf8Id, method: "notifications.subscribe" })}\n`,
+        "utf8",
+      );
+      expect(Buffer.byteLength(utf8Id, "utf8")).toBeGreaterThan(utf8Id.length);
+      // Split raw UTF-8 bytes in 2-byte Buffer slices so 3-byte Japanese characters split mid-character.
+      for (let i = 0; i < utf8SubReqBuf.length; i += 2) {
+        s1.sock.write(utf8SubReqBuf.subarray(i, i + 2));
         await new Promise((r) => setImmediate(r));
       }
-      s2.sock.write(subReq);
+      const asciiSubReq = `${JSON.stringify({ kind: "request", id: "sub-1", method: "notifications.subscribe" })}\n`;
+      s2.sock.write(asciiSubReq);
       await new Promise((r) => setTimeout(r, 40));
+
+      expect(
+        s1.lines.some(
+          (m) =>
+            (m as { kind?: string; id?: string; ok?: boolean }).kind === "response" &&
+            (m as { id?: string }).id === utf8Id &&
+            (m as { ok?: boolean }).ok === true,
+        ),
+      ).toBe(true);
+      expect(
+        s2.lines.some(
+          (m) =>
+            (m as { kind?: string; id?: string; ok?: boolean }).kind === "response" &&
+            (m as { id?: string }).id === "sub-1" &&
+            (m as { ok?: boolean }).ok === true,
+        ),
+      ).toBe(true);
 
       hub.publish({ kind: "worker_finished", projectId: "p1", title: "Done 🎉", body: "ok" });
       await new Promise((r) => setTimeout(r, 40));
@@ -1655,5 +1693,729 @@ describe("PR #16-#18 runtime optimizations: model-catalog, ensureWorkspace, and 
       baseBranch: "main",
       remoteTrackingRef: null,
     });
+
+    // Rev-expression metacharacters must not bypass --verify validation on root commits
+    await expect(resolveRepositoryRoot(repoDir, "main^!")).rejects.toThrow("has no commit here");
+  });
+});
+
+describe("CodeRabbit & Round 2 edge-case regressions (git, concurrency, control-socket, arena-preview, gateway, command-queue)", () => {
+  it("resolveGitPathsFast resolves worktree root realpath before relative gitdir so symlinked worktrees match git rev-parse --absolute-git-dir", async () => {
+    const base = makeTempDir("anyprojects-cr-symlink-wt-");
+    const realRoot = join(base, "real");
+    const symRoot = join(base, "sym");
+    const realRepo = join(realRoot, "repo");
+    const realWt = join(realRoot, "wt");
+    const decoyGitDir = join(symRoot, "repo", ".git", "worktrees", "wt");
+    mkdirSync(realRepo, { recursive: true });
+    mkdirSync(decoyGitDir, { recursive: true });
+    mkdirSync(join(decoyGitDir, "objects"), { recursive: true });
+    writeFileSync(join(decoyGitDir, "HEAD"), "ref: refs/heads/decoy\n");
+
+    execFileSync("git", ["init", "-b", "main", realRepo]);
+    execFileSync("git", ["-C", realRepo, "config", "user.name", "PerfTest"]);
+    execFileSync("git", ["-C", realRepo, "config", "user.email", "perf@example.com"]);
+    writeFileSync(join(realRepo, "file.txt"), "hello\n");
+    execFileSync("git", ["-C", realRepo, "add", "."]);
+    execFileSync("git", ["-C", realRepo, "commit", "-m", "init"]);
+    execFileSync("git", ["-C", realRepo, "worktree", "add", "--detach", realWt, "HEAD"]);
+    // Rewrite .git file to use a relative gitdir pointing to ../repo/.git/worktrees/wt
+    writeFileSync(join(realWt, ".git"), "gitdir: ../repo/.git/worktrees/wt\n");
+
+    const symlinkWt = join(symRoot, "wt");
+    symlinkSync(realWt, symlinkWt);
+
+    const expectedSymGitDir = execFileSync(
+      "git",
+      ["-C", symlinkWt, "rev-parse", "--absolute-git-dir"],
+      { encoding: "utf8" },
+    ).trim();
+    const expectedRealGitDir = execFileSync(
+      "git",
+      ["-C", realWt, "rev-parse", "--absolute-git-dir"],
+      { encoding: "utf8" },
+    ).trim();
+    const expectedRepoGitDir = execFileSync(
+      "git",
+      ["-C", realRepo, "rev-parse", "--absolute-git-dir"],
+      { encoding: "utf8" },
+    ).trim();
+
+    const fastSym = await resolveGitPathsFast(symlinkWt);
+    expect(fastSym).not.toBeNull();
+    expect(fastSym?.gitDir).toBe(expectedSymGitDir);
+    expect(fastSym?.commonDirRealpath).toBe(realpathSync(join(realRepo, ".git")));
+
+    // Normal non-symlinked roots still match git rev-parse --absolute-git-dir
+    const fastRealWt = await resolveGitPathsFast(realWt);
+    expect(fastRealWt?.gitDir).toBe(expectedRealGitDir);
+    const fastRealRepo = await resolveGitPathsFast(realRepo);
+    expect(fastRealRepo?.gitDir).toBe(expectedRepoGitDir);
+
+    // Non-existent path returns null so callers fall back cleanly
+    expect(await resolveGitPathsFast(join(base, "does-not-exist"))).toBeNull();
+  });
+
+  it("inspectAndRevertDirtyWorktree rejects detached main checkout with newline-containing separate gitdir without discarding changes", async () => {
+    const base = makeTempDir("anyprojects-cr-nl-gitdir-");
+    const separateGitDir = join(base, "git\ndir");
+    const mainCheckout = join(base, "main-checkout");
+    execFileSync("git", [
+      "init",
+      "-b",
+      "main",
+      `--separate-git-dir=${separateGitDir}`,
+      mainCheckout,
+    ]);
+    execFileSync("git", ["-C", mainCheckout, "config", "user.name", "PerfTest"]);
+    execFileSync("git", ["-C", mainCheckout, "config", "user.email", "perf@example.com"]);
+    writeFileSync(join(mainCheckout, "tracked.txt"), "original\n");
+    execFileSync("git", ["-C", mainCheckout, "add", "tracked.txt"]);
+    execFileSync("git", ["-C", mainCheckout, "commit", "-m", "init"]);
+    execFileSync("git", ["-C", mainCheckout, "checkout", "--detach", "HEAD"]);
+
+    // Dirty both tracked and untracked files on detached main checkout
+    writeFileSync(join(mainCheckout, "tracked.txt"), "unsaved edit\n");
+    writeFileSync(join(mainCheckout, "untracked.txt"), "keep me\n");
+
+    const wtService = new GitWorktreeService();
+    await expect(wtService.inspectAndRevertDirtyWorktree(mainCheckout)).rejects.toThrow(
+      "Refusing to revert non-detached or main-repo worktree",
+    );
+    expect(readFileSync(join(mainCheckout, "tracked.txt"), "utf8")).toBe("unsaved edit\n");
+    expect(readFileSync(join(mainCheckout, "untracked.txt"), "utf8")).toBe("keep me\n");
+  });
+
+  it("runWithConcurrency stops scheduling new work on first failure, waits for in-flight workers to settle, and rejects with first error", async () => {
+    const started: number[] = [];
+    const settled: number[] = [];
+    let rejected = false;
+    const resolvers = new Map<number, () => void>();
+    const rejecters = new Map<number, (err: Error) => void>();
+
+    const items = Array.from({ length: 12 }, (_, i) => i);
+    const runPromise = runWithConcurrency(items, 4, async (item) => {
+      started.push(item);
+      if (item === 0) {
+        throw new Error("first-failure");
+      }
+      await new Promise<void>((res, rej) => {
+        resolvers.set(item, res);
+        rejecters.set(item, rej);
+      });
+      settled.push(item);
+    });
+    void runPromise.catch(() => {
+      rejected = true;
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    // Only the initial 4 workers started; item 0 failed immediately so no item >= 4 was scheduled
+    expect(started).toEqual([0, 1, 2, 3]);
+    // Must not reject before in-flight workers 1, 2, 3 settle
+    expect(rejected).toBe(false);
+
+    resolvers.get(1)?.();
+    rejecters.get(2)?.(new Error("secondary-failure"));
+    await new Promise((r) => setTimeout(r, 15));
+    expect(rejected).toBe(false);
+    expect(started).toEqual([0, 1, 2, 3]);
+
+    resolvers.get(3)?.();
+    await expect(runPromise).rejects.toThrow("first-failure");
+    expect(started).toEqual([0, 1, 2, 3]);
+    expect(settled.sort()).toEqual([1, 3]);
+
+    // Normal execution processes all items with concurrency=4
+    let active = 0;
+    let peak = 0;
+    const processed: number[] = [];
+    await runWithConcurrency(items, 4, async (item) => {
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise((r) => setTimeout(r, 5));
+      processed.push(item);
+      active -= 1;
+    });
+    expect(peak).toBeLessThanOrEqual(4);
+    expect(processed.sort((a, b) => a - b)).toEqual(items);
+
+    // GitHub PR streams also stop scheduling remaining PRs on first metadata failure
+    const ghStarted: number[] = [];
+    const ghResolvers = new Map<number, () => void>();
+    const comments = Array.from({ length: 10 }, (_, idx) => ({
+      id: idx + 1,
+      body: `comment ${idx + 1}`,
+      created_at: new Date(1_700_000_000_000 + idx * 1000).toISOString(),
+      html_url: `https://github.com/acme/repo/pull/${idx + 100}#issuecomment-${idx + 1}`,
+      issue_url: `https://api.github.com/repos/acme/repo/issues/${idx + 100}`,
+      user: { login: "alice" },
+    }));
+    const fetchPromise = fetchGithubPrStreams(
+      {
+        cwd: process.cwd(),
+        env: {},
+        runner: async (_cmd, args) => {
+          if (args[0] === "api") {
+            return { stdout: JSON.stringify(comments), stderr: "", exitCode: 0 };
+          }
+          const prNum = Number(args[2]);
+          ghStarted.push(prNum);
+          if (prNum === 100) {
+            return { stdout: "", stderr: "boom", exitCode: 1 };
+          }
+          await new Promise<void>((res) => ghResolvers.set(prNum, res));
+          return {
+            stdout: JSON.stringify({ state: "OPEN", baseRefName: "main" }),
+            stderr: "",
+            exitCode: 0,
+          };
+        },
+      },
+      {
+        source: "github_pr",
+        repo: "acme/repo",
+        events: ["issue_comment"],
+        baseBranch: "main",
+      },
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    expect(ghStarted).toEqual([100, 101, 102, 103]);
+    for (const prNum of [101, 102, 103]) {
+      ghResolvers.get(prNum)?.();
+    }
+    const streamResults = await fetchPromise;
+    expect(streamResults).toHaveLength(1);
+    const firstStream = streamResults[0];
+    expect(firstStream && "error" in firstStream ? firstStream.error : "").toContain("boom");
+    expect(ghStarted).toEqual([100, 101, 102, 103]);
+  });
+
+  it("ControlSocketServer enforces per-line 1 MiB limit across multi-line chunks and closes cleanly on send() encode error", async () => {
+    const ctrlSock = join("/tmp", `perf-ctrl-cr-${process.pid}-${Date.now()}.sock`);
+    const hub = new DesktopNotificationHub({ capacity: 10 });
+    let returnUnserializable = false;
+    const ctrl = new ControlSocketServer({
+      controller: {
+        getStatus: () => {
+          if (returnUnserializable) {
+            return { bad: 1n } as never;
+          }
+          return {
+            phase: "running",
+            pid: 1,
+            version: "0.1.0",
+            protocolVersion: 1,
+            startedAt: 1,
+            wsPort: 43120,
+            safeMode: false,
+            activeTurnCount: 0,
+            pendingPermissionCount: 0,
+            activeWorkerCount: 0,
+          };
+        },
+        beginDrain: async () => ({}) as never,
+        cancelDrain: async () => ({}) as never,
+        forceInterruptAndDrain: async () => ({}) as never,
+        requestShutdown: () => undefined,
+      },
+      notifications: hub,
+    });
+
+    try {
+      await ctrl.listen(ctrlSock);
+
+      // 1. Two valid ~600 KiB lines sent in ONE chunk (> 1 MiB combined) are both processed
+      const multiSock = connect(ctrlSock);
+      multiSock.setEncoding("utf8");
+      await new Promise<void>((res, rej) => {
+        multiSock.once("connect", res);
+        multiSock.once("error", rej);
+      });
+      const multiResponses: Array<{ id?: string; ok?: boolean }> = [];
+      let multiRem = "";
+      const bothDone = new Promise<void>((res) => {
+        multiSock.on("data", (d: string) => {
+          multiRem += d;
+          let nl = multiRem.indexOf("\n");
+          while (nl !== -1) {
+            multiResponses.push(JSON.parse(multiRem.slice(0, nl)) as { id?: string; ok?: boolean });
+            multiRem = multiRem.slice(nl + 1);
+            nl = multiRem.indexOf("\n");
+          }
+          if (multiResponses.length >= 2) res();
+        });
+      });
+      const pad600k = "a".repeat(600 * 1024);
+      const reqA = JSON.stringify({
+        kind: "request",
+        id: "multi-1",
+        method: "status",
+        params: { pad: pad600k },
+      });
+      const reqB = JSON.stringify({
+        kind: "request",
+        id: "multi-2",
+        method: "status",
+        params: { pad: pad600k },
+      });
+      expect(Buffer.byteLength(`${reqA}\n${reqB}\n`, "utf8")).toBeGreaterThan(1024 * 1024);
+      multiSock.write(`${reqA}\n${reqB}\n`);
+      await bothDone;
+      expect(multiResponses.map((r) => [r.id, r.ok])).toEqual([
+        ["multi-1", true],
+        ["multi-2", true],
+      ]);
+      multiSock.destroy();
+
+      // 2. Exactly 1 MiB without newline + "x\n" in next chunk exceeds per-line 1 MiB limit and closes without responding
+      const overSock = connect(ctrlSock);
+      overSock.setEncoding("utf8");
+      await new Promise<void>((res, rej) => {
+        overSock.once("connect", res);
+        overSock.once("error", rej);
+      });
+      const overReplies: string[] = [];
+      overSock.on("data", (d: string) => overReplies.push(d));
+      const overClosed = new Promise<void>((res) => overSock.once("close", () => res()));
+      overSock.write("x".repeat(1024 * 1024));
+      await new Promise((r) => setTimeout(r, 20));
+      overSock.write("y\n");
+      await overClosed;
+      expect(overReplies).toEqual([]);
+
+      // 3. send() catches encodeControlSocketLine failures, closes connection, and never rejects handleLine
+      returnUnserializable = true;
+      const directWritten: string[] = [];
+      const directSession = ctrl.createSession((line) => directWritten.push(line));
+      await expect(
+        directSession.handleLine(
+          JSON.stringify({ kind: "request", id: "enc-direct", method: "status" }),
+        ),
+      ).resolves.toBeUndefined();
+      // Session was closed by send() error handler, so subsequent requests emit nothing
+      returnUnserializable = false;
+      await expect(
+        directSession.handleLine(
+          JSON.stringify({ kind: "request", id: "enc-after", method: "status" }),
+        ),
+      ).resolves.toBeUndefined();
+      expect(directWritten).toEqual([]);
+      returnUnserializable = true;
+
+      const encSock = connect(ctrlSock);
+      await new Promise<void>((res, rej) => {
+        encSock.once("connect", res);
+        encSock.once("error", rej);
+      });
+      const encClosed = new Promise<void>((res) => encSock.once("close", () => res()));
+      encSock.write(`${JSON.stringify({ kind: "request", id: "enc-1", method: "status" })}\n`);
+      await encClosed;
+
+      // Subsequent connections remain healthy
+      returnUnserializable = false;
+      const okSock = connect(ctrlSock);
+      okSock.setEncoding("utf8");
+      await new Promise<void>((res, rej) => {
+        okSock.once("connect", res);
+        okSock.once("error", rej);
+      });
+      const okReply = new Promise<Record<string, unknown>>((res) => {
+        let buf = "";
+        okSock.on("data", (d: string) => {
+          buf += d;
+          const nl = buf.indexOf("\n");
+          if (nl !== -1) res(JSON.parse(buf.slice(0, nl)) as Record<string, unknown>);
+        });
+      });
+      okSock.write(`${JSON.stringify({ kind: "request", id: "ok-after", method: "status" })}\n`);
+      const parsedOk = await okReply;
+      expect(parsedOk["id"]).toBe("ok-after");
+      expect(parsedOk["ok"]).toBe(true);
+      okSock.destroy();
+    } finally {
+      await ctrl.close();
+    }
+  });
+
+  it("ArenaPreviewSession skips empty preview.png in favor of valid preview.webp while keeping HEAD separate from body reads", async () => {
+    const temp = makeTempDir("anyprojects-cr-preview-");
+    const wtDir = join(temp, "proj-1", "worker-a");
+    mkdirSync(wtDir, { recursive: true });
+    // Empty preview.png (0 bytes) should be skipped; valid preview.webp must be selected
+    writeFileSync(join(wtDir, "preview.png"), Buffer.alloc(0));
+    const webpBytes = Buffer.from("RIFF\x1a\x00\x00\x00WEBPVP8 valid-body");
+    writeFileSync(join(wtDir, "preview.webp"), webpBytes);
+
+    const session = new ArenaPreviewSession("req-1", "arena-1", [
+      { threadId: "worker-a", worktreePath: wtDir },
+    ]);
+    try {
+      const results = await session.start();
+      expect(results).toHaveLength(1);
+      const first = results[0];
+      expect(first?.kind).toBe("image");
+      if (first?.kind === "image") {
+        expect(first.entry).toBe("preview.webp");
+        const headRes = await fetch(first.url, { method: "HEAD" });
+        expect(headRes.status).toBe(200);
+        expect(headRes.headers.get("content-type")).toBe("image/webp");
+        expect((await headRes.arrayBuffer()).byteLength).toBe(0);
+
+        const getRes = await fetch(first.url);
+        expect(getRes.status).toBe(200);
+        expect(Buffer.from(await getRes.arrayBuffer())).toEqual(webpBytes);
+      }
+    } finally {
+      session.close();
+    }
+  });
+
+  it("WsGateway re-validates remote authorization right before every frame across delta, threadSummaries, refreshLibrary, and multi-chunk streams", async () => {
+    const dir = makeTempDir("anyprojects-cr-ws-auth-");
+    const repo1 = join(dir, "repo-1");
+    const repo2 = join(dir, "repo-2");
+    mkdirSync(repo1, { recursive: true });
+    mkdirSync(repo2, { recursive: true });
+    const mainDb = new MainDb(join(dir, "main.db"));
+    const eventSink = new EventSink(mainDb);
+    const commandQueue = new CommandQueue({ mainDb, eventSink });
+    const pairing = new DevicePairingService({ store: mainDb });
+    const issued = pairing.issueToken({ deviceName: "Expiring Phone", scope: "full" });
+    let activeCallsRemaining = Number.POSITIVE_INFINITY;
+    const isDeviceActive = vi.fn((id: string) => {
+      if (id !== issued.device.id) return false;
+      if (activeCallsRemaining <= 0) return false;
+      activeCallsRemaining -= 1;
+      return true;
+    });
+
+    const gw = new WsGateway({
+      epoch: "cr-auth-epoch",
+      mainDb,
+      commandQueue,
+      port: 0,
+      maxStreamChunkChars: 4,
+      remoteAuthenticator: {
+        authenticate: (token) => pairing.authenticateToken(token),
+        isDeviceActive,
+      },
+    });
+
+    try {
+      for (const [projectId, repoId, coordId, rootPath] of [
+        ["p1", "r1", "coord-1", repo1],
+        ["p2", "r2", "coord-2", repo2],
+      ] as const) {
+        await commandQueue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateProject",
+            projectId,
+            repoId,
+            primaryThreadId: coordId,
+            name: `Project ${projectId}`,
+            rootPath,
+            defaultBaseBranch: "main",
+            defaultCoordinatorEngine: "claude",
+            defaultWorkerEngine: "codex",
+          },
+        });
+      }
+      await gw.start();
+
+      const connectRemote = async (projectId: string, liveThreads: string[] = []) => {
+        const ws = new WebSocket(gw.wsUrl, {
+          headers: {
+            [FORCE_REMOTE_HEADER]: "1",
+            authorization: `Bearer ${issued.token}`,
+          },
+        });
+        const frames: ServerFrame[] = [];
+        await new Promise<void>((res, rej) => {
+          ws.once("open", () => res());
+          ws.once("error", rej);
+        });
+        ws.on("message", (raw) => {
+          frames.push(JSON.parse(raw.toString()) as ServerFrame);
+        });
+        ws.send(
+          JSON.stringify({
+            t: "subscribe",
+            projectId,
+            epoch: "cr-auth-epoch",
+            liveThreads,
+          }),
+        );
+        await new Promise((r) => setTimeout(r, 40));
+        frames.length = 0;
+        return { ws, frames };
+      };
+
+      // Case 1: Device expires between delta frame and threadSummaries frame in the SAME commit
+      const r1 = await connectRemote("p1");
+      activeCallsRemaining = 1; // allow delta, reject subsequent threadSummaries
+      await commandQueue.enqueue({
+        source: "external",
+        command: {
+          type: "StartChat",
+          projectId: "p1",
+          threadId: "chat-auth-1",
+          userMessageId: "um-auth-1",
+          turnId: "t-auth-1",
+          engine: "claude",
+          text: "Trigger delta + threadSummaries",
+        },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(r1.frames.some((f) => f.t === "delta")).toBe(true);
+      expect(r1.frames.some((f) => f.t === "threadSummaries")).toBe(false);
+
+      // Case 2: Device expires between two stream chunks in a single flushAllStreams call
+      activeCallsRemaining = Number.POSITIVE_INFINITY;
+      const rStream = await connectRemote("p1", ["coord-1"]);
+      gw.registerLiveMessage("m-auth", "p1", "coord-1", "turn-auth");
+      gw.appendStreamDelta("m-auth", "p1", "coord-1", "abcdefgh");
+      activeCallsRemaining = 1; // allow first 4-char chunk, block second 4-char chunk
+      gw.flushAllStreams(true);
+      await new Promise((r) => setTimeout(r, 40));
+      const streamFrames = rStream.frames.filter((f) => f.t === "stream");
+      expect(streamFrames).toHaveLength(1);
+      if (streamFrames[0]?.t === "stream") {
+        expect(streamFrames[0].text).toBe("abcd");
+      }
+
+      // Case 3: Device expires mid-refreshLibrary across two remote connections sharing deviceId
+      activeCallsRemaining = Number.POSITIVE_INFINITY;
+      const rLib1 = await connectRemote("p1");
+      const rLib2 = await connectRemote("p2");
+      await commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "DispatchTurn",
+          projectId: "p1",
+          threadId: "chat-auth-1",
+          turnId: "t-auth-1",
+          engineSessionId: null,
+          startCheckpointRef: null,
+          preambleBlobSha256: null,
+        },
+      });
+      await commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "CompleteTurn",
+          projectId: "p1",
+          threadId: "chat-auth-1",
+          turnId: "t-auth-1",
+          endCheckpointRef: null,
+        },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      rLib1.frames.length = 0;
+      rLib2.frames.length = 0;
+
+      const ver = commandQueue.getState().threads["chat-auth-1"]?.library?.version ?? 0;
+      activeCallsRemaining = 1; // allow snapshot to rLib1, block sidebar to rLib2
+      await commandQueue.enqueue({
+        source: "external",
+        command: {
+          type: "ManageLibraryItem",
+          projectId: "p1",
+          target: { kind: "chat", threadId: "chat-auth-1" },
+          action: { kind: "rename", name: "Renamed Mid Expiry" },
+          expectedVersion: ver,
+        },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(rLib1.frames.some((f) => f.t === "snapshot")).toBe(true);
+      expect(rLib2.frames.some((f) => f.t === "threadSummaries")).toBe(false);
+
+      r1.ws.close();
+      rStream.ws.close();
+      rLib1.ws.close();
+      rLib2.ws.close();
+    } finally {
+      await gw.close();
+      mainDb.close();
+    }
+  });
+
+  it("CommandQueue arena dedup index uses nested Maps without NUL collisions and preserves task assignment order parity", async () => {
+    const dir = makeTempDir("anyprojects-cr-cq-nul-");
+    const repoA = join(dir, "repo-a");
+    const repoB = join(dir, "repo-b");
+    mkdirSync(repoA, { recursive: true });
+    mkdirSync(repoB, { recursive: true });
+    const mainDb = new MainDb(join(dir, "main.db"));
+    const eventSink = new EventSink(mainDb);
+    const queue = new CommandQueue({ mainDb, eventSink });
+    try {
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "CreateProject",
+          projectId: "a\0b",
+          repoId: "r-ab",
+          primaryThreadId: "coord-ab",
+          name: "Project AB",
+          rootPath: repoA,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "CreateProject",
+          projectId: "a",
+          repoId: "r-a",
+          primaryThreadId: "coord-a",
+          name: "Project A",
+          rootPath: repoB,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "StartArena",
+          projectId: "a\0b",
+          repoId: "r-ab",
+          arenaGroupId: "arena-ab",
+          sourceThreadId: "coord-ab",
+          sourceSeq: 0,
+          title: "Arena AB",
+          prompt: "Compare AB",
+          baseCommit: "0000000000000000000000000000000000000001",
+          contextVersion: 0,
+          contextSnapshotSha256: null,
+          engines: ["claude", "codex"],
+          workerThreadIds: ["w-ab-1", "w-ab-2"],
+          initialTurnIds: ["t-ab-1", "t-ab-2"],
+          initialUserMessageIds: ["m-ab-1", "m-ab-2"],
+          taskIds: ["task-ab-1", "task-ab-2"],
+          baseBranch: "main",
+          dedupKey: "c",
+        },
+      });
+
+      // With NUL-delimited string keys, ("a", "b\0c") would wrongly match ("a\0b", "c")!
+      expect(queue.findArenaByDedupKey("a\0b", "c")?.id).toBe("arena-ab");
+      expect(queue.findArenaByDedupKey("a", "b\0c")).toBeUndefined();
+
+      // Persist a second arena with ("a", "b\0c") so both colliding-if-NUL-joined keys coexist in DB
+      const arenaCreatedAt = Date.now();
+      eventSink.commit({
+        commandId: "cmd-arena-a-nul",
+        commandType: "StartArena",
+        projectId: "a",
+        events: [
+          {
+            eventId: "ev-arena-a-nul",
+            projectId: "a",
+            repoId: "r-a",
+            aggregateKind: "arena",
+            aggregateId: "arena-a",
+            eventType: "ArenaStarted",
+            eventVersion: 2,
+            commandId: "cmd-arena-a-nul",
+            createdAt: arenaCreatedAt,
+            payload: {
+              arena: {
+                id: "arena-a",
+                projectId: "a",
+                repoId: "r-a",
+                sourceThreadId: "coord-a",
+                sourceSeq: 0,
+                title: "Arena A",
+                prompt: "Compare A",
+                baseCommit: "0000000000000000000000000000000000000002",
+                contextVersion: 0,
+                contextSnapshotSha256: null,
+                engines: ["claude", "codex"],
+                workerThreadIds: ["w-a-1", "w-a-2"],
+                status: "running",
+                winnerThreadId: null,
+                dedupKey: "b\0c",
+                createdAt: arenaCreatedAt,
+                updatedAt: arenaCreatedAt,
+              },
+            },
+          },
+        ],
+        outboxEffects: [],
+      });
+
+      // Reload from DB and confirm full rebuild separates ("a\0b", "c") and ("a", "b\0c") cleanly
+      queue.reloadStateFromDb();
+      expect(queue.findArenaByDedupKey("a\0b", "c")?.id).toBe("arena-ab");
+      expect(queue.findArenaByDedupKey("a", "b\0c")?.id).toBe("arena-a");
+
+      // Multi-task assignment canonical order parity between incremental and rebuild
+      const now = Date.now();
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "UpsertTask",
+          projectId: "a",
+          task: {
+            id: "task-early",
+            projectId: "a",
+            title: "Early unassigned",
+            status: "queued",
+            assignedThreadId: null,
+            arenaGroupId: null,
+            createdAt: now,
+            updatedAt: now,
+          },
+        },
+      });
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "UpsertTask",
+          projectId: "a",
+          task: {
+            id: "task-late",
+            projectId: "a",
+            title: "Late assigned first",
+            status: "in_progress",
+            assignedThreadId: "w-ab-1",
+            arenaGroupId: null,
+            createdAt: now + 1,
+            updatedAt: now + 1,
+          },
+        },
+      });
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "UpsertTask",
+          projectId: "a",
+          task: {
+            id: "task-early",
+            projectId: "a",
+            title: "Early assigned second",
+            status: "in_progress",
+            assignedThreadId: "w-ab-1",
+            arenaGroupId: null,
+            createdAt: now,
+            updatedAt: now + 2,
+          },
+        },
+      });
+      const incrementalTaskId = queue.getAssignedTaskForThread("w-ab-1", "a")?.id;
+      queue.reloadStateFromDb();
+      const rebuiltTaskId = queue.getAssignedTaskForThread("w-ab-1", "a")?.id;
+      expect(incrementalTaskId).toBe("task-early");
+      expect(rebuiltTaskId).toBe(incrementalTaskId);
+    } finally {
+      mainDb.close();
+    }
   });
 });

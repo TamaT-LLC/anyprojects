@@ -120,7 +120,7 @@ function allowedPath(path: string): boolean {
   );
 }
 
-async function readArtifact(root: string, path: string, readBody = true) {
+async function openVerifiedArtifact(root: string, path: string) {
   if (!allowedPath(path)) return null;
   const absolute = join(root, path);
   // The root is already canonical. Check the path on both sides of open, including
@@ -130,6 +130,7 @@ async function readArtifact(root: string, path: string, readBody = true) {
     absolute,
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
   );
+  let keepOpen = false;
   try {
     const stat = await handle.stat();
     const max = path.endsWith(".html") ? MAX_HTML_BYTES : MAX_BYTES;
@@ -139,11 +140,23 @@ async function readArtifact(root: string, path: string, readBody = true) {
       current.dev !== stat.dev ||
       current.ino !== stat.ino ||
       (await realpath(absolute)) !== absolute
-    )
+    ) {
       return null;
-    if (!readBody) {
-      return { body: Buffer.alloc(0), modifiedAt: stat.mtimeMs };
     }
+    keepOpen = true;
+    return { handle, stat };
+  } finally {
+    if (!keepOpen) {
+      await handle.close();
+    }
+  }
+}
+
+async function readArtifact(root: string, path: string) {
+  const opened = await openVerifiedArtifact(root, path);
+  if (!opened) return null;
+  const { handle, stat } = opened;
+  try {
     const body = Buffer.alloc(stat.size);
     let offset = 0;
     while (offset < body.length) {
@@ -155,6 +168,14 @@ async function readArtifact(root: string, path: string, readBody = true) {
   } finally {
     await handle.close();
   }
+}
+
+async function statArtifact(root: string, path: string) {
+  const opened = await openVerifiedArtifact(root, path);
+  if (!opened) return null;
+  const { handle, stat } = opened;
+  await handle.close();
+  return { modifiedAt: stat.mtimeMs };
 }
 
 type Unavailable = Extract<ArenaPreviewResult, { kind: "unavailable" }>;
@@ -177,7 +198,7 @@ async function discover({ threadId, worktreePath }: Candidate): Promise<Site | U
     for (const entry of ENTRY_POINTS) {
       try {
         const kind = entry.endsWith(".html") ? "site" : "image";
-        const artifact = await readArtifact(root, entry, kind === "site");
+        const artifact = await readArtifact(root, entry);
         if (!artifact) {
           reason = "unreadable";
           continue;
@@ -254,9 +275,14 @@ function fail(res: ServerResponse, status = 404): void {
 
 async function respond(req: IncomingMessage, res: ServerResponse, site: Site, host: string) {
   const path = resolveAsset(site, req.url ?? "");
+  if (!path) return fail(res);
   const isHead = req.method === "HEAD";
-  const artifact = path && (await readArtifact(site.root, path, !isHead));
-  if (!path || !artifact) return fail(res);
+  const body = isHead
+    ? (await statArtifact(site.root, path))
+      ? null
+      : undefined
+    : (await readArtifact(site.root, path))?.body;
+  if (body === undefined) return fail(res);
   const origin = `http://${host}`;
   const type = CONTENT_TYPES.get(extname(path).toLowerCase()) ?? "application/octet-stream";
   const policy = [
@@ -280,12 +306,12 @@ async function respond(req: IncomingMessage, res: ServerResponse, site: Site, ho
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
   });
-  if (isHead) return res.end();
+  if (body === null) return res.end();
   if (type.startsWith("text/html")) {
-    const html = artifact.body.toString("utf8");
+    const html = body.toString("utf8");
     res.end(html.replace(DOCTYPE_PREFIX_RE, (_, prefix: string) => prefix + BRIDGE));
   } else {
-    res.end(artifact.body);
+    res.end(body);
   }
 }
 

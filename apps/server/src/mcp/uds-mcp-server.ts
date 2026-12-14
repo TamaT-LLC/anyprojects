@@ -1144,9 +1144,7 @@ export class UdsMcpServer {
       deduplicated: true,
       tasks: existing.workerThreadIds.map((wid, idx) => {
         const eng = existing.engines[idx] ?? engines[idx] ?? "claude";
-        const candidateTask = this.commandQueue.getAssignedTaskForThread(wid);
-        const assignedTask =
-          candidateTask && candidateTask.projectId === grant.projectId ? candidateTask : undefined;
+        const assignedTask = this.commandQueue.getAssignedTaskForThread(wid, grant.projectId);
         const st = latestState.threads[wid]?.status ?? "running";
         return { workerThreadId: wid, taskId: assignedTask?.id ?? wid, engine: eng, status: st };
       }),
@@ -1308,7 +1306,7 @@ export class UdsMcpServer {
         }
         const directArena = nextState.arenas[arenaGroupId];
         const createdArena =
-          directArena?.dedupKey === arenaDedupKey
+          directArena?.projectId === grant.projectId && directArena.dedupKey === arenaDedupKey
             ? directArena
             : (Object.values(nextState.arenas).find(
                 (a) => a.projectId === grant.projectId && a.dedupKey === arenaDedupKey,

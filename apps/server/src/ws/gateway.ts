@@ -65,7 +65,8 @@ interface SnapshotBroadcastCache {
   liveTextMap?: ReadonlyMap<string, string>;
   extras?: SnapshotExtras;
   readonly dbSnapshots: Map<string, CachedDbSnapshot>;
-  readonly localSerializedFrames: Map<string, string>;
+  readonly localDirectFrames: Map<string, string>;
+  localRedirectedFrames?: Map<string, Map<string, string>>;
 }
 
 interface LiveStreamEntry {
@@ -496,11 +497,8 @@ export class WsGateway {
     }
     const localOnly = event.type === "DeviceTokenIssued" || event.type === "DeviceTokenRevoked";
     let serialized: string | null = null;
-    for (const client of this.clients.values()) {
+    for (const client of Array.from(this.clients.values())) {
       if (localOnly && client.authContext.mode !== "local") {
-        continue;
-      }
-      if (!this.isClientStillAuthorized(client)) {
         continue;
       }
       if (client.ws.readyState !== WebSocket.OPEN) {
@@ -509,7 +507,7 @@ export class WsGateway {
       if (serialized === null) {
         serialized = JSON.stringify({ t: "system", event });
       }
-      client.ws.send(serialized);
+      this.sendSerializedFrame(client, serialized);
     }
   }
 
@@ -887,6 +885,17 @@ export class WsGateway {
     }
   }
 
+  private sendSerializedFrame(client: ClientSubscriptionState, serialized: string): boolean {
+    if (!this.isClientStillAuthorized(client)) {
+      return false;
+    }
+    if (client.ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    client.ws.send(serialized);
+    return true;
+  }
+
   private sendFrame(ws: WebSocket, frame: ServerFrame): void {
     const client = this.clients.get(ws);
     if (client && !this.isClientStillAuthorized(client)) {
@@ -924,13 +933,11 @@ export class WsGateway {
         continue;
       }
 
-      if (!this.isClientStillAuthorized(client)) {
-        continue;
-      }
-
       // Invariant I2: Pull conflation when ws.bufferedAmount exceeds high-water mark
       if (!forceIgnoreBackpressure && client.ws.bufferedAmount > this.bufferedAmountHighWaterMark) {
-        anyDeferred = true;
+        if (this.isClientStillAuthorized(client)) {
+          anyDeferred = true;
+        }
         continue;
       }
 
@@ -954,7 +961,9 @@ export class WsGateway {
           cachedStart = cursor;
           cachedEnd = safeEnd;
         }
-        client.ws.send(cachedJson);
+        if (!this.sendSerializedFrame(client, cachedJson)) {
+          break;
+        }
         cursor = safeEnd;
         client.sentOff.set(entry.messageId, cursor);
 
@@ -975,28 +984,7 @@ export class WsGateway {
   private createSnapshotBroadcastCache(): SnapshotBroadcastCache {
     return {
       dbSnapshots: new Map(),
-      localSerializedFrames: new Map(),
-    };
-  }
-
-  private createCommitAuthChecker(): (client: ClientSubscriptionState) => boolean {
-    let remoteAuthCache: Map<string, boolean> | null = null;
-    return (client: ClientSubscriptionState): boolean => {
-      const ctx = client.authContext;
-      if (ctx.mode === "local") {
-        return true;
-      }
-      if (remoteAuthCache !== null) {
-        const cached = remoteAuthCache.get(ctx.deviceId);
-        if (cached !== undefined) {
-          return cached;
-        }
-      } else {
-        remoteAuthCache = new Map();
-      }
-      const valid = this.isClientStillAuthorized(client);
-      remoteAuthCache.set(ctx.deviceId, valid);
-      return valid;
+      localDirectFrames: new Map(),
     };
   }
 
@@ -1029,14 +1017,13 @@ export class WsGateway {
     if (this.subscribedClients.size === 0) {
       return;
     }
-    const isAuthorizedInCommit = this.createCommitAuthChecker();
     const snapshotCache = this.createSnapshotBroadcastCache();
     let serializedSidebar: string | null = null;
     for (const client of Array.from(this.subscribedClients)) {
       if (
+        !this.clients.has(client.ws) ||
         !client.subscribed ||
-        client.ws.readyState !== WebSocket.OPEN ||
-        !isAuthorizedInCommit(client)
+        client.ws.readyState !== WebSocket.OPEN
       ) {
         continue;
       }
@@ -1055,13 +1042,13 @@ export class WsGateway {
             projectId: client.projectId,
             liveThreads,
           },
-          { snapshotCache, preAuthorized: true },
+          { snapshotCache },
         );
       } else {
         if (serializedSidebar === null) {
           serializedSidebar = JSON.stringify(this.sidebarFrame());
         }
-        client.ws.send(serializedSidebar);
+        this.sendSerializedFrame(client, serializedSidebar);
       }
     }
   }
@@ -1202,7 +1189,6 @@ export class WsGateway {
 
     const singleProjectSameCommand = opsByProject.size === 1 && opsByProject.has(defaultProjectId);
     const firstCommitSeq = Math.max(1, result.seq - Math.max(0, result.events.length - 1));
-    const isAuthorizedInCommit = this.createCommitAuthChecker();
     let snapshotCache: SnapshotBroadcastCache | undefined;
 
     for (const [projId, projOps] of opsByProject.entries()) {
@@ -1244,10 +1230,10 @@ export class WsGateway {
         const emptyClients = this.clientsByProject.get("");
         if (emptyClients && emptyClients.size > 0) {
           for (const client of Array.from(emptyClients)) {
-            if (!isAuthorizedInCommit(client)) {
+            if (!this.clients.has(client.ws) || client.ws.readyState !== WebSocket.OPEN) {
               continue;
             }
-            if (client.ws.readyState !== WebSocket.OPEN) {
+            if (!this.isClientStillAuthorized(client)) {
               continue;
             }
             const nextThreads = new Set(client.liveThreads);
@@ -1269,9 +1255,6 @@ export class WsGateway {
         if (client.ws.readyState !== WebSocket.OPEN) {
           continue;
         }
-        if (!isAuthorizedInCommit(client)) {
-          continue;
-        }
 
         if (canSendDelta && client.lastSentSeq === projPrevSeq) {
           if (serializedDelta === null) {
@@ -1283,7 +1266,9 @@ export class WsGateway {
             };
             serializedDelta = JSON.stringify(deltaFrame);
           }
-          client.ws.send(serializedDelta);
+          if (!this.sendSerializedFrame(client, serializedDelta)) {
+            continue;
+          }
           client.lastSentSeq = projSeq;
 
           if (hasMessageLifecycleOp) {
@@ -1298,7 +1283,9 @@ export class WsGateway {
         } else if (client.lastSentSeq < projSeq) {
           snapshotCache ??= this.createSnapshotBroadcastCache();
           const snap = this.buildSerializedSnapshotFrame(client, projId, undefined, snapshotCache);
-          client.ws.send(snap.json);
+          if (!this.sendSerializedFrame(client, snap.json)) {
+            continue;
+          }
           client.lastSentSeq = snap.seq;
           this.lastSeqByProject.set(
             projId,
@@ -1340,9 +1327,6 @@ export class WsGateway {
           if (client.ws.readyState !== WebSocket.OPEN) {
             continue;
           }
-          if (!isAuthorizedInCommit(client)) {
-            continue;
-          }
           if (serializedSummaries === null) {
             const frame: ServerFrame = {
               t: "threadSummaries",
@@ -1351,7 +1335,7 @@ export class WsGateway {
             };
             serializedSummaries = JSON.stringify(frame);
           }
-          client.ws.send(serializedSummaries);
+          this.sendSerializedFrame(client, serializedSummaries);
         }
       }
     }
@@ -1485,7 +1469,6 @@ export class WsGateway {
     frame: Extract<ClientFrame, { t: "subscribe" }>,
     options?: {
       readonly snapshotCache?: SnapshotBroadcastCache;
-      readonly preAuthorized?: boolean;
     },
   ): void {
     const prevProjectId = client.projectId;
@@ -1611,14 +1594,9 @@ export class WsGateway {
       this.scheduleFlush();
     }
 
-    if (options?.preAuthorized) {
-      if (client.ws.readyState === WebSocket.OPEN) {
-        client.ws.send(snap.json);
-      }
-      return;
-    }
     const trackedClient = this.clients.get(client.ws);
-    if (trackedClient && !this.isClientStillAuthorized(trackedClient)) {
+    if (trackedClient) {
+      this.sendSerializedFrame(trackedClient, snap.json);
       return;
     }
     if (client.ws.readyState === WebSocket.OPEN) {
@@ -1932,14 +1910,11 @@ export class WsGateway {
     const authContext: RemoteAuthContext =
       (client as { readonly authContext?: RemoteAuthContext }).authContext ?? LOCAL_AUTH_CONTEXT;
     const isLocal = authContext.mode === "local";
-    const localCacheKey =
-      isLocal && cache
-        ? redirectedFrom !== undefined
-          ? `${projectId}\0${redirectedFrom}`
-          : projectId
-        : undefined;
-    if (localCacheKey !== undefined) {
-      const cachedJson = cache?.localSerializedFrames.get(localCacheKey);
+    if (isLocal && cache) {
+      const cachedJson =
+        redirectedFrom === undefined
+          ? cache.localDirectFrames.get(projectId)
+          : cache.localRedirectedFrames?.get(projectId)?.get(redirectedFrom);
       if (cachedJson !== undefined) {
         return {
           seq: baseSnap.seq,
@@ -1981,8 +1956,18 @@ export class WsGateway {
       seq: baseSnap.seq,
       state,
     });
-    if (localCacheKey !== undefined) {
-      cache?.localSerializedFrames.set(localCacheKey, json);
+    if (isLocal && cache) {
+      if (redirectedFrom === undefined) {
+        cache.localDirectFrames.set(projectId, json);
+      } else {
+        cache.localRedirectedFrames ??= new Map();
+        let byRedirect = cache.localRedirectedFrames.get(projectId);
+        if (!byRedirect) {
+          byRedirect = new Map();
+          cache.localRedirectedFrames.set(projectId, byRedirect);
+        }
+        byRedirect.set(redirectedFrom, json);
+      }
     }
     return {
       seq: baseSnap.seq,

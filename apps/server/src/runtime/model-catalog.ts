@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { readFile, stat } from "node:fs/promises";
+import { open, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -20,6 +20,7 @@ let cachedCodexFile:
       readonly ino: bigint;
       readonly size: bigint;
       readonly mtimeNs: bigint;
+      readonly ctimeNs: bigint;
       readonly models: ModelOption[];
     }
   | undefined;
@@ -182,14 +183,15 @@ export function withSessionModels(
     } else if (!hasCodexCurrentEfforts) {
       mergedModels = baseModels;
     } else {
-      const currentIdx = baseModels.findIndex((item) => item.id === session.currentModel);
-      if (currentIdx === -1) {
-        mergedModels = baseModels;
-      } else {
-        const updated = baseModels.slice();
-        updated[currentIdx] = { ...(baseModels[currentIdx] as ModelOption), efforts };
-        mergedModels = updated;
+      let updated: ModelOption[] | undefined;
+      for (let i = 0; i < baseModels.length; i += 1) {
+        const item = baseModels[i] as ModelOption;
+        if (item.id === session.currentModel) {
+          updated ??= baseModels.slice();
+          updated[i] = { ...item, efforts };
+        }
       }
+      mergedModels = updated ?? baseModels;
     }
   } else {
     let baseEffortsById: Map<string, readonly string[]> | undefined;
@@ -230,24 +232,48 @@ async function readCodexCacheFile(cachePath: string): Promise<ModelOption[]> {
       cachedCodexFile.dev === info.dev &&
       cachedCodexFile.ino === info.ino &&
       cachedCodexFile.size === info.size &&
-      cachedCodexFile.mtimeNs === info.mtimeNs
+      cachedCodexFile.mtimeNs === info.mtimeNs &&
+      cachedCodexFile.ctimeNs === info.ctimeNs
     ) {
       return cachedCodexFile.models;
     }
-    const text = await readFile(cachePath, "utf8");
+    const handle = await open(cachePath, "r");
+    let before: Awaited<ReturnType<typeof handle.stat>>;
+    let after: Awaited<ReturnType<typeof handle.stat>>;
+    let text: string;
+    try {
+      before = await handle.stat({ bigint: true });
+      text = await handle.readFile("utf8");
+      after = await handle.stat({ bigint: true });
+    } finally {
+      await handle.close();
+    }
     const models = codexModels(JSON.parse(text));
-    if (models.length > 0) {
+    if (
+      models.length > 0 &&
+      before.dev === after.dev &&
+      before.ino === after.ino &&
+      before.size === after.size &&
+      before.mtimeNs === after.mtimeNs &&
+      before.ctimeNs === after.ctimeNs
+    ) {
       cachedCodexFile = {
         path: cachePath,
-        dev: info.dev,
-        ino: info.ino,
-        size: info.size,
-        mtimeNs: info.mtimeNs,
+        dev: after.dev,
+        ino: after.ino,
+        size: after.size,
+        mtimeNs: after.mtimeNs,
+        ctimeNs: after.ctimeNs,
         models,
       };
+    } else if (cachedCodexFile?.path === cachePath) {
+      cachedCodexFile = undefined;
     }
     return models;
   } catch {
+    if (cachedCodexFile?.path === cachePath) {
+      cachedCodexFile = undefined;
+    }
     return [];
   }
 }

@@ -78,18 +78,31 @@ export async function runWithConcurrency<T>(
   }
   const workerCount = Math.min(Math.max(1, concurrency), items.length);
   let nextIndex = 0;
+  let hasFailed = false;
+  let firstError: unknown;
   await Promise.all(
     Array.from({ length: workerCount }, async () => {
-      while (true) {
+      while (!hasFailed) {
         const index = nextIndex;
-        nextIndex += 1;
         if (index >= items.length) {
           return;
         }
-        await worker(items[index] as T, index);
+        nextIndex += 1;
+        try {
+          await worker(items[index] as T, index);
+        } catch (err) {
+          if (!hasFailed) {
+            hasFailed = true;
+            firstError = err;
+          }
+          return;
+        }
       }
     }),
   );
+  if (hasFailed) {
+    throw firstError;
+  }
 }
 
 export function parseGitUserIdentityConfig(stdout: string): {
@@ -949,7 +962,12 @@ export interface ResolvedGitPaths {
  * cleanly fall back to `git rev-parse`.
  */
 export async function resolveGitPathsFast(gitPath: string): Promise<ResolvedGitPaths | null> {
-  const absGitPath = resolve(gitPath);
+  let absGitPath: string;
+  try {
+    absGitPath = await realpath(resolve(gitPath));
+  } catch {
+    return null;
+  }
   const dotGitPath = join(absGitPath, ".git");
   let st: Awaited<ReturnType<typeof lstat>>;
   try {

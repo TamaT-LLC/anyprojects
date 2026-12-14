@@ -293,7 +293,9 @@ export async function startAnyProjectsServer(
   const [canonicalDataDir] = await Promise.all([
     realpath(dataDir),
     resolvedControlSock ? ensureSecureFallbackSocketDir(resolvedControlSock) : Promise.resolve(),
-    resolvedMcpSock && resolvedMcpSock.socketDir !== resolvedControlSock?.socketDir
+    resolvedMcpSock &&
+    (!resolvedControlSock?.usedShortFallback ||
+      resolvedMcpSock.socketDir !== resolvedControlSock.socketDir)
       ? ensureSecureFallbackSocketDir(resolvedMcpSock)
       : Promise.resolve(),
   ]);

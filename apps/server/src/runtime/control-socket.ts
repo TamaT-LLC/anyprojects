@@ -306,7 +306,15 @@ export class ControlSocketServer {
     if (this.subscribedSessions.size === 0) {
       return;
     }
-    const encoded = encodeControlSocketLine({ kind: "push", topic: "notification", event });
+    let encoded: string;
+    try {
+      encoded = encodeControlSocketLine({ kind: "push", topic: "notification", event });
+    } catch {
+      for (const state of [...this.subscribedSessions]) {
+        state.close();
+      }
+      return;
+    }
     if (this.subscribedSessions.size === 1) {
       const only = this.subscribedSessions.values().next().value;
       only?.sendRaw(encoded);
@@ -321,7 +329,15 @@ export class ControlSocketServer {
     if (this.subscribedSessions.size === 0) {
       return;
     }
-    const encoded = encodeControlSocketLine({ kind: "push", topic: "status", status });
+    let encoded: string;
+    try {
+      encoded = encodeControlSocketLine({ kind: "push", topic: "status", status });
+    } catch {
+      for (const state of [...this.subscribedSessions]) {
+        state.close();
+      }
+      return;
+    }
     if (this.subscribedSessions.size === 1) {
       const only = this.subscribedSessions.values().next().value;
       only?.sendRaw(encoded);
@@ -400,7 +416,9 @@ export class ControlSocketServer {
       let newline = buffer.indexOf("\n", searchFrom);
       if (newline === -1) {
         if (pendingBytes > MAX_LINE_BYTES) {
-          socket.destroy();
+          buffer = "";
+          pendingBytes = 0;
+          session.close();
         }
         return;
       }
@@ -408,8 +426,14 @@ export class ControlSocketServer {
       while (newline >= 0) {
         const line = buffer.slice(start, newline);
         start = newline + 1;
+        if (Buffer.byteLength(line, "utf8") > MAX_LINE_BYTES) {
+          buffer = "";
+          pendingBytes = 0;
+          session.close();
+          return;
+        }
         if (line.trim().length > 0) {
-          chain = chain.then(() => session.handleLine(line));
+          chain = chain.then(() => session.handleLine(line)).catch(() => session.close());
         }
         newline = buffer.indexOf("\n", start);
       }
@@ -420,7 +444,9 @@ export class ControlSocketServer {
         buffer = buffer.slice(start);
         pendingBytes = Buffer.byteLength(buffer, "utf8");
         if (pendingBytes > MAX_LINE_BYTES) {
-          socket.destroy();
+          buffer = "";
+          pendingBytes = 0;
+          session.close();
         }
       }
     });
@@ -594,7 +620,14 @@ class SessionState {
     if (this.closed) {
       return;
     }
-    this.sendRaw(encodeControlSocketLine(message));
+    let encoded: string;
+    try {
+      encoded = encodeControlSocketLine(message);
+    } catch {
+      this.close();
+      return;
+    }
+    this.sendRaw(encoded);
   }
 
   sendRaw(encodedLine: string): void {

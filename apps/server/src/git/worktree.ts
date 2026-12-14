@@ -284,10 +284,11 @@ export async function resolveRepositoryRoot(
   }
 
   const trimmedBranch = baseBranch.trim();
+  const isPlainBranchArg = !/[~^:?*[\]\\]|\.\.|@\{/.test(trimmedBranch);
   const directCommitSpec =
     trimmedBranch === "HEAD"
       ? "HEAD^{commit}"
-      : !trimmedBranch.startsWith("refs/remotes/")
+      : isPlainBranchArg && !trimmedBranch.startsWith("refs/remotes/")
         ? `refs/heads/${normalizeBranchName(baseBranch)}^{commit}`
         : null;
 
@@ -306,6 +307,8 @@ export async function resolveRepositoryRoot(
         )
       : null;
   const rootStatPromise = stat(root, { bigint: true });
+  // Prevent an unhandled rejection if stat(root) fails while git rev-parse is still running.
+  void rootStatPromise.catch(() => undefined);
 
   let topLevel: string | undefined;
   let gitDir: string | undefined;
@@ -2996,19 +2999,21 @@ export class GitWorktreeService {
    */
   async inspectAndRevertDirtyWorktree(worktreePath: string): Promise<DirtyWorktreeCheckResult> {
     const resolvedPath = resolve(worktreePath);
-    const [dirsRes, symRefRes] = await Promise.all([
-      this.runGit(resolvedPath, ["rev-parse", "--git-dir", "--git-common-dir"], true, false),
+    const [gitDirRes, commonDirRes, symRefRes] = await Promise.all([
+      this.runGit(resolvedPath, ["rev-parse", "--git-dir"], true, false),
+      this.runGit(resolvedPath, ["rev-parse", "--git-common-dir"], true, false),
       this.runGit(resolvedPath, ["symbolic-ref", "-q", "HEAD"], true, false),
     ]);
-    if (dirsRes.exitCode !== 0) {
+    if (gitDirRes.exitCode !== 0 || commonDirRes.exitCode !== 0) {
       throw new Error(`Refusing dirty-worktree revert outside git worktree: ${resolvedPath}`);
     }
-    const dirLines = dirsRes.stdout.trimEnd().split(/\r?\n/);
-    if (dirLines.length < 2 || !dirLines[0] || !dirLines[1]) {
+    const gitDirOutput = gitDirRes.stdout.replace(/\r?\n$/, "");
+    const commonDirOutput = commonDirRes.stdout.replace(/\r?\n$/, "");
+    if (!gitDirOutput || !commonDirOutput) {
       throw new Error(`Refusing dirty-worktree revert outside git worktree: ${resolvedPath}`);
     }
-    const gitDirPath = resolve(resolvedPath, dirLines[0].trim());
-    const commonDirPath = resolve(resolvedPath, dirLines[1].trim());
+    const gitDirPath = resolve(resolvedPath, gitDirOutput);
+    const commonDirPath = resolve(resolvedPath, commonDirOutput);
     const [canonicalGitDir, canonicalCommonDir] = await Promise.all([
       realpath(gitDirPath).catch(() => gitDirPath),
       realpath(commonDirPath).catch(() => commonDirPath),

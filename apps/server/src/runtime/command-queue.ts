@@ -708,7 +708,7 @@ export class CommandQueue {
   private readonly coordinatorThreadIdsByProject = new Map<string, Set<string>>();
   private readonly threadIdsByProject = new Map<string, Set<string>>();
   private readonly taskIdsByAssignedThread = new Map<string, Set<string>>();
-  private readonly arenaIdByProjectDedupKey = new Map<string, string>();
+  private readonly arenaIdByProjectDedupKey = new Map<string, Map<string, string>>();
   private readonly latestTurnByThread = new Map<string, Turn>();
 
   constructor(options: CommandQueueOptions) {
@@ -749,8 +749,20 @@ export class CommandQueue {
     if (!ids || ids.size === 0) {
       return undefined;
     }
-    const firstId = ids.values().next().value;
-    return firstId !== undefined ? this.activeTurnsById.get(firstId) : undefined;
+    if (ids.size === 1) {
+      const firstId = ids.values().next().value;
+      return firstId !== undefined ? this.activeTurnsById.get(firstId) : undefined;
+    }
+    for (const turnId in this.state.turns) {
+      if (!ids.has(turnId)) {
+        continue;
+      }
+      const turn = this.activeTurnsById.get(turnId);
+      if (turn) {
+        return turn;
+      }
+    }
+    return undefined;
   }
 
   hasActiveTurnForThread(threadId: string): boolean {
@@ -867,7 +879,7 @@ export class CommandQueue {
   }
 
   findArenaByDedupKey(projectId: string, dedupKey: string): ArenaGroup | undefined {
-    const arenaId = this.arenaIdByProjectDedupKey.get(`${projectId}\0${dedupKey}`);
+    const arenaId = this.arenaIdByProjectDedupKey.get(projectId)?.get(dedupKey);
     return arenaId !== undefined ? this.state.arenas[arenaId] : undefined;
   }
 
@@ -880,8 +892,15 @@ export class CommandQueue {
     if (!ids || ids.size === 0) {
       return undefined;
     }
-    for (const id of ids) {
-      const thread = this.state.threads[id];
+    if (ids.size === 1) {
+      const onlyId = ids.values().next().value;
+      return onlyId !== undefined ? this.state.threads[onlyId] : undefined;
+    }
+    for (const threadId in this.state.threads) {
+      if (!ids.has(threadId)) {
+        continue;
+      }
+      const thread = this.state.threads[threadId];
       if (thread) {
         return thread;
       }
@@ -922,8 +941,16 @@ export class CommandQueue {
     if (!ids || ids.size === 0) {
       return undefined;
     }
-    for (const id of ids) {
-      const task = this.state.tasks[id];
+    if (ids.size === 1) {
+      const onlyId = ids.values().next().value;
+      const task = onlyId !== undefined ? this.state.tasks[onlyId] : undefined;
+      return task && (projectId === undefined || task.projectId === projectId) ? task : undefined;
+    }
+    for (const taskId in this.state.tasks) {
+      if (!ids.has(taskId)) {
+        continue;
+      }
+      const task = this.state.tasks[taskId];
       if (task && (projectId === undefined || task.projectId === projectId)) {
         return task;
       }
@@ -1080,6 +1107,17 @@ export class CommandQueue {
     }
   }
 
+  private setArenaDedupIndex(projectId: string, dedupKey: string, arenaId: string): void {
+    let byDedup = this.arenaIdByProjectDedupKey.get(projectId);
+    if (!byDedup) {
+      byDedup = new Map();
+      this.arenaIdByProjectDedupKey.set(projectId, byDedup);
+    }
+    if (!byDedup.has(dedupKey)) {
+      byDedup.set(dedupKey, arenaId);
+    }
+  }
+
   private addTaskAssignment(threadId: string, taskId: string): void {
     let set = this.taskIdsByAssignedThread.get(threadId);
     if (!set) {
@@ -1150,7 +1188,7 @@ export class CommandQueue {
     }
     for (const arena of Object.values(state.arenas)) {
       if (arena.dedupKey) {
-        this.arenaIdByProjectDedupKey.set(`${arena.projectId}\0${arena.dedupKey}`, arena.id);
+        this.setArenaDedupIndex(arena.projectId, arena.dedupKey, arena.id);
       }
     }
   }
@@ -1386,7 +1424,7 @@ export class CommandQueue {
         case "ArenaStarted": {
           const arena = nextState.arenas[event.payload.arena.id] ?? event.payload.arena;
           if (arena.dedupKey) {
-            this.arenaIdByProjectDedupKey.set(`${arena.projectId}\0${arena.dedupKey}`, arena.id);
+            this.setArenaDedupIndex(arena.projectId, arena.dedupKey, arena.id);
           }
           break;
         }
