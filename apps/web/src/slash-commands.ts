@@ -80,16 +80,36 @@ interface TokenScanResult {
   readonly nextIndex: number;
 }
 
-function readNextToken(text: string, startIndex: number): TokenScanResult | null {
+const WS_RE = /\s/;
+const EXPLICIT_SEP_RE = /^--\s/;
+const STRIP_SEP_RE = /^--\s*/;
+const USAGE_ERR_RE = /^Usage:/i;
+
+function isWhitespaceAt(text: string, index: number): boolean {
+  const c = text.charCodeAt(index);
+  if (c <= 32) {
+    return c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11;
+  }
+  return c >= 160 && WS_RE.test(text[index] ?? "");
+}
+
+function skipWhitespace(text: string, startIndex: number): number {
   let i = startIndex;
-  while (i < text.length && /\s/.test(text[i] ?? "")) {
+  const len = text.length;
+  while (i < len && isWhitespaceAt(text, i)) {
     i += 1;
   }
-  if (i >= text.length) {
+  return i;
+}
+
+function readNextToken(text: string, startIndex: number): TokenScanResult | null {
+  const i = skipWhitespace(text, startIndex);
+  const len = text.length;
+  if (i >= len) {
     return null;
   }
-  let j = i;
-  while (j < text.length && !/\s/.test(text[j] ?? "")) {
+  let j = i + 1;
+  while (j < len && !isWhitespaceAt(text, j)) {
     j += 1;
   }
   return {
@@ -343,8 +363,10 @@ function parseArena(rest: string, startCursor: number): ParsedSlashCommand {
   }
 
   const trimmedAfter = rest.slice(enginesTok.nextIndex).trim();
-  const hasExplicitSeparator = trimmedAfter === "--" || /^--\s/.test(trimmedAfter);
-  const prompt = hasExplicitSeparator ? trimmedAfter.replace(/^--\s*/, "").trim() : trimmedAfter;
+  const hasExplicitSeparator = trimmedAfter === "--" || EXPLICIT_SEP_RE.test(trimmedAfter);
+  const prompt = hasExplicitSeparator
+    ? trimmedAfter.replace(STRIP_SEP_RE, "").trim()
+    : trimmedAfter;
   if (!hasExplicitSeparator && prompt.startsWith(",")) {
     return {
       kind: "error",
@@ -413,15 +435,16 @@ export interface LeadingSlashMatch {
  * exact executable commands (e.g. `/ask`) from incomplete prefixes (e.g. `/as`).
  */
 export function matchLeadingSlashCommand(input: string): LeadingSlashMatch | null {
-  const trimmedStart = input.trimStart();
-  if (!trimmedStart.startsWith("/")) {
+  const start = skipWhitespace(input, 0);
+  if (start >= input.length || input.charCodeAt(start) !== 47 /* '/' */) {
     return null;
   }
-  const first = readNextToken(trimmedStart, 0);
-  if (!first) {
-    return null;
+  let end = start + 1;
+  const len = input.length;
+  while (end < len && !isWhitespaceAt(input, end)) {
+    end += 1;
   }
-  const token = first.token.toLowerCase();
+  const token = input.slice(start, end).toLowerCase();
   const hint = SLASH_COMMAND_HINTS.find((entry) => entry.command.startsWith(token));
   if (!hint) {
     return null;
@@ -551,6 +574,10 @@ export function stripLeadingSlashCommandBody(input: string): string {
  * has entered non-empty arguments (ignoring incomplete "Usage: ..." states while typing).
  */
 export function getLiveSlashValidationError(input: string): string | null {
+  const start = skipWhitespace(input, 0);
+  if (start >= input.length || input.charCodeAt(start) !== 47 /* '/' */) {
+    return null;
+  }
   const trimmed = input.trim();
   const matched = matchLeadingSlashCommand(trimmed);
   if (!matched?.isExact) {
@@ -561,7 +588,7 @@ export function getLiveSlashValidationError(input: string): string | null {
     return null;
   }
   const parsed = parseSlashCommand(trimmed);
-  if (parsed.kind === "error" && !/^Usage:/i.test(parsed.message)) {
+  if (parsed.kind === "error" && !USAGE_ERR_RE.test(parsed.message)) {
     return parsed.message;
   }
   if (matched.hint.command === "/arena") {

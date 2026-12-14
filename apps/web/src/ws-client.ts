@@ -69,6 +69,12 @@ export interface WorkspaceWsClientOptions {
   readonly trustedWsOrigins?: readonly string[];
   /** Explicitly allows `wss://*.ts.net` targets to receive the pairing token when configured. */
   readonly allowTailscaleWss?: boolean;
+  /**
+   * Coalesces contiguous high-frequency `stream` frames into one `requestAnimationFrame` batch
+   * when running in a browser (flushing synchronously before any non-stream frame so ordering
+   * and zero-flicker length checks remain exact). Defaults to `true` when rAF is available.
+   */
+  readonly batchStreams?: boolean;
 }
 
 /**
@@ -116,11 +122,16 @@ function isServerFrame(value: unknown): value is ServerFrame {
     return false;
   }
   const obj = value as { t?: unknown; requestId?: unknown };
-  if (obj.t === "modelCatalog")
+  const t = obj.t;
+  if (t === "stream" || t === "delta") {
+    return true;
+  }
+  if (t === "modelCatalog") {
     return (
       typeof obj.requestId === "string" && isModelCatalog((value as { catalog?: unknown }).catalog)
     );
-  if (obj.t === "arenaPreview") {
+  }
+  if (t === "arenaPreview") {
     const frame = value as { arenaId?: unknown; previews?: unknown };
     return (
       typeof obj.requestId === "string" &&
@@ -130,14 +141,11 @@ function isServerFrame(value: unknown): value is ServerFrame {
       frame.previews.every(isPreviewResult)
     );
   }
-  if (obj.t === "diff") {
+  if (t === "diff") {
     return obj.requestId === undefined || typeof obj.requestId === "string";
   }
-  const t = obj.t;
   return (
     t === "snapshot" ||
-    t === "delta" ||
-    t === "stream" ||
     t === "stream.reset" ||
     t === "body" ||
     t === "command.ack" ||
@@ -214,6 +222,81 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   let disposed = false;
   let activeProjectId = options.initialProjectId ?? "";
   let activeLiveThreads: string[] = [];
+
+  type MutableStreamFrame = { t: "stream"; mid: string; off: number; text: string };
+  const pendingStreamQueue: MutableStreamFrame[] = [];
+  const pendingStreamIndexByMid = new Map<string, number>();
+  let streamRafId: number | null = null;
+  const shouldBatchStreams = (): boolean =>
+    (options.batchStreams ?? typeof globalThis.requestAnimationFrame === "function") &&
+    typeof globalThis.requestAnimationFrame === "function" &&
+    !(typeof document !== "undefined" && document.hidden);
+
+  function cancelPendingStreamRaf(): void {
+    if (streamRafId !== null) {
+      if (typeof globalThis.cancelAnimationFrame === "function") {
+        globalThis.cancelAnimationFrame(streamRafId);
+      }
+      streamRafId = null;
+    }
+  }
+
+  function clearPendingStreams(): void {
+    cancelPendingStreamRaf();
+    pendingStreamQueue.length = 0;
+    pendingStreamIndexByMid.clear();
+  }
+
+  function flushPendingStreams(): void {
+    cancelPendingStreamRaf();
+    if (pendingStreamQueue.length === 0) {
+      return;
+    }
+    const frames = pendingStreamQueue.splice(0, pendingStreamQueue.length);
+    pendingStreamIndexByMid.clear();
+    batch(() => {
+      for (let i = 0; i < frames.length; i += 1) {
+        const frame = frames[i];
+        if (frame) {
+          store.applyFrame(frame);
+        }
+      }
+    });
+  }
+
+  function enqueueStreamFrame(frame: Extract<ServerFrame, { t: "stream" }>): void {
+    const existingIdx = pendingStreamIndexByMid.get(frame.mid);
+    if (existingIdx !== undefined) {
+      const prev = pendingStreamQueue[existingIdx];
+      if (prev) {
+        const prevEnd = prev.off + prev.text.length;
+        if (frame.off >= prev.off && frame.off <= prevEnd) {
+          const overlap = prevEnd - frame.off;
+          if (frame.text.length > overlap) {
+            prev.text += overlap === 0 ? frame.text : frame.text.slice(overlap);
+          }
+          return;
+        }
+        // Forward gap or rewind: flush queued chunks immediately so store handles recovery synchronously.
+        flushPendingStreams();
+        store.applyFrame(frame);
+        return;
+      }
+    }
+    pendingStreamIndexByMid.set(frame.mid, pendingStreamQueue.length);
+    pendingStreamQueue.push({
+      t: "stream",
+      mid: frame.mid,
+      off: frame.off,
+      text: frame.text,
+    });
+    if (streamRafId === null) {
+      streamRafId = globalThis.requestAnimationFrame(() => {
+        streamRafId = null;
+        flushPendingStreams();
+      });
+    }
+  }
 
   function sendFrame(frame: ClientFrame): boolean {
     if (!socket || socket.readyState !== WS_OPEN) {
@@ -397,8 +480,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     }
     const attempt = reconnectAttempt();
     const delayMs = Math.min(MAX_RECONNECT_MS, INITIAL_RECONNECT_MS * 2 ** attempt);
-    setStatus("reconnecting");
-    setReconnectAttempt(attempt + 1);
+    batch(() => {
+      setStatus("reconnecting");
+      setReconnectAttempt(attempt + 1);
+    });
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
       if (!disposed) {
@@ -446,6 +531,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     }
 
     batch(() => {
+      clearPendingStreams();
       setStatus(reconnectAttempt() > 0 ? "reconnecting" : "connecting");
       clearModels();
       forgetPreview(false);
@@ -462,9 +548,11 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         return;
       }
       sendSubscribe(false);
-      setStatus("connected");
-      setReconnectAttempt(0);
-      setAuthState("ok");
+      batch(() => {
+        setStatus("connected");
+        setReconnectAttempt(0);
+        setAuthState("ok");
+      });
     };
 
     ws.onmessage = (ev: MessageEvent) => {
@@ -482,6 +570,22 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       }
       if (!isServerFrame(parsed)) {
         return;
+      }
+      if (parsed.t === "stream") {
+        if (shouldBatchStreams()) {
+          enqueueStreamFrame(parsed);
+        } else {
+          if (pendingStreamQueue.length > 0) {
+            flushPendingStreams();
+          }
+          store.applyFrame(parsed);
+        }
+        return;
+      }
+      // Flush any coalesced stream chunks BEFORE applying durable/control frames
+      // so message.completed / stream.reset / snapshot see exact accumulated text.
+      if (pendingStreamQueue.length > 0) {
+        flushPendingStreams();
       }
       // A late snapshot for a previous selection must not select that project
       // again and trigger another subscription. The initial default is unscoped.
@@ -526,15 +630,18 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       if (socket !== ws) {
         return;
       }
+      flushPendingStreams();
       socket = null;
       releaseChatCommands();
       clearModels();
       forgetPreview(false);
       latestDiffRequestIdByThread.clear();
       clearAllDiffTimers();
-      store.clearDiffLoading();
       if (disposed) {
-        setStatus("disconnected");
+        batch(() => {
+          store.clearDiffLoading();
+          setStatus("disconnected");
+        });
         return;
       }
       const nextAuthState = resolveRemoteAuthStateForCloseCode(ev?.code);
@@ -543,16 +650,22 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         // never spin the reconnect loop against a 4401/4403.
         if (nextAuthState === "remoteRevoked") {
           pairingToken = null;
-          setHasPairingToken(false);
         }
         batch(() => {
+          store.clearDiffLoading();
+          if (nextAuthState === "remoteRevoked") {
+            setHasPairingToken(false);
+          }
           setAuthState(nextAuthState);
           setReconnectAttempt(0);
           setStatus("disconnected");
         });
         return;
       }
-      scheduleReconnect();
+      batch(() => {
+        store.clearDiffLoading();
+        scheduleReconnect();
+      });
     };
   }
 
@@ -597,6 +710,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       }
     }
     batch(() => {
+      clearPendingStreams();
       setStatus("disconnected");
       clearModels();
       forgetPreview(false);
@@ -608,6 +722,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
 
   const onVisibilityChange = () => {
     if (typeof document !== "undefined" && !document.hidden) {
+      flushPendingStreams();
       store.flushHiddenBuffer();
     }
   };

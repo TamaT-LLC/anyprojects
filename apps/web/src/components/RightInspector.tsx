@@ -39,18 +39,16 @@ import {
   createMemo,
   createSignal,
   For,
+  lazy,
   Match,
   Show,
+  Suspense,
   Switch,
   untrack,
 } from "solid-js";
 import { type ProjectActivity, THREAD_LABEL } from "../project-activity.js";
 import type { ConnectionStatus } from "../ws-client.js";
-import {
-  type CreatePullRequestFormInput,
-  DiffViewer,
-  type PullRequestDraftState,
-} from "./DiffViewer.js";
+import type { CreatePullRequestFormInput, PullRequestDraftState } from "./diff-draft.js";
 import {
   ConflictBadge,
   ENGINE_META,
@@ -59,23 +57,47 @@ import {
 } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
 import { formatReminderTime } from "./LeftSidebar.js";
-import { type IssueDeviceTokenFormInput, RemoteAccessPanel } from "./RemoteAccessPanel.js";
+import type { IssueDeviceTokenFormInput } from "./RemoteAccessPanel.js";
 import { type ChangeRepository, RepositorySettings, threadTarget } from "./RepositoryControls.js";
-import {
-  type AppendContextEntryInput,
-  type ArchEditSectionDraftState,
-  type ArchNewSectionDraftState,
-  type ContextEntryDraftState,
-  type GoalDraftState,
-  type ReplaceContextSectionInput,
-  SharedContextPanel,
-} from "./SharedContextPanel.js";
-import {
-  type CreateSubscriptionInput,
-  SubscriptionsPanel,
-  UntrustedBadge,
-} from "./SubscriptionsPanel.js";
-import { TaskBoard, type TaskBoardViewMode } from "./TaskBoard.js";
+import type {
+  AppendContextEntryInput,
+  ArchEditSectionDraftState,
+  ArchNewSectionDraftState,
+  ContextEntryDraftState,
+  GoalDraftState,
+  ReplaceContextSectionInput,
+} from "./shared-context-drafts.js";
+import { type CreateSubscriptionInput, UntrustedBadge } from "./subscription-meta.js";
+import type { TaskBoardViewMode } from "./task-meta.js";
+
+const TaskBoard = lazy(() => import("./TaskBoard.js").then((m) => ({ default: m.TaskBoard })));
+const SharedContextPanel = lazy(() =>
+  import("./SharedContextPanel.js").then((m) => ({ default: m.SharedContextPanel })),
+);
+const DiffViewer = lazy(() => import("./DiffViewer.js").then((m) => ({ default: m.DiffViewer })));
+const SubscriptionsPanel = lazy(() =>
+  import("./SubscriptionsPanel.js").then((m) => ({ default: m.SubscriptionsPanel })),
+);
+const RemoteAccessPanel = lazy(() =>
+  import("./RemoteAccessPanel.js").then((m) => ({ default: m.RemoteAccessPanel })),
+);
+
+const PROJECT_TABS = [
+  { id: "inspector", label: "Inbox", name: "Inspector & Permissions" },
+  { id: "tasks", label: "Tasks", name: "Task Board" },
+  { id: "context", label: "Context", name: "Shared Context" },
+  { id: "diff", label: "Changes", name: "Diff & PR" },
+] as const;
+
+const CHAT_ONLY_TABS = [PROJECT_TABS[0]] as const;
+
+const SETTINGS_TABS = [
+  { id: "settings", label: "General", name: "General settings" },
+  { id: "subs", label: "Subscriptions", name: "Subscriptions" },
+  { id: "remote", label: "Remote access", name: "Remote Access" },
+] as const;
+
+const CHAT_SETTINGS_TABS = [SETTINGS_TABS[0], SETTINGS_TABS[2]] as const;
 
 export type RightPaneTab =
   | "inspector"
@@ -745,22 +767,36 @@ export function RightInspector(props: RightInspectorProps) {
     if (props.visible && scrollPane) scrollPane.scrollTop = 0;
   });
 
-  const projectTabs = [
-    { id: "inspector", label: "Inbox", name: "Inspector & Permissions" },
-    { id: "tasks", label: "Tasks", name: "Task Board" },
-    { id: "context", label: "Context", name: "Shared Context" },
-    { id: "diff", label: "Changes", name: "Diff & PR" },
-  ] as const;
-  const settingsTabs = [
-    { id: "settings", label: "General", name: "General settings" },
-    { id: "subs", label: "Subscriptions", name: "Subscriptions" },
-    { id: "remote", label: "Remote access", name: "Remote Access" },
-  ] as const;
-  const inSettings = () => settingsTabs.some((tab) => tab.id === activeTab());
-  const tabs = (): readonly ((typeof projectTabs)[number] | (typeof settingsTabs)[number])[] =>
+  const activeComparisons = createMemo(() => [
+    ...props.activity.ready,
+    ...props.activity.comparing,
+  ]);
+
+  const reviewThreadsList = createMemo(() => Array.from(props.activity.byId.values()));
+
+  const routingSlotsPreview = createMemo(() => {
+    const project = props.activeProject;
+    if (!project) {
+      return [];
+    }
+    return previewProjectRoutingSlots({
+      preset: project.routingPreset ?? "balanced",
+      defaultWorkerEngine: project.defaultWorkerEngine,
+      requireIndependentReview: project.requireIndependentReview !== false,
+      engineCircuits: props.engineCircuits,
+      ...(props.circuitNowMs !== undefined ? { nowMs: props.circuitNowMs } : {}),
+    });
+  });
+
+  const inSettings = () => SETTINGS_TABS.some((tab) => tab.id === activeTab());
+  const tabs = (): readonly ((typeof PROJECT_TABS)[number] | (typeof SETTINGS_TABS)[number])[] =>
     inSettings()
-      ? settingsTabs.filter((tab) => props.activeProject || tab.id !== "subs")
-      : projectTabs.filter((tab) => props.activeProject || tab.id === "inspector");
+      ? props.activeProject
+        ? SETTINGS_TABS
+        : CHAT_SETTINGS_TABS
+      : props.activeProject
+        ? PROJECT_TABS
+        : CHAT_ONLY_TABS;
   let previousProjectTab: RightPaneTab = "inspector";
   createEffect(() => {
     if (!inSettings()) previousProjectTab = activeTab();
@@ -897,72 +933,76 @@ export function RightInspector(props: RightInspectorProps) {
       >
         <Switch>
           <Match when={activeTab() === "tasks"}>
-            <TaskBoard
-              repositories={props.repositories}
-              tasks={props.tasks}
-              comparisons={[...props.activity.ready, ...props.activity.comparing]}
-              onSelectArena={props.onSelectArena}
-              threads={props.threads}
-              conflictsByThread={props.conflictsByThread}
-              prsByThread={props.prsByThread}
-              selectedThreadId={props.selectedThreadId}
-              isConnected={props.isConnected && isAllowed("UpdateTaskStatus")}
-              viewMode={props.taskViewMode ?? localTaskViewMode()}
-              onViewModeChange={(mode) => {
-                if (props.onTaskViewModeChange) {
-                  props.onTaskViewModeChange(mode);
-                } else {
-                  setLocalTaskViewMode(mode);
-                }
-              }}
-              showCancelled={props.taskShowCancelled ?? localTaskShowCancelled()}
-              onShowCancelledChange={(show) => {
-                if (props.onTaskShowCancelledChange) {
-                  props.onTaskShowCancelledChange(show);
-                } else {
-                  setLocalTaskShowCancelled(show);
-                }
-              }}
-              manualWorkerCount={props.manualWorkerCount}
-              onSelectThread={props.onSelectThread}
-              onUpdateTaskStatus={props.onUpdateTaskStatus}
-              onOpenCoordinatorForTask={props.onOpenCoordinatorForTask}
-              onOpenThreadDiff={props.onOpenThreadDiff}
-            />
+            <Suspense>
+              <TaskBoard
+                repositories={props.repositories}
+                tasks={props.tasks}
+                comparisons={activeComparisons()}
+                onSelectArena={props.onSelectArena}
+                threads={props.threads}
+                conflictsByThread={props.conflictsByThread}
+                prsByThread={props.prsByThread}
+                selectedThreadId={props.selectedThreadId}
+                isConnected={props.isConnected && isAllowed("UpdateTaskStatus")}
+                viewMode={props.taskViewMode ?? localTaskViewMode()}
+                onViewModeChange={(mode) => {
+                  if (props.onTaskViewModeChange) {
+                    props.onTaskViewModeChange(mode);
+                  } else {
+                    setLocalTaskViewMode(mode);
+                  }
+                }}
+                showCancelled={props.taskShowCancelled ?? localTaskShowCancelled()}
+                onShowCancelledChange={(show) => {
+                  if (props.onTaskShowCancelledChange) {
+                    props.onTaskShowCancelledChange(show);
+                  } else {
+                    setLocalTaskShowCancelled(show);
+                  }
+                }}
+                manualWorkerCount={props.manualWorkerCount}
+                onSelectThread={props.onSelectThread}
+                onUpdateTaskStatus={props.onUpdateTaskStatus}
+                onOpenCoordinatorForTask={props.onOpenCoordinatorForTask}
+                onOpenThreadDiff={props.onOpenThreadDiff}
+              />
+            </Suspense>
           </Match>
 
           <Match when={activeTab() === "context"}>
-            <SharedContextPanel
-              visible={props.visible}
-              projectId={props.activeProject?.id}
-              projectName={props.activeProject?.name}
-              sharedContext={props.sharedContext}
-              reviewProposals={props.reviewProposals}
-              onToggleProposals={props.onToggleProposals}
-              threads={props.threads}
-              isConnected={props.isConnected && isAllowed("ReviewContextProposal")}
-              selectedDoc={props.selectedContextDoc ?? localSelectedContextDoc()}
-              onSelectedDocChange={(doc) => {
-                if (props.onSelectedContextDocChange) {
-                  props.onSelectedContextDocChange(doc);
-                } else {
-                  setLocalSelectedContextDoc(doc);
-                }
-              }}
-              goalDraft={props.goalDraft}
-              onGoalDraftChange={props.onGoalDraftChange}
-              archNewSectionDraft={props.archNewSectionDraft}
-              onArchNewSectionDraftChange={props.onArchNewSectionDraftChange}
-              archEditSectionDraft={props.archEditSectionDraft}
-              onArchEditSectionDraftChange={props.onArchEditSectionDraftChange}
-              entryDraftsByDoc={props.entryDraftsByDoc}
-              pendingEntryDocs={props.pendingEntryDocs}
-              onEntryDraftChange={props.onEntryDraftChange}
-              onUpdateGoalDocument={props.onUpdateGoalDocument}
-              onReplaceContextSection={props.onReplaceContextSection}
-              onAppendContextEntry={props.onAppendContextEntry}
-              onReviewContextProposal={props.onReviewContextProposal}
-            />
+            <Suspense>
+              <SharedContextPanel
+                visible={props.visible}
+                projectId={props.activeProject?.id}
+                projectName={props.activeProject?.name}
+                sharedContext={props.sharedContext}
+                reviewProposals={props.reviewProposals}
+                onToggleProposals={props.onToggleProposals}
+                threads={props.threads}
+                isConnected={props.isConnected && isAllowed("ReviewContextProposal")}
+                selectedDoc={props.selectedContextDoc ?? localSelectedContextDoc()}
+                onSelectedDocChange={(doc) => {
+                  if (props.onSelectedContextDocChange) {
+                    props.onSelectedContextDocChange(doc);
+                  } else {
+                    setLocalSelectedContextDoc(doc);
+                  }
+                }}
+                goalDraft={props.goalDraft}
+                onGoalDraftChange={props.onGoalDraftChange}
+                archNewSectionDraft={props.archNewSectionDraft}
+                onArchNewSectionDraftChange={props.onArchNewSectionDraftChange}
+                archEditSectionDraft={props.archEditSectionDraft}
+                onArchEditSectionDraftChange={props.onArchEditSectionDraftChange}
+                entryDraftsByDoc={props.entryDraftsByDoc}
+                pendingEntryDocs={props.pendingEntryDocs}
+                onEntryDraftChange={props.onEntryDraftChange}
+                onUpdateGoalDocument={props.onUpdateGoalDocument}
+                onReplaceContextSection={props.onReplaceContextSection}
+                onAppendContextEntry={props.onAppendContextEntry}
+                onReviewContextProposal={props.onReviewContextProposal}
+              />
+            </Suspense>
           </Match>
 
           <Match when={activeTab() === "diff"}>
@@ -973,7 +1013,7 @@ export function RightInspector(props: RightInspectorProps) {
                 value={props.reviewThread?.id ?? ""}
                 onChange={(ev) => props.onOpenThreadDiff(ev.currentTarget.value)}
               >
-                <For each={Array.from(props.activity.byId.values())}>
+                <For each={reviewThreadsList()}>
                   {(thread) => (
                     <option value={thread.id} selected={thread.id === props.reviewThread?.id}>
                       {thread.title} · {threadTarget(thread, props.repositories)} ·{" "}
@@ -1043,69 +1083,75 @@ export function RightInspector(props: RightInspectorProps) {
                 </div>
               }
             >
-              <DiffViewer
-                projectId={props.activeProject?.id}
-                projectName={props.activeProject?.name}
-                thread={props.reviewThread}
-                worktree={props.reviewWorktree}
-                diff={props.diff}
-                diffLoading={props.diffLoading}
-                diffError={props.diffError}
-                conflicts={reviewConflicts()}
-                threads={props.threads}
-                prs={props.prs}
-                defaultBaseBranch={props.defaultBaseBranch}
-                isConnected={props.isConnected}
-                isCreatingPr={props.isCreatingPr}
-                canCreatePr={isAllowed("CreatePullRequest")}
-                writableCheckout={
-                  props.reviewThread?.role === "worker" &&
-                  !props.reviewThread.readOnly &&
-                  (props.reviewWorktree
-                    ? Boolean(props.reviewWorktree.branchName)
-                    : !props.reviewThread.requiresWorktree)
-                }
-                prDraft={props.prDraft}
-                onPrDraftChange={props.onPrDraftChange}
-                onRequestDiff={props.onRequestDiff}
-                onCreatePullRequest={props.onCreatePullRequest}
-              />
+              <Suspense>
+                <DiffViewer
+                  projectId={props.activeProject?.id}
+                  projectName={props.activeProject?.name}
+                  thread={props.reviewThread}
+                  worktree={props.reviewWorktree}
+                  diff={props.diff}
+                  diffLoading={props.diffLoading}
+                  diffError={props.diffError}
+                  conflicts={reviewConflicts()}
+                  threads={props.threads}
+                  prs={props.prs}
+                  defaultBaseBranch={props.defaultBaseBranch}
+                  isConnected={props.isConnected}
+                  isCreatingPr={props.isCreatingPr}
+                  canCreatePr={isAllowed("CreatePullRequest")}
+                  writableCheckout={
+                    props.reviewThread?.role === "worker" &&
+                    !props.reviewThread.readOnly &&
+                    (props.reviewWorktree
+                      ? Boolean(props.reviewWorktree.branchName)
+                      : !props.reviewThread.requiresWorktree)
+                  }
+                  prDraft={props.prDraft}
+                  onPrDraftChange={props.onPrDraftChange}
+                  onRequestDiff={props.onRequestDiff}
+                  onCreatePullRequest={props.onCreatePullRequest}
+                />
+              </Suspense>
             </Show>
           </Match>
 
           <Match when={activeTab() === "subs"}>
-            <SubscriptionsPanel
-              projectId={props.activeProject?.id}
-              projectName={props.activeProject?.name}
-              subscriptions={subscriptionsList()}
-              isConnected={props.isConnected}
-              canManage={isAllowed("CreateSubscription")}
-              onCreate={(input) => props.onCreateSubscription?.(input) ?? false}
-              onToggleEnabled={(id, enabled) => props.onToggleSubscription?.(id, enabled)}
-              onPollNow={(id) => props.onPollSubscription?.(id)}
-              onDelete={(id) => props.onDeleteSubscription?.(id)}
-            />
+            <Suspense>
+              <SubscriptionsPanel
+                projectId={props.activeProject?.id}
+                projectName={props.activeProject?.name}
+                subscriptions={subscriptionsList()}
+                isConnected={props.isConnected}
+                canManage={isAllowed("CreateSubscription")}
+                onCreate={(input) => props.onCreateSubscription?.(input) ?? false}
+                onToggleEnabled={(id, enabled) => props.onToggleSubscription?.(id, enabled)}
+                onPollNow={(id) => props.onPollSubscription?.(id)}
+                onDelete={(id) => props.onDeleteSubscription?.(id)}
+              />
+            </Suspense>
           </Match>
 
           <Match when={activeTab() === "remote"}>
-            <RemoteAccessPanel
-              authContext={authContext()}
-              tailscaleStatus={props.tailscaleStatus ?? null}
-              daemonStatus={props.daemonStatus ?? null}
-              pairedDevices={props.pairedDevices ?? []}
-              issuedDeviceToken={props.issuedDeviceToken ?? null}
-              isConnected={props.isConnected}
-              nowMs={props.nowMs ?? Date.now()}
-              canConfigureTailscale={isAllowed("ConfigureTailscaleServe")}
-              canIssueDeviceToken={isAllowed("IssueDeviceToken")}
-              canRevokeDeviceToken={isAllowed("RevokeDeviceToken")}
-              canBeginDrain={isAllowed("BeginDaemonDrain")}
-              onConfigureTailscaleServe={(enabled) => props.onConfigureTailscaleServe?.(enabled)}
-              onIssueDeviceToken={(input) => props.onIssueDeviceToken?.(input) ?? false}
-              onRevokeDeviceToken={(id) => props.onRevokeDeviceToken?.(id)}
-              onDismissIssuedToken={() => props.onDismissIssuedToken?.()}
-              onBeginDrain={() => props.onBeginDrain?.()}
-            />
+            <Suspense>
+              <RemoteAccessPanel
+                authContext={authContext()}
+                tailscaleStatus={props.tailscaleStatus ?? null}
+                daemonStatus={props.daemonStatus ?? null}
+                pairedDevices={props.pairedDevices ?? []}
+                issuedDeviceToken={props.issuedDeviceToken ?? null}
+                isConnected={props.isConnected}
+                nowMs={props.nowMs ?? Date.now()}
+                canConfigureTailscale={isAllowed("ConfigureTailscaleServe")}
+                canIssueDeviceToken={isAllowed("IssueDeviceToken")}
+                canRevokeDeviceToken={isAllowed("RevokeDeviceToken")}
+                canBeginDrain={isAllowed("BeginDaemonDrain")}
+                onConfigureTailscaleServe={(enabled) => props.onConfigureTailscaleServe?.(enabled)}
+                onIssueDeviceToken={(input) => props.onIssueDeviceToken?.(input) ?? false}
+                onRevokeDeviceToken={(id) => props.onRevokeDeviceToken?.(id)}
+                onDismissIssuedToken={() => props.onDismissIssuedToken?.()}
+                onBeginDrain={() => props.onBeginDrain?.()}
+              />
+            </Suspense>
           </Match>
 
           <Match when={activeTab() === "inspector"}>
@@ -1535,17 +1581,7 @@ export function RightInspector(props: RightInspectorProps) {
                       </span>
                     </summary>
                     <div class="mt-2 space-y-1.5">
-                      <For
-                        each={previewProjectRoutingSlots({
-                          preset: project().routingPreset ?? "balanced",
-                          defaultWorkerEngine: project().defaultWorkerEngine,
-                          requireIndependentReview: project().requireIndependentReview !== false,
-                          engineCircuits: props.engineCircuits,
-                          ...(props.circuitNowMs !== undefined
-                            ? { nowMs: props.circuitNowMs }
-                            : {}),
-                        })}
-                      >
+                      <For each={routingSlotsPreview()}>
                         {(entry) => (
                           <div class="rounded border border-zinc-800/60 bg-zinc-900/50 px-2 py-1.5 space-y-1">
                             <div class="flex items-center justify-between gap-2 text-[11px]">

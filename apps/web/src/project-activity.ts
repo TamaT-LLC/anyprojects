@@ -3,6 +3,8 @@ import {
   type FailoverSuggestion,
   isUntrustedPermission,
   type Permission,
+  type SharedContextDoc,
+  type SharedContextDocName,
   type SharedContextProposal,
   type SharedContextState,
   type TaskItem,
@@ -26,14 +28,27 @@ export function contextForProject(
   context: SharedContextState,
   projectId: string,
 ): SharedContextState {
-  const belongs = (item: { projectId: string }) => item.projectId === projectId;
-  const docs = Object.values(context.docs).filter(belongs);
-  const entries = context.entries.filter(belongs);
+  const docs: Partial<Record<SharedContextDocName, SharedContextDoc>> = {};
+  let hasDocs = false;
+  for (const doc of Object.values(context.docs)) {
+    if (doc && doc.projectId === projectId) {
+      docs[doc.docName] = doc;
+      hasDocs = true;
+    }
+  }
+  const entries = [];
+  for (const entry of context.entries) {
+    if (entry.projectId === projectId) entries.push(entry);
+  }
+  const proposals = [];
+  for (const proposal of context.proposals) {
+    if (proposal.projectId === projectId) proposals.push(proposal);
+  }
   return {
-    docs: Object.fromEntries(docs.map((doc) => [doc.docName, doc])),
+    docs,
     entries,
-    proposals: context.proposals.filter(belongs),
-    overallVersion: docs.length || entries.length ? context.overallVersion : 0,
+    proposals,
+    overallVersion: hasDocs || entries.length > 0 ? context.overallVersion : 0,
   };
 }
 
@@ -55,51 +70,114 @@ export function groupComparisonTasks(tasks: readonly TaskItem[], arenas: readonl
 // A user's inbox contains decisions. The coordinator's inbox is a separate queue of
 // machine notifications and must never contribute to this number.
 export function projectActivity(input: ActivityInput) {
-  const belongs = (item: { projectId: string }) => item.projectId === input.projectId;
-  const threads = input.threads.filter(belongs);
-  const byId = new Map(threads.map((t) => [t.id, t]));
-  const permissions = input.permissions.filter(
-    (p) => p.status === "pending" && byId.has(p.threadId),
-  );
-  const failovers = input.failovers.filter((f) => belongs(f) && f.status === "pending");
-  const proposals = input.proposals.filter((p) => belongs(p) && p.status === "pending");
-  const arenas = input.arenas.filter(belongs);
-  const arenaIds = new Set(arenas.map((a) => a.id));
-  const ready = arenas.filter((a) => a.status === "ready");
-  const comparing = arenas.filter((a) => a.status === "running");
-  const allTasks = input.tasks.filter(belongs);
+  const projectId = input.projectId;
+  const threads: Thread[] = [];
+  const byId = new Map<string, Thread>();
+  for (const t of input.threads) {
+    if (t.projectId === projectId) {
+      threads.push(t);
+      byId.set(t.id, t);
+    }
+  }
+
+  const actionThreads = new Set<string>();
+  const permissions: Permission[] = [];
+  let external = 0;
+  for (const p of input.permissions) {
+    if (p.status === "pending" && byId.has(p.threadId)) {
+      permissions.push(p);
+      actionThreads.add(p.threadId);
+      if (isUntrustedPermission(p)) external += 1;
+    }
+  }
+
+  const failovers: FailoverSuggestion[] = [];
+  for (const f of input.failovers) {
+    if (f.projectId === projectId && f.status === "pending") {
+      failovers.push(f);
+      actionThreads.add(f.threadId);
+    }
+  }
+
+  const proposals: SharedContextProposal[] = [];
+  for (const p of input.proposals) {
+    if (p.projectId === projectId && p.status === "pending") {
+      proposals.push(p);
+    }
+  }
+
+  const arenaIds = new Set<string>();
+  const activeComparisonIds = new Set<string>();
+  const ready: ArenaGroup[] = [];
+  const comparing: ArenaGroup[] = [];
+  for (const a of input.arenas) {
+    if (a.projectId !== projectId) continue;
+    arenaIds.add(a.id);
+    if (a.status === "ready") {
+      ready.push(a);
+      activeComparisonIds.add(a.id);
+    } else if (a.status === "running") {
+      comparing.push(a);
+      activeComparisonIds.add(a.id);
+    }
+  }
+
   // One comparison can create up to four assignment records. Expose the group once
   // until it closes, then keep the winner's merged task or pending PR review.
-  const { normal: tasks } = groupComparisonTasks(
-    allTasks.filter((task) => task.status !== "cancelled"),
-    arenas,
-  );
-  const review = tasks.filter((t) => t.status === "review");
-  const actionThreads = new Set([
-    ...failovers.map((f) => f.threadId),
-    ...permissions.map((p) => p.threadId),
-  ]);
-  const waiting = threads.filter(
-    (t) =>
+  const tasks: TaskItem[] = [];
+  const review: TaskItem[] = [];
+  const assigned = new Set<string | null>();
+  let taskInProgress = 0;
+  let taskQueued = 0;
+  let taskDone = 0;
+  for (const task of input.tasks) {
+    if (task.projectId !== projectId) continue;
+    assigned.add(task.assignedThreadId);
+    if (task.status === "cancelled") continue;
+    if (task.arenaGroupId && activeComparisonIds.has(task.arenaGroupId)) continue;
+    tasks.push(task);
+    if (task.status === "review") review.push(task);
+    else if (task.status === "in_progress") taskInProgress += 1;
+    else if (task.status === "queued") taskQueued += 1;
+    else if (task.status === "merged") taskDone += 1;
+  }
+
+  const waiting: Thread[] = [];
+  const independent: Thread[] = [];
+  let manualWorkerCount = 0;
+  let independentInProgress = 0;
+  let independentQueued = 0;
+  let independentDone = 0;
+  for (const t of threads) {
+    if (
       (t.status === "needs_input" || t.status === "blocked" || t.status === "failed") &&
-      !actionThreads.has(t.id),
-  );
-  // Side threads can run without a task. Don't count a worker twice or treat an
-  // Arena's implementations as independent assignments.
-  const assigned = new Set(allTasks.map((t) => t.assignedThreadId));
-  const manualWorkers = threads.filter(
-    (t) =>
+      !actionThreads.has(t.id)
+    ) {
+      waiting.push(t);
+    }
+    // Side threads can run without a task. Don't count a worker twice or treat an
+    // Arena's implementations as independent assignments.
+    if (
       t.role === "worker" &&
       !assigned.has(t.id) &&
       t.origin !== "arena" &&
       !t.arenaGroupId &&
       t.status !== "archived" &&
-      t.status !== "reminded",
-  );
-  const independent = manualWorkers.filter((t) => t.status !== "idle");
+      t.status !== "reminded"
+    ) {
+      manualWorkerCount += 1;
+      if (t.status !== "idle") {
+        independent.push(t);
+        if (t.status === "running") independentInProgress += 1;
+        else if (t.status === "queued") independentQueued += 1;
+        else if (t.status === "completed") independentDone += 1;
+      }
+    }
+  }
+
   return {
     byId,
-    manualWorkerCount: manualWorkers.length,
+    manualWorkerCount,
     arenaIds,
     tasks,
     independent,
@@ -109,7 +187,7 @@ export function projectActivity(input: ActivityInput) {
     waiting,
     proposals,
     permissions,
-    external: permissions.filter(isUntrustedPermission).length,
+    external,
     failovers,
     attention:
       permissions.length +
@@ -118,16 +196,9 @@ export function projectActivity(input: ActivityInput) {
       ready.length +
       review.length +
       waiting.length,
-    inProgress:
-      comparing.length +
-      tasks.filter((t) => t.status === "in_progress").length +
-      independent.filter((t) => t.status === "running").length,
-    queued:
-      tasks.filter((t) => t.status === "queued").length +
-      independent.filter((t) => t.status === "queued").length,
-    done:
-      tasks.filter((t) => t.status === "merged").length +
-      independent.filter((t) => t.status === "completed").length,
+    inProgress: comparing.length + taskInProgress + independentInProgress,
+    queued: taskQueued + independentQueued,
+    done: taskDone + independentDone,
   };
 }
 
@@ -135,20 +206,37 @@ export function projectActivity(input: ActivityInput) {
 export function nextProjectAction(work: ProjectActivity, currentThreadId?: string) {
   const thread = currentThreadId ? work.byId.get(currentThreadId) : undefined;
   const scopedId = thread && thread.role !== "coordinator" ? thread.id : undefined;
-  const belongs = (item: { threadId: string }) => !scopedId || item.threadId === scopedId;
-  const requests = work.permissions.filter(belongs);
-  const external = requests.filter(isUntrustedPermission);
-  const first = external[0] ?? requests[0];
-  const count = requests.length;
+
+  let permCount = 0;
+  let externalCount = 0;
+  let firstExternal: Permission | undefined;
+  let firstPerm: Permission | undefined;
+  for (const p of work.permissions) {
+    if (scopedId && p.threadId !== scopedId) continue;
+    permCount += 1;
+    if (!firstPerm) firstPerm = p;
+    if (isUntrustedPermission(p)) {
+      externalCount += 1;
+      if (!firstExternal) firstExternal = p;
+    }
+  }
+  const first = firstExternal ?? firstPerm;
   if (first)
     return {
       kind: "permission" as const,
       id: first.id,
-      external: external.length,
-      label: `${count} ${count === 1 ? "request needs" : "requests need"} approval${external.length ? ` · ${external.length} external` : ""}`,
+      external: externalCount,
+      label: `${permCount} ${permCount === 1 ? "request needs" : "requests need"} approval${externalCount ? ` · ${externalCount} external` : ""}`,
       action: "Review",
     };
-  const limit = work.failovers.find(belongs);
+
+  let limit: FailoverSuggestion | undefined;
+  for (const f of work.failovers) {
+    if (!scopedId || f.threadId === scopedId) {
+      limit = f;
+      break;
+    }
+  }
   if (limit)
     return {
       kind: "limit" as const,

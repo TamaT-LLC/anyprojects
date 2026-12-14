@@ -190,8 +190,13 @@ function cloneRecordValues<T extends object>(
   record: Readonly<Record<string, T>>,
 ): Record<string, T> {
   const out: Record<string, T> = {};
-  for (const [k, v] of Object.entries(record)) {
-    out[k] = { ...v };
+  const keys = Object.keys(record);
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i] as string;
+    const v = record[k];
+    if (v !== undefined) {
+      out[k] = { ...v };
+    }
   }
   return out;
 }
@@ -210,8 +215,13 @@ function cloneConflictsRecord(
   if (!record) {
     return out;
   }
-  for (const [k, v] of Object.entries(record)) {
-    out[k] = cloneConflictList(v);
+  const keys = Object.keys(record);
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i] as string;
+    const v = record[k];
+    if (v !== undefined) {
+      out[k] = cloneConflictList(v);
+    }
   }
   return out;
 }
@@ -223,8 +233,13 @@ function clonePrsRecord(
   if (!record) {
     return out;
   }
-  for (const [k, v] of Object.entries(record)) {
-    out[k] = v.map((pr) => ({ ...pr }));
+  const keys = Object.keys(record);
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i] as string;
+    const v = record[k];
+    if (v !== undefined) {
+      out[k] = v.map((pr) => ({ ...pr }));
+    }
   }
   return out;
 }
@@ -242,8 +257,13 @@ function cloneThread(v: Thread): Thread {
 
 function cloneThreads(record: Readonly<Record<string, Thread>>): Record<string, Thread> {
   const out: Record<string, Thread> = {};
-  for (const [k, v] of Object.entries(record)) {
-    out[k] = cloneThread(v);
+  const keys = Object.keys(record);
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i] as string;
+    const v = record[k];
+    if (v !== undefined) {
+      out[k] = cloneThread(v);
+    }
   }
   return out;
 }
@@ -252,8 +272,13 @@ function cloneTimeline(
   record: Readonly<Record<string, readonly string[]>>,
 ): Record<string, string[]> {
   const out: Record<string, string[]> = {};
-  for (const [k, v] of Object.entries(record)) {
-    out[k] = [...v];
+  const keys = Object.keys(record);
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i] as string;
+    const v = record[k];
+    if (v !== undefined) {
+      out[k] = [...v];
+    }
   }
   return out;
 }
@@ -562,6 +587,8 @@ export function createWorkspaceStore(
   let scheduledRafId: number | null = null;
   // Tracks IDs of messages confirmed by server (distinguishes server-confirmed vs optimistic-only)
   const confirmedMessageIds = new Set<string>();
+  // Plain O(1) shadow membership index per thread so timeline appends never scan SolidJS proxies
+  const timelineSetsByThread = new Map<string, Set<string>>();
   let pendingThreadSelection: { readonly projectId: string; readonly threadId: string } | null =
     null;
   const lastSelectedThreadByProject = new Map<string, string>();
@@ -570,15 +597,9 @@ export function createWorkspaceStore(
 
   function buildThreadSummaryFromState(
     thread: Thread,
-    permissions: Readonly<Record<string, Permission>>,
+    pendingPermissionCount: number,
     conflictsByThread: Readonly<Record<string, readonly ThreadConflictInfo[]>>,
   ): ProjectThreadSummary {
-    let pendingPermissionCount = 0;
-    for (const perm of Object.values(permissions)) {
-      if (perm.threadId === thread.id && perm.status === "pending") {
-        pendingPermissionCount += 1;
-      }
-    }
     const conflictCount =
       conflictsByThread[thread.id]?.length ??
       thread.conflictDetails?.length ??
@@ -600,16 +621,30 @@ export function createWorkspaceStore(
     };
   }
 
+  function countPendingPermissionsForThread(
+    threadId: string,
+    permissions: Readonly<Record<string, Permission>>,
+  ): number {
+    let count = 0;
+    for (const perm of Object.values(permissions)) {
+      if (perm.threadId === threadId && perm.status === "pending") {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
   function syncActiveThreadSummary(threadId: string): void {
     const thread = state.threads[threadId];
     if (!thread) {
       return;
     }
-    setState(
-      "threadSummaries",
-      threadId,
-      buildThreadSummaryFromState(thread, state.permissions, state.conflicts),
+    const nextSummary = buildThreadSummaryFromState(
+      thread,
+      countPendingPermissionsForThread(threadId, state.permissions),
+      state.conflicts,
     );
+    setState("threadSummaries", threadId, reconcile(nextSummary, { merge: true }));
   }
 
   type MutableMessageField = "turnId" | "status" | "text" | "ordinal" | "createdAt";
@@ -681,27 +716,43 @@ export function createWorkspaceStore(
   }
 
   function ensureTimelineContains(threadId: string, itemId: string): void {
+    let idSet = timelineSetsByThread.get(threadId);
     const existingList = state.timeline[threadId];
     if (!existingList) {
+      idSet = new Set([itemId]);
+      timelineSetsByThread.set(threadId, idSet);
       setState("timeline", threadId, [itemId]);
       return;
     }
-    if (!existingList.includes(itemId)) {
+    if (!idSet) {
+      idSet = new Set(existingList);
+      timelineSetsByThread.set(threadId, idSet);
+    }
+    if (!idSet.has(itemId)) {
+      idSet.add(itemId);
       setState("timeline", threadId, existingList.length, itemId);
     }
   }
 
   function removeOptimisticCommandForMessage(messageId: string): void {
-    const matchingCmdIds = Object.values(state.pendingCommands)
-      .filter((entry) => entry.userMessageId === messageId)
-      .map((entry) => entry.commandId);
-    if (matchingCmdIds.length === 0) {
+    let matchingCmdIds: string[] | null = null;
+    for (const cmdId of Object.keys(state.pendingCommands)) {
+      const entry = state.pendingCommands[cmdId];
+      if (entry?.userMessageId === messageId) {
+        if (!matchingCmdIds) {
+          matchingCmdIds = [];
+        }
+        matchingCmdIds.push(entry.commandId);
+      }
+    }
+    if (!matchingCmdIds) {
       return;
     }
+    const idsToDelete = matchingCmdIds;
     setState(
       "pendingCommands",
       produce((draft) => {
-        for (const cmdId of matchingCmdIds) {
+        for (const cmdId of idsToDelete) {
           delete draft[cmdId];
         }
       }),
@@ -1110,10 +1161,19 @@ export function createWorkspaceStore(
     const nextThreadSummaries = cloneRecordValues<ProjectThreadSummary>(
       snap.threadSummaries ?? (snap.libraryItems ? {} : state.threadSummaries),
     );
+    const pendingPermCountsByThread = new Map<string, number>();
+    for (const perm of Object.values(nextPermissions)) {
+      if (perm.status === "pending") {
+        pendingPermCountsByThread.set(
+          perm.threadId,
+          (pendingPermCountsByThread.get(perm.threadId) ?? 0) + 1,
+        );
+      }
+    }
     for (const thread of Object.values(nextThreads)) {
       nextThreadSummaries[thread.id] = buildThreadSummaryFromState(
         thread,
-        nextPermissions,
+        pendingPermCountsByThread.get(thread.id) ?? 0,
         nextConflicts,
       );
     }
@@ -1156,6 +1216,9 @@ export function createWorkspaceStore(
         }
       }
     }
+
+    // Rebuild membership index lazily per thread on first delta append.
+    timelineSetsByThread.clear();
 
     let requestedThread: string | null = isEpochReset ? null : state.selectedThreadId;
     if (
@@ -1208,24 +1271,64 @@ export function createWorkspaceStore(
       setState("localChatsPath", snap.localChatsPath ?? null);
 
       // When epoch matches, use reconcile with merge: true to preserve stable references & zero flicker.
-      // When epoch changes, reset cleanly (merge: false) and clear stale pending commands/errors.
+      // On initial empty hydration (no prior keys to delete), assign cloned records directly to
+      // skip O(keys * fields) recursive diffing across fresh maps.
       const reconcileOpts = { merge: sameEpoch };
-      setState("projects", reconcile(nextProjects, reconcileOpts));
+      type SnapshotRecordKey =
+        | "projects"
+        | "repositories"
+        | "threads"
+        | "threadSummaries"
+        | "turns"
+        | "permissions"
+        | "timeline"
+        | "items"
+        | "worktrees"
+        | "conflicts"
+        | "prs"
+        | "tasks"
+        | "arenas"
+        | "engineCircuits"
+        | "failoverSuggestions"
+        | "subscriptions"
+        | "pairedDevices";
+      const setRecord = setState as unknown as <K extends SnapshotRecordKey>(
+        key: K,
+        value: WorkspaceStoreState[K] | ReturnType<typeof reconcile>,
+      ) => void;
+      const applyRecord = <K extends SnapshotRecordKey>(
+        key: K,
+        nextRecord: WorkspaceStoreState[K],
+      ) => {
+        const current = state[key] as Record<string, unknown>;
+        const nextObj = nextRecord as Record<string, unknown>;
+        const currentEmpty = Object.keys(current).length === 0;
+        if (currentEmpty && Object.keys(nextObj).length === 0) {
+          return;
+        }
+        if (!sameEpoch && currentEmpty) {
+          setRecord(key, nextRecord);
+          return;
+        }
+        setRecord(key, reconcile(nextRecord, reconcileOpts));
+      };
+
+      applyRecord("projects", nextProjects);
       if (sameEpoch) {
         invalidateRepositoryDiffs(snap.projectId, Object.values(nextRepositories), nextThreads);
       }
-      setState("repositories", reconcile(nextRepositories, reconcileOpts));
-      setState("threads", reconcile(nextThreads, reconcileOpts));
-      setState("threadSummaries", reconcile(nextThreadSummaries, reconcileOpts));
+      applyRecord("repositories", nextRepositories);
+      applyRecord("threads", nextThreads);
+      applyRecord("threadSummaries", nextThreadSummaries);
       replaceLibraryItems(snap.libraryItems ?? []);
-      setState("turns", reconcile(nextTurns, reconcileOpts));
-      setState("permissions", reconcile(nextPermissions, reconcileOpts));
-      setState("timeline", reconcile(nextTimeline, reconcileOpts));
-      setState("items", reconcile(nextItems, reconcileOpts));
-      setState("worktrees", reconcile(nextWorktrees, reconcileOpts));
-      setState("conflicts", reconcile(nextConflicts, reconcileOpts));
-      setState("prs", reconcile(nextPrs, reconcileOpts));
-      setState("tasks", reconcile(nextTasks, reconcileOpts));
+      applyRecord("turns", nextTurns);
+      applyRecord("permissions", nextPermissions);
+      applyRecord("timeline", nextTimeline);
+      applyRecord("items", nextItems);
+      applyRecord("worktrees", nextWorktrees);
+      applyRecord("conflicts", nextConflicts);
+      applyRecord("prs", nextPrs);
+      applyRecord("tasks", nextTasks);
       setState("sharedContext", reconcile(nextSharedContext, reconcileOpts));
       setState("inboxPendingCount", nextInboxPendingCount);
       setState("autonomousPaused", nextAutonomousPaused);
@@ -1233,12 +1336,12 @@ export function createWorkspaceStore(
       if (!nextAutonomousPaused) {
         setState("autonomousPauseReason", null);
       }
-      setState("arenas", reconcile(nextArenas, reconcileOpts));
-      setState("engineCircuits", reconcile(nextEngineCircuits, reconcileOpts));
-      setState("failoverSuggestions", reconcile(nextFailoverSuggestions, reconcileOpts));
+      applyRecord("arenas", nextArenas);
+      applyRecord("engineCircuits", nextEngineCircuits);
+      applyRecord("failoverSuggestions", nextFailoverSuggestions);
       setState("safeMode", reconcile(nextSafeMode, reconcileOpts));
-      setState("subscriptions", reconcile(nextSubscriptions, reconcileOpts));
-      setState("pairedDevices", reconcile(nextPairedDevices, reconcileOpts));
+      applyRecord("subscriptions", nextSubscriptions);
+      applyRecord("pairedDevices", nextPairedDevices);
       if (nextTailscaleStatus) {
         setState("tailscaleStatus", reconcile(nextTailscaleStatus, { merge: false }));
       } else {
@@ -1454,6 +1557,7 @@ export function createWorkspaceStore(
         ) {
           const mid = pending.userMessageId;
           const tid = pending.threadId;
+          timelineSetsByThread.get(tid)?.delete(mid);
           setState("timeline", tid, (list) => (list ? list.filter((id) => id !== mid) : []));
           setState(
             "items",
@@ -1650,6 +1754,7 @@ export function createWorkspaceStore(
     clearHiddenBuffer();
     clearCircuitCooldownTimer();
     globalThis.clearTimeout(trashExpiryTimer);
+    timelineSetsByThread.clear();
   }
 
   return {

@@ -77,7 +77,8 @@ const EXTENSION_TO_LANG: Readonly<Record<string, SupportedShikiLang>> = {
 
 export function detectShikiLang(filePath: string): SupportedShikiLang {
   const normalized = filePath.trim().toLowerCase();
-  const baseName = normalized.split("/").pop() ?? normalized;
+  const slashIdx = normalized.lastIndexOf("/");
+  const baseName = slashIdx >= 0 ? normalized.slice(slashIdx + 1) : normalized;
   if (baseName === "dockerfile") {
     return "bash";
   }
@@ -90,7 +91,40 @@ export function detectShikiLang(filePath: string): SupportedShikiLang {
 }
 
 export function createPlainTokens(lines: readonly string[]): HighlightedLines {
-  return lines.map((line) => (line.length > 0 ? [{ content: line }] : []));
+  const len = lines.length;
+  const out = new Array<readonly HighlightedToken[]>(len);
+  for (let i = 0; i < len; i += 1) {
+    const line = lines[i] ?? "";
+    out[i] = line.length > 0 ? [{ content: line }] : [];
+  }
+  return out;
+}
+
+function isDiffMetaLine(line: string, firstCode: number): boolean {
+  switch (firstCode) {
+    case 100 /* d */:
+      return line.startsWith("diff --git ") || line.startsWith("deleted file mode ");
+    case 105 /* i */:
+      return line.startsWith("index ");
+    case 45 /* - */:
+      return line.startsWith("--- ");
+    case 43 /* + */:
+      return line.startsWith("+++ ");
+    case 110 /* n */:
+      return line.startsWith("new file mode ") || line.startsWith("new mode ");
+    case 111 /* o */:
+      return line.startsWith("old mode ");
+    case 114 /* r */:
+      return line.startsWith("rename from ") || line.startsWith("rename to ");
+    case 115 /* s */:
+      return line.startsWith("similarity index ");
+    case 66 /* B */:
+      return line.startsWith("Binary files ");
+    case 92 /* \ */:
+      return line.startsWith("\\ No newline");
+    default:
+      return false;
+  }
 }
 
 /**
@@ -98,24 +132,28 @@ export function createPlainTokens(lines: readonly string[]): HighlightedLines {
  * and stripped code content ready for Shiki highlighting.
  */
 export function parseUnifiedPatch(patch: string): readonly ParsedDiffLine[] {
-  if (patch.length === 0) {
+  const len = patch.length;
+  if (len === 0) {
     return [];
-  }
-
-  const normalized = patch.replace(/\r\n/g, "\n");
-  const rawLines = normalized.split("\n");
-  // Drop trailing empty string introduced by a trailing newline in git diff output
-  if (rawLines.length > 0 && rawLines[rawLines.length - 1] === "") {
-    rawLines.pop();
   }
 
   const parsed: ParsedDiffLine[] = [];
   let inHunk = false;
   let oldLine = 0;
   let newLine = 0;
+  let pos = 0;
 
-  for (const line of rawLines) {
-    if (line.startsWith("@@ ")) {
+  while (pos < len) {
+    const nl = patch.indexOf("\n", pos);
+    const lineEnd = nl === -1 ? len : nl;
+    const trimmedEnd =
+      lineEnd > pos && patch.charCodeAt(lineEnd - 1) === 13 ? lineEnd - 1 : lineEnd;
+    const line = patch.slice(pos, trimmedEnd);
+    pos = nl === -1 ? len : nl + 1;
+
+    const firstCode = line.length > 0 ? line.charCodeAt(0) : -1;
+
+    if (firstCode === 64 /* '@' */ && line.startsWith("@@ ")) {
       const match = HUNK_HEADER_RE.exec(line);
       if (match) {
         oldLine = Number.parseInt(match[1] ?? "1", 10);
@@ -132,23 +170,47 @@ export function parseUnifiedPatch(patch: string): readonly ParsedDiffLine[] {
       continue;
     }
 
-    if (
-      !inHunk ||
-      line.startsWith("diff --git ") ||
-      line.startsWith("index ") ||
-      line.startsWith("--- ") ||
-      line.startsWith("+++ ") ||
-      line.startsWith("new file mode ") ||
-      line.startsWith("deleted file mode ") ||
-      line.startsWith("old mode ") ||
-      line.startsWith("new mode ") ||
-      line.startsWith("rename from ") ||
-      line.startsWith("rename to ") ||
-      line.startsWith("similarity index ") ||
-      line.startsWith("Binary files ") ||
-      line.startsWith("\\ No newline")
-    ) {
-      if (line.startsWith("diff --git ")) {
+    if (inHunk) {
+      if (firstCode === 32 /* ' ' */) {
+        parsed.push({
+          kind: "context",
+          raw: line,
+          code: line.slice(1),
+          oldLineNumber: oldLine,
+          newLineNumber: newLine,
+        });
+        oldLine += 1;
+        newLine += 1;
+        continue;
+      }
+
+      if (firstCode === 43 /* '+' */ && !line.startsWith("+++ ")) {
+        parsed.push({
+          kind: "add",
+          raw: line,
+          code: line.slice(1),
+          oldLineNumber: null,
+          newLineNumber: newLine,
+        });
+        newLine += 1;
+        continue;
+      }
+
+      if (firstCode === 45 /* '-' */ && !line.startsWith("--- ")) {
+        parsed.push({
+          kind: "del",
+          raw: line,
+          code: line.slice(1),
+          oldLineNumber: oldLine,
+          newLineNumber: null,
+        });
+        oldLine += 1;
+        continue;
+      }
+    }
+
+    if (!inHunk || isDiffMetaLine(line, firstCode)) {
+      if (firstCode === 100 /* 'd' */ && line.startsWith("diff --git ")) {
         inHunk = false;
       }
       parsed.push({
@@ -161,35 +223,10 @@ export function parseUnifiedPatch(patch: string): readonly ParsedDiffLine[] {
       continue;
     }
 
-    if (line.startsWith("+")) {
-      parsed.push({
-        kind: "add",
-        raw: line,
-        code: line.slice(1),
-        oldLineNumber: null,
-        newLineNumber: newLine,
-      });
-      newLine += 1;
-      continue;
-    }
-
-    if (line.startsWith("-")) {
-      parsed.push({
-        kind: "del",
-        raw: line,
-        code: line.slice(1),
-        oldLineNumber: oldLine,
-        newLineNumber: null,
-      });
-      oldLine += 1;
-      continue;
-    }
-
-    const code = line.startsWith(" ") ? line.slice(1) : line;
     parsed.push({
       kind: "context",
       raw: line,
-      code,
+      code: line,
       oldLineNumber: oldLine,
       newLineNumber: newLine,
     });

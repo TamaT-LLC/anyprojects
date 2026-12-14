@@ -31,10 +31,12 @@ import {
   createMemo,
   createSignal,
   For,
+  lazy,
   Match,
   on,
   onCleanup,
   Show,
+  Suspense,
   Switch,
 } from "solid-js";
 import type { ModelHistory } from "../model-options.js";
@@ -49,7 +51,6 @@ import {
 } from "../slash-commands.js";
 import type { CommandErrorNotice } from "../store.js";
 import { groupCompletedSteps } from "../timeline-groups.js";
-import { CompareDialog } from "./CompareDialog.js";
 import { EngineBadge, ThreadStatusDot, ToolCallStatusBadge } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
@@ -57,6 +58,31 @@ import { ModelPicker } from "./ModelPicker.js";
 import { NextAction, type ProjectActions, WorkSummary } from "./ProjectActivity.js";
 import { RepositorySelect, threadTarget } from "./RepositoryControls.js";
 import { resolveEffectiveCircuitState } from "./RightInspector.js";
+
+const CompareDialog = lazy(() =>
+  import("./CompareDialog.js").then((m) => ({ default: m.CompareDialog })),
+);
+
+function areStringListsEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function areToolCallGroupsEqual(
+  a: readonly ToolCallItem[] | undefined,
+  b: readonly ToolCallItem[] | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
 
 const commandLabels: Record<string, string> = {
   "/btw": "Side task",
@@ -254,6 +280,7 @@ function MessageCard(props: { item: MessageItem; isPendingAck: boolean }) {
 }
 
 function ToolCallCard(props: { item: ToolCallItem; group: readonly ToolCallItem[] | undefined }) {
+  const entries = createMemo(() => props.group ?? [props.item]);
   return (
     <details class="ap-tool" open={props.item.status === "failed"}>
       <summary>
@@ -272,7 +299,7 @@ function ToolCallCard(props: { item: ToolCallItem; group: readonly ToolCallItem[
         <Icon name={ChevronDown} class="ml-auto" size={15} />
       </summary>
       <ol class="ap-scroll max-h-60 overflow-auto">
-        <For each={props.group ?? [props.item]}>
+        <For each={entries()}>
           {(call) => (
             <li class="break-words whitespace-pre-wrap px-3 py-2 font-mono text-xs text-zinc-300">
               <strong>{call.toolName}</strong> · {call.toolKind}
@@ -406,11 +433,14 @@ export function ChatTimeline(props: ChatTimelineProps) {
     ),
   );
   const timeline = createMemo(() => groupCompletedSteps(props.itemIds, props.items));
+  const visibleIds = createMemo(() => timeline().visible, undefined, {
+    equals: areStringListsEqual,
+  });
   const isChat = () => props.thread?.role === "chat";
   const contextBoundary = createMemo(() => {
     const start = props.thread?.chatContextStart;
     if (!start || !isChat()) return;
-    return timeline().visible.findLast((id) => {
+    return visibleIds().findLast((id) => {
       const item = props.items[id];
       return item && item.kind !== "btwChip" && item.ordinal !== undefined && item.ordinal < start;
     });
@@ -965,9 +995,12 @@ export function ChatTimeline(props: ChatTimelineProps) {
           >
             <Show when={props.itemIds.length > 0}>
               <div class="ap-messages">
-                <For each={timeline().visible}>
+                <For each={visibleIds()}>
                   {(itemId) => {
                     const item = () => props.items[itemId];
+                    const toolGroup = createMemo(() => timeline().groups.get(itemId), undefined, {
+                      equals: areToolCallGroupsEqual,
+                    });
                     return (
                       <>
                         <Show when={item()}>
@@ -983,10 +1016,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                               </Match>
                               <Match when={resolved().kind === "toolCall" && resolved()}>
                                 {(tc) => (
-                                  <ToolCallCard
-                                    item={tc() as ToolCallItem}
-                                    group={timeline().groups.get(itemId)}
-                                  />
+                                  <ToolCallCard item={tc() as ToolCallItem} group={toolGroup()} />
                                 )}
                               </Match>
                               <Match when={resolved().kind === "btwChip" && resolved()}>
@@ -1391,23 +1421,25 @@ export function ChatTimeline(props: ChatTimelineProps) {
             </div>
           </div>
           <Show when={comparing()}>
-            <CompareDialog
-              draft={draft()}
-              repositories={props.repositories}
-              initialRepoId={draftRepository().arenaRepoId}
-              onClose={() => setComparing(false)}
-              circuits={props.engineCircuits}
-              now={props.circuitNowMs}
-              blocked={
-                !props.isConnected ||
-                isComposerBlocked() ||
-                !canControlThread() ||
-                props.startingComparison
-              }
-              pending={props.startingComparison}
-              error={props.lastError?.message}
-              onStart={props.onStartArena}
-            />
+            <Suspense>
+              <CompareDialog
+                draft={draft()}
+                repositories={props.repositories}
+                initialRepoId={draftRepository().arenaRepoId}
+                onClose={() => setComparing(false)}
+                circuits={props.engineCircuits}
+                now={props.circuitNowMs}
+                blocked={
+                  !props.isConnected ||
+                  isComposerBlocked() ||
+                  !canControlThread() ||
+                  props.startingComparison
+                }
+                pending={props.startingComparison}
+                error={props.lastError?.message}
+                onStart={props.onStartArena}
+              />
+            </Suspense>
           </Show>
           <Show when={canControlThread() && welcome() && !isComposerBlocked()}>
             <div class="ap-starters" classList={{ invisible: !!draft().trim() }}>

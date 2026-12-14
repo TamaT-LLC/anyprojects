@@ -11,88 +11,35 @@ import { createMemo, createSignal, For, Show } from "solid-js";
 import { groupComparisonTasks } from "../project-activity.js";
 import { ConflictBadge, ENGINE_META } from "./EngineBadge.js";
 import { repositoryName, threadTarget } from "./RepositoryControls.js";
+import {
+  ALL_TASK_STATUSES,
+  groupTasksByStatus,
+  PRIMARY_TASK_STATUSES,
+  TASK_STATUS_META,
+  type TaskBoardViewMode,
+} from "./task-meta.js";
 
-export type TaskBoardViewMode = "kanban" | "list";
+export {
+  ALL_TASK_STATUSES,
+  groupTasksByStatus,
+  PRIMARY_TASK_STATUSES,
+  TASK_STATUS_META,
+  type TaskBoardViewMode,
+  type TaskStatusMeta,
+} from "./task-meta.js";
 
-export const PRIMARY_TASK_STATUSES: readonly TaskStatus[] = [
-  "queued",
-  "in_progress",
-  "review",
-  "merged",
-];
-
-export const ALL_TASK_STATUSES: readonly TaskStatus[] = [
-  "queued",
-  "in_progress",
-  "review",
-  "merged",
-  "cancelled",
-];
-
-export interface TaskStatusMeta {
-  readonly status: TaskStatus;
-  readonly label: string;
-  readonly badgeClass: string;
-  readonly dotClass: string;
-}
-
-export const TASK_STATUS_META: Record<TaskStatus, TaskStatusMeta> = {
-  queued: {
-    status: "queued",
-    label: "Queued",
-    badgeClass: "border-indigo-500/35 bg-indigo-500/15 text-indigo-300",
-    dotClass: "bg-indigo-400",
-  },
-  in_progress: {
-    status: "in_progress",
-    label: "In Progress",
-    badgeClass: "border-sky-500/35 bg-sky-500/15 text-sky-300",
-    dotClass: "bg-sky-400",
-  },
-  review: {
-    status: "review",
-    label: "Review",
-    badgeClass: "border-amber-500/35 bg-amber-500/15 text-amber-300",
-    dotClass: "bg-amber-400",
-  },
-  merged: {
-    status: "merged",
-    label: "Merged",
-    badgeClass: "border-emerald-500/35 bg-emerald-500/15 text-emerald-300",
-    dotClass: "bg-emerald-400",
-  },
-  cancelled: {
-    status: "cancelled",
-    label: "Cancelled",
-    badgeClass: "border-zinc-700 bg-zinc-800/80 text-zinc-400",
-    dotClass: "bg-zinc-500",
-  },
+const SAFE_HTTP_URL_RE = /^https?:\/\//i;
+const TASK_STATUS_PRIORITY: Record<TaskStatus, number> = {
+  review: 0,
+  in_progress: 1,
+  queued: 2,
+  merged: 3,
+  cancelled: 4,
 };
-
-export function groupTasksByStatus(
-  tasks: readonly TaskItem[],
-  includeCancelled: boolean,
-): Record<TaskStatus, TaskItem[]> {
-  const grouped: Record<TaskStatus, TaskItem[]> = {
-    queued: [],
-    in_progress: [],
-    review: [],
-    merged: [],
-    cancelled: [],
-  };
-  const sorted = [...tasks].sort((a, b) => b.updatedAt - a.updatedAt);
-  for (const task of sorted) {
-    if (task.status === "cancelled" && !includeCancelled) {
-      continue;
-    }
-    grouped[task.status].push(task);
-  }
-  return grouped;
-}
 
 function sanitizeSafeHttpUrl(url: string): string | null {
   const trimmed = url.trim();
-  if (/^https?:\/\//i.test(trimmed)) {
+  if (SAFE_HTTP_URL_RE.test(trimmed)) {
     return trimmed;
   }
   return null;
@@ -315,14 +262,20 @@ export function TaskBoard(props: TaskBoardProps) {
     showCancelled() ? ALL_TASK_STATUSES : PRIMARY_TASK_STATUSES,
   );
 
-  const visibleFlatTasks = createMemo(() =>
-    [...props.tasks]
-      .filter((task) => showCancelled() || task.status !== "cancelled")
-      .sort((a, b) => {
-        const priority = { review: 0, in_progress: 1, queued: 2, merged: 3, cancelled: 4 };
-        return priority[a.status] - priority[b.status] || b.updatedAt - a.updatedAt;
-      }),
-  );
+  const visibleFlatTasks = createMemo(() => {
+    const includeCancelled = showCancelled();
+    const list = includeCancelled
+      ? [...props.tasks]
+      : props.tasks.filter((task) => task.status !== "cancelled");
+    if (list.length > 1) {
+      list.sort(
+        (a, b) =>
+          TASK_STATUS_PRIORITY[a.status] - TASK_STATUS_PRIORITY[b.status] ||
+          b.updatedAt - a.updatedAt,
+      );
+    }
+    return list;
+  });
 
   const board = createMemo(() => groupComparisonTasks(visibleFlatTasks(), props.comparisons));
   const groupedTasks = createMemo(() => groupTasksByStatus(board().normal, showCancelled()));
@@ -341,9 +294,15 @@ export function TaskBoard(props: TaskBoardProps) {
     />
   );
 
-  const cancelledCount = createMemo(
-    () => props.tasks.filter((task) => task.status === "cancelled").length,
-  );
+  const cancelledCount = createMemo(() => {
+    let count = 0;
+    for (let i = 0; i < props.tasks.length; i += 1) {
+      if (props.tasks[i]?.status === "cancelled") {
+        count += 1;
+      }
+    }
+    return count;
+  });
 
   return (
     <section aria-label="Shared Task Board" class="space-y-3">

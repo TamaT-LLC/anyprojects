@@ -140,18 +140,31 @@ export function buildArenaWorkerEntries(
   worktrees?: Readonly<Record<string, ThreadWorktreeInfo>>,
   diffError: Readonly<Record<string, string | null>> = {},
 ): readonly ArenaWorkerEntry[] {
-  const allTurns = Object.values(turns);
+  const workerIdSet = new Set(arena.workerThreadIds);
+  const latestTurnByWorker = new Map<string, Turn>();
+  const activeWorkerIds = new Set<string>();
+  for (const turn of Object.values(turns)) {
+    if (!workerIdSet.has(turn.threadId)) {
+      continue;
+    }
+    const prev = latestTurnByWorker.get(turn.threadId);
+    if (!prev || compareTurnsNewestFirst(turn, prev) < 0) {
+      latestTurnByWorker.set(turn.threadId, turn);
+    }
+    if (
+      turn.status === "requested" ||
+      turn.status === "dispatched" ||
+      turn.status === "streaming"
+    ) {
+      activeWorkerIds.add(turn.threadId);
+    }
+  }
+
   return arena.workerThreadIds.map((threadId, idx) => {
     const thread = threads[threadId];
     const engine = thread?.preferredEngine ?? arena.engines[idx] ?? "claude";
-    const threadTurns = allTurns
-      .filter((turn) => turn.threadId === threadId)
-      .sort(compareTurnsNewestFirst);
-    const latestTurn = threadTurns[0];
-    const hasActiveTurn = threadTurns.some(
-      (turn) =>
-        turn.status === "requested" || turn.status === "dispatched" || turn.status === "streaming",
-    );
+    const latestTurn = latestTurnByWorker.get(threadId);
+    const hasActiveTurn = activeWorkerIds.has(threadId);
     const hasAdoptableWorktree = worktrees ? Boolean(worktrees[threadId]?.branchName) : true;
     return {
       threadId,

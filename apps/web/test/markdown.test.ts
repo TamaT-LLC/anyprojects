@@ -71,4 +71,28 @@ describe("Incremental Zero-Layout-Shift Markdown Parser", () => {
       { type: "text", value: " not [xss](javascript:alert(1))." },
     ]);
   });
+
+  it("handles tail rewrites, sealed-prefix edits, plain-text fast path, and CRLF cleanly", () => {
+    const s1 = parseMarkdownIncremental(undefined, "# Heading\r\n\r\nDraft tail");
+    expect(s1.sealedBlocks).toHaveLength(1);
+    const sealedRef = s1.sealedBlocks[0];
+
+    // Tail rewritten while sealed prefix stays intact -> preserves sealed block reference
+    const s2 = parseMarkdownIncremental(s1, "# Heading\r\n\r\nRewritten");
+    expect(s2.sealedBlocks).toBe(s1.sealedBlocks);
+    expect(s2.sealedBlocks[0]).toBe(sealedRef);
+    expect(s2.tailBlocks).toHaveLength(1);
+    expect(s2.tailBlocks[0]).toMatchObject({ type: "paragraph", text: "Rewritten" });
+
+    // Sealed prefix itself edited -> triggers full re-parse accurately
+    const s3 = parseMarkdownIncremental(s2, "# Updated Heading\r\n\r\nRewritten");
+    expect(s3.sealedBlocks[0]).not.toBe(sealedRef);
+    expect(s3.sealedBlocks[0]).toMatchObject({ type: "heading", text: "Updated Heading" });
+
+    // Plain inline text fast path and empty input
+    expect(parseInlineMarkdown("")).toEqual([]);
+    expect(parseInlineMarkdown("Plain text without formatting")).toEqual([
+      { type: "text", value: "Plain text without formatting" },
+    ]);
+  });
 });

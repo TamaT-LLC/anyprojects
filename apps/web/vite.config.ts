@@ -1,11 +1,107 @@
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, resolve } from "node:path";
 import tailwindcss from "@tailwindcss/vite";
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 import solidPlugin from "vite-plugin-solid";
+
+const LUCIDE_IMPORT_RE = /import\s*\{([^}]+)\}\s*from\s*["']lucide["']\s*;?/g;
+const LUCIDE_REEXPORT_RE = /export\s*\{([^}]+)\}\s*from\s*["'](\.[^"']+)["']\s*;/g;
+
+function buildLucideExportMap(): ReadonlyMap<string, string> {
+  const map = new Map<string, string>();
+  try {
+    const req = createRequire(import.meta.url);
+    const pkgPath = req.resolve("lucide/package.json");
+    const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as {
+      readonly module?: string;
+    };
+    const esmEntry = resolve(dirname(pkgPath), pkg.module ?? "dist/esm/lucide.mjs");
+    const esmDir = dirname(esmEntry);
+    const source = readFileSync(esmEntry, "utf8");
+    for (const match of source.matchAll(LUCIDE_REEXPORT_RE)) {
+      const specifiers = match[1];
+      const relPath = match[2];
+      if (!specifiers || !relPath) continue;
+      const absTarget = resolve(esmDir, relPath);
+      for (const part of specifiers.split(",")) {
+        const trimmed = part.trim();
+        const asMatch = /^default\s+as\s+([A-Za-z_$][\w$]*)$/.exec(trimmed);
+        if (asMatch?.[1]) {
+          map.set(asMatch[1], absTarget);
+        }
+      }
+    }
+  } catch {
+    // Fall back gracefully to standard lucide barrel resolution if package layout changes.
+  }
+  return map;
+}
+
+/**
+ * Rewrites `import { Foo, Bar } from "lucide"` in app source to direct icon ESM files
+ * so Vite/Rollup skips transforming all ~2,200 unused Lucide icon modules during dev & build.
+ */
+function directLucideImports(): Plugin {
+  let exportMap: ReadonlyMap<string, string> | null = null;
+
+  return {
+    name: "anyprojects-direct-lucide-imports",
+    buildStart() {
+      exportMap = buildLucideExportMap();
+    },
+    transform(code, id) {
+      if (
+        !exportMap ||
+        exportMap.size === 0 ||
+        id.includes("node_modules") ||
+        !code.includes("lucide")
+      ) {
+        return null;
+      }
+
+      let changed = false;
+      const next = code.replace(LUCIDE_IMPORT_RE, (fullMatch, rawSpecifiers: string) => {
+        const directLines: string[] = [];
+        const fallbackSpecs: string[] = [];
+
+        for (const entry of rawSpecifiers.split(",")) {
+          const spec = entry.trim();
+          if (!spec) continue;
+          const parts = spec.split(/\s+as\s+/);
+          const imported = parts[0]?.trim();
+          const local = (parts[1] ?? imported)?.trim();
+          if (!imported || !local) {
+            fallbackSpecs.push(spec);
+            continue;
+          }
+          const target = exportMap?.get(imported);
+          if (target) {
+            directLines.push(`import ${local} from ${JSON.stringify(target)};`);
+          } else {
+            fallbackSpecs.push(spec);
+          }
+        }
+
+        if (directLines.length === 0) {
+          return fullMatch;
+        }
+        changed = true;
+        if (fallbackSpecs.length > 0) {
+          directLines.push(`import { ${fallbackSpecs.join(", ")} } from "lucide";`);
+        }
+        return directLines.join("\n");
+      });
+
+      return changed ? { code: next, map: null } : null;
+    },
+  };
+}
 
 export default defineConfig({
   // Electron opens the same bundle from file:///…/web/index.html.
   base: "./",
-  plugins: [tailwindcss(), solidPlugin()],
+  plugins: [tailwindcss(), solidPlugin(), directLucideImports()],
   server: {
     host: "127.0.0.1",
     port: 5173,

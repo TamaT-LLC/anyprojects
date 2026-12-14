@@ -11,10 +11,19 @@ import {
   type TaskStatus,
   type Turn,
 } from "@anyprojects/contracts";
-import { batch, createEffect, createMemo, createSignal, on, onCleanup, Show } from "solid-js";
+import {
+  batch,
+  createEffect,
+  createMemo,
+  createSignal,
+  lazy,
+  on,
+  onCleanup,
+  Show,
+  Suspense,
+} from "solid-js";
 import { ulid } from "ulid";
-import { matchesArenaDraft } from "./arena-review.js";
-import { type ArenaAdoptionStrategy, ArenaSplitView } from "./components/ArenaSplitView.js";
+import { type ArenaAdoptionStrategy, matchesArenaDraft } from "./arena-review.js";
 import {
   type AppliedEngineConfig,
   type ArenaSlashSubmitInput,
@@ -30,7 +39,7 @@ import {
   isPrDraftDirty,
   type PullRequestDraftState,
   shouldClearPrDraftOnAck,
-} from "./components/DiffViewer.js";
+} from "./components/diff-draft.js";
 import {
   type CreateWorkerThreadInput,
   computePendingPermissionCountsForLoadedProject,
@@ -39,7 +48,6 @@ import {
 } from "./components/LeftSidebar.js";
 import { chatDraftKey, type MovableChat, MoveChatDialog } from "./components/MoveChatDialog.js";
 import type { IssueDeviceTokenFormInput } from "./components/RemoteAccessPanel.js";
-import { RemotePairingGate } from "./components/RemotePairingGate.js";
 import type { ChangeRepository } from "./components/RepositoryControls.js";
 import {
   type ProjectSettingsUpdateInput,
@@ -47,6 +55,7 @@ import {
   type RightPaneTab,
   shouldClearSetupScriptDraftOnAck,
 } from "./components/RightInspector.js";
+import { SystemStatusBar } from "./components/SystemStatusBar.js";
 import {
   type AppendContextEntryInput,
   type ArchEditSectionDraftState,
@@ -63,10 +72,9 @@ import {
   shouldClearArchNewSectionDraftOnAck,
   shouldClearContextEntryDraftOnAck,
   shouldClearGoalDraftOnAck,
-} from "./components/SharedContextPanel.js";
-import type { CreateSubscriptionInput } from "./components/SubscriptionsPanel.js";
-import { SystemStatusBar } from "./components/SystemStatusBar.js";
-import type { TaskBoardViewMode } from "./components/TaskBoard.js";
+} from "./components/shared-context-drafts.js";
+import type { CreateSubscriptionInput } from "./components/subscription-meta.js";
+import type { TaskBoardViewMode } from "./components/task-meta.js";
 import { createWorkspacePanels, WorkspaceHeader } from "./components/WorkspaceHeader.js";
 import { type ModelChoice, type ModelHistory, rememberModel } from "./model-options.js";
 import { contextForProject, projectActivity } from "./project-activity.js";
@@ -79,10 +87,27 @@ import { createWorkspaceStore } from "./store.js";
 import {
   loadDesktopModelPreferences,
   loadPersistedUiSession,
+  type PersistedUiSessionState,
   saveDesktopModelPreferences,
   savePersistedUiSession,
 } from "./ui-session-storage.js";
 import { createWorkspaceWsClient, type WorkspaceWsClient } from "./ws-client.js";
+
+const ArenaSplitView = lazy(() =>
+  import("./components/ArenaSplitView.js").then((m) => ({ default: m.ArenaSplitView })),
+);
+const RemotePairingGate = lazy(() =>
+  import("./components/RemotePairingGate.js").then((m) => ({ default: m.RemotePairingGate })),
+);
+
+function areStringSetsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a === b) return true;
+  if (a.size !== b.size) return false;
+  for (const value of a) {
+    if (!b.has(value)) return false;
+  }
+  return true;
+}
 
 export const COORDINATOR_TASK_DISPATCH_TEMPLATE = "Create and dispatch a tracked task to: ";
 
@@ -812,13 +837,50 @@ export function App() {
     }
   });
 
-  // Persist active UI location and unsaved drafts across same-tab reloads
+  // Persist active UI location and unsaved drafts across same-tab reloads.
+  // Coalesce bursty typing/tab updates onto one rAF while flushing synchronously on unload/hide.
+  let pendingPersistState: PersistedUiSessionState | null = null;
+  let persistRafId: number | null = null;
+  const flushPersistedUiSession = () => {
+    if (persistRafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(persistRafId);
+      persistRafId = null;
+    }
+    if (pendingPersistState !== null) {
+      const toSave = pendingPersistState;
+      pendingPersistState = null;
+      savePersistedUiSession(toSave);
+    }
+  };
+  if (typeof window !== "undefined") {
+    const onVisibilityChange = () => {
+      if (typeof document !== "undefined" && document.hidden) {
+        flushPersistedUiSession();
+      }
+    };
+    window.addEventListener("pagehide", flushPersistedUiSession);
+    window.addEventListener("beforeunload", flushPersistedUiSession);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+    onCleanup(() => {
+      window.removeEventListener("pagehide", flushPersistedUiSession);
+      window.removeEventListener("beforeunload", flushPersistedUiSession);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+      flushPersistedUiSession();
+    });
+  } else {
+    onCleanup(flushPersistedUiSession);
+  }
+
   createEffect(() => {
     const restored = restoredSavedSelection();
     const pid = store.state.projectId || (restored ? "" : (initialSession.selectedProjectId ?? ""));
     const tid =
       store.state.selectedThreadId ?? (restored ? null : (initialSession.selectedThreadId ?? null));
-    savePersistedUiSession({
+    const snapshot: PersistedUiSessionState = {
       ...(pid ? { selectedProjectId: pid } : {}),
       ...(tid ? { selectedThreadId: tid } : {}),
       rightTab: rightTab(),
@@ -836,7 +898,18 @@ export function App() {
       setupScriptDraftsByProject: setupScriptDraftsByProject(),
       modelDraftsByKey: modelDraftsByKey(),
       appliedConfigByKey: appliedConfigByKey(),
-    });
+    };
+    if (typeof requestAnimationFrame !== "function") {
+      savePersistedUiSession(snapshot);
+      return;
+    }
+    pendingPersistState = snapshot;
+    if (persistRafId === null) {
+      persistRafId = requestAnimationFrame(() => {
+        persistRafId = null;
+        flushPersistedUiSession();
+      });
+    }
   });
 
   // One path drives both user selection and same-tab restoration. The socket
@@ -1010,21 +1083,41 @@ export function App() {
     if (!tid) {
       return undefined;
     }
-    const threadTurns = Object.values(store.state.turns)
-      .filter((turn) => turn.threadId === tid)
-      .sort((a, b) => b.startedAt - a.startedAt);
-    return threadTurns[0];
-  });
-
-  const pendingMessageIds = createMemo<ReadonlySet<string>>(() => {
-    const set = new Set<string>();
-    for (const entry of Object.values(store.state.pendingCommands)) {
-      if (entry.userMessageId) {
-        set.add(entry.userMessageId);
+    const turns = store.state.turns;
+    const keys = Object.keys(turns);
+    let latest: Turn | undefined;
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i];
+      if (!key) continue;
+      const turn = turns[key];
+      if (!turn || turn.threadId !== tid) {
+        continue;
+      }
+      if (!latest || turn.startedAt > latest.startedAt) {
+        latest = turn;
       }
     }
-    return set;
+    return latest;
   });
+
+  const pendingMessageIds = createMemo(
+    (): ReadonlySet<string> => {
+      const set = new Set<string>();
+      const pending = store.state.pendingCommands;
+      const keys = Object.keys(pending);
+      for (let i = 0; i < keys.length; i += 1) {
+        const key = keys[i];
+        if (!key) continue;
+        const entry = pending[key];
+        if (entry?.userMessageId) {
+          set.add(entry.userMessageId);
+        }
+      }
+      return set;
+    },
+    undefined,
+    { equals: areStringSetsEqual },
+  );
 
   const allPermissions = createMemo(() => {
     const pid = store.state.projectId;
@@ -1984,35 +2077,37 @@ export function App() {
             }
           >
             {(arena) => (
-              <ArenaSplitView
-                repositories={repositories()}
-                arena={arena()}
-                threads={store.state.threads}
-                turns={store.state.turns}
-                diffs={store.state.diffs}
-                diffLoading={store.state.diffLoading}
-                diffError={store.state.diffError}
-                diffReceivedCount={store.state.diffReceivedCount}
-                worktrees={store.state.worktrees}
-                safeMode={store.state.safeMode}
-                lastError={store.state.lastError}
-                isConnected={isConnected()}
-                canManage={store.isCommandAllowed("AdoptArenaWinner")}
-                items={store.state.items}
-                canPreview={wsClient?.canPreview() ?? false}
-                observePreviews={(id, receive) =>
-                  wsClient?.observePreviews(id, receive) ?? (() => {})
-                }
-                wsUrl={wsClient?.wsUrl ?? ""}
-                onOpenInbox={() => openPanel("inspector")}
-                onPreparePreview={preparePreview}
-                onBackToChat={handleBackToChat}
-                onSelectThread={handleSelectThread}
-                onRequestDiff={handleRequestDiffForThread}
-                onAdoptWinner={handleAdoptArenaWinner}
-                onDiscardArena={handleDiscardArena}
-                onDismissError={() => store.clearError()}
-              />
+              <Suspense>
+                <ArenaSplitView
+                  repositories={repositories()}
+                  arena={arena()}
+                  threads={store.state.threads}
+                  turns={store.state.turns}
+                  diffs={store.state.diffs}
+                  diffLoading={store.state.diffLoading}
+                  diffError={store.state.diffError}
+                  diffReceivedCount={store.state.diffReceivedCount}
+                  worktrees={store.state.worktrees}
+                  safeMode={store.state.safeMode}
+                  lastError={store.state.lastError}
+                  isConnected={isConnected()}
+                  canManage={store.isCommandAllowed("AdoptArenaWinner")}
+                  items={store.state.items}
+                  canPreview={wsClient?.canPreview() ?? false}
+                  observePreviews={(id, receive) =>
+                    wsClient?.observePreviews(id, receive) ?? (() => {})
+                  }
+                  wsUrl={wsClient?.wsUrl ?? ""}
+                  onOpenInbox={() => openPanel("inspector")}
+                  onPreparePreview={preparePreview}
+                  onBackToChat={handleBackToChat}
+                  onSelectThread={handleSelectThread}
+                  onRequestDiff={handleRequestDiffForThread}
+                  onAdoptWinner={handleAdoptArenaWinner}
+                  onDiscardArena={handleDiscardArena}
+                  onDismissError={() => store.clearError()}
+                />
+              </Suspense>
             )}
           </Show>
         </main>
@@ -2121,11 +2216,13 @@ export function App() {
 
       <Show when={pendingAuthGate()}>
         {(state) => (
-          <RemotePairingGate
-            authState={state()}
-            hadToken={wsClient?.hasPairingToken() ?? false}
-            onSubmitToken={(token) => wsClient?.authenticateWithPairingToken(token)}
-          />
+          <Suspense>
+            <RemotePairingGate
+              authState={state()}
+              hadToken={wsClient?.hasPairingToken() ?? false}
+              onSubmitToken={(token) => wsClient?.authenticateWithPairingToken(token)}
+            />
+          </Suspense>
         )}
       </Show>
     </div>

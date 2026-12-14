@@ -1,46 +1,60 @@
-import { createMemo, For, Match, Switch } from "solid-js";
+import { createMemo, For, Index, Match, Show, Switch } from "solid-js";
 import {
   type IncrementalParseState,
+  type InlineToken,
   type MarkdownBlock,
   parseInlineMarkdown,
   parseMarkdownIncremental,
 } from "../markdown.js";
 
+function InlineTokenView(props: { token: InlineToken }) {
+  return (
+    <Switch>
+      <Match when={props.token.type === "text" && props.token}>{(t) => <>{t().value}</>}</Match>
+      <Match when={props.token.type === "code" && props.token}>
+        {(t) => (
+          <code class="rounded bg-zinc-800/90 px-1.5 py-0.5 text-[12.5px] text-sky-300 border border-zinc-700/60">
+            {t().value}
+          </code>
+        )}
+      </Match>
+      <Match when={props.token.type === "strong" && props.token}>
+        {(t) => <strong class="font-semibold text-zinc-50">{t().value}</strong>}
+      </Match>
+      <Match when={props.token.type === "em" && props.token}>
+        {(t) => <em class="italic text-zinc-200">{t().value}</em>}
+      </Match>
+      <Match when={props.token.type === "link" && props.token}>
+        {(t) => (
+          <a
+            href={t().href}
+            target="_blank"
+            rel="noopener noreferrer"
+            class="text-sky-400 underline decoration-sky-400/50 underline-offset-2 hover:text-sky-300"
+          >
+            {t().label}
+          </a>
+        )}
+      </Match>
+    </Switch>
+  );
+}
+
 function InlineContent(props: { text: string }) {
   const tokens = createMemo(() => parseInlineMarkdown(props.text));
+  const isPlainSingle = createMemo(() => {
+    const list = tokens();
+    return list.length === 1 && list[0]?.type === "text";
+  });
+  const plainText = () => {
+    const first = tokens()[0];
+    return first?.type === "text" ? first.value : "";
+  };
+
   return (
-    <For each={tokens()}>
-      {(token) => (
-        <Switch>
-          <Match when={token.type === "text" && token}>{(t) => <>{t().value}</>}</Match>
-          <Match when={token.type === "code" && token}>
-            {(t) => (
-              <code class="rounded bg-zinc-800/90 px-1.5 py-0.5 text-[12.5px] text-sky-300 border border-zinc-700/60">
-                {t().value}
-              </code>
-            )}
-          </Match>
-          <Match when={token.type === "strong" && token}>
-            {(t) => <strong class="font-semibold text-zinc-50">{t().value}</strong>}
-          </Match>
-          <Match when={token.type === "em" && token}>
-            {(t) => <em class="italic text-zinc-200">{t().value}</em>}
-          </Match>
-          <Match when={token.type === "link" && token}>
-            {(t) => (
-              <a
-                href={t().href}
-                target="_blank"
-                rel="noopener noreferrer"
-                class="text-sky-400 underline decoration-sky-400/50 underline-offset-2 hover:text-sky-300"
-              >
-                {t().label}
-              </a>
-            )}
-          </Match>
-        </Switch>
-      )}
-    </For>
+    <Show when={!isPlainSingle()} fallback={plainText()}>
+      <Index each={tokens()}>{(token) => <InlineTokenView token={token()} />}</Index>
+    </Show>
   );
 }
 
@@ -87,23 +101,23 @@ function BlockView(props: { block: MarkdownBlock; streaming: boolean }) {
         {(b) =>
           b().ordered ? (
             <ol class="my-1.5 list-decimal space-y-1 pl-5 text-[13.5px] leading-relaxed text-zinc-200">
-              <For each={b().items}>
+              <Index each={b().items}>
                 {(item) => (
                   <li>
-                    <InlineContent text={item} />
+                    <InlineContent text={item()} />
                   </li>
                 )}
-              </For>
+              </Index>
             </ol>
           ) : (
             <ul class="my-1.5 list-disc space-y-1 pl-5 text-[13.5px] leading-relaxed text-zinc-200">
-              <For each={b().items}>
+              <Index each={b().items}>
                 {(item) => (
                   <li>
-                    <InlineContent text={item} />
+                    <InlineContent text={item()} />
                   </li>
                 )}
-              </For>
+              </Index>
             </ul>
           )
         }
@@ -134,21 +148,22 @@ function BlockView(props: { block: MarkdownBlock; streaming: boolean }) {
 
 /**
  * Single zero-layout-shift Markdown renderer used identically during streaming and after completion.
- * Sealed blocks stay stable in their own For list while only the trailing open block updates.
+ * Sealed blocks keep stable references in their own memoized For list while only the trailing
+ * open blocks update in place via Index without tearing down DOM nodes on each streamed chunk.
  */
 export function MarkdownRenderer(props: { text: string; streaming?: boolean }) {
   const parsed = createMemo<IncrementalParseState>((prev) =>
     parseMarkdownIncremental(prev, props.text),
   );
+  const sealedBlocks = createMemo(() => parsed().sealedBlocks);
+  const tailBlocks = createMemo(() => parsed().tailBlocks);
 
   return (
     <div class="ap-markdown min-w-0">
-      <For each={parsed().sealedBlocks}>
-        {(block) => <BlockView block={block} streaming={props.streaming === true} />}
-      </For>
-      <For each={parsed().tailBlocks}>
-        {(block) => <BlockView block={block} streaming={props.streaming === true} />}
-      </For>
+      <For each={sealedBlocks()}>{(block) => <BlockView block={block} streaming={false} />}</For>
+      <Index each={tailBlocks()}>
+        {(block) => <BlockView block={block()} streaming={props.streaming === true} />}
+      </Index>
     </div>
   );
 }

@@ -47,8 +47,44 @@ import {
   countEnabledSubscriptions,
   isUntrustedSubscription,
   SubscriptionSourceBadge,
-} from "./SubscriptionsPanel.js";
+} from "./subscription-meta.js";
 
+export function areTreeItemsVisuallyEqual(
+  a: ProjectTreeThreadItem | undefined,
+  b: ProjectTreeThreadItem | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.id === b.id &&
+    a.projectId === b.projectId &&
+    a.role === b.role &&
+    a.origin === b.origin &&
+    a.title === b.title &&
+    a.preferredEngine === b.preferredEngine &&
+    a.status === b.status &&
+    a.readOnly === b.readOnly &&
+    a.remindAt === b.remindAt &&
+    a.worktreeBranch === b.worktreeBranch &&
+    a.pendingPermissionCount === b.pendingPermissionCount &&
+    a.conflictCount === b.conflictCount &&
+    Boolean(a.thread) === Boolean(b.thread) &&
+    a.thread?.remindNote === b.thread?.remindNote &&
+    a.thread?.repoId === b.thread?.repoId &&
+    a.thread?.revision === b.thread?.revision &&
+    a.thread?.library?.version === b.thread?.library?.version &&
+    a.thread?.library?.status === b.thread?.library?.status
+  );
+}
+
+function areAggregateStatusEqual(a: ProjectAggregateStatus, b: ProjectAggregateStatus): boolean {
+  return (
+    a.workerCount === b.workerCount &&
+    a.runningCount === b.runningCount &&
+    a.pendingPermissionCount === b.pendingPermissionCount &&
+    a.conflictCount === b.conflictCount
+  );
+}
 export function inferProjectNameFromPath(rootPath: string): string {
   const trimmed = rootPath.trim().replace(/[\\/]+$/, "");
   if (!trimmed) {
@@ -779,12 +815,30 @@ export function LeftSidebar(props: LeftSidebarProps) {
   const enabledSubscriptionCount = createMemo(() => countEnabledSubscriptions(subscriptionList()));
   const modeLabel = (): ConnectionModeLabel => props.connectionModeLabel ?? "Local";
 
-  const openArenas = createMemo(() =>
-    props.arenas.filter((arena) => arena.status === "ready" || arena.status === "running"),
-  );
-  const pastArenas = createMemo(() =>
-    props.arenas.filter((arena) => arena.status === "adopted" || arena.status === "discarded"),
-  );
+  const partitionedArenas = createMemo(() => {
+    const open: ArenaGroup[] = [];
+    const past: ArenaGroup[] = [];
+    const openWorkerIds = new Set<string>();
+    for (let i = 0; i < props.arenas.length; i += 1) {
+      const arena = props.arenas[i];
+      if (!arena) continue;
+      if (arena.status === "ready" || arena.status === "running") {
+        open.push(arena);
+        for (let j = 0; j < arena.workerThreadIds.length; j += 1) {
+          const workerId = arena.workerThreadIds[j];
+          if (workerId !== undefined) {
+            openWorkerIds.add(workerId);
+          }
+        }
+      } else if (arena.status === "adopted" || arena.status === "discarded") {
+        past.push(arena);
+      }
+    }
+    return { open, past, openWorkerIds };
+  });
+  const openArenas = () => partitionedArenas().open;
+  const pastArenas = () => partitionedArenas().past;
+  const openArenaWorkerIds = () => partitionedArenas().openWorkerIds;
   const arenaRow = (arena: ArenaGroup) => (
     <button
       type="button"
@@ -810,7 +864,9 @@ export function LeftSidebar(props: LeftSidebarProps) {
   );
 
   const threadRow = (id: string) => {
-    const item = () => treeItemById().get(id);
+    const item = createMemo(() => treeItemById().get(id), undefined, {
+      equals: areTreeItemsVisuallyEqual,
+    });
     const selected = () => !props.selectedArenaId && props.selectedThreadId === id;
     const branch = () => props.worktreesByThread[id]?.branchName ?? item()?.worktreeBranch;
     const status = () => item()?.status ?? "idle";
@@ -1081,15 +1137,26 @@ export function LeftSidebar(props: LeftSidebarProps) {
                 });
                 const activeWorkerIds = createMemo(
                   () => {
-                    const grouped = new Set(openArenas().flatMap((a) => a.workerThreadIds));
-                    return partitioned()
-                      .activeWorkers.filter(
-                        (w) =>
-                          !grouped.has(w.id) ||
-                          props.selectedThreadId === w.id ||
-                          w.pendingPermissionCount,
-                      )
-                      .map((w) => w.id);
+                    const workers = partitioned().activeWorkers;
+                    if (workers.length === 0) {
+                      return [];
+                    }
+                    const grouped = isActive() ? openArenaWorkerIds() : null;
+                    if (!grouped || grouped.size === 0) {
+                      return workers.map((w) => w.id);
+                    }
+                    const selectedId = props.selectedThreadId;
+                    const out: string[] = [];
+                    for (let i = 0; i < workers.length; i += 1) {
+                      const w = workers[i];
+                      if (
+                        w &&
+                        (!grouped.has(w.id) || selectedId === w.id || w.pendingPermissionCount > 0)
+                      ) {
+                        out.push(w.id);
+                      }
+                    }
+                    return out;
                   },
                   undefined,
                   { equals: areStringListsEqual },
@@ -1104,7 +1171,13 @@ export function LeftSidebar(props: LeftSidebarProps) {
                   undefined,
                   { equals: areStringListsEqual },
                 );
-                const stats = createMemo(() => computeProjectAggregateStatus(projectItems()));
+                const stats = createMemo(
+                  () => computeProjectAggregateStatus(projectItems()),
+                  undefined,
+                  {
+                    equals: areAggregateStatusEqual,
+                  },
+                );
                 const archivedOpen = () => archivedOpenByProject()[projectId] === true;
                 const threadDraft = () => getNewThreadDraft(projectId);
                 const loaded = () => projectId === effectiveLoadedProjectId();

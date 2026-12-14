@@ -2,14 +2,31 @@ import {
   ALL_SUBSCRIPTION_SOURCES,
   type GithubPrSubscriptionEvent,
   isValidCronExpression,
-  resolveSubscriptionConfigTrustLevel,
-  resolveSubscriptionTrustLevel,
   type SubscriptionConfig,
   type SubscriptionRecord,
   type SubscriptionSource,
 } from "@anyprojects/contracts";
 import { createMemo, createSignal, For, Match, Show, Switch } from "solid-js";
 import { ConfirmAction } from "./ConfirmationDialog.js";
+import {
+  type CreateSubscriptionInput,
+  countEnabledSubscriptions,
+  formatSubscriptionSourceLabel,
+  isExternalSubscriptionSource,
+  isUntrustedSubscription,
+  SubscriptionSourceBadge,
+  UntrustedBadge,
+} from "./subscription-meta.js";
+
+export {
+  type CreateSubscriptionInput,
+  countEnabledSubscriptions,
+  formatSubscriptionSourceLabel,
+  isExternalSubscriptionSource,
+  isUntrustedSubscription,
+  SubscriptionSourceBadge,
+  UntrustedBadge,
+} from "./subscription-meta.js";
 
 export const GITHUB_PR_EVENT_OPTIONS: readonly {
   readonly value: GithubPrSubscriptionEvent;
@@ -22,6 +39,7 @@ export const GITHUB_PR_EVENT_OPTIONS: readonly {
 
 const REPO_PATTERN = /^[\w.-]+\/[\w.-]+$/;
 const SLACK_CHANNEL_PATTERN = /^[A-Z0-9]{3,}$/;
+const CRON_WHITESPACE_RE = /\s+/;
 
 export interface SubscriptionDraft {
   readonly source: SubscriptionSource;
@@ -50,31 +68,6 @@ export const DEFAULT_SUBSCRIPTION_DRAFT: SubscriptionDraft = {
 export type SubscriptionDraftResult =
   | { readonly ok: true; readonly name: string; readonly config: SubscriptionConfig }
   | { readonly ok: false; readonly error: string };
-
-export function formatSubscriptionSourceLabel(source: SubscriptionSource): string {
-  switch (source) {
-    case "github_pr":
-      return "GitHub PR";
-    case "github_ci":
-      return "GitHub CI";
-    case "slack":
-      return "Slack";
-    case "cron":
-      return "Cron";
-  }
-}
-
-/** External sources always resolve to `untrusted` (contracts single source of truth). */
-export function isExternalSubscriptionSource(source: SubscriptionSource): boolean {
-  return resolveSubscriptionTrustLevel(source) === "untrusted";
-}
-
-export function isUntrustedSubscription(record: Pick<SubscriptionRecord, "trustLevel" | "config">) {
-  return (
-    record.trustLevel === "untrusted" ||
-    resolveSubscriptionConfigTrustLevel(record.config) === "untrusted"
-  );
-}
 
 function defaultSubscriptionName(draft: SubscriptionDraft): string {
   switch (draft.source) {
@@ -126,7 +119,7 @@ export function buildSubscriptionConfigFromDraft(
       break;
     }
     case "cron": {
-      const schedule = draft.schedule.trim().split(/\s+/).join(" ");
+      const schedule = draft.schedule.trim().split(CRON_WHITESPACE_RE).join(" ");
       if (!isValidCronExpression(schedule)) {
         return {
           ok: false,
@@ -163,52 +156,6 @@ export function formatSubscriptionTimestamp(ms: number | null): string {
     return "never";
   }
   return new Date(ms).toLocaleString();
-}
-
-export function countEnabledSubscriptions(records: readonly SubscriptionRecord[]): number {
-  return records.filter((record) => record.enabled).length;
-}
-
-function sourceBadgeClass(source: SubscriptionSource): string {
-  switch (source) {
-    case "github_pr":
-      return "border-violet-500/40 bg-violet-500/15 text-violet-200";
-    case "github_ci":
-      return "border-sky-500/40 bg-sky-500/15 text-sky-200";
-    case "slack":
-      return "border-fuchsia-500/40 bg-fuchsia-500/15 text-fuchsia-200";
-    case "cron":
-      return "border-emerald-500/40 bg-emerald-500/15 text-emerald-200";
-  }
-}
-
-export function SubscriptionSourceBadge(props: { readonly source: SubscriptionSource }) {
-  return (
-    <span
-      data-subscription-source={props.source}
-      class={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase ${sourceBadgeClass(props.source)}`}
-    >
-      {formatSubscriptionSourceLabel(props.source)}
-    </span>
-  );
-}
-
-export function UntrustedBadge(props: { readonly title?: string }) {
-  return (
-    <span
-      data-untrusted-badge="true"
-      title={props.title ?? "External source: every triggered action requires human approval"}
-      class="shrink-0 rounded border border-rose-500/50 bg-rose-500/20 px-1.5 py-0.5 font-mono text-[9.5px] font-bold uppercase tracking-wide text-rose-200"
-    >
-      UNTRUSTED
-    </span>
-  );
-}
-
-export interface CreateSubscriptionInput {
-  readonly name: string;
-  readonly config: SubscriptionConfig;
-  readonly enabled: boolean;
 }
 
 export interface SubscriptionsPanelProps {

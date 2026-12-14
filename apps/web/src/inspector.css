@@ -80,6 +80,7 @@
   background: var(--canvas);
   border: 1px solid var(--line);
   color: #e7e7eb;
+  contain: layout style;
 }
 .ap-permission[data-permission-trust="untrusted"] {
   border-color: #ffa88e65;
@@ -213,4 +214,7 @@
 }
 .ap-permission div.grid button:hover:enabled {
   border-color: currentColor;
+}
+.ap-inspector :is([data-task-id], [data-proposal-id]) {
+  contain: layout style;
 }

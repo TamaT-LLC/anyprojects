@@ -19,7 +19,21 @@ import {
 } from "../project-activity.js";
 import { Icon } from "./Icon.js";
 import type { RightPaneTab } from "./RightInspector.js";
-import { TASK_STATUS_META } from "./TaskBoard.js";
+import { TASK_STATUS_META } from "./task-meta.js";
+
+function countCompletedWorkers(
+  workerThreadIds: readonly string[],
+  byId: ReadonlyMap<string, { readonly status: string }>,
+): number {
+  let count = 0;
+  for (let i = 0; i < workerThreadIds.length; i += 1) {
+    const id = workerThreadIds[i];
+    if (id !== undefined && byId.get(id)?.status === "completed") {
+      count += 1;
+    }
+  }
+  return count;
+}
 
 export interface ProjectActions {
   activity: ProjectActivity;
@@ -195,7 +209,7 @@ export function WorkSummary(props: ProjectActions & { next: ProjectAction }) {
               <Icon name={GitCompare} size={16} />
               <span class="min-w-0 flex-1 truncate text-left">{arena.title}</span>
               {arena.status === "running"
-                ? `${arena.workerThreadIds.filter((id) => work().byId.get(id)?.status === "completed").length} of ${arena.workerThreadIds.length} ready`
+                ? `${countCompletedWorkers(arena.workerThreadIds, work().byId)} of ${arena.workerThreadIds.length} ready`
                 : `Compare ${arena.workerThreadIds.length} versions`}
               <Icon name={ArrowUpRight} size={14} />
             </button>

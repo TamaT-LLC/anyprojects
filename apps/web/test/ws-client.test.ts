@@ -849,6 +849,139 @@ describe("WorkspaceWsClient", () => {
 
     client.dispose();
   });
+
+  it("coalesces contiguous stream frames per animation frame and flushes synchronously before durable deltas", () => {
+    const rafQueue: Array<() => void> = [];
+    const origRaf = globalThis.requestAnimationFrame;
+    const origCancelRaf = globalThis.cancelAnimationFrame;
+    (globalThis as Record<string, unknown>).requestAnimationFrame = (cb: () => void) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    };
+    (globalThis as Record<string, unknown>).cancelAnimationFrame = () => {};
+
+    try {
+      const sockets: MockWebSocket[] = [];
+      const requestBodyCalls: string[] = [];
+      let resubscribeCalls = 0;
+      const store = createWorkspaceStore({
+        resubscribe: () => {
+          resubscribeCalls += 1;
+        },
+        requestBody: (mid) => {
+          requestBodyCalls.push(mid);
+        },
+      });
+      const applyFrameSpy = vi.spyOn(store, "applyFrame");
+
+      const client = createWorkspaceWsClient({
+        store,
+        url: "ws://127.0.0.1:43120/ws",
+        initialProjectId: "proj-1",
+        batchStreams: true,
+        createSocket: (url) => {
+          const ws = new MockWebSocket(url);
+          sockets.push(ws);
+          return ws;
+        },
+      });
+
+      const ws = sockets[0];
+      if (!ws) throw new Error("Expected initial socket");
+      ws.simulateOpen();
+      ws.simulateMessage({
+        t: "snapshot",
+        epoch: "ep-stream",
+        seq: 1,
+        state: {
+          projectId: "proj-1",
+          projects: {},
+          repositories: {},
+          threads: {},
+          turns: {},
+          permissions: {},
+          timeline: { "t-1": ["m-1"] },
+          items: {
+            "m-1": {
+              kind: "message",
+              id: "m-1",
+              threadId: "t-1",
+              turnId: "turn-1",
+              role: "assistant",
+              status: "streaming",
+              text: "",
+            },
+          },
+        },
+      });
+
+      // Burst of 3 contiguous stream chunks should coalesce into 1 rAF flush
+      applyFrameSpy.mockClear();
+      ws.simulateMessage({ t: "stream", mid: "m-1", off: 0, text: "Hello " });
+      ws.simulateMessage({ t: "stream", mid: "m-1", off: 6, text: "fast " });
+      ws.simulateMessage({ t: "stream", mid: "m-1", off: 11, text: "world" });
+      expect(applyFrameSpy).not.toHaveBeenCalled();
+      expect(rafQueue).toHaveLength(1);
+
+      // Flush rAF: store.applyFrame is called once with combined payload
+      rafQueue.shift()?.();
+      expect(applyFrameSpy).toHaveBeenCalledTimes(1);
+      expect(applyFrameSpy).toHaveBeenCalledWith({
+        t: "stream",
+        mid: "m-1",
+        off: 0,
+        text: "Hello fast world",
+      });
+      const item1 = store.state.items["m-1"];
+      expect(item1?.kind === "message" ? item1.text : "").toBe("Hello fast world");
+
+      // Another burst followed immediately by durable message.completed before rAF fires:
+      // must flush pending stream frames BEFORE applying message.completed so length matches (Zero-Flicker).
+      ws.simulateMessage({ t: "stream", mid: "m-1", off: 16, text: "!" });
+      ws.simulateMessage({
+        t: "delta",
+        prevSeq: 1,
+        seq: 2,
+        ops: [{ op: "message.completed", id: "m-1", len: 17 }],
+      });
+
+      const completedItem = store.state.items["m-1"];
+      expect(completedItem?.kind === "message" ? completedItem.text : "").toBe("Hello fast world!");
+      expect(completedItem?.kind === "message" ? completedItem.status : "").toBe("complete");
+      expect(requestBodyCalls).toEqual([]);
+
+      // Gap stream frame (non-contiguous offset) flushes buffered frames and triggers gap recovery immediately
+      ws.simulateMessage({
+        t: "delta",
+        prevSeq: 2,
+        seq: 3,
+        ops: [
+          {
+            op: "message.started",
+            item: {
+              kind: "message",
+              id: "m-2",
+              threadId: "t-1",
+              turnId: "turn-2",
+              role: "assistant",
+              status: "streaming",
+              text: "",
+            },
+          },
+        ],
+      });
+      ws.simulateMessage({ t: "stream", mid: "m-2", off: 0, text: "ab" });
+      ws.simulateMessage({ t: "stream", mid: "m-2", off: 10, text: "z" });
+      const item2 = store.state.items["m-2"];
+      expect(item2?.kind === "message" ? item2.text : "").toBe("ab");
+      expect(resubscribeCalls).toBe(1);
+
+      client.dispose();
+    } finally {
+      (globalThis as Record<string, unknown>).requestAnimationFrame = origRaf;
+      (globalThis as Record<string, unknown>).cancelAnimationFrame = origCancelRaf;
+    }
+  });
 });
 
 describe("Ephemeral Arena previews", () => {
