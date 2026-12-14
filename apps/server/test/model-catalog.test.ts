@@ -82,6 +82,13 @@ describe("モデル一覧の取得", () => {
       });
       expect(live.codex?.models[0]?.efforts).toEqual(["low"]);
     }
+    const switched = withSessionModels(base, {
+      engine: "codex",
+      currentModel: "old",
+      models: null,
+      efforts: [{ value: "low" }],
+    });
+    expect(switched.codex?.models.map((item) => item.efforts)).toEqual([["high"], ["low"]]);
     expect(base.codex.models[0]?.label).toBe("One");
     expect(withSessionModels(base, { engine: "codex", models: null, efforts: undefined })).toBe(
       base,

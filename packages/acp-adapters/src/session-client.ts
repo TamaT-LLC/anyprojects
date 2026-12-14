@@ -942,6 +942,7 @@ export class AcpSessionClient {
     this.sessionId = sessionId;
     this.toolMetadata.clear();
     this.sessionModels = rawResult["models"];
+    this.sessionConfigOptions = [];
     this.captureConfigOptions(rawResult["configOptions"]);
 
     return {
@@ -992,6 +993,7 @@ export class AcpSessionClient {
       const effectiveSessionId = returnedSessionId ?? params.sessionId;
       this.sessionId = effectiveSessionId;
       this.sessionModels = rawResult["models"];
+      this.sessionConfigOptions = [];
       this.captureConfigOptions(rawResult["configOptions"]);
       return {
         sessionId: effectiveSessionId,
@@ -1100,6 +1102,13 @@ export class AcpSessionClient {
 
     const timeoutMs = options?.timeoutMs ?? this.defaultRequestTimeoutMs;
     const modelConfigId = this.resolveConfigOptionId("model", ["model"]) ?? "model";
+    const recordModel = () => {
+      if (targetSessionId !== this.sessionId) return;
+      this.sessionModels = { ...asRecord(this.sessionModels), currentModelId: trimmedModel };
+      this.sessionConfigOptions = this.sessionConfigOptions.map((option) =>
+        option["id"] === modelConfigId ? { ...option, currentValue: trimmedModel } : option,
+      );
+    };
 
     try {
       const raw = await this.sendRequest(
@@ -1111,8 +1120,9 @@ export class AcpSessionClient {
         },
         { timeoutMs },
       );
+      recordModel();
       const rawResult = asRecord(raw);
-      if (rawResult["configOptions"] !== undefined) {
+      if (targetSessionId === this.sessionId && rawResult["configOptions"] !== undefined) {
         this.captureConfigOptions(rawResult["configOptions"]);
       }
       return {
@@ -1140,6 +1150,7 @@ export class AcpSessionClient {
         },
         { timeoutMs },
       );
+      recordModel();
       return {
         applied: true,
         requiresRespawn: false,
