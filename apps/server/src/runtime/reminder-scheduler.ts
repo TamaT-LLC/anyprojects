@@ -1,3 +1,4 @@
+import { CHAT_SCOPE } from "@anyprojects/contracts";
 import { ulid } from "ulid";
 import { isTurnActive } from "../orchestrator/state-machine.js";
 import type { CommandQueue } from "./command-queue.js";
@@ -164,8 +165,8 @@ export class ReminderScheduler {
         }
       }
 
-      const defaultProjectId = Object.keys(state.projects)[0];
-      if (defaultProjectId && !this.closed) {
+      const defaultProjectId = Object.keys(state.projects)[0] ?? CHAT_SCOPE;
+      if (!this.closed) {
         for (const circuit of Object.values(state.engineCircuits)) {
           if (this.closed) {
             break;

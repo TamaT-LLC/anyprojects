@@ -2,24 +2,31 @@
 
 ## Sub-features
 
-- The project name and goal link sit above Main chat. Use `main[data-thread-id]` to identify the live thread.
-- 初回の **New project** は名前のみで作成でき、**Open local repository** からは Git 付きで開始できる。作成後の例文は **Message** 欄に下書きとして入る。目標を保存すると **Plan this goal** で並列作業への分解を依頼できる。
+- 初回と **New chat** では `main [data-welcome="true"] textarea[aria-label="Message"]` に入力できる。最初の送信で履歴が作成される。選択中の会話を `main[data-thread-id]` で識別する。
+- **New project** は名前のみで作成できる。**Local repository path** も指定すると Git 付きで開始できる。作成後の例文は **Message** 欄に下書きとして入る。目標を保存すると **Plan this goal** で並列作業への分解を依頼できる。
 - Every message has `data-message-id`, `data-message-role` and `data-message-status`. Consecutive completed tools in the same turn share a single expandable row. Failed, running and cancelled tools stay separate. **Stop Turn** is available during active turns with sufficient scope.
 - **Project progress** groups tracked work and independent workers. Select a task to open its thread, **Changes** to review it in place, or **Compare** for an Arena. Chat shows up to two active comparisons, counting the action above the composer. **View all … comparisons in Tasks** opens the full queue.
 - **Inbox** counts outstanding human decisions for this project independently of the coordinator's machine queue. The main composer suggests one action at a time. The priority order is approval, usage limit, input, comparison, task review, and proposed updates.
 
 ## How to get to it
 
-1. Open `/`. The harness initially selects the coordinator. Use **Toggle projects** if the navigation is hidden.
+1. 初回は `/` で未所属の下書きを開く。サイドバーを開くには **Toggle projects** を押す。
 2. Enter text in **Message**. Shift+Enter adds a newline. Enter sends after IME composition ends.
 3. Scroll up while streaming. The timeline holds the reading position until **Latest** or scrolling to the bottom resumes following.
-4. Draft another message, open a worker diff from progress and switch the target in **Review changes in**. Verify the draft and `main[data-thread-id]` stay unchanged.
+4. **Add to project** → 既存の Project → **Add chat** を選ぶ。履歴を確認し、**Open Coordinator** で管理用の会話へ移る。下書きを入力し、進捗から変更を開いて **Review changes in** を切り替えても下書きと `main[data-thread-id]` が変わらないことを確認する。
 5. Use **New worker** under Workers and add a thread. The worker count matches the rows in `section[aria-label="Workers"]` and the new conversation receives focus.
 6. Switch projects and reload in the same tab. Check that the saved selection and draft return and subscriptions settle. A stale snapshot cannot switch back to the previous project.
 
+## チャットの移動確認
+
+1. 未所属で送信し、返信完了後に **Add to project** → **New project** を選ぶ。先頭行から提案された名前を編集し、**Create & move** で作成する。
+2. プロジェクトの **New chat in …** で別のチャットを作り、**Move chat** → **Remove from project** → **Remove** を選ぶ。別の端末で開いていた場合も表示が重複しないことを確認する。
+3. サイドバーの `[data-chat-item="true"]` を既存のプロジェクトにドロップする。再読み込み後も同じ会話・選択・履歴が残る。実サーバーへのローカル接続では **Inbox → Chat files** に同じフォルダが表示される。
+4. Bombadil は `exercisesUnfiledChat` と `exercisesAddChatToProject` で発話と応答のある未所属・所属済みチャットを探索する。`chatsAreUniqueAndSeparateFromWorkers` で重複と Worker 欄への混入を検査する。
+
 ## リポジトリの接続確認
 
-1. **New project** で名前だけを入力し、Main chat と Git なしの Worker が使えることを確認する。
+1. **New project** で名前だけを入力し、Coordinator と Git なしの Worker が使えることを確認する。
 2. **Settings** の `section[aria-label="Repositories"]` で **Connect repository** から2件接続する。**Make primary** を選び、既定表示が1件だけであることを確認する。
 3. **New worker** の **Worker target** で既定以外を指定する。**Workspace · No Git** を選んだ別の Worker には Git 差分と PR 操作を表示しない。
 4. 対象を **Disconnect** して確認ダイアログで確定する。その Worker は送信できず、元のパスの同じチェックアウトを再接続すると送信できる。別のクローンへの差し替えや識別情報のない旧接続では元の Worker を再開しない。既存の Workspace の Worker には影響しない。

@@ -268,6 +268,33 @@ describe("Workspace SolidJS Store Sync Invariants", () => {
     expect((store.state.items["m-mismatch"] as MessageItem).text).toBe("Partial + repaired!!");
   });
 
+  it("同じ接続で下書きを維持し、所属変更で消えたスレッドの仮表示を残さない", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const snapshot = (seq: number, state = makeSnapshot()) =>
+      store.onSnapshot({ t: "snapshot", epoch: "same", seq, state });
+    snapshot(1);
+    store.newChat("proj-1");
+    const version = store.getSelectionVersion();
+    snapshot(2);
+    expect(store.getSelectionVersion()).toBe(version);
+    expect(store.state.composingChat).toBe(true);
+    expect(store.state.selectedThreadId).toBeNull();
+    store.selectThread("thread-coord");
+    expect(store.getSelectionVersion()).not.toBe(version);
+    store.addOptimisticUserMessage({
+      commandId: "cmd",
+      threadId: "thread-coord",
+      turnId: "turn",
+      userMessageId: "pending",
+      text: "draft",
+    });
+    snapshot(3);
+    expect(store.state.items.pending).toBeDefined();
+    snapshot(4, makeSnapshot({ threads: {}, timeline: {} }));
+    expect(store.state.items.pending).toBeUndefined();
+    expect(store.state.timeline["thread-coord"]).toBeUndefined();
+  });
+
   it("merges optimistic client ULID user messages atomically on delta/ack and rolls back on command.error", () => {
     const store = createWorkspaceStore({
       resubscribe: vi.fn(),

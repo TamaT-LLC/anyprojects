@@ -837,6 +837,31 @@ export class WsGateway {
       }
     }
 
+    if (result.command.type === "MoveChat") {
+      // 片側だけの差分からは既存の会話を構成できない。両側の購読を同じコミットで更新する。
+      for (const id of new Set(result.events.map((event) => event.projectId))) {
+        this.deltaHistory.delete(id);
+        this.lastSeqByProject.set(id, this.mainDb.readLatestSeq(id));
+        for (const client of this.clients.values()) {
+          if (
+            !client.subscribed ||
+            client.projectId !== id ||
+            client.ws.readyState !== WebSocket.OPEN ||
+            !this.isClientStillAuthorized(client)
+          )
+            continue;
+          this.handleSubscribe(client, {
+            t: "subscribe",
+            projectId: id,
+            liveThreads: [...client.liveThreads].filter(
+              (tid) => result.state.threads[tid]?.projectId === id,
+            ),
+          });
+        }
+      }
+      opsByProject.clear();
+    }
+
     const singleProjectSameCommand = opsByProject.size === 1 && opsByProject.has(defaultProjectId);
     const firstCommitSeq = Math.max(1, result.seq - Math.max(0, result.events.length - 1));
 
@@ -1430,7 +1455,10 @@ export class WsGateway {
     const state: WorkspaceProjectionSnapshot = {
       ...snap.state,
       ...(isLocal && this.mainDb.dbPath && this.mainDb.dbPath !== ":memory:"
-        ? { localProjectsPath: resolve(dirname(this.mainDb.dbPath), "projects") }
+        ? {
+            localProjectsPath: resolve(dirname(this.mainDb.dbPath), "projects"),
+            localChatsPath: resolve(dirname(this.mainDb.dbPath), "chats"),
+          }
         : {}),
       // Paired device management is local-only; remote clients never see other devices.
       ...(isLocal && extras.pairedDevices !== undefined

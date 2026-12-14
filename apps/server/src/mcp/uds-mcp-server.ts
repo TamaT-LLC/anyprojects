@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { chmod, lstat, mkdir, rm } from "node:fs/promises";
 import { createServer as createNetServer, type Server as NetServer, type Socket } from "node:net";
 import {
+  CHAT_SCOPE,
   type EngineId,
   type InboxNotificationPointer,
   inferModelFamily,
@@ -413,7 +414,15 @@ export class UdsMcpServer {
    */
   async handleRequest(req: McpUdsRequest): Promise<McpUdsResponse> {
     const grant = typeof req.token === "string" ? this.tokens.get(req.token) : undefined;
-    if (!grant) {
+    const chat =
+      grant?.role === "chat" ? this.commandQueue.getState().threads[grant.threadId] : undefined;
+    if (
+      !grant ||
+      (grant.role === "chat" &&
+        (chat?.role !== "chat" ||
+          chat.projectId !== grant.projectId ||
+          grant.projectId === CHAT_SCOPE))
+    ) {
       return {
         id: req.id,
         error: {
@@ -1662,6 +1671,8 @@ export class UdsMcpServer {
     grant: CapabilityTokenGrant,
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
+    if (grant.role !== "coordinator")
+      throw new OrchestratorError("FORBIDDEN", "Only the coordinator can change shared context");
     const docName = requireNonEmptyString(args, "docName") as SharedContextEntryDocName;
     if (!VALID_ENTRY_DOCS.has(docName)) {
       throw new Error(`Invalid docName "${docName}": expected "decisions" or "discoveries"`);
@@ -1697,6 +1708,8 @@ export class UdsMcpServer {
     grant: CapabilityTokenGrant,
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
+    if (grant.role !== "coordinator")
+      throw new OrchestratorError("FORBIDDEN", "Only the coordinator can change shared context");
     const docName = requireNonEmptyString(args, "docName");
     if (docName !== "goal" && docName !== "architecture") {
       throw new Error(`Invalid docName "${docName}": expected "architecture"`);
@@ -1736,6 +1749,8 @@ export class UdsMcpServer {
     grant: CapabilityTokenGrant,
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
+    if (grant.role !== "coordinator")
+      throw new OrchestratorError("FORBIDDEN", "Only the coordinator can change shared context");
     const proposalId = requireNonEmptyString(args, "proposalId");
     const decision = requireNonEmptyString(args, "decision");
     if (decision !== "accept" && decision !== "reject") {

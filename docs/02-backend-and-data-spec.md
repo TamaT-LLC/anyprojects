@@ -76,6 +76,13 @@ Node.js でラッパーを書くと1プロセスあたり数十 MB のオーバ�
 
 ### 3.1 `main.db`（イベントログ・Outbox・Projections）
 
+#### Chat の所属と移行
+
+- 単独の会話は `threads.role = 'chat'`、`project_id IS NULL` で保存する。イベントと購読では予約値 `@chats` を使い、対応する Project 行は作らない。Chat の `repoId` は常に `null`。専用フォルダは初回利用時に `<dataDir>/chats/<threadId>/workspace` に作成し、所属変更時に移動させない。
+- `StartChat` は `ThreadCreated` と最初の通常ターン、発話、Outbox、コマンドの受領記録を同じトランザクションに保存する。プロンプト配送は従来どおり最大1回。
+- `MoveChat` は移動元とリビジョン、実行状態を検証する。新規作成が必要なら `ProjectCreated` を先に記録し、移動元の `ChatLeft` と移動先の `ChatMoved` を一緒に確定する。スレッド ID と過去のイベントは保持する。所属変更を含む全体の再構築では全購読先のイベントを `seq` 順に再生する。移動時に旧セッションを失効させ、Project を離れるときは次のタイムライン番号を `chat_context_start` として保存する。
+- 旧 DB では起動時のロック取得と中断処理後に `threads` を再構築し、外部キーを検証してから確定する。履歴のある旧 Coordinator は `MainChatMigrated` で同じ ID の Chat に移行する。管理用の Coordinator を作成し、Inbox、作業ツリー、脇道タスク、予約済みの起動先を引き継ぐ。既存の分岐は元の会話 ID と履歴の上限を保持する。空の Coordinator はそのまま残す。旧 Project の作業ファイルやリポジトリをチャットの専用フォルダへ複製しない。
+
 #### Project とリポジトリの対応
 
 - `ProjectCreated` は最初の接続を含む従来の v1 と `repository = null` の v2 を受け付ける。`RepositoryAttached`、`RepositoryDetached`、`PrimaryRepositoryChanged` は接続先、変更後の既定 ID、作業先を切り替える Coordinator の ID を保存する。
@@ -160,10 +167,10 @@ CREATE TABLE project_repositories (
 -- 3. Threads, Worktrees, Engine Sessions & Turns
 CREATE TABLE threads (
   id TEXT PRIMARY KEY,
-  project_id TEXT NOT NULL REFERENCES projects(id),
+  project_id TEXT REFERENCES projects(id),
+  chat_context_start INTEGER NOT NULL DEFAULT 0,
   repo_id TEXT REFERENCES project_repositories(id),
-  requires_worktree INTEGER NOT NULL DEFAULT 0,
-  role TEXT NOT NULL CHECK (role IN ('coordinator', 'worker')),
+  role TEXT NOT NULL CHECK (role IN ('coordinator', 'worker', 'chat')),
   origin TEXT NOT NULL CHECK (origin IN ('primary', 'spawned', 'btw', 'fork', 'arena')),
   arena_group_id TEXT,
   parent_thread_id TEXT,
@@ -177,6 +184,7 @@ CREATE TABLE threads (
     'reminded', 'needs_input', 'blocked', 'completed', 'failed', 'archived'
   )),
   read_only INTEGER NOT NULL DEFAULT 0,
+  requires_worktree INTEGER NOT NULL DEFAULT 0,
   requires_detached_worktree INTEGER NOT NULL DEFAULT 0,
   routing_json TEXT,
   used_families_json TEXT,
@@ -189,7 +197,8 @@ CREATE TABLE threads (
   conflict_thread_ids_json TEXT NOT NULL DEFAULT '[]',
   revision INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  CHECK (role = 'chat' OR project_id IS NOT NULL)
 );
 
 CREATE TABLE thread_worktrees (

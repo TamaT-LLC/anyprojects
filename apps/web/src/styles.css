@@ -307,6 +307,34 @@
 .ap-thread-row > [data-thread-item] {
   flex: 1;
 }
+.ap-unfiled {
+  margin-bottom: 14px;
+}
+.ap-new-chat {
+  background: #8dc5ff12;
+  color: #d8edff;
+  border: 1px solid #a3d1ff1f;
+  margin-bottom: 10px;
+  font-weight: 550;
+  min-height: 39px;
+}
+.ap-new-chat svg,
+.ap-header .ap-move-trigger {
+  color: var(--blue);
+}
+.ap-header .ap-move-trigger {
+  display: inline-flex;
+}
+.ap-sidebar [data-drop-target="true"] {
+  border-radius: 10px;
+  outline: 1px solid var(--blue);
+  background: #89baff12;
+}
+@media (hover: hover) {
+  .ap-thread-row:not(:hover, :focus-within, :has([aria-current])) .ap-chat-menu {
+    opacity: 0;
+  }
+}
 .ap-subscriptions {
   border-top: 1px solid var(--line);
   margin-top: 18px;
@@ -664,8 +692,38 @@
   padding: 12px 40px 12px 14px;
   font-size: 13px;
 }
+.ap-destinations {
+  overflow-y: auto;
+  max-height: 32dvh;
+  display: grid;
+  gap: 4px;
+  margin-bottom: 14px;
+}
+.ap-destinations button {
+  min-width: 0;
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  text-align: left;
+  padding: 10px;
+  border-radius: 8px;
+  color: #c6c9d0;
+}
 .ap-queue button + button {
   border-top: 1px solid var(--line);
+}
+.ap-destinations button:hover {
+  background: #ffffff0d;
+}
+.ap-destinations button[aria-pressed="true"] {
+  color: #cbe5ff;
+  background: #89baff1a;
+}
+.ap-move-chat .ap-primary {
+  margin: 0;
+}
+.ap-move-chat label {
+  font-size: 13px;
 }
 .ap-queue button:hover {
   color: var(--blue);
@@ -721,6 +779,7 @@
   }
 }
 @container workspace (max-width: 540px) {
+  .ap-header[data-chat="true"] .ap-inbox > span,
   .ap-shortcut,
   .ap-config {
     display: none;

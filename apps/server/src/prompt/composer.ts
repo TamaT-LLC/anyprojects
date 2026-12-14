@@ -28,7 +28,12 @@ export function buildRoleContract(
   contractVersion: number,
   workspace = false,
 ): string {
-  const body = role === "coordinator" ? ROLE_CONTRACT_COORDINATOR_BODY : workerContract(workspace);
+  const body =
+    role === "chat"
+      ? "You are the user's chat assistant. Answer directly. Create and edit files only in this chat's private workspace. Use project tools only when available, for read-only context. Project coordination belongs to the Coordinator. Do not call finish or checkpoint."
+      : role === "coordinator"
+        ? ROLE_CONTRACT_COORDINATOR_BODY
+        : workerContract(workspace);
   return `[Role Contract v${contractVersion}] ${body}`;
 }
 

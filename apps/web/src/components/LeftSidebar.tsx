@@ -1,6 +1,7 @@
 import {
   ALL_ENGINE_IDS,
   type ArenaGroup,
+  CHAT_SCOPE,
   type EngineId,
   type Project,
   type ProjectRepository,
@@ -14,6 +15,7 @@ import {
   Blocks,
   ChevronDown,
   Clock3,
+  Ellipsis,
   Folder,
   FolderOpen,
   GitCompare,
@@ -23,6 +25,7 @@ import {
   Plus,
   Radio,
   Settings2,
+  SquarePen,
   TriangleAlert,
   X,
 } from "lucide";
@@ -32,6 +35,7 @@ import type { ConnectionModeLabel } from "../remote-auth.js";
 import type { ConnectionStatus } from "../ws-client.js";
 import { ENGINE_META, ThreadStatusDot } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
+import { chatMoveBlockedReason, type MovableChat } from "./MoveChatDialog.js";
 import { RepositorySelect, repositoryName, threadTarget } from "./RepositoryControls.js";
 import type { RightPaneTab } from "./RightInspector.js";
 import {
@@ -109,16 +113,22 @@ export interface ProjectAggregateStatus {
 
 export function partitionProjectTreeThreads(items: readonly ProjectTreeThreadItem[]): {
   readonly coordinators: readonly ProjectTreeThreadItem[];
+  readonly chats: readonly ProjectTreeThreadItem[];
   readonly activeWorkers: readonly ProjectTreeThreadItem[];
   readonly remindedWorkers: readonly ProjectTreeThreadItem[];
   readonly archivedWorkers: readonly ProjectTreeThreadItem[];
 } {
   const coordinators: ProjectTreeThreadItem[] = [];
+  const chats: ProjectTreeThreadItem[] = [];
   const activeWorkers: ProjectTreeThreadItem[] = [];
   const remindedWorkers: ProjectTreeThreadItem[] = [];
   const archivedWorkers: ProjectTreeThreadItem[] = [];
 
   for (const item of items) {
+    if (item.role === "chat") {
+      chats.push(item);
+      continue;
+    }
     if (item.role === "coordinator") {
       coordinators.push(item);
       continue;
@@ -138,7 +148,9 @@ export function partitionProjectTreeThreads(items: readonly ProjectTreeThreadIte
       a.id.localeCompare(b.id),
   );
 
-  return { coordinators, activeWorkers, remindedWorkers, archivedWorkers };
+  const updated = (item: ProjectTreeThreadItem) => item.thread?.updatedAt ?? item.createdAt;
+  chats.sort((a, b) => updated(b) - updated(a) || b.id.localeCompare(a.id));
+  return { coordinators, chats, activeWorkers, remindedWorkers, archivedWorkers };
 }
 
 export function computePendingPermissionCountsForLoadedProject(
@@ -460,6 +472,9 @@ export function buildWorkerThreadInput(
 }
 
 export interface LeftSidebarProps {
+  readonly onNewChat: (projectId?: string) => void;
+  readonly onMoveChat: (source: MovableChat, target?: string) => void;
+  readonly movingChat: boolean;
   readonly repositories: readonly ProjectRepository[];
   readonly startWithRepository: boolean;
   readonly connectionStatus: ConnectionStatus;
@@ -635,6 +650,43 @@ export function LeftSidebar(props: LeftSidebarProps) {
     return map;
   });
 
+  const unfiled = createMemo(
+    () => partitionProjectTreeThreads(treeByProject()[CHAT_SCOPE] ?? []).chats.map((c) => c.id),
+    undefined,
+    { equals: areStringListsEqual },
+  );
+  const [dragging, setDragging] = createSignal<MovableChat>();
+  const [dropTarget, setDropTarget] = createSignal<string>();
+  const clearDrag = () => {
+    setDragging(undefined);
+    setDropTarget(undefined);
+  };
+  const dropZone = (id: string) => ({
+    onDragOver: (ev: DragEvent) => {
+      const source = dragging();
+      if (!source || source.projectId === id) return;
+      ev.preventDefault();
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = "move";
+      setDropTarget(id);
+    },
+    onDragLeave: (ev: DragEvent) => {
+      if (
+        ev.currentTarget instanceof HTMLElement &&
+        ev.relatedTarget instanceof Node &&
+        ev.currentTarget.contains(ev.relatedTarget)
+      )
+        return;
+      if (dropTarget() === id) setDropTarget(undefined);
+    },
+    onDrop: (ev: DragEvent) => {
+      const source = dragging();
+      if (!source) return;
+      ev.preventDefault();
+      clearDrag();
+      if (source.projectId !== id) props.onMoveChat(source, id);
+    },
+  });
+
   const isProjectExpanded = (projectId: string) =>
     !(collapsedByProject()[projectId] ?? projectId !== props.activeProjectId);
 
@@ -752,6 +804,23 @@ export function LeftSidebar(props: LeftSidebarProps) {
     const branch = () => props.worktreesByThread[id]?.branchName ?? item()?.worktreeBranch;
     const status = () => item()?.status ?? "idle";
     const coordinator = () => item()?.role === "coordinator";
+    const chat = () => item()?.role === "chat";
+    const canMove = () =>
+      chat() &&
+      props.isConnected &&
+      props.canEdit &&
+      !props.movingChat &&
+      !chatMoveBlockedReason(status());
+    const source = (): MovableChat | undefined => {
+      const t = item();
+      if (t?.role !== "chat") return;
+      return {
+        id,
+        projectId: t.projectId,
+        title: t.title,
+        ...(t.thread ? { revision: t.thread.revision } : {}),
+      };
+    };
     const targetLabel = () => {
       const thread = item()?.thread;
       if (thread?.role !== "worker" || thread.projectId !== props.activeProjectId) return undefined;
@@ -768,6 +837,19 @@ export function LeftSidebar(props: LeftSidebarProps) {
         <button
           type="button"
           data-thread-item="true"
+          data-chat-item={chat() ? "true" : undefined}
+          draggable={canMove()}
+          onDragStart={(ev) => {
+            const t = source();
+            if (!t || !canMove() || !ev.dataTransfer) {
+              ev.preventDefault();
+              return;
+            }
+            ev.dataTransfer.effectAllowed = "move";
+            ev.dataTransfer.setData("application/x-anyprojects-chat", id);
+            setDragging(t);
+          }}
+          onDragEnd={clearDrag}
           data-thread-id={id}
           data-project-id={item()?.projectId}
           data-reminded-worker={reminder() ? id : undefined}
@@ -782,18 +864,18 @@ export function LeftSidebar(props: LeftSidebarProps) {
           }}
         >
           <Show
-            when={coordinator()}
+            when={coordinator() || (chat() && (status() === "idle" || status() === "completed"))}
             fallback={
               <Show when={reminder()} fallback={<ThreadStatusDot status={status()} />}>
                 <Icon name={Clock3} size={14} />
               </Show>
             }
           >
-            <Icon name={MessageSquare} size={15} />
+            <Icon name={coordinator() ? Blocks : MessageSquare} size={15} />
           </Show>
           <span class="min-w-0 flex-1">
-            <span class="block truncate">{coordinator() ? "Main chat" : title()}</span>
-            <Show when={!coordinator()}>
+            <span class="block truncate">{coordinator() ? "Coordinator" : title()}</span>
+            <Show when={!coordinator() && !chat()}>
               <span class="block truncate text-[11.5px] text-zinc-400">
                 {ENGINE_META[item()?.preferredEngine ?? "claude"].label} ·{" "}
                 {reminder() ? formatReminderTime(reminder() ?? null) : THREAD_LABEL[status()]}
@@ -820,6 +902,22 @@ export function LeftSidebar(props: LeftSidebarProps) {
             />
           </Show>
         </button>
+        <Show when={chat() && props.canEdit}>
+          <button
+            type="button"
+            class="ap-icon ap-chat-menu"
+            aria-label={`Move chat ${title()}`}
+            aria-haspopup="dialog"
+            title={chatMoveBlockedReason(status()) ?? "Move chat"}
+            disabled={!canMove()}
+            onClick={() => {
+              const t = source();
+              if (t) props.onMoveChat(t);
+            }}
+          >
+            <Icon name={Ellipsis} size={16} />
+          </button>
+        </Show>
         <Show when={reminder() && item()?.projectId === props.activeProjectId}>
           <button
             type="button"
@@ -858,6 +956,33 @@ export function LeftSidebar(props: LeftSidebarProps) {
           </button>
         </div>
         <div class="ap-scroll min-h-0 flex-1 overflow-y-auto p-3">
+          <section
+            aria-label="Chats"
+            class="ap-unfiled"
+            data-drop-target={dropTarget() === CHAT_SCOPE}
+            {...dropZone(CHAT_SCOPE)}
+          >
+            <Show when={props.canEdit}>
+              <button
+                type="button"
+                class="ap-nav-row ap-new-chat"
+                onClick={() => props.onNewChat()}
+              >
+                <Icon name={SquarePen} size={16} /> New chat
+              </button>
+            </Show>
+            <Show when={unfiled().length || dragging()}>
+              <div class="ap-heading">
+                <h2>Chats</h2>
+              </div>
+              <For each={unfiled()}>{threadRow}</For>
+              <Show when={dragging() && dragging()?.projectId !== CHAT_SCOPE}>
+                <span class="block px-2 py-3 text-xs text-sky-300">
+                  Drop here to remove from project
+                </span>
+              </Show>
+            </Show>
+          </section>
           <div class="ap-heading">
             <h2>Projects</h2>
             <button
@@ -886,6 +1011,9 @@ export function LeftSidebar(props: LeftSidebarProps) {
                   undefined,
                   { equals: areStringListsEqual },
                 );
+                const chatIds = createMemo(() => partitioned().chats.map((t) => t.id), undefined, {
+                  equals: areStringListsEqual,
+                });
                 const activeWorkerIds = createMemo(
                   () => {
                     const grouped = new Set(openArenas().flatMap((a) => a.workerThreadIds));
@@ -919,6 +1047,8 @@ export function LeftSidebar(props: LeftSidebarProps) {
                 return (
                   <section
                     data-project-node={projectId}
+                    data-drop-target={dropTarget() === projectId}
+                    {...dropZone(projectId)}
                     data-active-project={isActive() ? "true" : "false"}
                   >
                     <div class="ap-folder">
@@ -993,6 +1123,23 @@ export function LeftSidebar(props: LeftSidebarProps) {
                     <Show when={expanded()}>
                       <div class="ap-threads">
                         <For each={coordinatorIds()}>{threadRow}</For>
+                        <Show when={props.canEdit || chatIds().length}>
+                          <div class="ap-heading">
+                            <span>Chats</span>
+                            <Show when={props.canEdit}>
+                              <button
+                                type="button"
+                                class="ap-small"
+                                aria-label={`New chat in ${project()?.name ?? projectId}`}
+                                onClick={() => props.onNewChat(projectId)}
+                              >
+                                <Icon name={Plus} size={14} />
+                                Chat
+                              </button>
+                            </Show>
+                          </div>
+                          <For each={chatIds()}>{threadRow}</For>
+                        </Show>
                         <div class="ap-heading">
                           <span>
                             Workers
@@ -1186,7 +1333,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
               }}
             </For>
           </div>
-          <Show when={props.activeProjectId}>
+          <Show when={props.activeProjectId && props.activeProjectId !== CHAT_SCOPE}>
             <section aria-label="Subscriptions" class="ap-subscriptions">
               <button
                 type="button"

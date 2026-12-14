@@ -13,6 +13,12 @@
 
 ### 1.2 ワイヤフレーム定義（`@anyprojects/contracts` 準拠）
 
+#### 未所属チャットの開始と移動
+
+- 初回は `@chats` を購読し、下書きを表示する。`StartChat` は最初の本文、ID、エンジン設定を受け取り、`projectId` が未指定または `null` のときに未所属で開始する。成功通知を受けるまで下書きを保持する。
+- `MoveChat` には移動元、会話 ID、任意の `expectedRevision` と `destination` を渡す。行き先は未所属（`unfiled`）、既存（`project`）、新規作成（`new`）の3通り。作成と移動の操作はローカルまたはリモートの `full` 権限で行う。
+- 移動元と移動先の差分キャッシュを破棄し、両方の購読者を最新のスナップショットに同期する。サイドバーの一覧には全体の `threadSummaries`、本文には購読中のスレッドだけを使う。作業フォルダの親パス `localChatsPath` と `localProjectsPath` はローカル接続にだけ含める。
+
 #### リポジトリの接続と対象指定
 
 - `CreateProject` の `rootPath` と `repoId` は省略可能。既存クライアントのパス付き作成も引き続き受け付ける。`AttachRepository`、`SetPrimaryRepository`、`DetachRepository` はローカルまたはリモートの `full` 権限で操作する。

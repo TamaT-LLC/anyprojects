@@ -71,6 +71,27 @@ export type ThreadCreatedEvent = DomainEventBase<
   }
 >;
 
+/** 旧購読先と新購読先の双方でシーケンスを進める。 */
+export type ChatLeftEvent = DomainEventBase<"ChatLeft", { readonly threadId: string }>;
+export type ChatMovedEvent = DomainEventBase<
+  "ChatMoved",
+  {
+    readonly threadId: string;
+    readonly previousProjectId: string | null;
+    readonly chatContextStart: number;
+  }
+>;
+export type MainChatMigratedEvent = DomainEventBase<
+  "MainChatMigrated",
+  {
+    readonly threadId: string;
+    readonly title: string;
+    readonly coordinator: Thread;
+    readonly nextChipOrdinal: number;
+    readonly historyThroughSeq: number;
+  }
+>;
+
 export type ThreadEngineSwitchedEvent = DomainEventBase<
   "ThreadEngineSwitched",
   {
@@ -514,6 +535,9 @@ export type DomainEvent =
   | RepositoryChangedEvent
   | ProjectSettingsUpdatedEvent
   | ThreadCreatedEvent
+  | ChatLeftEvent
+  | ChatMovedEvent
+  | MainChatMigratedEvent
   | ThreadEngineSwitchedEvent
   | ThreadStatusChangedEvent
   | TurnRequestedEvent

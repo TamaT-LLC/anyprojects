@@ -542,6 +542,7 @@ describe("Astra UX polish regression guards", () => {
       {
         selectedProjectId: "proj-1",
         selectedThreadId: "p1-worker",
+        chatOptions: { "@chats": { engine: "codex", model: "custom", effort: "high" } },
         rightTab: "context",
         selectedContextDoc: "architecture",
         taskViewMode: "list",
@@ -553,6 +554,11 @@ describe("Astra UX polish regression guards", () => {
     const loaded = loadPersistedUiSession(fakeStorage);
     expect(loaded.selectedProjectId).toBe("proj-1");
     expect(loaded.selectedThreadId).toBe("p1-worker");
+    expect(loaded.chatOptions?.["@chats"]).toEqual({
+      engine: "codex",
+      model: "custom",
+      effort: "high",
+    });
     expect(loaded.taskViewMode).toBe("list");
     expect(loaded.setupScriptDraftsByProject).toEqual({ "proj-1": "pnpm install" });
 
@@ -560,6 +566,11 @@ describe("Astra UX polish regression guards", () => {
     backing.set(
       "anyprojects.ui.session.v1",
       JSON.stringify({
+        chatOptions: {
+          bad: { engine: "missing" },
+          invalid: { engine: "claude", model: 4 },
+          ok: { engine: "codex" },
+        },
         archNewByProject: {
           "proj-bad": { open: false },
           "proj-ok": { open: true, sectionId: "s1", heading: "Valid", body: "Body" },
@@ -571,6 +582,7 @@ describe("Astra UX polish regression guards", () => {
       }),
     );
     const sanitized = loadPersistedUiSession(fakeStorage);
+    expect(sanitized.chatOptions).toEqual({ ok: { engine: "codex" } });
     expect(sanitized.archNewByProject).toEqual({
       "proj-ok": { open: true, sectionId: "s1", heading: "Valid", body: "Body" },
     });

@@ -134,8 +134,8 @@ export function projectActivity(input: ActivityInput) {
 /** One direct next step; the full list remains available in the project inbox. */
 export function nextProjectAction(work: ProjectActivity, currentThreadId?: string) {
   const thread = currentThreadId ? work.byId.get(currentThreadId) : undefined;
-  const workerId = thread?.role === "worker" ? thread.id : undefined;
-  const belongs = (item: { threadId: string }) => !workerId || item.threadId === workerId;
+  const scopedId = thread && thread.role !== "coordinator" ? thread.id : undefined;
+  const belongs = (item: { threadId: string }) => !scopedId || item.threadId === scopedId;
   const requests = work.permissions.filter(belongs);
   const external = requests.filter(isUntrustedPermission);
   const first = external[0] ?? requests[0];
@@ -156,7 +156,7 @@ export function nextProjectAction(work: ProjectActivity, currentThreadId?: strin
       label: "An engine reached its usage limit",
       action: "Review options",
     };
-  if (workerId) return null;
+  if (scopedId) return null;
   const waiting = work.waiting.find((t) => t.id !== currentThreadId);
   if (waiting)
     return {

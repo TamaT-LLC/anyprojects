@@ -1,5 +1,9 @@
-import type { SharedContextDocName } from "@anyprojects/contracts";
-import type { AppliedEngineConfig, EngineModelDraft } from "./components/ChatTimeline.js";
+import { ALL_ENGINE_IDS, type SharedContextDocName } from "@anyprojects/contracts";
+import type {
+  AppliedEngineConfig,
+  EngineModelDraft,
+  SwitchEngineInput,
+} from "./components/ChatTimeline.js";
 import type { PullRequestDraftState } from "./components/DiffViewer.js";
 import type { RightPaneTab } from "./components/RightInspector.js";
 import type {
@@ -20,6 +24,7 @@ export interface PersistedUiSessionState {
   readonly taskViewMode?: TaskBoardViewMode;
   readonly taskShowCancelled?: boolean;
   readonly draftsByThread?: Record<string, string>;
+  readonly chatOptions?: Record<string, SwitchEngineInput>;
   readonly goalDraftsByProject?: Record<string, GoalDraftState>;
   readonly prDraftsByKey?: Record<string, PullRequestDraftState>;
   readonly archNewByProject?: Record<string, ArchNewSectionDraftState>;
@@ -118,6 +123,15 @@ function isEngineModelDraft(value: unknown): value is EngineModelDraft {
   );
 }
 
+function isChatOptions(value: unknown): value is SwitchEngineInput {
+  return (
+    isPlainRecord(value) &&
+    ALL_ENGINE_IDS.some((engine) => engine === value["engine"]) &&
+    (value["model"] == null || typeof value["model"] === "string") &&
+    (value["effort"] == null || typeof value["effort"] === "string")
+  );
+}
+
 function isAppliedEngineConfig(value: unknown): value is AppliedEngineConfig {
   return (
     isPlainRecord(value) &&
@@ -150,6 +164,7 @@ export function loadPersistedUiSession(storage?: Storage | null): PersistedUiSes
     }
 
     const draftsByThread = filterRecord(parsed["draftsByThread"], isString);
+    const chatOptions = filterRecord(parsed["chatOptions"], isChatOptions);
     const goalDraftsByProject = filterRecord(parsed["goalDraftsByProject"], isGoalDraftState);
     const prDraftsByKey = filterRecord(parsed["prDraftsByKey"], isPrDraftState);
     const archNewByProject = filterRecord(parsed["archNewByProject"], isArchNewSectionDraftState);
@@ -183,6 +198,7 @@ export function loadPersistedUiSession(storage?: Storage | null): PersistedUiSes
         ? { taskShowCancelled: parsed["taskShowCancelled"] }
         : {}),
       ...(draftsByThread !== undefined ? { draftsByThread } : {}),
+      ...(chatOptions !== undefined ? { chatOptions } : {}),
       ...(goalDraftsByProject !== undefined ? { goalDraftsByProject } : {}),
       ...(prDraftsByKey !== undefined ? { prDraftsByKey } : {}),
       ...(archNewByProject !== undefined ? { archNewByProject } : {}),

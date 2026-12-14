@@ -43,12 +43,13 @@ STATECHART_MISE_DATA_DIR="$HOME/.cache/anyprojects-statechart-mise/lean" pnpm ve
 
 | 定理名                                                 | 区分                           | 証明内容                                                                                                   |
 | :----------------------------------------------------- | :----------------------------- | :--------------------------------------------------------------------------------------------------------- |
-| `TurnContract.turnContractAndSafety_invariants`        | Primary (`out/turn-contract/`) | 下記 5 つのターン契約・安全境界不変条件を統合したマスター定理                                              |
+| `TurnContract.turnContractAndSafety_invariants`        | Primary (`out/turn-contract/`) | 下記 6 つのターン契約・安全境界不変条件を統合したマスター定理                                              |
 | `TurnContract.terminal_turn_irreversible`              | Primary 配下                   | 終端状態 (`completed`, `failed`, `interrupted`) からの正当な 1 ステップ遷移は存在しない                    |
 | `TurnContract.startTurn_always_atMostOnce`             | Primary 配下                   | `START_TURN` Outbox エフェクトは常に `at-most-once` であり、決して `idempotent` に分類されない             |
 | `TurnContract.safeMode_monotone`                       | Primary 配下                   | 固定評価時刻・ウィンドウ下で閾値到達後にクラッシュ履歴を追加しても Safe Mode は解除されない                |
 | `TurnContract.untrusted_spawn_requires_approval`       | Primary 配下                   | `untrusted` トリガーはどのロールでも `spawn_worker` を `autoAllow` できない                                |
 | `TurnContract.coordinator_readonly_denies_mutations`   | Primary 配下                   | Coordinator は任意の信頼レベルで `write` / `edit` / `bash` を機械的に `deny` される                        |
+| `TurnContract.chat_cannot_spawn` | Primary 配下 | Chat はどの信頼レベルでも `spawn_worker` を実行できない |
 | `TurnContract.terminal_turn_no_multistep`              | Auxiliary 監査                 | 終端状態からの任意ステップ遷移 (`TurnReach`) は元の終端状態に留まり続ける                                  |
 | `TurnContract.startTurn_never_resumed_on_recovery`     | Auxiliary 監査                 | Safe Mode の有無にかかわらず `START_TURN` は起動時リカバリで再開対象にならない                             |
 | `TurnContract.safeMode_monotone_record`                | Auxiliary 監査                 | 既定閾値 (`3`)・既定ウィンドウ (`300000ms`) での異常終了追記 (`existing ++ [now]`) は Safe Mode を維持する |
@@ -119,7 +120,7 @@ STATECHART_MISE_DATA_DIR="$HOME/.cache/anyprojects-statechart-mise/lean" pnpm ve
    - 実コード (`recovery.ts:97-113`) は `ts >= cutoff && ts <= now` で未来時刻も除外するため、OS の壁時計 (`Date.now()`) が NTP 補正等で大きく逆行した場合、直前のクラッシュ記録が `ts <= now` で除外されて一時的に Safe Mode が解除される可能性がある。
 4. **Coordinator Read-Only 防御および `untrusted` `spawn_worker` 承認ゲート（設計仕様モデルに対する証明）**:
    - `untrusted_spawn_requires_approval`・`coordinator_untrusted_spawn_waits_human`・`coordinator_readonly_denies_mutations` は **Phase 3 / Phase 5 設計仕様**（`docs/01-product-spec.md` §2.1, §3.4 および `docs/03-acp-mcp-protocol-spec.md` §2.2, §3.1）に対する先行形式証明である。
-   - Phase 1 現行コードには `ThreadRole` / `TrustLevel` の型定義と `turns.trust_level` 永続化（既定 `"trusted"`）までが実装されており、内蔵 MCP ブリッジの `spawn_worker` 実行ゲートおよび Coordinator 向け ACP Permission 強制ハンドラは Phase 3 / Phase 5 で実装予定（未実装ギャップ）。
+   - 実装側では `mcp-catalog.ts` のロール別ツールと `uds-mcp-server.ts` の実行時判定を使う。Chat からの Worker 起動拒否を信頼レベルごとに証明する。実際の接続、所属変更時のトークン失効、ファイル操作の範囲はこの証明の対象外。
 
 ### 3. `CircuitBreakerAndArena.lean` と現行実装・設計仕様
 

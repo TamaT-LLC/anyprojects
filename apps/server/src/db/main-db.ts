@@ -49,6 +49,7 @@ import type {
   WorkerRoutingMetadata,
   WorkspaceProjectionSnapshot,
 } from "@anyprojects/contracts";
+import { CHAT_SCOPE } from "@anyprojects/contracts";
 import Database from "better-sqlite3";
 import {
   MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS,
@@ -203,7 +204,8 @@ interface RawRepoRow {
 interface RawThreadRow {
   repo_id: string | null;
   id: string;
-  project_id: string;
+  project_id: string | null;
+  chat_context_start?: number;
   role: Thread["role"];
   origin: Thread["origin"];
   arena_group_id: string | null;
@@ -561,7 +563,8 @@ function mapThread(row: RawThreadRow): Thread {
   const usedFamilies = parseUsedFamiliesJson(row.used_families_json);
   return {
     id: row.id,
-    projectId: row.project_id,
+    projectId: row.project_id ?? CHAT_SCOPE,
+    ...(row.role === "chat" ? { repoId: null, chatContextStart: row.chat_context_start ?? 0 } : {}),
     role: row.role,
     origin: row.origin,
     arenaGroupId: row.arena_group_id,
@@ -1238,16 +1241,16 @@ export class MainDb {
     return false;
   }
 
-  readEventsSince(projectId: string, afterSeq = 0): StoredEventRow[] {
+  readEventsSince(projectId: string | null, afterSeq = 0): StoredEventRow[] {
     const rows = this.reader
       .prepare(
         `SELECT seq, event_id, project_id, repo_id, aggregate_kind, aggregate_id,
                 event_type, event_version, command_id, payload_json, created_at
          FROM event_log
-         WHERE project_id = ? AND seq > ?
+         WHERE ${projectId === null ? "" : "project_id = ? AND "}seq > ?
          ORDER BY seq ASC`,
       )
-      .all(projectId, afterSeq) as RawEventRow[];
+      .all(...(projectId === null ? [afterSeq] : [projectId, afterSeq])) as RawEventRow[];
 
     return rows.map((row) => ({
       seq: row.seq,
@@ -1580,8 +1583,8 @@ export class MainDb {
     const threadRows = (
       projectId
         ? this.reader
-            .prepare(`SELECT * FROM threads WHERE project_id = ? ORDER BY created_at ASC`)
-            .all(projectId)
+            .prepare(`SELECT * FROM threads WHERE project_id IS ? ORDER BY created_at ASC`)
+            .all(projectId === CHAT_SCOPE ? null : projectId)
         : this.reader.prepare(`SELECT * FROM threads ORDER BY created_at ASC`).all()
     ) as RawThreadRow[];
     for (const row of threadRows) {
@@ -1890,10 +1893,10 @@ export class MainDb {
          WHERE turns.status IN ('requested', 'dispatched', 'streaming')
          ORDER BY turns.started_at ASC`,
       )
-      .all() as Array<RawTurnRow & { _project_id: string }>;
+      .all() as Array<RawTurnRow & { _project_id: string | null }>;
     return rows.map((row) => ({
       turn: mapTurn(row),
-      projectId: row._project_id,
+      projectId: row._project_id ?? CHAT_SCOPE,
     }));
   }
 
@@ -1906,10 +1909,10 @@ export class MainDb {
          WHERE permissions.status = 'pending'
          ORDER BY permissions.created_at ASC`,
       )
-      .all() as Array<RawPermissionRow & { _project_id: string }>;
+      .all() as Array<RawPermissionRow & { _project_id: string | null }>;
     return rows.map((row) => ({
       permission: mapPermission(row),
-      projectId: row._project_id,
+      projectId: row._project_id ?? CHAT_SCOPE,
     }));
   }
 
@@ -2365,10 +2368,18 @@ export class MainDb {
     return { messages, toolCalls };
   }
 
-  listTurnsForThread(threadId: string): Turn[] {
-    const rows = this.reader
-      .prepare(`SELECT * FROM turns WHERE thread_id = ? ORDER BY started_at ASC`)
-      .all(threadId) as RawTurnRow[];
+  listTurnsForThread(threadId: string, fromMessageOrdinal = 0): Turn[] {
+    const rows = (
+      fromMessageOrdinal > 0
+        ? this.reader
+            .prepare(`SELECT * FROM turns WHERE thread_id=?
+          AND id IN (SELECT turn_id FROM messages WHERE thread_id=? AND ordinal>=?)
+          ORDER BY started_at ASC`)
+            .all(threadId, threadId, fromMessageOrdinal)
+        : this.reader
+            .prepare("SELECT * FROM turns WHERE thread_id = ? ORDER BY started_at ASC")
+            .all(threadId)
+    ) as RawTurnRow[];
     return rows.map(mapTurn);
   }
 
@@ -2791,25 +2802,35 @@ export class MainDb {
             .prepare(
               `SELECT project_id, event_type, payload_json FROM event_log
                WHERE project_id = ?
-                 AND event_type IN ('TurnRequested', 'AutonomousLoopPaused', 'AutonomousLoopResumed')
+                 AND event_type IN ('TurnRequested', 'AutonomousLoopPaused', 'AutonomousLoopResumed', 'MainChatMigrated')
                ORDER BY seq ASC`,
             )
             .all(projectId)
         : this.reader
             .prepare(
               `SELECT project_id, event_type, payload_json FROM event_log
-               WHERE event_type IN ('TurnRequested', 'AutonomousLoopPaused', 'AutonomousLoopResumed')
+               WHERE event_type IN ('TurnRequested', 'AutonomousLoopPaused', 'AutonomousLoopResumed', 'MainChatMigrated')
                ORDER BY seq ASC`,
             )
             .all()
     ) as Array<{ project_id: string; event_type: string; payload_json: string }>;
 
+    // 旧メインも移行イベントに到達するまで管理役だった。移行前の自律回数を保持し、
+    // その後の Chat への発話で Coordinator の回数をリセットしない。
+    for (const row of eventRows) {
+      if (row.event_type !== "MainChatMigrated") continue;
+      const threadId = parseJsonRecord(row.payload_json)?.["threadId"];
+      if (typeof threadId === "string") coordThreads.add(threadId);
+    }
     for (const row of eventRows) {
       const parsed = parseJsonRecord(row.payload_json);
       if (!parsed) {
         continue;
       }
-      if (row.event_type === "TurnRequested") {
+      if (row.event_type === "MainChatMigrated") {
+        const threadId = parsed["threadId"];
+        if (typeof threadId === "string") coordThreads.delete(threadId);
+      } else if (row.event_type === "TurnRequested") {
         const turn = parsed["turn"] as { threadId?: string; triggerKind?: string } | undefined;
         if (turn?.threadId && coordThreads.has(turn.threadId)) {
           if (turn.triggerKind === "user") {

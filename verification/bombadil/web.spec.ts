@@ -23,6 +23,13 @@ type PageSnapshot = {
   readonly hasActiveProject: boolean;
   readonly activeProjectId: string;
   readonly hasActiveThread: boolean;
+  readonly composingChat: boolean;
+  readonly soloChat: boolean;
+  readonly projectChat: boolean;
+  readonly canFileChat: boolean;
+  readonly filedChatMatches: boolean;
+  readonly startingFirstChat: boolean;
+  readonly chatRowsUnique: boolean;
   readonly accessiblePanels: boolean;
   readonly canCloseDetails: boolean;
   readonly hasProjectDialog: boolean;
@@ -95,6 +102,17 @@ type PageSnapshot = {
 const UNSAFE_HREF_RE = /^\s*(javascript|vbscript|data\s*:\s*text\/html)/i;
 const NAN_OR_UNDEFINED_RE = /(?:^|[\s:(])(?:NaN|undefined)(?:$|[\s),.!?;:])/;
 
+// 追加ボタンを押す直前の ID を保持し、別チャットを開いただけでは成立させない。
+const filedChats = new WeakMap<
+  Document,
+  {
+    threadId: string;
+    projectId: string;
+    userId: string;
+    assistantId: string;
+  }
+>();
+
 const pageSnapshot = extract<PageSnapshot>((state) => {
   const doc = state.document;
   const root = doc.getElementById("root");
@@ -124,6 +142,18 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
 
   const activeThreadId = mainEl?.getAttribute("data-thread-id") ?? "";
   const hasActiveThread = activeThreadId.length > 0;
+  const composingChat =
+    !!mainEl?.querySelector('[data-welcome="true"] textarea[aria-label="Message"]') &&
+    !hasActiveThread;
+  const soloChat = !!mainEl?.querySelector('button[aria-label="Add to project"]');
+  const projectChat = !!mainEl?.querySelector('button[aria-label="Move chat"]');
+  const canFileChat = !!doc.querySelector('dialog[open] .ap-move-chat [type="submit"]:enabled');
+  const chatIds = Array.from(doc.querySelectorAll('[data-chat-item="true"]'), (row) =>
+    row.getAttribute("data-thread-id"),
+  );
+  const chatRowsUnique =
+    new Set(chatIds).size === chatIds.length &&
+    !doc.querySelector('section[aria-label="Workers"] [data-chat-item]');
 
   const engineSelect = doc.querySelector(
     'select[aria-label="Switch Thread Engine"]',
@@ -193,6 +223,28 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
       }
     }
   }
+
+  const filed = filedChats.get(doc);
+  const selectedChat = activeProjectNode?.querySelector(
+    '[data-chat-item="true"][aria-current="page"]',
+  );
+  const filedChatMatches =
+    !!filed &&
+    projectChat &&
+    activeProjectId === filed.projectId &&
+    activeThreadId === filed.threadId &&
+    selectedChat?.getAttribute("data-thread-id") === filed.threadId &&
+    selectedChat.getAttribute("data-project-id") === filed.projectId &&
+    messageCards.some(
+      (card) =>
+        card.getAttribute("data-message-role") === "user" &&
+        card.getAttribute("data-message-id") === filed.userId,
+    ) &&
+    messageCards.some(
+      (card) =>
+        card.getAttribute("data-message-role") === "assistant" &&
+        card.getAttribute("data-message-id") === filed.assistantId,
+    );
 
   const rightButtons = rightAside ? Array.from(rightAside.querySelectorAll("button")) : [];
   let approveButtonCount = 0;
@@ -410,6 +462,13 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     hasActiveProject,
     activeProjectId,
     hasActiveThread,
+    composingChat,
+    soloChat,
+    projectChat,
+    canFileChat,
+    filedChatMatches,
+    startingFirstChat: !hasActiveProject && !filed && (composingChat || soloChat),
+    chatRowsUnique,
     accessiblePanels,
     canCloseDetails,
     hasProjectDialog,
@@ -1072,12 +1131,68 @@ const cancelDaemonDrain = registerCustomAction("cancelDaemonDrain", async (doc) 
   btn?.click();
 });
 
+const fileChat = registerCustomAction("fileChat", async (doc) => {
+  const dialog = doc.querySelector("dialog[open] .ap-move-chat");
+  if (!dialog) {
+    doc
+      .querySelector<HTMLButtonElement>('main button[aria-label="Add to project"]:enabled')
+      ?.click();
+    return;
+  }
+  const submit = dialog.querySelector<HTMLButtonElement>('[type="submit"]:enabled');
+  if (!submit) return;
+  const main = doc.querySelector("main");
+  const threadId = main?.getAttribute("data-thread-id");
+  const userId = main?.querySelector('[data-message-role="user"]')?.getAttribute("data-message-id");
+  const assistantId = main
+    ?.querySelector('[data-message-role="assistant"]')
+    ?.getAttribute("data-message-id");
+  const title = dialog.querySelector('button[aria-pressed="true"][title]')?.getAttribute("title");
+  const targets = Array.from(doc.querySelectorAll("[data-project-node]")).filter(
+    (node) =>
+      title &&
+      node.querySelector('button[aria-label^="Select project "]')?.getAttribute("title") === title,
+  );
+  const projectId = targets.length === 1 ? targets[0]?.getAttribute("data-project-node") : null;
+  if (
+    projectId &&
+    threadId &&
+    userId &&
+    assistantId &&
+    main?.querySelector('button[aria-label="Add to project"]')
+  )
+    filedChats.set(doc, { threadId, projectId, userId, assistantId });
+  submit.click();
+});
+
+const startChatActions = actions(() => [sendPrompt("Draft a travel itinerary")]).when(
+  () =>
+    pageSnapshot.current.composingChat &&
+    pageSnapshot.current.canSendPrompt &&
+    !pageSnapshot.current.hasProjectDialog,
+);
+const fileChatActions = actions(() => [fileChat()]).when(
+  () =>
+    pageSnapshot.current.isConnected &&
+    pageSnapshot.current.soloChat &&
+    !pageSnapshot.current.hasStopTurnButton &&
+    pageSnapshot.current.streamingMessageCount === 0 &&
+    pageSnapshot.current.assistantMessageCount > 0 &&
+    (pageSnapshot.current.canFileChat || !pageSnapshot.current.hasProjectDialog),
+);
+const coordinatorActions = actions(() => [selectThreadByIndex(0)]).when(
+  () =>
+    pageSnapshot.current.isConnected &&
+    pageSnapshot.current.projectChat &&
+    !pageSnapshot.current.hasStopTurnButton,
+);
 const promptActions = actions(() => [
   sendPrompt("Inspect workspace invariants and stream Markdown"),
   sendPrompt("Verify permission approval flow for tool execution"),
   sendPrompt("Check engine switch consistency across threads"),
 ]).when(
   () =>
+    pageSnapshot.current.hasActiveProject &&
     pageSnapshot.current.canSendPrompt &&
     !pageSnapshot.current.hasStopTurnButton &&
     pageSnapshot.current.streamingMessageCount === 0,
@@ -1088,8 +1203,10 @@ const btwSlashActions = actions(() => [
   sendPrompt("/ask --engine claude Summarize circuit breaker policy"),
 ]).when(
   () =>
+    pageSnapshot.current.hasActiveProject &&
     pageSnapshot.current.canSendPrompt &&
     !pageSnapshot.current.hasStopTurnButton &&
+    !pageSnapshot.current.projectChat &&
     pageSnapshot.current.btwChipCount < 2,
 );
 
@@ -1263,7 +1380,17 @@ const closePanelActions = actions(() => [closeWorkspacePanel()]).when(
   () => pageSnapshot.current.canCloseDetails || pageSnapshot.current.hasProjectDialog,
 );
 
-export const workspaceActions = weighted([
+// 初回送信と追加の間にランダムな画面遷移や停止を挟まず、以後は通常の探索に戻す。
+const firstChatActions = weighted([
+  [20, startChatActions],
+  [20, fileChatActions],
+  [1, "Wait"],
+]);
+
+const explorationActions = weighted([
+  [230, startChatActions],
+  [350, fileChatActions],
+  [150, coordinatorActions],
   [42, closePanelActions],
   [44, promptActions],
   [36, btwSlashActions],
@@ -1298,6 +1425,12 @@ export const workspaceActions = weighted([
   [1, forward],
   [1, "Wait"],
 ]);
+
+export const workspaceActions = actions(() =>
+  pageSnapshot.current.startingFirstChat
+    ? firstChatActions.generate()
+    : explorationActions.generate(),
+);
 
 // --- Standard + Resource Health Properties ---
 
@@ -1354,10 +1487,13 @@ export const connectionConvergesToConnected = always(
   now(
     () =>
       pageSnapshot.current.hasMountedRoot &&
-      (!pageSnapshot.current.isConnected || !pageSnapshot.current.hasActiveThread),
+      (!pageSnapshot.current.isConnected ||
+        (!pageSnapshot.current.hasActiveThread && !pageSnapshot.current.composingChat)),
   ).implies(
     eventually(
-      () => pageSnapshot.current.isConnected && pageSnapshot.current.hasActiveThread,
+      () =>
+        pageSnapshot.current.isConnected &&
+        (pageSnapshot.current.hasActiveThread || pageSnapshot.current.composingChat),
     ).within(5, "seconds"),
   ),
 );
@@ -1374,6 +1510,20 @@ export const streamingTurnConverges = always(
 );
 
 // --- Liveness Properties (Prevent Vacuous Passes) ---
+
+export const chatsAreUniqueAndSeparateFromWorkers = always(
+  () => pageSnapshot.current.chatRowsUnique,
+);
+export const exercisesUnfiledChat = eventually(
+  () =>
+    pageSnapshot.current.soloChat &&
+    !pageSnapshot.current.hasActiveProject &&
+    pageSnapshot.current.userMessageCount > 0 &&
+    pageSnapshot.current.assistantMessageCount > 0,
+);
+export const exercisesAddChatToProject = eventually(
+  () => pageSnapshot.current.filedChatMatches,
+).within(10, "seconds");
 
 export const reachesConnectedWorkspaceShell = eventually(
   () =>

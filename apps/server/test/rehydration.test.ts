@@ -3,12 +3,18 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  AcpSessionClient,
   buildEngineSpawnSpec,
   type EngineSpawnOptions,
   EngineSpawnStagger,
 } from "@anyprojects/acp-adapters";
-import type { ClientFrame, EngineId, ServerFrame } from "@anyprojects/contracts";
-import { afterEach, describe, expect, it } from "vitest";
+import {
+  CHAT_SCOPE,
+  type ClientFrame,
+  type EngineId,
+  type ServerFrame,
+} from "@anyprojects/contracts";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import type { CommandRunner } from "../src/git/pr.js";
 import { type AnyProjectsServerHandle, startAnyProjectsServer } from "../src/server.js";
@@ -812,6 +818,80 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
       );
     } finally {
       await client.close();
+    }
+  });
+
+  it("チャットの session/load 中に中止しても、同じセッションを次のターンで再開できる", async () => {
+    const dir = makeTempDir("anyp-stop-load-");
+    const log = join(dir, "mock.log");
+    const script = writeMultiEngineMockAcp(dir, log);
+    const start = () =>
+      startAnyProjectsServer({
+        dataDir: join(dir, "data"),
+        port: 0,
+        scanThreadMarkersOnStartup: false,
+        spawnStagger: new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 }),
+        engineSpecs: { claude: { engine: "claude", command: process.execPath, args: [script] } },
+      });
+    const before = await start();
+    try {
+      await before.commandQueue.enqueueClientCommand("start", {
+        type: "StartChat",
+        threadId: "chat",
+        turnId: "first",
+        userMessageId: "m1",
+        text: "保存する",
+      });
+      await vi.waitFor(
+        () => expect(before.commandQueue.getState().turns.first?.status).toBe("completed"),
+        5000,
+      );
+    } finally {
+      await before.shutdown();
+    }
+    const server = await start();
+    activeServers.push(server);
+    const ids = { projectId: CHAT_SCOPE, threadId: "chat" };
+    const load = AcpSessionClient.prototype.loadSession;
+    const spy = vi
+      .spyOn(AcpSessionClient.prototype, "loadSession")
+      .mockImplementationOnce(async function (this: AcpSessionClient, params) {
+        const loaded = await load.call(this, params);
+        await server.commandQueue.enqueueClientCommand("cancel", {
+          type: "CancelTurn",
+          ...ids,
+          turnId: "second",
+        });
+        return loaded;
+      });
+    try {
+      await server.commandQueue.enqueueClientCommand("send-2", {
+        type: "SendPrompt",
+        ...ids,
+        turnId: "second",
+        userMessageId: "m2",
+        text: "取り消す",
+      });
+      await vi.waitFor(() => {
+        expect(server.commandQueue.getState().turns.second?.status).toBe("interrupted");
+        expect(server.sessionManager.getActiveTurnCount()).toBe(0);
+      }, 5000);
+      expect(server.mainDb.getLatestEngineSession("chat")?.status).toBe("active");
+      await server.commandQueue.enqueueClientCommand("send-3", {
+        type: "SendPrompt",
+        ...ids,
+        turnId: "third",
+        userMessageId: "m3",
+        text: "続き",
+      });
+      await vi.waitFor(
+        () => expect(server.commandQueue.getState().turns.third?.status).toBe("completed"),
+        5000,
+      );
+      expect(spy).toHaveBeenCalledTimes(2);
+      expect(server.mainDb.listEngineSessions("chat")).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
     }
   });
 

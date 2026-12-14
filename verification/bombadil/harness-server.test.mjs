@@ -4,11 +4,17 @@ import { test } from "node:test";
 import { WebSocket } from "ws";
 import { DEFAULT_FIXTURE, startHarnessServer } from "./harness-server.mjs";
 
-async function connect(t) {
-  const server = await startHarnessServer();
+async function connect(t, options) {
+  const server = await startHarnessServer(options);
   t.after(() => server.close());
-  const ws = new WebSocket(server.wsUrl);
+  return openClient(server.wsUrl);
+}
+
+async function openClient(url) {
+  const ws = new WebSocket(url);
   await once(ws, "open");
+  const frames = [];
+  ws.on("message", (raw) => frames.push(JSON.parse(raw.toString())));
   let nextId = 0;
   const exchange = (request, matches) =>
     new Promise((resolve) => {
@@ -22,8 +28,8 @@ async function connect(t) {
       ws.send(JSON.stringify(request));
     });
   const { projectId } = DEFAULT_FIXTURE;
-  const snapshot = async () =>
-    (await exchange({ t: "subscribe", projectId }, (f) => f.t === "snapshot")).state;
+  const snapshot = async (scope = projectId) =>
+    (await exchange({ t: "subscribe", projectId: scope }, (f) => f.t === "snapshot")).state;
   const command = (payload) => {
     const commandId = String(++nextId);
     return exchange(
@@ -32,8 +38,288 @@ async function connect(t) {
     );
   };
   await snapshot();
-  return { command, snapshot, exchange };
+  return {
+    command,
+    snapshot,
+    exchange,
+    frames,
+    send: (frame) => ws.send(JSON.stringify(frame)),
+    peer: () => openClient(url),
+  };
 }
+
+test("初回チャットを Project に追加すると本文は移動先だけに表示し、一覧は両方で更新する", {
+  timeout: 5000,
+}, async (t) => {
+  const { command, snapshot } = await connect(t, { holdTurns: true });
+  const scope = "@chats";
+  const initial = await snapshot(scope);
+  assert.deepEqual(initial.threads, {});
+  assert.deepEqual(initial.repositories, {});
+  const threadId = "new-chat";
+  assert.equal(
+    (
+      await command({
+        type: "StartChat",
+        projectId: null,
+        threadId,
+        userMessageId: "u",
+        text: "最初の会話",
+      })
+    ).t,
+    "command.ack",
+  );
+  const move = {
+    type: "MoveChat",
+    projectId: scope,
+    threadId,
+    destination: { kind: "project", projectId: DEFAULT_FIXTURE.projectId },
+  };
+  assert.equal((await command(move)).code, "THREAD_BUSY");
+  assert.equal(
+    (await command({ type: "SendPrompt", projectId: scope, threadId, text: "重複送信" })).code,
+    "THREAD_BUSY",
+  );
+  assert.equal(Object.keys((await snapshot(scope)).turns).length, 1);
+  assert.equal(
+    (await command({ type: "CancelTurn", projectId: scope, threadId })).t,
+    "command.ack",
+  );
+  assert.equal((await command(move)).t, "command.ack");
+  const source = await snapshot(scope);
+  assert.equal(source.items.u, undefined);
+  assert.equal(source.threadSummaries[threadId].projectId, DEFAULT_FIXTURE.projectId);
+  const target = await snapshot();
+  assert.equal(target.threads[threadId].role, "chat");
+  assert.equal(target.items.u.text, "最初の会話");
+  assert.equal(
+    (
+      await command({
+        ...move,
+        projectId: DEFAULT_FIXTURE.projectId,
+        destination: { kind: "unfiled" },
+      })
+    ).t,
+    "command.ack",
+  );
+  assert.equal((await snapshot(scope)).items.u.text, "最初の会話");
+});
+
+test("移動元の Worker が稼働中なら未所属に戻せず、停止後に同じチャットを移動できる", {
+  timeout: 5000,
+}, async (t) => {
+  const { command, snapshot } = await connect(t, { holdTurns: true });
+  const threadId = "chat";
+  const { workerThreadId } = DEFAULT_FIXTURE;
+  const move = { type: "MoveChat", threadId, destination: { kind: "unfiled" } };
+  assert.equal((await command({ type: "StartChat", threadId, text: "質問" })).t, "command.ack");
+  assert.equal((await command({ type: "CancelTurn", threadId })).t, "command.ack");
+  assert.equal(
+    (await command({ type: "SendPrompt", threadId: workerThreadId, text: "調査" })).t,
+    "command.ack",
+  );
+  assert.equal((await command(move)).code, "THREAD_BUSY");
+  assert.equal((await snapshot()).threads[threadId].projectId, DEFAULT_FIXTURE.projectId);
+  assert.equal((await command({ type: "CancelTurn", threadId: workerThreadId })).t, "command.ack");
+  assert.equal((await command(move)).t, "command.ack");
+  assert.equal((await snapshot("@chats")).threads[threadId].projectId, "@chats");
+});
+
+test("Worker の次のターンを取り消しても、前の承認が残る間はチャットを移動できない", {
+  timeout: 5000,
+}, async (t) => {
+  const options = { holdTurns: false };
+  const { command, exchange, snapshot } = await connect(t, options);
+  const { projectId, workerThreadId } = DEFAULT_FIXTURE;
+  const prompt = { type: "SendPrompt", projectId, threadId: workerThreadId, text: "調査" };
+  await exchange(
+    { t: "command", commandId: "first", payload: { ...prompt, turnId: "turn-a" } },
+    (f) =>
+      f.t === "delta" &&
+      f.ops.some(
+        (o) => o.op === "turn.upserted" && o.turn.id === "turn-a" && o.turn.status === "completed",
+      ),
+  );
+  const before = await snapshot();
+  const pending = Object.values(before.permissions).find((p) => p.turnId === "turn-a");
+  assert.equal(pending?.status, "pending");
+  assert.equal(before.threads[workerThreadId].status, "awaiting_permission");
+
+  // 以降のターンは明示的に取り消すまで自動完了させない。
+  options.holdTurns = true;
+  const threadId = "chat";
+  const move = { type: "MoveChat", threadId, destination: { kind: "unfiled" } };
+  assert.equal((await command({ type: "StartChat", threadId, text: "質問" })).t, "command.ack");
+  assert.equal((await command({ type: "CancelTurn", threadId })).t, "command.ack");
+  assert.equal((await command({ ...prompt, turnId: "turn-b" })).t, "command.ack");
+  assert.equal(
+    (await command({ type: "CancelTurn", threadId: workerThreadId, turnId: "turn-b" })).t,
+    "command.ack",
+  );
+  const after = await snapshot();
+  assert.equal(after.turns["turn-b"].status, "interrupted");
+  assert.equal(after.permissions[pending.id].status, "pending");
+  assert.equal(after.threads[workerThreadId].status, "awaiting_permission");
+  assert.equal((await command(move)).code, "THREAD_BUSY");
+  assert.equal(
+    (await command({ type: "ResolvePermission", permissionId: pending.id, decision: "approved" }))
+      .t,
+    "command.ack",
+  );
+  assert.equal((await snapshot()).threads[workerThreadId].status, "idle");
+  assert.equal((await command(move)).t, "command.ack");
+});
+
+test("承認待ちのない Worker はターンを取り消すとリマインダー待ちに戻る", {
+  timeout: 5000,
+}, async (t) => {
+  const { command, snapshot } = await connect(t, { holdTurns: true });
+  const threadId = DEFAULT_FIXTURE.seedRemindedThreadId;
+  const { remindAt } = (await snapshot()).threads[threadId];
+  assert.equal((await command({ type: "SendPrompt", threadId, text: "確認" })).t, "command.ack");
+  assert.equal((await command({ type: "CancelTurn", threadId })).t, "command.ack");
+  const thread = (await snapshot()).threads[threadId];
+  assert.equal(thread.status, "reminded");
+  assert.equal(thread.remindAt, remindAt);
+});
+
+test("未所属の購読先をプロジェクト ID に使えず、検証失敗時に副作用を残さない", {
+  timeout: 5000,
+}, async (t) => {
+  const { command, snapshot } = await connect(t, { holdTurns: true });
+  const threadId = "chat";
+  const reserved = { projectId: "@chats", primaryThreadId: "invalid-main", name: "予約値" };
+  await command({ type: "StartChat", threadId, text: "質問" });
+  await command({ type: "CancelTurn", threadId });
+  assert.equal(
+    (await command({ type: "MoveChat", threadId, destination: { kind: "new", ...reserved } })).code,
+    "INVALID_STATE",
+  );
+  assert.equal((await command({ type: "CreateProject", ...reserved })).code, "INVALID_STATE");
+  const state = await snapshot("@chats");
+  assert.equal(state.projects["@chats"], undefined);
+  assert.deepEqual(state.threads, {});
+  assert.equal(state.threadSummaries[threadId].projectId, DEFAULT_FIXTURE.projectId);
+});
+
+test("追加先の共有情報は再購読しても残り、既定プロジェクトの情報とは混ざらない", {
+  timeout: 5000,
+}, async (t) => {
+  const { command, snapshot, peer } = await connect(t, { holdTurns: true });
+  const other = await peer();
+  const initial = (await other.snapshot()).sharedContext;
+  const projectId = "notes";
+  const threadId = "solo";
+  await command({ type: "StartChat", projectId: null, threadId, text: "下書き" });
+  await command({ type: "CancelTurn", projectId: "@chats", threadId });
+  assert.equal(
+    (
+      await command({
+        type: "MoveChat",
+        projectId: "@chats",
+        threadId,
+        destination: { kind: "new", projectId, primaryThreadId: "notes-main", name: "ノート" },
+      })
+    ).t,
+    "command.ack",
+  );
+  assert.equal((await snapshot(projectId)).sharedContext?.overallVersion, 0);
+  const proposal = {
+    type: "ReviewContextProposal",
+    proposalId: DEFAULT_FIXTURE.seedProposalId,
+    decision: "accept",
+  };
+  assert.equal((await command({ ...proposal, projectId })).code, "INVALID_PROPOSAL");
+  for (const payload of [
+    {
+      type: "UpdateGoalDocument",
+      expectedVersion: 0,
+      sections: [{ sectionId: "goal-1", heading: "目標", body: "試作" }],
+    },
+    { type: "AppendContextEntry", docName: "decisions", title: "方針", body: "試す" },
+    {
+      type: "ReplaceContextSection",
+      docName: "architecture",
+      expectedVersion: 0,
+      sectionId: "section",
+      heading: "構成",
+      body: "構成案",
+    },
+  ])
+    assert.equal((await command({ ...payload, projectId })).t, "command.ack");
+  assert.deepEqual((await other.snapshot()).sharedContext, initial);
+  assert.equal(
+    other.frames.some((f) => f.t === "delta" && f.ops.some((o) => o.op.startsWith("context."))),
+    false,
+  );
+  assert.equal((await command(proposal)).t, "command.ack");
+  const context = (await snapshot(projectId)).sharedContext;
+  assert.equal(context.overallVersion, 3);
+  assert.equal(context.docs.goal.sections[0].body, "試作");
+  assert.equal(context.docs.architecture.sections[0].body, "構成案");
+  assert.deepEqual(
+    context.entries.map((e) => e.title),
+    ["方針"],
+  );
+  assert.deepEqual(context.proposals, []);
+  assert.equal((await snapshot("@chats")).sharedContext, undefined);
+  assert.equal((await snapshot()).sharedContext.proposals[0].status, "accepted");
+});
+
+test("チャット本文とターンは購読範囲内だけに配信し、別の購読者の seq も進める", {
+  timeout: 5000,
+}, async (t) => {
+  const { exchange, snapshot, frames, peer } = await connect(t);
+  const other = await peer();
+  await snapshot("@chats");
+  const previous = other.frames.at(-1).seq;
+  await exchange(
+    {
+      t: "command",
+      commandId: "begin",
+      payload: {
+        type: "StartChat",
+        threadId: "solo",
+        projectId: null,
+        userMessageId: "first",
+        text: "非公開の発話",
+      },
+    },
+    (f) => f.t === "delta" && f.ops.some((o) => o.op === "message.completed"),
+  );
+  const body = await exchange({ t: "requestBody", mid: "first" }, (f) => f.t === "body");
+  assert.equal(body.text, "非公開の発話");
+  assert.ok(frames.some((f) => f.t === "stream"));
+  other.send({ t: "requestBody", mid: "first" });
+  const after = await other.exchange(
+    { t: "subscribe", projectId: DEFAULT_FIXTURE.projectId },
+    (f) => f.t === "snapshot",
+  );
+  assert.equal(after.t, "snapshot");
+  const deltas = other.frames.filter((f) => f.t === "delta");
+  assert.equal(deltas.length, 2);
+  assert.deepEqual(
+    deltas.map((f) => [f.prevSeq, f.seq, f.ops]),
+    [
+      [previous, previous + 1, []],
+      [previous + 1, previous + 2, []],
+    ],
+  );
+  assert.equal(after.seq, previous + 2);
+  assert.equal(after.state.threads.solo, undefined);
+  assert.equal(after.state.items.first, undefined);
+  assert.equal(
+    other.frames.some((f) => f.t === "stream" || f.t === "body"),
+    false,
+  );
+  assert.ok(
+    other.frames.some(
+      (f) =>
+        f.t === "threadSummaries" &&
+        f.summaries.some((s) => s.id === "solo" && s.projectId === "@chats"),
+    ),
+  );
+});
 
 test("比較中・実行中の作業先を変更せず、対象が異なる操作は許可する", {
   timeout: 5000,
