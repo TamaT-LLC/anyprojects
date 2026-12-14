@@ -1,8 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
   <title>AnyProjects</title>
-  <rect width="32" height="32" rx="8" fill="#14161a"/>
-  <g stroke="#7dd3fc" stroke-width="2.2" stroke-linejoin="round">
-    <path d="M14 26H8a2 2 0 0 1-2-2V12a2 2 0 0 1 2-2h6v16h6a2 2 0 0 0 2-2v-6H6"/>
-    <rect x="18" y="5" width="9" height="9" rx="2"/>
-  </g>
+  <rect width="128" height="128" rx="30" fill="#101114"/>
+  <path fill="#38bdf8" d="M17 98 53 30Q56 24 63 24H75L36 98Z"/>
+  <path fill="#818cf8" d="M78 32 113 98H93L68 51Z"/>
+  <path fill="#e0f2fe" d="M64 66 76 88H52Z"/>
 </svg>

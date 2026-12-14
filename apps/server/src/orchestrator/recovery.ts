@@ -1,6 +1,6 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import type { SafeModeState } from "@anyprojects/contracts";
+import { isHidden, type SafeModeState } from "@anyprojects/contracts";
 import { ulid } from "ulid";
 import type { EventSink } from "../db/event-sink.js";
 import type { JournalDb } from "../db/journal-db.js";
@@ -251,7 +251,7 @@ export async function runStartupRecovery(
 
   // Step 3: Prune managed worktrees and remove stale index.lock inside managed worktrees only
   stepsExecuted.push("3_cleanup_git_locks");
-  const repositories = deps.mainDb.listRepositories();
+  let orchState = deps.mainDb.readOrchestratorState();
   const worktrees = deps.mainDb.listThreadWorktrees();
   const worktreesByRepo = new Map<string, string[]>();
   for (const wt of worktrees) {
@@ -262,7 +262,10 @@ export async function runStartupRecovery(
 
   const prunedRepoIds: string[] = [];
   const removedStaleLockPaths: string[] = [];
-  for (const repo of repositories) {
+  for (const repo of Object.values(orchState.repositories)) {
+    // 非表示中は登録だけを残し、起動のたびに Git のロックや作業ツリーを操作しない。
+    const project = orchState.projects[repo.projectId];
+    if (!project || isHidden(project)) continue;
     const managedPaths = worktreesByRepo.get(repo.id) ?? [];
     const cleanupRes = await gitService.cleanupStaleLocks({
       repoId: repo.id,
@@ -286,7 +289,6 @@ export async function runStartupRecovery(
     journalByTurn.set(row.turnId, list);
   }
 
-  let orchState = deps.mainDb.readOrchestratorState();
   const interruptedTurnIds: string[] = [];
   const promotedMessageIds: string[] = [];
 

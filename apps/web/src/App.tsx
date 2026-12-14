@@ -68,6 +68,7 @@ import type { CreateSubscriptionInput } from "./components/SubscriptionsPanel.js
 import { SystemStatusBar } from "./components/SystemStatusBar.js";
 import type { TaskBoardViewMode } from "./components/TaskBoard.js";
 import { createWorkspacePanels, WorkspaceHeader } from "./components/WorkspaceHeader.js";
+import { type ModelChoice, type ModelHistory, rememberModel } from "./model-options.js";
 import { contextForProject, projectActivity } from "./project-activity.js";
 import {
   formatConnectionModeLabel,
@@ -75,7 +76,12 @@ import {
   type RemoteAuthState,
 } from "./remote-auth.js";
 import { createWorkspaceStore } from "./store.js";
-import { loadPersistedUiSession, savePersistedUiSession } from "./ui-session-storage.js";
+import {
+  loadDesktopModelPreferences,
+  loadPersistedUiSession,
+  saveDesktopModelPreferences,
+  savePersistedUiSession,
+} from "./ui-session-storage.js";
 import { createWorkspaceWsClient, type WorkspaceWsClient } from "./ws-client.js";
 
 export const COORDINATOR_TASK_DISPATCH_TEMPLATE = "Create and dispatch a tracked task to: ";
@@ -105,7 +111,19 @@ export function resolveComposerBlockedReason(input: {
 
 export function App() {
   let wsClient: WorkspaceWsClient | null = null;
-  const initialSession = loadPersistedUiSession();
+  const initialSession = { ...loadDesktopModelPreferences(), ...loadPersistedUiSession() };
+  const [recentModels, setRecentModels] = createSignal<readonly ModelChoice[]>(
+    initialSession.recentModels ?? [],
+  );
+  const modelHistory: ModelHistory = {
+    get connected() {
+      return wsClient?.status() === "connected";
+    },
+    get recent() {
+      return recentModels();
+    },
+    load: (engine, id) => wsClient?.loadModels(engine, id) ?? Promise.resolve({}),
+  };
 
   const [draftsByThread, setDraftsByThread] = createSignal<Record<string, string>>(
     initialSession.draftsByThread ?? {},
@@ -178,6 +196,9 @@ export function App() {
   const [chatOptions, setChatOptions] = createSignal<Record<string, SwitchEngineInput>>(
     initialSession.chatOptions ?? {},
   );
+  createEffect(() =>
+    saveDesktopModelPreferences({ chatOptions: chatOptions(), recentModels: recentModels() }),
+  );
   const [startingComparison, setStartingComparison] = createSignal(false);
   type PendingDraftSettlement =
     | {
@@ -203,7 +224,7 @@ export function App() {
         readonly previous: ReadonlySet<string>;
       }
     | {
-        readonly kind: "repository";
+        readonly kind: "repository" | "library";
         readonly settle: (error?: string) => void;
       }
     | {
@@ -304,6 +325,12 @@ export function App() {
           panels.close();
           store.selectProjectThread(settlement.projectId, settlement.threadId);
         }
+        return;
+      }
+      if (settlement.kind === "library") {
+        const error = store.state.lastError;
+        settlement.settle(ok ? undefined : (error?.message ?? "Could not update this item."));
+        if (!ok && error?.commandId === commandId) store.clearError();
         return;
       }
       if (settlement.kind === "repository") {
@@ -800,6 +827,7 @@ export function App() {
       taskShowCancelled: taskShowCancelled(),
       draftsByThread: draftsByThread(),
       chatOptions: chatOptions(),
+      recentModels: recentModels(),
       goalDraftsByProject: goalDraftsByProject(),
       prDraftsByKey: prDraftsByKey(),
       archNewByProject: archNewByProject(),
@@ -1774,8 +1802,18 @@ export function App() {
           )}
         </Show>
         <LeftSidebar
+          modelHistory={modelHistory}
           onNewChat={handleNewChat}
           onMoveChat={requestMove}
+          libraryItems={store.state.libraryItems}
+          onManage={(command, settle) => {
+            const result = wsClient?.sendChatCommand(command);
+            if (!result?.sent) {
+              settle("Unable to send. Check your connection and try again.");
+              return;
+            }
+            pendingDraftSettlements.set(result.commandId, { kind: "library", settle });
+          }}
           movingChat={movingChat()}
           visible={panels.left()}
           onClose={panels.toggleLeft}
@@ -1866,6 +1904,11 @@ export function App() {
             when={selectedArena()}
             fallback={
               <ChatTimeline
+                modelHistory={modelHistory}
+                switchingModel={Object.values(store.state.pendingCommands).some(
+                  (entry) =>
+                    entry.type === "SwitchEngine" && entry.threadId === composerThread()?.id,
+                )}
                 activity={activity()}
                 onOpenPanel={openPanel}
                 onSelectArena={handleSelectArena}
@@ -1922,6 +1965,9 @@ export function App() {
                 appliedConfigByKey={appliedConfigByKey()}
                 onAppliedConfigChange={(key, next) => {
                   setAppliedConfigByKey((prev) => ({ ...prev, [key]: next }));
+                  const engine = composerThread()?.preferredEngine;
+                  if (engine && next.model)
+                    setRecentModels((prev) => rememberModel(prev, { engine, ...next }));
                 }}
                 onSendPrompt={handleSendPrompt}
                 onBtwRequested={handleBtwRequested}

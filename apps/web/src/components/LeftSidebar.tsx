@@ -3,6 +3,7 @@ import {
   type ArenaGroup,
   CHAT_SCOPE,
   type EngineId,
+  type LibraryItem,
   type Project,
   type ProjectRepository,
   type ProjectThreadSummary,
@@ -12,6 +13,7 @@ import {
   type ThreadWorktreeInfo,
 } from "@anyprojects/contracts";
 import {
+  Archive,
   Blocks,
   ChevronDown,
   Clock3,
@@ -19,22 +21,25 @@ import {
   Folder,
   FolderOpen,
   GitCompare,
-  MessageSquare,
   Monitor,
   PanelLeft,
   Plus,
   Radio,
   Settings2,
   SquarePen,
+  Trash2,
   TriangleAlert,
   X,
 } from "lucide";
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import type { ModelHistory } from "../model-options.js";
 import { THREAD_LABEL } from "../project-activity.js";
 import type { ConnectionModeLabel } from "../remote-auth.js";
 import type { ConnectionStatus } from "../ws-client.js";
-import { ENGINE_META, ThreadStatusDot } from "./EngineBadge.js";
+import { ENGINE_META, ProviderIcon, ThreadStatusDot } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
+import { LibraryDialog, type LibraryView, type ManageLibrary } from "./LibraryDialog.js";
+import { ModelPicker } from "./ModelPicker.js";
 import { chatMoveBlockedReason, type MovableChat } from "./MoveChatDialog.js";
 import { RepositorySelect, repositoryName, threadTarget } from "./RepositoryControls.js";
 import type { RightPaneTab } from "./RightInspector.js";
@@ -43,8 +48,6 @@ import {
   isUntrustedSubscription,
   SubscriptionSourceBadge,
 } from "./SubscriptionsPanel.js";
-
-const EFFORT_OPTIONS = ["", "low", "medium", "high", "xhigh"] as const;
 
 export function inferProjectNameFromPath(rootPath: string): string {
   const trimmed = rootPath.trim().replace(/[\\/]+$/, "");
@@ -472,9 +475,12 @@ export function buildWorkerThreadInput(
 }
 
 export interface LeftSidebarProps {
+  readonly modelHistory: ModelHistory;
   readonly onNewChat: (projectId?: string) => void;
   readonly onMoveChat: (source: MovableChat, target?: string) => void;
   readonly movingChat: boolean;
+  readonly libraryItems: readonly LibraryItem[];
+  readonly onManage: ManageLibrary;
   readonly repositories: readonly ProjectRepository[];
   readonly startWithRepository: boolean;
   readonly connectionStatus: ConnectionStatus;
@@ -528,6 +534,11 @@ const ARENA_STATUS = {
 } as const;
 
 export function LeftSidebar(props: LeftSidebarProps) {
+  const [libraryView, setLibraryView] = createSignal<LibraryView>();
+  const menuOpen = (projectId: string | undefined, threadId?: string) => {
+    const view = libraryView();
+    return view?.kind === "menu" && view.item.projectId === projectId && view.chat?.id === threadId;
+  };
   let projectDialog: HTMLDialogElement | undefined;
   const [projectName, setProjectName] = createSignal("");
   const [projectNameEdited, setProjectNameEdited] = createSignal(false);
@@ -805,6 +816,12 @@ export function LeftSidebar(props: LeftSidebarProps) {
     const status = () => item()?.status ?? "idle";
     const coordinator = () => item()?.role === "coordinator";
     const chat = () => item()?.role === "chat";
+    const provider = () => {
+      const row = item();
+      return row && row.role !== "coordinator" ? ENGINE_META[row.preferredEngine] : undefined;
+    };
+    const showStatus = () =>
+      !coordinator() && (!chat() || (status() !== "idle" && status() !== "completed"));
     const canMove = () =>
       chat() &&
       props.isConnected &&
@@ -830,6 +847,14 @@ export function LeftSidebar(props: LeftSidebarProps) {
     };
     const title = () => item()?.title ?? id;
     const reminder = () => (status() === "archived" ? null : item()?.remindAt);
+    const statusLabel = () => {
+      const time = reminder();
+      return time ? formatReminderTime(time) : THREAD_LABEL[status()];
+    };
+    const providerSummary = () => {
+      const engine = provider();
+      return engine ? `${engine.label} · ${statusLabel()}` : undefined;
+    };
     const conflicts = () =>
       props.conflictsByThread[id]?.flatMap((c) => c.conflictingFiles).join(", ");
     return (
@@ -838,6 +863,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
           type="button"
           data-thread-item="true"
           data-chat-item={chat() ? "true" : undefined}
+          data-engine={provider()?.id}
           draggable={canMove()}
           onDragStart={(ev) => {
             const t = source();
@@ -855,7 +881,14 @@ export function LeftSidebar(props: LeftSidebarProps) {
           data-reminded-worker={reminder() ? id : undefined}
           data-archived-worker={status() === "archived" ? id : undefined}
           aria-current={selected() ? "page" : undefined}
-          title={[title(), targetLabel(), branch(), item()?.thread?.remindNote, conflicts()]
+          title={[
+            title(),
+            providerSummary(),
+            targetLabel(),
+            branch(),
+            item()?.thread?.remindNote,
+            conflicts(),
+          ]
             .filter(Boolean)
             .join("\n")}
           onClick={() => {
@@ -863,36 +896,43 @@ export function LeftSidebar(props: LeftSidebarProps) {
             if (t) props.onSelectProjectThread(t.projectId, id);
           }}
         >
-          <Show
-            when={coordinator() || (chat() && (status() === "idle" || status() === "completed"))}
-            fallback={
-              <Show when={reminder()} fallback={<ThreadStatusDot status={status()} />}>
-                <Icon name={Clock3} size={14} />
-              </Show>
-            }
-          >
-            <Icon name={coordinator() ? Blocks : MessageSquare} size={15} />
+          <Show when={provider()} fallback={<Icon name={Blocks} size={15} />}>
+            {(engine) => <ProviderIcon engine={engine().id} />}
           </Show>
           <span class="min-w-0 flex-1">
-            <span class="block truncate">{coordinator() ? "Coordinator" : title()}</span>
+            <span class="flex items-center gap-1.5">
+              <span class="flex-1 truncate">{coordinator() ? "Coordinator" : title()}</span>
+              <Show when={showStatus()}>
+                <span class="inline-flex shrink-0" aria-hidden="true">
+                  <Show when={reminder()} fallback={<ThreadStatusDot status={status()} />}>
+                    <Icon name={Clock3} size={14} />
+                  </Show>
+                </span>
+              </Show>
+              <Show when={!coordinator() && item()?.pendingPermissionCount}>
+                {(n) => (
+                  <span class="shrink-0 text-xs text-amber-300">
+                    {n()} approval{n() === 1 ? "" : "s"}
+                  </span>
+                )}
+              </Show>
+            </span>
+            <Show when={chat()}>
+              <span class="sr-only">{providerSummary()}</span>
+            </Show>
             <Show when={!coordinator() && !chat()}>
-              <span class="block truncate text-[11.5px] text-zinc-400">
-                {ENGINE_META[item()?.preferredEngine ?? "claude"].label} ·{" "}
-                {reminder() ? formatReminderTime(reminder() ?? null) : THREAD_LABEL[status()]}
-                {item()?.readOnly ? " · Read only" : ""}
-                <Show when={targetLabel()} keyed>
-                  {(target) => ` · ${target}`}
-                </Show>
+              <span class="flex text-[11.5px] text-zinc-400">
+                <span class="truncate">{provider()?.label}</span>
+                <span class="max-w-full shrink-0 truncate">&nbsp;· {statusLabel()}</span>
+                <span class="flex-1 truncate">
+                  {item()?.readOnly ? "\u00a0· Read only" : ""}
+                  <Show when={targetLabel()} keyed>
+                    {(target) => `\u00a0· ${target}`}
+                  </Show>
+                </span>
               </span>
             </Show>
           </span>
-          <Show when={!coordinator() && item()?.pendingPermissionCount}>
-            {(n) => (
-              <span class="text-xs text-amber-300">
-                {n()} approval{n() === 1 ? "" : "s"}
-              </span>
-            )}
-          </Show>
           <Show when={item()?.conflictCount}>
             <Icon
               name={TriangleAlert}
@@ -906,13 +946,30 @@ export function LeftSidebar(props: LeftSidebarProps) {
           <button
             type="button"
             class="ap-icon ap-chat-menu"
-            aria-label={`Move chat ${title()}`}
-            aria-haspopup="dialog"
-            title={chatMoveBlockedReason(status()) ?? "Move chat"}
-            disabled={!canMove()}
-            onClick={() => {
+            aria-label={`Chat actions for ${title()}`}
+            aria-haspopup="menu"
+            aria-expanded={menuOpen(item()?.projectId, id)}
+            title="Chat actions"
+            disabled={!props.isConnected || props.movingChat}
+            onClick={(event) => {
               const t = source();
-              if (t) props.onMoveChat(t);
+              if (!t) return;
+              setLibraryView({
+                kind: "menu",
+                anchor: event.currentTarget,
+                chat: t,
+                item: {
+                  projectId: t.projectId,
+                  name: t.title,
+                  target: { kind: "chat", threadId: t.id },
+                  version:
+                    item()?.thread?.library?.version ??
+                    props.threadSummaries[id]?.library?.version ??
+                    0,
+                },
+                blocked: () =>
+                  !!chatMoveBlockedReason(status()) || !!item()?.pendingPermissionCount,
+              });
             }}
           >
             <Icon name={Ellipsis} size={16} />
@@ -944,7 +1001,15 @@ export function LeftSidebar(props: LeftSidebarProps) {
         aria-label="Project navigation"
       >
         <div class="ap-pane-head">
-          <Icon name={Blocks} class="text-sky-300" size={21} />
+          <img
+            src={`${import.meta.env.BASE_URL}anyprojects.svg`}
+            width={28}
+            height={28}
+            class="shrink-0 select-none"
+            alt=""
+            aria-hidden="true"
+            draggable={false}
+          />
           <span class="text-[15px] font-semibold tracking-tight">AnyProjects</span>
           <button
             type="button"
@@ -1117,6 +1182,35 @@ export function LeftSidebar(props: LeftSidebarProps) {
                             !
                           </span>
                         </Show>
+                        <Show when={props.canEdit}>
+                          <button
+                            type="button"
+                            class="ap-icon ap-project-menu"
+                            aria-label={`Project actions for ${project()?.name ?? projectId}`}
+                            title="Project actions"
+                            aria-haspopup="menu"
+                            aria-expanded={menuOpen(projectId)}
+                            disabled={!props.isConnected || props.movingChat}
+                            onClick={(event) => {
+                              const p = project();
+                              if (!p) return;
+                              setLibraryView({
+                                kind: "menu",
+                                anchor: event.currentTarget,
+                                item: {
+                                  projectId,
+                                  name: p.name,
+                                  target: { kind: "project" },
+                                  version: p.library?.version ?? 0,
+                                },
+                                blocked: () =>
+                                  stats().runningCount > 0 || stats().pendingPermissionCount > 0,
+                              });
+                            }}
+                          >
+                            <Icon name={Ellipsis} size={16} />
+                          </button>
+                        </Show>
                       </div>
                     </div>
 
@@ -1180,50 +1274,28 @@ export function LeftSidebar(props: LeftSidebarProps) {
                               class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[12px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-500"
                               required
                             />
-                            <select
-                              aria-label="New Worker Engine"
-                              value={threadDraft().engine}
-                              onChange={(ev) =>
+                            <ModelPicker
+                              scope={projectId}
+                              history={props.modelHistory}
+                              value={{
+                                engine: threadDraft().engine,
+                                model: threadDraft().model || null,
+                                effort: threadDraft().effort || null,
+                              }}
+                              disabled={!props.isConnected || !props.canEdit}
+                              remembered={(engine) =>
+                                engine === threadDraft().engine
+                                  ? threadDraft()
+                                  : threadDraft().modelByEngine?.[engine]
+                              }
+                              onChoose={(next) =>
                                 updateNewThreadDraft(projectId, {
-                                  engine: ev.currentTarget.value as EngineId,
+                                  engine: next.engine,
+                                  model: next.model ?? "",
+                                  effort: next.effort ?? "",
                                 })
                               }
-                              class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 text-[11.5px] text-zinc-200"
-                            >
-                              <For each={ALL_ENGINE_IDS}>
-                                {(id) => <option value={id}>{ENGINE_META[id].label}</option>}
-                              </For>
-                            </select>
-                            <div class="space-y-1.5">
-                              <input
-                                type="text"
-                                aria-label="New Worker Model"
-                                placeholder="Model override (optional)"
-                                value={threadDraft().model}
-                                onInput={(ev) =>
-                                  updateNewThreadDraft(projectId, { model: ev.currentTarget.value })
-                                }
-                                class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500"
-                              />
-                              <select
-                                aria-label="New Worker Effort"
-                                value={threadDraft().effort}
-                                onChange={(ev) =>
-                                  updateNewThreadDraft(projectId, {
-                                    effort: ev.currentTarget.value,
-                                  })
-                                }
-                                class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 font-mono text-[11px] text-zinc-200"
-                              >
-                                <For each={EFFORT_OPTIONS}>
-                                  {(opt) => (
-                                    <option value={opt}>
-                                      {opt === "" ? "Effort: default" : `Effort: ${opt}`}
-                                    </option>
-                                  )}
-                                </For>
-                              </select>
-                            </div>
+                            />
                             <Show
                               when={
                                 loaded() &&
@@ -1392,6 +1464,28 @@ export function LeftSidebar(props: LeftSidebarProps) {
           </Show>
         </div>
         <footer>
+          <Show when={props.canEdit}>
+            <div class="ap-library-nav">
+              <button
+                type="button"
+                class="ap-nav-row"
+                aria-haspopup="dialog"
+                onClick={() => setLibraryView({ kind: "list", status: "archived" })}
+              >
+                <Icon name={Archive} size={16} />
+                Archive
+              </button>
+              <button
+                type="button"
+                class="ap-nav-row"
+                aria-haspopup="dialog"
+                onClick={() => setLibraryView({ kind: "list", status: "trashed" })}
+              >
+                <Icon name={Trash2} size={16} />
+                Trash
+              </button>
+            </div>
+          </Show>
           <button type="button" class="ap-nav-row" onClick={() => props.onOpenPanel("settings")}>
             <Icon name={Settings2} size={16} />
             Settings &amp; status
@@ -1420,6 +1514,19 @@ export function LeftSidebar(props: LeftSidebarProps) {
           </button>
         </footer>
       </aside>
+      <Show when={libraryView()} keyed>
+        {(initial) => (
+          <LibraryDialog
+            initial={initial}
+            items={props.libraryItems}
+            projects={props.projects}
+            connected={props.isConnected && props.canEdit}
+            onManage={props.onManage}
+            onMove={props.onMoveChat}
+            onClose={() => setLibraryView(undefined)}
+          />
+        )}
+      </Show>
       <dialog
         ref={projectDialog}
         class="ap-project-dialog ap-scroll"

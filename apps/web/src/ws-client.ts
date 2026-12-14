@@ -3,6 +3,7 @@ import {
   type ClientFrame,
   type EngineId,
   isClientFrameAllowedForAuthContext,
+  type ModelCatalog,
   type PermissionDecision,
   REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
   type RemoteScope,
@@ -22,6 +23,7 @@ import {
   isPreviewResult,
   type ObservePreviews,
 } from "./arena-preview.js";
+import { isModelCatalog } from "./model-options.js";
 import {
   appendPairingTokenToWsUrl,
   consumePairingTokenFromWindow,
@@ -114,6 +116,10 @@ function isServerFrame(value: unknown): value is ServerFrame {
     return false;
   }
   const obj = value as { t?: unknown; requestId?: unknown };
+  if (obj.t === "modelCatalog")
+    return (
+      typeof obj.requestId === "string" && isModelCatalog((value as { catalog?: unknown }).catalog)
+    );
   if (obj.t === "arenaPreview") {
     const frame = value as { arenaId?: unknown; previews?: unknown };
     return (
@@ -307,6 +313,43 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     };
   };
 
+  // 同じプロバイダーでも、入力欄と Worker 作成画面の要求を独立して完了させる。
+  const catalogRequests = new Map<
+    string,
+    {
+      engine: EngineId;
+      resolve: (catalog: ModelCatalog) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+  function finishModels(id: string, catalog: ModelCatalog = {}) {
+    const request = catalogRequests.get(id);
+    if (!request) return;
+    clearTimeout(request.timer);
+    catalogRequests.delete(id);
+    const { engine } = request;
+    request.resolve(catalog[engine] ? { [engine]: catalog[engine] } : {});
+  }
+  function clearModels() {
+    for (const id of catalogRequests.keys()) finishModels(id);
+  }
+
+  function loadModels(engine: EngineId, threadId?: string): Promise<ModelCatalog> {
+    const id = ulid();
+    const frame: ClientFrame = {
+      t: "requestModelCatalog",
+      engine,
+      requestId: id,
+      ...(threadId ? { threadId } : {}),
+    };
+    if (!isClientFrameAllowedForAuthContext(frame, store.state.authContext))
+      return Promise.resolve({});
+    return new Promise((resolve) => {
+      catalogRequests.set(id, { engine, resolve, timer: setTimeout(() => finishModels(id), 8000) });
+      if (!sendFrame(frame)) finishModels(id);
+    });
+  }
+
   function requestBody(mid: string): boolean {
     return sendFrame({ t: "requestBody", mid });
   }
@@ -367,12 +410,15 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   // 切断した接続の ACK は受け取れない。入力を残して操作を解放し、再送はしない。
   function releaseChatCommands(): void {
     for (const pending of Object.values(store.state.pendingCommands)) {
-      if (!isPendingChatCommand(pending)) continue;
+      if (!isPendingChatCommand(pending) && pending.type !== "SwitchEngine") continue;
       store.onCommandError({
         t: "command.error",
         commandId: pending.commandId,
         code: "CONNECTION_LOST",
-        message: "Connection lost. Check the chat list before trying again.",
+        message:
+          pending.type === "SwitchEngine"
+            ? "Connection lost. Check the selected model after reconnecting."
+            : "Connection lost. Check the chat list before trying again.",
       });
     }
   }
@@ -401,6 +447,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
 
     batch(() => {
       setStatus(reconnectAttempt() > 0 ? "reconnecting" : "connecting");
+      clearModels();
       forgetPreview(false);
       latestDiffRequestIdByThread.clear();
       clearAllDiffTimers();
@@ -438,11 +485,15 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       }
       // A late snapshot for a previous selection must not select that project
       // again and trigger another subscription. The initial default is unscoped.
-      if (
-        parsed.t === "snapshot" &&
-        activeProjectId &&
-        parsed.state.projectId !== activeProjectId
-      ) {
+      if (parsed.t === "snapshot" && activeProjectId) {
+        if ((parsed.redirectedFrom ?? parsed.state.projectId) !== activeProjectId) return;
+        if (parsed.redirectedFrom) {
+          activeProjectId = parsed.state.projectId;
+          activeLiveThreads = [];
+        }
+      }
+      if (parsed.t === "modelCatalog") {
+        finishModels(parsed.requestId, parsed.catalog);
         return;
       }
       if (parsed.t === "arenaPreview") {
@@ -477,6 +528,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       }
       socket = null;
       releaseChatCommands();
+      clearModels();
       forgetPreview(false);
       latestDiffRequestIdByThread.clear();
       clearAllDiffTimers();
@@ -546,6 +598,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     }
     batch(() => {
       setStatus("disconnected");
+      clearModels();
       forgetPreview(false);
       latestDiffRequestIdByThread.clear();
       clearAllDiffTimers();
@@ -628,11 +681,18 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
 
   function sendChatCommand(
-    payload: Extract<ClientCommandPayload, { type: "StartChat" | "MoveChat" }>,
+    payload: Extract<
+      ClientCommandPayload,
+      { type: "StartChat" | "MoveChat" | "ManageLibraryItem" }
+    >,
   ) {
     const commandId = ulid();
     // メッセージの先行表示とは独立に、所属変更を含むコミットの応答を待つ。
-    store.trackPendingCommand({ commandId, type: payload.type, threadId: payload.threadId });
+    store.trackPendingCommand({
+      commandId,
+      type: payload.type,
+      ...("threadId" in payload ? { threadId: payload.threadId } : {}),
+    });
     return sendCommand(payload, commandId);
   }
 
@@ -1414,6 +1474,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     setLiveThreads,
     resubscribe,
     requestBody,
+    loadModels,
     requestDiff,
     canPreview,
     observePreviews,

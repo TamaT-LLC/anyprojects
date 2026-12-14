@@ -1,4 +1,4 @@
-import { CHAT_SCOPE } from "@anyprojects/contracts";
+import { CHAT_SCOPE, isHidden } from "@anyprojects/contracts";
 import { ulid } from "ulid";
 import { isTurnActive } from "../orchestrator/state-machine.js";
 import type { CommandQueue } from "./command-queue.js";
@@ -118,6 +118,8 @@ export class ReminderScheduler {
       const dueThreads = Object.values(state.threads)
         .filter(
           (thread) =>
+            !isHidden(thread) &&
+            !isHidden(state.projects[thread.projectId]) &&
             thread.remindAt !== null &&
             thread.remindAt <= currentNow &&
             thread.status !== "archived" &&
@@ -165,7 +167,8 @@ export class ReminderScheduler {
         }
       }
 
-      const defaultProjectId = Object.keys(state.projects)[0] ?? CHAT_SCOPE;
+      const defaultProjectId =
+        Object.values(state.projects).find((project) => !isHidden(project))?.id ?? CHAT_SCOPE;
       if (!this.closed) {
         for (const circuit of Object.values(state.engineCircuits)) {
           if (this.closed) {

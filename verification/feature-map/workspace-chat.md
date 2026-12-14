@@ -24,6 +24,14 @@
 3. サイドバーの `[data-chat-item="true"]` を既存のプロジェクトにドロップする。再読み込み後も同じ会話・選択・履歴が残る。実サーバーへのローカル接続では **Inbox → Chat files** に同じフォルダが表示される。
 4. Bombadil は `exercisesUnfiledChat` と `exercisesAddChatToProject` で発話と応答のある未所属・所属済みチャットを探索する。`chatsAreUniqueAndSeparateFromWorkers` で重複と Worker 欄への混入を検査する。
 
+## アーカイブとゴミ箱
+
+1. チャットの **Chat actions for …** またはプロジェクトの **Project actions for …** を開く。**Rename** で空白のみの名前を保存できないこと、日本語の名前で保存して再接続後も反映されることを確認する。
+2. **Archive** で非表示にした項目を、サイドバー下部の **Archive** から **Restore** する。履歴が残り、一覧に項目が重複しないことを確認する。実行中は非表示の操作が無効になる。
+3. **Move to trash** の確認画面をキャンセルして変更がないことを確認する。テスト用の項目で確定し、**Trash** に期限が出ること、**Restore** で元に戻ることを確認する。
+4. テスト用のプロジェクトで **Keep chats** と **Move chats to trash too** の両方を試す。前者は未所属へ移り、後者はプロジェクトを復元すると所属が戻る。ローカルの Git リポジトリと作業ファイルは両方の操作で残る。
+5. Bombadil の `libraryActionsAreSafe` は Worker 欄にチャット用メニューが出ないことを検査する。プロジェクトの削除確認を開いた際は、チャットの扱いが二択で片方だけ選択されていること、復元期間とファイルが残る旨の説明があることも検査する。
+
 ## リポジトリの接続確認
 
 1. **New project** で名前だけを入力し、Coordinator と Git なしの Worker が使えることを確認する。

@@ -721,6 +721,7 @@ export class AcpSessionClient {
   private nextRequestId = 1;
   private caps: EngineCaps | undefined;
   private sessionId: string | undefined;
+  private sessionModels: unknown;
   private sessionConfigOptions: readonly Record<string, unknown>[] = [];
   private stderrBuffer = "";
   private exitCode: number | null = null;
@@ -940,6 +941,8 @@ export class AcpSessionClient {
     }
     this.sessionId = sessionId;
     this.toolMetadata.clear();
+    this.sessionModels = rawResult["models"];
+    this.sessionConfigOptions = [];
     this.captureConfigOptions(rawResult["configOptions"]);
 
     return {
@@ -989,6 +992,8 @@ export class AcpSessionClient {
           : null;
       const effectiveSessionId = returnedSessionId ?? params.sessionId;
       this.sessionId = effectiveSessionId;
+      this.sessionModels = rawResult["models"];
+      this.sessionConfigOptions = [];
       this.captureConfigOptions(rawResult["configOptions"]);
       return {
         sessionId: effectiveSessionId,
@@ -1097,6 +1102,13 @@ export class AcpSessionClient {
 
     const timeoutMs = options?.timeoutMs ?? this.defaultRequestTimeoutMs;
     const modelConfigId = this.resolveConfigOptionId("model", ["model"]) ?? "model";
+    const recordModel = () => {
+      if (targetSessionId !== this.sessionId) return;
+      this.sessionModels = { ...asRecord(this.sessionModels), currentModelId: trimmedModel };
+      this.sessionConfigOptions = this.sessionConfigOptions.map((option) =>
+        option["id"] === modelConfigId ? { ...option, currentValue: trimmedModel } : option,
+      );
+    };
 
     try {
       const raw = await this.sendRequest(
@@ -1108,8 +1120,9 @@ export class AcpSessionClient {
         },
         { timeoutMs },
       );
+      recordModel();
       const rawResult = asRecord(raw);
-      if (rawResult["configOptions"] !== undefined) {
+      if (targetSessionId === this.sessionId && rawResult["configOptions"] !== undefined) {
         this.captureConfigOptions(rawResult["configOptions"]);
       }
       return {
@@ -1137,6 +1150,7 @@ export class AcpSessionClient {
         },
         { timeoutMs },
       );
+      recordModel();
       return {
         applied: true,
         requiresRespawn: false,
@@ -1951,6 +1965,22 @@ export class AcpSessionClient {
       },
     };
     return baseMeta;
+  }
+
+  /** 既存セッションの候補のみを参照し、一覧取得のためにセッションを作らない。 */
+  getModelOptions() {
+    const option = (category: string, ids: string[]) => {
+      const id = this.resolveConfigOptionId(category, ids);
+      return id ? this.sessionConfigOptions.find((item) => item["id"] === id) : undefined;
+    };
+    const model = option("model", ["model"]);
+    return {
+      currentModel: model?.["currentValue"] ?? asRecord(this.sessionModels)["currentModelId"],
+      models: model?.["options"] ?? asRecord(this.sessionModels)["availableModels"],
+      efforts: option("thought_level", ["effort", "thought_level", "reasoning_effort"])?.[
+        "options"
+      ],
+    };
   }
 
   private captureConfigOptions(raw: unknown): void {

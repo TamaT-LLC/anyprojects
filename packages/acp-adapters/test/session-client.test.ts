@@ -254,6 +254,7 @@ rl.on("line", (line) => {
         result: {
           sessionId: "sess-1",
           ...(configOptions ? { configOptions } : {}),
+          ...(scenario === "set_model_only" ? {models:{currentModelId:"old",availableModels:[{modelId:"old"},{modelId:"gemini-2.5-pro"}]}} : {}),
           _meta: {
             receivedMcpServers: recordedMcpServers,
             receivedParams: msg.params,
@@ -1243,7 +1244,10 @@ describe("AcpSessionClient", () => {
       await client.initialize();
       await client.newSession();
 
+      const previous = client.getModelOptions();
+      expect(previous.currentModel).toBe("old");
       const modelRes = await client.setModel("gemini-2.5-pro");
+      expect(client.getModelOptions()).toEqual({ ...previous, currentModel: "gemini-2.5-pro" });
       expect(modelRes).toEqual({
         applied: true,
         requiresRespawn: false,

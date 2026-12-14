@@ -3,6 +3,7 @@ import {
   type ClientFrame,
   newConversation,
   type ServerFrame,
+  TRASH_RETENTION_MS,
 } from "@anyprojects/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createWorkspaceStore } from "../src/store.js";
@@ -44,6 +45,47 @@ class MockWebSocket implements WebSocketLike {
 describe("WorkspaceWsClient", () => {
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("同一エンジンのモデル取得を要求ごとに処理し、切断時に待機を終える", async () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const socket = new MockWebSocket("ws://localhost/ws");
+    const client = createWorkspaceWsClient({ store, createSocket: () => socket });
+    const requestId = () => {
+      const frame = socket.sent.at(-1);
+      if (frame?.t !== "requestModelCatalog") throw new Error("モデル一覧の要求がありません");
+      return frame.requestId;
+    };
+    try {
+      socket.simulateOpen();
+      const past = client.loadModels("codex", "a");
+      const oldId = requestId();
+      const other = client.loadModels("grok");
+      const latest = client.loadModels("codex", "b");
+      const id = requestId();
+      expect(socket.sent.at(-1)).toMatchObject({ threadId: "b", engine: "codex" });
+      socket.simulateMessage({
+        t: "modelCatalog",
+        requestId: oldId,
+        catalog: { codex: { models: [] } },
+      });
+      expect(await past).toEqual({ codex: { models: [] } });
+      const codex = { models: [{ id: "m", label: "M" }] };
+      socket.simulateMessage({ t: "modelCatalog", requestId: id, catalog: { codex } });
+      expect(await latest).toEqual({ codex });
+      const change = client.switchEngine({
+        threadId: "b",
+        projectId: "p",
+        engine: "codex",
+        model: "m",
+      });
+      expect(store.state.pendingCommands[change.commandId]).toBeDefined();
+      socket.simulateClose();
+      expect(await other).toEqual({});
+      expect(store.state.pendingCommands[change.commandId]).toBeUndefined();
+    } finally {
+      client.dispose();
+    }
   });
 
   it("初回の応答をデルタより後に受けても、新しいチャットと移動の完了を一度ずつ通知する", () => {
@@ -193,7 +235,172 @@ describe("WorkspaceWsClient", () => {
     },
   );
 
-  it("初回送信や移動の確定前に切断しても操作を解放し、再接続で自動再送しない", () => {
+  it("削除先の購読へ移動し、再接続時の一覧で他の購読先の古い項目を消す", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const socket = new MockWebSocket("ws://localhost/ws");
+    const client = createWorkspaceWsClient({
+      store,
+      initialProjectId: "p",
+      createSocket: () => socket,
+    });
+    const chat = newConversation(
+      { id: "c", projectId: "p", title: "メモ", preferredEngine: "codex", role: "chat" },
+      1,
+    );
+    const frame = {
+      t: "snapshot",
+      epoch: "ep",
+      seq: 1,
+      state: {
+        projectId: "p",
+        projects: {},
+        repositories: {},
+        threads: { c: chat },
+        turns: {},
+        timeline: {},
+        items: {},
+        permissions: {},
+      },
+    } as const;
+    const hidden = {
+      t: "snapshot",
+      epoch: "ep",
+      seq: 4,
+      redirectedFrom: "p",
+      state: {
+        ...frame.state,
+        projectId: CHAT_SCOPE,
+        threads: {},
+        libraryItems: [
+          {
+            projectId: "p",
+            name: "調査",
+            target: { kind: "project" },
+            library: { status: "archived", version: 1, changedAt: 1 },
+          },
+        ],
+      },
+    } as const;
+    try {
+      socket.simulateOpen();
+      socket.simulateMessage(frame);
+      expect(store.state.selectedThreadId).toBe("c");
+      socket.simulateMessage(hidden);
+      expect(store.state.projectId).toBe(CHAT_SCOPE);
+      expect(store.state.composingChat).toBe(true);
+      expect(store.state.selectedThreadId).toBeNull();
+      expect(store.state.libraryItems).toHaveLength(1);
+      expect(store.state.threadSummaries.c).toBeUndefined();
+      client.resubscribe();
+      expect(socket.sent.at(-1)).toMatchObject({ projectId: CHAT_SCOPE, liveThreads: [] });
+      const summary = { ...chat, pendingPermissionCount: 0, conflictCount: 0 };
+      socket.simulateMessage({
+        t: "threadSummaries",
+        summaries: [summary],
+        libraryItems: [],
+        projects: [],
+      });
+      expect(store.state.libraryItems).toEqual([]);
+      expect(store.state.threadSummaries.c).toBeDefined();
+      socket.simulateMessage({
+        t: "threadSummaries",
+        summaries: [],
+        libraryItems: hidden.state.libraryItems,
+        projects: [],
+      });
+      expect(store.state.threadSummaries.c).toBeUndefined();
+      expect(store.state.seq).toBe(4);
+      client.setSubscription("q", []);
+      socket.simulateMessage({ ...hidden, seq: 5 });
+      expect(store.state.seq).toBe(4);
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("表示中のチャットを隠したら新規チャットに戻り、復元しても入力先が変わらない", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const chat = newConversation(
+      { id: "c", projectId: "p", title: "メモ", preferredEngine: "codex", role: "chat" },
+      1,
+    );
+    const other = { ...chat, id: "other", title: "別の会話" };
+    const active = {
+      projectId: "p",
+      projects: {},
+      repositories: {},
+      threads: { c: chat, other },
+      turns: {},
+      timeline: {},
+      items: {},
+      permissions: {},
+      libraryItems: [],
+    };
+    const snapshot = { t: "snapshot", epoch: "ep", seq: 1, state: active } as const;
+    try {
+      store.applyFrame(snapshot);
+      store.selectThread("c");
+      store.applyFrame({
+        ...snapshot,
+        seq: 2,
+        state: {
+          ...active,
+          threads: { other },
+          libraryItems: [
+            {
+              projectId: "p",
+              name: chat.title,
+              target: { kind: "chat", threadId: "c" },
+              library: { status: "archived", changedAt: 2, version: 1 },
+            },
+          ],
+        },
+      });
+      expect(store.state.composingChat).toBe(true);
+      expect(store.state.selectedThreadId).toBeNull();
+      expect(store.state.threadSummaries.c).toBeUndefined();
+      store.applyFrame({ ...snapshot, seq: 3 });
+      expect(store.state.composingChat).toBe(true);
+      expect(store.state.selectedThreadId).toBeNull();
+      expect(store.state.threadSummaries.c).toBeDefined();
+    } finally {
+      store.dispose();
+    }
+  });
+
+  it("画面を開いたまま30日経過しても期限切れの行を外し、復元した項目に古いタイマーが干渉しない", () => {
+    vi.useFakeTimers();
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const item = {
+      projectId: "p",
+      name: "調査",
+      target: { kind: "project" },
+      library: { status: "trashed", version: 1, changedAt: Date.now() },
+    } as const;
+    const archive = {
+      ...item,
+      projectId: "other",
+      library: { ...item.library, status: "archived" as const },
+    };
+    try {
+      store.applyFrame({ t: "threadSummaries", summaries: [], libraryItems: [item, archive] });
+      vi.advanceTimersByTime(TRASH_RETENTION_MS - 1);
+      expect(store.state.libraryItems).toHaveLength(2);
+      vi.advanceTimersByTime(1);
+      expect(store.state.libraryItems).toEqual([archive]);
+      store.applyFrame({ t: "threadSummaries", summaries: [], libraryItems: [item] });
+      expect(store.state.libraryItems).toHaveLength(0);
+      const fresh = { ...item, library: { ...item.library, changedAt: Date.now() } };
+      store.applyFrame({ t: "threadSummaries", summaries: [], libraryItems: [fresh] });
+      store.applyFrame({ t: "threadSummaries", summaries: [], libraryItems: [] });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      store.dispose();
+    }
+  });
+
+  it("初回送信や移動・削除の確定前に切断しても操作を解放し、再接続で自動再送しない", () => {
     vi.useFakeTimers();
     const settled = vi.fn();
     const store = createWorkspaceStore({
@@ -220,6 +427,13 @@ describe("WorkspaceWsClient", () => {
         text: "message",
         userMessageId: "u",
       });
+      const trash = client.sendChatCommand({
+        type: "ManageLibraryItem",
+        target: { kind: "project" },
+        action: { kind: "trash", chats: "keep" },
+        projectId: "a",
+        expectedVersion: 0,
+      });
       sockets[0]?.simulateClose();
       expect(store.state.pendingCommands).toEqual({});
       expect(store.state.composingChat).toBe(true);
@@ -236,6 +450,7 @@ describe("WorkspaceWsClient", () => {
       client.disconnect();
       expect(settled.mock.calls).toEqual([
         [first.commandId, false],
+        [trash.commandId, false],
         [move.commandId, false],
       ]);
       expect(store.state.pendingCommands).toEqual({});

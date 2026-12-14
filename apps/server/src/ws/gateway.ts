@@ -2,13 +2,18 @@ import { createServer, type Server as HttpServer, type IncomingMessage } from "n
 import type { AddressInfo } from "node:net";
 import { dirname, resolve } from "node:path";
 import {
+  ALL_ENGINE_IDS,
+  CHAT_SCOPE,
   type ClientCommandPayload,
   type ClientFrame,
   type DaemonStatusSnapshot,
+  type EngineId,
   type IssuedDeviceToken,
   isClientFrameAllowedForAuthContext,
+  isHidden,
   isSystemClientCommand,
   LOCAL_AUTH_CONTEXT,
+  type ModelCatalog,
   type PairedDeviceRecord,
   type Project,
   type ProjectionOp,
@@ -132,6 +137,7 @@ export interface SnapshotExtras {
 export type SnapshotExtrasProvider = () => SnapshotExtras;
 
 export interface WsGatewayOptions {
+  readonly getModelCatalog?: (engine: EngineId, threadId?: string) => Promise<ModelCatalog>;
   readonly epoch: string;
   readonly mainDb: MainDb;
   readonly commandQueue: CommandQueue;
@@ -196,6 +202,16 @@ function isClientFrame(value: unknown): value is ClientFrame {
         (typeof obj.arenaId === "string" && obj.arenaId.length > 0 && obj.arenaId.length <= 128))
     );
   }
+  if (obj.t === "requestModelCatalog") {
+    const { threadId, engine } = value as { threadId?: unknown; engine?: unknown };
+    return (
+      ALL_ENGINE_IDS.some((id) => id === engine) &&
+      typeof obj.requestId === "string" &&
+      obj.requestId.length > 0 &&
+      obj.requestId.length <= 128 &&
+      (threadId === undefined || (typeof threadId === "string" && threadId.length <= 256))
+    );
+  }
   if (obj.t === "requestDiff") {
     return obj.requestId === undefined || typeof obj.requestId === "string";
   }
@@ -244,6 +260,7 @@ export class WsGateway {
   private authSweepTimer: ReturnType<typeof setInterval> | null = null;
   private closed = false;
 
+  private readonly getModelCatalog: WsGatewayOptions["getModelCatalog"];
   private readonly clients = new Map<WebSocket, ClientSubscriptionState>();
   private readonly liveBuffers = new Map<string, LiveStreamEntry>();
   private readonly completedMessages = new Set<string>();
@@ -252,6 +269,7 @@ export class WsGateway {
   private unsubscribeQueue: (() => void) | null = null;
 
   constructor(options: WsGatewayOptions) {
+    this.getModelCatalog = options.getModelCatalog;
     this.epoch = options.epoch;
     this.mainDb = options.mainDb;
     this.commandQueue = options.commandQueue;
@@ -714,7 +732,53 @@ export class WsGateway {
     return anyDeferred;
   }
 
+  private sidebarFrame(): Extract<ServerFrame, { t: "threadSummaries" }> {
+    const { projects, threadSummaries, libraryItems } = this.mainDb.readSidebar();
+    return {
+      t: "threadSummaries",
+      projects: Object.values(projects),
+      summaries: Object.values(threadSummaries),
+      libraryItems,
+    };
+  }
+
+  private refreshLibrary(result: ExecutedCommandResult): void {
+    const affected = new Set(result.events.map((event) => event.projectId));
+    for (const id of affected) {
+      this.deltaHistory.delete(id);
+      this.lastSeqByProject.set(id, this.mainDb.readLatestSeq(id));
+    }
+    let sidebar: ServerFrame | undefined;
+    for (const client of this.clients.values()) {
+      if (
+        !client.subscribed ||
+        client.ws.readyState !== WebSocket.OPEN ||
+        !this.isClientStillAuthorized(client)
+      )
+        continue;
+      if (affected.has(client.projectId)) {
+        this.handleSubscribe(client, {
+          t: "subscribe",
+          projectId: client.projectId,
+          liveThreads: [...client.liveThreads].filter(
+            (id) =>
+              result.state.threads[id]?.projectId === client.projectId &&
+              !isHidden(result.state.threads[id]),
+          ),
+        });
+      } else {
+        sidebar ??= this.sidebarFrame();
+        this.sendFrame(client.ws, sidebar);
+      }
+    }
+  }
+
   private handleCommittedCommand(result: ExecutedCommandResult): void {
+    // 移動や非表示の差分だけでは履歴を再構成できない。関係する購読を同じコミットで更新する。
+    if (result.command.type === "ManageLibraryItem" || result.command.type === "MoveChat") {
+      this.refreshLibrary(result);
+      return;
+    }
     const ops = result.ops;
     if (ops.length === 0) {
       return;
@@ -835,31 +899,6 @@ export class WsGateway {
         const list = opsByProject.get(projId) ?? [];
         opsByProject.set(projId, [...globalCircuitOps, ...list]);
       }
-    }
-
-    if (result.command.type === "MoveChat") {
-      // 片側だけの差分からは既存の会話を構成できない。両側の購読を同じコミットで更新する。
-      for (const id of new Set(result.events.map((event) => event.projectId))) {
-        this.deltaHistory.delete(id);
-        this.lastSeqByProject.set(id, this.mainDb.readLatestSeq(id));
-        for (const client of this.clients.values()) {
-          if (
-            !client.subscribed ||
-            client.projectId !== id ||
-            client.ws.readyState !== WebSocket.OPEN ||
-            !this.isClientStillAuthorized(client)
-          )
-            continue;
-          this.handleSubscribe(client, {
-            t: "subscribe",
-            projectId: id,
-            liveThreads: [...client.liveThreads].filter(
-              (tid) => result.state.threads[tid]?.projectId === id,
-            ),
-          });
-        }
-      }
-      opsByProject.clear();
     }
 
     const singleProjectSameCommand = opsByProject.size === 1 && opsByProject.has(defaultProjectId);
@@ -1049,6 +1088,9 @@ export class WsGateway {
     }
 
     switch (parsed.t) {
+      case "requestModelCatalog":
+        void this.handleModelCatalog(client, parsed);
+        break;
       case "subscribe":
         this.handleSubscribe(client, parsed);
         break;
@@ -1067,6 +1109,25 @@ export class WsGateway {
       case "command":
         void this.handleClientCommand(client, parsed.commandId, parsed.payload);
         break;
+    }
+  }
+
+  private async handleModelCatalog(
+    client: ClientSubscriptionState,
+    frame: Extract<ClientFrame, { t: "requestModelCatalog" }>,
+  ) {
+    if (!client.subscribed) return;
+    const project = client.projectId;
+    const threadId = frame.threadId;
+    const inScope = () =>
+      client.projectId === project &&
+      (!threadId ||
+        (this.commandQueue.getState().threads[threadId]?.projectId === project &&
+          !this.hiddenThread(threadId)));
+    if (!inScope()) return;
+    const catalog = (await this.getModelCatalog?.(frame.engine, threadId).catch(() => ({}))) ?? {};
+    if (this.clients.has(client.ws) && inScope()) {
+      this.sendFrame(client.ws, { t: "modelCatalog", requestId: frame.requestId, catalog });
     }
   }
 
@@ -1103,12 +1164,16 @@ export class WsGateway {
     let targetProjectId = frame.projectId;
     if (!targetProjectId) {
       const existingProjects = Object.values(this.commandQueue.getState().projects);
-      targetProjectId = existingProjects[0]?.id ?? "";
+      targetProjectId =
+        existingProjects.find((project) => !isHidden(project))?.id ??
+        (existingProjects.length ? CHAT_SCOPE : "");
     }
+    const redirected = isHidden(this.commandQueue.getState().projects[targetProjectId]);
+    if (redirected) targetProjectId = CHAT_SCOPE;
 
     if (targetProjectId !== prevProjectId) this.releasePreview(client);
-    const nextLiveThreads = new Set(frame.liveThreads);
-    const sameEpoch = frame.epoch === this.epoch;
+    const nextLiveThreads = new Set<string>(redirected ? [] : frame.liveThreads);
+    const sameEpoch = !redirected && frame.epoch === this.epoch;
     const sameProject =
       targetProjectId !== "" &&
       (prevProjectId === targetProjectId || (frame.lastSeq !== undefined && sameEpoch));
@@ -1159,15 +1224,7 @@ export class WsGateway {
 
         // Complement reconnect delta catch-up with fresh cross-project summaries & projects
         // without altering per-project seq cursors.
-        const summaries = Object.values(this.mainDb.readAllThreadSummaries());
-        const projects = Object.values(this.commandQueue.getState().projects);
-        if (summaries.length > 0 || projects.length > 0) {
-          this.sendFrame(client.ws, {
-            t: "threadSummaries",
-            summaries,
-            ...(projects.length > 0 ? { projects } : {}),
-          });
-        }
+        this.sendFrame(client.ws, this.sidebarFrame());
         return;
       }
     }
@@ -1197,6 +1254,7 @@ export class WsGateway {
 
     this.sendFrame(client.ws, {
       t: "snapshot",
+      ...(redirected ? { redirectedFrom: frame.projectId } : {}),
       epoch: this.epoch,
       seq,
       state,
@@ -1248,8 +1306,16 @@ export class WsGateway {
     return matching;
   }
 
+  private hiddenThread(id: string): boolean {
+    const state = this.commandQueue.getState();
+    const thread = state.threads[id];
+    return isHidden(thread) || (!!thread && isHidden(state.projects[thread.projectId]));
+  }
+
   private handleRequestBody(client: ClientSubscriptionState, mid: string): void {
     const live = this.liveBuffers.get(mid);
+    const threadId = live?.threadId ?? this.commandQueue.getState().messages[mid]?.threadId;
+    if (threadId && this.hiddenThread(threadId)) return;
     const body = live ? live.text : (this.mainDb.readMessageBody(mid) ?? "");
     this.sendFrame(client.ws, {
       t: "body",
@@ -1263,6 +1329,7 @@ export class WsGateway {
     threadId: string,
     requestId?: string,
   ): Promise<void> {
+    if (this.hiddenThread(threadId)) return;
     let diff: ThreadDiffPayload;
     if (this.getThreadDiffHandler) {
       try {
@@ -1285,6 +1352,7 @@ export class WsGateway {
         truncated: false,
       };
     }
+    if (this.hiddenThread(threadId)) return;
     this.sendFrame(client.ws, {
       t: "diff",
       diff,
@@ -1299,6 +1367,17 @@ export class WsGateway {
   ): Promise<void> {
     try {
       this.commandAdmissionGuard?.(payload);
+      // Git 操作や購読の手動実行など、キューに入る前に副作用を伴う経路も拒否する。
+      if (
+        payload.type !== "ManageLibraryItem" &&
+        (("projectId" in payload &&
+          payload.projectId &&
+          isHidden(this.commandQueue.getState().projects[payload.projectId])) ||
+          ("threadId" in payload && payload.threadId && this.hiddenThread(payload.threadId))) &&
+        !this.mainDb.getCommandReceipt(commandId)
+      ) {
+        throw new OrchestratorError("INVALID_STATE", "Restore this item before continuing.");
+      }
       let checkoutIdentity: string | undefined;
       if (
         (payload.type === "AttachRepository" ||

@@ -145,7 +145,10 @@ export function wirePhase5GatewayAndLifecycle(deps: Phase5GatewayWiring): () => 
         (ev) =>
           ev.eventType === "SubscriptionCreated" ||
           ev.eventType === "SubscriptionUpdated" ||
-          ev.eventType === "SubscriptionDeleted",
+          ev.eventType === "SubscriptionDeleted" ||
+          (ev.eventType === "LibraryItemChanged" &&
+            ev.payload.target.kind === "project" &&
+            ev.payload.operation !== "rename"),
       )
     ) {
       deps.subscriptionRunner.refresh();

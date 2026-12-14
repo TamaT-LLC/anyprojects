@@ -1,16 +1,15 @@
-import {
-  ALL_ENGINE_IDS,
-  type BtwChipItem,
-  type EngineCircuitStatus,
-  type EngineId,
-  type MessageItem,
-  type ProjectRepository,
-  type SafeModeState,
-  type Thread,
-  type ThreadStatus,
-  type TimelineItem,
-  type ToolCallItem,
-  type Turn,
+import type {
+  BtwChipItem,
+  EngineCircuitStatus,
+  EngineId,
+  MessageItem,
+  ProjectRepository,
+  SafeModeState,
+  Thread,
+  ThreadStatus,
+  TimelineItem,
+  ToolCallItem,
+  Turn,
 } from "@anyprojects/contracts";
 import {
   ArrowUp,
@@ -24,10 +23,8 @@ import {
   ListTodo,
   PenLine,
   ScanSearch,
-  SlidersHorizontal,
   Square,
   Terminal,
-  X,
 } from "lucide";
 import {
   createEffect,
@@ -40,6 +37,7 @@ import {
   Show,
   Switch,
 } from "solid-js";
+import type { ModelHistory } from "../model-options.js";
 import { nextProjectAction } from "../project-activity.js";
 import {
   getLiveSlashValidationError,
@@ -52,9 +50,10 @@ import {
 import type { CommandErrorNotice } from "../store.js";
 import { groupCompletedSteps } from "../timeline-groups.js";
 import { CompareDialog } from "./CompareDialog.js";
-import { ENGINE_META, EngineBadge, ThreadStatusDot, ToolCallStatusBadge } from "./EngineBadge.js";
+import { EngineBadge, ThreadStatusDot, ToolCallStatusBadge } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
+import { ModelPicker } from "./ModelPicker.js";
 import { NextAction, type ProjectActions, WorkSummary } from "./ProjectActivity.js";
 import { RepositorySelect, threadTarget } from "./RepositoryControls.js";
 import { resolveEffectiveCircuitState } from "./RightInspector.js";
@@ -65,8 +64,6 @@ const commandLabels: Record<string, string> = {
   "/fork": "Fork thread",
   "/arena": "Compare engines",
 };
-
-const EFFORT_LEVELS = ["", "low", "medium", "high", "xhigh"] as const;
 
 export interface EngineModelDraft {
   readonly model: string;
@@ -172,6 +169,8 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly onForkThread: (input: ForkSlashSubmitInput) => void;
   readonly onStartArena: (input: ArenaSlashSubmitInput, onSettled?: (ok: boolean) => void) => void;
   readonly onCancelTurn: (turnId: string) => void;
+  readonly modelHistory: ModelHistory;
+  readonly switchingModel: boolean;
   readonly onSwitchEngine: (input: SwitchEngineInput) => void;
   readonly onResumeAutonomousLoop: () => void;
   readonly onDismissError: () => void;
@@ -476,80 +475,23 @@ export function ChatTimeline(props: ChatTimelineProps) {
     resolveDraftRepository(props.thread, props.repositories, target(), isChat() ? "" : draft()),
   );
   const [slashError, setSlashError] = createSignal<string | null>(null);
-  const [showModelOptions, setShowModelOptions] = createSignal(false);
-  const [localModelDraftsByKey, setLocalModelDraftsByKey] = createSignal<
-    Record<string, EngineModelDraft>
-  >({});
   const [localAppliedConfigByKey, setLocalAppliedConfigByKey] = createSignal<
     Record<string, AppliedEngineConfig>
   >({});
 
-  const modelDraftsByKey = () => props.modelDraftsByKey ?? localModelDraftsByKey();
   const appliedConfigByKey = () => props.appliedConfigByKey ?? localAppliedConfigByKey();
 
   let scrollContainer: HTMLDivElement | undefined;
   let historyContent: HTMLDivElement | undefined;
   let composerTextarea: HTMLTextAreaElement | undefined;
-  let modelInputRef: HTMLInputElement | undefined;
   let stickToBottom = true;
 
-  createEffect(() => {
-    if (showModelOptions()) modelInputRef?.focus();
-  });
-
   const dismissComposerOptions = (ev: KeyboardEvent) => {
-    if (
-      ev.key !== "Escape" ||
-      ev.isComposing ||
-      ev.defaultPrevented ||
-      (!showCommands() && !showModelOptions())
-    )
-      return;
+    if (ev.key !== "Escape" || ev.isComposing || ev.defaultPrevented || !showCommands()) return;
     if (ev.target instanceof Element && ev.target.closest("dialog[open]")) return;
     ev.preventDefault();
     setShowCommands(false);
-    setShowModelOptions(false);
     composerTextarea?.focus();
-  };
-
-  const activeEngineKey = createMemo(() => {
-    const t = props.thread;
-    return t ? buildEngineModelDraftKey(t.id, t.preferredEngine) : "";
-  });
-
-  const currentModelConfig = createMemo<EngineModelDraft>(() => {
-    const t = props.thread;
-    if (!t) {
-      return { model: "", effort: "" };
-    }
-    const key = buildEngineModelDraftKey(t.id, t.preferredEngine);
-    const savedDraft = modelDraftsByKey()[key];
-    if (savedDraft) {
-      return savedDraft;
-    }
-    return {
-      model: t.preferredModel ?? "",
-      effort: t.preferredEffort ?? "",
-    };
-  });
-
-  const modelDraft = () => currentModelConfig().model;
-  const effortDraft = () => currentModelConfig().effort;
-
-  const updateCurrentModelDraft = (patch: Partial<EngineModelDraft>) => {
-    const key = activeEngineKey();
-    if (!key) {
-      return;
-    }
-    const next: EngineModelDraft = { ...currentModelConfig(), ...patch };
-    if (props.onModelDraftChange) {
-      props.onModelDraftChange(key, next);
-    } else {
-      setLocalModelDraftsByKey((prev) => ({
-        ...prev,
-        [key]: next,
-      }));
-    }
   };
 
   // Remember server-confirmed model/effort per (threadId, engine) so switching back restores it
@@ -588,7 +530,6 @@ export function ChatTimeline(props: ChatTimelineProps) {
       () => {
         setTarget(undefined);
         setShowCommands(undefined);
-        setShowModelOptions(false);
         stickToBottom = true;
         setAwayFromBottom(false);
         if (scrollContainer) scrollContainer.scrollTop = scrollContainer.scrollHeight;
@@ -597,25 +538,6 @@ export function ChatTimeline(props: ChatTimelineProps) {
       { defer: true },
     ),
   );
-
-  const switchThreadEngine = (nextEngine: EngineId) => {
-    const thread = props.thread;
-    if (
-      !thread ||
-      !props.isConnected ||
-      !canControlThread() ||
-      thread.preferredEngine === nextEngine
-    ) {
-      return;
-    }
-    const targetKey = buildEngineModelDraftKey(thread.id, nextEngine);
-    const remembered = appliedConfigByKey()[targetKey];
-    props.onSwitchEngine({
-      engine: nextEngine,
-      model: remembered?.model ?? null,
-      effort: remembered?.effort ?? null,
-    });
-  };
 
   const currentEngineCircuitState = createMemo(() => {
     const eng = props.thread?.preferredEngine;
@@ -801,35 +723,6 @@ export function ChatTimeline(props: ChatTimelineProps) {
       ev.preventDefault();
       submitPrompt();
     }
-  };
-
-  const handleApplyModelOptions = (ev: SubmitEvent) => {
-    ev.preventDefault();
-    const thread = props.thread;
-    if (!thread || !props.isConnected || !canControlThread()) {
-      return;
-    }
-    const model = modelDraft().trim();
-    const effort = effortDraft().trim();
-    const key = buildEngineModelDraftKey(thread.id, thread.preferredEngine);
-    props.onSwitchEngine({
-      engine: thread.preferredEngine,
-      model: model.length > 0 ? model : null,
-      effort: effort.length > 0 ? effort : null,
-    });
-    if (props.onModelDraftChange) {
-      props.onModelDraftChange(key, null);
-    } else {
-      setLocalModelDraftsByKey((prev) => {
-        if (!(key in prev)) {
-          return prev;
-        }
-        const copy = { ...prev };
-        delete copy[key];
-        return copy;
-      });
-    }
-    setShowModelOptions(false);
   };
 
   return (
@@ -1223,48 +1116,6 @@ export function ChatTimeline(props: ChatTimelineProps) {
             onSelectThread={props.onSelectThread}
             onOpenDiff={props.onOpenDiff}
           />
-          {/* Optional Model / Effort Override Bar */}
-          <Show when={canControlThread() && showModelOptions() && props.thread}>
-            {(t) => (
-              <form
-                onSubmit={handleApplyModelOptions}
-                class="flex flex-wrap items-center gap-2 ap-model"
-              >
-                <span class="shrink-0 font-mono text-[10.5px] text-zinc-400">
-                  {ENGINE_META[t().preferredEngine].label}:
-                </span>
-                <input
-                  ref={modelInputRef}
-                  type="text"
-                  aria-label="Engine Model"
-                  placeholder={`Model override for ${ENGINE_META[t().preferredEngine].label} (optional)`}
-                  value={modelDraft()}
-                  onInput={(ev) => updateCurrentModelDraft({ model: ev.currentTarget.value })}
-                  class="min-w-36 flex-1 rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11.5px] text-zinc-200 placeholder-zinc-400 outline-none focus:border-sky-500"
-                />
-                <select
-                  aria-label="Engine Effort"
-                  value={effortDraft()}
-                  onChange={(ev) => updateCurrentModelDraft({ effort: ev.currentTarget.value })}
-                  class="rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11.5px] text-zinc-200 outline-none focus:border-sky-500"
-                >
-                  <For each={EFFORT_LEVELS}>
-                    {(level) => (
-                      <option value={level}>{level === "" ? "Effort: default" : level}</option>
-                    )}
-                  </For>
-                </select>
-                <button
-                  type="submit"
-                  disabled={!props.isConnected || !canControlThread()}
-                  class="rounded bg-sky-600 px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-sky-500 disabled:opacity-50"
-                >
-                  Apply
-                </button>
-              </form>
-            )}
-          </Show>
-
           <Show when={canControlThread() && showCommands()}>
             {/* Quick Slash Command Hints */}
             <section
@@ -1429,7 +1280,6 @@ export function ChatTimeline(props: ChatTimelineProps) {
                   disabled={!props.isConnected || isComposerBlocked()}
                   onClick={() => {
                     setShowCommands(!showCommands());
-                    setShowModelOptions(false);
                     composerTextarea?.focus();
                   }}
                 >
@@ -1447,7 +1297,6 @@ export function ChatTimeline(props: ChatTimelineProps) {
                   disabled={!props.isConnected || isComposerBlocked() || props.startingComparison}
                   onClick={() => {
                     setShowCommands(false);
-                    setShowModelOptions(false);
                     setComparing(true);
                   }}
                 >
@@ -1459,51 +1308,41 @@ export function ChatTimeline(props: ChatTimelineProps) {
               </Show>
               <Show when={props.thread}>
                 {(t) => (
-                  <>
-                    <label class="ap-engine">
-                      <span
-                        class={`h-1.5 w-1.5 shrink-0 rounded-full ${ENGINE_META[t().preferredEngine].dotClass}`}
-                      />
-                      <select
-                        aria-label="Switch Thread Engine"
-                        value={t().preferredEngine}
-                        disabled={!props.isConnected || !canControlThread()}
-                        onChange={(ev) => switchThreadEngine(ev.currentTarget.value as EngineId)}
-                      >
-                        <For each={ALL_ENGINE_IDS}>
-                          {(id) => <option value={id}>{ENGINE_META[id].label}</option>}
-                        </For>
-                      </select>
-                      <Icon name={ChevronDown} size={14} />
-                    </label>
-                    <button
-                      type="button"
-                      aria-label="Configure Model and Effort"
-                      aria-expanded={showModelOptions()}
-                      disabled={!props.isConnected || !canControlThread()}
-                      title="Model and effort"
-                      class="ap-icon"
-                      onClick={() => {
-                        setShowCommands(false);
-                        setShowModelOptions((v) => !v);
-                      }}
-                    >
-                      <Show
-                        when={showModelOptions()}
-                        fallback={<Icon name={SlidersHorizontal} size={15} />}
-                      >
-                        <Icon name={X} size={16} />
-                      </Show>
-                      <Show when={modelDraftsByKey()[activeEngineKey()]}>
-                        <span class="ap-unsaved" title="Unsaved model settings" />
-                      </Show>
-                    </button>
-                    <Show when={t().preferredModel || t().preferredEffort}>
-                      <span title="Active model and effort" class="ap-config truncate">
-                        {[t().preferredModel, t().preferredEffort].filter(Boolean).join(" · ")}
-                      </span>
-                    </Show>
-                  </>
+                  <ModelPicker
+                    scope={t().id}
+                    threadId={props.newChat ? undefined : t().id}
+                    value={{
+                      engine: t().preferredEngine,
+                      model: t().preferredModel ?? null,
+                      effort: t().preferredEffort ?? null,
+                    }}
+                    history={props.modelHistory}
+                    disabled={
+                      !props.isConnected ||
+                      !canControlThread() ||
+                      props.switchingModel ||
+                      !!props.startingChat
+                    }
+                    remembered={(engine) =>
+                      appliedConfigByKey()[buildEngineModelDraftKey(t().id, engine)]
+                    }
+                    draft={(engine) =>
+                      props.modelDraftsByKey?.[buildEngineModelDraftKey(t().id, engine)]?.model
+                    }
+                    onDraft={(engine, model) => {
+                      const key = buildEngineModelDraftKey(t().id, engine);
+                      props.onModelDraftChange?.(
+                        key,
+                        model === null
+                          ? null
+                          : { model, effort: appliedConfigByKey()[key]?.effort ?? "" },
+                      );
+                    }}
+                    onChoose={(next) => {
+                      props.onSwitchEngine(next);
+                      composerTextarea?.focus();
+                    }}
+                  />
                 )}
               </Show>
               <div class="ap-actions ml-auto flex min-w-0 items-center gap-2">

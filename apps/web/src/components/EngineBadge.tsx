@@ -8,13 +8,17 @@ import type {
   TurnStatus,
 } from "@anyprojects/contracts";
 import { Show } from "solid-js";
+import antigravityIcon from "../assets/providers/antigravity.png";
+import claudeIcon from "../assets/providers/claude.png";
+import grokIcon from "../assets/providers/grok.png";
+import openaiIcon from "../assets/providers/openai.png";
 
 export interface EngineMeta {
   readonly id: EngineId;
   readonly label: string;
   readonly shortLabel: string;
   readonly badgeClass: string;
-  readonly dotClass: string;
+  readonly icon: string;
 }
 
 export const ENGINE_META: Record<EngineId, EngineMeta> = {
@@ -23,30 +27,49 @@ export const ENGINE_META: Record<EngineId, EngineMeta> = {
     label: "Claude Code",
     shortLabel: "claude",
     badgeClass: "bg-amber-500/15 text-amber-300 border border-amber-500/30",
-    dotClass: "bg-amber-400",
+    icon: claudeIcon,
   },
   codex: {
     id: "codex",
     label: "OpenAI Codex",
     shortLabel: "codex",
     badgeClass: "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30",
-    dotClass: "bg-emerald-400",
+    icon: openaiIcon,
   },
   antigravity: {
     id: "antigravity",
     label: "Antigravity",
     shortLabel: "agy",
     badgeClass: "bg-sky-500/15 text-sky-300 border border-sky-500/30",
-    dotClass: "bg-sky-400",
+    icon: antigravityIcon,
   },
   grok: {
     id: "grok",
     label: "Grok Build",
     shortLabel: "grok",
     badgeClass: "bg-violet-500/15 text-violet-300 border border-violet-500/30",
-    dotClass: "bg-violet-400",
+    icon: grokIcon,
   },
 };
+
+export function ProviderIcon(props: { engine: EngineId; size?: number }) {
+  return (
+    <span class="inline-flex shrink-0 overflow-hidden">
+      {/* 公式のBlossomは中央の半分にロゴがあり、周囲は透明な余白。 */}
+      <img
+        data-provider-icon={props.engine}
+        src={ENGINE_META[props.engine].icon}
+        width={props.size ?? 16}
+        height={props.size ?? 16}
+        class="select-none"
+        classList={{ "scale-200": props.engine === "codex" }}
+        alt=""
+        aria-hidden="true"
+        draggable={false}
+      />
+    </span>
+  );
+}
 
 export function EngineBadge(props: { engine: EngineId; compact?: boolean }) {
   const meta = () => ENGINE_META[props.engine];
@@ -56,7 +79,7 @@ export function EngineBadge(props: { engine: EngineId; compact?: boolean }) {
         props.compact ? "px-1.5 py-0.5 text-[10px]" : "px-2 py-0.5 text-[11px]"
       } ${meta().badgeClass}`}
     >
-      <span class={`h-1.5 w-1.5 rounded-full ${meta().dotClass}`} />
+      <ProviderIcon engine={props.engine} size={props.compact ? 14 : 16} />
       {props.compact ? meta().shortLabel : meta().label}
     </span>
   );

@@ -8,6 +8,8 @@ import {
   chatTitle,
   type DomainEvent,
   isCommandAllowedForRemoteScope,
+  type LibraryAction,
+  TRASH_RETENTION_MS,
 } from "@anyprojects/contracts";
 import { getToolsForRole } from "@anyprojects/mcp-bridge";
 import { afterEach, describe, expect, it } from "vitest";
@@ -67,6 +69,318 @@ const promote = {
   destination: { kind: "new", projectId: "a", primaryThreadId: "main", name: "A" },
 } as const;
 const release = { ...move, projectId: "a", destination: { kind: "unfiled" } } as const;
+
+function organize(
+  projectId: string,
+  threadId: string | null,
+  action: LibraryAction,
+  expectedVersion = 0,
+): ClientCommandPayload {
+  return {
+    type: "ManageLibraryItem",
+    projectId,
+    target: threadId ? { kind: "chat", threadId } : { kind: "project" },
+    action,
+    expectedVersion,
+  };
+}
+
+describe("チャットとプロジェクトの整理", () => {
+  it("整理機能のない既存 DB を開いても所属・未所属の本文とプロジェクトを維持する", async () => {
+    const { send, db, dir, cancel } = open();
+    await send(create);
+    await send(begin);
+    await cancel(CHAT_SCOPE);
+    await send({
+      ...begin,
+      projectId: "a",
+      threadId: "project-chat",
+      turnId: "other",
+      userMessageId: "project-message",
+    });
+    await cancel("a", "project-chat");
+    const seq = db.readLatestSeq();
+    for (const table of ["threads", "projects"]) {
+      for (const column of ["library_status", "library_version", "library_changed_at"])
+        db.writer.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
+    }
+    db.close();
+    const migrated = open(dir);
+    expect(migrated.db.readLatestSeq()).toBe(seq);
+    expect(migrated.db.readWorkspaceSnapshot(CHAT_SCOPE).state.items.msg).toBeDefined();
+    expect(migrated.db.readWorkspaceSnapshot("a").state.items["project-message"]).toBeDefined();
+    expect(migrated.db.readSidebar().libraryItems).toEqual([]);
+    await migrated.send(organize("a", null, { kind: "archive" }));
+    migrated.db.close();
+    const again = open(dir);
+    expect(again.db.readSidebar().libraryItems).toHaveLength(1);
+    expect(again.db.reader.pragma("foreign_key_check")).toEqual([]);
+    await again.send(organize("a", null, { kind: "restore" }, 1));
+    expect(again.db.readWorkspaceSnapshot("a").state.items["project-message"]).toBeDefined();
+  });
+
+  it("外部処理を記録するまでプロジェクトを隠さず、非表示中は新しい操作とリマインダーを止める", async () => {
+    const { send, queue, db } = open();
+    await send(create);
+    const archive = organize("a", null, { kind: "archive" });
+    await queue.withProjectOperation("a", async () => {
+      await queue.withProjectOperation("a", async () => {
+        await expect(send(archive)).rejects.toMatchObject({ code: "THREAD_BUSY" });
+      });
+      await expect(send(archive)).rejects.toMatchObject({ code: "THREAD_BUSY" });
+    });
+    await send({
+      type: "CreateThread",
+      projectId: "a",
+      threadId: "worker",
+      role: "worker",
+      title: "作業",
+      preferredEngine: "codex",
+    });
+    await send({
+      type: "ScheduleReminder",
+      projectId: "a",
+      threadId: "worker",
+      remindAt: Date.now(),
+    });
+    await send(archive);
+    const scheduler = new ReminderScheduler({ commandQueue: queue });
+    try {
+      await expect(queue.withProjectOperation("a", async () => true)).rejects.toMatchObject({
+        code: "INVALID_STATE",
+      });
+      const seq = db.readLatestSeq();
+      expect(await scheduler.evaluateDueReminders()).toEqual([]);
+      expect(db.readLatestSeq()).toBe(seq);
+      await send(organize("a", null, { kind: "restore" }, 1));
+      expect(await scheduler.evaluateDueReminders()).toEqual(["worker"]);
+    } finally {
+      scheduler.close();
+    }
+  });
+
+  it("チャットの移動後に書き込みが失敗しても、所属、セッション、イベントを部分的に確定しない", async () => {
+    const { send, db, cancel, queue } = open();
+    await send(create);
+    for (const id of ["chat", "other"]) {
+      await send({
+        ...begin,
+        projectId: "a",
+        threadId: id,
+        turnId: `t-${id}`,
+        userMessageId: `m-${id}`,
+      });
+      await cancel("a", id);
+    }
+    db.createEngineSession({
+      id: "active-session",
+      threadId: "chat",
+      engine: begin.engine,
+      acpSessionId: "before-move",
+      generation: 1,
+      syncedThroughSeq: db.readLatestSeq(),
+      contractVersionInjected: null,
+      contextVersionInjected: null,
+      cliVersion: "test",
+      status: "active",
+      createdAt: Date.now(),
+    });
+    const seq = db.readLatestSeq();
+    const before = queue.getState();
+    const trash = organize("a", null, { kind: "trash", chats: "keep" });
+    db.writer.exec(`CREATE TEMP TRIGGER abort_trash BEFORE UPDATE OF library_status ON projects
+      WHEN NEW.library_status = 'trashed' BEGIN SELECT RAISE(ABORT, 'test failure'); END`);
+    await expect(send(trash, "trash")).rejects.toThrow("test failure");
+    expect(db.readLatestSeq()).toBe(seq);
+    expect(db.getCommandReceipt("trash")).toBeNull();
+    expect(queue.getState()).toBe(before);
+    expect(db.readWorkspaceSnapshot(CHAT_SCOPE).state.threads).toEqual({});
+    expect(Object.keys(db.readWorkspaceSnapshot("a").state.items)).toEqual(
+      expect.arrayContaining(["m-chat", "m-other"]),
+    );
+    expect(db.getActiveEngineSession("chat")?.acpSessionId).toBe("before-move");
+    db.writer.exec("DROP TRIGGER abort_trash");
+    await send(trash, "trash");
+    expect(db.getLatestEngineSession("chat")?.status).toBe("superseded");
+    expect(Object.keys(db.readWorkspaceSnapshot(CHAT_SCOPE).state.threads)).toHaveLength(2);
+  });
+
+  it("同時の操作は最初の1件だけ確定し、プロジェクトの復元期限が過ぎたら所属チャットも開けない", async () => {
+    let now = Date.now();
+    const { send, db, cancel } = open(undefined, () => now);
+    await send(create);
+    await send({ ...begin, projectId: "a" });
+    await cancel("a");
+    const conflict = await Promise.allSettled([
+      send(organize("a", null, { kind: "trash", chats: "trash" })),
+      send(organize("a", null, { kind: "rename", name: "競合" })),
+    ]);
+    expect(conflict).toMatchObject([
+      { status: "fulfilled" },
+      { status: "rejected", reason: { code: "VERSION_CONFLICT" } },
+    ]);
+    now += TRASH_RETENTION_MS;
+    expect(db.readSidebar(now).libraryItems).toEqual([]);
+    expect(db.readAllThreadSummaries()).toEqual({});
+    await expect(send(organize("a", null, { kind: "restore" }, 1))).rejects.toMatchObject({
+      code: "NOT_FOUND",
+    });
+    await expect(send(release)).rejects.toThrow();
+    expect(db.readWorkspaceSnapshot("a").state.items.msg).toBeUndefined();
+  });
+
+  it("名前の変更、非表示、復元で履歴を保持し、古い操作や実行中の削除を拒否する", async () => {
+    const { send, cancel, db, queue, dir } = open();
+    expect(isCommandAllowedForRemoteScope("ManageLibraryItem", "supervisor")).toBe(false);
+    expect(isCommandAllowedForRemoteScope("ManageLibraryItem", "full")).toBe(true);
+    await send(begin);
+    const rename = (name: string) => organize(CHAT_SCOPE, "chat", { kind: "rename", name });
+    await expect(send(rename(" "))).rejects.toThrow();
+    await expect(send(rename("a\nb"))).rejects.toThrow();
+    await expect(send(rename("x".repeat(161)))).rejects.toThrow();
+    await send(rename("  旅の準備  "));
+    const archive = organize(CHAT_SCOPE, "chat", { kind: "archive" }, 1);
+    await expect(send(archive)).rejects.toMatchObject({ code: "THREAD_BUSY" });
+    await cancel(CHAT_SCOPE);
+    await expect(send(rename("stale"))).rejects.toMatchObject({ code: "VERSION_CONFLICT" });
+    const archived = await send(archive, "archive");
+    expect(archived.outboxEffects).toEqual([]);
+    expect((await send(archive, "archive")).duplicate).toBe(true);
+    expect(queue.getState().threads.chat?.status).not.toBe("archived");
+    const snap = db.readWorkspaceSnapshot(CHAT_SCOPE).state;
+    expect(snap.threads).toEqual({});
+    expect(snap.items).toEqual({});
+    expect(snap.threadSummaries).toEqual({});
+    expect(snap.libraryItems).toMatchObject([
+      { name: "旅の準備", library: { version: 2, status: "archived" } },
+    ]);
+    expect(db.readThreadSummariesByIds(["chat"])).toEqual([]);
+    await expect(send(promote)).rejects.toThrow();
+    await expect(
+      send({
+        type: "SendPrompt",
+        projectId: CHAT_SCOPE,
+        threadId: "chat",
+        text: "hidden",
+        userMessageId: "hidden",
+      }),
+    ).rejects.toThrow();
+    db.close();
+    const reopened = open(dir);
+    await reopened.send(organize(CHAT_SCOPE, "chat", { kind: "restore" }, 2));
+    const restored = reopened.db.readWorkspaceSnapshot(CHAT_SCOPE).state;
+    expect(restored.threads.chat?.title).toBe("旅の準備");
+    expect(restored.items.msg).toBeDefined();
+    expect(restored.libraryItems).toEqual([]);
+  });
+
+  it("ゴミ箱の期限はサーバー時刻で30日、直前まで復元でき、期限後は再起動しても表示しない", async () => {
+    let now = Date.now();
+    const { send, cancel, db, dir } = open(undefined, () => now);
+    await send(begin);
+    await cancel(CHAT_SCOPE);
+    await send(organize(CHAT_SCOPE, "chat", { kind: "trash" }));
+    now += TRASH_RETENTION_MS - 1;
+    expect(db.readSidebar(now).libraryItems).toHaveLength(1);
+    await send(organize(CHAT_SCOPE, "chat", { kind: "restore" }, 1));
+    await send(organize(CHAT_SCOPE, "chat", { kind: "trash" }, 2));
+    now += TRASH_RETENTION_MS;
+    db.close();
+    const after = open(dir, () => now);
+    expect(after.db.readSidebar(now).libraryItems).toEqual([]);
+    expect(after.db.readAllThreadSummaries()).toEqual({});
+    await expect(
+      after.send(organize(CHAT_SCOPE, "chat", { kind: "restore" }, 3)),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
+    expect(after.db.listMessagesForThread("chat")).toHaveLength(1);
+  });
+
+  it("残す選択では通常の移動と同じセッション境界を使い、個別のアーカイブ状態とファイルを保つ", async () => {
+    const { send, cancel, db, queue, dir } = open();
+    await send(create);
+    await send({ ...begin, projectId: "a" });
+    await cancel("a");
+    await send({ ...begin, projectId: "a", threadId: "second", userMessageId: "m2", turnId: "t2" });
+    const keep = organize("a", null, { kind: "trash", chats: "keep" });
+    await expect(send(keep)).rejects.toMatchObject({ code: "THREAD_BUSY" });
+    expect(queue.getState().threads.chat?.projectId).toBe("a");
+    await cancel("a", "second");
+    await send(organize("a", "second", { kind: "archive" }));
+    await expect(send(organize("a", null, { kind: "trash" }))).rejects.toThrow();
+    await expect(send(organize("a", "main", { kind: "trash" }))).rejects.toThrow();
+    const chat = queue.getState().threads.chat;
+    if (!chat) throw new Error("missing chat");
+    const path = join(await ensureWorkspace(dir, chat), "keep.txt");
+    writeFileSync(path, "keep");
+    const trashed = await send(keep);
+    expect(trashed.outboxEffects).toEqual([]);
+    expect(trashed.events.map((event) => event.eventType)).toEqual([
+      "ChatLeft",
+      "ChatMoved",
+      "ChatLeft",
+      "ChatMoved",
+      "LibraryItemChanged",
+    ]);
+    expect(trashed.state.threads.chat?.chatContextStart).toBeGreaterThan(0);
+    expect(trashed.state.threads.second?.projectId).toBe(CHAT_SCOPE);
+    const snap = db.readWorkspaceSnapshot(CHAT_SCOPE).state;
+    expect(snap.items.msg).toBeDefined();
+    expect(snap.items.m2).toBeUndefined();
+    expect(snap.libraryItems).toHaveLength(2);
+    expect(snap.projects).toEqual({});
+    expect(snap.threadSummaries?.main).toBeUndefined();
+    await expect(send(move)).rejects.toThrow();
+    await expect(send({ ...begin, projectId: "a", threadId: "hidden" })).rejects.toThrow();
+    await send(organize("a", null, { kind: "restore" }, 1));
+    expect(db.readAllThreadSummaries().chat?.projectId).toBe(CHAT_SCOPE);
+    await send(organize(CHAT_SCOPE, "second", { kind: "restore" }, 1));
+    expect(db.readWorkspaceSnapshot(CHAT_SCOPE).state.items.m2).toBeDefined();
+    expect(readFileSync(path, "utf8")).toBe("keep");
+  });
+
+  it("プロジェクトごと隠すとチャットの所属を変えず、復元後もイベント再生とDBの内容が一致する", async () => {
+    const { send, db, cancel } = open();
+    await send(create);
+    await send({ ...begin, projectId: "a" });
+    await cancel("a");
+    await send(organize("a", null, { kind: "rename", name: "新しい名前" }));
+    await send(organize("a", "chat", { kind: "rename", name: "会話" }));
+    await send(organize("a", null, { kind: "archive" }, 1));
+    expect(db.readWorkspaceSnapshot("a").state).toMatchObject({
+      projectId: CHAT_SCOPE,
+      projects: {},
+      threads: {},
+      items: {},
+    });
+    expect(db.readWorkspaceSnapshot("a").state.items.msg).toBeUndefined();
+    const result = await send(organize("a", null, { kind: "trash", chats: "trash" }, 2));
+    expect(result.events.map((event) => event.eventType)).toEqual(["LibraryItemChanged"]);
+    expect(result.outboxEffects).toEqual([]);
+    expect(db.readSidebar().libraryItems).toMatchObject([
+      { name: "新しい名前", library: { status: "trashed" } },
+    ]);
+    await expect(send(organize("a", "chat", { kind: "archive" }, 1))).rejects.toThrow();
+    await send(organize("a", null, { kind: "restore" }, 3));
+    expect(db.readWorkspaceSnapshot("a").state.items.msg).toBeDefined();
+    const replay = new EventSink(db)
+      .readUpcastedEvents(null)
+      .reduce(
+        (state, event) => applyEventToState(state, event as DomainEvent),
+        createEmptyOrchestratorState(),
+      );
+    const stored = db.readOrchestratorState();
+    expect(stored.threads.chat).toMatchObject({
+      title: "会話",
+      projectId: "a",
+      library: replay.threads.chat?.library,
+    });
+    expect(stored.projects.a).toMatchObject({
+      name: "新しい名前",
+      library: replay.projects.a?.library,
+    });
+    expect(stored.threads.chat?.revision).toBe(replay.threads.chat?.revision);
+  });
+});
 
 describe("所属が任意のチャット", () => {
   it("初回送信を一度だけ確定し、Project や Worker を必要としない", async () => {

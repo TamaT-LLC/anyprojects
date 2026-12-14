@@ -25,8 +25,9 @@ import type {
   ToolCallItem,
   Turn,
 } from "./domain.js";
-import type { EngineId } from "./engines.js";
+import type { EngineId, ModelCatalog } from "./engines.js";
 import type { SystemEvent } from "./events.js";
+import type { LibraryItem } from "./library.js";
 import type {
   IssuedDeviceToken,
   PairedDeviceRecord,
@@ -144,6 +145,7 @@ export interface WorkspaceProjectionSnapshot {
   readonly repositories: Readonly<Record<string, ProjectRepository>>;
   readonly threads: Readonly<Record<string, Thread>>;
   readonly threadSummaries?: Readonly<Record<string, ProjectThreadSummary>>;
+  readonly libraryItems?: readonly LibraryItem[];
   readonly turns: Readonly<Record<string, Turn>>;
   readonly permissions: Readonly<Record<string, Permission>>;
   readonly timeline: Readonly<Record<string, readonly string[]>>;
@@ -186,6 +188,7 @@ export type ArenaPreviewResult =
     };
 
 export type ServerFrame =
+  | { readonly t: "modelCatalog"; readonly requestId: string; readonly catalog: ModelCatalog }
   | {
       readonly t: "arenaPreview";
       readonly requestId: string;
@@ -194,6 +197,8 @@ export type ServerFrame =
     }
   | {
       readonly t: "snapshot";
+      /** 購読先の非表示に伴う未所属への移動。古い購読への応答は無視できる。 */
+      readonly redirectedFrom?: string;
       readonly epoch: string;
       readonly seq: number;
       readonly state: WorkspaceProjectionSnapshot;
@@ -241,6 +246,8 @@ export type ServerFrame =
       readonly t: "threadSummaries";
       readonly summaries: readonly ProjectThreadSummary[];
       readonly projects?: readonly Project[];
+      /** 指定時は projects、summaries、libraryItems をまとめて置き換える。 */
+      readonly libraryItems?: readonly LibraryItem[];
     }
   | {
       /** Daemon-wide event broadcast; independent of project `seq` gap detection. */
@@ -255,6 +262,12 @@ export type ServerFrame =
     };
 
 export type ClientFrame =
+  | {
+      readonly t: "requestModelCatalog";
+      readonly engine: EngineId;
+      readonly requestId: string;
+      readonly threadId?: string;
+    }
   | {
       readonly t: "requestArenaPreview";
       readonly requestId: string;

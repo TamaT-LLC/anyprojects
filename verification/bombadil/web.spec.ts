@@ -30,12 +30,15 @@ type PageSnapshot = {
   readonly filedChatMatches: boolean;
   readonly startingFirstChat: boolean;
   readonly chatRowsUnique: boolean;
+  readonly libraryActionsValid: boolean;
   readonly accessiblePanels: boolean;
   readonly canCloseDetails: boolean;
   readonly hasProjectDialog: boolean;
   readonly reviewTargetMatches: boolean;
   readonly reviewingOtherThread: boolean;
   readonly selectedEngine: string;
+  readonly appLogoMatches: boolean;
+  readonly providerIconsMatch: boolean;
   readonly threadCount: number;
   readonly workerCountsMatch: boolean;
   readonly repositoriesConsistent: boolean;
@@ -155,12 +158,58 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     new Set(chatIds).size === chatIds.length &&
     !doc.querySelector('section[aria-label="Workers"] [data-chat-item]');
 
-  const engineSelect = doc.querySelector(
-    'select[aria-label="Switch Thread Engine"]',
-  ) as HTMLSelectElement | null;
-  const selectedEngine = (engineSelect?.value ?? "").trim();
+  const libraryActionsValid =
+    !doc.querySelector('section[aria-label="Workers"] .ap-chat-menu') &&
+    Array.from(doc.querySelectorAll("dialog[open]")).every((dialog) => {
+      if (dialog.querySelector("h2")?.textContent !== "Move project to trash?") return true;
+      const choices = 'input[type="radio"][name="chats"]';
+      const description = dialog.querySelector(".ap-library-explainer")?.textContent ?? "";
+      return (
+        dialog.querySelectorAll(choices).length === 2 &&
+        dialog.querySelectorAll(`${choices}:checked`).length === 1 &&
+        description.includes("30 days") &&
+        description.includes("Git repositories, worktrees and local files stay on disk.")
+      );
+    });
+
+  const engineSelect = doc.querySelector("main .ap-model-trigger");
+  const selectedEngine = engineSelect?.getAttribute("data-engine") ?? "";
+  // プロバイダー名はボタンのラベルで読み上げる。画像の読込中は失敗扱いにしない。
+  const providerIconsMatch = Array.from(
+    doc.querySelectorAll(
+      [
+        ".ap-model-trigger",
+        ".ap-model-engines [data-provider]",
+        ".ap-model-row[data-engine]:has(small)",
+        "[data-chat-item]",
+        'section[aria-label="Workers"] [data-thread-item]',
+        "[data-reminded-worker]",
+        "[data-archived-worker]",
+      ].join(", "),
+    ),
+  ).every((element) => {
+    const engine = element.getAttribute("data-engine") ?? element.getAttribute("data-provider");
+    const icon = element.querySelector<HTMLImageElement>("img[data-provider-icon]");
+    const activeRow = element.getAttribute("data-thread-id") === activeThreadId;
+    return (
+      (!activeRow || !selectedEngine || engine === selectedEngine) &&
+      icon !== null &&
+      icon.getAttribute("data-provider-icon") === engine &&
+      icon.getAttribute("alt") === "" &&
+      icon.getAttribute("aria-hidden") === "true" &&
+      (!icon.complete || icon.naturalWidth > 0)
+    );
+  });
 
   const leftAside = asides[0] ?? null;
+  const appLogo = leftAside?.querySelector<HTMLImageElement>(".ap-pane-head img");
+  const appLogoMatches =
+    !hasMountedRoot ||
+    (!!appLogo &&
+      appLogo.src === doc.querySelector<HTMLLinkElement>('link[rel="icon"]')?.href &&
+      appLogo.getAttribute("alt") === "" &&
+      appLogo.getAttribute("aria-hidden") === "true" &&
+      (!appLogo.complete || appLogo.naturalWidth > 0));
   const rightAside = asides[1]?.hasAttribute("hidden") ? null : (asides[1] ?? null);
   const canCloseDetails = Boolean(rightAside);
   const hasProjectDialog = Boolean(doc.querySelector("dialog[open]"));
@@ -469,12 +518,15 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     filedChatMatches,
     startingFirstChat: !hasActiveProject && !filed && (composingChat || soloChat),
     chatRowsUnique,
+    libraryActionsValid,
     accessiblePanels,
     canCloseDetails,
     hasProjectDialog,
     reviewTargetMatches,
     reviewingOtherThread,
     selectedEngine,
+    appLogoMatches,
+    providerIconsMatch,
     threadCount,
     workerCountsMatch,
     repositoriesConsistent,
@@ -577,14 +629,14 @@ const resolvePermission = registerCustomAction(
 );
 
 const switchEngine = registerCustomAction("switchEngine", async (doc, _win, engine: string) => {
-  const select = doc.querySelector(
-    'select[aria-label="Switch Thread Engine"]',
-  ) as HTMLSelectElement | null;
-  if (!select || select.disabled || select.value === engine) {
-    return;
-  }
-  select.value = engine;
-  select.dispatchEvent(new Event("change", { bubbles: true }));
+  const trigger = doc.querySelector<HTMLButtonElement>("main .ap-model-trigger:enabled");
+  if (!trigger || trigger.getAttribute("data-engine") === engine) return;
+  if (!doc.querySelector("dialog[open]")) trigger.click();
+  const dialog = doc.querySelector('main dialog[open][aria-label="Choose model"]');
+  dialog?.querySelector<HTMLButtonElement>(`[data-provider="${engine}"]`)?.click();
+  dialog
+    ?.querySelector<HTMLButtonElement>(`[role="option"][data-engine="${engine}"][data-model=""]`)
+    ?.click();
 });
 
 const selectThreadByIndex = registerCustomAction(
@@ -1450,6 +1502,9 @@ export const exactlyOnePrimaryWhenConnected = always(
   () => pageSnapshot.current.repositoriesConsistent,
 );
 
+export const sidebarUsesAppLogo = always(() => pageSnapshot.current.appLogoMatches);
+export const providerIconsMatchEngine = always(() => pageSnapshot.current.providerIconsMatch);
+
 export const workerCountsMatchSidebar = always(() => pageSnapshot.current.workerCountsMatch);
 
 export const changesMatchReviewSelection = always(() => pageSnapshot.current.reviewTargetMatches);
@@ -1514,6 +1569,7 @@ export const streamingTurnConverges = always(
 export const chatsAreUniqueAndSeparateFromWorkers = always(
   () => pageSnapshot.current.chatRowsUnique,
 );
+export const libraryActionsAreSafe = always(() => pageSnapshot.current.libraryActionsValid);
 export const exercisesUnfiledChat = eventually(
   () =>
     pageSnapshot.current.soloChat &&

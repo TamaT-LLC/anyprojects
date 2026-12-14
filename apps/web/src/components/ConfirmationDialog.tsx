@@ -5,12 +5,14 @@ import { Icon } from "./Icon.js";
 export function ConfirmationDialog(props: {
   title: string;
   children: JSX.Element;
+  onOpen?: () => void;
   onClose: () => void;
 }) {
   let dialog!: HTMLDialogElement;
   const titleId = createUniqueId();
   onMount(() => {
     dialog.showModal();
+    props.onOpen?.();
     onCleanup(() => dialog.close());
   });
   return (

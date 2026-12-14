@@ -1,8 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ClientFrame, ServerFrame } from "@anyprojects/contracts";
+import {
+  CHAT_SCOPE,
+  type ClientCommandPayload,
+  type ClientFrame,
+  type ServerFrame,
+} from "@anyprojects/contracts";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import { type AnyProjectsServerHandle, startAnyProjectsServer } from "../src/server.js";
@@ -103,6 +108,120 @@ afterEach(async () => {
 });
 
 describe("Cross-project threadSummaries snapshots & WS push", () => {
+  it("全端末の一覧から非表示にして再購読を未所属へ戻し、ローカルのリポジトリや作業ツリーを保持する", async () => {
+    const baseDir = makeTempDir("anyprojects-library-");
+    const repo = createTempGitRepo(baseDir, "repo");
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" });
+    const worktree = join(baseDir, "worktree");
+    git("worktree", "add", "--quiet", "-b", "in-progress", worktree);
+    git("update-ref", "refs/anyprojects/checkpoints/main/t1", "HEAD");
+    writeFileSync(join(worktree, "local.txt"), "untracked");
+    writeFileSync(join(repo, "README.md"), "staged");
+    git("add", "README.md");
+    writeFileSync(join(repo, "README.md"), "working");
+    const repoState = () => ({
+      refs: git("show-ref"),
+      index: git("ls-files", "--stage"),
+      worktrees: git("worktree", "list", "--porcelain"),
+      main: readFileSync(join(repo, "README.md"), "utf8"),
+      local: readFileSync(join(worktree, "local.txt"), "utf8"),
+    });
+    const before = repoState();
+    const server = await startAnyProjectsServer({
+      dataDir: join(baseDir, "data"),
+      port: 0,
+      enableControlSocket: false,
+      scanThreadMarkersOnStartup: false,
+    });
+    activeServers.push(server);
+    const owner = await WsTestClient.connect(server.wsUrl);
+    const other = await WsTestClient.connect(server.wsUrl);
+    const command = async (commandId: string, payload: ClientCommandPayload) => {
+      owner.send({ t: "command", commandId, payload });
+      const receipt = await owner.waitFor(
+        (f) => (f.t === "command.ack" || f.t === "command.error") && f.commandId === commandId,
+      );
+      expect(receipt).toMatchObject({ t: "command.ack", ok: true });
+    };
+    const item = {
+      type: "ManageLibraryItem",
+      projectId: "p",
+      target: { kind: "project" },
+    } as const;
+    try {
+      owner.send({ t: "subscribe", projectId: CHAT_SCOPE, liveThreads: [] });
+      await owner.waitFor((f) => f.t === "snapshot");
+      await command("create", {
+        type: "CreateProject",
+        projectId: "p",
+        primaryThreadId: "main",
+        repoId: "r",
+        name: "Sample",
+        rootPath: repo,
+      });
+      owner.send({ t: "subscribe", projectId: "p", liveThreads: ["main"] });
+      const snapshot = await owner.waitFor((f) => f.t === "snapshot" && !!f.state.threads.main);
+      if (snapshot.t !== "snapshot") throw new Error("missing snapshot");
+      other.send({ t: "subscribe", projectId: CHAT_SCOPE, liveThreads: [] });
+      const unfiled = await other.waitFor((f) => f.t === "snapshot" && !!f.state.projects.p);
+      if (unfiled.t !== "snapshot") throw new Error("missing unfiled");
+      await command("archive", { ...item, action: { kind: "archive" }, expectedVersion: 0 });
+      const fallback = await owner.waitFor((f) => f.t === "snapshot" && f.redirectedFrom === "p");
+      if (fallback.t !== "snapshot") throw new Error("missing redirect");
+      expect(fallback.state.projectId).toBe(CHAT_SCOPE);
+      expect(fallback.state.projects).toEqual({});
+      expect(fallback.state.repositories).toEqual({});
+      expect(fallback.state.threadSummaries).toEqual({});
+      const refresh = await other.waitFor(
+        (f) => f.t === "threadSummaries" && f.libraryItems?.[0]?.library.status === "archived",
+      );
+      expect(refresh).toMatchObject({ summaries: [], projects: [] });
+      owner.frames.length = 0;
+      owner.send({
+        t: "subscribe",
+        projectId: "p",
+        liveThreads: ["main"],
+        lastSeq: snapshot.seq,
+        epoch: snapshot.epoch,
+      });
+      await owner.waitFor((f) => f.t === "snapshot" && f.redirectedFrom === "p");
+      await command("trash", {
+        ...item,
+        action: { kind: "trash", chats: "trash" },
+        expectedVersion: 1,
+      });
+      other.frames.length = 0;
+      other.send({
+        t: "subscribe",
+        projectId: CHAT_SCOPE,
+        liveThreads: [],
+        lastSeq: unfiled.seq,
+        epoch: unfiled.epoch,
+      });
+      await other.waitFor(
+        (f) => f.t === "threadSummaries" && f.libraryItems?.[0]?.library.status === "trashed",
+      );
+      expect(repoState()).toEqual(before);
+      expect(server.mainDb.listRepositories("p")).toMatchObject([{ id: "r", isPrimary: true }]);
+      await command("restore", { ...item, action: { kind: "restore" }, expectedVersion: 2 });
+      await other.waitFor(
+        (f) =>
+          f.t === "threadSummaries" && f.libraryItems?.length === 0 && f.projects?.[0]?.id === "p",
+      );
+      await command("keep", {
+        ...item,
+        action: { kind: "trash", chats: "keep" },
+        expectedVersion: 3,
+      });
+      expect(repoState()).toEqual(before);
+      expect(server.mainDb.listAllOutbox()).toEqual([]);
+    } finally {
+      owner.close();
+      other.close();
+    }
+  });
+
   it("populates snapshot.threadSummaries across all projects and pushes threadSummaries across project boundaries", async () => {
     const baseDir = makeTempDir("anyprojects-sidebar-");
     const repoA = createTempGitRepo(baseDir, "repo-a");

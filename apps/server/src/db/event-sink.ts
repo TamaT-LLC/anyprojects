@@ -17,7 +17,7 @@ import {
   type WorkerRoutingMetadata,
 } from "@anyprojects/contracts";
 import type Database from "better-sqlite3";
-import type { MainDb, StoredEventRow } from "./main-db.js";
+import { libraryFields, type MainDb, type StoredEventRow } from "./main-db.js";
 import { mapPermissionPhase5Fields } from "./phase5-rows.js";
 
 export interface EventUpcaster<TIn = unknown, TOut = unknown> {
@@ -617,6 +617,7 @@ export class EventSink {
       }
     }
     return {
+      ...libraryFields(row),
       id: String(row.id),
       projectId: row.project_id === null ? CHAT_SCOPE : String(row.project_id),
       ...(row.role === "chat"
@@ -819,6 +820,29 @@ export class EventSink {
           projectId: repository.projectId,
           repositories: this.db.listRepositories(repository.projectId),
         });
+        break;
+      }
+      case "LibraryItemChanged": {
+        const { target, name, library } = event.payload;
+        const fields = [name, library.status, library.changedAt, library.version, event.createdAt];
+        const writer = this.db.writer;
+        const result =
+          target.kind === "project"
+            ? writer
+                .prepare(`UPDATE projects SET name=?,library_status=?,library_changed_at=?,library_version=?,updated_at=?
+              WHERE id=? AND library_version=?`)
+                .run(...fields, event.projectId, library.version - 1)
+            : writer
+                .prepare(`UPDATE threads SET title=?,library_status=?,library_changed_at=?,library_version=?,updated_at=?,revision=revision+1
+              WHERE id=? AND role='chat' AND project_id IS ? AND library_version=?`)
+                .run(
+                  ...fields,
+                  target.threadId,
+                  event.projectId === CHAT_SCOPE ? null : event.projectId,
+                  library.version - 1,
+                );
+        if (result.changes !== 1) throw new Error("Library item changed");
+        // 追加・除外をまとめた購読の再同期を Gateway が行う。Git や Worker の状態は変更しない。
         break;
       }
       case "ChatLeft":

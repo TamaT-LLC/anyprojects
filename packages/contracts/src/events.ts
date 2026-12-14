@@ -26,6 +26,7 @@ import type {
   WorkerFinishStatus,
 } from "./domain.js";
 import type { EngineErrorKind, EngineId } from "./engines.js";
+import type { LibraryAction, LibraryState, LibraryTarget } from "./library.js";
 import type { PairedDeviceRecord, TailscaleStatus } from "./remote.js";
 import type { WorkerRoutingMetadata } from "./routing.js";
 import type { SubscriptionRecord, SubscriptionTriggerPayload } from "./subscriptions.js";
@@ -63,6 +64,16 @@ export type RepositoryChangedEvent = {
     }
   >;
 }[RepositoryChange];
+
+export type LibraryItemChangedEvent = DomainEventBase<
+  "LibraryItemChanged",
+  {
+    readonly operation: LibraryAction["kind"];
+    readonly target: LibraryTarget;
+    readonly library: LibraryState;
+    readonly name: string;
+  }
+>;
 
 export type ThreadCreatedEvent = DomainEventBase<
   "ThreadCreated",
@@ -537,6 +548,7 @@ export type DomainEvent =
   | ThreadCreatedEvent
   | ChatLeftEvent
   | ChatMovedEvent
+  | LibraryItemChangedEvent
   | MainChatMigratedEvent
   | ThreadEngineSwitchedEvent
   | ThreadStatusChangedEvent

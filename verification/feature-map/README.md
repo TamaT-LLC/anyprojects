@@ -12,6 +12,7 @@ At `/` the chat is the main workspace. Both side panels stay mounted so their st
 | Workspace | `main[data-thread-id]`, **Project chat** or **Arena Split Comparison** | Project goal, conversation, progress, composer and comparison view |
 | Project details | `aside#ap-right:not([hidden])`, **Toggle project details**, **Close details** | Inbox, Tasks, Context, Changes. Settings has a separate tab group. |
 | チャットの整理 | **New chat**、**Add to project**、**Move chat**、`[data-chat-item="true"]` | 空の下書き、プロジェクトへの追加・移動・取り外し |
+| アーカイブとゴミ箱 | **Chat actions for …**、**Project actions for …**、**Archive**、**Trash** | 名前変更、非表示、削除時のチャット保持選択、30日間の復元 |
 | New project | `dialog[open]` named **New project** | Repository path, suggested name, optional engines and base branch |
 | System | **Remote Supervisor Mode**, **Daemon Drain Banner**, **Remote Pairing Required** | Connection scope, update status and authentication |
 
@@ -22,7 +23,8 @@ Use the header shortcuts when visible. On small screens, open project details to
 All harness interactions and manual checks use **ARIA roles, accessible names, labels, placeholders, and semantic attributes** rather than hashed CSS classes or brittle DOM indices:
 
 - **Project tree & selector**: collapsible project tree (`div[data-project-tree="true"]`), project nodes (`section[data-project-node]` with `data-active-project="true" | "false"`), and select button `"Select project <name>"`
-- **Thread engine selector**: `combobox` with accessible name `"Switch Thread Engine"` (`select[aria-label="Switch Thread Engine"]`)
+- **左上のロゴ** は `#ap-left .ap-pane-head img` にタブと同じ AnyProjects の画像を表示する。隣にアプリ名があるため、ロゴは読み上げ対象から外す。
+- **モデルと推論強度** は `button.ap-model-trigger` と `button.ap-effort-trigger` から選択する。
 - **WebSocket connection indicator**: `<span title="WebSocket: connected | connecting | reconnecting | disconnected">` + status badge in `Daemon Sync`
 - **Thread heading**: `heading` level 1 (`main header h1`) showing the project, worker or Arena title. Use `main[data-thread-id]` for chat identity
 - **Prompt composer**: `textbox` (`main textarea`) + `button` `"Send"` (and `"Stop Turn"` while a turn is active)

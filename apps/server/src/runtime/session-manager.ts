@@ -27,7 +27,7 @@ import type {
   ThreadWorktreeInfo,
   TrustLevel,
 } from "@anyprojects/contracts";
-import { CHAT_SCOPE } from "@anyprojects/contracts";
+import { CHAT_SCOPE, isHidden } from "@anyprojects/contracts";
 import {
   ANYPROJECTS_MCP_SERVER_NAME,
   resolveMcpBridgeLaunchSpec,
@@ -402,6 +402,16 @@ async function runReadOnlyGit(cwd: string, args: readonly string[]): Promise<str
   } catch {
     return null;
   }
+}
+
+// ACP の null は「設定を送らない」。強度だけを指定した場合は既存モデルを維持し、
+// 明示済みの強度、または両方を既定に戻す場合だけ新しいセッションを使う。
+function resetsRuntimeOverrides(
+  session: Pick<SessionHandle, "model" | "effort">,
+  model: string | null,
+  effort: string | null,
+) {
+  return effort === null && (session.effort !== null || (model === null && session.model !== null));
 }
 
 export function resolveAppliedRuntimeConfig(
@@ -906,6 +916,17 @@ export class SessionManager {
       out.set(threadId, handle.engine);
     }
     return out;
+  }
+
+  getSessionModelOptions(threadId: string) {
+    const session = this.sessions.get(threadId);
+    if (!session || session.client.isClosed()) return;
+    const options = session.client.getModelOptions();
+    return {
+      engine: session.engine,
+      ...options,
+      currentModel: session.model ?? options.currentModel,
+    };
   }
 
   getActiveSessionGeneration(threadId: string): number | null {
@@ -2029,13 +2050,25 @@ export class SessionManager {
     }
 
     for (const event of result.events) {
-      if (event.eventType === "ChatMoved") {
-        const id = event.payload.threadId;
-        this.udsMcpServer?.revokeThreadTokens(id);
-        const previous = this.sessions.get(id);
-        if (previous) {
-          this.sessions.delete(id);
-          void this.trackSessionDisposal(previous);
+      if (
+        event.eventType === "ChatMoved" ||
+        (event.eventType === "LibraryItemChanged" && isHidden(event.payload))
+      ) {
+        const ids =
+          event.eventType === "ChatMoved"
+            ? [event.payload.threadId]
+            : event.payload.target.kind === "chat"
+              ? [event.payload.target.threadId]
+              : Object.values(result.state.threads)
+                  .filter((thread) => thread.projectId === event.projectId)
+                  .map((thread) => thread.id);
+        for (const id of ids) {
+          this.udsMcpServer?.revokeThreadTokens(id);
+          const previous = this.sessions.get(id);
+          if (previous) {
+            this.sessions.delete(id);
+            void this.trackSessionDisposal(previous);
+          }
         }
         continue;
       }
@@ -2068,10 +2101,12 @@ export class SessionManager {
         if (existing) {
           const engineChanged = existing.engine !== engine;
           const configChanged = existing.model !== model || existing.effort !== effort;
-          const requiresSpawnArgRespawn =
-            configChanged && existing.client.getModelSwitchMode() === "spawn-arg";
+          const requiresRespawn =
+            configChanged &&
+            (existing.client.getModelSwitchMode() === "spawn-arg" ||
+              resetsRuntimeOverrides(existing, model, effort));
 
-          if (engineChanged || requiresSpawnArgRespawn) {
+          if (engineChanged || requiresRespawn) {
             this.sessions.delete(threadId);
             this.mainDb.updateEngineSessionStatus(existing.engineSessionId, "superseded");
             const activeTurn = this.activeTurns.get(threadId);
@@ -2095,7 +2130,19 @@ export class SessionManager {
           // Even when no live in-memory handle exists (e.g., after restart), mark incompatible
           // active DB sessions as superseded so the next turn rehydrates cleanly.
           const activeDb = this.mainDb.getActiveEngineSession(threadId);
-          if (activeDb && (activeDb.engine !== engine || engine === "grok")) {
+          if (
+            activeDb &&
+            (activeDb.engine !== engine ||
+              engine === "grok" ||
+              resetsRuntimeOverrides(
+                {
+                  model: activeDb.model ?? null,
+                  effort: result.previousThreads?.[threadId]?.preferredEffort ?? null,
+                },
+                model,
+                effort,
+              ))
+          ) {
             this.mainDb.updateEngineSessionStatus(activeDb.id, "superseded");
           }
         }
@@ -4389,18 +4436,19 @@ export class SessionManager {
 
   private async ensureSession(thread: Thread, cwd: string, turnId: string): Promise<SessionHandle> {
     // 取消後、初期化中に所属が変わった古いセッションを登録し直さない。
-    const assertCurrentChat = () => {
-      if (thread.role !== "chat") return;
+    const assertCurrentTurn = () => {
       const state = this.commandQueue.getState();
       const turn = state.turns[turnId];
       if (
         !turn ||
         !isTurnActive(turn.status) ||
+        isHidden(state.projects[thread.projectId]) ||
+        isHidden(state.threads[thread.id]) ||
         state.threads[thread.id]?.projectId !== thread.projectId
       )
-        throw new Error("Chat changed during session startup");
+        throw new Error("Thread changed during session startup");
     };
-    assertCurrentChat();
+    assertCurrentTurn();
     const threadId = thread.id;
     const engine = thread.preferredEngine;
     const desiredModel = thread.preferredModel;
@@ -4424,14 +4472,17 @@ export class SessionManager {
           return existing;
         }
 
-        // Runtime model/effort switching for engines with modelSwitch === "runtime"
-        if (existing.client.getModelSwitchMode() === "runtime") {
+        // セッションの初期化中に届いた変更も、ここで同じ条件で処理する。
+        if (
+          existing.client.getModelSwitchMode() === "runtime" &&
+          !resetsRuntimeOverrides(existing, desiredModel, desiredEffort)
+        ) {
           const switchRes = await existing.client.setModelAndEffort({
             model: desiredModel,
             effort: desiredEffort,
             timeoutMs: this.initTimeoutMs,
           });
-          assertCurrentChat();
+          assertCurrentTurn();
           if (switchRes.applied && !switchRes.requiresRespawn) {
             const appliedConfig = resolveAppliedRuntimeConfig(
               switchRes,
@@ -4501,7 +4552,7 @@ export class SessionManager {
     let mcpServers: readonly McpServerStdioConfig[] | undefined;
     let capabilityToken: string | null = null;
     if (this.udsMcpServer && thread.projectId !== CHAT_SCOPE) {
-      assertCurrentChat();
+      assertCurrentTurn();
       const grant = this.udsMcpServer.issueCapabilityToken({
         projectId: thread.projectId,
         threadId,
@@ -4545,13 +4596,13 @@ export class SessionManager {
           });
         } catch {
           // キャンセルや所属変更は、保存済みセッションの期限切れを意味しない。
-          assertCurrentChat();
+          assertCurrentTurn();
           this.mainDb.updateEngineSessionStatus(latestDbSession.id, "expired");
           explicitRehydrationReason = "session_load_failed";
           explicitPreviousEngine = latestDbSession.engine;
         }
         if (loadRes) {
-          assertCurrentChat();
+          assertCurrentTurn();
           let persistedDbRow = latestDbSession;
           if (loadRes.sessionId !== latestDbSession.acpSessionId) {
             this.mainDb.updateEngineSessionSync(latestDbSession.id, {
@@ -4594,7 +4645,7 @@ export class SessionManager {
             }
           }
 
-          assertCurrentChat();
+          assertCurrentTurn();
           return this.registerSessionHandle({
             threadId,
             engine,
@@ -4685,6 +4736,7 @@ export class SessionManager {
               appliedModel = resolved.model;
               appliedEffort = resolved.effort;
             }
+            assertCurrentTurn();
             const generation = this.mainDb.getNextEngineSessionGeneration(threadId);
             const engineSessionId = this.nextId();
             const dbRow = this.mainDb.createEngineSession({
@@ -4720,6 +4772,7 @@ export class SessionManager {
               capabilityToken,
             });
           } catch {
+            assertCurrentTurn();
             // Fast fork unsupported or expired -> fall back to deterministic Rehydration (`reason: "fork"`)
             explicitRehydrationReason = "fork";
             explicitPreviousEngine = parentSession.engine;
@@ -4735,7 +4788,7 @@ export class SessionManager {
       const generation = this.mainDb.getNextEngineSessionGeneration(threadId);
       const engineSessionId = this.nextId();
 
-      assertCurrentChat();
+      assertCurrentTurn();
       const newSessRes = await client.newSession({
         cwd,
         ...(mcpServers !== undefined ? { mcpServers } : {}),
@@ -4764,7 +4817,7 @@ export class SessionManager {
         appliedEffort = resolved.effort;
       }
 
-      assertCurrentChat();
+      assertCurrentTurn();
       const priorMessageCount = this.mainDb.listMessagesForThread(threadId).length;
       const hasPriorSessionOrHistory =
         latestDbSession !== null || priorMessageCount > 1 || explicitRehydrationReason === "fork";
