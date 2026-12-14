@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { promisify } from "node:util";
-import { DEFAULT_SHIM_GRACE_MS, THREAD_MARKER_ENV } from "./shim.js";
+import { DEFAULT_SHIM_GRACE_MS, PROCESS_SCOPE_ENV, THREAD_MARKER_ENV } from "./shim.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -20,6 +20,7 @@ const THREAD_MARKER_TOKEN_RE = new RegExp(
 );
 const THREAD_MARKER_VALUE_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 const THREAD_MARKER_ENV_PREFIX = `${THREAD_MARKER_ENV}=`;
+const PROCESS_SCOPE_TOKEN_RE = new RegExp(`(?:^|\\s)${PROCESS_SCOPE_ENV}=(\\S+)`);
 
 export interface RecordedProcess {
   readonly pid: number;
@@ -42,6 +43,8 @@ export interface ThreadMarkerProcess extends OsProcessInfo {
 }
 
 export interface ScanThreadMarkersOptions {
+  /** 指定した場合は同じ所有者のマーカーを持つプロセスだけを返す。 */
+  readonly processScope?: string | undefined;
   /** Optional predicate to filter matching `ANYPROJECTS_THREAD_ID` values. */
   readonly matchThreadId?: ((threadId: string) => boolean) | undefined;
   /** Additional PIDs to exclude from results. */
@@ -50,17 +53,11 @@ export interface ScanThreadMarkersOptions {
   readonly excludePgids?: readonly number[] | undefined;
 }
 
-export interface ReapOptions {
+export interface ReapOptions extends ScanThreadMarkersOptions {
   /** Recorded subprocesses from SQLite `processes` table to verify before killing. */
   readonly recorded?: readonly RecordedProcess[] | undefined;
-  /** Whether to scan for stray processes carrying `ANYPROJECTS_THREAD_ID` (default: true). */
+  /** 所有者または対象スレッドが指定されたときにマーカーを走査する。既定は有効。 */
   readonly scanThreadMarkers?: boolean | undefined;
-  /** Optional predicate to filter marker-scanned thread IDs. */
-  readonly matchThreadId?: ((threadId: string) => boolean) | undefined;
-  /** Additional PIDs that must never be killed. */
-  readonly excludePids?: readonly number[] | undefined;
-  /** Additional PGIDs that must never be killed. */
-  readonly excludePgids?: readonly number[] | undefined;
   /** Grace period between SIGTERM and SIGKILL in ms (default: 5000). */
   readonly graceMs?: number | undefined;
   /** When true, performs verification & scanning without sending any signals. */
@@ -96,7 +93,7 @@ export type ReapedMarkerOutcome =
   | {
       readonly process: ThreadMarkerProcess;
       readonly status: "skipped";
-      readonly reason: "protected_self" | "already_dead";
+      readonly reason: "protected_self" | "already_dead" | "identity_mismatch";
     };
 
 export interface ReapReport {
@@ -279,10 +276,17 @@ export async function killProcessTarget(
   return "SIGKILL";
 }
 
-async function readProcEnvironThreadId(pid: number): Promise<string | undefined> {
+async function readProcEnvironThreadId(
+  pid: number,
+  processScope?: string,
+): Promise<string | undefined> {
   try {
     const raw = await readFile(`/proc/${pid}/environ`, "utf8");
-    for (const entry of raw.split("\0")) {
+    const entries = raw.split("\0");
+    if (processScope !== undefined && !entries.includes(`${PROCESS_SCOPE_ENV}=${processScope}`)) {
+      return undefined;
+    }
+    for (const entry of entries) {
       if (!entry.startsWith(THREAD_MARKER_ENV_PREFIX)) {
         continue;
       }
@@ -352,9 +356,18 @@ export async function scanThreadMarkerProcesses(
       continue;
     }
 
-    let threadId = THREAD_MARKER_TOKEN_RE.exec(commandAndEnv)?.[1];
-    if (!threadId && process.platform === "linux") {
-      threadId = await readProcEnvironThreadId(pid);
+    let threadId: string | undefined;
+    if (process.platform === "linux") {
+      // コマンドライン引数を環境変数として扱わない。
+      threadId = await readProcEnvironThreadId(pid, options?.processScope);
+    } else {
+      if (
+        options?.processScope !== undefined &&
+        PROCESS_SCOPE_TOKEN_RE.exec(commandAndEnv)?.[1] !== options.processScope
+      ) {
+        continue;
+      }
+      threadId = THREAD_MARKER_TOKEN_RE.exec(commandAndEnv)?.[1];
     }
     if (!threadId) {
       continue;
@@ -381,8 +394,7 @@ export async function scanThreadMarkerProcesses(
  * Startup orphan reaper (Spec 1.3 step 2):
  * 1. Verifies each recorded `(pid, pgid, start_time)` row against the OS process table
  *    via `ps` before killing the orphan process group (preventing PID-reuse mis-kills).
- * 2. Scans for any surviving processes carrying `ANYPROJECTS_THREAD_ID` (e.g., grandchildren
- *    that escaped their original pgid via `setsid()`) and terminates them safely.
+ * 2. 別の pgid に移った子孫は、指定された所有者またはスレッドの範囲内で回収する。
  */
 export async function reapOrphanProcesses(options?: ReapOptions): Promise<ReapReport> {
   const graceMs = options?.graceMs ?? DEFAULT_SHIM_GRACE_MS;
@@ -436,12 +448,8 @@ export async function reapOrphanProcesses(options?: ReapOptions): Promise<ReapRe
   }
 
   const markerOutcomes: ReapedMarkerOutcome[] = [];
-  if (options?.scanThreadMarkers ?? true) {
-    const markerProcesses = await scanThreadMarkerProcesses({
-      matchThreadId: options?.matchThreadId,
-      excludePids: options?.excludePids,
-      excludePgids: options?.excludePgids,
-    });
+  if (options?.scanThreadMarkers !== false && (options?.processScope || options?.matchThreadId)) {
+    const markerProcesses = await scanThreadMarkerProcesses(options);
 
     for (const proc of markerProcesses) {
       if (protectedIds.pids.has(proc.pid) || protectedIds.pgids.has(proc.pgid)) {
@@ -449,8 +457,14 @@ export async function reapOrphanProcesses(options?: ReapOptions): Promise<ReapRe
         continue;
       }
 
-      if (!isTargetAlive(proc.pid, proc.pgid, false)) {
+      // 先行する回収の完了を待つ間に PID が再利用される場合がある。
+      const actual = await inspectProcess(proc.pid);
+      if (!actual) {
         markerOutcomes.push({ process: proc, status: "skipped", reason: "already_dead" });
+        continue;
+      }
+      if (!verifyProcessIdentity(proc, actual)) {
+        markerOutcomes.push({ process: proc, status: "skipped", reason: "identity_mismatch" });
         continue;
       }
 

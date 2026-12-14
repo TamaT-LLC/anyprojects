@@ -7,6 +7,7 @@ import {
   acquireFileLock,
   FileLockBusyError,
   inspectProcess,
+  PROCESS_SCOPE_ENV,
   reapOrphanProcesses,
   resolveProcessShimPath,
   spawnWithShim,
@@ -516,14 +517,18 @@ describe("startup orphan reaper", () => {
 
   it("safely finds and kills escaped orphan processes carrying ANYPROJECTS_THREAD_ID", async () => {
     const uniqueThreadId = `thr_reaper_marker_${process.pid}_${Date.now()}`;
-    const escapedOrphan = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
-      detached: true,
-      stdio: "ignore",
-      env: {
-        ...process.env,
-        [THREAD_MARKER_ENV]: uniqueThreadId,
+    const escapedOrphan = spawn(
+      process.execPath,
+      ["-e", "process.stdin.resume(); console.log(process.pid)"],
+      {
+        detached: true,
+        env: {
+          ...process.env,
+          [THREAD_MARKER_ENV]: uniqueThreadId,
+          [PROCESS_SCOPE_ENV]: undefined,
+        },
       },
-    });
+    );
 
     const pid = escapedOrphan.pid;
     expect(pid).toBeDefined();
@@ -532,9 +537,18 @@ describe("startup orphan reaper", () => {
     }
 
     try {
-      // Allow exec to populate process environment visible to `ps -Eww`.
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(await readFirstJsonLine<number>(escapedOrphan.stdout)).toBe(pid);
       expect(isPidAlive(pid)).toBe(true);
+
+      // 所有者を特定できない旧形式のマーカーをデーモン起動時に回収しない。
+      const scoped = await reapOrphanProcesses({
+        processScope: "another-daemon",
+        matchThreadId: (id) => id === uniqueThreadId,
+        dryRun: true,
+      });
+      expect(scoped.markers).toEqual([]);
+      const unfiltered = await reapOrphanProcesses({ scanThreadMarkers: true, dryRun: true });
+      expect(unfiltered.markers).toEqual([]);
 
       const report = await reapOrphanProcesses({
         recorded: [],
