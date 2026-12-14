@@ -1,6 +1,7 @@
 @import "tailwindcss";
 @import "./arena.css";
 @import "./inspector.css";
+@import "./model-picker.css";
 
 @layer base {
   :root {
@@ -547,9 +548,6 @@
   background: #303237;
   border-radius: 20px;
 }
-.ap-model {
-  padding: 10px 0;
-}
 .ap-composer {
   background: var(--raised);
   border: 1px solid #ffffff2b;
@@ -584,33 +582,6 @@
 }
 .ap-controls .ap-icon {
   color: #c1c4cd;
-}
-.ap-engine {
-  min-width: 0;
-  position: relative;
-  display: flex;
-  align-items: center;
-  border-radius: 8px;
-  gap: 6px;
-  font-size: 13px;
-  color: #dfe1e6;
-}
-.ap-engine select {
-  min-width: 0;
-  text-overflow: ellipsis;
-  appearance: none;
-  padding: 6px 23px 6px 20px;
-  border-radius: 8px;
-}
-.ap-engine :is(svg, span) {
-  position: absolute;
-  pointer-events: none;
-}
-.ap-engine svg {
-  right: 5px;
-}
-.ap-engine span {
-  left: 8px;
 }
 .ap-config {
   color: var(--muted);
@@ -988,18 +959,8 @@
 .ap-primary:enabled:hover {
   background: #c2e5ff;
 }
-:is(
-  .ap-icon,
-  .ap-small,
-  .ap-link,
-  .ap-shortcut,
-  .ap-inbox,
-  .ap-nav-row,
-  .ap-folder,
-  .ap-engine
-):hover,
-:is(.ap-thread-row, .ap-starters, .ap-panel-tabs) button:hover,
-.ap-engine:focus-within {
+:is(.ap-icon, .ap-small, .ap-link, .ap-shortcut, .ap-inbox, .ap-nav-row, .ap-folder):hover,
+:is(.ap-thread-row, .ap-starters, .ap-panel-tabs) button:hover {
   background: #ffffff0c;
   color: white;
 }
@@ -1060,18 +1021,6 @@
   }
   .ap-controls:has(.ap-stop) .ap-command-label {
     display: none;
-  }
-}
-@container workspace (max-width: 380px) {
-  .ap-engine select {
-    font-size: 12px;
-    padding-inline: 15px 18px;
-  }
-  .ap-engine span {
-    left: 4px;
-  }
-  .ap-engine svg {
-    right: 2px;
   }
 }
 @container workspace (min-width: 620px) {

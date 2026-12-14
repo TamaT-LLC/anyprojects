@@ -145,8 +145,8 @@ rl.on("line", async (line) => {
       result: {
         sessionId,
         configOptions: [
-          { id: "model", category: "model", currentValue: spawnModel ?? "default" },
-          { id: "reasoning_effort", category: "thought_level", currentValue: spawnEffort ?? "medium" },
+          { id: "model", category: "model", currentValue: spawnModel ?? "default", options: [{ value: "claude-sonnet-4-5", name: "Sonnet (test)" }] },
+          { id: "reasoning_effort", category: "thought_level", currentValue: spawnEffort ?? "medium", options: [{ value: "high", name: "High" }] },
         ],
       },
     });
@@ -662,6 +662,58 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
       expect(claudeSessions[0]?.generation).toBe(1);
       expect(claudeSessions[0]?.status).toBe("active");
 
+      client.send({ t: "subscribe", projectId: "proj-m", liveThreads: ["th-claude"] });
+      client.send({
+        t: "requestModelCatalog",
+        requestId: "catalog-1",
+        engine: "claude",
+        threadId: "th-claude",
+      });
+      expect(
+        await client.waitFor((f) => f.t === "modelCatalog" && f.requestId === "catalog-1"),
+      ).toEqual({
+        t: "modelCatalog",
+        requestId: "catalog-1",
+        catalog: {
+          claude: {
+            models: [{ id: "claude-sonnet-4-5", label: "Sonnet (test)" }],
+            efforts: ["high"],
+          },
+        },
+      });
+      // 既定値へ戻した次の発話には前のモデルと推論強度を引き継がない。
+      client.send({
+        t: "command",
+        commandId: "reset",
+        payload: {
+          type: "SwitchEngine",
+          projectId: "proj-m",
+          threadId: "th-claude",
+          engine: "claude",
+          model: null,
+          effort: null,
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "reset");
+      client.send({
+        t: "command",
+        commandId: "next",
+        payload: {
+          type: "SendPrompt",
+          projectId: "proj-m",
+          threadId: "th-claude",
+          turnId: "tc3",
+          userMessageId: "uc3",
+          text: "Claude default",
+        },
+      });
+      await waitForTurnStatus(client, "tc3", "completed");
+      expect(server.mainDb.listEngineSessions("th-claude")).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ generation: 1, status: "superseded" }),
+          expect.objectContaining({ generation: 2, model: null, status: "active" }),
+        ]),
+      );
       const logs = readJsonlLog(logPath);
       expect(
         logs.some((e) => e.engine === "claude" && e.event === "session/set_config_option"),

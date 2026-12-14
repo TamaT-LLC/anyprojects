@@ -25,7 +25,7 @@ import type {
   ToolCallItem,
   Turn,
 } from "./domain.js";
-import type { EngineId } from "./engines.js";
+import type { EngineId, ModelCatalog } from "./engines.js";
 import type { SystemEvent } from "./events.js";
 import type {
   IssuedDeviceToken,
@@ -186,6 +186,7 @@ export type ArenaPreviewResult =
     };
 
 export type ServerFrame =
+  | { readonly t: "modelCatalog"; readonly requestId: string; readonly catalog: ModelCatalog }
   | {
       readonly t: "arenaPreview";
       readonly requestId: string;
@@ -255,6 +256,12 @@ export type ServerFrame =
     };
 
 export type ClientFrame =
+  | {
+      readonly t: "requestModelCatalog";
+      readonly engine: EngineId;
+      readonly requestId: string;
+      readonly threadId?: string;
+    }
   | {
       readonly t: "requestArenaPreview";
       readonly requestId: string;

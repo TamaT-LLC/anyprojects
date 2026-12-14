@@ -3,6 +3,7 @@ import {
   type ClientFrame,
   type EngineId,
   isClientFrameAllowedForAuthContext,
+  type ModelCatalog,
   type PermissionDecision,
   REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
   type RemoteScope,
@@ -22,6 +23,7 @@ import {
   isPreviewResult,
   type ObservePreviews,
 } from "./arena-preview.js";
+import { isModelCatalog } from "./model-options.js";
 import {
   appendPairingTokenToWsUrl,
   consumePairingTokenFromWindow,
@@ -114,6 +116,10 @@ function isServerFrame(value: unknown): value is ServerFrame {
     return false;
   }
   const obj = value as { t?: unknown; requestId?: unknown };
+  if (obj.t === "modelCatalog")
+    return (
+      typeof obj.requestId === "string" && isModelCatalog((value as { catalog?: unknown }).catalog)
+    );
   if (obj.t === "arenaPreview") {
     const frame = value as { arenaId?: unknown; previews?: unknown };
     return (
@@ -307,6 +313,42 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     };
   };
 
+  const catalogRequests = new Map<
+    EngineId,
+    { id: string; resolve: (catalog: ModelCatalog) => void; timer: ReturnType<typeof setTimeout> }
+  >();
+  function finishModels(engine: EngineId, catalog: ModelCatalog = {}) {
+    const request = catalogRequests.get(engine);
+    if (!request) return;
+    clearTimeout(request.timer);
+    catalogRequests.delete(engine);
+    request.resolve(catalog[engine] ? { [engine]: catalog[engine] } : {});
+  }
+  function clearModels() {
+    for (const engine of catalogRequests.keys()) finishModels(engine);
+  }
+
+  function loadModels(engine: EngineId, threadId?: string): Promise<ModelCatalog> {
+    finishModels(engine);
+    const id = ulid();
+    const frame: ClientFrame = {
+      t: "requestModelCatalog",
+      engine,
+      requestId: id,
+      ...(threadId ? { threadId } : {}),
+    };
+    if (!isClientFrameAllowedForAuthContext(frame, store.state.authContext))
+      return Promise.resolve({});
+    return new Promise((resolve) => {
+      catalogRequests.set(engine, {
+        id,
+        resolve,
+        timer: setTimeout(() => finishModels(engine), 8000),
+      });
+      if (!sendFrame(frame)) finishModels(engine);
+    });
+  }
+
   function requestBody(mid: string): boolean {
     return sendFrame({ t: "requestBody", mid });
   }
@@ -367,12 +409,15 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   // 切断した接続の ACK は受け取れない。入力を残して操作を解放し、再送はしない。
   function releaseChatCommands(): void {
     for (const pending of Object.values(store.state.pendingCommands)) {
-      if (!isPendingChatCommand(pending)) continue;
+      if (!isPendingChatCommand(pending) && pending.type !== "SwitchEngine") continue;
       store.onCommandError({
         t: "command.error",
         commandId: pending.commandId,
         code: "CONNECTION_LOST",
-        message: "Connection lost. Check the chat list before trying again.",
+        message:
+          pending.type === "SwitchEngine"
+            ? "Connection lost. Check the selected model after reconnecting."
+            : "Connection lost. Check the chat list before trying again.",
       });
     }
   }
@@ -401,6 +446,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
 
     batch(() => {
       setStatus(reconnectAttempt() > 0 ? "reconnecting" : "connecting");
+      clearModels();
       forgetPreview(false);
       latestDiffRequestIdByThread.clear();
       clearAllDiffTimers();
@@ -445,6 +491,12 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       ) {
         return;
       }
+      if (parsed.t === "modelCatalog") {
+        for (const [engine, request] of catalogRequests) {
+          if (request.id === parsed.requestId) finishModels(engine, parsed.catalog);
+        }
+        return;
+      }
       if (parsed.t === "arenaPreview") {
         if (
           preview?.requestId === parsed.requestId &&
@@ -477,6 +529,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       }
       socket = null;
       releaseChatCommands();
+      clearModels();
       forgetPreview(false);
       latestDiffRequestIdByThread.clear();
       clearAllDiffTimers();
@@ -546,6 +599,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     }
     batch(() => {
       setStatus("disconnected");
+      clearModels();
       forgetPreview(false);
       latestDiffRequestIdByThread.clear();
       clearAllDiffTimers();
@@ -1414,6 +1468,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     setLiveThreads,
     resubscribe,
     requestBody,
+    loadModels,
     requestDiff,
     canPreview,
     observePreviews,

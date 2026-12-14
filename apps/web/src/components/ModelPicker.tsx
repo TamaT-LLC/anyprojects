@@ -1,0 +1,563 @@
+import { ALL_ENGINE_IDS, type EngineId, type ModelCatalog } from "@anyprojects/contracts";
+import { ArrowLeft, Check, ChevronDown, Clock3, Gauge, Pencil, Search, X } from "lucide";
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  createUniqueId,
+  For,
+  type JSX,
+  on,
+  onCleanup,
+  onMount,
+  Show,
+} from "solid-js";
+import {
+  choicesFor,
+  effortName,
+  effortsFor,
+  type ModelChoice,
+  type ModelHistory,
+  type ModelRow,
+  modelChoice,
+  modelRows,
+  modelVariant,
+  SHORT_NAMES,
+  variantsFor,
+} from "../model-options.js";
+import { ENGINE_META, ProviderIcon } from "./EngineBadge.js";
+import { Icon } from "./Icon.js";
+
+interface PickerProps {
+  value: ModelChoice;
+  history: ModelHistory;
+  scope: string;
+  threadId?: string | undefined;
+  disabled: boolean;
+  onChoose: (next: ModelChoice) => void;
+  remembered: (engine: EngineId) => { model: string | null; effort: string | null } | undefined;
+  draft?: (engine: EngineId) => string | undefined;
+  onDraft?: (engine: EngineId, value: string | null) => void;
+}
+
+function PickerDialog(props: {
+  anchor: HTMLButtonElement;
+  title: string;
+  close: () => void;
+  children: JSX.Element;
+}) {
+  let dialog!: HTMLDialogElement;
+  onMount(() => {
+    const place = () => {
+      const viewport = window.visualViewport;
+      const bottom = viewport ? viewport.offsetTop + viewport.height : window.innerHeight;
+      dialog.style.setProperty("--picker-viewport", `${viewport?.height ?? window.innerHeight}px`);
+      dialog.style.setProperty("--picker-inset", `${Math.max(0, window.innerHeight - bottom)}px`);
+      const anchor = props.anchor.getBoundingClientRect();
+      const above = anchor.top > window.innerHeight - anchor.bottom;
+      const room = above ? anchor.top : window.innerHeight - anchor.bottom;
+      dialog.style.setProperty("--picker-room", `${Math.max(180, room - 20)}px`);
+      dialog.style.setProperty(
+        "--picker-left",
+        `${Math.max(10, Math.min(anchor.left, window.innerWidth - dialog.offsetWidth - 10))}px`,
+      );
+      dialog.style.setProperty("--picker-top", above ? "auto" : `${anchor.bottom + 6}px`);
+      dialog.style.setProperty(
+        "--picker-bottom",
+        above ? `${window.innerHeight - anchor.top + 6}px` : "auto",
+      );
+    };
+    // タッチ操作では検索をタップしてからキーボードを表示する。
+    const touch = window.matchMedia("(pointer: coarse)").matches;
+    const focus =
+      (touch && dialog.querySelector<HTMLElement>("[aria-pressed=true]")) ||
+      dialog.querySelector<HTMLElement>("[data-initial]");
+    if (focus) focus.autofocus = true;
+    dialog.showModal();
+    place();
+    window.addEventListener("resize", place);
+    window.visualViewport?.addEventListener("resize", place);
+    window.visualViewport?.addEventListener("scroll", place);
+    focus?.focus({ preventScroll: true });
+    focus?.scrollIntoView({ block: "nearest" });
+    onCleanup(() => {
+      window.removeEventListener("resize", place);
+      window.visualViewport?.removeEventListener("resize", place);
+      window.visualViewport?.removeEventListener("scroll", place);
+      dialog.close();
+    });
+  });
+  return (
+    <dialog
+      class="ap-model-dialog"
+      ref={dialog}
+      aria-label={props.title}
+      onCancel={(ev) => {
+        ev.preventDefault();
+        props.close();
+      }}
+      onPointerDown={(ev) => {
+        if (ev.target !== dialog) return;
+        ev.preventDefault();
+        const rect = dialog.getBoundingClientRect();
+        if (
+          ev.clientX < rect.left ||
+          ev.clientX > rect.right ||
+          ev.clientY < rect.top ||
+          ev.clientY > rect.bottom
+        )
+          props.close();
+      }}
+    >
+      {props.children}
+    </dialog>
+  );
+}
+
+export function ModelPicker(props: PickerProps) {
+  const id = createUniqueId();
+  const [menu, setMenu] = createSignal<"model" | "effort" | null>(null);
+  const [engine, setEngine] = createSignal<EngineId>(props.value.engine);
+  const [query, setQuery] = createSignal("");
+  const [custom, setCustom] = createSignal<string | null>(null);
+  const [highlight, setHighlight] = createSignal<string>();
+  const rowKey = (row: ModelRow) => JSON.stringify([row.engine, row.id]);
+  const [catalog, setCatalog] = createSignal<ModelCatalog>({});
+  const [pending, setPending] = createSignal<EngineId[]>([]);
+  const requested = new Set<EngineId>();
+  const loading = () => (query().trim() ? pending().length > 0 : pending().includes(engine()));
+  const threadId = createMemo(() => props.threadId);
+  const scope = createMemo(() => props.scope);
+  let trigger!: HTMLButtonElement;
+  let effortButton!: HTMLButtonElement;
+  let search: HTMLInputElement | undefined;
+  let request = 0;
+  const current = () => props.value;
+  // 会話を移ったら候補一覧は破棄し、選択したモデルの表示名だけを再利用する。
+  const labels = new Map<string, string>();
+  const labelKey = () => JSON.stringify([current().engine, current().model]);
+  const selectedLabel = createMemo(() => {
+    const item = choicesFor(catalog(), current().engine).find((m) => m.id === current().model);
+    return item?.label ?? labels.get(labelKey()) ?? current().model;
+  });
+  createEffect(() => {
+    const value = selectedLabel();
+    if (value && value !== current().model) labels.set(labelKey(), value);
+  });
+  const variants = createMemo(() => variantsFor(catalog(), current()));
+  const variant = () => variants().find((v) => v.model.id === current().model);
+  const embedded = () =>
+    variant()?.effort ??
+    (!current().effort && !catalog()[current().engine]
+      ? modelVariant(current().engine, current().model)?.effort
+      : undefined);
+  const effort = () => embedded() ?? current().effort;
+  const name = () =>
+    embedded()
+      ? selectedLabel()?.replace(/\s+\((none|low|medium|high|xhigh|max)\)$/i, "")
+      : selectedLabel();
+  const label = () => `${ENGINE_META[current().engine].label} · ${name() ?? "Default"}`;
+  const rows = createMemo(() =>
+    modelRows(
+      catalog(),
+      engine(),
+      query(),
+      current(),
+      props.history.recent,
+      props.remembered(engine())?.model,
+    ),
+  );
+  const index = createMemo(() => {
+    const active = highlight();
+    if (active) {
+      const i = rows().findIndex((row) => rowKey(row) === active);
+      if (i >= 0) return i;
+    }
+    if (query().trim()) return 0;
+    return Math.max(
+      0,
+      rows().findIndex(
+        (row) =>
+          row.engine === engine() &&
+          row.id === (engine() === current().engine ? current().model : null),
+      ),
+    );
+  });
+  const levels = createMemo(() => {
+    if (embedded()) return variants().map((item) => item.effort);
+    const offered = effortsFor(catalog(), current().engine, current().model);
+    const active = effort();
+    return [null, ...offered, ...(active && !offered.includes(active) ? [active] : [])];
+  });
+  const close = () => setMenu(null);
+  createEffect(
+    on(
+      scope,
+      () => {
+        request++;
+        close();
+        requested.clear();
+        setPending([]);
+        setCatalog({});
+      },
+      { defer: true },
+    ),
+  );
+  createEffect(() => {
+    if (props.disabled) close();
+    else if (current().model && !catalog()[current().engine]) load(current().engine);
+  });
+  onCleanup(() => request++);
+
+  function open(type: "model" | "effort") {
+    if (props.disabled) return;
+    setEngine(current().engine);
+    setCustom(null);
+    setQuery("");
+    setHighlight(undefined);
+    setMenu(type);
+    request++;
+    requested.clear();
+    setPending([]);
+    load(engine());
+  }
+
+  function load(target: EngineId) {
+    if (requested.has(target)) return;
+    requested.add(target);
+    const sequence = request;
+    setPending((prev) => [...prev, target]);
+    void props.history.load(target, threadId()).then((result) => {
+      if (sequence !== request) return;
+      setCatalog((prev) => ({ ...prev, [target]: result[target] ?? { models: [] } }));
+      setPending((prev) => prev.filter((item) => item !== target));
+    });
+  }
+  function choose(next: ModelChoice) {
+    if (props.disabled) return;
+    close();
+    const prev = current();
+    if (next.engine !== prev.engine || next.model !== prev.model || next.effort !== prev.effort)
+      props.onChoose(next);
+  }
+  function select(row: ModelRow) {
+    const saved = row.engine === current().engine ? current() : props.remembered(row.engine);
+    const level =
+      saved?.model === row.id
+        ? saved.effort
+        : row.recent
+          ? row.recent.effort
+          : (saved?.effort ?? null);
+    if (row.engine === current().engine && row.id === current().model) {
+      close();
+      return;
+    }
+    choose(modelChoice(catalog(), row.engine, row.id, level));
+  }
+  function applyCustom() {
+    const model = custom()?.trim();
+    if (!model || props.disabled) return;
+    select({ engine: engine(), id: model, label: model });
+    props.onDraft?.(engine(), null);
+  }
+  function key(ev: KeyboardEvent) {
+    if (ev.isComposing) return;
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      const row = rows()[index()];
+      if (row) select(row);
+      return;
+    }
+    if (ev.key !== "ArrowDown" && ev.key !== "ArrowUp") return;
+    ev.preventDefault();
+    const n = rows().length;
+    if (!n) return;
+    const row = rows()[(index() + (ev.key === "ArrowDown" ? 1 : n - 1)) % n];
+    if (row) setHighlight(rowKey(row));
+    document.getElementById(`${id}-${index()}`)?.scrollIntoView({ block: "nearest" });
+  }
+  function updateSearch(text: string) {
+    setQuery(text);
+    if (text.trim()) for (const target of ALL_ENGINE_IDS) load(target);
+    setHighlight(undefined);
+    document.getElementById(id)?.scrollTo(0, 0);
+  }
+  function back() {
+    setCustom(null);
+    search?.focus();
+  }
+  const selected = (row: ModelRow) => row.engine === current().engine && current().model === row.id;
+  return (
+    <div class="ap-model-picker">
+      <button
+        type="button"
+        ref={trigger}
+        class="ap-model-trigger"
+        aria-label={`Choose model, ${label()}`}
+        data-engine={current().engine}
+        data-model={current().model ?? ""}
+        title={label()}
+        aria-haspopup="dialog"
+        aria-expanded={menu() === "model"}
+        disabled={props.disabled}
+        onClick={() => open("model")}
+      >
+        <ProviderIcon engine={current().engine} />
+        <Show
+          when={name()}
+          fallback={
+            <>
+              <span class="truncate">{ENGINE_META[current().engine].label}</span>
+              <span class="ap-model-detail">Default</span>
+            </>
+          }
+        >
+          <span class="ap-model-detail">{SHORT_NAMES[current().engine]}</span>
+          <span class="truncate">{name()}</span>
+        </Show>
+        <Icon name={ChevronDown} size={14} />
+      </button>
+      <button
+        type="button"
+        ref={effortButton}
+        class="ap-effort-trigger"
+        aria-label={`Reasoning effort, ${effortName(effort())}`}
+        title={`Reasoning effort · ${effortName(effort())}`}
+        aria-haspopup="dialog"
+        aria-expanded={menu() === "effort"}
+        disabled={props.disabled || levels().length < 2}
+        onClick={() => open("effort")}
+      >
+        <Icon name={Gauge} size={15} />
+        <span class="truncate">{effort() ? effortName(effort()) : "Effort"}</span>
+        <Icon name={ChevronDown} size={14} />
+      </button>
+      <Show when={menu() === "model"}>
+        <PickerDialog anchor={trigger} title="Choose model" close={close}>
+          <Show
+            when={custom() === null}
+            fallback={
+              <div class="ap-custom-model">
+                <header>
+                  <button type="button" class="ap-icon" aria-label="Back to models" onClick={back}>
+                    <Icon name={ArrowLeft} size={16} />
+                  </button>
+                  <strong>{ENGINE_META[engine()].label} · Custom model</strong>
+                </header>
+                <label>
+                  Model ID
+                  <input
+                    ref={(el) =>
+                      queueMicrotask(() => {
+                        el.focus();
+                        el.select();
+                      })
+                    }
+                    placeholder="Enter a model ID"
+                    autocomplete="off"
+                    spellcheck={false}
+                    value={custom() ?? ""}
+                    onInput={(ev) => {
+                      const text = ev.currentTarget.value;
+                      setCustom(text);
+                      props.onDraft?.(engine(), text);
+                    }}
+                    onKeyDown={(ev) => {
+                      if (ev.key === "Enter" && !ev.isComposing) {
+                        ev.preventDefault();
+                        applyCustom();
+                      }
+                    }}
+                  />
+                </label>
+                <button
+                  type="button"
+                  class="ap-primary"
+                  disabled={!custom()?.trim()}
+                  onClick={applyCustom}
+                >
+                  Use model
+                </button>
+              </div>
+            }
+          >
+            <div class="ap-model-search">
+              <Icon name={Search} size={16} />
+              <input
+                data-initial=""
+                ref={search}
+                type="text"
+                role="combobox"
+                aria-label="Search models"
+                aria-autocomplete="list"
+                aria-expanded="true"
+                aria-controls={id}
+                aria-activedescendant={rows()[index()] ? `${id}-${index()}` : undefined}
+                placeholder="Search all models"
+                autocomplete="off"
+                spellcheck={false}
+                value={query()}
+                onInput={(ev) => updateSearch(ev.currentTarget.value)}
+                onKeyDown={key}
+              />
+              <button
+                type="button"
+                class="ap-icon"
+                aria-label={query() ? "Clear search" : "Close model picker"}
+                onClick={() => {
+                  if (query()) {
+                    updateSearch("");
+                    search?.focus();
+                  } else close();
+                }}
+              >
+                <Icon name={X} size={15} />
+              </button>
+            </div>
+            <div class="ap-model-engines">
+              <For each={ALL_ENGINE_IDS}>
+                {(item) => (
+                  <button
+                    type="button"
+                    aria-pressed={!query().trim() && engine() === item}
+                    data-provider={item}
+                    onClick={() => {
+                      setEngine(item);
+                      load(item);
+                      updateSearch("");
+                      if (!window.matchMedia("(pointer: coarse)").matches) search?.focus();
+                    }}
+                  >
+                    <ProviderIcon engine={item} />
+                    {SHORT_NAMES[item]}
+                  </button>
+                )}
+              </For>
+            </div>
+            <div
+              class="ap-model-list ap-scroll"
+              role="listbox"
+              aria-label="Models"
+              aria-busy={loading()}
+              id={id}
+            >
+              <For
+                each={rows()}
+                fallback={
+                  <p class="ap-model-note">
+                    {loading() ? "Loading models…" : "No matching models"}
+                  </p>
+                }
+              >
+                {(row, i) => (
+                  <button
+                    type="button"
+                    role="option"
+                    tabIndex={-1}
+                    id={`${id}-${i()}`}
+                    aria-selected={selected(row)}
+                    data-recent={row.recent && !query().trim() ? "" : undefined}
+                    data-active={i() === index()}
+                    data-engine={row.engine}
+                    data-model={row.id ?? ""}
+                    title={row.id ?? row.label}
+                    onPointerMove={(ev) => {
+                      if (ev.pointerType === "mouse") setHighlight(rowKey(row));
+                    }}
+                    onClick={() => select(row)}
+                    class="ap-model-row"
+                  >
+                    <Show when={row.recent || query().trim()}>
+                      <ProviderIcon engine={row.engine} />
+                    </Show>
+                    <span class="truncate">{row.label}</span>
+                    <Show when={row.recent || query().trim()}>
+                      <small>
+                        <Show when={row.recent}>
+                          <Icon name={Clock3} size={13} aria-label="Recent" />
+                        </Show>
+                        {SHORT_NAMES[row.engine]}
+                      </small>
+                    </Show>
+                    <Show when={selected(row)}>
+                      <Icon name={Check} size={16} />
+                    </Show>
+                  </button>
+                )}
+              </For>
+            </div>
+            <Show
+              when={
+                rows().length &&
+                (loading() || (!query().trim() && !choicesFor(catalog(), engine()).length))
+              }
+            >
+              <p role="status" class="ap-model-note">
+                {loading()
+                  ? "Loading models…"
+                  : "No list available. Use the default or enter a model ID."}
+              </p>
+            </Show>
+            <button
+              type="button"
+              class="ap-model-custom"
+              onClick={() =>
+                setCustom(
+                  query().trim() ||
+                    props.draft?.(engine()) ||
+                    props.remembered(engine())?.model ||
+                    "",
+                )
+              }
+            >
+              <Icon name={Pencil} size={14} /> Custom model…<small>{SHORT_NAMES[engine()]}</small>
+            </button>
+          </Show>
+        </PickerDialog>
+      </Show>
+      <Show when={menu() === "effort"}>
+        <PickerDialog anchor={effortButton} title="Reasoning effort" close={close}>
+          <div class="ap-effort-list ap-scroll">
+            <header>Reasoning effort</header>
+            <For each={levels()}>
+              {(level) => (
+                <button
+                  type="button"
+                  class="ap-model-row"
+                  data-initial={level === effort() ? "" : undefined}
+                  aria-pressed={level === effort()}
+                  onKeyDown={(ev) => {
+                    if (ev.key !== "ArrowUp" && ev.key !== "ArrowDown") return;
+                    ev.preventDefault();
+                    const items = Array.from(
+                      ev.currentTarget.parentElement?.querySelectorAll("button") ?? [],
+                    );
+                    items[
+                      (items.indexOf(ev.currentTarget) +
+                        (ev.key === "ArrowUp" ? -1 : 1) +
+                        items.length) %
+                        items.length
+                    ]?.focus();
+                  }}
+                  onClick={() => {
+                    const variant = variants().find((v) => v.effort === level);
+                    choose({
+                      ...current(),
+                      model: variant?.model.id ?? current().model,
+                      effort: variant ? null : level,
+                    });
+                  }}
+                >
+                  {effortName(level)}
+                  <Show when={level === effort()}>
+                    <Icon name={Check} size={16} />
+                  </Show>
+                </button>
+              )}
+            </For>
+          </div>
+        </PickerDialog>
+      </Show>
+    </div>
+  );
+}

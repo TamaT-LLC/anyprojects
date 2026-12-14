@@ -2,13 +2,16 @@ import { createServer, type Server as HttpServer, type IncomingMessage } from "n
 import type { AddressInfo } from "node:net";
 import { dirname, resolve } from "node:path";
 import {
+  ALL_ENGINE_IDS,
   type ClientCommandPayload,
   type ClientFrame,
   type DaemonStatusSnapshot,
+  type EngineId,
   type IssuedDeviceToken,
   isClientFrameAllowedForAuthContext,
   isSystemClientCommand,
   LOCAL_AUTH_CONTEXT,
+  type ModelCatalog,
   type PairedDeviceRecord,
   type Project,
   type ProjectionOp,
@@ -132,6 +135,7 @@ export interface SnapshotExtras {
 export type SnapshotExtrasProvider = () => SnapshotExtras;
 
 export interface WsGatewayOptions {
+  readonly getModelCatalog?: (engine: EngineId, threadId?: string) => Promise<ModelCatalog>;
   readonly epoch: string;
   readonly mainDb: MainDb;
   readonly commandQueue: CommandQueue;
@@ -196,6 +200,16 @@ function isClientFrame(value: unknown): value is ClientFrame {
         (typeof obj.arenaId === "string" && obj.arenaId.length > 0 && obj.arenaId.length <= 128))
     );
   }
+  if (obj.t === "requestModelCatalog") {
+    const { threadId, engine } = value as { threadId?: unknown; engine?: unknown };
+    return (
+      ALL_ENGINE_IDS.some((id) => id === engine) &&
+      typeof obj.requestId === "string" &&
+      obj.requestId.length > 0 &&
+      obj.requestId.length <= 128 &&
+      (threadId === undefined || (typeof threadId === "string" && threadId.length <= 256))
+    );
+  }
   if (obj.t === "requestDiff") {
     return obj.requestId === undefined || typeof obj.requestId === "string";
   }
@@ -244,6 +258,7 @@ export class WsGateway {
   private authSweepTimer: ReturnType<typeof setInterval> | null = null;
   private closed = false;
 
+  private readonly getModelCatalog: WsGatewayOptions["getModelCatalog"];
   private readonly clients = new Map<WebSocket, ClientSubscriptionState>();
   private readonly liveBuffers = new Map<string, LiveStreamEntry>();
   private readonly completedMessages = new Set<string>();
@@ -252,6 +267,7 @@ export class WsGateway {
   private unsubscribeQueue: (() => void) | null = null;
 
   constructor(options: WsGatewayOptions) {
+    this.getModelCatalog = options.getModelCatalog;
     this.epoch = options.epoch;
     this.mainDb = options.mainDb;
     this.commandQueue = options.commandQueue;
@@ -1049,6 +1065,9 @@ export class WsGateway {
     }
 
     switch (parsed.t) {
+      case "requestModelCatalog":
+        void this.handleModelCatalog(client, parsed);
+        break;
       case "subscribe":
         this.handleSubscribe(client, parsed);
         break;
@@ -1067,6 +1086,23 @@ export class WsGateway {
       case "command":
         void this.handleClientCommand(client, parsed.commandId, parsed.payload);
         break;
+    }
+  }
+
+  private async handleModelCatalog(
+    client: ClientSubscriptionState,
+    frame: Extract<ClientFrame, { t: "requestModelCatalog" }>,
+  ) {
+    if (!client.subscribed) return;
+    const project = client.projectId;
+    const threadId = frame.threadId;
+    const inScope = () =>
+      client.projectId === project &&
+      (!threadId || this.commandQueue.getState().threads[threadId]?.projectId === project);
+    if (!inScope()) return;
+    const catalog = (await this.getModelCatalog?.(frame.engine, threadId).catch(() => ({}))) ?? {};
+    if (this.clients.has(client.ws) && inScope()) {
+      this.sendFrame(client.ws, { t: "modelCatalog", requestId: frame.requestId, catalog });
     }
   }
 

@@ -13,6 +13,7 @@ import type {
   GoalDraftState,
 } from "./components/SharedContextPanel.js";
 import type { TaskBoardViewMode } from "./components/TaskBoard.js";
+import type { ModelChoice } from "./model-options.js";
 
 export const UI_SESSION_STORAGE_KEY = "anyprojects.ui.session.v1";
 
@@ -24,6 +25,7 @@ export interface PersistedUiSessionState {
   readonly taskViewMode?: TaskBoardViewMode;
   readonly taskShowCancelled?: boolean;
   readonly draftsByThread?: Record<string, string>;
+  readonly recentModels?: readonly ModelChoice[];
   readonly chatOptions?: Record<string, SwitchEngineInput>;
   readonly goalDraftsByProject?: Record<string, GoalDraftState>;
   readonly prDraftsByKey?: Record<string, PullRequestDraftState>;
@@ -132,6 +134,63 @@ function isChatOptions(value: unknown): value is SwitchEngineInput {
   );
 }
 
+function recentChoices(raw: unknown) {
+  if (!Array.isArray(raw)) return;
+  return raw
+    .filter(
+      (entry: unknown): entry is ModelChoice =>
+        isChatOptions(entry) && typeof entry.model === "string" && entry.effort !== undefined,
+    )
+    .slice(0, 6)
+    .map(({ engine, model, effort }) => ({ engine, model, effort }));
+}
+
+// デスクトップ版の新規チャット用。リモート端末や他のブラウザーセッションとは共有しない。
+const MODEL_PREFERENCES_KEY = "anyprojects.desktop.models.v1";
+type ModelPreferences = Pick<PersistedUiSessionState, "chatOptions" | "recentModels">;
+
+function desktopOptions(raw: unknown) {
+  const options = filterRecord(raw, isChatOptions);
+  return Object.fromEntries(
+    Object.entries(options ?? {}).map(([key, { engine, model, effort }]) => [
+      key,
+      { engine, model: model ?? null, effort: effort ?? null },
+    ]),
+  );
+}
+
+export function loadDesktopModelPreferences(): ModelPreferences {
+  if (globalThis.location?.protocol !== "file:") return {};
+  try {
+    const data: unknown = JSON.parse(
+      globalThis.localStorage.getItem(MODEL_PREFERENCES_KEY) ?? "null",
+    );
+    if (!isPlainRecord(data)) return {};
+    return {
+      chatOptions: desktopOptions(data["chatOptions"]),
+      recentModels: recentChoices(data["recentModels"]) ?? [],
+    };
+  } catch {
+    return {};
+  }
+}
+
+export function saveDesktopModelPreferences(state: ModelPreferences) {
+  if (globalThis.location?.protocol !== "file:") return;
+  try {
+    // 入力中の文章や未確定のモデル ID は永続化しない。
+    globalThis.localStorage.setItem(
+      MODEL_PREFERENCES_KEY,
+      JSON.stringify({
+        chatOptions: desktopOptions(state.chatOptions),
+        recentModels: recentChoices(state.recentModels) ?? [],
+      }),
+    );
+  } catch {
+    // 保存できない環境では、従来どおり画面セッション内でのみ保持する。
+  }
+}
+
 function isAppliedEngineConfig(value: unknown): value is AppliedEngineConfig {
   return (
     isPlainRecord(value) &&
@@ -174,6 +233,7 @@ export function loadPersistedUiSession(storage?: Storage | null): PersistedUiSes
     );
     const entryDraftsByKey = filterRecord(parsed["entryDraftsByKey"], isContextEntryDraftState);
     const setupScriptDraftsByProject = filterRecord(parsed["setupScriptDraftsByProject"], isString);
+    const recentModels = recentChoices(parsed["recentModels"]);
     const modelDraftsByKey = filterRecord(parsed["modelDraftsByKey"], isEngineModelDraft);
     const appliedConfigByKey = filterRecord(parsed["appliedConfigByKey"], isAppliedEngineConfig);
 
@@ -205,6 +265,7 @@ export function loadPersistedUiSession(storage?: Storage | null): PersistedUiSes
       ...(archEditByProject !== undefined ? { archEditByProject } : {}),
       ...(entryDraftsByKey !== undefined ? { entryDraftsByKey } : {}),
       ...(setupScriptDraftsByProject !== undefined ? { setupScriptDraftsByProject } : {}),
+      ...(recentModels ? { recentModels } : {}),
       ...(modelDraftsByKey !== undefined ? { modelDraftsByKey } : {}),
       ...(appliedConfigByKey !== undefined ? { appliedConfigByKey } : {}),
     };

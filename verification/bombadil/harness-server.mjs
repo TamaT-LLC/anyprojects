@@ -3653,6 +3653,36 @@ export async function startHarnessServer(options = {}) {
           safeSend(ws, snapshot);
           return;
         }
+        if (frame.t === "requestModelCatalog") {
+          if (
+            !subscribedClients.has(ws) ||
+            (authContext.mode !== "local" && authContext.scope !== "full")
+          )
+            return;
+          if (frame.threadId && state.threads[frame.threadId]?.projectId !== projectId) return;
+          if (!VALID_ENGINES.has(frame.engine)) return;
+          const catalog = options.modelCatalog ?? {
+            codex: {
+              models: [
+                { id: "test-pro", label: "Test Pro", efforts: ["low", "high"] },
+                { id: "test-mini", label: "Test Mini" },
+              ],
+            },
+            antigravity: {
+              models: [
+                { id: "test-neon-high", label: "Test Neon (High)" },
+                { id: "test-neon-low", label: "Test Neon (Low)" },
+              ],
+            },
+            grok: { models: [{ id: "test-fast", label: "Test Fast" }] },
+          };
+          safeSend(ws, {
+            t: "modelCatalog",
+            requestId: frame.requestId,
+            catalog: { [frame.engine]: catalog[frame.engine] },
+          });
+          return;
+        }
         if (frame.t === "releaseArenaPreview") {
           if (previews.get(ws)?.requestId === frame.requestId) clearPreview(ws);
           return;

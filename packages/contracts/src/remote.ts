@@ -154,6 +154,8 @@ export function isClientFrameAllowedForAuthContext(
   context: RemoteAuthContext,
 ): boolean {
   switch (frame.t) {
+    case "requestModelCatalog":
+      return isCommandAllowedForAuthContext("SwitchEngine", context);
     case "subscribe":
     case "requestBody":
     case "requestDiff":

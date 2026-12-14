@@ -36,6 +36,7 @@ type PageSnapshot = {
   readonly reviewTargetMatches: boolean;
   readonly reviewingOtherThread: boolean;
   readonly selectedEngine: string;
+  readonly providerIconsMatch: boolean;
   readonly threadCount: number;
   readonly workerCountsMatch: boolean;
   readonly repositoriesConsistent: boolean;
@@ -155,10 +156,34 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     new Set(chatIds).size === chatIds.length &&
     !doc.querySelector('section[aria-label="Workers"] [data-chat-item]');
 
-  const engineSelect = doc.querySelector(
-    'select[aria-label="Switch Thread Engine"]',
-  ) as HTMLSelectElement | null;
-  const selectedEngine = (engineSelect?.value ?? "").trim();
+  const engineSelect = doc.querySelector("main .ap-model-trigger");
+  const selectedEngine = engineSelect?.getAttribute("data-engine") ?? "";
+  // プロバイダー名はボタンのラベルで読み上げる。画像の読込中は失敗扱いにしない。
+  const providerIconsMatch = Array.from(
+    doc.querySelectorAll(
+      [
+        ".ap-model-trigger",
+        ".ap-model-engines [data-provider]",
+        ".ap-model-row[data-engine]:has(small)",
+        "[data-chat-item]",
+        'section[aria-label="Workers"] [data-thread-item]',
+        "[data-reminded-worker]",
+        "[data-archived-worker]",
+      ].join(", "),
+    ),
+  ).every((element) => {
+    const engine = element.getAttribute("data-engine") ?? element.getAttribute("data-provider");
+    const icon = element.querySelector<HTMLImageElement>("img[data-provider-icon]");
+    const activeRow = element.getAttribute("data-thread-id") === activeThreadId;
+    return (
+      (!activeRow || !selectedEngine || engine === selectedEngine) &&
+      icon !== null &&
+      icon.getAttribute("data-provider-icon") === engine &&
+      icon.getAttribute("alt") === "" &&
+      icon.getAttribute("aria-hidden") === "true" &&
+      (!icon.complete || icon.naturalWidth > 0)
+    );
+  });
 
   const leftAside = asides[0] ?? null;
   const rightAside = asides[1]?.hasAttribute("hidden") ? null : (asides[1] ?? null);
@@ -475,6 +500,7 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     reviewTargetMatches,
     reviewingOtherThread,
     selectedEngine,
+    providerIconsMatch,
     threadCount,
     workerCountsMatch,
     repositoriesConsistent,
@@ -577,14 +603,14 @@ const resolvePermission = registerCustomAction(
 );
 
 const switchEngine = registerCustomAction("switchEngine", async (doc, _win, engine: string) => {
-  const select = doc.querySelector(
-    'select[aria-label="Switch Thread Engine"]',
-  ) as HTMLSelectElement | null;
-  if (!select || select.disabled || select.value === engine) {
-    return;
-  }
-  select.value = engine;
-  select.dispatchEvent(new Event("change", { bubbles: true }));
+  const trigger = doc.querySelector<HTMLButtonElement>("main .ap-model-trigger:enabled");
+  if (!trigger || trigger.getAttribute("data-engine") === engine) return;
+  if (!doc.querySelector("dialog[open]")) trigger.click();
+  const dialog = doc.querySelector('main dialog[open][aria-label="Choose model"]');
+  dialog?.querySelector<HTMLButtonElement>(`[data-provider="${engine}"]`)?.click();
+  dialog
+    ?.querySelector<HTMLButtonElement>(`[role="option"][data-engine="${engine}"][data-model=""]`)
+    ?.click();
 });
 
 const selectThreadByIndex = registerCustomAction(
@@ -1449,6 +1475,8 @@ export const threePaneShellIntegrity = always(() =>
 export const exactlyOnePrimaryWhenConnected = always(
   () => pageSnapshot.current.repositoriesConsistent,
 );
+
+export const providerIconsMatchEngine = always(() => pageSnapshot.current.providerIconsMatch);
 
 export const workerCountsMatchSidebar = always(() => pageSnapshot.current.workerCountsMatch);
 

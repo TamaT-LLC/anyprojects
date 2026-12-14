@@ -46,6 +46,47 @@ describe("WorkspaceWsClient", () => {
     vi.useRealTimers();
   });
 
+  it("モデル一覧をエンジンごとに取得し、前の会話の応答を破棄して切断時に待機を終える", async () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const socket = new MockWebSocket("ws://localhost/ws");
+    const client = createWorkspaceWsClient({ store, createSocket: () => socket });
+    const requestId = () => {
+      const frame = socket.sent.at(-1);
+      if (frame?.t !== "requestModelCatalog") throw new Error("モデル一覧の要求がありません");
+      return frame.requestId;
+    };
+    try {
+      socket.simulateOpen();
+      const past = client.loadModels("codex", "a");
+      const oldId = requestId();
+      const other = client.loadModels("grok");
+      const latest = client.loadModels("codex", "b");
+      const id = requestId();
+      expect(socket.sent.at(-1)).toMatchObject({ threadId: "b", engine: "codex" });
+      socket.simulateMessage({
+        t: "modelCatalog",
+        requestId: oldId,
+        catalog: { codex: { models: [] } },
+      });
+      expect(await past).toEqual({});
+      const codex = { models: [{ id: "m", label: "M" }] };
+      socket.simulateMessage({ t: "modelCatalog", requestId: id, catalog: { codex } });
+      expect(await latest).toEqual({ codex });
+      const change = client.switchEngine({
+        threadId: "b",
+        projectId: "p",
+        engine: "codex",
+        model: "m",
+      });
+      expect(store.state.pendingCommands[change.commandId]).toBeDefined();
+      socket.simulateClose();
+      expect(await other).toEqual({});
+      expect(store.state.pendingCommands[change.commandId]).toBeUndefined();
+    } finally {
+      client.dispose();
+    }
+  });
+
   it("初回の応答をデルタより後に受けても、新しいチャットと移動の完了を一度ずつ通知する", () => {
     const settled = vi.fn();
     const store = createWorkspaceStore({

@@ -7,6 +7,20 @@ export const ALL_ENGINE_IDS: readonly EngineId[] = [
   "grok",
 ] as const;
 
+/** 候補の表示名と実際に ACP へ渡す ID。アカウント情報や設定の原文は含めない。 */
+export interface ModelOption {
+  readonly id: string;
+  readonly label: string;
+  readonly efforts?: readonly string[];
+}
+
+export interface EngineModels {
+  readonly models: readonly ModelOption[];
+  readonly efforts?: readonly string[];
+}
+
+export type ModelCatalog = Readonly<Partial<Record<EngineId, EngineModels>>>;
+
 export type SystemPromptMode = "append" | "override" | "none";
 export type CancelSemantics = "keep" | "rewind";
 export type ModelSwitchMode = "runtime" | "spawn-arg";

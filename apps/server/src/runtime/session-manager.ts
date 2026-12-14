@@ -404,6 +404,16 @@ async function runReadOnlyGit(cwd: string, args: readonly string[]): Promise<str
   }
 }
 
+// ACP の null は「設定を送らない」。強度だけを指定した場合は既存モデルを維持し、
+// 明示済みの強度、または両方を既定に戻す場合だけ新しいセッションを使う。
+function resetsRuntimeOverrides(
+  session: Pick<SessionHandle, "model" | "effort">,
+  model: string | null,
+  effort: string | null,
+) {
+  return effort === null && (session.effort !== null || (model === null && session.model !== null));
+}
+
 export function resolveAppliedRuntimeConfig(
   switchRes: {
     readonly applied: boolean;
@@ -906,6 +916,12 @@ export class SessionManager {
       out.set(threadId, handle.engine);
     }
     return out;
+  }
+
+  getSessionModelOptions(threadId: string) {
+    const session = this.sessions.get(threadId);
+    if (!session || session.client.isClosed()) return;
+    return { engine: session.engine, ...session.client.getModelOptions() };
   }
 
   getActiveSessionGeneration(threadId: string): number | null {
@@ -2068,10 +2084,12 @@ export class SessionManager {
         if (existing) {
           const engineChanged = existing.engine !== engine;
           const configChanged = existing.model !== model || existing.effort !== effort;
-          const requiresSpawnArgRespawn =
-            configChanged && existing.client.getModelSwitchMode() === "spawn-arg";
+          const requiresRespawn =
+            configChanged &&
+            (existing.client.getModelSwitchMode() === "spawn-arg" ||
+              resetsRuntimeOverrides(existing, model, effort));
 
-          if (engineChanged || requiresSpawnArgRespawn) {
+          if (engineChanged || requiresRespawn) {
             this.sessions.delete(threadId);
             this.mainDb.updateEngineSessionStatus(existing.engineSessionId, "superseded");
             const activeTurn = this.activeTurns.get(threadId);
@@ -2095,7 +2113,12 @@ export class SessionManager {
           // Even when no live in-memory handle exists (e.g., after restart), mark incompatible
           // active DB sessions as superseded so the next turn rehydrates cleanly.
           const activeDb = this.mainDb.getActiveEngineSession(threadId);
-          if (activeDb && (activeDb.engine !== engine || engine === "grok")) {
+          if (
+            activeDb &&
+            (activeDb.engine !== engine ||
+              engine === "grok" ||
+              (activeDb.model !== null && model === null && effort === null))
+          ) {
             this.mainDb.updateEngineSessionStatus(activeDb.id, "superseded");
           }
         }
@@ -4424,8 +4447,11 @@ export class SessionManager {
           return existing;
         }
 
-        // Runtime model/effort switching for engines with modelSwitch === "runtime"
-        if (existing.client.getModelSwitchMode() === "runtime") {
+        // セッションの初期化中に届いた変更も、ここで同じ条件で処理する。
+        if (
+          existing.client.getModelSwitchMode() === "runtime" &&
+          !resetsRuntimeOverrides(existing, desiredModel, desiredEffort)
+        ) {
           const switchRes = await existing.client.setModelAndEffort({
             model: desiredModel,
             effort: desiredEffort,

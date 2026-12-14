@@ -721,6 +721,7 @@ export class AcpSessionClient {
   private nextRequestId = 1;
   private caps: EngineCaps | undefined;
   private sessionId: string | undefined;
+  private sessionModels: unknown;
   private sessionConfigOptions: readonly Record<string, unknown>[] = [];
   private stderrBuffer = "";
   private exitCode: number | null = null;
@@ -940,6 +941,7 @@ export class AcpSessionClient {
     }
     this.sessionId = sessionId;
     this.toolMetadata.clear();
+    this.sessionModels = rawResult["models"];
     this.captureConfigOptions(rawResult["configOptions"]);
 
     return {
@@ -989,6 +991,7 @@ export class AcpSessionClient {
           : null;
       const effectiveSessionId = returnedSessionId ?? params.sessionId;
       this.sessionId = effectiveSessionId;
+      this.sessionModels = rawResult["models"];
       this.captureConfigOptions(rawResult["configOptions"]);
       return {
         sessionId: effectiveSessionId,
@@ -1951,6 +1954,20 @@ export class AcpSessionClient {
       },
     };
     return baseMeta;
+  }
+
+  /** 既存セッションの候補のみを参照し、一覧取得のためにセッションを作らない。 */
+  getModelOptions() {
+    const options = (category: string, ids: string[]) => {
+      const id = this.resolveConfigOptionId(category, ids);
+      return id
+        ? this.sessionConfigOptions.find((item) => item["id"] === id)?.["options"]
+        : undefined;
+    };
+    return {
+      models: options("model", ["model"]) ?? asRecord(this.sessionModels)["availableModels"],
+      efforts: options("thought_level", ["effort", "thought_level", "reasoning_effort"]),
+    };
   }
 
   private captureConfigOptions(raw: unknown): void {

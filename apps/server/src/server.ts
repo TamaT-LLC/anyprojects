@@ -52,6 +52,7 @@ import { CommandQueue } from "./runtime/command-queue.js";
 import { ControlSocketServer, DesktopNotificationHub } from "./runtime/control-socket.js";
 import { DaemonLifecycle } from "./runtime/daemon-lifecycle.js";
 import { InboxScheduler } from "./runtime/inbox-scheduler.js";
+import { createModelCatalog, withSessionModels } from "./runtime/model-catalog.js";
 import { ReminderScheduler } from "./runtime/reminder-scheduler.js";
 import { SessionManager } from "./runtime/session-manager.js";
 import { SubscriptionRunner } from "./subscriptions/runner.js";
@@ -384,7 +385,13 @@ export async function startAnyProjectsServer(
       },
       startListeners: async ({ safeMode, resumableOutbox }) => {
         const commandQueue = new CommandQueue({ mainDb, eventSink });
+        const catalog = createModelCatalog();
         const wsGateway = new WsGateway({
+          getModelCatalog: async (engine, threadId) => {
+            const base = await catalog(engine);
+            const live = threadId ? sessionManager.getSessionModelOptions(threadId) : undefined;
+            return live?.engine === engine ? withSessionModels(base, live) : base;
+          },
           epoch,
           mainDb,
           commandQueue,
