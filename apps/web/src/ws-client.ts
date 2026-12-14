@@ -31,7 +31,7 @@ import {
   resolveRemoteAuthStateForCloseCode,
   type WsTokenTrustOptions,
 } from "./remote-auth.js";
-import type { WorkspaceStore } from "./store.js";
+import { isPendingChatCommand, type WorkspaceStore } from "./store.js";
 
 export type ConnectionStatus = "disconnected" | "connecting" | "connected" | "reconnecting";
 
@@ -367,7 +367,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   // 切断した接続の ACK は受け取れない。入力を残して操作を解放し、再送はしない。
   function releaseChatCommands(): void {
     for (const pending of Object.values(store.state.pendingCommands)) {
-      if (pending.type !== "StartChat" && pending.type !== "MoveChat") continue;
+      if (!isPendingChatCommand(pending)) continue;
       store.onCommandError({
         t: "command.error",
         commandId: pending.commandId,

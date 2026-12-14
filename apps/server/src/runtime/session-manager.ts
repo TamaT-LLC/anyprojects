@@ -4534,14 +4534,24 @@ export class SessionManager {
 
       // Attempt session/load when resuming a still-active same-engine session after daemon restart
       if (canTryLoadSession && latestDbSession && caps.load && latestDbSession.acpSessionId) {
+        let loadRes: Awaited<ReturnType<AcpSessionClient["loadSession"]>> | undefined;
         try {
-          const loadRes = await client.loadSession({
+          loadRes = await client.loadSession({
             sessionId: latestDbSession.acpSessionId,
             cwd,
             ...(mcpServers !== undefined ? { mcpServers } : {}),
             systemPromptAppend,
             timeoutMs: this.initTimeoutMs,
           });
+        } catch {
+          // キャンセルや所属変更は、保存済みセッションの期限切れを意味しない。
+          assertCurrentChat();
+          this.mainDb.updateEngineSessionStatus(latestDbSession.id, "expired");
+          explicitRehydrationReason = "session_load_failed";
+          explicitPreviousEngine = latestDbSession.engine;
+        }
+        if (loadRes) {
+          assertCurrentChat();
           let persistedDbRow = latestDbSession;
           if (loadRes.sessionId !== latestDbSession.acpSessionId) {
             this.mainDb.updateEngineSessionSync(latestDbSession.id, {
@@ -4600,11 +4610,6 @@ export class SessionManager {
             previousEngine: null,
             capabilityToken,
           });
-        } catch {
-          // session/load failed or expired -> mark old session `expired` and fall back to next generation + Rehydration!
-          this.mainDb.updateEngineSessionStatus(latestDbSession.id, "expired");
-          explicitRehydrationReason = "session_load_failed";
-          explicitPreviousEngine = latestDbSession.engine;
         }
       }
 

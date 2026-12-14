@@ -448,7 +448,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
   const [awayFromBottom, setAwayFromBottom] = createSignal(false);
   const isMain = () => props.thread?.role === "coordinator";
   const next = createMemo(() =>
-    props.showApprovalNotice && props.thread
+    !props.newChat && props.showApprovalNotice && props.thread
       ? nextProjectAction(props.activity, props.thread.id)
       : null,
   );

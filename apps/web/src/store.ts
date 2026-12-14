@@ -63,6 +63,11 @@ export interface PendingCommandEntry {
   readonly userMessageId?: string;
 }
 
+// 切断時に必ず解放するため、ここに残るチャット操作は現在の接続で送信したもの。
+export function isPendingChatCommand(entry: PendingCommandEntry): boolean {
+  return entry.type === "StartChat" || entry.type === "MoveChat";
+}
+
 export interface CommandErrorNotice {
   readonly commandId: string;
   readonly code: string;
@@ -1213,7 +1218,15 @@ export function createWorkspaceStore(
       setState("selectedArenaId", nextSelectedArena);
 
       if (isEpochReset) {
-        setState("pendingCommands", reconcile({}, { merge: false }));
+        // 再接続直後に送信したチャット操作は、このスナップショットの後で応答を受け取る。
+        setState(
+          "pendingCommands",
+          produce((draft) => {
+            for (const entry of Object.values(draft)) {
+              if (!isPendingChatCommand(entry)) delete draft[entry.commandId];
+            }
+          }),
+        );
         setState("diffs", reconcile({}, { merge: false }));
         setState("diffLoading", reconcile({}, { merge: false }));
         setState("diffError", reconcile({}, { merge: false }));

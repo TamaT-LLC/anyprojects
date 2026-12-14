@@ -95,6 +95,7 @@ describe("WorkspaceWsClient", () => {
       });
       expect(store.state.selectedThreadId).toBeNull();
       expect(store.state.composingChat).toBe(true);
+      expect(store.state.threads.c).toMatchObject({ id: "c", projectId: CHAT_SCOPE, role: "chat" });
       socket.simulateMessage({ t: "command.ack", commandId: first.commandId, ok: true, seq: 1 });
       store.selectThread("c");
       expect(store.state.composingChat).toBe(false);
@@ -115,6 +116,82 @@ describe("WorkspaceWsClient", () => {
       client.dispose();
     }
   });
+
+  it.each([true, false])(
+    "再接続直後のチャット操作は新しい epoch の受信後も応答で確定する (成功=%s)",
+    (ok) => {
+      const settled = vi.fn();
+      const store = createWorkspaceStore({
+        resubscribe: vi.fn(),
+        requestBody: vi.fn(),
+        onCommandSettled: settled,
+      });
+      store.newChat();
+      const prev = new MockWebSocket("ws://localhost/ws");
+      const current = new MockWebSocket(prev.url);
+      const client = createWorkspaceWsClient({
+        store,
+        initialProjectId: CHAT_SCOPE,
+        createSocket: () => (prev.readyState === 0 ? prev : current),
+      });
+      const snapshot = (epoch: string): ServerFrame => ({
+        t: "snapshot",
+        epoch,
+        seq: 0,
+        state: {
+          projectId: CHAT_SCOPE,
+          projects: {},
+          repositories: {},
+          threads: {},
+          turns: {},
+          permissions: {},
+          timeline: {},
+          items: {},
+        },
+      });
+      try {
+        prev.simulateOpen();
+        prev.simulateMessage(snapshot("old"));
+        store.trackPendingCommand({ commandId: "stale", type: "SendPrompt" });
+        client.connect();
+        current.simulateOpen();
+        const start = client.sendChatCommand({
+          type: "StartChat",
+          threadId: "c",
+          userMessageId: "m",
+          text: "新規の相談",
+        });
+        const move = client.sendChatCommand({
+          type: "MoveChat",
+          projectId: "project",
+          threadId: "existing",
+          destination: { kind: "unfiled" },
+        });
+        current.simulateMessage(snapshot("new"));
+        expect(store.state.epoch).toBe("new");
+        expect(store.state.pendingCommands.stale).toBeUndefined();
+        expect(store.state.composingChat).toBe(true);
+        expect(store.state.selectedThreadId).toBeNull();
+        expect(settled).not.toHaveBeenCalled();
+        for (const { commandId } of [start, move]) {
+          expect(store.state.pendingCommands[commandId]).toBeDefined();
+          current.simulateMessage(
+            ok
+              ? { t: "command.ack", commandId, ok: true, seq: 1 }
+              : { t: "command.error", commandId, code: "INVALID_STATE", message: "Rejected" },
+          );
+        }
+        expect(settled.mock.calls).toEqual([
+          [start.commandId, ok],
+          [move.commandId, ok],
+        ]);
+        expect(store.state.pendingCommands).toEqual({});
+        expect(current.sent.map((f) => f.t)).toEqual(["subscribe", "command", "command"]);
+      } finally {
+        client.dispose();
+      }
+    },
+  );
 
   it("初回送信や移動の確定前に切断しても操作を解放し、再接続で自動再送しない", () => {
     vi.useFakeTimers();

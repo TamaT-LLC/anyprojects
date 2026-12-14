@@ -728,7 +728,7 @@ function createInitialState(origin) {
       [seedTaskPrimary.id]: seedTaskPrimary,
       [seedTaskSecondary.id]: seedTaskSecondary,
     },
-    sharedContext,
+    sharedContextByProject: new Map([[DEFAULT_FIXTURE.projectId, sharedContext]]),
     arenas: {
       [seedArena.id]: seedArena,
     },
@@ -866,6 +866,27 @@ export async function startHarnessServer(options = {}) {
   const activeTimers = new Set();
   const activeTurns = new Map();
 
+  function addProject(project) {
+    state.projects[project.id] = project;
+    state.sharedContextByProject.set(project.id, {
+      docs: {},
+      entries: [],
+      proposals: [],
+      overallVersion: 0,
+    });
+  }
+
+  function hasActiveTurn(threadId) {
+    return [...activeTurns.values()].some((turn) => turn.threadId === threadId);
+  }
+
+  function isBusy(thread) {
+    return (
+      ["running", "queued", "awaiting_permission"].includes(thread.status) ||
+      hasActiveTurn(thread.id)
+    );
+  }
+
   function trackTimer(fn, delayMs) {
     const handle = setTimeout(() => {
       activeTimers.delete(handle);
@@ -986,6 +1007,25 @@ export async function startHarnessServer(options = {}) {
     }
   }
 
+  function threadSummary(thread) {
+    return {
+      id: thread.id,
+      projectId: thread.projectId,
+      role: thread.role,
+      origin: thread.origin,
+      title: thread.title,
+      preferredEngine: thread.preferredEngine,
+      status: thread.status,
+      remindAt: thread.remindAt,
+      updatedAt: thread.updatedAt,
+      worktreeBranch: state.worktrees[thread.id]?.branchName ?? null,
+      conflictCount: state.conflicts[thread.id]?.length ?? 0,
+      pendingPermissionCount: Object.values(state.permissions).filter(
+        (p) => p.threadId === thread.id && p.status === "pending",
+      ).length,
+    };
+  }
+
   function buildSnapshot(projectId, authContext = LOCAL_AUTH_CONTEXT) {
     const targetProjectId =
       projectId === CHAT_SCOPE || (projectId && state.projects[projectId])
@@ -998,25 +1038,7 @@ export async function startHarnessServer(options = {}) {
     const inThread = (row) => !!threads[row.threadId];
     const byThread = (_, id) => !!threads[id];
     const threadSummaries = Object.fromEntries(
-      Object.values(state.threads).map((thread) => [
-        thread.id,
-        {
-          id: thread.id,
-          projectId: thread.projectId,
-          role: thread.role,
-          origin: thread.origin,
-          title: thread.title,
-          preferredEngine: thread.preferredEngine,
-          status: thread.status,
-          remindAt: thread.remindAt,
-          updatedAt: thread.updatedAt,
-          worktreeBranch: state.worktrees[thread.id]?.branchName ?? null,
-          conflictCount: state.conflicts[thread.id]?.length ?? 0,
-          pendingPermissionCount: Object.values(state.permissions).filter(
-            (p) => p.threadId === thread.id && p.status === "pending",
-          ).length,
-        },
-      ]),
+      Object.values(state.threads).map((thread) => [thread.id, threadSummary(thread)]),
     );
     const projectSubscriptions = {};
     for (const [id, sub] of Object.entries(state.subscriptions)) {
@@ -1043,8 +1065,7 @@ export async function startHarnessServer(options = {}) {
         conflicts: scoped(state.conflicts, byThread),
         prs: scoped(state.prs, byThread),
         tasks: scoped(state.tasks, inProject),
-        sharedContext:
-          targetProjectId === DEFAULT_FIXTURE.projectId ? state.sharedContext : undefined,
+        sharedContext: state.sharedContextByProject.get(targetProjectId),
         arenas: scoped(state.arenas, inProject),
         engineCircuits: state.engineCircuits,
         failoverSuggestions: scoped(state.failoverSuggestions, inProject),
@@ -1156,30 +1177,94 @@ export async function startHarnessServer(options = {}) {
     previews.get(ws)?.close();
     previews.delete(ws);
   }
-  function broadcastDelta(ops) {
+  // 本体の gateway と同様に、操作の実体から配信先を決める。強制停止では複数の所属が混在する。
+  function opProjectId(op, projectId) {
+    switch (op.op) {
+      case "project.upserted":
+        return op.project.id;
+      case "repositories.changed":
+        return op.projectId;
+      case "thread.upserted":
+        return op.thread.projectId;
+      case "turn.upserted":
+        return state.threads[op.turn.threadId]?.projectId;
+      case "message.started":
+        return state.threads[op.item.threadId]?.projectId;
+      case "message.completed":
+      case "message.interrupted":
+        return state.threads[state.items[op.id]?.threadId]?.projectId;
+      case "permission.upserted":
+        return state.threads[op.permission.threadId]?.projectId;
+      case "worktree.created":
+        return state.threads[op.worktree.threadId]?.projectId;
+      case "worktree.removed":
+        return state.threads[op.threadId]?.projectId;
+      case "pr.created":
+        return state.threads[op.pr.threadId]?.projectId;
+      case "btw.spawned":
+        return state.threads[op.chip.threadId]?.projectId;
+      case "context.docUpdated":
+        return op.doc.projectId;
+      case "context.entryAppended":
+        return op.entry.projectId;
+      case "context.proposalUpserted":
+        return op.proposal.projectId;
+      case "task.upserted":
+        return op.task.projectId;
+      case "arena.upserted":
+        return op.arena.projectId;
+      case "failover.upserted":
+        return op.suggestion.projectId;
+      case "subscription.upserted":
+        return op.subscription.projectId;
+      case "subscription.removed":
+      case "autonomous.changed":
+        return projectId;
+      default:
+        throw new Error(`Unscoped operation: ${op.op}`);
+    }
+  }
+
+  function broadcastDelta(ops, projectId) {
     for (const [ws, session] of previews) {
       if (["adopted", "discarded"].includes(state.arenas[session.arenaId]?.status))
         clearPreview(ws);
     }
+    const byProject = new Map();
+    const changedThreads = new Set();
+    const projects = [];
+    for (const op of ops) {
+      const scope = opProjectId(op, projectId);
+      if (!scope) throw new Error(`Missing project for ${op.op}`);
+      if (!byProject.has(scope)) byProject.set(scope, []);
+      byProject.get(scope).push(op);
+      if (op.op === "project.upserted") projects.push(op.project);
+      if (op.op === "thread.upserted") changedThreads.add(op.thread.id);
+      if (op.op === "permission.upserted") changedThreads.add(op.permission.threadId);
+    }
+    const summaries = [...changedThreads].map((id) => threadSummary(state.threads[id]));
     const prevSeq = state.seq;
     state.seq += 1;
-    const frame = {
-      t: "delta",
-      prevSeq,
-      seq: state.seq,
-      ops,
-    };
     for (const client of subscribedClients) {
-      safeSend(client, frame);
+      // 全体の seq を使うため、購読対象外でも空の差分でカーソルだけ進める。
+      const scopedOps = byProject.get(subscriptionsBySocket.get(client)) ?? [];
+      safeSend(client, { t: "delta", prevSeq, seq: state.seq, ops: scopedOps });
+      if (summaries.length || projects.length)
+        safeSend(client, { t: "threadSummaries", summaries, projects });
     }
     return state.seq;
+  }
+
+  function canReadMessage(ws, item) {
+    const thread = state.threads[item?.threadId];
+    return !!thread && thread.projectId === subscriptionsBySocket.get(ws);
   }
 
   function broadcastStream(mid, off, text) {
     const frame = { t: "stream", mid, off, text };
     counters.stream_chunks_sent += 1;
     for (const client of subscribedClients) {
-      safeSend(client, frame);
+      if (canReadMessage(client, state.items[mid])) safeSend(client, frame);
     }
   }
 
@@ -1290,6 +1375,7 @@ export async function startHarnessServer(options = {}) {
       return;
     }
 
+    const sharedContext = state.sharedContextByProject.get(payload.projectId);
     const rejectRepository = (
       message = "Choose a connected repository in this project.",
       code = "INVALID_STATE",
@@ -1392,6 +1478,8 @@ export async function startHarnessServer(options = {}) {
           typeof payload.primaryThreadId === "string" && payload.primaryThreadId.length > 0
             ? payload.primaryThreadId
             : nextId("thread");
+        if (projectId === CHAT_SCOPE || state.projects[projectId] || state.threads[primaryThreadId])
+          return rejectRepository("Invalid project or primary thread ID");
         const coordEngine = VALID_ENGINES.has(payload.defaultCoordinatorEngine)
           ? payload.defaultCoordinatorEngine
           : "claude";
@@ -1446,7 +1534,7 @@ export async function startHarnessServer(options = {}) {
           updatedAt: now,
         };
 
-        state.projects[projectId] = project;
+        addProject(project);
         if (rootPath) state.repositories[repoId] = repository;
         state.threads[primaryThreadId] = primaryThread;
         state.timeline[primaryThreadId] = [];
@@ -1558,24 +1646,45 @@ export async function startHarnessServer(options = {}) {
         const target = payload.destination;
         if (thread?.role !== "chat" || thread.projectId !== payload.projectId)
           return rejectRepository("Chat no longer here", "NOT_FOUND");
-        if (["running", "queued", "awaiting_permission"].includes(thread.status))
-          return rejectRepository("Chat busy", "THREAD_BUSY");
+        if (payload.expectedRevision !== undefined && payload.expectedRevision !== thread.revision)
+          return rejectRepository("Chat changed", "VERSION_CONFLICT");
+        if (isBusy(thread)) return rejectRepository("Chat busy", "THREAD_BUSY");
+        if (
+          thread.projectId !== CHAT_SCOPE &&
+          Object.values(state.threads).some(
+            (worker) =>
+              worker.role === "worker" && worker.projectId === thread.projectId && isBusy(worker),
+          )
+        )
+          return rejectRepository("Project worker busy", "THREAD_BUSY");
+        if (!target || !["unfiled", "project", "new"].includes(target.kind))
+          return rejectRepository("Invalid destination");
         const projectId = target.kind === "unfiled" ? CHAT_SCOPE : target.projectId;
+        if (
+          typeof projectId !== "string" ||
+          !projectId ||
+          projectId === thread.projectId ||
+          (target.kind !== "unfiled" && projectId === CHAT_SCOPE)
+        )
+          return rejectRepository("Invalid destination");
         if (target.kind === "new") {
           if (
-            !target.name?.trim() ||
+            typeof target.name !== "string" ||
+            !target.name.trim() ||
+            typeof target.primaryThreadId !== "string" ||
+            !target.primaryThreadId ||
             state.projects[projectId] ||
             state.threads[target.primaryThreadId]
           )
             return rejectRepository("Invalid destination");
-          state.projects[projectId] = {
+          addProject({
             ...state.projects[DEFAULT_FIXTURE.projectId],
             id: projectId,
-            name: target.name,
+            name: target.name.trim(),
             defaultCoordinatorEngine: thread.preferredEngine,
             createdAt: now,
             updatedAt: now,
-          };
+          });
           state.threads[target.primaryThreadId] = newConversation(
             {
               id: target.primaryThreadId,
@@ -1610,6 +1719,10 @@ export async function startHarnessServer(options = {}) {
       }
       case "StartChat":
       case "SendPrompt": {
+        if (hasActiveTurn(payload.threadId))
+          return rejectRepository("Turn in progress", "THREAD_BUSY");
+        if (state.turns[payload.turnId] || state.items[payload.userMessageId])
+          return rejectRepository("Turn or message already exists", "ALREADY_EXISTS");
         if (payload.type === "StartChat") {
           const projectId = payload.projectId ?? CHAT_SCOPE;
           const id = payload.threadId;
@@ -1639,7 +1752,7 @@ export async function startHarnessServer(options = {}) {
         }
         const thread = state.threads[payload.threadId];
         const promptText = String(payload.text ?? "").trim();
-        if (!thread || !promptText) {
+        if (!thread || !promptText || thread.projectId !== (payload.projectId ?? CHAT_SCOPE)) {
           safeSend(ws, {
             t: "command.error",
             commandId,
@@ -1755,6 +1868,8 @@ export async function startHarnessServer(options = {}) {
           timers: [],
         };
         activeTurns.set(turnId, turnControl);
+        // 競合テストではタイマーを開始せず、CancelTurn で明示的に終了する。
+        if (options.holdTurns) return;
 
         chunks.forEach((chunk, index) => {
           const timer = trackTimer(
@@ -1829,11 +1944,13 @@ export async function startHarnessServer(options = {}) {
           );
           const settledThread = {
             ...currentThread,
-            status: hasPendingForThread
-              ? "awaiting_permission"
-              : currentThread.remindAt !== null && currentThread.remindAt !== undefined
-                ? "reminded"
-                : "idle",
+            status: hasActiveTurn(thread.id)
+              ? "running"
+              : hasPendingForThread
+                ? "awaiting_permission"
+                : currentThread.remindAt !== null && currentThread.remindAt !== undefined
+                  ? "reminded"
+                  : "idle",
             updatedAt: completedAt,
           };
 
@@ -1902,7 +2019,7 @@ export async function startHarnessServer(options = {}) {
 
       case "CancelTurn": {
         const thread = state.threads[payload.threadId];
-        if (!thread) {
+        if (!thread || thread.projectId !== (payload.projectId ?? CHAT_SCOPE)) {
           safeSend(ws, {
             t: "command.error",
             commandId,
@@ -1925,6 +2042,8 @@ export async function startHarnessServer(options = {}) {
 
         const ops = [];
         if (targetTurnId) {
+          if (state.turns[targetTurnId]?.threadId !== thread.id)
+            return rejectRepository("Unknown turn for this thread", "NOT_FOUND");
           const control = clearTurnTimers(targetTurnId);
           if (control) {
             const msg = state.items[control.assistantMessageId];
@@ -1961,9 +2080,13 @@ export async function startHarnessServer(options = {}) {
           }
         }
 
-        const idleThread = { ...thread, status: "idle", updatedAt: now };
-        state.threads[thread.id] = idleThread;
-        ops.push({ op: "thread.upserted", thread: idleThread });
+        const nextThread = {
+          ...thread,
+          status: hasActiveTurn(thread.id) ? "running" : "idle",
+          updatedAt: now,
+        };
+        state.threads[thread.id] = nextThread;
+        ops.push({ op: "thread.upserted", thread: nextThread });
         counters.turns_cancelled += 1;
 
         const seq = broadcastDelta(ops);
@@ -2060,7 +2183,7 @@ export async function startHarnessServer(options = {}) {
       case "UpdateGoalDocument": {
         const project = state.projects[payload.projectId];
         const sections = Array.isArray(payload.sections) ? payload.sections : null;
-        if (!project || !sections) {
+        if (!project || !sharedContext || !sections) {
           safeSend(ws, {
             t: "command.error",
             commandId,
@@ -2069,7 +2192,7 @@ export async function startHarnessServer(options = {}) {
           });
           return;
         }
-        const existingGoal = state.sharedContext.docs.goal;
+        const existingGoal = sharedContext.docs.goal;
         const currentVersion = existingGoal?.version ?? 0;
         if (
           typeof payload.expectedVersion === "number" &&
@@ -2097,15 +2220,15 @@ export async function startHarnessServer(options = {}) {
           })),
           updatedAt: now,
         };
-        state.sharedContext.docs.goal = nextDoc;
-        state.sharedContext.overallVersion += 1;
+        sharedContext.docs.goal = nextDoc;
+        sharedContext.overallVersion += 1;
         counters.goal_updates += 1;
 
         const seq = broadcastDelta([
           {
             op: "context.docUpdated",
             doc: nextDoc,
-            overallVersion: state.sharedContext.overallVersion,
+            overallVersion: sharedContext.overallVersion,
           },
         ]);
         safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
@@ -2117,7 +2240,7 @@ export async function startHarnessServer(options = {}) {
         const docName = payload.docName;
         const title = String(payload.title ?? "").trim();
         const body = String(payload.body ?? "").trim();
-        if (!project || !VALID_ENTRY_DOCS.has(docName) || !title || !body) {
+        if (!project || !sharedContext || !VALID_ENTRY_DOCS.has(docName) || !title || !body) {
           safeSend(ws, {
             t: "command.error",
             commandId,
@@ -2126,10 +2249,10 @@ export async function startHarnessServer(options = {}) {
           });
           return;
         }
-        const existingDoc = state.sharedContext.docs[docName];
+        const existingDoc = sharedContext.docs[docName];
         const nextDocVersion = (existingDoc?.version ?? 0) + 1;
-        state.sharedContext.overallVersion += 1;
-        state.sharedContext.docs[docName] = {
+        sharedContext.overallVersion += 1;
+        sharedContext.docs[docName] = {
           projectId: project.id,
           docName,
           version: nextDocVersion,
@@ -2153,7 +2276,7 @@ export async function startHarnessServer(options = {}) {
           versionAdded: nextDocVersion,
           createdAt: now,
         };
-        state.sharedContext.entries.push(entry);
+        sharedContext.entries.push(entry);
         counters.context_entries_appended += 1;
 
         const seq = broadcastDelta([
@@ -2161,7 +2284,7 @@ export async function startHarnessServer(options = {}) {
             op: "context.entryAppended",
             entry,
             docVersion: nextDocVersion,
-            overallVersion: state.sharedContext.overallVersion,
+            overallVersion: sharedContext.overallVersion,
           },
         ]);
         safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
@@ -2176,6 +2299,7 @@ export async function startHarnessServer(options = {}) {
         const body = String(payload.body ?? "");
         if (
           !project ||
+          !sharedContext ||
           (docName !== "goal" && docName !== "architecture") ||
           !sectionId ||
           !heading ||
@@ -2189,7 +2313,7 @@ export async function startHarnessServer(options = {}) {
           });
           return;
         }
-        const existingDoc = state.sharedContext.docs[docName];
+        const existingDoc = sharedContext.docs[docName];
         const currentVersion = existingDoc?.version ?? 0;
         if (payload.expectedVersion !== currentVersion) {
           safeSend(ws, {
@@ -2214,15 +2338,15 @@ export async function startHarnessServer(options = {}) {
           sections: nextSections,
           updatedAt: now,
         };
-        state.sharedContext.docs[docName] = nextDoc;
-        state.sharedContext.overallVersion += 1;
+        sharedContext.docs[docName] = nextDoc;
+        sharedContext.overallVersion += 1;
         counters.context_sections_replaced += 1;
 
         const seq = broadcastDelta([
           {
             op: "context.docUpdated",
             doc: nextDoc,
-            overallVersion: state.sharedContext.overallVersion,
+            overallVersion: sharedContext.overallVersion,
           },
         ]);
         safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
@@ -2231,9 +2355,8 @@ export async function startHarnessServer(options = {}) {
 
       case "ReviewContextProposal": {
         const decision = payload.decision;
-        const proposalIdx = state.sharedContext.proposals.findIndex(
-          (p) => p.id === payload.proposalId,
-        );
+        const proposalIdx =
+          sharedContext?.proposals.findIndex((p) => p.id === payload.proposalId) ?? -1;
         if (proposalIdx < 0 || !VALID_PROPOSAL_DECISIONS.has(decision)) {
           safeSend(ws, {
             t: "command.error",
@@ -2243,7 +2366,7 @@ export async function startHarnessServer(options = {}) {
           });
           return;
         }
-        const existingProposal = state.sharedContext.proposals[proposalIdx];
+        const existingProposal = sharedContext.proposals[proposalIdx];
         if (existingProposal.status !== "pending") {
           safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
           return;
@@ -2253,14 +2376,14 @@ export async function startHarnessServer(options = {}) {
           ...existingProposal,
           status: nextStatus,
         };
-        state.sharedContext.proposals[proposalIdx] = updatedProposal;
+        sharedContext.proposals[proposalIdx] = updatedProposal;
         counters.context_proposals_reviewed += 1;
 
         const ops = [{ op: "context.proposalUpserted", proposal: updatedProposal }];
         if (decision === "accept") {
-          state.sharedContext.overallVersion += 1;
+          sharedContext.overallVersion += 1;
           if (existingProposal.targetDoc === "architecture") {
-            const archDoc = state.sharedContext.docs.architecture;
+            const archDoc = sharedContext.docs.architecture;
             const nextVersion = (archDoc?.version ?? 0) + 1;
             const nextArchDoc = {
               projectId: existingProposal.projectId,
@@ -2276,17 +2399,17 @@ export async function startHarnessServer(options = {}) {
               ],
               updatedAt: now,
             };
-            state.sharedContext.docs.architecture = nextArchDoc;
+            sharedContext.docs.architecture = nextArchDoc;
             ops.push({
               op: "context.docUpdated",
               doc: nextArchDoc,
-              overallVersion: state.sharedContext.overallVersion,
+              overallVersion: sharedContext.overallVersion,
             });
           } else {
             const targetDoc = existingProposal.targetDoc;
-            const existingDoc = state.sharedContext.docs[targetDoc];
+            const existingDoc = sharedContext.docs[targetDoc];
             const nextDocVersion = (existingDoc?.version ?? 0) + 1;
-            state.sharedContext.docs[targetDoc] = {
+            sharedContext.docs[targetDoc] = {
               projectId: existingProposal.projectId,
               docName: targetDoc,
               version: nextDocVersion,
@@ -2304,12 +2427,12 @@ export async function startHarnessServer(options = {}) {
               versionAdded: nextDocVersion,
               createdAt: now,
             };
-            state.sharedContext.entries.push(acceptedEntry);
+            sharedContext.entries.push(acceptedEntry);
             ops.push({
               op: "context.entryAppended",
               entry: acceptedEntry,
               docVersion: nextDocVersion,
-              overallVersion: state.sharedContext.overallVersion,
+              overallVersion: sharedContext.overallVersion,
             });
           }
         }
@@ -2358,14 +2481,17 @@ export async function startHarnessServer(options = {}) {
         state.autonomousTurnsSinceUser = 0;
         counters.autonomous_resumes += 1;
 
-        const seq = broadcastDelta([
-          {
-            op: "autonomous.changed",
-            paused: false,
-            consecutiveTurns: 0,
-            maxAutonomousTurns: project.maxAutonomousTurns,
-          },
-        ]);
+        const seq = broadcastDelta(
+          [
+            {
+              op: "autonomous.changed",
+              paused: false,
+              consecutiveTurns: 0,
+              maxAutonomousTurns: project.maxAutonomousTurns,
+            },
+          ],
+          project.id,
+        );
         safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
         return;
       }
@@ -2693,7 +2819,7 @@ export async function startHarnessServer(options = {}) {
           title,
           prompt,
           baseCommit: "a1b2c3d4e5f67890",
-          contextVersion: state.sharedContext.overallVersion,
+          contextVersion: sharedContext.overallVersion,
           sourceThreadId: resolvedSourceThread.id,
           sourceSeq: state.seq,
           engines,
@@ -3279,7 +3405,10 @@ export async function startHarnessServer(options = {}) {
         }
         delete state.subscriptions[existing.id];
         counters.subscriptions_deleted += 1;
-        const seq = broadcastDelta([{ op: "subscription.removed", subscriptionId: existing.id }]);
+        const seq = broadcastDelta(
+          [{ op: "subscription.removed", subscriptionId: existing.id }],
+          existing.projectId,
+        );
         safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
         return;
       }
@@ -3513,13 +3642,13 @@ export async function startHarnessServer(options = {}) {
           return;
         }
         if (frame.t === "subscribe") {
-          const next = frame.projectId || state.activeProjectId;
-          if (projectId !== next) clearPreview(ws);
-          projectId = next;
+          const snapshot = buildSnapshot(frame.projectId, clientAuthContexts.get(ws));
+          if (projectId !== snapshot.state.projectId) clearPreview(ws);
+          projectId = snapshot.state.projectId;
           counters.ws_subscribes += 1;
           subscribedClients.add(ws);
           subscriptionsBySocket.set(ws, projectId);
-          safeSend(ws, buildSnapshot(frame.projectId, clientAuthContexts.get(ws)));
+          safeSend(ws, snapshot);
           return;
         }
         if (frame.t === "releaseArenaPreview") {
@@ -3557,7 +3686,7 @@ export async function startHarnessServer(options = {}) {
         if (frame.t === "requestBody") {
           counters.ws_body_requests += 1;
           const item = state.items[frame.mid];
-          if (item && item.kind === "message") {
+          if (item?.kind === "message" && canReadMessage(ws, item)) {
             safeSend(ws, { t: "body", mid: item.id, text: item.text });
           }
           return;

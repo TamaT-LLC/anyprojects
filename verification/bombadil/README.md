@@ -70,7 +70,7 @@ node verification/bombadil/harness-server.mjs --dist apps/web/dist --port 43199
 | Liveness (`eventually`) | `exercisesPromptAndStreaming`                                                                                        | Exploration sends at least one prompt and receives streamed assistant output                                   |
 | Liveness (`eventually`) | `exercisesPermissionResolution`                                                                                      | Exploration approves or denies a pending permission and observes `Recent Decisions`                            |
 | Safety (`always`) | `chatsAreUniqueAndSeparateFromWorkers` | チャットを二重に表示せず、Worker として扱わない |
-| Liveness (`eventually`) | `exercisesUnfiledChat`、`exercisesAddChatToProject` | 未所属での送信と所属後の履歴表示を探索する |
+| Liveness (`eventually`) | `exercisesUnfiledChat`、`exercisesAddChatToProject` | 初回に未所属で送信し、追加操作時のチャット ID、移動先 ID、ユーザーとアシスタントのメッセージ ID が移動後の画面と10秒以内に一致することを確認する |
 | Liveness (`eventually`) | `exercisesEngineOrThreadInteraction`                                                                                 | Exploration switches thread engine or creates additional worker threads                                        |
 
 `exercisesReviewAcrossThreads` checks for a diff target distinct from the active conversation. `exercisesArenaAdoption` checks the winning state with completed candidate turns. Hidden details do not count as a visit. Message checks read the full `data-message-id`, role and status, independently of styling.
