@@ -81,6 +81,78 @@ describe("ACP Transport Filter", () => {
         },
       },
     });
+    // Trailing NBSP and leading vertical tab / form feed must trim cleanly before JSON.parse
+    expect(
+      classifyAcpStdoutLine("claude", '{"jsonrpc":"2.0","id":1,"result":{"ok":true}}\u00A0'),
+    ).toEqual({
+      kind: "acp_message",
+      message: { jsonrpc: "2.0", id: 1, result: { ok: true } },
+    });
+    expect(
+      classifyAcpStdoutLine("claude", '\f{"jsonrpc":"2.0","id":2,"result":{"ok":true}}'),
+    ).toEqual({
+      kind: "acp_message",
+      message: { jsonrpc: "2.0", id: 2, result: { ok: true } },
+    });
+    expect(
+      classifyAcpStdoutLine("claude", '\v{"jsonrpc":"2.0","id":3,"result":{"ok":true}}\f\u3000'),
+    ).toEqual({
+      kind: "acp_message",
+      message: { jsonrpc: "2.0", id: 3, result: { ok: true } },
+    });
+    expect(classifyAcpStdoutLine("claude", "\f\v\u00A0")).toEqual({ kind: "empty" });
+  });
+
+  it("NdjsonLineSplitter enforces maxLineLength on both Buffer and string paths and recovers on next newline", () => {
+    const bufLines: string[] = [];
+    const bufOversized: number[] = [];
+    const bufSplitter = new NdjsonLineSplitter((line) => bufLines.push(line), {
+      maxLineLength: 10,
+      onOversizedLine: (n) => bufOversized.push(n),
+    });
+
+    // Exact boundary with split CRLF stays valid
+    bufSplitter.push(Buffer.from("0123456789\r", "utf8"));
+    bufSplitter.push(Buffer.from("\n", "utf8"));
+    // Multi-chunk newline-less overflow is discarded without buffering until newline, then next line succeeds
+    bufSplitter.push(Buffer.from("abcdef", "utf8"));
+    bufSplitter.push(Buffer.from("ghijklmno", "utf8"));
+    bufSplitter.push(Buffer.from("pqrst\nvalid\n", "utf8"));
+    // Single-chunk oversized line followed by valid trailing line
+    bufSplitter.push(Buffer.from("12345678901\nok", "utf8"));
+    bufSplitter.flush();
+
+    expect(bufLines).toEqual(["0123456789", "valid", "ok"]);
+    expect(bufOversized).toEqual([20, 11]);
+
+    // Unterminated oversized line flushed at EOF reports once without emitting truncated line
+    const eofLines: string[] = [];
+    const eofOversized: number[] = [];
+    const eofSplitter = new NdjsonLineSplitter((line) => eofLines.push(line), {
+      maxLineLength: 8,
+      onOversizedLine: (n) => eofOversized.push(n),
+    });
+    eofSplitter.push(Buffer.from("1234567890", "utf8"));
+    eofSplitter.flush();
+    expect(eofLines).toEqual([]);
+    expect(eofOversized).toEqual([10]);
+
+    // String path enforces the exact same maxLineLength + recovery behavior
+    const strLines: string[] = [];
+    const strOversized: number[] = [];
+    const strSplitter = new NdjsonLineSplitter((line) => strLines.push(line), {
+      maxLineLength: 10,
+      onOversizedLine: (n) => strOversized.push(n),
+    });
+    strSplitter.push("0123456789\r");
+    strSplitter.push("\n");
+    strSplitter.push("aaaaaa");
+    strSplitter.push("bbbbbb");
+    strSplitter.push("cc\nafter\n123456789012\ntail");
+    strSplitter.flush();
+
+    expect(strLines).toEqual(["0123456789", "after", "tail"]);
+    expect(strOversized).toEqual([14, 12]);
   });
 
   it("NdjsonLineSplitter reassembles split UTF-8 bytes, split CRLF, and trailing flush", () => {
@@ -127,6 +199,18 @@ describe("ACP Transport Filter", () => {
     const empty = new DiagnosticRingBuffer(0);
     empty.push("ignored");
     expect(empty.entries()).toEqual([]);
+
+    // Truncates huge diagnostic entries without splitting UTF-16 surrogate pairs
+    const capped = new DiagnosticRingBuffer(4, 10);
+    capped.push("short");
+    capped.push("0123456789abcdef");
+    capped.push("01234567🚀tail");
+    const entries = capped.entries();
+    expect(entries[0]).toBe("short");
+    expect(entries[1]).toBe("012345678…");
+    expect(entries[1]?.length).toBeLessThanOrEqual(10);
+    expect(entries[2]).toBe("01234567…");
+    expect(entries[2]?.length).toBeLessThanOrEqual(10);
   });
 });
 

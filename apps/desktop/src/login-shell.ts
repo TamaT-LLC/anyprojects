@@ -26,9 +26,11 @@ interface CachedLoginShellEnv {
 
 const loginShellEnvCache = new Map<string, CachedLoginShellEnv>();
 const loginShellEnvInFlight = new Map<string, Promise<LoginShellEnvResult>>();
+let loginShellEnvCacheGeneration = 0;
 
 /** Clears the cached login-shell environment probes (useful for tests or explicit refresh). */
 export function clearLoginShellEnvCache(): void {
+  loginShellEnvCacheGeneration += 1;
   loginShellEnvCache.clear();
   loginShellEnvInFlight.clear();
 }
@@ -227,36 +229,42 @@ export async function resolveLoginShellEnv(
     loginShellEnvCache.delete(cacheKey);
   }
 
-  const existing = loginShellEnvInFlight.get(cacheKey);
+  const inFlightKey = `${timeoutMs}\0${cacheKey}`;
+  const existing = loginShellEnvInFlight.get(inFlightKey);
   if (existing !== undefined) {
     const resolved = await existing;
-    return resolved.source === "login_shell" ? cloneLoginShellResult(resolved) : resolved;
+    return resolved.source === "login_shell"
+      ? cloneLoginShellResult(resolved)
+      : { ...resolved, env: { ...resolved.env } };
   }
 
+  const generation = loginShellEnvCacheGeneration;
   const promise = probeLoginShellEnv(shell, env, runCommand, timeoutMs);
-  loginShellEnvInFlight.set(cacheKey, promise);
+  loginShellEnvInFlight.set(inFlightKey, promise);
   try {
     const resolved = await promise;
     if (resolved.source === "login_shell") {
-      if (
-        !loginShellEnvCache.has(cacheKey) &&
-        loginShellEnvCache.size >= MAX_LOGIN_SHELL_CACHE_ENTRIES
-      ) {
-        const oldest = loginShellEnvCache.keys().next();
-        if (!oldest.done) {
-          loginShellEnvCache.delete(oldest.value);
+      if (generation === loginShellEnvCacheGeneration) {
+        if (
+          !loginShellEnvCache.has(cacheKey) &&
+          loginShellEnvCache.size >= MAX_LOGIN_SHELL_CACHE_ENTRIES
+        ) {
+          const oldest = loginShellEnvCache.keys().next();
+          if (!oldest.done) {
+            loginShellEnvCache.delete(oldest.value);
+          }
         }
+        loginShellEnvCache.set(cacheKey, {
+          expiresAt: Date.now() + cacheTtlMs,
+          result: resolved,
+        });
       }
-      loginShellEnvCache.set(cacheKey, {
-        expiresAt: Date.now() + cacheTtlMs,
-        result: resolved,
-      });
       return cloneLoginShellResult(resolved);
     }
     return resolved;
   } finally {
-    if (loginShellEnvInFlight.get(cacheKey) === promise) {
-      loginShellEnvInFlight.delete(cacheKey);
+    if (loginShellEnvInFlight.get(inFlightKey) === promise) {
+      loginShellEnvInFlight.delete(inFlightKey);
     }
   }
 }

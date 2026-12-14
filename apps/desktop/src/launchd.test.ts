@@ -1,3 +1,6 @@
+import { chmodSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   CONTROL_SOCKET_FILE_NAME,
   MAX_UNIX_SOCKET_PATH_BYTES_DARWIN,
@@ -62,6 +65,12 @@ function createHarness(respond: (args: readonly string[]) => CommandResult): Har
     },
     writeFile: async (file, contents, mode) => {
       files.set(file, { contents, mode });
+    },
+    chmod: async (file, mode) => {
+      const existing = files.get(file);
+      if (existing) {
+        files.set(file, { contents: existing.contents, mode });
+      }
     },
     readFile: async (file) => files.get(file)?.contents ?? null,
     remove: async (file) => {
@@ -218,8 +227,9 @@ describe("LaunchdAgentManager", () => {
     ]);
   });
 
-  it("writes the plist 0644 and creates directories 0755, skipping redundant writes when unchanged", async () => {
+  it("writes the plist 0644 and creates directories 0755, skipping redundant writes while still enforcing 0644 mode when unchanged", async () => {
     let writeCount = 0;
+    let chmodCount = 0;
     const h = createHarness(() => ok());
     const files = h.files;
     const countingManager = new LaunchdAgentManager({
@@ -233,6 +243,13 @@ describe("LaunchdAgentManager", () => {
         writeFile: async (file, contents, mode) => {
           writeCount += 1;
           files.set(file, { contents, mode });
+        },
+        chmod: async (file, mode) => {
+          chmodCount += 1;
+          const existing = files.get(file);
+          if (existing) {
+            files.set(file, { contents: existing.contents, mode });
+          }
         },
         readFile: async (file) => files.get(file)?.contents ?? null,
         remove: async (file) => {
@@ -248,8 +265,41 @@ describe("LaunchdAgentManager", () => {
     expect(plist?.contents).toContain("ELECTRON_RUN_AS_NODE");
     expect(h.dirs.get("/Users/me/Library/LaunchAgents")).toBe(0o755);
     expect(h.dirs.get("/Users/me/Library/Application Support/anyprojects/logs")).toBe(0o755);
+
+    // Drift mode to 0664 with identical content: must repair mode to 0644 without rewriting content.
+    if (plist) {
+      files.set(countingManager.plistPath, { contents: plist.contents, mode: 0o664 });
+    }
     expect((await countingManager.writePlist(baseConfig)).changed).toBe(false);
     expect(writeCount).toBe(1);
+    expect(chmodCount).toBe(1);
+    expect(files.get(countingManager.plistPath)?.mode).toBe(0o644);
+  });
+
+  it("enforces 0644 mode on disk when an existing plist already has matching contents", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "ap-launchd-mode-"));
+    try {
+      const plistPath = path.join(tmpDir, "com.tamat.anyprojects.server.plist");
+      const config: LaunchAgentConfig = {
+        ...baseConfig,
+        stdoutPath: path.join(tmpDir, "logs", "server.out.log"),
+        stderrPath: path.join(tmpDir, "logs", "server.err.log"),
+      };
+      writeFileSync(plistPath, buildLaunchAgentPlist(config), { encoding: "utf8", mode: 0o664 });
+      chmodSync(plistPath, 0o664);
+      expect(statSync(plistPath).mode & 0o777).toBe(0o664);
+
+      const manager = new LaunchdAgentManager({
+        uid: 501,
+        plistPath,
+        runner: async () => ok(),
+      });
+      const res = await manager.writePlist(config);
+      expect(res.changed).toBe(false);
+      expect(statSync(plistPath).mode & 0o777).toBe(0o644);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it("ensureRunning bootstraps an unloaded service", async () => {

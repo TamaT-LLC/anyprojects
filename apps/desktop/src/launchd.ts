@@ -224,6 +224,7 @@ export function buildLaunchAgentPlist(config: LaunchAgentConfig): string {
 export interface LaunchdFileSystem {
   mkdir(dir: string, mode: number): Promise<void>;
   writeFile(file: string, contents: string, mode: number): Promise<void>;
+  chmod(file: string, mode: number): Promise<void>;
   readFile(file: string): Promise<string | null>;
   remove(file: string): Promise<void>;
 }
@@ -244,6 +245,9 @@ export const nodeLaunchdFileSystem: LaunchdFileSystem = {
   async writeFile(file, contents, mode) {
     await writeFile(file, contents, { encoding: "utf8", mode });
     // `mode` only applies on creation; enforce it for pre-existing files too.
+    await chmod(file, mode);
+  },
+  async chmod(file, mode) {
     await chmod(file, mode);
   },
   async readFile(file) {
@@ -353,7 +357,14 @@ export class LaunchdAgentManager {
     await Promise.all([...dirs].map((dir) => this.fs.mkdir(dir, LAUNCH_AGENT_DIR_MODE)));
     const previous = await this.fs.readFile(this.plistPath);
     if (previous === contents) {
-      return { changed: false };
+      try {
+        await this.fs.chmod(this.plistPath, PLIST_FILE_MODE);
+        return { changed: false };
+      } catch (error) {
+        if (!isMissingFileError(error)) {
+          throw error;
+        }
+      }
     }
     await this.fs.writeFile(this.plistPath, contents, PLIST_FILE_MODE);
     return { changed: true };

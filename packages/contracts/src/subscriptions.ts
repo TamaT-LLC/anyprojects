@@ -186,27 +186,35 @@ function isValidCronField(field: string, spec: CronFieldSpec): boolean {
   return isValidCronAtom(field.slice(start), spec);
 }
 
+function isJsWhitespace(code: number): boolean {
+  if (code <= 0x20) {
+    return code === 0x20 || (code >= 0x09 && code <= 0x0d);
+  }
+  if (code < 0xa0) {
+    return false;
+  }
+  return (
+    code === 0xa0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000 ||
+    code === 0xfeff
+  );
+}
+
 /** Validates a standard numeric 5-field cron expression (no names, no `@` macros). */
 export function isValidCronExpression(expression: string): boolean {
   const len = expression.length;
   let pos = 0;
   let fieldIndex = 0;
   while (pos < len) {
-    // Skip whitespace (space, tab, LF, CR, FF, VT)
-    while (pos < len) {
-      const code = expression.charCodeAt(pos);
-      if (
-        code === 0x20 ||
-        code === 0x09 ||
-        code === 0x0a ||
-        code === 0x0d ||
-        code === 0x0c ||
-        code === 0x0b
-      ) {
-        pos += 1;
-      } else {
-        break;
-      }
+    // Skip ECMAScript `\s` whitespace (ASCII fast path + full Unicode whitespace parity).
+    while (pos < len && isJsWhitespace(expression.charCodeAt(pos))) {
+      pos += 1;
     }
     if (pos >= len) {
       break;
@@ -215,18 +223,7 @@ export function isValidCronExpression(expression: string): boolean {
       return false;
     }
     const start = pos;
-    while (pos < len) {
-      const code = expression.charCodeAt(pos);
-      if (
-        code === 0x20 ||
-        code === 0x09 ||
-        code === 0x0a ||
-        code === 0x0d ||
-        code === 0x0c ||
-        code === 0x0b
-      ) {
-        break;
-      }
+    while (pos < len && !isJsWhitespace(expression.charCodeAt(pos))) {
       pos += 1;
     }
     const spec = CRON_FIELD_SPECS[fieldIndex];

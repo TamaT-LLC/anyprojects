@@ -37,7 +37,10 @@ export function resolveMcpBridgeCliPath(overridePath?: string): string {
   }
 
   if (cachedDefaultCliPath !== null) {
-    return cachedDefaultCliPath;
+    if (existsSync(cachedDefaultCliPath)) {
+      return cachedDefaultCliPath;
+    }
+    cachedDefaultCliPath = null;
   }
 
   const preferJs = modulePath.endsWith(".js") || modulePath.endsWith(".mjs");

@@ -75,18 +75,25 @@ function parseTimeoutMs(raw: string | undefined): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_UDS_TIMEOUT_MS;
 }
 
+interface LineFrameReaderOptions {
+  readonly acceptStandaloneCr?: boolean;
+}
+
 /**
  * Lightweight UTF-8-safe NDJSON line scanner operating directly on `Buffer` chunks
- * (`0x0A` never appears inside multi-byte UTF-8 sequences) with `string` fallback.
+ * (`0x0A` and `0x0D` never appear inside multi-byte UTF-8 sequences) with `string` fallback.
  */
 class LineFrameReader {
   private pendingBuffers: Buffer[] = [];
   private pendingBufferBytes = 0;
   private pendingStrings: string[] = [];
+  private skipLeadingLf = false;
   private readonly onLine: (line: string) => void;
+  private readonly acceptStandaloneCr: boolean;
 
-  constructor(onLine: (line: string) => void) {
+  constructor(onLine: (line: string) => void, options?: LineFrameReaderOptions) {
     this.onLine = onLine;
+    this.acceptStandaloneCr = options?.acceptStandaloneCr === true;
   }
 
   push(chunk: Buffer | string): void {
@@ -103,32 +110,46 @@ class LineFrameReader {
     }
     let start = 0;
     const len = chunk.length;
-    let nl = chunk.indexOf(0x0a, start);
-    while (nl !== -1) {
-      if (this.pendingBufferBytes > 0) {
-        if (nl > start) {
-          this.pendingBuffers.push(chunk.subarray(start, nl));
-          this.pendingBufferBytes += nl - start;
+    if (this.skipLeadingLf) {
+      this.skipLeadingLf = false;
+      if (chunk[0] === 0x0a) {
+        start = 1;
+        if (start >= len) {
+          return;
         }
-        const combined =
-          this.pendingBuffers.length === 1
-            ? this.pendingBuffers[0]
-            : Buffer.concat(this.pendingBuffers, this.pendingBufferBytes);
-        this.pendingBuffers = [];
-        this.pendingBufferBytes = 0;
-        if (combined && combined.length > 0) {
-          const end =
-            combined[combined.length - 1] === 0x0d ? combined.length - 1 : combined.length;
-          this.onLine(combined.toString("utf8", 0, end));
-        } else {
-          this.onLine("");
-        }
-      } else {
-        const end = nl > start && chunk[nl - 1] === 0x0d ? nl - 1 : nl;
-        this.onLine(end > start ? chunk.toString("utf8", start, end) : "");
       }
-      start = nl + 1;
-      nl = start < len ? chunk.indexOf(0x0a, start) : -1;
+    }
+    if (this.acceptStandaloneCr) {
+      let nextLf = chunk.indexOf(0x0a, start);
+      let nextCr = chunk.indexOf(0x0d, start);
+      while (nextLf !== -1 || nextCr !== -1) {
+        const isCr = nextCr !== -1 && (nextLf === -1 || nextCr < nextLf);
+        const delim = isCr ? nextCr : nextLf;
+        this.emitBufferLine(chunk, start, delim, false);
+        if (isCr) {
+          if (delim + 1 < len) {
+            start = chunk[delim + 1] === 0x0a ? delim + 2 : delim + 1;
+          } else {
+            this.skipLeadingLf = true;
+            start = len;
+          }
+        } else {
+          start = delim + 1;
+        }
+        if (nextCr !== -1 && nextCr < start) {
+          nextCr = start < len ? chunk.indexOf(0x0d, start) : -1;
+        }
+        if (nextLf !== -1 && nextLf < start) {
+          nextLf = start < len ? chunk.indexOf(0x0a, start) : -1;
+        }
+      }
+    } else {
+      let nl = chunk.indexOf(0x0a, start);
+      while (nl !== -1) {
+        this.emitBufferLine(chunk, start, nl, true);
+        start = nl + 1;
+        nl = start < len ? chunk.indexOf(0x0a, start) : -1;
+      }
     }
     if (start < len) {
       const tailLen = len - start;
@@ -144,6 +165,7 @@ class LineFrameReader {
   }
 
   flush(): void {
+    this.skipLeadingLf = false;
     if (this.pendingBufferBytes > 0) {
       const combined =
         this.pendingBuffers.length === 1
@@ -152,7 +174,10 @@ class LineFrameReader {
       this.pendingBuffers = [];
       this.pendingBufferBytes = 0;
       if (combined && combined.length > 0) {
-        const end = combined[combined.length - 1] === 0x0d ? combined.length - 1 : combined.length;
+        const end =
+          !this.acceptStandaloneCr && combined[combined.length - 1] === 0x0d
+            ? combined.length - 1
+            : combined.length;
         this.onLine(combined.toString("utf8", 0, end));
       }
       return;
@@ -165,10 +190,71 @@ class LineFrameReader {
       this.pendingStrings = [];
       if (combined.length > 0) {
         const line =
-          combined.charCodeAt(combined.length - 1) === 0x0d ? combined.slice(0, -1) : combined;
+          !this.acceptStandaloneCr && combined.charCodeAt(combined.length - 1) === 0x0d
+            ? combined.slice(0, -1)
+            : combined;
         this.onLine(line);
       }
     }
+  }
+
+  private emitBufferLine(
+    chunk: Buffer,
+    start: number,
+    delim: number,
+    stripTrailingCr: boolean,
+  ): void {
+    if (this.pendingBufferBytes > 0) {
+      if (delim > start) {
+        this.pendingBuffers.push(chunk.subarray(start, delim));
+        this.pendingBufferBytes += delim - start;
+      }
+      const combined =
+        this.pendingBuffers.length === 1
+          ? this.pendingBuffers[0]
+          : Buffer.concat(this.pendingBuffers, this.pendingBufferBytes);
+      this.pendingBuffers = [];
+      this.pendingBufferBytes = 0;
+      if (combined && combined.length > 0) {
+        const end =
+          stripTrailingCr && combined[combined.length - 1] === 0x0d
+            ? combined.length - 1
+            : combined.length;
+        this.onLine(combined.toString("utf8", 0, end));
+      } else {
+        this.onLine("");
+      }
+      return;
+    }
+    const end = stripTrailingCr && delim > start && chunk[delim - 1] === 0x0d ? delim - 1 : delim;
+    this.onLine(end > start ? chunk.toString("utf8", start, end) : "");
+  }
+
+  private emitStringLine(
+    chunk: string,
+    start: number,
+    delim: number,
+    stripTrailingCr: boolean,
+  ): void {
+    if (this.pendingStrings.length > 0) {
+      if (delim > start) {
+        this.pendingStrings.push(chunk.slice(start, delim));
+      }
+      const combined =
+        this.pendingStrings.length === 1
+          ? (this.pendingStrings[0] ?? "")
+          : this.pendingStrings.join("");
+      this.pendingStrings = [];
+      const line =
+        stripTrailingCr && combined.length > 0 && combined.charCodeAt(combined.length - 1) === 0x0d
+          ? combined.slice(0, -1)
+          : combined;
+      this.onLine(line);
+      return;
+    }
+    const end =
+      stripTrailingCr && delim > start && chunk.charCodeAt(delim - 1) === 0x0d ? delim - 1 : delim;
+    this.onLine(end > start ? chunk.slice(start, end) : "");
   }
 
   private pushString(chunk: string): void {
@@ -188,28 +274,46 @@ class LineFrameReader {
     }
     let start = 0;
     const len = chunk.length;
-    let nl = chunk.indexOf("\n", start);
-    while (nl !== -1) {
-      if (this.pendingStrings.length > 0) {
-        if (nl > start) {
-          this.pendingStrings.push(chunk.slice(start, nl));
+    if (this.skipLeadingLf) {
+      this.skipLeadingLf = false;
+      if (chunk.charCodeAt(0) === 0x0a) {
+        start = 1;
+        if (start >= len) {
+          return;
         }
-        const combined =
-          this.pendingStrings.length === 1
-            ? (this.pendingStrings[0] ?? "")
-            : this.pendingStrings.join("");
-        this.pendingStrings = [];
-        const line =
-          combined.length > 0 && combined.charCodeAt(combined.length - 1) === 0x0d
-            ? combined.slice(0, -1)
-            : combined;
-        this.onLine(line);
-      } else {
-        const end = nl > start && chunk.charCodeAt(nl - 1) === 0x0d ? nl - 1 : nl;
-        this.onLine(end > start ? chunk.slice(start, end) : "");
       }
-      start = nl + 1;
-      nl = start < len ? chunk.indexOf("\n", start) : -1;
+    }
+    if (this.acceptStandaloneCr) {
+      let nextLf = chunk.indexOf("\n", start);
+      let nextCr = chunk.indexOf("\r", start);
+      while (nextLf !== -1 || nextCr !== -1) {
+        const isCr = nextCr !== -1 && (nextLf === -1 || nextCr < nextLf);
+        const delim = isCr ? nextCr : nextLf;
+        this.emitStringLine(chunk, start, delim, false);
+        if (isCr) {
+          if (delim + 1 < len) {
+            start = chunk.charCodeAt(delim + 1) === 0x0a ? delim + 2 : delim + 1;
+          } else {
+            this.skipLeadingLf = true;
+            start = len;
+          }
+        } else {
+          start = delim + 1;
+        }
+        if (nextCr !== -1 && nextCr < start) {
+          nextCr = start < len ? chunk.indexOf("\r", start) : -1;
+        }
+        if (nextLf !== -1 && nextLf < start) {
+          nextLf = start < len ? chunk.indexOf("\n", start) : -1;
+        }
+      }
+    } else {
+      let nl = chunk.indexOf("\n", start);
+      while (nl !== -1) {
+        this.emitStringLine(chunk, start, nl, true);
+        start = nl + 1;
+        nl = start < len ? chunk.indexOf("\n", start) : -1;
+      }
     }
     if (start < len) {
       this.pendingStrings.push(start === 0 ? chunk : chunk.slice(start));
@@ -325,7 +429,17 @@ export async function forwardUdsRequest(
   });
 }
 
-interface QueuedConnectWrite {
+export type TimeoutScheduler = (callback: () => void, delayMs: number) => () => void;
+
+const defaultScheduleTimeout: TimeoutScheduler = (callback, delayMs) => {
+  const timer = setTimeout(callback, delayMs);
+  timer.unref();
+  return () => {
+    clearTimeout(timer);
+  };
+};
+
+interface QueuedWrite {
   readonly wireLine: string;
   cancelled: boolean;
 }
@@ -334,33 +448,40 @@ interface PendingUdsCall {
   readonly clientId: McpJsonRpcId;
   readonly resolve: (value: McpUdsResponse) => void;
   readonly reject: (err: Error) => void;
-  readonly timer: ReturnType<typeof setTimeout>;
-  readonly queuedWrite: QueuedConnectWrite | null;
+  cancelTimer: () => void;
+  readonly queuedWrite: QueuedWrite | null;
 }
 
 /**
  * Persistent, lazily-connected UDS transport for `runBridgeCli`.
  * Reuses a single `0600` UDS socket across pipelined and sequential MCP calls,
  * correlating responses via strictly unique monotonic wire IDs (preventing late-reply
- * ID cross-talk after timeouts and supporting duplicate concurrent client IDs), and
- * reconnecting transparently if the socket closes while idle.
+ * ID cross-talk after timeouts and supporting duplicate concurrent client IDs),
+ * honoring write backpressure so timed-out unsent frames are never written after expiry,
+ * and reconnecting transparently if the socket closes while idle.
  */
 export class PersistentUdsTransport {
   private socket: net.Socket | null = null;
   private connected = false;
-  private connectQueue: QueuedConnectWrite[] = [];
+  private waitingForDrain = false;
+  private flushingWrites = false;
+  private writeQueue: QueuedWrite[] = [];
+  private writeQueueHead = 0;
   private nextWireId = 1;
   private readonly pending = new Map<number, PendingUdsCall>();
   private readonly controlSockPath: string;
   private readonly createSocket: (sockPath: string) => net.Socket;
+  private readonly scheduleTimeout: TimeoutScheduler;
 
   constructor(
     controlSockPath: string,
     createSocket: (sockPath: string) => net.Socket = (sockPath) =>
       net.createConnection({ path: sockPath }),
+    scheduleTimeout: TimeoutScheduler = defaultScheduleTimeout,
   ) {
     this.controlSockPath = controlSockPath;
     this.createSocket = createSocket;
+    this.scheduleTimeout = scheduleTimeout;
   }
 
   request(req: McpUdsRequest, timeoutMs: number): Promise<McpUdsResponse> {
@@ -377,40 +498,62 @@ export class PersistentUdsTransport {
     const wireLine = `${JSON.stringify(wireRequest)}\n`;
 
     return new Promise<McpUdsResponse>((resolve, reject) => {
-      let queuedWrite: QueuedConnectWrite | null = null;
+      let timedOut = false;
+      const canWriteDirect =
+        this.connected &&
+        !this.waitingForDrain &&
+        !this.flushingWrites &&
+        this.writeQueueHead >= this.writeQueue.length;
+      const queuedWrite: QueuedWrite | null = canWriteDirect
+        ? null
+        : { wireLine, cancelled: false };
 
-      const timer = setTimeout(() => {
-        const entry = this.pending.get(wireId);
-        if (!entry) {
+      const entry: PendingUdsCall = {
+        clientId: req.id,
+        resolve,
+        reject,
+        cancelTimer: () => undefined,
+        queuedWrite,
+      };
+      this.pending.set(wireId, entry);
+
+      entry.cancelTimer = this.scheduleTimeout(() => {
+        const current = this.pending.get(wireId);
+        if (!current) {
           return;
         }
+        timedOut = true;
         this.pending.delete(wireId);
-        if (entry.queuedWrite !== null) {
-          entry.queuedWrite.cancelled = true;
+        if (current.queuedWrite !== null) {
+          current.queuedWrite.cancelled = true;
         }
         reject(new Error(`MCP UDS request timed out after ${String(timeoutMs)}ms`));
       }, timeoutMs);
-      timer.unref();
 
-      if (this.connected) {
-        this.pending.set(wireId, {
-          clientId: req.id,
-          resolve,
-          reject,
-          timer,
-          queuedWrite: null,
-        });
-        socket.write(wireLine);
+      if (timedOut) {
+        return;
+      }
+
+      if (queuedWrite === null) {
+        this.flushingWrites = true;
+        try {
+          this.writeFrame(socket, wireLine);
+        } finally {
+          this.flushingWrites = false;
+        }
+        if (
+          this.socket === socket &&
+          this.connected &&
+          !this.waitingForDrain &&
+          this.writeQueueHead < this.writeQueue.length
+        ) {
+          this.flushWriteQueue(socket);
+        }
       } else {
-        queuedWrite = { wireLine, cancelled: false };
-        this.pending.set(wireId, {
-          clientId: req.id,
-          resolve,
-          reject,
-          timer,
-          queuedWrite,
-        });
-        this.connectQueue.push(queuedWrite);
+        this.writeQueue.push(queuedWrite);
+        if (this.connected && !this.waitingForDrain) {
+          this.flushWriteQueue(socket);
+        }
       }
     });
   }
@@ -419,7 +562,8 @@ export class PersistentUdsTransport {
     const socket = this.socket;
     this.socket = null;
     this.connected = false;
-    this.connectQueue = [];
+    this.waitingForDrain = false;
+    this.cancelWriteQueue();
     this.failAllPending(new Error("MCP UDS bridge closed"));
     if (socket) {
       socket.end();
@@ -444,7 +588,9 @@ export class PersistentUdsTransport {
     const socket = this.createSocket(this.controlSockPath);
     this.socket = socket;
     this.connected = false;
-    this.connectQueue = [];
+    this.waitingForDrain = false;
+    this.writeQueue = [];
+    this.writeQueueHead = 0;
 
     const reader = new LineFrameReader((rawLine) => {
       if (this.socket !== socket) {
@@ -474,7 +620,7 @@ export class PersistentUdsTransport {
         return;
       }
       this.pending.delete(response.id);
-      clearTimeout(entry.timer);
+      entry.cancelTimer();
       entry.resolve({
         id: entry.clientId,
         ...(response.result !== undefined ? { result: response.result } : {}),
@@ -487,18 +633,16 @@ export class PersistentUdsTransport {
         return;
       }
       this.connected = true;
-      if (this.connectQueue.length > 0) {
-        const activeLines: string[] = [];
-        for (const item of this.connectQueue) {
-          if (!item.cancelled) {
-            activeLines.push(item.wireLine);
-          }
-        }
-        this.connectQueue = [];
-        if (activeLines.length > 0) {
-          const batch = activeLines.length === 1 ? (activeLines[0] ?? "") : activeLines.join("");
-          socket.write(batch);
-        }
+      this.flushWriteQueue(socket);
+    });
+
+    socket.on("drain", () => {
+      if (this.socket !== socket) {
+        return;
+      }
+      this.waitingForDrain = false;
+      if (!this.flushingWrites) {
+        this.flushWriteQueue(socket);
       }
     });
 
@@ -526,14 +670,80 @@ export class PersistentUdsTransport {
     return socket;
   }
 
+  private writeFrame(socket: net.Socket, wireLine: string): boolean {
+    if (this.socket !== socket || socket.destroyed || !socket.writable) {
+      return false;
+    }
+    // Set waitingForDrain before socket.write so even a synchronous "drain" event cannot be missed.
+    this.waitingForDrain = true;
+    let canContinue: boolean;
+    try {
+      canContinue = socket.write(wireLine);
+    } catch (err) {
+      this.waitingForDrain = false;
+      this.dropSocket(socket, err instanceof Error ? err : new Error(String(err)));
+      return false;
+    }
+    if (this.socket !== socket) {
+      return false;
+    }
+    if (canContinue) {
+      this.waitingForDrain = false;
+      return true;
+    }
+    return !this.waitingForDrain;
+  }
+
+  private flushWriteQueue(socket: net.Socket): void {
+    if (this.flushingWrites || this.socket !== socket || !this.connected || this.waitingForDrain) {
+      return;
+    }
+    this.flushingWrites = true;
+    try {
+      while (this.writeQueueHead < this.writeQueue.length) {
+        if (this.socket !== socket || socket.destroyed || !socket.writable) {
+          return;
+        }
+        const item = this.writeQueue[this.writeQueueHead];
+        this.writeQueueHead += 1;
+        if (!item || item.cancelled) {
+          continue;
+        }
+        // Mark consumed before writing: bytes handed to the socket are never auto-retried.
+        item.cancelled = true;
+        if (!this.writeFrame(socket, item.wireLine)) {
+          break;
+        }
+      }
+      if (this.writeQueueHead >= this.writeQueue.length) {
+        this.writeQueue = [];
+        this.writeQueueHead = 0;
+      } else if (this.writeQueueHead >= 64 && this.writeQueueHead * 2 >= this.writeQueue.length) {
+        this.writeQueue = this.writeQueue.slice(this.writeQueueHead);
+        this.writeQueueHead = 0;
+      }
+    } finally {
+      this.flushingWrites = false;
+    }
+  }
+
+  private cancelWriteQueue(): void {
+    for (let i = this.writeQueueHead; i < this.writeQueue.length; i += 1) {
+      const item = this.writeQueue[i];
+      if (item) {
+        item.cancelled = true;
+      }
+    }
+    this.writeQueue = [];
+    this.writeQueueHead = 0;
+  }
+
   private dropSocket(socket: net.Socket, err: Error): void {
     if (this.socket === socket) {
       this.socket = null;
       this.connected = false;
-      for (const item of this.connectQueue) {
-        item.cancelled = true;
-      }
-      this.connectQueue = [];
+      this.waitingForDrain = false;
+      this.cancelWriteQueue();
       this.failAllPending(err);
     }
     if (!socket.destroyed) {
@@ -544,7 +754,7 @@ export class PersistentUdsTransport {
   private failAllPending(err: Error): void {
     for (const [wireId, entry] of this.pending) {
       this.pending.delete(wireId);
-      clearTimeout(entry.timer);
+      entry.cancelTimer();
       entry.reject(err);
     }
   }
@@ -554,6 +764,7 @@ export interface RunBridgeCliOptions {
   readonly stdin?: NodeJS.ReadableStream;
   readonly stdout?: NodeJS.WritableStream;
   readonly env?: NodeJS.ProcessEnv;
+  readonly scheduleTimeout?: TimeoutScheduler;
 }
 
 export async function runBridgeCli(options: RunBridgeCliOptions = {}): Promise<void> {
@@ -565,7 +776,10 @@ export async function runBridgeCli(options: RunBridgeCliOptions = {}): Promise<v
   const capabilityToken = env[CAPABILITY_TOKEN_ENV]?.trim() ?? "";
   const timeoutMs = parseTimeoutMs(env[TIMEOUT_ENV]);
 
-  const transport = controlSockPath.length > 0 ? new PersistentUdsTransport(controlSockPath) : null;
+  const transport =
+    controlSockPath.length > 0
+      ? new PersistentUdsTransport(controlSockPath, undefined, options.scheduleTimeout)
+      : null;
   const inFlight = new Set<Promise<void>>();
 
   const handleLine = async (rawLine: string): Promise<void> => {
@@ -658,7 +872,7 @@ export async function runBridgeCli(options: RunBridgeCliOptions = {}): Promise<v
         inFlight.add(task);
       };
 
-      const reader = new LineFrameReader(dispatchLine);
+      const reader = new LineFrameReader(dispatchLine, { acceptStandaloneCr: true });
       const onData = (chunk: Buffer | string): void => {
         reader.push(chunk);
       };

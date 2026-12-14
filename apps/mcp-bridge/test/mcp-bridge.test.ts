@@ -7,9 +7,10 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { PassThrough } from "node:stream";
+import { fileURLToPath } from "node:url";
 import type { McpUdsRequest, McpUdsResponse, ThreadRole } from "@anyprojects/contracts";
-import { afterEach, describe, expect, it } from "vitest";
-import { PersistentUdsTransport, runBridgeCli } from "../src/bridge-cli.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { PersistentUdsTransport, runBridgeCli, type TimeoutScheduler } from "../src/bridge-cli.js";
 import {
   ANYPROJECTS_MCP_PROTOCOL_VERSION,
   ANYPROJECTS_MCP_SERVER_NAME,
@@ -651,7 +652,13 @@ describe("stdio <-> UDS (0600) MCP bridge CLI", () => {
     const dir = createTempDir("ap-mcp-edge-");
     const socketPath = path.join(dir, "mcp.sock");
     const active = new Set<net.Socket>();
+    let delayedSocket: net.Socket | null = null;
     let releaseDelayed: (() => void) | null = null;
+    let staleReplySent = false;
+    let resolveSlowCallReceived: (() => void) | null = null;
+    const slowCallReceived = new Promise<void>((resolve) => {
+      resolveSlowCallReceived = resolve;
+    });
 
     const server = net.createServer((socket) => {
       active.add(socket);
@@ -665,13 +672,18 @@ describe("stdio <-> UDS (0600) MCP bridge CLI", () => {
         const req = JSON.parse(trimmed) as McpUdsRequest;
         const name = req.params?.["name"];
         if (name === "slow_call") {
+          delayedSocket = socket;
           releaseDelayed = () => {
+            staleReplySent = true;
             socket.write(`${JSON.stringify({ id: req.id, result: { tag: "stale-first" } })}\n`);
           };
+          resolveSlowCallReceived?.();
           return;
         }
         if (name === "fast_after_timeout") {
-          // Emit the delayed reply for the timed-out request BEFORE the fresh reply.
+          // Verify same persistent socket and emit the stale delayed reply strictly BEFORE the fresh reply.
+          expect(socket).toBe(delayedSocket);
+          expect(releaseDelayed).not.toBeNull();
           releaseDelayed?.();
           releaseDelayed = null;
           socket.write(`${JSON.stringify({ id: req.id, result: { tag: "fresh-second" } })}\n`);
@@ -702,6 +714,29 @@ describe("stdio <-> UDS (0600) MCP bridge CLI", () => {
         }),
     });
 
+    interface ControlledTimer {
+      readonly delayMs: number;
+      cancelled: boolean;
+      trigger(): void;
+    }
+    const timers: ControlledTimer[] = [];
+    const scheduleTimeout: TimeoutScheduler = (cb, delayMs) => {
+      const entry: ControlledTimer = {
+        delayMs,
+        cancelled: false,
+        trigger() {
+          if (!entry.cancelled) {
+            entry.cancelled = true;
+            cb();
+          }
+        },
+      };
+      timers.push(entry);
+      return () => {
+        entry.cancelled = true;
+      };
+    };
+
     const bridgeIn = new PassThrough();
     const bridgeOut = new PassThrough();
     const replies: JsonRpcReply[] = [];
@@ -719,23 +754,30 @@ describe("stdio <-> UDS (0600) MCP bridge CLI", () => {
       env: {
         [CONTROL_SOCKET_ENV]: socketPath,
         [CAPABILITY_TOKEN_ENV]: token,
-        ANYPROJECTS_MCP_TIMEOUT_MS: "50",
       },
+      scheduleTimeout,
     });
 
-    // 1. First request with id="same-id" times out
+    // 1. Send slow_call, wait until the server confirms receipt, THEN expire ONLY its timer.
     bridgeIn.write(
       `${JSON.stringify({ jsonrpc: "2.0", id: "same-id", method: "tools/call", params: { name: "slow_call" } })}\n`,
     );
+    await slowCallReceived;
+    expect(timers).toHaveLength(1);
+    timers[0]?.trigger();
+
     await expect.poll(() => replies.length).toBe(1);
     expect(replies[0]?.id).toBe("same-id");
     expect(replies[0]?.error?.code).toBe(-32002);
 
-    // 2. Second request reuses id="same-id": stale delayed reply must NOT resolve it
+    // 2. Second request reuses id="same-id" on the same socket: stale reply precedes fresh reply
+    //    and must NOT resolve the new request.
     bridgeIn.write(
       `${JSON.stringify({ jsonrpc: "2.0", id: "same-id", method: "tools/call", params: { name: "fast_after_timeout" } })}\n`,
     );
     await expect.poll(() => replies.length).toBe(2);
+    expect(staleReplySent).toBe(true);
+    expect(timers[1]?.cancelled).toBe(true);
     expect(replies[1]).toEqual({
       jsonrpc: "2.0",
       id: "same-id",
@@ -747,6 +789,7 @@ describe("stdio <-> UDS (0600) MCP bridge CLI", () => {
       `${JSON.stringify({ jsonrpc: "2.0", id: "bad-json", method: "tools/call", params: { name: "malformed_json" } })}\n`,
     );
     await expect.poll(() => replies.length).toBe(3);
+    expect(timers[2]?.cancelled).toBe(true);
     expect(replies[2]?.id).toBe("bad-json");
     expect(replies[2]?.error?.code).toBe(-32002);
     expect(replies[2]?.error?.message).toContain("Failed to parse MCP UDS response");
@@ -756,12 +799,13 @@ describe("stdio <-> UDS (0600) MCP bridge CLI", () => {
     rlOut.close();
   });
 
-  it("cancels queued pre-connect writes on timeout (no ghost send) and reconnects when half-closed", async () => {
+  it("cancels queued pre-connect and backpressured writes on timeout without auto-retrying sent writes", async () => {
     interface FakeSocket extends EventEmitter {
       destroyed: boolean;
       writable: boolean;
       readableEnded: boolean;
       writes: string[];
+      nextWriteResults: boolean[];
       write(data: string): boolean;
       end(): void;
       destroy(): void;
@@ -773,9 +817,10 @@ describe("stdio <-> UDS (0600) MCP bridge CLI", () => {
         writable: true,
         readableEnded: false,
         writes: [] as string[],
+        nextWriteResults: [] as boolean[],
         write(data: string) {
           sock.writes.push(data);
-          return true;
+          return sock.nextWriteResults.shift() ?? true;
         },
         end() {
           sock.writable = false;
@@ -789,40 +834,260 @@ describe("stdio <-> UDS (0600) MCP bridge CLI", () => {
       return sock;
     };
 
+    const timers: Array<{ cancelled: boolean; trigger(): void }> = [];
+    const scheduleTimeout: TimeoutScheduler = (cb) => {
+      const entry = {
+        cancelled: false,
+        trigger() {
+          if (!entry.cancelled) {
+            entry.cancelled = true;
+            cb();
+          }
+        },
+      };
+      timers.push(entry);
+      return () => {
+        entry.cancelled = true;
+      };
+    };
+
     const transport = new PersistentUdsTransport(
       "/tmp/fake.sock",
       () => makeFakeSocket() as unknown as net.Socket,
+      scheduleTimeout,
     );
 
-    // 1. Queue request while socket has not connected yet and let it time out.
-    const timedOut = transport.request(
+    // 1. Pre-connect: first request times out before connect, second triggers backpressure on connect,
+    //    third stays queued and times out before drain, fourth is flushed on drain.
+    const preTimedOut = transport.request(
       { id: 1, token: "tok", method: "tools/call", params: { name: "spawn_worker" } },
-      25,
+      1_000,
     );
-    await expect(timedOut).rejects.toThrow(/timed out/);
+    const preBackpressured = transport.request(
+      { id: 2, token: "tok", method: "tools/call", params: { name: "first_live" } },
+      1_000,
+    );
+    const preDroppedOnDrain = transport.request(
+      { id: 3, token: "tok", method: "tools/call", params: { name: "append_context_entry" } },
+      1_000,
+    );
+    const preSurvivesDrain = transport.request(
+      { id: 4, token: "tok", method: "tools/call", params: { name: "after_drain" } },
+      1_000,
+    );
 
-    // Now emit connect on that first socket: the timed-out write MUST NOT be flushed!
+    timers[0]?.trigger();
+    await expect(preTimedOut).rejects.toThrow(/timed out/);
+
+    // Connect: first write (first_live) returns false -> must pause before handing later queued frames to socket.write
+    sockets[0]?.nextWriteResults.push(false);
     sockets[0]?.emit("connect");
-    expect(sockets[0]?.writes).toEqual([]);
+    expect(sockets[0]?.writes).toHaveLength(1);
+    const liveReq = JSON.parse(sockets[0]?.writes[0] ?? "{}") as McpUdsRequest;
+    expect(liveReq.params?.["name"]).toBe("first_live");
 
-    // 2. Mark socket half-closed (readableEnded = true) without firing close yet:
-    // next request must open a fresh socket rather than reusing the half-closed one.
-    if (sockets[0]) {
-      sockets[0].readableEnded = true;
-    }
-    const secondPromise = transport.request({ id: 2, token: "tok", method: "tools/list" }, 1_000);
+    // Expire third request while waiting for drain -> must NEVER be written when drain fires
+    timers[2]?.trigger();
+    await expect(preDroppedOnDrain).rejects.toThrow(/timed out/);
+
+    // Also queue a connected request while still backpressured, then expire it before drain
+    const connectedBackpressuredTimedOut = transport.request(
+      { id: 5, token: "tok", method: "tools/call", params: { name: "append_context_entry_2" } },
+      1_000,
+    );
+    expect(sockets[0]?.writes).toHaveLength(1);
+    timers[4]?.trigger();
+    await expect(connectedBackpressuredTimedOut).rejects.toThrow(/timed out/);
+
+    // Drain fires: ONLY preSurvivesDrain is written; neither timed-out entry is ever sent
+    sockets[0]?.emit("drain");
+    expect(sockets[0]?.writes).toHaveLength(2);
+    const afterDrainReq = JSON.parse(sockets[0]?.writes[1] ?? "{}") as McpUdsRequest;
+    expect(afterDrainReq.params?.["name"]).toBe("after_drain");
+
+    // Reply to both active requests
+    sockets[0]?.emit(
+      "data",
+      Buffer.from(
+        `${JSON.stringify({ id: liveReq.id, result: { ok: 1 } })}\n${JSON.stringify({ id: afterDrainReq.id, result: { ok: 2 } })}\n`,
+        "utf8",
+      ),
+    );
+    await expect(preBackpressured).resolves.toEqual({ id: 2, result: { ok: 1 } });
+    await expect(preSurvivesDrain).resolves.toEqual({ id: 4, result: { ok: 2 } });
+
+    // 2. Connected write returns false -> subsequent connected request waits for drain and is dropped if expired
+    sockets[0]?.nextWriteResults.push(false);
+    const inflightSent = transport.request(
+      { id: 6, token: "tok", method: "tools/call", params: { name: "already_sent" } },
+      1_000,
+    );
+    expect(sockets[0]?.writes).toHaveLength(3);
+    const queuedWhileConnected = transport.request(
+      { id: 7, token: "tok", method: "tools/call", params: { name: "must_not_send" } },
+      1_000,
+    );
+    expect(sockets[0]?.writes).toHaveLength(3);
+    timers[6]?.trigger();
+    await expect(queuedWhileConnected).rejects.toThrow(/timed out/);
+
+    // If the socket errors while `already_sent` is in flight, it must fail (never auto-retry on a new socket).
+    sockets[0]?.emit("error", new Error("EPIPE"));
+    await expect(inflightSent).rejects.toThrow(/EPIPE/);
+
+    // 3. Reconnect on fresh socket and confirm old request was NOT re-sent; also verify half-closed reconnect.
+    const freshPromise = transport.request({ id: 8, token: "tok", method: "tools/list" }, 1_000);
     expect(sockets).toHaveLength(2);
-    expect(sockets[0]?.destroyed).toBe(true);
-
     sockets[1]?.emit("connect");
     expect(sockets[1]?.writes).toHaveLength(1);
-    const sentReq = JSON.parse(sockets[1]?.writes[0] ?? "{}") as McpUdsRequest;
+    const freshReq = JSON.parse(sockets[1]?.writes[0] ?? "{}") as McpUdsRequest;
+    expect(freshReq.method).toBe("tools/list");
     sockets[1]?.emit(
       "data",
-      Buffer.from(`${JSON.stringify({ id: sentReq.id, result: { tools: [] } })}\n`, "utf8"),
+      Buffer.from(`${JSON.stringify({ id: freshReq.id, result: { tools: [] } })}\n`, "utf8"),
     );
-    await expect(secondPromise).resolves.toEqual({ id: 2, result: { tools: [] } });
+    await expect(freshPromise).resolves.toEqual({ id: 8, result: { tools: [] } });
+
+    if (sockets[1]) {
+      sockets[1].readableEnded = true;
+    }
+    const reconnectPromise = transport.request(
+      { id: 9, token: "tok", method: "tools/list" },
+      1_000,
+    );
+    expect(sockets).toHaveLength(3);
+    expect(sockets[1]?.destroyed).toBe(true);
+    sockets[2]?.emit("connect");
+    const reconnectReq = JSON.parse(sockets[2]?.writes[0] ?? "{}") as McpUdsRequest;
+    sockets[2]?.emit(
+      "data",
+      Buffer.from(`${JSON.stringify({ id: reconnectReq.id, result: { tools: [] } })}\n`, "utf8"),
+    );
+    await expect(reconnectPromise).resolves.toEqual({ id: 9, result: { tools: [] } });
 
     transport.close();
+  });
+
+  it("accepts standalone CR and cross-chunk CRLF on stdin while keeping stdin open", async () => {
+    const token = randomBytes(16).toString("hex");
+    const server = await startMockUdsServer(
+      new Map([[token, { projectId: "proj-cr", threadId: "thr-cr", role: "worker" }]]),
+    );
+
+    const bridgeIn = new PassThrough();
+    const bridgeOut = new PassThrough();
+    const replies: JsonRpcReply[] = [];
+    const rlOut = readline.createInterface({
+      input: bridgeOut,
+      crlfDelay: Number.POSITIVE_INFINITY,
+    });
+    rlOut.on("line", (l) => {
+      if (l.trim()) replies.push(JSON.parse(l) as JsonRpcReply);
+    });
+
+    const runPromise = runBridgeCli({
+      stdin: bridgeIn,
+      stdout: bridgeOut,
+      env: { [CONTROL_SOCKET_ENV]: server.socketPath, [CAPABILITY_TOKEN_ENV]: token },
+    });
+
+    // 1. Standalone CR while stdin remains open must dispatch immediately without waiting for LF or EOF
+    bridgeIn.write(
+      Buffer.from(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })}\r`, "utf8"),
+    );
+    await expect.poll(() => replies.length).toBe(1);
+    expect(replies[0]?.id).toBe(1);
+    expect(replies[0]?.error).toBeUndefined();
+
+    // 2. Cross-chunk CRLF (\r at end of chunk 1, \n at start of chunk 2) is treated as a single delimiter
+    bridgeIn.write(
+      Buffer.from(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })}\r`, "utf8"),
+    );
+    bridgeIn.write(
+      Buffer.from(
+        `\n${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" })}\r\n`,
+        "utf8",
+      ),
+    );
+    await expect.poll(() => replies.length).toBe(3);
+
+    // 3. Two CR-delimited requests sent together before closing stdin must both succeed (no -32700 merge)
+    bridgeIn.write(
+      Buffer.from(
+        `${JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list" })}\r${JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/list" })}\r`,
+        "utf8",
+      ),
+    );
+    bridgeIn.end();
+    await runPromise;
+    rlOut.close();
+
+    expect(replies.map((r) => r.id).sort((a, b) => Number(a) - Number(b))).toEqual([1, 2, 3, 4, 5]);
+    for (const reply of replies) {
+      expect(reply.error).toBeUndefined();
+    }
+
+    // 4. Also exercise the string-chunk path (setEncoding("utf8")) with standalone CR and split CRLF
+    const strIn = new PassThrough();
+    strIn.setEncoding("utf8");
+    const strOut = new PassThrough();
+    const strReplies: JsonRpcReply[] = [];
+    const rlStrOut = readline.createInterface({
+      input: strOut,
+      crlfDelay: Number.POSITIVE_INFINITY,
+    });
+    rlStrOut.on("line", (l) => {
+      if (l.trim()) strReplies.push(JSON.parse(l) as JsonRpcReply);
+    });
+    const strRun = runBridgeCli({
+      stdin: strIn,
+      stdout: strOut,
+      env: { [CONTROL_SOCKET_ENV]: server.socketPath, [CAPABILITY_TOKEN_ENV]: token },
+    });
+    strIn.write(`${JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tools/list" })}\r`);
+    await expect.poll(() => strReplies.length).toBe(1);
+    strIn.write(`\n${JSON.stringify({ jsonrpc: "2.0", id: 11, method: "tools/list" })}\r`);
+    strIn.write(`${JSON.stringify({ jsonrpc: "2.0", id: 12, method: "tools/list" })}`);
+    strIn.end();
+    await strRun;
+    rlStrOut.close();
+    expect(strReplies.map((r) => r.id).sort((a, b) => Number(a) - Number(b))).toEqual([10, 11, 12]);
+    for (const reply of strReplies) {
+      expect(reply.error).toBeUndefined();
+    }
+  });
+
+  it("re-discovers remaining bridge CLI candidate when cached default path disappears", async () => {
+    vi.resetModules();
+    const existing = new Set<string>();
+    vi.doMock("node:fs", async () => {
+      const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
+      return {
+        ...actual,
+        existsSync: (p: Parameters<typeof actual.existsSync>[0]) => existing.has(String(p)),
+      };
+    });
+
+    try {
+      const mod = await import("../src/mcp-bridge.js");
+      const srcDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src");
+      const tsPath = path.join(srcDir, "bridge-cli.ts");
+      const jsPath = path.join(srcDir, "bridge-cli.js");
+
+      existing.add(tsPath);
+      existing.add(jsPath);
+      expect(mod.resolveMcpBridgeCliPath()).toBe(tsPath);
+
+      // Simulate cached candidate being deleted while fallback candidate still exists
+      existing.delete(tsPath);
+      expect(mod.resolveMcpBridgeCliPath()).toBe(jsPath);
+
+      // Simulate all candidates disappearing -> must throw instead of returning stale cache
+      existing.delete(jsPath);
+      expect(() => mod.resolveMcpBridgeCliPath()).toThrow(/Unable to locate MCP bridge CLI entry/);
+    } finally {
+      vi.doUnmock("node:fs");
+      vi.resetModules();
+    }
   });
 });

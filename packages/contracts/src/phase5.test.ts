@@ -84,21 +84,25 @@ describe("resolveSubscriptionTrustLevel", () => {
 });
 
 describe("isValidCronExpression", () => {
-  it("accepts standard 5-field expressions", () => {
+  it("accepts standard 5-field expressions including ECMAScript Unicode whitespace parity", () => {
     for (const expr of [
       "* * * * *",
       "*/15 * * * *",
       "0 9 * * 1-5",
       "0,30 8-18/2 1 1,6 0",
       "5 4 * * 7",
+      "0\u00a09\u00a0*\u00a0*\u00a01",
+      "\ufeff\u3000 0\t9\u2003*\u2028*\u205f1 \u00a0",
+      " \f\v0\r\n9\u1680*\u202f*\u200a1\u2029",
     ]) {
-      expect(isValidCronExpression(expr)).toBe(true);
+      expect(isValidCronExpression(expr), JSON.stringify(expr)).toBe(true);
     }
   });
 
   it("rejects malformed or out-of-range expressions", () => {
     for (const expr of [
       "",
+      "  \u00a0\u3000\ufeff ",
       "* * * *",
       "* * * * * *",
       "60 * * * *",
@@ -110,8 +114,9 @@ describe("isValidCronExpression", () => {
       "5-1 * * * *",
       "@daily",
       "a * * * *",
+      "0\u200b9 * * 1",
     ]) {
-      expect(isValidCronExpression(expr)).toBe(false);
+      expect(isValidCronExpression(expr), JSON.stringify(expr)).toBe(false);
     }
   });
 });

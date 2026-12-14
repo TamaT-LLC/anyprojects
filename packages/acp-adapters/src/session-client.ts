@@ -922,9 +922,17 @@ export class AcpSessionClient {
       });
     }
 
-    this.detachStdout = attachNdjsonLineSplitter(child.stdout, (line) => {
-      this.handleStdoutLine(line);
-    });
+    this.detachStdout = attachNdjsonLineSplitter(
+      child.stdout,
+      (line) => {
+        this.handleStdoutLine(line);
+      },
+      {
+        onOversizedLine: (observedLength) => {
+          this.diagnostics.push(`[dropped oversized stdout line: ${String(observedLength)}]`);
+        },
+      },
+    );
 
     child.on("error", (err) => {
       this.handleProcessFailure(`Spawn error: ${err.message}`, err);
@@ -1187,7 +1195,7 @@ export class AcpSessionClient {
       );
       const rawResult = asRecord(raw);
       const hasReturnedConfigOptions =
-        targetSessionId === this.sessionId && rawResult["configOptions"] !== undefined;
+        targetSessionId === this.sessionId && Array.isArray(rawResult["configOptions"]);
       recordModel(!hasReturnedConfigOptions);
       if (hasReturnedConfigOptions) {
         this.captureConfigOptions(rawResult["configOptions"]);

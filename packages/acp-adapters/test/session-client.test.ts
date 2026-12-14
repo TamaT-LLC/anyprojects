@@ -1543,4 +1543,79 @@ describe("AcpSessionClient", () => {
     await fallbackClient.setModel("gemini-2.5-pro");
     expect(fallbackClient.getModelOptions().currentModel).toBe("gemini-2.5-pro");
   });
+
+  it("updates cached model option when session/set_config_option returns non-array configOptions", async () => {
+    const { EventEmitter } = await import("node:events");
+    const { PassThrough } = await import("node:stream");
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const fakeChild = Object.assign(new EventEmitter(), {
+      stdin,
+      stdout,
+      stderr,
+      pid: 99999,
+      killed: false,
+      kill: () => {
+        fakeChild.killed = true;
+        fakeChild.emit("exit", 0, null);
+        fakeChild.emit("close", 0, null);
+        return true;
+      },
+    });
+
+    stdin.setEncoding("utf8");
+    let buf = "";
+    stdin.on("data", (chunk: string) => {
+      buf += chunk;
+      let nl = buf.indexOf("\n");
+      while (nl !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (line) {
+          const msg = JSON.parse(line) as { id?: number; method?: string };
+          if (msg.method === "initialize") {
+            stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} })}\n`);
+          } else if (msg.method === "session/new") {
+            stdout.write(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  sessionId: "s-null-cfg",
+                  configOptions: [{ id: "model", category: "model", currentValue: "old-model" }],
+                },
+              })}\n`,
+            );
+          } else if (msg.method === "session/set_config_option") {
+            // Return configOptions: null (non-array) — must NOT leave cachedModelConfigOption stale.
+            stdout.write(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { configOptions: null },
+              })}\n`,
+            );
+          }
+        }
+        nl = buf.indexOf("\n");
+      }
+    });
+
+    const client = trackClient(
+      new AcpSessionClient({
+        engine: "codex",
+        cwd: process.cwd(),
+        spawner: () =>
+          fakeChild as unknown as ReturnType<typeof import("node:child_process").spawn>,
+      }),
+    );
+
+    await client.initialize();
+    await client.newSession({ cwd: process.cwd() });
+    expect(client.getModelOptions().currentModel).toBe("old-model");
+
+    await client.setModel("new-model");
+    expect(client.getModelOptions().currentModel).toBe("new-model");
+  });
 });

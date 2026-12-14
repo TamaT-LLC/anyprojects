@@ -282,6 +282,7 @@ export class DrainSafeUpdateCoordinator {
     const deadline = timeoutMs === null ? null : this.now() + timeoutMs;
     const pollIntervalMs = this.options.pollIntervalMs ?? DEFAULT_DRAIN_POLL_INTERVAL_MS;
     let latest = initial;
+    let latestAuthoritative = false;
     let pushedStatus: DaemonStatusSnapshot | null = null;
     const subscription = await this.subscribeStatus((status) => {
       pushedStatus = status;
@@ -292,6 +293,7 @@ export class DrainSafeUpdateCoordinator {
         if (pushedStatus !== null) {
           latest = pushedStatus;
           pushedStatus = null;
+          latestAuthoritative = false;
           this.setStage("draining", latest);
         }
         if (this.cancelRequested) {
@@ -303,6 +305,7 @@ export class DrainSafeUpdateCoordinator {
           this.forceRequest = null;
           try {
             latest = await control.forceInterruptAndDrain({ reason });
+            latestAuthoritative = true;
           } catch (error) {
             return {
               kind: "failed",
@@ -317,6 +320,35 @@ export class DrainSafeUpdateCoordinator {
           return { kind: "cancelled", reason: "drain_cancelled_externally", status: latest };
         }
         if (deadline !== null && this.now() >= deadline) {
+          if (!latestAuthoritative || pushedStatus !== null) {
+            // Status pushes and getStatus() polls arrive on independent connections without
+            // sequence metadata. Re-fetch an authoritative snapshot strictly after any observed
+            // push before cancelling for drain_timeout so a stale push cannot mask a ready drain.
+            pushedStatus = null;
+            try {
+              latest = await control.getStatus();
+            } catch (error) {
+              return {
+                kind: "failed",
+                message: `status poll failed while draining: ${describeError(error)}`,
+              };
+            }
+            latestAuthoritative = pushedStatus === null;
+            this.setStage("draining", latest);
+            if (this.cancelRequested) {
+              const status = await this.tryCancelDrainStatus();
+              return { kind: "cancelled", reason: "user_cancelled", status };
+            }
+            if (this.forceRequest) {
+              continue;
+            }
+            if (isDaemonDrainReady(latest)) {
+              return { kind: "ready", status: latest };
+            }
+            if (latest.phase === "running") {
+              return { kind: "cancelled", reason: "drain_cancelled_externally", status: latest };
+            }
+          }
           const status = await this.tryCancelDrainStatus();
           return { kind: "cancelled", reason: "drain_timeout", status };
         }
@@ -336,6 +368,24 @@ export class DrainSafeUpdateCoordinator {
             message: `status poll failed while draining: ${describeError(error)}`,
           };
         }
+        if (pushedStatus !== null) {
+          if (this.cancelRequested || this.forceRequest) {
+            continue;
+          }
+          // A push arrived on the subscription socket while getStatus() was in flight, so their
+          // relative server order is unknown. Consume the push and issue a follow-up getStatus()
+          // strictly after receiving it so the resulting snapshot is causally newer than both.
+          pushedStatus = null;
+          try {
+            latest = await control.getStatus();
+          } catch (error) {
+            return {
+              kind: "failed",
+              message: `status poll failed while draining: ${describeError(error)}`,
+            };
+          }
+        }
+        latestAuthoritative = pushedStatus === null;
         this.setStage("draining", latest);
       }
     } finally {
