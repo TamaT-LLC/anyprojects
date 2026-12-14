@@ -42,6 +42,7 @@ export interface ExecutedCommandResult {
   readonly events: readonly DomainEvent[];
   readonly outboxEffects: readonly OutboxEffect[];
   readonly ops: readonly ProjectionOp[];
+  readonly previousThreads?: OrchestratorState["threads"];
   readonly state: OrchestratorState;
 }
 
@@ -1065,6 +1066,7 @@ export class CommandQueue {
         ...(effectiveBeforeCommitHook ? { beforeCommitHook: effectiveBeforeCommitHook } : {}),
       });
 
+      const previousThreads = this.state.threads;
       if (!commitRes.duplicate) {
         this.state = decision.nextState;
       }
@@ -1079,6 +1081,7 @@ export class CommandQueue {
         events: commitRes.duplicate ? [] : decision.events,
         outboxEffects: commitRes.duplicate ? [] : decision.outboxEffects,
         ops: commitRes.ops,
+        previousThreads,
         state: this.state,
       };
 
@@ -1189,6 +1192,7 @@ export class CommandQueue {
         ...(beforeCommitHook ? { beforeCommitHook } : {}),
       });
 
+      const previousThreads = this.state.threads;
       if (!commitRes.duplicate) {
         this.state = decision.nextState;
       }
@@ -1203,6 +1207,7 @@ export class CommandQueue {
         events: commitRes.duplicate ? [] : decision.events,
         outboxEffects: commitRes.duplicate ? [] : decision.outboxEffects,
         ops: commitRes.ops,
+        previousThreads,
         state: this.state,
       };
 

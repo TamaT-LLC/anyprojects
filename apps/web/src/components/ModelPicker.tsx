@@ -148,9 +148,7 @@ export function ModelPicker(props: PickerProps) {
   const variant = () => variants().find((v) => v.model.id === current().model);
   const embedded = () =>
     variant()?.effort ??
-    (!current().effort && !catalog()[current().engine]
-      ? modelVariant(current().engine, current().model)?.effort
-      : undefined);
+    (!current().effort ? modelVariant(current().engine, current().model)?.effort : undefined);
   const effort = () => embedded() ?? current().effort;
   const name = () =>
     embedded()
@@ -205,8 +203,27 @@ export function ModelPicker(props: PickerProps) {
   );
   createEffect(() => {
     if (props.disabled) close();
-    else if (current().model && !catalog()[current().engine]) load(current().engine);
+    else if (props.history.connected && current().model && !catalog()[current().engine])
+      load(current().engine);
   });
+  createEffect(
+    on(
+      () => props.history.connected,
+      (connected) => {
+        if (!connected) {
+          request++;
+          requested.clear();
+          setPending([]);
+          return;
+        }
+        if (props.disabled) return;
+        if (menu() && query().trim()) for (const id of ALL_ENGINE_IDS) load(id);
+        else if (menu()) load(engine());
+        else if (current().model) load(current().engine);
+      },
+      { defer: true },
+    ),
+  );
   onCleanup(() => request++);
 
   function open(type: "model" | "effort") {
@@ -223,13 +240,15 @@ export function ModelPicker(props: PickerProps) {
   }
 
   function load(target: EngineId) {
-    if (requested.has(target)) return;
+    if (!props.history.connected || requested.has(target)) return;
     requested.add(target);
     const sequence = request;
     setPending((prev) => [...prev, target]);
     void props.history.load(target, threadId()).then((result) => {
       if (sequence !== request) return;
-      setCatalog((prev) => ({ ...prev, [target]: result[target] ?? { models: [] } }));
+      const group = result[target];
+      if (group) setCatalog((prev) => ({ ...prev, [target]: group }));
+      else requested.delete(target);
       setPending((prev) => prev.filter((item) => item !== target));
     });
   }

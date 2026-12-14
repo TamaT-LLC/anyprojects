@@ -14,6 +14,7 @@ export interface ModelChoice {
 }
 
 export interface ModelHistory {
+  readonly connected: boolean;
   readonly recent: readonly ModelChoice[];
   readonly load: LoadModels;
 }

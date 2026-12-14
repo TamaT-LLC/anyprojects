@@ -313,23 +313,28 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     };
   };
 
+  // 同じプロバイダーでも、入力欄と Worker 作成画面の要求を独立して完了させる。
   const catalogRequests = new Map<
-    EngineId,
-    { id: string; resolve: (catalog: ModelCatalog) => void; timer: ReturnType<typeof setTimeout> }
+    string,
+    {
+      engine: EngineId;
+      resolve: (catalog: ModelCatalog) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
   >();
-  function finishModels(engine: EngineId, catalog: ModelCatalog = {}) {
-    const request = catalogRequests.get(engine);
+  function finishModels(id: string, catalog: ModelCatalog = {}) {
+    const request = catalogRequests.get(id);
     if (!request) return;
     clearTimeout(request.timer);
-    catalogRequests.delete(engine);
+    catalogRequests.delete(id);
+    const { engine } = request;
     request.resolve(catalog[engine] ? { [engine]: catalog[engine] } : {});
   }
   function clearModels() {
-    for (const engine of catalogRequests.keys()) finishModels(engine);
+    for (const id of catalogRequests.keys()) finishModels(id);
   }
 
   function loadModels(engine: EngineId, threadId?: string): Promise<ModelCatalog> {
-    finishModels(engine);
     const id = ulid();
     const frame: ClientFrame = {
       t: "requestModelCatalog",
@@ -340,12 +345,8 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     if (!isClientFrameAllowedForAuthContext(frame, store.state.authContext))
       return Promise.resolve({});
     return new Promise((resolve) => {
-      catalogRequests.set(engine, {
-        id,
-        resolve,
-        timer: setTimeout(() => finishModels(engine), 8000),
-      });
-      if (!sendFrame(frame)) finishModels(engine);
+      catalogRequests.set(id, { engine, resolve, timer: setTimeout(() => finishModels(id), 8000) });
+      if (!sendFrame(frame)) finishModels(id);
     });
   }
 
@@ -492,9 +493,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         }
       }
       if (parsed.t === "modelCatalog") {
-        for (const [engine, request] of catalogRequests) {
-          if (request.id === parsed.requestId) finishModels(engine, parsed.catalog);
-        }
+        finishModels(parsed.requestId, parsed.catalog);
         return;
       }
       if (parsed.t === "arenaPreview") {

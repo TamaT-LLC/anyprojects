@@ -47,7 +47,7 @@ describe("WorkspaceWsClient", () => {
     vi.useRealTimers();
   });
 
-  it("モデル一覧をエンジンごとに取得し、前の会話の応答を破棄して切断時に待機を終える", async () => {
+  it("同一エンジンのモデル取得を要求ごとに処理し、切断時に待機を終える", async () => {
     const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
     const socket = new MockWebSocket("ws://localhost/ws");
     const client = createWorkspaceWsClient({ store, createSocket: () => socket });
@@ -69,7 +69,7 @@ describe("WorkspaceWsClient", () => {
         requestId: oldId,
         catalog: { codex: { models: [] } },
       });
-      expect(await past).toEqual({});
+      expect(await past).toEqual({ codex: { models: [] } });
       const codex = { models: [{ id: "m", label: "M" }] };
       socket.simulateMessage({ t: "modelCatalog", requestId: id, catalog: { codex } });
       expect(await latest).toEqual({ codex });

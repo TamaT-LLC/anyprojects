@@ -72,7 +72,7 @@ function acpOptions(raw: unknown) {
 
 export function withSessionModels(
   base: ModelCatalog,
-  session?: { engine: EngineId; models: unknown; efforts: unknown },
+  session?: { engine: EngineId; models: unknown; efforts: unknown; currentModel?: unknown },
 ): ModelCatalog {
   if (!session) return base;
   const { engine } = session;
@@ -84,12 +84,13 @@ export function withSessionModels(
   return {
     ...base,
     [engine]: {
-      models: models.length
-        ? models.map((item) => {
-            const levels = base[engine]?.models.find((other) => other.id === item.id)?.efforts;
-            return levels ? { ...item, efforts: levels } : item;
-          })
-        : (base[engine]?.models ?? []),
+      models: (models.length ? models : (base[engine]?.models ?? [])).map((item) => {
+        const levels =
+          engine === "codex" && efforts.length && item.id === session.currentModel
+            ? efforts
+            : base[engine]?.models.find((other) => other.id === item.id)?.efforts;
+        return levels ? { ...item, efforts: levels } : item;
+      }),
       ...(efforts.length ? { efforts } : {}),
     },
   };

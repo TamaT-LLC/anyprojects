@@ -1958,15 +1958,17 @@ export class AcpSessionClient {
 
   /** 既存セッションの候補のみを参照し、一覧取得のためにセッションを作らない。 */
   getModelOptions() {
-    const options = (category: string, ids: string[]) => {
+    const option = (category: string, ids: string[]) => {
       const id = this.resolveConfigOptionId(category, ids);
-      return id
-        ? this.sessionConfigOptions.find((item) => item["id"] === id)?.["options"]
-        : undefined;
+      return id ? this.sessionConfigOptions.find((item) => item["id"] === id) : undefined;
     };
+    const model = option("model", ["model"]);
     return {
-      models: options("model", ["model"]) ?? asRecord(this.sessionModels)["availableModels"],
-      efforts: options("thought_level", ["effort", "thought_level", "reasoning_effort"]),
+      currentModel: model?.["currentValue"] ?? asRecord(this.sessionModels)["currentModelId"],
+      models: model?.["options"] ?? asRecord(this.sessionModels)["availableModels"],
+      efforts: option("thought_level", ["effort", "thought_level", "reasoning_effort"])?.[
+        "options"
+      ],
     };
   }
 

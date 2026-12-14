@@ -73,6 +73,15 @@ describe("モデル一覧の取得", () => {
       ],
       efforts: ["high"],
     });
+    for (const models of [null, [{ modelId: "one", name: "One" }]]) {
+      const live = withSessionModels(base, {
+        engine: "codex",
+        currentModel: "one",
+        models,
+        efforts: [{ value: "low" }],
+      });
+      expect(live.codex?.models[0]?.efforts).toEqual(["low"]);
+    }
     expect(base.codex.models[0]?.label).toBe("One");
     expect(withSessionModels(base, { engine: "codex", models: null, efforts: undefined })).toBe(
       base,

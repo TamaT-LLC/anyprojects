@@ -921,7 +921,12 @@ export class SessionManager {
   getSessionModelOptions(threadId: string) {
     const session = this.sessions.get(threadId);
     if (!session || session.client.isClosed()) return;
-    return { engine: session.engine, ...session.client.getModelOptions() };
+    const options = session.client.getModelOptions();
+    return {
+      engine: session.engine,
+      ...options,
+      currentModel: session.model ?? options.currentModel,
+    };
   }
 
   getActiveSessionGeneration(threadId: string): number | null {
@@ -2129,7 +2134,14 @@ export class SessionManager {
             activeDb &&
             (activeDb.engine !== engine ||
               engine === "grok" ||
-              (activeDb.model !== null && model === null && effort === null))
+              resetsRuntimeOverrides(
+                {
+                  model: activeDb.model ?? null,
+                  effort: result.previousThreads?.[threadId]?.preferredEffort ?? null,
+                },
+                model,
+                effort,
+              ))
           ) {
             this.mainDb.updateEngineSessionStatus(activeDb.id, "superseded");
           }
@@ -4424,18 +4436,19 @@ export class SessionManager {
 
   private async ensureSession(thread: Thread, cwd: string, turnId: string): Promise<SessionHandle> {
     // 取消後、初期化中に所属が変わった古いセッションを登録し直さない。
-    const assertCurrentChat = () => {
-      if (thread.role !== "chat") return;
+    const assertCurrentTurn = () => {
       const state = this.commandQueue.getState();
       const turn = state.turns[turnId];
       if (
         !turn ||
         !isTurnActive(turn.status) ||
+        isHidden(state.projects[thread.projectId]) ||
+        isHidden(state.threads[thread.id]) ||
         state.threads[thread.id]?.projectId !== thread.projectId
       )
-        throw new Error("Chat changed during session startup");
+        throw new Error("Thread changed during session startup");
     };
-    assertCurrentChat();
+    assertCurrentTurn();
     const threadId = thread.id;
     const engine = thread.preferredEngine;
     const desiredModel = thread.preferredModel;
@@ -4469,7 +4482,7 @@ export class SessionManager {
             effort: desiredEffort,
             timeoutMs: this.initTimeoutMs,
           });
-          assertCurrentChat();
+          assertCurrentTurn();
           if (switchRes.applied && !switchRes.requiresRespawn) {
             const appliedConfig = resolveAppliedRuntimeConfig(
               switchRes,
@@ -4539,7 +4552,7 @@ export class SessionManager {
     let mcpServers: readonly McpServerStdioConfig[] | undefined;
     let capabilityToken: string | null = null;
     if (this.udsMcpServer && thread.projectId !== CHAT_SCOPE) {
-      assertCurrentChat();
+      assertCurrentTurn();
       const grant = this.udsMcpServer.issueCapabilityToken({
         projectId: thread.projectId,
         threadId,
@@ -4583,13 +4596,13 @@ export class SessionManager {
           });
         } catch {
           // キャンセルや所属変更は、保存済みセッションの期限切れを意味しない。
-          assertCurrentChat();
+          assertCurrentTurn();
           this.mainDb.updateEngineSessionStatus(latestDbSession.id, "expired");
           explicitRehydrationReason = "session_load_failed";
           explicitPreviousEngine = latestDbSession.engine;
         }
         if (loadRes) {
-          assertCurrentChat();
+          assertCurrentTurn();
           let persistedDbRow = latestDbSession;
           if (loadRes.sessionId !== latestDbSession.acpSessionId) {
             this.mainDb.updateEngineSessionSync(latestDbSession.id, {
@@ -4632,7 +4645,7 @@ export class SessionManager {
             }
           }
 
-          assertCurrentChat();
+          assertCurrentTurn();
           return this.registerSessionHandle({
             threadId,
             engine,
@@ -4723,6 +4736,7 @@ export class SessionManager {
               appliedModel = resolved.model;
               appliedEffort = resolved.effort;
             }
+            assertCurrentTurn();
             const generation = this.mainDb.getNextEngineSessionGeneration(threadId);
             const engineSessionId = this.nextId();
             const dbRow = this.mainDb.createEngineSession({
@@ -4758,6 +4772,7 @@ export class SessionManager {
               capabilityToken,
             });
           } catch {
+            assertCurrentTurn();
             // Fast fork unsupported or expired -> fall back to deterministic Rehydration (`reason: "fork"`)
             explicitRehydrationReason = "fork";
             explicitPreviousEngine = parentSession.engine;
@@ -4773,7 +4788,7 @@ export class SessionManager {
       const generation = this.mainDb.getNextEngineSessionGeneration(threadId);
       const engineSessionId = this.nextId();
 
-      assertCurrentChat();
+      assertCurrentTurn();
       const newSessRes = await client.newSession({
         cwd,
         ...(mcpServers !== undefined ? { mcpServers } : {}),
@@ -4802,7 +4817,7 @@ export class SessionManager {
         appliedEffort = resolved.effort;
       }
 
-      assertCurrentChat();
+      assertCurrentTurn();
       const priorMessageCount = this.mainDb.listMessagesForThread(threadId).length;
       const hasPriorSessionOrHistory =
         latestDbSession !== null || priorMessageCount > 1 || explicitRehydrationReason === "fork";

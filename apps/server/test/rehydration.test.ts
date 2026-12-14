@@ -873,6 +873,46 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
     }
   });
 
+  it("再起動後にモデルを維持して推論強度だけ既定に戻すと旧セッションを引き継がない", async () => {
+    const dir = makeTempDir("anyp-reset-effort-");
+    const script = writeMultiEngineMockAcp(dir, join(dir, "mock.log"));
+    const start = () =>
+      startAnyProjectsServer({
+        dataDir: join(dir, "data"),
+        port: 0,
+        scanThreadMarkersOnStartup: false,
+        engineSpecs: { claude: { engine: "claude", command: process.execPath, args: [script] } },
+      });
+    const config = { threadId: "chat", engine: "claude", model: "claude-sonnet-4-5" } as const;
+    const before = await start();
+    try {
+      await before.commandQueue.enqueueClientCommand("start", {
+        type: "StartChat",
+        ...config,
+        effort: "high",
+        turnId: "first",
+        userMessageId: "msg",
+        text: "テスト",
+      });
+      await vi.waitFor(
+        () => expect(before.commandQueue.getState().turns.first?.status).toBe("completed"),
+        5000,
+      );
+    } finally {
+      await before.shutdown();
+    }
+    const server = await start();
+    activeServers.push(server);
+    expect(server.mainDb.getActiveEngineSession("chat")?.model).toBe(config.model);
+    await server.commandQueue.enqueueClientCommand("reset", {
+      type: "SwitchEngine",
+      projectId: CHAT_SCOPE,
+      ...config,
+      effort: null,
+    });
+    expect(server.mainDb.getLatestEngineSession("chat")?.status).toBe("superseded");
+  });
+
   it("チャットの session/load 中に中止しても、同じセッションを次のターンで再開できる", async () => {
     const dir = makeTempDir("anyp-stop-load-");
     const log = join(dir, "mock.log");

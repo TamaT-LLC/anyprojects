@@ -116,6 +116,9 @@ export function App() {
     initialSession.recentModels ?? [],
   );
   const modelHistory: ModelHistory = {
+    get connected() {
+      return wsClient?.status() === "connected";
+    },
     get recent() {
       return recentModels();
     },
