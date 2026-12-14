@@ -880,6 +880,17 @@ export async function startHarnessServer(options = {}) {
     return [...activeTurns.values()].some((turn) => turn.threadId === threadId);
   }
 
+  function statusAfterTurn(thread) {
+    if (hasActiveTurn(thread.id)) return "running";
+    if (
+      Object.values(state.permissions).some(
+        (p) => p.threadId === thread.id && p.status === "pending",
+      )
+    )
+      return "awaiting_permission";
+    return thread.remindAt !== null && thread.remindAt !== undefined ? "reminded" : "idle";
+  }
+
   function isBusy(thread) {
     return (
       ["running", "queued", "awaiting_permission"].includes(thread.status) ||
@@ -1939,18 +1950,9 @@ export async function startHarnessServer(options = {}) {
                 : `refs/anyprojects/checkpoints/${thread.id}/${turnId}-end`,
             endedAt: completedAt,
           };
-          const hasPendingForThread = Object.values(state.permissions).some(
-            (p) => p.threadId === thread.id && p.status === "pending",
-          );
           const settledThread = {
             ...currentThread,
-            status: hasActiveTurn(thread.id)
-              ? "running"
-              : hasPendingForThread
-                ? "awaiting_permission"
-                : currentThread.remindAt !== null && currentThread.remindAt !== undefined
-                  ? "reminded"
-                  : "idle",
+            status: statusAfterTurn(currentThread),
             updatedAt: completedAt,
           };
 
@@ -2082,7 +2084,7 @@ export async function startHarnessServer(options = {}) {
 
         const nextThread = {
           ...thread,
-          status: hasActiveTurn(thread.id) ? "running" : "idle",
+          status: statusAfterTurn(thread),
           updatedAt: now,
         };
         state.threads[thread.id] = nextThread;

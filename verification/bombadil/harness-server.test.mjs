@@ -125,6 +125,64 @@ test("移動元の Worker が稼働中なら未所属に戻せず、停止後に
   assert.equal((await snapshot("@chats")).threads[threadId].projectId, "@chats");
 });
 
+test("Worker の次のターンを取り消しても、前の承認が残る間はチャットを移動できない", {
+  timeout: 5000,
+}, async (t) => {
+  const options = { holdTurns: false };
+  const { command, exchange, snapshot } = await connect(t, options);
+  const { projectId, workerThreadId } = DEFAULT_FIXTURE;
+  const prompt = { type: "SendPrompt", projectId, threadId: workerThreadId, text: "調査" };
+  await exchange(
+    { t: "command", commandId: "first", payload: { ...prompt, turnId: "turn-a" } },
+    (f) =>
+      f.t === "delta" &&
+      f.ops.some(
+        (o) => o.op === "turn.upserted" && o.turn.id === "turn-a" && o.turn.status === "completed",
+      ),
+  );
+  const before = await snapshot();
+  const pending = Object.values(before.permissions).find((p) => p.turnId === "turn-a");
+  assert.equal(pending?.status, "pending");
+  assert.equal(before.threads[workerThreadId].status, "awaiting_permission");
+
+  // 以降のターンは明示的に取り消すまで自動完了させない。
+  options.holdTurns = true;
+  const threadId = "chat";
+  const move = { type: "MoveChat", threadId, destination: { kind: "unfiled" } };
+  assert.equal((await command({ type: "StartChat", threadId, text: "質問" })).t, "command.ack");
+  assert.equal((await command({ type: "CancelTurn", threadId })).t, "command.ack");
+  assert.equal((await command({ ...prompt, turnId: "turn-b" })).t, "command.ack");
+  assert.equal(
+    (await command({ type: "CancelTurn", threadId: workerThreadId, turnId: "turn-b" })).t,
+    "command.ack",
+  );
+  const after = await snapshot();
+  assert.equal(after.turns["turn-b"].status, "interrupted");
+  assert.equal(after.permissions[pending.id].status, "pending");
+  assert.equal(after.threads[workerThreadId].status, "awaiting_permission");
+  assert.equal((await command(move)).code, "THREAD_BUSY");
+  assert.equal(
+    (await command({ type: "ResolvePermission", permissionId: pending.id, decision: "approved" }))
+      .t,
+    "command.ack",
+  );
+  assert.equal((await snapshot()).threads[workerThreadId].status, "idle");
+  assert.equal((await command(move)).t, "command.ack");
+});
+
+test("承認待ちのない Worker はターンを取り消すとリマインダー待ちに戻る", {
+  timeout: 5000,
+}, async (t) => {
+  const { command, snapshot } = await connect(t, { holdTurns: true });
+  const threadId = DEFAULT_FIXTURE.seedRemindedThreadId;
+  const { remindAt } = (await snapshot()).threads[threadId];
+  assert.equal((await command({ type: "SendPrompt", threadId, text: "確認" })).t, "command.ack");
+  assert.equal((await command({ type: "CancelTurn", threadId })).t, "command.ack");
+  const thread = (await snapshot()).threads[threadId];
+  assert.equal(thread.status, "reminded");
+  assert.equal(thread.remindAt, remindAt);
+});
+
 test("未所属の購読先をプロジェクト ID に使えず、検証失敗時に副作用を残さない", {
   timeout: 5000,
 }, async (t) => {
