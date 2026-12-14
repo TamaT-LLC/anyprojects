@@ -14,8 +14,8 @@ Canonical specifications live in [`docs/README.md`](./docs/README.md) (`01-produ
 3. **Invisible Git Checkpoints**:
    - Capture filesystem state at turn boundaries using a temporary `GIT_INDEX_FILE` (`git add -A && git write-tree && git commit-tree`) into `refs/anyprojects/checkpoints/<threadId>/<turnId>`.
    - Serialize all shared `.git` mutations per repository with a `Semaphore(1)` and run `git merge-tree --write-tree` only on checkpoint pairs whose changed file sets intersect.
-4. **Role-Scoped MCP over UDS (`0600`)**:
-   - Inject MCP tools solely via the `stdio <-> Unix Domain Socket` bridge authenticated by per-thread capability env tokens (never expose unauthenticated HTTP MCP ports).
+4. **Role-Scoped MCP over UDS (`0600`) & Control Socket Isolation**:
+   - Inject MCP tools solely via the `stdio <-> Unix Domain Socket` bridge on dedicated `mcp.sock` (`0600`) authenticated by per-thread capability env tokens (never expose unauthenticated HTTP MCP ports, and keep daemon lifecycle control physically separated on `control.sock` `0600` so agent processes cannot invoke daemon drain/shutdown).
    - Both Coordinator (`spawn_worker`, `fork_arena`, `inspect_worker`, context mutations) and Workers (`finish`, `checkpoint`, `read_shared_context`, `propose_context_update`) receive role-appropriate tools.
 5. **Transport-Level Vendor Extension Sanitizer**:
    - Always route ACP stdio streams through the line filter in `@anyprojects/acp-adapters` so non-JSON banners, pre-`initialize` vendor notifications (e.g. `_x.ai/...`), and unknown `_`-prefixed JSON-RPC requests (`-32601`) never crash or hang the session.
@@ -28,8 +28,9 @@ Requires Node.js `>=24.0.0` (see `.node-version`).
 
 ```bash
 pnpm install
+pnpm --filter @anyprojects/mcp-bridge run build:shim # Build native lifeline process shim before server tests
 pnpm check              # Full quality & verification gate (lint, oxlint, typecheck, test, web build, verify)
-pnpm lint               # Biome format, lint, and import/global boundary checks
+pnpm lint               # Biome format, lint, and import/global boundary checks (CI enforces --error-on-warnings)
 pnpm lint:oxlint        # Oxlint timer & warning-comment checks for apps/web
 pnpm typecheck          # Strict TypeScript check across all packages and apps
 pnpm test               # Unit & golden conformance tests (Vitest)
@@ -45,7 +46,7 @@ pnpm probe:acp          # Live Phase 0 ACP probe against installed local agent C
 ## 4-Layer Verification Harness (`verification/`)
 
 Formal specs, theorem proofs, property-based UI exploration, and user-facing feature maps live under `verification/` (kept separate from `docs/`):
-- `verification/tla/` — Layer 2 TLA+ models (`turn-outbox-recovery`, `ws-zero-flicker-sync`) and zero-drift diagrams (`out/{chart.mmd,report.md}`).
-- `verification/lean/` — Layer 3 standalone Lean 4 proofs (`StreamSyncInvariants.lean`, `TurnContractAndSafety.lean`) and audited artifacts (`out/*/{lemmas.mmd,proof.mmd,report.md}`).
+- `verification/tla/` — Layer 2 TLA+ models (`turn-outbox-recovery`, `ws-zero-flicker-sync`, `coordinator-inbox-scheduler`) and zero-drift diagrams (`out/{chart.mmd,report.md}`).
+- `verification/lean/` — Layer 3 standalone Lean 4 proofs (`StreamSyncInvariants.lean`, `TurnContractAndSafety.lean`, `CircuitBreakerAndArena.lean`) and audited artifacts (`out/*/{lemmas.mmd,proof.mmd,report.md}`).
 - `verification/bombadil/` — Layer 4 zero-modification local stub harness & Bombadil temporal UI properties (`web.spec.ts`).
 - `verification/feature-map/` — User-facing screen & ARIA selector ledger for `apps/web`.

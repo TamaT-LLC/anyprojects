@@ -8,11 +8,12 @@ Mix and match **Claude Code**, **OpenAI Codex**, **Google Antigravity (`agy`)**,
 
 ## Why AnyProjects?
 
-- **Heterogeneous Coordinator & Worker Fleet**: Assign a frontier planner (e.g., Claude Fable) as your non-blocking **Coordinator**, delegate 2M-token repo exploration to **Grok Build**, run parallel feature implementations across **Codex** and **Claude**, and cross-review PRs with **Antigravity**.
-- **`/fork` Arena (Best-of-N Comparison)**: Branch from an identical invisible Git checkpoint ref and shared context snapshot into multiple engines simultaneously, compare diffs side-by-side, and adopt the winner.
-- **Instant `/btw` Side-Threads**: Spin off tangential fixes or questions into isolated Git worktrees via a deterministic Brief Packet without waiting on or polluting the Coordinator's main conversation.
+- **Heterogeneous Coordinator & Worker Fleet**: Assign a frontier planner as your non-blocking, read-only **Coordinator**, delegate large-context exploration to **Grok Build**, run parallel feature implementations across **Codex** and **Claude**, and cross-review PRs with **Antigravity** — with routing presets (`balanced`, `fast`, `thorough`) and cross-family independent review.
+- **`/fork` Arena & Interactive Preview Comparison**: Branch from an identical invisible Git checkpoint ref and shared context snapshot into 2–4 engines simultaneously, compare live sandboxed previews (`<hex>.localhost`), summaries, and diffs side-by-side, and adopt the winner via merge or `gh pr create`.
+- **Instant `/btw` Side-Threads & Reminders**: Spin off tangential fixes or read-only questions into isolated Git worktrees via a deterministic Brief Packet without blocking the Coordinator's main conversation, and snooze threads with wall-clock Reminders.
 - **Zero-Conflict Parallelism**: Invisible temporary-index Git checkpoint refs (`refs/anyprojects/checkpoints/<thread>/<turn>`) enable uncommitted-aware `git merge-tree` conflict detection across active workers.
-- **Event-Sourced Control Plane + Fine-Grained SolidJS UI**: Built on an Effect-TS pure orchestrator, 3-tier persistence (Durable SQLite Event Log / 500ms In-Flight Journal / Ephemeral Offset Stream), an independent `launchd` daemon with lifeline-pipe process shims, and a zero-flicker SolidJS frontend wrapped in a thin Electron shell.
+- **Event-Sourced Control Plane + Fine-Grained SolidJS UI**: Built on a strictly pure TypeScript orchestrator (`decide`/`apply`), 3-tier persistence (Durable SQLite Event Log / In-Flight Journal / Ephemeral Offset Stream), role-scoped `mcp.sock` + desktop `control.sock` (`0600`) separation, an independent `launchd` daemon (`ELECTRON_RUN_AS_NODE=1`) with native lifeline-pipe process shims, and a zero-flicker SolidJS frontend wrapped in a thin Electron shell.
+- **Tailscale Remote Supervision & Untrusted-Gated Subscriptions**: Pair remote devices with SHA-256 hashed tokens (`supervisor` read + approve/deny by default, optional `full` scope) and automate GitHub PR/CI, Slack Socket Mode, and Cron triggers behind a mandatory human approval gate for `untrusted` turns.
 
 ---
 
@@ -31,26 +32,47 @@ Mix and match **Claude Code**, **OpenAI Codex**, **Google Antigravity (`agy`)**,
 
 ```text
 packages/
-  contracts/       # Domain commands, versioned events, projections, EngineCaps, WS sync frames
-  acp-adapters/    # ACP stdio transport filter (`_` vendor extension handler), capability normalizer, Phase 0 probe harness
+  contracts/       # Domain commands, versioned events, projections, EngineCaps, routing, remote & daemon IPC
+  acp-adapters/    # ACP stdio transport filter (`_` vendor extension handler), capability normalizer, ACP probe harness
 apps/
-  server/          # Effect-TS pure orchestrator, SQLite EventSink + Journal, Git checkpoint/worktree service
-  mcp-bridge/      # Role-scoped stdio <-> Unix Domain Socket (0600) MCP bridge & native lifeline process shim
-  web/             # SolidJS + Vite + Tailwind + Kobalte zero-flicker workspace UI
-  desktop/         # Thin Electron shell (macOS-first launchd daemon management, tray, native notifications)
+  server/          # Pure TypeScript orchestrator, SQLite EventSink + Journal, Git checkpoint/worktree, WS/UDS/Tailscale/Subscriptions
+  mcp-bridge/      # Role-scoped stdio <-> Unix Domain Socket (mcp.sock 0600) MCP bridge & native lifeline process shim
+  web/             # SolidJS + Vite + Tailwind CSS v4 + Shiki + Lucide zero-flicker workspace UI
+  desktop/         # Thin Electron shell (macOS launchd daemon management, control.sock client, tray, native notifications, drain updater)
+verification/
+  tla/             # Layer 2: TLA+ & Statechart models (turn-outbox-recovery, ws-zero-flicker-sync, coordinator-inbox-scheduler)
+  lean/            # Layer 3: Standalone Lean 4 proofs (StreamSyncInvariants, TurnContractAndSafety, CircuitBreakerAndArena)
+  bombadil/        # Layer 4: Property-based Chromium UI verification harness & temporal specs
+  feature-map/     # User-facing UI behavior & ARIA selector ledger
 ```
 
-See [docs/README.md](./docs/README.md) for the complete product, data model, ACP/MCP protocol, and frontend sync specifications.
+See [docs/README.md](./docs/README.md) for the complete product, data model, ACP/MCP protocol, and frontend sync specifications (Phases 0–5 complete).
 
 ---
 
-## Quick Start (Phase 0 ACP Conformance Probe)
+## Quick Start
+
+Requires Node.js `>=24.0.0` (see `.node-version`) and `pnpm >=10`.
 
 ```bash
+# 1. Install dependencies and build the native lifeline process shim
 pnpm install
-pnpm typecheck
-pnpm test
-pnpm probe:acp
+pnpm --filter @anyprojects/mcp-bridge run build:shim
+
+# 2. Start the backend daemon (default 127.0.0.1:43120)
+pnpm --filter @anyprojects/server dev
+
+# 3. Keep the backend running and start the Web UI (Vite dev server) in a second terminal
+pnpm --filter @anyprojects/web dev
+```
+
+### Verification & Live ACP Probe
+
+```bash
+pnpm check                     # Full local quality & static/formal verification gate (Biome, Oxlint, typecheck, Vitest, web build, depgraph, TLA+, Lean 4, Bombadil typecheck)
+pnpm lint --error-on-warnings  # Match CI's strict Biome check (CI fails on warnings)
+pnpm verify:ui                 # Property-based Chromium UI exploration via Bombadil
+pnpm probe:acp                 # Live ACP capability probe against locally installed agent CLIs
 ```
 
 ---
