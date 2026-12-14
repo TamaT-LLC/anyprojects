@@ -69,7 +69,43 @@ import {
   type RawSubscriptionDedupeRow,
   type RawSubscriptionRow,
 } from "./phase5-rows.js";
-import { LIBRARY_COLUMNS, MAIN_DB_SCHEMA_SQL } from "./schema.js";
+import { LIBRARY_COLUMNS, MAIN_DB_INDEXES_SQL, MAIN_DB_SCHEMA_SQL } from "./schema.js";
+
+const MAIN_DB_SCHEMA_VERSION = 3;
+function canFastSubstringMatchJson(value: string): boolean {
+  if (value.length === 0) {
+    return false;
+  }
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    // Reject control chars (< 0x20), double-quote (0x22), and backslash (0x5c)
+    if (code < 0x20 || code === 0x22 || code === 0x5c) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function countConflictIds(raw: string): number {
+  if (raw === "[]" || raw.length <= 2) {
+    return 0;
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      return 0;
+    }
+    let count = 0;
+    for (const v of parsed) {
+      if (typeof v === "string") {
+        count += 1;
+      }
+    }
+    return count;
+  } catch {
+    return 0;
+  }
+}
 
 export interface StoredEventRow {
   readonly seq: number;
@@ -199,6 +235,8 @@ export function libraryFields(row: LibraryRow | Record<string, unknown>): {
 
 const VISIBLE_THREAD = `library_status = 'active' AND (project_id IS NULL OR project_id IN
   (SELECT id FROM projects WHERE library_status = 'active'))`;
+const VISIBLE_THREAD_TH = `th.library_status = 'active' AND (th.project_id IS NULL OR th.project_id IN
+  (SELECT id FROM projects WHERE library_status = 'active'))`;
 
 interface RawProjectRow extends LibraryRow {
   id: string;
@@ -254,6 +292,20 @@ interface RawThreadRow extends LibraryRow {
   conflict_thread_ids_json: string;
   revision: number;
   created_at: number;
+  updated_at: number;
+}
+
+interface RawThreadSummaryRow extends LibraryRow {
+  id: string;
+  project_id: string | null;
+  role: Thread["role"];
+  origin: Thread["origin"];
+  title: string;
+  preferred_engine: EngineId;
+  status: Thread["status"];
+  read_only?: number;
+  remind_at: number | null;
+  conflict_thread_ids_json: string;
   updated_at: number;
 }
 
@@ -562,13 +614,15 @@ function parseUsedFamiliesJson(raw: unknown): ModelFamily[] | null {
 
 function mapThread(row: RawThreadRow): Thread {
   let conflictThreadIds: string[] = [];
-  try {
-    const parsed: unknown = JSON.parse(row.conflict_thread_ids_json);
-    if (Array.isArray(parsed)) {
-      conflictThreadIds = parsed.filter((v): v is string => typeof v === "string");
+  if (row.conflict_thread_ids_json !== "[]" && row.conflict_thread_ids_json.length > 2) {
+    try {
+      const parsed: unknown = JSON.parse(row.conflict_thread_ids_json);
+      if (Array.isArray(parsed)) {
+        conflictThreadIds = parsed.filter((v): v is string => typeof v === "string");
+      }
+    } catch {
+      conflictThreadIds = [];
     }
-  } catch {
-    conflictThreadIds = [];
   }
   let routing: WorkerRoutingMetadata | null = null;
   if (typeof row.routing_json === "string" && row.routing_json.length > 0) {
@@ -865,18 +919,22 @@ function mapBtwChipRow(row: RawBtwChipRow): BtwChipItem {
   };
 }
 
-function ensureColumn(
+function ensureColumns(
   db: Database.Database,
   table: string,
-  column: string,
-  columnDef: string,
-): boolean {
-  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
-  if (!cols.some((c) => c.name === column)) {
-    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${columnDef}`);
-    return true;
+  columns: ReadonlyArray<readonly [string, string]>,
+): Set<string> {
+  const existing = new Set(
+    (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((c) => c.name),
+  );
+  const added = new Set<string>();
+  for (const [column, columnDef] of columns) {
+    if (!existing.has(column)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${columnDef}`);
+      added.add(column);
+    }
   }
-  return false;
+  return added;
 }
 
 export class MainDb {
@@ -885,122 +943,206 @@ export class MainDb {
   readonly hasDedicatedReader: boolean;
   readonly dbPath: string;
   private closed = false;
+  private readonly readerStmts = new Map<string, Database.Statement>();
+  private readonly writerStmts = new Map<string, Database.Statement>();
+  private readonly engineSessionSyncStmts = new Map<number, Database.Statement>();
+  private readonly txReadOrchestratorState: Database.Transaction<() => OrchestratorState>;
+  private readonly txReadSidebar: Database.Transaction<
+    (now: number) => {
+      readonly projects: Record<string, Project>;
+      readonly libraryItems: LibraryItem[];
+      readonly threadSummaries: Record<string, ProjectThreadSummary>;
+    }
+  >;
+  private readonly txReadWorkspaceSnapshot: Database.Transaction<
+    (
+      projectId: string,
+      liveInflightText?: ReadonlyMap<string, string>,
+      safeMode?: SafeModeState,
+    ) => { readonly seq: number; readonly state: WorkspaceProjectionSnapshot }
+  >;
+  private readonly txReadAllThreadSummaries: Database.Transaction<
+    () => Record<string, ProjectThreadSummary>
+  >;
+  private readonly txReadThreadSummariesByIds: Database.Transaction<
+    (uniqueIds: readonly string[]) => ProjectThreadSummary[]
+  >;
+  private readonly txReadSharedContext: Database.Transaction<
+    (projectId: string) => SharedContextState
+  >;
+  private readonly txReadSharedContextState: Database.Transaction<
+    (projectId: string) => SharedContextPromptSummary
+  >;
 
   constructor(dbPath: string) {
     this.dbPath = dbPath;
     this.writer = new Database(dbPath);
     if (dbPath !== ":memory:") {
       this.writer.pragma("journal_mode = WAL");
+      this.writer.pragma("mmap_size = 67108864");
+      this.writer.pragma("journal_size_limit = 67108864");
     }
     this.writer.pragma("synchronous = NORMAL");
     this.writer.pragma("foreign_keys = ON");
     this.writer.pragma("busy_timeout = 5000");
-    this.writer.exec(MAIN_DB_SCHEMA_SQL);
-    this.writer.transaction(() => {
-      for (const table of ["projects", "threads"]) {
-        for (const [column, type] of Object.entries(LIBRARY_COLUMNS))
-          ensureColumn(this.writer, table, column, type);
-      }
-      ensureColumn(this.writer, "project_repositories", "attached", "INTEGER NOT NULL DEFAULT 1");
-      ensureColumn(this.writer, "project_repositories", "checkout_identity", "TEXT");
-      // 旧 Worker だけを一度移行する。以降の NULL は明示的な Git なしの指定。
-      if (
-        ensureColumn(this.writer, "threads", "repo_id", "TEXT REFERENCES project_repositories(id)")
-      ) {
-        this.writer.exec(`UPDATE threads SET repo_id = COALESCE(
-          (SELECT tw.repo_id FROM thread_worktrees tw JOIN project_repositories r ON tw.repo_id = r.id
-           WHERE tw.thread_id = threads.id AND r.project_id = threads.project_id
-           ORDER BY r.is_primary DESC, r.id LIMIT 1),
-          (SELECT id FROM project_repositories WHERE project_id = threads.project_id AND is_primary = 1 LIMIT 1)
-        ) WHERE role = 'worker'`);
-      }
-      if (ensureColumn(this.writer, "threads", "requires_worktree", "INTEGER NOT NULL DEFAULT 0")) {
-        this.writer.exec(`UPDATE threads SET requires_worktree = 1
-          WHERE role = 'worker' AND repo_id IS NOT NULL AND (
-            id IN (SELECT thread_id FROM thread_worktrees)
-            OR id IN (SELECT json_extract(payload_json, '$.threadId') FROM outbox WHERE effect_type = 'CREATE_WORKTREE')
-            OR id IN (SELECT worker_thread_id FROM pending_worker_launches WHERE reason = 'untrusted_approval')
-          )`);
-      }
-      if (
-        ensureColumn(this.writer, "arenas", "repo_id", "TEXT REFERENCES project_repositories(id)")
-      ) {
-        this.writer.exec(`UPDATE arenas SET repo_id = (SELECT repo_id FROM threads
-          WHERE project_id = arenas.project_id AND arena_group_id = arenas.id AND repo_id IS NOT NULL
-          ORDER BY id LIMIT 1)`);
-      }
-    })();
-    ensureColumn(this.writer, "threads", "read_only", "INTEGER NOT NULL DEFAULT 0");
-    ensureColumn(
-      this.writer,
-      "threads",
-      "requires_detached_worktree",
-      "INTEGER NOT NULL DEFAULT 0",
-    );
-    ensureColumn(this.writer, "threads", "remind_note", "TEXT");
-    ensureColumn(this.writer, "arenas", "dedup_key", "TEXT");
-    ensureColumn(this.writer, "arenas", "context_snapshot_sha256", "TEXT");
-    ensureColumn(this.writer, "thread_worktrees", "base_remote_ref", "TEXT");
-    ensureColumn(this.writer, "pending_worker_launches", "base_remote_ref", "TEXT");
-    ensureColumn(
-      this.writer,
-      "failover_suggestions",
-      "trust_level",
-      "TEXT CHECK (trust_level IN ('trusted', 'untrusted'))",
-    );
-    ensureColumn(this.writer, "turns", "ordinal", "INTEGER");
-    ensureColumn(this.writer, "projects", "routing_preset", "TEXT NOT NULL DEFAULT 'balanced'");
-    ensureColumn(
-      this.writer,
-      "projects",
-      "require_independent_review",
-      "INTEGER NOT NULL DEFAULT 1",
-    );
-    ensureColumn(this.writer, "threads", "routing_json", "TEXT");
-    ensureColumn(this.writer, "threads", "used_families_json", "TEXT");
-    ensureColumn(this.writer, "engine_sessions", "model", "TEXT");
-    // Phase 5: untrusted approval metadata, subscription columns, persisted inbox summaries.
-    ensureColumn(
-      this.writer,
-      "permissions",
-      "trust_level",
-      "TEXT CHECK (trust_level IN ('trusted', 'untrusted'))",
-    );
-    ensureColumn(this.writer, "permissions", "origin", "TEXT");
-    ensureColumn(this.writer, "permissions", "subscription_id", "TEXT");
-    ensureColumn(this.writer, "coordinator_inbox", "summary", "TEXT");
-    ensureColumn(this.writer, "subscriptions", "name", "TEXT NOT NULL DEFAULT ''");
-    ensureColumn(
-      this.writer,
-      "subscriptions",
-      "trust_level",
-      "TEXT NOT NULL DEFAULT 'untrusted' CHECK (trust_level IN ('trusted', 'untrusted'))",
-    );
-    ensureColumn(this.writer, "subscriptions", "last_triggered_at", "INTEGER");
-    ensureColumn(this.writer, "subscriptions", "last_error", "TEXT");
-    ensureColumn(
-      this.writer,
-      "subscriptions",
-      "dedupe_accepted_count",
-      "INTEGER NOT NULL DEFAULT 0",
-    );
-    ensureColumn(this.writer, "subscriptions", "created_at", "INTEGER NOT NULL DEFAULT 0");
-    ensureColumn(
-      this.writer,
-      "subscription_trigger_dedupe",
-      "event_seq",
-      "INTEGER NOT NULL DEFAULT 0",
-    );
+    this.writer.pragma("temp_store = MEMORY");
+    this.writer.pragma("cache_size = -16000");
+
+    const currentSchemaVersion = Number(this.writer.pragma("user_version", { simple: true }) ?? 0);
+    const hasRequiredSchema =
+      currentSchemaVersion >= MAIN_DB_SCHEMA_VERSION &&
+      Number(
+        (
+          this.writer
+            .prepare(
+              `SELECT
+                 (SELECT COUNT(*) FROM pragma_table_info('projects')
+                  WHERE name IN ('library_status', 'library_changed_at', 'library_version')) +
+                 (SELECT COUNT(*) FROM pragma_table_info('threads')
+                  WHERE name IN ('library_status', 'library_changed_at', 'library_version', 'repo_id', 'requires_worktree')) +
+                 (SELECT COUNT(*) FROM pragma_table_info('project_repositories')
+                  WHERE name IN ('attached', 'checkout_identity')) +
+                 (SELECT COUNT(*) FROM pragma_table_info('arenas')
+                  WHERE name = 'repo_id') AS cnt`,
+            )
+            .get() as { cnt: number } | undefined
+        )?.cnt ?? 0,
+      ) === 11;
+    if (!hasRequiredSchema) {
+      const libraryEntries = Object.entries(LIBRARY_COLUMNS) as Array<[string, string]>;
+      this.writer.transaction(() => {
+        this.writer.exec(MAIN_DB_SCHEMA_SQL);
+        ensureColumns(this.writer, "projects", [
+          ...libraryEntries,
+          ["routing_preset", "TEXT NOT NULL DEFAULT 'balanced'"],
+          ["require_independent_review", "INTEGER NOT NULL DEFAULT 1"],
+        ]);
+        ensureColumns(this.writer, "project_repositories", [
+          ["attached", "INTEGER NOT NULL DEFAULT 1"],
+          ["checkout_identity", "TEXT"],
+        ]);
+        const addedThreadCols = ensureColumns(this.writer, "threads", [
+          ...libraryEntries,
+          ["repo_id", "TEXT REFERENCES project_repositories(id)"],
+          ["requires_worktree", "INTEGER NOT NULL DEFAULT 0"],
+          ["read_only", "INTEGER NOT NULL DEFAULT 0"],
+          ["requires_detached_worktree", "INTEGER NOT NULL DEFAULT 0"],
+          ["remind_note", "TEXT"],
+          ["routing_json", "TEXT"],
+          ["used_families_json", "TEXT"],
+        ]);
+        // 旧 Worker だけを一度移行する。以降の NULL は明示的な Git なしの指定。
+        if (addedThreadCols.has("repo_id")) {
+          this.writer.exec(`UPDATE threads SET repo_id = COALESCE(
+            (SELECT tw.repo_id FROM thread_worktrees tw JOIN project_repositories r ON tw.repo_id = r.id
+             WHERE tw.thread_id = threads.id AND r.project_id = threads.project_id
+             ORDER BY r.is_primary DESC, r.id LIMIT 1),
+            (SELECT id FROM project_repositories WHERE project_id = threads.project_id AND is_primary = 1 LIMIT 1)
+          ) WHERE role = 'worker'`);
+        }
+        if (addedThreadCols.has("requires_worktree")) {
+          this.writer.exec(`UPDATE threads SET requires_worktree = 1
+            WHERE role = 'worker' AND repo_id IS NOT NULL AND (
+              id IN (SELECT thread_id FROM thread_worktrees)
+              OR id IN (SELECT json_extract(payload_json, '$.threadId') FROM outbox WHERE effect_type = 'CREATE_WORKTREE')
+              OR id IN (SELECT worker_thread_id FROM pending_worker_launches WHERE reason = 'untrusted_approval')
+            )`);
+        }
+        const addedArenaCols = ensureColumns(this.writer, "arenas", [
+          ["repo_id", "TEXT REFERENCES project_repositories(id)"],
+          ["dedup_key", "TEXT"],
+          ["context_snapshot_sha256", "TEXT"],
+        ]);
+        if (addedArenaCols.has("repo_id")) {
+          this.writer.exec(`UPDATE arenas SET repo_id = (SELECT repo_id FROM threads
+            WHERE project_id = arenas.project_id AND arena_group_id = arenas.id AND repo_id IS NOT NULL
+            ORDER BY id LIMIT 1)`);
+        }
+        ensureColumns(this.writer, "thread_worktrees", [["base_remote_ref", "TEXT"]]);
+        ensureColumns(this.writer, "pending_worker_launches", [["base_remote_ref", "TEXT"]]);
+        ensureColumns(this.writer, "failover_suggestions", [
+          ["trust_level", "TEXT CHECK (trust_level IN ('trusted', 'untrusted'))"],
+        ]);
+        ensureColumns(this.writer, "turns", [["ordinal", "INTEGER"]]);
+        ensureColumns(this.writer, "engine_sessions", [["model", "TEXT"]]);
+        // Phase 5: untrusted approval metadata, subscription columns, persisted inbox summaries.
+        ensureColumns(this.writer, "permissions", [
+          ["trust_level", "TEXT CHECK (trust_level IN ('trusted', 'untrusted'))"],
+          ["origin", "TEXT"],
+          ["subscription_id", "TEXT"],
+        ]);
+        ensureColumns(this.writer, "coordinator_inbox", [["summary", "TEXT"]]);
+        ensureColumns(this.writer, "subscriptions", [
+          ["name", "TEXT NOT NULL DEFAULT ''"],
+          [
+            "trust_level",
+            "TEXT NOT NULL DEFAULT 'untrusted' CHECK (trust_level IN ('trusted', 'untrusted'))",
+          ],
+          ["last_triggered_at", "INTEGER"],
+          ["last_error", "TEXT"],
+          ["dedupe_accepted_count", "INTEGER NOT NULL DEFAULT 0"],
+          ["created_at", "INTEGER NOT NULL DEFAULT 0"],
+        ]);
+        ensureColumns(this.writer, "subscription_trigger_dedupe", [
+          ["event_seq", "INTEGER NOT NULL DEFAULT 0"],
+        ]);
+        this.writer.exec(MAIN_DB_INDEXES_SQL);
+        this.writer.pragma(`user_version = ${MAIN_DB_SCHEMA_VERSION}`);
+      })();
+    }
 
     if (dbPath !== ":memory:") {
       this.reader = new Database(dbPath, { readonly: true, fileMustExist: true });
       this.reader.pragma("busy_timeout = 5000");
       this.reader.pragma("query_only = ON");
+      this.reader.pragma("temp_store = MEMORY");
+      this.reader.pragma("cache_size = -16000");
+      this.reader.pragma("mmap_size = 67108864");
       this.hasDedicatedReader = true;
     } else {
       this.reader = this.writer;
       this.hasDedicatedReader = false;
     }
+
+    this.txReadOrchestratorState = this.reader.transaction(() => this.readOrchestratorStateImpl());
+    this.txReadSidebar = this.reader.transaction((now: number) => this.readSidebarImpl(now));
+    this.txReadWorkspaceSnapshot = this.reader.transaction(
+      (
+        projectId: string,
+        liveInflightText?: ReadonlyMap<string, string>,
+        safeMode?: SafeModeState,
+      ) => this.readWorkspaceSnapshotImpl(projectId, liveInflightText, safeMode),
+    );
+    this.txReadAllThreadSummaries = this.reader.transaction(() =>
+      this.readAllThreadSummariesImpl(),
+    );
+    this.txReadThreadSummariesByIds = this.reader.transaction((uniqueIds: readonly string[]) =>
+      this.readThreadSummariesByIdsImpl(uniqueIds),
+    );
+    this.txReadSharedContext = this.reader.transaction((projectId: string) =>
+      this.readSharedContextImpl(projectId),
+    );
+    this.txReadSharedContextState = this.reader.transaction((projectId: string) =>
+      this.readSharedContextStateImpl(projectId),
+    );
+  }
+
+  private prepareRead(sql: string): Database.Statement {
+    let stmt = this.readerStmts.get(sql);
+    if (!stmt) {
+      stmt = this.reader.prepare(sql);
+      this.readerStmts.set(sql, stmt);
+    }
+    return stmt;
+  }
+
+  private prepareWrite(sql: string): Database.Statement {
+    let stmt = this.writerStmts.get(sql);
+    if (!stmt) {
+      stmt = this.writer.prepare(sql);
+      this.writerStmts.set(sql, stmt);
+    }
+    return stmt;
   }
 
   getJournalMode(): string {
@@ -1013,22 +1155,20 @@ export class MainDb {
     readonly resultSeq: number;
     readonly targetKey: string | null;
   } | null {
-    const row = this.reader
-      .prepare(`SELECT command_type, result_seq FROM command_receipts WHERE command_id = ?`)
-      .get(commandId) as { command_type: string; result_seq: number } | undefined;
+    const row = this.prepareRead(
+      `SELECT command_type, result_seq FROM command_receipts WHERE command_id = ?`,
+    ).get(commandId) as { command_type: string; result_seq: number } | undefined;
     if (!row) {
       return null;
     }
     let targetKey: string | null = null;
     if (row.command_type === "FinalizeArenaAdoption") {
-      const evRow = this.reader
-        .prepare(
-          `SELECT project_id, aggregate_id, payload_json
-           FROM event_log
-           WHERE command_id = ? AND event_type = 'ArenaWinnerAdopted'
-           LIMIT 1`,
-        )
-        .get(commandId) as
+      const evRow = this.prepareRead(
+        `SELECT project_id, aggregate_id, payload_json
+         FROM event_log
+         WHERE command_id = ? AND event_type = 'ArenaWinnerAdopted'
+         LIMIT 1`,
+      ).get(commandId) as
         | { project_id: string; aggregate_id: string; payload_json: string }
         | undefined;
       if (evRow) {
@@ -1054,14 +1194,12 @@ export class MainDb {
         }
       }
     } else if (row.command_type === "DiscardArena") {
-      const evRow = this.reader
-        .prepare(
-          `SELECT project_id, aggregate_id, payload_json
-           FROM event_log
-           WHERE command_id = ? AND event_type = 'ArenaDiscarded'
-           LIMIT 1`,
-        )
-        .get(commandId) as
+      const evRow = this.prepareRead(
+        `SELECT project_id, aggregate_id, payload_json
+         FROM event_log
+         WHERE command_id = ? AND event_type = 'ArenaDiscarded'
+         LIMIT 1`,
+      ).get(commandId) as
         | { project_id: string; aggregate_id: string; payload_json: string }
         | undefined;
       if (evRow) {
@@ -1080,40 +1218,36 @@ export class MainDb {
 
   readLatestSeq(projectId?: string): number {
     if (projectId !== undefined) {
-      const row = this.reader
-        .prepare(
-          `SELECT COALESCE(MAX(seq), 0) AS max_seq
-           FROM event_log
-           WHERE project_id = ? OR event_type = 'EngineCircuitUpdated'`,
-        )
-        .get(projectId) as { max_seq: number } | undefined;
+      const row = this.prepareRead(
+        `SELECT MAX(
+           COALESCE((SELECT MAX(seq) FROM event_log WHERE project_id = ?), 0),
+           COALESCE((SELECT MAX(seq) FROM event_log WHERE event_type = 'EngineCircuitUpdated'), 0)
+         ) AS max_seq`,
+      ).get(projectId) as { max_seq: number } | undefined;
       return row?.max_seq ?? 0;
     }
-    const row = this.reader
-      .prepare(`SELECT COALESCE(MAX(seq), 0) AS max_seq FROM event_log`)
-      .get() as { max_seq: number } | undefined;
+    const row = this.prepareRead(`SELECT COALESCE(MAX(seq), 0) AS max_seq FROM event_log`).get() as
+      | { max_seq: number }
+      | undefined;
     return row?.max_seq ?? 0;
   }
 
   readLatestSeqBefore(projectId: string, beforeSeq: number): number {
-    const row = this.reader
-      .prepare(
-        `SELECT COALESCE(MAX(seq), 0) AS max_seq
-         FROM event_log
-         WHERE seq < ? AND (project_id = ? OR event_type = 'EngineCircuitUpdated')`,
-      )
-      .get(beforeSeq, projectId) as { max_seq: number } | undefined;
+    const row = this.prepareRead(
+      `SELECT MAX(
+         COALESCE((SELECT MAX(seq) FROM event_log WHERE project_id = ? AND seq < ?), 0),
+         COALESCE((SELECT MAX(seq) FROM event_log WHERE event_type = 'EngineCircuitUpdated' AND seq < ?), 0)
+       ) AS max_seq`,
+    ).get(projectId, beforeSeq, beforeSeq) as { max_seq: number } | undefined;
     return row?.max_seq ?? 0;
   }
 
   readCircuitEventSeqsInRange(afterSeq: number, upToSeq: number): number[] {
-    const rows = this.reader
-      .prepare(
-        `SELECT seq FROM event_log
-         WHERE event_type = 'EngineCircuitUpdated' AND seq > ? AND seq <= ?
-         ORDER BY seq ASC`,
-      )
-      .all(afterSeq, upToSeq) as Array<{ seq: number }>;
+    const rows = this.prepareRead(
+      `SELECT seq FROM event_log
+       WHERE event_type = 'EngineCircuitUpdated' AND seq > ? AND seq <= ?
+       ORDER BY seq ASC`,
+    ).all(afterSeq, upToSeq) as Array<{ seq: number }>;
     return rows.map((r) => r.seq);
   }
 
@@ -1123,16 +1257,14 @@ export class MainDb {
     maxSeq: number,
     repoId?: string,
   ): string | null {
-    const rows = this.reader
-      .prepare(
-        `SELECT repo_id, event_type, payload_json
-         FROM event_log
-         WHERE project_id = ? AND seq <= ?
-           AND event_type IN ('ProjectCreated', 'RepositoryAttached', 'PrimaryRepositoryChanged', 'RepositoryDetached',
-             'ThreadCreated', 'WorktreeCreated', 'TurnDispatched', 'TurnCompleted', 'TurnFailed')
-         ORDER BY seq ASC`,
-      )
-      .all(projectId, maxSeq) as Array<{
+    const rows = this.prepareRead(
+      `SELECT repo_id, event_type, payload_json
+       FROM event_log
+       WHERE project_id = ? AND seq <= ?
+         AND event_type IN ('ProjectCreated', 'RepositoryAttached', 'PrimaryRepositoryChanged', 'RepositoryDetached',
+           'ThreadCreated', 'WorktreeCreated', 'TurnDispatched', 'TurnCompleted', 'TurnFailed')
+       ORDER BY seq ASC`,
+    ).all(projectId, maxSeq) as Array<{
       repo_id: string | null;
       event_type: string;
       payload_json: string;
@@ -1140,15 +1272,12 @@ export class MainDb {
 
     // v1 の repo_id 未設定イベントには、その時点の既定を使う。
     let primaryRepoId: string | null = null;
+    const fastMatch = canFastSubstringMatchJson(threadId);
     let activeRepoId: string | null = null;
     let latestTurnCheckpoint: string | null = null;
     let latestWorktreeBaseCommit: string | null = null;
 
     for (const row of rows) {
-      const parsed = parseJsonRecord(row.payload_json);
-      if (!parsed) {
-        continue;
-      }
       if (row.event_type === "ProjectCreated") {
         primaryRepoId = row.repo_id;
         continue;
@@ -1158,6 +1287,10 @@ export class MainDb {
         row.event_type === "RepositoryDetached" ||
         row.event_type === "PrimaryRepositoryChanged"
       ) {
+        const parsed = parseJsonRecord(row.payload_json);
+        if (!parsed) {
+          continue;
+        }
         primaryRepoId =
           typeof parsed["primaryRepoId"] === "string" ? parsed["primaryRepoId"] : null;
         const reset = parsed["resetCoordinatorIds"];
@@ -1166,6 +1299,13 @@ export class MainDb {
           latestTurnCheckpoint = null;
           latestWorktreeBaseCommit = null;
         }
+        continue;
+      }
+      if (fastMatch && !row.payload_json.includes(threadId)) {
+        continue;
+      }
+      const parsed = parseJsonRecord(row.payload_json);
+      if (!parsed) {
         continue;
       }
       if (row.event_type === "ThreadCreated") {
@@ -1232,25 +1372,30 @@ export class MainDb {
   }
 
   hasThreadActivityAfterSeq(projectId: string, threadId: string, afterSeq: number): boolean {
-    const rows = this.reader
-      .prepare(
-        `SELECT aggregate_id, payload_json
-         FROM event_log
-         WHERE project_id = ? AND seq > ?
-           AND event_type IN (
-             'TurnRequested',
-             'TurnDispatched',
-             'TurnCompleted',
-             'TurnFailed',
-             'TurnInterrupted',
-             'MessageStarted',
-             'MessageCompleted'
-           )`,
-      )
-      .all(projectId, afterSeq) as Array<{ aggregate_id: string; payload_json: string }>;
-    for (const row of rows) {
+    const fastMatch = canFastSubstringMatchJson(threadId);
+    const iter = this.prepareRead(
+      `SELECT aggregate_id, payload_json
+       FROM event_log
+       WHERE project_id = ? AND seq > ?
+         AND event_type IN (
+           'TurnRequested',
+           'TurnDispatched',
+           'TurnCompleted',
+           'TurnFailed',
+           'TurnInterrupted',
+           'MessageStarted',
+           'MessageCompleted'
+         )`,
+    ).iterate(projectId, afterSeq) as IterableIterator<{
+      aggregate_id: string;
+      payload_json: string;
+    }>;
+    for (const row of iter) {
       if (row.aggregate_id === threadId) {
         return true;
+      }
+      if (fastMatch && !row.payload_json.includes(threadId)) {
+        continue;
       }
       const parsed = parseJsonRecord(row.payload_json);
       if (!parsed) {
@@ -1272,15 +1417,23 @@ export class MainDb {
   }
 
   readEventsSince(projectId: string | null, afterSeq = 0): StoredEventRow[] {
-    const rows = this.reader
-      .prepare(
-        `SELECT seq, event_id, project_id, repo_id, aggregate_kind, aggregate_id,
-                event_type, event_version, command_id, payload_json, created_at
-         FROM event_log
-         WHERE ${projectId === null ? "" : "project_id = ? AND "}seq > ?
-         ORDER BY seq ASC`,
-      )
-      .all(...(projectId === null ? [afterSeq] : [projectId, afterSeq])) as RawEventRow[];
+    const rows = (
+      projectId === null
+        ? this.prepareRead(
+            `SELECT seq, event_id, project_id, repo_id, aggregate_kind, aggregate_id,
+                    event_type, event_version, command_id, payload_json, created_at
+             FROM event_log
+             WHERE seq > ?
+             ORDER BY seq ASC`,
+          ).all(afterSeq)
+        : this.prepareRead(
+            `SELECT seq, event_id, project_id, repo_id, aggregate_kind, aggregate_id,
+                    event_type, event_version, command_id, payload_json, created_at
+             FROM event_log
+             WHERE project_id = ? AND seq > ?
+             ORDER BY seq ASC`,
+          ).all(projectId, afterSeq)
+    ) as RawEventRow[];
 
     return rows.map((row) => ({
       seq: row.seq,
@@ -1298,66 +1451,204 @@ export class MainDb {
   }
 
   readMessageBody(messageId: string): string | null {
-    const row = this.reader.prepare(`SELECT text FROM messages WHERE id = ?`).get(messageId) as
+    const row = this.prepareRead(`SELECT text FROM messages WHERE id = ?`).get(messageId) as
       | { text: string }
       | undefined;
     return row ? row.text : null;
   }
 
   readOrchestratorState(): OrchestratorState {
+    return this.txReadOrchestratorState();
+  }
+
+  private readAllSharedContexts(projectIds: readonly string[]): Record<string, SharedContextState> {
+    if (projectIds.length === 0) {
+      return {};
+    }
+    const docsByProject: Record<
+      string,
+      Partial<Record<SharedContextDocName, SharedContextDoc>>
+    > = {};
+    const entriesByProject: Record<string, SharedContextEntry[]> = {};
+    const proposalsByProject: Record<string, SharedContextProposal[]> = {};
+    const fallbackVersionByProject: Record<string, number> = {};
+
+    for (const pid of projectIds) {
+      docsByProject[pid] = {};
+      entriesByProject[pid] = [];
+      proposalsByProject[pid] = [];
+      fallbackVersionByProject[pid] = 0;
+    }
+
+    const docRows = this.prepareRead(
+      `SELECT * FROM shared_context_docs ORDER BY project_id ASC, doc_name ASC`,
+    ).all() as RawSharedContextDocRow[];
+    for (const row of docRows) {
+      const docs = docsByProject[row.project_id];
+      if (!docs) {
+        continue;
+      }
+      const docName = row.doc_name as SharedContextDocName;
+      docs[docName] = {
+        projectId: row.project_id,
+        docName,
+        version: row.version,
+        sections: parseSharedContextSections(row.sections_json),
+        updatedAt: row.updated_at,
+      };
+      if (row.version > (fallbackVersionByProject[row.project_id] ?? 0)) {
+        fallbackVersionByProject[row.project_id] = row.version;
+      }
+    }
+
+    const entryRows = this.prepareRead(
+      `SELECT * FROM shared_context_entries ORDER BY project_id ASC, version_added ASC, created_at ASC`,
+    ).all() as RawSharedContextEntryRow[];
+    for (const row of entryRows) {
+      const entries = entriesByProject[row.project_id];
+      if (!entries) {
+        continue;
+      }
+      if (row.version_added > (fallbackVersionByProject[row.project_id] ?? 0)) {
+        fallbackVersionByProject[row.project_id] = row.version_added;
+      }
+      entries.push({
+        id: row.id,
+        projectId: row.project_id,
+        docName: row.doc_name as SharedContextEntryDocName,
+        authorRole: row.author_role as SharedContextAuthorRole,
+        sourceThreadId: row.source_thread_id,
+        title: row.title,
+        body: row.body,
+        versionAdded: row.version_added,
+        createdAt: row.created_at,
+      });
+    }
+
+    const proposalRows = this.prepareRead(
+      `SELECT * FROM shared_context_proposals ORDER BY project_id ASC, created_at ASC`,
+    ).all() as RawSharedContextProposalRow[];
+    for (const row of proposalRows) {
+      const proposals = proposalsByProject[row.project_id];
+      if (!proposals) {
+        continue;
+      }
+      proposals.push({
+        id: row.id,
+        projectId: row.project_id,
+        workerThreadId: row.worker_thread_id,
+        targetDoc: row.target_doc,
+        title: row.title,
+        body: row.body,
+        status: row.status,
+        createdAt: row.created_at,
+      });
+    }
+
+    const latestCtxStmt = this.prepareRead(
+      `SELECT payload_json FROM event_log
+       WHERE seq = MAX(
+         COALESCE((SELECT MAX(seq) FROM event_log WHERE event_type = 'SharedContextDocUpdated' AND project_id = ?), -1),
+         COALESCE((SELECT MAX(seq) FROM event_log WHERE event_type = 'SharedContextEntryAppended' AND project_id = ?), -1)
+       )`,
+    );
+
+    const out: Record<string, SharedContextState> = {};
+    for (const pid of projectIds) {
+      let eventOverallVersion = 0;
+      const latestCtxEv = latestCtxStmt.get(pid, pid) as { payload_json: string } | undefined;
+      if (latestCtxEv) {
+        const parsed = parseJsonRecord(latestCtxEv.payload_json) as {
+          overallVersion?: unknown;
+        } | null;
+        if (
+          parsed &&
+          typeof parsed.overallVersion === "number" &&
+          Number.isFinite(parsed.overallVersion)
+        ) {
+          eventOverallVersion = parsed.overallVersion;
+        }
+      }
+      out[pid] = {
+        docs: docsByProject[pid] ?? {},
+        entries: entriesByProject[pid] ?? [],
+        proposals: proposalsByProject[pid] ?? [],
+        overallVersion: Math.max(fallbackVersionByProject[pid] ?? 0, eventOverallVersion),
+      };
+    }
+    return out;
+  }
+
+  private readOrchestratorStateImpl(): OrchestratorState {
     const projects: Record<string, Project> = {};
-    for (const row of this.reader.prepare(`SELECT * FROM projects`).all() as RawProjectRow[]) {
+    const projectIds: string[] = [];
+    for (const row of this.prepareRead(`SELECT * FROM projects`).all() as RawProjectRow[]) {
       const p = mapProject(row);
       projects[p.id] = p;
+      projectIds.push(p.id);
     }
 
     const repositories: Record<string, ProjectRepository> = {};
     const detachedRepositories: Record<string, ProjectRepository> = {};
-    for (const row of this.reader
-      .prepare(`SELECT * FROM project_repositories`)
-      .all() as RawRepoRow[]) {
+    for (const row of this.prepareRead(
+      `SELECT * FROM project_repositories`,
+    ).all() as RawRepoRow[]) {
       const r = mapRepo(row);
       (row.attached ? repositories : detachedRepositories)[r.id] = r;
     }
 
     const threads: Record<string, Thread> = {};
     const nextOrdinalByThread: Record<string, number> = {};
-    for (const row of this.reader.prepare(`SELECT * FROM threads`).all() as RawThreadRow[]) {
+    const coordThreadIds = new Set<string>();
+    const coordProjectIds = new Set<string>();
+    const singleCoordByProject = new Map<string, string | null>();
+    for (const row of this.prepareRead(`SELECT * FROM threads`).all() as RawThreadRow[]) {
       const t = mapThread(row);
       threads[t.id] = t;
       nextOrdinalByThread[t.id] = 0;
+      if (t.role === "coordinator") {
+        coordThreadIds.add(t.id);
+        coordProjectIds.add(t.projectId);
+        if (singleCoordByProject.has(t.projectId)) {
+          singleCoordByProject.set(t.projectId, null);
+        } else {
+          singleCoordByProject.set(t.projectId, canFastSubstringMatchJson(t.id) ? t.id : null);
+        }
+      }
     }
 
     const turns: Record<string, Turn> = {};
-    for (const row of this.reader.prepare(`SELECT * FROM turns`).all() as RawTurnRow[]) {
+    for (const row of this.prepareRead(`SELECT * FROM turns`).all() as RawTurnRow[]) {
       const turn = mapTurn(row);
       turns[turn.id] = turn;
     }
 
     const messages: Record<string, MessageItem> = {};
-    for (const row of this.reader
-      .prepare(`SELECT * FROM messages ORDER BY ordinal ASC`)
-      .all() as RawMessageRow[]) {
+    for (const row of this.prepareRead(
+      `SELECT * FROM messages ORDER BY ordinal ASC`,
+    ).all() as RawMessageRow[]) {
       const m = mapMessage(row);
       messages[m.id] = m;
       const cur = nextOrdinalByThread[m.threadId] ?? 0;
-      nextOrdinalByThread[m.threadId] = Math.max(cur, row.ordinal + 1);
+      if (row.ordinal + 1 > cur) {
+        nextOrdinalByThread[m.threadId] = row.ordinal + 1;
+      }
     }
 
     const toolCalls: Record<string, ToolCallItem> = {};
-    for (const row of this.reader
-      .prepare(`SELECT * FROM tool_calls ORDER BY ordinal ASC`)
-      .all() as RawToolCallRow[]) {
+    for (const row of this.prepareRead(
+      `SELECT * FROM tool_calls ORDER BY ordinal ASC`,
+    ).all() as RawToolCallRow[]) {
       const tc = mapToolCall(row);
       toolCalls[tc.id] = tc;
       const cur = nextOrdinalByThread[tc.threadId] ?? 0;
-      nextOrdinalByThread[tc.threadId] = Math.max(cur, row.ordinal + 1);
+      if (row.ordinal + 1 > cur) {
+        nextOrdinalByThread[tc.threadId] = row.ordinal + 1;
+      }
     }
 
     const permissions: Record<string, Permission> = {};
-    for (const row of this.reader
-      .prepare(`SELECT * FROM permissions`)
-      .all() as RawPermissionRow[]) {
+    for (const row of this.prepareRead(`SELECT * FROM permissions`).all() as RawPermissionRow[]) {
       const perm = mapPermission(row);
       permissions[perm.id] = perm;
     }
@@ -1384,19 +1675,24 @@ export class MainDb {
       tasks[task.id] = task;
     }
 
-    const sharedContextByProject: Record<string, SharedContextState> = {};
-    for (const pid of Object.keys(projects)) {
-      sharedContextByProject[pid] = this.readSharedContext(pid);
-    }
+    const sharedContextByProject = this.readAllSharedContexts(projectIds);
 
     const inboxItems: Record<string, CoordinatorInboxItem> = {};
-    for (const item of this.listAllInboxItems()) {
-      const th = threads[item.threadId];
-      inboxItems[item.id] = th ? { ...item, projectId: th.projectId } : item;
+    const inboxRows = this.prepareRead(
+      `SELECT * FROM coordinator_inbox ORDER BY created_seq ASC`,
+    ).all() as RawInboxRow[];
+    for (const row of inboxRows) {
+      const th = threads[row.thread_id];
+      inboxItems[row.id] = mapInboxRow(row, th?.projectId);
     }
 
-    const autonomous = this.readAutonomousStateMap();
-    for (const pid of Object.keys(projects)) {
+    const autonomous = this.readAutonomousStateMapWithCoords(
+      undefined,
+      coordThreadIds,
+      coordProjectIds,
+      singleCoordByProject,
+    );
+    for (const pid of projectIds) {
       if (!(pid in autonomous.turnsByProject)) {
         autonomous.turnsByProject[pid] = 0;
       }
@@ -1408,13 +1704,15 @@ export class MainDb {
     const violations = this.readViolationsMap();
 
     const btwChips: Record<string, BtwChipItem> = {};
-    for (const row of this.reader
-      .prepare(`SELECT * FROM btw_chips ORDER BY ordinal ASC`)
-      .all() as RawBtwChipRow[]) {
+    for (const row of this.prepareRead(
+      `SELECT * FROM btw_chips ORDER BY ordinal ASC`,
+    ).all() as RawBtwChipRow[]) {
       const chip = mapBtwChipRow(row);
       btwChips[chip.id] = chip;
       const cur = nextOrdinalByThread[chip.threadId] ?? 0;
-      nextOrdinalByThread[chip.threadId] = Math.max(cur, row.ordinal + 1);
+      if (row.ordinal + 1 > cur) {
+        nextOrdinalByThread[chip.threadId] = row.ordinal + 1;
+      }
     }
 
     const arenas: Record<string, ArenaGroup> = {};
@@ -1429,11 +1727,18 @@ export class MainDb {
       failoverSuggestions[suggestion.id] = suggestion;
     }
 
-    const activeTurnsByThread = new Map<string, Set<string>>();
-    const activeTurnTrustByThread = new Map<string, TrustLevel>();
     const pendingHandoverByThread: Record<string, PendingFailoverHandover> = {};
-    const handoverHistoryRows = this.reader
-      .prepare(
+    const hasFailoverEvents =
+      this.prepareRead(
+        `SELECT 1 FROM event_log
+         WHERE event_type IN ('FailoverSuggested', 'FailoverResolved')
+         LIMIT 1`,
+      ).get() !== undefined;
+
+    if (hasFailoverEvents) {
+      const activeTurnsByThread = new Map<string, Set<string>>();
+      const activeTurnTrustByThread = new Map<string, TrustLevel>();
+      const handoverHistoryRows = this.prepareRead(
         `SELECT event_type, payload_json
          FROM event_log
          WHERE event_type IN (
@@ -1447,102 +1752,103 @@ export class MainDb {
            'FailoverResolved'
          )
          ORDER BY seq ASC`,
-      )
-      .all() as Array<{ event_type: string; payload_json: string }>;
-    for (const row of handoverHistoryRows) {
-      const parsed = parseJsonRecord(row.payload_json);
-      if (!parsed) {
-        continue;
-      }
-      switch (row.event_type) {
-        case "TurnRequested": {
-          const turnObj = parsed["turn"] as
-            | { id?: unknown; threadId?: unknown; trustLevel?: unknown }
-            | undefined;
-          if (typeof turnObj?.threadId === "string" && typeof turnObj?.id === "string") {
-            let set = activeTurnsByThread.get(turnObj.threadId);
-            if (!set) {
-              set = new Set<string>();
-              activeTurnsByThread.set(turnObj.threadId, set);
-            }
-            set.add(turnObj.id);
-            const tl: TrustLevel = turnObj.trustLevel === "untrusted" ? "untrusted" : "trusted";
-            activeTurnTrustByThread.set(turnObj.threadId, tl);
-            delete pendingHandoverByThread[turnObj.threadId];
-          }
-          break;
+      ).all() as Array<{ event_type: string; payload_json: string }>;
+      for (const row of handoverHistoryRows) {
+        const parsed = parseJsonRecord(row.payload_json);
+        if (!parsed) {
+          continue;
         }
-        case "TurnCompleted":
-        case "TurnInterrupted":
-        case "TurnFailed": {
-          const tid = parsed["threadId"];
-          const turnId = parsed["turnId"];
-          if (typeof tid === "string" && typeof turnId === "string") {
-            const set = activeTurnsByThread.get(tid);
-            set?.delete(turnId);
-            if (!set || set.size === 0) {
-              activeTurnTrustByThread.delete(tid);
+        switch (row.event_type) {
+          case "TurnRequested": {
+            const turnObj = parsed["turn"] as
+              | { id?: unknown; threadId?: unknown; trustLevel?: unknown }
+              | undefined;
+            if (typeof turnObj?.threadId === "string" && typeof turnObj?.id === "string") {
+              let set = activeTurnsByThread.get(turnObj.threadId);
+              if (!set) {
+                set = new Set<string>();
+                activeTurnsByThread.set(turnObj.threadId, set);
+              }
+              set.add(turnObj.id);
+              const tl: TrustLevel = turnObj.trustLevel === "untrusted" ? "untrusted" : "trusted";
+              activeTurnTrustByThread.set(turnObj.threadId, tl);
+              delete pendingHandoverByThread[turnObj.threadId];
             }
+            break;
+          }
+          case "TurnCompleted":
+          case "TurnInterrupted":
+          case "TurnFailed": {
+            const tid = parsed["threadId"];
+            const turnId = parsed["turnId"];
+            if (typeof tid === "string" && typeof turnId === "string") {
+              const set = activeTurnsByThread.get(tid);
+              set?.delete(turnId);
+              if (!set || set.size === 0) {
+                activeTurnTrustByThread.delete(tid);
+              }
+              if (
+                row.event_type === "TurnInterrupted" &&
+                (parsed["clearPendingHandover"] === true ||
+                  parsed["reason"] === "cancelled_by_user")
+              ) {
+                delete pendingHandoverByThread[tid];
+              }
+            }
+            break;
+          }
+          case "ThreadEngineSwitched": {
+            const tid = parsed["threadId"];
+            const engine = parsed["engine"];
             if (
-              row.event_type === "TurnInterrupted" &&
-              (parsed["clearPendingHandover"] === true || parsed["reason"] === "cancelled_by_user")
+              typeof tid === "string" &&
+              typeof engine === "string" &&
+              pendingHandoverByThread[tid] &&
+              pendingHandoverByThread[tid].targetEngine !== engine
             ) {
               delete pendingHandoverByThread[tid];
             }
-          }
-          break;
-        }
-        case "ThreadEngineSwitched": {
-          const tid = parsed["threadId"];
-          const engine = parsed["engine"];
-          if (
-            typeof tid === "string" &&
-            typeof engine === "string" &&
-            pendingHandoverByThread[tid] &&
-            pendingHandoverByThread[tid].targetEngine !== engine
-          ) {
-            delete pendingHandoverByThread[tid];
-          }
-          break;
-        }
-        case "ThreadStatusChanged": {
-          const tid = parsed["threadId"];
-          const status = parsed["status"];
-          if (typeof tid === "string" && status === "archived") {
-            delete pendingHandoverByThread[tid];
-          }
-          break;
-        }
-        case "FailoverSuggested":
-        case "FailoverResolved": {
-          const sug = parsed["suggestion"] as FailoverSuggestion | undefined;
-          if (!sug || typeof sug.threadId !== "string" || typeof sug.id !== "string") {
             break;
           }
-          if (sug.status === "accepted" && sug.suggestedEngine !== null) {
-            const resolvedTrustLevel: TrustLevel =
-              sug.trustLevel === "untrusted"
-                ? "untrusted"
-                : sug.trustLevel === "trusted"
-                  ? "trusted"
-                  : activeTurnTrustByThread.get(sug.threadId) === "untrusted"
-                    ? "untrusted"
-                    : "trusted";
-            pendingHandoverByThread[sug.threadId] = {
-              suggestionId: sug.id,
-              failedEngine: sug.failedEngine,
-              targetEngine: sug.suggestedEngine,
-              reason: sug.reason,
-              isAuto: row.event_type === "FailoverSuggested",
-              trustLevel: resolvedTrustLevel,
-            };
-          } else if (
-            sug.status === "dismissed" &&
-            pendingHandoverByThread[sug.threadId]?.suggestionId === sug.id
-          ) {
-            delete pendingHandoverByThread[sug.threadId];
+          case "ThreadStatusChanged": {
+            const tid = parsed["threadId"];
+            const status = parsed["status"];
+            if (typeof tid === "string" && status === "archived") {
+              delete pendingHandoverByThread[tid];
+            }
+            break;
           }
-          break;
+          case "FailoverSuggested":
+          case "FailoverResolved": {
+            const sug = parsed["suggestion"] as FailoverSuggestion | undefined;
+            if (!sug || typeof sug.threadId !== "string" || typeof sug.id !== "string") {
+              break;
+            }
+            if (sug.status === "accepted" && sug.suggestedEngine !== null) {
+              const resolvedTrustLevel: TrustLevel =
+                sug.trustLevel === "untrusted"
+                  ? "untrusted"
+                  : sug.trustLevel === "trusted"
+                    ? "trusted"
+                    : activeTurnTrustByThread.get(sug.threadId) === "untrusted"
+                      ? "untrusted"
+                      : "trusted";
+              pendingHandoverByThread[sug.threadId] = {
+                suggestionId: sug.id,
+                failedEngine: sug.failedEngine,
+                targetEngine: sug.suggestedEngine,
+                reason: sug.reason,
+                isAuto: row.event_type === "FailoverSuggested",
+                trustLevel: resolvedTrustLevel,
+              };
+            } else if (
+              sug.status === "dismissed" &&
+              pendingHandoverByThread[sug.threadId]?.suggestionId === sug.id
+            ) {
+              delete pendingHandoverByThread[sug.threadId];
+            }
+            break;
+          }
         }
       }
     }
@@ -1579,12 +1885,16 @@ export class MainDb {
 
   /** 親が非表示なら、チャットごとの状態と期限を保ったまま親だけを一覧に出す。 */
   readSidebar(now = Date.now()) {
+    return this.txReadSidebar(now);
+  }
+
+  private readSidebarImpl(now = Date.now()) {
     const projects: Record<string, Project> = {};
     const libraryItems: LibraryItem[] = [];
     const hiddenProjects = new Set<string>();
-    for (const row of this.reader
-      .prepare("SELECT * FROM projects ORDER BY created_at ASC")
-      .all() as RawProjectRow[]) {
+    for (const row of this.prepareRead(
+      "SELECT * FROM projects ORDER BY created_at ASC",
+    ).all() as RawProjectRow[]) {
       const project = mapProject(row);
       if (project.library && isHidden(project)) {
         hiddenProjects.add(project.id);
@@ -1599,11 +1909,9 @@ export class MainDb {
         projects[project.id] = project;
       }
     }
-    for (const row of this.reader
-      .prepare(
-        "SELECT id, project_id, title, library_status, library_changed_at, library_version FROM threads WHERE role = 'chat' AND library_status <> 'active'",
-      )
-      .all() as Pick<RawThreadRow, "id" | "project_id" | "title" | keyof LibraryRow>[]) {
+    for (const row of this.prepareRead(
+      "SELECT id, project_id, title, library_status, library_changed_at, library_version FROM threads WHERE role = 'chat' AND library_status <> 'active'",
+    ).all() as Pick<RawThreadRow, "id" | "project_id" | "title" | keyof LibraryRow>[]) {
       const { library } = libraryFields(row);
       const projectId = row.project_id ?? CHAT_SCOPE;
       if (!library || hiddenProjects.has(projectId) || isTrashExpired(library, now)) continue;
@@ -1615,7 +1923,7 @@ export class MainDb {
       });
     }
     libraryItems.sort((a, b) => b.library.changedAt - a.library.changedAt);
-    return { projects, libraryItems, threadSummaries: this.readAllThreadSummaries() };
+    return { projects, libraryItems, threadSummaries: this.readAllThreadSummariesImpl() };
   }
 
   /**
@@ -1627,82 +1935,138 @@ export class MainDb {
     liveInflightText?: ReadonlyMap<string, string>,
     safeMode?: SafeModeState,
   ): { readonly seq: number; readonly state: WorkspaceProjectionSnapshot } {
-    const { projects, libraryItems, threadSummaries } = this.readSidebar();
+    return this.txReadWorkspaceSnapshot(projectId, liveInflightText, safeMode);
+  }
+
+  private readWorkspaceSnapshotImpl(
+    requestedProjectId: string,
+    liveInflightText?: ReadonlyMap<string, string>,
+    safeMode?: SafeModeState,
+  ): { readonly seq: number; readonly state: WorkspaceProjectionSnapshot } {
+    const { projects, libraryItems, threadSummaries } = this.readSidebarImpl();
+    let projectId = requestedProjectId;
     if (
       projectId &&
       projectId !== CHAT_SCOPE &&
       !Object.hasOwn(projects, projectId) &&
-      this.reader.prepare("SELECT 1 FROM projects WHERE id = ?").get(projectId)
-    )
+      this.prepareRead("SELECT 1 FROM projects WHERE id = ?").get(projectId)
+    ) {
       projectId = CHAT_SCOPE;
+    }
     const seq = this.readLatestSeq(projectId);
 
     const repositories: Record<string, ProjectRepository> = {};
     const repoRows = (
       projectId
-        ? this.reader
-            .prepare(`SELECT * FROM project_repositories WHERE attached = 1 AND project_id = ?`)
-            .all(projectId)
-        : this.reader
-            .prepare(
-              `SELECT * FROM project_repositories WHERE attached = 1 AND project_id IN (SELECT id FROM projects WHERE library_status = 'active')`,
-            )
-            .all()
+        ? this.prepareRead(
+            `SELECT * FROM project_repositories WHERE attached = 1 AND project_id = ?`,
+          ).all(projectId)
+        : this.prepareRead(
+            `SELECT * FROM project_repositories WHERE attached = 1 AND project_id IN (SELECT id FROM projects WHERE library_status = 'active')`,
+          ).all()
     ) as RawRepoRow[];
     for (const row of repoRows) {
       const r = mapRepo(row);
       repositories[r.id] = r;
     }
 
+    const threadProjectParam = projectId === CHAT_SCOPE ? null : projectId;
     const threads: Record<string, Thread> = {};
     const threadRows = (
       projectId
-        ? this.reader
-            .prepare(
-              `SELECT * FROM threads WHERE project_id IS ? AND library_status = 'active' ORDER BY created_at ASC`,
-            )
-            .all(projectId === CHAT_SCOPE ? null : projectId)
-        : this.reader
-            .prepare(`SELECT * FROM threads WHERE ${VISIBLE_THREAD} ORDER BY created_at ASC`)
-            .all()
+        ? this.prepareRead(
+            `SELECT * FROM threads WHERE project_id IS ? AND library_status = 'active' ORDER BY created_at ASC`,
+          ).all(threadProjectParam)
+        : this.prepareRead(
+            `SELECT * FROM threads WHERE ${VISIBLE_THREAD} ORDER BY created_at ASC`,
+          ).all()
     ) as RawThreadRow[];
+    const timelineEntries: Record<string, Array<{ id: string; ordinal: number }>> = {};
+    const coordThreadIds = new Set<string>();
+    let primaryCoord: Thread | undefined;
+    let threadCount = 0;
+
     for (const row of threadRows) {
       const t = mapThread(row);
       threads[t.id] = t;
+      timelineEntries[t.id] = [];
+      threadCount += 1;
+      if (t.role === "coordinator") {
+        coordThreadIds.add(t.id);
+        if (!primaryCoord) {
+          primaryCoord = t;
+        }
+      }
     }
 
-    const threadIds = Object.keys(threads);
     const turns: Record<string, Turn> = {};
     const permissions: Record<string, Permission> = {};
     const items: Record<string, TimelineItem> = {};
-    const timelineEntries: Record<string, Array<{ id: string; ordinal: number }>> = {};
+    const worktrees: Record<string, ThreadWorktreeInfo> = {};
 
-    for (const tid of threadIds) {
-      timelineEntries[tid] = [];
-    }
-
-    if (threadIds.length > 0) {
-      const placeholders = threadIds.map(() => "?").join(", ");
-
-      for (const row of this.reader
-        .prepare(`SELECT * FROM turns WHERE thread_id IN (${placeholders}) ORDER BY started_at ASC`)
-        .all(...threadIds) as RawTurnRow[]) {
+    if (threadCount > 0) {
+      const turnRows = (
+        projectId
+          ? this.prepareRead(
+              `SELECT tu.*
+               FROM turns tu
+               INNER JOIN threads th ON th.id = tu.thread_id
+               WHERE th.project_id IS ? AND th.library_status = 'active'
+               ORDER BY tu.started_at ASC`,
+            ).all(threadProjectParam)
+          : this.prepareRead(
+              `SELECT tu.*
+               FROM turns tu
+               INNER JOIN threads th ON th.id = tu.thread_id
+               WHERE ${VISIBLE_THREAD_TH}
+               ORDER BY tu.started_at ASC`,
+            ).all()
+      ) as RawTurnRow[];
+      for (const row of turnRows) {
         const turn = mapTurn(row);
         turns[turn.id] = turn;
       }
 
-      for (const row of this.reader
-        .prepare(
-          `SELECT * FROM permissions WHERE thread_id IN (${placeholders}) ORDER BY created_at ASC`,
-        )
-        .all(...threadIds) as RawPermissionRow[]) {
+      const permRows = (
+        projectId
+          ? this.prepareRead(
+              `SELECT p.*
+               FROM permissions p
+               INNER JOIN threads th ON th.id = p.thread_id
+               WHERE th.project_id IS ? AND th.library_status = 'active'
+               ORDER BY p.created_at ASC`,
+            ).all(threadProjectParam)
+          : this.prepareRead(
+              `SELECT p.*
+               FROM permissions p
+               INNER JOIN threads th ON th.id = p.thread_id
+               WHERE ${VISIBLE_THREAD_TH}
+               ORDER BY p.created_at ASC`,
+            ).all()
+      ) as RawPermissionRow[];
+      for (const row of permRows) {
         const perm = mapPermission(row);
         permissions[perm.id] = perm;
       }
 
-      for (const row of this.reader
-        .prepare(`SELECT * FROM messages WHERE thread_id IN (${placeholders}) ORDER BY ordinal ASC`)
-        .all(...threadIds) as RawMessageRow[]) {
+      const msgRows = (
+        projectId
+          ? this.prepareRead(
+              `SELECT m.*
+               FROM messages m
+               INNER JOIN threads th ON th.id = m.thread_id
+               WHERE th.project_id IS ? AND th.library_status = 'active'
+               ORDER BY m.ordinal ASC`,
+            ).all(threadProjectParam)
+          : this.prepareRead(
+              `SELECT m.*
+               FROM messages m
+               INNER JOIN threads th ON th.id = m.thread_id
+               WHERE ${VISIBLE_THREAD_TH}
+               ORDER BY m.ordinal ASC`,
+            ).all()
+      ) as RawMessageRow[];
+      for (const row of msgRows) {
         const mapped = mapMessage(row);
         const liveText =
           mapped.status === "streaming" ? liveInflightText?.get(mapped.id) : undefined;
@@ -1714,11 +2078,24 @@ export class MainDb {
         });
       }
 
-      for (const row of this.reader
-        .prepare(
-          `SELECT * FROM tool_calls WHERE thread_id IN (${placeholders}) ORDER BY ordinal ASC`,
-        )
-        .all(...threadIds) as RawToolCallRow[]) {
+      const toolCallRows = (
+        projectId
+          ? this.prepareRead(
+              `SELECT tc.*
+               FROM tool_calls tc
+               INNER JOIN threads th ON th.id = tc.thread_id
+               WHERE th.project_id IS ? AND th.library_status = 'active'
+               ORDER BY tc.ordinal ASC`,
+            ).all(threadProjectParam)
+          : this.prepareRead(
+              `SELECT tc.*
+               FROM tool_calls tc
+               INNER JOIN threads th ON th.id = tc.thread_id
+               WHERE ${VISIBLE_THREAD_TH}
+               ORDER BY tc.ordinal ASC`,
+            ).all()
+      ) as RawToolCallRow[];
+      for (const row of toolCallRows) {
         const mapped = mapToolCall(row);
         items[mapped.id] = mapped;
         timelineEntries[mapped.threadId]?.push({
@@ -1727,11 +2104,24 @@ export class MainDb {
         });
       }
 
-      for (const row of this.reader
-        .prepare(
-          `SELECT * FROM btw_chips WHERE thread_id IN (${placeholders}) ORDER BY ordinal ASC`,
-        )
-        .all(...threadIds) as RawBtwChipRow[]) {
+      const btwRows = (
+        projectId
+          ? this.prepareRead(
+              `SELECT b.*
+               FROM btw_chips b
+               INNER JOIN threads th ON th.id = b.thread_id
+               WHERE th.project_id IS ? AND th.library_status = 'active'
+               ORDER BY b.ordinal ASC`,
+            ).all(threadProjectParam)
+          : this.prepareRead(
+              `SELECT b.*
+               FROM btw_chips b
+               INNER JOIN threads th ON th.id = b.thread_id
+               WHERE ${VISIBLE_THREAD_TH}
+               ORDER BY b.ordinal ASC`,
+            ).all()
+      ) as RawBtwChipRow[];
+      for (const row of btwRows) {
         const mapped = mapBtwChipRow(row);
         items[mapped.id] = mapped;
         timelineEntries[mapped.threadId]?.push({
@@ -1739,22 +2129,47 @@ export class MainDb {
           ordinal: row.ordinal,
         });
       }
+
+      const wtRows = (
+        projectId
+          ? this.prepareRead(
+              `SELECT tw.*
+               FROM thread_worktrees tw
+               INNER JOIN threads th ON th.id = tw.thread_id
+               LEFT JOIN project_repositories pr ON pr.id = tw.repo_id
+               WHERE th.project_id IS ? AND th.library_status = 'active'
+               ORDER BY tw.thread_id ASC, COALESCE(pr.is_primary, 0) DESC, tw.repo_id ASC`,
+            ).all(threadProjectParam)
+          : this.prepareRead(
+              `SELECT tw.*
+               FROM thread_worktrees tw
+               INNER JOIN threads th ON th.id = tw.thread_id
+               LEFT JOIN project_repositories pr ON pr.id = tw.repo_id
+               WHERE ${VISIBLE_THREAD_TH}
+               ORDER BY tw.thread_id ASC, COALESCE(pr.is_primary, 0) DESC, tw.repo_id ASC`,
+            ).all()
+      ) as RawWorktreeRow[];
+      for (const row of wtRows) {
+        if (!(row.thread_id in worktrees)) {
+          worktrees[row.thread_id] = {
+            threadId: row.thread_id,
+            repoId: row.repo_id,
+            worktreePath: row.worktree_path,
+            branchName: row.branch_name,
+            baseBranch: row.base_branch,
+            ...(row.base_remote_ref ? { baseRemoteRef: row.base_remote_ref } : {}),
+            baseCommit: row.base_commit,
+          };
+        }
+      }
     }
 
     const timeline: Record<string, string[]> = {};
     for (const [tid, entries] of Object.entries(timelineEntries)) {
-      entries.sort((a, b) => a.ordinal - b.ordinal);
-      timeline[tid] = entries.map((e) => e.id);
-    }
-
-    const worktrees: Record<string, ThreadWorktreeInfo> = {};
-    if (threadIds.length > 0) {
-      const threadIdSet = new Set(threadIds);
-      for (const wt of this.listThreadWorktrees()) {
-        if (threadIdSet.has(wt.threadId) && !(wt.threadId in worktrees)) {
-          worktrees[wt.threadId] = wt;
-        }
+      if (entries.length > 1) {
+        entries.sort((a, b) => a.ordinal - b.ordinal);
       }
+      timeline[tid] = entries.map((e) => e.id);
     }
 
     const conflicts = this.readConflictsMap(projectId || undefined);
@@ -1773,15 +2188,18 @@ export class MainDb {
     }
 
     const sharedContext = projectId
-      ? this.readSharedContext(projectId)
+      ? this.readSharedContextImpl(projectId)
       : { docs: {}, entries: [], proposals: [], overallVersion: 0 };
 
-    const primaryCoord = Object.values(threads).find((t) => t.role === "coordinator");
     const inboxPendingCount = primaryCoord ? this.countPendingInboxItems(primaryCoord.id) : 0;
 
-    const autonomous = this.readAutonomousStateMap(projectId || undefined);
-    const autonomousPaused = projectId ? (autonomous.pausedByProject[projectId] ?? false) : false;
-    const autonomousTurnsSinceUser = projectId ? (autonomous.turnsByProject[projectId] ?? 0) : 0;
+    let autonomousPaused = false;
+    let autonomousTurnsSinceUser = 0;
+    if (projectId) {
+      const autonomous = this.readAutonomousStateMapWithCoords(projectId, coordThreadIds);
+      autonomousPaused = autonomous.pausedByProject[projectId] ?? false;
+      autonomousTurnsSinceUser = autonomous.turnsByProject[projectId] ?? 0;
+    }
 
     const arenas: Record<string, ArenaGroup> = {};
     for (const arena of this.listArenas(projectId || undefined)) {
@@ -1825,51 +2243,55 @@ export class MainDb {
   }
 
   private mapRawThreadSummaries(
-    rows: readonly RawThreadRow[],
+    rows: readonly RawThreadSummaryRow[],
     pendingCounts: ReadonlyMap<string, number>,
     worktreeBranches: ReadonlyMap<string, string | null>,
   ): ProjectThreadSummary[] {
     const out: ProjectThreadSummary[] = [];
     for (const row of rows) {
-      const mapped = mapThread(row);
-      const branch = worktreeBranches.get(mapped.id) ?? null;
+      const branch = worktreeBranches.get(row.id) ?? null;
       out.push({
         ...libraryFields(row),
-        id: mapped.id,
-        projectId: mapped.projectId,
-        role: mapped.role,
-        origin: mapped.origin,
-        title: mapped.title,
-        preferredEngine: mapped.preferredEngine,
-        status: mapped.status,
-        ...(mapped.readOnly ? { readOnly: true } : {}),
-        remindAt: mapped.remindAt,
+        id: row.id,
+        projectId: row.project_id ?? CHAT_SCOPE,
+        role: row.role,
+        origin: row.origin,
+        title: row.title,
+        preferredEngine: row.preferred_engine,
+        status: row.status,
+        ...(row.read_only !== undefined && row.read_only !== 0 ? { readOnly: true } : {}),
+        remindAt: row.remind_at,
         worktreeBranch: branch,
-        pendingPermissionCount: pendingCounts.get(mapped.id) ?? 0,
-        conflictCount: mapped.conflictThreadIds.length,
-        updatedAt: mapped.updatedAt,
+        pendingPermissionCount: pendingCounts.get(row.id) ?? 0,
+        conflictCount: countConflictIds(row.conflict_thread_ids_json),
+        updatedAt: row.updated_at,
       });
     }
     return out;
   }
 
   readAllThreadSummaries(): Record<string, ProjectThreadSummary> {
-    const threadRows = this.reader
-      .prepare(`SELECT * FROM threads WHERE ${VISIBLE_THREAD} ORDER BY created_at ASC`)
-      .all() as RawThreadRow[];
-    const permRows = this.reader
-      .prepare(
-        `SELECT thread_id, COUNT(*) AS cnt FROM permissions WHERE status = 'pending' GROUP BY thread_id`,
-      )
-      .all() as Array<{ thread_id: string; cnt: number }>;
-    const wtRows = this.reader
-      .prepare(
-        `SELECT tw.thread_id, tw.branch_name
-         FROM thread_worktrees tw
-         LEFT JOIN project_repositories pr ON pr.id = tw.repo_id
-         ORDER BY tw.thread_id ASC, COALESCE(pr.is_primary, 0) DESC, tw.repo_id ASC`,
-      )
-      .all() as Array<{ thread_id: string; branch_name: string | null }>;
+    return this.txReadAllThreadSummaries();
+  }
+
+  private readAllThreadSummariesImpl(): Record<string, ProjectThreadSummary> {
+    const threadRows = this.prepareRead(
+      `SELECT id, project_id, role, origin, title, preferred_engine, status,
+              read_only, remind_at, conflict_thread_ids_json, updated_at,
+              library_status, library_changed_at, library_version
+       FROM threads
+       WHERE ${VISIBLE_THREAD}
+       ORDER BY created_at ASC`,
+    ).all() as RawThreadSummaryRow[];
+    const permRows = this.prepareRead(
+      `SELECT thread_id, COUNT(*) AS cnt FROM permissions WHERE status = 'pending' GROUP BY thread_id`,
+    ).all() as Array<{ thread_id: string; cnt: number }>;
+    const wtRows = this.prepareRead(
+      `SELECT tw.thread_id, tw.branch_name
+       FROM thread_worktrees tw
+       LEFT JOIN project_repositories pr ON pr.id = tw.repo_id
+       ORDER BY tw.thread_id ASC, COALESCE(pr.is_primary, 0) DESC, tw.repo_id ASC`,
+    ).all() as Array<{ thread_id: string; branch_name: string | null }>;
     const pendingCounts = new Map<string, number>();
     for (const row of permRows) {
       pendingCounts.set(row.thread_id, row.cnt);
@@ -1895,26 +2317,65 @@ export class MainDb {
     if (uniqueIds.length === 0) {
       return [];
     }
-    const placeholders = uniqueIds.map(() => "?").join(", ");
-    const threadRows = this.reader
-      .prepare(
-        `SELECT * FROM threads WHERE id IN (${placeholders}) AND ${VISIBLE_THREAD} ORDER BY created_at ASC`,
-      )
-      .all(...uniqueIds) as RawThreadRow[];
-    const permRows = this.reader
-      .prepare(
-        `SELECT thread_id, COUNT(*) AS cnt FROM permissions WHERE thread_id IN (${placeholders}) AND status = 'pending' GROUP BY thread_id`,
-      )
-      .all(...uniqueIds) as Array<{ thread_id: string; cnt: number }>;
-    const wtRows = this.reader
-      .prepare(
+    return this.txReadThreadSummariesByIds(uniqueIds);
+  }
+
+  private readThreadSummariesByIdsImpl(uniqueIds: readonly string[]): ProjectThreadSummary[] {
+    let threadRows: RawThreadSummaryRow[];
+    let permRows: Array<{ thread_id: string; cnt: number }>;
+    let wtRows: Array<{ thread_id: string; branch_name: string | null }>;
+
+    if (uniqueIds.length === 1) {
+      const id = uniqueIds[0] as string;
+      const singleThread = this.prepareRead(
+        `SELECT id, project_id, role, origin, title, preferred_engine, status,
+                read_only, remind_at, conflict_thread_ids_json, updated_at,
+                library_status, library_changed_at, library_version
+         FROM threads
+         WHERE id = ? AND ${VISIBLE_THREAD}`,
+      ).get(id) as RawThreadSummaryRow | undefined;
+      if (!singleThread) {
+        return [];
+      }
+      threadRows = [singleThread];
+      const permRow = this.prepareRead(
+        `SELECT COUNT(*) AS cnt FROM permissions WHERE thread_id = ? AND status = 'pending'`,
+      ).get(id) as { cnt: number } | undefined;
+      permRows = permRow && permRow.cnt > 0 ? [{ thread_id: id, cnt: permRow.cnt }] : [];
+      const wtRow = this.prepareRead(
         `SELECT tw.thread_id, tw.branch_name
          FROM thread_worktrees tw
          LEFT JOIN project_repositories pr ON pr.id = tw.repo_id
-         WHERE tw.thread_id IN (${placeholders})
+         WHERE tw.thread_id = ?
+         ORDER BY COALESCE(pr.is_primary, 0) DESC, tw.repo_id ASC
+         LIMIT 1`,
+      ).get(id) as { thread_id: string; branch_name: string | null } | undefined;
+      wtRows = wtRow ? [wtRow] : [];
+    } else {
+      const idsJson = JSON.stringify(uniqueIds);
+      threadRows = this.prepareRead(
+        `SELECT id, project_id, role, origin, title, preferred_engine, status,
+                read_only, remind_at, conflict_thread_ids_json, updated_at,
+                library_status, library_changed_at, library_version
+         FROM threads
+         WHERE id IN (SELECT value FROM json_each(?)) AND ${VISIBLE_THREAD}
+         ORDER BY created_at ASC`,
+      ).all(idsJson) as RawThreadSummaryRow[];
+      permRows = this.prepareRead(
+        `SELECT thread_id, COUNT(*) AS cnt
+         FROM permissions
+         WHERE thread_id IN (SELECT value FROM json_each(?)) AND status = 'pending'
+         GROUP BY thread_id`,
+      ).all(idsJson) as Array<{ thread_id: string; cnt: number }>;
+      wtRows = this.prepareRead(
+        `SELECT tw.thread_id, tw.branch_name
+         FROM thread_worktrees tw
+         LEFT JOIN project_repositories pr ON pr.id = tw.repo_id
+         WHERE tw.thread_id IN (SELECT value FROM json_each(?))
          ORDER BY tw.thread_id ASC, COALESCE(pr.is_primary, 0) DESC, tw.repo_id ASC`,
-      )
-      .all(...uniqueIds) as Array<{ thread_id: string; branch_name: string | null }>;
+      ).all(idsJson) as Array<{ thread_id: string; branch_name: string | null }>;
+    }
+
     const pendingCounts = new Map<string, number>();
     for (const row of permRows) {
       pendingCounts.set(row.thread_id, row.cnt);
@@ -1938,21 +2399,17 @@ export class MainDb {
   ): { readonly sha256: string; readonly byteLength: number } {
     const buf = typeof content === "string" ? Buffer.from(content, "utf8") : content;
     const sha256 = createHash("sha256").update(buf).digest("hex");
-    this.writer
-      .prepare(
-        `INSERT OR IGNORE INTO blobs (sha256, byte_length, mime_type, content, created_at)
-         VALUES (?, ?, ?, ?, ?)`,
-      )
-      .run(sha256, buf.byteLength, mimeType, buf, now);
+    this.prepareWrite(
+      `INSERT OR IGNORE INTO blobs (sha256, byte_length, mime_type, content, created_at)
+       VALUES (?, ?, ?, ?, ?)`,
+    ).run(sha256, buf.byteLength, mimeType, buf, now);
     return { sha256, byteLength: buf.byteLength };
   }
 
   getBlob(sha256: string): BlobRecord | null {
-    const row = this.reader
-      .prepare(
-        `SELECT sha256, byte_length, mime_type, content, created_at FROM blobs WHERE sha256 = ?`,
-      )
-      .get(sha256) as RawBlobRow | undefined;
+    const row = this.prepareRead(
+      `SELECT sha256, byte_length, mime_type, content, created_at FROM blobs WHERE sha256 = ?`,
+    ).get(sha256) as RawBlobRow | undefined;
     if (!row) {
       return null;
     }
@@ -1960,21 +2417,19 @@ export class MainDb {
       sha256: row.sha256,
       byteLength: row.byte_length,
       mimeType: row.mime_type,
-      content: Buffer.from(row.content),
+      content: Buffer.isBuffer(row.content) ? row.content : Buffer.from(row.content),
       createdAt: row.created_at,
     };
   }
 
   listInflightTurns(): InflightTurnRecord[] {
-    const rows = this.reader
-      .prepare(
-        `SELECT turns.*, threads.project_id AS _project_id
-         FROM turns
-         INNER JOIN threads ON threads.id = turns.thread_id
-         WHERE turns.status IN ('requested', 'dispatched', 'streaming')
-         ORDER BY turns.started_at ASC`,
-      )
-      .all() as Array<RawTurnRow & { _project_id: string | null }>;
+    const rows = this.prepareRead(
+      `SELECT turns.*, threads.project_id AS _project_id
+       FROM turns
+       INNER JOIN threads ON threads.id = turns.thread_id
+       WHERE turns.status IN ('requested', 'dispatched', 'streaming')
+       ORDER BY turns.started_at ASC`,
+    ).all() as Array<RawTurnRow & { _project_id: string | null }>;
     return rows.map((row) => ({
       turn: mapTurn(row),
       projectId: row._project_id ?? CHAT_SCOPE,
@@ -1982,15 +2437,13 @@ export class MainDb {
   }
 
   listPendingPermissions(): PendingPermissionRecord[] {
-    const rows = this.reader
-      .prepare(
-        `SELECT permissions.*, threads.project_id AS _project_id
-         FROM permissions
-         INNER JOIN threads ON threads.id = permissions.thread_id
-         WHERE permissions.status = 'pending'
-         ORDER BY permissions.created_at ASC`,
-      )
-      .all() as Array<RawPermissionRow & { _project_id: string | null }>;
+    const rows = this.prepareRead(
+      `SELECT permissions.*, threads.project_id AS _project_id
+       FROM permissions
+       INNER JOIN threads ON threads.id = permissions.thread_id
+       WHERE permissions.status = 'pending'
+       ORDER BY permissions.created_at ASC`,
+    ).all() as Array<RawPermissionRow & { _project_id: string | null }>;
     return rows.map((row) => ({
       permission: mapPermission(row),
       projectId: row._project_id ?? CHAT_SCOPE,
@@ -1998,54 +2451,48 @@ export class MainDb {
   }
 
   hasPendingProjectWork(projectId: string): boolean {
-    return !!this.reader
-      .prepare(`SELECT 1 FROM pending_worker_launches WHERE project_id = ?
-      UNION ALL SELECT 1 FROM outbox WHERE project_id = ? AND status IN ('pending','processing')
-        AND effect_type IN ('CREATE_WORKTREE','REMOVE_WORKTREE','RUN_MERGE_TREE') LIMIT 1`)
-      .get(projectId, projectId);
+    return !!this.prepareRead(
+      `SELECT 1 FROM pending_worker_launches WHERE project_id = ?
+       UNION ALL SELECT 1 FROM outbox WHERE project_id = ? AND status IN ('pending','processing')
+         AND effect_type IN ('CREATE_WORKTREE','REMOVE_WORKTREE','RUN_MERGE_TREE') LIMIT 1`,
+    ).get(projectId, projectId);
   }
 
   hasPendingWorktreeChange(projectId: string, repoId: string): boolean {
     return Boolean(
-      this.reader
-        .prepare(
-          `SELECT 1 FROM outbox
-       WHERE project_id = ? AND effect_type IN ('CREATE_WORKTREE', 'REMOVE_WORKTREE')
-         AND status IN ('pending', 'processing') AND json_extract(payload_json,'$.repoId') = ?
-       LIMIT 1`,
-        )
-        .get(projectId, repoId),
+      this.prepareRead(
+        `SELECT 1 FROM outbox
+         WHERE project_id = ? AND effect_type IN ('CREATE_WORKTREE', 'REMOVE_WORKTREE')
+           AND status IN ('pending', 'processing') AND json_extract(payload_json,'$.repoId') = ?
+         LIMIT 1`,
+      ).get(projectId, repoId),
     );
   }
 
   listResumableIdempotentOutbox(): OutboxRow[] {
-    const rows = this.reader
-      .prepare(
-        `SELECT * FROM outbox
-         WHERE idempotency_class = 'idempotent'
-           AND status IN ('pending', 'processing')
-         ORDER BY created_seq ASC`,
-      )
-      .all() as RawOutboxRow[];
+    const rows = this.prepareRead(
+      `SELECT * FROM outbox
+       WHERE idempotency_class = 'idempotent'
+         AND status IN ('pending', 'processing')
+       ORDER BY created_seq ASC`,
+    ).all() as RawOutboxRow[];
     return rows.map(mapOutbox);
   }
 
   listAllOutbox(): OutboxRow[] {
-    const rows = this.reader
-      .prepare(`SELECT * FROM outbox ORDER BY created_seq ASC`)
-      .all() as RawOutboxRow[];
+    const rows = this.prepareRead(
+      `SELECT * FROM outbox ORDER BY created_seq ASC`,
+    ).all() as RawOutboxRow[];
     return rows.map(mapOutbox);
   }
 
   abandonProcessingAtMostOnceOutbox(reason: string, now = Date.now()): number {
-    const res = this.writer
-      .prepare(
-        `UPDATE outbox
-         SET status = 'abandoned', last_error = ?, updated_at = ?
-         WHERE idempotency_class = 'at-most-once'
-           AND status IN ('pending', 'processing')`,
-      )
-      .run(reason, now);
+    const res = this.prepareWrite(
+      `UPDATE outbox
+       SET status = 'abandoned', last_error = ?, updated_at = ?
+       WHERE idempotency_class = 'at-most-once'
+         AND status IN ('pending', 'processing')`,
+    ).run(reason, now);
     return res.changes;
   }
 
@@ -2055,13 +2502,11 @@ export class MainDb {
     lastError: string | null = null,
     now = Date.now(),
   ): void {
-    this.writer
-      .prepare(
-        `UPDATE outbox
-         SET status = ?, attempts = attempts + 1, last_error = ?, updated_at = ?
-         WHERE id = ?`,
-      )
-      .run(status, lastError, now, id);
+    this.prepareWrite(
+      `UPDATE outbox
+       SET status = ?, attempts = attempts + 1, last_error = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(status, lastError, now, id);
   }
 
   updateOutboxPayloadAndStatus(
@@ -2071,19 +2516,17 @@ export class MainDb {
     lastError: string | null = null,
     now = Date.now(),
   ): void {
-    this.writer
-      .prepare(
-        `UPDATE outbox
-         SET payload_json = ?, status = ?, attempts = attempts + 1, last_error = ?, updated_at = ?
-         WHERE id = ?`,
-      )
-      .run(payloadJson, status, lastError, now, id);
+    this.prepareWrite(
+      `UPDATE outbox
+       SET payload_json = ?, status = ?, attempts = attempts + 1, last_error = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(payloadJson, status, lastError, now, id);
   }
 
   listProcesses(): ProcessRow[] {
-    const rows = this.reader
-      .prepare(`SELECT * FROM processes ORDER BY recorded_at ASC`)
-      .all() as RawProcessRow[];
+    const rows = this.prepareRead(
+      `SELECT * FROM processes ORDER BY recorded_at ASC`,
+    ).all() as RawProcessRow[];
     return rows.map((row) => ({
       pid: row.pid,
       pgid: row.pgid,
@@ -2095,40 +2538,52 @@ export class MainDb {
   }
 
   recordProcess(entry: ProcessRow): void {
-    this.writer
-      .prepare(
-        `INSERT OR REPLACE INTO processes (pid, pgid, start_time, thread_id, engine, recorded_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      )
-      .run(entry.pid, entry.pgid, entry.startTime, entry.threadId, entry.engine, entry.recordedAt);
+    this.prepareWrite(
+      `INSERT OR REPLACE INTO processes (pid, pgid, start_time, thread_id, engine, recorded_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(entry.pid, entry.pgid, entry.startTime, entry.threadId, entry.engine, entry.recordedAt);
   }
 
   deleteProcess(pid: number): void {
-    this.writer.prepare(`DELETE FROM processes WHERE pid = ?`).run(pid);
+    this.prepareWrite(`DELETE FROM processes WHERE pid = ?`).run(pid);
+  }
+
+  clearProcesses(): void {
+    this.prepareWrite(`DELETE FROM processes`).run();
   }
 
   listRepositories(projectId?: string): ProjectRepository[] {
     if (projectId) {
-      const rows = this.writer
-        .prepare(`SELECT * FROM project_repositories WHERE attached = 1 AND project_id = ?`)
-        .all(projectId) as RawRepoRow[];
+      // Called inside EventSink's writer transaction to read uncommitted repository mutations.
+      const rows = this.prepareWrite(
+        `SELECT * FROM project_repositories WHERE attached = 1 AND project_id = ?`,
+      ).all(projectId) as RawRepoRow[];
       return rows.map(mapRepo);
     }
-    const rows = this.reader
-      .prepare(`SELECT * FROM project_repositories WHERE attached = 1`)
-      .all() as RawRepoRow[];
+    const rows = this.prepareRead(
+      `SELECT * FROM project_repositories WHERE attached = 1`,
+    ).all() as RawRepoRow[];
+    return rows.map(mapRepo);
+  }
+
+  /** Lists attached repositories belonging to active (non-archived, non-trashed) projects. */
+  listActiveProjectRepositories(): ProjectRepository[] {
+    const rows = this.prepareRead(
+      `SELECT r.*
+       FROM project_repositories r
+       INNER JOIN projects p ON p.id = r.project_id
+       WHERE r.attached = 1 AND p.library_status = 'active'`,
+    ).all() as RawRepoRow[];
     return rows.map(mapRepo);
   }
 
   listThreadWorktrees(): ThreadWorktreeRow[] {
-    const rows = this.reader
-      .prepare(
-        `SELECT tw.*
-         FROM thread_worktrees tw
-         LEFT JOIN project_repositories pr ON pr.id = tw.repo_id
-         ORDER BY tw.thread_id ASC, COALESCE(pr.is_primary, 0) DESC, tw.repo_id ASC`,
-      )
-      .all() as RawWorktreeRow[];
+    const rows = this.prepareRead(
+      `SELECT tw.*
+       FROM thread_worktrees tw
+       LEFT JOIN project_repositories pr ON pr.id = tw.repo_id
+       ORDER BY tw.thread_id ASC, COALESCE(pr.is_primary, 0) DESC, tw.repo_id ASC`,
+    ).all() as RawWorktreeRow[];
     return rows.map((row) => ({
       threadId: row.thread_id,
       repoId: row.repo_id,
@@ -2141,32 +2596,30 @@ export class MainDb {
   }
 
   upsertThreadWorktree(row: ThreadWorktreeRow): void {
-    this.writer
-      .prepare(
-        `INSERT OR REPLACE INTO thread_worktrees
-           (thread_id, repo_id, worktree_path, branch_name, base_branch, base_remote_ref, base_commit)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        row.threadId,
-        row.repoId,
-        row.worktreePath,
-        row.branchName,
-        row.baseBranch,
-        row.baseRemoteRef ?? null,
-        row.baseCommit,
-      );
+    this.prepareWrite(
+      `INSERT OR REPLACE INTO thread_worktrees
+         (thread_id, repo_id, worktree_path, branch_name, base_branch, base_remote_ref, base_commit)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      row.threadId,
+      row.repoId,
+      row.worktreePath,
+      row.branchName,
+      row.baseBranch,
+      row.baseRemoteRef ?? null,
+      row.baseCommit,
+    );
   }
 
   getThreadWorktree(threadId: string, repoId?: string): ThreadWorktreeRow | null {
     const row = (
       repoId !== undefined
-        ? this.reader
-            .prepare(`SELECT * FROM thread_worktrees WHERE thread_id = ? AND repo_id = ?`)
-            .get(threadId, repoId)
-        : this.reader
-            .prepare(`SELECT * FROM thread_worktrees WHERE thread_id = ? LIMIT 1`)
-            .get(threadId)
+        ? this.prepareRead(
+            `SELECT * FROM thread_worktrees WHERE thread_id = ? AND repo_id = ?`,
+          ).get(threadId, repoId)
+        : this.prepareRead(`SELECT * FROM thread_worktrees WHERE thread_id = ? LIMIT 1`).get(
+            threadId,
+          )
     ) as RawWorktreeRow | undefined;
     if (!row) {
       return null;
@@ -2183,78 +2636,69 @@ export class MainDb {
   }
 
   deleteThreadWorktree(threadId: string, repoId: string): void {
-    this.writer
-      .prepare(`DELETE FROM thread_worktrees WHERE thread_id = ? AND repo_id = ?`)
-      .run(threadId, repoId);
+    this.prepareWrite(`DELETE FROM thread_worktrees WHERE thread_id = ? AND repo_id = ?`).run(
+      threadId,
+      repoId,
+    );
   }
 
   getActiveEngineSession(threadId: string): EngineSessionRow | null {
-    const row = this.reader
-      .prepare(
-        `SELECT * FROM engine_sessions
-         WHERE thread_id = ? AND status = 'active'
-         ORDER BY generation DESC
-         LIMIT 1`,
-      )
-      .get(threadId) as RawEngineSessionRow | undefined;
+    const row = this.prepareRead(
+      `SELECT * FROM engine_sessions
+       WHERE thread_id = ? AND status = 'active'
+       ORDER BY generation DESC
+       LIMIT 1`,
+    ).get(threadId) as RawEngineSessionRow | undefined;
     return row ? mapEngineSession(row) : null;
   }
 
   getLatestEngineSession(threadId: string): EngineSessionRow | null {
-    const row = this.reader
-      .prepare(
-        `SELECT * FROM engine_sessions
-         WHERE thread_id = ?
-         ORDER BY generation DESC
-         LIMIT 1`,
-      )
-      .get(threadId) as RawEngineSessionRow | undefined;
+    const row = this.prepareRead(
+      `SELECT * FROM engine_sessions
+       WHERE thread_id = ?
+       ORDER BY generation DESC
+       LIMIT 1`,
+    ).get(threadId) as RawEngineSessionRow | undefined;
     return row ? mapEngineSession(row) : null;
   }
 
   listEngineSessions(threadId: string): EngineSessionRow[] {
-    const rows = this.reader
-      .prepare(
-        `SELECT * FROM engine_sessions
-         WHERE thread_id = ?
-         ORDER BY generation ASC`,
-      )
-      .all(threadId) as RawEngineSessionRow[];
+    const rows = this.prepareRead(
+      `SELECT * FROM engine_sessions
+       WHERE thread_id = ?
+       ORDER BY generation ASC`,
+    ).all(threadId) as RawEngineSessionRow[];
     return rows.map(mapEngineSession);
   }
 
   getNextEngineSessionGeneration(threadId: string): number {
-    const row = this.reader
-      .prepare(
-        `SELECT COALESCE(MAX(generation), 0) AS max_gen FROM engine_sessions WHERE thread_id = ?`,
-      )
-      .get(threadId) as { max_gen: number } | undefined;
+    const row = this.prepareRead(
+      `SELECT COALESCE(MAX(generation), 0) AS max_gen FROM engine_sessions WHERE thread_id = ?`,
+    ).get(threadId) as { max_gen: number } | undefined;
     return (row?.max_gen ?? 0) + 1;
   }
 
   createEngineSession(input: EngineSessionRow): EngineSessionRow {
     const model = input.model ?? null;
-    this.writer
-      .prepare(
-        `INSERT INTO engine_sessions
-           (id, thread_id, engine, model, acp_session_id, generation, synced_through_seq,
-            contract_version_injected, context_version_injected, cli_version, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        input.id,
-        input.threadId,
-        input.engine,
-        model,
-        input.acpSessionId,
-        input.generation,
-        input.syncedThroughSeq,
-        input.contractVersionInjected,
-        input.contextVersionInjected,
-        input.cliVersion,
-        input.status,
-        input.createdAt,
-      );
+    this.prepareWrite(
+      `INSERT INTO engine_sessions
+         (id, thread_id, engine, model, acp_session_id, generation, synced_through_seq,
+          contract_version_injected, context_version_injected, cli_version, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      input.id,
+      input.threadId,
+      input.engine,
+      model,
+      input.acpSessionId,
+      input.generation,
+      input.syncedThroughSeq,
+      input.contractVersionInjected,
+      input.contextVersionInjected,
+      input.cliVersion,
+      input.status,
+      input.createdAt,
+    );
     return {
       ...input,
       model,
@@ -2265,18 +2709,16 @@ export class MainDb {
     threadId: string,
     nextStatus: "superseded" | "expired" | "crashed" = "superseded",
   ): number {
-    const res = this.writer
-      .prepare(
-        `UPDATE engine_sessions
-         SET status = ?
-         WHERE thread_id = ? AND status = 'active'`,
-      )
-      .run(nextStatus, threadId);
+    const res = this.prepareWrite(
+      `UPDATE engine_sessions
+       SET status = ?
+       WHERE thread_id = ? AND status = 'active'`,
+    ).run(nextStatus, threadId);
     return res.changes;
   }
 
   updateEngineSessionStatus(id: string, status: EngineSessionStatus): void {
-    this.writer.prepare(`UPDATE engine_sessions SET status = ? WHERE id = ?`).run(status, id);
+    this.prepareWrite(`UPDATE engine_sessions SET status = ? WHERE id = ?`).run(status, id);
   }
 
   updateEngineSessionSync(
@@ -2290,59 +2732,69 @@ export class MainDb {
       readonly model?: string | null;
     },
   ): void {
-    const sets: string[] = [];
+    let mask = 0;
     const params: unknown[] = [];
     if (update.syncedThroughSeq !== undefined) {
-      sets.push("synced_through_seq = ?");
+      mask |= 1;
       params.push(update.syncedThroughSeq);
     }
     if (update.contractVersionInjected !== undefined) {
-      sets.push("contract_version_injected = ?");
+      mask |= 2;
       params.push(update.contractVersionInjected);
     }
     if (update.contextVersionInjected !== undefined) {
-      sets.push("context_version_injected = ?");
+      mask |= 4;
       params.push(update.contextVersionInjected);
     }
     if (update.acpSessionId !== undefined) {
-      sets.push("acp_session_id = ?");
+      mask |= 8;
       params.push(update.acpSessionId);
     }
     if (update.cliVersion !== undefined) {
-      sets.push("cli_version = ?");
+      mask |= 16;
       params.push(update.cliVersion);
     }
     if (update.model !== undefined) {
-      sets.push("model = ?");
+      mask |= 32;
       params.push(update.model);
     }
-    if (sets.length === 0) {
+    if (mask === 0) {
       return;
     }
+    let stmt = this.engineSessionSyncStmts.get(mask);
+    if (!stmt) {
+      const sets: string[] = [];
+      if (mask & 1) sets.push("synced_through_seq = ?");
+      if (mask & 2) sets.push("contract_version_injected = ?");
+      if (mask & 4) sets.push("context_version_injected = ?");
+      if (mask & 8) sets.push("acp_session_id = ?");
+      if (mask & 16) sets.push("cli_version = ?");
+      if (mask & 32) sets.push("model = ?");
+      stmt = this.writer.prepare(`UPDATE engine_sessions SET ${sets.join(", ")} WHERE id = ?`);
+      this.engineSessionSyncStmts.set(mask, stmt);
+    }
     params.push(id);
-    this.writer
-      .prepare(`UPDATE engine_sessions SET ${sets.join(", ")} WHERE id = ?`)
-      .run(...params);
+    stmt.run(...params);
   }
 
   countTurnsForEngineSession(engineSessionId: string): number {
-    const row = this.reader
-      .prepare(`SELECT COUNT(*) AS cnt FROM turns WHERE engine_session_id = ?`)
-      .get(engineSessionId) as { cnt: number } | undefined;
+    const row = this.prepareRead(
+      `SELECT COUNT(*) AS cnt FROM turns WHERE engine_session_id = ?`,
+    ).get(engineSessionId) as { cnt: number } | undefined;
     return row?.cnt ?? 0;
   }
 
   listMessagesForThread(threadId: string): MessageItem[] {
-    const rows = this.reader
-      .prepare(`SELECT * FROM messages WHERE thread_id = ? ORDER BY ordinal ASC`)
-      .all(threadId) as RawMessageRow[];
+    const rows = this.prepareRead(
+      `SELECT * FROM messages WHERE thread_id = ? ORDER BY ordinal ASC`,
+    ).all(threadId) as RawMessageRow[];
     return rows.map(mapMessage);
   }
 
   listToolCallsForThread(threadId: string): ToolCallItem[] {
-    const rows = this.reader
-      .prepare(`SELECT * FROM tool_calls WHERE thread_id = ? ORDER BY ordinal ASC`)
-      .all(threadId) as RawToolCallRow[];
+    const rows = this.prepareRead(
+      `SELECT * FROM tool_calls WHERE thread_id = ? ORDER BY ordinal ASC`,
+    ).all(threadId) as RawToolCallRow[];
     return rows.map(mapToolCall);
   }
 
@@ -2353,27 +2805,30 @@ export class MainDb {
   ): { readonly messages: MessageItem[]; readonly toolCalls: ToolCallItem[] } {
     const messagesById = new Map<string, { ordinal: number; item: MessageItem }>();
     const toolCallsById = new Map<string, { ordinal: number; item: ToolCallItem }>();
-    const rows = this.reader
-      .prepare(
-        `SELECT event_type, payload_json, created_at
-         FROM event_log
-         WHERE project_id = ? AND seq <= ?
-           AND event_type IN (
-             'MessageStarted',
-             'MessageCompleted',
-             'MessageInterrupted',
-             'ToolCallStarted',
-             'ToolCallCompleted'
-           )
-         ORDER BY seq ASC`,
-      )
-      .all(projectId, maxSeq) as Array<{
+    const rows = this.prepareRead(
+      `SELECT event_type, payload_json, created_at
+       FROM event_log
+       WHERE project_id = ? AND seq <= ?
+         AND event_type IN (
+           'MessageStarted',
+           'MessageCompleted',
+           'MessageInterrupted',
+           'ToolCallStarted',
+           'ToolCallCompleted'
+         )
+       ORDER BY seq ASC`,
+    ).all(projectId, maxSeq) as Array<{
       event_type: string;
       payload_json: string;
       created_at: number;
     }>;
 
+    const fastMatch = canFastSubstringMatchJson(threadId);
+
     for (const row of rows) {
+      if (fastMatch && !row.payload_json.includes(threadId)) {
+        continue;
+      }
       const parsed = parseJsonRecord(row.payload_json);
       if (!parsed) {
         continue;
@@ -2460,14 +2915,14 @@ export class MainDb {
   listTurnsForThread(threadId: string, fromMessageOrdinal = 0): Turn[] {
     const rows = (
       fromMessageOrdinal > 0
-        ? this.reader
-            .prepare(`SELECT * FROM turns WHERE thread_id=?
-          AND id IN (SELECT turn_id FROM messages WHERE thread_id=? AND ordinal>=?)
-          ORDER BY started_at ASC`)
-            .all(threadId, threadId, fromMessageOrdinal)
-        : this.reader
-            .prepare("SELECT * FROM turns WHERE thread_id = ? ORDER BY started_at ASC")
-            .all(threadId)
+        ? this.prepareRead(
+            `SELECT * FROM turns WHERE thread_id = ?
+             AND id IN (SELECT turn_id FROM messages WHERE thread_id = ? AND ordinal >= ?)
+             ORDER BY started_at ASC`,
+          ).all(threadId, threadId, fromMessageOrdinal)
+        : this.prepareRead(`SELECT * FROM turns WHERE thread_id = ? ORDER BY started_at ASC`).all(
+            threadId,
+          )
     ) as RawTurnRow[];
     return rows.map(mapTurn);
   }
@@ -2475,37 +2930,61 @@ export class MainDb {
   listTasks(projectId?: string): TaskItem[] {
     const rows = (
       projectId !== undefined
-        ? this.reader
-            .prepare(`SELECT * FROM tasks WHERE project_id = ? ORDER BY created_at ASC`)
-            .all(projectId)
-        : this.reader.prepare(`SELECT * FROM tasks ORDER BY created_at ASC`).all()
+        ? this.prepareRead(`SELECT * FROM tasks WHERE project_id = ? ORDER BY created_at ASC`).all(
+            projectId,
+          )
+        : this.prepareRead(`SELECT * FROM tasks ORDER BY created_at ASC`).all()
     ) as RawTaskRow[];
     return rows.map(mapTask);
   }
 
   getTask(taskId: string): TaskItem | null {
-    const row = this.reader.prepare(`SELECT * FROM tasks WHERE id = ?`).get(taskId) as
+    const row = this.prepareRead(`SELECT * FROM tasks WHERE id = ?`).get(taskId) as
       | RawTaskRow
       | undefined;
     return row ? mapTask(row) : null;
   }
 
   readSharedContext(projectId: string): SharedContextState {
-    const docRows = this.reader
-      .prepare(`SELECT * FROM shared_context_docs WHERE project_id = ? ORDER BY doc_name ASC`)
-      .all(projectId) as RawSharedContextDocRow[];
+    return this.txReadSharedContext(projectId);
+  }
 
-    const entryRows = this.reader
-      .prepare(
-        `SELECT * FROM shared_context_entries WHERE project_id = ? ORDER BY version_added ASC, created_at ASC`,
-      )
-      .all(projectId) as RawSharedContextEntryRow[];
+  private readLatestSharedContextEventVersion(projectId: string): number {
+    const latestCtxEv = this.prepareRead(
+      `SELECT payload_json FROM event_log
+       WHERE seq = MAX(
+         COALESCE((SELECT MAX(seq) FROM event_log WHERE event_type = 'SharedContextDocUpdated' AND project_id = ?), -1),
+         COALESCE((SELECT MAX(seq) FROM event_log WHERE event_type = 'SharedContextEntryAppended' AND project_id = ?), -1)
+       )`,
+    ).get(projectId, projectId) as { payload_json: string } | undefined;
+    if (!latestCtxEv) {
+      return 0;
+    }
+    const parsed = parseJsonRecord(latestCtxEv.payload_json) as {
+      overallVersion?: unknown;
+    } | null;
+    if (
+      parsed &&
+      typeof parsed.overallVersion === "number" &&
+      Number.isFinite(parsed.overallVersion)
+    ) {
+      return parsed.overallVersion;
+    }
+    return 0;
+  }
 
-    const proposalRows = this.reader
-      .prepare(
-        `SELECT * FROM shared_context_proposals WHERE project_id = ? ORDER BY created_at ASC`,
-      )
-      .all(projectId) as RawSharedContextProposalRow[];
+  private readSharedContextImpl(projectId: string): SharedContextState {
+    const docRows = this.prepareRead(
+      `SELECT * FROM shared_context_docs WHERE project_id = ? ORDER BY doc_name ASC`,
+    ).all(projectId) as RawSharedContextDocRow[];
+
+    const entryRows = this.prepareRead(
+      `SELECT * FROM shared_context_entries WHERE project_id = ? ORDER BY version_added ASC, created_at ASC`,
+    ).all(projectId) as RawSharedContextEntryRow[];
+
+    const proposalRows = this.prepareRead(
+      `SELECT * FROM shared_context_proposals WHERE project_id = ? ORDER BY created_at ASC`,
+    ).all(projectId) as RawSharedContextProposalRow[];
 
     const docs: Partial<Record<SharedContextDocName, SharedContextDoc>> = {};
     let fallbackVersion = 0;
@@ -2552,29 +3031,7 @@ export class MainDb {
       createdAt: row.created_at,
     }));
 
-    // Read exact latest overallVersion from event_log if present
-    let eventOverallVersion = 0;
-    const latestCtxEv = this.reader
-      .prepare(
-        `SELECT payload_json FROM event_log
-         WHERE project_id = ?
-           AND event_type IN ('SharedContextDocUpdated', 'SharedContextEntryAppended')
-         ORDER BY seq DESC
-         LIMIT 1`,
-      )
-      .get(projectId) as { payload_json: string } | undefined;
-    if (latestCtxEv) {
-      const parsed = parseJsonRecord(latestCtxEv.payload_json) as {
-        overallVersion?: unknown;
-      } | null;
-      if (
-        parsed &&
-        typeof parsed.overallVersion === "number" &&
-        Number.isFinite(parsed.overallVersion)
-      ) {
-        eventOverallVersion = parsed.overallVersion;
-      }
-    }
+    const eventOverallVersion = this.readLatestSharedContextEventVersion(projectId);
 
     return {
       docs,
@@ -2585,14 +3042,44 @@ export class MainDb {
   }
 
   readSharedContextState(projectId: string): SharedContextPromptSummary {
-    const full = this.readSharedContext(projectId);
-    const parts: string[] = [];
+    return this.txReadSharedContextState(projectId);
+  }
 
+  private readSharedContextStateImpl(projectId: string): SharedContextPromptSummary {
+    const docRows = this.prepareRead(
+      `SELECT doc_name, version, sections_json FROM shared_context_docs WHERE project_id = ?`,
+    ).all(projectId) as Array<{ doc_name: string; version: number; sections_json: string }>;
+
+    const entryRows = this.prepareRead(
+      `SELECT id, doc_name, title, body, version_added
+       FROM shared_context_entries
+       WHERE project_id = ?
+       ORDER BY version_added ASC, created_at ASC`,
+    ).all(projectId) as Array<{
+      id: string;
+      doc_name: string;
+      title: string;
+      body: string;
+      version_added: number;
+    }>;
+
+    let fallbackVersion = 0;
+    const sectionsByDoc: Partial<Record<"goal" | "architecture", SharedContextSection[]>> = {};
+    for (const row of docRows) {
+      if (row.version > fallbackVersion) {
+        fallbackVersion = row.version;
+      }
+      if (row.doc_name === "goal" || row.doc_name === "architecture") {
+        sectionsByDoc[row.doc_name] = parseSharedContextSections(row.sections_json);
+      }
+    }
+
+    const parts: string[] = [];
     for (const docName of ["goal", "architecture"] as const) {
-      const doc = full.docs[docName];
-      if (doc && doc.sections.length > 0) {
+      const sections = sectionsByDoc[docName];
+      if (sections && sections.length > 0) {
         parts.push(`### ${docName}`);
-        for (const sec of doc.sections) {
+        for (const sec of sections) {
           if (sec.heading) {
             parts.push(`#### ${sec.heading}`);
           }
@@ -2603,37 +3090,61 @@ export class MainDb {
       }
     }
 
-    const mappedEntries: SharedContextEntryRow[] = full.entries.map((e) => ({
-      id: e.id,
-      docName: e.docName,
-      title: e.title,
-      body: e.body,
-      versionAdded: e.versionAdded,
-    }));
+    const mappedEntries: SharedContextEntryRow[] = new Array(entryRows.length);
+    const decisions: SharedContextEntryRow[] = [];
+    for (let i = 0; i < entryRows.length; i += 1) {
+      const e = entryRows[i] as {
+        id: string;
+        doc_name: string;
+        title: string;
+        body: string;
+        version_added: number;
+      };
+      if (e.version_added > fallbackVersion) {
+        fallbackVersion = e.version_added;
+      }
+      const mapped: SharedContextEntryRow = {
+        id: e.id,
+        docName: e.doc_name,
+        title: e.title,
+        body: e.body,
+        versionAdded: e.version_added,
+      };
+      mappedEntries[i] = mapped;
+      if (e.doc_name === "decisions") {
+        decisions.push(mapped);
+      }
+    }
 
-    const recentDecisions = mappedEntries.filter((e) => e.docName === "decisions").slice(-10);
-    if (recentDecisions.length > 0) {
+    const recentDecisionsStart = Math.max(0, decisions.length - 10);
+    if (decisions.length > 0) {
       parts.push("### decisions");
-      for (const dec of recentDecisions) {
+      for (let i = recentDecisionsStart; i < decisions.length; i += 1) {
+        const dec = decisions[i] as SharedContextEntryRow;
         parts.push(`- ${dec.title}: ${dec.body}`);
       }
     }
 
+    const eventOverallVersion = this.readLatestSharedContextEventVersion(projectId);
+
     return {
-      version: full.overallVersion,
+      version: Math.max(fallbackVersion, eventOverallVersion),
       snapshotText: parts.length > 0 ? parts.join("\n") : null,
       entries: mappedEntries,
     };
   }
 
   readSharedContextDelta(projectId: string, sinceVersion: number): string | null {
-    const entries = this.reader
-      .prepare(
-        `SELECT * FROM shared_context_entries
-         WHERE project_id = ? AND version_added > ?
-         ORDER BY version_added ASC, created_at ASC`,
-      )
-      .all(projectId, sinceVersion) as RawSharedContextEntryRow[];
+    const entries = this.prepareRead(
+      `SELECT doc_name, version_added, title, body FROM shared_context_entries
+       WHERE project_id = ? AND version_added > ?
+       ORDER BY version_added ASC, created_at ASC`,
+    ).all(projectId, sinceVersion) as Array<{
+      doc_name: string;
+      version_added: number;
+      title: string;
+      body: string;
+    }>;
 
     if (entries.length === 0) {
       return null;
@@ -2645,9 +3156,9 @@ export class MainDb {
   }
 
   listAllInboxItems(): CoordinatorInboxItem[] {
-    const rows = this.reader
-      .prepare(`SELECT * FROM coordinator_inbox ORDER BY created_seq ASC`)
-      .all() as RawInboxRow[];
+    const rows = this.prepareRead(
+      `SELECT * FROM coordinator_inbox ORDER BY created_seq ASC`,
+    ).all() as RawInboxRow[];
     return rows.map((row) => mapInboxRow(row));
   }
 
@@ -2659,12 +3170,10 @@ export class MainDb {
   listSubscriptions(projectId?: string): SubscriptionRecord[] {
     const rows = (
       projectId !== undefined
-        ? this.reader
-            .prepare(
-              `SELECT * FROM subscriptions WHERE project_id = ? ORDER BY created_at ASC, id ASC`,
-            )
-            .all(projectId)
-        : this.reader.prepare(`SELECT * FROM subscriptions ORDER BY created_at ASC, id ASC`).all()
+        ? this.prepareRead(
+            `SELECT * FROM subscriptions WHERE project_id = ? ORDER BY created_at ASC, id ASC`,
+          ).all(projectId)
+        : this.prepareRead(`SELECT * FROM subscriptions ORDER BY created_at ASC, id ASC`).all()
     ) as RawSubscriptionRow[];
     const out: SubscriptionRecord[] = [];
     for (const row of rows) {
@@ -2677,9 +3186,9 @@ export class MainDb {
   }
 
   getSubscription(subscriptionId: string): SubscriptionRecord | null {
-    const row = this.reader
-      .prepare(`SELECT * FROM subscriptions WHERE id = ?`)
-      .get(subscriptionId) as RawSubscriptionRow | undefined;
+    const row = this.prepareRead(`SELECT * FROM subscriptions WHERE id = ?`).get(subscriptionId) as
+      | RawSubscriptionRow
+      | undefined;
     return row ? mapSubscriptionRow(row) : null;
   }
 
@@ -2695,32 +3204,30 @@ export class MainDb {
     interface DedupeRowWithCount extends RawSubscriptionDedupeRow {
       dedupe_accepted_count: number | null;
     }
-    const rows = this.reader
-      .prepare(
-        `SELECT
-           d.subscription_id,
-           d.dedupe_key,
-           d.inbox_item_id,
-           s.dedupe_accepted_count
-         FROM (
-           SELECT
-             subscription_id,
-             dedupe_key,
-             inbox_item_id,
-             event_seq,
-             triggered_at,
-             rowid,
-             ROW_NUMBER() OVER (
-               PARTITION BY subscription_id
-               ORDER BY event_seq DESC, triggered_at DESC, rowid DESC
-             ) AS rn
-           FROM subscription_trigger_dedupe
-         ) d
-         LEFT JOIN subscriptions s ON s.id = d.subscription_id
-         WHERE d.rn <= ?
-         ORDER BY d.subscription_id ASC, d.event_seq ASC, d.triggered_at ASC, d.rowid ASC`,
-      )
-      .all(MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS * 2) as DedupeRowWithCount[];
+    const rows = this.prepareRead(
+      `SELECT
+         d.subscription_id,
+         d.dedupe_key,
+         d.inbox_item_id,
+         s.dedupe_accepted_count
+       FROM (
+         SELECT
+           subscription_id,
+           dedupe_key,
+           inbox_item_id,
+           event_seq,
+           triggered_at,
+           rowid,
+           ROW_NUMBER() OVER (
+             PARTITION BY subscription_id
+             ORDER BY event_seq DESC, triggered_at DESC, rowid DESC
+           ) AS rn
+         FROM subscription_trigger_dedupe
+       ) d
+       LEFT JOIN subscriptions s ON s.id = d.subscription_id
+       WHERE d.rn <= ?
+       ORDER BY d.subscription_id ASC, d.event_seq ASC, d.triggered_at ASC, d.rowid ASC`,
+    ).all(MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS * 2) as DedupeRowWithCount[];
 
     const bySub = new Map<string, DedupeRowWithCount[]>();
     for (const row of rows) {
@@ -2772,27 +3279,25 @@ export class MainDb {
   }
 
   insertDeviceToken(row: DeviceTokenRow): void {
-    this.writer
-      .prepare(
-        `INSERT INTO device_tokens
-           (id, device_name, scope, token_hash, token_prefix, created_at, expires_at, last_used_at, revoked_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        row.id,
-        row.deviceName,
-        row.scope,
-        row.tokenHash,
-        row.tokenPrefix,
-        row.createdAt,
-        row.expiresAt,
-        row.lastUsedAt,
-        row.revokedAt,
-      );
+    this.prepareWrite(
+      `INSERT INTO device_tokens
+         (id, device_name, scope, token_hash, token_prefix, created_at, expires_at, last_used_at, revoked_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      row.id,
+      row.deviceName,
+      row.scope,
+      row.tokenHash,
+      row.tokenPrefix,
+      row.createdAt,
+      row.expiresAt,
+      row.lastUsedAt,
+      row.revokedAt,
+    );
   }
 
   getDeviceToken(id: string): DeviceTokenRow | null {
-    const row = this.writer.prepare(`SELECT * FROM device_tokens WHERE id = ?`).get(id) as
+    const row = this.prepareWrite(`SELECT * FROM device_tokens WHERE id = ?`).get(id) as
       | RawDeviceTokenRow
       | undefined;
     return row ? mapDeviceTokenRow(row) : null;
@@ -2800,69 +3305,59 @@ export class MainDb {
 
   /** Exact-match lookup by SHA-256 hex; callers re-verify with a timing-safe comparison. */
   findDeviceTokenByHash(tokenHash: string): DeviceTokenRow | null {
-    const row = this.writer
-      .prepare(`SELECT * FROM device_tokens WHERE token_hash = ?`)
-      .get(tokenHash) as RawDeviceTokenRow | undefined;
+    const row = this.prepareWrite(`SELECT * FROM device_tokens WHERE token_hash = ?`).get(
+      tokenHash,
+    ) as RawDeviceTokenRow | undefined;
     return row ? mapDeviceTokenRow(row) : null;
   }
 
   listDeviceTokens(): DeviceTokenRow[] {
-    const rows = this.writer
-      .prepare(`SELECT * FROM device_tokens ORDER BY created_at ASC, id ASC`)
-      .all() as RawDeviceTokenRow[];
+    const rows = this.prepareWrite(
+      `SELECT * FROM device_tokens ORDER BY created_at ASC, id ASC`,
+    ).all() as RawDeviceTokenRow[];
     return rows.map(mapDeviceTokenRow);
   }
 
   touchDeviceToken(id: string, lastUsedAt: number): void {
-    this.writer
-      .prepare(`UPDATE device_tokens SET last_used_at = ? WHERE id = ?`)
-      .run(lastUsedAt, id);
+    this.prepareWrite(`UPDATE device_tokens SET last_used_at = ? WHERE id = ?`).run(lastUsedAt, id);
   }
 
   revokeDeviceToken(id: string, revokedAt: number): void {
-    this.writer
-      .prepare(`UPDATE device_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?`)
-      .run(revokedAt, id);
+    this.prepareWrite(
+      `UPDATE device_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?`,
+    ).run(revokedAt, id);
   }
 
   listInboxItems(threadId: string, status?: InboxItemStatus): CoordinatorInboxItem[] {
     const rows = (
       status !== undefined
-        ? this.reader
-            .prepare(
-              `SELECT * FROM coordinator_inbox
-               WHERE thread_id = ? AND status = ?
-               ORDER BY created_seq ASC`,
-            )
-            .all(threadId, status)
-        : this.reader
-            .prepare(
-              `SELECT * FROM coordinator_inbox
-               WHERE thread_id = ?
-               ORDER BY created_seq ASC`,
-            )
-            .all(threadId)
+        ? this.prepareRead(
+            `SELECT * FROM coordinator_inbox
+             WHERE thread_id = ? AND status = ?
+             ORDER BY created_seq ASC`,
+          ).all(threadId, status)
+        : this.prepareRead(
+            `SELECT * FROM coordinator_inbox
+             WHERE thread_id = ?
+             ORDER BY created_seq ASC`,
+          ).all(threadId)
     ) as RawInboxRow[];
     return rows.map((row) => mapInboxRow(row));
   }
 
   countPendingInboxItems(threadId: string): number {
-    const row = this.reader
-      .prepare(
-        `SELECT COUNT(*) AS cnt FROM coordinator_inbox WHERE thread_id = ? AND status = 'pending'`,
-      )
-      .get(threadId) as { cnt: number } | undefined;
+    const row = this.prepareRead(
+      `SELECT COUNT(*) AS cnt FROM coordinator_inbox WHERE thread_id = ? AND status = 'pending'`,
+    ).get(threadId) as { cnt: number } | undefined;
     return row?.cnt ?? 0;
   }
 
   listPendingInboxLines(threadId: string): string[] {
-    const rows = this.reader
-      .prepare(
-        `SELECT * FROM coordinator_inbox
-         WHERE thread_id = ? AND status = 'pending'
-         ORDER BY created_seq ASC`,
-      )
-      .all(threadId) as RawInboxRow[];
+    const rows = this.prepareRead(
+      `SELECT kind, ref_id, ref_rev FROM coordinator_inbox
+       WHERE thread_id = ? AND status = 'pending'
+       ORDER BY created_seq ASC`,
+    ).all(threadId) as Array<{ kind: string; ref_id: string; ref_rev: number }>;
     return rows.map((row) => `- [${row.kind}] ref=${row.ref_id} (rev=${row.ref_rev})`);
   }
 
@@ -2870,58 +3365,187 @@ export class MainDb {
     readonly turnsByProject: Record<string, number>;
     readonly pausedByProject: Record<string, boolean>;
   } {
+    const coordThreads = new Set<string>();
+    const coordProjects = new Set<string>();
+    const singleCoordByProject = new Map<string, string | null>();
+    if (projectId !== undefined) {
+      const threadRows = this.prepareRead(
+        `SELECT id FROM threads WHERE project_id = ? AND role = 'coordinator'`,
+      ).all(projectId) as Array<{ id: string }>;
+      for (const row of threadRows) {
+        coordThreads.add(row.id);
+      }
+      const onlyCoord = threadRows.length === 1 ? threadRows[0] : undefined;
+      if (onlyCoord && canFastSubstringMatchJson(onlyCoord.id)) {
+        singleCoordByProject.set(projectId, onlyCoord.id);
+      }
+      return this.readAutonomousStateMapWithCoords(
+        projectId,
+        coordThreads,
+        undefined,
+        singleCoordByProject,
+      );
+    }
+    const threadRows = this.prepareRead(
+      `SELECT id, project_id FROM threads WHERE role = 'coordinator'`,
+    ).all() as Array<{ id: string; project_id: string }>;
+    for (const row of threadRows) {
+      coordThreads.add(row.id);
+      coordProjects.add(row.project_id);
+      if (singleCoordByProject.has(row.project_id)) {
+        singleCoordByProject.set(row.project_id, null);
+      } else {
+        singleCoordByProject.set(row.project_id, canFastSubstringMatchJson(row.id) ? row.id : null);
+      }
+    }
+    return this.readAutonomousStateMapWithCoords(
+      undefined,
+      coordThreads,
+      coordProjects,
+      singleCoordByProject,
+    );
+  }
+
+  private readAutonomousStateMapWithCoords(
+    projectId: string | undefined,
+    coordThreads: ReadonlySet<string>,
+    coordProjects?: ReadonlySet<string>,
+    singleCoordByProject?: ReadonlyMap<string, string | null>,
+  ): {
+    readonly turnsByProject: Record<string, number>;
+    readonly pausedByProject: Record<string, boolean>;
+  } {
     const turnsByProject: Record<string, number> = {};
     const pausedByProject: Record<string, boolean> = {};
 
-    const coordThreads = new Set<string>();
-    const threadRows = (
-      projectId !== undefined
-        ? this.reader
-            .prepare(`SELECT id FROM threads WHERE project_id = ? AND role = 'coordinator'`)
-            .all(projectId)
-        : this.reader.prepare(`SELECT id FROM threads WHERE role = 'coordinator'`).all()
-    ) as Array<{ id: string }>;
-    for (const row of threadRows) {
-      coordThreads.add(row.id);
+    let eventRows: Array<{ project_id: string; event_type: string; payload_json: string }>;
+    if (projectId !== undefined) {
+      eventRows = (
+        coordThreads.size > 0
+          ? this.prepareRead(
+              `SELECT project_id, event_type, payload_json FROM (
+                 SELECT seq, project_id, event_type, payload_json FROM event_log
+                 WHERE event_type = 'TurnRequested' AND project_id = ?
+                 UNION ALL
+                 SELECT seq, project_id, event_type, payload_json FROM event_log
+                 WHERE event_type = 'AutonomousLoopPaused' AND project_id = ?
+                 UNION ALL
+                 SELECT seq, project_id, event_type, payload_json FROM event_log
+                 WHERE event_type = 'AutonomousLoopResumed' AND project_id = ?
+                 UNION ALL
+                 SELECT seq, project_id, event_type, payload_json FROM event_log
+                 WHERE event_type = 'MainChatMigrated' AND project_id = ?
+               )
+               ORDER BY seq ASC`,
+            ).all(projectId, projectId, projectId, projectId)
+          : this.prepareRead(
+              `SELECT project_id, event_type, payload_json FROM (
+                 SELECT seq, project_id, event_type, payload_json FROM event_log
+                 WHERE event_type = 'AutonomousLoopPaused' AND project_id = ?
+                 UNION ALL
+                 SELECT seq, project_id, event_type, payload_json FROM event_log
+                 WHERE event_type = 'AutonomousLoopResumed' AND project_id = ?
+                 UNION ALL
+                 SELECT seq, project_id, event_type, payload_json FROM event_log
+                 WHERE event_type = 'MainChatMigrated' AND project_id = ?
+               )
+               ORDER BY seq ASC`,
+            ).all(projectId, projectId, projectId)
+      ) as Array<{ project_id: string; event_type: string; payload_json: string }>;
+    } else if (coordThreads.size > 0) {
+      eventRows = this.prepareRead(
+        `SELECT project_id, event_type, payload_json FROM (
+           SELECT seq, project_id, event_type, payload_json FROM event_log
+           WHERE event_type = 'TurnRequested'
+           UNION ALL
+           SELECT seq, project_id, event_type, payload_json FROM event_log
+           WHERE event_type = 'AutonomousLoopPaused'
+           UNION ALL
+           SELECT seq, project_id, event_type, payload_json FROM event_log
+           WHERE event_type = 'AutonomousLoopResumed'
+           UNION ALL
+           SELECT seq, project_id, event_type, payload_json FROM event_log
+           WHERE event_type = 'MainChatMigrated'
+         )
+         ORDER BY seq ASC`,
+      ).all() as Array<{
+        project_id: string;
+        event_type: string;
+        payload_json: string;
+      }>;
+    } else {
+      eventRows = this.prepareRead(
+        `SELECT project_id, event_type, payload_json FROM (
+           SELECT seq, project_id, event_type, payload_json FROM event_log
+           WHERE event_type = 'AutonomousLoopPaused'
+           UNION ALL
+           SELECT seq, project_id, event_type, payload_json FROM event_log
+           WHERE event_type = 'AutonomousLoopResumed'
+           UNION ALL
+           SELECT seq, project_id, event_type, payload_json FROM event_log
+           WHERE event_type = 'MainChatMigrated'
+         )
+         ORDER BY seq ASC`,
+      ).all() as Array<{ project_id: string; event_type: string; payload_json: string }>;
     }
 
-    const eventRows = (
-      projectId !== undefined
-        ? this.reader
-            .prepare(
-              `SELECT project_id, event_type, payload_json FROM event_log
-               WHERE project_id = ?
-                 AND event_type IN ('TurnRequested', 'AutonomousLoopPaused', 'AutonomousLoopResumed', 'MainChatMigrated')
-               ORDER BY seq ASC`,
-            )
-            .all(projectId)
-        : this.reader
-            .prepare(
-              `SELECT project_id, event_type, payload_json FROM event_log
-               WHERE event_type IN ('TurnRequested', 'AutonomousLoopPaused', 'AutonomousLoopResumed', 'MainChatMigrated')
-               ORDER BY seq ASC`,
-            )
-            .all()
-    ) as Array<{ project_id: string; event_type: string; payload_json: string }>;
+    let singleCoordFastId: string | null = null;
+    if (projectId !== undefined && coordThreads.size === 1) {
+      for (const cid of coordThreads) {
+        if (canFastSubstringMatchJson(cid)) {
+          singleCoordFastId = cid;
+        }
+      }
+    }
 
     // 旧メインも移行イベントに到達するまで管理役だった。移行前の自律回数を保持し、
     // その後の Chat への発話で Coordinator の回数をリセットしない。
+    let activeCoordThreads: ReadonlySet<string> = coordThreads;
+    let activeCoordProjects: ReadonlySet<string> | undefined = coordProjects;
+    let migratedProjects: Set<string> | null = null;
     for (const row of eventRows) {
       if (row.event_type !== "MainChatMigrated") continue;
       const threadId = parseJsonRecord(row.payload_json)?.["threadId"];
-      if (typeof threadId === "string") coordThreads.add(threadId);
+      if (typeof threadId === "string") {
+        if (activeCoordThreads === coordThreads) {
+          activeCoordThreads = new Set(coordThreads);
+        }
+        (activeCoordThreads as Set<string>).add(threadId);
+        if (!migratedProjects) {
+          migratedProjects = new Set();
+        }
+        migratedProjects.add(row.project_id);
+        if (activeCoordProjects && !activeCoordProjects.has(row.project_id)) {
+          if (activeCoordProjects === coordProjects) {
+            activeCoordProjects = new Set(coordProjects);
+          }
+          (activeCoordProjects as Set<string>).add(row.project_id);
+        }
+      }
     }
     for (const row of eventRows) {
-      const parsed = parseJsonRecord(row.payload_json);
-      if (!parsed) {
-        continue;
-      }
       if (row.event_type === "MainChatMigrated") {
-        const threadId = parsed["threadId"];
-        if (typeof threadId === "string") coordThreads.delete(threadId);
+        const parsed = parseJsonRecord(row.payload_json);
+        const threadId = parsed?.["threadId"];
+        if (typeof threadId === "string" && activeCoordThreads !== coordThreads) {
+          (activeCoordThreads as Set<string>).delete(threadId);
+        }
       } else if (row.event_type === "TurnRequested") {
+        if (activeCoordProjects && !activeCoordProjects.has(row.project_id)) {
+          continue;
+        }
+        const fastId = migratedProjects?.has(row.project_id)
+          ? null
+          : (singleCoordFastId ?? singleCoordByProject?.get(row.project_id) ?? null);
+        if (fastId !== null && !row.payload_json.includes(fastId)) {
+          continue;
+        }
+        const parsed = parseJsonRecord(row.payload_json);
+        if (!parsed) {
+          continue;
+        }
         const turn = parsed["turn"] as { threadId?: string; triggerKind?: string } | undefined;
-        if (turn?.threadId && coordThreads.has(turn.threadId)) {
+        if (turn?.threadId && activeCoordThreads.has(turn.threadId)) {
           if (turn.triggerKind === "user") {
             turnsByProject[row.project_id] = 0;
           } else if (turn.triggerKind === "inbox" || turn.triggerKind === "subscription") {
@@ -2929,11 +3553,19 @@ export class MainDb {
           }
         }
       } else if (row.event_type === "AutonomousLoopPaused") {
+        const parsed = parseJsonRecord(row.payload_json);
+        if (!parsed) {
+          continue;
+        }
         pausedByProject[row.project_id] = true;
         if (typeof parsed["consecutiveTurns"] === "number") {
           turnsByProject[row.project_id] = parsed["consecutiveTurns"];
         }
       } else if (row.event_type === "AutonomousLoopResumed") {
+        const parsed = parseJsonRecord(row.payload_json);
+        if (!parsed) {
+          continue;
+        }
         pausedByProject[row.project_id] = false;
         if (typeof parsed["consecutiveTurns"] === "number") {
           turnsByProject[row.project_id] = parsed["consecutiveTurns"];
@@ -2947,20 +3579,16 @@ export class MainDb {
   readViolationsMap(projectId?: string): Record<string, CoordinatorViolation[]> {
     const rows = (
       projectId !== undefined
-        ? this.reader
-            .prepare(
-              `SELECT project_id, payload_json FROM event_log
-               WHERE project_id = ? AND event_type = 'CoordinatorViolationRecorded'
-               ORDER BY seq ASC`,
-            )
-            .all(projectId)
-        : this.reader
-            .prepare(
-              `SELECT project_id, payload_json FROM event_log
-               WHERE event_type = 'CoordinatorViolationRecorded'
-               ORDER BY seq ASC`,
-            )
-            .all()
+        ? this.prepareRead(
+            `SELECT project_id, payload_json FROM event_log
+             WHERE project_id = ? AND event_type = 'CoordinatorViolationRecorded'
+             ORDER BY seq ASC`,
+          ).all(projectId)
+        : this.prepareRead(
+            `SELECT project_id, payload_json FROM event_log
+             WHERE event_type = 'CoordinatorViolationRecorded'
+             ORDER BY seq ASC`,
+          ).all()
     ) as Array<{ project_id: string; payload_json: string }>;
 
     const map: Record<string, CoordinatorViolation[]> = {};
@@ -2980,20 +3608,16 @@ export class MainDb {
   readConflictsMap(projectId?: string): Record<string, ThreadConflictInfo[]> {
     const rows = (
       projectId !== undefined
-        ? this.reader
-            .prepare(
-              `SELECT payload_json FROM event_log
-               WHERE project_id = ? AND event_type = 'ConflictsUpdated'
-               ORDER BY seq ASC`,
-            )
-            .all(projectId)
-        : this.reader
-            .prepare(
-              `SELECT payload_json FROM event_log
-               WHERE event_type = 'ConflictsUpdated'
-               ORDER BY seq ASC`,
-            )
-            .all()
+        ? this.prepareRead(
+            `SELECT payload_json FROM event_log
+             WHERE project_id = ? AND event_type = 'ConflictsUpdated'
+             ORDER BY seq ASC`,
+          ).all(projectId)
+        : this.prepareRead(
+            `SELECT payload_json FROM event_log
+             WHERE event_type = 'ConflictsUpdated'
+             ORDER BY seq ASC`,
+          ).all()
     ) as Array<{ payload_json: string }>;
 
     const map: Record<string, ThreadConflictInfo[]> = {};
@@ -3012,32 +3636,38 @@ export class MainDb {
   readPullRequestsMap(projectId?: string): Record<string, PullRequestInfo[]> {
     const rows = (
       projectId !== undefined
-        ? this.reader
-            .prepare(
-              `SELECT payload_json FROM event_log
-               WHERE project_id = ? AND event_type = 'PullRequestCreated'
-               ORDER BY seq ASC`,
-            )
-            .all(projectId)
-        : this.reader
-            .prepare(
-              `SELECT payload_json FROM event_log
-               WHERE event_type = 'PullRequestCreated'
-               ORDER BY seq ASC`,
-            )
-            .all()
+        ? this.prepareRead(
+            `SELECT payload_json FROM event_log
+             WHERE project_id = ? AND event_type = 'PullRequestCreated'
+             ORDER BY seq ASC`,
+          ).all(projectId)
+        : this.prepareRead(
+            `SELECT payload_json FROM event_log
+             WHERE event_type = 'PullRequestCreated'
+             ORDER BY seq ASC`,
+          ).all()
     ) as Array<{ payload_json: string }>;
 
-    const map: Record<string, PullRequestInfo[]> = {};
+    if (rows.length === 0) {
+      return {};
+    }
+    const byThread = new Map<string, Map<string, PullRequestInfo>>();
     for (const row of rows) {
       const parsed = parseJsonRecord(row.payload_json) as { pr?: PullRequestInfo } | null;
       const pr = parsed?.pr;
       if (pr && typeof pr.threadId === "string" && typeof pr.prUrl === "string") {
-        const existing = map[pr.threadId] ?? [];
-        const filtered = existing.filter((item) => item.prUrl !== pr.prUrl);
-        filtered.push(pr);
-        map[pr.threadId] = filtered;
+        let prMap = byThread.get(pr.threadId);
+        if (!prMap) {
+          prMap = new Map<string, PullRequestInfo>();
+          byThread.set(pr.threadId, prMap);
+        }
+        prMap.delete(pr.prUrl);
+        prMap.set(pr.prUrl, pr);
       }
+    }
+    const map: Record<string, PullRequestInfo[]> = {};
+    for (const [threadId, prMap] of byThread) {
+      map[threadId] = Array.from(prMap.values());
     }
     return map;
   }
@@ -3045,18 +3675,16 @@ export class MainDb {
   listArenas(projectId?: string): ArenaGroup[] {
     const rows = (
       projectId !== undefined
-        ? this.reader
-            .prepare(`SELECT * FROM arenas WHERE project_id = ? ORDER BY created_at ASC`)
-            .all(projectId)
-        : this.reader.prepare(`SELECT * FROM arenas ORDER BY created_at ASC`).all()
+        ? this.prepareRead(`SELECT * FROM arenas WHERE project_id = ? ORDER BY created_at ASC`).all(
+            projectId,
+          )
+        : this.prepareRead(`SELECT * FROM arenas ORDER BY created_at ASC`).all()
     ) as RawArenaRow[];
     return rows.map(mapArenaRow);
   }
 
   readEngineCircuits(): Partial<Record<EngineId, EngineCircuitStatus>> {
-    const rows = this.reader
-      .prepare(`SELECT * FROM engine_circuits`)
-      .all() as RawEngineCircuitRow[];
+    const rows = this.prepareRead(`SELECT * FROM engine_circuits`).all() as RawEngineCircuitRow[];
     const out: Partial<Record<EngineId, EngineCircuitStatus>> = {};
     for (const row of rows) {
       const mapped = mapEngineCircuitRow(row);
@@ -3068,12 +3696,10 @@ export class MainDb {
   listFailoverSuggestions(projectId?: string): FailoverSuggestion[] {
     const rows = (
       projectId !== undefined
-        ? this.reader
-            .prepare(
-              `SELECT * FROM failover_suggestions WHERE project_id = ? ORDER BY created_at ASC`,
-            )
-            .all(projectId)
-        : this.reader.prepare(`SELECT * FROM failover_suggestions ORDER BY created_at ASC`).all()
+        ? this.prepareRead(
+            `SELECT * FROM failover_suggestions WHERE project_id = ? ORDER BY created_at ASC`,
+          ).all(projectId)
+        : this.prepareRead(`SELECT * FROM failover_suggestions ORDER BY created_at ASC`).all()
     ) as RawFailoverSuggestionRow[];
     return rows.map(mapFailoverSuggestionRow);
   }
@@ -3081,47 +3707,45 @@ export class MainDb {
   listBtwChips(threadId?: string): BtwChipItem[] {
     const rows = (
       threadId !== undefined
-        ? this.reader
-            .prepare(`SELECT * FROM btw_chips WHERE thread_id = ? ORDER BY ordinal ASC`)
-            .all(threadId)
-        : this.reader.prepare(`SELECT * FROM btw_chips ORDER BY ordinal ASC`).all()
+        ? this.prepareRead(`SELECT * FROM btw_chips WHERE thread_id = ? ORDER BY ordinal ASC`).all(
+            threadId,
+          )
+        : this.prepareRead(`SELECT * FROM btw_chips ORDER BY ordinal ASC`).all()
     ) as RawBtwChipRow[];
     return rows.map(mapBtwChipRow);
   }
 
   upsertPendingWorkerLaunch(row: PendingWorkerLaunchRow): void {
-    this.writer
-      .prepare(
-        `INSERT OR REPLACE INTO pending_worker_launches
-           (worker_thread_id, project_id, task_id, prompt, base_branch, base_remote_ref, from_commit,
-            reason, permission_id, btw_meta_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        row.workerThreadId,
-        row.projectId,
-        row.taskId,
-        row.prompt,
-        row.baseBranch,
-        row.baseRemoteRef ?? null,
-        row.fromCommit,
-        row.reason,
-        row.permissionId,
-        row.btwMetaJson,
-        row.createdAt,
-      );
+    this.prepareWrite(
+      `INSERT OR REPLACE INTO pending_worker_launches
+         (worker_thread_id, project_id, task_id, prompt, base_branch, base_remote_ref, from_commit,
+          reason, permission_id, btw_meta_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      row.workerThreadId,
+      row.projectId,
+      row.taskId,
+      row.prompt,
+      row.baseBranch,
+      row.baseRemoteRef ?? null,
+      row.fromCommit,
+      row.reason,
+      row.permissionId,
+      row.btwMetaJson,
+      row.createdAt,
+    );
   }
 
   deletePendingWorkerLaunch(workerThreadId: string): void {
-    this.writer
-      .prepare(`DELETE FROM pending_worker_launches WHERE worker_thread_id = ?`)
-      .run(workerThreadId);
+    this.prepareWrite(`DELETE FROM pending_worker_launches WHERE worker_thread_id = ?`).run(
+      workerThreadId,
+    );
   }
 
   listPendingWorkerLaunches(): PendingWorkerLaunchRow[] {
-    const rows = this.reader
-      .prepare(`SELECT * FROM pending_worker_launches ORDER BY created_at ASC`)
-      .all() as RawPendingWorkerLaunchRow[];
+    const rows = this.prepareRead(
+      `SELECT * FROM pending_worker_launches ORDER BY created_at ASC`,
+    ).all() as RawPendingWorkerLaunchRow[];
     return rows.map((row) => ({
       workerThreadId: row.worker_thread_id,
       projectId: row.project_id,
@@ -3142,6 +3766,9 @@ export class MainDb {
       return;
     }
     this.closed = true;
+    this.readerStmts.clear();
+    this.writerStmts.clear();
+    this.engineSessionSyncStmts.clear();
     if (this.hasDedicatedReader) {
       this.reader.close();
     }

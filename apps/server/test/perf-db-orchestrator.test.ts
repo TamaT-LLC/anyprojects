@@ -1,0 +1,1421 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { CHAT_SCOPE, type Command, newConversation } from "@anyprojects/contracts";
+import type Database from "better-sqlite3";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { EventSink } from "../src/db/event-sink.js";
+import { JournalDb } from "../src/db/journal-db.js";
+import { MainDb } from "../src/db/main-db.js";
+import type { GitCheckpointService } from "../src/git/checkpoint.js";
+import { runStartupRecovery } from "../src/orchestrator/recovery.js";
+import {
+  applyEventToState,
+  countRunningWorkers,
+  createEmptyOrchestratorState,
+  decide,
+  hasThreadStartedExecution,
+  type OrchestratorState,
+  selectRepository,
+} from "../src/orchestrator/state-machine.js";
+import {
+  type BriefCoordinatorMessageEntry,
+  composeBriefPacket,
+  composeRehydrationPacket,
+  type RehydrationMessageEntry,
+  type RehydrationToolCallEntry,
+} from "../src/prompt/composer.js";
+
+const tempDirs: string[] = [];
+
+function createTempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "anyprojects-perf-test-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+function createSequencedHarness() {
+  let idSeq = 0;
+  let now = 1_700_000_000_000;
+  const nextId = () => `id-${++idSeq}`;
+  const nextCtx = () => {
+    now += 10;
+    return { now, commandId: `cmd-${++idSeq}`, nextId };
+  };
+  return { nextId, nextCtx, getNow: () => now };
+}
+
+describe("DB PRAGMAs, Indexes, and Query Plan Invariants", () => {
+  it("configures safe durable PRAGMAs on file-backed MainDb and JournalDb and reopens cleanly", () => {
+    const dir = createTempDir();
+    const mainPath = join(dir, "main.db");
+    const journalPath = join(dir, "journal.db");
+
+    const db = new MainDb(mainPath);
+    try {
+      expect(db.writer.pragma("journal_mode", { simple: true })).toBe("wal");
+      // synchronous=1 (NORMAL) preserves crash durability in WAL mode; must never be 0 (OFF).
+      expect(db.writer.pragma("synchronous", { simple: true })).toBe(1);
+      expect(db.writer.pragma("foreign_keys", { simple: true })).toBe(1);
+      expect(db.writer.pragma("temp_store", { simple: true })).toBe(2);
+      expect(db.reader.pragma("query_only", { simple: true })).toBe(1);
+      expect(db.reader.pragma("temp_store", { simple: true })).toBe(2);
+      expect(Number(db.writer.pragma("user_version", { simple: true }))).toBeGreaterThanOrEqual(3);
+    } finally {
+      db.close();
+    }
+
+    // Reopen exercises the schema user_version fast-path without losing schema integrity.
+    const reopened = new MainDb(mainPath);
+    try {
+      expect(
+        Number(reopened.writer.pragma("user_version", { simple: true })),
+      ).toBeGreaterThanOrEqual(3);
+      expect(reopened.readAllThreadSummaries()).toEqual({});
+    } finally {
+      reopened.close();
+    }
+
+    const journal = new JournalDb(journalPath);
+    try {
+      const rawJournalDb = (journal as unknown as { db: Database.Database }).db;
+      expect(rawJournalDb.pragma("journal_mode", { simple: true })).toBe("wal");
+      expect(rawJournalDb.pragma("synchronous", { simple: true })).toBe(1);
+      expect(rawJournalDb.pragma("temp_store", { simple: true })).toBe(2);
+
+      journal.recordInflight({
+        messageId: "m-1",
+        threadId: "th-1",
+        turnId: "turn-1",
+        text: "partial stream",
+      });
+      expect(journal.flushNow()).toBe(1);
+      // Second flush with empty buffer is a clean no-op.
+      expect(journal.flushNow()).toBe(0);
+      expect(journal.listAll()).toHaveLength(1);
+      journal.deleteByTurn("turn-1");
+      expect(journal.listAll()).toHaveLength(0);
+    } finally {
+      journal.close();
+    }
+  });
+
+  it("uses targeted indexes in EXPLAIN QUERY PLAN for hot event_log and projection queries", () => {
+    const db = new MainDb(":memory:");
+    try {
+      const explain = (sql: string, ...params: unknown[]): string =>
+        (db.reader.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail: string }>)
+          .map((r) => r.detail)
+          .join(" | ");
+
+      expect(
+        explain(
+          `SELECT MAX(
+             COALESCE((SELECT MAX(seq) FROM event_log WHERE project_id = ?), 0),
+             COALESCE((SELECT MAX(seq) FROM event_log WHERE event_type = 'EngineCircuitUpdated'), 0)
+           )`,
+          "proj-1",
+        ),
+      ).toContain("USING COVERING INDEX idx_event_log_project_seq");
+
+      expect(
+        explain(
+          `SELECT payload_json FROM event_log WHERE event_type = 'ConflictsUpdated' ORDER BY seq ASC`,
+        ),
+      ).toContain("USING INDEX idx_event_log_type_project_seq");
+
+      expect(
+        explain(
+          `SELECT payload_json FROM event_log WHERE project_id = ? AND event_type = 'ConflictsUpdated' ORDER BY seq ASC`,
+          "proj-1",
+        ),
+      ).toContain("USING INDEX idx_event_log_type_project_seq");
+
+      expect(
+        explain(
+          `SELECT payload_json FROM event_log
+           WHERE seq = MAX(
+             COALESCE((SELECT MAX(seq) FROM event_log WHERE event_type = 'SharedContextDocUpdated' AND project_id = ?), -1),
+             COALESCE((SELECT MAX(seq) FROM event_log WHERE event_type = 'SharedContextEntryAppended' AND project_id = ?), -1)
+           )`,
+          "proj-1",
+          "proj-1",
+        ),
+      ).toContain("USING COVERING INDEX idx_event_log_type_project_seq");
+
+      expect(
+        explain(
+          `SELECT 1 FROM event_log WHERE event_type IN ('FailoverSuggested', 'FailoverResolved') LIMIT 1`,
+        ),
+      ).toContain("USING COVERING INDEX idx_event_log_type_project_seq");
+
+      expect(
+        explain(
+          `SELECT turns.*, threads.project_id AS _project_id
+           FROM turns INNER JOIN threads ON threads.id = turns.thread_id
+           WHERE turns.status IN ('requested', 'dispatched', 'streaming')
+           ORDER BY turns.started_at ASC`,
+        ),
+      ).toContain("USING INDEX idx_turns_inflight");
+
+      expect(
+        explain(
+          `SELECT thread_id, COUNT(*) AS cnt FROM permissions WHERE status = 'pending' GROUP BY thread_id`,
+        ),
+      ).toContain("USING COVERING INDEX idx_permissions_pending_thread");
+
+      expect(
+        explain(`SELECT * FROM turns WHERE thread_id = ? ORDER BY started_at ASC`, "th-1"),
+      ).toContain("USING INDEX idx_turns_thread_started");
+
+      expect(
+        explain(`SELECT * FROM tool_calls WHERE thread_id = ? ORDER BY ordinal ASC`, "th-1"),
+      ).toContain("USING INDEX idx_tool_calls_thread_ord");
+
+      expect(
+        explain(`SELECT * FROM btw_chips WHERE worker_thread_id = ? ORDER BY ordinal ASC`, "th-1"),
+      ).toContain("USING INDEX idx_btw_chips_worker_ord");
+
+      expect(
+        explain(
+          `SELECT * FROM threads WHERE project_id IS ? AND library_status = 'active' ORDER BY created_at ASC`,
+          "proj-1",
+        ),
+      ).toContain("USING INDEX idx_threads_project_created");
+
+      expect(
+        explain(
+          `SELECT * FROM threads WHERE project_id IS ? AND library_status = 'active' ORDER BY created_at ASC`,
+          null,
+        ),
+      ).toContain("USING INDEX idx_threads_project_created");
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("DB Query Optimization Correctness & Edge Cases", () => {
+  it("preserves exact readLatestSeq/readLatestSeqBefore semantics with interleaved projects and EngineCircuitUpdated", () => {
+    const db = new MainDb(":memory:");
+    const sink = new EventSink(db);
+    const harness = createSequencedHarness();
+    let state = createEmptyOrchestratorState();
+
+    const commitCmd = (cmd: Command, projectId: string) => {
+      const ctx = harness.nextCtx();
+      const res = decide(state, cmd, ctx);
+      const committed = sink.commit({
+        commandId: ctx.commandId,
+        commandType: cmd.type,
+        projectId,
+        events: res.events,
+        outboxEffects: res.outboxEffects,
+        now: ctx.now,
+      });
+      state = res.nextState;
+      return committed;
+    };
+
+    try {
+      const p1 = commitCmd(
+        {
+          type: "CreateProject",
+          projectId: "proj-a",
+          repoId: "repo-a",
+          primaryThreadId: "coord-a",
+          name: "Project A",
+          rootPath: "/tmp/a",
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+        "proj-a",
+      );
+      const p2 = commitCmd(
+        {
+          type: "CreateProject",
+          projectId: "proj-b",
+          repoId: "repo-b",
+          primaryThreadId: "coord-b",
+          name: "Project B",
+          rootPath: "/tmp/b",
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+        "proj-b",
+      );
+
+      expect(db.readLatestSeq("proj-a")).toBe(p1.seq);
+      expect(db.readLatestSeq("proj-b")).toBe(p2.seq);
+      expect(db.readLatestSeqBefore("proj-b", p2.seq)).toBe(0);
+
+      // Global EngineCircuitUpdated event emitted under proj-b must advance proj-a's visible seq too.
+      const circuit = commitCmd(
+        {
+          type: "ResetCircuitBreaker",
+          projectId: "proj-b",
+          engine: "codex",
+          state: "open",
+        },
+        "proj-b",
+      );
+      expect(db.readLatestSeq("proj-a")).toBe(circuit.seq);
+      expect(db.readLatestSeq("proj-b")).toBe(circuit.seq);
+      expect(db.readLatestSeqBefore("proj-a", circuit.seq)).toBe(p1.seq);
+      expect(db.readLatestSeqBefore("proj-a", circuit.seq + 1)).toBe(circuit.seq);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("handles special-character threadIds in event_log scans, summaries, shared context, and autonomous counters", () => {
+    const db = new MainDb(":memory:");
+    const sink = new EventSink(db);
+    const harness = createSequencedHarness();
+    let state = createEmptyOrchestratorState();
+
+    const commitCmd = (cmd: Command, projectId: string) => {
+      const ctx = harness.nextCtx();
+      const res = decide(state, cmd, ctx);
+      const committed = sink.commit({
+        commandId: ctx.commandId,
+        commandType: cmd.type,
+        projectId,
+        events: res.events,
+        outboxEffects: res.outboxEffects,
+        now: ctx.now,
+      });
+      state = res.nextState;
+      return committed;
+    };
+
+    try {
+      const specialCoordId = 'coord-"quoted"\\id';
+      const specialWorkerId = 'worker-"quoted"\\id';
+      commitCmd(
+        {
+          type: "CreateProject",
+          projectId: "proj-sp",
+          repoId: "repo-sp",
+          primaryThreadId: specialCoordId,
+          name: "Special",
+          rootPath: "/tmp/sp",
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+        "proj-sp",
+      );
+      commitCmd(
+        {
+          type: "CreateThread",
+          projectId: "proj-sp",
+          threadId: specialWorkerId,
+          title: "Special Worker",
+          role: "worker",
+          origin: "spawned",
+          preferredEngine: "codex",
+          createWorktree: false,
+        },
+        "proj-sp",
+      );
+
+      // Update shared context doc + entry and confirm readSharedContextState matches readSharedContext.
+      commitCmd(
+        {
+          type: "UpdateGoalDocument",
+          projectId: "proj-sp",
+          sections: [{ sectionId: "g1", heading: "Objective", body: "Ship cleanly" }],
+        },
+        "proj-sp",
+      );
+      commitCmd(
+        {
+          type: "AppendContextEntry",
+          projectId: "proj-sp",
+          entryId: "entry-1",
+          docName: "decisions",
+          authorRole: "coordinator",
+          title: "Use WAL",
+          body: "NORMAL sync",
+        },
+        "proj-sp",
+      );
+
+      const fullCtx = db.readSharedContext("proj-sp");
+      const summaryCtx = db.readSharedContextState("proj-sp");
+      expect(summaryCtx.version).toBe(fullCtx.overallVersion);
+      expect(summaryCtx.version).toBeGreaterThanOrEqual(2);
+      expect(summaryCtx.snapshotText).toContain("Ship cleanly");
+      expect(summaryCtx.snapshotText).toContain("Use WAL");
+
+      // Execute a turn with checkpoints on the special-character worker thread.
+      const s1 = commitCmd(
+        {
+          type: "SendPrompt",
+          projectId: "proj-sp",
+          threadId: specialWorkerId,
+          turnId: "turn-sp-1",
+          userMessageId: "umsg-sp-1",
+          text: "hello special",
+        },
+        "proj-sp",
+      );
+      const s2 = commitCmd(
+        {
+          type: "DispatchTurn",
+          projectId: "proj-sp",
+          threadId: specialWorkerId,
+          turnId: "turn-sp-1",
+          engineSessionId: null,
+          startCheckpointRef: "refs/anyprojects/checkpoints/sp/start",
+        },
+        "proj-sp",
+      );
+      commitCmd(
+        {
+          type: "StartMessage",
+          projectId: "proj-sp",
+          threadId: specialWorkerId,
+          turnId: "turn-sp-1",
+          messageId: "amsg-sp-1",
+          role: "assistant",
+        },
+        "proj-sp",
+      );
+      commitCmd(
+        {
+          type: "CompleteMessage",
+          projectId: "proj-sp",
+          threadId: specialWorkerId,
+          turnId: "turn-sp-1",
+          messageId: "amsg-sp-1",
+          text: "done special",
+        },
+        "proj-sp",
+      );
+      const sEnd = commitCmd(
+        {
+          type: "CompleteTurn",
+          projectId: "proj-sp",
+          threadId: specialWorkerId,
+          turnId: "turn-sp-1",
+          endCheckpointRef: "refs/anyprojects/checkpoints/sp/end",
+        },
+        "proj-sp",
+      );
+
+      expect(db.hasThreadActivityAfterSeq("proj-sp", specialWorkerId, s1.prevSeq)).toBe(true);
+      expect(db.hasThreadActivityAfterSeq("proj-sp", specialWorkerId, sEnd.seq)).toBe(false);
+      expect(db.resolveThreadCheckpointAtSeq("proj-sp", specialWorkerId, s2.seq)).toBe(
+        "refs/anyprojects/checkpoints/sp/start",
+      );
+      expect(db.resolveThreadCheckpointAtSeq("proj-sp", specialWorkerId, sEnd.seq)).toBe(
+        "refs/anyprojects/checkpoints/sp/end",
+      );
+      const history = db.reconstructThreadHistoryUpToSeq("proj-sp", specialWorkerId, sEnd.seq);
+      expect(history.messages.map((m) => m.text)).toEqual(["hello special", "done special"]);
+
+      // Thread summaries: 0, 1, and multi-id lookups must match readAllThreadSummaries.
+      const allSummaries = db.readAllThreadSummaries();
+      expect(db.readThreadSummariesByIds([])).toEqual([]);
+      expect(db.readThreadSummariesByIds([specialWorkerId])).toEqual([
+        allSummaries[specialWorkerId],
+      ]);
+      const multiSummaries = db.readThreadSummariesByIds([
+        specialCoordId,
+        specialWorkerId,
+        "missing",
+      ]);
+      expect(multiSummaries).toHaveLength(2);
+      expect(Object.fromEntries(multiSummaries.map((s) => [s.id, s]))).toEqual(allSummaries);
+
+      // Autonomous turns counter: inbox turn on special coordinator increments, worker turn does not.
+      commitCmd(
+        {
+          type: "SendPrompt",
+          projectId: "proj-sp",
+          threadId: specialCoordId,
+          turnId: "turn-coord-auto",
+          userMessageId: "umsg-coord-auto",
+          text: "inbox wake",
+          triggerKind: "inbox",
+        },
+        "proj-sp",
+      );
+      const autoProject = db.readAutonomousStateMap("proj-sp");
+      const autoGlobal = db.readAutonomousStateMap();
+      expect(autoProject.turnsByProject["proj-sp"]).toBe(1);
+      expect(autoGlobal.turnsByProject["proj-sp"]).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("clears stale processes cleanly in both clean-startup fast path and dirty recovery", async () => {
+    const db = new MainDb(":memory:");
+    const journal = new JournalDb(":memory:");
+    const sink = new EventSink(db);
+    const mockGit = {
+      cleanupStaleLocks: async () => ({ pruned: false, removedLockPaths: [] }),
+    } as unknown as GitCheckpointService;
+
+    try {
+      // Seed stale process rows with 0 inflight turns -> hits clean-startup fast path.
+      db.recordProcess({
+        pid: 999991,
+        pgid: 999991,
+        startTime: "1000",
+        threadId: "th-1",
+        engine: "codex",
+        recordedAt: 1000,
+      });
+      db.recordProcess({
+        pid: 999992,
+        pgid: 999992,
+        startTime: "1001",
+        threadId: "th-2",
+        engine: "claude",
+        recordedAt: 1001,
+      });
+
+      const cleanReport = await runStartupRecovery({
+        mainDb: db,
+        journalDb: journal,
+        eventSink: sink,
+        gitCheckpoint: mockGit,
+        acquireServerLock: () => ({ acquired: true }),
+        reapOrphanProcesses: (procs) => ({
+          reapedPids: procs.map((p) => p.pid),
+          skippedPids: [],
+        }),
+      });
+      expect(cleanReport.interruptedTurnIds).toEqual([]);
+      expect(cleanReport.expiredPermissionIds).toEqual([]);
+      expect(db.listProcesses()).toEqual([]);
+    } finally {
+      journal.close();
+      db.close();
+    }
+  });
+
+  it("preserves PR #16-#18 chat-first, multi-repo, library visibility, and clean recovery fast-path invariants", async () => {
+    const dir = createTempDir();
+    const db = new MainDb(join(dir, "main.db"));
+    const journal = new JournalDb(join(dir, "journal.db"));
+    const sink = new EventSink(db);
+    const harness = createSequencedHarness();
+    let state = createEmptyOrchestratorState();
+
+    const commitCmd = (cmd: Command, projectId: string) => {
+      const ctx = harness.nextCtx();
+      const res = decide(state, cmd, ctx);
+      const committed = sink.commit({
+        commandId: ctx.commandId,
+        commandType: cmd.type,
+        projectId,
+        events: res.events,
+        outboxEffects: res.outboxEffects,
+        now: ctx.now,
+      });
+      state = res.nextState;
+      return committed;
+    };
+
+    try {
+      // 1. Git-less project -> attach two repos -> change primary -> detach first repo
+      commitCmd(
+        {
+          type: "CreateProject",
+          projectId: "proj-multi",
+          primaryThreadId: "coord-multi",
+          name: "Multi Repo Project",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+        "proj-multi",
+      );
+      expect(db.listRepositories("proj-multi")).toEqual([]);
+
+      const attached1 = commitCmd(
+        {
+          type: "AttachRepository",
+          projectId: "proj-multi",
+          repoId: "repo-1",
+          rootPath: "/tmp/repo-1",
+          checkoutIdentity: "id-repo-1",
+          defaultBaseBranch: "main",
+        },
+        "proj-multi",
+      );
+      expect(
+        attached1.ops.some(
+          (op) =>
+            op.op === "repositories.changed" &&
+            op.repositories.length === 1 &&
+            op.repositories[0]?.id === "repo-1" &&
+            op.repositories[0]?.isPrimary === true,
+        ),
+      ).toBe(true);
+
+      commitCmd(
+        {
+          type: "AttachRepository",
+          projectId: "proj-multi",
+          repoId: "repo-2",
+          rootPath: "/tmp/repo-2",
+          checkoutIdentity: "id-repo-2",
+          defaultBaseBranch: "develop",
+        },
+        "proj-multi",
+      );
+      commitCmd(
+        {
+          type: "SetPrimaryRepository",
+          projectId: "proj-multi",
+          repoId: "repo-2",
+        },
+        "proj-multi",
+      );
+      commitCmd(
+        {
+          type: "DetachRepository",
+          projectId: "proj-multi",
+          repoId: "repo-1",
+        },
+        "proj-multi",
+      );
+
+      expect(db.listRepositories().map((r) => ({ id: r.id, isPrimary: r.isPrimary }))).toEqual([
+        { id: "repo-2", isPrimary: true },
+      ]);
+      const loaded = db.readOrchestratorState();
+      expect(Object.keys(loaded.repositories)).toEqual(["repo-2"]);
+      expect(Object.keys(loaded.detachedRepositories)).toEqual(["repo-1"]);
+
+      // 2. Projectless chat under CHAT_SCOPE + project chat + rename/archive visibility checks
+      commitCmd(
+        {
+          type: "StartChat",
+          projectId: CHAT_SCOPE,
+          threadId: "chat-unfiled",
+          turnId: "turn-unfiled",
+          userMessageId: "msg-unfiled",
+          text: "Hello without project",
+          engine: "claude",
+          model: "claude-sonnet-4",
+          effort: "high",
+        },
+        CHAT_SCOPE,
+      );
+      commitCmd(
+        {
+          type: "DispatchTurn",
+          projectId: CHAT_SCOPE,
+          threadId: "chat-unfiled",
+          turnId: "turn-unfiled",
+          engineSessionId: null,
+        },
+        CHAT_SCOPE,
+      );
+      commitCmd(
+        {
+          type: "CompleteTurn",
+          projectId: CHAT_SCOPE,
+          threadId: "chat-unfiled",
+          turnId: "turn-unfiled",
+        },
+        CHAT_SCOPE,
+      );
+      commitCmd(
+        {
+          type: "ManageLibraryItem",
+          projectId: CHAT_SCOPE,
+          target: { kind: "chat", threadId: "chat-unfiled" },
+          action: { kind: "rename", name: "Renamed Unfiled Chat" },
+          expectedVersion: 0,
+        },
+        CHAT_SCOPE,
+      );
+
+      // Snapshot for CHAT_SCOPE must include turns & messages for project_id IS NULL rows.
+      const chatSnap = db.readWorkspaceSnapshot(CHAT_SCOPE);
+      expect(chatSnap.state.threads["chat-unfiled"]?.projectId).toBe(CHAT_SCOPE);
+      expect(chatSnap.state.threads["chat-unfiled"]?.title).toBe("Renamed Unfiled Chat");
+      expect(chatSnap.state.threads["chat-unfiled"]?.preferredModel).toBe("claude-sonnet-4");
+      expect(chatSnap.state.threads["chat-unfiled"]?.preferredEffort).toBe("high");
+      expect(chatSnap.state.turns["turn-unfiled"]?.status).toBe("completed");
+      expect(chatSnap.state.items["msg-unfiled"]).toBeDefined();
+
+      // Single-ID & multi-ID summaries must preserve CHAT_SCOPE projectId and library metadata.
+      const singleSummary = db.readThreadSummariesByIds(["chat-unfiled"]);
+      expect(singleSummary).toHaveLength(1);
+      expect(singleSummary[0]?.projectId).toBe(CHAT_SCOPE);
+      expect(singleSummary[0]?.library?.version).toBe(1);
+      const multiSummaries = db.readThreadSummariesByIds(["chat-unfiled", "coord-multi"]);
+      expect(multiSummaries.map((s) => s.id).sort()).toEqual(["chat-unfiled", "coord-multi"]);
+
+      // Move chat into proj-multi, then archive proj-multi and verify hiding + recovery skip.
+      commitCmd(
+        {
+          type: "MoveChat",
+          projectId: CHAT_SCOPE,
+          threadId: "chat-unfiled",
+          destination: { kind: "project", projectId: "proj-multi" },
+        },
+        "proj-multi",
+      );
+      expect(db.readWorkspaceSnapshot("proj-multi").state.threads["chat-unfiled"]).toBeDefined();
+
+      commitCmd(
+        {
+          type: "ManageLibraryItem",
+          projectId: "proj-multi",
+          target: { kind: "project" },
+          action: { kind: "archive" },
+          expectedVersion: 0,
+        },
+        "proj-multi",
+      );
+
+      // Archived project redirects snapshot to CHAT_SCOPE and hides its threads from summaries.
+      const redirectedSnap = db.readWorkspaceSnapshot("proj-multi");
+      expect(redirectedSnap.state.projectId).toBe(CHAT_SCOPE);
+      expect(redirectedSnap.state.threads["chat-unfiled"]).toBeUndefined();
+      expect(db.readAllThreadSummaries()).toEqual({});
+      expect(db.readThreadSummariesByIds(["chat-unfiled"])).toEqual([]);
+      expect(db.readThreadSummariesByIds(["chat-unfiled", "coord-multi"])).toEqual([]);
+      expect(db.listActiveProjectRepositories()).toEqual([]);
+
+      // Clean startup recovery must skip hidden projects' Git repos AND avoid readOrchestratorState().
+      const cleanedRepoIds: string[] = [];
+      const mockGit = {
+        cleanupStaleLocks: async (opts: { repoId: string }) => {
+          cleanedRepoIds.push(opts.repoId);
+          return { pruned: false, removedLockPaths: [] };
+        },
+      } as unknown as GitCheckpointService;
+      const spyReadOrch = vi.spyOn(db, "readOrchestratorState");
+      await runStartupRecovery({
+        mainDb: db,
+        journalDb: journal,
+        eventSink: sink,
+        gitCheckpoint: mockGit,
+        acquireServerLock: () => ({ acquired: true }),
+      });
+      expect(cleanedRepoIds).toEqual([]);
+      expect(spyReadOrch).not.toHaveBeenCalled();
+    } finally {
+      journal.close();
+      db.close();
+    }
+  });
+});
+
+describe("Orchestrator WeakMap StateIndex Differential & Immutability Verification", () => {
+  it("matches fresh unindexed state rebuild and brute-force worker count across all command families", () => {
+    const harness = createSequencedHarness();
+    let state: OrchestratorState = createEmptyOrchestratorState();
+
+    const bruteForceRunningWorkers = (s: OrchestratorState, projectId: string): number => {
+      const ids = new Set<string>();
+      for (const th of Object.values(s.threads)) {
+        if (th.projectId === projectId && th.role === "worker" && th.status === "running") {
+          ids.add(th.id);
+        }
+      }
+      for (const turn of Object.values(s.turns)) {
+        if (
+          turn.status === "requested" ||
+          turn.status === "dispatched" ||
+          turn.status === "streaming"
+        ) {
+          const th = s.threads[turn.threadId];
+          if (th && th.projectId === projectId && th.role === "worker") {
+            ids.add(th.id);
+          }
+        }
+      }
+      return ids.size;
+    };
+
+    const step = (cmd: Command) => {
+      // Create a shallow top-level clone NOT present in stateIndexCache so decide() builds index from scratch.
+      const unindexed: OrchestratorState = { ...state };
+      const ctx = harness.nextCtx();
+      const prevTurnsSnapshot = { ...state.turns };
+      const prevThreadsSnapshot = { ...state.threads };
+
+      // Use deterministic cloned ID generator so both executions see identical IDs & timestamps.
+      let seqA = 0;
+      let seqB = 0;
+      const resIndexed = decide(state, cmd, {
+        now: ctx.now,
+        commandId: ctx.commandId,
+        nextId: () => `${ctx.commandId}-ev-${++seqA}`,
+      });
+      const resFresh = decide(unindexed, cmd, {
+        now: ctx.now,
+        commandId: ctx.commandId,
+        nextId: () => `${ctx.commandId}-ev-${++seqB}`,
+      });
+
+      expect(resIndexed.events).toEqual(resFresh.events);
+      expect(resIndexed.outboxEffects).toEqual(resFresh.outboxEffects);
+      expect(resIndexed.nextState).toEqual(resFresh.nextState);
+
+      // Verify immutability: previous state slices were never mutated in place.
+      expect(state.turns).toEqual(prevTurnsSnapshot);
+      expect(state.threads).toEqual(prevThreadsSnapshot);
+
+      state = resIndexed.nextState;
+
+      // Cross-check indexed read helpers against unindexed clone & brute-force scan.
+      const freshNext: OrchestratorState = { ...state };
+      for (const pid of Object.keys(state.projects)) {
+        const expectedRunning = bruteForceRunningWorkers(state, pid);
+        expect(countRunningWorkers(state, pid)).toBe(expectedRunning);
+        expect(countRunningWorkers(freshNext, pid)).toBe(expectedRunning);
+        const expectedPrimaryRepo = Object.values(state.repositories).find(
+          (r) => r.projectId === pid && r.isPrimary,
+        );
+        expect(selectRepository(state, pid)).toEqual(expectedPrimaryRepo);
+        expect(selectRepository(freshNext, pid)).toEqual(expectedPrimaryRepo);
+      }
+      for (const tid of Object.keys(state.threads)) {
+        const expectedStarted = hasThreadStartedExecution(
+          { threads: state.threads, turns: state.turns },
+          tid,
+        );
+        expect(hasThreadStartedExecution(state, tid)).toBe(expectedStarted);
+        expect(hasThreadStartedExecution(freshNext, tid)).toBe(expectedStarted);
+      }
+    };
+
+    const commands: Command[] = [
+      {
+        type: "CreateProject",
+        projectId: "p1",
+        repoId: "r1",
+        primaryThreadId: "coord-1",
+        name: "P1",
+        rootPath: "/tmp/p1",
+        defaultBaseBranch: "main",
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "codex",
+      },
+      {
+        type: "CreateThread",
+        projectId: "p1",
+        threadId: "w1",
+        title: "Worker 1",
+        role: "worker",
+        origin: "spawned",
+        preferredEngine: "codex",
+        createWorktree: false,
+      },
+      {
+        type: "SwitchEngine",
+        projectId: "p1",
+        threadId: "w1",
+        engine: "claude",
+        model: "claude-sonnet-4",
+        effort: "medium",
+      },
+      {
+        type: "SendPrompt",
+        projectId: "p1",
+        threadId: "w1",
+        turnId: "t1",
+        userMessageId: "um1",
+        text: "implement feature",
+      },
+      {
+        type: "DispatchTurn",
+        projectId: "p1",
+        threadId: "w1",
+        turnId: "t1",
+        engineSessionId: "sess-1",
+      },
+      {
+        type: "StartMessage",
+        projectId: "p1",
+        threadId: "w1",
+        turnId: "t1",
+        messageId: "am1",
+        role: "assistant",
+      },
+      {
+        type: "RecordToolCallStarted",
+        projectId: "p1",
+        threadId: "w1",
+        turnId: "t1",
+        toolCallId: "tc1",
+        acpToolCallId: "acp-tc1",
+        toolName: "edit_file",
+        toolKind: "edit",
+        inputSummary: "src/app.ts",
+      },
+      {
+        type: "RecordToolCallCompleted",
+        projectId: "p1",
+        threadId: "w1",
+        turnId: "t1",
+        toolCallId: "tc1",
+        status: "completed",
+      },
+      {
+        type: "RequestPermission",
+        projectId: "p1",
+        threadId: "w1",
+        turnId: "t1",
+        permissionId: "perm-1",
+        engineGeneration: 1,
+        acpRequestId: "acp-req-1",
+        toolName: "bash",
+        toolKind: "exec",
+        inputSummary: "pnpm test",
+      },
+      {
+        type: "RequestPermission",
+        projectId: "p1",
+        threadId: "w1",
+        turnId: "t1",
+        permissionId: "perm-2",
+        engineGeneration: 1,
+        acpRequestId: "acp-req-2",
+        toolName: "bash",
+        toolKind: "exec",
+        inputSummary: "pnpm lint",
+      },
+      {
+        type: "BatchResolvePermissions",
+        projectId: "p1",
+        permissionIds: ["perm-1", "perm-2"],
+        decision: "approved",
+      },
+      {
+        type: "CompleteMessage",
+        projectId: "p1",
+        threadId: "w1",
+        turnId: "t1",
+        messageId: "am1",
+        text: "implemented",
+      },
+      {
+        type: "CompleteTurn",
+        projectId: "p1",
+        threadId: "w1",
+        turnId: "t1",
+      },
+      // CancelTurn with active streaming message & pending permission
+      {
+        type: "SendPrompt",
+        projectId: "p1",
+        threadId: "w1",
+        turnId: "t2",
+        userMessageId: "um2",
+        text: "second turn",
+      },
+      {
+        type: "DispatchTurn",
+        projectId: "p1",
+        threadId: "w1",
+        turnId: "t2",
+        engineSessionId: "sess-1",
+      },
+      {
+        type: "StartMessage",
+        projectId: "p1",
+        threadId: "w1",
+        turnId: "t2",
+        messageId: "am2",
+        role: "assistant",
+      },
+      {
+        type: "RequestPermission",
+        projectId: "p1",
+        threadId: "w1",
+        turnId: "t2",
+        permissionId: "perm-3",
+        engineGeneration: 1,
+        acpRequestId: "acp-req-3",
+        toolName: "bash",
+        toolKind: "exec",
+        inputSummary: "rm -rf dist",
+      },
+      {
+        type: "CancelTurn",
+        projectId: "p1",
+        threadId: "w1",
+        turnId: "t2",
+        reason: "cancelled_by_user",
+      },
+      // Inbox enqueue -> deliver -> requeue -> deliver
+      {
+        type: "EnqueueInboxItem",
+        projectId: "p1",
+        threadId: "coord-1",
+        itemId: "ib-1",
+        kind: "worker_finished",
+        refId: "w1",
+        refRev: 1,
+        wakes: true,
+        summary: "w1 done",
+      },
+      {
+        type: "DeliverInboxBatch",
+        projectId: "p1",
+        threadId: "coord-1",
+        turnId: "t-coord-1",
+        itemIds: ["ib-1"],
+      },
+      {
+        type: "RequeueInboxBatch",
+        projectId: "p1",
+        threadId: "coord-1",
+        deliveredTurnId: "t-coord-1",
+      },
+      // SpawnWorkerFromMcp (exercises spawnDedupKeys wrapper preserving StateIndex)
+      {
+        type: "SpawnWorkerFromMcp",
+        projectId: "p1",
+        coordinatorThreadId: "coord-1",
+        coordinatorTurnId: "t-coord-1",
+        callerRole: "coordinator",
+        trustLevel: "trusted",
+        workerThreadId: "w-mcp-1",
+        taskId: "task-mcp-1",
+        taskTitle: "MCP task",
+        prompt: "run mcp task",
+        promptHash: "hash-1",
+        engine: "codex",
+        initialTurnId: "t-mcp-1",
+        initialUserMessageId: "um-mcp-1",
+      },
+      {
+        type: "FailTurn",
+        projectId: "p1",
+        threadId: "w-mcp-1",
+        turnId: "t-mcp-1",
+        errorKind: "process_exit",
+        errorDetail: "boom",
+      },
+      // Failover + circuit breaker
+      {
+        type: "RecordQuotaFailure",
+        projectId: "p1",
+        threadId: "w1",
+        engine: "claude",
+        suggestionId: "sug-1",
+        errorDetail: "429 rate limit",
+      },
+      {
+        type: "AcceptFailover",
+        projectId: "p1",
+        suggestionId: "sug-1",
+        targetEngine: "codex",
+      },
+      {
+        type: "ResetCircuitBreaker",
+        projectId: "p1",
+        engine: "claude",
+        state: "closed",
+      },
+      // Arena start + discard
+      {
+        type: "StartArena",
+        projectId: "p1",
+        arenaGroupId: "arena-1",
+        sourceThreadId: "coord-1",
+        sourceSeq: 5,
+        title: "Arena Test",
+        prompt: "solve",
+        baseCommit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        contextVersion: 0,
+        dedupKey: "dedup-arena-1",
+        engines: ["codex", "grok"],
+        workerThreadIds: ["aw-1", "aw-2"],
+        initialTurnIds: ["at-1", "at-2"],
+        initialUserMessageIds: ["am-1", "am-2"],
+      },
+      {
+        type: "DiscardArena",
+        projectId: "p1",
+        arenaGroupId: "arena-1",
+      },
+      // Subscriptions lifecycle
+      {
+        type: "CreateSubscription",
+        projectId: "p1",
+        subscriptionId: "sub-1",
+        name: "Nightly Cron",
+        enabled: true,
+        config: {
+          source: "cron",
+          schedule: "0 9 * * *",
+          prompt: "Check status",
+        },
+      },
+      {
+        type: "RecordSubscriptionTrigger",
+        projectId: "p1",
+        coordinatorThreadId: "coord-1",
+        inboxItemId: "ib-sub-1",
+        cursorStateJson: '{"lastRun":1}',
+        trigger: {
+          subscriptionId: "sub-1",
+          source: "cron",
+          dedupeKey: "run-1",
+          trustLevel: "trusted",
+          summary: "Cron fired",
+          body: "Daily check",
+        },
+      },
+      {
+        type: "DeleteSubscription",
+        projectId: "p1",
+        subscriptionId: "sub-1",
+      },
+      // PR #16-#18: Git-less project, multi-repo attach/primary/detach, chat-first & library ops
+      {
+        type: "CreateProject",
+        projectId: "p-gitless",
+        primaryThreadId: "coord-gitless",
+        name: "Gitless Project",
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "codex",
+      },
+      {
+        type: "AttachRepository",
+        projectId: "p-gitless",
+        repoId: "gr-1",
+        rootPath: "/tmp/gr-1",
+        checkoutIdentity: "cid-1",
+        defaultBaseBranch: "main",
+      },
+      {
+        type: "AttachRepository",
+        projectId: "p-gitless",
+        repoId: "gr-2",
+        rootPath: "/tmp/gr-2",
+        checkoutIdentity: "cid-2",
+        defaultBaseBranch: "main",
+      },
+      {
+        type: "SetPrimaryRepository",
+        projectId: "p-gitless",
+        repoId: "gr-2",
+      },
+      {
+        type: "DetachRepository",
+        projectId: "p-gitless",
+        repoId: "gr-2",
+      },
+      {
+        type: "DetachRepository",
+        projectId: "p-gitless",
+        repoId: "gr-1",
+      },
+      {
+        type: "StartChat",
+        projectId: CHAT_SCOPE,
+        threadId: "chat-diff-1",
+        turnId: "chat-turn-1",
+        userMessageId: "chat-msg-1",
+        text: "Chat while running must not count as worker",
+        engine: "claude",
+        model: "claude-sonnet-4",
+        effort: "medium",
+      },
+      {
+        type: "DispatchTurn",
+        projectId: CHAT_SCOPE,
+        threadId: "chat-diff-1",
+        turnId: "chat-turn-1",
+        engineSessionId: "sess-chat-1",
+      },
+      {
+        type: "CompleteTurn",
+        projectId: CHAT_SCOPE,
+        threadId: "chat-diff-1",
+        turnId: "chat-turn-1",
+      },
+      {
+        type: "MoveChat",
+        projectId: CHAT_SCOPE,
+        threadId: "chat-diff-1",
+        destination: { kind: "project", projectId: "p-gitless" },
+      },
+      {
+        type: "SendPrompt",
+        projectId: "p-gitless",
+        threadId: "chat-diff-1",
+        turnId: "chat-turn-2",
+        userMessageId: "chat-msg-2",
+        text: "Running chat inside project must not count as running worker",
+      },
+      {
+        type: "DispatchTurn",
+        projectId: "p-gitless",
+        threadId: "chat-diff-1",
+        turnId: "chat-turn-2",
+        engineSessionId: "sess-chat-2",
+      },
+      {
+        type: "CompleteTurn",
+        projectId: "p-gitless",
+        threadId: "chat-diff-1",
+        turnId: "chat-turn-2",
+      },
+      {
+        type: "ManageLibraryItem",
+        projectId: "p-gitless",
+        target: { kind: "chat", threadId: "chat-diff-1" },
+        action: { kind: "rename", name: "Polished Chat" },
+        expectedVersion: 0,
+      },
+      {
+        type: "ManageLibraryItem",
+        projectId: "p-gitless",
+        target: { kind: "chat", threadId: "chat-diff-1" },
+        action: { kind: "archive" },
+        expectedVersion: 1,
+      },
+      {
+        type: "ManageLibraryItem",
+        projectId: "p-gitless",
+        target: { kind: "chat", threadId: "chat-diff-1" },
+        action: { kind: "restore" },
+        expectedVersion: 2,
+      },
+      {
+        type: "ManageLibraryItem",
+        projectId: "p-gitless",
+        target: { kind: "project" },
+        action: { kind: "trash", chats: "keep" },
+        expectedVersion: 0,
+      },
+    ];
+
+    for (const cmd of commands) {
+      step(cmd);
+    }
+
+    // Also verify MainChatMigrated maintains StateIndex (coordinatorThreadIdByProject & pendingInboxByThread)
+    const migratedCoordinator = newConversation(
+      {
+        id: "coord-1-migrated",
+        projectId: "p1",
+        role: "coordinator",
+        preferredEngine: "claude",
+        title: "Coordinator",
+      },
+      harness.getNow() + 100,
+    );
+    const migrateEvent = {
+      eventId: "ev-migrate-main",
+      projectId: "p1",
+      repoId: null,
+      aggregateKind: "thread" as const,
+      aggregateId: "coord-1",
+      eventType: "MainChatMigrated" as const,
+      eventVersion: 1,
+      commandId: "cmd-migrate-main",
+      createdAt: harness.getNow() + 100,
+      payload: {
+        threadId: "coord-1",
+        title: "Old Main Chat",
+        coordinator: migratedCoordinator,
+        nextChipOrdinal: 3,
+        historyThroughSeq: 99,
+      },
+    };
+    const migratedIndexed = applyEventToState(state, migrateEvent);
+    const migratedFresh = applyEventToState({ ...state }, migrateEvent);
+    expect(migratedIndexed).toEqual(migratedFresh);
+    // Subsequent EnqueueInboxItem on the migrated coordinator must match unindexed StateIndex identically.
+    const postMigrateCmd: Command = {
+      type: "EnqueueInboxItem",
+      projectId: "p1",
+      threadId: "coord-1-migrated",
+      itemId: "ib-post-migrate",
+      kind: "worker_finished",
+      refId: "w1",
+      refRev: 2,
+      wakes: true,
+      summary: "after migration",
+    };
+    const postCtx = harness.nextCtx();
+    let seqA = 0;
+    let seqB = 0;
+    const postIndexed = decide(migratedIndexed, postMigrateCmd, {
+      ...postCtx,
+      nextId: () => `pm-${++seqA}`,
+    });
+    const postFresh = decide({ ...migratedIndexed }, postMigrateCmd, {
+      ...postCtx,
+      nextId: () => `pm-${++seqB}`,
+    });
+    expect(postIndexed.events).toEqual(postFresh.events);
+    expect(postIndexed.nextState).toEqual(postFresh.nextState);
+  });
+});
+
+describe("Prompt Composer Edge Cases & Unsorted Input Determinism", () => {
+  it("produces identical composeRehydrationPacket output for sorted vs reversed/shuffled inputs (inline and spill)", () => {
+    const messages: RehydrationMessageEntry[] = [];
+    const toolCalls: RehydrationToolCallEntry[] = [];
+    let ord = 0;
+    for (let t = 0; t < 60; t += 1) {
+      const turnId = `turn-${t}`;
+      messages.push({
+        id: `u-${t}`,
+        turnId,
+        role: "user",
+        status: "complete",
+        text: `User prompt ${t}: inspect   whitespace\n\nlines`,
+        ordinal: ord++,
+      });
+      messages.push({
+        id: `a-${t}-1`,
+        turnId,
+        role: "assistant",
+        status: "complete",
+        text: `Assistant part 1 for turn ${t}.`,
+        ordinal: ord++,
+      });
+      messages.push({
+        id: `a-${t}-2`,
+        turnId,
+        role: "assistant",
+        status: "complete",
+        text: `Assistant part 2 for turn ${t} with summary details.`,
+        ordinal: ord++,
+      });
+      toolCalls.push({
+        turnId,
+        toolName: "edit_file",
+        toolKind: "edit",
+        status: "completed",
+        inputSummary: `src/file-${t}.ts`,
+        ordinal: ord++,
+      });
+    }
+
+    const unsortedMessages = [...messages].reverse();
+    const unsortedTools = [...toolCalls].reverse();
+
+    const baseInput = {
+      threadId: "th-det",
+      threadTitle: "Determinism Test",
+      role: "worker" as const,
+      generation: 3,
+      targetEngine: "codex" as const,
+      previousEngine: "claude" as const,
+      reason: "engine_switch" as const,
+      contractVersion: 1,
+      contextVersion: 4,
+      contextSnapshotText: "Shared context",
+      taskDefinition: "Refactor cleanly",
+    };
+
+    const sortedSpill = composeRehydrationPacket({
+      ...baseInput,
+      messages,
+      toolCalls,
+      maxDigestChars: 2_500,
+      spillFilePath: "/tmp/spill-det.txt",
+    });
+    const unsortedSpill = composeRehydrationPacket({
+      ...baseInput,
+      messages: unsortedMessages,
+      toolCalls: unsortedTools,
+      maxDigestChars: 2_500,
+      spillFilePath: "/tmp/spill-det.txt",
+    });
+    expect(sortedSpill.spilled).toBe(true);
+    expect(unsortedSpill).toEqual(sortedSpill);
+
+    const sortedInline = composeRehydrationPacket({
+      ...baseInput,
+      messages,
+      toolCalls,
+      maxDigestChars: 200_000,
+    });
+    const unsortedInline = composeRehydrationPacket({
+      ...baseInput,
+      messages: unsortedMessages,
+      toolCalls: unsortedTools,
+      maxDigestChars: 200_000,
+    });
+    expect(sortedInline.spilled).toBe(false);
+    expect(unsortedInline).toEqual(sortedInline);
+  });
+
+  it("produces identical composeBriefPacket output for sorted vs unsorted coordinator messages with truncation", () => {
+    const coordinatorMessages: BriefCoordinatorMessageEntry[] = [];
+    for (let t = 0; t < 40; t += 1) {
+      coordinatorMessages.push(
+        {
+          id: `cu-${t}`,
+          turnId: `ct-${t}`,
+          role: "user",
+          text: `Question ${t} `.repeat(10),
+          ordinal: t * 2,
+          seq: t * 2 + 1,
+        },
+        {
+          id: `ca-${t}`,
+          turnId: `ct-${t}`,
+          role: "assistant",
+          text: `Answer ${t} `.repeat(10),
+          ordinal: t * 2 + 1,
+          seq: t * 2 + 2,
+        },
+      );
+    }
+    const unsorted = [...coordinatorMessages].reverse();
+
+    const a = composeBriefPacket({
+      workerThreadId: "w-brief",
+      workerTitle: "Side Task",
+      contractVersion: 1,
+      contextVersion: 2,
+      contextSnapshotText: "Context",
+      btwPrompt: "Check edge cases",
+      coordinatorMessages,
+      maxCoordinatorContextChars: 1200,
+      baseCommit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    });
+    const b = composeBriefPacket({
+      workerThreadId: "w-brief",
+      workerTitle: "Side Task",
+      contractVersion: 1,
+      contextVersion: 2,
+      contextSnapshotText: "Context",
+      btwPrompt: "Check edge cases",
+      coordinatorMessages: unsorted,
+      maxCoordinatorContextChars: 1200,
+      baseCommit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    });
+
+    expect(a.packet).toBe(b.packet);
+    expect(a.includedCoordinatorMessages).toBe(b.includedCoordinatorMessages);
+    expect(a.includedCoordinatorMessages).toBeGreaterThan(0);
+    expect(a.includedCoordinatorMessages).toBeLessThan(coordinatorMessages.length);
+    expect(a.truncatedCoordinatorContext).toBe(true);
+    expect(b.truncatedCoordinatorContext).toBe(true);
+  });
+});

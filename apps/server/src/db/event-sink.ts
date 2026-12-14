@@ -60,7 +60,7 @@ export class EventUpcasterRegistry {
 
   upcast(eventType: string, version: number, payload: unknown): UpcastResult {
     const byVersion = this.upcasters.get(eventType);
-    if (!byVersion) {
+    if (!byVersion?.has(version)) {
       return { eventVersion: version, payload };
     }
     let currentVersion = version;
@@ -126,6 +126,16 @@ export class EventSink {
 
   private readonly stmtInsertProject: Database.Statement;
   private readonly stmtInsertRepo: Database.Statement;
+  private readonly stmtAttachRepo: Database.Statement;
+  private readonly stmtDetachRepo: Database.Statement;
+  private readonly stmtSetPrimaryRepo: Database.Statement;
+  private readonly stmtResetCoordinatorCheckpoint: Database.Statement;
+  private readonly stmtSupersedeActiveSessions: Database.Statement;
+  private readonly stmtSelectThreadWorktreeRepos: Database.Statement;
+  private readonly stmtUpdateProjectLibrary: Database.Statement;
+  private readonly stmtUpdateChatLibrary: Database.Statement;
+  private stmtMoveChat: Database.Statement | null = null;
+  private readonly stmtMigrateMainChatThread: Database.Statement;
   private readonly stmtInsertThread: Database.Statement;
   private readonly stmtUpdateThreadEngine: Database.Statement;
   private readonly stmtUpdateThreadStatus: Database.Statement;
@@ -155,7 +165,6 @@ export class EventSink {
   private readonly stmtUpdateTurnCompleted: Database.Statement;
   private readonly stmtUpdateTurnFailed: Database.Statement;
   private readonly stmtUpdateTurnInterrupted: Database.Statement;
-  private readonly stmtSelectTurn: Database.Statement;
 
   private readonly stmtInsertMessage: Database.Statement;
   private readonly stmtUpdateMessageComplete: Database.Statement;
@@ -163,15 +172,12 @@ export class EventSink {
 
   private readonly stmtInsertToolCall: Database.Statement;
   private readonly stmtUpdateToolCallCompleted: Database.Statement;
-  private readonly stmtSelectToolCall: Database.Statement;
 
   private readonly stmtInsertPermission: Database.Statement;
   private readonly stmtUpdatePermissionStatus: Database.Statement;
-  private readonly stmtSelectPermission: Database.Statement;
 
   private readonly stmtUpdateProjectSettings: Database.Statement;
   private readonly stmtUpdateThreadRouting: Database.Statement;
-  private readonly stmtUpdateThreadUsedFamilies: Database.Statement;
   private readonly stmtUpdateThreadReminderScheduled: Database.Statement;
   private readonly stmtUpdateThreadReminderCancelled: Database.Statement;
   private readonly stmtUpdateThreadReminderTriggered: Database.Statement;
@@ -181,7 +187,14 @@ export class EventSink {
   private readonly stmtUpsertBtwChip: Database.Statement;
   private readonly stmtUpdateBtwChipsStatusByWorker: Database.Statement;
   private readonly stmtUpdateBtwChipsEngineByWorker: Database.Statement;
-  private readonly stmtSelectBtwChipsByWorker: Database.Statement;
+  private readonly stmtUpsertSubscription: Database.Statement;
+  private readonly stmtDeleteSubscription: Database.Statement;
+  private readonly stmtDeleteSubscriptionDedupe: Database.Statement;
+  private readonly stmtUpsertSubscriptionDedupe: Database.Statement;
+  private readonly stmtIncrementSubscriptionDedupeCount: Database.Statement;
+  private readonly txCommit: Database.Transaction<
+    (input: EventSinkCommitInput, now: number) => EventSinkCommitResult
+  >;
 
   constructor(mainDb: MainDb, upcasters = new EventUpcasterRegistry()) {
     this.db = mainDb;
@@ -196,9 +209,10 @@ export class EventSink {
        VALUES (?, ?, ?, ?)`,
     );
     this.stmtMaxProjectSeq = w.prepare(
-      `SELECT COALESCE(MAX(seq), 0) AS max_seq
-       FROM event_log
-       WHERE project_id = ? OR event_type = 'EngineCircuitUpdated'`,
+      `SELECT MAX(
+         COALESCE((SELECT MAX(seq) FROM event_log WHERE project_id = ?), 0),
+         COALESCE((SELECT MAX(seq) FROM event_log WHERE event_type = 'EngineCircuitUpdated'), 0)
+       ) AS max_seq`,
     );
     this.stmtInsertEvent = w.prepare(
       `INSERT INTO event_log
@@ -226,6 +240,49 @@ export class EventSink {
          (id, project_id, root_path, checkout_identity, default_base_branch, is_primary)
        VALUES (?, ?, ?, ?, ?, ?)`,
     );
+    this.stmtAttachRepo = w.prepare(
+      `INSERT INTO project_repositories
+         (id, project_id, root_path, checkout_identity, default_base_branch, is_primary, attached)
+       VALUES (?, ?, ?, ?, ?, 0, 1)
+       ON CONFLICT(id) DO UPDATE SET attached = 1, default_base_branch = excluded.default_base_branch
+       WHERE attached = 0 AND project_id = excluded.project_id AND root_path = excluded.root_path
+         AND checkout_identity = excluded.checkout_identity`,
+    );
+    this.stmtDetachRepo = w.prepare(`UPDATE project_repositories SET attached = 0 WHERE id = ?`);
+    this.stmtSetPrimaryRepo = w.prepare(
+      `UPDATE project_repositories SET is_primary = CASE WHEN id = ? THEN 1 ELSE 0 END WHERE project_id = ?`,
+    );
+    this.stmtResetCoordinatorCheckpoint = w.prepare(
+      `UPDATE threads SET latest_checkpoint_ref = NULL, revision = revision + 1, updated_at = ?
+       WHERE id = ?
+       RETURNING *`,
+    );
+    this.stmtSupersedeActiveSessions = w.prepare(
+      `UPDATE engine_sessions SET status = 'superseded' WHERE thread_id = ? AND status = 'active'`,
+    );
+    this.stmtSelectThreadWorktreeRepos = w.prepare(
+      `SELECT repo_id FROM thread_worktrees WHERE thread_id = ?`,
+    );
+    this.stmtUpdateProjectLibrary = w.prepare(
+      `UPDATE projects
+       SET name = ?, library_status = ?, library_changed_at = ?, library_version = ?, updated_at = ?
+       WHERE id = ? AND library_version = ?`,
+    );
+    this.stmtUpdateChatLibrary = w.prepare(
+      `UPDATE threads
+       SET title = ?, library_status = ?, library_changed_at = ?, library_version = ?,
+           updated_at = ?, revision = revision + 1
+       WHERE id = ? AND role = 'chat' AND project_id IS ? AND library_version = ?`,
+    );
+    this.stmtMigrateMainChatThread = w.prepare(
+      `UPDATE threads
+       SET role = 'chat', title = ?, repo_id = NULL,
+           latest_checkpoint_ref = NULL, latest_checkpoint_summary = NULL,
+           finish_summary = NULL, finish_next_steps = NULL, conflict_thread_ids_json = '[]',
+           revision = revision + 1
+       WHERE id = ?
+       RETURNING *`,
+    );
     this.stmtInsertThread = w.prepare(
       `INSERT INTO threads
          (id, project_id, repo_id, role, origin, arena_group_id, parent_thread_id,
@@ -238,13 +295,16 @@ export class EventSink {
     this.stmtUpdateThreadEngine = w.prepare(
       `UPDATE threads
        SET preferred_engine = ?, preferred_model = ?, preferred_effort = ?,
+           used_families_json = COALESCE(?, used_families_json),
            revision = revision + 1, updated_at = ?
-       WHERE id = ?`,
+       WHERE id = ?
+       RETURNING *`,
     );
     this.stmtUpdateThreadStatus = w.prepare(
       `UPDATE threads
        SET status = ?, revision = revision + 1, updated_at = ?
-       WHERE id = ?`,
+       WHERE id = ?
+       RETURNING *`,
     );
     this.stmtUpdateThreadCheckpoint = w.prepare(
       `UPDATE threads
@@ -254,7 +314,8 @@ export class EventSink {
     this.stmtUpdateThreadConflicts = w.prepare(
       `UPDATE threads
        SET conflict_thread_ids_json = ?, revision = revision + 1, updated_at = ?
-       WHERE id = ?`,
+       WHERE id = ?
+       RETURNING *`,
     );
     this.stmtSelectThread = w.prepare(`SELECT * FROM threads WHERE id = ?`);
 
@@ -285,12 +346,14 @@ export class EventSink {
     this.stmtUpdateThreadFinished = w.prepare(
       `UPDATE threads
        SET finish_summary = ?, finish_next_steps = ?, revision = ?, updated_at = ?
-       WHERE id = ?`,
+       WHERE id = ?
+       RETURNING *`,
     );
     this.stmtUpdateThreadCheckpointSummary = w.prepare(
       `UPDATE threads
        SET latest_checkpoint_summary = ?, finish_next_steps = ?, revision = ?, updated_at = ?
-       WHERE id = ?`,
+       WHERE id = ?
+       RETURNING *`,
     );
     this.stmtUpsertSharedContextDoc = w.prepare(
       `INSERT OR REPLACE INTO shared_context_docs
@@ -333,26 +396,31 @@ export class EventSink {
       `UPDATE turns
        SET status = 'dispatched', engine_session_id = ?,
            start_checkpoint_ref = ?, preamble_blob_sha256 = ?
-       WHERE id = ?`,
+       WHERE id = ?
+       RETURNING *`,
     );
-    this.stmtUpdateTurnStreaming = w.prepare(`UPDATE turns SET status = 'streaming' WHERE id = ?`);
+    this.stmtUpdateTurnStreaming = w.prepare(
+      `UPDATE turns SET status = 'streaming' WHERE id = ? RETURNING *`,
+    );
     this.stmtUpdateTurnCompleted = w.prepare(
       `UPDATE turns
        SET status = 'completed', end_checkpoint_ref = ?, ended_at = ?
-       WHERE id = ?`,
+       WHERE id = ?
+       RETURNING *`,
     );
     this.stmtUpdateTurnFailed = w.prepare(
       `UPDATE turns
        SET status = 'failed', error_kind = ?, error_detail = ?,
            end_checkpoint_ref = ?, ended_at = ?
-       WHERE id = ?`,
+       WHERE id = ?
+       RETURNING *`,
     );
     this.stmtUpdateTurnInterrupted = w.prepare(
       `UPDATE turns
        SET status = 'interrupted', error_detail = ?, ended_at = ?
-       WHERE id = ?`,
+       WHERE id = ?
+       RETURNING *`,
     );
-    this.stmtSelectTurn = w.prepare(`SELECT * FROM turns WHERE id = ?`);
 
     this.stmtInsertMessage = w.prepare(
       `INSERT INTO messages
@@ -373,9 +441,8 @@ export class EventSink {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtUpdateToolCallCompleted = w.prepare(
-      `UPDATE tool_calls SET status = ?, output_blob_sha256 = ? WHERE id = ?`,
+      `UPDATE tool_calls SET status = ?, output_blob_sha256 = ? WHERE id = ? RETURNING *`,
     );
-    this.stmtSelectToolCall = w.prepare(`SELECT * FROM tool_calls WHERE id = ?`);
 
     this.stmtInsertPermission = w.prepare(
       `INSERT INTO permissions
@@ -385,9 +452,8 @@ export class EventSink {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtUpdatePermissionStatus = w.prepare(
-      `UPDATE permissions SET status = ?, resolved_at = ? WHERE id = ?`,
+      `UPDATE permissions SET status = ?, resolved_at = ? WHERE id = ? RETURNING *`,
     );
-    this.stmtSelectPermission = w.prepare(`SELECT * FROM permissions WHERE id = ?`);
 
     this.stmtUpdateProjectSettings = w.prepare(
       `UPDATE projects
@@ -398,33 +464,32 @@ export class EventSink {
     );
     this.stmtUpdateThreadRouting = w.prepare(
       `UPDATE threads
-       SET routing_json = ?, updated_at = ?
-       WHERE id = ?`,
-    );
-    this.stmtUpdateThreadUsedFamilies = w.prepare(
-      `UPDATE threads
-       SET used_families_json = ?
-       WHERE id = ?`,
+       SET routing_json = ?, used_families_json = COALESCE(?, used_families_json), updated_at = ?
+       WHERE id = ?
+       RETURNING *`,
     );
     this.stmtUpdateThreadReminderScheduled = w.prepare(
       `UPDATE threads
        SET status = 'reminded', remind_at = ?, remind_note = ?,
            revision = revision + 1, updated_at = ?
-       WHERE id = ?`,
+       WHERE id = ?
+       RETURNING *`,
     );
     this.stmtUpdateThreadReminderCancelled = w.prepare(
       `UPDATE threads
        SET status = CASE WHEN status = 'reminded' THEN 'idle' ELSE status END,
            remind_at = NULL, remind_note = NULL,
            revision = revision + 1, updated_at = ?
-       WHERE id = ?`,
+       WHERE id = ?
+       RETURNING *`,
     );
     this.stmtUpdateThreadReminderTriggered = w.prepare(
       `UPDATE threads
        SET status = CASE WHEN status = 'reminded' THEN 'idle' ELSE status END,
            remind_at = NULL, remind_note = NULL,
            revision = revision + 1, updated_at = ?
-       WHERE id = ?`,
+       WHERE id = ?
+       RETURNING *`,
     );
     this.stmtUpsertArena = w.prepare(
       `INSERT OR REPLACE INTO arenas
@@ -450,13 +515,126 @@ export class EventSink {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtUpdateBtwChipsStatusByWorker = w.prepare(
-      `UPDATE btw_chips SET status = ? WHERE worker_thread_id = ?`,
+      `UPDATE btw_chips SET status = ? WHERE worker_thread_id = ? RETURNING *`,
     );
     this.stmtUpdateBtwChipsEngineByWorker = w.prepare(
-      `UPDATE btw_chips SET engine = ? WHERE worker_thread_id = ?`,
+      `UPDATE btw_chips SET engine = ? WHERE worker_thread_id = ? RETURNING *`,
     );
-    this.stmtSelectBtwChipsByWorker = w.prepare(
-      `SELECT * FROM btw_chips WHERE worker_thread_id = ? ORDER BY ordinal ASC`,
+    this.stmtUpsertSubscription = w.prepare(
+      `INSERT INTO subscriptions
+         (id, project_id, name, source, config_json, cursor_state_json, enabled,
+          trust_level, last_triggered_at, last_error, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         project_id = excluded.project_id,
+         name = excluded.name,
+         source = excluded.source,
+         config_json = excluded.config_json,
+         cursor_state_json = excluded.cursor_state_json,
+         enabled = excluded.enabled,
+         trust_level = excluded.trust_level,
+         last_triggered_at = excluded.last_triggered_at,
+         last_error = excluded.last_error,
+         created_at = excluded.created_at,
+         updated_at = excluded.updated_at`,
+    );
+    this.stmtDeleteSubscription = w.prepare(`DELETE FROM subscriptions WHERE id = ?`);
+    this.stmtDeleteSubscriptionDedupe = w.prepare(
+      `DELETE FROM subscription_trigger_dedupe WHERE subscription_id = ?`,
+    );
+    this.stmtUpsertSubscriptionDedupe = w.prepare(
+      `INSERT INTO subscription_trigger_dedupe
+         (subscription_id, dedupe_key, inbox_item_id, triggered_at, event_seq)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (subscription_id, dedupe_key) DO UPDATE SET
+         inbox_item_id = excluded.inbox_item_id,
+         triggered_at = excluded.triggered_at,
+         event_seq = excluded.event_seq`,
+    );
+    this.stmtIncrementSubscriptionDedupeCount = w.prepare(
+      `UPDATE subscriptions
+       SET dedupe_accepted_count = dedupe_accepted_count + 1
+       WHERE id = ?`,
+    );
+
+    this.txCommit = w.transaction(
+      (input: EventSinkCommitInput, now: number): EventSinkCommitResult => {
+        const existingReceipt = this.stmtFindReceipt.get(input.commandId) as
+          | { result_seq: number }
+          | undefined;
+        if (existingReceipt) {
+          return {
+            duplicate: true,
+            prevSeq: existingReceipt.result_seq,
+            seq: existingReceipt.result_seq,
+            events: [],
+            ops: [],
+          };
+        }
+
+        const prevSeqRow = this.stmtMaxProjectSeq.get(input.projectId) as
+          | { max_seq: number }
+          | undefined;
+        const prevSeq = prevSeqRow?.max_seq ?? 0;
+
+        const committedEvents: CommittedEventRecord[] = [];
+        const ops: ProjectionOp[] = [];
+        let lastSeq = prevSeq;
+
+        for (const event of input.events) {
+          const info = this.stmtInsertEvent.run(
+            event.eventId,
+            event.projectId,
+            event.repoId,
+            event.aggregateKind,
+            event.aggregateId,
+            event.eventType,
+            event.eventVersion,
+            event.commandId,
+            JSON.stringify(event.payload),
+            event.createdAt,
+          );
+          const seq = Number(info.lastInsertRowid);
+          lastSeq = seq;
+          committedEvents.push({ seq, event });
+          this.applyProjectionAndCollectOps(event, seq, ops);
+        }
+
+        for (const effect of input.outboxEffects) {
+          const effectId = effect.id;
+          if (
+            effect.effectType === "START_TURN" &&
+            (effect.idempotencyClass as string) !== "at-most-once"
+          ) {
+            throw new Error(
+              `Invariant violation: START_TURN outbox effect ${effectId} must have idempotencyClass 'at-most-once'`,
+            );
+          }
+          this.stmtInsertOutbox.run(
+            effect.id,
+            effect.projectId,
+            effect.effectType,
+            effect.idempotencyClass,
+            JSON.stringify(effect.payload),
+            lastSeq,
+            now,
+          );
+        }
+
+        this.stmtInsertReceipt.run(input.commandId, input.commandType, lastSeq, now);
+
+        if (input.beforeCommitHook) {
+          input.beforeCommitHook();
+        }
+
+        return {
+          duplicate: false,
+          prevSeq,
+          seq: lastSeq,
+          events: committedEvents,
+          ops,
+        };
+      },
     );
   }
 
@@ -465,87 +643,7 @@ export class EventSink {
   }
 
   commit(input: EventSinkCommitInput): EventSinkCommitResult {
-    const now = input.now ?? Date.now();
-
-    const runTx = this.db.writer.transaction((): EventSinkCommitResult => {
-      const existingReceipt = this.stmtFindReceipt.get(input.commandId) as
-        | { result_seq: number }
-        | undefined;
-      if (existingReceipt) {
-        return {
-          duplicate: true,
-          prevSeq: existingReceipt.result_seq,
-          seq: existingReceipt.result_seq,
-          events: [],
-          ops: [],
-        };
-      }
-
-      const prevSeqRow = this.stmtMaxProjectSeq.get(input.projectId) as
-        | { max_seq: number }
-        | undefined;
-      const prevSeq = prevSeqRow?.max_seq ?? 0;
-
-      const committedEvents: CommittedEventRecord[] = [];
-      const ops: ProjectionOp[] = [];
-      let lastSeq = prevSeq;
-
-      for (const event of input.events) {
-        const info = this.stmtInsertEvent.run(
-          event.eventId,
-          event.projectId,
-          event.repoId,
-          event.aggregateKind,
-          event.aggregateId,
-          event.eventType,
-          event.eventVersion,
-          event.commandId,
-          JSON.stringify(event.payload),
-          event.createdAt,
-        );
-        const seq = Number(info.lastInsertRowid);
-        lastSeq = seq;
-        committedEvents.push({ seq, event });
-        this.applyProjectionAndCollectOps(event, seq, ops);
-      }
-
-      for (const effect of input.outboxEffects) {
-        const effectId = effect.id;
-        if (
-          effect.effectType === "START_TURN" &&
-          (effect.idempotencyClass as string) !== "at-most-once"
-        ) {
-          throw new Error(
-            `Invariant violation: START_TURN outbox effect ${effectId} must have idempotencyClass 'at-most-once'`,
-          );
-        }
-        this.stmtInsertOutbox.run(
-          effect.id,
-          effect.projectId,
-          effect.effectType,
-          effect.idempotencyClass,
-          JSON.stringify(effect.payload),
-          lastSeq,
-          now,
-        );
-      }
-
-      this.stmtInsertReceipt.run(input.commandId, input.commandType, lastSeq, now);
-
-      if (input.beforeCommitHook) {
-        input.beforeCommitHook();
-      }
-
-      return {
-        duplicate: false,
-        prevSeq,
-        seq: lastSeq,
-        events: committedEvents,
-        ops,
-      };
-    });
-
-    return runTx();
+    return this.txCommit(input, input.now ?? Date.now());
   }
 
   /** 所属変更を含む全体の再構築では null を渡し、全購読先を seq 順に再生する。 */
@@ -570,19 +668,21 @@ export class EventSink {
     });
   }
 
-  private readThreadProjection(threadId: string): Thread | null {
-    const row = this.stmtSelectThread.get(threadId) as Record<string, unknown> | undefined;
+  private mapThreadRow(row: Record<string, unknown> | undefined): Thread | null {
     if (!row) {
       return null;
     }
     let conflictThreadIds: string[] = [];
-    try {
-      const parsed: unknown = JSON.parse(String(row.conflict_thread_ids_json ?? "[]"));
-      if (Array.isArray(parsed)) {
-        conflictThreadIds = parsed.filter((v): v is string => typeof v === "string");
+    const rawConflicts = row.conflict_thread_ids_json;
+    if (typeof rawConflicts === "string" && rawConflicts !== "[]" && rawConflicts.length > 2) {
+      try {
+        const parsed: unknown = JSON.parse(rawConflicts);
+        if (Array.isArray(parsed)) {
+          conflictThreadIds = parsed.filter((v): v is string => typeof v === "string");
+        }
+      } catch {
+        conflictThreadIds = [];
       }
-    } catch {
-      conflictThreadIds = [];
     }
     let routing: WorkerRoutingMetadata | null = null;
     if (typeof row.routing_json === "string" && row.routing_json.length > 0) {
@@ -656,8 +756,13 @@ export class EventSink {
     };
   }
 
-  private readTurnProjection(turnId: string): Turn | null {
-    const row = this.stmtSelectTurn.get(turnId) as Record<string, unknown> | undefined;
+  private readThreadProjection(threadId: string): Thread | null {
+    return this.mapThreadRow(
+      this.stmtSelectThread.get(threadId) as Record<string, unknown> | undefined,
+    );
+  }
+
+  private mapTurnRow(row: Record<string, unknown> | undefined): Turn | null {
     if (!row) {
       return null;
     }
@@ -678,8 +783,7 @@ export class EventSink {
     };
   }
 
-  private readToolCallProjection(toolCallId: string): ToolCallItem | null {
-    const row = this.stmtSelectToolCall.get(toolCallId) as Record<string, unknown> | undefined;
+  private mapToolCallRow(row: Record<string, unknown> | undefined): ToolCallItem | null {
     if (!row) {
       return null;
     }
@@ -699,8 +803,7 @@ export class EventSink {
     };
   }
 
-  private readPermissionProjection(permissionId: string): Permission | null {
-    const row = this.stmtSelectPermission.get(permissionId) as Record<string, unknown> | undefined;
+  private mapPermissionRow(row: Record<string, unknown> | undefined): Permission | null {
     if (!row) {
       return null;
     }
@@ -722,6 +825,28 @@ export class EventSink {
         subscription_id: (row.subscription_id as string | null | undefined) ?? null,
       }),
     };
+  }
+
+  private emitBtwChipOps(rows: Array<Record<string, unknown>>, ops: ProjectionOp[]): void {
+    if (rows.length === 0) {
+      return;
+    }
+    if (rows.length > 1) {
+      rows.sort((a, b) => Number(a.ordinal) - Number(b.ordinal));
+    }
+    for (const row of rows) {
+      const chip: BtwChipItem = {
+        kind: "btwChip",
+        id: String(row.id),
+        threadId: String(row.thread_id),
+        workerThreadId: String(row.worker_thread_id),
+        title: String(row.title),
+        readOnly: Number(row.read_only ?? 0) !== 0,
+        ...(row.engine ? { engine: row.engine as EngineId } : {}),
+        ...(row.status ? { status: row.status as ThreadStatus } : {}),
+      };
+      ops.push({ op: "btw.updated", chip });
+    }
   }
 
   private applyProjectionAndCollectOps(
@@ -767,52 +892,33 @@ export class EventSink {
       case "RepositoryDetached":
       case "PrimaryRepositoryChanged": {
         const { repository, primaryRepoId, resetCoordinatorIds } = event.payload;
-        const writer = this.db.writer;
         if (event.eventType === "RepositoryAttached") {
-          const result = writer
-            .prepare(`INSERT INTO project_repositories (id, project_id, root_path, checkout_identity, default_base_branch, is_primary, attached)
-            VALUES (?, ?, ?, ?, ?, 0, 1)
-            ON CONFLICT(id) DO UPDATE SET attached = 1, default_base_branch = excluded.default_base_branch
-            WHERE attached = 0 AND project_id = excluded.project_id AND root_path = excluded.root_path
-              AND checkout_identity = excluded.checkout_identity`)
-            .run(
-              repository.id,
-              repository.projectId,
-              repository.rootPath,
-              repository.checkoutIdentity ?? null,
-              repository.defaultBaseBranch,
-            );
+          const result = this.stmtAttachRepo.run(
+            repository.id,
+            repository.projectId,
+            repository.rootPath,
+            repository.checkoutIdentity ?? null,
+            repository.defaultBaseBranch,
+          );
           if (result.changes !== 1)
             throw new Error("Repository checkout no longer matches its registration");
         } else if (event.eventType === "RepositoryDetached") {
-          writer
-            .prepare("UPDATE project_repositories SET attached = 0 WHERE id = ?")
-            .run(repository.id);
+          this.stmtDetachRepo.run(repository.id);
         }
-        writer
-          .prepare(
-            "UPDATE project_repositories SET is_primary = CASE WHEN id = ? THEN 1 ELSE 0 END WHERE project_id = ?",
-          )
-          .run(primaryRepoId, repository.projectId);
+        this.stmtSetPrimaryRepo.run(primaryRepoId, repository.projectId);
         for (const threadId of resetCoordinatorIds) {
-          writer
-            .prepare(
-              "UPDATE threads SET latest_checkpoint_ref = NULL, revision = revision + 1, updated_at = ? WHERE id = ?",
-            )
-            .run(event.createdAt, threadId);
-          writer
-            .prepare(
-              "UPDATE engine_sessions SET status = 'superseded' WHERE thread_id = ? AND status = 'active'",
-            )
-            .run(threadId);
-          const previous = writer
-            .prepare("SELECT repo_id FROM thread_worktrees WHERE thread_id = ?")
-            .all(threadId) as { repo_id: string }[];
+          const updatedRow = this.stmtResetCoordinatorCheckpoint.get(event.createdAt, threadId) as
+            | Record<string, unknown>
+            | undefined;
+          this.stmtSupersedeActiveSessions.run(threadId);
+          const previous = this.stmtSelectThreadWorktreeRepos.all(threadId) as {
+            repo_id: string;
+          }[];
           for (const row of previous) {
             this.stmtDeleteWorktree.run(threadId, row.repo_id);
             ops.push({ op: "worktree.removed", threadId, repoId: row.repo_id });
           }
-          const thread = this.readThreadProjection(threadId);
+          const thread = this.mapThreadRow(updatedRow);
           if (thread) ops.push({ op: "thread.upserted", thread });
         }
         ops.push({
@@ -824,23 +930,27 @@ export class EventSink {
       }
       case "LibraryItemChanged": {
         const { target, name, library } = event.payload;
-        const fields = [name, library.status, library.changedAt, library.version, event.createdAt];
-        const writer = this.db.writer;
         const result =
           target.kind === "project"
-            ? writer
-                .prepare(`UPDATE projects SET name=?,library_status=?,library_changed_at=?,library_version=?,updated_at=?
-              WHERE id=? AND library_version=?`)
-                .run(...fields, event.projectId, library.version - 1)
-            : writer
-                .prepare(`UPDATE threads SET title=?,library_status=?,library_changed_at=?,library_version=?,updated_at=?,revision=revision+1
-              WHERE id=? AND role='chat' AND project_id IS ? AND library_version=?`)
-                .run(
-                  ...fields,
-                  target.threadId,
-                  event.projectId === CHAT_SCOPE ? null : event.projectId,
-                  library.version - 1,
-                );
+            ? this.stmtUpdateProjectLibrary.run(
+                name,
+                library.status,
+                library.changedAt,
+                library.version,
+                event.createdAt,
+                event.projectId,
+                library.version - 1,
+              )
+            : this.stmtUpdateChatLibrary.run(
+                name,
+                library.status,
+                library.changedAt,
+                library.version,
+                event.createdAt,
+                target.threadId,
+                event.projectId === CHAT_SCOPE ? null : event.projectId,
+                library.version - 1,
+              );
         if (result.changes !== 1) throw new Error("Library item changed");
         // 追加・除外をまとめた購読の再同期を Gateway が行う。Git や Worker の状態は変更しない。
         break;
@@ -849,20 +959,16 @@ export class EventSink {
         break;
       case "ChatMoved":
       case "MainChatMigrated": {
-        const writer = this.db.writer;
         const { threadId } = event.payload;
+        let updatedRow: Record<string, unknown> | undefined;
         if (event.eventType === "MainChatMigrated") {
+          const writer = this.db.writer;
           const { coordinator, title } = event.payload;
           this.insertThreadRow(coordinator);
           // ユーザーの履歴は元の ID に残し、管理用の参照だけ新しい Coordinator に渡す。
-          writer
-            .prepare(
-              `UPDATE threads SET role='chat', title=?, repo_id=NULL,
-                latest_checkpoint_ref=NULL, latest_checkpoint_summary=NULL,
-                finish_summary=NULL, finish_next_steps=NULL, conflict_thread_ids_json='[]',
-                revision=revision+1 WHERE id=?`,
-            )
-            .run(title, threadId);
+          updatedRow = this.stmtMigrateMainChatThread.get(title, threadId) as
+            | Record<string, unknown>
+            | undefined;
           for (const table of ["coordinator_inbox", "thread_worktrees", "btw_chips"]) {
             writer
               .prepare(`UPDATE ${table} SET thread_id=? WHERE thread_id=?`)
@@ -885,24 +991,24 @@ export class EventSink {
             .run(coordinator.id, event.projectId, threadId);
           ops.push({ op: "thread.upserted", thread: coordinator });
         } else {
-          const result = writer
-            .prepare(`UPDATE threads SET project_id=?,chat_context_start=?,revision=revision+1,updated_at=?
-            WHERE id=? AND role='chat' AND project_id IS ?`)
-            .run(
-              event.projectId === CHAT_SCOPE ? null : event.projectId,
-              event.payload.chatContextStart,
-              event.createdAt,
-              threadId,
-              event.payload.previousProjectId,
-            );
-          if (result.changes !== 1) throw new Error("Chat membership has changed");
+          // Lazily prepared because EventSink is constructed before migrateChatThreads adds chat_context_start on legacy DBs.
+          this.stmtMoveChat ??= this.db.writer.prepare(
+            `UPDATE threads
+             SET project_id = ?, chat_context_start = ?, revision = revision + 1, updated_at = ?
+             WHERE id = ? AND role = 'chat' AND project_id IS ?
+             RETURNING *`,
+          );
+          updatedRow = this.stmtMoveChat.get(
+            event.projectId === CHAT_SCOPE ? null : event.projectId,
+            event.payload.chatContextStart,
+            event.createdAt,
+            threadId,
+            event.payload.previousProjectId,
+          ) as Record<string, unknown> | undefined;
+          if (!updatedRow) throw new Error("Chat membership has changed");
         }
-        writer
-          .prepare(
-            "UPDATE engine_sessions SET status='superseded' WHERE thread_id=? AND status='active'",
-          )
-          .run(threadId);
-        const thread = this.readThreadProjection(threadId);
+        this.stmtSupersedeActiveSessions.run(threadId);
+        const thread = this.mapThreadRow(updatedRow);
         if (thread) ops.push({ op: "thread.upserted", thread });
         break;
       }
@@ -914,58 +1020,40 @@ export class EventSink {
 
       case "ThreadEngineSwitched": {
         const prev = this.readThreadProjection(event.payload.threadId);
-        this.stmtUpdateThreadEngine.run(
-          event.payload.engine,
-          event.payload.model,
-          event.payload.effort,
-          event.createdAt,
-          event.payload.threadId,
-        );
+        let nextFamiliesJson: string | null = null;
         if (prev) {
           const mergedFamilies = new Set<ModelFamily>(prev.usedFamilies ?? []);
           mergedFamilies.add(inferModelFamily(prev.preferredEngine, prev.preferredModel));
           mergedFamilies.add(inferModelFamily(event.payload.engine, event.payload.model));
-          this.stmtUpdateThreadUsedFamilies.run(
-            JSON.stringify(Array.from(mergedFamilies)),
-            event.payload.threadId,
-          );
+          nextFamiliesJson = JSON.stringify(Array.from(mergedFamilies));
         }
-        const updated = this.readThreadProjection(event.payload.threadId);
+        const updatedRow = this.stmtUpdateThreadEngine.get(
+          event.payload.engine,
+          event.payload.model,
+          event.payload.effort,
+          nextFamiliesJson,
+          event.createdAt,
+          event.payload.threadId,
+        ) as Record<string, unknown> | undefined;
+        const updated = this.mapThreadRow(updatedRow);
         if (updated) {
           ops.push({ op: "thread.upserted", thread: updated });
         }
-        const btwChange = this.stmtUpdateBtwChipsEngineByWorker.run(
+        const chipRows = this.stmtUpdateBtwChipsEngineByWorker.all(
           event.payload.engine,
           event.payload.threadId,
-        );
-        if (btwChange.changes > 0) {
-          const chipRows = this.stmtSelectBtwChipsByWorker.all(event.payload.threadId) as Array<
-            Record<string, unknown>
-          >;
-          for (const row of chipRows) {
-            const chip: BtwChipItem = {
-              kind: "btwChip",
-              id: String(row.id),
-              threadId: String(row.thread_id),
-              workerThreadId: String(row.worker_thread_id),
-              title: String(row.title),
-              readOnly: Number(row.read_only ?? 0) !== 0,
-              ...(row.engine ? { engine: row.engine as EngineId } : {}),
-              ...(row.status ? { status: row.status as ThreadStatus } : {}),
-            };
-            ops.push({ op: "btw.updated", chip });
-          }
-        }
+        ) as Array<Record<string, unknown>>;
+        this.emitBtwChipOps(chipRows, ops);
         break;
       }
 
       case "ThreadStatusChanged": {
-        this.stmtUpdateThreadStatus.run(
+        const updatedRow = this.stmtUpdateThreadStatus.get(
           event.payload.status,
           event.createdAt,
           event.payload.threadId,
-        );
-        const updated = this.readThreadProjection(event.payload.threadId);
+        ) as Record<string, unknown> | undefined;
+        const updated = this.mapThreadRow(updatedRow);
         if (updated) {
           ops.push({ op: "thread.upserted", thread: updated });
         }
@@ -996,13 +1084,13 @@ export class EventSink {
       }
 
       case "TurnDispatched": {
-        this.stmtUpdateTurnDispatched.run(
+        const updatedRow = this.stmtUpdateTurnDispatched.get(
           event.payload.engineSessionId,
           event.payload.startCheckpointRef,
           event.payload.preambleBlobSha256,
           event.payload.turnId,
-        );
-        const updated = this.readTurnProjection(event.payload.turnId);
+        ) as Record<string, unknown> | undefined;
+        const updated = this.mapTurnRow(updatedRow);
         if (updated) {
           ops.push({ op: "turn.upserted", turn: updated });
         }
@@ -1010,8 +1098,10 @@ export class EventSink {
       }
 
       case "TurnStreaming": {
-        this.stmtUpdateTurnStreaming.run(event.payload.turnId);
-        const updated = this.readTurnProjection(event.payload.turnId);
+        const updatedRow = this.stmtUpdateTurnStreaming.get(event.payload.turnId) as
+          | Record<string, unknown>
+          | undefined;
+        const updated = this.mapTurnRow(updatedRow);
         if (updated) {
           ops.push({ op: "turn.upserted", turn: updated });
         }
@@ -1019,11 +1109,11 @@ export class EventSink {
       }
 
       case "TurnCompleted": {
-        this.stmtUpdateTurnCompleted.run(
+        const updatedRow = this.stmtUpdateTurnCompleted.get(
           event.payload.endCheckpointRef,
           event.payload.endedAt,
           event.payload.turnId,
-        );
+        ) as Record<string, unknown> | undefined;
         if (event.payload.endCheckpointRef) {
           this.stmtUpdateThreadCheckpoint.run(
             event.payload.endCheckpointRef,
@@ -1031,7 +1121,7 @@ export class EventSink {
             event.payload.threadId,
           );
         }
-        const updated = this.readTurnProjection(event.payload.turnId);
+        const updated = this.mapTurnRow(updatedRow);
         if (updated) {
           ops.push({ op: "turn.upserted", turn: updated });
         }
@@ -1039,13 +1129,13 @@ export class EventSink {
       }
 
       case "TurnFailed": {
-        this.stmtUpdateTurnFailed.run(
+        const updatedRow = this.stmtUpdateTurnFailed.get(
           event.payload.errorKind,
           event.payload.errorDetail,
           event.payload.endCheckpointRef,
           event.payload.endedAt,
           event.payload.turnId,
-        );
+        ) as Record<string, unknown> | undefined;
         if (event.payload.endCheckpointRef) {
           this.stmtUpdateThreadCheckpoint.run(
             event.payload.endCheckpointRef,
@@ -1053,7 +1143,7 @@ export class EventSink {
             event.payload.threadId,
           );
         }
-        const updated = this.readTurnProjection(event.payload.turnId);
+        const updated = this.mapTurnRow(updatedRow);
         if (updated) {
           ops.push({ op: "turn.upserted", turn: updated });
         }
@@ -1061,12 +1151,12 @@ export class EventSink {
       }
 
       case "TurnInterrupted": {
-        this.stmtUpdateTurnInterrupted.run(
+        const updatedRow = this.stmtUpdateTurnInterrupted.get(
           event.payload.reason,
           event.payload.endedAt,
           event.payload.turnId,
-        );
-        const updated = this.readTurnProjection(event.payload.turnId);
+        ) as Record<string, unknown> | undefined;
+        const updated = this.mapTurnRow(updatedRow);
         if (updated) {
           ops.push({ op: "turn.upserted", turn: updated });
         }
@@ -1129,12 +1219,12 @@ export class EventSink {
       }
 
       case "ToolCallCompleted": {
-        this.stmtUpdateToolCallCompleted.run(
+        const updatedRow = this.stmtUpdateToolCallCompleted.get(
           event.payload.status,
           event.payload.outputBlobSha256,
           event.payload.toolCallId,
-        );
-        const updated = this.readToolCallProjection(event.payload.toolCallId);
+        ) as Record<string, unknown> | undefined;
+        const updated = this.mapToolCallRow(updatedRow);
         if (updated) {
           ops.push({ op: "toolCall.upserted", item: updated });
         }
@@ -1164,12 +1254,12 @@ export class EventSink {
       }
 
       case "PermissionResolved": {
-        this.stmtUpdatePermissionStatus.run(
+        const updatedRow = this.stmtUpdatePermissionStatus.get(
           event.payload.decision,
           event.payload.resolvedAt,
           event.payload.permissionId,
-        );
-        const updated = this.readPermissionProjection(event.payload.permissionId);
+        ) as Record<string, unknown> | undefined;
+        const updated = this.mapPermissionRow(updatedRow);
         if (updated) {
           ops.push({ op: "permission.upserted", permission: updated });
         }
@@ -1177,12 +1267,12 @@ export class EventSink {
       }
 
       case "PermissionCancelled": {
-        this.stmtUpdatePermissionStatus.run(
+        const updatedRow = this.stmtUpdatePermissionStatus.get(
           "cancelled",
           event.payload.resolvedAt,
           event.payload.permissionId,
-        );
-        const updated = this.readPermissionProjection(event.payload.permissionId);
+        ) as Record<string, unknown> | undefined;
+        const updated = this.mapPermissionRow(updatedRow);
         if (updated) {
           ops.push({ op: "permission.upserted", permission: updated });
         }
@@ -1190,12 +1280,12 @@ export class EventSink {
       }
 
       case "PermissionExpired": {
-        this.stmtUpdatePermissionStatus.run(
+        const updatedRow = this.stmtUpdatePermissionStatus.get(
           "expired",
           event.payload.resolvedAt,
           event.payload.permissionId,
-        );
-        const updated = this.readPermissionProjection(event.payload.permissionId);
+        ) as Record<string, unknown> | undefined;
+        const updated = this.mapPermissionRow(updatedRow);
         if (updated) {
           ops.push({ op: "permission.upserted", permission: updated });
         }
@@ -1229,12 +1319,12 @@ export class EventSink {
 
       case "ConflictsUpdated": {
         const conflictIds = [...new Set(event.payload.conflicts.map((c) => c.conflictingThreadId))];
-        this.stmtUpdateThreadConflicts.run(
+        const updatedRow = this.stmtUpdateThreadConflicts.get(
           JSON.stringify(conflictIds),
           event.createdAt,
           event.payload.threadId,
-        );
-        const updated = this.readThreadProjection(event.payload.threadId);
+        ) as Record<string, unknown> | undefined;
+        const updated = this.mapThreadRow(updatedRow);
         ops.push({
           op: "conflicts.updated",
           threadId: event.payload.threadId,
@@ -1287,14 +1377,14 @@ export class EventSink {
       }
 
       case "WorkerFinished": {
-        this.stmtUpdateThreadFinished.run(
+        const updatedRow = this.stmtUpdateThreadFinished.get(
           event.payload.summary,
           event.payload.nextSteps,
           event.payload.revision,
           event.createdAt,
           event.payload.threadId,
-        );
-        const updated = this.readThreadProjection(event.payload.threadId);
+        ) as Record<string, unknown> | undefined;
+        const updated = this.mapThreadRow(updatedRow);
         if (updated) {
           ops.push({ op: "thread.upserted", thread: updated });
         }
@@ -1302,14 +1392,14 @@ export class EventSink {
       }
 
       case "WorkerCheckpointRecorded": {
-        this.stmtUpdateThreadCheckpointSummary.run(
+        const updatedRow = this.stmtUpdateThreadCheckpointSummary.get(
           event.payload.summary,
           event.payload.nextSteps,
           event.payload.revision,
           event.createdAt,
           event.payload.threadId,
-        );
-        const updated = this.readThreadProjection(event.payload.threadId);
+        ) as Record<string, unknown> | undefined;
+        const updated = this.mapThreadRow(updatedRow);
         if (updated) {
           ops.push({ op: "thread.upserted", thread: updated });
         }
@@ -1482,13 +1572,13 @@ export class EventSink {
       }
 
       case "ReminderScheduled": {
-        this.stmtUpdateThreadReminderScheduled.run(
+        const updatedRow = this.stmtUpdateThreadReminderScheduled.get(
           event.payload.remindAt,
           event.payload.note,
           event.createdAt,
           event.payload.threadId,
-        );
-        const updated = this.readThreadProjection(event.payload.threadId);
+        ) as Record<string, unknown> | undefined;
+        const updated = this.mapThreadRow(updatedRow);
         if (updated) {
           ops.push({ op: "thread.upserted", thread: updated });
           this.syncBtwChipStatusProjection(event.payload.threadId, updated.status, ops);
@@ -1497,8 +1587,11 @@ export class EventSink {
       }
 
       case "ReminderCancelled": {
-        this.stmtUpdateThreadReminderCancelled.run(event.createdAt, event.payload.threadId);
-        const updated = this.readThreadProjection(event.payload.threadId);
+        const updatedRow = this.stmtUpdateThreadReminderCancelled.get(
+          event.createdAt,
+          event.payload.threadId,
+        ) as Record<string, unknown> | undefined;
+        const updated = this.mapThreadRow(updatedRow);
         if (updated) {
           ops.push({ op: "thread.upserted", thread: updated });
           this.syncBtwChipStatusProjection(event.payload.threadId, updated.status, ops);
@@ -1507,8 +1600,11 @@ export class EventSink {
       }
 
       case "ReminderTriggered": {
-        this.stmtUpdateThreadReminderTriggered.run(event.createdAt, event.payload.threadId);
-        const updated = this.readThreadProjection(event.payload.threadId);
+        const updatedRow = this.stmtUpdateThreadReminderTriggered.get(
+          event.createdAt,
+          event.payload.threadId,
+        ) as Record<string, unknown> | undefined;
+        const updated = this.mapThreadRow(updatedRow);
         if (updated) {
           ops.push({ op: "thread.upserted", thread: updated });
           this.syncBtwChipStatusProjection(event.payload.threadId, updated.status, ops);
@@ -1551,21 +1647,20 @@ export class EventSink {
 
       case "WorkerRouted": {
         const prev = this.readThreadProjection(event.payload.threadId);
-        this.stmtUpdateThreadRouting.run(
-          JSON.stringify(event.payload.routing),
-          event.createdAt,
-          event.payload.threadId,
-        );
+        let nextFamiliesJson: string | null = null;
         if (prev) {
           const mergedFamilies = new Set<ModelFamily>(prev.usedFamilies ?? []);
           mergedFamilies.add(inferModelFamily(prev.preferredEngine, prev.preferredModel));
           mergedFamilies.add(event.payload.routing.family);
-          this.stmtUpdateThreadUsedFamilies.run(
-            JSON.stringify(Array.from(mergedFamilies)),
-            event.payload.threadId,
-          );
+          nextFamiliesJson = JSON.stringify(Array.from(mergedFamilies));
         }
-        const updated = this.readThreadProjection(event.payload.threadId);
+        const updatedRow = this.stmtUpdateThreadRouting.get(
+          JSON.stringify(event.payload.routing),
+          nextFamiliesJson,
+          event.createdAt,
+          event.payload.threadId,
+        ) as Record<string, unknown> | undefined;
+        const updated = this.mapThreadRow(updatedRow);
         if (updated) {
           ops.push({ op: "thread.upserted", thread: updated });
         }
@@ -1582,10 +1677,8 @@ export class EventSink {
 
       case "SubscriptionDeleted": {
         const { subscriptionId } = event.payload;
-        this.db.writer.prepare(`DELETE FROM subscriptions WHERE id = ?`).run(subscriptionId);
-        this.db.writer
-          .prepare(`DELETE FROM subscription_trigger_dedupe WHERE subscription_id = ?`)
-          .run(subscriptionId);
+        this.stmtDeleteSubscription.run(subscriptionId);
+        this.stmtDeleteSubscriptionDedupe.run(subscriptionId);
         ops.push({ op: "subscription.removed", subscriptionId });
         break;
       }
@@ -1594,65 +1687,41 @@ export class EventSink {
         const { subscription, trigger, inboxItemId } = event.payload;
         this.upsertSubscriptionRow(subscription);
         if (inboxItemId !== null) {
-          this.db.writer
-            .prepare(
-              `INSERT INTO subscription_trigger_dedupe
-                 (subscription_id, dedupe_key, inbox_item_id, triggered_at, event_seq)
-               VALUES (?, ?, ?, ?, ?)
-               ON CONFLICT (subscription_id, dedupe_key) DO UPDATE SET
-                 inbox_item_id = excluded.inbox_item_id,
-                 triggered_at = excluded.triggered_at,
-                 event_seq = excluded.event_seq`,
-            )
-            .run(subscription.id, trigger.dedupeKey, inboxItemId, event.createdAt, eventSeq);
-          this.db.writer
-            .prepare(
-              `UPDATE subscriptions
-               SET dedupe_accepted_count = dedupe_accepted_count + 1
-               WHERE id = ?`,
-            )
-            .run(subscription.id);
+          this.stmtUpsertSubscriptionDedupe.run(
+            subscription.id,
+            trigger.dedupeKey,
+            inboxItemId,
+            event.createdAt,
+            eventSeq,
+          );
+          this.stmtIncrementSubscriptionDedupeCount.run(subscription.id);
         }
         ops.push({ op: "subscription.upserted", subscription });
         break;
+      }
+
+      default: {
+        const exhaustive: never = event;
+        throw new Error(`Unhandled domain event in EventSink: ${String(exhaustive)}`);
       }
     }
   }
 
   private upsertSubscriptionRow(subscription: SubscriptionRecord): void {
-    this.db.writer
-      .prepare(
-        `INSERT INTO subscriptions
-           (id, project_id, name, source, config_json, cursor_state_json, enabled,
-            trust_level, last_triggered_at, last_error, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           project_id = excluded.project_id,
-           name = excluded.name,
-           source = excluded.source,
-           config_json = excluded.config_json,
-           cursor_state_json = excluded.cursor_state_json,
-           enabled = excluded.enabled,
-           trust_level = excluded.trust_level,
-           last_triggered_at = excluded.last_triggered_at,
-           last_error = excluded.last_error,
-           created_at = excluded.created_at,
-           updated_at = excluded.updated_at`,
-      )
-      .run(
-        subscription.id,
-        subscription.projectId,
-        subscription.name,
-        subscription.source,
-        JSON.stringify(subscription.config),
-        subscription.cursorStateJson,
-        subscription.enabled ? 1 : 0,
-        subscription.trustLevel,
-        subscription.lastTriggeredAt,
-        subscription.lastError,
-        subscription.createdAt,
-        subscription.updatedAt,
-      );
+    this.stmtUpsertSubscription.run(
+      subscription.id,
+      subscription.projectId,
+      subscription.name,
+      subscription.source,
+      JSON.stringify(subscription.config),
+      subscription.cursorStateJson,
+      subscription.enabled ? 1 : 0,
+      subscription.trustLevel,
+      subscription.lastTriggeredAt,
+      subscription.lastError,
+      subscription.createdAt,
+      subscription.updatedAt,
+    );
   }
 
   private syncBtwChipStatusProjection(
@@ -1660,26 +1729,10 @@ export class EventSink {
     status: ThreadStatus,
     ops: ProjectionOp[],
   ): void {
-    const btwChange = this.stmtUpdateBtwChipsStatusByWorker.run(status, workerThreadId);
-    if (btwChange.changes <= 0) {
-      return;
-    }
-    const chipRows = this.stmtSelectBtwChipsByWorker.all(workerThreadId) as Array<
+    const chipRows = this.stmtUpdateBtwChipsStatusByWorker.all(status, workerThreadId) as Array<
       Record<string, unknown>
     >;
-    for (const row of chipRows) {
-      const chip: BtwChipItem = {
-        kind: "btwChip",
-        id: String(row.id),
-        threadId: String(row.thread_id),
-        workerThreadId: String(row.worker_thread_id),
-        title: String(row.title),
-        readOnly: Number(row.read_only ?? 0) !== 0,
-        ...(row.engine ? { engine: row.engine as EngineId } : {}),
-        ...(row.status ? { status: row.status as ThreadStatus } : {}),
-      };
-      ops.push({ op: "btw.updated", chip });
-    }
+    this.emitBtwChipOps(chipRows, ops);
   }
 
   private upsertArenaRow(arena: ArenaGroup): void {

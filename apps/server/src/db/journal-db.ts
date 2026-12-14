@@ -28,11 +28,17 @@ interface RawInflightRow {
   updated_at: number;
 }
 
+interface PendingInflightEntry {
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly text: string;
+}
+
 export class JournalDb {
   private readonly db: Database.Database;
   private readonly flushIntervalMs: number;
   private readonly now: () => number;
-  private readonly pending = new Map<string, { threadId: string; turnId: string; text: string }>();
+  private pending = new Map<string, PendingInflightEntry>();
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
   private upsertCount = 0;
@@ -42,6 +48,9 @@ export class JournalDb {
   private readonly stmtDeleteByTurn: Database.Statement;
   private readonly stmtListAll: Database.Statement;
   private readonly stmtClearAll: Database.Statement;
+  private readonly txFlushBatch: Database.Transaction<
+    (batch: ReadonlyMap<string, PendingInflightEntry>, ts: number) => void
+  >;
 
   constructor(dbPath: string, options: JournalDbOptions = {}) {
     const requestedInterval = options.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS;
@@ -56,9 +65,12 @@ export class JournalDb {
     this.db = new Database(dbPath);
     if (dbPath !== ":memory:") {
       this.db.pragma("journal_mode = WAL");
+      this.db.pragma("journal_size_limit = 16777216");
     }
     this.db.pragma("synchronous = NORMAL");
     this.db.pragma("busy_timeout = 5000");
+    this.db.pragma("temp_store = MEMORY");
+    this.db.pragma("cache_size = -4000");
     this.db.exec(JOURNAL_DB_SCHEMA_SQL);
 
     this.stmtUpsert = this.db.prepare(`
@@ -76,6 +88,14 @@ export class JournalDb {
       `SELECT message_id, thread_id, turn_id, text, updated_at FROM inflight_messages ORDER BY updated_at ASC`,
     );
     this.stmtClearAll = this.db.prepare(`DELETE FROM inflight_messages`);
+    this.txFlushBatch = this.db.transaction(
+      (batch: ReadonlyMap<string, PendingInflightEntry>, ts: number) => {
+        for (const [messageId, entry] of batch) {
+          this.stmtUpsert.run(messageId, entry.threadId, entry.turnId, entry.text, ts);
+          this.upsertCount += 1;
+        }
+      },
+    );
   }
 
   get intervalMs(): number {
@@ -127,18 +147,12 @@ export class JournalDb {
       this.flushTimer = null;
     }
 
-    const batch = Array.from(this.pending.entries());
-    this.pending.clear();
+    const batch = this.pending;
+    this.pending = new Map();
     const ts = this.now();
 
-    const tx = this.db.transaction(() => {
-      for (const [messageId, entry] of batch) {
-        this.stmtUpsert.run(messageId, entry.threadId, entry.turnId, entry.text, ts);
-        this.upsertCount += 1;
-      }
-    });
-    tx();
-    return batch.length;
+    this.txFlushBatch(batch, ts);
+    return batch.size;
   }
 
   /** Immediately upserts a single inflight message row. */

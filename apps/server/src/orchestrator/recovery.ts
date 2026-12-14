@@ -1,12 +1,12 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import { isHidden, type SafeModeState } from "@anyprojects/contracts";
+import type { SafeModeState } from "@anyprojects/contracts";
 import { ulid } from "ulid";
 import type { EventSink } from "../db/event-sink.js";
 import type { JournalDb } from "../db/journal-db.js";
 import type { MainDb, OutboxRow, ProcessRow } from "../db/main-db.js";
 import { GitCheckpointService } from "../git/checkpoint.js";
-import { decide } from "./state-machine.js";
+import { decide, type OrchestratorState } from "./state-machine.js";
 
 export const DEFAULT_CRASH_LOOP_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
 export const DEFAULT_CRASH_LOOP_THRESHOLD = 3;
@@ -240,18 +240,15 @@ export async function runStartupRecovery(
   if (deps.reapOrphanProcesses) {
     const reapRes = await deps.reapOrphanProcesses(recordedProcesses);
     reapedPids.push(...reapRes.reapedPids);
-    for (const proc of recordedProcesses) {
-      deps.mainDb.deleteProcess(proc.pid);
-    }
-  } else {
-    for (const proc of recordedProcesses) {
-      deps.mainDb.deleteProcess(proc.pid);
-    }
+  }
+  if (recordedProcesses.length > 0) {
+    deps.mainDb.clearProcesses();
   }
 
   // Step 3: Prune managed worktrees and remove stale index.lock inside managed worktrees only
   stepsExecuted.push("3_cleanup_git_locks");
-  let orchState = deps.mainDb.readOrchestratorState();
+  // 非表示中は登録だけを残し、起動のたびに Git のロックや作業ツリーを操作しない。
+  const repos = deps.mainDb.listActiveProjectRepositories();
   const worktrees = deps.mainDb.listThreadWorktrees();
   const worktreesByRepo = new Map<string, string[]>();
   for (const wt of worktrees) {
@@ -262,10 +259,7 @@ export async function runStartupRecovery(
 
   const prunedRepoIds: string[] = [];
   const removedStaleLockPaths: string[] = [];
-  for (const repo of Object.values(orchState.repositories)) {
-    // 非表示中は登録だけを残し、起動のたびに Git のロックや作業ツリーを操作しない。
-    const project = orchState.projects[repo.projectId];
-    if (!project || isHidden(project)) continue;
+  for (const repo of repos) {
     const managedPaths = worktreesByRepo.get(repo.id) ?? [];
     const cleanupRes = await gitService.cleanupStaleLocks({
       repoId: repo.id,
@@ -281,47 +275,51 @@ export async function runStartupRecovery(
   // Step 4: Interrupt dispatched/streaming turns (NEVER re-send) & promote journal.db rows
   stepsExecuted.push("4_interrupt_inflight_turns");
   const inflightTurns = deps.mainDb.listInflightTurns();
-  const journalRows = deps.journalDb.listAll();
-  const journalByTurn = new Map<string, Array<{ messageId: string; text: string }>>();
-  for (const row of journalRows) {
-    const list = journalByTurn.get(row.turnId) ?? [];
-    list.push({ messageId: row.messageId, text: row.text });
-    journalByTurn.set(row.turnId, list);
-  }
-
   const interruptedTurnIds: string[] = [];
   const promotedMessageIds: string[] = [];
+  let orchState: OrchestratorState | null = null;
 
-  for (const { turn, projectId } of inflightTurns) {
-    const inflightMessages = journalByTurn.get(turn.id) ?? [];
-    const commandId = `recovery:interrupt-turn:${turn.id}:${nextId()}`;
-    const decision = decide(
-      orchState,
-      {
-        type: "InterruptTurn",
+  if (inflightTurns.length > 0) {
+    const journalRows = deps.journalDb.listAll();
+    const journalByTurn = new Map<string, Array<{ messageId: string; text: string }>>();
+    for (const row of journalRows) {
+      const list = journalByTurn.get(row.turnId) ?? [];
+      list.push({ messageId: row.messageId, text: row.text });
+      journalByTurn.set(row.turnId, list);
+    }
+
+    orchState = deps.mainDb.readOrchestratorState();
+    for (const { turn, projectId } of inflightTurns) {
+      const inflightMessages = journalByTurn.get(turn.id) ?? [];
+      const commandId = `recovery:interrupt-turn:${turn.id}:${nextId()}`;
+      const decision = decide(
+        orchState,
+        {
+          type: "InterruptTurn",
+          projectId,
+          threadId: turn.threadId,
+          turnId: turn.id,
+          reason: "daemon_restarted",
+          inflightMessages,
+        },
+        { now: now(), commandId, nextId },
+      );
+
+      deps.eventSink.commit({
+        commandId,
+        commandType: "InterruptTurn",
         projectId,
-        threadId: turn.threadId,
-        turnId: turn.id,
-        reason: "daemon_restarted",
-        inflightMessages,
-      },
-      { now: now(), commandId, nextId },
-    );
+        events: decision.events,
+        outboxEffects: decision.outboxEffects,
+        now: now(),
+      });
 
-    deps.eventSink.commit({
-      commandId,
-      commandType: "InterruptTurn",
-      projectId,
-      events: decision.events,
-      outboxEffects: decision.outboxEffects,
-      now: now(),
-    });
-
-    orchState = decision.nextState;
-    interruptedTurnIds.push(turn.id);
-    for (const ev of decision.events) {
-      if (ev.eventType === "MessageInterrupted") {
-        promotedMessageIds.push(ev.payload.messageId);
+      orchState = decision.nextState;
+      interruptedTurnIds.push(turn.id);
+      for (const ev of decision.events) {
+        if (ev.eventType === "MessageInterrupted") {
+          promotedMessageIds.push(ev.payload.messageId);
+        }
       }
     }
   }
@@ -338,37 +336,43 @@ export async function runStartupRecovery(
   // Step 5: Expire all pending permissions
   stepsExecuted.push("5_expire_pending_permissions");
   const pendingPermissions = deps.mainDb.listPendingPermissions();
-  const pendingByProject = new Map<string, string[]>();
-  for (const record of pendingPermissions) {
-    const list = pendingByProject.get(record.projectId) ?? [];
-    list.push(record.permission.id);
-    pendingByProject.set(record.projectId, list);
-  }
-
   const expiredPermissionIds: string[] = [];
-  for (const [projectId, permissionIds] of pendingByProject.entries()) {
-    const commandId = `recovery:expire-permissions:${projectId}:${nextId()}`;
-    const decision = decide(
-      orchState,
-      {
-        type: "ExpirePendingPermissions",
+
+  if (pendingPermissions.length > 0) {
+    const pendingByProject = new Map<string, string[]>();
+    for (const record of pendingPermissions) {
+      const list = pendingByProject.get(record.projectId) ?? [];
+      list.push(record.permission.id);
+      pendingByProject.set(record.projectId, list);
+    }
+
+    if (orchState === null) {
+      orchState = deps.mainDb.readOrchestratorState();
+    }
+    for (const [projectId, permissionIds] of pendingByProject.entries()) {
+      const commandId = `recovery:expire-permissions:${projectId}:${nextId()}`;
+      const decision = decide(
+        orchState,
+        {
+          type: "ExpirePendingPermissions",
+          projectId,
+          permissionIds,
+        },
+        { now: now(), commandId, nextId },
+      );
+      deps.eventSink.commit({
+        commandId,
+        commandType: "ExpirePendingPermissions",
         projectId,
-        permissionIds,
-      },
-      { now: now(), commandId, nextId },
-    );
-    deps.eventSink.commit({
-      commandId,
-      commandType: "ExpirePendingPermissions",
-      projectId,
-      events: decision.events,
-      outboxEffects: decision.outboxEffects,
-      now: now(),
-    });
-    orchState = decision.nextState;
-    for (const ev of decision.events) {
-      if (ev.eventType === "PermissionExpired") {
-        expiredPermissionIds.push(ev.payload.permissionId);
+        events: decision.events,
+        outboxEffects: decision.outboxEffects,
+        now: now(),
+      });
+      orchState = decision.nextState;
+      for (const ev of decision.events) {
+        if (ev.eventType === "PermissionExpired") {
+          expiredPermissionIds.push(ev.payload.permissionId);
+        }
       }
     }
   }
