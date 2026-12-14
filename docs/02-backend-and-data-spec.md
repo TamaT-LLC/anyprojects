@@ -8,18 +8,21 @@ Electron UI の開閉とエージェント実行基盤の寿命を完全に切�
 launchd (gui/$UID, label: com.tamat.anyprojects.server, KeepAlive)
  └─ apps/server daemon (ELECTRON_RUN_AS_NODE=1)
      ├─ server.lock (flock 排他ロック保持)
-     ├─ control.sock (Unix Domain Socket, permission 0600)
+     ├─ control.sock (Desktop 制御専用 Unix Domain Socket, permission 0600)
+     ├─ mcp.sock (MCP ブリッジ専用 Unix Domain Socket, permission 0600 — control.sock と物理分離)
      ├─ 127.0.0.1:<port> (WebSocket RPC — ローカル UI & tailscale serve 用)
      ├─ main.db (Durable SQLite, WAL mode)
      ├─ journal.db (In-flight streaming text Journal SQLite, WAL mode)
      └─ lifeline pipe (write fd を server が保持)
-         ├─ process-shim ─ [setsid: pgid A] claude-agent-acp ─ mcp-bridge / tools
-         ├─ process-shim ─ [setsid: pgid B] codex-acp        ─ mcp-bridge / tools
+         ├─ process-shim ─ [setsid: pgid A] claude-agent-acp ─ mcp-bridge (mcp.sock)
+         ├─ process-shim ─ [setsid: pgid B] codex-acp        ─ mcp-bridge (mcp.sock)
          ├─ process-shim ─ [setsid: pgid C] agy acp --stdio --process-per-session
          └─ process-shim ─ [setsid: pgid D] grok agent --no-leader stdio
 
 Electron main (apps/desktop) ── control.sock ──▶ apps/server (親子関係を持たない)
 ```
+
+* **UDS ソケット分離とパス長制限**: デーモン制御用の `control.sock` とエージェント向け MCP 用の `mcp.sock` は物理分離し、ACP 子プロセスへは `mcp.sock` のみを渡すことで、MCP トークンしか持たないプロセスによる `drain` / `shutdown` 実行を防ぐ。`<dataDir>/<fileName>` が OS の `sun_path` 上限（macOS 103 バイト / Linux 107 バイト）を超える場合は、`@anyprojects/contracts` の `resolveDaemonSocketPath` により Desktop・Server 共通の決定論的短縮ディレクトリ（`/tmp/ap-<uid>-<hash12>/<fileName>`、ディレクトリ `0700`・所有者 UID 検証済み・ソケット `0600`）へフォールバックする。
 
 ### 1.1 ネイティブ `process-shim` 仕様
 Node.js でラッパーを書くと1プロセスあたり数十 MB のオーバーヘッドが生じるため、数百行の極薄ネイティブバイナリ（C または Rust、macOS universal binary）として実装する。
@@ -41,7 +44,7 @@ Node.js でラッパーを書くと1プロセスあたり数十 MB のオーバ�
 4. **中断ターンの確定**: `turns.status IN ('dispatched', 'streaming')` のターンは**絶対に再送せず**、`TurnInterrupted` イベントを発行する。`journal.db` に残っていた途中テキストは `MessageInterrupted` イベントとして `main.db` に昇格コミットし、`journal.db` を空にする。
 5. **未決 Permission の失効**: `permissions.status = 'pending'` をすべて `PermissionExpired` に遷移させる。
 6. **Crash-Loop Safe Mode 判定**: 直近5分以内に3回以上異常終了していた場合は **Safe Mode** で起動し、Outbox ワーカーと Subscriptions の自動実行を停止して UI に警告バナーを出す（自律ループによるクォータ焼失防止）。通常時は `idempotency_class = 'idempotent'` の未完了 Outbox のみ再開する。
-7. `control.sock`（パーミッション `0600`）および `127.0.0.1:<port>` の listen を開始する。
+7. `mcp.sock`（パーミッション `0600`）、`127.0.0.1:<port>`、および終了ハンドラ登録完了後の `control.sock`（パーミッション `0600`）の listen を開始する。
 
 ### 1.4 Graceful Shutdown 順序
 1. 新規外部コマンドの受付を拒否。
@@ -119,7 +122,7 @@ CREATE TABLE outbox (
 );
 CREATE INDEX idx_outbox_pending ON outbox(status, created_seq);
 
--- 2. Projects & Multi-Repository Projections (Phase 1 behavior enforces N=1)
+-- 2. Projects & Multi-Repository Projections
 CREATE TABLE projects (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -129,6 +132,8 @@ CREATE TABLE projects (
   max_concurrent_workers INTEGER NOT NULL DEFAULT 4,
   max_autonomous_turns INTEGER NOT NULL DEFAULT 6,
   worktree_setup_script TEXT,
+  routing_preset TEXT NOT NULL DEFAULT 'balanced',
+  require_independent_review INTEGER NOT NULL DEFAULT 1,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -158,7 +163,12 @@ CREATE TABLE threads (
     'idle', 'queued', 'running', 'awaiting_permission',
     'reminded', 'needs_input', 'blocked', 'completed', 'failed', 'archived'
   )),
+  read_only INTEGER NOT NULL DEFAULT 0,
+  requires_detached_worktree INTEGER NOT NULL DEFAULT 0,
+  routing_json TEXT,
+  used_families_json TEXT,
   remind_at INTEGER,
+  remind_note TEXT,
   finish_summary TEXT,
   finish_next_steps TEXT,
   latest_checkpoint_summary TEXT,
@@ -175,6 +185,7 @@ CREATE TABLE thread_worktrees (
   worktree_path TEXT NOT NULL,
   branch_name TEXT, -- NULL for Coordinator detached HEAD worktree
   base_branch TEXT NOT NULL,
+  base_remote_ref TEXT,
   base_commit TEXT NOT NULL,
   PRIMARY KEY (thread_id, repo_id)
 );
@@ -183,6 +194,7 @@ CREATE TABLE engine_sessions (
   id TEXT PRIMARY KEY,
   thread_id TEXT NOT NULL REFERENCES threads(id),
   engine TEXT NOT NULL,
+  model TEXT,
   acp_session_id TEXT,
   generation INTEGER NOT NULL,
   synced_through_seq INTEGER NOT NULL DEFAULT 0,
@@ -201,6 +213,7 @@ CREATE TABLE turns (
   trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('user', 'inbox', 'handover', 'subscription', 'finish_nudge')),
   trust_level TEXT NOT NULL CHECK (trust_level IN ('trusted', 'untrusted')),
   status TEXT NOT NULL CHECK (status IN ('requested', 'dispatched', 'streaming', 'completed', 'failed', 'interrupted')),
+  ordinal INTEGER,
   preamble_blob_sha256 TEXT REFERENCES blobs(sha256),
   start_checkpoint_ref TEXT,
   end_checkpoint_ref TEXT,
@@ -248,7 +261,10 @@ CREATE TABLE permissions (
   input_summary TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied', 'cancelled', 'expired')),
   created_at INTEGER NOT NULL,
-  resolved_at INTEGER
+  resolved_at INTEGER,
+  trust_level TEXT CHECK (trust_level IN ('trusted', 'untrusted')),
+  origin TEXT,
+  subscription_id TEXT
 );
 
 -- 5. Coordinator Durable Inbox
@@ -265,7 +281,8 @@ CREATE TABLE coordinator_inbox (
   trust_level TEXT NOT NULL DEFAULT 'trusted',
   status TEXT NOT NULL CHECK (status IN ('pending', 'delivered', 'superseded')),
   delivered_turn_id TEXT REFERENCES turns(id),
-  created_seq INTEGER NOT NULL
+  created_seq INTEGER NOT NULL,
+  summary TEXT
 );
 CREATE INDEX idx_inbox_pending ON coordinator_inbox(thread_id, status, created_seq);
 
@@ -320,15 +337,43 @@ CREATE TABLE shared_context_proposals (
   created_at INTEGER NOT NULL
 );
 
--- 7. Subscriptions & Subprocess Reaper Tracking
+-- 7. Subscriptions, Remote Device Pairing & Subprocess Reaper Tracking
 CREATE TABLE subscriptions (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(id),
+  name TEXT NOT NULL DEFAULT '',
   source TEXT NOT NULL CHECK (source IN ('github_pr', 'github_ci', 'slack', 'cron')),
   config_json TEXT NOT NULL,
   cursor_state_json TEXT,
   enabled INTEGER NOT NULL DEFAULT 1,
+  trust_level TEXT NOT NULL DEFAULT 'untrusted' CHECK (trust_level IN ('trusted', 'untrusted')),
+  last_triggered_at INTEGER,
+  last_error TEXT,
+  dedupe_accepted_count INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL
+);
+CREATE INDEX idx_subscriptions_project ON subscriptions(project_id);
+
+CREATE TABLE subscription_trigger_dedupe (
+  subscription_id TEXT NOT NULL,
+  dedupe_key TEXT NOT NULL,
+  inbox_item_id TEXT NOT NULL,
+  triggered_at INTEGER NOT NULL,
+  event_seq INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (subscription_id, dedupe_key)
+);
+
+CREATE TABLE device_tokens (
+  id TEXT PRIMARY KEY,
+  device_name TEXT NOT NULL,
+  scope TEXT NOT NULL CHECK (scope IN ('supervisor', 'full')),
+  token_hash TEXT NOT NULL UNIQUE, -- SHA-256 hex のみ保存（平文トークンは永続化しない）
+  token_prefix TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER,
+  last_used_at INTEGER,
+  revoked_at INTEGER
 );
 
 CREATE TABLE processes (
@@ -338,6 +383,76 @@ CREATE TABLE processes (
   thread_id TEXT NOT NULL,
   engine TEXT NOT NULL,
   recorded_at INTEGER NOT NULL
+);
+
+-- 8. Phase 4: Arenas, Engine Circuit Breakers, Failover Suggestions & /btw Chips
+CREATE TABLE arenas (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  title TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  base_commit TEXT NOT NULL,
+  context_version INTEGER NOT NULL,
+  context_snapshot_sha256 TEXT,
+  source_thread_id TEXT NOT NULL,
+  source_seq INTEGER NOT NULL,
+  engines_json TEXT NOT NULL,
+  worker_thread_ids_json TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('running', 'ready', 'adopted', 'discarded')),
+  winner_thread_id TEXT,
+  dedup_key TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE engine_circuits (
+  engine TEXT PRIMARY KEY,
+  state TEXT NOT NULL CHECK (state IN ('closed', 'open', 'half_open')),
+  consecutive_quota_errors INTEGER NOT NULL DEFAULT 0,
+  opened_at INTEGER,
+  cooldown_until INTEGER,
+  last_error TEXT
+);
+
+CREATE TABLE failover_suggestions (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  failed_engine TEXT NOT NULL,
+  suggested_engine TEXT,
+  reason TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'dismissed')),
+  trust_level TEXT CHECK (trust_level IN ('trusted', 'untrusted')),
+  created_at INTEGER NOT NULL,
+  resolved_at INTEGER
+);
+
+CREATE TABLE btw_chips (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  worker_thread_id TEXT NOT NULL REFERENCES threads(id),
+  title TEXT NOT NULL,
+  read_only INTEGER NOT NULL DEFAULT 0,
+  engine TEXT,
+  status TEXT,
+  ordinal INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_btw_chips_thread_ord ON btw_chips(thread_id, ordinal);
+
+CREATE TABLE pending_worker_launches (
+  worker_thread_id TEXT PRIMARY KEY REFERENCES threads(id),
+  project_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  base_branch TEXT,
+  base_remote_ref TEXT,
+  from_commit TEXT,
+  reason TEXT NOT NULL CHECK (reason IN ('queued', 'untrusted_approval')),
+  permission_id TEXT,
+  btw_meta_json TEXT,
+  created_at INTEGER NOT NULL
 );
 ```
 
@@ -376,8 +491,8 @@ CREATE TABLE inflight_messages (
 | :--- | :--- | :--- |
 | `idle` | `wakes = 0` の通知（`/btw` 等） | `pending` として保存するのみ。ターンは起動しない |
 | `idle` | `wakes = 1` の Worker / System 通知 | 500ms デバウンス窓を開き、窓内に届いた全 `pending` 項目を1ターンにバッチ合成して起動（連続する同一 `ref_id` の通知は最新 `ref_rev` に畳み込む） |
-| `idle` | ユーザー発話 | デバウンスなしで即座に全 `pending` 項目とマージしてターン起動 |
-| `running` (`trigger_kind != 'user'`) | ユーザー発話 | 現ターンを `session/cancel` し、そのターンで配送中だった inbox 項目をすべて `pending` に戻した上で、ユーザー発話を末尾に置いた統合プロンプト（「まずユーザーの発話に回答せよ」と明示）で即座に新ターンを起動 |
+| `idle` | ユーザー発話 | デバウンスなしで即座に `trusted` な `pending` 項目のみをマージしてターン起動（`untrusted` 項目は信頼済みユーザーターンへ混在させず、独立した `untrusted` ターンで処理する） |
+| `running` (`trigger_kind != 'user'`) | ユーザー発話 | 現ターンを `session/cancel` し、そのターンで配送中だった inbox 項目をすべて `pending` に戻した上で、ユーザー発話を末尾に置いた統合プロンプト（「まずユーザーの発話に回答せよ」と明示）で即座に新ターンを起動（待機中に daemon が drain へ入った場合はターンを開始せずキューへ保留） |
 | `running` (`trigger_kind == 'user'`) | ユーザー発話 | キューに積み、現ターン完了直後に次ターンを起動（UI に明示的な `[Interrupt & Send Now]` ボタンも併設） |
 | `running`（任意） | Worker / System 通知 | `pending` に積む。さらにそのターン中に Coordinator が任意の MCP ツールを呼んだ際、レスポンス JSON の `_pendingNotifications` フィールドにポインタ要約を相乗りさせて次ターンを待たずに認知させる |
 

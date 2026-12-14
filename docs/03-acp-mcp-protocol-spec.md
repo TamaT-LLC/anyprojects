@@ -36,9 +36,9 @@ ACP 子プロセスの `stdout` は `@agentclientprotocol/sdk` に渡す前に�
 TCP ポート（`http://127.0.0.1:...`）はバインド事故・DNS rebinding・URL トークンログ残留リスクがあるため使用しない。4エンジンすべてが必須対応する **`stdio` MCP** 一本に統一する。
 
 ### 2.1 接続と認可の仕組み
-1. `session/new`（および `session/load` / `session/resume` 時にも毎回再指定）の `mcpServers` に `{ name: "anyprojects", command: "<path-to-mcp-bridge>", args: [], env: { ANYPROJECTS_CONTROL_SOCK: "...", ANYPROJECTS_CAP_TOKEN: "<random-256bit-token>" } }` を渡す。
+1. `session/new`（および `session/load` / `session/resume` 時にも毎回再指定）の `mcpServers` に `{ name: "anyprojects", command: "<path-to-mcp-bridge>", args: [], env: { ANYPROJECTS_CONTROL_SOCK: "<mcp.sock path>", ANYPROJECTS_CAP_TOKEN: "<random-256bit-token>" } }` を渡す。**`ANYPROJECTS_CONTROL_SOCK` には Desktop 制御用の `control.sock` ではなく、MCP 専用の `mcp.sock`（`0600`）を渡す**ことで、MCP トークンしか持たないエージェントプロセスからデーモン制御（`drain` / `shutdown`）を物理的に隔離する。
 2. `apps/server` はトークンから `(projectId, threadId, role, trustLevel)` を解決し、ロールに応じたツール一覧（`tools/list`）のみを公開・認可する。**ツール引数でエージェントが自己申告する `threadId` 等は認可に使わない。**
-3. エージェントが `"anyprojects"` MCP サーバーのツール呼び出しに対して ACP `session/request_permission` を送ってきた場合、Adapter 層でサーバー名一致を確認して即座に auto-allow する。
+3. エージェントが `"anyprojects"` MCP サーバーのツール呼び出しに対して ACP `session/request_permission` を送ってきた場合、Adapter 層でサーバー名一致を確認して即座に auto-allow する。ただし、ターン自体が `trustLevel = "untrusted"`（GitHub PR/CI・Slack 等の外部 Subscription 起因）の場合、サーバー側で `spawn_worker` / `fork_arena` は即時実行せず `Permission`（`trustLevel: "untrusted"`, `origin: "mcp_spawn_worker" | "mcp_fork_arena"`）を発行して人間の明示承認ゲートへ入れる。
 4. エンジンごとの MCP タイムアウト差を踏まえ、**すべての内蔵 MCP ツールは 2秒以内に応答を返す非ブロッキング設計**とし、待機系ツール（`wait_for_worker` 等）は一切作らない。スキーマは全エンジン互換のためネストの浅いフラットな JSON Object（string / number / boolean / enum / string[]）に限定する。
 
 ### 2.2 Coordinator ロール公開ツール一覧
@@ -46,7 +46,7 @@ TCP ポート（`http://127.0.0.1:...`）はバインド事故・DNS rebinding�
 | ツール名 | 主な引数 | 動作・戻り値 |
 | :--- | :--- | :--- |
 | `spawn_worker` | `{ taskTitle, prompt, engine?, model?, effort?, baseBranch? }` | `(turnId, taskTitle, sha256(prompt))` で冪等 dedup し、Worker Thread + Worktree を起動（またはキュー投入）。即座に `{ workerThreadId, taskId, status }` を返す。`untrusted` ターンでは人間承認待ちに入る |
-| `fork_arena` | `{ taskTitle, prompt, engines: string[], baseBranch? }` | 複数エンジンで同一 Checkpoint / Context から Arena Worker 群を一括起動し、`{ arenaGroupId, workerThreadIds }` を返す |
+| `fork_arena` | `{ taskTitle, prompt, engines: string[], baseBranch? }` | 複数エンジンで同一 Checkpoint / Context から Arena Worker 群を一括起動し、`{ arenaGroupId, workerThreadIds }` を返す。`untrusted` ターンでは人間承認待ちに入る |
 | `list_workers` | `{ statusFilter? }` | プロジェクト内の Worker 一覧、現在ステータス、`revision`、最新 `checkpoint` 要約、競合有無を返す |
 | `inspect_worker` | `{ workerThreadId, includeDiffStat?: boolean }` | 指定 Worker の `finish` レポート、最新メッセージ抜粋、変更ファイル一覧（`git diff --stat`）を返す |
 | `steer_worker` | `{ workerThreadId, feedbackPrompt }` | 完了・質問待ち・ブロック中の Worker に追加指示ターンを投入する |
@@ -77,8 +77,8 @@ TCP ポート（`http://127.0.0.1:...`）はバインド事故・DNS rebinding�
 4. **Wall-Clock ターン予算**: Coordinator が自分で長時間のコード読解に没頭しないよう、1ターン 90秒を超過したら警告または委譲促進を行う。
 
 ### 3.2 Worker の既定 Permission ポリシー
-* **自動許可**: 自身の割り当て `worktree_path` 配下へのファイル読み書き、および `"anyprojects"` MCP ツール。
-* **人間への非同期承認要求**（UI Permission Tray & OS 通知）: `worktree_path` 外への書き込み、`git push`、破壊的コマンド、外部ネットワーク送信（Coordinator に同期承認させると循環待ちデッドロックになるため、承認主体は常に人間または事前定義ルールとする）。
+* **自動許可（`trusted` ターン）**: 自身の割り当て `worktree_path` 配下へのファイル読み書き、および `"anyprojects"` MCP ツール。
+* **人間への非同期承認要求**（UI Permission Tray & OS 通知）: `worktree_path` 外への書き込み、`git push`、破壊的コマンド、外部ネットワーク送信、および **`trustLevel = "untrusted"` ターン（承認済み外部 Subscription 由来 Worker を含む）におけるファイル変更・外部通信**（Coordinator に同期承認させると循環待ちデッドロックになるため、承認主体は常に人間または事前定義ルールとする）。
 
 ---
 
