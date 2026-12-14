@@ -1,7 +1,17 @@
 import type { EngineErrorKind, EngineId } from "./engines.js";
 import type { ModelFamily, RoutingPreset, WorkerRoutingMetadata } from "./routing.js";
 
-export type ThreadRole = "coordinator" | "worker";
+/** 未所属チャットの購読・イベント用の名前。projects の行は持たない。 */
+export const CHAT_SCOPE = "@chats";
+
+export type ThreadRole = "coordinator" | "worker" | "chat";
+
+/** 初回の発話だけで名前を作る。追加の推論や外部送信を行わない。 */
+export function chatTitle(text: string): string {
+  const first = text.trim().split(/\r?\n/, 1)[0]?.trim().replace(/\s+/g, " ") ?? "";
+  const chars = Array.from(first);
+  return chars.length > 56 ? `${chars.slice(0, 55).join("")}…` : first || "New chat";
+}
 
 export type ThreadOrigin = "primary" | "spawned" | "btw" | "fork" | "arena";
 
@@ -90,7 +100,9 @@ export interface ProjectRepository {
 }
 
 export interface Thread {
-  /** Worker 作成時に固定する。null は Git なし、未指定は旧イベントまたは Coordinator。 */
+  /** チャットを他の Project に移したとき、ここより前の履歴は画面にのみ残す。 */
+  readonly chatContextStart?: number;
+  /** Worker 作成時に固定する。Chat は常に null。未指定は旧イベントまたは Coordinator。 */
   readonly repoId?: string | null;
   readonly id: string;
   readonly projectId: string;
@@ -121,6 +133,35 @@ export interface Thread {
   readonly revision: number;
   readonly createdAt: number;
   readonly updatedAt: number;
+}
+
+/** プロジェクトの管理役と、個別の会話に共通する初期状態。 */
+export function newConversation(
+  input: Pick<Thread, "id" | "projectId" | "preferredEngine" | "title"> & {
+    readonly role: "chat" | "coordinator";
+  },
+  now: number,
+): Thread {
+  return {
+    ...input,
+    ...(input.role === "chat" ? { repoId: null, chatContextStart: 0 } : {}),
+    origin: "primary",
+    arenaGroupId: null,
+    parentThreadId: null,
+    forkFromSeq: null,
+    preferredModel: null,
+    preferredEffort: null,
+    status: "idle",
+    remindAt: null,
+    finishSummary: null,
+    finishNextSteps: null,
+    latestCheckpointSummary: null,
+    latestCheckpointRef: null,
+    conflictThreadIds: [],
+    revision: 0,
+    createdAt: now,
+    updatedAt: now,
+  };
 }
 
 export interface ProjectThreadSummary {
@@ -295,7 +336,7 @@ export type SharedContextProposalTargetDoc = "architecture" | "decisions" | "dis
 
 export type SharedContextProposalStatus = "pending" | "accepted" | "rejected";
 
-export type SharedContextAuthorRole = ThreadRole | "user";
+export type SharedContextAuthorRole = Exclude<ThreadRole, "chat"> | "user";
 
 export interface SharedContextSection {
   readonly sectionId: string;

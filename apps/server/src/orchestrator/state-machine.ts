@@ -2,10 +2,12 @@ import {
   ALL_ROUTING_PRESETS,
   type ArenaGroup,
   type BtwChipItem,
+  CHAT_SCOPE,
   type CircuitBreakerState,
   type Command,
   type CoordinatorInboxItem,
   type CoordinatorViolation,
+  chatTitle,
   type DomainEvent,
   type EngineCircuitStatus,
   type EngineId,
@@ -15,6 +17,7 @@ import {
   isValidCronExpression,
   type MessageItem,
   type ModelFamily,
+  newConversation,
   type OutboxEffect,
   type Permission,
   type Project,
@@ -822,6 +825,82 @@ export function applyEventToState(state: OrchestratorState, event: DomainEvent):
         delete worktrees[id];
       }
       return { ...state, repositories, detachedRepositories, threads, worktrees };
+    }
+    case "ChatLeft":
+      // 旧購読先のカーソルを進める。所属の確定は同一コミットの ChatMoved で行う。
+      return state;
+    case "ChatMoved": {
+      const { threadId, chatContextStart } = event.payload;
+      const thread = state.threads[threadId];
+      if (!thread) return state;
+      return {
+        ...state,
+        threads: {
+          ...state.threads,
+          [threadId]: {
+            ...thread,
+            projectId: event.projectId,
+            chatContextStart,
+            revision: thread.revision + 1,
+            updatedAt: event.createdAt,
+          },
+        },
+      };
+    }
+    case "MainChatMigrated": {
+      const { threadId, coordinator, title } = event.payload;
+      const old = state.threads[threadId];
+      if (!old) return state;
+      const worktrees = { ...state.worktrees };
+      const wt = worktrees[threadId];
+      if (wt) {
+        worktrees[coordinator.id] = { ...wt, threadId: coordinator.id };
+        delete worktrees[threadId];
+      }
+      const inboxItems = { ...state.inboxItems };
+      for (const item of Object.values(inboxItems)) {
+        if (item.threadId === threadId) inboxItems[item.id] = { ...item, threadId: coordinator.id };
+      }
+      const btwChips = { ...state.btwChips };
+      const threads = { ...state.threads };
+      for (const child of Object.values(threads)) {
+        if (child.parentThreadId !== threadId || child.role !== "worker") continue;
+        threads[child.id] =
+          child.origin === "fork"
+            ? { ...child, forkFromSeq: child.forkFromSeq ?? event.payload.historyThroughSeq }
+            : { ...child, parentThreadId: coordinator.id };
+      }
+      for (const chip of Object.values(btwChips)) {
+        if (chip.threadId !== threadId) continue;
+        btwChips[chip.id] = { ...chip, threadId: coordinator.id };
+      }
+      return {
+        ...state,
+        worktrees,
+        inboxItems,
+        btwChips,
+        threads: {
+          ...threads,
+          [coordinator.id]: coordinator,
+          [threadId]: {
+            ...old,
+            role: "chat",
+            repoId: null,
+            chatContextStart: 0,
+            title,
+            latestCheckpointRef: null,
+            latestCheckpointSummary: null,
+            finishSummary: null,
+            finishNextSteps: null,
+            conflictThreadIds: [],
+            revision: old.revision + 1,
+          },
+        },
+        nextOrdinalByThread: {
+          ...state.nextOrdinalByThread,
+          [coordinator.id]: event.payload.nextChipOrdinal,
+        },
+      };
     }
     case "ThreadCreated": {
       const { thread } = event.payload;
@@ -2201,6 +2280,44 @@ function makeThreadStatusEvent(
   };
 }
 
+function isChatId(value: string): boolean {
+  return (
+    typeof value === "string" &&
+    /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(value) &&
+    !Object.hasOwn(Object.prototype, value)
+  );
+}
+
+function assertChatCanMove(state: OrchestratorState, chat: Thread): void {
+  const busy = (thread: Thread) =>
+    ["running", "queued", "awaiting_permission"].includes(thread.status) ||
+    !!findActiveTurnForThread(state, thread.id) ||
+    !!state.pendingHandoverByThread[thread.id];
+  if (
+    busy(chat) ||
+    Object.values(state.permissions).some(
+      (p) => p.threadId === chat.id && p.status === "pending",
+    ) ||
+    Object.values(state.failoverSuggestions).some(
+      (s) => s.threadId === chat.id && s.status === "pending",
+    )
+  )
+    throw new OrchestratorError(
+      "THREAD_BUSY",
+      "Finish the turn and resolve pending requests before moving this chat.",
+    );
+  if (chat.projectId === CHAT_SCOPE) return;
+  if (
+    Object.values(state.threads).some(
+      (t) => t.projectId === chat.projectId && t.role === "worker" && busy(t),
+    )
+  )
+    throw new OrchestratorError(
+      "THREAD_BUSY",
+      "Wait for this project's workers to finish before moving the chat.",
+    );
+}
+
 /**
  * Strictly pure Orchestrator decision function: no I/O, no timers, no SQLite, no Git.
  */
@@ -2213,7 +2330,140 @@ export function decide(
   const outboxEffects: OutboxEffect[] = [];
 
   switch (command.type) {
+    case "StartChat": {
+      const { projectId, threadId, turnId, userMessageId, engine } = command;
+      if (
+        projectId !== CHAT_SCOPE &&
+        (typeof projectId !== "string" || !Object.hasOwn(state.projects, projectId))
+      )
+        throw new OrchestratorError("NOT_FOUND", "Project not found");
+      if (
+        !isChatId(threadId) ||
+        !isChatId(turnId) ||
+        !isChatId(userMessageId) ||
+        !ENGINE_PRIORITY_ORDER.includes(engine) ||
+        typeof command.text !== "string" ||
+        !command.text.trim() ||
+        (command.model !== undefined && typeof command.model !== "string") ||
+        (command.effort !== undefined && typeof command.effort !== "string")
+      )
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          "Specify a message, engine and valid chat IDs",
+        );
+      if (state.threads[threadId])
+        throw new OrchestratorError("ALREADY_EXISTS", "Chat already exists");
+      const text = command.text.trim();
+      const thread: Thread = {
+        ...newConversation(
+          {
+            id: threadId,
+            projectId,
+            role: "chat",
+            title: chatTitle(text),
+            preferredEngine: engine,
+          },
+          ctx.now,
+        ),
+        preferredModel: command.model?.trim() || null,
+        preferredEffort: command.effort?.trim() || null,
+      };
+      const created: DomainEvent = {
+        eventId: ctx.nextId(),
+        projectId,
+        repoId: null,
+        aggregateKind: "thread",
+        aggregateId: threadId,
+        eventType: "ThreadCreated",
+        eventVersion: 2,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { thread },
+      };
+      // 最初の発話にも通常のターン状態機械と at-most-once 制約を適用する。
+      const first = decide(
+        applyEventToState(state, created),
+        { type: "SendPrompt", projectId, threadId, turnId, userMessageId, text },
+        ctx,
+      );
+      return { ...first, events: [created, ...first.events] };
+    }
+
+    case "MoveChat": {
+      const { threadId, projectId, destination } = command;
+      const thread = state.threads[threadId];
+      if (typeof threadId !== "string" || thread?.role !== "chat" || thread.projectId !== projectId)
+        throw new OrchestratorError("NOT_FOUND", "This chat is no longer here");
+      if (command.expectedRevision !== undefined && command.expectedRevision !== thread.revision)
+        throw new OrchestratorError("VERSION_CONFLICT", "Chat changed. Reopen the move menu.");
+      assertChatCanMove(state, thread);
+      if (!destination || !["project", "new", "unfiled"].includes(destination.kind))
+        throw new OrchestratorError("INVALID_STATE", "Choose a chat destination");
+      const target = destination.kind === "unfiled" ? CHAT_SCOPE : destination.projectId;
+      if (
+        typeof target !== "string" ||
+        target === projectId ||
+        (destination.kind !== "unfiled" && (!target || target === CHAT_SCOPE))
+      )
+        throw new OrchestratorError("INVALID_STATE", "Choose a different destination");
+      if (destination.kind === "new") {
+        if (
+          !isChatId(destination.projectId) ||
+          !isChatId(destination.primaryThreadId) ||
+          typeof destination.name !== "string"
+        )
+          throw new OrchestratorError("INVALID_STATE", "Invalid project details");
+        const project = decide(
+          state,
+          {
+            type: "CreateProject",
+            projectId: target,
+            primaryThreadId: destination.primaryThreadId,
+            name: destination.name.trim(),
+            defaultCoordinatorEngine: thread.preferredEngine,
+            defaultWorkerEngine: "codex",
+          },
+          ctx,
+        );
+        events.push(...project.events);
+      } else if (destination.kind === "project" && !Object.hasOwn(state.projects, target)) {
+        throw new OrchestratorError("NOT_FOUND", "Destination project not found");
+      }
+      const base = {
+        repoId: null,
+        aggregateKind: "thread" as const,
+        aggregateId: threadId,
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+      };
+      events.push(
+        { ...base, eventId: ctx.nextId(), projectId, eventType: "ChatLeft", payload: { threadId } },
+        {
+          ...base,
+          eventId: ctx.nextId(),
+          projectId: target,
+          eventType: "ChatMoved",
+          payload: {
+            threadId,
+            previousProjectId: projectId === CHAT_SCOPE ? null : projectId,
+            // 未所属の会話は所属後も引き継ぐ。離脱時は元の Project の情報を再注入しない。
+            chatContextStart:
+              projectId === CHAT_SCOPE
+                ? (thread.chatContextStart ?? 0)
+                : getNextOrdinal(state, threadId),
+          },
+        },
+      );
+      return finalizeDecision(state, events, outboxEffects);
+    }
     case "CreateProject": {
+      if (
+        typeof command.projectId !== "string" ||
+        !command.projectId ||
+        command.projectId === CHAT_SCOPE
+      )
+        throw new OrchestratorError("INVALID_STATE", "Reserved project ID");
       if (state.projects[command.projectId]) {
         throw new OrchestratorError(
           "ALREADY_EXISTS",
@@ -2251,29 +2501,16 @@ export function decide(
           }
         : null;
       if (repository) validateRepository(state, repository);
-      const primaryThread: Thread = {
-        id: command.primaryThreadId,
-        projectId: command.projectId,
-        role: "coordinator",
-        origin: "primary",
-        arenaGroupId: null,
-        parentThreadId: null,
-        forkFromSeq: null,
-        title: "Coordinator",
-        preferredEngine: command.defaultCoordinatorEngine,
-        preferredModel: null,
-        preferredEffort: null,
-        status: "idle",
-        remindAt: null,
-        finishSummary: null,
-        finishNextSteps: null,
-        latestCheckpointSummary: null,
-        latestCheckpointRef: null,
-        conflictThreadIds: [],
-        revision: 0,
-        createdAt: ctx.now,
-        updatedAt: ctx.now,
-      };
+      const primaryThread = newConversation(
+        {
+          id: command.primaryThreadId,
+          projectId: command.projectId,
+          role: "coordinator",
+          title: "Coordinator",
+          preferredEngine: command.defaultCoordinatorEngine,
+        },
+        ctx.now,
+      );
 
       events.push({
         eventId: ctx.nextId(),
@@ -2382,6 +2619,8 @@ export function decide(
       return finalizeDecision(state, events, outboxEffects);
     }
     case "CreateThread": {
+      if (command.role === "chat")
+        throw new OrchestratorError("INVALID_STATE", "Use StartChat to create a conversation");
       if (!state.projects[command.projectId]) {
         throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
       }
@@ -3010,7 +3249,7 @@ export function decide(
 
     case "ResolvePermission": {
       const permission = state.permissions[command.permissionId];
-      if (!permission) {
+      if (!permission || state.threads[permission.threadId]?.projectId !== command.projectId) {
         throw new OrchestratorError("NOT_FOUND", `Permission ${command.permissionId} not found`);
       }
       if (permission.status !== "pending") {
@@ -3051,7 +3290,11 @@ export function decide(
     case "CancelTurn":
     case "InterruptTurn": {
       const turn = state.turns[command.turnId];
-      if (!turn || turn.threadId !== command.threadId) {
+      if (
+        !turn ||
+        turn.threadId !== command.threadId ||
+        state.threads[command.threadId]?.projectId !== command.projectId
+      ) {
         throw new OrchestratorError("NOT_FOUND", `Turn ${command.turnId} not found`);
       }
       assertTurnTransition(turn, "interrupted");
@@ -4600,7 +4843,7 @@ export function decide(
         throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
       }
       const coordThread = state.threads[command.coordinatorThreadId];
-      if (!coordThread || coordThread.projectId !== command.projectId) {
+      if (coordThread?.role !== "coordinator" || coordThread.projectId !== command.projectId) {
         throw new OrchestratorError(
           "NOT_FOUND",
           `Coordinator thread ${command.coordinatorThreadId} not found in project ${command.projectId}`,
@@ -4911,6 +5154,12 @@ export function decide(
         );
       }
 
+      if (sourceThread.role === "chat")
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          "Fork workers from the project coordinator or a worker.",
+        );
+
       const fromCommit =
         command.fromSeq !== undefined
           ? (command.fromCommit ?? undefined)
@@ -5022,6 +5271,11 @@ export function decide(
           `Source thread ${command.sourceThreadId} not found in project ${command.projectId}`,
         );
       }
+      if (sourceThread.role === "chat")
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          "Open a comparison from the coordinator or a worker",
+        );
       if (command.dedupKey) {
         const existingArena = Object.values(state.arenas).find(
           (a) => a.projectId === command.projectId && a.dedupKey === command.dedupKey,
@@ -5587,11 +5841,8 @@ export function decide(
           `Thread ${command.threadId} not found in project ${command.projectId}`,
         );
       }
-      if (thread.role === "coordinator") {
-        throw new OrchestratorError(
-          "FORBIDDEN",
-          "Cannot schedule reminder on the Coordinator thread",
-        );
+      if (thread.role !== "worker") {
+        throw new OrchestratorError("FORBIDDEN", "Only workers support reminders");
       }
       if (
         thread.status === "running" ||
@@ -5762,7 +6013,7 @@ export function decide(
 
     case "RecordQuotaFailure": {
       const project = state.projects[command.projectId];
-      if (!project) {
+      if (!project && command.projectId !== CHAT_SCOPE) {
         throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
       }
       const thread = state.threads[command.threadId];
@@ -5796,6 +6047,8 @@ export function decide(
         payload: { circuit: updatedCircuit },
       });
 
+      // 未所属には自動フェイルオーバー設定がない。エンジンの障害状態だけを共有する。
+      if (!project) return finalizeDecision(state, events, outboxEffects);
       const sourceTurn = command.turnId ? state.turns[command.turnId] : undefined;
       if (
         sourceTurn &&
@@ -5929,7 +6182,7 @@ export function decide(
     }
 
     case "ResetCircuitBreaker": {
-      if (!state.projects[command.projectId]) {
+      if (command.projectId !== CHAT_SCOPE && !state.projects[command.projectId]) {
         throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
       }
       const prev = getEngineCircuitStatus(state.engineCircuits, command.engine);

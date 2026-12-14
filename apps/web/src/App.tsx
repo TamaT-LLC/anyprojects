@@ -1,6 +1,9 @@
 import {
+  CHAT_SCOPE,
+  type ChatDestination,
   canDaemonAcceptNewTurns,
   type EngineId,
+  newConversation,
   type PermissionDecision,
   type SharedContextDocName,
   type SharedContextEntryDocName,
@@ -8,7 +11,8 @@ import {
   type TaskStatus,
   type Turn,
 } from "@anyprojects/contracts";
-import { createEffect, createMemo, createSignal, on, onCleanup, Show } from "solid-js";
+import { batch, createEffect, createMemo, createSignal, on, onCleanup, Show } from "solid-js";
+import { ulid } from "ulid";
 import { matchesArenaDraft } from "./arena-review.js";
 import { type ArenaAdoptionStrategy, ArenaSplitView } from "./components/ArenaSplitView.js";
 import {
@@ -33,6 +37,7 @@ import {
   LeftSidebar,
   type ProjectCreateResetSignal,
 } from "./components/LeftSidebar.js";
+import { chatDraftKey, type MovableChat, MoveChatDialog } from "./components/MoveChatDialog.js";
 import type { IssueDeviceTokenFormInput } from "./components/RemoteAccessPanel.js";
 import { RemotePairingGate } from "./components/RemotePairingGate.js";
 import type { ChangeRepository } from "./components/RepositoryControls.js";
@@ -166,8 +171,28 @@ export function App() {
     !initialSession.selectedProjectId,
   );
 
+  const [startingChat, setStartingChat] = createSignal(false);
+  const [movingChat, setMovingChat] = createSignal(false);
+  const [moveSource, setMoveSource] = createSignal<MovableChat>();
+  const [moveError, setMoveError] = createSignal<string>();
+  const [chatOptions, setChatOptions] = createSignal<Record<string, SwitchEngineInput>>(
+    initialSession.chatOptions ?? {},
+  );
   const [startingComparison, setStartingComparison] = createSignal(false);
   type PendingDraftSettlement =
+    | {
+        readonly kind: "chat";
+        readonly selectionVersion: number;
+        readonly projectId: string;
+        readonly threadId: string;
+        readonly submitted: string;
+      }
+    | {
+        readonly kind: "move";
+        readonly projectId: string;
+        readonly threadId: string;
+        readonly followAtVersion: number | null;
+      }
     | {
         readonly kind: "comparison";
         readonly projectId: string;
@@ -241,6 +266,46 @@ export function App() {
         return;
       }
       pendingDraftSettlements.delete(commandId);
+      if (settlement.kind === "chat") {
+        setStartingChat(false);
+        if (!ok) return;
+        const { projectId, threadId, submitted } = settlement;
+        const key = chatDraftKey(projectId);
+        batch(() => {
+          setDraftsByThread((prev) => {
+            if (prev[key] !== submitted) return prev;
+            const next = { ...prev };
+            delete next[key];
+            return next;
+          });
+          if (
+            store.state.composingChat &&
+            settlement.selectionVersion === store.getSelectionVersion() &&
+            store.state.projectId === projectId &&
+            !store.state.selectedArenaId
+          ) {
+            store.selectProjectThread(projectId, threadId);
+            setFocusThreadId(threadId);
+          }
+        });
+        return;
+      }
+      if (settlement.kind === "move") {
+        setMovingChat(false);
+        if (!ok) {
+          if (moveSource()) {
+            setMoveError(store.state.lastError?.message ?? "Unable to move this chat.");
+            if (store.state.lastError?.commandId === commandId) store.clearError();
+          }
+          return;
+        }
+        setMoveSource(undefined);
+        if (settlement.followAtVersion === store.getSelectionVersion()) {
+          panels.close();
+          store.selectProjectThread(settlement.projectId, settlement.threadId);
+        }
+        return;
+      }
       if (settlement.kind === "repository") {
         settlement.settle(
           ok ? undefined : (store.state.lastError?.message ?? "Could not update repositories"),
@@ -397,8 +462,14 @@ export function App() {
     },
   });
 
+  const initialScope = initialSession.selectedProjectId || CHAT_SCOPE;
+  if (!initialSession.selectedThreadId) {
+    store.newChat(initialScope);
+    setFocusThreadId(chatDraftKey(initialScope));
+  } else store.selectProjectThread(initialScope, initialSession.selectedThreadId);
   wsClient = createWorkspaceWsClient({
     store,
+    initialProjectId: initialScope,
     autoConnect: true,
   });
 
@@ -435,8 +506,10 @@ export function App() {
     }
   });
 
+  const draftKey = () =>
+    store.state.composingChat ? chatDraftKey(store.state.projectId) : store.state.selectedThreadId;
   const currentThreadDraft = () => {
-    const tid = store.state.selectedThreadId;
+    const tid = draftKey();
     return tid ? (draftsByThread()[tid] ?? "") : "";
   };
 
@@ -660,7 +733,7 @@ export function App() {
   };
 
   const handleDraftChange = (value: string) => {
-    const tid = store.state.selectedThreadId;
+    const tid = draftKey();
     if (!tid) {
       return;
     }
@@ -685,10 +758,16 @@ export function App() {
       return;
     }
     setRestoredSavedSelection(true);
-    if (!(savedProjectId in projects)) {
+    const savedThreadId = initialSession.selectedThreadId;
+    const moved = savedThreadId ? store.state.threadSummaries[savedThreadId] : undefined;
+    if (moved?.role === "chat" && moved.projectId !== savedProjectId) {
+      store.selectProjectThread(moved.projectId, moved.id);
       return;
     }
-    const savedThreadId = initialSession.selectedThreadId;
+    if (savedProjectId !== CHAT_SCOPE && !(savedProjectId in projects)) {
+      store.newChat();
+      return;
+    }
     const hasSavedThread =
       savedThreadId !== undefined &&
       (store.state.threads[savedThreadId]?.projectId === savedProjectId ||
@@ -720,6 +799,7 @@ export function App() {
       taskViewMode: taskViewMode(),
       taskShowCancelled: taskShowCancelled(),
       draftsByThread: draftsByThread(),
+      chatOptions: chatOptions(),
       goalDraftsByProject: goalDraftsByProject(),
       prDraftsByKey: prDraftsByKey(),
       archNewByProject: archNewByProject(),
@@ -750,6 +830,14 @@ export function App() {
   const activeProject = createMemo(() => {
     const pid = store.state.projectId;
     return pid ? store.state.projects[pid] : undefined;
+  });
+
+  createEffect(() => {
+    if (
+      store.state.projectId === CHAT_SCOPE &&
+      !["inspector", "settings", "remote"].includes(rightTab())
+    )
+      setRightTab("inspector");
   });
 
   const projectArenas = createMemo(() => {
@@ -814,6 +902,26 @@ export function App() {
     return tid ? store.state.threads[tid] : undefined;
   });
 
+  // 空の入力欄だけを表す。最初の送信までストアやサーバーに Thread を作らない。
+  const composerThread = createMemo(() => {
+    if (!store.state.composingChat) return selectedThread();
+    const projectId = store.state.projectId;
+    const options = chatOptions()[projectId];
+    return {
+      ...newConversation(
+        {
+          id: chatDraftKey(projectId),
+          projectId,
+          role: "chat",
+          title: "New chat",
+          preferredEngine: options?.engine ?? activeProject()?.defaultCoordinatorEngine ?? "claude",
+        },
+        0,
+      ),
+      preferredModel: options?.model ?? null,
+      preferredEffort: options?.effort ?? null,
+    };
+  });
   const selectedWorktree = createMemo(() => {
     const tid = store.state.selectedThreadId;
     return tid ? store.state.worktrees[tid] : undefined;
@@ -1011,6 +1119,47 @@ export function App() {
     return res?.sent ?? false;
   };
 
+  const handleNewChat = (projectId: string = CHAT_SCOPE) => {
+    panels.close();
+    store.newChat(projectId);
+    setFocusThreadId(chatDraftKey(projectId));
+  };
+  const moveChat = (source: MovableChat, destination: ChatDestination) => {
+    if (movingChat()) return;
+    const result = wsClient?.sendChatCommand({
+      type: "MoveChat",
+      projectId: source.projectId,
+      threadId: source.id,
+      destination,
+      ...(source.revision !== undefined ? { expectedRevision: source.revision } : {}),
+    });
+    if (!result?.sent) {
+      setMoveError("Unable to send. Check your connection and try again.");
+      return;
+    }
+    setMoveError(undefined);
+    setMovingChat(true);
+    pendingDraftSettlements.set(result.commandId, {
+      kind: "move",
+      projectId: destination.kind === "unfiled" ? CHAT_SCOPE : destination.projectId,
+      threadId: source.id,
+      followAtVersion:
+        store.state.selectedThreadId === source.id && !store.state.selectedArenaId
+          ? store.getSelectionVersion()
+          : null,
+    });
+  };
+  const requestMove = (source: MovableChat, target?: string) => {
+    if (movingChat() || !store.isCommandAllowed("MoveChat")) return;
+    setMoveError(undefined);
+    if (target !== undefined) {
+      if (target !== source.projectId)
+        moveChat(
+          source,
+          target === CHAT_SCOPE ? { kind: "unfiled" } : { kind: "project", projectId: target },
+        );
+    } else setMoveSource({ ...source });
+  };
   const handleSelectProject = (projectId: string) => {
     panels.close();
     store.selectProject(projectId);
@@ -1148,6 +1297,32 @@ export function App() {
 
   const handleSendPrompt = (text: string) => {
     const projectId = store.state.projectId;
+    if (store.state.composingChat) {
+      const thread = composerThread();
+      if (!thread || !text.trim() || startingChat()) return;
+      const threadId = ulid();
+      const result = wsClient?.sendChatCommand({
+        type: "StartChat",
+        threadId,
+        userMessageId: ulid(),
+        projectId: projectId === CHAT_SCOPE ? null : projectId,
+        engine: thread.preferredEngine,
+        text,
+        ...(thread.preferredModel ? { model: thread.preferredModel } : {}),
+        ...(thread.preferredEffort ? { effort: thread.preferredEffort } : {}),
+      });
+      if (result?.sent) {
+        setStartingChat(true);
+        pendingDraftSettlements.set(result.commandId, {
+          kind: "chat",
+          selectionVersion: store.getSelectionVersion(),
+          projectId,
+          threadId,
+          submitted: currentThreadDraft(),
+        });
+      }
+      return;
+    }
     const threadId = store.state.selectedThreadId;
     if (!projectId || !threadId) {
       return;
@@ -1171,6 +1346,10 @@ export function App() {
 
   const handleSwitchEngine = (input: SwitchEngineInput) => {
     const projectId = store.state.projectId;
+    if (store.state.composingChat) {
+      setChatOptions((prev) => ({ ...prev, [projectId]: input }));
+      return;
+    }
     const threadId = store.state.selectedThreadId;
     if (!projectId || !threadId) {
       return;
@@ -1579,7 +1758,25 @@ export function App() {
             onClick={panels.close}
           />
         </Show>
+        <Show when={moveSource()} keyed>
+          {(source) => (
+            <MoveChatDialog
+              source={source}
+              projects={projectsList()}
+              busy={movingChat()}
+              error={moveError()}
+              connected={isConnected()}
+              onClose={() => {
+                if (!movingChat()) setMoveSource(undefined);
+              }}
+              onMove={(dest) => moveChat(source, dest)}
+            />
+          )}
+        </Show>
         <LeftSidebar
+          onNewChat={handleNewChat}
+          onMoveChat={requestMove}
+          movingChat={movingChat()}
           visible={panels.left()}
           onClose={panels.toggleLeft}
           onOpenPanel={openPanel}
@@ -1621,7 +1818,9 @@ export function App() {
         <main
           class="ap-main"
           inert={panels.overlay()}
-          aria-label={selectedArena() ? "Arena Split Comparison" : "Project chat"}
+          aria-label={
+            selectedArena() ? "Arena Split Comparison" : activeProject() ? "Project chat" : "Chat"
+          }
           data-thread-id={selectedThread()?.id}
           data-arena-view={selectedArena()?.id}
           data-arena-status={selectedArena()?.status}
@@ -1634,7 +1833,24 @@ export function App() {
               openPanel("context");
             }}
             projectName={activeProject()?.name}
-            thread={selectedThread()}
+            thread={composerThread()}
+            onNewChat={handleNewChat}
+            canEdit={canControlThread()}
+            movingChat={movingChat()}
+            onMoveChat={
+              selectedThread()?.role === "chat"
+                ? () => {
+                    const t = selectedThread();
+                    if (t)
+                      requestMove({
+                        id: t.id,
+                        projectId: t.projectId,
+                        title: t.title,
+                        revision: t.revision,
+                      });
+                  }
+                : undefined
+            }
             coordinator={coordinatorThread()}
             arenaTitle={selectedArena()?.title}
             tab={rightTab()}
@@ -1659,7 +1875,10 @@ export function App() {
                 onReconnect={() => wsClient?.connect()}
                 projectCount={projectsList().length}
                 worktreeBranch={selectedWorktree()?.branchName ?? undefined}
-                thread={selectedThread()}
+                thread={composerThread()}
+                newChat={store.state.composingChat}
+                startingChat={startingChat()}
+                projectName={activeProject()?.name}
                 threads={store.state.threads}
                 activeTurn={activeTurn()}
                 itemIds={activeTimelineIds()}
@@ -1673,7 +1892,7 @@ export function App() {
                 autonomousPauseReason={store.state.autonomousPauseReason}
                 lastError={store.state.lastError}
                 isConnected={isConnected()}
-                focusComposer={!!focusThreadId() && focusThreadId() === selectedThread()?.id}
+                focusComposer={!!focusThreadId() && focusThreadId() === composerThread()?.id}
                 onComposerFocused={() => setFocusThreadId(undefined)}
                 hasProjectGoal={!!projectContext().docs.goal?.sections.length}
                 loadingProject={
@@ -1779,6 +1998,7 @@ export function App() {
           autonomousTurnsSinceUser={store.state.autonomousTurnsSinceUser}
           worktree={selectedWorktree()}
           localProjectsPath={store.state.localProjectsPath}
+          localChatsPath={store.state.localChatsPath}
           reviewThread={reviewThread()}
           reviewWorktree={reviewWorktree()}
           onOpenThreadDiff={openThreadDiff}

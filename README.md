@@ -17,9 +17,15 @@ Mix and match **Claude Code**, **OpenAI Codex**, **Google Antigravity (`agy`)**,
 
 ---
 
+## チャットの始め方
+
+初回は **Message** にそのまま入力して送信できます。履歴には最初の発話から付けたタイトルが表示されます。別の話題を始めるときは **New chat** を押します。
+
+あとから **Add to project** で既存のプロジェクトを選ぶか、その場で新しく作れます。履歴とチャット専用のファイルは移動後も残ります。ローカルでファイルの保存先を確認するには **Inbox → Chat files** を開きます。プロジェクトを離れると、前のプロジェクトでの会話を次の応答に自動で渡さなくなります。
+
 ## プロジェクトとリポジトリ
 
-**New project** は名前だけで始められます。**Open local repository** から始める場合は、Git リポジトリのルートとベースブランチを指定します。作成後も **Settings → Repositories** から接続を追加、変更、切断できます。
+**New project** は名前だけで始められます。Git を使う場合は **Local repository path** とベースブランチを指定します。作成後も **Settings → Repositories** から接続を追加、変更、切断できます。
 
 たとえば Web と API の2件を接続し、実装はそれぞれのリポジトリに、調査は **Workspace · No Git** に割り当てられます。既定を変更しても既存の Worker の作業先は変わりません。詳しくは[作業の始め方](./docs/01-product-spec.md#31-作業を始める)を参照してください。
 

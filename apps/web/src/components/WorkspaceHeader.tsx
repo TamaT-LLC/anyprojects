@@ -2,15 +2,18 @@ import type { SharedContextSection, Thread } from "@anyprojects/contracts";
 import {
   ArrowLeft,
   BookOpen,
+  FolderInput,
   GitPullRequest,
   Inbox,
   ListChecks,
   PanelLeft,
   PanelRight,
+  SquarePen,
   Target,
 } from "lucide";
 import { batch, createSignal, For, onCleanup, Show } from "solid-js";
 import { Icon } from "./Icon.js";
+import { chatMoveBlockedReason } from "./MoveChatDialog.js";
 import type { RightPaneTab } from "./RightInspector.js";
 
 export function createWorkspacePanels() {
@@ -104,6 +107,10 @@ const shortcuts = [
 ] as const;
 
 export function WorkspaceHeader(props: {
+  canEdit: boolean;
+  movingChat: boolean;
+  onNewChat: () => void;
+  onMoveChat: (() => void) | undefined;
   panels: ReturnType<typeof createWorkspacePanels>;
   projectName: string | undefined;
   projectGoal: SharedContextSection | undefined;
@@ -121,11 +128,14 @@ export function WorkspaceHeader(props: {
   onSelectThread: (id: string) => void;
 }) {
   const worker = () => props.thread?.role === "worker" && !props.arenaTitle;
+  const chat = () => props.thread?.role === "chat" && !props.arenaTitle;
+  const label = () =>
+    props.arenaTitle ?? (worker() || chat() ? props.thread?.title : props.projectName);
   const selected = (tab: RightPaneTab) => props.panels.right() && props.tab === tab;
   const toggle = (tab: RightPaneTab) =>
     selected(tab) ? props.panels.close() : props.onOpenPanel(tab);
   return (
-    <header class="ap-header">
+    <header class="ap-header" data-chat={chat()}>
       <button
         type="button"
         class="ap-icon"
@@ -138,30 +148,27 @@ export function WorkspaceHeader(props: {
       >
         <Icon name={PanelLeft} size={17} />
       </button>
-      <Show when={worker() && props.coordinator}>
+      <Show when={(worker() || chat()) && props.coordinator}>
         {(coord) => (
           <button
             type="button"
             class="ap-icon"
-            aria-label="Back to main chat"
+            aria-label={chat() ? "Open Coordinator" : "Back to main chat"}
             onClick={() => props.onSelectThread(coord().id)}
-            title="Back to main chat"
+            title={chat() ? "Open Coordinator" : "Back to main chat"}
           >
             <Icon name={ArrowLeft} size={17} />
           </button>
         )}
       </Show>
       <div class="min-w-0 flex-1">
-        <Show when={worker() || props.arenaTitle}>
+        <Show when={worker() || (chat() && props.projectName) || props.arenaTitle}>
           <div class="truncate text-xs text-zinc-400">{props.projectName}</div>
         </Show>
-        <h1
-          class="truncate text-sm font-semibold"
-          title={props.arenaTitle ?? (worker() ? props.thread?.title : props.projectName)}
-        >
-          {props.arenaTitle ?? (worker() ? props.thread?.title : props.projectName) ?? "Workspace"}
+        <h1 class="truncate text-sm font-semibold" title={label()}>
+          {label() ?? "Workspace"}
         </h1>
-        <Show when={!worker() && !props.arenaTitle && props.projectName}>
+        <Show when={!worker() && !chat() && !props.arenaTitle && props.projectName}>
           <button
             type="button"
             class="ap-goal"
@@ -179,8 +186,40 @@ export function WorkspaceHeader(props: {
         </span>
       </Show>
       <nav aria-label="Project tools">
+        <Show when={props.canEdit && !props.panels.left()}>
+          <button
+            class="ap-icon"
+            type="button"
+            title="New chat"
+            aria-label="New chat"
+            onClick={() => props.onNewChat()}
+          >
+            <Icon name={SquarePen} size={17} />
+          </button>
+        </Show>
+        <Show when={props.canEdit && chat() && props.onMoveChat}>
+          <button
+            type="button"
+            class="ap-shortcut ap-move-trigger"
+            aria-haspopup="dialog"
+            disabled={
+              !props.connected || props.movingChat || !!chatMoveBlockedReason(props.thread?.status)
+            }
+            onClick={() => props.onMoveChat?.()}
+            title={
+              chatMoveBlockedReason(props.thread?.status) ??
+              (props.projectName ? "Move chat" : "Add to project")
+            }
+            aria-label={props.projectName ? "Move chat" : "Add to project"}
+          >
+            <Icon name={FolderInput} size={16} />
+            <span>{props.projectName ? "Move" : "Add to project"}</span>
+          </button>
+        </Show>
         <Show when={props.projectName}>
-          <For each={shortcuts.filter((item) => !props.arenaTitle || item.id !== "diff")}>
+          <For
+            each={shortcuts.filter((item) => (!props.arenaTitle && !chat()) || item.id !== "diff")}
+          >
             {(tool) => (
               <button
                 type="button"

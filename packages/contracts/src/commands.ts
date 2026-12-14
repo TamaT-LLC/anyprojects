@@ -24,6 +24,38 @@ import type { RemoteScope } from "./remote.js";
 import type { RoutingPreset, WorkerRoutingMetadata } from "./routing.js";
 import type { SubscriptionConfig, SubscriptionTriggerPayload } from "./subscriptions.js";
 
+/** 最初のメッセージとチャットを同じトランザクションで確定する。 */
+export interface StartChatCommand {
+  readonly type: "StartChat";
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly userMessageId: string;
+  readonly turnId: string;
+  readonly text: string;
+  readonly engine: EngineId;
+  readonly model?: string;
+  readonly effort?: string;
+}
+
+export type ChatDestination =
+  | { readonly kind: "unfiled" }
+  | { readonly kind: "project"; readonly projectId: string }
+  | {
+      readonly kind: "new";
+      readonly projectId: string;
+      readonly primaryThreadId: string;
+      readonly name: string;
+    };
+
+export interface MoveChatCommand {
+  readonly type: "MoveChat";
+  /** 移動前の購読先。別端末で移動済みなら操作を拒否する。 */
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly destination: ChatDestination;
+  readonly expectedRevision?: number;
+}
+
 export interface CreateProjectCommand {
   readonly type: "CreateProject";
   readonly checkoutIdentity?: string;
@@ -644,6 +676,8 @@ export interface RecordSubscriptionPollStateCommand {
 }
 
 export type Command =
+  | StartChatCommand
+  | MoveChatCommand
   | CreateProjectCommand
   | AttachRepositoryCommand
   | RepositorySelectionCommand
@@ -706,6 +740,12 @@ export type Command =
   | RecordSubscriptionPollStateCommand;
 
 export type ClientCommandPayload =
+  | (Omit<StartChatCommand, "projectId" | "turnId" | "engine"> & {
+      readonly projectId?: string | null;
+      readonly turnId?: string;
+      readonly engine?: EngineId;
+    })
+  | MoveChatCommand
   | (Omit<AttachRepositoryCommand, "repoId" | "defaultBaseBranch" | "checkoutIdentity"> & {
       readonly repoId?: string;
       readonly defaultBaseBranch?: string;

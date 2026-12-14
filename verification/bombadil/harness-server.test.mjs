@@ -22,8 +22,8 @@ async function connect(t) {
       ws.send(JSON.stringify(request));
     });
   const { projectId } = DEFAULT_FIXTURE;
-  const snapshot = async () =>
-    (await exchange({ t: "subscribe", projectId }, (f) => f.t === "snapshot")).state;
+  const snapshot = async (scope = projectId) =>
+    (await exchange({ t: "subscribe", projectId: scope }, (f) => f.t === "snapshot")).state;
   const command = (payload) => {
     const commandId = String(++nextId);
     return exchange(
@@ -34,6 +34,58 @@ async function connect(t) {
   await snapshot();
   return { command, snapshot, exchange };
 }
+
+test("初回チャットを Project に追加すると本文は移動先だけに表示し、一覧は両方で更新する", {
+  timeout: 5000,
+}, async (t) => {
+  const { command, snapshot } = await connect(t);
+  const scope = "@chats";
+  const initial = await snapshot(scope);
+  assert.deepEqual(initial.threads, {});
+  assert.deepEqual(initial.repositories, {});
+  const threadId = "new-chat";
+  assert.equal(
+    (
+      await command({
+        type: "StartChat",
+        projectId: null,
+        threadId,
+        userMessageId: "u",
+        text: "最初の会話",
+      })
+    ).t,
+    "command.ack",
+  );
+  const move = {
+    type: "MoveChat",
+    projectId: scope,
+    threadId,
+    destination: { kind: "project", projectId: DEFAULT_FIXTURE.projectId },
+  };
+  assert.equal((await command(move)).code, "THREAD_BUSY");
+  assert.equal(
+    (await command({ type: "CancelTurn", projectId: scope, threadId })).t,
+    "command.ack",
+  );
+  assert.equal((await command(move)).t, "command.ack");
+  const source = await snapshot(scope);
+  assert.equal(source.items.u, undefined);
+  assert.equal(source.threadSummaries[threadId].projectId, DEFAULT_FIXTURE.projectId);
+  const target = await snapshot();
+  assert.equal(target.threads[threadId].role, "chat");
+  assert.equal(target.items.u.text, "最初の会話");
+  assert.equal(
+    (
+      await command({
+        ...move,
+        projectId: DEFAULT_FIXTURE.projectId,
+        destination: { kind: "unfiled" },
+      })
+    ).t,
+    "command.ack",
+  );
+  assert.equal((await snapshot(scope)).items.u.text, "最初の会話");
+});
 
 test("比較中・実行中の作業先を変更せず、対象が異なる操作は許可する", {
   timeout: 5000,

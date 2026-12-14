@@ -14,6 +14,12 @@ const EXPECTED_OUT_FILES = ["chart.mmd", "report.md"];
 
 const MODELS = [
   {
+    name: "chat-membership",
+    spec: "ChatMembership.tla",
+    config: "ChatMembership.cfg",
+    view: "ChatMembership.view.mjs",
+  },
+  {
     name: "project-repositories",
     spec: "ProjectRepositories.tla",
     config: "ProjectRepositories.cfg",

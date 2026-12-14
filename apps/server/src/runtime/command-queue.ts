@@ -5,7 +5,9 @@ import type {
   OutboxEffect,
   ProjectionOp,
 } from "@anyprojects/contracts";
+import { CHAT_SCOPE } from "@anyprojects/contracts";
 import { ulid } from "ulid";
+import { migrateChatThreads } from "../db/chat-migration.js";
 import type { EventSink, EventSinkCommitResult } from "../db/event-sink.js";
 import type { MainDb } from "../db/main-db.js";
 import { normalizeBranchName } from "../git/worktree.js";
@@ -136,6 +138,11 @@ export function resolveArenaTarget(
       `Source thread ${payload.sourceThreadId} not found in project ${payload.projectId}`,
     );
   }
+  if (source.role === "chat")
+    throw new OrchestratorError(
+      "INVALID_STATE",
+      "Open a comparison from the coordinator or a worker",
+    );
   const repo = selectRepository(
     state,
     payload.projectId,
@@ -172,6 +179,22 @@ export function normalizeClientCommand(
   },
 ): Command {
   switch (payload.type) {
+    case "StartChat": {
+      const projectId = payload.projectId ?? CHAT_SCOPE;
+      return {
+        type: "StartChat",
+        projectId,
+        threadId: payload.threadId,
+        userMessageId: payload.userMessageId,
+        turnId: payload.turnId ?? nextId(),
+        engine: payload.engine ?? state.projects[projectId]?.defaultCoordinatorEngine ?? "claude",
+        text: payload.text,
+        ...(payload.model ? { model: payload.model } : {}),
+        ...(payload.effort ? { effort: payload.effort } : {}),
+      };
+    }
+    case "MoveChat":
+      return payload;
     case "CreateProject": {
       return {
         type: "CreateProject",
@@ -204,6 +227,17 @@ export function normalizeClientCommand(
     case "SetPrimaryRepository":
       return { type: payload.type, projectId: payload.projectId, repoId: payload.repoId };
     case "CreateThread": {
+      if (payload.role === "coordinator") {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          payload.repoId === undefined
+            ? "Each project already has a Coordinator"
+            : "Coordinator threads always use the primary repository",
+        );
+      }
+      if (payload.role !== undefined && payload.role !== "worker") {
+        throw new OrchestratorError("INVALID_STATE", "Use StartChat to create a conversation");
+      }
       const project = state.projects[payload.projectId];
       const defaultEngine = project?.defaultWorkerEngine ?? "claude";
       return {
@@ -632,6 +666,7 @@ export class CommandQueue {
     this.now = options.now ?? (() => Date.now());
     this.nextId = options.nextId ?? (() => ulid());
     this.getInflightMessagesForTurn = options.getInflightMessagesForTurn;
+    migrateChatThreads(this.mainDb.writer, this.eventSink);
     this.state = this.mainDb.readOrchestratorState();
   }
 

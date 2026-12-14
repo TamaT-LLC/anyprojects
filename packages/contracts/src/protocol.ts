@@ -137,6 +137,8 @@ export interface SafeModeState {
 export interface WorkspaceProjectionSnapshot {
   /** ローカル画面にだけ返す、Git なしの作業先の親ディレクトリ。 */
   readonly localProjectsPath?: string;
+  /** チャットごとの作業先の親ディレクトリ。リモートには送信しない。 */
+  readonly localChatsPath?: string;
   readonly projectId: string;
   readonly projects: Readonly<Record<string, Project>>;
   readonly repositories: Readonly<Record<string, ProjectRepository>>;

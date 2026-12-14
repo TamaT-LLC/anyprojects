@@ -1,0 +1,41 @@
+---
+title: "チャットの所属変更と実行中の保護"
+---
+stateDiagram-v2
+  state "Legend" as legend {
+    lg0: 下書き
+    lg1: 未所属
+    lg2: 所属中
+  }
+  class lg0 blue
+  class lg1 purple
+  class lg2 teal
+  s0: 初回送信前
+  s1: 所属中#12539;実行中
+  s2: 未所属#12539;実行中
+  s3: 所属中#12539;承認待ち
+  s4: 所属中#12539;待機
+  s5: 未所属#12539;待機
+  s6: 未所属#12539;承認待ち
+  [*] --> s0
+  s0 --> s1: 送信
+  s0 --> s2: 送信
+  s1 --> s3: 承認を依頼
+  s1 --> s4: 完了 or 中断
+  s2 --> s5: 中断 or 完了
+  s2 --> s6: 承認を依頼
+  s3 --> s1: 承認を解決
+  s3 --> s4: 中断
+  s4 --> s1: 送信
+  s4 --> s5: 所属を変更
+  s5 --> s2: 送信
+  s5 --> s4: 所属を変更
+  s6 --> s2: 承認を解決
+  s6 --> s5: 中断
+  class s0 blue
+  class s1 teal
+  class s2 purple
+  class s3 teal
+  class s4 teal
+  class s5 purple
+  class s6 purple

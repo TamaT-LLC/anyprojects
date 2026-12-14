@@ -83,6 +83,8 @@ export const REMOTE_COMMAND_ACCESS: Readonly<Record<ClientCommandType, RemoteCom
   ResolvePermission: "supervisor",
   BatchResolvePermissions: "supervisor",
   ResumeAutonomousLoop: "supervisor",
+  StartChat: "full",
+  MoveChat: "full",
   CreateProject: "full",
   AttachRepository: "full",
   DetachRepository: "full",

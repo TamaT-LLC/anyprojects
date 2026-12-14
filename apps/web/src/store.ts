@@ -1,5 +1,6 @@
 import {
   type ArenaGroup,
+  CHAT_SCOPE,
   type ClientCommandType,
   type CoordinatorViolation,
   type DaemonStatusSnapshot,
@@ -82,6 +83,7 @@ export interface WorkspaceStoreState {
   projectId: string;
   loadedProjectId: string | null;
   localProjectsPath: string | null;
+  localChatsPath: string | null;
   projects: Record<string, Project>;
   repositories: Record<string, ProjectRepository>;
   threads: Record<string, Thread>;
@@ -110,6 +112,7 @@ export interface WorkspaceStoreState {
   failoverSuggestions: Record<string, FailoverSuggestion>;
   safeMode: SafeModeState;
   selectedThreadId: string | null;
+  composingChat: boolean;
   selectedArenaId: string | null;
   pendingCommands: Record<string, PendingCommandEntry>;
   lastError: CommandErrorNotice | null;
@@ -406,6 +409,7 @@ function createInitialState(): WorkspaceStoreState {
     projectId: "",
     loadedProjectId: null,
     localProjectsPath: null,
+    localChatsPath: null,
     projects: {},
     repositories: {},
     threads: {},
@@ -434,6 +438,7 @@ function createInitialState(): WorkspaceStoreState {
     failoverSuggestions: {},
     safeMode: { active: false },
     selectedThreadId: null,
+    composingChat: false,
     selectedArenaId: null,
     pendingCommands: {},
     lastError: null,
@@ -527,6 +532,8 @@ export function createWorkspaceStore(
   let pendingThreadSelection: { readonly projectId: string; readonly threadId: string } | null =
     null;
   const lastSelectedThreadByProject = new Map<string, string>();
+  // スナップショットによる選択補正と、操作による移動を区別する。
+  let selectionVersion = 0;
 
   function buildThreadSummaryFromState(
     thread: Thread,
@@ -802,6 +809,7 @@ export function createWorkspaceStore(
           setState("timeline", op.thread.id, []);
         }
         if (
+          !state.composingChat &&
           state.selectedThreadId === null &&
           (state.projectId === "" || op.thread.projectId === state.projectId)
         ) {
@@ -1095,7 +1103,12 @@ export function createWorkspaceStore(
     // If same epoch, retain any still-in-flight optimistic user messages not yet in snapshot
     if (sameEpoch) {
       for (const pending of Object.values(state.pendingCommands)) {
-        if (pending.userMessageId && pending.threadId && !nextItems[pending.userMessageId]) {
+        if (
+          pending.userMessageId &&
+          pending.threadId &&
+          nextThreads[pending.threadId] &&
+          !nextItems[pending.userMessageId]
+        ) {
           const existingItem = state.items[pending.userMessageId];
           if (existingItem && existingItem.kind === "message") {
             nextItems[pending.userMessageId] = { ...existingItem };
@@ -1123,7 +1136,11 @@ export function createWorkspaceStore(
         requestedThread = remembered;
       }
     }
-    const nextSelectedThread = pickDefaultThreadId(snap.projectId, nextThreads, requestedThread);
+    // 他端末の初回送信・所属変更や再接続で書きかけのチャットを選択し直さない。
+    const composing = state.composingChat && state.projectId === snap.projectId;
+    const nextSelectedThread = composing
+      ? null
+      : pickDefaultThreadId(snap.projectId, nextThreads, requestedThread);
     if (snap.projectId && nextSelectedThread) {
       lastSelectedThreadByProject.set(snap.projectId, nextSelectedThread);
     }
@@ -1140,6 +1157,7 @@ export function createWorkspaceStore(
       setState("projectId", snap.projectId);
       setState("loadedProjectId", snap.projectId);
       setState("localProjectsPath", snap.localProjectsPath ?? null);
+      setState("localChatsPath", snap.localChatsPath ?? null);
 
       // When epoch matches, use reconcile with merge: true to preserve stable references & zero flicker.
       // When epoch changes, reset cleanly (merge: false) and clear stale pending commands/errors.
@@ -1187,6 +1205,10 @@ export function createWorkspaceStore(
         // A raw device token is only ever shown to the local issuer.
         setState("issuedDeviceToken", null);
       }
+      setState(
+        "composingChat",
+        composing || (snap.projectId === CHAT_SCOPE && !nextSelectedThread),
+      );
       setState("selectedThreadId", nextSelectedThread);
       setState("selectedArenaId", nextSelectedArena);
 
@@ -1475,22 +1497,37 @@ export function createWorkspaceStore(
     setState("pendingCommands", entry.commandId, entry);
   }
 
+  function newChat(projectId: string = CHAT_SCOPE): void {
+    selectionVersion++;
+    pendingThreadSelection = null;
+    batch(() => {
+      setState("projectId", projectId);
+      setState("composingChat", true);
+      setState("selectedThreadId", null);
+      setState("selectedArenaId", null);
+    });
+  }
+
   function selectThread(threadId: string | null): void {
+    selectionVersion++;
     pendingThreadSelection = null;
     if (state.projectId && threadId) {
       lastSelectedThreadByProject.set(state.projectId, threadId);
     }
     batch(() => {
+      setState("composingChat", false);
       setState("selectedThreadId", threadId);
       setState("selectedArenaId", null);
     });
   }
 
   function selectArena(arenaId: string | null): void {
+    selectionVersion++;
     setState("selectedArenaId", arenaId);
   }
 
   function selectProject(projectId: string): void {
+    selectionVersion++;
     const remembered = lastSelectedThreadByProject.get(projectId) ?? null;
     const isRememberedLoaded =
       remembered !== null &&
@@ -1499,6 +1536,7 @@ export function createWorkspaceStore(
     pendingThreadSelection =
       remembered !== null && !isRememberedLoaded ? { projectId, threadId: remembered } : null;
     batch(() => {
+      setState("composingChat", false);
       setState("projectId", projectId);
       const nextThread = pickDefaultThreadId(projectId, state.threads, remembered);
       setState("selectedThreadId", nextThread);
@@ -1516,8 +1554,10 @@ export function createWorkspaceStore(
       selectThread(threadId);
       return;
     }
+    selectionVersion++;
     pendingThreadSelection = { projectId, threadId };
     batch(() => {
+      setState("composingChat", false);
       setState("projectId", projectId);
       const loadedTarget = state.threads[threadId];
       setState(
@@ -1564,6 +1604,8 @@ export function createWorkspaceStore(
     onCommandError,
     addOptimisticUserMessage,
     trackPendingCommand,
+    getSelectionVersion: () => selectionVersion,
+    newChat,
     selectThread,
     selectArena,
     selectProject,

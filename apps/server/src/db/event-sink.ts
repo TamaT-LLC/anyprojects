@@ -1,6 +1,7 @@
 import {
   type ArenaGroup,
   type BtwChipItem,
+  CHAT_SCOPE,
   type DomainEvent,
   type EngineId,
   inferModelFamily,
@@ -547,7 +548,8 @@ export class EventSink {
     return runTx();
   }
 
-  readUpcastedEvents(projectId: string, afterSeq = 0): UpcastedStoredEvent[] {
+  /** 所属変更を含む全体の再構築では null を渡し、全購読先を seq 順に再生する。 */
+  readUpcastedEvents(projectId: string | null, afterSeq = 0): UpcastedStoredEvent[] {
     const rawEvents = this.db.readEventsSince(projectId, afterSeq);
     return rawEvents.map((row) => {
       const parsedPayload: unknown = JSON.parse(row.payloadJson);
@@ -616,7 +618,10 @@ export class EventSink {
     }
     return {
       id: String(row.id),
-      projectId: String(row.project_id),
+      projectId: row.project_id === null ? CHAT_SCOPE : String(row.project_id),
+      ...(row.role === "chat"
+        ? { repoId: null, chatContextStart: Number(row.chat_context_start ?? 0) }
+        : {}),
       role: row.role as Thread["role"],
       ...(row.role === "worker" ? { repoId: (row.repo_id as string | null) ?? null } : {}),
       origin: row.origin as Thread["origin"],
@@ -814,6 +819,67 @@ export class EventSink {
           projectId: repository.projectId,
           repositories: this.db.listRepositories(repository.projectId),
         });
+        break;
+      }
+      case "ChatLeft":
+        break;
+      case "ChatMoved":
+      case "MainChatMigrated": {
+        const writer = this.db.writer;
+        const { threadId } = event.payload;
+        if (event.eventType === "MainChatMigrated") {
+          const { coordinator, title } = event.payload;
+          this.insertThreadRow(coordinator);
+          // ユーザーの履歴は元の ID に残し、管理用の参照だけ新しい Coordinator に渡す。
+          writer
+            .prepare(
+              `UPDATE threads SET role='chat', title=?, repo_id=NULL,
+                latest_checkpoint_ref=NULL, latest_checkpoint_summary=NULL,
+                finish_summary=NULL, finish_next_steps=NULL, conflict_thread_ids_json='[]',
+                revision=revision+1 WHERE id=?`,
+            )
+            .run(title, threadId);
+          for (const table of ["coordinator_inbox", "thread_worktrees", "btw_chips"]) {
+            writer
+              .prepare(`UPDATE ${table} SET thread_id=? WHERE thread_id=?`)
+              .run(coordinator.id, threadId);
+          }
+          writer
+            .prepare(
+              "UPDATE threads SET parent_thread_id=? WHERE parent_thread_id=? AND role='worker' AND origin!='fork'",
+            )
+            .run(coordinator.id, threadId);
+          writer
+            .prepare(`UPDATE threads SET fork_from_seq=?
+            WHERE parent_thread_id=? AND origin='fork' AND fork_from_seq IS NULL`)
+            .run(event.payload.historyThroughSeq, threadId);
+          writer
+            .prepare(`UPDATE pending_worker_launches
+            SET btw_meta_json=json_set(btw_meta_json, '$.coordinatorThreadId', ?)
+            WHERE project_id=? AND json_valid(btw_meta_json)
+            AND json_extract(btw_meta_json, '$.coordinatorThreadId')=?`)
+            .run(coordinator.id, event.projectId, threadId);
+          ops.push({ op: "thread.upserted", thread: coordinator });
+        } else {
+          const result = writer
+            .prepare(`UPDATE threads SET project_id=?,chat_context_start=?,revision=revision+1,updated_at=?
+            WHERE id=? AND role='chat' AND project_id IS ?`)
+            .run(
+              event.projectId === CHAT_SCOPE ? null : event.projectId,
+              event.payload.chatContextStart,
+              event.createdAt,
+              threadId,
+              event.payload.previousProjectId,
+            );
+          if (result.changes !== 1) throw new Error("Chat membership has changed");
+        }
+        writer
+          .prepare(
+            "UPDATE engine_sessions SET status='superseded' WHERE thread_id=? AND status='active'",
+          )
+          .run(threadId);
+        const thread = this.readThreadProjection(threadId);
+        if (thread) ops.push({ op: "thread.upserted", thread });
         break;
       }
       case "ThreadCreated": {
@@ -1622,7 +1688,7 @@ export class EventSink {
     }
     this.stmtInsertThread.run(
       thread.id,
-      thread.projectId,
+      thread.projectId === CHAT_SCOPE ? null : thread.projectId,
       thread.repoId ?? null,
       thread.role,
       thread.origin,

@@ -242,6 +242,28 @@ describe("Project progress and inbox", () => {
 });
 
 describe("One next action per project", () => {
+  it("チャットにはその会話の承認だけを出し、Worker の件数に含めない", () => {
+    const chat = worker("chat", "running", { role: "chat" });
+    const other = worker("blocked", "blocked");
+    const activity = projectActivity({
+      ...empty,
+      threads: [chat, other],
+      permissions: [permission],
+      arenas: [arena],
+    });
+    expect(activity.manualWorkerCount).toBe(1);
+    expect(nextProjectAction(activity, chat.id)).toBeNull();
+    const own = projectActivity({
+      ...empty,
+      threads: [chat, other],
+      permissions: [{ ...permission, threadId: chat.id }],
+    });
+    expect(nextProjectAction(own, chat.id)).toMatchObject({
+      kind: "permission",
+      id: permission.id,
+    });
+  });
+
   it("skips the open chat before choosing the next action and only offers each comparison once", () => {
     const main = worker("main", "needs_input", { role: "coordinator" });
     const other = worker("other", "needs_input");

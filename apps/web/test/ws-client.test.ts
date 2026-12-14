@@ -1,4 +1,9 @@
-import type { ClientFrame, ServerFrame } from "@anyprojects/contracts";
+import {
+  CHAT_SCOPE,
+  type ClientFrame,
+  newConversation,
+  type ServerFrame,
+} from "@anyprojects/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createWorkspaceStore } from "../src/store.js";
 import { createWorkspaceWsClient, type WebSocketLike } from "../src/ws-client.js";
@@ -39,6 +44,127 @@ class MockWebSocket implements WebSocketLike {
 describe("WorkspaceWsClient", () => {
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("初回の応答をデルタより後に受けても、新しいチャットと移動の完了を一度ずつ通知する", () => {
+    const settled = vi.fn();
+    const store = createWorkspaceStore({
+      resubscribe: vi.fn(),
+      requestBody: vi.fn(),
+      onCommandSettled: settled,
+    });
+    store.newChat();
+    const socket = new MockWebSocket("ws://127.0.0.1:43120/ws");
+    const client = createWorkspaceWsClient({
+      store,
+      initialProjectId: CHAT_SCOPE,
+      createSocket: () => socket,
+    });
+    try {
+      socket.simulateOpen();
+      expect(socket.sent.at(-1)).toMatchObject({
+        t: "subscribe",
+        projectId: CHAT_SCOPE,
+        liveThreads: [],
+      });
+      const first = client.sendChatCommand({
+        type: "StartChat",
+        threadId: "c",
+        text: "hello",
+        userMessageId: "u",
+      });
+      socket.simulateMessage({
+        t: "delta",
+        prevSeq: 0,
+        seq: 1,
+        ops: [
+          {
+            op: "thread.upserted",
+            thread: newConversation(
+              {
+                id: "c",
+                projectId: CHAT_SCOPE,
+                role: "chat",
+                title: "hello",
+                preferredEngine: "claude",
+              },
+              1,
+            ),
+          },
+        ],
+      });
+      expect(store.state.selectedThreadId).toBeNull();
+      expect(store.state.composingChat).toBe(true);
+      socket.simulateMessage({ t: "command.ack", commandId: first.commandId, ok: true, seq: 1 });
+      store.selectThread("c");
+      expect(store.state.composingChat).toBe(false);
+      const move = client.sendChatCommand({
+        type: "MoveChat",
+        projectId: CHAT_SCOPE,
+        threadId: "c",
+        destination: { kind: "project", projectId: "a" },
+      });
+      for (let i = 0; i < 2; i++)
+        socket.simulateMessage({ t: "command.ack", commandId: move.commandId, ok: true, seq: 2 });
+      expect(settled.mock.calls).toEqual([
+        [first.commandId, true],
+        [move.commandId, true],
+      ]);
+      expect(store.state.pendingCommands).toEqual({});
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("初回送信や移動の確定前に切断しても操作を解放し、再接続で自動再送しない", () => {
+    vi.useFakeTimers();
+    const settled = vi.fn();
+    const store = createWorkspaceStore({
+      resubscribe: vi.fn(),
+      requestBody: vi.fn(),
+      onCommandSettled: settled,
+    });
+    store.newChat();
+    const sockets: MockWebSocket[] = [];
+    const client = createWorkspaceWsClient({
+      store,
+      initialProjectId: CHAT_SCOPE,
+      createSocket: (url) => {
+        const socket = new MockWebSocket(url);
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    try {
+      sockets[0]?.simulateOpen();
+      const first = client.sendChatCommand({
+        type: "StartChat",
+        threadId: "c",
+        text: "message",
+        userMessageId: "u",
+      });
+      sockets[0]?.simulateClose();
+      expect(store.state.pendingCommands).toEqual({});
+      expect(store.state.composingChat).toBe(true);
+      expect(store.state.lastError?.code).toBe("CONNECTION_LOST");
+      vi.runOnlyPendingTimers();
+      sockets[1]?.simulateOpen();
+      expect(sockets[1]?.sent.map((f) => f.t)).toEqual(["subscribe"]);
+      const move = client.sendChatCommand({
+        type: "MoveChat",
+        threadId: "c",
+        projectId: CHAT_SCOPE,
+        destination: { kind: "project", projectId: "a" },
+      });
+      client.disconnect();
+      expect(settled.mock.calls).toEqual([
+        [first.commandId, false],
+        [move.commandId, false],
+      ]);
+      expect(store.state.pendingCommands).toEqual({});
+    } finally {
+      client.dispose();
+    }
   });
 
   it("未接続の作成、接続の完了通知、対象の明示と切断を同期する", () => {

@@ -1,3 +1,38 @@
+export const THREAD_COLUMNS_SQL = `
+  id TEXT PRIMARY KEY,
+  project_id TEXT REFERENCES projects(id),
+  chat_context_start INTEGER NOT NULL DEFAULT 0,
+  repo_id TEXT REFERENCES project_repositories(id),
+  role TEXT NOT NULL CHECK (role IN ('coordinator', 'worker', 'chat')),
+  origin TEXT NOT NULL CHECK (origin IN ('primary', 'spawned', 'btw', 'fork', 'arena')),
+  arena_group_id TEXT,
+  parent_thread_id TEXT,
+  fork_from_seq INTEGER,
+  title TEXT NOT NULL,
+  preferred_engine TEXT NOT NULL,
+  preferred_model TEXT,
+  preferred_effort TEXT,
+  status TEXT NOT NULL CHECK (status IN (
+    'idle', 'queued', 'running', 'awaiting_permission',
+    'reminded', 'needs_input', 'blocked', 'completed', 'failed', 'archived'
+  )),
+  read_only INTEGER NOT NULL DEFAULT 0,
+  requires_worktree INTEGER NOT NULL DEFAULT 0,
+  requires_detached_worktree INTEGER NOT NULL DEFAULT 0,
+  routing_json TEXT,
+  used_families_json TEXT,
+  remind_at INTEGER,
+  remind_note TEXT,
+  finish_summary TEXT,
+  finish_next_steps TEXT,
+  latest_checkpoint_summary TEXT,
+  latest_checkpoint_ref TEXT,
+  conflict_thread_ids_json TEXT NOT NULL DEFAULT '[]',
+  revision INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  CHECK (role = 'chat' OR project_id IS NOT NULL)`;
+
 export const MAIN_DB_SCHEMA_SQL = `
 -- 1. Event Sourcing & Outbox Core
 CREATE TABLE IF NOT EXISTS command_receipts (
@@ -71,38 +106,7 @@ CREATE TABLE IF NOT EXISTS project_repositories (
 );
 
 -- 3. Threads, Worktrees, Engine Sessions & Turns
-CREATE TABLE IF NOT EXISTS threads (
-  id TEXT PRIMARY KEY,
-  project_id TEXT NOT NULL REFERENCES projects(id),
-  repo_id TEXT REFERENCES project_repositories(id),
-  role TEXT NOT NULL CHECK (role IN ('coordinator', 'worker')),
-  origin TEXT NOT NULL CHECK (origin IN ('primary', 'spawned', 'btw', 'fork', 'arena')),
-  arena_group_id TEXT,
-  parent_thread_id TEXT,
-  fork_from_seq INTEGER,
-  title TEXT NOT NULL,
-  preferred_engine TEXT NOT NULL,
-  preferred_model TEXT,
-  preferred_effort TEXT,
-  status TEXT NOT NULL CHECK (status IN (
-    'idle', 'queued', 'running', 'awaiting_permission',
-    'reminded', 'needs_input', 'blocked', 'completed', 'failed', 'archived'
-  )),
-  read_only INTEGER NOT NULL DEFAULT 0,
-  requires_worktree INTEGER NOT NULL DEFAULT 0,
-  requires_detached_worktree INTEGER NOT NULL DEFAULT 0,
-  routing_json TEXT,
-  used_families_json TEXT,
-  remind_at INTEGER,
-  remind_note TEXT,
-  finish_summary TEXT,
-  finish_next_steps TEXT,
-  latest_checkpoint_summary TEXT,
-  latest_checkpoint_ref TEXT,
-  conflict_thread_ids_json TEXT NOT NULL DEFAULT '[]',
-  revision INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
+CREATE TABLE IF NOT EXISTS threads (${THREAD_COLUMNS_SQL}
 );
 
 CREATE TABLE IF NOT EXISTS thread_worktrees (

@@ -311,6 +311,7 @@ export interface RightInspectorProps {
   readonly seq: number;
   readonly activeProject: Project | undefined;
   readonly localProjectsPath: string | null;
+  readonly localChatsPath: string | null;
   readonly repositories: readonly ProjectRepository[];
   readonly onRepositoryChange: ChangeRepository;
   readonly activeTurn: Turn | undefined;
@@ -459,8 +460,13 @@ export function RightInspector(props: RightInspectorProps) {
     props.reviewThread?.finishSummary?.trim() ||
     props.reviewThread?.latestCheckpointSummary?.trim();
 
+  const chatWorkspacePath = (thread: Thread | undefined) =>
+    thread?.role === "chat" && props.localChatsPath
+      ? `${props.localChatsPath}/${thread.id}/workspace`
+      : undefined;
   const reviewWorkspacePath = () => {
     const thread = props.reviewThread;
+    if (thread?.role === "chat") return chatWorkspacePath(thread);
     if (!thread || thread.repoId || !props.localProjectsPath) return undefined;
     const suffix = thread.role === "worker" ? `workers/${thread.id}` : "workspace";
     return `${props.localProjectsPath}/${thread.projectId}/${suffix}`;
@@ -752,12 +758,17 @@ export function RightInspector(props: RightInspectorProps) {
   ] as const;
   const inSettings = () => settingsTabs.some((tab) => tab.id === activeTab());
   const tabs = (): readonly ((typeof projectTabs)[number] | (typeof settingsTabs)[number])[] =>
-    inSettings() ? settingsTabs : projectTabs;
+    inSettings()
+      ? settingsTabs.filter((tab) => props.activeProject || tab.id !== "subs")
+      : projectTabs.filter((tab) => props.activeProject || tab.id === "inspector");
   let previousProjectTab: RightPaneTab = "inspector";
   createEffect(() => {
     if (!inSettings()) previousProjectTab = activeTab();
   });
-  const toggleSettings = () => setActiveTab(inSettings() ? previousProjectTab : "settings");
+  const toggleSettings = () =>
+    setActiveTab(
+      inSettings() ? (props.activeProject ? previousProjectTab : "inspector") : "settings",
+    );
   const tabKey = (ev: KeyboardEvent, index: number) => {
     const next =
       ev.key === "ArrowRight"
@@ -791,7 +802,9 @@ export function RightInspector(props: RightInspectorProps) {
           {inSettings()
             ? "Settings & status"
             : activeTab() === "inspector"
-              ? "Project inbox"
+              ? props.activeProject
+                ? "Project inbox"
+                : "Chat inbox"
               : tabs().find((t) => t.id === activeTab())?.name}
         </span>
         <Show when={activeTab() !== "inspector" && pendingPermissions().length}>
@@ -1114,6 +1127,19 @@ export function RightInspector(props: RightInspectorProps) {
                 {renderPermissionCards()}
                 {renderBatchPermissionControls()}
               </section>
+            </Show>
+
+            <Show when={chatWorkspacePath(selectedThread())}>
+              {(path) => (
+                <section
+                  aria-label="Chat files"
+                  class="space-y-1 rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 text-xs leading-relaxed"
+                >
+                  <h2 class="text-sm font-semibold text-zinc-100">Chat files</h2>
+                  <p class="text-zinc-400">This folder stays with the chat when you move it.</p>
+                  <code class="block select-all break-all text-zinc-200">{path()}</code>
+                </section>
+              )}
             </Show>
 
             {/* Usage limit Suggestion Banners */}

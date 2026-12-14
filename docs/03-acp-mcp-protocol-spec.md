@@ -41,6 +41,12 @@ TCP ポート（`http://127.0.0.1:...`）はバインド事故・DNS rebinding�
 3. エージェントが `"anyprojects"` MCP サーバーのツール呼び出しに対して ACP `session/request_permission` を送ってきた場合、Adapter 層でサーバー名一致を確認して即座に auto-allow する。ただし、ターン自体が `trustLevel = "untrusted"`（GitHub PR/CI・Slack 等の外部 Subscription 起因）の場合、サーバー側で `spawn_worker` / `fork_arena` は即時実行せず `Permission`（`trustLevel: "untrusted"`, `origin: "mcp_spawn_worker" | "mcp_fork_arena"`）を発行して人間の明示承認ゲートへ入れる。
 4. エンジンごとの MCP タイムアウト差を踏まえ、**すべての内蔵 MCP ツールは 2秒以内に応答を返す非ブロッキング設計**とし、待機系ツール（`wait_for_worker` 等）は一切作らない。スキーマは全エンジン互換のためネストの浅いフラットな JSON Object（string / number / boolean / enum / string[]）に限定する。
 
+#### Chat のツールと所属変更
+
+未所属の Chat には内蔵 MCP の接続設定とトークンを渡さない。所属後は `list_workers`、`git_summary`、`read_shared_context` に限定し、要求のたびにトークンの所属と現在の所属を照合する。Worker の起動や共有情報の書き換えは許可しない。
+
+移動時はトークンを失効させ、次のターンを新しい ACP セッションで開始する。履歴の再構成では `chat_context_start` 以降の発話とツールだけを使う。離脱前の会話名や中断理由も引き渡さない。作業フォルダは会話 ID に対応し、ファイル自体は消去しない。
+
 ### 2.2 Coordinator ロール公開ツール一覧
 
 Coordinator のプロンプトと `list_workers` から、同じ Project に接続したリポジトリの ID、パス、既定フラグ、ベースブランチが分かる。`repoId` にはこの一覧の ID を使う。未知、切断済み、別プロジェクトの ID は拒否する。`spawn_worker` で対象を省略すると通常は既定を使い、接続がなければ専用の Workspace を使う。レビューや再試行では元の Worker の割り当てを引き継ぐ。`reviewOf` と `retryOf` を併用する場合は、両方の作業先が一致する必要がある。Git 接続がある状態でも `workspace=true` で Git なしを指定できる。

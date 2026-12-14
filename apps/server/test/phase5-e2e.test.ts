@@ -859,6 +859,7 @@ describe("Phase 5 server end-to-end integration", () => {
       (f): f is Extract<ServerFrame, { t: "snapshot" }> => f.t === "snapshot",
     );
     expect(snap.state.localProjectsPath).toBe(join(dataDir, "projects"));
+    expect(snap.state.localChatsPath).toBe(join(dataDir, "chats"));
     expect(snap.state.tailscaleStatus?.dnsName).toBe("mac.tail.ts.net");
     expect(snap.state.daemonStatus?.phase).toBe("running");
 
@@ -897,6 +898,7 @@ describe("Phase 5 server end-to-end integration", () => {
     );
     expect(remoteSnap.state.authContext?.mode).toBe("remote");
     expect(remoteSnap.state.localProjectsPath).toBeUndefined();
+    expect(remoteSnap.state.localChatsPath).toBeUndefined();
 
     // Supervisor cannot send prompts
     remoteWs.send({

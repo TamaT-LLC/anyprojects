@@ -459,15 +459,22 @@ const WORKER_INSTRUCTIONS = [
   "4. Use read_shared_context to consult goal, architecture, decisions, and discoveries, and use propose_context_update to submit new architectural findings or decisions for review.",
 ].join("\n");
 
+// Chat は所属先を参照できるが、Worker の起動と変更は Coordinator に集約する。
+const CHAT_TOOLS = COORDINATOR_TOOLS.filter((tool) =>
+  ["list_workers", "git_summary", "read_shared_context"].includes(tool.name),
+);
+
 export function getToolsForRole(role: ThreadRole): readonly McpToolDefinition[] {
+  if (role === "chat") return CHAT_TOOLS;
   return role === "coordinator" ? COORDINATOR_TOOLS : WORKER_TOOLS;
 }
 
 export function getServerInstructionsForRole(role: ThreadRole): string {
+  if (role === "chat")
+    return "Chat workspace. Read the current project's shared context, repositories and worker status. Only the project coordinator manages workers.";
   return role === "coordinator" ? COORDINATOR_INSTRUCTIONS : WORKER_INSTRUCTIONS;
 }
 
 export function isToolAllowedForRole(role: ThreadRole, toolName: string): boolean {
-  const names = role === "coordinator" ? COORDINATOR_TOOL_NAMES : WORKER_TOOL_NAMES;
-  return names.includes(toolName);
+  return getToolsForRole(role).some((tool) => tool.name === toolName);
 }

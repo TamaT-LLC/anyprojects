@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
 import { ArenaPreviewSession } from "../../apps/server/src/ws/arena-preview.ts";
+import { CHAT_SCOPE, chatTitle, newConversation } from "../../packages/contracts/src/domain.ts";
 
 // Only the two checked-in sample pages are reachable. No path comes from a WS frame.
 const SAMPLE_DIR = fileURLToPath(new URL("./fixtures/arena/", import.meta.url));
@@ -809,6 +810,8 @@ export async function startHarnessServer(options = {}) {
     threads_created: 0,
     prompts_sent: 0,
     stream_chunks_sent: 0,
+    chats_started: 0,
+    chats_moved: 0,
     permissions_requested: 2,
     permissions_resolved: 0,
     turns_completed: 0,
@@ -858,6 +861,7 @@ export async function startHarnessServer(options = {}) {
   let state = createInitialState(origin);
 
   const subscribedClients = new Set();
+  const subscriptionsBySocket = new WeakMap();
   const clientAuthContexts = new WeakMap();
   const activeTimers = new Set();
   const activeTurns = new Map();
@@ -984,7 +988,36 @@ export async function startHarnessServer(options = {}) {
 
   function buildSnapshot(projectId, authContext = LOCAL_AUTH_CONTEXT) {
     const targetProjectId =
-      projectId && state.projects[projectId] ? projectId : state.activeProjectId;
+      projectId === CHAT_SCOPE || (projectId && state.projects[projectId])
+        ? projectId
+        : state.activeProjectId;
+    const scoped = (records, accept) =>
+      Object.fromEntries(Object.entries(records).filter(([key, val]) => accept(val, key)));
+    const inProject = (row) => row.projectId === targetProjectId;
+    const threads = scoped(state.threads, inProject);
+    const inThread = (row) => !!threads[row.threadId];
+    const byThread = (_, id) => !!threads[id];
+    const threadSummaries = Object.fromEntries(
+      Object.values(state.threads).map((thread) => [
+        thread.id,
+        {
+          id: thread.id,
+          projectId: thread.projectId,
+          role: thread.role,
+          origin: thread.origin,
+          title: thread.title,
+          preferredEngine: thread.preferredEngine,
+          status: thread.status,
+          remindAt: thread.remindAt,
+          updatedAt: thread.updatedAt,
+          worktreeBranch: state.worktrees[thread.id]?.branchName ?? null,
+          conflictCount: state.conflicts[thread.id]?.length ?? 0,
+          pendingPermissionCount: Object.values(state.permissions).filter(
+            (p) => p.threadId === thread.id && p.status === "pending",
+          ).length,
+        },
+      ]),
+    );
     const projectSubscriptions = {};
     for (const [id, sub] of Object.entries(state.subscriptions)) {
       if (sub.projectId === targetProjectId) {
@@ -999,21 +1032,24 @@ export async function startHarnessServer(options = {}) {
       state: {
         projectId: targetProjectId,
         projects: state.projects,
-        repositories: state.repositories,
-        threads: state.threads,
-        turns: state.turns,
-        permissions: state.permissions,
-        timeline: state.timeline,
-        items: state.items,
-        worktrees: state.worktrees,
-        conflicts: state.conflicts,
-        prs: state.prs,
-        tasks: state.tasks,
-        sharedContext: state.sharedContext,
-        arenas: state.arenas,
+        repositories: scoped(state.repositories, inProject),
+        threads,
+        threadSummaries,
+        turns: scoped(state.turns, inThread),
+        permissions: scoped(state.permissions, inThread),
+        timeline: scoped(state.timeline, byThread),
+        items: scoped(state.items, inThread),
+        worktrees: scoped(state.worktrees, byThread),
+        conflicts: scoped(state.conflicts, byThread),
+        prs: scoped(state.prs, byThread),
+        tasks: scoped(state.tasks, inProject),
+        sharedContext:
+          targetProjectId === DEFAULT_FIXTURE.projectId ? state.sharedContext : undefined,
+        arenas: scoped(state.arenas, inProject),
         engineCircuits: state.engineCircuits,
-        failoverSuggestions: state.failoverSuggestions,
-        inboxPendingCount: state.inboxPendingCount,
+        failoverSuggestions: scoped(state.failoverSuggestions, inProject),
+        inboxPendingCount:
+          targetProjectId === DEFAULT_FIXTURE.projectId ? state.inboxPendingCount : 0,
         autonomousPaused: state.autonomousPaused,
         autonomousTurnsSinceUser: state.autonomousTurnsSinceUser,
         safeMode: state.safeMode,
@@ -1240,7 +1276,8 @@ export async function startHarnessServer(options = {}) {
 
     if (
       state.daemonStatus.phase !== "running" &&
-      (payload.type === "SendPrompt" ||
+      (payload.type === "StartChat" ||
+        payload.type === "SendPrompt" ||
         payload.type === "BtwRequested" ||
         payload.type === "StartArena")
     ) {
@@ -1516,7 +1553,90 @@ export async function startHarnessServer(options = {}) {
         return;
       }
 
+      case "MoveChat": {
+        const thread = state.threads[payload.threadId];
+        const target = payload.destination;
+        if (thread?.role !== "chat" || thread.projectId !== payload.projectId)
+          return rejectRepository("Chat no longer here", "NOT_FOUND");
+        if (["running", "queued", "awaiting_permission"].includes(thread.status))
+          return rejectRepository("Chat busy", "THREAD_BUSY");
+        const projectId = target.kind === "unfiled" ? CHAT_SCOPE : target.projectId;
+        if (target.kind === "new") {
+          if (
+            !target.name?.trim() ||
+            state.projects[projectId] ||
+            state.threads[target.primaryThreadId]
+          )
+            return rejectRepository("Invalid destination");
+          state.projects[projectId] = {
+            ...state.projects[DEFAULT_FIXTURE.projectId],
+            id: projectId,
+            name: target.name,
+            defaultCoordinatorEngine: thread.preferredEngine,
+            createdAt: now,
+            updatedAt: now,
+          };
+          state.threads[target.primaryThreadId] = newConversation(
+            {
+              id: target.primaryThreadId,
+              projectId,
+              role: "coordinator",
+              title: "Coordinator",
+              preferredEngine: thread.preferredEngine,
+            },
+            now,
+          );
+          state.timeline[target.primaryThreadId] = [];
+          counters.projects_created += 1;
+        }
+        if (projectId !== CHAT_SCOPE && !state.projects[projectId])
+          return rejectRepository("No project", "NOT_FOUND");
+        state.threads[thread.id] = {
+          ...thread,
+          projectId,
+          revision: thread.revision + 1,
+          updatedAt: now,
+        };
+        state.seq += 1;
+        counters.chats_moved += 1;
+        for (const client of subscribedClients) {
+          safeSend(
+            client,
+            buildSnapshot(subscriptionsBySocket.get(client), clientAuthContexts.get(client)),
+          );
+        }
+        safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
+        return;
+      }
+      case "StartChat":
       case "SendPrompt": {
+        if (payload.type === "StartChat") {
+          const projectId = payload.projectId ?? CHAT_SCOPE;
+          const id = payload.threadId;
+          if (
+            !id ||
+            state.threads[id] ||
+            !payload.text?.trim() ||
+            (projectId !== CHAT_SCOPE && !state.projects[projectId])
+          )
+            return rejectRepository("Invalid chat");
+          state.threads[id] = {
+            ...newConversation(
+              {
+                id,
+                role: "chat",
+                projectId,
+                title: chatTitle(payload.text),
+                preferredEngine: payload.engine ?? "claude",
+              },
+              now,
+            ),
+            preferredModel: payload.model ?? null,
+            preferredEffort: payload.effort ?? null,
+          };
+          state.timeline[id] = [];
+          counters.chats_started += 1;
+        }
         const thread = state.threads[payload.threadId];
         const promptText = String(payload.text ?? "").trim();
         if (!thread || !promptText) {
@@ -1580,7 +1700,10 @@ export async function startHarnessServer(options = {}) {
           status: "streaming",
           ordinal: nextTurnOrdinal(thread.id),
           preambleBlobSha256: null,
-          startCheckpointRef: `refs/anyprojects/checkpoints/${thread.id}/${turnId}-start`,
+          startCheckpointRef:
+            thread.role === "chat"
+              ? null
+              : `refs/anyprojects/checkpoints/${thread.id}/${turnId}-start`,
           endCheckpointRef: null,
           errorKind: null,
           errorDetail: null,
@@ -1649,7 +1772,11 @@ export async function startHarnessServer(options = {}) {
               };
               broadcastStream(assistantMessageId, chunk.off, chunk.text);
 
-              if (index === 1 && countPendingPermissions() < MAX_PENDING_PERMISSIONS) {
+              if (
+                thread.role !== "chat" &&
+                index === 1 &&
+                countPendingPermissions() < MAX_PENDING_PERMISSIONS
+              ) {
                 const permId = nextId("perm");
                 const perm = {
                   id: permId,
@@ -1691,7 +1818,10 @@ export async function startHarnessServer(options = {}) {
           const completedTurn = {
             ...currentTurn,
             status: "completed",
-            endCheckpointRef: `refs/anyprojects/checkpoints/${thread.id}/${turnId}-end`,
+            endCheckpointRef:
+              thread.role === "chat"
+                ? null
+                : `refs/anyprojects/checkpoints/${thread.id}/${turnId}-end`,
             endedAt: completedAt,
           };
           const hasPendingForThread = Object.values(state.permissions).some(
@@ -3388,6 +3518,7 @@ export async function startHarnessServer(options = {}) {
           projectId = next;
           counters.ws_subscribes += 1;
           subscribedClients.add(ws);
+          subscriptionsBySocket.set(ws, projectId);
           safeSend(ws, buildSnapshot(frame.projectId, clientAuthContexts.get(ws)));
           return;
         }

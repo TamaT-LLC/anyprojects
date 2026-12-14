@@ -23,6 +23,10 @@ const LEMMA_LABELS = {
     label: "untrusted トリガーは spawn_worker を自動承認不可",
     group: "認可・Read-Only 防御",
   },
+  chat_cannot_spawn: {
+    label: "Chat は信頼レベルにかかわらず Worker を起動できない",
+    group: "認可・Read-Only 防御",
+  },
   coordinator_readonly_denies_mutations: {
     label: "Coordinator は write/edit/bash を機械的に deny",
     group: "認可・Read-Only 防御",
@@ -31,8 +35,9 @@ const LEMMA_LABELS = {
 
 const BRANCH_LABELS = {
   root: {
-    label: "5つのターン契約・安全境界不変条件へ分解",
-    detail: "終端不可逆・at-most-once・Safe Mode 単調性・untrusted 承認ゲート・Coordinator RO",
+    label: "6つのターン契約・安全境界不変条件へ分解",
+    detail:
+      "終端不可逆・at-most-once・Safe Mode 単調性・untrusted 承認ゲート・Coordinator RO・Chat の権限",
   },
   "root.0": {
     label: "終端ターン不可逆性を適用",
@@ -50,6 +55,7 @@ const BRANCH_LABELS = {
     label: "untrusted spawn_worker 承認ゲート定理を適用",
     detail: "untrusted_spawn_requires_approval",
   },
+  "root.5": { label: "Chat の Worker 起動禁止を適用", detail: "chat_cannot_spawn" },
   "root.4": {
     label: "Coordinator Read-Only 防御定理を適用",
     detail: "coordinator_readonly_denies_mutations",
@@ -62,6 +68,7 @@ const CASE_LABELS = {
   "root.2": "Safe Mode 単調性",
   "root.3": "untrusted 承認必須",
   "root.4": "Coordinator RO",
+  "root.5": "Chat から起動不可",
 };
 
 export const title = {

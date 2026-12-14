@@ -3,7 +3,12 @@ import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ClientFrame, ServerFrame } from "@anyprojects/contracts";
+import {
+  CHAT_SCOPE,
+  type ClientCommandPayload,
+  type ClientFrame,
+  type ServerFrame,
+} from "@anyprojects/contracts";
 import { PROCESS_SCOPE_ENV, THREAD_MARKER_ENV } from "@anyprojects/mcp-bridge";
 import { afterEach, assert, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
@@ -54,6 +59,7 @@ const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 let nextServerReqId = 100;
 const pendingClientReplies = new Map();
 let activePromptRpcId = null;
+let sessionInfo = {};
 
 function sendUpdate(sessionId, update) {
   send({
@@ -117,11 +123,18 @@ rl.on("line", async (line) => {
   }
 
   if (msg.method === "session/new") {
+    sessionInfo = { cwd: msg.params.cwd, mcpCount: msg.params.mcpServers?.length ?? 0 };
     send({
       jsonrpc: "2.0",
       id: msg.id,
       result: { sessionId: "mock-sess-1" },
     });
+    return;
+  }
+
+  if (msg.method === "session/set_config_option") {
+    if (msg.params.configId === "model") sessionInfo.model = msg.params.value;
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
     return;
   }
 
@@ -143,6 +156,7 @@ rl.on("line", async (line) => {
     const sessionId = msg.params.sessionId;
     const promptText = msg.params.prompt.map((b) => b.text ?? "").join("");
     activePromptRpcId = msg.id;
+    if(promptText.includes("CHAT_TEST:"))log({ ...sessionInfo, promptText });
 
     if (promptText.includes("SCENARIO:PROCESS_MARKERS")) {
       log({
@@ -383,6 +397,116 @@ describe("Phase 1 Server E2E Integration (Runtime + WS Gateway + Process Shim + 
         escaped.kill();
         await exited;
       }
+    }
+  });
+
+  it("複数の購読先を更新し、移動時は履歴と作業場所を保って権限とプロンプトを切り替える", async () => {
+    const dir = makeTempDir("anyprojects-e2e-chat-");
+    const logPath = join(dir, "chats.log");
+    const mock = writeMockAcpScript(dir, logPath);
+    const server = await startAnyProjectsServer({
+      dataDir: join(dir, "data"),
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      engineSpecs: { codex: { engine: "codex", command: process.execPath, args: [mock] } },
+    });
+    activeServers.push(server);
+    const standalone = await TestWsClient.connect(server.wsUrl);
+    const project = await TestWsClient.connect(server.wsUrl);
+    const send = async (client: TestWsClient, commandId: string, payload: ClientCommandPayload) => {
+      client.send({ t: "command", commandId, payload });
+      expect(
+        await client.waitFor((f) => f.t === "command.ack" && f.commandId === commandId),
+      ).toMatchObject({ ok: true });
+    };
+    const finished = (client: TestWsClient, id: string) =>
+      client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" && op.turn.id === id && op.turn.status === "completed",
+          ),
+      );
+    try {
+      standalone.send({ t: "subscribe", projectId: CHAT_SCOPE, liveThreads: ["c"] });
+      await standalone.waitFor((f) => f.t === "snapshot");
+      await send(standalone, "chat", {
+        type: "StartChat",
+        threadId: "c",
+        turnId: "t1",
+        userMessageId: "u1",
+        text: "CHAT_TEST:begin",
+        engine: "codex",
+        model: "test-model",
+      });
+      await finished(standalone, "t1");
+      await send(standalone, "project", {
+        type: "CreateProject",
+        name: "Test",
+        projectId: "p",
+        primaryThreadId: "main",
+      });
+      project.send({ t: "subscribe", projectId: "p", liveThreads: ["c"] });
+      await project.waitFor((f) => f.t === "snapshot" && !!f.state.threads.main);
+      await send(standalone, "join", {
+        type: "MoveChat",
+        projectId: CHAT_SCOPE,
+        threadId: "c",
+        destination: { kind: "project", projectId: "p" },
+      });
+      await project.waitFor((f) => f.t === "snapshot" && !!f.state.items.u1);
+      await standalone.waitFor(
+        (f) => f.t === "snapshot" && !!f.state.projects.p && !f.state.threads.c,
+      );
+      await send(project, "continue", {
+        type: "SendPrompt",
+        projectId: "p",
+        threadId: "c",
+        turnId: "t2",
+        userMessageId: "u2",
+        text: "CHAT_TEST:project-private",
+      });
+      await finished(project, "t2");
+      await send(project, "unfile", {
+        type: "MoveChat",
+        projectId: "p",
+        threadId: "c",
+        destination: { kind: "unfiled" },
+      });
+      await standalone.waitFor(
+        (f) => f.t === "snapshot" && !!f.state.items.u2 && !!f.state.items.u1,
+      );
+      await send(standalone, "next", {
+        type: "SendPrompt",
+        projectId: CHAT_SCOPE,
+        threadId: "c",
+        turnId: "t3",
+        userMessageId: "u3",
+        text: "CHAT_TEST:after",
+      });
+      await finished(standalone, "t3");
+      const calls = readFileSync(logPath, "utf8")
+        .trim()
+        .split("\n")
+        .map(
+          (line) =>
+            JSON.parse(line) as {
+              cwd: string;
+              mcpCount: number;
+              promptText: string;
+              model?: string;
+            },
+        );
+      expect(calls).toHaveLength(3);
+      expect(new Set(calls.map((c) => c.cwd)).size).toBe(1);
+      expect(calls[0]?.cwd).toMatch(/chats\/c\/workspace$/);
+      expect(calls.map((c) => c.mcpCount)).toEqual([0, 1, 0]);
+      expect(calls.map((c) => c.model)).toEqual(["test-model", "test-model", "test-model"]);
+      expect(calls[1]?.promptText).toContain("CHAT_TEST:begin");
+      expect(calls[2]?.promptText).not.toContain("CHAT_TEST:project-private");
+    } finally {
+      await Promise.all([standalone.close(), project.close()]);
     }
   });
 
@@ -720,6 +844,71 @@ describe("Phase 1 Server E2E Integration (Runtime + WS Gateway + Process Shim + 
     } finally {
       await client.close();
     }
+  });
+
+  it("未所属チャットの実行中に再起動しても承認待ちを解除し、同じプロンプトを再送しない", async () => {
+    const dir = makeTempDir("anyp-chat-restart-");
+    const log = join(dir, "calls.log");
+    const script = writeMockAcpScript(dir, log);
+    const start = async () => {
+      const server = await startAnyProjectsServer({
+        dataDir: join(dir, "data"),
+        port: 0,
+        scanThreadMarkersOnStartup: false,
+        engineSpecs: { claude: { engine: "claude", command: process.execPath, args: [script] } },
+      });
+      activeServers.push(server);
+      return server;
+    };
+    const before = await start();
+    const client = await TestWsClient.connect(before.wsUrl);
+    try {
+      client.send({ t: "subscribe", projectId: CHAT_SCOPE, liveThreads: ["chat"] });
+      await client.waitFor((f) => f.t === "snapshot");
+      client.send({
+        t: "command",
+        commandId: "start",
+        payload: {
+          type: "StartChat",
+          threadId: "chat",
+          userMessageId: "msg",
+          turnId: "turn",
+          text: "CHAT_TEST:restart SCENARIO:HANG_INFLIGHT",
+        },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some((op) => op.op === "permission.upserted" && op.permission.status === "pending"),
+      );
+      client.send({
+        t: "command",
+        commandId: "busy",
+        payload: {
+          type: "MoveChat",
+          threadId: "chat",
+          projectId: CHAT_SCOPE,
+          destination: { kind: "project", projectId: "elsewhere" },
+        },
+      });
+      await client.waitFor(
+        (f) => f.t === "command.error" && f.commandId === "busy" && f.code === "THREAD_BUSY",
+      );
+      await expect.poll(() => before.journalDb.listAll().length).toBe(1);
+    } finally {
+      await client.close();
+    }
+    await before.simulateCrashForTest();
+    activeServers.pop();
+    const after = await start();
+    expect(after.recoveryReport.interruptedTurnIds).toEqual(["turn"]);
+    expect(after.recoveryReport.expiredPermissionIds).toHaveLength(1);
+    expect(after.recoveryReport.promotedMessageIds).toHaveLength(1);
+    const recovered = after.mainDb.readWorkspaceSnapshot(CHAT_SCOPE).state;
+    expect(recovered.turns.turn?.status).toBe("interrupted");
+    expect(recovered.threads.chat?.role).toBe("chat");
+    expect(Object.values(recovered.permissions).some((p) => p.status === "pending")).toBe(false);
+    expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(1);
   });
 
   it("recovers cleanly after abrupt daemon crash: promotes journal.db to MessageInterrupted, expires pending permissions, restores snapshot on reconnect", async () => {

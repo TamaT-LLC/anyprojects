@@ -23,6 +23,7 @@ import type { WsGateway } from "./ws/gateway.js";
 import type { RemoteAuthenticator } from "./ws/remote-auth.js";
 
 const TURN_INITIATING_COMMANDS: ReadonlySet<ClientCommandPayload["type"]> = new Set([
+  "StartChat",
   "SendPrompt",
   "BtwRequested",
   "StartArena",

@@ -8,9 +8,10 @@ At `/` the chat is the main workspace. Both side panels stay mounted so their st
 
 | Region | Accessible landmark or control | Purpose |
 | --- | --- | --- |
-| Project navigation | `aside#ap-left`, **Toggle projects**, **Close projects** | Project tree, Main chat, workers, comparisons, reminders, subscriptions, settings and connection status |
+| Project navigation | `aside#ap-left`, **Toggle projects**, **Close projects** | 未所属の Chats、プロジェクトごとの Coordinator・Chat・Worker、比較、リマインダー、購読、設定、接続状態 |
 | Workspace | `main[data-thread-id]`, **Project chat** or **Arena Split Comparison** | Project goal, conversation, progress, composer and comparison view |
 | Project details | `aside#ap-right:not([hidden])`, **Toggle project details**, **Close details** | Inbox, Tasks, Context, Changes. Settings has a separate tab group. |
+| チャットの整理 | **New chat**、**Add to project**、**Move chat**、`[data-chat-item="true"]` | 空の下書き、プロジェクトへの追加・移動・取り外し |
 | New project | `dialog[open]` named **New project** | Repository path, suggested name, optional engines and base branch |
 | System | **Remote Supervisor Mode**, **Daemon Drain Banner**, **Remote Pairing Required** | Connection scope, update status and authentication |
 

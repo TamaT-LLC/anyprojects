@@ -364,6 +364,19 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     }, delayMs);
   }
 
+  // 切断した接続の ACK は受け取れない。入力を残して操作を解放し、再送はしない。
+  function releaseChatCommands(): void {
+    for (const pending of Object.values(store.state.pendingCommands)) {
+      if (pending.type !== "StartChat" && pending.type !== "MoveChat") continue;
+      store.onCommandError({
+        t: "command.error",
+        commandId: pending.commandId,
+        code: "CONNECTION_LOST",
+        message: "Connection lost. Check the chat list before trying again.",
+      });
+    }
+  }
+
   function connect(): void {
     if (disposed) {
       return;
@@ -373,6 +386,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       reconnectTimer = null;
     }
     if (socket) {
+      releaseChatCommands();
       socket.onopen = null;
       socket.onclose = null;
       socket.onerror = null;
@@ -462,6 +476,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         return;
       }
       socket = null;
+      releaseChatCommands();
       forgetPreview(false);
       latestDiffRequestIdByThread.clear();
       clearAllDiffTimers();
@@ -516,6 +531,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       reconnectTimer = null;
     }
     if (socket) {
+      if (!disposed) releaseChatCommands();
       const prev = socket;
       socket = null;
       prev.onopen = null;
@@ -609,6 +625,15 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     const res = sendCommand(payload, commandId);
     // The workspace selects the new project only after command.ack.
     return { ...res, projectId, repoId, primaryThreadId };
+  }
+
+  function sendChatCommand(
+    payload: Extract<ClientCommandPayload, { type: "StartChat" | "MoveChat" }>,
+  ) {
+    const commandId = ulid();
+    // メッセージの先行表示とは独立に、所属変更を含むコミットの応答を待つ。
+    store.trackPendingCommand({ commandId, type: payload.type, threadId: payload.threadId });
+    return sendCommand(payload, commandId);
   }
 
   function changeRepository(
@@ -1394,6 +1419,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     observePreviews,
     sendCommand,
     createProject,
+    sendChatCommand,
     changeRepository,
     createThread,
     sendPrompt,

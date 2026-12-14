@@ -20,7 +20,9 @@ import {
   FolderGit2,
   GitBranch,
   GitCompare,
+  Lightbulb,
   ListTodo,
+  PenLine,
   ScanSearch,
   SlidersHorizontal,
   Square,
@@ -137,6 +139,9 @@ export interface ArenaSlashSubmitInput {
 }
 
 export interface ChatTimelineProps extends ProjectActions {
+  readonly newChat?: boolean;
+  readonly startingChat?: boolean;
+  readonly projectName?: string | undefined;
   readonly showApprovalNotice: boolean;
   readonly startingComparison: boolean;
   readonly onReconnect: () => void;
@@ -402,29 +407,44 @@ export function ChatTimeline(props: ChatTimelineProps) {
     ),
   );
   const timeline = createMemo(() => groupCompletedSteps(props.itemIds, props.items));
+  const isChat = () => props.thread?.role === "chat";
+  const contextBoundary = createMemo(() => {
+    const start = props.thread?.chatContextStart;
+    if (!start || !isChat()) return;
+    return timeline().visible.findLast((id) => {
+      const item = props.items[id];
+      return item && item.kind !== "btwChip" && item.ordinal !== undefined && item.ordinal < start;
+    });
+  });
   const suggestions = createMemo(() =>
-    props.repositories.length
-      ? starters(props.hasProjectGoal)
-      : [
-          {
-            title: "Define a goal",
-            icon: Blocks,
-            draft: "Help me define a clear goal and success criteria for this project: ",
-          },
-          {
-            title: "Make a plan",
-            icon: ListTodo,
-            draft: "Break the project into tasks and identify which can run in parallel. ",
-          },
-          {
-            title: "Research a topic",
-            icon: ScanSearch,
-            draft: "Research the following question and summarize the evidence: ",
-          },
-        ],
+    props.newChat
+      ? [
+          { title: "Brainstorm ideas", icon: Lightbulb, draft: "Help me brainstorm ideas for " },
+          { title: "Write a draft", icon: PenLine, draft: "Help me write a first draft of " },
+          { title: "Make a plan", icon: ListTodo, draft: "Help me put together a plan for " },
+        ]
+      : props.repositories.length
+        ? starters(props.hasProjectGoal)
+        : [
+            {
+              title: "Define a goal",
+              icon: Blocks,
+              draft: "Help me define a clear goal and success criteria for this project: ",
+            },
+            {
+              title: "Make a plan",
+              icon: ListTodo,
+              draft: "Break the project into tasks and identify which can run in parallel. ",
+            },
+            {
+              title: "Research a topic",
+              icon: ScanSearch,
+              draft: "Research the following question and summarize the evidence: ",
+            },
+          ],
   );
   const [commandMenu, setShowCommands] = createSignal<boolean | undefined>();
-  const showCommands = () => commandMenu() ?? !!leadingSlashMatch();
+  const showCommands = () => !isChat() && (commandMenu() ?? !!leadingSlashMatch());
   const [awayFromBottom, setAwayFromBottom] = createSignal(false);
   const isMain = () => props.thread?.role === "coordinator";
   const next = createMemo(() =>
@@ -433,13 +453,14 @@ export function ChatTimeline(props: ChatTimelineProps) {
       : null,
   );
   const welcome = () =>
-    isMain() &&
-    !props.itemIds.length &&
-    !props.activity.tasks.length &&
-    !props.activity.independent.length &&
-    !props.activity.comparing.length &&
-    !props.activity.ready.length &&
-    !isTurnActive();
+    props.newChat ||
+    (isMain() &&
+      !props.itemIds.length &&
+      !props.activity.tasks.length &&
+      !props.activity.independent.length &&
+      !props.activity.comparing.length &&
+      !props.activity.ready.length &&
+      !isTurnActive());
 
   const [localDraft, setLocalDraft] = createSignal("");
   const draft = () => props.draft ?? localDraft();
@@ -452,7 +473,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
   };
   const [target, setTarget] = createSignal<string | null>();
   const draftRepository = createMemo(() =>
-    resolveDraftRepository(props.thread, props.repositories, target(), draft()),
+    resolveDraftRepository(props.thread, props.repositories, target(), isChat() ? "" : draft()),
   );
   const [slashError, setSlashError] = createSignal<string | null>(null);
   const [showModelOptions, setShowModelOptions] = createSignal(false);
@@ -604,7 +625,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
     );
   });
 
-  const leadingSlashMatch = createMemo(() => matchLeadingSlashCommand(draft()));
+  const leadingSlashMatch = createMemo(() => (isChat() ? null : matchLeadingSlashCommand(draft())));
   const exactSlashHint = createMemo(() =>
     leadingSlashMatch()?.isExact ? (leadingSlashMatch()?.hint ?? null) : null,
   );
@@ -612,7 +633,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
     const m = leadingSlashMatch();
     return m && !m.isExact ? m.hint : null;
   });
-  const liveSlashValidationError = createMemo(() => getLiveSlashValidationError(draft()));
+  const liveSlashValidationError = createMemo(() =>
+    isChat() ? null : getLiveSlashValidationError(draft()),
+  );
   const displayedSlashError = createMemo(() => slashError() ?? liveSlashValidationError());
 
   const composerModeSummary = createMemo<{
@@ -699,6 +722,15 @@ export function ChatTimeline(props: ChatTimelineProps) {
   const submitPrompt = () => {
     const text = draft().trim();
     if (!text || !props.thread || !props.isConnected || submissionBlockedReason()) {
+      return;
+    }
+    if (isChat()) {
+      if (props.newChat && props.startingChat) return;
+      props.onSendPrompt(text);
+      // 初回送信時は作成の応答を受け取るまで下書きを残す。
+      if (!props.newChat) setDraft("");
+      stickToBottom = true;
+      setAwayFromBottom(false);
       return;
     }
     const { parsed, repoId } = draftRepository();
@@ -829,7 +861,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
       </Show>
 
       {/* Autonomous Loop Paused Guard Banner */}
-      <Show when={props.autonomousPaused}>
+      <Show when={!isChat() && props.autonomousPaused}>
         <div
           role="status"
           aria-label="Autonomous Loop Paused"
@@ -883,9 +915,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
       <Show
         when={
           props.thread &&
-          (!isMain() ||
-            props.repositories.length !== 1 ||
-            props.thread.readOnly ||
+          ((!isChat() && (!isMain() || props.repositories.length !== 1 || props.thread.readOnly)) ||
             currentEngineCircuitState() !== "closed") &&
           props.thread
         }
@@ -896,6 +926,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
               type="button"
               class="min-w-0 truncate hover:text-sky-300"
               onClick={() => props.onOpenPanel("settings")}
+              hidden={isChat()}
               title="Manage repositories"
             >
               {isMain()
@@ -937,7 +968,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 </button>
               )}
             </Show>
-            <Show when={!isMain()}>
+            <Show when={t().role === "worker"}>
               <button type="button" class="ap-link" onClick={() => props.onOpenDiff(t().id)}>
                 View changes
               </button>
@@ -1045,46 +1076,57 @@ export function ChatTimeline(props: ChatTimelineProps) {
                   {(itemId) => {
                     const item = () => props.items[itemId];
                     return (
-                      <Show when={item()}>
-                        {(resolved) => (
-                          <Switch>
-                            <Match when={resolved().kind === "message" && resolved()}>
-                              {(msg) => (
-                                <MessageCard
-                                  item={msg() as MessageItem}
-                                  isPendingAck={props.pendingMessageIds.has(itemId)}
-                                />
-                              )}
-                            </Match>
-                            <Match when={resolved().kind === "toolCall" && resolved()}>
-                              {(tc) => (
-                                <ToolCallCard
-                                  item={tc() as ToolCallItem}
-                                  group={timeline().groups.get(itemId)}
-                                />
-                              )}
-                            </Match>
-                            <Match when={resolved().kind === "btwChip" && resolved()}>
-                              {(chip) => {
-                                const btwItem = () => chip() as BtwChipItem;
-                                return (
-                                  <BtwChipCard
-                                    chip={btwItem()}
-                                    workerThread={props.threads[btwItem().workerThreadId]}
-                                    onSelectThread={props.onSelectThread}
+                      <>
+                        <Show when={item()}>
+                          {(resolved) => (
+                            <Switch>
+                              <Match when={resolved().kind === "message" && resolved()}>
+                                {(msg) => (
+                                  <MessageCard
+                                    item={msg() as MessageItem}
+                                    isPendingAck={props.pendingMessageIds.has(itemId)}
                                   />
-                                );
-                              }}
-                            </Match>
-                          </Switch>
-                        )}
-                      </Show>
+                                )}
+                              </Match>
+                              <Match when={resolved().kind === "toolCall" && resolved()}>
+                                {(tc) => (
+                                  <ToolCallCard
+                                    item={tc() as ToolCallItem}
+                                    group={timeline().groups.get(itemId)}
+                                  />
+                                )}
+                              </Match>
+                              <Match when={resolved().kind === "btwChip" && resolved()}>
+                                {(chip) => {
+                                  const btwItem = () => chip() as BtwChipItem;
+                                  return (
+                                    <BtwChipCard
+                                      chip={btwItem()}
+                                      workerThread={props.threads[btwItem().workerThreadId]}
+                                      onSelectThread={props.onSelectThread}
+                                    />
+                                  );
+                                }}
+                              </Match>
+                            </Switch>
+                          )}
+                        </Show>
+                        <Show when={itemId === contextBoundary()}>
+                          <p
+                            role="note"
+                            class="my-5 border-t border-zinc-700/70 pt-3 text-center text-xs leading-relaxed text-zinc-400"
+                          >
+                            Messages above are saved in your history. The assistant starts fresh
+                            here.
+                          </p>
+                        </Show>
+                      </>
                     );
                   }}
                 </For>
               </div>
             </Show>
-            <Show when={!props.itemIds.length && !isMain()}>
+            <Show when={!props.itemIds.length && props.thread?.role === "worker"}>
               <div class="ap-welcome">
                 <h2>{props.thread?.title}</h2>
                 <p>
@@ -1093,6 +1135,19 @@ export function ChatTimeline(props: ChatTimelineProps) {
                     "Send an instruction to this worker to get started."}
                 </p>
                 <Show when={props.thread?.finishNextSteps}>{(steps) => <p>{steps()}</p>}</Show>
+              </div>
+            </Show>
+            <Show when={isChat() && props.activeTurn?.status === "failed"}>
+              <div
+                role="alert"
+                class="mx-auto my-4 max-w-3xl rounded-lg border border-rose-500/30 bg-rose-950/30 px-4 py-3 text-sm text-rose-200"
+              >
+                <p class="font-medium">Couldn’t get a response. Try again or switch engines.</p>
+                <Show when={props.activeTurn?.errorDetail}>
+                  {(detail) => (
+                    <p class="mt-1 max-h-32 overflow-auto break-words text-xs">{detail()}</p>
+                  )}
+                </Show>
               </div>
             </Show>
             <Show when={isTurnActive()}>
@@ -1119,6 +1174,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
         <fieldset
           class="ap-composer-wrap ap-scroll min-w-0"
           aria-label="Message composer"
+          disabled={props.newChat && props.startingChat}
           onKeyDown={dismissComposerOptions}
         >
           <Show when={awayFromBottom()}>
@@ -1138,11 +1194,25 @@ export function ChatTimeline(props: ChatTimelineProps) {
             <div class="ap-greeting">
               <Icon name={Blocks} size={32} class="text-sky-300" />
               <Show when={canControlThread()} fallback={<h2>No messages yet</h2>}>
-                <h2>What would you like to work on?</h2>
-                <p>
-                  Describe a goal. Your coordinator can split it into tasks and bring the results
-                  back here.
-                </p>
+                <Show
+                  when={props.newChat}
+                  fallback={
+                    <>
+                      <h2>What would you like to work on?</h2>
+                      <p>
+                        Describe a goal. Your coordinator can split it into tasks and bring the
+                        results back here.
+                      </p>
+                    </>
+                  }
+                >
+                  <h2>What’s on your mind?</h2>
+                  <p>
+                    {props.projectName
+                      ? `This chat can use the shared context of ${props.projectName}.`
+                      : "You can add this chat to a project anytime."}
+                  </p>
+                </Show>
               </Show>
             </div>
           </Show>
@@ -1341,29 +1411,33 @@ export function ChatTimeline(props: ChatTimelineProps) {
                   ? "Waiting for daemon connection…"
                   : isComposerBlocked()
                     ? "Messages unavailable"
-                    : isMain()
-                      ? "Ask a question or describe a task…"
-                      : "Message this worker…"
+                    : isChat()
+                      ? "Ask anything…"
+                      : isMain()
+                        ? "Ask a question or describe a task…"
+                        : "Message this worker…"
               }
             />
             <div class="ap-controls">
-              <button
-                type="button"
-                class="ap-icon ap-command-toggle"
-                aria-label="Commands"
-                title="Commands"
-                aria-expanded={showCommands()}
-                disabled={!props.isConnected || isComposerBlocked()}
-                onClick={() => {
-                  setShowCommands(!showCommands());
-                  setShowModelOptions(false);
-                  composerTextarea?.focus();
-                }}
-              >
-                <Icon name={Terminal} size={17} />
-                <span class="ap-command-label">Commands</span>
-              </button>
-              <Show when={canControlThread() && props.repositories.length > 0}>
+              <Show when={!isChat()}>
+                <button
+                  type="button"
+                  class="ap-icon ap-command-toggle"
+                  aria-label="Commands"
+                  title="Commands"
+                  aria-expanded={showCommands()}
+                  disabled={!props.isConnected || isComposerBlocked()}
+                  onClick={() => {
+                    setShowCommands(!showCommands());
+                    setShowModelOptions(false);
+                    composerTextarea?.focus();
+                  }}
+                >
+                  <Icon name={Terminal} size={17} />
+                  <span class="ap-command-label">Commands</span>
+                </button>
+              </Show>
+              <Show when={!isChat() && canControlThread() && props.repositories.length > 0}>
                 <button
                   type="button"
                   class="ap-icon ap-command-toggle ap-open-compare"
@@ -1496,7 +1570,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
               onStart={props.onStartArena}
             />
           </Show>
-          <Show when={welcome() && !isComposerBlocked()}>
+          <Show when={canControlThread() && welcome() && !isComposerBlocked()}>
             <div class="ap-starters" classList={{ invisible: !!draft().trim() }}>
               <For each={suggestions()}>
                 {(starter) => (

@@ -212,6 +212,7 @@ theorem safeMode_monotone_record (now : Nat) (existing : List Nat)
 inductive ThreadRole where
   | coordinator
   | worker
+  | chat
   deriving DecidableEq, Repr
 
 /-- Turn trust level matching `TrustLevel` in `packages/contracts/src/domain.ts`. -/
@@ -262,19 +263,19 @@ def evaluateToolPolicy (role : ThreadRole) (trust : TrustLevel) (tool : ToolKind
   | .coordinator, .write => .deny
   | .coordinator, .edit => .deny
   | .coordinator, .bash => .deny
-  | .worker, .read => .autoAllow
-  | .worker, .search => .autoAllow
-  | .worker, .mcpReadOnly => .autoAllow
-  | .worker, .mcpSpawnWorker => .deny
-  | .worker, .write =>
+  | .chat, .read | .worker, .read => .autoAllow
+  | .chat, .search | .worker, .search => .autoAllow
+  | .chat, .mcpReadOnly | .worker, .mcpReadOnly => .autoAllow
+  | .chat, .mcpSpawnWorker | .worker, .mcpSpawnWorker => .deny
+  | .chat, .write | .worker, .write =>
     match trust with
     | .trusted => .autoAllow
     | .untrusted => .requireHumanApproval
-  | .worker, .edit =>
+  | .chat, .edit | .worker, .edit =>
     match trust with
     | .trusted => .autoAllow
     | .untrusted => .requireHumanApproval
-  | .worker, .bash => .requireHumanApproval
+  | .chat, .bash | .worker, .bash => .requireHumanApproval
 
 /--
 Invariant 4 (`untrusted_spawn_requires_approval`):
@@ -287,7 +288,7 @@ theorem untrusted_spawn_requires_approval (role : ThreadRole) :
   | coordinator =>
     intro h
     cases h
-  | worker =>
+  | worker | chat =>
     intro h
     cases h
 
@@ -308,10 +309,15 @@ theorem coordinator_readonly_denies_mutations (trust : TrustLevel) (tool : ToolK
     evaluateToolPolicy .coordinator trust tool = .deny := by
   cases tool <;> simp [isMutatingHostTool, evaluateToolPolicy] at hMut ⊢
 
+/-- Chat から Worker の作成は実行できない。信頼済みの発話でも同じ。 -/
+theorem chat_cannot_spawn (trust : TrustLevel) :
+    evaluateToolPolicy .chat trust .mcpSpawnWorker = .deny := by
+  rfl
+
 /-! ## 5. Master Bundled Safety Contract -/
 
 /--
-Master theorem bundling all four Turn Contract and Safety invariants for visual proof auditing.
+ターン状態・再送・障害時の停止・権限境界をまとめた監査対象。
 -/
 theorem turnContractAndSafety_invariants
     (fromSt toSt : TurnStatus)
@@ -327,8 +333,9 @@ theorem turnContractAndSafety_invariants
       isSafeModeActive threshold now windowMs (existing ++ extra) = true) ∧
     (evaluateToolPolicy role .untrusted .mcpSpawnWorker ≠ .autoAllow) ∧
     (isMutatingHostTool tool = true →
-      evaluateToolPolicy .coordinator trust tool = .deny) := by
-  refine ⟨?turnTerm, ?startTurnOnce, ?safeModeMono, ?untrustedSpawn, ?coordRo⟩
+      evaluateToolPolicy .coordinator trust tool = .deny) ∧
+    (evaluateToolPolicy .chat trust .mcpSpawnWorker = .deny) := by
+  refine ⟨?turnTerm, ?startTurnOnce, ?safeModeMono, ?untrustedSpawn, ?coordRo, ?chatRole⟩
   · intro hTerm
     exact terminal_turn_irreversible fromSt toSt hTerm
   · exact startTurn_always_atMostOnce
@@ -337,5 +344,6 @@ theorem turnContractAndSafety_invariants
   · exact untrusted_spawn_requires_approval role
   · intro hMut
     exact coordinator_readonly_denies_mutations trust tool hMut
+  · exact chat_cannot_spawn trust
 
 end TurnContract
