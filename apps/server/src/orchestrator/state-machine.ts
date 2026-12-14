@@ -260,7 +260,7 @@ interface StateIndex {
   readonly btwChipsByWorker: ReadonlyMap<string, ReadonlySet<string>>;
   readonly taskIdsByAssignedThread: ReadonlyMap<string, ReadonlySet<string>>;
   readonly pendingFailoversByThread: ReadonlyMap<string, ReadonlySet<string>>;
-  readonly arenaIdByProjectDedupKey: ReadonlyMap<string, string>;
+  readonly arenaIdByProjectDedupKey: ReadonlyMap<string, ReadonlyMap<string, string>>;
   readonly reviewThreadsByTarget: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
@@ -319,7 +319,7 @@ function buildStateIndex(state: OrchestratorState): StateIndex {
   const btwChipsByWorker = new Map<string, Set<string>>();
   const taskIdsByAssignedThread = new Map<string, Set<string>>();
   const pendingFailoversByThread = new Map<string, Set<string>>();
-  const arenaIdByProjectDedupKey = new Map<string, string>();
+  const arenaIdByProjectDedupKey = new Map<string, Map<string, string>>();
   const reviewThreadsByTarget = new Map<string, Set<string>>();
 
   for (const repoId in state.repositories) {
@@ -427,9 +427,13 @@ function buildStateIndex(state: OrchestratorState): StateIndex {
   for (const arenaId in state.arenas) {
     const arena = state.arenas[arenaId];
     if (arena?.dedupKey) {
-      const key = `${arena.projectId}\0${arena.dedupKey}`;
-      if (!arenaIdByProjectDedupKey.has(key)) {
-        arenaIdByProjectDedupKey.set(key, arena.id);
+      let byDedup = arenaIdByProjectDedupKey.get(arena.projectId);
+      if (!byDedup) {
+        byDedup = new Map<string, string>();
+        arenaIdByProjectDedupKey.set(arena.projectId, byDedup);
+      }
+      if (!byDedup.has(arena.dedupKey)) {
+        byDedup.set(arena.dedupKey, arena.id);
       }
     }
   }
@@ -530,9 +534,62 @@ class SetMapDraft {
     return (this.map ?? this.source).get(key);
   }
 
+  canonicalizeKey(key: string, record: Readonly<Record<string, unknown>>): void {
+    const curMap = this.map ?? this.source;
+    const existing = curMap.get(key);
+    if (!existing || existing.size <= 1) {
+      return;
+    }
+    const ordered = new Set<string>();
+    for (const id in record) {
+      if (existing.has(id)) {
+        ordered.add(id);
+      }
+    }
+    if (!this.map) {
+      this.map = new Map(this.source);
+    }
+    if (!this.clonedKeys) {
+      this.clonedKeys = new Set<string>();
+    }
+    this.clonedKeys.add(key);
+    this.map.set(key, ordered);
+  }
+
   finish(): ReadonlyMap<string, ReadonlySet<string>> {
     return this.map ?? this.source;
   }
+}
+
+function isArrayIndexKey(key: string): boolean {
+  if (key.length === 0 || key.length > 10) {
+    return false;
+  }
+  const first = key.charCodeAt(0);
+  if (first < 48 || first > 57) {
+    return false;
+  }
+  if (first === 48) {
+    return key.length === 1;
+  }
+  const num = Number(key);
+  return Number.isInteger(num) && num >= 0 && num < 0xffff_ffff && String(num) === key;
+}
+
+function orderedCandidateIds(
+  record: Readonly<Record<string, unknown>>,
+  ids: ReadonlySet<string>,
+): Iterable<string> {
+  if (ids.size <= 1) {
+    return ids;
+  }
+  const ordered: string[] = [];
+  for (const id in record) {
+    if (ids.has(id)) {
+      ordered.push(id);
+    }
+  }
+  return ordered;
 }
 
 export function hasThreadStartedExecution(
@@ -793,10 +850,10 @@ function findAssignedTask(
   assignedThreadId: string,
 ): TaskItem | undefined {
   const ids = getStateIndex(state).taskIdsByAssignedThread.get(assignedThreadId);
-  if (!ids) {
+  if (!ids || ids.size === 0) {
     return undefined;
   }
-  for (const id of ids) {
+  for (const id of orderedCandidateIds(state.tasks, ids)) {
     const task = state.tasks[id];
     if (task && task.projectId === projectId && task.assignedThreadId === assignedThreadId) {
       return task;
@@ -1138,7 +1195,8 @@ class IndexDraft {
   private threadIdsWithTurnsSet: Set<string> | null = null;
   private coordinatorMap: Map<string, string> | null = null;
   private primaryRepoMap: Map<string, string> | null = null;
-  private arenaDedupMap: Map<string, string> | null = null;
+  private arenaDedupMap: Map<string, ReadonlyMap<string, string>> | null = null;
+  private clonedArenaDedupProjects: Set<string> | null = null;
   private dirty = false;
 
   constructor(private readonly prev: StateIndex) {}
@@ -1169,6 +1227,12 @@ class IndexDraft {
       );
     }
     return this._coordinatorThreadIdsByProject;
+  }
+
+  getCoordinatorIdsForProject(projectId: string): ReadonlySet<string> | undefined {
+    return this._coordinatorThreadIdsByProject
+      ? this._coordinatorThreadIdsByProject.get(projectId)
+      : this.prev.coordinatorThreadIdsByProject.get(projectId);
   }
 
   get threadIdsByProject(): SetMapDraft {
@@ -1307,21 +1371,6 @@ class IndexDraft {
     this.dirty = true;
   }
 
-  getCoordinator(projectId: string): string | undefined {
-    return (this.coordinatorMap ?? this.prev.coordinatorThreadIdByProject).get(projectId);
-  }
-
-  setCoordinatorIfAbsent(projectId: string, threadId: string): void {
-    if ((this.coordinatorMap ?? this.prev.coordinatorThreadIdByProject).has(projectId)) {
-      return;
-    }
-    if (!this.coordinatorMap) {
-      this.coordinatorMap = new Map(this.prev.coordinatorThreadIdByProject);
-    }
-    this.coordinatorMap.set(projectId, threadId);
-    this.dirty = true;
-  }
-
   setCoordinator(projectId: string, threadId: string | null): void {
     const cur = this.coordinatorMap ?? this.prev.coordinatorThreadIdByProject;
     if (threadId === null) {
@@ -1384,28 +1433,58 @@ class IndexDraft {
   }
 
   setArenaDedupKey(projectId: string, dedupKey: string, arenaId: string): void {
-    const key = `${projectId}\0${dedupKey}`;
-    if ((this.arenaDedupMap ?? this.prev.arenaIdByProjectDedupKey).has(key)) {
+    const curOuter = this.arenaDedupMap ?? this.prev.arenaIdByProjectDedupKey;
+    const existingInner = curOuter.get(projectId);
+    if (existingInner?.has(dedupKey)) {
       return;
     }
     if (!this.arenaDedupMap) {
       this.arenaDedupMap = new Map(this.prev.arenaIdByProjectDedupKey);
     }
-    this.arenaDedupMap.set(key, arenaId);
+    let nextInner: Map<string, string>;
+    if (existingInner && this.clonedArenaDedupProjects?.has(projectId)) {
+      nextInner = existingInner as Map<string, string>;
+    } else {
+      nextInner = existingInner ? new Map(existingInner) : new Map<string, string>();
+      if (!this.clonedArenaDedupProjects) {
+        this.clonedArenaDedupProjects = new Set<string>();
+      }
+      this.clonedArenaDedupProjects.add(projectId);
+      this.arenaDedupMap.set(projectId, nextInner);
+    }
+    nextInner.set(dedupKey, arenaId);
     this.dirty = true;
   }
 
-  deleteArenaDedupKey(projectId: string, dedupKey: string, arenaId: string): void {
-    const key = `${projectId}\0${dedupKey}`;
-    const cur = this.arenaDedupMap ?? this.prev.arenaIdByProjectDedupKey;
-    if (cur.get(key) !== arenaId) {
-      return;
+  deleteArenaDedupKey(projectId: string, dedupKey: string, arenaId: string): boolean {
+    const curOuter = this.arenaDedupMap ?? this.prev.arenaIdByProjectDedupKey;
+    const existingInner = curOuter.get(projectId);
+    if (existingInner?.get(dedupKey) !== arenaId) {
+      return false;
     }
     if (!this.arenaDedupMap) {
       this.arenaDedupMap = new Map(this.prev.arenaIdByProjectDedupKey);
     }
-    this.arenaDedupMap.delete(key);
+    if (existingInner.size === 1) {
+      this.arenaDedupMap.delete(projectId);
+      this.clonedArenaDedupProjects?.delete(projectId);
+      this.dirty = true;
+      return true;
+    }
+    let nextInner: Map<string, string>;
+    if (this.clonedArenaDedupProjects?.has(projectId)) {
+      nextInner = existingInner as Map<string, string>;
+    } else {
+      nextInner = new Map(existingInner);
+      if (!this.clonedArenaDedupProjects) {
+        this.clonedArenaDedupProjects = new Set<string>();
+      }
+      this.clonedArenaDedupProjects.add(projectId);
+      this.arenaDedupMap.set(projectId, nextInner);
+    }
+    nextInner.delete(dedupKey);
     this.dirty = true;
+    return true;
   }
 
   finish(): StateIndex {
@@ -1785,6 +1864,66 @@ function applyEventsToState(
     return null;
   };
 
+  /**
+   * Canonical primary coordinator selection rule shared between incremental updates and
+   * full `buildStateIndex`: the first thread in `threads` enumeration order with
+   * `projectId` and `role === "coordinator"`. Fast O(1) when 0 or 1 coordinator exists.
+   */
+  const syncPrimaryCoordinator = (projectId: string): void => {
+    if (!idx) {
+      return;
+    }
+    const coordIds = idx.getCoordinatorIdsForProject(projectId);
+    if (!coordIds || coordIds.size === 0) {
+      idx.setCoordinator(projectId, null);
+      return;
+    }
+    if (coordIds.size === 1) {
+      for (const id of coordIds) {
+        idx.setCoordinator(projectId, id);
+        return;
+      }
+    }
+    for (const tid in threads) {
+      if (coordIds.has(tid)) {
+        const t = threads[tid];
+        if (t && t.projectId === projectId && t.role === "coordinator") {
+          idx.setCoordinator(projectId, tid);
+          return;
+        }
+      }
+    }
+    idx.setCoordinator(projectId, null);
+  };
+
+  const removeThreadFromRoleIndexes = (t: Thread): void => {
+    if (!idx) {
+      return;
+    }
+    if (t.role === "worker" && t.status === "running") {
+      idx.runningStatusWorkersByProject.delete(t.projectId, t.id);
+    } else if (t.role === "coordinator") {
+      idx.coordinatorThreadIdsByProject.delete(t.projectId, t.id);
+    }
+    if (t.routing?.slot === "review" && t.routing.reviewOfThreadId) {
+      idx.reviewThreadsByTarget.delete(t.routing.reviewOfThreadId, t.id);
+    }
+  };
+
+  const addThreadToRoleIndexes = (t: Thread): void => {
+    if (!idx) {
+      return;
+    }
+    if (t.role === "worker" && t.status === "running") {
+      idx.runningStatusWorkersByProject.add(t.projectId, t.id);
+    } else if (t.role === "coordinator") {
+      idx.coordinatorThreadIdsByProject.add(t.projectId, t.id);
+    }
+    if (t.routing?.slot === "review" && t.routing.reviewOfThreadId) {
+      idx.reviewThreadsByTarget.add(t.routing.reviewOfThreadId, t.id);
+    }
+  };
+
   for (const event of events) {
     switch (event.eventType) {
       case "ProjectCreated": {
@@ -1807,15 +1946,19 @@ function applyEventsToState(
               idx.setPrimaryRepoIfAbsent(repository.projectId, repository.id);
             }
           }
-          if (prevThread && prevThread.projectId !== primaryThread.projectId) {
-            idx.threadIdsByProject.delete(prevThread.projectId, primaryThread.id);
+          if (prevThread) {
+            removeThreadFromRoleIndexes(prevThread);
+            if (prevThread.projectId !== primaryThread.projectId) {
+              idx.threadIdsByProject.delete(prevThread.projectId, primaryThread.id);
+            }
           }
           idx.threadIdsByProject.add(primaryThread.projectId, primaryThread.id);
-          if (primaryThread.role === "coordinator") {
-            idx.setCoordinatorIfAbsent(primaryThread.projectId, primaryThread.id);
-            idx.coordinatorThreadIdsByProject.add(primaryThread.projectId, primaryThread.id);
-          } else if (primaryThread.role === "worker" && primaryThread.status === "running") {
-            idx.runningStatusWorkersByProject.add(primaryThread.projectId, primaryThread.id);
+          addThreadToRoleIndexes(primaryThread);
+          if (prevThread?.role === "coordinator" || primaryThread.role === "coordinator") {
+            syncPrimaryCoordinator(primaryThread.projectId);
+            if (prevThread && prevThread.projectId !== primaryThread.projectId) {
+              syncPrimaryCoordinator(prevThread.projectId);
+            }
           }
         }
         break;
@@ -1941,6 +2084,8 @@ function applyEventsToState(
           } else if (thread.role === "coordinator") {
             idx.coordinatorThreadIdsByProject.delete(thread.projectId, threadId);
             idx.coordinatorThreadIdsByProject.add(event.projectId, threadId);
+            syncPrimaryCoordinator(thread.projectId);
+            syncPrimaryCoordinator(event.projectId);
           }
         }
         break;
@@ -1958,6 +2103,7 @@ function applyEventsToState(
           nextWt[coordinator.id] = { ...wt, threadId: coordinator.id };
           delete nextWt[threadId];
         }
+        let movedPendingInbox = false;
         for (const itemId in inboxItems) {
           const item = inboxItems[itemId];
           if (item && item.threadId === threadId) {
@@ -1965,8 +2111,12 @@ function applyEventsToState(
             if (idx && item.status === "pending") {
               idx.pendingInboxByThread.delete(threadId, itemId);
               idx.pendingInboxByThread.add(coordinator.id, itemId);
+              movedPendingInbox = true;
             }
           }
+        }
+        if (idx && movedPendingInbox) {
+          idx.pendingInboxByThread.canonicalizeKey(coordinator.id, inboxItems);
         }
         for (const childId in threads) {
           const child = threads[childId];
@@ -1984,9 +2134,10 @@ function applyEventsToState(
             mutBtwChips()[chipId] = { ...chip, threadId: coordinator.id };
           }
         }
+        const prevCoordThread = threads[coordinator.id];
         const nextThreads = mutThreads();
         nextThreads[coordinator.id] = coordinator;
-        nextThreads[threadId] = {
+        const migratedOld: Thread = {
           ...old,
           role: "chat",
           repoId: null,
@@ -1999,23 +2150,31 @@ function applyEventsToState(
           conflictThreadIds: [],
           revision: old.revision + 1,
         };
+        nextThreads[threadId] = migratedOld;
         mutNextOrdinal()[coordinator.id] = event.payload.nextChipOrdinal;
         if (idx) {
-          idx.threadIdsByProject.add(coordinator.projectId, coordinator.id);
-          if (old.role === "worker" && old.status === "running") {
-            idx.runningStatusWorkersByProject.delete(old.projectId, threadId);
+          removeThreadFromRoleIndexes(old);
+          if (prevCoordThread && prevCoordThread.id !== threadId) {
+            removeThreadFromRoleIndexes(prevCoordThread);
+            if (prevCoordThread.projectId !== coordinator.projectId) {
+              idx.threadIdsByProject.delete(prevCoordThread.projectId, prevCoordThread.id);
+            }
           }
-          if (old.role === "coordinator") {
-            idx.coordinatorThreadIdsByProject.delete(old.projectId, threadId);
+          if (coordinator.id !== threadId) {
+            idx.threadIdsByProject.add(coordinator.projectId, coordinator.id);
+            addThreadToRoleIndexes(coordinator);
           }
-          if (idx.getCoordinator(old.projectId) === threadId) {
-            idx.setCoordinator(old.projectId, null);
+          addThreadToRoleIndexes(migratedOld);
+          syncPrimaryCoordinator(old.projectId);
+          if (coordinator.projectId !== old.projectId) {
+            syncPrimaryCoordinator(coordinator.projectId);
           }
-          if (coordinator.role === "coordinator") {
-            idx.setCoordinator(coordinator.projectId, coordinator.id);
-            idx.coordinatorThreadIdsByProject.add(coordinator.projectId, coordinator.id);
-          } else if (coordinator.role === "worker" && coordinator.status === "running") {
-            idx.runningStatusWorkersByProject.add(coordinator.projectId, coordinator.id);
+          if (
+            prevCoordThread &&
+            prevCoordThread.projectId !== old.projectId &&
+            prevCoordThread.projectId !== coordinator.projectId
+          ) {
+            syncPrimaryCoordinator(prevCoordThread.projectId);
           }
         }
         break;
@@ -2038,18 +2197,19 @@ function applyEventsToState(
         };
         mutNextOrdinal()[thread.id] = nextOrdinalByThread[thread.id] ?? 0;
         if (idx) {
-          if (prevThread && prevThread.projectId !== thread.projectId) {
-            idx.threadIdsByProject.delete(prevThread.projectId, thread.id);
+          if (prevThread) {
+            removeThreadFromRoleIndexes(prevThread);
+            if (prevThread.projectId !== thread.projectId) {
+              idx.threadIdsByProject.delete(prevThread.projectId, thread.id);
+            }
           }
           idx.threadIdsByProject.add(thread.projectId, thread.id);
-          if (thread.role === "coordinator") {
-            idx.setCoordinatorIfAbsent(thread.projectId, thread.id);
-            idx.coordinatorThreadIdsByProject.add(thread.projectId, thread.id);
-          } else if (thread.role === "worker" && thread.status === "running") {
-            idx.runningStatusWorkersByProject.add(thread.projectId, thread.id);
-          }
-          if (thread.routing?.slot === "review" && thread.routing.reviewOfThreadId) {
-            idx.reviewThreadsByTarget.add(thread.routing.reviewOfThreadId, thread.id);
+          addThreadToRoleIndexes(thread);
+          if (prevThread?.role === "coordinator" || thread.role === "coordinator") {
+            syncPrimaryCoordinator(thread.projectId);
+            if (prevThread && prevThread.projectId !== thread.projectId) {
+              syncPrimaryCoordinator(prevThread.projectId);
+            }
           }
         }
         break;
@@ -2572,8 +2732,12 @@ function applyEventsToState(
         if (idx) {
           if (item.status === "pending") {
             idx.pendingInboxByThread.add(item.threadId, item.id);
+            if (prevItem !== undefined || isArrayIndexKey(item.id)) {
+              idx.pendingInboxByThread.canonicalizeKey(item.threadId, target);
+            }
           } else if (item.status === "delivered" && item.deliveredTurnId !== null) {
             idx.deliveredInboxByTurn.add(item.deliveredTurnId, item.id);
+            idx.deliveredInboxByTurn.canonicalizeKey(item.deliveredTurnId, target);
           }
         }
         break;
@@ -2600,12 +2764,17 @@ function applyEventsToState(
             };
           }
         }
+        if (idx) {
+          idx.deliveredInboxByTurn.canonicalizeKey(turnId, target);
+        }
         break;
       }
 
       case "InboxBatchRequeued": {
         const { itemIds } = event.payload;
         const target = mutInboxItems();
+        let singleTouchedThreadId: string | null = null;
+        let touchedThreadIds: Set<string> | null = null;
         for (const id of itemIds) {
           const existing = target[id];
           if (existing) {
@@ -2614,12 +2783,29 @@ function applyEventsToState(
                 idx.deliveredInboxByTurn.delete(existing.deliveredTurnId, id);
               }
               idx.pendingInboxByThread.add(existing.threadId, id);
+              if (singleTouchedThreadId === null) {
+                singleTouchedThreadId = existing.threadId;
+              } else if (singleTouchedThreadId !== existing.threadId) {
+                if (!touchedThreadIds) {
+                  touchedThreadIds = new Set<string>([singleTouchedThreadId]);
+                }
+                touchedThreadIds.add(existing.threadId);
+              }
             }
             target[id] = {
               ...existing,
               status: "pending",
               deliveredTurnId: null,
             };
+          }
+        }
+        if (idx) {
+          if (touchedThreadIds) {
+            for (const tid of touchedThreadIds) {
+              idx.pendingInboxByThread.canonicalizeKey(tid, target);
+            }
+          } else if (singleTouchedThreadId !== null) {
+            idx.pendingInboxByThread.canonicalizeKey(singleTouchedThreadId, target);
           }
         }
         break;
@@ -2738,8 +2924,24 @@ function applyEventsToState(
         const nextArena = !arena.repoId && repoId ? { ...arena, repoId } : arena;
         mutArenas()[arena.id] = nextArena;
         if (idx) {
-          if (prevArena?.dedupKey && prevArena.dedupKey !== nextArena.dedupKey) {
-            idx.deleteArenaDedupKey(prevArena.projectId, prevArena.dedupKey, prevArena.id);
+          if (
+            prevArena?.dedupKey &&
+            (prevArena.projectId !== nextArena.projectId ||
+              prevArena.dedupKey !== nextArena.dedupKey)
+          ) {
+            if (idx.deleteArenaDedupKey(prevArena.projectId, prevArena.dedupKey, prevArena.id)) {
+              for (const existingId in arenas) {
+                const candidate = arenas[existingId];
+                if (
+                  candidate &&
+                  candidate.projectId === prevArena.projectId &&
+                  candidate.dedupKey === prevArena.dedupKey
+                ) {
+                  idx.setArenaDedupKey(candidate.projectId, candidate.dedupKey, candidate.id);
+                  break;
+                }
+              }
+            }
           }
           if (nextArena.dedupKey) {
             idx.setArenaDedupKey(nextArena.projectId, nextArena.dedupKey, nextArena.id);
@@ -3275,7 +3477,7 @@ function emitRoutingUpdatesForEngineSwitch(
 
   const reviewerIds = getStateIndex(state).reviewThreadsByTarget.get(thread.id);
   if (reviewerIds) {
-    for (const candidateId of reviewerIds) {
+    for (const candidateId of orderedCandidateIds(state.threads, reviewerIds)) {
       const candidate = state.threads[candidateId];
       if (
         !candidate ||
@@ -3865,7 +4067,7 @@ export function decide(
         let prior: ProjectRepository | undefined;
         const detachedIds = index.detachedRepoIdsByProject.get(projectId);
         if (detachedIds) {
-          for (const rid of detachedIds) {
+          for (const rid of orderedCandidateIds(state.detachedRepositories, detachedIds)) {
             const candidate = state.detachedRepositories[rid];
             if (candidate && sameCheckout(candidate, command)) {
               prior = candidate;
@@ -3933,7 +4135,7 @@ export function decide(
       if (previousId !== primaryRepoId) {
         const coordIds = index.coordinatorThreadIdsByProject.get(projectId);
         if (coordIds) {
-          for (const cid of coordIds) {
+          for (const cid of orderedCandidateIds(state.threads, coordIds)) {
             if (findActiveTurnForThread(state, cid)) {
               throw new OrchestratorError(
                 "INVALID_STATE",
@@ -4069,7 +4271,10 @@ export function decide(
       if (command.engine !== thread.preferredEngine) {
         const pendingFailoverIds = getStateIndex(state).pendingFailoversByThread.get(thread.id);
         if (pendingFailoverIds) {
-          for (const suggestionId of pendingFailoverIds) {
+          for (const suggestionId of orderedCandidateIds(
+            state.failoverSuggestions,
+            pendingFailoverIds,
+          )) {
             const suggestion = state.failoverSuggestions[suggestionId];
             if (
               suggestion &&
@@ -4658,7 +4863,7 @@ export function decide(
       const stateIndex = getStateIndex(state);
       const streamingMsgIds = stateIndex.streamingMessagesByTurn.get(turn.id);
       if (streamingMsgIds) {
-        for (const msgId of streamingMsgIds) {
+        for (const msgId of orderedCandidateIds(state.messages, streamingMsgIds)) {
           const msg = state.messages[msgId];
           if (msg && msg.turnId === turn.id && msg.status === "streaming") {
             const promotedText = inflightById.get(msg.id) ?? msg.text;
@@ -4738,7 +4943,7 @@ export function decide(
       if (command.type === "CancelTurn") {
         const pendingPermIds = stateIndex.pendingPermissionsByTurn.get(turn.id);
         if (pendingPermIds) {
-          for (const permId of pendingPermIds) {
+          for (const permId of orderedCandidateIds(state.permissions, pendingPermIds)) {
             const permission = state.permissions[permId];
             if (permission && permission.turnId === turn.id && permission.status === "pending") {
               events.push({
@@ -4925,7 +5130,7 @@ export function decide(
       assertTurnTransition(turn, "failed");
       const pendingFailPermIds = getStateIndex(state).pendingPermissionsByTurn.get(turn.id);
       if (pendingFailPermIds) {
-        for (const permId of pendingFailPermIds) {
+        for (const permId of orderedCandidateIds(state.permissions, pendingFailPermIds)) {
           const permission = state.permissions[permId];
           if (permission && permission.turnId === turn.id && permission.status === "pending") {
             events.push({
@@ -6654,9 +6859,9 @@ export function decide(
         );
       if (command.dedupKey) {
         if (
-          getStateIndex(state).arenaIdByProjectDedupKey.has(
-            `${command.projectId}\0${command.dedupKey}`,
-          )
+          getStateIndex(state)
+            .arenaIdByProjectDedupKey.get(command.projectId)
+            ?.has(command.dedupKey)
         ) {
           return { events: [], outboxEffects: [], nextState: state };
         }

@@ -2,7 +2,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deriveEngineCaps } from "@anyprojects/acp-adapters";
-import { CHAT_SCOPE, type Command, newConversation } from "@anyprojects/contracts";
+import {
+  CHAT_SCOPE,
+  type Command,
+  type DomainEvent,
+  newConversation,
+} from "@anyprojects/contracts";
 import type Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { migrateChatThreads } from "../src/db/chat-migration.js";
@@ -17,6 +22,7 @@ import {
   countRunningWorkers,
   createEmptyOrchestratorState,
   decide,
+  findTurnSubscriptionId,
   hasThreadStartedExecution,
   type OrchestratorState,
   selectRepository,
@@ -1057,11 +1063,13 @@ describe("Orchestrator WeakMap StateIndex Differential & Immutability Verificati
     };
 
     const step = (cmd: Command) => {
-      // Create a shallow top-level clone NOT present in stateIndexCache so decide() builds index from scratch.
-      const unindexed: OrchestratorState = { ...state };
+      // Deep-clone inputs before the first decide() so nested Turn/Thread objects are independent
+      // and unindexed is NOT present in stateIndexCache (forcing a full StateIndex rebuild).
+      const prevStateSnapshot: OrchestratorState = structuredClone(state);
+      const unindexed: OrchestratorState = structuredClone(state);
+      const prevTurnsSnapshot = structuredClone(state.turns);
+      const prevThreadsSnapshot = structuredClone(state.threads);
       const ctx = harness.nextCtx();
-      const prevTurnsSnapshot = { ...state.turns };
-      const prevThreadsSnapshot = { ...state.threads };
 
       // Use deterministic cloned ID generator so both executions see identical IDs & timestamps.
       let seqA = 0;
@@ -1071,24 +1079,29 @@ describe("Orchestrator WeakMap StateIndex Differential & Immutability Verificati
         commandId: ctx.commandId,
         nextId: () => `${ctx.commandId}-ev-${++seqA}`,
       });
+      // Verify immutability immediately after indexed execution (detects nested in-place mutation).
+      expect(state).toEqual(prevStateSnapshot);
+      expect(state.turns).toEqual(prevTurnsSnapshot);
+      expect(state.threads).toEqual(prevThreadsSnapshot);
+
       const resFresh = decide(unindexed, cmd, {
         now: ctx.now,
         commandId: ctx.commandId,
         nextId: () => `${ctx.commandId}-ev-${++seqB}`,
       });
+      // Verify immutability immediately after unindexed execution as well.
+      expect(unindexed).toEqual(prevStateSnapshot);
+      expect(unindexed.turns).toEqual(prevTurnsSnapshot);
+      expect(unindexed.threads).toEqual(prevThreadsSnapshot);
 
       expect(resIndexed.events).toEqual(resFresh.events);
       expect(resIndexed.outboxEffects).toEqual(resFresh.outboxEffects);
       expect(resIndexed.nextState).toEqual(resFresh.nextState);
 
-      // Verify immutability: previous state slices were never mutated in place.
-      expect(state.turns).toEqual(prevTurnsSnapshot);
-      expect(state.threads).toEqual(prevThreadsSnapshot);
-
       state = resIndexed.nextState;
 
       // Cross-check indexed read helpers against unindexed clone & brute-force scan.
-      const freshNext: OrchestratorState = { ...state };
+      const freshNext: OrchestratorState = structuredClone(state);
       for (const pid of Object.keys(state.projects)) {
         const expectedRunning = bruteForceRunningWorkers(state, pid);
         expect(countRunningWorkers(state, pid)).toBe(expectedRunning);
@@ -1606,7 +1619,7 @@ describe("Orchestrator WeakMap StateIndex Differential & Immutability Verificati
       },
     };
     const migratedIndexed = applyEventToState(state, migrateEvent);
-    const migratedFresh = applyEventToState({ ...state }, migrateEvent);
+    const migratedFresh = applyEventToState(structuredClone(state), migrateEvent);
     expect(migratedIndexed).toEqual(migratedFresh);
     // Subsequent EnqueueInboxItem on the migrated coordinator must match unindexed StateIndex identically.
     const postMigrateCmd: Command = {
@@ -1627,12 +1640,938 @@ describe("Orchestrator WeakMap StateIndex Differential & Immutability Verificati
       ...postCtx,
       nextId: () => `pm-${++seqA}`,
     });
-    const postFresh = decide({ ...migratedIndexed }, postMigrateCmd, {
+    const postFresh = decide(structuredClone(migratedIndexed), postMigrateCmd, {
       ...postCtx,
       nextId: () => `pm-${++seqB}`,
     });
     expect(postIndexed.events).toEqual(postFresh.events);
     expect(postIndexed.nextState).toEqual(postFresh.nextState);
+  });
+
+  it("matches canonical state.tasks order for multi-task workers in RecordWorkerFinished and Arena transitions", () => {
+    const harness = createSequencedHarness();
+    const runDecide = (s: OrchestratorState, cmd: Command): OrchestratorState =>
+      decide(s, cmd, harness.nextCtx()).nextState;
+
+    const assertDecideParity = (s: OrchestratorState, cmd: Command) => {
+      const ctx = harness.nextCtx();
+      let seqA = 0;
+      let seqB = 0;
+      const indexed = decide(s, cmd, {
+        now: ctx.now,
+        commandId: ctx.commandId,
+        nextId: () => `${ctx.commandId}-a-${++seqA}`,
+      });
+      const fresh = decide(structuredClone(s), cmd, {
+        now: ctx.now,
+        commandId: ctx.commandId,
+        nextId: () => `${ctx.commandId}-a-${++seqB}`,
+      });
+      expect(indexed.events).toEqual(fresh.events);
+      expect(indexed.outboxEffects).toEqual(fresh.outboxEffects);
+      expect(indexed.nextState).toEqual(fresh.nextState);
+      return indexed;
+    };
+
+    let state = createEmptyOrchestratorState();
+    state = runDecide(state, {
+      type: "CreateProject",
+      projectId: "p1",
+      repoId: "r1",
+      primaryThreadId: "coord-1",
+      name: "P1",
+      rootPath: "/tmp/p1-tasks",
+      defaultBaseBranch: "main",
+      defaultCoordinatorEngine: "claude",
+      defaultWorkerEngine: "codex",
+    });
+    state = runDecide(state, {
+      type: "CreateThread",
+      projectId: "p1",
+      threadId: "w1",
+      title: "Worker 1",
+      role: "worker",
+      origin: "spawned",
+      preferredEngine: "codex",
+      createWorktree: false,
+    });
+
+    // Insert task-A unassigned first, task-B assigned to w1 second, then assign task-A to w1.
+    // Canonical state.tasks order is [task-A, task-B], while incremental insertion order is [task-B, task-A].
+    const upsertTaskEvent = (
+      id: string,
+      assignedThreadId: string | null,
+      status: "in_progress" | "cancelled",
+    ): DomainEvent => {
+      const ctx = harness.nextCtx();
+      return {
+        eventId: ctx.nextId(),
+        projectId: "p1",
+        repoId: null,
+        aggregateKind: "task",
+        aggregateId: id,
+        eventType: "TaskUpserted",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          task: {
+            id,
+            projectId: "p1",
+            title: id,
+            assignedThreadId,
+            arenaGroupId: null,
+            status,
+            createdAt: ctx.now,
+            updatedAt: ctx.now,
+          },
+        },
+      };
+    };
+
+    state = applyEventToState(state, upsertTaskEvent("task-A", null, "in_progress"));
+    state = applyEventToState(state, upsertTaskEvent("task-B", "w1", "cancelled"));
+    state = applyEventToState(state, upsertTaskEvent("task-A", "w1", "in_progress"));
+
+    const finished = assertDecideParity(state, {
+      type: "RecordWorkerFinished",
+      projectId: "p1",
+      workerThreadId: "w1",
+      status: "done",
+      summary: "completed work",
+    });
+    // Must pick canonical task-A (in_progress -> review), NOT task-B (cancelled).
+    expect(finished.nextState.tasks["task-A"]?.status).toBe("review");
+    expect(finished.nextState.tasks["task-B"]?.status).toBe("cancelled");
+
+    // Arena winner, loser, and discard transitions must also follow canonical state.tasks order.
+    state = applyEventToState(state, upsertTaskEvent("task-early-aw1", null, "in_progress"));
+    state = applyEventToState(state, upsertTaskEvent("task-early-aw2", null, "in_progress"));
+    state = runDecide(state, {
+      type: "StartArena",
+      projectId: "p1",
+      arenaGroupId: "arena-order",
+      sourceThreadId: "coord-1",
+      sourceSeq: 1,
+      title: "Arena Order",
+      prompt: "compare",
+      baseCommit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      contextVersion: 0,
+      engines: ["codex", "grok"],
+      workerThreadIds: ["aw-1", "aw-2"],
+      initialTurnIds: ["at-1", "at-2"],
+      initialUserMessageIds: ["am-1", "am-2"],
+      taskIds: ["task-arena-aw1", "task-arena-aw2"],
+    });
+    state = runDecide(state, {
+      type: "DispatchTurn",
+      projectId: "p1",
+      threadId: "aw-1",
+      turnId: "at-1",
+      engineSessionId: "sess-aw-1",
+    });
+    state = runDecide(state, {
+      type: "CompleteTurn",
+      projectId: "p1",
+      threadId: "aw-1",
+      turnId: "at-1",
+    });
+    // Now assign the earlier tasks to aw-1 and aw-2 so incremental index has arena tasks before early tasks.
+    state = applyEventToState(state, upsertTaskEvent("task-early-aw1", "aw-1", "in_progress"));
+    state = applyEventToState(state, upsertTaskEvent("task-early-aw2", "aw-2", "in_progress"));
+
+    const adopted = assertDecideParity(state, {
+      type: "AdoptArenaWinner",
+      projectId: "p1",
+      arenaGroupId: "arena-order",
+      winnerThreadId: "aw-1",
+      strategy: "merge",
+    });
+    expect(adopted.nextState.tasks["task-early-aw1"]?.status).toBe("merged");
+    expect(adopted.nextState.tasks["task-early-aw2"]?.status).toBe("cancelled");
+    expect(adopted.nextState.tasks["task-arena-aw1"]?.status).toBe("in_progress");
+
+    const discarded = assertDecideParity(state, {
+      type: "DiscardArena",
+      projectId: "p1",
+      arenaGroupId: "arena-order",
+    });
+    expect(discarded.nextState.tasks["task-early-aw1"]?.status).toBe("cancelled");
+    expect(discarded.nextState.tasks["task-early-aw2"]?.status).toBe("cancelled");
+    expect(discarded.nextState.tasks["task-arena-aw1"]?.status).toBe("in_progress");
+  });
+
+  it("avoids NUL-delimited Arena dedup key collisions across projectId and dedupKey", () => {
+    const harness = createSequencedHarness();
+    let state = createEmptyOrchestratorState();
+    const runDecide = (s: OrchestratorState, cmd: Command) => decide(s, cmd, harness.nextCtx());
+
+    state = runDecide(state, {
+      type: "CreateProject",
+      projectId: "p",
+      repoId: "r-a",
+      primaryThreadId: "coord-a",
+      name: "Project A",
+      rootPath: "/tmp/p-nul-a",
+      defaultBaseBranch: "main",
+      defaultCoordinatorEngine: "claude",
+      defaultWorkerEngine: "codex",
+    }).nextState;
+    state = runDecide(state, {
+      type: "CreateProject",
+      projectId: "p\0q",
+      repoId: "r-b",
+      primaryThreadId: "coord-b",
+      name: "Project B",
+      rootPath: "/tmp/p-nul-b",
+      defaultBaseBranch: "main",
+      defaultCoordinatorEngine: "claude",
+      defaultWorkerEngine: "codex",
+    }).nextState;
+
+    const startA: Command = {
+      type: "StartArena",
+      projectId: "p",
+      arenaGroupId: "arena-a",
+      sourceThreadId: "coord-a",
+      sourceSeq: 1,
+      title: "Arena A",
+      prompt: "solve A",
+      baseCommit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      contextVersion: 0,
+      dedupKey: "q\0r",
+      engines: ["codex"],
+      workerThreadIds: ["aw-a1"],
+      initialTurnIds: ["at-a1"],
+      initialUserMessageIds: ["am-a1"],
+    };
+    const resA = runDecide(state, startA);
+    expect(resA.events.length).toBeGreaterThan(0);
+    state = resA.nextState;
+
+    // Different (projectId, dedupKey) pair whose NUL-joined string would previously collide: "p\0q\0r".
+    const startB: Command = {
+      type: "StartArena",
+      projectId: "p\0q",
+      arenaGroupId: "arena-b",
+      sourceThreadId: "coord-b",
+      sourceSeq: 1,
+      title: "Arena B",
+      prompt: "solve B",
+      baseCommit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      contextVersion: 0,
+      dedupKey: "r",
+      engines: ["codex"],
+      workerThreadIds: ["aw-b1"],
+      initialTurnIds: ["at-b1"],
+      initialUserMessageIds: ["am-b1"],
+    };
+    const ctxB = harness.nextCtx();
+    let seqA = 0;
+    let seqB = 0;
+    const resBIndexed = decide(state, startB, {
+      now: ctxB.now,
+      commandId: ctxB.commandId,
+      nextId: () => `nul-${++seqA}`,
+    });
+    const resBFresh = decide(structuredClone(state), startB, {
+      now: ctxB.now,
+      commandId: ctxB.commandId,
+      nextId: () => `nul-${++seqB}`,
+    });
+    expect(resBIndexed.events.length).toBeGreaterThan(0);
+    expect(resBIndexed.events).toEqual(resBFresh.events);
+    expect(resBIndexed.nextState).toEqual(resBFresh.nextState);
+    state = resBIndexed.nextState;
+
+    // True duplicates for both pairs must still deduplicate on cached and rebuilt indexes.
+    const dupAIndexed = decide(
+      state,
+      { ...startA, arenaGroupId: "arena-a-dup" },
+      harness.nextCtx(),
+    );
+    const dupAFresh = decide(
+      structuredClone(state),
+      { ...startA, arenaGroupId: "arena-a-dup" },
+      harness.nextCtx(),
+    );
+    expect(dupAIndexed.events).toEqual([]);
+    expect(dupAFresh.events).toEqual([]);
+
+    const dupBIndexed = decide(
+      state,
+      { ...startB, arenaGroupId: "arena-b-dup" },
+      harness.nextCtx(),
+    );
+    const dupBFresh = decide(
+      structuredClone(state),
+      { ...startB, arenaGroupId: "arena-b-dup" },
+      harness.nextCtx(),
+    );
+    expect(dupBIndexed.events).toEqual([]);
+    expect(dupBFresh.events).toEqual([]);
+
+    // Updating arena-a's dedupKey must delete only ("p", "q\0r") and keep ("p\0q", "r") intact.
+    const arenaA = state.arenas["arena-a"];
+    expect(arenaA).toBeDefined();
+    if (arenaA) {
+      const updateCtx = harness.nextCtx();
+      const updatedState = applyEventToState(state, {
+        eventId: updateCtx.nextId(),
+        projectId: "p",
+        repoId: "r-a",
+        aggregateKind: "arena",
+        aggregateId: arenaA.id,
+        eventType: "ArenaUpdated",
+        eventVersion: 1,
+        commandId: updateCtx.commandId,
+        createdAt: updateCtx.now,
+        payload: { arena: { ...arenaA, dedupKey: "new-key" } },
+      });
+      // Old ("p", "q\0r") is now free, while ("p\0q", "r") is still deduplicated.
+      const reuseA = decide(
+        updatedState,
+        {
+          ...startA,
+          arenaGroupId: "arena-a-reused",
+          workerThreadIds: ["aw-a2"],
+          initialTurnIds: ["at-a2"],
+          initialUserMessageIds: ["am-a2"],
+        },
+        harness.nextCtx(),
+      );
+      expect(reuseA.events.length).toBeGreaterThan(0);
+      const stillDupB = decide(
+        updatedState,
+        { ...startB, arenaGroupId: "arena-b-still-dup" },
+        harness.nextCtx(),
+      );
+      expect(stillDupB.events).toEqual([]);
+    }
+  });
+
+  it("maintains canonical inbox order across DeliverInboxBatch, RequestPermission, RequeueInboxBatch, and coalescing", () => {
+    const harness = createSequencedHarness();
+    const runDecide = (s: OrchestratorState, cmd: Command): OrchestratorState =>
+      decide(s, cmd, harness.nextCtx()).nextState;
+
+    let state = createEmptyOrchestratorState();
+    state = runDecide(state, {
+      type: "CreateProject",
+      projectId: "p1",
+      repoId: "r1",
+      primaryThreadId: "coord-1",
+      name: "P1",
+      rootPath: "/tmp/p1-inbox-order",
+      defaultBaseBranch: "main",
+      defaultCoordinatorEngine: "claude",
+      defaultWorkerEngine: "codex",
+    });
+    state = runDecide(state, {
+      type: "CreateSubscription",
+      projectId: "p1",
+      subscriptionId: "sub-a",
+      name: "Sub A",
+      enabled: true,
+      config: { source: "cron", schedule: "0 9 * * *", prompt: "A" },
+    });
+    state = runDecide(state, {
+      type: "CreateSubscription",
+      projectId: "p1",
+      subscriptionId: "sub-b",
+      name: "Sub B",
+      enabled: true,
+      config: { source: "cron", schedule: "0 10 * * *", prompt: "B" },
+    });
+    // Register subscription inbox items in order [ib-a, ib-b].
+    state = runDecide(state, {
+      type: "RecordSubscriptionTrigger",
+      projectId: "p1",
+      coordinatorThreadId: "coord-1",
+      inboxItemId: "ib-a",
+      cursorStateJson: null,
+      trigger: {
+        subscriptionId: "sub-a",
+        source: "cron",
+        dedupeKey: "k-a",
+        trustLevel: "untrusted",
+        summary: "A fired",
+        body: "body A",
+      },
+    });
+    state = runDecide(state, {
+      type: "RecordSubscriptionTrigger",
+      projectId: "p1",
+      coordinatorThreadId: "coord-1",
+      inboxItemId: "ib-b",
+      cursorStateJson: null,
+      trigger: {
+        subscriptionId: "sub-b",
+        source: "cron",
+        dedupeKey: "k-b",
+        trustLevel: "untrusted",
+        summary: "B fired",
+        body: "body B",
+      },
+    });
+    state = runDecide(state, {
+      type: "SendPrompt",
+      projectId: "p1",
+      threadId: "coord-1",
+      turnId: "t-untrusted",
+      userMessageId: "um-u",
+      text: "handle triggers",
+      triggerKind: "subscription",
+      trustLevel: "untrusted",
+    });
+    state = runDecide(state, {
+      type: "DispatchTurn",
+      projectId: "p1",
+      threadId: "coord-1",
+      turnId: "t-untrusted",
+      engineSessionId: "sess-u",
+    });
+
+    // Deliver in reversed order [ib-b, ib-a].
+    state = runDecide(state, {
+      type: "DeliverInboxBatch",
+      projectId: "p1",
+      threadId: "coord-1",
+      turnId: "t-untrusted",
+      itemIds: ["ib-b", "ib-a"],
+    });
+
+    expect(findTurnSubscriptionId(state, "t-untrusted")).toBe("sub-a");
+    expect(findTurnSubscriptionId(structuredClone(state), "t-untrusted")).toBe("sub-a");
+
+    const reqPermCmd: Command = {
+      type: "RequestPermission",
+      projectId: "p1",
+      threadId: "coord-1",
+      turnId: "t-untrusted",
+      permissionId: "perm-u1",
+      engineGeneration: 1,
+      acpRequestId: "acp-u1",
+      toolName: "bash",
+      toolKind: "exec",
+      inputSummary: "echo hi",
+    };
+    const permCtx = harness.nextCtx();
+    let pSeqA = 0;
+    let pSeqB = 0;
+    const permIndexed = decide(state, reqPermCmd, {
+      now: permCtx.now,
+      commandId: permCtx.commandId,
+      nextId: () => `perm-${++pSeqA}`,
+    });
+    const permFresh = decide(structuredClone(state), reqPermCmd, {
+      now: permCtx.now,
+      commandId: permCtx.commandId,
+      nextId: () => `perm-${++pSeqB}`,
+    });
+    expect(permIndexed.events).toEqual(permFresh.events);
+    expect(permIndexed.nextState.permissions["perm-u1"]?.subscriptionId).toBe("sub-a");
+
+    // RequeueInboxBatch must also preserve canonical [ib-a, ib-b] order across cached and fresh.
+    const requeueCmd: Command = {
+      type: "RequeueInboxBatch",
+      projectId: "p1",
+      threadId: "coord-1",
+      deliveredTurnId: "t-untrusted",
+    };
+    const reqCtx = harness.nextCtx();
+    let rSeqA = 0;
+    let rSeqB = 0;
+    const reqIndexed = decide(state, requeueCmd, {
+      now: reqCtx.now,
+      commandId: reqCtx.commandId,
+      nextId: () => `req-${++rSeqA}`,
+    });
+    const reqFresh = decide(structuredClone(state), requeueCmd, {
+      now: reqCtx.now,
+      commandId: reqCtx.commandId,
+      nextId: () => `req-${++rSeqB}`,
+    });
+    expect(reqIndexed.events).toEqual(reqFresh.events);
+    const reqEv = reqIndexed.events[0];
+    expect(reqEv?.eventType).toBe("InboxBatchRequeued");
+    if (reqEv?.eventType === "InboxBatchRequeued") {
+      expect(reqEv.payload.itemIds).toEqual(["ib-a", "ib-b"]);
+    }
+
+    // Out-of-order pending requeue must also keep pendingInboxByThread coalescing order canonical.
+    let cState = runDecide(state, {
+      type: "EnqueueInboxItem",
+      projectId: "p1",
+      threadId: "coord-1",
+      itemId: "wib-1",
+      kind: "worker_finished",
+      refId: "w1",
+      refRev: 1,
+      wakes: true,
+    });
+    cState = runDecide(cState, {
+      type: "DeliverInboxBatch",
+      projectId: "p1",
+      threadId: "coord-1",
+      turnId: "t-deliver-wib1",
+      itemIds: ["wib-1"],
+    });
+    cState = runDecide(cState, {
+      type: "EnqueueInboxItem",
+      projectId: "p1",
+      threadId: "coord-1",
+      itemId: "wib-2",
+      kind: "worker_finished",
+      refId: "w1",
+      refRev: 2,
+      wakes: true,
+    });
+    cState = runDecide(cState, {
+      type: "RequeueInboxBatch",
+      projectId: "p1",
+      threadId: "coord-1",
+      deliveredTurnId: "t-deliver-wib1",
+    });
+    const coalesceCmd: Command = {
+      type: "EnqueueInboxItem",
+      projectId: "p1",
+      threadId: "coord-1",
+      itemId: "wib-3",
+      kind: "worker_finished",
+      refId: "w1",
+      refRev: 3,
+      wakes: true,
+    };
+    const cCtx = harness.nextCtx();
+    let cSeqA = 0;
+    let cSeqB = 0;
+    const coalIndexed = decide(cState, coalesceCmd, {
+      now: cCtx.now,
+      commandId: cCtx.commandId,
+      nextId: () => `coal-${++cSeqA}`,
+    });
+    const coalFresh = decide(structuredClone(cState), coalesceCmd, {
+      now: cCtx.now,
+      commandId: cCtx.commandId,
+      nextId: () => `coal-${++cSeqB}`,
+    });
+    expect(coalIndexed.events).toEqual(coalFresh.events);
+    const coalEv = coalIndexed.events[0];
+    expect(coalEv?.eventType).toBe("InboxItemEnqueued");
+    if (coalEv?.eventType === "InboxItemEnqueued") {
+      expect(coalEv.payload.supersededItemIds).toEqual(["wib-1", "wib-2"]);
+    }
+  });
+
+  it("matches primary coordinator, resetCoordinatorIds, and reviewThreadsByTarget across incremental and rebuilt indexes", () => {
+    const harness = createSequencedHarness();
+    const runDecide = (s: OrchestratorState, cmd: Command): OrchestratorState =>
+      decide(s, cmd, harness.nextCtx()).nextState;
+
+    const assertDecideParity = (s: OrchestratorState, cmd: Command) => {
+      const ctx = harness.nextCtx();
+      let seqA = 0;
+      let seqB = 0;
+      const indexed = decide(s, cmd, {
+        now: ctx.now,
+        commandId: ctx.commandId,
+        nextId: () => `${ctx.commandId}-p-${++seqA}`,
+      });
+      const fresh = decide(structuredClone(s), cmd, {
+        now: ctx.now,
+        commandId: ctx.commandId,
+        nextId: () => `${ctx.commandId}-p-${++seqB}`,
+      });
+      expect(indexed.events).toEqual(fresh.events);
+      expect(indexed.outboxEffects).toEqual(fresh.outboxEffects);
+      expect(indexed.nextState).toEqual(fresh.nextState);
+      return indexed;
+    };
+
+    let state = createEmptyOrchestratorState();
+    state = runDecide(state, {
+      type: "CreateProject",
+      projectId: "p1",
+      repoId: "r1",
+      primaryThreadId: "coord-1",
+      name: "P1",
+      rootPath: "/tmp/p1-coord-parity",
+      defaultBaseBranch: "main",
+      defaultCoordinatorEngine: "claude",
+      defaultWorkerEngine: "codex",
+    });
+    // Add a second coordinator to the same project before MainChatMigrated.
+    state = runDecide(state, {
+      type: "CreateThread",
+      projectId: "p1",
+      threadId: "coord-2",
+      title: "Secondary Coordinator",
+      role: "coordinator",
+      origin: "spawned",
+      preferredEngine: "claude",
+      createWorktree: false,
+    });
+    state = runDecide(state, {
+      type: "CreateThread",
+      projectId: "p1",
+      threadId: "w1",
+      title: "Worker 1",
+      role: "worker",
+      origin: "spawned",
+      preferredEngine: "codex",
+      createWorktree: false,
+    });
+
+    const migratedCoord = newConversation(
+      {
+        id: "coord-new",
+        projectId: "p1",
+        role: "coordinator",
+        preferredEngine: "claude",
+        title: "Coordinator",
+      },
+      harness.getNow() + 100,
+    );
+    const migrateEv: DomainEvent = {
+      eventId: "ev-mig-multi",
+      projectId: "p1",
+      repoId: null,
+      aggregateKind: "thread",
+      aggregateId: "coord-1",
+      eventType: "MainChatMigrated",
+      eventVersion: 1,
+      commandId: "cmd-mig-multi",
+      createdAt: harness.getNow() + 100,
+      payload: {
+        threadId: "coord-1",
+        title: "Old Main Chat",
+        coordinator: migratedCoord,
+        nextChipOrdinal: 0,
+        historyThroughSeq: 10,
+      },
+    };
+    const migratedIndexed = applyEventToState(state, migrateEv);
+    const migratedFresh = applyEventToState(structuredClone(state), migrateEv);
+    expect(migratedIndexed).toEqual(migratedFresh);
+
+    // RecordWorkerFinished must route its coordinator inbox item to the exact same primary coordinator
+    // immediately after MainChatMigrated (incremental) and after full StateIndex rebuild.
+    const finished = assertDecideParity(migratedIndexed, {
+      type: "RecordWorkerFinished",
+      projectId: "p1",
+      workerThreadId: "w1",
+      status: "done",
+      summary: "done after multi-coord migration",
+    });
+    const inboxEv = finished.events.find((e) => e.eventType === "InboxItemEnqueued");
+    expect(inboxEv?.eventType).toBe("InboxItemEnqueued");
+    if (inboxEv?.eventType === "InboxItemEnqueued") {
+      expect(inboxEv.payload.item.threadId).toBe("coord-2");
+    }
+
+    // Repository primary change must emit resetCoordinatorIds in identical canonical order.
+    let repoState = runDecide(migratedIndexed, {
+      type: "AttachRepository",
+      projectId: "p1",
+      repoId: "r2",
+      rootPath: "/tmp/p1-coord-parity-r2",
+      checkoutIdentity: "cid-r2",
+      defaultBaseBranch: "main",
+    });
+    const primaryChanged = assertDecideParity(repoState, {
+      type: "SetPrimaryRepository",
+      projectId: "p1",
+      repoId: "r2",
+    });
+    const repoEv = primaryChanged.events[0];
+    expect(repoEv?.eventType).toBe("PrimaryRepositoryChanged");
+    if (repoEv?.eventType === "PrimaryRepositoryChanged") {
+      expect(repoEv.payload.resetCoordinatorIds).toEqual(["coord-2", "coord-new"]);
+    }
+
+    // reviewThreadsByTarget: re-routing an earlier worker as reviewer must match canonical state.threads order.
+    repoState = runDecide(repoState, {
+      type: "CreateThread",
+      projectId: "p1",
+      threadId: "w-rev-a",
+      title: "Reviewer A",
+      role: "worker",
+      origin: "spawned",
+      preferredEngine: "codex",
+      createWorktree: false,
+    });
+    repoState = runDecide(repoState, {
+      type: "CreateThread",
+      projectId: "p1",
+      threadId: "w-rev-b",
+      title: "Reviewer B",
+      role: "worker",
+      origin: "spawned",
+      preferredEngine: "grok",
+      createWorktree: false,
+    });
+    const routeEvent = (threadId: string, engine: "codex" | "grok"): DomainEvent => {
+      const ctx = harness.nextCtx();
+      return {
+        eventId: ctx.nextId(),
+        projectId: "p1",
+        repoId: null,
+        aggregateKind: "thread",
+        aggregateId: threadId,
+        eventType: "WorkerRouted",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          threadId,
+          routing: {
+            profileId: `${engine}-review`,
+            slot: "review",
+            slotReason: "explicit review slot",
+            workClass: "standard",
+            preset: "balanced",
+            policyHash: "policy-hash-test",
+            engine,
+            model: null,
+            effort: null,
+            family: engine === "codex" ? "openai" : "xai",
+            skipped: [],
+            reviewOfThreadId: "w1",
+            reviewAuthorFamilies: ["openai"],
+            independence: engine === "codex" ? "degraded" : "independent",
+          },
+        },
+      };
+    };
+    // Route w-rev-b first, then earlier thread w-rev-a so incremental Set order is [w-rev-b, w-rev-a].
+    repoState = applyEventToState(repoState, routeEvent("w-rev-b", "grok"));
+    repoState = applyEventToState(repoState, routeEvent("w-rev-a", "codex"));
+    const switched = assertDecideParity(repoState, {
+      type: "SwitchEngine",
+      projectId: "p1",
+      threadId: "w1",
+      engine: "claude",
+    });
+    const routedIds = switched.events
+      .filter((e) => e.eventType === "WorkerRouted")
+      .map((e) => e.payload.threadId);
+    expect(routedIds).toEqual(["w-rev-a", "w-rev-b"]);
+  });
+
+  it("falls back to JSON parsing for unpaired surrogate IDs in MainDb while keeping normal IDs on fast path", () => {
+    const dir = createTempDir();
+    const db = new MainDb(join(dir, "surrogate.db"));
+    const sink = new EventSink(db);
+    const harness = createSequencedHarness();
+    let state = createEmptyOrchestratorState();
+
+    const commitCmd = (cmd: Command) => {
+      const ctx = harness.nextCtx();
+      const res = decide(state, cmd, ctx);
+      const committed = sink.commit({
+        commandId: ctx.commandId,
+        commandType: cmd.type,
+        projectId: "p-sur",
+        events: res.events,
+        outboxEffects: res.outboxEffects,
+        now: ctx.now,
+      });
+      state = res.nextState;
+      return committed;
+    };
+
+    try {
+      commitCmd({
+        type: "CreateProject",
+        projectId: "p-sur",
+        repoId: "r-sur",
+        primaryThreadId: "coord-sur",
+        name: "Surrogate Test",
+        rootPath: "/tmp/p-sur",
+        defaultBaseBranch: "main",
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "codex",
+      });
+      commitCmd({
+        type: "CreateThread",
+        projectId: "p-sur",
+        threadId: "th-1",
+        title: "Normal Worker",
+        role: "worker",
+        origin: "spawned",
+        preferredEngine: "codex",
+        createWorktree: false,
+      });
+
+      // Add unrelated events for other workers to verify fast substring filtering skips them for "th-1".
+      for (let i = 0; i < 3; i += 1) {
+        const wid = `th-other-${i}`;
+        commitCmd({
+          type: "CreateThread",
+          projectId: "p-sur",
+          threadId: wid,
+          title: `Other ${i}`,
+          role: "worker",
+          origin: "spawned",
+          preferredEngine: "codex",
+          createWorktree: false,
+        });
+        commitCmd({
+          type: "SendPrompt",
+          projectId: "p-sur",
+          threadId: wid,
+          turnId: `turn-other-${i}`,
+          userMessageId: `msg-other-${i}`,
+          text: `unrelated ${i}`,
+        });
+      }
+
+      // Commit events for unpaired high & low surrogate thread IDs (JSON.stringify escapes lone surrogates).
+      for (const [label, loneId] of [
+        ["high", "th-hi-\ud800"],
+        ["low", "th-lo-\udc00"],
+      ] as const) {
+        const baseSeq = db.readLatestSeq("p-sur");
+        const createdCtx = harness.nextCtx();
+        sink.commit({
+          commandId: createdCtx.commandId,
+          commandType: "CreateThread",
+          projectId: "p-sur",
+          now: createdCtx.now,
+          outboxEffects: [],
+          events: [
+            {
+              eventId: createdCtx.nextId(),
+              projectId: "p-sur",
+              repoId: "r-sur",
+              aggregateKind: "thread",
+              aggregateId: loneId,
+              eventType: "ThreadCreated",
+              eventVersion: 2,
+              commandId: createdCtx.commandId,
+              createdAt: createdCtx.now,
+              payload: {
+                thread: {
+                  id: loneId,
+                  projectId: "p-sur",
+                  repoId: "r-sur",
+                  role: "worker",
+                  origin: "spawned",
+                  arenaGroupId: null,
+                  parentThreadId: null,
+                  forkFromSeq: null,
+                  title: `Lone ${label}`,
+                  preferredEngine: "codex",
+                  preferredModel: null,
+                  preferredEffort: null,
+                  status: "idle",
+                  remindAt: null,
+                  remindNote: null,
+                  finishSummary: null,
+                  finishNextSteps: null,
+                  latestCheckpointSummary: null,
+                  latestCheckpointRef: `refs/anyprojects/checkpoints/${label}/cp-1`,
+                  conflictThreadIds: [],
+                  revision: 0,
+                  createdAt: createdCtx.now,
+                  updatedAt: createdCtx.now,
+                },
+              },
+            },
+          ],
+        });
+
+        const turnId = `turn-lone-${label}`;
+        const msgId = `msg-lone-${label}`;
+        const turnCtx = harness.nextCtx();
+        sink.commit({
+          commandId: turnCtx.commandId,
+          commandType: "SendPrompt",
+          projectId: "p-sur",
+          now: turnCtx.now,
+          outboxEffects: [],
+          events: [
+            {
+              eventId: turnCtx.nextId(),
+              projectId: "p-sur",
+              repoId: null,
+              aggregateKind: "turn",
+              aggregateId: turnId,
+              eventType: "TurnRequested",
+              eventVersion: 1,
+              commandId: turnCtx.commandId,
+              createdAt: turnCtx.now,
+              payload: {
+                turn: {
+                  id: turnId,
+                  threadId: loneId,
+                  engineSessionId: null,
+                  triggerKind: "user",
+                  trustLevel: "trusted",
+                  status: "requested",
+                  ordinal: 1,
+                  preambleBlobSha256: null,
+                  startCheckpointRef: null,
+                  endCheckpointRef: null,
+                  errorKind: null,
+                  errorDetail: null,
+                  startedAt: turnCtx.now,
+                  endedAt: null,
+                },
+              },
+            },
+            {
+              eventId: turnCtx.nextId(),
+              projectId: "p-sur",
+              repoId: null,
+              aggregateKind: "turn",
+              aggregateId: turnId,
+              eventType: "MessageStarted",
+              eventVersion: 1,
+              commandId: turnCtx.commandId,
+              createdAt: turnCtx.now,
+              payload: {
+                ordinal: 0,
+                item: {
+                  kind: "message",
+                  id: msgId,
+                  threadId: loneId,
+                  turnId,
+                  role: "user",
+                  status: "complete",
+                  text: `hello lone ${label}`,
+                  ordinal: 0,
+                  createdAt: turnCtx.now,
+                },
+              },
+            },
+          ],
+        });
+
+        const maxSeq = db.readLatestSeq("p-sur");
+        expect(db.resolveThreadCheckpointAtSeq("p-sur", loneId, maxSeq)).toBe(
+          `refs/anyprojects/checkpoints/${label}/cp-1`,
+        );
+        expect(db.hasThreadActivityAfterSeq("p-sur", loneId, baseSeq)).toBe(true);
+        const timeline = db.reconstructThreadHistoryUpToSeq("p-sur", loneId, maxSeq);
+        expect(timeline.messages).toHaveLength(1);
+        expect(timeline.messages[0]?.text).toBe(`hello lone ${label}`);
+      }
+
+      // Normal ID ("th-1") must remain on the fast substring path (0 JSON.parse calls for unrelated rows).
+      const latestSeq = db.readLatestSeq("p-sur");
+      const parseSpy = vi.spyOn(JSON, "parse");
+      try {
+        expect(db.hasThreadActivityAfterSeq("p-sur", "th-1", 0)).toBe(false);
+        expect(db.reconstructThreadHistoryUpToSeq("p-sur", "th-1", latestSeq).messages).toEqual([]);
+        expect(parseSpy).not.toHaveBeenCalled();
+      } finally {
+        parseSpy.mockRestore();
+      }
+    } finally {
+      db.close();
+    }
   });
 });
 

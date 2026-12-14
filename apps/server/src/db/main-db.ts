@@ -78,8 +78,19 @@ function canFastSubstringMatchJson(value: string): boolean {
   }
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i);
-    // Reject control chars (< 0x20), double-quote (0x22), and backslash (0x5c)
+    // Reject control chars (< 0x20), double-quote (0x22), backslash (0x5c),
+    // and unpaired UTF-16 surrogates (0xD800-0xDFFF) which JSON.stringify escapes.
     if (code < 0x20 || code === 0x22 || code === 0x5c) {
+      return false;
+    }
+    if (code >= 0xd800 && code <= 0xdfff) {
+      if (code <= 0xdbff && i + 1 < value.length) {
+        const next = value.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          i += 1;
+          continue;
+        }
+      }
       return false;
     }
   }
