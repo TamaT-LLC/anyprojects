@@ -36,7 +36,7 @@ jobs:
 
       - name: Run Biome check
         shell: bash
-        run: pnpm lint
+        run: pnpm lint --error-on-warnings
 
       - name: Run Oxlint check
         shell: bash
