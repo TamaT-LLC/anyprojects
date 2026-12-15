@@ -986,8 +986,11 @@ export async function resolveGitPathsFast(gitPath: string): Promise<ResolvedGitP
     } catch {
       return null;
     }
-    const firstNewline = content.indexOf("\n");
-    const firstLine = (firstNewline === -1 ? content : content.slice(0, firstNewline)).trim();
+    const body = content.replace(/[\r\n]+$/, "");
+    if (body.includes("\n") || body.includes("\r")) {
+      return null;
+    }
+    const firstLine = body.trim();
     if (!firstLine.startsWith("gitdir:")) {
       return null;
     }
@@ -1006,7 +1009,14 @@ export async function resolveGitPathsFast(gitPath: string): Promise<ResolvedGitP
 
   let commonDir = gitDir;
   try {
-    const commonDirRaw = (await readFile(join(gitDir, "commondir"), "utf8")).trim();
+    const commonDirBody = (await readFile(join(gitDir, "commondir"), "utf8")).replace(
+      /[\r\n]+$/,
+      "",
+    );
+    if (commonDirBody.includes("\n") || commonDirBody.includes("\r")) {
+      return null;
+    }
+    const commonDirRaw = commonDirBody.trim();
     if (commonDirRaw.length > 0) {
       commonDir = isAbsolute(commonDirRaw) ? commonDirRaw : resolve(gitDir, commonDirRaw);
     }

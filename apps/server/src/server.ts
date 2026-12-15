@@ -3,6 +3,7 @@ import { accessSync, existsSync, constants as fsConstants, statSync } from "node
 import { mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
+import { performance } from "node:perf_hooks";
 import {
   type AcpProcessSpawner,
   buildEngineSpawnSpec,
@@ -114,7 +115,7 @@ export function detectInstalledEngines(
   return availability;
 }
 
-function createCachedInstalledEnginesDetector(
+export function createCachedInstalledEnginesDetector(
   options: Pick<StartServerOptions, "createSpawner" | "engineSpecFactory" | "engineSpecs" | "env">,
 ): () => Partial<Record<EngineId, boolean>> {
   let cached: {
@@ -123,7 +124,7 @@ function createCachedInstalledEnginesDetector(
     readonly value: Partial<Record<EngineId, boolean>>;
   } | null = null;
   return () => {
-    const nowMs = Date.now();
+    const nowMs = performance.now();
     const pathEnv = options.env?.PATH ?? process.env.PATH ?? "";
     if (cached && cached.pathEnv === pathEnv && nowMs < cached.expiresAt) {
       return cached.value;

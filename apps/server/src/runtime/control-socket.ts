@@ -174,6 +174,18 @@ export interface ControlSocketSession {
   close(): void;
 }
 
+export interface ControlSocketTransport {
+  readonly destroyed: boolean;
+  readonly writable: boolean;
+  setEncoding(encoding: BufferEncoding): unknown;
+  on(event: "data", listener: (chunk: string) => void): unknown;
+  on(event: "error", listener: () => void): unknown;
+  on(event: "close", listener: () => void): unknown;
+  write(chunk: string): unknown;
+  pause?(): unknown;
+  destroy(): unknown;
+}
+
 export interface ControlSocketServerOptions {
   readonly controller: ControlSocketDaemonController;
   readonly notifications: DesktopNotificationHub;
@@ -394,6 +406,10 @@ export class ControlSocketServer {
   }
 
   private attachSocket(socket: Socket): void {
+    this.attachTransport(socket);
+  }
+
+  attachTransport(socket: ControlSocketTransport): void {
     const { state, session } = this.openSession((line) => {
       if (!socket.destroyed && socket.writable) {
         socket.write(line);
@@ -404,10 +420,20 @@ export class ControlSocketServer {
     });
     let buffer = "";
     let pendingBytes = 0;
+    let rejectingInput = false;
     let chain = Promise.resolve();
+    const closeAfterPendingLines = (): void => {
+      rejectingInput = true;
+      buffer = "";
+      pendingBytes = 0;
+      socket.pause?.();
+      chain = chain.finally(() => {
+        session.close();
+      });
+    };
     socket.setEncoding("utf8");
     socket.on("data", (chunk: string) => {
-      if (socket.destroyed) {
+      if (socket.destroyed || rejectingInput) {
         return;
       }
       const searchFrom = buffer.length;
@@ -416,9 +442,7 @@ export class ControlSocketServer {
       let newline = buffer.indexOf("\n", searchFrom);
       if (newline === -1) {
         if (pendingBytes > MAX_LINE_BYTES) {
-          buffer = "";
-          pendingBytes = 0;
-          session.close();
+          closeAfterPendingLines();
         }
         return;
       }
@@ -427,9 +451,7 @@ export class ControlSocketServer {
         const line = buffer.slice(start, newline);
         start = newline + 1;
         if (Buffer.byteLength(line, "utf8") > MAX_LINE_BYTES) {
-          buffer = "";
-          pendingBytes = 0;
-          session.close();
+          closeAfterPendingLines();
           return;
         }
         if (line.trim().length > 0) {
@@ -444,9 +466,7 @@ export class ControlSocketServer {
         buffer = buffer.slice(start);
         pendingBytes = Buffer.byteLength(buffer, "utf8");
         if (pendingBytes > MAX_LINE_BYTES) {
-          buffer = "";
-          pendingBytes = 0;
-          session.close();
+          closeAfterPendingLines();
         }
       }
     });

@@ -1,5 +1,7 @@
 import { execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -8,9 +10,12 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { type FileHandle, open as openFileHandle } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
 import { CHAT_SCOPE, type ModelCatalog, type ServerFrame } from "@anyprojects/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
@@ -32,7 +37,11 @@ import {
   type DeviceTokenStore,
 } from "../src/remote/pairing.js";
 import { CommandQueue, normalizeClientCommand } from "../src/runtime/command-queue.js";
-import { ControlSocketServer, DesktopNotificationHub } from "../src/runtime/control-socket.js";
+import {
+  ControlSocketServer,
+  type ControlSocketTransport,
+  DesktopNotificationHub,
+} from "../src/runtime/control-socket.js";
 import {
   cliModels,
   codexModels,
@@ -40,6 +49,7 @@ import {
   withSessionModels,
 } from "../src/runtime/model-catalog.js";
 import { ensureWorkspace, evaluatePermissionPolicy } from "../src/runtime/session-manager.js";
+import { createCachedInstalledEnginesDetector } from "../src/server.js";
 import {
   cronMatches,
   getZonedMinuteParts,
@@ -1754,6 +1764,20 @@ describe("CodeRabbit & Round 2 edge-case regressions (git, concurrency, control-
 
     // Non-existent path returns null so callers fall back cleanly
     expect(await resolveGitPathsFast(join(base, "does-not-exist"))).toBeNull();
+
+    // .git file with internal newline in gitdir must return null (falling back to git rev-parse)
+    // instead of truncating to a decoy prefix repo
+    const nlBase = makeTempDir("anyprojects-cr-gitdir-nl-");
+    const decoyPrefixGitDir = join(nlBase, "repo");
+    const realNlGitDir = join(nlBase, "repo\nbackup");
+    const nlCheckout = join(nlBase, "checkout");
+    mkdirSync(join(decoyPrefixGitDir, "objects"), { recursive: true });
+    writeFileSync(join(decoyPrefixGitDir, "HEAD"), "ref: refs/heads/decoy\n");
+    execFileSync("git", ["init", "-b", "main", `--separate-git-dir=${realNlGitDir}`, nlCheckout]);
+    expect(await resolveGitPathsFast(nlCheckout)).toBeNull();
+    expect(await resolvePhysicalRepoLockKey(nlCheckout, "fallback")).toBe(
+      realpathSync(realNlGitDir),
+    );
   });
 
   it("inspectAndRevertDirtyWorktree rejects detached main checkout with newline-containing separate gitdir without discarding changes", async () => {
@@ -1891,10 +1915,11 @@ describe("CodeRabbit & Round 2 edge-case regressions (git, concurrency, control-
     expect(ghStarted).toEqual([100, 101, 102, 103]);
   });
 
-  it("ControlSocketServer enforces per-line 1 MiB limit across multi-line chunks and closes cleanly on send() encode error", async () => {
+  it("ControlSocketServer enforces per-line 1 MiB limit across multi-line chunks, preserves preceding valid lines before oversize close, and closes cleanly on send() encode error", async () => {
     const ctrlSock = join("/tmp", `perf-ctrl-cr-${process.pid}-${Date.now()}.sock`);
     const hub = new DesktopNotificationHub({ capacity: 10 });
     let returnUnserializable = false;
+    const drainCalls: string[] = [];
     const ctrl = new ControlSocketServer({
       controller: {
         getStatus: () => {
@@ -1914,7 +1939,21 @@ describe("CodeRabbit & Round 2 edge-case regressions (git, concurrency, control-
             activeWorkerCount: 0,
           };
         },
-        beginDrain: async () => ({}) as never,
+        beginDrain: async (opts) => {
+          drainCalls.push(opts.reason ?? "");
+          return {
+            phase: "draining",
+            pid: 1,
+            version: "0.1.0",
+            protocolVersion: 1,
+            startedAt: 1,
+            wsPort: 43120,
+            safeMode: false,
+            activeTurnCount: 0,
+            pendingPermissionCount: 0,
+            activeWorkerCount: 0,
+          };
+        },
         cancelDrain: async () => ({}) as never,
         forceInterruptAndDrain: async () => ({}) as never,
         requestShutdown: () => undefined,
@@ -1922,30 +1961,59 @@ describe("CodeRabbit & Round 2 edge-case regressions (git, concurrency, control-
       notifications: hub,
     });
 
+    const createFakeTransport = () => {
+      const emitter = new EventEmitter();
+      const written: string[] = [];
+      let destroyed = false;
+      let paused = false;
+      const transport: ControlSocketTransport & {
+        emitChunk(chunk: string): void;
+        readonly written: string[];
+        readonly isPaused: boolean;
+      } = {
+        get destroyed() {
+          return destroyed;
+        },
+        get writable() {
+          return !destroyed;
+        },
+        get isPaused() {
+          return paused;
+        },
+        written,
+        setEncoding() {
+          return transport;
+        },
+        on(event: "data" | "error" | "close", listener: (chunk: string) => void) {
+          emitter.on(event, listener);
+          return transport;
+        },
+        write(chunk: string) {
+          written.push(chunk);
+          return true;
+        },
+        pause() {
+          paused = true;
+          return transport;
+        },
+        destroy() {
+          if (!destroyed) {
+            destroyed = true;
+            emitter.emit("close");
+          }
+          return transport;
+        },
+        emitChunk(chunk: string) {
+          emitter.emit("data", chunk);
+        },
+      };
+      return transport;
+    };
+
     try {
       await ctrl.listen(ctrlSock);
 
-      // 1. Two valid ~600 KiB lines sent in ONE chunk (> 1 MiB combined) are both processed
-      const multiSock = connect(ctrlSock);
-      multiSock.setEncoding("utf8");
-      await new Promise<void>((res, rej) => {
-        multiSock.once("connect", res);
-        multiSock.once("error", rej);
-      });
-      const multiResponses: Array<{ id?: string; ok?: boolean }> = [];
-      let multiRem = "";
-      const bothDone = new Promise<void>((res) => {
-        multiSock.on("data", (d: string) => {
-          multiRem += d;
-          let nl = multiRem.indexOf("\n");
-          while (nl !== -1) {
-            multiResponses.push(JSON.parse(multiRem.slice(0, nl)) as { id?: string; ok?: boolean });
-            multiRem = multiRem.slice(nl + 1);
-            nl = multiRem.indexOf("\n");
-          }
-          if (multiResponses.length >= 2) res();
-        });
-      });
+      // 1. Two valid ~600 KiB lines delivered in ONE guaranteed single data chunk (> 1 MiB combined) are both processed
       const pad600k = "a".repeat(600 * 1024);
       const reqA = JSON.stringify({
         kind: "request",
@@ -1959,16 +2027,44 @@ describe("CodeRabbit & Round 2 edge-case regressions (git, concurrency, control-
         method: "status",
         params: { pad: pad600k },
       });
-      expect(Buffer.byteLength(`${reqA}\n${reqB}\n`, "utf8")).toBeGreaterThan(1024 * 1024);
-      multiSock.write(`${reqA}\n${reqB}\n`);
-      await bothDone;
+      const combinedChunk = `${reqA}\n${reqB}\n`;
+      expect(Buffer.byteLength(combinedChunk, "utf8")).toBeGreaterThan(1024 * 1024);
+      const multiTransport = createFakeTransport();
+      ctrl.attachTransport(multiTransport);
+      multiTransport.emitChunk(combinedChunk);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(multiTransport.destroyed).toBe(false);
+      const multiResponses = multiTransport.written.map(
+        (line) => JSON.parse(line.trim()) as { id?: string; ok?: boolean },
+      );
       expect(multiResponses.map((r) => [r.id, r.ok])).toEqual([
         ["multi-1", true],
         ["multi-2", true],
       ]);
-      multiSock.destroy();
+      multiTransport.destroy();
 
-      // 2. Exactly 1 MiB without newline + "x\n" in next chunk exceeds per-line 1 MiB limit and closes without responding
+      // 2. Exact 1 MiB boundary: connection stays OPEN at exactly 1 MiB, then closes on the next 1 byte
+      //    (tested deterministically for both incomplete-tail and newline-terminated oversize, plus real UDS)
+      const boundaryNoNl = createFakeTransport();
+      ctrl.attachTransport(boundaryNoNl);
+      boundaryNoNl.emitChunk("x".repeat(1024 * 1024));
+      await new Promise((r) => setTimeout(r, 10));
+      expect(boundaryNoNl.destroyed).toBe(false);
+      boundaryNoNl.emitChunk("y");
+      await new Promise((r) => setTimeout(r, 10));
+      expect(boundaryNoNl.destroyed).toBe(true);
+      expect(boundaryNoNl.written).toEqual([]);
+
+      const boundaryWithNl = createFakeTransport();
+      ctrl.attachTransport(boundaryWithNl);
+      boundaryWithNl.emitChunk("x".repeat(1024 * 1024));
+      await new Promise((r) => setTimeout(r, 10));
+      expect(boundaryWithNl.destroyed).toBe(false);
+      boundaryWithNl.emitChunk("y\n");
+      await new Promise((r) => setTimeout(r, 10));
+      expect(boundaryWithNl.destroyed).toBe(true);
+      expect(boundaryWithNl.written).toEqual([]);
+
       const overSock = connect(ctrlSock);
       overSock.setEncoding("utf8");
       await new Promise<void>((res, rej) => {
@@ -1976,13 +2072,67 @@ describe("CodeRabbit & Round 2 edge-case regressions (git, concurrency, control-
         overSock.once("error", rej);
       });
       const overReplies: string[] = [];
+      let overClosedYet = false;
       overSock.on("data", (d: string) => overReplies.push(d));
-      const overClosed = new Promise<void>((res) => overSock.once("close", () => res()));
+      const overClosed = new Promise<void>((res) =>
+        overSock.once("close", () => {
+          overClosedYet = true;
+          res();
+        }),
+      );
       overSock.write("x".repeat(1024 * 1024));
-      await new Promise((r) => setTimeout(r, 20));
+      await new Promise((r) => setTimeout(r, 30));
+      expect(overClosedYet).toBe(false);
+      expect(overSock.destroyed).toBe(false);
       overSock.write("y\n");
       await overClosed;
       expect(overReplies).toEqual([]);
+
+      // 2b. Preceding valid line in the SAME chunk as a trailing oversized line (newline-terminated or incomplete)
+      //     is still processed and receives its response BEFORE the session closes; later lines are ignored.
+      drainCalls.length = 0;
+      const drainReq1 = JSON.stringify({
+        kind: "request",
+        id: "drain-before-nl",
+        method: "drain.begin",
+        params: { reason: "before-nl" },
+      });
+      const ignoredAfter = JSON.stringify({
+        kind: "request",
+        id: "ignored-after",
+        method: "drain.begin",
+        params: { reason: "must-not-run" },
+      });
+      const oversizeAfterNl = createFakeTransport();
+      ctrl.attachTransport(oversizeAfterNl);
+      oversizeAfterNl.emitChunk(`${drainReq1}\n${"x".repeat(1024 * 1024 + 1)}\n${ignoredAfter}\n`);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(drainCalls).toEqual(["before-nl"]);
+      expect(oversizeAfterNl.written).toHaveLength(1);
+      expect(JSON.parse(oversizeAfterNl.written[0] ?? "{}")).toMatchObject({
+        id: "drain-before-nl",
+        ok: true,
+      });
+      expect(oversizeAfterNl.destroyed).toBe(true);
+
+      drainCalls.length = 0;
+      const drainReq2 = JSON.stringify({
+        kind: "request",
+        id: "drain-before-tail",
+        method: "drain.begin",
+        params: { reason: "before-tail" },
+      });
+      const oversizeTail = createFakeTransport();
+      ctrl.attachTransport(oversizeTail);
+      oversizeTail.emitChunk(`${drainReq2}\n${"x".repeat(1024 * 1024 + 1)}`);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(drainCalls).toEqual(["before-tail"]);
+      expect(oversizeTail.written).toHaveLength(1);
+      expect(JSON.parse(oversizeTail.written[0] ?? "{}")).toMatchObject({
+        id: "drain-before-tail",
+        ok: true,
+      });
+      expect(oversizeTail.destroyed).toBe(true);
 
       // 3. send() catches encodeControlSocketLine failures, closes connection, and never rejects handleLine
       returnUnserializable = true;
@@ -2038,14 +2188,53 @@ describe("CodeRabbit & Round 2 edge-case regressions (git, concurrency, control-
     }
   });
 
-  it("ArenaPreviewSession skips empty preview.png in favor of valid preview.webp while keeping HEAD separate from body reads", async () => {
+  it("ArenaPreviewSession skips empty preview.png in favor of valid preview.webp and skips file-body reads on HEAD", async () => {
+    const fetchPreview = (url: string, method: "GET" | "HEAD") => {
+      const { port, host } = new URL(url);
+      return new Promise<{
+        statusCode: number | undefined;
+        contentType: string | undefined;
+        body: Buffer;
+      }>((res, rej) => {
+        const req = httpRequest(
+          {
+            hostname: "127.0.0.1",
+            agent: false,
+            port,
+            path: "/",
+            method,
+            headers: { host },
+          },
+          (resp) => {
+            const chunks: Buffer[] = [];
+            resp.on("data", (chunk: Buffer) => chunks.push(chunk));
+            resp.on("end", () =>
+              res({
+                statusCode: resp.statusCode,
+                contentType: resp.headers["content-type"],
+                body: Buffer.concat(chunks),
+              }),
+            );
+          },
+        );
+        req.on("error", rej);
+        req.end();
+      });
+    };
+
     const temp = makeTempDir("anyprojects-cr-preview-");
     const wtDir = join(temp, "proj-1", "worker-a");
     mkdirSync(wtDir, { recursive: true });
     // Empty preview.png (0 bytes) should be skipped; valid preview.webp must be selected
     writeFileSync(join(wtDir, "preview.png"), Buffer.alloc(0));
+    const webpPath = join(wtDir, "preview.webp");
     const webpBytes = Buffer.from("RIFF\x1a\x00\x00\x00WEBPVP8 valid-body");
-    writeFileSync(join(wtDir, "preview.webp"), webpBytes);
+    writeFileSync(webpPath, webpBytes);
+
+    const sampleHandle = await openFileHandle(webpPath, "r");
+    const fileHandleProto = Object.getPrototypeOf(sampleHandle) as FileHandle;
+    await sampleHandle.close();
+    const readSpy = vi.spyOn(fileHandleProto, "read");
 
     const session = new ArenaPreviewSession("req-1", "arena-1", [
       { threadId: "worker-a", worktreePath: wtDir },
@@ -2053,21 +2242,72 @@ describe("CodeRabbit & Round 2 edge-case regressions (git, concurrency, control-
     try {
       const results = await session.start();
       expect(results).toHaveLength(1);
+      // Discovery must actually read candidate image body bytes before accepting
+      expect(readSpy.mock.calls.length).toBeGreaterThan(0);
+
       const first = results[0];
       expect(first?.kind).toBe("image");
       if (first?.kind === "image") {
         expect(first.entry).toBe("preview.webp");
-        const headRes = await fetch(first.url, { method: "HEAD" });
-        expect(headRes.status).toBe(200);
-        expect(headRes.headers.get("content-type")).toBe("image/webp");
-        expect((await headRes.arrayBuffer()).byteLength).toBe(0);
 
-        const getRes = await fetch(first.url);
-        expect(getRes.status).toBe(200);
-        expect(Buffer.from(await getRes.arrayBuffer())).toEqual(webpBytes);
+        readSpy.mockClear();
+        const headRes = await fetchPreview(first.url, "HEAD");
+        expect(headRes.statusCode).toBe(200);
+        expect(headRes.contentType).toBe("image/webp");
+        expect(headRes.body.byteLength).toBe(0);
+        // HEAD must not read file body bytes
+        expect(readSpy).toHaveBeenCalledTimes(0);
+
+        const getRes = await fetchPreview(first.url, "GET");
+        expect(getRes.statusCode).toBe(200);
+        expect(getRes.body).toEqual(webpBytes);
+        // GET must read file body bytes
+        expect(readSpy.mock.calls.length).toBeGreaterThan(0);
       }
     } finally {
+      readSpy.mockRestore();
       session.close();
+    }
+  });
+
+  it("createCachedInstalledEnginesDetector expires via monotonic performance.now() even if Date.now() moves backward and invalidates immediately on PATH change", () => {
+    const binA = makeTempDir("anyprojects-cr-engines-a-");
+    const binB = makeTempDir("anyprojects-cr-engines-b-");
+    const env: NodeJS.ProcessEnv = { PATH: binA };
+    const detect = createCachedInstalledEnginesDetector({
+      env,
+      engineSpecs: {
+        codex: { engine: "codex", command: "fake-codex-bin", args: [] },
+      },
+    });
+
+    let wallClock = 1_700_000_000_000;
+    let monoClock = 1_000;
+    const dateSpy = vi.spyOn(Date, "now").mockImplementation(() => wallClock);
+    const perfSpy = vi.spyOn(performance, "now").mockImplementation(() => monoClock);
+    try {
+      expect(detect().codex).toBe(false);
+
+      // Install fake binary into binA while cache is still fresh
+      const binPathA = join(binA, "fake-codex-bin");
+      writeFileSync(binPathA, "#!/bin/sh\nexit 0\n");
+      chmodSync(binPathA, 0o755);
+
+      // Within TTL on same PATH -> still returns cached false
+      monoClock += 5_000;
+      expect(detect().codex).toBe(false);
+
+      // System clock jumps backward 1 hour, while monotonic clock passes 10s TTL -> must re-detect true
+      wallClock -= 3_600_000;
+      monoClock += 6_000;
+      expect(detect().codex).toBe(true);
+
+      // Changing PATH invalidates cache immediately without advancing monotonic clock
+      env.PATH = binB;
+      expect(detect().codex).toBe(false);
+    } finally {
+      dateSpy.mockRestore();
+      perfSpy.mockRestore();
     }
   });
 
