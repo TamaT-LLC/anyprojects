@@ -25,6 +25,8 @@ const DEFAULT_POLL_LIMIT = 100;
 const SOCKET_FILE_MODE = 0o600;
 /** Drops a client whose single NDJSON line grows beyond this many bytes without a newline. */
 const MAX_LINE_BYTES = 1024 * 1024;
+/** Upper bound for `socket.destroySoon()` to flush responses to a slow peer before forced destroy. */
+const DEFAULT_GRACEFUL_CLOSE_TIMEOUT_MS = 5_000;
 
 export class ControlSocketMethodError extends Error {
   constructor(
@@ -191,6 +193,7 @@ export interface ControlSocketServerOptions {
   readonly controller: ControlSocketDaemonController;
   readonly notifications: DesktopNotificationHub;
   readonly platform?: NodeJS.Platform;
+  readonly gracefulCloseTimeoutMs?: number;
 }
 
 type MethodOutcome =
@@ -259,9 +262,10 @@ export class ControlSocketServer {
   private readonly controller: ControlSocketDaemonController;
   private readonly notifications: DesktopNotificationHub;
   private readonly platform: NodeJS.Platform;
+  private readonly gracefulCloseTimeoutMs: number;
   private readonly sessions = new Set<SessionState>();
   private readonly subscribedSessions = new Set<SessionState>();
-  private readonly transports = new Set<ControlSocketTransport>();
+  private readonly transports = new Map<ControlSocketTransport, () => void>();
   private unsubscribeNotifications: (() => void) | null = null;
   private server: Server | null = null;
   private sockPath: string | null = null;
@@ -270,6 +274,12 @@ export class ControlSocketServer {
     this.controller = options.controller;
     this.notifications = options.notifications;
     this.platform = options.platform ?? process.platform;
+    this.gracefulCloseTimeoutMs =
+      options.gracefulCloseTimeoutMs !== undefined &&
+      Number.isFinite(options.gracefulCloseTimeoutMs) &&
+      options.gracefulCloseTimeoutMs > 0
+        ? options.gracefulCloseTimeoutMs
+        : DEFAULT_GRACEFUL_CLOSE_TIMEOUT_MS;
   }
 
   createSession(write: (line: string) => void): ControlSocketSession {
@@ -391,7 +401,8 @@ export class ControlSocketServer {
     }
     this.sessions.clear();
     this.subscribedSessions.clear();
-    for (const transport of [...this.transports]) {
+    for (const [transport, cleanup] of [...this.transports]) {
+      cleanup();
       transport.destroy();
     }
     this.transports.clear();
@@ -416,7 +427,14 @@ export class ControlSocketServer {
   }
 
   attachTransport(socket: ControlSocketTransport): void {
-    this.transports.add(socket);
+    let gracefulCloseTimer: NodeJS.Timeout | null = null;
+    const clearGracefulCloseTimer = (): void => {
+      if (gracefulCloseTimer !== null) {
+        clearTimeout(gracefulCloseTimer);
+        gracefulCloseTimer = null;
+      }
+    };
+    this.transports.set(socket, clearGracefulCloseTimer);
     const { state, session } = this.openSession((line) => {
       if (!socket.destroyed && socket.writable) {
         socket.write(line);
@@ -425,9 +443,28 @@ export class ControlSocketServer {
     let gracefulClose = false;
     state.onClose(() => {
       if (gracefulClose && typeof socket.destroySoon === "function") {
-        socket.destroySoon();
+        try {
+          socket.destroySoon();
+        } catch {
+          clearGracefulCloseTimer();
+          this.transports.delete(socket);
+          socket.destroy();
+          return;
+        }
+        if (!socket.destroyed && this.transports.has(socket) && gracefulCloseTimer === null) {
+          gracefulCloseTimer = setTimeout(() => {
+            gracefulCloseTimer = null;
+            this.transports.delete(socket);
+            if (!socket.destroyed) {
+              socket.destroy();
+            }
+          }, this.gracefulCloseTimeoutMs);
+          gracefulCloseTimer.unref();
+        }
         return;
       }
+      clearGracefulCloseTimer();
+      this.transports.delete(socket);
       socket.destroy();
     });
     let buffer = "";
@@ -484,6 +521,7 @@ export class ControlSocketServer {
       }
     });
     socket.on("error", () => {
+      clearGracefulCloseTimer();
       this.transports.delete(socket);
       gracefulClose = false;
       session.close();
@@ -492,6 +530,7 @@ export class ControlSocketServer {
       }
     });
     socket.on("close", () => {
+      clearGracefulCloseTimer();
       this.transports.delete(socket);
       session.close();
     });

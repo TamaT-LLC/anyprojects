@@ -2237,6 +2237,144 @@ describe("CodeRabbit & Round 2 edge-case regressions (git, concurrency, control-
     }
   });
 
+  it("ControlSocketServer bounds destroySoon() with gracefulCloseTimeoutMs and clears the timer if close fires first", async () => {
+    vi.useFakeTimers();
+    const hub = new DesktopNotificationHub({ capacity: 10 });
+    const ctrl = new ControlSocketServer({
+      gracefulCloseTimeoutMs: 50,
+      controller: {
+        getStatus: () => ({
+          phase: "running",
+          pid: 1,
+          version: "0.1.0",
+          protocolVersion: 1,
+          startedAt: 1,
+          wsPort: 43120,
+          safeMode: false,
+          activeTurnCount: 0,
+          pendingPermissionCount: 0,
+          activeWorkerCount: 0,
+        }),
+        beginDrain: async () => ({}) as never,
+        cancelDrain: async () => ({}) as never,
+        forceInterruptAndDrain: async () => ({}) as never,
+        requestShutdown: () => undefined,
+      },
+      notifications: hub,
+    });
+
+    const createAsyncDrainingTransport = () => {
+      const emitter = new EventEmitter();
+      const written: string[] = [];
+      let destroyed = false;
+      let ending = false;
+      let destroyCalls = 0;
+      let destroySoonCalls = 0;
+      const transport: ControlSocketTransport & {
+        emitChunk(chunk: string): void;
+        emitClose(): void;
+        readonly written: string[];
+        readonly destroyCalls: number;
+        readonly destroySoonCalls: number;
+      } = {
+        get destroyed() {
+          return destroyed;
+        },
+        get writable() {
+          return !destroyed && !ending;
+        },
+        get destroyCalls() {
+          return destroyCalls;
+        },
+        get destroySoonCalls() {
+          return destroySoonCalls;
+        },
+        written,
+        setEncoding() {
+          return transport;
+        },
+        on(event: "data" | "error" | "close", listener: (chunk: string) => void) {
+          emitter.on(event, listener);
+          return transport;
+        },
+        write(chunk: string) {
+          written.push(chunk);
+          return true;
+        },
+        pause() {
+          return transport;
+        },
+        destroySoon() {
+          destroySoonCalls += 1;
+          ending = true;
+          // Simulates a peer that has not drained yet: stays open until peer drains or forced destroy
+          return transport;
+        },
+        destroy() {
+          destroyCalls += 1;
+          if (!destroyed) {
+            destroyed = true;
+            emitter.emit("close");
+          }
+          return transport;
+        },
+        emitChunk(chunk: string) {
+          emitter.emit("data", chunk);
+        },
+        emitClose() {
+          if (!destroyed) {
+            destroyed = true;
+            emitter.emit("close");
+          }
+        },
+      };
+      return transport;
+    };
+
+    try {
+      const statusReq = JSON.stringify({ kind: "request", id: "graceful-1", method: "status" });
+
+      // (a) Peer stops reading and never emits "close": destroy() fires once timeout expires
+      const stalled = createAsyncDrainingTransport();
+      ctrl.attachTransport(stalled);
+      stalled.emitChunk(`${statusReq}\n${"x".repeat(1024 * 1024 + 1)}\n`);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(stalled.written).toHaveLength(1);
+      expect(stalled.destroySoonCalls).toBe(1);
+      expect(stalled.destroyCalls).toBe(0);
+      expect(stalled.destroyed).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(49);
+      expect(stalled.destroyCalls).toBe(0);
+      expect(stalled.destroyed).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(stalled.destroyCalls).toBe(1);
+      expect(stalled.destroyed).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+
+      // (b) Peer drains and emits "close" before timeout: timer is cleared and destroy() is NOT called
+      const draining = createAsyncDrainingTransport();
+      ctrl.attachTransport(draining);
+      draining.emitChunk(`${statusReq}\n${"x".repeat(1024 * 1024 + 1)}\n`);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(draining.written).toHaveLength(1);
+      expect(draining.destroySoonCalls).toBe(1);
+      expect(draining.destroyCalls).toBe(0);
+      expect(vi.getTimerCount()).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(20);
+      draining.emitClose();
+      expect(vi.getTimerCount()).toBe(0);
+
+      await vi.advanceTimersByTimeAsync(100);
+      expect(draining.destroyCalls).toBe(0);
+    } finally {
+      await ctrl.close();
+      vi.useRealTimers();
+    }
+  });
+
   it("ArenaPreviewSession skips empty preview.png in favor of valid preview.webp and skips file-body reads on HEAD", async () => {
     const fetchPreview = (url: string, method: "GET" | "HEAD") => {
       const { port, host } = new URL(url);
