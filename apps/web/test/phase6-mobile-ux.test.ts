@@ -204,8 +204,10 @@ describe("Phase 6 Mobile Companion Web UX", () => {
       expect(client.requestDiff("th-1")).toBe(true);
       expect(store.state.diffLoading["th-1"]).toBe(true);
 
-      // Switch endpoint to LAN before rAF fires.
+      // Switch endpoint to LAN before rAF fires, omitting createSocket so options.createSocket stays active.
+      const socketCountBeforeSwitch = sockets.length;
       client.switchEndpoint({ url: "ws://192.168.1.50:43120/ws" });
+      expect(sockets.length).toBe(socketCountBeforeSwitch + 1);
 
       expect(first?.closed).toBe(true);
       // Pending rAF stream chunk must have been cancelled and cleared.
