@@ -7,6 +7,7 @@ import {
   type PermissionDecision,
   REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
   type RemoteScope,
+  type RepositoryDirectory,
   type RoutingPreset,
   type ServerFrame,
   type SharedContextEntryDocName,
@@ -126,6 +127,7 @@ function isServerFrame(value: unknown): value is ServerFrame {
   if (t === "stream" || t === "delta") {
     return true;
   }
+  if (t === "repositoryDirectory") return typeof obj.requestId === "string" && "directory" in value;
   if (t === "modelCatalog") {
     return (
       typeof obj.requestId === "string" && isModelCatalog((value as { catalog?: unknown }).catalog)
@@ -413,7 +415,22 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     const { engine } = request;
     request.resolve(catalog[engine] ? { [engine]: catalog[engine] } : {});
   }
-  function clearModels() {
+  const directoryRequests = new Map<string, (value: RepositoryDirectory | null) => void>();
+  function listDirectory(path: string): Promise<RepositoryDirectory | null> {
+    const requestId = ulid();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => finish(null), 8000);
+      function finish(value: RepositoryDirectory | null) {
+        clearTimeout(timer);
+        directoryRequests.delete(requestId);
+        resolve(value);
+      }
+      directoryRequests.set(requestId, finish);
+      if (!sendFrame({ t: "requestRepositoryDirectory", requestId, path })) finish(null);
+    });
+  }
+  function clearPendingQueries() {
+    for (const finish of directoryRequests.values()) finish(null);
     for (const id of catalogRequests.keys()) finishModels(id);
   }
 
@@ -533,7 +550,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     batch(() => {
       clearPendingStreams();
       setStatus(reconnectAttempt() > 0 ? "reconnecting" : "connecting");
-      clearModels();
+      clearPendingQueries();
       forgetPreview(false);
       latestDiffRequestIdByThread.clear();
       clearAllDiffTimers();
@@ -596,6 +613,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
           activeLiveThreads = [];
         }
       }
+      if (parsed.t === "repositoryDirectory") {
+        directoryRequests.get(parsed.requestId)?.(parsed.directory);
+        return;
+      }
       if (parsed.t === "modelCatalog") {
         finishModels(parsed.requestId, parsed.catalog);
         return;
@@ -633,7 +654,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       flushPendingStreams();
       socket = null;
       releaseChatCommands();
-      clearModels();
+      clearPendingQueries();
       forgetPreview(false);
       latestDiffRequestIdByThread.clear();
       clearAllDiffTimers();
@@ -712,7 +733,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     batch(() => {
       clearPendingStreams();
       setStatus("disconnected");
-      clearModels();
+      clearPendingQueries();
       forgetPreview(false);
       latestDiffRequestIdByThread.clear();
       clearAllDiffTimers();
@@ -763,6 +784,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
 
   function createProject(input: {
+    readonly additionalRootPaths?: readonly string[];
     readonly name: string;
     readonly rootPath?: string;
     readonly defaultBaseBranch?: string;
@@ -774,6 +796,9 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     const primaryThreadId = ulid();
     const payload: ClientCommandPayload = {
       type: "CreateProject",
+      ...(input.additionalRootPaths?.length
+        ? { additionalRootPaths: input.additionalRootPaths }
+        : {}),
       name: input.name,
       ...(repoId && input.rootPath ? { rootPath: input.rootPath, repoId } : {}),
       projectId,
@@ -1589,6 +1614,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     setLiveThreads,
     resubscribe,
     requestBody,
+    listDirectory,
     loadModels,
     requestDiff,
     canPreview,

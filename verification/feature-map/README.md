@@ -40,7 +40,7 @@ All harness interactions and manual checks use **ARIA roles, accessible names, l
 - **Circuit Breaker, Failover & Project Settings controls**: `section` `"Failover Suggestions"` (`button[data-failover-action="accept"]`, `button[data-failover-action="dismiss"]`), `section` `"Engine Circuit Breakers"`, `section` `"Project Settings"` (`checkbox` `"Auto-failover"`, `textbox` `"Worktree Setup Script"`)
 - **Worker creation form**: `button` `"New worker"` -> `textbox` placeholder `"Worker task title"` -> `button` `"Add"`
 - **Subscriptions and host controls** are grouped under settings. Use `[aria-label="Subscriptions Panel"]` and `[aria-label="Remote Access Panel"]`. Subscription deletion, device revocation and pausing new work each open a dialog with `button[data-confirm-action]`.
-- **プロジェクト作成** は **New project** で **Project name** を入力して **Create Project** を押す。**Local repository path (optional)** は空でもよい。
+- **プロジェクト作成** は **New project** で **Project name** を入力して **Create Project** を押す。**+ Add repository** から複数のフォルダを追加できる。追加は任意。
 - **接続先管理** は `section[aria-label="Repositories"]` の **Connect repository**、**Make primary**、**Disconnect** を使う。各行を `data-repository-id` と `data-repository-primary` で識別する。Worker 作成時は **Worker target**、Arena では **Comparison repository** を選ぶ。
 
 ### Default Harness Fixtures (`verification/bombadil/harness-server.mjs`)

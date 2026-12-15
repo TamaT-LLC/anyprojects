@@ -1,5 +1,7 @@
+import { readdir } from "node:fs/promises";
 import { createServer, type Server as HttpServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
+import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import {
   ALL_ENGINE_IDS,
@@ -13,6 +15,7 @@ import {
   isHidden,
   isSystemClientCommand,
   LOCAL_AUTH_CONTEXT,
+  MAX_INITIAL_REPOSITORIES,
   type ModelCatalog,
   type PairedDeviceRecord,
   type Project,
@@ -324,6 +327,15 @@ function isClientFrame(value: unknown): value is ClientFrame {
       obj.requestId.length <= 128 &&
       (obj.t === "releaseArenaPreview" ||
         (typeof obj.arenaId === "string" && obj.arenaId.length > 0 && obj.arenaId.length <= 128))
+    );
+  }
+  if (obj.t === "requestRepositoryDirectory") {
+    return (
+      typeof obj.requestId === "string" &&
+      obj.requestId.length <= 128 &&
+      "path" in value &&
+      typeof value.path === "string" &&
+      value.path.length <= 4096
     );
   }
   if (obj.t === "requestModelCatalog") {
@@ -1341,6 +1353,30 @@ export class WsGateway {
     }
   }
 
+  private async listDirectory(
+    client: ClientSubscriptionState,
+    parsed: Extract<ClientFrame, { t: "requestRepositoryDirectory" }>,
+  ) {
+    const path = resolve(homedir(), parsed.path);
+    const entries = await readdir(path, { withFileTypes: true }).catch(() => null);
+    if (!this.isClientStillAuthorized(client)) return;
+    this.sendFrame(client.ws, {
+      t: "repositoryDirectory",
+      requestId: parsed.requestId,
+      directory: entries
+        ? {
+            path,
+            parent: dirname(path) === path ? null : dirname(path),
+            isRepository: entries.some((entry) => entry.name === ".git"),
+            folders: entries
+              .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
+              .map(({ name }) => ({ name, path: resolve(path, name) }))
+              .sort((a, b) => a.name.localeCompare(b.name)),
+          }
+        : null,
+    });
+  }
+
   private handleClientRawMessage(client: ClientSubscriptionState, raw: WebSocket.RawData): void {
     const text =
       typeof raw === "string"
@@ -1397,6 +1433,10 @@ export class WsGateway {
     }
 
     switch (parsed.t) {
+      case "requestRepositoryDirectory": {
+        void this.listDirectory(client, parsed);
+        break;
+      }
       case "requestModelCatalog":
         void this.handleModelCatalog(client, parsed);
         break;
@@ -1723,6 +1763,19 @@ export class WsGateway {
       ) {
         throw new OrchestratorError("INVALID_STATE", "Restore this item before continuing.");
       }
+      const additionalRepositories: Awaited<ReturnType<typeof resolveRepositoryRoot>>[] = [];
+      if (payload.type === "CreateProject" && payload.additionalRootPaths !== undefined) {
+        const paths = payload.additionalRootPaths;
+        if (
+          !Array.isArray(paths) ||
+          paths.length >= MAX_INITIAL_REPOSITORIES ||
+          !paths.every((p) => typeof p === "string" && p.trim()) ||
+          (paths.length && !payload.rootPath?.trim())
+        )
+          throw new Error(
+            `Select a primary repository and up to ${MAX_INITIAL_REPOSITORIES - 1} additional repositories.`,
+          );
+      }
       let checkoutIdentity: string | undefined;
       if (
         (payload.type === "AttachRepository" ||
@@ -1742,6 +1795,24 @@ export class WsGateway {
         );
         payload = { ...payload, rootPath: checkout.rootPath };
         checkoutIdentity = checkout.checkoutIdentity;
+        if (payload.type === "CreateProject") {
+          const seen = new Set([checkout.rootPath]);
+          for (const path of payload.additionalRootPaths ?? []) {
+            try {
+              const extra = await resolveRepositoryRoot(
+                path,
+                payload.defaultBaseBranch?.trim() || "main",
+              );
+              if (seen.has(extra.rootPath)) throw new Error("This repository is already selected");
+              seen.add(extra.rootPath);
+              additionalRepositories.push(extra);
+            } catch (error) {
+              throw new Error(
+                `${path} — ${error instanceof Error ? error.message : "Invalid repository"}`,
+              );
+            }
+          }
+        }
       }
       // Ensure client is auto-subscribed to newly created project before delta fires
       if (payload.type === "CreateProject" && client.projectId === "" && payload.projectId) {
@@ -1793,6 +1864,7 @@ export class WsGateway {
           payload,
           undefined,
           checkoutIdentity,
+          additionalRepositories,
         );
       }
       this.sendFrame(client.ws, {
