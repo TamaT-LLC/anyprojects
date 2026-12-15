@@ -14,6 +14,9 @@ import {
   type E2eeServerHelloFrame,
   type EncryptedRouteHintEnvelope,
   type MobilePairingTicketQrPayload,
+  measurePairingQrByteLength,
+  normalizeCloudflaredPublicHostname,
+  PAIRING_QR_MAX_DATA_CODEWORDS,
   PAIRING_TICKET_TTL_MS,
   parseMobilePairingDeepLink,
   parseMobilePairingQrPayload,
@@ -152,6 +155,14 @@ describe("parseMobilePairingQrPayload", () => {
       },
       {
         ...SAMPLE_QR_PAYLOAD,
+        routes: [{ kind: "lan", wsUrl: "ws://[not-ipv6]:43121/ws", label: "bad-ipv6" }],
+      },
+      {
+        ...SAMPLE_QR_PAYLOAD,
+        routes: [{ kind: "lan", wsUrl: "ws://[1:2:3:4:5:6:7]:43121/ws", label: "short-ipv6" }],
+      },
+      {
+        ...SAMPLE_QR_PAYLOAD,
         routes: [{ kind: "lan", wsUrl: "ws:///ws", label: "empty-authority" }],
       },
     ];
@@ -164,6 +175,8 @@ describe("parseMobilePairingQrPayload", () => {
       ...SAMPLE_QR_PAYLOAD,
       routes: [
         { kind: "lan", wsUrl: "ws://[fd00::1]:43121/ws", label: "IPv6 LAN" },
+        { kind: "lan", wsUrl: "ws://[::1]:43121/ws", label: "Loopback IPv6" },
+        { kind: "lan", wsUrl: "ws://[::ffff:192.168.1.10]:43121/ws", label: "IPv4-mapped IPv6" },
         { kind: "tailscale", wsUrl: "wss://mac.tailnet.ts.net/ws", label: "Tailscale" },
         {
           kind: "cloudflared",
@@ -173,6 +186,27 @@ describe("parseMobilePairingQrPayload", () => {
       ],
     };
     expect(parseMobilePairingQrPayload(JSON.stringify(ipv6Payload))).toEqual(ipv6Payload);
+  });
+
+  it("validates Cloudflared hostnames and measures QR data codeword capacity including ECI overhead", () => {
+    expect(normalizeCloudflaredPublicHostname("mac.example.com")).toBe("mac.example.com");
+    expect(normalizeCloudflaredPublicHostname("https://MAC.example.com/")).toBe("mac.example.com");
+    expect(normalizeCloudflaredPublicHostname("ws.example.com:8443")).toBe("ws.example.com:8443");
+    expect(normalizeCloudflaredPublicHostname("mac.example.com/path")).toBeNull();
+    expect(normalizeCloudflaredPublicHostname("https://user@mac.example.com")).toBeNull();
+    expect(normalizeCloudflaredPublicHostname("mac.example.com:70000")).toBeNull();
+
+    const asciiBase: MobilePairingTicketQrPayload = {
+      ...SAMPLE_QR_PAYLOAD,
+      hostName: "abc",
+      suggestedDeviceName: "iPhone",
+      routes: [{ kind: "tailscale", wsUrl: "wss://mac.ts.net/ws", label: "Tailscale" }],
+    };
+    const utf8SameBytes: MobilePairingTicketQrPayload = { ...asciiBase, hostName: "あ" }; // 3 UTF-8 bytes + 12-bit ECI header => +1 codeword vs ASCII
+    expect(measurePairingQrByteLength(asciiBase)).toBeLessThan(PAIRING_QR_MAX_DATA_CODEWORDS);
+    expect(measurePairingQrByteLength(utf8SameBytes)).toBe(
+      measurePairingQrByteLength(asciiBase) + 1,
+    );
   });
 });
 

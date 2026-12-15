@@ -361,6 +361,23 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                           </button>
                         </div>
 
+                        <Show
+                          when={
+                            props.pushSettings?.enabled === true &&
+                            props.pushSettings?.osPermission &&
+                            props.pushSettings.osPermission !== "granted"
+                          }
+                        >
+                          <p
+                            role="status"
+                            data-push-os-permission={props.pushSettings?.osPermission}
+                            class="rounded-md border border-amber-500/40 bg-amber-950/40 px-2.5 py-1.5 text-[11px] text-amber-200"
+                          >
+                            Notifications are disabled in OS Settings. Enable notifications for
+                            AnyProjects in system settings to receive alerts.
+                          </p>
+                        </Show>
+
                         <div class="space-y-1">
                           <span class="block text-[11px] font-medium text-zinc-300">
                             Notification Privacy Mode

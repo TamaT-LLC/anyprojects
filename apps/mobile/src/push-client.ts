@@ -176,6 +176,7 @@ export class PushClient {
   private pushToken: string | null = null;
   private lastSyncedSignature: string | null = null;
   private readonly deepLinkListeners = new Set<(event: MobileDeepLinkEvent) => void>();
+  private readonly queuedDeepLinks: MobileDeepLinkEvent[] = [];
   private readonly listenerHandles: PluginListenerHandleLike[] = [];
   private started = false;
 
@@ -196,12 +197,22 @@ export class PushClient {
 
   onDeepLink(listener: (event: MobileDeepLinkEvent) => void): MobileUnsubscribe {
     this.deepLinkListeners.add(listener);
+    if (this.queuedDeepLinks.length > 0) {
+      const buffered = this.queuedDeepLinks.splice(0, this.queuedDeepLinks.length);
+      for (const event of buffered) {
+        listener(event);
+      }
+    }
     return () => {
       this.deepLinkListeners.delete(listener);
     };
   }
 
   private emitDeepLink(event: MobileDeepLinkEvent): void {
+    if (this.deepLinkListeners.size === 0) {
+      this.queuedDeepLinks.push(event);
+      return;
+    }
     for (const listener of this.deepLinkListeners) {
       listener(event);
     }
@@ -265,6 +276,21 @@ export class PushClient {
       } catch {
         // ignore listener removal errors
       }
+    }
+  }
+
+  async getPermissionState(): Promise<"granted" | "denied" | "prompt"> {
+    try {
+      const perms = await this.pushNotifications.checkPermissions();
+      if (perms.receive === "granted") {
+        return "granted";
+      }
+      if (perms.receive === "denied") {
+        return "denied";
+      }
+      return "prompt";
+    } catch {
+      return "prompt";
     }
   }
 

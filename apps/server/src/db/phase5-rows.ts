@@ -170,7 +170,7 @@ export function mapDeviceTokenRow(row: RawDeviceTokenRow): DeviceTokenRow {
     scope,
     tokenHash: row.token_hash,
     tokenPrefix: row.token_prefix,
-    ...(authMethod === "e2ee_key" ? { authMethod } : {}),
+    authMethod,
     ...(typeof row.public_key_spki === "string" && row.public_key_spki.length > 0
       ? { publicKeySpki: row.public_key_spki }
       : {}),

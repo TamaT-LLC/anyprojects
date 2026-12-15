@@ -12,6 +12,7 @@ import {
 const APNS_PRODUCTION_BASE_URL = "https://api.push.apple.com";
 const APNS_SANDBOX_BASE_URL = "https://api.sandbox.push.apple.com";
 const APNS_JWT_REFRESH_INTERVAL_SECONDS = 50 * 60;
+export const DEFAULT_APNS_TIMEOUT_MS = 10_000;
 
 export interface ApnsConfig {
   readonly teamId: string;
@@ -21,6 +22,7 @@ export interface ApnsConfig {
   readonly signingKey?: CryptoKey;
   readonly useSandbox?: boolean;
   readonly endpointBaseUrl?: string;
+  readonly requestTimeoutMs?: number;
   readonly fetch?: FetchLike;
   readonly now?: () => number;
 }
@@ -189,7 +191,37 @@ export function buildApnsPayload(request: PushDispatchRequest): ApnsPayload {
   return payload;
 }
 
-function createNodeHttp2ApnsFetch(): FetchLike {
+function createNodeHttp2ApnsFetch(requestTimeoutMs = DEFAULT_APNS_TIMEOUT_MS): FetchLike {
+  type Http2Module = typeof import("node:http2");
+  type ClientSession = import("node:http2").ClientHttp2Session;
+  const sessions = new Map<string, ClientSession>();
+
+  const dropSession = (origin: string, session: ClientSession) => {
+    if (sessions.get(origin) === session) {
+      sessions.delete(origin);
+    }
+  };
+
+  const getOrCreateSession = (http2: Http2Module, origin: string): ClientSession => {
+    const existing = sessions.get(origin);
+    if (existing && !existing.closed && !existing.destroyed) {
+      return existing;
+    }
+    const created = http2.connect(origin);
+    created.unref?.();
+    created.on("goaway", () => {
+      dropSession(origin, created);
+    });
+    created.on("close", () => {
+      dropSession(origin, created);
+    });
+    created.on("error", () => {
+      dropSession(origin, created);
+    });
+    sessions.set(origin, created);
+    return created;
+  };
+
   return async (input, init) => {
     const http2 = await import("node:http2");
     const url = new URL(
@@ -199,27 +231,68 @@ function createNodeHttp2ApnsFetch(): FetchLike {
     const bodyText = typeof init?.body === "string" ? init.body : "";
 
     return await new Promise<Response>((resolve, reject) => {
-      const client = http2.connect(url.origin);
+      const client = getOrCreateSession(http2, url.origin);
       let settled = false;
+      let streamRef: import("node:http2").ClientHttp2Stream | null = null;
+      let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
 
-      const cleanup = () => {
-        try {
-          client.close();
-        } catch {
-          client.destroy();
+      const clearTimersAndListeners = () => {
+        if (timeoutTimer !== null) {
+          clearTimeout(timeoutTimer);
+          timeoutTimer = null;
         }
+        init?.signal?.removeEventListener("abort", onAbort);
+        client.removeListener("error", onSessionError);
+        client.removeListener("close", onSessionClose);
       };
 
-      const fail = (err: unknown) => {
+      const fail = (err: unknown, destroySession = false) => {
         if (settled) {
           return;
         }
         settled = true;
-        cleanup();
+        clearTimersAndListeners();
+        try {
+          streamRef?.close();
+        } catch {
+          // ignore stream close error
+        }
+        if (destroySession) {
+          dropSession(url.origin, client);
+          try {
+            client.destroy();
+          } catch {
+            // ignore session destroy error
+          }
+        }
         reject(err instanceof Error ? err : new Error(String(err)));
       };
 
-      client.on("error", fail);
+      const onSessionError = (err: unknown) => {
+        fail(err, true);
+      };
+      const onSessionClose = () => {
+        fail(new Error("APNs HTTP/2 session closed before response completed"), false);
+      };
+      const onAbort = () => {
+        fail(init?.signal?.reason ?? new Error("APNs HTTP/2 request aborted"), false);
+      };
+
+      if (init?.signal?.aborted) {
+        fail(init.signal.reason ?? new Error("APNs HTTP/2 request aborted"), false);
+        return;
+      }
+
+      if (Number.isFinite(requestTimeoutMs) && requestTimeoutMs > 0) {
+        timeoutTimer = setTimeout(() => {
+          fail(new Error(`APNs HTTP/2 request timed out after ${requestTimeoutMs}ms`), true);
+        }, requestTimeoutMs);
+        timeoutTimer.unref?.();
+      }
+
+      client.on("error", onSessionError);
+      client.on("close", onSessionClose);
+      init?.signal?.addEventListener("abort", onAbort, { once: true });
 
       const h2Headers: Record<string, string> = {
         ":method": init?.method ?? "POST",
@@ -230,19 +303,10 @@ function createNodeHttp2ApnsFetch(): FetchLike {
       });
 
       const stream = client.request(h2Headers);
+      streamRef = stream;
       const chunks: Buffer[] = [];
       let status = 500;
       const responseHeaders = new Headers();
-
-      const onAbort = () => {
-        try {
-          stream.close();
-        } catch {
-          // ignore
-        }
-        fail(init?.signal?.reason ?? new Error("APNs HTTP/2 request aborted"));
-      };
-      init?.signal?.addEventListener("abort", onAbort, { once: true });
 
       stream.on("response", (headers) => {
         const rawStatus = headers[":status"];
@@ -266,17 +330,15 @@ function createNodeHttp2ApnsFetch(): FetchLike {
       });
 
       stream.on("error", (err) => {
-        init?.signal?.removeEventListener("abort", onAbort);
-        fail(err);
+        fail(err, false);
       });
 
       stream.on("end", () => {
-        init?.signal?.removeEventListener("abort", onAbort);
         if (settled) {
           return;
         }
         settled = true;
-        cleanup();
+        clearTimersAndListeners();
         const bodyBytes = chunks.length > 0 ? Buffer.concat(chunks) : undefined;
         resolve(new Response(bodyBytes, { status, headers: responseHeaders }));
       });
@@ -286,15 +348,15 @@ function createNodeHttp2ApnsFetch(): FetchLike {
   };
 }
 
-function resolveDefaultApnsFetch(): FetchLike {
+function resolveDefaultApnsFetch(requestTimeoutMs?: number): FetchLike {
   if (typeof process !== "undefined" && typeof process.versions?.node === "string") {
-    return createNodeHttp2ApnsFetch();
+    return createNodeHttp2ApnsFetch(requestTimeoutMs);
   }
   return globalThis.fetch;
 }
 
 export function createApnsClient(config: ApnsConfig): ApnsClient {
-  const fetchImpl: FetchLike = config.fetch ?? resolveDefaultApnsFetch();
+  const fetchImpl: FetchLike = config.fetch ?? resolveDefaultApnsFetch(config.requestTimeoutMs);
   const now = config.now ?? (() => Date.now());
   const baseUrl = (
     config.endpointBaseUrl ?? (config.useSandbox ? APNS_SANDBOX_BASE_URL : APNS_PRODUCTION_BASE_URL)

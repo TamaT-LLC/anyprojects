@@ -9,13 +9,23 @@ import {
   type IssuedDeviceToken,
   isPairedDeviceActive,
   type MobilePairingTicketQrPayload,
+  normalizeCloudflaredPublicHostname,
   type PairedDeviceRecord,
   type RemoteAuthContext,
   type RemoteScope,
   type RemoteSleepPolicy,
   type TailscaleStatus,
 } from "@anyprojects/contracts";
-import { createEffect, createMemo, createSignal, For, on, Show } from "solid-js";
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  on,
+  onCleanup,
+  Show,
+  untrack,
+} from "solid-js";
 import { renderQrSvg } from "../qr-svg.js";
 import { formatConnectionModeLabel, PAIRING_TOKEN_QUERY_PARAM } from "../remote-auth.js";
 import { ConfirmAction } from "./ConfirmationDialog.js";
@@ -239,17 +249,18 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
   const [mobileScope, setMobileScope] = createSignal<RemoteScope>(DEFAULT_REMOTE_SCOPE);
   const [tunnelModeKind, setTunnelModeKind] = createSignal<"quick" | "named">("quick");
   const [namedAuthKind, setNamedAuthKind] = createSignal<"token" | "name">("token");
-  const [namedTunnelCredential, setNamedTunnelCredential] = createSignal("");
+  const [namedTunnelToken, setNamedTunnelToken] = createSignal("");
+  const [namedTunnelName, setNamedTunnelName] = createSignal("");
   const [namedPublicHostname, setNamedPublicHostname] = createSignal("");
+  const [pairingBaseNowMs, setPairingBaseNowMs] = createSignal(untrack(() => props.nowMs));
+  const [pairingElapsedMs, setPairingElapsedMs] = createSignal(0);
 
   const modeLabel = createMemo(() => formatConnectionModeLabel(props.authContext));
   const isLocal = createMemo(() => props.authContext.mode === "local");
   const serveActive = createMemo(() => props.tailscaleStatus?.serveActive === true);
   const companion = createMemo(() => resolveCompanionTransportDefaults(props.companionStatus));
-  const tailscaleRouteActive = createMemo(
-    () =>
-      companion().tailscaleEnabled ||
-      companion().activeRoutes.some((route) => route.kind === "tailscale"),
+  const tailscaleRoutePublished = createMemo(() =>
+    companion().activeRoutes.some((route) => route.kind === "tailscale"),
   );
   const canConfigureCompanion = createMemo(
     () => props.canConfigureCompanion ?? props.canConfigureTailscale,
@@ -280,11 +291,53 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
       setTunnelModeKind(mode.kind);
       if (mode.kind === "named") {
         setNamedAuthKind(mode.auth.kind);
-        setNamedTunnelCredential(mode.auth.kind === "token" ? mode.auth.token : mode.auth.name);
+        if (mode.auth.kind === "token") {
+          setNamedTunnelToken(mode.auth.token);
+        } else {
+          setNamedTunnelName(mode.auth.name);
+        }
         setNamedPublicHostname(mode.publicHostname);
       }
     }),
   );
+
+  createEffect(() => {
+    const ticket = props.issuedPairingTicket;
+    if (!ticket) {
+      setPairingElapsedMs(0);
+      return;
+    }
+    const baseNow = untrack(() => props.nowMs);
+    const startWallMs = Date.now();
+    setPairingBaseNowMs(baseNow);
+    setPairingElapsedMs(0);
+    let cancelled = false;
+    const cleanupController = new AbortController();
+    const scheduleTick = () => {
+      if (cancelled || typeof AbortSignal.timeout !== "function") {
+        return;
+      }
+      const timerSignal = AbortSignal.timeout(1_000);
+      timerSignal.addEventListener(
+        "abort",
+        () => {
+          if (cancelled || cleanupController.signal.aborted) {
+            return;
+          }
+          setPairingElapsedMs(Math.max(0, Date.now() - startWallMs));
+          scheduleTick();
+        },
+        { once: true, signal: cleanupController.signal },
+      );
+    };
+    scheduleTick();
+    onCleanup(() => {
+      cancelled = true;
+      cleanupController.abort();
+    });
+  });
+
+  const pairingNowMs = createMemo(() => pairingBaseNowMs() + pairingElapsedMs());
 
   const sortedDevices = createMemo(() => sortPairedDevices(props.pairedDevices, props.nowMs));
   const activeDeviceCount = createMemo(
@@ -323,9 +376,16 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
   const canSubmitPairing = createMemo(
     () => props.isConnected && props.canIssueDeviceToken && deviceName().trim().length > 0,
   );
-  const namedConfigValid = createMemo(
-    () => namedTunnelCredential().trim().length > 0 && namedPublicHostname().trim().length > 0,
-  );
+  const namedConfigValid = createMemo(() => {
+    if (normalizeCloudflaredPublicHostname(namedPublicHostname()) === null) {
+      return false;
+    }
+    if (namedAuthKind() === "token") {
+      return namedTunnelToken().trim().length > 0;
+    }
+    const name = namedTunnelName().trim();
+    return name.length > 0 && !name.startsWith("-") && !/\s/.test(name);
+  });
   const canToggleCloudflareOn = createMemo(
     () => tunnelModeKind() === "quick" || namedConfigValid(),
   );
@@ -369,16 +429,23 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
     if (tunnelModeKind() === "named" && !namedConfigValid()) {
       return;
     }
-    const credential = namedTunnelCredential().trim();
+    const existingMode = props.companionStatus?.cloudflaredMode;
+    const preservedTunnelPort =
+      existingMode?.kind === "named" && existingMode.tunnelPort !== undefined
+        ? existingMode.tunnelPort
+        : undefined;
+    const normalizedHostname =
+      normalizeCloudflaredPublicHostname(namedPublicHostname()) ?? namedPublicHostname().trim();
     const mode: CloudflaredMode =
       tunnelModeKind() === "named"
         ? {
             kind: "named",
             auth:
               namedAuthKind() === "token"
-                ? { kind: "token", token: credential }
-                : { kind: "name", name: credential },
-            publicHostname: namedPublicHostname().trim(),
+                ? { kind: "token", token: namedTunnelToken().trim() }
+                : { kind: "name", name: namedTunnelName().trim() },
+            publicHostname: normalizedHostname,
+            ...(preservedTunnelPort !== undefined ? { tunnelPort: preservedTunnelPort } : {}),
           }
         : { kind: "quick" };
     props.onConfigureCompanionTransports?.({
@@ -490,12 +557,18 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
               <span
                 data-route-tailscale-enabled={companion().tailscaleEnabled ? "true" : "false"}
                 class={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] ${
-                  tailscaleRouteActive()
+                  tailscaleRoutePublished()
                     ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
-                    : "border-zinc-700 bg-zinc-800 text-zinc-400"
+                    : companion().tailscaleEnabled
+                      ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
+                      : "border-zinc-700 bg-zinc-800 text-zinc-400"
                 }`}
               >
-                {tailscaleRouteActive() ? "Active" : "Off"}
+                {tailscaleRoutePublished()
+                  ? "Active"
+                  : companion().tailscaleEnabled
+                    ? "Unavailable"
+                    : "Off"}
               </span>
             </div>
             <p class="text-[10.5px] text-zinc-400">Private tailnet access away from home.</p>
@@ -642,8 +715,14 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                     ? "Cloudflare tunnel token"
                     : "Cloudflare local tunnel name (e.g. office)"
                 }
-                value={namedTunnelCredential()}
-                onInput={(ev) => setNamedTunnelCredential(ev.currentTarget.value)}
+                value={namedAuthKind() === "token" ? namedTunnelToken() : namedTunnelName()}
+                onInput={(ev) => {
+                  if (namedAuthKind() === "token") {
+                    setNamedTunnelToken(ev.currentTarget.value);
+                  } else {
+                    setNamedTunnelName(ev.currentTarget.value);
+                  }
+                }}
                 class={fieldClass}
               />
               <input
@@ -783,7 +862,7 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                 <div class="flex items-center justify-between text-[10.5px]">
                   <span class="font-medium text-sky-200">{qrData().ticket.hostName}</span>
                   <span class="font-mono text-zinc-400">
-                    {formatPairingExpiryText(qrData().ticket.expiresAt, props.nowMs)}
+                    {formatPairingExpiryText(qrData().ticket.expiresAt, pairingNowMs())}
                   </span>
                 </div>
                 <Show

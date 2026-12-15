@@ -59,6 +59,7 @@ export interface MobilePushSettings {
   readonly quietHoursEnabled?: boolean | undefined;
   readonly quietHoursStart?: string | undefined;
   readonly quietHoursEnd?: string | undefined;
+  readonly osPermission?: "granted" | "denied" | "prompt" | undefined;
 }
 
 export type MobilePushSettingsPatch = Partial<MobilePushSettings>;

@@ -231,4 +231,43 @@ describe("push-client", () => {
 
     await client.stop();
   });
+
+  it("buffers startup deep-link navigation events until the first onDeepLink listener attaches", async () => {
+    const secureStorage = createInMemorySecureStorageFallback();
+    const vault = new HostVault({ secureStorage });
+    const routeManager = new RouteManager({
+      vault,
+      zeroconf: {},
+      network: {
+        getStatus: async () => ({ connected: true, connectionType: "wifi" }),
+        addListener: () => ({ remove() {} }),
+      },
+      app: {
+        addListener: () => ({ remove() {} }),
+      },
+    });
+    const client = new PushClient({
+      pushNotifications: {
+        checkPermissions: async () => ({ receive: "prompt" }),
+        requestPermissions: async () => ({ receive: "denied" }),
+        register: async () => undefined,
+        addListener: () => ({ remove() {} }),
+      },
+      app: {
+        addListener: () => ({ remove() {} }),
+        getLaunchUrl: async () => ({ url: "anyprojects://open?projectId=p1&threadId=t1" }),
+      },
+      vault,
+      routeManager,
+      platform: "ios",
+      sendClientFrame: () => false,
+      onPairingDeepLink: () => undefined,
+    });
+    await client.start();
+    const received: string[] = [];
+    const unsub = client.onDeepLink((ev) => received.push(ev.url));
+    expect(received).toEqual(["anyprojects://open?projectId=p1&threadId=t1"]);
+    unsub();
+    await client.stop();
+  });
 });

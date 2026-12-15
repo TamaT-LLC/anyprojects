@@ -592,4 +592,99 @@ describe("Phase 6 Mobile Companion Web UX", () => {
       ),
     ).toEqual({ kind: "thread", projectId: "new-proj", threadId: "th-9" });
   });
+
+  it("rejects string qrPayload, skips stale store fallback on resetSubscription, and clears pairing ticket on reconnect after disconnect", () => {
+    const sockets: MockWebSocket[] = [];
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const client = createWorkspaceWsClient({
+      store,
+      url: "wss://host-a.ts.net/ws",
+      createSocket: (url) => {
+        const ws = new MockWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      autoConnect: true,
+    });
+
+    try {
+      const s1 = sockets[0];
+      s1?.simulateOpen();
+      s1?.simulateMessage({
+        t: "snapshot",
+        epoch: "ep-a",
+        seq: 12,
+        state: {
+          projectId: CHAT_SCOPE,
+          projects: {},
+          repositories: {},
+          threads: {},
+          turns: {},
+          permissions: {},
+          timeline: { "th-a": [] },
+          items: {},
+        },
+      });
+      store.selectThread("th-a");
+      expect(store.state.selectedThreadId).toBe("th-a");
+
+      // String qrPayload must be rejected by isServerFrame without crashing store
+      s1?.simulateMessage({
+        t: "mobile.pairingTicketIssued",
+        commandId: "cmd-str",
+        qrPayload: JSON.stringify({
+          v: 1,
+          hostId: "h1",
+          hostName: "H1",
+          hostPubKey: "pub",
+          ticketId: "tkt1",
+          ticketSecret: "sec1",
+          expiresAt: Date.now() + 60_000,
+          suggestedDeviceName: "iPhone",
+          scope: "supervisor",
+          routes: [],
+        }),
+      } as unknown as Parameters<MockWebSocket["simulateMessage"]>[0]);
+      expect(store.state.issuedPairingTicket).toBeNull();
+
+      // Valid object qrPayload populates ticket, survives same-connection snapshot, clears on reconnect
+      s1?.simulateMessage({
+        t: "mobile.pairingTicketIssued",
+        commandId: "cmd-obj",
+        qrPayload: {
+          v: 1,
+          hostId: "h1",
+          hostName: "H1",
+          hostPubKey: "pub",
+          ticketId: "tkt2",
+          ticketSecret: "sec2",
+          expiresAt: Date.now() + 60_000,
+          suggestedDeviceName: "iPhone",
+          scope: "supervisor",
+          routes: [{ kind: "lan", wsUrl: "ws://192.168.1.10:43121/ws", label: "LAN" }],
+        },
+      });
+      expect(store.state.issuedPairingTicket?.ticketId).toBe("tkt2");
+
+      // Reconnect after disconnect clears potentially stale QR ticket even on same epoch
+      s1?.simulateClose();
+      client.reconnectNow();
+      const s2 = sockets[1];
+      s2?.simulateOpen();
+      expect(store.state.issuedPairingTicket).toBeNull();
+
+      // switchEndpoint({ resetSubscription: true }) skips old store selectedThreadId / epoch / lastSeq
+      client.switchEndpoint({ url: "wss://host-b.ts.net/ws", resetSubscription: true });
+      const s3 = sockets[2];
+      s3?.simulateOpen();
+      const subFrame = s3?.sent.find((f) => f.t === "subscribe");
+      expect(subFrame).toEqual({
+        t: "subscribe",
+        projectId: CHAT_SCOPE,
+        liveThreads: [],
+      });
+    } finally {
+      client.dispose();
+    }
+  });
 });

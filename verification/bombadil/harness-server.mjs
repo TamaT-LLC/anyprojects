@@ -677,6 +677,22 @@ function createInitialState(origin) {
     activeRoutes: [],
   };
 
+  function toPublicCompanionStatus(status) {
+    if (
+      status?.cloudflaredMode?.kind === "named" &&
+      status.cloudflaredMode.auth?.kind === "token"
+    ) {
+      return {
+        ...status,
+        cloudflaredMode: {
+          ...status.cloudflaredMode,
+          auth: { kind: "token", token: "" },
+        },
+      };
+    }
+    return status;
+  }
+
   const daemonStatus = {
     phase: "running",
     pid: 4242,
@@ -699,7 +715,8 @@ function createInitialState(origin) {
     deviceTokens: { [DEFAULT_FIXTURE.seedSupervisorToken]: seedDevice.id },
     pushSubscriptions: {},
     tailscaleStatus,
-    companionStatus,
+    companionConfig: companionStatus,
+    companionStatus: toPublicCompanionStatus(companionStatus),
     daemonStatus,
     projects: { [project.id]: project },
     repositories: { [repository.id]: repository },
@@ -1153,7 +1170,7 @@ export async function startHarnessServer(options = {}) {
         subscriptions: projectSubscriptions,
         ...(authContext.mode === "local" ? { pairedDevices: state.pairedDevices } : {}),
         tailscaleStatus: state.tailscaleStatus,
-        companionStatus: state.companionStatus,
+        ...(authContext.mode === "local" ? { companionStatus: state.companionStatus } : {}),
         daemonStatus: snapshotDaemonStatus,
         authContext,
       },
@@ -3668,11 +3685,26 @@ export async function startHarnessServer(options = {}) {
       }
 
       case "IssueMobilePairingTicket": {
+        const MAX_PAIRING_TTL_MS = 5 * 60 * 1000;
         const scope = VALID_REMOTE_SCOPES.has(payload.scope) ? payload.scope : "supervisor";
-        const ttlMs =
-          typeof payload.ttlMs === "number" && Number.isFinite(payload.ttlMs) && payload.ttlMs > 0
-            ? payload.ttlMs
-            : 5 * 60 * 1000;
+        let ttlMs = MAX_PAIRING_TTL_MS;
+        if (payload.ttlMs !== undefined) {
+          if (
+            typeof payload.ttlMs !== "number" ||
+            !Number.isFinite(payload.ttlMs) ||
+            payload.ttlMs <= 0 ||
+            payload.ttlMs > MAX_PAIRING_TTL_MS
+          ) {
+            safeSend(ws, {
+              t: "command.error",
+              commandId,
+              code: "INVALID_STATE",
+              message: `ttlMs must be a positive finite number no greater than ${MAX_PAIRING_TTL_MS}`,
+            });
+            return;
+          }
+          ttlMs = payload.ttlMs;
+        }
         const suggestedDeviceName =
           typeof payload.suggestedDeviceName === "string" && payload.suggestedDeviceName.trim()
             ? payload.suggestedDeviceName.trim()
@@ -3700,7 +3732,7 @@ export async function startHarnessServer(options = {}) {
       }
 
       case "ConfigureCompanionTransports": {
-        const prev = state.companionStatus;
+        const prev = state.companionConfig;
         const lanEnabled =
           typeof payload.lanEnabled === "boolean" ? payload.lanEnabled : prev.lanEnabled;
         const tailscaleEnabled =
@@ -3780,12 +3812,30 @@ export async function startHarnessServer(options = {}) {
           caffeinateActive: anyRemote && sleepPolicy !== "off",
           activeRoutes,
         };
-        state.companionStatus = nextCompanion;
+        state.companionConfig = nextCompanion;
+        const publicCompanion =
+          nextCompanion.cloudflaredMode?.kind === "named" &&
+          nextCompanion.cloudflaredMode.auth?.kind === "token"
+            ? {
+                ...nextCompanion,
+                cloudflaredMode: {
+                  ...nextCompanion.cloudflaredMode,
+                  auth: { kind: "token", token: "" },
+                },
+              }
+            : nextCompanion;
+        state.companionStatus = publicCompanion;
         counters.companion_transports_configured += 1;
         safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
         broadcastSystemEvent({
           type: "CompanionTransportStatusUpdated",
-          status: nextCompanion,
+          status: publicCompanion,
+          at: now,
+        });
+        broadcastSystemEvent({
+          type: "CompanionRoutesUpdated",
+          hostId: publicCompanion.hostId,
+          routes: publicCompanion.activeRoutes,
           at: now,
         });
         broadcastSystemEvent({

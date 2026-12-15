@@ -5,6 +5,7 @@ import {
   type CompanionTransportStatus,
   DEFAULT_E2EE_LAN_PORT,
   DEFAULT_E2EE_TUNNEL_PORT,
+  normalizeCloudflaredPublicHostname,
   type RemoteSleepPolicy,
   type TailscaleStatus,
 } from "@anyprojects/contracts";
@@ -16,7 +17,7 @@ import type { CloudflaredService } from "./cloudflared.js";
 import type { HostIdentity } from "./e2ee-crypto.js";
 import type { E2eeCompanionGateway } from "./e2ee-gateway.js";
 import type { MdnsAdvertiser } from "./mdns.js";
-import type { TailscaleService } from "./tailscale.js";
+import { COMPANION_TAILSCALE_HTTPS_PORT, type TailscaleService } from "./tailscale.js";
 
 export interface ConfigureCompanionTransportsInput {
   readonly lanEnabled?: boolean;
@@ -62,6 +63,43 @@ export function detectLocalLanIpv4Address(): string | null {
   return null;
 }
 
+function validateAndNormalizeCloudflaredMode(mode: CloudflaredMode): CloudflaredMode {
+  if (mode.kind !== "named") {
+    return mode;
+  }
+  const normalizedHost = normalizeCloudflaredPublicHostname(mode.publicHostname);
+  if (!normalizedHost) {
+    throw new Error(`Invalid cloudflared publicHostname: ${mode.publicHostname}`);
+  }
+  if (mode.tunnelPort !== undefined) {
+    if (!Number.isInteger(mode.tunnelPort) || mode.tunnelPort <= 0 || mode.tunnelPort > 65_535) {
+      throw new Error(`Invalid cloudflared tunnelPort: ${mode.tunnelPort}`);
+    }
+  }
+  if (mode.auth.kind === "token") {
+    const token = mode.auth.token.trim();
+    if (token.length === 0) {
+      throw new Error("cloudflared named tunnel token must not be empty");
+    }
+    return {
+      kind: "named",
+      auth: { kind: "token", token },
+      publicHostname: normalizedHost,
+      ...(mode.tunnelPort !== undefined ? { tunnelPort: mode.tunnelPort } : {}),
+    };
+  }
+  const name = mode.auth.name.trim();
+  if (name.length === 0 || name.startsWith("-") || /\s/.test(name)) {
+    throw new Error("cloudflared named tunnel name is invalid");
+  }
+  return {
+    kind: "named",
+    auth: { kind: "name", name },
+    publicHostname: normalizedHost,
+    ...(mode.tunnelPort !== undefined ? { tunnelPort: mode.tunnelPort } : {}),
+  };
+}
+
 function routesEqual(
   a: readonly CompanionRouteEndpoint[],
   b: readonly CompanionRouteEndpoint[],
@@ -101,6 +139,8 @@ export class CompanionTransportManager {
   private lastCaffeinateActive = false;
   private lanError: string | undefined;
   private tunnelError: string | undefined;
+  private tailscaleCompanionActive = false;
+  private tailscaleCompanionPort: number | null = null;
   private queue: Promise<unknown> = Promise.resolve();
   private closed = false;
 
@@ -120,7 +160,7 @@ export class CompanionTransportManager {
 
     this.unsubscribeCloudflared = options.cloudflared.onRouteChange(() => {
       if (!this.closed) {
-        this.emitChanges();
+        this.emitChanges(true);
       }
     });
     this.unsubscribeMdns = options.mdns.onStatusChange(() => {
@@ -153,11 +193,17 @@ export class CompanionTransportManager {
         throw new Error("Companion transport manager is closed");
       }
       const prev = this.settings;
+      const candidateEnabled = input.cloudflaredEnabled ?? prev.cloudflaredEnabled;
+      const rawMode = input.cloudflaredMode ?? prev.cloudflaredMode;
+      const validatedMode =
+        rawMode.kind === "named" && (candidateEnabled || input.cloudflaredMode?.kind === "named")
+          ? validateAndNormalizeCloudflaredMode(rawMode)
+          : rawMode;
       const next: CompanionSettingsRecord = {
         lanEnabled: input.lanEnabled ?? prev.lanEnabled,
         tailscaleEnabled: input.tailscaleEnabled ?? prev.tailscaleEnabled,
-        cloudflaredEnabled: input.cloudflaredEnabled ?? prev.cloudflaredEnabled,
-        cloudflaredMode: input.cloudflaredMode ?? prev.cloudflaredMode,
+        cloudflaredEnabled: candidateEnabled,
+        cloudflaredMode: validatedMode,
         sleepPolicy: input.sleepPolicy ?? prev.sleepPolicy,
         updatedAt: this.now(),
       };
@@ -200,10 +246,16 @@ export class CompanionTransportManager {
       }
     }
     const tsStatus = this.options.getCachedTailscaleStatus();
-    if (this.settings.tailscaleEnabled && tsStatus?.serveActive && tsStatus.dnsName) {
+    if (
+      this.settings.tailscaleEnabled &&
+      this.options.e2eeGateway.getTunnelPort() !== null &&
+      this.tailscaleCompanionActive &&
+      tsStatus?.running &&
+      tsStatus.dnsName
+    ) {
       routes.push({
         kind: "tailscale",
-        wsUrl: `wss://${tsStatus.dnsName}/ws`,
+        wsUrl: `wss://${tsStatus.dnsName}:${COMPANION_TAILSCALE_HTTPS_PORT}/ws`,
         label: "Tailscale",
       });
     }
@@ -251,6 +303,7 @@ export class CompanionTransportManager {
     this.closed = true;
     this.unsubscribeCloudflared();
     this.unsubscribeMdns();
+    this.options.mdns.cancelPendingRegistrationNow?.();
     await this.enqueue(async () => {
       await Promise.all([
         this.options.cloudflared.stop().catch(() => undefined),
@@ -296,8 +349,12 @@ export class CompanionTransportManager {
 
   private async applySettings(
     settings: CompanionSettingsRecord,
-    updateTailscale: boolean,
+    forceTailscaleSync: boolean,
   ): Promise<void> {
+    if (this.closed) {
+      return;
+    }
+    const prevTunnelPort = this.options.e2eeGateway.getTunnelPort();
     const tunnelListenerEnabled = settings.cloudflaredEnabled || settings.tailscaleEnabled;
     const desiredTunnelPort =
       settings.cloudflaredEnabled && settings.cloudflaredMode.kind === "named"
@@ -314,6 +371,10 @@ export class CompanionTransportManager {
       this.tunnelError = errorMessage(err);
     }
 
+    if (this.closed) {
+      return;
+    }
+
     try {
       await this.options.e2eeGateway.reconfigure({
         lanEnabled: settings.lanEnabled,
@@ -324,11 +385,19 @@ export class CompanionTransportManager {
       this.lanError = errorMessage(err);
     }
 
+    if (this.closed) {
+      return;
+    }
+
     const lanPort = this.options.e2eeGateway.getLanPort();
     if (settings.lanEnabled && lanPort !== null) {
       await this.options.mdns.start(lanPort, this.options.hostIdentity.hostId);
     } else {
       await this.options.mdns.stop();
+    }
+
+    if (this.closed) {
+      return;
     }
 
     const tunnelPort = this.options.e2eeGateway.getTunnelPort();
@@ -342,15 +411,63 @@ export class CompanionTransportManager {
       await this.options.cloudflared.stop();
     }
 
-    if (updateTailscale && tunnelPort !== null) {
-      const tsStatus = await this.options.tailscale.configureServe(
-        settings.tailscaleEnabled,
-        tunnelPort,
+    if (this.closed) {
+      return;
+    }
+
+    const mergeTailscaleResultStatus = (result: {
+      readonly status: TailscaleStatus;
+      readonly error?: string;
+    }): TailscaleStatus =>
+      result.error !== undefined && result.status.error === undefined
+        ? { ...result.status, error: result.error }
+        : result.status;
+
+    if (settings.tailscaleEnabled) {
+      if (tunnelPort === null) {
+        if (this.tailscaleCompanionActive) {
+          const result = await this.options.tailscale.configureServeForPort(
+            false,
+            0,
+            COMPANION_TAILSCALE_HTTPS_PORT,
+          );
+          this.options.setCachedTailscaleStatus(mergeTailscaleResultStatus(result));
+          this.tailscaleCompanionActive = result.portActive || result.error !== undefined;
+        } else {
+          this.tailscaleCompanionActive = false;
+        }
+        this.tailscaleCompanionPort = null;
+      } else if (
+        forceTailscaleSync ||
+        !this.tailscaleCompanionActive ||
+        prevTunnelPort !== tunnelPort ||
+        this.tailscaleCompanionPort !== tunnelPort
+      ) {
+        const result = await this.options.tailscale.configureServeForPort(
+          true,
+          tunnelPort,
+          COMPANION_TAILSCALE_HTTPS_PORT,
+        );
+        this.options.setCachedTailscaleStatus(mergeTailscaleResultStatus(result));
+        this.tailscaleCompanionActive = result.portActive && result.error === undefined;
+        this.tailscaleCompanionPort = this.tailscaleCompanionActive ? tunnelPort : null;
+      }
+    } else if (forceTailscaleSync || this.tailscaleCompanionActive) {
+      const result = await this.options.tailscale.configureServeForPort(
+        false,
+        0,
+        COMPANION_TAILSCALE_HTTPS_PORT,
       );
-      this.options.setCachedTailscaleStatus(tsStatus);
-    } else if (updateTailscale && !settings.tailscaleEnabled) {
-      const tsStatus = await this.options.tailscale.configureServe(false, 0);
-      this.options.setCachedTailscaleStatus(tsStatus);
+      this.options.setCachedTailscaleStatus(mergeTailscaleResultStatus(result));
+      const disablePending = result.portActive || result.error !== undefined;
+      this.tailscaleCompanionActive = disablePending;
+      if (!disablePending) {
+        this.tailscaleCompanionPort = null;
+      }
+    }
+
+    if (this.closed) {
+      return;
     }
 
     await this.syncCaffeinateInternal();

@@ -293,4 +293,69 @@ describe("route-manager", () => {
     await okManager.stop();
     expect(okNetHandleRemoved).toHaveBeenCalledTimes(1);
   });
+
+  it("ignores stale generation start() updates and catch state clobbers, and serializes mDNS unwatch before new watch", async () => {
+    const secureStorage = createInMemorySecureStorageFallback();
+    const vault = new HostVault({ secureStorage });
+    await seedPairedHost(
+      vault,
+      "host-gen",
+      [{ kind: "lan", wsUrl: "ws://192.168.1.50:39810/ws", label: "Home" }],
+      bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))),
+    );
+
+    let netCall = 0;
+    let resolveFirstGetStatus!: (status: { connected: boolean; connectionType: string }) => void;
+    let resolveFirstAppAdd!: (handle: { remove: () => void }) => void;
+    const ops: string[] = [];
+    const manager = new RouteManager({
+      vault,
+      zeroconf: {
+        async watch() {
+          ops.push("watch");
+        },
+        async unwatch() {
+          await new Promise((r) => setTimeout(r, 15));
+          ops.push("unwatch");
+        },
+      },
+      network: {
+        getStatus() {
+          netCall += 1;
+          if (netCall === 1) {
+            return new Promise((resolve) => {
+              resolveFirstGetStatus = resolve;
+            });
+          }
+          return Promise.resolve({ connected: true, connectionType: "wifi" });
+        },
+        addListener: () => ({ remove() {} }),
+      },
+      app: {
+        addListener: () =>
+          netCall === 1
+            ? new Promise((resolve) => {
+                resolveFirstAppAdd = resolve;
+              })
+            : Promise.resolve({ remove() {} }),
+      },
+    });
+
+    const p1 = manager.start();
+    await manager.stop();
+    const p2 = manager.start();
+    resolveFirstGetStatus({ connected: false, connectionType: "none" });
+    await p1;
+    await p2;
+    expect(manager.isNetworkConnected()).toBe(true);
+
+    // Trigger watch/unwatch serialization across stop -> start
+    await manager.stop();
+    await manager.start();
+    expect(ops).toEqual(["unwatch", "watch", "unwatch", "watch"]);
+    await manager.stop();
+
+    // Ensure resolveFirstAppAdd if unused stays defined cleanly
+    void resolveFirstAppAdd;
+  });
 });

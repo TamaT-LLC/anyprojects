@@ -1,7 +1,7 @@
 import type { CompanionRouteEndpoint, CompanionRouteKind } from "@anyprojects/contracts";
 import type { MobileRouteTransport } from "@anyprojects/web";
 import { openRouteHint, type RouteHintEnvelopeInput } from "./e2ee-transport.js";
-import type { HostVault, PairedHostRecord } from "./host-vault.js";
+import type { HostVault, PairedHostRecord, PendingPairingSession } from "./host-vault.js";
 import type {
   AppPluginLike,
   NetworkPluginLike,
@@ -172,6 +172,7 @@ export class RouteManager {
   private readonly listenerHandles: PluginListenerHandleLike[] = [];
   private started = false;
   private startGeneration = 0;
+  private mdnsOpQueue: Promise<void> = Promise.resolve();
   private networkConnected = true;
   private appActive = true;
   private lastConnectedRouteByHostId = new Map<string, ResolvedRouteCandidate>();
@@ -212,6 +213,15 @@ export class RouteManager {
     return this.mdnsRoutesByHostId.get(hostId) ?? null;
   }
 
+  private enqueueMdnsOp<T>(fn: () => Promise<T>): Promise<T> {
+    const task = this.mdnsOpQueue.then(fn, fn);
+    this.mdnsOpQueue = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    return task;
+  }
+
   private async removeHandles(handles: readonly PluginListenerHandleLike[]): Promise<void> {
     for (const handle of handles) {
       try {
@@ -232,29 +242,36 @@ export class RouteManager {
     const acquiredHandles: PluginListenerHandleLike[] = [];
 
     try {
+      let nextNetworkConnected = true;
       try {
         const netStatus = await this.network.getStatus();
-        this.networkConnected = netStatus.connected;
+        nextNetworkConnected = netStatus.connected;
       } catch {
-        this.networkConnected = true;
+        nextNetworkConnected = true;
       }
       if (!this.started || this.startGeneration !== runGen) {
         return;
       }
+      this.networkConnected = nextNetworkConnected;
 
+      let nextAppActive = this.appActive;
       try {
         const appState = await this.app.getState?.();
         if (appState) {
-          this.appActive = appState.isActive;
+          nextAppActive = appState.isActive;
         }
       } catch {
-        this.appActive = true;
+        nextAppActive = true;
       }
       if (!this.started || this.startGeneration !== runGen) {
         return;
       }
+      this.appActive = nextAppActive;
 
       const netHandle = await this.network.addListener("networkStatusChange", (status) => {
+        if (!this.started || this.startGeneration !== runGen) {
+          return;
+        }
         const wasConnected = this.networkConnected;
         this.networkConnected = status.connected;
         // Network switches (e.g. Cellular -> Home Wi-Fi) invalidate old route failures.
@@ -275,6 +292,9 @@ export class RouteManager {
       this.listenerHandles.push(netHandle);
 
       const appHandle = await this.app.addListener("appStateChange", (state) => {
+        if (!this.started || this.startGeneration !== runGen) {
+          return;
+        }
         this.appActive = state.isActive;
         this.onPresenceChange?.(state.isActive);
         this.notify();
@@ -291,8 +311,10 @@ export class RouteManager {
       acquiredHandles.push(appHandle);
       this.listenerHandles.push(appHandle);
     } catch (err: unknown) {
-      this.started = false;
-      this.startGeneration += 1;
+      if (this.startGeneration === runGen) {
+        this.started = false;
+        this.startGeneration += 1;
+      }
       for (const handle of acquiredHandles) {
         const idx = this.listenerHandles.indexOf(handle);
         if (idx !== -1) {
@@ -316,24 +338,20 @@ export class RouteManager {
       return;
     }
     this.started = false;
-    while (this.listenerHandles.length > 0) {
-      const handle = this.listenerHandles.pop();
+    const handles = this.listenerHandles.splice(0, this.listenerHandles.length);
+    await this.removeHandles(handles);
+    await this.enqueueMdnsOp(async () => {
       try {
-        await handle?.remove();
+        await this.zeroconf.unwatch?.({ type: MDNS_SERVICE_TYPE_DOT, domain: MDNS_DOMAIN });
       } catch {
-        // ignore listener removal errors
+        // ignore unwatch error
       }
-    }
-    try {
-      await this.zeroconf.unwatch?.({ type: MDNS_SERVICE_TYPE_DOT, domain: MDNS_DOMAIN });
-    } catch {
-      // ignore unwatch error
-    }
-    try {
-      await this.zeroconf.stopDiscovery?.({ type: MDNS_SERVICE_TYPE, domain: "local" });
-    } catch {
-      // ignore stopDiscovery error
-    }
+      try {
+        await this.zeroconf.stopDiscovery?.({ type: MDNS_SERVICE_TYPE, domain: "local" });
+      } catch {
+        // ignore stopDiscovery error
+      }
+    });
   }
 
   private async startMdnsDiscovery(runGen: number): Promise<void> {
@@ -341,6 +359,9 @@ export class RouteManager {
       action: "added" | "resolved" | "removed",
       service: ZeroconfServicePayload,
     ): void => {
+      if (!this.started || this.startGeneration !== runGen) {
+        return;
+      }
       const hostId = service.txtRecord?.["hostId"]?.trim();
       if (!hostId) {
         return;
@@ -393,23 +414,28 @@ export class RouteManager {
       }
     }
 
-    if (this.zeroconf.watch) {
-      await this.zeroconf.watch({ type: MDNS_SERVICE_TYPE_DOT, domain: MDNS_DOMAIN }, (event) =>
-        handleServiceEvent(event.action, event.service),
-      );
+    await this.enqueueMdnsOp(async () => {
       if (!this.started || this.startGeneration !== runGen) {
-        await this.zeroconf
-          .unwatch?.({ type: MDNS_SERVICE_TYPE_DOT, domain: MDNS_DOMAIN })
-          .catch(() => {});
+        return;
       }
-    } else if (this.zeroconf.startDiscovery) {
-      await this.zeroconf.startDiscovery({ type: MDNS_SERVICE_TYPE, domain: "local" });
-      if (!this.started || this.startGeneration !== runGen) {
-        await this.zeroconf
-          .stopDiscovery?.({ type: MDNS_SERVICE_TYPE, domain: "local" })
-          .catch(() => {});
+      if (this.zeroconf.watch) {
+        await this.zeroconf.watch({ type: MDNS_SERVICE_TYPE_DOT, domain: MDNS_DOMAIN }, (event) =>
+          handleServiceEvent(event.action, event.service),
+        );
+        if (!this.started || this.startGeneration !== runGen) {
+          await this.zeroconf
+            .unwatch?.({ type: MDNS_SERVICE_TYPE_DOT, domain: MDNS_DOMAIN })
+            .catch(() => {});
+        }
+      } else if (this.zeroconf.startDiscovery) {
+        await this.zeroconf.startDiscovery({ type: MDNS_SERVICE_TYPE, domain: "local" });
+        if (!this.started || this.startGeneration !== runGen) {
+          await this.zeroconf
+            .stopDiscovery?.({ type: MDNS_SERVICE_TYPE, domain: "local" })
+            .catch(() => {});
+        }
       }
-    }
+    });
   }
 
   reconnectNow(): void {
@@ -531,8 +557,11 @@ export class RouteManager {
     return candidates[0] ?? null;
   }
 
-  selectBestRouteForActiveTarget(): ResolvedRouteCandidate | null {
-    const pending = this.vault.getPendingPairing();
+  selectBestRouteForActiveTarget(
+    pendingOverride?: PendingPairingSession | null,
+  ): ResolvedRouteCandidate | null {
+    const pending =
+      pendingOverride !== undefined ? pendingOverride : this.vault.getPendingPairing();
     if (pending) {
       const candidates = this.getOrderedCandidatesForRoutes(
         pending.qrPayload.hostId,

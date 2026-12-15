@@ -51,6 +51,16 @@ function isPlainRecord(value: unknown): value is Readonly<Record<string, unknown
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+class LocalVaultPersistenceError extends Error {
+  constructor(message: string, cause?: unknown) {
+    super(message);
+    this.name = "LocalVaultPersistenceError";
+    if (cause !== undefined) {
+      this.cause = cause;
+    }
+  }
+}
+
 function countPendingPermissionsFromSnapshot(
   snapshotFrame: Readonly<Record<string, unknown>>,
 ): number {
@@ -215,7 +225,7 @@ export async function createMobileShellRuntime(
     ...(resolvedRawSocketFactory ? { createRawSocket: resolvedRawSocketFactory } : {}),
     getSessionTarget: async () => {
       const pending = vault.getPendingPairing();
-      const candidate = routeManager.selectBestRouteForActiveTarget();
+      const candidate = routeManager.selectBestRouteForActiveTarget(pending);
       const target = await vault.buildSessionTarget(candidate?.wsUrl, pending);
       if (target) {
         attemptContextByTarget.set(target, { pending, route: candidate });
@@ -230,12 +240,16 @@ export async function createMobileShellRuntime(
         // consume it locally before persisting so a vault failure never replays a spent ticket.
         vault.consumePendingPairing(pending);
         try {
-          await vault.completePairing(pending, authOk);
+          const completed = await vault.completePairing(pending, authOk);
           lastPairingError = null;
+          if (vault.getActiveHostId() !== completed.hostId || vault.getPendingPairing() !== null) {
+            emitHostStateSnapshot();
+            return false;
+          }
         } catch (err: unknown) {
           lastPairingError = `Pairing persistence failed (${err instanceof Error ? err.message : String(err)}). Scan a new QR code to retry.`;
           emitHostStateSnapshot();
-          throw err;
+          throw new LocalVaultPersistenceError(lastPairingError, err);
         }
       } else {
         try {
@@ -244,7 +258,7 @@ export async function createMobileShellRuntime(
         } catch (err: unknown) {
           lastPairingError = `Failed to update host credentials (${err instanceof Error ? err.message : String(err)}).`;
           emitHostStateSnapshot();
-          throw err;
+          throw new LocalVaultPersistenceError(lastPairingError, err);
         }
       }
       if (attemptCtx?.route) {
@@ -299,8 +313,8 @@ export async function createMobileShellRuntime(
         emitHostStateSnapshot();
       }
     },
-    onHandshakeError: (_err, target) => {
-      if (target?.wsUrlOverride) {
+    onHandshakeError: (err, target) => {
+      if (!(err instanceof LocalVaultPersistenceError) && target?.wsUrlOverride) {
         routeManager.markRouteFailed(target.hostId, target.wsUrlOverride);
       }
     },
@@ -425,16 +439,27 @@ export async function createMobileShellRuntime(
         reconnectListeners.delete(cb);
       };
     },
-    getPushSettings: (hostId: string) => vault.getPushSettings(hostId),
+    getPushSettings: async (hostId: string) => {
+      const settings = vault.getPushSettings(hostId);
+      const osPermission = await pushClient.getPermissionState();
+      return { ...settings, osPermission };
+    },
     updatePushSettings: async (hostId: string, settings: MobilePushSettingsPatch) => {
       const updated = await vault.updatePushSettings(hostId, settings);
+      let osPermission: "granted" | "denied" | "prompt";
       if (settings.enabled === true) {
-        await pushClient.requestAndRegister();
+        const registered = await pushClient.requestAndRegister();
+        osPermission = registered ? "granted" : await pushClient.getPermissionState();
+      } else {
+        osPermission = await pushClient.getPermissionState();
       }
-      if (vault.getActiveHostId() === hostId) {
+      if (
+        vault.getActiveHostId() === hostId &&
+        (updated.enabled === false || osPermission === "granted")
+      ) {
         pushClient.syncPushSubscription(true);
       }
-      return updated;
+      return { ...updated, osPermission };
     },
   };
 

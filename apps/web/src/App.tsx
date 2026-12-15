@@ -463,6 +463,7 @@ export function App() {
         readonly submitted: PullRequestDraftState;
       };
   const pendingDraftSettlements = new Map<string, PendingDraftSettlement>();
+  let pushSettingsRequestSeq = 0;
 
   const store = createWorkspaceStore({
     resubscribe: () => {
@@ -710,13 +711,14 @@ export function App() {
 
   if (mobileBridge) {
     const syncPushSettingsForHost = (hostId: string | null) => {
+      const reqSeq = ++pushSettingsRequestSeq;
       if (!hostId) {
         setMobilePushSettings(null);
         return;
       }
       Promise.resolve(mobileBridge.getPushSettings(hostId))
         .then((settings) => {
-          if (mobileActiveHostId() === hostId) {
+          if (reqSeq === pushSettingsRequestSeq && mobileActiveHostId() === hostId) {
             setMobilePushSettings(settings);
           }
         })
@@ -771,7 +773,14 @@ export function App() {
         }
       });
       if (hostChanged) {
+        pushSettingsRequestSeq += 1;
         appliedScopeLanding = false;
+        setStartingChat(false);
+        for (const [cmdId, settlement] of pendingDraftSettlements.entries()) {
+          if (settlement.kind === "chat") {
+            pendingDraftSettlements.delete(cmdId);
+          }
+        }
         store.resetForHostSwitch();
         batch(() => {
           setDraftsByThread({});
@@ -2334,14 +2343,16 @@ export function App() {
       ...(previous?.quietHoursEnd !== undefined ? { quietHoursEnd: previous.quietHoursEnd } : {}),
     };
     setMobilePushSettings(optimistic);
+    pushSettingsRequestSeq += 1;
+    const updateSeq = pushSettingsRequestSeq;
     Promise.resolve(mobileBridge.updatePushSettings(hostId, patch))
       .then((updated) => {
-        if (updated && mobileActiveHostId() === hostId) {
+        if (updateSeq === pushSettingsRequestSeq && mobileActiveHostId() === hostId && updated) {
           setMobilePushSettings(updated);
         }
       })
       .catch(() => {
-        if (mobileActiveHostId() === hostId) {
+        if (updateSeq === pushSettingsRequestSeq && mobileActiveHostId() === hostId) {
           setMobilePushSettings(previous);
         }
       });

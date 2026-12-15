@@ -11,6 +11,7 @@ import {
   type E2eeResumeAuthPayload,
   type E2eeServerAuthOkPayload,
   type E2eeServerHelloFrame,
+  type E2eeServerRevokedPayload,
   type PairedDeviceRecord,
   type RemoteAuthContext,
 } from "@anyprojects/contracts";
@@ -78,11 +79,15 @@ interface RateLimitBucket {
 class VirtualE2eeWebSocket extends EventEmitter {
   private readonly rawWs: WebSocket;
   private readonly channel: E2eeBoxChannel;
+  private readonly hostId: string;
+  private readonly deviceId: string;
 
-  constructor(rawWs: WebSocket, channel: E2eeBoxChannel) {
+  constructor(rawWs: WebSocket, channel: E2eeBoxChannel, hostId: string, deviceId: string) {
     super();
     this.rawWs = rawWs;
     this.channel = channel;
+    this.hostId = hostId;
+    this.deviceId = deviceId;
   }
 
   get readyState(): number {
@@ -109,6 +114,19 @@ class VirtualE2eeWebSocket extends EventEmitter {
   }
 
   close(code?: number, reason?: string): void {
+    if (code === WS_CLOSE_DEVICE_TOKEN_REVOKED && this.rawWs.readyState === 1) {
+      const revokedPayload: E2eeServerRevokedPayload = {
+        t: "e2ee.revoked",
+        hostId: this.hostId,
+        deviceId: this.deviceId,
+        reason: reason ?? WS_CLOSE_DEVICE_TOKEN_REVOKED_REASON,
+      };
+      try {
+        this.send(JSON.stringify(revokedPayload));
+      } catch {
+        // Best-effort encrypted revocation notice before closing the WebSocket.
+      }
+    }
     this.rawWs.close(code, reason);
   }
 
@@ -309,6 +327,17 @@ export class E2eeCompanionGateway {
       if (this.closed) {
         return;
       }
+      if (input.tunnelListenerEnabled === false && this.tunnelServer) {
+        const prev = this.tunnelServer;
+        this.tunnelServer = null;
+        await this.stopListener(prev);
+      }
+      if (input.lanEnabled === false && this.lanServer) {
+        const prev = this.lanServer;
+        this.lanServer = null;
+        await this.stopListener(prev);
+      }
+
       if (input.tunnelListenerEnabled === true) {
         const desiredTunnelPort = input.tunnelPort ?? this.requestedTunnelPort;
         if (
@@ -323,10 +352,6 @@ export class E2eeCompanionGateway {
         if (!this.tunnelServer) {
           this.tunnelServer = await this.startListener("127.0.0.1", desiredTunnelPort);
         }
-      } else if (input.tunnelListenerEnabled === false && this.tunnelServer) {
-        const prev = this.tunnelServer;
-        this.tunnelServer = null;
-        await this.stopListener(prev);
       }
 
       if (input.lanEnabled === true) {
@@ -339,10 +364,6 @@ export class E2eeCompanionGateway {
         if (!this.lanServer) {
           this.lanServer = await this.startListener(this.lanHost, desiredPort);
         }
-      } else if (input.lanEnabled === false && this.lanServer) {
-        const prev = this.lanServer;
-        this.lanServer = null;
-        await this.stopListener(prev);
       }
     });
   }
@@ -698,6 +719,26 @@ export class E2eeCompanionGateway {
           const row = this.options.devicePairing.getActiveE2eeDevice(auth.deviceId, nowMs);
           if (!row?.publicKeySpki) {
             if (this.options.devicePairing.isDeviceRevokedOrExpired(auth.deviceId, nowMs)) {
+              if (rawWs.readyState === 1) {
+                const revokedPayload: E2eeServerRevokedPayload = {
+                  t: "e2ee.revoked",
+                  hostId: this.options.hostIdentity.hostId,
+                  deviceId: auth.deviceId,
+                  reason: WS_CLOSE_DEVICE_TOKEN_REVOKED_REASON,
+                };
+                try {
+                  const box = state.channel.seal(JSON.stringify(revokedPayload), E2EE_BOX_AAD);
+                  const frame: E2eeBoxFrame = {
+                    t: "e2ee.box",
+                    seq: box.seq,
+                    iv: box.iv,
+                    ct: box.ct,
+                  };
+                  rawWs.send(JSON.stringify(frame));
+                } catch {
+                  // Best-effort encrypted revocation notice before closing the WebSocket.
+                }
+              }
               failAndClose(WS_CLOSE_DEVICE_TOKEN_REVOKED, WS_CLOSE_DEVICE_TOKEN_REVOKED_REASON);
             } else {
               failAndClose(WS_CLOSE_REMOTE_AUTH_REQUIRED, WS_CLOSE_REMOTE_AUTH_REQUIRED_REASON);
@@ -739,7 +780,12 @@ export class E2eeCompanionGateway {
         ...(routeHintKeyHex !== undefined ? { routeHintKeyHex } : {}),
         routes: this.options.getActiveRoutes(),
       };
-      const virtualWs = new VirtualE2eeWebSocket(rawWs, state.channel);
+      const virtualWs = new VirtualE2eeWebSocket(
+        rawWs,
+        state.channel,
+        this.options.hostIdentity.hostId,
+        device.id,
+      );
       state = {
         phase: "authenticated",
         virtualWs,

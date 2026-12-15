@@ -113,6 +113,18 @@ function validateEncryptedRoutesHint(
   if (!isPlainObject(value)) {
     return { ok: false, message: "encryptedRoutesHint must be a string or object" };
   }
+  if (value.v !== undefined && value.v !== 1) {
+    return { ok: false, message: "encryptedRoutesHint.v must be 1 when provided" };
+  }
+  if (
+    value.hostId !== undefined &&
+    (!isNonEmptyString(value.hostId, 256) || /\s/.test(value.hostId))
+  ) {
+    return {
+      ok: false,
+      message: "encryptedRoutesHint.hostId must be a non-empty string without whitespace",
+    };
+  }
   if (!isNonEmptyString(value.iv, 512) || !isNonEmptyString(value.ct, 16_384)) {
     return { ok: false, message: "encryptedRoutesHint object requires non-empty iv and ct" };
   }
@@ -121,10 +133,13 @@ function validateEncryptedRoutesHint(
   }
   return {
     ok: true,
-    value:
-      value.tag !== undefined
-        ? { iv: value.iv, ct: value.ct, tag: value.tag }
-        : { iv: value.iv, ct: value.ct },
+    value: {
+      ...(value.v !== undefined ? { v: 1 as const } : {}),
+      ...(value.hostId !== undefined ? { hostId: value.hostId } : {}),
+      iv: value.iv,
+      ct: value.ct,
+      ...(value.tag !== undefined ? { tag: value.tag } : {}),
+    },
   };
 }
 
@@ -266,7 +281,7 @@ async function readBoundedBodyText(request: Request, maxBodyBytes: number): Prom
       }
       totalBytes += value.byteLength;
       if (totalBytes > maxBodyBytes) {
-        await reader.cancel().catch(() => {});
+        void reader.cancel().catch(() => {});
         throw new BodyPayloadTooLargeError();
       }
       chunks.push(value);

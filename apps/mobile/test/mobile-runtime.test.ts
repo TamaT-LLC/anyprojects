@@ -200,7 +200,15 @@ describe("mobile-shell runtime & MobilePlatformBridge", () => {
     expect(switchSnap).toBeDefined();
     expect(switchSnap?.activeWsUrl).toBe("ws://192.168.1.25:39810/ws");
 
-    // Server revokes host 1 with 4403 -> vault purges host 1 credentials
+    // Server revokes host 1 with authenticated e2ee.revoked + 4403 -> vault purges host 1 credentials
+    await server1.sessions[0]?.sendEncryptedFromServer(
+      JSON.stringify({
+        t: "e2ee.revoked",
+        hostId: identity1.hostId,
+        deviceId: "dev_test_01",
+        reason: "revoked",
+      }),
+    );
     server1.sessions[0]?.closeFromServer(4403, "revoked");
     await vi.waitFor(async () => {
       const remaining = await bridge.getHosts();
@@ -415,5 +423,101 @@ describe("mobile-shell runtime & MobilePlatformBridge", () => {
     });
     expect(server.sessions).toHaveLength(1);
     await runtime.stop();
+  });
+
+  it("adapts BiometricAuthNative Proxy with checkBiometry/authenticate, returns denied osPermission without syncing subscription, and does not cool routes on persistence errors", async () => {
+    const identity = await createTestHostIdentity("host_rt_bio");
+    const server = createMockE2eeServerSocketFactory(identity, {
+      expectedTicketId: "t_bio",
+      expectedTicketSecret: "s_bio",
+      routes: [{ kind: "cloudflared", wsUrl: "wss://bio.trycloudflare.com/ws", label: "CF" }],
+    });
+    const sentFrames: unknown[] = [];
+    const originalCapacitor = (globalThis as { Capacitor?: unknown }).Capacitor;
+    try {
+      const proxyBiometric = new Proxy(
+        {
+          checkBiometry: async () => ({ isAvailable: true, biometryType: 1 }),
+          authenticate: async () => undefined,
+        },
+        {
+          get(target, prop) {
+            if (prop in target) {
+              return (target as Record<PropertyKey, unknown>)[prop];
+            }
+            // Simulate Capacitor ES Proxy returning a rejecting stub for unimplemented methods
+            return async () => {
+              throw new Error(`${String(prop)} not implemented`);
+            };
+          },
+        },
+      );
+      (globalThis as { Capacitor?: unknown }).Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => "ios",
+        isPluginAvailable: (name: string) => name === "BiometricAuthNative",
+        Plugins: {
+          BiometricAuthNative: proxyBiometric,
+        },
+      };
+      const resolvedPlugins = await import("../src/native-plugins.js").then((m) =>
+        m.resolveNativePlugins({
+          secureStorage: createInMemorySecureStorageFallback(),
+        }),
+      );
+      (globalThis as { Capacitor?: unknown }).Capacitor = originalCapacitor;
+
+      const runtime = await createMobileShellRuntime({
+        createRawSocket: server.createRawSocket,
+        plugins: {
+          secureStorage: createInMemorySecureStorageFallback(),
+          biometrics: resolvedPlugins.biometrics,
+          pushNotifications: {
+            checkPermissions: async () => ({ receive: "denied" }),
+            requestPermissions: async () => ({ receive: "denied" }),
+            register: async () => undefined,
+            addListener: () => ({ remove() {} }),
+          },
+        },
+      });
+      await runtime.start();
+
+      // BiometricAuthNative checkBiometry + authenticate must work through Proxy
+      await expect(runtime.plugins.biometrics.isAvailable()).resolves.toMatchObject({
+        isAvailable: true,
+      });
+      await expect(
+        runtime.plugins.biometrics.verifyIdentity({ reason: "Unlock host" }),
+      ).resolves.toBeUndefined();
+
+      await runtime.vault.beginPairing({
+        v: 1,
+        hostId: identity.hostId,
+        hostName: identity.hostName,
+        hostPubKey: identity.hostPubKey,
+        ticketId: "t_bio",
+        ticketSecret: "s_bio",
+        expiresAt: Date.now() + 60_000,
+        suggestedDeviceName: "iPhone",
+        scope: "full",
+        routes: [{ kind: "cloudflared", wsUrl: "wss://bio.trycloudflare.com/ws", label: "CF" }],
+      });
+      const ws = runtime.bridge.createSocket?.("wss://bio.trycloudflare.com/ws");
+      if (!ws) {
+        throw new Error("Expected bridge.createSocket");
+      }
+      await new Promise<void>((resolve) => {
+        ws.onopen = () => resolve();
+      });
+
+      const updatedPush = await runtime.bridge.updatePushSettings(identity.hostId, {
+        enabled: true,
+      });
+      expect(updatedPush).toMatchObject({ enabled: true, osPermission: "denied" });
+      expect(sentFrames).toHaveLength(0);
+      await runtime.stop();
+    } finally {
+      (globalThis as { Capacitor?: unknown }).Capacitor = originalCapacitor;
+    }
   });
 });

@@ -1,3 +1,4 @@
+import { utf8ByteLength } from "./daemon.js";
 import type { RemoteScope } from "./remote.js";
 
 /**
@@ -155,7 +156,20 @@ export interface E2eeServerAuthOkPayload {
   readonly routes: readonly CompanionRouteEndpoint[];
 }
 
-export type E2eeAuthPayload = E2eePairAuthPayload | E2eeResumeAuthPayload | E2eeServerAuthOkPayload;
+export interface E2eeServerRevokedPayload {
+  readonly t: "e2ee.revoked";
+  readonly hostId: string;
+  readonly deviceId: string;
+  readonly reason: string;
+}
+
+export type E2eeAuthPayload =
+  | E2eePairAuthPayload
+  | E2eeResumeAuthPayload
+  | E2eeServerAuthOkPayload
+  | E2eeServerRevokedPayload;
+
+export const PAIRING_QR_MAX_DATA_CODEWORDS = 669;
 
 export interface EncryptedRouteHintEnvelope {
   readonly v: 1;
@@ -383,12 +397,63 @@ function isCompanionRouteKind(value: unknown): value is CompanionRouteKind {
   return value === "lan" || value === "tailscale" || value === "cloudflared";
 }
 
+const IPV4_OCTET_RE = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+const IPV6_HEX_GROUP_RE = /^[0-9a-f]{1,4}$/i;
+const CLOUDFLARED_PUBLIC_HOSTNAME_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::\d{1,5})?$/i;
+
 function isValidPortString(portStr: string): boolean {
   if (!/^\d{1,5}$/.test(portStr)) {
     return false;
   }
   const port = Number(portStr);
   return Number.isInteger(port) && port >= 1 && port <= 65_535;
+}
+
+function isValidIpv4Address(host: string): boolean {
+  const parts = host.split(".");
+  return parts.length === 4 && parts.every((part) => IPV4_OCTET_RE.test(part));
+}
+
+function isValidIpv6Address(host: string): boolean {
+  if (host.length === 0) {
+    return false;
+  }
+  const halves = host.split("::");
+  if (halves.length > 2) {
+    return false;
+  }
+  const hasCompression = halves.length === 2;
+  const parseSide = (side: string, allowTrailingIpv4: boolean): { ok: boolean; groups: number } => {
+    if (side.length === 0) {
+      return { ok: true, groups: 0 };
+    }
+    const rawGroups = side.split(":");
+    let groups = 0;
+    for (let i = 0; i < rawGroups.length; i += 1) {
+      const part = rawGroups[i] ?? "";
+      const isLast = i === rawGroups.length - 1;
+      if (isLast && allowTrailingIpv4 && part.includes(".")) {
+        if (!isValidIpv4Address(part)) {
+          return { ok: false, groups: 0 };
+        }
+        groups += 2;
+      } else if (IPV6_HEX_GROUP_RE.test(part)) {
+        groups += 1;
+      } else {
+        return { ok: false, groups: 0 };
+      }
+    }
+    return { ok: true, groups };
+  };
+
+  if (hasCompression) {
+    const left = parseSide(halves[0] ?? "", false);
+    const right = parseSide(halves[1] ?? "", true);
+    return left.ok && right.ok && left.groups + right.groups < 8;
+  }
+  const full = parseSide(halves[0] ?? "", true);
+  return full.ok && full.groups === 8;
 }
 
 function isValidWebSocketAuthority(authority: string): boolean {
@@ -401,7 +466,7 @@ function isValidWebSocketAuthority(authority: string): boolean {
       return false;
     }
     const ipv6Host = authority.slice(1, closeIdx);
-    if (ipv6Host.length === 0 || ipv6Host.includes("[")) {
+    if (!isValidIpv6Address(ipv6Host)) {
       return false;
     }
     const rest = authority.slice(closeIdx + 1);
@@ -423,6 +488,54 @@ function isValidWebSocketAuthority(authority: string): boolean {
     return isValidPortString(portStr);
   }
   return true;
+}
+
+/** Validates and normalizes a Cloudflare Named Tunnel public hostname (e.g. `mac.example.com` or `https://mac.example.com/`). */
+export function normalizeCloudflaredPublicHostname(raw: string): string | null {
+  const trimmed = raw
+    .trim()
+    .replace(/^(?:https?|wss?):\/\//i, "")
+    .replace(/\/+$/, "");
+  if (
+    trimmed.length === 0 ||
+    trimmed.includes("/") ||
+    trimmed.includes("?") ||
+    trimmed.includes("#") ||
+    trimmed.includes("@") ||
+    trimmed.includes("..") ||
+    !CLOUDFLARED_PUBLIC_HOSTNAME_RE.test(trimmed)
+  ) {
+    return null;
+  }
+  const colonIdx = trimmed.lastIndexOf(":");
+  const hostOnly = colonIdx >= 0 ? trimmed.slice(0, colonIdx) : trimmed;
+  if (hostOnly.length > 253) {
+    return null;
+  }
+  if (colonIdx >= 0 && !isValidPortString(trimmed.slice(colonIdx + 1))) {
+    return null;
+  }
+  return trimmed.toLowerCase();
+}
+
+/**
+ * Returns the QR Version 20 (ECC M) byte cost (`<= 669` data codewords) accounting for UTF-8
+ * multi-byte encoding and the 12-bit ECI header when non-ASCII characters appear anywhere in the
+ * serialized payload.
+ */
+export function measurePairingQrByteLength(payload: MobilePairingTicketQrPayload): number {
+  const json = JSON.stringify(payload);
+  const utf8Len = utf8ByteLength(json);
+  let hasNonAscii = false;
+  for (let i = 0; i < json.length; i += 1) {
+    if (json.charCodeAt(i) > 0x7f) {
+      hasNonAscii = true;
+      break;
+    }
+  }
+  // 20 header bits for ASCII vs 32 header bits for UTF-8 ECI => +12 bits (ceil(+1.5 bytes) => +1 effective byte vs 666).
+  const totalBits = (hasNonAscii ? 32 : 20) + utf8Len * 8;
+  return Math.ceil(totalBits / 8);
 }
 
 function isValidWebSocketUrl(value: unknown): value is string {

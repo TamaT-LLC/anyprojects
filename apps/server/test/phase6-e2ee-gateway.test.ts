@@ -470,7 +470,9 @@ describe("Phase 6 E2EE Gateway security, separation, and remote-auth ?client=mob
         }),
       );
       expect(await closeP).toBe(4403);
-      expect(mainDb.getDeviceToken(ok.deviceId)?.revokedAt).not.toBeNull();
+      const revokedRow = mainDb.getDeviceToken(ok.deviceId);
+      expect(revokedRow).not.toBeNull();
+      expect(typeof revokedRow?.revokedAt).toBe("number");
       localRevokeWs.close();
       unwire();
       await subscriptionRunner.stop();
@@ -813,6 +815,240 @@ describe("Phase 6 E2EE Gateway security, separation, and remote-auth ?client=mob
       rWs.send(JSON.stringify({ t: "e2ee.box", seq: 0, iv: toB64Url(rIv), ct: toB64Url(rCt) }));
       expect(await rClosedP).toBe(1011);
       mainDb.touchDeviceToken = origTouch;
+    } finally {
+      await e2eeGateway.close();
+      await wsGateway.close();
+      mainDb.close();
+    }
+  });
+
+  it("delivers encrypted e2ee.revoked before closing with 4403 on active revoke and resume, and frees disabled listener ports before rebinding", async () => {
+    const dir = await makeTempDir();
+    const hostIdentity = await loadOrCreateHostIdentity(dir);
+    const mainDb = new MainDb(":memory:");
+    const eventSink = new EventSink(mainDb);
+    const commandQueue = new CommandQueue({ mainDb, eventSink });
+    const devicePairing = new DevicePairingService({ store: mainDb });
+    const wsGateway = new WsGateway({ epoch: "epoch-rev", mainDb, commandQueue });
+    const e2eeGateway = new E2eeCompanionGateway({
+      hostIdentity,
+      getHostName: () => "Revoke Mac",
+      getActiveRoutes: () => [],
+      devicePairing,
+      attachClient: (ws, ctx) => wsGateway.attachExternalAuthenticatedClient(ws, ctx),
+      lanHost: "127.0.0.1",
+      defaultLanPort: 0,
+      tunnelPort: 0,
+    });
+    await e2eeGateway.reconfigure({ lanEnabled: true, lanPort: 0 });
+    const lanPort = e2eeGateway.getLanPort();
+    if (lanPort === null) {
+      throw new Error("Expected LAN port");
+    }
+
+    try {
+      const ticket = devicePairing.issuePairingTicket({
+        hostId: hostIdentity.hostId,
+        hostName: "Revoke Mac",
+        hostPubKey: hostIdentity.hostPublicKeyBase64Url,
+        routes: [],
+      });
+      const devPair = await globalThis.crypto.subtle.generateKey(
+        { name: "ECDSA", namedCurve: "P-256" },
+        true,
+        ["sign", "verify"],
+      );
+      const devSpki = toB64Url(
+        new Uint8Array(await globalThis.crypto.subtle.exportKey("spki", devPair.publicKey)),
+      );
+
+      const connectAndSetup = async () => {
+        const ws = new WebSocket(`ws://127.0.0.1:${lanPort}/ws`);
+        await new Promise<void>((resolve) => ws.once("open", () => resolve()));
+        const frames: string[] = [];
+        const waiters: Array<(msg: string) => void> = [];
+        ws.on("message", (d) => {
+          const text = typeof d === "string" ? d : Buffer.from(d as Buffer).toString("utf8");
+          const w = waiters.shift();
+          if (w) w(text);
+          else frames.push(text);
+        });
+        const nextMsg = () => {
+          const shifted = frames.shift();
+          return shifted !== undefined
+            ? Promise.resolve(shifted)
+            : new Promise<string>((resolve) => waiters.push(resolve));
+        };
+        const closedP = new Promise<number>((resolve) => ws.once("close", (code) => resolve(code)));
+
+        const cEcdh = await globalThis.crypto.subtle.generateKey(
+          { name: "ECDH", namedCurve: "P-256" },
+          true,
+          ["deriveBits"],
+        );
+        const cEph = toB64Url(
+          new Uint8Array(await globalThis.crypto.subtle.exportKey("raw", cEcdh.publicKey)),
+        );
+        const cNonce = toB64Url(globalThis.crypto.getRandomValues(new Uint8Array(24)));
+        ws.send(
+          JSON.stringify({
+            t: "e2ee.clientHello",
+            protocol: COMPANION_E2EE_PROTOCOL,
+            clientNonce: cNonce,
+            clientEphPubKey: cEph,
+          }),
+        );
+        const sHello = JSON.parse(await nextMsg()) as E2eeServerHelloFrame;
+        const transcript = encodeHandshakeTranscript({
+          protocol: COMPANION_E2EE_PROTOCOL,
+          clientNonce: cNonce,
+          serverNonce: sHello.serverNonce,
+          clientEphPubKey: cEph,
+          serverEphPubKey: sHello.serverEphPubKey,
+        });
+        const sEphKey = await globalThis.crypto.subtle.importKey(
+          "raw",
+          fromB64Url(sHello.serverEphPubKey),
+          { name: "ECDH", namedCurve: "P-256" },
+          false,
+          [],
+        );
+        const shared = await globalThis.crypto.subtle.deriveBits(
+          { name: "ECDH", public: sEphKey },
+          cEcdh.privateKey,
+          256,
+        );
+        const salt = await globalThis.crypto.subtle.digest("SHA-256", toAb(transcript));
+        const baseKey = await globalThis.crypto.subtle.importKey("raw", shared, "HKDF", false, [
+          "deriveBits",
+        ]);
+        const c2s = await globalThis.crypto.subtle.importKey(
+          "raw",
+          await globalThis.crypto.subtle.deriveBits(
+            {
+              name: "HKDF",
+              hash: "SHA-256",
+              salt,
+              info: new TextEncoder().encode("ap-e2ee-v1:c2s"),
+            },
+            baseKey,
+            256,
+          ),
+          "AES-GCM",
+          false,
+          ["encrypt"],
+        );
+        const s2c = await globalThis.crypto.subtle.importKey(
+          "raw",
+          await globalThis.crypto.subtle.deriveBits(
+            {
+              name: "HKDF",
+              hash: "SHA-256",
+              salt,
+              info: new TextEncoder().encode("ap-e2ee-v1:s2c"),
+            },
+            baseKey,
+            256,
+          ),
+          "AES-GCM",
+          false,
+          ["decrypt"],
+        );
+        return { ws, nextMsg, closedP, c2s, s2c, cNonce, sHello, transcript };
+      };
+
+      type ImportedKey = Awaited<ReturnType<typeof globalThis.crypto.subtle.importKey>>;
+      const sealAndSend = async (
+        ws: WebSocket,
+        c2s: ImportedKey,
+        seq: number,
+        payload: unknown,
+      ) => {
+        const iv = buildIv(seq);
+        const ct = new Uint8Array(
+          await globalThis.crypto.subtle.encrypt(
+            { name: "AES-GCM", iv, additionalData: new TextEncoder().encode(E2EE_BOX_AAD) },
+            c2s,
+            new TextEncoder().encode(JSON.stringify(payload)),
+          ),
+        );
+        ws.send(JSON.stringify({ t: "e2ee.box", seq, iv: toB64Url(iv), ct: toB64Url(ct) }));
+      };
+
+      const openNext = async (nextMsg: () => Promise<string>, s2c: ImportedKey) => {
+        const frame = JSON.parse(await nextMsg()) as E2eeBoxFrame;
+        const pt = await globalThis.crypto.subtle.decrypt(
+          {
+            name: "AES-GCM",
+            iv: toAb(fromB64Url(frame.iv)),
+            additionalData: new TextEncoder().encode(E2EE_BOX_AAD),
+          },
+          s2c,
+          toAb(fromB64Url(frame.ct)),
+        );
+        return JSON.parse(new TextDecoder().decode(pt)) as Record<string, unknown>;
+      };
+
+      // Pair first
+      const c1 = await connectAndSetup();
+      await sealAndSend(c1.ws, c1.c2s, 0, {
+        t: "e2ee.auth.pair",
+        ticketId: ticket.ticketId,
+        ticketSecret: ticket.ticketSecret,
+        deviceName: "Phone",
+        devicePubKey: devSpki,
+      });
+      const authOk = (await openNext(c1.nextMsg, c1.s2c)) as unknown as E2eeServerAuthOkPayload;
+      expect(authOk.t).toBe("e2ee.auth.ok");
+
+      // Revoke active session via WsGateway -> expects encrypted e2ee.revoked frame before close 4403
+      expect(wsGateway.disconnectDevice(authOk.deviceId)).toBe(1);
+      const revokedNotice1 = await openNext(c1.nextMsg, c1.s2c);
+      expect(revokedNotice1).toEqual({
+        t: "e2ee.revoked",
+        hostId: hostIdentity.hostId,
+        deviceId: authOk.deviceId,
+        reason: "Device token revoked",
+      });
+      expect(await c1.closedP).toBe(4403);
+
+      // Resume revoked device -> expects encrypted e2ee.revoked frame before close 4403
+      devicePairing.revokeDevice(authOk.deviceId);
+      const c2 = await connectAndSetup();
+      const sig = toB64Url(
+        new Uint8Array(
+          await globalThis.crypto.subtle.sign(
+            { name: "ECDSA", hash: "SHA-256" },
+            devPair.privateKey,
+            toAb(c2.transcript),
+          ),
+        ),
+      );
+      await sealAndSend(c2.ws, c2.c2s, 0, {
+        t: "e2ee.auth.resume",
+        deviceId: authOk.deviceId,
+        hostId: hostIdentity.hostId,
+        clientNonce: c2.cNonce,
+        serverNonce: c2.sHello.serverNonce,
+        signature: sig,
+      });
+      const revokedNotice2 = await openNext(c2.nextMsg, c2.s2c);
+      expect(revokedNotice2).toEqual({
+        t: "e2ee.revoked",
+        hostId: hostIdentity.hostId,
+        deviceId: authOk.deviceId,
+        reason: "Device token revoked",
+      });
+      expect(await c2.closedP).toBe(4403);
+
+      // Reconfigure disables LAN before binding tunnel on the previously used LAN port
+      await e2eeGateway.reconfigure({
+        lanEnabled: false,
+        tunnelListenerEnabled: true,
+        tunnelPort: lanPort,
+      });
+      expect(e2eeGateway.getLanPort()).toBeNull();
+      expect(e2eeGateway.getTunnelPort()).toBe(lanPort);
     } finally {
       await e2eeGateway.close();
       await wsGateway.close();

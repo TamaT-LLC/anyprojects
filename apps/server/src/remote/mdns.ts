@@ -69,6 +69,7 @@ export class MdnsAdvertiser {
 
   private child: ManagedChildProcess | null = null;
   private generation = 0;
+  private stopGeneration = 0;
   private queue: Promise<unknown> = Promise.resolve();
   private cancelPendingRegistration: (() => void) | null = null;
   private status: MdnsStatus = {
@@ -106,11 +107,17 @@ export class MdnsAdvertiser {
   }
 
   start(port: number, hostId: string): Promise<MdnsStatus> {
-    return this.enqueue(() => this.startInternal(port, hostId));
+    const requestedStopGen = this.stopGeneration;
+    return this.enqueue(() => this.startInternal(port, hostId, requestedStopGen));
+  }
+
+  cancelPendingRegistrationNow(): void {
+    this.stopGeneration += 1;
+    this.cancelPendingRegistration?.();
   }
 
   stop(): Promise<MdnsStatus> {
-    this.cancelPendingRegistration?.();
+    this.cancelPendingRegistrationNow();
     return this.enqueue(() => this.stopInternal());
   }
 
@@ -165,7 +172,15 @@ export class MdnsAdvertiser {
     });
   }
 
-  private async startInternal(port: number, hostId: string): Promise<MdnsStatus> {
+  private async startInternal(
+    port: number,
+    hostId: string,
+    requestedStopGen: number,
+  ): Promise<MdnsStatus> {
+    if (this.stopGeneration !== requestedStopGen) {
+      return this.stopInternal();
+    }
+
     if (this.platform !== "darwin") {
       return this.stopInternal();
     }
@@ -187,7 +202,7 @@ export class MdnsAdvertiser {
     }
 
     const stopped = await this.stopInternal();
-    if (this.child !== null) {
+    if (this.child !== null || this.stopGeneration !== requestedStopGen) {
       return stopped;
     }
 
@@ -258,6 +273,10 @@ export class MdnsAdvertiser {
         );
       };
       this.cancelPendingRegistration = abortRegistration;
+      if (this.stopGeneration !== requestedStopGen) {
+        abortRegistration();
+        return;
+      }
 
       const processStreamLines = () => {
         const attach = (stream: ManagedChildProcess["stdout"]) => {

@@ -900,9 +900,14 @@ describe("@anyprojects/push-relay", () => {
       await directServer.close();
     }
 
-    // 5. Default Node APNs transport uses node:http2
+    // 5. Default Node APNs transport uses node:http2, reuses session across dispatches, and times out stalled responses
     const { privateKeyPem } = await generateTestP256PemPair();
+    let h2SessionCount = 0;
     const h2Server = createHttp2Server((req, res) => {
+      if (req.url?.includes("tok_h2_stall")) {
+        req.resume();
+        return; // Never send response headers/end to test APNs deadline
+      }
       const chunks: Buffer[] = [];
       req.on("data", (chunk: Buffer) => chunks.push(chunk));
       req.on("end", () => {
@@ -916,6 +921,9 @@ describe("@anyprojects/push-relay", () => {
         res.end();
       });
     });
+    h2Server.on("session", () => {
+      h2SessionCount += 1;
+    });
     await new Promise<void>((resolve) => h2Server.listen(0, "127.0.0.1", resolve));
     const h2Port = (h2Server.address() as AddressInfo).port;
     try {
@@ -925,8 +933,9 @@ describe("@anyprojects/push-relay", () => {
         bundleId: "com.tamat.anyprojects.mobile",
         privateKeyPem,
         endpointBaseUrl: `http://127.0.0.1:${h2Port}`,
+        requestTimeoutMs: 120,
       });
-      const result = await apnsClient.send({
+      const r1 = await apnsClient.send({
         hostId: "host_h2",
         platform: "ios",
         pushToken: "tok_h2",
@@ -936,9 +945,176 @@ describe("@anyprojects/push-relay", () => {
         body: "Open AnyProjects to view details",
         projectId: null,
       });
-      expect(result).toEqual({ ok: true, status: "sent", apnsId: "h2-apns-id-1" });
+      const r2 = await apnsClient.send({
+        hostId: "host_h2",
+        platform: "ios",
+        pushToken: "tok_h2_2",
+        kind: "worker_finished",
+        privacyMode: "redacted",
+        title: "Worker update 2",
+        body: "Open AnyProjects to view details 2",
+        projectId: null,
+      });
+      expect(r1).toEqual({ ok: true, status: "sent", apnsId: "h2-apns-id-1" });
+      expect(r2).toEqual({ ok: true, status: "sent", apnsId: "h2-apns-id-1" });
+      expect(h2SessionCount).toBe(1);
+
+      await expect(
+        apnsClient.send({
+          hostId: "host_h2",
+          platform: "ios",
+          pushToken: "tok_h2_stall",
+          kind: "worker_finished",
+          privacyMode: "redacted",
+          title: "Stall",
+          body: "stall",
+          projectId: null,
+        }),
+      ).rejects.toThrow(/timed out/i);
     } finally {
       await new Promise<void>((resolve) => h2Server.close(() => resolve()));
+    }
+
+    // 6. Preserves encryptedRoutesHint v + hostId, returns 413 without awaiting hung reader.cancel(), and handles trusted x-real-ip & chunked 413
+    const capturedHints: unknown[] = [];
+    const hintHandler = createPushRelayHandler({
+      maxBodyBytes: 64,
+      fetch: async (_url, init) => {
+        capturedHints.push(JSON.parse(String(init?.body)));
+        return new Response(JSON.stringify({ name: "ok" }), { status: 200 });
+      },
+      fcm: { projectId: "p", getAccessToken: async () => "t" },
+    });
+    const resPreserve = await hintHandler(
+      new Request("https://relay.example/v1/push", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          hostId: "host_hint_preserve",
+          platform: "android",
+          pushToken: "tok_preserve",
+          kind: "worker_finished",
+          privacyMode: "summary",
+          title: "t",
+          body: "b",
+          projectId: null,
+          encryptedRoutesHint: { v: 1, hostId: "host_hint_preserve", iv: "iv1", ct: "ct1" },
+        }),
+      }),
+    );
+    // Handler with normal maxBodyBytes to verify forwarding
+    const hintHandlerFull = createPushRelayHandler({
+      fetch: async (_url, init) => {
+        capturedHints.push(JSON.parse(String(init?.body)));
+        return new Response(JSON.stringify({ name: "ok" }), { status: 200 });
+      },
+      fcm: { projectId: "p", getAccessToken: async () => "t" },
+    });
+    expect(resPreserve.status).toBe(413);
+    const resFull = await hintHandlerFull(
+      new Request("https://relay.example/v1/push", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          hostId: "host_hint_preserve",
+          platform: "android",
+          pushToken: "tok_preserve",
+          kind: "worker_finished",
+          privacyMode: "summary",
+          title: "t",
+          body: "b",
+          projectId: null,
+          encryptedRoutesHint: { v: 1, hostId: "host_hint_preserve", iv: "iv1", ct: "ct1" },
+        }),
+      }),
+    );
+    expect(resFull.status).toBe(200);
+    expect(
+      (capturedHints[0] as { message?: { data?: { encryptedRoutesHint?: string } } }).message?.data
+        ?.encryptedRoutesHint,
+    ).toBe(JSON.stringify({ v: 1, hostId: "host_hint_preserve", iv: "iv1", ct: "ct1" }));
+
+    // Slow cancel stream still returns 413 immediately
+    const hungCancelStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(128).fill(0x61));
+      },
+      cancel() {
+        return new Promise(() => {}); // Intentionally never resolves
+      },
+    });
+    const hungCancelRes = await hintHandler(
+      new Request("https://relay.example/v1/push", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: hungCancelStream,
+        duplex: "half",
+      } as RequestInit),
+    );
+    expect(hungCancelRes.status).toBe(413);
+
+    // Node server with trustProxy: respects x-real-ip when x-forwarded-for is missing, falls back when blank, and returns 413 on mid-stream chunked overflow
+    const trustedServer = await startPushRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      trustProxy: true,
+      config: {
+        maxBodyBytes: 256,
+        rateLimit: {
+          ip: { capacity: 1, refillRatePerSecond: 0.01 },
+          token: { capacity: 100, refillRatePerSecond: 10 },
+        },
+        fetch: async () => new Response(JSON.stringify({ name: "ok" }), { status: 200 }),
+        fcm: { projectId: "p", getAccessToken: async () => "t" },
+      },
+    });
+    try {
+      const sendTrusted = (headers: Record<string, string>, token: string) =>
+        fetch(`http://127.0.0.1:${trustedServer.port}/v1/push`, {
+          method: "POST",
+          headers: { "content-type": "application/json", ...headers },
+          body: JSON.stringify({
+            hostId: "host_1",
+            platform: "android",
+            pushToken: token,
+            kind: "worker_finished",
+            privacyMode: "summary",
+            title: "t",
+            body: "b",
+            projectId: null,
+          }),
+        });
+      expect((await sendTrusted({ "x-real-ip": "198.51.100.10" }, "tok-xri-1")).status).toBe(200);
+      expect((await sendTrusted({ "x-real-ip": "198.51.100.11" }, "tok-xri-2")).status).toBe(200);
+      expect((await sendTrusted({ "x-forwarded-for": "   " }, "tok-blank-1")).status).toBe(200);
+      expect((await sendTrusted({ "x-forwarded-for": "" }, "tok-blank-2")).status).toBe(429);
+
+      // Mid-stream chunked request > 256 bytes returns HTTP 413 cleanly over TCP
+      const http = await import("node:http");
+      const chunkedStatus = await new Promise<number>((resolve, reject) => {
+        const req = http.request(
+          {
+            host: "127.0.0.1",
+            port: trustedServer.port,
+            path: "/v1/push",
+            method: "POST",
+            headers: { "content-type": "application/json", "transfer-encoding": "chunked" },
+          },
+          (res) => {
+            res.resume();
+            res.on("end", () => resolve(res.statusCode ?? 0));
+          },
+        );
+        req.on("error", reject);
+        req.write("a".repeat(200));
+        setTimeout(() => {
+          req.write("b".repeat(200));
+          req.end();
+        }, 10);
+      });
+      expect(chunkedStatus).toBe(413);
+    } finally {
+      await trustedServer.close();
     }
   });
 });

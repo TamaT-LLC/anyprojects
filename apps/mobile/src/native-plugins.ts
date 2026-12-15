@@ -249,12 +249,6 @@ function adaptBiometricsPlugin(candidate: unknown): BiometricsPluginLike | null 
   if (!isRecord(candidate)) {
     return null;
   }
-  if (
-    typeof candidate["isAvailable"] === "function" &&
-    typeof candidate["verifyIdentity"] === "function"
-  ) {
-    return candidate as unknown as BiometricsPluginLike;
-  }
   const checkBiometry = candidate["checkBiometry"];
   const authenticate = candidate["authenticate"];
   if (typeof checkBiometry === "function" && typeof authenticate === "function") {
@@ -281,6 +275,12 @@ function adaptBiometricsPlugin(candidate: unknown): BiometricsPluginLike | null 
         });
       },
     };
+  }
+  if (
+    typeof candidate["isAvailable"] === "function" &&
+    typeof candidate["verifyIdentity"] === "function"
+  ) {
+    return candidate as unknown as BiometricsPluginLike;
   }
   return null;
 }
@@ -608,10 +608,11 @@ export async function resolveNativePlugins(
     overrides.biometrics ??
       getInjectedPlugin(
         "biometrics",
-        ["NativeBiometric", "BiometricAuth"],
+        ["NativeBiometric", "BiometricAuthNative", "BiometricAuth"],
         adaptBiometricsPlugin,
       ) ??
-      (nativeShell && isNativePluginAvailable(["BiometricAuth", "NativeBiometric"])
+      (nativeShell &&
+      isNativePluginAvailable(["BiometricAuthNative", "BiometricAuth", "NativeBiometric"])
         ? await resolveModuleAdapter(async () => {
             const mod = await import("@aparajita/capacitor-biometric-auth");
             return adaptBiometricsPlugin(mod.BiometricAuth);

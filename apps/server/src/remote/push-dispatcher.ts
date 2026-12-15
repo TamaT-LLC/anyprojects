@@ -44,7 +44,11 @@ export interface PushNotificationDispatcherOptions {
   readonly hostId: string;
   readonly notificationHub: DesktopNotificationHub;
   readonly listActiveSubscriptions: (nowMs?: number) => readonly ActivePushSubscriptionRecord[];
-  readonly deleteSubscription: (deviceId: string, pushToken: string) => void;
+  readonly deleteSubscription: (
+    deviceId: string,
+    pushToken: string,
+    expectedRelayUrl?: string | null,
+  ) => void;
   readonly isDeviceForeground: (deviceId: string) => boolean;
   readonly getActiveRoutes: () => readonly CompanionRouteEndpoint[];
   readonly relayUrl?: string;
@@ -252,11 +256,8 @@ interface PushJob {
   readonly event: DesktopNotificationEvent;
   readonly deviceId: string;
   readonly pushToken: string;
-}
-
-interface ActiveSleep {
-  readonly timer: ReturnType<typeof setTimeout>;
-  readonly resolve: () => void;
+  attempt: number;
+  nextAttemptAt: number;
 }
 
 /**
@@ -275,8 +276,8 @@ export class PushNotificationDispatcher {
   private readonly now: () => number;
 
   private readonly pendingJobs: PushJob[] = [];
-  private readonly activeSleeps = new Set<ActiveSleep>();
   private readonly unsubscribeHub: () => void;
+  private wakeupTimer: ReturnType<typeof setTimeout> | null = null;
   private processing = false;
   private closed = false;
   private idleResolvers: Array<() => void> = [];
@@ -369,17 +370,22 @@ export class PushNotificationDispatcher {
         event,
         deviceId: sub.deviceId,
         pushToken: sub.pushToken,
+        attempt: 0,
+        nextAttemptAt: this.now(),
       });
       added = true;
     }
 
-    if (added && !this.processing) {
-      void this.drainQueue();
+    if (added) {
+      this.clearWakeupTimer();
+      if (!this.processing) {
+        void this.drainQueue();
+      }
     }
   }
 
   async flush(): Promise<void> {
-    if (!this.processing && this.pendingJobs.length === 0) {
+    if (!this.processing && this.pendingJobs.length === 0 && this.wakeupTimer === null) {
       return;
     }
     await new Promise<void>((resolve) => {
@@ -394,15 +400,38 @@ export class PushNotificationDispatcher {
     this.closed = true;
     this.unsubscribeHub();
     this.pendingJobs.length = 0;
-    for (const entry of Array.from(this.activeSleeps)) {
-      clearTimeout(entry.timer);
-      entry.resolve();
-    }
-    this.activeSleeps.clear();
-    this.resolveIdle();
+    this.clearWakeupTimer();
+    this.resolveIdleIfDone(true);
   }
 
-  private resolveIdle(): void {
+  private clearWakeupTimer(): void {
+    if (this.wakeupTimer) {
+      clearTimeout(this.wakeupTimer);
+      this.wakeupTimer = null;
+    }
+  }
+
+  private scheduleWakeup(delayMs: number): void {
+    this.clearWakeupTimer();
+    if (this.closed || this.pendingJobs.length === 0) {
+      return;
+    }
+    this.wakeupTimer = setTimeout(
+      () => {
+        this.wakeupTimer = null;
+        if (!this.closed && !this.processing) {
+          void this.drainQueue();
+        }
+      },
+      Math.max(0, delayMs),
+    );
+    this.wakeupTimer.unref?.();
+  }
+
+  private resolveIdleIfDone(force = false): void {
+    if (!force && (this.processing || this.pendingJobs.length > 0 || this.wakeupTimer !== null)) {
+      return;
+    }
     if (this.idleResolvers.length === 0) {
       return;
     }
@@ -420,114 +449,128 @@ export class PushNotificationDispatcher {
     this.processing = true;
     try {
       while (!this.closed && this.pendingJobs.length > 0) {
-        const job = this.pendingJobs.shift();
+        const nowMs = this.now();
+        let readyIndex = -1;
+        let earliestFutureAt = Number.POSITIVE_INFINITY;
+        for (let i = 0; i < this.pendingJobs.length; i += 1) {
+          const candidate = this.pendingJobs[i];
+          if (!candidate) {
+            continue;
+          }
+          if (candidate.nextAttemptAt <= nowMs) {
+            readyIndex = i;
+            break;
+          }
+          if (candidate.nextAttemptAt < earliestFutureAt) {
+            earliestFutureAt = candidate.nextAttemptAt;
+          }
+        }
+        if (readyIndex < 0) {
+          if (Number.isFinite(earliestFutureAt)) {
+            this.scheduleWakeup(Math.max(0, earliestFutureAt - nowMs));
+          }
+          return;
+        }
+        const [job] = this.pendingJobs.splice(readyIndex, 1);
         if (!job) {
           continue;
         }
-        await this.deliverJobWithRetry(job);
+        await this.deliverJobAttempt(job);
       }
     } finally {
       this.processing = false;
-      this.resolveIdle();
+      this.resolveIdleIfDone();
     }
   }
 
-  private async deliverJobWithRetry(job: PushJob): Promise<void> {
-    for (let attempt = 0; attempt <= this.maxRetries; attempt += 1) {
-      if (this.closed) {
-        return;
-      }
-      const defaultRelay = this.options.relayUrl ?? process.env["ANYPROJECTS_PUSH_RELAY_URL"] ?? "";
-      const allowedOrigins = this.getAllowedOrigins(defaultRelay);
-      const liveTarget = this.findCurrentValidSubscription(job, defaultRelay, allowedOrigins);
-      if (!liveTarget) {
-        // Subscription was revoked, unregistered, filtered out, disallowed, or moved foreground.
-        return;
-      }
-
-      const payload = buildPushRelayPayload(
-        this.options.hostId,
-        job.event,
-        liveTarget.sub,
-        this.options.getActiveRoutes(),
-      );
-      const body = JSON.stringify(payload);
-      let retryWaitMs = this.retryDelayMs * (attempt + 1);
-
-      try {
-        const res = await this.fetchFn(liveTarget.relayEndpoint, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body,
-          signal: AbortSignal.timeout(this.requestTimeoutMs),
-        });
-
-        let unregistered = res.status === 410;
-        if (!unregistered && !res.ok) {
-          try {
-            const data: unknown = await res.json();
-            if (
-              typeof data === "object" &&
-              data !== null &&
-              (data as { readonly status?: unknown }).status === "unregistered"
-            ) {
-              unregistered = true;
-            }
-          } catch {
-            // ignore non-JSON error bodies
-          }
-        }
-
-        if (unregistered) {
-          try {
-            this.options.deleteSubscription(liveTarget.sub.deviceId, liveTarget.sub.pushToken);
-          } catch {
-            // ignore DB deletion failures
-          }
-          return;
-        }
-
-        if (res.ok || (res.status >= 400 && res.status < 500 && res.status !== 429)) {
-          return;
-        }
-
-        if (res.status === 429) {
-          const parsedAfter = parseRetryAfterMs(
-            res.headers?.get("retry-after"),
-            this.now(),
-            this.maxRetryAfterMs,
-          );
-          if (parsedAfter !== null && parsedAfter > 0) {
-            retryWaitMs = parsedAfter;
-          }
-        }
-      } catch {
-        // transient network / timeout error -> retry up to maxRetries
-      }
-
-      if (attempt < this.maxRetries && !this.closed && retryWaitMs > 0) {
-        await this.sleep(retryWaitMs);
-      }
-    }
-  }
-
-  private sleep(ms: number): Promise<void> {
+  private async deliverJobAttempt(job: PushJob): Promise<void> {
     if (this.closed) {
-      return Promise.resolve();
+      return;
     }
-    return new Promise((resolve) => {
-      const entry: ActiveSleep = {
-        timer: setTimeout(() => {
-          this.activeSleeps.delete(entry);
-          resolve();
-        }, ms),
-        resolve: () => {
-          this.activeSleeps.delete(entry);
-          resolve();
-        },
-      };
-      entry.timer.unref?.();
-      this.activeSleeps.add(entry);
-    });
+    const defaultRelay = this.options.relayUrl ?? process.env["ANYPROJECTS_PUSH_RELAY_URL"] ?? "";
+    const allowedOrigins = this.getAllowedOrigins(defaultRelay);
+    const liveTarget = this.findCurrentValidSubscription(job, defaultRelay, allowedOrigins);
+    if (!liveTarget) {
+      // Subscription was revoked, unregistered, filtered out, disallowed, or moved foreground.
+      return;
+    }
+
+    const payload = buildPushRelayPayload(
+      this.options.hostId,
+      job.event,
+      liveTarget.sub,
+      this.options.getActiveRoutes(),
+    );
+    const body = JSON.stringify(payload);
+    let retryWaitMs = this.retryDelayMs * (job.attempt + 1);
+
+    try {
+      const res = await this.fetchFn(liveTarget.relayEndpoint, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body,
+        redirect: "error",
+        signal: AbortSignal.timeout(this.requestTimeoutMs),
+      });
+
+      let unregistered = res.status === 410;
+      if (!unregistered && !res.ok) {
+        try {
+          const data: unknown = await res.json();
+          if (
+            typeof data === "object" &&
+            data !== null &&
+            (data as { readonly status?: unknown }).status === "unregistered"
+          ) {
+            unregistered = true;
+          }
+        } catch {
+          // ignore non-JSON error bodies
+        }
+      }
+
+      if (unregistered) {
+        try {
+          this.options.deleteSubscription(
+            liveTarget.sub.deviceId,
+            liveTarget.sub.pushToken,
+            liveTarget.sub.relayUrl,
+          );
+        } catch {
+          // ignore DB deletion failures
+        }
+        return;
+      }
+
+      if (res.ok || (res.status >= 400 && res.status < 500 && res.status !== 429)) {
+        return;
+      }
+
+      if (res.status === 429) {
+        const parsedAfter = parseRetryAfterMs(
+          res.headers?.get("retry-after"),
+          this.now(),
+          this.maxRetryAfterMs,
+        );
+        if (parsedAfter !== null && parsedAfter > 0) {
+          retryWaitMs = parsedAfter;
+        }
+      }
+    } catch {
+      // transient network / timeout / redirect error -> retry up to maxRetries
+    }
+
+    if (job.attempt < this.maxRetries && !this.closed) {
+      if (this.pendingJobs.length >= this.maxQueueSize) {
+        this.pendingJobs.shift();
+      }
+      this.pendingJobs.push({
+        event: job.event,
+        deviceId: job.deviceId,
+        pushToken: job.pushToken,
+        attempt: job.attempt + 1,
+        nextAttemptAt: this.now() + Math.max(0, retryWaitMs),
+      });
+    }
   }
 }

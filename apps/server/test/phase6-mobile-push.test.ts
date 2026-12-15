@@ -766,7 +766,7 @@ describe("Phase 6 PushNotificationDispatcher, DaemonLifecycle notifications, and
       pushToken: "tok-revoke",
       privacyMode: "summary",
       filter: DEFAULT_PUSH_SUBSCRIPTION_FILTER,
-      updatedAt: 100,
+      updatedAt: 200,
     });
     mainDb.upsertPushSubscription({
       deviceId: dRedact.device.id,
@@ -981,5 +981,175 @@ describe("Phase 6 PushNotificationDispatcher, DaemonLifecycle notifications, and
 
     await wsGateway.close();
     mainDb.close();
+  });
+
+  it("schedules Retry-After non-blockingly per job, enforces redirect=error, and avoids deleting re-registered relay subscriptions on 410", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: false });
+    try {
+      const mainDb = new MainDb(":memory:");
+      const hub = new DesktopNotificationHub();
+      const pairing = new DevicePairingService({ store: mainDb });
+      const genPub = async () => {
+        const kp = await globalThis.crypto.subtle.generateKey(
+          { name: "ECDSA", namedCurve: "P-256" },
+          true,
+          ["sign", "verify"],
+        );
+        return Buffer.from(await globalThis.crypto.subtle.exportKey("spki", kp.publicKey)).toString(
+          "base64url",
+        );
+      };
+
+      const devA = pairing.registerE2eeDevice({
+        deviceName: "RateLimited",
+        scope: "supervisor",
+        publicKeySpkiBase64Url: await genPub(),
+      });
+      const devB = pairing.registerE2eeDevice({
+        deviceName: "OtherRelay",
+        scope: "supervisor",
+        publicKeySpkiBase64Url: await genPub(),
+      });
+
+      mainDb.upsertPushSubscription({
+        deviceId: devA.device.id,
+        platform: "ios",
+        pushToken: "tok-a",
+        privacyMode: "summary",
+        filter: DEFAULT_PUSH_SUBSCRIPTION_FILTER,
+        relayUrl: "https://relay-a.example.com",
+        updatedAt: 200,
+      });
+      mainDb.upsertPushSubscription({
+        deviceId: devB.device.id,
+        platform: "ios",
+        pushToken: "tok-b",
+        privacyMode: "summary",
+        filter: DEFAULT_PUSH_SUBSCRIPTION_FILTER,
+        relayUrl: "https://relay-b.example.com",
+        updatedAt: 100,
+      });
+
+      const sentLog: Array<{
+        url: string;
+        token: string;
+        redirect: string | undefined;
+        at: number;
+      }> = [];
+      let devACalls = 0;
+
+      const dispatcher = new PushNotificationDispatcher({
+        hostId: "host-nonblock",
+        notificationHub: hub,
+        listActiveSubscriptions: (nowMs) => mainDb.listActivePushSubscriptions(nowMs),
+        deleteSubscription: (id, tok, relay) => mainDb.deletePushSubscription(id, tok, relay),
+        isDeviceForeground: () => false,
+        getActiveRoutes: () => [],
+        allowedRelayUrls: ["https://relay-a.example.com", "https://relay-b.example.com"],
+        maxRetries: 1,
+        retryDelayMs: 50,
+        fetchFn: async (input, init) => {
+          const url = String(input);
+          const payload = JSON.parse(String(init?.body)) as PushRelayPayload;
+          sentLog.push({
+            url,
+            token: payload.pushToken,
+            redirect: init?.redirect,
+            at: Date.now(),
+          });
+          if (payload.pushToken === "tok-a") {
+            devACalls += 1;
+            if (devACalls === 1) {
+              return {
+                ok: false,
+                status: 429,
+                headers: new Headers({ "retry-after": "5" }),
+                json: async () => ({ error: "rate_limited" }),
+              };
+            }
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        },
+      });
+
+      hub.publish({
+        kind: "worker_finished",
+        projectId: "proj-nb",
+        title: "Non-blocking retry",
+        body: "Done",
+      });
+
+      // Allow microtasks for devA first 429 and devB immediate dispatch without advancing 5s timer
+      await vi.advanceTimersByTimeAsync(100);
+      expect(sentLog.map((s) => `${s.token}@${s.url}`)).toEqual([
+        "tok-a@https://relay-a.example.com/v1/push",
+        "tok-b@https://relay-b.example.com/v1/push",
+      ]);
+      expect(sentLog.every((s) => s.redirect === "error")).toBe(true);
+
+      // Before 5000ms Retry-After expires, tok-a has NOT retried yet
+      await vi.advanceTimersByTimeAsync(4_500);
+      expect(devACalls).toBe(1);
+
+      // Once 5000ms elapses, tok-a retries with the same token
+      await vi.advanceTimersByTimeAsync(500);
+      await dispatcher.flush();
+      expect(devACalls).toBe(2);
+      expect(sentLog.map((s) => s.token)).toEqual(["tok-a", "tok-b", "tok-a"]);
+      dispatcher.close();
+
+      // Conditional 410 delete: if device re-registered same token to relay B before relay A 410 arrives, preserve relay B row
+      mainDb.upsertPushSubscription({
+        deviceId: devA.device.id,
+        platform: "ios",
+        pushToken: "tok-a",
+        privacyMode: "summary",
+        filter: DEFAULT_PUSH_SUBSCRIPTION_FILTER,
+        relayUrl: "https://relay-b.example.com",
+        updatedAt: 300,
+      });
+      const reregDispatcher = new PushNotificationDispatcher({
+        hostId: "host-cond-del",
+        notificationHub: hub,
+        listActiveSubscriptions: () => [
+          {
+            deviceId: devA.device.id,
+            platform: "ios",
+            pushToken: "tok-a",
+            privacyMode: "summary",
+            filter: DEFAULT_PUSH_SUBSCRIPTION_FILTER,
+            appVersion: null,
+            routeHintKeyHex: null,
+            relayUrl: "https://relay-a.example.com",
+            updatedAt: 200,
+          },
+        ],
+        deleteSubscription: (id, tok, relay) => mainDb.deletePushSubscription(id, tok, relay),
+        isDeviceForeground: () => false,
+        getActiveRoutes: () => [],
+        allowedRelayUrls: ["https://relay-a.example.com"],
+        fetchFn: async () => ({
+          ok: false,
+          status: 410,
+          json: async () => ({ status: "unregistered" }),
+        }),
+      });
+      hub.publish({
+        kind: "worker_finished",
+        projectId: "proj-del",
+        title: "Stale 410",
+        body: "Ignore",
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      await reregDispatcher.flush();
+      expect(mainDb.listPushSubscriptionsForDevice(devA.device.id)).toHaveLength(1);
+      expect(mainDb.listPushSubscriptionsForDevice(devA.device.id)[0]?.relayUrl).toBe(
+        "https://relay-b.example.com",
+      );
+      reregDispatcher.close();
+      mainDb.close();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

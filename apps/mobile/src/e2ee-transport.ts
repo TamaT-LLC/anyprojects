@@ -6,6 +6,7 @@ import {
   type E2eeResumeAuthPayload,
   type E2eeServerAuthOkPayload,
   type E2eeServerHelloFrame,
+  type E2eeServerRevokedPayload,
   type EncryptedRouteHintEnvelope,
   type PushPlatform,
 } from "@anyprojects/contracts";
@@ -132,11 +133,18 @@ export interface E2eeSocketFactoryOptions {
   ) => E2eeSessionTarget | null | Promise<E2eeSessionTarget | null>;
   readonly createRawSocket?: (url: string) => WebSocketLike;
   readonly handshakeTimeoutMs?: number;
-  readonly onAuthOk?: (
-    payload: E2eeServerAuthOkPayload,
-    target: E2eeSessionTarget,
-    socketId?: number,
-  ) => void | Promise<void>;
+  readonly onAuthOk?:
+    | ((payload: E2eeServerAuthOkPayload, target: E2eeSessionTarget, socketId?: number) => void)
+    | ((
+        payload: E2eeServerAuthOkPayload,
+        target: E2eeSessionTarget,
+        socketId?: number,
+      ) => Promise<boolean | undefined>)
+    | ((
+        payload: E2eeServerAuthOkPayload,
+        target: E2eeSessionTarget,
+        socketId?: number,
+      ) => Promise<void>);
   readonly onDecryptedMessage?: (
     plaintext: string,
     target: E2eeSessionTarget,
@@ -780,6 +788,22 @@ function parseServerAuthOkPayload(value: unknown): E2eeServerAuthOkPayload | nul
   return value as unknown as E2eeServerAuthOkPayload;
 }
 
+function parseServerRevokedPayload(value: unknown): E2eeServerRevokedPayload | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return null;
+  }
+  const rec = value as Record<string, unknown>;
+  if (
+    rec["t"] !== "e2ee.revoked" ||
+    typeof rec["hostId"] !== "string" ||
+    typeof rec["deviceId"] !== "string" ||
+    typeof rec["reason"] !== "string"
+  ) {
+    return null;
+  }
+  return value as unknown as E2eeServerRevokedPayload;
+}
+
 function createCloseEvent(code: number, reason: string, wasClean: boolean): CloseEvent {
   if (typeof CloseEvent === "function") {
     return new CloseEvent("close", { code, reason, wasClean });
@@ -878,14 +902,16 @@ export function createE2eeSocketFactory(
       return createNoTargetClosedSocket();
     }
 
+    const isAsyncTarget = isPromiseLike(targetOrPromise);
     let target: E2eeSessionTarget | null = isPromiseLike(targetOrPromise) ? null : targetOrPromise;
     let raw: WebSocketLike | null = null;
     let readyState = WS_CONNECTING;
     let handshakePhase: "hello" | "auth" | "established" | "closed" = "hello";
     let established = false;
-    let hostAuthenticated = false;
     let closedNotified = false;
+    let handshakeErrorNotified = false;
     let revokedNotified = false;
+    let authenticatedDeviceId: string | null = null;
     let wrapperCloseEmitted = false;
     let clientNonceBytes: Uint8Array<ArrayBuffer> | null = null;
     let clientNonceBase64Url = "";
@@ -902,6 +928,14 @@ export function createE2eeSocketFactory(
       }
       closedNotified = true;
       options.onSocketClosed?.(target, socketId);
+    };
+
+    const notifyHandshakeErrorOnce = (err: Error): void => {
+      if (handshakeErrorNotified) {
+        return;
+      }
+      handshakeErrorNotified = true;
+      options.onHandshakeError?.(err, target, socketId);
     };
 
     const emitWrapperCloseOnce = (code: number, reason: string, wasClean: boolean): void => {
@@ -928,7 +962,7 @@ export function createE2eeSocketFactory(
       readyState = WS_CLOSED;
       clearHandshakeTimer();
       notifySocketClosedOnce();
-      options.onHandshakeError?.(err, target, socketId);
+      notifyHandshakeErrorOnce(err);
       if (raw) {
         safeCloseRawSocket(raw, closeCode, err.message);
       }
@@ -1066,7 +1100,6 @@ export function createE2eeSocketFactory(
         if (!validSig) {
           throw new E2eeTransportError("SIGNATURE_INVALID", "Host handshake signature invalid");
         }
-        hostAuthenticated = true;
 
         const subtle = getSubtle();
         const serverEphRaw = normalizePeerEcdhRawKey(serverHello.serverEphPubKey);
@@ -1133,19 +1166,66 @@ export function createE2eeSocketFactory(
       }
 
       const plaintext = await channel.openText(box);
+      const tryHandleAuthenticatedRevocation = (decodedJson: unknown): boolean => {
+        const revoked = parseServerRevokedPayload(decodedJson);
+        if (!revoked) {
+          return false;
+        }
+        const expectedDeviceId =
+          authenticatedDeviceId ??
+          (activeTarget.auth.kind === "resume" ? activeTarget.auth.deviceId : null);
+        if (
+          expectedDeviceId === null ||
+          revoked.hostId !== activeTarget.hostId ||
+          revoked.deviceId !== expectedDeviceId
+        ) {
+          throw new E2eeTransportError(
+            "HANDSHAKE_FAILED",
+            "Revocation notice does not match active host/device session",
+          );
+        }
+        handshakePhase = "closed";
+        readyState = WS_CLOSED;
+        clearHandshakeTimer();
+        notifySocketClosedOnce();
+        if (!revokedNotified) {
+          revokedNotified = true;
+          options.onRemoteRevoked?.(activeTarget.hostId, revoked.reason);
+        }
+        safeCloseRawSocket(activeRaw, WS_CLOSE_REMOTE_REVOKED, revoked.reason);
+        emitWrapperCloseOnce(
+          WS_CLOSE_REMOTE_REVOKED,
+          truncateUtf8Bytes(revoked.reason, WS_CLOSE_REASON_MAX_BYTES),
+          true,
+        );
+        return true;
+      };
+
       if (handshakePhase === "auth") {
-        let authOkUnknown: unknown;
+        let authUnknown: unknown;
         try {
-          authOkUnknown = JSON.parse(plaintext);
+          authUnknown = JSON.parse(plaintext);
         } catch {
           throw new E2eeTransportError("HANDSHAKE_FAILED", "Auth response is not valid JSON");
         }
-        const authOk = parseServerAuthOkPayload(authOkUnknown);
+        if (tryHandleAuthenticatedRevocation(authUnknown)) {
+          return;
+        }
+        const authOk = parseServerAuthOkPayload(authUnknown);
         if (!authOk || authOk.hostId !== activeTarget.hostId) {
           throw new E2eeTransportError("HANDSHAKE_FAILED", "Expected e2ee.auth.ok payload");
         }
-        await options.onAuthOk?.(authOk, activeTarget, socketId);
+        authenticatedDeviceId = authOk.deviceId;
+        const shouldContinue = await options.onAuthOk?.(authOk, activeTarget, socketId);
         if ((handshakePhase as string) === "closed") {
+          return;
+        }
+        if (shouldContinue === false) {
+          handshakePhase = "closed";
+          readyState = WS_CLOSED;
+          clearHandshakeTimer();
+          safeCloseRawSocket(activeRaw, 1000, "Host selection changed");
+          emitWrapperCloseOnce(1000, "Host selection changed", true);
           return;
         }
         clearHandshakeTimer();
@@ -1155,18 +1235,27 @@ export function createE2eeSocketFactory(
         options.onSocketReady?.(
           (msg) => wrapper.send(msg),
           () => {
-            if (handshakePhase !== "closed") {
-              safeCloseRawSocket(activeRaw, 4000, "route-changed");
-            }
+            wrapper.close(4000, "route-changed");
           },
           activeTarget,
           socketId,
         );
-        wrapper.onopen?.(createBasicEvent("open"));
+        if ((handshakePhase as string) === "established" && readyState === WS_OPEN) {
+          wrapper.onopen?.(createBasicEvent("open"));
+        }
         return;
       }
 
       if (handshakePhase === "established") {
+        let parsedPlaintext: unknown;
+        try {
+          parsedPlaintext = JSON.parse(plaintext);
+        } catch {
+          parsedPlaintext = null;
+        }
+        if (parsedPlaintext !== null && tryHandleAuthenticatedRevocation(parsedPlaintext)) {
+          return;
+        }
         options.onDecryptedMessage?.(plaintext, activeTarget, socketId);
         wrapper.onmessage?.(createMessageEvent(plaintext));
       }
@@ -1178,7 +1267,20 @@ export function createE2eeSocketFactory(
       }
       target = resolvedTarget;
       const connectUrl = resolvedTarget.wsUrlOverride ?? requestedUrl;
-      const activeRaw = createRawSocket(connectUrl);
+      let activeRaw: WebSocketLike;
+      try {
+        activeRaw = createRawSocket(connectUrl);
+      } catch (err: unknown) {
+        const normalized = err instanceof Error ? err : new Error(String(err));
+        if (isAsyncTarget) {
+          failHandshake(normalized, WS_CLOSE_E2EE_PROTOCOL_ERROR);
+        } else {
+          queueMicrotask(() => {
+            failHandshake(normalized, WS_CLOSE_E2EE_PROTOCOL_ERROR);
+          });
+        }
+        return;
+      }
       raw = activeRaw;
 
       activeRaw.onopen = () => {
@@ -1213,7 +1315,14 @@ export function createE2eeSocketFactory(
         });
       };
 
+      let inFlightMessageCount = 0;
+      let rawCloseReceived = false;
+
       activeRaw.onmessage = (ev: MessageEvent) => {
+        if (rawCloseReceived || handshakePhase === "closed") {
+          return;
+        }
+        inFlightMessageCount += 1;
         pendingMessageChain = pendingMessageChain
           .then(() => handleRawMessage(resolvedTarget, activeRaw, ev.data))
           .catch((err: unknown) => {
@@ -1221,6 +1330,9 @@ export function createE2eeSocketFactory(
               err instanceof Error ? err : new Error(String(err)),
               WS_CLOSE_E2EE_PROTOCOL_ERROR,
             );
+          })
+          .finally(() => {
+            inFlightMessageCount = Math.max(0, inFlightMessageCount - 1);
           });
       };
 
@@ -1231,23 +1343,40 @@ export function createE2eeSocketFactory(
         wrapper.onerror?.(createBasicEvent("error"));
       };
 
-      activeRaw.onclose = (ev?: CloseEvent) => {
+      const finalizeRawClose = (ev?: CloseEvent) => {
+        if (wrapperCloseEmitted) {
+          return;
+        }
         const wasClosingByWrapper = handshakePhase === "closed";
+        const wasHandshakeIncomplete = handshakePhase === "hello" || handshakePhase === "auth";
         clearHandshakeTimer();
         handshakePhase = "closed";
         readyState = WS_CLOSED;
-        notifySocketClosedOnce();
         const code = ev?.code ?? 1006;
         const reason = ev?.reason ?? "";
-        if (code === WS_CLOSE_REMOTE_REVOKED && hostAuthenticated && !revokedNotified) {
-          revokedNotified = true;
-          options.onRemoteRevoked?.(resolvedTarget.hostId, reason);
+        notifySocketClosedOnce();
+        if (!wasClosingByWrapper && wasHandshakeIncomplete) {
+          notifyHandshakeErrorOnce(
+            new E2eeTransportError(
+              "HANDSHAKE_FAILED",
+              reason || `WebSocket closed during E2EE handshake (${code})`,
+            ),
+          );
         }
         if (wasClosingByWrapper) {
           emitWrapperCloseOnce(code, reason, ev?.wasClean ?? true);
           return;
         }
         emitWrapperCloseOnce(code, reason, ev?.wasClean ?? false);
+      };
+
+      activeRaw.onclose = (ev?: CloseEvent) => {
+        rawCloseReceived = true;
+        if (inFlightMessageCount > 0 && handshakePhase !== "closed") {
+          void pendingMessageChain.finally(() => finalizeRawClose(ev));
+          return;
+        }
+        finalizeRawClose(ev);
       };
 
       if (activeRaw.readyState === WS_OPEN) {

@@ -175,7 +175,13 @@ describe("qr-svg pure TypeScript QR encoder", () => {
 
     const decodeSegments = (
       text: string,
-    ): { hasEci: boolean; eciAssignment: number | null; decodedText: string } => {
+    ): {
+      hasEci: boolean;
+      eciAssignment: number | null;
+      decodedText: string;
+      dataCodewords: readonly number[];
+      ecCodewords: readonly number[];
+    } => {
       const rendered = renderQrSvg(text, { margin: 4 });
       const size = rendered.moduleCount;
       const version = (size - 17) / 4;
@@ -325,15 +331,30 @@ describe("qr-svg pure TypeScript QR encoder", () => {
         hasEci,
         eciAssignment,
         decodedText: new TextDecoder().decode(out),
+        dataCodewords: dataBytes,
+        ecCodewords: codewords.slice(dataBytes.length),
       };
     };
 
     const asciiDecoded = decodeSegments("pair://ascii-only-1");
-    expect(asciiDecoded).toEqual({
+    expect({
+      hasEci: asciiDecoded.hasEci,
+      eciAssignment: asciiDecoded.eciAssignment,
+      decodedText: asciiDecoded.decodedText,
+    }).toEqual({
       hasEci: false,
       eciAssignment: null,
       decodedText: "pair://ascii-only-1",
     });
+
+    // Known ISO/IEC 18004 Version 1-M byte-mode reference vector ("Hello, world!")
+    // independently verifying both data codewords and all 10 Reed-Solomon ECC codewords.
+    const helloDecoded = decodeSegments("Hello, world!");
+    expect(helloDecoded.decodedText).toBe("Hello, world!");
+    expect(helloDecoded.dataCodewords).toEqual([
+      64, 212, 134, 86, 198, 198, 242, 194, 7, 118, 247, 38, 198, 66, 16, 236,
+    ]);
+    expect(helloDecoded.ecCodewords).toEqual([156, 77, 46, 109, 108, 236, 155, 75, 48, 94]);
 
     const japaneseTicket = JSON.stringify({
       v: 1,

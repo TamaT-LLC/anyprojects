@@ -155,9 +155,19 @@ function isServerFrame(value: unknown): value is ServerFrame {
   }
   if (t === "mobile.pairingTicketIssued") {
     const frame = value as { commandId?: unknown; qrPayload?: unknown };
-    return (
-      typeof frame.commandId === "string" && parseMobilePairingQrPayload(frame.qrPayload) !== null
-    );
+    if (
+      typeof frame.commandId !== "string" ||
+      typeof frame.qrPayload !== "object" ||
+      frame.qrPayload === null
+    ) {
+      return false;
+    }
+    const normalizedQr = parseMobilePairingQrPayload(frame.qrPayload);
+    if (!normalizedQr) {
+      return false;
+    }
+    frame.qrPayload = normalizedQr;
+    return true;
   }
   return (
     t === "snapshot" ||
@@ -249,6 +259,8 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   let disposed = false;
   let activeProjectId = options.initialProjectId ?? "";
   let activeLiveThreads: string[] = [];
+  let skipStoreFallbackOnNextSubscribe = false;
+  let hasDisconnectedOnce = false;
 
   type MutableStreamFrame = { t: "stream"; mid: string; off: number; text: string };
   const pendingStreamQueue: MutableStreamFrame[] = [];
@@ -334,11 +346,15 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
 
   function buildSubscribeFrame(forceFullSnapshot = false): ClientFrame {
-    const projectId = activeProjectId || store.state.projectId;
+    const skipStoreFallback = skipStoreFallbackOnNextSubscribe;
+    skipStoreFallbackOnNextSubscribe = false;
+    const projectId = skipStoreFallback
+      ? activeProjectId || CHAT_SCOPE
+      : activeProjectId || store.state.projectId;
     const liveThreads =
       activeLiveThreads.length > 0
         ? activeLiveThreads
-        : store.state.selectedThreadId
+        : !skipStoreFallback && store.state.selectedThreadId
           ? [store.state.selectedThreadId]
           : [];
 
@@ -346,6 +362,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     // including reconnects while a project switch is outstanding.
     if (
       !forceFullSnapshot &&
+      !skipStoreFallback &&
       store.state.epoch !== null &&
       store.state.loadedProjectId === projectId
     ) {
@@ -591,6 +608,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       if (socket !== ws || disposed) {
         return;
       }
+      if (hasDisconnectedOnce) {
+        hasDisconnectedOnce = false;
+        store.dismissPairingTicket();
+      }
       sendSubscribe(false);
       batch(() => {
         setStatus("connected");
@@ -692,6 +713,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         });
         return;
       }
+      hasDisconnectedOnce = true;
       const nextAuthState = resolveRemoteAuthStateForCloseCode(ev?.code);
       if (nextAuthState !== "ok") {
         // Auth failures are terminal until the user supplies a (new) pairing token:
@@ -805,7 +827,9 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       if (next.resetSubscription === true) {
         activeProjectId = next.initialProjectId ?? CHAT_SCOPE;
         activeLiveThreads = [];
+        skipStoreFallbackOnNextSubscribe = true;
       }
+      hasDisconnectedOnce = false;
       clearPendingStreams();
       clearPendingQueries();
       forgetPreview(false);

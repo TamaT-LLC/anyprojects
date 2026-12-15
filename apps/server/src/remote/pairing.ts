@@ -8,6 +8,8 @@ import {
   type IssuedDeviceToken,
   isPairedDeviceActive,
   type MobilePairingTicketQrPayload,
+  measurePairingQrByteLength,
+  PAIRING_QR_MAX_DATA_CODEWORDS,
   PAIRING_TICKET_TTL_MS,
   type PairedDeviceRecord,
   type RemoteScope,
@@ -19,10 +21,57 @@ import { computeSpkiFingerprintHex, generateRouteHintKeyHex } from "./e2ee-crypt
 const DEVICE_TOKEN_RANDOM_BYTES = 32;
 const PAIRING_SECRET_RANDOM_BYTES = 32;
 const MAX_DEVICE_NAME_LENGTH = 100;
-const MAX_QR_JSON_BYTES = 660;
 const SHA256_HEX_LENGTH = 64;
 const HEX_RE = /^[0-9a-f]+$/i;
 const DEFAULT_SUGGESTED_DEVICE_NAME = "Mobile Companion";
+const COMPACT_ROUTE_LABELS: Readonly<Record<CompanionRouteEndpoint["kind"], string>> = {
+  lan: "LAN",
+  tailscale: "TS",
+  cloudflared: "CF",
+};
+
+function fitPairingQrPayload(
+  basePayload: MobilePairingTicketQrPayload,
+): MobilePairingTicketQrPayload {
+  if (measurePairingQrByteLength(basePayload) <= PAIRING_QR_MAX_DATA_CODEWORDS) {
+    return basePayload;
+  }
+  const compactRoutes: CompanionRouteEndpoint[] = basePayload.routes.map((route) => ({
+    ...route,
+    label: COMPACT_ROUTE_LABELS[route.kind] ?? route.kind,
+  }));
+  const compacted: MobilePairingTicketQrPayload = {
+    ...basePayload,
+    routes: compactRoutes,
+  };
+  if (measurePairingQrByteLength(compacted) <= PAIRING_QR_MAX_DATA_CODEWORDS) {
+    return compacted;
+  }
+  if (compactRoutes.length > 0) {
+    const selected: CompanionRouteEndpoint[] = [];
+    for (const route of compactRoutes) {
+      const candidate = [...selected, route];
+      if (
+        measurePairingQrByteLength({
+          ...basePayload,
+          routes: candidate,
+        }) <= PAIRING_QR_MAX_DATA_CODEWORDS
+      ) {
+        selected.push(route);
+      }
+    }
+    if (selected.length > 0) {
+      return {
+        ...basePayload,
+        routes: selected,
+      };
+    }
+  }
+  const measured = measurePairingQrByteLength(compacted);
+  throw new Error(
+    `Pairing QR payload (${measured} codewords) exceeds maximum ${PAIRING_QR_MAX_DATA_CODEWORDS} codewords`,
+  );
+}
 
 /** Persisted shape of a paired device. Raw bearer tokens are never stored, only hash/prefix. */
 export interface DeviceTokenRow {
@@ -254,7 +303,7 @@ export class DevicePairingService {
     const ticketSecret = randomBytes(PAIRING_SECRET_RANDOM_BYTES).toString("base64url");
     const expiresAt = nowMs + ttlMs;
 
-    const payload: MobilePairingTicketQrPayload = {
+    const payload = fitPairingQrPayload({
       v: 1,
       hostId: input.hostId,
       hostName: input.hostName,
@@ -265,13 +314,7 @@ export class DevicePairingService {
       suggestedDeviceName,
       scope,
       routes: input.routes,
-    };
-    const byteLen = Buffer.byteLength(JSON.stringify(payload), "utf8");
-    if (byteLen > MAX_QR_JSON_BYTES) {
-      throw new Error(
-        `Pairing QR payload (${byteLen} bytes) exceeds maximum ${MAX_QR_JSON_BYTES} bytes`,
-      );
-    }
+    });
 
     this.pairingTickets.set(ticketId, {
       ticketId,

@@ -6,6 +6,8 @@ import {
   type E2eeBoxFrame,
   type E2eeServerAuthOkPayload,
   type E2eeServerHelloFrame,
+  measurePairingQrByteLength,
+  PAIRING_QR_MAX_DATA_CODEWORDS,
   PAIRING_TICKET_TTL_MS,
   type ServerFrame,
 } from "@anyprojects/contracts";
@@ -381,7 +383,10 @@ describe("Phase 6 E2EE pairing tickets, DB v5 migration, and full WebCrypto hand
     verifyRaw.close();
 
     const reopened = new MainDb(dbPath);
-    expect(reopened.getDeviceToken("legacy-dev-1")?.deviceName).toBe("Legacy Browser");
+    const legacyRow = reopened.getDeviceToken("legacy-dev-1");
+    expect(legacyRow?.deviceName).toBe("Legacy Browser");
+    expect(legacyRow?.authMethod).toBe("token");
+    expect(legacyRow?.tokenHash).toBe("hash_legacy_1");
     reopened.upsertPushSubscription({
       deviceId: "legacy-dev-1",
       platform: "ios",
@@ -587,5 +592,37 @@ describe("Phase 6 E2EE pairing tickets, DB v5 migration, and full WebCrypto hand
       await wsGateway.close();
       mainDb.close();
     }
+  });
+
+  it("compacts route labels or trims routes to stay within 669 QR codewords when 3 routes have long hostnames", () => {
+    const db = new MainDb(":memory:");
+    const pairing = new DevicePairingService({ store: db });
+    const longRoutes = [
+      {
+        kind: "lan" as const,
+        wsUrl: "ws://192.168.100.250:43121/ws",
+        label: "LAN Direct",
+      },
+      {
+        kind: "tailscale" as const,
+        wsUrl: `wss://${"very-long-tailnet-host-alpha".padEnd(40, "a")}.tail1234.ts.net:8443/ws`,
+        label: "Tailscale Serve Over Private Tailnet",
+      },
+      {
+        kind: "cloudflared" as const,
+        wsUrl: `wss://${"very-long-tunnel-subdomain".padEnd(40, "b")}.example.com/ws`,
+        label: "Cloudflare Named Tunnel Public Endpoint",
+      },
+    ];
+    const ticket = pairing.issuePairingTicket({
+      hostId: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      hostName: "Takehiro MacBook Pro Studio",
+      hostPubKey: "A".repeat(88),
+      routes: longRoutes,
+    });
+    expect(measurePairingQrByteLength(ticket)).toBeLessThanOrEqual(PAIRING_QR_MAX_DATA_CODEWORDS);
+    expect(ticket.routes.length).toBeGreaterThanOrEqual(1);
+    expect(ticket.routes.every((r) => ["LAN", "TS", "CF"].includes(r.label))).toBe(true);
+    db.close();
   });
 });

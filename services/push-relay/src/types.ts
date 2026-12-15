@@ -5,6 +5,8 @@ export type PushPrivacyMode = "summary" | "redacted";
 export type PushTrustLevel = "trusted" | "untrusted";
 
 export interface EncryptedRoutesHintObject {
+  readonly v?: 1;
+  readonly hostId?: string;
   readonly iv: string;
   readonly ct: string;
   readonly tag?: string;

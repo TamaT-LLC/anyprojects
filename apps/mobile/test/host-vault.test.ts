@@ -188,11 +188,19 @@ describe("host-vault", () => {
     expect(keyStoreSpy.map.size).toBe(1);
     expect((await secureStorage.keys?.())?.value.length).toBeGreaterThan(0);
 
-    // Server revokes device with 4403
+    // Raw 4403 without authenticated e2ee.revoked preserves credentials
     let closeCode = 0;
     sock.onclose = (ev: CloseEvent) => {
       closeCode = ev.code;
     };
+    await server.sessions[0]?.sendEncryptedFromServer(
+      JSON.stringify({
+        t: "e2ee.revoked",
+        hostId: identity.hostId,
+        deviceId: "dev_test_01",
+        reason: "device revoked",
+      }),
+    );
     server.sessions[0]?.closeFromServer(4403, "device revoked");
     await vi.waitFor(() => {
       expect(vault.getActiveHost()).toBeNull();
@@ -335,5 +343,211 @@ describe("host-vault", () => {
     ).rejects.toThrow(/purged/i);
     await purgePromise;
     expect(recoveredReload.getHost("host_edge")).toBeNull();
+  });
+
+  it("preserves unloaded host IDs in index on transient load error, rolls back on index persist failure, and retains key handle for purgeHost retries", async () => {
+    const rawMap = new Map<string, string>();
+    let failHostARead = false;
+    let failIndexWrite = false;
+    let failPendingListStorage = false;
+    const flakyStorage = {
+      async get({ key }: { readonly key: string }) {
+        if (failHostARead && key === "anyprojects.mobile.vault.host.host_a") {
+          throw new Error("Keychain locked");
+        }
+        if (failPendingListStorage && key === "anyprojects.mobile.vault.pendingKeyDeletes") {
+          throw new Error("Keychain busy");
+        }
+        return { value: rawMap.get(key) ?? null };
+      },
+      async set({ key, value }: { readonly key: string; readonly value: string }) {
+        if (failIndexWrite && key === "anyprojects.mobile.vault.index") {
+          throw new Error("Index write I/O error");
+        }
+        if (failPendingListStorage && key === "anyprojects.mobile.vault.pendingKeyDeletes") {
+          throw new Error("Keychain busy");
+        }
+        rawMap.set(key, value);
+      },
+      async remove({ key }: { readonly key: string }) {
+        rawMap.delete(key);
+      },
+      async keys() {
+        return { value: [...rawMap.keys()] };
+      },
+    };
+    const keyMap = new Map<string, CryptoKeyPair>();
+    let failKeyDelete = false;
+    const keyStore = {
+      async put(id: string, pair: CryptoKeyPair) {
+        keyMap.set(id, pair);
+      },
+      async get(id: string) {
+        return keyMap.get(id) ?? null;
+      },
+      async delete(id: string) {
+        if (failKeyDelete) {
+          throw new Error("Key delete failed");
+        }
+        keyMap.delete(id);
+      },
+    };
+
+    const vault1 = new HostVault({ secureStorage: flakyStorage, keyStore, platform: "ios" });
+    const seedHost = async (hostId: string) => {
+      const p = await vault1.beginPairing({
+        v: 1,
+        hostId,
+        hostName: hostId,
+        hostPubKey: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest",
+        ticketId: `t_${hostId}`,
+        ticketSecret: `s_${hostId}`,
+        expiresAt: Date.now() + 60_000,
+        suggestedDeviceName: "iPhone",
+        scope: "full",
+        routes: [],
+      });
+      await vault1.completePairing(p, {
+        t: "e2ee.auth.ok",
+        hostId,
+        hostName: hostId,
+        deviceId: `dev_${hostId}`,
+        deviceName: "iPhone",
+        scope: "full",
+        publicKeyFingerprint: "aa".repeat(32),
+        routeHintKeyHex: "bb".repeat(32),
+        routes: [],
+      });
+    };
+    await seedHost("host_a");
+    await seedHost("host_b");
+
+    // 1. Transient load error on host_a -> subsequent selectHost("host_b") keeps host_a in index
+    failHostARead = true;
+    const vault2 = new HostVault({ secureStorage: flakyStorage, keyStore, platform: "ios" });
+    await vault2.load();
+    expect(vault2.listHosts().map((h) => h.hostId)).toEqual(["host_b"]);
+    await vault2.selectHost("host_b");
+    failHostARead = false;
+    const vault3 = new HostVault({ secureStorage: flakyStorage, keyStore, platform: "ios" });
+    await vault3.load();
+    expect(
+      vault3
+        .listHosts()
+        .map((h) => h.hostId)
+        .sort(),
+    ).toEqual(["host_a", "host_b"]);
+
+    // 2. Index persist failure in completePairing rolls back host/key/meta and leaves activeHostId intact
+    const pC = await vault3.beginPairing({
+      v: 1,
+      hostId: "host_c",
+      hostName: "host_c",
+      hostPubKey: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest",
+      ticketId: "t_c",
+      ticketSecret: "s_c",
+      expiresAt: Date.now() + 60_000,
+      suggestedDeviceName: "iPhone",
+      scope: "full",
+      routes: [],
+    });
+    failIndexWrite = true;
+    await expect(
+      vault3.completePairing(pC, {
+        t: "e2ee.auth.ok",
+        hostId: "host_c",
+        hostName: "host_c",
+        deviceId: "dev_c",
+        deviceName: "iPhone",
+        scope: "full",
+        publicKeyFingerprint: "aa".repeat(32),
+        routeHintKeyHex: "bb".repeat(32),
+        routes: [],
+      }),
+    ).rejects.toThrow(/Index write/);
+    failIndexWrite = false;
+    expect(vault3.getHost("host_c")).toBeNull();
+    expect(vault3.getActiveHostId()).toBe("host_b");
+
+    // 3. purgeHost failure when both keyStore.delete and pendingKeyDeletes storage fail keeps handle for retry
+    const hostA = vault3.getHost("host_a");
+    if (!hostA) {
+      throw new Error("Expected host_a");
+    }
+    const handleA = hostA.keyHandleId;
+    failKeyDelete = true;
+    failPendingListStorage = true;
+    await expect(vault3.purgeHost("host_a")).rejects.toThrow(/Keychain busy/);
+    expect(vault3.getHost("host_a")).toBeNull();
+    expect(keyMap.has(handleA)).toBe(true);
+    failKeyDelete = false;
+    failPendingListStorage = false;
+    await vault3.purgeHost("host_a");
+    expect(keyMap.has(handleA)).toBe(false);
+
+    // 4. Purging unrelated host_d while pairing host_e still activates host_e, and racing selectHost keeps both in index
+    await seedHost("host_d");
+    const pE = await vault3.beginPairing({
+      v: 1,
+      hostId: "host_e",
+      hostName: "host_e",
+      hostPubKey: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest",
+      ticketId: "t_e",
+      ticketSecret: "s_e",
+      expiresAt: Date.now() + 60_000,
+      suggestedDeviceName: "iPhone",
+      scope: "full",
+      routes: [],
+    });
+    await vault3.purgeHost("host_d");
+    await vault3.completePairing(pE, {
+      t: "e2ee.auth.ok",
+      hostId: "host_e",
+      hostName: "host_e",
+      deviceId: "dev_e",
+      deviceName: "iPhone",
+      scope: "full",
+      publicKeyFingerprint: "aa".repeat(32),
+      routeHintKeyHex: "bb".repeat(32),
+      routes: [],
+    });
+    expect(vault3.getActiveHostId()).toBe("host_e");
+
+    const pF = await vault3.beginPairing({
+      v: 1,
+      hostId: "host_f",
+      hostName: "host_f",
+      hostPubKey: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest",
+      ticketId: "t_f",
+      ticketSecret: "s_f",
+      expiresAt: Date.now() + 60_000,
+      suggestedDeviceName: "iPhone",
+      scope: "full",
+      routes: [],
+    });
+    await Promise.all([
+      vault3.completePairing(pF, {
+        t: "e2ee.auth.ok",
+        hostId: "host_f",
+        hostName: "host_f",
+        deviceId: "dev_f",
+        deviceName: "iPhone",
+        scope: "full",
+        publicKeyFingerprint: "aa".repeat(32),
+        routeHintKeyHex: "bb".repeat(32),
+        routes: [],
+      }),
+      vault3.selectHost("host_b"),
+    ]);
+    expect(vault3.getActiveHostId()).toBe("host_b");
+    const vault4 = new HostVault({ secureStorage: flakyStorage, keyStore, platform: "ios" });
+    await vault4.load();
+    expect(vault4.getActiveHostId()).toBe("host_b");
+    expect(
+      vault4
+        .listHosts()
+        .map((h) => h.hostId)
+        .sort(),
+    ).toEqual(["host_b", "host_e", "host_f"]);
   });
 });

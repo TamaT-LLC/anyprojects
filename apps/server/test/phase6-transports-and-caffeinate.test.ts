@@ -1,12 +1,19 @@
 import { EventEmitter } from "node:events";
+import { createServer } from "node:net";
 import { describe, expect, it, vi } from "vitest";
+import { MainDb } from "../src/db/main-db.js";
 import {
   CloudflaredService,
   type CloudflaredStatus,
   extractQuickTunnelHost,
   normalizeCloudflaredHostname,
 } from "../src/remote/cloudflared.js";
+import { CompanionTransportManager } from "../src/remote/companion-manager.js";
+import { generateHostIdentity } from "../src/remote/e2ee-crypto.js";
+import { E2eeCompanionGateway } from "../src/remote/e2ee-gateway.js";
 import { MdnsAdvertiser } from "../src/remote/mdns.js";
+import { DevicePairingService } from "../src/remote/pairing.js";
+import { COMPANION_TAILSCALE_HTTPS_PORT, TailscaleService } from "../src/remote/tailscale.js";
 import { CaffeinateService, computeCaffeinateFlags } from "../src/runtime/caffeinate.js";
 import type { ChildProcessSpawner, ManagedChildProcess } from "../src/runtime/managed-child.js";
 import { terminateChildProcess } from "../src/runtime/managed-child.js";
@@ -449,5 +456,260 @@ describe("CaffeinateService", () => {
     });
     expect(status.active).toBe(false);
     expect(spawns).toHaveLength(0);
+  });
+});
+
+describe("Round-2 transport hardening", () => {
+  it("retracts Cloudflared readiness after 3 consecutive /ready failures (tolerating a single transient 503), republishes on recovery, and preserves running tunnel on invalid named config", async () => {
+    const { spawner, spawns } = createMockSpawner();
+    let probeCount = 0;
+    let readyFlag = true;
+    let single503Injected = false;
+    const svc = new CloudflaredService({
+      spawner,
+      metricsAddress: "127.0.0.1:20245",
+      readinessPollIntervalMs: 10,
+      fetchFn: async () => {
+        probeCount += 1;
+        if (single503Injected) {
+          single503Injected = false;
+          return { ok: false, status: 503 };
+        }
+        return readyFlag ? { ok: true, status: 200 } : { ok: false, status: 503 };
+      },
+    });
+
+    await svc.start(4317, { kind: "quick" });
+    spawns[0]?.child.stderr.emit("data", Buffer.from("https://recover-test-1.trycloudflare.com\n"));
+    await vi.waitFor(() => {
+      expect(svc.getStatus().ready).toBe(true);
+    });
+    expect(svc.getStatus().wsUrl).toBe("wss://recover-test-1.trycloudflare.com/ws");
+
+    // Single transient 503 must NOT flap a live route
+    const countBefore503 = probeCount;
+    single503Injected = true;
+    await vi.waitFor(() => {
+      expect(probeCount).toBeGreaterThanOrEqual(countBefore503 + 2);
+    });
+    expect(svc.getStatus().ready).toBe(true);
+
+    // Persistent 503 (>= 3 consecutive failures) retracts URL
+    readyFlag = false;
+    await vi.waitFor(() => {
+      expect(svc.getStatus().ready).toBe(false);
+    });
+    expect(svc.getStatus().publicUrl).toBeNull();
+    expect(svc.getStatus().wsUrl).toBeNull();
+
+    // Recover readiness on same child -> republish URL
+    readyFlag = true;
+    await vi.waitFor(() => {
+      expect(svc.getStatus().ready).toBe(true);
+    });
+    expect(svc.getStatus().wsUrl).toBe("wss://recover-test-1.trycloudflare.com/ws");
+
+    // Invalid named config must NOT stop the running quick tunnel
+    const badStatus = await svc.reconfigure({
+      enabled: true,
+      port: 4317,
+      mode: {
+        kind: "named",
+        auth: { kind: "token", token: "tok" },
+        publicHostname: "bad.example.com/path",
+      },
+    });
+    expect(spawns).toHaveLength(1);
+    expect(spawns[0]?.child.signals).toHaveLength(0);
+    expect(badStatus.running).toBe(true);
+    expect(badStatus.error).toContain("publicHostname");
+    await svc.stop();
+  });
+
+  it("cancels mDNS pending start immediately on stop() even when registrationTimeoutMs is 0", async () => {
+    const { spawner, spawns } = createMockSpawner();
+    const adv = new MdnsAdvertiser({
+      platform: "darwin",
+      spawner,
+      registrationTimeoutMs: 0,
+    });
+    const startP = adv.start(43_121, "01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const stopP = adv.stop();
+    const [startRes, stopRes] = await Promise.all([startP, stopP]);
+    expect(startRes.active).toBe(false);
+    expect(stopRes.active).toBe(false);
+    expect(spawns.length).toBeLessThanOrEqual(1);
+  });
+
+  it("updates Tailscale companion serve on port changes, isolates port 8443 from browser 443, unblocks close() during pending mDNS, and surfaces pre-ready cloudflared errors", async () => {
+    const mainDb = new MainDb(":memory:");
+    const hostIdentity = generateHostIdentity();
+    const pairing = new DevicePairingService({ store: mainDb });
+    const e2eeGw = new E2eeCompanionGateway({
+      hostIdentity,
+      getHostName: () => "Transport Mac",
+      getActiveRoutes: () => [],
+      devicePairing: pairing,
+      attachClient: () => () => undefined,
+      lanHost: "127.0.0.1",
+      defaultLanPort: 0,
+      tunnelPort: 0,
+    });
+
+    const { spawner: cfSpawner, spawns: cfSpawns } = createMockSpawner();
+    const cfSvc = new CloudflaredService({
+      spawner: cfSpawner,
+      metricsAddress: "127.0.0.1:20249",
+      readinessPollIntervalMs: 10,
+      fetchFn: async () => ({ ok: true, status: 200 }),
+    });
+    const { spawner: mdnsSpawner } = createMockSpawner();
+    const mdnsSvc = new MdnsAdvertiser({
+      platform: "darwin",
+      spawner: mdnsSpawner,
+      registrationTimeoutMs: 0,
+    });
+    const activeTsPorts = new Set<number>([443]);
+    const tsCalls: string[] = [];
+    const tsSvc = new TailscaleService({
+      runner: async (_file, args) => {
+        const key = args.join(" ");
+        tsCalls.push(key);
+        const httpsMatch = /--https=(\d+)/.exec(key);
+        if (key.includes("--bg") && httpsMatch) {
+          activeTsPorts.add(Number(httpsMatch[1]));
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        if (key.endsWith(" off") && httpsMatch) {
+          activeTsPorts.delete(Number(httpsMatch[1]));
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        if (key === "status --json") {
+          return {
+            stdout: JSON.stringify({
+              BackendState: "Running",
+              Self: { DNSName: "mini.tail99.ts.net.", TailscaleIPs: ["100.64.0.2"] },
+            }),
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        if (key === "serve status --json") {
+          const tcp: Record<string, { HTTPS: boolean }> = {};
+          const web: Record<string, { Handlers: Record<string, { Proxy: string }> }> = {};
+          for (const p of activeTsPorts) {
+            tcp[String(p)] = { HTTPS: true };
+            web[`mini.tail99.ts.net:${p}`] = { Handlers: { "/": { Proxy: "http://127.0.0.1:1" } } };
+          }
+          return { stdout: JSON.stringify({ TCP: tcp, Web: web }), stderr: "", exitCode: 0 };
+        }
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
+    });
+    let cachedTs = await tsSvc.getStatus();
+    const statusUpdates: boolean[] = [];
+    const manager = new CompanionTransportManager({
+      mainDb,
+      hostIdentity,
+      hostName: "Transport Mac",
+      e2eeGateway: e2eeGw,
+      cloudflared: cfSvc,
+      mdns: mdnsSvc,
+      tailscale: tsSvc,
+      caffeinate: new CaffeinateService({ platform: "linux" }),
+      getCachedTailscaleStatus: () => cachedTs,
+      setCachedTailscaleStatus: (s) => {
+        cachedTs = s;
+      },
+      getActiveTurnCount: () => 0,
+      lanPort: 0,
+      tunnelPort: 43_210,
+      onStatusUpdated: (s) => {
+        statusUpdates.push(s.cloudflaredRunning);
+      },
+    });
+
+    try {
+      // Enable tailscale + quick tunnel -> exposes wss://mini.tail99.ts.net:8443/ws
+      const s1 = await manager.configure({ tailscaleEnabled: true, cloudflaredEnabled: true });
+      expect(
+        s1.activeRoutes.some(
+          (r) =>
+            r.kind === "tailscale" && r.wsUrl.includes(`:${COMPANION_TAILSCALE_HTTPS_PORT}/ws`),
+        ),
+      ).toBe(true);
+      expect(
+        tsCalls.some(
+          (c) => c.includes(`--https=${COMPANION_TAILSCALE_HTTPS_PORT}`) && c.includes("43210"),
+        ),
+      ).toBe(true);
+
+      // Premature cloudflared exit emits status update even when activeRoutes did not change
+      const beforeExitCount = statusUpdates.length;
+      cfSpawns[0]?.child.emitExit(1);
+      await vi.waitFor(() => {
+        expect(statusUpdates.length).toBeGreaterThan(beforeExitCount);
+      });
+
+      // Invalid Named Tunnel config rejects BEFORE saving or stopping running transports
+      await expect(
+        manager.configure({
+          cloudflaredEnabled: true,
+          cloudflaredMode: {
+            kind: "named",
+            auth: { kind: "token", token: "valid-tok" },
+            publicHostname: "bad host/path",
+          },
+        }),
+      ).rejects.toThrow(/publicHostname/);
+      expect(mainDb.getCompanionSettings().cloudflaredMode).toEqual({ kind: "quick" });
+
+      // Changing named tunnel port updates Tailscale companion serve to the new port
+      await manager.configure({
+        cloudflaredEnabled: true,
+        cloudflaredMode: {
+          kind: "named",
+          auth: { kind: "token", token: "valid-tok" },
+          publicHostname: "ws.example.com",
+          tunnelPort: 43_211,
+        },
+      });
+      expect(
+        tsCalls.some(
+          (c) => c.includes(`--https=${COMPANION_TAILSCALE_HTTPS_PORT}`) && c.includes("43211"),
+        ),
+      ).toBe(true);
+
+      // Disabling mobile tailscale preserves browser 443 serve
+      await manager.configure({ tailscaleEnabled: false });
+      expect(activeTsPorts.has(443)).toBe(true);
+      expect(activeTsPorts.has(COMPANION_TAILSCALE_HTTPS_PORT)).toBe(false);
+
+      // If tunnel port bind fails while tailscaleEnabled=true, Tailscale route must not be published
+      const blocker = createServer();
+      await new Promise<void>((r) => blocker.listen(0, "127.0.0.1", () => r()));
+      const busyPort = (blocker.address() as { port: number }).port;
+      const failBindStatus = await manager.configure({
+        tailscaleEnabled: true,
+        cloudflaredEnabled: true,
+        cloudflaredMode: {
+          kind: "named",
+          auth: { kind: "token", token: "valid-tok" },
+          publicHostname: "ws.example.com",
+          tunnelPort: busyPort,
+        },
+      });
+      expect(failBindStatus.activeRoutes.some((r) => r.kind === "tailscale")).toBe(false);
+      await new Promise<void>((r) => blocker.close(() => r()));
+
+      // Trigger pending mDNS registration wait (timeout=0) and ensure close() completes promptly
+      const pendingLan = manager.configure({ lanEnabled: true });
+      await new Promise((r) => setTimeout(r, 10));
+      await manager.close();
+      await pendingLan.catch(() => undefined);
+    } finally {
+      await manager.close().catch(() => undefined);
+      mainDb.close();
+    }
   });
 });

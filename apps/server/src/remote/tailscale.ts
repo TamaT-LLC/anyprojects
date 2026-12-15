@@ -6,6 +6,8 @@ const DEFAULT_TAILSCALE_TIMEOUT_MS = 15_000;
 const COMMAND_NOT_FOUND_EXIT_CODE = 127;
 const RUNNING_BACKEND_STATE = "Running";
 const LOOPBACK_HOST = "127.0.0.1";
+export const DEFAULT_TAILSCALE_HTTPS_PORT = 443;
+export const COMPANION_TAILSCALE_HTTPS_PORT = 8443;
 
 export interface TailscaleServiceOptions {
   /** Defaults to `defaultExecFileRunner` with the full `process.env` (not the isolated git env). */
@@ -36,10 +38,6 @@ function parseJsonRecord(text: string): Readonly<Record<string, unknown>> | null
   } catch {
     return null;
   }
-}
-
-function isNonEmptyRecord(value: unknown): boolean {
-  return isRecord(value) && Object.keys(value).length > 0;
 }
 
 function isMissingBinary(result: CommandRunnerResult): boolean {
@@ -73,13 +71,30 @@ function parseTailscaleSelf(stdout: string): ParsedTailscaleSelf | null {
   };
 }
 
-/** `tailscale serve status --json` is active when it has any TCP or Web handler. */
-function parseServeActive(stdout: string): boolean {
+/** `tailscale serve status --json` is active when the given HTTPS port has a TCP or Web handler. */
+function parseServeActive(
+  stdout: string,
+  httpsPort: number = DEFAULT_TAILSCALE_HTTPS_PORT,
+): boolean {
   const serve = parseJsonRecord(stdout);
   if (!serve) {
     return false;
   }
-  return isNonEmptyRecord(serve["TCP"]) || isNonEmptyRecord(serve["Web"]);
+  const portKey = String(httpsPort);
+  const tcp = isRecord(serve["TCP"]) ? serve["TCP"] : null;
+  if (tcp && Object.hasOwn(tcp, portKey)) {
+    return true;
+  }
+  const web = isRecord(serve["Web"]) ? serve["Web"] : null;
+  if (web) {
+    const suffix = `:${portKey}`;
+    for (const hostPort of Object.keys(web)) {
+      if (hostPort.endsWith(suffix)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function missingStatus(error: string): TailscaleStatus {
@@ -122,17 +137,45 @@ export class TailscaleService {
   }
 
   async configureServe(enabled: boolean, port: number): Promise<TailscaleStatus> {
+    const result = await this.configureServeForPort(enabled, port, DEFAULT_TAILSCALE_HTTPS_PORT);
+    return result.error !== undefined && result.status.error === undefined
+      ? { ...result.status, error: result.error }
+      : result.status;
+  }
+
+  /**
+   * Configures Tailscale Serve for an isolated HTTPS port (e.g. `8443` for mobile companion)
+   * without disturbing browser Serve on port `443`.
+   */
+  async configureServeForPort(
+    enabled: boolean,
+    port: number,
+    httpsPort: number,
+  ): Promise<{
+    readonly status: TailscaleStatus;
+    readonly portActive: boolean;
+    readonly error?: string;
+  }> {
     let failure: string | null = null;
     try {
-      failure = enabled ? await this.enableServe(port) : await this.disableServe();
+      failure = enabled
+        ? await this.enableServe(port, httpsPort)
+        : await this.disableServe(httpsPort);
     } catch (err) {
       failure = errorMessage(err);
     }
     const status = await this.getStatus();
-    if (failure === null || status.error !== undefined) {
-      return status;
-    }
-    return { ...status, error: failure };
+    const portActive = status.running
+      ? httpsPort === DEFAULT_TAILSCALE_HTTPS_PORT
+        ? status.serveActive
+        : await this.readServeActive(httpsPort)
+      : false;
+    const error = failure ?? status.error;
+    return {
+      status,
+      portActive,
+      ...(error !== undefined ? { error } : {}),
+    };
   }
 
   private async readStatus(): Promise<TailscaleStatus> {
@@ -165,22 +208,39 @@ export class TailscaleService {
     };
   }
 
-  private async readServeActive(): Promise<boolean> {
+  private async readServeActive(
+    httpsPort: number = DEFAULT_TAILSCALE_HTTPS_PORT,
+  ): Promise<boolean> {
     const result = await this.run(["serve", "status", "--json"]);
-    return result.exitCode === 0 && parseServeActive(result.stdout);
+    return result.exitCode === 0 && parseServeActive(result.stdout, httpsPort);
   }
 
   /** Returns `null` on success, otherwise an error description. */
-  private async enableServe(port: number): Promise<string | null> {
+  private async enableServe(
+    port: number,
+    httpsPort: number = DEFAULT_TAILSCALE_HTTPS_PORT,
+  ): Promise<string | null> {
     if (!Number.isInteger(port) || port <= 0 || port > 65_535) {
       return `invalid port: ${port}`;
     }
-    const result = await this.run(["serve", "--bg", `http://${LOOPBACK_HOST}:${port}`]);
+    if (!Number.isInteger(httpsPort) || httpsPort <= 0 || httpsPort > 65_535) {
+      return `invalid httpsPort: ${httpsPort}`;
+    }
+    const args =
+      httpsPort === DEFAULT_TAILSCALE_HTTPS_PORT
+        ? ["serve", "--bg", `http://${LOOPBACK_HOST}:${port}`]
+        : ["serve", "--bg", `--https=${httpsPort}`, `http://${LOOPBACK_HOST}:${port}`];
+    const result = await this.run(args);
     return result.exitCode === 0 ? null : describeFailure(result);
   }
 
-  private async disableServe(): Promise<string | null> {
-    const off = await this.run(["serve", "--https=443", "off"]);
+  private async disableServe(
+    httpsPort: number = DEFAULT_TAILSCALE_HTTPS_PORT,
+  ): Promise<string | null> {
+    if (!Number.isInteger(httpsPort) || httpsPort <= 0 || httpsPort > 65_535) {
+      return `invalid httpsPort: ${httpsPort}`;
+    }
+    const off = await this.run(["serve", `--https=${httpsPort}`, "off"]);
     return off.exitCode === 0 ? null : describeFailure(off);
   }
 

@@ -83,7 +83,7 @@ async function readIncomingBody(
 
   const chunks: Buffer[] = [];
   let totalBytes = 0;
-  for await (const chunk of req) {
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     const buf = typeof chunk === "string" ? Buffer.from(chunk) : (chunk as Buffer);
     totalBytes += buf.byteLength;
     if (totalBytes > maxBodyBytes) {
@@ -115,6 +115,26 @@ async function writeWebResponse(res: ServerResponse, webResponse: Response): Pro
   res.end(Buffer.from(arrayBuffer));
 }
 
+function hasValidForwardedIp(headers: Headers): boolean {
+  const cf = headers.get("cf-connecting-ip")?.trim();
+  if (cf && cf.length > 0) {
+    return true;
+  }
+  const xff = headers.get("x-forwarded-for");
+  if (xff !== null) {
+    const first = xff.split(",")[0]?.trim();
+    if (first && first.length > 0) {
+      return true;
+    }
+    headers.delete("x-forwarded-for");
+  }
+  const xri = headers.get("x-real-ip")?.trim();
+  if (xri && xri.length > 0) {
+    return true;
+  }
+  return false;
+}
+
 export function createPushRelayNodeServer(
   config: PushRelayConfig = {},
   options: { readonly trustProxy?: boolean | readonly string[] } = {},
@@ -129,7 +149,7 @@ export function createPushRelayNodeServer(
       const remoteAddress = req.socket.remoteAddress;
       const trustedProxy = isTrustedProxyAddress(remoteAddress, options.trustProxy);
       const headers = toWebHeaders(req.headers, trustedProxy);
-      if (remoteAddress && (!trustedProxy || !headers.has("x-forwarded-for"))) {
+      if (remoteAddress && (!trustedProxy || !hasValidForwardedIp(headers))) {
         headers.set("x-forwarded-for", remoteAddress);
       }
       const body = await readIncomingBody(req, maxBodyBytes);

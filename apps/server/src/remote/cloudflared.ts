@@ -1,4 +1,4 @@
-import type { CloudflaredMode } from "@anyprojects/contracts";
+import { type CloudflaredMode, normalizeCloudflaredPublicHostname } from "@anyprojects/contracts";
 import {
   type ChildProcessSpawner,
   defaultChildSpawner,
@@ -10,13 +10,14 @@ import {
 const DEFAULT_CLOUDFLARED_BINARY = "cloudflared";
 const DEFAULT_METRICS_ADDRESS = "127.0.0.1:0";
 const DEFAULT_READINESS_POLL_INTERVAL_MS = 500;
+const DEFAULT_STEADY_READINESS_POLL_INTERVAL_MS = 5_000;
+const READY_FAILURE_THRESHOLD = 3;
 const LOOPBACK_HOST = "127.0.0.1";
 const LOG_BUFFER_MAX_CHARS = 4_096;
 const TRYCLOUDFLARE_URL_RE =
   /https:\/\/([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.trycloudflare\.com)(?![a-z0-9.-])/i;
 const METRICS_SERVER_RE =
   /Starting metrics server on ((?:(?:\d{1,3}\.){3}\d{1,3}|\[[^\]]+\]|localhost):(\d{1,5}))(?:\/metrics)?/i;
-const HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::\d{1,5})?$/i;
 
 export type { CloudflaredMode };
 
@@ -76,27 +77,7 @@ export function extractMetricsServerOrigin(line: string): string | null {
 }
 
 /** Validates and normalizes a configured public hostname (e.g. `ws.example.com` or `ws.example.com:8443`). */
-export function normalizeCloudflaredHostname(raw: string): string | null {
-  const trimmed = raw
-    .trim()
-    .replace(/^(?:https?|wss?):\/\//i, "")
-    .replace(/\/+$/, "");
-  if (trimmed.length === 0 || trimmed.includes("..") || !HOSTNAME_RE.test(trimmed)) {
-    return null;
-  }
-  try {
-    const parsed = new URL(`wss://${trimmed}`);
-    if (parsed.port.length > 0) {
-      const portNum = Number(parsed.port);
-      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65_535) {
-        return null;
-      }
-    }
-  } catch {
-    return null;
-  }
-  return trimmed.toLowerCase();
-}
+export const normalizeCloudflaredHostname = normalizeCloudflaredPublicHostname;
 
 function namedAuthEqual(
   a: Extract<CloudflaredMode, { kind: "named" }>["auth"],
@@ -302,19 +283,9 @@ export class CloudflaredService {
   }
 
   private async startInternal(port: number, mode: CloudflaredMode): Promise<CloudflaredStatus> {
-    const stopResult = await this.stopInternal(true, mode);
-    if (this.child !== null) {
-      return stopResult;
-    }
-
     if (!Number.isInteger(port) || port <= 0 || port > 65_535) {
       return this.updateStatus({
-        enabled: true,
-        mode,
-        running: false,
-        ready: false,
-        publicUrl: null,
-        wsUrl: null,
+        ...this.status,
         error: `invalid port: ${port}`,
       });
     }
@@ -335,15 +306,10 @@ export class CloudflaredService {
         `http://${LOOPBACK_HOST}:${port}`,
       ];
     } else {
-      const hostname = normalizeCloudflaredHostname(mode.publicHostname);
+      const hostname = normalizeCloudflaredPublicHostname(mode.publicHostname);
       if (!hostname) {
         return this.updateStatus({
-          enabled: true,
-          mode,
-          running: false,
-          ready: false,
-          publicUrl: null,
-          wsUrl: null,
+          ...this.status,
           error: `invalid cloudflared publicHostname: ${mode.publicHostname}`,
         });
       }
@@ -351,12 +317,7 @@ export class CloudflaredService {
         const token = mode.auth.token.trim();
         if (token.length === 0) {
           return this.updateStatus({
-            enabled: true,
-            mode,
-            running: false,
-            ready: false,
-            publicUrl: null,
-            wsUrl: null,
+            ...this.status,
             error: "cloudflared named tunnel token must not be empty",
           });
         }
@@ -367,12 +328,7 @@ export class CloudflaredService {
         const name = mode.auth.name.trim();
         if (name.length === 0 || name.startsWith("-") || /\s/.test(name)) {
           return this.updateStatus({
-            enabled: true,
-            mode,
-            running: false,
-            ready: false,
-            publicUrl: null,
-            wsUrl: null,
+            ...this.status,
             error: "cloudflared named tunnel name is invalid",
           });
         }
@@ -381,6 +337,11 @@ export class CloudflaredService {
       }
       candidatePublicUrl = `https://${hostname}`;
       candidateWsUrl = `wss://${hostname}/ws`;
+    }
+
+    const stopResult = await this.stopInternal(true, mode);
+    if (this.child !== null) {
+      return stopResult;
     }
 
     const spawnGen = ++this.generation;
@@ -442,8 +403,14 @@ export class CloudflaredService {
       });
     };
 
+    const steadyPollIntervalMs =
+      this.readinessPollIntervalMs === DEFAULT_READINESS_POLL_INTERVAL_MS
+        ? DEFAULT_STEADY_READINESS_POLL_INTERVAL_MS
+        : this.readinessPollIntervalMs;
+    let consecutiveReadyFailures = 0;
+
     const scheduleProbe = (delayMs: number) => {
-      if (ready || !metricsOrigin || this.generation !== spawnGen || this.child !== child) {
+      if (!metricsOrigin || this.generation !== spawnGen || this.child !== child) {
         return;
       }
       this.clearReadinessTimer();
@@ -455,13 +422,7 @@ export class CloudflaredService {
     };
 
     const probeReady = async () => {
-      if (
-        probing ||
-        ready ||
-        !metricsOrigin ||
-        this.generation !== spawnGen ||
-        this.child !== child
-      ) {
+      if (probing || !metricsOrigin || this.generation !== spawnGen || this.child !== child) {
         return;
       }
       probing = true;
@@ -474,18 +435,31 @@ export class CloudflaredService {
           return;
         }
         if (res.ok) {
-          ready = true;
-          this.clearReadinessTimer();
-          publishIfChanged();
-          return;
+          consecutiveReadyFailures = 0;
+          if (!ready) {
+            ready = true;
+            publishIfChanged();
+          }
+        } else if (ready) {
+          consecutiveReadyFailures += 1;
+          if (consecutiveReadyFailures >= READY_FAILURE_THRESHOLD) {
+            ready = false;
+            publishIfChanged();
+          }
         }
       } catch {
-        // Retry until cloudflared /ready returns 200 or child exits.
+        if (ready && this.generation === spawnGen && this.child === child) {
+          consecutiveReadyFailures += 1;
+          if (consecutiveReadyFailures >= READY_FAILURE_THRESHOLD) {
+            ready = false;
+            publishIfChanged();
+          }
+        }
       } finally {
         probing = false;
       }
-      if (!ready && this.generation === spawnGen && this.child === child) {
-        scheduleProbe(this.readinessPollIntervalMs);
+      if (this.generation === spawnGen && this.child === child) {
+        scheduleProbe(ready ? steadyPollIntervalMs : this.readinessPollIntervalMs);
       }
     };
 

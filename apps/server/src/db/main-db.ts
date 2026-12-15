@@ -3561,16 +3561,29 @@ export class MainDb {
     };
   }
 
-  deletePushSubscription(deviceId: string, pushToken?: string): number {
-    const info =
-      pushToken !== undefined
-        ? this.prepareWrite(
-            `DELETE FROM device_push_subscriptions WHERE device_id = ? AND push_token = ?`,
-          ).run(deviceId, pushToken)
-        : this.prepareWrite(`DELETE FROM device_push_subscriptions WHERE device_id = ?`).run(
-            deviceId,
-          );
-    return info.changes;
+  deletePushSubscription(
+    deviceId: string,
+    pushToken?: string,
+    expectedRelayUrl?: string | null,
+  ): number {
+    if (pushToken !== undefined && expectedRelayUrl !== undefined) {
+      return this.prepareWrite(
+        `DELETE FROM device_push_subscriptions WHERE device_id = ? AND push_token = ? AND relay_url IS ?`,
+      ).run(deviceId, pushToken, expectedRelayUrl).changes;
+    }
+    if (pushToken !== undefined) {
+      return this.prepareWrite(
+        `DELETE FROM device_push_subscriptions WHERE device_id = ? AND push_token = ?`,
+      ).run(deviceId, pushToken).changes;
+    }
+    if (expectedRelayUrl !== undefined) {
+      return this.prepareWrite(
+        `DELETE FROM device_push_subscriptions WHERE device_id = ? AND relay_url IS ?`,
+      ).run(deviceId, expectedRelayUrl).changes;
+    }
+    return this.prepareWrite(`DELETE FROM device_push_subscriptions WHERE device_id = ?`).run(
+      deviceId,
+    ).changes;
   }
 
   deletePushSubscriptionByToken(pushToken: string): number {
