@@ -2,6 +2,7 @@ import {
   type ArenaGroup,
   CHAT_SCOPE,
   type ClientCommandType,
+  type CompanionTransportStatus,
   type CoordinatorViolation,
   type DaemonStatusSnapshot,
   type EngineCircuitStatus,
@@ -13,6 +14,7 @@ import {
   type LibraryItem,
   LOCAL_AUTH_CONTEXT,
   type MessageItem,
+  type MobilePairingTicketQrPayload,
   type PairedDeviceRecord,
   type Permission,
   type Project,
@@ -132,6 +134,7 @@ export interface WorkspaceStoreState {
   /** Phase 5 (daemon-wide): paired remote devices keyed by id (never includes raw tokens). */
   pairedDevices: Record<string, PairedDeviceRecord>;
   tailscaleStatus: TailscaleStatus | null;
+  companionStatus: CompanionTransportStatus | null;
   daemonStatus: DaemonStatusSnapshot | null;
   /** How THIS connection is authenticated (omitted in snapshot = local). */
   authContext: RemoteAuthContext;
@@ -140,6 +143,11 @@ export interface WorkspaceStoreState {
    * state only: never persisted, cleared by `dismissIssuedToken()`.
    */
   issuedDeviceToken: IssuedDeviceToken | null;
+  /**
+   * One-time mobile pairing QR ticket returned to the issuing local client.
+   * Transient in-memory UI state only: auto-cleared on `DeviceTokenIssued` or `dismissPairingTicket()`.
+   */
+  issuedPairingTicket: MobilePairingTicketQrPayload | null;
 }
 
 export interface WorkspaceStoreCallbacks {
@@ -525,9 +533,19 @@ function createInitialState(): WorkspaceStoreState {
     subscriptions: {},
     pairedDevices: {},
     tailscaleStatus: null,
+    companionStatus: null,
     daemonStatus: null,
     authContext: { ...LOCAL_AUTH_CONTEXT },
     issuedDeviceToken: null,
+    issuedPairingTicket: null,
+  };
+}
+
+function cloneCompanionStatus(status: CompanionTransportStatus): CompanionTransportStatus {
+  return {
+    ...status,
+    cloudflaredMode: { ...status.cloudflaredMode },
+    activeRoutes: status.activeRoutes.map((route) => ({ ...route })),
   };
 }
 
@@ -1202,6 +1220,9 @@ export function createWorkspaceStore(
   function onSystemEvent(event: SystemEvent): void {
     switch (event.type) {
       case "DeviceTokenIssued":
+        upsertPairedDevice(event.device);
+        setState("issuedPairingTicket", null);
+        break;
       case "DeviceTokenRevoked":
         upsertPairedDevice(event.device);
         break;
@@ -1210,6 +1231,26 @@ export function createWorkspaceStore(
         break;
       case "DaemonDrainChanged":
         setState("daemonStatus", reconcile({ ...event.status }, { merge: false }));
+        break;
+      case "CompanionTransportStatusUpdated":
+        setState(
+          "companionStatus",
+          reconcile(cloneCompanionStatus(event.status), { merge: false }),
+        );
+        break;
+      case "CompanionRoutesUpdated":
+        if (state.companionStatus && state.companionStatus.hostId === event.hostId) {
+          setState(
+            "companionStatus",
+            reconcile(
+              {
+                ...cloneCompanionStatus(state.companionStatus),
+                activeRoutes: event.routes.map((route) => ({ ...route })),
+              },
+              { merge: false },
+            ),
+          );
+        }
         break;
     }
   }
@@ -1229,6 +1270,25 @@ export function createWorkspaceStore(
 
   function dismissIssuedToken(): void {
     setState("issuedDeviceToken", null);
+  }
+
+  function onMobilePairingTicketIssued(
+    frame: Extract<ServerFrame, { t: "mobile.pairingTicketIssued" }>,
+  ): void {
+    setState(
+      "issuedPairingTicket",
+      reconcile(
+        {
+          ...frame.qrPayload,
+          routes: frame.qrPayload.routes.map((route) => ({ ...route })),
+        },
+        { merge: false },
+      ),
+    );
+  }
+
+  function dismissPairingTicket(): void {
+    setState("issuedPairingTicket", null);
   }
 
   /** Single source of truth for UI gating: `isCommandAllowedForAuthContext` from contracts. */
@@ -1290,6 +1350,9 @@ export function createWorkspaceStore(
     const nextSubscriptions = cloneSubscriptionsRecord(snap.subscriptions);
     const nextPairedDevices = snap.pairedDevices ? cloneRecordValues(snap.pairedDevices) : {};
     const nextTailscaleStatus = snap.tailscaleStatus ? { ...snap.tailscaleStatus } : null;
+    const nextCompanionStatus = snap.companionStatus
+      ? cloneCompanionStatus(snap.companionStatus)
+      : null;
     const nextDaemonStatus = snap.daemonStatus ? { ...snap.daemonStatus } : null;
     const nextAuthContext = cloneAuthContext(snap.authContext);
     const nextSafeMode: SafeModeState = snap.safeMode
@@ -1457,6 +1520,11 @@ export function createWorkspaceStore(
       } else {
         setState("tailscaleStatus", null);
       }
+      if (nextCompanionStatus) {
+        setState("companionStatus", reconcile(nextCompanionStatus, { merge: false }));
+      } else {
+        setState("companionStatus", null);
+      }
       if (nextDaemonStatus) {
         setState("daemonStatus", reconcile(nextDaemonStatus, { merge: false }));
       } else {
@@ -1464,8 +1532,9 @@ export function createWorkspaceStore(
       }
       setState("authContext", reconcile(nextAuthContext, { merge: false }));
       if (nextAuthContext.mode === "remote") {
-        // A raw device token is only ever shown to the local issuer.
+        // A raw device token or pairing ticket is only ever shown to the local issuer.
         setState("issuedDeviceToken", null);
+        setState("issuedPairingTicket", null);
       }
       setState(
         "composingChat",
@@ -1722,6 +1791,9 @@ export function createWorkspaceStore(
       case "device.tokenIssued":
         onDeviceTokenIssued(frame);
         break;
+      case "mobile.pairingTicketIssued":
+        onMobilePairingTicketIssued(frame);
+        break;
     }
   }
 
@@ -1878,6 +1950,21 @@ export function createWorkspaceStore(
     return hiddenStreamBuffer.size;
   }
 
+  function resetForHostSwitch(): void {
+    selectionVersion += 1;
+    pendingThreadSelection = null;
+    lastSelectedThreadByProject.clear();
+    confirmedMessageIds.clear();
+    timelineSetsByThread.clear();
+    clearHiddenBuffer();
+    clearCircuitCooldownTimer();
+    globalThis.clearTimeout(trashExpiryTimer);
+    trashExpiryTimer = undefined;
+    scheduledTrashExpiryAt = null;
+    scheduledTrashFireAt = null;
+    setState(reconcile(createInitialState(), { merge: false }));
+  }
+
   function dispose(): void {
     clearHiddenBuffer();
     clearCircuitCooldownTimer();
@@ -1915,6 +2002,9 @@ export function createWorkspaceStore(
     onSystemEvent,
     onDeviceTokenIssued,
     dismissIssuedToken,
+    onMobilePairingTicketIssued,
+    dismissPairingTicket,
+    resetForHostSwitch,
     isCommandAllowed,
     clearError,
     flushHiddenBuffer,

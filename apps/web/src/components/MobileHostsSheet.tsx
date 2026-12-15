@@ -1,0 +1,381 @@
+import {
+  DEFAULT_PUSH_SUBSCRIPTION_FILTER,
+  type PushPrivacyMode,
+  type PushSubscriptionFilter,
+} from "@anyprojects/contracts";
+import { Fingerprint, QrCode, RefreshCw, Server, ShieldCheck, Trash2, X } from "lucide";
+import { createMemo, For, Show } from "solid-js";
+import type { MobileHostSummary, MobilePushSettings } from "../mobile-bridge.js";
+import { Icon } from "./Icon.js";
+
+export const PUSH_FILTER_ITEMS: readonly {
+  readonly key: keyof PushSubscriptionFilter;
+  readonly label: string;
+}[] = [
+  { key: "untrustedApproval", label: "Untrusted approvals" },
+  { key: "permissionRequested", label: "Permission requests" },
+  { key: "workerFinished", label: "Task finished" },
+  { key: "workerFailed", label: "Task failed" },
+  { key: "quotaFailover", label: "Quota & failover" },
+  { key: "reminderTriggered", label: "Reminders" },
+  { key: "conflictDetected", label: "Merge conflicts" },
+];
+
+/**
+ * Formats the active transport route badge for a mobile host (`LAN E2EE`, `Tailscale E2EE`, `Cloudflare E2EE`).
+ */
+export function formatRouteE2eeBadge(
+  host: Pick<MobileHostSummary, "activeTransport" | "routeKind" | "activeRouteLabel">,
+): string {
+  if (
+    host.routeKind === "lan" ||
+    host.activeTransport === "local_mdns" ||
+    host.activeTransport === "local_lan"
+  ) {
+    return "LAN E2EE";
+  }
+  if (host.routeKind === "tailscale" || host.activeTransport === "tailscale") {
+    return "Tailscale E2EE";
+  }
+  if (host.routeKind === "cloudflared" || host.activeTransport === "cloudflare") {
+    return "Cloudflare E2EE";
+  }
+  if (host.activeRouteLabel && host.activeRouteLabel.trim().length > 0) {
+    const trimmed = host.activeRouteLabel.trim();
+    return trimmed.endsWith("E2EE") ? trimmed : `${trimmed} E2EE`;
+  }
+  return "Offline";
+}
+
+export function resolvePushPrivacyMode(
+  settings: MobilePushSettings | null | undefined,
+): PushPrivacyMode {
+  return settings?.privacyMode === "redacted" ? "redacted" : "summary";
+}
+
+export function resolvePushFilter(
+  settings: MobilePushSettings | null | undefined,
+): PushSubscriptionFilter {
+  return settings?.filter ?? DEFAULT_PUSH_SUBSCRIPTION_FILTER;
+}
+
+export interface MobileHostsSheetProps {
+  readonly open: boolean;
+  readonly hosts: readonly MobileHostSummary[];
+  readonly activeHostId: string | null;
+  readonly activeRouteLabel: string | null;
+  readonly pushSettings: MobilePushSettings | null;
+  readonly scanningQr?: boolean | undefined;
+  readonly scanError?: string | null | undefined;
+  readonly onClose: () => void;
+  readonly onSelectHost: (hostId: string) => void;
+  readonly onRemoveHost: (hostId: string) => void;
+  readonly onScanPairingQr: () => void;
+  readonly onReconnectNow?: (() => void) | undefined;
+  readonly onToggleBiometrics: (hostId: string, enabled: boolean) => void;
+  readonly onUpdatePushSettings: (
+    hostId: string,
+    patch: {
+      readonly enabled?: boolean;
+      readonly privacyMode?: PushPrivacyMode;
+      readonly filter?: PushSubscriptionFilter;
+    },
+  ) => void;
+}
+
+export function MobileHostsSheet(props: MobileHostsSheetProps) {
+  const activeHost = createMemo(
+    () => props.hosts.find((host) => host.hostId === props.activeHostId) ?? null,
+  );
+  const privacyMode = createMemo(() => resolvePushPrivacyMode(props.pushSettings));
+  const pushFilter = createMemo(() => resolvePushFilter(props.pushSettings));
+
+  return (
+    <Show when={props.open}>
+      <section
+        aria-label="Mobile Hosts Sheet"
+        class="ap-mobile-hosts-sheet"
+        data-mobile-hosts-sheet="true"
+      >
+        <div class="ap-mobile-hosts-backdrop" onClick={() => props.onClose()} aria-hidden="true" />
+        <div class="ap-mobile-hosts-panel ap-scroll" role="dialog" aria-label="Paired Mac Hosts">
+          <header class="flex items-center justify-between gap-2 border-b border-zinc-800 pb-3">
+            <div class="flex items-center gap-2">
+              <Icon name={Server} size={18} class="text-sky-300" />
+              <div>
+                <h2 class="text-sm font-semibold text-zinc-100">Paired Macs</h2>
+                <Show when={props.activeRouteLabel}>
+                  {(label) => (
+                    <p
+                      class="font-mono text-[11px] text-emerald-300"
+                      data-active-route-label="true"
+                    >
+                      {label()}
+                    </p>
+                  )}
+                </Show>
+              </div>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <Show when={props.onReconnectNow}>
+                <button
+                  type="button"
+                  aria-label="Reconnect now"
+                  onClick={() => props.onReconnectNow?.()}
+                  class="ap-icon"
+                  title="Reconnect now"
+                >
+                  <Icon name={RefreshCw} size={16} />
+                </button>
+              </Show>
+              <button
+                type="button"
+                aria-label="Close Paired Macs"
+                onClick={() => props.onClose()}
+                class="ap-icon"
+              >
+                <Icon name={X} size={17} />
+              </button>
+            </div>
+          </header>
+
+          <div class="mt-3 space-y-3">
+            <button
+              type="button"
+              aria-label="Scan Pairing QR"
+              disabled={props.scanningQr === true}
+              onClick={() => props.onScanPairingQr()}
+              class="flex w-full items-center justify-center gap-2 rounded-xl bg-sky-600 px-3 py-2.5 text-sm font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+            >
+              <Icon name={QrCode} size={17} />
+              <span>{props.scanningQr ? "Opening camera…" : "Scan Pairing QR"}</span>
+            </button>
+
+            <Show when={props.scanError}>
+              {(err) => (
+                <p
+                  role="alert"
+                  class="rounded-lg border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-200"
+                >
+                  {err()}
+                </p>
+              )}
+            </Show>
+
+            {/* Paired hosts list */}
+            <Show
+              when={props.hosts.length > 0}
+              fallback={
+                <div class="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/40 px-4 py-5 text-center text-xs text-zinc-400">
+                  No Macs paired yet. Tap “Scan Pairing QR” on your desktop Remote Access panel.
+                </div>
+              }
+            >
+              <ul class="space-y-2" aria-label="Paired Hosts List">
+                <For each={props.hosts}>
+                  {(host) => {
+                    const isActive = () => host.hostId === props.activeHostId;
+                    const routeBadge = () => formatRouteE2eeBadge(host);
+                    return (
+                      <li
+                        data-mobile-host-id={host.hostId}
+                        data-active-host={isActive() ? "true" : "false"}
+                        class={`rounded-xl border p-3 ${
+                          isActive()
+                            ? "border-sky-500/50 bg-sky-500/10"
+                            : "border-zinc-800 bg-zinc-900/60"
+                        }`}
+                      >
+                        <div class="flex items-start justify-between gap-2">
+                          <button
+                            type="button"
+                            class="min-w-0 flex-1 text-left"
+                            aria-current={isActive() ? "true" : undefined}
+                            onClick={() => props.onSelectHost(host.hostId)}
+                          >
+                            <div class="flex items-center gap-2">
+                              <span class="truncate text-sm font-semibold text-zinc-100">
+                                {host.hostName}
+                              </span>
+                              <Show when={(host.pendingAttentionCount ?? 0) > 0}>
+                                <span class="rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">
+                                  {host.pendingAttentionCount}
+                                </span>
+                              </Show>
+                            </div>
+                            <div class="mt-1 flex flex-wrap items-center gap-1.5">
+                              <span
+                                data-host-route-badge={routeBadge()}
+                                class={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+                                  host.connected
+                                    ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
+                                    : "border-zinc-700 bg-zinc-800 text-zinc-400"
+                                }`}
+                              >
+                                {routeBadge()}
+                              </span>
+                              <Show when={host.scope}>
+                                {(scope) => (
+                                  <span class="rounded border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-zinc-300">
+                                    {scope()}
+                                  </span>
+                                )}
+                              </Show>
+                            </div>
+                            <p class="mt-1 truncate font-mono text-[10px] text-zinc-400">
+                              Key: {host.hostKeyFingerprint}
+                            </p>
+                          </button>
+
+                          <button
+                            type="button"
+                            aria-label={`Remove host ${host.hostName}`}
+                            onClick={() => props.onRemoveHost(host.hostId)}
+                            class="ap-icon text-zinc-400 hover:text-rose-300"
+                            title="Remove host"
+                          >
+                            <Icon name={Trash2} size={15} />
+                          </button>
+                        </div>
+                      </li>
+                    );
+                  }}
+                </For>
+              </ul>
+            </Show>
+
+            {/* Active host security & push preferences */}
+            <Show when={activeHost()}>
+              {(host) => (
+                <div class="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/60 p-3">
+                  <div class="flex items-center justify-between gap-2">
+                    <div class="flex items-center gap-2">
+                      <Icon name={Fingerprint} size={16} class="text-sky-300" />
+                      <div>
+                        <div class="text-xs font-medium text-zinc-100">Biometric Lock</div>
+                        <div class="text-[11px] text-zinc-400">
+                          Require Face ID / Touch ID / Biometrics on unlock
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-label="Toggle Biometric Lock"
+                      aria-checked={host().biometricsEnabled === true}
+                      onClick={() =>
+                        props.onToggleBiometrics(host().hostId, host().biometricsEnabled !== true)
+                      }
+                      class={`rounded-md border px-2.5 py-1 text-xs font-medium ${
+                        host().biometricsEnabled === true
+                          ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
+                          : "border-zinc-700 bg-zinc-800 text-zinc-300"
+                      }`}
+                    >
+                      {host().biometricsEnabled === true ? "On" : "Off"}
+                    </button>
+                  </div>
+
+                  <div class="border-t border-zinc-800 pt-3 space-y-2.5">
+                    <div class="flex items-center justify-between gap-2">
+                      <div class="flex items-center gap-2">
+                        <Icon name={ShieldCheck} size={16} class="text-emerald-300" />
+                        <span class="text-xs font-medium text-zinc-100">Push Notifications</span>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-label="Toggle Push Notifications"
+                        aria-checked={props.pushSettings?.enabled !== false}
+                        onClick={() =>
+                          props.onUpdatePushSettings(host().hostId, {
+                            enabled: props.pushSettings?.enabled === false,
+                          })
+                        }
+                        class={`rounded-md border px-2.5 py-1 text-xs font-medium ${
+                          props.pushSettings?.enabled !== false
+                            ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
+                            : "border-zinc-700 bg-zinc-800 text-zinc-300"
+                        }`}
+                      >
+                        {props.pushSettings?.enabled !== false ? "On" : "Off"}
+                      </button>
+                    </div>
+
+                    <div class="space-y-1">
+                      <span class="block text-[11px] font-medium text-zinc-300">
+                        Notification Privacy Mode
+                      </span>
+                      <div class="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          aria-pressed={privacyMode() === "summary"}
+                          onClick={() =>
+                            props.onUpdatePushSettings(host().hostId, { privacyMode: "summary" })
+                          }
+                          class={`rounded-lg border px-2.5 py-1.5 text-xs font-medium ${
+                            privacyMode() === "summary"
+                              ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
+                              : "border-zinc-700 bg-zinc-950 text-zinc-400"
+                          }`}
+                        >
+                          Summary
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={privacyMode() === "redacted"}
+                          onClick={() =>
+                            props.onUpdatePushSettings(host().hostId, { privacyMode: "redacted" })
+                          }
+                          class={`rounded-lg border px-2.5 py-1.5 text-xs font-medium ${
+                            privacyMode() === "redacted"
+                              ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
+                              : "border-zinc-700 bg-zinc-950 text-zinc-400"
+                          }`}
+                        >
+                          Redacted
+                        </button>
+                      </div>
+                    </div>
+
+                    <div class="space-y-1.5">
+                      <span class="block text-[11px] font-medium text-zinc-300">
+                        Notification Events
+                      </span>
+                      <div class="space-y-1">
+                        <For each={PUSH_FILTER_ITEMS}>
+                          {(item) => {
+                            const checked = () => pushFilter()[item.key];
+                            return (
+                              <label class="flex items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-2.5 py-1.5 text-xs text-zinc-200">
+                                <span>{item.label}</span>
+                                <input
+                                  type="checkbox"
+                                  checked={checked()}
+                                  onChange={() => {
+                                    const current = pushFilter();
+                                    props.onUpdatePushSettings(host().hostId, {
+                                      filter: {
+                                        ...current,
+                                        [item.key]: !current[item.key],
+                                      },
+                                    });
+                                  }}
+                                  class="accent-sky-500"
+                                />
+                              </label>
+                            );
+                          }}
+                        </For>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </Show>
+          </div>
+        </div>
+      </section>
+    </Show>
+  );
+}
