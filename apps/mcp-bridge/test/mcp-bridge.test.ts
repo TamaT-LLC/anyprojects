@@ -733,6 +733,7 @@ describe("stdio <-> UDS (0600) MCP bridge CLI", () => {
       trigger(): void;
     }
     const timers: ControlledTimer[] = [];
+    let tearingDown = false;
     const scheduleTimeout: TimeoutScheduler = (cb, delayMs) => {
       const entry: ControlledTimer = {
         delayMs,
@@ -745,6 +746,9 @@ describe("stdio <-> UDS (0600) MCP bridge CLI", () => {
         },
       };
       timers.push(entry);
+      if (tearingDown) {
+        queueMicrotask(() => entry.trigger());
+      }
       return () => {
         entry.cancelled = true;
       };
@@ -808,9 +812,17 @@ describe("stdio <-> UDS (0600) MCP bridge CLI", () => {
       expect(replies[2]?.error?.code).toBe(-32002);
       expect(replies[2]?.error?.message).toContain("Failed to parse MCP UDS response");
     } finally {
+      tearingDown = true;
       bridgeIn.end();
-      await runPromise;
-      rlOut.close();
+      for (const timer of timers) {
+        timer.trigger();
+      }
+      releaseDelayed = null;
+      try {
+        await runPromise;
+      } finally {
+        rlOut.close();
+      }
     }
   });
 
@@ -1190,17 +1202,21 @@ describe("stdio <-> UDS (0600) MCP bridge CLI", () => {
       );
       await expect.poll(() => replies.length).toBe(3);
 
-      // 3. Two CR-delimited requests sent together before closing stdin must both succeed (no -32700 merge)
+      // 3. Two CR-delimited requests sent together while stdin stays open must both dispatch before EOF (no -32700 merge)
       bridgeIn.write(
         Buffer.from(
           `${JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list" })}\r${JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/list" })}\r`,
           "utf8",
         ),
       );
+      await expect.poll(() => replies.length).toBe(5);
     } finally {
       bridgeIn.end();
-      await runPromise;
-      rlOut.close();
+      try {
+        await runPromise;
+      } finally {
+        rlOut.close();
+      }
     }
 
     expect(replies.map((r) => r.id).sort((a, b) => Number(a) - Number(b))).toEqual([1, 2, 3, 4, 5]);
@@ -1229,11 +1245,15 @@ describe("stdio <-> UDS (0600) MCP bridge CLI", () => {
       strIn.write(`${JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tools/list" })}\r`);
       await expect.poll(() => strReplies.length).toBe(1);
       strIn.write(`\n${JSON.stringify({ jsonrpc: "2.0", id: 11, method: "tools/list" })}\r`);
+      await expect.poll(() => strReplies.length).toBe(2);
       strIn.write(`${JSON.stringify({ jsonrpc: "2.0", id: 12, method: "tools/list" })}`);
     } finally {
       strIn.end();
-      await strRun;
-      rlStrOut.close();
+      try {
+        await strRun;
+      } finally {
+        rlStrOut.close();
+      }
     }
     expect(strReplies.map((r) => r.id).sort((a, b) => Number(a) - Number(b))).toEqual([10, 11, 12]);
     for (const reply of strReplies) {
