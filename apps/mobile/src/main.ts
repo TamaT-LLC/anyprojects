@@ -431,15 +431,19 @@ export async function createMobileShellRuntime(
         lastPairingError = null;
         try {
           const session = await vault.beginPairing(payload);
-          if (attemptSeq === pairingAttemptSeq && vault.getPendingPairing() === session) {
+          if (attemptSeq !== pairingAttemptSeq) {
+            return { rawText: "", cancelled: true };
+          }
+          if (vault.getPendingPairing() === session) {
             pendingHostSwitch = true;
             triggerReconnect();
           }
         } catch (err: unknown) {
-          if (attemptSeq === pairingAttemptSeq) {
-            lastPairingError = err instanceof Error ? err.message : String(err);
-            emitHostStateSnapshot();
+          if (attemptSeq !== pairingAttemptSeq) {
+            return { rawText: "", cancelled: true };
           }
+          lastPairingError = err instanceof Error ? err.message : String(err);
+          emitHostStateSnapshot();
           throw err;
         }
       }
