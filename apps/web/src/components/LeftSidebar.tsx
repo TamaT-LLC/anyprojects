@@ -6,6 +6,7 @@ import {
   type Project,
   type ProjectRepository,
   type ProjectThreadSummary,
+  type RepositoryDirectory,
   type SubscriptionRecord,
   type Thread,
   type ThreadConflictInfo,
@@ -578,7 +579,9 @@ export interface LeftSidebarProps {
   readonly onSelectPermissionTarget?: (projectId: string, threadId?: string) => void;
   readonly onSelectArena: (arenaId: string) => void;
   readonly onCancelReminder: (threadId: string) => void;
+  readonly listDirectory: (path: string) => Promise<RepositoryDirectory | null>;
   readonly onCreateProject: (input: {
+    readonly additionalRootPaths: readonly string[];
     readonly name: string;
     readonly rootPath: string;
     readonly defaultBaseBranch: string;
@@ -613,7 +616,8 @@ export function LeftSidebar(props: LeftSidebarProps) {
   } | null>(null);
   const [projectName, setProjectName] = createSignal("");
   const [projectNameEdited, setProjectNameEdited] = createSignal(false);
-  const [projectPath, setProjectPath] = createSignal("");
+  const [paths, setPaths] = createSignal<readonly string[]>([]);
+  const projectPath = () => paths()[0] ?? "";
   const [baseBranch, setBaseBranch] = createSignal("main");
   const [coordEngine, setCoordEngine] = createSignal<EngineId>("claude");
   const [workerEngine, setWorkerEngine] = createSignal<EngineId>("codex");
@@ -639,7 +643,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
       if (shouldResetNewProjectForm({ name: projectName(), rootPath: projectPath() }, reset)) {
         setProjectName("");
         setProjectNameEdited(false);
-        setProjectPath("");
+        setPaths([]);
         setNewProjectDialog(null);
       }
     }
@@ -818,6 +822,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
       return;
     }
     const result = props.onCreateProject({
+      additionalRootPaths: paths().slice(1),
       name,
       rootPath,
       defaultBaseBranch: baseBranch().trim() || "main",
@@ -831,7 +836,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
     if (props.projectCreateReset === undefined) {
       setProjectName("");
       setProjectNameEdited(false);
-      setProjectPath("");
+      setPaths([]);
       setNewProjectDialog(null);
     }
   };
@@ -1677,7 +1682,8 @@ export function LeftSidebar(props: LeftSidebarProps) {
             <NewProjectDialog
               focusPath={dialogState.focusPath}
               projectName={projectName()}
-              projectPath={projectPath()}
+              paths={paths()}
+              listDirectory={props.listDirectory}
               baseBranch={baseBranch()}
               coordEngine={coordEngine()}
               workerEngine={workerEngine()}
@@ -1690,8 +1696,9 @@ export function LeftSidebar(props: LeftSidebarProps) {
                 setProjectNameEdited(value.trim().length > 0);
                 setProjectName(value);
               }}
-              onProjectPathInput={(path) => {
-                setProjectPath(path);
+              onPathsChange={(next) => {
+                setPaths(next);
+                const path = next[0] ?? "";
                 if (!projectNameEdited()) setProjectName(inferProjectNameFromPath(path));
               }}
               onBaseBranchInput={setBaseBranch}

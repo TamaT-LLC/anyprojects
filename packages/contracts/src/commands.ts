@@ -65,7 +65,11 @@ export interface MoveChatCommand {
   readonly expectedRevision?: number;
 }
 
+// 1 回の作成要求で daemon が起動する Git 検証の件数を制限する。
+export const MAX_INITIAL_REPOSITORIES = 64;
+
 export interface CreateProjectCommand {
+  readonly additionalRepositories?: readonly { rootPath: string; checkoutIdentity: string }[];
   readonly type: "CreateProject";
   readonly checkoutIdentity?: string;
   readonly projectId: string;
@@ -764,6 +768,7 @@ export type ClientCommandPayload =
   | RepositorySelectionCommand
   | {
       readonly type: "CreateProject";
+      readonly additionalRootPaths?: readonly string[];
       readonly name: string;
       readonly rootPath?: string;
       readonly defaultBaseBranch?: string;

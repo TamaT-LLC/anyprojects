@@ -4042,8 +4042,25 @@ export function decide(
       return finalizeDecision(state, events, outboxEffects);
     }
     case "CreateProject": {
-      events.push(buildCreateProjectEvent(state, command, ctx));
-      return finalizeDecision(state, events, outboxEffects);
+      const created = buildCreateProjectEvent(state, command, ctx);
+      events.push(created);
+      let nextState = applyEventToState(state, created);
+      for (const repository of command.additionalRepositories ?? []) {
+        const attached = decide(
+          nextState,
+          {
+            type: "AttachRepository",
+            projectId: command.projectId,
+            repoId: ctx.nextId(),
+            defaultBaseBranch: command.defaultBaseBranch ?? "main",
+            ...repository,
+          },
+          ctx,
+        );
+        events.push(...attached.events);
+        nextState = attached.nextState;
+      }
+      return { events, nextState, outboxEffects };
     }
 
     case "AttachRepository":

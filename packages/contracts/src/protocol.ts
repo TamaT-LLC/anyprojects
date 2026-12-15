@@ -187,7 +187,19 @@ export type ArenaPreviewResult =
       readonly reason: "no-worktree" | "build" | "missing" | "unreadable";
     };
 
+export interface RepositoryDirectory {
+  readonly path: string;
+  readonly parent: string | null;
+  readonly folders: readonly { name: string; path: string }[];
+  readonly isRepository: boolean;
+}
+
 export type ServerFrame =
+  | {
+      readonly t: "repositoryDirectory";
+      readonly requestId: string;
+      readonly directory: RepositoryDirectory | null;
+    }
   | { readonly t: "modelCatalog"; readonly requestId: string; readonly catalog: ModelCatalog }
   | {
       readonly t: "arenaPreview";
@@ -262,6 +274,7 @@ export type ServerFrame =
     };
 
 export type ClientFrame =
+  | { readonly t: "requestRepositoryDirectory"; readonly requestId: string; readonly path: string }
   | {
       readonly t: "requestModelCatalog";
       readonly engine: EngineId;

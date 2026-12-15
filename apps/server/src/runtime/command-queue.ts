@@ -206,6 +206,7 @@ export function normalizeClientCommand(
   options?: {
     readonly skipHistoricalValidation?: boolean;
     readonly checkoutIdentity?: string | undefined;
+    readonly additionalRepositories?: readonly { rootPath: string; checkoutIdentity: string }[];
     readonly findActiveTurnForThread?: (threadId: string) => Turn | undefined;
   },
 ): Command {
@@ -230,6 +231,9 @@ export function normalizeClientCommand(
     case "CreateProject": {
       return {
         type: "CreateProject",
+        ...(options?.additionalRepositories?.length
+          ? { additionalRepositories: options.additionalRepositories }
+          : {}),
         projectId: payload.projectId ?? nextId(),
         ...(payload.rootPath?.trim()
           ? {
@@ -1912,6 +1916,7 @@ export class CommandQueue {
     beforeNormalize?: (state: OrchestratorState) => void,
     // ファイルシステムで検証した値だけを使い、クライアントの自己申告は受け取らない。
     checkoutIdentity?: string,
+    additionalRepositories: readonly { rootPath: string; checkoutIdentity: string }[] = [],
   ): Promise<ExecutedCommandResult> {
     const run = (): ExecutedCommandResult => {
       if (this.rejectingExternal) {
@@ -1965,6 +1970,7 @@ export class CommandQueue {
           this.mainDb.resolveThreadCheckpointAtSeq(projId, thId, maxSeq, repoId),
         {
           checkoutIdentity,
+          additionalRepositories,
           findActiveTurnForThread: (tid) => this.getActiveTurnForThread(tid),
         },
       );

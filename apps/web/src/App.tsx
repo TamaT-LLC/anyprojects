@@ -1446,6 +1446,7 @@ export function App() {
   };
 
   const handleCreateProject = (input: {
+    readonly additionalRootPaths: readonly string[];
     readonly name: string;
     readonly rootPath: string;
     readonly defaultBaseBranch: string;
@@ -2017,6 +2018,7 @@ export function App() {
           onSelectPermissionTarget={handleSelectPermissionTarget}
           onSelectArena={handleSelectArena}
           onCancelReminder={handleCancelReminder}
+          listDirectory={(path) => wsClient?.listDirectory(path) ?? Promise.resolve(null)}
           onCreateProject={handleCreateProject}
           onCreateThread={handleCreateThread}
           subscriptions={projectSubscriptions()}

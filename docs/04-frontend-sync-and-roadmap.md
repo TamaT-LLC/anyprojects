@@ -34,7 +34,7 @@
 
 #### リポジトリの接続と対象指定
 
-- `CreateProject` の `rootPath` と `repoId` は省略可能。既存クライアントのパス付き作成も引き続き受け付ける。`AttachRepository`、`SetPrimaryRepository`、`DetachRepository` はローカルまたはリモートの `full` 権限で操作する。
+- `CreateProject` の `rootPath` と `repoId` は省略可能。既存クライアントのパス付き作成も引き続き受け付ける。既定のリポジトリを `rootPath`、追加分を `additionalRootPaths` に指定すると、共通のベースブランチで全件を検証し、作成と接続を一括で保存する。フォルダ選択用の `requestRepositoryDirectory` は作成と同じ権限で daemon 側のディレクトリを参照する。`AttachRepository`、`SetPrimaryRepository`、`DetachRepository` はローカルまたはリモートの `full` 権限で操作する。
 - `repositories.changed` は `projectId` と接続中の `repositories` 全件を返す。Store はその Project の一覧だけを置換する。既定変更時の `worktree.removed` と `thread.upserted` も同じ差分内で反映する。
 - `CreateThread` と `BtwRequested` では `repoId` の省略が既定、`null` が Workspace、文字列が明示選択を表す。Coordinator 作成時は `repoId` を指定できない。`--from` は Git の分岐元を必要とし、`ForkThread` は Workspace も含めて分岐元に従う。`StartArena` は選択した Git リポジトリ1件で比較する。切断した Worker から別の接続先を指定した場合は、その接続先のブランチを起点にする。`fromSeq` を指定した比較には元の接続先が必要。
 

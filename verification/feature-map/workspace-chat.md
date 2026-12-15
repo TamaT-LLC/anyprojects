@@ -3,7 +3,7 @@
 ## Sub-features
 
 - 初回と **New chat** では `main [data-welcome="true"] textarea[aria-label="Message"]` に入力できる。最初の送信で履歴が作成される。選択中の会話を `main[data-thread-id]` で識別する。
-- **New project** は名前のみで作成できる。**Local repository path** も指定すると Git 付きで開始できる。作成後の例文は **Message** 欄に下書きとして入る。目標を保存すると **Plan this goal** で並列作業への分解を依頼できる。
+- **New project** は名前のみで作成できる。**+ Add repository** でフォルダを開き、**Add this folder** で追加する。複数選択時は **Make primary** で既定を切り替えられる。作成後の例文は **Message** 欄に下書きとして入る。目標を保存すると **Plan this goal** で並列作業への分解を依頼できる。
 - Every message has `data-message-id`, `data-message-role` and `data-message-status`. Consecutive completed tools in the same turn share a single expandable row. Failed, running and cancelled tools stay separate. **Stop Turn** is available during active turns with sufficient scope.
 - **Project progress** groups tracked work and independent workers. Select a task to open its thread, **Changes** to review it in place, or **Compare** for an Arena. Chat shows up to two active comparisons, counting the action above the composer. **View all … comparisons in Tasks** opens the full queue.
 - **Inbox** counts outstanding human decisions for this project independently of the coordinator's machine queue. The main composer suggests one action at a time. The priority order is approval, usage limit, input, comparison, task review, and proposed updates.

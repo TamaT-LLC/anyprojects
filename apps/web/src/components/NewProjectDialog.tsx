@@ -1,13 +1,19 @@
-import { ALL_ENGINE_IDS, type EngineId } from "@anyprojects/contracts";
+import {
+  ALL_ENGINE_IDS,
+  type EngineId,
+  MAX_INITIAL_REPOSITORIES,
+  type RepositoryDirectory,
+} from "@anyprojects/contracts";
 import { ChevronDown, FolderOpen, X } from "lucide";
-import { For, onCleanup, onMount, Show } from "solid-js";
+import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { ENGINE_META } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
 
 export interface NewProjectDialogProps {
   readonly focusPath: boolean;
   readonly projectName: string;
-  readonly projectPath: string;
+  readonly paths: readonly string[];
+  readonly listDirectory: (path: string) => Promise<RepositoryDirectory | null>;
   readonly baseBranch: string;
   readonly coordEngine: EngineId;
   readonly workerEngine: EngineId;
@@ -17,7 +23,7 @@ export interface NewProjectDialogProps {
   readonly canEdit: boolean;
   readonly inferName: (rootPath: string) => string;
   readonly onProjectNameInput: (value: string) => void;
-  readonly onProjectPathInput: (value: string) => void;
+  readonly onPathsChange: (value: readonly string[]) => void;
   readonly onBaseBranchInput: (value: string) => void;
   readonly onCoordEngineChange: (engine: EngineId) => void;
   readonly onWorkerEngineChange: (engine: EngineId) => void;
@@ -28,11 +34,44 @@ export interface NewProjectDialogProps {
 export function NewProjectDialog(props: NewProjectDialogProps) {
   let dialog!: HTMLDialogElement;
   let projectNameInput: HTMLInputElement | undefined;
-  let projectPathInput: HTMLInputElement | undefined;
+  const [picking, setPicking] = createSignal(false);
+  const [loading, setLoading] = createSignal(false);
+  const [directory, setDirectory] = createSignal<RepositoryDirectory | null>(null);
+  const [path, setPath] = createSignal("");
+  const [failed, setFailed] = createSignal(false);
+  const atLimit = () => props.paths.length >= MAX_INITIAL_REPOSITORIES;
+  const primary = () => props.paths[0] ?? "";
+  let request = 0;
+  async function browse(target: string) {
+    const id = ++request;
+    setPicking(true);
+    setPath(target);
+    setLoading(true);
+    setFailed(false);
+    setDirectory(null);
+    const result = await props.listDirectory(target);
+    if (id !== request) return;
+    setLoading(false);
+    setDirectory(result);
+    setFailed(!result);
+    if (result) setPath(result.path);
+  }
+  function closePicker() {
+    request++;
+    setPicking(false);
+  }
+  const duplicate = () => props.paths.includes(path().trimStart());
+  function add() {
+    const value = path().trimStart();
+    if (!value || atLimit() || duplicate()) return;
+    props.onPathsChange([...props.paths, value]);
+    closePicker();
+  }
 
   onMount(() => {
     dialog.showModal();
-    (props.focusPath ? projectPathInput : projectNameInput)?.focus();
+    if (props.focusPath && !atLimit()) void browse("");
+    else projectNameInput?.focus();
     onCleanup(() => {
       if (dialog.open) dialog.close();
     });
@@ -73,31 +112,168 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
             value={props.projectName}
             onInput={(ev) => props.onProjectNameInput(ev.currentTarget.value)}
           />
-          <label for="repo-path">
-            Local repository path <span class="font-normal text-zinc-400">(optional)</span>
-          </label>
-          <input
-            ref={projectPathInput}
-            type="text"
-            id="repo-path"
-            placeholder="/path/to/repository"
-            spellcheck={false}
-            autocomplete="off"
-            value={props.projectPath}
-            aria-describedby="repo-path-help"
-            onInput={(ev) => props.onProjectPathInput(ev.currentTarget.value)}
-          />
-          <p id="repo-path-help">
-            Leave blank to start in a private workspace. You can connect repositories later in
-            Settings.
-          </p>
+          <section aria-label="Repositories" class="mt-5 grid min-w-0 gap-2 text-sm">
+            <div>
+              Repositories <span class="text-zinc-400">(optional)</span>
+            </div>
+            <For each={props.paths}>
+              {(repo, index) => (
+                <div class="flex min-w-0 items-center gap-2 rounded-lg border border-white/10 p-2">
+                  <Icon name={FolderOpen} size={17} class="text-sky-300" />
+                  <div class="min-w-0 flex-1">
+                    <div class="truncate">{props.inferName(repo)}</div>
+                    <div class="truncate text-xs text-zinc-400" title={repo}>
+                      {repo}
+                    </div>
+                  </div>
+                  <Show
+                    when={index() === 0}
+                    fallback={
+                      <button
+                        type="button"
+                        class="ap-small"
+                        onClick={() =>
+                          props.onPathsChange([repo, ...props.paths.filter((p) => p !== repo)])
+                        }
+                      >
+                        Make primary
+                      </button>
+                    }
+                  >
+                    <span class="text-xs text-sky-300">Primary</span>
+                  </Show>
+                  <button
+                    type="button"
+                    class="ap-icon"
+                    aria-label={`Remove ${repo}`}
+                    onClick={() => props.onPathsChange(props.paths.filter((p) => p !== repo))}
+                  >
+                    <Icon name={X} size={15} />
+                  </button>
+                </div>
+              )}
+            </For>
+            <button
+              type="button"
+              class="rounded-lg border border-dashed border-white/25 py-2 text-sky-300 hover:bg-white/5"
+              aria-expanded={picking()}
+              disabled={atLimit() || picking() || !props.isConnected || !props.canEdit}
+              onClick={() => void browse(directory()?.parent ?? "")}
+            >
+              + Add repository
+            </button>
+            <Show when={atLimit()}>
+              <p>Add more repositories in Settings after creating the project.</p>
+            </Show>
+            <Show when={picking()}>
+              <div class="min-w-0 rounded-xl border border-white/15 px-3 pb-3">
+                <label for="repo-path">Folder on daemon host</label>
+                <div class="flex gap-2">
+                  <input
+                    class="min-w-0"
+                    id="repo-path"
+                    placeholder="/path/to/repository"
+                    spellcheck={false}
+                    autocomplete="off"
+                    value={path()}
+                    onInput={(e) => {
+                      request++;
+                      setLoading(false);
+                      setFailed(false);
+                      setDirectory(null);
+                      setPath(e.currentTarget.value);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void browse(path());
+                      }
+                    }}
+                  />
+                  <button type="button" class="ap-small" onClick={() => void browse(path())}>
+                    Open
+                  </button>
+                </div>
+                <Show when={loading()}>
+                  <p role="status">Loading folders…</p>
+                </Show>
+                <Show when={failed()}>
+                  <p role="alert">Cannot list folders. Check the path or enter it manually.</p>
+                </Show>
+                <Show when={directory()}>
+                  {(dir) => (
+                    <>
+                      <p class="flex items-center gap-2">
+                        <span class="min-w-0 truncate font-medium text-zinc-100" title={dir().path}>
+                          {props.inferName(dir().path) || dir().path}
+                        </span>
+                        <span class="shrink-0">
+                          {dir().isRepository ? "Git repository" : "Choose a Git repository"}
+                        </span>
+                      </p>
+                      <div class="ap-scroll mt-2 max-h-44 overflow-y-auto">
+                        <Show when={dir().parent}>
+                          {(parent) => (
+                            <button
+                              type="button"
+                              class="block w-full rounded p-1.5 text-left text-zinc-400 hover:bg-white/10"
+                              onClick={() => void browse(parent())}
+                            >
+                              ↑ Parent folder
+                            </button>
+                          )}
+                        </Show>
+                        <For each={dir().folders}>
+                          {(folder) => (
+                            <button
+                              type="button"
+                              class="flex w-full items-center gap-2 rounded p-1.5 text-left hover:bg-white/10"
+                              onClick={() => void browse(folder.path)}
+                            >
+                              <Icon name={FolderOpen} size={15} class="text-sky-300" />
+                              <span class="truncate">{folder.name}</span>
+                            </button>
+                          )}
+                        </For>
+                      </div>
+                    </>
+                  )}
+                </Show>
+                <Show when={duplicate()}>
+                  <p role="alert">Already selected.</p>
+                </Show>
+                <div class="mt-3 flex justify-end gap-2">
+                  <button type="button" class="ap-small" onClick={closePicker}>
+                    Back
+                  </button>
+                  <button
+                    type="button"
+                    class="ap-small"
+                    disabled={
+                      !path().trim() ||
+                      atLimit() ||
+                      loading() ||
+                      duplicate() ||
+                      directory()?.isRepository === false
+                    }
+                    onClick={add}
+                  >
+                    Add this folder
+                  </button>
+                </div>
+              </div>
+            </Show>
+            <Show when={!props.paths.length && !picking()}>
+              <p>Choose one or more Git repositories, or start in a private workspace.</p>
+            </Show>
+          </section>
           <details>
             <summary>
-              <span>{props.projectPath.trim() ? "Engines and base branch" : "Engines"}</span>
+              <span>{primary().trim() ? "Engines and base branch" : "Engines"}</span>
               <span class="ml-auto min-w-0 truncate text-xs text-zinc-400">
                 {ENGINE_META[props.coordEngine].shortLabel} /{" "}
                 {ENGINE_META[props.workerEngine].shortLabel}{" "}
-                {props.projectPath.trim() && `· ${props.baseBranch || "main"}`}
+                {primary().trim() && `· ${props.baseBranch || "main"}`}
               </span>
               <Icon name={ChevronDown} size={15} />
             </summary>
@@ -127,8 +303,10 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
                 </select>
               </div>
             </div>
-            <Show when={props.projectPath.trim()}>
-              <label for="new-project-branch">Base branch</label>
+            <Show when={primary().trim()}>
+              <label for="new-project-branch">
+                {props.paths.length > 1 ? "Base branch for all repositories" : "Base branch"}
+              </label>
               <input
                 type="text"
                 id="new-project-branch"
@@ -151,10 +329,11 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
             type="submit"
             class="ap-primary"
             disabled={
+              picking() ||
               props.creatingProject ||
               !props.isConnected ||
               !props.canEdit ||
-              !(props.projectName.trim() || props.inferName(props.projectPath))
+              !(props.projectName.trim() || props.inferName(primary()))
             }
           >
             {props.creatingProject ? "Creating…" : "Create Project"}

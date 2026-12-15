@@ -14,6 +14,7 @@ import { join } from "node:path";
 import {
   type ClientCommandPayload,
   type DomainEvent,
+  isClientFrameAllowedForAuthContext,
   isCommandAllowedForRemoteScope,
 } from "@anyprojects/contracts";
 import { afterEach, describe, expect, it } from "vitest";
@@ -72,6 +73,42 @@ const worker = {
 } as const;
 
 describe("プロジェクトのリポジトリと Worker の対象", () => {
+  it("リモートのフォルダ一覧は full 権限に限る", () => {
+    const request = { t: "requestRepositoryDirectory", requestId: "1", path: "" } as const;
+    const device = { mode: "remote", deviceName: "phone", deviceId: "1" } as const;
+    expect(isClientFrameAllowedForAuthContext(request, { ...device, scope: "supervisor" })).toBe(
+      false,
+    );
+    expect(isClientFrameAllowedForAuthContext(request, { ...device, scope: "full" })).toBe(true);
+  });
+
+  it("一括作成は重複時に何も保存せず、成功時は先頭だけを既定にする", async () => {
+    const { queue } = open();
+    const create = (path: string) =>
+      queue.enqueueClientCommand(
+        randomUUID(),
+        { ...project, rootPath: "/repo/a", repoId: "a", additionalRootPaths: [path] },
+        undefined,
+        "checkout-a",
+        [{ rootPath: path, checkoutIdentity: "checkout-b" }],
+      );
+    await expect(create("/repo/a")).rejects.toThrow(/already connected/);
+    expect(queue.getState().projects.p).toBeUndefined();
+    const result = await create("/repo/b");
+    expect(result.events.map((event) => event.eventType)).toEqual([
+      "ProjectCreated",
+      "RepositoryAttached",
+    ]);
+    expect(queue.getRepositoriesForProject("p")).toEqual([
+      expect.objectContaining({ rootPath: "/repo/a", isPrimary: true }),
+      expect.objectContaining({
+        rootPath: "/repo/b",
+        isPrimary: false,
+        checkoutIdentity: "checkout-b",
+      }),
+    ]);
+  });
+
   it("0 → 2 → 0 件の接続変更を履歴、再生、スナップショットで同じ状態に保つ", async () => {
     const { send, attach, db, queue, eventSink, dir } = open();
     const created = await send(project);
