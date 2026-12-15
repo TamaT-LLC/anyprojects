@@ -17,10 +17,6 @@ import {
   sealRouteHintWithWebCrypto,
 } from "./server-crypto-helper.js";
 
-function flushMicrotasks(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 25));
-}
-
 describe("e2ee-transport", () => {
   it("generates a non-extractable P-256 device signing keypair and completes pair + resume handshake", async () => {
     const identity = await createTestHostIdentity();
@@ -86,13 +82,14 @@ describe("e2ee-transport", () => {
       pairReceived.push(String(ev.data));
     };
 
-    await flushMicrotasks();
+    await vi.waitFor(() => {
+      expect(pairReceived).toEqual(['{"t":"pong","echo":{"t":"ping","n":1}}']);
+    });
     expect(pairOpenedBeforeAuthOk).toBe(false);
     expect(authOkCount).toBe(1);
     expect(assignedDeviceId).toBe("dev_test_01");
     expect(pairSocket.readyState).toBe(1);
     expect(serverMessages).toEqual(['{"t":"ping","n":1}']);
-    expect(pairReceived).toEqual(['{"t":"pong","echo":{"t":"ping","n":1}}']);
     expect(server.sessions[0]?.getRecordedAuthModes()).toEqual(["e2ee.auth.pair"]);
 
     // 2. Resume handshake with non-extractable device private key
@@ -106,10 +103,11 @@ describe("e2ee-transport", () => {
       resumeReceived.push(String(ev.data));
     };
 
-    await flushMicrotasks();
+    await vi.waitFor(() => {
+      expect(resumeReceived).toEqual(['{"t":"pong","echo":{"t":"ping","n":2}}']);
+    });
     expect(authOkCount).toBe(2);
     expect(serverMessages).toEqual(['{"t":"ping","n":1}', '{"t":"ping","n":2}']);
-    expect(resumeReceived).toEqual(['{"t":"pong","echo":{"t":"ping","n":2}}']);
     expect(server.sessions[1]?.getRecordedAuthModes()).toEqual(["e2ee.auth.resume"]);
   });
 
@@ -143,9 +141,10 @@ describe("e2ee-transport", () => {
     sock.onopen = onOpenSpy;
     sock.onclose = onCloseSpy;
 
-    await flushMicrotasks();
+    await vi.waitFor(() => {
+      expect(onCloseSpy).toHaveBeenCalled();
+    });
     expect(onOpenSpy).not.toHaveBeenCalled();
-    expect(onCloseSpy).toHaveBeenCalled();
     expect(errors[0]).toBeInstanceOf(E2eeTransportError);
     expect((errors[0] as E2eeTransportError).code).toBe("HOST_KEY_MISMATCH");
 
@@ -174,10 +173,14 @@ describe("e2ee-transport", () => {
     });
 
     const forgedOpen = vi.fn();
+    const forgedClose = vi.fn();
     const forgedSock = forgedFactory("wss://evil.example/ws");
     forgedSock.onopen = forgedOpen;
+    forgedSock.onclose = forgedClose;
 
-    await flushMicrotasks();
+    await vi.waitFor(() => {
+      expect(forgedClose).toHaveBeenCalled();
+    });
     expect(forgedOpen).not.toHaveBeenCalled();
     expect((forgedErrors[0] as E2eeTransportError).code).toBe("SIGNATURE_INVALID");
   });
@@ -260,9 +263,10 @@ describe("e2ee-transport", () => {
     sock.onmessage = (ev: MessageEvent) => appFrames.push(String(ev.data));
     sock.onclose = closeSpy;
 
-    await flushMicrotasks();
+    await vi.waitFor(() => {
+      expect(closeSpy).toHaveBeenCalled();
+    });
     expect(appFrames).toEqual(['{"t":"first"}']);
-    expect(closeSpy).toHaveBeenCalled();
     expect((replayErrors[0] as E2eeTransportError).code).toBe("REPLAY_DETECTED");
   });
 
@@ -315,8 +319,9 @@ describe("e2ee-transport", () => {
     const sock = factory("wss://mac.ts.net/ws");
     sock.onclose = closeSpy;
 
-    await new Promise((resolve) => setTimeout(resolve, 60));
-    expect(closeSpy).toHaveBeenCalled();
+    await vi.waitFor(() => {
+      expect(closeSpy).toHaveBeenCalled();
+    });
     expect(errors[0]).toBeInstanceOf(E2eeTransportError);
     expect((errors[0] as E2eeTransportError).code).toBe("HANDSHAKE_TIMEOUT");
   });

@@ -1,5 +1,5 @@
 import type { CompanionRouteEndpoint, CompanionRouteKind } from "@anyprojects/contracts";
-import type { MobileRouteTransport } from "@anyprojects/web/mobile-bridge.js";
+import type { MobileRouteTransport } from "@anyprojects/web";
 import { openRouteHint, type RouteHintEnvelopeInput } from "./e2ee-transport.js";
 import type { HostVault, PairedHostRecord } from "./host-vault.js";
 import type {
