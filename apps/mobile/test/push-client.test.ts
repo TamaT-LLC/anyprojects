@@ -57,11 +57,13 @@ describe("push-client", () => {
       onUrlOpen: null,
     };
 
+    let requestPermissionsCalls = 0;
     const pushNotifications: PushNotificationsPluginLike = {
       async checkPermissions() {
         return { receive: "prompt" };
       },
       async requestPermissions() {
+        requestPermissionsCalls += 1;
         return { receive: "granted" };
       },
       async register() {
@@ -118,6 +120,12 @@ describe("push-client", () => {
     client.onDeepLink((ev) => deepLinkEvents.push(ev));
 
     await client.start();
+    expect(requestPermissionsCalls).toBe(0);
+    expect(client.getPushToken()).toBeNull();
+    expect(sentFrames).toHaveLength(0);
+
+    await client.requestAndRegister();
+    expect(requestPermissionsCalls).toBe(1);
     expect(client.getPushToken()).toBe("apns_device_token_abc");
     expect(sentFrames).toHaveLength(1);
     expect(sentFrames[0]).toMatchObject({

@@ -138,11 +138,41 @@ describe("parseMobilePairingQrPayload", () => {
         ...SAMPLE_QR_PAYLOAD,
         routes: [{ kind: "lan", wsUrl: "ws://localhost:1234", label: null }],
       },
+      {
+        ...SAMPLE_QR_PAYLOAD,
+        routes: [{ kind: "cloudflared", wsUrl: "wss://host.example/ws#fragment", label: "frag" }],
+      },
+      {
+        ...SAMPLE_QR_PAYLOAD,
+        routes: [{ kind: "lan", wsUrl: "ws://host.example:99999/ws", label: "bad-port" }],
+      },
+      {
+        ...SAMPLE_QR_PAYLOAD,
+        routes: [{ kind: "lan", wsUrl: "ws://host.example:0/ws", label: "zero-port" }],
+      },
+      {
+        ...SAMPLE_QR_PAYLOAD,
+        routes: [{ kind: "lan", wsUrl: "ws:///ws", label: "empty-authority" }],
+      },
     ];
 
     for (const input of invalidInputs) {
       expect(parseMobilePairingQrPayload(input), JSON.stringify(input)).toBeNull();
     }
+
+    const ipv6Payload: MobilePairingTicketQrPayload = {
+      ...SAMPLE_QR_PAYLOAD,
+      routes: [
+        { kind: "lan", wsUrl: "ws://[fd00::1]:43121/ws", label: "IPv6 LAN" },
+        { kind: "tailscale", wsUrl: "wss://mac.tailnet.ts.net/ws", label: "Tailscale" },
+        {
+          kind: "cloudflared",
+          wsUrl: "wss://bright-meadow-42.trycloudflare.com/ws",
+          label: "Cloudflare",
+        },
+      ],
+    };
+    expect(parseMobilePairingQrPayload(JSON.stringify(ipv6Payload))).toEqual(ipv6Payload);
   });
 });
 
@@ -165,9 +195,9 @@ describe("mobile pairing deep link helpers", () => {
     expect(parseMobilePairingDeepLink(`anyprojects://pair/?utm=qr&p=${encoded}#frag`)).toEqual(
       SAMPLE_QR_PAYLOAD,
     );
-    expect(
-      parseMobilePairingDeepLink(`anyprojects://pair?p=${encodeURIComponent(encoded)}`),
-    ).toEqual(SAMPLE_QR_PAYLOAD);
+    expect(parseMobilePairingDeepLink(`anyprojects://pair?p=%65${encoded.slice(1)}`)).toEqual(
+      SAMPLE_QR_PAYLOAD,
+    );
   });
 
   it("rejects malformed or tampered deep links", () => {
@@ -333,7 +363,7 @@ describe("Wave 1 companion contracts integration", () => {
       cloudflaredEnabled: true,
       cloudflaredMode: {
         kind: "named",
-        tunnelTokenOrName: "tok",
+        auth: { kind: "token", token: "tok" },
         publicHostname: "ap.example.com",
       },
       cloudflaredRunning: true,

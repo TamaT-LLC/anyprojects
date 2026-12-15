@@ -43,6 +43,7 @@ export interface ApnsPayload {
     readonly "interruption-level": "time-sensitive" | "active";
     readonly category?: "TRUSTED_PERMISSION";
   };
+  readonly hostId: string;
   readonly kind: string;
   readonly privacyMode: PushPrivacyMode;
   readonly projectId: string | null;
@@ -148,6 +149,7 @@ export function buildApnsPayload(request: PushDispatchRequest): ApnsPayload {
 
   const payload: {
     aps: typeof aps;
+    hostId: string;
     kind: string;
     privacyMode: PushPrivacyMode;
     projectId: string | null;
@@ -159,6 +161,7 @@ export function buildApnsPayload(request: PushDispatchRequest): ApnsPayload {
     encryptedRoutesHint?: EncryptedRoutesHint;
   } = {
     aps,
+    hostId: request.hostId,
     kind: request.kind,
     privacyMode: request.privacyMode,
     projectId: request.projectId,
@@ -186,8 +189,112 @@ export function buildApnsPayload(request: PushDispatchRequest): ApnsPayload {
   return payload;
 }
 
+function createNodeHttp2ApnsFetch(): FetchLike {
+  return async (input, init) => {
+    const http2 = await import("node:http2");
+    const url = new URL(
+      typeof input === "string" || input instanceof URL ? String(input) : input.url,
+    );
+    const reqHeaders = new Headers(init?.headers);
+    const bodyText = typeof init?.body === "string" ? init.body : "";
+
+    return await new Promise<Response>((resolve, reject) => {
+      const client = http2.connect(url.origin);
+      let settled = false;
+
+      const cleanup = () => {
+        try {
+          client.close();
+        } catch {
+          client.destroy();
+        }
+      };
+
+      const fail = (err: unknown) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        reject(err instanceof Error ? err : new Error(String(err)));
+      };
+
+      client.on("error", fail);
+
+      const h2Headers: Record<string, string> = {
+        ":method": init?.method ?? "POST",
+        ":path": `${url.pathname}${url.search}`,
+      };
+      reqHeaders.forEach((value, key) => {
+        h2Headers[key] = value;
+      });
+
+      const stream = client.request(h2Headers);
+      const chunks: Buffer[] = [];
+      let status = 500;
+      const responseHeaders = new Headers();
+
+      const onAbort = () => {
+        try {
+          stream.close();
+        } catch {
+          // ignore
+        }
+        fail(init?.signal?.reason ?? new Error("APNs HTTP/2 request aborted"));
+      };
+      init?.signal?.addEventListener("abort", onAbort, { once: true });
+
+      stream.on("response", (headers) => {
+        const rawStatus = headers[":status"];
+        status = typeof rawStatus === "number" ? rawStatus : Number(rawStatus ?? 500);
+        for (const [key, value] of Object.entries(headers)) {
+          if (key.startsWith(":") || value === undefined) {
+            continue;
+          }
+          if (Array.isArray(value)) {
+            for (const item of value) {
+              responseHeaders.append(key, String(item));
+            }
+          } else {
+            responseHeaders.set(key, String(value));
+          }
+        }
+      });
+
+      stream.on("data", (chunk: Buffer | string) => {
+        chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+      });
+
+      stream.on("error", (err) => {
+        init?.signal?.removeEventListener("abort", onAbort);
+        fail(err);
+      });
+
+      stream.on("end", () => {
+        init?.signal?.removeEventListener("abort", onAbort);
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        const bodyBytes = chunks.length > 0 ? Buffer.concat(chunks) : undefined;
+        resolve(new Response(bodyBytes, { status, headers: responseHeaders }));
+      });
+
+      stream.end(bodyText);
+    });
+  };
+}
+
+function resolveDefaultApnsFetch(): FetchLike {
+  if (typeof process !== "undefined" && typeof process.versions?.node === "string") {
+    return createNodeHttp2ApnsFetch();
+  }
+  return globalThis.fetch;
+}
+
 export function createApnsClient(config: ApnsConfig): ApnsClient {
-  const fetchImpl: FetchLike = config.fetch ?? globalThis.fetch;
+  const fetchImpl: FetchLike = config.fetch ?? resolveDefaultApnsFetch();
   const now = config.now ?? (() => Date.now());
   const baseUrl = (
     config.endpointBaseUrl ?? (config.useSandbox ? APNS_SANDBOX_BASE_URL : APNS_PRODUCTION_BASE_URL)

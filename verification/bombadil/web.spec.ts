@@ -494,14 +494,14 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
       ?.getAttribute("data-tailscale-serve-active") === "true";
   const hasCompanionControls = Boolean(
     remoteSection?.querySelector(
-      '[data-pair-mobile-qr], [aria-label="Pair Mobile App (QR)"], [data-companion-route]',
+      '[data-pair-mobile-qr], [aria-label="Pair Mobile App (QR)"], button[role="switch"][aria-label^="Toggle "]',
     ),
   );
   const hasMobileQrTicket = Boolean(
     remoteSection?.querySelector('[data-mobile-pairing-qr], [aria-label="Mobile Pairing QR"]'),
   );
   const companionActiveRouteCount = remoteSection
-    ? remoteSection.querySelectorAll('[data-companion-route-active="true"]').length
+    ? remoteSection.querySelectorAll("[data-active-route-kind]").length
     : 0;
   const mobileNavUsesAside = Boolean(doc.querySelector("aside.ap-mobile-nav"));
   const untrustedPermissionCount = rightAside
@@ -1197,8 +1197,8 @@ const issueMobilePairingQr = registerCustomAction("issueMobilePairingQr", async 
 
 const toggleCompanionRoute = registerCustomAction("toggleCompanionRoute", async (doc) => {
   const control = doc.querySelector(
-    'section[aria-label="Remote Access Panel"] [data-companion-route]:enabled',
-  ) as HTMLElement | null;
+    'section[aria-label="Remote Access Panel"] button[role="switch"][aria-label^="Toggle "]:enabled',
+  ) as HTMLButtonElement | null;
   control?.click();
 });
 

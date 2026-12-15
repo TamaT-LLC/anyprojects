@@ -168,16 +168,20 @@ function computeRsRemainder(data: Uint8Array, ecCount: number): Uint8Array {
   return work.slice(data.length);
 }
 
+const UTF8_ECI_ASSIGNMENT = 26;
+
 function selectVersion(
   byteLength: number,
   eccLevel: QrEccLevel,
+  includeUtf8Eci: boolean,
 ): { version: number; spec: EccSpec } {
   const table = eccLevel === "L" ? ECC_SPECS_L : ECC_SPECS_M;
+  const eciBits = includeUtf8Eci ? 12 : 0;
   for (let version = 1; version <= 20; version += 1) {
     const spec = table[version];
     if (!spec) continue;
     const countBits = version <= 9 ? 8 : 16;
-    const requiredBits = 4 + countBits + byteLength * 8;
+    const requiredBits = eciBits + 4 + countBits + byteLength * 8;
     if (requiredBits <= spec.dataCodewords * 8) {
       return { version, spec };
     }
@@ -191,6 +195,7 @@ function encodeDataCodewords(
   bytes: Uint8Array,
   version: number,
   totalDataCodewords: number,
+  includeUtf8Eci: boolean,
 ): Uint8Array {
   const bitBuffer: number[] = [];
   const pushBits = (value: number, width: number) => {
@@ -198,6 +203,12 @@ function encodeDataCodewords(
       bitBuffer.push((value >>> i) & 1);
     }
   };
+
+  if (includeUtf8Eci) {
+    // ECI mode indicator (0111) + UTF-8 assignment number (26, 8 bits: 00011010).
+    pushBits(0b0111, 4);
+    pushBits(UTF8_ECI_ASSIGNMENT, 8);
+  }
 
   // Byte mode indicator (0100) + character count indicator.
   pushBits(0b0100, 4);
@@ -596,10 +607,11 @@ function applyMaskAndFormat(
 export function encodeQrMatrix(text: string, options?: EncodeQrOptions): QrMatrix {
   const eccLevel: QrEccLevel = options?.eccLevel ?? "M";
   const bytes = new TextEncoder().encode(text);
-  const { version, spec } = selectVersion(bytes.length, eccLevel);
+  const includeUtf8Eci = bytes.some((b) => b >= 0x80);
+  const { version, spec } = selectVersion(bytes.length, eccLevel, includeUtf8Eci);
   const size = 17 + 4 * version;
 
-  const dataCodewords = encodeDataCodewords(bytes, version, spec.dataCodewords);
+  const dataCodewords = encodeDataCodewords(bytes, version, spec.dataCodewords, includeUtf8Eci);
   const codewords = buildCodewordStream(dataCodewords, spec);
 
   const baseModules = new Uint8Array(size * size);

@@ -48,11 +48,10 @@ export class TokenBucketRateLimiter {
 
   consume(key: string, cost = 1): RateLimitDecision {
     const nowMs = this.now();
-    this.pruneIfNeeded(nowMs);
-
     const existing = this.buckets.get(key);
     let tokens: number;
     if (existing === undefined) {
+      this.pruneIfNeeded(nowMs);
       tokens = this.capacity;
     } else {
       const elapsedMs = Math.max(0, nowMs - existing.lastRefillMs);

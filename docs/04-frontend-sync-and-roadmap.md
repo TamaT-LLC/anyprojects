@@ -2,7 +2,7 @@
 
 ## 1. WebSocket 同期プロトコルとサーバー不変条件
 
-デスクトップ（Electron 内 WebView）、開発時ブラウザ、Tailscale リモートクライアントのすべてが、同一の単一 WebSocket プロトコル（`127.0.0.1:<port>/ws`）で `apps/server` と同期する。
+デスクトップ（Electron 内 WebView）、開発時ブラウザ、Tailscale リモートクライアントは `127.0.0.1:<port>/ws` で `apps/server` と同期し、Mobile Companion アプリは同一の WebSocket RPC フレームを `ap-e2ee-v1` E2EE フレーム内にカプセル化して専用コンパニオン経路（LAN Direct / Tailscale / Cloudflare Tunnel）経由で同期する。
 
 ### 1.1 サーバー側の5つの不変条件（Invariants）
 * **I1（先行確定）**: `messageId` (`mid`) はメッセージ開始時に確定させ、Durable Delta の `message.started { item }` を必ずその `mid` のどの `stream` フレームよりも先に送出する。

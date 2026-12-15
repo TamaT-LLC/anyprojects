@@ -171,6 +171,7 @@ export class RouteManager {
   private readonly failedRoutesUntil = new Map<string, number>();
   private readonly listenerHandles: PluginListenerHandleLike[] = [];
   private started = false;
+  private startGeneration = 0;
   private networkConnected = true;
   private appActive = true;
   private lastConnectedRouteByHostId = new Map<string, ResolvedRouteCandidate>();
@@ -211,57 +212,106 @@ export class RouteManager {
     return this.mdnsRoutesByHostId.get(hostId) ?? null;
   }
 
+  private async removeHandles(handles: readonly PluginListenerHandleLike[]): Promise<void> {
+    for (const handle of handles) {
+      try {
+        await handle.remove();
+      } catch {
+        // ignore listener removal errors
+      }
+    }
+  }
+
   async start(): Promise<void> {
     if (this.started) {
       return;
     }
+    const runGen = this.startGeneration + 1;
+    this.startGeneration = runGen;
     this.started = true;
+    const acquiredHandles: PluginListenerHandleLike[] = [];
 
     try {
-      const netStatus = await this.network.getStatus();
-      this.networkConnected = netStatus.connected;
-    } catch {
-      this.networkConnected = true;
-    }
-
-    try {
-      const appState = await this.app.getState?.();
-      if (appState) {
-        this.appActive = appState.isActive;
+      try {
+        const netStatus = await this.network.getStatus();
+        this.networkConnected = netStatus.connected;
+      } catch {
+        this.networkConnected = true;
       }
-    } catch {
-      this.appActive = true;
-    }
-
-    const netHandle = await this.network.addListener("networkStatusChange", (status) => {
-      const wasConnected = this.networkConnected;
-      this.networkConnected = status.connected;
-      // Network switches (e.g. Cellular -> Home Wi-Fi) invalidate old route failures.
-      this.failedRoutesUntil.clear();
-      this.notify();
-      if (status.connected && !wasConnected) {
-        this.reconnectNow();
-      } else if (status.connected) {
-        this.reconnectNow();
+      if (!this.started || this.startGeneration !== runGen) {
+        return;
       }
-    });
-    this.listenerHandles.push(netHandle);
 
-    const appHandle = await this.app.addListener("appStateChange", (state) => {
-      this.appActive = state.isActive;
-      this.onPresenceChange?.(state.isActive);
-      this.notify();
-      if (state.isActive) {
+      try {
+        const appState = await this.app.getState?.();
+        if (appState) {
+          this.appActive = appState.isActive;
+        }
+      } catch {
+        this.appActive = true;
+      }
+      if (!this.started || this.startGeneration !== runGen) {
+        return;
+      }
+
+      const netHandle = await this.network.addListener("networkStatusChange", (status) => {
+        const wasConnected = this.networkConnected;
+        this.networkConnected = status.connected;
+        // Network switches (e.g. Cellular -> Home Wi-Fi) invalidate old route failures.
         this.failedRoutesUntil.clear();
-        this.reconnectNow();
+        this.notify();
+        if (status.connected && !wasConnected) {
+          this.reconnectNow();
+        } else if (status.connected) {
+          this.reconnectNow();
+        }
+      });
+      if (!this.started || this.startGeneration !== runGen) {
+        await this.removeHandles([netHandle]);
+        await this.removeHandles(acquiredHandles);
+        return;
       }
-    });
-    this.listenerHandles.push(appHandle);
+      acquiredHandles.push(netHandle);
+      this.listenerHandles.push(netHandle);
 
-    await this.startMdnsDiscovery();
+      const appHandle = await this.app.addListener("appStateChange", (state) => {
+        this.appActive = state.isActive;
+        this.onPresenceChange?.(state.isActive);
+        this.notify();
+        if (state.isActive) {
+          this.failedRoutesUntil.clear();
+          this.reconnectNow();
+        }
+      });
+      if (!this.started || this.startGeneration !== runGen) {
+        await this.removeHandles([appHandle]);
+        await this.removeHandles(acquiredHandles);
+        return;
+      }
+      acquiredHandles.push(appHandle);
+      this.listenerHandles.push(appHandle);
+    } catch (err: unknown) {
+      this.started = false;
+      this.startGeneration += 1;
+      for (const handle of acquiredHandles) {
+        const idx = this.listenerHandles.indexOf(handle);
+        if (idx !== -1) {
+          this.listenerHandles.splice(idx, 1);
+        }
+      }
+      await this.removeHandles(acquiredHandles);
+      throw err;
+    }
+
+    try {
+      await this.startMdnsDiscovery(runGen);
+    } catch {
+      // Optional mDNS discovery must not tear down required network/app listeners.
+    }
   }
 
   async stop(): Promise<void> {
+    this.startGeneration += 1;
     if (!this.started) {
       return;
     }
@@ -286,7 +336,7 @@ export class RouteManager {
     }
   }
 
-  private async startMdnsDiscovery(): Promise<void> {
+  private async startMdnsDiscovery(runGen: number): Promise<void> {
     const handleServiceEvent = (
       action: "added" | "resolved" | "removed",
       service: ZeroconfServicePayload,
@@ -323,24 +373,42 @@ export class RouteManager {
     };
 
     if (this.zeroconf.addListener) {
-      const foundHandle = await this.zeroconf.addListener("serviceFound", (svc) =>
-        handleServiceEvent("added", svc),
-      );
-      const resolvedHandle = await this.zeroconf.addListener("serviceResolved", (svc) =>
-        handleServiceEvent("resolved", svc),
-      );
-      const removedHandle = await this.zeroconf.addListener("serviceRemoved", (svc) =>
-        handleServiceEvent("removed", svc),
-      );
-      this.listenerHandles.push(foundHandle, resolvedHandle, removedHandle);
+      const events: readonly (readonly [
+        "serviceFound" | "serviceResolved" | "serviceRemoved",
+        "added" | "resolved" | "removed",
+      ])[] = [
+        ["serviceFound", "added"],
+        ["serviceResolved", "resolved"],
+        ["serviceRemoved", "removed"],
+      ];
+      for (const [eventName, action] of events) {
+        const handle = await this.zeroconf.addListener(eventName, (svc) =>
+          handleServiceEvent(action, svc),
+        );
+        if (!this.started || this.startGeneration !== runGen) {
+          await this.removeHandles([handle]);
+          return;
+        }
+        this.listenerHandles.push(handle);
+      }
     }
 
     if (this.zeroconf.watch) {
       await this.zeroconf.watch({ type: MDNS_SERVICE_TYPE_DOT, domain: MDNS_DOMAIN }, (event) =>
         handleServiceEvent(event.action, event.service),
       );
+      if (!this.started || this.startGeneration !== runGen) {
+        await this.zeroconf
+          .unwatch?.({ type: MDNS_SERVICE_TYPE_DOT, domain: MDNS_DOMAIN })
+          .catch(() => {});
+      }
     } else if (this.zeroconf.startDiscovery) {
       await this.zeroconf.startDiscovery({ type: MDNS_SERVICE_TYPE, domain: "local" });
+      if (!this.started || this.startGeneration !== runGen) {
+        await this.zeroconf
+          .stopDiscovery?.({ type: MDNS_SERVICE_TYPE, domain: "local" })
+          .catch(() => {});
+      }
     }
   }
 
@@ -378,19 +446,11 @@ export class RouteManager {
     preferredTransport: MobileRouteTransport | "auto" = "auto",
     customRouteUrl?: string,
   ): readonly ResolvedRouteCandidate[] {
-    const candidates: ResolvedRouteCandidate[] = [];
-    const seenUrls = new Set<string>();
-    const addCandidate = (candidate: ResolvedRouteCandidate): void => {
-      if (seenUrls.has(candidate.wsUrl)) {
-        return;
-      }
-      seenUrls.add(candidate.wsUrl);
-      candidates.push(candidate);
-    };
+    const rawCandidates: ResolvedRouteCandidate[] = [];
 
     const mdns = this.mdnsRoutesByHostId.get(hostId);
     if (mdns && isValidEndpointForKind(mdns)) {
-      addCandidate({
+      rawCandidates.push({
         transport: "local_mdns",
         kind: "lan",
         wsUrl: mdns.wsUrl,
@@ -406,7 +466,7 @@ export class RouteManager {
           continue;
         }
         const transport = toMobileTransport(kind, "stored");
-        addCandidate({
+        rawCandidates.push({
           transport,
           kind,
           wsUrl: route.wsUrl,
@@ -420,7 +480,7 @@ export class RouteManager {
       customRouteUrl &&
       (customRouteUrl.startsWith("ws://") || customRouteUrl.startsWith("wss://"))
     ) {
-      addCandidate({
+      rawCandidates.push({
         transport: "relay",
         kind: "custom",
         wsUrl: customRouteUrl,
@@ -430,11 +490,21 @@ export class RouteManager {
     }
 
     if (preferredTransport !== "auto") {
-      candidates.sort((a, b) => {
+      rawCandidates.sort((a, b) => {
         const aPref = a.transport === preferredTransport ? 0 : 1;
         const bPref = b.transport === preferredTransport ? 0 : 1;
         return aPref - bPref;
       });
+    }
+
+    const candidates: ResolvedRouteCandidate[] = [];
+    const seenUrls = new Set<string>();
+    for (const candidate of rawCandidates) {
+      if (seenUrls.has(candidate.wsUrl)) {
+        continue;
+      }
+      seenUrls.add(candidate.wsUrl);
+      candidates.push(candidate);
     }
 
     return candidates;

@@ -1221,7 +1221,12 @@ export function createWorkspaceStore(
     switch (event.type) {
       case "DeviceTokenIssued":
         upsertPairedDevice(event.device);
-        setState("issuedPairingTicket", null);
+        if (
+          event.consumedTicketId !== undefined &&
+          state.issuedPairingTicket?.ticketId === event.consumedTicketId
+        ) {
+          setState("issuedPairingTicket", null);
+        }
         break;
       case "DeviceTokenRevoked":
         upsertPairedDevice(event.device);
@@ -1544,6 +1549,7 @@ export function createWorkspaceStore(
       setState("selectedArenaId", nextSelectedArena);
 
       if (isEpochReset) {
+        setState("issuedPairingTicket", null);
         // 再接続直後に送信したチャット操作は、このスナップショットの後で応答を受け取る。
         setState(
           "pendingCommands",

@@ -111,11 +111,21 @@ export class CaffeinateService {
   private async stopInternal(error?: string): Promise<CaffeinateStatus> {
     this.generation += 1;
     const activeChild = this.child;
-    this.child = null;
-    this.currentFlagsKey = "";
     if (activeChild) {
-      await terminateChildProcess(activeChild, this.stopTimeoutMs);
+      const result = await terminateChildProcess(activeChild, this.stopTimeoutMs);
+      if (!result.stopped) {
+        this.status = {
+          active: false,
+          flags: [],
+          error: result.error ?? "Failed to stop caffeinate process",
+        };
+        return this.status;
+      }
+      if (this.child === activeChild) {
+        this.child = null;
+      }
     }
+    this.currentFlagsKey = "";
     this.status = {
       active: false,
       flags: [],
@@ -143,7 +153,10 @@ export class CaffeinateService {
       return this.status;
     }
 
-    await this.stopInternal();
+    const stopStatus = await this.stopInternal();
+    if (this.child !== null) {
+      return stopStatus;
+    }
 
     const args = [...desiredFlags, "-w", String(this.daemonPid)];
     const spawnGen = ++this.generation;

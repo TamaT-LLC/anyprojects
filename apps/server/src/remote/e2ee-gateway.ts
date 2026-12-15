@@ -53,7 +53,7 @@ export interface E2eeCompanionGatewayOptions {
   readonly getActiveRoutes: () => readonly CompanionRouteEndpoint[];
   readonly devicePairing: DevicePairingService;
   readonly attachClient: ExternalClientAttacher;
-  readonly onDevicePaired?: (device: PairedDeviceRecord) => void;
+  readonly onDevicePaired?: (device: PairedDeviceRecord, consumedTicketId: string) => void;
   readonly lanHost?: string;
   readonly defaultLanPort?: number;
   readonly tunnelPort?: number;
@@ -64,9 +64,10 @@ export interface E2eeCompanionGatewayOptions {
 }
 
 export interface E2eeListenerReconfigureInput {
-  readonly lanEnabled: boolean;
-  readonly tunnelListenerEnabled: boolean;
+  readonly lanEnabled?: boolean;
+  readonly tunnelListenerEnabled?: boolean;
   readonly lanPort?: number;
+  readonly tunnelPort?: number;
 }
 
 interface RateLimitBucket {
@@ -109,6 +110,12 @@ class VirtualE2eeWebSocket extends EventEmitter {
 
   close(code?: number, reason?: string): void {
     this.rawWs.close(code, reason);
+  }
+
+  ping(): void {
+    if (this.rawWs.readyState === 1) {
+      this.rawWs.ping();
+    }
   }
 
   terminate(): void {
@@ -264,8 +271,18 @@ export class E2eeCompanionGateway {
   private readonly activeSockets = new Set<WebSocket>();
   private queue: Promise<unknown> = Promise.resolve();
 
-  private tunnelServer: { server: HttpServer; wss: WebSocketServer; port: number } | null = null;
-  private lanServer: { server: HttpServer; wss: WebSocketServer; port: number } | null = null;
+  private tunnelServer: {
+    server: HttpServer;
+    wss: WebSocketServer;
+    port: number;
+    sockets: Set<WebSocket>;
+  } | null = null;
+  private lanServer: {
+    server: HttpServer;
+    wss: WebSocketServer;
+    port: number;
+    sockets: Set<WebSocket>;
+  } | null = null;
   private closed = false;
 
   constructor(options: E2eeCompanionGatewayOptions) {
@@ -292,17 +309,27 @@ export class E2eeCompanionGateway {
       if (this.closed) {
         return;
       }
-      if (input.tunnelListenerEnabled) {
-        if (!this.tunnelServer) {
-          this.tunnelServer = await this.startListener("127.0.0.1", this.requestedTunnelPort);
+      if (input.tunnelListenerEnabled === true) {
+        const desiredTunnelPort = input.tunnelPort ?? this.requestedTunnelPort;
+        if (
+          this.tunnelServer &&
+          desiredTunnelPort !== 0 &&
+          this.tunnelServer.port !== desiredTunnelPort
+        ) {
+          const prev = this.tunnelServer;
+          this.tunnelServer = null;
+          await this.stopListener(prev);
         }
-      } else if (this.tunnelServer) {
+        if (!this.tunnelServer) {
+          this.tunnelServer = await this.startListener("127.0.0.1", desiredTunnelPort);
+        }
+      } else if (input.tunnelListenerEnabled === false && this.tunnelServer) {
         const prev = this.tunnelServer;
         this.tunnelServer = null;
         await this.stopListener(prev);
       }
 
-      if (input.lanEnabled) {
+      if (input.lanEnabled === true) {
         const desiredPort = input.lanPort ?? this.defaultLanPort;
         if (this.lanServer && desiredPort !== 0 && this.lanServer.port !== desiredPort) {
           const prev = this.lanServer;
@@ -312,7 +339,7 @@ export class E2eeCompanionGateway {
         if (!this.lanServer) {
           this.lanServer = await this.startListener(this.lanHost, desiredPort);
         }
-      } else if (this.lanServer) {
+      } else if (input.lanEnabled === false && this.lanServer) {
         const prev = this.lanServer;
         this.lanServer = null;
         await this.stopListener(prev);
@@ -379,16 +406,24 @@ export class E2eeCompanionGateway {
   private async startListener(
     host: string,
     port: number,
-  ): Promise<{ server: HttpServer; wss: WebSocketServer; port: number }> {
+  ): Promise<{ server: HttpServer; wss: WebSocketServer; port: number; sockets: Set<WebSocket> }> {
     const server = createServer((_req, res) => {
       // Strictly no /health or metadata endpoints on E2EE listeners.
       res.writeHead(404, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: "Not Found" }));
     });
     const wss = new WebSocketServer({ noServer: true });
+    const sockets = new Set<WebSocket>();
 
     server.on("upgrade", (req, socket, head) => {
-      const pathname = new URL(req.url ?? "/", "http://localhost").pathname;
+      let pathname: string;
+      try {
+        pathname = new URL(req.url ?? "/", "http://localhost").pathname;
+      } catch {
+        socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+        socket.destroy();
+        return;
+      }
       if (pathname !== "/ws" && pathname !== "/") {
         socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
         socket.destroy();
@@ -411,6 +446,10 @@ export class E2eeCompanionGateway {
     });
 
     wss.on("connection", (rawWs) => {
+      sockets.add(rawWs);
+      rawWs.once("close", () => {
+        sockets.delete(rawWs);
+      });
       this.handleRawConnection(rawWs);
     });
 
@@ -423,13 +462,25 @@ export class E2eeCompanionGateway {
       });
     });
 
-    return { server, wss, port: boundPort };
+    return { server, wss, port: boundPort, sockets };
   }
 
-  private async stopListener(entry: { server: HttpServer; wss: WebSocketServer }): Promise<void> {
-    await new Promise<void>((resolve) => {
+  private async stopListener(entry: {
+    server: HttpServer;
+    wss: WebSocketServer;
+    sockets: Set<WebSocket>;
+  }): Promise<void> {
+    const closePromise = new Promise<void>((resolve) => {
       entry.wss.close(() => resolve());
     });
+    for (const ws of Array.from(entry.sockets)) {
+      this.activeSockets.delete(ws);
+      ws.terminate();
+    }
+    entry.sockets.clear();
+    await closePromise;
+    entry.server.closeIdleConnections?.();
+    entry.server.closeAllConnections?.();
     await new Promise<void>((resolve) => {
       entry.server.close(() => resolve());
     });
@@ -457,16 +508,19 @@ export class E2eeCompanionGateway {
         };
 
     let state: HandshakeState = { phase: "await_hello" };
+    let closing = false;
     let detachGatewayClient: (() => void) | null = null;
 
     const handshakeTimer = setTimeout(() => {
       if (state.phase !== "authenticated") {
+        closing = true;
         rawWs.close(WS_CLOSE_REMOTE_AUTH_REQUIRED, "E2EE handshake timeout");
       }
     }, this.handshakeTimeoutMs);
     handshakeTimer.unref();
 
     const failAndClose = (code: number, reason: string) => {
+      closing = true;
       clearTimeout(handshakeTimer);
       try {
         rawWs.close(code, reason);
@@ -475,7 +529,14 @@ export class E2eeCompanionGateway {
       }
     };
 
+    rawWs.on("pong", () => {
+      if (state.phase === "authenticated") {
+        state.virtualWs.emit("pong");
+      }
+    });
+
     rawWs.on("close", (code, reason) => {
+      closing = true;
       clearTimeout(handshakeTimer);
       this.activeSockets.delete(rawWs);
       if (state.phase === "authenticated") {
@@ -486,6 +547,7 @@ export class E2eeCompanionGateway {
     });
 
     rawWs.on("error", (err) => {
+      closing = true;
       clearTimeout(handshakeTimer);
       this.activeSockets.delete(rawWs);
       if (state.phase === "authenticated") {
@@ -496,6 +558,9 @@ export class E2eeCompanionGateway {
     });
 
     rawWs.on("message", (raw) => {
+      if (closing) {
+        return;
+      }
       const parsed = parseRawMessageJson(raw);
       if (parsed === null) {
         failAndClose(WS_CLOSE_REMOTE_AUTH_REQUIRED, WS_CLOSE_REMOTE_AUTH_REQUIRED_REASON);
@@ -598,31 +663,28 @@ export class E2eeCompanionGateway {
       const nowMs = this.now();
       let device: PairedDeviceRecord;
       let routeHintKeyHex: string | undefined;
+      let pairedTicketId: string | undefined;
 
       if (auth.t === "e2ee.auth.pair") {
-        const redeemed = this.options.devicePairing.redeemPairingTicket(
-          auth.ticketId,
-          auth.ticketSecret,
+        const result = this.options.devicePairing.redeemAndRegisterE2eeDevice({
+          ticketId: auth.ticketId,
+          ticketSecret: auth.ticketSecret,
+          deviceName: auth.deviceName,
+          publicKeySpkiBase64Url: auth.devicePubKey,
+          routeHintKeyHex: state.routeHintKeyHex,
           nowMs,
-        );
-        if (!redeemed) {
-          failAndClose(WS_CLOSE_REMOTE_AUTH_REQUIRED, "Invalid or expired pairing ticket");
+        });
+        if (!result.ok) {
+          if (result.reason === "storage_error") {
+            failAndClose(1011, "Temporary storage error");
+          } else {
+            failAndClose(WS_CLOSE_REMOTE_AUTH_REQUIRED, result.message);
+          }
           return;
         }
-        try {
-          const registered = this.options.devicePairing.registerE2eeDevice({
-            deviceName: auth.deviceName,
-            scope: redeemed.scope,
-            publicKeySpkiBase64Url: auth.devicePubKey,
-            routeHintKeyHex: state.routeHintKeyHex,
-          });
-          device = registered.device;
-          routeHintKeyHex = registered.routeHintKeyHex;
-          this.options.onDevicePaired?.(device);
-        } catch {
-          failAndClose(WS_CLOSE_REMOTE_AUTH_REQUIRED, "Invalid device public key");
-          return;
-        }
+        device = result.device;
+        routeHintKeyHex = result.routeHintKeyHex;
+        pairedTicketId = result.ticketId;
       } else {
         if (
           auth.hostId !== this.options.hostIdentity.hostId ||
@@ -632,32 +694,37 @@ export class E2eeCompanionGateway {
           failAndClose(WS_CLOSE_REMOTE_AUTH_REQUIRED, WS_CLOSE_REMOTE_AUTH_REQUIRED_REASON);
           return;
         }
-        const row = this.options.devicePairing.getActiveE2eeDevice(auth.deviceId, nowMs);
-        if (!row?.publicKeySpki) {
-          if (this.options.devicePairing.isDeviceRevokedOrExpired(auth.deviceId, nowMs)) {
-            failAndClose(WS_CLOSE_DEVICE_TOKEN_REVOKED, WS_CLOSE_DEVICE_TOKEN_REVOKED_REASON);
-          } else {
-            failAndClose(WS_CLOSE_REMOTE_AUTH_REQUIRED, WS_CLOSE_REMOTE_AUTH_REQUIRED_REASON);
+        try {
+          const row = this.options.devicePairing.getActiveE2eeDevice(auth.deviceId, nowMs);
+          if (!row?.publicKeySpki) {
+            if (this.options.devicePairing.isDeviceRevokedOrExpired(auth.deviceId, nowMs)) {
+              failAndClose(WS_CLOSE_DEVICE_TOKEN_REVOKED, WS_CLOSE_DEVICE_TOKEN_REVOKED_REASON);
+            } else {
+              failAndClose(WS_CLOSE_REMOTE_AUTH_REQUIRED, WS_CLOSE_REMOTE_AUTH_REQUIRED_REASON);
+            }
+            return;
           }
+          if (!verifyTranscript(row.publicKeySpki, state.transcript, auth.signature)) {
+            failAndClose(WS_CLOSE_REMOTE_AUTH_REQUIRED, "Invalid device signature");
+            return;
+          }
+          this.options.devicePairing.touchDevice(row.id, nowMs);
+          device = {
+            id: row.id,
+            deviceName: row.deviceName,
+            scope: row.scope,
+            tokenPrefix: row.tokenPrefix,
+            authMethod: "e2ee_key",
+            ...(row.publicKeyFingerprint ? { publicKeyFingerprint: row.publicKeyFingerprint } : {}),
+            createdAt: row.createdAt,
+            expiresAt: row.expiresAt,
+            lastUsedAt: nowMs,
+            revokedAt: row.revokedAt,
+          };
+        } catch {
+          failAndClose(1011, "Temporary storage error");
           return;
         }
-        if (!verifyTranscript(row.publicKeySpki, state.transcript, auth.signature)) {
-          failAndClose(WS_CLOSE_REMOTE_AUTH_REQUIRED, "Invalid device signature");
-          return;
-        }
-        this.options.devicePairing.touchDevice(row.id, nowMs);
-        device = {
-          id: row.id,
-          deviceName: row.deviceName,
-          scope: row.scope,
-          tokenPrefix: row.tokenPrefix,
-          authMethod: "e2ee_key",
-          ...(row.publicKeyFingerprint ? { publicKeyFingerprint: row.publicKeyFingerprint } : {}),
-          createdAt: row.createdAt,
-          expiresAt: row.expiresAt,
-          lastUsedAt: nowMs,
-          revokedAt: row.revokedAt,
-        };
       }
 
       clearTimeout(handshakeTimer);
@@ -685,6 +752,9 @@ export class E2eeCompanionGateway {
         deviceId: device.id,
         deviceName: device.deviceName,
       });
+      if (pairedTicketId !== undefined) {
+        this.options.onDevicePaired?.(device, pairedTicketId);
+      }
     });
   }
 }

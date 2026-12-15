@@ -57,6 +57,7 @@ import {
 const DEFAULT_FLUSH_INTERVAL_MS = 16;
 const DEFAULT_HIGH_WATER_MARK_BYTES = 64 * 1024;
 const DEFAULT_AUTH_SWEEP_INTERVAL_MS = 15_000;
+const DEFAULT_REMOTE_HEARTBEAT_INTERVAL_MS = 30_000;
 const MAX_DELTA_REPLAY_BATCH = 200;
 const MAX_COMPLETED_MESSAGES = 10_000;
 const VALID_ENGINE_IDS: ReadonlySet<unknown> = new Set(ALL_ENGINE_IDS);
@@ -196,6 +197,7 @@ interface ClientSubscriptionState {
   readonly ws: WebSocket;
   readonly authContext: RemoteAuthContext;
   foreground: boolean;
+  alive: boolean;
   preview: ArenaPreviewSession | null;
   subscribed: boolean;
   projectId: string;
@@ -300,6 +302,8 @@ export interface WsGatewayOptions {
   readonly remoteAuthenticator?: RemoteAuthenticator | null;
   /** Interval in ms between periodic device-token expiry sweeps (default: 15_000ms). */
   readonly authSweepIntervalMs?: number;
+  /** Interval in ms for remote WebSocket ping/pong heartbeat probes (default: 30_000ms; 0 disables). */
+  readonly remoteHeartbeatIntervalMs?: number;
 }
 
 /**
@@ -389,6 +393,7 @@ export class WsGateway {
   private readonly bufferedAmountHighWaterMark: number;
   private readonly maxStreamChunkChars: number | undefined;
   private readonly authSweepIntervalMs: number;
+  private readonly remoteHeartbeatIntervalMs: number;
 
   private safeMode: SafeModeState;
   private getThreadDiffHandler: ThreadDiffHandler | undefined;
@@ -407,6 +412,7 @@ export class WsGateway {
   private listeningPort: number | null = null;
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private authSweepTimer: ReturnType<typeof setInterval> | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private closed = false;
 
   private readonly getModelCatalog: WsGatewayOptions["getModelCatalog"];
@@ -449,6 +455,8 @@ export class WsGateway {
     this.discardArenaHandler = options.discardArena;
     this.remoteAuthenticator = options.remoteAuthenticator ?? null;
     this.authSweepIntervalMs = options.authSweepIntervalMs ?? DEFAULT_AUTH_SWEEP_INTERVAL_MS;
+    this.remoteHeartbeatIntervalMs =
+      options.remoteHeartbeatIntervalMs ?? DEFAULT_REMOTE_HEARTBEAT_INTERVAL_MS;
 
     this.unsubscribeQueue = this.commandQueue.onCommitted((result) => {
       this.handleCommittedCommand(result);
@@ -779,8 +787,45 @@ export class WsGateway {
     });
 
     this.ensureAuthSweepTimer();
+    this.ensureRemoteHeartbeatTimer();
 
     return { host: this.host, port: this.port, wsUrl: this.wsUrl };
+  }
+
+  private ensureRemoteHeartbeatTimer(): void {
+    if (this.remoteHeartbeatIntervalMs <= 0 || this.heartbeatTimer !== null) {
+      return;
+    }
+    this.heartbeatTimer = setInterval(() => {
+      for (const client of Array.from(this.clients.values())) {
+        if (client.authContext.mode !== "remote" || client.ws.readyState !== WebSocket.OPEN) {
+          continue;
+        }
+        if (!client.alive) {
+          this.removeClient(client);
+          try {
+            client.ws.terminate();
+          } catch {
+            // ignore terminate failure
+          }
+          continue;
+        }
+        if (typeof client.ws.ping === "function") {
+          client.alive = false;
+          try {
+            client.ws.ping();
+          } catch {
+            this.removeClient(client);
+            try {
+              client.ws.terminate();
+            } catch {
+              // ignore terminate failure
+            }
+          }
+        }
+      }
+    }, this.remoteHeartbeatIntervalMs);
+    this.heartbeatTimer.unref();
   }
 
   private ensureAuthSweepTimer(): void {
@@ -802,10 +847,12 @@ export class WsGateway {
     authContext: RemoteAuthContext,
   ): ClientSubscriptionState {
     this.ensureAuthSweepTimer();
+    this.ensureRemoteHeartbeatTimer();
     const client: ClientSubscriptionState = {
       ws,
       authContext,
       foreground: false,
+      alive: true,
       preview: null,
       subscribed: false,
       projectId: "",
@@ -815,7 +862,12 @@ export class WsGateway {
     };
     this.clients.set(ws, client);
 
+    ws.on("pong", () => {
+      client.alive = true;
+    });
+
     ws.on("message", (raw) => {
+      client.alive = true;
       this.handleClientRawMessage(client, raw);
     });
 
@@ -843,6 +895,10 @@ export class WsGateway {
     if (this.authSweepTimer !== null) {
       clearInterval(this.authSweepTimer);
       this.authSweepTimer = null;
+    }
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
     }
     if (this.unsubscribeQueue) {
       this.unsubscribeQueue();

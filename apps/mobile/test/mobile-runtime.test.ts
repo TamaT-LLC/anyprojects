@@ -5,7 +5,10 @@ import {
 import { getMobileBridge, isMobileShell, type MobileHostStateSnapshot } from "@anyprojects/web";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMobileShellRuntime } from "../src/main.js";
-import { createInMemorySecureStorageFallback } from "../src/native-plugins.js";
+import {
+  createInMemorySecureStorageFallback,
+  resolveNativePlugins,
+} from "../src/native-plugins.js";
 import {
   createMockE2eeServerSocketFactory,
   createTestHostIdentity,
@@ -206,6 +209,137 @@ describe("mobile-shell runtime & MobilePlatformBridge", () => {
 
     unsubState();
     unsubReconnect?.();
+    await runtime.stop();
+  });
+
+  it("fails closed on missing native SecureStorage, adapts Capacitor v8 plugins, and rejects mismatched CompanionRoutesUpdated hostId", async () => {
+    const originalCapacitor = (globalThis as { Capacitor?: unknown }).Capacitor;
+    const originalLocalStorage = (globalThis as { localStorage?: unknown }).localStorage;
+    try {
+      const localSetSpy = vi.fn();
+      (globalThis as { localStorage?: Storage }).localStorage = {
+        getItem: () => null,
+        setItem: localSetSpy,
+        removeItem: () => {},
+        clear: () => {},
+        key: () => null,
+        length: 0,
+      };
+
+      // Native Capacitor shell without SecureStorage plugin must fail closed (never RAM fallback)
+      (globalThis as { Capacitor?: unknown }).Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => "ios",
+        isPluginAvailable: () => false,
+      };
+      const nativeFailClosed = await resolveNativePlugins();
+      await expect(nativeFailClosed.secureStorage.set({ key: "k", value: "v" })).rejects.toThrow(
+        /unavailable/i,
+      );
+
+      // Non-native web must use RAM fallback without touching localStorage
+      (globalThis as { Capacitor?: unknown }).Capacitor = {
+        isNativePlatform: () => false,
+        getPlatform: () => "web",
+      };
+      const webPlugins = await resolveNativePlugins();
+      await webPlugins.secureStorage.set({ key: "web_k", value: "web_v" });
+      expect(await webPlugins.secureStorage.get({ key: "web_k" })).toEqual({ value: "web_v" });
+      expect(localSetSpy).not.toHaveBeenCalled();
+
+      // Capacitor.Plugins adapter for @aparajita/capacitor-secure-storage (getItem/setItem/removeItem)
+      const backing = new Map<string, string>();
+      const checkBiometrySpy = vi.fn(async () => ({ isAvailable: true, biometryType: 2 }));
+      const authenticateSpy = vi.fn(async () => {});
+      (globalThis as { Capacitor?: unknown }).Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => "ios",
+        Plugins: {
+          SecureStorage: {
+            async getItem(key: string) {
+              return backing.get(key) ?? null;
+            },
+            async setItem(key: string, value: string) {
+              backing.set(key, value);
+            },
+            async removeItem(key: string) {
+              backing.delete(key);
+            },
+          },
+          BiometricAuth: {
+            checkBiometry: checkBiometrySpy,
+            authenticate: authenticateSpy,
+          },
+        },
+      };
+      const adapted = await resolveNativePlugins();
+      await adapted.secureStorage.set({ key: "k1", value: "v1" });
+      expect(await adapted.secureStorage.get({ key: "k1" })).toEqual({ value: "v1" });
+      expect(await adapted.biometrics.isAvailable()).toMatchObject({ isAvailable: true });
+      await adapted.biometrics.verifyIdentity({ reason: "Unlock key" });
+      expect(authenticateSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      if (originalCapacitor === undefined) {
+        delete (globalThis as { Capacitor?: unknown }).Capacitor;
+      } else {
+        (globalThis as { Capacitor?: unknown }).Capacitor = originalCapacitor;
+      }
+      if (originalLocalStorage === undefined) {
+        delete (globalThis as { localStorage?: unknown }).localStorage;
+      } else {
+        (globalThis as { localStorage?: unknown }).localStorage = originalLocalStorage;
+      }
+    }
+
+    // Mismatched CompanionRoutesUpdated hostId must be ignored
+    const identity = await createTestHostIdentity("host_mismatch_1", "Mac");
+    const server = createMockE2eeServerSocketFactory(identity, {
+      expectedTicketId: "t_mis",
+      expectedTicketSecret: "s_mis",
+      routes: [{ kind: "tailscale", wsUrl: "wss://mac.ts.net/ws", label: "Tailscale" }],
+    });
+    const runtime = await createMobileShellRuntime({
+      createRawSocket: server.createRawSocket,
+      plugins: { secureStorage: createInMemorySecureStorageFallback() },
+    });
+    await runtime.start();
+    const pending = await runtime.vault.beginPairing({
+      v: 1,
+      hostId: identity.hostId,
+      hostName: identity.hostName,
+      hostPubKey: identity.hostPubKey,
+      ticketId: "t_mis",
+      ticketSecret: "s_mis",
+      expiresAt: Date.now() + 60_000,
+      suggestedDeviceName: "iPhone",
+      scope: "full",
+      routes: [{ kind: "tailscale", wsUrl: "wss://mac.ts.net/ws", label: "Tailscale" }],
+    });
+    if (!runtime.bridge.createSocket) {
+      throw new Error("Expected bridge.createSocket");
+    }
+    const ws = runtime.bridge.createSocket("ws://127.0.0.1:43120/ws");
+    const opened = vi.fn();
+    ws.onopen = opened;
+    await vi.waitFor(() => {
+      expect(opened).toHaveBeenCalledTimes(1);
+    });
+    await server.sessions[0]?.sendEncryptedFromServer(
+      JSON.stringify({
+        t: "system",
+        event: {
+          type: "CompanionRoutesUpdated",
+          at: Date.now(),
+          hostId: "other_attacker_host",
+          routes: [{ kind: "lan", wsUrl: "ws://10.0.0.99:9999/ws", label: "Evil" }],
+        },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    expect(runtime.routeManager.selectBestRouteForActiveTarget()?.wsUrl).toBe(
+      "wss://mac.ts.net/ws",
+    );
+    expect(pending.qrPayload.hostId).toBe(identity.hostId);
     await runtime.stop();
   });
 });

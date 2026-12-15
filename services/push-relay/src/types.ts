@@ -13,6 +13,7 @@ export interface EncryptedRoutesHintObject {
 export type EncryptedRoutesHint = EncryptedRoutesHintObject | string;
 
 export interface PushDispatchRequest {
+  readonly hostId: string;
   readonly platform: PushPlatform;
   readonly pushToken: string;
   readonly kind: string;

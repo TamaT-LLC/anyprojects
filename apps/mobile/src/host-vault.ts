@@ -16,16 +16,22 @@ import type {
   MobilePushSettingsPatch,
   MobileRouteTransport,
 } from "@anyprojects/web";
+import { ulid } from "ulid";
 import {
   type DeviceSigningIdentity,
   type E2eeSessionTarget,
   generateDeviceSigningKeyPair,
 } from "./e2ee-transport.js";
-import type { BiometricsPluginLike, SecureStoragePluginLike } from "./native-plugins.js";
+import {
+  type BiometricsPluginLike,
+  isNativeCapacitorShell,
+  type SecureStoragePluginLike,
+} from "./native-plugins.js";
 
 const VAULT_INDEX_KEY = "anyprojects.mobile.vault.index";
 const VAULT_HOST_KEY_PREFIX = "anyprojects.mobile.vault.host.";
 const VAULT_KEY_META_PREFIX = "anyprojects.mobile.vault.keymeta.";
+const VAULT_PENDING_KEY_DELETES_KEY = "anyprojects.mobile.vault.pendingKeyDeletes";
 const KEY_DB_NAME = "anyprojects_mobile_keys";
 const KEY_DB_STORE = "device_keys";
 
@@ -78,6 +84,7 @@ export interface PendingPairingSession {
   readonly platform: PushPlatform;
   readonly identity: DeviceSigningIdentity;
   readonly startedAt: number;
+  readonly purgeGeneration?: number;
 }
 
 export interface DeviceKeyStore {
@@ -144,18 +151,43 @@ function parsePushFilter(
   };
 }
 
+export class DeviceKeyStoreError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DeviceKeyStoreError";
+  }
+}
+
 /**
- * Stores non-extractable `CryptoKeyPair` handles in IndexedDB when available, falling back to
- * an in-memory map in headless/test environments without IndexedDB.
+ * Ephemeral in-memory `CryptoKeyPair` store for headless/unit-test environments without IndexedDB.
+ */
+export function createInMemoryDeviceKeyStore(): DeviceKeyStore {
+  const memory = new Map<string, CryptoKeyPair>();
+  return {
+    async put(keyHandleId, keyPair) {
+      memory.set(keyHandleId, keyPair);
+    },
+    async get(keyHandleId) {
+      return memory.get(keyHandleId) ?? null;
+    },
+    async delete(keyHandleId) {
+      memory.delete(keyHandleId);
+    },
+  };
+}
+
+/**
+ * Stores non-extractable `CryptoKeyPair` handles in IndexedDB and fails closed on storage errors
+ * instead of silently falling back to volatile RAM.
  */
 export function createIndexedDbDeviceKeyStore(): DeviceKeyStore {
-  const memory = new Map<string, CryptoKeyPair>();
+  const cache = new Map<string, CryptoKeyPair>();
 
-  const openDb = (): Promise<IDBDatabase | null> => {
+  const openDb = (): Promise<IDBDatabase> => {
     if (typeof globalThis.indexedDB === "undefined") {
-      return Promise.resolve(null);
+      return Promise.reject(new DeviceKeyStoreError("IndexedDB is unavailable"));
     }
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       try {
         const request = globalThis.indexedDB.open(KEY_DB_NAME, 1);
         request.onupgradeneeded = () => {
@@ -165,92 +197,158 @@ export function createIndexedDbDeviceKeyStore(): DeviceKeyStore {
           }
         };
         request.onsuccess = () => resolve(request.result);
-        request.onerror = () => resolve(null);
-      } catch {
-        resolve(null);
+        request.onerror = () =>
+          reject(
+            new DeviceKeyStoreError(
+              `Failed to open device key database: ${request.error?.message ?? "unknown error"}`,
+            ),
+          );
+        request.onblocked = () =>
+          reject(new DeviceKeyStoreError("Device key database open was blocked"));
+      } catch (err: unknown) {
+        reject(
+          new DeviceKeyStoreError(
+            `Failed to open device key database: ${err instanceof Error ? err.message : String(err)}`,
+          ),
+        );
       }
     });
   };
 
   return {
     async put(keyHandleId, keyPair) {
-      memory.set(keyHandleId, keyPair);
       const db = await openDb();
-      if (!db) {
-        return;
-      }
-      await new Promise<void>((resolve) => {
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const fail = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          try {
+            db.close();
+          } catch {
+            // ignore close error
+          }
+          reject(
+            err instanceof DeviceKeyStoreError
+              ? err
+              : new DeviceKeyStoreError(
+                  `Failed to persist device key: ${err instanceof Error ? err.message : String(err)}`,
+                ),
+          );
+        };
         try {
           const tx = db.transaction(KEY_DB_STORE, "readwrite");
           tx.objectStore(KEY_DB_STORE).put(keyPair, keyHandleId);
           tx.oncomplete = () => {
-            db.close();
+            if (settled) return;
+            settled = true;
+            try {
+              db.close();
+            } catch {
+              // ignore close error
+            }
+            cache.set(keyHandleId, keyPair);
             resolve();
           };
-          tx.onerror = () => {
-            db.close();
-            resolve();
-          };
-        } catch {
-          db.close();
-          resolve();
+          tx.onerror = () => fail(tx.error ?? new Error("Transaction error"));
+          tx.onabort = () => fail(tx.error ?? new Error("Transaction aborted"));
+        } catch (err: unknown) {
+          fail(err);
         }
       });
     },
     async get(keyHandleId) {
-      const cached = memory.get(keyHandleId);
+      const cached = cache.get(keyHandleId);
       if (cached) {
         return cached;
       }
       const db = await openDb();
-      if (!db) {
-        return null;
-      }
-      return await new Promise<CryptoKeyPair | null>((resolve) => {
+      return await new Promise<CryptoKeyPair | null>((resolve, reject) => {
+        let settled = false;
+        const fail = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          try {
+            db.close();
+          } catch {
+            // ignore close error
+          }
+          reject(
+            err instanceof DeviceKeyStoreError
+              ? err
+              : new DeviceKeyStoreError(
+                  `Failed to read device key: ${err instanceof Error ? err.message : String(err)}`,
+                ),
+          );
+        };
         try {
           const tx = db.transaction(KEY_DB_STORE, "readonly");
           const req = tx.objectStore(KEY_DB_STORE).get(keyHandleId);
+          let val: CryptoKeyPair | undefined;
           req.onsuccess = () => {
-            const val = req.result as CryptoKeyPair | undefined;
-            db.close();
+            val = req.result as CryptoKeyPair | undefined;
+          };
+          req.onerror = () => fail(req.error ?? new Error("Request error"));
+          tx.oncomplete = () => {
+            if (settled) return;
+            settled = true;
+            try {
+              db.close();
+            } catch {
+              // ignore close error
+            }
             if (val?.privateKey && val.publicKey) {
-              memory.set(keyHandleId, val);
+              cache.set(keyHandleId, val);
               resolve(val);
             } else {
               resolve(null);
             }
           };
-          req.onerror = () => {
-            db.close();
-            resolve(null);
-          };
-        } catch {
-          db.close();
-          resolve(null);
+          tx.onerror = () => fail(tx.error ?? new Error("Transaction error"));
+          tx.onabort = () => fail(tx.error ?? new Error("Transaction aborted"));
+        } catch (err: unknown) {
+          fail(err);
         }
       });
     },
     async delete(keyHandleId) {
-      memory.delete(keyHandleId);
+      cache.delete(keyHandleId);
       const db = await openDb();
-      if (!db) {
-        return;
-      }
-      await new Promise<void>((resolve) => {
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const fail = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          try {
+            db.close();
+          } catch {
+            // ignore close error
+          }
+          reject(
+            err instanceof DeviceKeyStoreError
+              ? err
+              : new DeviceKeyStoreError(
+                  `Failed to delete device key: ${err instanceof Error ? err.message : String(err)}`,
+                ),
+          );
+        };
         try {
           const tx = db.transaction(KEY_DB_STORE, "readwrite");
           tx.objectStore(KEY_DB_STORE).delete(keyHandleId);
           tx.oncomplete = () => {
-            db.close();
+            if (settled) return;
+            settled = true;
+            try {
+              db.close();
+            } catch {
+              // ignore close error
+            }
             resolve();
           };
-          tx.onerror = () => {
-            db.close();
-            resolve();
-          };
-        } catch {
-          db.close();
-          resolve();
+          tx.onerror = () => fail(tx.error ?? new Error("Transaction error"));
+          tx.onabort = () => fail(tx.error ?? new Error("Transaction aborted"));
+        } catch (err: unknown) {
+          fail(err);
         }
       });
     },
@@ -417,6 +515,9 @@ export class HostVault {
 
   private readonly hosts = new Map<string, PairedHostRecord>();
   private readonly keyPairs = new Map<string, CryptoKeyPair>();
+  private readonly hostLocks = new Map<string, Promise<void>>();
+  private readonly purgeGenerationByHostId = new Map<string, number>();
+  private indexWriteQueue: Promise<void> = Promise.resolve();
   private activeHostId: string | null = null;
   private pendingPairing: PendingPairingSession | null = null;
   private readonly listeners = new Set<() => void>();
@@ -424,11 +525,91 @@ export class HostVault {
   constructor(options: HostVaultOptions) {
     this.secureStorage = options.secureStorage;
     this.biometrics = options.biometrics;
-    this.keyStore = options.keyStore ?? createIndexedDbDeviceKeyStore();
+    this.keyStore =
+      options.keyStore ??
+      (typeof globalThis.indexedDB !== "undefined" || isNativeCapacitorShell()
+        ? createIndexedDbDeviceKeyStore()
+        : createInMemoryDeviceKeyStore());
     this.platform = options.platform ?? "ios";
     this.defaultDeviceName =
       options.defaultDeviceName ?? (this.platform === "android" ? "Android" : "iPhone");
     this.now = options.now ?? Date.now;
+  }
+
+  private withHostLock<T>(hostId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.hostLocks.get(hostId) ?? Promise.resolve();
+    const run = prev.then(fn, fn);
+    const settled = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.hostLocks.set(hostId, settled);
+    void settled.then(() => {
+      if (this.hostLocks.get(hostId) === settled) {
+        this.hostLocks.delete(hostId);
+      }
+    });
+    return run;
+  }
+
+  private async enqueuePendingKeyDelete(keyHandleId: string): Promise<void> {
+    const existing = await this.readPendingKeyDeletes();
+    if (existing.includes(keyHandleId)) {
+      return;
+    }
+    await this.secureStorage.set({
+      key: VAULT_PENDING_KEY_DELETES_KEY,
+      value: JSON.stringify([...existing, keyHandleId]),
+    });
+  }
+
+  private async readPendingKeyDeletes(): Promise<readonly string[]> {
+    try {
+      const { value: raw } = await this.secureStorage.get({ key: VAULT_PENDING_KEY_DELETES_KEY });
+      if (!raw) {
+        return [];
+      }
+      const parsed: unknown = JSON.parse(raw);
+      if (!Array.isArray(parsed)) {
+        return [];
+      }
+      return parsed.filter((item): item is string => typeof item === "string" && item.length > 0);
+    } catch {
+      return [];
+    }
+  }
+
+  private async flushPendingKeyDeletes(): Promise<void> {
+    const pending = await this.readPendingKeyDeletes();
+    if (pending.length === 0) {
+      return;
+    }
+    const remaining: string[] = [];
+    for (const keyHandleId of pending) {
+      try {
+        await this.keyStore.delete(keyHandleId);
+      } catch {
+        remaining.push(keyHandleId);
+      }
+    }
+    if (remaining.length === 0) {
+      await this.secureStorage.remove({ key: VAULT_PENDING_KEY_DELETES_KEY }).catch(() => {});
+    } else if (remaining.length !== pending.length) {
+      await this.secureStorage
+        .set({
+          key: VAULT_PENDING_KEY_DELETES_KEY,
+          value: JSON.stringify(remaining),
+        })
+        .catch(() => {});
+    }
+  }
+
+  private async tryDeleteKeyHandle(keyHandleId: string): Promise<void> {
+    try {
+      await this.keyStore.delete(keyHandleId);
+    } catch {
+      await this.enqueuePendingKeyDelete(keyHandleId);
+    }
   }
 
   subscribe(listener: () => void): () => void {
@@ -445,22 +626,37 @@ export class HostVault {
   }
 
   async load(): Promise<void> {
+    await this.flushPendingKeyDeletes().catch(() => {});
     this.hosts.clear();
     this.keyPairs.clear();
 
     const { value: rawIndex } = await this.secureStorage.get({ key: VAULT_INDEX_KEY });
     const index = parseVaultIndex(rawIndex);
     const validIds: string[] = [];
+    let hadReadErrors = false;
 
     for (const hostId of index.hostIds) {
-      const { value: rawHost } = await this.secureStorage.get({
-        key: `${VAULT_HOST_KEY_PREFIX}${hostId}`,
-      });
+      let rawHost: string | null = null;
+      try {
+        const res = await this.secureStorage.get({
+          key: `${VAULT_HOST_KEY_PREFIX}${hostId}`,
+        });
+        rawHost = res.value;
+      } catch {
+        hadReadErrors = true;
+        continue;
+      }
       const record = parsePairedHostRecord(rawHost);
       if (!record) {
         continue;
       }
-      const keyPair = await this.keyStore.get(record.keyHandleId);
+      let keyPair: CryptoKeyPair | null = null;
+      try {
+        keyPair = await this.keyStore.get(record.keyHandleId);
+      } catch {
+        hadReadErrors = true;
+        continue;
+      }
       if (!keyPair) {
         continue;
       }
@@ -474,21 +670,31 @@ export class HostVault {
         ? index.activeHostId
         : (validIds[0] ?? null);
 
-    if (validIds.length !== index.hostIds.length || this.activeHostId !== index.activeHostId) {
+    if (
+      !hadReadErrors &&
+      (validIds.length !== index.hostIds.length || this.activeHostId !== index.activeHostId)
+    ) {
       await this.persistIndex();
     }
     this.notify();
   }
 
-  private async persistIndex(): Promise<void> {
-    const nextIndex: VaultIndex = {
-      hostIds: [...this.hosts.keys()],
-      activeHostId: this.activeHostId,
-    };
-    await this.secureStorage.set({
-      key: VAULT_INDEX_KEY,
-      value: JSON.stringify(nextIndex),
+  private persistIndex(): Promise<void> {
+    const task = this.indexWriteQueue.then(async () => {
+      const nextIndex: VaultIndex = {
+        hostIds: [...this.hosts.keys()],
+        activeHostId: this.activeHostId,
+      };
+      await this.secureStorage.set({
+        key: VAULT_INDEX_KEY,
+        value: JSON.stringify(nextIndex),
+      });
     });
+    this.indexWriteQueue = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    return task;
   }
 
   private async persistHost(record: PairedHostRecord): Promise<void> {
@@ -548,6 +754,7 @@ export class HostVault {
     if (nowMs >= qrPayload.expiresAt) {
       throw new Error("Pairing ticket has expired");
     }
+    const purgeGeneration = this.purgeGenerationByHostId.get(qrPayload.hostId) ?? 0;
     const identity = await generateDeviceSigningKeyPair();
     const session: PendingPairingSession = {
       qrPayload,
@@ -556,6 +763,7 @@ export class HostVault {
       platform: this.platform,
       identity,
       startedAt: nowMs,
+      purgeGeneration,
     };
     this.pendingPairing = session;
     this.notify();
@@ -584,159 +792,200 @@ export class HostVault {
       throw new Error("Server did not provide routeHintKeyHex during pairing");
     }
 
-    const existing = this.hosts.get(authOk.hostId);
-    if (existing) {
-      await this.keyStore.delete(existing.keyHandleId);
-      this.keyPairs.delete(existing.keyHandleId);
-    }
+    const startPurgeGen =
+      pending.purgeGeneration ?? this.purgeGenerationByHostId.get(authOk.hostId) ?? 0;
 
-    const keyHandleId = `key_${authOk.hostId}_${authOk.deviceId}`;
-    const nowMs = this.now();
-    const biometricsEnabled = existing?.biometricsEnabled ?? false;
-    const keyMeta: KeychainKeyMetadata = {
-      keyHandleId,
-      hostId: authOk.hostId,
-      publicKeySpkiBase64Url: pending.identity.publicKeySpkiBase64Url,
-      publicKeyFingerprintHex: pending.identity.publicKeyFingerprintHex,
-      biometricProtected: biometricsEnabled,
-      createdAt: nowMs,
-    };
+    return await this.withHostLock(authOk.hostId, async () => {
+      if ((this.purgeGenerationByHostId.get(authOk.hostId) ?? 0) !== startPurgeGen) {
+        throw new Error(`Host ${authOk.hostId} was purged during pairing`);
+      }
 
-    const record: PairedHostRecord = {
-      hostId: authOk.hostId,
-      hostName: authOk.hostName,
-      hostPubKey: pending.qrPayload.hostPubKey,
-      hostKeyFingerprint: authOk.publicKeyFingerprint,
-      deviceId: authOk.deviceId,
-      deviceName: authOk.deviceName,
-      scope: authOk.scope,
-      routeHintKeyHex,
-      routes: authOk.routes.length > 0 ? authOk.routes : pending.qrPayload.routes,
-      preferredTransport: existing?.preferredTransport ?? "auto",
-      ...(existing?.customRouteUrl !== undefined
-        ? { customRouteUrl: existing.customRouteUrl }
-        : {}),
-      biometricsEnabled,
-      pushSettings: existing?.pushSettings ?? DEFAULT_MOBILE_PUSH_SETTINGS,
-      keyHandleId,
-      pairedAt: existing?.pairedAt ?? nowMs,
-      lastConnectedAt: nowMs,
-    };
+      const existing = this.hosts.get(authOk.hostId);
+      const keyHandleId = `key_${authOk.hostId}_${authOk.deviceId}_${ulid()}`;
+      const nowMs = this.now();
+      const biometricsEnabled = existing?.biometricsEnabled ?? false;
+      const keyMeta: KeychainKeyMetadata = {
+        keyHandleId,
+        hostId: authOk.hostId,
+        publicKeySpkiBase64Url: pending.identity.publicKeySpkiBase64Url,
+        publicKeyFingerprintHex: pending.identity.publicKeyFingerprintHex,
+        biometricProtected: biometricsEnabled,
+        createdAt: nowMs,
+      };
 
-    await this.keyStore.put(keyHandleId, pending.identity.keyPair);
-    await this.secureStorage.set({
-      key: `${VAULT_KEY_META_PREFIX}${authOk.hostId}`,
-      value: JSON.stringify(keyMeta),
+      const record: PairedHostRecord = {
+        hostId: authOk.hostId,
+        hostName: authOk.hostName,
+        hostPubKey: pending.qrPayload.hostPubKey,
+        hostKeyFingerprint: authOk.publicKeyFingerprint,
+        deviceId: authOk.deviceId,
+        deviceName: authOk.deviceName,
+        scope: authOk.scope,
+        routeHintKeyHex,
+        routes: [...authOk.routes],
+        preferredTransport: existing?.preferredTransport ?? "auto",
+        ...(existing?.customRouteUrl !== undefined
+          ? { customRouteUrl: existing.customRouteUrl }
+          : {}),
+        biometricsEnabled,
+        pushSettings: existing?.pushSettings ?? DEFAULT_MOBILE_PUSH_SETTINGS,
+        keyHandleId,
+        pairedAt: existing?.pairedAt ?? nowMs,
+        lastConnectedAt: nowMs,
+      };
+
+      await this.keyStore.put(keyHandleId, pending.identity.keyPair);
+      try {
+        await this.secureStorage.set({
+          key: `${VAULT_KEY_META_PREFIX}${authOk.hostId}`,
+          value: JSON.stringify(keyMeta),
+        });
+        await this.persistHost(record);
+      } catch (err: unknown) {
+        await this.tryDeleteKeyHandle(keyHandleId);
+        throw err;
+      }
+
+      if ((this.purgeGenerationByHostId.get(authOk.hostId) ?? 0) !== startPurgeGen) {
+        await this.tryDeleteKeyHandle(keyHandleId);
+        await this.secureStorage
+          .remove({ key: `${VAULT_HOST_KEY_PREFIX}${authOk.hostId}` })
+          .catch(() => {});
+        await this.secureStorage
+          .remove({ key: `${VAULT_KEY_META_PREFIX}${authOk.hostId}` })
+          .catch(() => {});
+        throw new Error(`Host ${authOk.hostId} was purged during pairing`);
+      }
+
+      this.keyPairs.set(keyHandleId, pending.identity.keyPair);
+      this.hosts.set(record.hostId, record);
+      this.activeHostId = record.hostId;
+      if (this.pendingPairing === pending) {
+        this.pendingPairing = null;
+      }
+      await this.persistIndex();
+
+      if (existing && existing.keyHandleId !== keyHandleId) {
+        this.keyPairs.delete(existing.keyHandleId);
+        await this.tryDeleteKeyHandle(existing.keyHandleId);
+      }
+
+      this.notify();
+      return record;
     });
-    await this.persistHost(record);
-
-    this.keyPairs.set(keyHandleId, pending.identity.keyPair);
-    this.hosts.set(record.hostId, record);
-    this.activeHostId = record.hostId;
-    if (this.pendingPairing === pending) {
-      this.pendingPairing = null;
-    }
-    await this.persistIndex();
-    this.notify();
-    return record;
   }
 
   async recordResumeAuthOk(authOk: E2eeServerAuthOkPayload): Promise<PairedHostRecord | null> {
-    const existing = this.hosts.get(authOk.hostId);
-    if (!existing) {
-      return null;
-    }
-    const updated: PairedHostRecord = {
-      ...existing,
-      hostName: authOk.hostName,
-      deviceName: authOk.deviceName,
-      scope: authOk.scope,
-      hostKeyFingerprint: authOk.publicKeyFingerprint,
-      ...(authOk.routeHintKeyHex !== undefined ? { routeHintKeyHex: authOk.routeHintKeyHex } : {}),
-      routes: authOk.routes.length > 0 ? authOk.routes : existing.routes,
-      lastConnectedAt: this.now(),
-    };
-    this.hosts.set(updated.hostId, updated);
-    await this.persistHost(updated);
-    this.notify();
-    return updated;
+    return await this.withHostLock(authOk.hostId, async () => {
+      const existing = this.hosts.get(authOk.hostId);
+      if (!existing) {
+        return null;
+      }
+      const updated: PairedHostRecord = {
+        ...existing,
+        hostName: authOk.hostName,
+        deviceName: authOk.deviceName,
+        scope: authOk.scope,
+        hostKeyFingerprint: authOk.publicKeyFingerprint,
+        ...(authOk.routeHintKeyHex !== undefined
+          ? { routeHintKeyHex: authOk.routeHintKeyHex }
+          : {}),
+        routes: [...authOk.routes],
+        lastConnectedAt: this.now(),
+      };
+      this.hosts.set(updated.hostId, updated);
+      await this.persistHost(updated);
+      this.notify();
+      return updated;
+    });
   }
 
   async updateRoutes(
     hostId: string,
     routes: readonly CompanionRouteEndpoint[],
   ): Promise<PairedHostRecord | null> {
-    const existing = this.hosts.get(hostId);
-    if (!existing) {
-      return null;
-    }
-    const updated: PairedHostRecord = {
-      ...existing,
-      routes: [...routes],
-    };
-    this.hosts.set(hostId, updated);
-    await this.persistHost(updated);
-    this.notify();
-    return updated;
+    return await this.withHostLock(hostId, async () => {
+      const existing = this.hosts.get(hostId);
+      if (!existing) {
+        return null;
+      }
+      const updated: PairedHostRecord = {
+        ...existing,
+        routes: [...routes],
+      };
+      this.hosts.set(hostId, updated);
+      await this.persistHost(updated);
+      this.notify();
+      return updated;
+    });
   }
 
   async updateHostSettings(
     hostId: string,
     patch: MobileHostSettingsPatch,
   ): Promise<PairedHostRecord | null> {
-    const existing = this.hosts.get(hostId);
-    if (!existing) {
-      return null;
-    }
-    const nextCustomUrl =
-      patch.customRouteUrl !== undefined ? patch.customRouteUrl.trim() : existing.customRouteUrl;
-    const nextBiometrics =
-      patch.biometricsEnabled !== undefined ? patch.biometricsEnabled : existing.biometricsEnabled;
-    const updated: PairedHostRecord = {
-      ...existing,
-      ...(patch.hostName !== undefined && patch.hostName.trim().length > 0
-        ? { hostName: patch.hostName.trim() }
-        : {}),
-      ...(patch.preferredTransport !== undefined
-        ? { preferredTransport: patch.preferredTransport }
-        : {}),
-      ...(nextCustomUrl !== undefined && nextCustomUrl.length > 0
-        ? { customRouteUrl: nextCustomUrl }
-        : {}),
-      ...(nextBiometrics !== undefined ? { biometricsEnabled: nextBiometrics } : {}),
-    };
+    return await this.withHostLock(hostId, async () => {
+      const initial = this.hosts.get(hostId);
+      if (!initial) {
+        return null;
+      }
 
-    if (patch.biometricsEnabled !== undefined) {
-      const { value: rawMeta } = await this.secureStorage.get({
-        key: `${VAULT_KEY_META_PREFIX}${hostId}`,
-      });
-      if (rawMeta) {
-        try {
-          const parsedMeta = JSON.parse(rawMeta) as KeychainKeyMetadata;
-          await this.secureStorage.set({
-            key: `${VAULT_KEY_META_PREFIX}${hostId}`,
-            value: JSON.stringify({
-              ...parsedMeta,
-              biometricProtected: patch.biometricsEnabled,
-            }),
-          });
-        } catch {
-          // ignore malformed key metadata
+      if (patch.biometricsEnabled !== undefined) {
+        const { value: rawMeta } = await this.secureStorage.get({
+          key: `${VAULT_KEY_META_PREFIX}${hostId}`,
+        });
+        if (rawMeta) {
+          try {
+            const parsedMeta = JSON.parse(rawMeta) as KeychainKeyMetadata;
+            await this.secureStorage.set({
+              key: `${VAULT_KEY_META_PREFIX}${hostId}`,
+              value: JSON.stringify({
+                ...parsedMeta,
+                biometricProtected: patch.biometricsEnabled,
+              }),
+            });
+          } catch {
+            // ignore malformed key metadata
+          }
         }
       }
-    }
 
-    if (patch.customRouteUrl !== undefined && patch.customRouteUrl.trim().length === 0) {
-      const { customRouteUrl: _removed, ...withoutCustom } = updated;
-      this.hosts.set(hostId, withoutCustom);
-      await this.persistHost(withoutCustom);
+      const existing = this.hosts.get(hostId);
+      if (!existing) {
+        return null;
+      }
+      const nextCustomUrl =
+        patch.customRouteUrl !== undefined ? patch.customRouteUrl.trim() : existing.customRouteUrl;
+      const nextBiometrics =
+        patch.biometricsEnabled !== undefined
+          ? patch.biometricsEnabled
+          : existing.biometricsEnabled;
+      const updated: PairedHostRecord = {
+        ...existing,
+        ...(patch.hostName !== undefined && patch.hostName.trim().length > 0
+          ? { hostName: patch.hostName.trim() }
+          : {}),
+        ...(patch.preferredTransport !== undefined
+          ? { preferredTransport: patch.preferredTransport }
+          : {}),
+        ...(nextCustomUrl !== undefined && nextCustomUrl.length > 0
+          ? { customRouteUrl: nextCustomUrl }
+          : {}),
+        ...(nextBiometrics !== undefined ? { biometricsEnabled: nextBiometrics } : {}),
+      };
+
+      if (patch.customRouteUrl !== undefined && patch.customRouteUrl.trim().length === 0) {
+        const { customRouteUrl: _removed, ...withoutCustom } = updated;
+        this.hosts.set(hostId, withoutCustom);
+        await this.persistHost(withoutCustom);
+        this.notify();
+        return withoutCustom;
+      }
+      this.hosts.set(hostId, updated);
+      await this.persistHost(updated);
       this.notify();
-      return withoutCustom;
-    }
-    this.hosts.set(hostId, updated);
-    await this.persistHost(updated);
-    this.notify();
-    return updated;
+      return updated;
+    });
   }
 
   getPushSettings(hostId: string): MobilePushSettings {
@@ -747,72 +996,74 @@ export class HostVault {
     hostId: string,
     patch: MobilePushSettingsPatch,
   ): Promise<MobilePushSettings> {
-    const existing = this.hosts.get(hostId);
-    if (!existing) {
-      return DEFAULT_MOBILE_PUSH_SETTINGS;
-    }
-    const prev = existing.pushSettings;
-    const prevFilter = prev.filter ?? DEFAULT_PUSH_SUBSCRIPTION_FILTER;
-    const nextPermissions = patch.permissions ?? prev.permissions;
-    const nextTaskCompleted = patch.taskCompleted ?? prev.taskCompleted;
-    const nextErrors = patch.errors ?? prev.errors;
+    return await this.withHostLock(hostId, async () => {
+      const existing = this.hosts.get(hostId);
+      if (!existing) {
+        return DEFAULT_MOBILE_PUSH_SETTINGS;
+      }
+      const prev = existing.pushSettings;
+      const prevFilter = prev.filter ?? DEFAULT_PUSH_SUBSCRIPTION_FILTER;
+      const nextPermissions = patch.permissions ?? prev.permissions;
+      const nextTaskCompleted = patch.taskCompleted ?? prev.taskCompleted;
+      const nextErrors = patch.errors ?? prev.errors;
 
-    const nextFilter: PushSubscriptionFilter = patch.filter
-      ? { ...prevFilter, ...patch.filter }
-      : {
-          ...prevFilter,
-          ...(patch.permissions !== undefined
-            ? {
-                untrustedApproval: patch.permissions,
-                permissionRequested: patch.permissions,
-              }
-            : {}),
-          ...(patch.taskCompleted !== undefined
-            ? {
-                workerFinished: patch.taskCompleted,
-                reminderTriggered: patch.taskCompleted,
-              }
-            : {}),
-          ...(patch.errors !== undefined
-            ? {
-                workerFailed: patch.errors,
-                quotaFailover: patch.errors,
-                conflictDetected: patch.errors,
-              }
-            : {}),
-        };
+      const nextFilter: PushSubscriptionFilter = patch.filter
+        ? { ...prevFilter, ...patch.filter }
+        : {
+            ...prevFilter,
+            ...(patch.permissions !== undefined
+              ? {
+                  untrustedApproval: patch.permissions,
+                  permissionRequested: patch.permissions,
+                }
+              : {}),
+            ...(patch.taskCompleted !== undefined
+              ? {
+                  workerFinished: patch.taskCompleted,
+                  reminderTriggered: patch.taskCompleted,
+                }
+              : {}),
+            ...(patch.errors !== undefined
+              ? {
+                  workerFailed: patch.errors,
+                  quotaFailover: patch.errors,
+                  conflictDetected: patch.errors,
+                }
+              : {}),
+          };
 
-    const nextPrivacyMode: PushPrivacyMode = patch.privacyMode ?? prev.privacyMode ?? "summary";
-    const nextQuietStart = patch.quietHoursStart ?? prev.quietHoursStart;
-    const nextQuietEnd = patch.quietHoursEnd ?? prev.quietHoursEnd;
-    const nextQuietEnabled = patch.quietHoursEnabled ?? prev.quietHoursEnabled;
+      const nextPrivacyMode: PushPrivacyMode = patch.privacyMode ?? prev.privacyMode ?? "summary";
+      const nextQuietStart = patch.quietHoursStart ?? prev.quietHoursStart;
+      const nextQuietEnd = patch.quietHoursEnd ?? prev.quietHoursEnd;
+      const nextQuietEnabled = patch.quietHoursEnabled ?? prev.quietHoursEnabled;
 
-    const nextPush: MobilePushSettings = {
-      enabled: patch.enabled ?? prev.enabled,
-      permissions: patch.filter
-        ? nextFilter.untrustedApproval || nextFilter.permissionRequested
-        : nextPermissions,
-      taskCompleted: patch.filter
-        ? nextFilter.workerFinished || nextFilter.reminderTriggered
-        : nextTaskCompleted,
-      errors: patch.filter
-        ? nextFilter.workerFailed || nextFilter.quotaFailover || nextFilter.conflictDetected
-        : nextErrors,
-      privacyMode: nextPrivacyMode,
-      filter: nextFilter,
-      ...(nextQuietEnabled !== undefined ? { quietHoursEnabled: nextQuietEnabled } : {}),
-      ...(nextQuietStart !== undefined ? { quietHoursStart: nextQuietStart } : {}),
-      ...(nextQuietEnd !== undefined ? { quietHoursEnd: nextQuietEnd } : {}),
-    };
+      const nextPush: MobilePushSettings = {
+        enabled: patch.enabled ?? prev.enabled,
+        permissions: patch.filter
+          ? nextFilter.untrustedApproval || nextFilter.permissionRequested
+          : nextPermissions,
+        taskCompleted: patch.filter
+          ? nextFilter.workerFinished || nextFilter.reminderTriggered
+          : nextTaskCompleted,
+        errors: patch.filter
+          ? nextFilter.workerFailed || nextFilter.quotaFailover || nextFilter.conflictDetected
+          : nextErrors,
+        privacyMode: nextPrivacyMode,
+        filter: nextFilter,
+        ...(nextQuietEnabled !== undefined ? { quietHoursEnabled: nextQuietEnabled } : {}),
+        ...(nextQuietStart !== undefined ? { quietHoursStart: nextQuietStart } : {}),
+        ...(nextQuietEnd !== undefined ? { quietHoursEnd: nextQuietEnd } : {}),
+      };
 
-    const updated: PairedHostRecord = {
-      ...existing,
-      pushSettings: nextPush,
-    };
-    this.hosts.set(hostId, updated);
-    await this.persistHost(updated);
-    this.notify();
-    return nextPush;
+      const updated: PairedHostRecord = {
+        ...existing,
+        pushSettings: nextPush,
+      };
+      this.hosts.set(hostId, updated);
+      await this.persistHost(updated);
+      this.notify();
+      return nextPush;
+    });
   }
 
   /**
@@ -820,37 +1071,45 @@ export class HostVault {
    * `CryptoKeyPair` handles for `hostId` (invoked automatically on `4403` revocation or unpair).
    */
   async purgeHost(hostId: string): Promise<void> {
+    this.purgeGenerationByHostId.set(hostId, (this.purgeGenerationByHostId.get(hostId) ?? 0) + 1);
     if (this.pendingPairing?.qrPayload.hostId === hostId) {
       this.pendingPairing = null;
     }
-    const existing = this.hosts.get(hostId);
-    if (existing) {
-      this.hosts.delete(hostId);
-      this.keyPairs.delete(existing.keyHandleId);
-      await this.keyStore.delete(existing.keyHandleId);
-    }
-    await this.secureStorage.remove({ key: `${VAULT_HOST_KEY_PREFIX}${hostId}` });
-    await this.secureStorage.remove({ key: `${VAULT_KEY_META_PREFIX}${hostId}` });
+    await this.withHostLock(hostId, async () => {
+      const existing = this.hosts.get(hostId);
+      if (existing) {
+        this.hosts.delete(hostId);
+        this.keyPairs.delete(existing.keyHandleId);
+        await this.tryDeleteKeyHandle(existing.keyHandleId);
+      }
+      await this.secureStorage.remove({ key: `${VAULT_HOST_KEY_PREFIX}${hostId}` });
+      await this.secureStorage.remove({ key: `${VAULT_KEY_META_PREFIX}${hostId}` });
+      await this.flushPendingKeyDeletes().catch(() => {});
 
-    if (this.activeHostId === hostId) {
-      this.activeHostId = this.hosts.keys().next().value ?? null;
-    }
-    await this.persistIndex();
-    this.notify();
+      if (this.activeHostId === hostId) {
+        this.activeHostId = this.hosts.keys().next().value ?? null;
+      }
+      await this.persistIndex();
+      this.notify();
+    });
   }
 
   async verifyBiometricsIfAvailable(reason: string, hostId?: string): Promise<boolean> {
-    if (hostId) {
-      const host = this.hosts.get(hostId);
-      if (host && host.biometricsEnabled !== true) {
-        return true;
-      }
+    const requireBiometrics = hostId ? this.hosts.get(hostId)?.biometricsEnabled === true : false;
+    if (hostId && !requireBiometrics) {
+      return true;
     }
     if (!this.biometrics) {
+      if (requireBiometrics) {
+        throw new Error("Biometric authentication is required for this host but is unavailable");
+      }
       return true;
     }
     const status = await this.biometrics.isAvailable();
     if (!status.isAvailable) {
+      if (requireBiometrics) {
+        throw new Error("Biometric authentication is required for this host but is unavailable");
+      }
       return true;
     }
     await this.biometrics.verifyIdentity({ reason });
@@ -865,8 +1124,11 @@ export class HostVault {
     return this.keyPairs.get(host.keyHandleId) ?? null;
   }
 
-  buildSessionTarget(wsUrlOverride?: string): E2eeSessionTarget | null {
-    const pending = this.getPendingPairing();
+  async buildSessionTarget(
+    wsUrlOverride?: string,
+    pendingOverride?: PendingPairingSession | null,
+  ): Promise<E2eeSessionTarget | null> {
+    const pending = pendingOverride !== undefined ? pendingOverride : this.getPendingPairing();
     if (pending) {
       return {
         hostId: pending.qrPayload.hostId,
@@ -886,6 +1148,9 @@ export class HostVault {
     const host = this.getActiveHost();
     if (!host) {
       return null;
+    }
+    if (host.biometricsEnabled === true) {
+      await this.verifyBiometricsIfAvailable(`Unlock device key for ${host.hostName}`, host.hostId);
     }
     const keyPair = this.keyPairs.get(host.keyHandleId);
     if (!keyPair) {

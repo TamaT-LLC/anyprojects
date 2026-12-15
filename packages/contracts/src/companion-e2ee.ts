@@ -13,6 +13,9 @@ export const PAIRING_TICKET_TTL_MS = 5 * 60 * 1_000;
 
 export const MOBILE_PAIRING_DEEP_LINK_PREFIX = "anyprojects://pair";
 
+export const DEFAULT_E2EE_LAN_PORT = 43_121;
+export const DEFAULT_E2EE_TUNNEL_PORT = 43_122;
+
 export type CompanionRouteKind = "lan" | "tailscale" | "cloudflared";
 
 export interface CompanionRouteEndpoint {
@@ -23,12 +26,17 @@ export interface CompanionRouteEndpoint {
 
 export type RemoteSleepPolicy = "ac_only" | "always" | "off";
 
+export type CloudflaredNamedAuth =
+  | { readonly kind: "token"; readonly token: string }
+  | { readonly kind: "name"; readonly name: string };
+
 export type CloudflaredMode =
   | { readonly kind: "quick" }
   | {
       readonly kind: "named";
-      readonly tunnelTokenOrName: string;
+      readonly auth: CloudflaredNamedAuth;
       readonly publicHostname: string;
+      readonly tunnelPort?: number;
     };
 
 export interface CompanionTransportStatus {
@@ -38,13 +46,17 @@ export interface CompanionTransportStatus {
   readonly hostKeyFingerprint: string;
   readonly lanEnabled: boolean;
   readonly lanPort: number | null;
+  readonly lanError?: string;
   readonly mdnsActive: boolean;
+  readonly mdnsError?: string;
   readonly tailscaleEnabled: boolean;
   readonly cloudflaredEnabled: boolean;
   readonly cloudflaredMode: CloudflaredMode;
   readonly cloudflaredRunning: boolean;
   readonly cloudflaredPublicUrl: string | null;
   readonly cloudflaredError?: string;
+  readonly tunnelPort?: number | null;
+  readonly tunnelError?: string;
   readonly sleepPolicy: RemoteSleepPolicy;
   readonly caffeinateActive: boolean;
   readonly activeRoutes: readonly CompanionRouteEndpoint[];
@@ -371,23 +383,74 @@ function isCompanionRouteKind(value: unknown): value is CompanionRouteKind {
   return value === "lan" || value === "tailscale" || value === "cloudflared";
 }
 
+function isValidPortString(portStr: string): boolean {
+  if (!/^\d{1,5}$/.test(portStr)) {
+    return false;
+  }
+  const port = Number(portStr);
+  return Number.isInteger(port) && port >= 1 && port <= 65_535;
+}
+
+function isValidWebSocketAuthority(authority: string): boolean {
+  if (authority.length === 0 || authority.includes("@")) {
+    return false;
+  }
+  if (authority.startsWith("[")) {
+    const closeIdx = authority.indexOf("]");
+    if (closeIdx <= 1) {
+      return false;
+    }
+    const ipv6Host = authority.slice(1, closeIdx);
+    if (ipv6Host.length === 0 || ipv6Host.includes("[")) {
+      return false;
+    }
+    const rest = authority.slice(closeIdx + 1);
+    if (rest.length === 0) {
+      return true;
+    }
+    return rest.startsWith(":") && isValidPortString(rest.slice(1));
+  }
+  if (authority.includes("]")) {
+    return false;
+  }
+  const colonIdx = authority.lastIndexOf(":");
+  if (colonIdx >= 0) {
+    const host = authority.slice(0, colonIdx);
+    const portStr = authority.slice(colonIdx + 1);
+    if (host.length === 0 || host.includes(":")) {
+      return false;
+    }
+    return isValidPortString(portStr);
+  }
+  return true;
+}
+
 function isValidWebSocketUrl(value: unknown): value is string {
   if (typeof value !== "string") {
     return false;
   }
-  const hasValidScheme =
-    (value.startsWith("ws://") && value.length > 5) ||
-    (value.startsWith("wss://") && value.length > 6);
-  if (!hasValidScheme) {
+  const schemeLen = value.startsWith("wss://") ? 6 : value.startsWith("ws://") ? 5 : 0;
+  if (schemeLen === 0 || value.length <= schemeLen) {
     return false;
   }
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i);
-    if (code <= 0x20 || code === 0x7f) {
+    if (code <= 0x20 || code === 0x7f || code === 0x23 /* '#' fragment */) {
       return false;
     }
   }
-  return true;
+  const afterScheme = value.slice(schemeLen);
+  const slashIdx = afterScheme.indexOf("/");
+  const queryIdx = afterScheme.indexOf("?");
+  let authorityEnd = afterScheme.length;
+  if (slashIdx >= 0 && slashIdx < authorityEnd) {
+    authorityEnd = slashIdx;
+  }
+  if (queryIdx >= 0 && queryIdx < authorityEnd) {
+    authorityEnd = queryIdx;
+  }
+  const authority = afterScheme.slice(0, authorityEnd);
+  return isValidWebSocketAuthority(authority);
 }
 
 function parseRouteEndpoint(value: unknown): CompanionRouteEndpoint | null {

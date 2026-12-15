@@ -13,14 +13,18 @@ import { sealRouteHint } from "./e2ee-crypto.js";
 const DEFAULT_MAX_QUEUE_SIZE = 256;
 const DEFAULT_MAX_RETRIES = 2;
 const DEFAULT_RETRY_DELAY_MS = 250;
+const DEFAULT_MAX_RETRY_AFTER_MS = 30_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 
 export type PushFetchFn = (
   input: string | URL,
   init?: RequestInit,
-) => Promise<Pick<Response, "ok" | "status" | "json">>;
+) => Promise<
+  Pick<Response, "ok" | "status" | "json"> & { readonly headers?: Pick<Headers, "get"> }
+>;
 
 export interface PushRelayPayload {
+  readonly hostId: string;
   readonly platform: "ios" | "android";
   readonly pushToken: string;
   readonly kind: DesktopNotificationKind;
@@ -44,12 +48,80 @@ export interface PushNotificationDispatcherOptions {
   readonly isDeviceForeground: (deviceId: string) => boolean;
   readonly getActiveRoutes: () => readonly CompanionRouteEndpoint[];
   readonly relayUrl?: string;
+  readonly allowedRelayUrls?: readonly string[];
   readonly fetchFn?: PushFetchFn;
   readonly maxQueueSize?: number;
   readonly maxRetries?: number;
   readonly retryDelayMs?: number;
+  readonly maxRetryAfterMs?: number;
   readonly requestTimeoutMs?: number;
   readonly now?: () => number;
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === "127.0.0.1" || lower === "localhost" || lower === "[::1]" || lower === "::1";
+}
+
+function parseOriginUrl(raw: string | undefined): URL | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.username || parsed.password || parsed.hash || parsed.search.length > 0) {
+      return null;
+    }
+    const isHttps = parsed.protocol === "https:";
+    const isLoopbackHttp = parsed.protocol === "http:" && isLoopbackHostname(parsed.hostname);
+    if (!isHttps && !isLoopbackHttp) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves the set of operator-approved push relay origins (SSRF boundary).
+ * Never accepts arbitrary remote-supplied relay URLs outside this set.
+ */
+export function resolveAllowedPushRelayOrigins(
+  configuredUrls: readonly (string | undefined)[],
+): ReadonlySet<string> {
+  const allowed = new Set<string>();
+  for (const candidate of configuredUrls) {
+    const parsed = parseOriginUrl(candidate);
+    if (parsed) {
+      allowed.add(parsed.origin);
+    }
+  }
+  return allowed;
+}
+
+/**
+ * Validates and normalizes a push relay target URL against the operator allowlist,
+ * rejecting empty values, embedded credentials, query strings, fragments, non-HTTPS remote URLs,
+ * unexpected paths, and unapproved origins.
+ */
+export function validatePushRelayUrl(
+  baseUrl: string,
+  allowedOrigins: ReadonlySet<string>,
+): string | null {
+  const parsed = parseOriginUrl(baseUrl);
+  if (!parsed || !allowedOrigins.has(parsed.origin)) {
+    return null;
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  if (cleanPath !== "" && cleanPath !== "/v1/push") {
+    return null;
+  }
+  return `${parsed.origin}/v1/push`;
 }
 
 function isKindEnabledByFilter(
@@ -120,6 +192,7 @@ function buildPushRelayPayload(
 
   if (sub.privacyMode === "redacted") {
     return {
+      hostId,
       platform: sub.platform,
       pushToken: sub.pushToken,
       kind: event.kind,
@@ -133,6 +206,7 @@ function buildPushRelayPayload(
   }
 
   return {
+    hostId,
     platform: sub.platform,
     pushToken: sub.pushToken,
     kind: event.kind,
@@ -149,25 +223,46 @@ function buildPushRelayPayload(
   };
 }
 
-interface PushJob {
-  readonly event: DesktopNotificationEvent;
-  readonly subscription: ActivePushSubscriptionRecord;
-  readonly routes: readonly CompanionRouteEndpoint[];
-  readonly relayEndpoint: string;
-}
-
-function normalizeRelayPushUrl(baseUrl: string): string | null {
-  const trimmed = baseUrl.trim();
+function parseRetryAfterMs(
+  rawHeader: string | null | undefined,
+  nowMs: number,
+  maxMs: number,
+): number | null {
+  if (!rawHeader) {
+    return null;
+  }
+  const trimmed = rawHeader.trim();
   if (trimmed.length === 0) {
     return null;
   }
-  const clean = trimmed.replace(/\/+$/, "");
-  return clean.endsWith("/v1/push") ? clean : `${clean}/v1/push`;
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number.parseInt(trimmed, 10);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(maxMs, Math.max(0, seconds * 1_000));
+    }
+  }
+  const parsedDateMs = Date.parse(trimmed);
+  if (Number.isFinite(parsedDateMs)) {
+    return Math.min(maxMs, Math.max(0, parsedDateMs - nowMs));
+  }
+  return null;
+}
+
+interface PushJob {
+  readonly event: DesktopNotificationEvent;
+  readonly deviceId: string;
+  readonly pushToken: string;
+}
+
+interface ActiveSleep {
+  readonly timer: ReturnType<typeof setTimeout>;
+  readonly resolve: () => void;
 }
 
 /**
  * Subscribes to `DesktopNotificationHub` and asynchronously delivers filtered push payloads to
- * `ANYPROJECTS_PUSH_RELAY_URL`, suppressing foreground devices and encrypting route hints.
+ * allowlisted `ANYPROJECTS_PUSH_RELAY_URL` endpoints, re-validating subscription active state
+ * and privacy mode before every send/retry.
  */
 export class PushNotificationDispatcher {
   private readonly options: PushNotificationDispatcherOptions;
@@ -175,11 +270,12 @@ export class PushNotificationDispatcher {
   private readonly maxQueueSize: number;
   private readonly maxRetries: number;
   private readonly retryDelayMs: number;
+  private readonly maxRetryAfterMs: number;
   private readonly requestTimeoutMs: number;
   private readonly now: () => number;
 
   private readonly pendingJobs: PushJob[] = [];
-  private readonly activeTimers = new Set<ReturnType<typeof setTimeout>>();
+  private readonly activeSleeps = new Set<ActiveSleep>();
   private readonly unsubscribeHub: () => void;
   private processing = false;
   private closed = false;
@@ -191,6 +287,7 @@ export class PushNotificationDispatcher {
     this.maxQueueSize = options.maxQueueSize ?? DEFAULT_MAX_QUEUE_SIZE;
     this.maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
     this.retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
+    this.maxRetryAfterMs = options.maxRetryAfterMs ?? DEFAULT_MAX_RETRY_AFTER_MS;
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.now = options.now ?? Date.now;
 
@@ -199,11 +296,49 @@ export class PushNotificationDispatcher {
     });
   }
 
+  private getAllowedOrigins(defaultRelay: string): ReadonlySet<string> {
+    return resolveAllowedPushRelayOrigins([defaultRelay, ...(this.options.allowedRelayUrls ?? [])]);
+  }
+
+  private findCurrentValidSubscription(
+    job: PushJob,
+    defaultRelay: string,
+    allowedOrigins: ReadonlySet<string>,
+  ): { readonly sub: ActivePushSubscriptionRecord; readonly relayEndpoint: string } | null {
+    let subscriptions: readonly ActivePushSubscriptionRecord[];
+    try {
+      subscriptions = this.options.listActiveSubscriptions(this.now());
+    } catch {
+      return null;
+    }
+    const sub = subscriptions.find(
+      (candidate) => candidate.deviceId === job.deviceId && candidate.pushToken === job.pushToken,
+    );
+    if (!sub) {
+      return null;
+    }
+    if (!isKindEnabledByFilter(job.event.kind, sub.filter)) {
+      return null;
+    }
+    if (this.options.isDeviceForeground(sub.deviceId)) {
+      return null;
+    }
+    const relayEndpoint = validatePushRelayUrl(sub.relayUrl ?? defaultRelay, allowedOrigins);
+    if (!relayEndpoint) {
+      return null;
+    }
+    return { sub, relayEndpoint };
+  }
+
   enqueueForEvent(event: DesktopNotificationEvent): void {
     if (this.closed) {
       return;
     }
     const defaultRelay = this.options.relayUrl ?? process.env["ANYPROJECTS_PUSH_RELAY_URL"] ?? "";
+    const allowedOrigins = this.getAllowedOrigins(defaultRelay);
+    if (allowedOrigins.size === 0) {
+      return;
+    }
     let subscriptions: readonly ActivePushSubscriptionRecord[];
     try {
       subscriptions = this.options.listActiveSubscriptions(this.now());
@@ -214,7 +349,6 @@ export class PushNotificationDispatcher {
       return;
     }
 
-    const routes = this.options.getActiveRoutes();
     let added = false;
 
     for (const sub of subscriptions) {
@@ -224,7 +358,7 @@ export class PushNotificationDispatcher {
       if (this.options.isDeviceForeground(sub.deviceId)) {
         continue;
       }
-      const relayEndpoint = normalizeRelayPushUrl(sub.relayUrl ?? defaultRelay);
+      const relayEndpoint = validatePushRelayUrl(sub.relayUrl ?? defaultRelay, allowedOrigins);
       if (!relayEndpoint) {
         continue;
       }
@@ -233,9 +367,8 @@ export class PushNotificationDispatcher {
       }
       this.pendingJobs.push({
         event,
-        subscription: sub,
-        routes,
-        relayEndpoint,
+        deviceId: sub.deviceId,
+        pushToken: sub.pushToken,
       });
       added = true;
     }
@@ -261,10 +394,11 @@ export class PushNotificationDispatcher {
     this.closed = true;
     this.unsubscribeHub();
     this.pendingJobs.length = 0;
-    for (const timer of this.activeTimers) {
-      clearTimeout(timer);
+    for (const entry of Array.from(this.activeSleeps)) {
+      clearTimeout(entry.timer);
+      entry.resolve();
     }
-    this.activeTimers.clear();
+    this.activeSleeps.clear();
     this.resolveIdle();
   }
 
@@ -299,20 +433,29 @@ export class PushNotificationDispatcher {
   }
 
   private async deliverJobWithRetry(job: PushJob): Promise<void> {
-    const payload = buildPushRelayPayload(
-      this.options.hostId,
-      job.event,
-      job.subscription,
-      job.routes,
-    );
-    const body = JSON.stringify(payload);
-
     for (let attempt = 0; attempt <= this.maxRetries; attempt += 1) {
       if (this.closed) {
         return;
       }
+      const defaultRelay = this.options.relayUrl ?? process.env["ANYPROJECTS_PUSH_RELAY_URL"] ?? "";
+      const allowedOrigins = this.getAllowedOrigins(defaultRelay);
+      const liveTarget = this.findCurrentValidSubscription(job, defaultRelay, allowedOrigins);
+      if (!liveTarget) {
+        // Subscription was revoked, unregistered, filtered out, disallowed, or moved foreground.
+        return;
+      }
+
+      const payload = buildPushRelayPayload(
+        this.options.hostId,
+        job.event,
+        liveTarget.sub,
+        this.options.getActiveRoutes(),
+      );
+      const body = JSON.stringify(payload);
+      let retryWaitMs = this.retryDelayMs * (attempt + 1);
+
       try {
-        const res = await this.fetchFn(job.relayEndpoint, {
+        const res = await this.fetchFn(liveTarget.relayEndpoint, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body,
@@ -337,34 +480,54 @@ export class PushNotificationDispatcher {
 
         if (unregistered) {
           try {
-            this.options.deleteSubscription(job.subscription.deviceId, job.subscription.pushToken);
+            this.options.deleteSubscription(liveTarget.sub.deviceId, liveTarget.sub.pushToken);
           } catch {
             // ignore DB deletion failures
           }
           return;
         }
 
-        if (res.ok || (res.status >= 400 && res.status < 500)) {
+        if (res.ok || (res.status >= 400 && res.status < 500 && res.status !== 429)) {
           return;
+        }
+
+        if (res.status === 429) {
+          const parsedAfter = parseRetryAfterMs(
+            res.headers?.get("retry-after"),
+            this.now(),
+            this.maxRetryAfterMs,
+          );
+          if (parsedAfter !== null && parsedAfter > 0) {
+            retryWaitMs = parsedAfter;
+          }
         }
       } catch {
         // transient network / timeout error -> retry up to maxRetries
       }
 
-      if (attempt < this.maxRetries && !this.closed && this.retryDelayMs > 0) {
-        await this.sleep(this.retryDelayMs * (attempt + 1));
+      if (attempt < this.maxRetries && !this.closed && retryWaitMs > 0) {
+        await this.sleep(retryWaitMs);
       }
     }
   }
 
   private sleep(ms: number): Promise<void> {
+    if (this.closed) {
+      return Promise.resolve();
+    }
     return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        this.activeTimers.delete(timer);
-        resolve();
-      }, ms);
-      timer.unref?.();
-      this.activeTimers.add(timer);
+      const entry: ActiveSleep = {
+        timer: setTimeout(() => {
+          this.activeSleeps.delete(entry);
+          resolve();
+        }, ms),
+        resolve: () => {
+          this.activeSleeps.delete(entry);
+          resolve();
+        },
+      };
+      entry.timer.unref?.();
+      this.activeSleeps.add(entry);
     });
   }
 }

@@ -285,6 +285,18 @@ function parseAndValidateHostIdentity(raw: string): HostIdentity {
     throw new E2eeCryptoError("INVALID_IDENTITY", "host-identity.json contains invalid DER keys");
   }
 
+  if (
+    privateKey.asymmetricKeyType !== "ec" ||
+    privateKey.asymmetricKeyDetails?.namedCurve !== "prime256v1" ||
+    publicKey.asymmetricKeyType !== "ec" ||
+    publicKey.asymmetricKeyDetails?.namedCurve !== "prime256v1"
+  ) {
+    throw new E2eeCryptoError(
+      "INVALID_IDENTITY",
+      "host-identity.json keys must use P-256 (prime256v1)",
+    );
+  }
+
   const derivedSpki = createPublicKey(privateKey).export({ format: "der", type: "spki" });
   const providedSpki = publicKey.export({ format: "der", type: "spki" });
   if (derivedSpki.length !== providedSpki.length || !timingSafeEqual(derivedSpki, providedSpki)) {

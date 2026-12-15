@@ -16,6 +16,7 @@ import { OrchestratorError } from "./orchestrator/state-machine.js";
 import type { CompanionTransportManager } from "./remote/companion-manager.js";
 import type { HostIdentity } from "./remote/e2ee-crypto.js";
 import { type DevicePairingService, toPairedDeviceRecord } from "./remote/pairing.js";
+import { resolveAllowedPushRelayOrigins, validatePushRelayUrl } from "./remote/push-dispatcher.js";
 import type { TailscaleService } from "./remote/tailscale.js";
 import { type CommandQueue, CommandQueueError } from "./runtime/command-queue.js";
 import type { ControlSocketServer } from "./runtime/control-socket.js";
@@ -83,6 +84,8 @@ export interface Phase5GatewayWiring {
   readonly setCachedTailscaleStatus: (status: TailscaleStatus) => void;
   readonly hostIdentity?: HostIdentity;
   readonly companionManager?: CompanionTransportManager;
+  readonly pushRelayUrl?: string;
+  readonly allowedPushRelayUrls?: readonly string[];
   readonly now?: () => number;
 }
 
@@ -283,13 +286,28 @@ async function dispatchSystemCommand(
       if (pushToken.length === 0) {
         throw new CommandQueueError("INVALID_STATE", "pushToken must not be empty");
       }
+      const trimmedRelay = payload.relayUrl?.trim();
+      let validatedRelayUrl: string | null = null;
+      if (trimmedRelay && trimmedRelay.length > 0) {
+        const allowedOrigins = resolveAllowedPushRelayOrigins([
+          deps.pushRelayUrl ?? process.env["ANYPROJECTS_PUSH_RELAY_URL"],
+          ...(deps.allowedPushRelayUrls ?? []),
+        ]);
+        validatedRelayUrl = validatePushRelayUrl(trimmedRelay, allowedOrigins);
+        if (!validatedRelayUrl) {
+          throw new CommandQueueError(
+            "INVALID_STATE",
+            "relayUrl is not an allowed push relay endpoint",
+          );
+        }
+      }
       deps.mainDb.upsertPushSubscription({
         deviceId: remote.deviceId,
         platform: payload.platform,
         pushToken,
         privacyMode: payload.privacyMode ?? "summary",
         filter: payload.filter ?? DEFAULT_PUSH_SUBSCRIPTION_FILTER,
-        relayUrl: payload.relayUrl?.trim() || null,
+        relayUrl: validatedRelayUrl,
         updatedAt: now(),
       });
       return {};

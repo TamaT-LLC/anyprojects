@@ -10,6 +10,6 @@
     "build": "tsc",
     "typecheck": "tsc --noEmit",
     "test": "vitest run test/relay.test.ts",
-    "start": "tsc && node dist/server.js"
+    "start": "tsc && node dist/src/server.js"
   }
 }

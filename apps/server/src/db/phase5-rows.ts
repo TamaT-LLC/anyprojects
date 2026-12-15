@@ -260,17 +260,49 @@ export function parseCloudflaredModeJson(raw: string): CloudflaredMode {
       return { kind: "quick" };
     }
     const obj = parsed as Readonly<Record<string, unknown>>;
-    if (
-      obj["kind"] === "named" &&
-      typeof obj["tunnelTokenOrName"] === "string" &&
-      typeof obj["publicHostname"] === "string"
-    ) {
+    if (obj["kind"] !== "named" || typeof obj["publicHostname"] !== "string") {
+      return { kind: "quick" };
+    }
+    const rawTunnelPort = obj["tunnelPort"];
+    const tunnelPort =
+      typeof rawTunnelPort === "number" &&
+      Number.isInteger(rawTunnelPort) &&
+      rawTunnelPort > 0 &&
+      rawTunnelPort <= 65_535
+        ? rawTunnelPort
+        : undefined;
+
+    const rawAuth = obj["auth"];
+    if (typeof rawAuth === "object" && rawAuth !== null && !Array.isArray(rawAuth)) {
+      const authObj = rawAuth as Readonly<Record<string, unknown>>;
+      if (authObj["kind"] === "token" && typeof authObj["token"] === "string") {
+        return {
+          kind: "named",
+          auth: { kind: "token", token: authObj["token"] },
+          publicHostname: obj["publicHostname"],
+          ...(tunnelPort !== undefined ? { tunnelPort } : {}),
+        };
+      }
+      if (authObj["kind"] === "name" && typeof authObj["name"] === "string") {
+        return {
+          kind: "named",
+          auth: { kind: "name", name: authObj["name"] },
+          publicHostname: obj["publicHostname"],
+          ...(tunnelPort !== undefined ? { tunnelPort } : {}),
+        };
+      }
+    }
+
+    // Legacy compatibility: prior releases stored `{ kind: "named", tunnelTokenOrName, publicHostname }`.
+    if (typeof obj["tunnelTokenOrName"] === "string") {
       return {
         kind: "named",
-        tunnelTokenOrName: obj["tunnelTokenOrName"],
+        auth: { kind: "token", token: obj["tunnelTokenOrName"] },
         publicHostname: obj["publicHostname"],
+        ...(tunnelPort !== undefined ? { tunnelPort } : {}),
       };
     }
+
     return { kind: "quick" };
   } catch {
     return { kind: "quick" };

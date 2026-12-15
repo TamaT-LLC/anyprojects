@@ -13,6 +13,8 @@ const MDNS_TXT_VERSION = "v=1";
 const DEFAULT_SERVICE_PREFIX = "anyprojects";
 const SAFE_HOST_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const MAX_INSTANCE_NAME_LEN = 63;
+const DEFAULT_REGISTRATION_TIMEOUT_MS = 5_000;
+const DNS_SD_REGISTERED_RE = /Name now registered and active|Got a reply for service.*registered/i;
 
 export interface MdnsStatus {
   readonly active: boolean;
@@ -22,12 +24,16 @@ export interface MdnsStatus {
   readonly error?: string;
 }
 
+export type MdnsStatusChangeListener = (status: MdnsStatus) => void;
+
 export interface MdnsAdvertiserOptions {
   readonly binary?: string;
   readonly platform?: NodeJS.Platform;
   readonly servicePrefix?: string;
   readonly spawner?: ChildProcessSpawner;
   readonly stopTimeoutMs?: number;
+  readonly registrationTimeoutMs?: number;
+  readonly onStatusChange?: MdnsStatusChangeListener;
 }
 
 function buildSafeInstanceName(prefix: string, hostId: string): string {
@@ -37,10 +43,20 @@ function buildSafeInstanceName(prefix: string, hostId: string): string {
   return `${cleanPrefix}-${suffix}`.slice(0, MAX_INSTANCE_NAME_LEN);
 }
 
+function statusesEqual(a: MdnsStatus, b: MdnsStatus): boolean {
+  return (
+    a.active === b.active &&
+    a.port === b.port &&
+    a.hostId === b.hostId &&
+    a.instanceName === b.instanceName &&
+    a.error === b.error
+  );
+}
+
 /**
  * Advertises the local WebSocket listener over Bonjour/mDNS (`_anyprojects._tcp`) using
- * `/usr/bin/dns-sd` on macOS (`darwin`). No-op on non-darwin platforms.
- * TXT records contain only non-sensitive `hostId` and `v=1` metadata (never secrets or PII).
+ * `/usr/bin/dns-sd` on macOS (`darwin`). Waits for Bonjour registration confirmation before
+ * marking `active: true`, and notifies listeners on status transitions or unexpected exit.
  */
 export class MdnsAdvertiser {
   private readonly binary: string;
@@ -48,10 +64,13 @@ export class MdnsAdvertiser {
   private readonly servicePrefix: string;
   private readonly spawner: ChildProcessSpawner;
   private readonly stopTimeoutMs: number | undefined;
+  private readonly registrationTimeoutMs: number;
+  private readonly statusListeners = new Set<MdnsStatusChangeListener>();
 
   private child: ManagedChildProcess | null = null;
   private generation = 0;
   private queue: Promise<unknown> = Promise.resolve();
+  private cancelPendingRegistration: (() => void) | null = null;
   private status: MdnsStatus = {
     active: false,
     port: null,
@@ -65,6 +84,17 @@ export class MdnsAdvertiser {
     this.servicePrefix = options.servicePrefix ?? DEFAULT_SERVICE_PREFIX;
     this.spawner = options.spawner ?? defaultChildSpawner;
     this.stopTimeoutMs = options.stopTimeoutMs;
+    this.registrationTimeoutMs = options.registrationTimeoutMs ?? DEFAULT_REGISTRATION_TIMEOUT_MS;
+    if (options.onStatusChange) {
+      this.statusListeners.add(options.onStatusChange);
+    }
+  }
+
+  onStatusChange(listener: MdnsStatusChangeListener): () => void {
+    this.statusListeners.add(listener);
+    return () => {
+      this.statusListeners.delete(listener);
+    };
   }
 
   isActive(): boolean {
@@ -80,6 +110,7 @@ export class MdnsAdvertiser {
   }
 
   stop(): Promise<MdnsStatus> {
+    this.cancelPendingRegistration?.();
     return this.enqueue(() => this.stopInternal());
   }
 
@@ -92,21 +123,46 @@ export class MdnsAdvertiser {
     return next;
   }
 
+  private updateStatus(next: MdnsStatus): MdnsStatus {
+    const changed = !statusesEqual(this.status, next);
+    this.status = next;
+    if (changed) {
+      for (const listener of this.statusListeners) {
+        try {
+          listener(next);
+        } catch {
+          // Isolate listener errors from mDNS lifecycle.
+        }
+      }
+    }
+    return next;
+  }
+
   private async stopInternal(error?: string): Promise<MdnsStatus> {
     this.generation += 1;
     const activeChild = this.child;
-    this.child = null;
     if (activeChild) {
-      await terminateChildProcess(activeChild, this.stopTimeoutMs);
+      const result = await terminateChildProcess(activeChild, this.stopTimeoutMs);
+      if (!result.stopped) {
+        return this.updateStatus({
+          active: false,
+          port: null,
+          hostId: null,
+          instanceName: null,
+          error: error ?? result.error ?? "Failed to stop dns-sd process",
+        });
+      }
+      if (this.child === activeChild) {
+        this.child = null;
+      }
     }
-    this.status = {
+    return this.updateStatus({
       active: false,
       port: null,
       hostId: null,
       instanceName: null,
       ...(error !== undefined ? { error } : {}),
-    };
-    return this.status;
+    });
   }
 
   private async startInternal(port: number, hostId: string): Promise<MdnsStatus> {
@@ -130,7 +186,10 @@ export class MdnsAdvertiser {
       return this.status;
     }
 
-    await this.stopInternal();
+    const stopped = await this.stopInternal();
+    if (this.child !== null) {
+      return stopped;
+    }
 
     const instanceName = buildSafeInstanceName(this.servicePrefix, hostId);
     const args = [
@@ -148,58 +207,150 @@ export class MdnsAdvertiser {
     try {
       spawned = this.spawner(this.binary, args, { env: process.env });
     } catch (err) {
-      this.status = {
+      return this.updateStatus({
         active: false,
         port: null,
         hostId: null,
         instanceName: null,
         error: errorMessage(err),
-      };
-      return this.status;
+      });
     }
 
     this.child = spawned;
-    this.status = {
-      active: true,
+    this.updateStatus({
+      active: false,
       port,
       hostId,
       instanceName,
-    };
-
-    spawned.on("error", (err) => {
-      if (this.generation !== spawnGen || this.child !== spawned) {
-        return;
-      }
-      this.child = null;
-      this.status = {
-        active: false,
-        port: null,
-        hostId: null,
-        instanceName: null,
-        error: errorMessage(err),
-      };
     });
 
-    spawned.on("exit", (code, signal) => {
-      if (this.generation !== spawnGen || this.child !== spawned) {
-        return;
-      }
-      this.child = null;
-      const reason =
-        code !== null && code !== 0
-          ? `dns-sd exited with code ${code}`
-          : signal !== null
-            ? `dns-sd exited with signal ${signal}`
-            : undefined;
-      this.status = {
-        active: false,
-        port: null,
-        hostId: null,
-        instanceName: null,
-        ...(reason !== undefined ? { error: reason } : {}),
-      };
-    });
+    return await new Promise<MdnsStatus>((resolveStart) => {
+      let startSettled = false;
+      let regTimer: ReturnType<typeof setTimeout> | null = null;
 
-    return this.status;
+      const clearRegTimer = () => {
+        if (regTimer) {
+          clearTimeout(regTimer);
+          regTimer = null;
+        }
+      };
+
+      const settleStart = (status: MdnsStatus) => {
+        if (startSettled) {
+          return;
+        }
+        startSettled = true;
+        if (this.cancelPendingRegistration === abortRegistration) {
+          this.cancelPendingRegistration = null;
+        }
+        clearRegTimer();
+        resolveStart(status);
+      };
+
+      const abortRegistration = () => {
+        settleStart(
+          this.updateStatus({
+            active: false,
+            port: null,
+            hostId: null,
+            instanceName: null,
+          }),
+        );
+      };
+      this.cancelPendingRegistration = abortRegistration;
+
+      const processStreamLines = () => {
+        const attach = (stream: ManagedChildProcess["stdout"]) => {
+          if (!stream) {
+            return;
+          }
+          let buffer = "";
+          const handleLine = (line: string) => {
+            if (this.generation !== spawnGen || this.child !== spawned) {
+              return;
+            }
+            if (DNS_SD_REGISTERED_RE.test(line)) {
+              const activeStatus = this.updateStatus({
+                active: true,
+                port,
+                hostId,
+                instanceName,
+              });
+              settleStart(activeStatus);
+            }
+          };
+          stream.on("data", (chunk: Buffer | string) => {
+            const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+            buffer += text;
+            for (;;) {
+              const idx = buffer.search(/[\r\n]/);
+              if (idx < 0) {
+                break;
+              }
+              const line = buffer.slice(0, idx);
+              buffer = buffer.slice(idx + 1);
+              if (line.length > 0) {
+                handleLine(line);
+              }
+            }
+            if (buffer.length > 4_096) {
+              buffer = buffer.slice(-2_048);
+            }
+          });
+        };
+        attach(spawned.stdout);
+        attach(spawned.stderr);
+      };
+
+      processStreamLines();
+
+      spawned.on("error", (err) => {
+        if (this.generation !== spawnGen || this.child !== spawned) {
+          return;
+        }
+        this.child = null;
+        const nextStatus = this.updateStatus({
+          active: false,
+          port: null,
+          hostId: null,
+          instanceName: null,
+          error: errorMessage(err),
+        });
+        settleStart(nextStatus);
+      });
+
+      spawned.on("exit", (code, signal) => {
+        if (this.generation !== spawnGen || this.child !== spawned) {
+          return;
+        }
+        this.child = null;
+        const reason =
+          code !== null && code !== 0
+            ? `dns-sd exited with code ${code}`
+            : signal !== null
+              ? `dns-sd exited with signal ${signal}`
+              : !startSettled
+                ? "dns-sd exited before registration completed"
+                : undefined;
+        const nextStatus = this.updateStatus({
+          active: false,
+          port: null,
+          hostId: null,
+          instanceName: null,
+          ...(reason !== undefined ? { error: reason } : {}),
+        });
+        settleStart(nextStatus);
+      });
+
+      if (this.registrationTimeoutMs > 0) {
+        regTimer = setTimeout(() => {
+          if (startSettled || this.generation !== spawnGen || this.child !== spawned) {
+            return;
+          }
+          void this.stopInternal("dns-sd registration timed out").then(settleStart);
+        }, this.registrationTimeoutMs);
+        regTimer.unref?.();
+      }
+    });
   }
 }

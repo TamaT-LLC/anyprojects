@@ -1,4 +1,5 @@
 import {
+  CHAT_SCOPE,
   type ClientCommandPayload,
   type ClientFrame,
   type CloudflaredMode,
@@ -214,6 +215,10 @@ export interface SwitchEndpointOptions {
   readonly createSocket?: (url: string) => WebSocketLike;
   readonly trustedWsOrigins?: readonly string[];
   readonly allowTailscaleWss?: boolean;
+  /** When `true`, resets active project/thread subscriptions before opening the new socket (e.g. host switch). */
+  readonly resetSubscription?: boolean;
+  /** Initial project scope to subscribe when `resetSubscription` is true (default `CHAT_SCOPE`). */
+  readonly initialProjectId?: string;
 }
 
 export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
@@ -797,6 +802,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     }
 
     batch(() => {
+      if (next.resetSubscription === true) {
+        activeProjectId = next.initialProjectId ?? CHAT_SCOPE;
+        activeLiveThreads = [];
+      }
       clearPendingStreams();
       clearPendingQueries();
       forgetPreview(false);

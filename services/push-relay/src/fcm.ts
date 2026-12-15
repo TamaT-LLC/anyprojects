@@ -167,6 +167,7 @@ export function createServiceAccountTokenProvider(
 
 export function buildFcmPayload(request: PushDispatchRequest): FcmMessagePayload {
   const data: Record<string, string> = {
+    hostId: request.hostId,
     kind: request.kind,
     privacyMode: request.privacyMode,
   };

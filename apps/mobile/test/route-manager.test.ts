@@ -208,4 +208,89 @@ describe("route-manager", () => {
 
     await manager.stop();
   });
+
+  it("removes late listener handles when stop() races async start(), isolates mDNS failure, and respects preferredTransport over duplicate URLs", async () => {
+    const secureStorage = createInMemorySecureStorageFallback();
+    const vault = new HostVault({ secureStorage });
+    const routeHintKeyHex = bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32)));
+    const sharedUrl = "wss://shared.ts.net/ws";
+    await seedPairedHost(
+      vault,
+      "host-dup",
+      [
+        { kind: "lan", wsUrl: "ws://192.168.1.50:39810/ws", label: "Home" },
+        { kind: "tailscale", wsUrl: sharedUrl, label: "Tailscale" },
+        { kind: "cloudflared", wsUrl: sharedUrl, label: "Cloudflare" },
+      ],
+      routeHintKeyHex,
+    );
+
+    let resolveAppAdd!: (handle: { remove: () => void }) => void;
+    const lateRemoved = vi.fn();
+    const racingManager = new RouteManager({
+      vault,
+      zeroconf: {
+        async watch() {
+          throw new Error("mDNS unavailable");
+        },
+      },
+      network: {
+        async getStatus() {
+          return { connected: true, connectionType: "wifi" };
+        },
+        addListener: () => ({ remove() {} }),
+      },
+      app: {
+        addListener: () =>
+          new Promise((resolve) => {
+            resolveAppAdd = resolve;
+          }),
+      },
+    });
+
+    const startPromise = racingManager.start();
+    await vi.waitFor(() => {
+      expect(typeof resolveAppAdd).toBe("function");
+    });
+    await racingManager.stop();
+    resolveAppAdd({ remove: lateRemoved });
+    await startPromise;
+    expect(lateRemoved).toHaveBeenCalledTimes(1);
+
+    // Optional mDNS watch() throwing does not abort start()
+    const okNetHandleRemoved = vi.fn();
+    const okManager = new RouteManager({
+      vault,
+      zeroconf: {
+        async watch() {
+          throw new Error("mDNS permission denied");
+        },
+      },
+      network: {
+        async getStatus() {
+          return { connected: true, connectionType: "wifi" };
+        },
+        addListener: () => ({ remove: okNetHandleRemoved }),
+      },
+      app: {
+        addListener: () => ({ remove() {} }),
+      },
+    });
+    await expect(okManager.start()).resolves.toBeUndefined();
+    const ordered = okManager.getOrderedCandidatesForRoutes(
+      "host-dup",
+      [
+        { kind: "lan", wsUrl: "ws://192.168.1.50:39810/ws", label: "Home" },
+        { kind: "tailscale", wsUrl: sharedUrl, label: "Tailscale" },
+        { kind: "cloudflared", wsUrl: sharedUrl, label: "Cloudflare" },
+      ],
+      "cloudflare",
+    );
+    expect(ordered[0]).toMatchObject({
+      transport: "cloudflare",
+      wsUrl: sharedUrl,
+    });
+    await okManager.stop();
+    expect(okNetHandleRemoved).toHaveBeenCalledTimes(1);
+  });
 });

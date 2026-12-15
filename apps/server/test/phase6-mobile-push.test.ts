@@ -1,5 +1,7 @@
 import { EventEmitter } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -11,25 +13,33 @@ import {
   type E2eeServerHelloFrame,
   type ServerFrame,
 } from "@anyprojects/contracts";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { EventSink } from "../src/db/event-sink.js";
 import { MainDb } from "../src/db/main-db.js";
+import { CloudflaredService } from "../src/remote/cloudflared.js";
+import { CompanionTransportManager } from "../src/remote/companion-manager.js";
 import {
   E2EE_BOX_AAD,
   encodeHandshakeTranscript,
+  loadOrCreateHostIdentity,
   openRouteHint,
 } from "../src/remote/e2ee-crypto.js";
+import { E2eeCompanionGateway } from "../src/remote/e2ee-gateway.js";
+import { MdnsAdvertiser } from "../src/remote/mdns.js";
 import { DevicePairingService } from "../src/remote/pairing.js";
 import {
   PushNotificationDispatcher,
   type PushRelayPayload,
 } from "../src/remote/push-dispatcher.js";
+import { TailscaleService } from "../src/remote/tailscale.js";
+import { CaffeinateService } from "../src/runtime/caffeinate.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
 import { DesktopNotificationHub } from "../src/runtime/control-socket.js";
 import { DaemonLifecycle } from "../src/runtime/daemon-lifecycle.js";
 import type { ChildProcessSpawner, ManagedChildProcess } from "../src/runtime/managed-child.js";
 import { startAnyProjectsServer } from "../src/server.js";
+import { WsGateway } from "../src/ws/gateway.js";
 
 const tempDirs: string[] = [];
 
@@ -61,7 +71,16 @@ class MockSpawnChild extends EventEmitter implements ManagedChildProcess {
 function createSilentSpawner(calls: Array<{ command: string; args: readonly string[] }>) {
   const spawner: ChildProcessSpawner = (command, args) => {
     calls.push({ command, args });
-    return new MockSpawnChild();
+    const child = new MockSpawnChild();
+    if (command === "/usr/bin/dns-sd") {
+      queueMicrotask(() => {
+        child.stdout.emit(
+          "data",
+          Buffer.from("12:00:00.000 Got a reply for service: Name now registered and active\n"),
+        );
+      });
+    }
+    return child;
   };
   return spawner;
 }
@@ -210,6 +229,7 @@ describe("Phase 6 PushNotificationDispatcher, DaemonLifecycle notifications, and
         throw new Error("Expected both push payloads and encryptedRoutesHint");
       }
 
+      expect(iosPayload.hostId).toBe("01ARZ3NDEKTSV4RRFFQ69G5FAV");
       expect(iosPayload.privacyMode).toBe("summary");
       expect(iosPayload.title).toContain("spawn_worker");
       expect(iosPayload.permissionId).toBe("perm-1");
@@ -220,6 +240,7 @@ describe("Phase 6 PushNotificationDispatcher, DaemonLifecycle notifications, and
         ),
       ).toEqual({ hostId: "01ARZ3NDEKTSV4RRFFQ69G5FAV", routes });
 
+      expect(androidPayload.hostId).toBe("01ARZ3NDEKTSV4RRFFQ69G5FAV");
       expect(androidPayload.privacyMode).toBe("redacted");
       expect(androidPayload.title).toBe("Approval required");
       expect(androidPayload.projectId).toBeNull();
@@ -400,10 +421,12 @@ describe("Phase 6 PushNotificationDispatcher, DaemonLifecycle notifications, and
       dataDir: dir,
       port: 0,
       e2eeLanPort: 0,
+      e2eeTunnelPort: 0,
       enableControlSocket: false,
       scanThreadMarkersOnStartup: false,
       hostName: "Workstation Mac",
       cloudflaredSpawner: spawner,
+      cloudflaredFetch: async () => ({ ok: true, status: 200 }),
       mdnsSpawner: spawner,
       caffeinateSpawner: spawner,
       pushRelayUrl: "https://relay.example.com",
@@ -441,7 +464,7 @@ describe("Phase 6 PushNotificationDispatcher, DaemonLifecycle notifications, and
       });
 
       const frames: ServerFrame[] = [];
-      for (let i = 0; i < 4; i += 1) {
+      for (let i = 0; i < 12; i += 1) {
         const f = await localClient.nextFrame();
         frames.push(f);
         if (f.t === "command.ack" && f.commandId === "cmd-cfg-1") {
@@ -449,11 +472,9 @@ describe("Phase 6 PushNotificationDispatcher, DaemonLifecycle notifications, and
         }
       }
       expect(frames.some((f) => f.t === "command.ack" && f.commandId === "cmd-cfg-1")).toBe(true);
-      expect(
-        spawnedCalls.some((c) => c.command === "cloudflared") &&
-          spawnedCalls.some((c) => c.command === "/usr/bin/caffeinate"),
-      ).toBe(true);
+      expect(spawnedCalls.some((c) => c.command === "cloudflared")).toBe(true);
       if (process.platform === "darwin") {
+        expect(spawnedCalls.some((c) => c.command === "/usr/bin/caffeinate")).toBe(true);
         expect(spawnedCalls.some((c) => c.command === "/usr/bin/dns-sd")).toBe(true);
       }
 
@@ -596,17 +617,23 @@ describe("Phase 6 PushNotificationDispatcher, DaemonLifecycle notifications, and
         mWs.send(JSON.stringify({ t: "e2ee.box", seq, iv: toB64(iv), ct: toB64(ct) }));
       };
       const recvBox = async (): Promise<unknown> => {
-        const box = (await nextM()) as E2eeBoxFrame;
-        const pt = await subtle.decrypt(
-          {
-            name: "AES-GCM",
-            iv: fromB64(box.iv),
-            additionalData: new TextEncoder().encode(E2EE_BOX_AAD),
-          },
-          s2c,
-          fromB64(box.ct),
-        );
-        return JSON.parse(new TextDecoder().decode(pt));
+        for (;;) {
+          const box = (await nextM()) as E2eeBoxFrame;
+          const pt = await subtle.decrypt(
+            {
+              name: "AES-GCM",
+              iv: fromB64(box.iv),
+              additionalData: new TextEncoder().encode(E2EE_BOX_AAD),
+            },
+            s2c,
+            fromB64(box.ct),
+          );
+          const msg = JSON.parse(new TextDecoder().decode(pt)) as { readonly t?: string };
+          if (msg.t === "system") {
+            continue;
+          }
+          return msg;
+        }
       };
 
       const devPair = await subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, [
@@ -639,10 +666,25 @@ describe("Phase 6 PushNotificationDispatcher, DaemonLifecycle notifications, and
       expect(regAck).toMatchObject({ t: "command.ack", commandId: "cmd-reg-push", ok: true });
       expect(server.mainDb.listPushSubscriptionsForDevice(authOk.deviceId)).toHaveLength(1);
 
-      // Foreground=true suppresses push delivery
+      // SSRF check: unapproved relayUrl rejected cleanly on RegisterPushSubscription
+      await sendBox({
+        t: "command",
+        commandId: "cmd-reg-ssrf",
+        payload: {
+          type: "RegisterPushSubscription",
+          platform: "ios",
+          pushToken: "apns-ssrf",
+          relayUrl: "http://169.254.169.254/latest/meta-data",
+        },
+      });
+      const ssrfErr = (await recvBox()) as ServerFrame;
+      expect(ssrfErr).toMatchObject({ t: "command.error", commandId: "cmd-reg-ssrf" });
+
+      // Foreground=true suppresses push delivery (deadline poll instead of fixed sleep)
       await sendBox({ t: "clientPresence", foreground: true });
-      await new Promise((r) => setTimeout(r, 20));
-      expect(server.wsGateway.isDeviceForeground(authOk.deviceId)).toBe(true);
+      await vi.waitFor(() => {
+        expect(server.wsGateway.isDeviceForeground(authOk.deviceId)).toBe(true);
+      });
       server.notificationHub.publish({
         kind: "worker_finished",
         projectId: "proj-1",
@@ -654,8 +696,9 @@ describe("Phase 6 PushNotificationDispatcher, DaemonLifecycle notifications, and
 
       // Foreground=false delivers push notification
       await sendBox({ t: "clientPresence", foreground: false });
-      await new Promise((r) => setTimeout(r, 20));
-      expect(server.wsGateway.isDeviceForeground(authOk.deviceId)).toBe(false);
+      await vi.waitFor(() => {
+        expect(server.wsGateway.isDeviceForeground(authOk.deviceId)).toBe(false);
+      });
       server.notificationHub.publish({
         kind: "worker_finished",
         projectId: "proj-1",
@@ -665,6 +708,7 @@ describe("Phase 6 PushNotificationDispatcher, DaemonLifecycle notifications, and
       await server.pushDispatcher.flush();
       expect(deliveredPush).toHaveLength(1);
       expect(deliveredPush[0]?.pushToken).toBe("apns-live-1");
+      expect(deliveredPush[0]?.hostId).toBe(server.hostIdentity.hostId);
 
       // Unregister deletes row for authenticated device
       await sendBox({
@@ -681,5 +725,261 @@ describe("Phase 6 PushNotificationDispatcher, DaemonLifecycle notifications, and
       localClient.ws.close();
       await server.shutdown();
     }
+  });
+
+  it("re-validates queued push jobs on retry (revocation, redacted switch), retries 429 Retry-After, unblocks flush() on close(), survives LAN EADDRINUSE, and clears stale foreground via heartbeat", async () => {
+    const dir = await makeTempDir();
+    const mainDb = new MainDb(":memory:");
+    const eventSink = new EventSink(mainDb);
+    const commandQueue = new CommandQueue({ mainDb, eventSink });
+    const pairing = new DevicePairingService({ store: mainDb });
+    const hub = new DesktopNotificationHub();
+
+    const makeDevPub = async () =>
+      Buffer.from(
+        await globalThis.crypto.subtle.exportKey(
+          "spki",
+          (
+            await globalThis.crypto.subtle.generateKey(
+              { name: "ECDSA", namedCurve: "P-256" },
+              true,
+              ["sign"],
+            )
+          ).publicKey,
+        ),
+      ).toString("base64url");
+
+    const dRevoke = pairing.registerE2eeDevice({
+      deviceName: "RevokeQueued",
+      scope: "supervisor",
+      publicKeySpkiBase64Url: await makeDevPub(),
+    });
+    const dRedact = pairing.registerE2eeDevice({
+      deviceName: "SwitchToRedacted",
+      scope: "supervisor",
+      publicKeySpkiBase64Url: await makeDevPub(),
+    });
+
+    mainDb.upsertPushSubscription({
+      deviceId: dRevoke.device.id,
+      platform: "ios",
+      pushToken: "tok-revoke",
+      privacyMode: "summary",
+      filter: DEFAULT_PUSH_SUBSCRIPTION_FILTER,
+      updatedAt: 100,
+    });
+    mainDb.upsertPushSubscription({
+      deviceId: dRedact.device.id,
+      platform: "ios",
+      pushToken: "tok-redact",
+      privacyMode: "summary",
+      filter: DEFAULT_PUSH_SUBSCRIPTION_FILTER,
+      updatedAt: 100,
+    });
+
+    // Block in-flight on job 1? Better: return 429 on first attempt for dRevoke, mutate DB during retry wait!
+    let calls = 0;
+    const delivered: PushRelayPayload[] = [];
+    let releaseFirst429!: () => void;
+    const first429Started = new Promise<void>((r) => {
+      releaseFirst429 = r;
+    });
+    const dispatcher = new PushNotificationDispatcher({
+      hostId: "host-reval",
+      notificationHub: hub,
+      listActiveSubscriptions: (nowMs) => mainDb.listActivePushSubscriptions(nowMs),
+      deleteSubscription: (id, tok) => mainDb.deletePushSubscription(id, tok),
+      isDeviceForeground: () => false,
+      getActiveRoutes: () => [],
+      relayUrl: "https://relay.example.com",
+      retryDelayMs: 5,
+      maxRetries: 1,
+      fetchFn: async (_url, init) => {
+        calls += 1;
+        const payload = JSON.parse(String(init?.body)) as PushRelayPayload;
+        if (calls === 1) {
+          // While queued dRedact waits behind dRevoke's 429 backoff:
+          // 1) revoke dRevoke so its retry must NOT send!
+          // 2) switch dRedact to redacted so its retry sends redacted, NOT stale summary!
+          pairing.revokeDevice(dRevoke.device.id);
+          mainDb.upsertPushSubscription({
+            deviceId: dRedact.device.id,
+            platform: "ios",
+            pushToken: "tok-redact",
+            privacyMode: "redacted",
+            filter: DEFAULT_PUSH_SUBSCRIPTION_FILTER,
+            updatedAt: 200,
+          });
+          releaseFirst429();
+          return {
+            ok: false,
+            status: 429,
+            headers: new Headers({ "retry-after": "0" }),
+            json: async () => ({ error: "rate_limited" }),
+          };
+        }
+        delivered.push(payload);
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      },
+    });
+
+    hub.publish({
+      kind: "worker_finished",
+      projectId: "proj-1",
+      title: "Secret Title",
+      body: "Secret Body",
+    });
+    await first429Started;
+    await dispatcher.flush();
+
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]?.pushToken).toBe("tok-redact");
+    expect(delivered[0]?.privacyMode).toBe("redacted");
+    expect(delivered[0]?.title).toBe("Worker update");
+    expect(delivered[0]?.hostId).toBe("host-reval");
+    dispatcher.close();
+
+    // close() during long backoff resolves pending flush() immediately
+    const hangDispatcher = new PushNotificationDispatcher({
+      hostId: "host-close",
+      notificationHub: hub,
+      listActiveSubscriptions: () => [
+        {
+          deviceId: dRedact.device.id,
+          platform: "ios",
+          pushToken: "tok-redact",
+          privacyMode: "redacted",
+          filter: DEFAULT_PUSH_SUBSCRIPTION_FILTER,
+          appVersion: null,
+          relayUrl: null,
+          updatedAt: 300,
+          routeHintKeyHex: null,
+        },
+      ],
+      deleteSubscription: () => undefined,
+      isDeviceForeground: () => false,
+      getActiveRoutes: () => [],
+      relayUrl: "https://relay.example.com",
+      retryDelayMs: 60_000,
+      maxRetries: 2,
+      fetchFn: async () => ({
+        ok: false,
+        status: 503,
+        json: async () => ({ error: "unavailable" }),
+      }),
+    });
+    hub.publish({
+      kind: "worker_finished",
+      projectId: "proj-1",
+      title: "T",
+      body: "B",
+    });
+    const flushP = hangDispatcher.flush();
+    await new Promise((r) => setTimeout(r, 15));
+    hangDispatcher.close();
+    await flushP;
+
+    // CompanionTransportManager survives EADDRINUSE on LAN bind during initialize(), and rejects configure() after close()
+    const occupier = createServer();
+    await new Promise<void>((resolve) => occupier.listen(0, "127.0.0.1", resolve));
+    const occupiedPort = (occupier.address() as AddressInfo).port;
+    const hostIdentity = await loadOrCreateHostIdentity(dir);
+    mainDb.saveCompanionSettings({
+      lanEnabled: true,
+      tailscaleEnabled: false,
+      cloudflaredEnabled: false,
+      cloudflaredMode: { kind: "quick" },
+      sleepPolicy: "ac_only",
+      updatedAt: 1,
+    });
+    const wsGateway = new WsGateway({
+      epoch: "epoch-hb",
+      mainDb,
+      commandQueue,
+      port: 0,
+      remoteAuthenticator: {
+        authenticate: () => null,
+        isDeviceActive: () => true,
+      },
+      remoteHeartbeatIntervalMs: 30,
+    });
+    const e2eeGw = new E2eeCompanionGateway({
+      hostIdentity,
+      getHostName: () => "Busy Mac",
+      getActiveRoutes: () => [],
+      devicePairing: pairing,
+      attachClient: (ws, ctx) => wsGateway.attachExternalAuthenticatedClient(ws, ctx),
+      lanHost: "127.0.0.1",
+      defaultLanPort: occupiedPort,
+      tunnelPort: 0,
+    });
+    const cfSvc = new CloudflaredService({ spawner: createSilentSpawner([]) });
+    const mdnsSvc = new MdnsAdvertiser({ platform: "linux" });
+    const caffSvc = new CaffeinateService({ platform: "linux" });
+    const tsSvc = new TailscaleService({
+      runner: async () => ({ stdout: "{}", stderr: "", exitCode: 0 }),
+    });
+    const manager = new CompanionTransportManager({
+      mainDb,
+      hostIdentity,
+      hostName: "Busy Mac",
+      e2eeGateway: e2eeGw,
+      cloudflared: cfSvc,
+      mdns: mdnsSvc,
+      tailscale: tsSvc,
+      caffeinate: caffSvc,
+      getCachedTailscaleStatus: () => null,
+      setCachedTailscaleStatus: () => undefined,
+      getActiveTurnCount: () => 0,
+      lanPort: occupiedPort,
+      tunnelPort: 0,
+    });
+    const initStatus = await manager.initialize();
+    expect(initStatus.lanPort).toBeNull();
+    expect(initStatus.lanError).toBeTruthy();
+    await manager.close();
+    await expect(manager.configure({ lanEnabled: false })).rejects.toThrow(/closed/);
+    await new Promise<void>((resolve) => occupier.close(() => resolve()));
+
+    // WsGateway ping/pong heartbeat terminates unresponsive remote socket and clears foreground: true
+    await wsGateway.start();
+    const silentRemote = new EventEmitter() as unknown as WebSocket & {
+      readyState: number;
+      terminated: boolean;
+      ping: () => void;
+      terminate: () => void;
+      send: () => void;
+      close: () => void;
+    };
+    silentRemote.readyState = WebSocket.OPEN;
+    silentRemote.terminated = false;
+    silentRemote.send = () => undefined;
+    silentRemote.close = () => undefined;
+    silentRemote.ping = () => {
+      // Unresponsive: intentionally emit NO pong!
+    };
+    silentRemote.terminate = () => {
+      silentRemote.terminated = true;
+      silentRemote.readyState = WebSocket.CLOSED;
+      (silentRemote as unknown as EventEmitter).emit("close", 1006, Buffer.alloc(0));
+    };
+    wsGateway.attachExternalAuthenticatedClient(silentRemote, {
+      mode: "remote",
+      scope: "supervisor",
+      deviceId: dRedact.device.id,
+      deviceName: "Silent Phone",
+    });
+    (silentRemote as unknown as EventEmitter).emit(
+      "message",
+      Buffer.from(JSON.stringify({ t: "clientPresence", foreground: true })),
+    );
+    expect(wsGateway.isDeviceForeground(dRedact.device.id)).toBe(true);
+    await vi.waitFor(() => {
+      expect(silentRemote.terminated).toBe(true);
+      expect(wsGateway.isDeviceForeground(dRedact.device.id)).toBe(false);
+    });
+
+    await wsGateway.close();
+    mainDb.close();
   });
 });

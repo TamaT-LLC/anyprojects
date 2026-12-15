@@ -1,6 +1,9 @@
 import { request as httpRequest } from "node:http";
+import { createServer as createHttp2Server } from "node:http2";
+import type { AddressInfo } from "node:net";
 import { describe, expect, it, vi } from "vitest";
 import workerDefault, {
+  createApnsClient,
   createPushRelayHandler,
   hashRateLimitKey,
   signApnsJwt,
@@ -126,6 +129,7 @@ describe("@anyprojects/push-relay", () => {
         method: "POST",
         headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.10" },
         body: JSON.stringify({
+          hostId: "host_1",
           platform: "ios",
           pushToken: "ios-device-token-1",
           kind: "permission_requested",
@@ -158,6 +162,7 @@ describe("@anyprojects/push-relay", () => {
         "interruption-level": "time-sensitive",
         category: "TRUSTED_PERMISSION",
       },
+      hostId: "host_1",
       kind: "permission_requested",
       privacyMode: "summary",
       projectId: "proj_1",
@@ -185,6 +190,7 @@ describe("@anyprojects/push-relay", () => {
         method: "POST",
         headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.10" },
         body: JSON.stringify({
+          hostId: "host_2",
           platform: "ios",
           pushToken: "ios-device-token-1",
           kind: "untrusted_approval",
@@ -203,6 +209,7 @@ describe("@anyprojects/push-relay", () => {
     const secondAps = second?.body.aps as Record<string, unknown> | undefined;
     expect(secondAps?.["interruption-level"]).toBe("time-sensitive");
     expect(secondAps?.category).toBeUndefined();
+    expect(second?.body.hostId).toBe("host_2");
     expect(second?.body.encryptedRoutesHint).toBe("opaque-hint-string");
     expect(first?.headers.get("authorization")).toBe(second?.headers.get("authorization"));
 
@@ -212,6 +219,7 @@ describe("@anyprojects/push-relay", () => {
         method: "POST",
         headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.10" },
         body: JSON.stringify({
+          hostId: "host_1",
           platform: "ios",
           pushToken: "ios-device-token-1",
           kind: "quota_failover",
@@ -233,6 +241,7 @@ describe("@anyprojects/push-relay", () => {
         method: "POST",
         headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.10" },
         body: JSON.stringify({
+          hostId: "host_1",
           platform: "ios",
           pushToken: "ios-device-token-1",
           kind: "worker_finished",
@@ -275,6 +284,7 @@ describe("@anyprojects/push-relay", () => {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
+          hostId: "host_1",
           platform: "ios",
           pushToken: "bad-token",
           kind: "worker_finished",
@@ -347,6 +357,7 @@ describe("@anyprojects/push-relay", () => {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
+          hostId: "host_a",
           platform: "android",
           pushToken: "fcm-tok-1",
           kind: "untrusted_approval",
@@ -373,6 +384,7 @@ describe("@anyprojects/push-relay", () => {
     );
     expect(sentFcmBodies[0]?.auth).toBe("Bearer mock-fcm-access-token");
     expect(m1.android).toEqual({ priority: "HIGH" });
+    expect((m1.data as Record<string, string>).hostId).toBe("host_a");
     expect((m1.data as Record<string, string>).actionCategory).toBeUndefined();
     expect((m1.data as Record<string, string>).encryptedRoutesHint).toBe(
       JSON.stringify({ iv: "abc", ct: "def" }),
@@ -384,6 +396,7 @@ describe("@anyprojects/push-relay", () => {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
+          hostId: "host_a",
           platform: "android",
           pushToken: "fcm-tok-1",
           kind: "permission_requested",
@@ -405,6 +418,7 @@ describe("@anyprojects/push-relay", () => {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
+          hostId: "host_a",
           platform: "android",
           pushToken: "fcm-tok-1",
           kind: "worker_finished",
@@ -425,6 +439,7 @@ describe("@anyprojects/push-relay", () => {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
+          hostId: "host_a",
           platform: "android",
           pushToken: "fcm-dead-tok",
           kind: "worker_finished",
@@ -470,6 +485,7 @@ describe("@anyprojects/push-relay", () => {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
+          hostId: "host_sa",
           platform: "android",
           pushToken: "fcm-sa-tok",
           kind: "reminder_triggered",
@@ -534,6 +550,7 @@ describe("@anyprojects/push-relay", () => {
           method: "POST",
           headers: { "content-type": "application/json", "x-forwarded-for": ip },
           body: JSON.stringify({
+            hostId: "host_rl",
             platform: "android",
             pushToken: "shared-target-token",
             kind: "worker_finished",
@@ -594,6 +611,7 @@ describe("@anyprojects/push-relay", () => {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
+            hostId: "host_val",
             platform: "windows",
             pushToken: "tok",
             kind: "worker_finished",
@@ -614,6 +632,7 @@ describe("@anyprojects/push-relay", () => {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
+            hostId: "host_val",
             platform: "ios",
             pushToken: "ios-tok",
             kind: "worker_finished",
@@ -631,6 +650,7 @@ describe("@anyprojects/push-relay", () => {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
+            hostId: "host_val",
             platform: "android",
             pushToken: "android-tok",
             kind: "worker_finished",
@@ -691,6 +711,7 @@ describe("@anyprojects/push-relay", () => {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
+          hostId: "host_node",
           platform: "android",
           pushToken: "node-device-tok",
           kind: "worker_finished",
@@ -782,6 +803,142 @@ describe("@anyprojects/push-relay", () => {
       expect(upstreamFetch).not.toHaveBeenCalled();
     } finally {
       await instance.close();
+    }
+  });
+
+  it("rejects missing hostId, enforces Worker stream size limit, preserves existing bucket under eviction pressure, ignores spoofed IPs by default, and uses node:http2 for APNs", async () => {
+    // 1. Missing hostId rejected with 400
+    const handler = createPushRelayHandler({
+      maxBodyBytes: 256,
+      fetch: async () => new Response(null, { status: 200 }),
+      fcm: { projectId: "p", getAccessToken: async () => "t" },
+    });
+    const noHostRes = await handler(
+      new Request("https://relay.example/v1/push", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          platform: "android",
+          pushToken: "tok",
+          kind: "worker_finished",
+          privacyMode: "summary",
+          title: "t",
+          body: "b",
+          projectId: null,
+        }),
+      }),
+    );
+    expect(noHostRes.status).toBe(400);
+
+    // 2. Worker Fetch streaming body limit without Content-Length cancels reader early
+    let pulls = 0;
+    const hugeStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls += 1;
+        controller.enqueue(new Uint8Array(128).fill(65));
+      },
+    });
+    const streamRes = await handler(
+      new Request("https://relay.example/v1/push", {
+        method: "POST",
+        body: hugeStream,
+        duplex: "half",
+      } as RequestInit),
+    );
+    expect(streamRes.status).toBe(413);
+    expect(pulls).toBeLessThan(10);
+
+    // 3. Rate limiter keeps exhausted existing bucket even when map is at capacity
+    const limiter = new TokenBucketRateLimiter({
+      capacity: 2,
+      refillRatePerSecond: 1,
+      maxBuckets: 2,
+      now: () => 5_000,
+    });
+    expect(limiter.consume("A").allowed).toBe(true);
+    expect(limiter.consume("A").allowed).toBe(true);
+    expect(limiter.consume("B").allowed).toBe(true);
+    // "A" is oldest in map of size 2, but already exists -> must NOT be pruned & reset!
+    expect(limiter.consume("A").allowed).toBe(false);
+
+    // 4. Direct Node server ignores spoofed cf-connecting-ip / x-forwarded-for by default
+    const directServer = await startPushRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      config: {
+        rateLimit: {
+          ip: { capacity: 1, refillRatePerSecond: 0.01 },
+          token: { capacity: 100, refillRatePerSecond: 10 },
+        },
+        fetch: async () => new Response(JSON.stringify({ name: "ok" }), { status: 200 }),
+        fcm: { projectId: "p", getAccessToken: async () => "t" },
+      },
+    });
+    try {
+      const sendSpoofed = (ip: string) =>
+        fetch(`http://127.0.0.1:${directServer.port}/v1/push`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "cf-connecting-ip": ip,
+            "x-forwarded-for": ip,
+          },
+          body: JSON.stringify({
+            hostId: "host_1",
+            platform: "android",
+            pushToken: `tok-${ip}`,
+            kind: "worker_finished",
+            privacyMode: "summary",
+            title: "t",
+            body: "b",
+            projectId: null,
+          }),
+        });
+      expect((await sendSpoofed("203.0.113.1")).status).toBe(200);
+      expect((await sendSpoofed("203.0.113.2")).status).toBe(429);
+    } finally {
+      await directServer.close();
+    }
+
+    // 5. Default Node APNs transport uses node:http2
+    const { privateKeyPem } = await generateTestP256PemPair();
+    const h2Server = createHttp2Server((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<
+          string,
+          unknown
+        >;
+        expect(parsed.hostId).toBe("host_h2");
+        expect(req.headers["apns-topic"]).toBe("com.tamat.anyprojects.mobile");
+        res.writeHead(200, { "apns-id": "h2-apns-id-1" });
+        res.end();
+      });
+    });
+    await new Promise<void>((resolve) => h2Server.listen(0, "127.0.0.1", resolve));
+    const h2Port = (h2Server.address() as AddressInfo).port;
+    try {
+      const apnsClient = createApnsClient({
+        teamId: "TEAM1",
+        keyId: "KEY1",
+        bundleId: "com.tamat.anyprojects.mobile",
+        privateKeyPem,
+        endpointBaseUrl: `http://127.0.0.1:${h2Port}`,
+      });
+      const result = await apnsClient.send({
+        hostId: "host_h2",
+        platform: "ios",
+        pushToken: "tok_h2",
+        kind: "worker_finished",
+        privacyMode: "redacted",
+        title: "Worker update",
+        body: "Open AnyProjects to view details",
+        projectId: null,
+      });
+      expect(result).toEqual({ ok: true, status: "sent", apnsId: "h2-apns-id-1" });
+    } finally {
+      await new Promise<void>((resolve) => h2Server.close(() => resolve()));
     }
   });
 });

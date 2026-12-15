@@ -14,6 +14,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import { EventSink } from "../src/db/event-sink.js";
 import { MainDb } from "../src/db/main-db.js";
+import { wirePhase5GatewayAndLifecycle } from "../src/phase5-wiring.js";
 import {
   E2EE_BOX_AAD,
   encodeHandshakeTranscript,
@@ -21,7 +22,12 @@ import {
 } from "../src/remote/e2ee-crypto.js";
 import { E2eeCompanionGateway } from "../src/remote/e2ee-gateway.js";
 import { DevicePairingService } from "../src/remote/pairing.js";
+import { TailscaleService } from "../src/remote/tailscale.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
+import { ControlSocketServer, DesktopNotificationHub } from "../src/runtime/control-socket.js";
+import { DaemonLifecycle } from "../src/runtime/daemon-lifecycle.js";
+import { InboxScheduler } from "../src/runtime/inbox-scheduler.js";
+import { SubscriptionRunner } from "../src/subscriptions/runner.js";
 import { WsGateway } from "../src/ws/gateway.js";
 import { classifyConnection } from "../src/ws/remote-auth.js";
 
@@ -409,10 +415,404 @@ describe("Phase 6 E2EE Gateway security, separation, and remote-auth ?client=mob
       expect(sysFrame.t).toBe("system");
       expect(sysFrame.event.type).toBe("CompanionRoutesUpdated");
 
-      // Live revocation immediately closes E2EE virtual socket with 4403
+      // Live revocation via real Phase 5 RevokeDeviceToken wiring closes E2EE virtual socket with 4403
+      const inboxScheduler = new InboxScheduler({ mainDb, commandQueue });
+      const notifications = new DesktopNotificationHub();
+      const daemonLifecycle = new DaemonLifecycle({
+        commandQueue,
+        notifications,
+        version: "0.1.0",
+        startedAt: Date.now(),
+        getWsPort: () => wsGateway.port,
+        isSafeMode: () => false,
+        interruptActiveTurns: async () => 0,
+        onShutdownRequested: () => undefined,
+      });
+      const controlSocketServer = new ControlSocketServer({
+        controller: daemonLifecycle,
+        notifications,
+      });
+      const subscriptionRunner = new SubscriptionRunner({
+        listSubscriptions: () => [],
+        getSubscription: () => null,
+        recordTrigger: async () => undefined,
+        recordPollState: async () => undefined,
+        isSafeMode: () => false,
+        getDaemonPhase: () => daemonLifecycle.getPhase(),
+      });
+      const tailscale = new TailscaleService({
+        runner: async () => ({ stdout: "{}", stderr: "", exitCode: 0 }),
+      });
+      const unwire = wirePhase5GatewayAndLifecycle({
+        mainDb,
+        commandQueue,
+        wsGateway,
+        inboxScheduler,
+        devicePairing,
+        tailscale,
+        daemonLifecycle,
+        controlSocketServer,
+        subscriptionRunner,
+        getCachedTailscaleStatus: () => null,
+        setCachedTailscaleStatus: () => undefined,
+      });
+
       const closeP = new Promise<number>((resolve) => ws.once("close", (code) => resolve(code)));
-      wsGateway.disconnectDevice(ok.deviceId);
+      const localRevokeWs = new WebSocket(`ws://127.0.0.1:${wsGateway.port}/ws`, {
+        headers: { origin: `http://127.0.0.1:${wsGateway.port}` },
+      });
+      await new Promise<void>((resolve) => localRevokeWs.once("open", () => resolve()));
+      localRevokeWs.send(
+        JSON.stringify({
+          t: "command",
+          commandId: "cmd-revoke-entry",
+          payload: { type: "RevokeDeviceToken", deviceId: ok.deviceId },
+        }),
+      );
       expect(await closeP).toBe(4403);
+      expect(mainDb.getDeviceToken(ok.deviceId)?.revokedAt).not.toBeNull();
+      localRevokeWs.close();
+      unwire();
+      await subscriptionRunner.stop();
+      daemonLifecycle.close();
+      inboxScheduler.close();
+    } finally {
+      await e2eeGateway.close();
+      await wsGateway.close();
+      mainDb.close();
+    }
+  });
+
+  it("handles malformed upgrade URL with 400, closes disabled listener sockets without stalling or dropping other listeners, preserves tickets on DB failure, and avoids 4403 on resume DB errors", async () => {
+    const dir = await makeTempDir();
+    const hostIdentity = await loadOrCreateHostIdentity(dir);
+    const mainDb = new MainDb(":memory:");
+    const eventSink = new EventSink(mainDb);
+    const commandQueue = new CommandQueue({ mainDb, eventSink });
+    const devicePairing = new DevicePairingService({ store: mainDb });
+    const wsGateway = new WsGateway({ epoch: "epoch-edge", mainDb, commandQueue });
+
+    const e2eeGateway = new E2eeCompanionGateway({
+      hostIdentity,
+      getHostName: () => "Edge Mac",
+      getActiveRoutes: () => [],
+      devicePairing,
+      attachClient: (ws, ctx) => wsGateway.attachExternalAuthenticatedClient(ws, ctx),
+      lanHost: "127.0.0.1",
+      defaultLanPort: 0,
+    });
+    await e2eeGateway.reconfigure({ lanEnabled: true, tunnelListenerEnabled: true, lanPort: 0 });
+    const lanPort = e2eeGateway.getLanPort();
+    const tunnelPort = e2eeGateway.getTunnelPort();
+    if (lanPort === null || tunnelPort === null) {
+      throw new Error("Expected both listeners");
+    }
+
+    try {
+      // 1. Out-of-range port in absolute-form request-target returns 400 without crashing server
+      const badUpgradeStatus = await new Promise<number>((resolve, reject) => {
+        const req = httpRequest(
+          {
+            host: "127.0.0.1",
+            port: lanPort,
+            path: "http://localhost:99999/ws",
+            method: "GET",
+            headers: {
+              Connection: "Upgrade",
+              Upgrade: "websocket",
+              "Sec-WebSocket-Version": "13",
+              "Sec-WebSocket-Key": Buffer.from("0123456789abcdef").toString("base64"),
+            },
+          },
+          (res) => resolve(res.statusCode ?? 0),
+        );
+        req.on("upgrade", (_res, socket) => {
+          socket.destroy();
+          reject(new Error("Should not upgrade malformed URL"));
+        });
+        req.on("error", reject);
+        req.end();
+      });
+      expect(badUpgradeStatus).toBe(400);
+
+      // 2. Disabling LAN terminates active LAN sockets immediately while preserving tunnel sockets
+      const lanWs = new WebSocket(`ws://127.0.0.1:${lanPort}/ws`);
+      const tunnelWs = new WebSocket(`ws://127.0.0.1:${tunnelPort}/ws`);
+      await Promise.all([
+        new Promise<void>((resolve) => lanWs.once("open", () => resolve())),
+        new Promise<void>((resolve) => tunnelWs.once("open", () => resolve())),
+      ]);
+      const lanClosedP = new Promise<void>((resolve) => lanWs.once("close", () => resolve()));
+      await e2eeGateway.reconfigure({ lanEnabled: false, tunnelListenerEnabled: true });
+      await lanClosedP;
+      expect(tunnelWs.readyState).toBe(WebSocket.OPEN);
+      tunnelWs.close();
+
+      // 3. DB error during e2ee.auth.pair does not consume the ticket, and DB error on resume does not return 4403
+      const origInsert = devicePairing["store"].insertDeviceToken;
+      let failNextInsert = true;
+      (devicePairing["store"] as { insertDeviceToken: typeof origInsert }).insertDeviceToken = (
+        row,
+      ) => {
+        if (failNextInsert) {
+          failNextInsert = false;
+          throw new Error("SQLITE_BUSY");
+        }
+        return origInsert.call(mainDb, row);
+      };
+      const ticket = devicePairing.issuePairingTicket({
+        hostId: hostIdentity.hostId,
+        hostName: "Edge Mac",
+        hostPubKey: hostIdentity.hostPublicKeyBase64Url,
+        routes: [],
+      });
+      const devPair = await globalThis.crypto.subtle.generateKey(
+        { name: "ECDSA", namedCurve: "P-256" },
+        false,
+        ["sign"],
+      );
+      const devPub = toB64Url(
+        new Uint8Array(await globalThis.crypto.subtle.exportKey("spki", devPair.publicKey)),
+      );
+
+      const pairAttempt = async (): Promise<{ code: number; deviceId?: string }> => {
+        const ws = new WebSocket(`ws://127.0.0.1:${tunnelPort}/ws`);
+        await new Promise<void>((resolve) => ws.once("open", () => resolve()));
+        const msgs: unknown[] = [];
+        const waiters: Array<(v: unknown) => void> = [];
+        ws.on("message", (raw) => {
+          const parsed: unknown = JSON.parse(String(raw));
+          const w = waiters.shift();
+          if (w) w(parsed);
+          else msgs.push(parsed);
+        });
+        const nextMsg = () =>
+          msgs.length > 0
+            ? Promise.resolve(msgs.shift())
+            : new Promise<unknown>((resolve) => waiters.push(resolve));
+        const closedP = new Promise<number>((resolve) => ws.once("close", (code) => resolve(code)));
+        const ecdh = await globalThis.crypto.subtle.generateKey(
+          { name: "ECDH", namedCurve: "P-256" },
+          true,
+          ["deriveBits"],
+        );
+        const cNonce = toB64Url(globalThis.crypto.getRandomValues(new Uint8Array(32)));
+        const cEph = toB64Url(
+          new Uint8Array(await globalThis.crypto.subtle.exportKey("raw", ecdh.publicKey)),
+        );
+        ws.send(
+          JSON.stringify({
+            t: "e2ee.clientHello",
+            protocol: COMPANION_E2EE_PROTOCOL,
+            clientNonce: cNonce,
+            clientEphPubKey: cEph,
+          }),
+        );
+        const sHello = (await nextMsg()) as E2eeServerHelloFrame;
+        const transcript = encodeHandshakeTranscript({
+          protocol: COMPANION_E2EE_PROTOCOL,
+          clientNonce: cNonce,
+          serverNonce: sHello.serverNonce,
+          clientEphPubKey: cEph,
+          serverEphPubKey: sHello.serverEphPubKey,
+        });
+        const sEph = await globalThis.crypto.subtle.importKey(
+          "raw",
+          fromB64Url(sHello.serverEphPubKey),
+          { name: "ECDH", namedCurve: "P-256" },
+          false,
+          [],
+        );
+        const shared = await globalThis.crypto.subtle.deriveBits(
+          { name: "ECDH", public: sEph },
+          ecdh.privateKey,
+          256,
+        );
+        const salt = await globalThis.crypto.subtle.digest("SHA-256", toAb(transcript));
+        const base = await globalThis.crypto.subtle.importKey("raw", shared, "HKDF", false, [
+          "deriveBits",
+        ]);
+        const c2s = await globalThis.crypto.subtle.importKey(
+          "raw",
+          await globalThis.crypto.subtle.deriveBits(
+            {
+              name: "HKDF",
+              hash: "SHA-256",
+              salt,
+              info: new TextEncoder().encode("ap-e2ee-v1:c2s"),
+            },
+            base,
+            256,
+          ),
+          "AES-GCM",
+          false,
+          ["encrypt"],
+        );
+        const s2c = await globalThis.crypto.subtle.importKey(
+          "raw",
+          await globalThis.crypto.subtle.deriveBits(
+            {
+              name: "HKDF",
+              hash: "SHA-256",
+              salt,
+              info: new TextEncoder().encode("ap-e2ee-v1:s2c"),
+            },
+            base,
+            256,
+          ),
+          "AES-GCM",
+          false,
+          ["decrypt"],
+        );
+        const iv = buildIv(0);
+        const ct = new Uint8Array(
+          await globalThis.crypto.subtle.encrypt(
+            { name: "AES-GCM", iv, additionalData: new TextEncoder().encode(E2EE_BOX_AAD) },
+            c2s,
+            new TextEncoder().encode(
+              JSON.stringify({
+                t: "e2ee.auth.pair",
+                ticketId: ticket.ticketId,
+                ticketSecret: ticket.ticketSecret,
+                deviceName: "Retry Phone",
+                devicePubKey: devPub,
+              }),
+            ),
+          ),
+        );
+        ws.send(JSON.stringify({ t: "e2ee.box", seq: 0, iv: toB64Url(iv), ct: toB64Url(ct) }));
+        const outcome = await Promise.race([
+          nextMsg().then((m) => ({ type: "msg" as const, msg: m as E2eeBoxFrame })),
+          closedP.then((code) => ({ type: "close" as const, code })),
+        ]);
+        if (outcome.type === "close") {
+          return { code: outcome.code };
+        }
+        const pt = await globalThis.crypto.subtle.decrypt(
+          {
+            name: "AES-GCM",
+            iv: fromB64Url(outcome.msg.iv),
+            additionalData: new TextEncoder().encode(E2EE_BOX_AAD),
+          },
+          s2c,
+          fromB64Url(outcome.msg.ct),
+        );
+        const authOk = JSON.parse(new TextDecoder().decode(pt)) as E2eeServerAuthOkPayload;
+        ws.close();
+        return { code: 1000, deviceId: authOk.deviceId };
+      };
+
+      const failedFirst = await pairAttempt();
+      expect(failedFirst.code).toBe(1011);
+      // Ticket stayed unconsumed, so retrying succeeds cleanly!
+      const succeededRetry = await pairAttempt();
+      expect(succeededRetry.code).toBe(1000);
+      expect(succeededRetry.deviceId).toBeTruthy();
+
+      // Resume DB error on touchDevice closes with 1011 (NOT 4403 revoked)
+      const origTouch = mainDb.touchDeviceToken.bind(mainDb);
+      mainDb.touchDeviceToken = () => {
+        throw new Error("SQLITE_IOERR");
+      };
+      const rWs = new WebSocket(`ws://127.0.0.1:${tunnelPort}/ws`);
+      await new Promise<void>((resolve) => rWs.once("open", () => resolve()));
+      const rMsgs: unknown[] = [];
+      const rWaiters: Array<(v: unknown) => void> = [];
+      rWs.on("message", (raw) => {
+        const parsed: unknown = JSON.parse(String(raw));
+        const w = rWaiters.shift();
+        if (w) w(parsed);
+        else rMsgs.push(parsed);
+      });
+      const nextR = () =>
+        rMsgs.length > 0
+          ? Promise.resolve(rMsgs.shift())
+          : new Promise<unknown>((resolve) => rWaiters.push(resolve));
+      const rClosedP = new Promise<number>((resolve) => rWs.once("close", (code) => resolve(code)));
+      const rEcdh = await globalThis.crypto.subtle.generateKey(
+        { name: "ECDH", namedCurve: "P-256" },
+        true,
+        ["deriveBits"],
+      );
+      const rNonce = toB64Url(globalThis.crypto.getRandomValues(new Uint8Array(32)));
+      const rEph = toB64Url(
+        new Uint8Array(await globalThis.crypto.subtle.exportKey("raw", rEcdh.publicKey)),
+      );
+      rWs.send(
+        JSON.stringify({
+          t: "e2ee.clientHello",
+          protocol: COMPANION_E2EE_PROTOCOL,
+          clientNonce: rNonce,
+          clientEphPubKey: rEph,
+        }),
+      );
+      const rsHello = (await nextR()) as E2eeServerHelloFrame;
+      const rTranscript = encodeHandshakeTranscript({
+        protocol: COMPANION_E2EE_PROTOCOL,
+        clientNonce: rNonce,
+        serverNonce: rsHello.serverNonce,
+        clientEphPubKey: rEph,
+        serverEphPubKey: rsHello.serverEphPubKey,
+      });
+      const rsEph = await globalThis.crypto.subtle.importKey(
+        "raw",
+        fromB64Url(rsHello.serverEphPubKey),
+        { name: "ECDH", namedCurve: "P-256" },
+        false,
+        [],
+      );
+      const rShared = await globalThis.crypto.subtle.deriveBits(
+        { name: "ECDH", public: rsEph },
+        rEcdh.privateKey,
+        256,
+      );
+      const rSalt = await globalThis.crypto.subtle.digest("SHA-256", toAb(rTranscript));
+      const rBase = await globalThis.crypto.subtle.importKey("raw", rShared, "HKDF", false, [
+        "deriveBits",
+      ]);
+      const rc2s = await globalThis.crypto.subtle.importKey(
+        "raw",
+        await globalThis.crypto.subtle.deriveBits(
+          {
+            name: "HKDF",
+            hash: "SHA-256",
+            salt: rSalt,
+            info: new TextEncoder().encode("ap-e2ee-v1:c2s"),
+          },
+          rBase,
+          256,
+        ),
+        "AES-GCM",
+        false,
+        ["encrypt"],
+      );
+      const devSig = new Uint8Array(
+        await globalThis.crypto.subtle.sign(
+          { name: "ECDSA", hash: "SHA-256" },
+          devPair.privateKey,
+          toAb(rTranscript),
+        ),
+      );
+      const rIv = buildIv(0);
+      const rCt = new Uint8Array(
+        await globalThis.crypto.subtle.encrypt(
+          { name: "AES-GCM", iv: rIv, additionalData: new TextEncoder().encode(E2EE_BOX_AAD) },
+          rc2s,
+          new TextEncoder().encode(
+            JSON.stringify({
+              t: "e2ee.auth.resume",
+              deviceId: succeededRetry.deviceId,
+              hostId: hostIdentity.hostId,
+              clientNonce: rNonce,
+              serverNonce: rsHello.serverNonce,
+              signature: toB64Url(devSig),
+            }),
+          ),
+        ),
+      );
+      rWs.send(JSON.stringify({ t: "e2ee.box", seq: 0, iv: toB64Url(rIv), ct: toB64Url(rCt) }));
+      expect(await rClosedP).toBe(1011);
+      mainDb.touchDeviceToken = origTouch;
     } finally {
       await e2eeGateway.close();
       await wsGateway.close();

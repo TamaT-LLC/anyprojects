@@ -8,10 +8,14 @@ import {
   type PushRelayConfig,
 } from "./index.js";
 
+const FORWARDED_IP_HEADERS = new Set(["cf-connecting-ip", "x-forwarded-for", "x-real-ip"]);
+
 export interface PushRelayServerOptions {
   readonly host?: string;
   readonly port?: number;
   readonly config?: PushRelayConfig;
+  /** Trust forwarded client IP headers (`cf-connecting-ip`, `x-forwarded-for`, `x-real-ip`). Default `false`. */
+  readonly trustProxy?: boolean | readonly string[];
 }
 
 class PayloadTooLargeError extends Error {
@@ -21,10 +25,29 @@ class PayloadTooLargeError extends Error {
   }
 }
 
-function toWebHeaders(rawHeaders: IncomingMessage["headers"]): Headers {
+function isTrustedProxyAddress(
+  remoteAddress: string | undefined,
+  trustProxy: boolean | readonly string[] | undefined,
+): boolean {
+  if (trustProxy === true) {
+    return true;
+  }
+  if (!trustProxy || !remoteAddress) {
+    return false;
+  }
+  return trustProxy.includes(remoteAddress);
+}
+
+function toWebHeaders(
+  rawHeaders: IncomingMessage["headers"],
+  preserveForwardedHeaders: boolean,
+): Headers {
   const headers = new Headers();
   for (const [name, value] of Object.entries(rawHeaders)) {
     if (value === undefined) {
+      continue;
+    }
+    if (!preserveForwardedHeaders && FORWARDED_IP_HEADERS.has(name.toLowerCase())) {
       continue;
     }
     if (Array.isArray(value)) {
@@ -92,7 +115,10 @@ async function writeWebResponse(res: ServerResponse, webResponse: Response): Pro
   res.end(Buffer.from(arrayBuffer));
 }
 
-export function createPushRelayNodeServer(config: PushRelayConfig = {}): Server {
+export function createPushRelayNodeServer(
+  config: PushRelayConfig = {},
+  options: { readonly trustProxy?: boolean | readonly string[] } = {},
+): Server {
   const maxBodyBytes = config.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   const handler = createPushRelayHandler(config);
 
@@ -100,9 +126,11 @@ export function createPushRelayNodeServer(config: PushRelayConfig = {}): Server 
     try {
       const host = req.headers.host ?? "127.0.0.1";
       const requestUrl = new URL(req.url ?? "/", `http://${host}`);
-      const headers = toWebHeaders(req.headers);
-      if (!headers.has("x-forwarded-for") && req.socket.remoteAddress) {
-        headers.set("x-forwarded-for", req.socket.remoteAddress);
+      const remoteAddress = req.socket.remoteAddress;
+      const trustedProxy = isTrustedProxyAddress(remoteAddress, options.trustProxy);
+      const headers = toWebHeaders(req.headers, trustedProxy);
+      if (remoteAddress && (!trustedProxy || !headers.has("x-forwarded-for"))) {
+        headers.set("x-forwarded-for", remoteAddress);
       }
       const body = await readIncomingBody(req, maxBodyBytes);
       const init: RequestInit = {
@@ -148,7 +176,9 @@ export async function startPushRelayServer(
   const port = options.port ?? (Number.isFinite(parsedEnvPort) ? parsedEnvPort : 8787);
   const config = options.config ?? createConfigFromEnv(process.env);
 
-  const server = createPushRelayNodeServer(config);
+  const server = createPushRelayNodeServer(config, {
+    ...(options.trustProxy !== undefined ? { trustProxy: options.trustProxy } : {}),
+  });
   await new Promise<void>((resolveListen, rejectListen) => {
     server.once("error", rejectListen);
     server.listen(port, host, () => {

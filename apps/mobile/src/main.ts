@@ -15,15 +15,19 @@ import {
   App as WebApp,
 } from "@anyprojects/web";
 import { render } from "solid-js/web";
-import { createE2eeSocketFactory, type WebSocketLike } from "./e2ee-transport.js";
-import { HostVault } from "./host-vault.js";
+import {
+  createE2eeSocketFactory,
+  type E2eeSessionTarget,
+  type WebSocketLike,
+} from "./e2ee-transport.js";
+import { HostVault, type PendingPairingSession } from "./host-vault.js";
 import {
   detectMobilePlatform,
   type NativePluginRegistry,
   resolveNativePlugins,
 } from "./native-plugins.js";
 import { PushClient } from "./push-client.js";
-import { RouteManager } from "./route-manager.js";
+import { type ResolvedRouteCandidate, RouteManager } from "./route-manager.js";
 import "./styles.css";
 
 export interface MobileShellRuntimeOptions {
@@ -88,15 +92,26 @@ export async function createMobileShellRuntime(
   await vault.load();
 
   let activeHostConnectedId: string | null = null;
+  let activeSocketId: number | null = null;
   let activeSendPlaintext: ((json: string) => void) | null = null;
   let activeForceReconnect: (() => void) | null = null;
   let pendingHostSwitch = false;
   const attentionCountByHostId = new Map<string, number>();
   const hostStateListeners = new Set<(snapshot: MobileHostStateSnapshot) => void>();
   const reconnectListeners = new Set<() => void>();
+  const attemptContextByTarget = new WeakMap<
+    E2eeSessionTarget,
+    {
+      readonly pending: PendingPairingSession | null;
+      readonly route: ResolvedRouteCandidate | null;
+    }
+  >();
 
-  const sendClientFrame = (frame: ClientFrame): boolean => {
-    if (!activeSendPlaintext) {
+  const sendClientFrame = (frame: ClientFrame, targetHostId?: string): boolean => {
+    if (
+      !activeSendPlaintext ||
+      (targetHostId !== undefined && activeHostConnectedId !== targetHostId)
+    ) {
       return false;
     }
     activeSendPlaintext(JSON.stringify(frame));
@@ -193,34 +208,47 @@ export async function createMobileShellRuntime(
 
   const createSocket = createE2eeSocketFactory({
     ...(resolvedRawSocketFactory ? { createRawSocket: resolvedRawSocketFactory } : {}),
-    getSessionTarget: () => {
+    getSessionTarget: async () => {
+      const pending = vault.getPendingPairing();
       const candidate = routeManager.selectBestRouteForActiveTarget();
-      return vault.buildSessionTarget(candidate?.wsUrl);
+      const target = await vault.buildSessionTarget(candidate?.wsUrl, pending);
+      if (target) {
+        attemptContextByTarget.set(target, { pending, route: candidate });
+      }
+      return target;
     },
     onAuthOk: (authOk, target) => {
-      const pending = vault.getPendingPairing();
+      const attemptCtx = attemptContextByTarget.get(target);
+      const pending = attemptCtx?.pending;
       if (target.auth.kind === "pair" && pending && pending.qrPayload.hostId === authOk.hostId) {
         void vault.completePairing(pending, authOk);
       } else {
         void vault.recordResumeAuthOk(authOk);
       }
-      const route = routeManager.selectBestRouteForActiveTarget();
-      if (route) {
-        routeManager.markRouteSucceeded(authOk.hostId, route);
+      if (attemptCtx?.route) {
+        routeManager.markRouteSucceeded(authOk.hostId, attemptCtx.route);
       }
     },
-    onSocketReady: (sendPlaintext, forceReconnect, target) => {
+    onSocketReady: (sendPlaintext, forceReconnect, target, socketId) => {
       activeHostConnectedId = target.hostId;
+      activeSocketId = socketId ?? null;
       activeSendPlaintext = sendPlaintext;
       activeForceReconnect = forceReconnect;
       pushClient.resetSyncState();
-      sendClientFrame({ t: "clientPresence", foreground: routeManager.isAppActive() });
+      sendClientFrame(
+        { t: "clientPresence", foreground: routeManager.isAppActive() },
+        target.hostId,
+      );
       pushClient.syncPushSubscription(true);
       emitHostStateSnapshot();
     },
-    onSocketClosed: (target) => {
-      if (activeHostConnectedId === target.hostId) {
+    onSocketClosed: (target, socketId) => {
+      if (
+        activeHostConnectedId === target.hostId &&
+        (socketId === undefined || activeSocketId === socketId)
+      ) {
         activeHostConnectedId = null;
+        activeSocketId = null;
         activeSendPlaintext = null;
         activeForceReconnect = null;
         emitHostStateSnapshot();
@@ -238,11 +266,11 @@ export async function createMobileShellRuntime(
       }
       if (parsed["t"] === "system" && isPlainRecord(parsed["event"])) {
         const ev = parsed["event"];
-        if (ev["type"] === "CompanionRoutesUpdated" && typeof ev["hostId"] === "string") {
+        if (ev["type"] === "CompanionRoutesUpdated" && ev["hostId"] === target.hostId) {
           const routes = Array.isArray(ev["routes"])
             ? (ev["routes"] as readonly CompanionRouteEndpoint[])
             : [];
-          void routeManager.applyServerRoutes(ev["hostId"], routes);
+          void routeManager.applyServerRoutes(target.hostId, routes);
         }
       } else if (parsed["t"] === "snapshot") {
         attentionCountByHostId.set(target.hostId, countPendingPermissionsFromSnapshot(parsed));
@@ -250,7 +278,7 @@ export async function createMobileShellRuntime(
       }
     },
     onHandshakeError: (_err, target) => {
-      if (target.wsUrlOverride) {
+      if (target?.wsUrlOverride) {
         routeManager.markRouteFailed(target.hostId, target.wsUrlOverride);
       }
     },
@@ -258,6 +286,7 @@ export async function createMobileShellRuntime(
       attentionCountByHostId.delete(hostId);
       if (activeHostConnectedId === hostId) {
         activeHostConnectedId = null;
+        activeSocketId = null;
         activeSendPlaintext = null;
         activeForceReconnect = null;
       }
@@ -375,7 +404,12 @@ export async function createMobileShellRuntime(
     getPushSettings: (hostId: string) => vault.getPushSettings(hostId),
     updatePushSettings: async (hostId: string, settings: MobilePushSettingsPatch) => {
       const updated = await vault.updatePushSettings(hostId, settings);
-      pushClient.syncPushSubscription(true);
+      if (settings.enabled === true) {
+        await pushClient.requestAndRegister();
+      }
+      if (vault.getActiveHostId() === hostId) {
+        pushClient.syncPushSubscription(true);
+      }
       return updated;
     },
   };

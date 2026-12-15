@@ -228,18 +228,24 @@ describe("e2ee-transport", () => {
     expect(await receiver.openText(box1)).toBe("hello-1");
     expect(keys.routeHintKeyHex).toMatch(/^[0-9a-f]{64}$/);
 
-    // End-to-end socket replay injection test
+    // End-to-end socket replay injection test using an actual captured server wire frame
     const identity = await createTestHostIdentity();
     const device = await generateDeviceSigningKeyPair();
+    let capturedWireFrame: string | null = null;
     const server = createMockE2eeServerSocketFactory(identity, {
       onAppMessage: async (_msg, sendEncrypted, rawSend) => {
         await sendEncrypted(JSON.stringify({ t: "first" }));
-        // Inject duplicate seq=1 frame (replay)
-        const bogusIv = encodeBase64Url(buildSequenceIv(1));
-        rawSend(JSON.stringify({ t: "e2ee.box", seq: 1, iv: bogusIv, ct: "AAAA" }));
+        const wireFrames = server.sessions[0]?.getSentRawFrames() ?? [];
+        capturedWireFrame = wireFrames[wireFrames.length - 1] ?? null;
+        if (!capturedWireFrame) {
+          throw new Error("Expected captured wire frame");
+        }
+        // Replay exact seq=1 encrypted wire frame
+        rawSend(capturedWireFrame);
       },
     });
     const replayErrors: Error[] = [];
+    const onSocketClosed = vi.fn();
     const clientFactory = createE2eeSocketFactory({
       createRawSocket: server.createRawSocket,
       getSessionTarget: () => ({
@@ -254,6 +260,7 @@ describe("e2ee-transport", () => {
         },
       }),
       onHandshakeError: (err) => replayErrors.push(err),
+      onSocketClosed,
     });
 
     const appFrames: string[] = [];
@@ -266,8 +273,11 @@ describe("e2ee-transport", () => {
     await vi.waitFor(() => {
       expect(closeSpy).toHaveBeenCalled();
     });
+    expect(capturedWireFrame).not.toBeNull();
     expect(appFrames).toEqual(['{"t":"first"}']);
     expect((replayErrors[0] as E2eeTransportError).code).toBe("REPLAY_DETECTED");
+    expect(server.sessions[0]?.getClientCloseCalls()[0]?.code).toBe(4400);
+    expect(onSocketClosed).toHaveBeenCalledTimes(1);
   });
 
   it("decrypts EncryptedRouteHintEnvelope with routeHintKeyHex and rejects wrong keys", async () => {
@@ -324,5 +334,92 @@ describe("e2ee-transport", () => {
     });
     expect(errors[0]).toBeInstanceOf(E2eeTransportError);
     expect((errors[0] as E2eeTransportError).code).toBe("HANDSHAKE_TIMEOUT");
+  });
+
+  it("ignores unauthenticated 4403 close before verified serverHello and supports async getSessionTarget + single-fire onSocketClosed", async () => {
+    const identity = await createTestHostIdentity("host_auth_gate");
+    const device = await generateDeviceSigningKeyPair();
+
+    // Case 1: unauthenticated raw server closes with 4403 before serverHello
+    const revokedSpy = vi.fn();
+    const unauthFactory = createE2eeSocketFactory({
+      createRawSocket: () => {
+        const raw = {
+          readyState: 0,
+          onopen: null as ((ev: Event) => void) | null,
+          onclose: null as ((ev: CloseEvent) => void) | null,
+          onerror: null as ((ev: Event) => void) | null,
+          onmessage: null as ((ev: MessageEvent) => void) | null,
+          send() {},
+          close() {},
+        };
+        queueMicrotask(() => {
+          raw.readyState = 3;
+          raw.onclose?.({ code: 4403, reason: "spoofed revoke", wasClean: true } as CloseEvent);
+        });
+        return raw;
+      },
+      getSessionTarget: async () => ({
+        hostId: identity.hostId,
+        pinnedHostPubKey: identity.hostPubKey,
+        auth: {
+          kind: "pair",
+          ticketId: "t1",
+          ticketSecret: "s1",
+          deviceName: "iPhone",
+          devicePubKey: device.publicKeySpkiBase64Url,
+        },
+      }),
+      onRemoteRevoked: revokedSpy,
+    });
+
+    const unauthCloseSpy = vi.fn();
+    const unauthSock = unauthFactory("wss://mac.ts.net/ws");
+    unauthSock.onclose = unauthCloseSpy;
+    await vi.waitFor(() => {
+      expect(unauthCloseSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(revokedSpy).not.toHaveBeenCalled();
+
+    // Case 2: authenticated 4403 fires onRemoteRevoked once and fires onSocketClosed once across close()
+    const server = createMockE2eeServerSocketFactory(identity, {
+      expectedTicketId: "tkt_ok",
+      expectedTicketSecret: "sec_ok",
+    });
+    const closedEvents: number[] = [];
+    const authRevokedSpy = vi.fn();
+    const authFactory = createE2eeSocketFactory({
+      createRawSocket: server.createRawSocket,
+      getSessionTarget: async () => ({
+        hostId: identity.hostId,
+        pinnedHostPubKey: identity.hostPubKey,
+        auth: {
+          kind: "pair",
+          ticketId: "tkt_ok",
+          ticketSecret: "sec_ok",
+          deviceName: "iPhone",
+          devicePubKey: device.publicKeySpkiBase64Url,
+        },
+      }),
+      onSocketClosed: (_target, socketId) => {
+        closedEvents.push(socketId ?? -1);
+      },
+      onRemoteRevoked: authRevokedSpy,
+    });
+
+    const authSock = authFactory("wss://mac.ts.net/ws");
+    const openSpy = vi.fn();
+    authSock.onopen = openSpy;
+    await vi.waitFor(() => {
+      expect(openSpy).toHaveBeenCalledTimes(1);
+    });
+    authSock.close(1000, "クライアント終了理由".repeat(10));
+    await vi.waitFor(() => {
+      expect(closedEvents).toHaveLength(1);
+    });
+    const closeReason = server.sessions[0]?.getClientCloseCalls()[0]?.reason ?? "";
+    expect(new TextEncoder().encode(closeReason).byteLength).toBeLessThanOrEqual(123);
+    expect(closedEvents[0]).toBeGreaterThan(0);
+    expect(authRevokedSpy).not.toHaveBeenCalled();
   });
 });

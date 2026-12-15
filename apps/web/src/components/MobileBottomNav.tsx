@@ -8,12 +8,14 @@ export interface MobileNavItem {
   readonly id: MobileNavTab;
   readonly label: string;
   readonly badgeCount?: number | undefined;
+  readonly disabled?: boolean | undefined;
 }
 
 export interface MobileBottomNavProps {
   readonly activeTab: MobileNavTab;
   readonly attentionCount: number;
   readonly showHostsTab?: boolean | undefined;
+  readonly workDisabled?: boolean | undefined;
   readonly onSelectTab: (tab: MobileNavTab) => void;
 }
 
@@ -42,6 +44,7 @@ export function formatAttentionBadgeCount(count: number): string {
 export function buildMobileNavItems(input: {
   readonly attentionCount: number;
   readonly showHostsTab: boolean;
+  readonly workDisabled?: boolean;
 }): readonly MobileNavItem[] {
   const normalizedAttention =
     Number.isFinite(input.attentionCount) && input.attentionCount > 0
@@ -55,7 +58,7 @@ export function buildMobileNavItems(input: {
       label: "Inbox",
       ...(normalizedAttention > 0 ? { badgeCount: normalizedAttention } : {}),
     },
-    { id: "work", label: "Work" },
+    { id: "work", label: "Work", ...(input.workDisabled ? { disabled: true } : {}) },
   ];
   if (input.showHostsTab) {
     items.push({ id: "hosts", label: "Hosts" });
@@ -71,6 +74,7 @@ export function MobileBottomNav(props: MobileBottomNavProps) {
     buildMobileNavItems({
       attentionCount: props.attentionCount,
       showHostsTab: props.showHostsTab === true,
+      workDisabled: props.workDisabled === true,
     }),
   );
 
@@ -87,6 +91,7 @@ export function MobileBottomNav(props: MobileBottomNavProps) {
               type="button"
               class="ap-mobile-nav-tab"
               data-mobile-tab={item.id}
+              disabled={item.disabled === true}
               aria-current={isCurrent() ? "page" : undefined}
               aria-label={ariaLabel()}
               onClick={() => props.onSelectTab(item.id)}

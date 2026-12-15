@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   CloudflaredService,
   type CloudflaredStatus,
@@ -9,6 +9,7 @@ import {
 import { MdnsAdvertiser } from "../src/remote/mdns.js";
 import { CaffeinateService, computeCaffeinateFlags } from "../src/runtime/caffeinate.js";
 import type { ChildProcessSpawner, ManagedChildProcess } from "../src/runtime/managed-child.js";
+import { terminateChildProcess } from "../src/runtime/managed-child.js";
 
 class MockChildProcess extends EventEmitter implements ManagedChildProcess {
   readonly stdout = new EventEmitter();
@@ -47,34 +48,48 @@ class MockChildProcess extends EventEmitter implements ManagedChildProcess {
 interface SpawnRecord {
   readonly command: string;
   readonly args: readonly string[];
+  readonly env: NodeJS.ProcessEnv;
   readonly child: MockChildProcess;
 }
 
 function createMockSpawner(autoExitOnSigterm = true) {
   const spawns: SpawnRecord[] = [];
   let nextPid = 50_000;
-  const spawner: ChildProcessSpawner = (command, args) => {
+  const spawner: ChildProcessSpawner = (command, args, options) => {
     const child = new MockChildProcess(nextPid++, autoExitOnSigterm);
-    spawns.push({ command, args, child });
+    spawns.push({ command, args, env: options.env, child });
     return child;
   };
   return { spawner, spawns };
 }
 
 describe("CloudflaredService", () => {
-  it("extracts quick trycloudflare.com URLs safely from chunked stderr and emits wss://.../ws", async () => {
+  it("extracts quick trycloudflare.com URLs safely from chunked stderr, gates on /ready, and emits wss://.../ws", async () => {
     expect(extractQuickTunnelHost("https://evil.trycloudflare.com.attacker.com")).toBeNull();
     expect(extractQuickTunnelHost("INF |  https://Alpha-Beta-99.trycloudflare.com  |")).toBe(
       "alpha-beta-99.trycloudflare.com",
     );
     expect(normalizeCloudflaredHostname("https://WS.Example.COM/")).toBe("ws.example.com");
+    expect(normalizeCloudflaredHostname("https://WS.Example.COM:8443/")).toBe(
+      "ws.example.com:8443",
+    );
+    expect(normalizeCloudflaredHostname("ws.example.com:65536")).toBeNull();
     expect(normalizeCloudflaredHostname("bad host/path")).toBeNull();
 
     const { spawner, spawns } = createMockSpawner();
     const routeEvents: CloudflaredStatus[] = [];
+    let readyFlag = false;
     const service = new CloudflaredService({
       spawner,
-      onRouteChange: (s) => routeEvents.push(s),
+      readinessPollIntervalMs: 10,
+      fetchFn: async () => (readyFlag ? { ok: true, status: 200 } : { ok: false, status: 503 }),
+      onRouteChange: (s) => {
+        if (routeEvents.length === 0) {
+          routeEvents.push(s);
+          throw new Error("listener boom");
+        }
+        routeEvents.push(s);
+      },
     });
 
     const initial = await service.start(4317, { kind: "quick" });
@@ -83,21 +98,33 @@ describe("CloudflaredService", () => {
     expect(spawns[0]?.args).toEqual([
       "tunnel",
       "--no-autoupdate",
+      "--metrics",
+      "127.0.0.1:0",
       "--url",
       "http://127.0.0.1:4317",
     ]);
     expect(initial.running).toBe(true);
+    expect(initial.ready).toBe(false);
     expect(initial.publicUrl).toBeNull();
     expect(initial.wsUrl).toBeNull();
 
-    // Split URL across two stderr chunks, plus a spoofed URL beforehand
+    // Split URL across two stderr chunks + split stdout should not bleed, plus a spoofed URL beforehand
     const child = spawns[0]?.child;
     child?.stderr.emit("data", Buffer.from("ignoring https://spoof.trycloudflare.com.bad.tld\n"));
     expect(service.getStatus().wsUrl).toBeNull();
 
+    child?.stdout.emit("data", Buffer.from("Starting metrics server on 127.0.0.1:20241/metrics\n"));
     child?.stderr.emit("data", Buffer.from("INF | https://bright-meadow-42."));
+    // Incomplete chunk must NOT prematurely expose wsUrl even before newline arrives
+    expect(service.getStatus().wsUrl).toBeNull();
     child?.stderr.emit("data", Buffer.from("trycloudflare.com |\n"));
+    // Still not ready until /ready returns 200!
+    expect(service.getStatus().wsUrl).toBeNull();
 
+    readyFlag = true;
+    await vi.waitFor(() => {
+      expect(service.getStatus().ready).toBe(true);
+    });
     const afterUrl = service.getStatus();
     expect(afterUrl.publicUrl).toBe("https://bright-meadow-42.trycloudflare.com");
     expect(afterUrl.wsUrl).toBe("wss://bright-meadow-42.trycloudflare.com/ws");
@@ -106,17 +133,24 @@ describe("CloudflaredService", () => {
     const stopped = await service.stop();
     expect(stopped.enabled).toBe(false);
     expect(stopped.running).toBe(false);
+    expect(stopped.ready).toBe(false);
     expect(stopped.wsUrl).toBeNull();
     expect(child?.signals).toContain("SIGTERM");
   });
 
-  it("supports named mode, avoids redundant restarts, and reconfigures cleanly", async () => {
+  it("supports named mode with env TUNNEL_TOKEN or local name, avoids redundant restarts, and gates on /ready", async () => {
     const { spawner, spawns } = createMockSpawner();
-    const service = new CloudflaredService({ spawner });
+    let readyFlag = true;
+    const service = new CloudflaredService({
+      spawner,
+      metricsAddress: "127.0.0.1:20242",
+      readinessPollIntervalMs: 10,
+      fetchFn: async () => (readyFlag ? { ok: true, status: 200 } : { ok: false, status: 503 }),
+    });
 
     const namedMode = {
       kind: "named" as const,
-      tunnelTokenOrName: "secret-token-123",
+      auth: { kind: "token" as const, token: "secret-token-123" },
       publicHostname: "companion.example.dev",
     };
 
@@ -125,28 +159,56 @@ describe("CloudflaredService", () => {
     expect(spawns[0]?.args).toEqual([
       "tunnel",
       "--no-autoupdate",
+      "--metrics",
+      "127.0.0.1:20242",
       "run",
-      "--token",
-      "secret-token-123",
     ]);
+    expect(spawns[0]?.args.join(" ")).not.toContain("secret-token-123");
+    expect(spawns[0]?.env["TUNNEL_TOKEN"]).toBe("secret-token-123");
     expect(s1.running).toBe(true);
-    expect(s1.publicUrl).toBe("https://companion.example.dev");
-    expect(s1.wsUrl).toBe("wss://companion.example.dev/ws");
+    expect(s1.ready).toBe(false);
+    expect(s1.wsUrl).toBeNull();
+
+    await vi.waitFor(() => {
+      expect(service.getStatus().ready).toBe(true);
+    });
+    const readyStatus = service.getStatus();
+    expect(readyStatus.publicUrl).toBe("https://companion.example.dev");
+    expect(readyStatus.wsUrl).toBe("wss://companion.example.dev/ws");
 
     // Reconfiguring with identical params does not restart
     const s2 = await service.reconfigure({ enabled: true, port: 4317, mode: namedMode });
     expect(spawns).toHaveLength(1);
-    expect(s2).toEqual(s1);
+    expect(s2).toEqual(readyStatus);
 
-    // Changing port restarts
-    await service.reconfigure({ enabled: true, port: 4400, mode: namedMode });
+    // Local tunnel name uses positional `run <name>` and does not set TUNNEL_TOKEN
+    readyFlag = false;
+    await service.reconfigure({
+      enabled: true,
+      port: 4400,
+      mode: {
+        kind: "named",
+        auth: { kind: "name", name: "office-mac" },
+        publicHostname: "office.example.dev",
+      },
+    });
     expect(spawns).toHaveLength(2);
     expect(spawns[0]?.child.signals).toContain("SIGTERM");
+    expect(spawns[1]?.args).toEqual([
+      "tunnel",
+      "--no-autoupdate",
+      "--metrics",
+      "127.0.0.1:20242",
+      "run",
+      "office-mac",
+    ]);
+    expect(spawns[1]?.env["TUNNEL_TOKEN"]).toBeUndefined();
 
     // Disabling stops
     const s3 = await service.reconfigure({ enabled: false, port: 4400, mode: namedMode });
     expect(s3.enabled).toBe(false);
     expect(s3.running).toBe(false);
+    expect(s3.ready).toBe(false);
     expect(s3.wsUrl).toBeNull();
   });
 
@@ -177,12 +239,25 @@ describe("CloudflaredService", () => {
 });
 
 describe("MdnsAdvertiser", () => {
-  it("spawns /usr/bin/dns-sd on darwin with non-sensitive TXT records and stops cleanly", async () => {
-    const { spawner, spawns } = createMockSpawner();
+  it("waits for Bonjour confirmation before marking active, notifies on exit, and times out cleanly", async () => {
+    const { spawner: rawSpawner, spawns } = createMockSpawner();
+    const spawner: ChildProcessSpawner = (cmd, args, opts) => {
+      const child = rawSpawner(cmd, args, opts) as MockChildProcess;
+      queueMicrotask(() => {
+        child.stdout.emit(
+          "data",
+          Buffer.from("12:00:00.000 Got a reply for service: Name now registered and active\n"),
+        );
+      });
+      return child;
+    };
     const advertiser = new MdnsAdvertiser({ platform: "darwin", spawner });
+    const statusChanges: boolean[] = [];
+    advertiser.onStatusChange((s) => statusChanges.push(s.active));
 
     const started = await advertiser.start(4317, "01ARZ3NDEKTSV4RRFFQ69G5FAV");
     expect(started.active).toBe(true);
+    expect(statusChanges).toContain(true);
     expect(spawns).toHaveLength(1);
     expect(spawns[0]?.command).toBe("/usr/bin/dns-sd");
     expect(spawns[0]?.args).toEqual([
@@ -204,9 +279,38 @@ describe("MdnsAdvertiser", () => {
     expect(spawns).toHaveLength(2);
     expect(spawns[0]?.child.signals).toContain("SIGTERM");
 
-    const stopped = await advertiser.stop();
-    expect(stopped.active).toBe(false);
-    expect(spawns[1]?.child.signals).toContain("SIGTERM");
+    // Unexpected crash notifies status listener
+    spawns[1]?.child.emitExit(1);
+    expect(advertiser.isActive()).toBe(false);
+    expect(statusChanges.at(-1)).toBe(false);
+
+    // Registration timeout marks inactive with error
+    const silentSpawner = createMockSpawner().spawner;
+    const timeoutAdv = new MdnsAdvertiser({
+      platform: "darwin",
+      spawner: silentSpawner,
+      registrationTimeoutMs: 25,
+    });
+    const timedOut = await timeoutAdv.start(4319, "01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    expect(timedOut.active).toBe(false);
+    expect(timedOut.error).toContain("timed out");
+  });
+
+  it("treats signal errors from terminateChildProcess as stopped:false rather than clean exit", async () => {
+    const failingChild = new EventEmitter() as unknown as ManagedChildProcess & {
+      stdout: EventEmitter;
+      stderr: EventEmitter;
+      kill: (sig?: NodeJS.Signals | number) => boolean;
+    };
+    failingChild.stdout = new EventEmitter();
+    failingChild.stderr = new EventEmitter();
+    failingChild.kill = () => {
+      const err = Object.assign(new Error("EPERM operation not permitted"), { code: "EPERM" });
+      throw err;
+    };
+    const res = await terminateChildProcess(failingChild, 20);
+    expect(res.stopped).toBe(false);
+    expect(res.error).toContain("EPERM");
   });
 
   it("is a complete no-op on non-darwin platforms", async () => {

@@ -6,6 +6,7 @@ import {
   type E2eeBoxFrame,
   type E2eeServerAuthOkPayload,
   type E2eeServerHelloFrame,
+  PAIRING_TICKET_TTL_MS,
   type ServerFrame,
 } from "@anyprojects/contracts";
 import Database from "better-sqlite3";
@@ -346,6 +347,12 @@ describe("Phase 6 E2EE pairing tickets, DB v5 migration, and full WebCrypto hand
       );
     `);
     legacy.pragma("user_version = 4");
+    legacy
+      .prepare(
+        `INSERT INTO device_tokens (id, device_name, scope, token_hash, token_prefix, created_at, expires_at, last_used_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL)`,
+      )
+      .run("legacy-dev-1", "Legacy Browser", "supervisor", "hash_legacy_1", "apd_leg", 1000);
     legacy.close();
 
     const migrated = new MainDb(dbPath);
@@ -367,6 +374,44 @@ describe("Phase 6 E2EE pairing tickets, DB v5 migration, and full WebCrypto hand
     });
     expect(migrated.getCompanionSettings()).toEqual(saved);
     migrated.close();
+
+    // Reopen DB after migration and inspect PRAGMA user_version, legacy device, and v5 push subscriptions
+    const verifyRaw = new Database(dbPath, { readonly: true });
+    expect(verifyRaw.pragma("user_version", { simple: true })).toBe(5);
+    verifyRaw.close();
+
+    const reopened = new MainDb(dbPath);
+    expect(reopened.getDeviceToken("legacy-dev-1")?.deviceName).toBe("Legacy Browser");
+    reopened.upsertPushSubscription({
+      deviceId: "legacy-dev-1",
+      platform: "ios",
+      pushToken: "apns-v5-test",
+      privacyMode: "redacted",
+      filter: {
+        untrustedApproval: true,
+        permissionRequested: true,
+        workerFinished: false,
+        workerFailed: true,
+        quotaFailover: true,
+        reminderTriggered: true,
+        conflictDetected: true,
+      },
+      updatedAt: 2000,
+    });
+    expect(reopened.listPushSubscriptionsForDevice("legacy-dev-1")).toHaveLength(1);
+    expect(reopened.getCompanionSettings()).toEqual(saved);
+
+    const pairing = new DevicePairingService({ store: reopened });
+    expect(() =>
+      pairing.issuePairingTicket({
+        hostId: "host-1",
+        hostName: "Mac",
+        hostPubKey: "pub",
+        routes: [],
+        ttlMs: PAIRING_TICKET_TTL_MS + 1,
+      }),
+    ).toThrow(/PAIRING_TICKET_TTL_MS|300000/);
+    reopened.close();
   });
 
   it("completes WebCrypto pair -> resume -> WsGateway snapshot/command -> replay & revocation rejection", async () => {

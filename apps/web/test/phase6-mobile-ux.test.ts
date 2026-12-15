@@ -204,7 +204,7 @@ describe("Phase 6 Mobile Companion Web UX", () => {
       expect(client.requestDiff("th-1")).toBe(true);
       expect(store.state.diffLoading["th-1"]).toBe(true);
 
-      // Switch endpoint to LAN before rAF fires, omitting createSocket so options.createSocket stays active.
+      // Same-host route switch preserves activeProjectId; host switch with resetSubscription replaces it before connect.
       const socketCountBeforeSwitch = sockets.length;
       client.switchEndpoint({ url: "ws://192.168.1.50:43120/ws" });
       expect(sockets.length).toBe(socketCountBeforeSwitch + 1);
@@ -219,21 +219,34 @@ describe("Phase 6 Mobile Companion Web UX", () => {
       const second = sockets[1];
       expect(second?.url).toBe("ws://192.168.1.50:43120/ws");
       second?.simulateOpen();
+      expect(second?.sent.find((f) => f.t === "subscribe")).toMatchObject({
+        t: "subscribe",
+        projectId: "proj-1",
+      });
       expect(client.setClientPresence(true)).toBe(true);
       expect(second?.sent.at(-1)).toEqual({ t: "clientPresence", foreground: true });
+
+      // Host switch sets resetSubscription: true so new connection subscribes to CHAT_SCOPE instead of old proj-1.
+      client.switchEndpoint({ url: "wss://host-b.ts.net/ws", resetSubscription: true });
+      const third = sockets[2];
+      third?.simulateOpen();
+      expect(third?.sent.find((f) => f.t === "subscribe")).toMatchObject({
+        t: "subscribe",
+        projectId: CHAT_SCOPE,
+      });
 
       // Advancing past old diff timeout must not set a stale error.
       vi.advanceTimersByTime(6_000);
       expect(store.state.diffError["th-1"]).toBeNull();
 
       // Disconnect triggers backoff; reconnectNow cancels backoff timer and connects immediately.
-      second?.simulateClose();
+      third?.simulateClose();
       expect(client.status()).toBe("reconnecting");
-      expect(sockets).toHaveLength(2);
+      expect(sockets).toHaveLength(3);
 
       client.reconnectNow();
-      expect(sockets).toHaveLength(3);
-      sockets[2]?.simulateOpen();
+      expect(sockets).toHaveLength(4);
+      sockets[3]?.simulateOpen();
       expect(client.status()).toBe("connected");
     } finally {
       client.dispose();
@@ -325,12 +338,33 @@ describe("Phase 6 Mobile Companion Web UX", () => {
       });
       expect(store.state.companionStatus?.activeRoutes).toHaveLength(2);
 
-      // DeviceTokenIssued automatically clears the one-time QR ticket.
+      // Browser DeviceTokenIssued without matching consumedTicketId preserves active mobile QR ticket.
       ws?.simulateMessage({
         t: "system",
         event: {
           type: "DeviceTokenIssued",
           at: 1002,
+          device: {
+            id: "dev-browser-1",
+            deviceName: "Safari",
+            scope: "supervisor",
+            tokenPrefix: "apd_brw",
+            createdAt: 1002,
+            expiresAt: null,
+            lastUsedAt: null,
+            revokedAt: null,
+          },
+        },
+      });
+      expect(store.state.issuedPairingTicket).toEqual(ticket);
+
+      // Mobile pairing DeviceTokenIssued with matching consumedTicketId clears the one-time QR ticket.
+      ws?.simulateMessage({
+        t: "system",
+        event: {
+          type: "DeviceTokenIssued",
+          at: 1003,
+          consumedTicketId: ticket.ticketId,
           device: {
             id: "dev-1",
             deviceName: "iPhone",
@@ -338,7 +372,7 @@ describe("Phase 6 Mobile Companion Web UX", () => {
             tokenPrefix: "e2ee_",
             authMethod: "e2ee_key",
             publicKeyFingerprint: "sha256:abcd",
-            createdAt: 1002,
+            createdAt: 1003,
             expiresAt: null,
             lastUsedAt: null,
             revokedAt: null,
@@ -347,6 +381,62 @@ describe("Phase 6 Mobile Companion Web UX", () => {
       });
       expect(store.state.issuedPairingTicket).toBeNull();
       expect(store.state.pairedDevices["dev-1"]?.authMethod).toBe("e2ee_key");
+
+      // Snapshot with same epoch preserves a newly issued QR, whereas snapshot with a new epoch clears it.
+      const ticket2 = makeTicket();
+      ws?.simulateMessage({
+        t: "snapshot",
+        epoch: "epoch-local-1",
+        seq: 1,
+        state: {
+          projectId: CHAT_SCOPE,
+          projects: {},
+          repositories: {},
+          threads: {},
+          turns: {},
+          permissions: {},
+          timeline: {},
+          items: {},
+        },
+      });
+      ws?.simulateMessage({
+        t: "mobile.pairingTicketIssued",
+        commandId: "cmd-qr-2",
+        qrPayload: ticket2,
+      });
+      expect(store.state.issuedPairingTicket).toEqual(ticket2);
+      ws?.simulateMessage({
+        t: "snapshot",
+        epoch: "epoch-local-1",
+        seq: 1,
+        state: {
+          projectId: CHAT_SCOPE,
+          projects: {},
+          repositories: {},
+          threads: {},
+          turns: {},
+          permissions: {},
+          timeline: {},
+          items: {},
+        },
+      });
+      expect(store.state.issuedPairingTicket).toEqual(ticket2);
+      ws?.simulateMessage({
+        t: "snapshot",
+        epoch: "epoch-local-2",
+        seq: 1,
+        state: {
+          projectId: CHAT_SCOPE,
+          projects: {},
+          repositories: {},
+          threads: {},
+          turns: {},
+          permissions: {},
+          timeline: {},
+          items: {},
+        },
+      });
+      expect(store.state.issuedPairingTicket).toBeNull();
 
       // Host switch resets companion state and project state cleanly.
       store.resetForHostSwitch();
@@ -413,6 +503,11 @@ describe("Phase 6 Mobile Companion Web UX", () => {
     expect(buildMobileNavItems({ attentionCount: 3, showHostsTab: true }).map((i) => i.id)).toEqual(
       ["chat", "projects", "inbox", "work", "hosts"],
     );
+    expect(
+      buildMobileNavItems({ attentionCount: 0, showHostsTab: false, workDisabled: true }).find(
+        (i) => i.id === "work",
+      )?.disabled,
+    ).toBe(true);
 
     expect(
       formatRouteE2eeBadge({

@@ -23,7 +23,9 @@ const config: CapacitorConfigLike = {
   webDir: "dist",
   server: {
     iosScheme: "capacitor",
-    androidScheme: "https",
+    // Android WebView treats http://localhost as a W3C Secure Context (crypto.subtle available)
+    // while allowing ws:// LAN E2EE connections without setting allowMixedContent: true.
+    androidScheme: "http",
   },
   plugins: {
     PushNotifications: {

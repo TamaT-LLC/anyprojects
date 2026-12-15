@@ -613,6 +613,8 @@ export interface SystemEventBase<TType extends string> {
 export interface DeviceTokenIssuedEvent extends SystemEventBase<"DeviceTokenIssued"> {
   /** Never includes the raw token (see `IssuedDeviceToken`). */
   readonly device: PairedDeviceRecord;
+  /** Set when this device was registered by redeeming a one-time mobile pairing ticket. */
+  readonly consumedTicketId?: string;
 }
 
 export interface DeviceTokenRevokedEvent extends SystemEventBase<"DeviceTokenRevoked"> {

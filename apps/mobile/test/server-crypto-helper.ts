@@ -97,6 +97,11 @@ export interface TestE2eeServerSession {
   readonly socket: WebSocketLike;
   readonly getRecordedDevicePubKey: () => string | null;
   readonly getRecordedAuthModes: () => readonly string[];
+  readonly getSentRawFrames: () => readonly string[];
+  readonly getClientCloseCalls: () => readonly {
+    readonly code?: number;
+    readonly reason?: string;
+  }[];
   readonly closeFromServer: (code: number, reason: string) => void;
   readonly sendRawFromServer: (raw: string) => void;
   readonly sendEncryptedFromServer: (plaintext: string) => Promise<void>;
@@ -138,12 +143,15 @@ export function createMockE2eeServerSocketFactory(
     let lastServerEphPubKey = "";
     let recordedDevicePubKey: string | null = null;
     const recordedAuthModes: string[] = [];
+    const sentRawFrames: string[] = [];
+    const clientCloseCalls: { readonly code?: number; readonly reason?: string }[] = [];
     let chain: Promise<void> = Promise.resolve();
 
     const sendRaw = (raw: string): void => {
       if (readyState !== 1) {
         return;
       }
+      sentRawFrames.push(raw);
       rawSocket.onmessage?.({ data: raw } as MessageEvent);
     };
 
@@ -188,6 +196,9 @@ export function createMockE2eeServerSocketFactory(
         throw new Error(`unexpected client seq ${box.seq}, expected ${expectedClientSeq}`);
       }
       const iv = buildSequenceIv(seqBig);
+      if (box.iv !== encodeBase64Url(iv)) {
+        throw new Error(`unexpected client iv for seq ${box.seq}`);
+      }
       const plaintextBuf = await globalThis.crypto.subtle.decrypt(
         { name: "AES-GCM", iv, additionalData: E2EE_BOX_AAD },
         c2sKey,
@@ -386,12 +397,20 @@ export function createMockE2eeServerSocketFactory(
           .then(() => handleClientMessage(data))
           .catch(() => closeFromServer(1008, "server protocol error"));
       },
-      close(code = 1000, reason = "") {
+      close(code?: number, reason?: string) {
+        clientCloseCalls.push({
+          ...(code !== undefined ? { code } : {}),
+          ...(reason !== undefined ? { reason } : {}),
+        });
         if (readyState === 3) {
           return;
         }
         readyState = 3;
-        rawSocket.onclose?.({ code, reason, wasClean: true } as CloseEvent);
+        rawSocket.onclose?.({
+          code: code ?? 1000,
+          reason: reason ?? "",
+          wasClean: true,
+        } as CloseEvent);
       },
     };
 
@@ -399,6 +418,8 @@ export function createMockE2eeServerSocketFactory(
       socket: rawSocket,
       getRecordedDevicePubKey: () => recordedDevicePubKey,
       getRecordedAuthModes: () => recordedAuthModes,
+      getSentRawFrames: () => sentRawFrames,
+      getClientCloseCalls: () => clientCloseCalls,
       closeFromServer,
       sendRawFromServer: sendRaw,
       sendEncryptedFromServer: sendEncrypted,

@@ -131,10 +131,226 @@ describe("qr-svg pure TypeScript QR encoder", () => {
     expect(rendered.svgDataUri.startsWith("data:image/svg+xml;utf8,")).toBe(true);
   });
 
-  it("handles UTF-8 strings and rejects payloads larger than Version 20 capacity", () => {
+  it("handles UTF-8 strings with ECI 26 header, round-trips Japanese pairing JSON from SVG, omits ECI for ASCII, and rejects oversized payloads", () => {
     const utf8 = encodeQrMatrix("日本語ペアリング情報🚀");
     expect(utf8.version).toBeGreaterThanOrEqual(1);
     expect(utf8.moduleCount).toBe(17 + 4 * utf8.version);
+
+    // Minimal independent ISO/IEC 18004 decoder reading format bits, unmasking, de-interleaving, and segment headers
+    const ALIGN_POS: readonly (readonly number[])[] = [
+      [],
+      [],
+      [6, 18],
+      [6, 22],
+      [6, 26],
+      [6, 30],
+      [6, 34],
+      [6, 22, 38],
+      [6, 24, 42],
+      [6, 26, 46],
+      [6, 28, 50],
+      [6, 30, 54],
+      [6, 32, 58],
+      [6, 34, 62],
+      [6, 26, 46, 66],
+      [6, 26, 48, 70],
+      [6, 26, 50, 74],
+      [6, 30, 54, 78],
+      [6, 30, 56, 82],
+      [6, 30, 58, 86],
+      [6, 34, 62, 90],
+    ];
+    const M_SPECS: Readonly<
+      Record<number, { g1Blocks: number; g1Data: number; g2Blocks: number; g2Data: number }>
+    > = {
+      1: { g1Blocks: 1, g1Data: 16, g2Blocks: 0, g2Data: 0 },
+      2: { g1Blocks: 1, g1Data: 28, g2Blocks: 0, g2Data: 0 },
+      3: { g1Blocks: 1, g1Data: 44, g2Blocks: 0, g2Data: 0 },
+      11: { g1Blocks: 1, g1Data: 50, g2Blocks: 4, g2Data: 51 },
+      12: { g1Blocks: 6, g1Data: 36, g2Blocks: 2, g2Data: 37 },
+      13: { g1Blocks: 8, g1Data: 37, g2Blocks: 1, g2Data: 38 },
+      14: { g1Blocks: 4, g1Data: 40, g2Blocks: 5, g2Data: 41 },
+      15: { g1Blocks: 5, g1Data: 41, g2Blocks: 5, g2Data: 42 },
+    };
+
+    const decodeSegments = (
+      text: string,
+    ): { hasEci: boolean; eciAssignment: number | null; decodedText: string } => {
+      const rendered = renderQrSvg(text, { margin: 4 });
+      const size = rendered.moduleCount;
+      const version = (size - 17) / 4;
+      const spec = M_SPECS[version];
+      if (!spec) {
+        throw new Error(`Add M_SPECS entry for version ${version}`);
+      }
+
+      // Reconstruct boolean matrix from SVG <path d="..."> rect runs
+      const grid: boolean[][] = Array.from({ length: size }, () =>
+        Array<boolean>(size).fill(false),
+      );
+      const rectRe = /M(\d+) (\d+)h(\d+)v1h-\d+z/g;
+      for (const match of rendered.pathD.matchAll(rectRe)) {
+        const col = Number(match[1]) - 4;
+        const row = Number(match[2]) - 4;
+        const width = Number(match[3]);
+        for (let dc = 0; dc < width; dc += 1) {
+          const targetRow = grid[row];
+          if (targetRow) {
+            targetRow[col + dc] = true;
+          }
+        }
+      }
+
+      // Read 15-bit format info around top-left finder
+      const formatBits: number[] = [];
+      for (let i = 0; i <= 5; i += 1) formatBits.push(grid[8]?.[i] ? 1 : 0);
+      formatBits.push(grid[8]?.[7] ? 1 : 0);
+      formatBits.push(grid[8]?.[8] ? 1 : 0);
+      formatBits.push(grid[7]?.[8] ? 1 : 0);
+      for (let i = 5; i >= 0; i -= 1) formatBits.push(grid[i]?.[8] ? 1 : 0);
+      let rawFmt = 0;
+      for (const b of formatBits) rawFmt = (rawFmt << 1) | b;
+      const unmaskedFmt = rawFmt ^ 0x5412;
+      const maskId = (unmaskedFmt >>> 10) & 0b111;
+
+      const isReserved = (r: number, c: number): boolean => {
+        if ((r <= 8 && c <= 8) || (r <= 8 && c >= size - 8) || (r >= size - 8 && c <= 8)) {
+          return true;
+        }
+        if (r === 6 || c === 6) return true;
+        if (version >= 7 && ((r <= 5 && c >= size - 11) || (c <= 5 && r >= size - 11))) {
+          return true;
+        }
+        for (const ar of ALIGN_POS[version] ?? []) {
+          for (const ac of ALIGN_POS[version] ?? []) {
+            if (
+              (ar <= 8 && ac <= 8) ||
+              (ar <= 8 && ac >= size - 8) ||
+              (ar >= size - 8 && ac <= 8)
+            ) {
+              continue;
+            }
+            if (Math.abs(r - ar) <= 2 && Math.abs(c - ac) <= 2) return true;
+          }
+        }
+        return false;
+      };
+
+      const maskFlip = (r: number, c: number): boolean => {
+        switch (maskId) {
+          case 0:
+            return (r + c) % 2 === 0;
+          case 1:
+            return r % 2 === 0;
+          case 2:
+            return c % 3 === 0;
+          case 3:
+            return (r + c) % 3 === 0;
+          case 4:
+            return (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0;
+          case 5:
+            return ((r * c) % 2) + ((r * c) % 3) === 0;
+          case 6:
+            return (((r * c) % 2) + ((r * c) % 3)) % 2 === 0;
+          case 7:
+            return (((r + c) % 2) + ((r * c) % 3)) % 2 === 0;
+          default:
+            return false;
+        }
+      };
+
+      const rawBits: number[] = [];
+      let dirUp = true;
+      for (let col = size - 1; col > 0; col -= 2) {
+        if (col === 6) col -= 1;
+        for (let offset = 0; offset < size; offset += 1) {
+          const r = dirUp ? size - 1 - offset : offset;
+          for (const c of [col, col - 1]) {
+            if (!isReserved(r, c)) {
+              const dark = grid[r]?.[c] ?? false;
+              rawBits.push(dark !== maskFlip(r, c) ? 1 : 0);
+            }
+          }
+        }
+        dirUp = !dirUp;
+      }
+
+      const codewords: number[] = [];
+      for (let i = 0; i + 8 <= rawBits.length; i += 8) {
+        let byte = 0;
+        for (let b = 0; b < 8; b += 1) byte = (byte << 1) | (rawBits[i + b] ?? 0);
+        codewords.push(byte);
+      }
+
+      // De-interleave data blocks
+      const blocks: number[][] = [];
+      for (let i = 0; i < spec.g1Blocks; i += 1) blocks.push([]);
+      for (let i = 0; i < spec.g2Blocks; i += 1) blocks.push([]);
+      const maxLen = Math.max(spec.g1Data, spec.g2Data);
+      let cwIdx = 0;
+      for (let i = 0; i < maxLen; i += 1) {
+        for (let b = 0; b < blocks.length; b += 1) {
+          const blockLimit = b < spec.g1Blocks ? spec.g1Data : spec.g2Data;
+          if (i < blockLimit) {
+            blocks[b]?.push(codewords[cwIdx++] ?? 0);
+          }
+        }
+      }
+      const dataBytes = blocks.flat();
+      const dataBits: number[] = [];
+      for (const byte of dataBytes) {
+        for (let bit = 7; bit >= 0; bit -= 1) dataBits.push((byte >>> bit) & 1);
+      }
+      let cursor = 0;
+      const takeBits = (n: number): number => {
+        let val = 0;
+        for (let i = 0; i < n; i += 1) val = (val << 1) | (dataBits[cursor++] ?? 0);
+        return val;
+      };
+
+      let hasEci = false;
+      let eciAssignment: number | null = null;
+      let mode = takeBits(4);
+      if (mode === 0b0111) {
+        hasEci = true;
+        eciAssignment = takeBits(8);
+        mode = takeBits(4);
+      }
+      expect(mode).toBe(0b0100);
+      const countBits = version <= 9 ? 8 : 16;
+      const len = takeBits(countBits);
+      const out = new Uint8Array(len);
+      for (let i = 0; i < len; i += 1) out[i] = takeBits(8);
+      return {
+        hasEci,
+        eciAssignment,
+        decodedText: new TextDecoder().decode(out),
+      };
+    };
+
+    const asciiDecoded = decodeSegments("pair://ascii-only-1");
+    expect(asciiDecoded).toEqual({
+      hasEci: false,
+      eciAssignment: null,
+      decodedText: "pair://ascii-only-1",
+    });
+
+    const japaneseTicket = JSON.stringify({
+      v: 1,
+      hostId: "01JFA1234567890ABCDEFGHJKM",
+      hostName: "東京オフィス MacStudio",
+      hostPubKey: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      ticketId: "tkt_01JFA",
+      ticketSecret: "sec_01JFA",
+      expiresAt: 1798000000000,
+      suggestedDeviceName: "私のiPhone",
+      scope: "full",
+      routes: [{ kind: "lan", wsUrl: "ws://192.168.1.42:43121/ws", label: "東京LAN" }],
+    });
+    const jpDecoded = decodeSegments(japaneseTicket);
+    expect(jpDecoded.hasEci).toBe(true);
+    expect(jpDecoded.eciAssignment).toBe(26);
+    expect(jpDecoded.decodedText).toBe(japaneseTicket);
 
     const oversized = "x".repeat(900);
     expect(() => encodeQrMatrix(oversized, { eccLevel: "L" })).toThrow(/Version 20 capacity/);

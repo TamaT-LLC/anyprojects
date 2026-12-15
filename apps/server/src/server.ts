@@ -48,7 +48,7 @@ import {
   buildSubscriptionRunnerCallbacks,
   wirePhase5GatewayAndLifecycle,
 } from "./phase5-wiring.js";
-import { CloudflaredService } from "./remote/cloudflared.js";
+import { type CloudflaredReadinessFetchFn, CloudflaredService } from "./remote/cloudflared.js";
 import { CompanionTransportManager } from "./remote/companion-manager.js";
 import { type HostIdentity, loadOrCreateHostIdentity } from "./remote/e2ee-crypto.js";
 import { E2eeCompanionGateway } from "./remote/e2ee-gateway.js";
@@ -234,12 +234,17 @@ export interface StartServerOptions {
   readonly hostName?: string;
   /** Phase 6: LAN port for `E2eeCompanionGateway` (default 43121; 0 for ephemeral in tests). */
   readonly e2eeLanPort?: number;
+  /** Phase 6: fixed loopback port for `E2eeCompanionGateway` tunnel listener (default 43122; 0 for ephemeral in tests). */
+  readonly e2eeTunnelPort?: number;
   /** Phase 6: injectable spawners and push fetch for deterministic tests. */
   readonly cloudflaredSpawner?: ChildProcessSpawner;
+  readonly cloudflaredFetch?: CloudflaredReadinessFetchFn;
   readonly mdnsSpawner?: ChildProcessSpawner;
+  readonly mdnsRegistrationTimeoutMs?: number;
   readonly caffeinateSpawner?: ChildProcessSpawner;
   readonly enableCaffeinate?: boolean;
   readonly pushRelayUrl?: string;
+  readonly allowedPushRelayUrls?: readonly string[];
   readonly pushFetch?: PushFetchFn;
 }
 
@@ -518,9 +523,13 @@ export async function startAnyProjectsServer(
           ...(options.cloudflaredSpawner !== undefined
             ? { spawner: options.cloudflaredSpawner }
             : {}),
+          ...(options.cloudflaredFetch !== undefined ? { fetchFn: options.cloudflaredFetch } : {}),
         });
         const mdns = new MdnsAdvertiser({
           ...(options.mdnsSpawner !== undefined ? { spawner: options.mdnsSpawner } : {}),
+          ...(options.mdnsRegistrationTimeoutMs !== undefined
+            ? { registrationTimeoutMs: options.mdnsRegistrationTimeoutMs }
+            : {}),
         });
         const caffeinateEnabled =
           options.enableCaffeinate ?? options.caffeinateSpawner !== undefined;
@@ -539,14 +548,16 @@ export async function startAnyProjectsServer(
           devicePairing,
           attachClient: (ws, authContext) =>
             wsGateway.attachExternalAuthenticatedClient(ws, authContext),
-          onDevicePaired: (device) => {
+          onDevicePaired: (device, consumedTicketId) => {
             wsGateway.broadcastSystemEvent({
               type: "DeviceTokenIssued",
               device,
+              consumedTicketId,
               at: Date.now(),
             });
           },
           ...(options.e2eeLanPort !== undefined ? { defaultLanPort: options.e2eeLanPort } : {}),
+          ...(options.e2eeTunnelPort !== undefined ? { tunnelPort: options.e2eeTunnelPort } : {}),
         });
 
         const notificationHub = new DesktopNotificationHub();
@@ -565,6 +576,7 @@ export async function startAnyProjectsServer(
           },
           getActiveTurnCount: () => commandQueue.getActiveTurnCount(),
           ...(options.e2eeLanPort !== undefined ? { lanPort: options.e2eeLanPort } : {}),
+          ...(options.e2eeTunnelPort !== undefined ? { tunnelPort: options.e2eeTunnelPort } : {}),
           onStatusUpdated: (status) => {
             wsGateway.broadcastSystemEvent({
               type: "CompanionTransportStatusUpdated",
@@ -583,6 +595,11 @@ export async function startAnyProjectsServer(
         });
         companionManagerRef = companionManager;
 
+        const effectivePushRelayUrl =
+          options.pushRelayUrl ??
+          options.env?.["ANYPROJECTS_PUSH_RELAY_URL"] ??
+          process.env["ANYPROJECTS_PUSH_RELAY_URL"];
+
         const pushDispatcher = new PushNotificationDispatcher({
           hostId: hostIdentity.hostId,
           notificationHub,
@@ -592,7 +609,10 @@ export async function startAnyProjectsServer(
           },
           isDeviceForeground: (deviceId) => wsGateway.isDeviceForeground(deviceId),
           getActiveRoutes: () => companionManager.getActiveRoutes(),
-          ...(options.pushRelayUrl !== undefined ? { relayUrl: options.pushRelayUrl } : {}),
+          ...(effectivePushRelayUrl !== undefined ? { relayUrl: effectivePushRelayUrl } : {}),
+          ...(options.allowedPushRelayUrls !== undefined
+            ? { allowedRelayUrls: options.allowedPushRelayUrls }
+            : {}),
           ...(options.pushFetch !== undefined ? { fetchFn: options.pushFetch } : {}),
         });
         const daemonLifecycle: DaemonLifecycle = new DaemonLifecycle({
@@ -764,6 +784,10 @@ export async function startAnyProjectsServer(
           },
           hostIdentity,
           companionManager,
+          ...(effectivePushRelayUrl !== undefined ? { pushRelayUrl: effectivePushRelayUrl } : {}),
+          ...(options.allowedPushRelayUrls !== undefined
+            ? { allowedPushRelayUrls: options.allowedPushRelayUrls }
+            : {}),
         });
 
         runtimeRefs.commandQueue = commandQueue;

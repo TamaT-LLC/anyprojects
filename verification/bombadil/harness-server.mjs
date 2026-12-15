@@ -3716,8 +3716,17 @@ export async function startHarnessServer(options = {}) {
             ? payload.cloudflaredMode.kind === "named"
               ? {
                   kind: "named",
-                  tunnelTokenOrName: String(payload.cloudflaredMode.tunnelTokenOrName ?? ""),
+                  auth:
+                    payload.cloudflaredMode.auth?.kind === "name"
+                      ? { kind: "name", name: String(payload.cloudflaredMode.auth.name ?? "") }
+                      : {
+                          kind: "token",
+                          token: String(payload.cloudflaredMode.auth?.token ?? ""),
+                        },
                   publicHostname: String(payload.cloudflaredMode.publicHostname ?? ""),
+                  ...(typeof payload.cloudflaredMode.tunnelPort === "number"
+                    ? { tunnelPort: payload.cloudflaredMode.tunnelPort }
+                    : {}),
                 }
               : { kind: "quick" }
             : prev.cloudflaredMode;

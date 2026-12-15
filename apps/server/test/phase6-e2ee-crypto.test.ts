@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from "node:crypto";
 import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -134,6 +135,24 @@ describe("HostIdentity persistence", () => {
       "utf8",
     );
     await expect(loadOrCreateHostIdentity(dir)).rejects.toThrow(/does not match/);
+
+    // Reject non-P-256 curve (e.g. P-384) even when public/private/fingerprint match
+    const p384 = generateKeyPairSync("ec", { namedCurve: "secp384r1" });
+    const p384PubB64 = p384.publicKey.export({ format: "der", type: "spki" }).toString("base64url");
+    const p384PrivB64 = p384.privateKey
+      .export({ format: "der", type: "pkcs8" })
+      .toString("base64url");
+    await writeFile(
+      join(dir, "host-identity.json"),
+      JSON.stringify({
+        ...valid,
+        hostPublicKeyBase64Url: p384PubB64,
+        hostPrivateKeyPkcs8Base64Url: p384PrivB64,
+        hostKeyFingerprint: computeSpkiFingerprintHex(p384PubB64),
+      }),
+      "utf8",
+    );
+    await expect(loadOrCreateHostIdentity(dir)).rejects.toThrow(/P-256/);
   });
 });
 

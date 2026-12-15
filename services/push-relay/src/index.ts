@@ -141,6 +141,9 @@ function validatePushDispatchRequest(
   }
   const typedPlatform: PushPlatform = platform;
 
+  if (!isNonEmptyString(raw.hostId, 256) || /\s/.test(raw.hostId)) {
+    return { ok: false, message: "hostId must be a non-empty string without whitespace" };
+  }
   if (!isNonEmptyString(raw.pushToken, 4_096) || /\s/.test(raw.pushToken)) {
     return { ok: false, message: "pushToken must be a non-empty token without whitespace" };
   }
@@ -191,6 +194,7 @@ function validatePushDispatchRequest(
   }
 
   const validated: {
+    hostId: string;
     platform: PushPlatform;
     pushToken: string;
     kind: string;
@@ -205,6 +209,7 @@ function validatePushDispatchRequest(
     trustLevel?: PushTrustLevel;
     encryptedRoutesHint?: EncryptedRoutesHint;
   } = {
+    hostId: raw.hostId,
     platform: typedPlatform,
     pushToken: raw.pushToken,
     kind: raw.kind,
@@ -234,6 +239,48 @@ function validatePushDispatchRequest(
   }
 
   return { ok: true, value: validated };
+}
+
+class BodyPayloadTooLargeError extends Error {
+  constructor() {
+    super("Request payload exceeds maxBodyBytes");
+    this.name = "BodyPayloadTooLargeError";
+  }
+}
+
+async function readBoundedBodyText(request: Request, maxBodyBytes: number): Promise<string> {
+  if (!request.body) {
+    return "";
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (!value) {
+        continue;
+      }
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBodyBytes) {
+        await reader.cancel().catch(() => {});
+        throw new BodyPayloadTooLargeError();
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(combined);
 }
 
 function readEnvValue(env: PushRelayEnv, ...keys: readonly string[]): string | undefined {
@@ -396,16 +443,15 @@ export function createPushRelayHandler(
 
       let rawBody: string;
       try {
-        rawBody = await request.text();
-      } catch {
+        rawBody = await readBoundedBodyText(request, maxBodyBytes);
+      } catch (err) {
+        if (err instanceof BodyPayloadTooLargeError) {
+          return jsonResponse({ ok: false, error: "payload_too_large" }, 413);
+        }
         return jsonResponse(
           { ok: false, error: "invalid_request", message: "Unreadable body" },
           400,
         );
-      }
-
-      if (new TextEncoder().encode(rawBody).byteLength > maxBodyBytes) {
-        return jsonResponse({ ok: false, error: "payload_too_large" }, 413);
       }
 
       let parsedJson: unknown;

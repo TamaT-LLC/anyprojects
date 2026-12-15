@@ -1,21 +1,22 @@
 import { hostname, networkInterfaces } from "node:os";
-import type {
-  CloudflaredMode,
-  CompanionRouteEndpoint,
-  CompanionTransportStatus,
-  RemoteSleepPolicy,
-  TailscaleStatus,
+import {
+  type CloudflaredMode,
+  type CompanionRouteEndpoint,
+  type CompanionTransportStatus,
+  DEFAULT_E2EE_LAN_PORT,
+  DEFAULT_E2EE_TUNNEL_PORT,
+  type RemoteSleepPolicy,
+  type TailscaleStatus,
 } from "@anyprojects/contracts";
 import type { MainDb } from "../db/main-db.js";
 import type { CompanionSettingsRecord } from "../db/phase5-rows.js";
 import type { CaffeinateService } from "../runtime/caffeinate.js";
+import { errorMessage } from "../runtime/managed-child.js";
 import type { CloudflaredService } from "./cloudflared.js";
 import type { HostIdentity } from "./e2ee-crypto.js";
 import type { E2eeCompanionGateway } from "./e2ee-gateway.js";
 import type { MdnsAdvertiser } from "./mdns.js";
 import type { TailscaleService } from "./tailscale.js";
-
-const DEFAULT_E2EE_LAN_PORT = 43121;
 
 export interface ConfigureCompanionTransportsInput {
   readonly lanEnabled?: boolean;
@@ -39,6 +40,7 @@ export interface CompanionTransportManagerOptions {
   readonly getActiveTurnCount: () => number;
   readonly getLanAddress?: () => string | null;
   readonly lanPort?: number;
+  readonly tunnelPort?: number;
   readonly onStatusUpdated?: (status: CompanionTransportStatus) => void;
   readonly onRoutesUpdated?: (routes: readonly CompanionRouteEndpoint[]) => void;
   readonly now?: () => number;
@@ -88,13 +90,17 @@ export class CompanionTransportManager {
   private readonly options: CompanionTransportManagerOptions;
   private readonly hostName: string;
   private readonly lanPort: number;
+  private readonly tunnelPort: number;
   private readonly getLanAddress: () => string | null;
   private readonly now: () => number;
   private readonly unsubscribeCloudflared: () => void;
+  private readonly unsubscribeMdns: () => void;
 
   private settings: CompanionSettingsRecord;
   private lastRoutes: readonly CompanionRouteEndpoint[] = [];
   private lastCaffeinateActive = false;
+  private lanError: string | undefined;
+  private tunnelError: string | undefined;
   private queue: Promise<unknown> = Promise.resolve();
   private closed = false;
 
@@ -107,6 +113,7 @@ export class CompanionTransportManager {
         .trim() ||
         "AnyProjects Mac");
     this.lanPort = options.lanPort ?? DEFAULT_E2EE_LAN_PORT;
+    this.tunnelPort = options.tunnelPort ?? DEFAULT_E2EE_TUNNEL_PORT;
     this.getLanAddress = options.getLanAddress ?? detectLocalLanIpv4Address;
     this.now = options.now ?? Date.now;
     this.settings = options.mainDb.getCompanionSettings();
@@ -114,6 +121,11 @@ export class CompanionTransportManager {
     this.unsubscribeCloudflared = options.cloudflared.onRouteChange(() => {
       if (!this.closed) {
         this.emitChanges();
+      }
+    });
+    this.unsubscribeMdns = options.mdns.onStatusChange(() => {
+      if (!this.closed) {
+        this.emitChanges(true);
       }
     });
   }
@@ -124,6 +136,9 @@ export class CompanionTransportManager {
 
   initialize(): Promise<CompanionTransportStatus> {
     return this.enqueue(async () => {
+      if (this.closed) {
+        throw new Error("Companion transport manager is closed");
+      }
       this.settings = this.options.mainDb.getCompanionSettings();
       await this.applySettings(this.settings, this.settings.tailscaleEnabled);
       this.lastRoutes = this.getActiveRoutes();
@@ -134,6 +149,9 @@ export class CompanionTransportManager {
 
   configure(input: ConfigureCompanionTransportsInput): Promise<CompanionTransportStatus> {
     return this.enqueue(async () => {
+      if (this.closed) {
+        throw new Error("Companion transport manager is closed");
+      }
       const prev = this.settings;
       const next: CompanionSettingsRecord = {
         lanEnabled: input.lanEnabled ?? prev.lanEnabled,
@@ -190,7 +208,7 @@ export class CompanionTransportManager {
       });
     }
     const cfStatus = this.options.cloudflared.getStatus();
-    if (this.settings.cloudflaredEnabled && cfStatus.wsUrl) {
+    if (this.settings.cloudflaredEnabled && cfStatus.ready && cfStatus.wsUrl) {
       routes.push({
         kind: "cloudflared",
         wsUrl: cfStatus.wsUrl,
@@ -202,7 +220,9 @@ export class CompanionTransportManager {
 
   getStatus(): CompanionTransportStatus {
     const cf = this.options.cloudflared.getStatus();
+    const mdns = this.options.mdns.getStatus();
     const lanPort = this.options.e2eeGateway.getLanPort();
+    const tunnelPort = this.options.e2eeGateway.getTunnelPort();
     return {
       hostId: this.options.hostIdentity.hostId,
       hostName: this.hostName,
@@ -210,13 +230,17 @@ export class CompanionTransportManager {
       hostKeyFingerprint: this.options.hostIdentity.hostKeyFingerprint,
       lanEnabled: this.settings.lanEnabled,
       lanPort,
-      mdnsActive: this.options.mdns.isActive(),
+      ...(this.lanError !== undefined ? { lanError: this.lanError } : {}),
+      mdnsActive: mdns.active,
+      ...(mdns.error !== undefined ? { mdnsError: mdns.error } : {}),
       tailscaleEnabled: this.settings.tailscaleEnabled,
       cloudflaredEnabled: this.settings.cloudflaredEnabled,
       cloudflaredMode: this.settings.cloudflaredMode,
       cloudflaredRunning: cf.running,
       cloudflaredPublicUrl: cf.publicUrl,
       ...(cf.error !== undefined ? { cloudflaredError: cf.error } : {}),
+      tunnelPort,
+      ...(this.tunnelError !== undefined ? { tunnelError: this.tunnelError } : {}),
       sleepPolicy: this.settings.sleepPolicy,
       caffeinateActive: this.options.caffeinate.isActive(),
       activeRoutes: this.getActiveRoutes(),
@@ -226,6 +250,7 @@ export class CompanionTransportManager {
   async close(): Promise<void> {
     this.closed = true;
     this.unsubscribeCloudflared();
+    this.unsubscribeMdns();
     await this.enqueue(async () => {
       await Promise.all([
         this.options.cloudflared.stop().catch(() => undefined),
@@ -274,11 +299,30 @@ export class CompanionTransportManager {
     updateTailscale: boolean,
   ): Promise<void> {
     const tunnelListenerEnabled = settings.cloudflaredEnabled || settings.tailscaleEnabled;
-    await this.options.e2eeGateway.reconfigure({
-      lanEnabled: settings.lanEnabled,
-      tunnelListenerEnabled,
-      lanPort: this.lanPort,
-    });
+    const desiredTunnelPort =
+      settings.cloudflaredEnabled && settings.cloudflaredMode.kind === "named"
+        ? (settings.cloudflaredMode.tunnelPort ?? this.tunnelPort)
+        : this.tunnelPort;
+
+    try {
+      await this.options.e2eeGateway.reconfigure({
+        tunnelListenerEnabled,
+        tunnelPort: desiredTunnelPort,
+      });
+      this.tunnelError = undefined;
+    } catch (err) {
+      this.tunnelError = errorMessage(err);
+    }
+
+    try {
+      await this.options.e2eeGateway.reconfigure({
+        lanEnabled: settings.lanEnabled,
+        lanPort: this.lanPort,
+      });
+      this.lanError = undefined;
+    } catch (err) {
+      this.lanError = errorMessage(err);
+    }
 
     const lanPort = this.options.e2eeGateway.getLanPort();
     if (settings.lanEnabled && lanPort !== null) {

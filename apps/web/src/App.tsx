@@ -715,7 +715,11 @@ export function App() {
         return;
       }
       Promise.resolve(mobileBridge.getPushSettings(hostId))
-        .then((settings) => setMobilePushSettings(settings))
+        .then((settings) => {
+          if (mobileActiveHostId() === hostId) {
+            setMobilePushSettings(settings);
+          }
+        })
         .catch(() => {
           // Ignore unavailable push settings on non-native runtimes.
         });
@@ -728,23 +732,17 @@ export function App() {
       Promise.resolve(mobileBridge.getActiveWsUrl?.() ?? null),
     ])
       .then(([hosts, activeHostId, activeRouteLabel, activeWsUrl]) => {
+        const hostPrefs = activeHostId ? loadMobileModelPreferences(activeHostId) : null;
         batch(() => {
           setMobileHosts(hosts);
           setMobileActiveHostId(activeHostId);
           setMobileActiveRouteLabel(activeRouteLabel);
+          if (hostPrefs?.chatOptions) setChatOptions(hostPrefs.chatOptions);
+          if (hostPrefs?.recentModels) setRecentModels(hostPrefs.recentModels);
         });
-        if (activeHostId) {
-          const hostPrefs = loadMobileModelPreferences(activeHostId);
-          if (hostPrefs.chatOptions || hostPrefs.recentModels) {
-            batch(() => {
-              if (hostPrefs.chatOptions) setChatOptions(hostPrefs.chatOptions);
-              if (hostPrefs.recentModels) setRecentModels(hostPrefs.recentModels);
-            });
-          }
-          syncPushSettingsForHost(activeHostId);
-        }
+        syncPushSettingsForHost(activeHostId);
         if (activeWsUrl && wsClient && activeWsUrl !== wsClient.wsUrl) {
-          wsClient.switchEndpoint({ url: activeWsUrl });
+          wsClient.switchEndpoint({ url: activeWsUrl, resetSubscription: true });
         }
       })
       .catch(() => {
@@ -754,12 +752,20 @@ export function App() {
     const unsubHostState = mobileBridge.onHostStateChanged((snapshot) => {
       const previousHostId = mobileActiveHostId();
       const hostChanged =
-        snapshot.hostSwitched === true ||
-        (snapshot.activeHostId !== null && snapshot.activeHostId !== previousHostId);
+        snapshot.hostSwitched === true || snapshot.activeHostId !== previousHostId;
+      const hostPrefs =
+        hostChanged && snapshot.activeHostId
+          ? loadMobileModelPreferences(snapshot.activeHostId)
+          : null;
       batch(() => {
         setMobileHosts(snapshot.hosts);
         setMobileActiveHostId(snapshot.activeHostId);
         setMobileActiveRouteLabel(snapshot.activeRouteLabel);
+        if (hostChanged) {
+          setChatOptions(hostPrefs?.chatOptions ?? {});
+          setRecentModels(hostPrefs?.recentModels ?? []);
+          setMobilePushSettings(null);
+        }
       });
       if (hostChanged) {
         appliedScopeLanding = false;
@@ -775,13 +781,6 @@ export function App() {
           setModelDraftsByKey({});
           setAppliedConfigByKey({});
         });
-        if (snapshot.activeHostId) {
-          const hostPrefs = loadMobileModelPreferences(snapshot.activeHostId);
-          batch(() => {
-            setChatOptions(hostPrefs.chatOptions ?? {});
-            setRecentModels(hostPrefs.recentModels ?? []);
-          });
-        }
         syncPushSettingsForHost(snapshot.activeHostId);
       }
       if (
@@ -789,7 +788,10 @@ export function App() {
         wsClient &&
         (hostChanged || snapshot.activeWsUrl !== wsClient.wsUrl)
       ) {
-        wsClient.switchEndpoint({ url: snapshot.activeWsUrl });
+        wsClient.switchEndpoint({
+          url: snapshot.activeWsUrl,
+          resetSubscription: hostChanged,
+        });
       }
     });
 
@@ -2266,6 +2268,9 @@ export function App() {
       return;
     }
     if (tab === "work") {
+      if (store.state.projectId === CHAT_SCOPE) {
+        return;
+      }
       const current = rightTab();
       openPanel(
         current === "tasks" || current === "diff" || current === "context" ? current : "tasks",
@@ -2328,12 +2333,14 @@ export function App() {
     setMobilePushSettings(optimistic);
     Promise.resolve(mobileBridge.updatePushSettings(hostId, patch))
       .then((updated) => {
-        if (updated) {
+        if (updated && mobileActiveHostId() === hostId) {
           setMobilePushSettings(updated);
         }
       })
       .catch(() => {
-        setMobilePushSettings(previous);
+        if (mobileActiveHostId() === hostId) {
+          setMobilePushSettings(previous);
+        }
       });
   };
 
@@ -2354,7 +2361,11 @@ export function App() {
           wsClient?.forceInterruptAndDrain({ reason: "Forced by user from drain banner" })
         }
       />
-      <div class="ap-workspace" inert={!!pendingAuthGate()} data-details-open={panels.right()}>
+      <div
+        class="ap-workspace"
+        inert={!!pendingAuthGate() || mobileHostsOpen()}
+        data-details-open={panels.right()}
+      >
         <Show when={panels.overlay()}>
           <button
             type="button"
@@ -2710,6 +2721,7 @@ export function App() {
         activeTab={activeMobileNavTab()}
         attentionCount={activity().attention}
         showHostsTab={mobileBridge !== null}
+        workDisabled={store.state.projectId === CHAT_SCOPE}
         onSelectTab={handleSelectMobileTab}
       />
 

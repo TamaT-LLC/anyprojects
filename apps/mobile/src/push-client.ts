@@ -26,7 +26,7 @@ export interface PushClientOptions {
   readonly routeManager: RouteManager;
   readonly platform: PushPlatform;
   readonly privacyMode?: PushPrivacyMode;
-  readonly sendClientFrame: (frame: ClientFrame) => boolean;
+  readonly sendClientFrame: (frame: ClientFrame, targetHostId?: string) => boolean;
   readonly onPairingDeepLink: (payload: MobilePairingTicketQrPayload) => Promise<void> | void;
 }
 
@@ -168,7 +168,7 @@ export class PushClient {
   private readonly routeManager: RouteManager;
   private readonly platform: PushPlatform;
   private readonly privacyMode: PushPrivacyMode;
-  private readonly sendClientFrame: (frame: ClientFrame) => boolean;
+  private readonly sendClientFrame: (frame: ClientFrame, targetHostId?: string) => boolean;
   private readonly onPairingDeepLink: (
     payload: MobilePairingTicketQrPayload,
   ) => Promise<void> | void;
@@ -250,7 +250,7 @@ export class PushClient {
       // ignore launch URL errors
     }
 
-    await this.requestAndRegister();
+    await this.registerIfGranted();
   }
 
   async stop(): Promise<void> {
@@ -268,7 +268,20 @@ export class PushClient {
     }
   }
 
-  async requestAndRegister(): Promise<void> {
+  async registerIfGranted(): Promise<boolean> {
+    try {
+      const perms = await this.pushNotifications.checkPermissions();
+      if (perms.receive === "granted") {
+        await this.pushNotifications.register();
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  async requestAndRegister(): Promise<boolean> {
     try {
       let perms = await this.pushNotifications.checkPermissions();
       if (perms.receive === "prompt" || perms.receive === "prompt-with-rationale") {
@@ -276,9 +289,12 @@ export class PushClient {
       }
       if (perms.receive === "granted") {
         await this.pushNotifications.register();
+        return true;
       }
+      return false;
     } catch {
       // Push registration failure must never block app startup.
+      return false;
     }
   }
 
@@ -329,7 +345,7 @@ export class PushClient {
           },
         };
 
-    const sent = this.sendClientFrame(frame);
+    const sent = this.sendClientFrame(frame, host.hostId);
     if (sent) {
       this.lastSyncedSignature = signature;
     }

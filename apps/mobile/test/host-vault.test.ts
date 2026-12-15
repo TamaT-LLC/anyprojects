@@ -1,7 +1,7 @@
 import type { E2eeServerAuthOkPayload, MobilePairingTicketQrPayload } from "@anyprojects/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createE2eeSocketFactory } from "../src/e2ee-transport.js";
-import { type DeviceKeyStore, HostVault } from "../src/host-vault.js";
+import { type DeviceKeyStore, DeviceKeyStoreError, HostVault } from "../src/host-vault.js";
 import {
   createInMemorySecureStorageFallback,
   type SecureStoragePluginLike,
@@ -206,5 +206,134 @@ describe("host-vault", () => {
       const val = await secureStorage.get({ key: k });
       expect(val.value ?? "").not.toContain("host_revoked");
     }
+  });
+
+  it("persists empty routes verbatim, preserves index on transient keyStore errors, and fails closed when biometrics are enabled", async () => {
+    const secureStorage = createInMemorySecureStorageFallback();
+    const backingKeys = new Map<string, CryptoKeyPair>();
+    let failGet = false;
+    let failDelete = false;
+    const keyStore: DeviceKeyStore = {
+      async put(id, kp) {
+        backingKeys.set(id, kp);
+      },
+      async get(id) {
+        if (failGet) {
+          throw new DeviceKeyStoreError("Transient read error");
+        }
+        return backingKeys.get(id) ?? null;
+      },
+      async delete(id) {
+        if (failDelete) {
+          throw new DeviceKeyStoreError("Transient delete error");
+        }
+        backingKeys.delete(id);
+      },
+    };
+
+    const vault = new HostVault({ secureStorage, keyStore, platform: "ios" });
+    const pending1 = await vault.beginPairing({
+      v: 1,
+      hostId: "host_edge",
+      hostName: "Edge Mac",
+      hostPubKey: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest",
+      ticketId: "t1",
+      ticketSecret: "s1",
+      expiresAt: Date.now() + 60_000,
+      suggestedDeviceName: "iPhone",
+      scope: "full",
+      routes: [{ kind: "lan", wsUrl: "ws://192.168.1.10:39810/ws", label: "LAN" }],
+    });
+    // Empty routes from server must NOT fall back to QR routes
+    const committed1 = await vault.completePairing(pending1, {
+      t: "e2ee.auth.ok",
+      hostId: "host_edge",
+      hostName: "Edge Mac",
+      deviceId: "dev_edge",
+      deviceName: "iPhone",
+      scope: "full",
+      publicKeyFingerprint: "aa".repeat(32),
+      routeHintKeyHex: "bb".repeat(32),
+      routes: [],
+    });
+    expect(committed1.routes).toEqual([]);
+
+    // Re-pairing with same deviceId generates a distinct keyHandleId & retains key until deleted
+    failDelete = true;
+    const pending2 = await vault.beginPairing({
+      v: 1,
+      hostId: "host_edge",
+      hostName: "Edge Mac",
+      hostPubKey: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest",
+      ticketId: "t2",
+      ticketSecret: "s2",
+      expiresAt: Date.now() + 60_000,
+      suggestedDeviceName: "iPhone",
+      scope: "full",
+      routes: [],
+    });
+    const committed2 = await vault.completePairing(pending2, {
+      t: "e2ee.auth.ok",
+      hostId: "host_edge",
+      hostName: "Edge Mac",
+      deviceId: "dev_edge",
+      deviceName: "iPhone",
+      scope: "full",
+      publicKeyFingerprint: "aa".repeat(32),
+      routeHintKeyHex: "bb".repeat(32),
+      routes: [],
+    });
+    expect(committed2.keyHandleId).not.toBe(committed1.keyHandleId);
+    expect(backingKeys.has(committed1.keyHandleId)).toBe(true);
+
+    // Transient keyStore read error during load() must not drop host_edge from index
+    failDelete = false;
+    failGet = true;
+    const transientReload = new HostVault({ secureStorage, keyStore, platform: "ios" });
+    await transientReload.load();
+    expect(transientReload.listHosts()).toHaveLength(0);
+    // Pending old key handle delete should have been flushed during load()
+    expect(backingKeys.has(committed1.keyHandleId)).toBe(false);
+    expect(backingKeys.has(committed2.keyHandleId)).toBe(true);
+
+    // Once DB recovers, reload restores the preserved host!
+    failGet = false;
+    const recoveredReload = new HostVault({ secureStorage, keyStore, platform: "ios" });
+    await recoveredReload.load();
+    expect(recoveredReload.getHost("host_edge")?.keyHandleId).toBe(committed2.keyHandleId);
+
+    // Biometrics enabled without biometrics plugin must fail closed on buildSessionTarget()
+    await recoveredReload.updateHostSettings("host_edge", { biometricsEnabled: true });
+    await expect(recoveredReload.buildSessionTarget()).rejects.toThrow(/Biometric/i);
+
+    // Purge while pairing must not resurrect host
+    const pending3 = await recoveredReload.beginPairing({
+      v: 1,
+      hostId: "host_edge",
+      hostName: "Edge Mac",
+      hostPubKey: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest",
+      ticketId: "t3",
+      ticketSecret: "s3",
+      expiresAt: Date.now() + 60_000,
+      suggestedDeviceName: "iPhone",
+      scope: "full",
+      routes: [],
+    });
+    const purgePromise = recoveredReload.purgeHost("host_edge");
+    await expect(
+      recoveredReload.completePairing(pending3, {
+        t: "e2ee.auth.ok",
+        hostId: "host_edge",
+        hostName: "Edge Mac",
+        deviceId: "dev_edge_3",
+        deviceName: "iPhone",
+        scope: "full",
+        publicKeyFingerprint: "aa".repeat(32),
+        routeHintKeyHex: "bb".repeat(32),
+        routes: [],
+      }),
+    ).rejects.toThrow(/purged/i);
+    await purgePromise;
+    expect(recoveredReload.getHost("host_edge")).toBeNull();
   });
 });

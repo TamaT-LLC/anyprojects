@@ -19,6 +19,7 @@ import { computeSpkiFingerprintHex, generateRouteHintKeyHex } from "./e2ee-crypt
 const DEVICE_TOKEN_RANDOM_BYTES = 32;
 const PAIRING_SECRET_RANDOM_BYTES = 32;
 const MAX_DEVICE_NAME_LENGTH = 100;
+const MAX_QR_JSON_BYTES = 660;
 const SHA256_HEX_LENGTH = 64;
 const HEX_RE = /^[0-9a-f]+$/i;
 const DEFAULT_SUGGESTED_DEVICE_NAME = "Mobile Companion";
@@ -84,6 +85,19 @@ export interface RegisteredE2eeDevice {
   readonly device: PairedDeviceRecord;
   readonly routeHintKeyHex: string;
 }
+
+export type RedeemAndRegisterResult =
+  | {
+      readonly ok: true;
+      readonly ticketId: string;
+      readonly device: PairedDeviceRecord;
+      readonly routeHintKeyHex: string;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: "invalid_ticket" | "invalid_device" | "storage_error";
+      readonly message: string;
+    };
 
 interface StoredPairingTicket {
   readonly ticketId: string;
@@ -226,8 +240,10 @@ export class DevicePairingService {
     this.pruneExpiredTickets(nowMs);
 
     const ttlMs = input.ttlMs ?? PAIRING_TICKET_TTL_MS;
-    if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
-      throw new Error("ttlMs must be a positive finite number");
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0 || ttlMs > PAIRING_TICKET_TTL_MS) {
+      throw new Error(
+        `ttlMs must be a positive finite number no greater than ${PAIRING_TICKET_TTL_MS}`,
+      );
     }
 
     const suggestedDeviceName = normalizeDeviceName(
@@ -238,15 +254,7 @@ export class DevicePairingService {
     const ticketSecret = randomBytes(PAIRING_SECRET_RANDOM_BYTES).toString("base64url");
     const expiresAt = nowMs + ttlMs;
 
-    this.pairingTickets.set(ticketId, {
-      ticketId,
-      secretHash: hashDeviceToken(ticketSecret),
-      scope,
-      suggestedDeviceName,
-      expiresAt,
-    });
-
-    return {
+    const payload: MobilePairingTicketQrPayload = {
       v: 1,
       hostId: input.hostId,
       hostName: input.hostName,
@@ -257,6 +265,110 @@ export class DevicePairingService {
       suggestedDeviceName,
       scope,
       routes: input.routes,
+    };
+    const byteLen = Buffer.byteLength(JSON.stringify(payload), "utf8");
+    if (byteLen > MAX_QR_JSON_BYTES) {
+      throw new Error(
+        `Pairing QR payload (${byteLen} bytes) exceeds maximum ${MAX_QR_JSON_BYTES} bytes`,
+      );
+    }
+
+    this.pairingTickets.set(ticketId, {
+      ticketId,
+      secretHash: hashDeviceToken(ticketSecret),
+      scope,
+      suggestedDeviceName,
+      expiresAt,
+    });
+
+    return payload;
+  }
+
+  /**
+   * Verifies ticket, registers the E2EE device, and consumes the single-use ticket synchronously.
+   * Preserves the ticket on device key validation or transient storage errors so callers can retry
+   * without losing an unredeemed QR code, while consuming immediately upon DB insert success.
+   */
+  redeemAndRegisterE2eeDevice(input: {
+    readonly ticketId: string;
+    readonly ticketSecret: string;
+    readonly deviceName: string;
+    readonly publicKeySpkiBase64Url: string;
+    readonly routeHintKeyHex?: string;
+    readonly ttlMs?: number | null;
+    readonly nowMs?: number;
+  }): RedeemAndRegisterResult {
+    const nowMs = input.nowMs ?? this.now();
+    this.pruneExpiredTickets(nowMs);
+    const stored = this.pairingTickets.get(input.ticketId);
+    if (!stored) {
+      return { ok: false, reason: "invalid_ticket", message: "Invalid or expired pairing ticket" };
+    }
+    if (nowMs >= stored.expiresAt) {
+      this.pairingTickets.delete(input.ticketId);
+      return { ok: false, reason: "invalid_ticket", message: "Invalid or expired pairing ticket" };
+    }
+    if (
+      typeof input.ticketSecret !== "string" ||
+      input.ticketSecret.length === 0 ||
+      !verifyDeviceTokenHash(input.ticketSecret, stored.secretHash)
+    ) {
+      return { ok: false, reason: "invalid_ticket", message: "Invalid or expired pairing ticket" };
+    }
+
+    let deviceName: string;
+    let normalizedSpki: string;
+    let publicKeyFingerprint: string;
+    let routeHintKeyHex: string;
+    let row: DeviceTokenRow;
+    try {
+      deviceName = normalizeDeviceName(input.deviceName);
+      normalizedSpki = validateP256SpkiPublicKey(input.publicKeySpkiBase64Url);
+      publicKeyFingerprint = computeSpkiFingerprintHex(normalizedSpki);
+      routeHintKeyHex = input.routeHintKeyHex ?? generateRouteHintKeyHex();
+      if (!HEX_RE.test(routeHintKeyHex) || routeHintKeyHex.length !== SHA256_HEX_LENGTH) {
+        throw new Error("routeHintKeyHex must be 64 hex characters");
+      }
+      const id = this.nextId();
+      row = {
+        id,
+        deviceName,
+        scope: stored.scope,
+        tokenHash: `e2ee:${id}`,
+        tokenPrefix: `e2ee_${publicKeyFingerprint.slice(0, 7)}`,
+        authMethod: "e2ee_key",
+        publicKeySpki: normalizedSpki,
+        publicKeyFingerprint,
+        routeHintKeyHex: routeHintKeyHex.toLowerCase(),
+        createdAt: nowMs,
+        expiresAt: input.ttlMs === undefined ? null : resolveExpiresAt(nowMs, input.ttlMs),
+        lastUsedAt: nowMs,
+        revokedAt: null,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        reason: "invalid_device",
+        message: err instanceof Error ? err.message : "Invalid device public key",
+      };
+    }
+
+    try {
+      this.store.insertDeviceToken(row);
+    } catch (err) {
+      return {
+        ok: false,
+        reason: "storage_error",
+        message: err instanceof Error ? err.message : "Failed to persist paired device",
+      };
+    }
+
+    this.pairingTickets.delete(input.ticketId);
+    return {
+      ok: true,
+      ticketId: stored.ticketId,
+      device: toPairedDeviceRecord(row),
+      routeHintKeyHex: row.routeHintKeyHex ?? routeHintKeyHex.toLowerCase(),
     };
   }
 
