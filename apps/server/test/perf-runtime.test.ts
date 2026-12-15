@@ -1961,7 +1961,7 @@ describe("CodeRabbit & Round 2 edge-case regressions (git, concurrency, control-
       notifications: hub,
     });
 
-    const createFakeTransport = () => {
+    const createFakeTransport = (hooks?: { readonly onDestroySoon?: () => void }) => {
       const emitter = new EventEmitter();
       const written: string[] = [];
       let destroyed = false;
@@ -2009,6 +2009,7 @@ describe("CodeRabbit & Round 2 edge-case regressions (git, concurrency, control-
         },
         destroySoon() {
           destroySoonCalls += 1;
+          hooks?.onDestroySoon?.();
           ending = true;
           if (!destroyed) {
             destroyed = true;
@@ -2086,6 +2087,28 @@ describe("CodeRabbit & Round 2 edge-case regressions (git, concurrency, control-
       expect(boundaryWithNl.destroyed).toBe(true);
       expect(boundaryWithNl.written).toEqual([]);
 
+      // Valid request whose UTF-8 byte length (excluding trailing \n) is EXACTLY 1 MiB succeeds and stays open
+      const baseStatusReq = JSON.stringify({
+        kind: "request",
+        id: "exact-1mib",
+        method: "status",
+      });
+      const exactOneMibLine = `${baseStatusReq}${" ".repeat(1024 * 1024 - Buffer.byteLength(baseStatusReq, "utf8"))}`;
+      expect(Buffer.byteLength(exactOneMibLine, "utf8")).toBe(1024 * 1024);
+      const exactOneMibValid = createFakeTransport();
+      ctrl.attachTransport(exactOneMibValid);
+      exactOneMibValid.emitChunk(`${exactOneMibLine}\n`);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(exactOneMibValid.destroyed).toBe(false);
+      expect(exactOneMibValid.destroySoonCalls).toBe(0);
+      expect(exactOneMibValid.destroyCalls).toBe(0);
+      expect(exactOneMibValid.written).toHaveLength(1);
+      expect(JSON.parse(exactOneMibValid.written[0] ?? "{}")).toMatchObject({
+        id: "exact-1mib",
+        ok: true,
+      });
+      exactOneMibValid.destroy();
+
       const overSock = connect(ctrlSock);
       overSock.setEncoding("utf8");
       await new Promise<void>((res, rej) => {
@@ -2159,21 +2182,42 @@ describe("CodeRabbit & Round 2 edge-case regressions (git, concurrency, control-
       expect(oversizeTail.destroyCalls).toBe(0);
       expect(oversizeTail.destroyed).toBe(true);
 
-      // Verify subscribed session is unsubscribed before destroySoon so subsequent pushes never write
-      const subBeforeOversize = createFakeTransport();
-      ctrl.attachTransport(subBeforeOversize);
-      const subLine = JSON.stringify({
-        kind: "request",
-        id: "sub-before-oversize",
-        method: "notifications.subscribe",
+      // Verify subscribed session is unsubscribed strictly BEFORE destroySoon so subsequent pushes never write
+      const lifecycleEvents: string[] = [];
+      let unsubscribeCalls = 0;
+      const origSubscribe = hub.subscribe.bind(hub);
+      const subscribeSpy = vi.spyOn(hub, "subscribe").mockImplementation((listener) => {
+        const origUnsub = origSubscribe(listener);
+        return () => {
+          unsubscribeCalls += 1;
+          lifecycleEvents.push("unsubscribe");
+          origUnsub();
+        };
       });
-      subBeforeOversize.emitChunk(`${subLine}\n${"x".repeat(1024 * 1024 + 1)}\n`);
-      await new Promise((r) => setTimeout(r, 20));
-      expect(subBeforeOversize.written).toHaveLength(1);
-      expect(subBeforeOversize.destroySoonCalls).toBe(1);
-      expect(subBeforeOversize.destroyCalls).toBe(0);
-      hub.publish({ kind: "worker_finished", projectId: "p1", title: "After", body: "ignored" });
-      expect(subBeforeOversize.written).toHaveLength(1);
+      try {
+        const subBeforeOversize = createFakeTransport({
+          onDestroySoon: () => {
+            lifecycleEvents.push("destroySoon");
+          },
+        });
+        ctrl.attachTransport(subBeforeOversize);
+        const subLine = JSON.stringify({
+          kind: "request",
+          id: "sub-before-oversize",
+          method: "notifications.subscribe",
+        });
+        subBeforeOversize.emitChunk(`${subLine}\n${"x".repeat(1024 * 1024 + 1)}\n`);
+        await new Promise((r) => setTimeout(r, 20));
+        expect(subBeforeOversize.written).toHaveLength(1);
+        expect(subBeforeOversize.destroySoonCalls).toBe(1);
+        expect(subBeforeOversize.destroyCalls).toBe(0);
+        expect(unsubscribeCalls).toBe(1);
+        expect(lifecycleEvents).toEqual(["unsubscribe", "destroySoon"]);
+        hub.publish({ kind: "worker_finished", projectId: "p1", title: "After", body: "ignored" });
+        expect(subBeforeOversize.written).toHaveLength(1);
+      } finally {
+        subscribeSpy.mockRestore();
+      }
 
       // 3. send() catches encodeControlSocketLine failures, closes connection immediately via destroy(), and never rejects handleLine
       returnUnserializable = true;
@@ -2394,6 +2438,7 @@ describe("CodeRabbit & Round 2 edge-case regressions (git, concurrency, control-
           },
           (resp) => {
             const chunks: Buffer[] = [];
+            resp.once("error", rej);
             resp.on("data", (chunk: Buffer) => chunks.push(chunk));
             resp.on("end", () =>
               res({
