@@ -2596,14 +2596,23 @@ describe("Orchestrator WeakMap StateIndex Differential & Immutability Verificati
     };
 
     try {
-      const primaryRepoId = "repo-z-primary";
+      const primaryRepoId = "~repo-primary";
       const unicodeE000RepoId = "repo-\uE000";
       const unicode10000RepoId = "repo-\u{10000}";
       const mixedUpperRepoId = "repo-B";
       const mixedLowerRepoId = "repo-a";
 
-      // Confirm JS UTF-16 `<` genuinely disagrees with SQLite BINARY for U+E000 vs U+10000.
+      // Confirm JS UTF-16 `<` genuinely disagrees with SQLite BINARY for U+E000 vs U+10000,
+      // and primaryRepoId sorts strictly after both in SQLite BINARY (UTF-8) and UTF-16 order.
       expect(unicode10000RepoId < unicodeE000RepoId).toBe(true);
+      expect(
+        Buffer.compare(Buffer.from(unicodeE000RepoId, "utf8"), Buffer.from(primaryRepoId, "utf8")),
+      ).toBeLessThan(0);
+      expect(
+        Buffer.compare(Buffer.from(unicode10000RepoId, "utf8"), Buffer.from(primaryRepoId, "utf8")),
+      ).toBeLessThan(0);
+      expect(unicodeE000RepoId < primaryRepoId).toBe(true);
+      expect(unicode10000RepoId < primaryRepoId).toBe(true);
 
       commitCmd({
         type: "CreateProject",
