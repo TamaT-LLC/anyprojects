@@ -1,0 +1,377 @@
+import {
+  type ClientFrame,
+  type CompanionRouteEndpoint,
+  type MobilePairingTicketQrPayload,
+  parseMobilePairingDeepLink,
+  parseMobilePairingQrPayload,
+} from "@anyprojects/contracts";
+import { App as WebApp } from "@anyprojects/web/App.js";
+import type {
+  MobileHapticKind,
+  MobileHostSettingsPatch,
+  MobileHostStateSnapshot,
+  MobilePlatformBridge,
+  MobilePushSettingsPatch,
+  MobileScannedPairingQr,
+} from "@anyprojects/web/mobile-bridge.js";
+import type { WebSocketLike } from "@anyprojects/web/ws-client.js";
+import "@anyprojects/web/styles.css";
+import { render } from "solid-js/web";
+import { createE2eeSocketFactory } from "./e2ee-transport.js";
+import { HostVault } from "./host-vault.js";
+import {
+  detectMobilePlatform,
+  type NativePluginRegistry,
+  resolveNativePlugins,
+} from "./native-plugins.js";
+import { PushClient } from "./push-client.js";
+import { RouteManager } from "./route-manager.js";
+
+export interface MobileShellRuntimeOptions {
+  readonly plugins?: Partial<NativePluginRegistry>;
+  readonly createRawSocket?: (url: string) => WebSocketLike;
+  readonly installWebSocketShim?: boolean;
+}
+
+export interface MobileShellRuntime {
+  readonly plugins: NativePluginRegistry;
+  readonly vault: HostVault;
+  readonly routeManager: RouteManager;
+  readonly pushClient: PushClient;
+  readonly bridge: MobilePlatformBridge;
+  readonly start: () => Promise<void>;
+  readonly stop: () => Promise<void>;
+}
+
+function isPlainRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function countPendingPermissionsFromSnapshot(
+  snapshotFrame: Readonly<Record<string, unknown>>,
+): number {
+  const state = snapshotFrame["state"];
+  if (!isPlainRecord(state)) {
+    return 0;
+  }
+  const permissions = state["permissions"];
+  if (!isPlainRecord(permissions)) {
+    return 0;
+  }
+  let count = 0;
+  for (const perm of Object.values(permissions)) {
+    if (isPlainRecord(perm) && perm["status"] === "pending") {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function parsePairingInput(rawText: string): MobilePairingTicketQrPayload | null {
+  return parseMobilePairingDeepLink(rawText) ?? parseMobilePairingQrPayload(rawText);
+}
+
+/**
+ * Bootstraps the Capacitor mobile shell runtime: Keychain/Keystore vault, E2EE WebSocket
+ * transport, 3-tier RouteManager, PushClient, and `window.__ANYPROJECTS_MOBILE__`.
+ */
+export async function createMobileShellRuntime(
+  options: MobileShellRuntimeOptions = {},
+): Promise<MobileShellRuntime> {
+  const plugins = await resolveNativePlugins(options.plugins);
+  const platform = detectMobilePlatform();
+  const vault = new HostVault({
+    secureStorage: plugins.secureStorage,
+    biometrics: plugins.biometrics,
+    platform,
+  });
+
+  await vault.load();
+
+  let activeHostConnectedId: string | null = null;
+  let activeSendPlaintext: ((json: string) => void) | null = null;
+  let activeForceReconnect: (() => void) | null = null;
+  const attentionCountByHostId = new Map<string, number>();
+  const hostStateListeners = new Set<(snapshot: MobileHostStateSnapshot) => void>();
+
+  const sendClientFrame = (frame: ClientFrame): boolean => {
+    if (!activeSendPlaintext) {
+      return false;
+    }
+    activeSendPlaintext(JSON.stringify(frame));
+    return true;
+  };
+
+  const triggerReconnect = (): void => {
+    if (activeForceReconnect) {
+      activeForceReconnect();
+    }
+  };
+
+  let routeManager!: RouteManager;
+  let pushClient!: PushClient;
+
+  routeManager = new RouteManager({
+    vault,
+    zeroconf: plugins.zeroconf,
+    network: plugins.network,
+    app: plugins.app,
+    onReconnectNeeded: triggerReconnect,
+    onPresenceChange: (isActive) => {
+      sendClientFrame({ t: "clientPresence", foreground: isActive });
+    },
+  });
+
+  const emitHostStateSnapshot = (): void => {
+    const activeId = vault.getActiveHostId();
+    const activeRoute = routeManager.selectBestRouteForActiveTarget();
+    const snapshot: MobileHostStateSnapshot = {
+      hosts: vault.toHostSummaries((host) => {
+        const best = routeManager.selectBestRouteForHost(host);
+        const mdns = routeManager.getDiscoveredMdnsRoute(host.hostId);
+        const pendingAttentionCount = attentionCountByHostId.get(host.hostId);
+        return {
+          connected: activeHostConnectedId === host.hostId,
+          ...(best ? { activeTransport: best.transport, activeRouteLabel: best.label } : {}),
+          ...(pendingAttentionCount !== undefined ? { pendingAttentionCount } : {}),
+          ...(mdns ? { localUrl: mdns.wsUrl } : {}),
+        };
+      }),
+      activeHostId: activeId,
+      activeRouteLabel: activeRoute?.label ?? null,
+    };
+    for (const listener of hostStateListeners) {
+      listener(snapshot);
+    }
+  };
+
+  vault.subscribe(emitHostStateSnapshot);
+  routeManager.subscribe(emitHostStateSnapshot);
+
+  pushClient = new PushClient({
+    pushNotifications: plugins.pushNotifications,
+    app: plugins.app,
+    vault,
+    routeManager,
+    platform,
+    sendClientFrame,
+    onPairingDeepLink: async (qrPayload) => {
+      await vault.beginPairing(qrPayload);
+      triggerReconnect();
+    },
+  });
+
+  const CapturedNativeWebSocket =
+    typeof globalThis.WebSocket === "function" ? globalThis.WebSocket : undefined;
+  const resolvedRawSocketFactory =
+    options.createRawSocket ??
+    (CapturedNativeWebSocket
+      ? (url: string) => new CapturedNativeWebSocket(url) as unknown as WebSocketLike
+      : undefined);
+
+  const createSocket = createE2eeSocketFactory({
+    ...(resolvedRawSocketFactory ? { createRawSocket: resolvedRawSocketFactory } : {}),
+    getSessionTarget: () => {
+      const candidate = routeManager.selectBestRouteForActiveTarget();
+      return vault.buildSessionTarget(candidate?.wsUrl);
+    },
+    onAuthOk: (authOk, target) => {
+      const pending = vault.getPendingPairing();
+      if (target.auth.kind === "pair" && pending && pending.qrPayload.hostId === authOk.hostId) {
+        void vault.completePairing(pending, authOk);
+      } else {
+        void vault.recordResumeAuthOk(authOk);
+      }
+      const route = routeManager.selectBestRouteForActiveTarget();
+      if (route) {
+        routeManager.markRouteSucceeded(authOk.hostId, route);
+      }
+    },
+    onSocketReady: (sendPlaintext, forceReconnect, target) => {
+      activeHostConnectedId = target.hostId;
+      activeSendPlaintext = sendPlaintext;
+      activeForceReconnect = forceReconnect;
+      pushClient.resetSyncState();
+      sendClientFrame({ t: "clientPresence", foreground: routeManager.isAppActive() });
+      pushClient.syncPushSubscription(true);
+      emitHostStateSnapshot();
+    },
+    onSocketClosed: (target) => {
+      if (activeHostConnectedId === target.hostId) {
+        activeHostConnectedId = null;
+        activeSendPlaintext = null;
+        activeForceReconnect = null;
+        emitHostStateSnapshot();
+      }
+    },
+    onDecryptedMessage: (plaintext, target) => {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(plaintext);
+      } catch {
+        return;
+      }
+      if (!isPlainRecord(parsed)) {
+        return;
+      }
+      if (parsed["t"] === "system" && isPlainRecord(parsed["event"])) {
+        const ev = parsed["event"];
+        if (ev["type"] === "CompanionRoutesUpdated" && typeof ev["hostId"] === "string") {
+          const routes = Array.isArray(ev["routes"])
+            ? (ev["routes"] as readonly CompanionRouteEndpoint[])
+            : [];
+          void routeManager.applyServerRoutes(ev["hostId"], routes);
+        }
+      } else if (parsed["t"] === "snapshot") {
+        attentionCountByHostId.set(target.hostId, countPendingPermissionsFromSnapshot(parsed));
+        emitHostStateSnapshot();
+      }
+    },
+    onHandshakeError: (_err, target) => {
+      if (target.wsUrlOverride) {
+        routeManager.markRouteFailed(target.hostId, target.wsUrlOverride);
+      }
+    },
+    onRemoteRevoked: (hostId) => {
+      attentionCountByHostId.delete(hostId);
+      if (activeHostConnectedId === hostId) {
+        activeHostConnectedId = null;
+        activeSendPlaintext = null;
+        activeForceReconnect = null;
+      }
+      void vault.purgeHost(hostId);
+    },
+  });
+
+  if (options.installWebSocketShim !== false && CapturedNativeWebSocket) {
+    const E2eeMobileWebSocket = function MobileWebSocket(
+      this: unknown,
+      url: string | URL,
+    ): WebSocketLike {
+      const resolvedUrl = typeof url === "string" ? url : url.toString();
+      return createSocket(resolvedUrl);
+    } as unknown as typeof WebSocket;
+
+    Object.assign(E2eeMobileWebSocket, {
+      CONNECTING: 0,
+      OPEN: 1,
+      CLOSING: 2,
+      CLOSED: 3,
+    });
+    globalThis.WebSocket = E2eeMobileWebSocket;
+  }
+
+  const bridge: MobilePlatformBridge = {
+    platform,
+    getHosts: () =>
+      vault.toHostSummaries((host) => {
+        const best = routeManager.selectBestRouteForHost(host);
+        const mdns = routeManager.getDiscoveredMdnsRoute(host.hostId);
+        const pendingAttentionCount = attentionCountByHostId.get(host.hostId);
+        return {
+          connected: activeHostConnectedId === host.hostId,
+          ...(best ? { activeTransport: best.transport, activeRouteLabel: best.label } : {}),
+          ...(pendingAttentionCount !== undefined ? { pendingAttentionCount } : {}),
+          ...(mdns ? { localUrl: mdns.wsUrl } : {}),
+        };
+      }),
+    getActiveHostId: () => vault.getActiveHostId(),
+    getActiveRouteLabel: () => routeManager.selectBestRouteForActiveTarget()?.label ?? null,
+    selectHost: async (hostId: string) => {
+      await vault.selectHost(hostId);
+      triggerReconnect();
+    },
+    scanPairingQr: async (): Promise<MobileScannedPairingQr | null> => {
+      const supported = await plugins.barcodeScanner.isSupported?.();
+      if (supported && !supported.supported) {
+        return { rawText: "", cancelled: true };
+      }
+      await plugins.barcodeScanner.requestPermissions?.();
+      const result = await plugins.barcodeScanner.scan({ formats: ["QR_CODE"] });
+      const rawText =
+        result.barcodes[0]?.rawValue?.trim() ?? result.barcodes[0]?.displayValue?.trim() ?? "";
+      if (!rawText) {
+        return { rawText: "", cancelled: true };
+      }
+      const payload = parsePairingInput(rawText);
+      if (payload) {
+        await vault.beginPairing(payload);
+        triggerReconnect();
+      }
+      return { rawText };
+    },
+    removeHost: async (hostId: string) => {
+      await vault.purgeHost(hostId);
+      triggerReconnect();
+    },
+    updateHostSettings: async (hostId: string, patch: MobileHostSettingsPatch) => {
+      await vault.updateHostSettings(hostId, patch);
+      if (vault.getActiveHostId() === hostId) {
+        triggerReconnect();
+      }
+    },
+    haptic: async (kind: MobileHapticKind) => {
+      if (kind === "light") {
+        await plugins.haptics.impact({ style: "LIGHT" });
+        return;
+      }
+      await plugins.haptics.notification({
+        type: kind === "success" ? "SUCCESS" : "WARNING",
+      });
+    },
+    onDeepLink: (cb) => pushClient.onDeepLink(cb),
+    onHostStateChanged: (cb) => {
+      hostStateListeners.add(cb);
+      return () => {
+        hostStateListeners.delete(cb);
+      };
+    },
+    getPushSettings: (hostId: string) => vault.getPushSettings(hostId),
+    updatePushSettings: async (hostId: string, settings: MobilePushSettingsPatch) => {
+      const updated = await vault.updatePushSettings(hostId, settings);
+      pushClient.syncPushSubscription(true);
+      return updated;
+    },
+  };
+
+  if (typeof window !== "undefined") {
+    window.__ANYPROJECTS_MOBILE__ = bridge;
+  } else {
+    (globalThis as { __ANYPROJECTS_MOBILE__?: MobilePlatformBridge }).__ANYPROJECTS_MOBILE__ =
+      bridge;
+  }
+
+  return {
+    plugins,
+    vault,
+    routeManager,
+    pushClient,
+    bridge,
+    async start() {
+      await plugins.statusBar.setStyle({ style: "DARK" }).catch(() => undefined);
+      await plugins.statusBar.setBackgroundColor?.({ color: "#09090b" }).catch(() => undefined);
+      await routeManager.start();
+      await pushClient.start();
+    },
+    async stop() {
+      await pushClient.stop();
+      await routeManager.stop();
+    },
+  };
+}
+
+async function bootstrapMobileApp(): Promise<void> {
+  const root = document.getElementById("root");
+  if (!root) {
+    return;
+  }
+  const runtime = await createMobileShellRuntime({
+    installWebSocketShim: true,
+  });
+  await runtime.start();
+  render(() => WebApp(), root);
+}
+
+if (typeof document !== "undefined" && document.getElementById("root")) {
+  void bootstrapMobileApp();
+}
