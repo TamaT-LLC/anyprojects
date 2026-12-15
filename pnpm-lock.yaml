@@ -58,6 +58,37 @@ importers:
         specifier: ^3.2.4
         version: 3.2.7(@types/node@22.20.8)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.15)
 
+  apps/mobile:
+    dependencies:
+      '@anyprojects/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@anyprojects/web':
+        specifier: workspace:*
+        version: link:../web
+      solid-js:
+        specifier: ^1.9.9
+        version: 1.9.20
+      ulid:
+        specifier: ^3.0.2
+        version: 3.0.2
+    devDependencies:
+      '@tailwindcss/vite':
+        specifier: ^4.1.0
+        version: 4.3.5(vite@6.4.6(@types/node@22.20.8)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.15))
+      tailwindcss:
+        specifier: ^4.1.0
+        version: 4.3.5
+      vite:
+        specifier: ^6.3.5
+        version: 6.4.6(@types/node@22.20.8)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.15)
+      vite-plugin-solid:
+        specifier: ^2.11.17
+        version: 2.11.17(solid-js@1.9.20)(vite@6.4.6(@types/node@22.20.8)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.15))
+      vitest:
+        specifier: ^3.2.4
+        version: 3.2.7(@types/node@22.20.8)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.15)
+
   apps/server:
     dependencies:
       '@anyprojects/acp-adapters':
