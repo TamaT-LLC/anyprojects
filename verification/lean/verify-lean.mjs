@@ -87,6 +87,11 @@ const AUXILIARY_AUDIT_TARGETS = [
     theorem: "TurnContract.coordinator_untrusted_spawn_waits_human",
   },
   {
+    id: "aux-pairing-ticket-expired",
+    file: "TurnContractAndSafety.lean",
+    theorem: "TurnContract.pairingTicket_expired_rejected",
+  },
+  {
     id: "aux-circuit-trip",
     file: "CircuitBreakerAndArena.lean",
     theorem: "CircuitArena.tripCircuit_blocks_and_excludes_failed",

@@ -76,6 +76,24 @@ Coordinator と議論中に思いついた別件の修正や調査を、Coordina
   * 外部入力（PR コメント・Slack メッセージ等）から起動したターンはすべて `trust_level = "untrusted"` としてマークする。
   * `untrusted` 起因のターンでは、Coordinator による `spawn_worker` 実行およびファイル変更・外部通信を伴う Permission は自動承認されず、**必ず人間の明示承認ゲート**を通す（プロンプトインジェクション経由の RCE 防止）。
 
+### 2.8 Mobile Companion（iOS / Android E2EE シェル）
+スマートフォン（iOS / Android Capacitor 薄型シェル）からローカル稼働中の Mac デーモンへ安全に接続し、外出先から承認・指示・監視を行う機能。
+
+* **3経路トランスポート（既定はすべて OFF）**:
+  1. **LAN Direct (mDNS)**: 同一ローカルネットワーク上の直接 WebSocket 接続（macOS `dns-sd` による `_anyprojects._tcp` 広告。TXT レコードに秘密情報や個人情報は含めない）。
+  2. **Tailscale**: Tailnet 上の `tailscale serve` (`wss://`) 経路。
+  3. **Cloudflare Tunnel**: `cloudflared` による外部公開経路（一時 URL を発行する **Quick Tunnel** と、独自ドメインに固定する **Named Tunnel** を選択可能）。
+* **エンドツーエンド暗号化 (`ap-e2ee-v1`) & 5分間ワンタイム QR ペアリング**:
+  * **Settings & status → Remote access** の **Pair Mobile App (QR)** から、5分間有効なワンタイムの `MobilePairingTicketQrPayload`（`anyprojects://pair?p=<base64url>`）を発行する。
+  * クライアントとサーバーは P-256 ECDH + ECDSA（ホスト識別鍵ピン留め）と HKDF-SHA256・AES-256-GCM によりトランスポート層とは独立した E2EE チャネルを確立し、1回限りのチケット消費後は端末固有の P-256 デバイス鍵（`authMethod: "e2ee_key"`）で再認証する。
+  * **Paired Devices** では `E2EE Key` と従来の `Token` を区別して表示し、公開鍵フィンガープリント確認と即時失効（WS・Push 両方を遮断）が行える。
+* **Mac スリープ抑止ポリシー (`caffeinate`)**:
+  * リモート利用時の応答性を保つため、**Mac Sleep Policy** を `ac_only`（AC 電源接続時のみスリープ抑止・推奨）、`always`（バッテリー時も含め常時抑止）、`off`（ターン実行中のみ `-i`）から選択できる。
+* **モバイル UX・RAM-only 保護・Push 通知**:
+  * `Full` スコープ接続時は `@chats` 中心の Chat-First、Supervisor スコープ接続時は **Inbox** 自動表示で迅速な承認フローを提供する。
+  * モバイルシェル上では会話・共有情報・PR の下書きや生トークンを `localStorage` / `sessionStorage` に保存せず、すべて RAM のみに保持する。
+  * Push 通知はステートレス中継（`services/push-relay`）経由で配信し、プライバシーモード（`summary` / `redacted`）およびイベント種別フィルタ（`untrusted_approval` / `permission_requested` / `worker_finished` / `worker_failed` / `quota_failover` / `reminder_triggered` / `conflict_detected`）を端末単位で設定できる。`untrusted` 権限要求はロック画面からのクイック承認を許可しない。
+
 ---
 
 ## 3. 会話を中心にしたプロジェクト画面
@@ -119,7 +137,7 @@ Coordinator の初回の例文は下書きに入り、ユーザーが送信す�
 * **Tasks** はリストとカンバンを切り替えられる。進行中・選択待ちの Arena は比較単位で1件と数える。各案の状態を調べるときは **Individual tasks** を開く。タスクの依頼は Coordinator の下書きを用意し、既存の下書きがあれば保持する。手動で作成した Worker は自動でタスクにはならない。
 * **Changes** で Workspace の Worker を選ぶと作業要約と次の作業を表示し、Git 差分と PR 操作は表示しない。ローカル画面では初回利用時に作成される保存先のパスを案内する。接続済みの Worker は自身のリポジトリとベースブランチを使う。
 * **Changes** では要約、次の作業、競合と変更範囲を先に確認し、必要なファイルを選んで差分を開く。進捗行の **Changes** から、会話の購読先を変えずに別の Worker の変更を確認できる。対象の選択、競合、差分、PR の作成先と下書きを同じスレッドに揃える。
-* **Settings & status** を開くと、**General** でエンジンや作業環境、**Subscriptions** で外部イベントと定期実行、**Remote access** でペアリングやホストの更新操作を管理できる。Remote Supervisor の操作範囲は `@anyprojects/contracts` に従う。
+* **Settings & status** を開くと、**General** でエンジンや作業環境、**Subscriptions** で外部イベントと定期実行、**Remote access** で 3 経路（LAN Direct / Tailscale / Cloudflare Tunnel）・Mac スリープポリシー・QR モバイルペアリング・ペアリング済み端末やホストの更新操作を管理できる。Remote Supervisor の操作範囲は `@anyprojects/contracts` に従う。
 
 ### 3.4 レイアウトと入力の保持
 

@@ -150,6 +150,8 @@ importers:
 
   packages/contracts: {}
 
+  services/push-relay: {}
+
 packages:
 
   '@agentclientprotocol/claude-agent-acp@0.117.1':

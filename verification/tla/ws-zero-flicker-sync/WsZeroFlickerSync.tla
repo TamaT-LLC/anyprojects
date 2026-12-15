@@ -28,6 +28,7 @@ VARIABLES
   srvLen,                  \* 0..MaxLen: accumulated server liveBuffer / durable text length
   sentOff,                 \* 0..MaxLen: per-connection sent UTF-16 offset on server
   connState,               \* "connected" | "disconnected" | "resubscribing"
+  routeKind,               \* "lan" | "tailscale" | "cloudflared"
   cliMsg,                  \* "none" | "streaming" | "completed"
   cliSeq,                  \* 0..2: client store.seq
   cliText,                 \* Sequence over {"a", "b"}: client store.items[mid].text
@@ -37,13 +38,14 @@ VARIABLES
 
 vars == <<
   srvMsg, srvSeq, srvLen, sentOff,
-  connState, cliMsg, cliSeq, cliText, needBodyRepair,
+  connState, routeKind, cliMsg, cliSeq, cliText, needBodyRepair,
   streamSentBeforeStart, streamSentAfterComplete
 >>
 
 FullText == <<"a", "b">>
 MsgStatuses == {"none", "streaming", "completed"}
 ConnStates == {"connected", "disconnected", "resubscribing"}
+RouteKinds == {"lan", "tailscale", "cloudflared"}
 ValidTexts == {<<>>, <<"a">>, <<"a", "b">>}
 
 ServerPrefix(k) == IF k = 0 THEN <<>> ELSE SubSeq(FullText, 1, k)
@@ -63,6 +65,7 @@ Init ==
   /\ srvLen = 0
   /\ sentOff = 0
   /\ connState = "connected"
+  /\ routeKind = "lan"
   /\ cliMsg = "none"
   /\ cliSeq = 0
   /\ cliText = <<>>
@@ -80,7 +83,7 @@ ServerStartMessage ==
         THEN /\ cliMsg' = "streaming"
              /\ cliSeq' = 1
         ELSE UNCHANGED <<cliMsg, cliSeq>>
-  /\ UNCHANGED <<srvLen, connState, cliText, needBodyRepair, streamSentBeforeStart, streamSentAfterComplete>>
+  /\ UNCHANGED <<srvLen, connState, routeKind, cliText, needBodyRepair, streamSentBeforeStart, streamSentAfterComplete>>
 
 \* Models a missed message.started delta on the wire so TLC exercises prevSeq gap detection
 \* when message.completed { prevSeq: 1, seq: 2 } later arrives with cliSeq = 0.
@@ -90,14 +93,14 @@ ServerStartMessageDeltaDropped ==
   /\ srvMsg' = "streaming"
   /\ srvSeq' = 1
   /\ sentOff' = 0
-  /\ UNCHANGED <<srvLen, connState, cliMsg, cliSeq, cliText, needBodyRepair, streamSentBeforeStart, streamSentAfterComplete>>
+  /\ UNCHANGED <<srvLen, connState, routeKind, cliMsg, cliSeq, cliText, needBodyRepair, streamSentBeforeStart, streamSentAfterComplete>>
 
 \* Server appends ephemeral text chunk to liveBuffer[mid] (no frame pushed yet — I2).
 ServerAppendChunk ==
   /\ srvMsg = "streaming"
   /\ srvLen < MaxLen
   /\ srvLen' = srvLen + 1
-  /\ UNCHANGED <<srvMsg, srvSeq, sentOff, connState, cliMsg, cliSeq, cliText, needBodyRepair, streamSentBeforeStart, streamSentAfterComplete>>
+  /\ UNCHANGED <<srvMsg, srvSeq, sentOff, connState, routeKind, cliMsg, cliSeq, cliText, needBodyRepair, streamSentBeforeStart, streamSentAfterComplete>>
 
 \* Server pull-flushes slice [sentOff, end) to connected client (I2 conflation).
 \* Client applies computeStreamAppend:
@@ -119,7 +122,7 @@ ServerFlushStream ==
                           /\ UNCHANGED cliText
                      ELSE /\ cliText' = ApplyStreamChunk(cliText, sentOff, end)
                           /\ UNCHANGED connState
-  /\ UNCHANGED <<srvMsg, srvSeq, srvLen, cliMsg, cliSeq, needBodyRepair>>
+  /\ UNCHANGED <<srvMsg, srvSeq, srvLen, routeKind, cliMsg, cliSeq, needBodyRepair>>
 
 \* Replayed / overlapping stream slice arrives (off <= Len(cliText)) verifying
 \* idempotent UTF-16 offset merge in computeStreamAppend.
@@ -132,7 +135,7 @@ DeliverOverlapStream ==
        \E end \in (off + 1)..srvLen :
          /\ cliText' = ApplyStreamChunk(cliText, off, end)
          /\ sentOff' = IF end > sentOff THEN end ELSE sentOff
-  /\ UNCHANGED <<srvMsg, srvSeq, srvLen, connState, cliMsg, cliSeq, needBodyRepair, streamSentBeforeStart, streamSentAfterComplete>>
+  /\ UNCHANGED <<srvMsg, srvSeq, srvLen, connState, routeKind, cliMsg, cliSeq, needBodyRepair, streamSentBeforeStart, streamSentAfterComplete>>
 
 \* Models a dropped ephemeral stream frame (server sentOff advances while client misses slice),
 \* exercising both forward-gap resubscribe (off > have) and message.completed requestBody repair.
@@ -142,7 +145,7 @@ DropStreamFrame ==
   /\ cliMsg = "streaming"
   /\ sentOff < srvLen
   /\ sentOff' = sentOff + 1
-  /\ UNCHANGED <<srvMsg, srvSeq, srvLen, connState, cliMsg, cliSeq, cliText, needBodyRepair, streamSentBeforeStart, streamSentAfterComplete>>
+  /\ UNCHANGED <<srvMsg, srvSeq, srvLen, connState, routeKind, cliMsg, cliSeq, cliText, needBodyRepair, streamSentBeforeStart, streamSentAfterComplete>>
 
 \* Server flushes remaining tail strictly BEFORE emitting delta { prevSeq: 1, seq: 2, message.completed } (I3),
 \* then deletes liveBuffer and marks message completed so no post-complete stream can ever follow.
@@ -169,20 +172,32 @@ ServerCompleteMessage ==
                      /\ connState' = "resubscribing"
                      /\ UNCHANGED <<sentOff, cliMsg, cliSeq, cliText, needBodyRepair>>
         ELSE UNCHANGED <<sentOff, connState, cliMsg, cliSeq, cliText, needBodyRepair>>
-  /\ UNCHANGED <<srvLen, streamSentBeforeStart, streamSentAfterComplete>>
+  /\ UNCHANGED <<srvLen, routeKind, streamSentBeforeStart, streamSentAfterComplete>>
 
 \* Client disconnects before reaching synchronized completion.
 ClientDisconnect ==
   /\ connState = "connected"
   /\ ~(srvMsg = "completed" /\ cliMsg = "completed" /\ cliSeq = srvSeq /\ ~needBodyRepair)
   /\ connState' = "disconnected"
-  /\ UNCHANGED <<srvMsg, srvSeq, srvLen, sentOff, cliMsg, cliSeq, cliText, needBodyRepair, streamSentBeforeStart, streamSentAfterComplete>>
+  /\ UNCHANGED <<srvMsg, srvSeq, srvLen, sentOff, routeKind, cliMsg, cliSeq, cliText, needBodyRepair, streamSentBeforeStart, streamSentAfterComplete>>
 
 \* Disconnected client reconnects and sends subscribe { epoch, lastSeq, liveThreads }.
 ClientReconnect ==
   /\ connState = "disconnected"
   /\ connState' = "resubscribing"
-  /\ UNCHANGED <<srvMsg, srvSeq, srvLen, sentOff, cliMsg, cliSeq, cliText, needBodyRepair, streamSentBeforeStart, streamSentAfterComplete>>
+  /\ UNCHANGED <<srvMsg, srvSeq, srvLen, sentOff, routeKind, cliMsg, cliSeq, cliText, needBodyRepair, streamSentBeforeStart, streamSentAfterComplete>>
+
+\* Mobile route-handoff (`switchEndpoint`): clears pending buffered stream offsets on the client,
+\* closes the prior socket, opens a new route (`lan` <-> `tailscale` <-> `cloudflared`) with fresh
+\* server `sentOff' = 0`, and preserves single-text `cliText` while awaiting `subscribe` recovery.
+ClientRouteHandoff ==
+  /\ connState \in {"connected", "disconnected"}
+  /\ ~(srvMsg = "completed" /\ cliMsg = "completed" /\ cliSeq = srvSeq /\ ~needBodyRepair)
+  /\ \E nextRoute \in (RouteKinds \ {routeKind}) :
+       /\ routeKind' = nextRoute
+       /\ connState' = "resubscribing"
+       /\ sentOff' = 0
+  /\ UNCHANGED <<srvMsg, srvSeq, srvLen, cliMsg, cliSeq, cliText, needBodyRepair, streamSentBeforeStart, streamSentAfterComplete>>
 
 \* Server processes subscribe:
 \* - streaming: catch-up delta (if needed) + stream.reset with full liveBuffer text, resets sentOff = srvLen
@@ -196,7 +211,7 @@ ServerHandleResubscribe ==
   /\ cliText' = ServerPrefix(srvLen)
   /\ sentOff' = srvLen
   /\ needBodyRepair' = FALSE
-  /\ UNCHANGED <<srvMsg, srvSeq, srvLen, streamSentBeforeStart, streamSentAfterComplete>>
+  /\ UNCHANGED <<srvMsg, srvSeq, srvLen, routeKind, streamSentBeforeStart, streamSentAfterComplete>>
 
 \* Server answers requestBody(mid) with durable body frame when message.completed saw length mismatch.
 ServerSendBodyRepair ==
@@ -206,7 +221,7 @@ ServerSendBodyRepair ==
   /\ needBodyRepair
   /\ cliText' = ServerPrefix(srvLen)
   /\ needBodyRepair' = FALSE
-  /\ UNCHANGED <<srvMsg, srvSeq, srvLen, sentOff, connState, cliMsg, cliSeq, streamSentBeforeStart, streamSentAfterComplete>>
+  /\ UNCHANGED <<srvMsg, srvSeq, srvLen, sentOff, connState, routeKind, cliMsg, cliSeq, streamSentBeforeStart, streamSentAfterComplete>>
 
 \* Terminal stuttering action (ONLY when server and client are fully converged on completed message).
 Done ==
@@ -227,6 +242,7 @@ Next ==
   \/ ServerCompleteMessage
   \/ ClientDisconnect
   \/ ClientReconnect
+  \/ ClientRouteHandoff
   \/ ServerHandleResubscribe
   \/ ServerSendBodyRepair
   \/ Done
@@ -241,6 +257,7 @@ TypeOK ==
   /\ srvLen \in 0..MaxLen
   /\ sentOff \in 0..MaxLen
   /\ connState \in ConnStates
+  /\ routeKind \in RouteKinds
   /\ cliMsg \in MsgStatuses
   /\ cliSeq \in 0..2
   /\ cliText \in ValidTexts

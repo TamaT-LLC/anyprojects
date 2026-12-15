@@ -84,3 +84,4 @@ node verification/bombadil/harness-server.mjs --dist apps/web/dist --port 43199
 - [`/btw` Slash Commands & Reminders](./btw-and-reminders.md)
 - [Arena previews, summaries, decisions and failover](./arena-and-failover.md)
 - [Subscriptions, Untrusted Approval Gate, Remote Pairing & Daemon Drain](./subscriptions-and-remote.md)
+- [Mobile Companion (Android & iOS E2EE Shell)](./mobile-companion.md)

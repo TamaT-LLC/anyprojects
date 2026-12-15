@@ -12,8 +12,12 @@
       "!tools",
       "!verification/**/out",
       "!apps/mcp-bridge/native-bin",
+      "!apps/mobile/ios",
+      "!apps/mobile/android",
+      "!apps/mobile/dist",
       "!apps/*/dist",
-      "!packages/*/dist"
+      "!packages/*/dist",
+      "!services/*/dist"
     ]
   },
   "formatter": {
@@ -402,6 +406,152 @@
                       "../**/server/**"
                     ],
                     "message": "apps/desktop から @anyprojects/server への依存は禁止です（desktop-no-server）。"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["apps/mobile/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "@anyprojects/server",
+                      "@anyprojects/server/**",
+                      "**/apps/server",
+                      "**/apps/server/**",
+                      "../server",
+                      "../server/**",
+                      "../../server",
+                      "../../server/**",
+                      "../../../server",
+                      "../../../server/**",
+                      "../../../../server",
+                      "../../../../server/**",
+                      "../../../../../server",
+                      "../../../../../server/**",
+                      "../../../../../../server",
+                      "../../../../../../server/**",
+                      "../../../../../../../server",
+                      "../../../../../../../server/**",
+                      "../../../../../../../../server",
+                      "../../../../../../../../server/**",
+                      "../**/server",
+                      "../**/server/**"
+                    ],
+                    "message": "apps/mobile から @anyprojects/server への依存は禁止です（mobile-no-server）。"
+                  },
+                  {
+                    "group": [
+                      "@anyprojects/mcp-bridge",
+                      "@anyprojects/mcp-bridge/**",
+                      "**/apps/mcp-bridge",
+                      "**/apps/mcp-bridge/**",
+                      "../mcp-bridge",
+                      "../mcp-bridge/**",
+                      "../../mcp-bridge",
+                      "../../mcp-bridge/**",
+                      "../../../mcp-bridge",
+                      "../../../mcp-bridge/**",
+                      "../../../../mcp-bridge",
+                      "../../../../mcp-bridge/**",
+                      "../../../../../mcp-bridge",
+                      "../../../../../mcp-bridge/**",
+                      "../../../../../../mcp-bridge",
+                      "../../../../../../mcp-bridge/**",
+                      "../../../../../../../mcp-bridge",
+                      "../../../../../../../mcp-bridge/**",
+                      "../../../../../../../../mcp-bridge",
+                      "../../../../../../../../mcp-bridge/**",
+                      "../**/mcp-bridge",
+                      "../**/mcp-bridge/**"
+                    ],
+                    "message": "apps/mobile から @anyprojects/mcp-bridge への依存は禁止です（mobile-no-mcp-bridge）。"
+                  },
+                  {
+                    "group": [
+                      "@anyprojects/acp-adapters",
+                      "@anyprojects/acp-adapters/**",
+                      "**/packages/acp-adapters",
+                      "**/packages/acp-adapters/**",
+                      "../acp-adapters",
+                      "../acp-adapters/**",
+                      "../../acp-adapters",
+                      "../../acp-adapters/**",
+                      "../../../acp-adapters",
+                      "../../../acp-adapters/**",
+                      "../../../../acp-adapters",
+                      "../../../../acp-adapters/**",
+                      "../../../../../acp-adapters",
+                      "../../../../../acp-adapters/**",
+                      "../../../../../../acp-adapters",
+                      "../../../../../../acp-adapters/**",
+                      "../../../../../../../acp-adapters",
+                      "../../../../../../../acp-adapters/**",
+                      "../../../../../../../../acp-adapters",
+                      "../../../../../../../../acp-adapters/**",
+                      "../**/acp-adapters",
+                      "../**/acp-adapters/**"
+                    ],
+                    "message": "apps/mobile から @anyprojects/acp-adapters への依存は禁止です（mobile-no-acp-adapters）。"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["services/push-relay/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "@anyprojects/server",
+                      "@anyprojects/server/**",
+                      "@anyprojects/web",
+                      "@anyprojects/web/**",
+                      "@anyprojects/mcp-bridge",
+                      "@anyprojects/mcp-bridge/**",
+                      "@anyprojects/desktop",
+                      "@anyprojects/desktop/**",
+                      "**/apps",
+                      "**/apps/**",
+                      "../apps",
+                      "../apps/**",
+                      "../../apps",
+                      "../../apps/**",
+                      "../../../apps",
+                      "../../../apps/**",
+                      "../../../../apps",
+                      "../../../../apps/**",
+                      "../../../../../apps",
+                      "../../../../../apps/**",
+                      "../../../../../../apps",
+                      "../../../../../../apps/**",
+                      "../../../../../../../apps",
+                      "../../../../../../../apps/**",
+                      "../../../../../../../../apps",
+                      "../../../../../../../../apps/**",
+                      "../**/apps",
+                      "../**/apps/**"
+                    ],
+                    "message": "services/push-relay から apps/** への依存は禁止です（relay-no-apps）。"
                   }
                 ]
               }
