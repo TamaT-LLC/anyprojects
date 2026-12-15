@@ -12,6 +12,7 @@ import { buildEngineSpawnSpec, type EngineSpawnOptions, type EngineSpawnSpec } f
 import {
   attachNdjsonLineSplitter,
   classifyAcpStdoutLine,
+  DEFAULT_MAX_NDJSON_LINE_LENGTH,
   DiagnosticRingBuffer,
 } from "./transport-filter.js";
 
@@ -439,6 +440,7 @@ export interface AcpSessionClientOptions {
   readonly clientCapabilities?: Record<string, unknown>;
   readonly diagnosticCapacity?: number;
   readonly defaultRequestTimeoutMs?: number;
+  readonly maxStdoutLineLength?: number;
   readonly autoAllowMcpServers?: readonly string[];
   readonly onEvent?: (event: AcpSessionEvent) => void;
   readonly onError?: (error: AcpEngineError) => void;
@@ -738,6 +740,7 @@ export class AcpSessionClient {
   private readonly clientInfo: { readonly name: string; readonly version: string };
   private readonly clientCapabilities: Record<string, unknown>;
   private readonly defaultRequestTimeoutMs: number;
+  private readonly maxStdoutLineLength: number;
   private readonly autoAllowMcpServers: readonly string[];
   private readonly diagnostics: DiagnosticRingBuffer;
 
@@ -783,6 +786,7 @@ export class AcpSessionClient {
     this.clientInfo = options.clientInfo ?? { name: "anyprojects", version: "0.1.0" };
     this.clientCapabilities = options.clientCapabilities ?? {};
     this.defaultRequestTimeoutMs = options.defaultRequestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    this.maxStdoutLineLength = options.maxStdoutLineLength ?? DEFAULT_MAX_NDJSON_LINE_LENGTH;
     this.autoAllowMcpServers = options.autoAllowMcpServers ?? ["anyprojects"];
     this.diagnostics = new DiagnosticRingBuffer(options.diagnosticCapacity ?? 64);
 
@@ -928,8 +932,9 @@ export class AcpSessionClient {
         this.handleStdoutLine(line);
       },
       {
+        maxLineLength: this.maxStdoutLineLength,
         onOversizedLine: (observedLength) => {
-          this.diagnostics.push(`[dropped oversized stdout line: ${String(observedLength)}]`);
+          this.handleOversizedStdoutLine(observedLength);
         },
       },
     );
@@ -2192,6 +2197,49 @@ export class AcpSessionClient {
       requiresRespawn: true,
       unsupportedReason: lastUnsupportedReason ?? "Adapter does not expose an effort config option",
     };
+  }
+
+  private handleOversizedStdoutLine(observedLength: number): void {
+    const message = `ACP subprocess emitted an oversized stdout line (${String(observedLength)} > ${String(this.maxStdoutLineLength)} bytes/chars); failing session to avoid stranding pending RPCs`;
+    this.diagnostics.push(`[oversized stdout line: ${String(observedLength)}]`);
+    const child = this.child;
+    // Fail pending RPCs and detach stdout immediately so oversized responses or permission
+    // requests whose JSON-RPC id cannot be parsed never strand callers indefinitely.
+    this.handleProcessFailure(message, undefined);
+    const isChildAlive = (): boolean =>
+      child !== undefined &&
+      !this.processExited &&
+      (child.exitCode === null || child.exitCode === undefined) &&
+      (child.signalCode === null || child.signalCode === undefined);
+    if (child && isChildAlive()) {
+      try {
+        if (child.stdin && !child.stdin.destroyed) {
+          child.stdin.end();
+        }
+      } catch {
+        // Ignore stdin teardown errors on failing subprocess.
+      }
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // Process already gone.
+      }
+      if (isChildAlive()) {
+        const killTimer = setTimeout(() => {
+          if (isChildAlive()) {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // Process already gone.
+            }
+          }
+        }, DEFAULT_SHUTDOWN_TIMEOUT_MS);
+        killTimer.unref();
+        child.once("exit", () => {
+          clearTimeout(killTimer);
+        });
+      }
+    }
   }
 
   private handleProcessFailure(message: string, cause: unknown): void {

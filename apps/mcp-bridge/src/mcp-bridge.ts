@@ -22,7 +22,10 @@ export interface McpBridgeLaunchSpec {
 
 const modulePath = fileURLToPath(import.meta.url);
 const moduleDir = path.dirname(modulePath);
-let cachedDefaultCliPath: string | null = null;
+const preferJs = modulePath.endsWith(".js") || modulePath.endsWith(".mjs");
+const defaultCliCandidates: readonly [string, string] = preferJs
+  ? [path.join(moduleDir, "bridge-cli.js"), path.join(moduleDir, "bridge-cli.ts")]
+  : [path.join(moduleDir, "bridge-cli.ts"), path.join(moduleDir, "bridge-cli.js")];
 
 /**
  * Resolves the bridge CLI entry path, supporting both Node 24 native TypeScript
@@ -36,23 +39,12 @@ export function resolveMcpBridgeCliPath(overridePath?: string): string {
     return overridePath;
   }
 
-  if (cachedDefaultCliPath !== null) {
-    if (existsSync(cachedDefaultCliPath)) {
-      return cachedDefaultCliPath;
-    }
-    cachedDefaultCliPath = null;
+  const [preferredCandidate, fallbackCandidate] = defaultCliCandidates;
+  if (existsSync(preferredCandidate)) {
+    return preferredCandidate;
   }
-
-  const preferJs = modulePath.endsWith(".js") || modulePath.endsWith(".mjs");
-  const candidates = preferJs
-    ? [path.join(moduleDir, "bridge-cli.js"), path.join(moduleDir, "bridge-cli.ts")]
-    : [path.join(moduleDir, "bridge-cli.ts"), path.join(moduleDir, "bridge-cli.js")];
-
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      cachedDefaultCliPath = candidate;
-      return candidate;
-    }
+  if (existsSync(fallbackCandidate)) {
+    return fallbackCandidate;
   }
 
   throw new Error(

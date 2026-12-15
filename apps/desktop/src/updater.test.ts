@@ -454,6 +454,67 @@ describe("DrainSafeUpdateCoordinator", () => {
     expect(daemon.calls).not.toContain("drain.cancel");
     expect(daemon.calls).toContain("shutdown");
   });
+
+  it("re-fetches again when a ready push arrives while the deadline confirmation getStatus is in flight", async () => {
+    let clock = 1_000;
+    const scenario = createScenario();
+    const { daemon } = scenario;
+    let pushStatus: ((status: DaemonStatusSnapshot) => void) | null = null;
+    let drainStatusPolls = 0;
+
+    const control: DrainControl = {
+      async getStatus() {
+        if (daemon.phase === "draining") {
+          drainStatusPolls += 1;
+          if (drainStatusPolls === 1) {
+            // First deadline confirmation poll returns a stale in-flight snapshot while a newer
+            // ready push arrives concurrently on the subscription socket.
+            const stalePoll = makeStatus({
+              phase: "draining",
+              activeTurnCount: 1,
+              version: daemon.version,
+            });
+            daemon.activeTurnCount = 0;
+            pushStatus?.(daemon.snapshot());
+            return stalePoll;
+          }
+        }
+        return daemon.getStatus();
+      },
+      beginDrain: async (params) => {
+        const snap = await daemon.beginDrain(params);
+        // Advance clock past deadline immediately so the first loop iteration enters deadline confirmation.
+        clock += 100;
+        return snap;
+      },
+      cancelDrain: () => daemon.cancelDrain(),
+      forceInterruptAndDrain: (params) => daemon.forceInterruptAndDrain(params),
+      shutdown: (params) => daemon.shutdown(params),
+      subscribeNotifications: async (_onEvent, onStatus) => {
+        pushStatus = onStatus ?? null;
+        return {
+          closed: new Promise(() => undefined),
+          close: async () => undefined,
+        };
+      },
+    };
+
+    const coordinator = new DrainSafeUpdateCoordinator({
+      control,
+      service: scenario.service,
+      applyUpdate: async () => undefined,
+      drainTimeoutMs: 50,
+      pollIntervalMs: 60_000,
+      healthTimeoutMs: 200,
+      now: () => clock,
+    });
+
+    const result = await coordinator.runUpdate("2.0.0");
+    expect(result).toMatchObject({ outcome: "completed", version: "2.0.0" });
+    expect(drainStatusPolls).toBe(2);
+    expect(daemon.calls).not.toContain("drain.cancel");
+    expect(daemon.calls).toContain("shutdown");
+  });
 });
 
 describe("createLaunchdServiceController", () => {

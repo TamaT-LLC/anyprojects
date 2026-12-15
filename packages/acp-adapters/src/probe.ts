@@ -5,6 +5,7 @@ import { type EngineSpawnSpec, getDefaultEngineSpawnSpec } from "./specs.js";
 import {
   attachNdjsonLineSplitter,
   classifyAcpStdoutLine,
+  DEFAULT_MAX_NDJSON_LINE_LENGTH,
   DiagnosticRingBuffer,
   type ExtNotification,
 } from "./transport-filter.js";
@@ -27,10 +28,12 @@ export async function probeEngineInitialize(
   options?: {
     readonly spec?: EngineSpawnSpec;
     readonly timeoutMs?: number;
+    readonly maxStdoutLineLength?: number;
   },
 ): Promise<EngineProbeReport> {
   const spec = options?.spec ?? getDefaultEngineSpawnSpec(engine);
   const timeoutMs = options?.timeoutMs ?? 8000;
+  const maxStdoutLineLength = options?.maxStdoutLineLength ?? DEFAULT_MAX_NDJSON_LINE_LENGTH;
   const startedAt = Date.now();
   const nonJsonDiagnostics = new DiagnosticRingBuffer(32);
   const preInitNotifications: ExtNotification[] = [];
@@ -149,9 +152,20 @@ export async function probeEngineInitialize(
         }
       },
       {
+        maxLineLength: maxStdoutLineLength,
         onOversizedLine: (observedLength) => {
           nonJsonLineCount += 1;
-          nonJsonDiagnostics.push(`[dropped oversized stdout line: ${String(observedLength)}]`);
+          nonJsonDiagnostics.push(`[oversized stdout line: ${String(observedLength)}]`);
+          finish({
+            engine,
+            ok: false,
+            durationMs: Date.now() - startedAt,
+            command: spec.command,
+            args: spec.args,
+            preInitVendorNotifications: preInitNotifications.map((n) => n.method),
+            nonJsonLineCount,
+            error: `ACP stdout line exceeded maximum length (${String(observedLength)} > ${String(maxStdoutLineLength)})`,
+          });
         },
       },
     );

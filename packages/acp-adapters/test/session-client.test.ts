@@ -1618,4 +1618,165 @@ describe("AcpSessionClient", () => {
     await client.setModel("new-model");
     expect(client.getModelOptions().currentModel).toBe("new-model");
   });
+
+  it("fails pending untimed RPCs and terminates the subprocess on an oversized stdout frame", async () => {
+    const { EventEmitter } = await import("node:events");
+    const { PassThrough } = await import("node:stream");
+
+    for (const mode of ["oversized_permission", "unterminated_stream"] as const) {
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      const killSignals: Array<string | undefined> = [];
+      const fakeChild = Object.assign(new EventEmitter(), {
+        stdin,
+        stdout,
+        stderr,
+        pid: 88888,
+        killed: false,
+        kill: (signal?: string) => {
+          killSignals.push(signal);
+          fakeChild.killed = true;
+          fakeChild.emit("exit", null, (signal ?? "SIGTERM") as NodeJS.Signals);
+          fakeChild.emit("close", null, (signal ?? "SIGTERM") as NodeJS.Signals);
+          return true;
+        },
+      });
+
+      stdin.setEncoding("utf8");
+      let buf = "";
+      stdin.on("data", (chunk: string) => {
+        buf += chunk;
+        let nl = buf.indexOf("\n");
+        while (nl !== -1) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (line) {
+            const msg = JSON.parse(line) as { id?: number; method?: string };
+            if (msg.method === "initialize") {
+              stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} })}\n`);
+            } else if (msg.method === "session/new") {
+              stdout.write(
+                `${JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  result: { sessionId: `s-${mode}` },
+                })}\n`,
+              );
+            } else if (msg.method === "session/prompt") {
+              if (mode === "oversized_permission") {
+                // Emit an oversized session/request_permission frame (> 256 bytes)
+                stdout.write(
+                  `${JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 99,
+                    method: "session/request_permission",
+                    params: {
+                      sessionId: `s-${mode}`,
+                      toolCall: { toolCallId: "tc-big", rawInput: "x".repeat(512) },
+                    },
+                  })}\n`,
+                );
+              } else {
+                // Emit an unterminated newline-less stream exceeding 256 bytes
+                stdout.write(Buffer.from("y".repeat(400), "utf8"));
+              }
+            }
+          }
+          nl = buf.indexOf("\n");
+        }
+      });
+
+      const errors: AcpEngineError[] = [];
+      const client = trackClient(
+        new AcpSessionClient({
+          engine: "codex",
+          cwd: process.cwd(),
+          maxStdoutLineLength: 256,
+          onError: (err) => errors.push(err),
+          spawner: () =>
+            fakeChild as unknown as ReturnType<typeof import("node:child_process").spawn>,
+        }),
+      );
+
+      await client.initialize();
+      await client.newSession({ cwd: process.cwd() });
+
+      // session/prompt with NO timeoutMs must reject promptly instead of hanging indefinitely.
+      await expect(client.prompt({ prompt: "run" })).rejects.toThrow(/oversized stdout line/i);
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toBeInstanceOf(ProcessCrashedError);
+      expect(killSignals).toEqual(["SIGTERM"]);
+      expect(client.isClosed()).toBe(true);
+    }
+
+    // Also verify SIGKILL escalation still fires when the child ignores SIGTERM (even though child.killed === true).
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      const killSignals: Array<string | undefined> = [];
+      const stubbornChild = Object.assign(new EventEmitter(), {
+        stdin,
+        stdout,
+        stderr,
+        pid: 88889,
+        killed: false,
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+        kill: (signal?: string) => {
+          killSignals.push(signal);
+          stubbornChild.killed = true;
+          if (signal === "SIGKILL") {
+            stubbornChild.signalCode = "SIGKILL";
+            stubbornChild.emit("exit", null, "SIGKILL");
+            stubbornChild.emit("close", null, "SIGKILL");
+          }
+          return true;
+        },
+      });
+      stdin.setEncoding("utf8");
+      let buf = "";
+      stdin.on("data", (chunk: string) => {
+        buf += chunk;
+        let nl = buf.indexOf("\n");
+        while (nl !== -1) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (line) {
+            const msg = JSON.parse(line) as { id?: number; method?: string };
+            if (msg.method === "initialize") {
+              stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} })}\n`);
+            } else if (msg.method === "session/new") {
+              stdout.write(
+                `${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-stubborn" } })}\n`,
+              );
+            } else if (msg.method === "session/prompt") {
+              stdout.write(Buffer.from("z".repeat(400), "utf8"));
+            }
+          }
+          nl = buf.indexOf("\n");
+        }
+      });
+
+      const client = trackClient(
+        new AcpSessionClient({
+          engine: "codex",
+          cwd: process.cwd(),
+          maxStdoutLineLength: 256,
+          spawner: () =>
+            stubbornChild as unknown as ReturnType<typeof import("node:child_process").spawn>,
+        }),
+      );
+      await client.initialize();
+      await client.newSession({ cwd: process.cwd() });
+      await expect(client.prompt({ prompt: "run" })).rejects.toThrow(/oversized stdout line/i);
+      expect(killSignals).toEqual(["SIGTERM"]);
+      vi.advanceTimersByTime(3_000);
+      expect(killSignals).toEqual(["SIGTERM", "SIGKILL"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

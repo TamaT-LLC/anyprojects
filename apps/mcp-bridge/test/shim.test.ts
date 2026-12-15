@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   acquireFileLock,
   FileLockBusyError,
@@ -634,6 +634,134 @@ describe("startup orphan reaper", () => {
           }
         }
       }
+    }
+  });
+
+  it("re-verifies PID, PGID, and startTime via inspectProcess immediately before signaling on both recorded and marker paths", async () => {
+    vi.resetModules();
+    const perPidChecks: string[] = [];
+    const targetPid = 99991;
+    const markerPid = 99992;
+    const oldStart = "Mon Jan  1 00:00:00 2026";
+    const reusedStart = "Tue Jan  2 12:34:56 2026";
+    const scope = "scope_pid_reuse_check";
+
+    vi.doMock("node:child_process", async () => {
+      const actual =
+        await vi.importActual<typeof import("node:child_process")>("node:child_process");
+      const { promisify } = await import("node:util");
+      const handlePs = (args: readonly string[]): { stdout: string; stderr: string } => {
+        if (args[0] === "-p") {
+          const inspectedPid = args[1] ?? "";
+          perPidChecks.push(inspectedPid);
+          if (inspectedPid === String(targetPid)) {
+            return { stdout: `  ${targetPid} ${targetPid} 1 ${reusedStart}\n`, stderr: "" };
+          }
+          if (inspectedPid === String(markerPid)) {
+            return { stdout: `  ${markerPid} ${markerPid} 1 ${reusedStart}\n`, stderr: "" };
+          }
+          return { stdout: "", stderr: "" };
+        }
+        const isMarkerPs = args.some((a) => a.includes("command="));
+        if (isMarkerPs) {
+          return {
+            stdout: `  ${markerPid} ${markerPid} 1 ${oldStart} node worker.js ${PROCESS_SCOPE_ENV}=${scope} ${THREAD_MARKER_ENV}=thr_reuse\n`,
+            stderr: "",
+          };
+        }
+        // Bulk OS process table snapshot still contains the stale pre-reuse start time.
+        return {
+          stdout: [
+            `  ${process.pid} ${process.pid} ${process.ppid} ${oldStart}`,
+            `  ${targetPid} ${targetPid} 1 ${oldStart}`,
+            `  ${markerPid} ${markerPid} 1 ${oldStart}`,
+          ].join("\n"),
+          stderr: "",
+        };
+      };
+      const mockExecFile = Object.assign(
+        (
+          file: string,
+          args: readonly string[],
+          optionsOrCb: unknown,
+          maybeCb?: (err: Error | null, stdout: string, stderr: string) => void,
+        ) => {
+          const cb = typeof optionsOrCb === "function" ? (optionsOrCb as typeof maybeCb) : maybeCb;
+          if (file === "ps" && Array.isArray(args)) {
+            const res = handlePs(args);
+            cb?.(null, res.stdout, res.stderr);
+            return;
+          }
+          return (actual.execFile as (...a: unknown[]) => unknown)(
+            file,
+            args,
+            optionsOrCb,
+            maybeCb,
+          );
+        },
+        {
+          [promisify.custom]: async (file: string, args: readonly string[], options?: unknown) => {
+            if (file === "ps" && Array.isArray(args)) {
+              return handlePs(args);
+            }
+            return promisify(actual.execFile)(
+              file,
+              args,
+              options as Parameters<typeof actual.execFile>[2],
+            );
+          },
+        },
+      );
+      return {
+        ...actual,
+        execFile: mockExecFile,
+      };
+    });
+
+    const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
+    try {
+      const mod = await import("../src/reaper.js");
+      // 1. Both recorded-process and marker paths with stale bulk snapshot -> live inspectProcess catches PID reuse.
+      const report = await mod.reapOrphanProcesses({
+        recorded: [{ pid: targetPid, pgid: targetPid, startTime: oldStart }],
+        scanThreadMarkers: true,
+        processScope: scope,
+        graceMs: 100,
+      });
+      expect(report.recorded).toHaveLength(1);
+      expect(report.recorded[0]).toMatchObject({ status: "skipped", reason: "identity_mismatch" });
+      if (process.platform === "darwin") {
+        expect(report.markers).toHaveLength(1);
+        expect(report.markers[0]).toMatchObject({ status: "skipped", reason: "identity_mismatch" });
+        expect(perPidChecks).toEqual(
+          expect.arrayContaining([String(targetPid), String(markerPid)]),
+        );
+      } else {
+        expect(perPidChecks).toEqual(expect.arrayContaining([String(targetPid)]));
+      }
+      expect(killSpy).not.toHaveBeenCalled();
+
+      // 2. macOS recorded=[] fast path must also re-verify live via inspectProcess before signaling.
+      if (process.platform === "darwin") {
+        perPidChecks.length = 0;
+        const fastReport = await mod.reapOrphanProcesses({
+          recorded: [],
+          scanThreadMarkers: true,
+          processScope: scope,
+          graceMs: 100,
+        });
+        expect(fastReport.markers).toHaveLength(1);
+        expect(fastReport.markers[0]).toMatchObject({
+          status: "skipped",
+          reason: "identity_mismatch",
+        });
+        expect(perPidChecks).toEqual([String(markerPid)]);
+        expect(killSpy).not.toHaveBeenCalled();
+      }
+    } finally {
+      killSpy.mockRestore();
+      vi.doUnmock("node:child_process");
+      vi.resetModules();
     }
   });
 });

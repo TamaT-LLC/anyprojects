@@ -114,18 +114,20 @@ describe("ACP Transport Filter", () => {
     // Exact boundary with split CRLF stays valid
     bufSplitter.push(Buffer.from("0123456789\r", "utf8"));
     bufSplitter.push(Buffer.from("\n", "utf8"));
-    // Multi-chunk newline-less overflow is discarded without buffering until newline, then next line succeeds
+    // Multi-chunk newline-less overflow triggers onOversizedLine immediately on crossing limit,
+    // discards until newline without buffering, then recovers cleanly for the next line
     bufSplitter.push(Buffer.from("abcdef", "utf8"));
     bufSplitter.push(Buffer.from("ghijklmno", "utf8"));
+    expect(bufOversized).toEqual([15]);
     bufSplitter.push(Buffer.from("pqrst\nvalid\n", "utf8"));
     // Single-chunk oversized line followed by valid trailing line
     bufSplitter.push(Buffer.from("12345678901\nok", "utf8"));
     bufSplitter.flush();
 
     expect(bufLines).toEqual(["0123456789", "valid", "ok"]);
-    expect(bufOversized).toEqual([20, 11]);
+    expect(bufOversized).toEqual([15, 11]);
 
-    // Unterminated oversized line flushed at EOF reports once without emitting truncated line
+    // Unterminated oversized line reports immediately once and does not emit a truncated line on flush
     const eofLines: string[] = [];
     const eofOversized: number[] = [];
     const eofSplitter = new NdjsonLineSplitter((line) => eofLines.push(line), {
@@ -133,11 +135,12 @@ describe("ACP Transport Filter", () => {
       onOversizedLine: (n) => eofOversized.push(n),
     });
     eofSplitter.push(Buffer.from("1234567890", "utf8"));
+    expect(eofOversized).toEqual([10]);
     eofSplitter.flush();
     expect(eofLines).toEqual([]);
     expect(eofOversized).toEqual([10]);
 
-    // String path enforces the exact same maxLineLength + recovery behavior
+    // String path enforces the exact same maxLineLength + immediate signal + recovery behavior
     const strLines: string[] = [];
     const strOversized: number[] = [];
     const strSplitter = new NdjsonLineSplitter((line) => strLines.push(line), {
@@ -148,11 +151,36 @@ describe("ACP Transport Filter", () => {
     strSplitter.push("\n");
     strSplitter.push("aaaaaa");
     strSplitter.push("bbbbbb");
+    expect(strOversized).toEqual([12]);
     strSplitter.push("cc\nafter\n123456789012\ntail");
     strSplitter.flush();
 
     expect(strLines).toEqual(["0123456789", "after", "tail"]);
-    expect(strOversized).toEqual([14, 12]);
+    expect(strOversized).toEqual([12, 12]);
+
+    // Mixed string -> Buffer and Buffer -> string CRLF boundary parity at maxLineLength
+    const mixedLines: string[] = [];
+    const mixedOversized: number[] = [];
+    const mixedSplitter = new NdjsonLineSplitter((line) => mixedLines.push(line), {
+      maxLineLength: 10,
+      onOversizedLine: (n) => mixedOversized.push(n),
+    });
+    // Exact 10 chars + trailing CR in string, followed by LF in Buffer -> accepted
+    mixedSplitter.push("0123456789\r");
+    mixedSplitter.push(Buffer.from("\n", "utf8"));
+    // Exact 10 chars + trailing CR in Buffer, followed by LF in string -> accepted
+    mixedSplitter.push(Buffer.from("abcdefghij\r", "utf8"));
+    mixedSplitter.push("\n");
+    // Exact 10 chars + CR in string, followed by non-LF byte in Buffer -> 12 bytes > 10 -> discarded
+    mixedSplitter.push("0123456789\r");
+    mixedSplitter.push(Buffer.from("x\nafter-mix\n", "utf8"));
+    // 11 non-CR chars in string (multi-byte UTF-8 > 10 bytes even with CR) -> discarded
+    mixedSplitter.push("あいうえ\r");
+    mixedSplitter.push(Buffer.from("\nok-final\n", "utf8"));
+    mixedSplitter.flush();
+
+    expect(mixedLines).toEqual(["0123456789", "abcdefghij", "after-mix", "ok-final"]);
+    expect(mixedOversized).toEqual([12, 13]);
   });
 
   it("NdjsonLineSplitter reassembles split UTF-8 bytes, split CRLF, and trailing flush", () => {

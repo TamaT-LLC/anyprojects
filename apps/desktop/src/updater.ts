@@ -320,10 +320,10 @@ export class DrainSafeUpdateCoordinator {
           return { kind: "cancelled", reason: "drain_cancelled_externally", status: latest };
         }
         if (deadline !== null && this.now() >= deadline) {
-          if (!latestAuthoritative || pushedStatus !== null) {
+          while (!latestAuthoritative || pushedStatus !== null) {
             // Status pushes and getStatus() polls arrive on independent connections without
-            // sequence metadata. Re-fetch an authoritative snapshot strictly after any observed
-            // push before cancelling for drain_timeout so a stale push cannot mask a ready drain.
+            // sequence metadata. Keep re-fetching an authoritative snapshot strictly after any
+            // observed push until no concurrent push remains unobserved before cancelling.
             pushedStatus = null;
             try {
               latest = await control.getStatus();
@@ -340,14 +340,19 @@ export class DrainSafeUpdateCoordinator {
               return { kind: "cancelled", reason: "user_cancelled", status };
             }
             if (this.forceRequest) {
-              continue;
+              break;
             }
-            if (isDaemonDrainReady(latest)) {
-              return { kind: "ready", status: latest };
+            if (latestAuthoritative) {
+              if (isDaemonDrainReady(latest)) {
+                return { kind: "ready", status: latest };
+              }
+              if (latest.phase === "running") {
+                return { kind: "cancelled", reason: "drain_cancelled_externally", status: latest };
+              }
             }
-            if (latest.phase === "running") {
-              return { kind: "cancelled", reason: "drain_cancelled_externally", status: latest };
-            }
+          }
+          if (this.forceRequest) {
+            continue;
           }
           const status = await this.tryCancelDrainStatus();
           return { kind: "cancelled", reason: "drain_timeout", status };

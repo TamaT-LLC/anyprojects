@@ -632,12 +632,13 @@ async function reapDiscoveredMarkerProcesses(
   }
   const markerOutcomes = new Array<ReapedMarkerOutcome>(markerProcesses.length);
   const markerKillTasks: Array<Promise<void>> = [];
-  // 先行する回収の完了を待つ間に PID が再利用される場合がある。
-  // 複数対象時は単一 ps スナップショットで一括検証し、N 回の直列 ps 呼び出しを避ける。
-  const freshTable =
+  // 一括 ps スナップショットは候補の絞り込み（と dryRun）に限定する。
+  // シグナル送信時は PID 再利用による誤爆を防ぐため、各対象の送信直前に inspectProcess で
+  // PID・PGID・開始時刻を個別に再確認する。
+  const narrowingTable =
     reusableTable !== undefined
       ? reusableTable
-      : markerProcesses.length > 1
+      : dryRun && markerProcesses.length > 1
         ? await snapshotOsProcesses()
         : null;
 
@@ -651,18 +652,30 @@ async function reapDiscoveredMarkerProcesses(
       continue;
     }
 
-    const actual =
-      freshTable !== null ? (freshTable.get(proc.pid) ?? null) : await inspectProcess(proc.pid);
-    if (!actual) {
-      markerOutcomes[i] = { process: proc, status: "skipped", reason: "already_dead" };
-      continue;
-    }
-    if (!verifyProcessIdentity(proc, actual)) {
-      markerOutcomes[i] = { process: proc, status: "skipped", reason: "identity_mismatch" };
-      continue;
-    }
-
-    if (dryRun) {
+    if (narrowingTable !== null) {
+      const candidate = narrowingTable.get(proc.pid) ?? null;
+      if (!candidate) {
+        markerOutcomes[i] = { process: proc, status: "skipped", reason: "already_dead" };
+        continue;
+      }
+      if (!verifyProcessIdentity(proc, candidate)) {
+        markerOutcomes[i] = { process: proc, status: "skipped", reason: "identity_mismatch" };
+        continue;
+      }
+      if (dryRun) {
+        markerOutcomes[i] = { process: proc, status: "would_kill" };
+        continue;
+      }
+    } else if (dryRun) {
+      const actual = await inspectProcess(proc.pid);
+      if (!actual) {
+        markerOutcomes[i] = { process: proc, status: "skipped", reason: "already_dead" };
+        continue;
+      }
+      if (!verifyProcessIdentity(proc, actual)) {
+        markerOutcomes[i] = { process: proc, status: "skipped", reason: "identity_mismatch" };
+        continue;
+      }
       markerOutcomes[i] = { process: proc, status: "would_kill" };
       continue;
     }
@@ -671,12 +684,30 @@ async function reapDiscoveredMarkerProcesses(
     const ownsIsolatedGroup = proc.pgid === proc.pid && !protectedIds.pgids.has(proc.pgid);
     const outcomeIndex = i;
     markerKillTasks.push(
-      killProcessTarget(
-        { pid: proc.pid, pgid: proc.pgid, killGroup: ownsIsolatedGroup },
-        graceMs,
-      ).then((signal) => {
+      (async () => {
+        const live = await inspectProcess(proc.pid);
+        if (!live) {
+          markerOutcomes[outcomeIndex] = {
+            process: proc,
+            status: "skipped",
+            reason: "already_dead",
+          };
+          return;
+        }
+        if (!verifyProcessIdentity(proc, live)) {
+          markerOutcomes[outcomeIndex] = {
+            process: proc,
+            status: "skipped",
+            reason: "identity_mismatch",
+          };
+          return;
+        }
+        const signal = await killProcessTarget(
+          { pid: proc.pid, pgid: proc.pgid, killGroup: ownsIsolatedGroup },
+          graceMs,
+        );
         markerOutcomes[outcomeIndex] = { process: proc, status: "killed", signal };
-      }),
+      })(),
     );
   }
 
@@ -769,32 +800,56 @@ export async function reapOrphanProcesses(options?: ReapOptions): Promise<ReapRe
       continue;
     }
 
-    const actual =
-      processTable !== null
-        ? (processTable.get(record.pid) ?? null)
-        : await inspectProcess(record.pid);
-    if (!actual) {
-      recordedOutcomes[i] = { record, status: "skipped", reason: "not_found" };
-      continue;
-    }
-
-    if (!verifyProcessIdentity(record, actual)) {
-      recordedOutcomes[i] = { record, status: "skipped", reason: "identity_mismatch" };
-      continue;
-    }
-
-    if (dryRun) {
+    if (processTable !== null) {
+      const candidate = processTable.get(record.pid) ?? null;
+      if (!candidate) {
+        recordedOutcomes[i] = { record, status: "skipped", reason: "not_found" };
+        continue;
+      }
+      if (!verifyProcessIdentity(record, candidate)) {
+        recordedOutcomes[i] = { record, status: "skipped", reason: "identity_mismatch" };
+        continue;
+      }
+      if (dryRun) {
+        recordedOutcomes[i] = { record, status: "would_kill" };
+        continue;
+      }
+    } else if (dryRun) {
+      const actual = await inspectProcess(record.pid);
+      if (!actual) {
+        recordedOutcomes[i] = { record, status: "skipped", reason: "not_found" };
+        continue;
+      }
+      if (!verifyProcessIdentity(record, actual)) {
+        recordedOutcomes[i] = { record, status: "skipped", reason: "identity_mismatch" };
+        continue;
+      }
       recordedOutcomes[i] = { record, status: "would_kill" };
       continue;
     }
 
     const outcomeIndex = i;
     recordedKillTasks.push(
-      killProcessTarget({ pid: record.pid, pgid: record.pgid, killGroup: true }, graceMs).then(
-        (signal) => {
-          recordedOutcomes[outcomeIndex] = { record, status: "killed", signal };
-        },
-      ),
+      (async () => {
+        const live = await inspectProcess(record.pid);
+        if (!live) {
+          recordedOutcomes[outcomeIndex] = { record, status: "skipped", reason: "not_found" };
+          return;
+        }
+        if (!verifyProcessIdentity(record, live)) {
+          recordedOutcomes[outcomeIndex] = {
+            record,
+            status: "skipped",
+            reason: "identity_mismatch",
+          };
+          return;
+        }
+        const signal = await killProcessTarget(
+          { pid: record.pid, pgid: record.pgid, killGroup: true },
+          graceMs,
+        );
+        recordedOutcomes[outcomeIndex] = { record, status: "killed", signal };
+      })(),
     );
   }
 

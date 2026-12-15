@@ -167,10 +167,12 @@ export function classifyAcpStdoutLine(engine: EngineId, line: string): FilteredL
 export interface NdjsonLineSplitterOptions {
   /**
    * Maximum buffered line size (bytes on the `Buffer` path, UTF-16 code units on the `string`
-   * path). Oversized lines are discarded until the next newline without retaining their payload.
+   * path). Oversized lines are never retained beyond this bound; `onOversizedLine` fires once
+   * immediately when a line crosses the limit so callers can either fail fast (`stop()`) or
+   * discard until the next newline.
    */
   readonly maxLineLength?: number;
-  /** Invoked once per oversized line when its terminating newline arrives (or on `flush()`). */
+  /** Invoked once per oversized line as soon as it exceeds `maxLineLength`. */
   readonly onOversizedLine?: (observedLength: number) => void;
 }
 
@@ -188,7 +190,6 @@ export class NdjsonLineSplitter {
   private pendingStrings: string[] = [];
   private pendingStringChars = 0;
   private discardingOversizedLine = false;
-  private discardedLineLength = 0;
   private stopped = false;
   private readonly onLine: (line: string) => void;
   private readonly maxLineLength: number;
@@ -225,9 +226,14 @@ export class NdjsonLineSplitter {
       this.pendingStringChars = 0;
       if (combined.length > 0) {
         const prefixBuf = Buffer.from(combined, "utf8");
-        if (prefixBuf.length > this.maxLineLength) {
+        const endsWithCrAtBoundary =
+          prefixBuf.length === this.maxLineLength + 1 && prefixBuf[prefixBuf.length - 1] === 0x0d;
+        if (prefixBuf.length > this.maxLineLength && !endsWithCrAtBoundary) {
           this.discardingOversizedLine = true;
-          this.discardedLineLength = prefixBuf.length;
+          this.onOversizedLine?.(prefixBuf.length);
+          if (this.stopped) {
+            return;
+          }
         } else {
           this.pendingBuffers.push(prefixBuf);
           this.pendingBufferBytes = prefixBuf.length;
@@ -242,10 +248,7 @@ export class NdjsonLineSplitter {
       return;
     }
     if (this.discardingOversizedLine) {
-      const observed = this.discardedLineLength;
       this.discardingOversizedLine = false;
-      this.discardedLineLength = 0;
-      this.onOversizedLine?.(observed);
       return;
     }
     if (this.pendingBufferBytes > 0) {
@@ -283,7 +286,6 @@ export class NdjsonLineSplitter {
     this.pendingStrings = [];
     this.pendingStringChars = 0;
     this.discardingOversizedLine = false;
-    this.discardedLineLength = 0;
   }
 
   public reset(): void {
@@ -293,7 +295,6 @@ export class NdjsonLineSplitter {
     this.pendingStrings = [];
     this.pendingStringChars = 0;
     this.discardingOversizedLine = false;
-    this.discardedLineLength = 0;
   }
 
   private pushBuffer(chunk: Buffer): void {
@@ -302,17 +303,9 @@ export class NdjsonLineSplitter {
     if (this.discardingOversizedLine) {
       const nl = chunk.indexOf(0x0a, start);
       if (nl === -1) {
-        this.discardedLineLength += len;
         return;
       }
-      const trailingCr = nl > start && chunk[nl - 1] === 0x0d ? 1 : 0;
-      const observed = this.discardedLineLength + (nl - start) - trailingCr;
       this.discardingOversizedLine = false;
-      this.discardedLineLength = 0;
-      this.onOversizedLine?.(observed);
-      if (this.stopped) {
-        return;
-      }
       start = nl + 1;
       if (start >= len) {
         return;
@@ -385,10 +378,10 @@ export class NdjsonLineSplitter {
       const endsWithCrAtBoundary =
         combinedTailLen === this.maxLineLength + 1 && chunk[len - 1] === 0x0d;
       if (combinedTailLen > this.maxLineLength && !endsWithCrAtBoundary) {
-        this.discardedLineLength = combinedTailLen;
         this.pendingBuffers = [];
         this.pendingBufferBytes = 0;
         this.discardingOversizedLine = true;
+        this.onOversizedLine?.(combinedTailLen);
         return;
       }
       // Copy small tails out of large slabs so idle partial lines never pin oversized buffers.
@@ -425,17 +418,9 @@ export class NdjsonLineSplitter {
     if (this.discardingOversizedLine) {
       const nl = chunk.indexOf("\n", start);
       if (nl === -1) {
-        this.discardedLineLength += len;
         return;
       }
-      const trailingCr = nl > start && chunk.charCodeAt(nl - 1) === 0x0d ? 1 : 0;
-      const observed = this.discardedLineLength + (nl - start) - trailingCr;
       this.discardingOversizedLine = false;
-      this.discardedLineLength = 0;
-      this.onOversizedLine?.(observed);
-      if (this.stopped) {
-        return;
-      }
       start = nl + 1;
       if (start >= len) {
         return;
@@ -503,10 +488,10 @@ export class NdjsonLineSplitter {
       const endsWithCrAtBoundary =
         combinedTailLen === this.maxLineLength + 1 && chunk.charCodeAt(len - 1) === 0x0d;
       if (combinedTailLen > this.maxLineLength && !endsWithCrAtBoundary) {
-        this.discardedLineLength = combinedTailLen;
         this.pendingStrings = [];
         this.pendingStringChars = 0;
         this.discardingOversizedLine = true;
+        this.onOversizedLine?.(combinedTailLen);
         return;
       }
       this.pendingStrings.push(start === 0 ? chunk : chunk.slice(start));

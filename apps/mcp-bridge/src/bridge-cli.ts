@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { realpathSync } from "node:fs";
 import net from "node:net";
+import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import type {
   McpJsonRpcId,
@@ -440,8 +441,14 @@ const defaultScheduleTimeout: TimeoutScheduler = (callback, delayMs) => {
 };
 
 interface QueuedWrite {
-  readonly wireLine: string;
+  readonly wireId: number;
+  wireLine: string | null;
+  readonly deadlineAt: number;
+  readonly timeoutMs: number;
   cancelled: boolean;
+  queued: boolean;
+  prev: QueuedWrite | null;
+  next: QueuedWrite | null;
 }
 
 interface PendingUdsCall {
@@ -457,31 +464,40 @@ interface PendingUdsCall {
  * Reuses a single `0600` UDS socket across pipelined and sequential MCP calls,
  * correlating responses via strictly unique monotonic wire IDs (preventing late-reply
  * ID cross-talk after timeouts and supporting duplicate concurrent client IDs),
- * honoring write backpressure so timed-out unsent frames are never written after expiry,
- * and reconnecting transparently if the socket closes while idle.
+ * honoring write backpressure so timed-out unsent frames are immediately unlinked/released
+ * and never written after expiry, and reconnecting transparently if the socket closes while idle.
  */
 export class PersistentUdsTransport {
   private socket: net.Socket | null = null;
   private connected = false;
   private waitingForDrain = false;
   private flushingWrites = false;
-  private writeQueue: QueuedWrite[] = [];
-  private writeQueueHead = 0;
+  private writeQueueHead: QueuedWrite | null = null;
+  private writeQueueTail: QueuedWrite | null = null;
+  private writeQueueSize = 0;
   private nextWireId = 1;
   private readonly pending = new Map<number, PendingUdsCall>();
   private readonly controlSockPath: string;
   private readonly createSocket: (sockPath: string) => net.Socket;
   private readonly scheduleTimeout: TimeoutScheduler;
+  private readonly now: () => number;
 
   constructor(
     controlSockPath: string,
     createSocket: (sockPath: string) => net.Socket = (sockPath) =>
       net.createConnection({ path: sockPath }),
     scheduleTimeout: TimeoutScheduler = defaultScheduleTimeout,
+    now: () => number = () => performance.now(),
   ) {
     this.controlSockPath = controlSockPath;
     this.createSocket = createSocket;
     this.scheduleTimeout = scheduleTimeout;
+    this.now = now;
+  }
+
+  /** Number of unsent writes currently waiting in the transport queue (for diagnostics/tests). */
+  get queuedWriteCount(): number {
+    return this.writeQueueSize;
   }
 
   request(req: McpUdsRequest, timeoutMs: number): Promise<McpUdsResponse> {
@@ -496,17 +512,28 @@ export class PersistentUdsTransport {
       ...(req.params !== undefined ? { params: req.params } : {}),
     };
     const wireLine = `${JSON.stringify(wireRequest)}\n`;
+    const deadlineAt = this.now() + timeoutMs;
 
     return new Promise<McpUdsResponse>((resolve, reject) => {
       let timedOut = false;
       const canWriteDirect =
+        timeoutMs > 0 &&
         this.connected &&
         !this.waitingForDrain &&
         !this.flushingWrites &&
-        this.writeQueueHead >= this.writeQueue.length;
+        this.writeQueueHead === null;
       const queuedWrite: QueuedWrite | null = canWriteDirect
         ? null
-        : { wireLine, cancelled: false };
+        : {
+            wireId,
+            wireLine,
+            deadlineAt,
+            timeoutMs,
+            cancelled: false,
+            queued: false,
+            prev: null,
+            next: null,
+          };
 
       const entry: PendingUdsCall = {
         clientId: req.id,
@@ -518,16 +545,11 @@ export class PersistentUdsTransport {
       this.pending.set(wireId, entry);
 
       entry.cancelTimer = this.scheduleTimeout(() => {
-        const current = this.pending.get(wireId);
-        if (!current) {
+        if (!this.pending.has(wireId)) {
           return;
         }
         timedOut = true;
-        this.pending.delete(wireId);
-        if (current.queuedWrite !== null) {
-          current.queuedWrite.cancelled = true;
-        }
-        reject(new Error(`MCP UDS request timed out after ${String(timeoutMs)}ms`));
+        this.expirePendingCall(wireId, timeoutMs);
       }, timeoutMs);
 
       if (timedOut) {
@@ -545,12 +567,12 @@ export class PersistentUdsTransport {
           this.socket === socket &&
           this.connected &&
           !this.waitingForDrain &&
-          this.writeQueueHead < this.writeQueue.length
+          this.writeQueueHead !== null
         ) {
           this.flushWriteQueue(socket);
         }
       } else {
-        this.writeQueue.push(queuedWrite);
+        this.enqueueWrite(queuedWrite);
         if (this.connected && !this.waitingForDrain) {
           this.flushWriteQueue(socket);
         }
@@ -589,8 +611,7 @@ export class PersistentUdsTransport {
     this.socket = socket;
     this.connected = false;
     this.waitingForDrain = false;
-    this.writeQueue = [];
-    this.writeQueueHead = 0;
+    this.cancelWriteQueue();
 
     const reader = new LineFrameReader((rawLine) => {
       if (this.socket !== socket) {
@@ -670,6 +691,74 @@ export class PersistentUdsTransport {
     return socket;
   }
 
+  private enqueueWrite(item: QueuedWrite): void {
+    item.prev = this.writeQueueTail;
+    item.next = null;
+    if (this.writeQueueTail !== null) {
+      this.writeQueueTail.next = item;
+    } else {
+      this.writeQueueHead = item;
+    }
+    this.writeQueueTail = item;
+    item.queued = true;
+    this.writeQueueSize += 1;
+  }
+
+  private dequeueWrite(): QueuedWrite | null {
+    const item = this.writeQueueHead;
+    if (item === null) {
+      return null;
+    }
+    const next = item.next;
+    this.writeQueueHead = next;
+    if (next !== null) {
+      next.prev = null;
+    } else {
+      this.writeQueueTail = null;
+    }
+    item.prev = null;
+    item.next = null;
+    item.queued = false;
+    this.writeQueueSize -= 1;
+    return item;
+  }
+
+  private cancelQueuedWrite(item: QueuedWrite): void {
+    item.cancelled = true;
+    item.wireLine = null;
+    if (!item.queued) {
+      return;
+    }
+    const { prev, next } = item;
+    if (prev !== null) {
+      prev.next = next;
+    } else {
+      this.writeQueueHead = next;
+    }
+    if (next !== null) {
+      next.prev = prev;
+    } else {
+      this.writeQueueTail = prev;
+    }
+    item.prev = null;
+    item.next = null;
+    item.queued = false;
+    this.writeQueueSize -= 1;
+  }
+
+  private expirePendingCall(wireId: number, timeoutMs: number): void {
+    const entry = this.pending.get(wireId);
+    if (!entry) {
+      return;
+    }
+    this.pending.delete(wireId);
+    entry.cancelTimer();
+    if (entry.queuedWrite !== null) {
+      this.cancelQueuedWrite(entry.queuedWrite);
+    }
+    entry.reject(new Error(`MCP UDS request timed out after ${String(timeoutMs)}ms`));
+  }
+
   private writeFrame(socket: net.Socket, wireLine: string): boolean {
     if (this.socket !== socket || socket.destroyed || !socket.writable) {
       return false;
@@ -700,27 +789,28 @@ export class PersistentUdsTransport {
     }
     this.flushingWrites = true;
     try {
-      while (this.writeQueueHead < this.writeQueue.length) {
+      while (this.writeQueueHead !== null) {
         if (this.socket !== socket || socket.destroyed || !socket.writable) {
           return;
         }
-        const item = this.writeQueue[this.writeQueueHead];
-        this.writeQueueHead += 1;
-        if (!item || item.cancelled) {
+        const item = this.dequeueWrite();
+        if (!item || item.cancelled || item.wireLine === null) {
           continue;
         }
-        // Mark consumed before writing: bytes handed to the socket are never auto-retried.
+        // Check deadline directly before handing bytes to the socket so delayed timers cannot
+        // allow an expired unsent request to slip out on a prior "drain" or "connect" callback.
+        if (this.now() >= item.deadlineAt) {
+          this.expirePendingCall(item.wireId, item.timeoutMs);
+          continue;
+        }
+        // Release payload reference and mark consumed before writing: bytes handed to the socket
+        // are never auto-retried.
+        const wireLine = item.wireLine;
+        item.wireLine = null;
         item.cancelled = true;
-        if (!this.writeFrame(socket, item.wireLine)) {
+        if (!this.writeFrame(socket, wireLine)) {
           break;
         }
-      }
-      if (this.writeQueueHead >= this.writeQueue.length) {
-        this.writeQueue = [];
-        this.writeQueueHead = 0;
-      } else if (this.writeQueueHead >= 64 && this.writeQueueHead * 2 >= this.writeQueue.length) {
-        this.writeQueue = this.writeQueue.slice(this.writeQueueHead);
-        this.writeQueueHead = 0;
       }
     } finally {
       this.flushingWrites = false;
@@ -728,14 +818,19 @@ export class PersistentUdsTransport {
   }
 
   private cancelWriteQueue(): void {
-    for (let i = this.writeQueueHead; i < this.writeQueue.length; i += 1) {
-      const item = this.writeQueue[i];
-      if (item) {
-        item.cancelled = true;
-      }
+    let cursor = this.writeQueueHead;
+    this.writeQueueHead = null;
+    this.writeQueueTail = null;
+    this.writeQueueSize = 0;
+    while (cursor !== null) {
+      const next = cursor.next;
+      cursor.cancelled = true;
+      cursor.wireLine = null;
+      cursor.queued = false;
+      cursor.prev = null;
+      cursor.next = null;
+      cursor = next;
     }
-    this.writeQueue = [];
-    this.writeQueueHead = 0;
   }
 
   private dropSocket(socket: net.Socket, err: Error): void {
