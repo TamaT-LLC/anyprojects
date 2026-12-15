@@ -45,6 +45,8 @@ describe("buildNativeNotificationSpec", () => {
     for (const kind of [
       "permission_requested",
       "worker_failed",
+      "quota_failover",
+      "reminder_triggered",
       "conflict_detected",
       "drain_ready",
     ] as const) {
