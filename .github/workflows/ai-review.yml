@@ -61,7 +61,7 @@ jobs:
 
       - name: Run AI Code Review
         if: steps.pr.outputs.allowed == 'true'
-        uses: TamaT-LLC/ai-code-review@b21ba1c5a78621e3910093fa3368d000da503fce # v1
+        uses: TamaT-LLC/ai-code-review@8904fa1679918e5176a8cc53323099bfb033617e # v1
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           anthropic_organization_id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
@@ -70,3 +70,5 @@ jobs:
           anthropic_workspace_id: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+          enabled: ${{ vars.AI_REVIEW_ENABLED }}
+          allowed_authors: ${{ vars.AI_REVIEW_ALLOWED_AUTHORS }}
