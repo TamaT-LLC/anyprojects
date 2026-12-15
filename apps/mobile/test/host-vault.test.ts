@@ -480,6 +480,37 @@ describe("host-vault", () => {
     await expect(vault3.purgeHost("host_a")).rejects.toThrow(/Keychain busy/);
     expect(vault3.getHost("host_a")).toBeNull();
     expect(keyMap.has(handleA)).toBe(true);
+    // Re-pairing host_a and purging with another failing key delete retains markers for BOTH keys.
+    const pA2 = await vault3.beginPairing({
+      v: 1,
+      hostId: "host_a",
+      hostName: "host_a",
+      hostPubKey: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest",
+      ticketId: "t_host_a_2",
+      ticketSecret: "s_host_a_2",
+      expiresAt: Date.now() + 60_000,
+      suggestedDeviceName: "iPhone",
+      scope: "full",
+      routes: [],
+    });
+    await vault3.completePairing(pA2, {
+      t: "e2ee.auth.ok",
+      hostId: "host_a",
+      hostName: "host_a",
+      deviceId: "dev_host_a_2",
+      deviceName: "iPhone",
+      scope: "full",
+      publicKeyFingerprint: "aa".repeat(32),
+      routeHintKeyHex: "bb".repeat(32),
+      routes: [],
+    });
+    const handleA2 = vault3.getHost("host_a")?.keyHandleId;
+    if (!handleA2) {
+      throw new Error("Expected re-paired handleA2");
+    }
+    await expect(vault3.purgeHost("host_a")).rejects.toThrow(/Keychain busy/);
+    expect(keyMap.has(handleA)).toBe(true);
+    expect(keyMap.has(handleA2)).toBe(true);
     failPendingListStorage = false;
     const reloadedAfterKeyFail = new HostVault({
       secureStorage: flakyStorage,
@@ -489,8 +520,9 @@ describe("host-vault", () => {
     await reloadedAfterKeyFail.load();
     expect(reloadedAfterKeyFail.getHost("host_a")).toBeNull();
     expect(keyMap.has(handleA)).toBe(true);
+    expect(keyMap.has(handleA2)).toBe(true);
     failKeyDelete = false;
-    // Simulates an app restart once the keyStore recovers: load() deletes handleA from its marker.
+    // Simulates an app restart once the keyStore recovers: load() deletes both keys from their markers.
     const reloadedAfterKeyRecovery = new HostVault({
       secureStorage: flakyStorage,
       keyStore,
@@ -499,6 +531,7 @@ describe("host-vault", () => {
     await reloadedAfterKeyRecovery.load();
     expect(reloadedAfterKeyRecovery.getHost("host_a")).toBeNull();
     expect(keyMap.has(handleA)).toBe(false);
+    expect(keyMap.has(handleA2)).toBe(false);
 
     // 4. Purging unrelated host_d while pairing host_e still activates host_e, and racing selectHost keeps both in index
     await seedHost("host_d");

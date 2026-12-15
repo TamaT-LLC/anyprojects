@@ -195,6 +195,7 @@ function createNodeHttp2ApnsFetch(requestTimeoutMs = DEFAULT_APNS_TIMEOUT_MS): F
   type Http2Module = typeof import("node:http2");
   type ClientSession = import("node:http2").ClientHttp2Session;
   const sessions = new Map<string, ClientSession>();
+  const retireDestroyTimers = new WeakMap<ClientSession, ReturnType<typeof setTimeout>>();
 
   const dropSession = (origin: string, session: ClientSession) => {
     if (sessions.get(origin) === session) {
@@ -269,7 +270,7 @@ function createNodeHttp2ApnsFetch(requestTimeoutMs = DEFAULT_APNS_TIMEOUT_MS): F
           }
         } else if (options.retireSession) {
           // Take a timed-out session out of the pool for new pushes while letting already
-          // open sibling streams finish before the session closes cleanly.
+          // open sibling streams finish before forcing socket teardown after a bounded grace window.
           dropSession(url.origin, client);
           try {
             if (!client.closed && !client.destroyed) {
@@ -277,6 +278,28 @@ function createNodeHttp2ApnsFetch(requestTimeoutMs = DEFAULT_APNS_TIMEOUT_MS): F
             }
           } catch {
             // ignore session close error
+          }
+          if (!client.destroyed && !retireDestroyTimers.has(client)) {
+            const destroyDelayMs =
+              Number.isFinite(requestTimeoutMs) && requestTimeoutMs > 0
+                ? requestTimeoutMs
+                : DEFAULT_APNS_TIMEOUT_MS;
+            const forceDestroyTimer = setTimeout(() => {
+              retireDestroyTimers.delete(client);
+              try {
+                if (!client.destroyed) {
+                  client.destroy();
+                }
+              } catch {
+                // ignore session destroy error
+              }
+            }, destroyDelayMs);
+            forceDestroyTimer.unref?.();
+            retireDestroyTimers.set(client, forceDestroyTimer);
+            client.once("close", () => {
+              clearTimeout(forceDestroyTimer);
+              retireDestroyTimers.delete(client);
+            });
           }
         }
         reject(err instanceof Error ? err : new Error(String(err)));
