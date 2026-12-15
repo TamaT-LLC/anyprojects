@@ -6,11 +6,7 @@ import {
   type PushSubscriptionFilter,
   parseMobilePairingDeepLink,
 } from "@anyprojects/contracts";
-import type {
-  MobileDeepLinkEvent,
-  MobilePushSettings,
-  MobileUnsubscribe,
-} from "@anyprojects/web/mobile-bridge.js";
+import type { MobileDeepLinkEvent, MobilePushSettings, MobileUnsubscribe } from "@anyprojects/web";
 import { ulid } from "ulid";
 import type { RouteHintEnvelopeInput } from "./e2ee-transport.js";
 import type { HostVault } from "./host-vault.js";
@@ -42,6 +38,17 @@ export function pushSettingsToSubscriptionFilter(
   settings: MobilePushSettings,
 ): PushSubscriptionFilter {
   const active = settings.enabled;
+  if (settings.filter) {
+    return {
+      untrustedApproval: active && settings.filter.untrustedApproval,
+      permissionRequested: active && settings.filter.permissionRequested,
+      workerFinished: active && settings.filter.workerFinished,
+      workerFailed: active && settings.filter.workerFailed,
+      quotaFailover: active && settings.filter.quotaFailover,
+      reminderTriggered: active && settings.filter.reminderTriggered,
+      conflictDetected: active && settings.filter.conflictDetected,
+    };
+  }
   return {
     untrustedApproval: active && settings.permissions,
     permissionRequested: active && settings.permissions,
@@ -288,12 +295,13 @@ export class PushClient {
       return false;
     }
     const settings = host.pushSettings;
+    const privacyMode = settings.privacyMode ?? this.privacyMode;
     const filter = pushSettingsToSubscriptionFilter(settings);
     const signature = JSON.stringify({
       hostId: host.hostId,
       pushToken: this.pushToken,
       enabled: settings.enabled,
-      privacyMode: this.privacyMode,
+      privacyMode,
       filter,
     });
     if (!force && signature === this.lastSyncedSignature) {
@@ -308,7 +316,7 @@ export class PushClient {
             type: "RegisterPushSubscription",
             platform: this.platform,
             pushToken: this.pushToken,
-            privacyMode: this.privacyMode,
+            privacyMode,
             filter,
           },
         }

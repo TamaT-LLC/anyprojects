@@ -1,5 +1,5 @@
 import type { E2eeServerAuthOkPayload, MobilePairingTicketQrPayload } from "@anyprojects/contracts";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createE2eeSocketFactory } from "../src/e2ee-transport.js";
 import { type DeviceKeyStore, HostVault } from "../src/host-vault.js";
 import {
@@ -10,10 +10,6 @@ import {
   createMockE2eeServerSocketFactory,
   createTestHostIdentity,
 } from "./server-crypto-helper.js";
-
-function flushMicrotasks(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 25));
-}
 
 function createSpyKeyStore(): {
   readonly store: DeviceKeyStore;
@@ -186,8 +182,9 @@ describe("host-vault", () => {
     });
 
     const sock = factory("wss://mac.ts.net/ws");
-    await flushMicrotasks();
-    expect(vault.getActiveHost()?.deviceId).toBe("dev_test_01");
+    await vi.waitFor(() => {
+      expect(vault.getActiveHost()?.deviceId).toBe("dev_test_01");
+    });
     expect(keyStoreSpy.map.size).toBe(1);
     expect((await secureStorage.keys?.())?.value.length).toBeGreaterThan(0);
 
@@ -197,10 +194,11 @@ describe("host-vault", () => {
       closeCode = ev.code;
     };
     server.sessions[0]?.closeFromServer(4403, "device revoked");
-    await flushMicrotasks();
+    await vi.waitFor(() => {
+      expect(vault.getActiveHost()).toBeNull();
+    });
 
     expect(closeCode).toBe(4403);
-    expect(vault.getActiveHost()).toBeNull();
     expect(vault.listHosts()).toHaveLength(0);
     expect(keyStoreSpy.map.size).toBe(0);
     const remainingKeys = (await secureStorage.keys?.())?.value ?? [];

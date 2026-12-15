@@ -129,6 +129,37 @@ describe("push-client", () => {
       },
     });
 
+    // Verify privacyMode & filter from MobilePushSettings are honored on RegisterPushSubscription
+    await vault.updatePushSettings("host-push-1", {
+      privacyMode: "redacted",
+      filter: {
+        untrustedApproval: true,
+        permissionRequested: true,
+        workerFinished: false,
+        workerFailed: true,
+        quotaFailover: false,
+        reminderTriggered: false,
+        conflictDetected: true,
+      },
+    });
+    expect(client.syncPushSubscription(true)).toBe(true);
+    expect(sentFrames[sentFrames.length - 1]).toMatchObject({
+      t: "command",
+      payload: {
+        type: "RegisterPushSubscription",
+        privacyMode: "redacted",
+        filter: {
+          untrustedApproval: true,
+          permissionRequested: true,
+          workerFinished: false,
+          workerFailed: true,
+          quotaFailover: false,
+          reminderTriggered: false,
+          conflictDetected: true,
+        },
+      },
+    });
+
     // Lock-screen untrusted_approval action MUST be blocked from auto-approving and instead open in-app
     expect(isLockScreenApprovalBlocked({ kind: "untrusted_approval" })).toBe(true);
     expect(

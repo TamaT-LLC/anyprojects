@@ -2,7 +2,7 @@ import {
   buildMobilePairingDeepLink,
   type MobilePairingTicketQrPayload,
 } from "@anyprojects/contracts";
-import { getMobileBridge, isMobileShell } from "@anyprojects/web/mobile-bridge.js";
+import { getMobileBridge, isMobileShell, type MobileHostStateSnapshot } from "@anyprojects/web";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMobileShellRuntime } from "../src/main.js";
 import { createInMemorySecureStorageFallback } from "../src/native-plugins.js";
@@ -10,10 +10,6 @@ import {
   createMockE2eeServerSocketFactory,
   createTestHostIdentity,
 } from "./server-crypto-helper.js";
-
-function flushMicrotasks(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 35));
-}
 
 describe("mobile-shell runtime & MobilePlatformBridge", () => {
   const originalWebSocket = (globalThis as { WebSocket?: unknown }).WebSocket;
@@ -27,37 +23,34 @@ describe("mobile-shell runtime & MobilePlatformBridge", () => {
     }
   });
 
-  it("wires __ANYPROJECTS_MOBILE__, scans pairing QR, handles CompanionRoutesUpdated, and purges on 4403", async () => {
-    const identity = await createTestHostIdentity("host_rt_1", "Runtime Mac");
-    const qrPayload: MobilePairingTicketQrPayload = {
+  it("wires __ANYPROJECTS_MOBILE__ with createSocket, activeWsUrl, biometrics, push settings, host switching, and 4403 purge", async () => {
+    const identity1 = await createTestHostIdentity("host_rt_1", "Runtime Mac 1");
+    const identity2 = await createTestHostIdentity("host_rt_2", "Runtime Mac 2");
+    const qrPayload1: MobilePairingTicketQrPayload = {
       v: 1,
-      hostId: identity.hostId,
-      hostName: identity.hostName,
-      hostPubKey: identity.hostPubKey,
+      hostId: identity1.hostId,
+      hostName: identity1.hostName,
+      hostPubKey: identity1.hostPubKey,
       ticketId: "tkt_rt_1",
       ticketSecret: "sec_rt_1",
       expiresAt: Date.now() + 60_000,
       suggestedDeviceName: "iPhone 16",
       scope: "supervisor",
-      routes: [{ kind: "tailscale", wsUrl: "wss://mac.tailnet.ts.net/ws", label: "Tailscale" }],
+      routes: [{ kind: "tailscale", wsUrl: "wss://mac1.tailnet.ts.net/ws", label: "Tailscale" }],
     };
 
-    const server = createMockE2eeServerSocketFactory(identity, {
+    const server1 = createMockE2eeServerSocketFactory(identity1, {
       expectedTicketId: "tkt_rt_1",
       expectedTicketSecret: "sec_rt_1",
-      routes: qrPayload.routes,
+      routes: qrPayload1.routes,
     });
 
     const hapticImpactSpy = vi.fn(async () => {});
     const hapticNotificationSpy = vi.fn(async () => {});
     const secureStorage = createInMemorySecureStorageFallback();
 
-    // Stub global WebSocket constructor so installWebSocketShim wraps it
-    (globalThis as { WebSocket?: unknown }).WebSocket = class StubWs {};
-
     const runtime = await createMobileShellRuntime({
-      createRawSocket: server.createRawSocket,
-      installWebSocketShim: true,
+      createRawSocket: server1.createRawSocket,
       plugins: {
         secureStorage,
         barcodeScanner: {
@@ -69,7 +62,7 @@ describe("mobile-shell runtime & MobilePlatformBridge", () => {
           },
           async scan() {
             return {
-              barcodes: [{ rawValue: buildMobilePairingDeepLink(qrPayload) }],
+              barcodes: [{ rawValue: buildMobilePairingDeepLink(qrPayload1) }],
             };
           },
         },
@@ -84,9 +77,14 @@ describe("mobile-shell runtime & MobilePlatformBridge", () => {
     expect(isMobileShell()).toBe(true);
     const bridge = getMobileBridge();
     expect(bridge).not.toBeNull();
-    if (!bridge) {
-      throw new Error("Expected mobile bridge");
+    if (!bridge?.createSocket) {
+      throw new Error("Expected mobile bridge with createSocket");
     }
+
+    const snapshots: MobileHostStateSnapshot[] = [];
+    const unsubState = bridge.onHostStateChanged((snap) => snapshots.push(snap));
+    const reconnectSpy = vi.fn();
+    const unsubReconnect = bridge.onReconnectRequested?.(reconnectSpy);
 
     // Haptics delegation
     await bridge.haptic("light");
@@ -97,58 +95,117 @@ describe("mobile-shell runtime & MobilePlatformBridge", () => {
     // Scan QR code to start pairing
     const scanned = await bridge.scanPairingQr();
     expect(scanned?.rawText).toContain("anyprojects://pair?p=");
-    expect(runtime.vault.getPendingPairing()?.qrPayload.hostId).toBe(identity.hostId);
+    expect(runtime.vault.getPendingPairing()?.qrPayload.hostId).toBe(identity1.hostId);
+    expect(await bridge.getActiveWsUrl?.()).toBe("wss://mac1.tailnet.ts.net/ws");
+    expect(reconnectSpy).toHaveBeenCalledTimes(1);
 
-    // Connect via shimmed WebSocket (what @anyprojects/web's WorkspaceWsClient invokes)
-    const WsCtor = globalThis.WebSocket as unknown as new (
-      url: string,
-    ) => {
-      onopen: (() => void) | null;
-      onclose: ((ev: CloseEvent) => void) | null;
-      onmessage: ((ev: MessageEvent) => void) | null;
-      send: (d: string) => void;
-      close: () => void;
-    };
-    const ws = new WsCtor("ws://127.0.0.1:43120/ws");
+    // Connect via bridge.createSocket (exact path used by apps/web/src/App.tsx)
+    const ws = bridge.createSocket("ws://127.0.0.1:43120/ws");
     const openedSpy = vi.fn();
     ws.onopen = openedSpy;
 
-    await flushMicrotasks();
-    expect(openedSpy).toHaveBeenCalledTimes(1);
-    expect(server.connectedUrls).toEqual(["wss://mac.tailnet.ts.net/ws"]);
-    expect(runtime.vault.getActiveHostId()).toBe(identity.hostId);
+    await vi.waitFor(() => {
+      expect(openedSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(server1.connectedUrls).toEqual(["wss://mac1.tailnet.ts.net/ws"]);
+    expect(runtime.vault.getActiveHostId()).toBe(identity1.hostId);
 
     const hosts = await bridge.getHosts();
     expect(hosts).toHaveLength(1);
-    expect(hosts[0]?.connected).toBe(true);
-    expect(hosts[0]?.activeTransport).toBe("tailscale");
+    expect(hosts[0]).toMatchObject({
+      hostId: identity1.hostId,
+      scope: "supervisor",
+      biometricsEnabled: false,
+      connected: true,
+      activeTransport: "tailscale",
+      routeKind: "tailscale",
+      wsUrl: "wss://mac1.tailnet.ts.net/ws",
+    });
 
-    // Server pushes CompanionRoutesUpdated over encrypted E2EE channel
-    await server.sessions[0]?.sendEncryptedFromServer(
+    // Update biometrics & push privacyMode / filter via MobilePlatformBridge
+    await bridge.updateHostSettings(identity1.hostId, { biometricsEnabled: true });
+    const updatedPush = await bridge.updatePushSettings(identity1.hostId, {
+      privacyMode: "redacted",
+      filter: {
+        untrustedApproval: true,
+        permissionRequested: true,
+        workerFinished: false,
+        workerFailed: true,
+        quotaFailover: true,
+        reminderTriggered: false,
+        conflictDetected: true,
+      },
+    });
+    expect(updatedPush?.privacyMode).toBe("redacted");
+    expect(updatedPush?.filter?.workerFinished).toBe(false);
+    expect((await bridge.getHosts())[0]?.biometricsEnabled).toBe(true);
+
+    // Server pushes CompanionRoutesUpdated over encrypted E2EE channel -> updates activeWsUrl & activeRouteKind
+    await server1.sessions[0]?.sendEncryptedFromServer(
       JSON.stringify({
         t: "system",
         event: {
           type: "CompanionRoutesUpdated",
           at: Date.now(),
-          hostId: identity.hostId,
+          hostId: identity1.hostId,
           routes: [
             { kind: "lan", wsUrl: "ws://192.168.1.25:39810/ws", label: "Home Wi-Fi" },
-            ...qrPayload.routes,
+            ...qrPayload1.routes,
           ],
         },
       }),
     );
-    await flushMicrotasks();
-    expect(runtime.routeManager.selectBestRouteForActiveTarget()?.wsUrl).toBe(
-      "ws://192.168.1.25:39810/ws",
+    await vi.waitFor(() => {
+      expect(runtime.routeManager.selectBestRouteForActiveTarget()?.wsUrl).toBe(
+        "ws://192.168.1.25:39810/ws",
+      );
+    });
+    const latestSnap = snapshots[snapshots.length - 1];
+    expect(latestSnap?.activeWsUrl).toBe("ws://192.168.1.25:39810/ws");
+    expect(latestSnap?.activeRouteKind).toBe("lan");
+
+    // Add second host directly into vault and verify selectHost emits hostSwitched: true + activeWsUrl
+    const pending2 = await runtime.vault.beginPairing({
+      v: 1,
+      hostId: identity2.hostId,
+      hostName: identity2.hostName,
+      hostPubKey: identity2.hostPubKey,
+      ticketId: "tkt_rt_2",
+      ticketSecret: "sec_rt_2",
+      expiresAt: Date.now() + 60_000,
+      suggestedDeviceName: "iPhone 16",
+      scope: "full",
+      routes: [
+        { kind: "cloudflared", wsUrl: "wss://mac2.trycloudflare.com/ws", label: "Cloudflare" },
+      ],
+    });
+    await runtime.vault.completePairing(pending2, {
+      t: "e2ee.auth.ok",
+      hostId: identity2.hostId,
+      hostName: identity2.hostName,
+      deviceId: "dev_rt_2",
+      deviceName: "iPhone 16",
+      scope: "full",
+      publicKeyFingerprint: identity2.hostKeyFingerprint,
+      routeHintKeyHex: "cc".repeat(32),
+      routes: pending2.qrPayload.routes,
+    });
+    await bridge.selectHost(identity1.hostId);
+    const switchSnap = snapshots.find(
+      (s) => s.hostSwitched === true && s.activeHostId === identity1.hostId,
     );
+    expect(switchSnap).toBeDefined();
+    expect(switchSnap?.activeWsUrl).toBe("ws://192.168.1.25:39810/ws");
 
-    // Server revokes device with 4403 -> vault purges host credentials
-    server.sessions[0]?.closeFromServer(4403, "revoked");
-    await flushMicrotasks();
-    expect(await bridge.getHosts()).toHaveLength(0);
-    expect(await bridge.getActiveHostId()).toBeNull();
+    // Server revokes host 1 with 4403 -> vault purges host 1 credentials
+    server1.sessions[0]?.closeFromServer(4403, "revoked");
+    await vi.waitFor(async () => {
+      const remaining = await bridge.getHosts();
+      expect(remaining.map((h) => h.hostId)).toEqual([identity2.hostId]);
+    });
 
+    unsubState();
+    unsubReconnect?.();
     await runtime.stop();
   });
 });

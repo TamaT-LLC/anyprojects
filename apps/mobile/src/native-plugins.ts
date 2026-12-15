@@ -1,4 +1,4 @@
-import type { MobilePlatform } from "@anyprojects/web/mobile-bridge.js";
+import type { MobilePlatform } from "@anyprojects/web";
 
 /**
  * Typed structural adapters for Capacitor native plugins.

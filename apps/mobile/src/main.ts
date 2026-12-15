@@ -5,19 +5,17 @@ import {
   parseMobilePairingDeepLink,
   parseMobilePairingQrPayload,
 } from "@anyprojects/contracts";
-import { App as WebApp } from "@anyprojects/web/App.js";
-import type {
-  MobileHapticKind,
-  MobileHostSettingsPatch,
-  MobileHostStateSnapshot,
-  MobilePlatformBridge,
-  MobilePushSettingsPatch,
-  MobileScannedPairingQr,
-} from "@anyprojects/web/mobile-bridge.js";
-import type { WebSocketLike } from "@anyprojects/web/ws-client.js";
-import "@anyprojects/web/styles.css";
+import {
+  type MobileHapticKind,
+  type MobileHostSettingsPatch,
+  type MobileHostStateSnapshot,
+  type MobilePlatformBridge,
+  type MobilePushSettingsPatch,
+  type MobileScannedPairingQr,
+  App as WebApp,
+} from "@anyprojects/web";
 import { render } from "solid-js/web";
-import { createE2eeSocketFactory } from "./e2ee-transport.js";
+import { createE2eeSocketFactory, type WebSocketLike } from "./e2ee-transport.js";
 import { HostVault } from "./host-vault.js";
 import {
   detectMobilePlatform,
@@ -26,6 +24,7 @@ import {
 } from "./native-plugins.js";
 import { PushClient } from "./push-client.js";
 import { RouteManager } from "./route-manager.js";
+import "./styles.css";
 
 export interface MobileShellRuntimeOptions {
   readonly plugins?: Partial<NativePluginRegistry>;
@@ -91,8 +90,10 @@ export async function createMobileShellRuntime(
   let activeHostConnectedId: string | null = null;
   let activeSendPlaintext: ((json: string) => void) | null = null;
   let activeForceReconnect: (() => void) | null = null;
+  let pendingHostSwitch = false;
   const attentionCountByHostId = new Map<string, number>();
   const hostStateListeners = new Set<(snapshot: MobileHostStateSnapshot) => void>();
+  const reconnectListeners = new Set<() => void>();
 
   const sendClientFrame = (frame: ClientFrame): boolean => {
     if (!activeSendPlaintext) {
@@ -103,6 +104,12 @@ export async function createMobileShellRuntime(
   };
 
   const triggerReconnect = (): void => {
+    if (reconnectListeners.size > 0) {
+      for (const listener of reconnectListeners) {
+        listener();
+      }
+      return;
+    }
     if (activeForceReconnect) {
       activeForceReconnect();
     }
@@ -125,20 +132,35 @@ export async function createMobileShellRuntime(
   const emitHostStateSnapshot = (): void => {
     const activeId = vault.getActiveHostId();
     const activeRoute = routeManager.selectBestRouteForActiveTarget();
+    const activeRouteKind = activeRoute && activeRoute.kind !== "custom" ? activeRoute.kind : null;
+    const hostSwitched = pendingHostSwitch;
+    pendingHostSwitch = false;
+
     const snapshot: MobileHostStateSnapshot = {
       hosts: vault.toHostSummaries((host) => {
         const best = routeManager.selectBestRouteForHost(host);
         const mdns = routeManager.getDiscoveredMdnsRoute(host.hostId);
         const pendingAttentionCount = attentionCountByHostId.get(host.hostId);
+        const bestRouteKind = best && best.kind !== "custom" ? best.kind : undefined;
         return {
           connected: activeHostConnectedId === host.hostId,
-          ...(best ? { activeTransport: best.transport, activeRouteLabel: best.label } : {}),
+          ...(best
+            ? {
+                activeTransport: best.transport,
+                activeRouteLabel: best.label,
+                wsUrl: best.wsUrl,
+              }
+            : {}),
+          ...(bestRouteKind !== undefined ? { routeKind: bestRouteKind } : {}),
           ...(pendingAttentionCount !== undefined ? { pendingAttentionCount } : {}),
           ...(mdns ? { localUrl: mdns.wsUrl } : {}),
         };
       }),
       activeHostId: activeId,
       activeRouteLabel: activeRoute?.label ?? null,
+      activeWsUrl: activeRoute?.wsUrl ?? null,
+      activeRouteKind,
+      ...(hostSwitched ? { hostSwitched: true } : {}),
     };
     for (const listener of hostStateListeners) {
       listener(snapshot);
@@ -243,7 +265,7 @@ export async function createMobileShellRuntime(
     },
   });
 
-  if (options.installWebSocketShim !== false && CapturedNativeWebSocket) {
+  if (options.installWebSocketShim === true && CapturedNativeWebSocket) {
     const E2eeMobileWebSocket = function MobileWebSocket(
       this: unknown,
       url: string | URL,
@@ -263,21 +285,34 @@ export async function createMobileShellRuntime(
 
   const bridge: MobilePlatformBridge = {
     platform,
+    createSocket,
     getHosts: () =>
       vault.toHostSummaries((host) => {
         const best = routeManager.selectBestRouteForHost(host);
         const mdns = routeManager.getDiscoveredMdnsRoute(host.hostId);
         const pendingAttentionCount = attentionCountByHostId.get(host.hostId);
+        const bestRouteKind = best && best.kind !== "custom" ? best.kind : undefined;
         return {
           connected: activeHostConnectedId === host.hostId,
-          ...(best ? { activeTransport: best.transport, activeRouteLabel: best.label } : {}),
+          ...(best
+            ? {
+                activeTransport: best.transport,
+                activeRouteLabel: best.label,
+                wsUrl: best.wsUrl,
+              }
+            : {}),
+          ...(bestRouteKind !== undefined ? { routeKind: bestRouteKind } : {}),
           ...(pendingAttentionCount !== undefined ? { pendingAttentionCount } : {}),
           ...(mdns ? { localUrl: mdns.wsUrl } : {}),
         };
       }),
     getActiveHostId: () => vault.getActiveHostId(),
     getActiveRouteLabel: () => routeManager.selectBestRouteForActiveTarget()?.label ?? null,
+    getActiveWsUrl: () => routeManager.selectBestRouteForActiveTarget()?.wsUrl ?? null,
     selectHost: async (hostId: string) => {
+      if (vault.getActiveHostId() !== hostId) {
+        pendingHostSwitch = true;
+      }
       await vault.selectHost(hostId);
       triggerReconnect();
     },
@@ -295,12 +330,17 @@ export async function createMobileShellRuntime(
       }
       const payload = parsePairingInput(rawText);
       if (payload) {
+        pendingHostSwitch = true;
         await vault.beginPairing(payload);
         triggerReconnect();
       }
       return { rawText };
     },
     removeHost: async (hostId: string) => {
+      const wasActive = vault.getActiveHostId() === hostId;
+      if (wasActive) {
+        pendingHostSwitch = true;
+      }
       await vault.purgeHost(hostId);
       triggerReconnect();
     },
@@ -324,6 +364,12 @@ export async function createMobileShellRuntime(
       hostStateListeners.add(cb);
       return () => {
         hostStateListeners.delete(cb);
+      };
+    },
+    onReconnectRequested: (cb) => {
+      reconnectListeners.add(cb);
+      return () => {
+        reconnectListeners.delete(cb);
       };
     },
     getPushSettings: (hostId: string) => vault.getPushSettings(hostId),
@@ -365,9 +411,7 @@ async function bootstrapMobileApp(): Promise<void> {
   if (!root) {
     return;
   }
-  const runtime = await createMobileShellRuntime({
-    installWebSocketShim: true,
-  });
+  const runtime = await createMobileShellRuntime();
   await runtime.start();
   render(() => WebApp(), root);
 }

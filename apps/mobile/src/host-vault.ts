@@ -1,9 +1,13 @@
-import type {
-  CompanionRouteEndpoint,
-  E2eeServerAuthOkPayload,
-  MobilePairingTicketQrPayload,
-  PushPlatform,
-  RemoteScope,
+import {
+  type CompanionRouteEndpoint,
+  type CompanionRouteKind,
+  DEFAULT_PUSH_SUBSCRIPTION_FILTER,
+  type E2eeServerAuthOkPayload,
+  type MobilePairingTicketQrPayload,
+  type PushPlatform,
+  type PushPrivacyMode,
+  type PushSubscriptionFilter,
+  type RemoteScope,
 } from "@anyprojects/contracts";
 import type {
   MobileHostSettingsPatch,
@@ -11,7 +15,7 @@ import type {
   MobilePushSettings,
   MobilePushSettingsPatch,
   MobileRouteTransport,
-} from "@anyprojects/web/mobile-bridge.js";
+} from "@anyprojects/web";
 import {
   type DeviceSigningIdentity,
   type E2eeSessionTarget,
@@ -30,6 +34,8 @@ export const DEFAULT_MOBILE_PUSH_SETTINGS: MobilePushSettings = Object.freeze({
   permissions: true,
   taskCompleted: true,
   errors: true,
+  privacyMode: "summary",
+  filter: DEFAULT_PUSH_SUBSCRIPTION_FILTER,
   quietHoursEnabled: false,
 });
 
@@ -45,6 +51,7 @@ export interface PairedHostRecord {
   readonly routes: readonly CompanionRouteEndpoint[];
   readonly preferredTransport: MobileRouteTransport | "auto";
   readonly customRouteUrl?: string;
+  readonly biometricsEnabled?: boolean;
   readonly pushSettings: MobilePushSettings;
   readonly keyHandleId: string;
   readonly pairedAt: number;
@@ -90,6 +97,51 @@ export interface HostVaultOptions {
 
 function isPlainRecord(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parsePushFilter(
+  raw: unknown,
+  fallbackFlags: {
+    readonly permissions: boolean;
+    readonly taskCompleted: boolean;
+    readonly errors: boolean;
+  },
+): PushSubscriptionFilter {
+  if (!isPlainRecord(raw)) {
+    return {
+      untrustedApproval: fallbackFlags.permissions,
+      permissionRequested: fallbackFlags.permissions,
+      workerFinished: fallbackFlags.taskCompleted,
+      workerFailed: fallbackFlags.errors,
+      quotaFailover: fallbackFlags.errors,
+      reminderTriggered: fallbackFlags.taskCompleted,
+      conflictDetected: fallbackFlags.errors,
+    };
+  }
+  return {
+    untrustedApproval:
+      typeof raw["untrustedApproval"] === "boolean"
+        ? raw["untrustedApproval"]
+        : fallbackFlags.permissions,
+    permissionRequested:
+      typeof raw["permissionRequested"] === "boolean"
+        ? raw["permissionRequested"]
+        : fallbackFlags.permissions,
+    workerFinished:
+      typeof raw["workerFinished"] === "boolean"
+        ? raw["workerFinished"]
+        : fallbackFlags.taskCompleted,
+    workerFailed:
+      typeof raw["workerFailed"] === "boolean" ? raw["workerFailed"] : fallbackFlags.errors,
+    quotaFailover:
+      typeof raw["quotaFailover"] === "boolean" ? raw["quotaFailover"] : fallbackFlags.errors,
+    reminderTriggered:
+      typeof raw["reminderTriggered"] === "boolean"
+        ? raw["reminderTriggered"]
+        : fallbackFlags.taskCompleted,
+    conflictDetected:
+      typeof raw["conflictDetected"] === "boolean" ? raw["conflictDetected"] : fallbackFlags.errors,
+  };
 }
 
 /**
@@ -228,6 +280,48 @@ function parseVaultIndex(raw: string | null): VaultIndex {
   }
 }
 
+function parsePushSettings(rawPush: unknown): MobilePushSettings {
+  if (!isPlainRecord(rawPush)) {
+    return DEFAULT_MOBILE_PUSH_SETTINGS;
+  }
+  const permissions =
+    typeof rawPush["permissions"] === "boolean"
+      ? rawPush["permissions"]
+      : DEFAULT_MOBILE_PUSH_SETTINGS.permissions;
+  const taskCompleted =
+    typeof rawPush["taskCompleted"] === "boolean"
+      ? rawPush["taskCompleted"]
+      : DEFAULT_MOBILE_PUSH_SETTINGS.taskCompleted;
+  const errors =
+    typeof rawPush["errors"] === "boolean"
+      ? rawPush["errors"]
+      : DEFAULT_MOBILE_PUSH_SETTINGS.errors;
+  const privacyMode: PushPrivacyMode =
+    rawPush["privacyMode"] === "redacted" ? "redacted" : "summary";
+  const filter = parsePushFilter(rawPush["filter"], { permissions, taskCompleted, errors });
+
+  return {
+    enabled:
+      typeof rawPush["enabled"] === "boolean"
+        ? rawPush["enabled"]
+        : DEFAULT_MOBILE_PUSH_SETTINGS.enabled,
+    permissions,
+    taskCompleted,
+    errors,
+    privacyMode,
+    filter,
+    ...(typeof rawPush["quietHoursEnabled"] === "boolean"
+      ? { quietHoursEnabled: rawPush["quietHoursEnabled"] }
+      : {}),
+    ...(typeof rawPush["quietHoursStart"] === "string"
+      ? { quietHoursStart: rawPush["quietHoursStart"] }
+      : {}),
+    ...(typeof rawPush["quietHoursEnd"] === "string"
+      ? { quietHoursEnd: rawPush["quietHoursEnd"] }
+      : {}),
+  };
+}
+
 function parsePairedHostRecord(raw: string | null): PairedHostRecord | null {
   if (!raw) {
     return null;
@@ -273,39 +367,11 @@ function parsePairedHostRecord(raw: string | null): PairedHostRecord | null {
         ? preferredTransport
         : "auto";
 
-    const rawPush = parsed["pushSettings"];
-    const pushSettings: MobilePushSettings = isPlainRecord(rawPush)
-      ? {
-          enabled:
-            typeof rawPush["enabled"] === "boolean"
-              ? rawPush["enabled"]
-              : DEFAULT_MOBILE_PUSH_SETTINGS.enabled,
-          permissions:
-            typeof rawPush["permissions"] === "boolean"
-              ? rawPush["permissions"]
-              : DEFAULT_MOBILE_PUSH_SETTINGS.permissions,
-          taskCompleted:
-            typeof rawPush["taskCompleted"] === "boolean"
-              ? rawPush["taskCompleted"]
-              : DEFAULT_MOBILE_PUSH_SETTINGS.taskCompleted,
-          errors:
-            typeof rawPush["errors"] === "boolean"
-              ? rawPush["errors"]
-              : DEFAULT_MOBILE_PUSH_SETTINGS.errors,
-          ...(typeof rawPush["quietHoursEnabled"] === "boolean"
-            ? { quietHoursEnabled: rawPush["quietHoursEnabled"] }
-            : {}),
-          ...(typeof rawPush["quietHoursStart"] === "string"
-            ? { quietHoursStart: rawPush["quietHoursStart"] }
-            : {}),
-          ...(typeof rawPush["quietHoursEnd"] === "string"
-            ? { quietHoursEnd: rawPush["quietHoursEnd"] }
-            : {}),
-        }
-      : DEFAULT_MOBILE_PUSH_SETTINGS;
-
+    const pushSettings = parsePushSettings(parsed["pushSettings"]);
     const customRouteUrl =
       typeof parsed["customRouteUrl"] === "string" ? parsed["customRouteUrl"] : undefined;
+    const biometricsEnabled =
+      typeof parsed["biometricsEnabled"] === "boolean" ? parsed["biometricsEnabled"] : undefined;
     const lastConnectedAt =
       typeof parsed["lastConnectedAt"] === "number" ? parsed["lastConnectedAt"] : undefined;
 
@@ -321,6 +387,7 @@ function parsePairedHostRecord(raw: string | null): PairedHostRecord | null {
       routes: routes as readonly CompanionRouteEndpoint[],
       preferredTransport: validTransport,
       ...(customRouteUrl !== undefined ? { customRouteUrl } : {}),
+      ...(biometricsEnabled !== undefined ? { biometricsEnabled } : {}),
       pushSettings,
       keyHandleId,
       pairedAt,
@@ -525,12 +592,13 @@ export class HostVault {
 
     const keyHandleId = `key_${authOk.hostId}_${authOk.deviceId}`;
     const nowMs = this.now();
+    const biometricsEnabled = existing?.biometricsEnabled ?? false;
     const keyMeta: KeychainKeyMetadata = {
       keyHandleId,
       hostId: authOk.hostId,
       publicKeySpkiBase64Url: pending.identity.publicKeySpkiBase64Url,
       publicKeyFingerprintHex: pending.identity.publicKeyFingerprintHex,
-      biometricProtected: false,
+      biometricProtected: biometricsEnabled,
       createdAt: nowMs,
     };
 
@@ -548,6 +616,7 @@ export class HostVault {
       ...(existing?.customRouteUrl !== undefined
         ? { customRouteUrl: existing.customRouteUrl }
         : {}),
+      biometricsEnabled,
       pushSettings: existing?.pushSettings ?? DEFAULT_MOBILE_PUSH_SETTINGS,
       keyHandleId,
       pairedAt: existing?.pairedAt ?? nowMs,
@@ -621,6 +690,8 @@ export class HostVault {
     }
     const nextCustomUrl =
       patch.customRouteUrl !== undefined ? patch.customRouteUrl.trim() : existing.customRouteUrl;
+    const nextBiometrics =
+      patch.biometricsEnabled !== undefined ? patch.biometricsEnabled : existing.biometricsEnabled;
     const updated: PairedHostRecord = {
       ...existing,
       ...(patch.hostName !== undefined && patch.hostName.trim().length > 0
@@ -632,7 +703,29 @@ export class HostVault {
       ...(nextCustomUrl !== undefined && nextCustomUrl.length > 0
         ? { customRouteUrl: nextCustomUrl }
         : {}),
+      ...(nextBiometrics !== undefined ? { biometricsEnabled: nextBiometrics } : {}),
     };
+
+    if (patch.biometricsEnabled !== undefined) {
+      const { value: rawMeta } = await this.secureStorage.get({
+        key: `${VAULT_KEY_META_PREFIX}${hostId}`,
+      });
+      if (rawMeta) {
+        try {
+          const parsedMeta = JSON.parse(rawMeta) as KeychainKeyMetadata;
+          await this.secureStorage.set({
+            key: `${VAULT_KEY_META_PREFIX}${hostId}`,
+            value: JSON.stringify({
+              ...parsedMeta,
+              biometricProtected: patch.biometricsEnabled,
+            }),
+          });
+        } catch {
+          // ignore malformed key metadata
+        }
+      }
+    }
+
     if (patch.customRouteUrl !== undefined && patch.customRouteUrl.trim().length === 0) {
       const { customRouteUrl: _removed, ...withoutCustom } = updated;
       this.hosts.set(hostId, withoutCustom);
@@ -659,15 +752,54 @@ export class HostVault {
       return DEFAULT_MOBILE_PUSH_SETTINGS;
     }
     const prev = existing.pushSettings;
+    const prevFilter = prev.filter ?? DEFAULT_PUSH_SUBSCRIPTION_FILTER;
+    const nextPermissions = patch.permissions ?? prev.permissions;
+    const nextTaskCompleted = patch.taskCompleted ?? prev.taskCompleted;
+    const nextErrors = patch.errors ?? prev.errors;
+
+    const nextFilter: PushSubscriptionFilter = patch.filter
+      ? { ...prevFilter, ...patch.filter }
+      : {
+          ...prevFilter,
+          ...(patch.permissions !== undefined
+            ? {
+                untrustedApproval: patch.permissions,
+                permissionRequested: patch.permissions,
+              }
+            : {}),
+          ...(patch.taskCompleted !== undefined
+            ? {
+                workerFinished: patch.taskCompleted,
+                reminderTriggered: patch.taskCompleted,
+              }
+            : {}),
+          ...(patch.errors !== undefined
+            ? {
+                workerFailed: patch.errors,
+                quotaFailover: patch.errors,
+                conflictDetected: patch.errors,
+              }
+            : {}),
+        };
+
+    const nextPrivacyMode: PushPrivacyMode = patch.privacyMode ?? prev.privacyMode ?? "summary";
     const nextQuietStart = patch.quietHoursStart ?? prev.quietHoursStart;
     const nextQuietEnd = patch.quietHoursEnd ?? prev.quietHoursEnd;
     const nextQuietEnabled = patch.quietHoursEnabled ?? prev.quietHoursEnabled;
 
     const nextPush: MobilePushSettings = {
       enabled: patch.enabled ?? prev.enabled,
-      permissions: patch.permissions ?? prev.permissions,
-      taskCompleted: patch.taskCompleted ?? prev.taskCompleted,
-      errors: patch.errors ?? prev.errors,
+      permissions: patch.filter
+        ? nextFilter.untrustedApproval || nextFilter.permissionRequested
+        : nextPermissions,
+      taskCompleted: patch.filter
+        ? nextFilter.workerFinished || nextFilter.reminderTriggered
+        : nextTaskCompleted,
+      errors: patch.filter
+        ? nextFilter.workerFailed || nextFilter.quotaFailover || nextFilter.conflictDetected
+        : nextErrors,
+      privacyMode: nextPrivacyMode,
+      filter: nextFilter,
       ...(nextQuietEnabled !== undefined ? { quietHoursEnabled: nextQuietEnabled } : {}),
       ...(nextQuietStart !== undefined ? { quietHoursStart: nextQuietStart } : {}),
       ...(nextQuietEnd !== undefined ? { quietHoursEnd: nextQuietEnd } : {}),
@@ -707,7 +839,13 @@ export class HostVault {
     this.notify();
   }
 
-  async verifyBiometricsIfAvailable(reason: string): Promise<boolean> {
+  async verifyBiometricsIfAvailable(reason: string, hostId?: string): Promise<boolean> {
+    if (hostId) {
+      const host = this.hosts.get(hostId);
+      if (host && host.biometricsEnabled !== true) {
+        return true;
+      }
+    }
     if (!this.biometrics) {
       return true;
     }
@@ -774,6 +912,8 @@ export class HostVault {
       readonly connected: boolean;
       readonly activeTransport?: MobileRouteTransport | undefined;
       readonly activeRouteLabel?: string | undefined;
+      readonly routeKind?: CompanionRouteKind | undefined;
+      readonly wsUrl?: string | undefined;
       readonly pendingAttentionCount?: number | undefined;
       readonly localUrl?: string | undefined;
     },
@@ -790,6 +930,8 @@ export class HostVault {
         hostId: host.hostId,
         hostName: host.hostName,
         hostKeyFingerprint: host.hostKeyFingerprint,
+        scope: host.scope,
+        biometricsEnabled: host.biometricsEnabled ?? false,
         connected: status?.connected ?? false,
         ...(status?.activeTransport !== undefined
           ? { activeTransport: status.activeTransport }
@@ -797,6 +939,8 @@ export class HostVault {
         ...(status?.activeRouteLabel !== undefined
           ? { activeRouteLabel: status.activeRouteLabel }
           : {}),
+        ...(status?.routeKind !== undefined ? { routeKind: status.routeKind } : {}),
+        ...(status?.wsUrl !== undefined ? { wsUrl: status.wsUrl } : {}),
         ...(host.lastConnectedAt !== undefined ? { lastConnectedAt: host.lastConnectedAt } : {}),
         ...(status?.pendingAttentionCount !== undefined
           ? { pendingAttentionCount: status.pendingAttentionCount }

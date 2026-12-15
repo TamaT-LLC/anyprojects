@@ -9,7 +9,6 @@ import {
   type E2eeServerHelloFrame,
   type EncryptedRouteHintEnvelope,
 } from "@anyprojects/contracts";
-import type { WebSocketLike } from "@anyprojects/web/ws-client.js";
 import {
   buildSequenceIv,
   bytesToHex,
@@ -17,6 +16,7 @@ import {
   encodeBase64Url,
   encodeHandshakeTranscript,
   hexToBytes,
+  type WebSocketLike,
 } from "../src/e2ee-transport.js";
 
 const TEXT_ENCODER = new TextEncoder();

@@ -9,7 +9,16 @@ import {
   type EncryptedRouteHintEnvelope,
   type PushPlatform,
 } from "@anyprojects/contracts";
-import type { WebSocketLike } from "@anyprojects/web/ws-client.js";
+
+export interface WebSocketLike {
+  readonly readyState: number;
+  onopen: ((ev: Event) => void) | null;
+  onclose: ((ev: CloseEvent) => void) | null;
+  onerror: ((ev: Event) => void) | null;
+  onmessage: ((ev: MessageEvent) => void) | null;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+}
 
 export const E2EE_PROTOCOL_ID = COMPANION_E2EE_PROTOCOL;
 
