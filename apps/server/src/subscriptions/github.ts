@@ -3,6 +3,7 @@ import type {
   GithubPrSubscriptionConfig,
   GithubPrSubscriptionEvent,
 } from "@anyprojects/contracts";
+import { runWithConcurrency } from "../git/checkpoint.js";
 import type { CommandRunner } from "../git/pr.js";
 
 /** A normalized external event before it is turned into a trigger payload. */
@@ -70,9 +71,19 @@ export function selectNewEvents(
   cursor: StreamCursor,
   events: readonly ExternalEvent[],
 ): ExternalEvent[] {
-  return events
-    .filter((event) => isEventNew(cursor, event))
-    .sort((a, b) => a.createdAtMs - b.createdAtMs || a.id.localeCompare(b.id));
+  const seenIds = events.length > 1 && cursor.ids.length > 4 ? new Set<string>(cursor.ids) : null;
+  const fresh: ExternalEvent[] = [];
+  for (const event of events) {
+    if (event.createdAtMs < cursor.since) {
+      continue;
+    }
+    if (seenIds ? seenIds.has(event.id) : cursor.ids.includes(event.id)) {
+      continue;
+    }
+    fresh.push(event);
+  }
+  fresh.sort((a, b) => a.createdAtMs - b.createdAtMs || a.id.localeCompare(b.id));
+  return fresh;
 }
 
 export interface GhContext {
@@ -419,54 +430,119 @@ export async function fetchGithubPrStreams(
   const kinds = [...new Set<GithubPrSubscriptionEvent>(config.events)];
   const baseBranch = config.baseBranch?.trim() || null;
   const prMetaCache = new Map<number, PullRequestMeta>();
-  let prs: PullRequestSummary[] | null = null;
-  let prListError: string | null = null;
-  if (kinds.includes("opened")) {
-    try {
-      // Include closed/merged PRs so PRs opened and merged between polls still emit `opened`.
-      prs = await listPullRequests(ctx, config.repo, { state: "all", baseBranch });
-      for (const pr of prs) {
-        prMetaCache.set(pr.number, { state: pr.state, baseRefName: pr.baseRefName });
+  const prMetaInFlight = new Map<number, Promise<PullRequestMeta>>();
+  const resolveMetaDedup = (prNumber: number): Promise<PullRequestMeta> => {
+    const cached = prMetaCache.get(prNumber);
+    if (cached) {
+      return Promise.resolve(cached);
+    }
+    const existing = prMetaInFlight.get(prNumber);
+    if (existing) {
+      return existing;
+    }
+    const pending = resolvePullRequestMeta(ctx, config.repo, prNumber, prMetaCache).finally(() => {
+      prMetaInFlight.delete(prNumber);
+    });
+    prMetaInFlight.set(prNumber, pending);
+    return pending;
+  };
+
+  type RawKindFetch =
+    | {
+        readonly kind: "opened";
+        readonly ok: true;
+        readonly prs: PullRequestSummary[];
       }
-    } catch (err) {
-      prListError = errorMessage(err);
-    }
-  }
-  const matchingPrs =
-    prs === null ? null : prs.filter((pr) => baseBranch === null || pr.baseRefName === baseBranch);
+    | {
+        readonly kind: "opened";
+        readonly ok: false;
+        readonly error: string;
+      }
+    | {
+        readonly kind: "review_comment" | "issue_comment";
+        readonly ok: true;
+        readonly events: Array<ExternalEvent & { readonly prNumber: number }>;
+      }
+    | {
+        readonly kind: "review_comment" | "issue_comment";
+        readonly ok: false;
+        readonly error: string;
+      };
+
+  const rawFetches = await Promise.all(
+    kinds.map(async (kind): Promise<RawKindFetch> => {
+      if (kind === "opened") {
+        try {
+          // Include closed/merged PRs so PRs opened and merged between polls still emit `opened`.
+          const prs = await listPullRequests(ctx, config.repo, { state: "all", baseBranch });
+          for (const pr of prs) {
+            prMetaCache.set(pr.number, { state: pr.state, baseRefName: pr.baseRefName });
+          }
+          return { kind, ok: true, prs };
+        } catch (err) {
+          return { kind, ok: false, error: errorMessage(err) };
+        }
+      }
+      try {
+        const events = await commentEvents(ctx, config.repo, kind, cursors?.get(kind));
+        return { kind, ok: true, events };
+      } catch (err) {
+        return { kind, ok: false, error: errorMessage(err) };
+      }
+    }),
+  );
+
   const results: StreamFetchResult[] = [];
-  const prListFailure = prListError ?? "gh pr list failed";
-  for (const kind of kinds) {
-    if (kind === "opened") {
-      results.push(
-        matchingPrs === null
-          ? { stream: kind, error: prListFailure }
-          : { stream: kind, events: openedEvents(config.repo, matchingPrs) },
-      );
-      continue;
-    }
-    const streamCursor = cursors?.get(kind);
-    try {
-      const events = await commentEvents(ctx, config.repo, kind, streamCursor);
-      if (baseBranch === null) {
-        results.push({ stream: kind, events });
+  for (const fetched of rawFetches) {
+    if (fetched.kind === "opened") {
+      if (!fetched.ok) {
+        results.push({ stream: fetched.kind, error: fetched.error });
         continue;
       }
-      // With a base-branch filter, resolve each comment's PR state and base branch directly
-      // (with per-poll caching) instead of relying on a capped 50-PR list.
-      const candidates = streamCursor
-        ? events.filter((event) => isEventNew(streamCursor, event))
-        : events;
+      const matchingPrs = fetched.prs.filter(
+        (pr) => baseBranch === null || pr.baseRefName === baseBranch,
+      );
+      results.push({ stream: fetched.kind, events: openedEvents(config.repo, matchingPrs) });
+      continue;
+    }
+    if (!fetched.ok) {
+      results.push({ stream: fetched.kind, error: fetched.error });
+      continue;
+    }
+    if (baseBranch === null) {
+      results.push({ stream: fetched.kind, events: fetched.events });
+      continue;
+    }
+    // With a base-branch filter, resolve each comment's PR state and base branch directly
+    // (with per-poll caching and bounded concurrency) instead of relying on a capped 50-PR list.
+    const streamCursor = cursors?.get(fetched.kind);
+    const seenIds =
+      streamCursor && fetched.events.length > 1 && streamCursor.ids.length > 4
+        ? new Set<string>(streamCursor.ids)
+        : null;
+    const candidates = streamCursor
+      ? fetched.events.filter(
+          (event) =>
+            event.createdAtMs >= streamCursor.since &&
+            !(seenIds ? seenIds.has(event.id) : streamCursor.ids.includes(event.id)),
+        )
+      : fetched.events;
+    try {
+      const uniquePrNumbers = [...new Set(candidates.map((event) => event.prNumber))];
+      const uncachedPrNumbers = uniquePrNumbers.filter((prNumber) => !prMetaCache.has(prNumber));
+      await runWithConcurrency(uncachedPrNumbers, 4, async (prNumber) => {
+        await resolveMetaDedup(prNumber);
+      });
       const filtered: ExternalEvent[] = [];
       for (const event of candidates) {
-        const meta = await resolvePullRequestMeta(ctx, config.repo, event.prNumber, prMetaCache);
+        const meta = prMetaCache.get(event.prNumber) ?? (await resolveMetaDedup(event.prNumber));
         if (meta.state === "OPEN" && meta.baseRefName === baseBranch) {
           filtered.push(event);
         }
       }
-      results.push({ stream: kind, events: filtered });
+      results.push({ stream: fetched.kind, events: filtered });
     } catch (err) {
-      results.push({ stream: kind, error: errorMessage(err) });
+      results.push({ stream: fetched.kind, error: errorMessage(err) });
     }
   }
   return results;
@@ -514,23 +590,27 @@ export async function fetchGithubCiFailures(
   ];
   const workflowQueries: ReadonlyArray<string | null> =
     workflowNames.length > 0 ? workflowNames : [null];
+  const batches = await Promise.all(
+    workflowQueries.map((workflowName) =>
+      runGhJsonArray(ctx, [
+        "run",
+        "list",
+        "--repo",
+        config.repo,
+        "--status",
+        "failure",
+        "--limit",
+        String(RUN_LIST_LIMIT),
+        "--json",
+        "databaseId,name,workflowName,headBranch,headSha,conclusion,createdAt,updatedAt,url,event",
+        "--branch",
+        branch,
+        ...(workflowName !== null ? ["--workflow", workflowName] : []),
+      ]),
+    ),
+  );
   const rows: unknown[] = [];
-  for (const workflowName of workflowQueries) {
-    const batch = await runGhJsonArray(ctx, [
-      "run",
-      "list",
-      "--repo",
-      config.repo,
-      "--status",
-      "failure",
-      "--limit",
-      String(RUN_LIST_LIMIT),
-      "--json",
-      "databaseId,name,workflowName,headBranch,headSha,conclusion,createdAt,updatedAt,url,event",
-      "--branch",
-      branch,
-      ...(workflowName !== null ? ["--workflow", workflowName] : []),
-    ]);
+  for (const batch of batches) {
     rows.push(...batch);
   }
   const seenRunIds = new Set<number>();

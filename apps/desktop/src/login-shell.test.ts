@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
-import type { CommandRunner } from "./command-runner.js";
+import { describe, expect, it, vi } from "vitest";
+import type { CommandResult, CommandRunner } from "./command-runner.js";
 import { runCommand } from "./command-runner.js";
 import {
+  clearLoginShellEnvCache,
   isSafeShellPath,
   parseNulSeparatedEnv,
   resolveLoginShellEnv,
@@ -23,6 +24,7 @@ describe("parseNulSeparatedEnv", () => {
   it("ignores rc-file noise before env and exit-hook noise after it", () => {
     const output = `Welcome!\nmotd line\nHOME=/Users/me\0PATH=${LOGIN_PATH}\0bye from zlogout`;
     expect(parseNulSeparatedEnv(output)).toEqual({ HOME: "/Users/me", PATH: LOGIN_PATH });
+    expect(parseNulSeparatedEnv(`\0PATH=${LOGIN_PATH}\0`)).toEqual({ PATH: LOGIN_PATH });
   });
 });
 
@@ -122,12 +124,20 @@ describe("resolveLoginShellEnv", () => {
     );
   });
 
-  it("works end to end with the real runner and /bin/sh", async () => {
-    const result = await resolveLoginShellEnv({
-      env: { SHELL: "/bin/sh", PATH: "/usr/bin:/bin", HOME: "/tmp" },
-      timeoutMs: 10_000,
-    });
-    expect(result.env["PATH"]).toBeTruthy();
+  it("works end to end with the real runner and /bin/sh and isolates cache by full env", async () => {
+    clearLoginShellEnvCache();
+    const envA = { SHELL: "/bin/sh", PATH: "/usr/bin:/bin", HOME: "/tmp", EXTRA_TAG: "alpha" };
+    const envB = { SHELL: "/bin/sh", PATH: "/usr/bin:/bin", HOME: "/tmp", EXTRA_TAG: "beta" };
+    const first = await resolveLoginShellEnv({ env: envA, timeoutMs: 10_000 });
+    expect(first.env["PATH"]).toBeTruthy();
+    expect(first.env["EXTRA_TAG"]).toBe("alpha");
+    const originalPath = first.env["PATH"];
+    first.env["PATH"] = "/mutated";
+    const second = await resolveLoginShellEnv({ env: envA, timeoutMs: 10_000 });
+    expect(second.env["PATH"]).toBe(originalPath);
+    const other = await resolveLoginShellEnv({ env: envB, timeoutMs: 10_000 });
+    expect(other.env["EXTRA_TAG"]).toBe("beta");
+    clearLoginShellEnvCache();
   });
 
   it("resolves promptly with fallback on timeout even if the runner never settles", async () => {
@@ -141,6 +151,155 @@ describe("resolveLoginShellEnv", () => {
     expect(Date.now() - startedAt).toBeLessThan(1_000);
     expect(result).toMatchObject({ source: "fallback", failure: "timeout" });
     expect(result.env["PATH"]).toBe("/usr/local/bin:/usr/bin");
+  });
+
+  it("isolates in-flight probes by timeoutMs while sharing successful cache per env", async () => {
+    vi.resetModules();
+    interface DeferredCall {
+      readonly timeoutMs: number | undefined;
+      resolve(result: CommandResult): void;
+    }
+    const pending: DeferredCall[] = [];
+    const mockRunCommand: CommandRunner = (_command, _args, options) =>
+      new Promise<CommandResult>((resolve) => {
+        pending.push({ timeoutMs: options?.timeoutMs, resolve });
+      });
+
+    vi.doMock("./command-runner.js", () => ({
+      runCommand: mockRunCommand,
+    }));
+
+    try {
+      const mod = await import("./login-shell.js");
+      mod.clearLoginShellEnvCache();
+      const env = { SHELL: "/bin/zsh", PATH: "/usr/bin", TAG: "timeout-iso" };
+
+      const shortCall = mod.resolveLoginShellEnv({ env, timeoutMs: 50 });
+      const longCall = mod.resolveLoginShellEnv({ env, timeoutMs: 5_000 });
+      expect(pending).toHaveLength(2);
+      expect(pending.map((p) => p.timeoutMs)).toEqual([50, 5_000]);
+
+      // Short probe times out, long probe succeeds independently.
+      pending[0]?.resolve({ exitCode: null, stdout: "", stderr: "", timedOut: true });
+      pending[1]?.resolve({
+        exitCode: 0,
+        stdout: `PATH=${LOGIN_PATH}\0TAG=timeout-iso\0`,
+        stderr: "",
+        timedOut: false,
+      });
+
+      await expect(shortCall).resolves.toMatchObject({ source: "fallback", failure: "timeout" });
+      await expect(longCall).resolves.toMatchObject({
+        source: "login_shell",
+        env: { PATH: LOGIN_PATH, TAG: "timeout-iso" },
+      });
+
+      // Subsequent call with a different timeoutMs must hit the shared per-env success cache.
+      const cached = await mod.resolveLoginShellEnv({ env, timeoutMs: 250 });
+      expect(pending).toHaveLength(2);
+      expect(cached).toMatchObject({
+        source: "login_shell",
+        env: { PATH: LOGIN_PATH, TAG: "timeout-iso" },
+      });
+    } finally {
+      vi.doUnmock("./command-runner.js");
+      vi.resetModules();
+    }
+  });
+
+  it("prevents a stale in-flight probe from repopulating or overwriting cache after clearLoginShellEnvCache", async () => {
+    vi.resetModules();
+    const resolvers: Array<(result: CommandResult) => void> = [];
+    const mockRunCommand: CommandRunner = () =>
+      new Promise<CommandResult>((resolve) => {
+        resolvers.push(resolve);
+      });
+
+    vi.doMock("./command-runner.js", () => ({
+      runCommand: mockRunCommand,
+    }));
+
+    try {
+      const mod = await import("./login-shell.js");
+      mod.clearLoginShellEnvCache();
+      const env = { SHELL: "/bin/zsh", PATH: "/usr/bin", TAG: "gen-check" };
+
+      // 1. Start stale probe A, clear cache, start & finish fresh probe B, then finish stale probe A.
+      const stalePromise = mod.resolveLoginShellEnv({ env, timeoutMs: 5_000 });
+      expect(resolvers).toHaveLength(1);
+
+      mod.clearLoginShellEnvCache();
+
+      const freshPromise = mod.resolveLoginShellEnv({ env, timeoutMs: 5_000 });
+      expect(resolvers).toHaveLength(2);
+      resolvers[1]?.({
+        exitCode: 0,
+        stdout: "PATH=/fresh/bin\0",
+        stderr: "",
+        timedOut: false,
+      });
+      await expect(freshPromise).resolves.toMatchObject({
+        source: "login_shell",
+        env: { PATH: "/fresh/bin" },
+      });
+
+      // Stale probe A finishes later; it returns its own result to its caller but MUST NOT overwrite cache.
+      resolvers[0]?.({
+        exitCode: 0,
+        stdout: "PATH=/stale/bin\0",
+        stderr: "",
+        timedOut: false,
+      });
+      await expect(stalePromise).resolves.toMatchObject({
+        source: "login_shell",
+        env: { PATH: "/stale/bin" },
+      });
+
+      // Cached entry must still be /fresh/bin (no new probe spawned).
+      const afterStale = await mod.resolveLoginShellEnv({ env, timeoutMs: 5_000 });
+      expect(resolvers).toHaveLength(2);
+      expect(afterStale).toMatchObject({
+        source: "login_shell",
+        env: { PATH: "/fresh/bin" },
+      });
+
+      // 2. Also verify a stale probe settling after clear with NO newer probe does not repopulate cache.
+      const staleOnly = mod.resolveLoginShellEnv({
+        env: { ...env, TAG: "gen-only" },
+        timeoutMs: 5_000,
+      });
+      expect(resolvers).toHaveLength(3);
+      mod.clearLoginShellEnvCache();
+      resolvers[2]?.({
+        exitCode: 0,
+        stdout: "PATH=/should-not-cache\0",
+        stderr: "",
+        timedOut: false,
+      });
+      await expect(staleOnly).resolves.toMatchObject({
+        source: "login_shell",
+        env: { PATH: "/should-not-cache" },
+      });
+
+      const nextProbe = mod.resolveLoginShellEnv({
+        env: { ...env, TAG: "gen-only" },
+        timeoutMs: 5_000,
+      });
+      expect(resolvers).toHaveLength(4);
+      resolvers[3]?.({
+        exitCode: 0,
+        stdout: "PATH=/new-probe\0",
+        stderr: "",
+        timedOut: false,
+      });
+      await expect(nextProbe).resolves.toMatchObject({
+        source: "login_shell",
+        env: { PATH: "/new-probe" },
+      });
+    } finally {
+      vi.doUnmock("./command-runner.js");
+      vi.resetModules();
+    }
   });
 });
 

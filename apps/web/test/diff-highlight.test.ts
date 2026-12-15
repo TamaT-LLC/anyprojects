@@ -174,4 +174,53 @@ describe("Diff parser & Shiki Web Worker highlighting", () => {
     expect(tokens[0]?.map((t) => t.content).join("")).toBe(lines[0]);
     expect(tokens[1]).toEqual([]);
   });
+
+  it("deduplicates concurrent identical requests, supports synchronous cache lookup, and bounds cache with LRU eviction", async () => {
+    const mockWorker = new MockShikiWorker();
+    const client = createShikiHighlightClient(() => mockWorker);
+
+    const sharedLines = ["export const speed = 100;"];
+    expect(client.getCachedHighlight?.("typescript", sharedLines)).toBeUndefined();
+
+    // 3 concurrent identical requests must dispatch only 1 worker postMessage
+    const p1 = client.highlightLines("typescript", sharedLines);
+    const p2 = client.highlightLines("typescript", sharedLines);
+    const p3 = client.highlightLines("typescript", sharedLines);
+    expect(mockWorker.requests).toHaveLength(1);
+
+    const req = mockWorker.requests[0];
+    if (!req) throw new Error("Expected worker request");
+    mockWorker.respond({
+      id: req.id,
+      tokens: [[{ content: "export const speed = 100;", color: "#79c0ff" }]],
+    });
+
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    expect(r1).toEqual(r2);
+    expect(r2).toEqual(r3);
+    expect(client.getCachedHighlight?.("typescript", sharedLines)).toEqual(r1);
+
+    // Populate beyond cache capacity (160) while refreshing sharedLines via LRU touch
+    for (let i = 0; i < 165; i += 1) {
+      if (i === 100) {
+        // Touch sharedLines so it moves to MRU and survives eviction
+        expect(client.getCachedHighlight?.("typescript", sharedLines)).toEqual(r1);
+      }
+      const l = [`const item_${i} = ${i};`];
+      const p = client.highlightLines("typescript", l);
+      const latest = mockWorker.requests.at(-1);
+      if (!latest) throw new Error("Expected worker request");
+      mockWorker.respond({
+        id: latest.id,
+        tokens: [[{ content: l[0] ?? "", color: "#e6edf3" }]],
+      });
+      await p;
+    }
+
+    // Oldest untouched entry (item_0) was evicted; refreshed sharedLines remains cached
+    expect(client.getCachedHighlight?.("typescript", ["const item_0 = 0;"])).toBeUndefined();
+    expect(client.getCachedHighlight?.("typescript", sharedLines)).toEqual(r1);
+
+    client.dispose();
+  });
 });

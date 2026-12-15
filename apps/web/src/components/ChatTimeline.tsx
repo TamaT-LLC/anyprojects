@@ -29,12 +29,15 @@ import {
 import {
   createEffect,
   createMemo,
+  createSelector,
   createSignal,
   For,
+  lazy,
   Match,
   on,
   onCleanup,
   Show,
+  Suspense,
   Switch,
 } from "solid-js";
 import type { ModelHistory } from "../model-options.js";
@@ -49,14 +52,38 @@ import {
 } from "../slash-commands.js";
 import type { CommandErrorNotice } from "../store.js";
 import { groupCompletedSteps } from "../timeline-groups.js";
-import { CompareDialog } from "./CompareDialog.js";
 import { EngineBadge, ThreadStatusDot, ToolCallStatusBadge } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
+import { resolveEffectiveCircuitState } from "./inspector-helpers.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
 import { ModelPicker } from "./ModelPicker.js";
 import { NextAction, type ProjectActions, WorkSummary } from "./ProjectActivity.js";
 import { RepositorySelect, threadTarget } from "./RepositoryControls.js";
-import { resolveEffectiveCircuitState } from "./RightInspector.js";
+
+const CompareDialog = lazy(() =>
+  import("./CompareDialog.js").then((m) => ({ default: m.CompareDialog })),
+);
+
+function areStringListsEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function areToolCallGroupsEqual(
+  a: readonly ToolCallItem[] | undefined,
+  b: readonly ToolCallItem[] | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
 
 const commandLabels: Record<string, string> = {
   "/btw": "Side task",
@@ -254,6 +281,7 @@ function MessageCard(props: { item: MessageItem; isPendingAck: boolean }) {
 }
 
 function ToolCallCard(props: { item: ToolCallItem; group: readonly ToolCallItem[] | undefined }) {
+  const entries = createMemo(() => props.group ?? [props.item]);
   return (
     <details class="ap-tool" open={props.item.status === "failed"}>
       <summary>
@@ -272,7 +300,7 @@ function ToolCallCard(props: { item: ToolCallItem; group: readonly ToolCallItem[
         <Icon name={ChevronDown} class="ml-auto" size={15} />
       </summary>
       <ol class="ap-scroll max-h-60 overflow-auto">
-        <For each={props.group ?? [props.item]}>
+        <For each={entries()}>
           {(call) => (
             <li class="break-words whitespace-pre-wrap px-3 py-2 font-mono text-xs text-zinc-300">
               <strong>{call.toolName}</strong> · {call.toolKind}
@@ -406,15 +434,19 @@ export function ChatTimeline(props: ChatTimelineProps) {
     ),
   );
   const timeline = createMemo(() => groupCompletedSteps(props.itemIds, props.items));
+  const visibleIds = createMemo(() => timeline().visible, undefined, {
+    equals: areStringListsEqual,
+  });
   const isChat = () => props.thread?.role === "chat";
   const contextBoundary = createMemo(() => {
     const start = props.thread?.chatContextStart;
     if (!start || !isChat()) return;
-    return timeline().visible.findLast((id) => {
+    return visibleIds().findLast((id) => {
       const item = props.items[id];
       return item && item.kind !== "btwChip" && item.ordinal !== undefined && item.ordinal < start;
     });
   });
+  const isContextBoundary = createSelector(contextBoundary);
   const suggestions = createMemo(() =>
     props.newChat
       ? [
@@ -471,8 +503,14 @@ export function ChatTimeline(props: ChatTimelineProps) {
     }
   };
   const [target, setTarget] = createSignal<string | null>();
+  const hasDraftText = createMemo(() => draft().trim().length > 0);
+  const slashDraft = createMemo(() => {
+    if (isChat()) return "";
+    const text = draft();
+    return text.trimStart().startsWith("/") ? text : "";
+  });
   const draftRepository = createMemo(() =>
-    resolveDraftRepository(props.thread, props.repositories, target(), isChat() ? "" : draft()),
+    resolveDraftRepository(props.thread, props.repositories, target(), slashDraft()),
   );
   const [slashError, setSlashError] = createSignal<string | null>(null);
   const [localAppliedConfigByKey, setLocalAppliedConfigByKey] = createSignal<
@@ -547,7 +585,10 @@ export function ChatTimeline(props: ChatTimelineProps) {
     );
   });
 
-  const leadingSlashMatch = createMemo(() => (isChat() ? null : matchLeadingSlashCommand(draft())));
+  const leadingSlashMatch = createMemo(() => {
+    const text = slashDraft();
+    return text ? matchLeadingSlashCommand(text) : null;
+  });
   const exactSlashHint = createMemo(() =>
     leadingSlashMatch()?.isExact ? (leadingSlashMatch()?.hint ?? null) : null,
   );
@@ -555,9 +596,10 @@ export function ChatTimeline(props: ChatTimelineProps) {
     const m = leadingSlashMatch();
     return m && !m.isExact ? m.hint : null;
   });
-  const liveSlashValidationError = createMemo(() =>
-    isChat() ? null : getLiveSlashValidationError(draft()),
-  );
+  const liveSlashValidationError = createMemo(() => {
+    const text = slashDraft();
+    return text ? getLiveSlashValidationError(text) : null;
+  });
   const displayedSlashError = createMemo(() => slashError() ?? liveSlashValidationError());
 
   const composerModeSummary = createMemo<{
@@ -698,7 +740,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
         return;
       }
       case "prompt":
-        props.onSendPrompt(parsed.text);
+        props.onSendPrompt(text);
         break;
     }
 
@@ -965,9 +1007,12 @@ export function ChatTimeline(props: ChatTimelineProps) {
           >
             <Show when={props.itemIds.length > 0}>
               <div class="ap-messages">
-                <For each={timeline().visible}>
+                <For each={visibleIds()}>
                   {(itemId) => {
                     const item = () => props.items[itemId];
+                    const toolGroup = createMemo(() => timeline().groups.get(itemId), undefined, {
+                      equals: areToolCallGroupsEqual,
+                    });
                     return (
                       <>
                         <Show when={item()}>
@@ -983,10 +1028,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                               </Match>
                               <Match when={resolved().kind === "toolCall" && resolved()}>
                                 {(tc) => (
-                                  <ToolCallCard
-                                    item={tc() as ToolCallItem}
-                                    group={timeline().groups.get(itemId)}
-                                  />
+                                  <ToolCallCard item={tc() as ToolCallItem} group={toolGroup()} />
                                 )}
                               </Match>
                               <Match when={resolved().kind === "btwChip" && resolved()}>
@@ -1004,7 +1046,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                             </Switch>
                           )}
                         </Show>
-                        <Show when={itemId === contextBoundary()}>
+                        <Show when={isContextBoundary(itemId)}>
                           <p
                             role="note"
                             class="my-5 border-t border-zinc-700/70 pt-3 text-center text-xs leading-relaxed text-zinc-400"
@@ -1380,7 +1422,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                     !props.thread ||
                     !props.isConnected ||
                     !!submissionBlockedReason() ||
-                    !draft().trim()
+                    !hasDraftText()
                   }
                   onClick={submitPrompt}
                 >
@@ -1391,26 +1433,28 @@ export function ChatTimeline(props: ChatTimelineProps) {
             </div>
           </div>
           <Show when={comparing()}>
-            <CompareDialog
-              draft={draft()}
-              repositories={props.repositories}
-              initialRepoId={draftRepository().arenaRepoId}
-              onClose={() => setComparing(false)}
-              circuits={props.engineCircuits}
-              now={props.circuitNowMs}
-              blocked={
-                !props.isConnected ||
-                isComposerBlocked() ||
-                !canControlThread() ||
-                props.startingComparison
-              }
-              pending={props.startingComparison}
-              error={props.lastError?.message}
-              onStart={props.onStartArena}
-            />
+            <Suspense>
+              <CompareDialog
+                draft={draft()}
+                repositories={props.repositories}
+                initialRepoId={draftRepository().arenaRepoId}
+                onClose={() => setComparing(false)}
+                circuits={props.engineCircuits}
+                now={props.circuitNowMs}
+                blocked={
+                  !props.isConnected ||
+                  isComposerBlocked() ||
+                  !canControlThread() ||
+                  props.startingComparison
+                }
+                pending={props.startingComparison}
+                error={props.lastError?.message}
+                onStart={props.onStartArena}
+              />
+            </Suspense>
           </Show>
           <Show when={canControlThread() && welcome() && !isComposerBlocked()}>
-            <div class="ap-starters" classList={{ invisible: !!draft().trim() }}>
+            <div class="ap-starters" classList={{ invisible: hasDraftText() }}>
               <For each={suggestions()}>
                 {(starter) => (
                   <button

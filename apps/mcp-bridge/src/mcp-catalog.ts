@@ -440,6 +440,9 @@ export const WORKER_TOOLS: readonly McpToolDefinition[] = [
 export const COORDINATOR_TOOL_NAMES: readonly string[] = COORDINATOR_TOOLS.map((tool) => tool.name);
 export const WORKER_TOOL_NAMES: readonly string[] = WORKER_TOOLS.map((tool) => tool.name);
 
+const COORDINATOR_TOOL_NAME_SET: ReadonlySet<string> = new Set(COORDINATOR_TOOL_NAMES);
+const WORKER_TOOL_NAME_SET: ReadonlySet<string> = new Set(WORKER_TOOL_NAMES);
+
 const COORDINATOR_INSTRUCTIONS = [
   "ROLE CONTRACT (COORDINATOR - READ-ONLY ORCHESTRATOR):",
   "1. NEVER edit files, create files, or run shell commands. You run in a read-only project workspace or detached HEAD worktree.",
@@ -463,6 +466,7 @@ const WORKER_INSTRUCTIONS = [
 const CHAT_TOOLS = COORDINATOR_TOOLS.filter((tool) =>
   ["list_workers", "git_summary", "read_shared_context"].includes(tool.name),
 );
+const CHAT_TOOL_NAME_SET: ReadonlySet<string> = new Set(CHAT_TOOLS.map((tool) => tool.name));
 
 export function getToolsForRole(role: ThreadRole): readonly McpToolDefinition[] {
   if (role === "chat") return CHAT_TOOLS;
@@ -476,5 +480,7 @@ export function getServerInstructionsForRole(role: ThreadRole): string {
 }
 
 export function isToolAllowedForRole(role: ThreadRole, toolName: string): boolean {
-  return getToolsForRole(role).some((tool) => tool.name === toolName);
+  if (role === "chat") return CHAT_TOOL_NAME_SET.has(toolName);
+  const names = role === "coordinator" ? COORDINATOR_TOOL_NAME_SET : WORKER_TOOL_NAME_SET;
+  return names.has(toolName);
 }

@@ -1,0 +1,219 @@
+import {
+  type CircuitBreakerState,
+  type EngineCircuitStatus,
+  type EngineId,
+  isUntrustedPermission,
+  type Permission,
+  type RoutingPreset,
+} from "@anyprojects/contracts";
+
+export interface PendingPermissionsByTrust {
+  readonly untrusted: readonly Permission[];
+  readonly trusted: readonly Permission[];
+}
+
+/** Untrusted (external-subscription) gates are kept apart so batch approve never includes them. */
+export function partitionPendingPermissionsByTrust(
+  permissions: readonly Permission[],
+): PendingPermissionsByTrust {
+  const untrusted: Permission[] = [];
+  const trusted: Permission[] = [];
+  for (const perm of permissions) {
+    if (perm.status !== "pending") {
+      continue;
+    }
+    if (isUntrustedPermission(perm)) {
+      untrusted.push(perm);
+    } else {
+      trusted.push(perm);
+    }
+  }
+  return { untrusted, trusted };
+}
+
+export function describeUntrustedPermission(
+  perm: Pick<Permission, "origin" | "subscriptionId" | "toolName">,
+  subscriptionName: string | undefined,
+): string {
+  const source = subscriptionName
+    ? `"${subscriptionName}"`
+    : perm.subscriptionId
+      ? "An external subscription"
+      : "An untrusted turn";
+  switch (perm.origin) {
+    case "mcp_spawn_worker":
+      return `${source} requested a new worker. It starts only after a person explicitly approves.`;
+    case "mcp_fork_arena":
+      return `${source} requested a comparison. It starts only after a person explicitly approves.`;
+    default:
+      return `${source} requested ${perm.toolName}. Check the full request before approving.`;
+  }
+}
+
+export function permissionPrompt(
+  perm: Pick<Permission, "origin" | "toolKind" | "toolName">,
+): string {
+  if (perm.origin === "mcp_spawn_worker") return "Start a new worker?";
+  if (perm.origin === "mcp_fork_arena") return "Start a comparison?";
+  switch (perm.toolKind.toLowerCase()) {
+    case "exec":
+    case "execute":
+      return "Run this command?";
+    case "read":
+      return "Allow this read?";
+    case "edit":
+    case "write":
+      return "Allow these file changes?";
+    case "delete":
+      return "Allow this deletion?";
+    case "fetch":
+      return "Allow this network request?";
+    default:
+      return `Allow ${perm.toolName}?`;
+  }
+}
+
+export function handleRoutingPresetSelectChange(
+  selectEl: { value: string },
+  savedPreset: RoutingPreset | undefined,
+  onUpdate: (patch: { readonly routingPreset: RoutingPreset }) => void,
+): void {
+  const preset = selectEl.value as RoutingPreset;
+  selectEl.value = savedPreset ?? "balanced";
+  onUpdate({ routingPreset: preset });
+}
+
+export type ReminderPreset = "15m" | "1h" | "tomorrow_9am";
+
+const FIFTEEN_MINUTES_MS = 15 * 60 * 1000;
+const ONE_HOUR_MS = 60 * 60 * 1000;
+
+export function resolveEffectiveCircuitState(
+  circuit: EngineCircuitStatus | undefined,
+  nowMs = Date.now(),
+): CircuitBreakerState {
+  if (!circuit) {
+    return "closed";
+  }
+  if (
+    circuit.state === "open" &&
+    circuit.cooldownUntil !== null &&
+    nowMs >= circuit.cooldownUntil
+  ) {
+    return "half_open";
+  }
+  return circuit.state;
+}
+
+export function computeReminderTimestamp(preset: ReminderPreset, nowMs = Date.now()): number {
+  switch (preset) {
+    case "15m":
+      return nowMs + FIFTEEN_MINUTES_MS;
+    case "1h":
+      return nowMs + ONE_HOUR_MS;
+    case "tomorrow_9am": {
+      const target = new Date(nowMs);
+      target.setDate(target.getDate() + 1);
+      target.setHours(9, 0, 0, 0);
+      return target.getTime();
+    }
+  }
+}
+
+export function formatCircuitStateLabel(state: CircuitBreakerState): string {
+  switch (state) {
+    case "open":
+      return "Open (Cooldown)";
+    case "half_open":
+      return "Half-Open";
+    default:
+      return "Closed";
+  }
+}
+
+export function circuitPillClass(state: CircuitBreakerState): string {
+  switch (state) {
+    case "open":
+      return "border-rose-500/40 bg-rose-500/15 text-rose-300";
+    case "half_open":
+      return "border-amber-500/40 bg-amber-500/15 text-amber-300";
+    default:
+      return "border-emerald-500/30 bg-emerald-500/10 text-emerald-300";
+  }
+}
+
+export interface SetupScriptSyncInput {
+  readonly projectChanged: boolean;
+  readonly serverScript: string;
+  readonly currentDraft: string;
+  readonly isDirty: boolean;
+  readonly pendingSavedScript: string | null;
+}
+
+export interface SetupScriptSyncResult {
+  readonly draft: string;
+  readonly isDirty: boolean;
+  readonly pendingSavedScript: string | null;
+}
+
+export function reconcileSetupScriptSync(input: SetupScriptSyncInput): SetupScriptSyncResult {
+  if (input.projectChanged) {
+    return {
+      draft: input.serverScript,
+      isDirty: false,
+      pendingSavedScript: null,
+    };
+  }
+  if (input.pendingSavedScript !== null && input.serverScript === input.pendingSavedScript) {
+    return {
+      draft: input.currentDraft,
+      isDirty: input.currentDraft !== input.serverScript,
+      pendingSavedScript: null,
+    };
+  }
+  if (!input.isDirty) {
+    return {
+      draft: input.serverScript,
+      isDirty: false,
+      pendingSavedScript: input.pendingSavedScript,
+    };
+  }
+  return {
+    draft: input.currentDraft,
+    isDirty: input.isDirty,
+    pendingSavedScript: input.pendingSavedScript,
+  };
+}
+
+export function formatRoutingCandidateLabel(candidate: {
+  readonly engine: EngineId;
+  readonly model?: string | null;
+  readonly effort?: string | null;
+}): string {
+  const details: string[] = [];
+  if (candidate.model) {
+    details.push(candidate.model);
+  }
+  if (candidate.effort) {
+    details.push(candidate.effort);
+  }
+  return details.length > 0 ? `${candidate.engine} (${details.join(" · ")})` : candidate.engine;
+}
+
+export function shouldClearSetupScriptDraftOnAck(
+  currentDraft: string | undefined,
+  submittedScript: string,
+): boolean {
+  if (currentDraft === undefined) {
+    return false;
+  }
+  return currentDraft === submittedScript;
+}
+
+export interface ProjectSettingsUpdateInput {
+  readonly autoFailoverEnabled?: boolean;
+  readonly worktreeSetupScript?: string | null;
+  readonly routingPreset?: RoutingPreset;
+  readonly requireIndependentReview?: boolean;
+  readonly targetProjectId?: string | undefined;
+}

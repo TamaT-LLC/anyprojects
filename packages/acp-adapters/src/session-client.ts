@@ -1,5 +1,4 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { createInterface, type Interface as ReadlineInterface } from "node:readline";
 import type {
   CancelSemantics,
   EngineCaps,
@@ -10,19 +9,32 @@ import type {
 import { deriveEngineCaps } from "./caps.js";
 import type { EngineSpawnStagger } from "./spawn-stagger.js";
 import { buildEngineSpawnSpec, type EngineSpawnOptions, type EngineSpawnSpec } from "./specs.js";
-import { classifyAcpStdoutLine, DiagnosticRingBuffer } from "./transport-filter.js";
+import {
+  attachNdjsonLineSplitter,
+  classifyAcpStdoutLine,
+  DEFAULT_MAX_NDJSON_LINE_LENGTH,
+  DiagnosticRingBuffer,
+} from "./transport-filter.js";
 
 const JSON_RPC_METHOD_NOT_FOUND = -32601;
 const JSON_RPC_INVALID_PARAMS = -32602;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 3_000;
 const MAX_STDERR_CHARS = 64 * 1024;
+const MAX_TOOL_METADATA_ENTRIES = 512;
+const EMPTY_RECORD: Readonly<Record<string, unknown>> = Object.freeze({});
 const MODEL_OR_EFFORT_CONFIG_IDS = new Set([
   "model",
   "effort",
   "thought_level",
   "reasoning_effort",
 ]);
+const MODEL_CONFIG_CANDIDATE_IDS: readonly string[] = ["model"];
+const EFFORT_CONFIG_CANDIDATE_IDS: readonly string[] = [
+  "effort",
+  "thought_level",
+  "reasoning_effort",
+];
 
 export type AcpProcessSpawner = (
   spec: EngineSpawnSpec,
@@ -332,6 +344,20 @@ const CRASH_PATTERNS: readonly RegExp[] = [
   /\bpanic\b/i,
 ];
 
+const QUOTA_REGEX = new RegExp(QUOTA_PATTERNS.map((p) => `(?:${p.source})`).join("|"), "i");
+const AUTH_REGEX = new RegExp(AUTH_PATTERNS.map((p) => `(?:${p.source})`).join("|"), "i");
+const CRASH_SENSITIVE_REGEX = new RegExp(
+  CRASH_PATTERNS.filter((p) => !p.ignoreCase)
+    .map((p) => `(?:${p.source})`)
+    .join("|"),
+);
+const CRASH_INSENSITIVE_REGEX = new RegExp(
+  CRASH_PATTERNS.filter((p) => p.ignoreCase)
+    .map((p) => `(?:${p.source})`)
+    .join("|"),
+  "i",
+);
+
 function serializeRpcData(rpcData: unknown): string {
   if (rpcData === undefined || rpcData === null) {
     return "";
@@ -349,7 +375,14 @@ function serializeRpcData(rpcData: unknown): string {
 export function classifyAcpError(input: ClassifyAcpErrorInput): AcpEngineError {
   const stderr = input.stderr ?? "";
   const rpcDataText = serializeRpcData(input.rpcData);
-  const combined = [input.message ?? "", stderr, rpcDataText].filter(Boolean).join("\n");
+  const msg = input.message ?? "";
+  let combined = msg;
+  if (stderr.length > 0) {
+    combined = combined.length > 0 ? `${combined}\n${stderr}` : stderr;
+  }
+  if (rpcDataText.length > 0) {
+    combined = combined.length > 0 ? `${combined}\n${rpcDataText}` : rpcDataText;
+  }
   const fallbackMessage =
     input.message ??
     (stderr.trim().length > 0
@@ -367,14 +400,14 @@ export function classifyAcpError(input: ClassifyAcpErrorInput): AcpEngineError {
     ...(input.cause !== undefined ? { cause: input.cause } : {}),
   };
 
-  if (input.rpcCode === 429 || QUOTA_PATTERNS.some((pattern) => pattern.test(combined))) {
+  if (input.rpcCode === 429 || (combined.length > 0 && QUOTA_REGEX.test(combined))) {
     return new QuotaExceededError(details);
   }
 
   if (
     input.rpcCode === 401 ||
     input.rpcCode === 403 ||
-    AUTH_PATTERNS.some((pattern) => pattern.test(combined))
+    (combined.length > 0 && AUTH_REGEX.test(combined))
   ) {
     return new AuthExpiredError(details);
   }
@@ -386,7 +419,8 @@ export function classifyAcpError(input: ClassifyAcpErrorInput): AcpEngineError {
     input.crashed === true ||
     hasNonZeroExit ||
     hasSignal ||
-    CRASH_PATTERNS.some((pattern) => pattern.test(combined))
+    (combined.length > 0 &&
+      (CRASH_SENSITIVE_REGEX.test(combined) || CRASH_INSENSITIVE_REGEX.test(combined)))
   ) {
     return new ProcessCrashedError(details);
   }
@@ -406,6 +440,7 @@ export interface AcpSessionClientOptions {
   readonly clientCapabilities?: Record<string, unknown>;
   readonly diagnosticCapacity?: number;
   readonly defaultRequestTimeoutMs?: number;
+  readonly maxStdoutLineLength?: number;
   readonly autoAllowMcpServers?: readonly string[];
   readonly onEvent?: (event: AcpSessionEvent) => void;
   readonly onError?: (error: AcpEngineError) => void;
@@ -546,7 +581,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
-  return isRecord(value) ? value : {};
+  return isRecord(value) ? value : (EMPTY_RECORD as Record<string, unknown>);
 }
 
 function normalizeMcpServers(servers: readonly McpServerStdioConfig[] | undefined): Array<{
@@ -705,10 +740,12 @@ export class AcpSessionClient {
   private readonly clientInfo: { readonly name: string; readonly version: string };
   private readonly clientCapabilities: Record<string, unknown>;
   private readonly defaultRequestTimeoutMs: number;
+  private readonly maxStdoutLineLength: number;
   private readonly autoAllowMcpServers: readonly string[];
   private readonly diagnostics: DiagnosticRingBuffer;
 
   private readonly eventListeners = new Set<(event: AcpSessionEvent) => void>();
+  private singleEventListener: ((event: AcpSessionEvent) => void) | null = null;
   private readonly errorListeners = new Set<(error: AcpEngineError) => void>();
   private readonly exitListeners = new Set<(info: AcpExitInfo) => void>();
 
@@ -717,13 +754,18 @@ export class AcpSessionClient {
   private readonly toolMetadata = new Map<string, ToolCallMetadata>();
 
   private child: ChildProcess | undefined;
-  private readline: ReadlineInterface | undefined;
+  private detachStdout: (() => void) | undefined;
   private nextRequestId = 1;
   private caps: EngineCaps | undefined;
   private sessionId: string | undefined;
   private sessionModels: unknown;
   private sessionConfigOptions: readonly Record<string, unknown>[] = [];
-  private stderrBuffer = "";
+  private cachedModelConfigOption: Record<string, unknown> | undefined;
+  private cachedEffortConfigOption: Record<string, unknown> | undefined;
+  private stderrChunks: string[] = [];
+  private stderrChunkHead = 0;
+  private stderrTotalChars = 0;
+  private stderrCache: string | null = "";
   private exitCode: number | null = null;
   private exitSignal: NodeJS.Signals | null = null;
   private processExited = false;
@@ -744,11 +786,13 @@ export class AcpSessionClient {
     this.clientInfo = options.clientInfo ?? { name: "anyprojects", version: "0.1.0" };
     this.clientCapabilities = options.clientCapabilities ?? {};
     this.defaultRequestTimeoutMs = options.defaultRequestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    this.maxStdoutLineLength = options.maxStdoutLineLength ?? DEFAULT_MAX_NDJSON_LINE_LENGTH;
     this.autoAllowMcpServers = options.autoAllowMcpServers ?? ["anyprojects"];
     this.diagnostics = new DiagnosticRingBuffer(options.diagnosticCapacity ?? 64);
 
     if (options.onEvent) {
       this.eventListeners.add(options.onEvent);
+      this.singleEventListener = options.onEvent;
     }
     if (options.onError) {
       this.errorListeners.add(options.onError);
@@ -757,9 +801,19 @@ export class AcpSessionClient {
 
   public onEvent(listener: (event: AcpSessionEvent) => void): () => void {
     this.eventListeners.add(listener);
+    this.syncSingleEventListener();
     return () => {
       this.eventListeners.delete(listener);
+      this.syncSingleEventListener();
     };
+  }
+
+  private syncSingleEventListener(): void {
+    if (this.eventListeners.size === 1) {
+      this.singleEventListener = this.eventListeners.values().next().value ?? null;
+    } else {
+      this.singleEventListener = null;
+    }
   }
 
   public onError(listener: (error: AcpEngineError) => void): () => void {
@@ -811,7 +865,20 @@ export class AcpSessionClient {
   }
 
   public getStderr(): string {
-    return this.stderrBuffer;
+    if (this.stderrCache !== null) {
+      return this.stderrCache;
+    }
+    const active =
+      this.stderrChunkHead > 0 ? this.stderrChunks.slice(this.stderrChunkHead) : this.stderrChunks;
+    let joined = active.length === 1 ? (active[0] ?? "") : active.join("");
+    if (joined.length > MAX_STDERR_CHARS) {
+      joined = joined.slice(joined.length - MAX_STDERR_CHARS);
+    }
+    this.stderrChunks = joined.length > 0 ? [joined] : [];
+    this.stderrChunkHead = 0;
+    this.stderrTotalChars = joined.length;
+    this.stderrCache = joined;
+    return joined;
   }
 
   public getPendingPermissionIds(): readonly string[] {
@@ -859,15 +926,18 @@ export class AcpSessionClient {
       });
     }
 
-    const rl = createInterface({
-      input: child.stdout,
-      crlfDelay: Infinity,
-    });
-    this.readline = rl;
-
-    rl.on("line", (line) => {
-      this.handleStdoutLine(line);
-    });
+    this.detachStdout = attachNdjsonLineSplitter(
+      child.stdout,
+      (line) => {
+        this.handleStdoutLine(line);
+      },
+      {
+        maxLineLength: this.maxStdoutLineLength,
+        onOversizedLine: (observedLength) => {
+          this.handleOversizedStdoutLine(observedLength);
+        },
+      },
+    );
 
     child.on("error", (err) => {
       this.handleProcessFailure(`Spawn error: ${err.message}`, err);
@@ -936,13 +1006,15 @@ export class AcpSessionClient {
       throw new UnknownEngineError({
         engine: this.engine,
         message: "ACP session/new response did not include a valid sessionId",
-        stderr: this.stderrBuffer,
+        stderr: this.getStderr(),
       });
     }
     this.sessionId = sessionId;
     this.toolMetadata.clear();
     this.sessionModels = rawResult["models"];
     this.sessionConfigOptions = [];
+    this.cachedModelConfigOption = undefined;
+    this.cachedEffortConfigOption = undefined;
     this.captureConfigOptions(rawResult["configOptions"]);
 
     return {
@@ -994,6 +1066,8 @@ export class AcpSessionClient {
       this.sessionId = effectiveSessionId;
       this.sessionModels = rawResult["models"];
       this.sessionConfigOptions = [];
+      this.cachedModelConfigOption = undefined;
+      this.cachedEffortConfigOption = undefined;
       this.captureConfigOptions(rawResult["configOptions"]);
       return {
         sessionId: effectiveSessionId,
@@ -1031,7 +1105,7 @@ export class AcpSessionClient {
       throw new UnknownEngineError({
         engine: this.engine,
         message: "Cannot send session/set_config_option before creating or loading a session",
-        stderr: this.stderrBuffer,
+        stderr: this.getStderr(),
       });
     }
 
@@ -1096,18 +1170,22 @@ export class AcpSessionClient {
       throw new UnknownEngineError({
         engine: this.engine,
         message: "Cannot switch model before creating or loading a session",
-        stderr: this.stderrBuffer,
+        stderr: this.getStderr(),
       });
     }
 
     const timeoutMs = options?.timeoutMs ?? this.defaultRequestTimeoutMs;
-    const modelConfigId = this.resolveConfigOptionId("model", ["model"]) ?? "model";
-    const recordModel = () => {
+    const modelConfigId =
+      this.resolveConfigOptionId("model", MODEL_CONFIG_CANDIDATE_IDS) ?? "model";
+    const recordModel = (updateConfigOptions: boolean) => {
       if (targetSessionId !== this.sessionId) return;
       this.sessionModels = { ...asRecord(this.sessionModels), currentModelId: trimmedModel };
-      this.sessionConfigOptions = this.sessionConfigOptions.map((option) =>
-        option["id"] === modelConfigId ? { ...option, currentValue: trimmedModel } : option,
-      );
+      if (updateConfigOptions) {
+        this.sessionConfigOptions = this.sessionConfigOptions.map((option) =>
+          option["id"] === modelConfigId ? { ...option, currentValue: trimmedModel } : option,
+        );
+        this.syncCachedConfigOptions();
+      }
     };
 
     try {
@@ -1120,9 +1198,11 @@ export class AcpSessionClient {
         },
         { timeoutMs },
       );
-      recordModel();
       const rawResult = asRecord(raw);
-      if (targetSessionId === this.sessionId && rawResult["configOptions"] !== undefined) {
+      const hasReturnedConfigOptions =
+        targetSessionId === this.sessionId && Array.isArray(rawResult["configOptions"]);
+      recordModel(!hasReturnedConfigOptions);
+      if (hasReturnedConfigOptions) {
         this.captureConfigOptions(rawResult["configOptions"]);
       }
       return {
@@ -1150,7 +1230,7 @@ export class AcpSessionClient {
         },
         { timeoutMs },
       );
-      recordModel();
+      recordModel(true);
       return {
         applied: true,
         requiresRespawn: false,
@@ -1256,7 +1336,7 @@ export class AcpSessionClient {
       throw new UnknownEngineError({
         engine: this.engine,
         message: "Cannot send session/prompt before creating or loading a session",
-        stderr: this.stderrBuffer,
+        stderr: this.getStderr(),
       });
     }
 
@@ -1441,13 +1521,14 @@ export class AcpSessionClient {
     const closeErr = new ProcessCrashedError({
       engine: this.engine,
       message: "ACP session client closed",
-      stderr: this.stderrBuffer,
+      stderr: this.getStderr(),
     });
     this.rejectAllPendingRequests(closeErr);
 
     const child = this.child;
     if (!child || this.processClosed) {
-      this.readline?.close();
+      this.detachStdout?.();
+      this.detachStdout = undefined;
       this.processClosed = true;
       this.closePromise = Promise.resolve();
       return this.closePromise;
@@ -1462,7 +1543,8 @@ export class AcpSessionClient {
         settled = true;
         clearTimeout(termTimer);
         clearTimeout(killTimer);
-        this.readline?.close();
+        this.detachStdout?.();
+        this.detachStdout = undefined;
         resolveClose();
       };
 
@@ -1524,7 +1606,7 @@ export class AcpSessionClient {
         classifyAcpError({
           engine: this.engine,
           message: `Cannot send "${method}": ACP subprocess is not running`,
-          stderr: this.stderrBuffer,
+          stderr: this.getStderr(),
           exitCode: this.exitCode,
           signal: this.exitSignal,
           crashed: true,
@@ -1549,7 +1631,7 @@ export class AcpSessionClient {
             classifyAcpError({
               engine: this.engine,
               message: `ACP request "${method}" timed out after ${options.timeoutMs}ms`,
-              stderr: this.stderrBuffer,
+              stderr: this.getStderr(),
             }),
           );
         }, options.timeoutMs);
@@ -1581,7 +1663,7 @@ export class AcpSessionClient {
           classifyAcpError({
             engine: this.engine,
             message: `Failed to write ACP request "${method}" to subprocess stdin`,
-            stderr: this.stderrBuffer,
+            stderr: this.getStderr(),
             exitCode: this.exitCode,
             signal: this.exitSignal,
             crashed: true,
@@ -1605,10 +1687,41 @@ export class AcpSessionClient {
   }
 
   private appendStderr(chunk: string): void {
-    this.stderrBuffer += chunk;
-    if (this.stderrBuffer.length > MAX_STDERR_CHARS) {
-      this.stderrBuffer = this.stderrBuffer.slice(this.stderrBuffer.length - MAX_STDERR_CHARS);
+    const chunkLen = chunk.length;
+    if (chunkLen === 0) {
+      return;
     }
+    this.stderrCache = null;
+    if (chunkLen >= MAX_STDERR_CHARS) {
+      this.stderrChunks = [chunk.slice(chunkLen - MAX_STDERR_CHARS)];
+      this.stderrChunkHead = 0;
+      this.stderrTotalChars = MAX_STDERR_CHARS;
+      return;
+    }
+    this.stderrChunks.push(chunk);
+    this.stderrTotalChars += chunkLen;
+    while (this.stderrChunkHead < this.stderrChunks.length) {
+      const oldest = this.stderrChunks[this.stderrChunkHead];
+      if (oldest === undefined || this.stderrTotalChars - oldest.length < MAX_STDERR_CHARS) {
+        break;
+      }
+      this.stderrTotalChars -= oldest.length;
+      this.stderrChunkHead += 1;
+    }
+    if (this.stderrChunkHead >= 64 && this.stderrChunkHead * 2 >= this.stderrChunks.length) {
+      this.stderrChunks = this.stderrChunks.slice(this.stderrChunkHead);
+      this.stderrChunkHead = 0;
+    }
+  }
+
+  private rememberToolMetadata(toolCallId: string, metadata: ToolCallMetadata): void {
+    if (!this.toolMetadata.has(toolCallId) && this.toolMetadata.size >= MAX_TOOL_METADATA_ENTRIES) {
+      const oldestKey = this.toolMetadata.keys().next();
+      if (!oldestKey.done) {
+        this.toolMetadata.delete(oldestKey.value);
+      }
+    }
+    this.toolMetadata.set(toolCallId, metadata);
   }
 
   private handleStdoutLine(line: string): void {
@@ -1637,12 +1750,21 @@ export class AcpSessionClient {
   }
 
   private handleAcpMessage(msg: Record<string, unknown>): void {
+    const rawId = msg["id"];
+    const hasId = rawId !== undefined && Object.hasOwn(msg, "id");
+
+    // Hot path: Agent-initiated JSON-RPC Notification (method, no id — e.g. streaming session/update)
+    if (!hasId) {
+      if (msg["method"] === "session/update") {
+        this.handleSessionUpdate(msg["params"]);
+      }
+      return;
+    }
+
     const method = typeof msg["method"] === "string" ? msg["method"] : undefined;
-    const hasId = Object.hasOwn(msg, "id") && msg["id"] !== undefined;
 
     // 1. JSON-RPC Response to a client-initiated request
-    if (hasId && !method) {
-      const rawId = msg["id"];
+    if (!method) {
       if (typeof rawId !== "number") {
         return;
       }
@@ -1667,7 +1789,7 @@ export class AcpSessionClient {
           classifyAcpError({
             engine: this.engine,
             message: rpcMessage,
-            stderr: this.stderrBuffer,
+            stderr: this.getStderr(),
             ...(rpcCode !== undefined ? { rpcCode } : {}),
             ...(errObj["data"] !== undefined ? { rpcData: errObj["data"] } : {}),
           }),
@@ -1680,31 +1802,22 @@ export class AcpSessionClient {
     }
 
     // 2. Agent-initiated JSON-RPC Request (has both id and method)
-    if (hasId && method) {
-      const rawId = msg["id"];
-      const jsonRpcId: string | number | null =
-        typeof rawId === "string" || typeof rawId === "number" ? rawId : null;
+    const jsonRpcId: string | number | null =
+      typeof rawId === "string" || typeof rawId === "number" ? rawId : null;
 
-      if (method === "session/request_permission" && jsonRpcId !== null) {
-        this.handlePermissionRequest(jsonRpcId, msg["params"]);
-        return;
-      }
-
-      this.writeJson({
-        jsonrpc: "2.0",
-        id: jsonRpcId,
-        error: {
-          code: JSON_RPC_METHOD_NOT_FOUND,
-          message: `Unsupported client request method: ${method}`,
-        },
-      });
+    if (method === "session/request_permission" && jsonRpcId !== null) {
+      this.handlePermissionRequest(jsonRpcId, msg["params"]);
       return;
     }
 
-    // 3. Agent-initiated JSON-RPC Notification (method, no id)
-    if (method === "session/update") {
-      this.handleSessionUpdate(msg["params"]);
-    }
+    this.writeJson({
+      jsonrpc: "2.0",
+      id: jsonRpcId,
+      error: {
+        code: JSON_RPC_METHOD_NOT_FOUND,
+        message: `Unsupported client request method: ${method}`,
+      },
+    });
   }
 
   private handlePermissionRequest(jsonRpcId: string | number, rawParams: unknown): void {
@@ -1818,7 +1931,7 @@ export class AcpSessionClient {
         const status: AcpToolCallStatus =
           typeof update["status"] === "string" ? update["status"] : "in_progress";
 
-        this.toolMetadata.set(toolCallId, { toolName, title, toolKind });
+        this.rememberToolMetadata(toolCallId, { toolName, title, toolKind });
 
         this.emitEvent({
           type: "ToolCallStarted",
@@ -1860,7 +1973,7 @@ export class AcpSessionClient {
           typeof update["kind"] === "string" ? (update["kind"] as AcpToolKind) : prev?.toolKind;
 
         if (toolName !== undefined || title !== undefined || toolKind !== undefined) {
-          this.toolMetadata.set(toolCallId, {
+          this.rememberToolMetadata(toolCallId, {
             toolName: toolName ?? prev?.toolName ?? "unknown",
             title: title ?? prev?.title ?? "",
             toolKind: toolKind ?? prev?.toolKind ?? "other",
@@ -1969,18 +2082,21 @@ export class AcpSessionClient {
 
   /** 既存セッションの候補のみを参照し、一覧取得のためにセッションを作らない。 */
   getModelOptions() {
-    const option = (category: string, ids: string[]) => {
-      const id = this.resolveConfigOptionId(category, ids);
-      return id ? this.sessionConfigOptions.find((item) => item["id"] === id) : undefined;
-    };
-    const model = option("model", ["model"]);
+    const model = this.cachedModelConfigOption;
+    const sessionModels = isRecord(this.sessionModels) ? this.sessionModels : undefined;
     return {
-      currentModel: model?.["currentValue"] ?? asRecord(this.sessionModels)["currentModelId"],
-      models: model?.["options"] ?? asRecord(this.sessionModels)["availableModels"],
-      efforts: option("thought_level", ["effort", "thought_level", "reasoning_effort"])?.[
-        "options"
-      ],
+      currentModel: model?.["currentValue"] ?? sessionModels?.["currentModelId"],
+      models: model?.["options"] ?? sessionModels?.["availableModels"],
+      efforts: this.cachedEffortConfigOption?.["options"],
     };
+  }
+
+  private syncCachedConfigOptions(): void {
+    this.cachedModelConfigOption = this.findConfigOption("model", MODEL_CONFIG_CANDIDATE_IDS);
+    this.cachedEffortConfigOption = this.findConfigOption(
+      "thought_level",
+      EFFORT_CONFIG_CANDIDATE_IDS,
+    );
   }
 
   private captureConfigOptions(raw: unknown): void {
@@ -1988,26 +2104,35 @@ export class AcpSessionClient {
       return;
     }
     this.sessionConfigOptions = raw.filter(isRecord);
+    this.syncCachedConfigOptions();
+  }
+
+  private findConfigOption(
+    category: string,
+    candidateIds: readonly string[],
+  ): Record<string, unknown> | undefined {
+    for (const option of this.sessionConfigOptions) {
+      const id = typeof option["id"] === "string" ? option["id"] : undefined;
+      if (id && option["category"] === category) {
+        return option;
+      }
+    }
+    for (const candidate of candidateIds) {
+      for (const option of this.sessionConfigOptions) {
+        if (option["id"] === candidate) {
+          return option;
+        }
+      }
+    }
+    return undefined;
   }
 
   private resolveConfigOptionId(
     category: string,
     candidateIds: readonly string[],
   ): string | undefined {
-    for (const option of this.sessionConfigOptions) {
-      const id = typeof option["id"] === "string" ? option["id"] : undefined;
-      if (id && option["category"] === category) {
-        return id;
-      }
-    }
-    for (const candidate of candidateIds) {
-      for (const option of this.sessionConfigOptions) {
-        if (option["id"] === candidate) {
-          return candidate;
-        }
-      }
-    }
-    return undefined;
+    const option = this.findConfigOption(category, candidateIds);
+    return option && typeof option["id"] === "string" ? option["id"] : undefined;
   }
 
   private async applyEffortRuntime(
@@ -2022,18 +2147,12 @@ export class AcpSessionClient {
       throw new UnknownEngineError({
         engine: this.engine,
         message: "Cannot switch effort before creating or loading a session",
-        stderr: this.stderrBuffer,
+        stderr: this.getStderr(),
       });
     }
 
-    const advertisedId = this.resolveConfigOptionId("thought_level", [
-      "effort",
-      "thought_level",
-      "reasoning_effort",
-    ]);
-    const candidates = advertisedId
-      ? [advertisedId]
-      : ["effort", "thought_level", "reasoning_effort"];
+    const advertisedId = this.resolveConfigOptionId("thought_level", EFFORT_CONFIG_CANDIDATE_IDS);
+    const candidates = advertisedId ? [advertisedId] : EFFORT_CONFIG_CANDIDATE_IDS;
     const timeoutMs = options.timeoutMs ?? this.defaultRequestTimeoutMs;
 
     let lastUnsupportedReason: string | undefined;
@@ -2080,23 +2199,82 @@ export class AcpSessionClient {
     };
   }
 
-  private handleProcessFailure(message: string, cause: unknown): void {
+  private handleOversizedStdoutLine(observedLength: number): void {
+    const message = `ACP subprocess emitted an oversized stdout line (${String(observedLength)} > ${String(this.maxStdoutLineLength)} bytes/chars); failing session to avoid stranding pending RPCs`;
+    this.diagnostics.push(`[oversized stdout line: ${String(observedLength)}]`);
+    const child = this.child;
+    // Fail pending RPCs and detach stdout immediately so oversized responses or permission
+    // requests whose JSON-RPC id cannot be parsed never strand callers indefinitely.
+    // Construct ProcessCrashedError directly so numeric lengths (e.g. 429/401/403) cannot be
+    // misclassified as quota/auth errors by regex-based classifyAcpError().
+    const error = new ProcessCrashedError({
+      engine: this.engine,
+      message,
+      stderr: this.getStderr(),
+      exitCode: this.exitCode,
+      signal: this.exitSignal,
+    });
+    this.handleProcessFailure(message, undefined, error);
+    const isChildAlive = (): boolean =>
+      child !== undefined &&
+      !this.processExited &&
+      (child.exitCode === null || child.exitCode === undefined) &&
+      (child.signalCode === null || child.signalCode === undefined);
+    if (child && isChildAlive()) {
+      try {
+        if (child.stdin && !child.stdin.destroyed) {
+          child.stdin.end();
+        }
+      } catch {
+        // Ignore stdin teardown errors on failing subprocess.
+      }
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // Process already gone.
+      }
+      if (isChildAlive()) {
+        const killTimer = setTimeout(() => {
+          if (isChildAlive()) {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // Process already gone.
+            }
+          }
+        }, DEFAULT_SHUTDOWN_TIMEOUT_MS);
+        killTimer.unref();
+        child.once("exit", () => {
+          clearTimeout(killTimer);
+        });
+      }
+    }
+  }
+
+  private handleProcessFailure(
+    message: string,
+    cause: unknown,
+    explicitError?: AcpEngineError,
+  ): void {
     if (this.processClosed) {
       return;
     }
     this.processClosed = true;
-    this.readline?.close();
+    this.detachStdout?.();
+    this.detachStdout = undefined;
     this.pendingPermissions.clear();
 
-    const error = classifyAcpError({
-      engine: this.engine,
-      message,
-      stderr: this.stderrBuffer,
-      exitCode: this.exitCode,
-      signal: this.exitSignal,
-      crashed: true,
-      cause,
-    });
+    const error =
+      explicitError ??
+      classifyAcpError({
+        engine: this.engine,
+        message,
+        stderr: this.getStderr(),
+        exitCode: this.exitCode,
+        signal: this.exitSignal,
+        crashed: true,
+        cause,
+      });
 
     this.rejectAllPendingRequests(error);
     if (!this.closing) {
@@ -2114,15 +2292,17 @@ export class AcpSessionClient {
       return;
     }
     this.processClosed = true;
-    this.readline?.close();
+    this.detachStdout?.();
+    this.detachStdout = undefined;
     this.pendingPermissions.clear();
 
     const unexpected = !this.closing;
+    const stderr = this.getStderr();
     const error = unexpected
       ? classifyAcpError({
           engine: this.engine,
           message: `ACP subprocess exited unexpectedly (code=${String(this.exitCode)}, signal=${String(this.exitSignal)})`,
-          stderr: this.stderrBuffer,
+          stderr,
           exitCode: this.exitCode,
           signal: this.exitSignal,
           crashed: true,
@@ -2130,7 +2310,7 @@ export class AcpSessionClient {
       : new ProcessCrashedError({
           engine: this.engine,
           message: "ACP session client closed",
-          stderr: this.stderrBuffer,
+          stderr,
           exitCode: this.exitCode,
           signal: this.exitSignal,
         });
@@ -2161,6 +2341,10 @@ export class AcpSessionClient {
   }
 
   private emitEvent(event: AcpSessionEvent): void {
+    if (this.singleEventListener !== null) {
+      this.singleEventListener(event);
+      return;
+    }
     for (const listener of this.eventListeners) {
       listener(event);
     }

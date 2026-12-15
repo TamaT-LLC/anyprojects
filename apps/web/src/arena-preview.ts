@@ -29,6 +29,16 @@ export function isLocalPreviewConnection(
   }
 }
 
+const PREVIEW_URL_RE = /^http:\/\/[0-9a-f]{32}\.localhost:[1-9]\d{0,4}\/$/;
+const LOCAL_APP_URL_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):\d+(?:\/|$)/i;
+const EXEC_TOOL_KIND_RE = /^(exec|execute|shell|bash|terminal|run_command)$/i;
+const EXEC_PREFIX_RE = /^(?:exec|execute|run|shell|bash|terminal):\s*/i;
+const SHELL_WRAP_RE = /^(?:\/(?:usr\/)?bin\/)?(?:ba|z)?sh\s+-[lc]*c\s+["']?/;
+const CD_PREFIX_RE = /^cd\s+[^\s;&|]+\s*&&\s*/;
+const ENV_PREFIX_RE = /^(?:\w+=[^\s]+\s+)*/;
+const TEST_CMD_RE =
+  /^(?:(?:npm|pnpm|yarn|bun)\s+(?:(?:--filter|-F|--workspace|-w)\s+\S+\s+)?(?:run\s+)?(?:test|check|typecheck|lint)|(?:(?:npx|pnpm(?: exec)?|yarn|bunx)\s+)?(?:vitest|jest|playwright test|tsc --noEmit)|(?:python3? -m )?pytest|go test|cargo test|node --test)(?=$|[\s"';&:])/i;
+
 /** Keep untrusted WS values out of iframe src, even on a local connection. */
 export function isPreviewResult(value: unknown): value is ArenaPreviewResult {
   if (!value || typeof value !== "object") return false;
@@ -45,7 +55,7 @@ export function isPreviewResult(value: unknown): value is ArenaPreviewResult {
   return (
     (entry.kind === "site" || entry.kind === "image") &&
     typeof entry.url === "string" &&
-    /^http:\/\/[0-9a-f]{32}\.localhost:[1-9]\d{0,4}\/$/.test(entry.url) &&
+    PREVIEW_URL_RE.test(entry.url) &&
     Number(entry.url.split(":")[2]?.slice(0, -1)) <= 65535 &&
     typeof entry.modifiedAt === "number" &&
     Number.isFinite(entry.modifiedAt) &&
@@ -57,9 +67,10 @@ export function isPreviewResult(value: unknown): value is ArenaPreviewResult {
 /** Only a user can attach their own local development server, never worker text. */
 export function localAppUrl(input: string, reserved: readonly string[]): string | null {
   try {
-    const url = new URL(input.trim());
+    const trimmed = input.trim();
+    const url = new URL(trimmed);
     if (
-      !/^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):\d+(?:\/|$)/i.test(input.trim()) ||
+      !LOCAL_APP_URL_RE.test(trimmed) ||
       !isLoopbackHostname(url.hostname) ||
       !url.port ||
       url.username ||
@@ -110,18 +121,14 @@ function checkCommand(input: string): string | undefined {
       return;
     }
   } else {
-    command = command.replace(/^(?:exec|execute|run|shell|bash|terminal):\s*/i, "");
+    command = command.replace(EXEC_PREFIX_RE, "");
   }
   const executable = command
     .trim()
-    .replace(/^(?:\/(?:usr\/)?bin\/)?(?:ba|z)?sh\s+-[lc]*c\s+["']?/, "")
-    .replace(/^cd\s+[^\s;&|]+\s*&&\s*/, "")
-    .replace(/^(?:\w+=[^\s]+\s+)*/, "");
-  return /^(?:(?:npm|pnpm|yarn|bun)\s+(?:(?:--filter|-F|--workspace|-w)\s+\S+\s+)?(?:run\s+)?(?:test|check|typecheck|lint)|(?:(?:npx|pnpm(?: exec)?|yarn|bunx)\s+)?(?:vitest|jest|playwright test|tsc --noEmit)|(?:python3? -m )?pytest|go test|cargo test|node --test)(?=$|[\s"';&:])/i.test(
-    executable,
-  )
-    ? command.trim()
-    : undefined;
+    .replace(SHELL_WRAP_RE, "")
+    .replace(CD_PREFIX_RE, "")
+    .replace(ENV_PREFIX_RE, "");
+  return TEST_CMD_RE.test(executable) ? command.trim() : undefined;
 }
 
 export function recordedChecks(
@@ -132,12 +139,13 @@ export function recordedChecks(
   // A completed command is evidence of an attempt, not proof that its assertions passed.
   if (!turnId) return [];
   const checks: ToolCallItem[] = [];
-  for (const item of items) {
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
     if (
-      item.kind !== "toolCall" ||
+      item?.kind !== "toolCall" ||
       item.threadId !== threadId ||
       item.turnId !== turnId ||
-      !/^(exec|execute|shell|bash|terminal|run_command)$/i.test(item.toolKind)
+      !EXEC_TOOL_KIND_RE.test(item.toolKind)
     )
       continue;
     const command = checkCommand(item.inputSummary);

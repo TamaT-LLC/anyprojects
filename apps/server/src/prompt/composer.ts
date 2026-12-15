@@ -8,14 +8,24 @@ export const DEFAULT_BTW_MAX_CONTEXT_CHARS = 24_000;
 
 export const INTERRUPTED_TURN_PREAMBLE =
   "Previous turn was interrupted; verify git status before continuing.";
+const INTERRUPTED_WORKSPACE_PREAMBLE =
+  "Previous turn was interrupted; check workspace files before continuing.";
+const REHYDRATION_WORKSPACE_SECTION4 =
+  "## 4. Filesystem State\nPrivate workspace. No Git history or checkpoints.";
+
+const WHITESPACE_RE = /\s+/g;
 
 const ROLE_CONTRACT_COORDINATOR_BODY =
   "You are the Project Coordinator. Never edit repository files directly; delegate implementation via spawn_worker / fork_arena and coordinate via Shared Context. Role discipline is enforced primarily via MCP tool descriptions and reinforced via preamble.";
 
-function workerContract(workspace: boolean) {
-  const location = workspace ? "private non-Git workspace" : "dedicated Git worktree";
-  return `You are an isolated Worker running in a ${location}. Always call finish({ status, summary, nextSteps }) before ending your final turn when the MCP tool is available, and call checkpoint({ summary, nextSteps }) at major milestones.`;
-}
+const ROLE_CONTRACT_CHAT_BODY =
+  "You are the user's chat assistant. Answer directly. Create and edit files only in this chat's private workspace. Use project tools only when available, for read-only context. Project coordination belongs to the Coordinator. Do not call finish or checkpoint.";
+
+const ROLE_CONTRACT_WORKER_WORKTREE_BODY =
+  "You are an isolated Worker running in a dedicated Git worktree. Always call finish({ status, summary, nextSteps }) before ending your final turn when the MCP tool is available, and call checkpoint({ summary, nextSteps }) at major milestones.";
+
+const ROLE_CONTRACT_WORKER_WORKSPACE_BODY =
+  "You are an isolated Worker running in a private non-Git workspace. Always call finish({ status, summary, nextSteps }) before ending your final turn when the MCP tool is available, and call checkpoint({ summary, nextSteps }) at major milestones.";
 
 const ROLE_CONTRACT_READ_ONLY_BTW_BODY =
   "You are a Read-Only Quick-Answer Worker spawned via /btw --read-only (or /ask). NEVER modify, create, or delete repository files or run mutating shell/git commands. Inspect code read-only and answer the user's question concisely and directly.";
@@ -30,10 +40,12 @@ export function buildRoleContract(
 ): string {
   const body =
     role === "chat"
-      ? "You are the user's chat assistant. Answer directly. Create and edit files only in this chat's private workspace. Use project tools only when available, for read-only context. Project coordination belongs to the Coordinator. Do not call finish or checkpoint."
+      ? ROLE_CONTRACT_CHAT_BODY
       : role === "coordinator"
         ? ROLE_CONTRACT_COORDINATOR_BODY
-        : workerContract(workspace);
+        : workspace
+          ? ROLE_CONTRACT_WORKER_WORKSPACE_BODY
+          : ROLE_CONTRACT_WORKER_WORKTREE_BODY;
   return `[Role Contract v${contractVersion}] ${body}`;
 }
 
@@ -95,10 +107,16 @@ export function composeTurnPrompt(input: PromptComposeInput): ComposedTurnPrompt
   const interval = input.contractReinjectInterval ?? DEFAULT_CONTRACT_REINJECT_INTERVAL;
   const turnsSince = input.turnsSinceContractInjection ?? 0;
 
-  const roleContractText = input.readOnly
-    ? buildReadOnlyBtwRoleContract(input.contractVersion)
-    : buildRoleContract(input.role, input.contractVersion, input.workspace);
-  const systemPromptAppend = input.caps.systemPrompt === "append" ? roleContractText : null;
+  let cachedRoleContractText: string | null = null;
+  const getRoleContractText = (): string => {
+    if (cachedRoleContractText === null) {
+      cachedRoleContractText = input.readOnly
+        ? buildReadOnlyBtwRoleContract(input.contractVersion)
+        : buildRoleContract(input.role, input.contractVersion, input.workspace);
+    }
+    return cachedRoleContractText;
+  };
+  const systemPromptAppend = input.caps.systemPrompt === "append" ? getRoleContractText() : null;
 
   let roleContractInjected = false;
   let contextInjectedMode: "none" | "full" | "delta" = "none";
@@ -123,7 +141,7 @@ export function composeTurnPrompt(input: PromptComposeInput): ComposedTurnPrompt
       (interval > 0 && turnsSince >= interval);
 
     if (needsContract) {
-      preambleSections.push(roleContractText);
+      preambleSections.push(getRoleContractText());
       roleContractInjected = true;
       injectedContractVersion = input.contractVersion;
     }
@@ -160,12 +178,10 @@ export function composeTurnPrompt(input: PromptComposeInput): ComposedTurnPrompt
   }
 
   if (input.previousTurnInterrupted && !hasRehydrationPacket) {
-    const reasonSuffix =
-      input.previousInterruptReason && input.previousInterruptReason.trim().length > 0
-        ? ` (reason: ${input.previousInterruptReason.trim()})`
-        : "";
+    const trimmedReason = input.previousInterruptReason?.trim() ?? "";
+    const reasonSuffix = trimmedReason.length > 0 ? ` (reason: ${trimmedReason})` : "";
     preambleSections.push(
-      `[Interruption Notice] ${input.workspace ? "Previous turn was interrupted; check workspace files before continuing." : INTERRUPTED_TURN_PREAMBLE}${reasonSuffix}`,
+      `[Interruption Notice] ${input.workspace ? INTERRUPTED_WORKSPACE_PREAMBLE : INTERRUPTED_TURN_PREAMBLE}${reasonSuffix}`,
     );
   }
 
@@ -277,14 +293,14 @@ export interface ComposedRehydrationPacket {
 }
 
 function summarizeToolLine(tc: RehydrationToolCallEntry): string {
-  const compactInput = tc.inputSummary.replace(/\s+/g, " ").trim();
+  const compactInput = tc.inputSummary.replace(WHITESPACE_RE, " ").trim();
   const clipped = compactInput.length > 160 ? `${compactInput.slice(0, 160)}…` : compactInput;
   return `- [${tc.status}] ${tc.toolName} (${tc.toolKind}): ${clipped}`;
 }
 
 function formatFullTranscript(
   messages: readonly RehydrationMessageEntry[],
-  toolCalls: readonly RehydrationToolCallEntry[],
+  summarizedTools: readonly string[],
 ): string {
   const lines: string[] = ["# Full Conversation Transcript (Spilled)", ""];
   for (const msg of messages) {
@@ -298,10 +314,10 @@ function formatFullTranscript(
     lines.push(msg.text);
     lines.push("");
   }
-  if (toolCalls.length > 0) {
+  if (summarizedTools.length > 0) {
     lines.push("## Tool Calls");
-    for (const tc of toolCalls) {
-      lines.push(summarizeToolLine(tc));
+    for (const line of summarizedTools) {
+      lines.push(line);
     }
     lines.push("");
   }
@@ -318,28 +334,107 @@ function buildConversationDigest(input: RehydrationPacketInput): {
   readonly summarizedOlderAssistantCount: number;
   readonly toolCallCount: number;
 } {
-  const sortedMessages = [...input.messages]
-    .filter((m) => m.role !== "thought")
-    .sort((a, b) => a.ordinal - b.ordinal);
-  const sortedTools = [...(input.toolCalls ?? [])].sort((a, b) => a.ordinal - b.ordinal);
+  const sortedMessages: RehydrationMessageEntry[] = [];
+  let msgsSorted = true;
+  let prevMsgOrd = -Infinity;
+  for (const m of input.messages) {
+    if (m.role === "thought") {
+      continue;
+    }
+    if (m.ordinal < prevMsgOrd) {
+      msgsSorted = false;
+    }
+    prevMsgOrd = m.ordinal;
+    sortedMessages.push(m);
+  }
+  if (!msgsSorted) {
+    sortedMessages.sort((a, b) => a.ordinal - b.ordinal);
+  }
 
-  const userMessages = sortedMessages.filter((m) => m.role === "user");
-  const assistantMessages = sortedMessages.filter((m) => m.role === "assistant");
+  const rawTools = input.toolCalls ?? [];
+  let toolsSorted = true;
+  let prevToolOrd = -Infinity;
+  for (const tc of rawTools) {
+    if (tc.ordinal < prevToolOrd) {
+      toolsSorted = false;
+      break;
+    }
+    prevToolOrd = tc.ordinal;
+  }
+  const sortedTools: readonly RehydrationToolCallEntry[] = toolsSorted
+    ? rawTools
+    : [...rawTools].sort((a, b) => a.ordinal - b.ordinal);
 
-  const verbatimLimit = Math.max(0, input.recentAssistantTurns ?? DEFAULT_VERBATIM_ASSISTANT_TURNS);
+  const userMessages: RehydrationMessageEntry[] = [];
+  const assistantMessages: RehydrationMessageEntry[] = [];
   const distinctAssistantTurnIds: string[] = [];
-  for (const msg of assistantMessages) {
-    if (!distinctAssistantTurnIds.includes(msg.turnId)) {
-      distinctAssistantTurnIds.push(msg.turnId);
+  const seenAssistantTurns = new Set<string>();
+  for (const msg of sortedMessages) {
+    if (msg.role === "user") {
+      userMessages.push(msg);
+    } else if (msg.role === "assistant") {
+      assistantMessages.push(msg);
+      if (!seenAssistantTurns.has(msg.turnId)) {
+        seenAssistantTurns.add(msg.turnId);
+        distinctAssistantTurnIds.push(msg.turnId);
+      }
     }
   }
-  const verbatimTurnSet = new Set(
-    verbatimLimit === 0 ? [] : distinctAssistantTurnIds.slice(-verbatimLimit),
-  );
-  const olderAssistantTurns = distinctAssistantTurnIds.filter((tid) => !verbatimTurnSet.has(tid));
 
-  const verbatimAssistantMessages = assistantMessages.filter((m) => verbatimTurnSet.has(m.turnId));
-  const olderAssistantMessages = assistantMessages.filter((m) => !verbatimTurnSet.has(m.turnId));
+  const verbatimLimit = Math.max(0, input.recentAssistantTurns ?? DEFAULT_VERBATIM_ASSISTANT_TURNS);
+  const verbatimStart =
+    verbatimLimit === 0
+      ? distinctAssistantTurnIds.length
+      : Math.max(0, distinctAssistantTurnIds.length - verbatimLimit);
+  const verbatimTurnSet = new Set<string>();
+  for (let i = verbatimStart; i < distinctAssistantTurnIds.length; i += 1) {
+    verbatimTurnSet.add(distinctAssistantTurnIds[i] as string);
+  }
+  const olderAssistantTurns = distinctAssistantTurnIds.slice(0, verbatimStart);
+
+  const verbatimAssistantMessages: RehydrationMessageEntry[] = [];
+  const olderAssistantTextsByTurn = new Map<string, string[]>();
+  const hasExplicitCheckpoints = (input.checkpointSummaries?.length ?? 0) > 0;
+  for (const msg of assistantMessages) {
+    if (verbatimTurnSet.has(msg.turnId)) {
+      verbatimAssistantMessages.push(msg);
+    } else if (!hasExplicitCheckpoints) {
+      let list = olderAssistantTextsByTurn.get(msg.turnId);
+      if (!list) {
+        list = [];
+        olderAssistantTextsByTurn.set(msg.turnId, list);
+      }
+      list.push(msg.text);
+    }
+  }
+
+  // Precompute invariant sections once so spill compaction does not redo formatting/regex work.
+  const olderAssistantSectionLines: string[] = [];
+  if (olderAssistantTurns.length > 0 || hasExplicitCheckpoints) {
+    olderAssistantSectionLines.push("", "### Older Assistant Turns (Checkpoint Summaries)");
+    const checkpoints = input.checkpointSummaries ?? [];
+    if (checkpoints.length > 0) {
+      for (const cp of checkpoints) {
+        const turnTag = cp.turnId ? `[turn=${cp.turnId}] ` : "";
+        const nextTag = cp.nextSteps ? ` | Next: ${cp.nextSteps}` : "";
+        olderAssistantSectionLines.push(`- ${turnTag}${cp.summary}${nextTag}`);
+      }
+    } else {
+      for (const turnId of olderAssistantTurns) {
+        const turnTexts = olderAssistantTextsByTurn.get(turnId);
+        const combined = turnTexts ? turnTexts.join(" ").replace(WHITESPACE_RE, " ").trim() : "";
+        const excerpt = combined.length > 200 ? `${combined.slice(0, 200)}…` : combined;
+        olderAssistantSectionLines.push(
+          `- [turn=${turnId}] (no explicit checkpoint) ${excerpt || "(empty)"}`,
+        );
+      }
+    }
+  }
+
+  const summarizedToolLines: string[] = new Array(sortedTools.length);
+  for (let i = 0; i < sortedTools.length; i += 1) {
+    summarizedToolLines[i] = summarizeToolLine(sortedTools[i] as RehydrationToolCallEntry);
+  }
 
   const buildDigestText = (
     maxCharsPerMessage: number | null,
@@ -365,28 +460,8 @@ function buildConversationDigest(input: RehydrationPacketInput): {
     }
 
     // Older assistant turns -> checkpoint summaries
-    if (olderAssistantTurns.length > 0 || (input.checkpointSummaries?.length ?? 0) > 0) {
-      parts.push("");
-      parts.push("### Older Assistant Turns (Checkpoint Summaries)");
-      const checkpoints = input.checkpointSummaries ?? [];
-      if (checkpoints.length > 0) {
-        for (const cp of checkpoints) {
-          const turnTag = cp.turnId ? `[turn=${cp.turnId}] ` : "";
-          const nextTag = cp.nextSteps ? ` | Next: ${cp.nextSteps}` : "";
-          parts.push(`- ${turnTag}${cp.summary}${nextTag}`);
-        }
-      } else {
-        for (const turnId of olderAssistantTurns) {
-          const turnMsgs = olderAssistantMessages.filter((m) => m.turnId === turnId);
-          const combined = turnMsgs
-            .map((m) => m.text)
-            .join(" ")
-            .replace(/\s+/g, " ")
-            .trim();
-          const excerpt = combined.length > 200 ? `${combined.slice(0, 200)}…` : combined;
-          parts.push(`- [turn=${turnId}] (no explicit checkpoint) ${excerpt || "(empty)"}`);
-        }
-      }
+    for (const line of olderAssistantSectionLines) {
+      parts.push(line);
     }
 
     // Last N assistant turns verbatim
@@ -408,17 +483,16 @@ function buildConversationDigest(input: RehydrationPacketInput): {
     // Tool call history summary
     parts.push("");
     parts.push("### Tool Call History");
-    if (sortedTools.length === 0) {
+    if (summarizedToolLines.length === 0) {
       parts.push("(No tool calls recorded.)");
     } else {
-      const toolsToShow = maxCharsPerMessage !== null ? sortedTools.slice(-25) : sortedTools;
-      if (toolsToShow.length < sortedTools.length) {
-        parts.push(
-          `(${sortedTools.length - toolsToShow.length} earlier tool calls omitted; see spilled transcript)`,
-        );
+      const startIdx =
+        maxCharsPerMessage !== null ? Math.max(0, summarizedToolLines.length - 25) : 0;
+      if (startIdx > 0) {
+        parts.push(`(${startIdx} earlier tool calls omitted; see spilled transcript)`);
       }
-      for (const tc of toolsToShow) {
-        parts.push(summarizeToolLine(tc));
+      for (let i = startIdx; i < summarizedToolLines.length; i += 1) {
+        parts.push(summarizedToolLines[i] as string);
       }
     }
 
@@ -441,7 +515,7 @@ function buildConversationDigest(input: RehydrationPacketInput): {
     };
   }
 
-  const spillContent = formatFullTranscript(sortedMessages, sortedTools);
+  const spillContent = formatFullTranscript(sortedMessages, summarizedToolLines);
   const spillPath = input.spillFilePath ?? null;
   const spillNotice = spillPath
     ? `> Transcript exceeded inline budget (${fullDigest.length} > ${maxDigestChars} chars). Full transcript spilled to: ${spillPath}`
@@ -487,10 +561,9 @@ export function composeRehydrationPacket(input: RehydrationPacketInput): Compose
   const roleContract = input.readOnly
     ? buildReadOnlyBtwRoleContract(input.contractVersion)
     : buildRoleContract(input.role, input.contractVersion, input.workspace);
+  const trimmedContext = input.contextSnapshotText?.trim() ?? "";
   const contextText =
-    input.contextSnapshotText && input.contextSnapshotText.trim().length > 0
-      ? input.contextSnapshotText.trim()
-      : "(No shared context recorded yet.)";
+    trimmedContext.length > 0 ? trimmedContext : "(No shared context recorded yet.)";
 
   const section1 = [
     "## 1. Role Contract & Shared Context",
@@ -511,9 +584,10 @@ export function composeRehydrationPacket(input: RehydrationPacketInput): Compose
     );
   }
   taskLines.push("");
+  const trimmedTaskDef = input.taskDefinition?.trim() ?? "";
   taskLines.push(
-    input.taskDefinition && input.taskDefinition.trim().length > 0
-      ? input.taskDefinition.trim()
+    trimmedTaskDef.length > 0
+      ? trimmedTaskDef
       : "(No explicit task definition recorded; follow the user messages below.)",
   );
   if (input.acceptanceCriteria && input.acceptanceCriteria.length > 0) {
@@ -526,31 +600,30 @@ export function composeRehydrationPacket(input: RehydrationPacketInput): Compose
   const section2 = taskLines.join("\n");
 
   const digest = buildConversationDigest(input);
-  const section3 = ["## 3. Conversation Digest", digest.sectionBody].join("\n");
+  const section3 = `## 3. Conversation Digest\n${digest.sectionBody}`;
 
-  const fsLines: string[] = ["## 4. Filesystem State"];
-  if (input.baseCommit || input.latestCheckpointRef) {
+  let section4: string;
+  if (input.workspace) {
+    section4 = REHYDRATION_WORKSPACE_SECTION4;
+  } else {
+    const fsLines: string[] = ["## 4. Filesystem State"];
+    if (input.baseCommit || input.latestCheckpointRef) {
+      fsLines.push(
+        `- Checkpoint range: ${input.baseCommit ?? "(unknown base)"} ... ${input.latestCheckpointRef ?? "(working tree)"}`,
+      );
+    }
+    const trimmedDiff = input.gitDiffStat?.trim() ?? "";
+    const trimmedStatus = input.gitStatusShort?.trim() ?? "";
     fsLines.push(
-      `- Checkpoint range: ${input.baseCommit ?? "(unknown base)"} ... ${input.latestCheckpointRef ?? "(working tree)"}`,
+      "",
+      "### git diff --stat",
+      trimmedDiff.length > 0 ? trimmedDiff : "(no diff from base)",
+      "",
+      "### git status --short",
+      trimmedStatus.length > 0 ? trimmedStatus : "(working tree clean)",
     );
+    section4 = fsLines.join("\n");
   }
-  fsLines.push("");
-  fsLines.push("### git diff --stat");
-  fsLines.push(
-    input.gitDiffStat && input.gitDiffStat.trim().length > 0
-      ? input.gitDiffStat.trim()
-      : "(no diff from base)",
-  );
-  fsLines.push("");
-  fsLines.push("### git status --short");
-  fsLines.push(
-    input.gitStatusShort && input.gitStatusShort.trim().length > 0
-      ? input.gitStatusShort.trim()
-      : "(working tree clean)",
-  );
-  const section4 = input.workspace
-    ? "## 4. Filesystem State\nPrivate workspace. No Git history or checkpoints."
-    : fsLines.join("\n");
 
   const transitionDesc = input.previousEngine
     ? `${input.previousEngine} -> ${input.targetEngine}`
@@ -559,19 +632,20 @@ export function composeRehydrationPacket(input: RehydrationPacketInput): Compose
     "## 5. Resume Instructions",
     `- Session Generation: ${input.generation} (${transitionDesc}, reason=${input.reason})`,
   ];
-  if (input.lastCheckpointSummary && input.lastCheckpointSummary.trim().length > 0) {
-    resumeLines.push(`- Last Checkpoint Summary: ${input.lastCheckpointSummary.trim()}`);
+  const trimmedLastSummary = input.lastCheckpointSummary?.trim() ?? "";
+  if (trimmedLastSummary.length > 0) {
+    resumeLines.push(`- Last Checkpoint Summary: ${trimmedLastSummary}`);
   }
-  if (input.lastCheckpointNextSteps && input.lastCheckpointNextSteps.trim().length > 0) {
-    resumeLines.push(`- Next Steps: ${input.lastCheckpointNextSteps.trim()}`);
+  const trimmedLastNext = input.lastCheckpointNextSteps?.trim() ?? "";
+  if (trimmedLastNext.length > 0) {
+    resumeLines.push(`- Next Steps: ${trimmedLastNext}`);
   }
   if (input.previousTurnInterrupted) {
+    const trimmedInterruptReason = input.previousInterruptReason?.trim() ?? "";
     const reasonSuffix =
-      input.previousInterruptReason && input.previousInterruptReason.trim().length > 0
-        ? ` (reason: ${input.previousInterruptReason.trim()})`
-        : "";
+      trimmedInterruptReason.length > 0 ? ` (reason: ${trimmedInterruptReason})` : "";
     resumeLines.push(
-      `- IMPORTANT: ${input.workspace ? "Previous turn was interrupted; check workspace files before continuing." : INTERRUPTED_TURN_PREAMBLE}${reasonSuffix}`,
+      `- IMPORTANT: ${input.workspace ? INTERRUPTED_WORKSPACE_PREAMBLE : INTERRUPTED_TURN_PREAMBLE}${reasonSuffix}`,
     );
   }
   if (input.readOnly) {
@@ -698,9 +772,19 @@ function buildCoordinatorExcerpt(input: BriefPacketInput): {
   const maxTurns = Math.max(0, input.recentCoordinatorTurns ?? DEFAULT_BTW_COORDINATOR_TURNS);
   const maxChars = Math.max(256, input.maxCoordinatorContextChars ?? DEFAULT_BTW_MAX_CONTEXT_CHARS);
 
-  const visibleMessages = [...input.coordinatorMessages]
-    .filter((m) => m.role !== "thought")
-    .sort((a, b) => a.ordinal - b.ordinal);
+  const visibleMessages: BriefCoordinatorMessageEntry[] = [];
+  let isSorted = true;
+  let prevOrd = -Infinity;
+  for (const m of input.coordinatorMessages) {
+    if (m.role === "thought") {
+      continue;
+    }
+    if (m.ordinal < prevOrd) {
+      isSorted = false;
+    }
+    prevOrd = m.ordinal;
+    visibleMessages.push(m);
+  }
 
   if (visibleMessages.length === 0 || maxTurns === 0) {
     return {
@@ -713,14 +797,23 @@ function buildCoordinatorExcerpt(input: BriefPacketInput): {
     };
   }
 
+  if (!isSorted) {
+    visibleMessages.sort((a, b) => a.ordinal - b.ordinal);
+  }
+
   const distinctTurnIds: string[] = [];
+  const seenTurnIds = new Set<string>();
   for (const msg of visibleMessages) {
-    if (!distinctTurnIds.includes(msg.turnId)) {
+    if (!seenTurnIds.has(msg.turnId)) {
+      seenTurnIds.add(msg.turnId);
       distinctTurnIds.push(msg.turnId);
     }
   }
-  const selectedTurnIds = new Set(distinctTurnIds.slice(-maxTurns));
-  const candidateMessages = visibleMessages.filter((m) => selectedTurnIds.has(m.turnId));
+  const selectedTurnIds = new Set<string>();
+  const turnSliceStart = Math.max(0, distinctTurnIds.length - maxTurns);
+  for (let i = turnSliceStart; i < distinctTurnIds.length; i += 1) {
+    selectedTurnIds.add(distinctTurnIds[i] as string);
+  }
 
   const formatEntry = (msg: BriefCoordinatorMessageEntry): string => {
     const seqVal = msg.seq ?? msg.ordinal;
@@ -729,29 +822,41 @@ function buildCoordinatorExcerpt(input: BriefPacketInput): {
   };
 
   // Walk backwards from the most recent message so the freshest Coordinator context is always preserved
-  const selectedEntries: Array<{
-    readonly msg: BriefCoordinatorMessageEntry;
-    readonly line: string;
-  }> = [];
+  const selectedLinesReversed: string[] = [];
+  const includedTurnSet = new Set<string>();
+  let contextFromSeq: number | null = null;
+  let contextToSeq: number | null = null;
   let usedChars = 0;
   let truncated = false;
 
-  for (let i = candidateMessages.length - 1; i >= 0; i -= 1) {
-    const msg = candidateMessages[i];
-    if (!msg) {
+  const trackSeq = (msg: BriefCoordinatorMessageEntry): void => {
+    includedTurnSet.add(msg.turnId);
+    const seqVal = msg.seq ?? msg.ordinal;
+    if (contextFromSeq === null || seqVal < contextFromSeq) {
+      contextFromSeq = seqVal;
+    }
+    if (contextToSeq === null || seqVal > contextToSeq) {
+      contextToSeq = seqVal;
+    }
+  };
+
+  for (let i = visibleMessages.length - 1; i >= 0; i -= 1) {
+    const msg = visibleMessages[i];
+    if (!msg || !selectedTurnIds.has(msg.turnId)) {
       continue;
     }
     const line = formatEntry(msg);
-    const addition = selectedEntries.length > 0 ? line.length + 1 : line.length;
+    const addition = selectedLinesReversed.length > 0 ? line.length + 1 : line.length;
     if (usedChars + addition <= maxChars) {
-      selectedEntries.unshift({ msg, line });
+      selectedLinesReversed.push(line);
+      trackSeq(msg);
       usedChars += addition;
       continue;
     }
 
     truncated = true;
     // If nothing has been included yet, include a clipped tail of the latest message so budget is respected
-    if (selectedEntries.length === 0) {
+    if (selectedLinesReversed.length === 0) {
       const seqVal = msg.seq ?? msg.ordinal;
       const fullPrefix = `- [${msg.role.toUpperCase()} turn=${msg.turnId} seq=${seqVal}] `;
       const fullMarker = "… [truncated to 6,000-token cap] ";
@@ -772,23 +877,11 @@ function buildCoordinatorExcerpt(input: BriefPacketInput): {
         const available = maxChars - chosenPrefix.length - chosenMarker.length;
         clippedLine = `${chosenPrefix}${chosenMarker}${msg.text.slice(Math.max(0, msg.text.length - available))}`;
       }
-      selectedEntries.unshift({ msg, line: clippedLine });
+      selectedLinesReversed.push(clippedLine);
+      trackSeq(msg);
       usedChars += clippedLine.length;
     }
     break;
-  }
-
-  const includedTurnSet = new Set(selectedEntries.map((e) => e.msg.turnId));
-  let contextFromSeq: number | null = null;
-  let contextToSeq: number | null = null;
-  for (const entry of selectedEntries) {
-    const seqVal = entry.msg.seq ?? entry.msg.ordinal;
-    if (contextFromSeq === null || seqVal < contextFromSeq) {
-      contextFromSeq = seqVal;
-    }
-    if (contextToSeq === null || seqVal > contextToSeq) {
-      contextToSeq = seqVal;
-    }
   }
 
   const lines: string[] = [];
@@ -797,14 +890,14 @@ function buildCoordinatorExcerpt(input: BriefPacketInput): {
       `> Coordinator excerpt capped at ${maxChars} chars (~6,000 tokens); older turns omitted.`,
     );
   }
-  for (const entry of selectedEntries) {
-    lines.push(entry.line);
+  for (let i = selectedLinesReversed.length - 1; i >= 0; i -= 1) {
+    lines.push(selectedLinesReversed[i] as string);
   }
 
   return {
     lines,
     includedTurns: includedTurnSet.size,
-    includedMessages: selectedEntries.length,
+    includedMessages: selectedLinesReversed.length,
     contextFromSeq,
     contextToSeq,
     truncated,
@@ -834,10 +927,9 @@ export function composeBriefPacket(input: BriefPacketInput): ComposedBriefPacket
   ].join("\n");
 
   // Section 2: Shared Context Snapshot (fixed version)
+  const trimmedBriefContext = input.contextSnapshotText?.trim() ?? "";
   const contextText =
-    input.contextSnapshotText && input.contextSnapshotText.trim().length > 0
-      ? input.contextSnapshotText.trim()
-      : "(No shared context recorded yet.)";
+    trimmedBriefContext.length > 0 ? trimmedBriefContext : "(No shared context recorded yet.)";
   const section2 = [
     "## 2. Shared Context Snapshot",
     `[Shared Context v${input.contextVersion}]`,
@@ -893,11 +985,13 @@ export function composeBriefPacket(input: BriefPacketInput): ComposedBriefPacket
     if (sw.latestCheckpointRef) {
       section5Lines.push(`- Checkpoint Ref: ${sw.latestCheckpointRef}`);
     }
+    const trimmedSwSummary = sw.latestCheckpointSummary?.trim() ?? "";
     section5Lines.push(
-      `- Latest Checkpoint Summary: ${sw.latestCheckpointSummary && sw.latestCheckpointSummary.trim().length > 0 ? sw.latestCheckpointSummary.trim() : "(No checkpoint summary recorded yet.)"}`,
+      `- Latest Checkpoint Summary: ${trimmedSwSummary.length > 0 ? trimmedSwSummary : "(No checkpoint summary recorded yet.)"}`,
     );
-    if (sw.latestCheckpointNextSteps && sw.latestCheckpointNextSteps.trim().length > 0) {
-      section5Lines.push(`- Next Steps: ${sw.latestCheckpointNextSteps.trim()}`);
+    const trimmedSwNext = sw.latestCheckpointNextSteps?.trim() ?? "";
+    if (trimmedSwNext.length > 0) {
+      section5Lines.push(`- Next Steps: ${trimmedSwNext}`);
     }
   } else {
     section5Lines.push("(No worker was selected when /btw was invoked.)");

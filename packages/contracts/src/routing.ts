@@ -133,13 +133,13 @@ export const ALL_ROUTING_SLOTS: readonly RoutingSlot[] = [
   "explore",
 ] as const;
 
-export const DEFAULT_HIGH_RISK_GLOBS: readonly string[] = [
+export const DEFAULT_HIGH_RISK_GLOBS: readonly string[] = Object.freeze([
   "**/migrations/**",
   "**/*migration*",
   "**/auth/**",
   "**/security/**",
   "**/schema.*",
-] as const;
+] as const);
 
 export const BUILTIN_EXECUTION_PROFILES: Readonly<Record<string, ExecutionProfile>> = {
   "impl-claude-high": {
@@ -257,28 +257,30 @@ export const BUILTIN_EXECUTION_PROFILES: Readonly<Record<string, ExecutionProfil
 };
 
 export function inferModelFamily(engine: EngineId, model?: string | null): ModelFamily {
-  const lower = (model ?? "").toLowerCase();
-  if (
-    lower.includes("claude") ||
-    lower.includes("opus") ||
-    lower.includes("sonnet") ||
-    lower.includes("haiku")
-  ) {
-    return "anthropic";
-  }
-  if (
-    lower.includes("gpt") ||
-    lower.includes("codex") ||
-    lower.includes("o3") ||
-    lower.includes("o4")
-  ) {
-    return "openai";
-  }
-  if (lower.includes("gemini") || lower.includes("agy") || lower.includes("antigravity")) {
-    return "google";
-  }
-  if (lower.includes("grok")) {
-    return "xai";
+  if (model) {
+    const lower = model.toLowerCase();
+    if (
+      lower.includes("claude") ||
+      lower.includes("opus") ||
+      lower.includes("sonnet") ||
+      lower.includes("haiku")
+    ) {
+      return "anthropic";
+    }
+    if (
+      lower.includes("gpt") ||
+      lower.includes("codex") ||
+      lower.includes("o3") ||
+      lower.includes("o4")
+    ) {
+      return "openai";
+    }
+    if (lower.includes("gemini") || lower.includes("agy") || lower.includes("antigravity")) {
+      return "google";
+    }
+    if (lower.includes("grok")) {
+      return "xai";
+    }
   }
   switch (engine) {
     case "claude":
@@ -293,19 +295,19 @@ export function inferModelFamily(engine: EngineId, model?: string | null): Model
 }
 
 export function isAvailabilityErrorKind(errorKind: string | null | undefined): boolean {
-  if (!errorKind) {
-    return false;
+  switch (errorKind) {
+    case "QuotaExceededError":
+    case "AuthExpiredError":
+    case "ProcessCrashedError":
+    case "quota_exceeded":
+    case "rate_limited":
+    case "auth_required":
+    case "process_crashed":
+    case "timeout":
+      return true;
+    default:
+      return false;
   }
-  return (
-    errorKind === "QuotaExceededError" ||
-    errorKind === "AuthExpiredError" ||
-    errorKind === "ProcessCrashedError" ||
-    errorKind === "quota_exceeded" ||
-    errorKind === "rate_limited" ||
-    errorKind === "auth_required" ||
-    errorKind === "process_crashed" ||
-    errorKind === "timeout"
-  );
 }
 
 function getOwnProfile(
@@ -333,14 +335,37 @@ function stablePrioritizeEngine(
   return [...preferred, ...rest];
 }
 
-export function buildPresetPolicy(
+const DEFAULT_POLICY_CACHE = new Map<string, RoutingPolicy>();
+const INTERNAL_FROZEN_POLICIES = new WeakSet<RoutingPolicy>();
+const POLICY_HASH_CACHE = new WeakMap<RoutingPolicy, string>();
+
+const REVIEW_BASE_SLOTS: readonly string[] = Object.freeze([
+  "review-claude-high",
+  "review-codex-xhigh",
+  "review-agy",
+  "review-grok-high",
+]);
+const VISUAL_BASE_SLOTS: readonly string[] = Object.freeze(["visual-agy", "visual-claude-high"]);
+const EXPLORE_BALANCED_SLOTS: readonly string[] = Object.freeze([
+  "explore-grok-fast",
+  "explore-agy",
+  "explore-claude-low",
+  "explore-codex-low",
+]);
+const EXPLORE_QUALITY_SLOTS: readonly string[] = Object.freeze([
+  "explore-grok-fast",
+  "explore-claude-low",
+  "explore-agy",
+  "explore-codex-low",
+]);
+
+function createPresetPolicy(
   preset: RoutingPreset,
   defaultWorkerEngine: EngineId,
-  requireIndependentReview = true,
-  highRiskGlobs: readonly string[] = DEFAULT_HIGH_RISK_GLOBS,
+  requireIndependentReview: boolean,
+  highRiskGlobs: readonly string[],
 ): RoutingPolicy {
   const profiles = BUILTIN_EXECUTION_PROFILES;
-  const reviewBase = ["review-claude-high", "review-codex-xhigh", "review-agy", "review-grok-high"];
 
   let rawSlots: Record<RoutingSlot, readonly string[]>;
   if (preset === "speed") {
@@ -355,9 +380,9 @@ export function buildPresetPolicy(
         defaultWorkerEngine,
         profiles,
       ),
-      visual: ["visual-agy", "visual-claude-high"],
-      review: reviewBase,
-      explore: ["explore-grok-fast", "explore-agy", "explore-claude-low", "explore-codex-low"],
+      visual: VISUAL_BASE_SLOTS,
+      review: REVIEW_BASE_SLOTS,
+      explore: EXPLORE_BALANCED_SLOTS,
     };
   } else if (preset === "quality") {
     rawSlots = {
@@ -371,9 +396,9 @@ export function buildPresetPolicy(
         defaultWorkerEngine,
         profiles,
       ),
-      visual: ["visual-agy", "visual-claude-high"],
-      review: reviewBase,
-      explore: ["explore-grok-fast", "explore-claude-low", "explore-agy", "explore-codex-low"],
+      visual: VISUAL_BASE_SLOTS,
+      review: REVIEW_BASE_SLOTS,
+      explore: EXPLORE_QUALITY_SLOTS,
     };
   } else {
     rawSlots = {
@@ -387,9 +412,9 @@ export function buildPresetPolicy(
         defaultWorkerEngine,
         profiles,
       ),
-      visual: ["visual-agy", "visual-claude-high"],
-      review: reviewBase,
-      explore: ["explore-grok-fast", "explore-agy", "explore-claude-low", "explore-codex-low"],
+      visual: VISUAL_BASE_SLOTS,
+      review: REVIEW_BASE_SLOTS,
+      explore: EXPLORE_BALANCED_SLOTS,
     };
   }
 
@@ -404,16 +429,53 @@ export function buildPresetPolicy(
   };
 }
 
-function fnv1a32Hex(input: string, seed: number): string {
-  let hash = seed >>> 0;
-  for (let i = 0; i < input.length; i += 1) {
-    hash ^= input.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193) >>> 0;
+export function buildPresetPolicy(
+  preset: RoutingPreset,
+  defaultWorkerEngine: EngineId,
+  requireIndependentReview = true,
+  highRiskGlobs: readonly string[] = DEFAULT_HIGH_RISK_GLOBS,
+): RoutingPolicy {
+  if (highRiskGlobs === DEFAULT_HIGH_RISK_GLOBS) {
+    const cacheKey = `${preset}:${defaultWorkerEngine}:${requireIndependentReview ? "1" : "0"}`;
+    const cached = DEFAULT_POLICY_CACHE.get(cacheKey);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const raw = createPresetPolicy(
+      preset,
+      defaultWorkerEngine,
+      requireIndependentReview,
+      highRiskGlobs,
+    );
+    Object.freeze(raw.slots.implement);
+    Object.freeze(raw.slots.implement_hard);
+    Object.freeze(raw.slots);
+    const built = Object.freeze(raw);
+    INTERNAL_FROZEN_POLICIES.add(built);
+    DEFAULT_POLICY_CACHE.set(cacheKey, built);
+    return built;
   }
-  return hash.toString(16).padStart(8, "0");
+  return createPresetPolicy(preset, defaultWorkerEngine, requireIndependentReview, highRiskGlobs);
+}
+
+function dualFnv1a32Hex(input: string, seedA: number, seedB: number): string {
+  let hashA = seedA >>> 0;
+  let hashB = seedB >>> 0;
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    hashA = Math.imul(hashA ^ code, 0x01000193) >>> 0;
+    hashB = Math.imul(hashB ^ code, 0x01000193) >>> 0;
+  }
+  return `${hashA.toString(16).padStart(8, "0")}${hashB.toString(16).padStart(8, "0")}`;
 }
 
 export function computeRoutingPolicyHash(policy: RoutingPolicy): string {
+  if (INTERNAL_FROZEN_POLICIES.has(policy)) {
+    const cached = POLICY_HASH_CACHE.get(policy);
+    if (cached !== undefined) {
+      return cached;
+    }
+  }
   const canonical = JSON.stringify({
     version: policy.version,
     preset: policy.preset,
@@ -422,34 +484,97 @@ export function computeRoutingPolicyHash(policy: RoutingPolicy): string {
     requireIndependentReview: policy.requireIndependentReview,
     highRiskGlobs: policy.highRiskGlobs,
   });
-  return `${fnv1a32Hex(canonical, 0x811c9dc5)}${fnv1a32Hex(canonical, 0x9e3779b9)}`;
+  const hash = dualFnv1a32Hex(canonical, 0x811c9dc5, 0x9e3779b9);
+  if (INTERNAL_FROZEN_POLICIES.has(policy)) {
+    POLICY_HASH_CACHE.set(policy, hash);
+  }
+  return hash;
 }
 
-function globToRegExp(glob: string): RegExp {
-  const normalized = glob.replaceAll("\\", "/").trim();
+interface CompiledGlobEntry {
+  readonly pattern: string;
+  readonly requiredLiteral: string;
+  readonly re: RegExp;
+}
+
+const MAX_GLOB_REGEXP_CACHE_SIZE = 256;
+const GLOB_REGEXP_CACHE = new Map<string, CompiledGlobEntry>();
+const LEADING_DOT_SLASH_RE = /^(?:\.\/)+/;
+
+function isRegexMetaChar(code: number): boolean {
+  // . + ^ $ { } ( ) | [ ] \
+  return (
+    code === 46 ||
+    code === 43 ||
+    code === 94 ||
+    code === 36 ||
+    code === 123 ||
+    code === 125 ||
+    code === 40 ||
+    code === 41 ||
+    code === 124 ||
+    code === 91 ||
+    code === 93 ||
+    code === 92
+  );
+}
+
+/**
+ * Extracts the longest mandatory literal substring from a normalized glob (between `*`/`?`,
+ * stripping leading/trailing `/` that may become optional next to `**`). Used as a fast
+ * `String.prototype.includes` pre-filter before running the compiled `RegExp`.
+ */
+function extractRequiredLiteral(normalized: string): string {
+  let best = "";
+  let segStart = 0;
+  const len = normalized.length;
+  for (let i = 0; i <= len; i += 1) {
+    const code = i < len ? normalized.charCodeAt(i) : -1;
+    if (i === len || code === 42 || code === 63) {
+      let s = segStart;
+      let e = i;
+      while (s < e && normalized.charCodeAt(s) === 47) {
+        s += 1;
+      }
+      while (e > s && normalized.charCodeAt(e - 1) === 47) {
+        e -= 1;
+      }
+      if (e - s > best.length) {
+        best = normalized.slice(s, e);
+      }
+      segStart = i + 1;
+    }
+  }
+  return best;
+}
+
+function compileGlobEntry(glob: string): CompiledGlobEntry {
+  const normalized = (glob.includes("\\") ? glob.replaceAll("\\", "/") : glob).trim();
   let regexStr = "^";
   let i = 0;
-  while (i < normalized.length) {
-    const ch = normalized[i] ?? "";
+  const len = normalized.length;
+  while (i < len) {
+    const code = normalized.charCodeAt(i);
     if (
-      ch === "/" &&
-      normalized[i + 1] === "*" &&
-      normalized[i + 2] === "*" &&
-      i + 3 === normalized.length
+      code === 47 && // '/'
+      i + 3 === len &&
+      normalized.charCodeAt(i + 1) === 42 && // '*'
+      normalized.charCodeAt(i + 2) === 42 // '*'
     ) {
       regexStr += "(?:/.*)?";
       i += 3;
       continue;
     }
-    if (ch === "*") {
-      const next = normalized[i + 1];
-      const afterNext = normalized[i + 2];
-      if (next === "*" && afterNext === "/") {
+    if (code === 42) {
+      // '*'
+      const next = i + 1 < len ? normalized.charCodeAt(i + 1) : -1;
+      const afterNext = i + 2 < len ? normalized.charCodeAt(i + 2) : -1;
+      if (next === 42 && afterNext === 47) {
         regexStr += "(?:.*/)?";
         i += 3;
         continue;
       }
-      if (next === "*") {
+      if (next === 42) {
         regexStr += ".*";
         i += 2;
         continue;
@@ -458,21 +583,43 @@ function globToRegExp(glob: string): RegExp {
       i += 1;
       continue;
     }
-    if (ch === "?") {
+    if (code === 63) {
+      // '?'
       regexStr += "[^/]";
       i += 1;
       continue;
     }
-    if (/[.+^${}()|[\]\\]/.test(ch)) {
-      regexStr += `\\${ch}`;
-    } else {
-      regexStr += ch;
-    }
+    const ch = normalized.charAt(i);
+    regexStr += isRegexMetaChar(code) ? `\\${ch}` : ch;
     i += 1;
   }
   regexStr += "$";
-  return new RegExp(regexStr);
+  return {
+    pattern: glob,
+    requiredLiteral: extractRequiredLiteral(normalized),
+    re: new RegExp(regexStr),
+  };
 }
+
+function getCompiledGlobEntry(glob: string): CompiledGlobEntry {
+  const cached = GLOB_REGEXP_CACHE.get(glob);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const compiled = compileGlobEntry(glob);
+  if (GLOB_REGEXP_CACHE.size >= MAX_GLOB_REGEXP_CACHE_SIZE) {
+    const oldest = GLOB_REGEXP_CACHE.keys().next();
+    if (!oldest.done) {
+      GLOB_REGEXP_CACHE.delete(oldest.value);
+    }
+  }
+  GLOB_REGEXP_CACHE.set(glob, compiled);
+  return compiled;
+}
+
+const DEFAULT_COMPILED_HIGH_RISK_GLOBS: readonly CompiledGlobEntry[] = DEFAULT_HIGH_RISK_GLOBS.map(
+  (pattern) => getCompiledGlobEntry(pattern),
+);
 
 export function findMatchingHighRiskGlob(
   targetPaths: readonly string[] | undefined,
@@ -481,12 +628,33 @@ export function findMatchingHighRiskGlob(
   if (!targetPaths || targetPaths.length === 0 || highRiskGlobs.length === 0) {
     return null;
   }
-  const compiled = highRiskGlobs.map((pattern) => ({ pattern, re: globToRegExp(pattern) }));
+  const isDefault = highRiskGlobs === DEFAULT_HIGH_RISK_GLOBS;
   for (const rawPath of targetPaths) {
-    const normalizedPath = rawPath.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
-    for (const entry of compiled) {
-      if (entry.re.test(normalizedPath)) {
-        return entry.pattern;
+    let normalizedPath = rawPath;
+    if (normalizedPath.includes("\\")) {
+      normalizedPath = normalizedPath.replaceAll("\\", "/");
+    }
+    if (normalizedPath.startsWith("./")) {
+      normalizedPath = normalizedPath.replace(LEADING_DOT_SLASH_RE, "");
+    }
+    if (isDefault) {
+      for (const entry of DEFAULT_COMPILED_HIGH_RISK_GLOBS) {
+        if (
+          (entry.requiredLiteral.length === 0 || normalizedPath.includes(entry.requiredLiteral)) &&
+          entry.re.test(normalizedPath)
+        ) {
+          return entry.pattern;
+        }
+      }
+    } else {
+      for (const pattern of highRiskGlobs) {
+        const entry = getCompiledGlobEntry(pattern);
+        if (
+          (entry.requiredLiteral.length === 0 || normalizedPath.includes(entry.requiredLiteral)) &&
+          entry.re.test(normalizedPath)
+        ) {
+          return pattern;
+        }
       }
     }
   }
@@ -761,6 +929,34 @@ export function resolveWorkerRoute(input: ResolveWorkerRouteInput): ResolveWorke
   };
 }
 
+const EMPTY_MODEL_FAMILIES: ReadonlySet<ModelFamily> = new Set();
+
+const PRESET_BASE_FIRST_ENGINE: Readonly<
+  Record<RoutingPreset, Readonly<Record<RoutingSlot, EngineId>>>
+> = {
+  balanced: {
+    implement: "codex",
+    implement_hard: "claude",
+    visual: "antigravity",
+    review: "claude",
+    explore: "grok",
+  },
+  speed: {
+    implement: "grok",
+    implement_hard: "codex",
+    visual: "antigravity",
+    review: "claude",
+    explore: "grok",
+  },
+  quality: {
+    implement: "claude",
+    implement_hard: "claude",
+    visual: "antigravity",
+    review: "claude",
+    explore: "grok",
+  },
+};
+
 export function previewProjectRoutingSlots(params: {
   readonly preset: RoutingPreset;
   readonly defaultWorkerEngine: EngineId;
@@ -777,31 +973,7 @@ export function previewProjectRoutingSlots(params: {
   const installedEngines = params.installedEngines ?? {};
   const engineCircuits = params.engineCircuits ?? {};
   const nowMs = params.nowMs ?? Date.now();
-  const emptyFamilies = new Set<ModelFamily>();
-
-  const presetBaseFirstEngine: Record<RoutingPreset, Record<RoutingSlot, EngineId>> = {
-    balanced: {
-      implement: "codex",
-      implement_hard: "claude",
-      visual: "antigravity",
-      review: "claude",
-      explore: "grok",
-    },
-    speed: {
-      implement: "grok",
-      implement_hard: "codex",
-      visual: "antigravity",
-      review: "claude",
-      explore: "grok",
-    },
-    quality: {
-      implement: "claude",
-      implement_hard: "claude",
-      visual: "antigravity",
-      review: "claude",
-      explore: "grok",
-    },
-  };
+  const baseFirstEngines = PRESET_BASE_FIRST_ENGINE[params.preset];
 
   return ALL_ROUTING_SLOTS.map((slot) => {
     const filtered = filterCandidates({
@@ -810,7 +982,7 @@ export function previewProjectRoutingSlots(params: {
       installedEngines,
       engineCircuits,
       enforceSeparation: false,
-      authorFamilies: emptyFamilies,
+      authorFamilies: EMPTY_MODEL_FAMILIES,
       nowMs,
     });
     const ordered = [...filtered.closed, ...filtered.halfOpen];
@@ -820,7 +992,7 @@ export function previewProjectRoutingSlots(params: {
       (slot === "implement" || slot === "implement_hard") &&
       resolved !== null &&
       resolved.engine === params.defaultWorkerEngine &&
-      presetBaseFirstEngine[params.preset][slot] !== resolved.engine;
+      baseFirstEngines[slot] !== resolved.engine;
 
     const resolvedIdx = resolved ? policy.slots[slot].indexOf(resolved.id) : -1;
     const priorSkipped =

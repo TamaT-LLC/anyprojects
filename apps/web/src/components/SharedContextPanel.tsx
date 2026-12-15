@@ -18,6 +18,47 @@ import {
   Switch,
   untrack,
 } from "solid-js";
+import {
+  type AppendContextEntryInput,
+  type ArchEditSectionDraftState,
+  type ArchNewSectionDraftState,
+  buildContextEntryDraftKey,
+  type ContextEntryDraftState,
+  EMPTY_ARCH_NEW_SECTION_DRAFT,
+  EMPTY_CONTEXT_ENTRY_DRAFT,
+  type GoalDraftState,
+  isArchEditSectionDraftDirty,
+  isArchNewSectionDraftDirty,
+  isContextEntryDraftDirty,
+  isGoalDraftDirty,
+  type ReplaceContextSectionInput,
+  resolveGoalDraftForProject,
+} from "./shared-context-drafts.js";
+
+export {
+  type AppendContextEntryInput,
+  type ArchEditSectionDraftState,
+  type ArchNewSectionDraftState,
+  buildContextEntryDraftKey,
+  type ContextEntryDraftState,
+  EMPTY_ARCH_NEW_SECTION_DRAFT,
+  EMPTY_CONTEXT_ENTRY_DRAFT,
+  type GoalDraftState,
+  isArchEditSectionDraftDirty,
+  isArchNewSectionDraftDirty,
+  isContextEntryDraftDirty,
+  isGoalDraftDirty,
+  type ReplaceContextSectionInput,
+  resolveGoalDraftForProject,
+  shouldClearArchEditSectionDraftOnAck,
+  shouldClearArchNewSectionDraftOnAck,
+  shouldClearContextEntryDraftOnAck,
+  shouldClearGoalDraftOnAck,
+} from "./shared-context-drafts.js";
+
+const WHITESPACE_RUN_RE = /\s+/g;
+const SLUG_NON_ALNUM_RE = /[^a-z0-9]+/g;
+const SLUG_TRIM_HYPHEN_RE = /^-|-$/g;
 
 export const SHARED_CONTEXT_DOC_NAMES: readonly SharedContextDocName[] = [
   "goal",
@@ -47,7 +88,7 @@ export function searchProjectContext(context: SharedContextState, query: string)
   if (!needle) return [];
   const matches: ContextMatch[] = [];
   function consider(doc: SharedContextDocName, id: string, title: string, body: string) {
-    const text = body.normalize("NFKC").replace(/\s+/g, " ").trim();
+    const text = body.normalize("NFKC").replace(WHITESPACE_RUN_RE, " ").trim();
     const folded = text.toLowerCase();
     // Preserve casing when case conversion keeps the same UTF-16 offsets.
     const line = folded.length === text.length ? text : folded;
@@ -77,9 +118,11 @@ export function getContextEntriesByDoc(
   entries: readonly SharedContextEntry[],
   docName: SharedContextEntryDocName,
 ): readonly SharedContextEntry[] {
-  return [...entries]
-    .filter((entry) => entry.docName === docName)
-    .sort((a, b) => a.createdAt - b.createdAt);
+  const filtered = entries.filter((entry) => entry.docName === docName);
+  if (filtered.length > 1) {
+    filtered.sort((a, b) => a.createdAt - b.createdAt);
+  }
+  return filtered;
 }
 
 export function partitionContextProposals(proposals: readonly SharedContextProposal[]): {
@@ -98,174 +141,6 @@ export function partitionContextProposals(proposals: readonly SharedContextPropo
   pending.sort((a, b) => a.createdAt - b.createdAt);
   resolved.sort((a, b) => b.createdAt - a.createdAt);
   return { pending, resolved };
-}
-
-export interface ReplaceContextSectionInput {
-  readonly docName: "goal" | "architecture";
-  readonly sectionId: string;
-  readonly heading: string;
-  readonly body: string;
-  readonly expectedVersion: number;
-  readonly targetProjectId?: string | undefined;
-  readonly isNewSection?: boolean | undefined;
-}
-
-export interface AppendContextEntryInput {
-  readonly docName: SharedContextEntryDocName;
-  readonly title: string;
-  readonly body: string;
-  readonly targetProjectId?: string | undefined;
-}
-
-export interface GoalDraftState {
-  readonly editing: boolean;
-  readonly heading: string;
-  readonly body: string;
-}
-
-export interface ArchNewSectionDraftState {
-  readonly open: boolean;
-  readonly sectionId: string;
-  readonly heading: string;
-  readonly body: string;
-}
-
-export interface ArchEditSectionDraftState {
-  readonly sectionId: string;
-  readonly heading: string;
-  readonly body: string;
-}
-
-export interface ContextEntryDraftState {
-  readonly title: string;
-  readonly body: string;
-}
-
-export const EMPTY_ARCH_NEW_SECTION_DRAFT: ArchNewSectionDraftState = {
-  open: false,
-  sectionId: "",
-  heading: "",
-  body: "",
-};
-
-export const EMPTY_CONTEXT_ENTRY_DRAFT: ContextEntryDraftState = {
-  title: "",
-  body: "",
-};
-
-export function buildContextEntryDraftKey(
-  projectId: string,
-  docName: SharedContextEntryDocName,
-): string {
-  return `${projectId}:${docName}`;
-}
-
-export function resolveGoalDraftForProject(
-  draft: GoalDraftState | undefined,
-  goalSections: readonly SharedContextSection[] | undefined,
-): GoalDraftState {
-  if (draft) {
-    return draft;
-  }
-  const primary = goalSections?.[0];
-  return {
-    editing: false,
-    heading: primary?.heading ?? "Project Goal",
-    body: primary?.body ?? "",
-  };
-}
-
-export function shouldClearGoalDraftOnAck(
-  current: GoalDraftState | undefined,
-  submitted: { readonly heading: string; readonly body: string },
-): boolean {
-  if (!current) {
-    return false;
-  }
-  return current.heading === submitted.heading && current.body === submitted.body;
-}
-
-export function shouldClearArchNewSectionDraftOnAck(
-  current: ArchNewSectionDraftState | undefined,
-  submitted: { readonly sectionId: string; readonly heading: string; readonly body: string },
-): boolean {
-  if (!current) {
-    return false;
-  }
-  return (
-    current.sectionId === submitted.sectionId &&
-    current.heading === submitted.heading &&
-    current.body === submitted.body
-  );
-}
-
-export function shouldClearArchEditSectionDraftOnAck(
-  current: ArchEditSectionDraftState | undefined,
-  submitted: { readonly sectionId: string; readonly heading: string; readonly body: string },
-): boolean {
-  if (!current) {
-    return false;
-  }
-  return (
-    current.sectionId === submitted.sectionId &&
-    current.heading === submitted.heading &&
-    current.body === submitted.body
-  );
-}
-
-export function shouldClearContextEntryDraftOnAck(
-  current: ContextEntryDraftState | undefined,
-  submitted: ContextEntryDraftState,
-): boolean {
-  if (!current) {
-    return false;
-  }
-  return current.title === submitted.title && current.body === submitted.body;
-}
-
-export function isGoalDraftDirty(
-  draft: GoalDraftState | undefined,
-  canonicalSections: readonly SharedContextSection[] | undefined,
-): boolean {
-  if (!draft) {
-    return false;
-  }
-  const primary = canonicalSections?.[0];
-  const canonicalHeading = primary?.heading ?? "Project Goal";
-  const canonicalBody = primary?.body ?? "";
-  return draft.heading !== canonicalHeading || draft.body !== canonicalBody;
-}
-
-export function isArchNewSectionDraftDirty(draft: ArchNewSectionDraftState | undefined): boolean {
-  if (!draft) {
-    return false;
-  }
-  return (
-    draft.heading.trim().length > 0 ||
-    draft.sectionId.trim().length > 0 ||
-    draft.body.trim().length > 0
-  );
-}
-
-export function isArchEditSectionDraftDirty(
-  draft: ArchEditSectionDraftState | undefined,
-  canonicalSections: readonly SharedContextSection[] | undefined,
-): boolean {
-  if (!draft) {
-    return false;
-  }
-  const orig = canonicalSections?.find((s) => s.sectionId === draft.sectionId);
-  if (!orig) {
-    return draft.heading.trim().length > 0 || draft.body.trim().length > 0;
-  }
-  return draft.heading !== orig.heading || draft.body !== orig.body;
-}
-
-export function isContextEntryDraftDirty(draft: ContextEntryDraftState | undefined): boolean {
-  if (!draft) {
-    return false;
-  }
-  return draft.title.trim().length > 0 || draft.body.trim().length > 0;
 }
 
 export interface SharedContextPanelProps {
@@ -317,8 +192,8 @@ export interface SharedContextPanelProps {
 function slugifySectionId(heading: string): string {
   const slug = heading
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-|-$/g, "")
+    .replace(SLUG_NON_ALNUM_RE, "-")
+    .replace(SLUG_TRIM_HYPHEN_RE, "")
     .slice(0, 32);
   return slug.length > 0 ? slug : "section";
 }

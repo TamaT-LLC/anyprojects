@@ -6,16 +6,33 @@ import type {
   SystemPromptMode,
 } from "@anyprojects/contracts";
 
+const EMPTY_RECORD: Readonly<Record<string, unknown>> = Object.freeze({});
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
-  return isRecord(value) ? value : {};
+  return isRecord(value) ? value : (EMPTY_RECORD as Record<string, unknown>);
 }
 
 function hasKey(obj: Record<string, unknown>, key: string): boolean {
-  return Object.hasOwn(obj, key) && obj[key] !== undefined && obj[key] !== false;
+  return obj[key] !== undefined && obj[key] !== false && Object.hasOwn(obj, key);
+}
+
+function mergeCamelOverSnake(snakeVal: unknown, camelVal: unknown): Record<string, unknown> {
+  const snakeIsRec = isRecord(snakeVal);
+  const camelIsRec = isRecord(camelVal);
+  if (camelIsRec && !snakeIsRec) {
+    return camelVal;
+  }
+  if (snakeIsRec && !camelIsRec) {
+    return snakeVal;
+  }
+  if (snakeIsRec && camelIsRec) {
+    return { ...snakeVal, ...camelVal };
+  }
+  return EMPTY_RECORD as Record<string, unknown>;
 }
 
 export function deriveEngineCaps(engine: EngineId, initResultRaw: unknown): EngineCaps {
@@ -28,14 +45,11 @@ export function deriveEngineCaps(engine: EngineId, initResultRaw: unknown): Engi
   const agentCaps = asRecord(result["agentCapabilities"]);
   const agentMeta = asRecord(agentCaps["_meta"]);
 
-  const sessionCaps = {
-    ...asRecord(agentCaps["session_capabilities"]),
-    ...asRecord(agentCaps["sessionCapabilities"]),
-  };
-  const mcpCaps = {
-    ...asRecord(agentCaps["mcp_capabilities"]),
-    ...asRecord(agentCaps["mcpCapabilities"]),
-  };
+  const sessionCaps = mergeCamelOverSnake(
+    agentCaps["session_capabilities"],
+    agentCaps["sessionCapabilities"],
+  );
+  const mcpCaps = mergeCamelOverSnake(agentCaps["mcp_capabilities"], agentCaps["mcpCapabilities"]);
 
   const agentName = typeof agentInfo["name"] === "string" ? agentInfo["name"] : engine;
   const agentVersion =

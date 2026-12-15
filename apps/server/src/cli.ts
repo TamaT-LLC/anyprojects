@@ -6,10 +6,12 @@ function parseArgs(argv: readonly string[]): {
   readonly port?: number;
   readonly host?: string;
   readonly dataDir?: string;
+  readonly scanThreadMarkersOnStartup?: boolean;
 } {
   let port: number | undefined;
   let host: string | undefined;
   let dataDir: string | undefined;
+  let scanThreadMarkersOnStartup: boolean | undefined;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -26,6 +28,8 @@ function parseArgs(argv: readonly string[]): {
     } else if (arg === "--data-dir" && next) {
       dataDir = next;
       i += 1;
+    } else if (arg === "--no-scan-thread-markers") {
+      scanThreadMarkersOnStartup = false;
     }
   }
 
@@ -33,6 +37,7 @@ function parseArgs(argv: readonly string[]): {
     ...(port !== undefined ? { port } : {}),
     ...(host !== undefined ? { host } : {}),
     ...(dataDir !== undefined ? { dataDir } : {}),
+    ...(scanThreadMarkersOnStartup !== undefined ? { scanThreadMarkersOnStartup } : {}),
   };
 }
 
@@ -56,6 +61,9 @@ async function main(): Promise<void> {
         : process.env["ANYPROJECTS_DATA_DIR"] !== undefined
           ? { dataDir: process.env["ANYPROJECTS_DATA_DIR"] }
           : {}),
+      ...(args.scanThreadMarkersOnStartup !== undefined
+        ? { scanThreadMarkersOnStartup: args.scanThreadMarkersOnStartup }
+        : {}),
     });
     clearInterval(startupKeepAlive);
 

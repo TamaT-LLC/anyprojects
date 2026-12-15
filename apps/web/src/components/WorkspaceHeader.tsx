@@ -12,8 +12,8 @@ import {
   Target,
 } from "lucide";
 import { batch, createSignal, For, onCleanup, Show } from "solid-js";
+import { chatMoveBlockedReason } from "./chat-move.js";
 import { Icon } from "./Icon.js";
-import { chatMoveBlockedReason } from "./MoveChatDialog.js";
 import type { RightPaneTab } from "./RightInspector.js";
 
 export function createWorkspacePanels() {
@@ -105,6 +105,8 @@ const shortcuts = [
   { id: "context", label: "Context", icon: BookOpen },
   { id: "diff", label: "Changes", icon: GitPullRequest },
 ] as const;
+
+const NO_DIFF_SHORTCUTS = [shortcuts[0], shortcuts[1]] as const;
 
 export function WorkspaceHeader(props: {
   canEdit: boolean;
@@ -217,9 +219,7 @@ export function WorkspaceHeader(props: {
           </button>
         </Show>
         <Show when={props.projectName}>
-          <For
-            each={shortcuts.filter((item) => (!props.arenaTitle && !chat()) || item.id !== "diff")}
-          >
+          <For each={!props.arenaTitle && !chat() ? shortcuts : NO_DIFF_SHORTCUTS}>
             {(tool) => (
               <button
                 type="button"

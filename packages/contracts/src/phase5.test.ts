@@ -15,7 +15,7 @@ import {
   resolvePermissionNotificationKind,
   utf8ByteLength,
 } from "./daemon.js";
-import { isUntrustedPermission } from "./domain.js";
+import { chatTitle, isUntrustedPermission } from "./domain.js";
 import {
   deriveDeviceTokenPrefix,
   isClientFrameAllowedForAuthContext,
@@ -27,6 +27,12 @@ import {
   REMOTE_COMMAND_ACCESS,
   type RemoteAuthContext,
 } from "./remote.js";
+import {
+  buildPresetPolicy,
+  computeRoutingPolicyHash,
+  DEFAULT_HIGH_RISK_GLOBS,
+  findMatchingHighRiskGlob,
+} from "./routing.js";
 import {
   ALL_SUBSCRIPTION_SOURCES,
   isSubscriptionSource,
@@ -78,21 +84,25 @@ describe("resolveSubscriptionTrustLevel", () => {
 });
 
 describe("isValidCronExpression", () => {
-  it("accepts standard 5-field expressions", () => {
+  it("accepts standard 5-field expressions including ECMAScript Unicode whitespace parity", () => {
     for (const expr of [
       "* * * * *",
       "*/15 * * * *",
       "0 9 * * 1-5",
       "0,30 8-18/2 1 1,6 0",
       "5 4 * * 7",
+      "0\u00a09\u00a0*\u00a0*\u00a01",
+      "\ufeff\u3000 0\t9\u2003*\u2028*\u205f1 \u00a0",
+      " \f\v0\r\n9\u1680*\u202f*\u200a1\u2029",
     ]) {
-      expect(isValidCronExpression(expr)).toBe(true);
+      expect(isValidCronExpression(expr), JSON.stringify(expr)).toBe(true);
     }
   });
 
   it("rejects malformed or out-of-range expressions", () => {
     for (const expr of [
       "",
+      "  \u00a0\u3000\ufeff ",
       "* * * *",
       "* * * * * *",
       "60 * * * *",
@@ -104,8 +114,9 @@ describe("isValidCronExpression", () => {
       "5-1 * * * *",
       "@daily",
       "a * * * *",
+      "0\u200b9 * * 1",
     ]) {
-      expect(isValidCronExpression(expr)).toBe(false);
+      expect(isValidCronExpression(expr), JSON.stringify(expr)).toBe(false);
     }
   });
 });
@@ -379,5 +390,79 @@ describe("resolveDaemonSocketPath", () => {
         fallbackRootDir: tooLongFallback,
       }),
     ).toThrow(/exceeds 103 UTF-8 bytes/);
+  });
+});
+
+describe("routing policy cache and glob matching edge cases", () => {
+  it("matches default and custom high-risk globs accurately with literal prefiltering", () => {
+    expect(findMatchingHighRiskGlob(["src/auth"], DEFAULT_HIGH_RISK_GLOBS)).toBe("**/auth/**");
+    expect(findMatchingHighRiskGlob(["src/auth/login.ts"], DEFAULT_HIGH_RISK_GLOBS)).toBe(
+      "**/auth/**",
+    );
+    expect(findMatchingHighRiskGlob(["src/authentication.ts"], DEFAULT_HIGH_RISK_GLOBS)).toBeNull();
+    expect(findMatchingHighRiskGlob(["./db\\migrations\\01.sql"], DEFAULT_HIGH_RISK_GLOBS)).toBe(
+      "**/migrations/**",
+    );
+    expect(findMatchingHighRiskGlob(["apps/a/b.ts"], ["**/*"])).toBe("**/*");
+    expect(findMatchingHighRiskGlob(["a/x/c"], ["a/?/c"])).toBe("a/?/c");
+    expect(findMatchingHighRiskGlob(["a/xy/c"], ["a/?/c"])).toBeNull();
+  });
+
+  it("produces identical routing policy hashes for cached default and custom-glob policies", () => {
+    const cached = buildPresetPolicy("balanced", "codex", true);
+    const uncached = buildPresetPolicy("balanced", "codex", true, [...DEFAULT_HIGH_RISK_GLOBS]);
+    expect(Object.isFrozen(DEFAULT_HIGH_RISK_GLOBS)).toBe(true);
+    expect(Object.isFrozen(cached)).toBe(true);
+    expect(Object.isFrozen(cached.slots)).toBe(true);
+    expect(computeRoutingPolicyHash(cached)).toBe(computeRoutingPolicyHash(uncached));
+    expect(computeRoutingPolicyHash(cached)).toMatch(/^[0-9a-f]{16}$/);
+
+    // Caller-created shallowly frozen policy with mutable nested arrays must never serve a stale hash.
+    const mutableGlobs = ["**/auth/**"];
+    const shallowFrozen = Object.freeze({
+      ...uncached,
+      highRiskGlobs: mutableGlobs,
+    });
+    const hashBefore = computeRoutingPolicyHash(shallowFrozen);
+    mutableGlobs.push("**/billing/**");
+    const hashAfter = computeRoutingPolicyHash(shallowFrozen);
+    expect(hashAfter).not.toBe(hashBefore);
+  });
+});
+
+describe("chatTitle streaming scanner parity", () => {
+  function referenceChatTitle(text: string): string {
+    const first = text.trim().split(/\r?\n/, 1)[0]?.trim().replace(/\s+/g, " ") ?? "";
+    const chars = Array.from(first);
+    return chars.length > 56 ? `${chars.slice(0, 55).join("")}…` : first || "New chat";
+  }
+
+  it("matches the reference implementation across whitespace, CRLF, lone CR, surrogate pairs, boundary lengths, and large inputs", () => {
+    const cases = [
+      "",
+      "   \t\r\n\u3000\u00a0\ufeff  ",
+      "  \n\t  second line becomes first\nthird line",
+      "hello   world\t\u3000again\nignored",
+      "line1\r\nline2",
+      "line1\rstill-same-line\r\nline2",
+      "hello\r\r\nworld",
+      "a".repeat(55),
+      "a".repeat(56),
+      "a".repeat(57),
+      `${"a".repeat(55)} b`,
+      `${"a".repeat(54)} a b`,
+      `${"a".repeat(55)}   \nnext`,
+      `${"a".repeat(56)}   \nnext`,
+      `${"a".repeat(54)}🚀`,
+      `${"a".repeat(55)}🚀`,
+      `${"a".repeat(55)}🚀x`,
+      `${"🚀".repeat(56)}`,
+      `${"🚀".repeat(57)}`,
+      `  \u2003\u2028Hello\u00a0\u202fworld\u205f!  `,
+      `   Fix crash in parser: ${"x".repeat(200_000)}\nsecond line`,
+    ];
+    for (const input of cases) {
+      expect(chatTitle(input), JSON.stringify(input.slice(0, 80))).toBe(referenceChatTitle(input));
+    }
   });
 });

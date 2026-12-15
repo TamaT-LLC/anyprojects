@@ -589,6 +589,18 @@ describe("Astra UX polish regression guards", () => {
     expect(sanitized.entryDraftsByKey).toEqual({
       "proj-ok:decisions": { title: "Valid", body: "Body" },
     });
+
+    // __proto__ keys in persisted JSON must remain own properties without mutating prototypes
+    backing.set(
+      "anyprojects.ui.session.v1",
+      '{"chatOptions":{"__proto__":{"engine":"codex","model":"gpt-5.4","effort":"high"}},"draftsByThread":{"__proto__":"draft"}}',
+    );
+    const protoSafe = loadPersistedUiSession(fakeStorage);
+    expect(Object.getPrototypeOf(protoSafe.chatOptions)).toBe(Object.prototype);
+    expect(Object.hasOwn(protoSafe.chatOptions ?? {}, "__proto__")).toBe(true);
+    expect((protoSafe.chatOptions as Record<string, unknown>)["engine"]).toBeUndefined();
+    expect(Object.getPrototypeOf(protoSafe.draftsByThread)).toBe(Object.prototype);
+    expect(Object.hasOwn(protoSafe.draftsByThread ?? {}, "__proto__")).toBe(true);
   });
 
   it("aligns unsaved dot dirtiness across Goal, Architecture, Entries, and PR and validates live slash args", () => {

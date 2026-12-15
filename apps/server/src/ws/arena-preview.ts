@@ -43,6 +43,12 @@ const CONTENT_TYPES = new Map(
 const MAX_BYTES = 12 * 1024 * 1024;
 const MAX_HTML_BYTES = 2 * 1024 * 1024;
 const MAX_SESSIONS = 12;
+const DISALLOWED_PATH_CHARS_RE = /[\\?#:]/;
+const UNBUILT_SOURCE_SCRIPT_RE =
+  /<script\b[^>]*\bsrc\s*=\s*["']?(?:\.?\/?src\/|[^"'\s>]*\.(?:tsx?|jsx|vue|svelte)\b)/i;
+const ROOT_ASSET_ALLOWED_RE =
+  /^(?:(?:assets|static|css|js|images|fonts|media)\/|(?:styles?|main|index|app|script|preview)\.(?:css|m?js)$|[^/]+\.(?:png|webp|gif|ico|jpe?g|avif|svg)$)/i;
+const DOCTYPE_PREFIX_RE = /^(\s*(?:<!doctype\s+[^>]*>)?)/i;
 let listening = 0;
 
 interface Candidate {
@@ -89,12 +95,21 @@ interface Site {
   readonly modifiedAt: number;
 }
 
+function hasControlChar(path: string): boolean {
+  for (let i = 0; i < path.length; i += 1) {
+    if (path.charCodeAt(i) < 32) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function allowedPath(path: string): boolean {
   return (
     path.length > 0 &&
     path.length <= 1024 &&
-    !/[\\?#:]/.test(path) &&
-    !Array.from(path).some((char) => char.charCodeAt(0) < 32) &&
+    !DISALLOWED_PATH_CHARS_RE.test(path) &&
+    !hasControlChar(path) &&
     !path
       .split("/")
       .some(
@@ -105,7 +120,7 @@ function allowedPath(path: string): boolean {
   );
 }
 
-async function readArtifact(root: string, path: string) {
+async function openVerifiedArtifact(root: string, path: string) {
   if (!allowedPath(path)) return null;
   const absolute = join(root, path);
   // The root is already canonical. Check the path on both sides of open, including
@@ -115,6 +130,7 @@ async function readArtifact(root: string, path: string) {
     absolute,
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
   );
+  let keepOpen = false;
   try {
     const stat = await handle.stat();
     const max = path.endsWith(".html") ? MAX_HTML_BYTES : MAX_BYTES;
@@ -124,8 +140,23 @@ async function readArtifact(root: string, path: string) {
       current.dev !== stat.dev ||
       current.ino !== stat.ino ||
       (await realpath(absolute)) !== absolute
-    )
+    ) {
       return null;
+    }
+    keepOpen = true;
+    return { handle, stat };
+  } finally {
+    if (!keepOpen) {
+      await handle.close();
+    }
+  }
+}
+
+async function readArtifact(root: string, path: string) {
+  const opened = await openVerifiedArtifact(root, path);
+  if (!opened) return null;
+  const { handle, stat } = opened;
+  try {
     const body = Buffer.alloc(stat.size);
     let offset = 0;
     while (offset < body.length) {
@@ -137,6 +168,14 @@ async function readArtifact(root: string, path: string) {
   } finally {
     await handle.close();
   }
+}
+
+async function statArtifact(root: string, path: string) {
+  const opened = await openVerifiedArtifact(root, path);
+  if (!opened) return null;
+  const { handle, stat } = opened;
+  await handle.close();
+  return { modifiedAt: stat.mtimeMs };
 }
 
 type Unavailable = Extract<ArenaPreviewResult, { kind: "unavailable" }>;
@@ -158,18 +197,13 @@ async function discover({ threadId, worktreePath }: Candidate): Promise<Site | U
     let reason: Unavailable["reason"] = "missing";
     for (const entry of ENTRY_POINTS) {
       try {
+        const kind = entry.endsWith(".html") ? "site" : "image";
         const artifact = await readArtifact(root, entry);
         if (!artifact) {
           reason = "unreadable";
           continue;
         }
-        const kind = entry.endsWith(".html") ? "site" : "image";
-        if (
-          kind === "site" &&
-          /<script\b[^>]*\bsrc\s*=\s*["']?(?:\.?\/?src\/|[^"'\s>]*\.(?:tsx?|jsx|vue|svelte)\b)/i.test(
-            artifact.body.toString("utf8"),
-          )
-        ) {
+        if (kind === "site" && UNBUILT_SOURCE_SCRIPT_RE.test(artifact.body.toString("utf8"))) {
           reason = "build";
           continue;
         }
@@ -230,13 +264,7 @@ function resolveAsset(site: Site, url: string): string | null {
   if (site.kind === "image" || !allowedPath(path)) return null;
   const dir = dirname(site.entry);
   // A root-level preview is not a license to traverse repository source.
-  if (
-    dir === "." &&
-    !/^(?:(?:assets|static|css|js|images|fonts|media)\/|(?:styles?|main|index|app|script|preview)\.(?:css|m?js)$|[^/]+\.(?:png|webp|gif|ico|jpe?g|avif|svg)$)/i.test(
-      path,
-    )
-  )
-    return null;
+  if (dir === "." && !ROOT_ASSET_ALLOWED_RE.test(path)) return null;
   return join(dir, path);
 }
 
@@ -247,8 +275,14 @@ function fail(res: ServerResponse, status = 404): void {
 
 async function respond(req: IncomingMessage, res: ServerResponse, site: Site, host: string) {
   const path = resolveAsset(site, req.url ?? "");
-  const artifact = path && (await readArtifact(site.root, path));
-  if (!path || !artifact) return fail(res);
+  if (!path) return fail(res);
+  const isHead = req.method === "HEAD";
+  const body = isHead
+    ? (await statArtifact(site.root, path))
+      ? null
+      : undefined
+    : (await readArtifact(site.root, path))?.body;
+  if (body === undefined) return fail(res);
   const origin = `http://${host}`;
   const type = CONTENT_TYPES.get(extname(path).toLowerCase()) ?? "application/octet-stream";
   const policy = [
@@ -272,12 +306,12 @@ async function respond(req: IncomingMessage, res: ServerResponse, site: Site, ho
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
   });
-  if (req.method === "HEAD") return res.end();
+  if (body === null) return res.end();
   if (type.startsWith("text/html")) {
-    const html = artifact.body.toString("utf8");
-    res.end(html.replace(/^(\s*(?:<!doctype\s+[^>]*>)?)/i, (_, prefix: string) => prefix + BRIDGE));
+    const html = body.toString("utf8");
+    res.end(html.replace(DOCTYPE_PREFIX_RE, (_, prefix: string) => prefix + BRIDGE));
   } else {
-    res.end(artifact.body);
+    res.end(body);
   }
 }
 

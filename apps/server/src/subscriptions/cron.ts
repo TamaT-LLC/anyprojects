@@ -57,8 +57,21 @@ const FIELD_SPECS: readonly [FieldSpec, FieldSpec, FieldSpec, FieldSpec, FieldSp
 const ATOM_PATTERN = /^(\*|(\d+)(?:-(\d+))?)(?:\/(\d+))?$/;
 const MINUTE_MS = 60_000;
 const MINUTES_PER_HOUR = 60;
+const MINUTES_PER_DAY = 24 * MINUTES_PER_HOUR;
 const MAX_SEARCH_DAYS = 366;
 const SUNDAY_ALIAS = 7;
+const MAX_FORMATTER_CACHE_SIZE = 512;
+/**
+ * Safe wall-clock hour ceiling for multi-hour day skipping.
+ * Leaving a 3-hour buffer before midnight guarantees that even a +2h DST spring-forward
+ * never overshoots 00:00 of the next day.
+ */
+const SAFE_DAY_SKIP_TARGET_HOUR = 21;
+/**
+ * Safe day-of-month ceiling for multi-day month skipping (every calendar month has >= 28 days,
+ * leaving >= 2 full days of margin against any timezone/DST shift).
+ */
+const SAFE_MONTH_SKIP_TARGET_DAY = 26;
 
 function parseAtom(atom: string, spec: FieldSpec, into: Set<number>): void {
   const match = ATOM_PATTERN.exec(atom);
@@ -170,6 +183,12 @@ function getFormatter(timeZone: string): Intl.DateTimeFormat {
     minute: "numeric",
     weekday: "short",
   });
+  if (formatterCache.size >= MAX_FORMATTER_CACHE_SIZE) {
+    const oldestKey = formatterCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      formatterCache.delete(oldestKey);
+    }
+  }
   formatterCache.set(timeZone, formatter);
   return formatter;
 }
@@ -203,18 +222,41 @@ export function getZonedMinuteParts(epochMs: number, timeZone?: string | null): 
       dayOfWeek: date.getDay(),
     };
   }
-  const values = new Map<string, string>();
-  for (const part of getFormatter(timeZone).formatToParts(new Date(epochMs))) {
-    values.set(part.type, part.value);
+  let year = 0;
+  let month = 0;
+  let dayOfMonth = 0;
+  let hour = 0;
+  let minute = 0;
+  let dayOfWeek = 0;
+  for (const part of getFormatter(timeZone).formatToParts(epochMs)) {
+    switch (part.type) {
+      case "year":
+        year = Number(part.value);
+        break;
+      case "month":
+        month = Number(part.value);
+        break;
+      case "day":
+        dayOfMonth = Number(part.value);
+        break;
+      case "hour":
+        hour = Number(part.value);
+        break;
+      case "minute":
+        minute = Number(part.value);
+        break;
+      case "weekday":
+        dayOfWeek = WEEKDAY_INDEX[part.value] ?? 0;
+        break;
+    }
   }
-  const hour = Number(values.get("hour"));
   return {
-    year: Number(values.get("year")),
-    month: Number(values.get("month")),
-    dayOfMonth: Number(values.get("day")),
+    year,
+    month,
+    dayOfMonth,
     hour: hour === 24 ? 0 : hour,
-    minute: Number(values.get("minute")),
-    dayOfWeek: WEEKDAY_INDEX[values.get("weekday") ?? ""] ?? 0,
+    minute,
+    dayOfWeek,
   };
 }
 
@@ -249,14 +291,41 @@ export function nextCronOccurrence(
   timeZone?: string | null,
 ): number | null {
   let cursor = (Math.floor(afterMs / MINUTE_MS) + 1) * MINUTE_MS;
-  const limit = cursor + MAX_SEARCH_DAYS * 24 * MINUTES_PER_HOUR * MINUTE_MS;
+  const limit = cursor + MAX_SEARCH_DAYS * MINUTES_PER_DAY * MINUTE_MS;
   while (cursor <= limit) {
     const parts = getZonedMinuteParts(cursor, timeZone);
-    const hourMatches =
-      parsed.months.has(parts.month) &&
-      parsed.hours.has(parts.hour) &&
-      cronDayMatches(parsed, parts);
-    const skip = hourMatches ? minutesUntilNextAllowedMinute(parsed, parts.minute) : null;
+    const monthMatches = parsed.months.has(parts.month);
+    if (!monthMatches) {
+      if (parts.dayOfMonth < SAFE_MONTH_SKIP_TARGET_DAY) {
+        const skipMinutes =
+          (SAFE_MONTH_SKIP_TARGET_DAY - parts.dayOfMonth) * MINUTES_PER_DAY -
+          parts.hour * MINUTES_PER_HOUR -
+          parts.minute;
+        cursor += skipMinutes * MINUTE_MS;
+        continue;
+      }
+      if (parts.hour < SAFE_DAY_SKIP_TARGET_HOUR) {
+        const skipMinutes =
+          (SAFE_DAY_SKIP_TARGET_HOUR - parts.hour) * MINUTES_PER_HOUR - parts.minute;
+        cursor += skipMinutes * MINUTE_MS;
+        continue;
+      }
+      cursor += (MINUTES_PER_HOUR - parts.minute) * MINUTE_MS;
+      continue;
+    }
+    if (!cronDayMatches(parsed, parts)) {
+      if (parts.hour < SAFE_DAY_SKIP_TARGET_HOUR) {
+        const skipMinutes =
+          (SAFE_DAY_SKIP_TARGET_HOUR - parts.hour) * MINUTES_PER_HOUR - parts.minute;
+        cursor += skipMinutes * MINUTE_MS;
+        continue;
+      }
+      cursor += (MINUTES_PER_HOUR - parts.minute) * MINUTE_MS;
+      continue;
+    }
+    const skip = parsed.hours.has(parts.hour)
+      ? minutesUntilNextAllowedMinute(parsed, parts.minute)
+      : null;
     if (skip === 0) {
       return cursor;
     }

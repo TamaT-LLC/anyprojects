@@ -16,13 +16,24 @@ export interface EngineSpawnSpec {
 }
 
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const RESOLVED_BIN_CACHE = new Map<string, string>();
+const EMPTY_ARGS: readonly string[] = Object.freeze([]);
+const DEFAULT_ANTIGRAVITY_ARGS: readonly string[] = Object.freeze([
+  "acp",
+  "--stdio",
+  "--process-per-session",
+]);
+const DEFAULT_GROK_ARGS: readonly string[] = Object.freeze(["agent", "--no-leader", "stdio"]);
 
 function resolveLocalOrPathBin(binName: string): string {
-  const localBin = resolve(PACKAGE_ROOT, "node_modules", ".bin", binName);
-  if (existsSync(localBin)) {
-    return localBin;
+  const cached = RESOLVED_BIN_CACHE.get(binName);
+  if (cached !== undefined) {
+    return cached;
   }
-  return binName;
+  const localBin = resolve(PACKAGE_ROOT, "node_modules", ".bin", binName);
+  const resolved = existsSync(localBin) ? localBin : binName;
+  RESOLVED_BIN_CACHE.set(binName, resolved);
+  return resolved;
 }
 
 function normalizeNonEmpty(value: string | undefined): string | undefined {
@@ -42,22 +53,27 @@ export function buildEngineSpawnSpec(
       return {
         engine: "claude",
         command: resolveLocalOrPathBin("claude-agent-acp"),
-        args: [],
+        args: EMPTY_ARGS,
       };
     case "codex":
       return {
         engine: "codex",
         command: resolveLocalOrPathBin("codex-acp"),
-        args: [],
+        args: EMPTY_ARGS,
       };
     case "antigravity": {
+      if (!options?.additionalDirs || options.additionalDirs.length === 0) {
+        return {
+          engine: "antigravity",
+          command: "agy",
+          args: DEFAULT_ANTIGRAVITY_ARGS,
+        };
+      }
       const args: string[] = ["acp", "--stdio", "--process-per-session"];
-      if (options?.additionalDirs) {
-        for (const rawDir of options.additionalDirs) {
-          const dir = normalizeNonEmpty(rawDir);
-          if (dir) {
-            args.push("--add-dir", dir);
-          }
+      for (const rawDir of options.additionalDirs) {
+        const dir = normalizeNonEmpty(rawDir);
+        if (dir) {
+          args.push("--add-dir", dir);
         }
       }
       return {
@@ -69,12 +85,19 @@ export function buildEngineSpawnSpec(
     case "grok": {
       // Verified live CLI order: `grok agent --no-leader [-m <model>] [--reasoning-effort <effort>] stdio`.
       // Flags MUST appear before the `stdio` subcommand.
-      const args: string[] = ["agent", "--no-leader"];
       const model = normalizeNonEmpty(options?.model);
+      const effort = normalizeNonEmpty(options?.effort);
+      if (!model && !effort) {
+        return {
+          engine: "grok",
+          command: "grok",
+          args: DEFAULT_GROK_ARGS,
+        };
+      }
+      const args: string[] = ["agent", "--no-leader"];
       if (model) {
         args.push("-m", model);
       }
-      const effort = normalizeNonEmpty(options?.effort);
       if (effort) {
         args.push("--reasoning-effort", effort);
       }

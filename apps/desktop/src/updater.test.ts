@@ -207,6 +207,8 @@ describe("DrainSafeUpdateCoordinator", () => {
     expect(result.outcome).toBe("completed");
     expect(Date.now() - started).toBeLessThan(5_000);
     expect(closed).toBe(true);
+    // Only the post-restart health verification should poll getStatus; the push wake avoids an extra poll.
+    expect(daemon.calls.filter((call) => call === "status")).toHaveLength(1);
     expect(coordinator.busy).toBe(false);
   });
 
@@ -347,6 +349,169 @@ describe("DrainSafeUpdateCoordinator", () => {
     const first = scenario.coordinator.runUpdate("2.0.0");
     await expect(scenario.coordinator.runUpdate("2.0.0")).rejects.toThrow(/already in progress/);
     await first;
+  });
+
+  it("does not falsely drain_timeout when a stale status push arrives during a ready getStatus poll past deadline", async () => {
+    let clock = 1_000;
+    const scenario = createScenario();
+    const { daemon } = scenario;
+    let pushStatus: ((status: DaemonStatusSnapshot) => void) | null = null;
+    let statusPollCount = 0;
+
+    const control: DrainControl = {
+      async getStatus() {
+        statusPollCount += 1;
+        if (statusPollCount === 1) {
+          // Simulate a stale push arriving on the subscription socket while getStatus() is in flight
+          // and the clock advancing past the drain deadline before getStatus() resolves as ready.
+          const stalePush = makeStatus({
+            phase: "draining",
+            activeTurnCount: 1,
+            version: daemon.version,
+          });
+          daemon.activeTurnCount = 0;
+          const freshPoll = daemon.snapshot();
+          pushStatus?.(stalePush);
+          clock += 100;
+          return freshPoll;
+        }
+        return daemon.getStatus();
+      },
+      beginDrain: (params) => daemon.beginDrain(params),
+      cancelDrain: () => daemon.cancelDrain(),
+      forceInterruptAndDrain: (params) => daemon.forceInterruptAndDrain(params),
+      shutdown: (params) => daemon.shutdown(params),
+      subscribeNotifications: async (_onEvent, onStatus) => {
+        pushStatus = onStatus ?? null;
+        return {
+          closed: new Promise(() => undefined),
+          close: async () => undefined,
+        };
+      },
+    };
+
+    const coordinator = new DrainSafeUpdateCoordinator({
+      control,
+      service: scenario.service,
+      applyUpdate: async (version) => {
+        daemon.calls.push("apply");
+        scenario.applied.push(version);
+      },
+      drainTimeoutMs: 50,
+      pollIntervalMs: 5,
+      healthTimeoutMs: 200,
+      now: () => clock,
+    });
+
+    const result = await coordinator.runUpdate("2.0.0");
+    expect(result).toMatchObject({ outcome: "completed", version: "2.0.0" });
+    expect(daemon.calls).not.toContain("drain.cancel");
+    expect(daemon.calls).toContain("shutdown");
+  });
+
+  it("re-fetches authoritative status before cancelling on drain_timeout when a stale push wakes sleep at deadline", async () => {
+    let clock = 1_000;
+    const scenario = createScenario();
+    const { daemon } = scenario;
+
+    const control: DrainControl = {
+      getStatus: () => daemon.getStatus(),
+      beginDrain: (params) => daemon.beginDrain(params),
+      cancelDrain: () => daemon.cancelDrain(),
+      forceInterruptAndDrain: (params) => daemon.forceInterruptAndDrain(params),
+      shutdown: (params) => daemon.shutdown(params),
+      subscribeNotifications: async (_onEvent, onStatus) => {
+        setTimeout(() => {
+          // Daemon actually finished draining, but an older non-ready push wakes sleep right at deadline.
+          const stalePush = makeStatus({
+            phase: "draining",
+            activeTurnCount: 1,
+            version: daemon.version,
+          });
+          daemon.activeTurnCount = 0;
+          clock += 100;
+          onStatus?.(stalePush);
+        }, 5);
+        return {
+          closed: new Promise(() => undefined),
+          close: async () => undefined,
+        };
+      },
+    };
+
+    const coordinator = new DrainSafeUpdateCoordinator({
+      control,
+      service: scenario.service,
+      applyUpdate: async () => undefined,
+      drainTimeoutMs: 50,
+      pollIntervalMs: 60_000,
+      healthTimeoutMs: 200,
+      now: () => clock,
+    });
+
+    const result = await coordinator.runUpdate("2.0.0");
+    expect(result).toMatchObject({ outcome: "completed", version: "2.0.0" });
+    expect(daemon.calls).not.toContain("drain.cancel");
+    expect(daemon.calls).toContain("shutdown");
+  });
+
+  it("re-fetches again when a ready push arrives while the deadline confirmation getStatus is in flight", async () => {
+    let clock = 1_000;
+    const scenario = createScenario();
+    const { daemon } = scenario;
+    let pushStatus: ((status: DaemonStatusSnapshot) => void) | null = null;
+    let drainStatusPolls = 0;
+
+    const control: DrainControl = {
+      async getStatus() {
+        if (daemon.phase === "draining") {
+          drainStatusPolls += 1;
+          if (drainStatusPolls === 1) {
+            // First deadline confirmation poll returns a stale in-flight snapshot while a newer
+            // ready push arrives concurrently on the subscription socket.
+            const stalePoll = makeStatus({
+              phase: "draining",
+              activeTurnCount: 1,
+              version: daemon.version,
+            });
+            daemon.activeTurnCount = 0;
+            pushStatus?.(daemon.snapshot());
+            return stalePoll;
+          }
+        }
+        return daemon.getStatus();
+      },
+      beginDrain: (params) => daemon.beginDrain(params),
+      cancelDrain: () => daemon.cancelDrain(),
+      forceInterruptAndDrain: (params) => daemon.forceInterruptAndDrain(params),
+      shutdown: (params) => daemon.shutdown(params),
+      subscribeNotifications: async (_onEvent, onStatus) => {
+        pushStatus = onStatus ?? null;
+        // Advance clock past deadline AFTER waitForDrainReady computes deadline = now() + 50,
+        // so the very first loop iteration enters the deadline confirmation re-fetch loop directly.
+        clock += 100;
+        return {
+          closed: new Promise(() => undefined),
+          close: async () => undefined,
+        };
+      },
+    };
+
+    const coordinator = new DrainSafeUpdateCoordinator({
+      control,
+      service: scenario.service,
+      applyUpdate: async () => undefined,
+      drainTimeoutMs: 50,
+      pollIntervalMs: 60_000,
+      healthTimeoutMs: 200,
+      now: () => clock,
+    });
+
+    const result = await coordinator.runUpdate("2.0.0");
+    expect(result).toMatchObject({ outcome: "completed", version: "2.0.0" });
+    expect(drainStatusPolls).toBe(2);
+    expect(daemon.calls).not.toContain("drain.cancel");
+    expect(daemon.calls).toContain("shutdown");
   });
 });
 

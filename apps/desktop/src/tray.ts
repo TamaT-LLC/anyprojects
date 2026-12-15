@@ -227,15 +227,78 @@ export interface TrayHost {
   destroy(): void;
 }
 
+function isSameDaemonStatus(a: DaemonStatusSnapshot, b: DaemonStatusSnapshot): boolean {
+  return (
+    a === b ||
+    (a.phase === b.phase &&
+      a.pid === b.pid &&
+      a.version === b.version &&
+      a.protocolVersion === b.protocolVersion &&
+      a.startedAt === b.startedAt &&
+      a.wsPort === b.wsPort &&
+      a.safeMode === b.safeMode &&
+      a.activeTurnCount === b.activeTurnCount &&
+      a.pendingPermissionCount === b.pendingPermissionCount &&
+      a.activeWorkerCount === b.activeWorkerCount &&
+      a.drainReason === b.drainReason &&
+      a.drainStartedAt === b.drainStartedAt &&
+      a.pendingUpdateVersion === b.pendingUpdateVersion)
+  );
+}
+
+function isSameTrayConnection(a: TrayConnection, b: TrayConnection): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a.kind !== b.kind) {
+    return false;
+  }
+  if (a.kind === "connecting") {
+    return true;
+  }
+  if (a.kind === "offline" && b.kind === "offline") {
+    return a.reason === b.reason;
+  }
+  if (a.kind === "online" && b.kind === "online") {
+    return isSameDaemonStatus(a.status, b.status);
+  }
+  return false;
+}
+
+function isSameTrayUpdate(a: TrayUpdateState, b: TrayUpdateState): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a.kind !== b.kind) {
+    return false;
+  }
+  if (a.kind === "none") {
+    return true;
+  }
+  if (a.kind === "available" && b.kind === "available") {
+    return a.version === b.version;
+  }
+  if (a.kind === "in_progress" && b.kind === "in_progress") {
+    return a.version === b.version && a.stage === b.stage;
+  }
+  return false;
+}
+
 export class TrayController {
   private state: TrayState = INITIAL_TRAY_STATE;
   private presentation: TrayPresentation = buildTrayPresentation(INITIAL_TRAY_STATE);
   private disposed = false;
+  private readonly handleAction: (id: TrayActionId) => void;
 
   constructor(
     private readonly host: TrayHost,
     private readonly onAction: (id: TrayActionId) => void,
   ) {
+    this.handleAction = (id) => {
+      if (!this.disposed) {
+        this.onAction(id);
+      }
+    };
     this.render();
   }
 
@@ -263,17 +326,21 @@ export class TrayController {
     if (this.disposed) {
       return;
     }
-    this.state = { ...this.state, ...patch };
+    const nextConnection = patch.connection ?? this.state.connection;
+    const nextUpdate = patch.update ?? this.state.update;
+    if (
+      isSameTrayConnection(this.state.connection, nextConnection) &&
+      isSameTrayUpdate(this.state.update, nextUpdate)
+    ) {
+      return;
+    }
+    this.state = { connection: nextConnection, update: nextUpdate };
     this.render();
   }
 
   private render(): void {
     this.presentation = buildTrayPresentation(this.state);
-    this.host.render(this.presentation, (id) => {
-      if (!this.disposed) {
-        this.onAction(id);
-      }
-    });
+    this.host.render(this.presentation, this.handleAction);
   }
 
   dispose(): void {

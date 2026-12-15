@@ -52,14 +52,138 @@ const DEFAULT_FLUSH_INTERVAL_MS = 16;
 const DEFAULT_HIGH_WATER_MARK_BYTES = 64 * 1024;
 const DEFAULT_AUTH_SWEEP_INTERVAL_MS = 15_000;
 const MAX_DELTA_REPLAY_BATCH = 200;
+const MAX_COMPLETED_MESSAGES = 10_000;
+const VALID_ENGINE_IDS: ReadonlySet<unknown> = new Set(ALL_ENGINE_IDS);
+
+interface CachedDbSnapshot {
+  readonly seq: number;
+  readonly state: WorkspaceProjectionSnapshot;
+  readonly streamingLengths: readonly (readonly [string, number])[];
+}
+
+interface SnapshotBroadcastCache {
+  liveTextMap?: ReadonlyMap<string, string>;
+  extras?: SnapshotExtras;
+  readonly dbSnapshots: Map<string, CachedDbSnapshot>;
+  readonly localDirectFrames: Map<string, string>;
+  localRedirectedFrames?: Map<string, Map<string, string>>;
+}
 
 interface LiveStreamEntry {
   readonly messageId: string;
   readonly projectId: string;
   readonly threadId: string;
   readonly turnId: string;
-  text: string;
+  chunks: string[];
+  chunkEnds: number[];
+  totalLen: number;
+  materialized: string | null;
   completed: boolean;
+}
+
+function appendLiveChunk(entry: LiveStreamEntry, chunk: string): void {
+  entry.totalLen += chunk.length;
+  entry.chunks.push(chunk);
+  entry.chunkEnds.push(entry.totalLen);
+  entry.materialized = null;
+}
+
+function getLiveEntryText(entry: LiveStreamEntry): string {
+  if (entry.materialized !== null) {
+    return entry.materialized;
+  }
+  if (entry.chunks.length === 0) {
+    entry.materialized = "";
+    return "";
+  }
+  if (entry.chunks.length === 1) {
+    const only = entry.chunks[0] ?? "";
+    entry.materialized = only;
+    return only;
+  }
+  const text = entry.chunks.join("");
+  entry.chunks = [text];
+  entry.chunkEnds = [text.length];
+  entry.materialized = text;
+  return text;
+}
+
+function findChunkIndex(chunkEnds: readonly number[], offset: number): number {
+  let lo = 0;
+  let hi = chunkEnds.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if ((chunkEnds[mid] ?? 0) <= offset) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+function charCodeAtLiveEntry(entry: LiveStreamEntry, index: number): number {
+  if (entry.materialized !== null) {
+    return entry.materialized.charCodeAt(index);
+  }
+  const lastIdx = entry.chunks.length - 1;
+  if (lastIdx >= 0) {
+    const prevEnd = lastIdx > 0 ? (entry.chunkEnds[lastIdx - 1] ?? 0) : 0;
+    if (index >= prevEnd) {
+      return (entry.chunks[lastIdx] ?? "").charCodeAt(index - prevEnd);
+    }
+  }
+  const idx = findChunkIndex(entry.chunkEnds, index);
+  const chunkStart = idx > 0 ? (entry.chunkEnds[idx - 1] ?? 0) : 0;
+  return (entry.chunks[idx] ?? "").charCodeAt(index - chunkStart);
+}
+
+function clampUtf16LiveEntryEnd(entry: LiveStreamEntry, start: number, desiredEnd: number): number {
+  const clamped = Math.min(desiredEnd, entry.totalLen);
+  if (clamped <= start || clamped >= entry.totalLen) {
+    return clamped;
+  }
+  const lastCodeUnit = charCodeAtLiveEntry(entry, clamped - 1);
+  if (lastCodeUnit >= 0xd800 && lastCodeUnit <= 0xdbff) {
+    if (clamped - 1 <= start) {
+      return Math.min(clamped + 1, entry.totalLen);
+    }
+    return clamped - 1;
+  }
+  return clamped;
+}
+
+function sliceLiveEntry(entry: LiveStreamEntry, start: number, end: number): string {
+  if (end <= start) {
+    return "";
+  }
+  if (entry.materialized !== null) {
+    return entry.materialized.slice(start, end);
+  }
+  const startIdx = findChunkIndex(entry.chunkEnds, start);
+  const startChunkOffset = startIdx > 0 ? (entry.chunkEnds[startIdx - 1] ?? 0) : 0;
+  const firstChunk = entry.chunks[startIdx] ?? "";
+  const firstChunkEnd = entry.chunkEnds[startIdx] ?? 0;
+  if (end <= firstChunkEnd) {
+    return start === startChunkOffset && end === firstChunkEnd
+      ? firstChunk
+      : firstChunk.slice(start - startChunkOffset, end - startChunkOffset);
+  }
+  const parts: string[] = [
+    start === startChunkOffset ? firstChunk : firstChunk.slice(start - startChunkOffset),
+  ];
+  for (let i = startIdx + 1; i < entry.chunks.length; i += 1) {
+    const chunk = entry.chunks[i] ?? "";
+    const chunkEnd = entry.chunkEnds[i] ?? 0;
+    if (chunkEnd < end) {
+      parts.push(chunk);
+    } else {
+      const chunkStart = entry.chunkEnds[i - 1] ?? 0;
+      parts.push(end === chunkEnd ? chunk : chunk.slice(0, end - chunkStart));
+      break;
+    }
+  }
+  return parts.join("");
 }
 
 interface ClientSubscriptionState {
@@ -205,7 +329,7 @@ function isClientFrame(value: unknown): value is ClientFrame {
   if (obj.t === "requestModelCatalog") {
     const { threadId, engine } = value as { threadId?: unknown; engine?: unknown };
     return (
-      ALL_ENGINE_IDS.some((id) => id === engine) &&
+      VALID_ENGINE_IDS.has(engine) &&
       typeof obj.requestId === "string" &&
       obj.requestId.length > 0 &&
       obj.requestId.length <= 128 &&
@@ -261,8 +385,15 @@ export class WsGateway {
   private closed = false;
 
   private readonly getModelCatalog: WsGatewayOptions["getModelCatalog"];
+  private readonly localProjectsPath: string | undefined;
+  private readonly localChatsPath: string | undefined;
   private readonly clients = new Map<WebSocket, ClientSubscriptionState>();
+  private readonly subscribedClients = new Set<ClientSubscriptionState>();
+  private readonly clientsByProject = new Map<string, Set<ClientSubscriptionState>>();
+  private readonly clientsByLiveThread = new Map<string, Set<ClientSubscriptionState>>();
+  private readonly previewClients = new Set<ClientSubscriptionState>();
   private readonly liveBuffers = new Map<string, LiveStreamEntry>();
+  private readonly dirtyLiveBuffers = new Set<LiveStreamEntry>();
   private readonly completedMessages = new Set<string>();
   private readonly deltaHistory = new Map<string, DeltaHistoryEntry[]>();
   private readonly lastSeqByProject = new Map<string, number>();
@@ -272,6 +403,11 @@ export class WsGateway {
     this.getModelCatalog = options.getModelCatalog;
     this.epoch = options.epoch;
     this.mainDb = options.mainDb;
+    if (options.mainDb.dbPath && options.mainDb.dbPath !== ":memory:") {
+      const dbDir = dirname(options.mainDb.dbPath);
+      this.localProjectsPath = resolve(dbDir, "projects");
+      this.localChatsPath = resolve(dbDir, "chats");
+    }
     this.commandQueue = options.commandQueue;
     this.host = options.host ?? "127.0.0.1";
     this.requestedPort = options.port ?? 43120;
@@ -356,12 +492,22 @@ export class WsGateway {
 
   /** Broadcasts a daemon-wide `{ t: "system" }` frame (device events go to local clients only). */
   broadcastSystemEvent(event: SystemEvent): void {
+    if (this.clients.size === 0) {
+      return;
+    }
     const localOnly = event.type === "DeviceTokenIssued" || event.type === "DeviceTokenRevoked";
+    let serialized: string | null = null;
     for (const client of Array.from(this.clients.values())) {
       if (localOnly && client.authContext.mode !== "local") {
         continue;
       }
-      this.sendFrame(client.ws, { t: "system", event });
+      if (client.ws.readyState !== WebSocket.OPEN) {
+        continue;
+      }
+      if (serialized === null) {
+        serialized = JSON.stringify({ t: "system", event });
+      }
+      this.sendSerializedFrame(client, serialized);
     }
   }
 
@@ -372,9 +518,9 @@ export class WsGateway {
     reason = WS_CLOSE_DEVICE_TOKEN_REVOKED_REASON,
   ): number {
     let closed = 0;
-    for (const client of Array.from(this.clients.values())) {
+    for (const client of this.clients.values()) {
       if (client.authContext.mode === "remote" && client.authContext.deviceId === deviceId) {
-        this.clients.delete(client.ws);
+        this.removeClient(client);
         try {
           client.ws.close(code, reason);
         } catch {
@@ -396,14 +542,15 @@ export class WsGateway {
     const out = new Map<string, string>();
     for (const [mid, entry] of this.liveBuffers.entries()) {
       if (!entry.completed) {
-        out.set(mid, entry.text);
+        out.set(mid, getLiveEntryText(entry));
       }
     }
     return out;
   }
 
   getLiveText(messageId: string): string | undefined {
-    return this.liveBuffers.get(messageId)?.text;
+    const entry = this.liveBuffers.get(messageId);
+    return entry ? getLiveEntryText(entry) : undefined;
   }
 
   getInflightMessagesForTurn(
@@ -412,7 +559,7 @@ export class WsGateway {
     const out: Array<{ readonly messageId: string; readonly text: string }> = [];
     for (const entry of this.liveBuffers.values()) {
       if (!entry.completed && entry.turnId === turnId) {
-        out.push({ messageId: entry.messageId, text: entry.text });
+        out.push({ messageId: entry.messageId, text: getLiveEntryText(entry) });
       }
     }
     return out;
@@ -436,7 +583,10 @@ export class WsGateway {
         projectId,
         threadId,
         turnId,
-        text: "",
+        chunks: [],
+        chunkEnds: [],
+        totalLen: 0,
+        materialized: "",
         completed: false,
       });
     }
@@ -457,7 +607,8 @@ export class WsGateway {
     if (entry.projectId !== projectId || entry.threadId !== threadId) {
       return;
     }
-    entry.text += chunk;
+    appendLiveChunk(entry, chunk);
+    this.dirtyLiveBuffers.add(entry);
     this.scheduleFlush();
   }
 
@@ -467,13 +618,19 @@ export class WsGateway {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
     }
+    if (this.dirtyLiveBuffers.size === 0) {
+      return;
+    }
     let hasDeferredWork = false;
-    for (const entry of this.liveBuffers.values()) {
+    const batch = Array.from(this.dirtyLiveBuffers);
+    this.dirtyLiveBuffers.clear();
+    for (const entry of batch) {
       if (entry.completed) {
         continue;
       }
       const deferred = this.flushMessageToClients(entry, forceIgnoreBackpressure);
       if (deferred) {
+        this.dirtyLiveBuffers.add(entry);
         hasDeferredWork = true;
       }
     }
@@ -560,13 +717,11 @@ export class WsGateway {
       });
 
       ws.on("close", () => {
-        this.releasePreview(client);
-        this.clients.delete(ws);
+        this.removeClient(client);
       });
 
       ws.on("error", () => {
-        this.releasePreview(client);
-        this.clients.delete(ws);
+        this.removeClient(client);
       });
     });
 
@@ -582,8 +737,10 @@ export class WsGateway {
 
     if (this.authSweepTimer === null) {
       this.authSweepTimer = setInterval(() => {
-        for (const client of Array.from(this.clients.values())) {
-          this.isClientStillAuthorized(client);
+        for (const client of this.clients.values()) {
+          if (client.authContext.mode === "remote") {
+            this.isClientStillAuthorized(client);
+          }
         }
       }, this.authSweepIntervalMs);
       this.authSweepTimer.unref();
@@ -620,6 +777,11 @@ export class WsGateway {
       }
     }
     this.clients.clear();
+    this.subscribedClients.clear();
+    this.clientsByProject.clear();
+    this.clientsByLiveThread.clear();
+    this.previewClients.clear();
+    this.dirtyLiveBuffers.clear();
 
     if (this.wss) {
       const wss = this.wss;
@@ -655,6 +817,85 @@ export class WsGateway {
     }, this.streamFlushIntervalMs);
   }
 
+  private markMessageCompleted(messageId: string): void {
+    this.completedMessages.add(messageId);
+    if (this.completedMessages.size > MAX_COMPLETED_MESSAGES) {
+      const oldest = this.completedMessages.values().next().value;
+      if (oldest !== undefined) {
+        this.completedMessages.delete(oldest);
+      }
+    }
+  }
+
+  private removeClient(client: ClientSubscriptionState): void {
+    this.releasePreview(client);
+    this.unindexClientSubscription(client);
+    this.clients.delete(client.ws);
+  }
+
+  private unindexClientSubscription(client: ClientSubscriptionState): void {
+    this.subscribedClients.delete(client);
+    const projSet = this.clientsByProject.get(client.projectId);
+    if (projSet) {
+      projSet.delete(client);
+      if (projSet.size === 0) {
+        this.clientsByProject.delete(client.projectId);
+      }
+    }
+    for (const tid of client.liveThreads) {
+      const threadSet = this.clientsByLiveThread.get(tid);
+      if (threadSet) {
+        threadSet.delete(client);
+        if (threadSet.size === 0) {
+          this.clientsByLiveThread.delete(tid);
+        }
+      }
+    }
+  }
+
+  private updateClientSubscription(
+    client: ClientSubscriptionState,
+    subscribed: boolean,
+    nextProjectId: string,
+    nextLiveThreads: Set<string>,
+  ): void {
+    const tracked = this.clients.has(client.ws);
+    if (tracked) {
+      this.unindexClientSubscription(client);
+    }
+    client.subscribed = subscribed;
+    client.projectId = nextProjectId;
+    client.liveThreads = nextLiveThreads;
+    if (tracked && subscribed) {
+      this.subscribedClients.add(client);
+      let projSet = this.clientsByProject.get(nextProjectId);
+      if (!projSet) {
+        projSet = new Set();
+        this.clientsByProject.set(nextProjectId, projSet);
+      }
+      projSet.add(client);
+      for (const tid of nextLiveThreads) {
+        let threadSet = this.clientsByLiveThread.get(tid);
+        if (!threadSet) {
+          threadSet = new Set();
+          this.clientsByLiveThread.set(tid, threadSet);
+        }
+        threadSet.add(client);
+      }
+    }
+  }
+
+  private sendSerializedFrame(client: ClientSubscriptionState, serialized: string): boolean {
+    if (!this.isClientStillAuthorized(client)) {
+      return false;
+    }
+    if (client.ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    client.ws.send(serialized);
+    return true;
+  }
+
   private sendFrame(ws: WebSocket, frame: ServerFrame): void {
     const client = this.clients.get(ws);
     if (client && !this.isClientStillAuthorized(client)) {
@@ -671,20 +912,19 @@ export class WsGateway {
    * Returns true if any client deferred due to backpressure (`ws.bufferedAmount`).
    */
   private flushMessageToClients(entry: LiveStreamEntry, forceIgnoreBackpressure: boolean): boolean {
-    let anyDeferred = false;
-    const totalLen = entry.text.length;
+    const threadClients = this.clientsByLiveThread.get(entry.threadId);
+    if (!threadClients || threadClients.size === 0) {
+      return false;
+    }
 
-    for (const client of Array.from(this.clients.values())) {
-      if (!this.isClientStillAuthorized(client)) {
-        continue;
-      }
-      if (!client.subscribed || client.ws.readyState !== WebSocket.OPEN) {
-        continue;
-      }
-      if (client.projectId !== entry.projectId) {
-        continue;
-      }
-      if (!client.liveThreads.has(entry.threadId)) {
+    let anyDeferred = false;
+    const totalLen = entry.totalLen;
+    let cachedStart = -1;
+    let cachedEnd = -1;
+    let cachedJson = "";
+
+    for (const client of threadClients) {
+      if (client.projectId !== entry.projectId || client.ws.readyState !== WebSocket.OPEN) {
         continue;
       }
 
@@ -695,7 +935,9 @@ export class WsGateway {
 
       // Invariant I2: Pull conflation when ws.bufferedAmount exceeds high-water mark
       if (!forceIgnoreBackpressure && client.ws.bufferedAmount > this.bufferedAmountHighWaterMark) {
-        anyDeferred = true;
+        if (this.isClientStillAuthorized(client)) {
+          anyDeferred = true;
+        }
         continue;
       }
 
@@ -704,17 +946,24 @@ export class WsGateway {
         const desiredEnd =
           this.maxStreamChunkChars !== undefined ? cursor + this.maxStreamChunkChars : totalLen;
         // Invariant I4: Never split a UTF-16 surrogate pair
-        const safeEnd = clampUtf16SliceEnd(entry.text, cursor, desiredEnd);
+        const safeEnd = clampUtf16LiveEntryEnd(entry, cursor, desiredEnd);
         if (safeEnd <= cursor) {
           break;
         }
-        const slice = entry.text.slice(cursor, safeEnd);
-        this.sendFrame(client.ws, {
-          t: "stream",
-          mid: entry.messageId,
-          off: cursor,
-          text: slice,
-        });
+        if (cursor !== cachedStart || safeEnd !== cachedEnd) {
+          const slice = sliceLiveEntry(entry, cursor, safeEnd);
+          cachedJson = JSON.stringify({
+            t: "stream",
+            mid: entry.messageId,
+            off: cursor,
+            text: slice,
+          });
+          cachedStart = cursor;
+          cachedEnd = safeEnd;
+        }
+        if (!this.sendSerializedFrame(client, cachedJson)) {
+          break;
+        }
         cursor = safeEnd;
         client.sentOff.set(entry.messageId, cursor);
 
@@ -732,6 +981,13 @@ export class WsGateway {
     return anyDeferred;
   }
 
+  private createSnapshotBroadcastCache(): SnapshotBroadcastCache {
+    return {
+      dbSnapshots: new Map(),
+      localDirectFrames: new Map(),
+    };
+  }
+
   private sidebarFrame(): Extract<ServerFrame, { t: "threadSummaries" }> {
     const { projects, threadSummaries, libraryItems } = this.mainDb.readSidebar();
     return {
@@ -743,32 +999,56 @@ export class WsGateway {
   }
 
   private refreshLibrary(result: ExecutedCommandResult): void {
-    const affected = new Set(result.events.map((event) => event.projectId));
+    if (result.events.length === 0) {
+      return;
+    }
+    const affected = new Set<string>();
+    for (const event of result.events) {
+      affected.add(event.projectId);
+    }
+    const singleAffectedSameCommand = affected.size === 1 && affected.has(result.command.projectId);
     for (const id of affected) {
       this.deltaHistory.delete(id);
-      this.lastSeqByProject.set(id, this.mainDb.readLatestSeq(id));
+      this.lastSeqByProject.set(
+        id,
+        singleAffectedSameCommand ? result.seq : this.mainDb.readLatestSeq(id),
+      );
     }
-    let sidebar: ServerFrame | undefined;
-    for (const client of this.clients.values()) {
+    if (this.subscribedClients.size === 0) {
+      return;
+    }
+    const snapshotCache = this.createSnapshotBroadcastCache();
+    let serializedSidebar: string | null = null;
+    for (const client of Array.from(this.subscribedClients)) {
       if (
+        !this.clients.has(client.ws) ||
         !client.subscribed ||
-        client.ws.readyState !== WebSocket.OPEN ||
-        !this.isClientStillAuthorized(client)
-      )
+        client.ws.readyState !== WebSocket.OPEN
+      ) {
         continue;
+      }
       if (affected.has(client.projectId)) {
-        this.handleSubscribe(client, {
-          t: "subscribe",
-          projectId: client.projectId,
-          liveThreads: [...client.liveThreads].filter(
-            (id) =>
-              result.state.threads[id]?.projectId === client.projectId &&
-              !isHidden(result.state.threads[id]),
-          ),
-        });
+        const liveThreads: string[] = [];
+        for (const id of client.liveThreads) {
+          const thread = result.state.threads[id];
+          if (thread?.projectId === client.projectId && !isHidden(thread)) {
+            liveThreads.push(id);
+          }
+        }
+        this.handleSubscribe(
+          client,
+          {
+            t: "subscribe",
+            projectId: client.projectId,
+            liveThreads,
+          },
+          { snapshotCache },
+        );
       } else {
-        sidebar ??= this.sidebarFrame();
-        this.sendFrame(client.ws, sidebar);
+        if (serializedSidebar === null) {
+          serializedSidebar = JSON.stringify(this.sidebarFrame());
+        }
+        this.sendSerializedFrame(client, serializedSidebar);
       }
     }
   }
@@ -793,21 +1073,27 @@ export class WsGateway {
           this.flushMessageToClients(entry, true);
           entry.completed = true;
         }
+        if (entry) {
+          this.dirtyLiveBuffers.delete(entry);
+        }
         this.liveBuffers.delete(op.id);
-        this.completedMessages.add(op.id);
+        this.markMessageCompleted(op.id);
       } else if (op.op === "message.interrupted") {
         const entry = this.liveBuffers.get(op.id);
         if (entry) {
           entry.completed = true;
+          this.dirtyLiveBuffers.delete(entry);
         }
         this.liveBuffers.delete(op.id);
-        this.completedMessages.add(op.id);
+        this.markMessageCompleted(op.id);
       }
     }
 
-    for (const client of this.clients.values()) {
-      if (client.preview && !client.preview.isCurrent(result.state, client.projectId)) {
-        this.releasePreview(client);
+    if (this.previewClients.size > 0) {
+      for (const client of this.previewClients) {
+        if (client.preview && !client.preview.isCurrent(result.state, client.projectId)) {
+          this.releasePreview(client);
+        }
       }
     }
 
@@ -903,6 +1189,7 @@ export class WsGateway {
 
     const singleProjectSameCommand = opsByProject.size === 1 && opsByProject.has(defaultProjectId);
     const firstCommitSeq = Math.max(1, result.seq - Math.max(0, result.events.length - 1));
+    let snapshotCache: SnapshotBroadcastCache | undefined;
 
     for (const [projId, projOps] of opsByProject.entries()) {
       const projSeq = singleProjectSameCommand ? result.seq : this.mainDb.readLatestSeq(projId);
@@ -920,71 +1207,85 @@ export class WsGateway {
           seq: projSeq,
           ops: projOps,
         });
-        if (history.length > MAX_DELTA_REPLAY_BATCH) {
+        if (history.length >= MAX_DELTA_REPLAY_BATCH * 2) {
           history.splice(0, history.length - MAX_DELTA_REPLAY_BATCH);
         }
         this.deltaHistory.set(projId, history);
       }
       this.lastSeqByProject.set(projId, Math.max(trackedPrevSeq ?? 0, projSeq));
 
+      let hasMessageLifecycleOp = false;
       for (const op of projOps) {
         if (op.op === "message.started" && op.item.status === "streaming") {
           this.registerLiveMessage(op.item.id, projId, op.item.threadId, op.item.turnId);
+          hasMessageLifecycleOp = true;
+        } else if (op.op === "message.completed" || op.op === "message.interrupted") {
+          hasMessageLifecycleOp = true;
         }
       }
 
-      for (const client of Array.from(this.clients.values())) {
-        if (!this.isClientStillAuthorized(client)) {
-          continue;
+      // If any client was subscribed to empty "" before any project existed and a project was just created,
+      // attach them to the newly created project automatically so they receive the delta seamlessly.
+      if (result.command.type === "CreateProject" && projId === defaultProjectId) {
+        const emptyClients = this.clientsByProject.get("");
+        if (emptyClients && emptyClients.size > 0) {
+          for (const client of Array.from(emptyClients)) {
+            if (!this.clients.has(client.ws) || client.ws.readyState !== WebSocket.OPEN) {
+              continue;
+            }
+            if (!this.isClientStillAuthorized(client)) {
+              continue;
+            }
+            const nextThreads = new Set(client.liveThreads);
+            nextThreads.add(result.command.primaryThreadId);
+            this.updateClientSubscription(client, true, projId, nextThreads);
+          }
         }
-        if (!client.subscribed || client.ws.readyState !== WebSocket.OPEN) {
+      }
+
+      const projectClients = this.clientsByProject.get(projId);
+      if (!projectClients || projectClients.size === 0) {
+        continue;
+      }
+
+      let serializedDelta: string | null = null;
+      const canSendDelta = projPrevSeq !== undefined && projPrevSeq < projSeq;
+
+      for (const client of projectClients) {
+        if (client.ws.readyState !== WebSocket.OPEN) {
           continue;
         }
 
-        // If client was subscribed to empty "" before any project existed and a project was just created,
-        // attach them to the newly created project automatically so they receive the delta seamlessly.
-        if (
-          client.projectId === "" &&
-          result.command.type === "CreateProject" &&
-          projId === defaultProjectId
-        ) {
-          client.projectId = projId;
-          client.liveThreads.add(result.command.primaryThreadId);
-        }
-
-        if (client.projectId !== projId) {
-          continue;
-        }
-
-        if (
-          projPrevSeq !== undefined &&
-          projPrevSeq < projSeq &&
-          client.lastSentSeq === projPrevSeq
-        ) {
-          const deltaFrame: ServerFrame = {
-            t: "delta",
-            prevSeq: projPrevSeq,
-            seq: projSeq,
-            ops: projOps,
-          };
-          this.sendFrame(client.ws, deltaFrame);
+        if (canSendDelta && client.lastSentSeq === projPrevSeq) {
+          if (serializedDelta === null) {
+            const deltaFrame: ServerFrame = {
+              t: "delta",
+              prevSeq: projPrevSeq,
+              seq: projSeq,
+              ops: projOps,
+            };
+            serializedDelta = JSON.stringify(deltaFrame);
+          }
+          if (!this.sendSerializedFrame(client, serializedDelta)) {
+            continue;
+          }
           client.lastSentSeq = projSeq;
 
-          for (const op of projOps) {
-            if (op.op === "message.started" && op.item.status === "streaming") {
-              client.sentOff.set(op.item.id, op.item.text.length);
-            } else if (op.op === "message.completed" || op.op === "message.interrupted") {
-              client.sentOff.delete(op.id);
+          if (hasMessageLifecycleOp) {
+            for (const op of projOps) {
+              if (op.op === "message.started" && op.item.status === "streaming") {
+                client.sentOff.set(op.item.id, op.item.text.length);
+              } else if (op.op === "message.completed" || op.op === "message.interrupted") {
+                client.sentOff.delete(op.id);
+              }
             }
           }
         } else if (client.lastSentSeq < projSeq) {
-          const snap = this.readClientSnapshot(client, projId);
-          this.sendFrame(client.ws, {
-            t: "snapshot",
-            epoch: this.epoch,
-            seq: snap.seq,
-            state: snap.state,
-          });
+          snapshotCache ??= this.createSnapshotBroadcastCache();
+          const snap = this.buildSerializedSnapshotFrame(client, projId, undefined, snapshotCache);
+          if (!this.sendSerializedFrame(client, snap.json)) {
+            continue;
+          }
           client.lastSentSeq = snap.seq;
           this.lastSeqByProject.set(
             projId,
@@ -993,6 +1294,10 @@ export class WsGateway {
           client.sentOff.clear();
         }
       }
+    }
+
+    if (this.subscribedClients.size === 0) {
+      return;
     }
 
     const summaryThreadIds = new Set<string>();
@@ -1017,18 +1322,20 @@ export class WsGateway {
       const summaries = this.mainDb.readThreadSummariesByIds(Array.from(summaryThreadIds));
       const projects = Array.from(upsertedProjects.values());
       if (summaries.length > 0 || projects.length > 0) {
-        const frame: ServerFrame = {
-          t: "threadSummaries",
-          summaries,
-          ...(projects.length > 0 ? { projects } : {}),
-        };
-        for (const client of Array.from(this.clients.values())) {
-          if (!this.isClientStillAuthorized(client)) {
+        let serializedSummaries: string | null = null;
+        for (const client of this.subscribedClients) {
+          if (client.ws.readyState !== WebSocket.OPEN) {
             continue;
           }
-          if (client.subscribed && client.ws.readyState === WebSocket.OPEN) {
-            this.sendFrame(client.ws, frame);
+          if (serializedSummaries === null) {
+            const frame: ServerFrame = {
+              t: "threadSummaries",
+              summaries,
+              ...(projects.length > 0 ? { projects } : {}),
+            };
+            serializedSummaries = JSON.stringify(frame);
           }
+          this.sendSerializedFrame(client, serializedSummaries);
         }
       }
     }
@@ -1038,9 +1345,11 @@ export class WsGateway {
     const text =
       typeof raw === "string"
         ? raw
-        : Array.isArray(raw)
-          ? Buffer.concat(raw).toString("utf8")
-          : Buffer.from(raw as ArrayBuffer).toString("utf8");
+        : Buffer.isBuffer(raw)
+          ? raw.toString("utf8")
+          : Array.isArray(raw)
+            ? Buffer.concat(raw).toString("utf8")
+            : Buffer.from(raw).toString("utf8");
 
     let parsed: unknown;
     try {
@@ -1132,6 +1441,7 @@ export class WsGateway {
   }
 
   private releasePreview(client: ClientSubscriptionState): void {
+    this.previewClients.delete(client);
     client.preview?.close();
     client.preview = null;
   }
@@ -1145,6 +1455,7 @@ export class WsGateway {
     const candidates = previewCandidates(this.commandQueue.getState(), client.projectId, arenaId);
     const session = new ArenaPreviewSession(requestId, arenaId, candidates);
     client.preview = session;
+    this.previewClients.add(client);
     const previews = await session.start().catch(() => {
       session.close();
       return [];
@@ -1156,19 +1467,32 @@ export class WsGateway {
   private handleSubscribe(
     client: ClientSubscriptionState,
     frame: Extract<ClientFrame, { t: "subscribe" }>,
+    options?: {
+      readonly snapshotCache?: SnapshotBroadcastCache;
+    },
   ): void {
     const prevProjectId = client.projectId;
     const prevLiveThreads = new Set(client.liveThreads);
 
     // Resolve default project when client sends empty projectId on first connect
+    const currentState = this.commandQueue.getState();
     let targetProjectId = frame.projectId;
     if (!targetProjectId) {
-      const existingProjects = Object.values(this.commandQueue.getState().projects);
-      targetProjectId =
-        existingProjects.find((project) => !isHidden(project))?.id ??
-        (existingProjects.length ? CHAT_SCOPE : "");
+      let hasAnyProject = false;
+      for (const id in currentState.projects) {
+        const project = currentState.projects[id];
+        if (!project) continue;
+        hasAnyProject = true;
+        if (!isHidden(project)) {
+          targetProjectId = project.id;
+          break;
+        }
+      }
+      if (!targetProjectId && hasAnyProject) {
+        targetProjectId = CHAT_SCOPE;
+      }
     }
-    const redirected = isHidden(this.commandQueue.getState().projects[targetProjectId]);
+    const redirected = isHidden(currentState.projects[targetProjectId]);
     if (redirected) targetProjectId = CHAT_SCOPE;
 
     if (targetProjectId !== prevProjectId) this.releasePreview(client);
@@ -1183,9 +1507,7 @@ export class WsGateway {
       const catchUpDeltas = this.findCatchUpDeltas(targetProjectId, frame.lastSeq, latestSeq);
 
       if (catchUpDeltas !== null) {
-        client.subscribed = true;
-        client.projectId = targetProjectId;
-        client.liveThreads = nextLiveThreads;
+        this.updateClientSubscription(client, true, targetProjectId, nextLiveThreads);
 
         for (const delta of catchUpDeltas) {
           this.sendFrame(client.ws, {
@@ -1213,12 +1535,13 @@ export class WsGateway {
           const newlyAddedThread = !prevLiveThreads.has(entry.threadId);
           const needsReconnectSync = catchUpDeltas.length > 0 || !prevProjectId;
           if (newlyAddedThread || needsReconnectSync) {
+            const fullText = getLiveEntryText(entry);
             this.sendFrame(client.ws, {
               t: "stream.reset",
               mid: entry.messageId,
-              text: entry.text,
+              text: fullText,
             });
-            client.sentOff.set(entry.messageId, entry.text.length);
+            client.sentOff.set(entry.messageId, fullText.length);
           }
         }
 
@@ -1230,35 +1553,55 @@ export class WsGateway {
     }
 
     // Full synchronous snapshot with in-memory live streaming text merged in same event loop tick
-    const { seq, state } = this.readClientSnapshot(client, targetProjectId);
+    const snap = this.buildSerializedSnapshotFrame(
+      client,
+      targetProjectId,
+      redirected ? frame.projectId : undefined,
+      options?.snapshotCache,
+    );
 
-    client.subscribed = true;
-    client.projectId = targetProjectId;
-    client.liveThreads = nextLiveThreads;
-    client.lastSentSeq = seq;
+    this.updateClientSubscription(client, true, targetProjectId, nextLiveThreads);
+    client.lastSentSeq = snap.seq;
     if (targetProjectId) {
       this.lastSeqByProject.set(
         targetProjectId,
-        Math.max(this.lastSeqByProject.get(targetProjectId) ?? 0, seq),
+        Math.max(this.lastSeqByProject.get(targetProjectId) ?? 0, snap.seq),
       );
     }
     client.sentOff.clear();
 
     // Seed sentOff for every streaming item included in the snapshot so subsequent stream frames
     // resume seamlessly from the exact UTF-16 offset without duplication.
-    for (const item of Object.values(state.items)) {
-      if (item.kind === "message" && item.status === "streaming") {
-        client.sentOff.set(item.id, item.text.length);
-      }
+    for (const [mid, len] of snap.streamingLengths) {
+      client.sentOff.set(mid, len);
     }
 
-    this.sendFrame(client.ws, {
-      t: "snapshot",
-      ...(redirected ? { redirectedFrom: frame.projectId } : {}),
-      epoch: this.epoch,
-      seq,
-      state,
-    });
+    // If any live buffer in subscribed threads still has unsent text for this client
+    // (e.g. live-only message not yet present in snapshot items), mark it dirty for flush.
+    let markedDirty = false;
+    for (const entry of this.liveBuffers.values()) {
+      if (
+        !entry.completed &&
+        entry.projectId === targetProjectId &&
+        nextLiveThreads.has(entry.threadId) &&
+        (client.sentOff.get(entry.messageId) ?? 0) < entry.totalLen
+      ) {
+        this.dirtyLiveBuffers.add(entry);
+        markedDirty = true;
+      }
+    }
+    if (markedDirty) {
+      this.scheduleFlush();
+    }
+
+    const trackedClient = this.clients.get(client.ws);
+    if (trackedClient) {
+      this.sendSerializedFrame(trackedClient, snap.json);
+      return;
+    }
+    if (client.ws.readyState === WebSocket.OPEN) {
+      client.ws.send(snap.json);
+    }
   }
 
   private findCatchUpDeltas(
@@ -1278,8 +1621,10 @@ export class WsGateway {
     }
     const matching: DeltaHistoryEntry[] = [];
     let expectedPrev = lastSeq;
-    for (const entry of history) {
-      if (entry.seq <= lastSeq) {
+    const startIdx = Math.max(0, history.length - MAX_DELTA_REPLAY_BATCH);
+    for (let i = startIdx; i < history.length; i += 1) {
+      const entry = history[i];
+      if (!entry || entry.seq <= lastSeq) {
         continue;
       }
       if (entry.prevSeq !== expectedPrev) {
@@ -1316,7 +1661,7 @@ export class WsGateway {
     const live = this.liveBuffers.get(mid);
     const threadId = live?.threadId ?? this.commandQueue.getState().messages[mid]?.threadId;
     if (threadId && this.hiddenThread(threadId)) return;
-    const body = live ? live.text : (this.mainDb.readMessageBody(mid) ?? "");
+    const body = live ? getLiveEntryText(live) : (this.mainDb.readMessageBody(mid) ?? "");
     this.sendFrame(client.ws, {
       t: "body",
       mid,
@@ -1385,13 +1730,10 @@ export class WsGateway {
         !this.mainDb.getCommandReceipt(commandId)
       ) {
         if (payload.repoId !== undefined) assertSafeSegment("repoId", payload.repoId);
-        const state = this.commandQueue.getState();
         const projectId = payload.projectId;
         const roots =
-          payload.type === "AttachRepository"
-            ? Object.values(state.repositories)
-                .filter((r) => r.projectId === projectId)
-                .map((r) => r.rootPath)
+          payload.type === "AttachRepository" && projectId !== undefined
+            ? this.commandQueue.getRepositoriesForProject(projectId).map((r) => r.rootPath)
             : [];
         const checkout = await resolveRepositoryRoot(
           payload.rootPath ?? "",
@@ -1403,10 +1745,11 @@ export class WsGateway {
       }
       // Ensure client is auto-subscribed to newly created project before delta fires
       if (payload.type === "CreateProject" && client.projectId === "" && payload.projectId) {
-        client.projectId = payload.projectId;
+        const nextThreads = new Set(client.liveThreads);
         if (payload.primaryThreadId) {
-          client.liveThreads.add(payload.primaryThreadId);
+          nextThreads.add(payload.primaryThreadId);
         }
+        this.updateClientSubscription(client, client.subscribed, payload.projectId, nextThreads);
       }
 
       let result: ExecutedCommandResult;
@@ -1521,22 +1864,81 @@ export class WsGateway {
     return false;
   }
 
-  private readClientSnapshot(
+  private getCachedDbSnapshot(projectId: string, cache?: SnapshotBroadcastCache): CachedDbSnapshot {
+    const cached = cache?.dbSnapshots.get(projectId);
+    if (cached) {
+      return cached;
+    }
+    let liveTextMap: ReadonlyMap<string, string>;
+    if (cache) {
+      if (cache.liveTextMap === undefined) {
+        cache.liveTextMap = this.getLiveTextMap();
+      }
+      liveTextMap = cache.liveTextMap;
+    } else {
+      liveTextMap = this.getLiveTextMap();
+    }
+    const snap = this.mainDb.readWorkspaceSnapshot(projectId, liveTextMap, this.safeMode);
+    const streamingLengths: Array<readonly [string, number]> = [];
+    for (const itemId in snap.state.items) {
+      const item = snap.state.items[itemId];
+      if (item && item.kind === "message" && item.status === "streaming") {
+        streamingLengths.push([item.id, item.text.length]);
+      }
+    }
+    const entry: CachedDbSnapshot = {
+      seq: snap.seq,
+      state: snap.state,
+      streamingLengths,
+    };
+    cache?.dbSnapshots.set(projectId, entry);
+    return entry;
+  }
+
+  private buildSerializedSnapshotFrame(
     client: ClientSubscriptionState,
     projectId: string,
-  ): { readonly seq: number; readonly state: WorkspaceProjectionSnapshot } {
-    const snap = this.mainDb.readWorkspaceSnapshot(projectId, this.getLiveTextMap(), this.safeMode);
-    const extras = this.snapshotExtrasProvider?.() ?? {};
+    redirectedFrom: string | undefined,
+    cache?: SnapshotBroadcastCache,
+  ): {
+    readonly seq: number;
+    readonly streamingLengths: readonly (readonly [string, number])[];
+    readonly json: string;
+  } {
+    const baseSnap = this.getCachedDbSnapshot(projectId, cache);
     // Test stubs calling private `handleSubscribe` directly may omit `authContext`.
     const authContext: RemoteAuthContext =
       (client as { readonly authContext?: RemoteAuthContext }).authContext ?? LOCAL_AUTH_CONTEXT;
     const isLocal = authContext.mode === "local";
+    if (isLocal && cache) {
+      const cachedJson =
+        redirectedFrom === undefined
+          ? cache.localDirectFrames.get(projectId)
+          : cache.localRedirectedFrames?.get(projectId)?.get(redirectedFrom);
+      if (cachedJson !== undefined) {
+        return {
+          seq: baseSnap.seq,
+          streamingLengths: baseSnap.streamingLengths,
+          json: cachedJson,
+        };
+      }
+    }
+
+    let extras: SnapshotExtras;
+    if (cache) {
+      if (cache.extras === undefined) {
+        cache.extras = this.snapshotExtrasProvider?.() ?? {};
+      }
+      extras = cache.extras;
+    } else {
+      extras = this.snapshotExtrasProvider?.() ?? {};
+    }
     const state: WorkspaceProjectionSnapshot = {
-      ...snap.state,
-      ...(isLocal && this.mainDb.dbPath && this.mainDb.dbPath !== ":memory:"
+      ...baseSnap.state,
+      ...(isLocal && this.localProjectsPath !== undefined && this.localChatsPath !== undefined
         ? {
-            localProjectsPath: resolve(dirname(this.mainDb.dbPath), "projects"),
-            localChatsPath: resolve(dirname(this.mainDb.dbPath), "chats"),
+            localProjectsPath: this.localProjectsPath,
+            localChatsPath: this.localChatsPath,
           }
         : {}),
       // Paired device management is local-only; remote clients never see other devices.
@@ -1547,7 +1949,31 @@ export class WsGateway {
       ...(extras.daemonStatus !== undefined ? { daemonStatus: extras.daemonStatus } : {}),
       authContext,
     };
-    return { seq: snap.seq, state };
+    const json = JSON.stringify({
+      t: "snapshot",
+      ...(redirectedFrom !== undefined ? { redirectedFrom } : {}),
+      epoch: this.epoch,
+      seq: baseSnap.seq,
+      state,
+    });
+    if (isLocal && cache) {
+      if (redirectedFrom === undefined) {
+        cache.localDirectFrames.set(projectId, json);
+      } else {
+        cache.localRedirectedFrames ??= new Map();
+        let byRedirect = cache.localRedirectedFrames.get(projectId);
+        if (!byRedirect) {
+          byRedirect = new Map();
+          cache.localRedirectedFrames.set(projectId, byRedirect);
+        }
+        byRedirect.set(redirectedFrom, json);
+      }
+    }
+    return {
+      seq: baseSnap.seq,
+      streamingLengths: baseSnap.streamingLengths,
+      json,
+    };
   }
 
   private async executeCreatePullRequest(

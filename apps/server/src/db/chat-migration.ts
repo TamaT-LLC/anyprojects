@@ -9,8 +9,12 @@ import { THREAD_COLUMNS_SQL } from "./schema.js";
  * 親テーブルの再構築と旧メイン会話の分離をまとめて確定する。
  */
 export function migrateChatThreads(db: Database.Database, sink: EventSink): void {
+  if (
+    db.prepare("SELECT 1 FROM pragma_table_info('threads') WHERE name = 'chat_context_start'").get()
+  ) {
+    return;
+  }
   const columns = db.pragma("table_info(threads)") as { name: string }[];
-  if (columns.some((c) => c.name === "chat_context_start")) return;
   if (db.prepare("SELECT id FROM projects WHERE id=?").get(CHAT_SCOPE))
     throw new Error("Existing project ID conflicts with the chat subscription scope");
   db.pragma("foreign_keys = OFF");

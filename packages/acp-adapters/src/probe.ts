@@ -1,10 +1,11 @@
 import { spawn } from "node:child_process";
-import { createInterface } from "node:readline";
 import type { EngineCaps, EngineId } from "@anyprojects/contracts";
 import { deriveEngineCaps } from "./caps.js";
 import { type EngineSpawnSpec, getDefaultEngineSpawnSpec } from "./specs.js";
 import {
+  attachNdjsonLineSplitter,
   classifyAcpStdoutLine,
+  DEFAULT_MAX_NDJSON_LINE_LENGTH,
   DiagnosticRingBuffer,
   type ExtNotification,
 } from "./transport-filter.js";
@@ -27,10 +28,12 @@ export async function probeEngineInitialize(
   options?: {
     readonly spec?: EngineSpawnSpec;
     readonly timeoutMs?: number;
+    readonly maxStdoutLineLength?: number;
   },
 ): Promise<EngineProbeReport> {
   const spec = options?.spec ?? getDefaultEngineSpawnSpec(engine);
   const timeoutMs = options?.timeoutMs ?? 8000;
+  const maxStdoutLineLength = options?.maxStdoutLineLength ?? DEFAULT_MAX_NDJSON_LINE_LENGTH;
   const startedAt = Date.now();
   const nonJsonDiagnostics = new DiagnosticRingBuffer(32);
   const preInitNotifications: ExtNotification[] = [];
@@ -52,12 +55,16 @@ export async function probeEngineInitialize(
       }
     });
 
+    let detachStdout: (() => void) | undefined;
+
     const finish = (report: EngineProbeReport): void => {
       if (settled) {
         return;
       }
       settled = true;
       clearTimeout(timer);
+      detachStdout?.();
+      detachStdout = undefined;
       if (!child.killed) {
         child.kill("SIGTERM");
       }
@@ -90,59 +97,78 @@ export async function probeEngineInitialize(
       });
     });
 
-    const rl = createInterface({ input: child.stdout });
-    rl.on("line", (line) => {
-      const classified = classifyAcpStdoutLine(engine, line);
-      switch (classified.kind) {
-        case "empty":
-          return;
-        case "non_json":
-          nonJsonLineCount += 1;
-          nonJsonDiagnostics.push(classified.rawLine);
-          return;
-        case "ext_notification":
-          preInitNotifications.push(classified.notification);
-          return;
-        case "ext_request":
-          child.stdin.write(`${JSON.stringify(classified.reply)}\n`);
-          return;
-        case "acp_message": {
-          const msg = classified.message;
-          if (msg["id"] === 1) {
-            if (typeof msg["error"] === "object" && msg["error"] !== null) {
+    detachStdout = attachNdjsonLineSplitter(
+      child.stdout,
+      (line) => {
+        const classified = classifyAcpStdoutLine(engine, line);
+        switch (classified.kind) {
+          case "empty":
+            return;
+          case "non_json":
+            nonJsonLineCount += 1;
+            nonJsonDiagnostics.push(classified.rawLine);
+            return;
+          case "ext_notification":
+            preInitNotifications.push(classified.notification);
+            return;
+          case "ext_request":
+            child.stdin.write(`${JSON.stringify(classified.reply)}\n`);
+            return;
+          case "acp_message": {
+            const msg = classified.message;
+            if (msg["id"] === 1) {
+              if (typeof msg["error"] === "object" && msg["error"] !== null) {
+                finish({
+                  engine,
+                  ok: false,
+                  durationMs: Date.now() - startedAt,
+                  command: spec.command,
+                  args: spec.args,
+                  preInitVendorNotifications: preInitNotifications.map((n) => n.method),
+                  nonJsonLineCount,
+                  error: `JSON-RPC error: ${JSON.stringify(msg["error"])}`,
+                });
+                return;
+              }
+              const resultObj =
+                typeof msg["result"] === "object" && msg["result"] !== null
+                  ? (msg["result"] as Record<string, unknown>)
+                  : {};
+              const caps = deriveEngineCaps(engine, resultObj);
               finish({
                 engine,
-                ok: false,
+                ok: true,
                 durationMs: Date.now() - startedAt,
                 command: spec.command,
                 args: spec.args,
+                caps,
                 preInitVendorNotifications: preInitNotifications.map((n) => n.method),
                 nonJsonLineCount,
-                error: `JSON-RPC error: ${JSON.stringify(msg["error"])}`,
+                rawInitializeResult: resultObj,
               });
-              return;
             }
-            const resultObj =
-              typeof msg["result"] === "object" && msg["result"] !== null
-                ? (msg["result"] as Record<string, unknown>)
-                : {};
-            const caps = deriveEngineCaps(engine, resultObj);
-            finish({
-              engine,
-              ok: true,
-              durationMs: Date.now() - startedAt,
-              command: spec.command,
-              args: spec.args,
-              caps,
-              preInitVendorNotifications: preInitNotifications.map((n) => n.method),
-              nonJsonLineCount,
-              rawInitializeResult: resultObj,
-            });
+            return;
           }
-          return;
         }
-      }
-    });
+      },
+      {
+        maxLineLength: maxStdoutLineLength,
+        onOversizedLine: (observedLength) => {
+          nonJsonLineCount += 1;
+          nonJsonDiagnostics.push(`[oversized stdout line: ${String(observedLength)}]`);
+          finish({
+            engine,
+            ok: false,
+            durationMs: Date.now() - startedAt,
+            command: spec.command,
+            args: spec.args,
+            preInitVendorNotifications: preInitNotifications.map((n) => n.method),
+            nonJsonLineCount,
+            error: `ACP stdout line exceeded maximum length (${String(observedLength)} > ${String(maxStdoutLineLength)})`,
+          });
+        },
+      },
+    );
 
     child.on("exit", (code, signal) => {
       if (!settled) {

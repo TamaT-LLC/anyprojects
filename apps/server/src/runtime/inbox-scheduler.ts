@@ -7,7 +7,6 @@ import type {
 import { isHidden } from "@anyprojects/contracts";
 import { ulid } from "ulid";
 import type { MainDb } from "../db/main-db.js";
-import { isTurnActive } from "../orchestrator/state-machine.js";
 import type { CommandQueue, ExecutedCommandResult } from "./command-queue.js";
 
 export const DEFAULT_INBOX_DEBOUNCE_MS = 500;
@@ -108,14 +107,11 @@ export class InboxScheduler {
       return;
     }
     const state = this.commandQueue.getState();
-    for (const thread of Object.values(state.threads)) {
-      if (thread.role !== "coordinator" || isHidden(state.projects[thread.projectId])) {
+    for (const thread of this.commandQueue.getCoordinatorThreads()) {
+      if (isHidden(state.projects[thread.projectId])) {
         continue;
       }
-      const hasActiveTurn = Object.values(state.turns).some(
-        (t) => t.threadId === thread.id && isTurnActive(t.status),
-      );
-      if (!hasActiveTurn) {
+      if (!this.commandQueue.hasActiveTurnForThread(thread.id)) {
         this.onCoordinatorIdle(thread.projectId, thread.id);
       }
     }
@@ -147,47 +143,42 @@ export class InboxScheduler {
    * Untrusted items are omitted while a trusted turn is active so untrusted bodies cannot enter a trusted turn.
    */
   getPendingNotificationPointers(threadId: string): InboxNotificationPointer[] {
-    const state = this.commandQueue.getState();
-    const activeTurn = Object.values(state.turns).find(
-      (t) => t.threadId === threadId && isTurnActive(t.status),
-    );
+    const activeTurn = this.commandQueue.getActiveTurnForThread(threadId);
     const excludeUntrusted = activeTurn?.trustLevel === "trusted";
-    const pending = Object.values(state.inboxItems)
-      .filter(
-        (item) =>
-          item.threadId === threadId &&
-          item.status === "pending" &&
-          (!excludeUntrusted || item.trustLevel !== "untrusted"),
-      )
-      .sort((a, b) => a.createdSeq - b.createdSeq);
-    return pending.map(buildInboxPointer);
+    const pending = this.commandQueue.getPendingInboxItemsForThread(threadId);
+    if (pending.length === 0) {
+      return [];
+    }
+    const out: InboxNotificationPointer[] = [];
+    for (const item of pending) {
+      if (!excludeUntrusted || item.trustLevel !== "untrusted") {
+        out.push(buildInboxPointer(item));
+      }
+    }
+    return out;
   }
 
   /**
    * Formats delivered inbox pointer lines for a specific turn (used by `SessionManager.composePromptForTurn`).
    */
   getInboxLinesForTurn(threadId: string, turnId: string): string[] {
-    const state = this.commandQueue.getState();
-    const delivered = Object.values(state.inboxItems)
-      .filter(
-        (item) =>
-          item.threadId === threadId &&
-          item.status === "delivered" &&
-          item.deliveredTurnId === turnId,
-      )
-      .sort((a, b) => a.createdSeq - b.createdSeq);
-
+    const delivered = this.commandQueue.getDeliveredInboxItemsForTurn(threadId, turnId);
     if (delivered.length > 0) {
       return delivered.map(formatInboxPointerLine);
     }
     if (this.schedulerManagedTurns.has(turnId)) {
       return [];
     }
-    const turn = state.turns[turnId];
+    const turn = this.commandQueue.getState().turns[turnId];
     const excludeUntrusted = turn?.trustLevel !== "untrusted";
-    return this.getPendingInboxItems(threadId)
-      .filter((item) => !excludeUntrusted || item.trustLevel !== "untrusted")
-      .map(formatInboxPointerLine);
+    const pending = this.getPendingInboxItems(threadId);
+    const lines: string[] = [];
+    for (const item of pending) {
+      if (!excludeUntrusted || item.trustLevel !== "untrusted") {
+        lines.push(formatInboxPointerLine(item));
+      }
+    }
+    return lines;
   }
 
   getQueuedUserPromptCount(threadId: string): number {
@@ -204,10 +195,7 @@ export class InboxScheduler {
     const { projectId, threadId } = payload;
     this.clearDebounceTimer(threadId);
 
-    const state = this.commandQueue.getState();
-    const activeTurn = Object.values(state.turns).find(
-      (t) => t.threadId === threadId && isTurnActive(t.status),
-    );
+    const activeTurn = this.commandQueue.getActiveTurnForThread(threadId);
 
     // Case 1: Idle -> immediately merge all pending inbox items with the user message (no debounce)
     if (!activeTurn) {
@@ -378,10 +366,7 @@ export class InboxScheduler {
   }
 
   private getPendingInboxItems(threadId: string): CoordinatorInboxItem[] {
-    const state = this.commandQueue.getState();
-    return Object.values(state.inboxItems)
-      .filter((item) => item.threadId === threadId && item.status === "pending")
-      .sort((a, b) => a.createdSeq - b.createdSeq);
+    return this.commandQueue.getPendingInboxItemsForThread(threadId);
   }
 
   private clearDebounceTimer(threadId: string): void {
@@ -403,9 +388,9 @@ export class InboxScheduler {
         event.payload.target.kind === "project" &&
         event.payload.operation !== "rename"
       ) {
-        for (const thread of Object.values(result.state.threads)) {
-          if (thread.projectId !== event.projectId || thread.role !== "coordinator") continue;
-          if (isHidden(result.state.projects[event.projectId])) this.clearDebounceTimer(thread.id);
+        const hidden = isHidden(result.state.projects[event.projectId]);
+        for (const thread of this.commandQueue.getCoordinatorThreadsForProject(event.projectId)) {
+          if (hidden) this.clearDebounceTimer(thread.id);
           else this.scheduleOrEvaluateCoordinator(event.projectId, thread.id);
         }
       } else if (event.eventType === "InboxItemEnqueued") {
@@ -418,6 +403,8 @@ export class InboxScheduler {
         event.eventType === "TurnFailed" ||
         event.eventType === "TurnInterrupted"
       ) {
+        this.schedulerManagedTurns.delete(event.payload.turnId);
+        this.priorityDirectiveByTurn.delete(event.payload.turnId);
         const thread = result.state.threads[event.payload.threadId];
         if (thread?.role === "coordinator") {
           this.onCoordinatorIdle(event.projectId, thread.id);
@@ -425,9 +412,7 @@ export class InboxScheduler {
       } else if (event.eventType === "AutonomousLoopResumed") {
         const coord =
           (event.payload.threadId ? result.state.threads[event.payload.threadId] : undefined) ??
-          Object.values(result.state.threads).find(
-            (t) => t.projectId === event.projectId && t.role === "coordinator",
-          );
+          this.commandQueue.getCoordinatorThreadForProject(event.projectId);
         if (coord) {
           this.scheduleOrEvaluateCoordinator(event.projectId, coord.id);
         }
@@ -475,17 +460,13 @@ export class InboxScheduler {
       return;
     }
 
-    const activeTurn = Object.values(state.turns).find(
-      (t) => t.threadId === threadId && isTurnActive(t.status),
-    );
-    if (activeTurn) {
+    if (this.commandQueue.hasActiveTurnForThread(threadId)) {
       // Coordinator is busy; pending items will be piggybacked on MCP tool responses
       // and evaluated again as soon as the active turn completes.
       return;
     }
 
-    const pending = this.getPendingInboxItems(threadId);
-    if (!pending.some((item) => item.wakes)) {
+    if (!this.commandQueue.hasWakingPendingInboxForThread(threadId)) {
       return;
     }
 
@@ -547,10 +528,7 @@ export class InboxScheduler {
         return null;
       }
 
-      const activeTurn = Object.values(state.turns).find(
-        (t) => t.threadId === threadId && isTurnActive(t.status),
-      );
-      if (activeTurn) {
+      if (this.commandQueue.hasActiveTurnForThread(threadId)) {
         return null;
       }
 

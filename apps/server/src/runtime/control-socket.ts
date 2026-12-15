@@ -25,6 +25,8 @@ const DEFAULT_POLL_LIMIT = 100;
 const SOCKET_FILE_MODE = 0o600;
 /** Drops a client whose single NDJSON line grows beyond this many bytes without a newline. */
 const MAX_LINE_BYTES = 1024 * 1024;
+/** Upper bound for `socket.destroySoon()` to flush responses to a slow peer before forced destroy. */
+const DEFAULT_GRACEFUL_CLOSE_TIMEOUT_MS = 5_000;
 
 export class ControlSocketMethodError extends Error {
   constructor(
@@ -64,6 +66,7 @@ export class DesktopNotificationHub {
   private readonly nextId: () => string;
   private readonly events: DesktopNotificationEvent[] = [];
   private readonly listeners = new Set<(event: DesktopNotificationEvent) => void>();
+  private isMonotonic = true;
 
   constructor(options: DesktopNotificationHubOptions = {}) {
     const capacity = options.capacity ?? DEFAULT_NOTIFICATION_CAPACITY;
@@ -84,15 +87,30 @@ export class DesktopNotificationHub {
       id: this.nextId(),
       createdAt: createdAt ?? this.now(),
     };
+    const prev = this.events.at(-1);
+    if (prev !== undefined && event.id <= prev.id) {
+      this.isMonotonic = false;
+    }
     this.events.push(event);
     if (this.events.length > this.capacity) {
       this.events.splice(0, this.events.length - this.capacity);
     }
-    for (const listener of [...this.listeners]) {
-      try {
-        listener(event);
-      } catch {
-        // A failing subscriber must not block the others or the publisher.
+    if (this.listeners.size === 1) {
+      const onlyListener = this.listeners.values().next().value;
+      if (onlyListener) {
+        try {
+          onlyListener(event);
+        } catch {
+          // A failing subscriber must not block the others or the publisher.
+        }
+      }
+    } else if (this.listeners.size > 1) {
+      for (const listener of [...this.listeners]) {
+        try {
+          listener(event);
+        } catch {
+          // A failing subscriber must not block the others or the publisher.
+        }
       }
     }
     return event;
@@ -101,12 +119,41 @@ export class DesktopNotificationHub {
   poll(params: NotificationsPollParams = {}): NotificationsPollResult {
     const afterId = params.afterId ?? null;
     const limit = normalizePollLimit(params.limit);
-    const pending =
-      afterId === null ? this.events : this.events.filter((event) => event.id > afterId);
+    const total = this.events.length;
+    if (total === 0) {
+      return { events: [], cursor: afterId };
+    }
+    if (afterId === null) {
+      const events = this.events.slice(0, limit);
+      const last = events.at(-1);
+      const cursor = last
+        ? last.id
+        : ((this.events[total - 1] as DesktopNotificationEvent).id ?? null);
+      return { events, cursor };
+    }
+    if (this.isMonotonic) {
+      const tail = this.events[total - 1] as DesktopNotificationEvent;
+      if (tail.id <= afterId) {
+        return { events: [], cursor: afterId };
+      }
+      let lo = 0;
+      let hi = total;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if ((this.events[mid] as DesktopNotificationEvent).id <= afterId) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+      const events = this.events.slice(lo, lo + limit);
+      const last = events.at(-1);
+      return { events, cursor: last ? last.id : afterId };
+    }
+    const pending = this.events.filter((event) => event.id > afterId);
     const events = pending.slice(0, limit);
     const last = events.at(-1);
-    const cursor = last ? last.id : afterId !== null ? afterId : (this.events.at(-1)?.id ?? null);
-    return { events, cursor };
+    return { events, cursor: last ? last.id : afterId };
   }
 
   subscribe(listener: (event: DesktopNotificationEvent) => void): () => void {
@@ -129,10 +176,24 @@ export interface ControlSocketSession {
   close(): void;
 }
 
+export interface ControlSocketTransport {
+  readonly destroyed: boolean;
+  readonly writable: boolean;
+  setEncoding(encoding: BufferEncoding): unknown;
+  on(event: "data", listener: (chunk: string) => void): unknown;
+  on(event: "error", listener: () => void): unknown;
+  on(event: "close", listener: () => void): unknown;
+  write(chunk: string): unknown;
+  pause?(): unknown;
+  destroySoon?(): unknown;
+  destroy(): unknown;
+}
+
 export interface ControlSocketServerOptions {
   readonly controller: ControlSocketDaemonController;
   readonly notifications: DesktopNotificationHub;
   readonly platform?: NodeJS.Platform;
+  readonly gracefulCloseTimeoutMs?: number;
 }
 
 type MethodOutcome =
@@ -201,7 +262,11 @@ export class ControlSocketServer {
   private readonly controller: ControlSocketDaemonController;
   private readonly notifications: DesktopNotificationHub;
   private readonly platform: NodeJS.Platform;
+  private readonly gracefulCloseTimeoutMs: number;
   private readonly sessions = new Set<SessionState>();
+  private readonly subscribedSessions = new Set<SessionState>();
+  private readonly transports = new Map<ControlSocketTransport, () => void>();
+  private unsubscribeNotifications: (() => void) | null = null;
   private server: Server | null = null;
   private sockPath: string | null = null;
 
@@ -209,6 +274,12 @@ export class ControlSocketServer {
     this.controller = options.controller;
     this.notifications = options.notifications;
     this.platform = options.platform ?? process.platform;
+    this.gracefulCloseTimeoutMs =
+      options.gracefulCloseTimeoutMs !== undefined &&
+      Number.isFinite(options.gracefulCloseTimeoutMs) &&
+      options.gracefulCloseTimeoutMs > 0
+        ? options.gracefulCloseTimeoutMs
+        : DEFAULT_GRACEFUL_CLOSE_TIMEOUT_MS;
   }
 
   createSession(write: (line: string) => void): ControlSocketSession {
@@ -221,21 +292,83 @@ export class ControlSocketServer {
   } {
     const state = new SessionState(write);
     this.sessions.add(state);
+    state.onClose(() => {
+      this.sessions.delete(state);
+      this.unsubscribeSession(state);
+    });
     const session: ControlSocketSession = {
       handleLine: (line) => this.handleLine(state, line),
       close: () => {
         state.close();
-        this.sessions.delete(state);
       },
     };
     return { state, session };
   }
 
-  pushStatus(status: DaemonStatusSnapshot): void {
-    for (const state of this.sessions) {
-      if (state.subscribed) {
-        state.send({ kind: "push", topic: "status", status });
+  private subscribeSession(state: SessionState): void {
+    if (state.closed) {
+      return;
+    }
+    state.subscribed = true;
+    this.subscribedSessions.add(state);
+    if (this.unsubscribeNotifications === null) {
+      this.unsubscribeNotifications = this.notifications.subscribe((event) => {
+        this.pushNotification(event);
+      });
+    }
+  }
+
+  private unsubscribeSession(state: SessionState): void {
+    this.subscribedSessions.delete(state);
+    if (this.subscribedSessions.size === 0 && this.unsubscribeNotifications !== null) {
+      this.unsubscribeNotifications();
+      this.unsubscribeNotifications = null;
+    }
+  }
+
+  private pushNotification(event: DesktopNotificationEvent): void {
+    if (this.subscribedSessions.size === 0) {
+      return;
+    }
+    let encoded: string;
+    try {
+      encoded = encodeControlSocketLine({ kind: "push", topic: "notification", event });
+    } catch {
+      for (const state of [...this.subscribedSessions]) {
+        state.close();
       }
+      return;
+    }
+    if (this.subscribedSessions.size === 1) {
+      const only = this.subscribedSessions.values().next().value;
+      only?.sendRaw(encoded);
+      return;
+    }
+    for (const state of [...this.subscribedSessions]) {
+      state.sendRaw(encoded);
+    }
+  }
+
+  pushStatus(status: DaemonStatusSnapshot): void {
+    if (this.subscribedSessions.size === 0) {
+      return;
+    }
+    let encoded: string;
+    try {
+      encoded = encodeControlSocketLine({ kind: "push", topic: "status", status });
+    } catch {
+      for (const state of [...this.subscribedSessions]) {
+        state.close();
+      }
+      return;
+    }
+    if (this.subscribedSessions.size === 1) {
+      const only = this.subscribedSessions.values().next().value;
+      only?.sendRaw(encoded);
+      return;
+    }
+    for (const state of [...this.subscribedSessions]) {
+      state.sendRaw(encoded);
     }
   }
 
@@ -263,10 +396,18 @@ export class ControlSocketServer {
   }
 
   async close(): Promise<void> {
-    for (const state of this.sessions) {
+    for (const state of [...this.sessions]) {
       state.close();
     }
     this.sessions.clear();
+    this.subscribedSessions.clear();
+    for (const [transport, cleanup] of [...this.transports]) {
+      cleanup();
+      transport.destroy();
+    }
+    this.transports.clear();
+    this.unsubscribeNotifications?.();
+    this.unsubscribeNotifications = null;
     const server = this.server;
     this.server = null;
     if (server) {
@@ -282,37 +423,115 @@ export class ControlSocketServer {
   }
 
   private attachSocket(socket: Socket): void {
+    this.attachTransport(socket);
+  }
+
+  attachTransport(socket: ControlSocketTransport): void {
+    let gracefulCloseTimer: NodeJS.Timeout | null = null;
+    const clearGracefulCloseTimer = (): void => {
+      if (gracefulCloseTimer !== null) {
+        clearTimeout(gracefulCloseTimer);
+        gracefulCloseTimer = null;
+      }
+    };
+    this.transports.set(socket, clearGracefulCloseTimer);
     const { state, session } = this.openSession((line) => {
       if (!socket.destroyed && socket.writable) {
         socket.write(line);
       }
     });
+    let gracefulClose = false;
     state.onClose(() => {
+      if (gracefulClose && typeof socket.destroySoon === "function") {
+        try {
+          socket.destroySoon();
+        } catch {
+          clearGracefulCloseTimer();
+          this.transports.delete(socket);
+          socket.destroy();
+          return;
+        }
+        if (!socket.destroyed && this.transports.has(socket) && gracefulCloseTimer === null) {
+          gracefulCloseTimer = setTimeout(() => {
+            gracefulCloseTimer = null;
+            this.transports.delete(socket);
+            if (!socket.destroyed) {
+              socket.destroy();
+            }
+          }, this.gracefulCloseTimeoutMs);
+          gracefulCloseTimer.unref();
+        }
+        return;
+      }
+      clearGracefulCloseTimer();
+      this.transports.delete(socket);
       socket.destroy();
     });
     let buffer = "";
+    let pendingBytes = 0;
+    let rejectingInput = false;
     let chain = Promise.resolve();
+    const closeAfterPendingLines = (): void => {
+      rejectingInput = true;
+      buffer = "";
+      pendingBytes = 0;
+      socket.pause?.();
+      chain = chain.finally(() => {
+        gracefulClose = true;
+        session.close();
+      });
+    };
     socket.setEncoding("utf8");
     socket.on("data", (chunk: string) => {
-      buffer += chunk;
-      if (Buffer.byteLength(buffer, "utf8") > MAX_LINE_BYTES && !buffer.includes("\n")) {
-        socket.destroy();
+      if (socket.destroyed || rejectingInput) {
         return;
       }
-      let newline = buffer.indexOf("\n");
-      while (newline >= 0) {
-        const line = buffer.slice(0, newline);
-        buffer = buffer.slice(newline + 1);
-        if (line.trim().length > 0) {
-          chain = chain.then(() => session.handleLine(line));
+      const searchFrom = buffer.length;
+      buffer += chunk;
+      pendingBytes += Buffer.byteLength(chunk, "utf8");
+      let newline = buffer.indexOf("\n", searchFrom);
+      if (newline === -1) {
+        if (pendingBytes > MAX_LINE_BYTES) {
+          closeAfterPendingLines();
         }
-        newline = buffer.indexOf("\n");
+        return;
+      }
+      let start = 0;
+      while (newline >= 0) {
+        const line = buffer.slice(start, newline);
+        start = newline + 1;
+        if (Buffer.byteLength(line, "utf8") > MAX_LINE_BYTES) {
+          closeAfterPendingLines();
+          return;
+        }
+        if (line.trim().length > 0) {
+          chain = chain.then(() => session.handleLine(line)).catch(() => session.close());
+        }
+        newline = buffer.indexOf("\n", start);
+      }
+      if (start === buffer.length) {
+        buffer = "";
+        pendingBytes = 0;
+      } else {
+        buffer = buffer.slice(start);
+        pendingBytes = Buffer.byteLength(buffer, "utf8");
+        if (pendingBytes > MAX_LINE_BYTES) {
+          closeAfterPendingLines();
+        }
       }
     });
     socket.on("error", () => {
+      clearGracefulCloseTimer();
+      this.transports.delete(socket);
+      gracefulClose = false;
       session.close();
+      if (!socket.destroyed) {
+        socket.destroy();
+      }
     });
     socket.on("close", () => {
+      clearGracefulCloseTimer();
+      this.transports.delete(socket);
       session.close();
     });
   }
@@ -411,7 +630,7 @@ export class ControlSocketServer {
       case "notifications.poll":
         return this.handlePoll(params);
       case "notifications.subscribe":
-        state.subscribe(this.notifications);
+        this.subscribeSession(state);
         return { ok: true, result: { subscribed: true } };
     }
   }
@@ -471,7 +690,6 @@ function badRequest(message: string): MethodOutcome {
 class SessionState {
   closed = false;
   subscribed = false;
-  private unsubscribe: (() => void) | null = null;
   private readonly closeListeners: Array<() => void> = [];
 
   constructor(private readonly write: (line: string) => void) {}
@@ -480,21 +698,25 @@ class SessionState {
     if (this.closed) {
       return;
     }
+    let encoded: string;
     try {
-      this.write(encodeControlSocketLine(message));
+      encoded = encodeControlSocketLine(message);
+    } catch {
+      this.close();
+      return;
+    }
+    this.sendRaw(encoded);
+  }
+
+  sendRaw(encodedLine: string): void {
+    if (this.closed) {
+      return;
+    }
+    try {
+      this.write(encodedLine);
     } catch {
       this.close();
     }
-  }
-
-  subscribe(hub: DesktopNotificationHub): void {
-    this.subscribed = true;
-    if (this.unsubscribe) {
-      return;
-    }
-    this.unsubscribe = hub.subscribe((event) => {
-      this.send({ kind: "push", topic: "notification", event });
-    });
   }
 
   onClose(listener: () => void): void {
@@ -507,8 +729,6 @@ class SessionState {
     }
     this.closed = true;
     this.subscribed = false;
-    this.unsubscribe?.();
-    this.unsubscribe = null;
     for (const listener of this.closeListeners.splice(0)) {
       listener();
     }

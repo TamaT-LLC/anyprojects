@@ -92,6 +92,7 @@ const CI_STREAM = "failure";
 const SLACK_BACKOFF_BASE_MS = 1_000;
 const SLACK_BACKOFF_MAX_MS = 60_000;
 const MAX_SLACK_RETRY_QUEUE = 200;
+const MAX_CRON_CACHE_SIZE = 512;
 
 interface PendingSlackRetry {
   readonly subscriptionId: string;
@@ -276,8 +277,12 @@ export class SubscriptionRunner {
   /** Re-reads subscriptions after CRUD: resets poll timers of changed configs, reconciles Slack. */
   refresh(): void {
     const present = new Set<string>();
+    const enabled: SubscriptionRecord[] = [];
     for (const subscription of this.deps.listSubscriptions()) {
       present.add(subscription.id);
+      if (subscription.enabled) {
+        enabled.push(subscription);
+      }
       const key = `${subscription.enabled}:${JSON.stringify(subscription.config)}`;
       if (this.configKeys.get(subscription.id) !== key) {
         this.configKeys.set(subscription.id, key);
@@ -290,7 +295,7 @@ export class SubscriptionRunner {
         this.lastPolledAt.delete(id);
       }
     }
-    void this.reconcileSlack();
+    void this.reconcileSlack(enabled);
     if (this.tickTimer && !this.stopped) {
       void this.tick().catch(() => undefined);
     }
@@ -307,12 +312,13 @@ export class SubscriptionRunner {
       await this.slackQueue;
       return;
     }
-    const work: Promise<unknown>[] = [this.reconcileSlack()];
+    const enabled = this.enabledSubscriptions();
+    const work: Promise<unknown>[] = [this.reconcileSlack(enabled)];
     if (this.canFire() && this.slackRetryQueue.length > 0) {
       this.slackQueue = this.slackQueue.then(() => this.flushSlackRetries());
     }
     if (this.deps.getDaemonPhase() === "running") {
-      for (const subscription of this.enabledSubscriptions()) {
+      for (const subscription of enabled) {
         if (this.inFlight.has(subscription.id)) {
           continue;
         }
@@ -546,6 +552,12 @@ export class SubscriptionRunner {
       } catch (err) {
         parsed = err instanceof Error ? err : new Error(String(err));
       }
+      if (this.cronCache.size >= MAX_CRON_CACHE_SIZE) {
+        const oldestKey = this.cronCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.cronCache.delete(oldestKey);
+        }
+      }
       this.cronCache.set(expression, parsed);
     }
     if (parsed instanceof Error) {
@@ -565,19 +577,27 @@ export class SubscriptionRunner {
       return EMPTY_OUTCOME;
     }
     const config = subscription.config;
-    let slot: string;
+    let parts: ReturnType<typeof getZonedMinuteParts>;
     let matches: boolean;
     try {
-      const parts = getZonedMinuteParts(now, config.timezone ?? null);
+      parts = getZonedMinuteParts(now, config.timezone ?? null);
       matches = cronMatches(this.parseCron(config.schedule), parts);
-      slot = formatMinuteSlot(parts);
     } catch (err) {
       const error = `invalid cron subscription: ${errorMessage(err)}`;
       await this.reportState(subscription, error);
       return { triggered: 0, error };
     }
-    if (!matches || readCronLastSlot(subscription) === slot || !this.canFire()) {
-      await this.reportState(subscription, null);
+    if (!matches) {
+      if (subscription.lastError !== null) {
+        await this.reportState(subscription, null);
+      }
+      return EMPTY_OUTCOME;
+    }
+    const slot = formatMinuteSlot(parts);
+    if (readCronLastSlot(subscription) === slot || !this.canFire()) {
+      if (subscription.lastError !== null) {
+        await this.reportState(subscription, null);
+      }
       return EMPTY_OUTCOME;
     }
     try {
@@ -642,9 +662,12 @@ export class SubscriptionRunner {
   }
 
   /** Opens/closes the shared Socket Mode connection to match the enabled Slack subscriptions. */
-  private reconcileSlack(): Promise<void> {
-    const wanted =
-      !this.stopped && !this.deps.isSafeMode() && this.enabledSlackSubscriptions().length > 0;
+  private reconcileSlack(preloadedEnabled?: readonly SubscriptionRecord[]): Promise<void> {
+    const hasEnabledSlack =
+      preloadedEnabled !== undefined
+        ? preloadedEnabled.some((s) => s.config.source === "slack")
+        : this.enabledSlackSubscriptions().length > 0;
+    const wanted = !this.stopped && !this.deps.isSafeMode() && hasEnabledSlack;
     if (!wanted) {
       this.closeSlack();
       return this.slack.connecting ?? Promise.resolve();

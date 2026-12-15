@@ -95,15 +95,26 @@ export async function highlightLinesWithShiki(
     });
 
     // Guarantee exact line count parity with input lines (zero layout shift)
-    return lines.map((rawLine, index) => {
-      const lineTokens = tokenLines[index];
+    const count = lines.length;
+    const out = new Array<readonly { readonly content: string; readonly color?: string }[]>(count);
+    for (let i = 0; i < count; i += 1) {
+      const lineTokens = tokenLines[i];
       if (!lineTokens || lineTokens.length === 0) {
-        return rawLine.length > 0 ? [{ content: rawLine }] : [];
+        const rawLine = lines[i] ?? "";
+        out[i] = rawLine.length > 0 ? [{ content: rawLine }] : [];
+        continue;
       }
-      return lineTokens.map((tok) =>
-        tok.color ? { content: tok.content, color: tok.color } : { content: tok.content },
-      );
-    });
+      const mapped: { readonly content: string; readonly color?: string }[] = [];
+      for (let j = 0; j < lineTokens.length; j += 1) {
+        const tok = lineTokens[j];
+        if (!tok) continue;
+        mapped.push(
+          tok.color ? { content: tok.content, color: tok.color } : { content: tok.content },
+        );
+      }
+      out[i] = mapped;
+    }
+    return out;
   } catch {
     return createPlainTokens(lines);
   }

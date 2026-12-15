@@ -50,10 +50,13 @@ async function openSocketModeUrl(appToken: string): Promise<string> {
 }
 
 function rawDataToString(data: RawData): string {
+  if (Buffer.isBuffer(data)) {
+    return data.toString("utf8");
+  }
   if (Array.isArray(data)) {
     return Buffer.concat(data).toString("utf8");
   }
-  return Buffer.from(data instanceof ArrayBuffer ? new Uint8Array(data) : data).toString("utf8");
+  return Buffer.from(data).toString("utf8");
 }
 
 /** Resolves the bot's own Slack user ID via `auth.test` when a bot token is available. */
@@ -237,12 +240,24 @@ export function matchesSlackSubscription(
   ) {
     return false;
   }
-  const keywords = (config.keywords ?? []).map((k) => k.trim().toLowerCase()).filter(Boolean);
-  if (keywords.length === 0) {
+  const rawKeywords = config.keywords;
+  if (!rawKeywords || rawKeywords.length === 0) {
     return true;
   }
-  const text = event.text.toLowerCase();
-  return keywords.some((keyword) => text.includes(keyword));
+  let hasKeyword = false;
+  let lowerText: string | null = null;
+  for (const rawKeyword of rawKeywords) {
+    const keyword = rawKeyword.trim().toLowerCase();
+    if (keyword.length === 0) {
+      continue;
+    }
+    hasKeyword = true;
+    lowerText ??= event.text.toLowerCase();
+    if (lowerText.includes(keyword)) {
+      return true;
+    }
+  }
+  return !hasKeyword;
 }
 
 export function slackEventToExternal(event: SlackMessageEvent): ExternalEvent {

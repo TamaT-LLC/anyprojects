@@ -7,11 +7,82 @@ export const CHAT_SCOPE = "@chats";
 
 export type ThreadRole = "coordinator" | "worker" | "chat";
 
+function isJsWhitespace(code: number): boolean {
+  if (code <= 0x20) {
+    return code === 0x20 || (code >= 0x09 && code <= 0x0d);
+  }
+  if (code < 0xa0) {
+    return false;
+  }
+  return (
+    code === 0xa0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000 ||
+    code === 0xfeff
+  );
+}
+
 /** 初回の発話だけで名前を作る。追加の推論や外部送信を行わない。 */
 export function chatTitle(text: string): string {
-  const first = text.trim().split(/\r?\n/, 1)[0]?.trim().replace(/\s+/g, " ") ?? "";
-  const chars = Array.from(first);
-  return chars.length > 56 ? `${chars.slice(0, 55).join("")}…` : first || "New chat";
+  const len = text.length;
+  let i = 0;
+  while (i < len && isJsWhitespace(text.charCodeAt(i))) {
+    i += 1;
+  }
+  if (i >= len) {
+    return "New chat";
+  }
+
+  let out = "";
+  let out55 = "";
+  let codePointCount = 0;
+  let pendingSpace = false;
+
+  while (i < len) {
+    const code = text.charCodeAt(i);
+    if (code === 0x0a || (code === 0x0d && i + 1 < len && text.charCodeAt(i + 1) === 0x0a)) {
+      break;
+    }
+    if (isJsWhitespace(code)) {
+      pendingSpace = true;
+      i += 1;
+      continue;
+    }
+    if (pendingSpace) {
+      pendingSpace = false;
+      codePointCount += 1;
+      if (codePointCount > 56) {
+        return `${out55}…`;
+      }
+      out += " ";
+      if (codePointCount === 55) {
+        out55 = out;
+      }
+    }
+    let step = 1;
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        step = 2;
+      }
+    }
+    codePointCount += 1;
+    if (codePointCount > 56) {
+      return `${out55}…`;
+    }
+    out += step === 1 ? (text[i] as string) : text.slice(i, i + 2);
+    if (codePointCount === 55) {
+      out55 = out;
+    }
+    i += step;
+  }
+
+  return out || "New chat";
 }
 
 export type ThreadOrigin = "primary" | "spawned" | "btw" | "fork" | "arena";

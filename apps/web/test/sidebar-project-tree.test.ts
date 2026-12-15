@@ -9,12 +9,15 @@ import { createMemo, createRoot, createSignal } from "solid-js";
 import { describe, expect, it, vi } from "vitest";
 import {
   areStringListsEqual,
+  areTreeItemsVisuallyEqual,
+  buildLibraryMenuKey,
   buildWorkerThreadInput,
   computePendingPermissionCountsForLoadedProject,
   computeProjectAggregateStatus,
   getNewThreadDraftFromMap,
   groupProjectTreeThreads,
   type NewThreadDraft,
+  type ProjectTreeThreadItem,
   partitionProjectTreeThreads,
   patchNewThreadDraftMap,
   resetNewThreadDraftInMap,
@@ -558,5 +561,76 @@ describe("Multi-project sidebar tree & cross-project summaries", () => {
 
     expect(grouped["proj-1"]?.[0]?.pendingPermissionCount).toBe(1);
     expect(computeProjectAggregateStatus(grouped["proj-1"] ?? []).pendingPermissionCount).toBe(1);
+  });
+
+  it("areTreeItemsVisuallyEqual detects changes in #16-#18 thread fields (repoId, revision, library, summary->loaded)", () => {
+    const baseThread = makeThread("t-1", "proj-1", "worker", {
+      repoId: "repo-a",
+      revision: 1,
+      library: { status: "active", version: 1, changedAt: 1000 },
+    });
+    const base: ProjectTreeThreadItem = {
+      id: "t-1",
+      projectId: "proj-1",
+      role: "worker",
+      origin: "spawned",
+      title: "Worker",
+      preferredEngine: "codex",
+      status: "idle",
+      readOnly: false,
+      remindAt: null,
+      pendingPermissionCount: 0,
+      conflictCount: 0,
+      createdAt: 1000,
+      thread: baseThread,
+    };
+
+    expect(areTreeItemsVisuallyEqual(base, { ...base, thread: { ...baseThread } })).toBe(true);
+    // Summary-only -> loaded thread transition
+    const { thread: _omitted, ...summaryOnly } = base;
+    expect(areTreeItemsVisuallyEqual(summaryOnly, base)).toBe(false);
+    // #16 multi-repo target change
+    expect(
+      areTreeItemsVisuallyEqual(base, { ...base, thread: { ...baseThread, repoId: "repo-b" } }),
+    ).toBe(false);
+    // #17 optimistic concurrency revision change for chat move
+    expect(
+      areTreeItemsVisuallyEqual(base, { ...base, thread: { ...baseThread, revision: 2 } }),
+    ).toBe(false);
+    // #18 library version / status change for rename/archive/trash
+    expect(
+      areTreeItemsVisuallyEqual(base, {
+        ...base,
+        thread: { ...baseThread, library: { status: "active", version: 2, changedAt: 2000 } },
+      }),
+    ).toBe(false);
+    expect(
+      areTreeItemsVisuallyEqual(base, {
+        ...base,
+        thread: { ...baseThread, library: { status: "archived", version: 1, changedAt: 2000 } },
+      }),
+    ).toBe(false);
+  });
+
+  it("builds collision-free library menu keys for IDs containing delimiters and preserves localeCompare tie-breakers", () => {
+    expect(buildLibraryMenuKey("a:b", "c")).not.toBe(buildLibraryMenuKey("a", "b:c"));
+    expect(buildLibraryMenuKey("a:b")).not.toBe(buildLibraryMenuKey("a", "b"));
+    expect(buildLibraryMenuKey("a:b", "c")).toBe(buildLibraryMenuKey("a:b", "c"));
+
+    const p1 = makeProject("proj-1", "Alpha", 100);
+    const tAlpha = makeThread("alpha", "proj-1", "worker", { createdAt: 500, updatedAt: 500 });
+    const tBeta = makeThread("Beta", "proj-1", "worker", { createdAt: 500, updatedAt: 500 });
+    const grouped = groupProjectTreeThreads({
+      projects: [p1],
+      activeProjectId: "proj-1",
+      loadedProjectId: "proj-1",
+      activeThreads: [tBeta, tAlpha],
+      threadSummaries: {},
+      pendingPermissionCountByThread: {},
+      conflictsByThread: {},
+    });
+    expect((grouped["proj-1"] ?? []).map((item) => item.id)).toEqual(
+      ["Beta", "alpha"].sort((a, b) => a.localeCompare(b)),
+    );
   });
 });

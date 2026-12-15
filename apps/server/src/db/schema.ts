@@ -402,6 +402,70 @@ CREATE TABLE IF NOT EXISTS pending_worker_launches (
 );
 `;
 
+/**
+ * Secondary performance indexes created after legacy column migrations so older
+ * databases receive newly-added columns before index creation runs.
+ */
+export const MAIN_DB_INDEXES_SQL = `
+-- Event log: partial covering index for global circuit events (zero write cost for normal events)
+CREATE INDEX IF NOT EXISTS idx_event_log_circuit_seq
+  ON event_log(seq) WHERE event_type = 'EngineCircuitUpdated';
+-- Event log: unified (event_type, project_id, seq) index covering both project-scoped and global
+-- event_type lookups (conflicts, PRs, violations, shared context latest version, autonomous loop,
+-- failover history, and arena command receipts)
+CREATE INDEX IF NOT EXISTS idx_event_log_type_project_seq
+  ON event_log(event_type, project_id, seq);
+
+-- Projection table indexes matching hot snapshot, summary, recovery, and EventSink queries
+CREATE INDEX IF NOT EXISTS idx_project_repos_project
+  ON project_repositories(project_id, is_primary);
+-- Replace legacy idx_threads_project_created with active-only covering index for snapshot joins
+-- and active-thread queries (both project-scoped and CHAT_SCOPE project_id IS NULL).
+DROP INDEX IF EXISTS idx_threads_project_created;
+CREATE INDEX IF NOT EXISTS idx_threads_active_project_created
+  ON threads(project_id, created_at, id) WHERE library_status = 'active';
+CREATE INDEX IF NOT EXISTS idx_threads_active_created
+  ON threads(created_at) WHERE library_status = 'active';
+CREATE INDEX IF NOT EXISTS idx_threads_hidden_chats
+  ON threads(library_changed_at DESC) WHERE role = 'chat' AND library_status <> 'active';
+CREATE INDEX IF NOT EXISTS idx_threads_coordinators
+  ON threads(project_id, id) WHERE role = 'coordinator';
+CREATE INDEX IF NOT EXISTS idx_pending_worker_launches_project
+  ON pending_worker_launches(project_id);
+CREATE INDEX IF NOT EXISTS idx_outbox_active_worktree_project
+  ON outbox(project_id, effect_type)
+  WHERE status IN ('pending', 'processing')
+    AND effect_type IN ('CREATE_WORKTREE', 'REMOVE_WORKTREE', 'RUN_MERGE_TREE');
+CREATE INDEX IF NOT EXISTS idx_turns_thread_started
+  ON turns(thread_id, started_at);
+CREATE INDEX IF NOT EXISTS idx_turns_engine_session
+  ON turns(engine_session_id) WHERE engine_session_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_turns_inflight
+  ON turns(started_at) WHERE status IN ('requested', 'dispatched', 'streaming');
+CREATE INDEX IF NOT EXISTS idx_tool_calls_thread_ord
+  ON tool_calls(thread_id, ordinal);
+CREATE INDEX IF NOT EXISTS idx_permissions_thread_created
+  ON permissions(thread_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_permissions_pending_thread
+  ON permissions(thread_id, created_at) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_btw_chips_worker_ord
+  ON btw_chips(worker_thread_id, ordinal);
+CREATE INDEX IF NOT EXISTS idx_tasks_project_created
+  ON tasks(project_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_assigned_thread
+  ON tasks(assigned_thread_id) WHERE assigned_thread_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_shared_ctx_entries_project_ver
+  ON shared_context_entries(project_id, version_added, created_at);
+CREATE INDEX IF NOT EXISTS idx_shared_ctx_proposals_project_created
+  ON shared_context_proposals(project_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_arenas_project_created
+  ON arenas(project_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_failover_project_created
+  ON failover_suggestions(project_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_sub_dedupe_sub_order
+  ON subscription_trigger_dedupe(subscription_id, event_seq DESC, triggered_at DESC);
+`;
+
 export const JOURNAL_DB_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS inflight_messages (
   message_id TEXT PRIMARY KEY,

@@ -174,4 +174,23 @@ describe("TrayController", () => {
     expect(destroyed).toBe(true);
     expect(renders).toHaveLength(5);
   });
+
+  it("skips redundant native host renders when receiving identical status snapshots", () => {
+    let renderCount = 0;
+    const host: TrayHost = {
+      render() {
+        renderCount += 1;
+      },
+      destroy() {},
+    };
+    const controller = new TrayController(host, () => undefined);
+    expect(renderCount).toBe(1);
+    controller.setStatus(makeStatus({ activeWorkerCount: 2 }));
+    expect(renderCount).toBe(2);
+    controller.setStatus(makeStatus({ activeWorkerCount: 2 }));
+    controller.setStatus(makeStatus({ activeWorkerCount: 2 }));
+    expect(renderCount).toBe(2);
+    controller.setStatus(makeStatus({ activeWorkerCount: 3 }));
+    expect(renderCount).toBe(3);
+  });
 });

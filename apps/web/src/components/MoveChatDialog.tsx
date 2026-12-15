@@ -1,32 +1,12 @@
-import {
-  CHAT_SCOPE,
-  type ChatDestination,
-  type Project,
-  type ThreadStatus,
-} from "@anyprojects/contracts";
+import { CHAT_SCOPE, type ChatDestination, type Project } from "@anyprojects/contracts";
 import { Check, Folder, FolderPlus, MessageSquare } from "lucide";
-import { createSignal, For, Show } from "solid-js";
+import { createMemo, createSignal, For, Show } from "solid-js";
 import { ulid } from "ulid";
 import { ConfirmationDialog } from "./ConfirmationDialog.js";
+import type { MovableChat } from "./chat-move.js";
 import { Icon } from "./Icon.js";
 
-export function chatMoveBlockedReason(status: ThreadStatus | undefined) {
-  if (status === "running" || status === "queued")
-    return "Wait for this chat to finish before moving it.";
-  if (status === "awaiting_permission") return "Resolve pending requests before moving this chat.";
-  return undefined;
-}
-
-export interface MovableChat {
-  readonly id: string;
-  readonly projectId: string;
-  readonly title: string;
-  readonly revision?: number;
-}
-
-export function chatDraftKey(projectId: string) {
-  return `@draft/${projectId}`;
-}
+export { chatDraftKey, chatMoveBlockedReason, type MovableChat } from "./chat-move.js";
 
 export function MoveChatDialog(props: {
   readonly source: MovableChat;
@@ -38,7 +18,7 @@ export function MoveChatDialog(props: {
   readonly onMove: (target: ChatDestination) => void;
 }) {
   const standalone = props.source.projectId === CHAT_SCOPE;
-  const targets = () => props.projects.filter((p) => p.id !== props.source.projectId);
+  const targets = createMemo(() => props.projects.filter((p) => p.id !== props.source.projectId));
   const [selected, setSelected] = createSignal<string | null>(targets()[0]?.id ?? null);
   const [name, setName] = createSignal(props.source.title);
   const disabled = () => !props.connected || props.busy || (selected() === null && !name().trim());

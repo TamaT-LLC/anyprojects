@@ -64,9 +64,13 @@ describe("CLI startup failure reporting & UDS path length validation", () => {
     const tsxBin = resolve(import.meta.dirname, "../node_modules/.bin/tsx");
     const cliEntry = resolve(import.meta.dirname, "../src/cli.ts");
 
-    const child = spawn(tsxBin, [cliEntry, "--port", "0", "--data-dir", longDataDir], {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const child = spawn(
+      tsxBin,
+      [cliEntry, "--port", "0", "--data-dir", longDataDir, "--no-scan-thread-markers"],
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
     let stdout = "";
     let stderr = "";
     child.stdout?.on("data", (chunk: Buffer) => {
@@ -103,9 +107,13 @@ describe("CLI startup failure reporting & UDS path length validation", () => {
       let dupCode: number | string | undefined;
       let dupStderr = "";
       try {
-        await execFileAsync(tsxBin, [cliEntry, "--port", "0", "--data-dir", longDataDir], {
-          timeout: 12_000,
-        });
+        await execFileAsync(
+          tsxBin,
+          [cliEntry, "--port", "0", "--data-dir", longDataDir, "--no-scan-thread-markers"],
+          {
+            timeout: 12_000,
+          },
+        );
         dupCode = 0;
       } catch (err) {
         const execErr = err as { code?: number | string; stderr?: string };

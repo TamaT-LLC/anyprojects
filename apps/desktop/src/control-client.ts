@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { createConnection, type Socket } from "node:net";
 import {
   type ControlSocketErrorCode,
@@ -67,7 +66,8 @@ type PushListener = (message: Extract<ControlSocketServerMessage, { kind: "push"
 
 /** One socket with line framing, request/response correlation and push fan-out. */
 class ControlConnection {
-  private buffer = "";
+  private pendingChunks: string[] = [];
+  private pendingChars = 0;
   private readonly pending = new Map<string, PendingRequest>();
   private readonly pushListeners = new Set<PushListener>();
   private readonly closeListeners = new Set<(error: ControlClientError | null) => void>();
@@ -178,19 +178,71 @@ class ControlConnection {
   }
 
   private handleData(chunk: string): void {
-    this.buffer += chunk;
-    let newline = this.buffer.indexOf("\n");
+    if (chunk.length === 0) {
+      return;
+    }
+    let start = 0;
+    const len = chunk.length;
+    let newline = chunk.indexOf("\n", start);
+    if (newline === -1) {
+      this.pendingChars += len;
+      if (this.pendingChars > MAX_CONTROL_LINE_LENGTH) {
+        this.pendingChunks = [];
+        this.pendingChars = 0;
+        this.finish(new ControlClientError("PROTOCOL", "control socket line exceeds size limit"));
+        this.socket.destroy();
+        return;
+      }
+      this.pendingChunks.push(chunk);
+      return;
+    }
+
     while (newline !== -1) {
-      const line = this.buffer.slice(0, newline).trim();
-      this.buffer = this.buffer.slice(newline + 1);
+      let rawLine: string;
+      if (this.pendingChars > 0) {
+        const lineLen = this.pendingChars + (newline - start);
+        if (lineLen > MAX_CONTROL_LINE_LENGTH) {
+          this.pendingChunks = [];
+          this.pendingChars = 0;
+          this.finish(new ControlClientError("PROTOCOL", "control socket line exceeds size limit"));
+          this.socket.destroy();
+          return;
+        }
+        if (newline > start) {
+          this.pendingChunks.push(chunk.slice(start, newline));
+        }
+        rawLine =
+          this.pendingChunks.length === 1
+            ? (this.pendingChunks[0] ?? "")
+            : this.pendingChunks.join("");
+        this.pendingChunks = [];
+        this.pendingChars = 0;
+      } else {
+        if (newline - start > MAX_CONTROL_LINE_LENGTH) {
+          this.finish(new ControlClientError("PROTOCOL", "control socket line exceeds size limit"));
+          this.socket.destroy();
+          return;
+        }
+        rawLine = chunk.slice(start, newline);
+      }
+
+      const line = rawLine.trim();
       if (line.length > 0) {
         this.handleLine(line);
       }
-      newline = this.buffer.indexOf("\n");
+      start = newline + 1;
+      newline = start < len ? chunk.indexOf("\n", start) : -1;
     }
-    if (this.buffer.length > MAX_CONTROL_LINE_LENGTH) {
-      this.finish(new ControlClientError("PROTOCOL", "control socket line exceeds size limit"));
-      this.socket.destroy();
+
+    if (start < len) {
+      const remainderLen = len - start;
+      if (remainderLen > MAX_CONTROL_LINE_LENGTH) {
+        this.finish(new ControlClientError("PROTOCOL", "control socket line exceeds size limit"));
+        this.socket.destroy();
+        return;
+      }
+      this.pendingChunks.push(start === 0 ? chunk : chunk.slice(start));
+      this.pendingChars = remainderLen;
     }
   }
 
@@ -281,11 +333,17 @@ export class ControlClient implements DaemonControl {
   private readonly subscriptions = new Set<NotificationSubscription>();
 
   constructor(options: ControlClientOptions) {
+    let nextRequestSeq = 0;
     this.options = {
       socketPath: options.socketPath,
       requestTimeoutMs: options.requestTimeoutMs ?? DEFAULT_CONTROL_REQUEST_TIMEOUT_MS,
       connectTimeoutMs: options.connectTimeoutMs ?? DEFAULT_CONTROL_CONNECT_TIMEOUT_MS,
-      createRequestId: options.createRequestId ?? randomUUID,
+      createRequestId:
+        options.createRequestId ??
+        (() => {
+          nextRequestSeq += 1;
+          return `r${nextRequestSeq}`;
+        }),
     };
     this.createSocket = options.createSocket ?? ((socketPath) => createConnection(socketPath));
   }

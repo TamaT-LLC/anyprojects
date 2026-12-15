@@ -9,11 +9,11 @@ import {
   TRASH_RETENTION_MS,
 } from "@anyprojects/contracts";
 import { Archive, Folder, MessageSquare, Trash2 } from "lucide";
-import { createSignal, For, Show } from "solid-js";
+import { createMemo, createSignal, For, Show } from "solid-js";
 import { ConfirmationDialog } from "./ConfirmationDialog.js";
+import type { MovableChat } from "./chat-move.js";
 import { Icon } from "./Icon.js";
 import { LibraryMenu } from "./LibraryMenu.js";
-import type { MovableChat } from "./MoveChatDialog.js";
 
 interface Selection {
   readonly projectId: string;
@@ -38,12 +38,13 @@ export type ManageLibrary = (
   settle: (error?: string) => void,
 ) => void;
 
-const formatDate = (timestamp: number) =>
-  new Date(timestamp).toLocaleDateString(undefined, {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-  });
+const LIBRARY_DATE_FORMATTER = new Intl.DateTimeFormat(undefined, {
+  year: "numeric",
+  month: "short",
+  day: "numeric",
+});
+
+const formatDate = (timestamp: number) => LIBRARY_DATE_FORMATTER.format(timestamp);
 
 function selection(item: LibraryItem): Selection {
   return {
@@ -130,11 +131,20 @@ export function LibraryDialog(props: {
         }
         if (view.kind === "list") {
           const trash = view.status === "trashed";
-          const entries = () => props.items.filter((entry) => entry.library.status === view.status);
+          const entries = createMemo(() =>
+            props.items.filter((entry) => entry.library.status === view.status),
+          );
+          const projectNameById = createMemo(() => {
+            const map = new Map<string, string>();
+            for (const p of props.projects) {
+              map.set(p.id, p.name);
+            }
+            return map;
+          });
           const context = (entry: LibraryItem) => {
             if (entry.target.kind === "project") return "Project";
             if (entry.projectId === CHAT_SCOPE) return "Chat";
-            return props.projects.find((p) => p.id === entry.projectId)?.name ?? "Chat";
+            return projectNameById().get(entry.projectId) ?? "Chat";
           };
           return (
             <ConfirmationDialog title={trash ? "Trash" : "Archive"} onClose={back}>

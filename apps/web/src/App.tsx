@@ -5,16 +5,26 @@ import {
   type EngineId,
   newConversation,
   type PermissionDecision,
+  type ProjectRepository,
   type SharedContextDocName,
   type SharedContextEntryDocName,
   type SharedContextSection,
   type TaskStatus,
   type Turn,
 } from "@anyprojects/contracts";
-import { batch, createEffect, createMemo, createSignal, on, onCleanup, Show } from "solid-js";
+import {
+  batch,
+  createEffect,
+  createMemo,
+  createSignal,
+  lazy,
+  on,
+  onCleanup,
+  Show,
+  Suspense,
+} from "solid-js";
 import { ulid } from "ulid";
-import { matchesArenaDraft } from "./arena-review.js";
-import { type ArenaAdoptionStrategy, ArenaSplitView } from "./components/ArenaSplitView.js";
+import { type ArenaAdoptionStrategy, matchesArenaDraft } from "./arena-review.js";
 import {
   type AppliedEngineConfig,
   type ArenaSlashSubmitInput,
@@ -24,22 +34,21 @@ import {
   type ForkSlashSubmitInput,
   type SwitchEngineInput,
 } from "./components/ChatTimeline.js";
+import { chatDraftKey, type MovableChat } from "./components/chat-move.js";
 import {
   buildPullRequestDraftKey,
   type CreatePullRequestFormInput,
   isPrDraftDirty,
   type PullRequestDraftState,
   shouldClearPrDraftOnAck,
-} from "./components/DiffViewer.js";
+} from "./components/diff-draft.js";
 import {
   type CreateWorkerThreadInput,
   computePendingPermissionCountsForLoadedProject,
   LeftSidebar,
   type ProjectCreateResetSignal,
 } from "./components/LeftSidebar.js";
-import { chatDraftKey, type MovableChat, MoveChatDialog } from "./components/MoveChatDialog.js";
 import type { IssueDeviceTokenFormInput } from "./components/RemoteAccessPanel.js";
-import { RemotePairingGate } from "./components/RemotePairingGate.js";
 import type { ChangeRepository } from "./components/RepositoryControls.js";
 import {
   type ProjectSettingsUpdateInput,
@@ -47,6 +56,7 @@ import {
   type RightPaneTab,
   shouldClearSetupScriptDraftOnAck,
 } from "./components/RightInspector.js";
+import { SystemStatusBar } from "./components/SystemStatusBar.js";
 import {
   type AppendContextEntryInput,
   type ArchEditSectionDraftState,
@@ -63,10 +73,9 @@ import {
   shouldClearArchNewSectionDraftOnAck,
   shouldClearContextEntryDraftOnAck,
   shouldClearGoalDraftOnAck,
-} from "./components/SharedContextPanel.js";
-import type { CreateSubscriptionInput } from "./components/SubscriptionsPanel.js";
-import { SystemStatusBar } from "./components/SystemStatusBar.js";
-import type { TaskBoardViewMode } from "./components/TaskBoard.js";
+} from "./components/shared-context-drafts.js";
+import type { CreateSubscriptionInput } from "./components/subscription-meta.js";
+import type { TaskBoardViewMode } from "./components/task-meta.js";
 import { createWorkspacePanels, WorkspaceHeader } from "./components/WorkspaceHeader.js";
 import { type ModelChoice, type ModelHistory, rememberModel } from "./model-options.js";
 import { contextForProject, projectActivity } from "./project-activity.js";
@@ -79,10 +88,58 @@ import { createWorkspaceStore } from "./store.js";
 import {
   loadDesktopModelPreferences,
   loadPersistedUiSession,
+  type PersistedUiSessionState,
   saveDesktopModelPreferences,
   savePersistedUiSession,
 } from "./ui-session-storage.js";
 import { createWorkspaceWsClient, type WorkspaceWsClient } from "./ws-client.js";
+
+const ArenaSplitView = lazy(() =>
+  import("./components/ArenaSplitView.js").then((m) => ({ default: m.ArenaSplitView })),
+);
+const MoveChatDialog = lazy(() =>
+  import("./components/MoveChatDialog.js").then((m) => ({ default: m.MoveChatDialog })),
+);
+const RemotePairingGate = lazy(() =>
+  import("./components/RemotePairingGate.js").then((m) => ({ default: m.RemotePairingGate })),
+);
+
+const EMPTY_REPOSITORIES: readonly ProjectRepository[] = [];
+
+function arePersistedUiSnapshotsEqual(
+  a: PersistedUiSessionState | null,
+  b: PersistedUiSessionState,
+): boolean {
+  if (!a) return false;
+  return (
+    a.selectedProjectId === b.selectedProjectId &&
+    a.selectedThreadId === b.selectedThreadId &&
+    a.rightTab === b.rightTab &&
+    a.selectedContextDoc === b.selectedContextDoc &&
+    a.taskViewMode === b.taskViewMode &&
+    a.taskShowCancelled === b.taskShowCancelled &&
+    a.draftsByThread === b.draftsByThread &&
+    a.chatOptions === b.chatOptions &&
+    a.recentModels === b.recentModels &&
+    a.goalDraftsByProject === b.goalDraftsByProject &&
+    a.prDraftsByKey === b.prDraftsByKey &&
+    a.archNewByProject === b.archNewByProject &&
+    a.archEditByProject === b.archEditByProject &&
+    a.entryDraftsByKey === b.entryDraftsByKey &&
+    a.setupScriptDraftsByProject === b.setupScriptDraftsByProject &&
+    a.modelDraftsByKey === b.modelDraftsByKey &&
+    a.appliedConfigByKey === b.appliedConfigByKey
+  );
+}
+
+function areStringSetsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a === b) return true;
+  if (a.size !== b.size) return false;
+  for (const value of a) {
+    if (!b.has(value)) return false;
+  }
+  return true;
+}
 
 export const COORDINATOR_TASK_DISPATCH_TEMPLATE = "Create and dispatch a tracked task to: ";
 
@@ -111,7 +168,14 @@ export function resolveComposerBlockedReason(input: {
 
 export function App() {
   let wsClient: WorkspaceWsClient | null = null;
-  const initialSession = { ...loadDesktopModelPreferences(), ...loadPersistedUiSession() };
+  const desktopModelPreferences = loadDesktopModelPreferences();
+  const persistedUiSession = loadPersistedUiSession();
+  const initialSession = { ...desktopModelPreferences, ...persistedUiSession };
+  const needsInitialDesktopModelSync =
+    (desktopModelPreferences.chatOptions === undefined &&
+      persistedUiSession.chatOptions !== undefined) ||
+    (desktopModelPreferences.recentModels === undefined &&
+      persistedUiSession.recentModels !== undefined);
   const [recentModels, setRecentModels] = createSignal<readonly ModelChoice[]>(
     initialSession.recentModels ?? [],
   );
@@ -196,8 +260,13 @@ export function App() {
   const [chatOptions, setChatOptions] = createSignal<Record<string, SwitchEngineInput>>(
     initialSession.chatOptions ?? {},
   );
-  createEffect(() =>
-    saveDesktopModelPreferences({ chatOptions: chatOptions(), recentModels: recentModels() }),
+  createEffect(
+    on(
+      [chatOptions, recentModels],
+      ([options, recent]) =>
+        saveDesktopModelPreferences({ chatOptions: options, recentModels: recent }),
+      { defer: !needsInitialDesktopModelSync },
+    ),
   );
   const [startingComparison, setStartingComparison] = createSignal(false);
   type PendingDraftSettlement =
@@ -812,13 +881,55 @@ export function App() {
     }
   });
 
-  // Persist active UI location and unsaved drafts across same-tab reloads
+  // Persist active UI location and unsaved drafts across same-tab reloads.
+  // Coalesce bursty typing/tab updates onto one rAF while flushing synchronously on unload/hide.
+  let pendingPersistState: PersistedUiSessionState | null = null;
+  let lastSavedPersistState: PersistedUiSessionState | null = null;
+  let persistRafId: number | null = null;
+  const flushPersistedUiSession = () => {
+    if (persistRafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(persistRafId);
+      persistRafId = null;
+    }
+    if (pendingPersistState !== null) {
+      const toSave = pendingPersistState;
+      pendingPersistState = null;
+      if (arePersistedUiSnapshotsEqual(lastSavedPersistState, toSave)) {
+        return;
+      }
+      lastSavedPersistState = toSave;
+      savePersistedUiSession(toSave);
+    }
+  };
+  if (typeof window !== "undefined") {
+    const onVisibilityChange = () => {
+      if (typeof document !== "undefined" && document.hidden) {
+        flushPersistedUiSession();
+      }
+    };
+    window.addEventListener("pagehide", flushPersistedUiSession);
+    window.addEventListener("beforeunload", flushPersistedUiSession);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+    onCleanup(() => {
+      window.removeEventListener("pagehide", flushPersistedUiSession);
+      window.removeEventListener("beforeunload", flushPersistedUiSession);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+      flushPersistedUiSession();
+    });
+  } else {
+    onCleanup(flushPersistedUiSession);
+  }
+
   createEffect(() => {
     const restored = restoredSavedSelection();
     const pid = store.state.projectId || (restored ? "" : (initialSession.selectedProjectId ?? ""));
     const tid =
       store.state.selectedThreadId ?? (restored ? null : (initialSession.selectedThreadId ?? null));
-    savePersistedUiSession({
+    const snapshot: PersistedUiSessionState = {
       ...(pid ? { selectedProjectId: pid } : {}),
       ...(tid ? { selectedThreadId: tid } : {}),
       rightTab: rightTab(),
@@ -836,7 +947,21 @@ export function App() {
       setupScriptDraftsByProject: setupScriptDraftsByProject(),
       modelDraftsByKey: modelDraftsByKey(),
       appliedConfigByKey: appliedConfigByKey(),
-    });
+    };
+    if (typeof requestAnimationFrame !== "function") {
+      if (!arePersistedUiSnapshotsEqual(lastSavedPersistState, snapshot)) {
+        lastSavedPersistState = snapshot;
+        savePersistedUiSession(snapshot);
+      }
+      return;
+    }
+    pendingPersistState = snapshot;
+    if (persistRafId === null) {
+      persistRafId = requestAnimationFrame(() => {
+        persistRafId = null;
+        flushPersistedUiSession();
+      });
+    }
   });
 
   // One path drives both user selection and same-tab restoration. The socket
@@ -893,14 +1018,27 @@ export function App() {
       .join(","),
   );
 
-  const repositories = createMemo(() =>
-    Object.values(store.state.repositories)
-      .filter((repo) => repo.projectId === store.state.projectId)
-      .sort(
+  const repositories = createMemo<readonly ProjectRepository[]>(() => {
+    const pid = store.state.projectId;
+    if (!pid || pid === CHAT_SCOPE) return EMPTY_REPOSITORIES;
+    const matched: ProjectRepository[] = [];
+    for (const id in store.state.repositories) {
+      if (!Object.hasOwn(store.state.repositories, id)) continue;
+      const repo = store.state.repositories[id];
+      if (repo && repo.projectId === pid) matched.push(repo);
+    }
+    if (matched.length === 0) return EMPTY_REPOSITORIES;
+    if (matched.length > 1) {
+      matched.sort(
         (a, b) => Number(b.isPrimary) - Number(a.isPrimary) || a.rootPath.localeCompare(b.rootPath),
-      ),
-  );
-  const primaryRepository = createMemo(() => repositories().find((r) => r.isPrimary));
+      );
+    }
+    return matched;
+  });
+  const primaryRepository = createMemo(() => {
+    const first = repositories()[0];
+    return first?.isPrimary ? first : undefined;
+  });
   const reviewRepository = createMemo(() => {
     const thread = reviewThread();
     if (!thread || thread.role === "coordinator") return primaryRepository();
@@ -931,10 +1069,11 @@ export function App() {
   });
 
   // 空の入力欄だけを表す。最初の送信までストアやサーバーに Thread を作らない。
+  const activeChatOption = createMemo(() => chatOptions()[store.state.projectId]);
   const composerThread = createMemo(() => {
     if (!store.state.composingChat) return selectedThread();
     const projectId = store.state.projectId;
-    const options = chatOptions()[projectId];
+    const options = activeChatOption();
     return {
       ...newConversation(
         {
@@ -949,6 +1088,17 @@ export function App() {
       preferredModel: options?.model ?? null,
       preferredEffort: options?.effort ?? null,
     };
+  });
+  const isSwitchingModel = createMemo(() => {
+    const tid = composerThread()?.id;
+    if (!tid) return false;
+    const pending = store.state.pendingCommands;
+    for (const key in pending) {
+      if (!Object.hasOwn(pending, key)) continue;
+      const entry = pending[key];
+      if (entry?.type === "SwitchEngine" && entry.threadId === tid) return true;
+    }
+    return false;
   });
   const selectedWorktree = createMemo(() => {
     const tid = store.state.selectedThreadId;
@@ -1010,21 +1160,41 @@ export function App() {
     if (!tid) {
       return undefined;
     }
-    const threadTurns = Object.values(store.state.turns)
-      .filter((turn) => turn.threadId === tid)
-      .sort((a, b) => b.startedAt - a.startedAt);
-    return threadTurns[0];
-  });
-
-  const pendingMessageIds = createMemo<ReadonlySet<string>>(() => {
-    const set = new Set<string>();
-    for (const entry of Object.values(store.state.pendingCommands)) {
-      if (entry.userMessageId) {
-        set.add(entry.userMessageId);
+    const turns = store.state.turns;
+    const keys = Object.keys(turns);
+    let latest: Turn | undefined;
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i];
+      if (!key) continue;
+      const turn = turns[key];
+      if (!turn || turn.threadId !== tid) {
+        continue;
+      }
+      if (!latest || turn.startedAt > latest.startedAt) {
+        latest = turn;
       }
     }
-    return set;
+    return latest;
   });
+
+  const pendingMessageIds = createMemo(
+    (): ReadonlySet<string> => {
+      const set = new Set<string>();
+      const pending = store.state.pendingCommands;
+      const keys = Object.keys(pending);
+      for (let i = 0; i < keys.length; i += 1) {
+        const key = keys[i];
+        if (!key) continue;
+        const entry = pending[key];
+        if (entry?.userMessageId) {
+          set.add(entry.userMessageId);
+        }
+      }
+      return set;
+    },
+    undefined,
+    { equals: areStringSetsEqual },
+  );
 
   const allPermissions = createMemo(() => {
     const pid = store.state.projectId;
@@ -1788,17 +1958,19 @@ export function App() {
         </Show>
         <Show when={moveSource()} keyed>
           {(source) => (
-            <MoveChatDialog
-              source={source}
-              projects={projectsList()}
-              busy={movingChat()}
-              error={moveError()}
-              connected={isConnected()}
-              onClose={() => {
-                if (!movingChat()) setMoveSource(undefined);
-              }}
-              onMove={(dest) => moveChat(source, dest)}
-            />
+            <Suspense>
+              <MoveChatDialog
+                source={source}
+                projects={projectsList()}
+                busy={movingChat()}
+                error={moveError()}
+                connected={isConnected()}
+                onClose={() => {
+                  if (!movingChat()) setMoveSource(undefined);
+                }}
+                onMove={(dest) => moveChat(source, dest)}
+              />
+            </Suspense>
           )}
         </Show>
         <LeftSidebar
@@ -1905,10 +2077,7 @@ export function App() {
             fallback={
               <ChatTimeline
                 modelHistory={modelHistory}
-                switchingModel={Object.values(store.state.pendingCommands).some(
-                  (entry) =>
-                    entry.type === "SwitchEngine" && entry.threadId === composerThread()?.id,
-                )}
+                switchingModel={isSwitchingModel()}
                 activity={activity()}
                 onOpenPanel={openPanel}
                 onSelectArena={handleSelectArena}
@@ -1984,35 +2153,37 @@ export function App() {
             }
           >
             {(arena) => (
-              <ArenaSplitView
-                repositories={repositories()}
-                arena={arena()}
-                threads={store.state.threads}
-                turns={store.state.turns}
-                diffs={store.state.diffs}
-                diffLoading={store.state.diffLoading}
-                diffError={store.state.diffError}
-                diffReceivedCount={store.state.diffReceivedCount}
-                worktrees={store.state.worktrees}
-                safeMode={store.state.safeMode}
-                lastError={store.state.lastError}
-                isConnected={isConnected()}
-                canManage={store.isCommandAllowed("AdoptArenaWinner")}
-                items={store.state.items}
-                canPreview={wsClient?.canPreview() ?? false}
-                observePreviews={(id, receive) =>
-                  wsClient?.observePreviews(id, receive) ?? (() => {})
-                }
-                wsUrl={wsClient?.wsUrl ?? ""}
-                onOpenInbox={() => openPanel("inspector")}
-                onPreparePreview={preparePreview}
-                onBackToChat={handleBackToChat}
-                onSelectThread={handleSelectThread}
-                onRequestDiff={handleRequestDiffForThread}
-                onAdoptWinner={handleAdoptArenaWinner}
-                onDiscardArena={handleDiscardArena}
-                onDismissError={() => store.clearError()}
-              />
+              <Suspense>
+                <ArenaSplitView
+                  repositories={repositories()}
+                  arena={arena()}
+                  threads={store.state.threads}
+                  turns={store.state.turns}
+                  diffs={store.state.diffs}
+                  diffLoading={store.state.diffLoading}
+                  diffError={store.state.diffError}
+                  diffReceivedCount={store.state.diffReceivedCount}
+                  worktrees={store.state.worktrees}
+                  safeMode={store.state.safeMode}
+                  lastError={store.state.lastError}
+                  isConnected={isConnected()}
+                  canManage={store.isCommandAllowed("AdoptArenaWinner")}
+                  items={store.state.items}
+                  canPreview={wsClient?.canPreview() ?? false}
+                  observePreviews={(id, receive) =>
+                    wsClient?.observePreviews(id, receive) ?? (() => {})
+                  }
+                  wsUrl={wsClient?.wsUrl ?? ""}
+                  onOpenInbox={() => openPanel("inspector")}
+                  onPreparePreview={preparePreview}
+                  onBackToChat={handleBackToChat}
+                  onSelectThread={handleSelectThread}
+                  onRequestDiff={handleRequestDiffForThread}
+                  onAdoptWinner={handleAdoptArenaWinner}
+                  onDiscardArena={handleDiscardArena}
+                  onDismissError={() => store.clearError()}
+                />
+              </Suspense>
             )}
           </Show>
         </main>
@@ -2121,11 +2292,13 @@ export function App() {
 
       <Show when={pendingAuthGate()}>
         {(state) => (
-          <RemotePairingGate
-            authState={state()}
-            hadToken={wsClient?.hasPairingToken() ?? false}
-            onSubmitToken={(token) => wsClient?.authenticateWithPairingToken(token)}
-          />
+          <Suspense>
+            <RemotePairingGate
+              authState={state()}
+              hadToken={wsClient?.hasPairingToken() ?? false}
+              onSubmitToken={(token) => wsClient?.authenticateWithPairingToken(token)}
+            />
+          </Suspense>
         )}
       </Show>
     </div>

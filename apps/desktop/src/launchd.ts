@@ -21,17 +21,11 @@ const LINE_FEED = 0x0a;
 const CARRIAGE_RETURN = 0x0d;
 const FIRST_PRINTABLE = 0x20;
 
-/** XML 1.0 forbids C0 controls other than TAB/LF/CR and U+FFFE/U+FFFF, even when escaped. */
-function containsXmlForbiddenChar(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    const allowedControl = code === TAB || code === LINE_FEED || code === CARRIAGE_RETURN;
-    if ((code < FIRST_PRINTABLE && !allowedControl) || code === 0xfffe || code === 0xffff) {
-      return true;
-    }
-  }
-  return false;
-}
+const AMPERSAND = 0x26;
+const LESS_THAN = 0x3c;
+const GREATER_THAN = 0x3e;
+const DOUBLE_QUOTE = 0x22;
+const SINGLE_QUOTE = 0x27;
 
 export interface LaunchAgentConfig {
   readonly label?: string;
@@ -98,15 +92,51 @@ export class PlistValueError extends Error {
 
 /** Escapes text content for a plist `<string>`; throws on characters XML cannot carry. */
 export function escapePlistXml(value: string): string {
-  if (containsXmlForbiddenChar(value)) {
-    throw new PlistValueError(`plist value contains a control character: ${JSON.stringify(value)}`);
+  const len = value.length;
+  let out = "";
+  let lastIdx = 0;
+  for (let i = 0; i < len; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < FIRST_PRINTABLE) {
+      if (code !== TAB && code !== LINE_FEED && code !== CARRIAGE_RETURN) {
+        throw new PlistValueError(
+          `plist value contains a control character: ${JSON.stringify(value)}`,
+        );
+      }
+      continue;
+    }
+    if (code === 0xfffe || code === 0xffff) {
+      throw new PlistValueError(
+        `plist value contains a control character: ${JSON.stringify(value)}`,
+      );
+    }
+    let replacement: string | undefined;
+    switch (code) {
+      case AMPERSAND:
+        replacement = "&amp;";
+        break;
+      case LESS_THAN:
+        replacement = "&lt;";
+        break;
+      case GREATER_THAN:
+        replacement = "&gt;";
+        break;
+      case DOUBLE_QUOTE:
+        replacement = "&quot;";
+        break;
+      case SINGLE_QUOTE:
+        replacement = "&apos;";
+        break;
+      default:
+        continue;
+    }
+    out += value.slice(lastIdx, i) + replacement;
+    lastIdx = i + 1;
   }
-  return value
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&apos;");
+  if (lastIdx === 0) {
+    return value;
+  }
+  return lastIdx < len ? out + value.slice(lastIdx) : out;
 }
 
 function plistString(value: string, indent: string): string {
@@ -194,6 +224,7 @@ export function buildLaunchAgentPlist(config: LaunchAgentConfig): string {
 export interface LaunchdFileSystem {
   mkdir(dir: string, mode: number): Promise<void>;
   writeFile(file: string, contents: string, mode: number): Promise<void>;
+  chmod(file: string, mode: number): Promise<void>;
   readFile(file: string): Promise<string | null>;
   remove(file: string): Promise<void>;
 }
@@ -214,6 +245,9 @@ export const nodeLaunchdFileSystem: LaunchdFileSystem = {
   async writeFile(file, contents, mode) {
     await writeFile(file, contents, { encoding: "utf8", mode });
     // `mode` only applies on creation; enforce it for pre-existing files too.
+    await chmod(file, mode);
+  },
+  async chmod(file, mode) {
     await chmod(file, mode);
   },
   async readFile(file) {
@@ -320,12 +354,20 @@ export class LaunchdAgentManager {
       path.dirname(config.stdoutPath),
       path.dirname(config.stderrPath),
     ]);
-    for (const dir of dirs) {
-      await this.fs.mkdir(dir, LAUNCH_AGENT_DIR_MODE);
-    }
+    await Promise.all([...dirs].map((dir) => this.fs.mkdir(dir, LAUNCH_AGENT_DIR_MODE)));
     const previous = await this.fs.readFile(this.plistPath);
+    if (previous === contents) {
+      try {
+        await this.fs.chmod(this.plistPath, PLIST_FILE_MODE);
+        return { changed: false };
+      } catch (error) {
+        if (!isMissingFileError(error)) {
+          throw error;
+        }
+      }
+    }
     await this.fs.writeFile(this.plistPath, contents, PLIST_FILE_MODE);
-    return { changed: previous !== contents };
+    return { changed: true };
   }
 
   async print(): Promise<LaunchdServiceInfo> {
@@ -379,15 +421,16 @@ export class LaunchdAgentManager {
   async ensureRunning(config: LaunchAgentConfig): Promise<LaunchdServiceInfo> {
     const { changed } = await this.writePlist(config);
     const info = await this.print();
+    if (info.loaded && info.running) {
+      return info;
+    }
     if (!info.loaded) {
       await this.bootstrap();
-    } else if (!info.running) {
-      if (changed) {
-        await this.bootout();
-        await this.bootstrap();
-      } else {
-        await this.kickstart({ kill: false });
-      }
+    } else if (changed) {
+      await this.bootout();
+      await this.bootstrap();
+    } else {
+      await this.kickstart({ kill: false });
     }
     return this.print();
   }

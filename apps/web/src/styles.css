@@ -1,5 +1,4 @@
 @import "tailwindcss";
-@import "./arena.css";
 @import "./inspector.css";
 @import "./model-picker.css";
 @import "./library.css";
@@ -62,9 +61,6 @@
 .ap-patch {
   max-height: min(45dvh, 40rem);
 }
-.ap-version-code .ap-patch {
-  max-height: min(45dvh, 18rem);
-}
 .ap-patch:focus-visible {
   outline: 2px solid var(--blue);
   outline-offset: -2px;
@@ -79,6 +75,7 @@
   min-height: 20px;
   tab-size: 2;
   white-space: pre;
+  contain: layout style;
 }
 
 /* The conversation owns the remaining width. Side panels stay mounted to retain drafts. */
@@ -276,6 +273,9 @@
   border-radius: 8px;
   gap: 4px;
 }
+.ap-thread-row {
+  contain: layout style;
+}
 .ap-folder {
   padding-right: 4px;
   font-size: 13.5px;
@@ -375,9 +375,15 @@
   border-radius: 18px 18px 5px;
   padding: 6px 16px;
   background: #2a3039;
+  contain: layout style;
 }
 .ap-reply {
   max-width: 100%;
+  contain: layout style;
+}
+.ap-messages > [data-message-status="complete"] {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 72px;
 }
 .ap-author {
   display: inline-flex;
@@ -399,6 +405,7 @@
   font-size: 12px;
   color: var(--muted);
   border-block: 1px solid var(--line);
+  contain: layout style;
 }
 .ap-tool summary,
 .ap-work summary {
@@ -1070,10 +1077,6 @@
 .ap-inspector .ap-queue:empty {
   display: none;
 }
-.ap-arena :is(button, select) {
-  min-height: 31px;
-  font-size: 12px;
-}
 @media (max-width: 650px) {
   .ap-queue button {
     min-height: 58px;
@@ -1085,7 +1088,6 @@
   .ap-header .ap-icon,
   .ap-header .ap-inbox,
   .ap-controls :is(button, select),
-  .ap-arena :is(button, select),
   .ap-pane-head .ap-icon,
   .ap-sidebar .ap-nav-row {
     min-height: 38px;

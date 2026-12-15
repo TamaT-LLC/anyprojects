@@ -8,6 +8,7 @@ import type {
   ThreadDiffPayload,
   ThreadWorktreeInfo,
   TimelineItem,
+  ToolCallItem,
   Turn,
 } from "@anyprojects/contracts";
 import {
@@ -26,13 +27,13 @@ import {
   UnfoldVertical,
 } from "lucide";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
+import "../arena.css";
 import type { ObservePreviews, PreviewMode } from "../arena-preview.js";
 import { recordedChecks } from "../arena-preview.js";
 import {
   type ArenaAdoptionStrategy,
   type ArenaWorkerEntry,
   buildArenaWorkerEntries,
-  compareTurnsNewestFirst,
   computeArenaDiffTotals,
   isArenaAdoptionDisabled,
   isArenaDiffStale,
@@ -46,10 +47,13 @@ import { getSharedShikiHighlightClient, type ShikiHighlightClient } from "../shi
 import type { CommandErrorNotice } from "../store.js";
 import { ArenaDecision } from "./ArenaDecision.js";
 import { ArenaPreview, createPreviewBridge } from "./ArenaPreview.js";
-import { statusBadgeStyle, UnifiedFilePatch } from "./DiffViewer.js";
+import { UnifiedFilePatch } from "./DiffViewer.js";
+import { statusBadgeStyle } from "./diff-draft.js";
 import { ENGINE_META } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
 import { repositoryName } from "./RepositoryControls.js";
+
+const EMPTY_TOOL_CALLS: readonly ToolCallItem[] = [];
 
 // Existing consumers import these helpers from this module.
 export {
@@ -352,24 +356,22 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
   const failedKeyByWorker = new Map<string, string>();
   let trackedArenaId: string | null = null;
 
-  const resolveLatestTurnByWorker = (): Map<string, Turn> => {
-    const map = new Map<string, Turn>();
-    for (const turn of Object.values(props.turns)) {
-      if (!props.arena.workerThreadIds.includes(turn.threadId)) {
-        continue;
-      }
-      const prev = map.get(turn.threadId);
-      if (!prev || compareTurnsNewestFirst(turn, prev) < 0) {
-        map.set(turn.threadId, turn);
+  const workerIndexById = createMemo(() => {
+    const map = new Map<string, number>();
+    const ids = props.arena.workerThreadIds;
+    for (let i = 0; i < ids.length; i += 1) {
+      const id = ids[i];
+      if (id !== undefined) {
+        map.set(id, i);
       }
     }
     return map;
-  };
+  });
 
   const handleRequestDiff = (workerId: string): boolean => {
     failedKeyByWorker.delete(workerId);
     const baselineCount = props.diffReceivedCount?.[workerId] ?? 0;
-    const latestTurn = resolveLatestTurnByWorker().get(workerId);
+    const latestTurn = entriesById()[workerId]?.latestTurn;
     const key = resolveTerminalFetchKey(latestTurn) ?? "manual";
     const sent = props.onRequestDiff(workerId);
     if (sent) {
@@ -395,7 +397,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
         return;
       }
     }
-    const latestTurnByWorker = resolveLatestTurnByWorker();
+    const byId = entriesById();
     for (const workerId of props.arena.workerThreadIds) {
       const inFlight = inFlightFetchByWorker.get(workerId);
       const receivedCount = props.diffReceivedCount?.[workerId] ?? 0;
@@ -417,7 +419,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
         continue;
       }
 
-      const terminalKey = resolveTerminalFetchKey(latestTurnByWorker.get(workerId));
+      const terminalKey = resolveTerminalFetchKey(byId[workerId]?.latestTurn);
       const desiredKey =
         props.diffs[workerId] === undefined ? (terminalKey ?? "initial") : terminalKey;
       if (desiredKey === null) {
@@ -477,7 +479,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
   const stateLabel = (entry: ArenaWorkerEntry) =>
     entry.isWinner ? "Adopted" : THREAD_LABEL[entry.thread?.status ?? "queued"];
   const labelFor = (entry: ArenaWorkerEntry) =>
-    `${letter(props.arena.workerThreadIds.indexOf(entry.threadId))} · ${label(entry)}`;
+    `${letter(workerIndexById().get(entry.threadId) ?? -1)} · ${label(entry)}`;
   const stale = (entry: ArenaWorkerEntry) =>
     isArenaDiffStale(entry, fetchedKeys()[entry.threadId] ?? null);
   const locked = (entry: ArenaWorkerEntry) =>
@@ -514,7 +516,30 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
     setDecision(undefined);
     if (request?.sent) setPendingId(request.commandId);
   };
-  const allItems = createMemo(() => Object.values(props.items));
+  const toolCallsByWorker = createMemo(() => {
+    const indexMap = workerIndexById();
+    const map = new Map<string, ToolCallItem[]>();
+    const itemsRecord = props.items;
+    const keys = Object.keys(itemsRecord);
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i];
+      if (!key) continue;
+      const item = itemsRecord[key];
+      if (item?.kind !== "toolCall" || !indexMap.has(item.threadId)) {
+        continue;
+      }
+      const list = map.get(item.threadId);
+      if (list) {
+        list.push(item);
+      } else {
+        map.set(item.threadId, [item]);
+      }
+    }
+    return map;
+  });
+  const availableViews = createMemo(() =>
+    props.canPreview && !isFinalized() ? views : views.filter((v) => v.id !== "preview"),
+  );
   const previewKey = createMemo(() =>
     canSeePreview()
       ? JSON.stringify([
@@ -622,9 +647,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
           <span class="ap-wide-label">Chat</span>
         </button>
         <fieldset class="ap-segment" aria-label="Compare by">
-          <For
-            each={views.filter((v) => v.id !== "preview" || (props.canPreview && !isFinalized()))}
-          >
+          <For each={availableViews()}>
             {(item) => (
               <button
                 type="button"
@@ -783,7 +806,11 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
               {(entry) => {
                 const reason = () => adoptionReason(entry(), stale(entry()), props);
                 const checks = createMemo(() =>
-                  recordedChecks(allItems(), workerId, entry().latestTurn?.id),
+                  recordedChecks(
+                    toolCallsByWorker().get(workerId) ?? EMPTY_TOOL_CALLS,
+                    workerId,
+                    entry().latestTurn?.id,
+                  ),
                 );
                 const warnings = createMemo(() => reviewCautions(entry(), checks()));
                 const large = () => expanded() === index();
@@ -1009,7 +1036,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
           attached={!!attachments()[selected()?.threadId ?? ""]}
           preview={sourceFor(selected()?.threadId ?? "")}
           checks={recordedChecks(
-            allItems(),
+            toolCallsByWorker().get(selected()?.threadId ?? "") ?? EMPTY_TOOL_CALLS,
             selected()?.threadId ?? "",
             selected()?.latestTurn?.id,
           )}

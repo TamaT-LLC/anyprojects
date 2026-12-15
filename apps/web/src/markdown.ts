@@ -59,6 +59,75 @@ const EMPTY_STATE: IncrementalParseState = {
   tailBlocks: [],
 };
 
+const FENCE_OPEN_RE = /^(`{3,}|~{3,})\s*([^\s`~]*)\s*$/;
+const HR_RE = /^(\*{3,}|-{3,}|_{3,})\s*$/;
+const HEADING_RE = /^(#{1,6})\s+(.*)$/;
+const BLOCKQUOTE_RE = /^\s*>\s?/;
+const UL_RE = /^\s*[-*+]\s+(.*)$/;
+const OL_RE = /^\s*\d+\.\s+(.*)$/;
+const LIST_CONT_RE = /^\s{2,}\S/;
+const PARA_BREAK_RE = /^(?:`{3,}|~{3,}|#{1,6}\s+|\s*>\s?|\s*[-*+]\s+|\s*\d+\.\s+)/;
+const INLINE_TOKEN_RE =
+  /(`[^`\n]+`)|(\*\*[^*\n]+?\*\*)|(\*[^*\n]+?\*)|(\[([^\]\n]+)\]\(([^)\s]+)\))/g;
+
+function firstNonWhitespaceIndex(line: string): number {
+  const len = line.length;
+  let i = 0;
+  while (i < len) {
+    const c = line.charCodeAt(i);
+    if (c > 32 && (c < 160 || !/\s/.test(line[i] ?? ""))) {
+      return i;
+    }
+    if (c <= 32 && c !== 32 && c !== 9 && c !== 13 && c !== 10 && c !== 12 && c !== 11) {
+      return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function isClosingFence(line: string, fenceCharCode: number, fenceLen: number): boolean {
+  const len = line.length;
+  let start = 0;
+  while (start < len && (line.charCodeAt(start) === 32 || line.charCodeAt(start) === 9)) {
+    start += 1;
+  }
+  let end = len;
+  while (end > start && (line.charCodeAt(end - 1) === 32 || line.charCodeAt(end - 1) === 9)) {
+    end -= 1;
+  }
+  if (end - start < fenceLen) {
+    return false;
+  }
+  for (let i = start; i < end; i += 1) {
+    if (line.charCodeAt(i) !== fenceCharCode) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function extractLine(text: string, from: number, nl: number): string {
+  if (nl === -1) {
+    return text.slice(from);
+  }
+  const end = nl > from && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+  return text.slice(from, end);
+}
+
+function mightBreakParagraph(firstCharCode: number): boolean {
+  return (
+    firstCharCode === 96 /* ` */ ||
+    firstCharCode === 126 /* ~ */ ||
+    firstCharCode === 35 /* # */ ||
+    firstCharCode === 62 /* > */ ||
+    firstCharCode === 45 /* - */ ||
+    firstCharCode === 42 /* * */ ||
+    firstCharCode === 43 /* + */ ||
+    (firstCharCode >= 48 && firstCharCode <= 57)
+  );
+}
+
 /**
  * Splits a markdown string into blocks from a starting character offset.
  * Returns closed blocks (up to the last sealed boundary) and any trailing open block(s).
@@ -78,118 +147,123 @@ function parseSlice(
   let pos = 0;
   let blockIdx = startingIndex;
 
-  const readLine = (from: number): { line: string; nextPos: number; hasNewline: boolean } => {
-    const nl = text.indexOf("\n", from);
-    if (nl === -1) {
-      return { line: text.slice(from), nextPos: len, hasNewline: false };
-    }
-    const raw = text.slice(from, nl);
-    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
-    return { line, nextPos: nl + 1, hasNewline: true };
-  };
-
   while (pos < len) {
+    const firstNl = text.indexOf("\n", pos);
+    const firstHasNewline = firstNl !== -1;
+    const firstNextPos = firstHasNewline ? firstNl + 1 : len;
+    const firstLine = extractLine(text, pos, firstNl);
+
     // Skip leading blank lines
-    const first = readLine(pos);
-    if (first.line.trim() === "") {
-      pos = first.nextPos;
+    const firstNonWs = firstNonWhitespaceIndex(firstLine);
+    if (firstNonWs === -1) {
+      pos = firstNextPos;
       continue;
     }
 
     const startOff = baseOffset + pos;
     const key = `b-${blockIdx}-${startOff}`;
+    const c0 = firstLine.charCodeAt(0);
+    const cNonWs = firstLine.charCodeAt(firstNonWs);
 
     // 1. Fenced code block ``` or ~~~
-    const fenceMatch = /^(`{3,}|~{3,})\s*([^\s`~]*)\s*$/.exec(first.line);
-    if (fenceMatch) {
-      const fence = fenceMatch[1] ?? "```";
-      const lang = fenceMatch[2] ?? "";
-      const fenceChar = fence[0] ?? "`";
-      const fenceLen = fence.length;
-      const codeLines: string[] = [];
-      let cursor = first.nextPos;
-      let closed = false;
+    if (c0 === 96 || c0 === 126) {
+      const fenceMatch = FENCE_OPEN_RE.exec(firstLine);
+      if (fenceMatch) {
+        const fence = fenceMatch[1] ?? "```";
+        const lang = fenceMatch[2] ?? "";
+        const fenceCharCode = fence.charCodeAt(0);
+        const fenceLen = fence.length;
+        const codeLines: string[] = [];
+        let cursor = firstNextPos;
+        let closed = false;
 
-      while (cursor < len) {
-        const cur = readLine(cursor);
-        const trimmed = cur.line.trim();
-        if (
-          trimmed.length >= fenceLen &&
-          trimmed.startsWith(fenceChar.repeat(fenceLen)) &&
-          trimmed.replaceAll(fenceChar, "") === ""
-        ) {
-          cursor = cur.nextPos;
-          closed = cur.hasNewline;
-          break;
+        while (cursor < len) {
+          const curNl = text.indexOf("\n", cursor);
+          const curHasNewline = curNl !== -1;
+          const curNextPos = curHasNewline ? curNl + 1 : len;
+          const curLine = extractLine(text, cursor, curNl);
+          if (isClosingFence(curLine, fenceCharCode, fenceLen)) {
+            cursor = curNextPos;
+            closed = curHasNewline;
+            break;
+          }
+          codeLines.push(curLine);
+          cursor = curNextPos;
         }
-        codeLines.push(cur.line);
-        cursor = cur.nextPos;
-      }
 
-      blocks.push({
-        key,
-        type: "code",
-        lang,
-        code: codeLines.join("\n"),
-        closed,
-      });
-      blockEndOffsets.push(cursor);
-      pos = cursor;
-      blockIdx += 1;
-      continue;
+        blocks.push({
+          key,
+          type: "code",
+          lang,
+          code: codeLines.join("\n"),
+          closed,
+        });
+        blockEndOffsets.push(cursor);
+        pos = cursor;
+        blockIdx += 1;
+        continue;
+      }
     }
 
     // 2. Horizontal rule
-    if (/^(\*{3,}|-{3,}|_{3,})\s*$/.test(first.line.trim())) {
+    if (
+      (cNonWs === 42 || cNonWs === 45 || cNonWs === 95) &&
+      HR_RE.test(firstLine.slice(firstNonWs))
+    ) {
       blocks.push({
         key,
         type: "hr",
-        closed: first.hasNewline,
+        closed: firstHasNewline,
       });
-      blockEndOffsets.push(first.nextPos);
-      pos = first.nextPos;
+      blockEndOffsets.push(firstNextPos);
+      pos = firstNextPos;
       blockIdx += 1;
       continue;
     }
 
     // 3. ATX Heading
-    const headingMatch = /^(#{1,6})\s+(.*)$/.exec(first.line);
-    if (headingMatch) {
-      const level = Math.min(6, Math.max(1, (headingMatch[1] ?? "#").length)) as
-        | 1
-        | 2
-        | 3
-        | 4
-        | 5
-        | 6;
-      blocks.push({
-        key,
-        type: "heading",
-        level,
-        text: (headingMatch[2] ?? "").trim(),
-        closed: first.hasNewline,
-      });
-      blockEndOffsets.push(first.nextPos);
-      pos = first.nextPos;
-      blockIdx += 1;
-      continue;
+    if (c0 === 35) {
+      const headingMatch = HEADING_RE.exec(firstLine);
+      if (headingMatch) {
+        const level = Math.min(6, Math.max(1, (headingMatch[1] ?? "#").length)) as
+          | 1
+          | 2
+          | 3
+          | 4
+          | 5
+          | 6;
+        blocks.push({
+          key,
+          type: "heading",
+          level,
+          text: (headingMatch[2] ?? "").trim(),
+          closed: firstHasNewline,
+        });
+        blockEndOffsets.push(firstNextPos);
+        pos = firstNextPos;
+        blockIdx += 1;
+        continue;
+      }
     }
 
     // 4. Blockquote
-    if (/^\s*>\s?/.test(first.line)) {
-      const quoteLines: string[] = [first.line.replace(/^\s*>\s?/, "")];
-      let cursor = first.nextPos;
+    if (cNonWs === 62) {
+      const quoteLines: string[] = [firstLine.replace(BLOCKQUOTE_RE, "")];
+      let cursor = firstNextPos;
       let closed = false;
       while (cursor < len) {
-        const cur = readLine(cursor);
-        if (cur.line.trim() === "") {
-          cursor = cur.nextPos;
+        const curNl = text.indexOf("\n", cursor);
+        const curNextPos = curNl !== -1 ? curNl + 1 : len;
+        const curLine = extractLine(text, cursor, curNl);
+        const curNonWs = firstNonWhitespaceIndex(curLine);
+        if (curNonWs === -1) {
+          cursor = curNextPos;
           closed = true;
           break;
         }
-        if (/^\s*>\s?/.test(cur.line)) {
-          quoteLines.push(cur.line.replace(/^\s*>\s?/, ""));
-          cursor = cur.nextPos;
+        if (curLine.charCodeAt(curNonWs) === 62) {
+          quoteLines.push(curLine.replace(BLOCKQUOTE_RE, ""));
+          cursor = curNextPos;
         } else {
           closed = true;
           break;
@@ -208,31 +282,39 @@ function parseSlice(
     }
 
     // 5. List (unordered or ordered)
-    const ulMatch = /^\s*[-*+]\s+(.*)$/.exec(first.line);
-    const olMatch = /^\s*\d+\.\s+(.*)$/.exec(first.line);
+    const ulMatch = cNonWs === 45 || cNonWs === 42 || cNonWs === 43 ? UL_RE.exec(firstLine) : null;
+    const olMatch = !ulMatch && cNonWs >= 48 && cNonWs <= 57 ? OL_RE.exec(firstLine) : null;
     if (ulMatch || olMatch) {
       const ordered = Boolean(olMatch);
       const items: string[] = [(ulMatch?.[1] ?? olMatch?.[1] ?? "").trim()];
-      let cursor = first.nextPos;
+      let cursor = firstNextPos;
       let closed = false;
 
       while (cursor < len) {
-        const cur = readLine(cursor);
-        if (cur.line.trim() === "") {
-          cursor = cur.nextPos;
+        const curNl = text.indexOf("\n", cursor);
+        const curNextPos = curNl !== -1 ? curNl + 1 : len;
+        const curLine = extractLine(text, cursor, curNl);
+        const curNonWs = firstNonWhitespaceIndex(curLine);
+        if (curNonWs === -1) {
+          cursor = curNextPos;
           closed = true;
           break;
         }
+        const curC = curLine.charCodeAt(curNonWs);
         const nextMatch = ordered
-          ? /^\s*\d+\.\s+(.*)$/.exec(cur.line)
-          : /^\s*[-*+]\s+(.*)$/.exec(cur.line);
+          ? curC >= 48 && curC <= 57
+            ? OL_RE.exec(curLine)
+            : null
+          : curC === 45 || curC === 42 || curC === 43
+            ? UL_RE.exec(curLine)
+            : null;
         if (nextMatch) {
           items.push((nextMatch[1] ?? "").trim());
-          cursor = cur.nextPos;
-        } else if (/^\s{2,}\S/.test(cur.line) && items.length > 0) {
+          cursor = curNextPos;
+        } else if (curNonWs >= 2 && LIST_CONT_RE.test(curLine) && items.length > 0) {
           const lastIdx = items.length - 1;
-          items[lastIdx] = `${items[lastIdx]} ${cur.line.trim()}`;
-          cursor = cur.nextPos;
+          items[lastIdx] = `${items[lastIdx]} ${curLine.trim()}`;
+          cursor = curNextPos;
         } else {
           closed = true;
           break;
@@ -253,34 +335,31 @@ function parseSlice(
     }
 
     // 6. Paragraph
-    const paraLines: string[] = [first.line];
-    let cursor = first.nextPos;
+    const paraLines: string[] = [firstLine];
+    let cursor = firstNextPos;
     let closed = false;
     while (cursor < len) {
-      const cur = readLine(cursor);
-      if (cur.line.trim() === "") {
-        cursor = cur.nextPos;
+      const curNl = text.indexOf("\n", cursor);
+      const curNextPos = curNl !== -1 ? curNl + 1 : len;
+      const curLine = extractLine(text, cursor, curNl);
+      const curNonWs = firstNonWhitespaceIndex(curLine);
+      if (curNonWs === -1) {
+        cursor = curNextPos;
         closed = true;
         break;
       }
-      if (
-        /^(`{3,}|~{3,})/.test(cur.line) ||
-        /^#{1,6}\s+/.test(cur.line) ||
-        /^\s*>\s?/.test(cur.line) ||
-        /^\s*[-*+]\s+/.test(cur.line) ||
-        /^\s*\d+\.\s+/.test(cur.line)
-      ) {
+      if (mightBreakParagraph(curLine.charCodeAt(curNonWs)) && PARA_BREAK_RE.test(curLine)) {
         closed = true;
         break;
       }
-      paraLines.push(cur.line);
-      cursor = cur.nextPos;
+      paraLines.push(curLine);
+      cursor = curNextPos;
     }
 
     blocks.push({
       key,
       type: "paragraph",
-      text: paraLines.join("\n"),
+      text: paraLines.length === 1 ? firstLine : paraLines.join("\n"),
       closed,
     });
     blockEndOffsets.push(cursor);
@@ -300,8 +379,8 @@ function parseSlice(
     }
   }
 
-  const sealedBlocks = blocks.slice(0, sealCount);
-  const tailBlocks = blocks.slice(sealCount);
+  const sealedBlocks = sealCount === blocks.length ? blocks : blocks.slice(0, sealCount);
+  const tailBlocks = sealCount === blocks.length ? [] : blocks.slice(sealCount);
   const lastSealedRelativeOffset = sealCount > 0 ? (blockEndOffsets[sealCount - 1] ?? 0) : 0;
 
   return {
@@ -331,9 +410,11 @@ export function parseMarkdownIncremental(
     prev !== undefined &&
     prev.sealedEndOffset > 0 &&
     nextText.length >= prev.sealedEndOffset &&
-    nextText.startsWith(prev.source.slice(0, prev.sealedEndOffset));
+    ((nextText.length >= prev.source.length &&
+      nextText.slice(0, prev.source.length) === prev.source) ||
+      nextText.slice(0, prev.sealedEndOffset) === prev.source.slice(0, prev.sealedEndOffset));
 
-  if (canReuseSealed) {
+  if (canReuseSealed && prev) {
     const suffix = nextText.slice(prev.sealedEndOffset);
     const parsed = parseSlice(suffix, prev.sealedEndOffset, prev.sealedBlocks.length);
     return {
@@ -377,24 +458,40 @@ function isSafeHref(href: string): boolean {
  * Tokenizes inline Markdown syntax safely without HTML injection.
  */
 export function parseInlineMarkdown(text: string): readonly InlineToken[] {
-  const tokens: InlineToken[] = [];
+  if (text.length === 0) {
+    return [];
+  }
+  // Fast path: plain text without any inline syntax delimiters
+  if (text.indexOf("`") === -1 && text.indexOf("*") === -1 && text.indexOf("[") === -1) {
+    return [{ type: "text", value: text }];
+  }
+
+  const tokens: Array<
+    | { type: "text"; value: string }
+    | { type: "code"; value: string }
+    | { type: "strong"; value: string }
+    | { type: "em"; value: string }
+    | { type: "link"; label: string; href: string }
+  > = [];
+
   const pushText = (value: string) => {
     if (value.length === 0) {
       return;
     }
     const prev = tokens[tokens.length - 1];
     if (prev && prev.type === "text") {
-      tokens[tokens.length - 1] = { type: "text", value: prev.value + value };
+      prev.value += value;
     } else {
       tokens.push({ type: "text", value });
     }
   };
 
-  const pattern = /(`[^`\n]+`)|(\*\*[^*\n]+?\*\*)|(\*[^*\n]+?\*)|(\[([^\]\n]+)\]\(([^)\s]+)\))/g;
+  INLINE_TOKEN_RE.lastIndex = 0;
   let lastIndex = 0;
+  let match: RegExpExecArray | null = INLINE_TOKEN_RE.exec(text);
 
-  for (const match of text.matchAll(pattern)) {
-    const idx = match.index ?? 0;
+  while (match !== null) {
+    const idx = match.index;
     if (idx > lastIndex) {
       pushText(text.slice(lastIndex, idx));
     }
@@ -419,6 +516,7 @@ export function parseInlineMarkdown(text: string): readonly InlineToken[] {
     }
 
     lastIndex = idx + match[0].length;
+    match = INLINE_TOKEN_RE.exec(text);
   }
 
   if (lastIndex < text.length) {

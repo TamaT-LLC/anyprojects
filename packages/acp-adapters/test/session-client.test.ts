@@ -1499,4 +1499,295 @@ describe("AcpSessionClient", () => {
     await Promise.all([c1.initialize(), c2.initialize(), c3.initialize()]);
     expect(sleeps).toEqual([250]);
   });
+
+  it("keeps cached getModelOptions synchronized across newSession, setModel, and loadSession resets", async () => {
+    const client = trackClient(
+      new AcpSessionClient({
+        engine: "codex",
+        cwd: process.cwd(),
+        spec: createMockSpec("codex"),
+        env: { MOCK_SCENARIO: "runtime_config_options" },
+      }),
+    );
+    await client.initialize();
+    await client.newSession({ cwd: process.cwd() });
+
+    expect(client.getModelOptions()).toEqual({
+      currentModel: "default",
+      models: undefined,
+      efforts: undefined,
+    });
+
+    await client.setModel("gpt-5.4");
+    expect(client.getModelOptions().currentModel).toBe("gpt-5.4");
+
+    // loadSession resets cached configOptions when the loaded session returns none
+    await client.loadSession({ sessionId: "sess-1", cwd: process.cwd() });
+    expect(client.getModelOptions()).toEqual({
+      models: undefined,
+      efforts: undefined,
+      currentModel: undefined,
+    });
+
+    const fallbackClient = trackClient(
+      new AcpSessionClient({
+        engine: "antigravity",
+        cwd: process.cwd(),
+        spec: createMockSpec("antigravity"),
+        env: { MOCK_SCENARIO: "set_model_only" },
+      }),
+    );
+    await fallbackClient.initialize();
+    await fallbackClient.newSession({ cwd: process.cwd() });
+    expect(fallbackClient.getModelOptions().currentModel).toBe("old");
+    await fallbackClient.setModel("gemini-2.5-pro");
+    expect(fallbackClient.getModelOptions().currentModel).toBe("gemini-2.5-pro");
+  });
+
+  it("updates cached model option when session/set_config_option returns non-array configOptions", async () => {
+    const { EventEmitter } = await import("node:events");
+    const { PassThrough } = await import("node:stream");
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const fakeChild = Object.assign(new EventEmitter(), {
+      stdin,
+      stdout,
+      stderr,
+      pid: 99999,
+      killed: false,
+      kill: () => {
+        fakeChild.killed = true;
+        fakeChild.emit("exit", 0, null);
+        fakeChild.emit("close", 0, null);
+        return true;
+      },
+    });
+
+    stdin.setEncoding("utf8");
+    let buf = "";
+    stdin.on("data", (chunk: string) => {
+      buf += chunk;
+      let nl = buf.indexOf("\n");
+      while (nl !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (line) {
+          const msg = JSON.parse(line) as { id?: number; method?: string };
+          if (msg.method === "initialize") {
+            stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} })}\n`);
+          } else if (msg.method === "session/new") {
+            stdout.write(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  sessionId: "s-null-cfg",
+                  configOptions: [{ id: "model", category: "model", currentValue: "old-model" }],
+                },
+              })}\n`,
+            );
+          } else if (msg.method === "session/set_config_option") {
+            // Return configOptions: null (non-array) — must NOT leave cachedModelConfigOption stale.
+            stdout.write(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { configOptions: null },
+              })}\n`,
+            );
+          }
+        }
+        nl = buf.indexOf("\n");
+      }
+    });
+
+    const client = trackClient(
+      new AcpSessionClient({
+        engine: "codex",
+        cwd: process.cwd(),
+        spawner: () =>
+          fakeChild as unknown as ReturnType<typeof import("node:child_process").spawn>,
+      }),
+    );
+
+    await client.initialize();
+    await client.newSession({ cwd: process.cwd() });
+    expect(client.getModelOptions().currentModel).toBe("old-model");
+
+    await client.setModel("new-model");
+    expect(client.getModelOptions().currentModel).toBe("new-model");
+  });
+
+  it("fails pending untimed RPCs and terminates the subprocess on an oversized stdout frame", async () => {
+    const { EventEmitter } = await import("node:events");
+    const { PassThrough } = await import("node:stream");
+
+    for (const mode of [
+      "oversized_permission",
+      "unterminated_stream",
+      "oversized_429_bytes",
+    ] as const) {
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      const killSignals: Array<string | undefined> = [];
+      const fakeChild = Object.assign(new EventEmitter(), {
+        stdin,
+        stdout,
+        stderr,
+        pid: 88888,
+        killed: false,
+        kill: (signal?: string) => {
+          killSignals.push(signal);
+          fakeChild.killed = true;
+          fakeChild.emit("exit", null, (signal ?? "SIGTERM") as NodeJS.Signals);
+          fakeChild.emit("close", null, (signal ?? "SIGTERM") as NodeJS.Signals);
+          return true;
+        },
+      });
+
+      stdin.setEncoding("utf8");
+      let buf = "";
+      stdin.on("data", (chunk: string) => {
+        buf += chunk;
+        let nl = buf.indexOf("\n");
+        while (nl !== -1) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (line) {
+            const msg = JSON.parse(line) as { id?: number; method?: string };
+            if (msg.method === "initialize") {
+              stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} })}\n`);
+            } else if (msg.method === "session/new") {
+              stdout.write(
+                `${JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  result: { sessionId: `s-${mode}` },
+                })}\n`,
+              );
+            } else if (msg.method === "session/prompt") {
+              if (mode === "oversized_permission") {
+                // Emit an oversized session/request_permission frame (> 256 bytes)
+                stdout.write(
+                  `${JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 99,
+                    method: "session/request_permission",
+                    params: {
+                      sessionId: `s-${mode}`,
+                      toolCall: { toolCallId: "tc-big", rawInput: "x".repeat(512) },
+                    },
+                  })}\n`,
+                );
+              } else if (mode === "oversized_429_bytes") {
+                // Exactly 429 bytes: must still emit ProcessCrashedError, NEVER QuotaExceededError.
+                stdout.write(Buffer.from(`${"q".repeat(429)}\n`, "utf8"));
+              } else {
+                // Emit an unterminated newline-less stream exceeding 256 bytes
+                stdout.write(Buffer.from("y".repeat(400), "utf8"));
+              }
+            }
+          }
+          nl = buf.indexOf("\n");
+        }
+      });
+
+      const errors: AcpEngineError[] = [];
+      const client = trackClient(
+        new AcpSessionClient({
+          engine: "codex",
+          cwd: process.cwd(),
+          maxStdoutLineLength: 256,
+          onError: (err) => errors.push(err),
+          spawner: () =>
+            fakeChild as unknown as ReturnType<typeof import("node:child_process").spawn>,
+        }),
+      );
+
+      await client.initialize();
+      await client.newSession({ cwd: process.cwd() });
+
+      // session/prompt with NO timeoutMs must reject promptly with ProcessCrashedError (never QuotaExceededError).
+      const promptErr = await client.prompt({ prompt: "run" }).catch((err: unknown) => err);
+      expect(promptErr).toBeInstanceOf(ProcessCrashedError);
+      expect(promptErr).not.toBeInstanceOf(QuotaExceededError);
+      expect((promptErr as Error).message).toMatch(/oversized stdout line/i);
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toBeInstanceOf(ProcessCrashedError);
+      expect(errors[0]).not.toBeInstanceOf(QuotaExceededError);
+      expect(killSignals).toEqual(["SIGTERM"]);
+      expect(client.isClosed()).toBe(true);
+    }
+
+    // Also verify SIGKILL escalation still fires when the child ignores SIGTERM (even though child.killed === true).
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      const killSignals: Array<string | undefined> = [];
+      const stubbornChild = Object.assign(new EventEmitter(), {
+        stdin,
+        stdout,
+        stderr,
+        pid: 88889,
+        killed: false,
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+        kill: (signal?: string) => {
+          killSignals.push(signal);
+          stubbornChild.killed = true;
+          if (signal === "SIGKILL") {
+            stubbornChild.signalCode = "SIGKILL";
+            stubbornChild.emit("exit", null, "SIGKILL");
+            stubbornChild.emit("close", null, "SIGKILL");
+          }
+          return true;
+        },
+      });
+      stdin.setEncoding("utf8");
+      let buf = "";
+      stdin.on("data", (chunk: string) => {
+        buf += chunk;
+        let nl = buf.indexOf("\n");
+        while (nl !== -1) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (line) {
+            const msg = JSON.parse(line) as { id?: number; method?: string };
+            if (msg.method === "initialize") {
+              stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} })}\n`);
+            } else if (msg.method === "session/new") {
+              stdout.write(
+                `${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-stubborn" } })}\n`,
+              );
+            } else if (msg.method === "session/prompt") {
+              stdout.write(Buffer.from("z".repeat(400), "utf8"));
+            }
+          }
+          nl = buf.indexOf("\n");
+        }
+      });
+
+      const client = trackClient(
+        new AcpSessionClient({
+          engine: "codex",
+          cwd: process.cwd(),
+          maxStdoutLineLength: 256,
+          spawner: () =>
+            stubbornChild as unknown as ReturnType<typeof import("node:child_process").spawn>,
+        }),
+      );
+      await client.initialize();
+      await client.newSession({ cwd: process.cwd() });
+      await expect(client.prompt({ prompt: "run" })).rejects.toThrow(/oversized stdout line/i);
+      expect(killSignals).toEqual(["SIGTERM"]);
+      vi.advanceTimersByTime(3_000);
+      expect(killSignals).toEqual(["SIGTERM", "SIGKILL"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

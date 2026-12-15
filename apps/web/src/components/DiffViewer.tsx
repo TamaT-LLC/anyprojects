@@ -1,6 +1,5 @@
 import type {
   DiffFileEntry,
-  DiffFileStatus,
   PullRequestInfo,
   Thread,
   ThreadConflictInfo,
@@ -16,59 +15,24 @@ import {
   parseUnifiedPatch,
 } from "../diff-parser.js";
 import { getSharedShikiHighlightClient, type ShikiHighlightClient } from "../shiki-client.js";
+import {
+  buildPullRequestDraftKey,
+  type CreatePullRequestFormInput,
+  type PullRequestDraftState,
+  statusBadgeStyle,
+} from "./diff-draft.js";
 import { ConflictBadge, collectConflictFiles } from "./EngineBadge.js";
 
-export interface PullRequestDraftState {
-  readonly title: string;
-  readonly body: string;
-  readonly baseBranch: string;
-  readonly draft: boolean;
-}
+export {
+  buildPullRequestDraftKey,
+  type CreatePullRequestFormInput,
+  isPrDraftDirty,
+  type PullRequestDraftState,
+  shouldClearPrDraftOnAck,
+  statusBadgeStyle,
+} from "./diff-draft.js";
 
-export function buildPullRequestDraftKey(projectId: string, threadId: string): string {
-  return `${projectId}:${threadId}`;
-}
-
-export function shouldClearPrDraftOnAck(
-  current: PullRequestDraftState | undefined,
-  submitted: PullRequestDraftState,
-): boolean {
-  if (!current) {
-    return false;
-  }
-  return (
-    current.title === submitted.title &&
-    current.body === submitted.body &&
-    current.baseBranch === submitted.baseBranch &&
-    current.draft === submitted.draft
-  );
-}
-
-export function isPrDraftDirty(
-  draft: PullRequestDraftState | undefined,
-  defaultBaseBranch: string,
-): boolean {
-  if (!draft) {
-    return false;
-  }
-  const baseTrimmed = draft.baseBranch.trim();
-  const baseChanged = baseTrimmed.length > 0 && baseTrimmed !== defaultBaseBranch;
-  return (
-    draft.title.trim().length > 0 ||
-    draft.body.trim().length > 0 ||
-    baseChanged ||
-    draft.draft === true
-  );
-}
-
-export interface CreatePullRequestFormInput {
-  readonly title: string;
-  readonly body: string;
-  readonly baseBranch?: string;
-  readonly draft: boolean;
-  readonly targetProjectId?: string;
-  readonly targetThreadId?: string;
-}
+const SAFE_HTTP_URL_RE = /^https?:\/\//i;
 
 export interface DiffViewerProps {
   readonly projectId?: string | undefined;
@@ -95,37 +59,40 @@ export interface DiffViewerProps {
   readonly highlightClient?: ShikiHighlightClient;
 }
 
-export function statusBadgeStyle(status: DiffFileStatus): { label: string; cls: string } {
-  switch (status) {
-    case "added":
-      return {
-        label: "A",
-        cls: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
-      };
-    case "deleted":
-      return {
-        label: "D",
-        cls: "border-rose-500/40 bg-rose-500/15 text-rose-300",
-      };
-    case "renamed":
-      return {
-        label: "R",
-        cls: "border-sky-500/40 bg-sky-500/15 text-sky-300",
-      };
-    default:
-      return {
-        label: "M",
-        cls: "border-amber-500/40 bg-amber-500/15 text-amber-300",
-      };
-  }
-}
-
 function sanitizeSafeHttpUrl(url: string): string | null {
   const trimmed = url.trim();
-  if (/^https?:\/\//i.test(trimmed)) {
+  if (SAFE_HTTP_URL_RE.test(trimmed)) {
     return trimmed;
   }
   return null;
+}
+
+function diffRowClass(kind: ParsedDiffLine["kind"]): string {
+  switch (kind) {
+    case "add":
+      return "bg-emerald-500/12 text-emerald-100";
+    case "del":
+      return "bg-rose-500/12 text-rose-100";
+    case "hunk":
+      return "bg-sky-500/10 text-sky-300";
+    case "meta":
+      return "text-zinc-400";
+    default:
+      return "text-zinc-300";
+  }
+}
+
+function diffRowMarker(kind: ParsedDiffLine["kind"]): string {
+  switch (kind) {
+    case "add":
+      return "+";
+    case "del":
+      return "-";
+    case "context":
+      return " ";
+    default:
+      return "";
+  }
 }
 
 export function UnifiedFilePatch(props: {
@@ -136,22 +103,41 @@ export function UnifiedFilePatch(props: {
     props.file.binary ? [] : parseUnifiedPatch(props.file.patch),
   );
 
-  const codeStrings = createMemo<readonly string[]>(() =>
-    parsedLines().map((line) =>
-      line.kind === "add" || line.kind === "del" || line.kind === "context" ? line.code : "",
-    ),
-  );
+  const codeStrings = createMemo<readonly string[]>(() => {
+    const lines = parsedLines();
+    const out = new Array<string>(lines.length);
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      out[i] =
+        line && (line.kind === "add" || line.kind === "del" || line.kind === "context")
+          ? line.code
+          : "";
+    }
+    return out;
+  });
 
-  const [highlighted, setHighlighted] = createSignal<HighlightedLines | null>(null);
+  const lang = createMemo(() => detectShikiLang(props.file.path));
+
+  const cachedHighlight = createMemo<HighlightedLines | null>(() => {
+    const lines = codeStrings();
+    const l = lang();
+    if (lines.length === 0 || l === "text") {
+      return null;
+    }
+    return props.highlightClient.getCachedHighlight?.(l, lines) ?? null;
+  });
+
+  const [asyncHighlighted, setAsyncHighlighted] = createSignal<{
+    readonly lines: readonly string[];
+    readonly lang: string;
+    readonly tokens: HighlightedLines;
+  } | null>(null);
 
   createEffect(() => {
-    const filePath = props.file.path;
     const lines = codeStrings();
-    const lang = detectShikiLang(filePath);
-
-    // Immediately show plain tokens (locked 20px line-height) and upgrade colors asynchronously.
-    setHighlighted(null);
-    if (lines.length === 0 || lang === "text") {
+    const l = lang();
+    setAsyncHighlighted(null);
+    if (lines.length === 0 || l === "text" || cachedHighlight() !== null) {
       return;
     }
 
@@ -159,16 +145,24 @@ export function UnifiedFilePatch(props: {
     onCleanup(() => {
       cancelled = true;
     });
-    void props.highlightClient.highlightLines(lang, lines).then((tokens) => {
+    void props.highlightClient.highlightLines(l, lines).then((tokens) => {
       if (!cancelled) {
-        setHighlighted(tokens);
+        setAsyncHighlighted({ lines, lang: l, tokens });
       }
     });
   });
 
-  const resolvedTokens = createMemo<HighlightedLines>(
-    () => highlighted() ?? createPlainTokens(codeStrings()),
-  );
+  const resolvedTokens = createMemo<HighlightedLines>(() => {
+    const cached = cachedHighlight();
+    if (cached !== null) {
+      return cached;
+    }
+    const asyncHit = asyncHighlighted();
+    if (asyncHit !== null && asyncHit.lines === codeStrings() && asyncHit.lang === lang()) {
+      return asyncHit.tokens;
+    }
+    return createPlainTokens(codeStrings());
+  });
 
   return (
     <Show
@@ -193,39 +187,19 @@ export function UnifiedFilePatch(props: {
         >
           <For each={parsedLines()}>
             {(line, idx) => {
-              const rowClass = () => {
-                switch (line.kind) {
-                  case "add":
-                    return "bg-emerald-500/12 text-emerald-100";
-                  case "del":
-                    return "bg-rose-500/12 text-rose-100";
-                  case "hunk":
-                    return "bg-sky-500/10 text-sky-300";
-                  case "meta":
-                    return "text-zinc-400";
-                  default:
-                    return "text-zinc-300";
-                }
-              };
-
-              const marker = () => {
-                switch (line.kind) {
-                  case "add":
-                    return "+";
-                  case "del":
-                    return "-";
-                  case "context":
-                    return " ";
-                  default:
-                    return "";
-                }
-              };
-
-              const isCodeRow = () =>
+              const rowClass = diffRowClass(line.kind);
+              const marker = diffRowMarker(line.kind);
+              const isCodeRow =
                 line.kind === "add" || line.kind === "del" || line.kind === "context";
+              const markerClass =
+                line.kind === "add"
+                  ? "text-emerald-400"
+                  : line.kind === "del"
+                    ? "text-rose-400"
+                    : "text-zinc-400";
 
               return (
-                <div class={`ap-diff-line flex items-stretch px-2 ${rowClass()}`}>
+                <div class={`ap-diff-line flex items-stretch px-2 ${rowClass}`}>
                   <span class="w-8 shrink-0 select-none pr-1.5 text-right text-[10.5px] text-zinc-400">
                     {line.oldLineNumber ?? ""}
                   </span>
@@ -233,20 +207,10 @@ export function UnifiedFilePatch(props: {
                     {line.newLineNumber ?? ""}
                   </span>
                   <Show
-                    when={isCodeRow()}
+                    when={isCodeRow}
                     fallback={<span class="flex-1 whitespace-pre">{line.raw}</span>}
                   >
-                    <span
-                      class={`w-3.5 shrink-0 select-none ${
-                        line.kind === "add"
-                          ? "text-emerald-400"
-                          : line.kind === "del"
-                            ? "text-rose-400"
-                            : "text-zinc-400"
-                      }`}
-                    >
-                      {marker()}
-                    </span>
+                    <span class={`w-3.5 shrink-0 select-none ${markerClass}`}>{marker}</span>
                     <span class="flex-1 whitespace-pre">
                       <For each={resolvedTokens()[idx()] ?? []}>
                         {(tok) => (

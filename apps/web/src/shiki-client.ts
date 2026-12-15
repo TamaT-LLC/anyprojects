@@ -15,10 +15,20 @@ export interface ShikiWorkerLike {
 
 export interface ShikiHighlightClient {
   highlightLines(lang: SupportedShikiLang, lines: readonly string[]): Promise<HighlightedLines>;
+  /** Optional synchronous LRU peek to avoid plain->highlighted flash on cached files. */
+  getCachedHighlight?(
+    lang: SupportedShikiLang,
+    lines: readonly string[],
+  ): HighlightedLines | undefined;
   dispose(): void;
 }
 
 const MAX_CACHE_ENTRIES = 160;
+const MAX_CACHE_CHARS = 2_000_000;
+
+function buildHighlightCacheKey(lang: SupportedShikiLang, lines: readonly string[]): string {
+  return `${lang}\u0000${lines.join("\n")}`;
+}
 
 function defaultCreateWorker(): ShikiWorkerLike | null {
   if (typeof Worker === "undefined") {
@@ -44,29 +54,57 @@ export function createShikiHighlightClient(
   const pending = new Map<
     number,
     {
-      readonly fallback: HighlightedLines;
+      readonly lines: readonly string[];
       readonly cacheKey: string;
       readonly resolve: (tokens: HighlightedLines) => void;
     }
   >();
 
-  const cache = new Map<string, HighlightedLines>();
+  // Deduplicate concurrent identical requests so two viewers never tokenize the same file twice.
+  const inFlight = new Map<string, Promise<HighlightedLines>>();
+  const cache = new Map<string, { readonly tokens: HighlightedLines; readonly chars: number }>();
+  let totalCachedChars = 0;
 
   function setCache(key: string, tokens: HighlightedLines): void {
-    if (cache.size >= MAX_CACHE_ENTRIES) {
-      const oldestKey = cache.keys().next().value;
-      if (oldestKey !== undefined) {
-        cache.delete(oldestKey);
-      }
+    const chars = key.length;
+    const existing = cache.get(key);
+    if (existing) {
+      totalCachedChars -= existing.chars;
+      cache.delete(key);
     }
-    cache.set(key, tokens);
+    if (chars > MAX_CACHE_CHARS) {
+      return;
+    }
+    while (cache.size >= MAX_CACHE_ENTRIES || totalCachedChars + chars > MAX_CACHE_CHARS) {
+      const oldest = cache.entries().next().value;
+      if (!oldest) {
+        break;
+      }
+      totalCachedChars -= oldest[1].chars;
+      cache.delete(oldest[0]);
+    }
+    cache.set(key, { tokens, chars });
+    totalCachedChars += chars;
+  }
+
+  function touchCache(key: string): HighlightedLines | undefined {
+    const entry = cache.get(key);
+    if (!entry) {
+      return undefined;
+    }
+    // Promote to most-recently-used position
+    cache.delete(key);
+    cache.set(key, entry);
+    return entry.tokens;
   }
 
   function flushPendingWithFallback(): void {
     for (const [, entry] of pending) {
-      entry.resolve(entry.fallback);
+      inFlight.delete(entry.cacheKey);
+      entry.resolve(createPlainTokens(entry.lines));
     }
     pending.clear();
+    inFlight.clear();
   }
 
   function ensureWorker(): ShikiWorkerLike | null {
@@ -90,7 +128,8 @@ export function createShikiHighlightClient(
           return;
         }
         pending.delete(res.id);
-        const tokens = Array.isArray(res.tokens) ? res.tokens : entry.fallback;
+        inFlight.delete(entry.cacheKey);
+        const tokens = Array.isArray(res.tokens) ? res.tokens : createPlainTokens(entry.lines);
         setCache(entry.cacheKey, tokens);
         entry.resolve(tokens);
       };
@@ -110,6 +149,16 @@ export function createShikiHighlightClient(
     return worker;
   }
 
+  function getCachedHighlight(
+    lang: SupportedShikiLang,
+    lines: readonly string[],
+  ): HighlightedLines | undefined {
+    if (lines.length === 0 || lang === "text") {
+      return createPlainTokens(lines);
+    }
+    return touchCache(buildHighlightCacheKey(lang, lines));
+  }
+
   function highlightLines(
     lang: SupportedShikiLang,
     lines: readonly string[],
@@ -118,36 +167,47 @@ export function createShikiHighlightClient(
       return Promise.resolve(createPlainTokens(lines));
     }
 
-    const cacheKey = `${lang}\u0000${lines.join("\n")}`;
-    const cached = cache.get(cacheKey);
+    const cacheKey = buildHighlightCacheKey(lang, lines);
+    const cached = touchCache(cacheKey);
     if (cached) {
       return Promise.resolve(cached);
     }
 
-    const fallback = createPlainTokens(lines);
+    const existingPromise = inFlight.get(cacheKey);
+    if (existingPromise) {
+      return existingPromise;
+    }
+
     const activeWorker = ensureWorker();
     if (!activeWorker) {
-      return Promise.resolve(fallback);
+      return Promise.resolve(createPlainTokens(lines));
     }
 
     const id = nextRequestId;
     nextRequestId += 1;
 
-    return new Promise<HighlightedLines>((resolve) => {
-      pending.set(id, { fallback, cacheKey, resolve });
+    const promise = new Promise<HighlightedLines>((resolve) => {
+      pending.set(id, { lines, cacheKey, resolve });
       try {
         activeWorker.postMessage({ id, lang, lines });
       } catch {
         pending.delete(id);
+        inFlight.delete(cacheKey);
         workerBroken = true;
-        resolve(fallback);
+        resolve(createPlainTokens(lines));
       }
     });
+
+    if (pending.has(id)) {
+      inFlight.set(cacheKey, promise);
+    }
+    return promise;
   }
 
   function dispose(): void {
     flushPendingWithFallback();
     cache.clear();
+    totalCachedChars = 0;
     if (worker) {
       worker.onmessage = null;
       worker.onerror = null;
@@ -164,6 +224,7 @@ export function createShikiHighlightClient(
 
   return {
     highlightLines,
+    getCachedHighlight,
     dispose,
   };
 }

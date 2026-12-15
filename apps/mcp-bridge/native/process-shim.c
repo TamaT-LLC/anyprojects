@@ -57,6 +57,7 @@
 #define DEFAULT_LIFELINE_FD 3
 #define DEFAULT_GRACE_MS 5000ULL
 #define MAX_GRACE_MS 600000ULL
+#define SHUTDOWN_POLL_INITIAL_MS 5ULL
 #define SHUTDOWN_POLL_MS 25ULL
 
 #define EXIT_USAGE 2
@@ -200,8 +201,12 @@ static int has_other_pgrp_members(pid_t pgid, pid_t self_pid) {
         }
         struct proc_bsdinfo info;
         int ret = proc_pidinfo(p, PROC_PIDTBSDINFO, 0, &info, (int)sizeof(info));
-        if (ret == (int)sizeof(info) && info.pbi_status == SZOMB) {
-            continue;
+        if (ret == (int)sizeof(info)) {
+            if (info.pbi_status == SZOMB) {
+                continue;
+            }
+            found = 1;
+            break;
         }
         if (kill(p, 0) == 0 || errno == EPERM) {
             found = 1;
@@ -483,6 +488,8 @@ int main(int argc, char **argv) {
         _exit(126);
     }
 
+    uint64_t shutdown_poll_ms = SHUTDOWN_POLL_INITIAL_MS;
+
     for (;;) {
         if (!child_reaped) {
             int status = 0;
@@ -528,10 +535,16 @@ int main(int argc, char **argv) {
         if (shutting_down) {
             uint64_t now = monotonic_now_ms();
             uint64_t remaining = now < deadline_ms ? (deadline_ms - now) : 0;
-            uint64_t wait_ms = remaining < SHUTDOWN_POLL_MS ? remaining : SHUTDOWN_POLL_MS;
+            uint64_t wait_ms = remaining < shutdown_poll_ms ? remaining : shutdown_poll_ms;
             timeout_val.tv_sec = (time_t)(wait_ms / 1000ULL);
             timeout_val.tv_nsec = (long)((wait_ms % 1000ULL) * 1000000ULL);
             timeout_ptr = &timeout_val;
+            if (shutdown_poll_ms < SHUTDOWN_POLL_MS) {
+                shutdown_poll_ms *= 2;
+                if (shutdown_poll_ms > SHUTDOWN_POLL_MS) {
+                    shutdown_poll_ms = SHUTDOWN_POLL_MS;
+                }
+            }
         }
 
         struct kevent events[8];

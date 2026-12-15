@@ -60,17 +60,24 @@ export function hashDeviceToken(token: string): string {
   return createHash("sha256").update(token, "utf8").digest("hex");
 }
 
-/** Constant-time comparison of `sha256(token)` against a stored hex digest. */
-export function verifyDeviceTokenHash(token: string, expectedHashHex: string): boolean {
+function verifyPrehashedDeviceToken(actualHashHex: string, expectedHashHex: string): boolean {
   if (expectedHashHex.length !== SHA256_HEX_LENGTH || !HEX_RE.test(expectedHashHex)) {
     return false;
   }
-  const actual = Buffer.from(hashDeviceToken(token), "hex");
+  const actual = Buffer.from(actualHashHex, "hex");
   const expected = Buffer.from(expectedHashHex, "hex");
   if (actual.length !== expected.length) {
     return false;
   }
   return timingSafeEqual(actual, expected);
+}
+
+/** Constant-time comparison of `sha256(token)` against a stored hex digest. */
+export function verifyDeviceTokenHash(token: string, expectedHashHex: string): boolean {
+  if (expectedHashHex.length !== SHA256_HEX_LENGTH || !HEX_RE.test(expectedHashHex)) {
+    return false;
+  }
+  return verifyPrehashedDeviceToken(hashDeviceToken(token), expectedHashHex);
 }
 
 export function toPairedDeviceRecord(row: DeviceTokenRow): PairedDeviceRecord {
@@ -165,15 +172,16 @@ export class DevicePairingService {
     if (!rawToken.startsWith(DEVICE_TOKEN_SCHEME)) {
       return null;
     }
-    const row = this.store.findDeviceTokenByHash(hashDeviceToken(rawToken));
-    if (!row || !verifyDeviceTokenHash(rawToken, row.tokenHash)) {
+    const tokenHash = hashDeviceToken(rawToken);
+    const row = this.store.findDeviceTokenByHash(tokenHash);
+    if (!row || !verifyPrehashedDeviceToken(tokenHash, row.tokenHash)) {
       return null;
     }
-    if (!isPairedDeviceActive(toPairedDeviceRecord(row), nowMs)) {
+    const record = toPairedDeviceRecord(row);
+    if (!isPairedDeviceActive(record, nowMs)) {
       return null;
     }
     this.store.touchDeviceToken(row.id, nowMs);
-    const updated = this.store.getDeviceToken(row.id) ?? { ...row, lastUsedAt: nowMs };
-    return toPairedDeviceRecord(updated);
+    return { ...record, lastUsedAt: nowMs };
   }
 }

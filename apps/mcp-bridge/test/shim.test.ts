@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   acquireFileLock,
   FileLockBusyError,
@@ -567,6 +567,450 @@ describe("startup orphan reaper", () => {
           // ignore
         }
       }
+    }
+  });
+
+  it("fast-exits when recorded is empty and marker scanning is disabled, and isolates exact processScope tokens", async () => {
+    const emptyReport = await reapOrphanProcesses({
+      recorded: [],
+      scanThreadMarkers: false,
+    });
+    expect(emptyReport).toEqual({ recorded: [], markers: [] });
+
+    const scopeBase = `scope_reaper_${process.pid}_${Date.now()}`;
+    const targetScope = `${scopeBase}_a`;
+    const prefixCollisionScope = `${scopeBase}_a_extra`;
+    const targetThread = `thr_target_${Date.now()}`;
+    const otherThread = `thr_other_${Date.now()}`;
+
+    const targetChild = spawn(
+      process.execPath,
+      ["-e", "process.stdin.resume(); console.log(process.pid)"],
+      {
+        detached: true,
+        env: {
+          ...process.env,
+          [THREAD_MARKER_ENV]: targetThread,
+          [PROCESS_SCOPE_ENV]: targetScope,
+        },
+      },
+    );
+    const otherChild = spawn(
+      process.execPath,
+      ["-e", "process.stdin.resume(); console.log(process.pid)"],
+      {
+        detached: true,
+        env: {
+          ...process.env,
+          [THREAD_MARKER_ENV]: otherThread,
+          [PROCESS_SCOPE_ENV]: prefixCollisionScope,
+        },
+      },
+    );
+
+    const targetPid = targetChild.pid ?? 0;
+    const otherPid = otherChild.pid ?? 0;
+    try {
+      expect(await readFirstJsonLine<number>(targetChild.stdout)).toBe(targetPid);
+      expect(await readFirstJsonLine<number>(otherChild.stdout)).toBe(otherPid);
+
+      const report = await reapOrphanProcesses({
+        recorded: [],
+        scanThreadMarkers: true,
+        processScope: targetScope,
+        graceMs: 500,
+      });
+      expect(report.markers.map((m) => m.process.pid)).toEqual([targetPid]);
+      expect(report.markers[0]?.status).toBe("killed");
+      expect(await waitForPidDead(targetPid)).toBe(true);
+      expect(isPidAlive(otherPid)).toBe(true);
+    } finally {
+      for (const pid of [targetPid, otherPid]) {
+        if (pid > 1 && isPidAlive(pid)) {
+          try {
+            process.kill(-pid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+  });
+
+  it("re-verifies PID, PGID, and startTime via inspectProcess immediately before signaling on both recorded and marker paths", async () => {
+    vi.resetModules();
+    const perPidChecks: string[] = [];
+    const targetPid = 99991;
+    const markerPid = 99992;
+    const oldStart = "Mon Jan  1 00:00:00 2026";
+    const reusedStart = "Tue Jan  2 12:34:56 2026";
+    const scope = "scope_pid_reuse_check";
+
+    vi.doMock("node:child_process", async () => {
+      const actual =
+        await vi.importActual<typeof import("node:child_process")>("node:child_process");
+      const { promisify } = await import("node:util");
+      const handlePs = (args: readonly string[]): { stdout: string; stderr: string } => {
+        if (args[0] === "-p") {
+          const inspectedPid = args[1] ?? "";
+          perPidChecks.push(inspectedPid);
+          if (inspectedPid === String(targetPid)) {
+            return { stdout: `  ${targetPid} ${targetPid} 1 ${reusedStart}\n`, stderr: "" };
+          }
+          if (inspectedPid === String(markerPid)) {
+            return { stdout: `  ${markerPid} ${markerPid} 1 ${reusedStart}\n`, stderr: "" };
+          }
+          return { stdout: "", stderr: "" };
+        }
+        const isMarkerPs = args.some((a) => a.includes("command="));
+        if (isMarkerPs) {
+          return {
+            stdout: `  ${markerPid} ${markerPid} 1 ${oldStart} node worker.js ${PROCESS_SCOPE_ENV}=${scope} ${THREAD_MARKER_ENV}=thr_reuse\n`,
+            stderr: "",
+          };
+        }
+        // Bulk OS process table snapshot still contains the stale pre-reuse start time.
+        return {
+          stdout: [
+            `  ${process.pid} ${process.pid} ${process.ppid} ${oldStart}`,
+            `  ${targetPid} ${targetPid} 1 ${oldStart}`,
+            `  ${markerPid} ${markerPid} 1 ${oldStart}`,
+          ].join("\n"),
+          stderr: "",
+        };
+      };
+      const mockExecFile = Object.assign(
+        (
+          file: string,
+          args: readonly string[],
+          optionsOrCb: unknown,
+          maybeCb?: (err: Error | null, stdout: string, stderr: string) => void,
+        ) => {
+          const cb = typeof optionsOrCb === "function" ? (optionsOrCb as typeof maybeCb) : maybeCb;
+          if (file === "ps" && Array.isArray(args)) {
+            const res = handlePs(args);
+            cb?.(null, res.stdout, res.stderr);
+            return;
+          }
+          return (actual.execFile as (...a: unknown[]) => unknown)(
+            file,
+            args,
+            optionsOrCb,
+            maybeCb,
+          );
+        },
+        {
+          [promisify.custom]: async (file: string, args: readonly string[], options?: unknown) => {
+            if (file === "ps" && Array.isArray(args)) {
+              return handlePs(args);
+            }
+            return promisify(actual.execFile)(
+              file,
+              args,
+              options as Parameters<typeof actual.execFile>[2],
+            );
+          },
+        },
+      );
+      return {
+        ...actual,
+        execFile: mockExecFile,
+      };
+    });
+
+    vi.doMock("node:fs/promises", async () => {
+      const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+      return {
+        ...actual,
+        readFile: async (
+          filePath: Parameters<typeof actual.readFile>[0],
+          options?: Parameters<typeof actual.readFile>[1],
+        ) => {
+          if (String(filePath) === `/proc/${markerPid}/environ`) {
+            return `${PROCESS_SCOPE_ENV}=${scope}\0${THREAD_MARKER_ENV}=thr_reuse\0`;
+          }
+          return actual.readFile(filePath, options);
+        },
+      };
+    });
+
+    const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
+    try {
+      const mod = await import("../src/reaper.js");
+      // 1. Both recorded-process and marker paths with stale bulk snapshot -> live inspectProcess catches PID reuse on both Darwin and Linux.
+      const report = await mod.reapOrphanProcesses({
+        recorded: [{ pid: targetPid, pgid: targetPid, startTime: oldStart }],
+        scanThreadMarkers: true,
+        processScope: scope,
+        graceMs: 100,
+      });
+      expect(report.recorded).toHaveLength(1);
+      expect(report.recorded[0]).toMatchObject({ status: "skipped", reason: "identity_mismatch" });
+      expect(report.markers).toHaveLength(1);
+      expect(report.markers[0]).toMatchObject({ status: "skipped", reason: "identity_mismatch" });
+      expect(perPidChecks).toEqual(expect.arrayContaining([String(targetPid), String(markerPid)]));
+      expect(killSpy).not.toHaveBeenCalled();
+
+      // 2. recorded=[] marker path must also re-verify live via inspectProcess before signaling.
+      perPidChecks.length = 0;
+      const fastReport = await mod.reapOrphanProcesses({
+        recorded: [],
+        scanThreadMarkers: true,
+        processScope: scope,
+        graceMs: 100,
+      });
+      expect(fastReport.markers).toHaveLength(1);
+      expect(fastReport.markers[0]).toMatchObject({
+        status: "skipped",
+        reason: "identity_mismatch",
+      });
+      expect(perPidChecks).toEqual([String(markerPid)]);
+      expect(killSpy).not.toHaveBeenCalled();
+    } finally {
+      killSpy.mockRestore();
+      vi.doUnmock("node:fs/promises");
+      vi.doUnmock("node:child_process");
+      vi.resetModules();
+    }
+  });
+
+  it("bounds inspectProcess concurrency and does not misclassify ps EAGAIN spawn failures as not_found or already_dead", async () => {
+    vi.resetModules();
+    const startTime = "Mon Jan  1 00:00:00 2026";
+    const reusedTime = "Tue Jan  2 12:34:56 2026";
+    const scope = "scope_eagain_check";
+    const pids = [99801, 99802, 99803, 99804, 99805, 99806];
+    let inFlightPerPid = 0;
+    let maxInFlightPerPid = 0;
+    let mode:
+      | "bounded_concurrency"
+      | "transient_eagain"
+      | "persistent_eagain"
+      | "ps_exit1_stderr"
+      | "ps_exit1_empty"
+      | "recorded_eagain_marker_ok" = "bounded_concurrency";
+    let eagainCount = 0;
+    const inspectedMarkerPids: string[] = [];
+    const markerOnlyPid = 99899;
+
+    vi.doMock("node:fs/promises", async () => {
+      const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+      return {
+        ...actual,
+        readFile: async (
+          filePath: Parameters<typeof actual.readFile>[0],
+          options?: Parameters<typeof actual.readFile>[1],
+        ) => {
+          if (
+            String(filePath) === `/proc/${pids[0]}/environ` ||
+            String(filePath) === `/proc/${markerOnlyPid}/environ`
+          ) {
+            return `${PROCESS_SCOPE_ENV}=${scope}\0${THREAD_MARKER_ENV}=thr_eagain\0`;
+          }
+          return actual.readFile(filePath, options);
+        },
+      };
+    });
+
+    vi.doMock("node:child_process", async () => {
+      const actual =
+        await vi.importActual<typeof import("node:child_process")>("node:child_process");
+      const { promisify } = await import("node:util");
+      const runPs = async (
+        args: readonly string[],
+      ): Promise<{ stdout: string; stderr: string }> => {
+        if (args[0] === "-p") {
+          const pidStr = args[1] ?? "";
+          if (pidStr === String(markerOnlyPid)) {
+            inspectedMarkerPids.push(pidStr);
+          }
+          inFlightPerPid += 1;
+          maxInFlightPerPid = Math.max(maxInFlightPerPid, inFlightPerPid);
+          try {
+            await new Promise((r) => setTimeout(r, 5));
+            if (mode === "persistent_eagain") {
+              const err = Object.assign(new Error("spawn ps EAGAIN"), { code: "EAGAIN" });
+              throw err;
+            }
+            if (mode === "recorded_eagain_marker_ok") {
+              if (pidStr === String(pids[0])) {
+                const err = Object.assign(new Error("spawn ps EAGAIN"), { code: "EAGAIN" });
+                throw err;
+              }
+              return { stdout: `  ${pidStr} ${pidStr} 1 ${reusedTime}\n`, stderr: "" };
+            }
+            if (mode === "ps_exit1_stderr") {
+              const err = Object.assign(new Error("ps exited 1"), {
+                code: 1,
+                killed: false,
+                signal: null,
+                stdout: "",
+                stderr: "fatal library error, reap\n",
+              });
+              throw err;
+            }
+            if (mode === "ps_exit1_empty") {
+              const err = Object.assign(new Error("ps exited 1"), {
+                code: 1,
+                killed: false,
+                signal: null,
+                stdout: "",
+                stderr: "",
+              });
+              throw err;
+            }
+            if (mode === "transient_eagain" && eagainCount < 2) {
+              eagainCount += 1;
+              const err = Object.assign(new Error("spawn ps EAGAIN"), { code: "EAGAIN" });
+              throw err;
+            }
+            // Return mismatched startTime so no signal is sent while proving inspectProcess succeeded.
+            return { stdout: `  ${pidStr} ${pidStr} 1 ${reusedTime}\n`, stderr: "" };
+          } finally {
+            inFlightPerPid -= 1;
+          }
+        }
+        const isMarkerPs = args.some((a) => a.includes("command="));
+        if (isMarkerPs) {
+          const mPid = mode === "recorded_eagain_marker_ok" ? markerOnlyPid : pids[0];
+          return {
+            stdout: `  ${mPid} ${mPid} 1 ${startTime} node worker.js ${PROCESS_SCOPE_ENV}=${scope} ${THREAD_MARKER_ENV}=thr_eagain\n`,
+            stderr: "",
+          };
+        }
+        return {
+          stdout: [
+            `  ${process.pid} ${process.pid} ${process.ppid} ${startTime}`,
+            ...pids.map((p) => `  ${p} ${p} 1 ${startTime}`),
+            `  ${markerOnlyPid} ${markerOnlyPid} 1 ${startTime}`,
+          ].join("\n"),
+          stderr: "",
+        };
+      };
+      const mockExecFile = Object.assign(
+        (
+          file: string,
+          args: readonly string[],
+          optionsOrCb: unknown,
+          maybeCb?: (err: Error | null, stdout: string, stderr: string) => void,
+        ) => {
+          const cb = typeof optionsOrCb === "function" ? (optionsOrCb as typeof maybeCb) : maybeCb;
+          if (file === "ps" && Array.isArray(args)) {
+            void runPs(args).then(
+              (res) => cb?.(null, res.stdout, res.stderr),
+              (err) => cb?.(err instanceof Error ? err : new Error(String(err)), "", ""),
+            );
+            return;
+          }
+          return (actual.execFile as (...a: unknown[]) => unknown)(
+            file,
+            args,
+            optionsOrCb,
+            maybeCb,
+          );
+        },
+        {
+          [promisify.custom]: async (file: string, args: readonly string[], options?: unknown) => {
+            if (file === "ps" && Array.isArray(args)) {
+              return runPs(args);
+            }
+            return promisify(actual.execFile)(
+              file,
+              args,
+              options as Parameters<typeof actual.execFile>[2],
+            );
+          },
+        },
+      );
+      return {
+        ...actual,
+        execFile: mockExecFile,
+      };
+    });
+
+    const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
+    try {
+      const mod = await import("../src/reaper.js");
+
+      // 1. Bounded inspectProcess concurrency across 6 candidates (never > 2 simultaneous ps spawns)
+      mode = "bounded_concurrency";
+      const boundedReport = await mod.reapOrphanProcesses({
+        recorded: pids.map((pid) => ({ pid, pgid: pid, startTime })),
+        scanThreadMarkers: false,
+      });
+      expect(maxInFlightPerPid).toBeGreaterThanOrEqual(1);
+      expect(maxInFlightPerPid).toBeLessThanOrEqual(2);
+      expect(
+        boundedReport.recorded.every(
+          (r) => r.status === "skipped" && r.reason === "identity_mismatch",
+        ),
+      ).toBe(true);
+
+      // 2. Transient EAGAIN retries and succeeds instead of reporting not_found / already_dead
+      mode = "transient_eagain";
+      eagainCount = 0;
+      const retriedReport = await mod.reapOrphanProcesses({
+        recorded: [{ pid: pids[0] ?? 99801, pgid: pids[0] ?? 99801, startTime }],
+        scanThreadMarkers: false,
+      });
+      expect(eagainCount).toBe(2);
+      expect(retriedReport.recorded[0]).toMatchObject({
+        status: "skipped",
+        reason: "identity_mismatch",
+      });
+
+      // 3. Persistent EAGAIN rejects on both recorded and marker paths rather than falsely reporting not_found/already_dead
+      mode = "persistent_eagain";
+      await expect(
+        mod.reapOrphanProcesses({
+          recorded: [{ pid: pids[0] ?? 99801, pgid: pids[0] ?? 99801, startTime }],
+          scanThreadMarkers: false,
+        }),
+      ).rejects.toThrow(/EAGAIN/);
+
+      await expect(
+        mod.reapOrphanProcesses({
+          recorded: [],
+          scanThreadMarkers: true,
+          processScope: scope,
+        }),
+      ).rejects.toThrow(/EAGAIN/);
+
+      // 4. ps exit code 1 with non-empty stderr is treated as inspect_error (NOT not_found),
+      //    while ps exit code 1 with empty stdout/stderr still returns not_found.
+      mode = "ps_exit1_stderr";
+      await expect(
+        mod.reapOrphanProcesses({
+          recorded: [{ pid: pids[0] ?? 99801, pgid: pids[0] ?? 99801, startTime }],
+          scanThreadMarkers: false,
+        }),
+      ).rejects.toThrow(/ps exited 1/);
+
+      mode = "ps_exit1_empty";
+      const missingReport = await mod.reapOrphanProcesses({
+        recorded: [{ pid: pids[0] ?? 99801, pgid: pids[0] ?? 99801, startTime }],
+        scanThreadMarkers: false,
+      });
+      expect(missingReport.recorded[0]).toMatchObject({ status: "skipped", reason: "not_found" });
+
+      // 5. When recorded PID inspection fails with EAGAIN, marker reaping STILL runs before rejecting.
+      mode = "recorded_eagain_marker_ok";
+      inspectedMarkerPids.length = 0;
+      await expect(
+        mod.reapOrphanProcesses({
+          recorded: [{ pid: pids[0] ?? 99801, pgid: pids[0] ?? 99801, startTime }],
+          scanThreadMarkers: true,
+          processScope: scope,
+        }),
+      ).rejects.toThrow(/EAGAIN/);
+      expect(inspectedMarkerPids).toEqual([String(markerOnlyPid)]);
+
+      expect(killSpy).not.toHaveBeenCalled();
+    } finally {
+      killSpy.mockRestore();
+      vi.doUnmock("node:fs/promises");
+      vi.doUnmock("node:child_process");
+      vi.resetModules();
     }
   });
 });

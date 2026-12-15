@@ -30,9 +30,12 @@ import {
   findDivergentStagedWorktreePaths,
   type GitExecResult,
   inspectWorktreeArtifactEntries,
+  parseGitUserIdentityConfig,
   RepoSemaphorePool,
   readWorktreeSetupArtifactRecordsFromGitDir,
+  resolveGitPathsFast,
   resolvePhysicalRepoLockKey,
+  runWithConcurrency,
   SETUP_ARTIFACTS_MARKER,
   SETUP_STATUS_MARKER,
   type SetupArtifactRecord,
@@ -48,6 +51,8 @@ const MIN_SETUP_SCRIPT_TIMEOUT_MS = 100;
 const MAX_SETUP_SCRIPT_TIMEOUT_MS = 300_000;
 const SETUP_SCRIPT_MAX_BUFFER = 4 * 1024 * 1024;
 const DEFAULT_LOCAL_GIT_TIMEOUT_MS = 30_000;
+const MAX_CHANGED_FILES_CACHE_ENTRIES = 2_000;
+const HEX_COMMIT_SHA_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
 
 export interface GitExecOptions {
   readonly signal?: AbortSignal;
@@ -272,44 +277,132 @@ export async function resolveRepositoryRoot(
   if (!isAbsolute(path)) throw new Error("Enter the absolute path to a local Git repository");
   assertSafeGitRefArg("baseBranch", baseBranch);
   let root: string;
-  let topLevel: string;
-  let gitDir: string;
   try {
     root = await realpath(path);
-    const gitPath = async (flag: string) => {
-      const { stdout } = await execFileAsync("git", ["rev-parse", flag], {
-        cwd: root,
-        env: createIsolatedGitEnv(),
-        timeout: 5000,
-      });
-      // Git が付ける LF だけを取り除く。末尾の空白や改行もパスの一部。
-      return realpath(stdout.replace(/\n$/, ""));
-    };
-    [topLevel, gitDir] = await Promise.all([
-      gitPath("--show-toplevel"),
-      gitPath("--absolute-git-dir"),
-    ]);
   } catch {
     throw new Error("The local Git repository is unavailable. Check the path and permissions.");
   }
-  if (topLevel !== root) throw new Error("Choose the root folder of the Git repository");
-  try {
-    await new GitWorktreeService().resolveBranchStartTarget(root, baseBranch);
-  } catch {
-    throw new Error(
-      `Base branch "${baseBranch}" has no commit here. Choose an existing branch or HEAD.`,
-    );
+
+  const trimmedBranch = baseBranch.trim();
+  const isPlainBranchArg = !/[~^:?*[\]\\]|\.\.|@\{/.test(trimmedBranch);
+  const directCommitSpec =
+    trimmedBranch === "HEAD"
+      ? "HEAD^{commit}"
+      : isPlainBranchArg && !trimmedBranch.startsWith("refs/remotes/")
+        ? `refs/heads/${normalizeBranchName(baseBranch)}^{commit}`
+        : null;
+
+  const gitEnv = createIsolatedGitEnv();
+  const connectedChecksPromise =
+    connectedRoots.length > 0
+      ? Promise.all(
+          connectedRoots.map((previous) =>
+            previous === root
+              ? Promise.resolve(true)
+              : realpath(previous).then(
+                  (resolved) => resolved === root,
+                  () => false,
+                ),
+          ),
+        )
+      : null;
+  const rootStatPromise = stat(root, { bigint: true });
+  // Prevent an unhandled rejection if stat(root) fails while git rev-parse is still running.
+  void rootStatPromise.catch(() => undefined);
+
+  let topLevel: string | undefined;
+  let gitDir: string | undefined;
+  let branchVerified = false;
+
+  // Fast path: resolve top-level, git-dir, and local/HEAD commit in one git invocation.
+  if (directCommitSpec !== null && !root.includes("\n") && !root.includes("\r")) {
+    try {
+      const { stdout } = await execFileAsync(
+        "git",
+        ["rev-parse", "--show-toplevel", "--absolute-git-dir", directCommitSpec, "--"],
+        { cwd: root, env: gitEnv, timeout: 5000 },
+      );
+      if (!stdout.includes("\r")) {
+        const lines = stdout.replace(/\n$/, "").split("\n");
+        if (
+          lines.length === 4 &&
+          lines[3] === "--" &&
+          lines[0] !== undefined &&
+          lines[1] !== undefined &&
+          lines[2] !== undefined &&
+          HEX_COMMIT_SHA_RE.test(lines[2])
+        ) {
+          const [resolvedTop, resolvedGitDir] = await Promise.all([
+            lines[0] === root ? Promise.resolve(root) : realpath(lines[0]),
+            realpath(lines[1]),
+          ]);
+          topLevel = resolvedTop;
+          gitDir = resolvedGitDir;
+          branchVerified = true;
+        }
+      }
+    } catch {
+      // Fall through to detailed checks so remote refs and canonical error precedence match identically.
+    }
   }
+
+  if (topLevel === undefined || gitDir === undefined) {
+    try {
+      const gitPath = async (flag: string) => {
+        const { stdout } = await execFileAsync("git", ["rev-parse", flag], {
+          cwd: root,
+          env: gitEnv,
+          timeout: 5000,
+        });
+        // Git が付ける LF だけを取り除く。末尾の空白や改行もパスの一部。
+        const raw = stdout.replace(/\n$/, "");
+        return raw === root ? root : realpath(raw);
+      };
+      [topLevel, gitDir] = await Promise.all([
+        gitPath("--show-toplevel"),
+        gitPath("--absolute-git-dir"),
+      ]);
+    } catch {
+      void connectedChecksPromise?.catch(() => undefined);
+      void rootStatPromise.catch(() => undefined);
+      throw new Error("The local Git repository is unavailable. Check the path and permissions.");
+    }
+  }
+
+  if (topLevel !== root) {
+    void connectedChecksPromise?.catch(() => undefined);
+    void rootStatPromise.catch(() => undefined);
+    throw new Error("Choose the root folder of the Git repository");
+  }
+
+  if (!branchVerified) {
+    try {
+      await new GitWorktreeService().resolveBranchStartTarget(root, baseBranch);
+    } catch {
+      void connectedChecksPromise?.catch(() => undefined);
+      void rootStatPromise.catch(() => undefined);
+      throw new Error(
+        `Base branch "${baseBranch}" has no commit here. Choose an existing branch or HEAD.`,
+      );
+    }
+  }
+
   // 旧版の別名は二重接続の検出にだけ使い、保存先や再接続先には採用しない。
-  for (const previous of connectedRoots) {
-    if (previous === root || (await realpath(previous).catch(() => null)) === root)
+  if (connectedChecksPromise !== null) {
+    const matches = await connectedChecksPromise;
+    if (matches.some(Boolean)) {
+      void rootStatPromise.catch(() => undefined);
       throw new Error("This repository is already connected");
+    }
   }
+
+  const [rootInfo, gitDirInfo] = await Promise.all([
+    rootStatPromise,
+    stat(gitDir, { bigint: true }),
+  ]);
   const identity = createHash("sha256");
-  for (const dir of [root, gitDir]) {
-    const info = await stat(dir, { bigint: true });
-    identity.update(`${dir}\0${info.dev}:${info.ino}:${info.birthtimeNs}\0`);
-  }
+  identity.update(`${root}\0${rootInfo.dev}:${rootInfo.ino}:${rootInfo.birthtimeNs}\0`);
+  identity.update(`${gitDir}\0${gitDirInfo.dev}:${gitDirInfo.ino}:${gitDirInfo.birthtimeNs}\0`);
   return { rootPath: root, checkoutIdentity: identity.digest("hex") };
 }
 
@@ -471,23 +564,25 @@ function splitUnifiedDiffSections(rawPatch: string): string[] {
   if (rawPatch.length === 0) {
     return [];
   }
-  const sections: string[] = [];
-  const lines = rawPatch.split("\n");
-  let current: string[] = [];
-
-  for (const line of lines) {
-    if (line.startsWith("diff --git ")) {
-      if (current.length > 0) {
-        sections.push(current.join("\n"));
-      }
-      current = [line];
-    } else if (current.length > 0) {
-      current.push(line);
+  const marker = "\ndiff --git ";
+  let start: number;
+  if (rawPatch.startsWith("diff --git ")) {
+    start = 0;
+  } else {
+    const firstIdx = rawPatch.indexOf(marker);
+    if (firstIdx === -1) {
+      return [];
     }
+    start = firstIdx + 1;
   }
-  if (current.length > 0) {
-    sections.push(current.join("\n"));
+  const sections: string[] = [];
+  let nextIdx = rawPatch.indexOf(marker, start + 11);
+  while (nextIdx !== -1) {
+    sections.push(rawPatch.slice(start, nextIdx));
+    start = nextIdx + 1;
+    nextIdx = rawPatch.indexOf(marker, start + 11);
   }
+  sections.push(rawPatch.slice(start));
   return sections;
 }
 
@@ -495,8 +590,10 @@ function extractPatchTargetPaths(section: string): { path?: string; oldPath?: st
   let oldPath: string | undefined;
   let newPath: string | undefined;
 
-  const lines = section.split("\n");
-  for (const line of lines) {
+  let pos = 0;
+  while (pos <= section.length) {
+    const nl = section.indexOf("\n", pos);
+    const line = nl === -1 ? section.slice(pos) : section.slice(pos, nl);
     if (line.startsWith("@@")) {
       break;
     }
@@ -509,6 +606,10 @@ function extractPatchTargetPaths(section: string): { path?: string; oldPath?: st
     } else if (line.startsWith("--- a/") && oldPath === undefined) {
       oldPath = line.slice("--- a/".length);
     }
+    if (nl === -1) {
+      break;
+    }
+    pos = nl + 1;
   }
 
   const out: { path?: string; oldPath?: string } = {};
@@ -584,11 +685,18 @@ export class GitWorktreeService {
   private async deriveLocalBranchFromRemotePath(
     repoPath: string,
     remotePath: string,
+    alreadyResolved = false,
   ): Promise<string> {
-    const resolvedRef = await this.resolveSymbolicRemoteRef(repoPath, `refs/remotes/${remotePath}`);
-    const concretePath = resolvedRef.startsWith("refs/remotes/")
-      ? resolvedRef.slice("refs/remotes/".length)
-      : remotePath;
+    let resolvedConcretePath = remotePath;
+    if (!alreadyResolved) {
+      const resolvedRef = await this.resolveSymbolicRemoteRef(
+        repoPath,
+        `refs/remotes/${remotePath}`,
+      );
+      resolvedConcretePath = resolvedRef.startsWith("refs/remotes/")
+        ? resolvedRef.slice("refs/remotes/".length)
+        : remotePath;
+    }
     const remotesRes = await this.runGit(repoPath, ["remote"], true);
     const remotes =
       remotesRes.exitCode === 0
@@ -598,15 +706,15 @@ export class GitWorktreeService {
             .filter(Boolean)
             .sort((a, b) => b.length - a.length)
         : [];
-    const matchedRemote = remotes.find((r) => concretePath.startsWith(`${r}/`));
+    const matchedRemote = remotes.find((r) => resolvedConcretePath.startsWith(`${r}/`));
     const strippedBranch = matchedRemote
-      ? concretePath.slice(matchedRemote.length + 1)
-      : concretePath.includes("/")
-        ? concretePath.slice(concretePath.indexOf("/") + 1)
-        : concretePath;
+      ? resolvedConcretePath.slice(matchedRemote.length + 1)
+      : resolvedConcretePath.includes("/")
+        ? resolvedConcretePath.slice(resolvedConcretePath.indexOf("/") + 1)
+        : resolvedConcretePath;
     return strippedBranch.length > 0 && !strippedBranch.startsWith("-")
       ? strippedBranch
-      : concretePath;
+      : resolvedConcretePath;
   }
 
   async resolveBranchStartTarget(
@@ -619,13 +727,11 @@ export class GitWorktreeService {
   }> {
     const trimmedRaw = rawBranch.trim();
     if (trimmedRaw === "HEAD") {
-      const headCommitRes = await this.runGit(
-        repoPath,
-        ["rev-parse", "--verify", "HEAD^{commit}"],
-        true,
-      );
+      const [headCommitRes, symbolicRes] = await Promise.all([
+        this.runGit(repoPath, ["rev-parse", "--verify", "HEAD^{commit}"], true),
+        this.runGit(repoPath, ["symbolic-ref", "-q", "HEAD"], true),
+      ]);
       if (headCommitRes.exitCode === 0 && headCommitRes.stdout.trim().length > 0) {
-        const symbolicRes = await this.runGit(repoPath, ["symbolic-ref", "-q", "HEAD"], true);
         const rawSymRef = symbolicRes.exitCode === 0 ? symbolicRes.stdout.trim() : "";
         const symbolicBranch = rawSymRef.startsWith("refs/heads/")
           ? rawSymRef.slice("refs/heads/".length)
@@ -642,14 +748,12 @@ export class GitWorktreeService {
     }
     if (trimmedRaw.startsWith("refs/remotes/")) {
       const resolvedRemoteRef = await this.resolveSymbolicRemoteRef(repoPath, trimmedRaw);
-      const remoteBranchRes = await this.runGit(
-        repoPath,
-        ["rev-parse", "--verify", `${resolvedRemoteRef}^{commit}`],
-        true,
-      );
+      const remotePath = resolvedRemoteRef.slice("refs/remotes/".length);
+      const [remoteBranchRes, targetLocalBranch] = await Promise.all([
+        this.runGit(repoPath, ["rev-parse", "--verify", `${resolvedRemoteRef}^{commit}`], true),
+        this.deriveLocalBranchFromRemotePath(repoPath, remotePath, true),
+      ]);
       if (remoteBranchRes.exitCode === 0 && remoteBranchRes.stdout.trim().length > 0) {
-        const remotePath = resolvedRemoteRef.slice("refs/remotes/".length);
-        const targetLocalBranch = await this.deriveLocalBranchFromRemotePath(repoPath, remotePath);
         return {
           commit: remoteBranchRes.stdout.trim(),
           baseBranch: targetLocalBranch,
@@ -677,14 +781,12 @@ export class GitWorktreeService {
     if (!trimmedRaw.startsWith("refs/heads/") && cleanBranch.includes("/")) {
       const remoteRef = `refs/remotes/${cleanBranch}`;
       const resolvedRemoteRef = await this.resolveSymbolicRemoteRef(repoPath, remoteRef);
-      const remoteBranchRes = await this.runGit(
-        repoPath,
-        ["rev-parse", "--verify", `${resolvedRemoteRef}^{commit}`],
-        true,
-      );
+      const remotePath = resolvedRemoteRef.slice("refs/remotes/".length);
+      const [remoteBranchRes, targetLocalBranch] = await Promise.all([
+        this.runGit(repoPath, ["rev-parse", "--verify", `${resolvedRemoteRef}^{commit}`], true),
+        this.deriveLocalBranchFromRemotePath(repoPath, remotePath, true),
+      ]);
       if (remoteBranchRes.exitCode === 0 && remoteBranchRes.stdout.trim().length > 0) {
-        const remotePath = resolvedRemoteRef.slice("refs/remotes/".length);
-        const targetLocalBranch = await this.deriveLocalBranchFromRemotePath(repoPath, remotePath);
         return {
           commit: remoteBranchRes.stdout.trim(),
           baseBranch: targetLocalBranch,
@@ -758,33 +860,30 @@ export class GitWorktreeService {
     execOpts?: GitExecOptions,
   ): Promise<NodeJS.ProcessEnv> {
     const env: NodeJS.ProcessEnv = createIsolatedGitEnv();
-    if (!env.GIT_AUTHOR_NAME || !env.GIT_COMMITTER_NAME) {
-      const nameRes = await this.runGit(
-        cwd,
-        ["config", "--get", "user.name"],
-        true,
-        true,
-        undefined,
-        execOpts,
-      );
-      if (nameRes.exitCode !== 0 || !nameRes.stdout.trim()) {
-        env.GIT_AUTHOR_NAME = env.GIT_AUTHOR_NAME ?? "AnyProjects";
-        env.GIT_COMMITTER_NAME = env.GIT_COMMITTER_NAME ?? "AnyProjects";
-      }
+    const needsName = !env.GIT_AUTHOR_NAME || !env.GIT_COMMITTER_NAME;
+    const needsEmail = !env.GIT_AUTHOR_EMAIL || !env.GIT_COMMITTER_EMAIL;
+    if (!needsName && !needsEmail) {
+      return env;
     }
-    if (!env.GIT_AUTHOR_EMAIL || !env.GIT_COMMITTER_EMAIL) {
-      const emailRes = await this.runGit(
-        cwd,
-        ["config", "--get", "user.email"],
-        true,
-        true,
-        undefined,
-        execOpts,
-      );
-      if (emailRes.exitCode !== 0 || !emailRes.stdout.trim()) {
-        env.GIT_AUTHOR_EMAIL = env.GIT_AUTHOR_EMAIL ?? "arena@anyprojects.local";
-        env.GIT_COMMITTER_EMAIL = env.GIT_COMMITTER_EMAIL ?? "arena@anyprojects.local";
-      }
+    const cfgRes = await this.runGit(
+      cwd,
+      ["config", "--null", "--get-regexp", "^user\\.(name|email)$"],
+      true,
+      false,
+      env,
+      execOpts,
+    );
+    const { hasName, hasEmail } =
+      cfgRes.exitCode === 0
+        ? parseGitUserIdentityConfig(cfgRes.stdout)
+        : { hasName: false, hasEmail: false };
+    if (needsName && !hasName) {
+      env.GIT_AUTHOR_NAME = env.GIT_AUTHOR_NAME ?? "AnyProjects";
+      env.GIT_COMMITTER_NAME = env.GIT_COMMITTER_NAME ?? "AnyProjects";
+    }
+    if (needsEmail && !hasEmail) {
+      env.GIT_AUTHOR_EMAIL = env.GIT_AUTHOR_EMAIL ?? "arena@anyprojects.local";
+      env.GIT_COMMITTER_EMAIL = env.GIT_COMMITTER_EMAIL ?? "arena@anyprojects.local";
     }
     return env;
   }
@@ -1034,12 +1133,20 @@ export class GitWorktreeService {
   }
 
   private async resolveWorktreeGitDir(worktreePath: string): Promise<string> {
+    const fast = await resolveGitPathsFast(worktreePath);
+    if (fast) {
+      return fast.gitDir;
+    }
     const res = await this.runGit(worktreePath, ["rev-parse", "--git-dir"]);
     const raw = res.stdout.trim();
     return isAbsolute(raw) ? raw : resolve(worktreePath, raw);
   }
 
   private async resolveGitCommonDirRealpath(cwd: string): Promise<string> {
+    const fast = await resolveGitPathsFast(cwd);
+    if (fast) {
+      return fast.commonDirRealpath;
+    }
     const res = await this.runGit(cwd, ["rev-parse", "--git-common-dir"]);
     const raw = res.stdout.trim();
     const abs = isAbsolute(raw) ? raw : resolve(cwd, raw);
@@ -1105,12 +1212,16 @@ export class GitWorktreeService {
 
   private async collectCandidateArtifactPaths(worktreePath: string): Promise<Set<string>> {
     const paths = new Set<string>();
-    const othersRes = await this.runGit(
-      worktreePath,
-      ["ls-files", "--others", "--exclude-standard", "-z"],
-      true,
-      false,
-    );
+    const [othersRes, ignoredRes, headRes] = await Promise.all([
+      this.runGit(worktreePath, ["ls-files", "--others", "--exclude-standard", "-z"], true, false),
+      this.runGit(
+        worktreePath,
+        ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
+        true,
+        false,
+      ),
+      this.runGit(worktreePath, ["rev-parse", "--verify", "HEAD"], true),
+    ]);
     if (othersRes.exitCode !== 0) {
       throw new Error(
         `Failed to enumerate untracked files in ${worktreePath}: ${othersRes.stderr || othersRes.stdout}`,
@@ -1124,12 +1235,6 @@ export class GitWorktreeService {
       }
     }
 
-    const ignoredRes = await this.runGit(
-      worktreePath,
-      ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
-      true,
-      false,
-    );
     if (ignoredRes.exitCode !== 0) {
       throw new Error(
         `Failed to enumerate ignored files in ${worktreePath}: ${ignoredRes.stderr || ignoredRes.stdout}`,
@@ -1144,16 +1249,25 @@ export class GitWorktreeService {
       }
     }
 
-    const headRes = await this.runGit(worktreePath, ["rev-parse", "--verify", "HEAD"], true);
-    const stagedRes =
-      headRes.exitCode === 0
-        ? await this.runGit(
+    const hasHead = headRes.exitCode === 0;
+    const [stagedRes, trackedRes] = await Promise.all([
+      hasHead
+        ? this.runGit(
             worktreePath,
             ["diff", "--cached", "--no-renames", "--name-only", "--diff-filter=A", "-z"],
             true,
             false,
           )
-        : await this.runGit(worktreePath, ["ls-files", "--cached", "-z"], true, false);
+        : this.runGit(worktreePath, ["ls-files", "--cached", "-z"], true, false),
+      hasHead
+        ? this.runGit(
+            worktreePath,
+            ["diff", "--no-renames", "--name-only", "-z", "HEAD"],
+            true,
+            false,
+          )
+        : this.runGit(worktreePath, ["ls-files", "--modified", "-z"], true, false),
+    ]);
     if (stagedRes.exitCode !== 0) {
       throw new Error(
         `Failed to enumerate staged files in ${worktreePath}: ${stagedRes.stderr || stagedRes.stdout}`,
@@ -1167,15 +1281,6 @@ export class GitWorktreeService {
       }
     }
 
-    const trackedRes =
-      headRes.exitCode === 0
-        ? await this.runGit(
-            worktreePath,
-            ["diff", "--no-renames", "--name-only", "-z", "HEAD"],
-            true,
-            false,
-          )
-        : await this.runGit(worktreePath, ["ls-files", "--modified", "-z"], true, false);
     if (trackedRes.exitCode !== 0) {
       throw new Error(
         `Failed to enumerate modified tracked files in ${worktreePath}: ${trackedRes.stderr || trackedRes.stdout}`,
@@ -1242,8 +1347,13 @@ export class GitWorktreeService {
         }
       }
     }
-    for (const p of pathsToRecord) {
-      const sha256 = await computeFileFingerprint(join(worktreePath, p));
+    const fingerprints = new Array<string | null>(pathsToRecord.length);
+    await runWithConcurrency(pathsToRecord, 8, async (p, index) => {
+      fingerprints[index] = await computeFileFingerprint(join(worktreePath, p));
+    });
+    for (let index = 0; index < pathsToRecord.length; index += 1) {
+      const p = pathsToRecord[index] as string;
+      const sha256 = fingerprints[index] ?? null;
       const inspected = currentEntries.get(p);
       const gitOid = inspected?.gitOid ?? null;
       const mode = inspected?.mode ?? null;
@@ -1386,18 +1496,24 @@ export class GitWorktreeService {
         );
       }
     }
-    const identityEnv = await this.buildCommitIdentityEnv(worktreePath, gitExecOpts);
-    const indexPathRes = await this.runGit(
-      worktreePath,
-      ["rev-parse", "--git-path", "index"],
-      false,
-      true,
-      undefined,
-      gitExecOpts,
-    );
-    const realIndexPath = isAbsolute(indexPathRes.stdout)
-      ? indexPathRes.stdout
-      : resolve(worktreePath, indexPathRes.stdout);
+    const [identityEnv, fastPaths] = await Promise.all([
+      this.buildCommitIdentityEnv(worktreePath, gitExecOpts),
+      resolveGitPathsFast(worktreePath),
+    ]);
+    let realIndexPath = fastPaths?.indexPath ?? null;
+    if (realIndexPath === null) {
+      const indexPathRes = await this.runGit(
+        worktreePath,
+        ["rev-parse", "--git-path", "index"],
+        false,
+        true,
+        undefined,
+        gitExecOpts,
+      );
+      realIndexPath = isAbsolute(indexPathRes.stdout)
+        ? indexPathRes.stdout
+        : resolve(worktreePath, indexPathRes.stdout);
+    }
     const tmpDir = await mkdtemp(join(tmpdir(), "anyprojects-wt-tree-"));
     const tmpIndexPath = join(tmpDir, "index");
     try {
@@ -2768,16 +2884,20 @@ export class GitWorktreeService {
     adoptionId: string,
     gitExecOpts: GitExecOptions,
   ): Promise<string> {
-    const commonDirRes = await this.runGit(
-      repoPath,
-      ["rev-parse", "--git-common-dir"],
-      false,
-      true,
-      undefined,
-      gitExecOpts,
-    );
-    const rawCommonDir = resolve(repoPath, commonDirRes.stdout.trim());
-    const commonDir = await realpath(rawCommonDir).catch(() => rawCommonDir);
+    const fastPaths = await resolveGitPathsFast(repoPath);
+    let commonDir = fastPaths?.commonDirRealpath ?? null;
+    if (commonDir === null) {
+      const commonDirRes = await this.runGit(
+        repoPath,
+        ["rev-parse", "--git-common-dir"],
+        false,
+        true,
+        undefined,
+        gitExecOpts,
+      );
+      const rawCommonDir = resolve(repoPath, commonDirRes.stdout.trim());
+      commonDir = await realpath(rawCommonDir).catch(() => rawCommonDir);
+    }
     const digest = createHash("sha256").update(adoptionId).digest("hex");
     return join(commonDir, "anyprojects", "adoptions", `${digest}.json`);
   }
@@ -2887,8 +3007,13 @@ export class GitWorktreeService {
     if (gitDirRes.exitCode !== 0 || commonDirRes.exitCode !== 0) {
       throw new Error(`Refusing dirty-worktree revert outside git worktree: ${resolvedPath}`);
     }
-    const gitDirPath = resolve(resolvedPath, gitDirRes.stdout.trim());
-    const commonDirPath = resolve(resolvedPath, commonDirRes.stdout.trim());
+    const gitDirOutput = gitDirRes.stdout.replace(/\r?\n$/, "");
+    const commonDirOutput = commonDirRes.stdout.replace(/\r?\n$/, "");
+    if (!gitDirOutput || !commonDirOutput) {
+      throw new Error(`Refusing dirty-worktree revert outside git worktree: ${resolvedPath}`);
+    }
+    const gitDirPath = resolve(resolvedPath, gitDirOutput);
+    const commonDirPath = resolve(resolvedPath, commonDirOutput);
     const [canonicalGitDir, canonicalCommonDir] = await Promise.all([
       realpath(gitDirPath).catch(() => gitDirPath),
       realpath(commonDirPath).catch(() => commonDirPath),
@@ -3069,21 +3194,15 @@ export class GitWorktreeService {
             maxPatchBytes,
           });
         }
-        const wtHeadRes = await this.runGit(
-          resolvedWorktreePath,
-          ["rev-parse", "--verify", "HEAD^{commit}"],
-          true,
-        );
+        const [wtHeadRes, headTreeRes] = await Promise.all([
+          this.runGit(resolvedWorktreePath, ["rev-parse", "--verify", "HEAD^{commit}"], true),
+          this.runGit(repoPath, ["rev-parse", "--verify", `${options.headRef}^{tree}`], true),
+        ]);
         const wtHeadCommit =
           wtHeadRes.exitCode === 0 && wtHeadRes.stdout.trim().length > 0
             ? wtHeadRes.stdout.trim()
             : undefined;
         const liveSnapshot = await this.stageCleanWorktreeTree(resolvedWorktreePath, wtHeadCommit);
-        const headTreeRes = await this.runGit(
-          repoPath,
-          ["rev-parse", "--verify", `${options.headRef}^{tree}`],
-          true,
-        );
         const headTreeSha = headTreeRes.exitCode === 0 ? headTreeRes.stdout.trim() : "";
         const matchesCheckpoint = headTreeSha.length > 0 && headTreeSha === liveSnapshot.treeSha;
         return this.buildDiffFromRefs({
@@ -3118,7 +3237,10 @@ export class GitWorktreeService {
     const { repoPath, threadId, baseCommit, diffTargetRef, reportedHeadRef, maxPatchBytes } =
       params;
 
-    const [nameStatusRes, numstatRes] = await Promise.all([
+    // Run metadata + capped unified diff in parallel to eliminate one full git diff round-trip.
+    // Use Promise.allSettled so no git diff child process outlives the caller or semaphore on error.
+    const hardCapBytes = maxPatchBytes + 64 * 1024;
+    const [nameStatusSettled, numstatSettled, patchSettled] = await Promise.allSettled([
       this.runGit(
         repoPath,
         ["diff", "--name-status", "-M", "-z", baseCommit, diffTargetRef],
@@ -3131,7 +3253,33 @@ export class GitWorktreeService {
         false,
         false,
       ),
+      this.runGitCappedStdout(
+        repoPath,
+        [
+          "-c",
+          "core.quotepath=false",
+          "diff",
+          "-M",
+          "--no-color",
+          "--no-ext-diff",
+          baseCommit,
+          diffTargetRef,
+        ],
+        hardCapBytes,
+      ),
     ]);
+    if (nameStatusSettled.status === "rejected") {
+      throw nameStatusSettled.reason;
+    }
+    if (numstatSettled.status === "rejected") {
+      throw numstatSettled.reason;
+    }
+    if (patchSettled.status === "rejected") {
+      throw patchSettled.reason;
+    }
+    const nameStatusRes = nameStatusSettled.value;
+    const numstatRes = numstatSettled.value;
+    const patchRes = patchSettled.value;
 
     const nameStatusEntries = parseNameStatusZ(nameStatusRes.stdout);
     const numstatEntries = parseNumstatZ(numstatRes.stdout);
@@ -3150,23 +3298,6 @@ export class GitWorktreeService {
     for (const entry of numstatEntries) {
       numstatByPath.set(entry.path, entry);
     }
-
-    // Stream unified diff with hard upper cap so huge files cannot OOM the server
-    const hardCapBytes = maxPatchBytes + 64 * 1024;
-    const patchRes = await this.runGitCappedStdout(
-      repoPath,
-      [
-        "-c",
-        "core.quotepath=false",
-        "diff",
-        "-M",
-        "--no-color",
-        "--no-ext-diff",
-        baseCommit,
-        diffTargetRef,
-      ],
-      hardCapBytes,
-    );
 
     const sections = splitUnifiedDiffSections(patchRes.stdout);
     const sectionByPath = new Map<string, string>();
@@ -3258,15 +3389,38 @@ export class GitWorktreeService {
     assertSafeGitRefArg("checkpointRef", checkpointRef);
 
     const normalizedRepo = resolve(repoPath);
-    const revRes = await this.runGit(normalizedRepo, [
-      "rev-parse",
-      "--verify",
-      `${checkpointRef}^{commit}`,
-    ]);
-    const commitSha = revRes.stdout.trim();
+    const trimmedRef = checkpointRef.trim();
+    let commitSha: string;
+    if (HEX_COMMIT_SHA_RE.test(trimmedRef)) {
+      const directKey = `${normalizedRepo}::${baseCommit}::${trimmedRef.toLowerCase()}`;
+      const directCached = this.changedFilesCache.get(directKey);
+      if (directCached) {
+        // Refresh LRU order
+        this.changedFilesCache.delete(directKey);
+        this.changedFilesCache.set(directKey, directCached);
+        return directCached;
+      }
+      commitSha = trimmedRef.toLowerCase();
+      // Still verify commit existence on cache miss before caching
+      const verifyRes = await this.runGit(normalizedRepo, [
+        "rev-parse",
+        "--verify",
+        `${trimmedRef}^{commit}`,
+      ]);
+      commitSha = verifyRes.stdout.trim();
+    } else {
+      const revRes = await this.runGit(normalizedRepo, [
+        "rev-parse",
+        "--verify",
+        `${checkpointRef}^{commit}`,
+      ]);
+      commitSha = revRes.stdout.trim();
+    }
     const cacheKey = `${normalizedRepo}::${baseCommit}::${commitSha}`;
     const cached = this.changedFilesCache.get(cacheKey);
     if (cached) {
+      this.changedFilesCache.delete(cacheKey);
+      this.changedFilesCache.set(cacheKey, cached);
       return cached;
     }
 
@@ -3282,6 +3436,12 @@ export class GitWorktreeService {
             .split(/\r?\n/)
             .map((line) => line.trim())
             .filter((line) => line.length > 0);
+    if (this.changedFilesCache.size >= MAX_CHANGED_FILES_CACHE_ENTRIES) {
+      const oldestKey = this.changedFilesCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.changedFilesCache.delete(oldestKey);
+      }
+    }
     this.changedFilesCache.set(cacheKey, files);
     return files;
   }
@@ -3349,8 +3509,10 @@ export class GitWorktreeService {
 
         evaluatedPairs += 1;
         const intersectingFiles: string[] = [];
-        for (const file of leftSet) {
-          if (rightSet.has(file)) {
+        const [smallerSet, largerSet] =
+          leftSet.size <= rightSet.size ? [leftSet, rightSet] : [rightSet, leftSet];
+        for (const file of smallerSet) {
+          if (largerSet.has(file)) {
             intersectingFiles.push(file);
           }
         }

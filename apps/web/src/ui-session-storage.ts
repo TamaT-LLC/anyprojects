@@ -48,9 +48,23 @@ const VALID_RIGHT_TABS = new Set<string>([
 ]);
 const VALID_CONTEXT_DOCS = new Set<string>(["goal", "architecture", "decisions", "discoveries"]);
 const VALID_TASK_VIEWS = new Set<string>(["kanban", "list"]);
+const VALID_ENGINE_IDS = new Set<string>(ALL_ENGINE_IDS);
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function setOwnProperty<T>(target: Record<string, T>, key: string, value: T): void {
+  if (key === "__proto__") {
+    Object.defineProperty(target, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  } else {
+    target[key] = value;
+  }
 }
 
 function filterRecord<T>(
@@ -63,7 +77,7 @@ function filterRecord<T>(
   const out: Record<string, T> = {};
   for (const [key, value] of Object.entries(raw)) {
     if (validate(value)) {
-      out[key] = value;
+      setOwnProperty(out, key, value);
     }
   }
   return out;
@@ -128,35 +142,44 @@ function isEngineModelDraft(value: unknown): value is EngineModelDraft {
 function isChatOptions(value: unknown): value is SwitchEngineInput {
   return (
     isPlainRecord(value) &&
-    ALL_ENGINE_IDS.some((engine) => engine === value["engine"]) &&
+    typeof value["engine"] === "string" &&
+    VALID_ENGINE_IDS.has(value["engine"]) &&
     (value["model"] == null || typeof value["model"] === "string") &&
     (value["effort"] == null || typeof value["effort"] === "string")
   );
 }
 
-function recentChoices(raw: unknown) {
+function recentChoices(raw: unknown): ModelChoice[] | undefined {
   if (!Array.isArray(raw)) return;
-  return raw
-    .filter(
-      (entry: unknown): entry is ModelChoice =>
-        isChatOptions(entry) && typeof entry.model === "string" && entry.effort !== undefined,
-    )
-    .slice(0, 6)
-    .map(({ engine, model, effort }) => ({ engine, model, effort }));
+  const out: ModelChoice[] = [];
+  for (let i = 0; i < raw.length && out.length < 6; i += 1) {
+    const entry: unknown = raw[i];
+    if (isChatOptions(entry) && typeof entry.model === "string" && entry.effort !== undefined) {
+      out.push({ engine: entry.engine, model: entry.model, effort: entry.effort });
+    }
+  }
+  return out;
 }
 
 // デスクトップ版の新規チャット用。リモート端末や他のブラウザーセッションとは共有しない。
 const MODEL_PREFERENCES_KEY = "anyprojects.desktop.models.v1";
 type ModelPreferences = Pick<PersistedUiSessionState, "chatOptions" | "recentModels">;
 
-function desktopOptions(raw: unknown) {
-  const options = filterRecord(raw, isChatOptions);
-  return Object.fromEntries(
-    Object.entries(options ?? {}).map(([key, { engine, model, effort }]) => [
-      key,
-      { engine, model: model ?? null, effort: effort ?? null },
-    ]),
-  );
+function desktopOptions(raw: unknown): Record<string, ModelChoice> {
+  const out: Record<string, ModelChoice> = {};
+  if (!isPlainRecord(raw)) return out;
+  for (const key in raw) {
+    if (!Object.hasOwn(raw, key)) continue;
+    const value = raw[key];
+    if (isChatOptions(value)) {
+      setOwnProperty(out, key, {
+        engine: value.engine,
+        model: value.model ?? null,
+        effort: value.effort ?? null,
+      });
+    }
+  }
+  return out;
 }
 
 export function loadDesktopModelPreferences(): ModelPreferences {

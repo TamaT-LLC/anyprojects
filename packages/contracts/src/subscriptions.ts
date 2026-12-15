@@ -127,10 +127,10 @@ export function resolveSubscriptionConfigTrustLevel(config: SubscriptionConfig):
     : resolveSubscriptionTrustLevel(config.source);
 }
 
+const SUBSCRIPTION_SOURCE_SET: ReadonlySet<string> = new Set(ALL_SUBSCRIPTION_SOURCES);
+
 export function isSubscriptionSource(value: unknown): value is SubscriptionSource {
-  return (
-    typeof value === "string" && (ALL_SUBSCRIPTION_SOURCES as readonly string[]).includes(value)
-  );
+  return typeof value === "string" && SUBSCRIPTION_SOURCE_SET.has(value);
 }
 
 interface CronFieldSpec {
@@ -153,7 +153,9 @@ function isValidCronAtom(atom: string, spec: CronFieldSpec): boolean {
   if (!match) {
     return false;
   }
-  const [, , startRaw, endRaw, stepRaw] = match;
+  const startRaw = match[2];
+  const endRaw = match[3];
+  const stepRaw = match[4];
   if (stepRaw !== undefined && Number(stepRaw) < 1) {
     return false;
   }
@@ -165,17 +167,70 @@ function isValidCronAtom(atom: string, spec: CronFieldSpec): boolean {
   return start >= spec.min && end <= spec.max && start <= end;
 }
 
-/** Validates a standard numeric 5-field cron expression (no names, no `@` macros). */
-export function isValidCronExpression(expression: string): boolean {
-  const fields = expression.trim().split(/\s+/);
-  if (fields.length !== CRON_FIELD_SPECS.length) {
+function isValidCronField(field: string, spec: CronFieldSpec): boolean {
+  if (field.length === 0) {
     return false;
   }
-  return fields.every((field, index) => {
-    const spec = CRON_FIELD_SPECS[index];
-    if (!spec || field.length === 0) {
+  let comma = field.indexOf(",");
+  if (comma === -1) {
+    return isValidCronAtom(field, spec);
+  }
+  let start = 0;
+  while (comma !== -1) {
+    if (!isValidCronAtom(field.slice(start, comma), spec)) {
       return false;
     }
-    return field.split(",").every((atom) => isValidCronAtom(atom, spec));
-  });
+    start = comma + 1;
+    comma = field.indexOf(",", start);
+  }
+  return isValidCronAtom(field.slice(start), spec);
+}
+
+function isJsWhitespace(code: number): boolean {
+  if (code <= 0x20) {
+    return code === 0x20 || (code >= 0x09 && code <= 0x0d);
+  }
+  if (code < 0xa0) {
+    return false;
+  }
+  return (
+    code === 0xa0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000 ||
+    code === 0xfeff
+  );
+}
+
+/** Validates a standard numeric 5-field cron expression (no names, no `@` macros). */
+export function isValidCronExpression(expression: string): boolean {
+  const len = expression.length;
+  let pos = 0;
+  let fieldIndex = 0;
+  while (pos < len) {
+    // Skip ECMAScript `\s` whitespace (ASCII fast path + full Unicode whitespace parity).
+    while (pos < len && isJsWhitespace(expression.charCodeAt(pos))) {
+      pos += 1;
+    }
+    if (pos >= len) {
+      break;
+    }
+    if (fieldIndex >= CRON_FIELD_SPECS.length) {
+      return false;
+    }
+    const start = pos;
+    while (pos < len && !isJsWhitespace(expression.charCodeAt(pos))) {
+      pos += 1;
+    }
+    const spec = CRON_FIELD_SPECS[fieldIndex];
+    if (!spec || !isValidCronField(expression.slice(start, pos), spec)) {
+      return false;
+    }
+    fieldIndex += 1;
+  }
+  return fieldIndex === CRON_FIELD_SPECS.length;
 }

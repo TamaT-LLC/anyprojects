@@ -10,7 +10,7 @@ import {
   isDaemonDrainReady,
   resolvePermissionNotificationKind,
 } from "@anyprojects/contracts";
-import { isTurnActive, type OrchestratorState } from "../orchestrator/state-machine.js";
+import type { OrchestratorState } from "../orchestrator/state-machine.js";
 import type { CommandQueue, ExecutedCommandResult } from "./command-queue.js";
 import {
   type ControlSocketDaemonController,
@@ -51,29 +51,20 @@ function truncate(text: string): string {
     : collapsed;
 }
 
-function workerNotificationTarget(state: OrchestratorState, threadId: string) {
+function workerNotificationTarget(
+  state: OrchestratorState,
+  threadId: string,
+  commandQueue: CommandQueue,
+) {
   const thread = state.threads[threadId];
   if (!thread) return threadId;
   if (thread.repoId === null) return `${thread.title} · Workspace`;
   const repo = thread.repoId ? state.repositories[thread.repoId] : undefined;
-  return repo &&
-    Object.values(state.repositories).some(
-      (r) => r.projectId === thread.projectId && r.id !== repo.id,
-    )
-    ? `${thread.title} · ${basename(repo.rootPath)}`
-    : thread.title;
+  if (!repo) return thread.title;
+  const repoCount = commandQueue.getRepositoryCountForProject(thread.projectId);
+  const hasOtherRepo = repo.projectId === thread.projectId ? repoCount > 1 : repoCount > 0;
+  return hasOtherRepo ? `${thread.title} · ${basename(repo.rootPath)}` : thread.title;
 }
-
-function countActiveTurns(state: OrchestratorState): number {
-  let count = 0;
-  for (const turn of Object.values(state.turns)) {
-    if (isTurnActive(turn.status)) {
-      count += 1;
-    }
-  }
-  return count;
-}
-
 /**
  * Daemon drain state machine (docs/02-backend-and-data-spec.md §1.4) and desktop notification
  * fan-out. `running -> draining -> shutting_down`; `draining -> running` via cancel.
@@ -116,22 +107,7 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
   }
 
   getStatus(): DaemonStatusSnapshot {
-    const state = this.options.commandQueue.getState();
-    let pendingPermissionCount = 0;
-    for (const permission of Object.values(state.permissions)) {
-      if (permission.status === "pending") {
-        pendingPermissionCount += 1;
-      }
-    }
-    let activeWorkerCount = 0;
-    for (const thread of Object.values(state.threads)) {
-      if (
-        thread.role === "worker" &&
-        (thread.status === "running" || thread.status === "awaiting_permission")
-      ) {
-        activeWorkerCount += 1;
-      }
-    }
+    const queue = this.options.commandQueue;
     return {
       phase: this.phase,
       pid: this.options.pid ?? process.pid,
@@ -140,9 +116,9 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
       startedAt: this.options.startedAt,
       wsPort: this.options.getWsPort(),
       safeMode: this.options.isSafeMode(),
-      activeTurnCount: countActiveTurns(state),
-      pendingPermissionCount,
-      activeWorkerCount,
+      activeTurnCount: queue.getActiveTurnCount(),
+      pendingPermissionCount: queue.getPendingPermissionCount(),
+      activeWorkerCount: queue.getActiveWorkerCount(),
       ...(this.drainReason !== undefined ? { drainReason: this.drainReason } : {}),
       ...(this.drainStartedAt !== undefined ? { drainStartedAt: this.drainStartedAt } : {}),
       ...(this.pendingUpdateVersion !== undefined
@@ -286,7 +262,7 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
           projectId: event.projectId,
           threadId: event.payload.threadId,
           repoId: thread?.repoId ?? null,
-          title: `Worker ${event.payload.status}: ${workerNotificationTarget(state, event.payload.threadId)}`,
+          title: `Worker ${event.payload.status}: ${workerNotificationTarget(state, event.payload.threadId, this.options.commandQueue)}`,
           body: truncate(event.payload.summary),
         });
         return;
@@ -301,7 +277,7 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
           projectId: event.projectId,
           threadId: thread.id,
           repoId: thread.repoId ?? null,
-          title: `Worker failed: ${workerNotificationTarget(state, thread.id)}`,
+          title: `Worker failed: ${workerNotificationTarget(state, thread.id, this.options.commandQueue)}`,
           body: truncate(`${event.payload.errorKind}: ${event.payload.errorDetail}`),
         });
         return;
@@ -316,7 +292,7 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
           projectId: event.projectId,
           threadId: event.payload.threadId,
           repoId: thread?.repoId ?? null,
-          title: `Conflict detected: ${workerNotificationTarget(state, event.payload.threadId)}`,
+          title: `Conflict detected: ${workerNotificationTarget(state, event.payload.threadId, this.options.commandQueue)}`,
           body: `${event.payload.conflicts.length} overlapping worker change(s) detected`,
         });
         return;

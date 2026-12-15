@@ -1,5 +1,6 @@
 import { X } from "lucide";
 import { createUniqueId, type JSX, onCleanup, onMount } from "solid-js";
+import "../confirm-dialog.css";
 import { Icon } from "./Icon.js";
 
 export function ConfirmationDialog(props: {

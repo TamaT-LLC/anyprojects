@@ -100,17 +100,23 @@ function hasProxyHeaders(headers: IncomingHttpHeaders): boolean {
   });
 }
 
+const BEARER_TOKEN_RE = /^Bearer\s+(\S+)\s*$/i;
+
 /** Device token from `Authorization: Bearer <token>` or the `?token=` query parameter. */
 export function extractRequestToken(req: Pick<IncomingMessage, "headers" | "url">): string | null {
   const authorization = headerValue(req.headers, "authorization");
   if (typeof authorization === "string") {
-    const match = /^Bearer\s+(\S+)\s*$/i.exec(authorization);
+    const match = BEARER_TOKEN_RE.exec(authorization);
     if (match?.[1]) {
       return match[1];
     }
   }
+  const rawUrl = req.url;
+  if (!rawUrl?.includes("?")) {
+    return null;
+  }
   try {
-    const url = new URL(req.url ?? "/", "http://localhost");
+    const url = new URL(rawUrl, "http://localhost");
     const token = url.searchParams.get("token");
     if (token && token.length > 0) {
       return token;

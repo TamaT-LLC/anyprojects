@@ -3,6 +3,7 @@ import { accessSync, existsSync, constants as fsConstants, statSync } from "node
 import { mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
+import { performance } from "node:perf_hooks";
 import {
   type AcpProcessSpawner,
   buildEngineSpawnSpec,
@@ -60,29 +61,26 @@ import { SubscriptionRunner } from "./subscriptions/runner.js";
 import type { SlackConnector } from "./subscriptions/slack.js";
 import { WsGateway } from "./ws/gateway.js";
 
-function isCommandExecutable(command: string, pathEnv: string): boolean {
-  const checkFile = (filePath: string): boolean => {
-    try {
-      if (!statSync(filePath).isFile()) {
-        return false;
-      }
-      accessSync(filePath, fsConstants.X_OK);
-      return true;
-    } catch {
+const INSTALLED_ENGINES_CACHE_TTL_MS = 10_000;
+
+function checkExecutableFile(filePath: string): boolean {
+  try {
+    if (!statSync(filePath).isFile()) {
       return false;
     }
-  };
-  if (command.includes("/") || command.includes("\\")) {
-    return checkFile(command);
-  }
-  if (!pathEnv) {
+    accessSync(filePath, fsConstants.X_OK);
+    return true;
+  } catch {
     return false;
   }
-  for (const dir of pathEnv.split(delimiter)) {
-    if (!dir) {
-      continue;
-    }
-    if (checkFile(join(dir, command))) {
+}
+
+function isCommandExecutable(command: string, pathDirs: readonly string[]): boolean {
+  if (command.includes("/") || command.includes("\\")) {
+    return checkExecutableFile(command);
+  }
+  for (const dir of pathDirs) {
+    if (checkExecutableFile(join(dir, command))) {
       return true;
     }
   }
@@ -92,17 +90,61 @@ function isCommandExecutable(command: string, pathEnv: string): boolean {
 export function detectInstalledEngines(
   options: Pick<StartServerOptions, "createSpawner" | "engineSpecFactory" | "engineSpecs" | "env">,
 ): Partial<Record<EngineId, boolean>> {
-  const pathEnv = options.env?.PATH ?? process.env.PATH ?? "";
   const availability: Partial<Record<EngineId, boolean>> = {};
-  for (const engine of ALL_ENGINE_IDS) {
-    if (options.createSpawner || options.engineSpecFactory) {
+  if (options.createSpawner || options.engineSpecFactory) {
+    for (const engine of ALL_ENGINE_IDS) {
       availability[engine] = true;
-      continue;
     }
+    return availability;
+  }
+  const pathEnv = options.env?.PATH ?? process.env.PATH ?? "";
+  const seenDirs = new Set<string>();
+  const pathDirs: string[] = [];
+  if (pathEnv) {
+    for (const dir of pathEnv.split(delimiter)) {
+      if (dir && !seenDirs.has(dir)) {
+        seenDirs.add(dir);
+        pathDirs.push(dir);
+      }
+    }
+  }
+  for (const engine of ALL_ENGINE_IDS) {
     const spec = options.engineSpecs?.[engine] ?? buildEngineSpawnSpec(engine);
-    availability[engine] = isCommandExecutable(spec.command, pathEnv);
+    availability[engine] = isCommandExecutable(spec.command, pathDirs);
   }
   return availability;
+}
+
+export function createCachedInstalledEnginesDetector(
+  options: Pick<StartServerOptions, "createSpawner" | "engineSpecFactory" | "engineSpecs" | "env">,
+): () => Partial<Record<EngineId, boolean>> {
+  let cached: {
+    readonly pathEnv: string;
+    readonly expiresAtMonotonic: number;
+    readonly expiresAtWall: number;
+    readonly value: Partial<Record<EngineId, boolean>>;
+  } | null = null;
+  return () => {
+    const nowMonotonic = performance.now();
+    const nowWall = Date.now();
+    const pathEnv = options.env?.PATH ?? process.env.PATH ?? "";
+    if (
+      cached &&
+      cached.pathEnv === pathEnv &&
+      nowMonotonic < cached.expiresAtMonotonic &&
+      nowWall < cached.expiresAtWall
+    ) {
+      return cached.value;
+    }
+    const value = detectInstalledEngines(options);
+    cached = {
+      pathEnv,
+      expiresAtMonotonic: nowMonotonic + INSTALLED_ENGINES_CACHE_TTL_MS,
+      expiresAtWall: nowWall + INSTALLED_ENGINES_CACHE_TTL_MS,
+      value,
+    };
+    return value;
+  };
 }
 
 export class ServerAlreadyRunningError extends Error {
@@ -257,15 +299,16 @@ export async function startAnyProjectsServer(
   }
   await mkdir(dataDir, { recursive: true });
   // server.lock と同じ範囲で所有者を識別する。再起動やパスの別名で変化させない。
-  const processScope = createHash("sha256")
-    .update(await realpath(dataDir))
-    .digest("hex");
-  if (resolvedControlSock) {
-    await ensureSecureFallbackSocketDir(resolvedControlSock);
-  }
-  if (resolvedMcpSock) {
-    await ensureSecureFallbackSocketDir(resolvedMcpSock);
-  }
+  const [canonicalDataDir] = await Promise.all([
+    realpath(dataDir),
+    resolvedControlSock ? ensureSecureFallbackSocketDir(resolvedControlSock) : Promise.resolve(),
+    resolvedMcpSock &&
+    (!resolvedControlSock?.usedShortFallback ||
+      resolvedMcpSock.socketDir !== resolvedControlSock.socketDir)
+      ? ensureSecureFallbackSocketDir(resolvedMcpSock)
+      : Promise.resolve(),
+  ]);
+  const processScope = createHash("sha256").update(canonicalDataDir).digest("hex");
 
   const host = options.host ?? "127.0.0.1";
   const requestedPort = options.port ?? 43120;
@@ -457,10 +500,10 @@ export async function startAnyProjectsServer(
         const subscriptionCallbacks = buildSubscriptionRunnerCallbacks(commandQueue);
         const ghRunner = options.subscriptionGhRunner ?? options.prRunner;
         const subscriptionRunner = new SubscriptionRunner({
-          listSubscriptions: () =>
-            mainDb
-              .listSubscriptions()
-              .filter((sub) => !isHidden(commandQueue.getState().projects[sub.projectId])),
+          listSubscriptions: () => {
+            const projects = commandQueue.getState().projects;
+            return mainDb.listSubscriptions().filter((sub) => !isHidden(projects[sub.projectId]));
+          },
           getSubscription: (id) => {
             const sub = mainDb.getSubscription(id);
             return sub && !isHidden(commandQueue.getState().projects[sub.projectId]) ? sub : null;
@@ -489,7 +532,8 @@ export async function startAnyProjectsServer(
             commandQueue,
             gitWorktree,
             canSpawnWorker: () => daemonLifecycle.canAcceptNewTurns(),
-            installedEngines: options.installedEngines ?? (() => detectInstalledEngines(options)),
+            installedEngines:
+              options.installedEngines ?? createCachedInstalledEnginesDetector(options),
             getHealth: () => ({
               ok: true,
               epoch,

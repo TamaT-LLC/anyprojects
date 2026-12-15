@@ -1048,8 +1048,10 @@ export const SYSTEM_CLIENT_COMMAND_TYPES: readonly SystemClientCommandType[] = [
   "ForceInterruptAndDrain",
 ] as const;
 
+const SYSTEM_CLIENT_COMMAND_TYPE_SET: ReadonlySet<string> = new Set(SYSTEM_CLIENT_COMMAND_TYPES);
+
 export function isSystemClientCommand(
   payload: ClientCommandPayload,
 ): payload is SystemClientCommandPayload {
-  return (SYSTEM_CLIENT_COMMAND_TYPES as readonly string[]).includes(payload.type);
+  return SYSTEM_CLIENT_COMMAND_TYPE_SET.has(payload.type);
 }

@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { open, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -7,6 +7,23 @@ import type { EngineId, ModelCatalog, ModelOption } from "@anyprojects/contracts
 
 const run = promisify(execFile);
 const LIMIT = 128;
+const MODEL_ID_RE = /^[a-z0-9][a-z0-9_./:+@[\]-]{0,159}$/i;
+const CONTROL_CHAR_RE = /\p{C}/u;
+const GROK_LINE_RE = /^\s*[-*]\s+(\S+)(?: \(default\))?\s*$/;
+const EMPTY_CATALOG: ModelCatalog = Object.freeze({});
+const EMPTY_CATALOG_PROMISE: Promise<ModelCatalog> = Promise.resolve(EMPTY_CATALOG);
+
+let cachedCodexFile:
+  | {
+      readonly path: string;
+      readonly dev: bigint;
+      readonly ino: bigint;
+      readonly size: bigint;
+      readonly mtimeNs: bigint;
+      readonly ctimeNs: bigint;
+      readonly models: ModelOption[];
+    }
+  | undefined;
 
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -14,60 +31,135 @@ function record(value: unknown): value is Record<string, unknown> {
 
 // 候補に限定し、ログイン状態、パス、説明文、CLI の診断内容は転送しない。
 function option(id: unknown, label: unknown): ModelOption | undefined {
-  if (typeof id !== "string" || !/^[a-z0-9][a-z0-9_./:+@[\]-]{0,159}$/i.test(id)) return;
-  const name = typeof label === "string" ? label.trim() : "";
-  return { id, label: name && name.length <= 160 && !/\p{C}/u.test(name) ? name : id };
-}
-
-function distinct(options: (ModelOption | undefined)[]): ModelOption[] {
-  const result = new Map<string, ModelOption>();
-  for (const entry of options) {
-    if (entry && !result.has(entry.id)) result.set(entry.id, entry);
-    if (result.size >= LIMIT) break;
+  if (typeof id !== "string" || !MODEL_ID_RE.test(id)) return;
+  if (typeof label === "string") {
+    const name = label.trim();
+    if (name && name.length <= 160 && !CONTROL_CHAR_RE.test(name)) {
+      return { id, label: name };
+    }
   }
-  return [...result.values()];
+  return { id, label: id };
 }
 
-export function cliModels(engine: "antigravity" | "grok", text: string) {
-  return distinct(
-    text.split(/\r?\n/).map((line) => {
+export function cliModels(engine: "antigravity" | "grok", text: string): ModelOption[] {
+  const seen = new Set<string>();
+  const result: ModelOption[] = [];
+  const len = text.length;
+  let start = 0;
+  while (start <= len && result.length < LIMIT) {
+    let end = text.indexOf("\n", start);
+    if (end === -1) end = len;
+    const lineEnd = end > start && text.charCodeAt(end - 1) === 0x0d ? end - 1 : end;
+    if (lineEnd > start) {
+      const line = text.slice(start, lineEnd);
+      let entry: ModelOption | undefined;
       if (engine === "antigravity") {
-        const [id, name] = line.split("\t");
-        return name ? option(id, name) : undefined;
+        const tab = line.indexOf("\t");
+        if (tab > 0) {
+          const id = line.slice(0, tab);
+          if (!seen.has(id)) {
+            const nameEnd = line.indexOf("\t", tab + 1);
+            const name = nameEnd === -1 ? line.slice(tab + 1) : line.slice(tab + 1, nameEnd);
+            if (name) {
+              entry = option(id, name);
+            }
+          }
+        }
+      } else {
+        const id = GROK_LINE_RE.exec(line)?.[1];
+        if (id && id !== "default" && !seen.has(id)) {
+          entry = option(id, id);
+        }
       }
-      const id = /^\s*[-*]\s+(\S+)(?: \(default\))?\s*$/.exec(line)?.[1];
-      return id !== "default" ? option(id, id) : undefined;
-    }),
-  );
+      if (entry) {
+        seen.add(entry.id);
+        result.push(entry);
+      }
+    }
+    if (end === len) break;
+    start = end + 1;
+  }
+  return result;
 }
 
-export function codexModels(cache: unknown) {
+export function codexModels(cache: unknown): ModelOption[] {
   if (!record(cache) || !Array.isArray(cache["models"])) return [];
-  return distinct(
-    cache["models"].map((model: unknown) => {
-      if (!record(model) || model["visibility"] !== "list") return undefined;
-      const entry = option(model["slug"], model["display_name"]);
-      if (!entry) return undefined;
-      const levels = model["supported_reasoning_levels"];
-      if (!Array.isArray(levels)) return entry;
-      const efforts = distinct(
-        levels.map((level: unknown) => (record(level) ? option(level["effort"], null) : undefined)),
-      );
-      return { ...entry, efforts: efforts.map((item) => item.id) };
-    }),
-  );
+  const seen = new Set<string>();
+  const result: ModelOption[] = [];
+  for (const model of cache["models"]) {
+    if (result.length >= LIMIT) break;
+    if (!record(model) || model["visibility"] !== "list") continue;
+    const slug = model["slug"];
+    if (typeof slug !== "string" || seen.has(slug)) continue;
+    const entry = option(slug, model["display_name"]);
+    if (!entry) continue;
+    seen.add(entry.id);
+    const levels = model["supported_reasoning_levels"];
+    if (!Array.isArray(levels)) {
+      result.push(entry);
+      continue;
+    }
+    const seenEfforts = new Set<string>();
+    const efforts: string[] = [];
+    for (const level of levels) {
+      if (efforts.length >= LIMIT) break;
+      if (!record(level)) continue;
+      const effort = level["effort"];
+      if (typeof effort === "string" && !seenEfforts.has(effort) && MODEL_ID_RE.test(effort)) {
+        seenEfforts.add(effort);
+        efforts.push(effort);
+      }
+    }
+    result.push({ ...entry, efforts });
+  }
+  return result;
 }
 
-function acpOptions(raw: unknown) {
-  if (!Array.isArray(raw)) return [];
-  const items = raw.flatMap((item: unknown) =>
-    record(item) && Array.isArray(item["options"]) ? item["options"] : [item],
-  );
-  return distinct(
-    items.map((item: unknown) =>
-      record(item) ? option(item["value"] ?? item["modelId"], item["name"]) : undefined,
-    ),
-  );
+function forEachAcpItem(raw: unknown, visit: (item: Record<string, unknown>) => boolean): void {
+  if (!Array.isArray(raw)) return;
+  for (const item of raw) {
+    if (!record(item)) continue;
+    const nested = item["options"];
+    if (Array.isArray(nested)) {
+      for (const child of nested) {
+        if (record(child) && !visit(child)) return;
+      }
+    } else if (!visit(item)) {
+      return;
+    }
+  }
+}
+
+function acpModelOptions(raw: unknown): ModelOption[] {
+  const seen = new Set<string>();
+  const result: ModelOption[] = [];
+  forEachAcpItem(raw, (item) => {
+    const id = item["value"] ?? item["modelId"];
+    if (typeof id !== "string" || seen.has(id)) return true;
+    const entry = option(id, item["name"]);
+    if (!entry) return true;
+    seen.add(entry.id);
+    if (entry.id !== "default") {
+      result.push(entry);
+    }
+    return seen.size < LIMIT;
+  });
+  return result;
+}
+
+function acpEffortIds(raw: unknown): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  forEachAcpItem(raw, (item) => {
+    const id = item["value"] ?? item["modelId"];
+    if (typeof id !== "string" || seen.has(id) || !MODEL_ID_RE.test(id)) return true;
+    seen.add(id);
+    if (id !== "default") {
+      result.push(id);
+    }
+    return seen.size < LIMIT;
+  });
+  return result;
 }
 
 export function withSessionModels(
@@ -76,33 +168,121 @@ export function withSessionModels(
 ): ModelCatalog {
   if (!session) return base;
   const { engine } = session;
-  const models = acpOptions(session.models).filter((item) => item.id !== "default");
-  const efforts = acpOptions(session.efforts)
-    .map((item) => item.id)
-    .filter((id) => id !== "default");
+  const models = acpModelOptions(session.models);
+  const efforts = acpEffortIds(session.efforts);
   if (!models.length && !efforts.length) return base;
+
+  const baseModels = base[engine]?.models;
+  const hasCodexCurrentEfforts =
+    engine === "codex" && efforts.length > 0 && typeof session.currentModel === "string";
+
+  let mergedModels: readonly ModelOption[];
+  if (models.length === 0) {
+    if (!baseModels || baseModels.length === 0) {
+      mergedModels = [];
+    } else if (!hasCodexCurrentEfforts) {
+      mergedModels = baseModels;
+    } else {
+      let updated: ModelOption[] | undefined;
+      for (let i = 0; i < baseModels.length; i += 1) {
+        const item = baseModels[i] as ModelOption;
+        if (item.id === session.currentModel) {
+          updated ??= baseModels.slice();
+          updated[i] = { ...item, efforts };
+        }
+      }
+      mergedModels = updated ?? baseModels;
+    }
+  } else {
+    let baseEffortsById: Map<string, readonly string[]> | undefined;
+    if (baseModels && baseModels.length > 0) {
+      for (const other of baseModels) {
+        if (other.efforts) {
+          baseEffortsById ??= new Map();
+          if (!baseEffortsById.has(other.id)) {
+            baseEffortsById.set(other.id, other.efforts);
+          }
+        }
+      }
+    }
+    mergedModels = models.map((item) => {
+      const levels =
+        hasCodexCurrentEfforts && item.id === session.currentModel
+          ? efforts
+          : baseEffortsById?.get(item.id);
+      return levels ? { ...item, efforts: levels } : item;
+    });
+  }
+
   return {
     ...base,
     [engine]: {
-      models: (models.length ? models : (base[engine]?.models ?? [])).map((item) => {
-        const levels =
-          engine === "codex" && efforts.length && item.id === session.currentModel
-            ? efforts
-            : base[engine]?.models.find((other) => other.id === item.id)?.efforts;
-        return levels ? { ...item, efforts: levels } : item;
-      }),
+      models: mergedModels,
       ...(efforts.length ? { efforts } : {}),
     },
   };
+}
+
+async function readCodexCacheFile(cachePath: string): Promise<ModelOption[]> {
+  try {
+    const info = await stat(cachePath, { bigint: true });
+    if (
+      cachedCodexFile &&
+      cachedCodexFile.path === cachePath &&
+      cachedCodexFile.dev === info.dev &&
+      cachedCodexFile.ino === info.ino &&
+      cachedCodexFile.size === info.size &&
+      cachedCodexFile.mtimeNs === info.mtimeNs &&
+      cachedCodexFile.ctimeNs === info.ctimeNs
+    ) {
+      return cachedCodexFile.models;
+    }
+    const handle = await open(cachePath, "r");
+    let before: Awaited<ReturnType<typeof handle.stat>>;
+    let after: Awaited<ReturnType<typeof handle.stat>>;
+    let text: string;
+    try {
+      before = await handle.stat({ bigint: true });
+      text = await handle.readFile("utf8");
+      after = await handle.stat({ bigint: true });
+    } finally {
+      await handle.close();
+    }
+    const models = codexModels(JSON.parse(text));
+    if (
+      models.length > 0 &&
+      before.dev === after.dev &&
+      before.ino === after.ino &&
+      before.size === after.size &&
+      before.mtimeNs === after.mtimeNs &&
+      before.ctimeNs === after.ctimeNs
+    ) {
+      cachedCodexFile = {
+        path: cachePath,
+        dev: after.dev,
+        ino: after.ino,
+        size: after.size,
+        mtimeNs: after.mtimeNs,
+        ctimeNs: after.ctimeNs,
+        models,
+      };
+    } else if (cachedCodexFile?.path === cachePath) {
+      cachedCodexFile = undefined;
+    }
+    return models;
+  } catch {
+    if (cachedCodexFile?.path === cachePath) {
+      cachedCodexFile = undefined;
+    }
+    return [];
+  }
 }
 
 async function readModels(engine: "codex" | "antigravity" | "grok") {
   try {
     if (engine === "codex") {
       const home = process.env["CODEX_HOME"] || join(homedir(), ".codex");
-      const cached = await readFile(join(home, "models_cache.json"), "utf8")
-        .then((text) => codexModels(JSON.parse(text)))
-        .catch(() => []);
+      const cached = await readCodexCacheFile(join(home, "models_cache.json"));
       if (cached.length) return cached;
       const { stdout } = await run("codex", ["debug", "models", "--bundled"], {
         cwd: homedir(),
@@ -129,11 +309,20 @@ async function readModels(engine: "codex" | "antigravity" | "grok") {
 export function createModelCatalog(load = readModels) {
   const cache = new Map<EngineId, { expires: number; pending: Promise<ModelCatalog> }>();
   return (engine: EngineId): Promise<ModelCatalog> => {
-    if (engine === "claude") return Promise.resolve({});
+    if (engine === "claude") return EMPTY_CATALOG_PROMISE;
+    const now = Date.now();
     const cached = cache.get(engine);
-    if (cached && cached.expires > Date.now()) return cached.pending;
-    const pending = load(engine).then((models) => ({ [engine]: { models } }));
-    cache.set(engine, { expires: Date.now() + 60_000, pending });
+    if (cached && cached.expires > now) return cached.pending;
+    const pending = load(engine).then(
+      (models) => ({ [engine]: { models } }),
+      (err) => {
+        if (cache.get(engine)?.pending === pending) {
+          cache.delete(engine);
+        }
+        throw err;
+      },
+    );
+    cache.set(engine, { expires: now + 60_000, pending });
     return pending;
   };
 }

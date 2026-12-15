@@ -5,6 +5,7 @@ import {
   isModelCatalog,
   modelChoice,
   modelRows,
+  modelVariant,
   rememberModel,
   variantsFor,
 } from "../src/model-options.js";
@@ -114,6 +115,13 @@ describe("モデル選択", () => {
         recentModels: [null, selected],
       });
       expect(loadDesktopModelPreferences()).toEqual({ chatOptions: {}, recentModels: [selected] });
+      // __proto__ keys from JSON must not mutate prototype chain of chatOptions
+      saved =
+        '{"chatOptions":{"__proto__":{"engine":"claude","model":"opus","effort":"high"}},"recentModels":[]}';
+      const protoLoaded = loadDesktopModelPreferences();
+      expect(Object.getPrototypeOf(protoLoaded.chatOptions)).toBe(Object.prototype);
+      expect(Object.hasOwn(protoLoaded.chatOptions ?? {}, "__proto__")).toBe(true);
+      expect((protoLoaded.chatOptions as Record<string, unknown>)["engine"]).toBeUndefined();
       saved = "invalid";
       expect(loadDesktopModelPreferences()).toEqual({});
       vi.stubGlobal("location", { protocol: "https:" });
@@ -129,5 +137,99 @@ describe("モデル選択", () => {
     expect(isModelCatalog({ other: { models: [] } })).toBe(false);
     expect(isModelCatalog({ codex: { models: [null] } })).toBe(false);
     expect(isModelCatalog({ codex: { models: [], efforts: [null] } })).toBe(false);
+  });
+  it("検索の完全一致優先、共有ModelOptionオブジェクトのエンジン分離、variant境界を正しく扱う", () => {
+    const sharedOption = { id: "gpt-5.4", label: "GPT-5.4" };
+    const sharedCatalog = {
+      codex: {
+        models: [{ id: "gpt-5.4-mini", label: "GPT-5.4 Mini" }, sharedOption],
+      },
+      grok: { models: [sharedOption] },
+      antigravity: {
+        models: [
+          { id: "gemini-max", label: "Gemini (Max)" },
+          { id: "gemini-none", label: "Gemini (None)" },
+          { id: "gemini-xhigh", label: "Gemini (Extra high)" },
+          { id: "gemini-low", label: "Gemini (Low)" },
+        ],
+      },
+    };
+
+    // Exact match promoted ahead of prefix matches, preserving relative order across engines
+    expect(
+      modelRows(sharedCatalog, "claude", "gpt-5.4", selected, []).map((r) => [r.engine, r.id]),
+    ).toEqual([
+      ["codex", "gpt-5.4"],
+      ["grok", "gpt-5.4"],
+      ["codex", "gpt-5.4-mini"],
+    ]);
+    // Repeated searches against the same ModelOption object keep engine-specific matching intact
+    expect(
+      modelRows(sharedCatalog, "claude", "grok gpt54", selected, []).map((r) => r.engine),
+    ).toEqual(["grok"]);
+    expect(
+      modelRows(sharedCatalog, "claude", "codex gpt54", selected, []).map((r) => r.engine),
+    ).toEqual(["codex", "codex"]);
+
+    // variantsFor sorts in canonical effort order (none -> low -> medium -> high -> xhigh -> max)
+    expect(
+      variantsFor(sharedCatalog, { engine: "antigravity", model: "gemini-low", effort: null }).map(
+        (v) => v.effort,
+      ),
+    ).toEqual(["none", "low", "xhigh", "max"]);
+    // Missing exact model returns empty
+    expect(
+      variantsFor(sharedCatalog, { engine: "antigravity", model: "gemini-high", effort: null }),
+    ).toEqual([]);
+
+    // modelVariant boundary cases (including all ECMAScript line terminators excluded by `.`)
+    expect(modelVariant("antigravity", "-high")).toBeUndefined();
+    expect(modelVariant("antigravity", "a\nb-high")).toBeUndefined();
+    expect(modelVariant("antigravity", "a\rb-high")).toBeUndefined();
+    expect(modelVariant("antigravity", "a\u2028b-high")).toBeUndefined();
+    expect(modelVariant("antigravity", "a\u2029b-high")).toBeUndefined();
+    expect(modelVariant("antigravity", "a-b-xhigh")).toEqual({ base: "a-b", effort: "xhigh" });
+    expect(modelVariant("codex", "a-b-xhigh")).toBeUndefined();
+
+    // WeakMap search cache invalidates cleanly if a ModelOption object is mutated in place
+    const mutableOption = { id: "alpha-1", label: "Alpha One" };
+    const mutableCatalog = { codex: { models: [mutableOption] } };
+    expect(modelRows(mutableCatalog, "codex", "alpha", selected, []).map((r) => r.id)).toEqual([
+      "alpha-1",
+    ]);
+    mutableOption.id = "beta-2";
+    mutableOption.label = "Beta Two";
+    expect(modelRows(mutableCatalog, "codex", "alpha", selected, []).map((r) => r.id)).toEqual([]);
+    expect(modelRows(mutableCatalog, "codex", "beta", selected, []).map((r) => r.id)).toEqual([
+      "beta-2",
+    ]);
+
+    // Model IDs containing delimiter characters (`:` and `\0`) never collide
+    const delimiterCatalog = {
+      codex: {
+        models: [
+          { id: "1:foo", label: "Colon One" },
+          { id: "2:foo", label: "Colon Two" },
+          { id: "foo\0bar", label: "Null Key" },
+        ],
+      },
+    };
+    expect(modelRows(delimiterCatalog, "codex", "", selected, []).map((r) => r.id)).toContain(
+      "1:foo",
+    );
+    expect(modelRows(delimiterCatalog, "codex", "", selected, []).map((r) => r.id)).toContain(
+      "2:foo",
+    );
+    expect(modelRows(delimiterCatalog, "codex", "", selected, []).map((r) => r.id)).toContain(
+      "foo\0bar",
+    );
+
+    // rememberModel caps at 6 entries and deduplicates variant bases
+    let history = rememberModel([], { engine: "codex", model: "m-1", effort: null });
+    for (let i = 2; i <= 8; i += 1) {
+      history = rememberModel(history, { engine: "codex", model: `m-${i}`, effort: null });
+    }
+    expect(history).toHaveLength(6);
+    expect(history.map((h) => h.model)).toEqual(["m-8", "m-7", "m-6", "m-5", "m-4", "m-3"]);
   });
 });
