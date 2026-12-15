@@ -58,12 +58,14 @@ describe("push-client", () => {
     };
 
     let requestPermissionsCalls = 0;
+    let mockPermission: "prompt" | "granted" = "prompt";
     const pushNotifications: PushNotificationsPluginLike = {
       async checkPermissions() {
-        return { receive: "prompt" };
+        return { receive: mockPermission };
       },
       async requestPermissions() {
         requestPermissionsCalls += 1;
+        mockPermission = "granted";
         return { receive: "granted" };
       },
       async register() {
@@ -127,7 +129,7 @@ describe("push-client", () => {
     await client.requestAndRegister();
     expect(requestPermissionsCalls).toBe(1);
     expect(client.getPushToken()).toBe("apns_device_token_abc");
-    expect(sentFrames).toHaveLength(1);
+    await vi.waitFor(() => expect(sentFrames).toHaveLength(1));
     expect(sentFrames[0]).toMatchObject({
       t: "command",
       payload: {
@@ -333,10 +335,16 @@ describe("push-client", () => {
     await denyClient.start();
     regRef.cb?.({ value: "apns-tok-denied" });
     await vi.waitFor(() => expect(denyClient.getPushToken()).toBe("apns-tok-denied"));
-    await expect(denyClient.syncPushSubscriptionAsync(true, "host-perm")).resolves.toBe(false);
+    await expect(denyClient.syncPushSubscriptionAsync(true, "host-perm")).resolves.toMatchObject({
+      sent: false,
+      osPermission: "denied",
+    });
     expect(sentFrames).toHaveLength(0);
     await permVault.updatePushSettings("host-perm", { enabled: false });
-    await expect(denyClient.syncPushSubscriptionAsync(true, "host-perm")).resolves.toBe(true);
+    await expect(denyClient.syncPushSubscriptionAsync(true, "host-perm")).resolves.toMatchObject({
+      sent: true,
+      osPermission: "denied",
+    });
     expect(sentFrames[0]).toMatchObject({
       t: "command",
       payload: { type: "UnregisterPushSubscription", pushToken: "apns-tok-denied" },

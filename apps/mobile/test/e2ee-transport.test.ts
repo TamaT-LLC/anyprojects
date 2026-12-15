@@ -676,5 +676,61 @@ describe("e2ee-transport", () => {
     expect(dropReady).not.toHaveBeenCalled();
     expect(dropOpen).not.toHaveBeenCalled();
     expect(dropErrors).toHaveLength(1);
+
+    // Case 9: queued non-auth frame + e2ee.revoked + raw close while onAuthOk awaits still fires onRemoteRevoked
+    let finishDrainAuthOk!: () => void;
+    let drainDeviceId = "dev_test_01";
+    let rawForDrainDrop!: WebSocketLike;
+    const drainServer = createMockE2eeServerSocketFactory(identity, {
+      expectedTicketId: "t_drain_rev",
+      expectedTicketSecret: "s_drain_rev",
+    });
+    const drainReady = vi.fn();
+    const drainRevoked = vi.fn();
+    const drainCloses: number[] = [];
+    const drainFactory = createE2eeSocketFactory({
+      createRawSocket: (url) => {
+        const underlying = drainServer.createRawSocket(url);
+        rawForDrainDrop = underlying;
+        return underlying;
+      },
+      getSessionTarget: () => ({
+        hostId: identity.hostId,
+        pinnedHostPubKey: identity.hostPubKey,
+        auth: {
+          kind: "pair",
+          ticketId: "t_drain_rev",
+          ticketSecret: "s_drain_rev",
+          deviceName: "iPhone",
+          devicePubKey: device.publicKeySpkiBase64Url,
+        },
+      }),
+      onAuthOk: async (authOk) => {
+        drainDeviceId = authOk.deviceId;
+        await new Promise<void>((resolve) => {
+          finishDrainAuthOk = resolve;
+        });
+      },
+      onSocketReady: drainReady,
+      onRemoteRevoked: drainRevoked,
+    });
+    const drainSock = drainFactory("wss://mac.ts.net/ws");
+    drainSock.onclose = (ev: CloseEvent) => drainCloses.push(ev.code);
+    await vi.waitFor(() => expect(finishDrainAuthOk).toBeTypeOf("function"));
+    // Queue an app frame followed by authenticated e2ee.revoked before raw socket closes mid-onAuthOk
+    await drainServer.sessions[0]?.sendEncryptedFromServer(JSON.stringify({ t: "ping" }));
+    await drainServer.sessions[0]?.sendEncryptedFromServer(
+      JSON.stringify({
+        t: "e2ee.revoked",
+        hostId: identity.hostId,
+        deviceId: drainDeviceId,
+        reason: "Revoked while saving",
+      }),
+    );
+    rawForDrainDrop.close(1006, "dropped");
+    finishDrainAuthOk();
+    await vi.waitFor(() => expect(drainRevoked).toHaveBeenCalledTimes(1));
+    expect(drainReady).not.toHaveBeenCalled();
+    expect(drainCloses).toEqual([4403]);
   });
 });

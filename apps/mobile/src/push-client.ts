@@ -243,11 +243,7 @@ export class PushClient {
       if (token.value) {
         this.pushToken = token.value;
         this.lastSyncedSignature = null;
-        if (this.lastKnownPermission === "granted") {
-          this.syncPushSubscription();
-        } else {
-          void this.syncPushSubscriptionAsync();
-        }
+        void this.syncPushSubscriptionAsync();
       }
     });
     const regErrHandle = await this.pushNotifications.addListener("registrationError", () => {
@@ -355,9 +351,16 @@ export class PushClient {
     this.lastSyncedSignature = null;
   }
 
-  async syncPushSubscriptionAsync(force = false, targetHostId?: string): Promise<boolean> {
-    const permission = await this.getPermissionState();
-    return this.syncPushSubscription(force, targetHostId, permission);
+  async syncPushSubscriptionAsync(
+    force = false,
+    targetHostId?: string,
+  ): Promise<{
+    readonly sent: boolean;
+    readonly osPermission: "granted" | "denied" | "prompt";
+  }> {
+    const osPermission = await this.getPermissionState();
+    const sent = this.syncPushSubscription(force, targetHostId, osPermission);
+    return { sent, osPermission };
   }
 
   syncPushSubscription(

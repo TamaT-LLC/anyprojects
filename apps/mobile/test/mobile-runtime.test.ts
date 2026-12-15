@@ -516,7 +516,10 @@ describe("mobile-shell runtime & MobilePlatformBridge", () => {
       expect(updatedPush).toMatchObject({ enabled: true, osPermission: "denied" });
       expect(sentFrames).toHaveLength(0);
 
-      // Simulate removeHost when keyStore.delete + pendingList both fail: removeHost still reconnects & sets warning
+      // Simulate removeHost on a real paired host when keyStore.delete + pendingList both fail:
+      // logical removal switches to fallback host, records cleanup warning, and reconnects once.
+      const cleanupStoreMap = new Map<string, string>();
+      const cleanupKeyMap = new Map<string, CryptoKeyPair>();
       let failDeleteMode = false;
       const runtimeCleanup = await createMobileShellRuntime({
         createRawSocket: server.createRawSocket,
@@ -526,32 +529,67 @@ describe("mobile-shell runtime & MobilePlatformBridge", () => {
               if (key === "anyprojects.mobile.vault.pendingKeyDeletes" && failDeleteMode) {
                 throw new Error("Busy");
               }
-              return { value: null };
+              return { value: cleanupStoreMap.get(key) ?? null };
             },
-            async set({ key }) {
+            async set({ key, value }) {
               if (key === "anyprojects.mobile.vault.pendingKeyDeletes" && failDeleteMode) {
                 throw new Error("Busy");
               }
+              cleanupStoreMap.set(key, value);
             },
-            async remove() {},
+            async remove({ key }) {
+              cleanupStoreMap.delete(key);
+            },
             async keys() {
-              return { value: [] };
+              return { value: [...cleanupStoreMap.keys()] };
             },
           },
         },
         keyStore: {
-          async put() {},
-          async get() {
-            return null;
+          async put(id, pair) {
+            cleanupKeyMap.set(id, pair);
           },
-          async delete() {
+          async get(id) {
+            return cleanupKeyMap.get(id) ?? null;
+          },
+          async delete(id) {
             if (failDeleteMode) {
               throw new Error("Key delete fail");
             }
+            cleanupKeyMap.delete(id);
           },
         },
       });
       await runtimeCleanup.start();
+      const seedCleanupHost = async (hostId: string) => {
+        const sess = await runtimeCleanup.vault.beginPairing({
+          v: 1,
+          hostId,
+          hostName: hostId,
+          hostPubKey: identity.hostPubKey,
+          ticketId: `t_${hostId}`,
+          ticketSecret: `s_${hostId}`,
+          expiresAt: Date.now() + 60_000,
+          suggestedDeviceName: "iPhone",
+          scope: "full",
+          routes: [{ kind: "lan", wsUrl: "ws://127.0.0.1:43120/ws", label: "LAN" }],
+        });
+        await runtimeCleanup.vault.completePairing(sess, {
+          t: "e2ee.auth.ok",
+          hostId,
+          hostName: hostId,
+          deviceId: `dev_${hostId}`,
+          deviceName: "iPhone",
+          scope: "full",
+          publicKeyFingerprint: "aa".repeat(32),
+          routeHintKeyHex: "bb".repeat(32),
+          routes: [{ kind: "lan", wsUrl: "ws://127.0.0.1:43120/ws", label: "LAN" }],
+        });
+      };
+      await seedCleanupHost("host_rm_2");
+      await seedCleanupHost("host_rm_1");
+      expect(runtimeCleanup.vault.getActiveHostId()).toBe("host_rm_1");
+
       let cleanupReconnects = 0;
       const cleanupSnaps: MobileHostStateSnapshot[] = [];
       runtimeCleanup.bridge.onReconnectRequested?.(() => {
@@ -559,7 +597,17 @@ describe("mobile-shell runtime & MobilePlatformBridge", () => {
       });
       runtimeCleanup.bridge.onHostStateChanged((snap) => cleanupSnaps.push(snap));
       failDeleteMode = true;
-      await expect(runtimeCleanup.bridge.removeHost("missing-or-purged")).resolves.toBeUndefined();
+      await expect(runtimeCleanup.bridge.removeHost("host_rm_1")).resolves.toBeUndefined();
+      expect(runtimeCleanup.vault.listHosts().map((h) => h.hostId)).toEqual(["host_rm_2"]);
+      expect(runtimeCleanup.vault.getActiveHostId()).toBe("host_rm_2");
+      expect(
+        cleanupSnaps.some(
+          (snap) =>
+            typeof snap.pairingError === "string" &&
+            snap.pairingError.includes("host_rm_1") &&
+            snap.pairingError.includes("device key cleanup deferred"),
+        ),
+      ).toBe(true);
       expect(cleanupReconnects).toBe(1);
       await runtimeCleanup.stop();
       await runtime.stop();

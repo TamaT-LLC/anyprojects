@@ -767,28 +767,24 @@ export function App() {
           setMobileScanError(snapshot.pairingError);
         }
         if (hostChanged) {
+          pushSettingsRequestSeq += 1;
+          appliedScopeLanding = false;
           setChatOptions(hostPrefs?.chatOptions ?? {});
           setRecentModels(hostPrefs?.recentModels ?? []);
           setMobilePushSettings(null);
-        }
-      });
-      if (hostChanged) {
-        pushSettingsRequestSeq += 1;
-        appliedScopeLanding = false;
-        setStartingChat(false);
-        setMovingChat(false);
-        setMoveSource(undefined);
-        setMoveError(undefined);
-        for (const [cmdId, settlement] of pendingDraftSettlements.entries()) {
-          if (settlement.kind === "chat" || settlement.kind === "move") {
-            pendingDraftSettlements.delete(cmdId);
-          } else if (settlement.kind === "library") {
-            settlement.settle("Switched hosts before update completed.");
-            pendingDraftSettlements.delete(cmdId);
+          setStartingChat(false);
+          setMovingChat(false);
+          setMoveSource(undefined);
+          setMoveError(undefined);
+          for (const [cmdId, settlement] of pendingDraftSettlements.entries()) {
+            if (settlement.kind === "chat" || settlement.kind === "move") {
+              pendingDraftSettlements.delete(cmdId);
+            } else if (settlement.kind === "library") {
+              settlement.settle("Switched hosts before update completed.");
+              pendingDraftSettlements.delete(cmdId);
+            }
           }
-        }
-        store.resetForHostSwitch();
-        batch(() => {
+          store.resetForHostSwitch();
           setDraftsByThread({});
           setGoalDraftsByProject({});
           setArchNewByProject({});
@@ -798,7 +794,9 @@ export function App() {
           setSetupScriptDraftsByProject({});
           setModelDraftsByKey({});
           setAppliedConfigByKey({});
-        });
+        }
+      });
+      if (hostChanged) {
         syncPushSettingsForHost(snapshot.activeHostId);
       }
       if (
@@ -1663,9 +1661,13 @@ export function App() {
 
   if (mobileBridge) {
     const applyDeepLink = (event: MobileDeepLinkEvent) => {
-      if (event.hostId && event.hostId !== mobileActiveHostId()) {
+      const hostMismatch = Boolean(event.hostId && event.hostId !== mobileActiveHostId());
+      const hasNavigationTarget = Boolean(event.projectId || event.threadId);
+      if (hostMismatch || (hasNavigationTarget && store.state.epoch === null)) {
         setPendingDeepLink(event);
-        Promise.resolve(mobileBridge.selectHost(event.hostId)).catch(() => {});
+        if (hostMismatch && event.hostId) {
+          Promise.resolve(mobileBridge.selectHost(event.hostId)).catch(() => {});
+        }
         return;
       }
       const target = resolveDeepLinkTarget(event, {

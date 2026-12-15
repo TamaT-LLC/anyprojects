@@ -906,7 +906,7 @@ export function createE2eeSocketFactory(
     let target: E2eeSessionTarget | null = isPromiseLike(targetOrPromise) ? null : targetOrPromise;
     let raw: WebSocketLike | null = null;
     let readyState = WS_CONNECTING;
-    let handshakePhase: "hello" | "auth" | "established" | "closed" = "hello";
+    let handshakePhase: "hello" | "auth" | "draining" | "established" | "closed" = "hello";
     let established = false;
     let closedNotified = false;
     let handshakeErrorNotified = false;
@@ -1234,6 +1234,9 @@ export function createE2eeSocketFactory(
           (handshakePhase as string) !== "auth" ||
           activeRaw.readyState !== WS_OPEN
         ) {
+          // Raw close already arrived during async persistence: keep draining already-received
+          // frames so queued e2ee.revoked notices still execute, without ever opening the socket.
+          handshakePhase = "draining";
           return;
         }
         clearHandshakeTimer();
@@ -1251,6 +1254,17 @@ export function createE2eeSocketFactory(
         if ((handshakePhase as string) === "established" && readyState === WS_OPEN) {
           wrapper.onopen?.(createBasicEvent("open"));
         }
+        return;
+      }
+
+      if (handshakePhase === "draining") {
+        let parsedPlaintext: unknown;
+        try {
+          parsedPlaintext = JSON.parse(plaintext);
+        } catch {
+          return;
+        }
+        tryHandleAuthenticatedRevocation(parsedPlaintext);
         return;
       }
 
@@ -1356,7 +1370,8 @@ export function createE2eeSocketFactory(
           return;
         }
         const wasClosingByWrapper = handshakePhase === "closed";
-        const wasHandshakeIncomplete = handshakePhase === "hello" || handshakePhase === "auth";
+        const wasHandshakeIncomplete =
+          handshakePhase === "hello" || handshakePhase === "auth" || handshakePhase === "draining";
         clearHandshakeTimer();
         handshakePhase = "closed";
         readyState = WS_CLOSED;

@@ -259,12 +259,17 @@ describe("TailscaleService.configureServe", () => {
     expect(calls.some((c) => argsKey(c.args) === "serve --https=443 off")).toBe(false);
     expect(await svc.isServePortActive(COMPANION_TAILSCALE_HTTPS_PORT)).toBe(false);
 
-    // If serve status --json rejects during 8443 probe, configureServeForPort returns structured error instead of rejecting
+    // If serve status --json rejects during 8443 probe (2nd call after getStatus), return structured error
+    let probeCalls = 0;
     const svcWithRejectingProbe = new TailscaleService({
       runner: async (_bin, args) => {
         const key = argsKey(args);
         if (key === "serve status --json") {
-          throw new Error("serve status RPC timeout");
+          probeCalls += 1;
+          if (probeCalls >= 2) {
+            throw new Error("serve status RPC timeout");
+          }
+          return ok("{}");
         }
         if (key === "status --json") {
           return ok(RUNNING_STATUS);
@@ -277,7 +282,32 @@ describe("TailscaleService.configureServe", () => {
       43_122,
       COMPANION_TAILSCALE_HTTPS_PORT,
     );
+    expect(probeCalls).toBe(2);
     expect(probeErr.portActive).toBe(false);
     expect(probeErr.error).toContain("serve status RPC timeout");
+
+    // Non-zero exit code on 2nd serve status --json probe also surfaces error
+    let nzCalls = 0;
+    const svcWithNonZeroProbe = new TailscaleService({
+      runner: async (_bin, args) => {
+        const key = argsKey(args);
+        if (key === "serve status --json") {
+          nzCalls += 1;
+          return nzCalls >= 2 ? fail("serve status exited non-zero") : ok("{}");
+        }
+        if (key === "status --json") {
+          return ok(RUNNING_STATUS);
+        }
+        return ok("");
+      },
+    });
+    const nzErr = await svcWithNonZeroProbe.configureServeForPort(
+      true,
+      43_122,
+      COMPANION_TAILSCALE_HTTPS_PORT,
+    );
+    expect(nzCalls).toBe(2);
+    expect(nzErr.portActive).toBe(false);
+    expect(nzErr.error).toContain("serve status exited non-zero");
   });
 });

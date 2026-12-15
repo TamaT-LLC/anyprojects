@@ -150,9 +150,11 @@ export class TailscaleService {
       if (!status.running) {
         return false;
       }
-      return httpsPort === DEFAULT_TAILSCALE_HTTPS_PORT
-        ? status.serveActive
-        : await this.readServeActive(httpsPort);
+      if (httpsPort === DEFAULT_TAILSCALE_HTTPS_PORT) {
+        return status.serveActive;
+      }
+      const probe = await this.readServePortStatus(httpsPort);
+      return probe.active;
     } catch {
       return false;
     }
@@ -187,7 +189,9 @@ export class TailscaleService {
         portActive = status.serveActive;
       } else {
         try {
-          portActive = await this.readServeActive(httpsPort);
+          const probe = await this.readServePortStatus(httpsPort);
+          portActive = probe.active;
+          portStatusError = probe.error;
         } catch (err) {
           portActive = false;
           portStatusError = errorMessage(err);
@@ -220,7 +224,9 @@ export class TailscaleService {
       };
     }
     const running = self.backendState === RUNNING_BACKEND_STATE;
-    const serveActive = running ? await this.readServeActive() : false;
+    const serveActive = running
+      ? (await this.readServePortStatus(DEFAULT_TAILSCALE_HTTPS_PORT)).active
+      : false;
     return {
       installed: true,
       running,
@@ -232,11 +238,14 @@ export class TailscaleService {
     };
   }
 
-  private async readServeActive(
+  private async readServePortStatus(
     httpsPort: number = DEFAULT_TAILSCALE_HTTPS_PORT,
-  ): Promise<boolean> {
+  ): Promise<{ readonly active: boolean; readonly error?: string }> {
     const result = await this.run(["serve", "status", "--json"]);
-    return result.exitCode === 0 && parseServeActive(result.stdout, httpsPort);
+    if (result.exitCode !== 0) {
+      return { active: false, error: describeFailure(result) };
+    }
+    return { active: parseServeActive(result.stdout, httpsPort) };
   }
 
   /** Returns `null` on success, otherwise an error description. */

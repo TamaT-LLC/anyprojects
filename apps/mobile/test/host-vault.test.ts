@@ -631,7 +631,7 @@ describe("host-vault", () => {
     await Promise.all([pRaceA, pRaceB]);
     expect(vault4.getPendingPairing()?.qrPayload.hostId).toBe("host_race_b");
 
-    // 6. Unloaded host backup prevents overwriting if read fails and restores verbatim on rollback
+    // 6a. Unloaded host pre-read failure aborts re-pairing cleanly without overwriting stored data
     const origGet = flakyStorage.get.bind(flakyStorage);
     const unloadedVault = new HostVault({ secureStorage: flakyStorage, keyStore, platform: "ios" });
     failHostARead = true;
@@ -639,6 +639,8 @@ describe("host-vault", () => {
       "anyprojects.mobile.vault.index",
       JSON.stringify({ hostIds: ["host_a", "host_b"], activeHostId: "host_b" }),
     );
+    const origPairA = await generateDeviceSigningKeyPairForTest();
+    keyMap.set("kh_orig_a", origPairA);
     rawMap.set(
       "anyprojects.mobile.vault.host.host_a",
       JSON.stringify({
@@ -673,6 +675,17 @@ describe("host-vault", () => {
         pairedAt: 1000,
       }),
     );
+    rawMap.set(
+      "anyprojects.mobile.vault.keymeta.host_a",
+      JSON.stringify({
+        keyHandleId: "kh_orig_a",
+        hostId: "host_a",
+        publicKeySpkiBase64Url: "orig-spki",
+        publicKeyFingerprintHex: "aa".repeat(32),
+        biometricProtected: false,
+        createdAt: 1000,
+      }),
+    );
     await unloadedVault.load();
     const pReloadA = await unloadedVault.beginPairing({
       v: 1,
@@ -702,7 +715,65 @@ describe("host-vault", () => {
     expect(JSON.parse(rawMap.get("anyprojects.mobile.vault.host.host_a") ?? "{}").deviceId).toBe(
       "dev_orig_a",
     );
+
+    // 6b. Unloaded host backup restores old host + keymeta verbatim when post-write index commit fails
     failHostARead = false;
+    failIndexWrite = true;
+    const pReloadA2 = await unloadedVault.beginPairing({
+      v: 1,
+      hostId: "host_a",
+      hostName: "New A",
+      hostPubKey: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest",
+      ticketId: "t_re_a_2",
+      ticketSecret: "s_re_a_2",
+      expiresAt: Date.now() + 60_000,
+      suggestedDeviceName: "iPhone",
+      scope: "full",
+      routes: [],
+    });
+    await expect(
+      unloadedVault.completePairing(pReloadA2, {
+        t: "e2ee.auth.ok",
+        hostId: "host_a",
+        hostName: "New A",
+        deviceId: "dev_new_a_2",
+        deviceName: "iPhone",
+        scope: "full",
+        publicKeyFingerprint: "cc".repeat(32),
+        routeHintKeyHex: "dd".repeat(32),
+        routes: [],
+      }),
+    ).rejects.toThrow(/Index write/);
+    failIndexWrite = false;
+    expect(JSON.parse(rawMap.get("anyprojects.mobile.vault.host.host_a") ?? "{}").deviceId).toBe(
+      "dev_orig_a",
+    );
+    expect(
+      JSON.parse(rawMap.get("anyprojects.mobile.vault.keymeta.host_a") ?? "{}").keyHandleId,
+    ).toBe("kh_orig_a");
+    const verifyRestoredOldKey = new HostVault({
+      secureStorage: flakyStorage,
+      keyStore,
+      platform: "ios",
+    });
+    await verifyRestoredOldKey.load();
+    expect(verifyRestoredOldKey.getHost("host_a")?.deviceId).toBe("dev_orig_a");
+    expect(verifyRestoredOldKey.getDeviceKeyPair("host_a")).toBe(origPairA);
+
+    // 7. purgeHost failure at index commit keeps host + keys usable
+    failIndexWrite = true;
+    await expect(verifyRestoredOldKey.purgeHost("host_a")).rejects.toThrow(/Index write/);
+    failIndexWrite = false;
+    expect(verifyRestoredOldKey.getHost("host_a")?.deviceId).toBe("dev_orig_a");
+    expect(verifyRestoredOldKey.getDeviceKeyPair("host_a")).toBe(origPairA);
+
     flakyStorage.get = origGet;
   });
 });
+
+async function generateDeviceSigningKeyPairForTest(): Promise<CryptoKeyPair> {
+  return await globalThis.crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, [
+    "sign",
+    "verify",
+  ]);
+}

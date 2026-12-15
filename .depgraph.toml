@@ -119,7 +119,7 @@ source = { kind = "file", field = "path", match = "glob", value = "apps/desktop/
 target = { kind = "file", field = "path", match = "glob", value = "apps/server/**", cardinality = "many" }
 
 [[policy.rules]]
-id = "mobile-no-server"
+id = "mobile-allowed-boundaries"
 kind = "layer_boundary"
 severity = "error"
 profiles = {}
@@ -128,31 +128,11 @@ precisions = ["exact", "overapprox", "heuristic", "observed"]
 resolution_statuses = ["resolved", "candidates"]
 evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
 source = { kind = "file", field = "path", match = "glob", value = "apps/mobile/**", cardinality = "many" }
-target = { kind = "file", field = "path", match = "glob", value = "apps/server/**", cardinality = "many" }
-
-[[policy.rules]]
-id = "mobile-no-mcp-bridge"
-kind = "layer_boundary"
-severity = "error"
-profiles = {}
-condition = { op = "eq", key = "phase", value = "source" }
-precisions = ["exact", "overapprox", "heuristic", "observed"]
-resolution_statuses = ["resolved", "candidates"]
-evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
-source = { kind = "file", field = "path", match = "glob", value = "apps/mobile/**", cardinality = "many" }
-target = { kind = "file", field = "path", match = "glob", value = "apps/mcp-bridge/**", cardinality = "many" }
-
-[[policy.rules]]
-id = "mobile-no-acp-adapters"
-kind = "layer_boundary"
-severity = "error"
-profiles = {}
-condition = { op = "eq", key = "phase", value = "source" }
-precisions = ["exact", "overapprox", "heuristic", "observed"]
-resolution_statuses = ["resolved", "candidates"]
-evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
-source = { kind = "file", field = "path", match = "glob", value = "apps/mobile/**", cardinality = "many" }
-target = { kind = "file", field = "path", match = "glob", value = "packages/acp-adapters/**", cardinality = "many" }
+target = { kind = "file", field = "path", match = "glob", value = "**", cardinality = "many", exclude = [
+    { field = "path", match = "glob", value = "apps/mobile/**" },
+    { field = "path", match = "glob", value = "apps/web/**" },
+    { field = "path", match = "glob", value = "packages/contracts/**" },
+] }
 
 [[policy.rules]]
 id = "relay-no-apps"

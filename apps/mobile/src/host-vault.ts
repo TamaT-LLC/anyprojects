@@ -737,7 +737,8 @@ export class HostVault {
       return [];
     }
     try {
-      const { value: allKeys } = await this.secureStorage.keys();
+      const { value: rawKeys } = await this.secureStorage.keys();
+      const allKeys = [...rawKeys].sort();
       const matched: string[] = [];
       for (const key of allKeys) {
         if (!key.startsWith(VAULT_PURGED_KEY_PREFIX)) {
@@ -762,7 +763,8 @@ export class HostVault {
     if (typeof this.secureStorage.keys !== "function") {
       return;
     }
-    const { value: allKeys } = await this.secureStorage.keys();
+    const { value: rawKeys } = await this.secureStorage.keys();
+    const allKeys = [...rawKeys].sort();
     for (const key of allKeys) {
       if (key.startsWith(VAULT_PURGED_KEY_PREFIX)) {
         const keyHandleId = key.slice(VAULT_PURGED_KEY_PREFIX.length);
@@ -791,6 +793,33 @@ export class HostVault {
         } else {
           await runCleanup();
         }
+        continue;
+      }
+      if (key.startsWith(VAULT_HOST_KEY_PREFIX)) {
+        const hostId = key.slice(VAULT_HOST_KEY_PREFIX.length);
+        await this.withHostLock(hostId, async () => {
+          if (
+            indexHostIds.includes(hostId) ||
+            this.hosts.has(hostId) ||
+            this.unloadedHostIds.has(hostId)
+          ) {
+            return;
+          }
+          const rawHost = (await this.secureStorage.get({ key }).catch(() => ({ value: null })))
+            .value;
+          const parsedHost = parsePairedHostRecord(rawHost);
+          const activeKeyHandles = new Set(
+            [...this.hosts.values()].map((host) => host.keyHandleId),
+          );
+          if (parsedHost?.keyHandleId && !activeKeyHandles.has(parsedHost.keyHandleId)) {
+            try {
+              await this.keyStore.delete(parsedHost.keyHandleId);
+            } catch {
+              return;
+            }
+          }
+          await this.secureStorage.remove({ key }).catch(() => {});
+        });
         continue;
       }
       if (key.startsWith(VAULT_KEY_META_PREFIX)) {
@@ -942,6 +971,9 @@ export class HostVault {
     this.selectionGeneration += 1;
     const selectionGeneration = this.selectionGeneration;
     const identity = await generateDeviceSigningKeyPair();
+    if (this.now() >= qrPayload.expiresAt) {
+      throw new Error("Pairing ticket has expired. Scan a new QR code to retry.");
+    }
     const session: PendingPairingSession = {
       qrPayload,
       deviceName:
@@ -1101,7 +1133,7 @@ export class HostVault {
           };
         });
       } catch (err: unknown) {
-        await this.tryDeleteKeyHandle(keyHandleId).catch(() => {});
+        const newKeyRes = await this.deleteOrMarkKeyHandle(authOk.hostId, keyHandleId);
         const purgedDuringPairing =
           (this.purgeGenerationByHostId.get(authOk.hostId) ?? 0) !== startPurgeGen;
         if ((existing || (wasUnloaded && existingHostRaw !== null)) && !purgedDuringPairing) {
@@ -1128,20 +1160,36 @@ export class HostVault {
               .catch(() => {});
           }
         } else {
+          let priorKeySecured = true;
+          if (priorHost && priorHost.keyHandleId !== keyHandleId) {
+            const priorKeyRes = await this.deleteOrMarkKeyHandle(
+              authOk.hostId,
+              priorHost.keyHandleId,
+            );
+            priorKeySecured = priorKeyRes.ok || priorKeyRes.markerPersisted;
+          }
           await this.secureStorage
             .remove({ key: `${VAULT_HOST_KEY_PREFIX}${authOk.hostId}` })
             .catch(() => {});
-          await this.secureStorage
-            .remove({ key: `${VAULT_KEY_META_PREFIX}${authOk.hostId}` })
-            .catch(() => {});
+          if ((newKeyRes.ok || newKeyRes.markerPersisted) && priorKeySecured) {
+            await this.secureStorage
+              .remove({ key: `${VAULT_KEY_META_PREFIX}${authOk.hostId}` })
+              .catch(() => {});
+          } else if (existingKeyMetaRaw !== null) {
+            await this.secureStorage
+              .set({
+                key: `${VAULT_KEY_META_PREFIX}${authOk.hostId}`,
+                value: existingKeyMetaRaw,
+              })
+              .catch(() => {});
+          }
         }
         await this.persistIndex().catch(() => {});
         throw err;
       }
 
       if (priorHost && priorHost.keyHandleId !== keyHandleId) {
-        this.keyPairs.delete(priorHost.keyHandleId);
-        await this.tryDeleteKeyHandle(priorHost.keyHandleId).catch(() => {});
+        await this.deleteOrMarkKeyHandle(record.hostId, priorHost.keyHandleId);
       }
 
       this.notify();
@@ -1357,6 +1405,46 @@ export class HostVault {
     });
   }
 
+  private async deleteOrMarkKeyHandle(
+    hostId: string,
+    keyHandleId: string,
+  ): Promise<{
+    readonly ok: boolean;
+    readonly markerPersisted: boolean;
+    readonly error?: unknown;
+  }> {
+    this.keyPairs.delete(keyHandleId);
+    try {
+      await this.tryDeleteKeyHandle(keyHandleId);
+      this.purgedKeyHandlesByHostId.get(hostId)?.delete(keyHandleId);
+      if ((this.purgedKeyHandlesByHostId.get(hostId)?.size ?? 0) === 0) {
+        this.purgedKeyHandlesByHostId.delete(hostId);
+      }
+      await this.secureStorage
+        .remove({ key: `${VAULT_PURGED_KEY_PREFIX}${keyHandleId}` })
+        .catch(() => {});
+      return { ok: true, markerPersisted: true };
+    } catch (err: unknown) {
+      let handles = this.purgedKeyHandlesByHostId.get(hostId);
+      if (!handles) {
+        handles = new Set<string>();
+        this.purgedKeyHandlesByHostId.set(hostId, handles);
+      }
+      handles.add(keyHandleId);
+      let markerPersisted = false;
+      try {
+        await this.secureStorage.set({
+          key: `${VAULT_PURGED_KEY_PREFIX}${keyHandleId}`,
+          value: hostId,
+        });
+        markerPersisted = true;
+      } catch {
+        // Callers preserve existing keymeta if marker persistence also fails.
+      }
+      return { ok: false, markerPersisted, error: err };
+    }
+  }
+
   /**
    * Purges all persisted credentials, `routeHintKey`, Keychain metadata, and non-extractable
    * `CryptoKeyPair` handles for `hostId` (invoked automatically on `4403` revocation or unpair).
@@ -1367,7 +1455,6 @@ export class HostVault {
       this.pendingPairing = null;
     }
     await this.withHostLock(hostId, async () => {
-      let keyDeleteError: unknown;
       const existing = this.hosts.get(hostId);
       const pendingHandles = this.purgedKeyHandlesByHostId.get(hostId) ?? new Set<string>();
       const storedMarkerHandles = await this.readStoredPurgeMarkerHandlesForHost(hostId);
@@ -1382,48 +1469,9 @@ export class HostVault {
       if (metaKeyHandleId) {
         handlesToDelete.add(metaKeyHandleId);
       }
-      if (handlesToDelete.size > 0) {
-        this.purgedKeyHandlesByHostId.set(hostId, new Set(handlesToDelete));
-      }
 
-      let metaHandleSecured = metaKeyHandleId === undefined;
-      for (const keyHandleId of handlesToDelete) {
-        this.keyPairs.delete(keyHandleId);
-        try {
-          await this.tryDeleteKeyHandle(keyHandleId);
-          this.purgedKeyHandlesByHostId.get(hostId)?.delete(keyHandleId);
-          await this.secureStorage
-            .remove({ key: `${VAULT_PURGED_KEY_PREFIX}${keyHandleId}` })
-            .catch(() => {});
-          if (keyHandleId === metaKeyHandleId) {
-            metaHandleSecured = true;
-          }
-        } catch (err: unknown) {
-          keyDeleteError ??= err;
-          // Persist a per-key deletion marker so restart recovery and subsequent host re-pairings
-          // never overwrite or lose previously un-deleted key handles.
-          try {
-            await this.secureStorage.set({
-              key: `${VAULT_PURGED_KEY_PREFIX}${keyHandleId}`,
-              value: hostId,
-            });
-            if (keyHandleId === metaKeyHandleId) {
-              metaHandleSecured = true;
-            }
-          } catch {
-            // Keep keymeta below if marker persistence fails for metaKeyHandleId.
-          }
-        }
-      }
-      if ((this.purgedKeyHandlesByHostId.get(hostId)?.size ?? 0) === 0) {
-        this.purgedKeyHandlesByHostId.delete(hostId);
-      }
-
-      await this.secureStorage.remove({ key: `${VAULT_HOST_KEY_PREFIX}${hostId}` });
-      if (metaHandleSecured) {
-        await this.secureStorage.remove({ key: `${VAULT_KEY_META_PREFIX}${hostId}` });
-      }
-      await this.flushPendingKeyDeletes().catch(() => {});
+      // Commit logical removal in the index queue first: if index persistence fails, no
+      // credentials have been destroyed and the host stays intact and usable.
       await this.mutateIndex(() => {
         const remainingIds = [...this.hosts.keys()].filter((id) => id !== hostId);
         const nextActiveHostId =
@@ -1443,9 +1491,35 @@ export class HostVault {
           },
         };
       });
+
+      let cleanupError: unknown;
+      let metaHandleSecured = metaKeyHandleId === undefined;
+      for (const keyHandleId of handlesToDelete) {
+        const res = await this.deleteOrMarkKeyHandle(hostId, keyHandleId);
+        if (!res.ok) {
+          cleanupError ??= res.error;
+        }
+        if (keyHandleId === metaKeyHandleId && (res.ok || res.markerPersisted)) {
+          metaHandleSecured = true;
+        }
+      }
+
+      try {
+        await this.secureStorage.remove({ key: `${VAULT_HOST_KEY_PREFIX}${hostId}` });
+      } catch (err: unknown) {
+        cleanupError ??= err;
+      }
+      if (metaHandleSecured) {
+        try {
+          await this.secureStorage.remove({ key: `${VAULT_KEY_META_PREFIX}${hostId}` });
+        } catch (err: unknown) {
+          cleanupError ??= err;
+        }
+      }
+      await this.flushPendingKeyDeletes().catch(() => {});
       this.notify();
-      if (keyDeleteError !== undefined) {
-        throw new HostKeyCleanupError(hostId, keyDeleteError);
+      if (cleanupError !== undefined) {
+        throw new HostKeyCleanupError(hostId, cleanupError);
       }
     });
   }

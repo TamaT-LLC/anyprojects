@@ -213,9 +213,14 @@ export async function createMobileShellRuntime(
     sendClientFrame,
     onPairingDeepLink: async (qrPayload) => {
       lastPairingError = null;
-      const session = await vault.beginPairing(qrPayload);
-      if (vault.getPendingPairing() === session) {
-        triggerReconnect();
+      try {
+        const session = await vault.beginPairing(qrPayload);
+        if (vault.getPendingPairing() === session) {
+          triggerReconnect();
+        }
+      } catch (err: unknown) {
+        lastPairingError = err instanceof Error ? err.message : String(err);
+        emitHostStateSnapshot();
       }
     },
   });
@@ -418,10 +423,16 @@ export async function createMobileShellRuntime(
       const payload = parsePairingInput(rawText);
       if (payload) {
         lastPairingError = null;
-        const session = await vault.beginPairing(payload);
-        if (vault.getPendingPairing() === session) {
-          pendingHostSwitch = true;
-          triggerReconnect();
+        try {
+          const session = await vault.beginPairing(payload);
+          if (vault.getPendingPairing() === session) {
+            pendingHostSwitch = true;
+            triggerReconnect();
+          }
+        } catch (err: unknown) {
+          lastPairingError = err instanceof Error ? err.message : String(err);
+          emitHostStateSnapshot();
+          throw err;
         }
       }
       return { rawText };
@@ -481,16 +492,12 @@ export async function createMobileShellRuntime(
     },
     updatePushSettings: async (hostId: string, settings: MobilePushSettingsPatch) => {
       await vault.updatePushSettings(hostId, settings);
-      let osPermission: "granted" | "denied" | "prompt";
       if (settings.enabled === true) {
-        const registered = await pushClient.requestAndRegister();
-        osPermission = registered ? "granted" : await pushClient.getPermissionState();
-      } else {
-        osPermission = await pushClient.getPermissionState();
+        await pushClient.requestAndRegister();
       }
-      await pushClient.syncPushSubscriptionAsync(true, hostId);
+      const syncResult = await pushClient.syncPushSubscriptionAsync(true, hostId);
       const currentSettings = vault.getPushSettings(hostId);
-      return { ...currentSettings, osPermission };
+      return { ...currentSettings, osPermission: syncResult.osPermission };
     },
   };
 
