@@ -32,6 +32,7 @@ const VAULT_INDEX_KEY = "anyprojects.mobile.vault.index";
 const VAULT_HOST_KEY_PREFIX = "anyprojects.mobile.vault.host.";
 const VAULT_KEY_META_PREFIX = "anyprojects.mobile.vault.keymeta.";
 const VAULT_PENDING_KEY_DELETES_KEY = "anyprojects.mobile.vault.pendingKeyDeletes";
+const VAULT_PURGED_KEY_PREFIX = "anyprojects.mobile.vault.purgedKey.";
 const KEY_DB_NAME = "anyprojects_mobile_keys";
 const KEY_DB_STORE = "device_keys";
 
@@ -691,7 +692,105 @@ export class HostVault {
     ) {
       await this.persistIndex();
     }
+    await this.flushPurgedKeyMarkers(index.hostIds).catch(() => {});
     this.notify();
+  }
+
+  private async readStoredKeyHandleId(hostId: string): Promise<string | undefined> {
+    try {
+      const marker = (await this.secureStorage.get({ key: `${VAULT_PURGED_KEY_PREFIX}${hostId}` }))
+        .value;
+      if (typeof marker === "string" && marker.length > 0) {
+        return marker;
+      }
+    } catch {
+      // ignore storage read error while probing fallback marker
+    }
+    try {
+      const rawMeta = (await this.secureStorage.get({ key: `${VAULT_KEY_META_PREFIX}${hostId}` }))
+        .value;
+      if (!rawMeta) {
+        return undefined;
+      }
+      const parsed: unknown = JSON.parse(rawMeta);
+      if (
+        isPlainRecord(parsed) &&
+        typeof parsed["keyHandleId"] === "string" &&
+        parsed["keyHandleId"].length > 0
+      ) {
+        return parsed["keyHandleId"];
+      }
+    } catch {
+      // ignore malformed or unreadable key metadata
+    }
+    return undefined;
+  }
+
+  private async flushPurgedKeyMarkers(indexHostIds: readonly string[]): Promise<void> {
+    if (typeof this.secureStorage.keys !== "function") {
+      return;
+    }
+    const { value: allKeys } = await this.secureStorage.keys();
+    const activeKeyHandles = new Set([...this.hosts.values()].map((host) => host.keyHandleId));
+    for (const key of allKeys) {
+      if (key.startsWith(VAULT_PURGED_KEY_PREFIX)) {
+        const keyHandleId = (await this.secureStorage.get({ key }).catch(() => ({ value: null })))
+          .value;
+        if (!keyHandleId || activeKeyHandles.has(keyHandleId)) {
+          if (keyHandleId && activeKeyHandles.has(keyHandleId)) {
+            await this.secureStorage.remove({ key }).catch(() => {});
+          }
+          continue;
+        }
+        try {
+          await this.keyStore.delete(keyHandleId);
+          await this.secureStorage.remove({ key }).catch(() => {});
+        } catch {
+          // Retain the non-restoring marker for a subsequent startup or purge retry.
+        }
+        continue;
+      }
+      if (key.startsWith(VAULT_KEY_META_PREFIX)) {
+        const hostId = key.slice(VAULT_KEY_META_PREFIX.length);
+        if (
+          indexHostIds.includes(hostId) ||
+          this.hosts.has(hostId) ||
+          this.unloadedHostIds.has(hostId)
+        ) {
+          continue;
+        }
+        const hostExists = await this.secureStorage
+          .get({ key: `${VAULT_HOST_KEY_PREFIX}${hostId}` })
+          .then((res) => res.value !== null)
+          .catch(() => true);
+        if (hostExists) {
+          continue;
+        }
+        const rawMeta = (await this.secureStorage.get({ key }).catch(() => ({ value: null })))
+          .value;
+        if (!rawMeta) {
+          continue;
+        }
+        let keyHandleId: string | null = null;
+        try {
+          const parsed: unknown = JSON.parse(rawMeta);
+          if (isPlainRecord(parsed) && typeof parsed["keyHandleId"] === "string") {
+            keyHandleId = parsed["keyHandleId"];
+          }
+        } catch {
+          keyHandleId = null;
+        }
+        if (!keyHandleId || activeKeyHandles.has(keyHandleId)) {
+          continue;
+        }
+        try {
+          await this.keyStore.delete(keyHandleId);
+          await this.secureStorage.remove({ key }).catch(() => {});
+        } catch {
+          // Retain orphaned keymeta for a subsequent startup retry.
+        }
+      }
+    }
   }
 
   private mutateIndex<T>(compute: () => { index: VaultIndex; commit: () => T }): Promise<T> {
@@ -1190,8 +1289,12 @@ export class HostVault {
     }
     await this.withHostLock(hostId, async () => {
       let keyDeleteError: unknown;
+      let fallbackMarkerPersisted = false;
       const existing = this.hosts.get(hostId);
-      const keyHandleId = existing?.keyHandleId ?? this.purgedKeyHandlesByHostId.get(hostId);
+      const keyHandleId =
+        existing?.keyHandleId ??
+        this.purgedKeyHandlesByHostId.get(hostId) ??
+        (await this.readStoredKeyHandleId(hostId));
       if (keyHandleId) {
         this.purgedKeyHandlesByHostId.set(hostId, keyHandleId);
       }
@@ -1207,10 +1310,28 @@ export class HostVault {
           this.purgedKeyHandlesByHostId.delete(hostId);
         } catch (err: unknown) {
           keyDeleteError = err;
+          // Persist a non-restoring deletion marker so restart recovery can still delete the
+          // key handle without resurrecting the purged host.
+          try {
+            await this.secureStorage.set({
+              key: `${VAULT_PURGED_KEY_PREFIX}${hostId}`,
+              value: keyHandleId,
+            });
+            fallbackMarkerPersisted = true;
+          } catch {
+            // Keep keymeta below as the last durable reference to keyHandleId if marker write fails.
+          }
         }
       }
       await this.secureStorage.remove({ key: `${VAULT_HOST_KEY_PREFIX}${hostId}` });
-      await this.secureStorage.remove({ key: `${VAULT_KEY_META_PREFIX}${hostId}` });
+      if (keyDeleteError === undefined || fallbackMarkerPersisted) {
+        await this.secureStorage.remove({ key: `${VAULT_KEY_META_PREFIX}${hostId}` });
+      }
+      if (keyDeleteError === undefined) {
+        await this.secureStorage
+          .remove({ key: `${VAULT_PURGED_KEY_PREFIX}${hostId}` })
+          .catch(() => {});
+      }
       await this.flushPendingKeyDeletes().catch(() => {});
       await this.persistIndex();
       this.notify();

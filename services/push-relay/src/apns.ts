@@ -246,7 +246,10 @@ function createNodeHttp2ApnsFetch(requestTimeoutMs = DEFAULT_APNS_TIMEOUT_MS): F
         client.removeListener("close", onSessionClose);
       };
 
-      const fail = (err: unknown, destroySession = false) => {
+      const fail = (
+        err: unknown,
+        options: { readonly destroySession?: boolean; readonly retireSession?: boolean } = {},
+      ) => {
         if (settled) {
           return;
         }
@@ -257,35 +260,48 @@ function createNodeHttp2ApnsFetch(requestTimeoutMs = DEFAULT_APNS_TIMEOUT_MS): F
         } catch {
           // ignore stream close error
         }
-        if (destroySession) {
+        if (options.destroySession) {
           dropSession(url.origin, client);
           try {
             client.destroy();
           } catch {
             // ignore session destroy error
           }
+        } else if (options.retireSession) {
+          // Take a timed-out session out of the pool for new pushes while letting already
+          // open sibling streams finish before the session closes cleanly.
+          dropSession(url.origin, client);
+          try {
+            if (!client.closed && !client.destroyed) {
+              client.close();
+            }
+          } catch {
+            // ignore session close error
+          }
         }
         reject(err instanceof Error ? err : new Error(String(err)));
       };
 
       const onSessionError = (err: unknown) => {
-        fail(err, true);
+        fail(err, { destroySession: true });
       };
       const onSessionClose = () => {
-        fail(new Error("APNs HTTP/2 session closed before response completed"), false);
+        fail(new Error("APNs HTTP/2 session closed before response completed"));
       };
       const onAbort = () => {
-        fail(init?.signal?.reason ?? new Error("APNs HTTP/2 request aborted"), false);
+        fail(init?.signal?.reason ?? new Error("APNs HTTP/2 request aborted"));
       };
 
       if (init?.signal?.aborted) {
-        fail(init.signal.reason ?? new Error("APNs HTTP/2 request aborted"), false);
+        fail(init.signal.reason ?? new Error("APNs HTTP/2 request aborted"));
         return;
       }
 
       if (Number.isFinite(requestTimeoutMs) && requestTimeoutMs > 0) {
         timeoutTimer = setTimeout(() => {
-          fail(new Error(`APNs HTTP/2 request timed out after ${requestTimeoutMs}ms`), false);
+          fail(new Error(`APNs HTTP/2 request timed out after ${requestTimeoutMs}ms`), {
+            retireSession: true,
+          });
         }, requestTimeoutMs);
         timeoutTimer.unref?.();
       }
@@ -330,7 +346,7 @@ function createNodeHttp2ApnsFetch(requestTimeoutMs = DEFAULT_APNS_TIMEOUT_MS): F
       });
 
       stream.on("error", (err) => {
-        fail(err, false);
+        fail(err);
       });
 
       stream.on("end", () => {

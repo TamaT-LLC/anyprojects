@@ -488,8 +488,16 @@ describe("host-vault", () => {
     });
     await reloadedAfterKeyFail.load();
     expect(reloadedAfterKeyFail.getHost("host_a")).toBeNull();
+    expect(keyMap.has(handleA)).toBe(true);
     failKeyDelete = false;
-    await vault3.purgeHost("host_a");
+    // Simulates an app restart once the keyStore recovers: load() deletes handleA from its marker.
+    const reloadedAfterKeyRecovery = new HostVault({
+      secureStorage: flakyStorage,
+      keyStore,
+      platform: "ios",
+    });
+    await reloadedAfterKeyRecovery.load();
+    expect(reloadedAfterKeyRecovery.getHost("host_a")).toBeNull();
     expect(keyMap.has(handleA)).toBe(false);
 
     // 4. Purging unrelated host_d while pairing host_e still activates host_e, and racing selectHost keeps both in index
