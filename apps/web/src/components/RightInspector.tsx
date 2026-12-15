@@ -33,7 +33,9 @@ import {
   createEffect,
   createMemo,
   createSignal,
+  ErrorBoundary,
   For,
+  type JSX,
   lazy,
   Match,
   Show,
@@ -110,6 +112,50 @@ function PanelLoadingFallback(props: { readonly label: string }) {
     <p role="status" class="py-4 text-center text-xs text-zinc-400">
       {props.label}
     </p>
+  );
+}
+
+function describePanelLoadError(err: unknown): string {
+  if (err instanceof Error && err.message.trim().length > 0) {
+    return err.message;
+  }
+  if (typeof err === "string" && err.trim().length > 0) {
+    return err;
+  }
+  return "The panel bundle failed to load. Retry or reload the page.";
+}
+
+function PanelErrorBoundary(props: { readonly children: JSX.Element }) {
+  return (
+    <ErrorBoundary
+      fallback={(err, reset) => (
+        <div
+          role="alert"
+          class="space-y-2 rounded-xl border border-rose-500/30 bg-rose-950/30 p-3 text-xs text-rose-200"
+        >
+          <p class="font-medium">Couldn't load this panel.</p>
+          <p class="break-words text-rose-300/90">{describePanelLoadError(err)}</p>
+          <div class="flex flex-wrap gap-2">
+            <button type="button" class="ap-small" onClick={reset}>
+              Retry
+            </button>
+            <button type="button" class="ap-small" onClick={() => globalThis.location?.reload()}>
+              Reload page
+            </button>
+          </div>
+        </div>
+      )}
+    >
+      {props.children}
+    </ErrorBoundary>
+  );
+}
+
+function LazyPanelBoundary(props: { readonly label: string; readonly children: JSX.Element }) {
+  return (
+    <PanelErrorBoundary>
+      <Suspense fallback={<PanelLoadingFallback label={props.label} />}>{props.children}</Suspense>
+    </PanelErrorBoundary>
   );
 }
 
@@ -593,7 +639,7 @@ export function RightInspector(props: RightInspectorProps) {
       >
         <Switch>
           <Match when={activeTab() === "tasks"}>
-            <Suspense fallback={<PanelLoadingFallback label="Loading tasks…" />}>
+            <LazyPanelBoundary label="Loading tasks…">
               <TaskBoard
                 repositories={props.repositories}
                 tasks={props.tasks}
@@ -626,11 +672,11 @@ export function RightInspector(props: RightInspectorProps) {
                 onOpenCoordinatorForTask={props.onOpenCoordinatorForTask}
                 onOpenThreadDiff={props.onOpenThreadDiff}
               />
-            </Suspense>
+            </LazyPanelBoundary>
           </Match>
 
           <Match when={activeTab() === "context"}>
-            <Suspense fallback={<PanelLoadingFallback label="Loading context…" />}>
+            <LazyPanelBoundary label="Loading context…">
               <SharedContextPanel
                 visible={props.visible}
                 projectId={props.activeProject?.id}
@@ -662,7 +708,7 @@ export function RightInspector(props: RightInspectorProps) {
                 onAppendContextEntry={props.onAppendContextEntry}
                 onReviewContextProposal={props.onReviewContextProposal}
               />
-            </Suspense>
+            </LazyPanelBoundary>
           </Match>
 
           <Match when={activeTab() === "diff"}>
@@ -743,7 +789,7 @@ export function RightInspector(props: RightInspectorProps) {
                 </div>
               }
             >
-              <Suspense fallback={<PanelLoadingFallback label="Loading changes…" />}>
+              <LazyPanelBoundary label="Loading changes…">
                 <DiffViewer
                   projectId={props.activeProject?.id}
                   projectName={props.activeProject?.name}
@@ -771,12 +817,12 @@ export function RightInspector(props: RightInspectorProps) {
                   onRequestDiff={props.onRequestDiff}
                   onCreatePullRequest={props.onCreatePullRequest}
                 />
-              </Suspense>
+              </LazyPanelBoundary>
             </Show>
           </Match>
 
           <Match when={activeTab() === "subs"}>
-            <Suspense fallback={<PanelLoadingFallback label="Loading subscriptions…" />}>
+            <LazyPanelBoundary label="Loading subscriptions…">
               <SubscriptionsPanel
                 projectId={props.activeProject?.id}
                 projectName={props.activeProject?.name}
@@ -788,11 +834,11 @@ export function RightInspector(props: RightInspectorProps) {
                 onPollNow={(id) => props.onPollSubscription?.(id)}
                 onDelete={(id) => props.onDeleteSubscription?.(id)}
               />
-            </Suspense>
+            </LazyPanelBoundary>
           </Match>
 
           <Match when={activeTab() === "remote"}>
-            <Suspense fallback={<PanelLoadingFallback label="Loading remote access…" />}>
+            <LazyPanelBoundary label="Loading remote access…">
               <RemoteAccessPanel
                 authContext={authContext()}
                 tailscaleStatus={props.tailscaleStatus ?? null}
@@ -811,11 +857,11 @@ export function RightInspector(props: RightInspectorProps) {
                 onDismissIssuedToken={() => props.onDismissIssuedToken?.()}
                 onBeginDrain={() => props.onBeginDrain?.()}
               />
-            </Suspense>
+            </LazyPanelBoundary>
           </Match>
 
           <Match when={activeTab() === "inspector"}>
-            <Suspense fallback={<PanelLoadingFallback label="Loading inbox…" />}>
+            <LazyPanelBoundary label="Loading inbox…">
               <InspectorInboxPanel
                 activity={props.activity}
                 selectedThread={selectedThread()}
@@ -844,85 +890,87 @@ export function RightInspector(props: RightInspectorProps) {
                 onScheduleReminder={props.onScheduleReminder}
                 onCancelReminder={props.onCancelReminder}
               />
-            </Suspense>
+            </LazyPanelBoundary>
           </Match>
 
           <Match when={activeTab() === "settings"}>
-            <Show when={props.activeProject?.id} keyed>
-              {(projectId) => (
-                <Suspense fallback={<PanelLoadingFallback label="Loading repositories…" />}>
-                  <RepositorySettings
-                    projectId={projectId}
-                    repositories={props.repositories}
-                    editable={props.isConnected && isAllowed("AttachRepository")}
-                    onChange={props.onRepositoryChange}
-                  />
-                </Suspense>
-              )}
-            </Show>
-            {/* Project Settings & New Worker Auto-Routing */}
-            <Show when={props.activeProject}>
-              {(project) => (
-                <section
-                  aria-label="Project Settings"
-                  class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2.5"
-                >
-                  <div class="flex items-center justify-between gap-2">
-                    <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                      Project Settings · {project().name}
-                    </span>
-                  </div>
-                  <label class="flex items-center justify-between gap-2 text-[11.5px] text-zinc-200 select-none">
-                    <span>Switch engines automatically at usage limits</span>
-                    <input
-                      type="checkbox"
-                      aria-label="Auto-failover"
-                      checked={project().autoFailoverEnabled}
-                      disabled={!canEditProjectSettings()}
-                      onChange={(ev) => {
-                        const nextValue = ev.currentTarget.checked;
-                        ev.currentTarget.checked = project().autoFailoverEnabled;
-                        props.onUpdateProjectSettings({
-                          autoFailoverEnabled: nextValue,
-                        });
-                      }}
-                      class="rounded border-zinc-700 bg-zinc-950 accent-sky-500"
-                    />
-                  </label>
-                  <Suspense fallback={<PanelLoadingFallback label="Loading settings…" />}>
-                    <ProjectSettingsExtraFields
-                      project={project()}
-                      engineCircuits={props.engineCircuits}
-                      circuitNowMs={props.circuitNowMs}
-                      canEditProjectSettings={canEditProjectSettings()}
-                      effectiveSetupScriptDraft={effectiveSetupScriptDraft()}
-                      serverSetupScript={serverSetupScript()}
-                      hasUnsavedSetupScript={hasUnsavedSetupScript()}
-                      onUpdateProjectSettings={props.onUpdateProjectSettings}
-                      onSetupScriptInput={handleSetupScriptInput}
-                      onSaveProjectSettings={handleSaveProjectSettings}
+            <PanelErrorBoundary>
+              <Show when={props.activeProject?.id} keyed>
+                {(projectId) => (
+                  <Suspense fallback={<PanelLoadingFallback label="Loading repositories…" />}>
+                    <RepositorySettings
+                      projectId={projectId}
+                      repositories={props.repositories}
+                      editable={props.isConnected && isAllowed("AttachRepository")}
+                      onChange={props.onRepositoryChange}
                     />
                   </Suspense>
-                </section>
-              )}
-            </Show>
-            <Suspense fallback={<PanelLoadingFallback label="Loading status…" />}>
-              <SettingsTelemetrySections
-                connectionStatus={props.connectionStatus}
-                reconnectAttempt={props.reconnectAttempt}
-                wsUrl={props.wsUrl}
-                epoch={props.epoch}
-                seq={props.seq}
-                inboxPendingCount={props.inboxPendingCount}
-                autonomousPaused={props.autonomousPaused}
-                autonomousTurnsSinceUser={props.autonomousTurnsSinceUser}
-                worktree={props.worktree}
-                activeTurn={props.activeTurn}
-                engineCircuits={props.engineCircuits}
-                circuitNowMs={props.circuitNowMs}
-                onReconnect={props.onReconnect}
-              />
-            </Suspense>
+                )}
+              </Show>
+              {/* Project Settings & New Worker Auto-Routing */}
+              <Show when={props.activeProject}>
+                {(project) => (
+                  <section
+                    aria-label="Project Settings"
+                    class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2.5"
+                  >
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                        Project Settings · {project().name}
+                      </span>
+                    </div>
+                    <label class="flex items-center justify-between gap-2 text-[11.5px] text-zinc-200 select-none">
+                      <span>Switch engines automatically at usage limits</span>
+                      <input
+                        type="checkbox"
+                        aria-label="Auto-failover"
+                        checked={project().autoFailoverEnabled}
+                        disabled={!canEditProjectSettings()}
+                        onChange={(ev) => {
+                          const nextValue = ev.currentTarget.checked;
+                          ev.currentTarget.checked = project().autoFailoverEnabled;
+                          props.onUpdateProjectSettings({
+                            autoFailoverEnabled: nextValue,
+                          });
+                        }}
+                        class="rounded border-zinc-700 bg-zinc-950 accent-sky-500"
+                      />
+                    </label>
+                    <Suspense fallback={<PanelLoadingFallback label="Loading settings…" />}>
+                      <ProjectSettingsExtraFields
+                        project={project()}
+                        engineCircuits={props.engineCircuits}
+                        circuitNowMs={props.circuitNowMs}
+                        canEditProjectSettings={canEditProjectSettings()}
+                        effectiveSetupScriptDraft={effectiveSetupScriptDraft()}
+                        serverSetupScript={serverSetupScript()}
+                        hasUnsavedSetupScript={hasUnsavedSetupScript()}
+                        onUpdateProjectSettings={props.onUpdateProjectSettings}
+                        onSetupScriptInput={handleSetupScriptInput}
+                        onSaveProjectSettings={handleSaveProjectSettings}
+                      />
+                    </Suspense>
+                  </section>
+                )}
+              </Show>
+              <Suspense fallback={<PanelLoadingFallback label="Loading status…" />}>
+                <SettingsTelemetrySections
+                  connectionStatus={props.connectionStatus}
+                  reconnectAttempt={props.reconnectAttempt}
+                  wsUrl={props.wsUrl}
+                  epoch={props.epoch}
+                  seq={props.seq}
+                  inboxPendingCount={props.inboxPendingCount}
+                  autonomousPaused={props.autonomousPaused}
+                  autonomousTurnsSinceUser={props.autonomousTurnsSinceUser}
+                  worktree={props.worktree}
+                  activeTurn={props.activeTurn}
+                  engineCircuits={props.engineCircuits}
+                  circuitNowMs={props.circuitNowMs}
+                  onReconnect={props.onReconnect}
+                />
+              </Suspense>
+            </PanelErrorBoundary>
           </Match>
         </Switch>
       </div>

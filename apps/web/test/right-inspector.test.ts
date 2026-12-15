@@ -2,7 +2,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "vite";
 import solidPlugin from "vite-plugin-solid";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { RightPaneTab } from "../src/components/RightInspector.js";
 
 interface TestNode {
@@ -19,6 +19,8 @@ interface RightInspectorHarness {
   readonly setVisible: (next: boolean) => void;
   readonly setActiveTab: (next: RightPaneTab) => void;
   readonly resolveModule: (name: string) => void;
+  readonly rejectModule: (name: string, err: unknown) => void;
+  readonly getLoadCount: (name: string) => number;
   readonly getRepositoryActions: () => readonly unknown[];
   readonly getLastTaskComparisonsCount: () => number;
   readonly dispose: () => void;
@@ -46,6 +48,8 @@ async function flushMicrotasks(rounds = 6): Promise<void> {
     await Promise.resolve();
   }
 }
+
+let mountInstanceCounter = 0;
 
 async function mountRightInspectorInSolid(): Promise<RightInspectorHarness> {
   const testDir = dirname(fileURLToPath(import.meta.url));
@@ -142,14 +146,19 @@ async function mountRightInspectorInSolid(): Promise<RightInspectorHarness> {
       let lastTaskComparisonsCount = -1;
 
       const deferreds = new Map();
+      const loadCounts = new Map();
       const getDeferred = (name) => {
         let entry = deferreds.get(name);
         if (!entry) {
           let resolveFn = () => {};
-          const promise = new Promise((r) => {
-            resolveFn = r;
+          let rejectFn = () => {};
+          const promise = new Promise((res, rej) => {
+            resolveFn = res;
+            rejectFn = rej;
           });
-          entry = { promise, resolve: resolveFn };
+          // Prevent transient unhandledRejection before Solid attaches its handler on microtask
+          promise.catch(() => {});
+          entry = { promise, resolve: resolveFn, reject: rejectFn };
           deferreds.set(name, entry);
         }
         return entry;
@@ -184,7 +193,10 @@ async function mountRightInspectorInSolid(): Promise<RightInspectorHarness> {
         };
       };
 
-      globalThis.__rightInspectorLazyLoader = (name) => getDeferred(name).promise;
+      globalThis.__rightInspectorLazyLoader = (name) => {
+        loadCounts.set(name, (loadCounts.get(name) ?? 0) + 1);
+        return getDeferred(name).promise;
+      };
 
       const reviewThread = {
         id: "t-worker-1",
@@ -339,7 +351,17 @@ async function mountRightInspectorInSolid(): Promise<RightInspectorHarness> {
         root,
         setVisible,
         setActiveTab,
-        resolveModule: (name) => getDeferred(name).resolve(makeLoadedModule(name)),
+        resolveModule: (name) => {
+          const entry = getDeferred(name);
+          deferreds.delete(name);
+          entry.resolve(makeLoadedModule(name));
+        },
+        rejectModule: (name, err) => {
+          const entry = getDeferred(name);
+          deferreds.delete(name);
+          entry.reject(err);
+        },
+        getLoadCount: (name) => loadCounts.get(name) ?? 0,
         getRepositoryActions: () => actions,
         getLastTaskComparisonsCount: () => lastTaskComparisonsCount,
         dispose: () => {
@@ -438,7 +460,9 @@ async function mountRightInspectorInSolid(): Promise<RightInspectorHarness> {
   if (chunk?.type !== "chunk") {
     throw new Error("Expected JS chunk from Vite in-memory build");
   }
-  const modUrl = `data:text/javascript;base64,${Buffer.from(chunk.code, "utf8").toString("base64")}`;
+  mountInstanceCounter += 1;
+  const freshChunkCode = `${chunk.code}\n// mount-instance-${String(mountInstanceCounter)}\n`;
+  const modUrl = `data:text/javascript;base64,${Buffer.from(freshChunkCode, "utf8").toString("base64")}`;
   const mod = (await import(modUrl)) as { readonly mount: () => RightInspectorHarness };
   return mod.mount();
 }
@@ -558,6 +582,81 @@ describe("RightInspector lazy Suspense fallbacks and visibility state retention"
       expect(harness.getRepositoryActions()).toHaveLength(1);
     } finally {
       harness.dispose();
+    }
+  });
+
+  it("renders role=alert recovery UI with Retry and Reload page when a lazy panel import rejects", async () => {
+    const reload = vi.fn();
+    vi.stubGlobal("location", { reload });
+    const harness = await mountRightInspectorInSolid();
+    try {
+      const alertNodes = () =>
+        collectNodes(harness.root, (n) => n.kind === "element" && n.props["role"] === "alert");
+      const statusTexts = () =>
+        collectNodes(harness.root, (n) => n.kind === "element" && n.props["role"] === "status").map(
+          getText,
+        );
+      const findButton = (label: string) =>
+        collectNodes(
+          harness.root,
+          (n) => n.kind === "element" && n.tag === "button" && getText(n) === label,
+        )[0];
+
+      // Reject initial Inbox lazy chunk load
+      expect(statusTexts()).toEqual(["Loading inbox…"]);
+      expect(harness.getLoadCount("InspectorInboxPanel")).toBe(1);
+      harness.rejectModule("InspectorInboxPanel", new Error("Chunk load failed: 404"));
+      await flushMicrotasks();
+
+      expect(statusTexts()).toEqual([]);
+      const alerts = alertNodes();
+      expect(alerts).toHaveLength(1);
+      const alertText = alerts[0] ? getText(alerts[0]) : "";
+      expect(alertText).toContain("Couldn't load this panel.");
+      expect(alertText).toContain("Chunk load failed: 404");
+
+      // Reload page button invokes location.reload()
+      const reloadBtn = findButton("Reload page");
+      expect(reloadBtn).toBeDefined();
+      (reloadBtn?.props["onClick"] as (() => void) | undefined)?.();
+      expect(reload).toHaveBeenCalledTimes(1);
+
+      // Retry button resets the ErrorBoundary, re-invokes lazy import, and recovers cleanly
+      const retryBtn = findButton("Retry");
+      expect(retryBtn).toBeDefined();
+      (retryBtn?.props["onClick"] as (() => void) | undefined)?.();
+      expect(alertNodes()).toHaveLength(0);
+      expect(statusTexts()).toEqual(["Loading inbox…"]);
+      expect(harness.getLoadCount("InspectorInboxPanel")).toBe(2);
+
+      harness.resolveModule("InspectorInboxPanel");
+      await flushMicrotasks();
+      expect(statusTexts()).toEqual([]);
+      expect(alertNodes()).toHaveLength(0);
+      expect(getText(harness.root)).toContain("loaded:InspectorInboxPanel");
+
+      // Multi-lazy General settings tab collapses chunk failure into a single alert,
+      // does not block switching away to another tab, and recovers via Retry
+      harness.setActiveTab("settings");
+      harness.rejectModule("SettingsPanels", new Error("Network offline"));
+      await flushMicrotasks();
+      expect(alertNodes()).toHaveLength(1);
+      expect(getText(alertNodes()[0] as TestNode)).toContain("Network offline");
+
+      // Switching away to Inbox remains healthy (ErrorBoundary is scoped per tab)
+      harness.setActiveTab("inspector");
+      expect(alertNodes()).toHaveLength(0);
+      expect(getText(harness.root)).toContain("loaded:InspectorInboxPanel");
+
+      // Switching back to Settings retries cleanly and loads RepositorySettings
+      harness.setActiveTab("settings");
+      harness.resolveModule("SettingsPanels");
+      await flushMicrotasks();
+      expect(alertNodes()).toHaveLength(0);
+      expect(findButton("Connect repository")).toBeDefined();
+    } finally {
+      harness.dispose();
+      vi.unstubAllGlobals();
     }
   });
 });
