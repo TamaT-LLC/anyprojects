@@ -39,6 +39,7 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
   const [directory, setDirectory] = createSignal<RepositoryDirectory | null>(null);
   const [path, setPath] = createSignal("");
   const [failed, setFailed] = createSignal(false);
+  const atLimit = () => props.paths.length >= MAX_INITIAL_REPOSITORIES;
   const primary = () => props.paths[0] ?? "";
   let request = 0;
   async function browse(target: string) {
@@ -62,14 +63,14 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
   const duplicate = () => props.paths.includes(path().trimStart());
   function add() {
     const value = path().trimStart();
-    if (!value || duplicate()) return;
+    if (!value || atLimit() || duplicate()) return;
     props.onPathsChange([...props.paths, value]);
     closePicker();
   }
 
   onMount(() => {
     dialog.showModal();
-    if (props.focusPath) void browse("");
+    if (props.focusPath && !atLimit()) void browse("");
     else projectNameInput?.focus();
     onCleanup(() => {
       if (dialog.open) dialog.close();
@@ -156,17 +157,12 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
               type="button"
               class="rounded-lg border border-dashed border-white/25 py-2 text-sky-300 hover:bg-white/5"
               aria-expanded={picking()}
-              disabled={
-                props.paths.length >= MAX_INITIAL_REPOSITORIES ||
-                picking() ||
-                !props.isConnected ||
-                !props.canEdit
-              }
+              disabled={atLimit() || picking() || !props.isConnected || !props.canEdit}
               onClick={() => void browse(directory()?.parent ?? "")}
             >
               + Add repository
             </button>
-            <Show when={props.paths.length >= MAX_INITIAL_REPOSITORIES}>
+            <Show when={atLimit()}>
               <p>Add more repositories in Settings after creating the project.</p>
             </Show>
             <Show when={picking()}>
@@ -255,6 +251,7 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
                     class="ap-small"
                     disabled={
                       !path().trim() ||
+                      atLimit() ||
                       loading() ||
                       duplicate() ||
                       directory()?.isRepository === false

@@ -1,4 +1,4 @@
-import { readdir } from "node:fs/promises";
+import { readdir, stat } from "node:fs/promises";
 import { createServer, type Server as HttpServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
 import { homedir } from "node:os";
@@ -32,6 +32,7 @@ import {
 } from "@anyprojects/contracts";
 import { WebSocket, WebSocketServer } from "ws";
 import type { MainDb } from "../db/main-db.js";
+import { runWithConcurrency } from "../git/checkpoint.js";
 import { assertSafeSegment, resolveRepositoryRoot } from "../git/worktree.js";
 import { OrchestratorError } from "../orchestrator/state-machine.js";
 import {
@@ -1359,6 +1360,17 @@ export class WsGateway {
   ) {
     const path = resolve(homedir(), parsed.path);
     const entries = await readdir(path, { withFileTypes: true }).catch(() => null);
+    const folders: { name: string; path: string }[] = [];
+    await runWithConcurrency(entries ?? [], 8, async (entry) => {
+      if (entry.name.startsWith(".")) return;
+      const target = resolve(path, entry.name);
+      if (
+        entry.isDirectory() ||
+        (entry.isSymbolicLink() && (await stat(target).catch(() => null))?.isDirectory())
+      ) {
+        folders.push({ name: entry.name, path: target });
+      }
+    });
     if (!this.isClientStillAuthorized(client)) return;
     this.sendFrame(client.ws, {
       t: "repositoryDirectory",
@@ -1368,10 +1380,7 @@ export class WsGateway {
             path,
             parent: dirname(path) === path ? null : dirname(path),
             isRepository: entries.some((entry) => entry.name === ".git"),
-            folders: entries
-              .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
-              .map(({ name }) => ({ name, path: resolve(path, name) }))
-              .sort((a, b) => a.name.localeCompare(b.name)),
+            folders: folders.sort((a, b) => a.name.localeCompare(b.name)),
           }
         : null,
     });
