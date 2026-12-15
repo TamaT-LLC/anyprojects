@@ -718,10 +718,26 @@ describe("startup orphan reaper", () => {
       };
     });
 
+    vi.doMock("node:fs/promises", async () => {
+      const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+      return {
+        ...actual,
+        readFile: async (
+          filePath: Parameters<typeof actual.readFile>[0],
+          options?: Parameters<typeof actual.readFile>[1],
+        ) => {
+          if (String(filePath) === `/proc/${markerPid}/environ`) {
+            return `${PROCESS_SCOPE_ENV}=${scope}\0${THREAD_MARKER_ENV}=thr_reuse\0`;
+          }
+          return actual.readFile(filePath, options);
+        },
+      };
+    });
+
     const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
     try {
       const mod = await import("../src/reaper.js");
-      // 1. Both recorded-process and marker paths with stale bulk snapshot -> live inspectProcess catches PID reuse.
+      // 1. Both recorded-process and marker paths with stale bulk snapshot -> live inspectProcess catches PID reuse on both Darwin and Linux.
       const report = await mod.reapOrphanProcesses({
         recorded: [{ pid: targetPid, pgid: targetPid, startTime: oldStart }],
         scanThreadMarkers: true,
@@ -730,36 +746,198 @@ describe("startup orphan reaper", () => {
       });
       expect(report.recorded).toHaveLength(1);
       expect(report.recorded[0]).toMatchObject({ status: "skipped", reason: "identity_mismatch" });
-      if (process.platform === "darwin") {
-        expect(report.markers).toHaveLength(1);
-        expect(report.markers[0]).toMatchObject({ status: "skipped", reason: "identity_mismatch" });
-        expect(perPidChecks).toEqual(
-          expect.arrayContaining([String(targetPid), String(markerPid)]),
-        );
-      } else {
-        expect(perPidChecks).toEqual(expect.arrayContaining([String(targetPid)]));
-      }
+      expect(report.markers).toHaveLength(1);
+      expect(report.markers[0]).toMatchObject({ status: "skipped", reason: "identity_mismatch" });
+      expect(perPidChecks).toEqual(expect.arrayContaining([String(targetPid), String(markerPid)]));
       expect(killSpy).not.toHaveBeenCalled();
 
-      // 2. macOS recorded=[] fast path must also re-verify live via inspectProcess before signaling.
-      if (process.platform === "darwin") {
-        perPidChecks.length = 0;
-        const fastReport = await mod.reapOrphanProcesses({
+      // 2. recorded=[] marker path must also re-verify live via inspectProcess before signaling.
+      perPidChecks.length = 0;
+      const fastReport = await mod.reapOrphanProcesses({
+        recorded: [],
+        scanThreadMarkers: true,
+        processScope: scope,
+        graceMs: 100,
+      });
+      expect(fastReport.markers).toHaveLength(1);
+      expect(fastReport.markers[0]).toMatchObject({
+        status: "skipped",
+        reason: "identity_mismatch",
+      });
+      expect(perPidChecks).toEqual([String(markerPid)]);
+      expect(killSpy).not.toHaveBeenCalled();
+    } finally {
+      killSpy.mockRestore();
+      vi.doUnmock("node:fs/promises");
+      vi.doUnmock("node:child_process");
+      vi.resetModules();
+    }
+  });
+
+  it("bounds inspectProcess concurrency and does not misclassify ps EAGAIN spawn failures as not_found or already_dead", async () => {
+    vi.resetModules();
+    const startTime = "Mon Jan  1 00:00:00 2026";
+    const reusedTime = "Tue Jan  2 12:34:56 2026";
+    const scope = "scope_eagain_check";
+    const pids = [99801, 99802, 99803, 99804, 99805, 99806];
+    let inFlightPerPid = 0;
+    let maxInFlightPerPid = 0;
+    let mode: "bounded_concurrency" | "transient_eagain" | "persistent_eagain" =
+      "bounded_concurrency";
+    let eagainCount = 0;
+
+    vi.doMock("node:fs/promises", async () => {
+      const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+      return {
+        ...actual,
+        readFile: async (
+          filePath: Parameters<typeof actual.readFile>[0],
+          options?: Parameters<typeof actual.readFile>[1],
+        ) => {
+          if (String(filePath) === `/proc/${pids[0]}/environ`) {
+            return `${PROCESS_SCOPE_ENV}=${scope}\0${THREAD_MARKER_ENV}=thr_eagain\0`;
+          }
+          return actual.readFile(filePath, options);
+        },
+      };
+    });
+
+    vi.doMock("node:child_process", async () => {
+      const actual =
+        await vi.importActual<typeof import("node:child_process")>("node:child_process");
+      const { promisify } = await import("node:util");
+      const runPs = async (
+        args: readonly string[],
+      ): Promise<{ stdout: string; stderr: string }> => {
+        if (args[0] === "-p") {
+          const pidStr = args[1] ?? "";
+          inFlightPerPid += 1;
+          maxInFlightPerPid = Math.max(maxInFlightPerPid, inFlightPerPid);
+          try {
+            await new Promise((r) => setTimeout(r, 5));
+            if (mode === "persistent_eagain") {
+              const err = Object.assign(new Error("spawn ps EAGAIN"), { code: "EAGAIN" });
+              throw err;
+            }
+            if (mode === "transient_eagain" && eagainCount < 2) {
+              eagainCount += 1;
+              const err = Object.assign(new Error("spawn ps EAGAIN"), { code: "EAGAIN" });
+              throw err;
+            }
+            // Return mismatched startTime so no signal is sent while proving inspectProcess succeeded.
+            return { stdout: `  ${pidStr} ${pidStr} 1 ${reusedTime}\n`, stderr: "" };
+          } finally {
+            inFlightPerPid -= 1;
+          }
+        }
+        const isMarkerPs = args.some((a) => a.includes("command="));
+        if (isMarkerPs) {
+          return {
+            stdout: `  ${pids[0]} ${pids[0]} 1 ${startTime} node worker.js ${PROCESS_SCOPE_ENV}=${scope} ${THREAD_MARKER_ENV}=thr_eagain\n`,
+            stderr: "",
+          };
+        }
+        return {
+          stdout: [
+            `  ${process.pid} ${process.pid} ${process.ppid} ${startTime}`,
+            ...pids.map((p) => `  ${p} ${p} 1 ${startTime}`),
+          ].join("\n"),
+          stderr: "",
+        };
+      };
+      const mockExecFile = Object.assign(
+        (
+          file: string,
+          args: readonly string[],
+          optionsOrCb: unknown,
+          maybeCb?: (err: Error | null, stdout: string, stderr: string) => void,
+        ) => {
+          const cb = typeof optionsOrCb === "function" ? (optionsOrCb as typeof maybeCb) : maybeCb;
+          if (file === "ps" && Array.isArray(args)) {
+            void runPs(args).then(
+              (res) => cb?.(null, res.stdout, res.stderr),
+              (err) => cb?.(err instanceof Error ? err : new Error(String(err)), "", ""),
+            );
+            return;
+          }
+          return (actual.execFile as (...a: unknown[]) => unknown)(
+            file,
+            args,
+            optionsOrCb,
+            maybeCb,
+          );
+        },
+        {
+          [promisify.custom]: async (file: string, args: readonly string[], options?: unknown) => {
+            if (file === "ps" && Array.isArray(args)) {
+              return runPs(args);
+            }
+            return promisify(actual.execFile)(
+              file,
+              args,
+              options as Parameters<typeof actual.execFile>[2],
+            );
+          },
+        },
+      );
+      return {
+        ...actual,
+        execFile: mockExecFile,
+      };
+    });
+
+    const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
+    try {
+      const mod = await import("../src/reaper.js");
+
+      // 1. Bounded inspectProcess concurrency across 6 candidates (never > 2 simultaneous ps spawns)
+      mode = "bounded_concurrency";
+      const boundedReport = await mod.reapOrphanProcesses({
+        recorded: pids.map((pid) => ({ pid, pgid: pid, startTime })),
+        scanThreadMarkers: false,
+      });
+      expect(maxInFlightPerPid).toBeGreaterThanOrEqual(1);
+      expect(maxInFlightPerPid).toBeLessThanOrEqual(2);
+      expect(
+        boundedReport.recorded.every(
+          (r) => r.status === "skipped" && r.reason === "identity_mismatch",
+        ),
+      ).toBe(true);
+
+      // 2. Transient EAGAIN retries and succeeds instead of reporting not_found / already_dead
+      mode = "transient_eagain";
+      eagainCount = 0;
+      const retriedReport = await mod.reapOrphanProcesses({
+        recorded: [{ pid: pids[0] ?? 99801, pgid: pids[0] ?? 99801, startTime }],
+        scanThreadMarkers: false,
+      });
+      expect(eagainCount).toBe(2);
+      expect(retriedReport.recorded[0]).toMatchObject({
+        status: "skipped",
+        reason: "identity_mismatch",
+      });
+
+      // 3. Persistent EAGAIN rejects on both recorded and marker paths rather than falsely reporting not_found/already_dead
+      mode = "persistent_eagain";
+      await expect(
+        mod.reapOrphanProcesses({
+          recorded: [{ pid: pids[0] ?? 99801, pgid: pids[0] ?? 99801, startTime }],
+          scanThreadMarkers: false,
+        }),
+      ).rejects.toThrow(/EAGAIN/);
+
+      await expect(
+        mod.reapOrphanProcesses({
           recorded: [],
           scanThreadMarkers: true,
           processScope: scope,
-          graceMs: 100,
-        });
-        expect(fastReport.markers).toHaveLength(1);
-        expect(fastReport.markers[0]).toMatchObject({
-          status: "skipped",
-          reason: "identity_mismatch",
-        });
-        expect(perPidChecks).toEqual([String(markerPid)]);
-        expect(killSpy).not.toHaveBeenCalled();
-      }
+        }),
+      ).rejects.toThrow(/EAGAIN/);
+
+      expect(killSpy).not.toHaveBeenCalled();
     } finally {
       killSpy.mockRestore();
+      vi.doUnmock("node:fs/promises");
       vi.doUnmock("node:child_process");
       vi.resetModules();
     }

@@ -10,7 +10,16 @@ const KILL_POLL_INITIAL_MS = 5;
 const KILL_POLL_MAX_MS = 25;
 const SIGKILL_CONFIRM_MAX_MS = 25;
 const LINUX_PROC_READ_CONCURRENCY = 32;
+const MAX_PS_INSPECT_CONCURRENCY = 2;
+const MAX_INSPECT_SPAWN_RETRIES = 3;
+const INSPECT_RETRY_BASE_MS = 15;
 const MAX_ANCESTOR_HOPS = 64;
+const TRANSIENT_SPAWN_ERROR_CODES: ReadonlySet<string> = new Set([
+  "EAGAIN",
+  "EMFILE",
+  "ENFILE",
+  "ENOMEM",
+]);
 
 const PS_INFO_LINE_RE =
   /^\s*(\d+)\s+(\d+)\s+(\d+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s*$/;
@@ -109,42 +118,126 @@ export function normalizeStartTime(startTime: string): string {
   return startTime.trim().replace(/\s+/g, " ");
 }
 
+type InspectProcessResult =
+  | { readonly kind: "found"; readonly info: OsProcessInfo }
+  | { readonly kind: "not_found" }
+  | { readonly kind: "inspect_error"; readonly error: Error };
+
+function isPsProcessMissingError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) {
+    return false;
+  }
+  const err = error as {
+    readonly code?: unknown;
+    readonly signal?: unknown;
+    readonly killed?: unknown;
+  };
+  // When `ps -p <pid>` actually runs and finds no matching PID, it exits with a positive numeric
+  // status (not a POSIX string errno like "EAGAIN"/"ENOENT" and not killed by signal).
+  return typeof err.code === "number" && err.code > 0 && !err.killed && !err.signal;
+}
+
+function getErrnoCode(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null) {
+    return undefined;
+  }
+  const code = (error as { readonly code?: unknown }).code;
+  return typeof code === "string" ? code : undefined;
+}
+
+function createConcurrencyLimiter(limit: number): <T>(fn: () => Promise<T>) => Promise<T> {
+  const maxConcurrent = Math.max(1, Math.floor(limit));
+  let active = 0;
+  const waiters: Array<() => void> = [];
+  return async <T>(fn: () => Promise<T>): Promise<T> => {
+    if (active >= maxConcurrent) {
+      await new Promise<void>((resolve) => {
+        waiters.push(resolve);
+      });
+    } else {
+      active += 1;
+    }
+    try {
+      return await fn();
+    } finally {
+      const next = waiters.shift();
+      if (next) {
+        next();
+      } else {
+        active -= 1;
+      }
+    }
+  };
+}
+
+async function inspectProcessDetailed(pid: number): Promise<InspectProcessResult> {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return { kind: "not_found" };
+  }
+  for (let attempt = 0; attempt <= MAX_INSPECT_SPAWN_RETRIES; attempt += 1) {
+    try {
+      const { stdout } = await execFileAsync(
+        "ps",
+        ["-p", String(pid), "-o", "pid=,pgid=,ppid=,lstart="],
+        {
+          env: { ...process.env, LC_ALL: "C" },
+          encoding: "utf8",
+        },
+      );
+      const firstLine = stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find((line) => line.length > 0);
+      if (!firstLine) {
+        return { kind: "not_found" };
+      }
+      const match = PS_INFO_LINE_RE.exec(firstLine);
+      if (!match?.[1] || !match[2] || !match[3] || !match[4]) {
+        return {
+          kind: "inspect_error",
+          error: new Error(`Unexpected ps output while inspecting PID ${String(pid)}`),
+        };
+      }
+      return {
+        kind: "found",
+        info: {
+          pid: Number.parseInt(match[1], 10),
+          pgid: Number.parseInt(match[2], 10),
+          ppid: Number.parseInt(match[3], 10),
+          startTime: match[4].trim(),
+        },
+      };
+    } catch (error) {
+      if (isPsProcessMissingError(error)) {
+        return { kind: "not_found" };
+      }
+      const errno = getErrnoCode(error);
+      if (
+        errno !== undefined &&
+        TRANSIENT_SPAWN_ERROR_CODES.has(errno) &&
+        attempt < MAX_INSPECT_SPAWN_RETRIES
+      ) {
+        await delay(INSPECT_RETRY_BASE_MS * 2 ** attempt);
+        continue;
+      }
+      return {
+        kind: "inspect_error",
+        error: error instanceof Error ? error : new Error(String(error)),
+      };
+    }
+  }
+  return {
+    kind: "inspect_error",
+    error: new Error(`Failed to inspect PID ${String(pid)} after retries`),
+  };
+}
+
 /**
  * Inspects a single PID via `ps` (`LC_ALL=C`) to obtain its current `(pid, pgid, ppid, startTime)`.
  */
 export async function inspectProcess(pid: number): Promise<OsProcessInfo | null> {
-  if (!Number.isInteger(pid) || pid <= 0) {
-    return null;
-  }
-  try {
-    const { stdout } = await execFileAsync(
-      "ps",
-      ["-p", String(pid), "-o", "pid=,pgid=,ppid=,lstart="],
-      {
-        env: { ...process.env, LC_ALL: "C" },
-        encoding: "utf8",
-      },
-    );
-    const firstLine = stdout
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .find((line) => line.length > 0);
-    if (!firstLine) {
-      return null;
-    }
-    const match = PS_INFO_LINE_RE.exec(firstLine);
-    if (!match?.[1] || !match[2] || !match[3] || !match[4]) {
-      return null;
-    }
-    return {
-      pid: Number.parseInt(match[1], 10),
-      pgid: Number.parseInt(match[2], 10),
-      ppid: Number.parseInt(match[3], 10),
-      startTime: match[4].trim(),
-    };
-  } catch {
-    return null;
-  }
+  const result = await inspectProcessDetailed(pid);
+  return result.kind === "found" ? result.info : null;
 }
 
 /**
@@ -620,6 +713,18 @@ export async function scanThreadMarkerProcesses(
   return scanThreadMarkerProcessesWithProtected(protectedIds, options, markerStdout);
 }
 
+async function awaitAllKillTasks(tasks: readonly Promise<void>[]): Promise<void> {
+  if (tasks.length === 0) {
+    return;
+  }
+  const settled = await Promise.allSettled(tasks);
+  for (const result of settled) {
+    if (result.status === "rejected") {
+      throw result.reason;
+    }
+  }
+}
+
 async function reapDiscoveredMarkerProcesses(
   markerProcesses: readonly ThreadMarkerProcess[],
   protectedIds: { readonly pids: ReadonlySet<number>; readonly pgids: ReadonlySet<number> },
@@ -632,9 +737,10 @@ async function reapDiscoveredMarkerProcesses(
   }
   const markerOutcomes = new Array<ReapedMarkerOutcome>(markerProcesses.length);
   const markerKillTasks: Array<Promise<void>> = [];
+  const runInspect = createConcurrencyLimiter(MAX_PS_INSPECT_CONCURRENCY);
   // 一括 ps スナップショットは候補の絞り込み（と dryRun）に限定する。
-  // シグナル送信時は PID 再利用による誤爆を防ぐため、各対象の送信直前に inspectProcess で
-  // PID・PGID・開始時刻を個別に再確認する。
+  // シグナル送信時は PID 再利用による誤爆を防ぐため、同時実行数を制限しつつ各対象の送信直前に
+  // inspectProcessDetailed で PID・PGID・開始時刻を個別に再確認する。
   const narrowingTable =
     reusableTable !== undefined
       ? reusableTable
@@ -667,12 +773,18 @@ async function reapDiscoveredMarkerProcesses(
         continue;
       }
     } else if (dryRun) {
-      const actual = await inspectProcess(proc.pid);
-      if (!actual) {
+      const inspected = await runInspect(() => inspectProcessDetailed(proc.pid));
+      if (inspected.kind === "inspect_error") {
+        throw new Error(
+          `Failed to inspect marker PID ${String(proc.pid)} during dry-run: ${inspected.error.message}`,
+          { cause: inspected.error },
+        );
+      }
+      if (inspected.kind === "not_found") {
         markerOutcomes[i] = { process: proc, status: "skipped", reason: "already_dead" };
         continue;
       }
-      if (!verifyProcessIdentity(proc, actual)) {
+      if (!verifyProcessIdentity(proc, inspected.info)) {
         markerOutcomes[i] = { process: proc, status: "skipped", reason: "identity_mismatch" };
         continue;
       }
@@ -685,8 +797,14 @@ async function reapDiscoveredMarkerProcesses(
     const outcomeIndex = i;
     markerKillTasks.push(
       (async () => {
-        const live = await inspectProcess(proc.pid);
-        if (!live) {
+        const live = await runInspect(() => inspectProcessDetailed(proc.pid));
+        if (live.kind === "inspect_error") {
+          throw new Error(
+            `Failed to inspect marker PID ${String(proc.pid)} before signaling: ${live.error.message}`,
+            { cause: live.error },
+          );
+        }
+        if (live.kind === "not_found") {
           markerOutcomes[outcomeIndex] = {
             process: proc,
             status: "skipped",
@@ -694,7 +812,7 @@ async function reapDiscoveredMarkerProcesses(
           };
           return;
         }
-        if (!verifyProcessIdentity(proc, live)) {
+        if (!verifyProcessIdentity(proc, live.info)) {
           markerOutcomes[outcomeIndex] = {
             process: proc,
             status: "skipped",
@@ -711,9 +829,7 @@ async function reapDiscoveredMarkerProcesses(
     );
   }
 
-  if (markerKillTasks.length > 0) {
-    await Promise.all(markerKillTasks);
-  }
+  await awaitAllKillTasks(markerKillTasks);
   return markerOutcomes;
 }
 
@@ -778,6 +894,7 @@ export async function reapOrphanProcesses(options?: ReapOptions): Promise<ReapRe
 
   const recordedOutcomes = new Array<ReapedRecordOutcome>(recorded.length);
   const recordedKillTasks: Array<Promise<void>> = [];
+  const runRecordedInspect = createConcurrencyLimiter(MAX_PS_INSPECT_CONCURRENCY);
 
   for (let i = 0; i < recorded.length; i += 1) {
     const record = recorded[i];
@@ -815,12 +932,18 @@ export async function reapOrphanProcesses(options?: ReapOptions): Promise<ReapRe
         continue;
       }
     } else if (dryRun) {
-      const actual = await inspectProcess(record.pid);
-      if (!actual) {
+      const inspected = await runRecordedInspect(() => inspectProcessDetailed(record.pid));
+      if (inspected.kind === "inspect_error") {
+        throw new Error(
+          `Failed to inspect recorded PID ${String(record.pid)} during dry-run: ${inspected.error.message}`,
+          { cause: inspected.error },
+        );
+      }
+      if (inspected.kind === "not_found") {
         recordedOutcomes[i] = { record, status: "skipped", reason: "not_found" };
         continue;
       }
-      if (!verifyProcessIdentity(record, actual)) {
+      if (!verifyProcessIdentity(record, inspected.info)) {
         recordedOutcomes[i] = { record, status: "skipped", reason: "identity_mismatch" };
         continue;
       }
@@ -831,12 +954,18 @@ export async function reapOrphanProcesses(options?: ReapOptions): Promise<ReapRe
     const outcomeIndex = i;
     recordedKillTasks.push(
       (async () => {
-        const live = await inspectProcess(record.pid);
-        if (!live) {
+        const live = await runRecordedInspect(() => inspectProcessDetailed(record.pid));
+        if (live.kind === "inspect_error") {
+          throw new Error(
+            `Failed to inspect recorded PID ${String(record.pid)} before signaling: ${live.error.message}`,
+            { cause: live.error },
+          );
+        }
+        if (live.kind === "not_found") {
           recordedOutcomes[outcomeIndex] = { record, status: "skipped", reason: "not_found" };
           return;
         }
-        if (!verifyProcessIdentity(record, live)) {
+        if (!verifyProcessIdentity(record, live.info)) {
           recordedOutcomes[outcomeIndex] = {
             record,
             status: "skipped",
@@ -853,9 +982,7 @@ export async function reapOrphanProcesses(options?: ReapOptions): Promise<ReapRe
     );
   }
 
-  if (recordedKillTasks.length > 0) {
-    await Promise.all(recordedKillTasks);
-  }
+  await awaitAllKillTasks(recordedKillTasks);
 
   let markerOutcomes: ReapedMarkerOutcome[] = [];
   if (scanMarkers) {

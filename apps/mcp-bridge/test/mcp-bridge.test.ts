@@ -1210,6 +1210,14 @@ describe("stdio <-> UDS (0600) MCP bridge CLI", () => {
         ),
       );
       await expect.poll(() => replies.length).toBe(5);
+      // Verify all replies (IDs 1..5, including IDs 2..5 from split CRLF and same-chunk CR)
+      // arrived and succeeded BEFORE stdin EOF, independent of response order.
+      expect(replies.map((r) => r.id).sort((a, b) => Number(a) - Number(b))).toEqual([
+        1, 2, 3, 4, 5,
+      ]);
+      for (const reply of replies) {
+        expect(reply.error).toBeUndefined();
+      }
     } finally {
       bridgeIn.end();
       try {
@@ -1217,11 +1225,6 @@ describe("stdio <-> UDS (0600) MCP bridge CLI", () => {
       } finally {
         rlOut.close();
       }
-    }
-
-    expect(replies.map((r) => r.id).sort((a, b) => Number(a) - Number(b))).toEqual([1, 2, 3, 4, 5]);
-    for (const reply of replies) {
-      expect(reply.error).toBeUndefined();
     }
 
     // 4. Also exercise the string-chunk path (setEncoding("utf8")) with standalone CR and split CRLF
@@ -1246,6 +1249,10 @@ describe("stdio <-> UDS (0600) MCP bridge CLI", () => {
       await expect.poll(() => strReplies.length).toBe(1);
       strIn.write(`\n${JSON.stringify({ jsonrpc: "2.0", id: 11, method: "tools/list" })}\r`);
       await expect.poll(() => strReplies.length).toBe(2);
+      expect(strReplies.map((r) => r.id).sort((a, b) => Number(a) - Number(b))).toEqual([10, 11]);
+      for (const reply of strReplies) {
+        expect(reply.error).toBeUndefined();
+      }
       strIn.write(`${JSON.stringify({ jsonrpc: "2.0", id: 12, method: "tools/list" })}`);
     } finally {
       strIn.end();
