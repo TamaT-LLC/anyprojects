@@ -18,6 +18,7 @@ import { join, resolve } from "node:path";
 import { ulid } from "ulid";
 
 export const E2EE_PROTOCOL_ID = "ap-e2ee-v1";
+export const E2EE_BOX_AAD = "ap-e2ee-v1:box";
 export const HOST_IDENTITY_FILENAME = "host-identity.json";
 
 const HOST_IDENTITY_VERSION = 1;
