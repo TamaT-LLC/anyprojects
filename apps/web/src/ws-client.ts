@@ -347,7 +347,6 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
 
   function buildSubscribeFrame(forceFullSnapshot = false): ClientFrame {
     const skipStoreFallback = skipStoreFallbackOnNextSubscribe;
-    skipStoreFallbackOnNextSubscribe = false;
     const projectId = skipStoreFallback
       ? activeProjectId || CHAT_SCOPE
       : activeProjectId || store.state.projectId;
@@ -383,7 +382,11 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
 
   function sendSubscribe(forceFullSnapshot = false): boolean {
-    return sendFrame(buildSubscribeFrame(forceFullSnapshot));
+    const sent = sendFrame(buildSubscribeFrame(forceFullSnapshot));
+    if (sent) {
+      skipStoreFallbackOnNextSubscribe = false;
+    }
+    return sent;
   }
 
   function setSubscription(

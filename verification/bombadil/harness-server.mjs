@@ -3838,12 +3838,6 @@ export async function startHarnessServer(options = {}) {
           routes: publicCompanion.activeRoutes,
           at: now,
         });
-        broadcastSystemEvent({
-          type: "CompanionRoutesUpdated",
-          hostId: nextCompanion.hostId,
-          routes: nextCompanion.activeRoutes,
-          at: now,
-        });
         return;
       }
 

@@ -1189,6 +1189,7 @@ export class HostVault {
       this.pendingPairing = null;
     }
     await this.withHostLock(hostId, async () => {
+      let keyDeleteError: unknown;
       const existing = this.hosts.get(hostId);
       const keyHandleId = existing?.keyHandleId ?? this.purgedKeyHandlesByHostId.get(hostId);
       if (keyHandleId) {
@@ -1201,14 +1202,21 @@ export class HostVault {
       }
       if (keyHandleId) {
         this.keyPairs.delete(keyHandleId);
-        await this.tryDeleteKeyHandle(keyHandleId);
-        this.purgedKeyHandlesByHostId.delete(hostId);
+        try {
+          await this.tryDeleteKeyHandle(keyHandleId);
+          this.purgedKeyHandlesByHostId.delete(hostId);
+        } catch (err: unknown) {
+          keyDeleteError = err;
+        }
       }
       await this.secureStorage.remove({ key: `${VAULT_HOST_KEY_PREFIX}${hostId}` });
       await this.secureStorage.remove({ key: `${VAULT_KEY_META_PREFIX}${hostId}` });
       await this.flushPendingKeyDeletes().catch(() => {});
       await this.persistIndex();
       this.notify();
+      if (keyDeleteError !== undefined) {
+        throw keyDeleteError;
+      }
     });
   }
 

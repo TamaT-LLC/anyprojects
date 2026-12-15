@@ -246,10 +246,12 @@ export class CompanionTransportManager {
       }
     }
     const tsStatus = this.options.getCachedTailscaleStatus();
+    const tunnelPort = this.options.e2eeGateway.getTunnelPort();
     if (
       this.settings.tailscaleEnabled &&
-      this.options.e2eeGateway.getTunnelPort() !== null &&
+      tunnelPort !== null &&
       this.tailscaleCompanionActive &&
+      this.tailscaleCompanionPort === tunnelPort &&
       tsStatus?.running &&
       tsStatus.dnsName
     ) {

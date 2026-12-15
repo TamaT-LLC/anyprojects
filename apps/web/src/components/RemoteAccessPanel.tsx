@@ -291,12 +291,13 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
       setTunnelModeKind(mode.kind);
       if (mode.kind === "named") {
         setNamedAuthKind(mode.auth.kind);
-        if (mode.auth.kind === "token") {
-          setNamedTunnelToken(mode.auth.token);
-        } else {
-          setNamedTunnelName(mode.auth.name);
-        }
+        setNamedTunnelToken(mode.auth.kind === "token" ? mode.auth.token : "");
+        setNamedTunnelName(mode.auth.kind === "name" ? mode.auth.name : "");
         setNamedPublicHostname(mode.publicHostname);
+      } else {
+        setNamedTunnelToken("");
+        setNamedTunnelName("");
+        setNamedPublicHostname("");
       }
     }),
   );

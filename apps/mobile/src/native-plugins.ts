@@ -245,41 +245,57 @@ function adaptSecureStoragePlugin(candidate: unknown): SecureStoragePluginLike |
   return null;
 }
 
-function adaptBiometricsPlugin(candidate: unknown): BiometricsPluginLike | null {
+function adaptBiometricsPlugin(
+  candidate: unknown,
+  pluginName?: string,
+): BiometricsPluginLike | null {
   if (!isRecord(candidate)) {
     return null;
   }
+  const hasNativeBiometricShape =
+    typeof candidate["isAvailable"] === "function" &&
+    typeof candidate["verifyIdentity"] === "function";
   const checkBiometry = candidate["checkBiometry"];
   const authenticate = candidate["authenticate"];
-  if (typeof checkBiometry === "function" && typeof authenticate === "function") {
-    return {
-      async isAvailable() {
-        const res = await (
-          checkBiometry as () => Promise<{
-            readonly isAvailable?: boolean;
-            readonly biometryType?: string | number;
-          }>
-        ).call(candidate);
-        return {
-          isAvailable: Boolean(res?.isAvailable),
-          ...(res?.biometryType !== undefined ? { biometryType: String(res.biometryType) } : {}),
-        };
-      },
-      async verifyIdentity(options) {
-        await (authenticate as (opts?: Record<string, unknown>) => Promise<void>).call(candidate, {
-          reason: options.reason,
-          ...(options.negativeButtonText ? { cancelTitle: options.negativeButtonText } : {}),
-          ...(options.title ? { androidTitle: options.title } : {}),
-          ...(options.subtitle ? { androidSubtitle: options.subtitle } : {}),
-          allowDeviceCredential: true,
-        });
-      },
-    };
+  const hasBiometricAuthShape =
+    typeof checkBiometry === "function" && typeof authenticate === "function";
+
+  const createBiometricAuthAdapter = (): BiometricsPluginLike => ({
+    async isAvailable() {
+      const res = await (
+        checkBiometry as () => Promise<{
+          readonly isAvailable?: boolean;
+          readonly biometryType?: string | number;
+        }>
+      ).call(candidate);
+      return {
+        isAvailable: Boolean(res?.isAvailable),
+        ...(res?.biometryType !== undefined ? { biometryType: String(res.biometryType) } : {}),
+      };
+    },
+    async verifyIdentity(options) {
+      await (authenticate as (opts?: Record<string, unknown>) => Promise<void>).call(candidate, {
+        reason: options.reason,
+        ...(options.negativeButtonText ? { cancelTitle: options.negativeButtonText } : {}),
+        ...(options.title ? { androidTitle: options.title } : {}),
+        ...(options.subtitle ? { androidSubtitle: options.subtitle } : {}),
+        allowDeviceCredential: true,
+      });
+    },
+  });
+
+  // Capacitor plugin proxies synthesize functions for arbitrary property lookups, so pick by
+  // registered plugin name first instead of letting Capacitor proxies match the wrong adapter.
+  if (pluginName === "NativeBiometric") {
+    return hasNativeBiometricShape ? (candidate as unknown as BiometricsPluginLike) : null;
   }
-  if (
-    typeof candidate["isAvailable"] === "function" &&
-    typeof candidate["verifyIdentity"] === "function"
-  ) {
+  if (pluginName === "BiometricAuthNative" || pluginName === "BiometricAuth") {
+    return hasBiometricAuthShape ? createBiometricAuthAdapter() : null;
+  }
+  if (hasBiometricAuthShape) {
+    return createBiometricAuthAdapter();
+  }
+  if (hasNativeBiometricShape) {
     return candidate as unknown as BiometricsPluginLike;
   }
   return null;
@@ -356,7 +372,7 @@ async function resolveModuleAdapter<T>(loader: () => Promise<T | null>): Promise
 function getInjectedPlugin<K extends keyof NativePluginRegistry>(
   key: K,
   capacitorPluginNames: readonly string[],
-  adapt?: (candidate: unknown) => NativePluginRegistry[K] | null,
+  adapt?: (candidate: unknown, pluginName?: string) => NativePluginRegistry[K] | null,
 ): NativePluginRegistry[K] | null {
   const override = globalThis.__CAPACITOR_PLUGINS__?.[key];
   if (isRecord(override)) {
@@ -371,7 +387,7 @@ function getInjectedPlugin<K extends keyof NativePluginRegistry>(
       const candidate = capPlugins[name];
       if (isRecord(candidate)) {
         const adapted = adapt
-          ? adapt(candidate)
+          ? adapt(candidate, name)
           : (candidate as unknown as NativePluginRegistry[K]);
         if (adapted) {
           return adapted;
@@ -611,11 +627,10 @@ export async function resolveNativePlugins(
         ["NativeBiometric", "BiometricAuthNative", "BiometricAuth"],
         adaptBiometricsPlugin,
       ) ??
-      (nativeShell &&
-      isNativePluginAvailable(["BiometricAuthNative", "BiometricAuth", "NativeBiometric"])
+      (nativeShell && isNativePluginAvailable(["BiometricAuthNative", "BiometricAuth"])
         ? await resolveModuleAdapter(async () => {
             const mod = await import("@aparajita/capacitor-biometric-auth");
-            return adaptBiometricsPlugin(mod.BiometricAuth);
+            return adaptBiometricsPlugin(mod.BiometricAuth, "BiometricAuth");
           })
         : null) ??
       createUnavailableBiometricsFallback(),

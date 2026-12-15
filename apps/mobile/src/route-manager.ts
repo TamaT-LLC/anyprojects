@@ -339,8 +339,7 @@ export class RouteManager {
     }
     this.started = false;
     const handles = this.listenerHandles.splice(0, this.listenerHandles.length);
-    await this.removeHandles(handles);
-    await this.enqueueMdnsOp(async () => {
+    const mdnsStop = this.enqueueMdnsOp(async () => {
       try {
         await this.zeroconf.unwatch?.({ type: MDNS_SERVICE_TYPE_DOT, domain: MDNS_DOMAIN });
       } catch {
@@ -352,6 +351,8 @@ export class RouteManager {
         // ignore stopDiscovery error
       }
     });
+    await this.removeHandles(handles);
+    await mdnsStop;
   }
 
   private async startMdnsDiscovery(runGen: number): Promise<void> {

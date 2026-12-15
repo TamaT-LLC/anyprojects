@@ -480,8 +480,15 @@ describe("host-vault", () => {
     await expect(vault3.purgeHost("host_a")).rejects.toThrow(/Keychain busy/);
     expect(vault3.getHost("host_a")).toBeNull();
     expect(keyMap.has(handleA)).toBe(true);
-    failKeyDelete = false;
     failPendingListStorage = false;
+    const reloadedAfterKeyFail = new HostVault({
+      secureStorage: flakyStorage,
+      keyStore,
+      platform: "ios",
+    });
+    await reloadedAfterKeyFail.load();
+    expect(reloadedAfterKeyFail.getHost("host_a")).toBeNull();
+    failKeyDelete = false;
     await vault3.purgeHost("host_a");
     expect(keyMap.has(handleA)).toBe(false);
 

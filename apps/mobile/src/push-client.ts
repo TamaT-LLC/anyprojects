@@ -173,10 +173,13 @@ export class PushClient {
     payload: MobilePairingTicketQrPayload,
   ) => Promise<void> | void;
 
+  private static readonly MAX_QUEUED_DEEP_LINKS = 16;
+
   private pushToken: string | null = null;
   private lastSyncedSignature: string | null = null;
   private readonly deepLinkListeners = new Set<(event: MobileDeepLinkEvent) => void>();
   private readonly queuedDeepLinks: MobileDeepLinkEvent[] = [];
+  private deepLinkListenerAttached = false;
   private readonly listenerHandles: PluginListenerHandleLike[] = [];
   private started = false;
 
@@ -196,12 +199,18 @@ export class PushClient {
   }
 
   onDeepLink(listener: (event: MobileDeepLinkEvent) => void): MobileUnsubscribe {
+    this.deepLinkListenerAttached = true;
     this.deepLinkListeners.add(listener);
-    if (this.queuedDeepLinks.length > 0) {
-      const buffered = this.queuedDeepLinks.splice(0, this.queuedDeepLinks.length);
-      for (const event of buffered) {
-        listener(event);
+    try {
+      while (this.queuedDeepLinks.length > 0) {
+        const event = this.queuedDeepLinks.shift();
+        if (event) {
+          listener(event);
+        }
       }
+    } catch (err: unknown) {
+      this.deepLinkListeners.delete(listener);
+      throw err;
     }
     return () => {
       this.deepLinkListeners.delete(listener);
@@ -210,7 +219,12 @@ export class PushClient {
 
   private emitDeepLink(event: MobileDeepLinkEvent): void {
     if (this.deepLinkListeners.size === 0) {
-      this.queuedDeepLinks.push(event);
+      if (
+        !this.deepLinkListenerAttached &&
+        this.queuedDeepLinks.length < PushClient.MAX_QUEUED_DEEP_LINKS
+      ) {
+        this.queuedDeepLinks.push(event);
+      }
       return;
     }
     for (const listener of this.deepLinkListeners) {

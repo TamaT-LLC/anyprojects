@@ -253,7 +253,7 @@ function createNodeHttp2ApnsFetch(requestTimeoutMs = DEFAULT_APNS_TIMEOUT_MS): F
         settled = true;
         clearTimersAndListeners();
         try {
-          streamRef?.close();
+          streamRef?.close(http2.constants.NGHTTP2_CANCEL);
         } catch {
           // ignore stream close error
         }
@@ -285,7 +285,7 @@ function createNodeHttp2ApnsFetch(requestTimeoutMs = DEFAULT_APNS_TIMEOUT_MS): F
 
       if (Number.isFinite(requestTimeoutMs) && requestTimeoutMs > 0) {
         timeoutTimer = setTimeout(() => {
-          fail(new Error(`APNs HTTP/2 request timed out after ${requestTimeoutMs}ms`), true);
+          fail(new Error(`APNs HTTP/2 request timed out after ${requestTimeoutMs}ms`), false);
         }, requestTimeoutMs);
         timeoutTimer.unref?.();
       }

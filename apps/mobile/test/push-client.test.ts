@@ -246,6 +246,7 @@ describe("push-client", () => {
         addListener: () => ({ remove() {} }),
       },
     });
+    const urlOpenRef: { listener?: (event: { readonly url: string }) => void } = {};
     const client = new PushClient({
       pushNotifications: {
         checkPermissions: async () => ({ receive: "prompt" }),
@@ -254,7 +255,12 @@ describe("push-client", () => {
         addListener: () => ({ remove() {} }),
       },
       app: {
-        addListener: () => ({ remove() {} }),
+        addListener: (eventName, listener) => {
+          if (eventName === "appUrlOpen") {
+            urlOpenRef.listener = listener as (event: { readonly url: string }) => void;
+          }
+          return { remove() {} };
+        },
         getLaunchUrl: async () => ({ url: "anyprojects://open?projectId=p1&threadId=t1" }),
       },
       vault,
@@ -268,6 +274,12 @@ describe("push-client", () => {
     const unsub = client.onDeepLink((ev) => received.push(ev.url));
     expect(received).toEqual(["anyprojects://open?projectId=p1&threadId=t1"]);
     unsub();
+    // Events emitted after the first UI listener detached must not be re-buffered.
+    urlOpenRef.listener?.({ url: "anyprojects://open?projectId=p2&threadId=t2" });
+    const receivedSecond: string[] = [];
+    const unsubSecond = client.onDeepLink((ev) => receivedSecond.push(ev.url));
+    expect(receivedSecond).toEqual([]);
+    unsubSecond();
     await client.stop();
   });
 });
