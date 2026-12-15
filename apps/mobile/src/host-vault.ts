@@ -372,26 +372,27 @@ export function createIndexedDbDeviceKeyStore(): DeviceKeyStore {
   };
 }
 
-function parseVaultIndex(raw: string | null): VaultIndex {
-  if (!raw) {
-    return { hostIds: [], activeHostId: null };
+function parseVaultIndexResult(raw: string | null): {
+  readonly index: VaultIndex;
+  readonly trusted: boolean;
+} {
+  if (raw === null) {
+    return { index: { hostIds: [], activeHostId: null }, trusted: true };
   }
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (!isPlainRecord(parsed)) {
-      return { hostIds: [], activeHostId: null };
+    if (!isPlainRecord(parsed) || !Array.isArray(parsed["hostIds"])) {
+      return { index: { hostIds: [], activeHostId: null }, trusted: false };
     }
     const rawIds = parsed["hostIds"];
-    const hostIds = Array.isArray(rawIds)
-      ? rawIds.filter((id): id is string => typeof id === "string" && id.length > 0)
-      : [];
+    const hostIds = rawIds.filter((id): id is string => typeof id === "string" && id.length > 0);
     const activeHostId =
       typeof parsed["activeHostId"] === "string" && hostIds.includes(parsed["activeHostId"])
         ? parsed["activeHostId"]
         : (hostIds[0] ?? null);
-    return { hostIds, activeHostId };
+    return { index: { hostIds, activeHostId }, trusted: true };
   } catch {
-    return { hostIds: [], activeHostId: null };
+    return { index: { hostIds: [], activeHostId: null }, trusted: false };
   }
 }
 
@@ -539,6 +540,7 @@ export class HostVault {
   private indexWriteQueue: Promise<void> = Promise.resolve();
   private pendingDeleteQueue: Promise<void> = Promise.resolve();
   private selectionGeneration = 0;
+  private indexTrusted = true;
   private activeHostId: string | null = null;
   private pendingPairing: PendingPairingSession | null = null;
   private readonly listeners = new Set<() => void>();
@@ -660,11 +662,52 @@ export class HostVault {
     this.unloadedHostIds.clear();
 
     const { value: rawIndex } = await this.secureStorage.get({ key: VAULT_INDEX_KEY });
-    const index = parseVaultIndex(rawIndex);
+    const { index, trusted: indexTrusted } = parseVaultIndexResult(rawIndex);
+    this.indexTrusted = indexTrusted;
     const validIds: string[] = [];
     let hadReadErrors = false;
+    let candidateHostIds: readonly string[] = index.hostIds;
+    let recoveredFromKeys = false;
 
-    for (const hostId of index.hostIds) {
+    const blockedKeyHandles = new Set<string>();
+
+    if (!indexTrusted && typeof this.secureStorage.keys === "function") {
+      try {
+        const { value: rawKeys } = await this.secureStorage.keys();
+        const sortedKeys = [...rawKeys].sort();
+        for (const key of sortedKeys) {
+          if (!key.startsWith(VAULT_PURGED_KEY_PREFIX)) {
+            continue;
+          }
+          const keyHandleId = key.slice(VAULT_PURGED_KEY_PREFIX.length);
+          if (keyHandleId.length > 0) {
+            blockedKeyHandles.add(keyHandleId);
+          }
+        }
+        try {
+          for (const pendingHandle of await this.readPendingKeyDeletes()) {
+            blockedKeyHandles.add(pendingHandle);
+          }
+        } catch {
+          hadReadErrors = true;
+        }
+        const recovered: string[] = [];
+        for (const key of sortedKeys) {
+          if (key.startsWith(VAULT_HOST_KEY_PREFIX)) {
+            const hostId = key.slice(VAULT_HOST_KEY_PREFIX.length);
+            if (hostId.length > 0) {
+              recovered.push(hostId);
+            }
+          }
+        }
+        candidateHostIds = recovered;
+        recoveredFromKeys = true;
+      } catch {
+        hadReadErrors = true;
+      }
+    }
+
+    for (const hostId of candidateHostIds) {
       let rawHost: string | null = null;
       try {
         const res = await this.secureStorage.get({
@@ -678,6 +721,9 @@ export class HostVault {
       }
       const record = parsePairedHostRecord(rawHost);
       if (!record) {
+        continue;
+      }
+      if (!indexTrusted && blockedKeyHandles.has(record.keyHandleId)) {
         continue;
       }
       let keyPair: CryptoKeyPair | null = null;
@@ -702,12 +748,18 @@ export class HostVault {
         : (validIds[0] ?? null);
 
     if (
+      indexTrusted &&
       !hadReadErrors &&
       (validIds.length !== index.hostIds.length || this.activeHostId !== index.activeHostId)
     ) {
       await this.persistIndex();
+    } else if (!indexTrusted && recoveredFromKeys && !hadReadErrors) {
+      await this.persistIndex(true);
+      this.indexTrusted = true;
     }
-    await this.flushPurgedKeyMarkers(index.hostIds).catch(() => {});
+    await this.flushPurgedKeyMarkers(candidateHostIds, indexTrusted && !hadReadErrors).catch(
+      () => {},
+    );
     this.notify();
   }
 
@@ -759,7 +811,10 @@ export class HostVault {
     }
   }
 
-  private async flushPurgedKeyMarkers(indexHostIds: readonly string[]): Promise<void> {
+  private async flushPurgedKeyMarkers(
+    indexHostIds: readonly string[],
+    cleanupOrphans: boolean,
+  ): Promise<void> {
     if (typeof this.secureStorage.keys !== "function") {
       return;
     }
@@ -796,6 +851,9 @@ export class HostVault {
         continue;
       }
       if (key.startsWith(VAULT_HOST_KEY_PREFIX)) {
+        if (!cleanupOrphans) {
+          continue;
+        }
         const hostId = key.slice(VAULT_HOST_KEY_PREFIX.length);
         await this.withHostLock(hostId, async () => {
           if (
@@ -823,6 +881,9 @@ export class HostVault {
         continue;
       }
       if (key.startsWith(VAULT_KEY_META_PREFIX)) {
+        if (!cleanupOrphans) {
+          continue;
+        }
         const hostId = key.slice(VAULT_KEY_META_PREFIX.length);
         await this.withHostLock(hostId, async () => {
           if (
@@ -863,8 +924,20 @@ export class HostVault {
       commit: () => T;
       excludeUnloadedHostId?: string;
     },
+    options?: {
+      readonly allowUntrustedRepair?: boolean;
+      readonly skipPersistWhenUntrusted?: boolean;
+    },
   ): Promise<T> {
     const task = this.indexWriteQueue.then(async () => {
+      if (!this.indexTrusted && !options?.allowUntrustedRepair) {
+        if (options?.skipPersistWhenUntrusted) {
+          return compute().commit();
+        }
+        throw new Error(
+          "Vault index is corrupted or untrusted; refusing to overwrite stored hosts.",
+        );
+      }
       const plan = compute();
       const filteredUnloaded =
         plan.excludeUnloadedHostId !== undefined
@@ -887,14 +960,17 @@ export class HostVault {
     return task;
   }
 
-  private persistIndex(): Promise<void> {
-    return this.mutateIndex(() => ({
-      index: {
-        hostIds: [...this.hosts.keys()],
-        activeHostId: this.activeHostId,
-      },
-      commit: () => undefined,
-    }));
+  private persistIndex(allowUntrustedRepair = false): Promise<void> {
+    return this.mutateIndex(
+      () => ({
+        index: {
+          hostIds: [...this.hosts.keys()],
+          activeHostId: this.activeHostId,
+        },
+        commit: () => undefined,
+      }),
+      allowUntrustedRepair ? { allowUntrustedRepair: true } : undefined,
+    );
   }
 
   private async persistHost(record: PairedHostRecord): Promise<void> {
@@ -939,20 +1015,23 @@ export class HostVault {
       return;
     }
     this.selectionGeneration += 1;
-    await this.mutateIndex(() => {
-      const targetActive = this.hosts.has(hostId) ? hostId : this.activeHostId;
-      return {
-        index: {
-          hostIds: [...this.hosts.keys()],
-          activeHostId: targetActive,
-        },
-        commit: () => {
-          if (this.hosts.has(hostId)) {
-            this.activeHostId = hostId;
-          }
-        },
-      };
-    });
+    await this.mutateIndex(
+      () => {
+        const targetActive = this.hosts.has(hostId) ? hostId : this.activeHostId;
+        return {
+          index: {
+            hostIds: [...this.hosts.keys()],
+            activeHostId: targetActive,
+          },
+          commit: () => {
+            if (this.hosts.has(hostId)) {
+              this.activeHostId = hostId;
+            }
+          },
+        };
+      },
+      { skipPersistWhenUntrusted: true },
+    );
     this.notify();
   }
 
@@ -963,6 +1042,9 @@ export class HostVault {
     qrPayload: MobilePairingTicketQrPayload,
     deviceNameOverride?: string,
   ): Promise<PendingPairingSession> {
+    if (!this.indexTrusted) {
+      throw new Error("Vault index is corrupted or untrusted; refusing to overwrite stored hosts.");
+    }
     const nowMs = this.now();
     if (nowMs >= qrPayload.expiresAt) {
       throw new Error("Pairing ticket has expired");
@@ -1028,6 +1110,11 @@ export class HostVault {
       pending.purgeGeneration ?? this.purgeGenerationByHostId.get(authOk.hostId) ?? 0;
 
     return await this.withHostLock(authOk.hostId, async () => {
+      if (!this.indexTrusted) {
+        throw new Error(
+          "Vault index is corrupted or untrusted; refusing to overwrite stored hosts.",
+        );
+      }
       if ((this.purgeGenerationByHostId.get(authOk.hostId) ?? 0) !== startPurgeGen) {
         throw new Error(`Host ${authOk.hostId} was purged during pairing`);
       }
@@ -1457,26 +1544,31 @@ export class HostVault {
       }
 
       // Commit logical removal in the index queue first: if index persistence fails, no
-      // credentials have been destroyed and the host stays intact and usable.
-      await this.mutateIndex(() => {
-        const remainingIds = [...this.hosts.keys()].filter((id) => id !== hostId);
-        const nextActiveHostId =
-          this.activeHostId === hostId ? (remainingIds[0] ?? null) : this.activeHostId;
-        return {
-          index: {
-            hostIds: remainingIds,
-            activeHostId: nextActiveHostId,
-          },
-          excludeUnloadedHostId: hostId,
-          commit: () => {
-            this.hosts.delete(hostId);
-            this.unloadedHostIds.delete(hostId);
-            if (this.activeHostId === hostId) {
-              this.activeHostId = nextActiveHostId;
-            }
-          },
-        };
-      });
+      // credentials have been destroyed and the host stays intact and usable. When the vault
+      // index is untrusted, keep the raw index untouched so unloaded hosts are not lost while
+      // still purging this host from memory and disk (e.g. on 4403 revocation).
+      await this.mutateIndex(
+        () => {
+          const remainingIds = [...this.hosts.keys()].filter((id) => id !== hostId);
+          const nextActiveHostId =
+            this.activeHostId === hostId ? (remainingIds[0] ?? null) : this.activeHostId;
+          return {
+            index: {
+              hostIds: remainingIds,
+              activeHostId: nextActiveHostId,
+            },
+            excludeUnloadedHostId: hostId,
+            commit: () => {
+              this.hosts.delete(hostId);
+              this.unloadedHostIds.delete(hostId);
+              if (this.activeHostId === hostId) {
+                this.activeHostId = nextActiveHostId;
+              }
+            },
+          };
+        },
+        { skipPersistWhenUntrusted: true },
+      );
 
       let cleanupError: unknown;
       let metaHandleSecured = metaKeyHandleId === undefined;

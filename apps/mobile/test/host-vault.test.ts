@@ -769,6 +769,255 @@ describe("host-vault", () => {
 
     flakyStorage.get = origGet;
   });
+
+  it("preserves stored hosts and keys when vault index JSON is corrupted while still flushing purged markers", async () => {
+    const rawMap = new Map<string, string>();
+    const secureStorage: SecureStoragePluginLike = {
+      async get({ key }) {
+        return { value: rawMap.get(key) ?? null };
+      },
+      async set({ key, value }) {
+        rawMap.set(key, value);
+      },
+      async remove({ key }) {
+        rawMap.delete(key);
+      },
+      async keys() {
+        return { value: [...rawMap.keys()] };
+      },
+    };
+    const { store: keyStore, map: keyMap } = createSpyKeyStore();
+    const origPair = await generateDeviceSigningKeyPairForTest();
+    const stalePair = await generateDeviceSigningKeyPairForTest();
+    keyMap.set("kh_keep", origPair);
+    keyMap.set("kh_tombstone", stalePair);
+
+    rawMap.set("anyprojects.mobile.vault.index", "{corrupt-json");
+    rawMap.set(
+      "anyprojects.mobile.vault.host.host_keep",
+      JSON.stringify({
+        hostId: "host_keep",
+        hostName: "Mac",
+        deviceId: "dev_keep",
+        deviceName: "iPhone",
+        keyHandleId: "kh_keep",
+        scope: "full",
+        hostPubKey: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest",
+        hostKeyFingerprint: "aa".repeat(32),
+        routeHintKeyHex: "bb".repeat(32),
+        routes: [],
+        pairedAt: 1_700_000_000_000,
+      }),
+    );
+    rawMap.set(
+      "anyprojects.mobile.vault.keymeta.host_keep",
+      JSON.stringify({ keyHandleId: "kh_keep" }),
+    );
+    rawMap.set(
+      "anyprojects.mobile.vault.host.host_old",
+      JSON.stringify({
+        hostId: "host_old",
+        hostName: "OldMac",
+        deviceId: "dev_old",
+        deviceName: "iPhone",
+        keyHandleId: "kh_tombstone",
+        scope: "full",
+        hostPubKey: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest",
+        hostKeyFingerprint: "11".repeat(32),
+        routeHintKeyHex: "22".repeat(32),
+        routes: [],
+        pairedAt: 1_700_000_000_000,
+      }),
+    );
+    rawMap.set("anyprojects.mobile.vault.purgedKey.kh_tombstone", "host_old");
+    // A pending old-key tombstone under host_keep must NOT block host_keep (active key kh_keep)
+    rawMap.set("anyprojects.mobile.vault.purgedKey.kh_old_keep", "host_keep");
+    keyMap.set("kh_old_keep", stalePair);
+    // A host whose current keyHandleId is still in pendingKeyDeletes must NOT be resurrected
+    const pendingDeletePair = await generateDeviceSigningKeyPairForTest();
+    keyMap.set("kh_pending_del", pendingDeletePair);
+    rawMap.set(
+      "anyprojects.mobile.vault.host.host_pending",
+      JSON.stringify({
+        hostId: "host_pending",
+        hostName: "PendingOld",
+        deviceId: "dev_pending",
+        deviceName: "iPhone",
+        keyHandleId: "kh_pending_del",
+        scope: "full",
+        hostPubKey: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest",
+        hostKeyFingerprint: "33".repeat(32),
+        routeHintKeyHex: "44".repeat(32),
+        routes: [],
+        pairedAt: 1_700_000_000_000,
+      }),
+    );
+    rawMap.set("anyprojects.mobile.vault.pendingKeyDeletes", JSON.stringify(["kh_pending_del"]));
+
+    const origDelete = keyStore.delete.bind(keyStore);
+    const deleteSpy = vi.fn(async (id: string) => {
+      if (id === "kh_pending_del") {
+        throw new DeviceKeyStoreError("Simulated transient keystore failure");
+      }
+      await origDelete(id);
+    });
+    const vault = new HostVault({
+      secureStorage,
+      keyStore: { ...keyStore, delete: deleteSpy },
+      platform: "ios",
+    });
+    await vault.load();
+
+    // Recoverable corrupt index: stored host_keep is restored despite stale kh_old_keep tombstone,
+    // and repaired index retains it across subsequent pairings.
+    expect(vault.getHost("host_keep")?.deviceId).toBe("dev_keep");
+    expect(rawMap.has("anyprojects.mobile.vault.host.host_keep")).toBe(true);
+    expect(rawMap.has("anyprojects.mobile.vault.keymeta.host_keep")).toBe(true);
+    expect(keyMap.get("kh_keep")).toBe(origPair);
+
+    // Explicit purgedKey & pendingKeyDeletes tombstones must NOT be resurrected during recovery.
+    expect(vault.getHost("host_old")).toBeNull();
+    expect(vault.getHost("host_pending")).toBeNull();
+    expect(keyMap.has("kh_tombstone")).toBe(false);
+    expect(keyMap.has("kh_old_keep")).toBe(false);
+    expect(rawMap.has("anyprojects.mobile.vault.purgedKey.kh_tombstone")).toBe(false);
+    expect(rawMap.has("anyprojects.mobile.vault.purgedKey.kh_old_keep")).toBe(false);
+
+    // Pairing another host after recovery preserves host_keep across subsequent reloads.
+    const nextPending = await vault.beginPairing({
+      v: 1,
+      hostId: "host_second",
+      hostName: "Linux",
+      hostPubKey: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest",
+      ticketId: "t_second",
+      ticketSecret: "s_second",
+      expiresAt: Date.now() + 60_000,
+      suggestedDeviceName: "iPhone",
+      scope: "full",
+      routes: [],
+    });
+    await vault.completePairing(nextPending, {
+      t: "e2ee.auth.ok",
+      hostId: "host_second",
+      hostName: "Linux",
+      deviceId: "dev_second",
+      deviceName: "iPhone",
+      scope: "full",
+      publicKeyFingerprint: "cc".repeat(32),
+      routeHintKeyHex: "dd".repeat(32),
+      routes: [],
+    });
+    const reloaded = new HostVault({ secureStorage, keyStore, platform: "ios" });
+    await reloaded.load();
+    expect(reloaded.getHost("host_keep")?.deviceId).toBe("dev_keep");
+    expect(reloaded.getHost("host_second")?.deviceId).toBe("dev_second");
+
+    // Unrecoverable corrupt index (keys() unavailable): refuses index overwrite AND preserves
+    // existing host/keymeta even when re-pairing the same hostId.
+    const noKeysStorage: SecureStoragePluginLike = {
+      async get({ key }) {
+        return { value: rawMap.get(key) ?? null };
+      },
+      async set({ key, value }) {
+        rawMap.set(key, value);
+      },
+      async remove({ key }) {
+        rawMap.delete(key);
+      },
+    };
+    const origHostKeepRaw = rawMap.get("anyprojects.mobile.vault.host.host_keep");
+    const origKeyMetaKeepRaw = rawMap.get("anyprojects.mobile.vault.keymeta.host_keep");
+    rawMap.set("anyprojects.mobile.vault.index", "{corrupt-unrecoverable");
+    const lockedVault = new HostVault({
+      secureStorage: noKeysStorage,
+      keyStore,
+      platform: "ios",
+    });
+    // Start a pending pairing before load() observes the corrupted index, then verify
+    // both beginPairing and completePairing refuse writes once indexTrusted=false.
+    const preLockPending = await lockedVault.beginPairing({
+      v: 1,
+      hostId: "host_keep",
+      hostName: "Mac",
+      hostPubKey: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest",
+      ticketId: "t_third",
+      ticketSecret: "s_third",
+      expiresAt: Date.now() + 60_000,
+      suggestedDeviceName: "iPhone",
+      scope: "full",
+      routes: [],
+    });
+    await lockedVault.load();
+    await expect(
+      lockedVault.beginPairing({
+        v: 1,
+        hostId: "host_keep",
+        hostName: "Mac",
+        hostPubKey: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest",
+        ticketId: "t_third_2",
+        ticketSecret: "s_third_2",
+        expiresAt: Date.now() + 60_000,
+        suggestedDeviceName: "iPhone",
+        scope: "full",
+        routes: [],
+      }),
+    ).rejects.toThrow(/corrupted or untrusted/);
+    await expect(
+      lockedVault.completePairing(preLockPending, {
+        t: "e2ee.auth.ok",
+        hostId: "host_keep",
+        hostName: "Mac",
+        deviceId: "dev_third",
+        deviceName: "iPhone",
+        scope: "full",
+        publicKeyFingerprint: "ee".repeat(32),
+        routeHintKeyHex: "ff".repeat(32),
+        routes: [],
+      }),
+    ).rejects.toThrow(/corrupted or untrusted/);
+    expect(rawMap.get("anyprojects.mobile.vault.index")).toBe("{corrupt-unrecoverable");
+    expect(rawMap.get("anyprojects.mobile.vault.host.host_keep")).toBe(origHostKeepRaw);
+    expect(rawMap.get("anyprojects.mobile.vault.keymeta.host_keep")).toBe(origKeyMetaKeepRaw);
+    expect(keyMap.get("kh_keep")).toBe(origPair);
+
+    // Partial read error under corrupt index keeps indexTrusted=false, yet purgeHost must still
+    // immediately destroy credentials & remove a loaded host without overwriting vault.index.
+    let failSecondRead = true;
+    const partialErrorStorage: SecureStoragePluginLike = {
+      async get({ key }) {
+        if (failSecondRead && key === "anyprojects.mobile.vault.host.host_second") {
+          throw new Error("Simulated Keychain lock on host_second");
+        }
+        return { value: rawMap.get(key) ?? null };
+      },
+      async set({ key, value }) {
+        rawMap.set(key, value);
+      },
+      async remove({ key }) {
+        rawMap.delete(key);
+      },
+      async keys() {
+        return { value: [...rawMap.keys()] };
+      },
+    };
+    rawMap.set("anyprojects.mobile.vault.index", "{corrupt-partial");
+    const partialVault = new HostVault({
+      secureStorage: partialErrorStorage,
+      keyStore,
+      platform: "ios",
+    });
+    await partialVault.load();
+    expect(partialVault.getHost("host_keep")?.deviceId).toBe("dev_keep");
+    await partialVault.selectHost("host_keep");
+    expect(partialVault.getActiveHostId()).toBe("host_keep");
+    expect(rawMap.get("anyprojects.mobile.vault.index")).toBe("{corrupt-partial");
+    await partialVault.purgeHost("host_keep");
+    expect(partialVault.getHost("host_keep")).toBeNull();
+    expect(keyMap.has("kh_keep")).toBe(false);
+    expect(rawMap.has("anyprojects.mobile.vault.host.host_keep")).toBe(false);
+    expect(rawMap.get("anyprojects.mobile.vault.index")).toBe("{corrupt-partial");
+    failSecondRead = false;
+  });
 });
 
 async function generateDeviceSigningKeyPairForTest(): Promise<CryptoKeyPair> {

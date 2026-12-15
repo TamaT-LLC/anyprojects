@@ -309,5 +309,23 @@ describe("TailscaleService.configureServe", () => {
     expect(nzCalls).toBe(2);
     expect(nzErr.portActive).toBe(false);
     expect(nzErr.error).toContain("serve status exited non-zero");
+
+    // Port 443 serve probe non-zero exit also surfaces on getStatus().error
+    const svcWith443StatusErr = new TailscaleService({
+      runner: async (_bin, args) => {
+        switch (argsKey(args)) {
+          case "status --json":
+            return ok(RUNNING_STATUS);
+          case "serve status --json":
+            return fail("tailscaled serve status unavailable");
+          default:
+            return fail("unexpected");
+        }
+      },
+    });
+    const statusWith443Err = await svcWith443StatusErr.getStatus();
+    expect(statusWith443Err.running).toBe(true);
+    expect(statusWith443Err.serveActive).toBe(false);
+    expect(statusWith443Err.error).toContain("tailscaled serve status unavailable");
   });
 });

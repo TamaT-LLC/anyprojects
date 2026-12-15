@@ -224,9 +224,17 @@ export class TailscaleService {
       };
     }
     const running = self.backendState === RUNNING_BACKEND_STATE;
-    const serveActive = running
-      ? (await this.readServePortStatus(DEFAULT_TAILSCALE_HTTPS_PORT)).active
-      : false;
+    let serveProbe: { readonly active: boolean; readonly error?: string } = { active: false };
+    if (running) {
+      try {
+        serveProbe = await this.readServePortStatus(DEFAULT_TAILSCALE_HTTPS_PORT);
+      } catch (err) {
+        serveProbe = { active: false, error: errorMessage(err) };
+      }
+    }
+    const serveActive = serveProbe.active;
+    const error =
+      statusResult.exitCode !== 0 && !running ? describeFailure(statusResult) : serveProbe.error;
     return {
       installed: true,
       running,
@@ -234,7 +242,7 @@ export class TailscaleService {
       tailnetIp: self.tailnetIp,
       serveUrl: serveActive && self.dnsName ? `https://${self.dnsName}` : null,
       serveActive,
-      ...(statusResult.exitCode !== 0 && !running ? { error: describeFailure(statusResult) } : {}),
+      ...(error !== undefined ? { error } : {}),
     };
   }
 

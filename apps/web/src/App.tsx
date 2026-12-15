@@ -695,6 +695,8 @@ export function App() {
   const [mobileScanError, setMobileScanError] = createSignal<string | null>(null);
   const [pendingDeepLink, setPendingDeepLink] = createSignal<MobileDeepLinkEvent | null>(null);
   let appliedScopeLanding = false;
+  let pendingHostWsReset = false;
+  let disconnectedForMissingUrl = false;
 
   const initialBridgeWsUrl = (() => {
     const raw = mobileBridge?.getActiveWsUrl?.();
@@ -710,6 +712,7 @@ export function App() {
   });
 
   if (mobileBridge) {
+    let receivedHostStateEvent = false;
     const syncPushSettingsForHost = (hostId: string | null) => {
       const reqSeq = ++pushSettingsRequestSeq;
       if (!hostId) {
@@ -734,6 +737,9 @@ export function App() {
       Promise.resolve(mobileBridge.getActiveWsUrl?.() ?? null),
     ])
       .then(([hosts, activeHostId, activeRouteLabel, activeWsUrl]) => {
+        if (receivedHostStateEvent) {
+          return;
+        }
         const hostPrefs = activeHostId ? loadMobileModelPreferences(activeHostId) : null;
         batch(() => {
           setMobileHosts(hosts);
@@ -743,8 +749,18 @@ export function App() {
           if (hostPrefs?.recentModels) setRecentModels(hostPrefs.recentModels);
         });
         syncPushSettingsForHost(activeHostId);
-        if (activeWsUrl && wsClient && activeWsUrl !== wsClient.wsUrl) {
-          wsClient.switchEndpoint({ url: activeWsUrl, resetSubscription: true });
+        if (wsClient) {
+          if (activeWsUrl) {
+            if (activeWsUrl !== wsClient.wsUrl || disconnectedForMissingUrl) {
+              pendingHostWsReset = false;
+              disconnectedForMissingUrl = false;
+              wsClient.switchEndpoint({ url: activeWsUrl, resetSubscription: true });
+            }
+          } else if (typeof mobileBridge.getActiveWsUrl === "function") {
+            pendingHostWsReset = true;
+            disconnectedForMissingUrl = true;
+            wsClient.disconnect();
+          }
         }
       })
       .catch(() => {
@@ -752,6 +768,7 @@ export function App() {
       });
 
     const unsubHostState = mobileBridge.onHostStateChanged((snapshot) => {
+      receivedHostStateEvent = true;
       const previousHostId = mobileActiveHostId();
       const hostChanged =
         snapshot.hostSwitched === true || snapshot.activeHostId !== previousHostId;
@@ -799,15 +816,32 @@ export function App() {
       if (hostChanged) {
         syncPushSettingsForHost(snapshot.activeHostId);
       }
-      if (
-        snapshot.activeWsUrl &&
-        wsClient &&
-        (hostChanged || snapshot.activeWsUrl !== wsClient.wsUrl)
-      ) {
-        wsClient.switchEndpoint({
-          url: snapshot.activeWsUrl,
-          resetSubscription: hostChanged,
-        });
+      if (wsClient) {
+        if (snapshot.activeWsUrl) {
+          if (
+            hostChanged ||
+            pendingHostWsReset ||
+            disconnectedForMissingUrl ||
+            snapshot.activeWsUrl !== wsClient.wsUrl
+          ) {
+            const resetSubscription = hostChanged || pendingHostWsReset;
+            pendingHostWsReset = false;
+            disconnectedForMissingUrl = false;
+            wsClient.switchEndpoint({
+              url: snapshot.activeWsUrl,
+              resetSubscription,
+            });
+          }
+        } else if (
+          (snapshot.activeWsUrl === null || typeof mobileBridge.getActiveWsUrl === "function") &&
+          (hostChanged || !disconnectedForMissingUrl)
+        ) {
+          if (hostChanged) {
+            pendingHostWsReset = true;
+          }
+          disconnectedForMissingUrl = true;
+          wsClient.disconnect();
+        }
       }
     });
 
@@ -826,7 +860,8 @@ export function App() {
 
   // Apply scope-based initial landing on first remote snapshot (Inbox-first for Supervisor, Chat-first for Full).
   createEffect(() => {
-    if (appliedScopeLanding || store.state.epoch === null) {
+    const epoch = store.state.epoch;
+    if (appliedScopeLanding || epoch === null) {
       return;
     }
     appliedScopeLanding = true;
@@ -1700,7 +1735,9 @@ export function App() {
 
     const unsubDeepLink = mobileBridge.onDeepLink(applyDeepLink);
     const unsubReconnect = mobileBridge.onReconnectRequested?.(() => {
-      wsClient?.reconnectNow();
+      if (!disconnectedForMissingUrl) {
+        wsClient?.reconnectNow();
+      }
     });
 
     createEffect(() => {
@@ -2532,7 +2569,11 @@ export function App() {
                 onOpenDiff={openThreadDiff}
                 startingComparison={startingComparison()}
                 showApprovalNotice={!panels.right()}
-                onReconnect={() => wsClient?.connect()}
+                onReconnect={() => {
+                  if (!disconnectedForMissingUrl) {
+                    wsClient?.connect();
+                  }
+                }}
                 projectCount={projectsList().length}
                 worktreeBranch={selectedWorktree()?.branchName ?? undefined}
                 thread={composerThread()}
@@ -2707,7 +2748,11 @@ export function App() {
           onSelectThread={handleSelectThread}
           onOpenCoordinatorForTask={handleOpenCoordinatorForTask}
           onResolvePermission={handleResolvePermission}
-          onReconnect={() => wsClient?.connect()}
+          onReconnect={() => {
+            if (!disconnectedForMissingUrl) {
+              wsClient?.connect();
+            }
+          }}
           onRequestDiff={handleRequestDiff}
           onCreatePullRequest={handleCreatePullRequest}
           onUpdateTaskStatus={handleUpdateTaskStatus}
@@ -2774,7 +2819,11 @@ export function App() {
               Promise.resolve(mobileBridge?.removeHost(hostId)).catch(() => {});
             }}
             onScanPairingQr={handleMobileScanQr}
-            onReconnectNow={() => wsClient?.reconnectNow()}
+            onReconnectNow={() => {
+              if (!disconnectedForMissingUrl) {
+                wsClient?.reconnectNow();
+              }
+            }}
             onToggleBiometrics={(hostId, enabled) => {
               triggerMobileHaptic("light");
               Promise.resolve(
