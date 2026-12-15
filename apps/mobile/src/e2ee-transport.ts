@@ -1,0 +1,1151 @@
+import {
+  COMPANION_E2EE_PROTOCOL,
+  type E2eeBoxFrame,
+  type E2eeClientHelloFrame,
+  type E2eePairAuthPayload,
+  type E2eeResumeAuthPayload,
+  type E2eeServerAuthOkPayload,
+  type E2eeServerHelloFrame,
+  type EncryptedRouteHintEnvelope,
+  type PushPlatform,
+} from "@anyprojects/contracts";
+import type { WebSocketLike } from "@anyprojects/web/ws-client.js";
+
+export const E2EE_PROTOCOL_ID = COMPANION_E2EE_PROTOCOL;
+
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder("utf-8", { fatal: true });
+
+const INFO_C2S = TEXT_ENCODER.encode("ap-e2ee-v1:c2s");
+const INFO_S2C = TEXT_ENCODER.encode("ap-e2ee-v1:s2c");
+const INFO_ROUTE_HINT = TEXT_ENCODER.encode("ap-e2ee-v1:route-hint");
+const E2EE_BOX_AAD = TEXT_ENCODER.encode("ap-e2ee-v1:box");
+const ROUTE_HINT_AAD = TEXT_ENCODER.encode("ap-e2ee-v1:route-hint");
+
+const GCM_IV_BYTES = 12;
+const GCM_TAG_BYTES = 16;
+const P256_RAW_PUBKEY_BYTES = 65;
+const P256_SPKI_PUBKEY_BYTES = 91;
+const P256_ECDSA_RAW_SIG_BYTES = 64;
+const NONCE_BYTES = 32;
+const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
+const WS_CONNECTING = 0;
+const WS_OPEN = 1;
+const WS_CLOSING = 2;
+const WS_CLOSED = 3;
+const WS_CLOSE_POLICY_VIOLATION = 1008;
+const WS_CLOSE_REMOTE_REVOKED = 4403;
+
+const BASE64URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const BASE64URL_LOOKUP: readonly number[] = (() => {
+  const table = new Array<number>(128).fill(-1);
+  for (let i = 0; i < BASE64URL_ALPHABET.length; i += 1) {
+    table[BASE64URL_ALPHABET.charCodeAt(i)] = i;
+  }
+  return table;
+})();
+
+const HEX_64_RE = /^[0-9a-f]{64}$/i;
+const P256_SPKI_PREFIX = new Uint8Array([
+  0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+  0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+]);
+
+export type E2eeTransportErrorCode =
+  | "INVALID_KEY"
+  | "INVALID_INPUT"
+  | "HOST_KEY_MISMATCH"
+  | "HOST_ID_MISMATCH"
+  | "SIGNATURE_INVALID"
+  | "REPLAY_DETECTED"
+  | "IV_MISMATCH"
+  | "DECRYPTION_FAILED"
+  | "HANDSHAKE_FAILED"
+  | "HANDSHAKE_TIMEOUT";
+
+export class E2eeTransportError extends Error {
+  readonly code: E2eeTransportErrorCode;
+
+  constructor(code: E2eeTransportErrorCode, message: string) {
+    super(message);
+    this.name = "E2eeTransportError";
+    this.code = code;
+  }
+}
+
+export interface DeviceSigningIdentity {
+  readonly keyPair: CryptoKeyPair;
+  readonly publicKeySpkiBase64Url: string;
+  readonly publicKeyFingerprintHex: string;
+}
+
+export interface HandshakeTranscriptInput {
+  readonly protocol?: string;
+  readonly clientNonce: Uint8Array | string;
+  readonly serverNonce: Uint8Array | string;
+  readonly clientEphPubKey: Uint8Array | string;
+  readonly serverEphPubKey: Uint8Array | string;
+}
+
+export interface DerivedWebCryptoSessionKeys {
+  readonly c2sKey: CryptoKey;
+  readonly s2cKey: CryptoKey;
+  readonly routeHintKeyBytes: Uint8Array<ArrayBuffer>;
+  readonly routeHintKeyHex: string;
+}
+
+export type E2eeAuthMode =
+  | {
+      readonly kind: "pair";
+      readonly ticketId: string;
+      readonly ticketSecret: string;
+      readonly deviceName: string;
+      readonly devicePubKey: string;
+      readonly platform?: PushPlatform;
+    }
+  | {
+      readonly kind: "resume";
+      readonly deviceId: string;
+      readonly devicePrivateKey: CryptoKey;
+    };
+
+export interface E2eeSessionTarget {
+  readonly hostId: string;
+  readonly pinnedHostPubKey: string;
+  readonly auth: E2eeAuthMode;
+  readonly wsUrlOverride?: string;
+}
+
+export interface E2eeSocketFactoryOptions {
+  readonly getSessionTarget: (requestedUrl: string) => E2eeSessionTarget | null;
+  readonly createRawSocket?: (url: string) => WebSocketLike;
+  readonly handshakeTimeoutMs?: number;
+  readonly onAuthOk?: (payload: E2eeServerAuthOkPayload, target: E2eeSessionTarget) => void;
+  readonly onDecryptedMessage?: (plaintext: string, target: E2eeSessionTarget) => void;
+  readonly onSocketReady?: (
+    sendPlaintext: (data: string) => void,
+    forceReconnect: () => void,
+    target: E2eeSessionTarget,
+  ) => void;
+  readonly onSocketClosed?: (target: E2eeSessionTarget) => void;
+  readonly onRemoteRevoked?: (hostId: string, reason: string) => void;
+  readonly onHandshakeError?: (err: Error, target: E2eeSessionTarget) => void;
+}
+
+export type RouteHintEnvelopeInput =
+  | EncryptedRouteHintEnvelope
+  | {
+      readonly v?: 1;
+      readonly hostId?: string;
+      readonly iv: string;
+      readonly ct: string;
+      readonly tag?: string;
+    };
+
+function getSubtle(): SubtleCrypto {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) {
+    throw new E2eeTransportError(
+      "HANDSHAKE_FAILED",
+      "WebCrypto SubtleCrypto is unavailable (requires a secure context)",
+    );
+  }
+  return subtle;
+}
+
+export function encodeBase64Url(bytes: Uint8Array): string {
+  let out = "";
+  const len = bytes.length;
+  for (let i = 0; i < len; i += 3) {
+    const b0 = bytes[i];
+    if (b0 === undefined) {
+      break;
+    }
+    const b1 = bytes[i + 1];
+    const b2 = bytes[i + 2];
+    const n1 = b1 ?? 0;
+    const n2 = b2 ?? 0;
+
+    out += BASE64URL_ALPHABET.charAt(b0 >> 2);
+    out += BASE64URL_ALPHABET.charAt(((b0 & 0x03) << 4) | (n1 >> 4));
+    if (b1 !== undefined) {
+      out += BASE64URL_ALPHABET.charAt(((n1 & 0x0f) << 2) | (n2 >> 6));
+    }
+    if (b2 !== undefined) {
+      out += BASE64URL_ALPHABET.charAt(n2 & 0x3f);
+    }
+  }
+  return out;
+}
+
+export function decodeBase64Url(input: string, label = "base64url"): Uint8Array<ArrayBuffer> {
+  if (input.length === 0) {
+    return new Uint8Array(0);
+  }
+  let end = input.length;
+  if (input.endsWith("==")) {
+    if (input.length % 4 !== 0) {
+      throw new E2eeTransportError("INVALID_INPUT", `${label} must be valid base64url`);
+    }
+    end -= 2;
+  } else if (input.endsWith("=")) {
+    if (input.length % 4 !== 0) {
+      throw new E2eeTransportError("INVALID_INPUT", `${label} must be valid base64url`);
+    }
+    end -= 1;
+  }
+  if (end === 0 || end % 4 === 1) {
+    throw new E2eeTransportError("INVALID_INPUT", `${label} must be valid base64url`);
+  }
+
+  const outLen = (end >> 2) * 3 + (end % 4 === 0 ? 0 : (end % 4) - 1);
+  const out = new Uint8Array(outLen);
+  let outIdx = 0;
+
+  const lookup = (charIdx: number): number => {
+    const code = input.charCodeAt(charIdx);
+    if (code >= 128) {
+      return -1;
+    }
+    return BASE64URL_LOOKUP[code] ?? -1;
+  };
+
+  let i = 0;
+  for (; i + 4 <= end; i += 4) {
+    const c0 = lookup(i);
+    const c1 = lookup(i + 1);
+    const c2 = lookup(i + 2);
+    const c3 = lookup(i + 3);
+    if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) {
+      throw new E2eeTransportError("INVALID_INPUT", `${label} must be valid base64url`);
+    }
+    out[outIdx] = (c0 << 2) | (c1 >> 4);
+    out[outIdx + 1] = ((c1 & 0x0f) << 4) | (c2 >> 2);
+    out[outIdx + 2] = ((c2 & 0x03) << 6) | c3;
+    outIdx += 3;
+  }
+
+  const rem = end - i;
+  if (rem === 2) {
+    const c0 = lookup(i);
+    const c1 = lookup(i + 1);
+    if (c0 < 0 || c1 < 0 || (c1 & 0x0f) !== 0) {
+      throw new E2eeTransportError("INVALID_INPUT", `${label} must be valid base64url`);
+    }
+    out[outIdx] = (c0 << 2) | (c1 >> 4);
+  } else if (rem === 3) {
+    const c0 = lookup(i);
+    const c1 = lookup(i + 1);
+    const c2 = lookup(i + 2);
+    if (c0 < 0 || c1 < 0 || c2 < 0 || (c2 & 0x03) !== 0) {
+      throw new E2eeTransportError("INVALID_INPUT", `${label} must be valid base64url`);
+    }
+    out[outIdx] = (c0 << 2) | (c1 >> 4);
+    out[outIdx + 1] = ((c1 & 0x0f) << 4) | (c2 >> 2);
+  }
+
+  return out;
+}
+
+export function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    const byte = bytes[i] ?? 0;
+    out += byte.toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+export function hexToBytes(hex: string, label = "hex"): Uint8Array<ArrayBuffer> {
+  if (hex.length % 2 !== 0 || !/^[0-9a-f]*$/i.test(hex)) {
+    throw new E2eeTransportError("INVALID_KEY", `${label} must be valid even-length hex`);
+  }
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i += 1) {
+    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < a.byteLength; i += 1) {
+    diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
+  }
+  return diff === 0;
+}
+
+function constantTimeEqualStrings(a: string, b: string): boolean {
+  return constantTimeEqual(TEXT_ENCODER.encode(a), TEXT_ENCODER.encode(b));
+}
+
+function copyToBuffer(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(bytes.byteLength);
+  out.set(bytes);
+  return out;
+}
+
+function resolveBytes(value: Uint8Array | string, label: string): Uint8Array<ArrayBuffer> {
+  if (typeof value === "string") {
+    return decodeBase64Url(value, label);
+  }
+  return copyToBuffer(value);
+}
+
+/**
+ * Generates a non-extractable (`privateKey.extractable === false`) P-256 ECDSA device signing keypair.
+ */
+export async function generateDeviceSigningKeyPair(): Promise<DeviceSigningIdentity> {
+  const subtle = getSubtle();
+  const keyPair = await subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, [
+    "sign",
+    "verify",
+  ]);
+  const spkiBytes = new Uint8Array(await subtle.exportKey("spki", keyPair.publicKey));
+  const digest = new Uint8Array(await subtle.digest("SHA-256", spkiBytes));
+  return {
+    keyPair,
+    publicKeySpkiBase64Url: encodeBase64Url(spkiBytes),
+    publicKeyFingerprintHex: bytesToHex(digest),
+  };
+}
+
+export async function computeSpkiFingerprintHex(spkiBase64Url: string): Promise<string> {
+  const subtle = getSubtle();
+  const spkiBytes = decodeBase64Url(spkiBase64Url, "publicKeySpki");
+  const digest = new Uint8Array(await subtle.digest("SHA-256", spkiBytes));
+  return bytesToHex(digest);
+}
+
+/**
+ * Deterministic length-prefixed transcript encoding matching `apps/server/src/remote/e2ee-crypto.ts`
+ * byte-for-byte: `uint32BE(len) || field` for `(protocol, clientNonce, serverNonce, clientEphPubKey, serverEphPubKey)`.
+ */
+export function encodeHandshakeTranscript(
+  input: HandshakeTranscriptInput,
+): Uint8Array<ArrayBuffer> {
+  const parts: readonly Uint8Array[] = [
+    TEXT_ENCODER.encode(input.protocol ?? E2EE_PROTOCOL_ID),
+    resolveBytes(input.clientNonce, "clientNonce"),
+    resolveBytes(input.serverNonce, "serverNonce"),
+    resolveBytes(input.clientEphPubKey, "clientEphPubKey"),
+    resolveBytes(input.serverEphPubKey, "serverEphPubKey"),
+  ];
+  let totalLength = 0;
+  for (const part of parts) {
+    totalLength += 4 + part.byteLength;
+  }
+  const out = new Uint8Array(totalLength);
+  const view = new DataView(out.buffer);
+  let offset = 0;
+  for (const part of parts) {
+    view.setUint32(offset, part.byteLength, false);
+    offset += 4;
+    out.set(part, offset);
+    offset += part.byteLength;
+  }
+  return out;
+}
+
+function normalizePeerEcdhRawKey(peerPubKeyBase64Url: string): Uint8Array<ArrayBuffer> {
+  const bytes = decodeBase64Url(peerPubKeyBase64Url, "serverEphPubKey");
+  if (bytes.byteLength === P256_RAW_PUBKEY_BYTES && bytes[0] === 0x04) {
+    return bytes;
+  }
+  if (
+    bytes.byteLength === P256_SPKI_PUBKEY_BYTES &&
+    constantTimeEqual(bytes.subarray(0, P256_SPKI_PREFIX.byteLength), P256_SPKI_PREFIX) &&
+    bytes[P256_SPKI_PREFIX.byteLength] === 0x04
+  ) {
+    return copyToBuffer(bytes.subarray(P256_SPKI_PREFIX.byteLength));
+  }
+  throw new E2eeTransportError(
+    "INVALID_KEY",
+    "Peer ephemeral P-256 public key must be a 65-byte uncompressed point or 91-byte SPKI",
+  );
+}
+
+export async function verifyHostTranscriptSignature(input: {
+  readonly hostPubKeyBase64Url: string;
+  readonly transcript: Uint8Array<ArrayBuffer>;
+  readonly signatureBase64Url: string;
+}): Promise<boolean> {
+  const subtle = getSubtle();
+  try {
+    const spkiBytes = decodeBase64Url(input.hostPubKeyBase64Url, "hostPubKey");
+    const sigBytes = decodeBase64Url(input.signatureBase64Url, "signature");
+    if (sigBytes.byteLength !== P256_ECDSA_RAW_SIG_BYTES) {
+      return false;
+    }
+    const verifyKey = await subtle.importKey(
+      "spki",
+      spkiBytes,
+      { name: "ECDSA", namedCurve: "P-256" },
+      false,
+      ["verify"],
+    );
+    return await subtle.verify(
+      { name: "ECDSA", hash: "SHA-256" },
+      verifyKey,
+      sigBytes,
+      input.transcript,
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function signTranscriptWithDeviceKey(
+  devicePrivateKey: CryptoKey,
+  transcript: Uint8Array<ArrayBuffer>,
+): Promise<string> {
+  const subtle = getSubtle();
+  const sig = new Uint8Array(
+    await subtle.sign({ name: "ECDSA", hash: "SHA-256" }, devicePrivateKey, transcript),
+  );
+  if (sig.byteLength !== P256_ECDSA_RAW_SIG_BYTES) {
+    throw new E2eeTransportError(
+      "INVALID_KEY",
+      `Expected ${P256_ECDSA_RAW_SIG_BYTES}-byte P1363 signature, got ${sig.byteLength}`,
+    );
+  }
+  return encodeBase64Url(sig);
+}
+
+export async function deriveE2eeSessionKeys(
+  sharedSecretBits: Uint8Array<ArrayBuffer>,
+  transcript: Uint8Array<ArrayBuffer>,
+): Promise<DerivedWebCryptoSessionKeys> {
+  const subtle = getSubtle();
+  if (sharedSecretBits.byteLength !== 32) {
+    throw new E2eeTransportError(
+      "INVALID_KEY",
+      `ECDH shared secret must be 32 bytes, got ${sharedSecretBits.byteLength}`,
+    );
+  }
+  const salt = await subtle.digest("SHA-256", transcript);
+  const baseKey = await subtle.importKey("raw", sharedSecretBits, "HKDF", false, [
+    "deriveBits",
+    "deriveKey",
+  ]);
+  const [c2sKey, s2cKey, routeHintBits] = await Promise.all([
+    subtle.deriveKey(
+      { name: "HKDF", hash: "SHA-256", salt, info: INFO_C2S },
+      baseKey,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt"],
+    ),
+    subtle.deriveKey(
+      { name: "HKDF", hash: "SHA-256", salt, info: INFO_S2C },
+      baseKey,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["decrypt"],
+    ),
+    subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt, info: INFO_ROUTE_HINT }, baseKey, 256),
+  ]);
+  const routeHintKeyBytes = new Uint8Array(routeHintBits);
+  return {
+    c2sKey,
+    s2cKey,
+    routeHintKeyBytes,
+    routeHintKeyHex: bytesToHex(routeHintKeyBytes),
+  };
+}
+
+export function buildSequenceIv(seq: number | bigint): Uint8Array<ArrayBuffer> {
+  const seqBig = typeof seq === "bigint" ? seq : BigInt(seq);
+  if (seqBig < 0n || seqBig > 0xffff_ffff_ffff_ffffn) {
+    throw new E2eeTransportError("INVALID_INPUT", "Sequence counter out of uint64 range");
+  }
+  const iv = new Uint8Array(GCM_IV_BYTES);
+  const view = new DataView(iv.buffer);
+  view.setBigUint64(4, seqBig, false);
+  return iv;
+}
+
+/**
+ * Bidirectional WebCrypto AES-256-GCM box channel enforcing strict monotonic sequence counters,
+ * deterministic 12-byte IV binding, and serialized async crypto operations.
+ */
+export class E2eeWebCryptoBoxChannel {
+  private readonly sendKey: CryptoKey;
+  private readonly recvKey: CryptoKey;
+  private readonly requireExactSeq: boolean;
+  private nextSendSeq = 0n;
+  private expectedRecvSeq = 0n;
+  private sendQueue: Promise<unknown> = Promise.resolve();
+  private recvQueue: Promise<unknown> = Promise.resolve();
+
+  constructor(options: {
+    readonly sendKey: CryptoKey;
+    readonly recvKey: CryptoKey;
+    readonly requireExactSeq?: boolean;
+  }) {
+    this.sendKey = options.sendKey;
+    this.recvKey = options.recvKey;
+    this.requireExactSeq = options.requireExactSeq ?? true;
+  }
+
+  sealText(plaintext: string): Promise<E2eeBoxFrame> {
+    const task = this.sendQueue.then(async (): Promise<E2eeBoxFrame> => {
+      const subtle = getSubtle();
+      const seq = this.nextSendSeq;
+      if (seq > BigInt(Number.MAX_SAFE_INTEGER)) {
+        throw new E2eeTransportError("INVALID_INPUT", "Sequence counter exceeds MAX_SAFE_INTEGER");
+      }
+      const iv = buildSequenceIv(seq);
+      const encrypted = new Uint8Array(
+        await subtle.encrypt(
+          {
+            name: "AES-GCM",
+            iv,
+            additionalData: E2EE_BOX_AAD,
+          },
+          this.sendKey,
+          TEXT_ENCODER.encode(plaintext),
+        ),
+      );
+      this.nextSendSeq = seq + 1n;
+      return {
+        t: "e2ee.box",
+        seq: Number(seq),
+        iv: encodeBase64Url(iv),
+        ct: encodeBase64Url(encrypted),
+      };
+    });
+    this.sendQueue = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    return task;
+  }
+
+  openText(box: E2eeBoxFrame): Promise<string> {
+    const task = this.recvQueue.then(async (): Promise<string> => {
+      const subtle = getSubtle();
+      if (typeof box.seq !== "number" || !Number.isSafeInteger(box.seq) || box.seq < 0) {
+        throw new E2eeTransportError(
+          "INVALID_INPUT",
+          "Box seq must be a non-negative safe integer",
+        );
+      }
+      const seqBig = BigInt(box.seq);
+      if (
+        seqBig < this.expectedRecvSeq ||
+        (this.requireExactSeq && seqBig !== this.expectedRecvSeq)
+      ) {
+        throw new E2eeTransportError(
+          "REPLAY_DETECTED",
+          `Box sequence ${seqBig} rejected (expected ${this.requireExactSeq ? "exactly" : ">="} ${this.expectedRecvSeq})`,
+        );
+      }
+
+      const expectedIv = buildSequenceIv(seqBig);
+      const actualIv = decodeBase64Url(box.iv, "box.iv");
+      if (actualIv.byteLength !== GCM_IV_BYTES || !constantTimeEqual(actualIv, expectedIv)) {
+        throw new E2eeTransportError("IV_MISMATCH", "Box IV does not match expected sequence IV");
+      }
+
+      const ctAndTag = decodeBase64Url(box.ct, "box.ct");
+      if (ctAndTag.byteLength < GCM_TAG_BYTES) {
+        throw new E2eeTransportError(
+          "DECRYPTION_FAILED",
+          "Box ciphertext too short to contain GCM tag",
+        );
+      }
+
+      let plaintextBytes: ArrayBuffer;
+      try {
+        plaintextBytes = await subtle.decrypt(
+          {
+            name: "AES-GCM",
+            iv: expectedIv,
+            additionalData: E2EE_BOX_AAD,
+          },
+          this.recvKey,
+          ctAndTag,
+        );
+      } catch {
+        throw new E2eeTransportError("DECRYPTION_FAILED", "AES-GCM authentication failed");
+      }
+
+      this.expectedRecvSeq = seqBig + 1n;
+      try {
+        return TEXT_DECODER.decode(new Uint8Array(plaintextBytes));
+      } catch {
+        throw new E2eeTransportError("INVALID_INPUT", "Decrypted box payload is not valid UTF-8");
+      }
+    });
+    this.recvQueue = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    return task;
+  }
+
+  getNextSendSeq(): bigint {
+    return this.nextSendSeq;
+  }
+
+  getExpectedRecvSeq(): bigint {
+    return this.expectedRecvSeq;
+  }
+}
+
+/**
+ * Decrypts `encryptedRoutesHint` from a push notification payload using `routeHintKeyHex`,
+ * matching `sealRouteHint` / `openRouteHint` in `apps/server/src/remote/e2ee-crypto.ts` byte-for-byte.
+ */
+export async function openRouteHint<T = unknown>(
+  routeHintKeyHex: string,
+  envelope: RouteHintEnvelopeInput,
+): Promise<T> {
+  if (!HEX_64_RE.test(routeHintKeyHex)) {
+    throw new E2eeTransportError("INVALID_KEY", "routeHintKeyHex must be 64 hex characters");
+  }
+  if (envelope.v !== undefined && envelope.v !== 1) {
+    throw new E2eeTransportError(
+      "INVALID_INPUT",
+      `Unsupported route hint envelope version: ${String(envelope.v)}`,
+    );
+  }
+  const iv = decodeBase64Url(envelope.iv, "envelope.iv");
+  if (iv.byteLength !== GCM_IV_BYTES) {
+    throw new E2eeTransportError(
+      "INVALID_INPUT",
+      `Route hint IV must be ${GCM_IV_BYTES} bytes, got ${iv.byteLength}`,
+    );
+  }
+
+  const ctBytes = decodeBase64Url(envelope.ct, "envelope.ct");
+  let combinedCtAndTag: Uint8Array<ArrayBuffer>;
+  if ("tag" in envelope && envelope.tag !== undefined) {
+    const tagBytes = decodeBase64Url(envelope.tag, "envelope.tag");
+    if (tagBytes.byteLength !== GCM_TAG_BYTES) {
+      throw new E2eeTransportError("DECRYPTION_FAILED", "Route hint tag must be 16 bytes");
+    }
+    combinedCtAndTag = new Uint8Array(ctBytes.byteLength + tagBytes.byteLength);
+    combinedCtAndTag.set(ctBytes, 0);
+    combinedCtAndTag.set(tagBytes, ctBytes.byteLength);
+  } else {
+    if (ctBytes.byteLength < GCM_TAG_BYTES) {
+      throw new E2eeTransportError("DECRYPTION_FAILED", "Route hint ciphertext too short");
+    }
+    combinedCtAndTag = ctBytes;
+  }
+
+  const subtle = getSubtle();
+  const key = await subtle.importKey(
+    "raw",
+    hexToBytes(routeHintKeyHex, "routeHintKeyHex"),
+    "AES-GCM",
+    false,
+    ["decrypt"],
+  );
+
+  let decrypted: ArrayBuffer;
+  try {
+    decrypted = await subtle.decrypt(
+      {
+        name: "AES-GCM",
+        iv,
+        additionalData: ROUTE_HINT_AAD,
+      },
+      key,
+      combinedCtAndTag,
+    );
+  } catch {
+    throw new E2eeTransportError("DECRYPTION_FAILED", "Route hint authentication failed");
+  }
+
+  let text: string;
+  try {
+    text = TEXT_DECODER.decode(new Uint8Array(decrypted));
+  } catch {
+    throw new E2eeTransportError(
+      "INVALID_INPUT",
+      "Decrypted route hint payload is not valid UTF-8",
+    );
+  }
+
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new E2eeTransportError("INVALID_INPUT", "Decrypted route hint payload is not valid JSON");
+  }
+}
+
+function isPlainRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseServerHelloFrame(value: unknown): E2eeServerHelloFrame | null {
+  if (!isPlainRecord(value) || value["t"] !== "e2ee.serverHello") {
+    return null;
+  }
+  const protocol = value["protocol"];
+  const hostId = value["hostId"];
+  const serverNonce = value["serverNonce"];
+  const serverEphPubKey = value["serverEphPubKey"];
+  const hostPubKey = value["hostPubKey"];
+  const signature = value["signature"];
+  if (
+    protocol !== E2EE_PROTOCOL_ID ||
+    typeof hostId !== "string" ||
+    typeof serverNonce !== "string" ||
+    typeof serverEphPubKey !== "string" ||
+    typeof hostPubKey !== "string" ||
+    typeof signature !== "string"
+  ) {
+    return null;
+  }
+  return {
+    t: "e2ee.serverHello",
+    protocol: E2EE_PROTOCOL_ID,
+    hostId,
+    serverNonce,
+    serverEphPubKey,
+    hostPubKey,
+    signature,
+  };
+}
+
+function parseBoxFrame(value: unknown): E2eeBoxFrame | null {
+  if (!isPlainRecord(value) || value["t"] !== "e2ee.box") {
+    return null;
+  }
+  const seq = value["seq"];
+  const iv = value["iv"];
+  const ct = value["ct"];
+  if (typeof seq !== "number" || typeof iv !== "string" || typeof ct !== "string") {
+    return null;
+  }
+  return { t: "e2ee.box", seq, iv, ct };
+}
+
+function parseServerAuthOkPayload(value: unknown): E2eeServerAuthOkPayload | null {
+  if (!isPlainRecord(value) || value["t"] !== "e2ee.auth.ok") {
+    return null;
+  }
+  const hostId = value["hostId"];
+  const hostName = value["hostName"];
+  const deviceId = value["deviceId"];
+  const deviceName = value["deviceName"];
+  const scope = value["scope"];
+  const publicKeyFingerprint = value["publicKeyFingerprint"];
+  const routeHintKeyHex = value["routeHintKeyHex"];
+  const routes = value["routes"];
+  if (
+    typeof hostId !== "string" ||
+    typeof hostName !== "string" ||
+    typeof deviceId !== "string" ||
+    typeof deviceName !== "string" ||
+    (scope !== "supervisor" && scope !== "full") ||
+    typeof publicKeyFingerprint !== "string" ||
+    (routeHintKeyHex !== undefined && typeof routeHintKeyHex !== "string") ||
+    !Array.isArray(routes)
+  ) {
+    return null;
+  }
+  return value as unknown as E2eeServerAuthOkPayload;
+}
+
+function createCloseEvent(code: number, reason: string, wasClean: boolean): CloseEvent {
+  if (typeof CloseEvent === "function") {
+    return new CloseEvent("close", { code, reason, wasClean });
+  }
+  return { code, reason, wasClean } as unknown as CloseEvent;
+}
+
+function createMessageEvent(data: string): MessageEvent {
+  if (typeof MessageEvent === "function") {
+    return new MessageEvent("message", { data });
+  }
+  return { data } as unknown as MessageEvent;
+}
+
+function createBasicEvent(type: string): Event {
+  if (typeof Event === "function") {
+    return new Event(type);
+  }
+  return { type } as unknown as Event;
+}
+
+/**
+ * Creates a `WebSocketLike` factory implementing the `ap-e2ee-v1` E2EE handshake and
+ * frame encryption/decryption transparently for `@anyprojects/web`'s `WorkspaceWsClient`.
+ */
+export function createE2eeSocketFactory(
+  options: E2eeSocketFactoryOptions,
+): (url: string) => WebSocketLike {
+  const createRawSocket =
+    options.createRawSocket ?? ((url: string) => new WebSocket(url) as unknown as WebSocketLike);
+  const handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+
+  return (requestedUrl: string): WebSocketLike => {
+    const target = options.getSessionTarget(requestedUrl);
+    if (!target) {
+      return createNoTargetClosedSocket();
+    }
+
+    const connectUrl = target.wsUrlOverride ?? requestedUrl;
+    const raw = createRawSocket(connectUrl);
+
+    let readyState = WS_CONNECTING;
+    let handshakePhase: "hello" | "auth" | "established" | "closed" = "hello";
+    let clientNonceBytes: Uint8Array<ArrayBuffer> | null = null;
+    let clientNonceBase64Url = "";
+    let clientEphPair: CryptoKeyPair | null = null;
+    let clientEphPubBase64Url = "";
+    let channel: E2eeWebCryptoBoxChannel | null = null;
+    const handshakeAbort = new AbortController();
+    let timeoutSignal: AbortSignal | null = null;
+    let pendingMessageChain: Promise<void> = Promise.resolve();
+
+    const onHandshakeTimeout = (): void => {
+      if (handshakeAbort.signal.aborted) {
+        return;
+      }
+      if (handshakePhase !== "established" && handshakePhase !== "closed") {
+        failHandshake(
+          new E2eeTransportError("HANDSHAKE_TIMEOUT", "E2EE handshake timed out"),
+          WS_CLOSE_POLICY_VIOLATION,
+        );
+      }
+    };
+
+    const clearHandshakeTimer = (): void => {
+      handshakeAbort.abort();
+      if (timeoutSignal) {
+        timeoutSignal.removeEventListener("abort", onHandshakeTimeout);
+        timeoutSignal = null;
+      }
+    };
+
+    const failHandshake = (err: Error, closeCode = WS_CLOSE_POLICY_VIOLATION): void => {
+      if (handshakePhase === "closed") {
+        return;
+      }
+      handshakePhase = "closed";
+      readyState = WS_CLOSED;
+      clearHandshakeTimer();
+      options.onHandshakeError?.(err, target);
+      try {
+        raw.close(closeCode, err.message.slice(0, 120));
+      } catch {
+        // ignore close errors on raw socket
+      }
+      wrapper.onerror?.(createBasicEvent("error"));
+      wrapper.onclose?.(createCloseEvent(closeCode, err.message, false));
+    };
+
+    const wrapper: WebSocketLike = {
+      get readyState() {
+        return readyState;
+      },
+      onopen: null,
+      onclose: null,
+      onerror: null,
+      onmessage: null,
+      send(data: string) {
+        if (readyState !== WS_OPEN || handshakePhase !== "established" || !channel) {
+          return;
+        }
+        const activeChannel = channel;
+        void activeChannel
+          .sealText(data)
+          .then((box) => {
+            if (handshakePhase !== "established" || readyState !== WS_OPEN) {
+              return;
+            }
+            raw.send(JSON.stringify(box));
+          })
+          .catch((err: unknown) => {
+            failHandshake(
+              err instanceof Error ? err : new Error(String(err)),
+              WS_CLOSE_POLICY_VIOLATION,
+            );
+          });
+      },
+      close(code?: number, reason?: string) {
+        if (readyState === WS_CLOSED || readyState === WS_CLOSING) {
+          return;
+        }
+        clearHandshakeTimer();
+        handshakePhase = "closed";
+        readyState = WS_CLOSING;
+        try {
+          raw.close(code, reason);
+        } catch {
+          readyState = WS_CLOSED;
+        }
+      },
+    };
+
+    if (handshakeTimeoutMs > 0 && typeof AbortSignal.timeout === "function") {
+      timeoutSignal = AbortSignal.timeout(handshakeTimeoutMs);
+      timeoutSignal.addEventListener("abort", onHandshakeTimeout, { once: true });
+    }
+
+    raw.onopen = () => {
+      if (handshakePhase !== "hello") {
+        return;
+      }
+      void (async () => {
+        const subtle = getSubtle();
+        clientNonceBytes = globalThis.crypto.getRandomValues(new Uint8Array(NONCE_BYTES));
+        clientNonceBase64Url = encodeBase64Url(clientNonceBytes);
+        clientEphPair = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, [
+          "deriveBits",
+        ]);
+        const rawEphPub = new Uint8Array(await subtle.exportKey("raw", clientEphPair.publicKey));
+        clientEphPubBase64Url = encodeBase64Url(rawEphPub);
+
+        if (handshakePhase !== "hello") {
+          return;
+        }
+        const hello: E2eeClientHelloFrame = {
+          t: "e2ee.clientHello",
+          protocol: E2EE_PROTOCOL_ID,
+          clientNonce: clientNonceBase64Url,
+          clientEphPubKey: clientEphPubBase64Url,
+        };
+        raw.send(JSON.stringify(hello));
+      })().catch((err: unknown) => {
+        failHandshake(
+          err instanceof Error ? err : new Error(String(err)),
+          WS_CLOSE_POLICY_VIOLATION,
+        );
+      });
+    };
+
+    const handleRawMessage = async (rawData: unknown): Promise<void> => {
+      if (handshakePhase === "closed") {
+        return;
+      }
+      if (typeof rawData !== "string") {
+        throw new E2eeTransportError("HANDSHAKE_FAILED", "Expected UTF-8 JSON WebSocket frame");
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawData);
+      } catch {
+        throw new E2eeTransportError("HANDSHAKE_FAILED", "Received malformed JSON frame");
+      }
+
+      if (handshakePhase === "hello") {
+        const serverHello = parseServerHelloFrame(parsed);
+        if (!serverHello) {
+          throw new E2eeTransportError(
+            "HANDSHAKE_FAILED",
+            "Expected e2ee.serverHello frame during handshake",
+          );
+        }
+        if (serverHello.hostId !== target.hostId) {
+          throw new E2eeTransportError(
+            "HOST_ID_MISMATCH",
+            `Expected hostId ${target.hostId}, got ${serverHello.hostId}`,
+          );
+        }
+        if (!constantTimeEqualStrings(serverHello.hostPubKey, target.pinnedHostPubKey)) {
+          throw new E2eeTransportError(
+            "HOST_KEY_MISMATCH",
+            "Server public key does not match pinned host identity",
+          );
+        }
+        if (!clientNonceBytes || !clientEphPair) {
+          throw new E2eeTransportError(
+            "HANDSHAKE_FAILED",
+            "Received serverHello before clientHello initialized",
+          );
+        }
+
+        const transcript = encodeHandshakeTranscript({
+          protocol: serverHello.protocol,
+          clientNonce: clientNonceBytes,
+          serverNonce: serverHello.serverNonce,
+          clientEphPubKey: clientEphPubBase64Url,
+          serverEphPubKey: serverHello.serverEphPubKey,
+        });
+
+        const validSig = await verifyHostTranscriptSignature({
+          hostPubKeyBase64Url: target.pinnedHostPubKey,
+          transcript,
+          signatureBase64Url: serverHello.signature,
+        });
+        if (!validSig) {
+          throw new E2eeTransportError("SIGNATURE_INVALID", "Host handshake signature invalid");
+        }
+
+        const subtle = getSubtle();
+        const serverEphRaw = normalizePeerEcdhRawKey(serverHello.serverEphPubKey);
+        const serverEphKey = await subtle.importKey(
+          "raw",
+          serverEphRaw,
+          { name: "ECDH", namedCurve: "P-256" },
+          false,
+          [],
+        );
+        const sharedSecret = new Uint8Array(
+          await subtle.deriveBits(
+            { name: "ECDH", public: serverEphKey },
+            clientEphPair.privateKey,
+            256,
+          ),
+        );
+        const keys = await deriveE2eeSessionKeys(sharedSecret, transcript);
+        channel = new E2eeWebCryptoBoxChannel({
+          sendKey: keys.c2sKey,
+          recvKey: keys.s2cKey,
+          requireExactSeq: true,
+        });
+
+        let authPayload: E2eePairAuthPayload | E2eeResumeAuthPayload;
+        if (target.auth.kind === "pair") {
+          authPayload = {
+            t: "e2ee.auth.pair",
+            ticketId: target.auth.ticketId,
+            ticketSecret: target.auth.ticketSecret,
+            deviceName: target.auth.deviceName,
+            devicePubKey: target.auth.devicePubKey,
+            ...(target.auth.platform !== undefined ? { platform: target.auth.platform } : {}),
+          };
+        } else {
+          const deviceSignature = await signTranscriptWithDeviceKey(
+            target.auth.devicePrivateKey,
+            transcript,
+          );
+          authPayload = {
+            t: "e2ee.auth.resume",
+            deviceId: target.auth.deviceId,
+            hostId: target.hostId,
+            clientNonce: clientNonceBase64Url,
+            serverNonce: serverHello.serverNonce,
+            signature: deviceSignature,
+          };
+        }
+
+        const authBox = await channel.sealText(JSON.stringify(authPayload));
+        if (handshakePhase !== "hello") {
+          return;
+        }
+        handshakePhase = "auth";
+        raw.send(JSON.stringify(authBox));
+        return;
+      }
+
+      const box = parseBoxFrame(parsed);
+      if (!box || !channel) {
+        throw new E2eeTransportError("HANDSHAKE_FAILED", "Expected encrypted e2ee.box frame");
+      }
+
+      const plaintext = await channel.openText(box);
+      if (handshakePhase === "auth") {
+        let authOkUnknown: unknown;
+        try {
+          authOkUnknown = JSON.parse(plaintext);
+        } catch {
+          throw new E2eeTransportError("HANDSHAKE_FAILED", "Auth response is not valid JSON");
+        }
+        const authOk = parseServerAuthOkPayload(authOkUnknown);
+        if (!authOk || authOk.hostId !== target.hostId) {
+          throw new E2eeTransportError("HANDSHAKE_FAILED", "Expected e2ee.auth.ok payload");
+        }
+        clearHandshakeTimer();
+        handshakePhase = "established";
+        readyState = WS_OPEN;
+        options.onAuthOk?.(authOk, target);
+        options.onSocketReady?.(
+          (msg) => wrapper.send(msg),
+          () => {
+            if (handshakePhase !== "closed") {
+              try {
+                raw.close(4000, "route-changed");
+              } catch {
+                // ignore
+              }
+            }
+          },
+          target,
+        );
+        wrapper.onopen?.(createBasicEvent("open"));
+        return;
+      }
+
+      if (handshakePhase === "established") {
+        options.onDecryptedMessage?.(plaintext, target);
+        wrapper.onmessage?.(createMessageEvent(plaintext));
+      }
+    };
+
+    raw.onmessage = (ev: MessageEvent) => {
+      pendingMessageChain = pendingMessageChain
+        .then(() => handleRawMessage(ev.data))
+        .catch((err: unknown) => {
+          failHandshake(
+            err instanceof Error ? err : new Error(String(err)),
+            WS_CLOSE_POLICY_VIOLATION,
+          );
+        });
+    };
+
+    raw.onerror = () => {
+      if (handshakePhase === "closed") {
+        return;
+      }
+      wrapper.onerror?.(createBasicEvent("error"));
+    };
+
+    raw.onclose = (ev?: CloseEvent) => {
+      if (handshakePhase === "closed") {
+        readyState = WS_CLOSED;
+        return;
+      }
+      clearHandshakeTimer();
+      const wasEstablished = handshakePhase === "established";
+      handshakePhase = "closed";
+      readyState = WS_CLOSED;
+      if (wasEstablished) {
+        options.onSocketClosed?.(target);
+      }
+      const code = ev?.code ?? 1006;
+      const reason = ev?.reason ?? "";
+      if (code === WS_CLOSE_REMOTE_REVOKED) {
+        options.onRemoteRevoked?.(target.hostId, reason);
+      }
+      wrapper.onclose?.(ev ?? createCloseEvent(code, reason, false));
+    };
+
+    return wrapper;
+  };
+}
+
+function createNoTargetClosedSocket(): WebSocketLike {
+  let readyState = WS_CONNECTING;
+  const socket: WebSocketLike = {
+    get readyState() {
+      return readyState;
+    },
+    onopen: null,
+    onclose: null,
+    onerror: null,
+    onmessage: null,
+    send() {},
+    close() {
+      readyState = WS_CLOSED;
+    },
+  };
+  queueMicrotask(() => {
+    if (readyState === WS_CLOSED) {
+      return;
+    }
+    readyState = WS_CLOSED;
+    socket.onclose?.(createCloseEvent(4401, "No paired host selected", false));
+  });
+  return socket;
+}
