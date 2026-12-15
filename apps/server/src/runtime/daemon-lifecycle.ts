@@ -246,6 +246,8 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
           kind,
           projectId: event.projectId,
           threadId: permission.threadId,
+          permissionId: permission.id,
+          ...(permission.trustLevel !== undefined ? { trustLevel: permission.trustLevel } : {}),
           repoId: event.repoId ?? state.threads[permission.threadId]?.repoId ?? null,
           title:
             kind === "untrusted_approval"
@@ -294,6 +296,33 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
           repoId: thread?.repoId ?? null,
           title: `Conflict detected: ${workerNotificationTarget(state, event.payload.threadId, this.options.commandQueue)}`,
           body: `${event.payload.conflicts.length} overlapping worker change(s) detected`,
+        });
+        return;
+      }
+      case "FailoverSuggested": {
+        const { suggestion } = event.payload;
+        const thread = state.threads[suggestion.threadId];
+        this.options.notifications.publish({
+          kind: "quota_failover",
+          projectId: event.projectId,
+          threadId: suggestion.threadId,
+          suggestionId: suggestion.id,
+          ...(suggestion.trustLevel !== undefined ? { trustLevel: suggestion.trustLevel } : {}),
+          repoId: thread?.repoId ?? null,
+          title: `Failover suggested (${suggestion.failedEngine} -> ${suggestion.suggestedEngine ?? "auto"})`,
+          body: truncate(suggestion.reason),
+        });
+        return;
+      }
+      case "ReminderTriggered": {
+        const thread = state.threads[event.payload.threadId];
+        this.options.notifications.publish({
+          kind: "reminder_triggered",
+          projectId: event.projectId,
+          threadId: event.payload.threadId,
+          repoId: thread?.repoId ?? null,
+          title: `Reminder: ${workerNotificationTarget(state, event.payload.threadId, this.options.commandQueue)}`,
+          body: truncate(event.payload.note ?? "Scheduled reminder triggered"),
         });
         return;
       }

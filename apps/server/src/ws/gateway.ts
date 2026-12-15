@@ -8,6 +8,7 @@ import {
   CHAT_SCOPE,
   type ClientCommandPayload,
   type ClientFrame,
+  type CompanionTransportStatus,
   type DaemonStatusSnapshot,
   type EngineId,
   type IssuedDeviceToken,
@@ -16,6 +17,7 @@ import {
   isSystemClientCommand,
   LOCAL_AUTH_CONTEXT,
   MAX_INITIAL_REPOSITORIES,
+  type MobilePairingTicketQrPayload,
   type ModelCatalog,
   type PairedDeviceRecord,
   type Project,
@@ -193,6 +195,7 @@ function sliceLiveEntry(entry: LiveStreamEntry, start: number, end: number): str
 interface ClientSubscriptionState {
   readonly ws: WebSocket;
   readonly authContext: RemoteAuthContext;
+  foreground: boolean;
   preview: ArenaPreviewSession | null;
   subscribed: boolean;
   projectId: string;
@@ -239,6 +242,8 @@ export type DiscardArenaHandler = (
 export interface SystemCommandOutcome {
   /** Present for `IssueDeviceToken`: delivered ONLY to the issuing client before its ack. */
   readonly issued?: IssuedDeviceToken;
+  /** Present for `IssueMobilePairingTicket`: delivered ONLY to the issuing client before its ack. */
+  readonly pairingTicket?: MobilePairingTicketQrPayload;
 }
 
 export type SystemCommandHandler = (
@@ -259,6 +264,7 @@ export type CommandAdmissionGuard = (payload: ClientCommandPayload) => void;
 export interface SnapshotExtras {
   readonly pairedDevices?: Readonly<Record<string, PairedDeviceRecord>>;
   readonly tailscaleStatus?: TailscaleStatus | null;
+  readonly companionStatus?: CompanionTransportStatus | null;
   readonly daemonStatus?: DaemonStatusSnapshot | null;
 }
 
@@ -351,6 +357,12 @@ function isClientFrame(value: unknown): value is ClientFrame {
   }
   if (obj.t === "requestDiff") {
     return obj.requestId === undefined || typeof obj.requestId === "string";
+  }
+  if (obj.t === "clientPresence") {
+    return (
+      "foreground" in value &&
+      typeof (value as { readonly foreground?: unknown }).foreground === "boolean"
+    );
   }
   if (obj.t === "command") {
     return typeof obj.commandId === "string";
@@ -503,12 +515,15 @@ export class WsGateway {
     this.snapshotExtrasProvider = provider;
   }
 
-  /** Broadcasts a daemon-wide `{ t: "system" }` frame (device events go to local clients only). */
+  /** Broadcasts a daemon-wide `{ t: "system" }` frame (device & host transport events are local-only). */
   broadcastSystemEvent(event: SystemEvent): void {
     if (this.clients.size === 0) {
       return;
     }
-    const localOnly = event.type === "DeviceTokenIssued" || event.type === "DeviceTokenRevoked";
+    const localOnly =
+      event.type === "DeviceTokenIssued" ||
+      event.type === "DeviceTokenRevoked" ||
+      event.type === "CompanionTransportStatusUpdated";
     let serialized: string | null = null;
     for (const client of Array.from(this.clients.values())) {
       if (localOnly && client.authContext.mode !== "local") {
@@ -548,6 +563,42 @@ export class WsGateway {
   /** Auth contexts of currently connected clients (diagnostics/tests). */
   listClientAuthContexts(): RemoteAuthContext[] {
     return Array.from(this.clients.values(), (client) => client.authContext);
+  }
+
+  /** True when at least one active connection for `deviceId` reported `clientPresence.foreground: true`. */
+  isDeviceForeground(deviceId: string): boolean {
+    for (const client of this.clients.values()) {
+      if (
+        client.authContext.mode === "remote" &&
+        client.authContext.deviceId === deviceId &&
+        client.ws.readyState === WebSocket.OPEN &&
+        client.foreground
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Attaches a pre-authenticated external socket (e.g. `E2eeCompanionGateway` virtual socket)
+   * so snapshot caching, delta replay, pull-conflation, and revocation work identically.
+   */
+  attachExternalAuthenticatedClient(ws: WebSocket, authContext: RemoteAuthContext): () => void {
+    if (this.closed) {
+      try {
+        ws.close(1001, "server shutting down");
+      } catch {
+        ws.terminate();
+      }
+      return () => undefined;
+    }
+    const client = this.registerClientSocket(ws, authContext);
+    return () => {
+      if (this.clients.get(ws) === client) {
+        this.removeClient(client);
+      }
+    };
   }
 
   /** Returns a point-in-time map of active streaming message texts for synchronous snapshot merging. */
@@ -713,29 +764,8 @@ export class WsGateway {
         ws.close(WS_CLOSE_REMOTE_AUTH_REQUIRED, WS_CLOSE_REMOTE_AUTH_REQUIRED_REASON);
         return;
       }
-      const client: ClientSubscriptionState = {
-        ws,
-        authContext: auth.context,
-        preview: null,
-        subscribed: false,
-        projectId: "",
-        liveThreads: new Set(),
-        sentOff: new Map(),
-        lastSentSeq: 0,
-      };
-      this.clients.set(ws, client);
-
-      ws.on("message", (raw) => {
-        this.handleClientRawMessage(client, raw);
-      });
-
-      ws.on("close", () => {
-        this.removeClient(client);
-      });
-
-      ws.on("error", () => {
-        this.removeClient(client);
-      });
+      const client = this.registerClientSocket(ws, auth.context);
+      void client;
     });
 
     await new Promise<void>((resolve, reject) => {
@@ -748,18 +778,56 @@ export class WsGateway {
       });
     });
 
-    if (this.authSweepTimer === null) {
-      this.authSweepTimer = setInterval(() => {
-        for (const client of this.clients.values()) {
-          if (client.authContext.mode === "remote") {
-            this.isClientStillAuthorized(client);
-          }
-        }
-      }, this.authSweepIntervalMs);
-      this.authSweepTimer.unref();
-    }
+    this.ensureAuthSweepTimer();
 
     return { host: this.host, port: this.port, wsUrl: this.wsUrl };
+  }
+
+  private ensureAuthSweepTimer(): void {
+    if (this.authSweepTimer !== null) {
+      return;
+    }
+    this.authSweepTimer = setInterval(() => {
+      for (const client of this.clients.values()) {
+        if (client.authContext.mode === "remote") {
+          this.isClientStillAuthorized(client);
+        }
+      }
+    }, this.authSweepIntervalMs);
+    this.authSweepTimer.unref();
+  }
+
+  private registerClientSocket(
+    ws: WebSocket,
+    authContext: RemoteAuthContext,
+  ): ClientSubscriptionState {
+    this.ensureAuthSweepTimer();
+    const client: ClientSubscriptionState = {
+      ws,
+      authContext,
+      foreground: false,
+      preview: null,
+      subscribed: false,
+      projectId: "",
+      liveThreads: new Set(),
+      sentOff: new Map(),
+      lastSentSeq: 0,
+    };
+    this.clients.set(ws, client);
+
+    ws.on("message", (raw) => {
+      this.handleClientRawMessage(client, raw);
+    });
+
+    ws.on("close", () => {
+      this.removeClient(client);
+    });
+
+    ws.on("error", () => {
+      this.removeClient(client);
+    });
+
+    return client;
   }
 
   async close(): Promise<void> {
@@ -1464,6 +1532,9 @@ export class WsGateway {
       case "requestDiff":
         void this.handleRequestDiff(client, parsed.threadId, parsed.requestId);
         break;
+      case "clientPresence":
+        client.foreground = parsed.foreground;
+        break;
       case "command":
         void this.handleClientCommand(client, parsed.commandId, parsed.payload);
         break;
@@ -1913,6 +1984,14 @@ export class WsGateway {
       // The raw token goes ONLY to the issuing client, strictly before its ack.
       this.sendFrame(client.ws, { t: "device.tokenIssued", commandId, issued: outcome.issued });
     }
+    if (outcome.pairingTicket) {
+      // The one-time pairing secret goes ONLY to the issuing local client, strictly before its ack.
+      this.sendFrame(client.ws, {
+        t: "mobile.pairingTicketIssued",
+        commandId,
+        qrPayload: outcome.pairingTicket,
+      });
+    }
     this.sendFrame(client.ws, {
       t: "command.ack",
       commandId,
@@ -2022,11 +2101,14 @@ export class WsGateway {
             localChatsPath: this.localChatsPath,
           }
         : {}),
-      // Paired device management is local-only; remote clients never see other devices.
+      // Paired device & companion transport management is local-only; remote clients never see them.
       ...(isLocal && extras.pairedDevices !== undefined
         ? { pairedDevices: extras.pairedDevices }
         : {}),
       ...(extras.tailscaleStatus !== undefined ? { tailscaleStatus: extras.tailscaleStatus } : {}),
+      ...(isLocal && extras.companionStatus !== undefined
+        ? { companionStatus: extras.companionStatus }
+        : {}),
       ...(extras.daemonStatus !== undefined ? { daemonStatus: extras.daemonStatus } : {}),
       authContext,
     };

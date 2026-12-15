@@ -127,14 +127,27 @@ export function extractRequestToken(req: Pick<IncomingMessage, "headers" | "url"
   return null;
 }
 
+function extractClientQueryParam(req: Pick<IncomingMessage, "url">): string | null {
+  const rawUrl = req.url;
+  if (!rawUrl?.includes("?")) {
+    return null;
+  }
+  try {
+    const url = new URL(rawUrl, "http://localhost");
+    return url.searchParams.get("client");
+  } catch {
+    return null;
+  }
+}
+
 export type ConnectionClassification =
   | { readonly kind: "local" }
   | { readonly kind: "remote"; readonly token: string | null; readonly reason: string };
 
 /**
  * Local ONLY when the TCP peer is loopback AND no proxy/Tailscale headers are present AND the
- * `Host` header (when present) names a loopback host AND the client did not opt into token auth.
- * Everything else (Tailscale serve, LAN, `*.ts.net` Host) is remote and requires a device token.
+ * `Host` header (when present) names a loopback host AND the client did not opt into token/mobile
+ * auth. Everything else (Tailscale serve, LAN, `*.ts.net` Host, `?client=mobile`) is remote.
  */
 export function classifyConnection(
   req: Pick<IncomingMessage, "headers" | "url"> & {
@@ -142,6 +155,9 @@ export function classifyConnection(
   },
 ): ConnectionClassification {
   const token = extractRequestToken(req);
+  if (extractClientQueryParam(req) === "mobile") {
+    return { kind: "remote", token, reason: "mobile client requested" };
+  }
   if (!isLoopbackAddress(req.socket.remoteAddress)) {
     return { kind: "remote", token, reason: "non-loopback peer" };
   }

@@ -308,17 +308,46 @@ CREATE TABLE IF NOT EXISTS subscription_trigger_dedupe (
   PRIMARY KEY (subscription_id, dedupe_key)
 );
 
--- Phase 5: paired remote devices. Only SHA-256 hashes of device tokens are stored.
+-- Phase 5 & 6: paired remote devices (token hashes and/or P-256 E2EE public keys).
 CREATE TABLE IF NOT EXISTS device_tokens (
   id TEXT PRIMARY KEY,
   device_name TEXT NOT NULL,
   scope TEXT NOT NULL CHECK (scope IN ('supervisor', 'full')),
   token_hash TEXT NOT NULL UNIQUE,
   token_prefix TEXT NOT NULL,
+  auth_method TEXT NOT NULL DEFAULT 'token' CHECK (auth_method IN ('token', 'e2ee_key')),
+  public_key_spki TEXT,
+  public_key_fingerprint TEXT,
+  route_hint_key_hex TEXT,
   created_at INTEGER NOT NULL,
   expires_at INTEGER,
   last_used_at INTEGER,
   revoked_at INTEGER
+);
+
+-- Phase 6: per-device push notification subscriptions (deleted on revoke or relay 410).
+CREATE TABLE IF NOT EXISTS device_push_subscriptions (
+  device_id TEXT NOT NULL REFERENCES device_tokens(id) ON DELETE CASCADE,
+  platform TEXT NOT NULL CHECK (platform IN ('ios', 'android')),
+  push_token TEXT NOT NULL,
+  privacy_mode TEXT NOT NULL DEFAULT 'summary' CHECK (privacy_mode IN ('summary', 'redacted')),
+  filter_json TEXT NOT NULL,
+  app_version TEXT,
+  relay_url TEXT,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (device_id, push_token)
+);
+CREATE INDEX IF NOT EXISTS idx_push_subs_device ON device_push_subscriptions(device_id);
+
+-- Phase 6: companion transport & sleep-prevention configuration (all transports default OFF).
+CREATE TABLE IF NOT EXISTS companion_settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  lan_enabled INTEGER NOT NULL DEFAULT 0,
+  tailscale_enabled INTEGER NOT NULL DEFAULT 0,
+  cloudflared_enabled INTEGER NOT NULL DEFAULT 0,
+  cloudflared_mode_json TEXT NOT NULL DEFAULT '{"kind":"quick"}',
+  sleep_policy TEXT NOT NULL DEFAULT 'ac_only' CHECK (sleep_policy IN ('ac_only', 'always', 'off')),
+  updated_at INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS processes (

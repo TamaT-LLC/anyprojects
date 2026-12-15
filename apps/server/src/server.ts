@@ -48,12 +48,20 @@ import {
   buildSubscriptionRunnerCallbacks,
   wirePhase5GatewayAndLifecycle,
 } from "./phase5-wiring.js";
+import { CloudflaredService } from "./remote/cloudflared.js";
+import { CompanionTransportManager } from "./remote/companion-manager.js";
+import { type HostIdentity, loadOrCreateHostIdentity } from "./remote/e2ee-crypto.js";
+import { E2eeCompanionGateway } from "./remote/e2ee-gateway.js";
+import { MdnsAdvertiser } from "./remote/mdns.js";
 import { DevicePairingService } from "./remote/pairing.js";
+import { type PushFetchFn, PushNotificationDispatcher } from "./remote/push-dispatcher.js";
 import { TailscaleService } from "./remote/tailscale.js";
+import { CaffeinateService } from "./runtime/caffeinate.js";
 import { CommandQueue } from "./runtime/command-queue.js";
 import { ControlSocketServer, DesktopNotificationHub } from "./runtime/control-socket.js";
 import { DaemonLifecycle } from "./runtime/daemon-lifecycle.js";
 import { InboxScheduler } from "./runtime/inbox-scheduler.js";
+import type { ChildProcessSpawner } from "./runtime/managed-child.js";
 import { createModelCatalog, withSessionModels } from "./runtime/model-catalog.js";
 import { ReminderScheduler } from "./runtime/reminder-scheduler.js";
 import { SessionManager } from "./runtime/session-manager.js";
@@ -222,6 +230,17 @@ export interface StartServerOptions {
   readonly version?: string;
   /** Phase 5 test hook: invoked once `DaemonLifecycle` is created during startup. */
   readonly onDaemonLifecycleReady?: (lifecycle: DaemonLifecycle) => void;
+  /** Phase 6: display name for host identity in QR pairing / mobile UI. */
+  readonly hostName?: string;
+  /** Phase 6: LAN port for `E2eeCompanionGateway` (default 43121; 0 for ephemeral in tests). */
+  readonly e2eeLanPort?: number;
+  /** Phase 6: injectable spawners and push fetch for deterministic tests. */
+  readonly cloudflaredSpawner?: ChildProcessSpawner;
+  readonly mdnsSpawner?: ChildProcessSpawner;
+  readonly caffeinateSpawner?: ChildProcessSpawner;
+  readonly enableCaffeinate?: boolean;
+  readonly pushRelayUrl?: string;
+  readonly pushFetch?: PushFetchFn;
 }
 
 export interface AnyProjectsServerHandle {
@@ -247,6 +266,13 @@ export interface AnyProjectsServerHandle {
   readonly sessionManager: SessionManager;
   readonly devicePairing: DevicePairingService;
   readonly tailscale: TailscaleService;
+  readonly hostIdentity: HostIdentity;
+  readonly e2eeGateway: E2eeCompanionGateway;
+  readonly cloudflared: CloudflaredService;
+  readonly mdns: MdnsAdvertiser;
+  readonly caffeinate: CaffeinateService;
+  readonly companionManager: CompanionTransportManager;
+  readonly pushDispatcher: PushNotificationDispatcher;
   readonly notificationHub: DesktopNotificationHub;
   readonly daemonLifecycle: DaemonLifecycle;
   readonly controlSocketServer: ControlSocketServer;
@@ -352,6 +378,13 @@ export async function startAnyProjectsServer(
     sessionManager: SessionManager | null;
     devicePairing: DevicePairingService | null;
     tailscale: TailscaleService | null;
+    hostIdentity: HostIdentity | null;
+    e2eeGateway: E2eeCompanionGateway | null;
+    cloudflared: CloudflaredService | null;
+    mdns: MdnsAdvertiser | null;
+    caffeinate: CaffeinateService | null;
+    companionManager: CompanionTransportManager | null;
+    pushDispatcher: PushNotificationDispatcher | null;
     notificationHub: DesktopNotificationHub | null;
     daemonLifecycle: DaemonLifecycle | null;
     controlSocketServer: ControlSocketServer | null;
@@ -367,6 +400,13 @@ export async function startAnyProjectsServer(
     sessionManager: null,
     devicePairing: null,
     tailscale: null,
+    hostIdentity: null,
+    e2eeGateway: null,
+    cloudflared: null,
+    mdns: null,
+    caffeinate: null,
+    companionManager: null,
+    pushDispatcher: null,
     notificationHub: null,
     daemonLifecycle: null,
     controlSocketServer: null,
@@ -473,7 +513,88 @@ export async function startAnyProjectsServer(
         const tailscale = new TailscaleService(
           options.tailscaleRunner !== undefined ? { runner: options.tailscaleRunner } : {},
         );
+        const hostIdentity = await loadOrCreateHostIdentity(dataDir);
+        const cloudflared = new CloudflaredService({
+          ...(options.cloudflaredSpawner !== undefined
+            ? { spawner: options.cloudflaredSpawner }
+            : {}),
+        });
+        const mdns = new MdnsAdvertiser({
+          ...(options.mdnsSpawner !== undefined ? { spawner: options.mdnsSpawner } : {}),
+        });
+        const caffeinateEnabled =
+          options.enableCaffeinate ?? options.caffeinateSpawner !== undefined;
+        const caffeinate = new CaffeinateService({
+          platform: caffeinateEnabled ? process.platform : "linux",
+          ...(options.caffeinateSpawner !== undefined
+            ? { spawner: options.caffeinateSpawner }
+            : {}),
+        });
+
+        let companionManagerRef: CompanionTransportManager | null = null;
+        const e2eeGateway = new E2eeCompanionGateway({
+          hostIdentity,
+          getHostName: () => companionManagerRef?.getHostName() ?? "AnyProjects Mac",
+          getActiveRoutes: () => companionManagerRef?.getActiveRoutes() ?? [],
+          devicePairing,
+          attachClient: (ws, authContext) =>
+            wsGateway.attachExternalAuthenticatedClient(ws, authContext),
+          onDevicePaired: (device) => {
+            wsGateway.broadcastSystemEvent({
+              type: "DeviceTokenIssued",
+              device,
+              at: Date.now(),
+            });
+          },
+          ...(options.e2eeLanPort !== undefined ? { defaultLanPort: options.e2eeLanPort } : {}),
+        });
+
         const notificationHub = new DesktopNotificationHub();
+        const companionManager = new CompanionTransportManager({
+          mainDb,
+          hostIdentity,
+          ...(options.hostName !== undefined ? { hostName: options.hostName } : {}),
+          e2eeGateway,
+          cloudflared,
+          mdns,
+          tailscale,
+          caffeinate,
+          getCachedTailscaleStatus: () => cachedTailscaleStatus,
+          setCachedTailscaleStatus: (status) => {
+            cachedTailscaleStatus = status;
+          },
+          getActiveTurnCount: () => commandQueue.getActiveTurnCount(),
+          ...(options.e2eeLanPort !== undefined ? { lanPort: options.e2eeLanPort } : {}),
+          onStatusUpdated: (status) => {
+            wsGateway.broadcastSystemEvent({
+              type: "CompanionTransportStatusUpdated",
+              status,
+              at: Date.now(),
+            });
+          },
+          onRoutesUpdated: (routes) => {
+            wsGateway.broadcastSystemEvent({
+              type: "CompanionRoutesUpdated",
+              hostId: hostIdentity.hostId,
+              routes,
+              at: Date.now(),
+            });
+          },
+        });
+        companionManagerRef = companionManager;
+
+        const pushDispatcher = new PushNotificationDispatcher({
+          hostId: hostIdentity.hostId,
+          notificationHub,
+          listActiveSubscriptions: (nowMs) => mainDb.listActivePushSubscriptions(nowMs),
+          deleteSubscription: (deviceId, pushToken) => {
+            mainDb.deletePushSubscription(deviceId, pushToken);
+          },
+          isDeviceForeground: (deviceId) => wsGateway.isDeviceForeground(deviceId),
+          getActiveRoutes: () => companionManager.getActiveRoutes(),
+          ...(options.pushRelayUrl !== undefined ? { relayUrl: options.pushRelayUrl } : {}),
+          ...(options.pushFetch !== undefined ? { fetchFn: options.pushFetch } : {}),
+        });
         const daemonLifecycle: DaemonLifecycle = new DaemonLifecycle({
           commandQueue,
           notifications: notificationHub,
@@ -641,6 +762,8 @@ export async function startAnyProjectsServer(
           setCachedTailscaleStatus: (status) => {
             cachedTailscaleStatus = status;
           },
+          hostIdentity,
+          companionManager,
         });
 
         runtimeRefs.commandQueue = commandQueue;
@@ -651,6 +774,13 @@ export async function startAnyProjectsServer(
         runtimeRefs.sessionManager = sessionManager;
         runtimeRefs.devicePairing = devicePairing;
         runtimeRefs.tailscale = tailscale;
+        runtimeRefs.hostIdentity = hostIdentity;
+        runtimeRefs.e2eeGateway = e2eeGateway;
+        runtimeRefs.cloudflared = cloudflared;
+        runtimeRefs.mdns = mdns;
+        runtimeRefs.caffeinate = caffeinate;
+        runtimeRefs.companionManager = companionManager;
+        runtimeRefs.pushDispatcher = pushDispatcher;
         runtimeRefs.notificationHub = notificationHub;
         runtimeRefs.daemonLifecycle = daemonLifecycle;
         runtimeRefs.controlSocketServer = controlSocketServer;
@@ -658,6 +788,7 @@ export async function startAnyProjectsServer(
         runtimeRefs.unwirePhase5 = unwirePhase5;
 
         await wsGateway.start();
+        await companionManager.initialize();
 
         if (udsMcpServer !== null) {
           await udsMcpServer.start();
@@ -706,6 +837,13 @@ export async function startAnyProjectsServer(
     const finalSessionManager = runtimeRefs.sessionManager;
     const finalDevicePairing = runtimeRefs.devicePairing;
     const finalTailscale = runtimeRefs.tailscale;
+    const finalHostIdentity = runtimeRefs.hostIdentity;
+    const finalE2eeGateway = runtimeRefs.e2eeGateway;
+    const finalCloudflared = runtimeRefs.cloudflared;
+    const finalMdns = runtimeRefs.mdns;
+    const finalCaffeinate = runtimeRefs.caffeinate;
+    const finalCompanionManager = runtimeRefs.companionManager;
+    const finalPushDispatcher = runtimeRefs.pushDispatcher;
     const finalNotificationHub = runtimeRefs.notificationHub;
     const finalDaemonLifecycle = runtimeRefs.daemonLifecycle;
     const finalControlSocketServer = runtimeRefs.controlSocketServer;
@@ -718,6 +856,13 @@ export async function startAnyProjectsServer(
       !finalSessionManager ||
       !finalDevicePairing ||
       !finalTailscale ||
+      !finalHostIdentity ||
+      !finalE2eeGateway ||
+      !finalCloudflared ||
+      !finalMdns ||
+      !finalCaffeinate ||
+      !finalCompanionManager ||
+      !finalPushDispatcher ||
       !finalNotificationHub ||
       !finalDaemonLifecycle ||
       !finalControlSocketServer ||
@@ -734,6 +879,8 @@ export async function startAnyProjectsServer(
       try {
         runtimeRefs.unwirePhase5?.();
         runtimeRefs.unwirePhase5 = null;
+        finalPushDispatcher.close();
+        await finalCompanionManager.close();
         await finalSubscriptionRunner.stop();
         finalReminderScheduler.close();
         finalInboxScheduler.close();
@@ -817,6 +964,13 @@ export async function startAnyProjectsServer(
       sessionManager: finalSessionManager,
       devicePairing: finalDevicePairing,
       tailscale: finalTailscale,
+      hostIdentity: finalHostIdentity,
+      e2eeGateway: finalE2eeGateway,
+      cloudflared: finalCloudflared,
+      mdns: finalMdns,
+      caffeinate: finalCaffeinate,
+      companionManager: finalCompanionManager,
+      pushDispatcher: finalPushDispatcher,
       notificationHub: finalNotificationHub,
       daemonLifecycle: finalDaemonLifecycle,
       controlSocketServer: finalControlSocketServer,
@@ -826,6 +980,8 @@ export async function startAnyProjectsServer(
     };
   } catch (err) {
     runtimeRefs.unwirePhase5?.();
+    runtimeRefs.pushDispatcher?.close();
+    await runtimeRefs.companionManager?.close().catch(() => undefined);
     runtimeRefs.daemonLifecycle?.markShuttingDown();
     await runtimeRefs.subscriptionRunner?.stop().catch(() => undefined);
     runtimeRefs.reminderScheduler?.close();
