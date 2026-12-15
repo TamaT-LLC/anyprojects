@@ -454,3 +454,76 @@ test("通常の /btw は Workspace を選べるが、--from には Git が必要
   );
   assert.equal(diff.repoId, repoId);
 });
+
+test("Companion 3-route 構成・QR チケット発行・Push 登録とリモート境界を検証する", {
+  timeout: 5000,
+}, async (t) => {
+  const server = await startHarnessServer();
+  t.after(() => server.close());
+  const local = await openClient(server.wsUrl);
+  const initial = await local.snapshot();
+  assert.equal(initial.companionStatus.lanEnabled, false);
+  assert.equal(initial.companionStatus.tailscaleEnabled, false);
+  assert.equal(initial.companionStatus.cloudflaredEnabled, false);
+  assert.deepEqual(initial.companionStatus.activeRoutes, []);
+
+  assert.equal(
+    (
+      await local.command({
+        type: "ConfigureCompanionTransports",
+        lanEnabled: true,
+        cloudflaredEnabled: true,
+        cloudflaredMode: { kind: "quick" },
+        sleepPolicy: "ac_only",
+      })
+    ).t,
+    "command.ack",
+  );
+  const afterConfig = await local.snapshot();
+  assert.equal(afterConfig.companionStatus.lanEnabled, true);
+  assert.equal(afterConfig.companionStatus.mdnsActive, true);
+  assert.equal(afterConfig.companionStatus.cloudflaredRunning, true);
+  assert.equal(afterConfig.companionStatus.caffeinateActive, true);
+  assert.equal(afterConfig.companionStatus.activeRoutes.length, 2);
+
+  const issuedFrame = await local.exchange(
+    {
+      t: "command",
+      commandId: "pair-qr-1",
+      payload: {
+        type: "IssueMobilePairingTicket",
+        scope: "supervisor",
+        suggestedDeviceName: "Harness Phone",
+      },
+    },
+    (f) => f.t === "mobile.pairingTicketIssued" && f.commandId === "pair-qr-1",
+  );
+  assert.equal(issuedFrame.qrPayload.v, 1);
+  assert.equal(issuedFrame.qrPayload.scope, "supervisor");
+  assert.equal(issuedFrame.qrPayload.routes.length, 2);
+
+  const remoteSupervisor = await openClient(
+    `${server.wsUrl}?token=${DEFAULT_FIXTURE.seedSupervisorToken}`,
+  );
+  remoteSupervisor.send({ t: "clientPresence", foreground: true });
+  assert.equal(
+    (
+      await remoteSupervisor.command({
+        type: "RegisterPushSubscription",
+        platform: "ios",
+        pushToken: "apns-harness-1",
+        privacyMode: "redacted",
+      })
+    ).t,
+    "command.ack",
+  );
+  assert.equal(
+    (
+      await remoteSupervisor.command({
+        type: "IssueMobilePairingTicket",
+        scope: "supervisor",
+      })
+    ).code,
+    "REMOTE_SCOPE_FORBIDDEN",
+  );
+});

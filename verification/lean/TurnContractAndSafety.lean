@@ -314,10 +314,165 @@ theorem chat_cannot_spawn (trust : TrustLevel) :
     evaluateToolPolicy .chat trust .mcpSpawnWorker = .deny := by
   rfl
 
-/-! ## 5. Master Bundled Safety Contract -/
+/-! ## 5. Mobile Companion & E2EE Security Invariants (Phase 6) -/
+
+/-- One-time mobile pairing ticket state. -/
+structure PairingTicketState where
+  consumed : Bool
+  expiresAt : Nat
+  deriving DecidableEq, Repr
+
+/-- A pairing ticket can be redeemed only while unconsumed and strictly before `expiresAt`. -/
+def canRedeemPairingTicket (ticket : PairingTicketState) (nowMs : Nat) : Bool :=
+  !ticket.consumed && decide (nowMs < ticket.expiresAt)
+
+/-- Atomically consumes a pairing ticket on redemption. -/
+def redeemPairingTicket (ticket : PairingTicketState) (nowMs : Nat) :
+    Option PairingTicketState :=
+  if canRedeemPairingTicket ticket nowMs then
+    some { ticket with consumed := true }
+  else
+    none
 
 /--
-ターン状態・再送・障害時の停止・権限境界をまとめた監査対象。
+Invariant 5a (`pairingTicket_single_consumption`):
+Once a one-time pairing ticket has been redeemed, any subsequent redemption attempt fails.
+-/
+theorem pairingTicket_single_consumption (ticket next : PairingTicketState) (t1 t2 : Nat)
+    (hFirst : redeemPairingTicket ticket t1 = some next) :
+    redeemPairingTicket next t2 = none := by
+  unfold redeemPairingTicket at hFirst ⊢
+  cases hCan : canRedeemPairingTicket ticket t1
+  · simp [hCan] at hFirst
+  · simp [hCan] at hFirst
+    subst hFirst
+    simp [canRedeemPairingTicket]
+
+/--
+Corollary (`pairingTicket_expired_rejected`):
+An expired pairing ticket (`expiresAt ≤ nowMs`) cannot be redeemed to register a device key.
+-/
+theorem pairingTicket_expired_rejected (ticket : PairingTicketState) (nowMs : Nat)
+    (hExp : ticket.expiresAt ≤ nowMs) :
+    redeemPairingTicket ticket nowMs = none := by
+  have hNotLt : ¬ (nowMs < ticket.expiresAt) := Nat.not_lt_of_ge hExp
+  simp [redeemPairingTicket, canRedeemPairingTicket, hNotLt]
+
+/-- Authentication mechanism presented on a transport connection. -/
+inductive CompanionAuthKind where
+  | e2eeKey
+  | bearerToken
+  deriving DecidableEq, Repr
+
+/-- Privilege scope level on `E2eeCompanionGateway`. -/
+inductive RemoteScopeLevel where
+  | local
+  | full
+  | supervisor
+  deriving DecidableEq, Repr
+
+/-- Minimum command access classification matching `RemoteCommandAccess`. -/
+inductive CommandAccessLevel where
+  | localOnly
+  | fullOnly
+  | supervisorOrAbove
+  deriving DecidableEq, Repr
+
+/--
+Authorization gate for `E2eeCompanionGateway`:
+rejects bearer (`apd_`) tokens, rejects `.local` privilege escalation, and rejects `.localOnly`
+commands for every remote scope.
+-/
+def canAuthorizeE2eeGateway (auth : CompanionAuthKind) (deviceRevoked : Bool)
+    (claimedScope : RemoteScopeLevel) (access : CommandAccessLevel) : Bool :=
+  match auth with
+  | .bearerToken => false
+  | .e2eeKey =>
+    if deviceRevoked then
+      false
+    else
+      match claimedScope, access with
+      | .local, _ => false
+      | .full, .localOnly => false
+      | .full, .fullOnly => true
+      | .full, .supervisorOrAbove => true
+      | .supervisor, .localOnly => false
+      | .supervisor, .fullOnly => false
+      | .supervisor, .supervisorOrAbove => true
+
+/--
+Invariant 5b (`e2eeGateway_rejects_bearer_and_local`):
+`E2eeCompanionGateway` always rejects `apd_` bearer tokens, never grants `.local` scope,
+and never authorizes `.localOnly` commands.
+-/
+theorem e2eeGateway_rejects_bearer_and_local (auth : CompanionAuthKind) (revoked : Bool)
+    (scope : RemoteScopeLevel) (access : CommandAccessLevel) :
+    canAuthorizeE2eeGateway .bearerToken revoked scope access = false ∧
+    canAuthorizeE2eeGateway auth revoked .local access = false ∧
+    canAuthorizeE2eeGateway auth revoked scope .localOnly = false := by
+  refine ⟨rfl, ?localScope, ?localCmd⟩
+  · cases auth <;> cases revoked <;> rfl
+  · cases auth <;> cases revoked <;> cases scope <;> rfl
+
+/-- Per-device push notification registration binding. -/
+structure PushBinding where
+  ownerDeviceId : Nat
+  active : Bool
+  deriving DecidableEq, Repr
+
+/-- `RegisterPushSubscription` binds the push registration strictly to the caller's `deviceId`. -/
+def registerPushOwner (callerDeviceId : Nat) (revoked : Bool) : Option PushBinding :=
+  if revoked then none else some { ownerDeviceId := callerDeviceId, active := true }
+
+/-- Both WebSocket delivery and Push dispatch require the target device to be active (not revoked). -/
+def canDeliverWsAndPush (deviceId targetDeviceId : Nat) (revoked : Bool) : Bool :=
+  !revoked && decide (deviceId = targetDeviceId)
+
+/--
+Invariant 5c (`push_isolation_and_revocation`):
+`RegisterPushSubscription` binds only to the caller's `deviceId`, and revoking a device blocks
+both push registration/dispatch and WebSocket delivery.
+-/
+theorem push_isolation_and_revocation (callerDeviceId targetDeviceId : Nat)
+    (revoked : Bool) (binding : PushBinding) :
+    (registerPushOwner callerDeviceId false = some binding →
+      binding.ownerDeviceId = callerDeviceId) ∧
+    (revoked = true →
+      registerPushOwner callerDeviceId revoked = none ∧
+      canDeliverWsAndPush callerDeviceId targetDeviceId revoked = false) := by
+  constructor
+  · intro hReg
+    simp [registerPushOwner] at hReg
+    subst hReg
+    rfl
+  · intro hRev
+    subst hRev
+    simp [registerPushOwner, canDeliverWsAndPush]
+
+/--
+Lock-screen notification quick-approve policy:
+`untrusted` permissions must never be auto-approved or approved directly from a lock-screen
+notification action (`isNotificationAction = true`).
+-/
+def canLockScreenQuickApprove (trust : TrustLevel) (isNotificationAction : Bool) : Bool :=
+  match trust, isNotificationAction with
+  | .trusted, true => true
+  | .trusted, false => true
+  | .untrusted, true => false
+  | .untrusted, false => true
+
+/--
+Invariant 5d (`untrusted_never_lockscreen_approved`):
+An `untrusted` permission request can never be approved from a lock-screen notification action.
+-/
+theorem untrusted_never_lockscreen_approved :
+    canLockScreenQuickApprove .untrusted true = false := by
+  rfl
+
+/-! ## 6. Master Bundled Safety Contract -/
+
+/--
+ターン状態・再送・障害時の停止・権限境界・モバイルコンパニオンE2EE安全境界をまとめた監査対象。
 -/
 theorem turnContractAndSafety_invariants
     (fromSt toSt : TurnStatus)
@@ -325,7 +480,15 @@ theorem turnContractAndSafety_invariants
     (existing extra : List Nat)
     (role : ThreadRole)
     (trust : TrustLevel)
-    (tool : ToolKind) :
+    (tool : ToolKind)
+    (ticket nextTicket : PairingTicketState)
+    (t1 t2 : Nat)
+    (auth : CompanionAuthKind)
+    (revoked : Bool)
+    (scope : RemoteScopeLevel)
+    (access : CommandAccessLevel)
+    (callerDeviceId targetDeviceId : Nat)
+    (binding : PushBinding) :
     (isTerminalTurn fromSt = true → canTransitionTurn fromSt toSt = false) ∧
     (classifyOutboxEffect .startTurn = .atMostOnce ∧
       classifyOutboxEffect .startTurn ≠ .idempotent) ∧
@@ -334,8 +497,20 @@ theorem turnContractAndSafety_invariants
     (evaluateToolPolicy role .untrusted .mcpSpawnWorker ≠ .autoAllow) ∧
     (isMutatingHostTool tool = true →
       evaluateToolPolicy .coordinator trust tool = .deny) ∧
-    (evaluateToolPolicy .chat trust .mcpSpawnWorker = .deny) := by
-  refine ⟨?turnTerm, ?startTurnOnce, ?safeModeMono, ?untrustedSpawn, ?coordRo, ?chatRole⟩
+    (evaluateToolPolicy .chat trust .mcpSpawnWorker = .deny) ∧
+    (redeemPairingTicket ticket t1 = some nextTicket →
+      redeemPairingTicket nextTicket t2 = none) ∧
+    (canAuthorizeE2eeGateway .bearerToken revoked scope access = false ∧
+      canAuthorizeE2eeGateway auth revoked .local access = false ∧
+      canAuthorizeE2eeGateway auth revoked scope .localOnly = false) ∧
+    ((registerPushOwner callerDeviceId false = some binding →
+        binding.ownerDeviceId = callerDeviceId) ∧
+      (revoked = true →
+        registerPushOwner callerDeviceId revoked = none ∧
+        canDeliverWsAndPush callerDeviceId targetDeviceId revoked = false)) ∧
+    (canLockScreenQuickApprove .untrusted true = false) := by
+  refine ⟨?turnTerm, ?startTurnOnce, ?safeModeMono, ?untrustedSpawn, ?coordRo, ?chatRole,
+    ?ticketOnce, ?e2eeBoundary, ?pushIsolation, ?untrustedLockScreen⟩
   · intro hTerm
     exact terminal_turn_irreversible fromSt toSt hTerm
   · exact startTurn_always_atMostOnce
@@ -345,5 +520,10 @@ theorem turnContractAndSafety_invariants
   · intro hMut
     exact coordinator_readonly_denies_mutations trust tool hMut
   · exact chat_cannot_spawn trust
+  · intro hFirst
+    exact pairingTicket_single_consumption ticket nextTicket t1 t2 hFirst
+  · exact e2eeGateway_rejects_bearer_and_local auth revoked scope access
+  · exact push_isolation_and_revocation callerDeviceId targetDeviceId revoked binding
+  · exact untrusted_never_lockscreen_approved
 
 end TurnContract

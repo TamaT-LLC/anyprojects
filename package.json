@@ -20,7 +20,7 @@
     "test": "vitest run --testTimeout=20000 --exclude 'verification/**' --exclude 'tools/**'",
     "probe:acp": "pnpm --filter @anyprojects/acp-adapters probe",
     "lint": "biome check .",
-    "lint:oxlint": "oxlint --config apps/web/.oxlintrc.json apps/web/src",
+    "lint:oxlint": "oxlint --config apps/web/.oxlintrc.json apps/web/src apps/mobile/src",
     "format": "biome format --write .",
     "graph:scan": "depgraph scan",
     "verify:tla": "node verification/tla/verify-tla.mjs --check",

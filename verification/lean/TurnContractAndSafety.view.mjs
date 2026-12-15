@@ -31,13 +31,29 @@ const LEMMA_LABELS = {
     label: "Coordinator は write/edit/bash を機械的に deny",
     group: "認可・Read-Only 防御",
   },
+  pairingTicket_single_consumption: {
+    label: "ワンタイムペアリングチケットは1回限り消費",
+    group: "モバイル E2EE 境界",
+  },
+  e2eeGateway_rejects_bearer_and_local: {
+    label: "E2EE ゲートウェイは apd_ トークンと local 昇格を拒否",
+    group: "モバイル E2EE 境界",
+  },
+  push_isolation_and_revocation: {
+    label: "Push 登録の端末分離と失効時の WS/Push 同時遮断",
+    group: "モバイル E2EE 境界",
+  },
+  untrusted_never_lockscreen_approved: {
+    label: "untrusted 承認はロック画面クイック承認不可",
+    group: "モバイル E2EE 境界",
+  },
 };
 
 const BRANCH_LABELS = {
   root: {
-    label: "6つのターン契約・安全境界不変条件へ分解",
+    label: "10個のターン契約・E2EE 安全境界不変条件へ分解",
     detail:
-      "終端不可逆・at-most-once・Safe Mode 単調性・untrusted 承認ゲート・Coordinator RO・Chat の権限",
+      "終端不可逆・at-most-once・Safe Mode・untrusted 承認・Coordinator RO・Chat 権限・E2EE/Push 境界",
   },
   "root.0": {
     label: "終端ターン不可逆性を適用",
@@ -60,6 +76,22 @@ const BRANCH_LABELS = {
     label: "Coordinator Read-Only 防御定理を適用",
     detail: "coordinator_readonly_denies_mutations",
   },
+  "root.6": {
+    label: "ペアリングチケット単一消費定理を適用",
+    detail: "pairingTicket_single_consumption",
+  },
+  "root.7": {
+    label: "E2EE ゲートウェイ境界定理を適用",
+    detail: "e2eeGateway_rejects_bearer_and_local",
+  },
+  "root.8": {
+    label: "Push 端末分離・失効遮断定理を適用",
+    detail: "push_isolation_and_revocation",
+  },
+  "root.9": {
+    label: "untrusted ロック画面承認禁止定理を適用",
+    detail: "untrusted_never_lockscreen_approved",
+  },
 };
 
 const CASE_LABELS = {
@@ -69,6 +101,10 @@ const CASE_LABELS = {
   "root.3": "untrusted 承認必須",
   "root.4": "Coordinator RO",
   "root.5": "Chat から起動不可",
+  "root.6": "チケット1回消費",
+  "root.7": "E2EE 境界",
+  "root.8": "Push 分離・失効",
+  "root.9": "ロック画面承認禁止",
 };
 
 export const title = {
