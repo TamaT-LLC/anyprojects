@@ -777,6 +777,13 @@ export class HostVault {
     }
   }
 
+  consumePendingPairing(pending: PendingPairingSession): void {
+    if (this.pendingPairing === pending) {
+      this.pendingPairing = null;
+      this.notify();
+    }
+  }
+
   /**
    * Commits a newly paired host from `e2ee.auth.ok` into Keychain/Keystore and `DeviceKeyStore`.
    */

@@ -83,6 +83,7 @@ export interface MobileHostStateSnapshot {
   readonly activeWsUrl?: string | null | undefined;
   readonly activeRouteKind?: CompanionRouteKind | null | undefined;
   readonly hostSwitched?: boolean | undefined;
+  readonly pairingError?: string | null | undefined;
 }
 
 export type MobileUnsubscribe = () => void;

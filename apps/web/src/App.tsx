@@ -761,6 +761,9 @@ export function App() {
         setMobileHosts(snapshot.hosts);
         setMobileActiveHostId(snapshot.activeHostId);
         setMobileActiveRouteLabel(snapshot.activeRouteLabel);
+        if (snapshot.pairingError !== undefined) {
+          setMobileScanError(snapshot.pairingError);
+        }
         if (hostChanged) {
           setChatOptions(hostPrefs?.chatOptions ?? {});
           setRecentModels(hostPrefs?.recentModels ?? []);

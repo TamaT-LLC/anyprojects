@@ -136,7 +136,7 @@ export interface E2eeSocketFactoryOptions {
     payload: E2eeServerAuthOkPayload,
     target: E2eeSessionTarget,
     socketId?: number,
-  ) => void;
+  ) => void | Promise<void>;
   readonly onDecryptedMessage?: (
     plaintext: string,
     target: E2eeSessionTarget,
@@ -1144,11 +1144,14 @@ export function createE2eeSocketFactory(
         if (!authOk || authOk.hostId !== activeTarget.hostId) {
           throw new E2eeTransportError("HANDSHAKE_FAILED", "Expected e2ee.auth.ok payload");
         }
+        await options.onAuthOk?.(authOk, activeTarget, socketId);
+        if ((handshakePhase as string) === "closed") {
+          return;
+        }
         clearHandshakeTimer();
         handshakePhase = "established";
         readyState = WS_OPEN;
         established = true;
-        options.onAuthOk?.(authOk, activeTarget, socketId);
         options.onSocketReady?.(
           (msg) => wrapper.send(msg),
           () => {

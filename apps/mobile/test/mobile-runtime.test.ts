@@ -342,4 +342,78 @@ describe("mobile-shell runtime & MobilePlatformBridge", () => {
     expect(pending.qrPayload.hostId).toBe(identity.hostId);
     await runtime.stop();
   });
+
+  it("consumes pending pairing on auth.ok, surfaces error, closes socket, and never replays ticket if keyStore.put fails", async () => {
+    const identity = await createTestHostIdentity("host_keyput_fail", "Mac Fail");
+    const server = createMockE2eeServerSocketFactory(identity, {
+      expectedTicketId: "t_fail",
+      expectedTicketSecret: "s_fail",
+      routes: [{ kind: "tailscale", wsUrl: "wss://mac-fail.ts.net/ws", label: "Tailscale" }],
+    });
+
+    const runtime = await createMobileShellRuntime({
+      createRawSocket: server.createRawSocket,
+      plugins: { secureStorage: createInMemorySecureStorageFallback() },
+      keyStore: {
+        async put() {
+          throw new Error("IndexedDB quota exceeded");
+        },
+        async get() {
+          return null;
+        },
+        async delete() {},
+      },
+    });
+    await runtime.start();
+
+    const snapshots: MobileHostStateSnapshot[] = [];
+    runtime.bridge.onHostStateChanged((snap) => snapshots.push(snap));
+
+    await runtime.vault.beginPairing({
+      v: 1,
+      hostId: identity.hostId,
+      hostName: identity.hostName,
+      hostPubKey: identity.hostPubKey,
+      ticketId: "t_fail",
+      ticketSecret: "s_fail",
+      expiresAt: Date.now() + 60_000,
+      suggestedDeviceName: "iPhone",
+      scope: "full",
+      routes: [{ kind: "tailscale", wsUrl: "wss://mac-fail.ts.net/ws", label: "Tailscale" }],
+    });
+
+    if (!runtime.bridge.createSocket) {
+      throw new Error("Expected bridge.createSocket");
+    }
+
+    const onOpen = vi.fn();
+    const onClose = vi.fn();
+    const ws = runtime.bridge.createSocket("ws://127.0.0.1:43120/ws");
+    ws.onopen = onOpen;
+    ws.onclose = onClose;
+
+    await vi.waitFor(() => {
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+    expect(onOpen).not.toHaveBeenCalled();
+    expect(runtime.vault.getPendingPairing()).toBeNull();
+    expect(runtime.vault.listHosts()).toHaveLength(0);
+    expect(
+      snapshots.some(
+        (s) =>
+          typeof s.pairingError === "string" && s.pairingError.includes("IndexedDB quota exceeded"),
+      ),
+    ).toBe(true);
+    expect(server.sessions).toHaveLength(1);
+
+    // Subsequent reconnect attempt must NOT replay the spent pairing ticket
+    const retryClose = vi.fn();
+    const retryWs = runtime.bridge.createSocket("ws://127.0.0.1:43120/ws");
+    retryWs.onclose = retryClose;
+    await vi.waitFor(() => {
+      expect(retryClose).toHaveBeenCalledTimes(1);
+    });
+    expect(server.sessions).toHaveLength(1);
+    await runtime.stop();
+  });
 });

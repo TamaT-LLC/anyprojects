@@ -20,7 +20,7 @@ import {
   type E2eeSessionTarget,
   type WebSocketLike,
 } from "./e2ee-transport.js";
-import { HostVault, type PendingPairingSession } from "./host-vault.js";
+import { type DeviceKeyStore, HostVault, type PendingPairingSession } from "./host-vault.js";
 import {
   detectMobilePlatform,
   type NativePluginRegistry,
@@ -32,6 +32,7 @@ import "./styles.css";
 
 export interface MobileShellRuntimeOptions {
   readonly plugins?: Partial<NativePluginRegistry>;
+  readonly keyStore?: DeviceKeyStore;
   readonly createRawSocket?: (url: string) => WebSocketLike;
   readonly installWebSocketShim?: boolean;
 }
@@ -86,6 +87,7 @@ export async function createMobileShellRuntime(
   const vault = new HostVault({
     secureStorage: plugins.secureStorage,
     biometrics: plugins.biometrics,
+    ...(options.keyStore ? { keyStore: options.keyStore } : {}),
     platform,
   });
 
@@ -96,6 +98,7 @@ export async function createMobileShellRuntime(
   let activeSendPlaintext: ((json: string) => void) | null = null;
   let activeForceReconnect: (() => void) | null = null;
   let pendingHostSwitch = false;
+  let lastPairingError: string | null = null;
   const attentionCountByHostId = new Map<string, number>();
   const hostStateListeners = new Set<(snapshot: MobileHostStateSnapshot) => void>();
   const reconnectListeners = new Set<() => void>();
@@ -176,6 +179,7 @@ export async function createMobileShellRuntime(
       activeWsUrl: activeRoute?.wsUrl ?? null,
       activeRouteKind,
       ...(hostSwitched ? { hostSwitched: true } : {}),
+      pairingError: lastPairingError,
     };
     for (const listener of hostStateListeners) {
       listener(snapshot);
@@ -193,6 +197,7 @@ export async function createMobileShellRuntime(
     platform,
     sendClientFrame,
     onPairingDeepLink: async (qrPayload) => {
+      lastPairingError = null;
       await vault.beginPairing(qrPayload);
       triggerReconnect();
     },
@@ -217,13 +222,30 @@ export async function createMobileShellRuntime(
       }
       return target;
     },
-    onAuthOk: (authOk, target) => {
+    onAuthOk: async (authOk, target) => {
       const attemptCtx = attemptContextByTarget.get(target);
       const pending = attemptCtx?.pending;
       if (target.auth.kind === "pair" && pending && pending.qrPayload.hostId === authOk.hostId) {
-        void vault.completePairing(pending, authOk);
+        // The single-use ticket is already spent on the server once e2ee.auth.ok is issued;
+        // consume it locally before persisting so a vault failure never replays a spent ticket.
+        vault.consumePendingPairing(pending);
+        try {
+          await vault.completePairing(pending, authOk);
+          lastPairingError = null;
+        } catch (err: unknown) {
+          lastPairingError = `Pairing persistence failed (${err instanceof Error ? err.message : String(err)}). Scan a new QR code to retry.`;
+          emitHostStateSnapshot();
+          throw err;
+        }
       } else {
-        void vault.recordResumeAuthOk(authOk);
+        try {
+          await vault.recordResumeAuthOk(authOk);
+          lastPairingError = null;
+        } catch (err: unknown) {
+          lastPairingError = `Failed to update host credentials (${err instanceof Error ? err.message : String(err)}).`;
+          emitHostStateSnapshot();
+          throw err;
+        }
       }
       if (attemptCtx?.route) {
         routeManager.markRouteSucceeded(authOk.hostId, attemptCtx.route);
@@ -339,6 +361,7 @@ export async function createMobileShellRuntime(
     getActiveRouteLabel: () => routeManager.selectBestRouteForActiveTarget()?.label ?? null,
     getActiveWsUrl: () => routeManager.selectBestRouteForActiveTarget()?.wsUrl ?? null,
     selectHost: async (hostId: string) => {
+      lastPairingError = null;
       if (vault.getActiveHostId() !== hostId) {
         pendingHostSwitch = true;
       }
@@ -359,6 +382,7 @@ export async function createMobileShellRuntime(
       }
       const payload = parsePairingInput(rawText);
       if (payload) {
+        lastPairingError = null;
         pendingHostSwitch = true;
         await vault.beginPairing(payload);
         triggerReconnect();
