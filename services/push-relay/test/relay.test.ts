@@ -1,0 +1,712 @@
+import { describe, expect, it, vi } from "vitest";
+import workerDefault, {
+  createPushRelayHandler,
+  hashRateLimitKey,
+  signApnsJwt,
+  TokenBucketRateLimiter,
+} from "../src/index.js";
+import { startPushRelayServer } from "../src/server.js";
+
+function derToPem(der: ArrayBuffer, label: string): string {
+  const b64 = Buffer.from(der).toString("base64");
+  const lines = b64.match(/.{1,64}/g) ?? [];
+  return `-----BEGIN ${label}-----\n${lines.join("\n")}\n-----END ${label}-----`;
+}
+
+function base64UrlToUint8Array(segment: string): Uint8Array<ArrayBuffer> {
+  const padded = segment
+    .replace(/-/g, "+")
+    .replace(/_/g, "/")
+    .padEnd(segment.length + ((4 - (segment.length % 4)) % 4), "=");
+  const buf = Buffer.from(padded, "base64");
+  const out = new ArrayBuffer(buf.byteLength);
+  new Uint8Array(out).set(buf);
+  return new Uint8Array(out);
+}
+
+async function generateTestP256PemPair(): Promise<{
+  privateKeyPem: string;
+  publicKey: CryptoKey;
+}> {
+  const keyPair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, [
+    "sign",
+    "verify",
+  ]);
+  const pkcs8 = await crypto.subtle.exportKey("pkcs8", keyPair.privateKey);
+  return {
+    privateKeyPem: derToPem(pkcs8, "PRIVATE KEY"),
+    publicKey: keyPair.publicKey,
+  };
+}
+
+async function generateTestRsaPemPair(): Promise<{
+  privateKeyPem: string;
+  publicKey: CryptoKey;
+}> {
+  const keyPair = await crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["sign", "verify"],
+  );
+  const pkcs8 = await crypto.subtle.exportKey("pkcs8", keyPair.privateKey);
+  return {
+    privateKeyPem: derToPem(pkcs8, "PRIVATE KEY"),
+    publicKey: keyPair.publicKey,
+  };
+}
+
+describe("@anyprojects/push-relay", () => {
+  it("signs valid ES256 APNs JWTs verifiable by WebCrypto P-256 public key", async () => {
+    const { privateKeyPem, publicKey } = await generateTestP256PemPair();
+    const jwt = await signApnsJwt({
+      teamId: "TEAM123456",
+      keyId: "KEY9876543",
+      privateKeyPem,
+      issuedAtSeconds: 1_700_000_000,
+    });
+
+    const parts = jwt.split(".");
+    expect(parts).toHaveLength(3);
+    const [headerSeg, payloadSeg, sigSeg] = parts;
+    if (!headerSeg || !payloadSeg || !sigSeg) {
+      throw new Error("Expected 3 JWT segments");
+    }
+
+    const header = JSON.parse(Buffer.from(base64UrlToUint8Array(headerSeg)).toString("utf8"));
+    const payload = JSON.parse(Buffer.from(base64UrlToUint8Array(payloadSeg)).toString("utf8"));
+    expect(header).toEqual({ alg: "ES256", kid: "KEY9876543" });
+    expect(payload).toEqual({ iss: "TEAM123456", iat: 1_700_000_000 });
+
+    const sigBytes = base64UrlToUint8Array(sigSeg);
+    expect(sigBytes.byteLength).toBe(64);
+    const signingInput = new TextEncoder().encode(`${headerSeg}.${payloadSeg}`);
+    const verified = await crypto.subtle.verify(
+      { name: "ECDSA", hash: "SHA-256" },
+      publicKey,
+      sigBytes,
+      signingInput,
+    );
+    expect(verified).toBe(true);
+  });
+
+  it("sets APNs interruption-level, category, and opaque encryptedRoutesHint properly", async () => {
+    const { privateKeyPem, publicKey } = await generateTestP256PemPair();
+    const sentRequests: Array<{ url: string; headers: Headers; body: Record<string, unknown> }> =
+      [];
+    let nowMs = 1_700_000_000_000;
+
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      sentRequests.push({ url: String(input), headers, body });
+      return new Response(null, { status: 200, headers: { "apns-id": "apns-msg-1" } });
+    });
+
+    const handler = createPushRelayHandler({
+      now: () => nowMs,
+      fetch: mockFetch,
+      apns: {
+        teamId: "TEAM1",
+        keyId: "KEY1",
+        bundleId: "com.tamat.anyprojects",
+        privateKeyPem,
+        useSandbox: true,
+      },
+    });
+
+    // 1. Trusted permission_requested -> time-sensitive + TRUSTED_PERMISSION category
+    const trustedRes = await handler(
+      new Request("https://relay.example/v1/push", {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.10" },
+        body: JSON.stringify({
+          platform: "ios",
+          pushToken: "ios-device-token-1",
+          kind: "permission_requested",
+          privacyMode: "summary",
+          title: "Permission required",
+          body: "Approve git status?",
+          projectId: "proj_1",
+          threadId: "thr_1",
+          permissionId: "perm_1",
+          trustLevel: "trusted",
+          encryptedRoutesHint: { iv: "iv123", ct: "ct456", tag: "tag789" },
+        }),
+      }),
+    );
+    expect(trustedRes.status).toBe(200);
+    expect(await trustedRes.json()).toEqual({
+      ok: true,
+      status: "sent",
+      apnsId: "apns-msg-1",
+    });
+
+    const first = sentRequests[0];
+    expect(first?.url).toBe("https://api.sandbox.push.apple.com/3/device/ios-device-token-1");
+    expect(first?.headers.get("apns-topic")).toBe("com.tamat.anyprojects");
+    expect(first?.headers.get("apns-priority")).toBe("10");
+    expect(first?.body).toMatchObject({
+      aps: {
+        alert: { title: "Permission required", body: "Approve git status?" },
+        sound: "default",
+        "interruption-level": "time-sensitive",
+        category: "TRUSTED_PERMISSION",
+      },
+      kind: "permission_requested",
+      privacyMode: "summary",
+      projectId: "proj_1",
+      threadId: "thr_1",
+      permissionId: "perm_1",
+      trustLevel: "trusted",
+      encryptedRoutesHint: { iv: "iv123", ct: "ct456", tag: "tag789" },
+    });
+
+    // Verify bearer JWT signature from APNs header
+    const authHeader = first?.headers.get("authorization") ?? "";
+    expect(authHeader.startsWith("bearer ")).toBe(true);
+    const jwtParts = authHeader.slice("bearer ".length).split(".");
+    const verified = await crypto.subtle.verify(
+      { name: "ECDSA", hash: "SHA-256" },
+      publicKey,
+      base64UrlToUint8Array(jwtParts[2] ?? ""),
+      new TextEncoder().encode(`${jwtParts[0]}.${jwtParts[1]}`),
+    );
+    expect(verified).toBe(true);
+
+    // 2. untrusted_approval -> time-sensitive, NEVER sets category (even if trustLevel is omitted or trusted)
+    const untrustedRes = await handler(
+      new Request("https://relay.example/v1/push", {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.10" },
+        body: JSON.stringify({
+          platform: "ios",
+          pushToken: "ios-device-token-1",
+          kind: "untrusted_approval",
+          privacyMode: "redacted",
+          title: "Untrusted approval",
+          body: "Review in app",
+          projectId: null,
+          permissionId: "perm_2",
+          trustLevel: "untrusted",
+          encryptedRoutesHint: "opaque-hint-string",
+        }),
+      }),
+    );
+    expect(untrustedRes.status).toBe(200);
+    const second = sentRequests[1];
+    const secondAps = second?.body.aps as Record<string, unknown> | undefined;
+    expect(secondAps?.["interruption-level"]).toBe("time-sensitive");
+    expect(secondAps?.category).toBeUndefined();
+    expect(second?.body.encryptedRoutesHint).toBe("opaque-hint-string");
+    expect(first?.headers.get("authorization")).toBe(second?.headers.get("authorization"));
+
+    // 3. quota_failover -> time-sensitive, no category
+    await handler(
+      new Request("https://relay.example/v1/push", {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.10" },
+        body: JSON.stringify({
+          platform: "ios",
+          pushToken: "ios-device-token-1",
+          kind: "quota_failover",
+          privacyMode: "summary",
+          title: "Quota failover",
+          body: "Switched provider",
+          projectId: "proj_1",
+        }),
+      }),
+    );
+    const thirdAps = sentRequests[2]?.body.aps as Record<string, unknown> | undefined;
+    expect(thirdAps?.["interruption-level"]).toBe("time-sensitive");
+    expect(thirdAps?.category).toBeUndefined();
+
+    // 4. Non-urgent kind after advancing clock 51 min -> active + refreshed JWT
+    nowMs += 51 * 60 * 1_000;
+    await handler(
+      new Request("https://relay.example/v1/push", {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.10" },
+        body: JSON.stringify({
+          platform: "ios",
+          pushToken: "ios-device-token-1",
+          kind: "worker_finished",
+          privacyMode: "summary",
+          title: "Worker finished",
+          body: "Build passed",
+          projectId: "proj_1",
+          arenaId: "arena_1",
+        }),
+      }),
+    );
+    const fourth = sentRequests[3];
+    const fourthAps = fourth?.body.aps as Record<string, unknown> | undefined;
+    expect(fourth?.headers.get("apns-priority")).toBe("5");
+    expect(fourthAps?.["interruption-level"]).toBe("active");
+    expect(fourthAps?.category).toBeUndefined();
+    expect(fourth?.headers.get("authorization")).not.toBe(first?.headers.get("authorization"));
+  });
+
+  it("maps APNs 410 / Unregistered / BadDeviceToken to unregistered", async () => {
+    const { privateKeyPem } = await generateTestP256PemPair();
+    const responses = [
+      new Response(JSON.stringify({ reason: "Unregistered" }), { status: 410 }),
+      new Response(JSON.stringify({ reason: "BadDeviceToken" }), { status: 400 }),
+      new Response(JSON.stringify({ reason: "InternalServerError" }), { status: 500 }),
+    ];
+
+    const handler = createPushRelayHandler({
+      fetch: async () => responses.shift() ?? new Response(null, { status: 500 }),
+      apns: {
+        teamId: "TEAM1",
+        keyId: "KEY1",
+        bundleId: "com.tamat.anyprojects",
+        privateKeyPem,
+      },
+    });
+
+    const makeReq = () =>
+      new Request("https://relay.example/v1/push", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          platform: "ios",
+          pushToken: "bad-token",
+          kind: "worker_finished",
+          privacyMode: "summary",
+          title: "Done",
+          body: "Finished",
+          projectId: null,
+        }),
+      });
+
+    const r1 = await handler(makeReq());
+    expect(r1.status).toBe(410);
+    expect(await r1.json()).toEqual({ ok: false, status: "unregistered" });
+
+    const r2 = await handler(makeReq());
+    expect(r2.status).toBe(410);
+    expect(await r2.json()).toEqual({ ok: false, status: "unregistered" });
+
+    const r3 = await handler(makeReq());
+    expect(r3.status).toBe(502);
+    expect(await r3.json()).toEqual({
+      ok: false,
+      status: "error",
+      httpStatus: 500,
+      reason: "InternalServerError",
+    });
+  });
+
+  it("dispatches FCM HTTP v1 with high/normal priority, opaque encryptedRoutesHint, and unregistered mapping", async () => {
+    const sentFcmBodies: Array<{
+      url: string;
+      auth: string | null;
+      body: Record<string, unknown>;
+    }> = [];
+    const fcmResponses = [
+      new Response(JSON.stringify({ name: "projects/demo/messages/101" }), { status: 200 }),
+      new Response(JSON.stringify({ name: "projects/demo/messages/102" }), { status: 200 }),
+      new Response(JSON.stringify({ name: "projects/demo/messages/103" }), { status: 200 }),
+      new Response(
+        JSON.stringify({
+          error: {
+            code: 404,
+            status: "NOT_FOUND",
+            details: [{ errorCode: "UNREGISTERED" }],
+          },
+        }),
+        { status: 404 },
+      ),
+    ];
+
+    const handler = createPushRelayHandler({
+      fetch: async (input, init) => {
+        const headers = new Headers(init?.headers);
+        sentFcmBodies.push({
+          url: String(input),
+          auth: headers.get("authorization"),
+          body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+        });
+        return fcmResponses.shift() ?? new Response(null, { status: 500 });
+      },
+      fcm: {
+        projectId: "anyprojects-mobile",
+        getAccessToken: async () => "mock-fcm-access-token",
+      },
+    });
+
+    // 1. untrusted_approval -> HIGH priority, NO actionCategory, stringified encryptedRoutesHint
+    const r1 = await handler(
+      new Request("https://relay.example/v1/push", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          platform: "android",
+          pushToken: "fcm-tok-1",
+          kind: "untrusted_approval",
+          privacyMode: "redacted",
+          title: "Approval",
+          body: "Open app",
+          projectId: "proj_a",
+          permissionId: "perm_9",
+          trustLevel: "untrusted",
+          encryptedRoutesHint: { iv: "abc", ct: "def" },
+        }),
+      }),
+    );
+    expect(r1.status).toBe(200);
+    expect(await r1.json()).toEqual({
+      ok: true,
+      status: "sent",
+      messageName: "projects/demo/messages/101",
+    });
+
+    const m1 = sentFcmBodies[0]?.body.message as Record<string, unknown>;
+    expect(sentFcmBodies[0]?.url).toBe(
+      "https://fcm.googleapis.com/v1/projects/anyprojects-mobile/messages:send",
+    );
+    expect(sentFcmBodies[0]?.auth).toBe("Bearer mock-fcm-access-token");
+    expect(m1.android).toEqual({ priority: "HIGH" });
+    expect((m1.data as Record<string, string>).actionCategory).toBeUndefined();
+    expect((m1.data as Record<string, string>).encryptedRoutesHint).toBe(
+      JSON.stringify({ iv: "abc", ct: "def" }),
+    );
+
+    // 2. Trusted permission_requested -> HIGH priority + TRUSTED_PERMISSION actionCategory
+    await handler(
+      new Request("https://relay.example/v1/push", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          platform: "android",
+          pushToken: "fcm-tok-1",
+          kind: "permission_requested",
+          privacyMode: "summary",
+          title: "Trusted approval",
+          body: "Allow read?",
+          projectId: "proj_a",
+          trustLevel: "trusted",
+        }),
+      }),
+    );
+    const m2 = sentFcmBodies[1]?.body.message as Record<string, unknown>;
+    expect(m2.android).toEqual({ priority: "HIGH" });
+    expect((m2.data as Record<string, string>).actionCategory).toBe("TRUSTED_PERMISSION");
+
+    // 3. Normal kind -> NORMAL priority
+    await handler(
+      new Request("https://relay.example/v1/push", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          platform: "android",
+          pushToken: "fcm-tok-1",
+          kind: "worker_finished",
+          privacyMode: "summary",
+          title: "Done",
+          body: "Task complete",
+          projectId: null,
+          suggestionId: "sug_1",
+        }),
+      }),
+    );
+    const m3 = sentFcmBodies[2]?.body.message as Record<string, unknown>;
+    expect(m3.android).toEqual({ priority: "NORMAL" });
+
+    // 4. UNREGISTERED response -> status 410 + { ok: false, status: "unregistered" }
+    const r4 = await handler(
+      new Request("https://relay.example/v1/push", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          platform: "android",
+          pushToken: "fcm-dead-tok",
+          kind: "worker_finished",
+          privacyMode: "summary",
+          title: "Done",
+          body: "Task complete",
+          projectId: null,
+        }),
+      }),
+    );
+    expect(r4.status).toBe(410);
+    expect(await r4.json()).toEqual({ ok: false, status: "unregistered" });
+  });
+
+  it("supports WebCrypto Google Service Account RS256 OAuth token exchange for FCM", async () => {
+    const { privateKeyPem, publicKey } = await generateTestRsaPemPair();
+    let capturedAssertion = "";
+
+    const handler = createPushRelayHandler({
+      fetch: async (input, init) => {
+        const url = String(input);
+        if (url === "https://oauth2.googleapis.com/token") {
+          const params = new URLSearchParams(String(init?.body));
+          capturedAssertion = params.get("assertion") ?? "";
+          return new Response(JSON.stringify({ access_token: "sa-token-xyz", expires_in: 3600 }), {
+            status: 200,
+          });
+        }
+        expect(new Headers(init?.headers).get("authorization")).toBe("Bearer sa-token-xyz");
+        return new Response(JSON.stringify({ name: "projects/sa/messages/1" }), { status: 200 });
+      },
+      fcm: {
+        projectId: "sa-proj",
+        serviceAccount: {
+          clientEmail: "relay@sa-proj.iam.gserviceaccount.com",
+          privateKeyPem,
+        },
+      },
+    });
+
+    const res = await handler(
+      new Request("https://relay.example/v1/push", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          platform: "android",
+          pushToken: "fcm-sa-tok",
+          kind: "reminder_triggered",
+          privacyMode: "summary",
+          title: "Reminder",
+          body: "Check PR",
+          projectId: null,
+        }),
+      }),
+    );
+    expect(res.status).toBe(200);
+    const parts = capturedAssertion.split(".");
+    expect(parts).toHaveLength(3);
+    const verified = await crypto.subtle.verify(
+      "RSASSA-PKCS1-v1_5",
+      publicKey,
+      base64UrlToUint8Array(parts[2] ?? ""),
+      new TextEncoder().encode(`${parts[0]}.${parts[1]}`),
+    );
+    expect(verified).toBe(true);
+  });
+
+  it("enforces IP and token-hash rate limiting and refills over time", async () => {
+    let nowMs = 1_000_000;
+    const limiter = new TokenBucketRateLimiter({
+      capacity: 2,
+      refillRatePerSecond: 1,
+      maxBuckets: 2,
+      now: () => nowMs,
+    });
+    expect(limiter.consume("k1").allowed).toBe(true);
+    expect(limiter.consume("k1").allowed).toBe(true);
+    const denied = limiter.consume("k1");
+    expect(denied.allowed).toBe(false);
+    expect(denied.retryAfterSeconds).toBe(1);
+
+    nowMs += 1_000;
+    expect(limiter.consume("k1").allowed).toBe(true);
+    // Bound cardinality check
+    limiter.consume("k2");
+    limiter.consume("k3");
+    expect(limiter.size).toBeLessThanOrEqual(2);
+
+    // End-to-end handler rate limit per token hash across distinct IPs
+    let handlerNow = 2_000_000;
+    const handler = createPushRelayHandler({
+      now: () => handlerNow,
+      rateLimit: {
+        ip: { capacity: 100, refillRatePerSecond: 10 },
+        token: { capacity: 2, refillRatePerSecond: 0.5 },
+      },
+      fetch: async () => new Response(JSON.stringify({ name: "ok" }), { status: 200 }),
+      fcm: {
+        projectId: "p",
+        getAccessToken: async () => "t",
+      },
+    });
+
+    const sendFromIp = (ip: string) =>
+      handler(
+        new Request("https://relay.example/v1/push", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-forwarded-for": ip },
+          body: JSON.stringify({
+            platform: "android",
+            pushToken: "shared-target-token",
+            kind: "worker_finished",
+            privacyMode: "summary",
+            title: "t",
+            body: "b",
+            projectId: null,
+          }),
+        }),
+      );
+
+    expect((await sendFromIp("198.51.100.1")).status).toBe(200);
+    expect((await sendFromIp("198.51.100.2")).status).toBe(200);
+    const limited = await sendFromIp("198.51.100.3");
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get("retry-after")).toBe("2");
+    expect(await limited.json()).toEqual({
+      ok: false,
+      error: "rate_limited",
+      retryAfterSeconds: 2,
+    });
+
+    handlerNow += 2_000;
+    expect((await sendFromIp("198.51.100.4")).status).toBe(200);
+
+    const hashA = await hashRateLimitKey("token-a");
+    const hashB = await hashRateLimitKey("token-a");
+    expect(hashA).toBe(hashB);
+    expect(hashA).not.toContain("token-a");
+  });
+
+  it("handles /health, validation errors, worker export, and zero payload logging", async () => {
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const infoSpy = vi.spyOn(console, "info").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      const handler = createPushRelayHandler({
+        fetch: async () => new Response(JSON.stringify({ name: "m1" }), { status: 200 }),
+        fcm: {
+          projectId: "p",
+          getAccessToken: async () => "t",
+        },
+      });
+
+      const healthRes = await handler(new Request("https://relay.example/health"));
+      expect(healthRes.status).toBe(200);
+      expect(await healthRes.json()).toEqual({
+        ok: true,
+        service: "anyprojects-push-relay",
+        apnsConfigured: false,
+        fcmConfigured: true,
+      });
+
+      const invalidPlatformRes = await handler(
+        new Request("https://relay.example/v1/push", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            platform: "windows",
+            pushToken: "tok",
+            kind: "worker_finished",
+            privacyMode: "summary",
+            title: "TOP_SECRET_TITLE",
+            body: "TOP_SECRET_BODY",
+            projectId: null,
+            encryptedRoutesHint: "TOP_SECRET_HINT",
+          }),
+        }),
+      );
+      expect(invalidPlatformRes.status).toBe(400);
+      const invalidText = await invalidPlatformRes.text();
+      expect(invalidText).not.toContain("TOP_SECRET");
+
+      const unconfiguredIosRes = await handler(
+        new Request("https://relay.example/v1/push", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            platform: "ios",
+            pushToken: "ios-tok",
+            kind: "worker_finished",
+            privacyMode: "summary",
+            title: "TOP_SECRET_TITLE",
+            body: "TOP_SECRET_BODY",
+            projectId: null,
+          }),
+        }),
+      );
+      expect(unconfiguredIosRes.status).toBe(503);
+
+      const okRes = await handler(
+        new Request("https://relay.example/v1/push", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            platform: "android",
+            pushToken: "android-tok",
+            kind: "worker_finished",
+            privacyMode: "summary",
+            title: "TOP_SECRET_TITLE",
+            body: "TOP_SECRET_BODY",
+            projectId: null,
+            encryptedRoutesHint: "TOP_SECRET_HINT",
+          }),
+        }),
+      );
+      expect(okRes.status).toBe(200);
+
+      expect(logSpy).not.toHaveBeenCalled();
+      expect(infoSpy).not.toHaveBeenCalled();
+      expect(warnSpy).not.toHaveBeenCalled();
+      expect(errorSpy).not.toHaveBeenCalled();
+
+      // Cloudflare worker default export check
+      const workerHealth = await workerDefault.fetch(
+        new Request("https://relay.example/health"),
+        {},
+      );
+      expect(workerHealth.status).toBe(200);
+      expect(await workerHealth.json()).toEqual({
+        ok: true,
+        service: "anyprojects-push-relay",
+        apnsConfigured: false,
+        fcmConfigured: false,
+      });
+    } finally {
+      logSpy.mockRestore();
+      infoSpy.mockRestore();
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("runs standalone Node HTTP server wrapping the Fetch handler", async () => {
+    const instance = await startPushRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      config: {
+        fetch: async () => new Response(JSON.stringify({ name: "m-node" }), { status: 200 }),
+        fcm: {
+          projectId: "node-proj",
+          getAccessToken: async () => "node-tok",
+        },
+      },
+    });
+
+    try {
+      const health = await fetch(`http://127.0.0.1:${instance.port}/health`);
+      expect(health.status).toBe(200);
+      expect(await health.json()).toMatchObject({ ok: true, fcmConfigured: true });
+
+      const push = await fetch(`http://127.0.0.1:${instance.port}/v1/push`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          platform: "android",
+          pushToken: "node-device-tok",
+          kind: "worker_finished",
+          privacyMode: "summary",
+          title: "Done",
+          body: "Ready",
+          projectId: "proj_node",
+        }),
+      });
+      expect(push.status).toBe(200);
+      expect(await push.json()).toEqual({
+        ok: true,
+        status: "sent",
+        messageName: "m-node",
+      });
+    } finally {
+      await instance.close();
+    }
+  });
+});

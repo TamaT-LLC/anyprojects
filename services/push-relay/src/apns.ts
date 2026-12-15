@@ -1,0 +1,279 @@
+import {
+  type EncryptedRoutesHint,
+  type FetchLike,
+  isTrustedPermissionPush,
+  isUrgentPushKind,
+  type PushDispatchRequest,
+  type PushDispatchResult,
+  type PushPrivacyMode,
+  type PushTrustLevel,
+} from "./types.js";
+
+const APNS_PRODUCTION_BASE_URL = "https://api.push.apple.com";
+const APNS_SANDBOX_BASE_URL = "https://api.sandbox.push.apple.com";
+const APNS_JWT_REFRESH_INTERVAL_SECONDS = 50 * 60;
+
+export interface ApnsConfig {
+  readonly teamId: string;
+  readonly keyId: string;
+  readonly bundleId: string;
+  readonly privateKeyPem?: string;
+  readonly signingKey?: CryptoKey;
+  readonly useSandbox?: boolean;
+  readonly endpointBaseUrl?: string;
+  readonly fetch?: FetchLike;
+  readonly now?: () => number;
+}
+
+export interface ApnsJwtSignOptions {
+  readonly teamId: string;
+  readonly keyId: string;
+  readonly privateKeyPem?: string;
+  readonly signingKey?: CryptoKey;
+  readonly issuedAtSeconds?: number;
+}
+
+export interface ApnsPayload {
+  readonly aps: {
+    readonly alert: {
+      readonly title: string;
+      readonly body: string;
+    };
+    readonly sound: string;
+    readonly "interruption-level": "time-sensitive" | "active";
+    readonly category?: "TRUSTED_PERMISSION";
+  };
+  readonly kind: string;
+  readonly privacyMode: PushPrivacyMode;
+  readonly projectId: string | null;
+  readonly threadId?: string;
+  readonly permissionId?: string;
+  readonly suggestionId?: string;
+  readonly arenaId?: string;
+  readonly trustLevel?: PushTrustLevel;
+  readonly encryptedRoutesHint?: EncryptedRoutesHint;
+}
+
+export interface ApnsClient {
+  send(request: PushDispatchRequest): Promise<PushDispatchResult>;
+  getAuthToken(): Promise<string>;
+}
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const chunk = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...chunk);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function utf8ToBase64Url(value: string): string {
+  return bytesToBase64Url(new TextEncoder().encode(value));
+}
+
+function pemToDerBytes(pem: string): Uint8Array<ArrayBuffer> {
+  const normalized = pem
+    .replace(/\\n/g, "\n")
+    .replace(/-----BEGIN [^-]+-----/g, "")
+    .replace(/-----END [^-]+-----/g, "")
+    .replace(/\s+/g, "");
+  if (normalized.length === 0) {
+    throw new Error("APNs private key PEM is empty");
+  }
+  const binary = atob(normalized);
+  const buffer = new ArrayBuffer(binary.length);
+  const bytes = new Uint8Array(buffer);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export async function importApnsSigningKey(privateKeyPem: string): Promise<CryptoKey> {
+  const derBytes = pemToDerBytes(privateKeyPem);
+  return crypto.subtle.importKey("pkcs8", derBytes, { name: "ECDSA", namedCurve: "P-256" }, false, [
+    "sign",
+  ]);
+}
+
+/**
+ * Signs an Apple Push Notification service (APNs) ES256 provider JWT
+ * using WebCrypto `crypto.subtle` (compatible with Cloudflare Workers & Node 24).
+ */
+export async function signApnsJwt(options: ApnsJwtSignOptions): Promise<string> {
+  const key =
+    options.signingKey ??
+    (options.privateKeyPem !== undefined
+      ? await importApnsSigningKey(options.privateKeyPem)
+      : undefined);
+  if (key === undefined) {
+    throw new Error("APNs signing key or privateKeyPem is required");
+  }
+
+  const iat = options.issuedAtSeconds ?? Math.floor(Date.now() / 1_000);
+  const headerSegment = utf8ToBase64Url(JSON.stringify({ alg: "ES256", kid: options.keyId }));
+  const payloadSegment = utf8ToBase64Url(JSON.stringify({ iss: options.teamId, iat }));
+  const signingInput = `${headerSegment}.${payloadSegment}`;
+  const signatureBuffer = await crypto.subtle.sign(
+    { name: "ECDSA", hash: "SHA-256" },
+    key,
+    new TextEncoder().encode(signingInput),
+  );
+  const signatureSegment = bytesToBase64Url(new Uint8Array(signatureBuffer));
+  return `${signingInput}.${signatureSegment}`;
+}
+
+export function buildApnsPayload(request: PushDispatchRequest): ApnsPayload {
+  const interruptionLevel = isUrgentPushKind(request.kind) ? "time-sensitive" : "active";
+  const aps: {
+    alert: { title: string; body: string };
+    sound: string;
+    "interruption-level": "time-sensitive" | "active";
+    category?: "TRUSTED_PERMISSION";
+  } = {
+    alert: {
+      title: request.title,
+      body: request.body,
+    },
+    sound: "default",
+    "interruption-level": interruptionLevel,
+  };
+
+  // NEVER attach interactive approval categories for untrusted_approval or untrusted sources.
+  if (isTrustedPermissionPush(request)) {
+    aps.category = "TRUSTED_PERMISSION";
+  }
+
+  const payload: {
+    aps: typeof aps;
+    kind: string;
+    privacyMode: PushPrivacyMode;
+    projectId: string | null;
+    threadId?: string;
+    permissionId?: string;
+    suggestionId?: string;
+    arenaId?: string;
+    trustLevel?: PushTrustLevel;
+    encryptedRoutesHint?: EncryptedRoutesHint;
+  } = {
+    aps,
+    kind: request.kind,
+    privacyMode: request.privacyMode,
+    projectId: request.projectId,
+  };
+
+  if (request.threadId !== undefined) {
+    payload.threadId = request.threadId;
+  }
+  if (request.permissionId !== undefined) {
+    payload.permissionId = request.permissionId;
+  }
+  if (request.suggestionId !== undefined) {
+    payload.suggestionId = request.suggestionId;
+  }
+  if (request.arenaId !== undefined) {
+    payload.arenaId = request.arenaId;
+  }
+  if (request.trustLevel !== undefined) {
+    payload.trustLevel = request.trustLevel;
+  }
+  if (request.encryptedRoutesHint !== undefined) {
+    payload.encryptedRoutesHint = request.encryptedRoutesHint;
+  }
+
+  return payload;
+}
+
+export function createApnsClient(config: ApnsConfig): ApnsClient {
+  const fetchImpl: FetchLike = config.fetch ?? globalThis.fetch;
+  const now = config.now ?? (() => Date.now());
+  const baseUrl = (
+    config.endpointBaseUrl ?? (config.useSandbox ? APNS_SANDBOX_BASE_URL : APNS_PRODUCTION_BASE_URL)
+  ).replace(/\/+$/g, "");
+
+  let cachedKeyPromise: Promise<CryptoKey> | undefined;
+  let cachedJwt: { token: string; issuedAtSeconds: number } | undefined;
+
+  async function getSigningKey(): Promise<CryptoKey> {
+    if (config.signingKey !== undefined) {
+      return config.signingKey;
+    }
+    if (config.privateKeyPem === undefined) {
+      throw new Error("APNs configuration requires privateKeyPem or signingKey");
+    }
+    if (cachedKeyPromise === undefined) {
+      cachedKeyPromise = importApnsSigningKey(config.privateKeyPem);
+    }
+    return cachedKeyPromise;
+  }
+
+  async function getAuthToken(): Promise<string> {
+    const currentSeconds = Math.floor(now() / 1_000);
+    if (
+      cachedJwt !== undefined &&
+      currentSeconds - cachedJwt.issuedAtSeconds < APNS_JWT_REFRESH_INTERVAL_SECONDS
+    ) {
+      return cachedJwt.token;
+    }
+    const signingKey = await getSigningKey();
+    const token = await signApnsJwt({
+      teamId: config.teamId,
+      keyId: config.keyId,
+      signingKey,
+      issuedAtSeconds: currentSeconds,
+    });
+    cachedJwt = { token, issuedAtSeconds: currentSeconds };
+    return token;
+  }
+
+  async function send(request: PushDispatchRequest): Promise<PushDispatchResult> {
+    const jwt = await getAuthToken();
+    const payload = buildApnsPayload(request);
+    const urgent = isUrgentPushKind(request.kind);
+    const url = `${baseUrl}/3/device/${encodeURIComponent(request.pushToken)}`;
+
+    const response = await fetchImpl(url, {
+      method: "POST",
+      headers: {
+        authorization: `bearer ${jwt}`,
+        "apns-topic": config.bundleId,
+        "apns-push-type": "alert",
+        "apns-priority": urgent ? "10" : "5",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(payload),
+    });
+
+    if (response.status === 200) {
+      const apnsId = response.headers.get("apns-id") ?? undefined;
+      return apnsId !== undefined
+        ? { ok: true, status: "sent", apnsId }
+        : { ok: true, status: "sent" };
+    }
+
+    let reason: string | undefined;
+    try {
+      const text = await response.text();
+      if (text.length > 0) {
+        const parsed = JSON.parse(text) as { reason?: unknown };
+        if (typeof parsed.reason === "string" && parsed.reason.length > 0) {
+          reason = parsed.reason;
+        }
+      }
+    } catch {
+      // Ignore malformed upstream error bodies.
+    }
+
+    if (response.status === 410 || reason === "Unregistered" || reason === "BadDeviceToken") {
+      return { ok: false, status: "unregistered" };
+    }
+
+    return reason !== undefined
+      ? { ok: false, status: "error", httpStatus: response.status, reason }
+      : { ok: false, status: "error", httpStatus: response.status };
+  }
+
+  return { send, getAuthToken };
+}
