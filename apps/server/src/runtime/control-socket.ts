@@ -183,6 +183,7 @@ export interface ControlSocketTransport {
   on(event: "close", listener: () => void): unknown;
   write(chunk: string): unknown;
   pause?(): unknown;
+  destroySoon?(): unknown;
   destroy(): unknown;
 }
 
@@ -260,6 +261,7 @@ export class ControlSocketServer {
   private readonly platform: NodeJS.Platform;
   private readonly sessions = new Set<SessionState>();
   private readonly subscribedSessions = new Set<SessionState>();
+  private readonly transports = new Set<ControlSocketTransport>();
   private unsubscribeNotifications: (() => void) | null = null;
   private server: Server | null = null;
   private sockPath: string | null = null;
@@ -389,6 +391,10 @@ export class ControlSocketServer {
     }
     this.sessions.clear();
     this.subscribedSessions.clear();
+    for (const transport of [...this.transports]) {
+      transport.destroy();
+    }
+    this.transports.clear();
     this.unsubscribeNotifications?.();
     this.unsubscribeNotifications = null;
     const server = this.server;
@@ -410,12 +416,18 @@ export class ControlSocketServer {
   }
 
   attachTransport(socket: ControlSocketTransport): void {
+    this.transports.add(socket);
     const { state, session } = this.openSession((line) => {
       if (!socket.destroyed && socket.writable) {
         socket.write(line);
       }
     });
+    let gracefulClose = false;
     state.onClose(() => {
+      if (gracefulClose && typeof socket.destroySoon === "function") {
+        socket.destroySoon();
+        return;
+      }
       socket.destroy();
     });
     let buffer = "";
@@ -428,6 +440,7 @@ export class ControlSocketServer {
       pendingBytes = 0;
       socket.pause?.();
       chain = chain.finally(() => {
+        gracefulClose = true;
         session.close();
       });
     };
@@ -471,9 +484,15 @@ export class ControlSocketServer {
       }
     });
     socket.on("error", () => {
+      this.transports.delete(socket);
+      gracefulClose = false;
       session.close();
+      if (!socket.destroyed) {
+        socket.destroy();
+      }
     });
     socket.on("close", () => {
+      this.transports.delete(socket);
       session.close();
     });
   }

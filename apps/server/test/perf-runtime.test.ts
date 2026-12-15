@@ -1965,20 +1965,31 @@ describe("CodeRabbit & Round 2 edge-case regressions (git, concurrency, control-
       const emitter = new EventEmitter();
       const written: string[] = [];
       let destroyed = false;
+      let ending = false;
       let paused = false;
+      let destroyCalls = 0;
+      let destroySoonCalls = 0;
       const transport: ControlSocketTransport & {
         emitChunk(chunk: string): void;
         readonly written: string[];
         readonly isPaused: boolean;
+        readonly destroyCalls: number;
+        readonly destroySoonCalls: number;
       } = {
         get destroyed() {
           return destroyed;
         },
         get writable() {
-          return !destroyed;
+          return !destroyed && !ending;
         },
         get isPaused() {
           return paused;
+        },
+        get destroyCalls() {
+          return destroyCalls;
+        },
+        get destroySoonCalls() {
+          return destroySoonCalls;
         },
         written,
         setEncoding() {
@@ -1996,7 +2007,17 @@ describe("CodeRabbit & Round 2 edge-case regressions (git, concurrency, control-
           paused = true;
           return transport;
         },
+        destroySoon() {
+          destroySoonCalls += 1;
+          ending = true;
+          if (!destroyed) {
+            destroyed = true;
+            emitter.emit("close");
+          }
+          return transport;
+        },
         destroy() {
+          destroyCalls += 1;
           if (!destroyed) {
             destroyed = true;
             emitter.emit("close");
@@ -2113,6 +2134,8 @@ describe("CodeRabbit & Round 2 edge-case regressions (git, concurrency, control-
         id: "drain-before-nl",
         ok: true,
       });
+      expect(oversizeAfterNl.destroySoonCalls).toBe(1);
+      expect(oversizeAfterNl.destroyCalls).toBe(0);
       expect(oversizeAfterNl.destroyed).toBe(true);
 
       drainCalls.length = 0;
@@ -2132,10 +2155,36 @@ describe("CodeRabbit & Round 2 edge-case regressions (git, concurrency, control-
         id: "drain-before-tail",
         ok: true,
       });
+      expect(oversizeTail.destroySoonCalls).toBe(1);
+      expect(oversizeTail.destroyCalls).toBe(0);
       expect(oversizeTail.destroyed).toBe(true);
 
-      // 3. send() catches encodeControlSocketLine failures, closes connection, and never rejects handleLine
+      // Verify subscribed session is unsubscribed before destroySoon so subsequent pushes never write
+      const subBeforeOversize = createFakeTransport();
+      ctrl.attachTransport(subBeforeOversize);
+      const subLine = JSON.stringify({
+        kind: "request",
+        id: "sub-before-oversize",
+        method: "notifications.subscribe",
+      });
+      subBeforeOversize.emitChunk(`${subLine}\n${"x".repeat(1024 * 1024 + 1)}\n`);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(subBeforeOversize.written).toHaveLength(1);
+      expect(subBeforeOversize.destroySoonCalls).toBe(1);
+      expect(subBeforeOversize.destroyCalls).toBe(0);
+      hub.publish({ kind: "worker_finished", projectId: "p1", title: "After", body: "ignored" });
+      expect(subBeforeOversize.written).toHaveLength(1);
+
+      // 3. send() catches encodeControlSocketLine failures, closes connection immediately via destroy(), and never rejects handleLine
       returnUnserializable = true;
+      const encTransport = createFakeTransport();
+      ctrl.attachTransport(encTransport);
+      encTransport.emitChunk(
+        `${JSON.stringify({ kind: "request", id: "enc-transport", method: "status" })}\n`,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      expect(encTransport.destroyCalls).toBe(1);
+      expect(encTransport.destroySoonCalls).toBe(0);
       const directWritten: string[] = [];
       const directSession = ctrl.createSession((line) => directWritten.push(line));
       await expect(

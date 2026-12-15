@@ -10,7 +10,9 @@ import {
   readlink,
   realpath,
   rm,
+  stat,
   unlink,
+  utimes,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -1144,8 +1146,19 @@ export class GitCheckpointService {
 
         // Run independent read-only lookups in parallel with temporary-index staging (`git add -A`)
         stagePromise = (async () => {
-          if (await pathExists(realIndexPath)) {
-            await copyFile(realIndexPath, tmpIndexPath);
+          const indexStat = await stat(realIndexPath).catch(() => null);
+          if (indexStat) {
+            try {
+              await copyFile(realIndexPath, tmpIndexPath);
+              // Floor copied index mtime to whole seconds of the original index so copying
+              // onto a newer timestamp never defeats Git's racy-git check for same-second edits.
+              const floorSec = Math.floor(indexStat.mtimeMs / 1000);
+              await utimes(tmpIndexPath, floorSec, floorSec);
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+                throw err;
+              }
+            }
           }
           await runGit(worktreePath, ["add", "-A"], tempEnv);
         })();
