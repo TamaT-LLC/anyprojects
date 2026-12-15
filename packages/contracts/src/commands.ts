@@ -1,4 +1,11 @@
 import type {
+  CloudflaredMode,
+  PushPlatform,
+  PushPrivacyMode,
+  PushSubscriptionFilter,
+  RemoteSleepPolicy,
+} from "./companion-e2ee.js";
+import type {
   CircuitBreakerState,
   CoordinatorViolationKind,
   InboxItemKind,
@@ -1005,6 +1012,36 @@ export type ClientCommandPayload =
       readonly enabled: boolean;
     }
   | {
+      /** System (daemon-wide, local-only). Success replies with a `mobile.pairingTicketIssued` frame. */
+      readonly type: "IssueMobilePairingTicket";
+      readonly suggestedDeviceName?: string;
+      readonly scope?: RemoteScope;
+      readonly ttlMs?: number;
+    }
+  | {
+      /** System (daemon-wide, local-only): configure LAN/mDNS, Tailscale, Cloudflared, and sleep policy. */
+      readonly type: "ConfigureCompanionTransports";
+      readonly lanEnabled?: boolean;
+      readonly tailscaleEnabled?: boolean;
+      readonly cloudflaredEnabled?: boolean;
+      readonly cloudflaredMode?: CloudflaredMode;
+      readonly sleepPolicy?: RemoteSleepPolicy;
+    }
+  | {
+      /** System (daemon-wide, supervisor+): register or update push notification token & filter. */
+      readonly type: "RegisterPushSubscription";
+      readonly platform: PushPlatform;
+      readonly pushToken: string;
+      readonly privacyMode?: PushPrivacyMode;
+      readonly filter?: PushSubscriptionFilter;
+      readonly relayUrl?: string;
+    }
+  | {
+      /** System (daemon-wide, supervisor+): remove push notification registration. */
+      readonly type: "UnregisterPushSubscription";
+      readonly pushToken?: string;
+    }
+  | {
       /** System (daemon-wide): stop accepting new turns and wait for in-flight turns. */
       readonly type: "BeginDaemonDrain";
       readonly reason?: string;
@@ -1030,6 +1067,10 @@ export type SystemClientCommandType =
   | "IssueDeviceToken"
   | "RevokeDeviceToken"
   | "ConfigureTailscaleServe"
+  | "IssueMobilePairingTicket"
+  | "ConfigureCompanionTransports"
+  | "RegisterPushSubscription"
+  | "UnregisterPushSubscription"
   | "BeginDaemonDrain"
   | "CancelDaemonDrain"
   | "ForceInterruptAndDrain";
@@ -1048,6 +1089,10 @@ export const SYSTEM_CLIENT_COMMAND_TYPES: readonly SystemClientCommandType[] = [
   "IssueDeviceToken",
   "RevokeDeviceToken",
   "ConfigureTailscaleServe",
+  "IssueMobilePairingTicket",
+  "ConfigureCompanionTransports",
+  "RegisterPushSubscription",
+  "UnregisterPushSubscription",
   "BeginDaemonDrain",
   "CancelDaemonDrain",
   "ForceInterruptAndDrain",

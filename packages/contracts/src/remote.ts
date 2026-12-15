@@ -29,6 +29,8 @@ export interface PairedDeviceRecord {
   readonly scope: RemoteScope;
   /** First `DEVICE_TOKEN_PREFIX_LENGTH` chars of the token, for display/lookup only. */
   readonly tokenPrefix: string;
+  readonly authMethod?: "token" | "e2ee_key";
+  readonly publicKeyFingerprint?: string;
   readonly createdAt: number;
   /** `null` = never expires. */
   readonly expiresAt: number | null;
@@ -120,6 +122,10 @@ export const REMOTE_COMMAND_ACCESS: Readonly<Record<ClientCommandType, RemoteCom
   IssueDeviceToken: "local",
   RevokeDeviceToken: "local",
   ConfigureTailscaleServe: "local",
+  IssueMobilePairingTicket: "local",
+  ConfigureCompanionTransports: "local",
+  RegisterPushSubscription: "supervisor",
+  UnregisterPushSubscription: "supervisor",
 };
 
 /** Single source of truth for remote command gating (server enforcement + Web UI). */
@@ -162,6 +168,7 @@ export function isClientFrameAllowedForAuthContext(
     case "subscribe":
     case "requestBody":
     case "requestDiff":
+    case "clientPresence":
       return true;
     case "requestArenaPreview":
     case "releaseArenaPreview":

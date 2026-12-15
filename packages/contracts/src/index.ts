@@ -1,4 +1,5 @@
 export * from "./commands.js";
+export * from "./companion-e2ee.js";
 export * from "./daemon.js";
 export * from "./domain.js";
 export * from "./engines.js";

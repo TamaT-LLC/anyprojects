@@ -1,4 +1,5 @@
 import type { ClientCommandPayload } from "./commands.js";
+import type { CompanionTransportStatus, MobilePairingTicketQrPayload } from "./companion-e2ee.js";
 import type { DaemonStatusSnapshot } from "./daemon.js";
 import type {
   ArenaGroup,
@@ -167,6 +168,7 @@ export interface WorkspaceProjectionSnapshot {
   /** Phase 5 (daemon-wide): paired remote devices keyed by device id. Never includes tokens. */
   readonly pairedDevices?: Readonly<Record<string, PairedDeviceRecord>>;
   readonly tailscaleStatus?: TailscaleStatus | null;
+  readonly companionStatus?: CompanionTransportStatus | null;
   readonly daemonStatus?: DaemonStatusSnapshot | null;
   /** How THIS connection is authenticated; omitted = local (Phase 1-4 behavior). */
   readonly authContext?: RemoteAuthContext;
@@ -271,6 +273,12 @@ export type ServerFrame =
       readonly t: "device.tokenIssued";
       readonly commandId: string;
       readonly issued: IssuedDeviceToken;
+    }
+  | {
+      /** Sent ONLY to the client that issued `IssueMobilePairingTicket`, before its `command.ack`. */
+      readonly t: "mobile.pairingTicketIssued";
+      readonly commandId: string;
+      readonly qrPayload: MobilePairingTicketQrPayload;
     };
 
 export type ClientFrame =
@@ -305,6 +313,10 @@ export type ClientFrame =
       readonly t: "requestDiff";
       readonly threadId: string;
       readonly requestId?: string;
+    }
+  | {
+      readonly t: "clientPresence";
+      readonly foreground: boolean;
     }
   | {
       readonly t: "command";
