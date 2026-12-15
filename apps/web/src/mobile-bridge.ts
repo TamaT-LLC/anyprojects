@@ -1,3 +1,11 @@
+import type {
+  CompanionRouteKind,
+  PushPrivacyMode,
+  PushSubscriptionFilter,
+  RemoteScope,
+} from "@anyprojects/contracts";
+import type { WebSocketLike } from "./ws-client.js";
+
 /**
  * Thin DI / global bridge boundary between `@anyprojects/web` and native mobile shells
  * (Capacitor iOS / Android). `apps/web` never imports `@capacitor/*`; the native wrapper
@@ -21,6 +29,10 @@ export interface MobileHostSummary {
   readonly hostKeyFingerprint: string;
   readonly activeTransport?: MobileRouteTransport | undefined;
   readonly activeRouteLabel?: string | undefined;
+  readonly routeKind?: CompanionRouteKind | undefined;
+  readonly wsUrl?: string | undefined;
+  readonly scope?: RemoteScope | undefined;
+  readonly biometricsEnabled?: boolean | undefined;
   readonly connected: boolean;
   readonly lastConnectedAt?: number | undefined;
   readonly pendingAttentionCount?: number | undefined;
@@ -34,6 +46,7 @@ export interface MobileHostSettingsPatch {
   readonly hostName?: string | undefined;
   readonly preferredTransport?: MobileRouteTransport | "auto" | undefined;
   readonly customRouteUrl?: string | undefined;
+  readonly biometricsEnabled?: boolean | undefined;
 }
 
 export interface MobilePushSettings {
@@ -41,6 +54,8 @@ export interface MobilePushSettings {
   readonly permissions: boolean;
   readonly taskCompleted: boolean;
   readonly errors: boolean;
+  readonly privacyMode?: PushPrivacyMode | undefined;
+  readonly filter?: PushSubscriptionFilter | undefined;
   readonly quietHoursEnabled?: boolean | undefined;
   readonly quietHoursStart?: string | undefined;
   readonly quietHoursEnd?: string | undefined;
@@ -65,15 +80,20 @@ export interface MobileHostStateSnapshot {
   readonly hosts: readonly MobileHostSummary[];
   readonly activeHostId: string | null;
   readonly activeRouteLabel: string | null;
+  readonly activeWsUrl?: string | null | undefined;
+  readonly activeRouteKind?: CompanionRouteKind | null | undefined;
+  readonly hostSwitched?: boolean | undefined;
 }
 
 export type MobileUnsubscribe = () => void;
 
 export interface MobilePlatformBridge {
   readonly platform: MobilePlatform;
+  readonly createSocket?: ((url: string) => WebSocketLike) | undefined;
   getHosts(): Promise<readonly MobileHostSummary[]> | readonly MobileHostSummary[];
   getActiveHostId(): string | null | Promise<string | null>;
   getActiveRouteLabel(): string | null | Promise<string | null>;
+  getActiveWsUrl?: (() => string | null | Promise<string | null>) | undefined;
   selectHost(hostId: string): Promise<void> | void;
   scanPairingQr(): Promise<MobileScannedPairingQr | null>;
   removeHost(hostId: string): Promise<void> | void;
@@ -81,6 +101,7 @@ export interface MobilePlatformBridge {
   haptic(kind: MobileHapticKind): Promise<void> | void;
   onDeepLink(cb: (event: MobileDeepLinkEvent) => void): MobileUnsubscribe;
   onHostStateChanged(cb: (snapshot: MobileHostStateSnapshot) => void): MobileUnsubscribe;
+  onReconnectRequested?: ((cb: () => void) => MobileUnsubscribe) | undefined;
   getPushSettings(hostId: string): Promise<MobilePushSettings> | MobilePushSettings;
   updatePushSettings(
     hostId: string,

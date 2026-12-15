@@ -13,9 +13,11 @@ import type {
   GoalDraftState,
 } from "./components/SharedContextPanel.js";
 import type { TaskBoardViewMode } from "./components/TaskBoard.js";
+import { isMobileShell } from "./mobile-bridge.js";
 import type { ModelChoice } from "./model-options.js";
 
 export const UI_SESSION_STORAGE_KEY = "anyprojects.ui.session.v1";
+export const MOBILE_MODEL_PREFERENCES_KEY_PREFIX = "anyprojects.mobile.models.v1:";
 
 export interface PersistedUiSessionState {
   readonly selectedProjectId?: string;
@@ -214,6 +216,71 @@ export function saveDesktopModelPreferences(state: ModelPreferences) {
   }
 }
 
+function resolveDefaultLocalStorage(): Storage | null {
+  try {
+    return typeof globalThis.localStorage !== "undefined" ? globalThis.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+export function loadMobileModelPreferences(
+  hostId: string,
+  storage?: Storage | null,
+): ModelPreferences {
+  const normalizedHostId = hostId.trim();
+  if (!normalizedHostId) {
+    return {};
+  }
+  const target = storage === undefined ? resolveDefaultLocalStorage() : storage;
+  if (!target) {
+    return {};
+  }
+  try {
+    const raw = target.getItem(`${MOBILE_MODEL_PREFERENCES_KEY_PREFIX}${normalizedHostId}`);
+    if (!raw) {
+      return {};
+    }
+    const data: unknown = JSON.parse(raw);
+    if (!isPlainRecord(data)) {
+      return {};
+    }
+    return {
+      chatOptions: desktopOptions(data["chatOptions"]),
+      recentModels: recentChoices(data["recentModels"]) ?? [],
+    };
+  } catch {
+    return {};
+  }
+}
+
+export function saveMobileModelPreferences(
+  hostId: string,
+  state: ModelPreferences,
+  storage?: Storage | null,
+): void {
+  const normalizedHostId = hostId.trim();
+  if (!normalizedHostId) {
+    return;
+  }
+  const target = storage === undefined ? resolveDefaultLocalStorage() : storage;
+  if (!target) {
+    return;
+  }
+  try {
+    // RAM-only protection: never persist drafts, tokens, or message text; store only model choices.
+    target.setItem(
+      `${MOBILE_MODEL_PREFERENCES_KEY_PREFIX}${normalizedHostId}`,
+      JSON.stringify({
+        chatOptions: desktopOptions(state.chatOptions),
+        recentModels: recentChoices(state.recentModels) ?? [],
+      }),
+    );
+  } catch {
+    // Ignore quota or private-mode storage errors
+  }
+}
+
 function isAppliedEngineConfig(value: unknown): value is AppliedEngineConfig {
   return (
     isPlainRecord(value) &&
@@ -231,6 +298,9 @@ function resolveDefaultStorage(): Storage | null {
 }
 
 export function loadPersistedUiSession(storage?: Storage | null): PersistedUiSessionState {
+  if (isMobileShell()) {
+    return {};
+  }
   const target = storage === undefined ? resolveDefaultStorage() : storage;
   if (!target) {
     return {};
@@ -301,6 +371,9 @@ export function savePersistedUiSession(
   state: PersistedUiSessionState,
   storage?: Storage | null,
 ): void {
+  if (isMobileShell()) {
+    return;
+  }
   const target = storage === undefined ? resolveDefaultStorage() : storage;
   if (!target) {
     return;

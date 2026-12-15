@@ -1,12 +1,18 @@
 import {
   type ClientCommandPayload,
   type ClientFrame,
+  type CloudflaredMode,
   type EngineId,
   isClientFrameAllowedForAuthContext,
   type ModelCatalog,
   type PermissionDecision,
+  type PushPlatform,
+  type PushPrivacyMode,
+  type PushSubscriptionFilter,
+  parseMobilePairingQrPayload,
   REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
   type RemoteScope,
+  type RemoteSleepPolicy,
   type RepositoryDirectory,
   type RoutingPreset,
   type ServerFrame,
@@ -146,6 +152,12 @@ function isServerFrame(value: unknown): value is ServerFrame {
   if (t === "diff") {
     return obj.requestId === undefined || typeof obj.requestId === "string";
   }
+  if (t === "mobile.pairingTicketIssued") {
+    const frame = value as { commandId?: unknown; qrPayload?: unknown };
+    return (
+      typeof frame.commandId === "string" && parseMobilePairingQrPayload(frame.qrPayload) !== null
+    );
+  }
   return (
     t === "snapshot" ||
     t === "stream.reset" ||
@@ -196,11 +208,19 @@ function resolveConfiguredWsTrustOptions(options: WorkspaceWsClientOptions): WsT
   };
 }
 
+export interface SwitchEndpointOptions {
+  readonly url: string;
+  readonly pairingToken?: string | null;
+  readonly createSocket?: (url: string) => WebSocketLike;
+  readonly trustedWsOrigins?: readonly string[];
+  readonly allowTailscaleWss?: boolean;
+}
+
 export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   const { store } = options;
-  const wsUrl = resolveWsUrl(options.url);
-  const wsTrustOptions = resolveConfiguredWsTrustOptions(options);
-  const createSocket =
+  let activeWsUrl = resolveWsUrl(options.url);
+  let activeWsTrustOptions = resolveConfiguredWsTrustOptions(options);
+  let activeCreateSocket =
     options.createSocket ?? ((url: string) => new WebSocket(url) as unknown as WebSocketLike);
 
   const [status, setStatus] = createSignal<ConnectionStatus>("disconnected");
@@ -210,7 +230,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   const consumedToken =
     options.pairingToken !== undefined ? options.pairingToken : consumePairingTokenFromWindow();
   let pairingToken: string | null =
-    consumedToken !== null && isTrustedPairingTokenWsUrl(wsUrl, wsTrustOptions)
+    consumedToken !== null && isTrustedPairingTokenWsUrl(activeWsUrl, activeWsTrustOptions)
       ? consumedToken
       : null;
   const [hasPairingToken, setHasPairingToken] = createSignal(pairingToken !== null);
@@ -361,8 +381,8 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     sendSubscribe(false);
   }
 
-  const localEndpoint = isLocalPreviewConnection(
-    wsUrl,
+  let localEndpoint = isLocalPreviewConnection(
+    activeWsUrl,
     typeof window === "undefined" ? undefined : window.location,
   );
   const canPreview = () => localEndpoint && store.state.authContext.mode === "local";
@@ -557,7 +577,9 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       store.clearDiffLoading();
     });
 
-    const ws = createSocket(appendPairingTokenToWsUrl(wsUrl, pairingToken, wsTrustOptions));
+    const ws = activeCreateSocket(
+      appendPairingTokenToWsUrl(activeWsUrl, pairingToken, activeWsTrustOptions),
+    );
     socket = ws;
 
     ws.onopen = () => {
@@ -693,7 +715,11 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   /** Reconnect with a pairing token pasted into the Remote Pairing gate (memory only). */
   function authenticateWithPairingToken(token: string): boolean {
     const trimmed = token.trim();
-    if (trimmed.length === 0 || disposed || !isTrustedPairingTokenWsUrl(wsUrl, wsTrustOptions)) {
+    if (
+      trimmed.length === 0 ||
+      disposed ||
+      !isTrustedPairingTokenWsUrl(activeWsUrl, activeWsTrustOptions)
+    ) {
       return false;
     }
     pairingToken = trimmed;
@@ -709,6 +735,101 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   function clearPairingToken(): void {
     pairingToken = null;
     setHasPairingToken(false);
+  }
+
+  /**
+   * Switches the active WebSocket endpoint (e.g., mobile route handoff LAN -> Tailscale -> Cloudflared
+   * or switching hosts), clearing pending stream coalescing, diff timers, and preview subscriptions
+   * before opening the new connection without auto-resending dropped commands.
+   */
+  function switchEndpoint(next: SwitchEndpointOptions): void {
+    if (disposed) {
+      return;
+    }
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (socket) {
+      releaseChatCommands();
+      forgetPreview(true);
+      const prev = socket;
+      socket = null;
+      prev.onopen = null;
+      prev.onclose = null;
+      prev.onerror = null;
+      prev.onmessage = null;
+      try {
+        prev.close(1000, "endpoint switch");
+      } catch {
+        // ignore close error on stale socket
+      }
+    }
+
+    activeWsUrl = resolveWsUrl(next.url);
+    if (next.createSocket !== undefined) {
+      activeCreateSocket = next.createSocket;
+    }
+    if (next.trustedWsOrigins !== undefined || next.allowTailscaleWss !== undefined) {
+      activeWsTrustOptions = resolveConfiguredWsTrustOptions({
+        ...options,
+        ...(next.trustedWsOrigins !== undefined ? { trustedWsOrigins: next.trustedWsOrigins } : {}),
+        ...(next.allowTailscaleWss !== undefined
+          ? { allowTailscaleWss: next.allowTailscaleWss }
+          : {}),
+      });
+    }
+    localEndpoint = isLocalPreviewConnection(
+      activeWsUrl,
+      typeof window === "undefined" ? undefined : window.location,
+    );
+
+    if (next.pairingToken !== undefined) {
+      pairingToken =
+        next.pairingToken !== null && isTrustedPairingTokenWsUrl(activeWsUrl, activeWsTrustOptions)
+          ? next.pairingToken
+          : null;
+    } else if (
+      pairingToken !== null &&
+      !isTrustedPairingTokenWsUrl(activeWsUrl, activeWsTrustOptions)
+    ) {
+      pairingToken = null;
+    }
+
+    batch(() => {
+      clearPendingStreams();
+      clearPendingQueries();
+      forgetPreview(false);
+      latestDiffRequestIdByThread.clear();
+      clearAllDiffTimers();
+      store.clearDiffLoading();
+      setHasPairingToken(pairingToken !== null);
+      setReconnectAttempt(0);
+      setAuthState("ok");
+    });
+
+    connect();
+  }
+
+  /** Cancels any pending backoff timer and reconnects immediately. */
+  function reconnectNow(): void {
+    if (disposed) {
+      return;
+    }
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    connect();
+  }
+
+  /** Reports mobile/browser foreground presence without queuing when disconnected. */
+  function setClientPresence(foreground: boolean): boolean {
+    const frame: ClientFrame = { t: "clientPresence", foreground };
+    if (!isClientFrameAllowedForAuthContext(frame, store.state.authContext)) {
+      return false;
+    }
+    return sendFrame(frame);
   }
 
   function disconnect(): void {
@@ -1547,6 +1668,82 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     return sendCommand({ type: "ConfigureTailscaleServe", enabled: input.enabled }, commandId);
   }
 
+  function issueMobilePairingTicket(
+    input: {
+      readonly suggestedDeviceName?: string;
+      readonly scope?: RemoteScope;
+      readonly ttlMs?: number;
+    } = {},
+  ) {
+    const commandId = ulid();
+    store.trackPendingCommand({ commandId, type: "IssueMobilePairingTicket" });
+    return sendCommand(
+      {
+        type: "IssueMobilePairingTicket",
+        ...(input.suggestedDeviceName !== undefined
+          ? { suggestedDeviceName: input.suggestedDeviceName }
+          : {}),
+        ...(input.scope !== undefined ? { scope: input.scope } : {}),
+        ...(input.ttlMs !== undefined ? { ttlMs: input.ttlMs } : {}),
+      },
+      commandId,
+    );
+  }
+
+  function configureCompanionTransports(input: {
+    readonly lanEnabled?: boolean;
+    readonly tailscaleEnabled?: boolean;
+    readonly cloudflaredEnabled?: boolean;
+    readonly cloudflaredMode?: CloudflaredMode;
+    readonly sleepPolicy?: RemoteSleepPolicy;
+  }) {
+    const commandId = ulid();
+    store.trackPendingCommand({ commandId, type: "ConfigureCompanionTransports" });
+    return sendCommand(
+      {
+        type: "ConfigureCompanionTransports",
+        ...(input.lanEnabled !== undefined ? { lanEnabled: input.lanEnabled } : {}),
+        ...(input.tailscaleEnabled !== undefined
+          ? { tailscaleEnabled: input.tailscaleEnabled }
+          : {}),
+        ...(input.cloudflaredEnabled !== undefined
+          ? { cloudflaredEnabled: input.cloudflaredEnabled }
+          : {}),
+        ...(input.cloudflaredMode !== undefined ? { cloudflaredMode: input.cloudflaredMode } : {}),
+        ...(input.sleepPolicy !== undefined ? { sleepPolicy: input.sleepPolicy } : {}),
+      },
+      commandId,
+    );
+  }
+
+  function registerPushSubscription(input: {
+    readonly platform: PushPlatform;
+    readonly pushToken: string;
+    readonly privacyMode?: PushPrivacyMode;
+    readonly filter?: PushSubscriptionFilter;
+    readonly relayUrl?: string;
+  }) {
+    const commandId = ulid();
+    store.trackPendingCommand({ commandId, type: "RegisterPushSubscription" });
+    return sendCommand(
+      {
+        type: "RegisterPushSubscription",
+        platform: input.platform,
+        pushToken: input.pushToken,
+        ...(input.privacyMode !== undefined ? { privacyMode: input.privacyMode } : {}),
+        ...(input.filter !== undefined ? { filter: input.filter } : {}),
+        ...(input.relayUrl !== undefined ? { relayUrl: input.relayUrl } : {}),
+      },
+      commandId,
+    );
+  }
+
+  function unregisterPushSubscription() {
+    const commandId = ulid();
+    store.trackPendingCommand({ commandId, type: "UnregisterPushSubscription" });
+    return sendCommand({ type: "UnregisterPushSubscription" }, commandId);
+  }
+
   function beginDaemonDrain(
     input: { readonly reason?: string; readonly pendingUpdateVersion?: string } = {},
   ) {
@@ -1586,6 +1783,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     store.dismissIssuedToken();
   }
 
+  function dismissPairingTicket(): void {
+    store.dismissPairingTicket();
+  }
+
   function dispose(): void {
     disposed = true;
     disconnect();
@@ -1600,13 +1801,18 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
 
   return {
-    wsUrl,
+    get wsUrl() {
+      return activeWsUrl;
+    },
     status,
     reconnectAttempt,
     authState,
     hasPairingToken,
     authenticateWithPairingToken,
     clearPairingToken,
+    switchEndpoint,
+    reconnectNow,
+    setClientPresence,
     connect,
     disconnect,
     dispose,
@@ -1653,10 +1859,15 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     issueDeviceToken,
     revokeDeviceToken,
     configureTailscaleServe,
+    issueMobilePairingTicket,
+    configureCompanionTransports,
+    registerPushSubscription,
+    unregisterPushSubscription,
     beginDaemonDrain,
     cancelDaemonDrain,
     forceInterruptAndDrain,
     dismissIssuedToken,
+    dismissPairingTicket,
   };
 }
 

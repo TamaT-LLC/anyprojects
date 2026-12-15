@@ -1,12 +1,14 @@
 import {
   type ArenaGroup,
   type ClientCommandType,
+  type CompanionTransportStatus,
   type DaemonStatusSnapshot,
   type EngineCircuitStatus,
   type EngineId,
   type IssuedDeviceToken,
   isCommandAllowedForAuthContext,
   LOCAL_AUTH_CONTEXT,
+  type MobilePairingTicketQrPayload,
   type PairedDeviceRecord,
   type Permission,
   type PermissionDecision,
@@ -49,7 +51,11 @@ import type { CreatePullRequestFormInput, PullRequestDraftState } from "./diff-d
 import { ENGINE_META } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
 import { type ProjectSettingsUpdateInput, reconcileSetupScriptSync } from "./inspector-helpers.js";
-import type { IssueDeviceTokenFormInput } from "./RemoteAccessPanel.js";
+import type {
+  ConfigureCompanionTransportsInput,
+  IssueDeviceTokenFormInput,
+  IssueMobilePairingFormInput,
+} from "./RemoteAccessPanel.js";
 import { type ChangeRepository, threadTarget } from "./RepositoryControls.js";
 import type {
   AppendContextEntryInput,
@@ -298,8 +304,10 @@ export interface RightInspectorProps {
   readonly subscriptionsById?: Readonly<Record<string, SubscriptionRecord>> | undefined;
   readonly pairedDevices?: readonly PairedDeviceRecord[] | undefined;
   readonly tailscaleStatus?: TailscaleStatus | null | undefined;
+  readonly companionStatus?: CompanionTransportStatus | null | undefined;
   readonly daemonStatus?: DaemonStatusSnapshot | null | undefined;
   readonly issuedDeviceToken?: IssuedDeviceToken | null | undefined;
+  readonly issuedPairingTicket?: MobilePairingTicketQrPayload | null | undefined;
   readonly nowMs?: number | undefined;
   readonly onBatchResolvePermissions?:
     | ((permissionIds: readonly string[], decision: PermissionDecision) => void)
@@ -309,9 +317,16 @@ export interface RightInspectorProps {
   readonly onPollSubscription?: ((subscriptionId: string) => void) | undefined;
   readonly onDeleteSubscription?: ((subscriptionId: string) => void) | undefined;
   readonly onConfigureTailscaleServe?: ((enabled: boolean) => void) | undefined;
+  readonly onConfigureCompanionTransports?:
+    | ((input: ConfigureCompanionTransportsInput) => void)
+    | undefined;
   readonly onIssueDeviceToken?: ((input: IssueDeviceTokenFormInput) => boolean) | undefined;
+  readonly onIssueMobilePairingTicket?:
+    | ((input: IssueMobilePairingFormInput) => boolean)
+    | undefined;
   readonly onRevokeDeviceToken?: ((deviceId: string) => void) | undefined;
   readonly onDismissIssuedToken?: (() => void) | undefined;
+  readonly onDismissPairingTicket?: (() => void) | undefined;
   readonly onBeginDrain?: (() => void) | undefined;
 }
 
@@ -620,7 +635,12 @@ export function RightInspector(props: RightInspectorProps) {
               >
                 <span class="ap-unsaved bg-rose-400" title="Worktree conflicts detected" />
               </Show>
-              <Show when={tab.id === "remote" && (isDaemonDraining() || props.issuedDeviceToken)}>
+              <Show
+                when={
+                  tab.id === "remote" &&
+                  (isDaemonDraining() || props.issuedDeviceToken || props.issuedPairingTicket)
+                }
+              >
                 <span
                   class="ap-unsaved bg-sky-400"
                   title={isDaemonDraining() ? "Daemon draining" : "Pairing token ready to copy"}
@@ -842,19 +862,30 @@ export function RightInspector(props: RightInspectorProps) {
               <RemoteAccessPanel
                 authContext={authContext()}
                 tailscaleStatus={props.tailscaleStatus ?? null}
+                companionStatus={props.companionStatus ?? null}
                 daemonStatus={props.daemonStatus ?? null}
                 pairedDevices={props.pairedDevices ?? []}
                 issuedDeviceToken={props.issuedDeviceToken ?? null}
+                issuedPairingTicket={props.issuedPairingTicket ?? null}
                 isConnected={props.isConnected}
                 nowMs={props.nowMs ?? Date.now()}
                 canConfigureTailscale={isAllowed("ConfigureTailscaleServe")}
+                canConfigureCompanion={isAllowed("ConfigureCompanionTransports")}
                 canIssueDeviceToken={isAllowed("IssueDeviceToken")}
+                canIssueMobilePairing={isAllowed("IssueMobilePairingTicket")}
                 canRevokeDeviceToken={isAllowed("RevokeDeviceToken")}
                 canBeginDrain={isAllowed("BeginDaemonDrain")}
                 onConfigureTailscaleServe={(enabled) => props.onConfigureTailscaleServe?.(enabled)}
+                onConfigureCompanionTransports={(input) =>
+                  props.onConfigureCompanionTransports?.(input)
+                }
                 onIssueDeviceToken={(input) => props.onIssueDeviceToken?.(input) ?? false}
+                onIssueMobilePairingTicket={(input) =>
+                  props.onIssueMobilePairingTicket?.(input) ?? false
+                }
                 onRevokeDeviceToken={(id) => props.onRevokeDeviceToken?.(id)}
                 onDismissIssuedToken={() => props.onDismissIssuedToken?.()}
+                onDismissPairingTicket={() => props.onDismissPairingTicket?.()}
                 onBeginDrain={() => props.onBeginDrain?.()}
               />
             </LazyPanelBoundary>

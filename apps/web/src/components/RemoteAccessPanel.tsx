@@ -1,15 +1,22 @@
 import {
+  buildMobilePairingDeepLink,
+  type CloudflaredMode,
+  type CompanionRouteEndpoint,
+  type CompanionTransportStatus,
   type DaemonStatusSnapshot,
   DEFAULT_DEVICE_TOKEN_TTL_MS,
   DEFAULT_REMOTE_SCOPE,
   type IssuedDeviceToken,
   isPairedDeviceActive,
+  type MobilePairingTicketQrPayload,
   type PairedDeviceRecord,
   type RemoteAuthContext,
   type RemoteScope,
+  type RemoteSleepPolicy,
   type TailscaleStatus,
 } from "@anyprojects/contracts";
-import { createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { renderQrSvg } from "../qr-svg.js";
 import { formatConnectionModeLabel, PAIRING_TOKEN_QUERY_PARAM } from "../remote-auth.js";
 import { ConfirmAction } from "./ConfirmationDialog.js";
 
@@ -111,6 +118,81 @@ function deviceStatusClass(status: PairedDeviceDisplayStatus): string {
   }
 }
 
+export const SLEEP_POLICY_OPTIONS: readonly {
+  readonly value: RemoteSleepPolicy;
+  readonly label: string;
+}[] = [
+  { value: "ac_only", label: "AC power only (Recommended)" },
+  { value: "always", label: "Always stay awake" },
+  { value: "off", label: "Off (Allow sleep)" },
+];
+
+export interface ConfigureCompanionTransportsInput {
+  readonly lanEnabled?: boolean;
+  readonly tailscaleEnabled?: boolean;
+  readonly cloudflaredEnabled?: boolean;
+  readonly cloudflaredMode?: CloudflaredMode;
+  readonly sleepPolicy?: RemoteSleepPolicy;
+}
+
+export interface IssueMobilePairingFormInput {
+  readonly suggestedDeviceName?: string;
+  readonly scope?: RemoteScope;
+}
+
+export interface ResolvedCompanionTransportDefaults {
+  readonly lanEnabled: boolean;
+  readonly tailscaleEnabled: boolean;
+  readonly cloudflaredEnabled: boolean;
+  readonly cloudflaredMode: CloudflaredMode;
+  readonly sleepPolicy: RemoteSleepPolicy;
+  readonly caffeinateActive: boolean;
+  readonly mdnsActive: boolean;
+  readonly cloudflaredRunning: boolean;
+  readonly cloudflaredPublicUrl: string | null;
+  readonly cloudflaredError?: string | undefined;
+  readonly activeRoutes: readonly CompanionRouteEndpoint[];
+}
+
+export function resolveCompanionTransportDefaults(
+  status: CompanionTransportStatus | null | undefined,
+): ResolvedCompanionTransportDefaults {
+  if (!status) {
+    return {
+      lanEnabled: false,
+      tailscaleEnabled: false,
+      cloudflaredEnabled: false,
+      cloudflaredMode: { kind: "quick" },
+      sleepPolicy: "ac_only",
+      caffeinateActive: false,
+      mdnsActive: false,
+      cloudflaredRunning: false,
+      cloudflaredPublicUrl: null,
+      activeRoutes: [],
+    };
+  }
+  return {
+    lanEnabled: status.lanEnabled,
+    tailscaleEnabled: status.tailscaleEnabled,
+    cloudflaredEnabled: status.cloudflaredEnabled,
+    cloudflaredMode: status.cloudflaredMode,
+    sleepPolicy: status.sleepPolicy,
+    caffeinateActive: status.caffeinateActive,
+    mdnsActive: status.mdnsActive,
+    cloudflaredRunning: status.cloudflaredRunning,
+    cloudflaredPublicUrl: status.cloudflaredPublicUrl,
+    ...(status.cloudflaredError !== undefined ? { cloudflaredError: status.cloudflaredError } : {}),
+    activeRoutes: status.activeRoutes,
+  };
+}
+
+export function formatPairingExpiryText(expiresAt: number, nowMs: number): string {
+  const remainingSec = Math.max(0, Math.ceil((expiresAt - nowMs) / 1000));
+  const mins = Math.floor(remainingSec / 60);
+  const secs = remainingSec % 60;
+  return remainingSec === 0 ? "Expired" : `Expires in ${mins}m ${String(secs).padStart(2, "0")}s`;
+}
+
 export interface IssueDeviceTokenFormInput {
   readonly deviceName: string;
   readonly scope: RemoteScope;
@@ -120,19 +202,30 @@ export interface IssueDeviceTokenFormInput {
 export interface RemoteAccessPanelProps {
   readonly authContext: RemoteAuthContext;
   readonly tailscaleStatus: TailscaleStatus | null;
+  readonly companionStatus?: CompanionTransportStatus | null | undefined;
   readonly daemonStatus: DaemonStatusSnapshot | null;
   readonly pairedDevices: readonly PairedDeviceRecord[];
   readonly issuedDeviceToken: IssuedDeviceToken | null;
+  readonly issuedPairingTicket?: MobilePairingTicketQrPayload | null | undefined;
   readonly isConnected: boolean;
   readonly nowMs: number;
   readonly canConfigureTailscale: boolean;
+  readonly canConfigureCompanion?: boolean | undefined;
   readonly canIssueDeviceToken: boolean;
+  readonly canIssueMobilePairing?: boolean | undefined;
   readonly canRevokeDeviceToken: boolean;
   readonly canBeginDrain: boolean;
   readonly onConfigureTailscaleServe: (enabled: boolean) => void;
+  readonly onConfigureCompanionTransports?:
+    | ((input: ConfigureCompanionTransportsInput) => void)
+    | undefined;
   readonly onIssueDeviceToken: (input: IssueDeviceTokenFormInput) => boolean;
+  readonly onIssueMobilePairingTicket?:
+    | ((input: IssueMobilePairingFormInput) => boolean)
+    | undefined;
   readonly onRevokeDeviceToken: (deviceId: string) => void;
   readonly onDismissIssuedToken: () => void;
+  readonly onDismissPairingTicket?: (() => void) | undefined;
   readonly onBeginDrain: () => void;
 }
 
@@ -142,10 +235,32 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
   const [deviceName, setDeviceName] = createSignal("");
   const [scope, setScope] = createSignal<RemoteScope>(DEFAULT_REMOTE_SCOPE);
   const [ttlOptionId, setTtlOptionId] = createSignal(DEFAULT_DEVICE_TTL_OPTION_ID);
+  const [mobileDeviceName, setMobileDeviceName] = createSignal("");
+  const [mobileScope, setMobileScope] = createSignal<RemoteScope>(DEFAULT_REMOTE_SCOPE);
+  const [tunnelModeKind, setTunnelModeKind] = createSignal<"quick" | "named">("quick");
+  const [namedTunnelToken, setNamedTunnelToken] = createSignal("");
+  const [namedPublicHostname, setNamedPublicHostname] = createSignal("");
 
   const modeLabel = createMemo(() => formatConnectionModeLabel(props.authContext));
   const isLocal = createMemo(() => props.authContext.mode === "local");
   const serveActive = createMemo(() => props.tailscaleStatus?.serveActive === true);
+  const companion = createMemo(() => resolveCompanionTransportDefaults(props.companionStatus));
+  const canConfigureCompanion = createMemo(
+    () => props.canConfigureCompanion ?? props.canConfigureTailscale,
+  );
+  const canIssueMobilePairing = createMemo(
+    () => props.canIssueMobilePairing ?? props.canIssueDeviceToken,
+  );
+
+  createEffect(() => {
+    const mode = companion().cloudflaredMode;
+    setTunnelModeKind(mode.kind);
+    if (mode.kind === "named") {
+      setNamedTunnelToken(mode.tunnelTokenOrName);
+      setNamedPublicHostname(mode.publicHostname);
+    }
+  });
+
   const sortedDevices = createMemo(() => sortPairedDevices(props.pairedDevices, props.nowMs));
   const activeDeviceCount = createMemo(
     () => props.pairedDevices.filter((d) => isPairedDeviceActive(d, props.nowMs)).length,
@@ -155,6 +270,18 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
     return issued
       ? buildPairingQuickUrl(props.tailscaleStatus?.serveUrl ?? null, issued.token)
       : null;
+  });
+  const renderedPairingQr = createMemo(() => {
+    const ticket = props.issuedPairingTicket;
+    if (!ticket) {
+      return null;
+    }
+    const jsonPayload = JSON.stringify(ticket);
+    return {
+      ticket,
+      qr: renderQrSvg(jsonPayload, { margin: 4, darkColor: "#09090b", lightColor: "#ffffff" }),
+      deepLink: buildMobilePairingDeepLink(ticket),
+    };
   });
   const isDraining = createMemo(() => props.daemonStatus?.phase === "draining");
   const canSubmitPairing = createMemo(
@@ -174,6 +301,35 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
     if (sent) {
       setDeviceName("");
     }
+  };
+
+  const handleIssueMobileQr = () => {
+    if (!props.isConnected || !canIssueMobilePairing()) {
+      return;
+    }
+    const name = mobileDeviceName().trim();
+    const sent = props.onIssueMobilePairingTicket?.({
+      ...(name ? { suggestedDeviceName: name } : {}),
+      scope: mobileScope(),
+    });
+    if (sent) {
+      setMobileDeviceName("");
+    }
+  };
+
+  const applyCloudflaredMode = (enabled: boolean) => {
+    const mode: CloudflaredMode =
+      tunnelModeKind() === "named"
+        ? {
+            kind: "named",
+            tunnelTokenOrName: namedTunnelToken().trim(),
+            publicHostname: namedPublicHostname().trim(),
+          }
+        : { kind: "quick" };
+    props.onConfigureCompanionTransports?.({
+      cloudflaredEnabled: enabled,
+      cloudflaredMode: mode,
+    });
   };
 
   const fieldClass =
@@ -205,6 +361,381 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
             and Tailscale configuration are local-only.
           </p>
         )}
+      </Show>
+
+      {/* Companion 3-Route Transports & Mac Sleep Policy */}
+      <section
+        aria-label="Mobile Companion Routes"
+        class="space-y-2.5 rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3"
+      >
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-300">
+            Mobile Companion Routes
+          </span>
+          <span
+            data-caffeinate-active={companion().caffeinateActive ? "true" : "false"}
+            class={`rounded-full border px-2 py-0.5 font-mono text-[10px] ${
+              companion().caffeinateActive
+                ? "border-sky-500/40 bg-sky-500/15 text-sky-200"
+                : "border-zinc-700 bg-zinc-800 text-zinc-400"
+            }`}
+          >
+            {companion().caffeinateActive ? "caffeinate active" : "caffeinate idle"}
+          </span>
+        </div>
+
+        {/* 1. LAN Direct (mDNS) */}
+        <div class="flex items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-950/60 px-2.5 py-2">
+          <div class="min-w-0">
+            <div class="flex items-center gap-1.5 text-[11.5px] font-medium text-zinc-100">
+              <span>LAN Direct (mDNS)</span>
+              <span
+                data-route-lan-enabled={companion().lanEnabled ? "true" : "false"}
+                class={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] ${
+                  companion().mdnsActive
+                    ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                    : companion().lanEnabled
+                      ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
+                      : "border-zinc-700 bg-zinc-800 text-zinc-400"
+                }`}
+              >
+                {companion().mdnsActive
+                  ? "mDNS active"
+                  : companion().lanEnabled
+                    ? "Enabled"
+                    : "Off"}
+              </span>
+            </div>
+            <p class="text-[10.5px] text-zinc-400">Fastest direct E2EE route on the same Wi-Fi.</p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-label="Toggle LAN Direct (mDNS)"
+            aria-checked={companion().lanEnabled}
+            disabled={!props.isConnected || !canConfigureCompanion()}
+            onClick={() =>
+              props.onConfigureCompanionTransports?.({ lanEnabled: !companion().lanEnabled })
+            }
+            class={`shrink-0 rounded-md border px-2.5 py-1 text-[11px] font-medium disabled:opacity-50 ${
+              companion().lanEnabled
+                ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
+                : "border-zinc-700 bg-zinc-800 text-zinc-300"
+            }`}
+          >
+            {companion().lanEnabled ? "On" : "Off"}
+          </button>
+        </div>
+
+        {/* 2. Tailscale route toggle */}
+        <div class="flex items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-950/60 px-2.5 py-2">
+          <div class="min-w-0">
+            <div class="flex items-center gap-1.5 text-[11.5px] font-medium text-zinc-100">
+              <span>Tailscale Route</span>
+              <span
+                data-route-tailscale-enabled={companion().tailscaleEnabled ? "true" : "false"}
+                class={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] ${
+                  companion().tailscaleEnabled || serveActive()
+                    ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                    : "border-zinc-700 bg-zinc-800 text-zinc-400"
+                }`}
+              >
+                {companion().tailscaleEnabled || serveActive() ? "Active" : "Off"}
+              </span>
+            </div>
+            <p class="text-[10.5px] text-zinc-400">Private tailnet access away from home.</p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-label="Toggle Tailscale Route"
+            aria-checked={companion().tailscaleEnabled}
+            disabled={!props.isConnected || !canConfigureCompanion()}
+            onClick={() =>
+              props.onConfigureCompanionTransports?.({
+                tailscaleEnabled: !companion().tailscaleEnabled,
+              })
+            }
+            class={`shrink-0 rounded-md border px-2.5 py-1 text-[11px] font-medium disabled:opacity-50 ${
+              companion().tailscaleEnabled
+                ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
+                : "border-zinc-700 bg-zinc-800 text-zinc-300"
+            }`}
+          >
+            {companion().tailscaleEnabled ? "On" : "Off"}
+          </button>
+        </div>
+
+        {/* 3. Cloudflare Tunnel */}
+        <div class="space-y-2 rounded-lg border border-zinc-800 bg-zinc-950/60 px-2.5 py-2">
+          <div class="flex items-center justify-between gap-2">
+            <div class="min-w-0">
+              <div class="flex items-center gap-1.5 text-[11.5px] font-medium text-zinc-100">
+                <span>Cloudflare Tunnel</span>
+                <span
+                  data-route-cloudflare-enabled={companion().cloudflaredEnabled ? "true" : "false"}
+                  class={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] ${
+                    companion().cloudflaredRunning
+                      ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                      : companion().cloudflaredEnabled
+                        ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
+                        : "border-zinc-700 bg-zinc-800 text-zinc-400"
+                  }`}
+                >
+                  {companion().cloudflaredRunning
+                    ? "Running"
+                    : companion().cloudflaredEnabled
+                      ? "Starting"
+                      : "Off"}
+                </span>
+              </div>
+              <p class="text-[10.5px] text-zinc-400">
+                Zero-VPN HTTPS/WSS fallback via cloudflared.
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-label="Toggle Cloudflare Tunnel"
+              aria-checked={companion().cloudflaredEnabled}
+              disabled={!props.isConnected || !canConfigureCompanion()}
+              onClick={() => applyCloudflaredMode(!companion().cloudflaredEnabled)}
+              class={`shrink-0 rounded-md border px-2.5 py-1 text-[11px] font-medium disabled:opacity-50 ${
+                companion().cloudflaredEnabled
+                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
+                  : "border-zinc-700 bg-zinc-800 text-zinc-300"
+              }`}
+            >
+              {companion().cloudflaredEnabled ? "On" : "Off"}
+            </button>
+          </div>
+
+          <div class="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              aria-pressed={tunnelModeKind() === "quick"}
+              disabled={!props.isConnected || !canConfigureCompanion()}
+              onClick={() => {
+                setTunnelModeKind("quick");
+                if (companion().cloudflaredEnabled) {
+                  props.onConfigureCompanionTransports?.({
+                    cloudflaredEnabled: true,
+                    cloudflaredMode: { kind: "quick" },
+                  });
+                }
+              }}
+              class={`rounded border px-2 py-1 text-[10.5px] font-medium ${
+                tunnelModeKind() === "quick"
+                  ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
+                  : "border-zinc-700 bg-zinc-900 text-zinc-400"
+              }`}
+            >
+              Quick Tunnel
+            </button>
+            <button
+              type="button"
+              aria-pressed={tunnelModeKind() === "named"}
+              disabled={!props.isConnected || !canConfigureCompanion()}
+              onClick={() => setTunnelModeKind("named")}
+              class={`rounded border px-2 py-1 text-[10.5px] font-medium ${
+                tunnelModeKind() === "named"
+                  ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
+                  : "border-zinc-700 bg-zinc-900 text-zinc-400"
+              }`}
+            >
+              Named Tunnel
+            </button>
+          </div>
+
+          <Show when={tunnelModeKind() === "named"}>
+            <div class="space-y-1.5">
+              <input
+                type="password"
+                aria-label="Cloudflare Tunnel Token"
+                placeholder="Cloudflare tunnel token"
+                value={namedTunnelToken()}
+                onInput={(ev) => setNamedTunnelToken(ev.currentTarget.value)}
+                class={fieldClass}
+              />
+              <input
+                type="text"
+                aria-label="Cloudflare Public Hostname"
+                placeholder="e.g. mac.example.com"
+                value={namedPublicHostname()}
+                onInput={(ev) => setNamedPublicHostname(ev.currentTarget.value)}
+                class={fieldClass}
+              />
+              <button
+                type="button"
+                disabled={
+                  !props.isConnected ||
+                  !canConfigureCompanion() ||
+                  namedTunnelToken().trim().length === 0 ||
+                  namedPublicHostname().trim().length === 0
+                }
+                onClick={() => applyCloudflaredMode(true)}
+                class="w-full rounded border border-sky-500/40 bg-sky-500/15 px-2 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
+              >
+                Save Named Tunnel
+              </button>
+            </div>
+          </Show>
+
+          <Show when={companion().cloudflaredPublicUrl}>
+            {(url) => (
+              <code class="block truncate font-mono text-[10px] text-sky-300">{url()}</code>
+            )}
+          </Show>
+          <Show when={companion().cloudflaredError}>
+            {(err) => (
+              <p class="rounded border border-rose-500/30 bg-rose-950/40 px-2 py-1 text-[10.5px] text-rose-300 break-words">
+                {err()}
+              </p>
+            )}
+          </Show>
+        </div>
+
+        {/* Active route badges */}
+        <Show when={companion().activeRoutes.length > 0}>
+          <section class="space-y-1" aria-label="Active Companion Routes">
+            <span class="block text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+              Active E2EE Routes
+            </span>
+            <div class="flex flex-wrap gap-1.5">
+              <For each={companion().activeRoutes}>
+                {(route) => (
+                  <span
+                    data-active-route-kind={route.kind}
+                    class="rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] text-emerald-200"
+                    title={route.wsUrl}
+                  >
+                    {route.label}
+                  </span>
+                )}
+              </For>
+            </div>
+          </section>
+        </Show>
+
+        {/* Mac Sleep Policy */}
+        <label class="block space-y-1">
+          <span class="block text-[10.5px] font-semibold uppercase tracking-wider text-zinc-300">
+            Mac Sleep Policy
+          </span>
+          <select
+            aria-label="Mac Sleep Policy"
+            value={companion().sleepPolicy}
+            disabled={!props.isConnected || !canConfigureCompanion()}
+            onChange={(ev) =>
+              props.onConfigureCompanionTransports?.({
+                sleepPolicy: ev.currentTarget.value as RemoteSleepPolicy,
+              })
+            }
+            class={fieldClass}
+          >
+            <For each={SLEEP_POLICY_OPTIONS}>
+              {(option) => <option value={option.value}>{option.label}</option>}
+            </For>
+          </select>
+        </label>
+      </section>
+
+      {/* Pair Mobile App (QR) */}
+      <Show when={canIssueMobilePairing()}>
+        <section
+          aria-label="Pair Mobile App"
+          class="space-y-2 rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-300">
+              Mobile App E2EE Pairing
+            </span>
+            <span class="font-mono text-[10px] text-zinc-400">5 min · single-use</span>
+          </div>
+          <input
+            type="text"
+            aria-label="Mobile Device Name"
+            placeholder="Suggested device name (e.g. Takehiro iPhone)"
+            value={mobileDeviceName()}
+            onInput={(ev) => setMobileDeviceName(ev.currentTarget.value)}
+            class={fieldClass}
+          />
+          <fieldset aria-label="Mobile Device Scope" class="space-y-1">
+            <For each={REMOTE_SCOPE_OPTIONS}>
+              {(option) => (
+                <label class="flex items-center gap-1.5 text-[11px] text-zinc-300 select-none">
+                  <input
+                    type="radio"
+                    name="mobile-pairing-scope"
+                    aria-label={`Mobile Scope: ${option.label}`}
+                    value={option.value}
+                    checked={mobileScope() === option.value}
+                    onChange={() => setMobileScope(option.value)}
+                    class="accent-sky-500"
+                  />
+                  <span class="font-medium">{option.label}</span>
+                  <span class="text-zinc-500">— {option.description}</span>
+                </label>
+              )}
+            </For>
+          </fieldset>
+          <button
+            type="button"
+            aria-label="Pair Mobile App (QR)"
+            disabled={!props.isConnected || !canIssueMobilePairing()}
+            onClick={handleIssueMobileQr}
+            class="w-full rounded-md bg-sky-600 px-2.5 py-1.5 text-[11.5px] font-semibold text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
+          >
+            Pair Mobile App (QR)
+          </button>
+
+          <Show when={renderedPairingQr()}>
+            {(qrData) => (
+              <section
+                aria-label="Mobile Pairing QR Code"
+                data-pairing-ticket-id={qrData().ticket.ticketId}
+                class="space-y-2 rounded-lg border border-sky-500/40 bg-zinc-950 p-2.5"
+              >
+                <div class="flex items-center justify-between text-[10.5px]">
+                  <span class="font-medium text-sky-200">{qrData().ticket.hostName}</span>
+                  <span class="font-mono text-zinc-400">
+                    {formatPairingExpiryText(qrData().ticket.expiresAt, props.nowMs)}
+                  </span>
+                </div>
+                <div class="mx-auto w-48 overflow-hidden rounded-lg bg-white p-2">
+                  <svg
+                    viewBox={qrData().qr.viewBox}
+                    shape-rendering="crispEdges"
+                    role="img"
+                    aria-label="Mobile Pairing QR"
+                    class="block h-auto w-full"
+                  >
+                    <rect
+                      width={qrData().qr.totalSize}
+                      height={qrData().qr.totalSize}
+                      fill="#ffffff"
+                    />
+                    <path d={qrData().qr.pathD} fill="#09090b" />
+                  </svg>
+                </div>
+                <div class="space-y-0.5">
+                  <span class="text-[10px] text-zinc-400">Deep link</span>
+                  <code class="block select-all break-all rounded border border-zinc-800 bg-zinc-900 px-2 py-1 font-mono text-[10px] text-sky-200">
+                    {qrData().deepLink}
+                  </code>
+                </div>
+                <button
+                  type="button"
+                  aria-label="Dismiss Pairing QR"
+                  onClick={() => props.onDismissPairingTicket?.()}
+                  class="w-full rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700"
+                >
+                  Dismiss QR
+                </button>
+              </section>
+            )}
+          </Show>
+        </section>
       </Show>
 
       {/* Tailscale status */}
@@ -340,10 +871,10 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
         )}
       </Show>
 
-      {/* Pair new device (local only) */}
+      {/* Pair new device (legacy browser token, local only) */}
       <Show when={props.canIssueDeviceToken}>
-        <details class="ap-pair" open={props.pairedDevices.length === 0}>
-          <summary>Pair a device</summary>
+        <details class="ap-pair">
+          <summary>Browser Token (Tailscale only)</summary>
           <form
             aria-label="Pair New Device"
             onSubmit={handleIssue}
@@ -437,6 +968,16 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                       </span>
                       <div class="flex shrink-0 items-center gap-1">
                         <span
+                          data-device-auth-method={device.authMethod ?? "token"}
+                          class={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] ${
+                            device.authMethod === "e2ee_key"
+                              ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
+                              : "border-zinc-700 bg-zinc-800 text-zinc-300"
+                          }`}
+                        >
+                          {device.authMethod === "e2ee_key" ? "E2EE Key" : "Token"}
+                        </span>
+                        <span
                           data-device-scope={device.scope}
                           class={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] uppercase ${
                             device.scope === "full"
@@ -453,6 +994,13 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                         </span>
                       </div>
                     </div>
+                    <Show when={device.publicKeyFingerprint}>
+                      {(fp) => (
+                        <div class="truncate font-mono text-[10px] text-zinc-400" title={fp()}>
+                          Key: {fp()}
+                        </div>
+                      )}
+                    </Show>
                     <div class="ap-help">
                       <div>
                         {device.lastUsedAt
