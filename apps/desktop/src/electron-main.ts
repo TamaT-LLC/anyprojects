@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -45,6 +46,7 @@ interface ElectronModuleLike {
   readonly app: ElectronAppLike & {
     getAppPath(): string;
     readonly isPackaged: boolean;
+    readonly dock?: { setIcon(icon: string): void };
   };
   readonly ipcMain: IpcMainLike;
   readonly BrowserWindow: new (options: Record<string, unknown>) => BrowserWindowLike;
@@ -181,13 +183,20 @@ function createElectronNotificationHost(electron: ElectronModuleLike): Notificat
   };
 }
 
+function resolveAppIconPath(appPath: string): string | undefined {
+  const candidate = path.join(appPath, "web", "anyprojects.png");
+  return existsSync(candidate) ? candidate : undefined;
+}
+
 export function createElectronHost(electron: ElectronModuleLike): ElectronHost {
+  const icon = resolveAppIconPath(electron.app.getAppPath());
   return {
     app: electron.app,
     ipcMain: electron.ipcMain,
     notifications: createElectronNotificationHost(electron),
     createWindow: ({ preloadPath, title, allowedUrl }) => {
       const win = new electron.BrowserWindow({
+        ...(icon ? { icon } : {}),
         title,
         width: 1280,
         height: 860,
@@ -202,7 +211,16 @@ export function createElectronHost(electron: ElectronModuleLike): ElectronHost {
       attachWindowNavigationGuards(win.webContents, allowedUrl, electron.shell);
       return win;
     },
-    createTray: () => createElectronTrayHost(electron),
+    createTray: () => {
+      if (icon) {
+        try {
+          electron.app.dock?.setIcon(icon);
+        } catch (error) {
+          consoleLogger.warn(`failed to set dock icon from ${icon}: ${String(error)}`);
+        }
+      }
+      return createElectronTrayHost(electron);
+    },
     async confirm(request: ConfirmRequest) {
       const { response } = await electron.dialog.showMessageBox({
         type: "warning",
