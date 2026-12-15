@@ -2205,7 +2205,16 @@ export class AcpSessionClient {
     const child = this.child;
     // Fail pending RPCs and detach stdout immediately so oversized responses or permission
     // requests whose JSON-RPC id cannot be parsed never strand callers indefinitely.
-    this.handleProcessFailure(message, undefined);
+    // Construct ProcessCrashedError directly so numeric lengths (e.g. 429/401/403) cannot be
+    // misclassified as quota/auth errors by regex-based classifyAcpError().
+    const error = new ProcessCrashedError({
+      engine: this.engine,
+      message,
+      stderr: this.getStderr(),
+      exitCode: this.exitCode,
+      signal: this.exitSignal,
+    });
+    this.handleProcessFailure(message, undefined, error);
     const isChildAlive = (): boolean =>
       child !== undefined &&
       !this.processExited &&
@@ -2242,7 +2251,11 @@ export class AcpSessionClient {
     }
   }
 
-  private handleProcessFailure(message: string, cause: unknown): void {
+  private handleProcessFailure(
+    message: string,
+    cause: unknown,
+    explicitError?: AcpEngineError,
+  ): void {
     if (this.processClosed) {
       return;
     }
@@ -2251,15 +2264,17 @@ export class AcpSessionClient {
     this.detachStdout = undefined;
     this.pendingPermissions.clear();
 
-    const error = classifyAcpError({
-      engine: this.engine,
-      message,
-      stderr: this.getStderr(),
-      exitCode: this.exitCode,
-      signal: this.exitSignal,
-      crashed: true,
-      cause,
-    });
+    const error =
+      explicitError ??
+      classifyAcpError({
+        engine: this.engine,
+        message,
+        stderr: this.getStderr(),
+        exitCode: this.exitCode,
+        signal: this.exitSignal,
+        crashed: true,
+        cause,
+      });
 
     this.rejectAllPendingRequests(error);
     if (!this.closing) {

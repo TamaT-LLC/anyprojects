@@ -481,17 +481,15 @@ describe("DrainSafeUpdateCoordinator", () => {
         }
         return daemon.getStatus();
       },
-      beginDrain: async (params) => {
-        const snap = await daemon.beginDrain(params);
-        // Advance clock past deadline immediately so the first loop iteration enters deadline confirmation.
-        clock += 100;
-        return snap;
-      },
+      beginDrain: (params) => daemon.beginDrain(params),
       cancelDrain: () => daemon.cancelDrain(),
       forceInterruptAndDrain: (params) => daemon.forceInterruptAndDrain(params),
       shutdown: (params) => daemon.shutdown(params),
       subscribeNotifications: async (_onEvent, onStatus) => {
         pushStatus = onStatus ?? null;
+        // Advance clock past deadline AFTER waitForDrainReady computes deadline = now() + 50,
+        // so the very first loop iteration enters the deadline confirmation re-fetch loop directly.
+        clock += 100;
         return {
           closed: new Promise(() => undefined),
           close: async () => undefined,

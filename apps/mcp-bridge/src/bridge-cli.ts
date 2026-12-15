@@ -557,6 +557,10 @@ export class PersistentUdsTransport {
       }
 
       if (queuedWrite === null) {
+        if (this.now() >= deadlineAt) {
+          this.expirePendingCall(wireId, timeoutMs);
+          return;
+        }
         this.flushingWrites = true;
         try {
           this.writeFrame(socket, wireLine);

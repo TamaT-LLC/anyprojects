@@ -1093,6 +1093,56 @@ describe("stdio <-> UDS (0600) MCP bridge CLI", () => {
     await expect(first).resolves.toEqual({ id: 1, result: { ok: 1 } });
     await expect(stillValid).resolves.toEqual({ id: 3, result: { ok: 3 } });
 
+    // Direct-write path (already connected, no backpressure): if clock passes deadlineAt before
+    // writeFrame runs (e.g. inside scheduleTimeout), expire immediately without writing to socket.
+    let directClock = 20_000;
+    const directSockets: FakeSocket[] = [];
+    const directTimers: Array<{ cancelled: boolean }> = [];
+    let advanceOnSchedule = false;
+    const directTransport = new PersistentUdsTransport(
+      "/tmp/fake-direct-deadline.sock",
+      () => {
+        const sock = makeFakeSocket();
+        directSockets.push(sock);
+        return sock as unknown as net.Socket;
+      },
+      (_cb, delayMs) => {
+        const entry = { cancelled: false };
+        directTimers.push(entry);
+        if (advanceOnSchedule) {
+          directClock += delayMs + 5;
+        }
+        return () => {
+          entry.cancelled = true;
+        };
+      },
+      () => directClock,
+    );
+
+    const warmup = directTransport.request({ id: 10, token: "tok", method: "tools/list" }, 500);
+    directSockets[0]?.emit("connect");
+    const warmupReq = JSON.parse(directSockets[0]?.writes[0] ?? "{}") as McpUdsRequest;
+    directSockets[0]?.emit(
+      "data",
+      Buffer.from(`${JSON.stringify({ id: warmupReq.id, result: { tools: [] } })}\n`, "utf8"),
+    );
+    await expect(warmup).resolves.toEqual({ id: 10, result: { tools: [] } });
+
+    advanceOnSchedule = true;
+    const directExpired = directTransport.request(
+      {
+        id: 11,
+        token: "tok",
+        method: "tools/call",
+        params: { name: "expired_before_direct_write" },
+      },
+      25,
+    );
+    await expect(directExpired).rejects.toThrow(/timed out after 25ms/);
+    expect(directSockets[0]?.writes).toHaveLength(1);
+    expect(directTimers[1]?.cancelled).toBe(true);
+
+    directTransport.close();
     transport.close();
   });
 

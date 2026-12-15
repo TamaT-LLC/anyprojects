@@ -1623,7 +1623,11 @@ describe("AcpSessionClient", () => {
     const { EventEmitter } = await import("node:events");
     const { PassThrough } = await import("node:stream");
 
-    for (const mode of ["oversized_permission", "unterminated_stream"] as const) {
+    for (const mode of [
+      "oversized_permission",
+      "unterminated_stream",
+      "oversized_429_bytes",
+    ] as const) {
       const stdin = new PassThrough();
       const stdout = new PassThrough();
       const stderr = new PassThrough();
@@ -1677,6 +1681,9 @@ describe("AcpSessionClient", () => {
                     },
                   })}\n`,
                 );
+              } else if (mode === "oversized_429_bytes") {
+                // Exactly 429 bytes: must still emit ProcessCrashedError, NEVER QuotaExceededError.
+                stdout.write(Buffer.from(`${"q".repeat(429)}\n`, "utf8"));
               } else {
                 // Emit an unterminated newline-less stream exceeding 256 bytes
                 stdout.write(Buffer.from("y".repeat(400), "utf8"));
@@ -1702,10 +1709,14 @@ describe("AcpSessionClient", () => {
       await client.initialize();
       await client.newSession({ cwd: process.cwd() });
 
-      // session/prompt with NO timeoutMs must reject promptly instead of hanging indefinitely.
-      await expect(client.prompt({ prompt: "run" })).rejects.toThrow(/oversized stdout line/i);
+      // session/prompt with NO timeoutMs must reject promptly with ProcessCrashedError (never QuotaExceededError).
+      const promptErr = await client.prompt({ prompt: "run" }).catch((err: unknown) => err);
+      expect(promptErr).toBeInstanceOf(ProcessCrashedError);
+      expect(promptErr).not.toBeInstanceOf(QuotaExceededError);
+      expect((promptErr as Error).message).toMatch(/oversized stdout line/i);
       expect(errors).toHaveLength(1);
       expect(errors[0]).toBeInstanceOf(ProcessCrashedError);
+      expect(errors[0]).not.toBeInstanceOf(QuotaExceededError);
       expect(killSignals).toEqual(["SIGTERM"]);
       expect(client.isClosed()).toBe(true);
     }
