@@ -1134,9 +1134,10 @@ export class HostVault {
         });
       } catch (err: unknown) {
         const newKeyRes = await this.deleteOrMarkKeyHandle(authOk.hostId, keyHandleId);
-        const purgedDuringPairing =
-          (this.purgeGenerationByHostId.get(authOk.hostId) ?? 0) !== startPurgeGen;
-        if ((existing || (wasUnloaded && existingHostRaw !== null)) && !purgedDuringPairing) {
+        if (existing || (wasUnloaded && existingHostRaw !== null)) {
+          // Even if purgeHost started waiting on withHostLock during pairing, purgeHost has
+          // not committed logical removal yet; restore the prior host intact so a failed purge
+          // leaves the host usable and a succeeding purge reclaims priorHost.keyHandleId itself.
           if (existing) {
             await this.persistHost(existing).catch(() => {});
           } else if (existingHostRaw !== null) {
@@ -1160,27 +1161,12 @@ export class HostVault {
               .catch(() => {});
           }
         } else {
-          let priorKeySecured = true;
-          if (priorHost && priorHost.keyHandleId !== keyHandleId) {
-            const priorKeyRes = await this.deleteOrMarkKeyHandle(
-              authOk.hostId,
-              priorHost.keyHandleId,
-            );
-            priorKeySecured = priorKeyRes.ok || priorKeyRes.markerPersisted;
-          }
           await this.secureStorage
             .remove({ key: `${VAULT_HOST_KEY_PREFIX}${authOk.hostId}` })
             .catch(() => {});
-          if ((newKeyRes.ok || newKeyRes.markerPersisted) && priorKeySecured) {
+          if (newKeyRes.ok || newKeyRes.markerPersisted) {
             await this.secureStorage
               .remove({ key: `${VAULT_KEY_META_PREFIX}${authOk.hostId}` })
-              .catch(() => {});
-          } else if (existingKeyMetaRaw !== null) {
-            await this.secureStorage
-              .set({
-                key: `${VAULT_KEY_META_PREFIX}${authOk.hostId}`,
-                value: existingKeyMetaRaw,
-              })
               .catch(() => {});
           }
         }

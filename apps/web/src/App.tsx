@@ -1670,6 +1670,7 @@ export function App() {
         }
         return;
       }
+      setPendingDeepLink(null);
       const target = resolveDeepLinkTarget(event, {
         projects: store.state.projects,
         threads: store.state.threads,

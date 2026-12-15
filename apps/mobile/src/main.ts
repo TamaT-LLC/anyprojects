@@ -114,6 +114,7 @@ export async function createMobileShellRuntime(
   let activeForceReconnect: (() => void) | null = null;
   let pendingHostSwitch = false;
   let lastPairingError: string | null = null;
+  let pairingAttemptSeq = 0;
   const attentionCountByHostId = new Map<string, number>();
   const hostStateListeners = new Set<(snapshot: MobileHostStateSnapshot) => void>();
   const reconnectListeners = new Set<() => void>();
@@ -212,15 +213,18 @@ export async function createMobileShellRuntime(
     platform,
     sendClientFrame,
     onPairingDeepLink: async (qrPayload) => {
+      const attemptSeq = ++pairingAttemptSeq;
       lastPairingError = null;
       try {
         const session = await vault.beginPairing(qrPayload);
-        if (vault.getPendingPairing() === session) {
+        if (attemptSeq === pairingAttemptSeq && vault.getPendingPairing() === session) {
           triggerReconnect();
         }
       } catch (err: unknown) {
-        lastPairingError = err instanceof Error ? err.message : String(err);
-        emitHostStateSnapshot();
+        if (attemptSeq === pairingAttemptSeq) {
+          lastPairingError = err instanceof Error ? err.message : String(err);
+          emitHostStateSnapshot();
+        }
       }
     },
   });
@@ -401,6 +405,7 @@ export async function createMobileShellRuntime(
     getActiveRouteLabel: () => routeManager.selectBestRouteForActiveTarget()?.label ?? null,
     getActiveWsUrl: () => routeManager.selectBestRouteForActiveTarget()?.wsUrl ?? null,
     selectHost: async (hostId: string) => {
+      pairingAttemptSeq += 1;
       lastPairingError = null;
       if (vault.getActiveHostId() !== hostId) {
         pendingHostSwitch = true;
@@ -422,22 +427,26 @@ export async function createMobileShellRuntime(
       }
       const payload = parsePairingInput(rawText);
       if (payload) {
+        const attemptSeq = ++pairingAttemptSeq;
         lastPairingError = null;
         try {
           const session = await vault.beginPairing(payload);
-          if (vault.getPendingPairing() === session) {
+          if (attemptSeq === pairingAttemptSeq && vault.getPendingPairing() === session) {
             pendingHostSwitch = true;
             triggerReconnect();
           }
         } catch (err: unknown) {
-          lastPairingError = err instanceof Error ? err.message : String(err);
-          emitHostStateSnapshot();
+          if (attemptSeq === pairingAttemptSeq) {
+            lastPairingError = err instanceof Error ? err.message : String(err);
+            emitHostStateSnapshot();
+          }
           throw err;
         }
       }
       return { rawText };
     },
     removeHost: async (hostId: string) => {
+      pairingAttemptSeq += 1;
       const wasActive = vault.getActiveHostId() === hostId;
       let cleanupWarning: string | null = null;
       try {
