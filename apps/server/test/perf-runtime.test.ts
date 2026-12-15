@@ -2270,7 +2270,7 @@ describe("CodeRabbit & Round 2 edge-case regressions (git, concurrency, control-
     }
   });
 
-  it("createCachedInstalledEnginesDetector expires via monotonic performance.now() even if Date.now() moves backward and invalidates immediately on PATH change", () => {
+  it("createCachedInstalledEnginesDetector expires via both monotonic and wall clocks (handling backward clock jumps and sleep jumps) and invalidates immediately on PATH change", () => {
     const binA = makeTempDir("anyprojects-cr-engines-a-");
     const binB = makeTempDir("anyprojects-cr-engines-b-");
     const env: NodeJS.ProcessEnv = { PATH: binA };
@@ -2294,6 +2294,7 @@ describe("CodeRabbit & Round 2 edge-case regressions (git, concurrency, control-
       chmodSync(binPathA, 0o755);
 
       // Within TTL on same PATH -> still returns cached false
+      wallClock += 5_000;
       monoClock += 5_000;
       expect(detect().codex).toBe(false);
 
@@ -2302,9 +2303,19 @@ describe("CodeRabbit & Round 2 edge-case regressions (git, concurrency, control-
       monoClock += 6_000;
       expect(detect().codex).toBe(true);
 
-      // Changing PATH invalidates cache immediately without advancing monotonic clock
-      env.PATH = binB;
+      // Remove binary while fresh, then simulate Linux sleep/suspend >10s where wall clock jumps forward
+      // even though monotonic performance.now() paused -> must expire immediately and re-detect false
+      rmSync(binPathA);
+      expect(detect().codex).toBe(true);
+      wallClock += 15_000;
       expect(detect().codex).toBe(false);
+
+      // Re-install into binB and switch PATH -> invalidates cache immediately without advancing either clock
+      const binPathB = join(binB, "fake-codex-bin");
+      writeFileSync(binPathB, "#!/bin/sh\nexit 0\n");
+      chmodSync(binPathB, 0o755);
+      env.PATH = binB;
+      expect(detect().codex).toBe(true);
     } finally {
       dateSpy.mockRestore();
       perfSpy.mockRestore();

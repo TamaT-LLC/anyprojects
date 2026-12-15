@@ -120,19 +120,27 @@ export function createCachedInstalledEnginesDetector(
 ): () => Partial<Record<EngineId, boolean>> {
   let cached: {
     readonly pathEnv: string;
-    readonly expiresAt: number;
+    readonly expiresAtMonotonic: number;
+    readonly expiresAtWall: number;
     readonly value: Partial<Record<EngineId, boolean>>;
   } | null = null;
   return () => {
-    const nowMs = performance.now();
+    const nowMonotonic = performance.now();
+    const nowWall = Date.now();
     const pathEnv = options.env?.PATH ?? process.env.PATH ?? "";
-    if (cached && cached.pathEnv === pathEnv && nowMs < cached.expiresAt) {
+    if (
+      cached &&
+      cached.pathEnv === pathEnv &&
+      nowMonotonic < cached.expiresAtMonotonic &&
+      nowWall < cached.expiresAtWall
+    ) {
       return cached.value;
     }
     const value = detectInstalledEngines(options);
     cached = {
       pathEnv,
-      expiresAt: nowMs + INSTALLED_ENGINES_CACHE_TTL_MS,
+      expiresAtMonotonic: nowMonotonic + INSTALLED_ENGINES_CACHE_TTL_MS,
+      expiresAtWall: nowWall + INSTALLED_ENGINES_CACHE_TTL_MS,
       value,
     };
     return value;
