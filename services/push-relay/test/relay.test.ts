@@ -1,3 +1,4 @@
+import { request as httpRequest } from "node:http";
 import { describe, expect, it, vi } from "vitest";
 import workerDefault, {
   createPushRelayHandler,
@@ -705,6 +706,80 @@ describe("@anyprojects/push-relay", () => {
         status: "sent",
         messageName: "m-node",
       });
+    } finally {
+      await instance.close();
+    }
+  });
+
+  it("rejects oversized requests with 413 while streaming before buffering full body", async () => {
+    const upstreamFetch = vi.fn(
+      async () => new Response(JSON.stringify({ name: "m" }), { status: 200 }),
+    );
+    const instance = await startPushRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      config: {
+        maxBodyBytes: 256,
+        fetch: upstreamFetch,
+        fcm: {
+          projectId: "node-proj",
+          getAccessToken: async () => "node-tok",
+        },
+      },
+    });
+
+    try {
+      // 1. Declared Content-Length > maxBodyBytes
+      const oversizedKnown = await fetch(`http://127.0.0.1:${instance.port}/v1/push`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ pad: "x".repeat(512) }),
+      });
+      expect(oversizedKnown.status).toBe(413);
+      expect(await oversizedKnown.json()).toEqual({ ok: false, error: "payload_too_large" });
+
+      // 2. Chunked stream without Content-Length exceeding maxBodyBytes mid-stream
+      const chunkedResult = await new Promise<{ status: number | undefined; body: string }>(
+        (resolveResult, rejectResult) => {
+          const req = httpRequest(
+            {
+              host: "127.0.0.1",
+              port: instance.port,
+              path: "/v1/push",
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "transfer-encoding": "chunked",
+              },
+            },
+            (res) => {
+              const chunks: Buffer[] = [];
+              res.on("data", (chunk: Buffer) => chunks.push(chunk));
+              res.on("end", () => {
+                resolveResult({
+                  status: res.statusCode,
+                  body: Buffer.concat(chunks).toString("utf8"),
+                });
+              });
+            },
+          );
+          req.on("error", (err) => {
+            // Ignore EPIPE/ECONNRESET if server destroys socket after sending 413.
+            if (
+              (err as NodeJS.ErrnoException).code !== "EPIPE" &&
+              (err as NodeJS.ErrnoException).code !== "ECONNRESET"
+            ) {
+              rejectResult(err);
+            }
+          });
+          req.write('{"platform":"android","data":"');
+          req.write("a".repeat(512));
+          req.end('"}');
+        },
+      );
+      expect(chunkedResult.status).toBe(413);
+      expect(JSON.parse(chunkedResult.body)).toEqual({ ok: false, error: "payload_too_large" });
+      expect(upstreamFetch).not.toHaveBeenCalled();
     } finally {
       await instance.close();
     }
