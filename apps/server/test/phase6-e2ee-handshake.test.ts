@@ -622,6 +622,7 @@ describe("Phase 6 E2EE pairing tickets, DB v5 migration, and full WebCrypto hand
     });
     expect(measurePairingQrByteLength(ticket)).toBeLessThanOrEqual(PAIRING_QR_MAX_DATA_CODEWORDS);
     expect(ticket.routes.length).toBeGreaterThanOrEqual(1);
+    expect(ticket.routes.some((r) => r.kind !== "lan")).toBe(true);
     expect(ticket.routes.every((r) => ["LAN", "TS", "CF"].includes(r.label))).toBe(true);
     db.close();
   });

@@ -911,6 +911,7 @@ export function createE2eeSocketFactory(
     let closedNotified = false;
     let handshakeErrorNotified = false;
     let revokedNotified = false;
+    let rawCloseReceived = false;
     let authenticatedDeviceId: string | null = null;
     let wrapperCloseEmitted = false;
     let clientNonceBytes: Uint8Array<ArrayBuffer> | null = null;
@@ -1228,6 +1229,13 @@ export function createE2eeSocketFactory(
           emitWrapperCloseOnce(1000, "Host selection changed", true);
           return;
         }
+        if (
+          rawCloseReceived ||
+          (handshakePhase as string) !== "auth" ||
+          activeRaw.readyState !== WS_OPEN
+        ) {
+          return;
+        }
         clearHandshakeTimer();
         handshakePhase = "established";
         readyState = WS_OPEN;
@@ -1265,6 +1273,7 @@ export function createE2eeSocketFactory(
       if (handshakePhase === "closed") {
         return;
       }
+      rawCloseReceived = false;
       target = resolvedTarget;
       const connectUrl = resolvedTarget.wsUrlOverride ?? requestedUrl;
       let activeRaw: WebSocketLike;
@@ -1316,7 +1325,6 @@ export function createE2eeSocketFactory(
       };
 
       let inFlightMessageCount = 0;
-      let rawCloseReceived = false;
 
       activeRaw.onmessage = (ev: MessageEvent) => {
         if (rawCloseReceived || handshakePhase === "closed") {
@@ -1352,7 +1360,9 @@ export function createE2eeSocketFactory(
         clearHandshakeTimer();
         handshakePhase = "closed";
         readyState = WS_CLOSED;
-        const code = ev?.code ?? 1006;
+        const rawCode = ev?.code ?? 1006;
+        // Raw 4403 without an authenticated e2ee.revoked payload must not permanently purge credentials.
+        const code = rawCode === WS_CLOSE_REMOTE_REVOKED && !revokedNotified ? 1006 : rawCode;
         const reason = ev?.reason ?? "";
         notifySocketClosedOnce();
         if (!wasClosingByWrapper && wasHandshakeIncomplete) {

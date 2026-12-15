@@ -395,7 +395,12 @@ function resolveDefaultApnsFetch(requestTimeoutMs?: number): FetchLike {
 }
 
 export function createApnsClient(config: ApnsConfig): ApnsClient {
-  const fetchImpl: FetchLike = config.fetch ?? resolveDefaultApnsFetch(config.requestTimeoutMs);
+  const requestTimeoutMs = config.requestTimeoutMs ?? DEFAULT_APNS_TIMEOUT_MS;
+  const usesNodeHttp2Adapter =
+    config.fetch === undefined &&
+    typeof process !== "undefined" &&
+    typeof process.versions?.node === "string";
+  const fetchImpl: FetchLike = config.fetch ?? resolveDefaultApnsFetch(requestTimeoutMs);
   const now = config.now ?? (() => Date.now());
   const baseUrl = (
     config.endpointBaseUrl ?? (config.useSandbox ? APNS_SANDBOX_BASE_URL : APNS_PRODUCTION_BASE_URL)
@@ -442,45 +447,77 @@ export function createApnsClient(config: ApnsConfig): ApnsClient {
     const urgent = isUrgentPushKind(request.kind);
     const url = `${baseUrl}/3/device/${encodeURIComponent(request.pushToken)}`;
 
-    const response = await fetchImpl(url, {
-      method: "POST",
-      headers: {
-        authorization: `bearer ${jwt}`,
-        "apns-topic": config.bundleId,
-        "apns-push-type": "alert",
-        "apns-priority": urgent ? "10" : "5",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify(payload),
-    });
-
-    if (response.status === 200) {
-      const apnsId = response.headers.get("apns-id") ?? undefined;
-      return apnsId !== undefined
-        ? { ok: true, status: "sent", apnsId }
-        : { ok: true, status: "sent" };
+    let timeoutController: AbortController | undefined;
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    if (!usesNodeHttp2Adapter && Number.isFinite(requestTimeoutMs) && requestTimeoutMs > 0) {
+      timeoutController = new AbortController();
+      timeoutTimer = setTimeout(() => {
+        timeoutController?.abort(new Error(`APNs request timed out after ${requestTimeoutMs}ms`));
+      }, requestTimeoutMs);
+      timeoutTimer.unref?.();
     }
 
-    let reason: string | undefined;
     try {
-      const text = await response.text();
-      if (text.length > 0) {
-        const parsed = JSON.parse(text) as { reason?: unknown };
-        if (typeof parsed.reason === "string" && parsed.reason.length > 0) {
-          reason = parsed.reason;
-        }
+      const response = await fetchImpl(url, {
+        method: "POST",
+        headers: {
+          authorization: `bearer ${jwt}`,
+          "apns-topic": config.bundleId,
+          "apns-push-type": "alert",
+          "apns-priority": urgent ? "10" : "5",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(payload),
+        ...(timeoutController ? { signal: timeoutController.signal } : {}),
+      });
+
+      if (response.status === 200) {
+        const apnsId = response.headers.get("apns-id") ?? undefined;
+        return apnsId !== undefined
+          ? { ok: true, status: "sent", apnsId }
+          : { ok: true, status: "sent" };
       }
-    } catch {
-      // Ignore malformed upstream error bodies.
-    }
 
-    if (response.status === 410 || reason === "Unregistered" || reason === "BadDeviceToken") {
-      return { ok: false, status: "unregistered" };
-    }
+      let reason: string | undefined;
+      try {
+        const text = await response.text();
+        if (timeoutController?.signal.aborted) {
+          throw timeoutController.signal.reason instanceof Error
+            ? timeoutController.signal.reason
+            : new Error("APNs request timed out while reading error response");
+        }
+        if (text.length > 0) {
+          const parsed = JSON.parse(text) as { reason?: unknown };
+          if (typeof parsed.reason === "string" && parsed.reason.length > 0) {
+            reason = parsed.reason;
+          }
+        }
+      } catch (err: unknown) {
+        if (timeoutController?.signal.aborted) {
+          throw timeoutController.signal.reason instanceof Error
+            ? timeoutController.signal.reason
+            : err;
+        }
+        // Ignore malformed upstream error bodies.
+      }
 
-    return reason !== undefined
-      ? { ok: false, status: "error", httpStatus: response.status, reason }
-      : { ok: false, status: "error", httpStatus: response.status };
+      if (response.status === 410 || reason === "Unregistered" || reason === "BadDeviceToken") {
+        return { ok: false, status: "unregistered" };
+      }
+
+      const retryAfter = response.headers.get("retry-after") ?? undefined;
+      return {
+        ok: false,
+        status: "error",
+        httpStatus: response.status,
+        ...(reason !== undefined ? { reason } : {}),
+        ...(retryAfter !== undefined ? { retryAfter } : {}),
+      };
+    } finally {
+      if (timeoutTimer !== undefined) {
+        clearTimeout(timeoutTimer);
+      }
+    }
   }
 
   return { send, getAuthToken };

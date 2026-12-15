@@ -1124,7 +1124,8 @@ describe("Phase 6 PushNotificationDispatcher, DaemonLifecycle notifications, and
             updatedAt: 200,
           },
         ],
-        deleteSubscription: (id, tok, relay) => mainDb.deletePushSubscription(id, tok, relay),
+        deleteSubscription: (id, tok, relay, updatedAt) =>
+          mainDb.deletePushSubscription(id, tok, relay, updatedAt),
         isDeviceForeground: () => false,
         getActiveRoutes: () => [],
         allowedRelayUrls: ["https://relay-a.example.com"],
@@ -1146,6 +1147,27 @@ describe("Phase 6 PushNotificationDispatcher, DaemonLifecycle notifications, and
       expect(mainDb.listPushSubscriptionsForDevice(devA.device.id)[0]?.relayUrl).toBe(
         "https://relay-b.example.com",
       );
+
+      // Also verify updatedAt guard on the SAME relay prevents stale 410 from wiping a fresher re-registration
+      mainDb.upsertPushSubscription({
+        deviceId: devA.device.id,
+        platform: "ios",
+        pushToken: "tok-a",
+        privacyMode: "summary",
+        filter: DEFAULT_PUSH_SUBSCRIPTION_FILTER,
+        relayUrl: "https://relay-a.example.com",
+        updatedAt: 999,
+      });
+      hub.publish({
+        kind: "worker_finished",
+        projectId: "proj-del-same-relay",
+        title: "Stale same-relay 410",
+        body: "Ignore",
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      await reregDispatcher.flush();
+      expect(mainDb.listPushSubscriptionsForDevice(devA.device.id)).toHaveLength(1);
+      expect(mainDb.listPushSubscriptionsForDevice(devA.device.id)[0]?.updatedAt).toBe(999);
       reregDispatcher.close();
       mainDb.close();
     } finally {

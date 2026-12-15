@@ -589,5 +589,92 @@ describe("e2ee-transport", () => {
     fcSock.onclose = forceCloseClosed;
     await vi.waitFor(() => expect(forceCloseClosed).toHaveBeenCalledTimes(1));
     expect(forceCloseOpen).not.toHaveBeenCalled();
+
+    // Case 7: unauthenticated raw 4403 close converts to retryable close code 1006 and does NOT trigger onRemoteRevoked
+    const rawRevokedSpy = vi.fn();
+    const rawRevokedCloses: number[] = [];
+    const rawRevokedFactory = createE2eeSocketFactory({
+      createRawSocket: () => {
+        const raw: WebSocketLike = {
+          readyState: 1,
+          onopen: null,
+          onclose: null,
+          onerror: null,
+          onmessage: null,
+          send() {},
+          close() {},
+        };
+        queueMicrotask(() => {
+          raw.onclose?.({ code: 4403, reason: "spoofed", wasClean: false } as CloseEvent);
+        });
+        return raw;
+      },
+      getSessionTarget: async () => ({
+        hostId: identity.hostId,
+        pinnedHostPubKey: identity.hostPubKey,
+        auth: {
+          kind: "pair",
+          ticketId: "t_raw_4403",
+          ticketSecret: "s_raw_4403",
+          deviceName: "iPhone",
+          devicePubKey: device.publicKeySpkiBase64Url,
+        },
+      }),
+      onRemoteRevoked: rawRevokedSpy,
+    });
+    const unauthRaw4403Sock = rawRevokedFactory("wss://mac.ts.net/ws");
+    unauthRaw4403Sock.onclose = (ev: CloseEvent) => {
+      rawRevokedCloses.push(ev.code);
+    };
+    await vi.waitFor(() => expect(rawRevokedCloses).toEqual([1006]));
+    expect(rawRevokedSpy).not.toHaveBeenCalled();
+
+    // Case 8: raw socket closing while onAuthOk awaits persistence must NOT fire onSocketReady or onopen
+    let finishOnAuthOk!: () => void;
+    let rawForAuthOkDrop!: WebSocketLike;
+    const baseAuthServer = createMockE2eeServerSocketFactory(identity, {
+      expectedTicketId: "t_drop_auth",
+      expectedTicketSecret: "s_drop_auth",
+    });
+    const dropReady = vi.fn();
+    const dropOpen = vi.fn();
+    const dropErrors: Error[] = [];
+    const dropCloses: number[] = [];
+    const dropAuthFactory = createE2eeSocketFactory({
+      createRawSocket: (url) => {
+        const underlying = baseAuthServer.createRawSocket(url);
+        rawForAuthOkDrop = underlying;
+        return underlying;
+      },
+      getSessionTarget: () => ({
+        hostId: identity.hostId,
+        pinnedHostPubKey: identity.hostPubKey,
+        auth: {
+          kind: "pair",
+          ticketId: "t_drop_auth",
+          ticketSecret: "s_drop_auth",
+          deviceName: "iPhone",
+          devicePubKey: device.publicKeySpkiBase64Url,
+        },
+      }),
+      onAuthOk: async () => {
+        await new Promise<void>((resolve) => {
+          finishOnAuthOk = resolve;
+        });
+      },
+      onSocketReady: dropReady,
+      onHandshakeError: (err) => dropErrors.push(err),
+    });
+    const dropSock = dropAuthFactory("wss://mac.ts.net/ws");
+    dropSock.onopen = dropOpen;
+    dropSock.onclose = (ev: CloseEvent) => dropCloses.push(ev.code);
+    await vi.waitFor(() => expect(finishOnAuthOk).toBeTypeOf("function"));
+    // Underlying socket closes mid-persistence before releasing onAuthOk
+    rawForAuthOkDrop.close(1006, "dropped");
+    finishOnAuthOk();
+    await vi.waitFor(() => expect(dropCloses).toHaveLength(1));
+    expect(dropReady).not.toHaveBeenCalled();
+    expect(dropOpen).not.toHaveBeenCalled();
+    expect(dropErrors).toHaveLength(1);
   });
 });

@@ -518,6 +518,24 @@ export function createPushRelayHandler(
       if (result.status === "unregistered") {
         return jsonResponse(result, 410);
       }
+      if (result.httpStatus === 429) {
+        return jsonResponse(
+          result,
+          429,
+          result.retryAfter !== undefined ? { "retry-after": result.retryAfter } : undefined,
+        );
+      }
+      if (result.httpStatus >= 400 && result.httpStatus < 500 && result.httpStatus !== 408) {
+        const permanentStatus =
+          result.httpStatus === 400 ||
+          result.httpStatus === 403 ||
+          result.httpStatus === 404 ||
+          result.httpStatus === 405 ||
+          result.httpStatus === 413
+            ? result.httpStatus
+            : 400;
+        return jsonResponse(result, permanentStatus);
+      }
       return jsonResponse(result, 502);
     }
 

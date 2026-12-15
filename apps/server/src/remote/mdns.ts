@@ -232,12 +232,6 @@ export class MdnsAdvertiser {
     }
 
     this.child = spawned;
-    this.updateStatus({
-      active: false,
-      port,
-      hostId,
-      instanceName,
-    });
 
     return await new Promise<MdnsStatus>((resolveStart) => {
       let startSettled = false;
@@ -272,11 +266,6 @@ export class MdnsAdvertiser {
           }),
         );
       };
-      this.cancelPendingRegistration = abortRegistration;
-      if (this.stopGeneration !== requestedStopGen) {
-        abortRegistration();
-        return;
-      }
 
       const processStreamLines = () => {
         const attach = (stream: ManagedChildProcess["stdout"]) => {
@@ -321,6 +310,7 @@ export class MdnsAdvertiser {
         attach(spawned.stderr);
       };
 
+      // Attach listeners immediately after spawn so errors/exits are never unhandled if aborted.
       processStreamLines();
 
       spawned.on("error", (err) => {
@@ -359,6 +349,19 @@ export class MdnsAdvertiser {
           ...(reason !== undefined ? { error: reason } : {}),
         });
         settleStart(nextStatus);
+      });
+
+      this.cancelPendingRegistration = abortRegistration;
+      if (this.stopGeneration !== requestedStopGen || this.child !== spawned) {
+        abortRegistration();
+        return;
+      }
+
+      this.updateStatus({
+        active: false,
+        port,
+        hostId,
+        instanceName,
       });
 
       if (this.registrationTimeoutMs > 0) {

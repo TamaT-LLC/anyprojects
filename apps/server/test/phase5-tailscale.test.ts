@@ -257,5 +257,27 @@ describe("TailscaleService.configureServe", () => {
     expect(disabled.status.serveActive).toBe(true);
     expect(activePorts.has(443)).toBe(true);
     expect(calls.some((c) => argsKey(c.args) === "serve --https=443 off")).toBe(false);
+    expect(await svc.isServePortActive(COMPANION_TAILSCALE_HTTPS_PORT)).toBe(false);
+
+    // If serve status --json rejects during 8443 probe, configureServeForPort returns structured error instead of rejecting
+    const svcWithRejectingProbe = new TailscaleService({
+      runner: async (_bin, args) => {
+        const key = argsKey(args);
+        if (key === "serve status --json") {
+          throw new Error("serve status RPC timeout");
+        }
+        if (key === "status --json") {
+          return ok(RUNNING_STATUS);
+        }
+        return ok("");
+      },
+    });
+    const probeErr = await svcWithRejectingProbe.configureServeForPort(
+      true,
+      43_122,
+      COMPANION_TAILSCALE_HTTPS_PORT,
+    );
+    expect(probeErr.portActive).toBe(false);
+    expect(probeErr.error).toContain("serve status RPC timeout");
   });
 });

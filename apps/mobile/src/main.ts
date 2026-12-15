@@ -20,7 +20,12 @@ import {
   type E2eeSessionTarget,
   type WebSocketLike,
 } from "./e2ee-transport.js";
-import { type DeviceKeyStore, HostVault, type PendingPairingSession } from "./host-vault.js";
+import {
+  type DeviceKeyStore,
+  HostKeyCleanupError,
+  HostVault,
+  type PendingPairingSession,
+} from "./host-vault.js";
 import {
   detectMobilePlatform,
   type NativePluginRegistry,
@@ -208,8 +213,10 @@ export async function createMobileShellRuntime(
     sendClientFrame,
     onPairingDeepLink: async (qrPayload) => {
       lastPairingError = null;
-      await vault.beginPairing(qrPayload);
-      triggerReconnect();
+      const session = await vault.beginPairing(qrPayload);
+      if (vault.getPendingPairing() === session) {
+        triggerReconnect();
+      }
     },
   });
 
@@ -275,7 +282,7 @@ export async function createMobileShellRuntime(
         { t: "clientPresence", foreground: routeManager.isAppActive() },
         target.hostId,
       );
-      pushClient.syncPushSubscription(true);
+      void pushClient.syncPushSubscriptionAsync(true, target.hostId);
       emitHostStateSnapshot();
     },
     onSocketClosed: (target, socketId) => {
@@ -320,13 +327,27 @@ export async function createMobileShellRuntime(
     },
     onRemoteRevoked: (hostId) => {
       attentionCountByHostId.delete(hostId);
-      if (activeHostConnectedId === hostId) {
+      const wasActiveConnected = activeHostConnectedId === hostId;
+      if (wasActiveConnected) {
         activeHostConnectedId = null;
         activeSocketId = null;
         activeSendPlaintext = null;
         activeForceReconnect = null;
       }
-      void vault.purgeHost(hostId);
+      void vault
+        .purgeHost(hostId)
+        .then(() => {
+          if (wasActiveConnected) {
+            emitHostStateSnapshot();
+          }
+        })
+        .catch((err: unknown) => {
+          lastPairingError =
+            err instanceof HostKeyCleanupError
+              ? err.message
+              : `Failed to purge revoked host ${hostId} (${err instanceof Error ? err.message : String(err)}).`;
+          emitHostStateSnapshot();
+        });
     },
   });
 
@@ -397,18 +418,32 @@ export async function createMobileShellRuntime(
       const payload = parsePairingInput(rawText);
       if (payload) {
         lastPairingError = null;
-        pendingHostSwitch = true;
-        await vault.beginPairing(payload);
-        triggerReconnect();
+        const session = await vault.beginPairing(payload);
+        if (vault.getPendingPairing() === session) {
+          pendingHostSwitch = true;
+          triggerReconnect();
+        }
       }
       return { rawText };
     },
     removeHost: async (hostId: string) => {
       const wasActive = vault.getActiveHostId() === hostId;
+      let cleanupWarning: string | null = null;
+      try {
+        await vault.purgeHost(hostId);
+      } catch (err: unknown) {
+        if (!(err instanceof HostKeyCleanupError)) {
+          throw err;
+        }
+        cleanupWarning = err.message;
+      }
+      if (cleanupWarning !== null) {
+        lastPairingError = cleanupWarning;
+        emitHostStateSnapshot();
+      }
       if (wasActive) {
         pendingHostSwitch = true;
       }
-      await vault.purgeHost(hostId);
       triggerReconnect();
     },
     updateHostSettings: async (hostId: string, patch: MobileHostSettingsPatch) => {
@@ -445,7 +480,7 @@ export async function createMobileShellRuntime(
       return { ...settings, osPermission };
     },
     updatePushSettings: async (hostId: string, settings: MobilePushSettingsPatch) => {
-      const updated = await vault.updatePushSettings(hostId, settings);
+      await vault.updatePushSettings(hostId, settings);
       let osPermission: "granted" | "denied" | "prompt";
       if (settings.enabled === true) {
         const registered = await pushClient.requestAndRegister();
@@ -453,13 +488,9 @@ export async function createMobileShellRuntime(
       } else {
         osPermission = await pushClient.getPermissionState();
       }
-      if (
-        vault.getActiveHostId() === hostId &&
-        (updated.enabled === false || osPermission === "granted")
-      ) {
-        pushClient.syncPushSubscription(true);
-      }
-      return { ...updated, osPermission };
+      await pushClient.syncPushSubscriptionAsync(true, hostId);
+      const currentSettings = vault.getPushSettings(hostId);
+      return { ...currentSettings, osPermission };
     },
   };
 

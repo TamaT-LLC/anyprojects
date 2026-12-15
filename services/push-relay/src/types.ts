@@ -48,6 +48,7 @@ export type PushDispatchResult =
       readonly httpStatus: number;
       readonly reason?: string;
       readonly errorCode?: string;
+      readonly retryAfter?: string;
     };
 
 export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;

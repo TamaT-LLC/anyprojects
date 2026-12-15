@@ -48,6 +48,7 @@ export interface PushNotificationDispatcherOptions {
     deviceId: string,
     pushToken: string,
     expectedRelayUrl?: string | null,
+    expectedUpdatedAt?: number,
   ) => void;
   readonly isDeviceForeground: (deviceId: string) => boolean;
   readonly getActiveRoutes: () => readonly CompanionRouteEndpoint[];
@@ -276,6 +277,7 @@ export class PushNotificationDispatcher {
   private readonly now: () => number;
 
   private readonly pendingJobs: PushJob[] = [];
+  private readonly rateLimitUntilByTarget = new Map<string, number>();
   private readonly unsubscribeHub: () => void;
   private wakeupTimer: ReturnType<typeof setTimeout> | null = null;
   private processing = false;
@@ -400,6 +402,7 @@ export class PushNotificationDispatcher {
     this.closed = true;
     this.unsubscribeHub();
     this.pendingJobs.length = 0;
+    this.rateLimitUntilByTarget.clear();
     this.clearWakeupTimer();
     this.resolveIdleIfDone(true);
   }
@@ -442,6 +445,28 @@ export class PushNotificationDispatcher {
     }
   }
 
+  private getEffectiveAttemptAt(
+    job: PushJob,
+    nowMs: number,
+    defaultRelay: string,
+    allowedOrigins: ReadonlySet<string>,
+  ): number {
+    const liveTarget = this.findCurrentValidSubscription(job, defaultRelay, allowedOrigins);
+    if (!liveTarget) {
+      return job.nextAttemptAt;
+    }
+    const targetKey = `${liveTarget.relayEndpoint}\0${liveTarget.sub.pushToken}`;
+    const blockedUntil = this.rateLimitUntilByTarget.get(targetKey);
+    if (blockedUntil === undefined) {
+      return job.nextAttemptAt;
+    }
+    if (blockedUntil <= nowMs) {
+      this.rateLimitUntilByTarget.delete(targetKey);
+      return job.nextAttemptAt;
+    }
+    return Math.max(job.nextAttemptAt, blockedUntil);
+  }
+
   private async drainQueue(): Promise<void> {
     if (this.processing) {
       return;
@@ -450,6 +475,9 @@ export class PushNotificationDispatcher {
     try {
       while (!this.closed && this.pendingJobs.length > 0) {
         const nowMs = this.now();
+        const defaultRelay =
+          this.options.relayUrl ?? process.env["ANYPROJECTS_PUSH_RELAY_URL"] ?? "";
+        const allowedOrigins = this.getAllowedOrigins(defaultRelay);
         let readyIndex = -1;
         let earliestFutureAt = Number.POSITIVE_INFINITY;
         for (let i = 0; i < this.pendingJobs.length; i += 1) {
@@ -457,12 +485,18 @@ export class PushNotificationDispatcher {
           if (!candidate) {
             continue;
           }
-          if (candidate.nextAttemptAt <= nowMs) {
+          const effectiveAttemptAt = this.getEffectiveAttemptAt(
+            candidate,
+            nowMs,
+            defaultRelay,
+            allowedOrigins,
+          );
+          if (effectiveAttemptAt <= nowMs) {
             readyIndex = i;
             break;
           }
-          if (candidate.nextAttemptAt < earliestFutureAt) {
-            earliestFutureAt = candidate.nextAttemptAt;
+          if (effectiveAttemptAt < earliestFutureAt) {
+            earliestFutureAt = effectiveAttemptAt;
           }
         }
         if (readyIndex < 0) {
@@ -495,6 +529,25 @@ export class PushNotificationDispatcher {
       return;
     }
 
+    const targetKey = `${liveTarget.relayEndpoint}\0${liveTarget.sub.pushToken}`;
+    const activeDeadline = this.rateLimitUntilByTarget.get(targetKey);
+    const currentNow = this.now();
+    if (activeDeadline !== undefined) {
+      if (activeDeadline <= currentNow) {
+        this.rateLimitUntilByTarget.delete(targetKey);
+      } else {
+        if (this.pendingJobs.length >= this.maxQueueSize) {
+          this.pendingJobs.shift();
+        }
+        this.pendingJobs.push({
+          ...job,
+          nextAttemptAt: Math.max(job.nextAttemptAt, activeDeadline),
+        });
+        return;
+      }
+    }
+
+    const expectedUpdatedAt = liveTarget.sub.updatedAt;
     const payload = buildPushRelayPayload(
       this.options.hostId,
       job.event,
@@ -535,6 +588,7 @@ export class PushNotificationDispatcher {
             liveTarget.sub.deviceId,
             liveTarget.sub.pushToken,
             liveTarget.sub.relayUrl,
+            expectedUpdatedAt,
           );
         } catch {
           // ignore DB deletion failures
@@ -555,6 +609,9 @@ export class PushNotificationDispatcher {
         if (parsedAfter !== null && parsedAfter > 0) {
           retryWaitMs = parsedAfter;
         }
+        const deadline = this.now() + Math.max(0, retryWaitMs);
+        const existingDeadline = this.rateLimitUntilByTarget.get(targetKey) ?? 0;
+        this.rateLimitUntilByTarget.set(targetKey, Math.max(existingDeadline, deadline));
       }
     } catch {
       // transient network / timeout / redirect error -> retry up to maxRetries

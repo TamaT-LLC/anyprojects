@@ -280,6 +280,69 @@ describe("push-client", () => {
     const unsubSecond = client.onDeepLink((ev) => receivedSecond.push(ev.url));
     expect(receivedSecond).toEqual([]);
     unsubSecond();
+    const sentFrames: unknown[] = [];
+    const regRef: { cb?: (token: { readonly value: string }) => void } = {};
+    const permVault = new HostVault({
+      secureStorage: createInMemorySecureStorageFallback(),
+      keyStore: { put: async () => {}, get: async () => null, delete: async () => {} },
+      platform: "ios",
+    });
+    const permSession = await permVault.beginPairing({
+      v: 1,
+      hostId: "host-perm",
+      hostName: "Mac",
+      hostPubKey: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest",
+      ticketId: "t_perm",
+      ticketSecret: "s_perm",
+      expiresAt: Date.now() + 60_000,
+      suggestedDeviceName: "iPhone",
+      scope: "full",
+      routes: [],
+    });
+    await permVault.completePairing(permSession, {
+      t: "e2ee.auth.ok",
+      hostId: "host-perm",
+      hostName: "Mac",
+      deviceId: "dev-perm",
+      deviceName: "iPhone",
+      scope: "full",
+      publicKeyFingerprint: "aa".repeat(32),
+      routeHintKeyHex: "bb".repeat(32),
+      routes: [],
+    });
+    const denyClient = new PushClient({
+      pushNotifications: {
+        checkPermissions: async () => ({ receive: "denied" }),
+        requestPermissions: async () => ({ receive: "denied" }),
+        register: async () => undefined,
+        addListener: (ev, cb) => {
+          if (ev === "registration") regRef.cb = cb as (token: { readonly value: string }) => void;
+          return { remove() {} };
+        },
+      },
+      app: { addListener: () => ({ remove() {} }) },
+      vault: permVault,
+      routeManager,
+      platform: "ios",
+      sendClientFrame: (f) => {
+        sentFrames.push(f);
+        return true;
+      },
+      onPairingDeepLink: () => undefined,
+    });
+    await denyClient.start();
+    regRef.cb?.({ value: "apns-tok-denied" });
+    await vi.waitFor(() => expect(denyClient.getPushToken()).toBe("apns-tok-denied"));
+    await expect(denyClient.syncPushSubscriptionAsync(true, "host-perm")).resolves.toBe(false);
+    expect(sentFrames).toHaveLength(0);
+    await permVault.updatePushSettings("host-perm", { enabled: false });
+    await expect(denyClient.syncPushSubscriptionAsync(true, "host-perm")).resolves.toBe(true);
+    expect(sentFrames[0]).toMatchObject({
+      t: "command",
+      payload: { type: "UnregisterPushSubscription", pushToken: "apns-tok-denied" },
+    });
+    await denyClient.stop();
+
     await client.stop();
   });
 });

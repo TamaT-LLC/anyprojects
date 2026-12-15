@@ -604,8 +604,8 @@ export async function startAnyProjectsServer(
           hostId: hostIdentity.hostId,
           notificationHub,
           listActiveSubscriptions: (nowMs) => mainDb.listActivePushSubscriptions(nowMs),
-          deleteSubscription: (deviceId, pushToken, expectedRelayUrl) => {
-            mainDb.deletePushSubscription(deviceId, pushToken, expectedRelayUrl);
+          deleteSubscription: (deviceId, pushToken, expectedRelayUrl, expectedUpdatedAt) => {
+            mainDb.deletePushSubscription(deviceId, pushToken, expectedRelayUrl, expectedUpdatedAt);
           },
           isDeviceForeground: (deviceId) => wsGateway.isDeviceForeground(deviceId),
           getActiveRoutes: () => companionManager.getActiveRoutes(),

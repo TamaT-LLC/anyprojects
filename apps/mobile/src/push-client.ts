@@ -177,6 +177,7 @@ export class PushClient {
 
   private pushToken: string | null = null;
   private lastSyncedSignature: string | null = null;
+  private lastKnownPermission: "granted" | "denied" | "prompt" | null = null;
   private readonly deepLinkListeners = new Set<(event: MobileDeepLinkEvent) => void>();
   private readonly queuedDeepLinks: MobileDeepLinkEvent[] = [];
   private deepLinkListenerAttached = false;
@@ -242,7 +243,11 @@ export class PushClient {
       if (token.value) {
         this.pushToken = token.value;
         this.lastSyncedSignature = null;
-        this.syncPushSubscription();
+        if (this.lastKnownPermission === "granted") {
+          this.syncPushSubscription();
+        } else {
+          void this.syncPushSubscriptionAsync();
+        }
       }
     });
     const regErrHandle = await this.pushNotifications.addListener("registrationError", () => {
@@ -297,13 +302,17 @@ export class PushClient {
     try {
       const perms = await this.pushNotifications.checkPermissions();
       if (perms.receive === "granted") {
+        this.lastKnownPermission = "granted";
         return "granted";
       }
       if (perms.receive === "denied") {
+        this.lastKnownPermission = "denied";
         return "denied";
       }
+      this.lastKnownPermission = "prompt";
       return "prompt";
     } catch {
+      this.lastKnownPermission = "prompt";
       return "prompt";
     }
   }
@@ -312,9 +321,11 @@ export class PushClient {
     try {
       const perms = await this.pushNotifications.checkPermissions();
       if (perms.receive === "granted") {
+        this.lastKnownPermission = "granted";
         await this.pushNotifications.register();
         return true;
       }
+      this.lastKnownPermission = perms.receive === "denied" ? "denied" : "prompt";
       return false;
     } catch {
       return false;
@@ -328,9 +339,11 @@ export class PushClient {
         perms = await this.pushNotifications.requestPermissions();
       }
       if (perms.receive === "granted") {
+        this.lastKnownPermission = "granted";
         await this.pushNotifications.register();
         return true;
       }
+      this.lastKnownPermission = perms.receive === "denied" ? "denied" : "prompt";
       return false;
     } catch {
       // Push registration failure must never block app startup.
@@ -342,15 +355,30 @@ export class PushClient {
     this.lastSyncedSignature = null;
   }
 
-  syncPushSubscription(force = false): boolean {
+  async syncPushSubscriptionAsync(force = false, targetHostId?: string): Promise<boolean> {
+    const permission = await this.getPermissionState();
+    return this.syncPushSubscription(force, targetHostId, permission);
+  }
+
+  syncPushSubscription(
+    force = false,
+    targetHostId?: string,
+    permissionOverride?: "granted" | "denied" | "prompt",
+  ): boolean {
     if (!this.pushToken) {
       return false;
     }
-    const host = this.vault.getActiveHost();
+    const host =
+      targetHostId !== undefined ? this.vault.getHost(targetHostId) : this.vault.getActiveHost();
     if (!host) {
       return false;
     }
     const settings = host.pushSettings;
+    const permission = permissionOverride ?? this.lastKnownPermission;
+    // Registering requires confirmed OS permission, while unregistering must succeed even when denied.
+    if (settings.enabled && permission !== "granted") {
+      return false;
+    }
     const privacyMode = settings.privacyMode ?? this.privacyMode;
     const filter = pushSettingsToSubscriptionFilter(settings);
     const signature = JSON.stringify({

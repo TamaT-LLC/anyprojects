@@ -776,8 +776,14 @@ export function App() {
         pushSettingsRequestSeq += 1;
         appliedScopeLanding = false;
         setStartingChat(false);
+        setMovingChat(false);
+        setMoveSource(undefined);
+        setMoveError(undefined);
         for (const [cmdId, settlement] of pendingDraftSettlements.entries()) {
-          if (settlement.kind === "chat") {
+          if (settlement.kind === "chat" || settlement.kind === "move") {
+            pendingDraftSettlements.delete(cmdId);
+          } else if (settlement.kind === "library") {
+            settlement.settle("Switched hosts before update completed.");
             pendingDraftSettlements.delete(cmdId);
           }
         }
@@ -807,56 +813,6 @@ export function App() {
       }
     });
 
-    const applyDeepLink = (event: MobileDeepLinkEvent) => {
-      if (event.hostId && event.hostId !== mobileActiveHostId()) {
-        setPendingDeepLink(event);
-        Promise.resolve(mobileBridge.selectHost(event.hostId)).catch(() => {});
-        return;
-      }
-      const target = resolveDeepLinkTarget(event, {
-        projects: store.state.projects,
-        threads: store.state.threads,
-      });
-      setMobileHostsOpen(false);
-      if (target.kind === "thread") {
-        handleSelectProjectThread(target.projectId, target.threadId);
-        if (target.openTab) {
-          openPanel(target.openTab);
-        } else {
-          panels.close();
-        }
-      } else if (target.kind === "project") {
-        handleSelectProject(target.projectId);
-        if (target.openTab) {
-          openPanel(target.openTab);
-        }
-      } else if (target.tab === "hosts") {
-        panels.close();
-        setMobileHostsOpen(true);
-      } else if (target.tab === "chat") {
-        panels.close();
-      } else {
-        openPanel(target.tab);
-      }
-    };
-
-    const unsubDeepLink = mobileBridge.onDeepLink(applyDeepLink);
-    const unsubReconnect = mobileBridge.onReconnectRequested?.(() => {
-      wsClient?.reconnectNow();
-    });
-
-    createEffect(() => {
-      const pending = pendingDeepLink();
-      if (!pending || store.state.epoch === null) {
-        return;
-      }
-      if (pending.hostId && pending.hostId !== mobileActiveHostId()) {
-        return;
-      }
-      setPendingDeepLink(null);
-      applyDeepLink(pending);
-    });
-
     createEffect(
       on([mobileActiveHostId, chatOptions, recentModels], ([hostId, options, recent]) => {
         if (hostId) {
@@ -867,8 +823,6 @@ export function App() {
 
     onCleanup(() => {
       unsubHostState();
-      unsubDeepLink();
-      unsubReconnect?.();
     });
   }
 
@@ -1706,6 +1660,63 @@ export function App() {
     }
     store.selectProjectThread(projectId, threadId);
   };
+
+  if (mobileBridge) {
+    const applyDeepLink = (event: MobileDeepLinkEvent) => {
+      if (event.hostId && event.hostId !== mobileActiveHostId()) {
+        setPendingDeepLink(event);
+        Promise.resolve(mobileBridge.selectHost(event.hostId)).catch(() => {});
+        return;
+      }
+      const target = resolveDeepLinkTarget(event, {
+        projects: store.state.projects,
+        threads: store.state.threads,
+      });
+      setMobileHostsOpen(false);
+      if (target.kind === "thread") {
+        handleSelectProjectThread(target.projectId, target.threadId);
+        if (target.openTab) {
+          openPanel(target.openTab);
+        } else {
+          panels.close();
+        }
+      } else if (target.kind === "project") {
+        handleSelectProject(target.projectId);
+        if (target.openTab) {
+          openPanel(target.openTab);
+        }
+      } else if (target.tab === "hosts") {
+        panels.close();
+        setMobileHostsOpen(true);
+      } else if (target.tab === "chat") {
+        panels.close();
+      } else {
+        openPanel(target.tab);
+      }
+    };
+
+    const unsubDeepLink = mobileBridge.onDeepLink(applyDeepLink);
+    const unsubReconnect = mobileBridge.onReconnectRequested?.(() => {
+      wsClient?.reconnectNow();
+    });
+
+    createEffect(() => {
+      const pending = pendingDeepLink();
+      if (!pending || store.state.epoch === null) {
+        return;
+      }
+      if (pending.hostId && pending.hostId !== mobileActiveHostId()) {
+        return;
+      }
+      setPendingDeepLink(null);
+      applyDeepLink(pending);
+    });
+
+    onCleanup(() => {
+      unsubDeepLink();
+      unsubReconnect?.();
+    });
+  }
 
   const handleSelectArena = (arenaId: string) => {
     panels.close();

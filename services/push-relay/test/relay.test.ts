@@ -261,12 +261,17 @@ describe("@anyprojects/push-relay", () => {
     expect(fourth?.headers.get("authorization")).not.toBe(first?.headers.get("authorization"));
   });
 
-  it("maps APNs 410 / Unregistered / BadDeviceToken to unregistered", async () => {
+  it("maps APNs 410 / Unregistered / BadDeviceToken to unregistered and preserves 429 + Retry-After and permanent 4xx", async () => {
     const { privateKeyPem } = await generateTestP256PemPair();
     const responses = [
       new Response(JSON.stringify({ reason: "Unregistered" }), { status: 410 }),
       new Response(JSON.stringify({ reason: "BadDeviceToken" }), { status: 400 }),
       new Response(JSON.stringify({ reason: "InternalServerError" }), { status: 500 }),
+      new Response(JSON.stringify({ reason: "BadTopic" }), { status: 400 }),
+      new Response(JSON.stringify({ reason: "TooManyRequests" }), {
+        status: 429,
+        headers: { "retry-after": "15" },
+      }),
     ];
 
     const handler = createPushRelayHandler({
@@ -311,6 +316,49 @@ describe("@anyprojects/push-relay", () => {
       httpStatus: 500,
       reason: "InternalServerError",
     });
+
+    const r4 = await handler(makeReq());
+    expect(r4.status).toBe(400);
+
+    const r5 = await handler(makeReq());
+    expect(r5.status).toBe(429);
+    expect(r5.headers.get("retry-after")).toBe("15");
+
+    // Worker custom fetch timeout covers stalled error-body read
+    const { createApnsClient } = await import("../src/apns.js");
+    const stallingApns = createApnsClient({
+      teamId: "TEAM1",
+      keyId: "KEY1",
+      bundleId: "com.tamat.anyprojects",
+      privateKeyPem,
+      requestTimeoutMs: 40,
+      fetch: async (_url, init) => {
+        const stalledBody = new ReadableStream<Uint8Array>({
+          start(controller) {
+            init?.signal?.addEventListener(
+              "abort",
+              () => {
+                controller.error(init.signal?.reason ?? new Error("Aborted"));
+              },
+              { once: true },
+            );
+          },
+        });
+        return new Response(stalledBody, { status: 500 });
+      },
+    });
+    await expect(
+      stallingApns.send({
+        hostId: "host_1",
+        platform: "ios",
+        pushToken: "tok",
+        kind: "worker_finished",
+        privacyMode: "summary",
+        title: "t",
+        body: "b",
+        projectId: null,
+      }),
+    ).rejects.toThrow(/timed out/i);
   });
 
   it("dispatches FCM HTTP v1 with high/normal priority, opaque encryptedRoutesHint, and unregistered mapping", async () => {

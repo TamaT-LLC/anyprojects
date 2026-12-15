@@ -298,9 +298,14 @@ export function createFcmClient(config: FcmConfig): FcmClient {
       return { ok: false, status: "unregistered" };
     }
 
-    return errorCode !== undefined
-      ? { ok: false, status: "error", httpStatus: response.status, errorCode }
-      : { ok: false, status: "error", httpStatus: response.status };
+    const retryAfter = response.headers.get("retry-after") ?? undefined;
+    return {
+      ok: false,
+      status: "error",
+      httpStatus: response.status,
+      ...(errorCode !== undefined ? { errorCode } : {}),
+      ...(retryAfter !== undefined ? { retryAfter } : {}),
+    };
   }
 
   return { send };

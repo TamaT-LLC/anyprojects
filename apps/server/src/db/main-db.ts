@@ -3565,25 +3565,25 @@ export class MainDb {
     deviceId: string,
     pushToken?: string,
     expectedRelayUrl?: string | null,
+    expectedUpdatedAt?: number,
   ): number {
-    if (pushToken !== undefined && expectedRelayUrl !== undefined) {
-      return this.prepareWrite(
-        `DELETE FROM device_push_subscriptions WHERE device_id = ? AND push_token = ? AND relay_url IS ?`,
-      ).run(deviceId, pushToken, expectedRelayUrl).changes;
-    }
+    const clauses = ["device_id = ?"];
+    const params: Array<string | number | null> = [deviceId];
     if (pushToken !== undefined) {
-      return this.prepareWrite(
-        `DELETE FROM device_push_subscriptions WHERE device_id = ? AND push_token = ?`,
-      ).run(deviceId, pushToken).changes;
+      clauses.push("push_token = ?");
+      params.push(pushToken);
     }
     if (expectedRelayUrl !== undefined) {
-      return this.prepareWrite(
-        `DELETE FROM device_push_subscriptions WHERE device_id = ? AND relay_url IS ?`,
-      ).run(deviceId, expectedRelayUrl).changes;
+      clauses.push("relay_url IS ?");
+      params.push(expectedRelayUrl);
     }
-    return this.prepareWrite(`DELETE FROM device_push_subscriptions WHERE device_id = ?`).run(
-      deviceId,
-    ).changes;
+    if (expectedUpdatedAt !== undefined) {
+      clauses.push("updated_at = ?");
+      params.push(expectedUpdatedAt);
+    }
+    return this.prepareWrite(
+      `DELETE FROM device_push_subscriptions WHERE ${clauses.join(" AND ")}`,
+    ).run(...params).changes;
   }
 
   deletePushSubscriptionByToken(pushToken: string): number {

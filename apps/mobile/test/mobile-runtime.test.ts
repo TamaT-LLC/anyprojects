@@ -515,6 +515,53 @@ describe("mobile-shell runtime & MobilePlatformBridge", () => {
       });
       expect(updatedPush).toMatchObject({ enabled: true, osPermission: "denied" });
       expect(sentFrames).toHaveLength(0);
+
+      // Simulate removeHost when keyStore.delete + pendingList both fail: removeHost still reconnects & sets warning
+      let failDeleteMode = false;
+      const runtimeCleanup = await createMobileShellRuntime({
+        createRawSocket: server.createRawSocket,
+        plugins: {
+          secureStorage: {
+            async get({ key }) {
+              if (key === "anyprojects.mobile.vault.pendingKeyDeletes" && failDeleteMode) {
+                throw new Error("Busy");
+              }
+              return { value: null };
+            },
+            async set({ key }) {
+              if (key === "anyprojects.mobile.vault.pendingKeyDeletes" && failDeleteMode) {
+                throw new Error("Busy");
+              }
+            },
+            async remove() {},
+            async keys() {
+              return { value: [] };
+            },
+          },
+        },
+        keyStore: {
+          async put() {},
+          async get() {
+            return null;
+          },
+          async delete() {
+            if (failDeleteMode) {
+              throw new Error("Key delete fail");
+            }
+          },
+        },
+      });
+      await runtimeCleanup.start();
+      let cleanupReconnects = 0;
+      const cleanupSnaps: MobileHostStateSnapshot[] = [];
+      runtimeCleanup.bridge.onReconnectRequested?.(() => {
+        cleanupReconnects += 1;
+      });
+      runtimeCleanup.bridge.onHostStateChanged((snap) => cleanupSnaps.push(snap));
+      failDeleteMode = true;
+      await expect(runtimeCleanup.bridge.removeHost("missing-or-purged")).resolves.toBeUndefined();
+      expect(cleanupReconnects).toBe(1);
+      await runtimeCleanup.stop();
       await runtime.stop();
     } finally {
       (globalThis as { Capacitor?: unknown }).Capacitor = originalCapacitor;

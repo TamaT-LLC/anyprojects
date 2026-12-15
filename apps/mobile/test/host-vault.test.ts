@@ -1,7 +1,12 @@
 import type { E2eeServerAuthOkPayload, MobilePairingTicketQrPayload } from "@anyprojects/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createE2eeSocketFactory } from "../src/e2ee-transport.js";
-import { type DeviceKeyStore, DeviceKeyStoreError, HostVault } from "../src/host-vault.js";
+import {
+  type DeviceKeyStore,
+  DeviceKeyStoreError,
+  HostKeyCleanupError,
+  HostVault,
+} from "../src/host-vault.js";
 import {
   createInMemorySecureStorageFallback,
   type SecureStoragePluginLike,
@@ -477,7 +482,7 @@ describe("host-vault", () => {
     const handleA = hostA.keyHandleId;
     failKeyDelete = true;
     failPendingListStorage = true;
-    await expect(vault3.purgeHost("host_a")).rejects.toThrow(/Keychain busy/);
+    await expect(vault3.purgeHost("host_a")).rejects.toBeInstanceOf(HostKeyCleanupError);
     expect(vault3.getHost("host_a")).toBeNull();
     expect(keyMap.has(handleA)).toBe(true);
     // Re-pairing host_a and purging with another failing key delete retains markers for BOTH keys.
@@ -508,7 +513,7 @@ describe("host-vault", () => {
     if (!handleA2) {
       throw new Error("Expected re-paired handleA2");
     }
-    await expect(vault3.purgeHost("host_a")).rejects.toThrow(/Keychain busy/);
+    await expect(vault3.purgeHost("host_a")).rejects.toBeInstanceOf(HostKeyCleanupError);
     expect(keyMap.has(handleA)).toBe(true);
     expect(keyMap.has(handleA2)).toBe(true);
     failPendingListStorage = false;
@@ -597,5 +602,107 @@ describe("host-vault", () => {
         .map((h) => h.hostId)
         .sort(),
     ).toEqual(["host_b", "host_e", "host_f"]);
+
+    // 5. Concurrent beginPairing keeps only the latest caller as pendingPairing
+    const pRaceA = vault4.beginPairing({
+      v: 1,
+      hostId: "host_race_a",
+      hostName: "Race A",
+      hostPubKey: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest",
+      ticketId: "t_ra",
+      ticketSecret: "s_ra",
+      expiresAt: Date.now() + 60_000,
+      suggestedDeviceName: "iPhone",
+      scope: "full",
+      routes: [],
+    });
+    const pRaceB = vault4.beginPairing({
+      v: 1,
+      hostId: "host_race_b",
+      hostName: "Race B",
+      hostPubKey: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest",
+      ticketId: "t_rb",
+      ticketSecret: "s_rb",
+      expiresAt: Date.now() + 60_000,
+      suggestedDeviceName: "iPhone",
+      scope: "full",
+      routes: [],
+    });
+    await Promise.all([pRaceA, pRaceB]);
+    expect(vault4.getPendingPairing()?.qrPayload.hostId).toBe("host_race_b");
+
+    // 6. Unloaded host backup prevents overwriting if read fails and restores verbatim on rollback
+    const origGet = flakyStorage.get.bind(flakyStorage);
+    const unloadedVault = new HostVault({ secureStorage: flakyStorage, keyStore, platform: "ios" });
+    failHostARead = true;
+    rawMap.set(
+      "anyprojects.mobile.vault.index",
+      JSON.stringify({ hostIds: ["host_a", "host_b"], activeHostId: "host_b" }),
+    );
+    rawMap.set(
+      "anyprojects.mobile.vault.host.host_a",
+      JSON.stringify({
+        hostId: "host_a",
+        hostName: "Orig A",
+        hostPubKey: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest",
+        hostKeyFingerprint: "aa".repeat(32),
+        deviceId: "dev_orig_a",
+        deviceName: "iPhone",
+        scope: "full",
+        routeHintKeyHex: "bb".repeat(32),
+        routes: [],
+        preferredTransport: "auto",
+        pushSettings: {
+          enabled: true,
+          permissions: true,
+          taskCompleted: true,
+          errors: true,
+          privacyMode: "summary",
+          filter: {
+            untrustedApproval: true,
+            permissionRequested: true,
+            workerFinished: true,
+            workerFailed: true,
+            quotaFailover: true,
+            reminderTriggered: true,
+            conflictDetected: true,
+          },
+          quietHoursEnabled: false,
+        },
+        keyHandleId: "kh_orig_a",
+        pairedAt: 1000,
+      }),
+    );
+    await unloadedVault.load();
+    const pReloadA = await unloadedVault.beginPairing({
+      v: 1,
+      hostId: "host_a",
+      hostName: "New A",
+      hostPubKey: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest",
+      ticketId: "t_re_a",
+      ticketSecret: "s_re_a",
+      expiresAt: Date.now() + 60_000,
+      suggestedDeviceName: "iPhone",
+      scope: "full",
+      routes: [],
+    });
+    await expect(
+      unloadedVault.completePairing(pReloadA, {
+        t: "e2ee.auth.ok",
+        hostId: "host_a",
+        hostName: "New A",
+        deviceId: "dev_new_a",
+        deviceName: "iPhone",
+        scope: "full",
+        publicKeyFingerprint: "cc".repeat(32),
+        routeHintKeyHex: "dd".repeat(32),
+        routes: [],
+      }),
+    ).rejects.toThrow(/Keychain locked/);
+    expect(JSON.parse(rawMap.get("anyprojects.mobile.vault.host.host_a") ?? "{}").deviceId).toBe(
+      "dev_orig_a",
+    );
+    failHostARead = false;
+    flakyStorage.get = origGet;
   });
 });

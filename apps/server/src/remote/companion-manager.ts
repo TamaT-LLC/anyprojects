@@ -180,7 +180,12 @@ export class CompanionTransportManager {
         throw new Error("Companion transport manager is closed");
       }
       this.settings = this.options.mainDb.getCompanionSettings();
-      await this.applySettings(this.settings, this.settings.tailscaleEnabled);
+      const staleServe8443 =
+        !this.settings.tailscaleEnabled &&
+        (await this.options.tailscale
+          .isServePortActive?.(COMPANION_TAILSCALE_HTTPS_PORT)
+          .catch(() => false)) === true;
+      await this.applySettings(this.settings, this.settings.tailscaleEnabled || staleServe8443);
       this.lastRoutes = this.getActiveRoutes();
       this.lastCaffeinateActive = this.options.caffeinate.isActive();
       return this.getStatus();

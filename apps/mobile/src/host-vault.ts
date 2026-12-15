@@ -160,6 +160,21 @@ export class DeviceKeyStoreError extends Error {
   }
 }
 
+export class HostKeyCleanupError extends Error {
+  readonly hostId: string;
+
+  constructor(hostId: string, cause?: unknown) {
+    super(
+      `Host ${hostId} was removed, but device key cleanup deferred (${cause instanceof Error ? cause.message : String(cause)})`,
+    );
+    this.name = "HostKeyCleanupError";
+    this.hostId = hostId;
+    if (cause !== undefined) {
+      this.cause = cause;
+    }
+  }
+}
+
 /**
  * Ephemeral in-memory `CryptoKeyPair` store for headless/unit-test environments without IndexedDB.
  */
@@ -813,11 +828,21 @@ export class HostVault {
     }
   }
 
-  private mutateIndex<T>(compute: () => { index: VaultIndex; commit: () => T }): Promise<T> {
+  private mutateIndex<T>(
+    compute: () => {
+      index: VaultIndex;
+      commit: () => T;
+      excludeUnloadedHostId?: string;
+    },
+  ): Promise<T> {
     const task = this.indexWriteQueue.then(async () => {
       const plan = compute();
+      const filteredUnloaded =
+        plan.excludeUnloadedHostId !== undefined
+          ? [...this.unloadedHostIds].filter((id) => id !== plan.excludeUnloadedHostId)
+          : [...this.unloadedHostIds];
       const nextIndex: VaultIndex = {
-        hostIds: [...new Set([...plan.index.hostIds, ...this.unloadedHostIds])],
+        hostIds: [...new Set([...plan.index.hostIds, ...filteredUnloaded])],
         activeHostId: plan.index.activeHostId,
       };
       await this.secureStorage.set({
@@ -927,6 +952,12 @@ export class HostVault {
       purgeGeneration,
       selectionGeneration,
     };
+    if (
+      this.selectionGeneration !== selectionGeneration ||
+      (this.purgeGenerationByHostId.get(qrPayload.hostId) ?? 0) !== purgeGeneration
+    ) {
+      return session;
+    }
     this.pendingPairing = session;
     this.notify();
     return session;
@@ -970,8 +1001,25 @@ export class HostVault {
       }
 
       const existing = this.hosts.get(authOk.hostId);
+      const wasUnloaded = !existing && this.unloadedHostIds.has(authOk.hostId);
+      let existingHostRaw: string | null = null;
       let existingKeyMetaRaw: string | null = null;
-      if (existing) {
+      let unloadedPriorHost: PairedHostRecord | null = null;
+      if (wasUnloaded) {
+        // Unloaded hosts could not be read at startup (e.g. locked keychain); snapshot their
+        // persisted records strictly before overwriting so rollback stays lossless or we abort cleanly.
+        existingHostRaw = (
+          await this.secureStorage.get({
+            key: `${VAULT_HOST_KEY_PREFIX}${authOk.hostId}`,
+          })
+        ).value;
+        existingKeyMetaRaw = (
+          await this.secureStorage.get({
+            key: `${VAULT_KEY_META_PREFIX}${authOk.hostId}`,
+          })
+        ).value;
+        unloadedPriorHost = parsePairedHostRecord(existingHostRaw);
+      } else if (existing) {
         try {
           existingKeyMetaRaw = (
             await this.secureStorage.get({
@@ -982,9 +1030,10 @@ export class HostVault {
           existingKeyMetaRaw = null;
         }
       }
+      const priorHost = existing ?? unloadedPriorHost;
       const keyHandleId = `key_${authOk.hostId}_${authOk.deviceId}_${ulid()}`;
       const nowMs = this.now();
-      const biometricsEnabled = existing?.biometricsEnabled ?? false;
+      const biometricsEnabled = priorHost?.biometricsEnabled ?? false;
       const keyMeta: KeychainKeyMetadata = {
         keyHandleId,
         hostId: authOk.hostId,
@@ -1004,14 +1053,14 @@ export class HostVault {
         scope: authOk.scope,
         routeHintKeyHex,
         routes: [...authOk.routes],
-        preferredTransport: existing?.preferredTransport ?? "auto",
-        ...(existing?.customRouteUrl !== undefined
-          ? { customRouteUrl: existing.customRouteUrl }
+        preferredTransport: priorHost?.preferredTransport ?? "auto",
+        ...(priorHost?.customRouteUrl !== undefined
+          ? { customRouteUrl: priorHost.customRouteUrl }
           : {}),
         biometricsEnabled,
-        pushSettings: existing?.pushSettings ?? DEFAULT_MOBILE_PUSH_SETTINGS,
+        pushSettings: priorHost?.pushSettings ?? DEFAULT_MOBILE_PUSH_SETTINGS,
         keyHandleId,
-        pairedAt: existing?.pairedAt ?? nowMs,
+        pairedAt: priorHost?.pairedAt ?? nowMs,
         lastConnectedAt: nowMs,
       };
 
@@ -1032,7 +1081,9 @@ export class HostVault {
           const selectionChanged =
             pending.selectionGeneration !== undefined &&
             this.selectionGeneration !== pending.selectionGeneration;
-          const nextActiveHostId = selectionChanged ? this.activeHostId : record.hostId;
+          const canKeepActiveSelection =
+            selectionChanged && this.activeHostId !== null && this.hosts.has(this.activeHostId);
+          const nextActiveHostId = canKeepActiveSelection ? this.activeHostId : record.hostId;
           return {
             index: {
               hostIds: [...new Set([...this.hosts.keys(), record.hostId])],
@@ -1053,8 +1104,17 @@ export class HostVault {
         await this.tryDeleteKeyHandle(keyHandleId).catch(() => {});
         const purgedDuringPairing =
           (this.purgeGenerationByHostId.get(authOk.hostId) ?? 0) !== startPurgeGen;
-        if (existing && !purgedDuringPairing) {
-          await this.persistHost(existing).catch(() => {});
+        if ((existing || (wasUnloaded && existingHostRaw !== null)) && !purgedDuringPairing) {
+          if (existing) {
+            await this.persistHost(existing).catch(() => {});
+          } else if (existingHostRaw !== null) {
+            await this.secureStorage
+              .set({
+                key: `${VAULT_HOST_KEY_PREFIX}${authOk.hostId}`,
+                value: existingHostRaw,
+              })
+              .catch(() => {});
+          }
           if (existingKeyMetaRaw !== null) {
             await this.secureStorage
               .set({
@@ -1079,9 +1139,9 @@ export class HostVault {
         throw err;
       }
 
-      if (existing && existing.keyHandleId !== keyHandleId) {
-        this.keyPairs.delete(existing.keyHandleId);
-        await this.tryDeleteKeyHandle(existing.keyHandleId).catch(() => {});
+      if (priorHost && priorHost.keyHandleId !== keyHandleId) {
+        this.keyPairs.delete(priorHost.keyHandleId);
+        await this.tryDeleteKeyHandle(priorHost.keyHandleId).catch(() => {});
       }
 
       this.notify();
@@ -1325,11 +1385,6 @@ export class HostVault {
       if (handlesToDelete.size > 0) {
         this.purgedKeyHandlesByHostId.set(hostId, new Set(handlesToDelete));
       }
-      this.hosts.delete(hostId);
-      this.unloadedHostIds.delete(hostId);
-      if (this.activeHostId === hostId) {
-        this.activeHostId = this.hosts.keys().next().value ?? null;
-      }
 
       let metaHandleSecured = metaKeyHandleId === undefined;
       for (const keyHandleId of handlesToDelete) {
@@ -1369,10 +1424,28 @@ export class HostVault {
         await this.secureStorage.remove({ key: `${VAULT_KEY_META_PREFIX}${hostId}` });
       }
       await this.flushPendingKeyDeletes().catch(() => {});
-      await this.persistIndex();
+      await this.mutateIndex(() => {
+        const remainingIds = [...this.hosts.keys()].filter((id) => id !== hostId);
+        const nextActiveHostId =
+          this.activeHostId === hostId ? (remainingIds[0] ?? null) : this.activeHostId;
+        return {
+          index: {
+            hostIds: remainingIds,
+            activeHostId: nextActiveHostId,
+          },
+          excludeUnloadedHostId: hostId,
+          commit: () => {
+            this.hosts.delete(hostId);
+            this.unloadedHostIds.delete(hostId);
+            if (this.activeHostId === hostId) {
+              this.activeHostId = nextActiveHostId;
+            }
+          },
+        };
+      });
       this.notify();
       if (keyDeleteError !== undefined) {
-        throw keyDeleteError;
+        throw new HostKeyCleanupError(hostId, keyDeleteError);
       }
     });
   }

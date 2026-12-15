@@ -143,6 +143,21 @@ export class TailscaleService {
       : result.status;
   }
 
+  /** Returns whether Tailscale Serve is currently active on `httpsPort`, failing closed to `false`. */
+  async isServePortActive(httpsPort: number = DEFAULT_TAILSCALE_HTTPS_PORT): Promise<boolean> {
+    try {
+      const status = await this.getStatus();
+      if (!status.running) {
+        return false;
+      }
+      return httpsPort === DEFAULT_TAILSCALE_HTTPS_PORT
+        ? status.serveActive
+        : await this.readServeActive(httpsPort);
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * Configures Tailscale Serve for an isolated HTTPS port (e.g. `8443` for mobile companion)
    * without disturbing browser Serve on port `443`.
@@ -165,12 +180,21 @@ export class TailscaleService {
       failure = errorMessage(err);
     }
     const status = await this.getStatus();
-    const portActive = status.running
-      ? httpsPort === DEFAULT_TAILSCALE_HTTPS_PORT
-        ? status.serveActive
-        : await this.readServeActive(httpsPort)
-      : false;
-    const error = failure ?? status.error;
+    let portActive = false;
+    let portStatusError: string | undefined;
+    if (status.running) {
+      if (httpsPort === DEFAULT_TAILSCALE_HTTPS_PORT) {
+        portActive = status.serveActive;
+      } else {
+        try {
+          portActive = await this.readServeActive(httpsPort);
+        } catch (err) {
+          portActive = false;
+          portStatusError = errorMessage(err);
+        }
+      }
+    }
+    const error = failure ?? status.error ?? portStatusError;
     return {
       status,
       portActive,

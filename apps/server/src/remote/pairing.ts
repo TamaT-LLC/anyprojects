@@ -48,18 +48,26 @@ function fitPairingQrPayload(
     return compacted;
   }
   if (compactRoutes.length > 0) {
-    const selected: CompanionRouteEndpoint[] = [];
-    for (const route of compactRoutes) {
-      const candidate = [...selected, route];
+    // Prefer external routes (tailscale/cloudflared) over LAN when capacity overflows
+    // so remote pairing still works while preserving canonical route order for fitting routes.
+    const prioritizedRoutes = [
+      ...compactRoutes.filter((route) => route.kind !== "lan"),
+      ...compactRoutes.filter((route) => route.kind === "lan"),
+    ];
+    const selectedSet = new Set<CompanionRouteEndpoint>();
+    for (const route of prioritizedRoutes) {
+      selectedSet.add(route);
+      const candidate = compactRoutes.filter((entry) => selectedSet.has(entry));
       if (
         measurePairingQrByteLength({
           ...basePayload,
           routes: candidate,
-        }) <= PAIRING_QR_MAX_DATA_CODEWORDS
+        }) > PAIRING_QR_MAX_DATA_CODEWORDS
       ) {
-        selected.push(route);
+        selectedSet.delete(route);
       }
     }
+    const selected = compactRoutes.filter((route) => selectedSet.has(route));
     if (selected.length > 0) {
       return {
         ...basePayload,

@@ -707,6 +707,40 @@ describe("Round-2 transport hardening", () => {
       await new Promise((r) => setTimeout(r, 10));
       await manager.close();
       await pendingLan.catch(() => undefined);
+
+      // Re-initialize a fresh manager when tailscaleEnabled=false in DB but port 8443 is still leftover in Tailscale Serve
+      activeTsPorts.add(COMPANION_TAILSCALE_HTTPS_PORT);
+      activeTsPorts.add(443);
+      mainDb.saveCompanionSettings({
+        lanEnabled: false,
+        tailscaleEnabled: false,
+        cloudflaredEnabled: false,
+        cloudflaredMode: { kind: "quick" },
+        sleepPolicy: "ac_only",
+        updatedAt: Date.now(),
+      });
+      const reconcileManager = new CompanionTransportManager({
+        mainDb,
+        hostIdentity,
+        hostName: "Reconcile Mac",
+        e2eeGateway: e2eeGw,
+        cloudflared: cfSvc,
+        mdns: mdnsSvc,
+        tailscale: tsSvc,
+        caffeinate: new CaffeinateService({ platform: "linux" }),
+        getCachedTailscaleStatus: () => cachedTs,
+        setCachedTailscaleStatus: (status) => {
+          cachedTs = status;
+        },
+        getActiveTurnCount: () => 0,
+        getLanAddress: () => "192.168.1.40",
+        lanPort: 0,
+        tunnelPort: 0,
+      });
+      await reconcileManager.initialize();
+      expect(activeTsPorts.has(COMPANION_TAILSCALE_HTTPS_PORT)).toBe(false);
+      expect(activeTsPorts.has(443)).toBe(true);
+      await reconcileManager.close();
     } finally {
       await manager.close().catch(() => undefined);
       mainDb.close();
