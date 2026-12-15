@@ -666,6 +666,10 @@ export function normalizeClientCommand(
     case "IssueDeviceToken":
     case "RevokeDeviceToken":
     case "ConfigureTailscaleServe":
+    case "IssueMobilePairingTicket":
+    case "ConfigureCompanionTransports":
+    case "RegisterPushSubscription":
+    case "UnregisterPushSubscription":
     case "BeginDaemonDrain":
     case "CancelDaemonDrain":
     case "ForceInterruptAndDrain": {

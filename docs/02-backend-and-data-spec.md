@@ -11,6 +11,7 @@ launchd (gui/$UID, label: com.tamat.anyprojects.server, KeepAlive)
      ├─ control.sock (Desktop 制御専用 Unix Domain Socket, permission 0600)
      ├─ mcp.sock (MCP ブリッジ専用 Unix Domain Socket, permission 0600 — control.sock と物理分離)
      ├─ 127.0.0.1:<port> (WebSocket RPC — ローカル UI & tailscale serve 用)
+     ├─ E2EE Companion Listeners (ap-e2ee-v1 専用・初期状態 OFF: LAN 0.0.0.0:43121 / Cloudflare 127.0.0.1:43122)
      ├─ main.db (Durable SQLite, WAL mode)
      ├─ journal.db (In-flight streaming text Journal SQLite, WAL mode)
      └─ lifeline pipe (write fd を server が保持)
@@ -36,6 +37,12 @@ Node.js でラッパーを書くと1プロセスあたり数十 MB のオーバ�
 * **単一ランタイム**: Electron アプリバンドル内のバイナリを `ELECTRON_RUN_AS_NODE=1` で起動して `apps/server` を動かす。Node バージョン不一致や `better-sqlite3` ネイティブアドオンの ABI 二重ビルド・コード署名問題を排除する。
 * **ログインシェル PATH 解決**: `launchd` 配下は最小限の `PATH` しか持たないため、デーモン起動時にユーザーのデフォルトログインシェル（`$SHELL -lic 'env -0'`）から1回だけ環境変数を採取し、`~/.local/bin` や `mise` / `homebrew` 上の4エージェント CLI を確実に発見できるようにする。
 * **Drain アップデート**: アプリ更新時は稼働中ターンを強制切断せず、新規ターン受付を一時停止（drain）→ 実行中ターンの完了（またはユーザー明示の中断）を待機 → graceful shutdown → バイナリ差し替え → 再起動の順で行う。
+* **Phase 6 Companion トランスポート・E2EE・スリープ制御**:
+  * **ホスト識別鍵 (`<dataDir>/host-identity.json`, mode `0600`)**: 永続的なホスト ULID (`hostId`) と P-256 ECDSA 鍵ペアを保持し、SHA-256 フィンガープリントと SPKI 公開鍵を公開する。
+  * **`E2eeCompanionGateway` (`ap-e2ee-v1`)**: `e2ee.clientHello` / `e2ee.serverHello`（P-256 ECDH + IEEE P1363 raw `r||s` ECDSA 署名検証）の後に方向別セッション鍵（`c2sKey` / `s2cKey`）と `routeHintKey` を HKDF-SHA256 で導出し、固定 AAD (`ap-e2ee-v1:box`) と 64bit 単調増加 `seq` から導出した 12-byte IV の一致検証を伴う AES-256-GCM `e2ee.box` で RPC を保護する。このゲートウェイは従来の `apd_` ベアラートークンを拒否し、`local` スコープへの昇格や `local` 専用コマンド（`IssueMobilePairingTicket` / `ConfigureCompanionTransports` 等）を一切許可しない。
+  * **3 経路と無権限露出の禁止**: LAN（macOS `/usr/bin/dns-sd -R` による `_anyprojects._tcp` 広告、TXT は `hostId` と `v=1` のみ）、`tailscale serve`、`cloudflared`（Quick / Named）を独立して制御し、既定はすべて無効とする。
+  * **`CaffeinateService`**: macOS `/usr/bin/caffeinate -w <daemonPid>` を制御し、アクティブターン中は `-i`、リモートトランスポート有効かつ `sleepPolicy === "ac_only"` で `-s`、`sleepPolicy === "always"` で `-i -s` を維持する（状態変化時のみプロセスを再起動）。
+  * **ステートレス Push Relay (`services/push-relay`)**: APNs / FCM への中継のみを担い、DB・ディスク永続化やトークン/本文/暗号化経路ヒントのログ出力を行わない。`RegisterPushSubscription` は呼び出し元 `deviceId` にのみ紐づき、端末失効時は WS 切断と同時に Push 登録・配信も遮断する。`untrusted` 権限要求ではロック画面クイック承認用カテゴリ（`TRUSTED_PERMISSION`）を付与しない。
 
 ### 1.3 起動時リカバリの厳格な7ステップ
 1. `flock(server.lock, LOCK_EX | LOCK_NB)` を取得。取得失敗時は既に別インスタンスが稼働中とみなして即 exit する。
@@ -405,10 +412,34 @@ CREATE TABLE device_tokens (
   scope TEXT NOT NULL CHECK (scope IN ('supervisor', 'full')),
   token_hash TEXT NOT NULL UNIQUE, -- SHA-256 hex のみ保存（平文トークンは永続化しない）
   token_prefix TEXT NOT NULL,
+  auth_method TEXT NOT NULL DEFAULT 'token' CHECK (auth_method IN ('token', 'e2ee_key')),
+  public_key TEXT,
+  public_key_fingerprint TEXT,
+  route_hint_key_hex TEXT,
   created_at INTEGER NOT NULL,
   expires_at INTEGER,
   last_used_at INTEGER,
   revoked_at INTEGER
+);
+
+CREATE TABLE device_push_subscriptions (
+  device_id TEXT PRIMARY KEY REFERENCES device_tokens(id),
+  platform TEXT NOT NULL CHECK (platform IN ('ios', 'android')),
+  push_token TEXT NOT NULL,
+  privacy_mode TEXT NOT NULL DEFAULT 'summary' CHECK (privacy_mode IN ('summary', 'redacted')),
+  filter_json TEXT NOT NULL,
+  relay_url TEXT,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE companion_settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  lan_enabled INTEGER NOT NULL DEFAULT 0,
+  tailscale_enabled INTEGER NOT NULL DEFAULT 0,
+  cloudflared_enabled INTEGER NOT NULL DEFAULT 0,
+  cloudflared_mode_json TEXT NOT NULL DEFAULT '{"kind":"quick"}',
+  sleep_policy TEXT NOT NULL DEFAULT 'ac_only' CHECK (sleep_policy IN ('ac_only', 'always', 'off')),
+  updated_at INTEGER NOT NULL
 );
 
 CREATE TABLE processes (

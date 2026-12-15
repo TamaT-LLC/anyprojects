@@ -1,4 +1,4 @@
-import { isUntrustedPermission, type Permission } from "./domain.js";
+import { isUntrustedPermission, type Permission, type TrustLevel } from "./domain.js";
 
 /**
  * Phase 5 daemon lifecycle and `control.sock` IPC (docs/02-backend-and-data-spec.md §1, §1.2, §1.4).
@@ -158,6 +158,8 @@ export type DesktopNotificationKind =
   | "untrusted_approval"
   | "worker_finished"
   | "worker_failed"
+  | "quota_failover"
+  | "reminder_triggered"
   | "conflict_detected"
   | "drain_ready";
 
@@ -175,6 +177,10 @@ export interface DesktopNotificationEvent {
   /** `null` only for daemon-wide notifications such as `drain_ready`. */
   readonly projectId: string | null;
   readonly threadId?: string;
+  readonly permissionId?: string;
+  readonly suggestionId?: string;
+  readonly arenaId?: string;
+  readonly trustLevel?: TrustLevel;
   readonly title: string;
   readonly body: string;
   readonly createdAt: number;

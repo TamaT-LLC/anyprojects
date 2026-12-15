@@ -2,7 +2,7 @@
 
 ## 1. WebSocket 同期プロトコルとサーバー不変条件
 
-デスクトップ（Electron 内 WebView）、開発時ブラウザ、Tailscale リモートクライアントのすべてが、同一の単一 WebSocket プロトコル（`127.0.0.1:<port>/ws`）で `apps/server` と同期する。
+デスクトップ（Electron 内 WebView）、開発時ブラウザ、Tailscale リモートクライアントは `127.0.0.1:<port>/ws` で `apps/server` と同期し、Mobile Companion アプリは同一の WebSocket RPC フレームを `ap-e2ee-v1` E2EE フレーム内にカプセル化して専用コンパニオン経路（LAN Direct / Tailscale / Cloudflare Tunnel）経由で同期する。
 
 ### 1.1 サーバー側の5つの不変条件（Invariants）
 * **I1（先行確定）**: `messageId` (`mid`) はメッセージ開始時に確定させ、Durable Delta の `message.started { item }` を必ずその `mid` のどの `stream` フレームよりも先に送出する。
@@ -45,11 +45,16 @@
   * `{ t: "stream.reset", mid, text }`: 表示スレッド切替時や一時切断からの delta catch-up 再接続時に、進行中メッセージの最新全文を一発で同期する（複雑な途中 offset 再開分岐を持たない）。
   * `{ t: "body", mid, text }`: 万一クライアント側で `text.length !== len` が発生した際の自己修復レスポンス。
   * `{ t: "arenaPreview", requestId, arenaId, previews }` で各案の `threadId` と `kind` を返す。`site`・`image` のときは一時 URL、入口の相対パス `entry`、更新時刻 `modifiedAt` を含む。`unavailable` のときは `reason` で Worktree なし、ビルド待ち、成果物なし、読み取り不可を区別する。
+  * `{ t: "mobile.pairingTicketIssued", commandId, qrPayload }`: `IssueMobilePairingTicket` を発行したローカル接続にのみ返すワンタイム QR ペアリング情報。
+  * `{ t: "system", event }`: `DeviceTokenIssued` / `DeviceTokenRevoked` / `TailscaleStatusUpdated` / `DaemonDrainChanged` / `CompanionTransportStatusUpdated` / `CompanionRoutesUpdated` のデーモン全体イベント。
 * **Client -> Server (`ClientFrame`)**:
   * `{ t: "subscribe", projectId, epoch?, lastSeq?, liveThreads }`
   * `{ t: "requestBody", mid }`
   * `{ t: "requestArenaPreview", requestId, arenaId }` と `{ t: "releaseArenaPreview", requestId }` はローカル限定の一時的な要求。遅れて届いた古い応答・解放要求は無視する。
+  * `{ t: "clientPresence", foreground }`: モバイルシェル等のフォアグラウンド／バックグラウンド状態をサーバーへ通知し、Push 配信抑止の判断に用いる。
   * `{ t: "command", commandId, payload }`（ユーザー発話時はクライアント生成の ULID をそのまま正式 `messageId` 兼冪等キーとして渡す）
+* **E2EE トランスポート外枠 (`E2eeHandshakeFrame`)**:
+  * `ap-e2ee-v1` 経路では平文の `ServerFrame` / `ClientFrame` を直接流さず、`e2ee.clientHello` → `e2ee.serverHello` による鍵合意後に `e2ee.box { seq, iv, ct }` で内包暗号化する。初回ペアリング時は `e2ee.auth.pair`、再接続時は `e2ee.auth.resume` を送り、サーバーが `e2ee.auth.ok` で認証結果と暗号化経路ヒント鍵（`routeHintKeyHex`）を返す。
 
 ---
 
@@ -68,6 +73,7 @@
   * `items[id].text.length !== len` の場合のみ `requestBody(id)` で修復を要求。
   * 一致している通常時は **`text` に一切触れず `setStore("items", id, "status", "complete")` のみを実行**する。DOM のテキストノードが差し替わらないため、確定時の二重表示やスクロールジャンプが原理的に起きない。
 * **非表示タブ最適化**: `document.hidden` 中は WebSocket 受信データを plain Map に文字列連結するだけで止め、`requestAnimationFrame`（または `visibilitychange` 復帰時）に1回だけ `setStore` へ反映する。
+* **モバイル経路ハンドオフと RAM-only 保護**: `WorkspaceWsClient.switchEndpoint()` で接続経路（`lan` / `tailscale` / `cloudflared`）を切り替える際は、`clearPendingStreams()`・差分タイマー解除・Arena プレビュー解放・再接続状態リセットを行った上で新ソケットを開き、`subscribe(epoch, lastSeq, liveThreads)` により `items[mid].text` 単一テキスト原則を保ったままゼロフリッカーで同期復帰する。`isMobileShell()` 環境では会話・共有情報・PR の下書きや生トークンをブラウザストレージに保存せず RAM のみに保持する（任意のホスト別最近使ったモデル設定 `anyprojects.mobile.models.v1:<hostId>` を除く）。
 * **プロジェクトの切り替え**は、保存した選択の復元とユーザー操作で同じ購読処理を通す。他プロジェクトの `lastSeq` は使わず、切り替え中の再接続でも新しいスナップショットを要求する。後から届いた旧プロジェクトのスナップショットで現在の選択を巻き戻さない。
 * **差分レビュー**では Git 接続のある対象スレッドに `requestDiff` を送り、会話の `liveThreads` はそのまま維持する。接続変更と再接続時のスナップショットのどちらでも、既定が変わった Coordinator と接続を失った Worker の古い差分を破棄する。`repoId` がない応答は取得失敗として扱い、直前に取得した差分を保持して再取得を案内する。
 
@@ -118,3 +124,9 @@
 - [x] `apps/desktop`（Electron）による `ELECTRON_RUN_AS_NODE=1` `launchd` エージェント登録、トレイ常駐、OS ネイティブ通知、drain アップデート
 - [x] デバイスペアリングトークン認証付き Tailscale リモート監視モード
 - [x] Untrusted 人間承認ゲート付きの Subscriptions（GitHub PR/CI、Slack Socket Mode、Cron）
+
+### Phase 6: Android & iOS E2EE Mobile Companion【進行中】
+- [ ] `packages/contracts` の `ap-e2ee-v1`・3経路トランスポート・Push 登録/通知拡張と 4層検証ハーネス（Lean 4 E2EE/Push 境界証明、TLA+ 経路ハンドオフ、Bombadil モバイル・Remote Access 検証）
+- [ ] `apps/server` の P-256 ECDH/ECDSA + AES-256-GCM E2EE ゲートウェイ、mDNS (`dns-sd`)、`CloudflaredService`、`CaffeinateService`、Push 配信統合
+- [ ] `apps/web` の QR 生成・`MobilePlatformBridge` DI・`MobileBottomNav` / `MobileHostsSheet`・`switchEndpoint`・3経路設定 & QR ペアリング UI・RAM-only 保護
+- [ ] `apps/mobile`（Capacitor iOS/Android 薄型シェル、WebCrypto + Keychain/Keystore 鍵管理、バイナリ・アイコン生成）およびステートレス `services/push-relay`

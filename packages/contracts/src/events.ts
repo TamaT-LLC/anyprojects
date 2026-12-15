@@ -1,3 +1,4 @@
+import type { CompanionRouteEndpoint, CompanionTransportStatus } from "./companion-e2ee.js";
 import type { DaemonStatusSnapshot } from "./daemon.js";
 import type {
   AggregateKind,
@@ -612,6 +613,8 @@ export interface SystemEventBase<TType extends string> {
 export interface DeviceTokenIssuedEvent extends SystemEventBase<"DeviceTokenIssued"> {
   /** Never includes the raw token (see `IssuedDeviceToken`). */
   readonly device: PairedDeviceRecord;
+  /** Set when this device was registered by redeeming a one-time mobile pairing ticket. */
+  readonly consumedTicketId?: string;
 }
 
 export interface DeviceTokenRevokedEvent extends SystemEventBase<"DeviceTokenRevoked"> {
@@ -626,11 +629,23 @@ export interface DaemonDrainChangedEvent extends SystemEventBase<"DaemonDrainCha
   readonly status: DaemonStatusSnapshot;
 }
 
+export interface CompanionTransportStatusUpdatedEvent
+  extends SystemEventBase<"CompanionTransportStatusUpdated"> {
+  readonly status: CompanionTransportStatus;
+}
+
+export interface CompanionRoutesUpdatedEvent extends SystemEventBase<"CompanionRoutesUpdated"> {
+  readonly hostId: string;
+  readonly routes: readonly CompanionRouteEndpoint[];
+}
+
 export type SystemEvent =
   | DeviceTokenIssuedEvent
   | DeviceTokenRevokedEvent
   | TailscaleStatusUpdatedEvent
-  | DaemonDrainChangedEvent;
+  | DaemonDrainChangedEvent
+  | CompanionTransportStatusUpdatedEvent
+  | CompanionRoutesUpdatedEvent;
 
 export type OutboxEffect =
   | {

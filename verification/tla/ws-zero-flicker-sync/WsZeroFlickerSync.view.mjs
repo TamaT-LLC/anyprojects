@@ -85,6 +85,8 @@ export function step(action, from, to) {
       return "接続切断";
     case "ClientReconnect":
       return "再接続要求";
+    case "ClientRouteHandoff":
+      return `経路ハンドオフ (${to.routeKind})`;
     case "ServerHandleResubscribe":
       if (to.srvMsg === "completed") {
         return "snapshot復旧 (I5)";

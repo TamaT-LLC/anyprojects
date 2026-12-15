@@ -6,6 +6,7 @@ import {
   newConversation,
   type PermissionDecision,
   type ProjectRepository,
+  type RemoteAuthContext,
   type SharedContextDocName,
   type SharedContextEntryDocName,
   type SharedContextSection,
@@ -48,6 +49,8 @@ import {
   LeftSidebar,
   type ProjectCreateResetSignal,
 } from "./components/LeftSidebar.js";
+import { MobileBottomNav, type MobileNavTab } from "./components/MobileBottomNav.js";
+import type { MobileHostsSheetProps } from "./components/MobileHostsSheet.js";
 import type { IssueDeviceTokenFormInput } from "./components/RemoteAccessPanel.js";
 import type { ChangeRepository } from "./components/RepositoryControls.js";
 import {
@@ -77,6 +80,13 @@ import {
 import type { CreateSubscriptionInput } from "./components/subscription-meta.js";
 import type { TaskBoardViewMode } from "./components/task-meta.js";
 import { createWorkspacePanels, WorkspaceHeader } from "./components/WorkspaceHeader.js";
+import {
+  getMobileBridge,
+  type MobileDeepLinkEvent,
+  type MobileHostSummary,
+  type MobilePushSettings,
+  triggerMobileHaptic,
+} from "./mobile-bridge.js";
 import { type ModelChoice, type ModelHistory, rememberModel } from "./model-options.js";
 import { contextForProject, projectActivity } from "./project-activity.js";
 import {
@@ -87,15 +97,20 @@ import {
 import { createWorkspaceStore } from "./store.js";
 import {
   loadDesktopModelPreferences,
+  loadMobileModelPreferences,
   loadPersistedUiSession,
   type PersistedUiSessionState,
   saveDesktopModelPreferences,
+  saveMobileModelPreferences,
   savePersistedUiSession,
 } from "./ui-session-storage.js";
 import { createWorkspaceWsClient, type WorkspaceWsClient } from "./ws-client.js";
 
 const ArenaSplitView = lazy(() =>
   import("./components/ArenaSplitView.js").then((m) => ({ default: m.ArenaSplitView })),
+);
+const MobileHostsSheet = lazy(() =>
+  import("./components/MobileHostsSheet.js").then((m) => ({ default: m.MobileHostsSheet })),
 );
 const MoveChatDialog = lazy(() =>
   import("./components/MoveChatDialog.js").then((m) => ({ default: m.MoveChatDialog })),
@@ -166,8 +181,114 @@ export function resolveComposerBlockedReason(input: {
   return null;
 }
 
+export function resolveMobileNavTab(input: {
+  readonly hostsOpen: boolean;
+  readonly leftOpen: boolean;
+  readonly rightOpen: boolean;
+  readonly rightTab: RightPaneTab;
+}): MobileNavTab {
+  if (input.hostsOpen) {
+    return "hosts";
+  }
+  if (input.leftOpen) {
+    return "projects";
+  }
+  if (input.rightOpen) {
+    if (input.rightTab === "tasks" || input.rightTab === "diff" || input.rightTab === "context") {
+      return "work";
+    }
+    return "inbox";
+  }
+  return "chat";
+}
+
+export function resolveRemoteScopeLanding(input: {
+  readonly authContext: RemoteAuthContext;
+  readonly hasSavedProject: boolean;
+}): "inbox" | "chat" | "none" {
+  if (input.authContext.mode !== "remote") {
+    return "none";
+  }
+  if (input.authContext.scope === "supervisor") {
+    return "inbox";
+  }
+  return input.hasSavedProject ? "none" : "chat";
+}
+
+export type ResolvedDeepLinkTarget =
+  | {
+      readonly kind: "thread";
+      readonly projectId: string;
+      readonly threadId: string;
+      readonly openTab?: RightPaneTab | undefined;
+    }
+  | {
+      readonly kind: "project";
+      readonly projectId: string;
+      readonly openTab?: RightPaneTab | undefined;
+    }
+  | {
+      readonly kind: "tab";
+      readonly tab: "chat" | "hosts" | RightPaneTab;
+    };
+
+export function resolveDeepLinkTarget(
+  event: MobileDeepLinkEvent,
+  state: {
+    readonly projects: Readonly<Record<string, unknown>>;
+    readonly threads: Readonly<Record<string, { readonly projectId: string }>>;
+  },
+): ResolvedDeepLinkTarget {
+  const routeTab: RightPaneTab | undefined =
+    event.route === "inbox"
+      ? "inspector"
+      : event.route === "tasks"
+        ? "tasks"
+        : event.route === "changes"
+          ? "diff"
+          : undefined;
+  if (event.route === "hosts") {
+    return { kind: "tab", tab: "hosts" };
+  }
+  if (event.threadId) {
+    const loadedThread = state.threads[event.threadId];
+    if (loadedThread) {
+      return {
+        kind: "thread",
+        projectId: loadedThread.projectId,
+        threadId: event.threadId,
+        ...(routeTab ? { openTab: routeTab } : {}),
+      };
+    }
+    if (event.projectId && (event.projectId === CHAT_SCOPE || state.projects[event.projectId])) {
+      return {
+        kind: "thread",
+        projectId: event.projectId,
+        threadId: event.threadId,
+        ...(routeTab ? { openTab: routeTab } : {}),
+      };
+    }
+    return {
+      kind: "tab",
+      tab: routeTab ?? "inspector",
+    };
+  }
+  if (event.projectId && (event.projectId === CHAT_SCOPE || state.projects[event.projectId])) {
+    return {
+      kind: "project",
+      projectId: event.projectId,
+      ...(routeTab ? { openTab: routeTab } : {}),
+    };
+  }
+  return {
+    kind: "tab",
+    tab: routeTab ?? "chat",
+  };
+}
+
 export function App() {
   let wsClient: WorkspaceWsClient | null = null;
+  const mobileBridge = getMobileBridge();
   const desktopModelPreferences = loadDesktopModelPreferences();
   const persistedUiSession = loadPersistedUiSession();
   const initialSession = { ...desktopModelPreferences, ...persistedUiSession };
@@ -342,6 +463,7 @@ export function App() {
         readonly submitted: PullRequestDraftState;
       };
   const pendingDraftSettlements = new Map<string, PendingDraftSettlement>();
+  let pushSettingsRequestSeq = 0;
 
   const store = createWorkspaceStore({
     resubscribe: () => {
@@ -563,10 +685,195 @@ export function App() {
     store.newChat(initialScope);
     setFocusThreadId(chatDraftKey(initialScope));
   } else store.selectProjectThread(initialScope, initialSession.selectedThreadId);
+
+  const [mobileHostsOpen, setMobileHostsOpen] = createSignal(false);
+  const [mobileHosts, setMobileHosts] = createSignal<readonly MobileHostSummary[]>([]);
+  const [mobileActiveHostId, setMobileActiveHostId] = createSignal<string | null>(null);
+  const [mobileActiveRouteLabel, setMobileActiveRouteLabel] = createSignal<string | null>(null);
+  const [mobilePushSettings, setMobilePushSettings] = createSignal<MobilePushSettings | null>(null);
+  const [mobileScanningQr, setMobileScanningQr] = createSignal(false);
+  const [mobileScanError, setMobileScanError] = createSignal<string | null>(null);
+  const [pendingDeepLink, setPendingDeepLink] = createSignal<MobileDeepLinkEvent | null>(null);
+  let appliedScopeLanding = false;
+  let pendingHostWsReset = false;
+  let disconnectedForMissingUrl = false;
+
+  const initialBridgeWsUrl = (() => {
+    const raw = mobileBridge?.getActiveWsUrl?.();
+    return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : undefined;
+  })();
+
   wsClient = createWorkspaceWsClient({
     store,
+    ...(initialBridgeWsUrl ? { url: initialBridgeWsUrl } : {}),
+    ...(mobileBridge?.createSocket ? { createSocket: mobileBridge.createSocket } : {}),
     initialProjectId: initialScope,
     autoConnect: true,
+  });
+
+  if (mobileBridge) {
+    let receivedHostStateEvent = false;
+    const syncPushSettingsForHost = (hostId: string | null) => {
+      const reqSeq = ++pushSettingsRequestSeq;
+      if (!hostId) {
+        setMobilePushSettings(null);
+        return;
+      }
+      Promise.resolve(mobileBridge.getPushSettings(hostId))
+        .then((settings) => {
+          if (reqSeq === pushSettingsRequestSeq && mobileActiveHostId() === hostId) {
+            setMobilePushSettings(settings);
+          }
+        })
+        .catch(() => {
+          // Ignore unavailable push settings on non-native runtimes.
+        });
+    };
+
+    Promise.all([
+      Promise.resolve(mobileBridge.getHosts()),
+      Promise.resolve(mobileBridge.getActiveHostId()),
+      Promise.resolve(mobileBridge.getActiveRouteLabel()),
+      Promise.resolve(mobileBridge.getActiveWsUrl?.() ?? null),
+    ])
+      .then(([hosts, activeHostId, activeRouteLabel, activeWsUrl]) => {
+        if (receivedHostStateEvent) {
+          return;
+        }
+        const hostPrefs = activeHostId ? loadMobileModelPreferences(activeHostId) : null;
+        batch(() => {
+          setMobileHosts(hosts);
+          setMobileActiveHostId(activeHostId);
+          setMobileActiveRouteLabel(activeRouteLabel);
+          if (hostPrefs?.chatOptions) setChatOptions(hostPrefs.chatOptions);
+          if (hostPrefs?.recentModels) setRecentModels(hostPrefs.recentModels);
+        });
+        syncPushSettingsForHost(activeHostId);
+        if (wsClient) {
+          if (activeWsUrl) {
+            if (activeWsUrl !== wsClient.wsUrl || disconnectedForMissingUrl) {
+              pendingHostWsReset = false;
+              disconnectedForMissingUrl = false;
+              wsClient.switchEndpoint({ url: activeWsUrl, resetSubscription: true });
+            }
+          } else if (typeof mobileBridge.getActiveWsUrl === "function") {
+            pendingHostWsReset = true;
+            disconnectedForMissingUrl = true;
+            wsClient.disconnect();
+          }
+        }
+      })
+      .catch(() => {
+        // Ignore bridge initialization errors in degraded environments.
+      });
+
+    const unsubHostState = mobileBridge.onHostStateChanged((snapshot) => {
+      receivedHostStateEvent = true;
+      const previousHostId = mobileActiveHostId();
+      const hostChanged =
+        snapshot.hostSwitched === true || snapshot.activeHostId !== previousHostId;
+      const hostPrefs =
+        hostChanged && snapshot.activeHostId
+          ? loadMobileModelPreferences(snapshot.activeHostId)
+          : null;
+      batch(() => {
+        setMobileHosts(snapshot.hosts);
+        setMobileActiveHostId(snapshot.activeHostId);
+        setMobileActiveRouteLabel(snapshot.activeRouteLabel);
+        if (snapshot.pairingError !== undefined) {
+          setMobileScanError(snapshot.pairingError);
+        }
+        if (hostChanged) {
+          pushSettingsRequestSeq += 1;
+          appliedScopeLanding = false;
+          setChatOptions(hostPrefs?.chatOptions ?? {});
+          setRecentModels(hostPrefs?.recentModels ?? []);
+          setMobilePushSettings(null);
+          setStartingChat(false);
+          setMovingChat(false);
+          setMoveSource(undefined);
+          setMoveError(undefined);
+          for (const [cmdId, settlement] of pendingDraftSettlements.entries()) {
+            if (settlement.kind === "chat" || settlement.kind === "move") {
+              pendingDraftSettlements.delete(cmdId);
+            } else if (settlement.kind === "library") {
+              settlement.settle("Switched hosts before update completed.");
+              pendingDraftSettlements.delete(cmdId);
+            }
+          }
+          store.resetForHostSwitch();
+          setDraftsByThread({});
+          setGoalDraftsByProject({});
+          setArchNewByProject({});
+          setArchEditByProject({});
+          setEntryDraftsByKey({});
+          setPrDraftsByKey({});
+          setSetupScriptDraftsByProject({});
+          setModelDraftsByKey({});
+          setAppliedConfigByKey({});
+        }
+      });
+      if (hostChanged) {
+        syncPushSettingsForHost(snapshot.activeHostId);
+      }
+      if (wsClient) {
+        if (snapshot.activeWsUrl) {
+          if (
+            hostChanged ||
+            pendingHostWsReset ||
+            disconnectedForMissingUrl ||
+            snapshot.activeWsUrl !== wsClient.wsUrl
+          ) {
+            const resetSubscription = hostChanged || pendingHostWsReset;
+            pendingHostWsReset = false;
+            disconnectedForMissingUrl = false;
+            wsClient.switchEndpoint({
+              url: snapshot.activeWsUrl,
+              resetSubscription,
+            });
+          }
+        } else if (
+          (snapshot.activeWsUrl === null || typeof mobileBridge.getActiveWsUrl === "function") &&
+          (hostChanged || !disconnectedForMissingUrl)
+        ) {
+          if (hostChanged) {
+            pendingHostWsReset = true;
+          }
+          disconnectedForMissingUrl = true;
+          wsClient.disconnect();
+        }
+      }
+    });
+
+    createEffect(
+      on([mobileActiveHostId, chatOptions, recentModels], ([hostId, options, recent]) => {
+        if (hostId) {
+          saveMobileModelPreferences(hostId, { chatOptions: options, recentModels: recent });
+        }
+      }),
+    );
+
+    onCleanup(() => {
+      unsubHostState();
+    });
+  }
+
+  // Apply scope-based initial landing on first remote snapshot (Inbox-first for Supervisor, Chat-first for Full).
+  createEffect(() => {
+    const epoch = store.state.epoch;
+    if (appliedScopeLanding || epoch === null) {
+      return;
+    }
+    appliedScopeLanding = true;
+    const landing = resolveRemoteScopeLanding({
+      authContext: store.state.authContext,
+      hasSavedProject: Boolean(initialSession.selectedProjectId),
+    });
+    if (landing === "inbox") {
+      openPanel("inspector");
+    } else if (landing === "chat") {
+      store.newChat(CHAT_SCOPE);
+    }
   });
 
   onCleanup(() => {
@@ -1387,6 +1694,70 @@ export function App() {
     store.selectProjectThread(projectId, threadId);
   };
 
+  if (mobileBridge) {
+    const applyDeepLink = (event: MobileDeepLinkEvent) => {
+      const hostMismatch = Boolean(event.hostId && event.hostId !== mobileActiveHostId());
+      const hasNavigationTarget = Boolean(event.projectId || event.threadId);
+      if (hostMismatch || (hasNavigationTarget && store.state.epoch === null)) {
+        setPendingDeepLink(event);
+        if (hostMismatch && event.hostId) {
+          Promise.resolve(mobileBridge.selectHost(event.hostId)).catch(() => {});
+        }
+        return;
+      }
+      setPendingDeepLink(null);
+      const target = resolveDeepLinkTarget(event, {
+        projects: store.state.projects,
+        threads: store.state.threads,
+      });
+      setMobileHostsOpen(false);
+      if (target.kind === "thread") {
+        handleSelectProjectThread(target.projectId, target.threadId);
+        if (target.openTab) {
+          openPanel(target.openTab);
+        } else {
+          panels.close();
+        }
+      } else if (target.kind === "project") {
+        handleSelectProject(target.projectId);
+        if (target.openTab) {
+          openPanel(target.openTab);
+        }
+      } else if (target.tab === "hosts") {
+        panels.close();
+        setMobileHostsOpen(true);
+      } else if (target.tab === "chat") {
+        panels.close();
+      } else {
+        openPanel(target.tab);
+      }
+    };
+
+    const unsubDeepLink = mobileBridge.onDeepLink(applyDeepLink);
+    const unsubReconnect = mobileBridge.onReconnectRequested?.(() => {
+      if (!disconnectedForMissingUrl) {
+        wsClient?.reconnectNow();
+      }
+    });
+
+    createEffect(() => {
+      const pending = pendingDeepLink();
+      if (!pending || store.state.epoch === null) {
+        return;
+      }
+      if (pending.hostId && pending.hostId !== mobileActiveHostId()) {
+        return;
+      }
+      setPendingDeepLink(null);
+      applyDeepLink(pending);
+    });
+
+    onCleanup(() => {
+      unsubDeepLink();
+      unsubReconnect?.();
+    });
+  }
+
   const handleSelectArena = (arenaId: string) => {
     panels.close();
     store.selectArena(arenaId);
@@ -1930,6 +2301,114 @@ export function App() {
     });
   };
 
+  const activeMobileNavTab = createMemo<MobileNavTab>(() =>
+    resolveMobileNavTab({
+      hostsOpen: mobileHostsOpen(),
+      leftOpen: panels.left(),
+      rightOpen: panels.right(),
+      rightTab: rightTab(),
+    }),
+  );
+
+  const handleSelectMobileTab = (tab: MobileNavTab) => {
+    triggerMobileHaptic("light");
+    if (tab === "hosts") {
+      panels.close();
+      setMobileHostsOpen(true);
+      return;
+    }
+    setMobileHostsOpen(false);
+    if (tab === "chat") {
+      panels.close();
+      return;
+    }
+    if (tab === "projects") {
+      panels.open("left");
+      return;
+    }
+    if (tab === "inbox") {
+      openPanel("inspector");
+      return;
+    }
+    if (tab === "work") {
+      if (store.state.projectId === CHAT_SCOPE) {
+        return;
+      }
+      const current = rightTab();
+      openPanel(
+        current === "tasks" || current === "diff" || current === "context" ? current : "tasks",
+      );
+    }
+  };
+
+  const handleMobileScanQr = () => {
+    if (!mobileBridge || mobileScanningQr()) {
+      return;
+    }
+    setMobileScanError(null);
+    setMobileScanningQr(true);
+    Promise.resolve(mobileBridge.scanPairingQr())
+      .then((result) => {
+        if (result && !result.cancelled) {
+          triggerMobileHaptic("success");
+        }
+      })
+      .catch((err) => {
+        triggerMobileHaptic("warning");
+        setMobileScanError(err instanceof Error ? err.message : "Unable to scan QR code.");
+      })
+      .finally(() => {
+        setMobileScanningQr(false);
+      });
+  };
+
+  const handleMobileUpdatePushSettings: MobileHostsSheetProps["onUpdatePushSettings"] = (
+    hostId,
+    patch,
+  ) => {
+    if (!mobileBridge) {
+      return;
+    }
+    const previous = mobilePushSettings();
+    const optimistic: MobilePushSettings = {
+      enabled: patch.enabled ?? previous?.enabled ?? true,
+      permissions: previous?.permissions ?? true,
+      taskCompleted: previous?.taskCompleted ?? true,
+      errors: previous?.errors ?? true,
+      ...(patch.privacyMode !== undefined
+        ? { privacyMode: patch.privacyMode }
+        : previous?.privacyMode !== undefined
+          ? { privacyMode: previous.privacyMode }
+          : {}),
+      ...(patch.filter !== undefined
+        ? { filter: patch.filter }
+        : previous?.filter !== undefined
+          ? { filter: previous.filter }
+          : {}),
+      ...(previous?.quietHoursEnabled !== undefined
+        ? { quietHoursEnabled: previous.quietHoursEnabled }
+        : {}),
+      ...(previous?.quietHoursStart !== undefined
+        ? { quietHoursStart: previous.quietHoursStart }
+        : {}),
+      ...(previous?.quietHoursEnd !== undefined ? { quietHoursEnd: previous.quietHoursEnd } : {}),
+    };
+    setMobilePushSettings(optimistic);
+    pushSettingsRequestSeq += 1;
+    const updateSeq = pushSettingsRequestSeq;
+    Promise.resolve(mobileBridge.updatePushSettings(hostId, patch))
+      .then((updated) => {
+        if (updateSeq === pushSettingsRequestSeq && mobileActiveHostId() === hostId && updated) {
+          setMobilePushSettings(updated);
+        }
+      })
+      .catch(() => {
+        if (updateSeq === pushSettingsRequestSeq && mobileActiveHostId() === hostId) {
+          setMobilePushSettings(previous);
+        }
+      });
+  };
+
   return (
     <div
       data-pending-failover-ids={projectPendingFailoverIds()}
@@ -1947,7 +2426,11 @@ export function App() {
           wsClient?.forceInterruptAndDrain({ reason: "Forced by user from drain banner" })
         }
       />
-      <div class="ap-workspace" inert={!!pendingAuthGate()} data-details-open={panels.right()}>
+      <div
+        class="ap-workspace"
+        inert={!!pendingAuthGate() || mobileHostsOpen()}
+        data-details-open={panels.right()}
+      >
         <Show when={panels.overlay()}>
           <button
             type="button"
@@ -2086,7 +2569,11 @@ export function App() {
                 onOpenDiff={openThreadDiff}
                 startingComparison={startingComparison()}
                 showApprovalNotice={!panels.right()}
-                onReconnect={() => wsClient?.connect()}
+                onReconnect={() => {
+                  if (!disconnectedForMissingUrl) {
+                    wsClient?.connect();
+                  }
+                }}
                 projectCount={projectsList().length}
                 worktreeBranch={selectedWorktree()?.branchName ?? undefined}
                 thread={composerThread()}
@@ -2261,7 +2748,11 @@ export function App() {
           onSelectThread={handleSelectThread}
           onOpenCoordinatorForTask={handleOpenCoordinatorForTask}
           onResolvePermission={handleResolvePermission}
-          onReconnect={() => wsClient?.connect()}
+          onReconnect={() => {
+            if (!disconnectedForMissingUrl) {
+              wsClient?.connect();
+            }
+          }}
           onRequestDiff={handleRequestDiff}
           onCreatePullRequest={handleCreatePullRequest}
           onUpdateTaskStatus={handleUpdateTaskStatus}
@@ -2277,20 +2768,72 @@ export function App() {
           subscriptionsById={store.state.subscriptions}
           pairedDevices={pairedDevicesList()}
           tailscaleStatus={store.state.tailscaleStatus}
+          companionStatus={store.state.companionStatus}
           daemonStatus={store.state.daemonStatus}
           issuedDeviceToken={store.state.issuedDeviceToken}
+          issuedPairingTicket={store.state.issuedPairingTicket}
           onBatchResolvePermissions={handleBatchResolvePermissions}
           onCreateSubscription={handleCreateSubscription}
           onToggleSubscription={handleToggleSubscription}
           onPollSubscription={handlePollSubscription}
           onDeleteSubscription={handleDeleteSubscription}
           onConfigureTailscaleServe={(enabled) => wsClient?.configureTailscaleServe({ enabled })}
+          onConfigureCompanionTransports={(input) => wsClient?.configureCompanionTransports(input)}
           onIssueDeviceToken={handleIssueDeviceToken}
+          onIssueMobilePairingTicket={(input) =>
+            wsClient?.issueMobilePairingTicket(input).sent ?? false
+          }
           onRevokeDeviceToken={(deviceId) => wsClient?.revokeDeviceToken({ deviceId })}
           onDismissIssuedToken={() => wsClient?.dismissIssuedToken()}
+          onDismissPairingTicket={() => wsClient?.dismissPairingTicket()}
           onBeginDrain={() => wsClient?.beginDaemonDrain({ reason: "update" })}
         />
       </div>
+
+      <MobileBottomNav
+        activeTab={activeMobileNavTab()}
+        attentionCount={activity().attention}
+        showHostsTab={mobileBridge !== null}
+        workDisabled={store.state.projectId === CHAT_SCOPE}
+        onSelectTab={handleSelectMobileTab}
+      />
+
+      <Show when={mobileBridge !== null && mobileHostsOpen()}>
+        <Suspense>
+          <MobileHostsSheet
+            open={mobileHostsOpen()}
+            hosts={mobileHosts()}
+            activeHostId={mobileActiveHostId()}
+            activeRouteLabel={mobileActiveRouteLabel()}
+            pushSettings={mobilePushSettings()}
+            scanningQr={mobileScanningQr()}
+            scanError={mobileScanError()}
+            onClose={() => setMobileHostsOpen(false)}
+            onSelectHost={(hostId) => {
+              triggerMobileHaptic("light");
+              Promise.resolve(mobileBridge?.selectHost(hostId)).catch(() => {});
+              setMobileHostsOpen(false);
+            }}
+            onRemoveHost={(hostId) => {
+              triggerMobileHaptic("warning");
+              Promise.resolve(mobileBridge?.removeHost(hostId)).catch(() => {});
+            }}
+            onScanPairingQr={handleMobileScanQr}
+            onReconnectNow={() => {
+              if (!disconnectedForMissingUrl) {
+                wsClient?.reconnectNow();
+              }
+            }}
+            onToggleBiometrics={(hostId, enabled) => {
+              triggerMobileHaptic("light");
+              Promise.resolve(
+                mobileBridge?.updateHostSettings(hostId, { biometricsEnabled: enabled }),
+              ).catch(() => {});
+            }}
+            onUpdatePushSettings={handleMobileUpdatePushSettings}
+          />
+        </Suspense>
+      </Show>
 
       <Show when={pendingAuthGate()}>
         {(state) => (

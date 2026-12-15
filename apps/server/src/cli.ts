@@ -50,6 +50,7 @@ async function main(): Promise<void> {
   const startupKeepAlive = setInterval(() => {}, 60_000);
   try {
     const handle = await startAnyProjectsServer({
+      enableCaffeinate: true,
       ...(args.host !== undefined ? { host: args.host } : {}),
       ...(args.port !== undefined
         ? { port: args.port }

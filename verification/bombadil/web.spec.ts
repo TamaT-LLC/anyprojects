@@ -95,6 +95,10 @@ type PageSnapshot = {
   readonly revokedDeviceCount: number;
   readonly hasIssuedTokenCard: boolean;
   readonly tailscaleServeActive: boolean;
+  readonly hasCompanionControls: boolean;
+  readonly hasMobileQrTicket: boolean;
+  readonly companionActiveRouteCount: number;
+  readonly mobileNavUsesAside: boolean;
   readonly untrustedPermissionCount: number;
   readonly untrustedCalloutCount: number;
   readonly seedUntrustedPending: boolean;
@@ -488,6 +492,18 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     remoteSection
       ?.querySelector("[data-tailscale-serve-active]")
       ?.getAttribute("data-tailscale-serve-active") === "true";
+  const hasCompanionControls = Boolean(
+    remoteSection?.querySelector(
+      '[data-pair-mobile-qr], [aria-label="Pair Mobile App (QR)"], button[role="switch"][aria-label^="Toggle "]',
+    ),
+  );
+  const hasMobileQrTicket = Boolean(
+    remoteSection?.querySelector('[data-mobile-pairing-qr], [aria-label="Mobile Pairing QR"]'),
+  );
+  const companionActiveRouteCount = remoteSection
+    ? remoteSection.querySelectorAll("[data-active-route-kind]").length
+    : 0;
+  const mobileNavUsesAside = Boolean(doc.querySelector("aside.ap-mobile-nav"));
   const untrustedPermissionCount = rightAside
     ? rightAside.querySelectorAll('[data-permission-trust="untrusted"]').length
     : 0;
@@ -583,6 +599,10 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     revokedDeviceCount,
     hasIssuedTokenCard,
     tailscaleServeActive,
+    hasCompanionControls,
+    hasMobileQrTicket,
+    companionActiveRouteCount,
+    mobileNavUsesAside,
     untrustedPermissionCount,
     untrustedCalloutCount,
     seedUntrustedPending,
@@ -1168,6 +1188,20 @@ const toggleTailscaleServe = registerCustomAction("toggleTailscaleServe", async 
   btn?.click();
 });
 
+const issueMobilePairingQr = registerCustomAction("issueMobilePairingQr", async (doc) => {
+  const btn = doc.querySelector(
+    'section[aria-label="Remote Access Panel"] button[data-pair-mobile-qr]:enabled, section[aria-label="Remote Access Panel"] button[aria-label="Pair Mobile App (QR)"]:enabled',
+  ) as HTMLButtonElement | null;
+  btn?.click();
+});
+
+const toggleCompanionRoute = registerCustomAction("toggleCompanionRoute", async (doc) => {
+  const control = doc.querySelector(
+    'section[aria-label="Remote Access Panel"] button[role="switch"][aria-label^="Toggle "]:enabled',
+  ) as HTMLButtonElement | null;
+  control?.click();
+});
+
 const beginDaemonDrain = registerCustomAction("beginDaemonDrain", async (doc) => {
   const btn = doc.querySelector(
     'section[aria-label="Daemon Lifecycle"] button[aria-label="Begin Daemon Drain"]:enabled',
@@ -1387,6 +1421,8 @@ const remotePanelActions = actions(() => [
   dismissIssuedToken(),
   revokeExtraDevice(),
   toggleTailscaleServe(),
+  issueMobilePairingQr(),
+  toggleCompanionRoute(),
   beginDaemonDrain(),
 ]).when(() => pageSnapshot.current.isConnected && pageSnapshot.current.hasRemotePanel);
 
@@ -1497,6 +1533,8 @@ export const threePaneShellIntegrity = always(() =>
       !pageSnapshot.current.hasCommandError
     : true,
 );
+
+export const mobileNavNeverUsesAside = always(() => !pageSnapshot.current.mobileNavUsesAside);
 
 export const exactlyOnePrimaryWhenConnected = always(
   () => pageSnapshot.current.repositoriesConsistent,

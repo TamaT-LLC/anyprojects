@@ -1,3 +1,4 @@
+export { App } from "./App.js";
 export {
   type ArenaAdoptionStrategy,
   type ArenaDiffTotals,
@@ -51,6 +52,32 @@ export {
   parseMarkdownIncremental,
 } from "./markdown.js";
 export {
+  getMobileBridge,
+  isMobileShell,
+  type MobileDeepLinkEvent,
+  type MobileHapticKind,
+  type MobileHostSettingsPatch,
+  type MobileHostStateSnapshot,
+  type MobileHostSummary,
+  type MobilePlatform,
+  type MobilePlatformBridge,
+  type MobilePushSettings,
+  type MobilePushSettingsPatch,
+  type MobileRouteTransport,
+  type MobileScannedPairingQr,
+  type MobileUnsubscribe,
+  triggerMobileHaptic,
+} from "./mobile-bridge.js";
+export {
+  type EncodeQrOptions,
+  encodeQrMatrix,
+  type QrEccLevel,
+  type QrMatrix,
+  type RenderedQrSvg,
+  type RenderQrSvgOptions,
+  renderQrSvg,
+} from "./qr-svg.js";
+export {
   createShikiHighlightClient,
   getSharedShikiHighlightClient,
   type ShikiHighlightClient,
@@ -81,6 +108,7 @@ export {
   type ConnectionStatus,
   createWorkspaceWsClient,
   resolveWsUrl,
+  type SwitchEndpointOptions,
   type WorkspaceWsClient,
   type WorkspaceWsClientOptions,
 } from "./ws-client.js";

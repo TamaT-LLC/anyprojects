@@ -126,9 +126,11 @@ describe("remote scope gating", () => {
     "ResolvePermission",
     "BatchResolvePermissions",
     "ResumeAutonomousLoop",
+    "RegisterPushSubscription",
+    "UnregisterPushSubscription",
   ];
 
-  it("supervisor allows only permission resolution and autonomous-continue approval", () => {
+  it("supervisor allows only permission resolution, autonomous-continue approval, and push registration", () => {
     const allowed = (Object.keys(REMOTE_COMMAND_ACCESS) as ClientCommandType[]).filter((type) =>
       isCommandAllowedForRemoteScope(type, "supervisor"),
     );
@@ -142,11 +144,13 @@ describe("remote scope gating", () => {
     expect(isCommandAllowedForRemoteScope("SendPrompt", "supervisor")).toBe(false);
   });
 
-  it("never allows pairing or Tailscale configuration remotely", () => {
+  it("never allows pairing or transport configuration remotely", () => {
     for (const type of [
       "IssueDeviceToken",
       "RevokeDeviceToken",
       "ConfigureTailscaleServe",
+      "IssueMobilePairingTicket",
+      "ConfigureCompanionTransports",
     ] as const) {
       expect(isCommandAllowedForRemoteScope(type, "full")).toBe(false);
       expect(isCommandAllowedForAuthContext(type, LOCAL_AUTH_CONTEXT)).toBe(true);
@@ -171,6 +175,9 @@ describe("remote scope gating", () => {
       ),
     ).toBe(true);
     expect(isClientFrameAllowedForAuthContext({ t: "requestBody", mid: "m1" }, remote)).toBe(true);
+    expect(
+      isClientFrameAllowedForAuthContext({ t: "clientPresence", foreground: true }, remote),
+    ).toBe(true);
     expect(
       isClientFrameAllowedForAuthContext(
         {

@@ -74,11 +74,15 @@ const SUPERVISOR_COMMANDS = new Set([
   "ResolvePermission",
   "BatchResolvePermissions",
   "ResumeAutonomousLoop",
+  "RegisterPushSubscription",
+  "UnregisterPushSubscription",
 ]);
 const LOCAL_ONLY_COMMANDS = new Set([
   "IssueDeviceToken",
   "RevokeDeviceToken",
   "ConfigureTailscaleServe",
+  "IssueMobilePairingTicket",
+  "ConfigureCompanionTransports",
 ]);
 const LOCAL_AUTH_CONTEXT = Object.freeze({ mode: "local", scope: "local" });
 
@@ -655,6 +659,40 @@ function createInitialState(origin) {
     serveActive: false,
   };
 
+  const companionStatus = {
+    hostId: "01JHARNESSHOST000000000001",
+    hostName: "AnyProjects Harness Host",
+    hostPublicKeyBase64Url: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEharnessMockPubKey",
+    hostKeyFingerprint: "harness-fp-01",
+    lanEnabled: false,
+    lanPort: null,
+    mdnsActive: false,
+    tailscaleEnabled: false,
+    cloudflaredEnabled: false,
+    cloudflaredMode: { kind: "quick" },
+    cloudflaredRunning: false,
+    cloudflaredPublicUrl: null,
+    sleepPolicy: "ac_only",
+    caffeinateActive: false,
+    activeRoutes: [],
+  };
+
+  function toPublicCompanionStatus(status) {
+    if (
+      status?.cloudflaredMode?.kind === "named" &&
+      status.cloudflaredMode.auth?.kind === "token"
+    ) {
+      return {
+        ...status,
+        cloudflaredMode: {
+          ...status.cloudflaredMode,
+          auth: { kind: "token", token: "" },
+        },
+      };
+    }
+    return status;
+  }
+
   const daemonStatus = {
     phase: "running",
     pid: 4242,
@@ -675,7 +713,10 @@ function createInitialState(origin) {
     subscriptions,
     pairedDevices: { [seedDevice.id]: seedDevice },
     deviceTokens: { [DEFAULT_FIXTURE.seedSupervisorToken]: seedDevice.id },
+    pushSubscriptions: {},
     tailscaleStatus,
+    companionConfig: companionStatus,
+    companionStatus: toPublicCompanionStatus(companionStatus),
     daemonStatus,
     projects: { [project.id]: project },
     repositories: { [repository.id]: repository },
@@ -847,6 +888,10 @@ export async function startHarnessServer(options = {}) {
     device_tokens_issued: 0,
     device_tokens_revoked: 0,
     tailscale_serve_toggles: 0,
+    mobile_pairing_tickets_issued: 0,
+    companion_transports_configured: 0,
+    push_subscriptions_registered: 0,
+    push_subscriptions_unregistered: 0,
     drains_begun: 0,
     drains_cancelled: 0,
     drains_forced: 0,
@@ -1125,6 +1170,7 @@ export async function startHarnessServer(options = {}) {
         subscriptions: projectSubscriptions,
         ...(authContext.mode === "local" ? { pairedDevices: state.pairedDevices } : {}),
         tailscaleStatus: state.tailscaleStatus,
+        ...(authContext.mode === "local" ? { companionStatus: state.companionStatus } : {}),
         daemonStatus: snapshotDaemonStatus,
         authContext,
       },
@@ -3638,6 +3684,199 @@ export async function startHarnessServer(options = {}) {
         return;
       }
 
+      case "IssueMobilePairingTicket": {
+        const MAX_PAIRING_TTL_MS = 5 * 60 * 1000;
+        const scope = VALID_REMOTE_SCOPES.has(payload.scope) ? payload.scope : "supervisor";
+        let ttlMs = MAX_PAIRING_TTL_MS;
+        if (payload.ttlMs !== undefined) {
+          if (
+            typeof payload.ttlMs !== "number" ||
+            !Number.isFinite(payload.ttlMs) ||
+            payload.ttlMs <= 0 ||
+            payload.ttlMs > MAX_PAIRING_TTL_MS
+          ) {
+            safeSend(ws, {
+              t: "command.error",
+              commandId,
+              code: "INVALID_STATE",
+              message: `ttlMs must be a positive finite number no greater than ${MAX_PAIRING_TTL_MS}`,
+            });
+            return;
+          }
+          ttlMs = payload.ttlMs;
+        }
+        const suggestedDeviceName =
+          typeof payload.suggestedDeviceName === "string" && payload.suggestedDeviceName.trim()
+            ? payload.suggestedDeviceName.trim()
+            : "Mobile Companion";
+        const qrPayload = {
+          v: 1,
+          hostId: state.companionStatus.hostId,
+          hostName: state.companionStatus.hostName,
+          hostPubKey: state.companionStatus.hostPublicKeyBase64Url,
+          ticketId: nextId("tkt"),
+          ticketSecret: crypto.randomBytes(24).toString("base64url"),
+          expiresAt: now + ttlMs,
+          suggestedDeviceName,
+          scope,
+          routes: state.companionStatus.activeRoutes,
+        };
+        counters.mobile_pairing_tickets_issued += 1;
+        safeSend(ws, {
+          t: "mobile.pairingTicketIssued",
+          commandId,
+          qrPayload,
+        });
+        safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
+        return;
+      }
+
+      case "ConfigureCompanionTransports": {
+        const prev = state.companionConfig;
+        const lanEnabled =
+          typeof payload.lanEnabled === "boolean" ? payload.lanEnabled : prev.lanEnabled;
+        const tailscaleEnabled =
+          typeof payload.tailscaleEnabled === "boolean"
+            ? payload.tailscaleEnabled
+            : prev.tailscaleEnabled;
+        const cloudflaredEnabled =
+          typeof payload.cloudflaredEnabled === "boolean"
+            ? payload.cloudflaredEnabled
+            : prev.cloudflaredEnabled;
+        const cloudflaredMode =
+          payload.cloudflaredMode && typeof payload.cloudflaredMode === "object"
+            ? payload.cloudflaredMode.kind === "named"
+              ? {
+                  kind: "named",
+                  auth:
+                    payload.cloudflaredMode.auth?.kind === "name"
+                      ? { kind: "name", name: String(payload.cloudflaredMode.auth.name ?? "") }
+                      : {
+                          kind: "token",
+                          token: String(payload.cloudflaredMode.auth?.token ?? ""),
+                        },
+                  publicHostname: String(payload.cloudflaredMode.publicHostname ?? ""),
+                  ...(typeof payload.cloudflaredMode.tunnelPort === "number"
+                    ? { tunnelPort: payload.cloudflaredMode.tunnelPort }
+                    : {}),
+                }
+              : { kind: "quick" }
+            : prev.cloudflaredMode;
+        const sleepPolicy =
+          payload.sleepPolicy === "ac_only" ||
+          payload.sleepPolicy === "always" ||
+          payload.sleepPolicy === "off"
+            ? payload.sleepPolicy
+            : prev.sleepPolicy;
+
+        const lanPort = lanEnabled ? 39810 : null;
+        const cloudflaredPublicUrl = cloudflaredEnabled
+          ? cloudflaredMode.kind === "named" && cloudflaredMode.publicHostname
+            ? `wss://${cloudflaredMode.publicHostname}/ws`
+            : "wss://harness-tunnel.trycloudflare.com/ws"
+          : null;
+        const activeRoutes = [];
+        if (lanEnabled) {
+          activeRoutes.push({
+            kind: "lan",
+            wsUrl: `ws://127.0.0.1:${lanPort}/ws`,
+            label: "LAN Wi-Fi",
+          });
+        }
+        if (tailscaleEnabled) {
+          activeRoutes.push({
+            kind: "tailscale",
+            wsUrl: `wss://${DEFAULT_FIXTURE.tailscaleDnsName}/ws`,
+            label: "Tailscale",
+          });
+        }
+        if (cloudflaredEnabled && cloudflaredPublicUrl) {
+          activeRoutes.push({
+            kind: "cloudflared",
+            wsUrl: cloudflaredPublicUrl,
+            label: "Cloudflare Tunnel",
+          });
+        }
+        const anyRemote = lanEnabled || tailscaleEnabled || cloudflaredEnabled;
+        const nextCompanion = {
+          ...prev,
+          lanEnabled,
+          lanPort,
+          mdnsActive: lanEnabled,
+          tailscaleEnabled,
+          cloudflaredEnabled,
+          cloudflaredMode,
+          cloudflaredRunning: cloudflaredEnabled,
+          cloudflaredPublicUrl,
+          sleepPolicy,
+          caffeinateActive: anyRemote && sleepPolicy !== "off",
+          activeRoutes,
+        };
+        state.companionConfig = nextCompanion;
+        const publicCompanion =
+          nextCompanion.cloudflaredMode?.kind === "named" &&
+          nextCompanion.cloudflaredMode.auth?.kind === "token"
+            ? {
+                ...nextCompanion,
+                cloudflaredMode: {
+                  ...nextCompanion.cloudflaredMode,
+                  auth: { kind: "token", token: "" },
+                },
+              }
+            : nextCompanion;
+        state.companionStatus = publicCompanion;
+        counters.companion_transports_configured += 1;
+        safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
+        broadcastSystemEvent({
+          type: "CompanionTransportStatusUpdated",
+          status: publicCompanion,
+          at: now,
+        });
+        broadcastSystemEvent({
+          type: "CompanionRoutesUpdated",
+          hostId: publicCompanion.hostId,
+          routes: publicCompanion.activeRoutes,
+          at: now,
+        });
+        return;
+      }
+
+      case "RegisterPushSubscription": {
+        if (
+          (payload.platform !== "ios" && payload.platform !== "android") ||
+          typeof payload.pushToken !== "string" ||
+          payload.pushToken.trim().length === 0
+        ) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_INPUT",
+            message: "platform and pushToken are required.",
+          });
+          return;
+        }
+        const key = authContext.mode === "remote" ? authContext.deviceId : "local";
+        state.pushSubscriptions[key] = {
+          deviceId: key,
+          platform: payload.platform,
+          pushToken: payload.pushToken,
+          privacyMode: payload.privacyMode === "redacted" ? "redacted" : "summary",
+          filter: payload.filter ?? null,
+          updatedAt: now,
+        };
+        counters.push_subscriptions_registered += 1;
+        safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
+        return;
+      }
+
+      case "UnregisterPushSubscription": {
+        const key = authContext.mode === "remote" ? authContext.deviceId : "local";
+        delete state.pushSubscriptions[key];
+        counters.push_subscriptions_unregistered += 1;
+        safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
+        return;
+      }
+
       case "BeginDaemonDrain": {
         state.daemonStatus = {
           ...syncDaemonStatusSnapshot(),
@@ -3852,6 +4091,9 @@ export async function startHarnessServer(options = {}) {
             ...(typeof frame.requestId === "string" ? { requestId: frame.requestId } : {}),
             diff: buildDeterministicDiff(targetThreadId),
           });
+          return;
+        }
+        if (frame.t === "clientPresence") {
           return;
         }
         if (frame.t === "command") {

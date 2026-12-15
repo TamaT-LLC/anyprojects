@@ -47,6 +47,8 @@ const KIND_PRESENTATION: Readonly<Record<DesktopNotificationKind, KindPresentati
   },
   permission_requested: { heading: "Permission Requested", urgency: "normal", silent: false },
   worker_failed: { heading: "Worker Failed", urgency: "normal", silent: false },
+  quota_failover: { heading: "Quota Failover Suggested", urgency: "normal", silent: false },
+  reminder_triggered: { heading: "Reminder Due", urgency: "normal", silent: false },
   conflict_detected: { heading: "Conflict Detected", urgency: "normal", silent: false },
   worker_finished: { heading: null, urgency: "low", silent: true },
   drain_ready: { heading: "Ready to Install Update", urgency: "normal", silent: false },

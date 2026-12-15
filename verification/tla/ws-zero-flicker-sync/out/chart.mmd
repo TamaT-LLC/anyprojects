@@ -13,43 +13,47 @@ stateDiagram-v2
   class lg2 orange
   class lg3 teal
   s0: 購読済 (メッセージ未開始)
-  s1: 切断中
-  s2: 開始Delta欠落 (ギャップ潜在)
-  s3: 配信中 (最新一致)
-  s4: 再購読待ち (stream.reset復旧)
+  s1: 再購読待ち (stream.reset復旧)
+  s2: 切断中
+  s3: 開始Delta欠落 (ギャップ潜在)
+  s4: 配信中 (最新一致)
   s5: 完了確定 (完全一致)
   s6: 再購読待ち (snapshot復旧)
   s7: 配信中 (未フラッシュあり)
   s8: 切断中 (サーバー完了済)
   s9: 完了後本文修復待ち
   [*] --> s0
-  s0 --> s1: 接続切断
-  s0 --> s2: 開始Delta欠落
-  s0 --> s3: 開始Delta送信 (I1)
-  s1 --> s4: 再接続要求
-  s2 --> s1: 接続切断
-  s2 --> s6: prevSeqギャップ検知 (再購読)
-  s3 --> s1: 接続切断
-  s3 --> s5: 末尾フラッシュ+完了確定 (I3)
-  s3 --> s7: チャンク蓄積
-  s4 --> s0: 初期購読復帰
-  s1 --> s8: 末尾フラッシュ+完了確定 (I3)
+  s0 --> s1: 経路ハンドオフ (cloudflared) or 経路ハンドオフ (tailscale) or 経路ハンドオフ (lan)
+  s0 --> s2: 接続切断
+  s0 --> s3: 開始Delta欠落
+  s0 --> s4: 開始Delta送信 (I1)
+  s1 --> s0: 初期購読復帰
+  s2 --> s1: 経路ハンドオフ (cloudflared) or 経路ハンドオフ (tailscale) or 再接続要求 or 経路ハンドオフ (lan)
+  s3 --> s1: 経路ハンドオフ (cloudflared) or 経路ハンドオフ (tailscale) or 経路ハンドオフ (lan)
+  s3 --> s2: 接続切断
+  s3 --> s6: prevSeqギャップ検知 (再購読)
+  s4 --> s1: 経路ハンドオフ (cloudflared) or 経路ハンドオフ (tailscale) or 経路ハンドオフ (lan)
+  s4 --> s2: 接続切断
+  s4 --> s5: 末尾フラッシュ+完了確定 (I3)
+  s4 --> s7: チャンク蓄積
+  s1 --> s4: stream.reset復旧
+  s1 --> s6: 末尾フラッシュ+完了確定 (I3)
+  s2 --> s8: 末尾フラッシュ+完了確定 (I3)
   s6 --> s5: snapshot復旧 (I5)
-  s7 --> s1: 接続切断
-  s7 --> s3: 重複/重畳チャンク冪等適用 or Pullフラッシュ配信 (I2)
+  s7 --> s1: 経路ハンドオフ (cloudflared) or 経路ハンドオフ (tailscale) or 経路ハンドオフ (lan) or ストリームギャップ検知 (再購読)
+  s7 --> s2: 接続切断
+  s7 --> s4: 重複/重畳チャンク冪等適用 or Pullフラッシュ配信 (I2)
   s7 --> s5: 末尾フラッシュ+完了確定 (I3)
-  s4 --> s3: stream.reset復旧
-  s4 --> s6: 末尾フラッシュ+完了確定 (I3)
-  s8 --> s6: 再接続要求
+  s8 --> s6: 再接続要求 or 経路ハンドオフ (cloudflared) or 経路ハンドオフ (tailscale) or 経路ハンドオフ (lan)
   s7 --> s9: 完了長不一致 (body修復要求)
   s9 --> s5: 本文修復応答 (body)
+  s9 --> s6: 経路ハンドオフ (cloudflared) or 経路ハンドオフ (tailscale) or 経路ハンドオフ (lan)
   s9 --> s8: 接続切断
-  s7 --> s4: ストリームギャップ検知 (再購読)
   class s0 blue
   class s1 orange
-  class s2 purple
+  class s2 orange
   class s3 purple
-  class s4 orange
+  class s4 purple
   class s5 teal
   class s6 orange
   class s7 purple

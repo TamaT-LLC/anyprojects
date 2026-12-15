@@ -25,6 +25,9 @@ import type {
   ProjectRepository,
   ProjectThreadSummary,
   PullRequestInfo,
+  PushPlatform,
+  PushPrivacyMode,
+  PushSubscriptionFilter,
   RoutingPreset,
   SafeModeState,
   SharedContextAuthorRole,
@@ -62,16 +65,26 @@ import {
 } from "../orchestrator/state-machine.js";
 import type { DeviceTokenRow } from "../remote/pairing.js";
 import {
+  type ActivePushSubscriptionRecord,
+  type CompanionSettingsRecord,
+  DEFAULT_COMPANION_SETTINGS,
+  mapActivePushSubscriptionRow,
+  mapCompanionSettingsRow,
   mapDeviceTokenRow,
   mapPermissionPhase5Fields,
+  mapPushSubscriptionRow,
   mapSubscriptionRow,
+  type PushSubscriptionRecord,
+  type RawActivePushSubscriptionRow,
+  type RawCompanionSettingsRow,
   type RawDeviceTokenRow,
+  type RawPushSubscriptionRow,
   type RawSubscriptionDedupeRow,
   type RawSubscriptionRow,
 } from "./phase5-rows.js";
 import { LIBRARY_COLUMNS, MAIN_DB_INDEXES_SQL, MAIN_DB_SCHEMA_SQL } from "./schema.js";
 
-const MAIN_DB_SCHEMA_VERSION = 4;
+const MAIN_DB_SCHEMA_VERSION = 5;
 function canFastSubstringMatchJson(value: string): boolean {
   if (value.length === 0) {
     return false;
@@ -1106,11 +1119,15 @@ export class MainDb {
                  (SELECT COUNT(*) FROM pragma_table_info('project_repositories')
                   WHERE name IN ('attached', 'checkout_identity')) +
                  (SELECT COUNT(*) FROM pragma_table_info('arenas')
-                  WHERE name = 'repo_id') AS cnt`,
+                  WHERE name = 'repo_id') +
+                 (SELECT COUNT(*) FROM pragma_table_info('device_tokens')
+                  WHERE name IN ('auth_method', 'public_key_spki', 'public_key_fingerprint', 'route_hint_key_hex')) +
+                 (SELECT COUNT(*) FROM sqlite_master
+                  WHERE type = 'table' AND name IN ('device_push_subscriptions', 'companion_settings')) AS cnt`,
             )
             .get() as { cnt: number } | undefined
         )?.cnt ?? 0,
-      ) === 11;
+      ) === 17;
     if (!hasRequiredSchema) {
       const libraryEntries = Object.entries(LIBRARY_COLUMNS) as Array<[string, string]>;
       this.writer.transaction(() => {
@@ -1188,6 +1205,16 @@ export class MainDb {
         ]);
         ensureColumns(this.writer, "subscription_trigger_dedupe", [
           ["event_seq", "INTEGER NOT NULL DEFAULT 0"],
+        ]);
+        // Phase 6: E2EE device key metadata columns on device_tokens.
+        ensureColumns(this.writer, "device_tokens", [
+          [
+            "auth_method",
+            "TEXT NOT NULL DEFAULT 'token' CHECK (auth_method IN ('token', 'e2ee_key'))",
+          ],
+          ["public_key_spki", "TEXT"],
+          ["public_key_fingerprint", "TEXT"],
+          ["route_hint_key_hex", "TEXT"],
         ]);
         this.writer.exec(MAIN_DB_INDEXES_SQL);
         this.writer.pragma(`user_version = ${MAIN_DB_SCHEMA_VERSION}`);
@@ -3435,14 +3462,20 @@ export class MainDb {
   insertDeviceToken(row: DeviceTokenRow): void {
     this.prepareWrite(
       `INSERT INTO device_tokens
-         (id, device_name, scope, token_hash, token_prefix, created_at, expires_at, last_used_at, revoked_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, device_name, scope, token_hash, token_prefix,
+          auth_method, public_key_spki, public_key_fingerprint, route_hint_key_hex,
+          created_at, expires_at, last_used_at, revoked_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       row.id,
       row.deviceName,
       row.scope,
       row.tokenHash,
       row.tokenPrefix,
+      row.authMethod ?? "token",
+      row.publicKeySpki ?? null,
+      row.publicKeyFingerprint ?? null,
+      row.routeHintKeyHex ?? null,
       row.createdAt,
       row.expiresAt,
       row.lastUsedAt,
@@ -3477,9 +3510,137 @@ export class MainDb {
   }
 
   revokeDeviceToken(id: string, revokedAt: number): void {
+    this.writer.transaction(() => {
+      this.prepareWrite(
+        `UPDATE device_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?`,
+      ).run(revokedAt, id);
+      this.prepareWrite(`DELETE FROM device_push_subscriptions WHERE device_id = ?`).run(id);
+    })();
+  }
+
+  upsertPushSubscription(input: {
+    readonly deviceId: string;
+    readonly platform: PushPlatform;
+    readonly pushToken: string;
+    readonly privacyMode: PushPrivacyMode;
+    readonly filter: PushSubscriptionFilter;
+    readonly appVersion?: string | null;
+    readonly relayUrl?: string | null;
+    readonly updatedAt: number;
+  }): PushSubscriptionRecord {
     this.prepareWrite(
-      `UPDATE device_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?`,
-    ).run(revokedAt, id);
+      `INSERT INTO device_push_subscriptions
+         (device_id, platform, push_token, privacy_mode, filter_json, app_version, relay_url, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(device_id, push_token) DO UPDATE SET
+         platform = excluded.platform,
+         privacy_mode = excluded.privacy_mode,
+         filter_json = excluded.filter_json,
+         app_version = excluded.app_version,
+         relay_url = excluded.relay_url,
+         updated_at = excluded.updated_at`,
+    ).run(
+      input.deviceId,
+      input.platform,
+      input.pushToken,
+      input.privacyMode,
+      JSON.stringify(input.filter),
+      input.appVersion ?? null,
+      input.relayUrl ?? null,
+      input.updatedAt,
+    );
+    return {
+      deviceId: input.deviceId,
+      platform: input.platform,
+      pushToken: input.pushToken,
+      privacyMode: input.privacyMode,
+      filter: input.filter,
+      appVersion: input.appVersion ?? null,
+      relayUrl: input.relayUrl ?? null,
+      updatedAt: input.updatedAt,
+    };
+  }
+
+  deletePushSubscription(
+    deviceId: string,
+    pushToken?: string,
+    expectedRelayUrl?: string | null,
+    expectedUpdatedAt?: number,
+  ): number {
+    const clauses = ["device_id = ?"];
+    const params: Array<string | number | null> = [deviceId];
+    if (pushToken !== undefined) {
+      clauses.push("push_token = ?");
+      params.push(pushToken);
+    }
+    if (expectedRelayUrl !== undefined) {
+      clauses.push("relay_url IS ?");
+      params.push(expectedRelayUrl);
+    }
+    if (expectedUpdatedAt !== undefined) {
+      clauses.push("updated_at = ?");
+      params.push(expectedUpdatedAt);
+    }
+    return this.prepareWrite(
+      `DELETE FROM device_push_subscriptions WHERE ${clauses.join(" AND ")}`,
+    ).run(...params).changes;
+  }
+
+  deletePushSubscriptionByToken(pushToken: string): number {
+    const info = this.prepareWrite(
+      `DELETE FROM device_push_subscriptions WHERE push_token = ?`,
+    ).run(pushToken);
+    return info.changes;
+  }
+
+  listPushSubscriptionsForDevice(deviceId: string): PushSubscriptionRecord[] {
+    const rows = this.prepareWrite(
+      `SELECT * FROM device_push_subscriptions WHERE device_id = ? ORDER BY updated_at DESC`,
+    ).all(deviceId) as RawPushSubscriptionRow[];
+    return rows.map(mapPushSubscriptionRow);
+  }
+
+  /** Returns active push subscriptions joined with non-revoked, non-expired devices. */
+  listActivePushSubscriptions(nowMs: number = Date.now()): ActivePushSubscriptionRecord[] {
+    const rows = this.prepareWrite(
+      `SELECT s.*, d.route_hint_key_hex
+       FROM device_push_subscriptions s
+       INNER JOIN device_tokens d ON d.id = s.device_id
+       WHERE d.revoked_at IS NULL
+         AND (d.expires_at IS NULL OR ? < d.expires_at)
+       ORDER BY s.updated_at DESC`,
+    ).all(nowMs) as RawActivePushSubscriptionRow[];
+    return rows.map(mapActivePushSubscriptionRow);
+  }
+
+  getCompanionSettings(): CompanionSettingsRecord {
+    const row = this.prepareWrite(`SELECT * FROM companion_settings WHERE id = 1`).get() as
+      | RawCompanionSettingsRow
+      | undefined;
+    return row ? mapCompanionSettingsRow(row) : DEFAULT_COMPANION_SETTINGS;
+  }
+
+  saveCompanionSettings(settings: CompanionSettingsRecord): CompanionSettingsRecord {
+    this.prepareWrite(
+      `INSERT INTO companion_settings
+         (id, lan_enabled, tailscale_enabled, cloudflared_enabled, cloudflared_mode_json, sleep_policy, updated_at)
+       VALUES (1, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         lan_enabled = excluded.lan_enabled,
+         tailscale_enabled = excluded.tailscale_enabled,
+         cloudflared_enabled = excluded.cloudflared_enabled,
+         cloudflared_mode_json = excluded.cloudflared_mode_json,
+         sleep_policy = excluded.sleep_policy,
+         updated_at = excluded.updated_at`,
+    ).run(
+      settings.lanEnabled ? 1 : 0,
+      settings.tailscaleEnabled ? 1 : 0,
+      settings.cloudflaredEnabled ? 1 : 0,
+      JSON.stringify(settings.cloudflaredMode),
+      settings.sleepPolicy,
+      settings.updatedAt,
+    );
+    return settings;
   }
 
   listInboxItems(threadId: string, status?: InboxItemStatus): CoordinatorInboxItem[] {

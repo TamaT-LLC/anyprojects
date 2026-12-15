@@ -5,12 +5,18 @@ debounce_milliseconds = 200
 ignored_paths = [
     "tools/statechart",
     "verification",
+    "apps/mobile/ios",
+    "apps/mobile/android",
+    "apps/mobile/dist",
 ]
 
 [build]
 ignored_paths = [
     "tools/statechart",
     "verification",
+    "apps/mobile/ios",
+    "apps/mobile/android",
+    "apps/mobile/dist",
 ]
 
 [strict]
@@ -53,7 +59,7 @@ source = { kind = "file", field = "path", match = "glob", value = "packages/cont
 target = { kind = "file", field = "path", match = "glob", value = "packages/acp-adapters/**", cardinality = "many" }
 
 [[policy.rules]]
-id = "web-no-server"
+id = "web-allowed-boundaries"
 kind = "layer_boundary"
 severity = "error"
 profiles = {}
@@ -62,31 +68,10 @@ precisions = ["exact", "overapprox", "heuristic", "observed"]
 resolution_statuses = ["resolved", "candidates"]
 evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
 source = { kind = "file", field = "path", match = "glob", value = "apps/web/**", cardinality = "many" }
-target = { kind = "file", field = "path", match = "glob", value = "apps/server/**", cardinality = "many" }
-
-[[policy.rules]]
-id = "web-no-mcp-bridge"
-kind = "layer_boundary"
-severity = "error"
-profiles = {}
-condition = { op = "eq", key = "phase", value = "source" }
-precisions = ["exact", "overapprox", "heuristic", "observed"]
-resolution_statuses = ["resolved", "candidates"]
-evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
-source = { kind = "file", field = "path", match = "glob", value = "apps/web/**", cardinality = "many" }
-target = { kind = "file", field = "path", match = "glob", value = "apps/mcp-bridge/**", cardinality = "many" }
-
-[[policy.rules]]
-id = "web-no-acp-adapters"
-kind = "layer_boundary"
-severity = "error"
-profiles = {}
-condition = { op = "eq", key = "phase", value = "source" }
-precisions = ["exact", "overapprox", "heuristic", "observed"]
-resolution_statuses = ["resolved", "candidates"]
-evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
-source = { kind = "file", field = "path", match = "glob", value = "apps/web/**", cardinality = "many" }
-target = { kind = "file", field = "path", match = "glob", value = "packages/acp-adapters/**", cardinality = "many" }
+target = { kind = "file", field = "path", match = "glob", value = "**", cardinality = "many", exclude = [
+    { field = "path", match = "glob", value = "apps/web/**" },
+    { field = "path", match = "glob", value = "packages/contracts/**" },
+] }
 
 [[policy.rules]]
 id = "acp-no-mcp-bridge"
@@ -113,7 +98,7 @@ source = { kind = "file", field = "path", match = "glob", value = "apps/desktop/
 target = { kind = "file", field = "path", match = "glob", value = "apps/server/**", cardinality = "many" }
 
 [[policy.rules]]
-id = "state-machine-no-io-internal-db"
+id = "mobile-allowed-boundaries"
 kind = "layer_boundary"
 severity = "error"
 profiles = {}
@@ -121,11 +106,15 @@ condition = { op = "eq", key = "phase", value = "source" }
 precisions = ["exact", "overapprox", "heuristic", "observed"]
 resolution_statuses = ["resolved", "candidates"]
 evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
-source = { kind = "file", field = "path", match = "glob", value = "apps/server/src/orchestrator/state-machine.ts", cardinality = "many" }
-target = { kind = "file", field = "path", match = "glob", value = "apps/server/src/db/**", cardinality = "many" }
+source = { kind = "file", field = "path", match = "glob", value = "apps/mobile/**", cardinality = "many" }
+target = { kind = "file", field = "path", match = "glob", value = "**", cardinality = "many", exclude = [
+    { field = "path", match = "glob", value = "apps/mobile/**" },
+    { field = "path", match = "glob", value = "apps/web/**" },
+    { field = "path", match = "glob", value = "packages/contracts/**" },
+] }
 
 [[policy.rules]]
-id = "state-machine-no-io-internal-git"
+id = "relay-no-apps"
 kind = "layer_boundary"
 severity = "error"
 profiles = {}
@@ -133,11 +122,11 @@ condition = { op = "eq", key = "phase", value = "source" }
 precisions = ["exact", "overapprox", "heuristic", "observed"]
 resolution_statuses = ["resolved", "candidates"]
 evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
-source = { kind = "file", field = "path", match = "glob", value = "apps/server/src/orchestrator/state-machine.ts", cardinality = "many" }
-target = { kind = "file", field = "path", match = "glob", value = "apps/server/src/git/**", cardinality = "many" }
+source = { kind = "file", field = "path", match = "glob", value = "services/push-relay/**", cardinality = "many" }
+target = { kind = "file", field = "path", match = "glob", value = "apps/**", cardinality = "many" }
 
 [[policy.rules]]
-id = "state-machine-no-io-internal-runtime"
+id = "state-machine-allowed-boundaries"
 kind = "layer_boundary"
 severity = "error"
 profiles = {}
@@ -146,19 +135,10 @@ precisions = ["exact", "overapprox", "heuristic", "observed"]
 resolution_statuses = ["resolved", "candidates"]
 evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
 source = { kind = "file", field = "path", match = "glob", value = "apps/server/src/orchestrator/state-machine.ts", cardinality = "many" }
-target = { kind = "file", field = "path", match = "glob", value = "apps/server/src/runtime/**", cardinality = "many" }
-
-[[policy.rules]]
-id = "state-machine-no-io-internal-ws"
-kind = "layer_boundary"
-severity = "error"
-profiles = {}
-condition = { op = "eq", key = "phase", value = "source" }
-precisions = ["exact", "overapprox", "heuristic", "observed"]
-resolution_statuses = ["resolved", "candidates"]
-evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
-source = { kind = "file", field = "path", match = "glob", value = "apps/server/src/orchestrator/state-machine.ts", cardinality = "many" }
-target = { kind = "file", field = "path", match = "glob", value = "apps/server/src/ws/**", cardinality = "many" }
+target = { kind = "file", field = "path", match = "glob", value = "**", cardinality = "many", exclude = [
+    { field = "path", match = "glob", value = "apps/server/src/orchestrator/**" },
+    { field = "path", match = "glob", value = "packages/contracts/**" },
+] }
 
 [[policy.rules]]
 id = "no-workspace-package-cycles"
