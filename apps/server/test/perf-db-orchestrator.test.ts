@@ -2573,6 +2573,162 @@ describe("Orchestrator WeakMap StateIndex Differential & Immutability Verificati
       db.close();
     }
   });
+
+  it("uses unified SQLite BINARY worktree tie-breaking and primary precedence across state, summaries, and workspace snapshots", () => {
+    const dir = createTempDir();
+    const db = new MainDb(join(dir, "worktree-order.db"));
+    const sink = new EventSink(db);
+    const harness = createSequencedHarness();
+    let state = createEmptyOrchestratorState();
+
+    const commitCmd = (cmd: Command) => {
+      const ctx = harness.nextCtx();
+      const res = decide(state, cmd, ctx);
+      sink.commit({
+        commandId: ctx.commandId,
+        commandType: cmd.type,
+        projectId: "p-wt",
+        events: res.events,
+        outboxEffects: res.outboxEffects,
+        now: ctx.now,
+      });
+      state = res.nextState;
+    };
+
+    try {
+      const primaryRepoId = "repo-z-primary";
+      const unicodeE000RepoId = "repo-\uE000";
+      const unicode10000RepoId = "repo-\u{10000}";
+      const mixedUpperRepoId = "repo-B";
+      const mixedLowerRepoId = "repo-a";
+
+      // Confirm JS UTF-16 `<` genuinely disagrees with SQLite BINARY for U+E000 vs U+10000.
+      expect(unicode10000RepoId < unicodeE000RepoId).toBe(true);
+
+      commitCmd({
+        type: "CreateProject",
+        projectId: "p-wt",
+        repoId: primaryRepoId,
+        primaryThreadId: "coord-wt",
+        name: "Worktree Tie-Break",
+        rootPath: "/tmp/p-wt-primary",
+        defaultBaseBranch: "main",
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "codex",
+      });
+      for (const [repoId, rootPath] of [
+        [unicode10000RepoId, "/tmp/p-wt-10000"],
+        [unicodeE000RepoId, "/tmp/p-wt-e000"],
+        [mixedLowerRepoId, "/tmp/p-wt-a"],
+        [mixedUpperRepoId, "/tmp/p-wt-B"],
+      ] as const) {
+        commitCmd({
+          type: "AttachRepository",
+          projectId: "p-wt",
+          repoId,
+          rootPath,
+          checkoutIdentity: `cid-${repoId}`,
+          defaultBaseBranch: "main",
+        });
+      }
+      commitCmd({
+        type: "CreateThread",
+        projectId: "p-wt",
+        threadId: "w-unicode",
+        title: "Unicode Worktree Worker",
+        role: "worker",
+        origin: "spawned",
+        preferredEngine: "codex",
+        createWorktree: false,
+      });
+      commitCmd({
+        type: "CreateThread",
+        projectId: "p-wt",
+        threadId: "w-ascii",
+        title: "Mixed-Case ASCII Worktree Worker",
+        role: "worker",
+        origin: "spawned",
+        preferredEngine: "codex",
+        createWorktree: false,
+      });
+
+      // Insert non-primary worktrees with U+10000 before U+E000, and lowercase before uppercase.
+      db.upsertThreadWorktree({
+        threadId: "w-unicode",
+        repoId: unicode10000RepoId,
+        worktreePath: "/tmp/wt-10000",
+        branchName: "branch-10000",
+        baseBranch: "main",
+        baseCommit: "1111111111111111111111111111111111111111",
+      });
+      db.upsertThreadWorktree({
+        threadId: "w-unicode",
+        repoId: unicodeE000RepoId,
+        worktreePath: "/tmp/wt-e000",
+        branchName: "branch-e000",
+        baseBranch: "main",
+        baseCommit: "2222222222222222222222222222222222222222",
+      });
+      db.upsertThreadWorktree({
+        threadId: "w-ascii",
+        repoId: mixedLowerRepoId,
+        worktreePath: "/tmp/wt-a",
+        branchName: "branch-a",
+        baseBranch: "main",
+        baseCommit: "3333333333333333333333333333333333333333",
+      });
+      db.upsertThreadWorktree({
+        threadId: "w-ascii",
+        repoId: mixedUpperRepoId,
+        worktreePath: "/tmp/wt-B",
+        branchName: "branch-B",
+        baseBranch: "main",
+        baseCommit: "4444444444444444444444444444444444444444",
+      });
+
+      const assertSelectedWorktree = (
+        threadId: string,
+        expectedRepoId: string,
+        expectedBranch: string,
+      ) => {
+        const recovered = db.readOrchestratorState();
+        const scopedSnap = db.readWorkspaceSnapshot("p-wt").state;
+        const globalSnap = db.readWorkspaceSnapshot("").state;
+        const allSummaries = db.readAllThreadSummaries();
+        const singleSummaries = db.readThreadSummariesByIds([threadId]);
+        const multiSummaries = db.readThreadSummariesByIds([threadId, "coord-wt"]);
+
+        expect(recovered.worktrees[threadId]?.repoId).toBe(expectedRepoId);
+        expect(recovered.worktrees[threadId]?.branchName).toBe(expectedBranch);
+        expect(scopedSnap.worktrees?.[threadId]?.repoId).toBe(expectedRepoId);
+        expect(scopedSnap.worktrees?.[threadId]?.branchName).toBe(expectedBranch);
+        expect(globalSnap.worktrees?.[threadId]?.repoId).toBe(expectedRepoId);
+        expect(globalSnap.worktrees?.[threadId]?.branchName).toBe(expectedBranch);
+        expect(scopedSnap.threadSummaries?.[threadId]?.worktreeBranch).toBe(expectedBranch);
+        expect(globalSnap.threadSummaries?.[threadId]?.worktreeBranch).toBe(expectedBranch);
+        expect(allSummaries[threadId]?.worktreeBranch).toBe(expectedBranch);
+        expect(singleSummaries[0]?.worktreeBranch).toBe(expectedBranch);
+        expect(multiSummaries.find((s) => s.id === threadId)?.worktreeBranch).toBe(expectedBranch);
+      };
+
+      // SQLite BINARY (UTF-8) orders U+E000 < U+10000 and 'B' (0x42) < 'a' (0x61).
+      assertSelectedWorktree("w-unicode", unicodeE000RepoId, "branch-e000");
+      assertSelectedWorktree("w-ascii", mixedUpperRepoId, "branch-B");
+
+      // Primary repository must still override lower-ordered non-primary repository IDs everywhere.
+      db.upsertThreadWorktree({
+        threadId: "w-unicode",
+        repoId: primaryRepoId,
+        worktreePath: "/tmp/wt-primary",
+        branchName: "branch-primary",
+        baseBranch: "main",
+        baseCommit: "5555555555555555555555555555555555555555",
+      });
+      assertSelectedWorktree("w-unicode", primaryRepoId, "branch-primary");
+    } finally {
+      db.close();
+    }
+  });
 });
 
 describe("Prompt Composer Edge Cases & Unsorted Input Determinism", () => {
