@@ -782,9 +782,16 @@ describe("startup orphan reaper", () => {
     const pids = [99801, 99802, 99803, 99804, 99805, 99806];
     let inFlightPerPid = 0;
     let maxInFlightPerPid = 0;
-    let mode: "bounded_concurrency" | "transient_eagain" | "persistent_eagain" =
-      "bounded_concurrency";
+    let mode:
+      | "bounded_concurrency"
+      | "transient_eagain"
+      | "persistent_eagain"
+      | "ps_exit1_stderr"
+      | "ps_exit1_empty"
+      | "recorded_eagain_marker_ok" = "bounded_concurrency";
     let eagainCount = 0;
+    const inspectedMarkerPids: string[] = [];
+    const markerOnlyPid = 99899;
 
     vi.doMock("node:fs/promises", async () => {
       const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
@@ -794,7 +801,10 @@ describe("startup orphan reaper", () => {
           filePath: Parameters<typeof actual.readFile>[0],
           options?: Parameters<typeof actual.readFile>[1],
         ) => {
-          if (String(filePath) === `/proc/${pids[0]}/environ`) {
+          if (
+            String(filePath) === `/proc/${pids[0]}/environ` ||
+            String(filePath) === `/proc/${markerOnlyPid}/environ`
+          ) {
             return `${PROCESS_SCOPE_ENV}=${scope}\0${THREAD_MARKER_ENV}=thr_eagain\0`;
           }
           return actual.readFile(filePath, options);
@@ -811,12 +821,42 @@ describe("startup orphan reaper", () => {
       ): Promise<{ stdout: string; stderr: string }> => {
         if (args[0] === "-p") {
           const pidStr = args[1] ?? "";
+          if (pidStr === String(markerOnlyPid)) {
+            inspectedMarkerPids.push(pidStr);
+          }
           inFlightPerPid += 1;
           maxInFlightPerPid = Math.max(maxInFlightPerPid, inFlightPerPid);
           try {
             await new Promise((r) => setTimeout(r, 5));
             if (mode === "persistent_eagain") {
               const err = Object.assign(new Error("spawn ps EAGAIN"), { code: "EAGAIN" });
+              throw err;
+            }
+            if (mode === "recorded_eagain_marker_ok") {
+              if (pidStr === String(pids[0])) {
+                const err = Object.assign(new Error("spawn ps EAGAIN"), { code: "EAGAIN" });
+                throw err;
+              }
+              return { stdout: `  ${pidStr} ${pidStr} 1 ${reusedTime}\n`, stderr: "" };
+            }
+            if (mode === "ps_exit1_stderr") {
+              const err = Object.assign(new Error("ps exited 1"), {
+                code: 1,
+                killed: false,
+                signal: null,
+                stdout: "",
+                stderr: "fatal library error, reap\n",
+              });
+              throw err;
+            }
+            if (mode === "ps_exit1_empty") {
+              const err = Object.assign(new Error("ps exited 1"), {
+                code: 1,
+                killed: false,
+                signal: null,
+                stdout: "",
+                stderr: "",
+              });
               throw err;
             }
             if (mode === "transient_eagain" && eagainCount < 2) {
@@ -832,8 +872,9 @@ describe("startup orphan reaper", () => {
         }
         const isMarkerPs = args.some((a) => a.includes("command="));
         if (isMarkerPs) {
+          const mPid = mode === "recorded_eagain_marker_ok" ? markerOnlyPid : pids[0];
           return {
-            stdout: `  ${pids[0]} ${pids[0]} 1 ${startTime} node worker.js ${PROCESS_SCOPE_ENV}=${scope} ${THREAD_MARKER_ENV}=thr_eagain\n`,
+            stdout: `  ${mPid} ${mPid} 1 ${startTime} node worker.js ${PROCESS_SCOPE_ENV}=${scope} ${THREAD_MARKER_ENV}=thr_eagain\n`,
             stderr: "",
           };
         }
@@ -841,6 +882,7 @@ describe("startup orphan reaper", () => {
           stdout: [
             `  ${process.pid} ${process.pid} ${process.ppid} ${startTime}`,
             ...pids.map((p) => `  ${p} ${p} 1 ${startTime}`),
+            `  ${markerOnlyPid} ${markerOnlyPid} 1 ${startTime}`,
           ].join("\n"),
           stderr: "",
         };
@@ -933,6 +975,35 @@ describe("startup orphan reaper", () => {
           processScope: scope,
         }),
       ).rejects.toThrow(/EAGAIN/);
+
+      // 4. ps exit code 1 with non-empty stderr is treated as inspect_error (NOT not_found),
+      //    while ps exit code 1 with empty stdout/stderr still returns not_found.
+      mode = "ps_exit1_stderr";
+      await expect(
+        mod.reapOrphanProcesses({
+          recorded: [{ pid: pids[0] ?? 99801, pgid: pids[0] ?? 99801, startTime }],
+          scanThreadMarkers: false,
+        }),
+      ).rejects.toThrow(/ps exited 1/);
+
+      mode = "ps_exit1_empty";
+      const missingReport = await mod.reapOrphanProcesses({
+        recorded: [{ pid: pids[0] ?? 99801, pgid: pids[0] ?? 99801, startTime }],
+        scanThreadMarkers: false,
+      });
+      expect(missingReport.recorded[0]).toMatchObject({ status: "skipped", reason: "not_found" });
+
+      // 5. When recorded PID inspection fails with EAGAIN, marker reaping STILL runs before rejecting.
+      mode = "recorded_eagain_marker_ok";
+      inspectedMarkerPids.length = 0;
+      await expect(
+        mod.reapOrphanProcesses({
+          recorded: [{ pid: pids[0] ?? 99801, pgid: pids[0] ?? 99801, startTime }],
+          scanThreadMarkers: true,
+          processScope: scope,
+        }),
+      ).rejects.toThrow(/EAGAIN/);
+      expect(inspectedMarkerPids).toEqual([String(markerOnlyPid)]);
 
       expect(killSpy).not.toHaveBeenCalled();
     } finally {
