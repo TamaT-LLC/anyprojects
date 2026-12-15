@@ -1,12 +1,24 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createConfigFromEnv, createPushRelayHandler, type PushRelayConfig } from "./index.js";
+import {
+  createConfigFromEnv,
+  createPushRelayHandler,
+  DEFAULT_MAX_BODY_BYTES,
+  type PushRelayConfig,
+} from "./index.js";
 
 export interface PushRelayServerOptions {
   readonly host?: string;
   readonly port?: number;
   readonly config?: PushRelayConfig;
+}
+
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super("Request payload exceeds maxBodyBytes");
+    this.name = "PayloadTooLargeError";
+  }
 }
 
 function toWebHeaders(rawHeaders: IncomingMessage["headers"]): Headers {
@@ -28,18 +40,40 @@ function toWebHeaders(rawHeaders: IncomingMessage["headers"]): Headers {
 
 async function readIncomingBody(
   req: IncomingMessage,
+  maxBodyBytes: number,
 ): Promise<Uint8Array<ArrayBuffer> | undefined> {
   if (req.method === "GET" || req.method === "HEAD") {
     return undefined;
   }
+
+  const contentLengthHeader = req.headers["content-length"];
+  const rawContentLength = Array.isArray(contentLengthHeader)
+    ? contentLengthHeader[0]
+    : contentLengthHeader;
+  if (rawContentLength !== undefined) {
+    const declaredLength = Number.parseInt(rawContentLength, 10);
+    if (Number.isFinite(declaredLength) && declaredLength > maxBodyBytes) {
+      req.pause();
+      throw new PayloadTooLargeError();
+    }
+  }
+
   const chunks: Buffer[] = [];
+  let totalBytes = 0;
   for await (const chunk of req) {
-    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : (chunk as Buffer));
+    const buf = typeof chunk === "string" ? Buffer.from(chunk) : (chunk as Buffer);
+    totalBytes += buf.byteLength;
+    if (totalBytes > maxBodyBytes) {
+      chunks.length = 0;
+      req.pause();
+      throw new PayloadTooLargeError();
+    }
+    chunks.push(buf);
   }
   if (chunks.length === 0) {
     return undefined;
   }
-  const combined = Buffer.concat(chunks);
+  const combined = Buffer.concat(chunks, totalBytes);
   const buffer = new ArrayBuffer(combined.byteLength);
   new Uint8Array(buffer).set(combined);
   return new Uint8Array(buffer);
@@ -59,6 +93,7 @@ async function writeWebResponse(res: ServerResponse, webResponse: Response): Pro
 }
 
 export function createPushRelayNodeServer(config: PushRelayConfig = {}): Server {
+  const maxBodyBytes = config.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   const handler = createPushRelayHandler(config);
 
   return createServer(async (req, res) => {
@@ -69,7 +104,7 @@ export function createPushRelayNodeServer(config: PushRelayConfig = {}): Server 
       if (!headers.has("x-forwarded-for") && req.socket.remoteAddress) {
         headers.set("x-forwarded-for", req.socket.remoteAddress);
       }
-      const body = await readIncomingBody(req);
+      const body = await readIncomingBody(req, maxBodyBytes);
       const init: RequestInit = {
         method: req.method ?? "GET",
         headers,
@@ -78,7 +113,21 @@ export function createPushRelayNodeServer(config: PushRelayConfig = {}): Server 
       const webRequest = new Request(requestUrl, init);
       const webResponse = await handler(webRequest);
       await writeWebResponse(res, webResponse);
-    } catch {
+    } catch (error) {
+      if (error instanceof PayloadTooLargeError) {
+        if (!res.headersSent) {
+          res.statusCode = 413;
+          res.setHeader("content-type", "application/json; charset=utf-8");
+          res.setHeader("cache-control", "no-store");
+          res.setHeader("connection", "close");
+          res.end(JSON.stringify({ ok: false, error: "payload_too_large" }), () => {
+            req.destroy();
+          });
+        } else {
+          req.destroy();
+        }
+        return;
+      }
       if (!res.headersSent) {
         res.statusCode = 500;
         res.setHeader("content-type", "application/json; charset=utf-8");

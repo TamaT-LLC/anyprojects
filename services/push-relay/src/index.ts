@@ -68,7 +68,7 @@ export interface PushRelayEnv {
   readonly [key: string]: string | undefined;
 }
 
-const DEFAULT_MAX_BODY_BYTES = 64 * 1024;
+export const DEFAULT_MAX_BODY_BYTES = 64 * 1024;
 const DEFAULT_IP_RATE_LIMIT: TokenBucketOptions = {
   capacity: 60,
   refillRatePerSecond: 10,
