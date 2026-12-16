@@ -1,4 +1,5 @@
 import { isUntrustedPermission, type Permission, type TrustLevel } from "./domain.js";
+import type { DecisionRiskLevel } from "./evidence.js";
 
 /**
  * Phase 5 daemon lifecycle and `control.sock` IPC (docs/02-backend-and-data-spec.md §1, §1.2, §1.4).
@@ -161,7 +162,9 @@ export type DesktopNotificationKind =
   | "quota_failover"
   | "reminder_triggered"
   | "conflict_detected"
-  | "drain_ready";
+  | "drain_ready"
+  | "decision_requested"
+  | "verification_ready";
 
 /** Untrusted requests get the dedicated `untrusted_approval` notification. */
 export function resolvePermissionNotificationKind(
@@ -180,6 +183,10 @@ export interface DesktopNotificationEvent {
   readonly permissionId?: string;
   readonly suggestionId?: string;
   readonly arenaId?: string;
+  readonly decisionId?: string;
+  readonly verificationRunId?: string;
+  readonly riskLevel?: DecisionRiskLevel;
+  readonly requiresInteractiveReview?: boolean;
   readonly trustLevel?: TrustLevel;
   readonly title: string;
   readonly body: string;

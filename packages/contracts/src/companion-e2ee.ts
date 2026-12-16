@@ -75,9 +75,11 @@ export interface PushSubscriptionFilter {
   readonly quotaFailover: boolean;
   readonly reminderTriggered: boolean;
   readonly conflictDetected: boolean;
+  readonly decisionRequested?: boolean;
+  readonly verificationReady?: boolean;
 }
 
-export const DEFAULT_PUSH_SUBSCRIPTION_FILTER: PushSubscriptionFilter = Object.freeze({
+export const DEFAULT_PUSH_SUBSCRIPTION_FILTER: Required<PushSubscriptionFilter> = Object.freeze({
   untrustedApproval: true,
   permissionRequested: true,
   workerFinished: true,
@@ -85,7 +87,56 @@ export const DEFAULT_PUSH_SUBSCRIPTION_FILTER: PushSubscriptionFilter = Object.f
   quotaFailover: true,
   reminderTriggered: true,
   conflictDetected: true,
+  decisionRequested: true,
+  verificationReady: true,
 });
+
+/** Normalizes a partial or legacy push filter, defaulting new Phase 7 flags to `true`. */
+export function normalizePushSubscriptionFilter(
+  filter?: Partial<PushSubscriptionFilter> | null,
+): Required<PushSubscriptionFilter> {
+  if (!filter) {
+    return DEFAULT_PUSH_SUBSCRIPTION_FILTER;
+  }
+  return {
+    untrustedApproval:
+      typeof filter.untrustedApproval === "boolean"
+        ? filter.untrustedApproval
+        : DEFAULT_PUSH_SUBSCRIPTION_FILTER.untrustedApproval,
+    permissionRequested:
+      typeof filter.permissionRequested === "boolean"
+        ? filter.permissionRequested
+        : DEFAULT_PUSH_SUBSCRIPTION_FILTER.permissionRequested,
+    workerFinished:
+      typeof filter.workerFinished === "boolean"
+        ? filter.workerFinished
+        : DEFAULT_PUSH_SUBSCRIPTION_FILTER.workerFinished,
+    workerFailed:
+      typeof filter.workerFailed === "boolean"
+        ? filter.workerFailed
+        : DEFAULT_PUSH_SUBSCRIPTION_FILTER.workerFailed,
+    quotaFailover:
+      typeof filter.quotaFailover === "boolean"
+        ? filter.quotaFailover
+        : DEFAULT_PUSH_SUBSCRIPTION_FILTER.quotaFailover,
+    reminderTriggered:
+      typeof filter.reminderTriggered === "boolean"
+        ? filter.reminderTriggered
+        : DEFAULT_PUSH_SUBSCRIPTION_FILTER.reminderTriggered,
+    conflictDetected:
+      typeof filter.conflictDetected === "boolean"
+        ? filter.conflictDetected
+        : DEFAULT_PUSH_SUBSCRIPTION_FILTER.conflictDetected,
+    decisionRequested:
+      typeof filter.decisionRequested === "boolean"
+        ? filter.decisionRequested
+        : DEFAULT_PUSH_SUBSCRIPTION_FILTER.decisionRequested,
+    verificationReady:
+      typeof filter.verificationReady === "boolean"
+        ? filter.verificationReady
+        : DEFAULT_PUSH_SUBSCRIPTION_FILTER.verificationReady,
+  };
+}
 
 export interface MobilePairingTicketQrPayload {
   readonly v: 1;

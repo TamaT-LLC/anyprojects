@@ -99,7 +99,14 @@ export type ThreadStatus =
   | "failed"
   | "archived";
 
-export type TurnTriggerKind = "user" | "inbox" | "handover" | "subscription" | "finish_nudge";
+export type TurnTriggerKind =
+  | "user"
+  | "inbox"
+  | "handover"
+  | "subscription"
+  | "finish_nudge"
+  | "verification_repair"
+  | "coordinator_steer";
 
 export type TrustLevel = "trusted" | "untrusted";
 
@@ -131,7 +138,8 @@ export type OutboxEffectType =
   | "CREATE_WORKTREE"
   | "REMOVE_WORKTREE"
   | "START_TURN"
-  | "RUN_MERGE_TREE";
+  | "RUN_MERGE_TREE"
+  | "RUN_VERIFICATION";
 
 export type AggregateKind =
   | "project"
@@ -142,7 +150,15 @@ export type AggregateKind =
   | "arena"
   | "circuit"
   | "failover"
-  | "subscription";
+  | "subscription"
+  | "verification"
+  | "decision"
+  | "plan";
+
+export type MaxRepairAttempts = 1 | 2 | 3;
+
+export const DEFAULT_PROJECT_AUTO_REPAIR_ENABLED = false;
+export const DEFAULT_PROJECT_MAX_REPAIR_ATTEMPTS: MaxRepairAttempts = 2;
 
 export type EngineSessionStatus = "active" | "superseded" | "expired" | "crashed";
 
@@ -158,8 +174,32 @@ export interface Project {
   readonly worktreeSetupScript: string | null;
   readonly routingPreset?: RoutingPreset;
   readonly requireIndependentReview?: boolean;
+  readonly autoRepairEnabled?: boolean;
+  readonly maxRepairAttempts?: MaxRepairAttempts;
   readonly createdAt: number;
   readonly updatedAt: number;
+}
+
+export interface ProjectRepairSettings {
+  readonly autoRepairEnabled: boolean;
+  readonly maxRepairAttempts: MaxRepairAttempts;
+}
+
+/** Resolves project self-repair settings with graceful defaults for legacy objects. */
+export function resolveProjectRepairSettings(
+  project:
+    | Project
+    | Partial<Pick<Project, "autoRepairEnabled" | "maxRepairAttempts">>
+    | null
+    | undefined,
+): ProjectRepairSettings {
+  const rawMax = project?.maxRepairAttempts;
+  const maxRepairAttempts: MaxRepairAttempts =
+    rawMax === 1 || rawMax === 2 || rawMax === 3 ? rawMax : DEFAULT_PROJECT_MAX_REPAIR_ATTEMPTS;
+  return {
+    autoRepairEnabled: project?.autoRepairEnabled === true,
+    maxRepairAttempts,
+  };
 }
 
 export interface ProjectRepository {
@@ -204,9 +244,46 @@ export interface Thread {
   readonly latestCheckpointRef: string | null;
   readonly conflictThreadIds: readonly string[];
   readonly conflictDetails?: readonly ThreadConflictInfo[];
+  readonly repairAttemptsSinceUser?: number;
+  readonly pendingVerificationTurnId?: string | null;
+  readonly planId?: string | null;
+  readonly planNodeId?: string | null;
   readonly revision: number;
   readonly createdAt: number;
   readonly updatedAt: number;
+}
+
+export interface ThreadEvidenceFields {
+  readonly repairAttemptsSinceUser: number;
+  readonly pendingVerificationTurnId: string | null;
+  readonly planId: string | null;
+  readonly planNodeId: string | null;
+}
+
+/** Resolves Phase 7 thread verification/plan fields with graceful defaults for legacy objects. */
+export function resolveThreadEvidenceFields(
+  thread:
+    | Thread
+    | Partial<
+        Pick<
+          Thread,
+          "repairAttemptsSinceUser" | "pendingVerificationTurnId" | "planId" | "planNodeId"
+        >
+      >
+    | null
+    | undefined,
+): ThreadEvidenceFields {
+  const rawAttempts = thread?.repairAttemptsSinceUser;
+  const repairAttemptsSinceUser =
+    typeof rawAttempts === "number" && Number.isInteger(rawAttempts) && rawAttempts >= 0
+      ? rawAttempts
+      : 0;
+  return {
+    repairAttemptsSinceUser,
+    pendingVerificationTurnId: thread?.pendingVerificationTurnId ?? null,
+    planId: thread?.planId ?? null,
+    planNodeId: thread?.planNodeId ?? null,
+  };
 }
 
 /** プロジェクトの管理役と、個別の会話に共通する初期状態。 */
@@ -232,6 +309,10 @@ export function newConversation(
     latestCheckpointSummary: null,
     latestCheckpointRef: null,
     conflictThreadIds: [],
+    repairAttemptsSinceUser: 0,
+    pendingVerificationTurnId: null,
+    planId: null,
+    planNodeId: null,
     revision: 0,
     createdAt: now,
     updatedAt: now,

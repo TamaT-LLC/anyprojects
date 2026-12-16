@@ -27,6 +27,20 @@ import type {
   WorkerFinishStatus,
 } from "./domain.js";
 import type { EngineErrorKind, EngineId } from "./engines.js";
+import type {
+  Decision,
+  ExecutionPlan,
+  ExecutionPlanNode,
+  ExecutionPlanStatus,
+  PermissionEnvelope,
+  RepositoryVerificationSpec,
+  ReviewVerdict,
+  RoutingOutcome,
+  TestDeltaSummary,
+  VerificationRequestedScope,
+  VerificationRun,
+  VerificationSandboxMode,
+} from "./evidence.js";
 import type { LibraryAction, LibraryState, LibraryTarget } from "./library.js";
 import type { PairedDeviceRecord, TailscaleStatus } from "./remote.js";
 import type { WorkerRoutingMetadata } from "./routing.js";
@@ -542,6 +556,250 @@ export type SubscriptionTriggeredEvent = DomainEventBase<
   }
 >;
 
+export type RepositoryVerificationSpecUpdatedEvent = DomainEventBase<
+  "RepositoryVerificationSpecUpdated",
+  {
+    readonly spec: RepositoryVerificationSpec;
+  }
+>;
+
+export type RepositoryBaseAdvancedEvent = DomainEventBase<
+  "RepositoryBaseAdvanced",
+  {
+    readonly repoId: string;
+    readonly baseBranch: string;
+    readonly baseRef: string;
+    readonly previousBaseSha: string | null;
+    readonly currentBaseSha: string;
+    readonly observedAt: number;
+  }
+>;
+
+export type ManualCheckpointCapturedEvent = DomainEventBase<
+  "ManualCheckpointCaptured",
+  {
+    readonly threadId: string;
+    readonly repoId: string;
+    readonly checkpointRef: string;
+    readonly headTreeHash: string;
+    readonly capturedAt: number;
+  }
+>;
+
+export type VerificationQueuedEvent = DomainEventBase<
+  "VerificationQueued",
+  {
+    readonly run: VerificationRun;
+  }
+>;
+
+export type VerificationStartedEvent = DomainEventBase<
+  "VerificationStarted",
+  {
+    readonly runId: string;
+    readonly threadId: string;
+    readonly repoId: string;
+    readonly baseRef: string | null;
+    readonly baseSha: string;
+    readonly headTreeHash: string;
+    readonly startedAt: number;
+  }
+>;
+
+export type VerificationApprovalRequestedEvent = DomainEventBase<
+  "VerificationApprovalRequested",
+  {
+    readonly runId: string;
+    readonly threadId: string;
+    readonly repoId: string;
+    readonly mergedTreeHash: string | null;
+    readonly verifiedCommitSha: string | null;
+    readonly testDelta: TestDeltaSummary;
+    readonly sandboxMode: VerificationSandboxMode;
+    readonly reason: string;
+    readonly decisionId?: string;
+  }
+>;
+
+export type VerificationRecordedEvent = DomainEventBase<
+  "VerificationRecorded",
+  {
+    readonly run: VerificationRun;
+  }
+>;
+
+export type VerificationInterruptedEvent = DomainEventBase<
+  "VerificationInterrupted",
+  {
+    readonly runId: string;
+    readonly threadId: string;
+    readonly repoId: string;
+    readonly reason: string;
+    readonly endedAt: number;
+  }
+>;
+
+export type ReviewVerdictRecordedEvent = DomainEventBase<
+  "ReviewVerdictRecorded",
+  {
+    readonly verdict: ReviewVerdict;
+  }
+>;
+
+export type RepairTurnScheduledEvent = DomainEventBase<
+  "RepairTurnScheduled",
+  {
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly verificationRunId: string;
+    readonly attempt: number;
+    readonly maxAttempts: number;
+    readonly logDigest: string | null;
+  }
+>;
+
+export type RepairLoopHaltedEvent = DomainEventBase<
+  "RepairLoopHalted",
+  {
+    readonly threadId: string;
+    readonly verificationRunId: string | null;
+    readonly reason: string;
+    readonly attemptsUsed: number;
+    readonly decisionId: string | null;
+  }
+>;
+
+export type DecisionUpsertedEvent = DomainEventBase<
+  "DecisionUpserted",
+  {
+    readonly decision: Decision;
+  }
+>;
+
+export type DecisionResolvedEvent = DomainEventBase<
+  "DecisionResolved",
+  {
+    readonly decision: Decision;
+    readonly optionId: string;
+    readonly responseNote: string | null;
+    readonly recordToDecisionsDoc: boolean;
+    readonly resolvedAt: number;
+  }
+>;
+
+export type DecisionInvalidatedEvent = DomainEventBase<
+  "DecisionInvalidated",
+  {
+    readonly decisionId: string;
+    readonly projectId: string | null;
+    readonly threadId: string | null;
+    readonly status: "superseded" | "expired";
+    readonly reason: string;
+    readonly invalidatedAt: number;
+  }
+>;
+
+export type ExecutionPlanSubmittedEvent = DomainEventBase<
+  "ExecutionPlanSubmitted",
+  {
+    readonly plan: ExecutionPlan;
+    readonly nodes: readonly ExecutionPlanNode[];
+  }
+>;
+
+export type ExecutionPlanApprovedEvent = DomainEventBase<
+  "ExecutionPlanApproved",
+  {
+    readonly planId: string;
+    readonly revision: number;
+    readonly permissionEnvelope: PermissionEnvelope;
+    readonly approvedAt: number;
+  }
+>;
+
+export type ExecutionPlanNodeUpdatedEvent = DomainEventBase<
+  "ExecutionPlanNodeUpdated",
+  {
+    readonly planId: string;
+    readonly node: ExecutionPlanNode;
+    readonly planStatus?: ExecutionPlanStatus;
+  }
+>;
+
+export type ExecutionPlanPatchedEvent = DomainEventBase<
+  "ExecutionPlanPatched",
+  {
+    readonly plan: ExecutionPlan;
+    readonly nodes: readonly ExecutionPlanNode[];
+    readonly reason: string;
+  }
+>;
+
+export type RoutingOutcomeRecordedEvent = DomainEventBase<
+  "RoutingOutcomeRecorded",
+  {
+    readonly outcome: RoutingOutcome;
+  }
+>;
+
+export type EvidenceDomainEvent =
+  | RepositoryVerificationSpecUpdatedEvent
+  | RepositoryBaseAdvancedEvent
+  | ManualCheckpointCapturedEvent
+  | VerificationQueuedEvent
+  | VerificationStartedEvent
+  | VerificationApprovalRequestedEvent
+  | VerificationRecordedEvent
+  | VerificationInterruptedEvent
+  | ReviewVerdictRecordedEvent
+  | RepairTurnScheduledEvent
+  | RepairLoopHaltedEvent
+  | DecisionUpsertedEvent
+  | DecisionResolvedEvent
+  | DecisionInvalidatedEvent
+  | ExecutionPlanSubmittedEvent
+  | ExecutionPlanApprovedEvent
+  | ExecutionPlanNodeUpdatedEvent
+  | ExecutionPlanPatchedEvent
+  | RoutingOutcomeRecordedEvent;
+
+export type EvidenceDomainEventType = EvidenceDomainEvent["eventType"];
+
+/** Current schema version (`1`) for all Phase 7/7.5 Evidence & Decision Plane domain events. */
+export const EVIDENCE_EVENT_VERSIONS: Readonly<Record<EvidenceDomainEventType, 1>> = Object.freeze({
+  RepositoryVerificationSpecUpdated: 1,
+  RepositoryBaseAdvanced: 1,
+  ManualCheckpointCaptured: 1,
+  VerificationQueued: 1,
+  VerificationStarted: 1,
+  VerificationApprovalRequested: 1,
+  VerificationRecorded: 1,
+  VerificationInterrupted: 1,
+  ReviewVerdictRecorded: 1,
+  RepairTurnScheduled: 1,
+  RepairLoopHalted: 1,
+  DecisionUpserted: 1,
+  DecisionResolved: 1,
+  DecisionInvalidated: 1,
+  ExecutionPlanSubmitted: 1,
+  ExecutionPlanApproved: 1,
+  ExecutionPlanNodeUpdated: 1,
+  ExecutionPlanPatched: 1,
+  RoutingOutcomeRecorded: 1,
+});
+
+export interface EventVersionRegistryEntry {
+  readonly eventType: EvidenceDomainEventType;
+  readonly currentVersion: 1;
+}
+
+export const EVIDENCE_EVENT_REGISTRY: readonly EventVersionRegistryEntry[] = Object.freeze(
+  (Object.keys(EVIDENCE_EVENT_VERSIONS) as EvidenceDomainEventType[]).map((eventType) => ({
+    eventType,
+    currentVersion: EVIDENCE_EVENT_VERSIONS[eventType],
+  })),
+);
+
 export type DomainEvent =
   | ProjectCreatedEvent
   | RepositoryChangedEvent
@@ -599,7 +857,8 @@ export type DomainEvent =
   | SubscriptionCreatedEvent
   | SubscriptionUpdatedEvent
   | SubscriptionDeletedEvent
-  | SubscriptionTriggeredEvent;
+  | SubscriptionTriggeredEvent
+  | EvidenceDomainEvent;
 
 /**
  * Daemon-wide (non-project) events. They are NOT appended to the per-project `event_log` and
@@ -699,5 +958,22 @@ export type OutboxEffect =
         readonly rightThreadId: string;
         readonly leftCheckpointRef: string;
         readonly rightCheckpointRef: string;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly projectId: string;
+      readonly effectType: "RUN_VERIFICATION";
+      readonly idempotencyClass: "at-most-once";
+      readonly payload: {
+        readonly runId: string;
+        readonly repoId: string;
+        readonly threadId: string;
+        readonly turnId: string | null;
+        readonly checkpointRef: string;
+        readonly specHash: string;
+        readonly requestedScope: VerificationRequestedScope;
+        readonly baseTarget?: "local" | "remote";
+        readonly baseRef?: string | null;
       };
     };

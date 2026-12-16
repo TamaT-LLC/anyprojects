@@ -20,7 +20,9 @@ import {
   getServerInstructionsForRole,
   getToolsForRole,
   isToolAllowedForRole,
+  REVIEW_WORKER_TOOL_NAMES,
   resolveMcpBridgeLaunchSpec,
+  SUBMIT_REVIEW_TOOL,
   WORKER_TOOL_NAMES,
 } from "../src/index.js";
 
@@ -343,6 +345,42 @@ describe("MCP tool catalog", () => {
     expect(isToolAllowedForRole("chat", "read_shared_context")).toBe(true);
     expect(isToolAllowedForRole("chat", "spawn_worker")).toBe(false);
     expect(isToolAllowedForRole("chat", "finish")).toBe(false);
+
+    // Review workers receive submit_review in addition to base worker tools; other roles do not.
+    const reviewTools = getToolsForRole("review");
+    expect(reviewTools).toHaveLength(5);
+    expect(reviewTools.map((t) => t.name)).toEqual([...WORKER_TOOL_NAMES, "submit_review"]);
+    expect(REVIEW_WORKER_TOOL_NAMES).toEqual([...WORKER_TOOL_NAMES, "submit_review"]);
+    expect(getToolsForRole("worker", "review")).toEqual(reviewTools);
+    expect(getToolsForRole("worker", "implement")).toEqual(workerTools);
+    expect(getToolsForRole("worker", "explore")).toEqual(workerTools);
+    expect(getToolsForRole("implement")).toEqual(workerTools);
+    expect(getToolsForRole("explore")).toEqual(workerTools);
+    expect(getServerInstructionsForRole("review")).toContain("submit_review");
+    expect(getServerInstructionsForRole("worker", "review")).toContain("submit_review");
+    expect(getServerInstructionsForRole("worker", "implement")).not.toContain("submit_review");
+    expect(isToolAllowedForRole("review", "submit_review")).toBe(true);
+    expect(isToolAllowedForRole("worker", "submit_review", "review")).toBe(true);
+    expect(isToolAllowedForRole("worker", "submit_review")).toBe(false);
+    expect(isToolAllowedForRole("worker", "submit_review", "implement")).toBe(false);
+    expect(isToolAllowedForRole("worker", "submit_review", "explore")).toBe(false);
+    expect(isToolAllowedForRole("coordinator", "submit_review")).toBe(false);
+    expect(isToolAllowedForRole("chat", "submit_review")).toBe(false);
+    expect(SUBMIT_REVIEW_TOOL.inputSchema.additionalProperties).toBe(false);
+    expect(SUBMIT_REVIEW_TOOL.inputSchema.required).toEqual([
+      "targetThreadId",
+      "targetTreeHash",
+      "verdict",
+      "summary",
+    ]);
+    expect(SUBMIT_REVIEW_TOOL.inputSchema.properties["verdict"]?.enum).toEqual([
+      "approve",
+      "request_changes",
+      "comment",
+    ]);
+    for (const prop of Object.values(SUBMIT_REVIEW_TOOL.inputSchema.properties)) {
+      expect(["string", "number", "integer", "boolean"]).toContain(prop.type);
+    }
   });
 
   it("builds ACP stdio launch specs with capability env vars and validates inputs", () => {

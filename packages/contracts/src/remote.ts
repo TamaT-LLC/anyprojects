@@ -1,4 +1,5 @@
 import type { ClientCommandType } from "./commands.js";
+import type { DecisionKind, VerificationSandboxMode } from "./evidence.js";
 import type { ClientFrame } from "./protocol.js";
 
 /**
@@ -22,6 +23,11 @@ export const DEFAULT_DEVICE_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 /** `command.error.code` used when a command is rejected by remote scope enforcement. */
 export const REMOTE_SCOPE_FORBIDDEN_ERROR_CODE = "REMOTE_SCOPE_FORBIDDEN";
+
+/** Local loopback WebSocket authentication token constants (docs/05 §2.2). */
+export const LOCAL_WS_TOKEN_PREFIX = "apl_" as const;
+export const LOCAL_WS_TOKEN_HEADER = "x-anyprojects-local-token" as const;
+export const LOCAL_WS_TOKEN_QUERY_PARAM = "localToken" as const;
 
 export interface PairedDeviceRecord {
   readonly id: string;
@@ -126,7 +132,86 @@ export const REMOTE_COMMAND_ACCESS: Readonly<Record<ClientCommandType, RemoteCom
   ConfigureCompanionTransports: "local",
   RegisterPushSubscription: "supervisor",
   UnregisterPushSubscription: "supervisor",
+  UpdateRepositoryVerificationSpec: "full",
+  RunVerification: "full",
+  ResolveDecision: "supervisor",
 };
+
+export type DecisionAuthorizationScope = RemoteScope | "local";
+
+export interface AuthorizeDecisionResolutionInput {
+  readonly scope: DecisionAuthorizationScope;
+  readonly kind: DecisionKind;
+  readonly serverDerivedSandboxMode?: VerificationSandboxMode | null;
+  readonly hasCustomNote?: boolean;
+  readonly recordToDecisionsDoc?: boolean;
+  readonly hasExtraCommands?: boolean;
+}
+
+export type DecisionResolutionAuthResult =
+  | { readonly allowed: true }
+  | {
+      readonly allowed: false;
+      readonly code: typeof REMOTE_SCOPE_FORBIDDEN_ERROR_CODE;
+      readonly reason: string;
+    };
+
+function rejectDecisionResolution(reason: string): DecisionResolutionAuthResult {
+  return {
+    allowed: false,
+    code: REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
+    reason,
+  };
+}
+
+/**
+ * Pure server-side payload authorization for `ResolveDecision` (docs/05 §4.1).
+ * Prevents `supervisor` tokens from escalating to unsandboxed execution approval,
+ * free-text prompt injection, SharedContext mutations, extra command envelopes, or adoption.
+ */
+export function authorizeDecisionResolution(
+  input: AuthorizeDecisionResolutionInput,
+): DecisionResolutionAuthResult {
+  if (input.scope === "local" || input.scope === "full") {
+    return { allowed: true };
+  }
+  if (input.scope !== "supervisor") {
+    return rejectDecisionResolution("Unknown remote scope cannot resolve decisions.");
+  }
+
+  switch (input.kind) {
+    case "plan_approval":
+      if (input.hasExtraCommands) {
+        return rejectDecisionResolution(
+          "Supervisor scope cannot approve plan permission envelopes with extraAllowedCommands.",
+        );
+      }
+      return { allowed: true };
+    case "permission":
+      if (input.serverDerivedSandboxMode === "human_approved_unsandboxed") {
+        return rejectDecisionResolution(
+          "Supervisor scope cannot approve unsandboxed verification execution.",
+        );
+      }
+      return { allowed: true };
+    case "question":
+      if (input.hasCustomNote || input.recordToDecisionsDoc) {
+        return rejectDecisionResolution(
+          "Supervisor scope cannot attach custom notes or record question resolutions to SharedContext.",
+        );
+      }
+      return { allowed: true };
+    case "adopt":
+    case "repair_exhausted":
+    case "failover":
+    case "context_proposal":
+      return rejectDecisionResolution(
+        `Supervisor scope cannot resolve '${input.kind}' decisions; full or local access is required.`,
+      );
+    default:
+      return rejectDecisionResolution("Unsupported decision kind for supervisor scope.");
+  }
+}
 
 /** Single source of truth for remote command gating (server enforcement + Web UI). */
 export function isCommandAllowedForRemoteScope(
