@@ -37,9 +37,20 @@ export interface BarcodeScanResultLike {
   }[];
 }
 
+export interface GoogleBarcodeScannerModuleInstallProgressEventLike {
+  readonly state: number;
+  readonly progress?: number;
+}
+
 export interface BarcodeScannerPluginLike {
   isSupported?(): Promise<{ readonly supported: boolean }>;
   requestPermissions?(): Promise<{ readonly camera: string }>;
+  isGoogleBarcodeScannerModuleAvailable?(): Promise<{ readonly available: boolean }>;
+  installGoogleBarcodeScannerModule?(): Promise<void>;
+  addListener?(
+    eventName: "googleBarcodeScannerModuleInstallProgress",
+    listener: (event: GoogleBarcodeScannerModuleInstallProgressEventLike) => void,
+  ): Promise<PluginListenerHandleLike> | PluginListenerHandleLike;
   scan(options?: { readonly formats?: readonly string[] }): Promise<BarcodeScanResultLike>;
 }
 

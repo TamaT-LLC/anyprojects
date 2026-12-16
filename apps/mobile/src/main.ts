@@ -29,8 +29,11 @@ import {
   type PendingPairingSession,
 } from "./host-vault.js";
 import {
+  type BarcodeScannerPluginLike,
+  type BarcodeScanResultLike,
   detectMobilePlatform,
   type NativePluginRegistry,
+  type PluginListenerHandleLike,
   resolveNativePlugins,
 } from "./native-plugins.js";
 import { PushClient } from "./push-client.js";
@@ -89,6 +92,166 @@ function countPendingPermissionsFromSnapshot(
     }
   }
   return count;
+}
+
+const MLKIT_MODULE_INSTALL_STATE_CANCELED = 3;
+const MLKIT_MODULE_INSTALL_STATE_COMPLETED = 4;
+const MLKIT_MODULE_INSTALL_STATE_FAILED = 5;
+const DEFAULT_MLKIT_MODULE_INSTALL_TIMEOUT_MS = 60_000;
+
+function isAlreadyInstalledModuleError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /already installed/i.test(message);
+}
+
+async function ensureAndroidBarcodeScannerModuleAvailable(
+  scanner: BarcodeScannerPluginLike,
+  timeoutMs = DEFAULT_MLKIT_MODULE_INSTALL_TIMEOUT_MS,
+): Promise<void> {
+  if (typeof scanner.isGoogleBarcodeScannerModuleAvailable !== "function") {
+    return;
+  }
+  const initialStatus = await scanner.isGoogleBarcodeScannerModuleAvailable();
+  if (initialStatus.available) {
+    return;
+  }
+  if (typeof scanner.installGoogleBarcodeScannerModule !== "function") {
+    throw new Error("Google Barcode Scanner module is unavailable on this device");
+  }
+
+  if (typeof scanner.addListener !== "function") {
+    try {
+      await scanner.installGoogleBarcodeScannerModule();
+    } catch (err: unknown) {
+      if (!isAlreadyInstalledModuleError(err)) {
+        throw err;
+      }
+    }
+    return;
+  }
+
+  let handle: PluginListenerHandleLike | null = null;
+  let timeoutSignal: AbortSignal | null = null;
+  let onTimeout: (() => void) | null = null;
+  let settled = false;
+
+  const cleanup = async (): Promise<void> => {
+    if (timeoutSignal && onTimeout) {
+      timeoutSignal.removeEventListener("abort", onTimeout);
+    }
+    timeoutSignal = null;
+    onTimeout = null;
+    const listenerHandle = handle;
+    handle = null;
+    if (listenerHandle) {
+      try {
+        await listenerHandle.remove();
+      } catch {
+        // Ignore listener removal errors during cleanup.
+      }
+    }
+  };
+
+  await new Promise<void>((resolve, reject) => {
+    const finish = (
+      outcome: { readonly ok: true } | { readonly ok: false; readonly err: unknown },
+    ) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      void cleanup().finally(() => {
+        if (outcome.ok) {
+          resolve();
+        } else {
+          reject(outcome.err);
+        }
+      });
+    };
+
+    if (
+      timeoutMs > 0 &&
+      typeof AbortSignal !== "undefined" &&
+      typeof AbortSignal.timeout === "function"
+    ) {
+      timeoutSignal = AbortSignal.timeout(timeoutMs);
+      onTimeout = () => {
+        finish({
+          ok: false,
+          err: new Error("Timed out waiting for Google Barcode Scanner module installation"),
+        });
+      };
+      timeoutSignal.addEventListener("abort", onTimeout, { once: true });
+    }
+
+    void (async () => {
+      try {
+        handle =
+          (await scanner.addListener?.("googleBarcodeScannerModuleInstallProgress", (event) => {
+            if (event.state === MLKIT_MODULE_INSTALL_STATE_COMPLETED) {
+              finish({ ok: true });
+            } else if (event.state === MLKIT_MODULE_INSTALL_STATE_CANCELED) {
+              finish({
+                ok: false,
+                err: new Error("Google Barcode Scanner module installation was canceled"),
+              });
+            } else if (event.state === MLKIT_MODULE_INSTALL_STATE_FAILED) {
+              finish({
+                ok: false,
+                err: new Error("Failed to install Google Barcode Scanner module"),
+              });
+            }
+          })) ?? null;
+
+        if (settled) {
+          await cleanup();
+          return;
+        }
+
+        try {
+          await scanner.installGoogleBarcodeScannerModule?.();
+        } catch (err: unknown) {
+          if (isAlreadyInstalledModuleError(err)) {
+            finish({ ok: true });
+            return;
+          }
+          try {
+            const recheck = await scanner.isGoogleBarcodeScannerModuleAvailable?.();
+            if (recheck?.available) {
+              finish({ ok: true });
+              return;
+            }
+          } catch {
+            // Preserve the original install error below.
+          }
+          finish({ ok: false, err });
+          return;
+        }
+
+        if (!settled) {
+          try {
+            const postStart = await scanner.isGoogleBarcodeScannerModuleAvailable?.();
+            if (postStart?.available) {
+              finish({ ok: true });
+              return;
+            }
+          } catch {
+            // Wait for progress events or timeout.
+          }
+          if (timeoutSignal === null && timeoutMs > 0) {
+            finish({
+              ok: false,
+              err: new Error(
+                "Google Barcode Scanner module download started. Wait a moment and try scanning again.",
+              ),
+            });
+          }
+        }
+      } catch (err: unknown) {
+        finish({ ok: false, err });
+      }
+    })();
+  });
 }
 
 function parsePairingInput(rawText: string): MobilePairingTicketQrPayload | null {
@@ -573,7 +736,19 @@ export async function createMobileShellRuntime(
         return { rawText: "", cancelled: true };
       }
       await plugins.barcodeScanner.requestPermissions?.();
-      const result = await plugins.barcodeScanner.scan({ formats: ["QR_CODE"] });
+      if (platform === "android") {
+        await ensureAndroidBarcodeScannerModuleAvailable(plugins.barcodeScanner);
+      }
+      let result: BarcodeScanResultLike;
+      try {
+        result = await plugins.barcodeScanner.scan({ formats: ["QR_CODE"] });
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (/^scan cancell?ed\.?$/i.test(message.trim())) {
+          return { rawText: "", cancelled: true };
+        }
+        throw err;
+      }
       const rawText =
         result.barcodes[0]?.rawValue?.trim() ?? result.barcodes[0]?.displayValue?.trim() ?? "";
       if (!rawText) {
