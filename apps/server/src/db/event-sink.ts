@@ -2,8 +2,11 @@ import {
   type ArenaGroup,
   type BtwChipItem,
   CHAT_SCOPE,
+  type Decision,
   type DomainEvent,
   type EngineId,
+  type ExecutionPlan,
+  type ExecutionPlanNode,
   inferModelFamily,
   type ModelFamily,
   type OutboxEffect,
@@ -14,11 +17,22 @@ import {
   type ThreadStatus,
   type ToolCallItem,
   type Turn,
+  type VerificationRun,
   type WorkerRoutingMetadata,
 } from "@anyprojects/contracts";
 import type Database from "better-sqlite3";
 import { libraryFields, type MainDb, type StoredEventRow } from "./main-db.js";
 import { mapPermissionPhase5Fields } from "./phase5-rows.js";
+import {
+  mapDecisionRow,
+  mapExecutionPlanNodeRow,
+  mapExecutionPlanRow,
+  mapVerificationRunRow,
+  type RawDecisionRow,
+  type RawExecutionPlanNodeRow,
+  type RawExecutionPlanRow,
+  type RawVerificationRunRow,
+} from "./phase7-rows.js";
 
 export interface EventUpcaster<TIn = unknown, TOut = unknown> {
   readonly eventType: string;
@@ -198,6 +212,31 @@ export class EventSink {
   private readonly stmtDeleteSubscriptionDedupe: Database.Statement;
   private readonly stmtUpsertSubscriptionDedupe: Database.Statement;
   private readonly stmtIncrementSubscriptionDedupeCount: Database.Statement;
+
+  private readonly stmtUpsertVerificationSpec: Database.Statement;
+  private readonly stmtHasVerificationCommandsForRepo: Database.Statement;
+  private readonly stmtUpdateThreadPendingVerificationTurn: Database.Statement;
+  private readonly stmtClearThreadPendingVerificationTurn: Database.Statement;
+  private readonly stmtResetThreadRepairAttempts: Database.Statement;
+  private readonly stmtUpdateThreadRepairAttempts: Database.Statement;
+  private readonly stmtUpdateThreadPlanAssignment: Database.Statement;
+  private readonly stmtUpdateThreadManualCheckpoint: Database.Statement;
+  private readonly stmtUpsertVerificationRun: Database.Statement;
+  private readonly stmtUpdateVerificationStarted: Database.Statement;
+  private readonly stmtUpdateVerificationApprovalRequested: Database.Statement;
+  private readonly stmtUpdateVerificationInterrupted: Database.Statement;
+  private readonly stmtUpsertReviewVerdict: Database.Statement;
+  private readonly stmtUpsertDecision: Database.Statement;
+  private readonly stmtUpdateDecisionInvalidated: Database.Statement;
+  private readonly stmtUpsertExecutionPlan: Database.Statement;
+  private readonly stmtUpdateExecutionPlanApproved: Database.Statement;
+  private readonly stmtUpdateExecutionPlanStatus: Database.Statement;
+  private readonly stmtSelectExecutionPlan: Database.Statement;
+  private readonly stmtDeleteExecutionPlanNodes: Database.Statement;
+  private readonly stmtUpsertExecutionPlanNode: Database.Statement;
+  private readonly stmtSelectExecutionPlanNodes: Database.Statement;
+  private readonly stmtUpsertRoutingOutcome: Database.Statement;
+
   private readonly txCommit: Database.Transaction<
     (input: EventSinkCommitInput, now: number) => EventSinkCommitResult
   >;
@@ -238,8 +277,9 @@ export class EventSink {
          (id, name, default_coordinator_engine, default_worker_engine,
           auto_failover_enabled, max_concurrent_workers, max_autonomous_turns,
           worktree_setup_script, routing_preset, require_independent_review,
+          auto_repair_enabled, max_repair_attempts,
           created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtInsertRepo = w.prepare(
       `INSERT INTO project_repositories
@@ -297,8 +337,9 @@ export class EventSink {
           fork_from_seq, title, preferred_engine, preferred_model, preferred_effort,
           status, read_only, requires_worktree, requires_detached_worktree, routing_json, used_families_json, remind_at, remind_note, finish_summary, finish_next_steps,
           latest_checkpoint_summary, latest_checkpoint_ref, conflict_thread_ids_json,
+          repair_attempts_since_user, pending_verification_turn_id, plan_id, plan_node_id,
           revision, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtUpdateThreadEngine = w.prepare(
       `UPDATE threads
@@ -467,7 +508,9 @@ export class EventSink {
       `UPDATE projects
        SET auto_failover_enabled = ?, worktree_setup_script = ?,
            max_concurrent_workers = ?, max_autonomous_turns = ?,
-           routing_preset = ?, require_independent_review = ?, updated_at = ?
+           routing_preset = ?, require_independent_review = ?,
+           auto_repair_enabled = ?, max_repair_attempts = ?,
+           updated_at = ?
        WHERE id = ?`,
     );
     this.stmtUpdateThreadRouting = w.prepare(
@@ -565,6 +608,191 @@ export class EventSink {
        WHERE id = ?`,
     );
 
+    this.stmtUpsertVerificationSpec = w.prepare(
+      `INSERT INTO repository_verification_specs
+         (repo_id, project_id, commands_json, surface_globs_json, test_globs_json, spec_hash, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(repo_id) DO UPDATE SET
+         project_id = excluded.project_id,
+         commands_json = excluded.commands_json,
+         surface_globs_json = excluded.surface_globs_json,
+         test_globs_json = excluded.test_globs_json,
+         spec_hash = excluded.spec_hash,
+         updated_at = excluded.updated_at`,
+    );
+    this.stmtHasVerificationCommandsForRepo = w.prepare(
+      `SELECT commands_json FROM repository_verification_specs WHERE repo_id = ?`,
+    );
+    this.stmtUpdateThreadPendingVerificationTurn = w.prepare(
+      `UPDATE threads
+       SET pending_verification_turn_id = ?, updated_at = ?
+       WHERE id = ?
+       RETURNING *`,
+    );
+    this.stmtClearThreadPendingVerificationTurn = w.prepare(
+      `UPDATE threads
+       SET pending_verification_turn_id = NULL, updated_at = ?
+       WHERE id = ? AND pending_verification_turn_id = ?
+       RETURNING *`,
+    );
+    this.stmtResetThreadRepairAttempts = w.prepare(
+      `UPDATE threads
+       SET repair_attempts_since_user = 0, updated_at = ?
+       WHERE id = ? AND repair_attempts_since_user != 0
+       RETURNING *`,
+    );
+    this.stmtUpdateThreadRepairAttempts = w.prepare(
+      `UPDATE threads
+       SET repair_attempts_since_user = ?, updated_at = ?
+       WHERE id = ?
+       RETURNING *`,
+    );
+    this.stmtUpdateThreadPlanAssignment = w.prepare(
+      `UPDATE threads
+       SET plan_id = ?, plan_node_id = ?, updated_at = ?
+       WHERE id = ? AND (plan_id IS NOT ? OR plan_node_id IS NOT ?)
+       RETURNING *`,
+    );
+    this.stmtUpdateThreadManualCheckpoint = w.prepare(
+      `UPDATE threads
+       SET latest_checkpoint_ref = ?, updated_at = ?
+       WHERE id = ?
+       RETURNING *`,
+    );
+    this.stmtUpsertVerificationRun = w.prepare(
+      `INSERT INTO verification_runs
+         (id, project_id, repo_id, thread_id, turn_id, checkpoint_ref, base_ref, base_target,
+          base_sha, head_tree_hash, merged_tree_hash, verified_commit_sha, spec_hash,
+          requested_scope, adoptable, executed_command_ids_json, status, failure_kind,
+          exit_code, failed_command_id, error_kind, log_blob_sha256, log_digest,
+          surface_touched, upstream_locked_tests_touched, touched_surface_paths_json,
+          test_delta_json, conflicting_files_json, sandbox_mode, env_fingerprint,
+          started_at, ended_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         base_ref = excluded.base_ref,
+         base_target = excluded.base_target,
+         base_sha = excluded.base_sha,
+         head_tree_hash = excluded.head_tree_hash,
+         merged_tree_hash = excluded.merged_tree_hash,
+         verified_commit_sha = excluded.verified_commit_sha,
+         spec_hash = excluded.spec_hash,
+         requested_scope = excluded.requested_scope,
+         adoptable = excluded.adoptable,
+         executed_command_ids_json = excluded.executed_command_ids_json,
+         status = excluded.status,
+         failure_kind = excluded.failure_kind,
+         exit_code = excluded.exit_code,
+         failed_command_id = excluded.failed_command_id,
+         error_kind = excluded.error_kind,
+         log_blob_sha256 = excluded.log_blob_sha256,
+         log_digest = excluded.log_digest,
+         surface_touched = excluded.surface_touched,
+         upstream_locked_tests_touched = excluded.upstream_locked_tests_touched,
+         touched_surface_paths_json = excluded.touched_surface_paths_json,
+         test_delta_json = excluded.test_delta_json,
+         conflicting_files_json = excluded.conflicting_files_json,
+         sandbox_mode = excluded.sandbox_mode,
+         env_fingerprint = excluded.env_fingerprint,
+         started_at = excluded.started_at,
+         ended_at = excluded.ended_at`,
+    );
+    this.stmtUpdateVerificationStarted = w.prepare(
+      `UPDATE verification_runs
+       SET status = 'running', base_ref = ?, base_sha = ?, head_tree_hash = ?, started_at = ?
+       WHERE id = ?
+       RETURNING *`,
+    );
+    this.stmtUpdateVerificationApprovalRequested = w.prepare(
+      `UPDATE verification_runs
+       SET status = 'awaiting_approval',
+           merged_tree_hash = ?,
+           verified_commit_sha = ?,
+           surface_touched = ?,
+           upstream_locked_tests_touched = ?,
+           touched_surface_paths_json = ?,
+           test_delta_json = ?,
+           sandbox_mode = ?
+       WHERE id = ?
+       RETURNING *`,
+    );
+    this.stmtUpdateVerificationInterrupted = w.prepare(
+      `UPDATE verification_runs
+       SET status = 'interrupted', error_kind = ?, ended_at = ?
+       WHERE id = ?
+       RETURNING *`,
+    );
+    this.stmtUpsertReviewVerdict = w.prepare(
+      `INSERT OR REPLACE INTO review_verdicts
+         (id, project_id, repo_id, reviewer_thread_id, target_thread_id, target_tree_hash,
+          verdict, independence, reviewer_family, summary, findings_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.stmtUpsertDecision = w.prepare(
+      `INSERT INTO decisions
+         (id, project_id, thread_id, kind, status, trust_level, source_ref_id,
+          risk_level, reason, question, options_json, recommended_option_id,
+          evidence_json, blocking_scope_json, default_on_idle,
+          chosen_option_id, response_note, created_at, resolved_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         status = excluded.status,
+         trust_level = excluded.trust_level,
+         risk_level = excluded.risk_level,
+         reason = excluded.reason,
+         question = excluded.question,
+         options_json = excluded.options_json,
+         recommended_option_id = excluded.recommended_option_id,
+         evidence_json = excluded.evidence_json,
+         blocking_scope_json = excluded.blocking_scope_json,
+         default_on_idle = excluded.default_on_idle,
+         chosen_option_id = excluded.chosen_option_id,
+         response_note = excluded.response_note,
+         resolved_at = excluded.resolved_at`,
+    );
+    this.stmtUpdateDecisionInvalidated = w.prepare(
+      `UPDATE decisions
+       SET status = ?, reason = COALESCE(?, reason), resolved_at = ?
+       WHERE id = ?
+       RETURNING *`,
+    );
+    this.stmtUpsertExecutionPlan = w.prepare(
+      `INSERT OR REPLACE INTO execution_plans
+         (id, project_id, coordinator_thread_id, title, goal, template, status,
+          permission_envelope_json, revision, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.stmtUpdateExecutionPlanApproved = w.prepare(
+      `UPDATE execution_plans
+       SET status = 'running', revision = ?, permission_envelope_json = ?, updated_at = ?
+       WHERE id = ?
+       RETURNING *`,
+    );
+    this.stmtUpdateExecutionPlanStatus = w.prepare(
+      `UPDATE execution_plans SET status = ?, updated_at = ? WHERE id = ? RETURNING *`,
+    );
+    this.stmtSelectExecutionPlan = w.prepare(`SELECT * FROM execution_plans WHERE id = ?`);
+    this.stmtDeleteExecutionPlanNodes = w.prepare(
+      `DELETE FROM execution_plan_nodes WHERE plan_id = ?`,
+    );
+    this.stmtUpsertExecutionPlanNode = w.prepare(
+      `INSERT OR REPLACE INTO execution_plan_nodes
+         (plan_id, node_id, stage, title, prompt, repo_id, depends_on_json,
+          scope_hints_json, lock_upstream_tests, locked_test_paths_json,
+          requested_slot, assigned_thread_id, status, verified_run_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.stmtSelectExecutionPlanNodes = w.prepare(
+      `SELECT * FROM execution_plan_nodes WHERE plan_id = ? ORDER BY rowid ASC`,
+    );
+    this.stmtUpsertRoutingOutcome = w.prepare(
+      `INSERT OR REPLACE INTO routing_outcomes
+         (id, project_id, repo_id, thread_id, slot, profile_id, engine, family,
+          first_pass_verified, repair_attempts, final_verified, adopted,
+          arena_group_id, recorded_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+
     this.txCommit = w.transaction(
       (input: EventSinkCommitInput, now: number): EventSinkCommitResult => {
         const existingReceipt = this.stmtFindReceipt.get(input.commandId) as
@@ -611,11 +839,11 @@ export class EventSink {
         for (const effect of input.outboxEffects) {
           const effectId = effect.id;
           if (
-            effect.effectType === "START_TURN" &&
+            (effect.effectType === "START_TURN" || effect.effectType === "RUN_VERIFICATION") &&
             (effect.idempotencyClass as string) !== "at-most-once"
           ) {
             throw new Error(
-              `Invariant violation: START_TURN outbox effect ${effectId} must have idempotencyClass 'at-most-once'`,
+              `Invariant violation: ${effect.effectType} outbox effect ${effectId} must have idempotencyClass 'at-most-once'`,
             );
           }
           this.stmtInsertOutbox.run(
@@ -758,6 +986,10 @@ export class EventSink {
       latestCheckpointSummary: (row.latest_checkpoint_summary as string | null) ?? null,
       latestCheckpointRef: (row.latest_checkpoint_ref as string | null) ?? null,
       conflictThreadIds,
+      repairAttemptsSinceUser: Number(row.repair_attempts_since_user ?? 0),
+      pendingVerificationTurnId: (row.pending_verification_turn_id as string | null) ?? null,
+      planId: (row.plan_id as string | null) ?? null,
+      planNodeId: (row.plan_node_id as string | null) ?? null,
       revision: Number(row.revision),
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
@@ -876,6 +1108,8 @@ export class EventSink {
           project.worktreeSetupScript,
           project.routingPreset ?? "balanced",
           project.requireIndependentReview === false ? 0 : 1,
+          project.autoRepairEnabled ? 1 : 0,
+          project.maxRepairAttempts ?? 2,
           project.createdAt,
           project.updatedAt,
         );
@@ -1095,6 +1329,15 @@ export class EventSink {
           turn.endedAt,
         );
         ops.push({ op: "turn.upserted", turn });
+        if (turn.triggerKind === "user") {
+          const resetRow = this.stmtResetThreadRepairAttempts.get(event.createdAt, turn.threadId) as
+            | Record<string, unknown>
+            | undefined;
+          const resetThread = this.mapThreadRow(resetRow);
+          if (resetThread) {
+            ops.push({ op: "thread.upserted", thread: resetThread });
+          }
+        }
         break;
       }
 
@@ -1136,6 +1379,15 @@ export class EventSink {
             event.payload.threadId,
           );
         }
+        const clearedRow = this.stmtClearThreadPendingVerificationTurn.get(
+          event.payload.endedAt,
+          event.payload.threadId,
+          event.payload.turnId,
+        ) as Record<string, unknown> | undefined;
+        const clearedThread = this.mapThreadRow(clearedRow);
+        if (clearedThread) {
+          ops.push({ op: "thread.upserted", thread: clearedThread });
+        }
         const updated = this.mapTurnRow(updatedRow);
         if (updated) {
           ops.push({ op: "turn.upserted", turn: updated });
@@ -1158,6 +1410,15 @@ export class EventSink {
             event.payload.threadId,
           );
         }
+        const clearedRow = this.stmtClearThreadPendingVerificationTurn.get(
+          event.payload.endedAt,
+          event.payload.threadId,
+          event.payload.turnId,
+        ) as Record<string, unknown> | undefined;
+        const clearedThread = this.mapThreadRow(clearedRow);
+        if (clearedThread) {
+          ops.push({ op: "thread.upserted", thread: clearedThread });
+        }
         const updated = this.mapTurnRow(updatedRow);
         if (updated) {
           ops.push({ op: "turn.upserted", turn: updated });
@@ -1171,6 +1432,15 @@ export class EventSink {
           event.payload.endedAt,
           event.payload.turnId,
         ) as Record<string, unknown> | undefined;
+        const clearedRow = this.stmtClearThreadPendingVerificationTurn.get(
+          event.payload.endedAt,
+          event.payload.threadId,
+          event.payload.turnId,
+        ) as Record<string, unknown> | undefined;
+        const clearedThread = this.mapThreadRow(clearedRow);
+        if (clearedThread) {
+          ops.push({ op: "thread.upserted", thread: clearedThread });
+        }
         const updated = this.mapTurnRow(updatedRow);
         if (updated) {
           ops.push({ op: "turn.upserted", turn: updated });
@@ -1392,13 +1662,25 @@ export class EventSink {
       }
 
       case "WorkerFinished": {
-        const updatedRow = this.stmtUpdateThreadFinished.get(
+        let updatedRow = this.stmtUpdateThreadFinished.get(
           event.payload.summary,
           event.payload.nextSteps,
           event.payload.revision,
           event.createdAt,
           event.payload.threadId,
         ) as Record<string, unknown> | undefined;
+        if (
+          event.payload.status === "done" &&
+          event.payload.turnId !== null &&
+          typeof updatedRow?.repo_id === "string" &&
+          this.repoHasVerificationCommands(updatedRow.repo_id)
+        ) {
+          updatedRow = this.stmtUpdateThreadPendingVerificationTurn.get(
+            event.payload.turnId,
+            event.createdAt,
+            event.payload.threadId,
+          ) as Record<string, unknown> | undefined;
+        }
         const updated = this.mapThreadRow(updatedRow);
         if (updated) {
           ops.push({ op: "thread.upserted", thread: updated });
@@ -1551,6 +1833,8 @@ export class EventSink {
           project.maxAutonomousTurns,
           project.routingPreset ?? "balanced",
           project.requireIndependentReview === false ? 0 : 1,
+          project.autoRepairEnabled ? 1 : 0,
+          project.maxRepairAttempts ?? 2,
           project.updatedAt,
           project.id,
         );
@@ -1715,6 +1999,241 @@ export class EventSink {
         break;
       }
 
+      case "RepositoryVerificationSpecUpdated": {
+        const { spec } = event.payload;
+        this.stmtUpsertVerificationSpec.run(
+          spec.repoId,
+          spec.projectId,
+          JSON.stringify(spec.commands),
+          JSON.stringify(spec.surfaceGlobs),
+          JSON.stringify(spec.testGlobs),
+          spec.specHash,
+          spec.updatedAt,
+        );
+        ops.push({ op: "verificationSpec.upserted", spec });
+        break;
+      }
+
+      case "RepositoryBaseAdvanced": {
+        break;
+      }
+
+      case "ManualCheckpointCaptured": {
+        const updatedRow = this.stmtUpdateThreadManualCheckpoint.get(
+          event.payload.checkpointRef,
+          event.payload.capturedAt,
+          event.payload.threadId,
+        ) as Record<string, unknown> | undefined;
+        const updated = this.mapThreadRow(updatedRow);
+        if (updated) {
+          ops.push({ op: "thread.upserted", thread: updated });
+        }
+        break;
+      }
+
+      case "VerificationQueued":
+      case "VerificationRecorded": {
+        const { run } = event.payload;
+        this.upsertVerificationRunRow(run);
+        ops.push({ op: "verificationRun.upserted", run });
+        break;
+      }
+
+      case "VerificationStarted": {
+        const updatedRow = this.stmtUpdateVerificationStarted.get(
+          event.payload.baseRef,
+          event.payload.baseSha,
+          event.payload.headTreeHash,
+          event.payload.startedAt,
+          event.payload.runId,
+        ) as RawVerificationRunRow | undefined;
+        if (updatedRow) {
+          ops.push({ op: "verificationRun.upserted", run: mapVerificationRunRow(updatedRow) });
+        }
+        break;
+      }
+
+      case "VerificationApprovalRequested": {
+        const { testDelta } = event.payload;
+        const updatedRow = this.stmtUpdateVerificationApprovalRequested.get(
+          event.payload.mergedTreeHash,
+          event.payload.verifiedCommitSha,
+          testDelta.verificationSurfaceTouched ? 1 : 0,
+          testDelta.upstreamLockedTestsTouched ? 1 : 0,
+          JSON.stringify(testDelta.touchedSurfacePaths),
+          JSON.stringify(testDelta),
+          event.payload.sandboxMode,
+          event.payload.runId,
+        ) as RawVerificationRunRow | undefined;
+        if (updatedRow) {
+          ops.push({ op: "verificationRun.upserted", run: mapVerificationRunRow(updatedRow) });
+        }
+        break;
+      }
+
+      case "VerificationInterrupted": {
+        const updatedRow = this.stmtUpdateVerificationInterrupted.get(
+          event.payload.reason,
+          event.payload.endedAt,
+          event.payload.runId,
+        ) as RawVerificationRunRow | undefined;
+        if (updatedRow) {
+          ops.push({ op: "verificationRun.upserted", run: mapVerificationRunRow(updatedRow) });
+        }
+        break;
+      }
+
+      case "ReviewVerdictRecorded": {
+        const { verdict } = event.payload;
+        this.stmtUpsertReviewVerdict.run(
+          verdict.id,
+          verdict.projectId,
+          verdict.repoId,
+          verdict.reviewerThreadId,
+          verdict.targetThreadId,
+          verdict.targetTreeHash,
+          verdict.verdict,
+          verdict.independence,
+          verdict.reviewerFamily,
+          verdict.summary,
+          JSON.stringify(verdict.findings),
+          verdict.createdAt,
+        );
+        ops.push({ op: "reviewVerdict.recorded", verdict });
+        break;
+      }
+
+      case "RepairTurnScheduled": {
+        const updatedRow = this.stmtUpdateThreadRepairAttempts.get(
+          event.payload.attempt,
+          event.createdAt,
+          event.payload.threadId,
+        ) as Record<string, unknown> | undefined;
+        const updated = this.mapThreadRow(updatedRow);
+        if (updated) {
+          ops.push({ op: "thread.upserted", thread: updated });
+        }
+        break;
+      }
+
+      case "RepairLoopHalted": {
+        break;
+      }
+
+      case "DecisionUpserted": {
+        const { decision } = event.payload;
+        this.upsertDecisionRow(decision);
+        ops.push({ op: "decision.upserted", decision });
+        break;
+      }
+
+      case "DecisionResolved": {
+        const { decision } = event.payload;
+        this.upsertDecisionRow(decision);
+        ops.push({ op: "decision.upserted", decision });
+        if (
+          decision.kind === "repair_exhausted" &&
+          decision.threadId &&
+          event.payload.optionId !== "dismiss"
+        ) {
+          const resetRow = this.stmtResetThreadRepairAttempts.get(
+            event.payload.resolvedAt,
+            decision.threadId,
+          ) as Record<string, unknown> | undefined;
+          const resetThread = this.mapThreadRow(resetRow);
+          if (resetThread) {
+            ops.push({ op: "thread.upserted", thread: resetThread });
+          }
+        }
+        break;
+      }
+
+      case "DecisionInvalidated": {
+        const updatedRow = this.stmtUpdateDecisionInvalidated.get(
+          event.payload.status,
+          event.payload.reason,
+          event.payload.invalidatedAt,
+          event.payload.decisionId,
+        ) as RawDecisionRow | undefined;
+        if (updatedRow) {
+          ops.push({ op: "decision.upserted", decision: mapDecisionRow(updatedRow) });
+        }
+        break;
+      }
+
+      case "ExecutionPlanSubmitted": {
+        const { plan, nodes } = event.payload;
+        this.upsertExecutionPlanRow(plan);
+        this.stmtDeleteExecutionPlanNodes.run(plan.id);
+        for (const node of nodes) {
+          this.upsertExecutionPlanNodeRow(node, event.createdAt, ops);
+        }
+        ops.push({ op: "plan.upserted", plan, nodes });
+        break;
+      }
+
+      case "ExecutionPlanApproved": {
+        const updatedPlanRow = this.stmtUpdateExecutionPlanApproved.get(
+          event.payload.revision,
+          JSON.stringify(event.payload.permissionEnvelope),
+          event.payload.approvedAt,
+          event.payload.planId,
+        ) as RawExecutionPlanRow | undefined;
+        if (updatedPlanRow) {
+          const plan = mapExecutionPlanRow(updatedPlanRow);
+          const nodes = this.readExecutionPlanNodes(plan.id);
+          ops.push({ op: "plan.upserted", plan, nodes });
+        }
+        break;
+      }
+
+      case "ExecutionPlanNodeUpdated": {
+        const { planId, node, planStatus } = event.payload;
+        this.upsertExecutionPlanNodeRow(node, event.createdAt, ops);
+        if (planStatus !== undefined) {
+          this.stmtUpdateExecutionPlanStatus.run(planStatus, event.createdAt, planId);
+        }
+        const planRow = this.stmtSelectExecutionPlan.get(planId) as RawExecutionPlanRow | undefined;
+        if (planRow) {
+          const plan = mapExecutionPlanRow(planRow);
+          const nodes = this.readExecutionPlanNodes(planId);
+          ops.push({ op: "plan.upserted", plan, nodes });
+        }
+        break;
+      }
+
+      case "ExecutionPlanPatched": {
+        const { plan, nodes } = event.payload;
+        this.upsertExecutionPlanRow(plan);
+        this.stmtDeleteExecutionPlanNodes.run(plan.id);
+        for (const node of nodes) {
+          this.upsertExecutionPlanNodeRow(node, event.createdAt, ops);
+        }
+        ops.push({ op: "plan.upserted", plan, nodes });
+        break;
+      }
+
+      case "RoutingOutcomeRecorded": {
+        const { outcome } = event.payload;
+        this.stmtUpsertRoutingOutcome.run(
+          outcome.id,
+          outcome.projectId,
+          outcome.repoId,
+          outcome.threadId,
+          outcome.slot,
+          outcome.profileId,
+          outcome.engine,
+          outcome.family,
+          outcome.firstPassVerified === null ? null : outcome.firstPassVerified ? 1 : 0,
+          outcome.repairAttempts,
+          outcome.finalVerified === null ? null : outcome.finalVerified ? 1 : 0,
+          outcome.adopted ? 1 : 0,
+          outcome.arenaGroupId,
+          outcome.recordedAt,
+        );
+        break;
+      }
+
       default: {
         const exhaustive: never = event;
         throw new Error(`Unhandled domain event in EventSink: ${String(exhaustive)}`);
@@ -1804,9 +2323,147 @@ export class EventSink {
       thread.latestCheckpointSummary,
       thread.latestCheckpointRef,
       JSON.stringify(thread.conflictThreadIds),
+      thread.repairAttemptsSinceUser ?? 0,
+      thread.pendingVerificationTurnId ?? null,
+      thread.planId ?? null,
+      thread.planNodeId ?? null,
       thread.revision,
       thread.createdAt,
       thread.updatedAt,
     );
+  }
+
+  private repoHasVerificationCommands(repoId: string): boolean {
+    const row = this.stmtHasVerificationCommandsForRepo.get(repoId) as
+      | { commands_json: string }
+      | undefined;
+    if (!row) {
+      return false;
+    }
+    try {
+      const parsed: unknown = JSON.parse(row.commands_json);
+      return Array.isArray(parsed) && parsed.length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  private upsertVerificationRunRow(run: VerificationRun): void {
+    this.stmtUpsertVerificationRun.run(
+      run.id,
+      run.projectId,
+      run.repoId,
+      run.threadId,
+      run.turnId,
+      run.checkpointRef,
+      run.baseRef,
+      run.baseTarget ?? null,
+      run.baseSha,
+      run.headTreeHash,
+      run.mergedTreeHash,
+      run.verifiedCommitSha,
+      run.specHash,
+      run.requestedScope,
+      run.adoptable ? 1 : 0,
+      JSON.stringify(run.executedCommandIds),
+      run.status,
+      run.failureKind,
+      run.exitCode,
+      run.failedCommandId,
+      run.errorKind,
+      run.logBlobSha256,
+      run.logDigest,
+      run.testDelta.verificationSurfaceTouched ? 1 : 0,
+      run.testDelta.upstreamLockedTestsTouched ? 1 : 0,
+      JSON.stringify(run.testDelta.touchedSurfacePaths),
+      JSON.stringify(run.testDelta),
+      JSON.stringify(run.conflictingFiles),
+      run.sandboxMode,
+      run.envFingerprint,
+      run.startedAt,
+      run.endedAt,
+    );
+  }
+
+  private upsertDecisionRow(decision: Decision): void {
+    this.stmtUpsertDecision.run(
+      decision.id,
+      decision.projectId === null || decision.projectId === CHAT_SCOPE ? null : decision.projectId,
+      decision.threadId,
+      decision.kind,
+      decision.status,
+      decision.trustLevel,
+      decision.sourceRefId,
+      decision.riskLevel ?? null,
+      decision.reason ?? null,
+      decision.question,
+      JSON.stringify(decision.options),
+      decision.recommendedOptionId,
+      decision.evidence ? JSON.stringify(decision.evidence) : null,
+      JSON.stringify(decision.blockingScope),
+      decision.defaultOnIdle,
+      decision.chosenOptionId,
+      decision.responseNote,
+      decision.createdAt,
+      decision.resolvedAt,
+    );
+  }
+
+  private upsertExecutionPlanRow(plan: ExecutionPlan): void {
+    this.stmtUpsertExecutionPlan.run(
+      plan.id,
+      plan.projectId,
+      plan.coordinatorThreadId,
+      plan.title,
+      plan.goal,
+      plan.template,
+      plan.status,
+      JSON.stringify(plan.permissionEnvelope),
+      plan.revision,
+      plan.createdAt,
+      plan.updatedAt,
+    );
+  }
+
+  private upsertExecutionPlanNodeRow(
+    node: ExecutionPlanNode,
+    updatedAt: number,
+    ops: ProjectionOp[],
+  ): void {
+    this.stmtUpsertExecutionPlanNode.run(
+      node.planId,
+      node.nodeId,
+      node.stage,
+      node.title,
+      node.prompt,
+      node.repoId,
+      JSON.stringify(node.dependsOn),
+      JSON.stringify(node.scopeHints),
+      node.lockUpstreamTests ? 1 : 0,
+      JSON.stringify(node.lockedTestPaths),
+      node.requestedSlot,
+      node.assignedThreadId,
+      node.status,
+      node.verifiedRunId,
+    );
+    if (node.assignedThreadId) {
+      const updatedThreadRow = this.stmtUpdateThreadPlanAssignment.get(
+        node.planId,
+        node.nodeId,
+        updatedAt,
+        node.assignedThreadId,
+        node.planId,
+        node.nodeId,
+      ) as Record<string, unknown> | undefined;
+      const updatedThread = this.mapThreadRow(updatedThreadRow);
+      if (updatedThread) {
+        ops.push({ op: "thread.upserted", thread: updatedThread });
+      }
+    }
+  }
+
+  private readExecutionPlanNodes(planId: string): ExecutionPlanNode[] {
+    const rows = this.stmtSelectExecutionPlanNodes.all(planId) as RawExecutionPlanNodeRow[];
+    return rows.map(mapExecutionPlanNodeRow);
   }
 }

@@ -1,6 +1,6 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import type { SafeModeState } from "@anyprojects/contracts";
+import { CHAT_SCOPE, type SafeModeState } from "@anyprojects/contracts";
 import { ulid } from "ulid";
 import type { EventSink } from "../db/event-sink.js";
 import type { JournalDb } from "../db/journal-db.js";
@@ -150,6 +150,8 @@ export interface StartupRecoveryDependencies {
   readonly reapOrphanProcesses?: (
     processes: readonly ProcessRow[],
   ) => Promise<ReaperResult> | ReaperResult;
+  /** Step 3: Clean up residual verification sandboxes outside dataDir */
+  readonly cleanupVerificationSandboxes?: () => Promise<readonly string[]> | readonly string[];
   /** Step 7: Start control.sock (0600) and 127.0.0.1:<port> listeners */
   readonly startListeners?: (context: {
     readonly safeMode: SafeModeState;
@@ -177,10 +179,13 @@ export interface StartupRecoveryReport {
   readonly reapedPids: readonly number[];
   readonly prunedRepoIds: readonly string[];
   readonly removedStaleLockPaths: readonly string[];
+  readonly removedVerificationSandboxPaths: readonly string[];
   readonly interruptedTurnIds: readonly string[];
+  readonly interruptedVerificationRunIds: readonly string[];
   readonly promotedMessageIds: readonly string[];
   readonly abandonedAtMostOnceOutboxCount: number;
   readonly expiredPermissionIds: readonly string[];
+  readonly expiredDecisionIds: readonly string[];
   readonly safeMode: SafeModeState;
   readonly recentCrashCount: number;
   readonly resumableOutbox: readonly OutboxRow[];
@@ -222,10 +227,13 @@ export async function runStartupRecovery(
       reapedPids: [],
       prunedRepoIds: [],
       removedStaleLockPaths: [],
+      removedVerificationSandboxPaths: [],
       interruptedTurnIds: [],
+      interruptedVerificationRunIds: [],
       promotedMessageIds: [],
       abandonedAtMostOnceOutboxCount: 0,
       expiredPermissionIds: [],
+      expiredDecisionIds: [],
       safeMode: { active: false },
       recentCrashCount: 0,
       resumableOutbox: [],
@@ -276,15 +284,26 @@ export async function runStartupRecovery(
       removedStaleLockPaths.push(...cleanupRes.removedLockPaths);
     }
   }
+  const removedVerificationSandboxPaths: string[] = [];
+  if (deps.cleanupVerificationSandboxes) {
+    const cleaned = await deps.cleanupVerificationSandboxes();
+    removedVerificationSandboxPaths.push(...cleaned);
+  }
 
-  // Step 4: Interrupt dispatched/streaming turns (NEVER re-send) & promote journal.db rows
+  // Step 4: Interrupt dispatched/streaming turns & inflight verification runs (NEVER re-send)
   stepsExecuted.push("4_interrupt_inflight_turns");
   const inflightTurns = deps.mainDb.listInflightTurns();
+  const inflightRuns = deps.mainDb.listInflightVerificationRuns();
   const interruptedTurnIds: string[] = [];
+  const interruptedVerificationRunIds: string[] = [];
   const promotedMessageIds: string[] = [];
   let orchState: OrchestratorState | null = null;
 
-  if (inflightTurns.length > 0) {
+  if (inflightTurns.length > 0 || inflightRuns.length > 0) {
+    orchState = deps.mainDb.readOrchestratorState();
+  }
+
+  if (inflightTurns.length > 0 && orchState !== null) {
     const journalRows = deps.journalDb.listAll();
     const journalByTurn = new Map<string, Array<{ messageId: string; text: string }>>();
     for (const row of journalRows) {
@@ -293,7 +312,6 @@ export async function runStartupRecovery(
       journalByTurn.set(row.turnId, list);
     }
 
-    orchState = deps.mainDb.readOrchestratorState();
     for (const { turn, projectId } of inflightTurns) {
       const inflightMessages = journalByTurn.get(turn.id) ?? [];
       const commandId = `recovery:interrupt-turn:${turn.id}:${nextId()}`;
@@ -329,7 +347,44 @@ export async function runStartupRecovery(
     }
   }
 
-  // Never retry at-most-once START_TURN outbox rows left over from a previous run
+  if (inflightRuns.length > 0 && orchState !== null) {
+    const runsByProject = new Map<string, string[]>();
+    for (const run of inflightRuns) {
+      const list = runsByProject.get(run.projectId) ?? [];
+      list.push(run.id);
+      runsByProject.set(run.projectId, list);
+    }
+    for (const [projectId, runIds] of runsByProject.entries()) {
+      const commandId = `recovery:interrupt-verifications:${projectId}:${nextId()}`;
+      const decision = decide(
+        orchState,
+        {
+          type: "InterruptInflightVerifications",
+          projectId,
+          runIds,
+          reason: "daemon_restarted",
+          endedAt: now(),
+        },
+        { now: now(), commandId, nextId },
+      );
+      deps.eventSink.commit({
+        commandId,
+        commandType: "InterruptInflightVerifications",
+        projectId,
+        events: decision.events,
+        outboxEffects: decision.outboxEffects,
+        now: now(),
+      });
+      orchState = decision.nextState;
+      for (const ev of decision.events) {
+        if (ev.eventType === "VerificationInterrupted") {
+          interruptedVerificationRunIds.push(ev.payload.runId);
+        }
+      }
+    }
+  }
+
+  // Never retry at-most-once START_TURN / RUN_VERIFICATION outbox rows left over from a previous run
   const abandonedAtMostOnceOutboxCount = deps.mainDb.abandonProcessingAtMostOnceOutbox(
     "abandoned_on_startup_recovery",
     now(),
@@ -338,30 +393,43 @@ export async function runStartupRecovery(
   // Empty journal.db once all inflight messages have been promoted to main.db
   deps.journalDb.clearAll();
 
-  // Step 5: Expire all pending permissions
+  // Step 5: Expire all pending permissions & pending permission decisions atomically per project (including CHAT_SCOPE)
   stepsExecuted.push("5_expire_pending_permissions");
   const pendingPermissions = deps.mainDb.listPendingPermissions();
+  const pendingPermissionDecisions = deps.mainDb.listPendingPermissionDecisions();
   const expiredPermissionIds: string[] = [];
+  const expiredDecisionIds: string[] = [];
 
-  if (pendingPermissions.length > 0) {
-    const pendingByProject = new Map<string, string[]>();
+  if (pendingPermissions.length > 0 || pendingPermissionDecisions.length > 0) {
+    const pendingByProject = new Map<string, { permissionIds: string[]; decisionIds: string[] }>();
+    const ensureBucket = (projectId: string) => {
+      let bucket = pendingByProject.get(projectId);
+      if (!bucket) {
+        bucket = { permissionIds: [], decisionIds: [] };
+        pendingByProject.set(projectId, bucket);
+      }
+      return bucket;
+    };
     for (const record of pendingPermissions) {
-      const list = pendingByProject.get(record.projectId) ?? [];
-      list.push(record.permission.id);
-      pendingByProject.set(record.projectId, list);
+      ensureBucket(record.projectId).permissionIds.push(record.permission.id);
+    }
+    for (const dec of pendingPermissionDecisions) {
+      ensureBucket(dec.projectId ?? CHAT_SCOPE).decisionIds.push(dec.id);
     }
 
     if (orchState === null) {
       orchState = deps.mainDb.readOrchestratorState();
     }
-    for (const [projectId, permissionIds] of pendingByProject.entries()) {
+    for (const [projectId, bucket] of pendingByProject.entries()) {
       const commandId = `recovery:expire-permissions:${projectId}:${nextId()}`;
       const decision = decide(
         orchState,
         {
           type: "ExpirePendingPermissions",
           projectId,
-          permissionIds,
+          permissionIds: bucket.permissionIds,
+          decisionIds: bucket.decisionIds,
+          reason: "daemon_restart",
         },
         { now: now(), commandId, nextId },
       );
@@ -377,6 +445,8 @@ export async function runStartupRecovery(
       for (const ev of decision.events) {
         if (ev.eventType === "PermissionExpired") {
           expiredPermissionIds.push(ev.payload.permissionId);
+        } else if (ev.eventType === "DecisionInvalidated") {
+          expiredDecisionIds.push(ev.payload.decisionId);
         }
       }
     }
@@ -410,10 +480,13 @@ export async function runStartupRecovery(
     reapedPids,
     prunedRepoIds,
     removedStaleLockPaths,
+    removedVerificationSandboxPaths,
     interruptedTurnIds,
+    interruptedVerificationRunIds,
     promotedMessageIds,
     abandonedAtMostOnceOutboxCount,
     expiredPermissionIds,
+    expiredDecisionIds,
     safeMode: crashEval.safeMode,
     recentCrashCount: crashEval.recentCrashCount,
     resumableOutbox,

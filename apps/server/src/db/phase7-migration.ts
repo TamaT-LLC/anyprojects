@@ -1,0 +1,114 @@
+import type Database from "better-sqlite3";
+import { PHASE7_INDEXES_SQL, PHASE7_TABLES_SQL, TURNS_COLUMNS_SQL } from "./schema.js";
+
+function ensureColumnsIdempotent(
+  db: Database.Database,
+  table: string,
+  columns: ReadonlyArray<readonly [string, string]>,
+): void {
+  const tableExists = db
+    .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?")
+    .get(table);
+  if (!tableExists) {
+    return;
+  }
+  const existing = new Set(
+    (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((c) => c.name),
+  );
+  for (const [column, columnDef] of columns) {
+    if (!existing.has(column)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${columnDef}`);
+    }
+  }
+}
+
+/**
+ * Idempotently upgrades a Phase 0-6 `main.db` to Phase 7 / 7.5 schema:
+ * 1. Rebuilds `turns` under `PRAGMA foreign_keys = OFF` when its `trigger_kind` CHECK lacks
+ *    `'verification_repair'` or `'coordinator_steer'`, preserving rows & indexes and verifying
+ *    `PRAGMA foreign_key_check` returns 0 rows before commit.
+ * 2. Adds `projects` (`auto_repair_enabled`, `max_repair_attempts`) and `threads`
+ *    (`repair_attempts_since_user`, `pending_verification_turn_id`, `plan_id`, `plan_node_id`).
+ * 3. Creates all §6.1 Phase 7 / 7.5 tables and indexes.
+ */
+export function migratePhase7Schema(db: Database.Database): void {
+  const turnsSchemaRow = db
+    .prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'turns'")
+    .get() as { sql: string } | undefined;
+
+  const needsTurnsRebuild =
+    turnsSchemaRow !== undefined &&
+    (!turnsSchemaRow.sql.includes("'verification_repair'") ||
+      !turnsSchemaRow.sql.includes("'coordinator_steer'"));
+
+  if (needsTurnsRebuild) {
+    // PRAGMA foreign_keys cannot be changed inside an active transaction in SQLite.
+    db.pragma("foreign_keys = OFF");
+    try {
+      db.transaction(() => {
+        const existingObjects = db
+          .prepare(
+            "SELECT sql FROM sqlite_schema WHERE tbl_name = 'turns' AND type IN ('index', 'trigger') AND sql IS NOT NULL",
+          )
+          .all() as Array<{ sql: string }>;
+        const existingColumns = new Set(
+          (db.pragma("table_info(turns)") as Array<{ name: string }>).map((c) => c.name),
+        );
+
+        db.exec(`CREATE TABLE turns_v7 (${TURNS_COLUMNS_SQL})`);
+        const nextColumns = (db.pragma("table_info(turns_v7)") as Array<{ name: string }>).map(
+          (c) => c.name,
+        );
+        const copyColumns = nextColumns.filter((name) => existingColumns.has(name)).join(",");
+        if (copyColumns.length > 0) {
+          db.exec(`INSERT INTO turns_v7 (${copyColumns}) SELECT ${copyColumns} FROM turns;`);
+        }
+        db.exec(`DROP TABLE turns;
+          ALTER TABLE turns_v7 RENAME TO turns;`);
+
+        for (const obj of existingObjects) {
+          db.exec(obj.sql);
+        }
+
+        const fkViolations = db.prepare("PRAGMA foreign_key_check").all();
+        if (fkViolations.length > 0) {
+          throw new Error(
+            `Phase 7 migration foreign_key_check failed with ${fkViolations.length} violation(s)`,
+          );
+        }
+      })();
+    } finally {
+      db.pragma("foreign_keys = ON");
+    }
+  }
+
+  db.transaction(() => {
+    ensureColumnsIdempotent(db, "projects", [
+      ["auto_repair_enabled", "INTEGER NOT NULL DEFAULT 0"],
+      [
+        "max_repair_attempts",
+        "INTEGER NOT NULL DEFAULT 2 CHECK (max_repair_attempts BETWEEN 1 AND 3)",
+      ],
+    ]);
+    ensureColumnsIdempotent(db, "threads", [
+      ["repair_attempts_since_user", "INTEGER NOT NULL DEFAULT 0"],
+      ["pending_verification_turn_id", "TEXT"],
+      ["plan_id", "TEXT"],
+      ["plan_node_id", "TEXT"],
+    ]);
+    ensureColumnsIdempotent(db, "turns", [["ordinal", "INTEGER"]]);
+    ensureColumnsIdempotent(db, "verification_runs", [
+      ["base_target", "TEXT CHECK (base_target IS NULL OR base_target IN ('local', 'remote'))"],
+    ]);
+    ensureColumnsIdempotent(db, "decisions", [
+      [
+        "risk_level",
+        "TEXT CHECK (risk_level IS NULL OR risk_level IN ('low', 'medium', 'high', 'critical'))",
+      ],
+      ["reason", "TEXT"],
+    ]);
+
+    db.exec(PHASE7_TABLES_SQL);
+    db.exec(PHASE7_INDEXES_SQL);
+  })();
+}
