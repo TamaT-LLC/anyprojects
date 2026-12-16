@@ -1,17 +1,37 @@
 import {
+  type Decision,
+  type DecisionOption,
+  type DecisionRiskLevel,
   type EngineCircuitStatus,
   type EngineId,
+  type ExecutionPlan,
+  type ExecutionPlanNode,
   isUntrustedPermission,
+  LOCAL_AUTH_CONTEXT,
   type Permission,
   type PermissionDecision,
+  type ProjectRepository,
+  type RemoteAuthContext,
+  type RepositoryVerificationSpec,
+  type ReviewVerdict,
   type SubscriptionRecord,
   type Thread,
   type ThreadConflictInfo,
+  type VerificationRun,
 } from "@anyprojects/contracts";
 import { ArrowUpRight } from "lucide";
-import { createMemo, For, Show } from "solid-js";
+import { createMemo, createSignal, For, Show } from "solid-js";
+import {
+  authorizeDecisionForClient,
+  deriveThreadEvidenceState,
+  resolveDecisionSandboxMode,
+  resolveThreadRepositoryForEvidence,
+  shortEvidenceHash,
+} from "../evidence.js";
 import { type ProjectActivity, THREAD_LABEL } from "../project-activity.js";
+import { isRemoteSupervisorContext } from "../remote-auth.js";
 import { ConflictBadge, ENGINE_META, PermissionStatusBadge } from "./EngineBadge.js";
+import { EvidenceCard } from "./EvidenceCard.js";
 import { Icon } from "./Icon.js";
 import {
   computeReminderTimestamp,
@@ -23,6 +43,13 @@ import {
 import { formatReminderTime } from "./LeftSidebar.js";
 import { UntrustedBadge } from "./subscription-meta.js";
 
+export interface ResolveDecisionFormInput {
+  readonly decisionId: string;
+  readonly optionId: string;
+  readonly responseNote?: string | null;
+  readonly recordToDecisionsDoc?: boolean;
+}
+
 export interface InspectorInboxPanelProps {
   readonly activity: ProjectActivity;
   readonly selectedThread: Thread | undefined;
@@ -33,12 +60,21 @@ export interface InspectorInboxPanelProps {
   readonly circuitNowMs?: number | undefined;
   readonly localChatsPath: string | null;
   readonly subscriptionsById?: Readonly<Record<string, SubscriptionRecord>> | undefined;
+  readonly authContext?: RemoteAuthContext | undefined;
+  readonly decisions?: readonly Decision[] | undefined;
+  readonly verificationSpecs?: Readonly<Record<string, RepositoryVerificationSpec>> | undefined;
+  readonly verificationRuns?: Readonly<Record<string, VerificationRun>> | undefined;
+  readonly reviewVerdicts?: Readonly<Record<string, ReviewVerdict>> | undefined;
+  readonly repositories?: readonly ProjectRepository[] | undefined;
+  readonly executionPlans?: Readonly<Record<string, ExecutionPlan>> | undefined;
+  readonly executionPlanNodes?: Readonly<Record<string, readonly ExecutionPlanNode[]>> | undefined;
   readonly isConnected: boolean;
   readonly isDaemonDraining: boolean;
   readonly canResolvePermissions: boolean;
   readonly canAcceptFailover: boolean;
   readonly canDismissFailover: boolean;
   readonly canScheduleReminder: boolean;
+  readonly canRunVerification?: boolean | undefined;
   readonly onSelectThread: (threadId: string) => void;
   readonly onSelectArena: (id: string) => void;
   readonly onOpenThreadDiff: (threadId: string) => void;
@@ -46,13 +82,89 @@ export interface InspectorInboxPanelProps {
   readonly onToggleProposals: () => void;
   readonly onResolvePermission: (permissionId: string, decision: PermissionDecision) => void;
   readonly onBatchResolve: (ids: readonly string[], decision: PermissionDecision) => void;
+  readonly onResolveDecision?: ((input: ResolveDecisionFormInput) => void) | undefined;
+  readonly onRunVerification?:
+    | ((threadId: string, baseTarget?: "local" | "remote") => void)
+    | undefined;
   readonly onAcceptFailover: (suggestionId: string, targetEngine?: EngineId) => void;
   readonly onDismissFailover: (suggestionId: string) => void;
   readonly onScheduleReminder: (threadId: string, remindAt: number, note?: string) => void;
   readonly onCancelReminder: (threadId: string) => void;
 }
 
+function decisionRiskBadgeClasses(riskLevel: DecisionRiskLevel): string {
+  switch (riskLevel) {
+    case "critical":
+      return "border-rose-500/50 bg-rose-500/20 text-rose-200";
+    case "high":
+      return "border-amber-500/45 bg-amber-500/20 text-amber-200";
+    case "medium":
+      return "border-sky-500/35 bg-sky-500/15 text-sky-200";
+    case "low":
+      return "border-zinc-700 bg-zinc-800/80 text-zinc-300";
+  }
+}
+
+function isAdoptActionOption(option: DecisionOption): boolean {
+  const action = (option.action ?? option.id).toLowerCase();
+  return (
+    action === "merge" ||
+    action === "merge_local" ||
+    action === "create_pr" ||
+    action === "pr" ||
+    action === "adopt" ||
+    action.startsWith("adopt_") ||
+    action.startsWith("merge_")
+  );
+}
+
 export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
+  const [decisionNotesById, setDecisionNotesById] = createSignal<Record<string, string>>({});
+  const [recordToDocById, setRecordToDocById] = createSignal<Record<string, boolean>>({});
+  const authContext = (): RemoteAuthContext => props.authContext ?? LOCAL_AUTH_CONTEXT;
+  const isSupervisor = () => isRemoteSupervisorContext(authContext());
+  const allRunsList = createMemo(() => Object.values(props.verificationRuns ?? {}));
+  const allVerdictsList = createMemo(() => Object.values(props.reviewVerdicts ?? {}));
+
+  const pendingDecisions = createMemo<readonly Decision[]>(() => {
+    const fromActivity = props.activity.decisions;
+    if (fromActivity && fromActivity.length > 0) {
+      return fromActivity;
+    }
+    const list = (props.decisions ?? []).filter((d) => d.status === "pending");
+    if (list.length <= 1) return list;
+    return [...list].sort((a, b) => a.createdAt - b.createdAt);
+  });
+
+  const resolvedDecisions = createMemo<readonly Decision[]>(() => {
+    const resolved = (props.decisions ?? []).filter((d) => d.status !== "pending");
+    if (resolved.length <= 1) return resolved;
+    return [...resolved]
+      .sort((a, b) => (b.resolvedAt ?? b.createdAt) - (a.resolvedAt ?? a.createdAt))
+      .slice(0, 12);
+  });
+
+  const selectedThreadEvidence = createMemo(() => {
+    const thread = props.selectedThread;
+    if (!thread) return null;
+    const repos = props.repositories ?? [];
+    const repo = resolveThreadRepositoryForEvidence(thread, repos);
+    const spec = repo ? props.verificationSpecs?.[repo.id] : undefined;
+    return deriveThreadEvidenceState({
+      thread,
+      repository: repo,
+      verificationSpec: spec,
+      runs: allRunsList(),
+      verdicts: allVerdictsList(),
+    });
+  });
+
+  const activePlans = createMemo(() =>
+    Object.values(props.executionPlans ?? {})
+      .filter((plan) => plan.status !== "completed" && plan.status !== "cancelled")
+      .sort((a, b) => b.updatedAt - a.updatedAt),
+  );
+
   const pendingPermissions = createMemo<readonly Permission[]>(() => {
     const list = props.activity.permissions;
     if (list.length <= 1) return list;
@@ -144,11 +256,345 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
 
   return (
     <>
-      <Show when={props.activity.attention === 0 && !pendingPermissions().length}>
+      <Show
+        when={
+          props.activity.attention === 0 &&
+          !pendingPermissions().length &&
+          !pendingDecisions().length
+        }
+      >
         <div class="py-7 text-center">
           <h2 class="text-sm font-semibold">Nothing needs your attention</h2>
           <p class="mt-1 text-xs text-zinc-400">Approvals and review requests will appear here.</p>
         </div>
+      </Show>
+
+      {/* 4-Point Static Execution Plan Summary (Goal / Progress / Blockers / Next Decision) */}
+      <Show when={activePlans().length > 0}>
+        <section aria-label="Execution Plans" class="space-y-2">
+          <For each={activePlans()}>
+            {(plan) => {
+              const nodes = () => props.executionPlanNodes?.[plan.id] ?? [];
+              const verifiedCount = () => nodes().filter((n) => n.status === "verified").length;
+              const blockedNodes = () =>
+                nodes().filter((n) => n.status === "blocked" || n.status === "failed");
+              const nextDecision = () =>
+                pendingDecisions().find(
+                  (d) =>
+                    d.sourceRefId === plan.id ||
+                    d.blockingScope.blockedNodeIds.some((nid) =>
+                      nodes().some((n) => n.nodeId === nid),
+                    ),
+                );
+              return (
+                <div
+                  data-plan-summary={plan.id}
+                  class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-1.5 text-xs"
+                >
+                  <div class="flex items-center justify-between gap-2">
+                    <strong class="truncate text-zinc-100">{plan.goal}</strong>
+                    <span class="shrink-0 rounded-full border border-sky-500/35 bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] text-sky-200">
+                      Verified {verifiedCount()} / {nodes().length}
+                    </span>
+                  </div>
+                  <div class="text-[11px] text-zinc-400">
+                    {blockedNodes().length > 0
+                      ? `Blocked: ${blockedNodes()
+                          .map((n) => n.title)
+                          .join(", ")}`
+                      : plan.status === "awaiting_approval"
+                        ? "Awaiting initial plan & permission envelope approval"
+                        : "Autonomous execution active"}
+                  </div>
+                  <Show when={nextDecision()}>
+                    {(d) => (
+                      <div class="text-[11px] text-amber-200">Next decision: {d().question}</div>
+                    )}
+                  </Show>
+                </div>
+              );
+            }}
+          </For>
+        </section>
+      </Show>
+
+      {/* Unified Decision Queue Cards */}
+      <Show when={pendingDecisions().length > 0}>
+        <section aria-label="Decision Queue" class="space-y-2.5">
+          <div class="flex items-center justify-between px-0.5">
+            <h2 class="text-sm font-semibold text-zinc-100">Decision Queue</h2>
+            <span class="text-xs text-amber-200">{pendingDecisions().length} pending</span>
+          </div>
+          <div class="space-y-2.5">
+            <For each={pendingDecisions()}>
+              {(decision) => {
+                const sandboxMode = () =>
+                  resolveDecisionSandboxMode(decision, props.verificationRuns ?? {});
+                const isCriticalUnsandboxed = () =>
+                  sandboxMode() === "human_approved_unsandboxed" ||
+                  (decision.kind === "permission" && decision.riskLevel === "critical");
+                const noteText = () => decisionNotesById()[decision.id] ?? "";
+                const recordToDoc = () => recordToDocById()[decision.id] === true;
+                const authResult = () =>
+                  authorizeDecisionForClient({
+                    authContext: authContext(),
+                    decision,
+                    verificationRuns: props.verificationRuns ?? {},
+                    ...(props.executionPlans !== undefined
+                      ? { executionPlans: props.executionPlans }
+                      : {}),
+                    hasCustomNote: noteText().trim().length > 0,
+                    recordToDecisionsDoc: recordToDoc(),
+                  });
+                const decisionThread = () =>
+                  decision.threadId ? props.threads[decision.threadId] : undefined;
+                const decisionEvidence = () => {
+                  const thread = decisionThread();
+                  if (!thread) return null;
+                  const repo = resolveThreadRepositoryForEvidence(thread, props.repositories ?? []);
+                  const spec = repo ? props.verificationSpecs?.[repo.id] : undefined;
+                  return deriveThreadEvidenceState({
+                    thread,
+                    repository: repo,
+                    verificationSpec: spec,
+                    runs: allRunsList(),
+                    verdicts: allVerdictsList(),
+                  });
+                };
+                const adoptGateBlocked = () => {
+                  if (decision.kind !== "adopt") return false;
+                  const ev = decisionEvidence();
+                  if (ev) return !ev.adoptAllowed;
+                  const runId = decision.evidence?.verificationRunId ?? decision.sourceRefId;
+                  const run = props.verificationRuns?.[runId];
+                  if (run) {
+                    return !(
+                      run.status === "passed" &&
+                      run.adoptable &&
+                      !run.testDelta.upstreamLockedTestsTouched
+                    );
+                  }
+                  return false;
+                };
+
+                return (
+                  <article
+                    data-decision-card={decision.id}
+                    data-decision-kind={decision.kind}
+                    data-decision-trust={decision.trustLevel}
+                    class="rounded-xl border border-zinc-800/90 bg-zinc-900/60 p-3 space-y-2.5"
+                  >
+                    <div class="flex flex-wrap items-center justify-between gap-1.5">
+                      <span class="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-zinc-200">
+                        {decision.kind}
+                      </span>
+                      <div class="flex items-center gap-1.5">
+                        <Show when={decision.trustLevel === "untrusted"}>
+                          <UntrustedBadge title="Untrusted external trigger" />
+                        </Show>
+                        <Show when={decision.riskLevel}>
+                          {(level) => (
+                            <span
+                              class={`rounded-full border px-1.5 py-0.5 font-mono text-[10px] uppercase ${decisionRiskBadgeClasses(
+                                level(),
+                              )}`}
+                            >
+                              {level()}
+                            </span>
+                          )}
+                        </Show>
+                      </div>
+                    </div>
+
+                    <p class="text-[13px] font-semibold leading-snug text-zinc-100">
+                      {decision.question}
+                    </p>
+
+                    <Show when={isCriticalUnsandboxed()}>
+                      <div
+                        role="alert"
+                        data-unsandboxed-warning="true"
+                        class="rounded-lg border border-rose-500/50 bg-rose-950/50 px-2.5 py-2 text-[11px] leading-snug text-rose-100"
+                      >
+                        <strong class="block font-semibold text-rose-200">
+                          Critical: Unsandboxed Execution (human_approved_unsandboxed)
+                        </strong>
+                        OS sandbox is unavailable or bypassed. Approving executes verification
+                        directly on the host without filesystem or network isolation.
+                      </div>
+                    </Show>
+
+                    <div class="rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-2.5 py-1.5 text-[11px] text-zinc-300">
+                      <span>{decision.blockingScope.impactSummary}</span>
+                      <Show when={decision.blockingScope.continuingCount > 0}>
+                        <span class="ml-1.5 font-mono text-[10px] text-emerald-300">
+                          ({decision.blockingScope.continuingCount} continuing)
+                        </span>
+                      </Show>
+                    </div>
+
+                    <Show when={decision.evidence}>
+                      {(ev) => (
+                        <div class="flex flex-wrap items-center gap-2 font-mono text-[10px] text-zinc-400">
+                          <Show when={ev().baseSha}>
+                            <span>base {shortEvidenceHash(ev().baseSha)}</span>
+                          </Show>
+                          <Show when={ev().mergedTreeHash}>
+                            <span>merged {shortEvidenceHash(ev().mergedTreeHash)}</span>
+                          </Show>
+                          <Show
+                            when={ev().filesChanged !== undefined && ev().filesChanged !== null}
+                          >
+                            <span>{ev().filesChanged} files</span>
+                          </Show>
+                          <Show when={ev().summary}>
+                            <span class="text-zinc-300">{ev().summary}</span>
+                          </Show>
+                        </div>
+                      )}
+                    </Show>
+
+                    <Show when={decision.kind === "question" && !isSupervisor()}>
+                      <div class="space-y-1.5">
+                        <input
+                          type="text"
+                          aria-label="Decision response note"
+                          placeholder="Optional note for workers…"
+                          value={noteText()}
+                          disabled={!props.isConnected}
+                          onInput={(ev) =>
+                            setDecisionNotesById((prev) => ({
+                              ...prev,
+                              [decision.id]: ev.currentTarget.value,
+                            }))
+                          }
+                          class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[11.5px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
+                        />
+                        <label class="inline-flex items-center gap-1.5 text-[10.5px] text-zinc-300 select-none">
+                          <input
+                            type="checkbox"
+                            aria-label="Record to SharedContext decisions"
+                            checked={recordToDoc()}
+                            disabled={!props.isConnected}
+                            onChange={(ev) =>
+                              setRecordToDocById((prev) => ({
+                                ...prev,
+                                [decision.id]: ev.currentTarget.checked,
+                              }))
+                            }
+                            class="rounded border-zinc-700 bg-zinc-950 accent-sky-500"
+                          />
+                          <span>Record answer in Shared Context decisions</span>
+                        </label>
+                      </div>
+                    </Show>
+
+                    <Show when={!authResult().allowed}>
+                      <p role="note" class="text-[10.5px] text-amber-300">
+                        {!authResult().allowed ? (authResult() as { reason: string }).reason : ""}
+                      </p>
+                    </Show>
+
+                    <Show when={adoptGateBlocked()}>
+                      <p role="note" class="text-[10.5px] text-amber-300">
+                        {decisionEvidence()?.adoptDisabledReason ??
+                          "Adoption disabled until full fresh verification passes."}
+                      </p>
+                    </Show>
+
+                    <div class="space-y-1.5">
+                      <For each={decision.options}>
+                        {(option) => {
+                          const isRecommended = () => decision.recommendedOptionId === option.id;
+                          const optionDisabled = () =>
+                            !props.isConnected ||
+                            !props.onResolveDecision ||
+                            !authResult().allowed ||
+                            (adoptGateBlocked() && isAdoptActionOption(option));
+                          return (
+                            <button
+                              type="button"
+                              data-decision-option={option.id}
+                              data-decision-recommended={String(isRecommended())}
+                              data-decision-risk={option.riskLevel}
+                              disabled={optionDisabled()}
+                              onClick={() =>
+                                props.onResolveDecision?.({
+                                  decisionId: decision.id,
+                                  optionId: option.id,
+                                  ...(!isSupervisor() && noteText().trim().length > 0
+                                    ? { responseNote: noteText().trim() }
+                                    : {}),
+                                  ...(!isSupervisor() && recordToDoc()
+                                    ? { recordToDecisionsDoc: true }
+                                    : {}),
+                                })
+                              }
+                              class={`flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                                isRecommended()
+                                  ? "border-emerald-500/45 bg-emerald-600/20 text-emerald-100 hover:bg-emerald-600/30"
+                                  : "border-zinc-700/80 bg-zinc-950/70 text-zinc-200 hover:bg-zinc-800"
+                              }`}
+                            >
+                              <div class="min-w-0">
+                                <div class="flex flex-wrap items-center gap-1.5 text-[12px] font-semibold">
+                                  <span>{option.label}</span>
+                                  <Show when={isRecommended()}>
+                                    <span class="rounded bg-emerald-500/25 px-1.5 py-0.5 font-mono text-[9.5px] uppercase text-emerald-200">
+                                      Recommended
+                                    </span>
+                                  </Show>
+                                </div>
+                                <Show when={option.consequenceSummary || option.description}>
+                                  <div class="text-[10.5px] text-zinc-400">
+                                    {option.consequenceSummary ?? option.description}
+                                  </div>
+                                </Show>
+                              </div>
+                              <span
+                                class={`shrink-0 rounded-full border px-1.5 py-0.5 font-mono text-[9.5px] uppercase ${decisionRiskBadgeClasses(
+                                  option.riskLevel,
+                                )}`}
+                              >
+                                {option.riskLevel}
+                              </span>
+                            </button>
+                          );
+                        }}
+                      </For>
+                    </div>
+                  </article>
+                );
+              }}
+            </For>
+          </div>
+        </section>
+      </Show>
+
+      {/* Selected Thread Evidence Summary */}
+      <Show when={selectedThreadEvidence()}>
+        {(ev) => (
+          <EvidenceCard
+            threadId={props.selectedThread?.id}
+            evidence={ev()}
+            isConnected={props.isConnected}
+            canRunVerification={props.canRunVerification}
+            isTurnActive={
+              props.selectedThread?.status === "running" ||
+              props.selectedThread?.status === "queued"
+            }
+            onRunVerification={
+              props.selectedThread && props.onRunVerification
+                ? (baseTarget) => {
+                    const thread = props.selectedThread;
+                    if (thread) {
+                      props.onRunVerification?.(thread.id, baseTarget);
+                    }
+                  }
+                : undefined
+            }
+          />
+        )}
       </Show>
       {/* Keep approvals first, with external requests outside batch approval. */}
       <Show when={pendingPermissions().length > 0}>
@@ -468,11 +914,33 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
         )}
       </Show>
 
-      {/* Recent Resolved Permissions */}
-      <Show when={resolvedPermissions().length > 0}>
+      {/* Recent Resolved Permissions & Decisions */}
+      <Show when={resolvedPermissions().length > 0 || resolvedDecisions().length > 0}>
         <details class="ap-batch space-y-2">
-          <summary>Recent Decisions ({resolvedPermissions().length})</summary>
+          <summary>
+            Recent Decisions ({resolvedPermissions().length + resolvedDecisions().length})
+          </summary>
           <div class="space-y-1.5">
+            <For each={resolvedDecisions()}>
+              {(decision) => (
+                <div
+                  data-resolved-decision={decision.id}
+                  class="rounded-lg border border-zinc-800/70 bg-zinc-900/40 px-2.5 py-2"
+                >
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="truncate text-[11.5px] text-zinc-200">{decision.question}</span>
+                    <span class="shrink-0 rounded-full border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-zinc-300">
+                      {decision.status}
+                    </span>
+                  </div>
+                  <Show when={decision.chosenOptionId}>
+                    <div class="mt-1 truncate font-mono text-[10.5px] text-zinc-400">
+                      chosen: {decision.chosenOptionId}
+                    </div>
+                  </Show>
+                </div>
+              )}
+            </For>
             <For each={resolvedPermissions()}>
               {(perm) => (
                 <div class="rounded-lg border border-zinc-800/70 bg-zinc-900/40 px-2.5 py-2">

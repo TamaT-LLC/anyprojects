@@ -114,11 +114,13 @@ export function isArenaAdoptionDisabled(params: {
     readonly thread?: Pick<Thread, "status"> | undefined;
   };
   readonly isDiffStale: boolean;
+  readonly adoptAllowedByEvidence?: boolean;
 }): boolean {
   const status = params.entry.thread?.status;
   return (
     !params.isConnected ||
     params.isFinalized ||
+    params.adoptAllowedByEvidence === false ||
     params.entry.hasActiveTurn ||
     Boolean(params.entry.diffLoading) ||
     Boolean(params.entry.diffError) ||

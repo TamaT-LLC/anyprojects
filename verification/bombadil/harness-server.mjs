@@ -7,10 +7,24 @@ import { WebSocketServer } from "ws";
 import { ArenaPreviewSession } from "../../apps/server/src/ws/arena-preview.ts";
 import { CHAT_SCOPE, chatTitle, newConversation } from "../../packages/contracts/src/domain.ts";
 import {
+  computeVerificationSpecHash,
+  DEFAULT_TEST_FILE_GLOBS,
+  DEFAULT_VERIFICATION_SURFACE_GLOBS,
+  EMPTY_TEST_DELTA_SUMMARY,
+} from "../../packages/contracts/src/evidence.ts";
+import {
   isHidden,
   isTrashExpired,
   LIBRARY_NAME_MAX_LENGTH,
 } from "../../packages/contracts/src/library.ts";
+import {
+  authorizeDecisionResolution,
+  LOCAL_WS_TOKEN_HEADER,
+  LOCAL_WS_TOKEN_PREFIX,
+  LOCAL_WS_TOKEN_QUERY_PARAM,
+  REMOTE_COMMAND_ACCESS,
+  REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
+} from "../../packages/contracts/src/remote.ts";
 
 // Only the two checked-in sample pages are reachable. No path comes from a WS frame.
 const SAMPLE_DIR = fileURLToPath(new URL("./fixtures/arena/", import.meta.url));
@@ -63,37 +77,68 @@ export const DEFAULT_FIXTURE = {
   seedDeviceId: "device-seed-01",
   seedSupervisorToken: "apd_harnessSupervisorToken0001",
   tailscaleDnsName: "anyprojects-harness.tail1234.ts.net",
+  seedPartialThreadId: "thread-verify-partial",
+  seedFailedThreadId: "thread-verify-failed",
+  seedUnmergeableThreadId: "thread-verify-unmergeable",
+  seedStaleThreadId: "thread-verify-stale",
+  seedNonGitThreadId: "thread-nongit-01",
+  seedDecisionQuestionId: "decision-question-01",
+  seedDecisionAdoptPartialId: "decision-adopt-partial",
 };
 
 const DEVICE_TOKEN_PREFIX_LENGTH = 12;
 const DEFAULT_DEVICE_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const VALID_SUBSCRIPTION_SOURCES = new Set(["github_pr", "github_ci", "slack", "cron"]);
 const VALID_REMOTE_SCOPES = new Set(["supervisor", "full"]);
-/** Mirrors `REMOTE_COMMAND_ACCESS` in packages/contracts/src/remote.ts. */
-const SUPERVISOR_COMMANDS = new Set([
-  "ResolvePermission",
-  "BatchResolvePermissions",
-  "ResumeAutonomousLoop",
-  "RegisterPushSubscription",
-  "UnregisterPushSubscription",
-]);
-const LOCAL_ONLY_COMMANDS = new Set([
-  "IssueDeviceToken",
-  "RevokeDeviceToken",
-  "ConfigureTailscaleServe",
-  "IssueMobilePairingTicket",
-  "ConfigureCompanionTransports",
-]);
 const LOCAL_AUTH_CONTEXT = Object.freeze({ mode: "local", scope: "local" });
+const PROXY_HEADER_NAMES = [
+  "tailscale-user-login",
+  "tailscale-user-name",
+  "tailscale-user-profile-pic",
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-proto",
+  "forwarded",
+  "x-real-ip",
+];
+const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+function hasRemoteProxyHeaders(headers) {
+  if (!headers) return false;
+  if (headers["x-anyprojects-remote"] === "1") return true;
+  return PROXY_HEADER_NAMES.some((name) => {
+    const val = headers[name];
+    return typeof val === "string" && val.length > 0;
+  });
+}
+
+function parseHostHeaderHostname(host) {
+  if (typeof host !== "string" || host.trim().length === 0) return null;
+  const trimmed = host.trim().toLowerCase();
+  if (trimmed.startsWith("[")) {
+    const end = trimmed.indexOf("]");
+    return end === -1 ? trimmed : trimmed.slice(0, end + 1);
+  }
+  const colon = trimmed.lastIndexOf(":");
+  return colon === -1 ? trimmed : trimmed.slice(0, colon);
+}
+
+function timingSafeStringMatch(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
 
 function isCommandAllowedForHarnessAuth(type, authContext) {
   if (!authContext || authContext.mode === "local") {
     return true;
   }
-  if (LOCAL_ONLY_COMMANDS.has(type)) {
-    return false;
-  }
-  return authContext.scope === "full" || SUPERVISOR_COMMANDS.has(type);
+  const access = REMOTE_COMMAND_ACCESS[type];
+  if (access === "supervisor") return true;
+  if (access === "full") return authContext.scope === "full";
+  return false;
 }
 
 function resolveSubscriptionTrustLevel(config) {
@@ -181,6 +226,8 @@ function createInitialState(origin) {
     worktreeSetupScript: null,
     routingPreset: "balanced",
     requireIndependentReview: true,
+    autoRepairEnabled: false,
+    maxRepairAttempts: 2,
     createdAt: now - 60_000,
     updatedAt: now - 60_000,
   };
@@ -706,6 +753,534 @@ function createInitialState(origin) {
     activeWorkerCount: 1,
   };
 
+  const defaultCommands = [
+    {
+      id: "typecheck",
+      label: "pnpm typecheck",
+      executable: "pnpm",
+      args: ["typecheck"],
+      stages: ["contract", "implement"],
+      networkMode: "loopback",
+      timeoutMs: 120_000,
+    },
+    {
+      id: "test",
+      label: "pnpm test",
+      executable: "pnpm",
+      args: ["test"],
+      stages: ["implement"],
+      networkMode: "loopback",
+      timeoutMs: 120_000,
+    },
+  ];
+  const defaultSurfaceGlobs = [...DEFAULT_VERIFICATION_SURFACE_GLOBS];
+  const defaultTestGlobs = [...DEFAULT_TEST_FILE_GLOBS];
+  const defaultSpecHash = computeVerificationSpecHash({
+    commands: defaultCommands,
+    surfaceGlobs: defaultSurfaceGlobs,
+    testGlobs: defaultTestGlobs,
+  });
+
+  const verificationSpecs = {
+    [DEFAULT_FIXTURE.repoId]: {
+      repoId: DEFAULT_FIXTURE.repoId,
+      projectId: DEFAULT_FIXTURE.projectId,
+      commands: defaultCommands,
+      surfaceGlobs: defaultSurfaceGlobs,
+      testGlobs: defaultTestGlobs,
+      specHash: defaultSpecHash,
+      updatedAt: now - 58_000,
+    },
+  };
+
+  const partialThread = {
+    id: DEFAULT_FIXTURE.seedPartialThreadId,
+    projectId: DEFAULT_FIXTURE.projectId,
+    role: "worker",
+    repoId: DEFAULT_FIXTURE.repoId,
+    origin: "spawned",
+    arenaGroupId: null,
+    parentThreadId: DEFAULT_FIXTURE.coordinatorThreadId,
+    forkFromSeq: null,
+    title: "Worker — Contract Partial",
+    preferredEngine: "claude",
+    preferredModel: null,
+    preferredEffort: null,
+    status: "idle",
+    remindAt: null,
+    finishSummary: "Added contract interfaces and test stubs.",
+    finishNextSteps: "Implement remaining runtime handlers.",
+    latestCheckpointSummary: "Contract stage checkpoint",
+    latestCheckpointRef: "refs/anyprojects/checkpoints/thread-verify-partial/end",
+    conflictThreadIds: [],
+    revision: 1,
+    createdAt: now - 36_000,
+    updatedAt: now - 31_000,
+  };
+
+  const failedThread = {
+    id: DEFAULT_FIXTURE.seedFailedThreadId,
+    projectId: DEFAULT_FIXTURE.projectId,
+    role: "worker",
+    repoId: DEFAULT_FIXTURE.repoId,
+    origin: "spawned",
+    arenaGroupId: null,
+    parentThreadId: DEFAULT_FIXTURE.coordinatorThreadId,
+    forkFromSeq: null,
+    title: "Worker — Verification Failed",
+    preferredEngine: "codex",
+    preferredModel: null,
+    preferredEffort: null,
+    status: "blocked",
+    remindAt: null,
+    finishSummary: "Updated auth guard.",
+    finishNextSteps: null,
+    latestCheckpointSummary: "Auth patch checkpoint",
+    latestCheckpointRef: "refs/anyprojects/checkpoints/thread-verify-failed/end",
+    conflictThreadIds: [],
+    revision: 1,
+    createdAt: now - 34_000,
+    updatedAt: now - 28_000,
+  };
+
+  const unmergeableThread = {
+    id: DEFAULT_FIXTURE.seedUnmergeableThreadId,
+    projectId: DEFAULT_FIXTURE.projectId,
+    role: "worker",
+    repoId: DEFAULT_FIXTURE.repoId,
+    origin: "spawned",
+    arenaGroupId: null,
+    parentThreadId: DEFAULT_FIXTURE.coordinatorThreadId,
+    forkFromSeq: null,
+    title: "Worker — Merge Conflict",
+    preferredEngine: "codex",
+    preferredModel: null,
+    preferredEffort: null,
+    status: "blocked",
+    remindAt: null,
+    finishSummary: "Edited shared auth module.",
+    finishNextSteps: null,
+    latestCheckpointSummary: "Conflicting checkpoint",
+    latestCheckpointRef: "refs/anyprojects/checkpoints/thread-verify-unmergeable/end",
+    conflictThreadIds: [],
+    revision: 1,
+    createdAt: now - 33_000,
+    updatedAt: now - 27_000,
+  };
+
+  const staleThread = {
+    id: DEFAULT_FIXTURE.seedStaleThreadId,
+    projectId: DEFAULT_FIXTURE.projectId,
+    role: "worker",
+    repoId: DEFAULT_FIXTURE.repoId,
+    origin: "spawned",
+    arenaGroupId: null,
+    parentThreadId: DEFAULT_FIXTURE.coordinatorThreadId,
+    forkFromSeq: null,
+    title: "Worker — Stale Evidence",
+    preferredEngine: "antigravity",
+    preferredModel: null,
+    preferredEffort: null,
+    status: "idle",
+    remindAt: null,
+    finishSummary: "Refactored store helpers.",
+    finishNextSteps: null,
+    latestCheckpointSummary: "Post-verification edit",
+    latestCheckpointRef: "refs/anyprojects/checkpoints/thread-verify-stale/end-2",
+    conflictThreadIds: [],
+    revision: 2,
+    createdAt: now - 31_000,
+    updatedAt: now - 26_000,
+  };
+
+  const nonGitThread = {
+    id: DEFAULT_FIXTURE.seedNonGitThreadId,
+    projectId: DEFAULT_FIXTURE.projectId,
+    role: "worker",
+    repoId: null,
+    requiresWorktree: false,
+    origin: "spawned",
+    arenaGroupId: null,
+    parentThreadId: DEFAULT_FIXTURE.coordinatorThreadId,
+    forkFromSeq: null,
+    title: "Worker — Non-Git Notes",
+    preferredEngine: "claude",
+    preferredModel: null,
+    preferredEffort: null,
+    status: "idle",
+    remindAt: null,
+    finishSummary: "Drafted workspace notes.",
+    finishNextSteps: null,
+    latestCheckpointSummary: null,
+    latestCheckpointRef: null,
+    conflictThreadIds: [],
+    revision: 1,
+    createdAt: now - 30_000,
+    updatedAt: now - 25_000,
+  };
+
+  const verificationRuns = {
+    "vrun-worker-01": {
+      id: "vrun-worker-01",
+      projectId: DEFAULT_FIXTURE.projectId,
+      repoId: DEFAULT_FIXTURE.repoId,
+      threadId: DEFAULT_FIXTURE.workerThreadId,
+      turnId: null,
+      checkpointRef: workerThread.latestCheckpointRef,
+      baseRef: "refs/heads/main",
+      baseTarget: "local",
+      baseSha: "a1b2c3d4e5f67890",
+      headTreeHash: "head-worker-01-aabbccdd",
+      mergedTreeHash: "merged-worker-01-11223344",
+      verifiedCommitSha: "verified-worker-01-55667788",
+      specHash: defaultSpecHash,
+      requestedScope: "full_adoptable",
+      adoptable: true,
+      executedCommandIds: ["typecheck", "test"],
+      status: "passed",
+      failureKind: null,
+      exitCode: 0,
+      failedCommandId: null,
+      errorKind: null,
+      logBlobSha256: null,
+      logDigest: "digest-worker-01",
+      testDelta: EMPTY_TEST_DELTA_SUMMARY,
+      conflictingFiles: [],
+      sandboxMode: "os_sandbox",
+      envFingerprint: "darwin-arm64",
+      startedAt: now - 29_000,
+      endedAt: now - 28_000,
+    },
+    "vrun-arena-claude": {
+      id: "vrun-arena-claude",
+      projectId: DEFAULT_FIXTURE.projectId,
+      repoId: DEFAULT_FIXTURE.repoId,
+      threadId: DEFAULT_FIXTURE.seedArenaClaudeId,
+      turnId: `turn-${DEFAULT_FIXTURE.seedArenaClaudeId}`,
+      checkpointRef: arenaClaudeThread.latestCheckpointRef,
+      baseRef: "refs/heads/main",
+      baseTarget: "local",
+      baseSha: "a1b2c3d4e5f67890",
+      headTreeHash: "head-arena-claude-01",
+      mergedTreeHash: "merged-arena-claude-01",
+      verifiedCommitSha: "verified-arena-claude-01",
+      specHash: defaultSpecHash,
+      requestedScope: "full_adoptable",
+      adoptable: true,
+      executedCommandIds: ["typecheck", "test"],
+      status: "passed",
+      failureKind: null,
+      exitCode: 0,
+      failedCommandId: null,
+      errorKind: null,
+      logBlobSha256: null,
+      logDigest: "digest-arena-claude",
+      testDelta: EMPTY_TEST_DELTA_SUMMARY,
+      conflictingFiles: [],
+      sandboxMode: "os_sandbox",
+      envFingerprint: "darwin-arm64",
+      startedAt: now - 29_000,
+      endedAt: now - 28_500,
+    },
+    "vrun-arena-codex": {
+      id: "vrun-arena-codex",
+      projectId: DEFAULT_FIXTURE.projectId,
+      repoId: DEFAULT_FIXTURE.repoId,
+      threadId: DEFAULT_FIXTURE.seedArenaCodexId,
+      turnId: `turn-${DEFAULT_FIXTURE.seedArenaCodexId}`,
+      checkpointRef: arenaCodexThread.latestCheckpointRef,
+      baseRef: "refs/heads/main",
+      baseTarget: "local",
+      baseSha: "a1b2c3d4e5f67890",
+      headTreeHash: "head-arena-codex-01",
+      mergedTreeHash: "merged-arena-codex-01",
+      verifiedCommitSha: "verified-arena-codex-01",
+      specHash: defaultSpecHash,
+      requestedScope: "full_adoptable",
+      adoptable: true,
+      executedCommandIds: ["typecheck", "test"],
+      status: "passed",
+      failureKind: null,
+      exitCode: 0,
+      failedCommandId: null,
+      errorKind: null,
+      logBlobSha256: null,
+      logDigest: "digest-arena-codex",
+      testDelta: EMPTY_TEST_DELTA_SUMMARY,
+      conflictingFiles: [],
+      sandboxMode: "os_sandbox",
+      envFingerprint: "darwin-arm64",
+      startedAt: now - 28_500,
+      endedAt: now - 28_000,
+    },
+    "vrun-partial-01": {
+      id: "vrun-partial-01",
+      projectId: DEFAULT_FIXTURE.projectId,
+      repoId: DEFAULT_FIXTURE.repoId,
+      threadId: DEFAULT_FIXTURE.seedPartialThreadId,
+      turnId: null,
+      checkpointRef: partialThread.latestCheckpointRef,
+      baseRef: "refs/heads/main",
+      baseTarget: "local",
+      baseSha: "a1b2c3d4e5f67890",
+      headTreeHash: "head-partial-01",
+      mergedTreeHash: "merged-partial-01",
+      verifiedCommitSha: "verified-partial-01",
+      specHash: defaultSpecHash,
+      requestedScope: "contract_partial",
+      adoptable: false,
+      executedCommandIds: ["typecheck"],
+      status: "passed",
+      failureKind: null,
+      exitCode: 0,
+      failedCommandId: null,
+      errorKind: null,
+      logBlobSha256: null,
+      logDigest: "digest-partial-01",
+      testDelta: EMPTY_TEST_DELTA_SUMMARY,
+      conflictingFiles: [],
+      sandboxMode: "os_sandbox",
+      envFingerprint: "darwin-arm64",
+      startedAt: now - 27_000,
+      endedAt: now - 26_500,
+    },
+    "vrun-failed-01": {
+      id: "vrun-failed-01",
+      projectId: DEFAULT_FIXTURE.projectId,
+      repoId: DEFAULT_FIXTURE.repoId,
+      threadId: DEFAULT_FIXTURE.seedFailedThreadId,
+      turnId: null,
+      checkpointRef: failedThread.latestCheckpointRef,
+      baseRef: "refs/heads/main",
+      baseTarget: "local",
+      baseSha: "a1b2c3d4e5f67890",
+      headTreeHash: "head-failed-01",
+      mergedTreeHash: "merged-failed-01",
+      verifiedCommitSha: null,
+      specHash: defaultSpecHash,
+      requestedScope: "full_adoptable",
+      adoptable: false,
+      executedCommandIds: ["typecheck", "test"],
+      status: "failed",
+      failureKind: "command_exit",
+      exitCode: 1,
+      failedCommandId: "test",
+      errorKind: null,
+      logBlobSha256: null,
+      logDigest: "digest-failed-01",
+      testDelta: {
+        verificationSurfaceTouched: true,
+        touchedSurfacePaths: ["package.json"],
+        upstreamLockedTestsTouched: false,
+        testFilesAdded: 0,
+        testFilesModified: 1,
+        testFilesDeleted: 1,
+        skipMarkersAdded: 1,
+        skipMarkersRemoved: 0,
+      },
+      conflictingFiles: [],
+      sandboxMode: "os_sandbox",
+      envFingerprint: "darwin-arm64",
+      startedAt: now - 26_000,
+      endedAt: now - 25_500,
+    },
+    "vrun-unmergeable-01": {
+      id: "vrun-unmergeable-01",
+      projectId: DEFAULT_FIXTURE.projectId,
+      repoId: DEFAULT_FIXTURE.repoId,
+      threadId: DEFAULT_FIXTURE.seedUnmergeableThreadId,
+      turnId: null,
+      checkpointRef: unmergeableThread.latestCheckpointRef,
+      baseRef: "refs/heads/main",
+      baseTarget: "local",
+      baseSha: "a1b2c3d4e5f67890",
+      headTreeHash: "head-unmergeable-01",
+      mergedTreeHash: null,
+      verifiedCommitSha: null,
+      specHash: defaultSpecHash,
+      requestedScope: "full_adoptable",
+      adoptable: false,
+      executedCommandIds: [],
+      status: "unmergeable",
+      failureKind: null,
+      exitCode: null,
+      failedCommandId: null,
+      errorKind: null,
+      logBlobSha256: null,
+      logDigest: null,
+      testDelta: EMPTY_TEST_DELTA_SUMMARY,
+      conflictingFiles: ["src/auth.ts"],
+      sandboxMode: null,
+      envFingerprint: null,
+      startedAt: now - 25_000,
+      endedAt: now - 24_500,
+    },
+    "vrun-stale-01": {
+      id: "vrun-stale-01",
+      projectId: DEFAULT_FIXTURE.projectId,
+      repoId: DEFAULT_FIXTURE.repoId,
+      threadId: DEFAULT_FIXTURE.seedStaleThreadId,
+      turnId: null,
+      checkpointRef: "refs/anyprojects/checkpoints/thread-verify-stale/end-1",
+      baseRef: "refs/heads/main",
+      baseTarget: "local",
+      baseSha: "a1b2c3d4e5f67890",
+      headTreeHash: "head-stale-01",
+      mergedTreeHash: "merged-stale-01",
+      verifiedCommitSha: "verified-stale-01",
+      specHash: defaultSpecHash,
+      requestedScope: "full_adoptable",
+      adoptable: false,
+      executedCommandIds: ["typecheck", "test"],
+      status: "failed",
+      failureKind: "command_exit",
+      exitCode: 1,
+      failedCommandId: "test",
+      errorKind: null,
+      logBlobSha256: null,
+      logDigest: "digest-stale-01",
+      testDelta: EMPTY_TEST_DELTA_SUMMARY,
+      conflictingFiles: [],
+      sandboxMode: "os_sandbox",
+      envFingerprint: "darwin-arm64",
+      startedAt: now - 24_000,
+      endedAt: now - 23_500,
+    },
+    "vrun-stale-02": {
+      id: "vrun-stale-02",
+      projectId: DEFAULT_FIXTURE.projectId,
+      repoId: DEFAULT_FIXTURE.repoId,
+      threadId: DEFAULT_FIXTURE.seedStaleThreadId,
+      turnId: null,
+      checkpointRef: "refs/anyprojects/checkpoints/thread-verify-stale/end-1",
+      baseRef: "refs/heads/main",
+      baseTarget: "local",
+      baseSha: "a1b2c3d4e5f67890",
+      headTreeHash: "head-stale-01",
+      mergedTreeHash: "merged-stale-01",
+      verifiedCommitSha: "verified-stale-01",
+      specHash: defaultSpecHash,
+      requestedScope: "full_adoptable",
+      adoptable: true,
+      executedCommandIds: ["typecheck", "test"],
+      status: "passed",
+      failureKind: null,
+      exitCode: 0,
+      failedCommandId: null,
+      errorKind: null,
+      logBlobSha256: null,
+      logDigest: "digest-stale-02",
+      testDelta: EMPTY_TEST_DELTA_SUMMARY,
+      conflictingFiles: [],
+      sandboxMode: "os_sandbox",
+      envFingerprint: "darwin-arm64",
+      startedAt: now - 23_000,
+      endedAt: now - 22_500,
+    },
+  };
+
+  const reviewVerdicts = {
+    "verdict-worker-01": {
+      id: "verdict-worker-01",
+      projectId: DEFAULT_FIXTURE.projectId,
+      repoId: DEFAULT_FIXTURE.repoId,
+      reviewerThreadId: DEFAULT_FIXTURE.coordinatorThreadId,
+      targetThreadId: DEFAULT_FIXTURE.workerThreadId,
+      targetTreeHash: "merged-worker-01-11223344",
+      verdict: "approve",
+      independence: "independent",
+      reviewerFamily: "anthropic",
+      summary: "Token validation logic and unit tests look solid.",
+      findings: [],
+      createdAt: now - 22_000,
+    },
+  };
+
+  const decisions = {
+    [DEFAULT_FIXTURE.seedDecisionQuestionId]: {
+      id: DEFAULT_FIXTURE.seedDecisionQuestionId,
+      projectId: DEFAULT_FIXTURE.projectId,
+      threadId: DEFAULT_FIXTURE.workerThreadId,
+      kind: "question",
+      status: "pending",
+      trustLevel: "trusted",
+      sourceRefId: DEFAULT_FIXTURE.workerThreadId,
+      riskLevel: "low",
+      question: "Retry verification once on transient loopback socket reset?",
+      options: [
+        {
+          id: "opt-no",
+          label: "Keep strict single attempt",
+          consequenceSummary: "Fails fast without retrying.",
+          riskLevel: "low",
+        },
+        {
+          id: "opt-yes",
+          label: "Allow 1 retry on ECONNRESET",
+          consequenceSummary: "Retries transient local socket reset once.",
+          riskLevel: "medium",
+        },
+      ],
+      recommendedOptionId: "opt-no",
+      evidence: null,
+      blockingScope: {
+        blockedThreadIds: [DEFAULT_FIXTURE.workerThreadId],
+        blockedNodeIds: [],
+        continuingCount: 1,
+        impactSummary: "Blocks 1 worker; 1 other thread continues.",
+      },
+      defaultOnIdle: "hold_blocked_continue_others",
+      chosenOptionId: null,
+      responseNote: null,
+      createdAt: now - 21_000,
+      resolvedAt: null,
+    },
+    [DEFAULT_FIXTURE.seedDecisionAdoptPartialId]: {
+      id: DEFAULT_FIXTURE.seedDecisionAdoptPartialId,
+      projectId: DEFAULT_FIXTURE.projectId,
+      threadId: DEFAULT_FIXTURE.seedPartialThreadId,
+      kind: "adopt",
+      status: "pending",
+      trustLevel: "trusted",
+      sourceRefId: "vrun-partial-01",
+      riskLevel: "medium",
+      question: "Contract verification passed; full verification required before PR.",
+      options: [
+        {
+          id: "create_pr",
+          label: "Create PR",
+          consequenceSummary: "Requires full adoptable verification.",
+          riskLevel: "low",
+          action: "create_pr",
+        },
+        {
+          id: "discard",
+          label: "Discard",
+          consequenceSummary: "Discard contract partial branch.",
+          riskLevel: "medium",
+          action: "discard",
+        },
+      ],
+      recommendedOptionId: null,
+      evidence: {
+        verificationRunId: "vrun-partial-01",
+        baseSha: "a1b2c3d4e5f67890",
+        mergedTreeHash: "merged-partial-01",
+      },
+      blockingScope: {
+        blockedThreadIds: [DEFAULT_FIXTURE.seedPartialThreadId],
+        blockedNodeIds: [],
+        continuingCount: 2,
+        impactSummary: "Blocks 1 worker; 2 other threads continue.",
+      },
+      defaultOnIdle: "hold_blocked_continue_others",
+      chosenOptionId: null,
+      responseNote: null,
+      createdAt: now - 20_500,
+      resolvedAt: null,
+    },
+  };
+
   return {
     epoch: DEFAULT_FIXTURE.epoch,
     seq: 1,
@@ -726,6 +1301,11 @@ function createInitialState(origin) {
       [arenaClaudeThread.id]: arenaClaudeThread,
       [arenaCodexThread.id]: arenaCodexThread,
       [remindedWorkerThread.id]: remindedWorkerThread,
+      [partialThread.id]: partialThread,
+      [failedThread.id]: failedThread,
+      [unmergeableThread.id]: unmergeableThread,
+      [staleThread.id]: staleThread,
+      [nonGitThread.id]: nonGitThread,
     },
     turns: Object.fromEntries(
       [seedTurn, completedArenaTurn(arenaClaudeThread), completedArenaTurn(arenaCodexThread)].map(
@@ -742,6 +1322,11 @@ function createInitialState(origin) {
       [arenaClaudeThread.id]: [],
       [arenaCodexThread.id]: [],
       [remindedWorkerThread.id]: [],
+      [partialThread.id]: [],
+      [failedThread.id]: [],
+      [unmergeableThread.id]: [],
+      [staleThread.id]: [],
+      [nonGitThread.id]: [],
     },
     items: {
       [welcomeMessage.id]: welcomeMessage,
@@ -749,6 +1334,38 @@ function createInitialState(origin) {
     },
     worktrees: {
       [DEFAULT_FIXTURE.workerThreadId]: workerWorktree,
+      [partialThread.id]: {
+        threadId: partialThread.id,
+        repoId: DEFAULT_FIXTURE.repoId,
+        worktreePath: `${DEFAULT_FIXTURE.repoPath}/.worktrees/verify-partial`,
+        branchName: "ap/verify-partial",
+        baseBranch: "main",
+        baseCommit: "a1b2c3d4e5f67890",
+      },
+      [failedThread.id]: {
+        threadId: failedThread.id,
+        repoId: DEFAULT_FIXTURE.repoId,
+        worktreePath: `${DEFAULT_FIXTURE.repoPath}/.worktrees/verify-failed`,
+        branchName: "ap/verify-failed",
+        baseBranch: "main",
+        baseCommit: "a1b2c3d4e5f67890",
+      },
+      [unmergeableThread.id]: {
+        threadId: unmergeableThread.id,
+        repoId: DEFAULT_FIXTURE.repoId,
+        worktreePath: `${DEFAULT_FIXTURE.repoPath}/.worktrees/verify-unmergeable`,
+        branchName: "ap/verify-unmergeable",
+        baseBranch: "main",
+        baseCommit: "a1b2c3d4e5f67890",
+      },
+      [staleThread.id]: {
+        threadId: staleThread.id,
+        repoId: DEFAULT_FIXTURE.repoId,
+        worktreePath: `${DEFAULT_FIXTURE.repoPath}/.worktrees/verify-stale`,
+        branchName: "ap/verify-stale",
+        baseBranch: "main",
+        baseCommit: "a1b2c3d4e5f67890",
+      },
       [DEFAULT_FIXTURE.seedArenaClaudeId]: {
         threadId: DEFAULT_FIXTURE.seedArenaClaudeId,
         repoId: DEFAULT_FIXTURE.repoId,
@@ -786,6 +1403,12 @@ function createInitialState(origin) {
     autonomousPaused: false,
     autonomousTurnsSinceUser: 1,
     safeMode: { active: false },
+    verificationSpecs,
+    verificationRuns,
+    reviewVerdicts,
+    decisions,
+    executionPlans: {},
+    executionPlanNodes: {},
   };
 }
 
@@ -809,10 +1432,18 @@ function resolveSafeFilePath(distRoot, pathname) {
   return resolved;
 }
 
-function serveStaticFile(res, method, filePath) {
+function serveStaticFile(res, method, filePath, injectedLocalWsToken = null) {
   const ext = path.extname(filePath).toLowerCase();
   const contentType = MIME_TYPES[ext] ?? "application/octet-stream";
-  const content = fs.readFileSync(filePath);
+  let content = fs.readFileSync(filePath);
+  if (ext === ".html" && injectedLocalWsToken) {
+    const html = content.toString("utf8");
+    const scriptTag = `<script>window.__ANYPROJECTS_DEV_LOCAL_TOKEN__=${JSON.stringify(injectedLocalWsToken)};</script>`;
+    const injected = html.includes("</head>")
+      ? html.replace("</head>", `${scriptTag}</head>`)
+      : `${scriptTag}${html}`;
+    content = Buffer.from(injected, "utf8");
+  }
   res.writeHead(200, {
     "cache-control": ext === ".html" ? "no-store" : "public, max-age=300",
     "content-length": content.length,
@@ -897,7 +1528,16 @@ export async function startHarnessServer(options = {}) {
     drains_forced: 0,
     remote_auth_rejections: 0,
     remote_scope_rejections: 0,
+    verification_specs_updated: 0,
+    verifications_run: 0,
+    decisions_resolved: 0,
   };
+
+  const localWsToken =
+    typeof options.localWsToken === "string" &&
+    options.localWsToken.startsWith(LOCAL_WS_TOKEN_PREFIX)
+      ? options.localWsToken
+      : `${LOCAL_WS_TOKEN_PREFIX}${crypto.randomBytes(24).toString("base64url")}`;
 
   let idCounter = 100;
   function nextId(prefix) {
@@ -907,7 +1547,8 @@ export async function startHarnessServer(options = {}) {
   }
 
   let origin = `http://${host}:${port}`;
-  let wsUrl = `ws://${host}:${port}/ws`;
+  let baseWsUrl = `ws://${host}:${port}/ws`;
+  let wsUrl = `${baseWsUrl}?${LOCAL_WS_TOKEN_QUERY_PARAM}=${encodeURIComponent(localWsToken)}`;
   let state = createInitialState(origin);
 
   const subscribedClients = new Set();
@@ -1168,6 +1809,29 @@ export async function startHarnessServer(options = {}) {
         autonomousTurnsSinceUser: state.autonomousTurnsSinceUser,
         safeMode: state.safeMode,
         subscriptions: projectSubscriptions,
+        verificationSpecs: scoped(
+          state.verificationSpecs,
+          (spec) => spec.projectId === targetProjectId,
+        ),
+        verificationRuns: scoped(
+          state.verificationRuns,
+          (run) => run.projectId === targetProjectId,
+        ),
+        reviewVerdicts: scoped(
+          state.reviewVerdicts,
+          (verdict) => verdict.projectId === targetProjectId,
+        ),
+        decisions: scoped(
+          state.decisions,
+          (decision) =>
+            decision.projectId === targetProjectId ||
+            (targetProjectId === CHAT_SCOPE && decision.projectId === null),
+        ),
+        executionPlans: scoped(state.executionPlans, (plan) => plan.projectId === targetProjectId),
+        executionPlanNodes: scoped(
+          state.executionPlanNodes,
+          (_, planId) => state.executionPlans[planId]?.projectId === targetProjectId,
+        ),
         ...(authContext.mode === "local" ? { pairedDevices: state.pairedDevices } : {}),
         tailscaleStatus: state.tailscaleStatus,
         ...(authContext.mode === "local" ? { companionStatus: state.companionStatus } : {}),
@@ -1314,6 +1978,16 @@ export async function startHarnessServer(options = {}) {
       case "subscription.removed":
       case "autonomous.changed":
         return projectId;
+      case "verificationSpec.upserted":
+        return op.spec.projectId;
+      case "verificationRun.upserted":
+        return op.run.projectId;
+      case "reviewVerdict.recorded":
+        return op.verdict.projectId;
+      case "decision.upserted":
+        return op.decision.projectId ?? CHAT_SCOPE;
+      case "plan.upserted":
+        return op.plan.projectId;
       default:
         throw new Error(`Unscoped operation: ${op.op}`);
     }
@@ -1431,6 +2105,51 @@ export async function startHarnessServer(options = {}) {
     return projectRepositories(projectId).find((repo) =>
       repoId === undefined ? repo.isPrimary : repo.id === repoId,
     );
+  }
+
+  function latestVerificationRunForThread(threadId, repoId) {
+    let latest = null;
+    for (const run of Object.values(state.verificationRuns)) {
+      if (run.threadId !== threadId || run.repoId !== repoId) continue;
+      if (
+        !latest ||
+        run.startedAt > latest.startedAt ||
+        (run.startedAt === latest.startedAt && (run.endedAt ?? 0) > (latest.endedAt ?? 0))
+      ) {
+        latest = run;
+      }
+    }
+    return latest;
+  }
+
+  function checkAdoptionEvidenceGate(thread, repo) {
+    if (!thread || thread.role === "chat" || thread.repoId === null || !repo) {
+      return { ok: false, message: "Non-Git workspaces are unverifiable and cannot be adopted." };
+    }
+    const spec = state.verificationSpecs[repo.id];
+    if (!spec || spec.commands.length === 0) {
+      return { ok: true };
+    }
+    const run = latestVerificationRunForThread(thread.id, repo.id);
+    if (!run) {
+      return { ok: false, message: "Verification has not been recorded for this thread." };
+    }
+    if (run.status !== "passed" || !run.adoptable || run.requestedScope !== "full_adoptable") {
+      return {
+        ok: false,
+        message: `Evidence status '${run.status}' (scope '${run.requestedScope}') is not adoptable.`,
+      };
+    }
+    if (run.specHash !== spec.specHash) {
+      return { ok: false, message: "Verification evidence is stale (specHash mismatch)." };
+    }
+    if (thread.latestCheckpointRef && run.checkpointRef !== thread.latestCheckpointRef) {
+      return { ok: false, message: "Verification evidence is stale (checkpoint mismatch)." };
+    }
+    if (run.testDelta?.upstreamLockedTestsTouched) {
+      return { ok: false, message: "Upstream locked tests were modified." };
+    }
+    return { ok: true };
   }
 
   function refreshWorkspace(ws, commandId) {
@@ -2321,6 +3040,16 @@ export async function startHarnessServer(options = {}) {
         }
         const target = workerRepository(thread.projectId, thread.repoId);
         if (!target) return rejectRepository();
+        const gate = checkAdoptionEvidenceGate(thread, target);
+        if (!gate.ok) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "EVIDENCE_GATE_BLOCKED",
+            message: gate.message,
+          });
+          return;
+        }
         counters.prs_created += 1;
         const prNumber = counters.prs_created;
         const worktree = state.worktrees[thread.id];
@@ -3032,6 +3761,20 @@ export async function startHarnessServer(options = {}) {
           });
           return;
         }
+        const winnerThread = state.threads[payload.winnerThreadId];
+        const winnerRepo = winnerThread
+          ? workerRepository(winnerThread.projectId, winnerThread.repoId)
+          : undefined;
+        const arenaGate = checkAdoptionEvidenceGate(winnerThread, winnerRepo);
+        if (!arenaGate.ok) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "EVIDENCE_GATE_BLOCKED",
+            message: arenaGate.message,
+          });
+          return;
+        }
         const updatedArena = {
           ...arena,
           status: "adopted",
@@ -3108,6 +3851,20 @@ export async function startHarnessServer(options = {}) {
             commandId,
             code: "INVALID_STATE",
             message: "Cannot adopt Arena winner while its turn is still active.",
+          });
+          return;
+        }
+        const winnerThread = state.threads[payload.winnerThreadId];
+        const winnerRepo = winnerThread
+          ? workerRepository(winnerThread.projectId, winnerThread.repoId)
+          : undefined;
+        const arenaGate = checkAdoptionEvidenceGate(winnerThread, winnerRepo);
+        if (!arenaGate.ok) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "EVIDENCE_GATE_BLOCKED",
+            message: arenaGate.message,
           });
           return;
         }
@@ -3416,6 +4173,14 @@ export async function startHarnessServer(options = {}) {
             : {}),
           ...(typeof payload.requireIndependentReview === "boolean"
             ? { requireIndependentReview: payload.requireIndependentReview }
+            : {}),
+          ...(typeof payload.autoRepairEnabled === "boolean"
+            ? { autoRepairEnabled: payload.autoRepairEnabled }
+            : {}),
+          ...(payload.maxRepairAttempts === 1 ||
+          payload.maxRepairAttempts === 2 ||
+          payload.maxRepairAttempts === 3
+            ? { maxRepairAttempts: payload.maxRepairAttempts }
             : {}),
           updatedAt: now,
         };
@@ -3941,6 +4706,235 @@ export async function startHarnessServer(options = {}) {
         return;
       }
 
+      case "UpdateRepositoryVerificationSpec": {
+        const project = state.projects[payload.projectId];
+        if (!project) {
+          return rejectRepository("Unknown projectId for UpdateRepositoryVerificationSpec.");
+        }
+        const repo = workerRepository(project.id, payload.repoId);
+        if (!repo) {
+          return rejectRepository("Repository not found in project.");
+        }
+        const commands = Array.isArray(payload.commands) ? payload.commands : [];
+        const surfaceGlobs = Array.isArray(payload.surfaceGlobs)
+          ? payload.surfaceGlobs
+          : [...DEFAULT_VERIFICATION_SURFACE_GLOBS];
+        const testGlobs = Array.isArray(payload.testGlobs)
+          ? payload.testGlobs
+          : [...DEFAULT_TEST_FILE_GLOBS];
+        const specHash = computeVerificationSpecHash({
+          commands,
+          surfaceGlobs,
+          testGlobs,
+        });
+        const spec = {
+          repoId: repo.id,
+          projectId: project.id,
+          commands,
+          surfaceGlobs,
+          testGlobs,
+          specHash,
+          updatedAt: now,
+        };
+        state.verificationSpecs[repo.id] = spec;
+        counters.verification_specs_updated += 1;
+        const seq = broadcastDelta([{ op: "verificationSpec.upserted", spec }], project.id);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
+      case "RunVerification": {
+        const thread = state.threads[payload.threadId];
+        if (!thread || thread.projectId !== payload.projectId) {
+          return rejectRepository("Unknown threadId for RunVerification.", "NOT_FOUND");
+        }
+        const repo = workerRepository(thread.projectId, payload.repoId ?? thread.repoId);
+        if (!repo) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "UNVERIFIABLE_WORKSPACE",
+            message: "Non-Git workspaces cannot run verification.",
+          });
+          return;
+        }
+        const spec = state.verificationSpecs[repo.id];
+        if (!spec || spec.commands.length === 0) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "VERIFICATION_UNCONFIGURED",
+            message: "No verification commands configured for this repository.",
+          });
+          return;
+        }
+        const runId = nextId("vrun");
+        const checkpointRef =
+          thread.latestCheckpointRef ?? `refs/anyprojects/checkpoints/${thread.id}/manual-${runId}`;
+        const runningRun = {
+          id: runId,
+          projectId: thread.projectId,
+          repoId: repo.id,
+          threadId: thread.id,
+          turnId: null,
+          checkpointRef,
+          baseRef: payload.baseTarget === "remote" ? "refs/remotes/origin/main" : "refs/heads/main",
+          baseTarget: payload.baseTarget ?? "local",
+          baseSha: "a1b2c3d4e5f67890",
+          headTreeHash: `head-${thread.id.slice(-6)}-${runId.slice(-4)}`,
+          mergedTreeHash: null,
+          verifiedCommitSha: null,
+          specHash: spec.specHash,
+          requestedScope: "full_adoptable",
+          adoptable: false,
+          executedCommandIds: [],
+          status: "running",
+          failureKind: null,
+          exitCode: null,
+          failedCommandId: null,
+          errorKind: null,
+          logBlobSha256: null,
+          logDigest: null,
+          testDelta: EMPTY_TEST_DELTA_SUMMARY,
+          conflictingFiles: [],
+          sandboxMode: "os_sandbox",
+          envFingerprint: "darwin-arm64",
+          startedAt: now,
+          endedAt: null,
+        };
+        state.verificationRuns[runId] = runningRun;
+        counters.verifications_run += 1;
+        const seq = broadcastDelta(
+          [{ op: "verificationRun.upserted", run: runningRun }],
+          thread.projectId,
+        );
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+
+        trackTimer(() => {
+          const completedAt = Date.now();
+          const passedRun = {
+            ...runningRun,
+            mergedTreeHash: `merged-${thread.id.slice(-6)}-${runId.slice(-4)}`,
+            verifiedCommitSha: `verified-${thread.id.slice(-6)}-${runId.slice(-4)}`,
+            adoptable: true,
+            executedCommandIds: spec.commands.map((c) => c.id),
+            status: "passed",
+            logDigest: `digest-${runId}`,
+            endedAt: completedAt,
+          };
+          state.verificationRuns[runId] = passedRun;
+          broadcastDelta([{ op: "verificationRun.upserted", run: passedRun }], thread.projectId);
+        }, 40);
+        return;
+      }
+
+      case "ResolveDecision": {
+        const decision = state.decisions[payload.decisionId];
+        if (!decision) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_DECISION",
+            message: "Unknown decisionId.",
+          });
+          return;
+        }
+        if (decision.status !== "pending") {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "DECISION_ALREADY_RESOLVED",
+            message: `Decision is already ${decision.status}.`,
+          });
+          return;
+        }
+        const chosenOption = decision.options.find((opt) => opt.id === payload.optionId);
+        if (!chosenOption) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_OPTION",
+            message: "Unknown optionId for decision.",
+          });
+          return;
+        }
+        const linkedRun =
+          state.verificationRuns[decision.sourceRefId] ??
+          (decision.evidence?.verificationRunId
+            ? state.verificationRuns[decision.evidence.verificationRunId]
+            : undefined);
+        const serverDerivedSandboxMode =
+          linkedRun?.sandboxMode ??
+          (decision.kind === "permission" && decision.riskLevel === "critical"
+            ? "human_approved_unsandboxed"
+            : null);
+        const hasCustomNote =
+          typeof payload.responseNote === "string" && payload.responseNote.trim().length > 0;
+        const recordToDecisionsDoc = payload.recordToDecisionsDoc === true;
+        const linkedPlan =
+          decision.kind === "plan_approval"
+            ? state.executionPlans[decision.sourceRefId]
+            : undefined;
+        const hasExtraCommands = Boolean(
+          linkedPlan?.permissionEnvelope?.extraAllowedCommands?.length ||
+            (Array.isArray(payload.extraAllowedCommands) &&
+              payload.extraAllowedCommands.length > 0),
+        );
+        const authCheck = authorizeDecisionResolution({
+          scope: authContext.mode === "local" ? "local" : authContext.scope,
+          kind: decision.kind,
+          serverDerivedSandboxMode,
+          hasCustomNote,
+          recordToDecisionsDoc,
+          hasExtraCommands,
+        });
+        if (!authCheck.allowed) {
+          counters.remote_scope_rejections += 1;
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
+            message: authCheck.reason,
+          });
+          return;
+        }
+        if (
+          decision.kind === "adopt" &&
+          (chosenOption.action === "merge_local" ||
+            chosenOption.action === "create_pr" ||
+            chosenOption.id === "create_pr" ||
+            chosenOption.id === "merge_local")
+        ) {
+          const thread = decision.threadId ? state.threads[decision.threadId] : undefined;
+          const repo = thread ? workerRepository(thread.projectId, thread.repoId) : undefined;
+          const gate = checkAdoptionEvidenceGate(thread, repo);
+          if (!gate.ok) {
+            safeSend(ws, {
+              t: "command.error",
+              commandId,
+              code: "EVIDENCE_GATE_BLOCKED",
+              message: gate.message,
+            });
+            return;
+          }
+        }
+        const resolved = {
+          ...decision,
+          status: "resolved",
+          chosenOptionId: chosenOption.id,
+          responseNote: hasCustomNote ? payload.responseNote.trim() : null,
+          resolvedAt: now,
+        };
+        state.decisions[decision.id] = resolved;
+        counters.decisions_resolved += 1;
+        const seq = broadcastDelta(
+          [{ op: "decision.upserted", decision: resolved }],
+          decision.projectId ?? CHAT_SCOPE,
+        );
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
+
       default: {
         safeSend(ws, {
           t: "command.error",
@@ -3958,16 +4952,24 @@ export async function startHarnessServer(options = {}) {
     counters.ws_connections += 1;
     const reqUrl = new URL(req?.url ?? "/", origin);
     const tokenParam = reqUrl.searchParams.get("token");
+    const localTokenParam = reqUrl.searchParams.get(LOCAL_WS_TOKEN_QUERY_PARAM);
+    const localTokenHeader = req?.headers?.[LOCAL_WS_TOKEN_HEADER];
+    const suppliedLocalToken =
+      typeof localTokenHeader === "string" && localTokenHeader.length > 0
+        ? localTokenHeader
+        : localTokenParam;
     const authHeader = req?.headers?.authorization ?? "";
     const bearerToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : null;
     const suppliedToken = tokenParam ?? bearerToken;
-    const hasRemoteHeaders = Boolean(
-      req?.headers?.["tailscale-user-login"] ||
-        req?.headers?.["x-forwarded-for"] ||
-        req?.headers?.["x-anyprojects-remote"],
-    );
+    const hostHeader = parseHostHeaderHostname(req?.headers?.host);
+    const isRemoteClassification =
+      reqUrl.searchParams.get("client") === "mobile" ||
+      hasRemoteProxyHeaders(req?.headers) ||
+      (hostHeader !== null && !LOOPBACK_HOSTNAMES.has(hostHeader)) ||
+      suppliedToken !== null;
+
     let authContext = LOCAL_AUTH_CONTEXT;
-    if (hasRemoteHeaders || suppliedToken !== null) {
+    if (isRemoteClassification) {
       const deviceId = suppliedToken ? state.deviceTokens[suppliedToken] : undefined;
       const device = deviceId ? state.pairedDevices[deviceId] : undefined;
       if (!device || !isPairedDeviceActive(device, Date.now())) {
@@ -3983,6 +4985,10 @@ export async function startHarnessServer(options = {}) {
         deviceId: device.id,
         deviceName: device.deviceName,
       };
+    } else if (!timingSafeStringMatch(suppliedLocalToken, localWsToken)) {
+      counters.remote_auth_rejections += 1;
+      ws.close(4401, "Remote authentication required");
+      return;
     }
     clientAuthContexts.set(ws, authContext);
 
@@ -4179,10 +5185,17 @@ export async function startHarnessServer(options = {}) {
         return;
       }
 
+      const hostHeader = parseHostHeaderHostname(req.headers.host);
+      const isDirectLoopbackHtmlRequest =
+        !hasRemoteProxyHeaders(req.headers) &&
+        url.searchParams.get("client") !== "mobile" &&
+        !url.searchParams.has("token") &&
+        (hostHeader === null || LOOPBACK_HOSTNAMES.has(hostHeader));
+
       const exactPath = pathname === "/" ? null : resolveSafeFilePath(distDir, pathname);
       if (exactPath && fs.existsSync(exactPath) && fs.statSync(exactPath).isFile()) {
         counters.http_assets_served += 1;
-        serveStaticFile(res, method, exactPath);
+        serveStaticFile(res, method, exactPath, isDirectLoopbackHtmlRequest ? localWsToken : null);
         return;
       }
 
@@ -4197,7 +5210,7 @@ export async function startHarnessServer(options = {}) {
       }
 
       counters.http_spa_fallbacks += 1;
-      serveStaticFile(res, method, indexPath);
+      serveStaticFile(res, method, indexPath, isDirectLoopbackHtmlRequest ? localWsToken : null);
     } catch (err) {
       counters.http_errors += 1;
       console.error("[harness-server] HTTP handler error:", err);
@@ -4246,7 +5259,8 @@ export async function startHarnessServer(options = {}) {
   }
 
   origin = `http://${host}:${address.port}`;
-  wsUrl = `ws://${host}:${address.port}/ws`;
+  baseWsUrl = `ws://${host}:${address.port}/ws`;
+  wsUrl = `${baseWsUrl}?${LOCAL_WS_TOKEN_QUERY_PARAM}=${encodeURIComponent(localWsToken)}`;
   state = createInitialState(origin);
 
   let closed = false;
@@ -4285,7 +5299,9 @@ export async function startHarnessServer(options = {}) {
 
   return {
     origin,
+    baseWsUrl,
     wsUrl,
+    localWsToken,
     port: address.port,
     getCounters: () => ({ ...counters }),
     setDistDir: (nextDistDir) => {

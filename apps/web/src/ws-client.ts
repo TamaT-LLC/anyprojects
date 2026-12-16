@@ -4,7 +4,9 @@ import {
   type ClientFrame,
   type CloudflaredMode,
   type EngineId,
+  type ExtraAllowedCommandRule,
   isClientFrameAllowedForAuthContext,
+  type MaxRepairAttempts,
   type ModelCatalog,
   type PermissionDecision,
   type PushPlatform,
@@ -23,6 +25,7 @@ import {
   type TaskStatus,
   type ThreadOrigin,
   type ThreadRole,
+  type VerificationCommandSpec,
 } from "@anyprojects/contracts";
 import { batch, createSignal } from "solid-js";
 import { ulid } from "ulid";
@@ -33,9 +36,12 @@ import {
 } from "./arena-preview.js";
 import { isModelCatalog } from "./model-options.js";
 import {
+  appendLocalWsTokenToWsUrl,
   appendPairingTokenToWsUrl,
+  consumeLocalWsTokenFromWindow,
   consumePairingTokenFromWindow,
   isLoopbackHostname,
+  isPlausibleLocalWsToken,
   isTrustedPairingTokenWsUrl,
   type RemoteAuthState,
   resolveRemoteAuthStateForCloseCode,
@@ -75,6 +81,11 @@ export interface WorkspaceWsClientOptions {
    * boot; `null` = no token. Kept in memory only (never written to Web Storage).
    */
   readonly pairingToken?: string | null;
+  /**
+   * Local loopback WS token (`apl_...`). `undefined` = consume `?localToken=` or dev global once
+   * on boot; `null` = no local token. Kept in memory only (never written to Web Storage).
+   */
+  readonly localToken?: string | null;
   /** Additional explicitly trusted `ws:` / `wss:` origins allowed to receive the pairing token. */
   readonly trustedWsOrigins?: readonly string[];
   /** Explicitly allows `wss://*.ts.net` targets to receive the pairing token when configured. */
@@ -224,6 +235,7 @@ function resolveConfiguredWsTrustOptions(options: WorkspaceWsClientOptions): WsT
 export interface SwitchEndpointOptions {
   readonly url: string;
   readonly pairingToken?: string | null;
+  readonly localToken?: string | null;
   readonly createSocket?: (url: string) => WebSocketLike;
   readonly trustedWsOrigins?: readonly string[];
   readonly allowTailscaleWss?: boolean;
@@ -251,6 +263,12 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       ? consumedToken
       : null;
   const [hasPairingToken, setHasPairingToken] = createSignal(pairingToken !== null);
+  const consumedLocalToken =
+    options.localToken !== undefined ? options.localToken : consumeLocalWsTokenFromWindow();
+  let localToken: string | null =
+    consumedLocalToken !== null && isPlausibleLocalWsToken(consumedLocalToken)
+      ? consumedLocalToken.trim()
+      : null;
 
   let socket: WebSocketLike | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -604,8 +622,15 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       store.clearDiffLoading();
     });
 
+    const urlWithPairing = appendPairingTokenToWsUrl(
+      activeWsUrl,
+      pairingToken,
+      activeWsTrustOptions,
+    );
     const ws = activeCreateSocket(
-      appendPairingTokenToWsUrl(activeWsUrl, pairingToken, activeWsTrustOptions),
+      appendLocalWsTokenToWsUrl(urlWithPairing, localToken, {
+        hasPairingToken: pairingToken !== null,
+      }),
     );
     socket = ws;
 
@@ -841,6 +866,19 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       !isTrustedPairingTokenWsUrl(activeWsUrl, activeWsTrustOptions)
     ) {
       pairingToken = null;
+    }
+
+    if (next.localToken !== undefined) {
+      localToken =
+        next.localToken !== null && isPlausibleLocalWsToken(next.localToken)
+          ? next.localToken.trim()
+          : null;
+    } else if (
+      next.resetSubscription &&
+      next.pairingToken !== undefined &&
+      next.pairingToken !== null
+    ) {
+      localToken = null;
     }
 
     batch(() => {
@@ -1565,6 +1603,8 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     readonly maxAutonomousTurns?: number;
     readonly routingPreset?: RoutingPreset;
     readonly requireIndependentReview?: boolean;
+    readonly autoRepairEnabled?: boolean;
+    readonly maxRepairAttempts?: MaxRepairAttempts;
   }) {
     const commandId = ulid();
     store.trackPendingCommand({
@@ -1590,6 +1630,106 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         ...(input.routingPreset !== undefined ? { routingPreset: input.routingPreset } : {}),
         ...(input.requireIndependentReview !== undefined
           ? { requireIndependentReview: input.requireIndependentReview }
+          : {}),
+        ...(input.autoRepairEnabled !== undefined
+          ? { autoRepairEnabled: input.autoRepairEnabled }
+          : {}),
+        ...(input.maxRepairAttempts !== undefined
+          ? { maxRepairAttempts: input.maxRepairAttempts }
+          : {}),
+      },
+      commandId,
+    );
+  }
+
+  function updateRepositoryVerificationSpec(input: {
+    readonly projectId: string;
+    readonly repoId?: string;
+    readonly commands: readonly VerificationCommandSpec[];
+    readonly surfaceGlobs?: readonly string[];
+    readonly testGlobs?: readonly string[];
+  }) {
+    const commandId = ulid();
+    store.trackPendingCommand({
+      commandId,
+      type: "UpdateRepositoryVerificationSpec",
+    });
+    return sendCommand(
+      {
+        type: "UpdateRepositoryVerificationSpec",
+        projectId: input.projectId,
+        ...(input.repoId !== undefined ? { repoId: input.repoId } : {}),
+        commands: input.commands.map((cmd) => ({
+          ...cmd,
+          args: [...cmd.args],
+          ...(cmd.stages !== undefined ? { stages: [...cmd.stages] } : {}),
+          ...(cmd.envAllowlist !== undefined ? { envAllowlist: [...cmd.envAllowlist] } : {}),
+        })),
+        ...(input.surfaceGlobs !== undefined ? { surfaceGlobs: [...input.surfaceGlobs] } : {}),
+        ...(input.testGlobs !== undefined ? { testGlobs: [...input.testGlobs] } : {}),
+      },
+      commandId,
+    );
+  }
+
+  function runVerification(input: {
+    readonly projectId: string;
+    readonly repoId?: string | null;
+    readonly threadId: string;
+    readonly baseTarget?: "local" | "remote";
+  }) {
+    const commandId = ulid();
+    store.trackPendingCommand({
+      commandId,
+      type: "RunVerification",
+      threadId: input.threadId,
+    });
+    return sendCommand(
+      {
+        type: "RunVerification",
+        projectId: input.projectId,
+        ...(typeof input.repoId === "string" && input.repoId.length > 0
+          ? { repoId: input.repoId }
+          : {}),
+        threadId: input.threadId,
+        ...(input.baseTarget !== undefined ? { baseTarget: input.baseTarget } : {}),
+      },
+      commandId,
+    );
+  }
+
+  function resolveDecision(input: {
+    readonly projectId: string;
+    readonly decisionId: string;
+    readonly optionId: string;
+    readonly responseNote?: string | null;
+    readonly recordToDecisionsDoc?: boolean;
+    readonly extraAllowedCommands?: readonly ExtraAllowedCommandRule[];
+  }) {
+    const commandId = ulid();
+    store.trackPendingCommand({
+      commandId,
+      type: "ResolveDecision",
+    });
+    return sendCommand(
+      {
+        type: "ResolveDecision",
+        projectId: input.projectId,
+        decisionId: input.decisionId,
+        optionId: input.optionId,
+        ...(typeof input.responseNote === "string" && input.responseNote.length > 0
+          ? { responseNote: input.responseNote }
+          : {}),
+        ...(input.recordToDecisionsDoc !== undefined
+          ? { recordToDecisionsDoc: input.recordToDecisionsDoc }
+          : {}),
+        ...(input.extraAllowedCommands !== undefined
+          ? {
+              extraAllowedCommands: input.extraAllowedCommands.map((rule) => ({
+                executable: rule.executable,
+                argsPrefix: [...rule.argsPrefix],
+              })),
+            }
           : {}),
       },
       commandId,
@@ -1904,6 +2044,9 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     acceptFailover,
     dismissFailover,
     updateProjectSettings,
+    updateRepositoryVerificationSpec,
+    runVerification,
+    resolveDecision,
     createSubscription,
     updateSubscription,
     deleteSubscription,
