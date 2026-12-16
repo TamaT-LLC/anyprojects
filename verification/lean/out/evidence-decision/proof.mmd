@@ -1,0 +1,26 @@
+---
+title: "Evidence Decision 統合安全契約 証明ツリー（evidenceAndDecisionSafety_invariants）"
+---
+flowchart TD
+  b0("4#12388;#12398; Phase 7 / 7.5 #20013;#26680;#19981;#22793;#26465;#20214;#12408;#20998;#35299;<br/>────────<br/>full_adoptable+liveTree #19968;#33268;#12539;#26377;#30028;#33258;#24049;#20462;#24489;#12524;#12540;#12473;#36974;#26029;#12539;supervisor #38750;#26119;#26684;#12539;#38745;#30340;#12503;#12521;#12531;#38750;#24033;#22238;/#26377;#30028;#24615;")
+  b1("Tree-bound #25505;#29992;#12466;#12540;#12488;#23450;#29702;#12434;#36969;#29992;<br/>────────<br/>adopt_requires_full_scope_and_live_tree_match")
+  b2("#26377;#30028;#33258;#24049;#20462;#24489;#12539;#12524;#12540;#12473;#36974;#26029;#23450;#29702;#12434;#36969;#29992;<br/>────────<br/>repair_fuel_strictly_decreasing_and_race_free")
+  b3("supervisor Decision #38750;#26119;#26684;#23450;#29702;#12434;#36969;#29992;<br/>────────<br/>supervisor_cannot_escalate_via_decision")
+  b4("#38745;#30340; Execution Plan #38750;#24033;#22238;#12539;#26377;#30028;#24615;#23450;#29702;#12434;#36969;#29992;<br/>────────<br/>static_plan_acyclic_single_parent_and_bounded")
+  b0 -->|"#25505;#29992;#12466;#12540;#12488;#19968;#33268;"| b1
+  b0 -->|"#26377;#30028;#33258;#24049;#20462;#24489;"| b2
+  b0 -->|"supervisor #38750;#26119;#26684;"| b3
+  b0 -->|"#38745;#30340; Plan #38750;#24033;#22238;/#26377;#30028;"| b4
+  subgraph lg ["Legend"]
+    lg0["Theorem"]
+    lg1["Proven"]
+  end
+  classDef goalRoot fill:#e8f2ff,stroke:#1680f3,stroke-width:2px,color:#0d4ea6
+  classDef closed fill:#e9f7ef,stroke:#229954,stroke-width:1.5px,color:#145a32
+  class b0 goalRoot
+  class b1 closed
+  class b2 closed
+  class b3 closed
+  class b4 closed
+  class lg0 goalRoot
+  class lg1 closed

@@ -53,6 +53,12 @@ const PRIMARY_TARGETS = [
     theorem: "CircuitArena.circuitBreakerAndArena_invariants",
     view: "CircuitBreakerAndArena.view.mjs",
   },
+  {
+    id: "evidence-decision",
+    file: "EvidenceAndDecisionSafety.lean",
+    theorem: "EvidenceDecision.evidenceAndDecisionSafety_invariants",
+    view: "EvidenceAndDecisionSafety.view.mjs",
+  },
 ];
 
 const AUXILIARY_AUDIT_TARGETS = [
@@ -115,6 +121,11 @@ const AUXILIARY_AUDIT_TARGETS = [
     id: "aux-arena-adopt-twice",
     file: "CircuitBreakerAndArena.lean",
     theorem: "CircuitArena.adoptWinner_twice_fails",
+  },
+  {
+    id: "aux-contract-partial-not-adoptable",
+    file: "EvidenceAndDecisionSafety.lean",
+    theorem: "EvidenceDecision.contractPartial_never_adoptable",
   },
 ];
 
