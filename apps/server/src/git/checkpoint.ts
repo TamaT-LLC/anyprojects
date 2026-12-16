@@ -2159,6 +2159,16 @@ export class GitCheckpointService {
         }
         const resolvedNewBaseSha = baseRes.stdout.trim();
 
+        // If a previous base merge was aborted (or already merged), clear stale markers before
+        // capturing the pre-merge checkpoint so sync_and_repair can recover cleanly.
+        const priorMergeState = await readActiveMergeParent(worktreePath, wtPaths.gitDir);
+        if (priorMergeState.abortedMerge || priorMergeState.staleMarkerAlreadyMerged) {
+          await Promise.all([
+            rm(join(wtPaths.gitDir, MERGE_PARENT_MARKER), { force: true }),
+            rm(join(wtPaths.gitDir, MERGE_CONFLICTS_MARKER), { force: true }),
+          ]);
+        }
+
         // Step 1: Capture new checkpoint if live worktree tree differs from latestCheckpointRef
         const liveSnapshot = await stageCleanWorktreeTreeUnlocked({
           worktreePath,

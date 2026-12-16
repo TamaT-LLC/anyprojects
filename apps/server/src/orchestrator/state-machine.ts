@@ -3858,6 +3858,33 @@ function isThreadAdopted(
   return false;
 }
 
+function emitVerificationInterrupted(
+  ctx: DecisionContext,
+  run: VerificationRun,
+  reason: string,
+  events: DomainEvent[],
+  endedAt = ctx.now,
+): void {
+  events.push({
+    eventId: ctx.nextId(),
+    projectId: run.projectId,
+    repoId: run.repoId,
+    aggregateKind: "verification",
+    aggregateId: run.id,
+    eventType: "VerificationInterrupted",
+    eventVersion: 1,
+    commandId: ctx.commandId,
+    createdAt: endedAt,
+    payload: {
+      runId: run.id,
+      threadId: run.threadId,
+      repoId: run.repoId,
+      reason,
+      endedAt,
+    },
+  });
+}
+
 function invalidatePendingVerificationApprovals(
   state: OrchestratorState,
   ctx: DecisionContext,
@@ -3865,10 +3892,24 @@ function invalidatePendingVerificationApprovals(
   reason: string,
   events: DomainEvent[],
 ): void {
+  const interruptedRunIds = new Set<string>();
   for (const dec of findPendingDecisionsByThreadAndKind(state, threadId, "permission")) {
     const linkedRun = state.verificationRuns[dec.sourceRefId];
     if (linkedRun && linkedRun.status === "awaiting_approval") {
       emitInvalidateDecision(ctx, dec, "superseded", reason, events);
+      if (!interruptedRunIds.has(linkedRun.id)) {
+        interruptedRunIds.add(linkedRun.id);
+        emitVerificationInterrupted(ctx, linkedRun, reason, events);
+      }
+    }
+  }
+  for (const runId in state.verificationRuns) {
+    const run = state.verificationRuns[runId];
+    if (run && run.threadId === threadId && run.status === "awaiting_approval") {
+      if (!interruptedRunIds.has(run.id)) {
+        interruptedRunIds.add(run.id);
+        emitVerificationInterrupted(ctx, run, reason, events);
+      }
     }
   }
 }
@@ -3891,18 +3932,20 @@ function maybeEnqueueDeferredWorkerFinished(
   const isBtw = thread.origin === "btw";
   const inboxKind: InboxItemKind =
     run.status === "passed" ? (isBtw ? "btw_finished" : "worker_finished") : "worker_failed";
-  // Avoid duplicating an already-delivered/pending verification inbox item for this run.
+  // Avoid duplicating an already-delivered/pending verification inbox item for this run,
+  // and avoid re-waking the Coordinator when auto-reverification passes again on the same checkpoint.
   const refRev = thread.revision;
+  const runTag = `[run:${run.id}]`;
+  const cpTag = `[cp:${run.checkpointRef}]`;
   for (const id in state.inboxItems) {
     const item = state.inboxItems[id];
-    if (
-      item &&
-      item.threadId === coord.id &&
-      item.refId === thread.id &&
-      item.kind === inboxKind &&
-      item.summary?.includes(`[run:${run.id}]`)
-    ) {
-      return;
+    if (item && item.threadId === coord.id && item.refId === thread.id && item.kind === inboxKind) {
+      if (item.summary?.includes(runTag)) {
+        return;
+      }
+      if (run.status === "passed" && item.summary?.includes(cpTag)) {
+        return;
+      }
     }
   }
   const supersededItemIds = findCoalescableInboxIds(state, coord.id, inboxKind, thread.id);
@@ -3925,7 +3968,7 @@ function maybeEnqueueDeferredWorkerFinished(
     status: "pending",
     deliveredTurnId: null,
     createdSeq: 0,
-    summary: `[${run.status}] ${thread.title} (${scopeLabel}) [run:${run.id}]: ${summaryDetail}`,
+    summary: `[${run.status}] ${thread.title} (${scopeLabel}) ${runTag} ${cpTag}: ${summaryDetail}`,
   };
   events.push({
     eventId: ctx.nextId(),
@@ -6218,11 +6261,23 @@ export function decide(
         createdAt: ctx.now,
         payload: { pr: command.pr },
       });
+      const decResolution = command.decisionResolution;
       for (const pendingAdopt of findPendingDecisionsByThreadAndKind(
         state,
         command.pr.threadId,
         "adopt",
       )) {
+        if (decResolution && pendingAdopt.id === decResolution.decisionId) {
+          emitResolveDecisionEvent(
+            ctx,
+            pendingAdopt,
+            decResolution.optionId,
+            decResolution.responseNote?.trim() || null,
+            decResolution.recordToDecisionsDoc === true,
+            events,
+          );
+          continue;
+        }
         const prOption = pendingAdopt.options.find(
           (opt) =>
             opt.action === "pr" ||
@@ -9627,6 +9682,7 @@ export function decide(
         createdAt: ctx.now,
         payload: { spec },
       });
+      const interruptedRunIds = new Set<string>();
       for (const decId in state.decisions) {
         const dec = state.decisions[decId];
         if (dec?.status !== "pending" || !dec.threadId) {
@@ -9637,11 +9693,27 @@ export function decide(
         if (!decThread || decThread.repoId !== repo.id || !run || run.specHash === specHash) {
           continue;
         }
-        if (
-          dec.kind === "adopt" ||
-          (dec.kind === "permission" && run.status === "awaiting_approval")
-        ) {
+        if (dec.kind === "adopt") {
           emitInvalidateDecision(ctx, dec, "superseded", "verification_spec_changed", events);
+        } else if (dec.kind === "permission" && run.status === "awaiting_approval") {
+          emitInvalidateDecision(ctx, dec, "superseded", "verification_spec_changed", events);
+          if (!interruptedRunIds.has(run.id)) {
+            interruptedRunIds.add(run.id);
+            emitVerificationInterrupted(ctx, run, "verification_spec_changed", events);
+          }
+        }
+      }
+      for (const runId in state.verificationRuns) {
+        const run = state.verificationRuns[runId];
+        if (
+          run &&
+          run.repoId === repo.id &&
+          run.status === "awaiting_approval" &&
+          run.specHash !== specHash &&
+          !interruptedRunIds.has(run.id)
+        ) {
+          interruptedRunIds.add(run.id);
+          emitVerificationInterrupted(ctx, run, "verification_spec_changed", events);
         }
       }
       return finalizeDecision(state, events, outboxEffects);
@@ -9759,6 +9831,7 @@ export function decide(
         "manual_verification_requested",
         events,
       );
+      maybeReopenReadyArenaForThread(state, ctx, command.projectId, thread.id, events);
       outboxEffects.push({
         id: ctx.nextId(),
         projectId: command.projectId,
@@ -10128,6 +10201,7 @@ export function decide(
                 captureManualCheckpoint: !ext.checkpointRef,
               },
             });
+            maybeReopenReadyArenaForThread(state, ctx, command.projectId, targetThread.id, events);
             if (planNode && targetThread.planId) {
               events.push({
                 eventId: ctx.nextId(),
@@ -10185,7 +10259,7 @@ export function decide(
               threadId: targetThread.id,
               engineSessionId: null,
               triggerKind: "user",
-              trustLevel: "trusted",
+              trustLevel: resolveThreadTrustLevel(state, targetThread.id),
               status: "requested",
               ordinal: getNextTurnOrdinal(state, targetThread.id),
               preambleBlobSha256: null,
@@ -10234,6 +10308,7 @@ export function decide(
               },
               makeThreadStatusEvent(ctx, command.projectId, targetThread.id, "running"),
             );
+            maybeReopenReadyArenaForThread(state, ctx, command.projectId, targetThread.id, events);
             outboxEffects.push({
               id: ctx.nextId(),
               projectId: command.projectId,
@@ -10423,6 +10498,7 @@ export function decide(
                 },
                 makeThreadStatusEvent(ctx, command.projectId, tid, "running"),
               ];
+              maybeReopenReadyArenaForThread(workingState, ctx, command.projectId, tid, turnEvents);
               events.push(...turnEvents);
               workingState = applyEventsToState(workingState, turnEvents);
               outboxEffects.push({
@@ -10684,6 +10760,7 @@ export function decide(
               },
               makeThreadStatusEvent(ctx, command.projectId, targetThread.id, "running"),
             );
+            maybeReopenReadyArenaForThread(state, ctx, command.projectId, targetThread.id, events);
             outboxEffects.push({
               id: ctx.nextId(),
               projectId: command.projectId,
@@ -11166,9 +11243,107 @@ export function decide(
       if (
         recordedRun.checkpointRef !== thread.latestCheckpointRef ||
         hasActiveTurn ||
-        hasNewerRun ||
-        specChangedDuringRun
+        hasNewerRun
       ) {
+        maybeEmitArenaReadyEvent(
+          state,
+          ctx,
+          command.projectId,
+          thread.id,
+          thread.status,
+          events,
+          undefined,
+          recordedRun.id,
+        );
+        return finalizeDecision(state, events, outboxEffects);
+      }
+      if (specChangedDuringRun) {
+        const planNode = findPlanNode(state, thread.planId, thread.planNodeId);
+        const alreadyAdopted = isThreadAdopted(state, command.projectId, thread, recordedRun);
+        if (
+          currentRepoSpec &&
+          thread.status !== "archived" &&
+          thread.latestCheckpointRef &&
+          !alreadyAdopted
+        ) {
+          const postResultState = applyEventsToState(state, events);
+          if (!hasInflightVerificationForThread(postResultState, thread.id)) {
+            const requeueRunId = ctx.nextId();
+            const requestedScope: VerificationRequestedScope =
+              planNode?.stage === "contract" ? "contract_partial" : existing.requestedScope;
+            const requeuedRun = buildQueuedVerificationRun({
+              id: requeueRunId,
+              projectId: command.projectId,
+              repoId: currentRepoSpec.repoId,
+              threadId: thread.id,
+              turnId: recordedRun.turnId,
+              checkpointRef: thread.latestCheckpointRef,
+              specHash: currentRepoSpec.specHash,
+              requestedScope,
+              baseRef: existing.baseRef,
+              baseTarget: existing.baseTarget ?? "local",
+              startedAt: ctx.now,
+            });
+            events.push({
+              eventId: ctx.nextId(),
+              projectId: command.projectId,
+              repoId: currentRepoSpec.repoId,
+              aggregateKind: "verification",
+              aggregateId: requeueRunId,
+              eventType: "VerificationQueued",
+              eventVersion: 1,
+              commandId: ctx.commandId,
+              createdAt: ctx.now,
+              payload: { run: requeuedRun },
+            });
+            outboxEffects.push({
+              id: ctx.nextId(),
+              projectId: command.projectId,
+              effectType: "RUN_VERIFICATION",
+              idempotencyClass: "at-most-once",
+              payload: {
+                runId: requeueRunId,
+                repoId: currentRepoSpec.repoId,
+                threadId: thread.id,
+                turnId: recordedRun.turnId,
+                checkpointRef: thread.latestCheckpointRef,
+                specHash: currentRepoSpec.specHash,
+                requestedScope,
+                baseTarget: existing.baseTarget ?? "local",
+                ...(existing.baseRef ? { baseRef: existing.baseRef } : {}),
+                captureManualCheckpoint: false,
+              },
+            });
+            return finalizeDecision(state, events, outboxEffects);
+          }
+        } else if (!currentRepoSpec) {
+          if (thread.planId && planNode && planNode.status === "verifying") {
+            events.push({
+              eventId: ctx.nextId(),
+              projectId: command.projectId,
+              repoId: planNode.repoId,
+              aggregateKind: "plan",
+              aggregateId: thread.planId,
+              eventType: "ExecutionPlanNodeUpdated",
+              eventVersion: 1,
+              commandId: ctx.commandId,
+              createdAt: ctx.now,
+              payload: {
+                planId: thread.planId,
+                node: { ...planNode, status: "blocked" },
+                planStatus: "blocked",
+              },
+            });
+          }
+          maybeEnqueueDeferredWorkerFinished(
+            state,
+            ctx,
+            command.projectId,
+            thread,
+            recordedRun,
+            events,
+          );
+        }
         maybeEmitArenaReadyEvent(
           state,
           ctx,

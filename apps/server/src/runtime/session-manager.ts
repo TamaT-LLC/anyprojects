@@ -1100,6 +1100,12 @@ export class SessionManager {
   async createPullRequest(
     commandId: string,
     payload: Extract<ClientCommandPayload, { type: "CreatePullRequest" }>,
+    decisionResolution?: {
+      readonly decisionId: string;
+      readonly optionId: string;
+      readonly responseNote?: string | null;
+      readonly recordToDecisionsDoc?: boolean;
+    },
   ): Promise<ExecutedCommandResult> {
     const state = this.commandQueue.getState();
     const thread = state.threads[payload.threadId];
@@ -1171,6 +1177,7 @@ export class SessionManager {
           title: prResult.title,
           createdAt: prResult.createdAt,
         },
+        ...(decisionResolution ? { decisionResolution } : {}),
       },
     });
   }

@@ -42,7 +42,7 @@ export interface EditableVerificationCommand {
   readonly id: string;
   readonly label: string;
   readonly executable: string;
-  readonly argsText: string;
+  readonly args: readonly string[];
   readonly networkMode: VerificationNetworkMode;
   readonly stages: readonly VerificationCommandStage[];
   readonly timeoutMs: number;
@@ -54,7 +54,7 @@ export function toEditableCommand(cmd: VerificationCommandSpec): EditableVerific
     id: cmd.id,
     label: cmd.label,
     executable: cmd.executable,
-    argsText: cmd.args.join("\n"),
+    args: [...cmd.args],
     networkMode: cmd.networkMode ?? DEFAULT_VERIFICATION_NETWORK_MODE,
     stages: cmd.stages && cmd.stages.length > 0 ? [...cmd.stages] : ["implement"],
     timeoutMs: cmd.timeoutMs ?? DEFAULT_VERIFICATION_COMMAND_TIMEOUT_MS,
@@ -97,7 +97,7 @@ export function toVerificationCommandSpec(
     }
     usedIds.add(id);
   }
-  const args = cmd.argsText.length === 0 ? [] : cmd.argsText.split(/\r?\n/);
+  const args = [...cmd.args];
   const stages: readonly VerificationCommandStage[] =
     cmd.stages.length > 0 ? cmd.stages : ["implement"];
   const timeoutMs =
@@ -186,6 +186,33 @@ function RepositoryVerificationCommandsEditor(props: {
     updateCommandAt(index, { stages: nextStages });
   };
 
+  const updateCommandArgAt = (index: number, argIndex: number, value: string): void => {
+    setDirty(true);
+    setCommands((prev) =>
+      prev.map((item, idx) =>
+        idx === index
+          ? { ...item, args: item.args.map((a, i) => (i === argIndex ? value : a)) }
+          : item,
+      ),
+    );
+  };
+
+  const addCommandArgAt = (index: number): void => {
+    setDirty(true);
+    setCommands((prev) =>
+      prev.map((item, idx) => (idx === index ? { ...item, args: [...item.args, ""] } : item)),
+    );
+  };
+
+  const removeCommandArgAt = (index: number, argIndex: number): void => {
+    setDirty(true);
+    setCommands((prev) =>
+      prev.map((item, idx) =>
+        idx === index ? { ...item, args: item.args.filter((_, i) => i !== argIndex) } : item,
+      ),
+    );
+  };
+
   const addCommand = (): void => {
     setDirty(true);
     setCommands((prev) => [
@@ -194,7 +221,7 @@ function RepositoryVerificationCommandsEditor(props: {
         id: nextVerificationCommandId(prev),
         label: "",
         executable: "",
-        argsText: "",
+        args: [],
         networkMode: DEFAULT_VERIFICATION_NETWORK_MODE,
         stages: ["implement"],
         timeoutMs: DEFAULT_VERIFICATION_COMMAND_TIMEOUT_MS,
@@ -308,7 +335,7 @@ function RepositoryVerificationCommandsEditor(props: {
                     Remove
                   </button>
                 </div>
-                <div class="grid grid-cols-2 gap-1.5">
+                <div class="space-y-1.5">
                   <input
                     type="text"
                     aria-label="Command Executable"
@@ -316,17 +343,48 @@ function RepositoryVerificationCommandsEditor(props: {
                     value={cmd().executable}
                     disabled={!props.editable}
                     onInput={(ev) => updateCommandAt(index, { executable: ev.currentTarget.value })}
-                    class="self-start rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
+                    class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
                   />
-                  <textarea
-                    rows={2}
-                    aria-label="Command Args"
-                    placeholder="Args (one per line)"
-                    value={cmd().argsText}
-                    disabled={!props.editable}
-                    onInput={(ev) => updateCommandAt(index, { argsText: ev.currentTarget.value })}
-                    class="resize-y rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
-                  />
+                  <fieldset aria-label="Command Args" class="m-0 space-y-1 border-0 p-0">
+                    <div class="flex items-center justify-between text-[10px] text-zinc-400">
+                      <span>Arguments</span>
+                      <button
+                        type="button"
+                        aria-label="Add Command Arg"
+                        disabled={!props.editable}
+                        onClick={() => addCommandArgAt(index)}
+                        class="rounded border border-zinc-700/70 px-1.5 py-0.5 text-[9.5px] text-zinc-300 hover:border-sky-500/50 hover:text-sky-200 disabled:opacity-50"
+                      >
+                        + Arg
+                      </button>
+                    </div>
+                    <Index each={cmd().args}>
+                      {(arg, argIndex) => (
+                        <div class="flex items-start gap-1">
+                          <textarea
+                            rows={1}
+                            aria-label={`Command Arg ${argIndex + 1}`}
+                            placeholder={`Arg ${argIndex + 1}`}
+                            value={arg()}
+                            disabled={!props.editable}
+                            onInput={(ev) =>
+                              updateCommandArgAt(index, argIndex, ev.currentTarget.value)
+                            }
+                            class="min-w-0 flex-1 resize-y rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
+                          />
+                          <button
+                            type="button"
+                            aria-label={`Remove Command Arg ${argIndex + 1}`}
+                            disabled={!props.editable}
+                            onClick={() => removeCommandArgAt(index, argIndex)}
+                            class="shrink-0 rounded border border-zinc-700/70 px-1.5 py-1 text-[10px] text-zinc-400 hover:border-rose-500/40 hover:text-rose-300 disabled:opacity-50"
+                          >
+                            ×
+                          </button>
+                        </div>
+                      )}
+                    </Index>
+                  </fieldset>
                 </div>
                 <div class="grid grid-cols-2 gap-1.5">
                   <label class="space-y-0.5 text-[10px] text-zinc-400">

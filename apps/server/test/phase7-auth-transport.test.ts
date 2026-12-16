@@ -475,13 +475,6 @@ describe("Phase 7 local WS token auth, proxy non-escalation, ResolveDecision sco
     const reserveDecisionSpy = vi
       .spyOn(commandQueue, "reserveDecisionOperation")
       .mockResolvedValue({ release: releaseDecisionSpy });
-    const origEnqueue = commandQueue.enqueue.bind(commandQueue);
-    const enqueueSpy = vi.spyOn(commandQueue, "enqueue").mockImplementation(async (input) => {
-      if (input.command.type === "ResolveDecision" && input.command.decisionId === "dec-adopt") {
-        return makeDummyResult(input.commandId ?? "local-pr", 104);
-      }
-      return origEnqueue(input);
-    });
 
     const gateway = new WsGateway({
       epoch: "epoch-p7-dec",
@@ -688,25 +681,57 @@ describe("Phase 7 local WS token auth, proxy non-escalation, ResolveDecision sco
       "worker-1",
     );
     expect(releaseDecisionSpy).toHaveBeenCalledTimes(1);
-    expect(createPrSpy).toHaveBeenCalledWith("local-pr:pr", {
-      type: "CreatePullRequest",
-      projectId,
-      threadId: "worker-1",
-      title: "Verified implementation PR",
-      body: "",
-    });
-    expect(enqueueSpy).toHaveBeenCalledWith(
-      expect.objectContaining({
-        commandId: "local-pr",
-        source: "runtime",
-        command: expect.objectContaining({
-          type: "ResolveDecision",
-          decisionId: "dec-adopt",
-          optionId: "create_pr",
-          gitActionCompleted: true,
-        }),
-      }),
+    expect(createPrSpy).toHaveBeenCalledWith(
+      "local-pr",
+      {
+        type: "CreatePullRequest",
+        projectId,
+        threadId: "worker-1",
+        title: "Verified implementation PR",
+        body: "",
+      },
+      {
+        decisionId: "dec-adopt",
+        optionId: "create_pr",
+        responseNote: "Verified implementation PR",
+      },
     );
+
+    // 3b. Idempotent replay of ResolveDecision for translated RecordPullRequestCreated receipt succeeds
+    const resolvedAdopt = decisions.get("dec-adopt");
+    if (resolvedAdopt) {
+      decisions.set("dec-adopt", {
+        ...resolvedAdopt,
+        status: "resolved",
+        chosenOptionId: "create_pr",
+      });
+    }
+    vi.spyOn(mainDb, "getCommandReceipt").mockImplementation((cmdId: string) =>
+      cmdId === "local-pr-replay"
+        ? {
+            commandId: "local-pr-replay",
+            commandType: "RecordPullRequestCreated",
+            resultSeq: 101,
+            targetKey: null,
+            createdAt: 100,
+          }
+        : null,
+    );
+    const prCallsBeforeReplay = createPrSpy.mock.calls.length;
+    localWs.send({
+      t: "command",
+      commandId: "local-pr-replay",
+      payload: {
+        type: "ResolveDecision",
+        projectId,
+        decisionId: "dec-adopt",
+        optionId: "create_pr",
+      },
+    });
+    expect(
+      await localWs.waitFor((f) => f.t === "command.ack" && f.commandId === "local-pr-replay"),
+    ).toMatchObject({ t: "command.ack", ok: true });
+    expect(createPrSpy.mock.calls.length).toBe(prCallsBeforeReplay);
 
     // 4. Full/Local can invoke RunVerification and UpdateRepositoryVerificationSpec
     fullWs.send({

@@ -815,18 +815,31 @@ describe("Phase 7 SolidJS Store & Evidence/Decision Helpers", () => {
     const editable = toEditableCommand({
       id: "grep-test",
       label: "Grep Test",
-      executable: "pnpm",
-      args: ["vitest", "run", "-t", "handles spaces properly"],
+      executable: "node",
+      args: ["-e", "const x = 1;\nconsole.log('handles spaces properly');", ""],
       networkMode: "loopback",
       stages: ["implement"],
       timeoutMs: 30_000,
       envAllowlist: ["NODE_OPTIONS", "TZ"],
     });
-    expect(editable.argsText).toBe("vitest\nrun\n-t\nhandles spaces properly");
+    expect(editable.args).toEqual([
+      "-e",
+      "const x = 1;\nconsole.log('handles spaces properly');",
+      "",
+    ]);
     const usedIds = new Set<string>();
     const saved = toVerificationCommandSpec(editable, 0, usedIds);
-    expect(saved?.args).toEqual(["vitest", "run", "-t", "handles spaces properly"]);
+    expect(saved?.args).toEqual([
+      "-e",
+      "const x = 1;\nconsole.log('handles spaces properly');",
+      "",
+    ]);
     expect(saved?.envAllowlist).toEqual(["NODE_OPTIONS", "TZ"]);
+    const emptyArgSaved = toVerificationCommandSpec(
+      toEditableCommand({ id: "empty", label: "Empty", executable: "echo", args: [""] }),
+      0,
+    );
+    expect(emptyArgSaved?.args).toEqual([""]);
     const dupSaved = toVerificationCommandSpec(editable, 1, usedIds);
     expect(dupSaved?.id).toBe("grep-test-2");
     expect(nextVerificationCommandId([{ id: "cmd-2" }])).toBe("cmd-3");

@@ -320,6 +320,13 @@ export interface RecordPullRequestCreatedCommand {
   readonly type: "RecordPullRequestCreated";
   readonly projectId: string;
   readonly pr: PullRequestInfo;
+  /** Optional runtime-only decision metadata when triggered via `ResolveDecision` (`create_pr`/`pr`). */
+  readonly decisionResolution?: {
+    readonly decisionId: string;
+    readonly optionId: string;
+    readonly responseNote?: string | null;
+    readonly recordToDecisionsDoc?: boolean;
+  };
 }
 
 export interface UpdateGoalDocumentCommand {

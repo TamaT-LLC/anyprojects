@@ -12,7 +12,11 @@ import {
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import { EventSink, JournalDb, MainDb, migratePhase7Schema } from "../src/db/index.js";
-import { resolveThreadTrustLevel } from "../src/orchestrator/evidence.js";
+import {
+  buildRepairExhaustedDecision,
+  hasInflightVerificationForThread,
+  resolveThreadTrustLevel,
+} from "../src/orchestrator/evidence.js";
 import {
   createEmptyOrchestratorState,
   decide,
@@ -2209,6 +2213,370 @@ describe("Phase 7 DB Migration, Pure Orchestrator, Recovery & Prompt Composer", 
         nextId,
       );
       expect(Object.keys(revFin.nextState.inboxItems).length).toBeGreaterThan(inboxBeforeRev);
+
+      // 6. Invalidating a pending verification approval also interrupts its awaiting_approval run
+      const leftoverInflight = Object.values(state.verificationRuns)
+        .filter(
+          (r) =>
+            r.threadId === "w-1" &&
+            (r.status === "queued" || r.status === "running" || r.status === "awaiting_approval"),
+        )
+        .map((r) => r.id);
+      if (leftoverInflight.length > 0) {
+        state = commitDecide(
+          db,
+          sink,
+          state,
+          {
+            type: "InterruptInflightVerifications",
+            projectId: "proj-1",
+            runIds: leftoverInflight,
+            reason: "test_cleanup",
+          },
+          "cmd-cleanup-inflight",
+          2_175,
+          nextId,
+        ).nextState;
+      }
+      expect(hasInflightVerificationForThread(state, "w-1")).toBe(false);
+      const runAppr = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "RunVerification",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          threadId: "w-1",
+        },
+        "cmd-run-appr",
+        2_180,
+        nextId,
+      );
+      state = runAppr.nextState;
+      const runApprEv = runAppr.events.find((e) => e.eventType === "VerificationQueued");
+      if (runApprEv?.eventType !== "VerificationQueued") throw new Error("missing runAppr");
+      state = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "RequestVerificationApproval",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          runId: runApprEv.payload.run.id,
+          threadId: "w-1",
+          baseRef: "refs/heads/main",
+          baseSha: "base-1",
+          headTreeHash: "head-1",
+          mergedTreeHash: "merged-appr",
+          verifiedCommitSha: "commit-appr",
+          reason: "full_network_requested",
+          testDelta: EMPTY_TEST_DELTA_SUMMARY,
+          sandboxMode: "os_sandbox",
+        },
+        "cmd-req-appr2",
+        2_190,
+        nextId,
+      ).nextState;
+      expect(hasInflightVerificationForThread(state, "w-1")).toBe(true);
+      state = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "SendPrompt",
+          projectId: "proj-1",
+          threadId: "w-1",
+          turnId: "t-after-appr",
+          userMessageId: "m-after-appr",
+          text: "Supersede awaiting_approval",
+        },
+        "cmd-prompt-supersede",
+        2_200,
+        nextId,
+      ).nextState;
+      expect(state.verificationRuns[runApprEv.payload.run.id]?.status).toBe("interrupted");
+      expect(hasInflightVerificationForThread(state, "w-1")).toBe(false);
+
+      // 7. specChangedDuringRun on matching latestCheckpointRef auto-requeues under new specHash
+      state = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "DispatchTurn",
+          projectId: "proj-1",
+          threadId: "w-1",
+          turnId: "t-after-appr",
+          engineSessionId: null,
+        },
+        "cmd-after-appr-d",
+        2_210,
+        nextId,
+      ).nextState;
+      const cmpAfterAppr = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "CompleteTurn",
+          projectId: "proj-1",
+          threadId: "w-1",
+          turnId: "t-after-appr",
+          endCheckpointRef: "refs/anyprojects/checkpoints/w-1/t-after-appr",
+        },
+        "cmd-after-appr-c",
+        2_220,
+        nextId,
+      );
+      state = cmpAfterAppr.nextState;
+      let runPreId = (() => {
+        const ev = cmpAfterAppr.events.find((e) => e.eventType === "VerificationQueued");
+        return ev?.eventType === "VerificationQueued" ? ev.payload.run.id : null;
+      })();
+      if (!runPreId) {
+        const runBeforeSpec = commitDecide(
+          db,
+          sink,
+          state,
+          {
+            type: "RunVerification",
+            projectId: "proj-1",
+            repoId: "repo-1",
+            threadId: "w-1",
+          },
+          "cmd-run-prespec",
+          2_230,
+          nextId,
+        );
+        state = runBeforeSpec.nextState;
+        const runPreEv = runBeforeSpec.events.find((e) => e.eventType === "VerificationQueued");
+        if (runPreEv?.eventType !== "VerificationQueued") throw new Error("missing runPre");
+        runPreId = runPreEv.payload.run.id;
+      }
+      const specV3 = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "UpdateRepositoryVerificationSpec",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          commands: [
+            {
+              id: "test-v3",
+              label: "test v3",
+              executable: "pnpm",
+              args: ["test"],
+              networkMode: "none",
+              stages: ["implement"],
+              timeoutMs: 60_000,
+            },
+          ],
+          surfaceGlobs: [...DEFAULT_VERIFICATION_SURFACE_GLOBS],
+          testGlobs: [...DEFAULT_TEST_FILE_GLOBS],
+        },
+        "cmd-spec-v3",
+        2_240,
+        nextId,
+      );
+      state = specV3.nextState;
+      const newSpecHash = state.verificationSpecs["repo-1"]?.specHash;
+      const specMismatchRes = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "RecordVerificationResult",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          runId: runPreId,
+          threadId: "w-1",
+          status: "error",
+          errorKind: "spec_hash_mismatch",
+          testDelta: EMPTY_TEST_DELTA_SUMMARY,
+          sandboxMode: "os_sandbox",
+        },
+        "cmd-res-prespec",
+        2_250,
+        nextId,
+      );
+      state = specMismatchRes.nextState;
+      const requeuedEv = specMismatchRes.events.find((e) => e.eventType === "VerificationQueued");
+      expect(requeuedEv?.eventType).toBe("VerificationQueued");
+      if (requeuedEv?.eventType !== "VerificationQueued") throw new Error("expected auto-requeue");
+      expect(requeuedEv.payload.run.specHash).toBe(newSpecHash);
+
+      // 8. Passing auto-reverify on the same checkpointRef does NOT duplicate worker_finished inbox items,
+      //    and RecordPullRequestCreated with decisionResolution resolves the adopt decision atomically.
+      state = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "RecordVerificationResult",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          runId: requeuedEv.payload.run.id,
+          threadId: "w-1",
+          status: "passed",
+          baseSha: "base-1",
+          headTreeHash: "head-3",
+          mergedTreeHash: "merged-3",
+          executedCommandIds: ["test-v3"],
+          testDelta: EMPTY_TEST_DELTA_SUMMARY,
+          sandboxMode: "os_sandbox",
+        },
+        "cmd-res-v3-pass1",
+        2_260,
+        nextId,
+      ).nextState;
+      const workerFinishedAfter1 = Object.values(state.inboxItems).filter(
+        (i) => i.refId === "w-1" && i.kind === "worker_finished",
+      ).length;
+      const runDup = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "RunVerification",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          threadId: "w-1",
+        },
+        "cmd-run-dup",
+        2_270,
+        nextId,
+      );
+      state = runDup.nextState;
+      const runDupEv = runDup.events.find((e) => e.eventType === "VerificationQueued");
+      if (runDupEv?.eventType !== "VerificationQueued") throw new Error("missing runDup");
+      state = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "RecordVerificationResult",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          runId: runDupEv.payload.run.id,
+          threadId: "w-1",
+          status: "passed",
+          baseSha: "base-2",
+          headTreeHash: "head-3",
+          mergedTreeHash: "merged-3b",
+          executedCommandIds: ["test-v3"],
+          testDelta: EMPTY_TEST_DELTA_SUMMARY,
+          sandboxMode: "os_sandbox",
+        },
+        "cmd-res-v3-pass2",
+        2_280,
+        nextId,
+      ).nextState;
+      const workerFinishedAfter2 = Object.values(state.inboxItems).filter(
+        (i) => i.refId === "w-1" && i.kind === "worker_finished",
+      ).length;
+      expect(workerFinishedAfter2).toBe(workerFinishedAfter1);
+
+      const pendingAdoptV3 = Object.values(state.decisions).find(
+        (d) => d.kind === "adopt" && d.status === "pending" && d.threadId === "w-1",
+      );
+      if (!pendingAdoptV3) throw new Error("missing pendingAdoptV3");
+      state = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "RecordPullRequestCreated",
+          projectId: "proj-1",
+          pr: {
+            threadId: "w-1",
+            repoId: "repo-1",
+            prUrl: "https://github.com/org/repo/pull/99",
+            branchName: "worker/w-1",
+            title: "Ship w-1",
+            createdAt: 2_290,
+          },
+          decisionResolution: {
+            decisionId: pendingAdoptV3.id,
+            optionId: "pr",
+            responseNote: "Atomic PR note",
+          },
+        },
+        "cmd-pr-atomic",
+        2_290,
+        nextId,
+      ).nextState;
+      expect(state.decisions[pendingAdoptV3.id]?.status).toBe("resolved");
+      expect(state.decisions[pendingAdoptV3.id]?.responseNote).toBe("Atomic PR note");
+
+      // 9. merge_conflict_unresolved repair_exhausted decision offers sync_and_repair
+      const w1 = state.threads["w-1"];
+      if (!w1) throw new Error("missing w-1");
+      const mcuDec = buildRepairExhaustedDecision(
+        state,
+        makeCtx("cmd-mcu", 2_300, nextId),
+        w1,
+        null,
+        "merge_conflict_unresolved",
+        "trusted",
+      );
+      expect(mcuDec.options.some((o) => (o.action ?? o.id) === "sync_and_repair")).toBe(true);
+
+      // 10. repair_exhausted steer reopens a ready Arena to running and supersedes its adopt decision
+      const arenaState: OrchestratorState = {
+        ...state,
+        threads: {
+          ...state.threads,
+          "w-1": { ...w1, arenaGroupId: "arena-r2" },
+        },
+        arenas: {
+          ...state.arenas,
+          "arena-r2": {
+            id: "arena-r2",
+            projectId: "proj-1",
+            repoId: "repo-1",
+            title: "Arena R2",
+            prompt: "Compare",
+            baseCommit: "base-1",
+            contextVersion: 1,
+            sourceThreadId: "coord-1",
+            sourceSeq: 1,
+            engines: ["codex"],
+            workerThreadIds: ["w-1"],
+            status: "ready",
+            winnerThreadId: null,
+            createdAt: 2_300,
+            updatedAt: 2_300,
+          },
+        },
+        decisions: {
+          ...state.decisions,
+          [mcuDec.id]: mcuDec,
+          "dec-arena-r2-adopt": {
+            ...mcuDec,
+            id: "dec-arena-r2-adopt",
+            kind: "adopt",
+            sourceRefId: "arena-r2",
+            threadId: null,
+            options: [{ id: "adopt:w-1", label: "Adopt w-1", riskLevel: "low", action: "adopt" }],
+          },
+        },
+      };
+      const steeredArena = decide(
+        arenaState,
+        {
+          type: "ResolveDecision",
+          projectId: "proj-1",
+          decisionId: mcuDec.id,
+          optionId: "steer",
+          responseNote: "Fix edge case",
+        },
+        makeCtx("cmd-steer-arena-r2", 2_310, nextId),
+      );
+      expect(steeredArena.nextState.arenas["arena-r2"]?.status).toBe("running");
+      expect(steeredArena.nextState.decisions["dec-arena-r2-adopt"]?.status).toBe("superseded");
     } finally {
       db.close();
     }

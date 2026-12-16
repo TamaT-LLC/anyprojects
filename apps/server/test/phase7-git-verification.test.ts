@@ -1477,6 +1477,20 @@ describe("Phase 7 Git Verification, Adopt/PR Gates, and OS Sandbox Runner", () =
     });
     expect(abortCheck.ok).toBe(false);
 
+    // 2b. prepareWorktreeBaseMerge clears stale aborted marker even after extra edits so sync_and_repair can recover
+    writeFileSync(join(wtAbort.worktreePath, "app.ts"), "export const value = 'worker-retry';\n");
+    const retryPrep = await prepareWorktreeBaseMerge({
+      repoId: "repo-cr",
+      repoPath,
+      worktreePath: wtAbort.worktreePath,
+      threadId: "th-abort",
+      newBaseSha: conflictSha,
+      latestCheckpointRef: cpAbort.refName,
+      semaphores,
+    });
+    expect(retryPrep.ok).toBe(true);
+    runGitSync(wtAbort.worktreePath, ["merge", "--abort"]);
+
     // 3. Stale MERGE_PARENT_MARKER already merged into HEAD is cleaned up (single-parent checkpoint)
     const headShaAbort = runGitSync(wtAbort.worktreePath, ["rev-parse", "HEAD"]);
     writeFileSync(join(abortGitDir, MERGE_PARENT_MARKER), `${headShaAbort}\n`);

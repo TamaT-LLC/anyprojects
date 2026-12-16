@@ -225,6 +225,12 @@ export type ThreadDiffHandler = (threadId: string) => Promise<ThreadDiffPayload>
 export type CreatePullRequestHandler = (
   commandId: string,
   payload: Extract<ClientCommandPayload, { type: "CreatePullRequest" }>,
+  decisionResolution?: {
+    readonly decisionId: string;
+    readonly optionId: string;
+    readonly responseNote?: string | null;
+    readonly recordToDecisionsDoc?: boolean;
+  },
 ) => Promise<ExecutedCommandResult>;
 
 export type CoordinatorPromptHandler = (
@@ -2331,9 +2337,86 @@ export class WsGateway {
     commandId: string,
     payload: Extract<ClientCommandPayload, { type: "ResolveDecision" }>,
   ): Promise<ExecutedCommandResult> {
-    // Idempotent replay of an already-committed command goes directly through CommandQueue.
-    if (this.mainDb.getCommandReceipt(commandId)) {
-      return this.commandQueue.enqueueClientCommand(commandId, payload);
+    // Idempotent replay of an already-committed command matches the translated command type
+    // stored in command_receipts (e.g. FinalizeArenaAdoption / DiscardArena / RecordPullRequestCreated).
+    const existingReceipt = this.mainDb.getCommandReceipt(commandId);
+    if (existingReceipt) {
+      if (existingReceipt.commandType === "ResolveDecision") {
+        return this.commandQueue.enqueueClientCommand(commandId, payload);
+      }
+      const decision = this.lookupDecision(payload.decisionId);
+      const decisionProjectId = decision ? (decision.projectId ?? CHAT_SCOPE) : null;
+      if (decision && decisionProjectId === payload.projectId && decision.kind === "adopt") {
+        const chosenOption = decision.options.find((opt) => opt.id === payload.optionId);
+        const chosenAction = chosenOption?.action ?? payload.optionId;
+        const state = this.commandQueue.getState();
+        const thread = decision.threadId ? state.threads[decision.threadId] : undefined;
+        const arena =
+          state.arenas[decision.sourceRefId] ??
+          (thread?.arenaGroupId ? state.arenas[thread.arenaGroupId] : undefined);
+        if (existingReceipt.commandType === "FinalizeArenaAdoption" && arena) {
+          const winnerThreadId = payload.optionId.startsWith("adopt:")
+            ? payload.optionId.slice("adopt:".length)
+            : chosenAction === "merge_local" ||
+                chosenAction === "merge" ||
+                chosenAction === "create_pr" ||
+                chosenAction === "pr"
+              ? decision.threadId
+              : null;
+          if (winnerThreadId) {
+            return this.commandQueue.enqueue({
+              commandId,
+              source: "runtime",
+              command: {
+                type: "FinalizeArenaAdoption",
+                projectId: payload.projectId,
+                arenaGroupId: arena.id,
+                winnerThreadId,
+              },
+            });
+          }
+        }
+        if (existingReceipt.commandType === "DiscardArena" && arena && chosenAction === "discard") {
+          return this.commandQueue.enqueue({
+            commandId,
+            source: "runtime",
+            command: {
+              type: "DiscardArena",
+              projectId: payload.projectId,
+              arenaGroupId: arena.id,
+            },
+          });
+        }
+        if (
+          existingReceipt.commandType === "RecordPullRequestCreated" &&
+          (chosenAction === "create_pr" || chosenAction === "pr") &&
+          decision.threadId &&
+          decision.status === "resolved" &&
+          decision.chosenOptionId === payload.optionId
+        ) {
+          const latestPr = state.prs[decision.threadId]?.at(-1);
+          return this.commandQueue.enqueue({
+            commandId,
+            source: "external",
+            command: {
+              type: "RecordPullRequestCreated",
+              projectId: payload.projectId,
+              pr: latestPr ?? {
+                threadId: decision.threadId,
+                repoId: thread?.repoId ?? "",
+                prUrl: "",
+                branchName: "",
+                title: "",
+                createdAt: 0,
+              },
+            },
+          });
+        }
+      }
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Command ID ${commandId} was already used by ${existingReceipt.commandType}`,
+      );
     }
 
     if (this.activeDecisionOps.has(payload.decisionId)) {
@@ -2475,20 +2558,17 @@ export class WsGateway {
                   ? payload.responseNote.trim()
                   : thread?.title?.trim() || "Adopt verified changes";
               const body = decision.evidence?.summary ?? "";
-              await this.createPullRequestHandler(`${commandId}:pr`, {
-                type: "CreatePullRequest",
-                projectId: payload.projectId,
-                threadId: decision.threadId,
-                title,
-                body,
-              });
-              return await this.commandQueue.enqueue({
+              return await this.createPullRequestHandler(
                 commandId,
-                source: "runtime",
-                command: {
-                  type: "ResolveDecision",
+                {
+                  type: "CreatePullRequest",
                   projectId: payload.projectId,
-                  decisionId: payload.decisionId,
+                  threadId: decision.threadId,
+                  title,
+                  body,
+                },
+                {
+                  decisionId: decision.id,
                   optionId: payload.optionId,
                   ...(payload.responseNote !== undefined
                     ? { responseNote: payload.responseNote }
@@ -2496,9 +2576,8 @@ export class WsGateway {
                   ...(payload.recordToDecisionsDoc !== undefined
                     ? { recordToDecisionsDoc: payload.recordToDecisionsDoc }
                     : {}),
-                  gitActionCompleted: true,
                 },
-              });
+              );
             } finally {
               release();
             }
@@ -2506,7 +2585,9 @@ export class WsGateway {
         } else if (decision.kind === "repair_exhausted") {
           if (
             chosenAction === "sync_and_repair" &&
-            (decision.reason === "merge_conflict" || decision.reason === "base_advanced_failure") &&
+            (decision.reason === "merge_conflict" ||
+              decision.reason === "base_advanced_failure" ||
+              decision.reason === "merge_conflict_unresolved") &&
             this.syncAndRepairDecisionHandler
           ) {
             return await this.syncAndRepairDecisionHandler(commandId, payload, decision);

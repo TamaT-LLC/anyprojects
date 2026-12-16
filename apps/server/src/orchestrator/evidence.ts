@@ -449,7 +449,9 @@ export function buildRepairExhaustedDecision(
     reason === "locked_tests_touched";
   const riskLevel: DecisionRiskLevel = highRisk ? "high" : "medium";
   const options: DecisionOption[] =
-    reason === "merge_conflict" || reason === "base_advanced_failure"
+    reason === "merge_conflict" ||
+    reason === "base_advanced_failure" ||
+    reason === "merge_conflict_unresolved"
       ? [
           {
             id: "sync_and_repair",
@@ -476,8 +478,7 @@ export function buildRepairExhaustedDecision(
       : reason === "verification_rejected" ||
           reason === "infrastructure_error" ||
           reason === "checkpoint_unavailable" ||
-          reason === "daemon_restarted" ||
-          reason === "merge_conflict_unresolved"
+          reason === "daemon_restarted"
         ? [
             {
               id: "rerun",

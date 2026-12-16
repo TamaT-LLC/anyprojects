@@ -789,9 +789,9 @@ export async function startAnyProjectsServer(
         }
 
         wsGateway.setThreadDiffHandler((threadId) => sessionManager.getThreadDiff(threadId));
-        wsGateway.setCreatePullRequestHandler((commandId, payload) =>
+        wsGateway.setCreatePullRequestHandler((commandId, payload, decisionResolution) =>
           commandQueue.withProjectOperation(payload.projectId, () =>
-            sessionManager.createPullRequest(commandId, payload),
+            sessionManager.createPullRequest(commandId, payload, decisionResolution),
           ),
         );
         wsGateway.setCoordinatorPromptHandler((commandId, payload) =>
