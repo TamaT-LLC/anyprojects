@@ -5,6 +5,7 @@ import {
   type E2eePairAuthPayload,
   type E2eeResumeAuthPayload,
   type E2eeServerAuthOkPayload,
+  type E2eeServerAuthRejectedPayload,
   type E2eeServerHelloFrame,
   type E2eeServerRevokedPayload,
   type EncryptedRouteHintEnvelope,
@@ -45,16 +46,21 @@ const WS_CLOSING = 2;
 const WS_CLOSED = 3;
 const WS_CLOSE_E2EE_PROTOCOL_ERROR = 4400;
 const WS_CLOSE_REMOTE_REVOKED = 4403;
+export const WS_CLOSE_LOCAL_BIOMETRIC_REQUIRED = 4404;
 const WS_CLOSE_REASON_MAX_BYTES = 123;
 
 const BASE64URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-const BASE64URL_LOOKUP: readonly number[] = (() => {
-  const table = new Array<number>(128).fill(-1);
+const BASE64URL_LOOKUP = (() => {
+  const table = new Int8Array(128).fill(-1);
   for (let i = 0; i < BASE64URL_ALPHABET.length; i += 1) {
     table[BASE64URL_ALPHABET.charCodeAt(i)] = i;
   }
   return table;
 })();
+const HEX_LUT: readonly string[] = Array.from({ length: 256 }, (_, i) =>
+  i.toString(16).padStart(2, "0"),
+);
+const PRE_PARSED_FRAME_SYMBOL = Symbol.for("anyprojects.ws.preParsedFrame");
 
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
 const P256_SPKI_PREFIX = new Uint8Array([
@@ -76,11 +82,23 @@ export type E2eeTransportErrorCode =
 
 export class E2eeTransportError extends Error {
   readonly code: E2eeTransportErrorCode;
+  readonly closeCode?: number;
+  readonly authPhaseRejected?: boolean;
 
-  constructor(code: E2eeTransportErrorCode, message: string) {
+  constructor(
+    code: E2eeTransportErrorCode,
+    message: string,
+    meta?: { readonly closeCode?: number; readonly authPhaseRejected?: boolean },
+  ) {
     super(message);
     this.name = "E2eeTransportError";
     this.code = code;
+    if (meta?.closeCode !== undefined) {
+      this.closeCode = meta.closeCode;
+    }
+    if (meta?.authPhaseRejected !== undefined) {
+      this.authPhaseRejected = meta.authPhaseRejected;
+    }
   }
 }
 
@@ -149,7 +167,8 @@ export interface E2eeSocketFactoryOptions {
     plaintext: string,
     target: E2eeSessionTarget,
     socketId?: number,
-  ) => void;
+    preParsed?: unknown,
+  ) => unknown;
   readonly onSocketReady?: (
     sendPlaintext: (data: string) => void,
     forceReconnect: () => void,
@@ -187,26 +206,33 @@ function getSubtle(): SubtleCrypto {
 }
 
 export function encodeBase64Url(bytes: Uint8Array): string {
-  let out = "";
   const len = bytes.length;
-  for (let i = 0; i < len; i += 3) {
-    const b0 = bytes[i];
-    if (b0 === undefined) {
-      break;
+  if (len === 0) {
+    return "";
+  }
+  const chunkSize = 0x6000; // multiple of 3 (24,576 bytes -> 32,768 chars)
+  let out = "";
+  for (let start = 0; start < len; start += chunkSize) {
+    const end = Math.min(len, start + chunkSize);
+    const charCodes: number[] = [];
+    for (let i = start; i < end; i += 3) {
+      const b0 = bytes[i] ?? 0;
+      const b1 = bytes[i + 1];
+      const b2 = bytes[i + 2];
+      const n1 = b1 ?? 0;
+      const n2 = b2 ?? 0;
+      charCodes.push(
+        BASE64URL_ALPHABET.charCodeAt(b0 >> 2),
+        BASE64URL_ALPHABET.charCodeAt(((b0 & 0x03) << 4) | (n1 >> 4)),
+      );
+      if (b1 !== undefined) {
+        charCodes.push(BASE64URL_ALPHABET.charCodeAt(((n1 & 0x0f) << 2) | (n2 >> 6)));
+      }
+      if (b2 !== undefined) {
+        charCodes.push(BASE64URL_ALPHABET.charCodeAt(n2 & 0x3f));
+      }
     }
-    const b1 = bytes[i + 1];
-    const b2 = bytes[i + 2];
-    const n1 = b1 ?? 0;
-    const n2 = b2 ?? 0;
-
-    out += BASE64URL_ALPHABET.charAt(b0 >> 2);
-    out += BASE64URL_ALPHABET.charAt(((b0 & 0x03) << 4) | (n1 >> 4));
-    if (b1 !== undefined) {
-      out += BASE64URL_ALPHABET.charAt(((n1 & 0x0f) << 2) | (n2 >> 6));
-    }
-    if (b2 !== undefined) {
-      out += BASE64URL_ALPHABET.charAt(n2 & 0x3f);
-    }
+    out += String.fromCharCode(...charCodes);
   }
   return out;
 }
@@ -235,21 +261,20 @@ export function decodeBase64Url(input: string, label = "base64url"): Uint8Array<
   const out = new Uint8Array(outLen);
   let outIdx = 0;
 
-  const lookup = (charIdx: number): number => {
-    const code = input.charCodeAt(charIdx);
-    if (code >= 128) {
-      return -1;
-    }
-    return BASE64URL_LOOKUP[code] ?? -1;
-  };
-
   let i = 0;
   for (; i + 4 <= end; i += 4) {
-    const c0 = lookup(i);
-    const c1 = lookup(i + 1);
-    const c2 = lookup(i + 2);
-    const c3 = lookup(i + 3);
-    if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) {
+    const k0 = input.charCodeAt(i);
+    const k1 = input.charCodeAt(i + 1);
+    const k2 = input.charCodeAt(i + 2);
+    const k3 = input.charCodeAt(i + 3);
+    if ((k0 | k1 | k2 | k3) >= 128) {
+      throw new E2eeTransportError("INVALID_INPUT", `${label} must be valid base64url`);
+    }
+    const c0 = BASE64URL_LOOKUP[k0] ?? -1;
+    const c1 = BASE64URL_LOOKUP[k1] ?? -1;
+    const c2 = BASE64URL_LOOKUP[k2] ?? -1;
+    const c3 = BASE64URL_LOOKUP[k3] ?? -1;
+    if ((c0 | c1 | c2 | c3) < 0) {
       throw new E2eeTransportError("INVALID_INPUT", `${label} must be valid base64url`);
     }
     out[outIdx] = (c0 << 2) | (c1 >> 4);
@@ -260,16 +285,21 @@ export function decodeBase64Url(input: string, label = "base64url"): Uint8Array<
 
   const rem = end - i;
   if (rem === 2) {
-    const c0 = lookup(i);
-    const c1 = lookup(i + 1);
+    const k0 = input.charCodeAt(i);
+    const k1 = input.charCodeAt(i + 1);
+    const c0 = k0 < 128 ? (BASE64URL_LOOKUP[k0] ?? -1) : -1;
+    const c1 = k1 < 128 ? (BASE64URL_LOOKUP[k1] ?? -1) : -1;
     if (c0 < 0 || c1 < 0 || (c1 & 0x0f) !== 0) {
       throw new E2eeTransportError("INVALID_INPUT", `${label} must be valid base64url`);
     }
     out[outIdx] = (c0 << 2) | (c1 >> 4);
   } else if (rem === 3) {
-    const c0 = lookup(i);
-    const c1 = lookup(i + 1);
-    const c2 = lookup(i + 2);
+    const k0 = input.charCodeAt(i);
+    const k1 = input.charCodeAt(i + 1);
+    const k2 = input.charCodeAt(i + 2);
+    const c0 = k0 < 128 ? (BASE64URL_LOOKUP[k0] ?? -1) : -1;
+    const c1 = k1 < 128 ? (BASE64URL_LOOKUP[k1] ?? -1) : -1;
+    const c2 = k2 < 128 ? (BASE64URL_LOOKUP[k2] ?? -1) : -1;
     if (c0 < 0 || c1 < 0 || c2 < 0 || (c2 & 0x03) !== 0) {
       throw new E2eeTransportError("INVALID_INPUT", `${label} must be valid base64url`);
     }
@@ -283,8 +313,7 @@ export function decodeBase64Url(input: string, label = "base64url"): Uint8Array<
 export function bytesToHex(bytes: Uint8Array): string {
   let out = "";
   for (let i = 0; i < bytes.length; i += 1) {
-    const byte = bytes[i] ?? 0;
-    out += byte.toString(16).padStart(2, "0");
+    out += HEX_LUT[bytes[i] ?? 0];
   }
   return out;
 }
@@ -788,6 +817,21 @@ function parseServerAuthOkPayload(value: unknown): E2eeServerAuthOkPayload | nul
   return value as unknown as E2eeServerAuthOkPayload;
 }
 
+function parseServerAuthRejectedPayload(value: unknown): E2eeServerAuthRejectedPayload | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return null;
+  }
+  const rec = value as Record<string, unknown>;
+  if (
+    rec["t"] !== "e2ee.auth.rejected" ||
+    typeof rec["hostId"] !== "string" ||
+    typeof rec["reason"] !== "string"
+  ) {
+    return null;
+  }
+  return value as unknown as E2eeServerAuthRejectedPayload;
+}
+
 function parseServerRevokedPayload(value: unknown): E2eeServerRevokedPayload | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return null;
@@ -811,11 +855,15 @@ function createCloseEvent(code: number, reason: string, wasClean: boolean): Clos
   return { code, reason, wasClean } as unknown as CloseEvent;
 }
 
-function createMessageEvent(data: string): MessageEvent {
-  if (typeof MessageEvent === "function") {
-    return new MessageEvent("message", { data });
+function createMessageEvent(data: string, preParsed?: unknown): MessageEvent {
+  const ev =
+    typeof MessageEvent === "function"
+      ? new MessageEvent("message", { data })
+      : ({ data } as unknown as MessageEvent);
+  if (preParsed !== undefined) {
+    (ev as unknown as Record<symbol, unknown>)[PRE_PARSED_FRAME_SYMBOL] = preParsed;
   }
-  return { data } as unknown as MessageEvent;
+  return ev;
 }
 
 function createBasicEvent(type: string): Event {
@@ -911,6 +959,7 @@ export function createE2eeSocketFactory(
     let closedNotified = false;
     let handshakeErrorNotified = false;
     let revokedNotified = false;
+    let authRejectedNotified = false;
     let rawCloseReceived = false;
     let authenticatedDeviceId: string | null = null;
     let wrapperCloseEmitted = false;
@@ -1212,6 +1261,35 @@ export function createE2eeSocketFactory(
         if (tryHandleAuthenticatedRevocation(authUnknown)) {
           return;
         }
+        const authRejected = parseServerAuthRejectedPayload(authUnknown);
+        if (authRejected) {
+          if (authRejected.hostId !== activeTarget.hostId) {
+            throw new E2eeTransportError(
+              "HANDSHAKE_FAILED",
+              "Auth rejection notice does not match active host session",
+            );
+          }
+          handshakePhase = "closed";
+          readyState = WS_CLOSED;
+          clearHandshakeTimer();
+          notifySocketClosedOnce();
+          if (!authRejectedNotified) {
+            authRejectedNotified = true;
+            notifyHandshakeErrorOnce(
+              new E2eeTransportError("HANDSHAKE_FAILED", authRejected.reason, {
+                closeCode: 4401,
+                authPhaseRejected: true,
+              }),
+            );
+          }
+          safeCloseRawSocket(activeRaw, 4401, authRejected.reason);
+          emitWrapperCloseOnce(
+            4401,
+            truncateUtf8Bytes(authRejected.reason, WS_CLOSE_REASON_MAX_BYTES),
+            true,
+          );
+          return;
+        }
         const authOk = parseServerAuthOkPayload(authUnknown);
         if (!authOk || authOk.hostId !== activeTarget.hostId) {
           throw new E2eeTransportError("HANDSHAKE_FAILED", "Expected e2ee.auth.ok payload");
@@ -1270,16 +1348,26 @@ export function createE2eeSocketFactory(
 
       if (handshakePhase === "established") {
         let parsedPlaintext: unknown;
-        try {
-          parsedPlaintext = JSON.parse(plaintext);
-        } catch {
-          parsedPlaintext = null;
+        // Fast-path: skip JSON.parse on normal stream/delta/snapshot frames that cannot carry
+        // an `e2ee.revoked` payload (also guarding against \uXXXX Unicode escapes).
+        if (plaintext.includes("e2ee.revoked") || plaintext.includes("\\u")) {
+          try {
+            parsedPlaintext = JSON.parse(plaintext);
+          } catch {
+            parsedPlaintext = undefined;
+          }
+          if (parsedPlaintext !== undefined && tryHandleAuthenticatedRevocation(parsedPlaintext)) {
+            return;
+          }
         }
-        if (parsedPlaintext !== null && tryHandleAuthenticatedRevocation(parsedPlaintext)) {
-          return;
-        }
-        options.onDecryptedMessage?.(plaintext, activeTarget, socketId);
-        wrapper.onmessage?.(createMessageEvent(plaintext));
+        const callbackParsed = options.onDecryptedMessage?.(
+          plaintext,
+          activeTarget,
+          socketId,
+          parsedPlaintext,
+        );
+        const sharedParsed = callbackParsed !== undefined ? callbackParsed : parsedPlaintext;
+        wrapper.onmessage?.(createMessageEvent(plaintext, sharedParsed));
       }
     };
 
@@ -1376,8 +1464,15 @@ export function createE2eeSocketFactory(
         handshakePhase = "closed";
         readyState = WS_CLOSED;
         const rawCode = ev?.code ?? 1006;
-        // Raw 4403 without an authenticated e2ee.revoked payload must not permanently purge credentials.
-        const code = rawCode === WS_CLOSE_REMOTE_REVOKED && !revokedNotified ? 1006 : rawCode;
+        // Raw 4403 without an authenticated e2ee.revoked payload must not permanently purge credentials,
+        // raw 4401 during pairing without an authenticated e2ee.auth.rejected payload must not discard
+        // an unused pairing ticket, and a remote server must never spoof local biometric lock (4404).
+        const code =
+          (rawCode === WS_CLOSE_REMOTE_REVOKED && !revokedNotified) ||
+          (rawCode === 4401 && target?.auth.kind === "pair" && !authRejectedNotified) ||
+          rawCode === WS_CLOSE_LOCAL_BIOMETRIC_REQUIRED
+            ? 1006
+            : rawCode;
         const reason = ev?.reason ?? "";
         notifySocketClosedOnce();
         if (!wasClosingByWrapper && wasHandshakeIncomplete) {
@@ -1385,6 +1480,7 @@ export function createE2eeSocketFactory(
             new E2eeTransportError(
               "HANDSHAKE_FAILED",
               reason || `WebSocket closed during E2EE handshake (${code})`,
+              { closeCode: code, authPhaseRejected: false },
             ),
           );
         }
@@ -1436,10 +1532,12 @@ export function createE2eeSocketFactory(
           if (handshakePhase === "closed") {
             return;
           }
-          failHandshake(
-            err instanceof Error ? err : new Error(String(err)),
-            WS_CLOSE_E2EE_PROTOCOL_ERROR,
-          );
+          const normalized = err instanceof Error ? err : new Error(String(err));
+          const closeCode =
+            normalized.name === "BiometricAuthError"
+              ? WS_CLOSE_LOCAL_BIOMETRIC_REQUIRED
+              : WS_CLOSE_E2EE_PROTOCOL_ERROR;
+          failHandshake(normalized, closeCode);
         },
       );
     }

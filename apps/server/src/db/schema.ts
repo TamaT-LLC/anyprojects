@@ -337,7 +337,15 @@ CREATE TABLE IF NOT EXISTS device_push_subscriptions (
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (device_id, push_token)
 );
-CREATE INDEX IF NOT EXISTS idx_push_subs_device ON device_push_subscriptions(device_id);
+
+-- Tracks the latest active pairing (device_id) that registered or unregistered an OS push token,
+-- so delayed RegisterPushSubscription frames from an older pairing cannot resurrect notifications
+-- after a newer pairing disabled/unregistered push notifications.
+CREATE TABLE IF NOT EXISTS push_token_claims (
+  push_token TEXT PRIMARY KEY,
+  owner_device_id TEXT NOT NULL REFERENCES device_tokens(id) ON DELETE CASCADE,
+  updated_at INTEGER NOT NULL
+);
 
 -- Phase 6: companion transport & sleep-prevention configuration (all transports default OFF).
 CREATE TABLE IF NOT EXISTS companion_settings (
@@ -493,6 +501,13 @@ CREATE INDEX IF NOT EXISTS idx_failover_project_created
   ON failover_suggestions(project_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_sub_dedupe_sub_order
   ON subscription_trigger_dedupe(subscription_id, event_seq DESC, triggered_at DESC);
+-- Replace redundant idx_push_subs_device (already covered by PRIMARY KEY(device_id, push_token))
+-- with ordered covering/lookup indexes for per-device listing and token-based deletion.
+DROP INDEX IF EXISTS idx_push_subs_device;
+CREATE INDEX IF NOT EXISTS idx_push_subs_device_updated
+  ON device_push_subscriptions(device_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_push_subs_token
+  ON device_push_subscriptions(push_token);
 `;
 
 export const JOURNAL_DB_SCHEMA_SQL = `

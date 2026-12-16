@@ -15,7 +15,7 @@ import type { MainDb } from "./db/main-db.js";
 import { OrchestratorError } from "./orchestrator/state-machine.js";
 import type { CompanionTransportManager } from "./remote/companion-manager.js";
 import type { HostIdentity } from "./remote/e2ee-crypto.js";
-import { type DevicePairingService, toPairedDeviceRecord } from "./remote/pairing.js";
+import type { DevicePairingService } from "./remote/pairing.js";
 import { resolveAllowedPushRelayOrigins, validatePushRelayUrl } from "./remote/push-dispatcher.js";
 import type { TailscaleService } from "./remote/tailscale.js";
 import { type CommandQueue, CommandQueueError } from "./runtime/command-queue.js";
@@ -48,14 +48,7 @@ export function createRemoteAuthenticator(
 ): RemoteAuthenticator {
   return {
     authenticate: (rawToken) => devicePairing.authenticateToken(rawToken, now()),
-    isDeviceActive: (deviceId) => {
-      const row = mainDb.getDeviceToken(deviceId);
-      if (!row) {
-        return false;
-      }
-      const record = toPairedDeviceRecord(row);
-      return record.revokedAt === null && (record.expiresAt === null || now() < record.expiresAt);
-    },
+    isDeviceActive: (deviceId) => mainDb.isDeviceTokenActive(deviceId, now()),
   };
 }
 
@@ -315,9 +308,10 @@ async function dispatchSystemCommand(
     case "UnregisterPushSubscription": {
       const remote = assertRemoteDeviceContext(authContext, payload.type);
       const pushToken = payload.pushToken?.trim();
-      deps.mainDb.deletePushSubscription(
+      deps.mainDb.deletePushSubscriptionsForDeviceOrToken(
         remote.deviceId,
         pushToken && pushToken.length > 0 ? pushToken : undefined,
+        now(),
       );
       return {};
     }

@@ -1174,4 +1174,406 @@ describe("Phase 6 PushNotificationDispatcher, DaemonLifecycle notifications, and
       vi.useRealTimers();
     }
   });
+
+  it("delivers distinct targets concurrently when maxConcurrency > 1 while serializing same-target jobs", async () => {
+    const mainDb = new MainDb(":memory:");
+    const hub = new DesktopNotificationHub();
+    const pairing = new DevicePairingService({ store: mainDb });
+    const genPub = async () => {
+      const kp = await globalThis.crypto.subtle.generateKey(
+        { name: "ECDSA", namedCurve: "P-256" },
+        true,
+        ["sign", "verify"],
+      );
+      return Buffer.from(await globalThis.crypto.subtle.exportKey("spki", kp.publicKey)).toString(
+        "base64url",
+      );
+    };
+    const devSlow = pairing.registerE2eeDevice({
+      deviceName: "Slow Phone",
+      scope: "full",
+      publicKeySpkiBase64Url: await genPub(),
+    });
+    const devFast = pairing.registerE2eeDevice({
+      deviceName: "Fast Phone",
+      scope: "full",
+      publicKeySpkiBase64Url: await genPub(),
+    });
+    for (const [dev, tok] of [
+      [devSlow, "tok-slow"],
+      [devFast, "tok-fast"],
+    ] as const) {
+      mainDb.upsertPushSubscription({
+        deviceId: dev.device.id,
+        platform: "ios",
+        pushToken: tok,
+        privacyMode: "summary",
+        filter: DEFAULT_PUSH_SUBSCRIPTION_FILTER,
+        relayUrl: "https://relay.example.com",
+        updatedAt: 100,
+      });
+    }
+
+    let releaseSlow!: () => void;
+    const slowBlocked = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    const order: string[] = [];
+    const lookupCalls: string[] = [];
+
+    const dispatcher = new PushNotificationDispatcher({
+      hostId: "host-conc",
+      notificationHub: hub,
+      listActiveSubscriptions: () => mainDb.listActivePushSubscriptions(Date.now()),
+      getActiveSubscription: (deviceId, pushToken) => {
+        lookupCalls.push(`${deviceId}:${pushToken}`);
+        return mainDb.getActivePushSubscription(deviceId, pushToken, Date.now());
+      },
+      deleteSubscription: (id, tok, relay, updatedAt) =>
+        mainDb.deletePushSubscription(id, tok, relay, updatedAt),
+      isDeviceForeground: () => false,
+      getActiveRoutes: () => [],
+      relayUrl: "https://relay.example.com",
+      maxConcurrency: 4,
+      fetchFn: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          pushToken: string;
+          title: string;
+        };
+        order.push(`start:${body.pushToken}:${body.title}`);
+        if (body.pushToken === "tok-slow") {
+          await slowBlocked;
+        }
+        order.push(`end:${body.pushToken}:${body.title}`);
+        return { ok: true, status: 200, json: async () => ({ status: "sent" }) };
+      },
+    });
+
+    hub.publish({
+      kind: "worker_finished",
+      projectId: "proj-conc",
+      title: "Event1",
+      body: "Body1",
+    });
+
+    // Fast target must complete BEFORE slow target is unblocked (no head-of-line blocking)
+    await vi.waitFor(() => {
+      expect(order).toContain("end:tok-fast:Event1");
+    });
+    expect(order).not.toContain("end:tok-slow:Event1");
+    expect(lookupCalls.length).toBeGreaterThanOrEqual(2);
+
+    releaseSlow();
+    await dispatcher.flush();
+    expect(order).toContain("end:tok-slow:Event1");
+    dispatcher.close();
+    mainDb.close();
+  });
+
+  it("schedules retry wakeup timer while another target remains in-flight when concurrency slots are available", async () => {
+    const mainDb = new MainDb(":memory:");
+    const pairing = new DevicePairingService({ store: mainDb });
+    const hub = new DesktopNotificationHub();
+    const genPub = async () => {
+      const kp = await globalThis.crypto.subtle.generateKey(
+        { name: "ECDSA", namedCurve: "P-256" },
+        true,
+        ["sign", "verify"],
+      );
+      return Buffer.from(await globalThis.crypto.subtle.exportKey("spki", kp.publicKey)).toString(
+        "base64url",
+      );
+    };
+    const devSlow = pairing.registerE2eeDevice({
+      deviceName: "Slow Retry",
+      scope: "supervisor",
+      publicKeySpkiBase64Url: await genPub(),
+    });
+    const devRetry = pairing.registerE2eeDevice({
+      deviceName: "Fast Retry",
+      scope: "supervisor",
+      publicKeySpkiBase64Url: await genPub(),
+    });
+    for (const [deviceId, token] of [
+      [devSlow.device.id, "tok-slow"],
+      [devRetry.device.id, "tok-retry"],
+    ] as const) {
+      mainDb.upsertPushSubscription({
+        deviceId,
+        platform: "ios",
+        pushToken: token,
+        privacyMode: "summary",
+        filter: DEFAULT_PUSH_SUBSCRIPTION_FILTER,
+        relayUrl: "https://relay.example.com",
+        updatedAt: 100,
+      });
+    }
+
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    let retryAttempts = 0;
+    const completed: string[] = [];
+
+    const dispatcher = new PushNotificationDispatcher({
+      hostId: "host-retry-wakeup",
+      notificationHub: hub,
+      listActiveSubscriptions: () => mainDb.listActivePushSubscriptions(Date.now()),
+      getActiveSubscription: (deviceId, pushToken) =>
+        mainDb.getActivePushSubscription(deviceId, pushToken, Date.now()),
+      deleteSubscription: (id, tok, relay, updatedAt) =>
+        mainDb.deletePushSubscription(id, tok, relay, updatedAt),
+      isDeviceForeground: () => false,
+      getActiveRoutes: () => [],
+      relayUrl: "https://relay.example.com",
+      maxConcurrency: 2,
+      retryDelayMs: 20,
+      maxRetries: 1,
+      fetchFn: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { pushToken: string };
+        if (body.pushToken === "tok-slow") {
+          await slowGate;
+          completed.push("tok-slow");
+          return { ok: true, status: 200, json: async () => ({ status: "sent" }) };
+        }
+        retryAttempts += 1;
+        if (retryAttempts === 1) {
+          return { ok: false, status: 503, json: async () => ({ status: "error" }) };
+        }
+        completed.push("tok-retry");
+        return { ok: true, status: 200, json: async () => ({ status: "sent" }) };
+      },
+    });
+
+    hub.publish({
+      kind: "worker_finished",
+      projectId: "proj-retry-wakeup",
+      title: "Event",
+      body: "Body",
+    });
+
+    // Retry target must fire its backoff wakeup and complete while tok-slow is still blocked.
+    await vi.waitFor(
+      () => {
+        expect(completed).toContain("tok-retry");
+      },
+      { timeout: 1_500 },
+    );
+    expect(retryAttempts).toBe(2);
+    expect(completed).not.toContain("tok-slow");
+
+    releaseSlow();
+    await dispatcher.flush();
+    expect(completed).toEqual(["tok-retry", "tok-slow"]);
+    dispatcher.close();
+
+    // Exception in getActiveRoutes() must not drop queued push jobs or wedge flush()/target lock
+    const fallbackDelivered: string[] = [];
+    const fallbackDispatcher = new PushNotificationDispatcher({
+      hostId: "host-routes-throw",
+      notificationHub: hub,
+      listActiveSubscriptions: () => mainDb.listActivePushSubscriptions(Date.now()),
+      getActiveSubscription: (deviceId, pushToken) =>
+        mainDb.getActivePushSubscription(deviceId, pushToken, Date.now()),
+      deleteSubscription: (id, tok, relay, updatedAt) =>
+        mainDb.deletePushSubscription(id, tok, relay, updatedAt),
+      isDeviceForeground: () => false,
+      getActiveRoutes: () => {
+        throw new Error("networkInterfaces unavailable");
+      },
+      relayUrl: "https://relay.example.com",
+      fetchFn: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { pushToken: string };
+        fallbackDelivered.push(body.pushToken);
+        return { ok: true, status: 200, json: async () => ({ status: "sent" }) };
+      },
+    });
+    hub.publish({
+      kind: "worker_finished",
+      projectId: "proj-routes-throw",
+      title: "Fallback",
+      body: "Delivered without route hint",
+    });
+    await fallbackDispatcher.flush();
+    expect(fallbackDelivered.sort()).toEqual(["tok-retry", "tok-slow"]);
+    fallbackDispatcher.close();
+
+    // When maxConcurrency slots are full, drainQueue must NOT perform O(Q) lookups for deferred jobs
+    let releaseSingle!: () => void;
+    const singleGate = new Promise<void>((resolve) => {
+      releaseSingle = resolve;
+    });
+    let pointLookupCount = 0;
+    const cappedDispatcher = new PushNotificationDispatcher({
+      hostId: "host-cap-lookups",
+      notificationHub: hub,
+      listActiveSubscriptions: () => mainDb.listActivePushSubscriptions(Date.now()),
+      getActiveSubscription: (deviceId, pushToken) => {
+        pointLookupCount += 1;
+        return mainDb.getActivePushSubscription(deviceId, pushToken, Date.now());
+      },
+      deleteSubscription: (id, tok, relay, updatedAt) =>
+        mainDb.deletePushSubscription(id, tok, relay, updatedAt),
+      isDeviceForeground: () => false,
+      getActiveRoutes: () => [],
+      relayUrl: "https://relay.example.com",
+      maxConcurrency: 1,
+      fetchFn: async () => {
+        await singleGate;
+        return { ok: true, status: 200, json: async () => ({ status: "sent" }) };
+      },
+    });
+    hub.publish({
+      kind: "worker_finished",
+      projectId: "proj-cap",
+      title: "Cap",
+      body: "Bounded lookups",
+    });
+    // Only 1 of the 2 queued targets should be looked up while the single slot is occupied,
+    // and additional enqueues while saturated must skip O(Q) queue rebuilding.
+    expect(pointLookupCount).toBe(1);
+    const pendingRefWhileFull = (cappedDispatcher as unknown as { pendingJobs: unknown[] })
+      .pendingJobs;
+    hub.publish({
+      kind: "worker_finished",
+      projectId: "proj-cap-2",
+      title: "Cap 2",
+      body: "No O(Q) rebuild while saturated",
+    });
+    expect(pointLookupCount).toBe(1);
+    expect((cappedDispatcher as unknown as { pendingJobs: unknown[] }).pendingJobs).toBe(
+      pendingRefWhileFull,
+    );
+    releaseSingle();
+    await cappedDispatcher.flush();
+    expect(pointLookupCount).toBe(4);
+    cappedDispatcher.close();
+
+    // Re-pairing the same physical phone (same pushToken, new deviceId) atomically replaces the
+    // stale deviceId's push subscription so only 1 notification is sent with the new privacyMode,
+    // and unregistering from the new deviceId clears stale rows even when push was toggled off.
+    const oldDev = pairing.registerE2eeDevice({
+      deviceName: "Phone Old",
+      scope: "full",
+      publicKeySpkiBase64Url: await genPub(),
+    }).device;
+    const newDev = pairing.registerE2eeDevice({
+      deviceName: "Phone New",
+      scope: "full",
+      publicKeySpkiBase64Url: await genPub(),
+    }).device;
+    mainDb.upsertPushSubscription({
+      deviceId: oldDev.id,
+      platform: "ios",
+      pushToken: "tok-repaired-same-phone",
+      privacyMode: "summary",
+      filter: DEFAULT_PUSH_SUBSCRIPTION_FILTER,
+      updatedAt: Date.now(),
+    });
+    mainDb.upsertPushSubscription({
+      deviceId: newDev.id,
+      platform: "ios",
+      pushToken: "tok-repaired-same-phone",
+      privacyMode: "redacted",
+      filter: DEFAULT_PUSH_SUBSCRIPTION_FILTER,
+      updatedAt: Date.now() + 1,
+    });
+    const repairedActive = mainDb
+      .listActivePushSubscriptions(Date.now() + 2)
+      .filter((s) => s.pushToken === "tok-repaired-same-phone");
+    expect(repairedActive).toHaveLength(1);
+    expect(repairedActive[0]?.deviceId).toBe(newDev.id);
+    expect(repairedActive[0]?.privacyMode).toBe("redacted");
+
+    // Delayed RegisterPushSubscription from OLDER pairing (`oldDev`) MUST NOT overwrite `newDev`
+    // or downgrade privacyMode back from `redacted` to `summary`!
+    mainDb.upsertPushSubscription({
+      deviceId: oldDev.id,
+      platform: "ios",
+      pushToken: "tok-repaired-same-phone",
+      privacyMode: "summary",
+      filter: DEFAULT_PUSH_SUBSCRIPTION_FILTER,
+      updatedAt: Date.now() + 2,
+    });
+    const afterDelayedOldReg = mainDb
+      .listActivePushSubscriptions(Date.now() + 3)
+      .filter((s) => s.pushToken === "tok-repaired-same-phone");
+    expect(afterDelayedOldReg).toHaveLength(1);
+    expect(afterDelayedOldReg[0]?.deviceId).toBe(newDev.id);
+    expect(afterDelayedOldReg[0]?.privacyMode).toBe("redacted");
+
+    // Delayed unregister from the OLDER pairing (`oldDev`) MUST NOT delete `newDev`'s newer subscription!
+    const staleDeleteCount = mainDb.deletePushSubscriptionsForDeviceOrToken(
+      oldDev.id,
+      "tok-repaired-same-phone",
+    );
+    expect(staleDeleteCount).toBe(0);
+    expect(
+      mainDb
+        .listActivePushSubscriptions(Date.now() + 2)
+        .filter((s) => s.pushToken === "tok-repaired-same-phone"),
+    ).toHaveLength(1);
+
+    // Unregister from a third re-paired deviceId with push OFF clears the stale token row too
+    const thirdDev = pairing.registerE2eeDevice({
+      deviceName: "Phone Third",
+      scope: "full",
+      publicKeySpkiBase64Url: await genPub(),
+    }).device;
+    const deletedCount = mainDb.deletePushSubscriptionsForDeviceOrToken(
+      thirdDev.id,
+      "tok-repaired-same-phone",
+    );
+    expect(deletedCount).toBe(1);
+    expect(
+      mainDb
+        .listActivePushSubscriptions(Date.now() + 3)
+        .filter((s) => s.pushToken === "tok-repaired-same-phone"),
+    ).toHaveLength(0);
+
+    // Even AFTER thirdDev unregistered (0 rows in device_push_subscriptions), delayed
+    // RegisterPushSubscription from older pairings (`oldDev` / `newDev`) MUST stay blocked!
+    mainDb.upsertPushSubscription({
+      deviceId: oldDev.id,
+      platform: "ios",
+      pushToken: "tok-repaired-same-phone",
+      privacyMode: "summary",
+      filter: DEFAULT_PUSH_SUBSCRIPTION_FILTER,
+      updatedAt: Date.now() + 4,
+    });
+    expect(
+      mainDb
+        .listActivePushSubscriptions(Date.now() + 5)
+        .filter((s) => s.pushToken === "tok-repaired-same-phone"),
+    ).toHaveLength(0);
+
+    // Token-scoped unregister for a rotated old token MUST NOT delete the same device's new token
+    mainDb.upsertPushSubscription({
+      deviceId: thirdDev.id,
+      platform: "ios",
+      pushToken: "tok-rotated-old",
+      privacyMode: "summary",
+      filter: DEFAULT_PUSH_SUBSCRIPTION_FILTER,
+      updatedAt: Date.now() + 6,
+    });
+    mainDb.upsertPushSubscription({
+      deviceId: thirdDev.id,
+      platform: "ios",
+      pushToken: "tok-rotated-new",
+      privacyMode: "redacted",
+      filter: DEFAULT_PUSH_SUBSCRIPTION_FILTER,
+      updatedAt: Date.now() + 7,
+    });
+    expect(
+      mainDb.deletePushSubscriptionsForDeviceOrToken(
+        thirdDev.id,
+        "tok-rotated-old",
+        Date.now() + 8,
+      ),
+    ).toBe(1);
+    const remainingRotated = mainDb.listPushSubscriptionsForDevice(thirdDev.id);
+    expect(remainingRotated.map((r) => r.pushToken)).toEqual(["tok-rotated-new"]);
+    mainDb.close();
+  });
 });

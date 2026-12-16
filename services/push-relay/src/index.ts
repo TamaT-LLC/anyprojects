@@ -69,6 +69,7 @@ export interface PushRelayEnv {
 }
 
 export const DEFAULT_MAX_BODY_BYTES = 64 * 1024;
+const TEXT_DECODER = new TextDecoder();
 const DEFAULT_IP_RATE_LIMIT: TokenBucketOptions = {
   capacity: 60,
   refillRatePerSecond: 10,
@@ -77,21 +78,6 @@ const DEFAULT_TOKEN_RATE_LIMIT: TokenBucketOptions = {
   capacity: 30,
   refillRatePerSecond: 5,
 };
-
-function jsonResponse(
-  body: unknown,
-  status: number,
-  extraHeaders?: Record<string, string>,
-): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      "content-type": "application/json; charset=utf-8",
-      "cache-control": "no-store",
-      ...extraHeaders,
-    },
-  });
-}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -256,11 +242,26 @@ function validatePushDispatchRequest(
   return { ok: true, value: validated };
 }
 
-class BodyPayloadTooLargeError extends Error {
+export class BodyPayloadTooLargeError extends Error {
   constructor() {
     super("Request payload exceeds maxBodyBytes");
     this.name = "BodyPayloadTooLargeError";
   }
+}
+
+export interface PushRelayCoreRequest {
+  readonly method: string;
+  readonly pathname: string;
+  readonly clientIp: string;
+  readonly contentLengthHeader: string | null;
+  readonly bodyText?: string;
+  readonly readBodyText?: () => Promise<string>;
+}
+
+export interface PushRelayCoreResponse {
+  readonly status: number;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly bodyJson?: string;
 }
 
 async function readBoundedBodyText(request: Request, maxBodyBytes: number): Promise<string> {
@@ -289,13 +290,19 @@ async function readBoundedBodyText(request: Request, maxBodyBytes: number): Prom
   } finally {
     reader.releaseLock();
   }
+  if (chunks.length === 0) {
+    return "";
+  }
+  if (chunks.length === 1) {
+    return TEXT_DECODER.decode(chunks[0]);
+  }
   const combined = new Uint8Array(totalBytes);
   let offset = 0;
   for (const chunk of chunks) {
     combined.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder().decode(combined);
+  return TEXT_DECODER.decode(combined);
 }
 
 function readEnvValue(env: PushRelayEnv, ...keys: readonly string[]): string | undefined {
@@ -362,13 +369,25 @@ export function createConfigFromEnv(env: PushRelayEnv): PushRelayConfig {
   };
 }
 
+function coreJsonResponse(
+  body: unknown,
+  status: number,
+  extraHeaders?: Record<string, string>,
+): PushRelayCoreResponse {
+  return {
+    status,
+    ...(extraHeaders !== undefined ? { headers: extraHeaders } : {}),
+    bodyJson: JSON.stringify(body),
+  };
+}
+
 /**
- * Stateless Web Fetch Push Relay handler.
- * Performs zero DB/disk persistence and never logs notification titles, bodies, tokens, or encryptedRoutesHint.
+ * Transport-agnostic core Push Relay dispatcher used directly by the Node HTTP server
+ * (avoiding Web Request/Response & ReadableStream copying) and wrapped by `createPushRelayHandler`.
  */
-export function createPushRelayHandler(
+export function createPushRelayCoreHandler(
   config: PushRelayConfig = {},
-): (request: Request) => Promise<Response> {
+): (request: PushRelayCoreRequest) => Promise<PushRelayCoreResponse> {
   const maxBodyBytes = config.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   const now = config.now;
 
@@ -405,39 +424,36 @@ export function createPushRelayHandler(
         })
       : undefined;
 
-  return async (request: Request): Promise<Response> => {
-    const url = new URL(request.url);
-    const pathname = url.pathname;
+  const healthBodyJson = JSON.stringify({
+    ok: true,
+    service: "anyprojects-push-relay",
+    apnsConfigured: apnsClient !== undefined,
+    fcmConfigured: fcmClient !== undefined,
+  });
+
+  return async (request: PushRelayCoreRequest): Promise<PushRelayCoreResponse> => {
+    const { pathname, method } = request;
 
     if (pathname === "/health") {
-      if (request.method !== "GET" && request.method !== "HEAD") {
-        return jsonResponse({ ok: false, error: "method_not_allowed" }, 405, {
+      if (method !== "GET" && method !== "HEAD") {
+        return coreJsonResponse({ ok: false, error: "method_not_allowed" }, 405, {
           allow: "GET, HEAD",
         });
       }
-      if (request.method === "HEAD") {
-        return new Response(null, { status: 200, headers: { "cache-control": "no-store" } });
+      if (method === "HEAD") {
+        return { status: 200 };
       }
-      return jsonResponse(
-        {
-          ok: true,
-          service: "anyprojects-push-relay",
-          apnsConfigured: apnsClient !== undefined,
-          fcmConfigured: fcmClient !== undefined,
-        },
-        200,
-      );
+      return { status: 200, bodyJson: healthBodyJson };
     }
 
     if (pathname === "/v1/push") {
-      if (request.method !== "POST") {
-        return jsonResponse({ ok: false, error: "method_not_allowed" }, 405, { allow: "POST" });
+      if (method !== "POST") {
+        return coreJsonResponse({ ok: false, error: "method_not_allowed" }, 405, { allow: "POST" });
       }
 
-      const clientIp = extractClientIp(request);
-      const ipDecision = ipLimiter.consume(`ip:${clientIp}`);
+      const ipDecision = ipLimiter.consume(`ip:${request.clientIp}`);
       if (!ipDecision.allowed) {
-        return jsonResponse(
+        return coreJsonResponse(
           {
             ok: false,
             error: "rate_limited",
@@ -448,37 +464,43 @@ export function createPushRelayHandler(
         );
       }
 
-      const contentLengthHeader = request.headers.get("content-length");
-      if (contentLengthHeader !== null) {
-        const declaredLength = Number.parseInt(contentLengthHeader, 10);
+      if (request.contentLengthHeader !== null) {
+        const declaredLength = Number.parseInt(request.contentLengthHeader, 10);
         if (Number.isFinite(declaredLength) && declaredLength > maxBodyBytes) {
-          return jsonResponse({ ok: false, error: "payload_too_large" }, 413);
+          return coreJsonResponse({ ok: false, error: "payload_too_large" }, 413);
         }
       }
 
       let rawBody: string;
-      try {
-        rawBody = await readBoundedBodyText(request, maxBodyBytes);
-      } catch (err) {
-        if (err instanceof BodyPayloadTooLargeError) {
-          return jsonResponse({ ok: false, error: "payload_too_large" }, 413);
+      if (request.bodyText !== undefined) {
+        rawBody = request.bodyText;
+      } else {
+        try {
+          rawBody = request.readBodyText ? await request.readBodyText() : "";
+        } catch (err) {
+          if (err instanceof BodyPayloadTooLargeError) {
+            return coreJsonResponse({ ok: false, error: "payload_too_large" }, 413);
+          }
+          return coreJsonResponse(
+            { ok: false, error: "invalid_request", message: "Unreadable body" },
+            400,
+          );
         }
-        return jsonResponse(
-          { ok: false, error: "invalid_request", message: "Unreadable body" },
-          400,
-        );
       }
 
       let parsedJson: unknown;
       try {
         parsedJson = JSON.parse(rawBody);
       } catch {
-        return jsonResponse({ ok: false, error: "invalid_request", message: "Invalid JSON" }, 400);
+        return coreJsonResponse(
+          { ok: false, error: "invalid_request", message: "Invalid JSON" },
+          400,
+        );
       }
 
       const validation = validatePushDispatchRequest(parsedJson);
       if (!validation.ok) {
-        return jsonResponse(
+        return coreJsonResponse(
           { ok: false, error: "invalid_request", message: validation.message },
           400,
         );
@@ -488,7 +510,7 @@ export function createPushRelayHandler(
       const tokenHash = await hashRateLimitKey(payload.pushToken);
       const tokenDecision = tokenLimiter.consume(`tok:${tokenHash}`);
       if (!tokenDecision.allowed) {
-        return jsonResponse(
+        return coreJsonResponse(
           {
             ok: false,
             error: "rate_limited",
@@ -501,7 +523,7 @@ export function createPushRelayHandler(
 
       const client = payload.platform === "ios" ? apnsClient : fcmClient;
       if (client === undefined) {
-        return jsonResponse(
+        return coreJsonResponse(
           {
             ok: false,
             error: "platform_not_configured",
@@ -513,19 +535,24 @@ export function createPushRelayHandler(
 
       const result = await client.send(payload);
       if (result.ok) {
-        return jsonResponse(result, 200);
+        return coreJsonResponse(result, 200);
       }
       if (result.status === "unregistered") {
-        return jsonResponse(result, 410);
+        return coreJsonResponse(result, 410);
       }
       if (result.httpStatus === 429) {
-        return jsonResponse(
+        return coreJsonResponse(
           result,
           429,
           result.retryAfter !== undefined ? { "retry-after": result.retryAfter } : undefined,
         );
       }
-      if (result.httpStatus >= 400 && result.httpStatus < 500 && result.httpStatus !== 408) {
+      if (
+        result.httpStatus >= 400 &&
+        result.httpStatus < 500 &&
+        result.httpStatus !== 401 &&
+        result.httpStatus !== 408
+      ) {
         const permanentStatus =
           result.httpStatus === 400 ||
           result.httpStatus === 403 ||
@@ -534,36 +561,103 @@ export function createPushRelayHandler(
           result.httpStatus === 413
             ? result.httpStatus
             : 400;
-        return jsonResponse(result, permanentStatus);
+        return coreJsonResponse(result, permanentStatus);
       }
-      return jsonResponse(result, 502);
+      return coreJsonResponse(result, 502);
     }
 
-    return jsonResponse({ ok: false, error: "not_found" }, 404);
+    return coreJsonResponse({ ok: false, error: "not_found" }, 404);
   };
 }
 
-let cachedWorkerKey: string | undefined;
+/**
+ * Stateless Web Fetch Push Relay handler.
+ * Performs zero DB/disk persistence and never logs notification titles, bodies, tokens, or encryptedRoutesHint.
+ */
+export function createPushRelayHandler(
+  config: PushRelayConfig = {},
+): (request: Request) => Promise<Response> {
+  const maxBodyBytes = config.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+  const coreHandler = createPushRelayCoreHandler(config);
+
+  return async (request: Request): Promise<Response> => {
+    const pathname = new URL(request.url).pathname;
+    const res = await coreHandler({
+      method: request.method,
+      pathname,
+      clientIp: extractClientIp(request),
+      contentLengthHeader: request.headers.get("content-length"),
+      readBodyText: () => readBoundedBodyText(request, maxBodyBytes),
+    });
+    if (res.bodyJson === undefined) {
+      return new Response(null, {
+        status: res.status,
+        headers: {
+          "cache-control": "no-store",
+          ...res.headers,
+        },
+      });
+    }
+    return new Response(res.bodyJson, {
+      status: res.status,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+        ...res.headers,
+      },
+    });
+  };
+}
+
+type WorkerEnvTuple = readonly [
+  string | undefined,
+  string | undefined,
+  string | undefined,
+  string | undefined,
+  string | undefined,
+  string | undefined,
+  string | undefined,
+  string | undefined,
+];
+
+let cachedWorkerEnv: WorkerEnvTuple | undefined;
 let cachedWorkerHandler: ((request: Request) => Promise<Response>) | undefined;
 
-function workerEnvCacheKey(env: PushRelayEnv): string {
+function readWorkerEnvTuple(env: PushRelayEnv): WorkerEnvTuple {
   return [
-    env.ANYPROJECTS_PUSH_RELAY_APNS_TEAM_ID ?? env.APNS_TEAM_ID ?? "",
-    env.ANYPROJECTS_PUSH_RELAY_APNS_KEY_ID ?? env.APNS_KEY_ID ?? "",
-    env.ANYPROJECTS_PUSH_RELAY_APNS_BUNDLE_ID ?? env.APNS_BUNDLE_ID ?? "",
-    env.ANYPROJECTS_PUSH_RELAY_APNS_PRIVATE_KEY ?? env.APNS_PRIVATE_KEY ?? "",
-    env.ANYPROJECTS_PUSH_RELAY_APNS_SANDBOX ?? env.APNS_SANDBOX ?? "",
-    env.ANYPROJECTS_PUSH_RELAY_FCM_PROJECT_ID ?? env.FCM_PROJECT_ID ?? "",
-    env.ANYPROJECTS_PUSH_RELAY_FCM_CLIENT_EMAIL ?? env.FCM_CLIENT_EMAIL ?? "",
-    env.ANYPROJECTS_PUSH_RELAY_FCM_PRIVATE_KEY ?? env.FCM_PRIVATE_KEY ?? "",
-  ].join("|");
+    env.ANYPROJECTS_PUSH_RELAY_APNS_TEAM_ID ?? env.APNS_TEAM_ID,
+    env.ANYPROJECTS_PUSH_RELAY_APNS_KEY_ID ?? env.APNS_KEY_ID,
+    env.ANYPROJECTS_PUSH_RELAY_APNS_BUNDLE_ID ?? env.APNS_BUNDLE_ID,
+    env.ANYPROJECTS_PUSH_RELAY_APNS_PRIVATE_KEY ?? env.APNS_PRIVATE_KEY,
+    env.ANYPROJECTS_PUSH_RELAY_APNS_SANDBOX ?? env.APNS_SANDBOX,
+    env.ANYPROJECTS_PUSH_RELAY_FCM_PROJECT_ID ?? env.FCM_PROJECT_ID,
+    env.ANYPROJECTS_PUSH_RELAY_FCM_CLIENT_EMAIL ?? env.FCM_CLIENT_EMAIL,
+    env.ANYPROJECTS_PUSH_RELAY_FCM_PRIVATE_KEY ?? env.FCM_PRIVATE_KEY,
+  ];
+}
+
+function workerEnvMatches(a: WorkerEnvTuple, b: WorkerEnvTuple): boolean {
+  return (
+    a[0] === b[0] &&
+    a[1] === b[1] &&
+    a[2] === b[2] &&
+    a[3] === b[3] &&
+    a[4] === b[4] &&
+    a[5] === b[5] &&
+    a[6] === b[6] &&
+    a[7] === b[7]
+  );
 }
 
 const workerEntry = {
   async fetch(request: Request, env: PushRelayEnv = {}): Promise<Response> {
-    const key = workerEnvCacheKey(env);
-    if (cachedWorkerHandler === undefined || cachedWorkerKey !== key) {
-      cachedWorkerKey = key;
+    const nextEnv = readWorkerEnvTuple(env);
+    if (
+      cachedWorkerHandler === undefined ||
+      cachedWorkerEnv === undefined ||
+      !workerEnvMatches(cachedWorkerEnv, nextEnv)
+    ) {
+      cachedWorkerEnv = nextEnv;
       cachedWorkerHandler = createPushRelayHandler(createConfigFromEnv(env));
     }
     return cachedWorkerHandler(request);

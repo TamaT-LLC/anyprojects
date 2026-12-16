@@ -340,6 +340,19 @@ describe("Phase 5 Web store, remote auth, subscriptions, and drain UX", () => {
     vi.advanceTimersByTime(10_000);
     expect(sockets).toHaveLength(2);
 
+    // 4404: local biometric lock pauses auto-reconnect without raising RemotePairingGate
+    client.reconnectNow();
+    expect(sockets).toHaveLength(3);
+    sockets[2]?.simulateOpen();
+    sockets[2]?.simulateClose(4404, "User cancelled biometric unlock");
+    expect(client.authState()).toBe("ok");
+    expect(client.status()).toBe("disconnected");
+    vi.advanceTimersByTime(10_000);
+    expect(sockets).toHaveLength(3);
+    // Explicit user reconnect resumes cleanly
+    client.reconnectNow();
+    expect(sockets).toHaveLength(4);
+
     client.dispose();
   });
 

@@ -65,7 +65,7 @@ function createSequencedHarness() {
 }
 
 describe("DB PRAGMAs, Indexes, and Query Plan Invariants", () => {
-  it("configures safe durable PRAGMAs on file-backed MainDb and JournalDb and reopens cleanly", () => {
+  it("configures safe durable PRAGMAs on file-backed MainDb and JournalDb and reopens cleanly", async () => {
     const dir = createTempDir();
     const mainPath = join(dir, "main.db");
     const journalPath = join(dir, "journal.db");
@@ -114,6 +114,76 @@ describe("DB PRAGMAs, Indexes, and Query Plan Invariants", () => {
       expect(journal.listAll()).toHaveLength(1);
       journal.deleteByTurn("turn-1");
       expect(journal.listAll()).toHaveLength(0);
+
+      // Transient SQLite transaction error during periodic timer flush must NOT crash,
+      // must NOT corrupt totalUpserts/persisted index, and must restore unsuperseded pending entries for retry.
+      const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const upsertsBeforeFail = journal.totalUpserts;
+        rawJournalDb.exec(`
+          CREATE TRIGGER fail_msg_2 BEFORE INSERT ON inflight_messages
+          WHEN NEW.message_id = 'm-fail'
+          BEGIN SELECT RAISE(ABORT, 'simulated disk full'); END;
+        `);
+        journal.recordInflight({
+          messageId: "m-ok",
+          threadId: "th-1",
+          turnId: "turn-retry",
+          text: "first",
+        });
+        journal.recordInflight({
+          messageId: "m-fail",
+          threadId: "th-1",
+          turnId: "turn-retry",
+          text: "will fail",
+        });
+        // Direct flushNow throws, rolls back both rows, preserves pending entries, and does not inflate totalUpserts
+        expect(() => journal.flushNow()).toThrow(/simulated disk full/);
+        expect(journal.listAll()).toHaveLength(0);
+        expect(journal.totalUpserts).toBe(upsertsBeforeFail);
+
+        // Newer update supersedes restored entry without losing sibling pending entry
+        journal.recordInflight({
+          messageId: "m-ok",
+          threadId: "th-1",
+          turnId: "turn-retry",
+          text: "updated",
+        });
+        rawJournalDb.exec("DROP TRIGGER fail_msg_2;");
+        expect(journal.flushNow()).toBe(2);
+        expect(journal.totalUpserts).toBe(upsertsBeforeFail + 2);
+        const recovered = journal.listAll();
+        expect(recovered.find((r) => r.messageId === "m-ok")?.text).toBe("updated");
+        expect(recovered.find((r) => r.messageId === "m-fail")?.text).toBe("will fail");
+        journal.deleteByTurn("turn-retry");
+        expect(journal.listAll()).toHaveLength(0);
+
+        // Timer-driven periodic flush error is caught internally and retried cleanly
+        const fastJournal = new JournalDb(":memory:", { flushIntervalMs: 250 });
+        try {
+          const fastRaw = (fastJournal as unknown as { db: Database.Database }).db;
+          fastRaw.exec(`
+            CREATE TRIGGER fail_timer_once BEFORE INSERT ON inflight_messages
+            BEGIN SELECT RAISE(ABORT, 'transient timer write error'); END;
+          `);
+          fastJournal.recordInflight({
+            messageId: "m-timer",
+            threadId: "th-timer",
+            turnId: "turn-timer",
+            text: "timer text",
+          });
+          await new Promise((r) => setTimeout(r, 320));
+          expect(errSpy).toHaveBeenCalled();
+          expect(fastJournal.listAll()).toHaveLength(0);
+          fastRaw.exec("DROP TRIGGER fail_timer_once;");
+          expect(fastJournal.flushNow()).toBe(1);
+          expect(fastJournal.listAll().map((r) => r.text)).toEqual(["timer text"]);
+        } finally {
+          fastJournal.close();
+        }
+      } finally {
+        errSpy.mockRestore();
+      }
     } finally {
       journal.close();
     }
@@ -2932,5 +3002,288 @@ describe("Prompt Composer Edge Cases & Unsorted Input Determinism", () => {
     expect(wsRehydration.packet).toContain(
       "check workspace files before continuing. (reason: crash)",
     );
+  });
+
+  it("supports narrow point queries, push indexes, and lazy JournalDb flush/delete skipping", () => {
+    const db = new MainDb(":memory:");
+    const journal = new JournalDb(":memory:");
+    try {
+      // Phase 5/6 narrow device & push point lookups
+      db.insertDeviceToken({
+        id: "dev-active",
+        deviceName: "Active Phone",
+        scope: "full",
+        tokenHash: "hash-active",
+        tokenPrefix: "ap_act",
+        authMethod: "e2ee_key",
+        publicKeySpki: "pub-active",
+        routeHintKeyHex: "00".repeat(32),
+        createdAt: 100,
+        expiresAt: 10_000,
+        lastUsedAt: null,
+        revokedAt: null,
+      });
+      db.insertDeviceToken({
+        id: "dev-expired",
+        deviceName: "Expired Phone",
+        scope: "supervisor",
+        tokenHash: "hash-expired",
+        tokenPrefix: "ap_exp",
+        createdAt: 100,
+        expiresAt: 500,
+        lastUsedAt: null,
+        revokedAt: null,
+      });
+      expect(db.isDeviceTokenActive("dev-active", 1000)).toBe(true);
+      expect(db.isDeviceTokenActive("dev-expired", 1000)).toBe(false);
+      expect(db.isDeviceTokenActive("missing", 1000)).toBe(false);
+      const records = db.listPairedDeviceRecords();
+      expect(records.map((r) => r.id)).toContain("dev-active");
+      expect("tokenHash" in (records[0] ?? {})).toBe(false);
+
+      db.upsertPushSubscription({
+        deviceId: "dev-active",
+        platform: "ios",
+        pushToken: "tok-1",
+        privacyMode: "summary",
+        filter: {
+          untrustedApproval: true,
+          permissionRequested: true,
+          workerFinished: true,
+          workerFailed: true,
+          quotaFailover: true,
+          reminderTriggered: true,
+          conflictDetected: true,
+        },
+        relayUrl: "https://relay.example.com",
+        updatedAt: 200,
+      });
+      const sub = db.getActivePushSubscription("dev-active", "tok-1", 1000);
+      expect(sub?.deviceId).toBe("dev-active");
+      expect(sub?.pushToken).toBe("tok-1");
+      expect(db.getActivePushSubscription("dev-active", "tok-missing", 1000)).toBeNull();
+
+      // Verify device_push_subscriptions index query plans
+      const planRows = db.reader
+        .prepare(
+          "EXPLAIN QUERY PLAN SELECT * FROM device_push_subscriptions WHERE device_id = ? ORDER BY updated_at DESC",
+        )
+        .all("dev-active") as { readonly detail: string }[];
+      expect(planRows.map((r) => r.detail).join(" ")).toContain("idx_push_subs_device_updated");
+      const tokenPlanRows = db.reader
+        .prepare("EXPLAIN QUERY PLAN SELECT * FROM device_push_subscriptions WHERE push_token = ?")
+        .all("tok-1") as { readonly detail: string }[];
+      expect(tokenPlanRows.map((r) => r.detail).join(" ")).toContain("idx_push_subs_token");
+
+      // Thread point queries: hasMultipleMessagesForThread, listRecentMessageExcerptsForThread, getLatestEndCheckpointRefForThread
+      const sink = new EventSink(db);
+      const harness = createSequencedHarness();
+      let state = createEmptyOrchestratorState();
+      const runCmd = (cmd: Command, projectId: string) => {
+        const ctx = harness.nextCtx();
+        const res = decide(state, cmd, ctx);
+        sink.commit({
+          commandId: ctx.commandId,
+          commandType: cmd.type,
+          projectId,
+          events: res.events,
+          outboxEffects: res.outboxEffects,
+          now: ctx.now,
+        });
+        state = res.nextState;
+      };
+      runCmd(
+        {
+          type: "CreateProject",
+          projectId: "proj-pt",
+          repoId: "repo-pt",
+          primaryThreadId: "coord-pt",
+          name: "Point",
+          rootPath: "/tmp/point",
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "codex",
+          defaultWorkerEngine: "claude",
+        },
+        "proj-pt",
+      );
+      expect(db.hasMultipleMessagesForThread("coord-pt")).toBe(false);
+      expect(db.getLatestEndCheckpointRefForThread("coord-pt")).toBeNull();
+      runCmd(
+        {
+          type: "SendPrompt",
+          projectId: "proj-pt",
+          threadId: "coord-pt",
+          turnId: "t1",
+          userMessageId: "m1",
+          text: "first ".repeat(100),
+        },
+        "proj-pt",
+      );
+      expect(db.hasMultipleMessagesForThread("coord-pt")).toBe(false);
+      runCmd(
+        {
+          type: "DispatchTurn",
+          projectId: "proj-pt",
+          threadId: "coord-pt",
+          turnId: "t1",
+          engineSessionId: null,
+          startCheckpointRef: "refs/anyprojects/checkpoints/coord-pt/start",
+        },
+        "proj-pt",
+      );
+      runCmd(
+        {
+          type: "StartMessage",
+          projectId: "proj-pt",
+          threadId: "coord-pt",
+          turnId: "t1",
+          messageId: "m2",
+          role: "assistant",
+        },
+        "proj-pt",
+      );
+      runCmd(
+        {
+          type: "CompleteMessage",
+          projectId: "proj-pt",
+          threadId: "coord-pt",
+          turnId: "t1",
+          messageId: "m2",
+          text: "reply-two",
+        },
+        "proj-pt",
+      );
+      const emojiText = "🚀".repeat(400);
+      runCmd(
+        {
+          type: "StartMessage",
+          projectId: "proj-pt",
+          threadId: "coord-pt",
+          turnId: "t1",
+          messageId: "m-emoji",
+          role: "assistant",
+        },
+        "proj-pt",
+      );
+      runCmd(
+        {
+          type: "CompleteMessage",
+          projectId: "proj-pt",
+          threadId: "coord-pt",
+          turnId: "t1",
+          messageId: "m-emoji",
+          text: emojiText,
+        },
+        "proj-pt",
+      );
+      const nulShortText = "abc\u0000def";
+      const nulLongText = `${"x".repeat(12)}\u0000${"y".repeat(20)}`;
+      runCmd(
+        {
+          type: "StartMessage",
+          projectId: "proj-pt",
+          threadId: "coord-pt",
+          turnId: "t1",
+          messageId: "m-nul-short",
+          role: "assistant",
+        },
+        "proj-pt",
+      );
+      runCmd(
+        {
+          type: "CompleteMessage",
+          projectId: "proj-pt",
+          threadId: "coord-pt",
+          turnId: "t1",
+          messageId: "m-nul-short",
+          text: nulShortText,
+        },
+        "proj-pt",
+      );
+      runCmd(
+        {
+          type: "StartMessage",
+          projectId: "proj-pt",
+          threadId: "coord-pt",
+          turnId: "t1",
+          messageId: "m-nul-long",
+          role: "assistant",
+        },
+        "proj-pt",
+      );
+      runCmd(
+        {
+          type: "CompleteMessage",
+          projectId: "proj-pt",
+          threadId: "coord-pt",
+          turnId: "t1",
+          messageId: "m-nul-long",
+          text: nulLongText,
+        },
+        "proj-pt",
+      );
+      runCmd(
+        {
+          type: "CompleteTurn",
+          projectId: "proj-pt",
+          threadId: "coord-pt",
+          turnId: "t1",
+          endCheckpointRef: "refs/anyprojects/checkpoints/coord-pt/end",
+        },
+        "proj-pt",
+      );
+      expect(db.hasMultipleMessagesForThread("coord-pt")).toBe(true);
+      expect(db.getLatestEndCheckpointRefForThread("coord-pt")).toBe(
+        "refs/anyprojects/checkpoints/coord-pt/end",
+      );
+      const excerpts = db.listRecentMessageExcerptsForThread("coord-pt", 5, 20);
+      expect(excerpts).toHaveLength(5);
+      expect(excerpts[0]?.id).toBe("m1");
+      expect(excerpts[0]?.excerpt).toBe(`${"first ".repeat(100).slice(0, 20)}…`);
+      expect(excerpts[1]?.excerpt).toBe("reply-two");
+      // Emoji / surrogate-pair excerpt matches JS UTF-16 length semantics
+      const emojiExcerpts = db.listRecentMessageExcerptsForThread("coord-pt", 3, 400);
+      expect(emojiExcerpts[0]?.excerpt).toBe(`${emojiText.slice(0, 400)}…`);
+      // Embedded NUL characters are preserved verbatim (SQLite substr() stops at NUL without fallback)
+      expect(emojiExcerpts[1]?.excerpt).toBe(nulShortText);
+      expect(excerpts[3]?.excerpt).toBe(nulShortText);
+      expect(excerpts[4]?.excerpt).toBe(`${nulLongText.slice(0, 20)}…`);
+
+      // JournalDb lazy getText & unpersisted delete skip
+      let getTextCalls = 0;
+      journal.recordInflight({
+        messageId: "j-short",
+        threadId: "coord-pt",
+        turnId: "t1",
+        text: "",
+        getText: () => {
+          getTextCalls += 1;
+          return "never-flushed";
+        },
+      });
+      // Deleting before flush skips getText and SQLite DELETE
+      journal.deleteMessage("j-short");
+      expect(getTextCalls).toBe(0);
+      expect(journal.listAll()).toHaveLength(0);
+
+      journal.recordInflight({
+        messageId: "j-flushed",
+        threadId: "coord-pt",
+        turnId: "t1",
+        text: "",
+        getText: () => {
+          getTextCalls += 1;
+          return "persisted-lazy-text";
+        },
+      });
+      journal.flushNow();
+      expect(getTextCalls).toBe(1);
+      expect(journal.listAll()[0]?.text).toBe("persisted-lazy-text");
+      journal.deleteByTurn("t1");
+      expect(journal.listAll()).toHaveLength(0);
+    } finally {
+      journal.close();
+      db.close();
+    }
   });
 });

@@ -1,6 +1,7 @@
 import {
   type EncryptedRoutesHint,
   type FetchLike,
+  isNodeRuntime,
   isTrustedPermissionPush,
   isUrgentPushKind,
   type PushDispatchRequest,
@@ -12,6 +13,7 @@ import {
 const APNS_PRODUCTION_BASE_URL = "https://api.push.apple.com";
 const APNS_SANDBOX_BASE_URL = "https://api.sandbox.push.apple.com";
 const APNS_JWT_REFRESH_INTERVAL_SECONDS = 50 * 60;
+const TEXT_ENCODER = new TextEncoder();
 export const DEFAULT_APNS_TIMEOUT_MS = 10_000;
 
 export interface ApnsConfig {
@@ -73,7 +75,7 @@ function bytesToBase64Url(bytes: Uint8Array): string {
 }
 
 function utf8ToBase64Url(value: string): string {
-  return bytesToBase64Url(new TextEncoder().encode(value));
+  return bytesToBase64Url(TEXT_ENCODER.encode(value));
 }
 
 function pemToDerBytes(pem: string): Uint8Array<ArrayBuffer> {
@@ -122,7 +124,7 @@ export async function signApnsJwt(options: ApnsJwtSignOptions): Promise<string> 
   const signatureBuffer = await crypto.subtle.sign(
     { name: "ECDSA", hash: "SHA-256" },
     key,
-    new TextEncoder().encode(signingInput),
+    TEXT_ENCODER.encode(signingInput),
   );
   const signatureSegment = bytesToBase64Url(new Uint8Array(signatureBuffer));
   return `${signingInput}.${signatureSegment}`;
@@ -194,37 +196,75 @@ export function buildApnsPayload(request: PushDispatchRequest): ApnsPayload {
 function createNodeHttp2ApnsFetch(requestTimeoutMs = DEFAULT_APNS_TIMEOUT_MS): FetchLike {
   type Http2Module = typeof import("node:http2");
   type ClientSession = import("node:http2").ClientHttp2Session;
-  const sessions = new Map<string, ClientSession>();
+  interface SessionEntry {
+    readonly session: ClientSession;
+    readonly errorHandlers: Set<(err: unknown) => void>;
+    readonly closeHandlers: Set<() => void>;
+  }
+  const sessions = new Map<string, SessionEntry>();
   const retireDestroyTimers = new WeakMap<ClientSession, ReturnType<typeof setTimeout>>();
+  let cachedHttp2: Http2Module | undefined;
+  let http2ImportPromise: Promise<Http2Module> | undefined;
+
+  const loadHttp2 = (): Promise<Http2Module> | Http2Module => {
+    if (cachedHttp2 !== undefined) {
+      return cachedHttp2;
+    }
+    if (http2ImportPromise === undefined) {
+      http2ImportPromise = import("node:http2").then((mod) => {
+        cachedHttp2 = mod;
+        return mod;
+      });
+    }
+    return http2ImportPromise;
+  };
 
   const dropSession = (origin: string, session: ClientSession) => {
-    if (sessions.get(origin) === session) {
+    if (sessions.get(origin)?.session === session) {
       sessions.delete(origin);
     }
   };
 
-  const getOrCreateSession = (http2: Http2Module, origin: string): ClientSession => {
+  const getOrCreateSession = (http2: Http2Module, origin: string): SessionEntry => {
     const existing = sessions.get(origin);
-    if (existing && !existing.closed && !existing.destroyed) {
+    if (existing && !existing.session.closed && !existing.session.destroyed) {
       return existing;
     }
     const created = http2.connect(origin);
     created.unref?.();
+    const errorHandlers = new Set<(err: unknown) => void>();
+    const closeHandlers = new Set<() => void>();
+    const entry: SessionEntry = { session: created, errorHandlers, closeHandlers };
     created.on("goaway", () => {
       dropSession(origin, created);
     });
     created.on("close", () => {
       dropSession(origin, created);
+      if (closeHandlers.size > 0) {
+        const snapshot = Array.from(closeHandlers);
+        closeHandlers.clear();
+        for (const cb of snapshot) {
+          cb();
+        }
+      }
     });
-    created.on("error", () => {
+    created.on("error", (err) => {
       dropSession(origin, created);
+      if (errorHandlers.size > 0) {
+        const snapshot = Array.from(errorHandlers);
+        errorHandlers.clear();
+        for (const cb of snapshot) {
+          cb(err);
+        }
+      }
     });
-    sessions.set(origin, created);
-    return created;
+    sessions.set(origin, entry);
+    return entry;
   };
 
   return async (input, init) => {
-    const http2 = await import("node:http2");
+    const maybeHttp2 = loadHttp2();
+    const http2 = "connect" in maybeHttp2 ? maybeHttp2 : await maybeHttp2;
     const url = new URL(
       typeof input === "string" || input instanceof URL ? String(input) : input.url,
     );
@@ -232,7 +272,8 @@ function createNodeHttp2ApnsFetch(requestTimeoutMs = DEFAULT_APNS_TIMEOUT_MS): F
     const bodyText = typeof init?.body === "string" ? init.body : "";
 
     return await new Promise<Response>((resolve, reject) => {
-      const client = getOrCreateSession(http2, url.origin);
+      const entry = getOrCreateSession(http2, url.origin);
+      const client = entry.session;
       let settled = false;
       let streamRef: import("node:http2").ClientHttp2Stream | null = null;
       let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
@@ -243,8 +284,8 @@ function createNodeHttp2ApnsFetch(requestTimeoutMs = DEFAULT_APNS_TIMEOUT_MS): F
           timeoutTimer = null;
         }
         init?.signal?.removeEventListener("abort", onAbort);
-        client.removeListener("error", onSessionError);
-        client.removeListener("close", onSessionClose);
+        entry.errorHandlers.delete(onSessionError);
+        entry.closeHandlers.delete(onSessionClose);
       };
 
       const fail = (
@@ -296,10 +337,11 @@ function createNodeHttp2ApnsFetch(requestTimeoutMs = DEFAULT_APNS_TIMEOUT_MS): F
             }, destroyDelayMs);
             forceDestroyTimer.unref?.();
             retireDestroyTimers.set(client, forceDestroyTimer);
-            client.once("close", () => {
+            const onRetiredClose = () => {
               clearTimeout(forceDestroyTimer);
               retireDestroyTimers.delete(client);
-            });
+            };
+            entry.closeHandlers.add(onRetiredClose);
           }
         }
         reject(err instanceof Error ? err : new Error(String(err)));
@@ -329,8 +371,8 @@ function createNodeHttp2ApnsFetch(requestTimeoutMs = DEFAULT_APNS_TIMEOUT_MS): F
         timeoutTimer.unref?.();
       }
 
-      client.on("error", onSessionError);
-      client.on("close", onSessionClose);
+      entry.errorHandlers.add(onSessionError);
+      entry.closeHandlers.add(onSessionClose);
       init?.signal?.addEventListener("abort", onAbort, { once: true });
 
       const h2Headers: Record<string, string> = {
@@ -378,8 +420,14 @@ function createNodeHttp2ApnsFetch(requestTimeoutMs = DEFAULT_APNS_TIMEOUT_MS): F
         }
         settled = true;
         clearTimersAndListeners();
-        const bodyBytes = chunks.length > 0 ? Buffer.concat(chunks) : undefined;
-        resolve(new Response(bodyBytes, { status, headers: responseHeaders }));
+        const bodyBytes =
+          chunks.length === 0 ? undefined : chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+        resolve(
+          new Response(bodyBytes ? bodyBytes.toString("utf8") : undefined, {
+            status,
+            headers: responseHeaders,
+          }),
+        );
       });
 
       stream.end(bodyText);
@@ -388,7 +436,7 @@ function createNodeHttp2ApnsFetch(requestTimeoutMs = DEFAULT_APNS_TIMEOUT_MS): F
 }
 
 function resolveDefaultApnsFetch(requestTimeoutMs?: number): FetchLike {
-  if (typeof process !== "undefined" && typeof process.versions?.node === "string") {
+  if (isNodeRuntime()) {
     return createNodeHttp2ApnsFetch(requestTimeoutMs);
   }
   return globalThis.fetch;
@@ -396,10 +444,7 @@ function resolveDefaultApnsFetch(requestTimeoutMs?: number): FetchLike {
 
 export function createApnsClient(config: ApnsConfig): ApnsClient {
   const requestTimeoutMs = config.requestTimeoutMs ?? DEFAULT_APNS_TIMEOUT_MS;
-  const usesNodeHttp2Adapter =
-    config.fetch === undefined &&
-    typeof process !== "undefined" &&
-    typeof process.versions?.node === "string";
+  const usesNodeHttp2Adapter = config.fetch === undefined && isNodeRuntime();
   const fetchImpl: FetchLike = config.fetch ?? resolveDefaultApnsFetch(requestTimeoutMs);
   const now = config.now ?? (() => Date.now());
   const baseUrl = (
@@ -408,6 +453,7 @@ export function createApnsClient(config: ApnsConfig): ApnsClient {
 
   let cachedKeyPromise: Promise<CryptoKey> | undefined;
   let cachedJwt: { token: string; issuedAtSeconds: number } | undefined;
+  let inflightJwtPromise: Promise<string> | undefined;
 
   async function getSigningKey(): Promise<CryptoKey> {
     if (config.signingKey !== undefined) {
@@ -417,7 +463,13 @@ export function createApnsClient(config: ApnsConfig): ApnsClient {
       throw new Error("APNs configuration requires privateKeyPem or signingKey");
     }
     if (cachedKeyPromise === undefined) {
-      cachedKeyPromise = importApnsSigningKey(config.privateKeyPem);
+      const pending = importApnsSigningKey(config.privateKeyPem).catch((err) => {
+        if (cachedKeyPromise === pending) {
+          cachedKeyPromise = undefined;
+        }
+        throw err;
+      });
+      cachedKeyPromise = pending;
     }
     return cachedKeyPromise;
   }
@@ -430,15 +482,26 @@ export function createApnsClient(config: ApnsConfig): ApnsClient {
     ) {
       return cachedJwt.token;
     }
-    const signingKey = await getSigningKey();
-    const token = await signApnsJwt({
-      teamId: config.teamId,
-      keyId: config.keyId,
-      signingKey,
-      issuedAtSeconds: currentSeconds,
+    if (inflightJwtPromise !== undefined) {
+      return inflightJwtPromise;
+    }
+    const refreshPromise = (async () => {
+      const signingKey = await getSigningKey();
+      const token = await signApnsJwt({
+        teamId: config.teamId,
+        keyId: config.keyId,
+        signingKey,
+        issuedAtSeconds: currentSeconds,
+      });
+      cachedJwt = { token, issuedAtSeconds: currentSeconds };
+      return token;
+    })().finally(() => {
+      if (inflightJwtPromise === refreshPromise) {
+        inflightJwtPromise = undefined;
+      }
     });
-    cachedJwt = { token, issuedAtSeconds: currentSeconds };
-    return token;
+    inflightJwtPromise = refreshPromise;
+    return refreshPromise;
   }
 
   async function send(request: PushDispatchRequest): Promise<PushDispatchResult> {
@@ -472,6 +535,9 @@ export function createApnsClient(config: ApnsConfig): ApnsClient {
       });
 
       if (response.status === 200) {
+        void (response as { readonly body?: { readonly cancel?: () => Promise<void> } }).body
+          ?.cancel?.()
+          .catch(() => undefined);
         const apnsId = response.headers.get("apns-id") ?? undefined;
         return apnsId !== undefined
           ? { ok: true, status: "sent", apnsId }

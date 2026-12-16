@@ -732,5 +732,80 @@ describe("e2ee-transport", () => {
     await vi.waitFor(() => expect(drainRevoked).toHaveBeenCalledTimes(1));
     expect(drainReady).not.toHaveBeenCalled();
     expect(drainCloses).toEqual([4403]);
+
+    // Case 10: unauthenticated raw 4401 during pairing degrades to retryable 1006 (authPhaseRejected: false),
+    // while authenticated encrypted e2ee.auth.rejected preserves 4401 (authPhaseRejected: true).
+    const raw4401Errors: Error[] = [];
+    const raw4401Closes: number[] = [];
+    const raw4401Factory = createE2eeSocketFactory({
+      createRawSocket: () => {
+        const fakeRaw: WebSocketLike = {
+          readyState: 1,
+          onopen: null,
+          onclose: null,
+          onerror: null,
+          onmessage: null,
+          send() {
+            queueMicrotask(() => {
+              fakeRaw.onclose?.({
+                code: 4401,
+                reason: "spoofed pair reject",
+                wasClean: true,
+              } as CloseEvent);
+            });
+          },
+          close() {
+            (fakeRaw as { readyState: number }).readyState = 3;
+          },
+        };
+        return fakeRaw;
+      },
+      getSessionTarget: () => ({
+        hostId: identity.hostId,
+        pinnedHostPubKey: identity.hostPubKey,
+        auth: {
+          kind: "pair",
+          ticketId: "t_spoof_4401",
+          ticketSecret: "s_spoof_4401",
+          deviceName: "iPhone",
+          devicePubKey: device.publicKeySpkiBase64Url,
+        },
+      }),
+      onHandshakeError: (err) => raw4401Errors.push(err),
+    });
+    const raw4401Sock = raw4401Factory("ws://192.168.1.50:43121/ws");
+    raw4401Sock.onclose = (ev: CloseEvent) => raw4401Closes.push(ev.code);
+    await vi.waitFor(() => expect(raw4401Closes).toEqual([1006]));
+    expect(raw4401Errors[0]).toBeInstanceOf(E2eeTransportError);
+    expect((raw4401Errors[0] as E2eeTransportError).authPhaseRejected).toBe(false);
+    expect((raw4401Errors[0] as E2eeTransportError).closeCode).toBe(1006);
+
+    const authRejectServer = createMockE2eeServerSocketFactory(identity, {
+      expectedTicketId: "expected_only",
+      expectedTicketSecret: "expected_secret",
+    });
+    const authRejectErrors: Error[] = [];
+    const authRejectCloses: number[] = [];
+    const authRejectFactory = createE2eeSocketFactory({
+      createRawSocket: authRejectServer.createRawSocket,
+      getSessionTarget: () => ({
+        hostId: identity.hostId,
+        pinnedHostPubKey: identity.hostPubKey,
+        auth: {
+          kind: "pair",
+          ticketId: "wrong_ticket",
+          ticketSecret: "wrong_secret",
+          deviceName: "iPhone",
+          devicePubKey: device.publicKeySpkiBase64Url,
+        },
+      }),
+      onHandshakeError: (err) => authRejectErrors.push(err),
+    });
+    const authRejectSock = authRejectFactory("ws://192.168.1.50:43121/ws");
+    authRejectSock.onclose = (ev: CloseEvent) => authRejectCloses.push(ev.code);
+    await vi.waitFor(() => expect(authRejectCloses).toEqual([4401]));
+    expect(authRejectErrors[0]).toBeInstanceOf(E2eeTransportError);
+    expect((authRejectErrors[0] as E2eeTransportError).authPhaseRejected).toBe(true);
+    expect((authRejectErrors[0] as E2eeTransportError).closeCode).toBe(4401);
   });
 });

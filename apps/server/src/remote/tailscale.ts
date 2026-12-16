@@ -72,11 +72,10 @@ function parseTailscaleSelf(stdout: string): ParsedTailscaleSelf | null {
 }
 
 /** `tailscale serve status --json` is active when the given HTTPS port has a TCP or Web handler. */
-function parseServeActive(
-  stdout: string,
+function isServePortActiveInRecord(
+  serve: Readonly<Record<string, unknown>> | null,
   httpsPort: number = DEFAULT_TAILSCALE_HTTPS_PORT,
 ): boolean {
-  const serve = parseJsonRecord(stdout);
   if (!serve) {
     return false;
   }
@@ -95,6 +94,66 @@ function parseServeActive(
     }
   }
   return false;
+}
+
+function normalizeProxyTargetUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/g, "");
+  try {
+    const parsed = new URL(trimmed);
+    const pathname = parsed.pathname.replace(/\/+$/g, "");
+    return `${parsed.protocol}//${parsed.hostname.toLowerCase()}${parsed.port ? `:${parsed.port}` : ""}${pathname}`;
+  } catch {
+    return trimmed.toLowerCase();
+  }
+}
+
+/**
+ * Returns `true` only when `httpsPort` has Web handler(s) in `tailscale serve status --json`
+ * and EVERY handler on that port proxies exclusively to one of `expectedProxyUrls`.
+ * Fails closed (`false`) if handlers are missing, non-proxy, or target an unrelated service.
+ */
+function isServePortProxyingOnlyToInRecord(
+  serve: Readonly<Record<string, unknown>> | null,
+  httpsPort: number,
+  expectedProxyUrls: readonly string[],
+): boolean {
+  if (!serve || expectedProxyUrls.length === 0) {
+    return false;
+  }
+  const web = isRecord(serve["Web"]) ? serve["Web"] : null;
+  if (!web) {
+    return false;
+  }
+  const expectedSet = new Set(expectedProxyUrls.map(normalizeProxyTargetUrl));
+  const suffix = `:${httpsPort}`;
+  let matchedHandlers = 0;
+
+  for (const [hostPort, hostEntry] of Object.entries(web)) {
+    if (!hostPort.endsWith(suffix)) {
+      continue;
+    }
+    if (!isRecord(hostEntry)) {
+      return false;
+    }
+    const handlers = isRecord(hostEntry["Handlers"]) ? hostEntry["Handlers"] : null;
+    if (!handlers) {
+      return false;
+    }
+    const entries = Object.values(handlers);
+    if (entries.length === 0) {
+      return false;
+    }
+    for (const handler of entries) {
+      if (!isRecord(handler) || typeof handler["Proxy"] !== "string" || !handler["Proxy"].trim()) {
+        return false;
+      }
+      if (!expectedSet.has(normalizeProxyTargetUrl(handler["Proxy"]))) {
+        return false;
+      }
+      matchedHandlers += 1;
+    }
+  }
+  return matchedHandlers > 0;
 }
 
 function missingStatus(error: string): TailscaleStatus {
@@ -146,17 +205,70 @@ export class TailscaleService {
   /** Returns whether Tailscale Serve is currently active on `httpsPort`, failing closed to `false`. */
   async isServePortActive(httpsPort: number = DEFAULT_TAILSCALE_HTTPS_PORT): Promise<boolean> {
     try {
-      const status = await this.getStatus();
+      const { status, portActive } = await this.readStatusWithServePort(httpsPort);
+      return status.running ? portActive : false;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Returns `true` only when `httpsPort` is actively served by Tailscale AND every Web handler
+   * on that port proxies to one of `expectedProxyUrls` (never matching unrelated user services).
+   */
+  async isServeProxyingTo(
+    httpsPort: number,
+    expectedProxyUrls: readonly string[],
+  ): Promise<boolean> {
+    if (expectedProxyUrls.length === 0) {
+      return false;
+    }
+    try {
+      const { status, serveRecord } = await this.readStatusWithServePort(httpsPort);
       if (!status.running) {
         return false;
       }
-      if (httpsPort === DEFAULT_TAILSCALE_HTTPS_PORT) {
-        return status.serveActive;
-      }
-      const probe = await this.readServePortStatus(httpsPort);
-      return probe.active;
+      return isServePortProxyingOnlyToInRecord(serveRecord, httpsPort, expectedProxyUrls);
     } catch {
       return false;
+    }
+  }
+
+  /**
+   * Inspects whether `httpsPort` is actively served by Tailscale exclusively for `expectedProxyUrls`:
+   * - `"owned"`: confirmed active and every handler proxies only to `expectedProxyUrls`
+   * - `"unowned"`: confirmed inactive, or active with handlers pointing to another service
+   * - `"unknown"`: Tailscale is not running or Serve status could not be probed
+   */
+  async inspectServePortOwnership(
+    httpsPort: number,
+    expectedProxyUrls: readonly string[],
+  ): Promise<{
+    readonly ownership: "owned" | "unowned" | "unknown";
+    readonly portActive?: boolean;
+    readonly status?: TailscaleStatus;
+  }> {
+    if (expectedProxyUrls.length === 0) {
+      return { ownership: "unknown" };
+    }
+    try {
+      const { status, portActive, serveRecord, portError } =
+        await this.readStatusWithServePort(httpsPort);
+      if (!status.running || portError !== undefined || serveRecord === null) {
+        return { ownership: "unknown", status };
+      }
+      if (!portActive) {
+        return { ownership: "unowned", portActive: false, status };
+      }
+      return {
+        ownership: isServePortProxyingOnlyToInRecord(serveRecord, httpsPort, expectedProxyUrls)
+          ? "owned"
+          : "unowned",
+        portActive: true,
+        status,
+      };
+    } catch {
+      return { ownership: "unknown" };
     }
   }
 
@@ -171,6 +283,7 @@ export class TailscaleService {
   ): Promise<{
     readonly status: TailscaleStatus;
     readonly portActive: boolean;
+    readonly portStatusConfirmed?: boolean;
     readonly error?: string;
   }> {
     let failure: string | null = null;
@@ -181,79 +294,116 @@ export class TailscaleService {
     } catch (err) {
       failure = errorMessage(err);
     }
-    const status = await this.getStatus();
+    let status: TailscaleStatus;
     let portActive = false;
     let portStatusError: string | undefined;
-    if (status.running) {
-      if (httpsPort === DEFAULT_TAILSCALE_HTTPS_PORT) {
-        portActive = status.serveActive;
-      } else {
-        try {
-          const probe = await this.readServePortStatus(httpsPort);
-          portActive = probe.active;
-          portStatusError = probe.error;
-        } catch (err) {
-          portActive = false;
-          portStatusError = errorMessage(err);
-        }
-      }
+    let serveRecord: Readonly<Record<string, unknown>> | null = null;
+    try {
+      const read = await this.readStatusWithServePort(httpsPort);
+      status = read.status;
+      portActive = read.portActive;
+      portStatusError = read.portError;
+      serveRecord = read.serveRecord;
+    } catch (err) {
+      status = missingStatus(errorMessage(err));
     }
+    // Only treat serve status as confirmed when Tailscale is running, the probe succeeded, AND
+    // `serve status --json` parsed to a valid JSON object (empty/malformed stdout is unconfirmed).
+    const portStatusConfirmed =
+      status.running && portStatusError === undefined && serveRecord !== null;
     const error = failure ?? status.error ?? portStatusError;
     return {
       status,
       portActive,
+      portStatusConfirmed,
       ...(error !== undefined ? { error } : {}),
     };
   }
 
   private async readStatus(): Promise<TailscaleStatus> {
+    const { status } = await this.readStatusWithServePort(DEFAULT_TAILSCALE_HTTPS_PORT);
+    return status;
+  }
+
+  /**
+   * Reads `tailscale status --json` and (when running) a single `tailscale serve status --json`,
+   * parsing both port 443 and `httpsPort` from the same JSON payload to avoid duplicate subprocess spawns.
+   */
+  private async readStatusWithServePort(httpsPort: number): Promise<{
+    readonly status: TailscaleStatus;
+    readonly portActive: boolean;
+    readonly serveRecord: Readonly<Record<string, unknown>> | null;
+    readonly portError?: string;
+  }> {
     const statusResult = await this.run(["status", "--json"]);
     if (isMissingBinary(statusResult)) {
-      return missingStatus(describeFailure(statusResult));
+      return {
+        status: missingStatus(describeFailure(statusResult)),
+        portActive: false,
+        serveRecord: null,
+      };
     }
     const self = parseTailscaleSelf(statusResult.stdout);
     if (!self) {
       return {
-        installed: true,
-        running: false,
-        dnsName: null,
-        tailnetIp: null,
-        serveUrl: null,
-        serveActive: false,
-        error: describeFailure(statusResult),
+        status: {
+          installed: true,
+          running: false,
+          dnsName: null,
+          tailnetIp: null,
+          serveUrl: null,
+          serveActive: false,
+          error: describeFailure(statusResult),
+        },
+        portActive: false,
+        serveRecord: null,
       };
     }
     const running = self.backendState === RUNNING_BACKEND_STATE;
-    let serveProbe: { readonly active: boolean; readonly error?: string } = { active: false };
+    let serveActive = false;
+    let portActive = false;
+    let serveRecord: Readonly<Record<string, unknown>> | null = null;
+    let serveError: string | undefined;
     if (running) {
       try {
-        serveProbe = await this.readServePortStatus(DEFAULT_TAILSCALE_HTTPS_PORT);
+        const result = await this.run(["serve", "status", "--json"]);
+        if (result.exitCode !== 0) {
+          serveError = describeFailure(result);
+        } else {
+          const trimmed = result.stdout.trim();
+          serveRecord = parseJsonRecord(trimmed);
+          if (serveRecord === null) {
+            if (trimmed.length > 0) {
+              serveError = "tailscale serve status returned invalid JSON";
+            }
+          } else {
+            serveActive = isServePortActiveInRecord(serveRecord, DEFAULT_TAILSCALE_HTTPS_PORT);
+            portActive =
+              httpsPort === DEFAULT_TAILSCALE_HTTPS_PORT
+                ? serveActive
+                : isServePortActiveInRecord(serveRecord, httpsPort);
+          }
+        }
       } catch (err) {
-        serveProbe = { active: false, error: errorMessage(err) };
+        serveError = errorMessage(err);
       }
     }
-    const serveActive = serveProbe.active;
     const error =
-      statusResult.exitCode !== 0 && !running ? describeFailure(statusResult) : serveProbe.error;
+      statusResult.exitCode !== 0 && !running ? describeFailure(statusResult) : serveError;
     return {
-      installed: true,
-      running,
-      dnsName: self.dnsName,
-      tailnetIp: self.tailnetIp,
-      serveUrl: serveActive && self.dnsName ? `https://${self.dnsName}` : null,
-      serveActive,
-      ...(error !== undefined ? { error } : {}),
+      status: {
+        installed: true,
+        running,
+        dnsName: self.dnsName,
+        tailnetIp: self.tailnetIp,
+        serveUrl: serveActive && self.dnsName ? `https://${self.dnsName}` : null,
+        serveActive,
+        ...(error !== undefined ? { error } : {}),
+      },
+      portActive,
+      serveRecord,
+      ...(serveError !== undefined ? { portError: serveError } : {}),
     };
-  }
-
-  private async readServePortStatus(
-    httpsPort: number = DEFAULT_TAILSCALE_HTTPS_PORT,
-  ): Promise<{ readonly active: boolean; readonly error?: string }> {
-    const result = await this.run(["serve", "status", "--json"]);
-    if (result.exitCode !== 0) {
-      return { active: false, error: describeFailure(result) };
-    }
-    return { active: parseServeActive(result.stdout, httpsPort) };
   }
 
   /** Returns `null` on success, otherwise an error description. */

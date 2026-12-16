@@ -306,6 +306,8 @@ export interface WsGatewayOptions {
   readonly remoteHeartbeatIntervalMs?: number;
 }
 
+const DIR_NAME_COLLATOR = new Intl.Collator();
+
 /**
  * Ensures we never slice a UTF-16 string between a high surrogate (0xD800-0xDBFF)
  * and its trailing low surrogate (0xDC00-0xDFFF) (Invariant I4).
@@ -419,6 +421,7 @@ export class WsGateway {
   private readonly localProjectsPath: string | undefined;
   private readonly localChatsPath: string | undefined;
   private readonly clients = new Map<WebSocket, ClientSubscriptionState>();
+  private readonly clientsByDeviceId = new Map<string, Set<ClientSubscriptionState>>();
   private readonly subscribedClients = new Set<ClientSubscriptionState>();
   private readonly clientsByProject = new Map<string, Set<ClientSubscriptionState>>();
   private readonly clientsByLiveThread = new Map<string, Set<ClientSubscriptionState>>();
@@ -553,17 +556,19 @@ export class WsGateway {
     code = WS_CLOSE_DEVICE_TOKEN_REVOKED,
     reason = WS_CLOSE_DEVICE_TOKEN_REVOKED_REASON,
   ): number {
+    const deviceClients = this.clientsByDeviceId.get(deviceId);
+    if (!deviceClients || deviceClients.size === 0) {
+      return 0;
+    }
     let closed = 0;
-    for (const client of this.clients.values()) {
-      if (client.authContext.mode === "remote" && client.authContext.deviceId === deviceId) {
-        this.removeClient(client);
-        try {
-          client.ws.close(code, reason);
-        } catch {
-          client.ws.terminate();
-        }
-        closed += 1;
+    for (const client of Array.from(deviceClients)) {
+      this.removeClient(client);
+      try {
+        client.ws.close(code, reason);
+      } catch {
+        client.ws.terminate();
       }
+      closed += 1;
     }
     return closed;
   }
@@ -575,13 +580,12 @@ export class WsGateway {
 
   /** True when at least one active connection for `deviceId` reported `clientPresence.foreground: true`. */
   isDeviceForeground(deviceId: string): boolean {
-    for (const client of this.clients.values()) {
-      if (
-        client.authContext.mode === "remote" &&
-        client.authContext.deviceId === deviceId &&
-        client.ws.readyState === WebSocket.OPEN &&
-        client.foreground
-      ) {
+    const deviceClients = this.clientsByDeviceId.get(deviceId);
+    if (!deviceClients || deviceClients.size === 0) {
+      return false;
+    }
+    for (const client of deviceClients) {
+      if (client.ws.readyState === WebSocket.OPEN && client.foreground) {
         return true;
       }
     }
@@ -861,6 +865,14 @@ export class WsGateway {
       lastSentSeq: 0,
     };
     this.clients.set(ws, client);
+    if (authContext.mode === "remote") {
+      let deviceSet = this.clientsByDeviceId.get(authContext.deviceId);
+      if (!deviceSet) {
+        deviceSet = new Set();
+        this.clientsByDeviceId.set(authContext.deviceId, deviceSet);
+      }
+      deviceSet.add(client);
+    }
 
     ws.on("pong", () => {
       client.alive = true;
@@ -914,6 +926,7 @@ export class WsGateway {
       }
     }
     this.clients.clear();
+    this.clientsByDeviceId.clear();
     this.subscribedClients.clear();
     this.clientsByProject.clear();
     this.clientsByLiveThread.clear();
@@ -968,6 +981,15 @@ export class WsGateway {
     this.releasePreview(client);
     this.unindexClientSubscription(client);
     this.clients.delete(client.ws);
+    if (client.authContext.mode === "remote") {
+      const deviceSet = this.clientsByDeviceId.get(client.authContext.deviceId);
+      if (deviceSet) {
+        deviceSet.delete(client);
+        if (deviceSet.size === 0) {
+          this.clientsByDeviceId.delete(client.authContext.deviceId);
+        }
+      }
+    }
   }
 
   private unindexClientSubscription(client: ClientSubscriptionState): void {
@@ -1429,6 +1451,9 @@ export class WsGateway {
             Math.max(this.lastSeqByProject.get(projId) ?? 0, snap.seq),
           );
           client.sentOff.clear();
+          for (const [mid, len] of snap.streamingLengths) {
+            client.sentOff.set(mid, len);
+          }
         }
       }
     }
@@ -1484,18 +1509,34 @@ export class WsGateway {
   ) {
     const path = resolve(homedir(), parsed.path);
     const entries = await readdir(path, { withFileTypes: true }).catch(() => null);
+    let isRepository = false;
     const folders: { name: string; path: string }[] = [];
-    await runWithConcurrency(entries ?? [], 8, async (entry) => {
-      if (entry.name.startsWith(".")) return;
-      const target = resolve(path, entry.name);
-      if (
-        entry.isDirectory() ||
-        (entry.isSymbolicLink() && (await stat(target).catch(() => null))?.isDirectory())
-      ) {
-        folders.push({ name: entry.name, path: target });
+    if (entries !== null) {
+      const symlinks: Array<{ readonly name: string; readonly target: string }> = [];
+      for (const entry of entries) {
+        const name = entry.name;
+        if (name === ".git") {
+          isRepository = true;
+          continue;
+        }
+        if (name.charCodeAt(0) === 46 /* '.' */) {
+          continue;
+        }
+        if (entry.isDirectory()) {
+          folders.push({ name, path: resolve(path, name) });
+        } else if (entry.isSymbolicLink()) {
+          symlinks.push({ name, target: resolve(path, name) });
+        }
       }
-    });
-    if (!this.isClientStillAuthorized(client)) return;
+      if (symlinks.length > 0) {
+        await runWithConcurrency(symlinks, 8, async (link) => {
+          if ((await stat(link.target).catch(() => null))?.isDirectory()) {
+            folders.push({ name: link.name, path: link.target });
+          }
+        });
+      }
+      folders.sort((a, b) => DIR_NAME_COLLATOR.compare(a.name, b.name));
+    }
     this.sendFrame(client.ws, {
       t: "repositoryDirectory",
       requestId: parsed.requestId,
@@ -1503,8 +1544,8 @@ export class WsGateway {
         ? {
             path,
             parent: dirname(path) === path ? null : dirname(path),
-            isRepository: entries.some((entry) => entry.name === ".git"),
-            folders: folders.sort((a, b) => a.name.localeCompare(b.name)),
+            isRepository,
+            folders,
           }
         : null,
     });
@@ -1932,20 +1973,40 @@ export class WsGateway {
         payload = { ...payload, rootPath: checkout.rootPath };
         checkoutIdentity = checkout.checkoutIdentity;
         if (payload.type === "CreateProject") {
-          const seen = new Set([checkout.rootPath]);
-          for (const path of payload.additionalRootPaths ?? []) {
-            try {
-              const extra = await resolveRepositoryRoot(
-                path,
-                payload.defaultBaseBranch?.trim() || "main",
-              );
-              if (seen.has(extra.rootPath)) throw new Error("This repository is already selected");
-              seen.add(extra.rootPath);
-              additionalRepositories.push(extra);
-            } catch (error) {
-              throw new Error(
-                `${path} — ${error instanceof Error ? error.message : "Invalid repository"}`,
-              );
+          const extraPaths = payload.additionalRootPaths ?? [];
+          if (extraPaths.length > 0) {
+            const defaultBase = payload.defaultBaseBranch?.trim() || "main";
+            const resolvedExtras = new Array<
+              | {
+                  readonly ok: true;
+                  readonly checkout: Awaited<ReturnType<typeof resolveRepositoryRoot>>;
+                }
+              | { readonly ok: false; readonly error: unknown }
+            >(extraPaths.length);
+            await runWithConcurrency(extraPaths, 4, async (path, index) => {
+              try {
+                const extra = await resolveRepositoryRoot(path, defaultBase);
+                resolvedExtras[index] = { ok: true, checkout: extra };
+              } catch (error) {
+                resolvedExtras[index] = { ok: false, error };
+              }
+            });
+            const seen = new Set([checkout.rootPath]);
+            for (let i = 0; i < extraPaths.length; i += 1) {
+              const path = extraPaths[i];
+              if (path === undefined) continue;
+              const outcome = resolvedExtras[i];
+              if (!outcome?.ok) {
+                const error = outcome && !outcome.ok ? outcome.error : undefined;
+                throw new Error(
+                  `${path} — ${error instanceof Error ? error.message : "Invalid repository"}`,
+                );
+              }
+              if (seen.has(outcome.checkout.rootPath)) {
+                throw new Error(`${path} — This repository is already selected`);
+              }
+              seen.add(outcome.checkout.rootPath);
+              additionalRepositories.push(outcome.checkout);
             }
           }
         }

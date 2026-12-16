@@ -4,12 +4,15 @@ import type { AddressInfo } from "node:net";
 import { describe, expect, it, vi } from "vitest";
 import workerDefault, {
   createApnsClient,
+  createFcmClient,
   createPushRelayHandler,
+  createServiceAccountTokenProvider,
   hashRateLimitKey,
   signApnsJwt,
   TokenBucketRateLimiter,
 } from "../src/index.js";
 import { startPushRelayServer } from "../src/server.js";
+import { isNodeRuntime } from "../src/types.js";
 
 function derToPem(der: ArrayBuffer, label: string): string {
   const b64 = Buffer.from(der).toString("base64");
@@ -1137,32 +1140,359 @@ describe("@anyprojects/push-relay", () => {
       expect((await sendTrusted({ "x-forwarded-for": "   " }, "tok-blank-1")).status).toBe(200);
       expect((await sendTrusted({ "x-forwarded-for": "" }, "tok-blank-2")).status).toBe(429);
 
-      // Mid-stream chunked request > 256 bytes returns HTTP 413 cleanly over TCP
+      // Mid-stream chunked request > 256 bytes returns HTTP 413 cleanly over TCP on a fresh IP,
+      // AND consumes IP rate-limit capacity so a second oversized request from that IP returns 429 before reading body!
       const http = await import("node:http");
-      const chunkedStatus = await new Promise<number>((resolve, reject) => {
-        const req = http.request(
-          {
-            host: "127.0.0.1",
-            port: trustedServer.port,
-            path: "/v1/push",
-            method: "POST",
-            headers: { "content-type": "application/json", "transfer-encoding": "chunked" },
-          },
-          (res) => {
-            res.resume();
-            res.on("end", () => resolve(res.statusCode ?? 0));
-          },
-        );
-        req.on("error", reject);
-        req.write("a".repeat(200));
-        setTimeout(() => {
-          req.write("b".repeat(200));
-          req.end();
-        }, 10);
-      });
-      expect(chunkedStatus).toBe(413);
+      const sendChunkedOverflow = (realIp: string) =>
+        new Promise<number>((resolve) => {
+          const req = http.request(
+            {
+              host: "127.0.0.1",
+              port: trustedServer.port,
+              path: "/v1/push",
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "transfer-encoding": "chunked",
+                "x-real-ip": realIp,
+              },
+            },
+            (res) => {
+              res.resume();
+              res.on("end", () => resolve(res.statusCode ?? 0));
+            },
+          );
+          req.on("error", () => {
+            // Early connection close on 413/429 may emit EPIPE/ECONNRESET on the client write side.
+          });
+          req.write("a".repeat(200));
+          setTimeout(() => {
+            if (!req.destroyed) {
+              req.write("b".repeat(200));
+              req.end();
+            }
+          }, 10);
+        });
+      expect(await sendChunkedOverflow("198.51.100.12")).toBe(413);
+      expect(await sendChunkedOverflow("198.51.100.12")).toBe(429);
     } finally {
       await trustedServer.close();
+    }
+
+    // Env-configured trustProxy allowlist: right-to-left XFF ignores spoofed leftmost IPs,
+    // ignores spoofed cf-connecting-ip unless ANYPROJECTS_PUSH_RELAY_TRUST_CF_HEADER=true.
+    const prevTrustProxyEnv = process.env["ANYPROJECTS_PUSH_RELAY_TRUST_PROXY"];
+    const prevTrustCfEnv = process.env["ANYPROJECTS_PUSH_RELAY_TRUST_CF_HEADER"];
+    process.env["ANYPROJECTS_PUSH_RELAY_TRUST_PROXY"] = "127.0.0.1,10.0.0.1";
+    delete process.env["ANYPROJECTS_PUSH_RELAY_TRUST_CF_HEADER"];
+    const envProxyServer = await startPushRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      config: {
+        rateLimit: {
+          ip: { capacity: 1, refillRatePerSecond: 0.01 },
+          token: { capacity: 100, refillRatePerSecond: 10 },
+        },
+        fetch: async () => new Response(JSON.stringify({ name: "ok" }), { status: 200 }),
+        fcm: { projectId: "p", getAccessToken: async () => "t" },
+      },
+    });
+    try {
+      const sendViaEnvProxy = (headers: Record<string, string>, token: string) =>
+        fetch(`http://127.0.0.1:${envProxyServer.port}/v1/push`, {
+          method: "POST",
+          headers: { "content-type": "application/json", ...headers },
+          body: JSON.stringify({
+            hostId: "host_1",
+            platform: "android",
+            pushToken: token,
+            kind: "worker_finished",
+            privacyMode: "summary",
+            title: "t",
+            body: "b",
+            projectId: null,
+          }),
+        });
+      // Right-to-left XFF skips trusted proxy 10.0.0.1 and keys rate limit on real client 198.51.100.77,
+      // so rotating spoofed leftmost IP + spoofed cf-connecting-ip still hits 429 on 198.51.100.77!
+      expect(
+        (
+          await sendViaEnvProxy(
+            {
+              "cf-connecting-ip": "1.1.1.1",
+              "x-forwarded-for": "9.9.9.9, 198.51.100.77, 10.0.0.1",
+            },
+            "tok-xff-1",
+          )
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await sendViaEnvProxy(
+            {
+              "cf-connecting-ip": "2.2.2.2",
+              "x-forwarded-for": "8.8.8.8, 198.51.100.77, 10.0.0.1",
+            },
+            "tok-xff-2",
+          )
+        ).status,
+      ).toBe(429);
+      // Different real client IP gets its own bucket cleanly
+      expect(
+        (
+          await sendViaEnvProxy(
+            { "x-forwarded-for": "8.8.8.8, 198.51.100.88, 10.0.0.1" },
+            "tok-xff-3",
+          )
+        ).status,
+      ).toBe(200);
+    } finally {
+      await envProxyServer.close();
+      if (prevTrustProxyEnv === undefined) {
+        delete process.env["ANYPROJECTS_PUSH_RELAY_TRUST_PROXY"];
+      } else {
+        process.env["ANYPROJECTS_PUSH_RELAY_TRUST_PROXY"] = prevTrustProxyEnv;
+      }
+      if (prevTrustCfEnv === undefined) {
+        delete process.env["ANYPROJECTS_PUSH_RELAY_TRUST_CF_HEADER"];
+      } else {
+        process.env["ANYPROJECTS_PUSH_RELAY_TRUST_CF_HEADER"] = prevTrustCfEnv;
+      }
+    }
+  });
+
+  it("evicts stale buckets in O(1) at capacity and coalesces concurrent APNs JWT signing", async () => {
+    // 1. TokenBucketRateLimiter stops pruning at first non-stale entry and caps bucket count
+    let clock = 1_000;
+    const limiter = new TokenBucketRateLimiter({
+      capacity: 5,
+      refillRatePerSecond: 1,
+      maxBuckets: 4,
+      staleTtlMs: 100,
+      now: () => clock,
+    });
+    for (let i = 0; i < 4; i += 1) {
+      expect(limiter.consume(`k-${i}`, 1).allowed).toBe(true);
+    }
+    expect(limiter.size).toBe(4);
+    // Advance clock slightly so buckets are still warm, then touch k-0 and insert k-4 -> LRU evicts k-1
+    clock += 10;
+    expect(limiter.consume("k-0", 1).allowed).toBe(true);
+    expect(limiter.consume("k-4", 1).allowed).toBe(true);
+    expect(limiter.size).toBe(4);
+    // Advance past staleTtlMs -> inserting k-5 evicts stale oldest entry in O(1) while keeping capacity bounded
+    clock += 500;
+    expect(limiter.consume("k-5", 1).allowed).toBe(true);
+    expect(limiter.size).toBe(4);
+    // Re-consuming evicted k-1 starts fresh with full capacity (remainingTokens = 4)
+    expect(limiter.consume("k-1", 1).remainingTokens).toBe(4);
+
+    // 2. Concurrent APNs requests share a single in-flight JWT minting pass
+    const keyPair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, [
+      "sign",
+      "verify",
+    ]);
+    const pkcs8 = await crypto.subtle.exportKey("pkcs8", keyPair.privateKey);
+    const privateKeyPem = derToPem(pkcs8, "PRIVATE KEY");
+    const seenAuthHeaders = new Set<string>();
+    const apns = createApnsClient({
+      teamId: "TEAM123456",
+      keyId: "KEY1234567",
+      bundleId: "dev.anyprojects.mobile",
+      privateKeyPem,
+      now: () => 1_700_000_000_000,
+      fetch: async (_input, init) => {
+        const headers = new Headers(init?.headers);
+        seenAuthHeaders.add(headers.get("authorization") ?? "");
+        return new Response("", { status: 200 });
+      },
+    });
+
+    const results = await Promise.all(
+      Array.from({ length: 6 }, (_, i) =>
+        apns.send({
+          hostId: "host_1",
+          platform: "ios",
+          pushToken: `tok_${i}`,
+          kind: "worker_finished",
+          privacyMode: "summary",
+          title: "Done",
+          body: "Finished",
+          projectId: null,
+        }),
+      ),
+    );
+    expect(results.every((r) => r.status === "sent")).toBe(true);
+    // All 6 concurrent requests received the exact same coalesced Bearer JWT
+    expect(seenAuthHeaders.size).toBe(1);
+
+    // 3. FCM OAuth token refresh and send attach bounded AbortSignal timeouts and respect coalesceInflight=false
+    const rsaKeyPair = await crypto.subtle.generateKey(
+      {
+        name: "RSASSA-PKCS1-v1_5",
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: "SHA-256",
+      },
+      true,
+      ["sign", "verify"],
+    );
+    const rsaPkcs8 = await crypto.subtle.exportKey("pkcs8", rsaKeyPair.privateKey);
+    const rsaPem = derToPem(rsaPkcs8, "PRIVATE KEY");
+
+    const seenSignals: Array<AbortSignal | null | undefined> = [];
+    const fcmClient = createFcmClient({
+      projectId: "demo-timeout",
+      requestTimeoutMs: 2_000,
+      serviceAccount: {
+        clientEmail: "svc@demo.iam.gserviceaccount.com",
+        privateKeyPem: rsaPem,
+      },
+      fetch: async (input, init) => {
+        seenSignals.push(init?.signal);
+        if (String(input).includes("oauth2.googleapis.com")) {
+          return new Response(JSON.stringify({ access_token: "tok-1", expires_in: 3600 }), {
+            status: 200,
+          });
+        }
+        return new Response(JSON.stringify({ name: "projects/demo/messages/1" }), { status: 200 });
+      },
+    });
+    const fcmRes = await fcmClient.send({
+      hostId: "host_1",
+      platform: "android",
+      pushToken: "fcm-tok-timeout",
+      kind: "worker_finished",
+      privacyMode: "summary",
+      title: "Done",
+      body: "Finished",
+      projectId: null,
+    });
+    expect(fcmRes.status).toBe("sent");
+    expect(seenSignals).toHaveLength(2);
+    expect(seenSignals[0]).toBeInstanceOf(AbortSignal);
+    expect(seenSignals[1]).toBeInstanceOf(AbortSignal);
+
+    // Non-coalesced Workers mode executes independent OAuth fetches while sharing resolved token afterward
+    let oauthCalls = 0;
+    const workersProvider = createServiceAccountTokenProvider(
+      { clientEmail: "svc@demo.iam.gserviceaccount.com", privateKeyPem: rsaPem },
+      {
+        coalesceInflight: false,
+        fetch: async () => {
+          oauthCalls += 1;
+          await new Promise((r) => setTimeout(r, 15));
+          return new Response(
+            JSON.stringify({ access_token: `tok-${oauthCalls}`, expires_in: 3600 }),
+            { status: 200 },
+          );
+        },
+      },
+    );
+    await Promise.all([workersProvider(), workersProvider()]);
+    expect(oauthCalls).toBe(2);
+    await workersProvider();
+    expect(oauthCalls).toBe(2);
+
+    // Unified Node runtime detection excludes Cloudflare Workers (nodejs_compat) for both APNs & FCM
+    expect(isNodeRuntime()).toBe(true);
+
+    // FCM 401 invalidates cached OAuth access token and retries once; persistent 401 maps to retryable HTTP 502
+    let fcm401OauthCount = 0;
+    const fcm401AuthHeaders: string[] = [];
+    const retry401Client = createFcmClient({
+      projectId: "demo-401",
+      serviceAccount: { clientEmail: "svc@demo.iam.gserviceaccount.com", privateKeyPem: rsaPem },
+      fetch: async (input, init) => {
+        if (String(input).includes("oauth2.googleapis.com")) {
+          fcm401OauthCount += 1;
+          return new Response(
+            JSON.stringify({ access_token: `tok-${fcm401OauthCount}`, expires_in: 3600 }),
+            { status: 200 },
+          );
+        }
+        const headers = new Headers(init?.headers);
+        const auth = headers.get("authorization") ?? "";
+        fcm401AuthHeaders.push(auth);
+        if (auth === "Bearer tok-1") {
+          return new Response(JSON.stringify({ error: { status: "UNAUTHENTICATED" } }), {
+            status: 401,
+          });
+        }
+        return new Response(JSON.stringify({ name: "projects/demo-401/messages/ok" }), {
+          status: 200,
+        });
+      },
+    });
+    const recovered401 = await retry401Client.send({
+      hostId: "host_1",
+      platform: "android",
+      pushToken: "fcm-tok-401",
+      kind: "permission_requested",
+      privacyMode: "summary",
+      title: "Approve",
+      body: "Pending",
+      projectId: null,
+    });
+    expect(recovered401).toEqual({
+      ok: true,
+      status: "sent",
+      messageName: "projects/demo-401/messages/ok",
+    });
+    expect(fcm401OauthCount).toBe(2);
+    expect(fcm401AuthHeaders).toEqual(["Bearer tok-1", "Bearer tok-2"]);
+
+    // Persistent 401 after refresh maps to HTTP 502 (retryable upstream auth failure, NOT 400 permanent drop)
+    let persistent401OauthCount = 0;
+    const persistent401Handler = createPushRelayHandler({
+      fcm: {
+        projectId: "demo-401-persist",
+        serviceAccount: { clientEmail: "svc@demo.iam.gserviceaccount.com", privateKeyPem: rsaPem },
+      },
+      fetch: async (input) => {
+        if (String(input).includes("oauth2.googleapis.com")) {
+          persistent401OauthCount += 1;
+          return new Response(
+            JSON.stringify({ access_token: `bad-${persistent401OauthCount}`, expires_in: 3600 }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ error: { status: "UNAUTHENTICATED" } }), {
+          status: 401,
+        });
+      },
+    });
+    const persist401Res = await persistent401Handler(
+      new Request("https://relay.example.com/v1/push", {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.201" },
+        body: JSON.stringify({
+          hostId: "host_1",
+          platform: "android",
+          pushToken: "fcm-tok-401-persist",
+          kind: "permission_requested",
+          privacyMode: "summary",
+          title: "Approve",
+          body: "Pending",
+          projectId: null,
+        }),
+      }),
+    );
+    expect(persist401Res.status).toBe(502);
+    expect(persistent401OauthCount).toBe(2);
+    const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    Object.defineProperty(globalThis, "navigator", {
+      value: { userAgent: "Cloudflare-Workers" },
+      configurable: true,
+    });
+    try {
+      expect(isNodeRuntime()).toBe(false);
+    } finally {
+      if (origNav) {
+        Object.defineProperty(globalThis, "navigator", origNav);
+      } else {
+        delete (globalThis as { navigator?: unknown }).navigator;
+      }
     }
   });
 });

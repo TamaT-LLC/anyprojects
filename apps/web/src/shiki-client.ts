@@ -26,8 +26,40 @@ export interface ShikiHighlightClient {
 const MAX_CACHE_ENTRIES = 160;
 const MAX_CACHE_CHARS = 2_000_000;
 
-function buildHighlightCacheKey(lang: SupportedShikiLang, lines: readonly string[]): string {
-  return `${lang}\u0000${lines.join("\n")}`;
+/**
+ * Computes a compact 128-bit collision-resistant cache fingerprint and exact character budget
+ * in a single pass over `lines` without joining into a giant source string.
+ */
+function buildHighlightCacheInfo(
+  lang: SupportedShikiLang,
+  lines: readonly string[],
+): { readonly key: string; readonly chars: number } {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  let h3 = 0x85ebca6b;
+  let h4 = 0xc2b2ae35;
+  let chars = lang.length + 1;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
+    const len = line.length;
+    chars += len + (i > 0 ? 1 : 0);
+    // Mix line length boundary so ["ab", "c"] and ["a", "bc"] never collide
+    h1 = Math.imul(h1 ^ (len + 0x10001), 0x01000193);
+    h2 = Math.imul(h2 ^ ((len << 5) ^ i), 0x85ebca6b);
+    for (let j = 0; j < len; j += 1) {
+      const code = line.charCodeAt(j);
+      h1 = Math.imul(h1 ^ code, 0x01000193);
+      h2 = Math.imul(h2 ^ (code + j), 0x1b873593);
+      h3 = Math.imul((h3 << 5) | (h3 >>> 27), 5) ^ code;
+      h4 = Math.imul(h4 ^ ((code << 7) ^ (j + 1)), 0x27d4eb2d);
+    }
+    h3 = Math.imul(h3 ^ 0x0a0a0a0a, 0x85ebca6b);
+    h4 = Math.imul(h4 ^ (i + 1), 0xc2b2ae35);
+  }
+
+  const key = `${lang}\u0000${lines.length}\u0000${chars}\u0000${(h1 >>> 0).toString(36)}_${(h2 >>> 0).toString(36)}_${(h3 >>> 0).toString(36)}_${(h4 >>> 0).toString(36)}`;
+  return { key, chars };
 }
 
 function defaultCreateWorker(): ShikiWorkerLike | null {
@@ -56,6 +88,7 @@ export function createShikiHighlightClient(
     {
       readonly lines: readonly string[];
       readonly cacheKey: string;
+      readonly cacheChars: number;
       readonly resolve: (tokens: HighlightedLines) => void;
     }
   >();
@@ -65,8 +98,7 @@ export function createShikiHighlightClient(
   const cache = new Map<string, { readonly tokens: HighlightedLines; readonly chars: number }>();
   let totalCachedChars = 0;
 
-  function setCache(key: string, tokens: HighlightedLines): void {
-    const chars = key.length;
+  function setCache(key: string, chars: number, tokens: HighlightedLines): void {
     const existing = cache.get(key);
     if (existing) {
       totalCachedChars -= existing.chars;
@@ -130,7 +162,7 @@ export function createShikiHighlightClient(
         pending.delete(res.id);
         inFlight.delete(entry.cacheKey);
         const tokens = Array.isArray(res.tokens) ? res.tokens : createPlainTokens(entry.lines);
-        setCache(entry.cacheKey, tokens);
+        setCache(entry.cacheKey, entry.cacheChars, tokens);
         entry.resolve(tokens);
       };
       worker.onerror = () => {
@@ -156,7 +188,7 @@ export function createShikiHighlightClient(
     if (lines.length === 0 || lang === "text") {
       return createPlainTokens(lines);
     }
-    return touchCache(buildHighlightCacheKey(lang, lines));
+    return touchCache(buildHighlightCacheInfo(lang, lines).key);
   }
 
   function highlightLines(
@@ -167,7 +199,7 @@ export function createShikiHighlightClient(
       return Promise.resolve(createPlainTokens(lines));
     }
 
-    const cacheKey = buildHighlightCacheKey(lang, lines);
+    const { key: cacheKey, chars: cacheChars } = buildHighlightCacheInfo(lang, lines);
     const cached = touchCache(cacheKey);
     if (cached) {
       return Promise.resolve(cached);
@@ -187,7 +219,7 @@ export function createShikiHighlightClient(
     nextRequestId += 1;
 
     const promise = new Promise<HighlightedLines>((resolve) => {
-      pending.set(id, { lines, cacheKey, resolve });
+      pending.set(id, { lines, cacheKey, cacheChars, resolve });
       try {
         activeWorker.postMessage({ id, lang, lines });
       } catch {

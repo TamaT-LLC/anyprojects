@@ -2,7 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   access,
-  copyFile,
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
@@ -12,7 +12,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type {
@@ -25,6 +25,7 @@ import {
   BASE_COMMIT_MARKER,
   chunkPathsByByteBudget,
   computeFileFingerprint,
+  copyIndexPreservingRacyCheck,
   createIsolatedGitEnv,
   filterUnchangedStagedSetupArtifactPaths,
   findDivergentStagedWorktreePaths,
@@ -648,16 +649,104 @@ function truncateUtf8(input: string, maxBytes: number): string {
   return `${cleanCut}${TRUNCATION_MARKER}`;
 }
 
+const systemGitEtcDirsCache = new Map<string, Promise<readonly string[] | null>>();
+
+async function resolveSystemGitEtcDirs(): Promise<readonly string[] | null> {
+  const pathKey = process.env["PATH"] ?? "";
+  let pending = systemGitEtcDirsCache.get(pathKey);
+  if (pending === undefined) {
+    pending = (async () => {
+      try {
+        const { stdout } = await execFileAsync("git", ["--exec-path"], {
+          env: createIsolatedGitEnv(),
+          timeout: 5_000,
+        });
+        const execPath = stdout.trim();
+        if (!execPath) {
+          return null;
+        }
+        const roots = new Set<string>([execPath]);
+        const realExecPath = await realpath(execPath).catch(() => null);
+        if (realExecPath) {
+          roots.add(realExecPath);
+        }
+        const etcDirs = new Set<string>(["/etc"]);
+        for (const root of roots) {
+          let cur = dirname(dirname(root));
+          for (let depth = 0; depth < 6; depth += 1) {
+            etcDirs.add(join(cur, "etc"));
+            const parent = dirname(cur);
+            if (parent === cur) {
+              break;
+            }
+            cur = parent;
+          }
+        }
+        return Array.from(etcDirs).sort();
+      } catch {
+        return null;
+      }
+    })();
+    if (systemGitEtcDirsCache.size >= 16) {
+      systemGitEtcDirsCache.clear();
+    }
+    systemGitEtcDirsCache.set(pathKey, pending);
+  }
+  const resolved = await pending;
+  if (resolved === null) {
+    systemGitEtcDirsCache.delete(pathKey);
+  }
+  return resolved;
+}
+
 export class GitWorktreeService {
   readonly semaphores: RepoSemaphorePool;
   private readonly onGitCommand?: GitCommandObserver;
   private readonly changedFilesCache = new Map<string, readonly string[]>();
+  private readonly mergeTreeResultCache = new Map<string, readonly string[] | null>();
+  private readonly gcAutoDisabledRepos = new Map<string, string>();
   private readonly inFlightCreations = new Map<string, Promise<void>>();
 
   constructor(options: GitWorktreeServiceOptions = {}) {
     this.semaphores = options.semaphores ?? new RepoSemaphorePool();
     if (options.onGitCommand) {
       this.onGitCommand = options.onGitCommand;
+    }
+  }
+
+  private async getRepoConfigStatStamp(repoPath: string): Promise<string | null> {
+    const fast = await resolveGitPathsFast(repoPath);
+    if (fast === null) {
+      return null;
+    }
+    try {
+      const s = await stat(join(fast.commonDir, "config"));
+      return `${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
+    } catch {
+      return null;
+    }
+  }
+
+  private async ensureGcAutoDisabled(repoPath: string, lockKey: string): Promise<void> {
+    const beforeStamp = await this.getRepoConfigStatStamp(repoPath);
+    if (beforeStamp !== null && this.gcAutoDisabledRepos.get(lockKey) === beforeStamp) {
+      return;
+    }
+    await this.runGit(repoPath, ["config", "gc.auto", "0"]);
+    const afterStamp = await this.getRepoConfigStatStamp(repoPath);
+    if (afterStamp !== null) {
+      if (
+        !this.gcAutoDisabledRepos.has(lockKey) &&
+        this.gcAutoDisabledRepos.size >= MAX_CHANGED_FILES_CACHE_ENTRIES
+      ) {
+        const oldestKey = this.gcAutoDisabledRepos.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.gcAutoDisabledRepos.delete(oldestKey);
+        }
+      }
+      this.gcAutoDisabledRepos.set(lockKey, afterStamp);
+    } else {
+      this.gcAutoDisabledRepos.delete(lockKey);
     }
   }
 
@@ -841,12 +930,14 @@ export class GitWorktreeService {
       ) {
         throw err instanceof Error ? err : new Error(String(err));
       }
+      const execFailed = typeof execErr.code !== "number";
       const exitCode = typeof execErr.code === "number" ? execErr.code : 1;
       if (allowNonZero) {
         return {
           stdout: trimOutput ? (execErr.stdout ?? "").trimEnd() : (execErr.stdout ?? ""),
           stderr: (execErr.stderr ?? "").trimEnd(),
           exitCode,
+          ...(execFailed ? { execFailed: true } : {}),
         };
       }
       throw new Error(
@@ -1517,9 +1608,7 @@ export class GitWorktreeService {
     const tmpDir = await mkdtemp(join(tmpdir(), "anyprojects-wt-tree-"));
     const tmpIndexPath = join(tmpDir, "index");
     try {
-      if (await pathExists(realIndexPath)) {
-        await copyFile(realIndexPath, tmpIndexPath);
-      }
+      await copyIndexPreservingRacyCheck(realIndexPath, tmpIndexPath);
       const tempEnv: NodeJS.ProcessEnv = {
         ...identityEnv,
         GIT_INDEX_FILE: tmpIndexPath,
@@ -1795,7 +1884,7 @@ export class GitWorktreeService {
 
     try {
       return await this.semaphores.runExclusive(lockKey, async () => {
-        await this.runGit(repoPath, ["config", "gc.auto", "0"]);
+        await this.ensureGcAutoDisabled(repoPath, lockKey);
 
         const hasFromCommit = Boolean(fromCommitArg && fromCommitArg.length > 0);
         let explicitFromCommitSha: string | null = null;
@@ -2089,6 +2178,9 @@ export class GitWorktreeService {
           hasSetupScript &&
           trimmedScript
         ) {
+          // Intentionally executed inside the per-repo Semaphore(1) because user setup scripts
+          // may mutate shared `.git` state (e.g. git hooks, submodules, config) alongside
+          // `recordSetupArtifacts`, preserving AGENTS.md Invariant #3.
           const setupRes = await this.runWorktreeSetupScript(
             createdResult.worktreePath,
             repoPath,
@@ -2143,7 +2235,7 @@ export class GitWorktreeService {
     const worktreePath = resolve(options.worktreesRoot, options.projectId, directoryName);
 
     return this.semaphores.runExclusive(lockKey, async () => {
-      await this.runGit(repoPath, ["config", "gc.auto", "0"]);
+      await this.ensureGcAutoDisabled(repoPath, lockKey);
 
       const hasFromCommit = Boolean(fromCommitArg && fromCommitArg.length > 0);
       let baseCommit: string;
@@ -2994,64 +3086,120 @@ export class GitWorktreeService {
 
   /**
    * Coordinator Layer 2 post-turn defense: inspects `git status --porcelain`; if non-empty,
-   * discards all tracked edits (`git checkout -- .`) and untracked files (`git clean -fd`).
-   * Refuses unless target is a detached linked worktree (never the main checkout).
+   * discards all staged/tracked edits (`git reset --hard HEAD`) and untracked files (`git clean -fd`),
+   * then verifies the worktree is clean. Refuses unless target is a detached linked worktree
+   * (never the main checkout).
    */
   async inspectAndRevertDirtyWorktree(worktreePath: string): Promise<DirtyWorktreeCheckResult> {
     const resolvedPath = resolve(worktreePath);
-    const [gitDirRes, commonDirRes, symRefRes] = await Promise.all([
-      this.runGit(resolvedPath, ["rev-parse", "--git-dir"], true, false),
-      this.runGit(resolvedPath, ["rev-parse", "--git-common-dir"], true, false),
-      this.runGit(resolvedPath, ["symbolic-ref", "-q", "HEAD"], true, false),
-    ]);
-    if (gitDirRes.exitCode !== 0 || commonDirRes.exitCode !== 0) {
-      throw new Error(`Refusing dirty-worktree revert outside git worktree: ${resolvedPath}`);
-    }
-    const gitDirOutput = gitDirRes.stdout.replace(/\r?\n$/, "");
-    const commonDirOutput = commonDirRes.stdout.replace(/\r?\n$/, "");
-    if (!gitDirOutput || !commonDirOutput) {
-      throw new Error(`Refusing dirty-worktree revert outside git worktree: ${resolvedPath}`);
-    }
-    const gitDirPath = resolve(resolvedPath, gitDirOutput);
-    const commonDirPath = resolve(resolvedPath, commonDirOutput);
-    const [canonicalGitDir, canonicalCommonDir] = await Promise.all([
-      realpath(gitDirPath).catch(() => gitDirPath),
-      realpath(commonDirPath).catch(() => commonDirPath),
-    ]);
-    if (canonicalGitDir === canonicalCommonDir || symRefRes.exitCode === 0) {
-      throw new Error(`Refusing to revert non-detached or main-repo worktree: ${resolvedPath}`);
-    }
+    const lockKey = await this.resolveLockKey(resolvedPath);
+    return this.semaphores.runExclusive(lockKey, async () => {
+      // Fast zero-spawn verification using `.git` pointer + `<gitDir>/HEAD`; falls back to git CLI
+      // when HEAD is not a raw commit OID (including symbolic branches and reftable stubs).
+      const fast = await resolveGitPathsFast(resolvedPath);
+      if (fast !== null) {
+        const canonicalGitDir = await realpath(fast.gitDir).catch(() => fast.gitDir);
+        if (canonicalGitDir === fast.commonDirRealpath) {
+          throw new Error(`Refusing to revert non-detached or main-repo worktree: ${resolvedPath}`);
+        }
+        const headPath = join(fast.gitDir, "HEAD");
+        const headStat = await lstat(headPath).catch(() => null);
+        const headRaw = headStat?.isFile()
+          ? await readFile(headPath, "utf8").catch(() => null)
+          : null;
+        const isDetachedCommitHead = headRaw !== null && HEX_COMMIT_SHA_RE.test(headRaw.trim());
+        if (!isDetachedCommitHead) {
+          const symRefRes = await this.runGit(
+            resolvedPath,
+            ["symbolic-ref", "-q", "HEAD"],
+            true,
+            false,
+          );
+          if (symRefRes.execFailed || symRefRes.exitCode !== 1) {
+            throw new Error(
+              `Refusing to revert non-detached or main-repo worktree: ${resolvedPath}`,
+            );
+          }
+        }
+      } else {
+        const [gitDirRes, commonDirRes, symRefRes] = await Promise.all([
+          this.runGit(resolvedPath, ["rev-parse", "--git-dir"], true, false),
+          this.runGit(resolvedPath, ["rev-parse", "--git-common-dir"], true, false),
+          this.runGit(resolvedPath, ["symbolic-ref", "-q", "HEAD"], true, false),
+        ]);
+        if (
+          gitDirRes.execFailed ||
+          gitDirRes.exitCode !== 0 ||
+          commonDirRes.execFailed ||
+          commonDirRes.exitCode !== 0
+        ) {
+          throw new Error(`Refusing dirty-worktree revert outside git worktree: ${resolvedPath}`);
+        }
+        const gitDirOutput = gitDirRes.stdout.replace(/\r?\n$/, "");
+        const commonDirOutput = commonDirRes.stdout.replace(/\r?\n$/, "");
+        if (!gitDirOutput || !commonDirOutput) {
+          throw new Error(`Refusing dirty-worktree revert outside git worktree: ${resolvedPath}`);
+        }
+        const gitDirPath = resolve(resolvedPath, gitDirOutput);
+        const commonDirPath = resolve(resolvedPath, commonDirOutput);
+        const [canonicalGitDir, canonicalCommonDir] = await Promise.all([
+          realpath(gitDirPath).catch(() => gitDirPath),
+          realpath(commonDirPath).catch(() => commonDirPath),
+        ]);
+        if (
+          canonicalGitDir === canonicalCommonDir ||
+          symRefRes.execFailed ||
+          symRefRes.exitCode !== 1
+        ) {
+          throw new Error(`Refusing to revert non-detached or main-repo worktree: ${resolvedPath}`);
+        }
+      }
 
-    const statusRes = await this.runGit(
-      resolvedPath,
-      ["status", "--porcelain", "--untracked-files=normal"],
-      true,
-      false,
-    );
-    const rawStatus = statusRes.stdout.trimEnd();
-    if (statusRes.exitCode !== 0 || rawStatus.length === 0) {
+      const statusRes = await this.runGit(
+        resolvedPath,
+        ["status", "--porcelain", "--untracked-files=normal"],
+        true,
+        false,
+      );
+      const rawStatus = statusRes.stdout.trimEnd();
+      if (statusRes.execFailed || statusRes.exitCode !== 0 || rawStatus.length === 0) {
+        return {
+          dirty: false,
+          dirtyPaths: [],
+          reverted: false,
+          rawStatus: "",
+        };
+      }
+
+      const dirtyPaths = rawStatus
+        .split(/\r?\n/)
+        .map((line) => line.slice(3).trim())
+        .filter((p) => p.length > 0);
+
+      const resetRes = await this.runGit(resolvedPath, ["reset", "--hard", "HEAD"], true);
+      const cleanRes = await this.runGit(resolvedPath, ["clean", "-fd"], true);
+      const afterStatusRes = await this.runGit(
+        resolvedPath,
+        ["status", "--porcelain", "--untracked-files=normal"],
+        true,
+        false,
+      );
+      const reverted =
+        !resetRes.execFailed &&
+        resetRes.exitCode === 0 &&
+        !cleanRes.execFailed &&
+        cleanRes.exitCode === 0 &&
+        !afterStatusRes.execFailed &&
+        afterStatusRes.exitCode === 0 &&
+        afterStatusRes.stdout.trim() === "";
+
       return {
-        dirty: false,
-        dirtyPaths: [],
-        reverted: false,
-        rawStatus: "",
+        dirty: true,
+        dirtyPaths,
+        reverted,
+        rawStatus,
       };
-    }
-
-    const dirtyPaths = rawStatus
-      .split(/\r?\n/)
-      .map((line) => line.slice(3).trim())
-      .filter((p) => p.length > 0);
-
-    await this.runGit(resolvedPath, ["checkout", "--", "."], true);
-    await this.runGit(resolvedPath, ["clean", "-fd"], true);
-
-    return {
-      dirty: true,
-      dirtyPaths,
-      reverted: true,
-      rawStatus,
-    };
+    });
   }
 
   /**
@@ -3183,16 +3331,11 @@ export class GitWorktreeService {
 
     if (resolvedWorktreePath && (await pathExists(resolvedWorktreePath))) {
       const lockKey = await this.resolveLockKey(repoPath, options.repoId);
-      return this.semaphores.runExclusive(lockKey, async () => {
+      // Acquire Semaphore(1) ONLY while staging the temporary index to produce immutable `treeSha`;
+      // release the lock before executing read-only `git diff` commands so other workers are never stalled.
+      const stagedTarget = await this.semaphores.runExclusive(lockKey, async () => {
         if (!(await pathExists(resolvedWorktreePath))) {
-          return this.buildDiffFromRefs({
-            repoPath,
-            threadId,
-            baseCommit: options.baseCommit,
-            diffTargetRef: options.headRef,
-            reportedHeadRef: options.headRef,
-            maxPatchBytes,
-          });
+          return null;
         }
         const [wtHeadRes, headTreeRes] = await Promise.all([
           this.runGit(resolvedWorktreePath, ["rev-parse", "--verify", "HEAD^{commit}"], true),
@@ -3205,15 +3348,21 @@ export class GitWorktreeService {
         const liveSnapshot = await this.stageCleanWorktreeTree(resolvedWorktreePath, wtHeadCommit);
         const headTreeSha = headTreeRes.exitCode === 0 ? headTreeRes.stdout.trim() : "";
         const matchesCheckpoint = headTreeSha.length > 0 && headTreeSha === liveSnapshot.treeSha;
+        return {
+          diffTargetRef: liveSnapshot.treeSha,
+          reportedHeadRef: matchesCheckpoint ? options.headRef : liveSnapshot.treeSha,
+        };
+      });
+      if (stagedTarget !== null) {
         return this.buildDiffFromRefs({
           repoPath,
           threadId,
           baseCommit: options.baseCommit,
-          diffTargetRef: liveSnapshot.treeSha,
-          reportedHeadRef: matchesCheckpoint ? options.headRef : liveSnapshot.treeSha,
+          diffTargetRef: stagedTarget.diffTargetRef,
+          reportedHeadRef: stagedTarget.reportedHeadRef,
           maxPatchBytes,
         });
-      });
+      }
     }
 
     return this.buildDiffFromRefs({
@@ -3376,6 +3525,73 @@ export class GitWorktreeService {
     };
   }
 
+  private async resolveChangedFilesAndSha(
+    repoPath: string,
+    baseCommit: string,
+    checkpointRef: string,
+    options?: { readonly noRenames?: boolean },
+  ): Promise<{ readonly files: readonly string[]; readonly sha: string }> {
+    assertSafeGitRefArg("baseCommit", baseCommit);
+    assertSafeGitRefArg("checkpointRef", checkpointRef);
+
+    const normalizedRepo = resolve(repoPath);
+    const trimmedRef = checkpointRef.trim();
+    const noRenames = options?.noRenames === true;
+    const renameSuffix = noRenames ? "nr" : "r";
+    let commitSha: string;
+    if (HEX_COMMIT_SHA_RE.test(trimmedRef)) {
+      const normalizedSha = trimmedRef.toLowerCase();
+      const directKey = `${normalizedRepo}::${baseCommit}::${normalizedSha}::${renameSuffix}`;
+      const directCached = this.changedFilesCache.get(directKey);
+      if (directCached) {
+        // Refresh LRU order
+        this.changedFilesCache.delete(directKey);
+        this.changedFilesCache.set(directKey, directCached);
+        return { files: directCached, sha: normalizedSha };
+      }
+      // Still verify commit existence on cache miss before caching
+      const verifyRes = await this.runGit(normalizedRepo, [
+        "rev-parse",
+        "--verify",
+        `${trimmedRef}^{commit}`,
+      ]);
+      commitSha = verifyRes.stdout.trim();
+    } else {
+      // Always resolve symbolic refs (including refs/anyprojects/checkpoints/* which can be
+      // overwritten via git update-ref) so caches stay strictly keyed by immutable commit SHAs.
+      const revRes = await this.runGit(normalizedRepo, [
+        "rev-parse",
+        "--verify",
+        `${trimmedRef}^{commit}`,
+      ]);
+      commitSha = revRes.stdout.trim();
+    }
+    const cacheKey = `${normalizedRepo}::${baseCommit}::${commitSha}::${renameSuffix}`;
+    const cached = this.changedFilesCache.get(cacheKey);
+    if (cached) {
+      this.changedFilesCache.delete(cacheKey);
+      this.changedFilesCache.set(cacheKey, cached);
+      return { files: cached, sha: commitSha };
+    }
+
+    const diffArgs = noRenames
+      ? ["diff", "--name-only", "--no-renames", "-z", `${baseCommit}...${commitSha}`]
+      : ["diff", "--name-only", "-z", `${baseCommit}...${commitSha}`];
+    const diffRes = await this.runGit(normalizedRepo, diffArgs, false, false);
+    const files =
+      diffRes.stdout.length === 0
+        ? []
+        : diffRes.stdout.split("\0").filter((entry) => entry.length > 0);
+    if (this.changedFilesCache.size >= MAX_CHANGED_FILES_CACHE_ENTRIES) {
+      const oldestKey = this.changedFilesCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.changedFilesCache.delete(oldestKey);
+      }
+    }
+    this.changedFilesCache.set(cacheKey, files);
+    return { files, sha: commitSha };
+  }
+
   /**
    * Computes and caches changed files (`git diff --name-only <baseCommit>...<checkpointRef>`)
    * keyed by resolved commit SHA so immutable checkpoints are never re-diffed redundantly.
@@ -3385,65 +3601,8 @@ export class GitWorktreeService {
     baseCommit: string,
     checkpointRef: string,
   ): Promise<readonly string[]> {
-    assertSafeGitRefArg("baseCommit", baseCommit);
-    assertSafeGitRefArg("checkpointRef", checkpointRef);
-
-    const normalizedRepo = resolve(repoPath);
-    const trimmedRef = checkpointRef.trim();
-    let commitSha: string;
-    if (HEX_COMMIT_SHA_RE.test(trimmedRef)) {
-      const directKey = `${normalizedRepo}::${baseCommit}::${trimmedRef.toLowerCase()}`;
-      const directCached = this.changedFilesCache.get(directKey);
-      if (directCached) {
-        // Refresh LRU order
-        this.changedFilesCache.delete(directKey);
-        this.changedFilesCache.set(directKey, directCached);
-        return directCached;
-      }
-      commitSha = trimmedRef.toLowerCase();
-      // Still verify commit existence on cache miss before caching
-      const verifyRes = await this.runGit(normalizedRepo, [
-        "rev-parse",
-        "--verify",
-        `${trimmedRef}^{commit}`,
-      ]);
-      commitSha = verifyRes.stdout.trim();
-    } else {
-      const revRes = await this.runGit(normalizedRepo, [
-        "rev-parse",
-        "--verify",
-        `${checkpointRef}^{commit}`,
-      ]);
-      commitSha = revRes.stdout.trim();
-    }
-    const cacheKey = `${normalizedRepo}::${baseCommit}::${commitSha}`;
-    const cached = this.changedFilesCache.get(cacheKey);
-    if (cached) {
-      this.changedFilesCache.delete(cacheKey);
-      this.changedFilesCache.set(cacheKey, cached);
-      return cached;
-    }
-
-    const diffRes = await this.runGit(normalizedRepo, [
-      "diff",
-      "--name-only",
-      `${baseCommit}...${commitSha}`,
-    ]);
-    const files =
-      diffRes.stdout.length === 0
-        ? []
-        : diffRes.stdout
-            .split(/\r?\n/)
-            .map((line) => line.trim())
-            .filter((line) => line.length > 0);
-    if (this.changedFilesCache.size >= MAX_CHANGED_FILES_CACHE_ENTRIES) {
-      const oldestKey = this.changedFilesCache.keys().next().value;
-      if (oldestKey !== undefined) {
-        this.changedFilesCache.delete(oldestKey);
-      }
-    }
-    this.changedFilesCache.set(cacheKey, files);
-    return files;
+    const resolved = await this.resolveChangedFilesAndSha(repoPath, baseCommit, checkpointRef);
+    return resolved.files;
   }
 
   /**
@@ -3478,16 +3637,63 @@ export class GitWorktreeService {
       };
     }
 
-    const changedFileSets = await Promise.all(
-      checkpoints.map(async (cp) => {
-        const files = await this.getChangedFilesCached(
-          repoPath,
-          options.baseCommit,
-          cp.checkpointRef,
+    const [mergeConfigStamp, changedFileEntries] = await Promise.all([
+      this.computeMergeConfigStamp(repoPath),
+      Promise.all(
+        checkpoints.map(async (cp) => {
+          // Use --no-renames so a renamed file emits both old and new paths, catching
+          // rename/modify conflicts against sibling threads touching the original path.
+          const resolved = await this.resolveChangedFilesAndSha(
+            repoPath,
+            options.baseCommit,
+            cp.checkpointRef,
+            { noRenames: true },
+          );
+          return { set: new Set(resolved.files), sha: resolved.sha || null };
+        }),
+      ),
+    ]);
+    const worktreeAttrStampCache = new Map<string, Promise<string | null>>();
+    const statWorktreeAttributes = (attrPath: string): Promise<string | null> => {
+      let pending = worktreeAttrStampCache.get(attrPath);
+      if (pending === undefined) {
+        pending = stat(attrPath).then(
+          (s) => `${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`,
+          (err) => {
+            const code = (err as NodeJS.ErrnoException).code;
+            return code === "ENOENT" || code === "ENOTDIR" ? "absent" : null;
+          },
         );
-        return new Set(files);
-      }),
-    );
+        worktreeAttrStampCache.set(attrPath, pending);
+      }
+      return pending;
+    };
+    const computeWorktreeAttributesStampForPaths = async (
+      paths: readonly string[],
+    ): Promise<string | null> => {
+      const attrFiles = new Set<string>([join(repoPath, ".gitattributes")]);
+      for (const relPath of paths) {
+        let slashIdx = relPath.indexOf("/");
+        while (slashIdx > 0) {
+          attrFiles.add(join(repoPath, relPath.slice(0, slashIdx), ".gitattributes"));
+          slashIdx = relPath.indexOf("/", slashIdx + 1);
+        }
+      }
+      const sortedPaths = Array.from(attrFiles).sort();
+      const stamps = await Promise.all(sortedPaths.map((p) => statWorktreeAttributes(p)));
+      if (stamps.some((entry) => entry === null)) {
+        return null;
+      }
+      // Hash into a fixed-length digest so mergeTreeResultCache keys stay bounded even for wide diffs.
+      const digest = createHash("sha256");
+      for (let idx = 0; idx < sortedPaths.length; idx += 1) {
+        digest.update(sortedPaths[idx] ?? "");
+        digest.update("\0");
+        digest.update(stamps[idx] ?? "");
+        digest.update("\0");
+      }
+      return digest.digest("hex");
+    };
 
     let evaluatedPairs = 0;
     let mergeTreeCalls = 0;
@@ -3495,17 +3701,19 @@ export class GitWorktreeService {
 
     for (let i = 0; i < checkpoints.length; i += 1) {
       const left = checkpoints[i];
-      const leftSet = changedFileSets[i];
-      if (!left || !leftSet) {
+      const leftEntry = changedFileEntries[i];
+      if (!left || !leftEntry) {
         continue;
       }
+      const leftSet = leftEntry.set;
 
       for (let j = i + 1; j < checkpoints.length; j += 1) {
         const right = checkpoints[j];
-        const rightSet = changedFileSets[j];
-        if (!right || !rightSet || left.threadId === right.threadId) {
+        const rightEntry = changedFileEntries[j];
+        if (!right || !rightEntry || left.threadId === right.threadId) {
           continue;
         }
+        const rightSet = rightEntry.set;
 
         evaluatedPairs += 1;
         const intersectingFiles: string[] = [];
@@ -3522,27 +3730,78 @@ export class GitWorktreeService {
           continue;
         }
 
-        mergeTreeCalls += 1;
-        const conflictingFiles = await this.semaphores.runExclusive(lockKey, async () => {
-          const mergeRes = await this.runGit(
-            repoPath,
-            ["merge-tree", "--write-tree", "--name-only", left.checkpointRef, right.checkpointRef],
-            true,
-          );
-          if (mergeRes.exitCode === 0) {
-            return null;
-          }
-          const lines = mergeRes.stdout.split(/\r?\n/);
-          const parsed: string[] = [];
-          for (let lineIdx = 1; lineIdx < lines.length; lineIdx += 1) {
-            const line = lines[lineIdx]?.trim() ?? "";
-            if (line === "") {
-              break;
+        // Stamp working-tree .gitattributes along the union of both checkpoints' changed paths
+        // (including rename destinations from --no-renames) so destination-dir merge attributes
+        // always invalidate mergeTreeResultCache.
+        const worktreeAttrStamp =
+          mergeConfigStamp !== null
+            ? await computeWorktreeAttributesStampForPaths([...leftSet, ...rightSet])
+            : null;
+        const pairCacheKey =
+          mergeConfigStamp !== null && worktreeAttrStamp !== null && leftEntry.sha && rightEntry.sha
+            ? leftEntry.sha <= rightEntry.sha
+              ? `${repoPath}::${mergeConfigStamp}::${worktreeAttrStamp}::${leftEntry.sha}::${rightEntry.sha}`
+              : `${repoPath}::${mergeConfigStamp}::${worktreeAttrStamp}::${rightEntry.sha}::${leftEntry.sha}`
+            : null;
+        let conflictingFiles: readonly string[] | null;
+        if (pairCacheKey !== null && this.mergeTreeResultCache.has(pairCacheKey)) {
+          const cachedConflict = this.mergeTreeResultCache.get(pairCacheKey) ?? null;
+          this.mergeTreeResultCache.delete(pairCacheKey);
+          this.mergeTreeResultCache.set(pairCacheKey, cachedConflict);
+          conflictingFiles = cachedConflict;
+        } else {
+          mergeTreeCalls += 1;
+          const mergeOutcome = await this.semaphores.runExclusive(lockKey, async () => {
+            const mergeRes = await this.runGit(
+              repoPath,
+              [
+                "merge-tree",
+                "--write-tree",
+                "-z",
+                "--name-only",
+                leftEntry.sha ?? left.checkpointRef,
+                rightEntry.sha ?? right.checkpointRef,
+              ],
+              true,
+              false,
+            );
+            const fields = mergeRes.stdout.split("\0");
+            const hasTreeOid = HEX_COMMIT_SHA_RE.test(fields[0]?.trim() ?? "");
+            if (mergeRes.exitCode === 0) {
+              return {
+                cacheable: !mergeRes.execFailed && hasTreeOid,
+                conflicts: null as readonly string[] | null,
+              };
             }
-            parsed.push(line);
+            if (mergeRes.execFailed || mergeRes.exitCode !== 1 || !hasTreeOid) {
+              // Transient git spawn/signal/execution failure (e.g. EAGAIN/EMFILE/exit 128):
+              // fall back conservatively for this pass without poisoning the cache.
+              return { cacheable: false, conflicts: intersectingFiles as readonly string[] };
+            }
+            const parsed: string[] = [];
+            for (let fieldIdx = 1; fieldIdx < fields.length; fieldIdx += 1) {
+              const field = fields[fieldIdx] ?? "";
+              if (field === "") {
+                break;
+              }
+              parsed.push(field);
+            }
+            return {
+              cacheable: true,
+              conflicts: (parsed.length > 0 ? parsed : intersectingFiles) as readonly string[],
+            };
+          });
+          conflictingFiles = mergeOutcome.conflicts;
+          if (pairCacheKey !== null && mergeOutcome.cacheable) {
+            if (this.mergeTreeResultCache.size >= MAX_CHANGED_FILES_CACHE_ENTRIES) {
+              const oldestKey = this.mergeTreeResultCache.keys().next().value;
+              if (oldestKey !== undefined) {
+                this.mergeTreeResultCache.delete(oldestKey);
+              }
+            }
+            this.mergeTreeResultCache.set(pairCacheKey, conflictingFiles);
           }
-          return parsed.length > 0 ? parsed : intersectingFiles;
-        });
+        }
 
         if (conflictingFiles) {
           mutableConflicts.get(left.threadId)?.push({
@@ -3570,5 +3829,119 @@ export class GitWorktreeService {
       mergeTreeCalls,
       skippedPairs,
     };
+  }
+
+  /**
+   * Computes a lightweight filesystem stamp over git config & attributes files that can alter
+   * `git merge-tree` behavior (e.g. `.git/info/attributes`, custom merge drivers in `.git/config`
+   * or user/system configs). Returns `null` (fail-closed, skip cache) on unexpected layouts/errors.
+   */
+  private async computeMergeConfigStamp(repoPath: string): Promise<string | null> {
+    const fast = await resolveGitPathsFast(repoPath);
+    if (fast === null) {
+      return null;
+    }
+    const home = process.env["HOME"] || homedir();
+    const xdgConfigHome = process.env["XDG_CONFIG_HOME"] || join(home, ".config");
+    const repoConfigPaths = [join(fast.commonDir, "config"), join(fast.gitDir, "config.worktree")];
+    const repoAttrPaths = [join(fast.commonDir, "info", "attributes")];
+    const externalConfigPaths: string[] = [];
+    if (process.env["GIT_CONFIG_GLOBAL"]) {
+      externalConfigPaths.push(process.env["GIT_CONFIG_GLOBAL"]);
+    } else if (home) {
+      externalConfigPaths.push(join(home, ".gitconfig"), join(xdgConfigHome, "git", "config"));
+    }
+    const noSystemConfig = process.env["GIT_CONFIG_NOSYSTEM"];
+    const noSystemAttr = process.env["GIT_ATTR_NOSYSTEM"];
+    const checkSystemConfig = noSystemConfig !== "1" && noSystemConfig !== "true";
+    const checkSystemAttr = noSystemAttr !== "1" && noSystemAttr !== "true";
+    const systemEtcDirs =
+      (checkSystemConfig && !process.env["GIT_CONFIG_SYSTEM"]) || checkSystemAttr
+        ? await resolveSystemGitEtcDirs()
+        : [];
+    if (systemEtcDirs === null) {
+      return null;
+    }
+    if (checkSystemConfig) {
+      if (process.env["GIT_CONFIG_SYSTEM"]) {
+        externalConfigPaths.push(process.env["GIT_CONFIG_SYSTEM"]);
+      } else {
+        for (const etcDir of systemEtcDirs) {
+          externalConfigPaths.push(join(etcDir, "gitconfig"));
+        }
+      }
+    }
+    const externalAttrPaths: string[] = xdgConfigHome
+      ? [join(xdgConfigHome, "git", "attributes")]
+      : [];
+    if (checkSystemAttr) {
+      for (const etcDir of systemEtcDirs) {
+        externalAttrPaths.push(join(etcDir, "gitattributes"));
+      }
+    }
+
+    const statStamp = async (filePath: string, strict: boolean): Promise<string | null> => {
+      try {
+        const s = await stat(filePath);
+        return `${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "ENOENT" || code === "ENOTDIR" || (!strict && code === "EACCES")) {
+          return "absent";
+        }
+        return null;
+      }
+    };
+
+    const [repoConfigStamps, repoAttrStamps, externalConfigStamps, externalAttrStamps] =
+      await Promise.all([
+        Promise.all(repoConfigPaths.map((p) => statStamp(p, true))),
+        Promise.all(repoAttrPaths.map((p) => statStamp(p, true))),
+        Promise.all(externalConfigPaths.map((p) => statStamp(p, false))),
+        Promise.all(externalAttrPaths.map((p) => statStamp(p, false))),
+      ]);
+    const allStamps = [
+      ...repoConfigStamps,
+      ...repoAttrStamps,
+      ...externalConfigStamps,
+      ...externalAttrStamps,
+    ];
+    if (allStamps.some((entry) => entry === null)) {
+      return null;
+    }
+
+    // If any local, worktree, global, or system git config delegates to external attributes or
+    // included config files whose targets are not tracked above, bypass cross-call caching fail-closed.
+    const existingConfigPaths: string[] = [];
+    for (let i = 0; i < repoConfigPaths.length; i += 1) {
+      const p = repoConfigPaths[i];
+      if (p && repoConfigStamps[i] !== "absent") {
+        existingConfigPaths.push(p);
+      }
+    }
+    for (let i = 0; i < externalConfigPaths.length; i += 1) {
+      const p = externalConfigPaths[i];
+      if (p && externalConfigStamps[i] !== "absent") {
+        existingConfigPaths.push(p);
+      }
+    }
+    const configBodies = await Promise.all(
+      existingConfigPaths.map((p) => readFile(p, "utf8").catch(() => null)),
+    );
+    for (const cfg of configBodies) {
+      if (
+        cfg === null ||
+        /\battributesfile\s*=|\[include(?:If)?[\s"\]]|\[merge\s+"[^"]+"\]|\bdriver\s*=/i.test(cfg)
+      ) {
+        return null;
+      }
+    }
+
+    const envFlags = `${process.env["GIT_CONFIG_PARAMETERS"] ?? ""}|${process.env["GIT_CONFIG_COUNT"] ?? ""}|${process.env["GIT_ATTR_NOSYSTEM"] ?? ""}`;
+    return createHash("sha256")
+      .update(allStamps.join(","))
+      .update("\0")
+      .update(envFlags)
+      .digest("hex");
   }
 }

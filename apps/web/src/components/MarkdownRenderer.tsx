@@ -40,8 +40,45 @@ function InlineTokenView(props: { token: InlineToken }) {
   );
 }
 
+function inlineTokensEqual(a: InlineToken, b: InlineToken): boolean {
+  if (a.type !== b.type) {
+    return false;
+  }
+  if (a.type === "link" && b.type === "link") {
+    return a.label === b.label && a.href === b.href;
+  }
+  if (a.type !== "link" && b.type !== "link") {
+    return a.value === b.value;
+  }
+  return false;
+}
+
 function InlineContent(props: { text: string }) {
-  const tokens = createMemo(() => parseInlineMarkdown(props.text));
+  const tokens = createMemo<readonly InlineToken[]>((prev) => {
+    const next = parseInlineMarkdown(props.text);
+    if (!prev || prev.length === 0 || next.length === 0) {
+      return next;
+    }
+    const minLen = Math.min(prev.length, next.length);
+    let shared: InlineToken[] | null = null;
+    let allSame = prev.length === next.length;
+    for (let i = 0; i < minLen; i += 1) {
+      const prevToken = prev[i];
+      const nextToken = next[i];
+      if (prevToken && nextToken && inlineTokensEqual(prevToken, nextToken)) {
+        if (!shared) {
+          shared = next.slice();
+        }
+        shared[i] = prevToken;
+      } else {
+        allSame = false;
+      }
+    }
+    if (allSame) {
+      return prev;
+    }
+    return shared ?? next;
+  });
   const isPlainSingle = createMemo(() => {
     const list = tokens();
     return list.length === 1 && list[0]?.type === "text";
@@ -99,7 +136,10 @@ function BlockView(props: { block: MarkdownBlock; streaming: boolean }) {
 
       <Match when={props.block.type === "list" && props.block.ordered && props.block}>
         {(b) => (
-          <ol class="my-1.5 list-decimal space-y-1 pl-5 text-[13.5px] leading-relaxed text-zinc-200">
+          <ol
+            start={b().start}
+            class="my-1.5 list-decimal space-y-1 pl-5 text-[13.5px] leading-relaxed text-zinc-200"
+          >
             <Index each={b().items}>
               {(item) => (
                 <li>

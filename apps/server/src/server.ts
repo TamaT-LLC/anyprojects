@@ -604,11 +604,14 @@ export async function startAnyProjectsServer(
           hostId: hostIdentity.hostId,
           notificationHub,
           listActiveSubscriptions: (nowMs) => mainDb.listActivePushSubscriptions(nowMs),
+          getActiveSubscription: (deviceId, pushToken, nowMs) =>
+            mainDb.getActivePushSubscription(deviceId, pushToken, nowMs),
           deleteSubscription: (deviceId, pushToken, expectedRelayUrl, expectedUpdatedAt) => {
             mainDb.deletePushSubscription(deviceId, pushToken, expectedRelayUrl, expectedUpdatedAt);
           },
           isDeviceForeground: (deviceId) => wsGateway.isDeviceForeground(deviceId),
           getActiveRoutes: () => companionManager.getActiveRoutes(),
+          maxConcurrency: 4,
           ...(effectivePushRelayUrl !== undefined ? { relayUrl: effectivePushRelayUrl } : {}),
           ...(options.allowedPushRelayUrls !== undefined
             ? { allowedRelayUrls: options.allowedPushRelayUrls }

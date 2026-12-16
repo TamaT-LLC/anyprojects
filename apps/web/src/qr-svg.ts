@@ -34,14 +34,8 @@ export interface RenderedQrSvg {
   readonly svgDataUri: string;
 }
 
-interface EccSpec {
-  readonly dataCodewords: number;
-  readonly ecPerBlock: number;
-  readonly g1Blocks: number;
-  readonly g1Data: number;
-  readonly g2Blocks: number;
-  readonly g2Data: number;
-}
+// Tuple order: [dataCodewords, ecPerBlock, g1Blocks, g1Data, g2Blocks, g2Data]
+type EccSpecTuple = readonly [number, number, number, number, number, number];
 
 const ALIGNMENT_POSITIONS: readonly (readonly number[])[] = [
   [], // placeholder 0
@@ -68,52 +62,72 @@ const ALIGNMENT_POSITIONS: readonly (readonly number[])[] = [
 ];
 
 // ISO/IEC 18004 Table 9 for Versions 1..20, Levels L and M.
-const ECC_SPECS_L: readonly (EccSpec | undefined)[] = [
+const ECC_SPECS_L: readonly (EccSpecTuple | undefined)[] = [
   undefined,
-  { dataCodewords: 19, ecPerBlock: 7, g1Blocks: 1, g1Data: 19, g2Blocks: 0, g2Data: 0 },
-  { dataCodewords: 34, ecPerBlock: 10, g1Blocks: 1, g1Data: 34, g2Blocks: 0, g2Data: 0 },
-  { dataCodewords: 55, ecPerBlock: 15, g1Blocks: 1, g1Data: 55, g2Blocks: 0, g2Data: 0 },
-  { dataCodewords: 80, ecPerBlock: 20, g1Blocks: 1, g1Data: 80, g2Blocks: 0, g2Data: 0 },
-  { dataCodewords: 108, ecPerBlock: 26, g1Blocks: 1, g1Data: 108, g2Blocks: 0, g2Data: 0 },
-  { dataCodewords: 136, ecPerBlock: 18, g1Blocks: 2, g1Data: 68, g2Blocks: 0, g2Data: 0 },
-  { dataCodewords: 156, ecPerBlock: 20, g1Blocks: 2, g1Data: 78, g2Blocks: 0, g2Data: 0 },
-  { dataCodewords: 194, ecPerBlock: 24, g1Blocks: 2, g1Data: 97, g2Blocks: 0, g2Data: 0 },
-  { dataCodewords: 232, ecPerBlock: 30, g1Blocks: 2, g1Data: 116, g2Blocks: 0, g2Data: 0 },
-  { dataCodewords: 274, ecPerBlock: 18, g1Blocks: 2, g1Data: 68, g2Blocks: 2, g2Data: 69 },
-  { dataCodewords: 324, ecPerBlock: 20, g1Blocks: 4, g1Data: 81, g2Blocks: 0, g2Data: 0 },
-  { dataCodewords: 370, ecPerBlock: 24, g1Blocks: 2, g1Data: 92, g2Blocks: 2, g2Data: 93 },
-  { dataCodewords: 428, ecPerBlock: 26, g1Blocks: 4, g1Data: 107, g2Blocks: 0, g2Data: 0 },
-  { dataCodewords: 461, ecPerBlock: 30, g1Blocks: 3, g1Data: 115, g2Blocks: 1, g2Data: 116 },
-  { dataCodewords: 523, ecPerBlock: 22, g1Blocks: 5, g1Data: 87, g2Blocks: 1, g2Data: 88 },
-  { dataCodewords: 589, ecPerBlock: 24, g1Blocks: 5, g1Data: 98, g2Blocks: 1, g2Data: 99 },
-  { dataCodewords: 647, ecPerBlock: 28, g1Blocks: 1, g1Data: 107, g2Blocks: 5, g2Data: 108 },
-  { dataCodewords: 721, ecPerBlock: 30, g1Blocks: 5, g1Data: 120, g2Blocks: 1, g2Data: 121 },
-  { dataCodewords: 795, ecPerBlock: 28, g1Blocks: 3, g1Data: 113, g2Blocks: 4, g2Data: 114 },
-  { dataCodewords: 861, ecPerBlock: 28, g1Blocks: 3, g1Data: 107, g2Blocks: 5, g2Data: 108 },
+  [19, 7, 1, 19, 0, 0],
+  [34, 10, 1, 34, 0, 0],
+  [55, 15, 1, 55, 0, 0],
+  [80, 20, 1, 80, 0, 0],
+  [108, 26, 1, 108, 0, 0],
+  [136, 18, 2, 68, 0, 0],
+  [156, 20, 2, 78, 0, 0],
+  [194, 24, 2, 97, 0, 0],
+  [232, 30, 2, 116, 0, 0],
+  [274, 18, 2, 68, 2, 69],
+  [324, 20, 4, 81, 0, 0],
+  [370, 24, 2, 92, 2, 93],
+  [428, 26, 4, 107, 0, 0],
+  [461, 30, 3, 115, 1, 116],
+  [523, 22, 5, 87, 1, 88],
+  [589, 24, 5, 98, 1, 99],
+  [647, 28, 1, 107, 5, 108],
+  [721, 30, 5, 120, 1, 121],
+  [795, 28, 3, 113, 4, 114],
+  [861, 28, 3, 107, 5, 108],
 ];
 
-const ECC_SPECS_M: readonly (EccSpec | undefined)[] = [
+const ECC_SPECS_M: readonly (EccSpecTuple | undefined)[] = [
   undefined,
-  { dataCodewords: 16, ecPerBlock: 10, g1Blocks: 1, g1Data: 16, g2Blocks: 0, g2Data: 0 },
-  { dataCodewords: 28, ecPerBlock: 16, g1Blocks: 1, g1Data: 28, g2Blocks: 0, g2Data: 0 },
-  { dataCodewords: 44, ecPerBlock: 26, g1Blocks: 1, g1Data: 44, g2Blocks: 0, g2Data: 0 },
-  { dataCodewords: 64, ecPerBlock: 18, g1Blocks: 2, g1Data: 32, g2Blocks: 0, g2Data: 0 },
-  { dataCodewords: 86, ecPerBlock: 24, g1Blocks: 2, g1Data: 43, g2Blocks: 0, g2Data: 0 },
-  { dataCodewords: 108, ecPerBlock: 16, g1Blocks: 4, g1Data: 27, g2Blocks: 0, g2Data: 0 },
-  { dataCodewords: 124, ecPerBlock: 18, g1Blocks: 4, g1Data: 31, g2Blocks: 0, g2Data: 0 },
-  { dataCodewords: 154, ecPerBlock: 22, g1Blocks: 2, g1Data: 38, g2Blocks: 2, g2Data: 39 },
-  { dataCodewords: 182, ecPerBlock: 22, g1Blocks: 3, g1Data: 36, g2Blocks: 2, g2Data: 37 },
-  { dataCodewords: 216, ecPerBlock: 26, g1Blocks: 4, g1Data: 43, g2Blocks: 1, g2Data: 44 },
-  { dataCodewords: 254, ecPerBlock: 30, g1Blocks: 1, g1Data: 50, g2Blocks: 4, g2Data: 51 },
-  { dataCodewords: 290, ecPerBlock: 22, g1Blocks: 6, g1Data: 36, g2Blocks: 2, g2Data: 37 },
-  { dataCodewords: 334, ecPerBlock: 22, g1Blocks: 8, g1Data: 37, g2Blocks: 1, g2Data: 38 },
-  { dataCodewords: 365, ecPerBlock: 24, g1Blocks: 4, g1Data: 40, g2Blocks: 5, g2Data: 41 },
-  { dataCodewords: 415, ecPerBlock: 24, g1Blocks: 5, g1Data: 41, g2Blocks: 5, g2Data: 42 },
-  { dataCodewords: 453, ecPerBlock: 28, g1Blocks: 7, g1Data: 45, g2Blocks: 3, g2Data: 46 },
-  { dataCodewords: 507, ecPerBlock: 28, g1Blocks: 10, g1Data: 46, g2Blocks: 1, g2Data: 47 },
-  { dataCodewords: 563, ecPerBlock: 26, g1Blocks: 9, g1Data: 43, g2Blocks: 4, g2Data: 44 },
-  { dataCodewords: 627, ecPerBlock: 26, g1Blocks: 3, g1Data: 44, g2Blocks: 11, g2Data: 45 },
-  { dataCodewords: 669, ecPerBlock: 26, g1Blocks: 3, g1Data: 41, g2Blocks: 13, g2Data: 42 },
+  [16, 10, 1, 16, 0, 0],
+  [28, 16, 1, 28, 0, 0],
+  [44, 26, 1, 44, 0, 0],
+  [64, 18, 2, 32, 0, 0],
+  [86, 24, 2, 43, 0, 0],
+  [108, 16, 4, 27, 0, 0],
+  [124, 18, 4, 31, 0, 0],
+  [154, 22, 2, 38, 2, 39],
+  [182, 22, 3, 36, 2, 37],
+  [216, 26, 4, 43, 1, 44],
+  [254, 30, 1, 50, 4, 51],
+  [290, 22, 6, 36, 2, 37],
+  [334, 22, 8, 37, 1, 38],
+  [365, 24, 4, 40, 5, 41],
+  [415, 24, 5, 41, 5, 42],
+  [453, 28, 7, 45, 3, 46],
+  [507, 28, 10, 46, 1, 47],
+  [563, 26, 9, 43, 4, 44],
+  [627, 26, 3, 44, 11, 45],
+  [669, 26, 3, 41, 13, 42],
+];
+
+const UTF8_ENCODER = new TextEncoder();
+const RS_GENERATOR_CACHE = new Map<number, Uint8Array>();
+const TOP_LEFT_FORMAT_COORDS: readonly (readonly [number, number])[] = [
+  [8, 0],
+  [8, 1],
+  [8, 2],
+  [8, 3],
+  [8, 4],
+  [8, 5],
+  [8, 7],
+  [8, 8],
+  [7, 8],
+  [5, 8],
+  [4, 8],
+  [3, 8],
+  [2, 8],
+  [1, 8],
+  [0, 8],
 ];
 
 const GF_EXP = new Uint8Array(512);
@@ -140,6 +154,10 @@ function gfMul(a: number, b: number): number {
 }
 
 function buildRsGenerator(degree: number): Uint8Array {
+  const cached = RS_GENERATOR_CACHE.get(degree);
+  if (cached) {
+    return cached;
+  }
   let poly = new Uint8Array([1]);
   for (let i = 0; i < degree; i += 1) {
     const next = new Uint8Array(poly.length + 1);
@@ -151,6 +169,7 @@ function buildRsGenerator(degree: number): Uint8Array {
     }
     poly = next;
   }
+  RS_GENERATOR_CACHE.set(degree, poly);
   return poly;
 }
 
@@ -174,7 +193,7 @@ function selectVersion(
   byteLength: number,
   eccLevel: QrEccLevel,
   includeUtf8Eci: boolean,
-): { version: number; spec: EccSpec } {
+): { version: number; spec: EccSpecTuple } {
   const table = eccLevel === "L" ? ECC_SPECS_L : ECC_SPECS_M;
   const eciBits = includeUtf8Eci ? 12 : 0;
   for (let version = 1; version <= 20; version += 1) {
@@ -182,7 +201,7 @@ function selectVersion(
     if (!spec) continue;
     const countBits = version <= 9 ? 8 : 16;
     const requiredBits = eciBits + 4 + countBits + byteLength * 8;
-    if (requiredBits <= spec.dataCodewords * 8) {
+    if (requiredBits <= spec[0] * 8) {
       return { version, spec };
     }
   }
@@ -197,10 +216,15 @@ function encodeDataCodewords(
   totalDataCodewords: number,
   includeUtf8Eci: boolean,
 ): Uint8Array {
-  const bitBuffer: number[] = [];
+  const out = new Uint8Array(totalDataCodewords);
+  let bitPos = 0;
   const pushBits = (value: number, width: number) => {
     for (let i = width - 1; i >= 0; i -= 1) {
-      bitBuffer.push((value >>> i) & 1);
+      if ((value >>> i) & 1) {
+        const byteIdx = bitPos >>> 3;
+        out[byteIdx] = (out[byteIdx] ?? 0) | (1 << (7 - (bitPos & 7)));
+      }
+      bitPos += 1;
     }
   };
 
@@ -217,24 +241,10 @@ function encodeDataCodewords(
     pushBits(bytes[i] ?? 0, 8);
   }
 
+  // Terminator (up to 4 zero bits) and byte alignment are already 0-filled in `out`.
   const maxBits = totalDataCodewords * 8;
-  const terminatorLen = Math.min(4, maxBits - bitBuffer.length);
-  for (let i = 0; i < terminatorLen; i += 1) {
-    bitBuffer.push(0);
-  }
-  while (bitBuffer.length % 8 !== 0) {
-    bitBuffer.push(0);
-  }
-
-  const out = new Uint8Array(totalDataCodewords);
-  const byteCount = bitBuffer.length / 8;
-  for (let i = 0; i < byteCount; i += 1) {
-    let val = 0;
-    for (let b = 0; b < 8; b += 1) {
-      val = (val << 1) | (bitBuffer[i * 8 + b] ?? 0);
-    }
-    out[i] = val;
-  }
+  bitPos += Math.min(4, maxBits - bitPos);
+  const byteCount = (bitPos + 7) >>> 3;
 
   let padToggle = true;
   for (let i = byteCount; i < totalDataCodewords; i += 1) {
@@ -244,26 +254,27 @@ function encodeDataCodewords(
   return out;
 }
 
-function buildCodewordStream(dataCodewords: Uint8Array, spec: EccSpec): Uint8Array {
+function buildCodewordStream(dataCodewords: Uint8Array, spec: EccSpecTuple): Uint8Array {
+  const [dataCodewordsLen, ecPerBlock, g1Blocks, g1Data, g2Blocks, g2Data] = spec;
   const blocks: Uint8Array[] = [];
   const ecBlocks: Uint8Array[] = [];
   let offset = 0;
 
-  for (let i = 0; i < spec.g1Blocks; i += 1) {
-    const block = dataCodewords.slice(offset, offset + spec.g1Data);
-    offset += spec.g1Data;
+  for (let i = 0; i < g1Blocks; i += 1) {
+    const block = dataCodewords.subarray(offset, offset + g1Data);
+    offset += g1Data;
     blocks.push(block);
-    ecBlocks.push(computeRsRemainder(block, spec.ecPerBlock));
+    ecBlocks.push(computeRsRemainder(block, ecPerBlock));
   }
-  for (let i = 0; i < spec.g2Blocks; i += 1) {
-    const block = dataCodewords.slice(offset, offset + spec.g2Data);
-    offset += spec.g2Data;
+  for (let i = 0; i < g2Blocks; i += 1) {
+    const block = dataCodewords.subarray(offset, offset + g2Data);
+    offset += g2Data;
     blocks.push(block);
-    ecBlocks.push(computeRsRemainder(block, spec.ecPerBlock));
+    ecBlocks.push(computeRsRemainder(block, ecPerBlock));
   }
 
-  const maxDataLen = Math.max(spec.g1Data, spec.g2Data);
-  const totalLen = spec.dataCodewords + (spec.g1Blocks + spec.g2Blocks) * spec.ecPerBlock;
+  const maxDataLen = Math.max(g1Data, g2Data);
+  const totalLen = dataCodewordsLen + (g1Blocks + g2Blocks) * ecPerBlock;
   const result = new Uint8Array(totalLen);
   let writeIdx = 0;
 
@@ -275,7 +286,7 @@ function buildCodewordStream(dataCodewords: Uint8Array, spec: EccSpec): Uint8Arr
       }
     }
   }
-  for (let i = 0; i < spec.ecPerBlock; i += 1) {
+  for (let i = 0; i < ecPerBlock; i += 1) {
     for (const ec of ecBlocks) {
       result[writeIdx] = ec[i] ?? 0;
       writeIdx += 1;
@@ -429,27 +440,10 @@ function writeFormatInfo(
   maskId: number,
 ): void {
   const formatBits = computeFormatInfoBits(eccLevel, maskId);
-  const topLeftCoords: readonly (readonly [number, number])[] = [
-    [8, 0],
-    [8, 1],
-    [8, 2],
-    [8, 3],
-    [8, 4],
-    [8, 5],
-    [8, 7],
-    [8, 8],
-    [7, 8],
-    [5, 8],
-    [4, 8],
-    [3, 8],
-    [2, 8],
-    [1, 8],
-    [0, 8],
-  ];
 
   for (let i = 0; i < 15; i += 1) {
     const bit = (formatBits >>> (14 - i)) & 1;
-    const tl = topLeftCoords[i];
+    const tl = TOP_LEFT_FORMAT_COORDS[i];
     if (tl) {
       modules[tl[0] * size + tl[1]] = bit;
     }
@@ -581,63 +575,90 @@ function evaluatePenalty(modules: Uint8Array, size: number): number {
   return penalty + dev * 10;
 }
 
-function applyMaskAndFormat(
+function applyMaskAndFormatInto(
+  out: Uint8Array,
   baseModules: Uint8Array,
   reserved: Uint8Array,
   size: number,
   eccLevel: QrEccLevel,
   maskId: number,
-): Uint8Array {
-  const masked = new Uint8Array(baseModules);
+): void {
+  out.set(baseModules);
   for (let r = 0; r < size; r += 1) {
+    const rowOffset = r * size;
     for (let c = 0; c < size; c += 1) {
-      const idx = r * size + c;
+      const idx = rowOffset + c;
       if ((reserved[idx] ?? 0) === 0 && shouldFlipMask(maskId, r, c)) {
-        masked[idx] = (masked[idx] ?? 0) ^ 1;
+        out[idx] = (out[idx] ?? 0) ^ 1;
       }
     }
   }
-  writeFormatInfo(masked, size, eccLevel, maskId);
-  return masked;
+  writeFormatInfo(out, size, eccLevel, maskId);
+}
+
+function encodeQrFlat(
+  text: string,
+  options?: EncodeQrOptions,
+): {
+  readonly version: number;
+  readonly size: number;
+  readonly eccLevel: QrEccLevel;
+  readonly modules: Uint8Array;
+} {
+  const eccLevel: QrEccLevel = options?.eccLevel ?? "M";
+  const bytes = UTF8_ENCODER.encode(text);
+  let includeUtf8Eci = false;
+  for (let i = 0; i < bytes.length; i += 1) {
+    if ((bytes[i] ?? 0) >= 0x80) {
+      includeUtf8Eci = true;
+      break;
+    }
+  }
+  const { version, spec } = selectVersion(bytes.length, eccLevel, includeUtf8Eci);
+  const size = 17 + 4 * version;
+
+  const dataCodewords = encodeDataCodewords(bytes, version, spec[0], includeUtf8Eci);
+  const codewords = buildCodewordStream(dataCodewords, spec);
+
+  const area = size * size;
+  const baseModules = new Uint8Array(area);
+  const reserved = new Uint8Array(area);
+  placeFunctionPatterns(baseModules, reserved, version, size);
+  placeCodewords(baseModules, reserved, size, codewords);
+
+  const candidate = new Uint8Array(area);
+  const bestMask = new Uint8Array(area);
+  let bestPenalty = Number.POSITIVE_INFINITY;
+  for (let maskId = 0; maskId < 8; maskId += 1) {
+    applyMaskAndFormatInto(candidate, baseModules, reserved, size, eccLevel, maskId);
+    const penalty = evaluatePenalty(candidate, size);
+    if (penalty < bestPenalty) {
+      bestPenalty = penalty;
+      bestMask.set(candidate);
+    }
+  }
+
+  return {
+    version,
+    size,
+    eccLevel,
+    modules: bestMask,
+  };
 }
 
 /**
  * Encodes a UTF-8 string into a QR Code boolean matrix (Versions 1..20, ECC L/M).
  */
 export function encodeQrMatrix(text: string, options?: EncodeQrOptions): QrMatrix {
-  const eccLevel: QrEccLevel = options?.eccLevel ?? "M";
-  const bytes = new TextEncoder().encode(text);
-  const includeUtf8Eci = bytes.some((b) => b >= 0x80);
-  const { version, spec } = selectVersion(bytes.length, eccLevel, includeUtf8Eci);
-  const size = 17 + 4 * version;
-
-  const dataCodewords = encodeDataCodewords(bytes, version, spec.dataCodewords, includeUtf8Eci);
-  const codewords = buildCodewordStream(dataCodewords, spec);
-
-  const baseModules = new Uint8Array(size * size);
-  const reserved = new Uint8Array(size * size);
-  placeFunctionPatterns(baseModules, reserved, version, size);
-  placeCodewords(baseModules, reserved, size, codewords);
-
-  let bestMask: Uint8Array | null = null;
-  let bestPenalty = Number.POSITIVE_INFINITY;
-  for (let maskId = 0; maskId < 8; maskId += 1) {
-    const candidate = applyMaskAndFormat(baseModules, reserved, size, eccLevel, maskId);
-    const penalty = evaluatePenalty(candidate, size);
-    if (penalty < bestPenalty) {
-      bestPenalty = penalty;
-      bestMask = candidate;
-    }
-  }
-
-  const finalModules = bestMask ?? applyMaskAndFormat(baseModules, reserved, size, eccLevel, 0);
-  const rows: boolean[][] = [];
+  const { version, size, eccLevel, modules: finalModules } = encodeQrFlat(text, options);
+  const rows: boolean[][] = new Array<boolean[]>(size);
   for (let r = 0; r < size; r += 1) {
-    const row: boolean[] = [];
+    const row = new Array<boolean>(size);
+    const rowOffset = r * size;
     for (let c = 0; c < size; c += 1) {
-      row.push((finalModules[r * size + c] ?? 0) === 1);
+      row[c] = (finalModules[rowOffset + c] ?? 0) === 1;
     }
-    rows.push(row);
+    rows[r] = row;
   }
 
   return {
@@ -658,28 +679,27 @@ function escapeXmlAttr(value: string): string {
 
 /**
  * Renders a UTF-8 string into a crisp SVG QR code, returning both JSX-friendly path data
- * and full SVG / data-URI representations.
+ * and lazily materialized full SVG / data-URI representations.
  */
 export function renderQrSvg(text: string, options?: RenderQrSvgOptions): RenderedQrSvg {
-  const matrix = encodeQrMatrix(text, options);
+  const { version, size: moduleCount, eccLevel, modules } = encodeQrFlat(text, options);
   const margin = Math.max(0, Math.floor(options?.margin ?? 4));
   const darkColor = options?.darkColor ?? "#000000";
   const lightColor = options?.lightColor ?? "#ffffff";
-  const totalSize = matrix.moduleCount + margin * 2;
+  const totalSize = moduleCount + margin * 2;
   const viewBox = `0 0 ${totalSize} ${totalSize}`;
 
   const pathSegments: string[] = [];
-  for (let r = 0; r < matrix.moduleCount; r += 1) {
-    const row = matrix.modules[r];
-    if (!row) continue;
+  for (let r = 0; r < moduleCount; r += 1) {
+    const rowOffset = r * moduleCount;
     let c = 0;
-    while (c < matrix.moduleCount) {
-      if (!row[c]) {
+    while (c < moduleCount) {
+      if ((modules[rowOffset + c] ?? 0) === 0) {
         c += 1;
         continue;
       }
       const start = c;
-      while (c < matrix.moduleCount && row[c]) {
+      while (c < moduleCount && (modules[rowOffset + c] ?? 0) !== 0) {
         c += 1;
       }
       const runLen = c - start;
@@ -688,21 +708,35 @@ export function renderQrSvg(text: string, options?: RenderQrSvgOptions): Rendere
   }
 
   const pathD = pathSegments.join("");
-  const svg =
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${viewBox}" shape-rendering="crispEdges" role="img" aria-label="QR Code">` +
-    `<rect width="${totalSize}" height="${totalSize}" fill="${escapeXmlAttr(lightColor)}"/>` +
-    `<path d="${pathD}" fill="${escapeXmlAttr(darkColor)}"/>` +
-    `</svg>`;
-  const svgDataUri = `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+  let cachedSvg: string | null = null;
+  let cachedSvgDataUri: string | null = null;
+
+  const getSvg = (): string => {
+    if (cachedSvg === null) {
+      cachedSvg =
+        `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${viewBox}" shape-rendering="crispEdges" role="img" aria-label="QR Code">` +
+        `<rect width="${totalSize}" height="${totalSize}" fill="${escapeXmlAttr(lightColor)}"/>` +
+        `<path d="${pathD}" fill="${escapeXmlAttr(darkColor)}"/>` +
+        `</svg>`;
+    }
+    return cachedSvg;
+  };
 
   return {
-    version: matrix.version,
-    eccLevel: matrix.eccLevel,
-    moduleCount: matrix.moduleCount,
+    version,
+    eccLevel,
+    moduleCount,
     totalSize,
     viewBox,
     pathD,
-    svg,
-    svgDataUri,
+    get svg(): string {
+      return getSvg();
+    },
+    get svgDataUri(): string {
+      if (cachedSvgDataUri === null) {
+        cachedSvgDataUri = `data:image/svg+xml;utf8,${encodeURIComponent(getSvg())}`;
+      }
+      return cachedSvgDataUri;
+    },
   };
 }

@@ -1,7 +1,8 @@
-import { randomBytes } from "node:crypto";
+import { type KeyObject, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { createServer, type Server as HttpServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
+import type { Duplex } from "node:stream";
 import {
   COMPANION_E2EE_PROTOCOL,
   type CompanionRouteEndpoint,
@@ -10,6 +11,7 @@ import {
   type E2eePairAuthPayload,
   type E2eeResumeAuthPayload,
   type E2eeServerAuthOkPayload,
+  type E2eeServerAuthRejectedPayload,
   type E2eeServerHelloFrame,
   type E2eeServerRevokedPayload,
   type PairedDeviceRecord,
@@ -25,6 +27,7 @@ import {
   WS_CLOSE_REMOTE_AUTH_REQUIRED_REASON,
 } from "../ws/remote-auth.js";
 import {
+  decodeBase64UrlStrict,
   deriveSessionKeys,
   E2EE_BOX_AAD,
   E2eeBoxChannel,
@@ -32,6 +35,9 @@ import {
   encodeHandshakeTranscript,
   generateEphemeralEcdhKeyPair,
   type HostIdentity,
+  importHostPrivateKey,
+  importHostPublicKey,
+  normalizeP256PublicKeyRaw,
   signTranscript,
   verifyTranscript,
 } from "./e2ee-crypto.js";
@@ -45,6 +51,11 @@ const MAX_RATE_LIMIT_IPS = 4_096;
 const MIN_NONCE_BYTES = 16;
 const MAX_NONCE_BYTES = 64;
 const SERVER_NONCE_BYTES = 32;
+const MAX_PRE_AUTH_FRAME_BYTES = 16_384;
+const MAX_PRE_AUTH_TOTAL_BYTES = 33_792;
+const DEFAULT_MAX_PRE_AUTH_CONNECTIONS = 32;
+const MAX_AUTHENTICATED_FRAME_BYTES = 16 * 1024 * 1024;
+const MAX_CACHED_DEVICE_KEYS = 256;
 
 export type ExternalClientAttacher = (ws: WebSocket, authContext: RemoteAuthContext) => () => void;
 
@@ -61,6 +72,7 @@ export interface E2eeCompanionGatewayOptions {
   readonly handshakeTimeoutMs?: number;
   readonly rateLimitWindowMs?: number;
   readonly rateLimitMaxAttempts?: number;
+  readonly maxPreAuthConnections?: number;
   readonly now?: () => number;
 }
 
@@ -74,6 +86,29 @@ export interface E2eeListenerReconfigureInput {
 interface RateLimitBucket {
   count: number;
   windowStart: number;
+}
+
+function serializeBoxFrame(seq: number, iv: string, ct: string): string {
+  // `seq` is a non-negative safe integer and `iv`/`ct` are base64url ([A-Za-z0-9_-]),
+  // so no JSON string escaping is ever needed; avoids scanning multi-MB snapshots.
+  return `{"t":"e2ee.box","seq":${seq},"iv":"${iv}","ct":"${ct}"}`;
+}
+
+function measureRawDataBytes(raw: WebSocket.RawData): number {
+  if (typeof raw === "string") {
+    return Buffer.byteLength(raw, "utf8");
+  }
+  if (Buffer.isBuffer(raw)) {
+    return raw.byteLength;
+  }
+  if (Array.isArray(raw)) {
+    let total = 0;
+    for (const part of raw) {
+      total += part.byteLength;
+    }
+    return total;
+  }
+  return raw.byteLength;
 }
 
 class VirtualE2eeWebSocket extends EventEmitter {
@@ -102,15 +137,8 @@ class VirtualE2eeWebSocket extends EventEmitter {
     if (this.rawWs.readyState !== 1) {
       return;
     }
-    const plaintext = typeof data === "string" ? data : Buffer.from(data);
-    const box = this.channel.seal(plaintext, E2EE_BOX_AAD);
-    const frame: E2eeBoxFrame = {
-      t: "e2ee.box",
-      seq: box.seq,
-      iv: box.iv,
-      ct: box.ct,
-    };
-    this.rawWs.send(JSON.stringify(frame));
+    const box = this.channel.seal(data, E2EE_BOX_AAD);
+    this.rawWs.send(serializeBoxFrame(box.seq, box.iv, box.ct));
   }
 
   close(code?: number, reason?: string): void {
@@ -161,7 +189,11 @@ function parseRawMessageJson(raw: WebSocket.RawData): unknown {
   }
 }
 
-function parseClientHello(value: unknown): E2eeClientHelloFrame | null {
+interface ParsedClientHello extends E2eeClientHelloFrame {
+  readonly clientNonceBytes: Buffer;
+}
+
+function parseClientHello(value: unknown): ParsedClientHello | null {
   if (!isPlainObject(value)) {
     return null;
   }
@@ -173,7 +205,12 @@ function parseClientHello(value: unknown): E2eeClientHelloFrame | null {
   ) {
     return null;
   }
-  const nonceBytes = Buffer.from(value["clientNonce"], "base64url");
+  let nonceBytes: Buffer;
+  try {
+    nonceBytes = decodeBase64UrlStrict(value["clientNonce"], "clientNonce");
+  } catch {
+    return null;
+  }
   if (nonceBytes.length < MIN_NONCE_BYTES || nonceBytes.length > MAX_NONCE_BYTES) {
     return null;
   }
@@ -182,6 +219,7 @@ function parseClientHello(value: unknown): E2eeClientHelloFrame | null {
     protocol: COMPANION_E2EE_PROTOCOL,
     clientNonce: value["clientNonce"],
     clientEphPubKey: value["clientEphPubKey"],
+    clientNonceBytes: nonceBytes,
   };
 }
 
@@ -281,12 +319,20 @@ export class E2eeCompanionGateway {
   private readonly handshakeTimeoutMs: number;
   private readonly rateLimitWindowMs: number;
   private readonly rateLimitMaxAttempts: number;
+  private readonly maxPreAuthConnections: number;
   private readonly lanHost: string;
   private readonly defaultLanPort: number;
   private readonly requestedTunnelPort: number;
 
   private readonly rateBuckets = new Map<string, RateLimitBucket>();
   private readonly activeSockets = new Set<WebSocket>();
+  private readonly preAuthSockets = new Set<WebSocket>();
+  private readonly preAuthSocketInfo = new WeakMap<
+    WebSocket,
+    { readonly socket: Duplex; readonly initialBytes: number }
+  >();
+  private readonly hostPrivateKey: KeyObject;
+  private readonly devicePublicKeyCache = new Map<string, KeyObject>();
   private queue: Promise<unknown> = Promise.resolve();
 
   private tunnelServer: {
@@ -309,9 +355,29 @@ export class E2eeCompanionGateway {
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
     this.rateLimitWindowMs = options.rateLimitWindowMs ?? DEFAULT_RATE_LIMIT_WINDOW_MS;
     this.rateLimitMaxAttempts = options.rateLimitMaxAttempts ?? DEFAULT_RATE_LIMIT_MAX_ATTEMPTS;
+    this.maxPreAuthConnections = options.maxPreAuthConnections ?? DEFAULT_MAX_PRE_AUTH_CONNECTIONS;
     this.lanHost = options.lanHost ?? "0.0.0.0";
     this.defaultLanPort = options.defaultLanPort ?? DEFAULT_LAN_PORT;
     this.requestedTunnelPort = options.tunnelPort ?? 0;
+    this.hostPrivateKey = importHostPrivateKey(options.hostIdentity.hostPrivateKeyPkcs8Base64Url);
+  }
+
+  private getCachedDevicePublicKey(spkiBase64Url: string): KeyObject {
+    const existing = this.devicePublicKeyCache.get(spkiBase64Url);
+    if (existing) {
+      this.devicePublicKeyCache.delete(spkiBase64Url);
+      this.devicePublicKeyCache.set(spkiBase64Url, existing);
+      return existing;
+    }
+    const key = importHostPublicKey(spkiBase64Url);
+    if (this.devicePublicKeyCache.size >= MAX_CACHED_DEVICE_KEYS) {
+      const oldest = this.devicePublicKeyCache.keys().next().value;
+      if (oldest !== undefined) {
+        this.devicePublicKeyCache.delete(oldest);
+      }
+    }
+    this.devicePublicKeyCache.set(spkiBase64Url, key);
+    return key;
   }
 
   getTunnelPort(): number | null {
@@ -433,7 +499,10 @@ export class E2eeCompanionGateway {
       res.writeHead(404, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: "Not Found" }));
     });
-    const wss = new WebSocketServer({ noServer: true });
+    const wss = new WebSocketServer({
+      noServer: true,
+      maxPayload: MAX_AUTHENTICATED_FRAME_BYTES,
+    });
     const sockets = new Set<WebSocket>();
 
     server.on("upgrade", (req, socket, head) => {
@@ -455,6 +524,16 @@ export class E2eeCompanionGateway {
         socket.destroy();
         return;
       }
+      if (head.length > MAX_PRE_AUTH_TOTAL_BYTES) {
+        socket.write("HTTP/1.1 413 Payload Too Large\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      if (this.preAuthSockets.size >= this.maxPreAuthConnections) {
+        socket.write("HTTP/1.1 503 Service Unavailable\r\n\r\n");
+        socket.destroy();
+        return;
+      }
       const ip = extractClientIp(req);
       if (!this.allowHandshakeAttempt(ip)) {
         socket.write("HTTP/1.1 429 Too Many Requests\r\n\r\n");
@@ -462,6 +541,7 @@ export class E2eeCompanionGateway {
         return;
       }
       wss.handleUpgrade(req, socket, head, (ws) => {
+        this.preAuthSocketInfo.set(ws, { socket, initialBytes: head.length });
         wss.emit("connection", ws, req);
       });
     });
@@ -496,6 +576,7 @@ export class E2eeCompanionGateway {
     });
     for (const ws of Array.from(entry.sockets)) {
       this.activeSockets.delete(ws);
+      this.preAuthSockets.delete(ws);
       ws.terminate();
     }
     entry.sockets.clear();
@@ -509,6 +590,10 @@ export class E2eeCompanionGateway {
 
   private handleRawConnection(rawWs: WebSocket): void {
     this.activeSockets.add(rawWs);
+    this.preAuthSockets.add(rawWs);
+    const preAuthInfo = this.preAuthSocketInfo.get(rawWs);
+    let preAuthBytes = preAuthInfo?.initialBytes ?? 0;
+    let preAuthGuardAttached = false;
 
     type HandshakeState =
       | { readonly phase: "await_hello" }
@@ -532,23 +617,73 @@ export class E2eeCompanionGateway {
     let closing = false;
     let detachGatewayClient: (() => void) | null = null;
 
-    const handshakeTimer = setTimeout(() => {
-      if (state.phase !== "authenticated") {
-        closing = true;
-        rawWs.close(WS_CLOSE_REMOTE_AUTH_REQUIRED, "E2EE handshake timeout");
+    let preAuthCloseKillTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearPreAuthCloseKillTimer = () => {
+      if (preAuthCloseKillTimer !== null) {
+        clearTimeout(preAuthCloseKillTimer);
+        preAuthCloseKillTimer = null;
       }
-    }, this.handshakeTimeoutMs);
-    handshakeTimer.unref();
+    };
+
+    const detachPreAuthGuard = () => {
+      clearPreAuthCloseKillTimer();
+      this.preAuthSockets.delete(rawWs);
+      if (preAuthGuardAttached && preAuthInfo) {
+        preAuthInfo.socket.off("data", onPreAuthData);
+        preAuthGuardAttached = false;
+      }
+    };
+
+    const onPreAuthData = (chunk: Buffer | string) => {
+      const len = typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length;
+      preAuthBytes += len;
+      if (preAuthBytes > MAX_PRE_AUTH_TOTAL_BYTES) {
+        detachPreAuthGuard();
+        closing = true;
+        clearTimeout(handshakeTimer);
+        this.activeSockets.delete(rawWs);
+        rawWs.terminate();
+        preAuthInfo?.socket.destroy();
+      }
+    };
+
+    if (preAuthInfo) {
+      preAuthInfo.socket.prependListener("data", onPreAuthData);
+      preAuthGuardAttached = true;
+    }
 
     const failAndClose = (code: number, reason: string) => {
+      if (closing) {
+        return;
+      }
       closing = true;
       clearTimeout(handshakeTimer);
+      // Keep the pre-auth byte guard and slot accounting attached until the socket actually closes,
+      // and force-terminate if the unauthenticated peer stalls the close handshake beyond 1s.
       try {
         rawWs.close(code, reason);
       } catch {
+        detachPreAuthGuard();
         rawWs.terminate();
+        preAuthInfo?.socket.destroy();
+        return;
       }
+      preAuthCloseKillTimer = setTimeout(() => {
+        preAuthCloseKillTimer = null;
+        detachPreAuthGuard();
+        rawWs.terminate();
+        preAuthInfo?.socket.destroy();
+      }, 1_000);
+      preAuthCloseKillTimer.unref();
     };
+
+    const handshakeTimer = setTimeout(() => {
+      if (state.phase !== "authenticated") {
+        failAndClose(WS_CLOSE_REMOTE_AUTH_REQUIRED, "E2EE handshake timeout");
+      }
+    }, this.handshakeTimeoutMs);
+    handshakeTimer.unref();
 
     rawWs.on("pong", () => {
       if (state.phase === "authenticated") {
@@ -557,6 +692,7 @@ export class E2eeCompanionGateway {
     });
 
     rawWs.on("close", (code, reason) => {
+      detachPreAuthGuard();
       closing = true;
       clearTimeout(handshakeTimer);
       this.activeSockets.delete(rawWs);
@@ -568,6 +704,7 @@ export class E2eeCompanionGateway {
     });
 
     rawWs.on("error", (err) => {
+      detachPreAuthGuard();
       closing = true;
       clearTimeout(handshakeTimer);
       this.activeSockets.delete(rawWs);
@@ -580,6 +717,10 @@ export class E2eeCompanionGateway {
 
     rawWs.on("message", (raw) => {
       if (closing) {
+        return;
+      }
+      if (state.phase !== "authenticated" && measureRawDataBytes(raw) > MAX_PRE_AUTH_FRAME_BYTES) {
+        failAndClose(WS_CLOSE_REMOTE_AUTH_REQUIRED, WS_CLOSE_REMOTE_AUTH_REQUIRED_REASON);
         return;
       }
       const parsed = parseRawMessageJson(raw);
@@ -595,20 +736,26 @@ export class E2eeCompanionGateway {
           return;
         }
         try {
+          // Validate client ephemeral public key BEFORE generating a server ECDH keypair.
+          const clientEphWireBytes = decodeBase64UrlStrict(
+            hello.clientEphPubKey,
+            "clientEphPubKey",
+          );
+          const clientEphRaw = normalizeP256PublicKeyRaw(clientEphWireBytes);
           const serverEcdh = generateEphemeralEcdhKeyPair();
-          const sharedSecret = serverEcdh.computeSharedSecret(hello.clientEphPubKey);
-          const serverNonce = randomBytes(SERVER_NONCE_BYTES).toString("base64url");
+          const sharedSecret = serverEcdh.computeSharedSecretFromRaw
+            ? serverEcdh.computeSharedSecretFromRaw(clientEphRaw)
+            : serverEcdh.computeSharedSecret(clientEphRaw);
+          const serverNonceBytes = randomBytes(SERVER_NONCE_BYTES);
+          const serverNonce = serverNonceBytes.toString("base64url");
           const transcript = encodeHandshakeTranscript({
             protocol: COMPANION_E2EE_PROTOCOL,
-            clientNonce: hello.clientNonce,
-            serverNonce,
-            clientEphPubKey: hello.clientEphPubKey,
-            serverEphPubKey: serverEcdh.publicKeyBase64Url,
+            clientNonce: hello.clientNonceBytes,
+            serverNonce: serverNonceBytes,
+            clientEphPubKey: clientEphWireBytes,
+            serverEphPubKey: serverEcdh.publicKeyRaw,
           });
-          const signature = signTranscript(
-            this.options.hostIdentity.hostPrivateKeyPkcs8Base64Url,
-            transcript,
-          );
+          const signature = signTranscript(this.hostPrivateKey, transcript);
           const keys = deriveSessionKeys(sharedSecret, transcript);
           const channel = new E2eeBoxChannel({
             sendKey: keys.s2cKey,
@@ -699,6 +846,19 @@ export class E2eeCompanionGateway {
           if (result.reason === "storage_error") {
             failAndClose(1011, "Temporary storage error");
           } else {
+            if (rawWs.readyState === 1) {
+              const rejectedPayload: E2eeServerAuthRejectedPayload = {
+                t: "e2ee.auth.rejected",
+                hostId: this.options.hostIdentity.hostId,
+                reason: result.message,
+              };
+              try {
+                const box = state.channel.seal(JSON.stringify(rejectedPayload), E2EE_BOX_AAD);
+                rawWs.send(serializeBoxFrame(box.seq, box.iv, box.ct));
+              } catch {
+                // Best-effort encrypted rejection notice before closing the WebSocket.
+              }
+            }
             failAndClose(WS_CLOSE_REMOTE_AUTH_REQUIRED, result.message);
           }
           return;
@@ -716,9 +876,12 @@ export class E2eeCompanionGateway {
           return;
         }
         try {
-          const row = this.options.devicePairing.getActiveE2eeDevice(auth.deviceId, nowMs);
-          if (!row?.publicKeySpki) {
-            if (this.options.devicePairing.isDeviceRevokedOrExpired(auth.deviceId, nowMs)) {
+          const inspected = this.options.devicePairing.inspectE2eeDeviceForResume(
+            auth.deviceId,
+            nowMs,
+          );
+          if (inspected.status !== "active") {
+            if (inspected.status === "revoked_or_expired") {
               if (rawWs.readyState === 1) {
                 const revokedPayload: E2eeServerRevokedPayload = {
                   t: "e2ee.revoked",
@@ -728,13 +891,7 @@ export class E2eeCompanionGateway {
                 };
                 try {
                   const box = state.channel.seal(JSON.stringify(revokedPayload), E2EE_BOX_AAD);
-                  const frame: E2eeBoxFrame = {
-                    t: "e2ee.box",
-                    seq: box.seq,
-                    iv: box.iv,
-                    ct: box.ct,
-                  };
-                  rawWs.send(JSON.stringify(frame));
+                  rawWs.send(serializeBoxFrame(box.seq, box.iv, box.ct));
                 } catch {
                   // Best-effort encrypted revocation notice before closing the WebSocket.
                 }
@@ -745,7 +902,13 @@ export class E2eeCompanionGateway {
             }
             return;
           }
-          if (!verifyTranscript(row.publicKeySpki, state.transcript, auth.signature)) {
+          const row = inspected.row;
+          if (!row.publicKeySpki) {
+            failAndClose(WS_CLOSE_REMOTE_AUTH_REQUIRED, WS_CLOSE_REMOTE_AUTH_REQUIRED_REASON);
+            return;
+          }
+          const devicePublicKey = this.getCachedDevicePublicKey(row.publicKeySpki);
+          if (!verifyTranscript(devicePublicKey, state.transcript, auth.signature)) {
             failAndClose(WS_CLOSE_REMOTE_AUTH_REQUIRED, "Invalid device signature");
             return;
           }
@@ -769,6 +932,7 @@ export class E2eeCompanionGateway {
       }
 
       clearTimeout(handshakeTimer);
+      detachPreAuthGuard();
       const authOk: E2eeServerAuthOkPayload = {
         t: "e2ee.auth.ok",
         hostId: this.options.hostIdentity.hostId,

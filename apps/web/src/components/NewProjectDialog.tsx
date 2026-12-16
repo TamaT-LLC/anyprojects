@@ -5,7 +5,7 @@ import {
   type RepositoryDirectory,
 } from "@anyprojects/contracts";
 import { ChevronDown, FolderOpen, X } from "lucide";
-import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { batch, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { ENGINE_META } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
 
@@ -44,17 +44,21 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
   let request = 0;
   async function browse(target: string) {
     const id = ++request;
-    setPicking(true);
-    setPath(target);
-    setLoading(true);
-    setFailed(false);
-    setDirectory(null);
+    batch(() => {
+      setPicking(true);
+      setPath(target);
+      setLoading(true);
+      setFailed(false);
+      setDirectory(null);
+    });
     const result = await props.listDirectory(target);
     if (id !== request) return;
-    setLoading(false);
-    setDirectory(result);
-    setFailed(!result);
-    if (result) setPath(result.path);
+    batch(() => {
+      setLoading(false);
+      setDirectory(result);
+      setFailed(!result);
+      if (result) setPath(result.path);
+    });
   }
   function closePicker() {
     request++;
@@ -73,6 +77,7 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
     if (props.focusPath && !atLimit()) void browse("");
     else projectNameInput?.focus();
     onCleanup(() => {
+      request++;
       if (dialog.open) dialog.close();
     });
   });
@@ -178,10 +183,13 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
                     value={path()}
                     onInput={(e) => {
                       request++;
-                      setLoading(false);
-                      setFailed(false);
-                      setDirectory(null);
-                      setPath(e.currentTarget.value);
+                      const value = e.currentTarget.value;
+                      batch(() => {
+                        setLoading(false);
+                        setFailed(false);
+                        setDirectory(null);
+                        setPath(value);
+                      });
                     }}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") {

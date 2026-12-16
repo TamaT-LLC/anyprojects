@@ -507,8 +507,9 @@ export class UdsMcpServer {
 
   private handleSocketConnection(socket: Socket): void {
     this.activeSockets.add(socket);
-    let buffer = "";
-    socket.setEncoding("utf8");
+    const MAX_LINE_BYTES = 16 * 1024 * 1024;
+    const pendingChunks: Buffer[] = [];
+    let pendingBytes = 0;
 
     const writeLine = (payload: unknown): void => {
       if (!socket.destroyed && socket.writable) {
@@ -565,21 +566,59 @@ export class UdsMcpServer {
       writeLine(response);
     };
 
-    socket.on("data", (chunk: string) => {
-      const searchFrom = buffer.length;
-      buffer += chunk;
-      let nl = buffer.indexOf("\n", searchFrom);
-      if (nl === -1) {
-        return;
-      }
-      let start = 0;
-      while (nl !== -1) {
-        const line = buffer.slice(start, nl);
-        start = nl + 1;
+    socket.on("data", (rawChunk: Buffer | string) => {
+      const chunk = typeof rawChunk === "string" ? Buffer.from(rawChunk, "utf8") : rawChunk;
+      let offset = 0;
+      while (offset < chunk.length) {
+        const nl = chunk.indexOf(0x0a, offset);
+        if (nl === -1) {
+          const tail = offset === 0 ? chunk : chunk.subarray(offset);
+          pendingBytes += tail.byteLength;
+          if (pendingBytes > MAX_LINE_BYTES) {
+            pendingChunks.length = 0;
+            pendingBytes = 0;
+            writeLine({
+              id: null,
+              error: { code: JSONRPC_INVALID_REQUEST, message: "Request frame exceeds max size" },
+            });
+            socket.destroySoon();
+            return;
+          }
+          pendingChunks.push(tail);
+          return;
+        }
+        const seg = chunk.subarray(offset, nl);
+        let line: string;
+        if (pendingChunks.length === 0) {
+          if (seg.byteLength > MAX_LINE_BYTES) {
+            writeLine({
+              id: null,
+              error: { code: JSONRPC_INVALID_REQUEST, message: "Request frame exceeds max size" },
+            });
+            socket.destroySoon();
+            return;
+          }
+          line = seg.toString("utf8");
+        } else {
+          const totalLen = pendingBytes + seg.byteLength;
+          if (totalLen > MAX_LINE_BYTES) {
+            pendingChunks.length = 0;
+            pendingBytes = 0;
+            writeLine({
+              id: null,
+              error: { code: JSONRPC_INVALID_REQUEST, message: "Request frame exceeds max size" },
+            });
+            socket.destroySoon();
+            return;
+          }
+          pendingChunks.push(seg);
+          line = Buffer.concat(pendingChunks, totalLen).toString("utf8");
+          pendingChunks.length = 0;
+          pendingBytes = 0;
+        }
+        offset = nl + 1;
         void processLine(line);
-        nl = buffer.indexOf("\n", start);
       }
-      buffer = start === buffer.length ? "" : buffer.slice(start);
     });
 
     socket.on("error", () => {
@@ -1446,15 +1485,7 @@ export class UdsMcpServer {
       );
     }
 
-    const recentMessages = this.mainDb
-      .listMessagesForThread(workerThreadId)
-      .slice(-5)
-      .map((m) => ({
-        id: m.id,
-        role: m.role,
-        status: m.status,
-        excerpt: m.text.length > 400 ? `${m.text.slice(0, 400)}…` : m.text,
-      }));
+    const recentMessages = this.mainDb.listRecentMessageExcerptsForThread(workerThreadId, 5, 400);
 
     let diffStat: { readonly stat: string; readonly changedFiles: readonly string[] } | undefined;
     if (includeDiffStat) {

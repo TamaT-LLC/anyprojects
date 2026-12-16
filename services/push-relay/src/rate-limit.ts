@@ -19,6 +19,40 @@ interface BucketState {
 
 const DEFAULT_MAX_BUCKETS = 10_000;
 const DEFAULT_STALE_TTL_MS = 15 * 60 * 1_000;
+const TEXT_ENCODER = new TextEncoder();
+const HEX_LUT: readonly string[] = Array.from({ length: 256 }, (_, i) =>
+  i.toString(16).padStart(2, "0"),
+);
+
+type NodeCreateHashFn = typeof import("node:crypto").createHash;
+let nodeCreateHashResolved = false;
+let nodeCreateHashFn: NodeCreateHashFn | null = null;
+let nodeCreateHashInitPromise: Promise<NodeCreateHashFn | null> | null = null;
+
+function resolveNodeCreateHash(): Promise<NodeCreateHashFn | null> | NodeCreateHashFn | null {
+  if (nodeCreateHashResolved) {
+    return nodeCreateHashFn;
+  }
+  if (typeof process === "undefined" || typeof process.versions?.node !== "string") {
+    nodeCreateHashResolved = true;
+    nodeCreateHashFn = null;
+    return null;
+  }
+  if (nodeCreateHashInitPromise === null) {
+    nodeCreateHashInitPromise = import("node:crypto")
+      .then((mod) => {
+        nodeCreateHashFn = mod.createHash;
+        nodeCreateHashResolved = true;
+        return nodeCreateHashFn;
+      })
+      .catch(() => {
+        nodeCreateHashFn = null;
+        nodeCreateHashResolved = true;
+        return null;
+      });
+  }
+  return nodeCreateHashInitPromise;
+}
 
 /**
  * In-memory token-bucket rate limiter keyed by opaque client IP or SHA-256 token hash.
@@ -62,7 +96,13 @@ export class TokenBucketRateLimiter {
 
     if (tokens >= cost) {
       const remainingTokens = tokens - cost;
-      this.buckets.set(key, { tokens: remainingTokens, lastRefillMs: nowMs });
+      if (existing !== undefined) {
+        existing.tokens = remainingTokens;
+        existing.lastRefillMs = nowMs;
+        this.buckets.set(key, existing);
+      } else {
+        this.buckets.set(key, { tokens: remainingTokens, lastRefillMs: nowMs });
+      }
       return {
         allowed: true,
         remainingTokens: Math.floor(remainingTokens),
@@ -70,7 +110,13 @@ export class TokenBucketRateLimiter {
       };
     }
 
-    this.buckets.set(key, { tokens, lastRefillMs: nowMs });
+    if (existing !== undefined) {
+      existing.tokens = tokens;
+      existing.lastRefillMs = nowMs;
+      this.buckets.set(key, existing);
+    } else {
+      this.buckets.set(key, { tokens, lastRefillMs: nowMs });
+    }
     const deficit = cost - tokens;
     const retryAfterSeconds = Math.max(1, Math.ceil(deficit / (this.refillRatePerMs * 1_000)));
     return {
@@ -91,6 +137,10 @@ export class TokenBucketRateLimiter {
     for (const [key, state] of this.buckets) {
       if (nowMs - state.lastRefillMs >= this.staleTtlMs) {
         this.buckets.delete(key);
+      } else {
+        // Because consume() refreshes LRU order on every access, buckets are ordered by
+        // ascending lastRefillMs; once the oldest entry is still warm, no later entry is stale.
+        break;
       }
       if (this.buckets.size < this.maxBuckets) {
         return;
@@ -108,12 +158,20 @@ export class TokenBucketRateLimiter {
 }
 
 export async function hashRateLimitKey(rawValue: string): Promise<string> {
-  const bytes = new TextEncoder().encode(rawValue);
+  const maybeNodeHash = resolveNodeCreateHash();
+  const createHashFn =
+    typeof maybeNodeHash === "function" || maybeNodeHash === null
+      ? maybeNodeHash
+      : await maybeNodeHash;
+  if (createHashFn !== null) {
+    return createHashFn("sha256").update(rawValue, "utf8").digest("hex");
+  }
+  const bytes = TEXT_ENCODER.encode(rawValue);
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   const hashBytes = new Uint8Array(digest);
   let hex = "";
-  for (const byte of hashBytes) {
-    hex += byte.toString(16).padStart(2, "0");
+  for (let i = 0; i < hashBytes.length; i += 1) {
+    hex += HEX_LUT[hashBytes[i] ?? 0];
   }
   return hex;
 }

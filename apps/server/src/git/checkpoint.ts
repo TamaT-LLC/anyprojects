@@ -362,16 +362,68 @@ export async function computeFileFingerprint(absPath: string): Promise<string | 
   }
 }
 
+const SETUP_ARTIFACT_CACHE_MAX_ENTRIES = 64;
+const setupArtifactRecordCache = new Map<
+  string,
+  {
+    readonly mtimeNs: bigint;
+    readonly ctimeNs: bigint;
+    readonly size: bigint;
+    readonly ino: bigint;
+    readonly strictValid: boolean;
+    readonly records: readonly SetupArtifactRecord[];
+  }
+>();
+
+const COMMIT_IDENTITY_CACHE_TTL_MS = 30_000;
+const COMMIT_IDENTITY_CACHE_MAX_ENTRIES = 128;
+
 export async function readWorktreeSetupArtifactRecordsFromGitDir(
   gitDir: string,
   options?: { readonly strict?: boolean },
 ): Promise<readonly SetupArtifactRecord[]> {
   const markerPath = join(gitDir, SETUP_ARTIFACTS_MARKER);
+  let fileStat: {
+    readonly mtimeNs: bigint;
+    readonly ctimeNs: bigint;
+    readonly size: bigint;
+    readonly ino: bigint;
+  };
+  try {
+    fileStat = await stat(markerPath, { bigint: true });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    setupArtifactRecordCache.delete(markerPath);
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return [];
+    }
+    if (options?.strict) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`Failed to read setup artifacts marker ${markerPath}: ${msg}`);
+    }
+    return [];
+  }
+
+  const cached = setupArtifactRecordCache.get(markerPath);
+  if (
+    cached &&
+    cached.mtimeNs === fileStat.mtimeNs &&
+    cached.ctimeNs === fileStat.ctimeNs &&
+    cached.size === fileStat.size &&
+    cached.ino === fileStat.ino &&
+    (!options?.strict || cached.strictValid)
+  ) {
+    setupArtifactRecordCache.delete(markerPath);
+    setupArtifactRecordCache.set(markerPath, cached);
+    return cached.records;
+  }
+
   let raw: string;
   try {
     raw = await readFile(markerPath, "utf8");
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
+    setupArtifactRecordCache.delete(markerPath);
     if (code === "ENOENT" || code === "ENOTDIR") {
       return [];
     }
@@ -397,6 +449,7 @@ export async function readWorktreeSetupArtifactRecordsFromGitDir(
     }
     return [];
   }
+  let strictValid = true;
   const records: SetupArtifactRecord[] = [];
   for (const item of parsed) {
     if (typeof item === "string" && item.length > 0) {
@@ -415,6 +468,7 @@ export async function readWorktreeSetupArtifactRecordsFromGitDir(
         if (options?.strict) {
           throw new Error(`Malformed setup artifacts marker ${markerPath}: invalid sha256 field`);
         }
+        strictValid = false;
         continue;
       }
       const rawGitOid = (item as { gitOid?: unknown }).gitOid;
@@ -422,6 +476,7 @@ export async function readWorktreeSetupArtifactRecordsFromGitDir(
         if (options?.strict) {
           throw new Error(`Malformed setup artifacts marker ${markerPath}: invalid gitOid field`);
         }
+        strictValid = false;
         continue;
       }
       const rawMode = (item as { mode?: unknown }).mode;
@@ -429,6 +484,7 @@ export async function readWorktreeSetupArtifactRecordsFromGitDir(
         if (options?.strict) {
           throw new Error(`Malformed setup artifacts marker ${markerPath}: invalid mode field`);
         }
+        strictValid = false;
         continue;
       }
       records.push({
@@ -444,7 +500,22 @@ export async function readWorktreeSetupArtifactRecordsFromGitDir(
         `Malformed setup artifacts marker ${markerPath}: expected array of non-empty paths or artifact records`,
       );
     }
+    strictValid = false;
   }
+  if (setupArtifactRecordCache.size >= SETUP_ARTIFACT_CACHE_MAX_ENTRIES) {
+    const oldest = setupArtifactRecordCache.keys().next().value;
+    if (oldest !== undefined) {
+      setupArtifactRecordCache.delete(oldest);
+    }
+  }
+  setupArtifactRecordCache.set(markerPath, {
+    mtimeNs: fileStat.mtimeNs,
+    ctimeNs: fileStat.ctimeNs,
+    size: fileStat.size,
+    ino: fileStat.ino,
+    strictValid,
+    records,
+  });
   return records;
 }
 
@@ -597,6 +668,7 @@ export async function filterUnchangedStagedSetupArtifactPaths(
   runGitInTargetIndex: StagedGitRunner,
   gitEnv?: NodeJS.ProcessEnv,
   parentRef?: string | null,
+  options?: { readonly preferSingleFullIndexScan?: boolean },
 ): Promise<string[]> {
   const unchanged: string[] = [];
   const fingerprinted: SetupArtifactRecord[] = records.filter(
@@ -607,22 +679,61 @@ export async function filterUnchangedStagedSetupArtifactPaths(
   }
 
   const stagedEntries = new Map<string, StagedIndexEntry>();
-  for (const chunk of chunkPathsByByteBudget(fingerprinted.map((r) => r.path))) {
-    const res = await runGitInTargetIndex([
-      "--literal-pathspecs",
-      "ls-files",
-      "-s",
-      "-z",
-      "--",
-      ...chunk,
-    ]);
-    if (res.exitCode !== 0) {
-      throw new Error(
-        `Failed to inspect staged setup artifacts in ${worktreePath}: ${res.stderr || res.stdout}`,
-      );
+  const pathChunks = chunkPathsByByteBudget(fingerprinted.map((r) => r.path));
+  let loadedFullIndex = false;
+  if (options?.preferSingleFullIndexScan === true && pathChunks.length > 1) {
+    // When setup recorded thousands of paths (e.g. after package installation), a single
+    // `git ls-files -s -z` filtered against an in-memory Set avoids hundreds of serial spawns.
+    // Fall back to chunked scans if full-index output exceeds maxBuffer or otherwise fails.
+    const res = await runGitInTargetIndex(["ls-files", "-s", "-z"]).catch(() => null);
+    if (res !== null && res.exitCode === 0) {
+      const fingerprintedPaths = new Set(fingerprinted.map((r) => r.path));
+      const missingCheckPaths = new Set<string>();
+      for (const record of fingerprinted) {
+        const hasPresenceFingerprint =
+          (typeof record.gitOid === "string" && record.gitOid.length > 0) ||
+          (typeof record.sha256 === "string" && record.sha256.length > 0);
+        if (!hasPresenceFingerprint) {
+          missingCheckPaths.add(record.path);
+        }
+      }
+      for (const [path, entry] of parseStagedIndexEntries(res.stdout)) {
+        if (fingerprintedPaths.has(path)) {
+          stagedEntries.set(path, entry);
+          continue;
+        }
+        if (missingCheckPaths.size > 0) {
+          let slashIdx = path.indexOf("/");
+          while (slashIdx > 0) {
+            if (missingCheckPaths.has(path.slice(0, slashIdx))) {
+              stagedEntries.set(path, entry);
+              break;
+            }
+            slashIdx = path.indexOf("/", slashIdx + 1);
+          }
+        }
+      }
+      loadedFullIndex = true;
     }
-    for (const [path, entry] of parseStagedIndexEntries(res.stdout)) {
-      stagedEntries.set(path, entry);
+  }
+  if (!loadedFullIndex) {
+    for (const chunk of pathChunks) {
+      const res = await runGitInTargetIndex([
+        "--literal-pathspecs",
+        "ls-files",
+        "-s",
+        "-z",
+        "--",
+        ...chunk,
+      ]);
+      if (res.exitCode !== 0) {
+        throw new Error(
+          `Failed to inspect staged setup artifacts in ${worktreePath}: ${res.stderr || res.stdout}`,
+        );
+      }
+      for (const [path, entry] of parseStagedIndexEntries(res.stdout)) {
+        stagedEntries.set(path, entry);
+      }
     }
   }
 
@@ -868,6 +979,7 @@ export interface GitExecResult {
   readonly stdout: string;
   readonly stderr: string;
   readonly exitCode: number;
+  readonly execFailed?: boolean;
 }
 
 async function runGit(
@@ -875,6 +987,7 @@ async function runGit(
   args: readonly string[],
   env?: NodeJS.ProcessEnv,
   allowNonZero = false,
+  trimOutput = true,
 ): Promise<GitExecResult> {
   try {
     const { stdout, stderr } = await execFileAsync("git", [...args], {
@@ -882,7 +995,11 @@ async function runGit(
       env: env ?? createIsolatedGitEnv(),
       maxBuffer: 16 * 1024 * 1024,
     });
-    return { stdout: stdout.trimEnd(), stderr: stderr.trimEnd(), exitCode: 0 };
+    return {
+      stdout: trimOutput ? stdout.trimEnd() : stdout,
+      stderr: stderr.trimEnd(),
+      exitCode: 0,
+    };
   } catch (err) {
     const execErr = err as NodeJS.ErrnoException & {
       stdout?: string;
@@ -892,7 +1009,7 @@ async function runGit(
     const exitCode = typeof execErr.code === "number" ? execErr.code : 1;
     if (allowNonZero) {
       return {
-        stdout: (execErr.stdout ?? "").trimEnd(),
+        stdout: trimOutput ? (execErr.stdout ?? "").trimEnd() : (execErr.stdout ?? ""),
         stderr: (execErr.stderr ?? "").trimEnd(),
         exitCode,
       };
@@ -910,6 +1027,33 @@ async function pathExists(filePath: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/**
+ * Copies a real Git index file to a temporary `GIT_INDEX_FILE` path while flooring its mtime
+ * to the whole-second timestamp of the original index so copying onto a newer timestamp never
+ * defeats Git's racy-git check for same-second, same-size edits.
+ */
+export async function copyIndexPreservingRacyCheck(src: string, dest: string): Promise<void> {
+  const indexStat = await stat(src).catch((err: unknown) => {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return null;
+    }
+    throw err;
+  });
+  if (!indexStat) {
+    return;
+  }
+  try {
+    await copyFile(src, dest);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return;
+    }
+    throw err;
+  }
+  const floorSec = Math.floor(indexStat.mtimeMs / 1000);
+  await utimes(dest, floorSec, floorSec);
 }
 
 export interface CreateCheckpointOptions {
@@ -1106,6 +1250,10 @@ export async function resolvePhysicalRepoLockKey(
 
 export class GitCheckpointService {
   readonly semaphores: RepoSemaphorePool;
+  private readonly commitIdentityCache = new Map<
+    string,
+    { readonly hasName: boolean; readonly hasEmail: boolean; readonly expiresAt: number }
+  >();
 
   constructor(semaphores = new RepoSemaphorePool()) {
     this.semaphores = semaphores;
@@ -1146,23 +1294,10 @@ export class GitCheckpointService {
 
         // Run independent read-only lookups in parallel with temporary-index staging (`git add -A`)
         stagePromise = (async () => {
-          const indexStat = await stat(realIndexPath).catch(() => null);
-          if (indexStat) {
-            try {
-              await copyFile(realIndexPath, tmpIndexPath);
-              // Floor copied index mtime to whole seconds of the original index so copying
-              // onto a newer timestamp never defeats Git's racy-git check for same-second edits.
-              const floorSec = Math.floor(indexStat.mtimeMs / 1000);
-              await utimes(tmpIndexPath, floorSec, floorSec);
-            } catch (err) {
-              if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-                throw err;
-              }
-            }
-          }
+          await copyIndexPreservingRacyCheck(realIndexPath, tmpIndexPath);
           await runGit(worktreePath, ["add", "-A"], tempEnv);
         })();
-        const [, headRes, setupRecords, commitEnv] = await Promise.all([
+        const [, headRes, setupRecords, commitIdentity] = await Promise.all([
           stagePromise,
           runGit(worktreePath, ["rev-parse", "--verify", "HEAD"], baseEnv, true),
           readWorktreeSetupArtifactRecordsFromGitDir(dirname(realIndexPath), { strict: true }),
@@ -1176,6 +1311,7 @@ export class GitCheckpointService {
           (args) => runGit(worktreePath, args, tempEnv, true),
           tempEnv,
           parentSha,
+          { preferSingleFullIndexScan: true },
         );
         if (setupArtifacts.length > 0) {
           for (const chunk of chunkPathsByByteBudget(setupArtifacts)) {
@@ -1250,7 +1386,19 @@ export class GitCheckpointService {
             `anyprojects checkpoint thread=${options.threadId} turn=${options.turnId}`,
         );
 
-        const commitRes = await runGit(worktreePath, commitArgs, commitEnv);
+        let commitRes: GitExecResult;
+        try {
+          commitRes = await runGit(worktreePath, commitArgs, commitIdentity.env);
+        } catch (err) {
+          // If cached git user.name/user.email became stale mid-TTL (e.g. unset under
+          // user.useConfigOnly=true), invalidate cache and retry once with fresh identity config.
+          if (!commitIdentity.fromCache) {
+            throw err;
+          }
+          this.commitIdentityCache.delete(resolve(worktreePath));
+          const freshIdentity = await this.buildCommitIdentityEnv(worktreePath, baseEnv, true);
+          commitRes = await runGit(worktreePath, commitArgs, freshIdentity.env);
+        }
         const commitSha = commitRes.stdout.trim();
 
         await runGit(worktreePath, ["update-ref", refName, commitSha], baseEnv);
@@ -1356,14 +1504,17 @@ export class GitCheckpointService {
     baseCommit: string,
     checkpointRef: string,
   ): Promise<string[]> {
-    const res = await runGit(repoPath, ["diff", "--name-only", `${baseCommit}...${checkpointRef}`]);
+    const res = await runGit(repoPath, [
+      "diff",
+      "--name-only",
+      "--no-renames",
+      "-z",
+      `${baseCommit}...${checkpointRef}`,
+    ]);
     if (!res.stdout) {
       return [];
     }
-    return res.stdout
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0);
+    return res.stdout.split("\0").filter((entry) => entry.length > 0);
   }
 
   /**
@@ -1395,9 +1546,10 @@ export class GitCheckpointService {
     return this.semaphores.runExclusive(repoId, async () => {
       const mergeRes = await runGit(
         repoPath,
-        ["merge-tree", "--write-tree", "--name-only", leftCheckpointRef, rightCheckpointRef],
+        ["merge-tree", "--write-tree", "-z", "--name-only", leftCheckpointRef, rightCheckpointRef],
         undefined,
         true,
+        false,
       );
       if (mergeRes.exitCode === 0) {
         return {
@@ -1407,15 +1559,15 @@ export class GitCheckpointService {
           conflictingFiles: [],
         };
       }
-      // Lines after the tree OID up to the first blank line are conflicted filenames
-      const lines = mergeRes.stdout.split(/\r?\n/);
+      // NUL-delimited fields after the tree OID up to the first empty field are raw unquoted filenames
+      const fields = mergeRes.stdout.split("\0");
       const conflictingFiles: string[] = [];
-      for (let i = 1; i < lines.length; i += 1) {
-        const line = lines[i]?.trim() ?? "";
-        if (line === "") {
+      for (let i = 1; i < fields.length; i += 1) {
+        const field = fields[i] ?? "";
+        if (field === "") {
           break;
         }
-        conflictingFiles.push(line);
+        conflictingFiles.push(field);
       }
       return {
         hasConflict: true,
@@ -1429,23 +1581,57 @@ export class GitCheckpointService {
   private async buildCommitIdentityEnv(
     worktreePath: string,
     baseEnv?: NodeJS.ProcessEnv,
-  ): Promise<NodeJS.ProcessEnv> {
+    bypassCache = false,
+  ): Promise<{ readonly env: NodeJS.ProcessEnv; readonly fromCache: boolean }> {
     const env: NodeJS.ProcessEnv = baseEnv ? { ...baseEnv } : createIsolatedGitEnv();
     const needsName = !env.GIT_AUTHOR_NAME || !env.GIT_COMMITTER_NAME;
     const needsEmail = !env.GIT_AUTHOR_EMAIL || !env.GIT_COMMITTER_EMAIL;
     if (!needsName && !needsEmail) {
-      return env;
+      return { env, fromCache: false };
     }
-    const cfgRes = await runGit(
-      worktreePath,
-      ["config", "--null", "--get-regexp", "^user\\.(name|email)$"],
-      env,
-      true,
-    );
-    const { hasName, hasEmail } =
-      cfgRes.exitCode === 0
-        ? parseGitUserIdentityConfig(cfgRes.stdout)
-        : { hasName: false, hasEmail: false };
+    // Key strictly by resolved worktree path so worktree-specific git configs (extensions.worktreeConfig
+    // or conditional includeIf) are never cross-contaminated across sibling worktrees.
+    const key = resolve(worktreePath);
+    const nowMs = Date.now();
+    const cached = bypassCache ? undefined : this.commitIdentityCache.get(key);
+    let hasName: boolean;
+    let hasEmail: boolean;
+    let fromCache = false;
+    if (cached && nowMs < cached.expiresAt) {
+      hasName = cached.hasName;
+      hasEmail = cached.hasEmail;
+      fromCache = true;
+    } else {
+      const cfgRes = await runGit(
+        worktreePath,
+        ["config", "--null", "--get-regexp", "^user\\.(name|email)$"],
+        env,
+        true,
+      );
+      const parsed =
+        cfgRes.exitCode === 0
+          ? parseGitUserIdentityConfig(cfgRes.stdout)
+          : { hasName: false, hasEmail: false };
+      hasName = parsed.hasName;
+      hasEmail = parsed.hasEmail;
+      // Only cache configured identities; missing name/email is never cached so newly added
+      // git user settings take effect immediately on the next checkpoint without a 30s delay.
+      if (hasName && hasEmail) {
+        if (this.commitIdentityCache.size >= COMMIT_IDENTITY_CACHE_MAX_ENTRIES) {
+          const oldest = this.commitIdentityCache.keys().next().value;
+          if (oldest !== undefined) {
+            this.commitIdentityCache.delete(oldest);
+          }
+        }
+        this.commitIdentityCache.set(key, {
+          hasName,
+          hasEmail,
+          expiresAt: nowMs + COMMIT_IDENTITY_CACHE_TTL_MS,
+        });
+      } else {
+        this.commitIdentityCache.delete(key);
+      }
+    }
     if (needsName && !hasName) {
       env.GIT_AUTHOR_NAME = env.GIT_AUTHOR_NAME ?? "AnyProjects";
       env.GIT_COMMITTER_NAME = env.GIT_COMMITTER_NAME ?? "AnyProjects";
@@ -1454,6 +1640,6 @@ export class GitCheckpointService {
       env.GIT_AUTHOR_EMAIL = env.GIT_AUTHOR_EMAIL ?? "checkpoint@anyprojects.local";
       env.GIT_COMMITTER_EMAIL = env.GIT_COMMITTER_EMAIL ?? "checkpoint@anyprojects.local";
     }
-    return env;
+    return { env, fromCache };
   }
 }

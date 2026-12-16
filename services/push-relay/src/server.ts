@@ -1,28 +1,76 @@
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createServer, type IncomingMessage, type Server } from "node:http";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  BodyPayloadTooLargeError,
   createConfigFromEnv,
-  createPushRelayHandler,
+  createPushRelayCoreHandler,
   DEFAULT_MAX_BODY_BYTES,
   type PushRelayConfig,
 } from "./index.js";
-
-const FORWARDED_IP_HEADERS = new Set(["cf-connecting-ip", "x-forwarded-for", "x-real-ip"]);
 
 export interface PushRelayServerOptions {
   readonly host?: string;
   readonly port?: number;
   readonly config?: PushRelayConfig;
-  /** Trust forwarded client IP headers (`cf-connecting-ip`, `x-forwarded-for`, `x-real-ip`). Default `false`. */
+  /**
+   * Trust forwarded client IP headers (`x-forwarded-for`, `x-real-ip`) when connected from trusted
+   * reverse proxies (`true` or allowlist of proxy IP addresses). Default `false` (or env
+   * `ANYPROJECTS_PUSH_RELAY_TRUST_PROXY`).
+   */
   readonly trustProxy?: boolean | readonly string[];
+  /**
+   * Explicitly trust `cf-connecting-ip` from a trusted proxy (only enable when Cloudflare sits
+   * directly in front of the proxy and strips spoofed `cf-connecting-ip` headers). Default `false`
+   * (or env `ANYPROJECTS_PUSH_RELAY_TRUST_CF_HEADER`).
+   */
+  readonly trustCfConnectingIp?: boolean;
 }
 
-class PayloadTooLargeError extends Error {
-  constructor() {
-    super("Request payload exceeds maxBodyBytes");
-    this.name = "PayloadTooLargeError";
+function normalizeIpAddress(ip: string): string {
+  const trimmed = ip.trim();
+  if (trimmed.startsWith("::ffff:") && trimmed.includes(".")) {
+    return trimmed.slice("::ffff:".length);
   }
+  return trimmed;
+}
+
+export function parseTrustProxyEnv(
+  raw: string | undefined,
+): boolean | readonly string[] | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === "false" || lower === "0") {
+    return false;
+  }
+  if (lower === "true" || lower === "1") {
+    return true;
+  }
+  const entries = trimmed
+    .split(",")
+    .map((entry) => normalizeIpAddress(entry))
+    .filter((entry) => entry.length > 0);
+  return entries.length > 0 ? entries : false;
+}
+
+function parseBooleanEnv(raw: string | undefined): boolean | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  const lower = raw.trim().toLowerCase();
+  if (lower === "true" || lower === "1") {
+    return true;
+  }
+  if (lower === "false" || lower === "0" || lower.length === 0) {
+    return false;
+  }
+  return false;
 }
 
 function isTrustedProxyAddress(
@@ -35,49 +83,97 @@ function isTrustedProxyAddress(
   if (!trustProxy || !remoteAddress) {
     return false;
   }
-  return trustProxy.includes(remoteAddress);
+  const normalizedRemote = normalizeIpAddress(remoteAddress);
+  return trustProxy.some((allowed) => normalizeIpAddress(allowed) === normalizedRemote);
 }
 
-function toWebHeaders(
-  rawHeaders: IncomingMessage["headers"],
-  preserveForwardedHeaders: boolean,
-): Headers {
-  const headers = new Headers();
-  for (const [name, value] of Object.entries(rawHeaders)) {
-    if (value === undefined) {
-      continue;
-    }
-    if (!preserveForwardedHeaders && FORWARDED_IP_HEADERS.has(name.toLowerCase())) {
-      continue;
-    }
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        headers.append(name, item);
+function firstHeaderValue(value: string | string[] | undefined): string | null {
+  if (typeof value === "string") {
+    return value;
+  }
+  if (Array.isArray(value) && value.length > 0) {
+    return value[0] ?? null;
+  }
+  return null;
+}
+
+function collectForwardedHops(value: string | string[] | undefined): string[] {
+  const rawList = typeof value === "string" ? [value] : Array.isArray(value) ? value : [];
+  const hops: string[] = [];
+  for (const raw of rawList) {
+    for (const part of raw.split(",")) {
+      const trimmed = part.trim();
+      if (trimmed.length > 0) {
+        hops.push(trimmed);
       }
-    } else {
-      headers.set(name, value);
     }
   }
-  return headers;
+  return hops;
 }
 
-async function readIncomingBody(
+function resolveNodeClientIp(
   req: IncomingMessage,
-  maxBodyBytes: number,
-): Promise<Uint8Array<ArrayBuffer> | undefined> {
+  trustProxy: boolean | readonly string[] | undefined,
+  trustCfConnectingIp = false,
+): string {
+  const remoteAddress = req.socket.remoteAddress;
+  if (isTrustedProxyAddress(remoteAddress, trustProxy)) {
+    if (trustCfConnectingIp) {
+      const cf = firstHeaderValue(req.headers["cf-connecting-ip"])?.trim();
+      if (cf && cf.length > 0) {
+        return cf;
+      }
+    }
+    const hops = collectForwardedHops(req.headers["x-forwarded-for"]);
+    if (hops.length > 0) {
+      if (Array.isArray(trustProxy)) {
+        // Walk from right to left so client-spoofed leftmost entries cannot bypass rate limits:
+        // skip trusted proxy hops and return the rightmost untrusted client IP.
+        for (let i = hops.length - 1; i >= 0; i -= 1) {
+          const hop = hops[i];
+          if (hop && !isTrustedProxyAddress(hop, trustProxy)) {
+            return hop;
+          }
+        }
+        return hops[0] ?? remoteAddress ?? "unknown";
+      }
+      // Single-hop trustProxy=true: pick the rightmost entry appended by the reverse proxy.
+      return hops[hops.length - 1] ?? remoteAddress ?? "unknown";
+    }
+    const xri = firstHeaderValue(req.headers["x-real-ip"])?.trim();
+    if (xri && xri.length > 0) {
+      return xri;
+    }
+  }
+  return remoteAddress ?? "unknown";
+}
+
+function extractNodePathname(rawUrl: string | undefined): string {
+  if (!rawUrl || rawUrl.length === 0) {
+    return "/";
+  }
+  if (rawUrl.charCodeAt(0) === 47 /* '/' */) {
+    const queryIdx = rawUrl.indexOf("?");
+    return queryIdx >= 0 ? rawUrl.slice(0, queryIdx) : rawUrl;
+  }
+  try {
+    return new URL(rawUrl, "http://127.0.0.1").pathname;
+  } catch {
+    return "/";
+  }
+}
+
+async function readIncomingBodyText(req: IncomingMessage, maxBodyBytes: number): Promise<string> {
   if (req.method === "GET" || req.method === "HEAD") {
-    return undefined;
+    return "";
   }
 
-  const contentLengthHeader = req.headers["content-length"];
-  const rawContentLength = Array.isArray(contentLengthHeader)
-    ? contentLengthHeader[0]
-    : contentLengthHeader;
-  if (rawContentLength !== undefined) {
+  const rawContentLength = firstHeaderValue(req.headers["content-length"]);
+  if (rawContentLength !== null) {
     const declaredLength = Number.parseInt(rawContentLength, 10);
     if (Number.isFinite(declaredLength) && declaredLength > maxBodyBytes) {
       req.pause();
-      throw new PayloadTooLargeError();
+      throw new BodyPayloadTooLargeError();
     }
   }
 
@@ -89,80 +185,70 @@ async function readIncomingBody(
     if (totalBytes > maxBodyBytes) {
       chunks.length = 0;
       req.pause();
-      throw new PayloadTooLargeError();
+      throw new BodyPayloadTooLargeError();
     }
     chunks.push(buf);
   }
   if (chunks.length === 0) {
-    return undefined;
+    return "";
   }
-  const combined = Buffer.concat(chunks, totalBytes);
-  const buffer = new ArrayBuffer(combined.byteLength);
-  new Uint8Array(buffer).set(combined);
-  return new Uint8Array(buffer);
-}
-
-async function writeWebResponse(res: ServerResponse, webResponse: Response): Promise<void> {
-  res.statusCode = webResponse.status;
-  webResponse.headers.forEach((value, name) => {
-    res.setHeader(name, value);
-  });
-  if (webResponse.body === null) {
-    res.end();
-    return;
+  if (chunks.length === 1) {
+    return chunks[0]?.toString("utf8") ?? "";
   }
-  const arrayBuffer = await webResponse.arrayBuffer();
-  res.end(Buffer.from(arrayBuffer));
-}
-
-function hasValidForwardedIp(headers: Headers): boolean {
-  const cf = headers.get("cf-connecting-ip")?.trim();
-  if (cf && cf.length > 0) {
-    return true;
-  }
-  const xff = headers.get("x-forwarded-for");
-  if (xff !== null) {
-    const first = xff.split(",")[0]?.trim();
-    if (first && first.length > 0) {
-      return true;
-    }
-    headers.delete("x-forwarded-for");
-  }
-  const xri = headers.get("x-real-ip")?.trim();
-  if (xri && xri.length > 0) {
-    return true;
-  }
-  return false;
+  return Buffer.concat(chunks, totalBytes).toString("utf8");
 }
 
 export function createPushRelayNodeServer(
   config: PushRelayConfig = {},
-  options: { readonly trustProxy?: boolean | readonly string[] } = {},
+  options: {
+    readonly trustProxy?: boolean | readonly string[];
+    readonly trustCfConnectingIp?: boolean;
+  } = {},
 ): Server {
   const maxBodyBytes = config.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
-  const handler = createPushRelayHandler(config);
+  const coreHandler = createPushRelayCoreHandler(config);
 
   return createServer(async (req, res) => {
     try {
-      const host = req.headers.host ?? "127.0.0.1";
-      const requestUrl = new URL(req.url ?? "/", `http://${host}`);
-      const remoteAddress = req.socket.remoteAddress;
-      const trustedProxy = isTrustedProxyAddress(remoteAddress, options.trustProxy);
-      const headers = toWebHeaders(req.headers, trustedProxy);
-      if (remoteAddress && (!trustedProxy || !hasValidForwardedIp(headers))) {
-        headers.set("x-forwarded-for", remoteAddress);
+      const method = req.method ?? "GET";
+      const pathname = extractNodePathname(req.url);
+      const clientIp = resolveNodeClientIp(
+        req,
+        options.trustProxy,
+        options.trustCfConnectingIp === true,
+      );
+      const contentLengthHeader = firstHeaderValue(req.headers["content-length"]);
+      const result = await coreHandler({
+        method,
+        pathname,
+        clientIp,
+        contentLengthHeader,
+        readBodyText: () => readIncomingBodyText(req, maxBodyBytes),
+      });
+      const closeEarly = !req.complete && method !== "GET" && method !== "HEAD";
+      res.statusCode = result.status;
+      res.setHeader("cache-control", "no-store");
+      if (closeEarly) {
+        res.setHeader("connection", "close");
       }
-      const body = await readIncomingBody(req, maxBodyBytes);
-      const init: RequestInit = {
-        method: req.method ?? "GET",
-        headers,
-        ...(body !== undefined ? { body } : {}),
-      };
-      const webRequest = new Request(requestUrl, init);
-      const webResponse = await handler(webRequest);
-      await writeWebResponse(res, webResponse);
+      if (result.headers) {
+        for (const [name, value] of Object.entries(result.headers)) {
+          res.setHeader(name, value);
+        }
+      }
+      const finalize = closeEarly
+        ? () => {
+            req.destroy();
+          }
+        : undefined;
+      if (result.bodyJson === undefined) {
+        res.end(finalize);
+      } else {
+        res.setHeader("content-type", "application/json; charset=utf-8");
+        res.end(result.bodyJson, finalize);
+      }
     } catch (error) {
-      if (error instanceof PayloadTooLargeError) {
+      if (error instanceof BodyPayloadTooLargeError) {
         if (!res.headersSent) {
           res.statusCode = 413;
           res.setHeader("content-type", "application/json; charset=utf-8");
@@ -196,8 +282,15 @@ export async function startPushRelayServer(
   const port = options.port ?? (Number.isFinite(parsedEnvPort) ? parsedEnvPort : 8787);
   const config = options.config ?? createConfigFromEnv(process.env);
 
+  const trustProxy =
+    options.trustProxy ?? parseTrustProxyEnv(process.env["ANYPROJECTS_PUSH_RELAY_TRUST_PROXY"]);
+  const trustCfConnectingIp =
+    options.trustCfConnectingIp ??
+    parseBooleanEnv(process.env["ANYPROJECTS_PUSH_RELAY_TRUST_CF_HEADER"]);
+
   const server = createPushRelayNodeServer(config, {
-    ...(options.trustProxy !== undefined ? { trustProxy: options.trustProxy } : {}),
+    ...(trustProxy !== undefined ? { trustProxy } : {}),
+    ...(trustCfConnectingIp !== undefined ? { trustCfConnectingIp } : {}),
   });
   await new Promise<void>((resolveListen, rejectListen) => {
     server.once("error", rejectListen);

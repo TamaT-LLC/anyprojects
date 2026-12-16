@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -1322,6 +1322,61 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
       expect(snapshot.state.prs?.["th-worker-a"]?.[0]?.prUrl).toBe(
         "https://github.com/tamat/anyprojects/pull/42",
       );
+
+      // When repo.rootPath is temporarily inaccessible and >= 2 checkpoints remain, conflict
+      // refresh preserves existing conflict state instead of wiping it to [].
+      const offlineRepoPath = `${repoPath}.offline`;
+      renameSync(repoPath, offlineRepoPath);
+      try {
+        await (
+          server.sessionManager as unknown as {
+            detectAndPublishConflicts: (
+              projectId: string,
+              repo: { readonly id: string; readonly rootPath: string },
+            ) => Promise<void>;
+          }
+        ).detectAndPublishConflicts("proj-wt", { id: "repo-wt", rootPath: repoPath });
+        expect(
+          server.mainDb.readWorkspaceSnapshot("proj-wt").state.conflicts?.["th-worker-a"]?.[0]
+            ?.conflictingFiles,
+        ).toContain("shared.txt");
+      } finally {
+        renameSync(offlineRepoPath, repoPath);
+      }
+
+      // Removing a conflicting worker's worktree automatically clears stale conflicts on remaining workers
+      await server.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordWorktreeRemoved",
+          projectId: "proj-wt",
+          threadId: "th-worker-b",
+          repoId: "repo-wt",
+        },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "conflicts.updated" &&
+              op.threadId === "th-worker-a" &&
+              op.conflicts.length === 0,
+          ),
+      );
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "conflicts.updated" &&
+              op.threadId === "th-worker-b" &&
+              op.conflicts.length === 0,
+          ),
+      );
+      const clearedSnapshot = server.mainDb.readWorkspaceSnapshot("proj-wt");
+      expect(clearedSnapshot.state.conflicts?.["th-worker-a"]).toEqual([]);
+      expect(clearedSnapshot.state.conflicts?.["th-worker-b"]).toEqual([]);
     } finally {
       await client.close();
     }

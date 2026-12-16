@@ -62,3 +62,9 @@ export function isUrgentPushKind(kind: string): boolean {
 export function isTrustedPermissionPush(request: PushDispatchRequest): boolean {
   return request.kind === "permission_requested" && request.trustLevel === "trusted";
 }
+
+export function isNodeRuntime(): boolean {
+  const isWorkers =
+    typeof navigator !== "undefined" && navigator.userAgent === "Cloudflare-Workers";
+  return !isWorkers && typeof process !== "undefined" && typeof process.versions?.node === "string";
+}

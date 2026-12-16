@@ -341,4 +341,141 @@ describe("Incremental Zero-Layout-Shift Markdown Parser", () => {
       harness.dispose();
     }
   });
+
+  it("handles multi-line code blocks/paragraphs with CRLF cleanly and reuses unchanged inline token elements during streaming", async () => {
+    // 1. Multi-line fenced code block + paragraph CRLF normalization & incremental sealed reuse
+    const codeLines = Array.from({ length: 120 }, (_, i) => `const line_${i} = ${i};`);
+    const initial = `# Intro\r\n\r\nLine A\r\nLine B\r\n\r\n\`\`\`ts\r\n${codeLines.slice(0, 60).join("\r\n")}`;
+    const s1 = parseMarkdownIncremental(undefined, initial);
+    expect(s1.sealedBlocks).toHaveLength(2);
+    expect(s1.sealedBlocks[1]).toMatchObject({ type: "paragraph", text: "Line A\nLine B" });
+    expect(s1.tailBlocks[0]).toMatchObject({
+      type: "code",
+      lang: "ts",
+      code: codeLines.slice(0, 60).join("\n"),
+      closed: false,
+    });
+
+    const appended = `${initial}\r\n${codeLines.slice(60).join("\r\n")}\r\n\`\`\`\r\n`;
+    const s2 = parseMarkdownIncremental(s1, appended);
+    expect(s2.sealedBlocks[0]).toBe(s1.sealedBlocks[0]);
+    expect(s2.sealedBlocks[1]).toBe(s1.sealedBlocks[1]);
+    expect(s2.sealedBlocks).toHaveLength(3);
+    expect(s2.sealedBlocks[2]).toMatchObject({
+      type: "code",
+      lang: "ts",
+      code: codeLines.join("\n"),
+      closed: true,
+    });
+
+    // 2. Structural sharing in MarkdownRenderer preserves leading <code> and <strong> elements while trailing text streams
+    const harness = await mountMarkdownRendererInSolid(
+      "Run `pnpm check` and **verify** stream",
+      true,
+    );
+    try {
+      const codeBefore = collectElementsByTag(harness.root, "code")[0];
+      const strongBefore = collectElementsByTag(harness.root, "strong")[0];
+      expect(codeBefore).toBeDefined();
+      expect(strongBefore).toBeDefined();
+
+      harness.setText("Run `pnpm check` and **verify** streaming delta 123");
+      expect(collectElementsByTag(harness.root, "code")[0]).toBe(codeBefore);
+      expect(collectElementsByTag(harness.root, "strong")[0]).toBe(strongBefore);
+      expect(getTextContent(harness.root)).toContain("streaming delta 123");
+    } finally {
+      harness.dispose();
+    }
+
+    // 3. Trailing whitespace without newline must not prematurely seal list/blockquote/paragraph blocks
+    const fullList = "1. foo\n   - bar\n2. baz";
+    const chunked1 = parseMarkdownIncremental(undefined, "1. foo\n   ");
+    expect(chunked1.sealedBlocks).toHaveLength(0);
+    const chunked2 = parseMarkdownIncremental(chunked1, fullList);
+    expect(getAllMarkdownBlocks(chunked2)).toEqual(
+      getAllMarkdownBlocks(parseMarkdownIncremental(undefined, fullList)),
+    );
+
+    const fullPara = "First line\n   second line";
+    const pChunk1 = parseMarkdownIncremental(undefined, "First line\n   ");
+    expect(pChunk1.sealedBlocks).toHaveLength(0);
+    const pChunk2 = parseMarkdownIncremental(pChunk1, fullPara);
+    expect(getAllMarkdownBlocks(pChunk2)).toEqual(
+      getAllMarkdownBlocks(parseMarkdownIncremental(undefined, fullPara)),
+    );
+
+    const fullQuote = "> line one\n  > line two";
+    const qChunk1 = parseMarkdownIncremental(undefined, "> line one\n  ");
+    expect(qChunk1.sealedBlocks).toHaveLength(0);
+    const qChunk2 = parseMarkdownIncremental(qChunk1, fullQuote);
+    expect(getAllMarkdownBlocks(qChunk2)).toEqual(
+      getAllMarkdownBlocks(parseMarkdownIncremental(undefined, fullQuote)),
+    );
+
+    // 4. Incomplete non-matching trailing list/HR lines ("1. a\n2", "- a\n-", "hello\n---") must not split blocks
+    const olFull = "1. a\n2. b";
+    const olPartial = parseMarkdownIncremental(undefined, "1. a\n2");
+    expect(olPartial.sealedBlocks).toHaveLength(0);
+    const olResumed = parseMarkdownIncremental(olPartial, olFull);
+    expect(getAllMarkdownBlocks(olResumed)).toEqual(
+      getAllMarkdownBlocks(parseMarkdownIncremental(undefined, olFull)),
+    );
+
+    const ulFull = "- a\n- b";
+    const ulPartial = parseMarkdownIncremental(undefined, "- a\n-");
+    expect(ulPartial.sealedBlocks).toHaveLength(0);
+    const ulResumed = parseMarkdownIncremental(ulPartial, ulFull);
+    expect(getAllMarkdownBlocks(ulResumed)).toEqual(
+      getAllMarkdownBlocks(parseMarkdownIncremental(undefined, ulFull)),
+    );
+
+    const hrNotRuleFull = "hello\n---foo";
+    const hrPartial = parseMarkdownIncremental(undefined, "hello\n---");
+    expect(hrPartial.sealedBlocks).toHaveLength(0);
+    const hrResumed = parseMarkdownIncremental(hrPartial, hrNotRuleFull);
+    expect(getAllMarkdownBlocks(hrResumed)).toEqual(
+      getAllMarkdownBlocks(parseMarkdownIncremental(undefined, hrNotRuleFull)),
+    );
+
+    // 5. Loose ordered lists separated by blank lines preserve their starting ordinal (`start`)
+    const looseOl = getAllMarkdownBlocks(
+      parseMarkdownIncremental(undefined, "1. Step one\n\n2. Step two\n\n3. Step three"),
+    );
+    expect(looseOl).toMatchObject([
+      { type: "list", ordered: true, items: ["Step one"] },
+      { type: "list", ordered: true, start: 2, items: ["Step two"] },
+      { type: "list", ordered: true, start: 3, items: ["Step three"] },
+    ]);
+
+    // 6. Info-string attributes (` ```ts title="a.ts" `) and indented fences inside lists parse
+    //    identically in full and streaming modes without swallowing following prose.
+    const attrFenceMd = '```ts title="a.ts"\nconst a = 1;\n```\nFollowing prose.';
+    const attrFull = getAllMarkdownBlocks(parseMarkdownIncremental(undefined, attrFenceMd));
+    expect(attrFull).toMatchObject([
+      { type: "code", lang: "ts", code: "const a = 1;", closed: true },
+      { type: "paragraph", text: "Following prose." },
+    ]);
+    let attrState: ReturnType<typeof parseMarkdownIncremental> | undefined;
+    for (let i = 1; i <= attrFenceMd.length; i += 3) {
+      attrState = parseMarkdownIncremental(attrState, attrFenceMd.slice(0, i));
+    }
+    attrState = parseMarkdownIncremental(attrState, attrFenceMd);
+    expect(getAllMarkdownBlocks(attrState)).toEqual(attrFull);
+
+    const indentedListFenceMd = "1. Install\n   ```bash\n   npm i\n   npm test\n   ```\n2. Done";
+    const listFenceFull = getAllMarkdownBlocks(
+      parseMarkdownIncremental(undefined, indentedListFenceMd),
+    );
+    expect(listFenceFull).toMatchObject([
+      { type: "list", ordered: true, items: ["Install"], closed: true },
+      { type: "code", lang: "bash", code: "npm i\nnpm test", closed: true },
+      { type: "list", ordered: true, start: 2, items: ["Done"] },
+    ]);
+    let listFenceState: ReturnType<typeof parseMarkdownIncremental> | undefined;
+    for (let i = 1; i <= indentedListFenceMd.length; i += 2) {
+      listFenceState = parseMarkdownIncremental(listFenceState, indentedListFenceMd.slice(0, i));
+    }
+    listFenceState = parseMarkdownIncremental(listFenceState, indentedListFenceMd);
+    expect(getAllMarkdownBlocks(listFenceState)).toEqual(listFenceFull);
+  });
 });

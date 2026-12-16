@@ -288,19 +288,28 @@ export class MdnsAdvertiser {
             }
           };
           stream.on("data", (chunk: Buffer | string) => {
+            if (startSettled || this.generation !== spawnGen || this.child !== spawned) {
+              buffer = "";
+              return;
+            }
             const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-            buffer += text;
-            for (;;) {
-              const idx = buffer.search(/[\r\n]/);
-              if (idx < 0) {
-                break;
-              }
-              const line = buffer.slice(0, idx);
-              buffer = buffer.slice(idx + 1);
-              if (line.length > 0) {
-                handleLine(line);
+            const combined = buffer.length > 0 ? buffer + text : text;
+            let lineStart = 0;
+            const len = combined.length;
+            for (let i = 0; i < len; i += 1) {
+              const code = combined.charCodeAt(i);
+              if (code === 10 || code === 13) {
+                if (i > lineStart) {
+                  handleLine(combined.slice(lineStart, i));
+                  if (startSettled) {
+                    buffer = "";
+                    return;
+                  }
+                }
+                lineStart = i + 1;
               }
             }
+            buffer = lineStart < len ? combined.slice(lineStart) : "";
             if (buffer.length > 4_096) {
               buffer = buffer.slice(-2_048);
             }

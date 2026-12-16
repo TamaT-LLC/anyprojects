@@ -9,7 +9,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   resolveDeepLinkTarget,
   resolveMobileNavTab,
+  resolvePendingAuthGate,
   resolveRemoteScopeLanding,
+  shouldAutoConnectMobileWs,
 } from "../src/App.js";
 import { buildMobileNavItems } from "../src/components/MobileBottomNav.js";
 import {
@@ -683,6 +685,22 @@ describe("Phase 6 Mobile Companion Web UX", () => {
         projectId: CHAT_SCOPE,
         liveThreads: [],
       });
+
+      // Mobile auth gating: 0-host startup skips doomed autoConnect, and 4401/4403 never raise
+      // the web RemotePairingGate on mobile (leaving MobileHostsSheet / Scan Pairing QR accessible).
+      const emptyBridge = {
+        getActiveWsUrl: () => null,
+      } as unknown as MobilePlatformBridge;
+      expect(shouldAutoConnectMobileWs(null, undefined)).toBe(true);
+      expect(shouldAutoConnectMobileWs(emptyBridge, undefined)).toBe(false);
+      expect(shouldAutoConnectMobileWs(emptyBridge, "wss://mac.ts.net:8443/ws")).toBe(true);
+
+      s3?.simulateClose(4403);
+      expect(client.authState()).toBe("remoteRevoked");
+      expect(resolvePendingAuthGate(client.authState(), false)).toBe("remoteRevoked");
+      expect(resolvePendingAuthGate(client.authState(), true)).toBeNull();
+      expect(resolvePendingAuthGate("remoteAuthRequired", false)).toBe("remoteAuthRequired");
+      expect(resolvePendingAuthGate("remoteAuthRequired", true)).toBeNull();
     } finally {
       client.dispose();
     }

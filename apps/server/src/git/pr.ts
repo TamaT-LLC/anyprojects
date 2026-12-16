@@ -1,11 +1,12 @@
 import { execFile } from "node:child_process";
-import { access, copyFile, mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { PullRequestInfo } from "@anyprojects/contracts";
 import {
   chunkPathsByByteBudget,
+  copyIndexPreservingRacyCheck,
   createIsolatedGitEnv,
   filterUnchangedStagedSetupArtifactPaths,
   findDivergentStagedWorktreePaths,
@@ -932,128 +933,140 @@ export class GitHubPrService {
       timeoutMs: options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,
     });
 
-    return this.semaphores.runExclusive(
-      lockKey,
-      async () => {
-        const requestedBaseBranch = assertNonEmptyFlagSafe("baseBranch", options.baseBranch);
-        const remote = assertNonEmptyFlagSafe("remote", options.remote ?? "origin");
-        const baseTarget = await this.resolveBaseRepoTarget(
-          worktreePath,
-          requestedBaseBranch,
-          remote,
-          cmdOpts,
-          options.baseRemoteRef,
-        );
-        const headTarget = baseTarget
-          ? await this.resolveHeadRepoTarget(worktreePath, remote, cmdOpts)
-          : null;
-        if (baseTarget && headTarget === null) {
-          throw new Error(
-            `Cannot determine GitHub repository slug for remote ${JSON.stringify(remote)}`,
+    // Hold per-repo Semaphore(1) ONLY for local Git mutations (staging/committing/pushing),
+    // then release it before invoking remote GitHub CLI network APIs (`gh pr create` / `gh api`).
+    const { baseTarget, headTarget, branchName, baseBranch, committed } =
+      await this.semaphores.runExclusive(
+        lockKey,
+        async () => {
+          const requestedBaseBranch = assertNonEmptyFlagSafe("baseBranch", options.baseBranch);
+          const remote = assertNonEmptyFlagSafe("remote", options.remote ?? "origin");
+          const resolvedBaseTarget = await this.resolveBaseRepoTarget(
+            worktreePath,
+            requestedBaseBranch,
+            remote,
+            cmdOpts,
+            options.baseRemoteRef,
           );
-        }
-        if (baseTarget && headTarget && headTarget.host !== baseTarget.host) {
-          throw new Error(
-            `Cross-host pull requests are not supported (head=${headTarget.host}, base=${baseTarget.host})`,
-          );
-        }
-
-        const isCrossRepo = Boolean(
-          baseTarget && headTarget && headTarget.repoSpecifier !== baseTarget.repoSpecifier,
-        );
-        const { branchName, baseBranch, committed } = await this.syncAndPushBranchLocked({
-          ...options,
-          fallbackCommitMessage: title,
-          allowSameBranchName: isCrossRepo,
-        });
-
-        const [headOwner = "", headRepoName = ""] = headTarget
-          ? headTarget.ownerRepo.split("/")
-          : [];
-
-        // 5. Create PR via gh CLI using strictly argv array (zero shell interpolation).
-        // Cross-repository forks (including organization-owned forks) use REST `head_repo`
-        // because `gh pr create --head <owner>:<branch>` does not support org-owned forks.
-        let prUrl: string;
-        if (baseTarget && headTarget && headTarget.repoSpecifier !== baseTarget.repoSpecifier) {
-          if (headTarget.host !== baseTarget.host) {
+          const resolvedHeadTarget = resolvedBaseTarget
+            ? await this.resolveHeadRepoTarget(worktreePath, remote, cmdOpts)
+            : null;
+          if (resolvedBaseTarget && resolvedHeadTarget === null) {
             throw new Error(
-              `Cross-host pull requests are not supported (head=${headTarget.host}, base=${baseTarget.host})`,
+              `Cannot determine GitHub repository slug for remote ${JSON.stringify(remote)}`,
             );
           }
-          const ghRes = await this.runChecked(
-            "gh",
-            [
-              "api",
-              "--hostname",
-              baseTarget.host,
-              "--method",
-              "POST",
-              `repos/${baseTarget.ownerRepo}/pulls`,
-              "-f",
-              `title=${title}`,
-              "-f",
-              `body=${options.body}`,
-              "-f",
-              `base=${baseBranch}`,
-              "-f",
-              `head=${headOwner}:${branchName}`,
-              "-f",
-              `head_repo=${headRepoName}`,
-              "-F",
-              `draft=${options.draft ? "true" : "false"}`,
-            ],
-            worktreePath,
-            cmdOpts,
-          );
-          let createdPr: unknown;
-          try {
-            createdPr = JSON.parse(ghRes.stdout);
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            throw new Error(`Failed to parse gh api PR response JSON: ${msg}`);
+          if (
+            resolvedBaseTarget &&
+            resolvedHeadTarget &&
+            resolvedHeadTarget.host !== resolvedBaseTarget.host
+          ) {
+            throw new Error(
+              `Cross-host pull requests are not supported (head=${resolvedHeadTarget.host}, base=${resolvedBaseTarget.host})`,
+            );
           }
-          const htmlUrl =
-            createdPr &&
-            typeof createdPr === "object" &&
-            "html_url" in createdPr &&
-            typeof (createdPr as { html_url?: unknown }).html_url === "string"
-              ? (createdPr as { html_url: string }).html_url
-              : "";
-          prUrl = parsePullRequestUrl(htmlUrl);
-        } else {
-          const ghArgs = [
-            "pr",
-            "create",
-            ...(baseTarget ? ["--repo", baseTarget.repoSpecifier] : []),
-            "--base",
-            baseBranch,
-            "--head",
-            branchName,
-            "--title",
-            title,
-            "--body",
-            options.body,
-            ...(options.draft ? ["--draft"] : []),
-          ];
 
-          const ghRes = await this.runChecked("gh", ghArgs, worktreePath, cmdOpts);
-          prUrl = parsePullRequestUrl(ghRes.stdout);
-        }
+          const isCrossRepo = Boolean(
+            resolvedBaseTarget &&
+              resolvedHeadTarget &&
+              resolvedHeadTarget.repoSpecifier !== resolvedBaseTarget.repoSpecifier,
+          );
+          const syncRes = await this.syncAndPushBranchLocked({
+            ...options,
+            fallbackCommitMessage: title,
+            allowSameBranchName: isCrossRepo,
+          });
+          return {
+            baseTarget: resolvedBaseTarget,
+            headTarget: resolvedHeadTarget,
+            ...syncRes,
+          };
+        },
+        options.signal,
+      );
 
-        return {
-          threadId: options.threadId,
-          repoId: options.repoId,
-          prUrl,
-          branchName,
-          baseBranch,
-          title,
-          committed,
-          createdAt: this.now(),
-        };
-      },
-      options.signal,
-    );
+    const [headOwner = "", headRepoName = ""] = headTarget ? headTarget.ownerRepo.split("/") : [];
+
+    // 5. Create PR via gh CLI using strictly argv array (zero shell interpolation).
+    // Cross-repository forks (including organization-owned forks) use REST `head_repo`
+    // because `gh pr create --head <owner>:<branch>` does not support org-owned forks.
+    let prUrl: string;
+    if (baseTarget && headTarget && headTarget.repoSpecifier !== baseTarget.repoSpecifier) {
+      if (headTarget.host !== baseTarget.host) {
+        throw new Error(
+          `Cross-host pull requests are not supported (head=${headTarget.host}, base=${baseTarget.host})`,
+        );
+      }
+      const ghRes = await this.runChecked(
+        "gh",
+        [
+          "api",
+          "--hostname",
+          baseTarget.host,
+          "--method",
+          "POST",
+          `repos/${baseTarget.ownerRepo}/pulls`,
+          "-f",
+          `title=${title}`,
+          "-f",
+          `body=${options.body}`,
+          "-f",
+          `base=${baseBranch}`,
+          "-f",
+          `head=${headOwner}:${branchName}`,
+          "-f",
+          `head_repo=${headRepoName}`,
+          "-F",
+          `draft=${options.draft ? "true" : "false"}`,
+        ],
+        worktreePath,
+        cmdOpts,
+      );
+      let createdPr: unknown;
+      try {
+        createdPr = JSON.parse(ghRes.stdout);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new Error(`Failed to parse gh api PR response JSON: ${msg}`);
+      }
+      const htmlUrl =
+        createdPr &&
+        typeof createdPr === "object" &&
+        "html_url" in createdPr &&
+        typeof (createdPr as { html_url?: unknown }).html_url === "string"
+          ? (createdPr as { html_url: string }).html_url
+          : "";
+      prUrl = parsePullRequestUrl(htmlUrl);
+    } else {
+      const ghArgs = [
+        "pr",
+        "create",
+        ...(baseTarget ? ["--repo", baseTarget.repoSpecifier] : []),
+        "--base",
+        baseBranch,
+        "--head",
+        branchName,
+        "--title",
+        title,
+        "--body",
+        options.body,
+        ...(options.draft ? ["--draft"] : []),
+      ];
+
+      const ghRes = await this.runChecked("gh", ghArgs, worktreePath, cmdOpts);
+      prUrl = parsePullRequestUrl(ghRes.stdout);
+    }
+
+    return {
+      threadId: options.threadId,
+      repoId: options.repoId,
+      prUrl,
+      branchName,
+      baseBranch,
+      title,
+      committed,
+      createdAt: this.now(),
+    };
   }
 
   private async findPullRequestByState(params: {
@@ -1220,74 +1233,65 @@ export class GitHubPrService {
       ...(options.signal ? { signal: options.signal } : {}),
       ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     };
-    const lockKey = await resolvePhysicalRepoLockKey(worktreePath, options.repoId, {
-      ...(options.signal ? { signal: options.signal } : {}),
-      timeoutMs: options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,
-    });
-
-    return this.semaphores.runExclusive(
-      lockKey,
-      async () => {
-        const baseTarget = await this.resolveBaseRepoTarget(
-          worktreePath,
-          baseBranch,
-          remote,
-          cmdOpts,
-          options.baseRemoteRef,
-        );
-        const expectedTarget = await this.resolveHeadRepoTarget(worktreePath, remote, cmdOpts);
-        if (expectedTarget === null) {
-          throw new Error(
-            `Cannot determine GitHub repository slug for remote ${JSON.stringify(remote)}`,
-          );
-        }
-        if (baseTarget && expectedTarget.host !== baseTarget.host) {
-          throw new Error(
-            `Cross-host pull requests are not supported (head=${expectedTarget.host}, base=${baseTarget.host})`,
-          );
-        }
-        const isCrossRepo = Boolean(
-          baseTarget && expectedTarget.repoSpecifier !== baseTarget.repoSpecifier,
-        );
-        const openMatch = await this.findPullRequestByState({
-          state: "open",
-          worktreePath,
-          baseBranch,
-          branchName,
-          baseTarget,
-          expectedTarget,
-          cmdOpts,
-        });
-        if (openMatch) {
-          return {
-            prUrl: openMatch.prUrl,
-            state: "open",
-            isCrossRepo,
-            headRefOid: openMatch.headRefOid,
-            ...(expectedTarget.pushUrl ? { pushUrl: expectedTarget.pushUrl } : {}),
-          };
-        }
-        const mergedMatch = await this.findPullRequestByState({
-          state: "merged",
-          worktreePath,
-          baseBranch,
-          branchName,
-          baseTarget,
-          expectedTarget,
-          cmdOpts,
-        });
-        return mergedMatch
-          ? {
-              prUrl: mergedMatch.prUrl,
-              state: "merged",
-              isCrossRepo,
-              headRefOid: mergedMatch.headRefOid,
-              ...(expectedTarget.pushUrl ? { pushUrl: expectedTarget.pushUrl } : {}),
-            }
-          : null;
-      },
-      options.signal,
+    // Read-only git config lookups + remote GitHub API queries do not mutate `.git`,
+    // so running outside the per-repo Semaphore(1) avoids stalling concurrent worker checkpoints.
+    const baseTarget = await this.resolveBaseRepoTarget(
+      worktreePath,
+      baseBranch,
+      remote,
+      cmdOpts,
+      options.baseRemoteRef,
     );
+    const expectedTarget = await this.resolveHeadRepoTarget(worktreePath, remote, cmdOpts);
+    if (expectedTarget === null) {
+      throw new Error(
+        `Cannot determine GitHub repository slug for remote ${JSON.stringify(remote)}`,
+      );
+    }
+    if (baseTarget && expectedTarget.host !== baseTarget.host) {
+      throw new Error(
+        `Cross-host pull requests are not supported (head=${expectedTarget.host}, base=${baseTarget.host})`,
+      );
+    }
+    const isCrossRepo = Boolean(
+      baseTarget && expectedTarget.repoSpecifier !== baseTarget.repoSpecifier,
+    );
+    const openMatch = await this.findPullRequestByState({
+      state: "open",
+      worktreePath,
+      baseBranch,
+      branchName,
+      baseTarget,
+      expectedTarget,
+      cmdOpts,
+    });
+    if (openMatch) {
+      return {
+        prUrl: openMatch.prUrl,
+        state: "open",
+        isCrossRepo,
+        headRefOid: openMatch.headRefOid,
+        ...(expectedTarget.pushUrl ? { pushUrl: expectedTarget.pushUrl } : {}),
+      };
+    }
+    const mergedMatch = await this.findPullRequestByState({
+      state: "merged",
+      worktreePath,
+      baseBranch,
+      branchName,
+      baseTarget,
+      expectedTarget,
+      cmdOpts,
+    });
+    return mergedMatch
+      ? {
+          prUrl: mergedMatch.prUrl,
+          state: "merged",
+          isCrossRepo,
+          headRefOid: mergedMatch.headRefOid,
+          ...(expectedTarget.pushUrl ? { pushUrl: expectedTarget.pushUrl } : {}),
+        }
+      : null;
   }
 
   /**
@@ -1348,12 +1352,7 @@ export class GitHubPrService {
           const tmpDir = await mkdtemp(join(tmpdir(), "anyprojects-merged-chk-"));
           const tmpIndexPath = join(tmpDir, "index");
           try {
-            const existsIndex = await access(realIndexPath)
-              .then(() => true)
-              .catch(() => false);
-            if (existsIndex) {
-              await copyFile(realIndexPath, tmpIndexPath);
-            }
+            await copyIndexPreservingRacyCheck(realIndexPath, tmpIndexPath);
             const tempEnv: NodeJS.ProcessEnv = {
               ...createIsolatedGitEnv(),
               GIT_INDEX_FILE: tmpIndexPath,

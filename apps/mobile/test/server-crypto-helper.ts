@@ -6,6 +6,7 @@ import {
   type E2eePairAuthPayload,
   type E2eeResumeAuthPayload,
   type E2eeServerAuthOkPayload,
+  type E2eeServerAuthRejectedPayload,
   type E2eeServerHelloFrame,
   type EncryptedRouteHintEnvelope,
 } from "@anyprojects/contracts";
@@ -306,6 +307,12 @@ export function createMockE2eeServerSocketFactory(
               behavior.expectedTicketId !== undefined &&
               auth.ticketId !== behavior.expectedTicketId
             ) {
+              const rejected: E2eeServerAuthRejectedPayload = {
+                t: "e2ee.auth.rejected",
+                hostId: identity.hostId,
+                reason: "invalid ticket",
+              };
+              await sendEncrypted(JSON.stringify(rejected));
               closeFromServer(4401, "invalid ticket");
               return;
             }
@@ -313,6 +320,12 @@ export function createMockE2eeServerSocketFactory(
               behavior.expectedTicketSecret !== undefined &&
               auth.ticketSecret !== behavior.expectedTicketSecret
             ) {
+              const rejected: E2eeServerAuthRejectedPayload = {
+                t: "e2ee.auth.rejected",
+                hostId: identity.hostId,
+                reason: "invalid ticket secret",
+              };
+              await sendEncrypted(JSON.stringify(rejected));
               closeFromServer(4401, "invalid ticket secret");
               return;
             }

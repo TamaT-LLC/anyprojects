@@ -7,7 +7,9 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,6 +20,7 @@ import {
   buildWorktreeBranchName,
   computeFileFingerprint,
   createIsolatedGitEnv,
+  filterUnchangedStagedSetupArtifactPaths,
   GitCheckpointService,
   GitWorktreeService,
   RepoSemaphorePool,
@@ -2919,4 +2922,796 @@ describe("GitWorktreeService", () => {
     const expectedDigest = createHash("sha256").update(largePayload).digest("hex");
     await expect(computeFileFingerprint(largeFile)).resolves.toBe(expectedDigest);
   }, 20_000);
+
+  it("re-resolves overwritten checkpoint refs and does not cache transient git merge-tree execution errors", async () => {
+    const { repoPath } = createTempRepo();
+    const sharedBaseLines = Array.from({ length: 12 }, (_, idx) => `line-${idx + 1}`).join("\n");
+    writeFileSync(join(repoPath, "shared.txt"), `${sharedBaseLines}\n`, "utf8");
+    runGitSync(["-C", repoPath, "add", "shared.txt"]);
+    runGitSync(["-C", repoPath, "commit", "-m", "add shared.txt"]);
+    const baseCommit = runGitSync(["-C", repoPath, "rev-parse", "HEAD"]).trim();
+    const worktreesRoot = makeTempDir("anyprojects-wt-cpref-");
+    const checkpoints = new GitCheckpointService();
+    const worktrees = new GitWorktreeService({ semaphores: checkpoints.semaphores });
+
+    const wtA = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-cpref",
+      worktreesRoot,
+      projectId: "proj-cpref",
+      threadId: "th-a",
+      slug: "th-a",
+      baseBranch: "main",
+    });
+    const wtB = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-cpref",
+      worktreesRoot,
+      projectId: "proj-cpref",
+      threadId: "th-b",
+      slug: "th-b",
+      baseBranch: "main",
+    });
+
+    // Initially disjoint files -> 0 conflicts
+    writeFileSync(join(wtA.worktreePath, "a.txt"), "from A\n", "utf8");
+    writeFileSync(join(wtB.worktreePath, "b.txt"), "from B\n", "utf8");
+    const cpA1 = await checkpoints.createCheckpoint({
+      repoId: "repo-cpref",
+      worktreePath: wtA.worktreePath,
+      threadId: "th-a",
+      turnId: "turn-same",
+    });
+    const cpB1 = await checkpoints.createCheckpoint({
+      repoId: "repo-cpref",
+      worktreePath: wtB.worktreePath,
+      threadId: "th-b",
+      turnId: "turn-same",
+    });
+    const r1 = await worktrees.detectAllWorktreeConflicts({
+      repoPath,
+      repoId: "repo-cpref",
+      baseCommit,
+      checkpoints: [
+        { threadId: "th-a", checkpointRef: cpA1.refName },
+        { threadId: "th-b", checkpointRef: cpB1.refName },
+      ],
+    });
+    expect(r1.conflictsByThread["th-a"]).toHaveLength(0);
+
+    // Overwrite the SAME checkpoint ref names with conflicting edits to README.md
+    writeFileSync(join(wtA.worktreePath, "README.md"), "# Conflict from A\n", "utf8");
+    writeFileSync(join(wtB.worktreePath, "README.md"), "# Conflict from B\n", "utf8");
+    const cpA2 = await checkpoints.createCheckpoint({
+      repoId: "repo-cpref",
+      worktreePath: wtA.worktreePath,
+      threadId: "th-a",
+      turnId: "turn-same",
+    });
+    const cpB2 = await checkpoints.createCheckpoint({
+      repoId: "repo-cpref",
+      worktreePath: wtB.worktreePath,
+      threadId: "th-b",
+      turnId: "turn-same",
+    });
+    expect(cpA2.refName).toBe(cpA1.refName);
+    const r2 = await worktrees.detectAllWorktreeConflicts({
+      repoPath,
+      repoId: "repo-cpref",
+      baseCommit,
+      checkpoints: [
+        { threadId: "th-a", checkpointRef: cpA2.refName },
+        { threadId: "th-b", checkpointRef: cpB2.refName },
+      ],
+    });
+    expect(r2.conflictsByThread["th-a"]?.[0]?.conflictingFiles).toContain("README.md");
+
+    // Transient merge-tree exit 128 on a non-conflicting pair must NOT be cached
+    // Remove untracked README.md and edit distant lines of shared.txt so 3-way merge succeeds cleanly
+    unlinkSync(join(wtA.worktreePath, "README.md"));
+    unlinkSync(join(wtB.worktreePath, "README.md"));
+    const linesA = sharedBaseLines.split("\n");
+    linesA[0] = "line-1-from-A";
+    writeFileSync(join(wtA.worktreePath, "shared.txt"), `${linesA.join("\n")}\n`, "utf8");
+    const linesB = sharedBaseLines.split("\n");
+    linesB[linesB.length - 1] = "line-12-from-B";
+    writeFileSync(join(wtB.worktreePath, "shared.txt"), `${linesB.join("\n")}\n`, "utf8");
+    const cpA3 = await checkpoints.createCheckpoint({
+      repoId: "repo-cpref",
+      worktreePath: wtA.worktreePath,
+      threadId: "th-a",
+      turnId: "turn-clean",
+    });
+    const cpB3 = await checkpoints.createCheckpoint({
+      repoId: "repo-cpref",
+      worktreePath: wtB.worktreePath,
+      threadId: "th-b",
+      turnId: "turn-clean",
+    });
+    let injectedMergeTreeMode: "exit128" | "spawnFail" | "none" = "exit128";
+    const origRunGit = (
+      worktrees as unknown as {
+        runGit: (
+          cwd: string,
+          args: readonly string[],
+          allowNonZero?: boolean,
+        ) => Promise<{ stdout: string; stderr: string; exitCode: number; execFailed?: boolean }>;
+      }
+    ).runGit.bind(worktrees);
+    (
+      worktrees as unknown as {
+        runGit: (
+          cwd: string,
+          args: readonly string[],
+          allowNonZero?: boolean,
+          trimOutput?: boolean,
+          env?: NodeJS.ProcessEnv,
+          execOpts?: unknown,
+        ) => Promise<{ stdout: string; stderr: string; exitCode: number; execFailed?: boolean }>;
+      }
+    ).runGit = async (cwd, args, allowNonZero, trimOutput, env, execOpts) => {
+      if (args[0] === "merge-tree" && injectedMergeTreeMode !== "none") {
+        const mode = injectedMergeTreeMode;
+        injectedMergeTreeMode = "none";
+        if (mode === "exit128") {
+          return { stdout: "", stderr: "fatal: transient disk error", exitCode: 128 };
+        }
+        return { stdout: "", stderr: "", exitCode: 1, execFailed: true };
+      }
+      return (
+        origRunGit as (
+          cwd: string,
+          args: readonly string[],
+          allowNonZero?: boolean,
+          trimOutput?: boolean,
+          env?: NodeJS.ProcessEnv,
+          execOpts?: unknown,
+        ) => Promise<{ stdout: string; stderr: string; exitCode: number; execFailed?: boolean }>
+      )(cwd, args, allowNonZero, trimOutput, env, execOpts);
+    };
+    const rErr = await worktrees.detectAllWorktreeConflicts({
+      repoPath,
+      repoId: "repo-cpref",
+      baseCommit,
+      checkpoints: [
+        { threadId: "th-a", checkpointRef: cpA3.refName },
+        { threadId: "th-b", checkpointRef: cpB3.refName },
+      ],
+    });
+    expect(rErr.mergeTreeCalls).toBe(1);
+    // Simulated EAGAIN/spawn failure (exitCode: 1 with empty stdout / execFailed) must also NOT cache
+    injectedMergeTreeMode = "spawnFail";
+    const rSpawnErr = await worktrees.detectAllWorktreeConflicts({
+      repoPath,
+      repoId: "repo-cpref",
+      baseCommit,
+      checkpoints: [
+        { threadId: "th-a", checkpointRef: cpA3.refName },
+        { threadId: "th-b", checkpointRef: cpB3.refName },
+      ],
+    });
+    expect(rSpawnErr.mergeTreeCalls).toBe(1);
+    expect(rSpawnErr.conflictsByThread["th-a"]).toHaveLength(1);
+    const prevGlobalCfg = process.env["GIT_CONFIG_GLOBAL"];
+    const prevNoSys = process.env["GIT_CONFIG_NOSYSTEM"];
+    process.env["GIT_CONFIG_GLOBAL"] = "/dev/null";
+    process.env["GIT_CONFIG_NOSYSTEM"] = "1";
+    try {
+      // Next run retries merge-tree (neither error was cached!) and succeeds cleanly
+      const rRecovered = await worktrees.detectAllWorktreeConflicts({
+        repoPath,
+        repoId: "repo-cpref",
+        baseCommit,
+        checkpoints: [
+          { threadId: "th-a", checkpointRef: cpA3.refName },
+          { threadId: "th-b", checkpointRef: cpB3.refName },
+        ],
+      });
+      expect(rRecovered.mergeTreeCalls).toBe(1);
+      expect(rRecovered.conflictsByThread["th-a"]).toHaveLength(0);
+      // Subsequent run uses cached deterministic exit-0 result (0 merge-tree calls)
+      const rCached = await worktrees.detectAllWorktreeConflicts({
+        repoPath,
+        repoId: "repo-cpref",
+        baseCommit,
+        checkpoints: [
+          { threadId: "th-a", checkpointRef: cpA3.refName },
+          { threadId: "th-b", checkpointRef: cpB3.refName },
+        ],
+      });
+      expect(rCached.mergeTreeCalls).toBe(0);
+      // Global config with external core.attributesFile bypasses cross-call cache fail-closed
+      const extDir = makeTempDir("anyprojects-ext-gitcfg-");
+      const extAttrPath = join(extDir, "global.attributes");
+      const extCfgPath = join(extDir, "gitconfig");
+      writeFileSync(extAttrPath, "", "utf8");
+      writeFileSync(extCfgPath, `[core]\n\tattributesFile = ${extAttrPath}\n`, "utf8");
+      process.env["GIT_CONFIG_GLOBAL"] = extCfgPath;
+      const rExtFirst = await worktrees.detectAllWorktreeConflicts({
+        repoPath,
+        repoId: "repo-cpref",
+        baseCommit,
+        checkpoints: [
+          { threadId: "th-a", checkpointRef: cpA3.refName },
+          { threadId: "th-b", checkpointRef: cpB3.refName },
+        ],
+      });
+      expect(rExtFirst.mergeTreeCalls).toBe(1);
+      writeFileSync(extAttrPath, "shared.txt -merge\n", "utf8");
+      const rExtSecond = await worktrees.detectAllWorktreeConflicts({
+        repoPath,
+        repoId: "repo-cpref",
+        baseCommit,
+        checkpoints: [
+          { threadId: "th-a", checkpointRef: cpA3.refName },
+          { threadId: "th-b", checkpointRef: cpB3.refName },
+        ],
+      });
+      expect(rExtSecond.mergeTreeCalls).toBe(1);
+      expect(rExtSecond.conflictsByThread["th-a"]).toHaveLength(1);
+      process.env["GIT_CONFIG_GLOBAL"] = "/dev/null";
+      // Updating .git/info/attributes invalidates mergeTreeResultCache immediately
+      const infoDir = join(repoPath, ".git", "info");
+      mkdirSync(infoDir, { recursive: true });
+      writeFileSync(join(infoDir, "attributes"), "shared.txt -merge\n", "utf8");
+      const rAfterAttrChange = await worktrees.detectAllWorktreeConflicts({
+        repoPath,
+        repoId: "repo-cpref",
+        baseCommit,
+        checkpoints: [
+          { threadId: "th-a", checkpointRef: cpA3.refName },
+          { threadId: "th-b", checkpointRef: cpB3.refName },
+        ],
+      });
+      expect(rAfterAttrChange.mergeTreeCalls).toBe(1);
+      expect(rAfterAttrChange.conflictsByThread["th-a"]).toHaveLength(1);
+      // Working-tree .gitattributes changes also invalidate mergeTreeResultCache
+      unlinkSync(join(infoDir, "attributes"));
+      const rCleanAgain = await worktrees.detectAllWorktreeConflicts({
+        repoPath,
+        repoId: "repo-cpref",
+        baseCommit,
+        checkpoints: [
+          { threadId: "th-a", checkpointRef: cpA3.refName },
+          { threadId: "th-b", checkpointRef: cpB3.refName },
+        ],
+      });
+      expect(rCleanAgain.conflictsByThread["th-a"]).toHaveLength(0);
+      writeFileSync(join(repoPath, ".gitattributes"), "shared.txt -merge\n", "utf8");
+      const rWorktreeAttr = await worktrees.detectAllWorktreeConflicts({
+        repoPath,
+        repoId: "repo-cpref",
+        baseCommit,
+        checkpoints: [
+          { threadId: "th-a", checkpointRef: cpA3.refName },
+          { threadId: "th-b", checkpointRef: cpB3.refName },
+        ],
+      });
+      expect(rWorktreeAttr.mergeTreeCalls).toBe(1);
+      expect(rWorktreeAttr.conflictsByThread["th-a"]).toHaveLength(1);
+      unlinkSync(join(repoPath, ".gitattributes"));
+
+      // Rename/modify conflict: Worker A renames shared.txt -> moved.txt while Worker B edits shared.txt
+      writeFileSync(
+        join(wtA.worktreePath, "moved.txt"),
+        "line-1-A-renamed\nline-2\nline-3\nline-4\nline-5\n",
+      );
+      unlinkSync(join(wtA.worktreePath, "shared.txt"));
+      writeFileSync(
+        join(wtB.worktreePath, "shared.txt"),
+        "line-1-B-conflict\nline-2\nline-3\nline-4\nline-5\n",
+      );
+      const cpRenameA = await checkpoints.createCheckpoint({
+        repoId: "repo-cpref",
+        worktreePath: wtA.worktreePath,
+        threadId: "th-a",
+        turnId: "turn-rename",
+      });
+      const cpModifyB = await checkpoints.createCheckpoint({
+        repoId: "repo-cpref",
+        worktreePath: wtB.worktreePath,
+        threadId: "th-b",
+        turnId: "turn-modify",
+      });
+      const rRenameConflict = await worktrees.detectAllWorktreeConflicts({
+        repoPath,
+        repoId: "repo-cpref",
+        baseCommit,
+        checkpoints: [
+          { threadId: "th-a", checkpointRef: cpRenameA.refName },
+          { threadId: "th-b", checkpointRef: cpModifyB.refName },
+        ],
+      });
+      expect(rRenameConflict.mergeTreeCalls).toBe(1);
+      expect(rRenameConflict.conflictsByThread["th-a"]).toHaveLength(1);
+
+      // Non-ASCII subdir path under core.quotePath=true still invalidates subdir .gitattributes,
+      // and custom merge.<name>.driver config bypasses cross-call caching fail-closed.
+      runGitSync(["-C", repoPath, "config", "core.quotePath", "true"]);
+      mkdirSync(join(repoPath, "sub"), { recursive: true });
+      writeFileSync(join(repoPath, "sub", "日本語.txt"), "1\n2\n3\n4\n5\n", "utf8");
+      runGitSync(["-C", repoPath, "add", "sub/日本語.txt"]);
+      runGitSync(["-C", repoPath, "commit", "-m", "add non-ascii"]);
+      const nonAsciiBase = runGitSync(["-C", repoPath, "rev-parse", "HEAD"]).trim();
+      const wtJaA = await worktrees.createWorktree({
+        repoPath,
+        repoId: "repo-cpref",
+        worktreesRoot,
+        projectId: "proj-cpref",
+        threadId: "th-ja-a",
+        slug: "ja-a",
+        baseBranch: "main",
+        fromCommit: nonAsciiBase,
+      });
+      const wtJaB = await worktrees.createWorktree({
+        repoPath,
+        repoId: "repo-cpref",
+        worktreesRoot,
+        projectId: "proj-cpref",
+        threadId: "th-ja-b",
+        slug: "ja-b",
+        baseBranch: "main",
+        fromCommit: nonAsciiBase,
+      });
+      writeFileSync(join(wtJaA.worktreePath, "sub", "日本語.txt"), "1-A\n2\n3\n4\n5\n", "utf8");
+      writeFileSync(join(wtJaB.worktreePath, "sub", "日本語.txt"), "1\n2\n3\n4\n5-B\n", "utf8");
+      const cpJaA = await checkpoints.createCheckpoint({
+        repoId: "repo-cpref",
+        worktreePath: wtJaA.worktreePath,
+        threadId: "th-ja-a",
+        turnId: "t1",
+      });
+      const cpJaB = await checkpoints.createCheckpoint({
+        repoId: "repo-cpref",
+        worktreePath: wtJaB.worktreePath,
+        threadId: "th-ja-b",
+        turnId: "t1",
+      });
+      const rJa1 = await worktrees.detectAllWorktreeConflicts({
+        repoPath,
+        repoId: "repo-cpref",
+        baseCommit: nonAsciiBase,
+        checkpoints: [
+          { threadId: "th-ja-a", checkpointRef: cpJaA.refName },
+          { threadId: "th-ja-b", checkpointRef: cpJaB.refName },
+        ],
+      });
+      expect(rJa1.mergeTreeCalls).toBe(1);
+      expect(rJa1.conflictsByThread["th-ja-a"]).toHaveLength(0);
+      writeFileSync(join(repoPath, "sub", ".gitattributes"), "日本語.txt -merge\n", "utf8");
+      const rJa2 = await worktrees.detectAllWorktreeConflicts({
+        repoPath,
+        repoId: "repo-cpref",
+        baseCommit: nonAsciiBase,
+        checkpoints: [
+          { threadId: "th-ja-a", checkpointRef: cpJaA.refName },
+          { threadId: "th-ja-b", checkpointRef: cpJaB.refName },
+        ],
+      });
+      expect(rJa2.mergeTreeCalls).toBe(1);
+      expect(rJa2.conflictsByThread["th-ja-a"]).toHaveLength(1);
+      expect(rJa2.conflictsByThread["th-ja-a"]?.[0]?.conflictingFiles).toEqual(["sub/日本語.txt"]);
+      unlinkSync(join(repoPath, "sub", ".gitattributes"));
+
+      // Rename-destination `.gitattributes` (outside intersectingFiles) also invalidates mergeTreeResultCache
+      mkdirSync(join(wtJaA.worktreePath, "dest"), { recursive: true });
+      writeFileSync(join(wtJaA.worktreePath, "dest", "日本語.txt"), "1-A\n2\n3\n4\n5\n", "utf8");
+      unlinkSync(join(wtJaA.worktreePath, "sub", "日本語.txt"));
+      const cpJaARename = await checkpoints.createCheckpoint({
+        repoId: "repo-cpref",
+        worktreePath: wtJaA.worktreePath,
+        threadId: "th-ja-a",
+        turnId: "t2",
+      });
+      const rRen1 = await worktrees.detectAllWorktreeConflicts({
+        repoPath,
+        repoId: "repo-cpref",
+        baseCommit: nonAsciiBase,
+        checkpoints: [
+          { threadId: "th-ja-a", checkpointRef: cpJaARename.refName },
+          { threadId: "th-ja-b", checkpointRef: cpJaB.refName },
+        ],
+      });
+      expect(rRen1.mergeTreeCalls).toBe(1);
+      expect(rRen1.conflictsByThread["th-ja-a"]).toHaveLength(0);
+      const rRenCached = await worktrees.detectAllWorktreeConflicts({
+        repoPath,
+        repoId: "repo-cpref",
+        baseCommit: nonAsciiBase,
+        checkpoints: [
+          { threadId: "th-ja-a", checkpointRef: cpJaARename.refName },
+          { threadId: "th-ja-b", checkpointRef: cpJaB.refName },
+        ],
+      });
+      expect(rRenCached.mergeTreeCalls).toBe(0);
+      mkdirSync(join(repoPath, "dest"), { recursive: true });
+      writeFileSync(join(repoPath, "dest", ".gitattributes"), "日本語.txt -merge\n", "utf8");
+      const rRen2 = await worktrees.detectAllWorktreeConflicts({
+        repoPath,
+        repoId: "repo-cpref",
+        baseCommit: nonAsciiBase,
+        checkpoints: [
+          { threadId: "th-ja-a", checkpointRef: cpJaARename.refName },
+          { threadId: "th-ja-b", checkpointRef: cpJaB.refName },
+        ],
+      });
+      expect(rRen2.mergeTreeCalls).toBe(1);
+      expect(rRen2.conflictsByThread["th-ja-a"]).toHaveLength(1);
+      expect(rRen2.conflictsByThread["th-ja-a"]?.[0]?.conflictingFiles).toEqual([
+        "dest/日本語.txt",
+      ]);
+      // Attribute & config stamps in mergeTreeResultCache keys are fixed-length SHA-256 digests
+      const cacheKeys = Array.from(
+        (
+          worktrees as unknown as {
+            mergeTreeResultCache: Map<string, readonly string[] | null>;
+          }
+        ).mergeTreeResultCache.keys(),
+      );
+      expect(cacheKeys.length).toBeGreaterThan(0);
+      for (const k of cacheKeys) {
+        expect(k.length).toBeLessThan(repoPath.length + 260);
+      }
+      // Toggling GIT_ATTR_NOSYSTEM invalidates mergeTreeResultCache because system gitattributes change
+      const prevNoSysAttr = process.env["GIT_ATTR_NOSYSTEM"];
+      try {
+        process.env["GIT_ATTR_NOSYSTEM"] = "1";
+        const rNoSysAttr = await worktrees.detectAllWorktreeConflicts({
+          repoPath,
+          repoId: "repo-cpref",
+          baseCommit: nonAsciiBase,
+          checkpoints: [
+            { threadId: "th-ja-a", checkpointRef: cpJaARename.refName },
+            { threadId: "th-ja-b", checkpointRef: cpJaB.refName },
+          ],
+        });
+        expect(rNoSysAttr.mergeTreeCalls).toBe(1);
+      } finally {
+        if (prevNoSysAttr === undefined) {
+          delete process.env["GIT_ATTR_NOSYSTEM"];
+        } else {
+          process.env["GIT_ATTR_NOSYSTEM"] = prevNoSysAttr;
+        }
+      }
+      unlinkSync(join(repoPath, "dest", ".gitattributes"));
+
+      // Custom merge driver config bypasses mergeTreeResultCache fail-closed
+      runGitSync(["-C", repoPath, "config", "merge.mycustom.driver", "true"]);
+      const rDrv1 = await worktrees.detectAllWorktreeConflicts({
+        repoPath,
+        repoId: "repo-cpref",
+        baseCommit: nonAsciiBase,
+        checkpoints: [
+          { threadId: "th-ja-a", checkpointRef: cpJaA.refName },
+          { threadId: "th-ja-b", checkpointRef: cpJaB.refName },
+        ],
+      });
+      const rDrv2 = await worktrees.detectAllWorktreeConflicts({
+        repoPath,
+        repoId: "repo-cpref",
+        baseCommit: nonAsciiBase,
+        checkpoints: [
+          { threadId: "th-ja-a", checkpointRef: cpJaA.refName },
+          { threadId: "th-ja-b", checkpointRef: cpJaB.refName },
+        ],
+      });
+      expect(rDrv1.mergeTreeCalls).toBe(1);
+      expect(rDrv2.mergeTreeCalls).toBe(1);
+
+      // Racy-git check: same-second, same-size edit on a committed file must appear in extractDiff & adoptWorktreeBranch
+      const racyWt = await worktrees.createWorktree({
+        repoPath,
+        repoId: "repo-cpref",
+        worktreesRoot,
+        projectId: "proj-cpref",
+        threadId: "th-racy",
+        slug: "racy",
+        baseBranch: "main",
+        fromCommit: nonAsciiBase,
+      });
+      const verPath = join(racyWt.worktreePath, "version.txt");
+      writeFileSync(verPath, "1.2.3\n", "utf8");
+      runGitSync(["-C", racyWt.worktreePath, "add", "version.txt"]);
+      runGitSync(["-C", racyWt.worktreePath, "commit", "-m", "v1.2.3"]);
+      const wtIndexPath = runGitSync([
+        "-C",
+        racyWt.worktreePath,
+        "rev-parse",
+        "--git-path",
+        "index",
+      ]).trim();
+      const absWtIndexPath = wtIndexPath.startsWith("/")
+        ? wtIndexPath
+        : join(racyWt.worktreePath, wtIndexPath);
+      // Overwrite with exact same byte size ("1.2.3\n" -> "1.2.4\n") and align file + index mtime to the same past second
+      writeFileSync(verPath, "1.2.4\n", "utf8");
+      const racySec = Math.floor(Date.now() / 1000) - 5;
+      utimesSync(verPath, racySec, racySec);
+      utimesSync(absWtIndexPath, racySec, racySec);
+
+      const racyDiff = await worktrees.extractDiff({
+        repoPath,
+        repoId: "repo-cpref",
+        worktreePath: racyWt.worktreePath,
+        baseCommit: nonAsciiBase,
+        headRef: racyWt.branchName,
+      });
+      const verDiff = racyDiff.files.find((f) => f.path === "version.txt");
+      expect(verDiff?.patch).toContain("+1.2.4");
+
+      await worktrees.adoptWorktreeBranch({
+        repoPath,
+        repoId: "repo-cpref",
+        baseBranch: "main",
+        winnerBranch: racyWt.branchName,
+        worktreePath: racyWt.worktreePath,
+      });
+      expect(readFileSync(join(repoPath, "version.txt"), "utf8")).toBe("1.2.4\n");
+
+      // gc.auto cache invalidates on external config modification AND on repo recreation at the same path
+      const gcRepo = makeTempDir("anyprojects-gc-recreate-");
+      const gcWtRoot = makeTempDir("anyprojects-gc-wt-");
+      const initGcRepo = () => {
+        runGitSync(["init", "-b", "main", gcRepo]);
+        runGitSync(["-C", gcRepo, "config", "user.name", "Test"]);
+        runGitSync(["-C", gcRepo, "config", "user.email", "test@example.com"]);
+        writeFileSync(join(gcRepo, "a.txt"), "init\n", "utf8");
+        runGitSync(["-C", gcRepo, "add", "a.txt"]);
+        runGitSync(["-C", gcRepo, "commit", "-m", "init"]);
+      };
+      initGcRepo();
+      await worktrees.createWorktree({
+        repoPath: gcRepo,
+        repoId: "repo-gc-recreate",
+        worktreesRoot: gcWtRoot,
+        projectId: "proj-gc",
+        threadId: "th-gc-1",
+        slug: "gc-1",
+        baseBranch: "main",
+      });
+      expect(runGitSync(["-C", gcRepo, "config", "--get", "gc.auto"]).trim()).toBe("0");
+
+      runGitSync(["-C", gcRepo, "config", "gc.auto", "1"]);
+      await worktrees.createWorktree({
+        repoPath: gcRepo,
+        repoId: "repo-gc-recreate",
+        worktreesRoot: gcWtRoot,
+        projectId: "proj-gc",
+        threadId: "th-gc-2",
+        slug: "gc-2",
+        baseBranch: "main",
+      });
+      expect(runGitSync(["-C", gcRepo, "config", "--get", "gc.auto"]).trim()).toBe("0");
+
+      rmSync(gcRepo, { recursive: true, force: true });
+      mkdirSync(gcRepo, { recursive: true });
+      initGcRepo();
+      await worktrees.createWorktree({
+        repoPath: gcRepo,
+        repoId: "repo-gc-recreate",
+        worktreesRoot: gcWtRoot,
+        projectId: "proj-gc",
+        threadId: "th-gc-3",
+        slug: "gc-3",
+        baseBranch: "main",
+      });
+      expect(runGitSync(["-C", gcRepo, "config", "--get", "gc.auto"]).trim()).toBe("0");
+    } finally {
+      if (prevGlobalCfg === undefined) {
+        delete process.env["GIT_CONFIG_GLOBAL"];
+      } else {
+        process.env["GIT_CONFIG_GLOBAL"] = prevGlobalCfg;
+      }
+      if (prevNoSys === undefined) {
+        delete process.env["GIT_CONFIG_NOSYSTEM"];
+      } else {
+        process.env["GIT_CONFIG_NOSYSTEM"] = prevNoSys;
+      }
+    }
+  });
+
+  it("handles reftable detached worktrees in inspectAndRevertDirtyWorktree and falls back to chunked ls-files on full-scan failure", async () => {
+    // 1. Reftable detached worktree verification (HEAD is a `ref: refs/heads/.invalid` stub)
+    const reftableRepo = makeTempDir("anyprojects-reftable-repo-");
+    let reftableSupported = true;
+    try {
+      runGitSync(["init", "--ref-format=reftable", "-b", "main", reftableRepo]);
+    } catch {
+      reftableSupported = false;
+    }
+    if (reftableSupported) {
+      runGitSync(["-C", reftableRepo, "config", "user.name", "Test"]);
+      runGitSync(["-C", reftableRepo, "config", "user.email", "test@example.com"]);
+      writeFileSync(join(reftableRepo, "a.txt"), "hello\n", "utf8");
+      runGitSync(["-C", reftableRepo, "add", "a.txt"]);
+      runGitSync(["-C", reftableRepo, "commit", "-m", "init"]);
+
+      const wtDir = join(makeTempDir("anyprojects-reftable-wt-"), "detached");
+      runGitSync(["-C", reftableRepo, "worktree", "add", "--detach", wtDir, "HEAD"]);
+      writeFileSync(join(wtDir, "a.txt"), "dirty\n", "utf8");
+
+      const worktrees = new GitWorktreeService();
+      const reverted = await worktrees.inspectAndRevertDirtyWorktree(wtDir);
+      expect(reverted.dirty).toBe(true);
+      expect(reverted.reverted).toBe(true);
+      expect(readFileSync(join(wtDir, "a.txt"), "utf8")).toBe("hello\n");
+
+      // Non-detached reftable branch worktree must still be refused
+      const branchWtDir = join(makeTempDir("anyprojects-reftable-branch-wt-"), "branch");
+      runGitSync(["-C", reftableRepo, "worktree", "add", "-b", "feat-rt", branchWtDir, "HEAD"]);
+      await expect(worktrees.inspectAndRevertDirtyWorktree(branchWtDir)).rejects.toThrow(
+        /Refusing to revert non-detached/,
+      );
+
+      // Even if `symbolic-ref` fails with execFailed: true (spawn failure -> exitCode: 1),
+      // inspectAndRevertDirtyWorktree MUST fail closed and never delete uncommitted files!
+      writeFileSync(join(branchWtDir, "a.txt"), "keep-me-dirty\n", "utf8");
+      const origSymRunGit = (
+        worktrees as unknown as {
+          runGit: (
+            cwd: string,
+            args: readonly string[],
+            allowNonZero?: boolean,
+            trimOutput?: boolean,
+          ) => Promise<{ stdout: string; stderr: string; exitCode: number; execFailed?: boolean }>;
+        }
+      ).runGit.bind(worktrees);
+      (
+        worktrees as unknown as {
+          runGit: (
+            cwd: string,
+            args: readonly string[],
+            allowNonZero?: boolean,
+            trimOutput?: boolean,
+          ) => Promise<{ stdout: string; stderr: string; exitCode: number; execFailed?: boolean }>;
+        }
+      ).runGit = async (cwd, args, allowNonZero, trimOutput) => {
+        if (args[0] === "symbolic-ref") {
+          return { stdout: "", stderr: "spawn EAGAIN", exitCode: 1, execFailed: true };
+        }
+        return origSymRunGit(cwd, args, allowNonZero, trimOutput);
+      };
+      try {
+        await expect(worktrees.inspectAndRevertDirtyWorktree(branchWtDir)).rejects.toThrow(
+          /Refusing to revert non-detached/,
+        );
+        expect(readFileSync(join(branchWtDir, "a.txt"), "utf8")).toBe("keep-me-dirty\n");
+      } finally {
+        (worktrees as unknown as { runGit: typeof origSymRunGit }).runGit = origSymRunGit;
+      }
+    }
+
+    // Legacy symlink HEAD pointing to refs/heads/<branch> (whose contents are a raw 40-char SHA)
+    // MUST NOT be misclassified as detached HEAD by the zero-spawn fast path!
+    const { repoPath: symRepo } = createTempRepo();
+    const symWtDir = join(makeTempDir("anyprojects-symlink-head-wt-"), "wt");
+    runGitSync(["-C", symRepo, "worktree", "add", "-b", "feat-sym", symWtDir, "HEAD"]);
+    const symGitDir = runGitSync(["-C", symWtDir, "rev-parse", "--git-dir"]).trim();
+    const symHeadPath = join(symGitDir, "HEAD");
+    unlinkSync(symHeadPath);
+    symlinkSync("../../refs/heads/feat-sym", symHeadPath);
+    writeFileSync(join(symWtDir, "README.md"), "keep-symlink-head-edit\n", "utf8");
+    writeFileSync(join(symWtDir, "untracked.txt"), "keep-untracked\n", "utf8");
+    const symWorktrees = new GitWorktreeService();
+    await expect(symWorktrees.inspectAndRevertDirtyWorktree(symWtDir)).rejects.toThrow(
+      /Refusing to revert non-detached/,
+    );
+    expect(readFileSync(join(symWtDir, "README.md"), "utf8")).toBe("keep-symlink-head-edit\n");
+    expect(readFileSync(join(symWtDir, "untracked.txt"), "utf8")).toBe("keep-untracked\n");
+
+    // Staged modifications to tracked files AND staged newly created files in a detached
+    // coordinator-ro worktree MUST both be reverted (`git reset --hard HEAD && git clean -fd`),
+    // and failed reverts (e.g. non-zero reset) MUST report reverted: false!
+    const detachedWtDir = join(makeTempDir("anyprojects-staged-revert-wt-"), "wt");
+    runGitSync(["-C", symRepo, "worktree", "add", "--detach", detachedWtDir, "HEAD"]);
+    const originalShared = readFileSync(join(detachedWtDir, "shared.txt"), "utf8");
+    writeFileSync(join(detachedWtDir, "shared.txt"), "staged-tamper\n", "utf8");
+    writeFileSync(join(detachedWtDir, "staged-new.txt"), "staged-new-file\n", "utf8");
+    writeFileSync(join(detachedWtDir, "untracked-new.txt"), "untracked-file\n", "utf8");
+    runGitSync(["-C", detachedWtDir, "add", "shared.txt", "staged-new.txt"]);
+    const stagedRevert = await symWorktrees.inspectAndRevertDirtyWorktree(detachedWtDir);
+    expect(stagedRevert.dirty).toBe(true);
+    expect(stagedRevert.reverted).toBe(true);
+    expect(readFileSync(join(detachedWtDir, "shared.txt"), "utf8")).toBe(originalShared);
+    expect(existsSync(join(detachedWtDir, "staged-new.txt"))).toBe(false);
+    expect(existsSync(join(detachedWtDir, "untracked-new.txt"))).toBe(false);
+    expect(runGitSync(["-C", detachedWtDir, "status", "--porcelain"]).trim()).toBe("");
+
+    // When git reset fails (e.g. index.lock contention), inspectAndRevertDirtyWorktree reports reverted: false
+    writeFileSync(join(detachedWtDir, "shared.txt"), "locked-edit\n", "utf8");
+    const origResetRunGit = (
+      symWorktrees as unknown as {
+        runGit: (
+          cwd: string,
+          args: readonly string[],
+          allowNonZero?: boolean,
+          trimOutput?: boolean,
+        ) => Promise<{ stdout: string; stderr: string; exitCode: number; execFailed?: boolean }>;
+      }
+    ).runGit.bind(symWorktrees);
+    (
+      symWorktrees as unknown as {
+        runGit: (
+          cwd: string,
+          args: readonly string[],
+          allowNonZero?: boolean,
+          trimOutput?: boolean,
+        ) => Promise<{ stdout: string; stderr: string; exitCode: number; execFailed?: boolean }>;
+      }
+    ).runGit = async (cwd, args, allowNonZero, trimOutput) => {
+      if (args[0] === "reset") {
+        return { stdout: "", stderr: "Unable to create index.lock", exitCode: 128 };
+      }
+      return origResetRunGit(cwd, args, allowNonZero, trimOutput);
+    };
+    try {
+      const failedRevert = await symWorktrees.inspectAndRevertDirtyWorktree(detachedWtDir);
+      expect(failedRevert.dirty).toBe(true);
+      expect(failedRevert.reverted).toBe(false);
+    } finally {
+      (symWorktrees as unknown as { runGit: typeof origResetRunGit }).runGit = origResetRunGit;
+    }
+
+    // inspectAndRevertDirtyWorktree serializes on the physical repo Semaphore(1) alongside other git ops
+    const sharedPool = new RepoSemaphorePool();
+    const serializedWorktrees = new GitWorktreeService({ semaphores: sharedPool });
+    const repoLockKey = runGitSync([
+      "-C",
+      symRepo,
+      "rev-parse",
+      "--path-format=absolute",
+      "--git-common-dir",
+    ]).trim();
+    const order: string[] = [];
+    let releaseRepoLock!: () => void;
+    const holdLock = sharedPool.runExclusive(repoLockKey, async () => {
+      order.push("lock-acquired");
+      await new Promise<void>((resolve) => {
+        releaseRepoLock = resolve;
+      });
+      order.push("lock-released");
+    });
+    const waitRevert = serializedWorktrees
+      .inspectAndRevertDirtyWorktree(detachedWtDir)
+      .then((r) => {
+        order.push("revert-finished");
+        return r;
+      });
+    await new Promise((r) => setTimeout(r, 25));
+    expect(order).toEqual(["lock-acquired"]);
+    releaseRepoLock();
+    await holdLock;
+    const serializedRes = await waitRevert;
+    expect(serializedRes.reverted).toBe(true);
+    expect(order).toEqual(["lock-acquired", "lock-released", "revert-finished"]);
+
+    // 2. filterUnchangedStagedSetupArtifactPaths falls back to chunked ls-files when full scan fails
+    const oid = "a".repeat(40);
+    const records = Array.from({ length: 1_500 }, (_, idx) => ({
+      path: `packages/very-long-setup-artifact-directory-name-${String(idx).padStart(4, "0")}/artifact-file-${idx}.js`,
+      mode: "100644",
+      gitOid: oid,
+    }));
+    const calls: string[][] = [];
+    const unchanged = await filterUnchangedStagedSetupArtifactPaths(
+      "/tmp/fake-wt",
+      records,
+      async (args) => {
+        calls.push([...args]);
+        if (args[0] === "ls-files") {
+          throw new Error("stdout maxBuffer length exceeded");
+        }
+        const sepIdx = args.indexOf("--");
+        const chunkPaths = sepIdx >= 0 ? args.slice(sepIdx + 1) : [];
+        const stdout = chunkPaths.map((p) => `100644 ${oid} 0\t${p}`).join("\0");
+        return { stdout: `${stdout}\0`, stderr: "", exitCode: 0 };
+      },
+      undefined,
+      null,
+      { preferSingleFullIndexScan: true },
+    );
+    expect(calls[0]).toEqual(["ls-files", "-s", "-z"]);
+    expect(calls.length).toBeGreaterThan(2);
+    expect(unchanged).toHaveLength(records.length);
+  });
 });

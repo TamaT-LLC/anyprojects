@@ -13,17 +13,7 @@ import {
   type TaskStatus,
   type Turn,
 } from "@anyprojects/contracts";
-import {
-  batch,
-  createEffect,
-  createMemo,
-  createSignal,
-  lazy,
-  on,
-  onCleanup,
-  Show,
-  Suspense,
-} from "solid-js";
+import { batch, createEffect, createMemo, createSignal, lazy, on, onCleanup, Show } from "solid-js";
 import { ulid } from "ulid";
 import { type ArenaAdoptionStrategy, matchesArenaDraft } from "./arena-review.js";
 import {
@@ -43,6 +33,7 @@ import {
   type PullRequestDraftState,
   shouldClearPrDraftOnAck,
 } from "./components/diff-draft.js";
+import { LazyPanelBoundary } from "./components/LazyBoundary.js";
 import {
   type CreateWorkerThreadInput,
   computePendingPermissionCountsForLoadedProject,
@@ -84,6 +75,7 @@ import {
   getMobileBridge,
   type MobileDeepLinkEvent,
   type MobileHostSummary,
+  type MobilePlatformBridge,
   type MobilePushSettings,
   triggerMobileHaptic,
 } from "./mobile-bridge.js";
@@ -179,6 +171,27 @@ export function resolveComposerBlockedReason(input: {
     return DRAINING_COMPOSER_BLOCKED_REASON;
   }
   return null;
+}
+
+export function resolvePendingAuthGate(
+  authState: RemoteAuthState,
+  isMobile: boolean,
+): Exclude<RemoteAuthState, "ok"> | null {
+  if (isMobile) {
+    // Mobile uses E2EE QR pairing via MobileHostsSheet, never web `apd_` pairing tokens.
+    return null;
+  }
+  return authState === "ok" ? null : authState;
+}
+
+export function shouldAutoConnectMobileWs(
+  mobileBridge: MobilePlatformBridge | null,
+  initialBridgeWsUrl: string | undefined,
+): boolean {
+  if (mobileBridge === null) {
+    return true;
+  }
+  return initialBridgeWsUrl !== undefined || typeof mobileBridge.getActiveWsUrl !== "function";
 }
 
 export function resolveMobileNavTab(input: {
@@ -697,18 +710,25 @@ export function App() {
   let appliedScopeLanding = false;
   let pendingHostWsReset = false;
   let disconnectedForMissingUrl = false;
+  let switchedEndpointInCurrentTick = false;
+  let lastSwitchedSnapshotSeq: number | null = null;
 
   const initialBridgeWsUrl = (() => {
     const raw = mobileBridge?.getActiveWsUrl?.();
     return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : undefined;
   })();
+  const shouldAutoConnectWs = shouldAutoConnectMobileWs(mobileBridge, initialBridgeWsUrl);
+  if (!shouldAutoConnectWs) {
+    pendingHostWsReset = true;
+    disconnectedForMissingUrl = true;
+  }
 
   wsClient = createWorkspaceWsClient({
     store,
     ...(initialBridgeWsUrl ? { url: initialBridgeWsUrl } : {}),
     ...(mobileBridge?.createSocket ? { createSocket: mobileBridge.createSocket } : {}),
     initialProjectId: initialScope,
-    autoConnect: true,
+    autoConnect: shouldAutoConnectWs,
   });
 
   if (mobileBridge) {
@@ -819,10 +839,11 @@ export function App() {
       if (wsClient) {
         if (snapshot.activeWsUrl) {
           if (
-            hostChanged ||
-            pendingHostWsReset ||
-            disconnectedForMissingUrl ||
-            snapshot.activeWsUrl !== wsClient.wsUrl
+            !(snapshot.biometricLocked === true && !hostChanged) &&
+            (hostChanged ||
+              pendingHostWsReset ||
+              disconnectedForMissingUrl ||
+              snapshot.activeWsUrl !== wsClient.wsUrl)
           ) {
             const resetSubscription = hostChanged || pendingHostWsReset;
             pendingHostWsReset = false;
@@ -830,6 +851,11 @@ export function App() {
             wsClient.switchEndpoint({
               url: snapshot.activeWsUrl,
               resetSubscription,
+            });
+            lastSwitchedSnapshotSeq = snapshot.snapshotSeq ?? null;
+            switchedEndpointInCurrentTick = true;
+            queueMicrotask(() => {
+              switchedEndpointInCurrentTick = false;
             });
           }
         } else if (
@@ -884,7 +910,7 @@ export function App() {
   // never wedges the UI; keep drafts intact so the user can decide whether to resend.
   createEffect(() => {
     const status = wsClient?.status();
-    if (status === "disconnected" || status === "reconnecting") {
+    if (status === "disconnected" || status === "reconnecting" || status === "connecting") {
       for (const [cmdId, settlement] of pendingDraftSettlements.entries()) {
         if (settlement.kind === "repository") {
           settlement.settle("Connection lost. Check repositories after reconnecting.");
@@ -1189,15 +1215,18 @@ export function App() {
   });
 
   // Persist active UI location and unsaved drafts across same-tab reloads.
-  // Coalesce bursty typing/tab updates onto one rAF while flushing synchronously on unload/hide.
+  // Debounce bursty typing/tab updates (300ms via AbortSignal.timeout) while flushing synchronously on unload/hide.
   let pendingPersistState: PersistedUiSessionState | null = null;
   let lastSavedPersistState: PersistedUiSessionState | null = null;
-  let persistRafId: number | null = null;
-  const flushPersistedUiSession = () => {
-    if (persistRafId !== null && typeof cancelAnimationFrame === "function") {
-      cancelAnimationFrame(persistRafId);
-      persistRafId = null;
+  let persistDebounceController: AbortController | null = null;
+  const cancelPendingPersistTimer = () => {
+    if (persistDebounceController !== null) {
+      persistDebounceController.abort();
+      persistDebounceController = null;
     }
+  };
+  const flushPersistedUiSession = () => {
+    cancelPendingPersistTimer();
     if (pendingPersistState !== null) {
       const toSave = pendingPersistState;
       pendingPersistState = null;
@@ -1255,7 +1284,7 @@ export function App() {
       modelDraftsByKey: modelDraftsByKey(),
       appliedConfigByKey: appliedConfigByKey(),
     };
-    if (typeof requestAnimationFrame !== "function") {
+    if (typeof requestAnimationFrame !== "function" || typeof AbortSignal.timeout !== "function") {
       if (!arePersistedUiSnapshotsEqual(lastSavedPersistState, snapshot)) {
         lastSavedPersistState = snapshot;
         savePersistedUiSession(snapshot);
@@ -1263,12 +1292,19 @@ export function App() {
       return;
     }
     pendingPersistState = snapshot;
-    if (persistRafId === null) {
-      persistRafId = requestAnimationFrame(() => {
-        persistRafId = null;
-        flushPersistedUiSession();
-      });
-    }
+    cancelPendingPersistTimer();
+    const controller = new AbortController();
+    persistDebounceController = controller;
+    AbortSignal.timeout(300).addEventListener(
+      "abort",
+      () => {
+        if (persistDebounceController === controller) {
+          persistDebounceController = null;
+          flushPersistedUiSession();
+        }
+      },
+      { once: true, signal: controller.signal },
+    );
   });
 
   // One path drives both user selection and same-tab restoration. The socket
@@ -1467,21 +1503,8 @@ export function App() {
     if (!tid) {
       return undefined;
     }
-    const turns = store.state.turns;
-    const keys = Object.keys(turns);
-    let latest: Turn | undefined;
-    for (let i = 0; i < keys.length; i += 1) {
-      const key = keys[i];
-      if (!key) continue;
-      const turn = turns[key];
-      if (!turn || turn.threadId !== tid) {
-        continue;
-      }
-      if (!latest || turn.startedAt > latest.startedAt) {
-        latest = turn;
-      }
-    }
-    return latest;
+    const latestId = store.state.latestTurnIdByThread[tid];
+    return latestId ? store.state.turns[latestId] : undefined;
   });
 
   const pendingMessageIds = createMemo(
@@ -1535,10 +1558,9 @@ export function App() {
 
   // --- Phase 5: remote auth / supervisor scope / subscriptions / daemon drain ---
   const authState = (): RemoteAuthState => wsClient?.authState() ?? "ok";
-  const pendingAuthGate = createMemo((): Exclude<RemoteAuthState, "ok"> | null => {
-    const current = authState();
-    return current === "ok" ? null : current;
-  });
+  const pendingAuthGate = createMemo((): Exclude<RemoteAuthState, "ok"> | null =>
+    resolvePendingAuthGate(authState(), mobileBridge !== null),
+  );
   const authContext = () => store.state.authContext;
   const connectionModeLabel = createMemo(() => formatConnectionModeLabel(authContext()));
   const isRemoteSupervisor = createMemo(() => isRemoteSupervisorContext(authContext()));
@@ -1734,9 +1756,19 @@ export function App() {
     };
 
     const unsubDeepLink = mobileBridge.onDeepLink(applyDeepLink);
-    const unsubReconnect = mobileBridge.onReconnectRequested?.(() => {
-      if (!disconnectedForMissingUrl) {
+    const unsubReconnect = mobileBridge.onReconnectRequested?.((sourceSnapshotSeq) => {
+      if (
+        !disconnectedForMissingUrl &&
+        !switchedEndpointInCurrentTick &&
+        (sourceSnapshotSeq === undefined || sourceSnapshotSeq !== lastSwitchedSnapshotSeq)
+      ) {
         wsClient?.reconnectNow();
+      }
+    });
+
+    createEffect(() => {
+      if (authState() !== "ok") {
+        setMobileHostsOpen(true);
       }
     });
 
@@ -2442,7 +2474,13 @@ export function App() {
         </Show>
         <Show when={moveSource()} keyed>
           {(source) => (
-            <Suspense>
+            <LazyPanelBoundary
+              modal
+              title="Couldn't load Move Chat dialog."
+              onDismiss={() => {
+                if (!movingChat()) setMoveSource(undefined);
+              }}
+            >
               <MoveChatDialog
                 source={source}
                 projects={projectsList()}
@@ -2454,7 +2492,7 @@ export function App() {
                 }}
                 onMove={(dest) => moveChat(source, dest)}
               />
-            </Suspense>
+            </LazyPanelBoundary>
           )}
         </Show>
         <LeftSidebar
@@ -2642,7 +2680,10 @@ export function App() {
             }
           >
             {(arena) => (
-              <Suspense>
+              <LazyPanelBoundary
+                label="Loading comparison view…"
+                title="Couldn't load comparison view."
+              >
                 <ArenaSplitView
                   repositories={repositories()}
                   arena={arena()}
@@ -2658,6 +2699,7 @@ export function App() {
                   isConnected={isConnected()}
                   canManage={store.isCommandAllowed("AdoptArenaWinner")}
                   items={store.state.items}
+                  timeline={store.state.timeline}
                   canPreview={wsClient?.canPreview() ?? false}
                   observePreviews={(id, receive) =>
                     wsClient?.observePreviews(id, receive) ?? (() => {})
@@ -2672,7 +2714,7 @@ export function App() {
                   onDiscardArena={handleDiscardArena}
                   onDismissError={() => store.clearError()}
                 />
-              </Suspense>
+              </LazyPanelBoundary>
             )}
           </Show>
         </main>
@@ -2799,7 +2841,11 @@ export function App() {
       />
 
       <Show when={mobileBridge !== null && mobileHostsOpen()}>
-        <Suspense>
+        <LazyPanelBoundary
+          modal
+          title="Couldn't load Hosts sheet."
+          onDismiss={() => setMobileHostsOpen(false)}
+        >
           <MobileHostsSheet
             open={mobileHostsOpen()}
             hosts={mobileHosts()}
@@ -2828,22 +2874,28 @@ export function App() {
               triggerMobileHaptic("light");
               Promise.resolve(
                 mobileBridge?.updateHostSettings(hostId, { biometricsEnabled: enabled }),
-              ).catch(() => {});
+              ).catch((err: unknown) => {
+                setMobileScanError(
+                  err instanceof Error && err.message
+                    ? err.message
+                    : "Biometric verification required. Remove and re-pair this host if biometrics are unavailable.",
+                );
+              });
             }}
             onUpdatePushSettings={handleMobileUpdatePushSettings}
           />
-        </Suspense>
+        </LazyPanelBoundary>
       </Show>
 
       <Show when={pendingAuthGate()}>
         {(state) => (
-          <Suspense>
+          <LazyPanelBoundary modal title="Couldn't load pairing screen.">
             <RemotePairingGate
               authState={state()}
               hadToken={wsClient?.hasPairingToken() ?? false}
               onSubmitToken={(token) => wsClient?.authenticateWithPairingToken(token)}
             />
-          </Suspense>
+          </LazyPanelBoundary>
         )}
       </Show>
     </div>

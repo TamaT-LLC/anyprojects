@@ -1,1 +1,3 @@
 @import "../../web/src/styles.css";
+@source "./";
+@source "../index.html";

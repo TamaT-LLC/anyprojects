@@ -45,7 +45,7 @@ export interface ShikiWorkerResponse {
   readonly error?: string;
 }
 
-const HUNK_HEADER_RE = /^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/;
+const HUNK_HEADER_RE = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/;
 
 const EXTENSION_TO_LANG: Readonly<Record<string, SupportedShikiLang>> = {
   ts: "typescript",
@@ -141,6 +141,8 @@ export function parseUnifiedPatch(patch: string): readonly ParsedDiffLine[] {
   let inHunk = false;
   let oldLine = 0;
   let newLine = 0;
+  let oldRemaining = 0;
+  let newRemaining = 0;
   let pos = 0;
 
   while (pos < len) {
@@ -157,7 +159,12 @@ export function parseUnifiedPatch(patch: string): readonly ParsedDiffLine[] {
       const match = HUNK_HEADER_RE.exec(line);
       if (match) {
         oldLine = Number.parseInt(match[1] ?? "1", 10);
-        newLine = Number.parseInt(match[2] ?? "1", 10);
+        oldRemaining = match[2] !== undefined ? Number.parseInt(match[2], 10) : 1;
+        newLine = Number.parseInt(match[3] ?? "1", 10);
+        newRemaining = match[4] !== undefined ? Number.parseInt(match[4], 10) : 1;
+      } else {
+        oldRemaining = 0;
+        newRemaining = 0;
       }
       inHunk = true;
       parsed.push({
@@ -181,10 +188,12 @@ export function parseUnifiedPatch(patch: string): readonly ParsedDiffLine[] {
         });
         oldLine += 1;
         newLine += 1;
+        if (oldRemaining > 0) oldRemaining -= 1;
+        if (newRemaining > 0) newRemaining -= 1;
         continue;
       }
 
-      if (firstCode === 43 /* '+' */ && !line.startsWith("+++ ")) {
+      if (firstCode === 43 /* '+' */ && (newRemaining > 0 || !line.startsWith("+++ "))) {
         parsed.push({
           kind: "add",
           raw: line,
@@ -193,10 +202,11 @@ export function parseUnifiedPatch(patch: string): readonly ParsedDiffLine[] {
           newLineNumber: newLine,
         });
         newLine += 1;
+        if (newRemaining > 0) newRemaining -= 1;
         continue;
       }
 
-      if (firstCode === 45 /* '-' */ && !line.startsWith("--- ")) {
+      if (firstCode === 45 /* '-' */ && (oldRemaining > 0 || !line.startsWith("--- "))) {
         parsed.push({
           kind: "del",
           raw: line,
@@ -205,6 +215,7 @@ export function parseUnifiedPatch(patch: string): readonly ParsedDiffLine[] {
           newLineNumber: null,
         });
         oldLine += 1;
+        if (oldRemaining > 0) oldRemaining -= 1;
         continue;
       }
     }
@@ -212,6 +223,8 @@ export function parseUnifiedPatch(patch: string): readonly ParsedDiffLine[] {
     if (!inHunk || isDiffMetaLine(line, firstCode)) {
       if (firstCode === 100 /* 'd' */ && line.startsWith("diff --git ")) {
         inHunk = false;
+        oldRemaining = 0;
+        newRemaining = 0;
       }
       parsed.push({
         kind: "meta",

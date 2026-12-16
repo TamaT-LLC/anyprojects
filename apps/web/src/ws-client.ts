@@ -39,6 +39,7 @@ import {
   isTrustedPairingTokenWsUrl,
   type RemoteAuthState,
   resolveRemoteAuthStateForCloseCode,
+  WS_CLOSE_BIOMETRIC_LOCKED,
   type WsTokenTrustOptions,
 } from "./remote-auth.js";
 import { isPendingChatCommand, type WorkspaceStore } from "./store.js";
@@ -58,6 +59,7 @@ export interface WebSocketLike {
 const WS_OPEN = 1;
 const DEFAULT_SERVER_PORT = "43120";
 const INITIAL_RECONNECT_MS = 500;
+const PRE_PARSED_FRAME_SYMBOL = Symbol.for("anyprojects.ws.preParsedFrame");
 const MAX_RECONNECT_MS = 5_000;
 const DEFAULT_DIFF_REQUEST_TIMEOUT_MS = 10_000;
 
@@ -631,10 +633,15 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         return;
       }
       let parsed: unknown;
-      try {
-        parsed = JSON.parse(ev.data);
-      } catch {
-        return;
+      const preParsed = (ev as unknown as Record<symbol, unknown>)[PRE_PARSED_FRAME_SYMBOL];
+      if (preParsed !== undefined) {
+        parsed = preParsed;
+      } else {
+        try {
+          parsed = JSON.parse(ev.data);
+        } catch {
+          return;
+        }
       }
       if (!isServerFrame(parsed)) {
         return;
@@ -717,6 +724,16 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         return;
       }
       hasDisconnectedOnce = true;
+      if (ev?.code === WS_CLOSE_BIOMETRIC_LOCKED) {
+        // Local biometric unlock was cancelled or unavailable: pause automatic reconnect loops
+        // without showing the web pairing-token overlay; resume only on explicit user action.
+        batch(() => {
+          store.clearDiffLoading();
+          setReconnectAttempt(0);
+          setStatus("disconnected");
+        });
+        return;
+      }
       const nextAuthState = resolveRemoteAuthStateForCloseCode(ev?.code);
       if (nextAuthState !== "ok") {
         // Auth failures are terminal until the user supplies a (new) pairing token:

@@ -26,7 +26,17 @@ import {
   Trash2,
   UnfoldVertical,
 } from "lucide";
-import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
+import {
+  createEffect,
+  createMemo,
+  createSelector,
+  createSignal,
+  For,
+  on,
+  onCleanup,
+  Show,
+  untrack,
+} from "solid-js";
 import "../arena.css";
 import type { ObservePreviews, PreviewMode } from "../arena-preview.js";
 import { recordedChecks } from "../arena-preview.js";
@@ -85,6 +95,7 @@ export interface ArenaSplitViewProps {
   readonly observePreviews: ObservePreviews;
   readonly onPreparePreview: (threadId: string) => void;
   readonly items: Readonly<Record<string, TimelineItem>>;
+  readonly timeline?: Readonly<Record<string, readonly string[]>>;
   readonly wsUrl: string;
   readonly onOpenInbox: () => void;
   readonly lastError: CommandErrorNotice | null;
@@ -129,6 +140,7 @@ function CandidateCode(props: {
     }
     return list[0];
   });
+  const isSelectedFile = createSelector(() => activeFile()?.path);
 
   return (
     <div class="flex flex-1 flex-col gap-2.5 p-3.5">
@@ -202,7 +214,7 @@ function CandidateCode(props: {
           <For each={files()}>
             {(file) => {
               const badge = () => statusBadgeStyle(file.status);
-              const selected = () => activeFile()?.path === file.path;
+              const selected = () => isSelectedFile(file.path);
               return (
                 <button
                   type="button"
@@ -384,7 +396,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
   // Distinguishes in-flight requests from completed responses so failures/timeouts keep retryability.
   createEffect(() => {
     const arenaId = props.arena.id;
-    let currentFetched = fetchedKeys();
+    let currentFetched = untrack(fetchedKeys);
     if (trackedArenaId !== arenaId || !props.isConnected) {
       inFlightFetchByWorker.clear();
       if (Object.keys(currentFetched).length > 0) {
@@ -517,9 +529,32 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
     if (request?.sent) setPendingId(request.commandId);
   };
   const toolCallsByWorker = createMemo(() => {
-    const indexMap = workerIndexById();
     const map = new Map<string, ToolCallItem[]>();
     const itemsRecord = props.items;
+    const timelineRecord = props.timeline;
+    if (timelineRecord) {
+      const workerIds = props.arena.workerThreadIds;
+      for (let i = 0; i < workerIds.length; i += 1) {
+        const workerId = workerIds[i];
+        if (!workerId) continue;
+        const itemIds = timelineRecord[workerId];
+        if (!itemIds || itemIds.length === 0) continue;
+        let list: ToolCallItem[] | undefined;
+        for (let j = 0; j < itemIds.length; j += 1) {
+          const itemId = itemIds[j];
+          if (!itemId) continue;
+          const item = itemsRecord[itemId];
+          if (item?.kind !== "toolCall") continue;
+          if (!list) {
+            list = [];
+            map.set(workerId, list);
+          }
+          list.push(item);
+        }
+      }
+      return map;
+    }
+    const indexMap = workerIndexById();
     const keys = Object.keys(itemsRecord);
     for (let i = 0; i < keys.length; i += 1) {
       const key = keys[i];
@@ -536,6 +571,17 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
       }
     }
     return map;
+  });
+  const selectedChecks = createMemo(() => {
+    const entry = selected();
+    if (!entry) {
+      return [];
+    }
+    return recordedChecks(
+      toolCallsByWorker().get(entry.threadId) ?? EMPTY_TOOL_CALLS,
+      entry.threadId,
+      entry.latestTurn?.id,
+    );
   });
   const availableViews = createMemo(() =>
     props.canPreview && !isFinalized() ? views : views.filter((v) => v.id !== "preview"),
@@ -1035,11 +1081,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
           branch={props.worktrees?.[selected()?.threadId ?? ""]?.baseBranch}
           attached={!!attachments()[selected()?.threadId ?? ""]}
           preview={sourceFor(selected()?.threadId ?? "")}
-          checks={recordedChecks(
-            toolCallsByWorker().get(selected()?.threadId ?? "") ?? EMPTY_TOOL_CALLS,
-            selected()?.threadId ?? "",
-            selected()?.latestTurn?.id,
-          )}
+          checks={selectedChecks()}
           valid={validDecision()}
           onClose={() => setDecision(undefined)}
           onConfirm={confirm}

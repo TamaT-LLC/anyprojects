@@ -210,6 +210,38 @@ describe("GitCheckpointService (Temporary GIT_INDEX_FILE)", () => {
     expect(conflicting.skippedMergeTree).toBe(false);
     expect(conflicting.hasConflict).toBe(true);
     expect(conflicting.conflictingFiles).toContain("tracked.txt");
+
+    // Non-ASCII conflicting filename is returned verbatim (unquoted UTF-8 via merge-tree -z)
+    execFileSync("git", ["-C", repoPath, "checkout", "--", "tracked.txt"]);
+    writeFileSync(join(repoPath, "設計.md"), "base\n");
+    execFileSync("git", ["-C", repoPath, "add", "設計.md"]);
+    execFileSync("git", ["-C", repoPath, "commit", "-m", "add non-ascii"]);
+    const utf8Base = execFileSync("git", ["-C", repoPath, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+    writeFileSync(join(repoPath, "設計.md"), "branch-a\n");
+    const cpJaA = await service.createCheckpoint({
+      repoId: "repo-1",
+      worktreePath: repoPath,
+      threadId: "worker-ja-a",
+      turnId: "t1",
+    });
+    writeFileSync(join(repoPath, "設計.md"), "branch-b\n");
+    const cpJaB = await service.createCheckpoint({
+      repoId: "repo-1",
+      worktreePath: repoPath,
+      threadId: "worker-ja-b",
+      turnId: "t1",
+    });
+    const nonAsciiConflict = await service.detectConflict(
+      "repo-1",
+      repoPath,
+      utf8Base,
+      cpJaA.refName,
+      cpJaB.refName,
+    );
+    expect(nonAsciiConflict.hasConflict).toBe(true);
+    expect(nonAsciiConflict.conflictingFiles).toEqual(["設計.md"]);
   });
 
   it("cleans stale index.lock only in managed linked worktrees and rejects unsafe ref segments", async () => {
@@ -241,5 +273,71 @@ describe("GitCheckpointService (Temporary GIT_INDEX_FILE)", () => {
 
     expect(() => buildCheckpointRefName("../escape", "t1")).toThrow();
     expect(() => buildCheckpointRefName("th1", "a..b")).toThrow();
+  });
+
+  it("recovers automatically when cached git user.email is unset mid-TTL under user.useConfigOnly=true", async () => {
+    const { repoPath } = createTempRepo();
+    const service = new GitCheckpointService();
+    const prevGlobal = process.env["GIT_CONFIG_GLOBAL"];
+    const prevNoSystem = process.env["GIT_CONFIG_NOSYSTEM"];
+    process.env["GIT_CONFIG_GLOBAL"] = "/dev/null";
+    process.env["GIT_CONFIG_NOSYSTEM"] = "1";
+    try {
+      // First checkpoint populates commitIdentityCache with hasName=true, hasEmail=true
+      writeFileSync(join(repoPath, "tracked.txt"), "turn-1\n");
+      const cp1 = await service.createCheckpoint({
+        repoId: "repo-id-cache",
+        worktreePath: repoPath,
+        threadId: "th-id-cache",
+        turnId: "turn-1",
+      });
+      expect(cp1.commitSha).toMatch(/^[0-9a-f]{40}$/);
+
+      // Immediately remove user.email and enable user.useConfigOnly=true inside TTL window
+      execFileSync("git", ["-C", repoPath, "config", "--unset-all", "user.email"]);
+      execFileSync("git", ["-C", repoPath, "config", "user.useConfigOnly", "true"]);
+
+      writeFileSync(join(repoPath, "tracked.txt"), "turn-2\n");
+      const cp2 = await service.createCheckpoint({
+        repoId: "repo-id-cache",
+        worktreePath: repoPath,
+        threadId: "th-id-cache",
+        turnId: "turn-2",
+      });
+      expect(cp2.commitSha).toMatch(/^[0-9a-f]{40}$/);
+      const authorEmail = execFileSync(
+        "git",
+        ["-C", repoPath, "show", "-s", "--format=%ae", cp2.commitSha],
+        { encoding: "utf8" },
+      ).trim();
+      expect(authorEmail).toBe("checkpoint@anyprojects.local");
+
+      // Newly adding user.email takes effect immediately on the next checkpoint (unconfigured identity is never cached)
+      execFileSync("git", ["-C", repoPath, "config", "user.email", "restored@example.com"]);
+      writeFileSync(join(repoPath, "tracked.txt"), "turn-3\n");
+      const cp3 = await service.createCheckpoint({
+        repoId: "repo-id-cache",
+        worktreePath: repoPath,
+        threadId: "th-id-cache",
+        turnId: "turn-3",
+      });
+      const restoredEmail = execFileSync(
+        "git",
+        ["-C", repoPath, "show", "-s", "--format=%ae", cp3.commitSha],
+        { encoding: "utf8" },
+      ).trim();
+      expect(restoredEmail).toBe("restored@example.com");
+    } finally {
+      if (prevGlobal === undefined) {
+        delete process.env["GIT_CONFIG_GLOBAL"];
+      } else {
+        process.env["GIT_CONFIG_GLOBAL"] = prevGlobal;
+      }
+      if (prevNoSystem === undefined) {
+        delete process.env["GIT_CONFIG_NOSYSTEM"];
+      } else {
+        process.env["GIT_CONFIG_NOSYSTEM"] = prevNoSystem;
+      }
+    }
   });
 });

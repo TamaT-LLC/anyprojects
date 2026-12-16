@@ -2,6 +2,7 @@ import type { E2eeServerAuthOkPayload, MobilePairingTicketQrPayload } from "@any
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createE2eeSocketFactory } from "../src/e2ee-transport.js";
 import {
+  createIndexedDbDeviceKeyStore,
   type DeviceKeyStore,
   DeviceKeyStoreError,
   HostKeyCleanupError,
@@ -315,8 +316,84 @@ describe("host-vault", () => {
     await recoveredReload.load();
     expect(recoveredReload.getHost("host_edge")?.keyHandleId).toBe(committed2.keyHandleId);
 
-    // Biometrics enabled without biometrics plugin must fail closed on buildSessionTarget()
-    await recoveredReload.updateHostSettings("host_edge", { biometricsEnabled: true });
+    // Enabling biometrics without a biometrics plugin must fail closed so users cannot lock themselves out
+    await expect(
+      recoveredReload.updateHostSettings("host_edge", { biometricsEnabled: true }),
+    ).rejects.toThrow(/Biometric/i);
+    expect(recoveredReload.getHost("host_edge")?.biometricsEnabled).toBe(false);
+
+    // Enabling biometrics requires fresh verification when biometrics are available; once enabled,
+    // reloading on an instance without biometrics must still fail closed on buildSessionTarget().
+    const bioVerifySpy = vi.fn(async () => {});
+    const bioCapableReload = new HostVault({
+      secureStorage,
+      keyStore,
+      platform: "ios",
+      biometrics: {
+        isAvailable: async () => ({ isAvailable: true }),
+        verifyIdentity: bioVerifySpy,
+      },
+    });
+    await bioCapableReload.load();
+    await bioCapableReload.updateHostSettings("host_edge", { biometricsEnabled: true });
+    expect(bioVerifySpy).toHaveBeenCalledTimes(1);
+
+    // Concurrent normal unlock prompt MUST NOT be reused by a security-setting change (bypassGrace: true):
+    // disabling biometrics while an unlock is in flight waits for unlock to settle and triggers its own prompt.
+    let releaseUnlockBio!: () => void;
+    let bioSeq = 0;
+    const promptReasons: string[] = [];
+    const raceBioVault = new HostVault({
+      secureStorage,
+      keyStore,
+      platform: "ios",
+      biometrics: {
+        isAvailable: async () => ({ isAvailable: true }),
+        verifyIdentity: async ({ reason }) => {
+          bioSeq += 1;
+          promptReasons.push(reason);
+          if (bioSeq === 1) {
+            await new Promise<void>((resolve) => {
+              releaseUnlockBio = resolve;
+            });
+            return;
+          }
+          throw new Error("User denied disabling biometric lock");
+        },
+      },
+    });
+    await raceBioVault.load();
+    const unlockP = raceBioVault.verifyBiometricsIfAvailable("Unlock host_edge", "host_edge");
+    await vi.waitFor(() => expect(releaseUnlockBio).toBeTypeOf("function"));
+    const disableP = raceBioVault.updateHostSettings("host_edge", { biometricsEnabled: false });
+    releaseUnlockBio();
+    await expect(unlockP).resolves.toBe(true);
+    await expect(disableP).rejects.toThrow(/User denied disabling biometric lock/);
+    expect(promptReasons).toHaveLength(2);
+    expect(promptReasons[0]).toContain("Unlock");
+    expect(promptReasons[1]).toContain("Disable biometric lock");
+    expect(raceBioVault.getHost("host_edge")?.biometricsEnabled).toBe(true);
+
+    await recoveredReload.load();
+    // recordResumeAuthOk preserves the proven-working connectedRoute if host temporarily omits it during startup
+    const resumed = await recoveredReload.recordResumeAuthOk(
+      {
+        t: "e2ee.auth.ok",
+        hostId: "host_edge",
+        hostName: "Edge Mac",
+        deviceId: "dev_edge",
+        deviceName: "iPhone",
+        scope: "full",
+        publicKeyFingerprint: "aa".repeat(32),
+        routes: [{ kind: "lan", wsUrl: "ws://192.168.1.50:43121/ws", label: "LAN Direct" }],
+      },
+      { kind: "tailscale", wsUrl: "wss://edge.tail.ts.net:8443/ws", label: "Tailscale" },
+    );
+    expect(resumed?.routes.map((r) => r.wsUrl)).toEqual([
+      "ws://192.168.1.50:43121/ws",
+      "wss://edge.tail.ts.net:8443/ws",
+    ]);
+    expect(recoveredReload.getHost("host_edge")?.biometricsEnabled).toBe(true);
     await expect(recoveredReload.buildSessionTarget()).rejects.toThrow(/Biometric/i);
 
     // Purge while pairing must not resurrect host
@@ -1017,6 +1094,98 @@ describe("host-vault", () => {
     expect(rawMap.has("anyprojects.mobile.vault.host.host_keep")).toBe(false);
     expect(rawMap.get("anyprojects.mobile.vault.index")).toBe("{corrupt-partial");
     failSecondRead = false;
+  });
+
+  it("recovers createIndexedDbDeviceKeyStore cleanly after synchronous indexedDB.open() failure", async () => {
+    let openAttempts = 0;
+    const saved = new Map<string, CryptoKeyPair>();
+    const fakeDb = {
+      objectStoreNames: { contains: () => true },
+      onversionchange: null as (() => void) | null,
+      onclose: null as (() => void) | null,
+      close() {},
+      transaction() {
+        const tx = {
+          oncomplete: null as (() => void) | null,
+          onerror: null as (() => void) | null,
+          onabort: null as (() => void) | null,
+          error: null as Error | null,
+          objectStore() {
+            return {
+              get(key: string) {
+                const req = {
+                  result: saved.get(key),
+                  onsuccess: null as (() => void) | null,
+                  onerror: null as (() => void) | null,
+                  error: null as Error | null,
+                };
+                queueMicrotask(() => req.onsuccess?.());
+                return req;
+              },
+              put(val: CryptoKeyPair, key: string) {
+                saved.set(key, val);
+                queueMicrotask(() => tx.oncomplete?.());
+              },
+              delete(key: string) {
+                saved.delete(key);
+                queueMicrotask(() => tx.oncomplete?.());
+              },
+            };
+          },
+        };
+        return tx;
+      },
+    };
+    const closedBlockedDb = vi.fn();
+    let triggerLateBlockedSuccess: () => void = () => undefined;
+    vi.stubGlobal("indexedDB", {
+      open() {
+        openAttempts += 1;
+        if (openAttempts === 1) {
+          throw new Error("IndexedDB quota locked");
+        }
+        if (openAttempts === 2) {
+          const blockedDb = { ...fakeDb, close: closedBlockedDb };
+          const req = {
+            result: blockedDb,
+            onupgradeneeded: null as (() => void) | null,
+            onsuccess: null as (() => void) | null,
+            onerror: null as (() => void) | null,
+            onblocked: null as (() => void) | null,
+            error: null as Error | null,
+          };
+          triggerLateBlockedSuccess = () => req.onsuccess?.();
+          queueMicrotask(() => req.onblocked?.());
+          return req;
+        }
+        const req = {
+          result: fakeDb,
+          onupgradeneeded: null as (() => void) | null,
+          onsuccess: null as (() => void) | null,
+          onerror: null as (() => void) | null,
+          onblocked: null as (() => void) | null,
+          error: null as Error | null,
+        };
+        queueMicrotask(() => req.onsuccess?.());
+        return req;
+      },
+    });
+    try {
+      const store = createIndexedDbDeviceKeyStore();
+      // First attempt throws DeviceKeyStoreError (never TDZ ReferenceError) and does not poison dbPromise
+      await expect(store.get("kh_retry")).rejects.toThrow(DeviceKeyStoreError);
+      // Second attempt hits onblocked; a late onsuccess on that rejected request must close its DB handle
+      await expect(store.get("kh_retry")).rejects.toThrow(/blocked/i);
+      triggerLateBlockedSuccess();
+      expect(closedBlockedDb).toHaveBeenCalledTimes(1);
+      // Subsequent retry succeeds cleanly
+      const pair = await generateDeviceSigningKeyPairForTest();
+      await store.put("kh_retry", pair);
+      expect(await store.get("kh_retry")).toBe(pair);
+      expect(openAttempts).toBe(3);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 
