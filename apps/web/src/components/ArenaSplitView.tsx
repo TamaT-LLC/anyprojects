@@ -3,6 +3,8 @@ import type {
   ArenaPreviewResult,
   DiffFileEntry,
   ProjectRepository,
+  RepositoryVerificationSpec,
+  ReviewVerdict,
   SafeModeState,
   Thread,
   ThreadDiffPayload,
@@ -10,6 +12,7 @@ import type {
   TimelineItem,
   ToolCallItem,
   Turn,
+  VerificationRun,
 } from "@anyprojects/contracts";
 import {
   ArrowLeft,
@@ -52,6 +55,12 @@ import {
   reviewCautions,
 } from "../arena-review.js";
 import { detectShikiLang } from "../diff-parser.js";
+import {
+  deriveThreadEvidenceState,
+  isAdoptionAllowedForThread,
+  resolveThreadRepositoryForEvidence,
+  type ThreadEvidenceState,
+} from "../evidence.js";
 import { THREAD_LABEL } from "../project-activity.js";
 import { getSharedShikiHighlightClient, type ShikiHighlightClient } from "../shiki-client.js";
 import type { CommandErrorNotice } from "../store.js";
@@ -60,6 +69,7 @@ import { ArenaPreview, createPreviewBridge } from "./ArenaPreview.js";
 import { UnifiedFilePatch } from "./DiffViewer.js";
 import { statusBadgeStyle } from "./diff-draft.js";
 import { ENGINE_META } from "./EngineBadge.js";
+import { EvidenceCard } from "./EvidenceCard.js";
 import { Icon } from "./Icon.js";
 import { repositoryName } from "./RepositoryControls.js";
 
@@ -112,6 +122,13 @@ export interface ArenaSplitViewProps {
   readonly onDiscardArena: (arenaGroupId: string) => DecisionRequest | undefined;
   readonly onDismissError: () => void;
   readonly highlightClient?: ShikiHighlightClient;
+  readonly verificationSpecs?: Readonly<Record<string, RepositoryVerificationSpec>> | undefined;
+  readonly verificationRuns?: Readonly<Record<string, VerificationRun>> | undefined;
+  readonly reviewVerdicts?: Readonly<Record<string, ReviewVerdict>> | undefined;
+  readonly canRunVerification?: boolean | undefined;
+  readonly onRunVerification?:
+    | ((threadId: string, baseTarget?: "local" | "remote") => void)
+    | undefined;
 }
 
 function CandidateCode(props: {
@@ -271,11 +288,29 @@ const modes = [
 function CandidateSummary(props: {
   entry: ArenaWorkerEntry;
   checks: ReturnType<typeof recordedChecks>;
+  evidence?: ThreadEvidenceState | undefined;
+  isConnected?: boolean | undefined;
+  canRunVerification?: boolean | undefined;
+  onRunVerification?: ((baseTarget?: "local" | "remote") => void) | undefined;
   onCode: () => void;
 }) {
   const totals = createMemo(() => computeArenaDiffTotals(props.entry.diff));
   return (
     <div class="ap-result ap-scroll">
+      <Show when={props.evidence}>
+        {(ev) => (
+          <div class="mb-2.5">
+            <EvidenceCard
+              threadId={props.entry.threadId}
+              evidence={ev()}
+              isConnected={props.isConnected ?? true}
+              canRunVerification={props.canRunVerification}
+              isTurnActive={props.entry.hasActiveTurn}
+              onRunVerification={props.onRunVerification}
+            />
+          </div>
+        )}
+      </Show>
       <h3>What changed</h3>
       <p>{outcome(props.entry)}</p>
       <For each={reviewCautions(props.entry, props.checks)}>
@@ -317,6 +352,7 @@ function adoptionReason(
   entry: ArenaWorkerEntry,
   stale: boolean,
   props: ArenaSplitViewProps,
+  evidence: ThreadEvidenceState | undefined,
 ): string | null {
   if (!props.canManage) return "Full access is required to choose a version.";
   if (!props.isConnected) return "Reconnect to choose a version.";
@@ -326,6 +362,9 @@ function adoptionReason(
   if (!entry.hasAdoptableWorktree) return "No branch available to adopt.";
   if (entry.diffLoading) return "Checking changes…";
   if (!entry.diff || entry.diffError || stale) return "Changes need refreshing.";
+  if (evidence && !isAdoptionAllowedForThread(evidence)) {
+    return evidence.adoptDisabledReason ?? "Verification required before adopting.";
+  }
   return null;
 }
 
@@ -492,16 +531,40 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
     entry.isWinner ? "Adopted" : THREAD_LABEL[entry.thread?.status ?? "queued"];
   const labelFor = (entry: ArenaWorkerEntry) =>
     `${letter(workerIndexById().get(entry.threadId) ?? -1)} · ${label(entry)}`;
+  const allRunsList = createMemo(() => Object.values(props.verificationRuns ?? {}));
+  const allVerdictsList = createMemo(() => Object.values(props.reviewVerdicts ?? {}));
+  const hasEvidenceContext = () =>
+    props.verificationSpecs !== undefined || props.verificationRuns !== undefined;
+  const evidenceFor = (workerId: string): ThreadEvidenceState | undefined => {
+    if (!hasEvidenceContext()) return undefined;
+    const thread = props.threads[workerId];
+    if (!thread) return undefined;
+    const repo = resolveThreadRepositoryForEvidence(thread, props.repositories);
+    const spec = repo ? props.verificationSpecs?.[repo.id] : undefined;
+    return deriveThreadEvidenceState({
+      thread,
+      repository: repo,
+      verificationSpec: spec,
+      runs: allRunsList(),
+      verdicts: allVerdictsList(),
+      latestTurn: entriesById()[workerId]?.latestTurn,
+    });
+  };
   const stale = (entry: ArenaWorkerEntry) =>
     isArenaDiffStale(entry, fetchedKeys()[entry.threadId] ?? null);
-  const locked = (entry: ArenaWorkerEntry) =>
-    !reviewable() ||
-    isArenaAdoptionDisabled({
-      isConnected: props.isConnected,
-      isFinalized: isFinalized(),
-      entry,
-      isDiffStale: stale(entry),
-    });
+  const locked = (entry: ArenaWorkerEntry) => {
+    const ev = evidenceFor(entry.threadId);
+    return (
+      !reviewable() ||
+      isArenaAdoptionDisabled({
+        isConnected: props.isConnected,
+        isFinalized: isFinalized(),
+        entry,
+        isDiffStale: stale(entry),
+        ...(ev ? { adoptAllowedByEvidence: isAdoptionAllowedForThread(ev) } : {}),
+      })
+    );
+  };
   const revision = (entry: ArenaWorkerEntry) =>
     JSON.stringify([
       entry.latestTurn?.id,
@@ -850,7 +913,9 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
           {(workerId, index) => (
             <Show when={entriesById()[workerId]}>
               {(entry) => {
-                const reason = () => adoptionReason(entry(), stale(entry()), props);
+                const workerEvidence = createMemo(() => evidenceFor(workerId));
+                const reason = () =>
+                  adoptionReason(entry(), stale(entry()), props, workerEvidence());
                 const checks = createMemo(() =>
                   recordedChecks(
                     toolCallsByWorker().get(workerId) ?? EMPTY_TOOL_CALLS,
@@ -976,6 +1041,14 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                       <CandidateSummary
                         entry={entry()}
                         checks={checks()}
+                        evidence={workerEvidence()}
+                        isConnected={props.isConnected}
+                        canRunVerification={props.canRunVerification}
+                        onRunVerification={
+                          props.onRunVerification
+                            ? (baseTarget) => props.onRunVerification?.(workerId, baseTarget)
+                            : undefined
+                        }
                         onCode={() => setView("code")}
                       />
                     </Show>
@@ -1082,6 +1155,22 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
           attached={!!attachments()[selected()?.threadId ?? ""]}
           preview={sourceFor(selected()?.threadId ?? "")}
           checks={selectedChecks()}
+          evidence={(() => {
+            const picked = selected();
+            return picked ? evidenceFor(picked.threadId) : undefined;
+          })()}
+          isConnected={props.isConnected}
+          canRunVerification={props.canRunVerification}
+          onRunVerification={
+            selected() && props.onRunVerification
+              ? (baseTarget) => {
+                  const picked = selected();
+                  if (picked) {
+                    props.onRunVerification?.(picked.threadId, baseTarget);
+                  }
+                }
+              : undefined
+          }
           valid={validDecision()}
           onClose={() => setDecision(undefined)}
           onConfirm={confirm}

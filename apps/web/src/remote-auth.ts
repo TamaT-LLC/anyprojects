@@ -2,15 +2,18 @@ import {
   type DaemonStatusSnapshot,
   DEVICE_TOKEN_SCHEME,
   isDaemonDrainReady,
+  LOCAL_WS_TOKEN_PREFIX,
+  LOCAL_WS_TOKEN_QUERY_PARAM,
   type RemoteAuthContext,
 } from "@anyprojects/contracts";
 
 /**
- * Phase 5 remote pairing helpers (docs/01-product-spec.md §3 Remote View).
+ * Phase 5 remote pairing & Phase 7 local WS token helpers
+ * (docs/01-product-spec.md §3 Remote View, docs/05-evidence-and-decision-plane-spec.md §2.2).
  *
- * The pairing token a remote browser authenticates with is held ONLY in memory for the lifetime
- * of the page. It is never written to `localStorage` / `sessionStorage`, and the `?token=` URL
- * parameter is stripped from the address bar on boot so it does not linger in history.
+ * Both pairing (`?token=apd_...`) and local loopback (`?localToken=apl_...`) tokens are held
+ * ONLY in memory for the lifetime of the page. They are never written to `localStorage` /
+ * `sessionStorage`, and URL query parameters are stripped from the address bar on boot.
  */
 
 /** WS close code: remote connection without (valid) pairing token. */
@@ -23,6 +26,13 @@ export const WS_CLOSE_REMOTE_REVOKED = 4403;
 export const WS_CLOSE_BIOMETRIC_LOCKED = 4404;
 
 export const PAIRING_TOKEN_QUERY_PARAM = "token";
+export const DEV_LOCAL_TOKEN_GLOBAL_KEY = "__ANYPROJECTS_DEV_LOCAL_TOKEN__" as const;
+
+declare global {
+  interface Window {
+    __ANYPROJECTS_DEV_LOCAL_TOKEN__?: string;
+  }
+}
 
 export type RemoteAuthState = "ok" | "remoteAuthRequired" | "remoteRevoked";
 
@@ -36,6 +46,7 @@ export interface HistoryLike {
 }
 
 const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+const DIRECT_LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 const TAILSCALE_HOSTNAME_SUFFIX = ".ts.net";
 
 export interface WsTokenLocationLike {
@@ -53,6 +64,11 @@ export interface WsTokenTrustOptions {
 export function isLoopbackHostname(hostname: string): boolean {
   const normalized = hostname.trim().toLowerCase();
   return LOOPBACK_HOSTNAMES.has(normalized) || normalized.endsWith(".localhost");
+}
+
+export function isDirectLoopbackHostname(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase();
+  return DIRECT_LOOPBACK_HOSTNAMES.has(normalized);
 }
 
 export function isTailscaleHostname(hostname: string): boolean {
@@ -165,6 +181,104 @@ export function consumePairingTokenFromWindow(): string | null {
     return null;
   }
   return consumePairingTokenFromLocation(window.location, window.history);
+}
+
+/** `apl_` + at least one character, with no whitespace. */
+export function isPlausibleLocalWsToken(raw: string): boolean {
+  const token = raw.trim();
+  return (
+    token.startsWith(LOCAL_WS_TOKEN_PREFIX) &&
+    token.length > LOCAL_WS_TOKEN_PREFIX.length &&
+    !/\s/.test(token)
+  );
+}
+
+/**
+ * Reads `?localToken=apl_...` from the current URL and immediately removes it via
+ * `history.replaceState` (keeping every other query param and the hash intact).
+ */
+export function consumeLocalWsTokenFromLocation(
+  location: LocationLike,
+  history: HistoryLike,
+): string | null {
+  let url: URL;
+  try {
+    url = new URL(location.href);
+  } catch {
+    return null;
+  }
+  if (!url.searchParams.has(LOCAL_WS_TOKEN_QUERY_PARAM)) {
+    return null;
+  }
+  const raw = url.searchParams.get(LOCAL_WS_TOKEN_QUERY_PARAM) ?? "";
+  url.searchParams.delete(LOCAL_WS_TOKEN_QUERY_PARAM);
+  const query = url.searchParams.toString();
+  const cleaned = `${url.pathname}${query.length > 0 ? `?${query}` : ""}${url.hash}`;
+  try {
+    history.replaceState(history.state, "", cleaned);
+  } catch {
+    // replaceState can throw in sandboxed frames; the token is still kept in memory only.
+  }
+  const token = raw.trim();
+  return isPlausibleLocalWsToken(token) ? token : null;
+}
+
+/** Reads optional dev-mode injected `window.__ANYPROJECTS_DEV_LOCAL_TOKEN__` if present. */
+export function readDevLocalWsTokenFromWindow(): string | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  const raw = window[DEV_LOCAL_TOKEN_GLOBAL_KEY];
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const trimmed = raw.trim();
+  return isPlausibleLocalWsToken(trimmed) ? trimmed : null;
+}
+
+/** Browser convenience wrapper; consumes `?localToken=` or falls back to dev global. */
+export function consumeLocalWsTokenFromWindow(): string | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  if (window.location && window.history) {
+    const fromLocation = consumeLocalWsTokenFromLocation(window.location, window.history);
+    if (fromLocation !== null) {
+      return fromLocation;
+    }
+  }
+  return readDevLocalWsTokenFromWindow();
+}
+
+/**
+ * Appends `?localToken=...` ONLY when connecting to a direct loopback (`127.0.0.1`, `localhost`,
+ * `[::1]`) WS URL and no `apd_` pairing token is active.
+ */
+export function appendLocalWsTokenToWsUrl(
+  wsUrl: string,
+  localToken: string | null,
+  options: { readonly hasPairingToken?: boolean } = {},
+): string {
+  if (!localToken || options.hasPairingToken || !isPlausibleLocalWsToken(localToken)) {
+    return wsUrl;
+  }
+  let url: URL;
+  try {
+    url = new URL(wsUrl);
+  } catch {
+    return wsUrl;
+  }
+  if ((url.protocol !== "ws:" && url.protocol !== "wss:") || url.username || url.password) {
+    return wsUrl;
+  }
+  if (!isDirectLoopbackHostname(url.hostname)) {
+    return wsUrl;
+  }
+  if (url.searchParams.has(PAIRING_TOKEN_QUERY_PARAM)) {
+    return wsUrl;
+  }
+  url.searchParams.set(LOCAL_WS_TOKEN_QUERY_PARAM, localToken.trim());
+  return url.toString();
 }
 
 /**

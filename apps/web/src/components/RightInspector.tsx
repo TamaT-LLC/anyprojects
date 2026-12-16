@@ -3,8 +3,11 @@ import {
   type ClientCommandType,
   type CompanionTransportStatus,
   type DaemonStatusSnapshot,
+  type Decision,
   type EngineCircuitStatus,
   type EngineId,
+  type ExecutionPlan,
+  type ExecutionPlanNode,
   type IssuedDeviceToken,
   isCommandAllowedForAuthContext,
   LOCAL_AUTH_CONTEXT,
@@ -16,6 +19,8 @@ import {
   type ProjectRepository,
   type PullRequestInfo,
   type RemoteAuthContext,
+  type RepositoryVerificationSpec,
+  type ReviewVerdict,
   type SharedContextDocName,
   type SharedContextEntryDocName,
   type SharedContextSection,
@@ -29,6 +34,7 @@ import {
   type ThreadDiffPayload,
   type ThreadWorktreeInfo,
   type Turn,
+  type VerificationRun,
 } from "@anyprojects/contracts";
 import { ArrowLeft, ArrowUpRight, Settings2, X } from "lucide";
 import {
@@ -43,12 +49,23 @@ import {
   Switch,
   untrack,
 } from "solid-js";
+import {
+  deriveThreadEvidenceState,
+  resolveThreadRepositoryForEvidence,
+  type ThreadEvidenceState,
+} from "../evidence.js";
 import type { ProjectActivity } from "../project-activity.js";
 import type { ConnectionStatus } from "../ws-client.js";
 import type { CreatePullRequestFormInput, PullRequestDraftState } from "./diff-draft.js";
 import { ENGINE_META } from "./EngineBadge.js";
+import { EvidenceCard } from "./EvidenceCard.js";
 import { Icon } from "./Icon.js";
-import { type ProjectSettingsUpdateInput, reconcileSetupScriptSync } from "./inspector-helpers.js";
+import type { ResolveDecisionFormInput } from "./InspectorInboxPanel.js";
+import {
+  type ProjectSettingsUpdateInput,
+  reconcileSetupScriptSync,
+  type UpdateVerificationSpecInput,
+} from "./inspector-helpers.js";
 import { LazyPanelBoundary, PanelErrorBoundary, PanelLoadingFallback } from "./LazyBoundary.js";
 import type {
   ConfigureCompanionTransportsInput,
@@ -83,6 +100,7 @@ export {
   type SetupScriptSyncInput,
   type SetupScriptSyncResult,
   shouldClearSetupScriptDraftOnAck,
+  type UpdateVerificationSpecInput,
 } from "./inspector-helpers.js";
 
 const InspectorInboxPanel = lazy(() =>
@@ -275,6 +293,19 @@ export interface RightInspectorProps {
   readonly onDismissIssuedToken?: (() => void) | undefined;
   readonly onDismissPairingTicket?: (() => void) | undefined;
   readonly onBeginDrain?: (() => void) | undefined;
+  // --- Phase 7 (optional so earlier callers keep compiling) ---
+  readonly turns?: Readonly<Record<string, Turn>> | undefined;
+  readonly verificationSpecs?: Readonly<Record<string, RepositoryVerificationSpec>> | undefined;
+  readonly verificationRuns?: Readonly<Record<string, VerificationRun>> | undefined;
+  readonly reviewVerdicts?: Readonly<Record<string, ReviewVerdict>> | undefined;
+  readonly decisions?: readonly Decision[] | undefined;
+  readonly executionPlans?: Readonly<Record<string, ExecutionPlan>> | undefined;
+  readonly executionPlanNodes?: Readonly<Record<string, readonly ExecutionPlanNode[]>> | undefined;
+  readonly onUpdateVerificationSpec?: ((input: UpdateVerificationSpecInput) => void) | undefined;
+  readonly onRunVerification?:
+    | ((threadId: string, baseTarget?: "local" | "remote") => void)
+    | undefined;
+  readonly onResolveDecision?: ((input: ResolveDecisionFormInput) => void) | undefined;
 }
 
 export function RightInspector(props: RightInspectorProps) {
@@ -435,6 +466,32 @@ export function RightInspector(props: RightInspectorProps) {
     const t = props.reviewThread;
     return t ? (props.conflictsByThread[t.id] ?? t.conflictDetails ?? []) : [];
   };
+
+  const allRunsList = createMemo(() => Object.values(props.verificationRuns ?? {}));
+  const allVerdictsList = createMemo(() => Object.values(props.reviewVerdicts ?? {}));
+  const reviewThreadEvidence = createMemo<ThreadEvidenceState | undefined>(() => {
+    const thread = props.reviewThread;
+    if (!thread) return undefined;
+    if (props.verificationSpecs === undefined && props.verificationRuns === undefined) {
+      return undefined;
+    }
+    const repo = resolveThreadRepositoryForEvidence(thread, props.repositories);
+    const spec = repo ? props.verificationSpecs?.[repo.id] : undefined;
+    const latestTurn =
+      props.activeTurn?.threadId === thread.id
+        ? props.activeTurn
+        : Object.values(props.turns ?? {})
+            .filter((t) => t.threadId === thread.id)
+            .sort((a, b) => b.startedAt - a.startedAt)[0];
+    return deriveThreadEvidenceState({
+      thread,
+      repository: repo,
+      verificationSpec: spec,
+      runs: allRunsList(),
+      verdicts: allVerdictsList(),
+      latestTurn,
+    });
+  });
 
   let scrollPane: HTMLDivElement | undefined;
   createEffect(() => {
@@ -748,7 +805,17 @@ export function RightInspector(props: RightInspectorProps) {
               <Show
                 when={hasReviewRepository()}
                 fallback={
-                  <div class="space-y-2 text-xs leading-relaxed text-zinc-400">
+                  <div class="space-y-3 text-xs leading-relaxed text-zinc-400">
+                    <Show when={reviewThreadEvidence()}>
+                      {(ev) => (
+                        <EvidenceCard
+                          threadId={props.reviewThread?.id}
+                          evidence={ev()}
+                          isConnected={props.isConnected}
+                          canRunVerification={isAllowed("RunVerification")}
+                        />
+                      )}
+                    </Show>
                     <p>
                       {props.reviewThread?.repoId
                         ? "Reconnect this repository to review changes."
@@ -792,6 +859,22 @@ export function RightInspector(props: RightInspectorProps) {
                     onPrDraftChange={props.onPrDraftChange}
                     onRequestDiff={props.onRequestDiff}
                     onCreatePullRequest={props.onCreatePullRequest}
+                    evidence={reviewThreadEvidence()}
+                    canRunVerification={isAllowed("RunVerification")}
+                    isTurnActive={
+                      props.reviewThread?.status === "running" ||
+                      props.reviewThread?.status === "queued"
+                    }
+                    onRunVerification={
+                      props.reviewThread && props.onRunVerification
+                        ? (baseTarget) => {
+                            const thread = props.reviewThread;
+                            if (thread) {
+                              props.onRunVerification?.(thread.id, baseTarget);
+                            }
+                          }
+                        : undefined
+                    }
                   />
                 </LazyPanelBoundary>
               </Show>
@@ -861,12 +944,21 @@ export function RightInspector(props: RightInspectorProps) {
                   circuitNowMs={props.circuitNowMs}
                   localChatsPath={props.localChatsPath}
                   subscriptionsById={props.subscriptionsById}
+                  authContext={authContext()}
+                  decisions={props.decisions}
+                  verificationSpecs={props.verificationSpecs}
+                  verificationRuns={props.verificationRuns}
+                  reviewVerdicts={props.reviewVerdicts}
+                  repositories={props.repositories}
+                  executionPlans={props.executionPlans}
+                  executionPlanNodes={props.executionPlanNodes}
                   isConnected={props.isConnected}
                   isDaemonDraining={isDaemonDraining()}
                   canResolvePermissions={canResolvePermissions()}
                   canAcceptFailover={isAllowed("AcceptFailover")}
                   canDismissFailover={isAllowed("DismissFailover")}
                   canScheduleReminder={isAllowed("ScheduleReminder")}
+                  canRunVerification={isAllowed("RunVerification")}
                   onSelectThread={props.onSelectThread}
                   onSelectArena={props.onSelectArena}
                   onOpenThreadDiff={props.onOpenThreadDiff}
@@ -874,6 +966,8 @@ export function RightInspector(props: RightInspectorProps) {
                   onToggleProposals={props.onToggleProposals}
                   onResolvePermission={props.onResolvePermission}
                   onBatchResolve={handleBatchResolve}
+                  onResolveDecision={props.onResolveDecision}
+                  onRunVerification={props.onRunVerification}
                   onAcceptFailover={props.onAcceptFailover}
                   onDismissFailover={props.onDismissFailover}
                   onScheduleReminder={props.onScheduleReminder}
@@ -928,13 +1022,19 @@ export function RightInspector(props: RightInspectorProps) {
                       <Suspense fallback={<PanelLoadingFallback label="Loading settings…" />}>
                         <ProjectSettingsExtraFields
                           project={project()}
+                          repositories={props.repositories}
+                          verificationSpecs={props.verificationSpecs}
                           engineCircuits={props.engineCircuits}
                           circuitNowMs={props.circuitNowMs}
                           canEditProjectSettings={canEditProjectSettings()}
+                          canEditVerificationSpec={
+                            props.isConnected && isAllowed("UpdateRepositoryVerificationSpec")
+                          }
                           effectiveSetupScriptDraft={effectiveSetupScriptDraft()}
                           serverSetupScript={serverSetupScript()}
                           hasUnsavedSetupScript={hasUnsavedSetupScript()}
                           onUpdateProjectSettings={props.onUpdateProjectSettings}
+                          onUpdateVerificationSpec={props.onUpdateVerificationSpec}
                           onSetupScriptInput={handleSetupScriptInput}
                           onSaveProjectSettings={handleSaveProjectSettings}
                         />

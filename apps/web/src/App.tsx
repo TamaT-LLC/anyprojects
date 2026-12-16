@@ -33,6 +33,7 @@ import {
   type PullRequestDraftState,
   shouldClearPrDraftOnAck,
 } from "./components/diff-draft.js";
+import type { ResolveDecisionFormInput } from "./components/InspectorInboxPanel.js";
 import { LazyPanelBoundary } from "./components/LazyBoundary.js";
 import {
   type CreateWorkerThreadInput,
@@ -49,6 +50,7 @@ import {
   RightInspector,
   type RightPaneTab,
   shouldClearSetupScriptDraftOnAck,
+  type UpdateVerificationSpecInput,
 } from "./components/RightInspector.js";
 import { SystemStatusBar } from "./components/SystemStatusBar.js";
 import {
@@ -1534,6 +1536,20 @@ export function App() {
     );
   });
 
+  const projectDecisions = createMemo(() => {
+    const pid = store.state.projectId;
+    if (!pid || pid !== store.state.loadedProjectId) return [];
+    return Object.values(store.state.decisions)
+      .filter(
+        (d) =>
+          d.projectId === pid ||
+          (pid === CHAT_SCOPE &&
+            d.projectId === null &&
+            (!d.threadId || Boolean(store.state.threads[d.threadId]))),
+      )
+      .sort((a, b) => a.createdAt - b.createdAt);
+  });
+
   const activity = createMemo(() =>
     projectActivity({
       projectId: store.state.projectId,
@@ -1543,6 +1559,7 @@ export function App() {
       permissions: allPermissions(),
       proposals: projectContext().proposals,
       failovers: pendingFailovers(),
+      decisions: projectDecisions(),
     }),
   );
 
@@ -2151,6 +2168,12 @@ export function App() {
       ...(input.requireIndependentReview !== undefined
         ? { requireIndependentReview: input.requireIndependentReview }
         : {}),
+      ...(input.autoRepairEnabled !== undefined
+        ? { autoRepairEnabled: input.autoRepairEnabled }
+        : {}),
+      ...(input.maxRepairAttempts !== undefined
+        ? { maxRepairAttempts: input.maxRepairAttempts }
+        : {}),
     });
     if (res?.sent && input.worktreeSetupScript !== undefined) {
       const currentDraft = setupScriptDraftsByProject()[projectId];
@@ -2166,6 +2189,52 @@ export function App() {
         }));
       }
     }
+  };
+
+  const handleUpdateVerificationSpec = (input: UpdateVerificationSpecInput) => {
+    const projectId = store.state.projectId;
+    if (!projectId) {
+      return;
+    }
+    wsClient?.updateRepositoryVerificationSpec({
+      projectId,
+      repoId: input.repoId,
+      commands: input.commands,
+      surfaceGlobs: input.surfaceGlobs,
+      testGlobs: input.testGlobs,
+    });
+  };
+
+  const handleRunVerification = (threadId: string, baseTarget?: "local" | "remote") => {
+    const projectId = store.state.projectId;
+    if (!projectId) {
+      return;
+    }
+    const thread = store.state.threads[threadId];
+    const repoId =
+      thread?.role === "coordinator" ? primaryRepository()?.id : (thread?.repoId ?? undefined);
+    wsClient?.runVerification({
+      projectId,
+      ...(repoId !== undefined ? { repoId } : {}),
+      threadId,
+      ...(baseTarget !== undefined ? { baseTarget } : {}),
+    });
+  };
+
+  const handleResolveDecision = (input: ResolveDecisionFormInput) => {
+    const projectId = store.state.projectId;
+    if (!projectId) {
+      return;
+    }
+    wsClient?.resolveDecision({
+      projectId,
+      decisionId: input.decisionId,
+      optionId: input.optionId,
+      ...(input.responseNote !== undefined ? { responseNote: input.responseNote } : {}),
+      ...(input.recordToDecisionsDoc !== undefined
+        ? { recordToDecisionsDoc: input.recordToDecisionsDoc }
+        : {}),
+    });
   };
 
   const handleCreatePullRequest = (input: CreatePullRequestFormInput) => {
@@ -2713,6 +2782,11 @@ export function App() {
                   onAdoptWinner={handleAdoptArenaWinner}
                   onDiscardArena={handleDiscardArena}
                   onDismissError={() => store.clearError()}
+                  verificationSpecs={store.state.verificationSpecs}
+                  verificationRuns={store.state.verificationRuns}
+                  reviewVerdicts={store.state.reviewVerdicts}
+                  canRunVerification={store.isCommandAllowed("RunVerification")}
+                  onRunVerification={handleRunVerification}
                 />
               </LazyPanelBoundary>
             )}
@@ -2829,6 +2903,16 @@ export function App() {
           onDismissIssuedToken={() => wsClient?.dismissIssuedToken()}
           onDismissPairingTicket={() => wsClient?.dismissPairingTicket()}
           onBeginDrain={() => wsClient?.beginDaemonDrain({ reason: "update" })}
+          turns={store.state.turns}
+          verificationSpecs={store.state.verificationSpecs}
+          verificationRuns={store.state.verificationRuns}
+          reviewVerdicts={store.state.reviewVerdicts}
+          decisions={projectDecisions()}
+          executionPlans={store.state.executionPlans}
+          executionPlanNodes={store.state.executionPlanNodes}
+          onUpdateVerificationSpec={handleUpdateVerificationSpec}
+          onRunVerification={handleRunVerification}
+          onResolveDecision={handleResolveDecision}
         />
       </div>
 
