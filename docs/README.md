@@ -23,4 +23,8 @@
 4. **[04-frontend-sync-and-roadmap.md](./04-frontend-sync-and-roadmap.md) — WebSocket 同期プロトコル・SolidJS Store・実装ロードマップ**
    - サーバー配信不変条件（I1〜I5）と WebSocket フレーム定義
    - SolidJS `createStore` ゼロフリッカー適用アルゴリズムと Markdown/Shiki 描画規約
-   - Phase 0 〜 Phase 5（全完了）の受け入れ条件付きロードマップ
+   - Phase 0 〜 Phase 6 の受け入れ条件付きロードマップ
+5. **[05-evidence-and-decision-plane-spec.md](./05-evidence-and-decision-plane-spec.md) — Evidence Plane & 認知負荷圧縮オーケストレーター設計仕様書（Phase 7 / 7.5 / 8）**
+   - 人間の認知負荷 `O(N) -> O(1)` 原則と新規不変条件（`INV-EVD` / `INV-DEC` / `INV-PLN`）
+   - Turn 完了境界での 1段 `git merge-tree` + OS サンドボックス独立検証、Goodhart 防御、CAS + `updateInstead` ツリー同一性採用ゲート
+   - 有界自己修復ループ、単一 `Decision` キューと質問圧縮、制限付き静的 `ExecutionPlan` v1（権限エンベロープ・Verified Barrier・4点サマリ UI）
