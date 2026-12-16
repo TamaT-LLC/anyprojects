@@ -1,6 +1,6 @@
 # Repository Guidelines (`anyprojects`)
 
-Canonical specifications live in [`docs/README.md`](./docs/README.md) (`01-product-spec.md` through `04-frontend-sync-and-roadmap.md`). Read the relevant spec section before modifying architecture boundaries or schemas.
+Canonical specifications live in [`docs/README.md`](./docs/README.md) (`01-product-spec.md` through `05-evidence-and-decision-plane-spec.md`). Read the relevant spec section before modifying architecture boundaries or schemas.
 
 ## Architecture Invariants (Do Not Violate)
 
