@@ -48,6 +48,8 @@ export function pushSettingsToSubscriptionFilter(
       quotaFailover: active && settings.filter.quotaFailover,
       reminderTriggered: active && settings.filter.reminderTriggered,
       conflictDetected: active && settings.filter.conflictDetected,
+      decisionRequested: active && (settings.filter.decisionRequested ?? true),
+      verificationReady: active && (settings.filter.verificationReady ?? true),
     };
   }
   return {
@@ -58,13 +60,15 @@ export function pushSettingsToSubscriptionFilter(
     quotaFailover: active && settings.errors,
     reminderTriggered: active && settings.taskCompleted,
     conflictDetected: active && settings.errors,
+    decisionRequested: active && settings.permissions,
+    verificationReady: active && settings.taskCompleted,
   };
 }
 
 /**
- * Security guard: untrusted permission requests (`untrusted_approval` or `trustLevel === "untrusted"`)
- * MUST NEVER be auto-approved from a lock-screen push action; tapping always opens the app so
- * the user inspects and explicitly approves inside an unlocked session.
+ * Security guard: high/critical risk, untrusted, or interactive-review-flagged requests MUST NEVER
+ * be auto-approved from a lock-screen push action; tapping always opens the app so the user
+ * inspects and explicitly approves inside an unlocked session.
  */
 export function isLockScreenApprovalBlocked(
   data: Readonly<Record<string, unknown>> | undefined,
@@ -74,7 +78,19 @@ export function isLockScreenApprovalBlocked(
   }
   const kind = data["kind"];
   const trustLevel = data["trustLevel"];
-  return kind === "untrusted_approval" || trustLevel === "untrusted";
+  const riskLevel = data["riskLevel"];
+  const requiresInteractiveReview = data["requiresInteractiveReview"];
+  const allowLockScreenApproval = data["allowLockScreenApproval"];
+  return (
+    kind === "untrusted_approval" ||
+    trustLevel === "untrusted" ||
+    riskLevel === "high" ||
+    riskLevel === "critical" ||
+    requiresInteractiveReview === true ||
+    requiresInteractiveReview === "true" ||
+    allowLockScreenApproval === false ||
+    allowLockScreenApproval === "false"
+  );
 }
 
 export function parseNavigationDeepLink(url: string): MobileDeepLinkEvent | null {
@@ -130,8 +146,16 @@ export function buildPushDeepLinkEvent(
     typeof data["threadId"] === "string" && data["threadId"].length > 0
       ? data["threadId"]
       : undefined;
+  const decisionId =
+    typeof data["decisionId"] === "string" && data["decisionId"].length > 0
+      ? data["decisionId"]
+      : undefined;
+  const verificationRunId =
+    typeof data["verificationRunId"] === "string" && data["verificationRunId"].length > 0
+      ? data["verificationRunId"]
+      : undefined;
 
-  if (!hostId && !projectId && !threadId) {
+  if (!hostId && !projectId && !threadId && !decisionId && !verificationRunId) {
     return null;
   }
 
@@ -144,6 +168,12 @@ export function buildPushDeepLinkEvent(
   }
   if (threadId) {
     params.set("threadId", threadId);
+  }
+  if (decisionId) {
+    params.set("decisionId", decisionId);
+  }
+  if (verificationRunId) {
+    params.set("verificationRunId", verificationRunId);
   }
   if (isLockScreenApprovalBlocked(data)) {
     params.set("requiresInAppApproval", "1");

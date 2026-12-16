@@ -888,8 +888,19 @@ describe("Phase 5 server end-to-end integration", () => {
     );
     await localWs.waitForFrame((f) => f.t === "command.ack" && f.commandId === "cmd-pair");
 
+    const unauthWs = new WebSocket(server.wsGateway.baseWsUrl);
+    const unauthClose = await new Promise<{ readonly code: number; readonly reason: string }>(
+      (resolve, reject) => {
+        unauthWs.once("close", (code, reason) => {
+          resolve({ code, reason: reason.toString("utf8") });
+        });
+        unauthWs.once("error", reject);
+      },
+    );
+    expect(unauthClose.code).toBe(4401);
+
     const remoteWs = await WsClient.connect(
-      `${server.wsUrl}?token=${encodeURIComponent(issuedFrame.issued.token)}`,
+      `${server.wsGateway.baseWsUrl}?token=${encodeURIComponent(issuedFrame.issued.token)}`,
       { "tailscale-user-login": "alice@example.com" },
     );
     remoteWs.send({ t: "subscribe", projectId: "p-drain", liveThreads: [] });

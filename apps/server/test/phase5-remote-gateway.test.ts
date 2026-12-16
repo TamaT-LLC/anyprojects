@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   type ClientFrame,
   isPairedDeviceActive,
+  LOCAL_WS_TOKEN_HEADER,
   REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
   type ServerFrame,
 } from "@anyprojects/contracts";
@@ -166,6 +167,7 @@ interface Harness {
   readonly pairing: DevicePairingService;
   readonly gateway: WsGateway;
   readonly wsUrl: string;
+  readonly baseWsUrl: string;
   readonly port: number;
   readonly clients: TestWsClient[];
 }
@@ -213,13 +215,14 @@ async function createHarness(): Promise<Harness> {
     return { pairedDevices };
   });
 
-  const { port, wsUrl } = await gateway.start();
+  const { port, wsUrl, baseWsUrl } = await gateway.start();
   const harness: Harness = {
     mainDb,
     commandQueue,
     pairing,
     gateway,
     wsUrl,
+    baseWsUrl,
     port,
     clients: [],
   };
@@ -332,9 +335,19 @@ describe("WsGateway Phase 5 remote authentication and scope enforcement", () => 
     expect(dumped).not.toContain(issued.token.slice(issued.device.tokenPrefix.length));
   });
 
-  it("treats loopback connections without remote headers as local and includes pairedDevices in snapshot", async () => {
+  it("requires localToken on loopback WS/HTTP and treats authenticated loopback as local", async () => {
     const h = await createHarness();
     const issued = h.pairing.issueToken({ deviceName: "Phone" });
+
+    // Direct loopback without localToken MUST fail with 4401 / HTTP 401
+    await expectWsRejected(
+      h.baseWsUrl,
+      {},
+      WS_CLOSE_REMOTE_AUTH_REQUIRED,
+      WS_CLOSE_REMOTE_AUTH_REQUIRED_REASON,
+    );
+    const unauthHealth = await httpGet(h.port, "/health");
+    expect(unauthHealth.statusCode).toBe(401);
 
     const client = await TestWsClient.connect(h.wsUrl);
     h.clients.push(client);
@@ -347,7 +360,9 @@ describe("WsGateway Phase 5 remote authentication and scope enforcement", () => 
       expect(frame.state.pairedDevices?.[issued.device.id]?.id).toBe(issued.device.id);
     }
 
-    const health = await httpGet(h.port, "/health");
+    const health = await httpGet(h.port, "/health", {
+      [LOCAL_WS_TOKEN_HEADER]: h.gateway.localWsToken,
+    });
     expect(health.statusCode).toBe(200);
     expect(JSON.parse(health.body)).toMatchObject({
       ok: true,
@@ -365,13 +380,13 @@ describe("WsGateway Phase 5 remote authentication and scope enforcement", () => 
     async ({ headers }) => {
       const h = await createHarness();
       await expectWsRejected(
-        h.wsUrl,
+        h.baseWsUrl,
         { headers },
         WS_CLOSE_REMOTE_AUTH_REQUIRED,
         WS_CLOSE_REMOTE_AUTH_REQUIRED_REASON,
       );
       await expectWsRejected(
-        `${h.wsUrl}?token=apd_invalid`,
+        `${h.baseWsUrl}?token=apd_invalid`,
         { headers },
         WS_CLOSE_REMOTE_AUTH_REQUIRED,
         WS_CLOSE_REMOTE_AUTH_REQUIRED_REASON,
@@ -391,7 +406,7 @@ describe("WsGateway Phase 5 remote authentication and scope enforcement", () => 
     const issued = h.pairing.issueToken({ deviceName: "iPad Pro", scope: "supervisor" });
 
     const queryClient = await TestWsClient.connect(
-      `${h.wsUrl}?token=${encodeURIComponent(issued.token)}`,
+      `${h.baseWsUrl}?token=${encodeURIComponent(issued.token)}`,
       { headers: { "Tailscale-User-Login": "alice@ts.net" } },
     );
     h.clients.push(queryClient);
@@ -409,7 +424,7 @@ describe("WsGateway Phase 5 remote authentication and scope enforcement", () => 
       expect(snap1.state.pairedDevices).toBeUndefined();
     }
 
-    const bearerClient = await TestWsClient.connect(h.wsUrl, {
+    const bearerClient = await TestWsClient.connect(h.baseWsUrl, {
       headers: {
         Host: "mac.tailnet.ts.net",
         Authorization: `Bearer ${issued.token}`,
@@ -449,10 +464,10 @@ describe("WsGateway Phase 5 remote authentication and scope enforcement", () => 
     const supToken = h.pairing.issueToken({ deviceName: "Supervisor Phone", scope: "supervisor" });
     const fullToken = h.pairing.issueToken({ deviceName: "Full Laptop", scope: "full" });
 
-    const supClient = await TestWsClient.connect(h.wsUrl, {
+    const supClient = await TestWsClient.connect(h.baseWsUrl, {
       headers: { Authorization: `Bearer ${supToken.token}`, "x-anyprojects-remote": "1" },
     });
-    const fullClient = await TestWsClient.connect(h.wsUrl, {
+    const fullClient = await TestWsClient.connect(h.baseWsUrl, {
       headers: { Authorization: `Bearer ${fullToken.token}`, "x-anyprojects-remote": "1" },
     });
     h.clients.push(supClient, fullClient);
@@ -538,8 +553,8 @@ describe("WsGateway Phase 5 remote authentication and scope enforcement", () => 
     const d1 = h.pairing.issueToken({ deviceName: "D1" });
     const d2 = h.pairing.issueToken({ deviceName: "D2" });
 
-    const c1 = await TestWsClient.connect(`${h.wsUrl}?token=${d1.token}`);
-    const c2 = await TestWsClient.connect(`${h.wsUrl}?token=${d2.token}`);
+    const c1 = await TestWsClient.connect(`${h.baseWsUrl}?token=${d1.token}`);
+    const c2 = await TestWsClient.connect(`${h.baseWsUrl}?token=${d2.token}`);
     h.clients.push(c1, c2);
 
     const closed1 = c1.waitForClose();
@@ -566,7 +581,7 @@ describe("WsGateway Phase 5 remote authentication and scope enforcement", () => 
 
     const issuer = await TestWsClient.connect(h.wsUrl);
     const otherLocal = await TestWsClient.connect(h.wsUrl);
-    const otherRemote = await TestWsClient.connect(`${h.wsUrl}?token=${remoteIssued.token}`);
+    const otherRemote = await TestWsClient.connect(`${h.baseWsUrl}?token=${remoteIssued.token}`);
     h.clients.push(issuer, otherLocal, otherRemote);
 
     const minted = h.pairing.issueToken({ deviceName: "New Device", scope: "supervisor" });
@@ -675,13 +690,14 @@ describe("WsGateway Phase 5 remote authentication and scope enforcement", () => 
       port: 0,
       remoteAuthenticator,
     });
-    const { wsUrl, port } = await gateway.start();
+    const { wsUrl, baseWsUrl, port } = await gateway.start();
     const h: Harness = {
       mainDb,
       commandQueue,
       pairing,
       gateway,
       wsUrl,
+      baseWsUrl,
       port,
       clients: [],
     };
@@ -694,7 +710,7 @@ describe("WsGateway Phase 5 remote authentication and scope enforcement", () => 
       ttlMs: 1_000,
     });
 
-    const remote = await TestWsClient.connect(`${wsUrl}?token=${shortLived.token}`);
+    const remote = await TestWsClient.connect(`${baseWsUrl}?token=${shortLived.token}`);
     h.clients.push(remote);
     remote.send({ t: "subscribe", projectId, liveThreads: [coordThreadId] });
     await remote.waitFor((f) => f.t === "snapshot");
@@ -777,7 +793,10 @@ describe("WsGateway Phase 5 remote authentication and scope enforcement", () => 
       if (snap.t === "snapshot") {
         expect(snap.state.authContext).toEqual({ mode: "local", scope: "local" });
       }
-      const health = await httpGet(h.port, "/health", { Origin: origin });
+      const health = await httpGet(h.port, "/health", {
+        Origin: origin,
+        [LOCAL_WS_TOKEN_HEADER]: h.gateway.localWsToken,
+      });
       expect(health.statusCode).toBe(200);
     }
 
@@ -791,13 +810,16 @@ describe("WsGateway Phase 5 remote authentication and scope enforcement", () => 
       await expect(
         TestWsClient.connect(h.wsUrl, { headers: { Origin: badOrigin } }),
       ).rejects.toThrow(/403|Unexpected server response/);
-      const health = await httpGet(h.port, "/health", { Origin: badOrigin });
+      const health = await httpGet(h.port, "/health", {
+        Origin: badOrigin,
+        [LOCAL_WS_TOKEN_HEADER]: h.gateway.localWsToken,
+      });
       expect(health.statusCode).toBe(401);
     }
 
     // Remote Tailscale browser origin with a valid device token is still authenticated as remote.
     const remoteClient = await TestWsClient.connect(
-      `${h.wsUrl}?token=${encodeURIComponent(issued.token)}`,
+      `${h.baseWsUrl}?token=${encodeURIComponent(issued.token)}`,
       {
         headers: {
           Host: "mac.tailnet.ts.net",
@@ -838,13 +860,14 @@ describe("WsGateway Phase 5 remote authentication and scope enforcement", () => 
       remoteAuthenticator,
       authSweepIntervalMs: 25,
     });
-    const { wsUrl, port } = await gateway.start();
+    const { wsUrl, baseWsUrl, port } = await gateway.start();
     harnesses.push({
       mainDb,
       commandQueue,
       pairing,
       gateway,
       wsUrl,
+      baseWsUrl,
       port,
       clients: [],
     });
@@ -854,7 +877,7 @@ describe("WsGateway Phase 5 remote authentication and scope enforcement", () => 
       scope: "supervisor",
       ttlMs: 1_000,
     });
-    const remote = await TestWsClient.connect(`${wsUrl}?token=${shortLived.token}`);
+    const remote = await TestWsClient.connect(`${baseWsUrl}?token=${shortLived.token}`);
     harnesses[harnesses.length - 1]?.clients.push(remote);
 
     // Flushing streams must not clear authSweepTimer.
@@ -914,7 +937,7 @@ describe("WS Arena preview lifecycle", () => {
     const local = await TestWsClient.connect(h.wsUrl);
     h.clients.push(local);
     const issued = h.pairing.issueToken({ deviceName: "Remote", scope: "full" });
-    const remote = await TestWsClient.connect(`${h.wsUrl}?token=${issued.token}`, {
+    const remote = await TestWsClient.connect(`${h.baseWsUrl}?token=${issued.token}`, {
       headers: { "Tailscale-User-Login": "tester" },
     });
     h.clients.push(remote);

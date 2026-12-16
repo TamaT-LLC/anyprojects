@@ -49,9 +49,33 @@ describe("buildNativeNotificationSpec", () => {
       "reminder_triggered",
       "conflict_detected",
       "drain_ready",
+      "decision_requested",
+      "verification_ready",
     ] as const) {
       expect(buildNativeNotificationSpec(makeEvent({ id: kind, kind })).kind).toBe(kind);
     }
+  });
+
+  it("elevates critical or untrusted decision_requested notifications to critical urgency", () => {
+    const criticalSpec = buildNativeNotificationSpec(
+      makeEvent({
+        id: "d-crit",
+        kind: "decision_requested",
+        riskLevel: "critical",
+        title: "Unsandboxed verification requested",
+      }),
+    );
+    expect(criticalSpec.urgency).toBe("critical");
+
+    const normalSpec = buildNativeNotificationSpec(
+      makeEvent({
+        id: "d-low",
+        kind: "decision_requested",
+        riskLevel: "low",
+        title: "Choose approach",
+      }),
+    );
+    expect(normalSpec.urgency).toBe("normal");
   });
 });
 
