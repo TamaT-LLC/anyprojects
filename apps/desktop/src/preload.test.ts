@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   type ContextBridgeLike,
@@ -103,5 +105,11 @@ describe("preload desktop bridge", () => {
     };
     const bridge = exposeDesktopBridge(contextBridge, fake.ipc);
     expect(exposed.get(DESKTOP_BRIDGE_GLOBAL)).toBe(bridge);
+  });
+
+  it("keeps preload.ts free of Node built-in imports", () => {
+    const preloadSource = readFileSync(path.join(import.meta.dirname, "preload.ts"), "utf8");
+    expect(preloadSource).not.toMatch(/from\s+["']node:/);
+    expect(preloadSource).not.toMatch(/\brequire\s*\(/);
   });
 });

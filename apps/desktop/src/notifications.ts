@@ -52,6 +52,8 @@ const KIND_PRESENTATION: Readonly<Record<DesktopNotificationKind, KindPresentati
   conflict_detected: { heading: "Conflict Detected", urgency: "normal", silent: false },
   worker_finished: { heading: null, urgency: "low", silent: true },
   drain_ready: { heading: "Ready to Install Update", urgency: "normal", silent: false },
+  decision_requested: { heading: "Decision Required", urgency: "normal", silent: false },
+  verification_ready: { heading: "Verification Complete", urgency: "low", silent: true },
 };
 
 /** Pure mapping from a daemon event to the native notification we show. */
@@ -60,13 +62,18 @@ export function buildNativeNotificationSpec(
 ): NativeNotificationSpec {
   const presentation = KIND_PRESENTATION[event.kind];
   const useHeading = presentation.heading !== null && presentation.heading !== event.title;
+  const urgency: NotificationUrgency =
+    event.kind === "decision_requested" &&
+    (event.riskLevel === "critical" || event.trustLevel === "untrusted")
+      ? "critical"
+      : presentation.urgency;
   return {
     id: event.id,
     kind: event.kind,
     title: useHeading && presentation.heading ? presentation.heading : event.title,
     ...(useHeading ? { subtitle: event.title } : {}),
     body: event.body,
-    urgency: presentation.urgency,
+    urgency,
     silent: presentation.silent,
   };
 }

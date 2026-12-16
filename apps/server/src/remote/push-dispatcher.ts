@@ -1,5 +1,6 @@
 import type {
   CompanionRouteEndpoint,
+  DecisionRiskLevel,
   DesktopNotificationEvent,
   DesktopNotificationKind,
   EncryptedRouteHintEnvelope,
@@ -37,7 +38,12 @@ export interface PushRelayPayload {
   readonly permissionId?: string;
   readonly suggestionId?: string;
   readonly arenaId?: string;
+  readonly decisionId?: string;
+  readonly verificationRunId?: string;
   readonly trustLevel?: "trusted" | "untrusted";
+  readonly riskLevel?: DecisionRiskLevel;
+  readonly requiresInteractiveReview?: boolean;
+  readonly allowLockScreenApproval?: boolean;
   readonly encryptedRoutesHint?: EncryptedRouteHintEnvelope;
 }
 
@@ -137,6 +143,25 @@ export function validatePushRelayUrl(
   return `${parsed.origin}/v1/push`;
 }
 
+/**
+ * Lock-screen quick-approval actions MUST be blocked whenever `trustLevel === "untrusted"`,
+ * `riskLevel` is `"high"` or `"critical"`, or `requiresInteractiveReview === true` (docs/05 §2.2, §6.4).
+ */
+export function isLockScreenQuickApprovalBlocked(
+  event: Pick<
+    DesktopNotificationEvent,
+    "kind" | "trustLevel" | "riskLevel" | "requiresInteractiveReview"
+  >,
+): boolean {
+  return (
+    event.kind === "untrusted_approval" ||
+    event.trustLevel === "untrusted" ||
+    event.riskLevel === "high" ||
+    event.riskLevel === "critical" ||
+    event.requiresInteractiveReview === true
+  );
+}
+
 function isKindEnabledByFilter(
   kind: DesktopNotificationKind,
   filter: PushSubscriptionFilter,
@@ -156,6 +181,10 @@ function isKindEnabledByFilter(
       return filter.reminderTriggered;
     case "conflict_detected":
       return filter.conflictDetected;
+    case "decision_requested":
+      return filter.decisionRequested ?? true;
+    case "verification_ready":
+      return filter.verificationReady ?? true;
     case "drain_ready":
       return false;
   }
@@ -177,6 +206,10 @@ function redactedTitleForKind(kind: DesktopNotificationKind): string {
       return "Reminder";
     case "conflict_detected":
       return "Conflict detected";
+    case "decision_requested":
+      return "Decision required";
+    case "verification_ready":
+      return "Verification ready";
     case "drain_ready":
       return "Daemon status";
   }
@@ -203,6 +236,12 @@ function buildPushRelayPayload(
     }
   }
 
+  const lockScreenBlocked = isLockScreenQuickApprovalBlocked(event);
+  const isApprovalKind =
+    event.kind === "untrusted_approval" ||
+    event.kind === "permission_requested" ||
+    event.kind === "decision_requested";
+
   if (sub.privacyMode === "redacted") {
     return {
       hostId,
@@ -213,7 +252,14 @@ function buildPushRelayPayload(
       title: redactedTitleForKind(event.kind),
       body: "Open AnyProjects to view details",
       projectId: null,
-      ...(event.kind === "untrusted_approval" ? { trustLevel: "untrusted" as const } : {}),
+      ...(event.kind === "untrusted_approval" || event.trustLevel === "untrusted"
+        ? { trustLevel: "untrusted" as const }
+        : {}),
+      ...(event.riskLevel !== undefined ? { riskLevel: event.riskLevel } : {}),
+      ...(event.requiresInteractiveReview === true || lockScreenBlocked
+        ? { requiresInteractiveReview: true }
+        : {}),
+      ...(isApprovalKind ? { allowLockScreenApproval: !lockScreenBlocked } : {}),
       ...(encryptedRoutesHint !== undefined ? { encryptedRoutesHint } : {}),
     };
   }
@@ -231,7 +277,16 @@ function buildPushRelayPayload(
     ...(event.permissionId !== undefined ? { permissionId: event.permissionId } : {}),
     ...(event.suggestionId !== undefined ? { suggestionId: event.suggestionId } : {}),
     ...(event.arenaId !== undefined ? { arenaId: event.arenaId } : {}),
+    ...(event.decisionId !== undefined ? { decisionId: event.decisionId } : {}),
+    ...(event.verificationRunId !== undefined
+      ? { verificationRunId: event.verificationRunId }
+      : {}),
     ...(event.trustLevel !== undefined ? { trustLevel: event.trustLevel } : {}),
+    ...(event.riskLevel !== undefined ? { riskLevel: event.riskLevel } : {}),
+    ...(event.requiresInteractiveReview === true || lockScreenBlocked
+      ? { requiresInteractiveReview: true }
+      : {}),
+    ...(isApprovalKind ? { allowLockScreenApproval: !lockScreenBlocked } : {}),
     ...(encryptedRoutesHint !== undefined ? { encryptedRoutesHint } : {}),
   };
 }

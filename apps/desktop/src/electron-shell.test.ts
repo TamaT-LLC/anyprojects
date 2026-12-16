@@ -26,9 +26,12 @@ import {
   type BrowserWindowLike,
   buildRendererUrl,
   type ConfirmRequest,
+  createAnyProjectsDesktopShell,
   type DesktopDaemonService,
   type ElectronHost,
+  LOCAL_WS_TOKEN_FILE_NAME,
   type PreventableEvent,
+  readLocalWsToken,
 } from "./electron-shell.js";
 import type { LaunchAgentConfig } from "./launchd.js";
 import type { NativeNotificationSpec } from "./notifications.js";
@@ -298,10 +301,29 @@ function createHarness(
 }
 
 describe("buildRendererUrl", () => {
-  it("sets the port query parameter on the renderer URL", () => {
+  it("sets the port and optional localToken query parameters on the renderer URL", () => {
     expect(buildRendererUrl("file:///app/index.html", 43125)).toBe(
       "file:///app/index.html?port=43125",
     );
+    expect(buildRendererUrl("file:///app/index.html", 43125, "apl_token_123")).toBe(
+      "file:///app/index.html?port=43125&localToken=apl_token_123",
+    );
+    expect(buildRendererUrl("file:///app/index.html?localToken=apl_stale", 43125, null)).toBe(
+      "file:///app/index.html?port=43125",
+    );
+  });
+
+  it("reads <dataDir>/local-ws.token safely and rejects malformed tokens", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "anyprojects-desktop-token-"));
+    try {
+      expect(readLocalWsToken(dir)).toBeNull();
+      writeFileSync(path.join(dir, LOCAL_WS_TOKEN_FILE_NAME), "not_apl_prefix\n", "utf8");
+      expect(readLocalWsToken(dir)).toBeNull();
+      writeFileSync(path.join(dir, LOCAL_WS_TOKEN_FILE_NAME), "  apl_valid_secret_123  \n", "utf8");
+      expect(readLocalWsToken(dir)).toBe("apl_valid_secret_123");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -676,6 +698,44 @@ describe("AnyProjectsDesktopShell", () => {
     expect(h.shownNotifications.map((n) => n.spec.title)).toContain("Live push");
 
     await shell.dispose();
+  });
+
+  it("reloads the renderer URL when <dataDir>/local-ws.token rotates after daemon restart", async () => {
+    const h = createHarness();
+    const dir = mkdtempSync(path.join(tmpdir(), "anyprojects-desktop-rotate-"));
+    try {
+      const tokenPath = path.join(dir, LOCAL_WS_TOKEN_FILE_NAME);
+      writeFileSync(tokenPath, "apl_initial_token_abc\n", "utf8");
+
+      const composed = createAnyProjectsDesktopShell({
+        host: h.host,
+        homeDir: dir,
+        dataDir: dir,
+        uid: 501,
+        electronExecutablePath: "/Applications/AnyProjects.app/Contents/MacOS/AnyProjects",
+        serverEntryPath: "/app/server/cli.js",
+        preloadPath: "/app/preload.cjs",
+        rendererBaseUrl: "file:///app/web/index.html",
+        applyUpdate: async () => undefined,
+        startHidden: true,
+      });
+
+      composed.shell.applyStatus(makeStatus({ wsPort: 43125 }));
+      composed.shell.openWindow();
+      expect(h.windows[0]?.loadedUrls[0]).toBe(
+        "file:///app/web/index.html?port=43125&localToken=apl_initial_token_abc",
+      );
+
+      // Simulate daemon restart writing a rotated local-ws.token
+      writeFileSync(tokenPath, "apl_rotated_token_xyz\n", "utf8");
+      composed.shell.applyStatus(makeStatus({ wsPort: 43125 }));
+      expect(h.windows[0]?.loadedUrls.at(-1)).toBe(
+        "file:///app/web/index.html?port=43125&localToken=apl_rotated_token_xyz",
+      );
+      await composed.shell.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

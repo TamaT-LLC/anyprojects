@@ -81,14 +81,29 @@ function countPendingPermissionsFromSnapshot(
   if (!isPlainRecord(state)) {
     return 0;
   }
-  const permissions = state["permissions"];
-  if (!isPlainRecord(permissions)) {
-    return 0;
-  }
+  const coveredPermissionIds = new Set<string>();
   let count = 0;
-  for (const perm of Object.values(permissions)) {
-    if (isPlainRecord(perm) && perm["status"] === "pending") {
-      count += 1;
+  const decisions = state["decisions"];
+  if (isPlainRecord(decisions)) {
+    for (const decision of Object.values(decisions)) {
+      if (isPlainRecord(decision) && decision["status"] === "pending") {
+        count += 1;
+        if (decision["kind"] === "permission" && typeof decision["sourceRefId"] === "string") {
+          coveredPermissionIds.add(decision["sourceRefId"]);
+        }
+      }
+    }
+  }
+  const permissions = state["permissions"];
+  if (isPlainRecord(permissions)) {
+    for (const perm of Object.values(permissions)) {
+      if (
+        isPlainRecord(perm) &&
+        perm["status"] === "pending" &&
+        (typeof perm["id"] !== "string" || !coveredPermissionIds.has(perm["id"]))
+      ) {
+        count += 1;
+      }
     }
   }
   return count;
