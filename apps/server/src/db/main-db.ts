@@ -6,9 +6,14 @@ import type {
   CircuitBreakerState,
   CoordinatorInboxItem,
   CoordinatorViolation,
+  Decision,
+  DecisionKind,
+  DecisionStatus,
   EngineCircuitStatus,
   EngineId,
   EngineSessionStatus,
+  ExecutionPlan,
+  ExecutionPlanNode,
   FailoverSuggestion,
   FailoverSuggestionStatus,
   IdempotencyClass,
@@ -16,6 +21,7 @@ import type {
   InboxItemStatus,
   LibraryItem,
   LibraryState,
+  MaxRepairAttempts,
   MessageItem,
   ModelFamily,
   OutboxEffectType,
@@ -29,6 +35,9 @@ import type {
   PushPlatform,
   PushPrivacyMode,
   PushSubscriptionFilter,
+  RepositoryVerificationSpec,
+  ReviewVerdict,
+  RoutingOutcome,
   RoutingPreset,
   SafeModeState,
   SharedContextAuthorRole,
@@ -52,6 +61,8 @@ import type {
   ToolCallItem,
   TrustLevel,
   Turn,
+  VerificationRun,
+  VerificationRunStatus,
   WorkerRoutingMetadata,
   WorkspaceProjectionSnapshot,
 } from "@anyprojects/contracts";
@@ -85,9 +96,26 @@ import {
   type RawSubscriptionDedupeRow,
   type RawSubscriptionRow,
 } from "./phase5-rows.js";
+import { migratePhase7Schema } from "./phase7-migration.js";
+import {
+  mapDecisionRow,
+  mapExecutionPlanNodeRow,
+  mapExecutionPlanRow,
+  mapReviewVerdictRow,
+  mapRoutingOutcomeRow,
+  mapVerificationRunRow,
+  mapVerificationSpecRow,
+  type RawDecisionRow,
+  type RawExecutionPlanNodeRow,
+  type RawExecutionPlanRow,
+  type RawRepositoryVerificationSpecRow,
+  type RawReviewVerdictRow,
+  type RawRoutingOutcomeRow,
+  type RawVerificationRunRow,
+} from "./phase7-rows.js";
 import { LIBRARY_COLUMNS, MAIN_DB_INDEXES_SQL, MAIN_DB_SCHEMA_SQL } from "./schema.js";
 
-const MAIN_DB_SCHEMA_VERSION = 7;
+const MAIN_DB_SCHEMA_VERSION = 8;
 function canFastSubstringMatchJson(value: string): boolean {
   if (value.length === 0) {
     return false;
@@ -368,6 +396,8 @@ interface RawProjectRow extends LibraryRow {
   worktree_setup_script: string | null;
   routing_preset?: string | null;
   require_independent_review?: number | null;
+  auto_repair_enabled?: number | null;
+  max_repair_attempts?: number | null;
   created_at: number;
   updated_at: number;
 }
@@ -409,6 +439,10 @@ interface RawThreadRow extends LibraryRow {
   latest_checkpoint_summary: string | null;
   latest_checkpoint_ref: string | null;
   conflict_thread_ids_json: string;
+  repair_attempts_since_user?: number | null;
+  pending_verification_turn_id?: string | null;
+  plan_id?: string | null;
+  plan_node_id?: string | null;
   revision: number;
   created_at: number;
   updated_at: number;
@@ -697,6 +731,15 @@ function mapProject(row: RawProjectRow): Project {
       row.require_independent_review !== undefined && row.require_independent_review !== null
         ? row.require_independent_review !== 0
         : true,
+    autoRepairEnabled:
+      row.auto_repair_enabled !== undefined && row.auto_repair_enabled !== null
+        ? row.auto_repair_enabled !== 0
+        : false,
+    maxRepairAttempts: (row.max_repair_attempts === 1 ||
+    row.max_repair_attempts === 2 ||
+    row.max_repair_attempts === 3
+      ? row.max_repair_attempts
+      : 2) as MaxRepairAttempts,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -789,6 +832,10 @@ function mapThread(row: RawThreadRow): Thread {
     latestCheckpointSummary: row.latest_checkpoint_summary,
     latestCheckpointRef: row.latest_checkpoint_ref,
     conflictThreadIds,
+    repairAttemptsSinceUser: row.repair_attempts_since_user ?? 0,
+    pendingVerificationTurnId: row.pending_verification_turn_id ?? null,
+    planId: row.plan_id ?? null,
+    planNodeId: row.plan_node_id ?? null,
     revision: row.revision,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -1119,9 +1166,9 @@ export class MainDb {
             .prepare(
               `SELECT
                  (SELECT COUNT(*) FROM pragma_table_info('projects')
-                  WHERE name IN ('library_status', 'library_changed_at', 'library_version')) +
+                  WHERE name IN ('library_status', 'library_changed_at', 'library_version', 'auto_repair_enabled', 'max_repair_attempts')) +
                  (SELECT COUNT(*) FROM pragma_table_info('threads')
-                  WHERE name IN ('library_status', 'library_changed_at', 'library_version', 'repo_id', 'requires_worktree')) +
+                  WHERE name IN ('library_status', 'library_changed_at', 'library_version', 'repo_id', 'requires_worktree', 'repair_attempts_since_user', 'pending_verification_turn_id', 'plan_id', 'plan_node_id')) +
                  (SELECT COUNT(*) FROM pragma_table_info('project_repositories')
                   WHERE name IN ('attached', 'checkout_identity')) +
                  (SELECT COUNT(*) FROM pragma_table_info('arenas')
@@ -1129,19 +1176,32 @@ export class MainDb {
                  (SELECT COUNT(*) FROM pragma_table_info('device_tokens')
                   WHERE name IN ('auth_method', 'public_key_spki', 'public_key_fingerprint', 'route_hint_key_hex')) +
                  (SELECT COUNT(*) FROM sqlite_master
-                  WHERE type = 'table' AND name IN ('device_push_subscriptions', 'push_token_claims', 'companion_settings')) AS cnt`,
+                  WHERE type = 'table' AND name IN (
+                    'device_push_subscriptions', 'push_token_claims', 'companion_settings',
+                    'repository_verification_specs', 'verification_runs', 'review_verdicts',
+                    'decisions', 'execution_plans', 'execution_plan_nodes', 'routing_outcomes'
+                  )) +
+                 (SELECT CASE WHEN EXISTS (
+                    SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turns' AND sql LIKE '%verification_repair%'
+                  ) THEN 1 ELSE 0 END) AS cnt`,
             )
             .get() as { cnt: number } | undefined
         )?.cnt ?? 0,
-      ) === 18;
+      ) === 32;
     if (!hasRequiredSchema) {
+      this.writer.exec(MAIN_DB_SCHEMA_SQL);
+      migratePhase7Schema(this.writer);
       const libraryEntries = Object.entries(LIBRARY_COLUMNS) as Array<[string, string]>;
       this.writer.transaction(() => {
-        this.writer.exec(MAIN_DB_SCHEMA_SQL);
         ensureColumns(this.writer, "projects", [
           ...libraryEntries,
           ["routing_preset", "TEXT NOT NULL DEFAULT 'balanced'"],
           ["require_independent_review", "INTEGER NOT NULL DEFAULT 1"],
+          ["auto_repair_enabled", "INTEGER NOT NULL DEFAULT 0"],
+          [
+            "max_repair_attempts",
+            "INTEGER NOT NULL DEFAULT 2 CHECK (max_repair_attempts BETWEEN 1 AND 3)",
+          ],
         ]);
         ensureColumns(this.writer, "project_repositories", [
           ["attached", "INTEGER NOT NULL DEFAULT 1"],
@@ -1156,6 +1216,10 @@ export class MainDb {
           ["remind_note", "TEXT"],
           ["routing_json", "TEXT"],
           ["used_families_json", "TEXT"],
+          ["repair_attempts_since_user", "INTEGER NOT NULL DEFAULT 0"],
+          ["pending_verification_turn_id", "TEXT"],
+          ["plan_id", "TEXT"],
+          ["plan_node_id", "TEXT"],
         ]);
         // 旧 Worker だけを一度移行する。以降の NULL は明示的な Git なしの指定。
         if (addedThreadCols.has("repo_id")) {
@@ -1991,6 +2055,61 @@ export class MainDb {
       }
     }
 
+    const verificationSpecs: Record<string, RepositoryVerificationSpec> = {};
+    for (const spec of this.listRepositoryVerificationSpecs()) {
+      verificationSpecs[spec.repoId] = spec;
+    }
+
+    const verificationRuns: Record<string, VerificationRun> = {};
+    for (const run of this.listVerificationRuns()) {
+      verificationRuns[run.id] = run;
+    }
+
+    const reviewVerdicts: Record<string, ReviewVerdict> = {};
+    for (const verdict of this.listReviewVerdicts()) {
+      reviewVerdicts[verdict.id] = verdict;
+    }
+
+    const decisions: Record<string, Decision> = {};
+    for (const dec of this.listDecisions()) {
+      decisions[dec.id] = dec;
+    }
+
+    const executionPlans: Record<string, ExecutionPlan> = {};
+    for (const plan of this.listExecutionPlans()) {
+      executionPlans[plan.id] = plan;
+    }
+
+    const executionPlanNodes: Record<string, ExecutionPlanNode[]> = {};
+    for (const node of this.listExecutionPlanNodes()) {
+      const list = executionPlanNodes[node.planId] ?? [];
+      list.push(node);
+      executionPlanNodes[node.planId] = list;
+    }
+
+    const routingOutcomes: Record<string, RoutingOutcome> = {};
+    for (const outcome of this.listRoutingOutcomes()) {
+      routingOutcomes[outcome.id] = outcome;
+    }
+
+    const repoBaseShaByRepoId: Record<string, string> = {};
+    const baseAdvancedRows = this.prepareRead(
+      `SELECT payload_json
+       FROM event_log
+       WHERE event_type = 'RepositoryBaseAdvanced'
+       ORDER BY seq ASC`,
+    ).all() as Array<{ payload_json: string }>;
+    for (const row of baseAdvancedRows) {
+      const parsed = parseJsonRecord(row.payload_json);
+      if (
+        parsed &&
+        typeof parsed["repoId"] === "string" &&
+        typeof parsed["currentBaseSha"] === "string"
+      ) {
+        repoBaseShaByRepoId[parsed["repoId"]] = parsed["currentBaseSha"];
+      }
+    }
+
     return {
       projects,
       repositories,
@@ -2018,6 +2137,14 @@ export class MainDb {
       pendingHandoverByThread,
       subscriptions: this.readSubscriptionsMap(),
       subscriptionDedupeKeys: this.readSubscriptionDedupeKeyMap(),
+      verificationSpecs,
+      verificationRuns,
+      reviewVerdicts,
+      decisions,
+      executionPlans,
+      executionPlanNodes,
+      routingOutcomes,
+      repoBaseShaByRepoId,
     };
   }
 
@@ -2375,6 +2502,50 @@ export class MainDb {
       }
     }
 
+    const verificationSpecs: Record<string, RepositoryVerificationSpec> = {};
+    const verificationRuns: Record<string, VerificationRun> = {};
+    const reviewVerdicts: Record<string, ReviewVerdict> = {};
+    const executionPlans: Record<string, ExecutionPlan> = {};
+    const executionPlanNodes: Record<string, ExecutionPlanNode[]> = {};
+    if (!isUnregisteredScope) {
+      for (const spec of this.listRepositoryVerificationSpecs(projectId || undefined)) {
+        verificationSpecs[spec.repoId] = spec;
+      }
+      for (const run of this.listVerificationRuns(projectId || undefined)) {
+        verificationRuns[run.id] = run;
+      }
+      for (const verdict of this.listReviewVerdicts(projectId || undefined)) {
+        reviewVerdicts[verdict.id] = verdict;
+      }
+      for (const plan of this.listExecutionPlans(projectId || undefined)) {
+        executionPlans[plan.id] = plan;
+        executionPlanNodes[plan.id] = [];
+      }
+      for (const node of this.listExecutionPlanNodes()) {
+        const list = executionPlanNodes[node.planId];
+        if (list) {
+          list.push(node);
+        }
+      }
+    }
+
+    const decisions: Record<string, Decision> = {};
+    if (projectId === CHAT_SCOPE) {
+      for (const dec of this.listDecisions({ projectId: null })) {
+        decisions[dec.id] = dec;
+      }
+    } else if (projectId === "") {
+      for (const dec of this.listDecisions()) {
+        if (dec.projectId === null || Object.hasOwn(projects, dec.projectId)) {
+          decisions[dec.id] = dec;
+        }
+      }
+    } else if (!isUnregisteredScope) {
+      for (const dec of this.listDecisions({ projectId })) {
+        decisions[dec.id] = dec;
+      }
+    }
+
     const state: WorkspaceProjectionSnapshot = {
       projectId,
       libraryItems,
@@ -2398,6 +2569,12 @@ export class MainDb {
       engineCircuits,
       failoverSuggestions,
       subscriptions: isUnregisteredScope ? {} : this.readSubscriptionsMap(projectId || undefined),
+      verificationSpecs,
+      verificationRuns,
+      reviewVerdicts,
+      decisions,
+      executionPlans,
+      executionPlanNodes,
       ...(safeMode !== undefined ? { safeMode } : {}),
     };
 
@@ -2662,6 +2839,7 @@ export class MainDb {
     const rows = this.prepareRead(
       `SELECT * FROM outbox
        WHERE idempotency_class = 'idempotent'
+         AND effect_type NOT IN ('START_TURN', 'RUN_VERIFICATION')
          AND status IN ('pending', 'processing')
        ORDER BY created_seq ASC`,
     ).all() as RawOutboxRow[];
@@ -2679,7 +2857,7 @@ export class MainDb {
     const res = this.prepareWrite(
       `UPDATE outbox
        SET status = 'abandoned', last_error = ?, updated_at = ?
-       WHERE idempotency_class = 'at-most-once'
+       WHERE (idempotency_class = 'at-most-once' OR effect_type IN ('START_TURN', 'RUN_VERIFICATION'))
          AND status IN ('pending', 'processing')`,
     ).run(reason, now);
     return res.changes;
@@ -4317,6 +4495,199 @@ export class MainDb {
       btwMetaJson: row.btw_meta_json,
       createdAt: row.created_at,
     }));
+  }
+
+  listInflightVerificationRuns(): VerificationRun[] {
+    const rows = this.prepareRead(
+      `SELECT *
+       FROM verification_runs
+       WHERE status IN ('queued', 'awaiting_approval', 'running')
+       ORDER BY started_at ASC`,
+    ).all() as RawVerificationRunRow[];
+    return rows.map(mapVerificationRunRow);
+  }
+
+  listPendingPermissionDecisions(): Decision[] {
+    const rows = this.prepareRead(
+      `SELECT *
+       FROM decisions
+       WHERE kind = 'permission' AND status = 'pending'
+       ORDER BY created_at ASC`,
+    ).all() as RawDecisionRow[];
+    return rows.map(mapDecisionRow);
+  }
+
+  getDecision(id: string): Decision | null {
+    const row = this.prepareRead(`SELECT * FROM decisions WHERE id = ?`).get(id) as
+      | RawDecisionRow
+      | undefined;
+    return row ? mapDecisionRow(row) : null;
+  }
+
+  listDecisions(
+    filter?:
+      | string
+      | null
+      | {
+          readonly projectId?: string | null;
+          readonly threadId?: string;
+          readonly status?: DecisionStatus;
+          readonly kind?: DecisionKind;
+        },
+  ): Decision[] {
+    const opts =
+      filter === undefined
+        ? {}
+        : typeof filter === "string" || filter === null
+          ? { projectId: filter === CHAT_SCOPE ? null : filter }
+          : filter;
+
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+
+    if (opts.projectId !== undefined) {
+      if (opts.projectId === null || opts.projectId === CHAT_SCOPE) {
+        clauses.push(`project_id IS NULL`);
+      } else {
+        clauses.push(`project_id = ?`);
+        params.push(opts.projectId);
+      }
+    }
+    if (opts.threadId !== undefined) {
+      clauses.push(`thread_id = ?`);
+      params.push(opts.threadId);
+    }
+    if (opts.status !== undefined) {
+      clauses.push(`status = ?`);
+      params.push(opts.status);
+    }
+    if (opts.kind !== undefined) {
+      clauses.push(`kind = ?`);
+      params.push(opts.kind);
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.prepareRead(`SELECT * FROM decisions ${where} ORDER BY created_at ASC`).all(
+      ...params,
+    ) as RawDecisionRow[];
+    return rows.map(mapDecisionRow);
+  }
+
+  getVerificationRun(id: string): VerificationRun | null {
+    const row = this.prepareRead(`SELECT * FROM verification_runs WHERE id = ?`).get(id) as
+      | RawVerificationRunRow
+      | undefined;
+    return row ? mapVerificationRunRow(row) : null;
+  }
+
+  listVerificationRuns(
+    filter?:
+      | string
+      | {
+          readonly projectId?: string;
+          readonly repoId?: string;
+          readonly threadId?: string;
+          readonly status?: VerificationRunStatus;
+        },
+  ): VerificationRun[] {
+    const opts =
+      filter === undefined ? {} : typeof filter === "string" ? { projectId: filter } : filter;
+
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (opts.projectId !== undefined) {
+      clauses.push(`project_id = ?`);
+      params.push(opts.projectId);
+    }
+    if (opts.repoId !== undefined) {
+      clauses.push(`repo_id = ?`);
+      params.push(opts.repoId);
+    }
+    if (opts.threadId !== undefined) {
+      clauses.push(`thread_id = ?`);
+      params.push(opts.threadId);
+    }
+    if (opts.status !== undefined) {
+      clauses.push(`status = ?`);
+      params.push(opts.status);
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.prepareRead(
+      `SELECT * FROM verification_runs ${where} ORDER BY started_at ASC`,
+    ).all(...params) as RawVerificationRunRow[];
+    return rows.map(mapVerificationRunRow);
+  }
+
+  getRepositoryVerificationSpec(repoId: string): RepositoryVerificationSpec | null {
+    const row = this.prepareRead(
+      `SELECT * FROM repository_verification_specs WHERE repo_id = ?`,
+    ).get(repoId) as RawRepositoryVerificationSpecRow | undefined;
+    return row ? mapVerificationSpecRow(row) : null;
+  }
+
+  listRepositoryVerificationSpecs(projectId?: string): RepositoryVerificationSpec[] {
+    const rows = (
+      projectId
+        ? this.prepareRead(
+            `SELECT * FROM repository_verification_specs WHERE project_id = ? ORDER BY updated_at ASC`,
+          ).all(projectId)
+        : this.prepareRead(
+            `SELECT * FROM repository_verification_specs ORDER BY updated_at ASC`,
+          ).all()
+    ) as RawRepositoryVerificationSpecRow[];
+    return rows.map(mapVerificationSpecRow);
+  }
+
+  listReviewVerdicts(projectId?: string): ReviewVerdict[] {
+    const rows = (
+      projectId
+        ? this.prepareRead(
+            `SELECT * FROM review_verdicts WHERE project_id = ? ORDER BY created_at ASC`,
+          ).all(projectId)
+        : this.prepareRead(`SELECT * FROM review_verdicts ORDER BY created_at ASC`).all()
+    ) as RawReviewVerdictRow[];
+    return rows.map(mapReviewVerdictRow);
+  }
+
+  getExecutionPlan(id: string): ExecutionPlan | null {
+    const row = this.prepareRead(`SELECT * FROM execution_plans WHERE id = ?`).get(id) as
+      | RawExecutionPlanRow
+      | undefined;
+    return row ? mapExecutionPlanRow(row) : null;
+  }
+
+  listExecutionPlans(projectId?: string): ExecutionPlan[] {
+    const rows = (
+      projectId
+        ? this.prepareRead(
+            `SELECT * FROM execution_plans WHERE project_id = ? ORDER BY created_at ASC`,
+          ).all(projectId)
+        : this.prepareRead(`SELECT * FROM execution_plans ORDER BY created_at ASC`).all()
+    ) as RawExecutionPlanRow[];
+    return rows.map(mapExecutionPlanRow);
+  }
+
+  listExecutionPlanNodes(planId?: string): ExecutionPlanNode[] {
+    const rows = (
+      planId
+        ? this.prepareRead(
+            `SELECT * FROM execution_plan_nodes WHERE plan_id = ? ORDER BY rowid ASC`,
+          ).all(planId)
+        : this.prepareRead(`SELECT * FROM execution_plan_nodes ORDER BY rowid ASC`).all()
+    ) as RawExecutionPlanNodeRow[];
+    return rows.map(mapExecutionPlanNodeRow);
+  }
+
+  listRoutingOutcomes(projectId?: string): RoutingOutcome[] {
+    const rows = (
+      projectId
+        ? this.prepareRead(
+            `SELECT * FROM routing_outcomes WHERE project_id = ? ORDER BY recorded_at ASC`,
+          ).all(projectId)
+        : this.prepareRead(`SELECT * FROM routing_outcomes ORDER BY recorded_at ASC`).all()
+    ) as RawRoutingOutcomeRow[];
+    return rows.map(mapRoutingOutcomeRow);
   }
 
   close(): void {

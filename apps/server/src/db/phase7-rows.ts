@@ -1,0 +1,372 @@
+import {
+  type Decision,
+  type DecisionBlockingScope,
+  type DecisionDefaultOnIdle,
+  type DecisionEvidenceRef,
+  type DecisionKind,
+  type DecisionOption,
+  type DecisionRiskLevel,
+  type DecisionStatus,
+  EMPTY_TEST_DELTA_SUMMARY,
+  type EngineId,
+  type ExecutionPlan,
+  type ExecutionPlanNode,
+  type ExecutionPlanNodeStatus,
+  type ExecutionPlanStatus,
+  type ExecutionPlanTemplate,
+  type ModelFamily,
+  type PermissionEnvelope,
+  type PlanNodeStage,
+  type RepositoryVerificationSpec,
+  type ReviewFinding,
+  type ReviewIndependence,
+  type ReviewVerdict,
+  type ReviewVerdictKind,
+  type RoutingOutcome,
+  type RoutingSlot,
+  type TestDeltaSummary,
+  type TrustLevel,
+  type VerificationCommandSpec,
+  type VerificationFailureKind,
+  type VerificationRequestedScope,
+  type VerificationRun,
+  type VerificationRunStatus,
+  type VerificationSandboxMode,
+} from "@anyprojects/contracts";
+
+export interface RawRepositoryVerificationSpecRow {
+  repo_id: string;
+  project_id: string;
+  commands_json: string;
+  surface_globs_json: string;
+  test_globs_json: string;
+  spec_hash: string;
+  updated_at: number;
+}
+
+export interface RawVerificationRunRow {
+  id: string;
+  project_id: string;
+  repo_id: string;
+  thread_id: string;
+  turn_id: string | null;
+  checkpoint_ref: string;
+  base_ref: string | null;
+  base_target?: string | null;
+  base_sha: string | null;
+  head_tree_hash: string | null;
+  merged_tree_hash: string | null;
+  verified_commit_sha: string | null;
+  spec_hash: string;
+  requested_scope: string;
+  adoptable: number;
+  executed_command_ids_json: string;
+  status: string;
+  failure_kind: string | null;
+  exit_code: number | null;
+  failed_command_id: string | null;
+  error_kind: string | null;
+  log_blob_sha256: string | null;
+  log_digest: string | null;
+  surface_touched: number;
+  upstream_locked_tests_touched: number;
+  touched_surface_paths_json: string;
+  test_delta_json: string;
+  conflicting_files_json: string;
+  sandbox_mode: string | null;
+  env_fingerprint: string | null;
+  started_at: number;
+  ended_at: number | null;
+}
+
+export interface RawReviewVerdictRow {
+  id: string;
+  project_id: string;
+  repo_id: string | null;
+  reviewer_thread_id: string;
+  target_thread_id: string;
+  target_tree_hash: string;
+  verdict: string;
+  independence: string;
+  reviewer_family: string;
+  summary: string;
+  findings_json: string;
+  created_at: number;
+}
+
+export interface RawDecisionRow {
+  id: string;
+  project_id: string | null;
+  thread_id: string | null;
+  kind: string;
+  status: string;
+  trust_level: string;
+  source_ref_id: string;
+  risk_level?: string | null;
+  reason?: string | null;
+  question: string;
+  options_json: string;
+  recommended_option_id: string | null;
+  evidence_json: string | null;
+  blocking_scope_json: string;
+  default_on_idle: string;
+  chosen_option_id: string | null;
+  response_note: string | null;
+  created_at: number;
+  resolved_at: number | null;
+}
+
+export interface RawExecutionPlanRow {
+  id: string;
+  project_id: string;
+  coordinator_thread_id: string;
+  title: string;
+  goal: string;
+  template: string;
+  status: string;
+  permission_envelope_json: string;
+  revision: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface RawExecutionPlanNodeRow {
+  plan_id: string;
+  node_id: string;
+  stage: string;
+  title: string;
+  prompt: string;
+  repo_id: string;
+  depends_on_json: string;
+  scope_hints_json: string;
+  lock_upstream_tests: number;
+  locked_test_paths_json: string;
+  requested_slot: string | null;
+  assigned_thread_id: string | null;
+  status: string;
+  verified_run_id: string | null;
+}
+
+export interface RawRoutingOutcomeRow {
+  id: string;
+  project_id: string;
+  repo_id: string | null;
+  thread_id: string;
+  slot: string;
+  profile_id: string;
+  engine: string;
+  family: string;
+  first_pass_verified: number | null;
+  repair_attempts: number;
+  final_verified: number | null;
+  adopted: number;
+  arena_group_id: string | null;
+  recorded_at: number;
+}
+
+function parseJsonSafe<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) {
+    return fallback;
+  }
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function parseStringArraySafe(raw: string | null | undefined): string[] {
+  const parsed = parseJsonSafe<unknown>(raw, []);
+  if (!Array.isArray(parsed)) {
+    return [];
+  }
+  return parsed.filter((v): v is string => typeof v === "string");
+}
+
+function isDecisionRiskLevel(value: unknown): value is DecisionRiskLevel {
+  return value === "low" || value === "medium" || value === "high" || value === "critical";
+}
+
+export function mapVerificationSpecRow(
+  row: RawRepositoryVerificationSpecRow,
+): RepositoryVerificationSpec {
+  const commandsRaw = parseJsonSafe<unknown>(row.commands_json, []);
+  const commands = Array.isArray(commandsRaw) ? (commandsRaw as VerificationCommandSpec[]) : [];
+  return {
+    repoId: row.repo_id,
+    projectId: row.project_id,
+    commands,
+    surfaceGlobs: parseStringArraySafe(row.surface_globs_json),
+    testGlobs: parseStringArraySafe(row.test_globs_json),
+    specHash: row.spec_hash,
+    updatedAt: Number(row.updated_at),
+  };
+}
+
+export function mapVerificationRunRow(row: RawVerificationRunRow): VerificationRun {
+  const parsedDelta = parseJsonSafe<Partial<TestDeltaSummary>>(row.test_delta_json, {});
+  const touchedSurfacePaths = parseStringArraySafe(row.touched_surface_paths_json);
+  const testDelta: TestDeltaSummary = {
+    verificationSurfaceTouched: row.surface_touched !== 0,
+    touchedSurfacePaths:
+      touchedSurfacePaths.length > 0
+        ? touchedSurfacePaths
+        : (parsedDelta.touchedSurfacePaths ?? EMPTY_TEST_DELTA_SUMMARY.touchedSurfacePaths),
+    upstreamLockedTestsTouched: row.upstream_locked_tests_touched !== 0,
+    testFilesAdded: Number(parsedDelta.testFilesAdded ?? 0),
+    testFilesModified: Number(parsedDelta.testFilesModified ?? 0),
+    testFilesDeleted: Number(parsedDelta.testFilesDeleted ?? 0),
+    skipMarkersAdded: Number(parsedDelta.skipMarkersAdded ?? 0),
+    skipMarkersRemoved: Number(parsedDelta.skipMarkersRemoved ?? 0),
+  };
+
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    repoId: row.repo_id,
+    threadId: row.thread_id,
+    turnId: row.turn_id,
+    checkpointRef: row.checkpoint_ref,
+    baseRef: row.base_ref,
+    ...(row.base_target === "local" || row.base_target === "remote"
+      ? { baseTarget: row.base_target }
+      : {}),
+    baseSha: row.base_sha,
+    headTreeHash: row.head_tree_hash,
+    mergedTreeHash: row.merged_tree_hash,
+    verifiedCommitSha: row.verified_commit_sha,
+    specHash: row.spec_hash,
+    requestedScope: row.requested_scope as VerificationRequestedScope,
+    adoptable: row.adoptable !== 0,
+    executedCommandIds: parseStringArraySafe(row.executed_command_ids_json),
+    status: row.status as VerificationRunStatus,
+    failureKind: (row.failure_kind as VerificationFailureKind | null) ?? null,
+    exitCode: row.exit_code !== null && row.exit_code !== undefined ? Number(row.exit_code) : null,
+    failedCommandId: row.failed_command_id,
+    errorKind: row.error_kind,
+    logBlobSha256: row.log_blob_sha256,
+    logDigest: row.log_digest,
+    testDelta,
+    conflictingFiles: parseStringArraySafe(row.conflicting_files_json),
+    sandboxMode: (row.sandbox_mode as VerificationSandboxMode | null) ?? null,
+    envFingerprint: row.env_fingerprint,
+    startedAt: Number(row.started_at),
+    endedAt: row.ended_at !== null && row.ended_at !== undefined ? Number(row.ended_at) : null,
+  };
+}
+
+export function mapReviewVerdictRow(row: RawReviewVerdictRow): ReviewVerdict {
+  const findingsRaw = parseJsonSafe<unknown>(row.findings_json, []);
+  const findings = Array.isArray(findingsRaw) ? (findingsRaw as ReviewFinding[]) : [];
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    repoId: row.repo_id,
+    reviewerThreadId: row.reviewer_thread_id,
+    targetThreadId: row.target_thread_id,
+    targetTreeHash: row.target_tree_hash,
+    verdict: row.verdict as ReviewVerdictKind,
+    independence: row.independence as ReviewIndependence,
+    reviewerFamily: row.reviewer_family as ModelFamily,
+    summary: row.summary,
+    findings,
+    createdAt: Number(row.created_at),
+  };
+}
+
+export function mapDecisionRow(row: RawDecisionRow): Decision {
+  const optionsRaw = parseJsonSafe<unknown>(row.options_json, []);
+  const options = Array.isArray(optionsRaw) ? (optionsRaw as DecisionOption[]) : [];
+  const evidence = row.evidence_json
+    ? parseJsonSafe<DecisionEvidenceRef | null>(row.evidence_json, null)
+    : null;
+  const blockingScope = parseJsonSafe<DecisionBlockingScope>(row.blocking_scope_json, {
+    blockedThreadIds: [],
+    blockedNodeIds: [],
+    continuingCount: 0,
+    impactSummary: "",
+  });
+
+  return {
+    id: row.id,
+    projectId: row.project_id ?? null,
+    threadId: row.thread_id ?? null,
+    kind: row.kind as DecisionKind,
+    status: row.status as DecisionStatus,
+    trustLevel: (row.trust_level === "untrusted" ? "untrusted" : "trusted") as TrustLevel,
+    sourceRefId: row.source_ref_id,
+    ...(isDecisionRiskLevel(row.risk_level) ? { riskLevel: row.risk_level } : {}),
+    ...(row.reason !== undefined && row.reason !== null ? { reason: row.reason } : {}),
+    question: row.question,
+    options,
+    recommendedOptionId: row.recommended_option_id ?? null,
+    evidence,
+    blockingScope,
+    defaultOnIdle: (row.default_on_idle || "hold_blocked_continue_others") as DecisionDefaultOnIdle,
+    chosenOptionId: row.chosen_option_id ?? null,
+    responseNote: row.response_note ?? null,
+    createdAt: Number(row.created_at),
+    resolvedAt:
+      row.resolved_at !== null && row.resolved_at !== undefined ? Number(row.resolved_at) : null,
+  };
+}
+
+export function mapExecutionPlanRow(row: RawExecutionPlanRow): ExecutionPlan {
+  const permissionEnvelope = parseJsonSafe<PermissionEnvelope>(row.permission_envelope_json, {
+    allowedRepoIds: [],
+    allowWorktreeMutations: true,
+    allowedVerificationSpecHashes: {},
+    extraAllowedCommands: [],
+  });
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    coordinatorThreadId: row.coordinator_thread_id,
+    title: row.title,
+    goal: row.goal,
+    template: row.template as ExecutionPlanTemplate,
+    status: row.status as ExecutionPlanStatus,
+    permissionEnvelope,
+    revision: Number(row.revision),
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+  };
+}
+
+export function mapExecutionPlanNodeRow(row: RawExecutionPlanNodeRow): ExecutionPlanNode {
+  return {
+    planId: row.plan_id,
+    nodeId: row.node_id,
+    stage: row.stage as PlanNodeStage,
+    title: row.title,
+    prompt: row.prompt,
+    repoId: row.repo_id,
+    dependsOn: parseStringArraySafe(row.depends_on_json),
+    scopeHints: parseStringArraySafe(row.scope_hints_json),
+    lockUpstreamTests: row.lock_upstream_tests !== 0,
+    lockedTestPaths: parseStringArraySafe(row.locked_test_paths_json),
+    requestedSlot: (row.requested_slot as RoutingSlot | null) ?? null,
+    assignedThreadId: row.assigned_thread_id ?? null,
+    status: row.status as ExecutionPlanNodeStatus,
+    verifiedRunId: row.verified_run_id ?? null,
+  };
+}
+
+export function mapRoutingOutcomeRow(row: RawRoutingOutcomeRow): RoutingOutcome {
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    repoId: row.repo_id ?? null,
+    threadId: row.thread_id,
+    slot: row.slot,
+    profileId: row.profile_id,
+    engine: row.engine as EngineId,
+    family: row.family as ModelFamily,
+    firstPassVerified: row.first_pass_verified === null ? null : row.first_pass_verified !== 0,
+    repairAttempts: Number(row.repair_attempts),
+    finalVerified: row.final_verified === null ? null : row.final_verified !== 0,
+    adopted: row.adopted !== 0,
+    arenaGroupId: row.arena_group_id ?? null,
+    recordedAt: Number(row.recorded_at),
+  };
+}
