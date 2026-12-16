@@ -9,23 +9,65 @@ import {
   readFile,
   readlink,
   realpath,
+  rename,
   rm,
   stat,
   unlink,
   utimes,
+  writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
 const SAFE_REF_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const HEX_OID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
 
 export const CHECKPOINT_REF_PREFIX = "refs/anyprojects/checkpoints";
+export const VERIFIED_REF_PREFIX = "refs/anyprojects/verified";
+export const PR_HEAD_REF_PREFIX = "refs/anyprojects/pr-heads";
 export const BASE_COMMIT_MARKER = "anyprojects-base-commit";
+export const MERGE_PARENT_MARKER = "anyprojects-merge-parent";
+export const MERGE_CONFLICTS_MARKER = "anyprojects-merge-conflicts.json";
 export const SETUP_ARTIFACTS_MARKER = "anyprojects-setup-artifacts.json";
 export const SETUP_STATUS_MARKER = "anyprojects-setup-status.json";
+
+export type VerificationAdoptGateErrorCode =
+  | "UNVERIFIED_RUN"
+  | "NOT_ADOPTABLE"
+  | "STALE_HEAD_TREE"
+  | "STALE_BASE"
+  | "STALE_REMOTE_BASE"
+  | "STALE_SPEC"
+  | "LOCKED_TESTS_TOUCHED"
+  | "BASE_BRANCH_NOT_LOCAL"
+  | "MISSING_CHECKPOINT";
+
+export class VerificationAdoptGateError extends Error {
+  readonly code: VerificationAdoptGateErrorCode;
+
+  constructor(code: VerificationAdoptGateErrorCode, message: string) {
+    super(`[${code}] ${message}`);
+    this.name = "VerificationAdoptGateError";
+    this.code = code;
+  }
+}
+
+export class MergeConflictUnresolvedError extends Error {
+  readonly reason = "merge_conflict_unresolved" as const;
+  readonly conflictedPaths: readonly string[];
+
+  constructor(conflictedPaths: readonly string[], message?: string) {
+    super(
+      message ??
+        `Merge conflict markers or unmerged entries remain in: ${conflictedPaths.join(", ")}`,
+    );
+    this.name = "MergeConflictUnresolvedError";
+    this.conflictedPaths = conflictedPaths;
+  }
+}
 
 const ISOLATED_GIT_ENV_KEYS = [
   "GIT_DIR",
@@ -861,6 +903,17 @@ export function buildCheckpointRefName(threadId: string, turnId: string): string
   return `${CHECKPOINT_REF_PREFIX}/${threadId}/${turnId}`;
 }
 
+export function buildVerifiedRefName(threadId: string, runId: string): string {
+  assertSafeRefSegment("threadId", threadId);
+  assertSafeRefSegment("runId", runId);
+  return `${VERIFIED_REF_PREFIX}/${threadId}/${runId}`;
+}
+
+export function buildPrHeadRefName(threadId: string): string {
+  assertSafeRefSegment("threadId", threadId);
+  return `${PR_HEAD_REF_PREFIX}/${threadId}`;
+}
+
 function assertSafeRefSegment(label: string, value: string): void {
   if (
     !SAFE_REF_SEGMENT_RE.test(value) ||
@@ -975,6 +1028,313 @@ export class RepoSemaphorePool {
   }
 }
 
+export const defaultRepoSemaphorePool = new RepoSemaphorePool();
+
+export interface StageCleanWorktreeTreeOptions {
+  readonly worktreePath: string;
+  readonly repoId?: string;
+  readonly parentCommit?: string;
+  readonly semaphores?: RepoSemaphorePool;
+  readonly rejectDivergentStagedChanges?: boolean;
+  readonly rejectDivergentMessagePrefix?: string;
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
+}
+
+export interface StageCleanWorktreeTreeResult {
+  readonly treeSha: string;
+  readonly hasUncommittedChanges: boolean;
+}
+
+async function atomicWriteTextFile(targetPath: string, content: string): Promise<void> {
+  const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    await writeFile(tmpPath, content, "utf8");
+    await rename(tmpPath, targetPath);
+  } catch (err) {
+    await rm(tmpPath, { force: true }).catch(() => undefined);
+    throw err;
+  }
+}
+
+export async function unstageSetupArtifactsInTargetIndex(params: {
+  readonly worktreePath: string;
+  readonly gitDir: string;
+  readonly indexEnv: NodeJS.ProcessEnv;
+  readonly parentCommit?: string | null;
+  readonly preferSingleFullIndexScan?: boolean;
+  readonly runGitInIndex: StagedGitRunner;
+}): Promise<void> {
+  const setupRecords = await readWorktreeSetupArtifactRecordsFromGitDir(params.gitDir, {
+    strict: true,
+  });
+  if (setupRecords.length === 0) {
+    return;
+  }
+  const setupArtifacts = await filterUnchangedStagedSetupArtifactPaths(
+    params.worktreePath,
+    setupRecords,
+    params.runGitInIndex,
+    params.indexEnv,
+    params.parentCommit ?? null,
+    params.preferSingleFullIndexScan !== undefined
+      ? { preferSingleFullIndexScan: params.preferSingleFullIndexScan }
+      : undefined,
+  );
+  if (setupArtifacts.length === 0) {
+    return;
+  }
+  for (const chunk of chunkPathsByByteBudget(setupArtifacts)) {
+    const recordedPaths = new Set(chunk);
+    const cachedRes = await params.runGitInIndex([
+      "--literal-pathspecs",
+      "ls-files",
+      "--cached",
+      "-z",
+      "--",
+      ...chunk,
+    ]);
+    if (cachedRes.exitCode !== 0) {
+      throw new Error(
+        `Failed to inspect staged setup paths in ${params.worktreePath}: ${cachedRes.stderr || cachedRes.stdout}`,
+      );
+    }
+    const pathSet = new Set(
+      cachedRes.stdout.split("\0").filter((entry) => recordedPaths.has(entry)),
+    );
+    if (params.parentCommit) {
+      const parentTreeRes = await params.runGitInIndex([
+        "--literal-pathspecs",
+        "ls-tree",
+        "--name-only",
+        "-r",
+        "-z",
+        params.parentCommit,
+        "--",
+        ...chunk,
+      ]);
+      if (parentTreeRes.exitCode !== 0) {
+        throw new Error(
+          `Failed to inspect parent tree ${params.parentCommit} in ${params.worktreePath}: ${parentTreeRes.stderr || parentTreeRes.stdout}`,
+        );
+      }
+      for (const entry of parentTreeRes.stdout.split("\0")) {
+        if (recordedPaths.has(entry)) {
+          pathSet.add(entry);
+        }
+      }
+    }
+    const pathsToRestore = [...pathSet];
+    if (pathsToRestore.length === 0) {
+      continue;
+    }
+    const restoreRes = params.parentCommit
+      ? await params.runGitInIndex([
+          "--literal-pathspecs",
+          "reset",
+          "-q",
+          params.parentCommit,
+          "--",
+          ...pathsToRestore,
+        ])
+      : await params.runGitInIndex([
+          "--literal-pathspecs",
+          "rm",
+          "--cached",
+          "--ignore-unmatch",
+          "-q",
+          "--",
+          ...pathsToRestore,
+        ]);
+    if (restoreRes.exitCode !== 0) {
+      throw new Error(
+        `Failed to exclude setup artifacts in ${params.worktreePath}: ${restoreRes.stderr || restoreRes.stdout}`,
+      );
+    }
+  }
+}
+
+export async function stageCleanWorktreeTreeUnlocked(
+  options: Omit<StageCleanWorktreeTreeOptions, "semaphores" | "repoId">,
+): Promise<StageCleanWorktreeTreeResult> {
+  const worktreePath = resolve(options.worktreePath);
+  const baseEnv = createIsolatedGitEnv();
+  const statusRes = await runGit(
+    worktreePath,
+    ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    baseEnv,
+    true,
+    false,
+    options.signal,
+    options.timeoutMs,
+  );
+  if (statusRes.exitCode !== 0) {
+    throw new Error(
+      `Failed to inspect worktree ${worktreePath}: ${statusRes.stderr || statusRes.stdout}`,
+    );
+  }
+  if (statusRes.stdout.replace(/\0/g, "").trim().length === 0) {
+    const baseTreeRef = options.parentCommit ? `${options.parentCommit}^{tree}` : "HEAD^{tree}";
+    const treeRes = await runGit(
+      worktreePath,
+      ["rev-parse", "--verify", baseTreeRef],
+      baseEnv,
+      true,
+      true,
+      options.signal,
+      options.timeoutMs,
+    );
+    if (treeRes.exitCode !== 0 || treeRes.stdout.trim().length === 0) {
+      throw new Error(`Failed to resolve clean worktree tree in ${worktreePath}`);
+    }
+    return { treeSha: treeRes.stdout.trim(), hasUncommittedChanges: false };
+  }
+
+  const fastPaths = await resolveGitPathsFast(worktreePath);
+  let realIndexPath = fastPaths?.indexPath ?? null;
+  let gitDir = fastPaths?.gitDir ?? null;
+  if (realIndexPath === null || gitDir === null) {
+    const [indexPathRes, gitDirRes] = await Promise.all([
+      runGit(
+        worktreePath,
+        ["rev-parse", "--git-path", "index"],
+        baseEnv,
+        false,
+        true,
+        options.signal,
+        options.timeoutMs,
+      ),
+      runGit(
+        worktreePath,
+        ["rev-parse", "--git-dir"],
+        baseEnv,
+        false,
+        true,
+        options.signal,
+        options.timeoutMs,
+      ),
+    ]);
+    realIndexPath = isAbsolute(indexPathRes.stdout)
+      ? indexPathRes.stdout
+      : resolve(worktreePath, indexPathRes.stdout);
+    gitDir = isAbsolute(gitDirRes.stdout)
+      ? gitDirRes.stdout
+      : resolve(worktreePath, gitDirRes.stdout);
+  }
+
+  let resolvedParent = options.parentCommit;
+  if (!resolvedParent) {
+    const headRes = await runGit(
+      worktreePath,
+      ["rev-parse", "--verify", "HEAD^{commit}"],
+      baseEnv,
+      true,
+      true,
+      options.signal,
+      options.timeoutMs,
+    );
+    resolvedParent = headRes.exitCode === 0 ? headRes.stdout.trim() : undefined;
+  }
+
+  if (options.rejectDivergentStagedChanges) {
+    const setupRecords = await readWorktreeSetupArtifactRecordsFromGitDir(gitDir, {
+      strict: true,
+    });
+    const unchangedSetup =
+      setupRecords.length > 0
+        ? new Set(
+            await filterUnchangedStagedSetupArtifactPaths(
+              worktreePath,
+              setupRecords,
+              (args) =>
+                runGit(worktreePath, args, baseEnv, true, false, options.signal, options.timeoutMs),
+              baseEnv,
+              resolvedParent ?? null,
+            ),
+          )
+        : undefined;
+    const divergent = findDivergentStagedWorktreePaths(statusRes.stdout, unchangedSetup);
+    if (divergent.length > 0) {
+      const prefix =
+        options.rejectDivergentMessagePrefix ?? `Cannot adopt worktree ${worktreePath}`;
+      throw new Error(
+        `${prefix}: staged index changes differ from the working tree (${divergent.join(", ")}); commit or unstage them before adopting`,
+      );
+    }
+  }
+
+  const tmpDir = await mkdtemp(join(tmpdir(), "anyprojects-wt-tree-"));
+  const tmpIndexPath = join(tmpDir, "index");
+  try {
+    await copyIndexPreservingRacyCheck(realIndexPath, tmpIndexPath);
+    const tempEnv: NodeJS.ProcessEnv = {
+      ...baseEnv,
+      GIT_INDEX_FILE: tmpIndexPath,
+    };
+    await runGit(
+      worktreePath,
+      ["add", "-A"],
+      tempEnv,
+      false,
+      true,
+      options.signal,
+      options.timeoutMs,
+    );
+    await unstageSetupArtifactsInTargetIndex({
+      worktreePath,
+      gitDir,
+      indexEnv: tempEnv,
+      parentCommit: resolvedParent ?? null,
+      preferSingleFullIndexScan: true,
+      runGitInIndex: (args) =>
+        runGit(worktreePath, args, tempEnv, true, false, options.signal, options.timeoutMs),
+    });
+    const stagedTreeRes = await runGit(
+      worktreePath,
+      ["write-tree"],
+      tempEnv,
+      false,
+      true,
+      options.signal,
+      options.timeoutMs,
+    );
+    return { treeSha: stagedTreeRes.stdout.trim(), hasUncommittedChanges: true };
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Stages the worktree into a temporary `GIT_INDEX_FILE` under the repository's `Semaphore(1)`,
+ * excluding unchanged `worktreeSetupScript` artifacts, and returns the resulting tree hash.
+ */
+export async function stageCleanWorktreeTree(
+  options: StageCleanWorktreeTreeOptions,
+): Promise<StageCleanWorktreeTreeResult> {
+  const worktreePath = resolve(options.worktreePath);
+  const semaphores = options.semaphores ?? defaultRepoSemaphorePool;
+  const lockKey = await resolvePhysicalRepoLockKey(worktreePath, options.repoId ?? worktreePath, {
+    ...(options.signal ? { signal: options.signal } : {}),
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+  });
+  return semaphores.runExclusive(
+    lockKey,
+    () => stageCleanWorktreeTreeUnlocked(options),
+    options.signal,
+  );
+}
+
+/**
+ * Computes the live worktree tree SHA under per-repo `Semaphore(1)` using the exact same
+ * setup-script artifact exclusions as checkpoint creation.
+ */
+export async function computeLiveWorktreeTreeHash(
+  options: StageCleanWorktreeTreeOptions,
+): Promise<string> {
+  const res = await stageCleanWorktreeTree(options);
+  return res.treeSha;
+}
+
 export interface GitExecResult {
   readonly stdout: string;
   readonly stderr: string;
@@ -988,12 +1348,16 @@ async function runGit(
   env?: NodeJS.ProcessEnv,
   allowNonZero = false,
   trimOutput = true,
+  signal?: AbortSignal,
+  timeoutMs?: number,
 ): Promise<GitExecResult> {
   try {
     const { stdout, stderr } = await execFileAsync("git", [...args], {
       cwd,
       env: env ?? createIsolatedGitEnv(),
-      maxBuffer: 16 * 1024 * 1024,
+      maxBuffer: 32 * 1024 * 1024,
+      ...(signal ? { signal } : {}),
+      ...(timeoutMs !== undefined ? { timeout: timeoutMs } : {}),
     });
     return {
       stdout: trimOutput ? stdout.trimEnd() : stdout,
@@ -1005,13 +1369,24 @@ async function runGit(
       stdout?: string;
       stderr?: string;
       code?: number | string;
+      killed?: boolean;
     };
+    if (
+      signal?.aborted ||
+      execErr.name === "AbortError" ||
+      execErr.code === "ABORT_ERR" ||
+      execErr.killed
+    ) {
+      throw err instanceof Error ? err : new Error(String(err));
+    }
+    const execFailed = typeof execErr.code !== "number";
     const exitCode = typeof execErr.code === "number" ? execErr.code : 1;
     if (allowNonZero) {
       return {
         stdout: trimOutput ? (execErr.stdout ?? "").trimEnd() : (execErr.stdout ?? ""),
         stderr: (execErr.stderr ?? "").trimEnd(),
         exitCode,
+        ...(execFailed ? { execFailed: true } : {}),
       };
     }
     throw new Error(
@@ -1069,6 +1444,78 @@ export interface CheckpointResult {
   readonly commitSha: string;
   readonly treeSha: string;
   readonly parentSha: string | null;
+  readonly secondParentSha?: string | null;
+}
+
+export type CreateCheckpointCheckedResult =
+  | ({ readonly ok: true } & CheckpointResult)
+  | {
+      readonly ok: false;
+      readonly reason: "merge_conflict_unresolved";
+      readonly conflictedPaths: readonly string[];
+    };
+
+export interface CaptureManualCheckpointOptions {
+  readonly repoId: string;
+  readonly worktreePath: string;
+  readonly threadId: string;
+  readonly runId: string;
+  readonly latestCheckpointRef?: string | null;
+  readonly message?: string;
+}
+
+export type CaptureManualCheckpointResult =
+  | {
+      readonly ok: true;
+      readonly captured: boolean;
+      readonly checkpointRef: string;
+      readonly commitSha: string;
+      readonly treeSha: string;
+      readonly secondParentSha: string | null;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: "merge_conflict_unresolved";
+      readonly conflictedPaths: readonly string[];
+    };
+
+export interface PrepareWorktreeBaseMergeOptions {
+  readonly repoId: string;
+  readonly repoPath: string;
+  readonly worktreePath: string;
+  readonly threadId: string;
+  readonly newBaseSha: string;
+  readonly latestCheckpointRef?: string | null;
+  readonly checkpointTurnId?: string;
+  readonly message?: string;
+  readonly semaphores?: RepoSemaphorePool;
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
+}
+
+export interface PrepareWorktreeBaseMergeResult {
+  readonly ok: true;
+  readonly baseSha: string;
+  readonly checkpointRef: string | null;
+  readonly checkpointCommitSha: string;
+  readonly capturedNewCheckpoint: boolean;
+  readonly alreadyUpToDate: boolean;
+  readonly hasConflicts: boolean;
+  readonly conflictedPaths: readonly string[];
+}
+
+export interface CleanupThreadVerificationRefsOptions {
+  readonly repoPath: string;
+  readonly repoId?: string;
+  readonly threadId: string;
+  readonly includeCheckpoints?: boolean;
+  readonly semaphores?: RepoSemaphorePool;
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
+}
+
+export interface CleanupThreadVerificationRefsResult {
+  readonly deletedRefs: readonly string[];
 }
 
 export interface CleanupStaleLocksOptions {
@@ -1248,6 +1695,173 @@ export async function resolvePhysicalRepoLockKey(
   return fallbackKey;
 }
 
+function parseUnmergedIndexPaths(lsFilesUnmergedStdout: string): string[] {
+  const paths = new Set<string>();
+  for (const record of lsFilesUnmergedStdout.split("\0")) {
+    if (record.length === 0) {
+      continue;
+    }
+    const tabIdx = record.indexOf("\t");
+    if (tabIdx > 0) {
+      const filePath = record.slice(tabIdx + 1);
+      if (filePath.length > 0) {
+        paths.add(filePath);
+      }
+    }
+  }
+  return [...paths];
+}
+
+function hasConflictMarkerLine(content: Buffer): boolean {
+  // Skip binary payloads (NUL byte in initial bytes)
+  const sampleLen = Math.min(content.byteLength, 8192);
+  for (let i = 0; i < sampleLen; i += 1) {
+    if (content[i] === 0) {
+      return false;
+    }
+  }
+  const text = content.toString("utf8");
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (line.startsWith("<<<<<<< ") || line === "=======" || line.startsWith(">>>>>>> ")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export async function scanPathsForConflictMarkers(
+  worktreePath: string,
+  paths: readonly string[],
+): Promise<string[]> {
+  const uniquePaths = [...new Set(paths)].sort();
+  const flagged = new Array<boolean>(uniquePaths.length).fill(false);
+  await runWithConcurrency(uniquePaths, 8, async (relPath, index) => {
+    const absPath = join(worktreePath, relPath);
+    try {
+      const st = await lstat(absPath);
+      if (!st.isFile()) {
+        return;
+      }
+      const buf = await readFile(absPath);
+      if (hasConflictMarkerLine(buf)) {
+        flagged[index] = true;
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        return;
+      }
+      throw err;
+    }
+  });
+  return uniquePaths.filter((_, index) => flagged[index] === true);
+}
+
+async function resolveWorktreeGitPaths(worktreePath: string): Promise<{
+  readonly gitDir: string;
+  readonly commonDirRealpath: string;
+  readonly realIndexPath: string;
+}> {
+  const fastPaths = await resolveGitPathsFast(worktreePath);
+  if (fastPaths) {
+    return {
+      gitDir: fastPaths.gitDir,
+      commonDirRealpath: fastPaths.commonDirRealpath,
+      realIndexPath: fastPaths.indexPath,
+    };
+  }
+  const baseEnv = createIsolatedGitEnv();
+  const [gitDirRes, commonDirRes, indexPathRes] = await Promise.all([
+    runGit(worktreePath, ["rev-parse", "--git-dir"], baseEnv),
+    runGit(worktreePath, ["rev-parse", "--git-common-dir"], baseEnv),
+    runGit(worktreePath, ["rev-parse", "--git-path", "index"], baseEnv),
+  ]);
+  const gitDir = isAbsolute(gitDirRes.stdout)
+    ? gitDirRes.stdout
+    : resolve(worktreePath, gitDirRes.stdout);
+  const rawCommonDir = isAbsolute(commonDirRes.stdout)
+    ? commonDirRes.stdout
+    : resolve(worktreePath, commonDirRes.stdout);
+  const commonDirRealpath = await realpath(rawCommonDir);
+  const realIndexPath = isAbsolute(indexPathRes.stdout)
+    ? indexPathRes.stdout
+    : resolve(worktreePath, indexPathRes.stdout);
+  return { gitDir, commonDirRealpath, realIndexPath };
+}
+
+async function readActiveMergeParent(
+  worktreePath: string,
+  worktreeGitDir: string,
+): Promise<{
+  readonly secondParentSha: string | null;
+  readonly recordedConflicts: readonly string[];
+}> {
+  const baseEnv = createIsolatedGitEnv();
+  let markerSha: string | null = null;
+  try {
+    const raw = await readFile(join(worktreeGitDir, MERGE_PARENT_MARKER), "utf8");
+    const trimmed = raw.trim();
+    if (trimmed.length > 0) {
+      const verifyRes = await runGit(
+        worktreePath,
+        ["rev-parse", "--verify", "--quiet", `${trimmed}^{commit}`],
+        baseEnv,
+        true,
+      );
+      if (verifyRes.exitCode !== 0 || verifyRes.stdout.trim().length === 0) {
+        throw new Error(
+          `Invalid ${MERGE_PARENT_MARKER} commit ${JSON.stringify(trimmed)} in ${worktreeGitDir}`,
+        );
+      }
+      markerSha = verifyRes.stdout.trim();
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      throw err;
+    }
+  }
+
+  let mergeHeadSha: string | null = null;
+  try {
+    const rawMergeHead = await readFile(join(worktreeGitDir, "MERGE_HEAD"), "utf8");
+    const firstLine = rawMergeHead.split(/\r?\n/)[0]?.trim() ?? "";
+    if (firstLine.length > 0) {
+      const verifyRes = await runGit(
+        worktreePath,
+        ["rev-parse", "--verify", "--quiet", `${firstLine}^{commit}`],
+        baseEnv,
+        true,
+      );
+      if (verifyRes.exitCode === 0 && verifyRes.stdout.trim().length > 0) {
+        mergeHeadSha = verifyRes.stdout.trim();
+      }
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      throw err;
+    }
+  }
+
+  let recordedConflicts: string[] = [];
+  try {
+    const rawConflicts = await readFile(join(worktreeGitDir, MERGE_CONFLICTS_MARKER), "utf8");
+    const parsed = JSON.parse(rawConflicts) as unknown;
+    if (Array.isArray(parsed)) {
+      recordedConflicts = parsed.filter((p): p is string => typeof p === "string" && p.length > 0);
+    }
+  } catch {
+    recordedConflicts = [];
+  }
+
+  return {
+    secondParentSha: markerSha ?? mergeHeadSha,
+    recordedConflicts,
+  };
+}
+
 export class GitCheckpointService {
   readonly semaphores: RepoSemaphorePool;
   private readonly commitIdentityCache = new Map<
@@ -1255,14 +1869,15 @@ export class GitCheckpointService {
     { readonly hasName: boolean; readonly hasEmail: boolean; readonly expiresAt: number }
   >();
 
-  constructor(semaphores = new RepoSemaphorePool()) {
+  constructor(semaphores = defaultRepoSemaphorePool) {
     this.semaphores = semaphores;
   }
 
   /**
    * Captures the full filesystem state (including tracked edits, deletions, and untracked files)
    * into an invisible ref `refs/anyprojects/checkpoints/<threadId>/<turnId>` using a temporary
-   * GIT_INDEX_FILE, leaving the real `.git/index` and working tree completely untouched.
+   * GIT_INDEX_FILE, leaving the real `.git/index` and working tree completely untouched
+   * (unless finalizing an active `anyprojects-merge-parent` / `MERGE_HEAD` 2-parent merge).
    */
   async createCheckpoint(options: CreateCheckpointOptions): Promise<CheckpointResult> {
     const refName = buildCheckpointRefName(options.threadId, options.turnId);
@@ -1272,150 +1887,634 @@ export class GitCheckpointService {
       fastPaths?.commonDirRealpath ??
       (await resolvePhysicalRepoLockKey(worktreePath, options.repoId));
 
+    return this.semaphores.runExclusive(lockKey, async () =>
+      this.createCheckpointUnlocked(options, refName, fastPaths),
+    );
+  }
+
+  /**
+   * Same as `createCheckpoint`, returning a discriminated result when unresolved merge conflicts
+   * block 2-parent checkpoint finalization.
+   */
+  async createCheckpointChecked(
+    options: CreateCheckpointOptions,
+  ): Promise<CreateCheckpointCheckedResult> {
+    try {
+      const cp = await this.createCheckpoint(options);
+      return { ok: true, ...cp };
+    } catch (err) {
+      if (err instanceof MergeConflictUnresolvedError) {
+        return {
+          ok: false,
+          reason: "merge_conflict_unresolved",
+          conflictedPaths: err.conflictedPaths,
+        };
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Captures `refs/anyprojects/checkpoints/<threadId>/manual-<runId>` under `Semaphore(1)`
+   * ONLY when the live worktree tree (excluding setup artifacts) differs from `latestCheckpointRef`
+   * (or when `latestCheckpointRef` is missing/unresolvable).
+   */
+  async captureManualCheckpoint(
+    options: CaptureManualCheckpointOptions,
+  ): Promise<CaptureManualCheckpointResult> {
+    const manualTurnId = `manual-${options.runId}`;
+    const refName = buildCheckpointRefName(options.threadId, manualTurnId);
+    const worktreePath = resolve(options.worktreePath);
+    const fastPaths = await resolveGitPathsFast(worktreePath);
+    const lockKey =
+      fastPaths?.commonDirRealpath ??
+      (await resolvePhysicalRepoLockKey(worktreePath, options.repoId));
+
     return this.semaphores.runExclusive(lockKey, async () => {
-      let realIndexPath = fastPaths?.indexPath ?? null;
-      if (realIndexPath === null) {
-        const indexPathRes = await runGit(worktreePath, ["rev-parse", "--git-path", "index"]);
-        realIndexPath = isAbsolute(indexPathRes.stdout)
-          ? indexPathRes.stdout
-          : resolve(worktreePath, indexPathRes.stdout);
+      const gitPaths = fastPaths
+        ? {
+            gitDir: fastPaths.gitDir,
+            commonDirRealpath: fastPaths.commonDirRealpath,
+            realIndexPath: fastPaths.indexPath,
+          }
+        : await resolveWorktreeGitPaths(worktreePath);
+      const baseEnv = createIsolatedGitEnv();
+      const mergeState = await readActiveMergeParent(worktreePath, gitPaths.gitDir);
+
+      if (mergeState.secondParentSha !== null) {
+        try {
+          const cp = await this.createCheckpointUnlocked(
+            {
+              repoId: options.repoId,
+              worktreePath,
+              threadId: options.threadId,
+              turnId: manualTurnId,
+              message:
+                options.message ??
+                `anyprojects manual checkpoint thread=${options.threadId} run=${options.runId}`,
+            },
+            refName,
+            fastPaths,
+          );
+          return {
+            ok: true,
+            captured: true,
+            checkpointRef: cp.refName,
+            commitSha: cp.commitSha,
+            treeSha: cp.treeSha,
+            secondParentSha: cp.secondParentSha ?? null,
+          };
+        } catch (err) {
+          if (err instanceof MergeConflictUnresolvedError) {
+            return {
+              ok: false,
+              reason: "merge_conflict_unresolved",
+              conflictedPaths: err.conflictedPaths,
+            };
+          }
+          throw err;
+        }
       }
 
-      const tmpDir = await mkdtemp(join(tmpdir(), "anyprojects-idx-"));
-      const tmpIndexPath = join(tmpDir, "index");
-      let stagePromise: Promise<void> | null = null;
-
-      try {
-        const baseEnv = createIsolatedGitEnv();
-        const tempEnv: NodeJS.ProcessEnv = {
-          ...baseEnv,
-          GIT_INDEX_FILE: tmpIndexPath,
-        };
-
-        // Run independent read-only lookups in parallel with temporary-index staging (`git add -A`)
-        stagePromise = (async () => {
-          await copyIndexPreservingRacyCheck(realIndexPath, tmpIndexPath);
-          await runGit(worktreePath, ["add", "-A"], tempEnv);
-        })();
-        const [, headRes, setupRecords, commitIdentity] = await Promise.all([
-          stagePromise,
-          runGit(worktreePath, ["rev-parse", "--verify", "HEAD"], baseEnv, true),
-          readWorktreeSetupArtifactRecordsFromGitDir(dirname(realIndexPath), { strict: true }),
-          this.buildCommitIdentityEnv(worktreePath, baseEnv),
+      const liveSnapshot = await stageCleanWorktreeTreeUnlocked({ worktreePath });
+      const latestRef = options.latestCheckpointRef?.trim() || null;
+      if (latestRef) {
+        const [commitRes, treeRes] = await Promise.all([
+          runGit(
+            worktreePath,
+            ["rev-parse", "--verify", "--quiet", `${latestRef}^{commit}`],
+            baseEnv,
+            true,
+          ),
+          runGit(
+            worktreePath,
+            ["rev-parse", "--verify", "--quiet", `${latestRef}^{tree}`],
+            baseEnv,
+            true,
+          ),
         ]);
-        const parentSha = headRes.exitCode === 0 ? headRes.stdout.trim() : null;
+        if (
+          commitRes.exitCode === 0 &&
+          commitRes.stdout.trim().length > 0 &&
+          treeRes.exitCode === 0 &&
+          treeRes.stdout.trim() === liveSnapshot.treeSha
+        ) {
+          return {
+            ok: true,
+            captured: false,
+            checkpointRef: latestRef,
+            commitSha: commitRes.stdout.trim(),
+            treeSha: liveSnapshot.treeSha,
+            secondParentSha: null,
+          };
+        }
+      }
 
-        const setupArtifacts = await filterUnchangedStagedSetupArtifactPaths(
+      const cp = await this.createCheckpointUnlocked(
+        {
+          repoId: options.repoId,
           worktreePath,
-          setupRecords,
-          (args) => runGit(worktreePath, args, tempEnv, true),
-          tempEnv,
-          parentSha,
-          { preferSingleFullIndexScan: true },
-        );
-        if (setupArtifacts.length > 0) {
-          for (const chunk of chunkPathsByByteBudget(setupArtifacts)) {
-            const recordedPaths = new Set(chunk);
-            const cachedRes = await runGit(
+          threadId: options.threadId,
+          turnId: manualTurnId,
+          message:
+            options.message ??
+            `anyprojects manual checkpoint thread=${options.threadId} run=${options.runId}`,
+        },
+        refName,
+        fastPaths,
+      );
+      return {
+        ok: true,
+        captured: true,
+        checkpointRef: cp.refName,
+        commitSha: cp.commitSha,
+        treeSha: cp.treeSha,
+        secondParentSha: cp.secondParentSha ?? null,
+      };
+    });
+  }
+
+  /**
+   * Prepares a worker worktree to resolve a base-merge conflict (`§2.2 unmergeable`) or
+   * base-advanced semantic failure (`§3.2 #6 base_advanced_failure`) under `Semaphore(1)`.
+   */
+  async prepareWorktreeBaseMerge(
+    options: PrepareWorktreeBaseMergeOptions,
+  ): Promise<PrepareWorktreeBaseMergeResult> {
+    const worktreePath = resolve(options.worktreePath);
+    const repoPath = resolve(options.repoPath);
+    const lockKey = await resolvePhysicalRepoLockKey(worktreePath, options.repoId, {
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    });
+
+    return this.semaphores.runExclusive(
+      lockKey,
+      async () => {
+        const baseEnv = createIsolatedGitEnv();
+        const trimmedBase = options.newBaseSha.trim();
+        if (trimmedBase.length === 0 || trimmedBase.startsWith("-")) {
+          throw new Error(`Invalid newBaseSha: ${JSON.stringify(options.newBaseSha)}`);
+        }
+        const [wtPaths, repoCommonDir, baseRes] = await Promise.all([
+          resolveWorktreeGitPaths(worktreePath),
+          resolvePhysicalRepoLockKey(repoPath, options.repoId),
+          runGit(
+            repoPath,
+            ["rev-parse", "--verify", "--quiet", `${trimmedBase}^{commit}`],
+            baseEnv,
+            true,
+            true,
+            options.signal,
+            options.timeoutMs,
+          ),
+        ]);
+        if (wtPaths.commonDirRealpath !== repoCommonDir) {
+          throw new Error(`Worktree ${worktreePath} does not belong to repository ${repoPath}`);
+        }
+        if (baseRes.exitCode !== 0 || baseRes.stdout.trim().length === 0) {
+          throw new Error(
+            `Failed to resolve newBaseSha ${JSON.stringify(options.newBaseSha)} in ${repoPath}: ${baseRes.stderr}`,
+          );
+        }
+        const resolvedNewBaseSha = baseRes.stdout.trim();
+
+        // Step 1: Capture new checkpoint if live worktree tree differs from latestCheckpointRef
+        const liveSnapshot = await stageCleanWorktreeTreeUnlocked({
+          worktreePath,
+          ...(options.signal ? { signal: options.signal } : {}),
+          ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+        });
+        let checkpointRef = options.latestCheckpointRef?.trim() || null;
+        let checkpointCommitSha: string | null = null;
+        let checkpointTreeSha: string | null = null;
+        let capturedNewCheckpoint = false;
+
+        if (checkpointRef) {
+          const [cpCommitRes, cpTreeRes] = await Promise.all([
+            runGit(
               worktreePath,
-              ["--literal-pathspecs", "ls-files", "--cached", "-z", "--", ...chunk],
-              tempEnv,
-            );
-            const pathSet = new Set(
-              cachedRes.stdout.split("\0").filter((entry) => recordedPaths.has(entry)),
-            );
-            if (parentSha) {
-              const parentTreeRes = await runGit(
-                worktreePath,
-                [
-                  "--literal-pathspecs",
-                  "ls-tree",
-                  "--name-only",
-                  "-r",
-                  "-z",
-                  parentSha,
-                  "--",
-                  ...chunk,
-                ],
-                tempEnv,
-              );
-              for (const entry of parentTreeRes.stdout.split("\0")) {
-                if (recordedPaths.has(entry)) {
-                  pathSet.add(entry);
-                }
-              }
-            }
-            const pathsToRestore = [...pathSet];
-            if (pathsToRestore.length === 0) {
-              continue;
-            }
-            if (parentSha) {
-              await runGit(
-                worktreePath,
-                ["--literal-pathspecs", "reset", "-q", parentSha, "--", ...pathsToRestore],
-                tempEnv,
-              );
-            } else {
-              await runGit(
-                worktreePath,
-                [
-                  "--literal-pathspecs",
-                  "rm",
-                  "--cached",
-                  "--ignore-unmatch",
-                  "-q",
-                  "--",
-                  ...pathsToRestore,
-                ],
-                tempEnv,
-              );
-            }
+              ["rev-parse", "--verify", "--quiet", `${checkpointRef}^{commit}`],
+              baseEnv,
+              true,
+            ),
+            runGit(
+              worktreePath,
+              ["rev-parse", "--verify", "--quiet", `${checkpointRef}^{tree}`],
+              baseEnv,
+              true,
+            ),
+          ]);
+          if (
+            cpCommitRes.exitCode === 0 &&
+            cpCommitRes.stdout.trim().length > 0 &&
+            cpTreeRes.exitCode === 0 &&
+            cpTreeRes.stdout.trim() === liveSnapshot.treeSha
+          ) {
+            checkpointCommitSha = cpCommitRes.stdout.trim();
+            checkpointTreeSha = cpTreeRes.stdout.trim();
           }
         }
 
-        const treeRes = await runGit(worktreePath, ["write-tree"], tempEnv);
-        const treeSha = treeRes.stdout.trim();
-
-        const commitArgs = ["commit-tree", treeSha];
-        if (parentSha) {
-          commitArgs.push("-p", parentSha);
+        if (checkpointCommitSha === null || checkpointTreeSha === null) {
+          const turnId = options.checkpointTurnId ?? `pre-merge-${Date.now()}`;
+          const newRefName = buildCheckpointRefName(options.threadId, turnId);
+          const cp = await this.createCheckpointUnlocked(
+            {
+              repoId: options.repoId,
+              worktreePath,
+              threadId: options.threadId,
+              turnId,
+              message:
+                options.message ??
+                `anyprojects pre-merge checkpoint thread=${options.threadId} turn=${turnId}`,
+            },
+            newRefName,
+            null,
+          );
+          checkpointRef = cp.refName;
+          checkpointCommitSha = cp.commitSha;
+          checkpointTreeSha = cp.treeSha;
+          capturedNewCheckpoint = true;
         }
-        commitArgs.push(
-          "-m",
-          options.message ??
-            `anyprojects checkpoint thread=${options.threadId} turn=${options.turnId}`,
+
+        // Step 2: Advance worker branch HEAD to checkpointCommitSha and sync real index
+        const symRefRes = await runGit(
+          worktreePath,
+          ["symbolic-ref", "-q", "HEAD"],
+          baseEnv,
+          true,
+          true,
+          options.signal,
+          options.timeoutMs,
+        );
+        if (symRefRes.exitCode === 0 && symRefRes.stdout.trim().startsWith("refs/heads/")) {
+          await runGit(
+            worktreePath,
+            ["update-ref", symRefRes.stdout.trim(), checkpointCommitSha],
+            baseEnv,
+            false,
+            true,
+            options.signal,
+            options.timeoutMs,
+          );
+        } else {
+          await runGit(
+            worktreePath,
+            ["update-ref", "--no-deref", "HEAD", checkpointCommitSha],
+            baseEnv,
+            false,
+            true,
+            options.signal,
+            options.timeoutMs,
+          );
+        }
+        await runGit(
+          worktreePath,
+          ["read-tree", checkpointTreeSha],
+          baseEnv,
+          false,
+          true,
+          options.signal,
+          options.timeoutMs,
         );
 
-        let commitRes: GitExecResult;
-        try {
-          commitRes = await runGit(worktreePath, commitArgs, commitIdentity.env);
-        } catch (err) {
-          // If cached git user.name/user.email became stale mid-TTL (e.g. unset under
-          // user.useConfigOnly=true), invalidate cache and retry once with fresh identity config.
-          if (!commitIdentity.fromCache) {
-            throw err;
-          }
-          this.commitIdentityCache.delete(resolve(worktreePath));
-          const freshIdentity = await this.buildCommitIdentityEnv(worktreePath, baseEnv, true);
-          commitRes = await runGit(worktreePath, commitArgs, freshIdentity.env);
+        // Step 3: Run `git merge --no-commit --no-ff <newBaseSha>` (exit 0 or 1 valid; exit > 1 throws)
+        const identity = await this.buildCommitIdentityEnv(worktreePath, baseEnv);
+        const mergeRes = await runGit(
+          worktreePath,
+          ["merge", "--no-commit", "--no-ff", resolvedNewBaseSha],
+          identity.env,
+          true,
+          true,
+          options.signal,
+          options.timeoutMs,
+        );
+        if (mergeRes.execFailed || mergeRes.exitCode > 1) {
+          throw new Error(
+            `git merge --no-commit --no-ff ${resolvedNewBaseSha} failed in ${worktreePath} (exit ${mergeRes.exitCode}): ${mergeRes.stderr || mergeRes.stdout}`,
+          );
         }
-        const commitSha = commitRes.stdout.trim();
 
-        await runGit(worktreePath, ["update-ref", refName, commitSha], baseEnv);
+        const mergeHeadRes = await runGit(
+          worktreePath,
+          ["rev-parse", "--verify", "--quiet", "MERGE_HEAD^{commit}"],
+          baseEnv,
+          true,
+        );
+        if (mergeHeadRes.exitCode !== 0 || mergeHeadRes.stdout.trim().length === 0) {
+          return {
+            ok: true,
+            baseSha: resolvedNewBaseSha,
+            checkpointRef,
+            checkpointCommitSha,
+            capturedNewCheckpoint,
+            alreadyUpToDate: true,
+            hasConflicts: false,
+            conflictedPaths: [],
+          };
+        }
+
+        const unmergedRes = await runGit(
+          worktreePath,
+          ["ls-files", "--unmerged", "-z"],
+          baseEnv,
+          true,
+          false,
+        );
+        const conflictedPaths =
+          unmergedRes.exitCode === 0 ? parseUnmergedIndexPaths(unmergedRes.stdout) : [];
+
+        // Step 4: Record `.git/worktrees/<wt>/anyprojects-merge-parent` (and initial conflicted paths)
+        await atomicWriteTextFile(
+          join(wtPaths.gitDir, MERGE_PARENT_MARKER),
+          `${resolvedNewBaseSha}\n`,
+        );
+        if (conflictedPaths.length > 0) {
+          await atomicWriteTextFile(
+            join(wtPaths.gitDir, MERGE_CONFLICTS_MARKER),
+            JSON.stringify(conflictedPaths),
+          );
+        } else {
+          await rm(join(wtPaths.gitDir, MERGE_CONFLICTS_MARKER), { force: true }).catch(
+            () => undefined,
+          );
+        }
 
         return {
-          refName,
-          commitSha,
-          treeSha,
-          parentSha,
+          ok: true,
+          baseSha: resolvedNewBaseSha,
+          checkpointRef,
+          checkpointCommitSha,
+          capturedNewCheckpoint,
+          alreadyUpToDate: false,
+          hasConflicts: mergeRes.exitCode === 1 || conflictedPaths.length > 0,
+          conflictedPaths,
         };
-      } finally {
-        if (stagePromise) {
-          await stagePromise.catch(() => undefined);
-        }
-        await rm(tmpDir, { recursive: true, force: true });
-      }
+      },
+      options.signal,
+    );
+  }
+
+  /**
+   * Removes `refs/anyprojects/verified/<threadId>/*` and `refs/anyprojects/pr-heads/<threadId>`
+   * (and optionally `refs/anyprojects/checkpoints/<threadId>/*`) under per-repo `Semaphore(1)`.
+   */
+  async cleanupThreadVerificationRefs(
+    options: CleanupThreadVerificationRefsOptions,
+  ): Promise<CleanupThreadVerificationRefsResult> {
+    assertSafeRefSegment("threadId", options.threadId);
+    const repoPath = resolve(options.repoPath);
+    const lockKey = await resolvePhysicalRepoLockKey(repoPath, options.repoId ?? repoPath, {
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     });
+
+    return this.semaphores.runExclusive(
+      lockKey,
+      async () => {
+        if (!(await pathExists(repoPath))) {
+          return { deletedRefs: [] };
+        }
+        const baseEnv = createIsolatedGitEnv();
+        const prefixes = [
+          `${VERIFIED_REF_PREFIX}/${options.threadId}/`,
+          ...(options.includeCheckpoints ? [`${CHECKPOINT_REF_PREFIX}/${options.threadId}/`] : []),
+        ];
+        const refsToDelete = new Set<string>();
+        for (const prefix of prefixes) {
+          const listRes = await runGit(
+            repoPath,
+            ["for-each-ref", "--format=%(refname)", prefix],
+            baseEnv,
+            true,
+            true,
+            options.signal,
+            options.timeoutMs,
+          );
+          if (listRes.exitCode === 0 && listRes.stdout.trim().length > 0) {
+            for (const line of listRes.stdout.split(/\r?\n/)) {
+              const ref = line.trim();
+              if (ref.length > 0) {
+                refsToDelete.add(ref);
+              }
+            }
+          }
+        }
+        const prHeadRef = buildPrHeadRefName(options.threadId);
+        const prHeadExists = await runGit(
+          repoPath,
+          ["show-ref", "--verify", "--quiet", prHeadRef],
+          baseEnv,
+          true,
+          true,
+          options.signal,
+          options.timeoutMs,
+        );
+        if (prHeadExists.exitCode === 0) {
+          refsToDelete.add(prHeadRef);
+        }
+
+        const deletedRefs: string[] = [];
+        for (const ref of refsToDelete) {
+          const delRes = await runGit(
+            repoPath,
+            ["update-ref", "-d", ref],
+            baseEnv,
+            true,
+            true,
+            options.signal,
+            options.timeoutMs,
+          );
+          if (delRes.exitCode === 0) {
+            deletedRefs.push(ref);
+          }
+        }
+        return { deletedRefs };
+      },
+      options.signal,
+    );
+  }
+
+  private async createCheckpointUnlocked(
+    options: CreateCheckpointOptions,
+    refName: string,
+    fastPaths: ResolvedGitPaths | null,
+  ): Promise<CheckpointResult> {
+    const worktreePath = options.worktreePath;
+    const gitPaths = fastPaths
+      ? {
+          gitDir: fastPaths.gitDir,
+          commonDirRealpath: fastPaths.commonDirRealpath,
+          realIndexPath: fastPaths.indexPath,
+        }
+      : await resolveWorktreeGitPaths(worktreePath);
+    const { gitDir, realIndexPath } = gitPaths;
+
+    const baseEnv = createIsolatedGitEnv();
+    const mergeState = await readActiveMergeParent(worktreePath, gitDir);
+
+    // If an active base-merge is in progress, scan unmerged/conflicted/changed paths for conflict markers
+    // BEFORE creating any commit or deleting MERGE_HEAD.
+    let realUnmergedPaths: string[] = [];
+    if (mergeState.secondParentSha !== null) {
+      const [unmergedRes, statusRes] = await Promise.all([
+        runGit(worktreePath, ["ls-files", "--unmerged", "-z"], baseEnv, true, false),
+        runGit(
+          worktreePath,
+          ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+          baseEnv,
+          true,
+          false,
+        ),
+      ]);
+      realUnmergedPaths =
+        unmergedRes.exitCode === 0 ? parseUnmergedIndexPaths(unmergedRes.stdout) : [];
+      const changedPaths: string[] = [];
+      if (statusRes.exitCode === 0 && statusRes.stdout.length > 0) {
+        const tokens = statusRes.stdout.split("\0");
+        for (let i = 0; i < tokens.length; i += 1) {
+          const token = tokens[i];
+          if (!token || token.length < 4) {
+            continue;
+          }
+          const x = token[0] ?? " ";
+          if (x === "R" || x === "C") {
+            i += 1;
+          }
+          const p = token.slice(3);
+          if (p.length > 0) {
+            changedPaths.push(p);
+          }
+        }
+      }
+      const scanTargets = [...realUnmergedPaths, ...mergeState.recordedConflicts, ...changedPaths];
+      const markerPaths = await scanPathsForConflictMarkers(worktreePath, scanTargets);
+      if (markerPaths.length > 0) {
+        throw new MergeConflictUnresolvedError(markerPaths);
+      }
+    }
+
+    const tmpDir = await mkdtemp(join(tmpdir(), "anyprojects-idx-"));
+    const tmpIndexPath = join(tmpDir, "index");
+    let stagePromise: Promise<void> | null = null;
+
+    try {
+      const tempEnv: NodeJS.ProcessEnv = {
+        ...baseEnv,
+        GIT_INDEX_FILE: tmpIndexPath,
+      };
+
+      // Run independent read-only lookups in parallel with temporary-index staging (`git add -A`)
+      stagePromise = (async () => {
+        await copyIndexPreservingRacyCheck(realIndexPath, tmpIndexPath);
+        await runGit(worktreePath, ["add", "-A"], tempEnv);
+      })();
+      const [, headRes, setupRecords, commitIdentity] = await Promise.all([
+        stagePromise,
+        runGit(worktreePath, ["rev-parse", "--verify", "HEAD"], baseEnv, true),
+        readWorktreeSetupArtifactRecordsFromGitDir(gitDir, { strict: true }),
+        this.buildCommitIdentityEnv(worktreePath, baseEnv),
+      ]);
+      const parentSha = headRes.exitCode === 0 ? headRes.stdout.trim() : null;
+
+      if (mergeState.secondParentSha !== null) {
+        const tempUnmergedRes = await runGit(
+          worktreePath,
+          ["ls-files", "--unmerged", "-z"],
+          tempEnv,
+          true,
+          false,
+        );
+        const tempUnmerged =
+          tempUnmergedRes.exitCode === 0 ? parseUnmergedIndexPaths(tempUnmergedRes.stdout) : [];
+        if (tempUnmerged.length > 0) {
+          throw new MergeConflictUnresolvedError(tempUnmerged);
+        }
+      }
+
+      if (setupRecords.length > 0) {
+        await unstageSetupArtifactsInTargetIndex({
+          worktreePath,
+          gitDir,
+          indexEnv: tempEnv,
+          parentCommit: parentSha,
+          preferSingleFullIndexScan: true,
+          runGitInIndex: (args) => runGit(worktreePath, args, tempEnv, true, false),
+        });
+      }
+
+      const treeRes = await runGit(worktreePath, ["write-tree"], tempEnv);
+      const treeSha = treeRes.stdout.trim();
+
+      const commitArgs = ["commit-tree", treeSha];
+      if (parentSha) {
+        commitArgs.push("-p", parentSha);
+      }
+      if (
+        mergeState.secondParentSha !== null &&
+        mergeState.secondParentSha !== parentSha &&
+        HEX_OID_RE.test(mergeState.secondParentSha)
+      ) {
+        commitArgs.push("-p", mergeState.secondParentSha);
+      }
+      commitArgs.push(
+        "-m",
+        options.message ??
+          `anyprojects checkpoint thread=${options.threadId} turn=${options.turnId}`,
+      );
+
+      let commitRes: GitExecResult;
+      try {
+        commitRes = await runGit(worktreePath, commitArgs, commitIdentity.env);
+      } catch (err) {
+        // If cached git user.name/user.email became stale mid-TTL (e.g. unset under
+        // user.useConfigOnly=true), invalidate cache and retry once with fresh identity config.
+        if (!commitIdentity.fromCache) {
+          throw err;
+        }
+        this.commitIdentityCache.delete(resolve(worktreePath));
+        const freshIdentity = await this.buildCommitIdentityEnv(worktreePath, baseEnv, true);
+        commitRes = await runGit(worktreePath, commitArgs, freshIdentity.env);
+      }
+      const commitSha = commitRes.stdout.trim();
+
+      await runGit(worktreePath, ["update-ref", refName, commitSha], baseEnv);
+
+      if (mergeState.secondParentSha !== null) {
+        await Promise.all([
+          rm(join(gitDir, "MERGE_HEAD"), { force: true }),
+          rm(join(gitDir, "MERGE_MODE"), { force: true }),
+          rm(join(gitDir, "MERGE_MSG"), { force: true }),
+          rm(join(gitDir, MERGE_PARENT_MARKER), { force: true }),
+          rm(join(gitDir, MERGE_CONFLICTS_MARKER), { force: true }),
+        ]);
+
+        const symRefRes = await runGit(worktreePath, ["symbolic-ref", "-q", "HEAD"], baseEnv, true);
+        if (symRefRes.exitCode === 0 && symRefRes.stdout.trim().startsWith("refs/heads/")) {
+          await runGit(worktreePath, ["update-ref", symRefRes.stdout.trim(), commitSha], baseEnv);
+        } else {
+          await runGit(worktreePath, ["update-ref", "--no-deref", "HEAD", commitSha], baseEnv);
+        }
+
+        await runGit(worktreePath, ["read-tree", "--reset", treeSha], baseEnv);
+      }
+
+      return {
+        refName,
+        commitSha,
+        treeSha,
+        parentSha,
+        ...(mergeState.secondParentSha !== null
+          ? { secondParentSha: mergeState.secondParentSha }
+          : {}),
+      };
+    } finally {
+      if (stagePromise) {
+        await stagePromise.catch(() => undefined);
+      }
+      await rm(tmpDir, { recursive: true, force: true });
+    }
   }
 
   /**
@@ -1642,4 +2741,18 @@ export class GitCheckpointService {
     }
     return { env, fromCache };
   }
+}
+
+export async function prepareWorktreeBaseMerge(
+  options: PrepareWorktreeBaseMergeOptions,
+): Promise<PrepareWorktreeBaseMergeResult> {
+  const svc = new GitCheckpointService(options.semaphores ?? defaultRepoSemaphorePool);
+  return svc.prepareWorktreeBaseMerge(options);
+}
+
+export async function cleanupThreadVerificationRefs(
+  options: CleanupThreadVerificationRefsOptions,
+): Promise<CleanupThreadVerificationRefsResult> {
+  const svc = new GitCheckpointService(options.semaphores ?? defaultRepoSemaphorePool);
+  return svc.cleanupThreadVerificationRefs(options);
 }
