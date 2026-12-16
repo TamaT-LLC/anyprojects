@@ -108,13 +108,23 @@ export function NextAction(props: Omit<ProjectActions, "activity"> & { next: Pro
   );
 }
 
+function areStringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 export function WorkSummary(props: ProjectActions & { next: ProjectAction }) {
   const comparisons = createMemo(() => chatComparisons(props.activity, props.next));
   const work = () => props.activity;
   const total = () => work().tasks.length + work().independent.length;
-  const rows = createMemo(() =>
-    [
+  const rowsData = createMemo(() => {
+    const list = [
       ...work().tasks.map((task) => ({
+        id: `task:${task.id}`,
         title: task.title,
         thread: task.assignedThreadId ? work().byId.get(task.assignedThreadId) : undefined,
         status: TASK_STATUS_META[task.status].label,
@@ -122,6 +132,7 @@ export function WorkSummary(props: ProjectActions & { next: ProjectAction }) {
         finished: task.status === "merged",
       })),
       ...work().independent.map((thread) => ({
+        id: `thread:${thread.id}`,
         title: thread.title,
         thread,
         status: THREAD_LABEL[thread.status],
@@ -133,8 +144,19 @@ export function WorkSummary(props: ProjectActions & { next: ProjectAction }) {
               : "bg-zinc-400",
         finished: thread.status === "completed",
       })),
-    ].sort((a, b) => Number(a.finished) - Number(b.finished)),
-  );
+    ].sort((a, b) => Number(a.finished) - Number(b.finished));
+
+    const ids: string[] = new Array(list.length);
+    const byId = new Map<string, (typeof list)[number]>();
+    for (let i = 0; i < list.length; i += 1) {
+      const entry = list[i];
+      if (!entry) continue;
+      ids[i] = entry.id;
+      byId.set(entry.id, entry);
+    }
+    return { ids, byId };
+  });
+  const rowIds = createMemo(() => rowsData().ids, undefined, { equals: areStringArraysEqual });
   const summary = () =>
     [
       work().inProgress && `${work().inProgress} in progress`,
@@ -156,47 +178,65 @@ export function WorkSummary(props: ProjectActions & { next: ProjectAction }) {
               <Icon name={ChevronDown} size={15} />
             </summary>
             <div class="ap-scroll max-h-52 overflow-y-auto">
-              <For each={rows()}>
-                {(row) => {
-                  const thread = row.thread;
-                  const detail = () => thread?.finishSummary || thread?.latestCheckpointSummary;
+              <For each={rowIds()}>
+                {(rowId) => {
+                  const row = () => rowsData().byId.get(rowId);
+                  const thread = () => row()?.thread;
+                  const detail = () => {
+                    const t = thread();
+                    return t?.finishSummary || t?.latestCheckpointSummary;
+                  };
                   return (
-                    <div class="ap-work-row">
-                      <button
-                        type="button"
-                        class="flex min-w-0 flex-1 items-center gap-2 text-left"
-                        onClick={() =>
-                          thread ? props.onSelectThread(thread.id) : props.onOpenPanel("tasks")
-                        }
-                      >
-                        <span class={`h-1.5 w-1.5 shrink-0 rounded-full ${row.dot}`} />
-                        <span class="min-w-0 flex-1">
-                          <span class="block truncate" title={row.title}>
-                            {row.title}
-                          </span>
-                          <Show when={detail()}>
-                            {(text) => (
-                              <span title={text()} class="block truncate text-xs text-zinc-400">
-                                {text()}
-                              </span>
-                            )}
-                          </Show>
-                        </span>
-                        <span class="text-right text-xs text-zinc-400">{row.status}</span>
-                      </button>
-                      <Show when={thread && thread.repoId !== null && !thread.readOnly && thread}>
-                        {(t) => (
+                    <Show when={row()}>
+                      {(current) => (
+                        <div class="ap-work-row">
                           <button
                             type="button"
-                            class="ap-link"
-                            aria-label={`Review changes for ${row.title}`}
-                            onClick={() => props.onOpenDiff(t().id)}
+                            class="flex min-w-0 flex-1 items-center gap-2 text-left"
+                            onClick={() => {
+                              const t = thread();
+                              if (t) {
+                                props.onSelectThread(t.id);
+                              } else {
+                                props.onOpenPanel("tasks");
+                              }
+                            }}
                           >
-                            Changes
+                            <span class={`h-1.5 w-1.5 shrink-0 rounded-full ${current().dot}`} />
+                            <span class="min-w-0 flex-1">
+                              <span class="block truncate" title={current().title}>
+                                {current().title}
+                              </span>
+                              <Show when={detail()}>
+                                {(text) => (
+                                  <span title={text()} class="block truncate text-xs text-zinc-400">
+                                    {text()}
+                                  </span>
+                                )}
+                              </Show>
+                            </span>
+                            <span class="text-right text-xs text-zinc-400">{current().status}</span>
                           </button>
-                        )}
-                      </Show>
-                    </div>
+                          <Show
+                            when={(() => {
+                              const t = thread();
+                              return t && t.repoId !== null && !t.readOnly ? t : false;
+                            })()}
+                          >
+                            {(t) => (
+                              <button
+                                type="button"
+                                class="ap-link"
+                                aria-label={`Review changes for ${current().title}`}
+                                onClick={() => props.onOpenDiff(t().id)}
+                              >
+                                Changes
+                              </button>
+                            )}
+                          </Show>
+                        </div>
+                      )}
+                    </Show>
                   );
                 }}
               </For>

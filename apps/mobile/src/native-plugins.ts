@@ -594,6 +594,28 @@ export async function resolveNativePlugins(
   overrides: Partial<NativePluginRegistry> = {},
 ): Promise<NativePluginRegistry> {
   const nativeShell = isNativeCapacitorShell();
+  const resolveAsyncPlugin = async <T>(
+    override: T | undefined,
+    injected: T | null,
+    pluginNames: readonly string[],
+    loader: () => Promise<T | null>,
+    fallback: () => T,
+  ): Promise<T> => {
+    if (override !== undefined) {
+      return override;
+    }
+    if (injected !== null) {
+      return injected;
+    }
+    if (nativeShell && isNativePluginAvailable(pluginNames)) {
+      const loaded = await resolveModuleAdapter(loader);
+      if (loaded !== null) {
+        return loaded;
+      }
+    }
+    return fallback();
+  };
+
   const [
     secureStorage,
     biometrics,
@@ -606,114 +628,125 @@ export async function resolveNativePlugins(
     haptics,
     statusBar,
   ] = await Promise.all([
-    overrides.secureStorage ??
+    resolveAsyncPlugin(
+      overrides.secureStorage,
       getInjectedPlugin(
         "secureStorage",
         ["SecureStoragePlugin", "SecureStorage"],
         adaptSecureStoragePlugin,
-      ) ??
-      (nativeShell && isNativePluginAvailable(["SecureStorage", "SecureStoragePlugin"])
-        ? await resolveModuleAdapter(async () => {
-            const mod = await import("@aparajita/capacitor-secure-storage");
-            return adaptSecureStoragePlugin(mod.SecureStorage);
-          })
-        : null) ??
-      (nativeShell
-        ? createUnavailableSecureStorageFallback()
-        : createInMemorySecureStorageFallback()),
-    overrides.biometrics ??
+      ),
+      ["SecureStorage", "SecureStoragePlugin"],
+      async () => {
+        const mod = await import("@aparajita/capacitor-secure-storage");
+        return adaptSecureStoragePlugin(mod.SecureStorage);
+      },
+      () =>
+        nativeShell
+          ? createUnavailableSecureStorageFallback()
+          : createInMemorySecureStorageFallback(),
+    ),
+    resolveAsyncPlugin(
+      overrides.biometrics,
       getInjectedPlugin(
         "biometrics",
         ["NativeBiometric", "BiometricAuthNative", "BiometricAuth"],
         adaptBiometricsPlugin,
-      ) ??
-      (nativeShell && isNativePluginAvailable(["BiometricAuthNative", "BiometricAuth"])
-        ? await resolveModuleAdapter(async () => {
-            const mod = await import("@aparajita/capacitor-biometric-auth");
-            return adaptBiometricsPlugin(mod.BiometricAuth, "BiometricAuth");
-          })
-        : null) ??
-      createUnavailableBiometricsFallback(),
-    overrides.barcodeScanner ??
+      ),
+      ["BiometricAuthNative", "BiometricAuth"],
+      async () => {
+        const mod = await import("@aparajita/capacitor-biometric-auth");
+        return adaptBiometricsPlugin(mod.BiometricAuth, "BiometricAuth");
+      },
+      createUnavailableBiometricsFallback,
+    ),
+    resolveAsyncPlugin(
+      overrides.barcodeScanner,
       getInjectedPlugin(
         "barcodeScanner",
         ["BarcodeScanner", "MLKitBarcodeScanner"],
         adaptBarcodeScannerPlugin,
-      ) ??
-      (nativeShell && isNativePluginAvailable(["BarcodeScanner", "MLKitBarcodeScanner"])
-        ? await resolveModuleAdapter(async () => {
-            const mod = await import("@capacitor-mlkit/barcode-scanning");
-            return adaptBarcodeScannerPlugin(mod.BarcodeScanner);
-          })
-        : null) ??
-      createUnavailableBarcodeScannerFallback(),
-    overrides.zeroconf ??
+      ),
+      ["BarcodeScanner", "MLKitBarcodeScanner"],
+      async () => {
+        const mod = await import("@capacitor-mlkit/barcode-scanning");
+        return adaptBarcodeScannerPlugin(mod.BarcodeScanner);
+      },
+      createUnavailableBarcodeScannerFallback,
+    ),
+    resolveAsyncPlugin(
+      overrides.zeroconf,
       getInjectedPlugin(
         "zeroconf",
         ["ZeroConf", "Zeroconf", "CapacitorZeroconf"],
         adaptZeroconfPlugin,
-      ) ??
-      (nativeShell && isNativePluginAvailable(["ZeroConf", "Zeroconf", "CapacitorZeroconf"])
-        ? await resolveModuleAdapter(async () => {
-            const mod = await import("capacitor-zeroconf");
-            return adaptZeroconfPlugin(mod.ZeroConf);
-          })
-        : null) ??
-      createNoopZeroconfFallback(),
-    overrides.pushNotifications ??
-      getInjectedPlugin("pushNotifications", ["PushNotifications"]) ??
-      (nativeShell && isNativePluginAvailable(["PushNotifications"])
-        ? await resolveModuleAdapter(async () => {
-            const mod = await import("@capacitor/push-notifications");
-            return mod.PushNotifications as unknown as PushNotificationsPluginLike;
-          })
-        : null) ??
-      createNoopPushNotificationsFallback(),
-    overrides.app ??
-      getInjectedPlugin("app", ["App"]) ??
-      (nativeShell && isNativePluginAvailable(["App"])
-        ? await resolveModuleAdapter(async () => {
-            const mod = await import("@capacitor/app");
-            return mod.App as unknown as AppPluginLike;
-          })
-        : null) ??
-      createBrowserAppFallback(),
-    overrides.network ??
-      getInjectedPlugin("network", ["Network"]) ??
-      (nativeShell && isNativePluginAvailable(["Network"])
-        ? await resolveModuleAdapter(async () => {
-            const mod = await import("@capacitor/network");
-            return mod.Network as unknown as NetworkPluginLike;
-          })
-        : null) ??
-      createBrowserNetworkFallback(),
-    overrides.keyboard ??
-      getInjectedPlugin("keyboard", ["Keyboard"]) ??
-      (nativeShell && isNativePluginAvailable(["Keyboard"])
-        ? await resolveModuleAdapter(async () => {
-            const mod = await import("@capacitor/keyboard");
-            return mod.Keyboard as unknown as KeyboardPluginLike;
-          })
-        : null) ??
-      createNoopKeyboardFallback(),
-    overrides.haptics ??
-      getInjectedPlugin("haptics", ["Haptics"], adaptHapticsPlugin) ??
-      (nativeShell && isNativePluginAvailable(["Haptics"])
-        ? await resolveModuleAdapter(async () => {
-            const mod = await import("@capacitor/haptics");
-            return adaptHapticsPlugin(mod.Haptics);
-          })
-        : null) ??
-      createNoopHapticsFallback(),
-    overrides.statusBar ??
-      getInjectedPlugin("statusBar", ["StatusBar"], adaptStatusBarPlugin) ??
-      (nativeShell && isNativePluginAvailable(["StatusBar"])
-        ? await resolveModuleAdapter(async () => {
-            const mod = await import("@capacitor/status-bar");
-            return adaptStatusBarPlugin(mod.StatusBar);
-          })
-        : null) ??
-      createNoopStatusBarFallback(),
+      ),
+      ["ZeroConf", "Zeroconf", "CapacitorZeroconf"],
+      async () => {
+        const mod = await import("capacitor-zeroconf");
+        return adaptZeroconfPlugin(mod.ZeroConf);
+      },
+      createNoopZeroconfFallback,
+    ),
+    resolveAsyncPlugin(
+      overrides.pushNotifications,
+      getInjectedPlugin("pushNotifications", ["PushNotifications"]),
+      ["PushNotifications"],
+      async () => {
+        const mod = await import("@capacitor/push-notifications");
+        return mod.PushNotifications as unknown as PushNotificationsPluginLike;
+      },
+      createNoopPushNotificationsFallback,
+    ),
+    resolveAsyncPlugin(
+      overrides.app,
+      getInjectedPlugin("app", ["App"]),
+      ["App"],
+      async () => {
+        const mod = await import("@capacitor/app");
+        return mod.App as unknown as AppPluginLike;
+      },
+      createBrowserAppFallback,
+    ),
+    resolveAsyncPlugin(
+      overrides.network,
+      getInjectedPlugin("network", ["Network"]),
+      ["Network"],
+      async () => {
+        const mod = await import("@capacitor/network");
+        return mod.Network as unknown as NetworkPluginLike;
+      },
+      createBrowserNetworkFallback,
+    ),
+    resolveAsyncPlugin(
+      overrides.keyboard,
+      getInjectedPlugin("keyboard", ["Keyboard"]),
+      ["Keyboard"],
+      async () => {
+        const mod = await import("@capacitor/keyboard");
+        return mod.Keyboard as unknown as KeyboardPluginLike;
+      },
+      createNoopKeyboardFallback,
+    ),
+    resolveAsyncPlugin(
+      overrides.haptics,
+      getInjectedPlugin("haptics", ["Haptics"], adaptHapticsPlugin),
+      ["Haptics"],
+      async () => {
+        const mod = await import("@capacitor/haptics");
+        return adaptHapticsPlugin(mod.Haptics);
+      },
+      createNoopHapticsFallback,
+    ),
+    resolveAsyncPlugin(
+      overrides.statusBar,
+      getInjectedPlugin("statusBar", ["StatusBar"], adaptStatusBarPlugin),
+      ["StatusBar"],
+      async () => {
+        const mod = await import("@capacitor/status-bar");
+        return adaptStatusBarPlugin(mod.StatusBar);
+      },
+      createNoopStatusBarFallback,
+    ),
   ]);
 
   return {

@@ -4,7 +4,7 @@ import {
   type PushSubscriptionFilter,
 } from "@anyprojects/contracts";
 import { Fingerprint, QrCode, RefreshCw, Server, ShieldCheck, Trash2, X } from "lucide";
-import { createEffect, createMemo, For, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSelector, For, onCleanup, Show } from "solid-js";
 import type { MobileHostSummary, MobilePushSettings } from "../mobile-bridge.js";
 import { Icon } from "./Icon.js";
 
@@ -83,9 +83,29 @@ export interface MobileHostsSheetProps {
   ) => void;
 }
 
+function areStringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 export function MobileHostsSheet(props: MobileHostsSheetProps) {
-  const activeHost = createMemo(
-    () => props.hosts.find((host) => host.hostId === props.activeHostId) ?? null,
+  const hostById = createMemo(() => {
+    const map = new Map<string, MobileHostSummary>();
+    for (const host of props.hosts) {
+      map.set(host.hostId, host);
+    }
+    return map;
+  });
+  const hostIds = createMemo(() => props.hosts.map((host) => host.hostId), undefined, {
+    equals: areStringArraysEqual,
+  });
+  const isActiveHost = createSelector(() => props.activeHostId);
+  const activeHost = createMemo(() =>
+    props.activeHostId ? (hostById().get(props.activeHostId) ?? null) : null,
   );
   const pushLoading = createMemo(() => props.pushSettings === null);
   const privacyMode = createMemo(() => resolvePushPrivacyMode(props.pushSettings));
@@ -216,72 +236,80 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                   }
                 >
                   <ul class="space-y-2" aria-label="Paired Hosts List">
-                    <For each={props.hosts}>
-                      {(host) => {
-                        const isActive = () => host.hostId === props.activeHostId;
-                        const routeBadge = () => formatRouteE2eeBadge(host);
+                    <For each={hostIds()}>
+                      {(hostId) => {
+                        const host = () => hostById().get(hostId);
+                        const isActive = () => isActiveHost(hostId);
+                        const routeBadge = () => {
+                          const h = host();
+                          return h ? formatRouteE2eeBadge(h) : "Offline";
+                        };
                         return (
-                          <li
-                            data-mobile-host-id={host.hostId}
-                            data-active-host={isActive() ? "true" : "false"}
-                            class={`rounded-xl border p-3 ${
-                              isActive()
-                                ? "border-sky-500/50 bg-sky-500/10"
-                                : "border-zinc-800 bg-zinc-900/60"
-                            }`}
-                          >
-                            <div class="flex items-start justify-between gap-2">
-                              <button
-                                type="button"
-                                class="min-w-0 flex-1 text-left"
-                                aria-current={isActive() ? "true" : undefined}
-                                onClick={() => props.onSelectHost(host.hostId)}
+                          <Show when={host()}>
+                            {(current) => (
+                              <li
+                                data-mobile-host-id={hostId}
+                                data-active-host={isActive() ? "true" : "false"}
+                                class={`rounded-xl border p-3 ${
+                                  isActive()
+                                    ? "border-sky-500/50 bg-sky-500/10"
+                                    : "border-zinc-800 bg-zinc-900/60"
+                                }`}
                               >
-                                <div class="flex items-center gap-2">
-                                  <span class="truncate text-sm font-semibold text-zinc-100">
-                                    {host.hostName}
-                                  </span>
-                                  <Show when={(host.pendingAttentionCount ?? 0) > 0}>
-                                    <span class="rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">
-                                      {host.pendingAttentionCount}
-                                    </span>
-                                  </Show>
-                                </div>
-                                <div class="mt-1 flex flex-wrap items-center gap-1.5">
-                                  <span
-                                    data-host-route-badge={routeBadge()}
-                                    class={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
-                                      host.connected
-                                        ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
-                                        : "border-zinc-700 bg-zinc-800 text-zinc-400"
-                                    }`}
+                                <div class="flex items-start justify-between gap-2">
+                                  <button
+                                    type="button"
+                                    class="min-w-0 flex-1 text-left"
+                                    aria-current={isActive() ? "true" : undefined}
+                                    onClick={() => props.onSelectHost(hostId)}
                                   >
-                                    {routeBadge()}
-                                  </span>
-                                  <Show when={host.scope}>
-                                    {(scope) => (
-                                      <span class="rounded border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-zinc-300">
-                                        {scope()}
+                                    <div class="flex items-center gap-2">
+                                      <span class="truncate text-sm font-semibold text-zinc-100">
+                                        {current().hostName}
                                       </span>
-                                    )}
-                                  </Show>
-                                </div>
-                                <p class="mt-1 truncate font-mono text-[10px] text-zinc-400">
-                                  Key: {host.hostKeyFingerprint}
-                                </p>
-                              </button>
+                                      <Show when={(current().pendingAttentionCount ?? 0) > 0}>
+                                        <span class="rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">
+                                          {current().pendingAttentionCount}
+                                        </span>
+                                      </Show>
+                                    </div>
+                                    <div class="mt-1 flex flex-wrap items-center gap-1.5">
+                                      <span
+                                        data-host-route-badge={routeBadge()}
+                                        class={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+                                          current().connected
+                                            ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
+                                            : "border-zinc-700 bg-zinc-800 text-zinc-400"
+                                        }`}
+                                      >
+                                        {routeBadge()}
+                                      </span>
+                                      <Show when={current().scope}>
+                                        {(scope) => (
+                                          <span class="rounded border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-zinc-300">
+                                            {scope()}
+                                          </span>
+                                        )}
+                                      </Show>
+                                    </div>
+                                    <p class="mt-1 truncate font-mono text-[10px] text-zinc-400">
+                                      Key: {current().hostKeyFingerprint}
+                                    </p>
+                                  </button>
 
-                              <button
-                                type="button"
-                                aria-label={`Remove host ${host.hostName}`}
-                                onClick={() => props.onRemoveHost(host.hostId)}
-                                class="ap-icon text-zinc-400 hover:text-rose-300"
-                                title="Remove host"
-                              >
-                                <Icon name={Trash2} size={15} />
-                              </button>
-                            </div>
-                          </li>
+                                  <button
+                                    type="button"
+                                    aria-label={`Remove host ${current().hostName}`}
+                                    onClick={() => props.onRemoveHost(hostId)}
+                                    class="ap-icon text-zinc-400 hover:text-rose-300"
+                                    title="Remove host"
+                                  >
+                                    <Icon name={Trash2} size={15} />
+                                  </button>
+                                </div>
+                              </li>
+                            )}
+                          </Show>
                         );
                       }}
                     </For>

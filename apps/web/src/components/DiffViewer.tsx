@@ -6,7 +6,16 @@ import type {
   ThreadDiffPayload,
   ThreadWorktreeInfo,
 } from "@anyprojects/contracts";
-import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
+import {
+  createEffect,
+  createMemo,
+  createSelector,
+  createSignal,
+  For,
+  on,
+  onCleanup,
+  Show,
+} from "solid-js";
 import {
   createPlainTokens,
   detectShikiLang,
@@ -33,6 +42,11 @@ export {
 } from "./diff-draft.js";
 
 const SAFE_HTTP_URL_RE = /^https?:\/\//i;
+const DIFF_ROW_HEIGHT_PX = 20;
+const DIFF_TAB_SIZE = 2; // Matches `.ap-diff-line { tab-size: 2 }` in styles.css
+const DIFF_VIRTUALIZE_THRESHOLD = 120;
+const DIFF_OVERSCAN_ROWS = 16;
+const DEFAULT_DIFF_VIEWPORT_PX = 640;
 
 export interface DiffViewerProps {
   readonly projectId?: string | undefined;
@@ -93,6 +107,26 @@ function diffRowMarker(kind: ParsedDiffLine["kind"]): string {
     default:
       return "";
   }
+}
+
+export function estimateDiffLineColumns(line: ParsedDiffLine): number {
+  const text =
+    line.kind === "add" || line.kind === "del" || line.kind === "context" ? line.code : line.raw;
+  let cols = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const cp = text.codePointAt(i) ?? 0;
+    if (cp > 0xffff) {
+      i += 1;
+    }
+    if (cp === 9) {
+      cols = (Math.floor(cols / DIFF_TAB_SIZE) + 1) * DIFF_TAB_SIZE;
+    } else if (cp >= 0x1100) {
+      cols += 2;
+    } else {
+      cols += 1;
+    }
+  }
+  return cols;
 }
 
 export function UnifiedFilePatch(props: {
@@ -164,6 +198,189 @@ export function UnifiedFilePatch(props: {
     return createPlainTokens(codeStrings());
   });
 
+  const [scrollTop, setScrollTop] = createSignal(0);
+  const [viewportHeight, setViewportHeight] = createSignal(DEFAULT_DIFF_VIEWPORT_PX);
+  const [observedScrollWidth, setObservedScrollWidth] = createSignal(0);
+  const [showAllLines, setShowAllLines] = createSignal(false);
+  const [copiedPatch, setCopiedPatch] = createSignal(false);
+  let scrollEl: HTMLElement | undefined;
+  let scrollRafId: number | null = null;
+
+  createEffect(
+    on(
+      () => props.file.path,
+      () => {
+        setShowAllLines(false);
+      },
+    ),
+  );
+
+  createEffect(
+    on(
+      () => props.file.patch,
+      () => {
+        setScrollTop(0);
+        setObservedScrollWidth(0);
+        setCopiedPatch(false);
+        if (scrollEl) {
+          scrollEl.scrollTop = 0;
+        }
+      },
+    ),
+  );
+
+  onCleanup(() => {
+    if (scrollRafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(scrollRafId);
+      scrollRafId = null;
+    }
+  });
+
+  const exceedsVirtualizeThreshold = createMemo(
+    () => parsedLines().length > DIFF_VIRTUALIZE_THRESHOLD,
+  );
+  const isVirtualized = createMemo(() => !showAllLines() && exceedsVirtualizeThreshold());
+
+  const toggleShowAllLines = () => {
+    if (scrollRafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(scrollRafId);
+      scrollRafId = null;
+    }
+    if (scrollEl) {
+      setScrollTop(scrollEl.scrollTop);
+      if (scrollEl.clientHeight > 0) {
+        setViewportHeight(scrollEl.clientHeight);
+      }
+      syncObservedHorizontalWidth(scrollEl);
+    }
+    setShowAllLines((prev) => !prev);
+  };
+
+  const handleCopyFullPatch = () => {
+    const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
+    if (!clipboard?.writeText) {
+      return;
+    }
+    void clipboard
+      .writeText(props.file.patch)
+      .then(() => {
+        setCopiedPatch(true);
+      })
+      .catch(() => {
+        setCopiedPatch(false);
+      });
+  };
+
+  const maxVisualColumns = createMemo(() => {
+    const all = parsedLines();
+    if (all.length <= DIFF_VIRTUALIZE_THRESHOLD) {
+      return 0;
+    }
+    let maxCols = 0;
+    for (let i = 0; i < all.length; i += 1) {
+      const line = all[i];
+      if (!line) {
+        continue;
+      }
+      const cols = estimateDiffLineColumns(line);
+      if (cols > maxCols) {
+        maxCols = cols;
+      }
+    }
+    return maxCols;
+  });
+
+  const horizontalMinWidth = createMemo(() => {
+    const cols = maxVisualColumns();
+    const estimated = `calc(${cols}ch + 6.5rem)`;
+    const observed = observedScrollWidth();
+    return observed > 0 ? `max(${estimated}, ${observed}px)` : estimated;
+  });
+
+  const syncObservedHorizontalWidth = (el: HTMLElement) => {
+    if (el.clientWidth > 0 && el.scrollWidth > el.clientWidth) {
+      const nextWidth = el.scrollWidth;
+      if (nextWidth > observedScrollWidth()) {
+        setObservedScrollWidth(nextWidth);
+      }
+    }
+  };
+
+  const visibleRange = createMemo(() => {
+    const total = parsedLines().length;
+    if (!isVirtualized()) {
+      return { start: 0, end: total };
+    }
+    const top = scrollTop();
+    const height = Math.max(viewportHeight(), DEFAULT_DIFF_VIEWPORT_PX);
+    const start = Math.max(0, Math.floor(top / DIFF_ROW_HEIGHT_PX) - DIFF_OVERSCAN_ROWS);
+    const end = Math.min(
+      total,
+      Math.ceil((top + height) / DIFF_ROW_HEIGHT_PX) + DIFF_OVERSCAN_ROWS,
+    );
+    return { start, end };
+  });
+
+  const visibleLines = createMemo<readonly ParsedDiffLine[]>(() => {
+    const all = parsedLines();
+    const range = visibleRange();
+    if (range.start === 0 && range.end === all.length) {
+      return all;
+    }
+    return all.slice(range.start, range.end);
+  });
+
+  const topSpacerHeight = () => visibleRange().start * DIFF_ROW_HEIGHT_PX;
+  const bottomSpacerHeight = () =>
+    Math.max(0, parsedLines().length - visibleRange().end) * DIFF_ROW_HEIGHT_PX;
+
+  const handlePatchScroll = (ev: Event) => {
+    if (!isVirtualized()) {
+      return;
+    }
+    const target = ev.currentTarget as HTMLElement;
+    const nextTop = target.scrollTop;
+    const nextHeight = target.clientHeight;
+    if (typeof requestAnimationFrame !== "function") {
+      setScrollTop(nextTop);
+      if (nextHeight > 0) {
+        setViewportHeight(nextHeight);
+      }
+      syncObservedHorizontalWidth(target);
+      return;
+    }
+    if (scrollRafId !== null) {
+      return;
+    }
+    scrollRafId = requestAnimationFrame(() => {
+      scrollRafId = null;
+      const el = scrollEl ?? target;
+      setScrollTop(el.scrollTop);
+      if (el.clientHeight > 0) {
+        setViewportHeight(el.clientHeight);
+      }
+      syncObservedHorizontalWidth(el);
+    });
+  };
+
+  const bindScrollRef = (el: HTMLElement) => {
+    scrollEl = el;
+    if (el.clientHeight > 0) {
+      setViewportHeight(el.clientHeight);
+    }
+    syncObservedHorizontalWidth(el);
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(() => {
+        if (el.clientHeight > 0) {
+          setViewportHeight(el.clientHeight);
+        }
+        syncObservedHorizontalWidth(el);
+      });
+      ro.observe(el);
+      onCleanup(() => ro.disconnect());
+    }
+  };
+
   return (
     <Show
       when={!props.file.binary}
@@ -179,14 +396,60 @@ export function UnifiedFilePatch(props: {
           <div class="px-3 py-2 font-mono text-[11.5px] text-zinc-400">No text hunk content.</div>
         }
       >
+        <Show when={exceedsVirtualizeThreshold()}>
+          <div class="flex items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-900/70 px-2.5 py-1 text-[11px] text-zinc-400">
+            <span class="font-mono">
+              {parsedLines().length} lines{" "}
+              {showAllLines() ? "(all rendered)" : "(virtualized — show all for Find)"}
+            </span>
+            <div class="flex items-center gap-1.5">
+              <button
+                type="button"
+                data-diff-copy-patch=""
+                onClick={handleCopyFullPatch}
+                class="rounded border border-zinc-700/80 bg-zinc-900 px-2 py-0.5 text-[10.5px] text-zinc-200 hover:border-zinc-500 hover:text-white"
+              >
+                {copiedPatch() ? "Copied" : "Copy patch"}
+              </button>
+              <button
+                type="button"
+                data-diff-toggle-full=""
+                aria-pressed={showAllLines()}
+                onClick={toggleShowAllLines}
+                class="rounded border border-zinc-700/80 bg-zinc-900 px-2 py-0.5 text-[10.5px] text-zinc-200 hover:border-zinc-500 hover:text-white"
+              >
+                {showAllLines() ? "Virtualize" : "Show all lines"}
+              </button>
+            </div>
+          </div>
+        </Show>
         <section
+          ref={bindScrollRef}
           class="ap-patch ap-scroll overflow-auto bg-zinc-950/90 py-1"
           aria-label={`Changes in ${props.file.path}`}
           // biome-ignore lint/a11y/noNoninteractiveTabindex: A two-axis scroll area needs focus for keyboard scrolling.
           tabindex="0"
+          onScroll={handlePatchScroll}
         >
-          <For each={parsedLines()}>
-            {(line, idx) => {
+          <Show when={isVirtualized()}>
+            <div
+              aria-hidden="true"
+              data-diff-width-sizer=""
+              style={{
+                "font-family": "var(--font-mono)",
+                "font-size": "12px",
+                height: "0px",
+                "pointer-events": "none",
+                width: horizontalMinWidth(),
+              }}
+            />
+          </Show>
+          <Show when={topSpacerHeight() > 0}>
+            <div aria-hidden="true" style={{ height: `${topSpacerHeight()}px` }} />
+          </Show>
+          <For each={visibleLines()}>
+            {(line, localIdx) => {
+              const lineIdx = createMemo(() => visibleRange().start + localIdx());
               const rowClass = diffRowClass(line.kind);
               const marker = diffRowMarker(line.kind);
               const isCodeRow =
@@ -212,7 +475,7 @@ export function UnifiedFilePatch(props: {
                   >
                     <span class={`w-3.5 shrink-0 select-none ${markerClass}`}>{marker}</span>
                     <span class="flex-1 whitespace-pre">
-                      <For each={resolvedTokens()[idx()] ?? []}>
+                      <For each={resolvedTokens()[lineIdx()] ?? []}>
                         {(tok) => (
                           <span style={tok.color ? { color: tok.color } : undefined}>
                             {tok.content}
@@ -225,6 +488,9 @@ export function UnifiedFilePatch(props: {
               );
             }}
           </For>
+          <Show when={bottomSpacerHeight() > 0}>
+            <div aria-hidden="true" style={{ height: `${bottomSpacerHeight()}px` }} />
+          </Show>
         </section>
       </Show>
     </Show>
@@ -235,6 +501,7 @@ export function DiffViewer(props: DiffViewerProps) {
   const highlightClient = () => props.highlightClient ?? getSharedShikiHighlightClient();
 
   const [selectedFilePath, setSelectedFilePath] = createSignal<string | null>(null);
+  const isSelectedFile = createSelector(selectedFilePath);
   const [localPrDraftsByKey, setLocalPrDraftsByKey] = createSignal<
     Record<string, PullRequestDraftState>
   >({});
@@ -444,7 +711,7 @@ export function DiffViewer(props: DiffViewerProps) {
             <For each={files()}>
               {(file) => {
                 const badge = () => statusBadgeStyle(file.status);
-                const selected = () => selectedFilePath() === file.path;
+                const selected = () => isSelectedFile(file.path);
                 return (
                   <div>
                     <button

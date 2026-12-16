@@ -30,16 +30,7 @@ import {
   Trash2,
   TriangleAlert,
 } from "lucide";
-import {
-  createEffect,
-  createMemo,
-  createSelector,
-  createSignal,
-  For,
-  lazy,
-  Show,
-  Suspense,
-} from "solid-js";
+import { createEffect, createMemo, createSelector, createSignal, For, lazy, Show } from "solid-js";
 import type { ModelHistory } from "../model-options.js";
 import { THREAD_LABEL } from "../project-activity.js";
 import type { ConnectionModeLabel } from "../remote-auth.js";
@@ -47,6 +38,7 @@ import type { ConnectionStatus } from "../ws-client.js";
 import { chatMoveBlockedReason, type MovableChat } from "./chat-move.js";
 import { ENGINE_META, ProviderIcon, ThreadStatusDot } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
+import { LazyPanelBoundary } from "./LazyBoundary.js";
 import type { LibraryView, ManageLibrary } from "./LibraryDialog.js";
 import { ModelPicker } from "./ModelPicker.js";
 import { RepositorySelect, repositoryName, threadTarget } from "./RepositoryControls.js";
@@ -1663,7 +1655,11 @@ export function LeftSidebar(props: LeftSidebarProps) {
       </aside>
       <Show when={libraryView()} keyed>
         {(initial) => (
-          <Suspense>
+          <LazyPanelBoundary
+            modal
+            title="Couldn't load Library."
+            onDismiss={() => setLibraryView(undefined)}
+          >
             <LibraryDialog
               initial={initial}
               items={props.libraryItems}
@@ -1673,12 +1669,16 @@ export function LeftSidebar(props: LeftSidebarProps) {
               onMove={props.onMoveChat}
               onClose={() => setLibraryView(undefined)}
             />
-          </Suspense>
+          </LazyPanelBoundary>
         )}
       </Show>
       <Show when={newProjectDialog()} keyed>
         {(dialogState) => (
-          <Suspense>
+          <LazyPanelBoundary
+            modal
+            title="Couldn't load New Project dialog."
+            onDismiss={() => setNewProjectDialog(null)}
+          >
             <NewProjectDialog
               focusPath={dialogState.focusPath}
               projectName={projectName()}
@@ -1707,7 +1707,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
               onSubmit={handleCreateProject}
               onClose={() => setNewProjectDialog(null)}
             />
-          </Suspense>
+          </LazyPanelBoundary>
         )}
       </Show>
     </>

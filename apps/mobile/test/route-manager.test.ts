@@ -358,4 +358,80 @@ describe("route-manager", () => {
     // Ensure resolveFirstAppAdd if unused stays defined cleanly
     void resolveFirstAppAdd;
   });
+
+  it("syncs initial background app state via onPresenceChange and cleans up partial addListener handles on failure", async () => {
+    const secureStorage = createInMemorySecureStorageFallback();
+    const vault = new HostVault({ secureStorage });
+    const presenceEvents: boolean[] = [];
+
+    // 1. Initial background state notifies onPresenceChange(false)
+    const bgManager = new RouteManager({
+      vault,
+      zeroconf: {},
+      network: {
+        async getStatus() {
+          return { connected: true, connectionType: "wifi" };
+        },
+        addListener: () => ({ remove() {} }),
+      },
+      app: {
+        async getState() {
+          return { isActive: false };
+        },
+        addListener: () => ({ remove() {} }),
+      },
+      onPresenceChange: (isActive) => presenceEvents.push(isActive),
+    });
+    await bgManager.start();
+    expect(bgManager.isAppActive()).toBe(false);
+    expect(presenceEvents).toEqual([false]);
+    await bgManager.stop();
+
+    // 2. Partial addListener failure in start() cleans up sibling handle
+    const netRemoved = vi.fn();
+    const partialManager = new RouteManager({
+      vault,
+      zeroconf: {},
+      network: {
+        async getStatus() {
+          return { connected: true, connectionType: "wifi" };
+        },
+        addListener: async () => ({ remove: netRemoved }),
+      },
+      app: {
+        addListener: async () => {
+          throw new Error("app listener failed");
+        },
+      },
+    });
+    await expect(partialManager.start()).rejects.toThrow("app listener failed");
+    expect(netRemoved).toHaveBeenCalledTimes(1);
+
+    // 3. Partial zeroconf addListener failure cleans up sibling mDNS handles without aborting start()
+    const mdnsFoundRemoved = vi.fn();
+    const mdnsResolvedRemoved = vi.fn();
+    const mdnsPartialManager = new RouteManager({
+      vault,
+      zeroconf: {
+        addListener: async (eventName) => {
+          if (eventName === "serviceFound") return { remove: mdnsFoundRemoved };
+          if (eventName === "serviceResolved") return { remove: mdnsResolvedRemoved };
+          throw new Error("serviceRemoved failed");
+        },
+      },
+      network: {
+        async getStatus() {
+          return { connected: true, connectionType: "wifi" };
+        },
+        addListener: async () => ({ remove() {} }),
+      },
+      app: {
+        addListener: async () => ({ remove() {} }),
+      },
+    });
+    await expect(mdnsPartialManager.start()).resolves.toBeUndefined();
+    expect(mdnsFoundRemoved).toHaveBeenCalledTimes(1);
+    expect(mdnsResolvedRemoved).toHaveBeenCalledTimes(1);
+    await mdnsPartialManager.stop();
+  });
 });

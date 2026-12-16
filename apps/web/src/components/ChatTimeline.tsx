@@ -37,7 +37,6 @@ import {
   on,
   onCleanup,
   Show,
-  Suspense,
   Switch,
 } from "solid-js";
 import type { ModelHistory } from "../model-options.js";
@@ -55,6 +54,7 @@ import { groupCompletedSteps } from "../timeline-groups.js";
 import { EngineBadge, ThreadStatusDot, ToolCallStatusBadge } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
 import { resolveEffectiveCircuitState } from "./inspector-helpers.js";
+import { LazyPanelBoundary } from "./LazyBoundary.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
 import { ModelPicker } from "./ModelPicker.js";
 import { NextAction, type ProjectActions, WorkSummary } from "./ProjectActivity.js";
@@ -660,10 +660,24 @@ export function ChatTimeline(props: ChatTimelineProps) {
       ? "Reconnect this repository in Settings to continue this worker, or use /btw or /ask to start a new task."
       : null);
 
+  const isPendingMessage = createSelector<ReadonlySet<string>, string>(
+    () => props.pendingMessageIds,
+    (id, pending) => pending.has(id),
+  );
+
+  let expectedAutoScrollTop: number | null = null;
   const handleScroll = () => {
     if (!scrollContainer) {
       return;
     }
+    if (
+      expectedAutoScrollTop !== null &&
+      Math.abs(scrollContainer.scrollTop - expectedAutoScrollTop) <= 2
+    ) {
+      expectedAutoScrollTop = null;
+      return;
+    }
+    expectedAutoScrollTop = null;
     const distanceFromBottom =
       scrollContainer.scrollHeight - scrollContainer.scrollTop - scrollContainer.clientHeight;
     stickToBottom = distanceFromBottom < 80;
@@ -676,7 +690,14 @@ export function ChatTimeline(props: ChatTimelineProps) {
     if (!scrollContainer || !historyContent) return;
     const viewport = scrollContainer;
     const observer = new ResizeObserver(() => {
-      if (stickToBottom) viewport.scrollTop = viewport.scrollHeight;
+      if (!stickToBottom) {
+        return;
+      }
+      const maxTop = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+      if (Math.abs(viewport.scrollTop - maxTop) > 1) {
+        expectedAutoScrollTop = maxTop;
+        viewport.scrollTop = maxTop;
+      }
     });
     observer.observe(viewport);
     observer.observe(historyContent);
@@ -1010,9 +1031,6 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 <For each={visibleIds()}>
                   {(itemId) => {
                     const item = () => props.items[itemId];
-                    const toolGroup = createMemo(() => timeline().groups.get(itemId), undefined, {
-                      equals: areToolCallGroupsEqual,
-                    });
                     return (
                       <>
                         <Show when={item()}>
@@ -1022,14 +1040,21 @@ export function ChatTimeline(props: ChatTimelineProps) {
                                 {(msg) => (
                                   <MessageCard
                                     item={msg() as MessageItem}
-                                    isPendingAck={props.pendingMessageIds.has(itemId)}
+                                    isPendingAck={isPendingMessage(itemId)}
                                   />
                                 )}
                               </Match>
                               <Match when={resolved().kind === "toolCall" && resolved()}>
-                                {(tc) => (
-                                  <ToolCallCard item={tc() as ToolCallItem} group={toolGroup()} />
-                                )}
+                                {(tc) => {
+                                  const toolGroup = createMemo(
+                                    () => timeline().groups.get(itemId),
+                                    undefined,
+                                    { equals: areToolCallGroupsEqual },
+                                  );
+                                  return (
+                                    <ToolCallCard item={tc() as ToolCallItem} group={toolGroup()} />
+                                  );
+                                }}
                               </Match>
                               <Match when={resolved().kind === "btwChip" && resolved()}>
                                 {(chip) => {
@@ -1433,7 +1458,11 @@ export function ChatTimeline(props: ChatTimelineProps) {
             </div>
           </div>
           <Show when={comparing()}>
-            <Suspense>
+            <LazyPanelBoundary
+              modal
+              title="Couldn't load Compare dialog."
+              onDismiss={() => setComparing(false)}
+            >
               <CompareDialog
                 draft={draft()}
                 repositories={props.repositories}
@@ -1451,7 +1480,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 error={props.lastError?.message}
                 onStart={props.onStartArena}
               />
-            </Suspense>
+            </LazyPanelBoundary>
           </Show>
           <Show when={canControlThread() && welcome() && !isComposerBlocked()}>
             <div class="ap-starters" classList={{ invisible: hasDraftText() }}>

@@ -376,4 +376,25 @@ describe("qr-svg pure TypeScript QR encoder", () => {
     const oversized = "x".repeat(900);
     expect(() => encodeQrMatrix(oversized, { eccLevel: "L" })).toThrow(/Version 20 capacity/);
   });
+
+  it("exposes enumerable lazy svg and svgDataUri getters with stable cached output", () => {
+    const rendered = renderQrSvg("https://anyprojects.dev/lazy-qr", {
+      margin: 2,
+      darkColor: "#111111",
+      lightColor: "#fefefe",
+    });
+    const svgDesc = Object.getOwnPropertyDescriptor(rendered, "svg");
+    const uriDesc = Object.getOwnPropertyDescriptor(rendered, "svgDataUri");
+    expect(svgDesc?.enumerable).toBe(true);
+    expect(typeof svgDesc?.get).toBe("function");
+    expect(uriDesc?.enumerable).toBe(true);
+    expect(typeof uriDesc?.get).toBe("function");
+
+    const svg1 = rendered.svg;
+    const svg2 = rendered.svg;
+    expect(svg1).toBe(svg2);
+    expect(svg1).toContain(`d="${rendered.pathD}"`);
+    expect(rendered.svgDataUri).toBe(`data:image/svg+xml;utf8,${encodeURIComponent(svg1)}`);
+    expect(rendered.svgDataUri).toBe(rendered.svgDataUri);
+  });
 });

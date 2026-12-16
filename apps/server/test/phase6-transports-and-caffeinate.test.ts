@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 import { createServer } from "node:net";
+import type { TailscaleStatus } from "@anyprojects/contracts";
 import { describe, expect, it, vi } from "vitest";
 import { MainDb } from "../src/db/main-db.js";
 import {
@@ -569,7 +570,7 @@ describe("Round-2 transport hardening", () => {
       spawner: mdnsSpawner,
       registrationTimeoutMs: 0,
     });
-    const activeTsPorts = new Set<number>([443]);
+    const activeTsPorts = new Map<number, string>([[443, "http://127.0.0.1:4317"]]);
     const tsCalls: string[] = [];
     const tsSvc = new TailscaleService({
       runner: async (_file, args) => {
@@ -577,11 +578,16 @@ describe("Round-2 transport hardening", () => {
         tsCalls.push(key);
         const httpsMatch = /--https=(\d+)/.exec(key);
         if (key.includes("--bg") && httpsMatch) {
-          activeTsPorts.add(Number(httpsMatch[1]));
+          const targetArg = args[args.length - 1] ?? "http://127.0.0.1:1";
+          activeTsPorts.set(Number(httpsMatch[1]), targetArg);
           return { stdout: "", stderr: "", exitCode: 0 };
         }
         if (key.endsWith(" off") && httpsMatch) {
-          activeTsPorts.delete(Number(httpsMatch[1]));
+          const portNum = Number(httpsMatch[1]);
+          if (!activeTsPorts.has(portNum)) {
+            return { stdout: "", stderr: "handler does not exist", exitCode: 1 };
+          }
+          activeTsPorts.delete(portNum);
           return { stdout: "", stderr: "", exitCode: 0 };
         }
         if (key === "status --json") {
@@ -597,9 +603,9 @@ describe("Round-2 transport hardening", () => {
         if (key === "serve status --json") {
           const tcp: Record<string, { HTTPS: boolean }> = {};
           const web: Record<string, { Handlers: Record<string, { Proxy: string }> }> = {};
-          for (const p of activeTsPorts) {
+          for (const [p, proxyUrl] of activeTsPorts.entries()) {
             tcp[String(p)] = { HTTPS: true };
-            web[`mini.tail99.ts.net:${p}`] = { Handlers: { "/": { Proxy: "http://127.0.0.1:1" } } };
+            web[`mini.tail99.ts.net:${p}`] = { Handlers: { "/": { Proxy: proxyUrl } } };
           }
           return { stdout: JSON.stringify({ TCP: tcp, Web: web }), stderr: "", exitCode: 0 };
         }
@@ -708,9 +714,10 @@ describe("Round-2 transport hardening", () => {
       await manager.close();
       await pendingLan.catch(() => undefined);
 
-      // Re-initialize a fresh manager when tailscaleEnabled=false in DB but port 8443 is still leftover in Tailscale Serve
-      activeTsPorts.add(COMPANION_TAILSCALE_HTTPS_PORT);
-      activeTsPorts.add(443);
+      // Re-initialize a fresh manager when tailscaleEnabled=false in DB:
+      // 1) If port 8443 proxies to an UNRELATED user service (e.g. :3000), it must NOT be turned off.
+      activeTsPorts.set(COMPANION_TAILSCALE_HTTPS_PORT, "http://127.0.0.1:3000");
+      activeTsPorts.set(443, "http://127.0.0.1:4317");
       mainDb.saveCompanionSettings({
         lanEnabled: false,
         tailscaleEnabled: false,
@@ -719,6 +726,30 @@ describe("Round-2 transport hardening", () => {
         sleepPolicy: "ac_only",
         updatedAt: Date.now(),
       });
+      const foreignManager = new CompanionTransportManager({
+        mainDb,
+        hostIdentity,
+        hostName: "Foreign Serve Mac",
+        e2eeGateway: e2eeGw,
+        cloudflared: cfSvc,
+        mdns: mdnsSvc,
+        tailscale: tsSvc,
+        caffeinate: new CaffeinateService({ platform: "linux" }),
+        getCachedTailscaleStatus: () => cachedTs,
+        setCachedTailscaleStatus: (status) => {
+          cachedTs = status;
+        },
+        getActiveTurnCount: () => 0,
+        getLanAddress: () => "192.168.1.40",
+        lanPort: 0,
+        tunnelPort: 43_210,
+      });
+      await foreignManager.initialize();
+      expect(activeTsPorts.get(COMPANION_TAILSCALE_HTTPS_PORT)).toBe("http://127.0.0.1:3000");
+      await foreignManager.close();
+
+      // 2) If port 8443 proxies to AnyProjects' own tunnel port, leftover Serve IS cleaned up.
+      activeTsPorts.set(COMPANION_TAILSCALE_HTTPS_PORT, "http://127.0.0.1:43210");
       const reconcileManager = new CompanionTransportManager({
         mainDb,
         hostIdentity,
@@ -735,15 +766,436 @@ describe("Round-2 transport hardening", () => {
         getActiveTurnCount: () => 0,
         getLanAddress: () => "192.168.1.40",
         lanPort: 0,
-        tunnelPort: 0,
+        tunnelPort: 43_210,
       });
       await reconcileManager.initialize();
       expect(activeTsPorts.has(COMPANION_TAILSCALE_HTTPS_PORT)).toBe(false);
       expect(activeTsPorts.has(443)).toBe(true);
+
+      // 3) Disabling Tailscale when no 8443 handler exists (e.g. external serve reset) must NOT
+      //    stick in disable-pending or wipe another user service later configured on port 8443
+      //    when unrelated settings (like LAN) are toggled.
+      const freshGw = new E2eeCompanionGateway({
+        hostIdentity,
+        getHostName: () => "Reconcile Mac",
+        getActiveRoutes: () => [],
+        devicePairing: pairing,
+        attachClient: () => () => undefined,
+        lanHost: "127.0.0.1",
+        defaultLanPort: 0,
+        tunnelPort: 0,
+      });
+      const freshManager = new CompanionTransportManager({
+        mainDb,
+        hostIdentity,
+        hostName: "Reconcile Mac",
+        e2eeGateway: freshGw,
+        cloudflared: cfSvc,
+        mdns: mdnsSvc,
+        tailscale: tsSvc,
+        caffeinate: new CaffeinateService({ platform: "linux" }),
+        getCachedTailscaleStatus: () => cachedTs,
+        setCachedTailscaleStatus: (status) => {
+          cachedTs = status;
+        },
+        getActiveTurnCount: () => 0,
+        getLanAddress: () => "192.168.1.40",
+        lanPort: 0,
+        tunnelPort: 0,
+      });
+      try {
+        await freshManager.initialize();
+        await freshManager.configure({ tailscaleEnabled: true });
+        expect(activeTsPorts.has(COMPANION_TAILSCALE_HTTPS_PORT)).toBe(true);
+        // External `tailscale serve reset` clears port 8443 before user disables Tailscale in UI
+        activeTsPorts.delete(COMPANION_TAILSCALE_HTTPS_PORT);
+        await freshManager.configure({ tailscaleEnabled: false });
+        expect(activeTsPorts.has(COMPANION_TAILSCALE_HTTPS_PORT)).toBe(false);
+        expect(cachedTs.error).toBeUndefined();
+        // User configures their own unrelated service on port 8443 and toggles LAN
+        activeTsPorts.set(COMPANION_TAILSCALE_HTTPS_PORT, "http://127.0.0.1:9000");
+        await freshManager.configure({ lanEnabled: false });
+        expect(activeTsPorts.get(COMPANION_TAILSCALE_HTTPS_PORT)).toBe("http://127.0.0.1:9000");
+
+        // 4) If ownership probe returns "unknown" (e.g. serve status --json fails temporarily)
+        //    while disabling Tailscale, do NOT blindly run `serve --https=8443 off` on an
+        //    unrelated user service!
+        let failServeStatus = false;
+        const guardedTsSvc = new TailscaleService({
+          runner: async (_file, args) => {
+            const key = args.join(" ");
+            if (key === "serve status --json" && failServeStatus) {
+              return { stdout: "", stderr: "tailscaled busy", exitCode: 1 };
+            }
+            if (key === "status --json") {
+              return {
+                stdout: JSON.stringify({
+                  BackendState: "Running",
+                  Self: { DNSName: "mini.tail99.ts.net.", TailscaleIPs: ["100.64.0.2"] },
+                }),
+                stderr: "",
+                exitCode: 0,
+              };
+            }
+            if (key.includes("--bg") && key.includes("--https=8443")) {
+              activeTsPorts.set(COMPANION_TAILSCALE_HTTPS_PORT, args[args.length - 1] ?? "");
+              return { stdout: "", stderr: "", exitCode: 0 };
+            }
+            if (key === "serve --https=8443 off") {
+              activeTsPorts.delete(COMPANION_TAILSCALE_HTTPS_PORT);
+              return { stdout: "", stderr: "", exitCode: 0 };
+            }
+            if (key === "serve status --json") {
+              const tcp: Record<string, { HTTPS: boolean }> = {};
+              const web: Record<string, { Handlers: Record<string, { Proxy: string }> }> = {};
+              for (const [p, proxyUrl] of activeTsPorts.entries()) {
+                tcp[String(p)] = { HTTPS: true };
+                web[`mini.tail99.ts.net:${p}`] = { Handlers: { "/": { Proxy: proxyUrl } } };
+              }
+              return { stdout: JSON.stringify({ TCP: tcp, Web: web }), stderr: "", exitCode: 0 };
+            }
+            return { stdout: "", stderr: "", exitCode: 0 };
+          },
+        });
+        const guardedGw = new E2eeCompanionGateway({
+          hostIdentity,
+          getHostName: () => "Guarded Mac",
+          getActiveRoutes: () => [],
+          devicePairing: pairing,
+          attachClient: () => () => undefined,
+          lanHost: "127.0.0.1",
+          defaultLanPort: 0,
+          tunnelPort: 0,
+        });
+        const guardedManager = new CompanionTransportManager({
+          mainDb,
+          hostIdentity,
+          hostName: "Guarded Mac",
+          e2eeGateway: guardedGw,
+          cloudflared: cfSvc,
+          mdns: mdnsSvc,
+          tailscale: guardedTsSvc,
+          caffeinate: new CaffeinateService({ platform: "linux" }),
+          getCachedTailscaleStatus: () => cachedTs,
+          setCachedTailscaleStatus: (status) => {
+            cachedTs = status;
+          },
+          getActiveTurnCount: () => 0,
+          getLanAddress: () => "192.168.1.40",
+          lanPort: 0,
+          tunnelPort: 0,
+        });
+        try {
+          await guardedManager.initialize();
+          await guardedManager.configure({ tailscaleEnabled: true });
+          // User replaces 8443 with their own service AND serve status temporarily fails
+          activeTsPorts.set(COMPANION_TAILSCALE_HTTPS_PORT, "http://127.0.0.1:9001");
+          failServeStatus = true;
+          await guardedManager.configure({ tailscaleEnabled: false });
+          expect(activeTsPorts.get(COMPANION_TAILSCALE_HTTPS_PORT)).toBe("http://127.0.0.1:9001");
+        } finally {
+          await guardedManager.close();
+        }
+      } finally {
+        await freshManager.close();
+      }
       await reconcileManager.close();
     } finally {
       await manager.close().catch(() => undefined);
       mainDb.close();
+    }
+  });
+
+  it("schedules a trailing syncCaffeinate pass when active turns change mid-update", async () => {
+    const mainDb = new MainDb(":memory:");
+    const hostIdentity = generateHostIdentity();
+    const pairing = new DevicePairingService({ store: mainDb });
+    const e2eeGw = new E2eeCompanionGateway({
+      hostIdentity,
+      getHostName: () => "Caff Mac",
+      getActiveRoutes: () => [],
+      devicePairing: pairing,
+      attachClient: () => () => undefined,
+      lanHost: "127.0.0.1",
+      defaultLanPort: 0,
+      tunnelPort: 0,
+    });
+
+    let activeTurns = 0;
+    const seenCalls: Array<{ readonly activeTurnCount: number }> = [];
+    let releaseFirstUpdate!: () => void;
+    const firstUpdateStarted = new Promise<void>((resolve) => {
+      releaseFirstUpdate = resolve;
+    });
+    let unblockFirst!: () => void;
+    const firstUpdateGate = new Promise<void>((resolve) => {
+      unblockFirst = resolve;
+    });
+    const fakeCaffeinate = {
+      isActive: () => (seenCalls[seenCalls.length - 1]?.activeTurnCount ?? 0) > 0,
+      async update(input: { readonly activeTurnCount: number }) {
+        seenCalls.push({ activeTurnCount: input.activeTurnCount });
+        if (seenCalls.length === 1) {
+          releaseFirstUpdate();
+          await firstUpdateGate;
+        }
+        return { active: input.activeTurnCount > 0, pid: input.activeTurnCount > 0 ? 1234 : null };
+      },
+      async stop() {
+        return { active: false, pid: null };
+      },
+    } as unknown as CaffeinateService;
+
+    const manager = new CompanionTransportManager({
+      mainDb,
+      hostIdentity,
+      hostName: "Caff Mac",
+      e2eeGateway: e2eeGw,
+      cloudflared: new CloudflaredService({ spawner: createMockSpawner().spawner }),
+      mdns: new MdnsAdvertiser({ platform: "linux" }),
+      tailscale: new TailscaleService({
+        runner: async () => ({ stdout: "{}", stderr: "", exitCode: 0 }),
+      }),
+      caffeinate: fakeCaffeinate,
+      getCachedTailscaleStatus: () => null,
+      setCachedTailscaleStatus: () => undefined,
+      getActiveTurnCount: () => activeTurns,
+      lanPort: 0,
+      tunnelPort: 0,
+    });
+
+    try {
+      const p1 = manager.syncCaffeinate();
+      await firstUpdateStarted;
+      // Turn becomes active while the first syncCaffeinate is still awaiting caffeinate.update()
+      activeTurns = 1;
+      const p2 = manager.syncCaffeinate();
+      expect(p2).not.toBe(p1);
+      unblockFirst();
+      await Promise.all([p1, p2]);
+      expect(seenCalls).toEqual([{ activeTurnCount: 0 }, { activeTurnCount: 1 }]);
+    } finally {
+      await manager.close();
+      mainDb.close();
+    }
+
+    // CompanionTransportManager.initialize() emits routes on completion AND retries Tailscale serve
+    // with backoff when Tailscale daemon was not yet ready during host startup.
+    const retryDb = new MainDb(":memory:");
+    retryDb.saveCompanionSettings({
+      lanEnabled: true,
+      tailscaleEnabled: true,
+      cloudflaredEnabled: false,
+      cloudflaredMode: { kind: "quick" },
+      sleepPolicy: "ac_only",
+      updatedAt: Date.now(),
+    });
+    const retryPairing = new DevicePairingService({ store: retryDb });
+    const retryGw = new E2eeCompanionGateway({
+      hostIdentity,
+      getHostName: () => "Boot Mac",
+      getActiveRoutes: () => [],
+      devicePairing: retryPairing,
+      attachClient: () => () => {},
+      lanHost: "127.0.0.1",
+      defaultLanPort: 0,
+      tunnelPort: 0,
+    });
+    let tsAttempt = 0;
+    let retryCachedTs: TailscaleStatus | null = null;
+    const emittedRouteSnapshots: Array<readonly string[]> = [];
+    const retryTs = {
+      async configureServeForPort(enabled: boolean) {
+        tsAttempt += 1;
+        if (enabled && tsAttempt === 1) {
+          return {
+            portActive: false,
+            portStatusConfirmed: false,
+            error: "tailscaled not running yet",
+            status: {
+              installed: true,
+              running: false,
+              httpsEnabled: false,
+              serveActive: false,
+              dnsName: null,
+              error: "tailscaled not running yet",
+            },
+          };
+        }
+        return {
+          portActive: enabled,
+          portStatusConfirmed: true,
+          status: {
+            installed: true,
+            running: true,
+            httpsEnabled: true,
+            serveActive: enabled,
+            dnsName: "boot-mac.tail99.ts.net",
+          },
+        };
+      },
+    } as unknown as TailscaleService;
+    const retryManager = new CompanionTransportManager({
+      mainDb: retryDb,
+      hostIdentity,
+      hostName: "Boot Mac",
+      e2eeGateway: retryGw,
+      cloudflared: new CloudflaredService({ spawner: createMockSpawner().spawner }),
+      mdns: new MdnsAdvertiser({ platform: "linux" }),
+      tailscale: retryTs,
+      caffeinate: fakeCaffeinate,
+      getCachedTailscaleStatus: () => retryCachedTs,
+      setCachedTailscaleStatus: (s) => {
+        retryCachedTs = s;
+      },
+      getActiveTurnCount: () => 0,
+      getLanAddress: () => "192.168.1.44",
+      lanPort: 0,
+      tunnelPort: 0,
+      tailscaleRetryBaseDelayMs: 25,
+      onRoutesUpdated: (routes) => {
+        emittedRouteSnapshots.push(routes.map((r) => r.wsUrl));
+      },
+    });
+    try {
+      const initStatus = await retryManager.initialize();
+      // Initial boot emitted LAN route via onRoutesUpdated even though Tailscale failed on attempt 1
+      expect(initStatus.activeRoutes.some((r) => r.kind === "lan")).toBe(true);
+      expect(initStatus.activeRoutes.some((r) => r.kind === "tailscale")).toBe(false);
+      expect(emittedRouteSnapshots.length).toBe(1);
+      // Background retry activates Tailscale once tailscaled comes up and broadcasts the Tailscale route
+      await vi.waitFor(
+        () => {
+          expect(
+            retryManager
+              .getActiveRoutes()
+              .some(
+                (r) =>
+                  r.wsUrl === `wss://boot-mac.tail99.ts.net:${COMPANION_TAILSCALE_HTTPS_PORT}/ws`,
+              ),
+          ).toBe(true);
+        },
+        { timeout: 1_500 },
+      );
+      expect(
+        emittedRouteSnapshots.some((snap) =>
+          snap.includes(`wss://boot-mac.tail99.ts.net:${COMPANION_TAILSCALE_HTTPS_PORT}/ws`),
+        ),
+      ).toBe(true);
+    } finally {
+      await retryManager.close();
+      retryDb.close();
+    }
+
+    // Enabling Tailscale Route (via configure() OR persisted initialize()) MUST NOT overwrite an
+    // existing user service running on Tailscale HTTPS port 8443 (`http://127.0.0.1:3000`).
+    const conflictDb = new MainDb(":memory:");
+    const conflictPairing = new DevicePairingService({ store: conflictDb });
+    const conflictPorts = new Map<number, string>([
+      [COMPANION_TAILSCALE_HTTPS_PORT, "http://127.0.0.1:3000"],
+    ]);
+    const conflictTsSvc = new TailscaleService({
+      runner: async (_file, args) => {
+        const key = args.join(" ");
+        const httpsMatch = /--https=(\d+)/.exec(key);
+        if (key.includes("--bg") && httpsMatch) {
+          conflictPorts.set(Number(httpsMatch[1]), args[args.length - 1] ?? "http://127.0.0.1:1");
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        if (key === "status --json") {
+          return {
+            stdout: JSON.stringify({
+              BackendState: "Running",
+              Self: { DNSName: "conflict-mac.tail99.ts.net.", TailscaleIPs: ["100.64.0.9"] },
+            }),
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        if (key === "serve status --json") {
+          const tcp: Record<string, { HTTPS: boolean }> = {};
+          const web: Record<string, { Handlers: Record<string, { Proxy: string }> }> = {};
+          for (const [p, proxyUrl] of conflictPorts.entries()) {
+            tcp[String(p)] = { HTTPS: true };
+            web[`conflict-mac.tail99.ts.net:${p}`] = { Handlers: { "/": { Proxy: proxyUrl } } };
+          }
+          return { stdout: JSON.stringify({ TCP: tcp, Web: web }), stderr: "", exitCode: 0 };
+        }
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
+    });
+    let conflictCachedTs: TailscaleStatus | null = null;
+    const conflictGw1 = new E2eeCompanionGateway({
+      hostIdentity,
+      getHostName: () => "Conflict Mac",
+      getActiveRoutes: () => [],
+      devicePairing: conflictPairing,
+      attachClient: () => () => {},
+      lanHost: "127.0.0.1",
+      defaultLanPort: 0,
+      tunnelPort: 0,
+    });
+    const conflictMgr1 = new CompanionTransportManager({
+      mainDb: conflictDb,
+      hostIdentity,
+      hostName: "Conflict Mac",
+      e2eeGateway: conflictGw1,
+      cloudflared: new CloudflaredService({ spawner: createMockSpawner().spawner }),
+      mdns: new MdnsAdvertiser({ platform: "linux" }),
+      tailscale: conflictTsSvc,
+      caffeinate: fakeCaffeinate,
+      getCachedTailscaleStatus: () => conflictCachedTs,
+      setCachedTailscaleStatus: (s) => {
+        conflictCachedTs = s;
+      },
+      getActiveTurnCount: () => 0,
+      lanPort: 0,
+      tunnelPort: 0,
+    });
+    try {
+      const cfgStatus = await conflictMgr1.configure({ tailscaleEnabled: true });
+      expect(conflictPorts.get(COMPANION_TAILSCALE_HTTPS_PORT)).toBe("http://127.0.0.1:3000");
+      expect(cfgStatus.activeRoutes.some((r) => r.kind === "tailscale")).toBe(false);
+      expect((conflictCachedTs as TailscaleStatus | null)?.error).toContain("8443");
+    } finally {
+      await conflictMgr1.close();
+    }
+
+    // Restarting daemon with tailscaleEnabled=true persisted in DB also preserves foreign port 8443
+    const conflictGw2 = new E2eeCompanionGateway({
+      hostIdentity,
+      getHostName: () => "Conflict Mac",
+      getActiveRoutes: () => [],
+      devicePairing: conflictPairing,
+      attachClient: () => () => {},
+      lanHost: "127.0.0.1",
+      defaultLanPort: 0,
+      tunnelPort: 0,
+    });
+    const conflictMgr2 = new CompanionTransportManager({
+      mainDb: conflictDb,
+      hostIdentity,
+      hostName: "Conflict Mac",
+      e2eeGateway: conflictGw2,
+      cloudflared: new CloudflaredService({ spawner: createMockSpawner().spawner }),
+      mdns: new MdnsAdvertiser({ platform: "linux" }),
+      tailscale: conflictTsSvc,
+      caffeinate: fakeCaffeinate,
+      getCachedTailscaleStatus: () => conflictCachedTs,
+      setCachedTailscaleStatus: (s) => {
+        conflictCachedTs = s;
+      },
+      getActiveTurnCount: () => 0,
+      lanPort: 0,
+      tunnelPort: 0,
+    });
+    try {
+      const bootStatus = await conflictMgr2.initialize();
+      expect(conflictPorts.get(COMPANION_TAILSCALE_HTTPS_PORT)).toBe("http://127.0.0.1:3000");
+      expect(bootStatus.activeRoutes.some((r) => r.kind === "tailscale")).toBe(false);
+    } finally {
+      await conflictMgr2.close();
+      conflictDb.close();
     }
   });
 });

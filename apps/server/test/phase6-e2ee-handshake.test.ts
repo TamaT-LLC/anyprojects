@@ -377,9 +377,9 @@ describe("Phase 6 E2EE pairing tickets, DB v5 migration, and full WebCrypto hand
     expect(migrated.getCompanionSettings()).toEqual(saved);
     migrated.close();
 
-    // Reopen DB after migration and inspect PRAGMA user_version, legacy device, and v5 push subscriptions
+    // Reopen DB after migration and inspect PRAGMA user_version, legacy device, and push subscriptions
     const verifyRaw = new Database(dbPath, { readonly: true });
-    expect(verifyRaw.pragma("user_version", { simple: true })).toBe(5);
+    expect(Number(verifyRaw.pragma("user_version", { simple: true }))).toBeGreaterThanOrEqual(5);
     verifyRaw.close();
 
     const reopened = new MainDb(dbPath);

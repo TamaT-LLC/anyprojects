@@ -1,5 +1,5 @@
 import { Folder, type IconNode, Inbox, ListChecks, MessageSquare, Server } from "lucide";
-import { createMemo, For, Show } from "solid-js";
+import { createMemo, createSelector, For, Show } from "solid-js";
 import { Icon } from "./Icon.js";
 
 export type MobileNavTab = "chat" | "projects" | "inbox" | "work" | "hosts";
@@ -26,6 +26,23 @@ const MOBILE_TAB_ICONS: Readonly<Record<MobileNavTab, IconNode>> = {
   work: ListChecks,
   hosts: Server,
 };
+
+const MOBILE_TAB_LABELS: Readonly<Record<MobileNavTab, string>> = {
+  chat: "Chat",
+  projects: "Projects",
+  inbox: "Inbox",
+  work: "Work",
+  hosts: "Hosts",
+};
+
+const BASE_MOBILE_TABS: readonly MobileNavTab[] = ["chat", "projects", "inbox", "work"];
+const MOBILE_TABS_WITH_HOSTS: readonly MobileNavTab[] = [
+  "chat",
+  "projects",
+  "inbox",
+  "work",
+  "hosts",
+];
 
 /**
  * Formats a pending attention count for compact mobile bottom-tab badges.
@@ -70,34 +87,36 @@ export function buildMobileNavItems(input: {
  * Compact mobile bottom navigation bar (`<nav>`, never `<aside>`).
  */
 export function MobileBottomNav(props: MobileBottomNavProps) {
-  const items = createMemo(() =>
-    buildMobileNavItems({
-      attentionCount: props.attentionCount,
-      showHostsTab: props.showHostsTab === true,
-      workDisabled: props.workDisabled === true,
-    }),
+  const tabIds = createMemo(() =>
+    props.showHostsTab === true ? MOBILE_TABS_WITH_HOSTS : BASE_MOBILE_TABS,
+  );
+  const isCurrentTab = createSelector(() => props.activeTab);
+  const normalizedAttention = createMemo(() =>
+    Number.isFinite(props.attentionCount) && props.attentionCount > 0
+      ? Math.floor(props.attentionCount)
+      : 0,
   );
 
   return (
     <nav aria-label="Mobile workspace navigation" class="ap-mobile-nav">
-      <For each={items()}>
-        {(item) => {
-          const isCurrent = () => props.activeTab === item.id;
-          const badgeCount = () => item.badgeCount ?? 0;
-          const ariaLabel = () =>
-            badgeCount() > 0 ? `${item.label} (${badgeCount()} pending)` : item.label;
+      <For each={tabIds()}>
+        {(tabId) => {
+          const label = MOBILE_TAB_LABELS[tabId];
+          const badgeCount = () => (tabId === "inbox" ? normalizedAttention() : 0);
+          const isDisabled = () => tabId === "work" && props.workDisabled === true;
+          const ariaLabel = () => (badgeCount() > 0 ? `${label} (${badgeCount()} pending)` : label);
           return (
             <button
               type="button"
               class="ap-mobile-nav-tab"
-              data-mobile-tab={item.id}
-              disabled={item.disabled === true}
-              aria-current={isCurrent() ? "page" : undefined}
+              data-mobile-tab={tabId}
+              disabled={isDisabled()}
+              aria-current={isCurrentTab(tabId) ? "page" : undefined}
               aria-label={ariaLabel()}
-              onClick={() => props.onSelectTab(item.id)}
+              onClick={() => props.onSelectTab(tabId)}
             >
-              <Icon name={MOBILE_TAB_ICONS[item.id]} size={18} />
-              <span>{item.label}</span>
+              <Icon name={MOBILE_TAB_ICONS[tabId]} size={18} />
+              <span>{label}</span>
               <Show when={badgeCount() > 0}>
                 <span class="ap-mobile-nav-badge" data-attention-badge="true">
                   {formatAttentionBadgeCount(badgeCount())}

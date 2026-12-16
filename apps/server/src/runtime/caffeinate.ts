@@ -69,6 +69,7 @@ export class CaffeinateService {
   private child: ManagedChildProcess | null = null;
   private currentFlagsKey = "";
   private generation = 0;
+  private pendingOps = 0;
   private queue: Promise<unknown> = Promise.resolve();
   private status: CaffeinateStatus = {
     active: false,
@@ -92,15 +93,51 @@ export class CaffeinateService {
   }
 
   update(state: CaffeinateInputState): Promise<CaffeinateStatus> {
+    if (this.pendingOps === 0) {
+      if (this.platform !== "darwin") {
+        if (this.child === null && !this.status.active && this.status.error === undefined) {
+          return Promise.resolve(this.status);
+        }
+      } else {
+        const desiredFlags = computeCaffeinateFlags(state);
+        if (desiredFlags.length === 0) {
+          if (this.child === null && !this.status.active && this.status.error === undefined) {
+            return Promise.resolve(this.status);
+          }
+        } else if (
+          this.child !== null &&
+          this.status.active &&
+          this.currentFlagsKey === desiredFlags.join(" ")
+        ) {
+          return Promise.resolve(this.status);
+        }
+      }
+    }
     return this.enqueue(() => this.updateInternal(state));
   }
 
   stop(): Promise<CaffeinateStatus> {
+    if (
+      this.pendingOps === 0 &&
+      this.child === null &&
+      !this.status.active &&
+      this.status.error === undefined
+    ) {
+      return Promise.resolve(this.status);
+    }
     return this.enqueue(() => this.stopInternal());
   }
 
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.queue.then(fn, fn);
+    this.pendingOps += 1;
+    const run = async (): Promise<T> => {
+      try {
+        return await fn();
+      } finally {
+        this.pendingOps -= 1;
+      }
+    };
+    const next = this.queue.then(run, run);
     this.queue = next.then(
       () => undefined,
       () => undefined,
@@ -136,6 +173,9 @@ export class CaffeinateService {
 
   private async updateInternal(state: CaffeinateInputState): Promise<CaffeinateStatus> {
     if (this.platform !== "darwin") {
+      if (this.child === null && !this.status.active && this.status.error === undefined) {
+        return this.status;
+      }
       return this.stopInternal();
     }
 

@@ -431,6 +431,9 @@ export class CloudflaredService {
           method: "GET",
           signal: AbortSignal.timeout(2_000),
         });
+        await (res as { body?: { cancel?: () => Promise<void> } }).body
+          ?.cancel?.()
+          .catch(() => undefined);
         if (this.generation !== spawnGen || this.child !== child) {
           return;
         }
@@ -493,19 +496,26 @@ export class CloudflaredService {
         if (this.generation !== spawnGen || this.child !== child) {
           return;
         }
+        // In named mode, once metricsOrigin is discovered no further log lines are inspected;
+        // keep listener attached so stdout/stderr pipes continue draining without UTF-8 decode churn.
+        if (mode.kind === "named" && metricsOrigin !== null) {
+          remainder = "";
+          return;
+        }
         const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-        remainder += text;
-        for (;;) {
-          const newlineIdx = remainder.search(/[\r\n]/);
-          if (newlineIdx < 0) {
-            break;
-          }
-          const line = remainder.slice(0, newlineIdx);
-          remainder = remainder.slice(newlineIdx + 1);
-          if (line.length > 0) {
-            handleCompleteLine(line);
+        const combined = remainder.length > 0 ? remainder + text : text;
+        let lineStart = 0;
+        const len = combined.length;
+        for (let i = 0; i < len; i += 1) {
+          const code = combined.charCodeAt(i);
+          if (code === 10 || code === 13) {
+            if (i > lineStart) {
+              handleCompleteLine(combined.slice(lineStart, i));
+            }
+            lineStart = i + 1;
           }
         }
+        remainder = lineStart < len ? combined.slice(lineStart) : "";
         if (remainder.length > LOG_BUFFER_MAX_CHARS) {
           remainder = remainder.slice(-LOG_BUFFER_MAX_CHARS);
         }

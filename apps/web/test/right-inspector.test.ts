@@ -51,7 +51,7 @@ async function flushMicrotasks(rounds = 6): Promise<void> {
 
 let mountInstanceCounter = 0;
 
-async function mountRightInspectorInSolid(): Promise<RightInspectorHarness> {
+async function mountRightInspectorInSolid(initialVisible = true): Promise<RightInspectorHarness> {
   const testDir = dirname(fileURLToPath(import.meta.url));
   const webRoot = resolve(testDir, "..");
   const rightInspectorPath = resolve(webRoot, "src/components/RightInspector.tsx");
@@ -137,10 +137,10 @@ async function mountRightInspectorInSolid(): Promise<RightInspectorHarness> {
     import { RepositorySettings } from ${JSON.stringify(repoSettingsPath)};
     import { RightInspector } from ${JSON.stringify(rightInspectorPath)};
 
-    export function mount() {
+    export function mount(initialVisible = true) {
       let dispose = () => {};
       const root = createElement("div");
-      const [visible, setVisible] = createSignal(true);
+      const [visible, setVisible] = createSignal(initialVisible);
       const [activeTab, setActiveTab] = createSignal("inspector");
       const actions = [];
       let lastTaskComparisonsCount = -1;
@@ -463,8 +463,10 @@ async function mountRightInspectorInSolid(): Promise<RightInspectorHarness> {
   mountInstanceCounter += 1;
   const freshChunkCode = `${chunk.code}\n// mount-instance-${String(mountInstanceCounter)}\n`;
   const modUrl = `data:text/javascript;base64,${Buffer.from(freshChunkCode, "utf8").toString("base64")}`;
-  const mod = (await import(modUrl)) as { readonly mount: () => RightInspectorHarness };
-  return mod.mount();
+  const mod = (await import(modUrl)) as {
+    readonly mount: (initialVisible?: boolean) => RightInspectorHarness;
+  };
+  return mod.mount(initialVisible);
 }
 
 describe("RightInspector lazy Suspense fallbacks and visibility state retention", () => {
@@ -657,6 +659,203 @@ describe("RightInspector lazy Suspense fallbacks and visibility state retention"
     } finally {
       harness.dispose();
       vi.unstubAllGlobals();
+    }
+  });
+
+  it("defers lazy panel chunk loading while initially closed and keeps state mounted after first open", async () => {
+    const harness = await mountRightInspectorInSolid(false);
+    try {
+      const aside = collectNodes(harness.root, (n) => n.kind === "element" && n.tag === "aside")[0];
+      expect(aside).toBeDefined();
+      expect(aside?.props["hidden"]).toBe(true);
+      // Cold boot with hidden inspector must not fetch or mount any lazy tab chunk
+      expect(harness.getLoadCount("InspectorInboxPanel")).toBe(0);
+
+      // First open triggers lazy chunk load once
+      harness.setVisible(true);
+      expect(harness.getLoadCount("InspectorInboxPanel")).toBe(1);
+      harness.resolveModule("InspectorInboxPanel");
+      await flushMicrotasks();
+      expect(getText(harness.root)).toContain("loaded:InspectorInboxPanel");
+
+      // Closing and reopening preserves mounted panel without triggering another import
+      harness.setVisible(false);
+      expect(aside?.props["hidden"]).toBe(true);
+      harness.setVisible(true);
+      expect(harness.getLoadCount("InspectorInboxPanel")).toBe(1);
+      expect(getText(harness.root)).toContain("loaded:InspectorInboxPanel");
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it("renders modal LazyPanelBoundary fallback with Retry and Close on chunk failure and recovers on Retry", async () => {
+    const testDir = dirname(fileURLToPath(import.meta.url));
+    const webRoot = resolve(testDir, "..");
+    const lazyBoundaryPath = resolve(webRoot, "src/components/LazyBoundary.tsx");
+    const universalId = "\0test-lb-universal";
+    const entryId = "\0test-lb-entry";
+    const built = await build({
+      root: webRoot,
+      configFile: false,
+      logLevel: "silent",
+      resolve: {
+        conditions: ["browser"],
+      },
+      plugins: [
+        {
+          name: "virtual-lb-test",
+          enforce: "pre",
+          resolveId(id) {
+            if (id === "virtual:lb-universal" || id.endsWith("virtual:lb-universal")) {
+              return universalId;
+            }
+            if (id === "virtual:lb-entry" || id.endsWith("virtual:lb-entry")) {
+              return entryId;
+            }
+            return null;
+          },
+          load(id) {
+            if (id === universalId) {
+              return `
+                import { createRenderer } from "solid-js/universal";
+                const renderer = createRenderer({
+                  createElement(tag) { return { kind: "element", tag, props: {}, text: "", children: [], parent: null }; },
+                  createTextNode(value) { return { kind: "text", props: {}, text: String(value), children: [], parent: null }; },
+                  replaceText(node, value) { node.text = String(value); },
+                  setProperty(node, name, value) { node.props[name] = value; },
+                  insertNode(parent, node, anchor) {
+                    if (node.parent) {
+                      const prev = node.parent.children.indexOf(node);
+                      if (prev >= 0) node.parent.children.splice(prev, 1);
+                    }
+                    node.parent = parent;
+                    if (!anchor) { parent.children.push(node); return; }
+                    const idx = parent.children.indexOf(anchor);
+                    if (idx < 0) parent.children.push(node);
+                    else parent.children.splice(idx, 0, node);
+                  },
+                  isTextNode(node) { return node.kind === "text"; },
+                  removeNode(parent, node) {
+                    const idx = parent.children.indexOf(node);
+                    if (idx >= 0) parent.children.splice(idx, 1);
+                    node.parent = null;
+                  },
+                  getParentNode(node) { return node.parent; },
+                  getFirstChild(node) { return node.children[0] ?? null; },
+                  getNextSibling(node) {
+                    if (!node.parent) return null;
+                    const idx = node.parent.children.indexOf(node);
+                    return idx >= 0 ? (node.parent.children[idx + 1] ?? null) : null;
+                  },
+                });
+                export const { render, effect, memo, createComponent, createElement, createTextNode, insertNode, insert, spread, setProp, mergeProps, use } = renderer;
+              `;
+            }
+            if (id === entryId) {
+              return `
+                import { lazy } from "solid-js";
+                import { render, createComponent, createElement } from "virtual:lb-universal";
+                import { LazyPanelBoundary } from ${JSON.stringify(lazyBoundaryPath)};
+
+                export function mountModalBoundary() {
+                  let attempts = 0;
+                  let dismissed = 0;
+                  const LazyDialog = lazy(() => {
+                    attempts += 1;
+                    if (attempts === 1) {
+                      return Promise.reject(new Error("Dialog chunk 503"));
+                    }
+                    return Promise.resolve({
+                      default: () => {
+                        const el = createElement("div");
+                        el.children.push({ kind: "text", props: {}, text: "dialog-loaded", children: [], parent: el });
+                        return el;
+                      },
+                    });
+                  });
+                  const root = createElement("div");
+                  const dispose = render(
+                    () =>
+                      createComponent(LazyPanelBoundary, {
+                        modal: true,
+                        title: "Couldn't load test dialog.",
+                        onDismiss: () => {
+                          dismissed += 1;
+                        },
+                        get children() {
+                          return createComponent(LazyDialog, {});
+                        },
+                      }),
+                    root,
+                  );
+                  return {
+                    root,
+                    getAttempts: () => attempts,
+                    getDismissed: () => dismissed,
+                    dispose,
+                  };
+                }
+              `;
+            }
+            return null;
+          },
+        },
+        solidPlugin({
+          solid: {
+            generate: "universal",
+            moduleName: "virtual:lb-universal",
+          },
+        }),
+      ],
+      build: {
+        write: false,
+        minify: false,
+        lib: { entry: "virtual:lb-entry", formats: ["es"], fileName: "entry" },
+      },
+    });
+    const output = Array.isArray(built) ? built[0] : built;
+    const chunk =
+      output && "output" in output ? output.output.find((o) => o.type === "chunk") : null;
+    if (chunk?.type !== "chunk") {
+      throw new Error("Expected bundled LazyBoundary test chunk");
+    }
+    const mod = (await import(
+      `data:text/javascript;base64,${Buffer.from(chunk.code, "utf8").toString("base64")}`
+    )) as {
+      mountModalBoundary: () => {
+        root: TestNode;
+        getAttempts: () => number;
+        getDismissed: () => number;
+        dispose: () => void;
+      };
+    };
+    const harness = mod.mountModalBoundary();
+    try {
+      await flushMicrotasks();
+      const alerts = collectNodes(harness.root, (n) => n.props["role"] === "alert");
+      expect(alerts).toHaveLength(1);
+      expect(getText(alerts[0] as TestNode)).toContain("Couldn't load test dialog.");
+      expect(getText(alerts[0] as TestNode)).toContain("Dialog chunk 503");
+
+      const findBtn = (label: string) =>
+        collectNodes(harness.root, (n) => n.kind === "element" && n.tag === "button").find(
+          (b) => getText(b).trim() === label,
+        );
+      const closeBtn = findBtn("Close");
+      expect(closeBtn).toBeDefined();
+      (closeBtn?.props["onClick"] as (() => void) | undefined)?.();
+      expect(harness.getDismissed()).toBe(1);
+
+      const retryBtn = findBtn("Retry");
+      expect(retryBtn).toBeDefined();
+      (retryBtn?.props["onClick"] as (() => void) | undefined)?.();
+      await flushMicrotasks();
+      expect(harness.getAttempts()).toBe(2);
+      expect(collectNodes(harness.root, (n) => n.props["role"] === "alert")).toHaveLength(0);
+      expect(getText(harness.root)).toContain("dialog-loaded");
+    } finally {
+      harness.dispose();
     }
   });
 });

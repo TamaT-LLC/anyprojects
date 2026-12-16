@@ -156,6 +156,12 @@ export interface E2eeServerAuthOkPayload {
   readonly routes: readonly CompanionRouteEndpoint[];
 }
 
+export interface E2eeServerAuthRejectedPayload {
+  readonly t: "e2ee.auth.rejected";
+  readonly hostId: string;
+  readonly reason: string;
+}
+
 export interface E2eeServerRevokedPayload {
   readonly t: "e2ee.revoked";
   readonly hostId: string;
@@ -167,6 +173,7 @@ export type E2eeAuthPayload =
   | E2eePairAuthPayload
   | E2eeResumeAuthPayload
   | E2eeServerAuthOkPayload
+  | E2eeServerAuthRejectedPayload
   | E2eeServerRevokedPayload;
 
 export const PAIRING_QR_MAX_DATA_CODEWORDS = 669;
@@ -189,35 +196,48 @@ const BASE64URL_LOOKUP: readonly number[] = (() => {
 })();
 
 function encodeUtf8(value: string): Uint8Array {
-  const bytes: number[] = [];
+  const byteLen = utf8ByteLength(value);
+  const out = new Uint8Array(byteLen);
+  let offset = 0;
   const len = value.length;
   for (let i = 0; i < len; i += 1) {
     const code = value.charCodeAt(i);
     if (code <= 0x7f) {
-      bytes.push(code);
+      out[offset] = code;
+      offset += 1;
     } else if (code <= 0x7ff) {
-      bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+      out[offset] = 0xc0 | (code >> 6);
+      out[offset + 1] = 0x80 | (code & 0x3f);
+      offset += 2;
     } else if (code >= 0xd800 && code <= 0xdbff) {
       const next = i + 1 < len ? value.charCodeAt(i + 1) : 0;
       if (next >= 0xdc00 && next <= 0xdfff) {
         const cp = 0x10000 + (((code - 0xd800) << 10) | (next - 0xdc00));
-        bytes.push(
-          0xf0 | (cp >> 18),
-          0x80 | ((cp >> 12) & 0x3f),
-          0x80 | ((cp >> 6) & 0x3f),
-          0x80 | (cp & 0x3f),
-        );
+        out[offset] = 0xf0 | (cp >> 18);
+        out[offset + 1] = 0x80 | ((cp >> 12) & 0x3f);
+        out[offset + 2] = 0x80 | ((cp >> 6) & 0x3f);
+        out[offset + 3] = 0x80 | (cp & 0x3f);
+        offset += 4;
         i += 1;
       } else {
-        bytes.push(0xef, 0xbf, 0xbd);
+        out[offset] = 0xef;
+        out[offset + 1] = 0xbf;
+        out[offset + 2] = 0xbd;
+        offset += 3;
       }
     } else if (code >= 0xdc00 && code <= 0xdfff) {
-      bytes.push(0xef, 0xbf, 0xbd);
+      out[offset] = 0xef;
+      out[offset + 1] = 0xbf;
+      out[offset + 2] = 0xbd;
+      offset += 3;
     } else {
-      bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+      out[offset] = 0xe0 | (code >> 12);
+      out[offset + 1] = 0x80 | ((code >> 6) & 0x3f);
+      out[offset + 2] = 0x80 | (code & 0x3f);
+      offset += 3;
     }
   }
-  return Uint8Array.from(bytes);
+  return out;
 }
 
 function decodeUtf8(bytes: Uint8Array): string | null {
@@ -526,13 +546,9 @@ export function normalizeCloudflaredPublicHostname(raw: string): string | null {
 export function measurePairingQrByteLength(payload: MobilePairingTicketQrPayload): number {
   const json = JSON.stringify(payload);
   const utf8Len = utf8ByteLength(json);
-  let hasNonAscii = false;
-  for (let i = 0; i < json.length; i += 1) {
-    if (json.charCodeAt(i) > 0x7f) {
-      hasNonAscii = true;
-      break;
-    }
-  }
+  // Every non-ASCII UTF-16 code unit encodes to >= 2 UTF-8 bytes (surrogate pairs: 2 units -> 4 bytes),
+  // so `utf8Len > json.length` is exact and avoids a second pass over `json`.
+  const hasNonAscii = utf8Len > json.length;
   // 20 header bits for ASCII vs 32 header bits for UTF-8 ECI => +12 bits (ceil(+1.5 bytes) => +1 effective byte vs 666).
   const totalBits = (hasNonAscii ? 32 : 20) + utf8Len * 8;
   return Math.ceil(totalBits / 8);

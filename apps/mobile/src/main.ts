@@ -5,22 +5,24 @@ import {
   parseMobilePairingDeepLink,
   parseMobilePairingQrPayload,
 } from "@anyprojects/contracts";
-import {
-  type MobileHapticKind,
-  type MobileHostSettingsPatch,
-  type MobileHostStateSnapshot,
-  type MobilePlatformBridge,
-  type MobilePushSettingsPatch,
-  type MobileScannedPairingQr,
-  App as WebApp,
-} from "@anyprojects/web";
+import { App as WebApp } from "@anyprojects/web/App.js";
+import type {
+  MobileHapticKind,
+  MobileHostSettingsPatch,
+  MobileHostStateSnapshot,
+  MobilePlatformBridge,
+  MobilePushSettingsPatch,
+  MobileScannedPairingQr,
+} from "@anyprojects/web/mobile-bridge.js";
 import { render } from "solid-js/web";
 import {
   createE2eeSocketFactory,
   type E2eeSessionTarget,
+  E2eeTransportError,
   type WebSocketLike,
 } from "./e2ee-transport.js";
 import {
+  BiometricAuthError,
   type DeviceKeyStore,
   HostKeyCleanupError,
   HostVault,
@@ -40,6 +42,8 @@ export interface MobileShellRuntimeOptions {
   readonly keyStore?: DeviceKeyStore;
   readonly createRawSocket?: (url: string) => WebSocketLike;
   readonly installWebSocketShim?: boolean;
+  readonly now?: () => number;
+  readonly biometricGraceMs?: number;
 }
 
 export interface MobileShellRuntime {
@@ -48,6 +52,7 @@ export interface MobileShellRuntime {
   readonly routeManager: RouteManager;
   readonly pushClient: PushClient;
   readonly bridge: MobilePlatformBridge;
+  readonly prepareLaunch: () => Promise<void>;
   readonly start: () => Promise<void>;
   readonly stop: () => Promise<void>;
 }
@@ -103,6 +108,10 @@ export async function createMobileShellRuntime(
     secureStorage: plugins.secureStorage,
     biometrics: plugins.biometrics,
     ...(options.keyStore ? { keyStore: options.keyStore } : {}),
+    ...(options.now ? { now: options.now } : {}),
+    ...(options.biometricGraceMs !== undefined
+      ? { biometricGraceMs: options.biometricGraceMs }
+      : {}),
     platform,
   });
 
@@ -112,12 +121,30 @@ export async function createMobileShellRuntime(
   let activeSocketId: number | null = null;
   let activeSendPlaintext: ((json: string) => void) | null = null;
   let activeForceReconnect: (() => void) | null = null;
-  let pendingHostSwitch = false;
+  const pendingCommandAcks = new Map<
+    string,
+    { readonly hostId: string; readonly resolve: (acked: boolean) => void }
+  >();
+  const resolvePendingCommandAcksForHost = (hostId: string, acked: boolean): void => {
+    for (const [cmdId, entry] of pendingCommandAcks.entries()) {
+      if (entry.hostId === hostId) {
+        pendingCommandAcks.delete(cmdId);
+        entry.resolve(acked);
+      }
+    }
+  };
+  let lastEmittedHostId: string | null = vault.getActiveHostId();
+  let snapshotSeq = 0;
   let lastPairingError: string | null = null;
+  let lastErrorFromBiometrics = false;
+  let biometricLockedHostId: string | null = null;
+  let suppressHostStateSnapshots = false;
+  let deferredHostStateSnapshot = false;
   let pairingAttemptSeq = 0;
+  let sessionAttemptSeq = 0;
   const attentionCountByHostId = new Map<string, number>();
   const hostStateListeners = new Set<(snapshot: MobileHostStateSnapshot) => void>();
-  const reconnectListeners = new Set<() => void>();
+  const reconnectListeners = new Set<(sourceSnapshotSeq?: number) => void>();
   const attemptContextByTarget = new WeakMap<
     E2eeSessionTarget,
     {
@@ -137,10 +164,10 @@ export async function createMobileShellRuntime(
     return true;
   };
 
-  const triggerReconnect = (): void => {
+  const triggerReconnect = (sourceSnapshotSeq?: number): void => {
     if (reconnectListeners.size > 0) {
       for (const listener of reconnectListeners) {
-        listener();
+        listener(sourceSnapshotSeq);
       }
       return;
     }
@@ -157,18 +184,33 @@ export async function createMobileShellRuntime(
     zeroconf: plugins.zeroconf,
     network: plugins.network,
     app: plugins.app,
-    onReconnectNeeded: triggerReconnect,
+    ...(options.now ? { now: options.now } : {}),
+    onReconnectNeeded: () => {
+      if (
+        biometricLockedHostId !== null &&
+        vault.getActiveHostId() === biometricLockedHostId &&
+        vault.getPendingPairing() === null
+      ) {
+        return;
+      }
+      triggerReconnect();
+    },
     onPresenceChange: (isActive) => {
       sendClientFrame({ t: "clientPresence", foreground: isActive });
     },
   });
 
   const emitHostStateSnapshot = (): void => {
+    if (suppressHostStateSnapshots) {
+      deferredHostStateSnapshot = true;
+      return;
+    }
     const activeId = vault.getActiveHostId();
     const activeRoute = routeManager.selectBestRouteForActiveTarget();
     const activeRouteKind = activeRoute && activeRoute.kind !== "custom" ? activeRoute.kind : null;
-    const hostSwitched = pendingHostSwitch;
-    pendingHostSwitch = false;
+    const hostSwitched = lastEmittedHostId !== null && activeId !== lastEmittedHostId;
+    lastEmittedHostId = activeId;
+    snapshotSeq += 1;
 
     const snapshot: MobileHostStateSnapshot = {
       hosts: vault.toHostSummaries((host) => {
@@ -195,6 +237,11 @@ export async function createMobileShellRuntime(
       activeWsUrl: activeRoute?.wsUrl ?? null,
       activeRouteKind,
       ...(hostSwitched ? { hostSwitched: true } : {}),
+      snapshotSeq,
+      biometricLocked:
+        biometricLockedHostId !== null &&
+        activeId === biometricLockedHostId &&
+        vault.getPendingPairing() === null,
       pairingError: lastPairingError,
     };
     for (const listener of hostStateListeners) {
@@ -212,13 +259,18 @@ export async function createMobileShellRuntime(
     routeManager,
     platform,
     sendClientFrame,
+    ...(options.now ? { now: options.now } : {}),
     onPairingDeepLink: async (qrPayload) => {
       const attemptSeq = ++pairingAttemptSeq;
+      sessionAttemptSeq += 1;
+      biometricLockedHostId = null;
+      lastErrorFromBiometrics = false;
       lastPairingError = null;
+      const seqBefore = snapshotSeq;
       try {
         const session = await vault.beginPairing(qrPayload);
         if (attemptSeq === pairingAttemptSeq && vault.getPendingPairing() === session) {
-          triggerReconnect();
+          triggerReconnect(snapshotSeq !== seqBefore ? snapshotSeq : undefined);
         }
       } catch (err: unknown) {
         if (attemptSeq === pairingAttemptSeq) {
@@ -240,9 +292,37 @@ export async function createMobileShellRuntime(
   const createSocket = createE2eeSocketFactory({
     ...(resolvedRawSocketFactory ? { createRawSocket: resolvedRawSocketFactory } : {}),
     getSessionTarget: async () => {
+      const attemptSeq = ++sessionAttemptSeq;
       const pending = vault.getPendingPairing();
+      const targetHostId = pending ? pending.qrPayload.hostId : vault.getActiveHostId();
       const candidate = routeManager.selectBestRouteForActiveTarget(pending);
-      const target = await vault.buildSessionTarget(candidate?.wsUrl, pending);
+      let target: E2eeSessionTarget | null;
+      try {
+        target = await vault.buildSessionTarget(candidate?.wsUrl, pending);
+      } catch (err: unknown) {
+        if (
+          err instanceof BiometricAuthError &&
+          attemptSeq === sessionAttemptSeq &&
+          (targetHostId === null || vault.getActiveHostId() === targetHostId)
+        ) {
+          biometricLockedHostId = err.hostId ?? vault.getActiveHostId();
+          lastPairingError = err.message;
+          lastErrorFromBiometrics = true;
+          emitHostStateSnapshot();
+        }
+        throw err;
+      }
+      if (
+        attemptSeq === sessionAttemptSeq &&
+        (biometricLockedHostId !== null || lastErrorFromBiometrics)
+      ) {
+        biometricLockedHostId = null;
+        if (lastErrorFromBiometrics) {
+          lastPairingError = null;
+          lastErrorFromBiometrics = false;
+          emitHostStateSnapshot();
+        }
+      }
       if (target) {
         attemptContextByTarget.set(target, { pending, route: candidate });
       }
@@ -252,24 +332,33 @@ export async function createMobileShellRuntime(
       const attemptCtx = attemptContextByTarget.get(target);
       const pending = attemptCtx?.pending;
       if (target.auth.kind === "pair" && pending && pending.qrPayload.hostId === authOk.hostId) {
-        // The single-use ticket is already spent on the server once e2ee.auth.ok is issued;
-        // consume it locally before persisting so a vault failure never replays a spent ticket.
-        vault.consumePendingPairing(pending);
+        suppressHostStateSnapshots = true;
+        deferredHostStateSnapshot = false;
         try {
+          // The single-use ticket is already spent on the server once e2ee.auth.ok is issued;
+          // consume it silently before persisting so neither a vault failure replays the ticket
+          // nor an intermediate snapshot flashes back to the previous paired host.
+          vault.consumePendingPairing(pending, { silent: true });
           const completed = await vault.completePairing(pending, authOk);
           lastPairingError = null;
           if (vault.getActiveHostId() !== completed.hostId || vault.getPendingPairing() !== null) {
-            emitHostStateSnapshot();
+            deferredHostStateSnapshot = true;
             return false;
           }
         } catch (err: unknown) {
           lastPairingError = `Pairing persistence failed (${err instanceof Error ? err.message : String(err)}). Scan a new QR code to retry.`;
-          emitHostStateSnapshot();
+          deferredHostStateSnapshot = true;
           throw new LocalVaultPersistenceError(lastPairingError, err);
+        } finally {
+          suppressHostStateSnapshots = false;
+          if (deferredHostStateSnapshot) {
+            deferredHostStateSnapshot = false;
+            emitHostStateSnapshot();
+          }
         }
       } else {
         try {
-          await vault.recordResumeAuthOk(authOk);
+          await vault.recordResumeAuthOk(authOk, attemptCtx?.route);
           lastPairingError = null;
         } catch (err: unknown) {
           lastPairingError = `Failed to update host credentials (${err instanceof Error ? err.message : String(err)}).`;
@@ -282,7 +371,11 @@ export async function createMobileShellRuntime(
       }
     },
     onSocketReady: (sendPlaintext, forceReconnect, target, socketId) => {
+      if (activeHostConnectedId && activeHostConnectedId !== target.hostId) {
+        routeManager.setHostConnected(activeHostConnectedId, false);
+      }
       activeHostConnectedId = target.hostId;
+      routeManager.setHostConnected(target.hostId, true);
       activeSocketId = socketId ?? null;
       activeSendPlaintext = sendPlaintext;
       activeForceReconnect = forceReconnect;
@@ -299,24 +392,50 @@ export async function createMobileShellRuntime(
         activeHostConnectedId === target.hostId &&
         (socketId === undefined || activeSocketId === socketId)
       ) {
+        routeManager.setHostConnected(target.hostId, false);
         activeHostConnectedId = null;
         activeSocketId = null;
         activeSendPlaintext = null;
         activeForceReconnect = null;
+        resolvePendingCommandAcksForHost(target.hostId, false);
         emitHostStateSnapshot();
       }
     },
-    onDecryptedMessage: (plaintext, target) => {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(plaintext);
-      } catch {
-        return;
+    onDecryptedMessage: (plaintext, target, _socketId, preParsed) => {
+      const awaitingCommandAck = pendingCommandAcks.size > 0;
+      if (
+        preParsed === undefined &&
+        !plaintext.includes('"CompanionRoutesUpdated"') &&
+        !plaintext.includes('"snapshot"') &&
+        !(
+          awaitingCommandAck &&
+          (plaintext.includes('"command.ack"') || plaintext.includes('"command.error"'))
+        ) &&
+        !plaintext.includes("\\u")
+      ) {
+        return undefined;
+      }
+      let parsed: unknown = preParsed;
+      if (parsed === undefined) {
+        try {
+          parsed = JSON.parse(plaintext);
+        } catch {
+          return undefined;
+        }
       }
       if (!isPlainRecord(parsed)) {
-        return;
+        return parsed;
       }
-      if (parsed["t"] === "system" && isPlainRecord(parsed["event"])) {
+      if (
+        (parsed["t"] === "command.ack" || parsed["t"] === "command.error") &&
+        typeof parsed["commandId"] === "string"
+      ) {
+        const pendingAck = pendingCommandAcks.get(parsed["commandId"]);
+        if (pendingAck && pendingAck.hostId === target.hostId) {
+          pendingCommandAcks.delete(parsed["commandId"]);
+          pendingAck.resolve(parsed["t"] === "command.ack" && parsed["ok"] !== false);
+        }
+      } else if (parsed["t"] === "system" && isPlainRecord(parsed["event"])) {
         const ev = parsed["event"];
         if (ev["type"] === "CompanionRoutesUpdated" && ev["hostId"] === target.hostId) {
           const routes = Array.isArray(ev["routes"])
@@ -328,14 +447,47 @@ export async function createMobileShellRuntime(
         attentionCountByHostId.set(target.hostId, countPendingPermissionsFromSnapshot(parsed));
         emitHostStateSnapshot();
       }
+      return parsed;
     },
     onHandshakeError: (err, target) => {
-      if (!(err instanceof LocalVaultPersistenceError) && target?.wsUrlOverride) {
+      if (
+        target?.auth.kind === "pair" &&
+        err instanceof E2eeTransportError &&
+        err.authPhaseRejected === true &&
+        err.closeCode === 4401
+      ) {
+        // The pinned host explicitly rejected e2ee.auth.pair (invalid/expired/spent ticket):
+        // drop the pending pairing session so existing paired hosts remain immediately usable.
+        const attemptCtx = attemptContextByTarget.get(target);
+        const seqBeforeConsume = snapshotSeq;
+        if (attemptCtx?.pending) {
+          vault.consumePendingPairing(attemptCtx.pending, { silent: true });
+        }
+        lastPairingError =
+          err.message || "Pairing ticket was rejected or expired. Scan a new QR code to retry.";
+        lastErrorFromBiometrics = false;
+        emitHostStateSnapshot();
+        const seqAfterError = snapshotSeq;
+        queueMicrotask(() => {
+          if (vault.getActiveHost() && vault.getPendingPairing() === null) {
+            // Reconnect with existing valid credentials (passing seqAfterError prevents a
+            // duplicate connect if App already switched endpoints on the snapshot above).
+            triggerReconnect(seqAfterError !== seqBeforeConsume ? seqAfterError : undefined);
+          }
+        });
+        return;
+      }
+      if (
+        !(err instanceof LocalVaultPersistenceError) &&
+        !(err instanceof BiometricAuthError) &&
+        target?.wsUrlOverride
+      ) {
         routeManager.markRouteFailed(target.hostId, target.wsUrlOverride);
       }
     },
     onRemoteRevoked: (hostId) => {
       attentionCountByHostId.delete(hostId);
+      routeManager.setHostConnected(hostId, false);
       const wasActiveConnected = activeHostConnectedId === hostId;
       if (wasActiveConnected) {
         activeHostConnectedId = null;
@@ -343,6 +495,7 @@ export async function createMobileShellRuntime(
         activeSendPlaintext = null;
         activeForceReconnect = null;
       }
+      resolvePendingCommandAcksForHost(hostId, false);
       void vault
         .purgeHost(hostId)
         .then(() => {
@@ -406,12 +559,13 @@ export async function createMobileShellRuntime(
     getActiveWsUrl: () => routeManager.selectBestRouteForActiveTarget()?.wsUrl ?? null,
     selectHost: async (hostId: string) => {
       pairingAttemptSeq += 1;
+      sessionAttemptSeq += 1;
+      biometricLockedHostId = null;
+      lastErrorFromBiometrics = false;
       lastPairingError = null;
-      if (vault.getActiveHostId() !== hostId) {
-        pendingHostSwitch = true;
-      }
+      const seqBefore = snapshotSeq;
       await vault.selectHost(hostId);
-      triggerReconnect();
+      triggerReconnect(snapshotSeq !== seqBefore ? snapshotSeq : undefined);
     },
     scanPairingQr: async (): Promise<MobileScannedPairingQr | null> => {
       const supported = await plugins.barcodeScanner.isSupported?.();
@@ -428,15 +582,18 @@ export async function createMobileShellRuntime(
       const payload = parsePairingInput(rawText);
       if (payload) {
         const attemptSeq = ++pairingAttemptSeq;
+        sessionAttemptSeq += 1;
+        biometricLockedHostId = null;
+        lastErrorFromBiometrics = false;
         lastPairingError = null;
+        const seqBefore = snapshotSeq;
         try {
           const session = await vault.beginPairing(payload);
           if (attemptSeq !== pairingAttemptSeq) {
             return { rawText: "", cancelled: true };
           }
           if (vault.getPendingPairing() === session) {
-            pendingHostSwitch = true;
-            triggerReconnect();
+            triggerReconnect(snapshotSeq !== seqBefore ? snapshotSeq : undefined);
           }
         } catch (err: unknown) {
           if (attemptSeq !== pairingAttemptSeq) {
@@ -450,29 +607,136 @@ export async function createMobileShellRuntime(
       return { rawText };
     },
     removeHost: async (hostId: string) => {
-      pairingAttemptSeq += 1;
-      const wasActive = vault.getActiveHostId() === hostId;
-      let cleanupWarning: string | null = null;
+      const releaseRemoving = pushClient.beginHostRemoval(hostId);
       try {
-        await vault.purgeHost(hostId);
-      } catch (err: unknown) {
-        if (!(err instanceof HostKeyCleanupError)) {
-          throw err;
+        const hostBeforeRemove = vault.getHost(hostId);
+        let unregisterAcked = false;
+        if (
+          hostBeforeRemove !== null &&
+          activeHostConnectedId === hostId &&
+          activeSendPlaintext !== null
+        ) {
+          const unregisterFrames = pushClient.createUnregisterPushFrames();
+          const ackResults = await Promise.all(
+            unregisterFrames.map(
+              ({ commandId, frame }) =>
+                new Promise<boolean>((resolveAck) => {
+                  let settled = false;
+                  const timeoutSignal =
+                    typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+                      ? AbortSignal.timeout(1_500)
+                      : null;
+                  const finish = (ok: boolean): void => {
+                    if (settled) {
+                      return;
+                    }
+                    settled = true;
+                    pendingCommandAcks.delete(commandId);
+                    timeoutSignal?.removeEventListener("abort", onTimeout);
+                    resolveAck(ok);
+                  };
+                  const onTimeout = (): void => {
+                    finish(false);
+                  };
+                  pendingCommandAcks.set(commandId, { hostId, resolve: finish });
+                  timeoutSignal?.addEventListener("abort", onTimeout, { once: true });
+                  if (!sendClientFrame(frame, hostId)) {
+                    finish(false);
+                  } else if (timeoutSignal === null) {
+                    finish(false);
+                  }
+                }),
+            ),
+          );
+          unregisterAcked = ackResults.every(Boolean);
         }
-        cleanupWarning = err.message;
+        const wasActive = vault.getActiveHostId() === hostId;
+        const wasPending = vault.getPendingPairing()?.qrPayload.hostId === hostId;
+        if (wasPending) {
+          pairingAttemptSeq += 1;
+        }
+        if (wasActive || wasPending) {
+          sessionAttemptSeq += 1;
+        }
+        if (biometricLockedHostId === hostId) {
+          biometricLockedHostId = null;
+          if (lastErrorFromBiometrics) {
+            lastErrorFromBiometrics = false;
+            lastPairingError = null;
+          }
+        } else if ((wasActive || wasPending) && lastErrorFromBiometrics) {
+          lastErrorFromBiometrics = false;
+          lastPairingError = null;
+        }
+        const seqBefore = snapshotSeq;
+        let cleanupWarning: string | null = null;
+        try {
+          await vault.purgeHost(hostId);
+        } catch (err: unknown) {
+          if (!(err instanceof HostKeyCleanupError)) {
+            throw err;
+          }
+          cleanupWarning = err.message;
+        }
+        if (wasActive) {
+          pushClient.resetSyncState();
+        }
+        const pushWarning =
+          hostBeforeRemove?.pushSettings.enabled && !unregisterAcked
+            ? `Push notifications for ${hostBeforeRemove.hostName} could not be unregistered on the host. Revoke this device on your Mac to stop future push notifications.`
+            : null;
+        const combinedWarning = [cleanupWarning, pushWarning]
+          .filter((msg): msg is string => msg !== null)
+          .join(" ");
+        const seqAfterPurge = snapshotSeq;
+        if (combinedWarning.length > 0) {
+          lastPairingError = combinedWarning;
+          emitHostStateSnapshot();
+        }
+        if (wasActive) {
+          triggerReconnect(seqAfterPurge !== seqBefore ? seqAfterPurge : undefined);
+        }
+      } finally {
+        releaseRemoving();
       }
-      if (cleanupWarning !== null) {
-        lastPairingError = cleanupWarning;
-        emitHostStateSnapshot();
-      }
-      if (wasActive) {
-        pendingHostSwitch = true;
-      }
-      triggerReconnect();
     },
     updateHostSettings: async (hostId: string, patch: MobileHostSettingsPatch) => {
-      await vault.updateHostSettings(hostId, patch);
-      if (vault.getActiveHostId() === hostId) {
+      const seqBeforeSettings = sessionAttemptSeq;
+      try {
+        await vault.updateHostSettings(hostId, patch);
+      } catch (err: unknown) {
+        if (err instanceof BiometricAuthError && seqBeforeSettings === sessionAttemptSeq) {
+          lastPairingError = err.message;
+          lastErrorFromBiometrics = true;
+          emitHostStateSnapshot();
+        }
+        throw err;
+      }
+      const isActiveHost = vault.getActiveHostId() === hostId;
+      if (isActiveHost) {
+        sessionAttemptSeq += 1;
+      }
+      let clearedState = false;
+      if (biometricLockedHostId === hostId) {
+        biometricLockedHostId = null;
+        clearedState = true;
+        if (lastErrorFromBiometrics) {
+          lastErrorFromBiometrics = false;
+          lastPairingError = null;
+        }
+      } else if (
+        biometricLockedHostId === null &&
+        lastErrorFromBiometrics &&
+        seqBeforeSettings === sessionAttemptSeq - (isActiveHost ? 1 : 0)
+      ) {
+        lastErrorFromBiometrics = false;
+        lastPairingError = null;
+        clearedState = true;
+      }
+      if (clearedState) {
+        emitHostStateSnapshot();
+      }
+      if (isActiveHost) {
         triggerReconnect();
       }
     },
@@ -527,27 +791,166 @@ export async function createMobileShellRuntime(
     routeManager,
     pushClient,
     bridge,
+    async prepareLaunch() {
+      const outcomes = await Promise.allSettled([
+        routeManager.syncInitialState(),
+        pushClient.resolveLaunchUrl(),
+      ]);
+      for (const outcome of outcomes) {
+        if (outcome.status === "rejected") {
+          throw outcome.reason;
+        }
+      }
+    },
     async start() {
-      await plugins.statusBar.setStyle({ style: "DARK" }).catch(() => undefined);
-      await plugins.statusBar.setBackgroundColor?.({ color: "#09090b" }).catch(() => undefined);
-      await routeManager.start();
-      await pushClient.start();
+      // Wait for all startup tasks to settle before rejecting so a subsequent Retry never races
+      // with a still-in-flight sibling start() whose `started` flag has not yet rolled back.
+      const outcomes = await Promise.allSettled([
+        plugins.statusBar.setStyle({ style: "DARK" }).catch(() => undefined),
+        plugins.statusBar.setBackgroundColor?.({ color: "#09090b" }).catch(() => undefined),
+        routeManager.start(),
+        pushClient.start(),
+      ]);
+      for (const outcome of outcomes) {
+        if (outcome.status === "rejected") {
+          throw outcome.reason;
+        }
+      }
     },
     async stop() {
-      await pushClient.stop();
-      await routeManager.stop();
+      await Promise.all([pushClient.stop(), routeManager.stop()]);
     },
   };
 }
 
-async function bootstrapMobileApp(): Promise<void> {
-  const root = document.getElementById("root");
-  if (!root) {
-    return;
+let bootstrapInFlight = false;
+
+export function renderMobileStartupError(
+  root: HTMLElement,
+  err: unknown,
+  onRetry: () => void,
+): void {
+  const doc = root.ownerDocument;
+  const wrapper = doc.createElement("div");
+  wrapper.setAttribute("role", "alert");
+  wrapper.className = "flex min-h-dvh items-center justify-center bg-zinc-950 px-6 text-zinc-100";
+
+  const card = doc.createElement("div");
+  card.className =
+    "w-full max-w-sm space-y-3 rounded-2xl border border-zinc-800 bg-zinc-900 p-5 shadow-xl";
+
+  const title = doc.createElement("h1");
+  title.className = "text-base font-semibold text-zinc-100";
+  title.textContent = "Unable to start AnyProjects";
+
+  const detail = doc.createElement("p");
+  detail.className = "text-xs leading-relaxed text-zinc-400";
+  detail.textContent =
+    err instanceof Error && err.message
+      ? err.message
+      : "Secure storage could not be read. Retry to unlock your paired hosts.";
+
+  const retryButton = doc.createElement("button");
+  retryButton.type = "button";
+  retryButton.className =
+    "inline-flex w-full items-center justify-center rounded-lg bg-sky-500 px-3 py-2 text-xs font-semibold text-zinc-950 hover:bg-sky-400";
+  retryButton.textContent = "Retry";
+  retryButton.addEventListener("click", onRetry);
+
+  card.append(title, detail, retryButton);
+  wrapper.append(card);
+  root.replaceChildren(wrapper);
+}
+
+const MOBILE_RUNTIME_BANNER_ATTR = "data-mobile-runtime-error";
+
+export function renderMobileRuntimeBanner(
+  root: HTMLElement,
+  err: unknown,
+  onRetry: () => void,
+): void {
+  const doc = root.ownerDocument;
+  const host = doc.body ?? root;
+  host.querySelector(`[${MOBILE_RUNTIME_BANNER_ATTR}]`)?.remove();
+
+  const banner = doc.createElement("div");
+  banner.setAttribute(MOBILE_RUNTIME_BANNER_ATTR, "1");
+  banner.setAttribute("role", "alert");
+  banner.className =
+    "fixed inset-x-3 top-3 z-50 flex items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-zinc-900/95 px-3.5 py-2.5 text-xs text-zinc-100 shadow-lg";
+
+  const message = doc.createElement("span");
+  message.className = "min-w-0 flex-1 text-zinc-200";
+  message.textContent =
+    err instanceof Error && err.message
+      ? `Background listeners failed to start: ${err.message}`
+      : "Background network/push listeners failed to start.";
+
+  const retryButton = doc.createElement("button");
+  retryButton.type = "button";
+  retryButton.className =
+    "shrink-0 rounded-md bg-amber-400 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-amber-300";
+  retryButton.textContent = "Retry";
+  retryButton.addEventListener("click", () => {
+    banner.remove();
+    onRetry();
+  });
+
+  banner.append(message, retryButton);
+  host.append(banner);
+}
+
+export async function bootstrapMobileApp(
+  targetRoot?: HTMLElement | null,
+  options?: MobileShellRuntimeOptions,
+): Promise<MobileShellRuntime | null> {
+  if (bootstrapInFlight) {
+    return null;
   }
-  const runtime = await createMobileShellRuntime();
-  await runtime.start();
-  render(() => WebApp(), root);
+  const root =
+    targetRoot ?? (typeof document !== "undefined" ? document.getElementById("root") : null);
+  if (!root) {
+    return null;
+  }
+  bootstrapInFlight = true;
+  let runtime: MobileShellRuntime | null = null;
+  try {
+    runtime = await createMobileShellRuntime(options);
+    // Resolve cold-start launch deep link and initial foreground state BEFORE mounting WebApp
+    // so the first WebSocket connects directly to the intended host without flashing the previous one.
+    await runtime.prepareLaunch();
+    root.replaceChildren();
+    render(() => WebApp(), root);
+    let runtimeStartInFlight = false;
+    const startRuntimeWithRecovery = () => {
+      if (runtimeStartInFlight) {
+        return;
+      }
+      runtimeStartInFlight = true;
+      void runtime?.start().then(
+        () => {
+          runtimeStartInFlight = false;
+          (root.ownerDocument.body ?? root)
+            .querySelector(`[${MOBILE_RUNTIME_BANNER_ATTR}]`)
+            ?.remove();
+        },
+        (err: unknown) => {
+          runtimeStartInFlight = false;
+          renderMobileRuntimeBanner(root, err, startRuntimeWithRecovery);
+        },
+      );
+    };
+    startRuntimeWithRecovery();
+    return runtime;
+  } catch (err: unknown) {
+    await runtime?.stop().catch(() => undefined);
+    renderMobileStartupError(root, err, () => {
+      void bootstrapMobileApp(root, options);
+    });
+    return null;
+  } finally {
+    bootstrapInFlight = false;
+  }
 }
 
 if (typeof document !== "undefined" && document.getElementById("root")) {

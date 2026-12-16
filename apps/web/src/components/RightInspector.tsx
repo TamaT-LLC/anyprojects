@@ -35,9 +35,7 @@ import {
   createEffect,
   createMemo,
   createSignal,
-  ErrorBoundary,
   For,
-  type JSX,
   lazy,
   Match,
   Show,
@@ -51,6 +49,7 @@ import type { CreatePullRequestFormInput, PullRequestDraftState } from "./diff-d
 import { ENGINE_META } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
 import { type ProjectSettingsUpdateInput, reconcileSetupScriptSync } from "./inspector-helpers.js";
+import { LazyPanelBoundary, PanelErrorBoundary, PanelLoadingFallback } from "./LazyBoundary.js";
 import type {
   ConfigureCompanionTransportsInput,
   IssueDeviceTokenFormInput,
@@ -112,58 +111,6 @@ const SettingsTelemetrySections = lazy(() =>
 
 const EMPTY_ARENAS: readonly ArenaGroup[] = [];
 const EMPTY_THREADS: readonly Thread[] = [];
-
-function PanelLoadingFallback(props: { readonly label: string }) {
-  return (
-    <p role="status" class="py-4 text-center text-xs text-zinc-400">
-      {props.label}
-    </p>
-  );
-}
-
-function describePanelLoadError(err: unknown): string {
-  if (err instanceof Error && err.message.trim().length > 0) {
-    return err.message;
-  }
-  if (typeof err === "string" && err.trim().length > 0) {
-    return err;
-  }
-  return "The panel bundle failed to load. Retry or reload the page.";
-}
-
-function PanelErrorBoundary(props: { readonly children: JSX.Element }) {
-  return (
-    <ErrorBoundary
-      fallback={(err, reset) => (
-        <div
-          role="alert"
-          class="space-y-2 rounded-xl border border-rose-500/30 bg-rose-950/30 p-3 text-xs text-rose-200"
-        >
-          <p class="font-medium">Couldn't load this panel.</p>
-          <p class="break-words text-rose-300/90">{describePanelLoadError(err)}</p>
-          <div class="flex flex-wrap gap-2">
-            <button type="button" class="ap-small" onClick={reset}>
-              Retry
-            </button>
-            <button type="button" class="ap-small" onClick={() => globalThis.location?.reload()}>
-              Reload page
-            </button>
-          </div>
-        </div>
-      )}
-    >
-      {props.children}
-    </ErrorBoundary>
-  );
-}
-
-function LazyPanelBoundary(props: { readonly label: string; readonly children: JSX.Element }) {
-  return (
-    <PanelErrorBoundary>
-      <Suspense fallback={<PanelLoadingFallback label={props.label} />}>{props.children}</Suspense>
-    </PanelErrorBoundary>
-  );
-}
 
 const PROJECT_TABS = [
   { id: "inspector", label: "Inbox", name: "Inspector & Permissions" },
@@ -517,6 +464,14 @@ export function RightInspector(props: RightInspectorProps) {
       : props.activeProject
         ? PROJECT_TABS
         : CHAT_ONLY_TABS;
+  // One-way latch: defer mounting & fetching lazy inspector panel chunks until first open,
+  // while keeping mounted panel state alive across subsequent close/reopen toggles.
+  const [hasBeenOpened, setHasBeenOpened] = createSignal(untrack(() => props.visible));
+  createEffect(() => {
+    if (props.visible && !hasBeenOpened()) {
+      setHasBeenOpened(true);
+    }
+  });
   let previousProjectTab: RightPaneTab = "inspector";
   createEffect(() => {
     if (!inSettings()) previousProjectTab = activeTab();
@@ -657,353 +612,357 @@ export function RightInspector(props: RightInspectorProps) {
         aria-labelledby={`tab-${activeTab()}`}
         class="ap-scroll min-h-0 flex-1 overflow-y-auto p-3.5 space-y-4"
       >
-        <Switch>
-          <Match when={activeTab() === "tasks"}>
-            <LazyPanelBoundary label="Loading tasks…">
-              <TaskBoard
-                repositories={props.repositories}
-                tasks={props.tasks}
-                comparisons={activeComparisons()}
-                onSelectArena={props.onSelectArena}
-                threads={props.threads}
-                conflictsByThread={props.conflictsByThread}
-                prsByThread={props.prsByThread}
-                selectedThreadId={props.selectedThreadId}
-                isConnected={props.isConnected && isAllowed("UpdateTaskStatus")}
-                viewMode={props.taskViewMode ?? localTaskViewMode()}
-                onViewModeChange={(mode) => {
-                  if (props.onTaskViewModeChange) {
-                    props.onTaskViewModeChange(mode);
-                  } else {
-                    setLocalTaskViewMode(mode);
-                  }
-                }}
-                showCancelled={props.taskShowCancelled ?? localTaskShowCancelled()}
-                onShowCancelledChange={(show) => {
-                  if (props.onTaskShowCancelledChange) {
-                    props.onTaskShowCancelledChange(show);
-                  } else {
-                    setLocalTaskShowCancelled(show);
-                  }
-                }}
-                manualWorkerCount={props.manualWorkerCount}
-                onSelectThread={props.onSelectThread}
-                onUpdateTaskStatus={props.onUpdateTaskStatus}
-                onOpenCoordinatorForTask={props.onOpenCoordinatorForTask}
-                onOpenThreadDiff={props.onOpenThreadDiff}
-              />
-            </LazyPanelBoundary>
-          </Match>
-
-          <Match when={activeTab() === "context"}>
-            <LazyPanelBoundary label="Loading context…">
-              <SharedContextPanel
-                visible={props.visible}
-                projectId={props.activeProject?.id}
-                projectName={props.activeProject?.name}
-                sharedContext={props.sharedContext}
-                reviewProposals={props.reviewProposals}
-                onToggleProposals={props.onToggleProposals}
-                threads={props.threads}
-                isConnected={props.isConnected && isAllowed("ReviewContextProposal")}
-                selectedDoc={props.selectedContextDoc ?? localSelectedContextDoc()}
-                onSelectedDocChange={(doc) => {
-                  if (props.onSelectedContextDocChange) {
-                    props.onSelectedContextDocChange(doc);
-                  } else {
-                    setLocalSelectedContextDoc(doc);
-                  }
-                }}
-                goalDraft={props.goalDraft}
-                onGoalDraftChange={props.onGoalDraftChange}
-                archNewSectionDraft={props.archNewSectionDraft}
-                onArchNewSectionDraftChange={props.onArchNewSectionDraftChange}
-                archEditSectionDraft={props.archEditSectionDraft}
-                onArchEditSectionDraftChange={props.onArchEditSectionDraftChange}
-                entryDraftsByDoc={props.entryDraftsByDoc}
-                pendingEntryDocs={props.pendingEntryDocs}
-                onEntryDraftChange={props.onEntryDraftChange}
-                onUpdateGoalDocument={props.onUpdateGoalDocument}
-                onReplaceContextSection={props.onReplaceContextSection}
-                onAppendContextEntry={props.onAppendContextEntry}
-                onReviewContextProposal={props.onReviewContextProposal}
-              />
-            </LazyPanelBoundary>
-          </Match>
-
-          <Match when={activeTab() === "diff"}>
-            <label class="ap-review-target">
-              <span>Review changes in</span>
-              <select
-                aria-label="Review changes in"
-                value={props.reviewThread?.id ?? ""}
-                onChange={(ev) => props.onOpenThreadDiff(ev.currentTarget.value)}
-              >
-                <For each={reviewThreadsList()}>
-                  {(thread) => (
-                    <option value={thread.id} selected={thread.id === props.reviewThread?.id}>
-                      {thread.title} · {threadTarget(thread, props.repositories)} ·{" "}
-                      {ENGINE_META[thread.preferredEngine].label}
-                    </option>
-                  )}
-                </For>
-              </select>
-            </label>
-            <Show
-              when={
-                props.reviewThread?.arenaGroupId &&
-                props.activity.arenaIds.has(props.reviewThread.arenaGroupId) &&
-                props.reviewThread.arenaGroupId
-              }
-            >
-              {(id) => (
-                <button type="button" class="ap-link" onClick={() => props.onSelectArena(id())}>
-                  Compare all versions <Icon name={ArrowUpRight} size={14} />
-                </button>
-              )}
-            </Show>
-            <Show when={outcome() || props.reviewThread?.finishNextSteps}>
-              <section class="ap-review-summary" aria-label="Result summary">
-                <Show when={outcome()}>
-                  {(summary) => (
-                    <>
-                      <h3>What changed</h3>
-                      <p>{summary()}</p>
-                    </>
-                  )}
-                </Show>
-                <Show when={props.reviewThread?.finishNextSteps}>
-                  {(steps) => (
-                    <>
-                      <h3>Next step</h3>
-                      <p>{steps()}</p>
-                    </>
-                  )}
-                </Show>
-              </section>
-            </Show>
-            <Show when={hasReviewRepository() && props.diffError}>
-              {(message) => (
-                <p role="alert" class="text-sm text-rose-300">
-                  {message()}
-                </p>
-              )}
-            </Show>
-            <Show
-              when={hasReviewRepository()}
-              fallback={
-                <div class="space-y-2 text-xs leading-relaxed text-zinc-400">
-                  <p>
-                    {props.reviewThread?.repoId
-                      ? "Reconnect this repository to review changes."
-                      : "Workspace files have no Git diff or pull requests."}
-                  </p>
-                  <Show when={reviewWorkspacePath()}>
-                    {(path) => (
-                      <div>
-                        <p>Local folder · Created on first use</p>
-                        <code class="block select-all break-all text-zinc-200">{path()}</code>
-                      </div>
-                    )}
-                  </Show>
-                </div>
-              }
-            >
-              <LazyPanelBoundary label="Loading changes…">
-                <DiffViewer
-                  projectId={props.activeProject?.id}
-                  projectName={props.activeProject?.name}
-                  thread={props.reviewThread}
-                  worktree={props.reviewWorktree}
-                  diff={props.diff}
-                  diffLoading={props.diffLoading}
-                  diffError={props.diffError}
-                  conflicts={reviewConflicts()}
+        <Show when={hasBeenOpened()}>
+          <Switch>
+            <Match when={activeTab() === "tasks"}>
+              <LazyPanelBoundary label="Loading tasks…">
+                <TaskBoard
+                  repositories={props.repositories}
+                  tasks={props.tasks}
+                  comparisons={activeComparisons()}
+                  onSelectArena={props.onSelectArena}
                   threads={props.threads}
-                  prs={props.prs}
-                  defaultBaseBranch={props.defaultBaseBranch}
-                  isConnected={props.isConnected}
-                  isCreatingPr={props.isCreatingPr}
-                  canCreatePr={isAllowed("CreatePullRequest")}
-                  writableCheckout={
-                    props.reviewThread?.role === "worker" &&
-                    !props.reviewThread.readOnly &&
-                    (props.reviewWorktree
-                      ? Boolean(props.reviewWorktree.branchName)
-                      : !props.reviewThread.requiresWorktree)
-                  }
-                  prDraft={props.prDraft}
-                  onPrDraftChange={props.onPrDraftChange}
-                  onRequestDiff={props.onRequestDiff}
-                  onCreatePullRequest={props.onCreatePullRequest}
+                  conflictsByThread={props.conflictsByThread}
+                  prsByThread={props.prsByThread}
+                  selectedThreadId={props.selectedThreadId}
+                  isConnected={props.isConnected && isAllowed("UpdateTaskStatus")}
+                  viewMode={props.taskViewMode ?? localTaskViewMode()}
+                  onViewModeChange={(mode) => {
+                    if (props.onTaskViewModeChange) {
+                      props.onTaskViewModeChange(mode);
+                    } else {
+                      setLocalTaskViewMode(mode);
+                    }
+                  }}
+                  showCancelled={props.taskShowCancelled ?? localTaskShowCancelled()}
+                  onShowCancelledChange={(show) => {
+                    if (props.onTaskShowCancelledChange) {
+                      props.onTaskShowCancelledChange(show);
+                    } else {
+                      setLocalTaskShowCancelled(show);
+                    }
+                  }}
+                  manualWorkerCount={props.manualWorkerCount}
+                  onSelectThread={props.onSelectThread}
+                  onUpdateTaskStatus={props.onUpdateTaskStatus}
+                  onOpenCoordinatorForTask={props.onOpenCoordinatorForTask}
+                  onOpenThreadDiff={props.onOpenThreadDiff}
                 />
               </LazyPanelBoundary>
-            </Show>
-          </Match>
+            </Match>
 
-          <Match when={activeTab() === "subs"}>
-            <LazyPanelBoundary label="Loading subscriptions…">
-              <SubscriptionsPanel
-                projectId={props.activeProject?.id}
-                projectName={props.activeProject?.name}
-                subscriptions={subscriptionsList()}
-                isConnected={props.isConnected}
-                canManage={isAllowed("CreateSubscription")}
-                onCreate={(input) => props.onCreateSubscription?.(input) ?? false}
-                onToggleEnabled={(id, enabled) => props.onToggleSubscription?.(id, enabled)}
-                onPollNow={(id) => props.onPollSubscription?.(id)}
-                onDelete={(id) => props.onDeleteSubscription?.(id)}
-              />
-            </LazyPanelBoundary>
-          </Match>
+            <Match when={activeTab() === "context"}>
+              <LazyPanelBoundary label="Loading context…">
+                <SharedContextPanel
+                  visible={props.visible}
+                  projectId={props.activeProject?.id}
+                  projectName={props.activeProject?.name}
+                  sharedContext={props.sharedContext}
+                  reviewProposals={props.reviewProposals}
+                  onToggleProposals={props.onToggleProposals}
+                  threads={props.threads}
+                  isConnected={props.isConnected && isAllowed("ReviewContextProposal")}
+                  selectedDoc={props.selectedContextDoc ?? localSelectedContextDoc()}
+                  onSelectedDocChange={(doc) => {
+                    if (props.onSelectedContextDocChange) {
+                      props.onSelectedContextDocChange(doc);
+                    } else {
+                      setLocalSelectedContextDoc(doc);
+                    }
+                  }}
+                  goalDraft={props.goalDraft}
+                  onGoalDraftChange={props.onGoalDraftChange}
+                  archNewSectionDraft={props.archNewSectionDraft}
+                  onArchNewSectionDraftChange={props.onArchNewSectionDraftChange}
+                  archEditSectionDraft={props.archEditSectionDraft}
+                  onArchEditSectionDraftChange={props.onArchEditSectionDraftChange}
+                  entryDraftsByDoc={props.entryDraftsByDoc}
+                  pendingEntryDocs={props.pendingEntryDocs}
+                  onEntryDraftChange={props.onEntryDraftChange}
+                  onUpdateGoalDocument={props.onUpdateGoalDocument}
+                  onReplaceContextSection={props.onReplaceContextSection}
+                  onAppendContextEntry={props.onAppendContextEntry}
+                  onReviewContextProposal={props.onReviewContextProposal}
+                />
+              </LazyPanelBoundary>
+            </Match>
 
-          <Match when={activeTab() === "remote"}>
-            <LazyPanelBoundary label="Loading remote access…">
-              <RemoteAccessPanel
-                authContext={authContext()}
-                tailscaleStatus={props.tailscaleStatus ?? null}
-                companionStatus={props.companionStatus ?? null}
-                daemonStatus={props.daemonStatus ?? null}
-                pairedDevices={props.pairedDevices ?? []}
-                issuedDeviceToken={props.issuedDeviceToken ?? null}
-                issuedPairingTicket={props.issuedPairingTicket ?? null}
-                isConnected={props.isConnected}
-                nowMs={props.nowMs ?? Date.now()}
-                canConfigureTailscale={isAllowed("ConfigureTailscaleServe")}
-                canConfigureCompanion={isAllowed("ConfigureCompanionTransports")}
-                canIssueDeviceToken={isAllowed("IssueDeviceToken")}
-                canIssueMobilePairing={isAllowed("IssueMobilePairingTicket")}
-                canRevokeDeviceToken={isAllowed("RevokeDeviceToken")}
-                canBeginDrain={isAllowed("BeginDaemonDrain")}
-                onConfigureTailscaleServe={(enabled) => props.onConfigureTailscaleServe?.(enabled)}
-                onConfigureCompanionTransports={(input) =>
-                  props.onConfigureCompanionTransports?.(input)
+            <Match when={activeTab() === "diff"}>
+              <label class="ap-review-target">
+                <span>Review changes in</span>
+                <select
+                  aria-label="Review changes in"
+                  value={props.reviewThread?.id ?? ""}
+                  onChange={(ev) => props.onOpenThreadDiff(ev.currentTarget.value)}
+                >
+                  <For each={reviewThreadsList()}>
+                    {(thread) => (
+                      <option value={thread.id} selected={thread.id === props.reviewThread?.id}>
+                        {thread.title} · {threadTarget(thread, props.repositories)} ·{" "}
+                        {ENGINE_META[thread.preferredEngine].label}
+                      </option>
+                    )}
+                  </For>
+                </select>
+              </label>
+              <Show
+                when={
+                  props.reviewThread?.arenaGroupId &&
+                  props.activity.arenaIds.has(props.reviewThread.arenaGroupId) &&
+                  props.reviewThread.arenaGroupId
                 }
-                onIssueDeviceToken={(input) => props.onIssueDeviceToken?.(input) ?? false}
-                onIssueMobilePairingTicket={(input) =>
-                  props.onIssueMobilePairingTicket?.(input) ?? false
-                }
-                onRevokeDeviceToken={(id) => props.onRevokeDeviceToken?.(id)}
-                onDismissIssuedToken={() => props.onDismissIssuedToken?.()}
-                onDismissPairingTicket={() => props.onDismissPairingTicket?.()}
-                onBeginDrain={() => props.onBeginDrain?.()}
-              />
-            </LazyPanelBoundary>
-          </Match>
-
-          <Match when={activeTab() === "inspector"}>
-            <LazyPanelBoundary label="Loading inbox…">
-              <InspectorInboxPanel
-                activity={props.activity}
-                selectedThread={selectedThread()}
-                threads={props.threads}
-                permissions={props.permissions}
-                conflicts={props.conflicts}
-                engineCircuits={props.engineCircuits}
-                circuitNowMs={props.circuitNowMs}
-                localChatsPath={props.localChatsPath}
-                subscriptionsById={props.subscriptionsById}
-                isConnected={props.isConnected}
-                isDaemonDraining={isDaemonDraining()}
-                canResolvePermissions={canResolvePermissions()}
-                canAcceptFailover={isAllowed("AcceptFailover")}
-                canDismissFailover={isAllowed("DismissFailover")}
-                canScheduleReminder={isAllowed("ScheduleReminder")}
-                onSelectThread={props.onSelectThread}
-                onSelectArena={props.onSelectArena}
-                onOpenThreadDiff={props.onOpenThreadDiff}
-                onOpenTasksTab={() => setActiveTab("tasks")}
-                onToggleProposals={props.onToggleProposals}
-                onResolvePermission={props.onResolvePermission}
-                onBatchResolve={handleBatchResolve}
-                onAcceptFailover={props.onAcceptFailover}
-                onDismissFailover={props.onDismissFailover}
-                onScheduleReminder={props.onScheduleReminder}
-                onCancelReminder={props.onCancelReminder}
-              />
-            </LazyPanelBoundary>
-          </Match>
-
-          <Match when={activeTab() === "settings"}>
-            <PanelErrorBoundary>
-              <Show when={props.activeProject?.id} keyed>
-                {(projectId) => (
-                  <Suspense fallback={<PanelLoadingFallback label="Loading repositories…" />}>
-                    <RepositorySettings
-                      projectId={projectId}
-                      repositories={props.repositories}
-                      editable={props.isConnected && isAllowed("AttachRepository")}
-                      onChange={props.onRepositoryChange}
-                    />
-                  </Suspense>
+              >
+                {(id) => (
+                  <button type="button" class="ap-link" onClick={() => props.onSelectArena(id())}>
+                    Compare all versions <Icon name={ArrowUpRight} size={14} />
+                  </button>
                 )}
               </Show>
-              {/* Project Settings & New Worker Auto-Routing */}
-              <Show when={props.activeProject}>
-                {(project) => (
-                  <section
-                    aria-label="Project Settings"
-                    class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2.5"
-                  >
-                    <div class="flex items-center justify-between gap-2">
-                      <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                        Project Settings · {project().name}
-                      </span>
-                    </div>
-                    <label class="flex items-center justify-between gap-2 text-[11.5px] text-zinc-200 select-none">
-                      <span>Switch engines automatically at usage limits</span>
-                      <input
-                        type="checkbox"
-                        aria-label="Auto-failover"
-                        checked={project().autoFailoverEnabled}
-                        disabled={!canEditProjectSettings()}
-                        onChange={(ev) => {
-                          const nextValue = ev.currentTarget.checked;
-                          ev.currentTarget.checked = project().autoFailoverEnabled;
-                          props.onUpdateProjectSettings({
-                            autoFailoverEnabled: nextValue,
-                          });
-                        }}
-                        class="rounded border-zinc-700 bg-zinc-950 accent-sky-500"
-                      />
-                    </label>
-                    <Suspense fallback={<PanelLoadingFallback label="Loading settings…" />}>
-                      <ProjectSettingsExtraFields
-                        project={project()}
-                        engineCircuits={props.engineCircuits}
-                        circuitNowMs={props.circuitNowMs}
-                        canEditProjectSettings={canEditProjectSettings()}
-                        effectiveSetupScriptDraft={effectiveSetupScriptDraft()}
-                        serverSetupScript={serverSetupScript()}
-                        hasUnsavedSetupScript={hasUnsavedSetupScript()}
-                        onUpdateProjectSettings={props.onUpdateProjectSettings}
-                        onSetupScriptInput={handleSetupScriptInput}
-                        onSaveProjectSettings={handleSaveProjectSettings}
-                      />
-                    </Suspense>
-                  </section>
+              <Show when={outcome() || props.reviewThread?.finishNextSteps}>
+                <section class="ap-review-summary" aria-label="Result summary">
+                  <Show when={outcome()}>
+                    {(summary) => (
+                      <>
+                        <h3>What changed</h3>
+                        <p>{summary()}</p>
+                      </>
+                    )}
+                  </Show>
+                  <Show when={props.reviewThread?.finishNextSteps}>
+                    {(steps) => (
+                      <>
+                        <h3>Next step</h3>
+                        <p>{steps()}</p>
+                      </>
+                    )}
+                  </Show>
+                </section>
+              </Show>
+              <Show when={hasReviewRepository() && props.diffError}>
+                {(message) => (
+                  <p role="alert" class="text-sm text-rose-300">
+                    {message()}
+                  </p>
                 )}
               </Show>
-              <Suspense fallback={<PanelLoadingFallback label="Loading status…" />}>
-                <SettingsTelemetrySections
-                  connectionStatus={props.connectionStatus}
-                  reconnectAttempt={props.reconnectAttempt}
-                  wsUrl={props.wsUrl}
-                  epoch={props.epoch}
-                  seq={props.seq}
-                  inboxPendingCount={props.inboxPendingCount}
-                  autonomousPaused={props.autonomousPaused}
-                  autonomousTurnsSinceUser={props.autonomousTurnsSinceUser}
-                  worktree={props.worktree}
-                  activeTurn={props.activeTurn}
+              <Show
+                when={hasReviewRepository()}
+                fallback={
+                  <div class="space-y-2 text-xs leading-relaxed text-zinc-400">
+                    <p>
+                      {props.reviewThread?.repoId
+                        ? "Reconnect this repository to review changes."
+                        : "Workspace files have no Git diff or pull requests."}
+                    </p>
+                    <Show when={reviewWorkspacePath()}>
+                      {(path) => (
+                        <div>
+                          <p>Local folder · Created on first use</p>
+                          <code class="block select-all break-all text-zinc-200">{path()}</code>
+                        </div>
+                      )}
+                    </Show>
+                  </div>
+                }
+              >
+                <LazyPanelBoundary label="Loading changes…">
+                  <DiffViewer
+                    projectId={props.activeProject?.id}
+                    projectName={props.activeProject?.name}
+                    thread={props.reviewThread}
+                    worktree={props.reviewWorktree}
+                    diff={props.diff}
+                    diffLoading={props.diffLoading}
+                    diffError={props.diffError}
+                    conflicts={reviewConflicts()}
+                    threads={props.threads}
+                    prs={props.prs}
+                    defaultBaseBranch={props.defaultBaseBranch}
+                    isConnected={props.isConnected}
+                    isCreatingPr={props.isCreatingPr}
+                    canCreatePr={isAllowed("CreatePullRequest")}
+                    writableCheckout={
+                      props.reviewThread?.role === "worker" &&
+                      !props.reviewThread.readOnly &&
+                      (props.reviewWorktree
+                        ? Boolean(props.reviewWorktree.branchName)
+                        : !props.reviewThread.requiresWorktree)
+                    }
+                    prDraft={props.prDraft}
+                    onPrDraftChange={props.onPrDraftChange}
+                    onRequestDiff={props.onRequestDiff}
+                    onCreatePullRequest={props.onCreatePullRequest}
+                  />
+                </LazyPanelBoundary>
+              </Show>
+            </Match>
+
+            <Match when={activeTab() === "subs"}>
+              <LazyPanelBoundary label="Loading subscriptions…">
+                <SubscriptionsPanel
+                  projectId={props.activeProject?.id}
+                  projectName={props.activeProject?.name}
+                  subscriptions={subscriptionsList()}
+                  isConnected={props.isConnected}
+                  canManage={isAllowed("CreateSubscription")}
+                  onCreate={(input) => props.onCreateSubscription?.(input) ?? false}
+                  onToggleEnabled={(id, enabled) => props.onToggleSubscription?.(id, enabled)}
+                  onPollNow={(id) => props.onPollSubscription?.(id)}
+                  onDelete={(id) => props.onDeleteSubscription?.(id)}
+                />
+              </LazyPanelBoundary>
+            </Match>
+
+            <Match when={activeTab() === "remote"}>
+              <LazyPanelBoundary label="Loading remote access…">
+                <RemoteAccessPanel
+                  authContext={authContext()}
+                  tailscaleStatus={props.tailscaleStatus ?? null}
+                  companionStatus={props.companionStatus ?? null}
+                  daemonStatus={props.daemonStatus ?? null}
+                  pairedDevices={props.pairedDevices ?? []}
+                  issuedDeviceToken={props.issuedDeviceToken ?? null}
+                  issuedPairingTicket={props.issuedPairingTicket ?? null}
+                  isConnected={props.isConnected}
+                  nowMs={props.nowMs ?? Date.now()}
+                  canConfigureTailscale={isAllowed("ConfigureTailscaleServe")}
+                  canConfigureCompanion={isAllowed("ConfigureCompanionTransports")}
+                  canIssueDeviceToken={isAllowed("IssueDeviceToken")}
+                  canIssueMobilePairing={isAllowed("IssueMobilePairingTicket")}
+                  canRevokeDeviceToken={isAllowed("RevokeDeviceToken")}
+                  canBeginDrain={isAllowed("BeginDaemonDrain")}
+                  onConfigureTailscaleServe={(enabled) =>
+                    props.onConfigureTailscaleServe?.(enabled)
+                  }
+                  onConfigureCompanionTransports={(input) =>
+                    props.onConfigureCompanionTransports?.(input)
+                  }
+                  onIssueDeviceToken={(input) => props.onIssueDeviceToken?.(input) ?? false}
+                  onIssueMobilePairingTicket={(input) =>
+                    props.onIssueMobilePairingTicket?.(input) ?? false
+                  }
+                  onRevokeDeviceToken={(id) => props.onRevokeDeviceToken?.(id)}
+                  onDismissIssuedToken={() => props.onDismissIssuedToken?.()}
+                  onDismissPairingTicket={() => props.onDismissPairingTicket?.()}
+                  onBeginDrain={() => props.onBeginDrain?.()}
+                />
+              </LazyPanelBoundary>
+            </Match>
+
+            <Match when={activeTab() === "inspector"}>
+              <LazyPanelBoundary label="Loading inbox…">
+                <InspectorInboxPanel
+                  activity={props.activity}
+                  selectedThread={selectedThread()}
+                  threads={props.threads}
+                  permissions={props.permissions}
+                  conflicts={props.conflicts}
                   engineCircuits={props.engineCircuits}
                   circuitNowMs={props.circuitNowMs}
-                  onReconnect={props.onReconnect}
+                  localChatsPath={props.localChatsPath}
+                  subscriptionsById={props.subscriptionsById}
+                  isConnected={props.isConnected}
+                  isDaemonDraining={isDaemonDraining()}
+                  canResolvePermissions={canResolvePermissions()}
+                  canAcceptFailover={isAllowed("AcceptFailover")}
+                  canDismissFailover={isAllowed("DismissFailover")}
+                  canScheduleReminder={isAllowed("ScheduleReminder")}
+                  onSelectThread={props.onSelectThread}
+                  onSelectArena={props.onSelectArena}
+                  onOpenThreadDiff={props.onOpenThreadDiff}
+                  onOpenTasksTab={() => setActiveTab("tasks")}
+                  onToggleProposals={props.onToggleProposals}
+                  onResolvePermission={props.onResolvePermission}
+                  onBatchResolve={handleBatchResolve}
+                  onAcceptFailover={props.onAcceptFailover}
+                  onDismissFailover={props.onDismissFailover}
+                  onScheduleReminder={props.onScheduleReminder}
+                  onCancelReminder={props.onCancelReminder}
                 />
-              </Suspense>
-            </PanelErrorBoundary>
-          </Match>
-        </Switch>
+              </LazyPanelBoundary>
+            </Match>
+
+            <Match when={activeTab() === "settings"}>
+              <PanelErrorBoundary>
+                <Show when={props.activeProject?.id} keyed>
+                  {(projectId) => (
+                    <Suspense fallback={<PanelLoadingFallback label="Loading repositories…" />}>
+                      <RepositorySettings
+                        projectId={projectId}
+                        repositories={props.repositories}
+                        editable={props.isConnected && isAllowed("AttachRepository")}
+                        onChange={props.onRepositoryChange}
+                      />
+                    </Suspense>
+                  )}
+                </Show>
+                {/* Project Settings & New Worker Auto-Routing */}
+                <Show when={props.activeProject}>
+                  {(project) => (
+                    <section
+                      aria-label="Project Settings"
+                      class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2.5"
+                    >
+                      <div class="flex items-center justify-between gap-2">
+                        <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                          Project Settings · {project().name}
+                        </span>
+                      </div>
+                      <label class="flex items-center justify-between gap-2 text-[11.5px] text-zinc-200 select-none">
+                        <span>Switch engines automatically at usage limits</span>
+                        <input
+                          type="checkbox"
+                          aria-label="Auto-failover"
+                          checked={project().autoFailoverEnabled}
+                          disabled={!canEditProjectSettings()}
+                          onChange={(ev) => {
+                            const nextValue = ev.currentTarget.checked;
+                            ev.currentTarget.checked = project().autoFailoverEnabled;
+                            props.onUpdateProjectSettings({
+                              autoFailoverEnabled: nextValue,
+                            });
+                          }}
+                          class="rounded border-zinc-700 bg-zinc-950 accent-sky-500"
+                        />
+                      </label>
+                      <Suspense fallback={<PanelLoadingFallback label="Loading settings…" />}>
+                        <ProjectSettingsExtraFields
+                          project={project()}
+                          engineCircuits={props.engineCircuits}
+                          circuitNowMs={props.circuitNowMs}
+                          canEditProjectSettings={canEditProjectSettings()}
+                          effectiveSetupScriptDraft={effectiveSetupScriptDraft()}
+                          serverSetupScript={serverSetupScript()}
+                          hasUnsavedSetupScript={hasUnsavedSetupScript()}
+                          onUpdateProjectSettings={props.onUpdateProjectSettings}
+                          onSetupScriptInput={handleSetupScriptInput}
+                          onSaveProjectSettings={handleSaveProjectSettings}
+                        />
+                      </Suspense>
+                    </section>
+                  )}
+                </Show>
+                <Suspense fallback={<PanelLoadingFallback label="Loading status…" />}>
+                  <SettingsTelemetrySections
+                    connectionStatus={props.connectionStatus}
+                    reconnectAttempt={props.reconnectAttempt}
+                    wsUrl={props.wsUrl}
+                    epoch={props.epoch}
+                    seq={props.seq}
+                    inboxPendingCount={props.inboxPendingCount}
+                    autonomousPaused={props.autonomousPaused}
+                    autonomousTurnsSinceUser={props.autonomousTurnsSinceUser}
+                    worktree={props.worktree}
+                    activeTurn={props.activeTurn}
+                    engineCircuits={props.engineCircuits}
+                    circuitNowMs={props.circuitNowMs}
+                    onReconnect={props.onReconnect}
+                  />
+                </Suspense>
+              </PanelErrorBoundary>
+            </Match>
+          </Switch>
+        </Show>
       </div>
     </aside>
   );

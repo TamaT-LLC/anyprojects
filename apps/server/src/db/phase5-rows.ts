@@ -2,6 +2,7 @@ import {
   type CloudflaredMode,
   DEFAULT_PUSH_SUBSCRIPTION_FILTER,
   isSubscriptionSource,
+  type PairedDeviceRecord,
   type Permission,
   type PermissionOrigin,
   type PushPlatform,
@@ -43,6 +44,19 @@ export interface RawDeviceTokenRow {
   public_key_spki?: string | null;
   public_key_fingerprint?: string | null;
   route_hint_key_hex?: string | null;
+  created_at: number;
+  expires_at: number | null;
+  last_used_at: number | null;
+  revoked_at: number | null;
+}
+
+export interface RawPairedDeviceRecordRow {
+  id: string;
+  device_name: string;
+  scope: string;
+  token_prefix: string;
+  auth_method?: string | null;
+  public_key_fingerprint?: string | null;
   created_at: number;
   expires_at: number | null;
   last_used_at: number | null;
@@ -112,6 +126,8 @@ export const DEFAULT_COMPANION_SETTINGS: CompanionSettingsRecord = Object.freeze
   sleepPolicy: "ac_only",
   updatedAt: 0,
 });
+
+const DEFAULT_PUSH_SUBSCRIPTION_FILTER_JSON = JSON.stringify(DEFAULT_PUSH_SUBSCRIPTION_FILTER);
 
 const PERMISSION_ORIGINS: ReadonlySet<string> = new Set<PermissionOrigin>([
   "acp",
@@ -187,7 +203,29 @@ export function mapDeviceTokenRow(row: RawDeviceTokenRow): DeviceTokenRow {
   };
 }
 
+export function mapPairedDeviceRecordRow(row: RawPairedDeviceRecordRow): PairedDeviceRecord {
+  const scope: RemoteScope = row.scope === "full" ? "full" : "supervisor";
+  const authMethod = row.auth_method === "e2ee_key" ? "e2ee_key" : "token";
+  return {
+    id: row.id,
+    deviceName: row.device_name,
+    scope,
+    tokenPrefix: row.token_prefix,
+    authMethod,
+    ...(typeof row.public_key_fingerprint === "string" && row.public_key_fingerprint.length > 0
+      ? { publicKeyFingerprint: row.public_key_fingerprint }
+      : {}),
+    createdAt: row.created_at,
+    expiresAt: row.expires_at,
+    lastUsedAt: row.last_used_at,
+    revokedAt: row.revoked_at,
+  };
+}
+
 export function parsePushSubscriptionFilter(raw: string): PushSubscriptionFilter {
+  if (raw === DEFAULT_PUSH_SUBSCRIPTION_FILTER_JSON) {
+    return DEFAULT_PUSH_SUBSCRIPTION_FILTER;
+  }
   try {
     const parsed: unknown = JSON.parse(raw);
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
@@ -247,8 +285,17 @@ export function mapPushSubscriptionRow(row: RawPushSubscriptionRow): PushSubscri
 export function mapActivePushSubscriptionRow(
   row: RawActivePushSubscriptionRow,
 ): ActivePushSubscriptionRecord {
+  const platform: PushPlatform = row.platform === "android" ? "android" : "ios";
+  const privacyMode: PushPrivacyMode = row.privacy_mode === "redacted" ? "redacted" : "summary";
   return {
-    ...mapPushSubscriptionRow(row),
+    deviceId: row.device_id,
+    platform,
+    pushToken: row.push_token,
+    privacyMode,
+    filter: parsePushSubscriptionFilter(row.filter_json),
+    appVersion: row.app_version,
+    relayUrl: row.relay_url,
+    updatedAt: row.updated_at,
     routeHintKeyHex: row.route_hint_key_hex,
   };
 }

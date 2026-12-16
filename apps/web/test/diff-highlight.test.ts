@@ -94,6 +94,56 @@ describe("Diff parser & Shiki Web Worker highlighting", () => {
       oldLineNumber: 12,
       newLineNumber: 14,
     });
+
+    // Deleting `-- ` comments (`--- `) and adding `++ ` lines (`+++ `) inside hunks keep exact
+    // kinds and line numbers, while post-hunk file headers (`--- a/...`, `+++ b/...`) stay meta.
+    const sqlPatch = [
+      "--- a/query.sql",
+      "+++ b/query.sql",
+      "@@ -1,3 +1,3 @@",
+      " SELECT 1;",
+      "--- old comment",
+      "+++ new expr",
+      " SELECT 2;",
+      "--- a/next.sql",
+      "+++ b/next.sql",
+      "@@ -1,1 +1,1 @@",
+      "-SELECT 3;",
+      "+SELECT 4;",
+    ].join("\n");
+    const parsedSql = parseUnifiedPatch(sqlPatch);
+    expect(parsedSql.map((l) => l.kind)).toEqual([
+      "meta",
+      "meta",
+      "hunk",
+      "context",
+      "del",
+      "add",
+      "context",
+      "meta",
+      "meta",
+      "hunk",
+      "del",
+      "add",
+    ]);
+    expect(parsedSql[4]).toMatchObject({
+      kind: "del",
+      code: "-- old comment",
+      oldLineNumber: 2,
+      newLineNumber: null,
+    });
+    expect(parsedSql[5]).toMatchObject({
+      kind: "add",
+      code: "++ new expr",
+      oldLineNumber: null,
+      newLineNumber: 2,
+    });
+    expect(parsedSql[6]).toMatchObject({
+      kind: "context",
+      code: "SELECT 2;",
+      oldLineNumber: 3,
+      newLineNumber: 3,
+    });
   });
 
   it("detects supported Shiki languages from file paths and falls back to text", () => {

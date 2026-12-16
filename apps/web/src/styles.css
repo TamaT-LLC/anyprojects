@@ -1,7 +1,7 @@
-@import "tailwindcss";
+@import "tailwindcss" source("./");
 @import "./inspector.css";
 @import "./model-picker.css";
-@import "./library.css";
+@source "../index.html";
 
 @layer base {
   :root {
@@ -338,10 +338,25 @@
   outline: 1px solid var(--blue);
   background: #89baff12;
 }
+.ap-library-nav {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+}
 @media (hover: hover) {
   .ap-thread-row:not(:hover, :focus-within, :has([aria-current]))
-    .ap-chat-menu:not([aria-expanded="true"]) {
+    .ap-chat-menu:not([aria-expanded="true"]),
+  [data-active-project="false"]
+    .ap-folder:not(:hover, :focus-within)
+    .ap-project-menu:not([aria-expanded="true"]) {
     opacity: 0;
+  }
+}
+@media (max-width: 650px), (pointer: coarse) {
+  .ap-folder .ap-project-menu,
+  .ap-thread-row .ap-chat-menu {
+    min-width: 40px;
+    min-height: 40px;
   }
 }
 .ap-subscriptions {

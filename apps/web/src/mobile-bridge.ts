@@ -84,6 +84,8 @@ export interface MobileHostStateSnapshot {
   readonly activeWsUrl?: string | null | undefined;
   readonly activeRouteKind?: CompanionRouteKind | null | undefined;
   readonly hostSwitched?: boolean | undefined;
+  readonly snapshotSeq?: number | undefined;
+  readonly biometricLocked?: boolean | undefined;
   readonly pairingError?: string | null | undefined;
 }
 
@@ -103,7 +105,9 @@ export interface MobilePlatformBridge {
   haptic(kind: MobileHapticKind): Promise<void> | void;
   onDeepLink(cb: (event: MobileDeepLinkEvent) => void): MobileUnsubscribe;
   onHostStateChanged(cb: (snapshot: MobileHostStateSnapshot) => void): MobileUnsubscribe;
-  onReconnectRequested?: ((cb: () => void) => MobileUnsubscribe) | undefined;
+  onReconnectRequested?:
+    | ((cb: (sourceSnapshotSeq?: number) => void) => MobileUnsubscribe)
+    | undefined;
   getPushSettings(hostId: string): Promise<MobilePushSettings> | MobilePushSettings;
   updatePushSettings(
     hostId: string,

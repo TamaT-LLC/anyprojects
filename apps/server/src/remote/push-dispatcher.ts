@@ -15,6 +15,7 @@ const DEFAULT_MAX_RETRIES = 2;
 const DEFAULT_RETRY_DELAY_MS = 250;
 const DEFAULT_MAX_RETRY_AFTER_MS = 30_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
+const DEFAULT_MAX_CONCURRENCY = 1;
 
 export type PushFetchFn = (
   input: string | URL,
@@ -44,6 +45,12 @@ export interface PushNotificationDispatcherOptions {
   readonly hostId: string;
   readonly notificationHub: DesktopNotificationHub;
   readonly listActiveSubscriptions: (nowMs?: number) => readonly ActivePushSubscriptionRecord[];
+  /** Optional PK point lookup to avoid full-table subscription scans during queue drains. */
+  readonly getActiveSubscription?: (
+    deviceId: string,
+    pushToken: string,
+    nowMs?: number,
+  ) => ActivePushSubscriptionRecord | null;
   readonly deleteSubscription: (
     deviceId: string,
     pushToken: string,
@@ -60,6 +67,7 @@ export interface PushNotificationDispatcherOptions {
   readonly retryDelayMs?: number;
   readonly maxRetryAfterMs?: number;
   readonly requestTimeoutMs?: number;
+  readonly maxConcurrency?: number;
   readonly now?: () => number;
 }
 
@@ -261,6 +269,19 @@ interface PushJob {
   nextAttemptAt: number;
 }
 
+interface ResolvedLiveTarget {
+  readonly sub: ActivePushSubscriptionRecord;
+  readonly relayEndpoint: string;
+  readonly targetKey: string;
+}
+
+function cancelUnconsumedBody(res: unknown): void {
+  const body = (res as { readonly body?: { readonly cancel?: () => Promise<void> } } | null)?.body;
+  if (body && typeof body.cancel === "function") {
+    void body.cancel().catch(() => undefined);
+  }
+}
+
 /**
  * Subscribes to `DesktopNotificationHub` and asynchronously delivers filtered push payloads to
  * allowlisted `ANYPROJECTS_PUSH_RELAY_URL` endpoints, re-validating subscription active state
@@ -274,13 +295,19 @@ export class PushNotificationDispatcher {
   private readonly retryDelayMs: number;
   private readonly maxRetryAfterMs: number;
   private readonly requestTimeoutMs: number;
+  private readonly maxConcurrency: number;
   private readonly now: () => number;
 
   private readonly pendingJobs: PushJob[] = [];
   private readonly rateLimitUntilByTarget = new Map<string, number>();
+  private readonly inFlightTargetKeys = new Set<string>();
   private readonly unsubscribeHub: () => void;
+  private cachedDefaultRelay: string | undefined;
+  private cachedAllowedOrigins: ReadonlySet<string> | null = null;
   private wakeupTimer: ReturnType<typeof setTimeout> | null = null;
-  private processing = false;
+  private wakeupAt: number | null = null;
+  private draining = false;
+  private inFlightCount = 0;
   private closed = false;
   private idleResolvers: Array<() => void> = [];
 
@@ -292,6 +319,7 @@ export class PushNotificationDispatcher {
     this.retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
     this.maxRetryAfterMs = options.maxRetryAfterMs ?? DEFAULT_MAX_RETRY_AFTER_MS;
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    this.maxConcurrency = Math.max(1, options.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY);
     this.now = options.now ?? Date.now;
 
     this.unsubscribeHub = options.notificationHub.subscribe((event) => {
@@ -300,23 +328,24 @@ export class PushNotificationDispatcher {
   }
 
   private getAllowedOrigins(defaultRelay: string): ReadonlySet<string> {
-    return resolveAllowedPushRelayOrigins([defaultRelay, ...(this.options.allowedRelayUrls ?? [])]);
+    if (this.cachedAllowedOrigins !== null && this.cachedDefaultRelay === defaultRelay) {
+      return this.cachedAllowedOrigins;
+    }
+    const origins = resolveAllowedPushRelayOrigins([
+      defaultRelay,
+      ...(this.options.allowedRelayUrls ?? []),
+    ]);
+    this.cachedDefaultRelay = defaultRelay;
+    this.cachedAllowedOrigins = origins;
+    return origins;
   }
 
-  private findCurrentValidSubscription(
+  private validateSubscriptionForJob(
     job: PushJob,
+    sub: ActivePushSubscriptionRecord | null | undefined,
     defaultRelay: string,
     allowedOrigins: ReadonlySet<string>,
-  ): { readonly sub: ActivePushSubscriptionRecord; readonly relayEndpoint: string } | null {
-    let subscriptions: readonly ActivePushSubscriptionRecord[];
-    try {
-      subscriptions = this.options.listActiveSubscriptions(this.now());
-    } catch {
-      return null;
-    }
-    const sub = subscriptions.find(
-      (candidate) => candidate.deviceId === job.deviceId && candidate.pushToken === job.pushToken,
-    );
+  ): ResolvedLiveTarget | null {
     if (!sub) {
       return null;
     }
@@ -330,7 +359,11 @@ export class PushNotificationDispatcher {
     if (!relayEndpoint) {
       return null;
     }
-    return { sub, relayEndpoint };
+    return {
+      sub,
+      relayEndpoint,
+      targetKey: `${relayEndpoint}\0${sub.pushToken}`,
+    };
   }
 
   enqueueForEvent(event: DesktopNotificationEvent): void {
@@ -342,9 +375,10 @@ export class PushNotificationDispatcher {
     if (allowedOrigins.size === 0) {
       return;
     }
+    const nowMs = this.now();
     let subscriptions: readonly ActivePushSubscriptionRecord[];
     try {
-      subscriptions = this.options.listActiveSubscriptions(this.now());
+      subscriptions = this.options.listActiveSubscriptions(nowMs);
     } catch {
       return;
     }
@@ -373,21 +407,24 @@ export class PushNotificationDispatcher {
         deviceId: sub.deviceId,
         pushToken: sub.pushToken,
         attempt: 0,
-        nextAttemptAt: this.now(),
+        nextAttemptAt: nowMs,
       });
       added = true;
     }
 
     if (added) {
       this.clearWakeupTimer();
-      if (!this.processing) {
-        void this.drainQueue();
-      }
+      this.drainQueue();
     }
   }
 
   async flush(): Promise<void> {
-    if (!this.processing && this.pendingJobs.length === 0 && this.wakeupTimer === null) {
+    if (
+      !this.draining &&
+      this.inFlightCount === 0 &&
+      this.pendingJobs.length === 0 &&
+      this.wakeupTimer === null
+    ) {
       return;
     }
     await new Promise<void>((resolve) => {
@@ -412,27 +449,40 @@ export class PushNotificationDispatcher {
       clearTimeout(this.wakeupTimer);
       this.wakeupTimer = null;
     }
+    this.wakeupAt = null;
   }
 
-  private scheduleWakeup(delayMs: number): void {
-    this.clearWakeupTimer();
+  private scheduleWakeup(targetAt: number, nowMs: number): void {
     if (this.closed || this.pendingJobs.length === 0) {
+      this.clearWakeupTimer();
       return;
     }
+    if (this.wakeupTimer !== null && this.wakeupAt !== null && this.wakeupAt <= targetAt) {
+      return;
+    }
+    this.clearWakeupTimer();
+    this.wakeupAt = targetAt;
     this.wakeupTimer = setTimeout(
       () => {
         this.wakeupTimer = null;
-        if (!this.closed && !this.processing) {
-          void this.drainQueue();
+        this.wakeupAt = null;
+        if (!this.closed) {
+          this.drainQueue();
         }
       },
-      Math.max(0, delayMs),
+      Math.max(0, targetAt - nowMs),
     );
     this.wakeupTimer.unref?.();
   }
 
   private resolveIdleIfDone(force = false): void {
-    if (!force && (this.processing || this.pendingJobs.length > 0 || this.wakeupTimer !== null)) {
+    if (
+      !force &&
+      (this.draining ||
+        this.inFlightCount > 0 ||
+        this.pendingJobs.length > 0 ||
+        this.wakeupTimer !== null)
+    ) {
       return;
     }
     if (this.idleResolvers.length === 0) {
@@ -445,106 +495,183 @@ export class PushNotificationDispatcher {
     }
   }
 
-  private getEffectiveAttemptAt(
-    job: PushJob,
-    nowMs: number,
-    defaultRelay: string,
-    allowedOrigins: ReadonlySet<string>,
-  ): number {
-    const liveTarget = this.findCurrentValidSubscription(job, defaultRelay, allowedOrigins);
-    if (!liveTarget) {
-      return job.nextAttemptAt;
-    }
-    const targetKey = `${liveTarget.relayEndpoint}\0${liveTarget.sub.pushToken}`;
-    const blockedUntil = this.rateLimitUntilByTarget.get(targetKey);
-    if (blockedUntil === undefined) {
-      return job.nextAttemptAt;
-    }
-    if (blockedUntil <= nowMs) {
-      this.rateLimitUntilByTarget.delete(targetKey);
-      return job.nextAttemptAt;
-    }
-    return Math.max(job.nextAttemptAt, blockedUntil);
-  }
-
-  private async drainQueue(): Promise<void> {
-    if (this.processing) {
+  private pruneExpiredRateLimits(nowMs: number): void {
+    if (this.rateLimitUntilByTarget.size === 0) {
       return;
     }
-    this.processing = true;
+    for (const [key, until] of this.rateLimitUntilByTarget.entries()) {
+      if (until <= nowMs) {
+        this.rateLimitUntilByTarget.delete(key);
+      }
+    }
+  }
+
+  private drainQueue(): void {
+    if (this.draining || this.closed) {
+      return;
+    }
+    this.draining = true;
     try {
-      while (!this.closed && this.pendingJobs.length > 0) {
-        const nowMs = this.now();
-        const defaultRelay =
-          this.options.relayUrl ?? process.env["ANYPROJECTS_PUSH_RELAY_URL"] ?? "";
-        const allowedOrigins = this.getAllowedOrigins(defaultRelay);
-        let readyIndex = -1;
-        let earliestFutureAt = Number.POSITIVE_INFINITY;
-        for (let i = 0; i < this.pendingJobs.length; i += 1) {
-          const candidate = this.pendingJobs[i];
-          if (!candidate) {
-            continue;
+      if (this.pendingJobs.length === 0 || this.inFlightCount >= this.maxConcurrency) {
+        return;
+      }
+
+      const nowMs = this.now();
+      this.pruneExpiredRateLimits(nowMs);
+      const defaultRelay = this.options.relayUrl ?? process.env["ANYPROJECTS_PUSH_RELAY_URL"] ?? "";
+      const allowedOrigins = this.getAllowedOrigins(defaultRelay);
+
+      // Lazily populate at most ONE snapshot or per-pass PK lookup cache so queue scanning is O(Q), not O(Q^2).
+      let bulkSubMap: Map<string, ActivePushSubscriptionRecord> | null | undefined;
+      let pointLookupCache: Map<string, ActivePushSubscriptionRecord | null> | undefined;
+      const lookupSub = (
+        deviceId: string,
+        pushToken: string,
+      ): ActivePushSubscriptionRecord | null => {
+        const subKey = `${deviceId}\0${pushToken}`;
+        if (this.options.getActiveSubscription) {
+          pointLookupCache ??= new Map();
+          if (pointLookupCache.has(subKey)) {
+            return pointLookupCache.get(subKey) ?? null;
           }
-          const effectiveAttemptAt = this.getEffectiveAttemptAt(
-            candidate,
-            nowMs,
-            defaultRelay,
-            allowedOrigins,
-          );
-          if (effectiveAttemptAt <= nowMs) {
-            readyIndex = i;
-            break;
+          let found: ActivePushSubscriptionRecord | null = null;
+          try {
+            found = this.options.getActiveSubscription(deviceId, pushToken, nowMs);
+          } catch {
+            found = null;
           }
-          if (effectiveAttemptAt < earliestFutureAt) {
-            earliestFutureAt = effectiveAttemptAt;
+          pointLookupCache.set(subKey, found);
+          return found;
+        }
+        if (bulkSubMap === undefined) {
+          try {
+            const list = this.options.listActiveSubscriptions(nowMs);
+            bulkSubMap = new Map<string, ActivePushSubscriptionRecord>();
+            for (const item of list) {
+              bulkSubMap.set(`${item.deviceId}\0${item.pushToken}`, item);
+            }
+          } catch {
+            bulkSubMap = null;
           }
         }
-        if (readyIndex < 0) {
-          if (Number.isFinite(earliestFutureAt)) {
-            this.scheduleWakeup(Math.max(0, earliestFutureAt - nowMs));
-          }
-          return;
-        }
-        const [job] = this.pendingJobs.splice(readyIndex, 1);
-        if (!job) {
+        return bulkSubMap?.get(subKey) ?? null;
+      };
+
+      const toDispatch: Array<{ readonly job: PushJob; readonly liveTarget: ResolvedLiveTarget }> =
+        [];
+      const plannedTargetKeys = new Set<string>();
+      const remaining: PushJob[] = [];
+      let earliestFutureAt = Number.POSITIVE_INFINITY;
+
+      for (let i = 0; i < this.pendingJobs.length; i += 1) {
+        const candidate = this.pendingJobs[i];
+        if (!candidate) {
           continue;
         }
-        await this.deliverJobAttempt(job);
+        // Once all concurrency slots are saturated, defer remaining jobs without performing
+        // redundant O(Q) DB lookups; the next completion will re-enter drainQueue().
+        if (this.inFlightCount + toDispatch.length >= this.maxConcurrency) {
+          for (let j = i; j < this.pendingJobs.length; j += 1) {
+            const deferred = this.pendingJobs[j];
+            if (deferred) {
+              remaining.push(deferred);
+            }
+          }
+          break;
+        }
+        // Fast-path: future retry/backoff jobs do not need a DB lookup yet.
+        if (candidate.nextAttemptAt > nowMs) {
+          remaining.push(candidate);
+          if (candidate.nextAttemptAt < earliestFutureAt) {
+            earliestFutureAt = candidate.nextAttemptAt;
+          }
+          continue;
+        }
+
+        const sub = lookupSub(candidate.deviceId, candidate.pushToken);
+        const liveTarget = this.validateSubscriptionForJob(
+          candidate,
+          sub,
+          defaultRelay,
+          allowedOrigins,
+        );
+        if (!liveTarget) {
+          // Subscription was revoked, unregistered, filtered out, disallowed, or moved foreground.
+          continue;
+        }
+
+        const blockedUntil = this.rateLimitUntilByTarget.get(liveTarget.targetKey);
+        if (blockedUntil !== undefined && blockedUntil > nowMs) {
+          remaining.push(candidate);
+          if (blockedUntil < earliestFutureAt) {
+            earliestFutureAt = blockedUntil;
+          }
+          continue;
+        }
+
+        // Keep at most one in-flight request per targetKey so 429 Retry-After applies cleanly,
+        // while dispatching independent devices/targets concurrently up to maxConcurrency.
+        if (
+          this.inFlightCount + toDispatch.length < this.maxConcurrency &&
+          !this.inFlightTargetKeys.has(liveTarget.targetKey) &&
+          !plannedTargetKeys.has(liveTarget.targetKey)
+        ) {
+          plannedTargetKeys.add(liveTarget.targetKey);
+          toDispatch.push({ job: candidate, liveTarget });
+        } else {
+          remaining.push(candidate);
+        }
+      }
+
+      this.pendingJobs.length = 0;
+      for (const job of remaining) {
+        this.pendingJobs.push(job);
+      }
+
+      if (toDispatch.length > 0) {
+        let activeRoutes: readonly CompanionRouteEndpoint[] = [];
+        try {
+          activeRoutes = this.options.getActiveRoutes();
+        } catch {
+          activeRoutes = [];
+        }
+        for (const item of toDispatch) {
+          this.inFlightTargetKeys.add(item.liveTarget.targetKey);
+          this.inFlightCount += 1;
+          void this.deliverJobAttempt(item.job, item.liveTarget, activeRoutes).finally(() => {
+            this.inFlightCount -= 1;
+            this.inFlightTargetKeys.delete(item.liveTarget.targetKey);
+            if (!this.closed) {
+              this.drainQueue();
+            }
+            this.resolveIdleIfDone();
+          });
+        }
+      }
+
+      if (
+        !this.closed &&
+        this.inFlightCount < this.maxConcurrency &&
+        this.pendingJobs.length > 0 &&
+        Number.isFinite(earliestFutureAt)
+      ) {
+        this.scheduleWakeup(earliestFutureAt, nowMs);
+      } else if (this.pendingJobs.length === 0 || !Number.isFinite(earliestFutureAt)) {
+        this.clearWakeupTimer();
       }
     } finally {
-      this.processing = false;
+      this.draining = false;
       this.resolveIdleIfDone();
     }
   }
 
-  private async deliverJobAttempt(job: PushJob): Promise<void> {
+  private async deliverJobAttempt(
+    job: PushJob,
+    liveTarget: ResolvedLiveTarget,
+    activeRoutes: readonly CompanionRouteEndpoint[],
+  ): Promise<void> {
     if (this.closed) {
       return;
-    }
-    const defaultRelay = this.options.relayUrl ?? process.env["ANYPROJECTS_PUSH_RELAY_URL"] ?? "";
-    const allowedOrigins = this.getAllowedOrigins(defaultRelay);
-    const liveTarget = this.findCurrentValidSubscription(job, defaultRelay, allowedOrigins);
-    if (!liveTarget) {
-      // Subscription was revoked, unregistered, filtered out, disallowed, or moved foreground.
-      return;
-    }
-
-    const targetKey = `${liveTarget.relayEndpoint}\0${liveTarget.sub.pushToken}`;
-    const activeDeadline = this.rateLimitUntilByTarget.get(targetKey);
-    const currentNow = this.now();
-    if (activeDeadline !== undefined) {
-      if (activeDeadline <= currentNow) {
-        this.rateLimitUntilByTarget.delete(targetKey);
-      } else {
-        if (this.pendingJobs.length >= this.maxQueueSize) {
-          this.pendingJobs.shift();
-        }
-        this.pendingJobs.push({
-          ...job,
-          nextAttemptAt: Math.max(job.nextAttemptAt, activeDeadline),
-        });
-        return;
-      }
     }
 
     const expectedUpdatedAt = liveTarget.sub.updatedAt;
@@ -552,7 +679,7 @@ export class PushNotificationDispatcher {
       this.options.hostId,
       job.event,
       liveTarget.sub,
-      this.options.getActiveRoutes(),
+      activeRoutes,
     );
     const body = JSON.stringify(payload);
     let retryWaitMs = this.retryDelayMs * (job.attempt + 1);
@@ -580,6 +707,9 @@ export class PushNotificationDispatcher {
         } catch {
           // ignore non-JSON error bodies
         }
+      } else {
+        // Drain/cancel unconsumed body on 200 OK or 410 so undici reuses keep-alive sockets.
+        cancelUnconsumedBody(res);
       }
 
       if (unregistered) {
@@ -610,8 +740,8 @@ export class PushNotificationDispatcher {
           retryWaitMs = parsedAfter;
         }
         const deadline = this.now() + Math.max(0, retryWaitMs);
-        const existingDeadline = this.rateLimitUntilByTarget.get(targetKey) ?? 0;
-        this.rateLimitUntilByTarget.set(targetKey, Math.max(existingDeadline, deadline));
+        const existingDeadline = this.rateLimitUntilByTarget.get(liveTarget.targetKey) ?? 0;
+        this.rateLimitUntilByTarget.set(liveTarget.targetKey, Math.max(existingDeadline, deadline));
       }
     } catch {
       // transient network / timeout / redirect error -> retry up to maxRetries

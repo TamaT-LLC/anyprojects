@@ -20,6 +20,7 @@ import type {
   ModelFamily,
   OutboxEffectType,
   OutboxStatus,
+  PairedDeviceRecord,
   Permission,
   Project,
   ProjectRepository,
@@ -71,6 +72,7 @@ import {
   mapActivePushSubscriptionRow,
   mapCompanionSettingsRow,
   mapDeviceTokenRow,
+  mapPairedDeviceRecordRow,
   mapPermissionPhase5Fields,
   mapPushSubscriptionRow,
   mapSubscriptionRow,
@@ -78,13 +80,14 @@ import {
   type RawActivePushSubscriptionRow,
   type RawCompanionSettingsRow,
   type RawDeviceTokenRow,
+  type RawPairedDeviceRecordRow,
   type RawPushSubscriptionRow,
   type RawSubscriptionDedupeRow,
   type RawSubscriptionRow,
 } from "./phase5-rows.js";
 import { LIBRARY_COLUMNS, MAIN_DB_INDEXES_SQL, MAIN_DB_SCHEMA_SQL } from "./schema.js";
 
-const MAIN_DB_SCHEMA_VERSION = 5;
+const MAIN_DB_SCHEMA_VERSION = 7;
 function canFastSubstringMatchJson(value: string): boolean {
   if (value.length === 0) {
     return false;
@@ -1089,6 +1092,9 @@ export class MainDb {
   private readonly txReadSharedContextState: Database.Transaction<
     (projectId: string) => SharedContextPromptSummary
   >;
+  private readonly txRevokeDeviceToken: Database.Transaction<
+    (id: string, revokedAt: number) => void
+  >;
 
   constructor(dbPath: string) {
     this.dbPath = dbPath;
@@ -1123,11 +1129,11 @@ export class MainDb {
                  (SELECT COUNT(*) FROM pragma_table_info('device_tokens')
                   WHERE name IN ('auth_method', 'public_key_spki', 'public_key_fingerprint', 'route_hint_key_hex')) +
                  (SELECT COUNT(*) FROM sqlite_master
-                  WHERE type = 'table' AND name IN ('device_push_subscriptions', 'companion_settings')) AS cnt`,
+                  WHERE type = 'table' AND name IN ('device_push_subscriptions', 'push_token_claims', 'companion_settings')) AS cnt`,
             )
             .get() as { cnt: number } | undefined
         )?.cnt ?? 0,
-      ) === 17;
+      ) === 18;
     if (!hasRequiredSchema) {
       const libraryEntries = Object.entries(LIBRARY_COLUMNS) as Array<[string, string]>;
       this.writer.transaction(() => {
@@ -1255,6 +1261,12 @@ export class MainDb {
     this.txReadSharedContextState = this.reader.transaction((projectId: string) =>
       this.readSharedContextStateImpl(projectId),
     );
+    this.txRevokeDeviceToken = this.writer.transaction((id: string, revokedAt: number) => {
+      this.prepareWrite(
+        `UPDATE device_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?`,
+      ).run(revokedAt, id);
+      this.prepareWrite(`DELETE FROM device_push_subscriptions WHERE device_id = ?`).run(id);
+    });
   }
 
   private prepareRead(sql: string): Database.Statement {
@@ -2898,6 +2910,12 @@ export class MainDb {
     this.prepareWrite(`UPDATE engine_sessions SET status = ? WHERE id = ?`).run(status, id);
   }
 
+  markEngineSessionCrashedIfActive(id: string): void {
+    this.prepareWrite(
+      `UPDATE engine_sessions SET status = 'crashed' WHERE id = ? AND status = 'active'`,
+    ).run(id);
+  }
+
   updateEngineSessionSync(
     id: string,
     update: {
@@ -2966,6 +2984,69 @@ export class MainDb {
       `SELECT * FROM messages WHERE thread_id = ? ORDER BY ordinal ASC`,
     ).all(threadId) as RawMessageRow[];
     return rows.map(mapMessage);
+  }
+
+  /** Fast existence check for >1 messages without loading message text bodies. */
+  hasMultipleMessagesForThread(threadId: string): boolean {
+    const row = this.prepareRead(
+      `SELECT 1 AS found FROM messages WHERE thread_id = ? LIMIT 1 OFFSET 1`,
+    ).get(threadId) as { found: number } | undefined;
+    return row !== undefined;
+  }
+
+  /** Loads only the last `limit` messages' truncated excerpts in ascending ordinal order. */
+  listRecentMessageExcerptsForThread(
+    threadId: string,
+    limit = 5,
+    maxChars = 400,
+  ): Array<{
+    readonly id: string;
+    readonly role: MessageItem["role"];
+    readonly status: MessageItem["status"];
+    readonly excerpt: string;
+  }> {
+    const safeMaxChars = Math.max(0, Math.floor(maxChars));
+    const prefixChars = safeMaxChars + 1;
+    // Every Unicode code point occupies 1–2 UTF-16 code units and at most 4 UTF-8 bytes, so
+    // checking for NUL bytes within the first `prefixChars * 4` bytes bounds I/O while falling
+    // back to full `text` whenever SQLite `substr()` would otherwise stop at an embedded NUL.
+    const nulCheckBytes = Math.min(prefixChars * 4, 2_147_483_647);
+    const rows = this.prepareRead(
+      `SELECT id, role, status,
+              CASE
+                WHEN instr(substr(CAST(text AS BLOB), 1, ?), X'00') > 0 THEN text
+                ELSE substr(text, 1, ?)
+              END AS text_prefix
+       FROM messages
+       WHERE thread_id = ?
+       ORDER BY ordinal DESC
+       LIMIT ?`,
+    ).all(nulCheckBytes, prefixChars, threadId, limit) as Array<{
+      id: string;
+      role: MessageItem["role"];
+      status: MessageItem["status"];
+      text_prefix: string;
+    }>;
+    const out = new Array<{
+      readonly id: string;
+      readonly role: MessageItem["role"];
+      readonly status: MessageItem["status"];
+      readonly excerpt: string;
+    }>(rows.length);
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[rows.length - 1 - i];
+      if (!row) continue;
+      out[i] = {
+        id: row.id,
+        role: row.role,
+        status: row.status,
+        excerpt:
+          row.text_prefix.length > safeMaxChars
+            ? `${row.text_prefix.slice(0, safeMaxChars)}…`
+            : row.text_prefix,
+      };
+    }
+    return out;
   }
 
   listToolCallsForThread(threadId: string): ToolCallItem[] {
@@ -3106,6 +3187,18 @@ export class MainDb {
           )
     ) as RawTurnRow[];
     return rows.map(mapTurn);
+  }
+
+  /** Point lookup for the most recent non-null turn end checkpoint ref on a thread. */
+  getLatestEndCheckpointRefForThread(threadId: string): string | null {
+    const row = this.prepareRead(
+      `SELECT end_checkpoint_ref
+       FROM turns
+       WHERE thread_id = ? AND end_checkpoint_ref IS NOT NULL
+       ORDER BY started_at DESC, rowid DESC
+       LIMIT 1`,
+    ).get(threadId) as { end_checkpoint_ref: string } | undefined;
+    return row?.end_checkpoint_ref ?? null;
   }
 
   listTasks(projectId?: string): TaskItem[] {
@@ -3484,25 +3577,47 @@ export class MainDb {
   }
 
   getDeviceToken(id: string): DeviceTokenRow | null {
-    const row = this.prepareWrite(`SELECT * FROM device_tokens WHERE id = ?`).get(id) as
+    const row = this.prepareRead(`SELECT * FROM device_tokens WHERE id = ?`).get(id) as
       | RawDeviceTokenRow
       | undefined;
     return row ? mapDeviceTokenRow(row) : null;
   }
 
+  /** Lightweight active check on the WAL reader connection for hot-path per-frame WS auth. */
+  isDeviceTokenActive(id: string, nowMs: number = Date.now()): boolean {
+    const row = this.prepareRead(
+      `SELECT revoked_at, expires_at FROM device_tokens WHERE id = ?`,
+    ).get(id) as { revoked_at: number | null; expires_at: number | null } | undefined;
+    if (!row || row.revoked_at !== null) {
+      return false;
+    }
+    return row.expires_at === null || nowMs < row.expires_at;
+  }
+
   /** Exact-match lookup by SHA-256 hex; callers re-verify with a timing-safe comparison. */
   findDeviceTokenByHash(tokenHash: string): DeviceTokenRow | null {
-    const row = this.prepareWrite(`SELECT * FROM device_tokens WHERE token_hash = ?`).get(
+    const row = this.prepareRead(`SELECT * FROM device_tokens WHERE token_hash = ?`).get(
       tokenHash,
     ) as RawDeviceTokenRow | undefined;
     return row ? mapDeviceTokenRow(row) : null;
   }
 
   listDeviceTokens(): DeviceTokenRow[] {
-    const rows = this.prepareWrite(
+    const rows = this.prepareRead(
       `SELECT * FROM device_tokens ORDER BY created_at ASC, id ASC`,
     ).all() as RawDeviceTokenRow[];
     return rows.map(mapDeviceTokenRow);
+  }
+
+  /** Narrow snapshot projection omitting sensitive key/hash columns (`token_hash`, `public_key_spki`, `route_hint_key_hex`). */
+  listPairedDeviceRecords(): PairedDeviceRecord[] {
+    const rows = this.prepareRead(
+      `SELECT id, device_name, scope, token_prefix, auth_method, public_key_fingerprint,
+              created_at, expires_at, last_used_at, revoked_at
+       FROM device_tokens
+       ORDER BY created_at ASC, id ASC`,
+    ).all() as RawPairedDeviceRecordRow[];
+    return rows.map(mapPairedDeviceRecordRow);
   }
 
   touchDeviceToken(id: string, lastUsedAt: number): void {
@@ -3510,12 +3625,7 @@ export class MainDb {
   }
 
   revokeDeviceToken(id: string, revokedAt: number): void {
-    this.writer.transaction(() => {
-      this.prepareWrite(
-        `UPDATE device_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?`,
-      ).run(revokedAt, id);
-      this.prepareWrite(`DELETE FROM device_push_subscriptions WHERE device_id = ?`).run(id);
-    })();
+    this.txRevokeDeviceToken(id, revokedAt);
   }
 
   upsertPushSubscription(input: {
@@ -3528,27 +3638,67 @@ export class MainDb {
     readonly relayUrl?: string | null;
     readonly updatedAt: number;
   }): PushSubscriptionRecord {
-    this.prepareWrite(
-      `INSERT INTO device_push_subscriptions
-         (device_id, platform, push_token, privacy_mode, filter_json, app_version, relay_url, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(device_id, push_token) DO UPDATE SET
-         platform = excluded.platform,
-         privacy_mode = excluded.privacy_mode,
-         filter_json = excluded.filter_json,
-         app_version = excluded.app_version,
-         relay_url = excluded.relay_url,
-         updated_at = excluded.updated_at`,
-    ).run(
-      input.deviceId,
-      input.platform,
-      input.pushToken,
-      input.privacyMode,
-      JSON.stringify(input.filter),
-      input.appVersion ?? null,
-      input.relayUrl ?? null,
-      input.updatedAt,
-    );
+    this.writer.transaction(() => {
+      // If a newer active pairing of the same physical device already owns or unregistered this OS
+      // pushToken (recorded in device_push_subscriptions or push_token_claims), ignore delayed
+      // RegisterPushSubscription frames from an older pairing so stale settings or opted-out
+      // notifications cannot be resurrected.
+      const newerActive = this.prepareWrite(
+        `SELECT 1
+         FROM (
+           SELECT device_id AS other_device_id FROM device_push_subscriptions WHERE push_token = ?
+           UNION
+           SELECT owner_device_id AS other_device_id FROM push_token_claims WHERE push_token = ?
+         ) owners
+         JOIN device_tokens other_d ON other_d.id = owners.other_device_id
+         JOIN device_tokens cur_d ON cur_d.id = ?
+         WHERE owners.other_device_id <> ?
+           AND other_d.revoked_at IS NULL
+           AND (other_d.expires_at IS NULL OR other_d.expires_at > ?)
+           AND (
+             other_d.created_at > cur_d.created_at
+             OR (other_d.created_at = cur_d.created_at AND other_d.rowid > cur_d.rowid)
+           )
+         LIMIT 1`,
+      ).get(input.pushToken, input.pushToken, input.deviceId, input.deviceId, input.updatedAt);
+      if (newerActive !== undefined) {
+        return;
+      }
+      // Record this pairing as the latest owner of the OS pushToken.
+      this.prepareWrite(
+        `INSERT INTO push_token_claims (push_token, owner_device_id, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(push_token) DO UPDATE SET
+           owner_device_id = excluded.owner_device_id,
+           updated_at = excluded.updated_at`,
+      ).run(input.pushToken, input.deviceId, input.updatedAt);
+      // Re-pairing the same physical device creates a new deviceId while preserving its OS pushToken;
+      // atomically drop stale rows for that token on prior deviceIds so pushes never duplicate or bypass opt-out.
+      this.prepareWrite(
+        `DELETE FROM device_push_subscriptions WHERE push_token = ? AND device_id <> ?`,
+      ).run(input.pushToken, input.deviceId);
+      this.prepareWrite(
+        `INSERT INTO device_push_subscriptions
+           (device_id, platform, push_token, privacy_mode, filter_json, app_version, relay_url, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(device_id, push_token) DO UPDATE SET
+           platform = excluded.platform,
+           privacy_mode = excluded.privacy_mode,
+           filter_json = excluded.filter_json,
+           app_version = excluded.app_version,
+           relay_url = excluded.relay_url,
+           updated_at = excluded.updated_at`,
+      ).run(
+        input.deviceId,
+        input.platform,
+        input.pushToken,
+        input.privacyMode,
+        JSON.stringify(input.filter),
+        input.appVersion ?? null,
+        input.relayUrl ?? null,
+        input.updatedAt,
+      );
+    })();
     return {
       deviceId: input.deviceId,
       platform: input.platform,
@@ -3593,16 +3743,92 @@ export class MainDb {
     return info.changes;
   }
 
+  deletePushSubscriptionsForDeviceOrToken(
+    deviceId: string,
+    pushToken?: string,
+    nowMs: number = Date.now(),
+  ): number {
+    if (pushToken !== undefined && pushToken.length > 0) {
+      return this.writer.transaction(() => {
+        // Record this pairing's ownership claim on pushToken unless a newer active pairing already
+        // claimed it, so delayed RegisterPushSubscription frames from older pairings cannot
+        // resurrect notifications after this device explicitly unregistered pushToken.
+        const newerActive = this.prepareWrite(
+          `SELECT 1
+           FROM (
+             SELECT device_id AS other_device_id FROM device_push_subscriptions WHERE push_token = ?
+             UNION
+             SELECT owner_device_id AS other_device_id FROM push_token_claims WHERE push_token = ?
+           ) owners
+           JOIN device_tokens other_d ON other_d.id = owners.other_device_id
+           JOIN device_tokens cur_d ON cur_d.id = ?
+           WHERE owners.other_device_id <> ?
+             AND other_d.revoked_at IS NULL
+             AND (other_d.expires_at IS NULL OR other_d.expires_at > ?)
+             AND (
+               other_d.created_at > cur_d.created_at
+               OR (other_d.created_at = cur_d.created_at AND other_d.rowid > cur_d.rowid)
+             )
+           LIMIT 1`,
+        ).get(pushToken, pushToken, deviceId, deviceId, nowMs);
+        if (newerActive === undefined) {
+          this.prepareWrite(
+            `INSERT INTO push_token_claims (push_token, owner_device_id, updated_at)
+             VALUES (?, ?, ?)
+             ON CONFLICT(push_token) DO UPDATE SET
+               owner_device_id = excluded.owner_device_id,
+               updated_at = excluded.updated_at`,
+          ).run(pushToken, deviceId, nowMs);
+        }
+        // Only delete rows matching the specified pushToken for this deviceId or OLDER pairings,
+        // preserving both newer re-paired deviceIds AND any rotated newer token on this deviceId.
+        return this.prepareWrite(
+          `DELETE FROM device_push_subscriptions
+           WHERE push_token = ?
+             AND (
+               device_id = ?
+               OR device_id IN (
+                 SELECT old_d.id
+                 FROM device_tokens old_d
+                 JOIN device_tokens cur_d ON cur_d.id = ?
+                 WHERE old_d.created_at < cur_d.created_at
+                    OR (old_d.created_at = cur_d.created_at AND old_d.rowid < cur_d.rowid)
+               )
+             )`,
+        ).run(pushToken, deviceId, deviceId).changes;
+      })();
+    }
+    return this.deletePushSubscription(deviceId);
+  }
+
   listPushSubscriptionsForDevice(deviceId: string): PushSubscriptionRecord[] {
-    const rows = this.prepareWrite(
+    const rows = this.prepareRead(
       `SELECT * FROM device_push_subscriptions WHERE device_id = ? ORDER BY updated_at DESC`,
     ).all(deviceId) as RawPushSubscriptionRow[];
     return rows.map(mapPushSubscriptionRow);
   }
 
+  /** Primary-key point lookup for a single active push subscription (joined with non-revoked/non-expired device). */
+  getActivePushSubscription(
+    deviceId: string,
+    pushToken: string,
+    nowMs: number = Date.now(),
+  ): ActivePushSubscriptionRecord | null {
+    const row = this.prepareRead(
+      `SELECT s.*, d.route_hint_key_hex
+       FROM device_push_subscriptions s
+       INNER JOIN device_tokens d ON d.id = s.device_id
+       WHERE s.device_id = ?
+         AND s.push_token = ?
+         AND d.revoked_at IS NULL
+         AND (d.expires_at IS NULL OR ? < d.expires_at)`,
+    ).get(deviceId, pushToken, nowMs) as RawActivePushSubscriptionRow | undefined;
+    return row ? mapActivePushSubscriptionRow(row) : null;
+  }
+
   /** Returns active push subscriptions joined with non-revoked, non-expired devices. */
   listActivePushSubscriptions(nowMs: number = Date.now()): ActivePushSubscriptionRecord[] {
-    const rows = this.prepareWrite(
+    const rows = this.prepareRead(
       `SELECT s.*, d.route_hint_key_hex
        FROM device_push_subscriptions s
        INNER JOIN device_tokens d ON d.id = s.device_id
@@ -3614,7 +3840,7 @@ export class MainDb {
   }
 
   getCompanionSettings(): CompanionSettingsRecord {
-    const row = this.prepareWrite(`SELECT * FROM companion_settings WHERE id = 1`).get() as
+    const row = this.prepareRead(`SELECT * FROM companion_settings WHERE id = 1`).get() as
       | RawCompanionSettingsRow
       | undefined;
     return row ? mapCompanionSettingsRow(row) : DEFAULT_COMPANION_SETTINGS;
@@ -3927,28 +4153,39 @@ export class MainDb {
   }
 
   readConflictsMap(projectId?: string): Record<string, ThreadConflictInfo[]> {
+    // ConflictsUpdated replaces the entire conflict list for a thread, so scanning newest-first
+    // lets us skip JSON.parse for every superseded historical event on already-seen threads.
     const rows = (
       projectId !== undefined
         ? this.prepareRead(
-            `SELECT payload_json FROM event_log
+            `SELECT aggregate_id, payload_json FROM event_log
              WHERE project_id = ? AND event_type = 'ConflictsUpdated'
-             ORDER BY seq ASC`,
+             ORDER BY seq DESC`,
           ).all(projectId)
         : this.prepareRead(
-            `SELECT payload_json FROM event_log
+            `SELECT aggregate_id, payload_json FROM event_log
              WHERE event_type = 'ConflictsUpdated'
-             ORDER BY seq ASC`,
+             ORDER BY seq DESC`,
           ).all()
-    ) as Array<{ payload_json: string }>;
+    ) as Array<{ aggregate_id: string; payload_json: string }>;
 
     const map: Record<string, ThreadConflictInfo[]> = {};
+    const seenAggregates = new Set<string>();
     for (const row of rows) {
+      if (row.aggregate_id && seenAggregates.has(row.aggregate_id)) {
+        continue;
+      }
       const parsed = parseJsonRecord(row.payload_json) as {
         threadId?: string;
         conflicts?: ThreadConflictInfo[];
       } | null;
       if (parsed && typeof parsed.threadId === "string" && Array.isArray(parsed.conflicts)) {
-        map[parsed.threadId] = parsed.conflicts;
+        if (row.aggregate_id) {
+          seenAggregates.add(row.aggregate_id);
+        }
+        if (!(parsed.threadId in map)) {
+          map[parsed.threadId] = parsed.conflicts;
+        }
       }
     }
     return map;

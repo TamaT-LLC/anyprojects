@@ -19,6 +19,9 @@ export const WS_CLOSE_REMOTE_AUTH_REQUIRED = 4401;
 /** WS close code: the device token backing this connection was revoked. */
 export const WS_CLOSE_REMOTE_REVOKED = 4403;
 
+/** WS close code (local-only mobile wrapper): biometric unlock cancelled or unavailable. */
+export const WS_CLOSE_BIOMETRIC_LOCKED = 4404;
+
 export const PAIRING_TOKEN_QUERY_PARAM = "token";
 
 export type RemoteAuthState = "ok" | "remoteAuthRequired" | "remoteRevoked";

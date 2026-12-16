@@ -42,6 +42,8 @@ const INFO_C2S = Buffer.from("ap-e2ee-v1:c2s", "utf8");
 const INFO_S2C = Buffer.from("ap-e2ee-v1:s2c", "utf8");
 const INFO_ROUTE_HINT = Buffer.from("ap-e2ee-v1:route-hint", "utf8");
 const ROUTE_HINT_AAD = Buffer.from("ap-e2ee-v1:route-hint", "utf8");
+const E2EE_BOX_AAD_BUF = Buffer.from(E2EE_BOX_AAD, "utf8");
+const E2EE_PROTOCOL_ID_BUF = Buffer.from(E2EE_PROTOCOL_ID, "utf8");
 
 export type E2eeCryptoErrorCode =
   | "INVALID_KEY"
@@ -92,6 +94,8 @@ export interface EphemeralEcdhKeyPair {
   readonly publicKeyRaw: Buffer;
   readonly publicKeyBase64Url: string;
   computeSharedSecret(peerPublicKey: Uint8Array | string): Buffer;
+  /** Computes ECDH shared secret from an already curve-validated 65-byte uncompressed P-256 point. */
+  computeSharedSecretFromRaw?(validatedPeerPublicKeyRaw: Uint8Array): Buffer;
 }
 
 export interface HandshakeTranscriptInput {
@@ -149,28 +153,38 @@ export interface EncryptedRouteHintEnvelope {
 
 const pendingIdentityLoads = new Map<string, Promise<HostIdentity>>();
 
-function decodeBase64Url(encoded: string, label: string): Buffer {
+function asBufferView(value: Uint8Array): Buffer {
+  return Buffer.isBuffer(value)
+    ? value
+    : Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+}
+
+export function decodeBase64UrlStrict(encoded: string, label: string): Buffer {
   if (!BASE64URL_RE.test(encoded)) {
     throw new E2eeCryptoError("INVALID_INPUT", `${label} must be valid base64url`);
   }
   return Buffer.from(encoded, "base64url");
 }
 
-function resolveBytes(value: Uint8Array | string, label: string): Buffer {
-  if (typeof value === "string") {
-    return decodeBase64Url(value, label);
-  }
-  return Buffer.from(value);
+function decodeBase64Url(encoded: string, label: string): Buffer {
+  return decodeBase64UrlStrict(encoded, label);
 }
 
-function resolveUtf8OrBytes(value: Uint8Array | string): Buffer {
+function resolveBytesView(value: Uint8Array | string, label: string): Buffer {
   if (typeof value === "string") {
-    return Buffer.from(value, "utf8");
+    return decodeBase64UrlStrict(value, label);
   }
-  return Buffer.from(value);
+  return asBufferView(value);
 }
 
-function assertAes256Key(key: Uint8Array): Buffer {
+function resolveAadView(value: Uint8Array | string): Buffer {
+  if (typeof value === "string") {
+    return value === E2EE_BOX_AAD ? E2EE_BOX_AAD_BUF : Buffer.from(value, "utf8");
+  }
+  return asBufferView(value);
+}
+
+function assertAes256KeyCopy(key: Uint8Array): Buffer {
   if (key.byteLength !== AES_256_KEY_BYTES) {
     throw new E2eeCryptoError(
       "INVALID_KEY",
@@ -178,6 +192,16 @@ function assertAes256Key(key: Uint8Array): Buffer {
     );
   }
   return Buffer.from(key);
+}
+
+function assertAes256KeyView(key: Uint8Array): Buffer {
+  if (key.byteLength !== AES_256_KEY_BYTES) {
+    throw new E2eeCryptoError(
+      "INVALID_KEY",
+      `AES-256 key must be ${AES_256_KEY_BYTES} bytes, got ${key.byteLength}`,
+    );
+  }
+  return asBufferView(key);
 }
 
 function toSeqBigInt(seq: number | bigint): bigint {
@@ -398,16 +422,19 @@ export async function loadOrCreateHostIdentity(
  * into the 65-byte uncompressed point required by `node:crypto` ECDH.
  */
 export function normalizeP256PublicKeyRaw(publicKey: Uint8Array | string): Buffer {
-  const bytes = resolveBytes(publicKey, "peerPublicKey");
+  const bytes = resolveBytesView(publicKey, "peerPublicKey");
   let raw: Buffer;
+  let spki: Buffer;
   if (bytes.length === P256_RAW_PUBKEY_BYTES && bytes[0] === 0x04) {
     raw = bytes;
+    spki = Buffer.concat([P256_SPKI_PREFIX, raw], P256_SPKI_PUBKEY_BYTES);
   } else if (
     bytes.length === P256_SPKI_PUBKEY_BYTES &&
     bytes.subarray(0, P256_SPKI_PREFIX.length).equals(P256_SPKI_PREFIX) &&
     bytes[P256_SPKI_PREFIX.length] === 0x04
   ) {
     raw = bytes.subarray(P256_SPKI_PREFIX.length);
+    spki = bytes;
   } else {
     throw new E2eeCryptoError(
       "INVALID_KEY",
@@ -417,12 +444,11 @@ export function normalizeP256PublicKeyRaw(publicKey: Uint8Array | string): Buffe
 
   // Validate that the point lies on P-256 to reject invalid-curve inputs.
   try {
-    const spki = Buffer.concat([P256_SPKI_PREFIX, raw]);
     createPublicKey({ key: spki, format: "der", type: "spki" });
   } catch {
     throw new E2eeCryptoError("INVALID_KEY", "Public key is not a valid P-256 curve point");
   }
-  return raw;
+  return Buffer.from(raw);
 }
 
 /** Generates a fresh ephemeral P-256 ECDH keypair. */
@@ -437,6 +463,9 @@ export function generateEphemeralEcdhKeyPair(): EphemeralEcdhKeyPair {
       const peerRaw = normalizeP256PublicKeyRaw(peerPublicKey);
       return Buffer.from(ecdh.computeSecret(peerRaw));
     },
+    computeSharedSecretFromRaw(validatedPeerPublicKeyRaw: Uint8Array): Buffer {
+      return Buffer.from(ecdh.computeSecret(asBufferView(validatedPeerPublicKeyRaw)));
+    },
   };
 }
 
@@ -446,12 +475,16 @@ export function generateEphemeralEcdhKeyPair(): EphemeralEcdhKeyPair {
  * where each length is a 4-byte big-endian unsigned integer.
  */
 export function encodeHandshakeTranscript(input: HandshakeTranscriptInput): Buffer {
+  const protocolBuf =
+    input.protocol === undefined || input.protocol === E2EE_PROTOCOL_ID
+      ? E2EE_PROTOCOL_ID_BUF
+      : Buffer.from(input.protocol, "utf8");
   const parts: readonly Buffer[] = [
-    Buffer.from(input.protocol ?? E2EE_PROTOCOL_ID, "utf8"),
-    resolveBytes(input.clientNonce, "clientNonce"),
-    resolveBytes(input.serverNonce, "serverNonce"),
-    resolveBytes(input.clientEphPubKey, "clientEphPubKey"),
-    resolveBytes(input.serverEphPubKey, "serverEphPubKey"),
+    protocolBuf,
+    resolveBytesView(input.clientNonce, "clientNonce"),
+    resolveBytesView(input.serverNonce, "serverNonce"),
+    resolveBytesView(input.clientEphPubKey, "clientEphPubKey"),
+    resolveBytesView(input.serverEphPubKey, "serverEphPubKey"),
   ];
   let totalLength = 0;
   for (const part of parts) {
@@ -468,11 +501,11 @@ export function encodeHandshakeTranscript(input: HandshakeTranscriptInput): Buff
   return out;
 }
 
-function importHostPrivateKey(privateKeyPkcs8: KeyObject | Uint8Array | string): KeyObject {
+export function importHostPrivateKey(privateKeyPkcs8: KeyObject | Uint8Array | string): KeyObject {
   if (typeof privateKeyPkcs8 === "object" && "type" in privateKeyPkcs8) {
     return privateKeyPkcs8;
   }
-  const der = resolveBytes(privateKeyPkcs8, "hostPrivateKey");
+  const der = resolveBytesView(privateKeyPkcs8, "hostPrivateKey");
   try {
     return createPrivateKey({ key: der, format: "der", type: "pkcs8" });
   } catch {
@@ -480,11 +513,11 @@ function importHostPrivateKey(privateKeyPkcs8: KeyObject | Uint8Array | string):
   }
 }
 
-function importHostPublicKey(publicKeySpki: KeyObject | Uint8Array | string): KeyObject {
+export function importHostPublicKey(publicKeySpki: KeyObject | Uint8Array | string): KeyObject {
   if (typeof publicKeySpki === "object" && "type" in publicKeySpki) {
     return publicKeySpki;
   }
-  const der = resolveBytes(publicKeySpki, "hostPublicKey");
+  const der = resolveBytesView(publicKeySpki, "hostPublicKey");
   try {
     return createPublicKey({ key: der, format: "der", type: "spki" });
   } catch {
@@ -494,7 +527,7 @@ function importHostPublicKey(publicKeySpki: KeyObject | Uint8Array | string): Ke
 
 function resolveTranscriptBuffer(transcript: Uint8Array | HandshakeTranscriptInput): Buffer {
   return transcript instanceof Uint8Array
-    ? Buffer.from(transcript)
+    ? asBufferView(transcript)
     : encodeHandshakeTranscript(transcript);
 }
 
@@ -528,7 +561,7 @@ export function verifyTranscript(
 ): boolean {
   try {
     const key = importHostPublicKey(publicKeySpki);
-    const sig = resolveBytes(signature, "signature");
+    const sig = resolveBytesView(signature, "signature");
     if (sig.length !== P256_ECDSA_RAW_SIG_BYTES) {
       return false;
     }
@@ -573,13 +606,7 @@ export function generateRouteHintKeyHex(): string {
   return randomBytes(AES_256_KEY_BYTES).toString("hex");
 }
 
-/**
- * Constructs a deterministic 12-byte AES-GCM IV from a 4-byte prefix (default zero) and
- * an unsigned 64-bit big-endian sequence counter.
- */
-export function buildSequenceIv(seq: number | bigint, ivPrefix?: Uint8Array): Buffer {
-  const seqBig = toSeqBigInt(seq);
-  const iv = Buffer.alloc(GCM_IV_BYTES);
+function writeSequenceIvInto(iv: Buffer, seqBig: bigint, ivPrefix?: Uint8Array): Buffer {
   if (ivPrefix !== undefined) {
     if (ivPrefix.byteLength !== GCM_IV_PREFIX_BYTES) {
       throw new E2eeCryptoError(
@@ -587,57 +614,79 @@ export function buildSequenceIv(seq: number | bigint, ivPrefix?: Uint8Array): Bu
         `ivPrefix must be ${GCM_IV_PREFIX_BYTES} bytes, got ${ivPrefix.byteLength}`,
       );
     }
-    Buffer.from(ivPrefix).copy(iv, 0);
+    iv.set(ivPrefix, 0);
+  } else {
+    iv.writeUInt32BE(0, 0);
   }
   iv.writeBigUInt64BE(seqBig, GCM_IV_PREFIX_BYTES);
   return iv;
 }
 
-/** Encrypts a frame payload using AES-256-GCM with a monotonic 64-bit sequence IV and optional AAD. */
-export function sealBox(input: SealBoxInput): SealedBox {
-  const key = assertAes256Key(input.key);
-  const seqBig = toSeqBigInt(input.seq);
-  const iv = buildSequenceIv(seqBig, input.ivPrefix);
-  const plaintext = resolveUtf8OrBytes(input.plaintext);
+/**
+ * Constructs a deterministic 12-byte AES-GCM IV from a 4-byte prefix (default zero) and
+ * an unsigned 64-bit big-endian sequence counter.
+ */
+export function buildSequenceIv(seq: number | bigint, ivPrefix?: Uint8Array): Buffer {
+  const seqBig = toSeqBigInt(seq);
+  return writeSequenceIvInto(Buffer.allocUnsafe(GCM_IV_BYTES), seqBig, ivPrefix);
+}
+
+function sealWithValidatedKey(
+  key: Buffer,
+  seqBig: bigint,
+  plaintext: Uint8Array | string,
+  iv: Buffer,
+  aad?: Uint8Array | string,
+): SealedBox {
   const cipher = createCipheriv("aes-256-gcm", key, iv);
-  if (input.aad !== undefined) {
-    const aad = resolveUtf8OrBytes(input.aad);
-    if (aad.length > 0) {
-      cipher.setAAD(aad);
+  if (aad !== undefined) {
+    const aadBuf = resolveAadView(aad);
+    if (aadBuf.length > 0) {
+      cipher.setAAD(aadBuf);
     }
   }
-  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const enc1 =
+    typeof plaintext === "string"
+      ? cipher.update(plaintext, "utf8")
+      : cipher.update(asBufferView(plaintext));
+  const enc2 = cipher.final();
   const tag = cipher.getAuthTag();
+  const ctAndTag =
+    enc2.length === 0
+      ? Buffer.concat([enc1, tag], enc1.length + GCM_TAG_BYTES)
+      : Buffer.concat([enc1, enc2, tag], enc1.length + enc2.length + GCM_TAG_BYTES);
   return {
     seq: toSafeJsonSeq(seqBig),
     iv: iv.toString("base64url"),
-    ct: Buffer.concat([encrypted, tag]).toString("base64url"),
+    ct: ctAndTag.toString("base64url"),
   };
 }
 
-/**
- * Decrypts and authenticates an AES-256-GCM box, enforcing monotonic sequence replay protection,
- * IV binding to `seq`, and AAD integrity.
- */
-export function openBox(input: OpenBoxInput): OpenedBox {
-  const key = assertAes256Key(input.key);
-  const seqBig = toSeqBigInt(input.box.seq);
-  const minSeqBig = toSeqBigInt(input.expectedMinSeq);
+function openWithValidatedKey(
+  key: Buffer,
+  box: SealedBox,
+  minSeqBig: bigint,
+  requireExactSeq: boolean,
+  expectedIv: Buffer,
+  ivPrefix?: Uint8Array,
+  aad?: Uint8Array | string,
+): OpenedBox {
+  const seqBig = toSeqBigInt(box.seq);
 
-  if (seqBig < minSeqBig || (input.requireExactSeq === true && seqBig !== minSeqBig)) {
+  if (seqBig < minSeqBig || (requireExactSeq && seqBig !== minSeqBig)) {
     throw new E2eeCryptoError(
       "REPLAY_DETECTED",
-      `Box sequence ${seqBig} rejected (expected ${input.requireExactSeq ? "exactly" : ">="} ${minSeqBig})`,
+      `Box sequence ${seqBig} rejected (expected ${requireExactSeq ? "exactly" : ">="} ${minSeqBig})`,
     );
   }
 
-  const expectedIv = buildSequenceIv(seqBig, input.ivPrefix);
-  const actualIv = decodeBase64Url(input.box.iv, "box.iv");
+  writeSequenceIvInto(expectedIv, seqBig, ivPrefix);
+  const actualIv = decodeBase64UrlStrict(box.iv, "box.iv");
   if (actualIv.length !== GCM_IV_BYTES || !timingSafeEqual(actualIv, expectedIv)) {
     throw new E2eeCryptoError("IV_MISMATCH", "Box IV does not match expected sequence IV");
   }
 
-  const ctAndTag = decodeBase64Url(input.box.ct, "box.ct");
+  const ctAndTag = decodeBase64UrlStrict(box.ct, "box.ct");
   if (ctAndTag.length < GCM_TAG_BYTES) {
     throw new E2eeCryptoError("DECRYPTION_FAILED", "Box ciphertext too short to contain GCM tag");
   }
@@ -645,16 +694,19 @@ export function openBox(input: OpenBoxInput): OpenedBox {
   const tag = ctAndTag.subarray(ctAndTag.length - GCM_TAG_BYTES);
 
   const decipher = createDecipheriv("aes-256-gcm", key, expectedIv);
-  if (input.aad !== undefined) {
-    const aad = resolveUtf8OrBytes(input.aad);
-    if (aad.length > 0) {
-      decipher.setAAD(aad);
+  if (aad !== undefined) {
+    const aadBuf = resolveAadView(aad);
+    if (aadBuf.length > 0) {
+      decipher.setAAD(aadBuf);
     }
   }
   decipher.setAuthTag(tag);
 
   try {
-    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    const dec1 = decipher.update(ciphertext);
+    const dec2 = decipher.final();
+    const plaintext =
+      dec2.length === 0 ? dec1 : Buffer.concat([dec1, dec2], dec1.length + dec2.length);
     return {
       plaintext,
       seq: seqBig,
@@ -665,11 +717,39 @@ export function openBox(input: OpenBoxInput): OpenedBox {
   }
 }
 
+/** Encrypts a frame payload using AES-256-GCM with a monotonic 64-bit sequence IV and optional AAD. */
+export function sealBox(input: SealBoxInput): SealedBox {
+  const key = assertAes256KeyView(input.key);
+  const seqBig = toSeqBigInt(input.seq);
+  const iv = writeSequenceIvInto(Buffer.allocUnsafe(GCM_IV_BYTES), seqBig, input.ivPrefix);
+  return sealWithValidatedKey(key, seqBig, input.plaintext, iv, input.aad);
+}
+
+/**
+ * Decrypts and authenticates an AES-256-GCM box, enforcing monotonic sequence replay protection,
+ * IV binding to `seq`, and AAD integrity.
+ */
+export function openBox(input: OpenBoxInput): OpenedBox {
+  const key = assertAes256KeyView(input.key);
+  const minSeqBig = toSeqBigInt(input.expectedMinSeq);
+  return openWithValidatedKey(
+    key,
+    input.box,
+    minSeqBig,
+    input.requireExactSeq === true,
+    Buffer.allocUnsafe(GCM_IV_BYTES),
+    input.ivPrefix,
+    input.aad,
+  );
+}
+
 /** Stateful bidirectional box cipher tracking independent send and receive sequence counters. */
 export class E2eeBoxChannel {
   private readonly sendKey: Buffer;
   private readonly recvKey: Buffer;
   private readonly requireExactSeq: boolean;
+  private readonly sendIvScratch = Buffer.allocUnsafe(GCM_IV_BYTES);
+  private readonly recvIvScratch = Buffer.allocUnsafe(GCM_IV_BYTES);
   private nextSendSeq = 0n;
   private expectedRecvSeq = 0n;
 
@@ -678,31 +758,29 @@ export class E2eeBoxChannel {
     readonly recvKey: Uint8Array;
     readonly requireExactSeq?: boolean;
   }) {
-    this.sendKey = assertAes256Key(options.sendKey);
-    this.recvKey = assertAes256Key(options.recvKey);
+    this.sendKey = assertAes256KeyCopy(options.sendKey);
+    this.recvKey = assertAes256KeyCopy(options.recvKey);
     this.requireExactSeq = options.requireExactSeq ?? false;
   }
 
   seal(plaintext: Uint8Array | string, aad?: Uint8Array | string): SealedBox {
     const seq = this.nextSendSeq;
-    const box = sealBox({
-      key: this.sendKey,
-      seq,
-      plaintext,
-      ...(aad !== undefined ? { aad } : {}),
-    });
+    const iv = writeSequenceIvInto(this.sendIvScratch, seq);
+    const box = sealWithValidatedKey(this.sendKey, seq, plaintext, iv, aad);
     this.nextSendSeq = seq + 1n;
     return box;
   }
 
   open(box: SealedBox, aad?: Uint8Array | string): Buffer {
-    const opened = openBox({
-      key: this.recvKey,
+    const opened = openWithValidatedKey(
+      this.recvKey,
       box,
-      expectedMinSeq: this.expectedRecvSeq,
-      requireExactSeq: this.requireExactSeq,
-      ...(aad !== undefined ? { aad } : {}),
-    });
+      this.expectedRecvSeq,
+      this.requireExactSeq,
+      this.recvIvScratch,
+      undefined,
+      aad,
+    );
     this.expectedRecvSeq = opened.nextExpectedSeq;
     return opened.plaintext;
   }
@@ -730,15 +808,19 @@ export function sealRouteHint(
 ): EncryptedRouteHintEnvelope {
   const key = parseRouteHintKeyHex(routeHintKeyHex);
   const iv = randomBytes(GCM_IV_BYTES);
-  const plaintext = Buffer.from(JSON.stringify(routesPayload), "utf8");
   const cipher = createCipheriv("aes-256-gcm", key, iv);
   cipher.setAAD(ROUTE_HINT_AAD);
-  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const enc1 = cipher.update(JSON.stringify(routesPayload), "utf8");
+  const enc2 = cipher.final();
   const tag = cipher.getAuthTag();
+  const ctAndTag =
+    enc2.length === 0
+      ? Buffer.concat([enc1, tag], enc1.length + GCM_TAG_BYTES)
+      : Buffer.concat([enc1, enc2, tag], enc1.length + enc2.length + GCM_TAG_BYTES);
   return {
     v: 1,
     iv: iv.toString("base64url"),
-    ct: Buffer.concat([encrypted, tag]).toString("base64url"),
+    ct: ctAndTag.toString("base64url"),
   };
 }
 
@@ -754,7 +836,7 @@ export function openRouteHint<T = unknown>(
       `Unsupported route hint envelope version: ${String(envelope.v)}`,
     );
   }
-  const iv = decodeBase64Url(envelope.iv, "envelope.iv");
+  const iv = decodeBase64UrlStrict(envelope.iv, "envelope.iv");
   if (iv.length !== GCM_IV_BYTES) {
     throw new E2eeCryptoError(
       "INVALID_INPUT",
@@ -762,11 +844,11 @@ export function openRouteHint<T = unknown>(
     );
   }
 
-  const ctBytes = decodeBase64Url(envelope.ct, "envelope.ct");
+  const ctBytes = decodeBase64UrlStrict(envelope.ct, "envelope.ct");
   let ciphertext: Buffer;
   let tag: Buffer;
   if (envelope.tag !== undefined) {
-    tag = decodeBase64Url(envelope.tag, "envelope.tag");
+    tag = decodeBase64UrlStrict(envelope.tag, "envelope.tag");
     if (tag.length !== GCM_TAG_BYTES) {
       throw new E2eeCryptoError("DECRYPTION_FAILED", "Route hint tag must be 16 bytes");
     }
@@ -785,7 +867,11 @@ export function openRouteHint<T = unknown>(
 
   let jsonText: string;
   try {
-    jsonText = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+    const dec1 = decipher.update(ciphertext);
+    const dec2 = decipher.final();
+    jsonText = (
+      dec2.length === 0 ? dec1 : Buffer.concat([dec1, dec2], dec1.length + dec2.length)
+    ).toString("utf8");
   } catch {
     throw new E2eeCryptoError("DECRYPTION_FAILED", "Route hint authentication failed");
   }

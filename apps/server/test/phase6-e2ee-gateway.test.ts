@@ -1,11 +1,13 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   COMPANION_E2EE_PROTOCOL,
   type E2eeBoxFrame,
   type E2eeServerAuthOkPayload,
+  type E2eeServerAuthRejectedPayload,
   type E2eeServerHelloFrame,
   REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
   type ServerFrame,
@@ -1049,10 +1051,268 @@ describe("Phase 6 E2EE Gateway security, separation, and remote-auth ?client=mob
       });
       expect(e2eeGateway.getLanPort()).toBeNull();
       expect(e2eeGateway.getTunnelPort()).toBe(lanPort);
+
+      // Pre-auth oversized frame is terminated immediately at the TCP guard before ws buffers it
+      const oversizedClosedP = new Promise<number>((resolveClose) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${lanPort}/ws`);
+        ws.once("open", () => {
+          ws.send(Buffer.alloc(256 * 1024, 0x41));
+        });
+        ws.once("close", (code) => resolveClose(code));
+        ws.on("error", () => {});
+      });
+      expect(await oversizedClosedP).toBe(1006);
     } finally {
       await e2eeGateway.close();
       await wsGateway.close();
       mainDb.close();
+    }
+
+    // Pre-auth concurrent connection cap rejects excess unauthenticated upgrades with HTTP 503
+    const capDb = new MainDb(":memory:");
+    const capPairing = new DevicePairingService({ store: capDb });
+    const capGateway = new E2eeCompanionGateway({
+      hostIdentity,
+      getHostName: () => "Cap Mac",
+      getActiveRoutes: () => [],
+      devicePairing: capPairing,
+      attachClient: () => () => {},
+      lanHost: "127.0.0.1",
+      defaultLanPort: 0,
+      maxPreAuthConnections: 2,
+      rateLimitMaxAttempts: 50,
+    });
+    const openSockets: WebSocket[] = [];
+    try {
+      await capGateway.reconfigure({ lanEnabled: true });
+      const capPort = capGateway.getLanPort();
+      expect(capPort).toBeTypeOf("number");
+      for (let i = 0; i < 2; i += 1) {
+        const ws = new WebSocket(`ws://127.0.0.1:${capPort}/ws`);
+        await new Promise<void>((resolveOpen, rejectOpen) => {
+          ws.once("open", () => resolveOpen());
+          ws.once("error", rejectOpen);
+        });
+        openSockets.push(ws);
+      }
+      const rejectedStatus = await new Promise<number>((resolveStatus, rejectStatus) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${capPort}/ws`);
+        ws.once("unexpected-response", (_req, res) => resolveStatus(res.statusCode ?? 0));
+        ws.once("open", () => rejectStatus(new Error("Expected 503 for 3rd pre-auth socket")));
+        ws.on("error", () => {});
+      });
+      expect(rejectedStatus).toBe(503);
+
+      // Free slots and verify pre-auth byte guard STAYS active during close handshake:
+      // invalid hello -> server sends 4401 close -> client ignores close & floods 256 KiB -> instant destroy!
+      for (const ws of openSockets.splice(0)) {
+        ws.terminate();
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      const closeFloodMs = await new Promise<number>((resolveMs, rejectMs) => {
+        const startedAt = Date.now();
+        const sock = createConnection({ host: "127.0.0.1", port: capPort ?? 0 });
+        let upgraded = false;
+        let flooded = false;
+        const makeMaskedTextFrame = (payload: Buffer): Buffer => {
+          const mask = Buffer.from([0x12, 0x34, 0x56, 0x78]);
+          const hdr =
+            payload.length < 126
+              ? Buffer.from([0x81, 0x80 | payload.length, ...mask])
+              : Buffer.from([
+                  0x81,
+                  0x80 | 126,
+                  (payload.length >> 8) & 0xff,
+                  payload.length & 0xff,
+                  ...mask,
+                ]);
+          const masked = Buffer.alloc(payload.length);
+          for (let i = 0; i < payload.length; i += 1) {
+            masked[i] = (payload[i] ?? 0) ^ (mask[i & 3] ?? 0);
+          }
+          return Buffer.concat([hdr, masked]);
+        };
+        sock.once("connect", () => {
+          sock.write(
+            "GET /ws HTTP/1.1\r\n" +
+              "Host: 127.0.0.1\r\n" +
+              "Upgrade: websocket\r\n" +
+              "Connection: Upgrade\r\n" +
+              "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+              "Sec-WebSocket-Version: 13\r\n\r\n",
+          );
+        });
+        sock.on("data", (chunk) => {
+          if (!upgraded && chunk.toString("utf8").includes("101 Switching Protocols")) {
+            upgraded = true;
+            // Send invalid hello so server triggers failAndClose(4401)
+            sock.write(makeMaskedTextFrame(Buffer.from('{"t":"bad"}', "utf8")));
+            return;
+          }
+          if (upgraded && !flooded) {
+            flooded = true;
+            // Ignore server Close frame and immediately flood 256 KiB of raw bytes
+            sock.write(Buffer.alloc(256 * 1024, 0x42));
+          }
+        });
+        sock.once("close", () => resolveMs(Date.now() - startedAt));
+        sock.on("error", () => {});
+        setTimeout(() => {
+          sock.destroy();
+          rejectMs(new Error("Pre-auth close flood was not terminated promptly"));
+        }, 3_000).unref();
+      });
+      expect(closeFloodMs).toBeLessThan(800);
+
+      // Invalid e2ee.auth.pair ticket emits an authenticated encrypted e2ee.auth.rejected box before 4401
+      const badPairWs = new WebSocket(`ws://127.0.0.1:${capPort}/ws`);
+      await new Promise<void>((resolveOpen, rejectOpen) => {
+        badPairWs.once("open", () => resolveOpen());
+        badPairWs.once("error", rejectOpen);
+      });
+      const badQueue: unknown[] = [];
+      const badWaiters: Array<(msg: unknown) => void> = [];
+      badPairWs.on("message", (raw) => {
+        const parsedMsg: unknown = JSON.parse(
+          typeof raw === "string" ? raw : Buffer.from(raw as Buffer).toString("utf8"),
+        );
+        const w = badWaiters.shift();
+        if (w) w(parsedMsg);
+        else badQueue.push(parsedMsg);
+      });
+      const badNextMsg = () => {
+        const item = badQueue.shift();
+        if (item !== undefined) return Promise.resolve(item);
+        return new Promise<unknown>((resolveMsg) => badWaiters.push(resolveMsg));
+      };
+      const badClosePromise = new Promise<number>((resolveCode) => {
+        badPairWs.once("close", (code) => resolveCode(code));
+      });
+      const badEcdh = await globalThis.crypto.subtle.generateKey(
+        { name: "ECDH", namedCurve: "P-256" },
+        true,
+        ["deriveBits"],
+      );
+      const badClientEph = toB64Url(
+        new Uint8Array(await globalThis.crypto.subtle.exportKey("raw", badEcdh.publicKey)),
+      );
+      const badClientNonce = toB64Url(globalThis.crypto.getRandomValues(new Uint8Array(32)));
+      badPairWs.send(
+        JSON.stringify({
+          t: "e2ee.clientHello",
+          protocol: COMPANION_E2EE_PROTOCOL,
+          clientNonce: badClientNonce,
+          clientEphPubKey: badClientEph,
+        }),
+      );
+      const badHello = (await badNextMsg()) as E2eeServerHelloFrame;
+      const badTranscript = encodeHandshakeTranscript({
+        protocol: COMPANION_E2EE_PROTOCOL,
+        clientNonce: badClientNonce,
+        serverNonce: badHello.serverNonce,
+        clientEphPubKey: badClientEph,
+        serverEphPubKey: badHello.serverEphPubKey,
+      });
+      const badServerEph = await globalThis.crypto.subtle.importKey(
+        "raw",
+        fromB64Url(badHello.serverEphPubKey),
+        { name: "ECDH", namedCurve: "P-256" },
+        false,
+        [],
+      );
+      const badShared = await globalThis.crypto.subtle.deriveBits(
+        { name: "ECDH", public: badServerEph },
+        badEcdh.privateKey,
+        256,
+      );
+      const badSalt = await globalThis.crypto.subtle.digest("SHA-256", toAb(badTranscript));
+      const badBase = await globalThis.crypto.subtle.importKey("raw", badShared, "HKDF", false, [
+        "deriveBits",
+      ]);
+      const badC2s = await globalThis.crypto.subtle.importKey(
+        "raw",
+        await globalThis.crypto.subtle.deriveBits(
+          {
+            name: "HKDF",
+            hash: "SHA-256",
+            salt: badSalt,
+            info: new TextEncoder().encode("ap-e2ee-v1:c2s"),
+          },
+          badBase,
+          256,
+        ),
+        "AES-GCM",
+        false,
+        ["encrypt"],
+      );
+      const badS2c = await globalThis.crypto.subtle.importKey(
+        "raw",
+        await globalThis.crypto.subtle.deriveBits(
+          {
+            name: "HKDF",
+            hash: "SHA-256",
+            salt: badSalt,
+            info: new TextEncoder().encode("ap-e2ee-v1:s2c"),
+          },
+          badBase,
+          256,
+        ),
+        "AES-GCM",
+        false,
+        ["decrypt"],
+      );
+      const badDevicePair = await globalThis.crypto.subtle.generateKey(
+        { name: "ECDSA", namedCurve: "P-256" },
+        false,
+        ["sign"],
+      );
+      const badDevicePub = toB64Url(
+        new Uint8Array(await globalThis.crypto.subtle.exportKey("spki", badDevicePair.publicKey)),
+      );
+      const badIv = buildIv(0);
+      const badCt = new Uint8Array(
+        await globalThis.crypto.subtle.encrypt(
+          { name: "AES-GCM", iv: badIv, additionalData: new TextEncoder().encode(E2EE_BOX_AAD) },
+          badC2s,
+          new TextEncoder().encode(
+            JSON.stringify({
+              t: "e2ee.auth.pair",
+              ticketId: "tkt_missing",
+              ticketSecret: "sec_missing",
+              deviceName: "Bad Phone",
+              devicePubKey: badDevicePub,
+            }),
+          ),
+        ),
+      );
+      badPairWs.send(
+        JSON.stringify({ t: "e2ee.box", seq: 0, iv: toB64Url(badIv), ct: toB64Url(badCt) }),
+      );
+      const rejectBox = (await badNextMsg()) as E2eeBoxFrame;
+      expect(rejectBox.t).toBe("e2ee.box");
+      expect(rejectBox.seq).toBe(0);
+      const rejectPlaintext = await globalThis.crypto.subtle.decrypt(
+        {
+          name: "AES-GCM",
+          iv: fromB64Url(rejectBox.iv),
+          additionalData: new TextEncoder().encode(E2EE_BOX_AAD),
+        },
+        badS2c,
+        fromB64Url(rejectBox.ct),
+      );
+      const rejectPayload = JSON.parse(
+        new TextDecoder().decode(rejectPlaintext),
+      ) as E2eeServerAuthRejectedPayload;
+      expect(rejectPayload.t).toBe("e2ee.auth.rejected");
+      expect(rejectPayload.hostId).toBe(hostIdentity.hostId);
+      expect(rejectPayload.reason.length).toBeGreaterThan(0);
+      expect(await badClosePromise).toBe(4401);
+    } finally {
+      for (const ws of openSockets) {
+        ws.terminate();
+      }
+      await capGateway.close();
+      capDb.close();
     }
   });
 });

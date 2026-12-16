@@ -251,6 +251,12 @@ describe("TailscaleService.configureServe", () => {
     expect(enabled.portActive).toBe(true);
     expect(enabled.status.serveActive).toBe(true);
     expect(enabled.error).toBeUndefined();
+    expect(
+      await svc.isServeProxyingTo(COMPANION_TAILSCALE_HTTPS_PORT, ["http://127.0.0.1:43122"]),
+    ).toBe(true);
+    expect(
+      await svc.isServeProxyingTo(COMPANION_TAILSCALE_HTTPS_PORT, ["http://127.0.0.1:3000"]),
+    ).toBe(false);
 
     const disabled = await svc.configureServeForPort(false, 0, COMPANION_TAILSCALE_HTTPS_PORT);
     expect(disabled.portActive).toBe(false);
@@ -259,17 +265,15 @@ describe("TailscaleService.configureServe", () => {
     expect(calls.some((c) => argsKey(c.args) === "serve --https=443 off")).toBe(false);
     expect(await svc.isServePortActive(COMPANION_TAILSCALE_HTTPS_PORT)).toBe(false);
 
-    // If serve status --json rejects during 8443 probe (2nd call after getStatus), return structured error
+    // Single serve status --json probe parses both port 443 and port 8443 without duplicate spawns;
+    // if serve status --json rejects during configureServeForPort, return structured error.
     let probeCalls = 0;
     const svcWithRejectingProbe = new TailscaleService({
       runner: async (_bin, args) => {
         const key = argsKey(args);
         if (key === "serve status --json") {
           probeCalls += 1;
-          if (probeCalls >= 2) {
-            throw new Error("serve status RPC timeout");
-          }
-          return ok("{}");
+          throw new Error("serve status RPC timeout");
         }
         if (key === "status --json") {
           return ok(RUNNING_STATUS);
@@ -282,18 +286,18 @@ describe("TailscaleService.configureServe", () => {
       43_122,
       COMPANION_TAILSCALE_HTTPS_PORT,
     );
-    expect(probeCalls).toBe(2);
+    expect(probeCalls).toBe(1);
     expect(probeErr.portActive).toBe(false);
     expect(probeErr.error).toContain("serve status RPC timeout");
 
-    // Non-zero exit code on 2nd serve status --json probe also surfaces error
+    // Non-zero exit code on serve status --json probe also surfaces error in a single subprocess call
     let nzCalls = 0;
     const svcWithNonZeroProbe = new TailscaleService({
       runner: async (_bin, args) => {
         const key = argsKey(args);
         if (key === "serve status --json") {
           nzCalls += 1;
-          return nzCalls >= 2 ? fail("serve status exited non-zero") : ok("{}");
+          return fail("serve status exited non-zero");
         }
         if (key === "status --json") {
           return ok(RUNNING_STATUS);
@@ -306,7 +310,7 @@ describe("TailscaleService.configureServe", () => {
       43_122,
       COMPANION_TAILSCALE_HTTPS_PORT,
     );
-    expect(nzCalls).toBe(2);
+    expect(nzCalls).toBe(1);
     expect(nzErr.portActive).toBe(false);
     expect(nzErr.error).toContain("serve status exited non-zero");
 
@@ -327,5 +331,24 @@ describe("TailscaleService.configureServe", () => {
     expect(statusWith443Err.running).toBe(true);
     expect(statusWith443Err.serveActive).toBe(false);
     expect(statusWith443Err.error).toContain("tailscaled serve status unavailable");
+
+    // Empty or malformed JSON from `serve status --json` (exit 0) must NOT confirm port inactive
+    for (const badStdout of ["", "not-json"]) {
+      const badSvc = new TailscaleService({
+        runner: async (_bin, args) => {
+          const key = argsKey(args);
+          if (key === "status --json") return ok(RUNNING_STATUS);
+          if (key === "serve status --json") return ok(badStdout);
+          return fail("handler does not exist");
+        },
+      });
+      const res = await badSvc.configureServeForPort(false, 0, COMPANION_TAILSCALE_HTTPS_PORT);
+      expect(res.portStatusConfirmed).toBe(false);
+      expect(res.error).toBeTruthy();
+      const own = await badSvc.inspectServePortOwnership(COMPANION_TAILSCALE_HTTPS_PORT, [
+        "http://127.0.0.1:43122",
+      ]);
+      expect(own.ownership).toBe("unknown");
+    }
   });
 });

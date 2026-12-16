@@ -114,7 +114,26 @@ interface SessionHandle {
 interface ActiveMessageBuffer {
   readonly messageId: string;
   readonly role: "assistant" | "thought";
-  text: string;
+  readonly chunks: string[];
+  joinedText: string | null;
+}
+
+function getActiveMessageText(buf: ActiveMessageBuffer): string {
+  if (buf.joinedText !== null) {
+    return buf.joinedText;
+  }
+  const text =
+    buf.chunks.length === 0
+      ? ""
+      : buf.chunks.length === 1
+        ? (buf.chunks[0] ?? "")
+        : buf.chunks.join("");
+  if (buf.chunks.length > 1) {
+    buf.chunks.length = 1;
+    buf.chunks[0] = text;
+  }
+  buf.joinedText = text;
+  return text;
 }
 
 interface ActiveTurnContext {
@@ -528,6 +547,8 @@ export class SessionManager {
 
   private readonly sessions = new Map<string, SessionHandle>();
   private readonly activeTurns = new Map<string, ActiveTurnContext>();
+  private readonly conflictDetectionGen = new Map<string, number>();
+  private readonly inFlightConflictDetections = new Set<string>();
   private readonly pendingPermissions = new Map<string, PendingPermissionRoute>();
   private readonly pendingWorktrees = new Map<string, Promise<ThreadWorktreeInfo | null>>();
   private readonly pendingWorktreeRemovals = new Map<string, Promise<void>>();
@@ -1015,14 +1036,7 @@ export class SessionManager {
 
     let headRef = thread.latestCheckpointRef;
     if (!headRef && thread.role === "worker") {
-      const turns = this.mainDb.listTurnsForThread(threadId);
-      for (let i = turns.length - 1; i >= 0; i -= 1) {
-        const ref = turns[i]?.endCheckpointRef;
-        if (ref) {
-          headRef = ref;
-          break;
-        }
-      }
+      headRef = this.mainDb.getLatestEndCheckpointRefForThread(threadId);
     }
     const targetHeadRef = headRef ?? worktree?.branchName ?? "HEAD";
 
@@ -1840,13 +1854,17 @@ export class SessionManager {
     }
     await Promise.all(cancelPromises);
 
-    // Step 3: Final flush of journal.db and record InterruptTurn for any still-running turns
-    this.journalDb.flushNow();
+    // Step 3: Final flush of journal.db (best-effort so SQLite errors never abort InterruptTurn/closeAllSessions)
     const journalByTurn = new Map<string, Array<{ messageId: string; text: string }>>();
-    for (const row of this.journalDb.listAll()) {
-      const list = journalByTurn.get(row.turnId) ?? [];
-      list.push({ messageId: row.messageId, text: row.text });
-      journalByTurn.set(row.turnId, list);
+    try {
+      this.journalDb.flushNow();
+      for (const row of this.journalDb.listAll()) {
+        const list = journalByTurn.get(row.turnId) ?? [];
+        list.push({ messageId: row.messageId, text: row.text });
+        journalByTurn.set(row.turnId, list);
+      }
+    } catch {
+      // Fall back to in-memory activeMessage buffers below when journal.db is full or unavailable.
     }
 
     const inFlightTurnPromises = [...this.activeTurns.values()]
@@ -1862,7 +1880,7 @@ export class SessionManager {
       ) {
         inflight.push({
           messageId: turnCtx.activeMessage.messageId,
-          text: turnCtx.activeMessage.text,
+          text: getActiveMessageText(turnCtx.activeMessage),
         });
       }
 
@@ -2207,6 +2225,10 @@ export class SessionManager {
       }
     }
 
+    let conflictRefreshTargets: Map<
+      string,
+      { readonly projectId: string; readonly repoId: string }
+    > | null = null;
     for (const event of result.events) {
       if (event.eventType === "PermissionResolved") {
         const route = this.pendingPermissions.get(event.payload.permissionId);
@@ -2263,12 +2285,29 @@ export class SessionManager {
           const th = result.state.threads[tid];
           if (th?.role === "worker") {
             void this.tryPromoteQueuedWorkers(event.projectId);
+            const repoId = th.repoId ?? result.state.worktrees[tid]?.repoId ?? null;
+            if (st === "archived" && event.projectId && repoId) {
+              conflictRefreshTargets ??= new Map();
+              conflictRefreshTargets.set(`${event.projectId}\0${repoId}`, {
+                projectId: event.projectId,
+                repoId,
+              });
+            }
           }
         } else if (st === "idle" || st === "blocked" || st === "needs_input" || st === "reminded") {
           const th = result.state.threads[event.payload.threadId];
           if (th?.role === "worker") {
             void this.tryPromoteQueuedWorkers(event.projectId);
           }
+        }
+      } else if (event.eventType === "WorktreeRemoved") {
+        const repoId = event.payload.repoId;
+        if (event.projectId && repoId) {
+          conflictRefreshTargets ??= new Map();
+          conflictRefreshTargets.set(`${event.projectId}\0${repoId}`, {
+            projectId: event.projectId,
+            repoId,
+          });
         }
       } else if (event.eventType === "WorkerFinished") {
         this.markWorkerFinishCalled(event.payload.threadId, event.payload.turnId);
@@ -2291,6 +2330,34 @@ export class SessionManager {
         event.eventType === "RepositoryAttached"
       ) {
         void this.tryPromoteQueuedWorkers(event.projectId);
+      }
+    }
+
+    if (conflictRefreshTargets && !this.shuttingDown) {
+      for (const [genKey, { projectId, repoId }] of conflictRefreshTargets.entries()) {
+        const repo = result.state.repositories[repoId];
+        if (!repo || repo.projectId !== projectId) {
+          continue;
+        }
+        let hasStaleConflicts = this.inFlightConflictDetections.has(genKey);
+        if (!hasStaleConflicts) {
+          for (const tid of this.commandQueue.getThreadIdsForProject(projectId)) {
+            const th = result.state.threads[tid];
+            const threadRepoId = th?.repoId ?? result.state.worktrees[tid]?.repoId ?? null;
+            if (
+              th?.role === "worker" &&
+              threadRepoId === repoId &&
+              th.status !== "archived" &&
+              (result.state.conflicts[tid]?.length ?? 0) > 0
+            ) {
+              hasStaleConflicts = true;
+              break;
+            }
+          }
+        }
+        if (hasStaleConflicts) {
+          void this.detectAndPublishConflicts(projectId, repo);
+        }
       }
     }
   }
@@ -3706,7 +3773,7 @@ export class SessionManager {
                   ? [
                       {
                         messageId: turnCtx.activeMessage.messageId,
-                        text: turnCtx.activeMessage.text,
+                        text: getActiveMessageText(turnCtx.activeMessage),
                       },
                     ]
                   : [],
@@ -3761,7 +3828,7 @@ export class SessionManager {
             threadId,
             turnId,
             messageId: finalMsg.messageId,
-            text: finalMsg.text,
+            text: getActiveMessageText(finalMsg),
           },
         });
         this.journalDb.deleteMessage(finalMsg.messageId);
@@ -3812,8 +3879,16 @@ export class SessionManager {
         contextVersionInjected: composed.injectedContextVersion,
       });
 
-      // Run automatic cross-worktree conflict detection after each turn's end checkpoint
-      if (repo && endCheckpointRef && existsSync(repo.rootPath)) {
+      // Run automatic cross-worktree conflict detection only for writable branch-backed workers
+      if (
+        repo &&
+        endCheckpointRef &&
+        thread.role === "worker" &&
+        thread.readOnly !== true &&
+        worktree &&
+        worktree.branchName !== null &&
+        existsSync(repo.rootPath)
+      ) {
         await this.detectAndPublishConflicts(projectId, repo);
       }
 
@@ -3953,6 +4028,9 @@ export class SessionManager {
     try {
       const check = await this.gitWorktree.inspectAndRevertDirtyWorktree(cwd);
       if (check.dirty) {
+        const detail = check.reverted
+          ? `Coordinator left dirty changes in read-only worktree (${check.dirtyPaths.join(", ")}); changes were reverted via git reset --hard HEAD && git clean -fd.`
+          : `Coordinator left dirty changes in read-only worktree (${check.dirtyPaths.join(", ")}); automatic revert via git reset --hard HEAD && git clean -fd failed or left residual changes.`;
         await this.commandQueue.enqueue({
           source: "runtime",
           command: {
@@ -3962,8 +4040,8 @@ export class SessionManager {
             threadId,
             turnId,
             kind: "dirty_worktree",
-            detail: `Coordinator left dirty changes in read-only worktree (${check.dirtyPaths.join(", ")}); changes were reverted via git checkout -- . && git clean -fd.`,
-            revertedFiles: check.dirtyPaths,
+            detail,
+            revertedFiles: check.reverted ? check.dirtyPaths : [],
           },
         });
       }
@@ -4047,44 +4125,84 @@ export class SessionManager {
     projectId: string,
     repo: ProjectRepository,
   ): Promise<void> {
+    const genKey = `${projectId}\0${repo.id}`;
+    const gen = (this.conflictDetectionGen.get(genKey) ?? 0) + 1;
+    this.conflictDetectionGen.set(genKey, gen);
+    this.inFlightConflictDetections.add(genKey);
     try {
       const state = this.commandQueue.getState();
+      const eligibleThreadIds: string[] = [];
       const checkpoints: Array<{ readonly threadId: string; readonly checkpointRef: string }> = [];
       let baseCommit: string | null = null;
 
       for (const tid of this.commandQueue.getThreadIdsForProject(projectId)) {
         const th = state.threads[tid];
-        if (th?.role !== "worker" || th.repoId !== repo.id || th.status === "archived") {
+        if (th?.role !== "worker" || th.status === "archived") {
           continue;
         }
         const wt = state.worktrees[tid];
-        if (!wt || wt.repoId !== repo.id || wt.branchName === null) {
+        const threadRepoId = th.repoId ?? wt?.repoId ?? null;
+        if (threadRepoId !== repo.id) {
           continue;
         }
-        if (!baseCommit && wt.baseCommit) {
-          baseCommit = wt.baseCommit;
-        }
-        if (th.latestCheckpointRef) {
-          checkpoints.push({
-            threadId: th.id,
-            checkpointRef: th.latestCheckpointRef,
-          });
+        const hasWritableWorktree =
+          th.readOnly !== true &&
+          wt !== undefined &&
+          wt.repoId === repo.id &&
+          wt.branchName !== null;
+        if (hasWritableWorktree) {
+          eligibleThreadIds.push(th.id);
+          if (!baseCommit && wt.baseCommit) {
+            baseCommit = wt.baseCommit;
+          }
+          if (th.latestCheckpointRef) {
+            checkpoints.push({
+              threadId: th.id,
+              checkpointRef: th.latestCheckpointRef,
+            });
+          }
+        } else if ((state.conflicts[th.id]?.length ?? 0) > 0) {
+          eligibleThreadIds.push(th.id);
         }
       }
 
-      if (!baseCommit || checkpoints.length < 2) {
+      if (eligibleThreadIds.length === 0) {
         return;
       }
 
-      const result = await this.gitWorktree.detectAllWorktreeConflicts({
-        repoPath: repo.rootPath,
-        repoId: repo.id,
-        baseCommit,
-        checkpoints,
-      });
+      const conflictsByThread: Record<string, readonly ThreadConflictInfo[]> = {};
+      for (const tid of eligibleThreadIds) {
+        conflictsByThread[tid] = [];
+      }
+      if (checkpoints.length >= 2) {
+        if (!baseCommit || !existsSync(repo.rootPath)) {
+          // Repository is temporarily inaccessible (e.g. unmounted/moved): do not wipe existing
+          // conflict warnings when we cannot run `git merge-tree` against the remaining checkpoints.
+          return;
+        }
+        const result = await this.gitWorktree.detectAllWorktreeConflicts({
+          repoPath: repo.rootPath,
+          repoId: repo.id,
+          baseCommit,
+          checkpoints,
+        });
+        if (this.conflictDetectionGen.get(genKey) !== gen || this.shuttingDown) {
+          return;
+        }
+        for (const [tid, nextConflicts] of Object.entries(result.conflictsByThread)) {
+          conflictsByThread[tid] = nextConflicts;
+        }
+      }
 
-      for (const [tid, nextConflicts] of Object.entries(result.conflictsByThread)) {
-        const prevConflicts = state.conflicts[tid] ?? [];
+      for (const [tid, nextConflicts] of Object.entries(conflictsByThread)) {
+        if (this.conflictDetectionGen.get(genKey) !== gen || this.shuttingDown) {
+          return;
+        }
+        const latestState = this.commandQueue.getState();
+        if (latestState.threads[tid]?.status === "archived") {
+          continue;
+        }
+        const prevConflicts = latestState.conflicts[tid] ?? [];
         if (conflictsEqual(prevConflicts, nextConflicts)) {
           continue;
         }
@@ -4100,6 +4218,10 @@ export class SessionManager {
       }
     } catch {
       // Conflict detection is best-effort and must never fail a completed turn
+    } finally {
+      if (this.conflictDetectionGen.get(genKey) === gen) {
+        this.inFlightConflictDetections.delete(genKey);
+      }
     }
   }
 
@@ -4857,7 +4979,7 @@ export class SessionManager {
       const hasPriorSessionOrHistory =
         latestDbSession !== null ||
         explicitRehydrationReason === "fork" ||
-        this.mainDb.listMessagesForThread(threadId).length > 1;
+        this.mainDb.hasMultipleMessagesForThread(threadId);
       const rehydrationReason: RehydrationReason | null =
         explicitRehydrationReason ??
         (latestDbSession !== null
@@ -5069,11 +5191,7 @@ export class SessionManager {
       }
       if (!this.shuttingDown) {
         try {
-          this.mainDb.writer
-            .prepare(
-              `UPDATE engine_sessions SET status = 'crashed' WHERE id = ? AND status = 'active'`,
-            )
-            .run(dbRow.id);
+          this.mainDb.markEngineSessionCrashedIfActive(dbRow.id);
         } catch {
           // ignore if DB closed
         }
@@ -5120,7 +5238,7 @@ export class SessionManager {
               threadId,
               turnId,
               messageId: prev.messageId,
-              text: prev.text,
+              text: getActiveMessageText(prev),
             },
           });
           this.journalDb.deleteMessage(prev.messageId);
@@ -5140,21 +5258,22 @@ export class SessionManager {
               role,
             },
           });
-          turnCtx.activeMessage = { messageId, role, text: "" };
+          turnCtx.activeMessage = { messageId, role, chunks: [], joinedText: "" };
         }
 
         const active = turnCtx.activeMessage;
-        active.text += event.text;
+        active.chunks.push(event.text);
+        active.joinedText = null;
 
         // Ephemeral stream push (Invariants I2 & I4)
         this.wsGateway.appendStreamDelta(active.messageId, projectId, threadId, event.text);
 
-        // Journal 250-500ms throttled UPSERT
+        // Journal 250-500ms throttled UPSERT (joins chunks lazily on flush, not per token)
         this.journalDb.recordInflight({
           messageId: active.messageId,
           threadId,
           turnId,
-          text: active.text,
+          getText: () => getActiveMessageText(active),
         });
         break;
       }

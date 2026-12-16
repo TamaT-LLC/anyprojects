@@ -14,6 +14,7 @@ import {
 } from "../src/components/ChatTimeline.js";
 import {
   buildPullRequestDraftKey,
+  estimateDiffLineColumns,
   isPrDraftDirty,
   shouldClearPrDraftOnAck,
 } from "../src/components/DiffViewer.js";
@@ -656,5 +657,43 @@ describe("Astra UX polish regression guards", () => {
     );
     expect(getLiveSlashValidationError("/btw --unknown-flag test")).toMatch(/Unknown option/i);
     expect(getLiveSlashValidationError("/as 質問")).toBeNull();
+
+    // Virtualized diff horizontal width sizer accounts for tab-size: 2, CJK wide glyphs, and emojis
+    expect(
+      estimateDiffLineColumns({
+        kind: "add",
+        raw: "+\tabc",
+        code: "\tabc",
+        oldLineNumber: null,
+        newLineNumber: 1,
+      }),
+    ).toBe(5);
+    expect(
+      estimateDiffLineColumns({
+        kind: "add",
+        raw: "+a\tb",
+        code: "a\tb",
+        oldLineNumber: null,
+        newLineNumber: 2,
+      }),
+    ).toBe(3);
+    expect(
+      estimateDiffLineColumns({
+        kind: "context",
+        raw: " 日本語a",
+        code: "日本語a",
+        oldLineNumber: 1,
+        newLineNumber: 1,
+      }),
+    ).toBe(7);
+    expect(
+      estimateDiffLineColumns({
+        kind: "context",
+        raw: " 🚀a",
+        code: "🚀a",
+        oldLineNumber: 2,
+        newLineNumber: 2,
+      }),
+    ).toBe(3);
   });
 });

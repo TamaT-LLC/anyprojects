@@ -44,8 +44,13 @@ export interface CompanionTransportManagerOptions {
   readonly tunnelPort?: number;
   readonly onStatusUpdated?: (status: CompanionTransportStatus) => void;
   readonly onRoutesUpdated?: (routes: readonly CompanionRouteEndpoint[]) => void;
+  readonly tailscaleRetryBaseDelayMs?: number;
   readonly now?: () => number;
 }
+
+const LAN_ADDRESS_CACHE_TTL_MS = 3_000;
+const DEFAULT_TAILSCALE_RETRY_BASE_DELAY_MS = 5_000;
+const MAX_TAILSCALE_RETRY_DELAY_MS = 60_000;
 
 /** Resolves the first non-internal IPv4 address for LAN mDNS/QR route endpoints. */
 export function detectLocalLanIpv4Address(): string | null {
@@ -129,7 +134,8 @@ export class CompanionTransportManager {
   private readonly hostName: string;
   private readonly lanPort: number;
   private readonly tunnelPort: number;
-  private readonly getLanAddress: () => string | null;
+  private readonly customGetLanAddress: (() => string | null) | undefined;
+  private readonly tailscaleRetryBaseDelayMs: number;
   private readonly now: () => number;
   private readonly unsubscribeCloudflared: () => void;
   private readonly unsubscribeMdns: () => void;
@@ -141,6 +147,11 @@ export class CompanionTransportManager {
   private tunnelError: string | undefined;
   private tailscaleCompanionActive = false;
   private tailscaleCompanionPort: number | null = null;
+  private tailscaleRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private tailscaleRetryAttempts = 0;
+  private cachedLanAddress: { readonly value: string | null; readonly expiresAt: number } | null =
+    null;
+  private pendingCaffeinateSync: Promise<void> | null = null;
   private queue: Promise<unknown> = Promise.resolve();
   private closed = false;
 
@@ -154,7 +165,11 @@ export class CompanionTransportManager {
         "AnyProjects Mac");
     this.lanPort = options.lanPort ?? DEFAULT_E2EE_LAN_PORT;
     this.tunnelPort = options.tunnelPort ?? DEFAULT_E2EE_TUNNEL_PORT;
-    this.getLanAddress = options.getLanAddress ?? detectLocalLanIpv4Address;
+    this.customGetLanAddress = options.getLanAddress;
+    this.tailscaleRetryBaseDelayMs = Math.max(
+      10,
+      options.tailscaleRetryBaseDelayMs ?? DEFAULT_TAILSCALE_RETRY_BASE_DELAY_MS,
+    );
     this.now = options.now ?? Date.now;
     this.settings = options.mainDb.getCompanionSettings();
 
@@ -170,8 +185,44 @@ export class CompanionTransportManager {
     });
   }
 
+  private resolveLanAddress(): string | null {
+    if (this.customGetLanAddress) {
+      return this.customGetLanAddress();
+    }
+    const nowMs = this.now();
+    if (this.cachedLanAddress && nowMs < this.cachedLanAddress.expiresAt) {
+      return this.cachedLanAddress.value;
+    }
+    const value = detectLocalLanIpv4Address();
+    this.cachedLanAddress = { value, expiresAt: nowMs + LAN_ADDRESS_CACHE_TTL_MS };
+    return value;
+  }
+
   getHostName(): string {
     return this.hostName;
+  }
+
+  private collectExpectedTailscaleProxyUrls(
+    settings: CompanionSettingsRecord,
+    extraPort?: number | null,
+  ): string[] {
+    const urls: string[] = [];
+    const addPort = (port: number | null | undefined) => {
+      if (typeof port === "number" && port > 0) {
+        const url = `http://127.0.0.1:${port}`;
+        if (!urls.includes(url)) {
+          urls.push(url);
+        }
+      }
+    };
+    addPort(this.tailscaleCompanionPort);
+    addPort(extraPort);
+    addPort(this.options.e2eeGateway.getTunnelPort());
+    addPort(this.tunnelPort);
+    if (settings.cloudflaredMode.kind === "named") {
+      addPort(settings.cloudflaredMode.tunnelPort);
+    }
+    return urls;
   }
 
   initialize(): Promise<CompanionTransportStatus> {
@@ -179,16 +230,18 @@ export class CompanionTransportManager {
       if (this.closed) {
         throw new Error("Companion transport manager is closed");
       }
+      this.cachedLanAddress = null;
       this.settings = this.options.mainDb.getCompanionSettings();
+      const expectedTailscaleProxyUrls = this.collectExpectedTailscaleProxyUrls(this.settings);
       const staleServe8443 =
         !this.settings.tailscaleEnabled &&
+        expectedTailscaleProxyUrls.length > 0 &&
         (await this.options.tailscale
-          .isServePortActive?.(COMPANION_TAILSCALE_HTTPS_PORT)
+          .isServeProxyingTo?.(COMPANION_TAILSCALE_HTTPS_PORT, expectedTailscaleProxyUrls)
           .catch(() => false)) === true;
       await this.applySettings(this.settings, this.settings.tailscaleEnabled || staleServe8443);
-      this.lastRoutes = this.getActiveRoutes();
       this.lastCaffeinateActive = this.options.caffeinate.isActive();
-      return this.getStatus();
+      return this.emitChanges(true);
     });
   }
 
@@ -197,6 +250,7 @@ export class CompanionTransportManager {
       if (this.closed) {
         throw new Error("Companion transport manager is closed");
       }
+      this.cachedLanAddress = null;
       const prev = this.settings;
       const candidateEnabled = input.cloudflaredEnabled ?? prev.cloudflaredEnabled;
       const rawMode = input.cloudflaredMode ?? prev.cloudflaredMode;
@@ -217,14 +271,23 @@ export class CompanionTransportManager {
         input.tailscaleEnabled !== undefined ||
         (next.tailscaleEnabled && this.options.e2eeGateway.getTunnelPort() === null);
       await this.applySettings(next, shouldUpdateTailscale);
-      const status = this.getStatus();
-      this.emitChanges(true);
-      return status;
+      return this.emitChanges(true);
     });
   }
 
   syncCaffeinate(): Promise<void> {
-    return this.enqueue(async () => {
+    if (this.closed) {
+      return Promise.resolve();
+    }
+    if (this.pendingCaffeinateSync) {
+      return this.pendingCaffeinateSync;
+    }
+    const syncPromise = this.enqueue(async () => {
+      // Clear before reading active turns so coalescing only merges callers waiting
+      // prior to execution; any state change arriving mid-sync schedules a fresh trailing sync.
+      if (this.pendingCaffeinateSync === syncPromise) {
+        this.pendingCaffeinateSync = null;
+      }
       if (this.closed) {
         return;
       }
@@ -234,14 +297,20 @@ export class CompanionTransportManager {
         this.lastCaffeinateActive = active;
         this.options.onStatusUpdated?.(this.getStatus());
       }
+    }).finally(() => {
+      if (this.pendingCaffeinateSync === syncPromise) {
+        this.pendingCaffeinateSync = null;
+      }
     });
+    this.pendingCaffeinateSync = syncPromise;
+    return syncPromise;
   }
 
   getActiveRoutes(): readonly CompanionRouteEndpoint[] {
     const routes: CompanionRouteEndpoint[] = [];
     const lanPort = this.options.e2eeGateway.getLanPort();
     if (this.settings.lanEnabled && lanPort !== null) {
-      const lanAddr = this.getLanAddress();
+      const lanAddr = this.resolveLanAddress();
       if (lanAddr) {
         routes.push({
           kind: "lan",
@@ -308,6 +377,7 @@ export class CompanionTransportManager {
 
   async close(): Promise<void> {
     this.closed = true;
+    this.clearTailscaleRetry();
     this.unsubscribeCloudflared();
     this.unsubscribeMdns();
     this.options.mdns.cancelPendingRegistrationNow?.();
@@ -330,7 +400,7 @@ export class CompanionTransportManager {
     return next;
   }
 
-  private emitChanges(forceStatus = false): void {
+  private emitChanges(forceStatus = false): CompanionTransportStatus {
     const status = this.getStatus();
     const routesChanged = !routesEqual(this.lastRoutes, status.activeRoutes);
     if (routesChanged) {
@@ -340,6 +410,7 @@ export class CompanionTransportManager {
     if (forceStatus || routesChanged) {
       this.options.onStatusUpdated?.(status);
     }
+    return status;
   }
 
   private async syncCaffeinateInternal(): Promise<void> {
@@ -397,30 +468,7 @@ export class CompanionTransportManager {
     }
 
     const lanPort = this.options.e2eeGateway.getLanPort();
-    if (settings.lanEnabled && lanPort !== null) {
-      await this.options.mdns.start(lanPort, this.options.hostIdentity.hostId);
-    } else {
-      await this.options.mdns.stop();
-    }
-
-    if (this.closed) {
-      return;
-    }
-
     const tunnelPort = this.options.e2eeGateway.getTunnelPort();
-    if (settings.cloudflaredEnabled && tunnelPort !== null) {
-      await this.options.cloudflared.reconfigure({
-        enabled: true,
-        port: tunnelPort,
-        mode: settings.cloudflaredMode,
-      });
-    } else {
-      await this.options.cloudflared.stop();
-    }
-
-    if (this.closed) {
-      return;
-    }
 
     const mergeTailscaleResultStatus = (result: {
       readonly status: TailscaleStatus;
@@ -430,48 +478,90 @@ export class CompanionTransportManager {
         ? { ...result.status, error: result.error }
         : result.status;
 
-    if (settings.tailscaleEnabled) {
-      if (tunnelPort === null) {
-        if (this.tailscaleCompanionActive) {
-          const result = await this.options.tailscale.configureServeForPort(
-            false,
-            0,
-            COMPANION_TAILSCALE_HTTPS_PORT,
-          );
-          this.options.setCachedTailscaleStatus(mergeTailscaleResultStatus(result));
-          this.tailscaleCompanionActive = result.portActive || result.error !== undefined;
-        } else {
-          this.tailscaleCompanionActive = false;
-        }
-        this.tailscaleCompanionPort = null;
-      } else if (
-        forceTailscaleSync ||
-        !this.tailscaleCompanionActive ||
-        prevTunnelPort !== tunnelPort ||
-        this.tailscaleCompanionPort !== tunnelPort
+    const mdnsTask =
+      settings.lanEnabled && lanPort !== null
+        ? this.options.mdns.start(lanPort, this.options.hostIdentity.hostId)
+        : this.options.mdns.stop();
+
+    const cloudflaredTask =
+      settings.cloudflaredEnabled && tunnelPort !== null
+        ? this.options.cloudflared.reconfigure({
+            enabled: true,
+            port: tunnelPort,
+            mode: settings.cloudflaredMode,
+          })
+        : this.options.cloudflared.stop();
+
+    const disableTailscaleCompanionServe = async (): Promise<void> => {
+      const expectedUrls = this.collectExpectedTailscaleProxyUrls(settings, prevTunnelPort);
+      if (
+        expectedUrls.length > 0 &&
+        typeof this.options.tailscale.inspectServePortOwnership === "function"
       ) {
-        const result = await this.options.tailscale.configureServeForPort(
-          true,
-          tunnelPort,
-          COMPANION_TAILSCALE_HTTPS_PORT,
-        );
-        this.options.setCachedTailscaleStatus(mergeTailscaleResultStatus(result));
-        this.tailscaleCompanionActive = result.portActive && result.error === undefined;
-        this.tailscaleCompanionPort = this.tailscaleCompanionActive ? tunnelPort : null;
+        const probe = await this.options.tailscale
+          .inspectServePortOwnership(COMPANION_TAILSCALE_HTTPS_PORT, expectedUrls)
+          .catch(() => ({ ownership: "unknown" as const, status: undefined }));
+        if (probe.ownership === "unowned") {
+          // Port 8443 is already inactive or now serves another user service: never delete it.
+          if (probe.status) {
+            this.options.setCachedTailscaleStatus(probe.status);
+          }
+          this.tailscaleCompanionActive = false;
+          this.tailscaleCompanionPort = null;
+          return;
+        }
+        if (probe.ownership === "unknown") {
+          // Ownership could not be confirmed (e.g. Tailscale CLI/daemon error or unparseable status):
+          // do NOT blindly run `serve --https=8443 off`, which could stop an unrelated user service.
+          if (probe.status) {
+            this.options.setCachedTailscaleStatus(probe.status);
+          }
+          if (!this.tailscaleCompanionActive) {
+            this.tailscaleCompanionPort = null;
+          }
+          return;
+        }
       }
-    } else if (forceTailscaleSync || this.tailscaleCompanionActive) {
       const result = await this.options.tailscale.configureServeForPort(
         false,
         0,
         COMPANION_TAILSCALE_HTTPS_PORT,
       );
-      this.options.setCachedTailscaleStatus(mergeTailscaleResultStatus(result));
-      const disablePending = result.portActive || result.error !== undefined;
+      const confirmedInactive = result.portStatusConfirmed === true && !result.portActive;
+      this.options.setCachedTailscaleStatus(
+        confirmedInactive ? result.status : mergeTailscaleResultStatus(result),
+      );
+      const disablePending =
+        !confirmedInactive && (result.portActive || result.error !== undefined);
       this.tailscaleCompanionActive = disablePending;
       if (!disablePending) {
         this.tailscaleCompanionPort = null;
       }
-    }
+    };
+
+    const tailscaleTask = (async () => {
+      if (settings.tailscaleEnabled) {
+        if (tunnelPort === null) {
+          if (this.tailscaleCompanionActive) {
+            await disableTailscaleCompanionServe();
+          } else {
+            this.tailscaleCompanionActive = false;
+            this.tailscaleCompanionPort = null;
+          }
+        } else if (
+          forceTailscaleSync ||
+          !this.tailscaleCompanionActive ||
+          prevTunnelPort !== tunnelPort ||
+          this.tailscaleCompanionPort !== tunnelPort
+        ) {
+          await this.enableTailscaleCompanionServe(tunnelPort, settings, prevTunnelPort);
+        }
+      } else if (forceTailscaleSync || this.tailscaleCompanionActive) {
+        await disableTailscaleCompanionServe();
+      }
+    })();
+
+    await Promise.all([mdnsTask, cloudflaredTask, tailscaleTask]);
 
     if (this.closed) {
       return;
@@ -479,5 +569,120 @@ export class CompanionTransportManager {
 
     await this.syncCaffeinateInternal();
     this.lastCaffeinateActive = this.options.caffeinate.isActive();
+    this.scheduleTailscaleRetryIfNeeded();
+  }
+
+  private async enableTailscaleCompanionServe(
+    port: number,
+    settings: CompanionSettingsRecord,
+    prevPort?: number | null,
+  ): Promise<void> {
+    if (typeof this.options.tailscale.inspectServePortOwnership === "function") {
+      const expectedUrls = this.collectExpectedTailscaleProxyUrls(settings, prevPort);
+      const probe = await this.options.tailscale
+        .inspectServePortOwnership(COMPANION_TAILSCALE_HTTPS_PORT, expectedUrls)
+        .catch(() => ({
+          ownership: "unknown" as const,
+          portActive: undefined,
+          status: undefined,
+        }));
+      if (probe.ownership === "unowned" && probe.portActive === true) {
+        const error = `Tailscale HTTPS port ${COMPANION_TAILSCALE_HTTPS_PORT} is already used by another service. Free the port, then enable Tailscale Route again.`;
+        if (probe.status) {
+          this.options.setCachedTailscaleStatus({ ...probe.status, error });
+        }
+        this.tailscaleCompanionActive = false;
+        this.tailscaleCompanionPort = null;
+        return;
+      }
+      if (probe.ownership === "unknown") {
+        // Ownership cannot be confirmed (e.g., tailscaled not ready or CLI error):
+        // never overwrite port 8443 blindly; let retry backoff re-check once Tailscale is ready.
+        if (probe.status) {
+          this.options.setCachedTailscaleStatus(
+            probe.status.error !== undefined
+              ? probe.status
+              : {
+                  ...probe.status,
+                  error: `Unable to verify Tailscale Serve port ${COMPANION_TAILSCALE_HTTPS_PORT} ownership.`,
+                },
+          );
+        }
+        this.tailscaleCompanionActive = false;
+        this.tailscaleCompanionPort = null;
+        return;
+      }
+    }
+
+    const result = await this.options.tailscale.configureServeForPort(
+      true,
+      port,
+      COMPANION_TAILSCALE_HTTPS_PORT,
+    );
+    const mergedStatus =
+      result.error !== undefined && result.status.error === undefined
+        ? { ...result.status, error: result.error }
+        : result.status;
+    this.options.setCachedTailscaleStatus(mergedStatus);
+    this.tailscaleCompanionActive = result.portActive && result.error === undefined;
+    this.tailscaleCompanionPort = this.tailscaleCompanionActive ? port : null;
+  }
+
+  private clearTailscaleRetry(): void {
+    if (this.tailscaleRetryTimer !== null) {
+      clearTimeout(this.tailscaleRetryTimer);
+      this.tailscaleRetryTimer = null;
+    }
+    this.tailscaleRetryAttempts = 0;
+  }
+
+  private scheduleTailscaleRetryIfNeeded(): void {
+    const tunnelPort = this.options.e2eeGateway.getTunnelPort();
+    if (
+      this.closed ||
+      !this.settings.tailscaleEnabled ||
+      this.tailscaleCompanionActive ||
+      tunnelPort === null
+    ) {
+      this.clearTailscaleRetry();
+      return;
+    }
+    if (this.tailscaleRetryTimer !== null) {
+      return;
+    }
+    const delayMs = Math.min(
+      MAX_TAILSCALE_RETRY_DELAY_MS,
+      this.tailscaleRetryBaseDelayMs * 2 ** Math.min(this.tailscaleRetryAttempts, 4),
+    );
+    this.tailscaleRetryAttempts += 1;
+    this.tailscaleRetryTimer = setTimeout(() => {
+      this.tailscaleRetryTimer = null;
+      if (this.closed) {
+        return;
+      }
+      void this.enqueue(async () => {
+        if (this.closed || !this.settings.tailscaleEnabled || this.tailscaleCompanionActive) {
+          this.clearTailscaleRetry();
+          return;
+        }
+        const activeTunnelPort = this.options.e2eeGateway.getTunnelPort();
+        if (activeTunnelPort === null) {
+          this.clearTailscaleRetry();
+          return;
+        }
+        await this.enableTailscaleCompanionServe(activeTunnelPort, this.settings);
+        if (this.tailscaleCompanionActive) {
+          this.clearTailscaleRetry();
+          this.emitChanges(true);
+        } else {
+          this.scheduleTailscaleRetryIfNeeded();
+        }
+      }).catch(() => {
+        if (!this.closed) {
+          this.scheduleTailscaleRetryIfNeeded();
+        }
+      });
+    }, delayMs);
+    this.tailscaleRetryTimer.unref?.();
   }
 }

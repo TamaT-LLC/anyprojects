@@ -10,6 +10,7 @@ import {
 } from "@anyprojects/contracts";
 import { Archive, Folder, MessageSquare, Trash2 } from "lucide";
 import { createMemo, createSignal, For, Show } from "solid-js";
+import "../library.css";
 import { ConfirmationDialog } from "./ConfirmationDialog.js";
 import type { MovableChat } from "./chat-move.js";
 import { Icon } from "./Icon.js";

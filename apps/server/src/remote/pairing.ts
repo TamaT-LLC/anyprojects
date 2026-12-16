@@ -103,6 +103,7 @@ export interface DeviceTokenStore {
   getDeviceToken(id: string): DeviceTokenRow | null;
   findDeviceTokenByHash(tokenHash: string): DeviceTokenRow | null;
   listDeviceTokens(): DeviceTokenRow[];
+  listPairedDeviceRecords?(): PairedDeviceRecord[];
   touchDeviceToken(id: string, lastUsedAt: number): void;
   revokeDeviceToken(id: string, revokedAt: number): void;
 }
@@ -520,11 +521,36 @@ export class DevicePairingService {
     return !isPairedDeviceActive(toPairedDeviceRecord(row), nowMs);
   }
 
+  /** Single-lookup resume inspection distinguishing active E2EE device vs revoked/expired vs unknown. */
+  inspectE2eeDeviceForResume(
+    deviceId: string,
+    nowMs: number = this.now(),
+  ):
+    | { readonly status: "active"; readonly row: DeviceTokenRow }
+    | { readonly status: "revoked_or_expired" }
+    | { readonly status: "unknown" } {
+    const row = this.store.getDeviceToken(deviceId);
+    if (!row) {
+      return { status: "unknown" };
+    }
+    const active = row.revokedAt === null && (row.expiresAt === null || nowMs < row.expiresAt);
+    if (!active) {
+      return { status: "revoked_or_expired" };
+    }
+    if (row.authMethod !== "e2ee_key" || !row.publicKeySpki) {
+      return { status: "unknown" };
+    }
+    return { status: "active", row };
+  }
+
   touchDevice(deviceId: string, nowMs: number = this.now()): void {
     this.store.touchDeviceToken(deviceId, nowMs);
   }
 
   listDevices(): PairedDeviceRecord[] {
+    if (this.store.listPairedDeviceRecords) {
+      return this.store.listPairedDeviceRecords();
+    }
     return this.store.listDeviceTokens().map(toPairedDeviceRecord);
   }
 

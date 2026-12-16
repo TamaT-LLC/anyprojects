@@ -31,7 +31,8 @@ interface RawInflightRow {
 interface PendingInflightEntry {
   readonly threadId: string;
   readonly turnId: string;
-  readonly text: string;
+  readonly text?: string;
+  readonly getText?: () => string;
 }
 
 export class JournalDb {
@@ -39,6 +40,8 @@ export class JournalDb {
   private readonly flushIntervalMs: number;
   private readonly now: () => number;
   private pending = new Map<string, PendingInflightEntry>();
+  private readonly persistedMessages = new Map<string, string>(); // messageId -> turnId
+  private readonly persistedByTurn = new Map<string, Set<string>>(); // turnId -> Set<messageId>
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
   private upsertCount = 0;
@@ -91,11 +94,67 @@ export class JournalDb {
     this.txFlushBatch = this.db.transaction(
       (batch: ReadonlyMap<string, PendingInflightEntry>, ts: number) => {
         for (const [messageId, entry] of batch) {
-          this.stmtUpsert.run(messageId, entry.threadId, entry.turnId, entry.text, ts);
-          this.upsertCount += 1;
+          const text = entry.getText ? entry.getText() : (entry.text ?? "");
+          this.stmtUpsert.run(messageId, entry.threadId, entry.turnId, text, ts);
         }
       },
     );
+
+    // Seed persisted message index for any rows left over from a prior crash so recovery deletes work.
+    const existingRows = this.db
+      .prepare(`SELECT message_id, turn_id FROM inflight_messages`)
+      .all() as Array<{ message_id: string; turn_id: string }>;
+    for (const row of existingRows) {
+      this.trackPersisted(row.message_id, row.turn_id);
+    }
+  }
+
+  private trackPersisted(messageId: string, turnId: string): void {
+    const prevTurnId = this.persistedMessages.get(messageId);
+    if (prevTurnId !== undefined && prevTurnId !== turnId) {
+      const prevSet = this.persistedByTurn.get(prevTurnId);
+      if (prevSet) {
+        prevSet.delete(messageId);
+        if (prevSet.size === 0) {
+          this.persistedByTurn.delete(prevTurnId);
+        }
+      }
+    }
+    this.persistedMessages.set(messageId, turnId);
+    let turnSet = this.persistedByTurn.get(turnId);
+    if (!turnSet) {
+      turnSet = new Set();
+      this.persistedByTurn.set(turnId, turnSet);
+    }
+    turnSet.add(messageId);
+  }
+
+  private untrackPersistedMessage(messageId: string): boolean {
+    const turnId = this.persistedMessages.get(messageId);
+    if (turnId === undefined) {
+      return false;
+    }
+    this.persistedMessages.delete(messageId);
+    const turnSet = this.persistedByTurn.get(turnId);
+    if (turnSet) {
+      turnSet.delete(messageId);
+      if (turnSet.size === 0) {
+        this.persistedByTurn.delete(turnId);
+      }
+    }
+    return true;
+  }
+
+  private untrackPersistedTurn(turnId: string): boolean {
+    const turnSet = this.persistedByTurn.get(turnId);
+    if (!turnSet || turnSet.size === 0) {
+      return false;
+    }
+    for (const messageId of turnSet) {
+      this.persistedMessages.delete(messageId);
+    }
+    this.persistedByTurn.delete(turnId);
+    return true;
   }
 
   get intervalMs(): number {
@@ -106,6 +165,27 @@ export class JournalDb {
     return this.upsertCount;
   }
 
+  private scheduleFlush(delayMs = this.flushIntervalMs): void {
+    if (this.closed || this.flushTimer !== null) {
+      return;
+    }
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = null;
+      if (this.closed) {
+        return;
+      }
+      try {
+        this.flushNow();
+      } catch (err: unknown) {
+        console.error("[journal] periodic flush failed; will retry", err);
+        if (!this.closed && this.pending.size > 0) {
+          this.scheduleFlush(Math.max(this.flushIntervalMs, 1_000));
+        }
+      }
+    }, delayMs);
+    this.flushTimer.unref?.();
+  }
+
   /**
    * Buffers the latest accumulated text for an active streaming message and schedules
    * a throttled SQLite UPSERT every 250-500ms (1 row per active message).
@@ -114,7 +194,8 @@ export class JournalDb {
     readonly messageId: string;
     readonly threadId: string;
     readonly turnId: string;
-    readonly text: string;
+    readonly text?: string;
+    readonly getText?: () => string;
   }): void {
     if (this.closed) {
       throw new Error("JournalDb is closed");
@@ -122,16 +203,10 @@ export class JournalDb {
     this.pending.set(entry.messageId, {
       threadId: entry.threadId,
       turnId: entry.turnId,
-      text: entry.text,
+      ...(entry.text !== undefined ? { text: entry.text } : {}),
+      ...(entry.getText !== undefined ? { getText: entry.getText } : {}),
     });
-    if (this.flushTimer === null) {
-      this.flushTimer = setTimeout(() => {
-        this.flushTimer = null;
-        if (!this.closed) {
-          this.flushNow();
-        }
-      }, this.flushIntervalMs);
-    }
+    this.scheduleFlush();
   }
 
   /**
@@ -151,7 +226,20 @@ export class JournalDb {
     this.pending = new Map();
     const ts = this.now();
 
-    this.txFlushBatch(batch, ts);
+    try {
+      this.txFlushBatch(batch, ts);
+    } catch (err: unknown) {
+      for (const [id, entry] of batch.entries()) {
+        if (!this.pending.has(id)) {
+          this.pending.set(id, entry);
+        }
+      }
+      throw err;
+    }
+    for (const [messageId, entry] of batch.entries()) {
+      this.trackPersisted(messageId, entry.turnId);
+    }
+    this.upsertCount += batch.size;
     return batch.size;
   }
 
@@ -167,14 +255,16 @@ export class JournalDb {
     }
     this.pending.delete(entry.messageId);
     this.stmtUpsert.run(entry.messageId, entry.threadId, entry.turnId, entry.text, this.now());
+    this.trackPersisted(entry.messageId, entry.turnId);
     this.upsertCount += 1;
   }
 
   /** Deletes the journal row for a completed message (also drops pending buffer). */
   deleteMessage(messageId: string): void {
     this.pending.delete(messageId);
-    if (!this.closed) {
+    if (!this.closed && this.persistedMessages.has(messageId)) {
       this.stmtDeleteMessage.run(messageId);
+      this.untrackPersistedMessage(messageId);
     }
   }
 
@@ -185,8 +275,9 @@ export class JournalDb {
         this.pending.delete(messageId);
       }
     }
-    if (!this.closed) {
+    if (!this.closed && this.persistedByTurn.has(turnId)) {
       this.stmtDeleteByTurn.run(turnId);
+      this.untrackPersistedTurn(turnId);
     }
   }
 
@@ -215,6 +306,8 @@ export class JournalDb {
     if (!this.closed) {
       this.stmtClearAll.run();
     }
+    this.persistedMessages.clear();
+    this.persistedByTurn.clear();
   }
 
   close(): void {

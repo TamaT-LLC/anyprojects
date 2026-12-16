@@ -26,9 +26,32 @@ import {
   Show,
   untrack,
 } from "solid-js";
-import { renderQrSvg } from "../qr-svg.js";
+import type { RenderedQrSvg, RenderQrSvgOptions } from "../qr-svg.js";
 import { formatConnectionModeLabel, PAIRING_TOKEN_QUERY_PARAM } from "../remote-auth.js";
 import { ConfirmAction } from "./ConfirmationDialog.js";
+
+type RenderQrSvgFn = (text: string, options?: RenderQrSvgOptions) => RenderedQrSvg;
+
+let cachedRenderQrSvg: RenderQrSvgFn | null = null;
+let qrSvgModulePromise: Promise<RenderQrSvgFn> | null = null;
+
+function loadRenderQrSvg(): Promise<RenderQrSvgFn> {
+  if (cachedRenderQrSvg) {
+    return Promise.resolve(cachedRenderQrSvg);
+  }
+  if (!qrSvgModulePromise) {
+    qrSvgModulePromise = import("../qr-svg.js")
+      .then((mod) => {
+        cachedRenderQrSvg = mod.renderQrSvg;
+        return mod.renderQrSvg;
+      })
+      .catch((err: unknown) => {
+        qrSvgModulePromise = null;
+        throw err;
+      });
+  }
+  return qrSvgModulePromise;
+}
 
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -254,6 +277,8 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
   const [namedPublicHostname, setNamedPublicHostname] = createSignal("");
   const [pairingBaseNowMs, setPairingBaseNowMs] = createSignal(untrack(() => props.nowMs));
   const [pairingElapsedMs, setPairingElapsedMs] = createSignal(0);
+  const [qrRenderer, setQrRenderer] = createSignal<RenderQrSvgFn | null>(cachedRenderQrSvg);
+  const [qrLoadError, setQrLoadError] = createSignal<string | null>(null);
 
   const modeLabel = createMemo(() => formatConnectionModeLabel(props.authContext));
   const isLocal = createMemo(() => props.authContext.mode === "local");
@@ -312,10 +337,13 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
     const startWallMs = Date.now();
     setPairingBaseNowMs(baseNow);
     setPairingElapsedMs(0);
+    if (baseNow >= ticket.expiresAt || typeof AbortSignal.timeout !== "function") {
+      return;
+    }
     let cancelled = false;
     const cleanupController = new AbortController();
     const scheduleTick = () => {
-      if (cancelled || typeof AbortSignal.timeout !== "function") {
+      if (cancelled || cleanupController.signal.aborted) {
         return;
       }
       const timerSignal = AbortSignal.timeout(1_000);
@@ -325,8 +353,11 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
           if (cancelled || cleanupController.signal.aborted) {
             return;
           }
-          setPairingElapsedMs(Math.max(0, Date.now() - startWallMs));
-          scheduleTick();
+          const elapsed = Math.max(0, Date.now() - startWallMs);
+          setPairingElapsedMs(elapsed);
+          if (baseNow + elapsed < ticket.expiresAt) {
+            scheduleTick();
+          }
         },
         { once: true, signal: cleanupController.signal },
       );
@@ -336,6 +367,29 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
       cancelled = true;
       cleanupController.abort();
     });
+  });
+
+  createEffect(() => {
+    if (!props.issuedPairingTicket || qrRenderer()) {
+      return;
+    }
+    let cancelled = false;
+    onCleanup(() => {
+      cancelled = true;
+    });
+    void loadRenderQrSvg().then(
+      (fn) => {
+        if (!cancelled) {
+          setQrLoadError(null);
+          setQrRenderer(() => fn);
+        }
+      },
+      (err: unknown) => {
+        if (!cancelled) {
+          setQrLoadError(err instanceof Error ? err.message : "Failed to load QR generator.");
+        }
+      },
+    );
   });
 
   const pairingNowMs = createMemo(() => pairingBaseNowMs() + pairingElapsedMs());
@@ -355,12 +409,23 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
     if (!ticket) {
       return null;
     }
-    const jsonPayload = JSON.stringify(ticket);
     const deepLink = buildMobilePairingDeepLink(ticket);
+    const render = qrRenderer();
+    if (!render) {
+      return {
+        ticket,
+        qr: null,
+        qrLoading: qrLoadError() === null,
+        qrError: qrLoadError(),
+        deepLink,
+      };
+    }
+    const jsonPayload = JSON.stringify(ticket);
     try {
       return {
         ticket,
-        qr: renderQrSvg(jsonPayload, { margin: 4, darkColor: "#09090b", lightColor: "#ffffff" }),
+        qr: render(jsonPayload, { margin: 4, darkColor: "#09090b", lightColor: "#ffffff" }),
+        qrLoading: false,
         qrError: null as string | null,
         deepLink,
       };
@@ -368,6 +433,7 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
       return {
         ticket,
         qr: null,
+        qrLoading: false,
         qrError: err instanceof Error ? err.message : "Pairing payload exceeds QR capacity.",
         deepLink,
       };
@@ -869,13 +935,25 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                 <Show
                   when={qrData().qr}
                   fallback={
-                    <p
-                      role="alert"
-                      class="rounded border border-amber-500/40 bg-amber-950/40 px-2.5 py-2 text-[11px] text-amber-200"
+                    <Show
+                      when={qrData().qrLoading}
+                      fallback={
+                        <p
+                          role="alert"
+                          class="rounded border border-amber-500/40 bg-amber-950/40 px-2.5 py-2 text-[11px] text-amber-200"
+                        >
+                          {qrData().qrError ??
+                            "QR image unavailable for long route payload; copy the deep link below instead."}
+                        </p>
+                      }
                     >
-                      {qrData().qrError ??
-                        "QR image unavailable for long route payload; copy the deep link below instead."}
-                    </p>
+                      <p
+                        role="status"
+                        class="rounded border border-zinc-800 bg-zinc-900/70 px-2.5 py-2 text-center text-[11px] text-zinc-400"
+                      >
+                        Generating QR code…
+                      </p>
+                    </Show>
                   }
                 >
                   {(qrSvg) => (

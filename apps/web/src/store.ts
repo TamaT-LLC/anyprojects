@@ -102,6 +102,7 @@ export interface WorkspaceStoreState {
   threadSummaries: Record<string, ProjectThreadSummary>;
   libraryItems: LibraryItem[];
   turns: Record<string, Turn>;
+  latestTurnIdByThread: Record<string, string>;
   permissions: Record<string, Permission>;
   timeline: Record<string, string[]>;
   items: Record<string, TimelineItem>;
@@ -503,6 +504,7 @@ function createInitialState(): WorkspaceStoreState {
     threadSummaries: {},
     libraryItems: [],
     turns: {},
+    latestTurnIdByThread: {},
     permissions: {},
     timeline: {},
     items: {},
@@ -1034,6 +1036,13 @@ export function createWorkspaceStore(
 
       case "turn.upserted": {
         setState("turns", op.turn.id, { ...op.turn });
+        const existingId = state.latestTurnIdByThread[op.turn.threadId];
+        const existingTurn = existingId ? state.turns[existingId] : undefined;
+        if (!existingTurn || op.turn.startedAt > existingTurn.startedAt) {
+          if (existingId !== op.turn.id) {
+            setState("latestTurnIdByThread", op.turn.threadId, op.turn.id);
+          }
+        }
         break;
       }
 
@@ -1312,6 +1321,14 @@ export function createWorkspaceStore(
     const nextRepositories = cloneRecordValues(snap.repositories);
     const nextThreads = cloneThreads(snap.threads);
     const nextTurns = cloneRecordValues(snap.turns);
+    const nextLatestTurnIdByThread: Record<string, string> = {};
+    for (const turn of Object.values(nextTurns)) {
+      const prevId = nextLatestTurnIdByThread[turn.threadId];
+      const prevTurn = prevId ? nextTurns[prevId] : undefined;
+      if (!prevTurn || turn.startedAt > prevTurn.startedAt) {
+        nextLatestTurnIdByThread[turn.threadId] = turn.id;
+      }
+    }
     const nextPermissions = cloneRecordValues(snap.permissions);
     const nextTimeline = cloneTimeline(snap.timeline);
     const nextItems = cloneRecordValues(snap.items);
@@ -1458,6 +1475,7 @@ export function createWorkspaceStore(
         | "threads"
         | "threadSummaries"
         | "turns"
+        | "latestTurnIdByThread"
         | "permissions"
         | "timeline"
         | "items"
@@ -1500,6 +1518,7 @@ export function createWorkspaceStore(
       applyRecord("threadSummaries", nextThreadSummaries);
       replaceLibraryItems(snap.libraryItems ?? []);
       applyRecord("turns", nextTurns);
+      applyRecord("latestTurnIdByThread", nextLatestTurnIdByThread);
       applyRecord("permissions", nextPermissions);
       applyRecord("timeline", nextTimeline);
       applyRecord("items", nextItems);
