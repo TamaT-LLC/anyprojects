@@ -43,6 +43,12 @@ const MODELS = [
     config: "CoordinatorInboxScheduler.cfg",
     view: "CoordinatorInboxScheduler.view.mjs",
   },
+  {
+    name: "verification-adopt-gate",
+    spec: "VerificationAdoptGate.tla",
+    config: "VerificationAdoptGate.cfg",
+    view: "VerificationAdoptGate.view.mjs",
+  },
 ];
 
 function parseCliMode(argv) {
