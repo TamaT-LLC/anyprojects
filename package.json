@@ -15,6 +15,7 @@
   "packageManager": "pnpm@10.33.0",
   "scripts": {
     "build": "pnpm -r build",
+    "build:android": "node tools/build-android.mjs",
     "package:mac": "node tools/package-mac.mjs",
     "typecheck": "pnpm -r typecheck",
     "test": "vitest run --testTimeout=20000 --exclude 'verification/**' --exclude 'tools/**'",

@@ -1368,4 +1368,210 @@ describe("mobile-shell runtime & MobilePlatformBridge", () => {
       (globalThis as { Capacitor?: unknown }).Capacitor = originalCapacitor;
     }
   });
+
+  it("installs the Google Barcode Scanner module before scanning on Android, tolerates already-installed races, surfaces install failures, and skips the check on iOS", async () => {
+    const originalCapacitor = (globalThis as { Capacitor?: unknown }).Capacitor;
+    try {
+      (globalThis as { Capacitor?: unknown }).Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => "android",
+      };
+
+      const progressListeners: Array<
+        (event: { readonly state: number; readonly progress?: number }) => void
+      > = [];
+      let listenerRemoveCount = 0;
+      let moduleAvailable = false;
+      const scanSpy = vi.fn(async () => ({
+        barcodes: [{ rawValue: "anyprojects://pair?v=1" }],
+      }));
+      const installSpy = vi.fn(async () => {
+        queueMicrotask(() => {
+          for (const listener of [...progressListeners]) {
+            listener({ state: 2, progress: 50 });
+            listener({ state: 4, progress: 100 });
+          }
+          moduleAvailable = true;
+        });
+      });
+
+      const androidRuntime = await createMobileShellRuntime({
+        plugins: {
+          secureStorage: createInMemorySecureStorageFallback(),
+          barcodeScanner: {
+            isSupported: async () => ({ supported: true }),
+            requestPermissions: async () => ({ camera: "granted" }),
+            isGoogleBarcodeScannerModuleAvailable: async () => ({ available: moduleAvailable }),
+            installGoogleBarcodeScannerModule: installSpy,
+            addListener: async (_eventName, listener) => {
+              progressListeners.push(listener);
+              return {
+                remove: async () => {
+                  listenerRemoveCount += 1;
+                  const idx = progressListeners.indexOf(listener);
+                  if (idx >= 0) {
+                    progressListeners.splice(idx, 1);
+                  }
+                },
+              };
+            },
+            scan: scanSpy,
+          },
+        },
+      });
+
+      const scanned = await androidRuntime.bridge.scanPairingQr?.();
+      expect(installSpy).toHaveBeenCalledTimes(1);
+      expect(scanSpy).toHaveBeenCalledTimes(1);
+      expect(listenerRemoveCount).toBe(1);
+      expect(scanned).toEqual({ rawText: "anyprojects://pair?v=1" });
+      await androidRuntime.stop();
+
+      // Race where the module finished installing right before installGoogleBarcodeScannerModule() ran
+      const raceScanSpy = vi.fn(async () => ({
+        barcodes: [{ rawValue: "https://example.invalid/qr" }],
+      }));
+      const raceRuntime = await createMobileShellRuntime({
+        plugins: {
+          secureStorage: createInMemorySecureStorageFallback(),
+          barcodeScanner: {
+            isSupported: async () => ({ supported: true }),
+            requestPermissions: async () => ({ camera: "granted" }),
+            isGoogleBarcodeScannerModuleAvailable: async () => ({ available: false }),
+            installGoogleBarcodeScannerModule: async () => {
+              throw new Error("The Google Barcode Scanner Module is already installed.");
+            },
+            addListener: async () => ({ remove() {} }),
+            scan: raceScanSpy,
+          },
+        },
+      });
+      expect(await raceRuntime.bridge.scanPairingQr?.()).toEqual({
+        rawText: "https://example.invalid/qr",
+      });
+      expect(raceScanSpy).toHaveBeenCalledTimes(1);
+      await raceRuntime.stop();
+
+      // Dismissing Android MLKit scanner rejects with "scan canceled." — map to cancelled: true
+      const cancelRuntime = await createMobileShellRuntime({
+        plugins: {
+          secureStorage: createInMemorySecureStorageFallback(),
+          barcodeScanner: {
+            isSupported: async () => ({ supported: true }),
+            requestPermissions: async () => ({ camera: "granted" }),
+            isGoogleBarcodeScannerModuleAvailable: async () => ({ available: true }),
+            scan: async () => {
+              throw new Error("scan canceled.");
+            },
+          },
+        },
+      });
+      expect(await cancelRuntime.bridge.scanPairingQr?.()).toEqual({
+        rawText: "",
+        cancelled: true,
+      });
+      await cancelRuntime.stop();
+
+      // Failed install surfaces error and does not call scan()
+      const failedScanSpy = vi.fn(async () => ({ barcodes: [] }));
+      const failedListeners: Array<(event: { readonly state: number }) => void> = [];
+      const failedRuntime = await createMobileShellRuntime({
+        plugins: {
+          secureStorage: createInMemorySecureStorageFallback(),
+          barcodeScanner: {
+            isSupported: async () => ({ supported: true }),
+            requestPermissions: async () => ({ camera: "granted" }),
+            isGoogleBarcodeScannerModuleAvailable: async () => ({ available: false }),
+            installGoogleBarcodeScannerModule: async () => {
+              queueMicrotask(() => {
+                for (const listener of [...failedListeners]) {
+                  listener({ state: 5 });
+                }
+              });
+            },
+            addListener: async (_eventName, listener) => {
+              failedListeners.push(listener);
+              return { remove() {} };
+            },
+            scan: failedScanSpy,
+          },
+        },
+      });
+      await expect(failedRuntime.bridge.scanPairingQr?.()).rejects.toThrow(
+        /Failed to install Google Barcode Scanner module/,
+      );
+      expect(failedScanSpy).not.toHaveBeenCalled();
+      await failedRuntime.stop();
+
+      // WebViews without AbortSignal.timeout must not hang forever waiting for install events
+      const originalAbortTimeout = AbortSignal.timeout;
+      let fallbackListenerRemoved = 0;
+      const fallbackScanSpy = vi.fn(async () => ({ barcodes: [] }));
+      try {
+        Object.defineProperty(AbortSignal, "timeout", {
+          configurable: true,
+          value: undefined,
+        });
+        const noTimeoutRuntime = await createMobileShellRuntime({
+          plugins: {
+            secureStorage: createInMemorySecureStorageFallback(),
+            barcodeScanner: {
+              isSupported: async () => ({ supported: true }),
+              requestPermissions: async () => ({ camera: "granted" }),
+              isGoogleBarcodeScannerModuleAvailable: async () => ({ available: false }),
+              installGoogleBarcodeScannerModule: async () => {},
+              addListener: async () => ({
+                remove: async () => {
+                  fallbackListenerRemoved += 1;
+                },
+              }),
+              scan: fallbackScanSpy,
+            },
+          },
+        });
+        await expect(noTimeoutRuntime.bridge.scanPairingQr?.()).rejects.toThrow(
+          /download started.*try scanning again/i,
+        );
+        expect(fallbackListenerRemoved).toBe(1);
+        expect(fallbackScanSpy).not.toHaveBeenCalled();
+        await noTimeoutRuntime.stop();
+      } finally {
+        Object.defineProperty(AbortSignal, "timeout", {
+          configurable: true,
+          value: originalAbortTimeout,
+        });
+      }
+
+      // iOS skips Android-only MLKit module check entirely
+      (globalThis as { Capacitor?: unknown }).Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => "ios",
+      };
+      const iosCheckSpy = vi.fn(async () => ({ available: false }));
+      const iosScanSpy = vi.fn(async () => ({
+        barcodes: [{ rawValue: "ios-qr" }],
+      }));
+      const iosRuntime = await createMobileShellRuntime({
+        plugins: {
+          secureStorage: createInMemorySecureStorageFallback(),
+          barcodeScanner: {
+            isSupported: async () => ({ supported: true }),
+            requestPermissions: async () => ({ camera: "granted" }),
+            isGoogleBarcodeScannerModuleAvailable: iosCheckSpy,
+            scan: iosScanSpy,
+          },
+        },
+      });
+      expect(await iosRuntime.bridge.scanPairingQr?.()).toEqual({ rawText: "ios-qr" });
+      expect(iosCheckSpy).not.toHaveBeenCalled();
+      expect(iosScanSpy).toHaveBeenCalledTimes(1);
+      await iosRuntime.stop();
+    } finally {
+      if (originalCapacitor === undefined) {
+        delete (globalThis as { Capacitor?: unknown }).Capacitor;
+      } else {
+        (globalThis as { Capacitor?: unknown }).Capacitor = originalCapacitor;
+      }
+    }
+  });
 });
