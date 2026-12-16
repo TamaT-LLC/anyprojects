@@ -1723,11 +1723,41 @@ function hasConflictMarkerLine(content: Buffer): boolean {
   const text = content.toString("utf8");
   for (const rawLine of text.split("\n")) {
     const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-    if (line.startsWith("<<<<<<< ") || line === "=======" || line.startsWith(">>>>>>> ")) {
+    // Do not flag a standalone `=======` line (e.g. Markdown setext headings); leftover opening or
+    // closing conflict delimiters always flag.
+    if (line.startsWith("<<<<<<< ") || line.startsWith(">>>>>>> ")) {
       return true;
     }
   }
   return false;
+}
+
+interface RecordedConflictEntry {
+  readonly path: string;
+  readonly hasTextMarkers: boolean;
+  readonly digest: string | null;
+}
+
+async function inspectConflictEntry(
+  worktreePath: string,
+  relPath: string,
+): Promise<RecordedConflictEntry> {
+  const absPath = join(worktreePath, relPath);
+  try {
+    const st = await lstat(absPath);
+    if (!st.isFile()) {
+      return { path: relPath, hasTextMarkers: false, digest: `mode:${st.mode}` };
+    }
+    const buf = await readFile(absPath);
+    const digest = createHash("sha256").update(buf).digest("hex");
+    return { path: relPath, hasTextMarkers: hasConflictMarkerLine(buf), digest };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return { path: relPath, hasTextMarkers: false, digest: null };
+    }
+    throw err;
+  }
 }
 
 export async function scanPathsForConflictMarkers(
@@ -1796,6 +1826,9 @@ async function readActiveMergeParent(
 ): Promise<{
   readonly secondParentSha: string | null;
   readonly recordedConflicts: readonly string[];
+  readonly recordedConflictEntries: readonly RecordedConflictEntry[];
+  readonly abortedMerge: boolean;
+  readonly staleMarkerAlreadyMerged: boolean;
 }> {
   const baseEnv = createIsolatedGitEnv();
   let markerSha: string | null = null;
@@ -1845,20 +1878,67 @@ async function readActiveMergeParent(
     }
   }
 
-  let recordedConflicts: string[] = [];
+  let recordedConflictEntries: RecordedConflictEntry[] = [];
   try {
     const rawConflicts = await readFile(join(worktreeGitDir, MERGE_CONFLICTS_MARKER), "utf8");
     const parsed = JSON.parse(rawConflicts) as unknown;
     if (Array.isArray(parsed)) {
-      recordedConflicts = parsed.filter((p): p is string => typeof p === "string" && p.length > 0);
+      for (const item of parsed) {
+        if (typeof item === "string" && item.length > 0) {
+          recordedConflictEntries.push({ path: item, hasTextMarkers: true, digest: null });
+        } else if (
+          item &&
+          typeof item === "object" &&
+          typeof (item as { path?: unknown }).path === "string" &&
+          (item as { path: string }).path.length > 0
+        ) {
+          const rec = item as { path: string; hasTextMarkers?: unknown; digest?: unknown };
+          recordedConflictEntries.push({
+            path: rec.path,
+            hasTextMarkers: rec.hasTextMarkers === true,
+            digest: typeof rec.digest === "string" ? rec.digest : null,
+          });
+        }
+      }
     }
   } catch {
-    recordedConflicts = [];
+    recordedConflictEntries = [];
+  }
+  const recordedConflicts = recordedConflictEntries.map((e) => e.path);
+
+  if (markerSha !== null && mergeHeadSha === null) {
+    // MERGE_HEAD is gone while our marker remains: distinguish a worker-committed merge (or
+    // post-HEAD crash cleanup) from an aborted merge (`git merge --abort` / `git reset --hard`).
+    const ancestorRes = await runGit(
+      worktreePath,
+      ["merge-base", "--is-ancestor", markerSha, "HEAD"],
+      baseEnv,
+      true,
+    );
+    if (ancestorRes.exitCode === 0) {
+      return {
+        secondParentSha: null,
+        recordedConflicts,
+        recordedConflictEntries,
+        abortedMerge: false,
+        staleMarkerAlreadyMerged: true,
+      };
+    }
+    return {
+      secondParentSha: null,
+      recordedConflicts,
+      recordedConflictEntries,
+      abortedMerge: true,
+      staleMarkerAlreadyMerged: false,
+    };
   }
 
   return {
-    secondParentSha: markerSha ?? mergeHeadSha,
+    secondParentSha: mergeHeadSha ?? markerSha,
     recordedConflicts,
+    recordedConflictEntries,
+    abortedMerge: false,
+    staleMarkerAlreadyMerged: false,
   };
 }
 
@@ -1941,7 +2021,7 @@ export class GitCheckpointService {
       const baseEnv = createIsolatedGitEnv();
       const mergeState = await readActiveMergeParent(worktreePath, gitPaths.gitDir);
 
-      if (mergeState.secondParentSha !== null) {
+      if (mergeState.secondParentSha !== null || mergeState.abortedMerge) {
         try {
           const cp = await this.createCheckpointUnlocked(
             {
@@ -2203,6 +2283,11 @@ export class GitCheckpointService {
           true,
         );
         if (mergeHeadRes.exitCode !== 0 || mergeHeadRes.stdout.trim().length === 0) {
+          if (mergeRes.exitCode !== 0) {
+            throw new Error(
+              `git merge --no-commit --no-ff ${resolvedNewBaseSha} aborted before creating MERGE_HEAD in ${worktreePath} (exit ${mergeRes.exitCode}): ${mergeRes.stderr || mergeRes.stdout}`,
+            );
+          }
           return {
             ok: true,
             baseSha: resolvedNewBaseSha,
@@ -2225,15 +2310,19 @@ export class GitCheckpointService {
         const conflictedPaths =
           unmergedRes.exitCode === 0 ? parseUnmergedIndexPaths(unmergedRes.stdout) : [];
 
-        // Step 4: Record `.git/worktrees/<wt>/anyprojects-merge-parent` (and initial conflicted paths)
+        // Step 4: Record `.git/worktrees/<wt>/anyprojects-merge-parent` (and initial conflicted path snapshots)
         await atomicWriteTextFile(
           join(wtPaths.gitDir, MERGE_PARENT_MARKER),
           `${resolvedNewBaseSha}\n`,
         );
         if (conflictedPaths.length > 0) {
+          const conflictEntries: RecordedConflictEntry[] = [];
+          await runWithConcurrency(conflictedPaths, 8, async (relPath) => {
+            conflictEntries.push(await inspectConflictEntry(worktreePath, relPath));
+          });
           await atomicWriteTextFile(
             join(wtPaths.gitDir, MERGE_CONFLICTS_MARKER),
-            JSON.stringify(conflictedPaths),
+            JSON.stringify(conflictEntries),
           );
         } else {
           await rm(join(wtPaths.gitDir, MERGE_CONFLICTS_MARKER), { force: true }).catch(
@@ -2354,44 +2443,49 @@ export class GitCheckpointService {
     const baseEnv = createIsolatedGitEnv();
     const mergeState = await readActiveMergeParent(worktreePath, gitDir);
 
-    // If an active base-merge is in progress, scan unmerged/conflicted/changed paths for conflict markers
-    // BEFORE creating any commit or deleting MERGE_HEAD.
+    if (mergeState.abortedMerge) {
+      throw new MergeConflictUnresolvedError(
+        mergeState.recordedConflicts.length > 0 ? mergeState.recordedConflicts : ["MERGE_HEAD"],
+      );
+    }
+    if (mergeState.staleMarkerAlreadyMerged) {
+      await Promise.all([
+        rm(join(gitDir, MERGE_PARENT_MARKER), { force: true }),
+        rm(join(gitDir, MERGE_CONFLICTS_MARKER), { force: true }),
+      ]);
+    }
+
+    // If an active base-merge is in progress, scan ONLY unmerged and recorded-conflict paths
+    // (never unrelated modified files such as Markdown headings with `=======`) for conflict markers
+    // or untouched markerless conflicts (modify/delete, binary) BEFORE creating any commit.
     let realUnmergedPaths: string[] = [];
     if (mergeState.secondParentSha !== null) {
-      const [unmergedRes, statusRes] = await Promise.all([
-        runGit(worktreePath, ["ls-files", "--unmerged", "-z"], baseEnv, true, false),
-        runGit(
-          worktreePath,
-          ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
-          baseEnv,
-          true,
-          false,
-        ),
-      ]);
+      const unmergedRes = await runGit(
+        worktreePath,
+        ["ls-files", "--unmerged", "-z"],
+        baseEnv,
+        true,
+        false,
+      );
       realUnmergedPaths =
         unmergedRes.exitCode === 0 ? parseUnmergedIndexPaths(unmergedRes.stdout) : [];
-      const changedPaths: string[] = [];
-      if (statusRes.exitCode === 0 && statusRes.stdout.length > 0) {
-        const tokens = statusRes.stdout.split("\0");
-        for (let i = 0; i < tokens.length; i += 1) {
-          const token = tokens[i];
-          if (!token || token.length < 4) {
-            continue;
-          }
-          const x = token[0] ?? " ";
-          if (x === "R" || x === "C") {
-            i += 1;
-          }
-          const p = token.slice(3);
-          if (p.length > 0) {
-            changedPaths.push(p);
+      const realUnmergedSet = new Set(realUnmergedPaths);
+      const scanTargets = [...realUnmergedPaths, ...mergeState.recordedConflicts];
+      const markerPaths = await scanPathsForConflictMarkers(worktreePath, scanTargets);
+
+      const untouchedMarkerless: string[] = [];
+      for (const entry of mergeState.recordedConflictEntries) {
+        if (!entry.hasTextMarkers && realUnmergedSet.has(entry.path)) {
+          const current = await inspectConflictEntry(worktreePath, entry.path);
+          if (current.digest === entry.digest) {
+            untouchedMarkerless.push(entry.path);
           }
         }
       }
-      const scanTargets = [...realUnmergedPaths, ...mergeState.recordedConflicts, ...changedPaths];
-      const markerPaths = await scanPathsForConflictMarkers(worktreePath, scanTargets);
-      if (markerPaths.length > 0) {
-        throw new MergeConflictUnresolvedError(markerPaths);
+
+      const unresolved = [...new Set([...markerPaths, ...untouchedMarkerless])].sort();
+      if (unresolved.length > 0) {
+        throw new MergeConflictUnresolvedError(unresolved);
       }
     }
 
@@ -2482,14 +2576,8 @@ export class GitCheckpointService {
       await runGit(worktreePath, ["update-ref", refName, commitSha], baseEnv);
 
       if (mergeState.secondParentSha !== null) {
-        await Promise.all([
-          rm(join(gitDir, "MERGE_HEAD"), { force: true }),
-          rm(join(gitDir, "MERGE_MODE"), { force: true }),
-          rm(join(gitDir, "MERGE_MSG"), { force: true }),
-          rm(join(gitDir, MERGE_PARENT_MARKER), { force: true }),
-          rm(join(gitDir, MERGE_CONFLICTS_MARKER), { force: true }),
-        ]);
-
+        // Advance HEAD and sync the real index BEFORE removing MERGE_HEAD / markers so a failure
+        // or crash mid-finalization never drops the second-parent merge state.
         const symRefRes = await runGit(worktreePath, ["symbolic-ref", "-q", "HEAD"], baseEnv, true);
         if (symRefRes.exitCode === 0 && symRefRes.stdout.trim().startsWith("refs/heads/")) {
           await runGit(worktreePath, ["update-ref", symRefRes.stdout.trim(), commitSha], baseEnv);
@@ -2498,6 +2586,14 @@ export class GitCheckpointService {
         }
 
         await runGit(worktreePath, ["read-tree", "--reset", treeSha], baseEnv);
+
+        await Promise.all([
+          rm(join(gitDir, "MERGE_HEAD"), { force: true }),
+          rm(join(gitDir, "MERGE_MODE"), { force: true }),
+          rm(join(gitDir, "MERGE_MSG"), { force: true }),
+          rm(join(gitDir, MERGE_PARENT_MARKER), { force: true }),
+          rm(join(gitDir, MERGE_CONFLICTS_MARKER), { force: true }),
+        ]);
       }
 
       return {

@@ -73,7 +73,7 @@ import {
   DEFAULT_CONTRACT_REINJECT_INTERVAL,
   type RehydrationReason,
 } from "../prompt/composer.js";
-import { VerificationRunner } from "../verification/runner.js";
+import { type ApprovedVerificationSnapshot, VerificationRunner } from "../verification/runner.js";
 import { resolveRealpathOrAncestor } from "../verification/sandbox.js";
 import type { WsGateway } from "../ws/gateway.js";
 import {
@@ -252,6 +252,7 @@ export interface SessionManagerOptions {
   readonly verifyRoot?: string;
   readonly processScope?: string;
   readonly getDaemonPorts?: () => readonly number[];
+  readonly getBlockedSocketPaths?: () => readonly string[];
   readonly osSandboxAvailableOverride?: boolean;
   readonly now?: () => number;
   readonly nextId?: () => string;
@@ -562,6 +563,7 @@ export class SessionManager {
   private readonly verifyRoot: string;
   private readonly processScope: string;
   private readonly getDaemonPorts: (() => readonly number[]) | undefined;
+  private readonly getBlockedSocketPaths: (() => readonly string[]) | undefined;
   private readonly osSandboxAvailableOverride: boolean | undefined;
   private readonly now: () => number;
   private readonly nextId: () => string;
@@ -663,6 +665,7 @@ export class SessionManager {
       options.processScope ??
       createHash("sha256").update(resolveRealpathOrAncestor(this.dataDir)).digest("hex");
     this.getDaemonPorts = options.getDaemonPorts;
+    this.getBlockedSocketPaths = options.getBlockedSocketPaths;
     this.osSandboxAvailableOverride = options.osSandboxAvailableOverride;
     this.now = options.now ?? (() => Date.now());
     this.nextId = options.nextId ?? (() => ulid());
@@ -1139,7 +1142,6 @@ export class SessionManager {
       payload.threadId,
       repo.id,
     );
-    const existingOpenPr = state.prs[payload.threadId]?.find((p) => p.repoId === repo.id);
 
     const prResult = await this.gitHubPr.createPullRequest({
       threadId: payload.threadId,
@@ -1153,7 +1155,6 @@ export class SessionManager {
       ...(payload.draft !== undefined ? { draft: payload.draft } : {}),
       verificationSpec,
       verificationRun,
-      ...(existingOpenPr ? { hasExistingOpenPr: true, existingPrUrl: existingOpenPr.prUrl } : {}),
     });
 
     return this.commandQueue.enqueue({
@@ -5714,61 +5715,81 @@ export class SessionManager {
         `Decision ${decision.id} is missing target threadId for adoption`,
       );
     }
-    const state = this.commandQueue.getState();
-    const thread = state.threads[decision.threadId];
-    if (!thread || thread.projectId !== payload.projectId) {
-      throw new OrchestratorError(
-        "NOT_FOUND",
-        `Thread ${decision.threadId} not found in project ${payload.projectId}`,
-      );
-    }
-    if (this.commandQueue.getActiveTurnForThread(thread.id)) {
-      throw new OrchestratorError(
-        "THREAD_BUSY",
-        `Cannot adopt thread ${thread.id} while a turn is active`,
-      );
-    }
-    const pendingWorktree = this.pendingWorktrees.get(thread.id);
-    if (pendingWorktree) {
-      await pendingWorktree;
-    }
-    const worktree = this.mainDb.getThreadWorktree(thread.id);
-    const repo = this.commandQueue.getRepositoryForThread(thread, this.commandQueue.getState());
-    if (!repo || !worktree?.branchName || !existsSync(repo.rootPath)) {
-      throw new OrchestratorError(
-        "INVALID_STATE",
-        `Cannot adopt thread ${thread.id}: repository or writable branch worktree is unavailable`,
-      );
-    }
-    const preferredRunId = decision.evidence?.verificationRunId ?? decision.sourceRefId;
-    const { verificationSpec, verificationRun } = this.resolveVerificationGateContext(
-      thread.id,
-      repo.id,
-      preferredRunId,
-    );
-    const adoptRes = await this.gitWorktree.adoptWorktreeBranch({
-      adoptionId: commandId,
-      repoPath: repo.rootPath,
-      repoId: repo.id,
-      baseBranch: worktree.baseBranch,
-      ...(worktree.baseRemoteRef ? { baseRemoteRef: worktree.baseRemoteRef } : {}),
-      winnerBranch: worktree.branchName,
-      ...(thread.latestCheckpointRef ? { winnerCheckpointRef: thread.latestCheckpointRef } : {}),
-      worktreePath: worktree.worktreePath,
-      commitMessage: payload.responseNote?.trim() || `Adopt verified changes: ${thread.title}`,
-      verificationSpec,
-      verificationRun,
-      signal: this.shutdownAbortController.signal,
-    });
-
-    const result = await this.commandQueue.enqueueClientCommand(commandId, payload);
-    await this.observeRepositoryLocalBase(
+    const { release } = await this.commandQueue.reserveDecisionOperation(
       payload.projectId,
-      repo.id,
-      adoptRes.mergedIntoBranch,
-      adoptRes.adoptedCommit,
+      decision.id,
+      payload.optionId,
+      decision.threadId,
     );
-    return result;
+    try {
+      const state = this.commandQueue.getState();
+      const thread = state.threads[decision.threadId];
+      if (!thread || thread.projectId !== payload.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Thread ${decision.threadId} not found in project ${payload.projectId}`,
+        );
+      }
+      const pendingWorktree = this.pendingWorktrees.get(thread.id);
+      if (pendingWorktree) {
+        await pendingWorktree;
+      }
+      const worktree = this.mainDb.getThreadWorktree(thread.id);
+      const repo = this.commandQueue.getRepositoryForThread(thread, this.commandQueue.getState());
+      if (!repo || !worktree?.branchName || !existsSync(repo.rootPath)) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Cannot adopt thread ${thread.id}: repository or writable branch worktree is unavailable`,
+        );
+      }
+      const preferredRunId = decision.evidence?.verificationRunId ?? decision.sourceRefId;
+      const { verificationSpec, verificationRun } = this.resolveVerificationGateContext(
+        thread.id,
+        repo.id,
+        preferredRunId,
+      );
+      const adoptRes = await this.gitWorktree.adoptWorktreeBranch({
+        adoptionId: commandId,
+        repoPath: repo.rootPath,
+        repoId: repo.id,
+        baseBranch: worktree.baseBranch,
+        ...(worktree.baseRemoteRef ? { baseRemoteRef: worktree.baseRemoteRef } : {}),
+        winnerBranch: worktree.branchName,
+        ...(thread.latestCheckpointRef ? { winnerCheckpointRef: thread.latestCheckpointRef } : {}),
+        worktreePath: worktree.worktreePath,
+        commitMessage: payload.responseNote?.trim() || `Adopt verified changes: ${thread.title}`,
+        verificationSpec,
+        verificationRun,
+        signal: this.shutdownAbortController.signal,
+      });
+
+      // Commit with source: "runtime" so an in-flight daemon shutdown never drops the DB update
+      // after the Git base branch was already updated.
+      const result = await this.commandQueue.enqueue({
+        commandId,
+        source: "runtime",
+        command: {
+          type: "ResolveDecision",
+          projectId: payload.projectId,
+          decisionId: payload.decisionId,
+          optionId: payload.optionId,
+          ...(payload.responseNote !== undefined ? { responseNote: payload.responseNote } : {}),
+          ...(payload.recordToDecisionsDoc !== undefined
+            ? { recordToDecisionsDoc: payload.recordToDecisionsDoc }
+            : {}),
+          gitActionCompleted: true,
+        },
+      });
+      await this.observeRepositoryLocalBase(
+        payload.projectId,
+        repo.id,
+        adoptRes.mergedIntoBranch,
+        adoptRes.adoptedCommit,
+      );
+      return result;
+    } finally {
+      release();
+    }
   }
 
   /**
@@ -5781,56 +5802,155 @@ export class SessionManager {
     decision: Decision,
   ): Promise<ExecutedCommandResult> {
     if (!decision.threadId) {
-      return this.commandQueue.enqueueClientCommand(commandId, payload);
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Decision ${decision.id} is missing target threadId for sync_and_repair`,
+      );
     }
-    const state = this.commandQueue.getState();
-    const thread = state.threads[decision.threadId];
-    const worktree = thread ? this.mainDb.getThreadWorktree(thread.id) : null;
-    const repo = thread ? this.commandQueue.getRepositoryForThread(thread, state) : undefined;
-    if (!thread || !worktree || !repo || !existsSync(worktree.worktreePath)) {
-      return this.commandQueue.enqueueClientCommand(commandId, payload);
+    const { release } = await this.commandQueue.reserveDecisionOperation(
+      payload.projectId,
+      decision.id,
+      payload.optionId,
+      decision.threadId,
+    );
+    try {
+      const state = this.commandQueue.getState();
+      const thread = state.threads[decision.threadId];
+      const worktree = thread ? this.mainDb.getThreadWorktree(thread.id) : null;
+      const repo = thread ? this.commandQueue.getRepositoryForThread(thread, state) : undefined;
+      if (!thread || !worktree || !repo || !existsSync(worktree.worktreePath)) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Cannot sync_and_repair thread ${decision.threadId}: repository or worktree is unavailable`,
+        );
+      }
+
+      const cleanBaseBranch = normalizeBranchName(worktree.baseBranch);
+      const localBaseSha = await runReadOnlyGit(repo.rootPath, [
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        `refs/heads/${cleanBaseBranch}^{commit}`,
+      ]);
+      const remoteBaseSha =
+        !localBaseSha && worktree.baseRemoteRef
+          ? await runReadOnlyGit(repo.rootPath, [
+              "rev-parse",
+              "--verify",
+              "--quiet",
+              `${worktree.baseRemoteRef}^{commit}`,
+            ])
+          : null;
+      const newBaseSha =
+        localBaseSha ?? remoteBaseSha ?? state.repoBaseShaByRepoId[repo.id] ?? worktree.baseCommit;
+
+      const prep = await this.gitCheckpoint.prepareWorktreeBaseMerge({
+        repoId: repo.id,
+        repoPath: repo.rootPath,
+        worktreePath: worktree.worktreePath,
+        threadId: thread.id,
+        newBaseSha,
+        latestCheckpointRef: thread.latestCheckpointRef,
+        signal: this.shutdownAbortController.signal,
+      });
+
+      const preamble = composeDecisionResolutionPreamble({
+        decision,
+        chosenOptionId: payload.optionId,
+        responseNote: payload.responseNote ?? null,
+        conflictingFiles: prep.conflictedPaths,
+        targetBaseSha: prep.baseSha,
+      });
+      return await this.commandQueue.enqueue({
+        commandId,
+        source: "runtime",
+        command: {
+          type: "ResolveDecision",
+          projectId: payload.projectId,
+          decisionId: payload.decisionId,
+          optionId: payload.optionId,
+          responseNote: preamble,
+          ...(payload.recordToDecisionsDoc !== undefined
+            ? { recordToDecisionsDoc: payload.recordToDecisionsDoc }
+            : {}),
+          gitActionCompleted: true,
+        },
+      });
+    } finally {
+      release();
     }
+  }
 
-    const cleanBaseBranch = normalizeBranchName(worktree.baseBranch);
-    const localBaseSha = await runReadOnlyGit(repo.rootPath, [
-      "rev-parse",
-      "--verify",
-      "--quiet",
-      `refs/heads/${cleanBaseBranch}^{commit}`,
-    ]);
-    const remoteBaseSha =
-      !localBaseSha && worktree.baseRemoteRef
-        ? await runReadOnlyGit(repo.rootPath, [
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            `${worktree.baseRemoteRef}^{commit}`,
-          ])
-        : null;
-    const newBaseSha =
-      localBaseSha ?? remoteBaseSha ?? state.repoBaseShaByRepoId[repo.id] ?? worktree.baseCommit;
-
-    const prep = await this.gitCheckpoint.prepareWorktreeBaseMerge({
-      repoId: repo.id,
-      repoPath: repo.rootPath,
-      worktreePath: worktree.worktreePath,
-      threadId: thread.id,
-      newBaseSha,
-      latestCheckpointRef: thread.latestCheckpointRef,
-      signal: this.shutdownAbortController.signal,
-    });
-
-    const preamble = composeDecisionResolutionPreamble({
-      decision,
-      chosenOptionId: payload.optionId,
-      responseNote: payload.responseNote ?? null,
-      conflictingFiles: prep.conflictedPaths,
-      targetBaseSha: prep.baseSha,
-    });
-    return this.commandQueue.enqueueClientCommand(commandId, {
-      ...payload,
-      responseNote: preamble,
-    });
+  /**
+   * Captures a manual checkpoint if needed (e.g. after `checkpoint_unavailable` or user edits)
+   * and atomically resolves `repair_exhausted` (`rerun`) inside a reserved decision operation.
+   */
+  async rerunVerificationFromDecision(
+    commandId: string,
+    payload: Extract<ClientCommandPayload, { type: "ResolveDecision" }>,
+    decision: Decision,
+  ): Promise<ExecutedCommandResult> {
+    if (!decision.threadId) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Decision ${decision.id} is missing target threadId for rerun`,
+      );
+    }
+    const { release } = await this.commandQueue.reserveDecisionOperation(
+      payload.projectId,
+      decision.id,
+      payload.optionId,
+      decision.threadId,
+    );
+    try {
+      const state = this.commandQueue.getState();
+      const thread = state.threads[decision.threadId];
+      const worktree = thread ? this.mainDb.getThreadWorktree(thread.id) : null;
+      const repo = thread ? this.commandQueue.getRepositoryForThread(thread, state) : undefined;
+      let capturedCheckpoint: {
+        readonly checkpointRef: string;
+        readonly headTreeHash: string;
+      } | null = null;
+      if (thread && repo && worktree && existsSync(worktree.worktreePath)) {
+        const manualRes = await this.gitCheckpoint.captureManualCheckpoint({
+          repoId: repo.id,
+          worktreePath: worktree.worktreePath,
+          threadId: thread.id,
+          runId: this.nextId(),
+          latestCheckpointRef: thread.latestCheckpointRef,
+        });
+        if (!manualRes.ok) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `Unresolved merge conflicts remain in: ${manualRes.conflictedPaths.join(", ")}`,
+          );
+        }
+        if (manualRes.captured || !thread.latestCheckpointRef) {
+          capturedCheckpoint = {
+            checkpointRef: manualRes.checkpointRef,
+            headTreeHash: manualRes.treeSha,
+          };
+        }
+      }
+      return await this.commandQueue.enqueue({
+        commandId,
+        source: "runtime",
+        command: {
+          type: "ResolveDecision",
+          projectId: payload.projectId,
+          decisionId: payload.decisionId,
+          optionId: payload.optionId,
+          ...(payload.responseNote !== undefined ? { responseNote: payload.responseNote } : {}),
+          ...(payload.recordToDecisionsDoc !== undefined
+            ? { recordToDecisionsDoc: payload.recordToDecisionsDoc }
+            : {}),
+          ...(capturedCheckpoint ?? {}),
+          gitActionCompleted: true,
+        },
+      });
+    } finally {
+      release();
+    }
   }
 
   private enqueueVerificationExecution(
@@ -5888,7 +6008,18 @@ export class SessionManager {
     const spec =
       this.mainDb.getRepositoryVerificationSpec(repoId) ?? state.verificationSpecs[repoId] ?? null;
 
-    if (!thread || !repo || !existsSync(repo.rootPath) || !spec) {
+    if (
+      !thread ||
+      !repo ||
+      !existsSync(repo.rootPath) ||
+      !spec ||
+      spec.specHash !== effect.payload.specHash
+    ) {
+      const errorKind = !spec
+        ? "spec_unavailable"
+        : spec.specHash !== effect.payload.specHash
+          ? "spec_hash_mismatch"
+          : "repo_unavailable";
       await this.commandQueue
         .enqueue({
           source: "runtime",
@@ -5899,7 +6030,7 @@ export class SessionManager {
             runId,
             threadId,
             status: "error",
-            errorKind: !spec ? "spec_unavailable" : "repo_unavailable",
+            errorKind,
           },
         })
         .catch(() => undefined);
@@ -5928,12 +6059,22 @@ export class SessionManager {
     }
 
     const trustLevel = resolveThreadTrustLevel(state, threadId, turnId);
-    const humanApproved = this.mainDb
-      .listDecisions({ projectId, kind: "permission" })
-      .some(
-        (dec) =>
-          dec.sourceRefId === runId && dec.status === "resolved" && dec.chosenOptionId !== "deny",
-      );
+    const approvedSnapshot: ApprovedVerificationSnapshot | null =
+      effect.payload.approvedMergedTreeHash &&
+      effect.payload.approvedSpecHash &&
+      effect.payload.approvedSandboxMode &&
+      effect.payload.approvedRequestedScope
+        ? {
+            mergedTreeHash: effect.payload.approvedMergedTreeHash,
+            baseSha: effect.payload.approvedBaseSha ?? null,
+            specHash: effect.payload.approvedSpecHash,
+            sandboxMode: effect.payload.approvedSandboxMode,
+            requestedScope: effect.payload.approvedRequestedScope,
+            reasons: effect.payload.approvedReasons ?? null,
+          }
+        : null;
+    const captureManualCheckpointIfChanged =
+      effect.payload.captureManualCheckpoint === true && approvedSnapshot === null;
 
     const daemonPorts = Array.from(
       new Set(
@@ -5944,6 +6085,7 @@ export class SessionManager {
         ].filter((p) => Number.isInteger(p) && p > 0),
       ),
     );
+    const blockedSocketPaths = this.getBlockedSocketPaths?.() ?? [];
 
     const baseBranch =
       (baseRef?.startsWith("refs/heads/") ? baseRef.slice("refs/heads/".length) : null) ??
@@ -5963,7 +6105,7 @@ export class SessionManager {
         turnId,
         worktreePath: worktree?.worktreePath ?? null,
         checkpointRef,
-        captureManualCheckpointIfChanged: turnId === null,
+        captureManualCheckpointIfChanged,
         baseBranch,
         baseRemoteRef: worktree?.baseRemoteRef ?? null,
         baseTarget: baseTarget ?? "local",
@@ -5976,11 +6118,13 @@ export class SessionManager {
           : {}),
         ...(planNode?.lockedTestPaths ? { lockedTestPaths: planNode.lockedTestPaths } : {}),
         contractCheckpointRef,
-        humanApproved,
+        humanApproved: approvedSnapshot !== null,
+        approvedSnapshot,
         dataDir: this.dataDir,
         verifyRoot: this.verifyRoot,
         processScope: this.processScope,
         daemonPorts,
+        blockedSocketPaths,
         ...(this.osSandboxAvailableOverride !== undefined
           ? { osSandboxAvailableOverride: this.osSandboxAvailableOverride }
           : {}),

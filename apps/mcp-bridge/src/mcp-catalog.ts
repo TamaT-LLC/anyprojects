@@ -464,7 +464,7 @@ export const SUBMIT_REVIEW_TOOL: McpToolDefinition = {
       findingsJson: {
         type: "string",
         description:
-          "Optional JSON-encoded array of structured findings ({ severity, file?, line?, message, suggestion? }).",
+          "Optional JSON-encoded array of structured findings ({ severity: 'info' | 'warning' | 'error' | 'critical', file?, line?, message, suggestion? }).",
       },
     },
     required: ["targetThreadId", "targetTreeHash", "verdict", "summary"],

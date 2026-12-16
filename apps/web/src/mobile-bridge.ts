@@ -74,6 +74,8 @@ export interface MobileDeepLinkEvent {
   readonly hostId?: string | undefined;
   readonly projectId?: string | undefined;
   readonly threadId?: string | undefined;
+  readonly decisionId?: string | undefined;
+  readonly verificationRunId?: string | undefined;
   readonly route?: string | undefined;
 }
 

@@ -409,6 +409,27 @@ describe("Phase 7 remote scope and authorizeDecisionResolution", () => {
     });
     expect(extraCmds.allowed).toBe(false);
 
+    // Cross-kind enforcement matching Lean model (supervisor_cannot_escalate_via_decision)
+    for (const kind of ["plan_approval", "permission", "question"] as const) {
+      expect(
+        authorizeDecisionResolution({ scope: "supervisor", kind, hasCustomNote: true }).allowed,
+      ).toBe(false);
+      expect(
+        authorizeDecisionResolution({ scope: "supervisor", kind, recordToDecisionsDoc: true })
+          .allowed,
+      ).toBe(false);
+      expect(
+        authorizeDecisionResolution({ scope: "supervisor", kind, hasExtraCommands: true }).allowed,
+      ).toBe(false);
+      expect(
+        authorizeDecisionResolution({
+          scope: "supervisor",
+          kind,
+          serverDerivedSandboxMode: "human_approved_unsandboxed",
+        }).allowed,
+      ).toBe(false);
+    }
+
     const fullOnlyKinds: readonly DecisionKind[] = [
       "adopt",
       "repair_exhausted",

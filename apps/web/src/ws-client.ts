@@ -69,6 +69,33 @@ const PRE_PARSED_FRAME_SYMBOL = Symbol.for("anyprojects.ws.preParsedFrame");
 const MAX_RECONNECT_MS = 5_000;
 const DEFAULT_DIFF_REQUEST_TIMEOUT_MS = 10_000;
 
+function isLoopbackWsUrl(wsUrl: string): boolean {
+  try {
+    const parsed = new URL(wsUrl);
+    if (
+      (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") ||
+      parsed.username ||
+      parsed.password
+    ) {
+      return false;
+    }
+    return isLoopbackHostname(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function getDesktopLocalWsTokenFetcher(): (() => Promise<string | null>) | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  const bridge = (
+    window as { anyprojectsDesktop?: { getLocalWsToken?: () => Promise<string | null> } }
+  ).anyprojectsDesktop;
+  const fn = bridge?.getLocalWsToken;
+  return typeof fn === "function" ? () => fn.call(bridge) : null;
+}
+
 export interface WorkspaceWsClientOptions {
   readonly store: WorkspaceStore;
   readonly url?: string;
@@ -269,6 +296,9 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     consumedLocalToken !== null && isPlausibleLocalWsToken(consumedLocalToken)
       ? consumedLocalToken.trim()
       : null;
+  let allowDesktopLocalToken = options.localToken === undefined;
+  let desktopTokenRefreshedForAttempt = false;
+  let connectGeneration = 0;
 
   let socket: WebSocketLike | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -590,10 +620,28 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     }
   }
 
+  function applyAuthFailure(nextAuthState: Exclude<RemoteAuthState, "ok">): void {
+    // Auth failures are terminal until the user supplies a (new) pairing token:
+    // never spin the reconnect loop against a 4401/4403.
+    if (nextAuthState === "remoteRevoked") {
+      pairingToken = null;
+    }
+    batch(() => {
+      store.clearDiffLoading();
+      if (nextAuthState === "remoteRevoked") {
+        setHasPairingToken(false);
+      }
+      setAuthState(nextAuthState);
+      setReconnectAttempt(0);
+      setStatus("disconnected");
+    });
+  }
+
   function connect(): void {
     if (disposed) {
       return;
     }
+    const gen = ++connectGeneration;
     if (reconnectTimer !== null) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -622,6 +670,44 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       store.clearDiffLoading();
     });
 
+    if (
+      allowDesktopLocalToken &&
+      localToken === null &&
+      pairingToken === null &&
+      isLoopbackWsUrl(activeWsUrl) &&
+      !desktopTokenRefreshedForAttempt
+    ) {
+      const fetchToken = getDesktopLocalWsTokenFetcher();
+      if (fetchToken) {
+        desktopTokenRefreshedForAttempt = true;
+        void Promise.resolve()
+          .then(fetchToken)
+          .then((fetched) => {
+            if (disposed || gen !== connectGeneration) {
+              return;
+            }
+            if (typeof fetched === "string" && isPlausibleLocalWsToken(fetched)) {
+              localToken = fetched.trim();
+            }
+            openSocket();
+          })
+          .catch(() => {
+            if (disposed || gen !== connectGeneration) {
+              return;
+            }
+            openSocket();
+          });
+        return;
+      }
+    }
+
+    openSocket();
+  }
+
+  function openSocket(): void {
+    if (disposed) {
+      return;
+    }
     const urlWithPairing = appendPairingTokenToWsUrl(
       activeWsUrl,
       pairingToken,
@@ -638,6 +724,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       if (socket !== ws || disposed) {
         return;
       }
+      desktopTokenRefreshedForAttempt = false;
       if (hasDisconnectedOnce) {
         hasDisconnectedOnce = false;
         store.dismissPairingTicket();
@@ -761,20 +848,47 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       }
       const nextAuthState = resolveRemoteAuthStateForCloseCode(ev?.code);
       if (nextAuthState !== "ok") {
-        // Auth failures are terminal until the user supplies a (new) pairing token:
-        // never spin the reconnect loop against a 4401/4403.
-        if (nextAuthState === "remoteRevoked") {
-          pairingToken = null;
-        }
-        batch(() => {
-          store.clearDiffLoading();
-          if (nextAuthState === "remoteRevoked") {
-            setHasPairingToken(false);
+        if (
+          nextAuthState === "remoteAuthRequired" &&
+          allowDesktopLocalToken &&
+          pairingToken === null &&
+          isLoopbackWsUrl(activeWsUrl) &&
+          !desktopTokenRefreshedForAttempt
+        ) {
+          const fetchToken = getDesktopLocalWsTokenFetcher();
+          if (fetchToken) {
+            desktopTokenRefreshedForAttempt = true;
+            const retryGen = ++connectGeneration;
+            batch(() => {
+              store.clearDiffLoading();
+              setStatus("reconnecting");
+            });
+            void Promise.resolve()
+              .then(fetchToken)
+              .then((fetched) => {
+                if (disposed || retryGen !== connectGeneration) {
+                  return;
+                }
+                const trimmed =
+                  typeof fetched === "string" && isPlausibleLocalWsToken(fetched)
+                    ? fetched.trim()
+                    : null;
+                if (trimmed !== null && trimmed !== localToken) {
+                  localToken = trimmed;
+                  connect();
+                  return;
+                }
+                applyAuthFailure("remoteAuthRequired");
+              })
+              .catch(() => {
+                if (!disposed && retryGen === connectGeneration) {
+                  applyAuthFailure("remoteAuthRequired");
+                }
+              });
+            return;
           }
-          setAuthState(nextAuthState);
-          setReconnectAttempt(0);
-          setStatus("disconnected");
-        });
+        }
+        applyAuthFailure(nextAuthState);
         return;
       }
       batch(() => {
@@ -869,6 +983,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     }
 
     if (next.localToken !== undefined) {
+      allowDesktopLocalToken = false;
       localToken =
         next.localToken !== null && isPlausibleLocalWsToken(next.localToken)
           ? next.localToken.trim()
@@ -878,8 +993,13 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       next.pairingToken !== undefined &&
       next.pairingToken !== null
     ) {
+      allowDesktopLocalToken = false;
       localToken = null;
+    } else if (next.resetSubscription && pairingToken === null) {
+      allowDesktopLocalToken = true;
     }
+    desktopTokenRefreshedForAttempt = false;
+    connectGeneration += 1;
 
     batch(() => {
       if (next.resetSubscription === true) {
@@ -911,6 +1031,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
+    desktopTokenRefreshedForAttempt = false;
     connect();
   }
 
@@ -924,6 +1045,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
 
   function disconnect(): void {
+    connectGeneration += 1;
     if (reconnectTimer !== null) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;

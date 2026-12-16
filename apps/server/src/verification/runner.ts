@@ -1,5 +1,4 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
@@ -122,6 +121,15 @@ export interface VerificationRunnerOptions {
   readonly now?: () => number;
 }
 
+export interface ApprovedVerificationSnapshot {
+  readonly mergedTreeHash: string;
+  readonly baseSha?: string | null;
+  readonly specHash: string;
+  readonly sandboxMode: VerificationSandboxMode;
+  readonly requestedScope: VerificationRequestedScope;
+  readonly reasons?: string | null;
+}
+
 export interface RunVerificationOptions {
   readonly runId: string;
   readonly projectId: string;
@@ -144,10 +152,12 @@ export interface RunVerificationOptions {
   readonly lockedTestPaths?: readonly string[];
   readonly contractCheckpointRef?: string | null;
   readonly humanApproved?: boolean;
+  readonly approvedSnapshot?: ApprovedVerificationSnapshot | null;
   readonly dataDir: string;
   readonly verifyRoot: string;
   readonly processScope: string;
   readonly daemonPorts?: readonly number[];
+  readonly blockedSocketPaths?: readonly string[];
   readonly osSandboxAvailableOverride?: boolean;
   readonly hostEnv?: NodeJS.ProcessEnv;
   readonly shimPath?: string;
@@ -199,13 +209,6 @@ export class VerificationRunner {
       (options.planStage === "contract" ? "contract_partial" : "full_adoptable");
     const trustLevel: TrustLevel = options.trustLevel ?? "trusted";
 
-    const targetCommands =
-      requestedScope === "contract_partial" || options.planStage === "contract"
-        ? options.spec.commands.filter((cmd) =>
-            (cmd.stages ?? DEFAULT_VERIFICATION_COMMAND_STAGES).includes("contract"),
-          )
-        : options.spec.commands;
-
     const makeTerminal = (
       overrides: Partial<VerificationRun> & Pick<VerificationRun, "status">,
     ): VerificationRun => ({
@@ -240,16 +243,40 @@ export class VerificationRunner {
       ...overrides,
     });
 
+    // Reject contradictory scope/stage combinations before executing anything (INV-EVD-002).
+    if (options.planStage === "contract" && options.requestedScope === "full_adoptable") {
+      return makeTerminal({
+        status: "error",
+        errorKind: "invalid_verification_scope",
+      });
+    }
+
+    const targetCommands =
+      requestedScope === "contract_partial"
+        ? options.spec.commands.filter((cmd) =>
+            (cmd.stages ?? DEFAULT_VERIFICATION_COMMAND_STAGES).includes("contract"),
+          )
+        : options.spec.commands;
+
+    if (targetCommands.length === 0) {
+      return makeTerminal({
+        status: "error",
+        errorKind: "no_commands_for_stage",
+      });
+    }
+
     // Step 1: Optional manual checkpoint capture when live worktree tree differs from latestCheckpointRef
     let effectiveCheckpointRef = options.checkpointRef?.trim() || "";
     let manualCheckpointCaptured = false;
     let resolvedHeadTreeHash: string | null = null;
     let resolvedCheckpointCommitSha: string | null = null;
 
+    const isApprovedReRun = Boolean(options.humanApproved || options.approvedSnapshot);
     if (
       options.worktreePath &&
       existsSync(options.worktreePath) &&
-      options.captureManualCheckpointIfChanged !== false
+      options.captureManualCheckpointIfChanged === true &&
+      !isApprovedReRun
     ) {
       const manualRes = await this.checkpoints.captureManualCheckpoint({
         repoId: options.repoId,
@@ -259,8 +286,35 @@ export class VerificationRunner {
         latestCheckpointRef: effectiveCheckpointRef || null,
       });
       if (!manualRes.ok) {
+        // Resolve baseSha & headTreeHash if available so the SQLite CHECK constraint on
+        // `status = 'unmergeable'` (`base_sha IS NOT NULL AND head_tree_hash IS NOT NULL`) holds.
+        const cmdOpts = options.signal ? { signal: options.signal } : undefined;
+        const cleanBaseBranch = normalizeBranchName(options.baseBranch);
+        const [baseRes, headTreeRes] = await Promise.all([
+          runGit(
+            repoPath,
+            ["rev-parse", "--verify", "--quiet", `refs/heads/${cleanBaseBranch}^{commit}`],
+            { ...cmdOpts, allowNonZero: true },
+          ),
+          effectiveCheckpointRef
+            ? runGit(
+                repoPath,
+                ["rev-parse", "--verify", "--quiet", `${effectiveCheckpointRef}^{tree}`],
+                { ...cmdOpts, allowNonZero: true },
+              )
+            : runGit(options.worktreePath, ["rev-parse", "--verify", "--quiet", "HEAD^{tree}"], {
+                ...cmdOpts,
+                allowNonZero: true,
+              }),
+        ]);
+        const resolvedBase = baseRes.exitCode === 0 ? baseRes.stdout.trim() || null : null;
+        const resolvedTree = headTreeRes.exitCode === 0 ? headTreeRes.stdout.trim() || null : null;
         return makeTerminal({
-          status: "unmergeable",
+          status: resolvedBase && resolvedTree ? "unmergeable" : "error",
+          checkpointRef: effectiveCheckpointRef,
+          baseRef: resolvedBase ? `refs/heads/${cleanBaseBranch}` : null,
+          baseSha: resolvedBase,
+          headTreeHash: resolvedTree,
           errorKind: "merge_conflict_unresolved",
           conflictingFiles: manualRes.conflictedPaths,
         });
@@ -590,8 +644,25 @@ export class VerificationRunner {
       approvalReasons.push("full_network_requested");
     }
 
-    if (!options.humanApproved && approvalReasons.length > 0) {
-      const reason = approvalReasons.join(",");
+    const approvedSnapshot = options.approvedSnapshot ?? null;
+    const approvalMatchesSnapshot =
+      approvedSnapshot !== null &&
+      approvedSnapshot.mergedTreeHash === mergedTreeHash &&
+      approvedSnapshot.specHash === options.spec.specHash &&
+      approvedSnapshot.sandboxMode === sandboxMode &&
+      approvedSnapshot.requestedScope === requestedScope &&
+      (approvedSnapshot.baseSha === undefined ||
+        approvedSnapshot.baseSha === null ||
+        approvedSnapshot.baseSha === baseSha);
+
+    const reason = approvalReasons.join(",");
+    const approvalSatisfied =
+      approvalMatchesSnapshot &&
+      (approvedSnapshot.reasons === undefined ||
+        approvedSnapshot.reasons === null ||
+        approvedSnapshot.reasons === reason);
+
+    if (approvalReasons.length > 0 && !approvalSatisfied) {
       await options.onApprovalRequired?.({
         baseRef,
         baseSha,
@@ -627,6 +698,7 @@ export class VerificationRunner {
       verifyRoot: options.verifyRoot,
       processScope: options.processScope,
       ...(options.daemonPorts ? { daemonPorts: options.daemonPorts } : {}),
+      ...(options.blockedSocketPaths ? { blockedSocketPaths: options.blockedSocketPaths } : {}),
       ...(options.osSandboxAvailableOverride !== undefined
         ? { osSandboxAvailable: options.osSandboxAvailableOverride }
         : {}),
@@ -636,15 +708,16 @@ export class VerificationRunner {
       ...(options.signal ? { signal: options.signal } : {}),
     });
 
-    const logBlobSha256 = options.onLogOutput
-      ? await options.onLogOutput(execRes.logBuffer)
-      : execRes.logBuffer.byteLength > 0
-        ? createHash("sha256").update(execRes.logBuffer).digest("hex")
-        : null;
+    const logBlobSha256 = options.onLogOutput ? await options.onLogOutput(execRes.logBuffer) : null;
+
+    const allSpecCommandsExecuted =
+      options.spec.commands.length > 0 &&
+      options.spec.commands.every((cmd) => execRes.executedCommandIds.includes(cmd.id));
 
     const adoptable =
       execRes.status === "passed" &&
       requestedScope === "full_adoptable" &&
+      allSpecCommandsExecuted &&
       !testDelta.upstreamLockedTestsTouched;
 
     return {

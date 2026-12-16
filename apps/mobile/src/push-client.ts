@@ -109,12 +109,16 @@ export function parseNavigationDeepLink(url: string): MobileDeepLinkEvent | null
   const hostId = parsed.searchParams.get("hostId") ?? undefined;
   const projectId = parsed.searchParams.get("projectId") ?? undefined;
   const threadId = parsed.searchParams.get("threadId") ?? undefined;
+  const decisionId = parsed.searchParams.get("decisionId") ?? undefined;
+  const verificationRunId = parsed.searchParams.get("verificationRunId") ?? undefined;
   const route = parsed.hostname || parsed.pathname.replace(/^\/+/, "") || undefined;
   return {
     url,
     ...(hostId ? { hostId } : {}),
     ...(projectId ? { projectId } : {}),
     ...(threadId ? { threadId } : {}),
+    ...(decisionId ? { decisionId } : {}),
+    ...(verificationRunId ? { verificationRunId } : {}),
     ...(route ? { route } : {}),
   };
 }
@@ -184,6 +188,8 @@ export function buildPushDeepLinkEvent(
     ...(hostId ? { hostId } : {}),
     ...(projectId ? { projectId } : {}),
     ...(threadId ? { threadId } : {}),
+    ...(decisionId ? { decisionId } : {}),
+    ...(verificationRunId ? { verificationRunId } : {}),
     route: "open",
   };
 }

@@ -722,6 +722,7 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
     });
     const acpScript = writePhase7MockAcpScript(dataDir);
     const ghCalls: string[][] = [];
+    let openPrUrl: string | null = null;
 
     const prRunner: CommandRunner = async (
       file,
@@ -731,10 +732,16 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
       if (file === "gh") {
         ghCalls.push([...args]);
         if (args[0] === "pr" && args[1] === "list") {
+          const stateIdx = args.indexOf("--state");
+          const requestedState = stateIdx >= 0 ? args[stateIdx + 1] : "open";
+          if (openPrUrl && requestedState === "open") {
+            return { stdout: JSON.stringify([{ url: openPrUrl }]), stderr: "", exitCode: 0 };
+          }
           return { stdout: "[]", stderr: "", exitCode: 0 };
         }
         if (args[0] === "pr" && args[1] === "create") {
-          return { stdout: "https://github.com/org/repo/pull/702\n", stderr: "", exitCode: 0 };
+          openPrUrl = "https://github.com/org/repo/pull/702";
+          return { stdout: `${openPrUrl}\n`, stderr: "", exitCode: 0 };
         }
         return { stdout: "", stderr: "", exitCode: 0 };
       }

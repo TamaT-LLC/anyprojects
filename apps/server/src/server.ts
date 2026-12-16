@@ -767,6 +767,10 @@ export async function startAnyProjectsServer(
               e2eeGateway.getTunnelPort(),
               ...wsGateway.getActivePreviewPorts(),
             ].filter((p): p is number => typeof p === "number" && Number.isInteger(p) && p > 0),
+          getBlockedSocketPaths: () =>
+            [controlSockPath, mcpSockPath].filter(
+              (p): p is string => typeof p === "string" && p.length > 0,
+            ),
           ...(options.osSandboxAvailableOverride !== undefined
             ? { osSandboxAvailableOverride: options.osSandboxAvailableOverride }
             : {}),
@@ -828,6 +832,11 @@ export async function startAnyProjectsServer(
         wsGateway.setSyncAndRepairDecisionHandler((commandId, payload, decision) =>
           commandQueue.withProjectOperation(payload.projectId, () =>
             sessionManager.syncAndRepairFromDecision(commandId, payload, decision),
+          ),
+        );
+        wsGateway.setRerunDecisionHandler((commandId, payload, decision) =>
+          commandQueue.withProjectOperation(payload.projectId, () =>
+            sessionManager.rerunVerificationFromDecision(commandId, payload, decision),
           ),
         );
 

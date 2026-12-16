@@ -1,6 +1,13 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { type Dirent, existsSync, lstatSync, readdirSync, realpathSync } from "node:fs";
+import {
+  type Dirent,
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readlinkSync,
+  realpathSync,
+} from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -176,11 +183,21 @@ export function buildSanitizedSandboxEnv(options: {
   return env;
 }
 
+const DOCKER_SOCKET_ABS_PATHS = ["/var/run/docker.sock", "/private/var/run/docker.sock"] as const;
+
+const DOCKER_SOCKET_HOME_REL_PATHS = [
+  ".docker/run/docker.sock",
+  ".colima/default/docker.sock",
+  ".orbstack/run/docker.sock",
+  ".rd/docker.sock",
+] as const;
+
 export interface BuildMacOsSbplOptions {
   readonly realDataDir: string;
   readonly realSandboxDir: string;
   readonly networkMode: VerificationNetworkMode;
   readonly daemonPorts?: readonly number[];
+  readonly blockedSocketPaths?: readonly string[];
   readonly realHomeDir?: string;
 }
 
@@ -217,28 +234,62 @@ export function buildMacOsSbplProfile(options: BuildMacOsSbplOptions): string {
     (port) => Number.isInteger(port) && port >= 1 && port <= 65_535,
   );
 
+  const blockedUnixSockets = new Set<string>();
+  for (const sockPath of options.blockedSocketPaths ?? []) {
+    if (sockPath && sockPath.trim().length > 0) {
+      const resolvedSock = resolve(sockPath);
+      blockedUnixSockets.add(resolvedSock);
+      blockedUnixSockets.add(resolveRealpathOrAncestor(resolvedSock));
+      const sockParent = resolveRealpathOrAncestor(dirname(resolvedSock));
+      // When sockets are placed in a dedicated fallback directory (e.g. /tmp/ap-<uid>-<hash>),
+      // block the socket file itself for file ops as well.
+      if (sockParent !== realSandboxDir) {
+        lines.push(`(deny file-read* file-write* (literal "${escapeSbplString(resolvedSock)}"))`);
+        lines.push(
+          `(deny file-read* file-write* (literal "${escapeSbplString(resolveRealpathOrAncestor(resolvedSock))}"))`,
+        );
+      }
+    }
+  }
+  for (const dockerSock of DOCKER_SOCKET_ABS_PATHS) {
+    blockedUnixSockets.add(dockerSock);
+  }
+  for (const rel of DOCKER_SOCKET_HOME_REL_PATHS) {
+    blockedUnixSockets.add(join(realHomeDir, rel));
+  }
+
   if (options.networkMode === "none") {
     lines.push("(deny network*)");
   } else if (options.networkMode === "loopback") {
     lines.push(
-      "(deny network-inbound)",
-      "(deny network-bind)",
+      "(deny network*)",
       '(allow network-bind (local ip "localhost:*"))',
       '(allow network-inbound (local ip "localhost:*"))',
-      '(deny network-outbound (remote tcp "*:*"))',
-      '(deny network-outbound (remote udp "*:*"))',
       '(allow network-outbound (remote tcp "localhost:*"))',
       '(allow network-outbound (remote udp "localhost:*"))',
+      `(allow network-bind (local unix-socket (subpath "${escapeSbplString(realSandboxDir)}")))`,
+      `(allow network-inbound (local unix-socket (subpath "${escapeSbplString(realSandboxDir)}")))`,
+      `(allow network-outbound (remote unix-socket (subpath "${escapeSbplString(realSandboxDir)}")))`,
     );
     for (const port of validPorts) {
       lines.push(`(deny network-outbound (remote ip "localhost:${port}"))`);
     }
   } else {
-    // "full": allow external network while still blocking daemon listening ports
+    // "full": allow external network while still blocking daemon listening ports and daemon/container UDS sockets
     for (const port of validPorts) {
       lines.push(`(deny network-outbound (remote ip "localhost:${port}"))`);
     }
   }
+
+  // Always explicitly deny daemon & container Unix domain sockets (even if under a fallback dir)
+  for (const sock of blockedUnixSockets) {
+    lines.push(
+      `(deny network-outbound (remote unix-socket (literal "${escapeSbplString(sock)}")))`,
+    );
+  }
+  lines.push(
+    `(deny network-outbound (remote unix-socket (subpath "${escapeSbplString(realDataDir)}")))`,
+  );
 
   return lines.join("\n");
 }
@@ -303,15 +354,34 @@ export function detectSandboxPolicyViolation(params: {
   );
 }
 
+function assertSymlinkStaysInsideSandbox(symlinkPath: string, realSandboxDir: string): string {
+  let resolvedTarget: string;
+  try {
+    resolvedTarget = realpathSync(symlinkPath);
+  } catch {
+    // Broken symlink: resolve the raw link target relative to its parent and check ancestor realpath.
+    const rawTarget = readlinkSync(symlinkPath);
+    const candidate = isAbsolute(rawTarget) ? rawTarget : resolve(dirname(symlinkPath), rawTarget);
+    resolvedTarget = resolveRealpathOrAncestor(candidate);
+  }
+  if (!isPathInside(resolvedTarget, realSandboxDir)) {
+    throw new SandboxConfigurationError(
+      "sandbox_workspace_escape",
+      `Workspace symlink (${symlinkPath} -> ${resolvedTarget}) escapes sandbox (${realSandboxDir})`,
+    );
+  }
+  return resolvedTarget;
+}
+
 /**
- * Validates that neither `node_modules` nor any symlink inside `node_modules` resolves
- * outside `<realSandboxDir>` (§2.2 #3).
+ * Validates that no symlink anywhere under `realWorkspaceDir` (including `node_modules` and
+ * nested workspace symlinks, even dangling links) resolves outside `<realSandboxDir>` (§2.2 #3).
  */
 export function validateSandboxWorkspaceSymlinks(
   realWorkspaceDir: string,
   realSandboxDir: string,
 ): void {
-  const visitDir = (dirPath: string, insideNodeModules: boolean): void => {
+  const visitDir = (dirPath: string): void => {
     let entries: Dirent[];
     try {
       entries = readdirSync(dirPath, { withFileTypes: true });
@@ -320,51 +390,28 @@ export function validateSandboxWorkspaceSymlinks(
     }
     for (const entry of entries) {
       const fullPath = join(dirPath, entry.name);
+      if (entry.isSymbolicLink()) {
+        assertSymlinkStaysInsideSandbox(fullPath, realSandboxDir);
+        continue;
+      }
       if (entry.name === "node_modules") {
         const st = lstatSync(fullPath);
         if (st.isSymbolicLink()) {
-          const resolvedTarget = realpathSync(fullPath);
-          if (!isPathInside(resolvedTarget, realSandboxDir)) {
-            throw new SandboxConfigurationError(
-              "sandbox_workspace_escape",
-              `node_modules symlink (${fullPath} -> ${resolvedTarget}) escapes sandbox (${realSandboxDir})`,
-            );
-          }
-        }
-        if (st.isDirectory()) {
-          visitDir(fullPath, true);
-        }
-        continue;
-      }
-      if (insideNodeModules) {
-        if (entry.isSymbolicLink()) {
-          const resolvedTarget = realpathSync(fullPath);
-          if (!isPathInside(resolvedTarget, realSandboxDir)) {
-            throw new SandboxConfigurationError(
-              "sandbox_workspace_escape",
-              `Workspace package symlink (${fullPath} -> ${resolvedTarget}) escapes sandbox (${realSandboxDir})`,
-            );
-          }
+          assertSymlinkStaysInsideSandbox(fullPath, realSandboxDir);
           continue;
         }
-        if (entry.isDirectory()) {
-          // Do not traverse deep inside `.pnpm/<pkg>/node_modules` store blobs infinitely unless symlinked;
-          // still inspect top-level scoped packages (`@scope`) and nested package `node_modules`.
-          if (entry.name.startsWith("@") || entry.name === ".pnpm") {
-            visitDir(fullPath, true);
-          } else {
-            visitDir(fullPath, false);
-          }
+        if (st.isDirectory()) {
+          visitDir(fullPath);
         }
         continue;
       }
       if (entry.isDirectory() && entry.name !== ".git") {
-        visitDir(fullPath, false);
+        visitDir(fullPath);
       }
     }
   };
 
-  visitDir(realWorkspaceDir, false);
+  visitDir(realWorkspaceDir);
 }
 
 export async function materializeMergedTree(params: {
@@ -409,10 +456,10 @@ export async function materializeMergedTree(params: {
   }
 }
 
-async function resolveHostPnpmStoreDir(): Promise<string | null> {
+async function resolveHostPnpmStoreDir(hostEnv?: NodeJS.ProcessEnv): Promise<string | null> {
   try {
     const { stdout } = await execFileAsync("pnpm", ["store", "path"], {
-      env: createIsolatedGitEnv(),
+      env: createIsolatedGitEnv(hostEnv ?? process.env),
       timeout: 10_000,
     });
     const trimmed = stdout.trim();
@@ -432,6 +479,7 @@ export interface RunCommandInSandboxOptions {
   readonly verifyRoot: string;
   readonly processScope: string;
   readonly daemonPorts?: readonly number[];
+  readonly blockedSocketPaths?: readonly string[];
   readonly osSandboxAvailable?: boolean;
   readonly sandboxMode: "os_sandbox" | "human_approved_unsandboxed";
   readonly hostEnv?: NodeJS.ProcessEnv;
@@ -451,17 +499,75 @@ export interface RunCommandsInSandboxResult {
   readonly envFingerprint: string;
 }
 
-function appendBoundedLog(chunks: Buffer[], totalBytes: number, chunk: Buffer): number {
-  if (totalBytes >= MAX_CAPTURE_LOG_BYTES) {
-    return totalBytes;
+const MAX_LOG_HEAD_BYTES = Math.floor(MAX_CAPTURE_LOG_BYTES / 2);
+const MAX_LOG_TAIL_BYTES = MAX_CAPTURE_LOG_BYTES - MAX_LOG_HEAD_BYTES;
+const CMD_TAIL_CAPTURE_BYTES = LOG_DIGEST_TAIL_BYTES * 2;
+const STDIO_CLOSE_GRACE_MS = 500;
+
+/**
+ * Retains both the leading and trailing halves of a byte stream up to `maxBytes`
+ * so the real tail of failing command output is never dropped when logs exceed 1 MiB.
+ */
+class HeadTailBuffer {
+  private readonly headChunks: Buffer[] = [];
+  private headBytes = 0;
+  private tailChunks: Buffer[] = [];
+  private tailBytes = 0;
+  private truncated = false;
+
+  constructor(
+    private readonly maxHeadBytes: number,
+    private readonly maxTailBytes: number,
+  ) {}
+
+  append(chunk: Buffer): void {
+    if (chunk.byteLength === 0) {
+      return;
+    }
+    let rest = chunk;
+    if (this.headBytes < this.maxHeadBytes) {
+      const take = Math.min(this.maxHeadBytes - this.headBytes, rest.byteLength);
+      this.headChunks.push(rest.subarray(0, take));
+      this.headBytes += take;
+      rest = rest.subarray(take);
+    }
+    if (rest.byteLength === 0) {
+      return;
+    }
+    if (this.maxTailBytes <= 0) {
+      this.truncated = true;
+      return;
+    }
+    if (rest.byteLength >= this.maxTailBytes) {
+      this.tailChunks = [rest.subarray(rest.byteLength - this.maxTailBytes)];
+      this.tailBytes = this.maxTailBytes;
+      this.truncated = true;
+      return;
+    }
+    this.tailChunks.push(rest);
+    this.tailBytes += rest.byteLength;
+    while (this.tailBytes > this.maxTailBytes && this.tailChunks.length > 0) {
+      const excess = this.tailBytes - this.maxTailBytes;
+      const first = this.tailChunks[0];
+      if (!first) break;
+      if (first.byteLength <= excess) {
+        this.tailChunks.shift();
+        this.tailBytes -= first.byteLength;
+      } else {
+        this.tailChunks[0] = first.subarray(excess);
+        this.tailBytes -= excess;
+      }
+      this.truncated = true;
+    }
   }
-  const remaining = MAX_CAPTURE_LOG_BYTES - totalBytes;
-  if (chunk.byteLength <= remaining) {
-    chunks.push(chunk);
-    return totalBytes + chunk.byteLength;
+
+  toBuffer(): Buffer {
+    if (!this.truncated) {
+      return Buffer.concat([...this.headChunks, ...this.tailChunks]);
+    }
+    const marker = Buffer.from("\n... [verification output truncated] ...\n", "utf8");
+    return Buffer.concat([...this.headChunks, marker, ...this.tailChunks]);
   }
-  chunks.push(chunk.subarray(0, remaining));
-  return MAX_CAPTURE_LOG_BYTES;
 }
 
 export function buildVerifyScopeRoot(verifyRoot: string, processScope: string): string {
@@ -528,8 +634,15 @@ export async function runCommandsInVerificationSandbox(
   const homeDir = join(realSandboxDir, ".home");
   const tmpDir = join(realSandboxDir, ".tmp");
 
-  const useOsSandbox =
-    options.sandboxMode === "os_sandbox" && isOsSandboxAvailable(options.osSandboxAvailable);
+  const sandboxAvailable = isOsSandboxAvailable(options.osSandboxAvailable);
+  if (options.sandboxMode === "os_sandbox" && !sandboxAvailable) {
+    await rm(sandboxDir, { recursive: true, force: true }).catch(() => undefined);
+    throw new SandboxConfigurationError(
+      "sandbox_unavailable",
+      "OS sandbox was required (sandboxMode=os_sandbox), but sandbox-exec is unavailable.",
+    );
+  }
+  const useOsSandbox = options.sandboxMode === "os_sandbox";
 
   const envFingerprint = sha256Hex(
     JSON.stringify({
@@ -542,8 +655,7 @@ export async function runCommandsInVerificationSandbox(
     }),
   );
 
-  const logChunks: Buffer[] = [];
-  let capturedBytes = 0;
+  const fullLog = new HeadTailBuffer(MAX_LOG_HEAD_BYTES, MAX_LOG_TAIL_BYTES);
   const executedCommandIds: string[] = [];
 
   try {
@@ -564,8 +676,12 @@ export async function runCommandsInVerificationSandbox(
     const realHomeDir = realpathSync(homeDir);
     const realTmpDir = realpathSync(tmpDir);
 
+    // Validate ALL workspace symlinks immediately after materialization and BEFORE any package install
+    // so a malicious symlink (e.g. `node_modules -> /host/dir`) can never be followed or written to.
+    validateSandboxWorkspaceSymlinks(realWorkspaceDir, realSandboxDir);
+
     if (existsSync(join(realWorkspaceDir, "pnpm-lock.yaml"))) {
-      const storeDir = await resolveHostPnpmStoreDir();
+      const storeDir = await resolveHostPnpmStoreDir(options.hostEnv);
       const pnpmEnv = buildSanitizedSandboxEnv({
         homeDir: realHomeDir,
         tmpDir: realTmpDir,
@@ -574,22 +690,47 @@ export async function runCommandsInVerificationSandbox(
       if (storeDir) {
         pnpmEnv.npm_config_store_dir = storeDir;
       }
+      // Disable pnpmfile hooks and import via copy so the host pnpm store never needs write access.
+      pnpmEnv.npm_config_ignore_pnpmfile = "true";
+      pnpmEnv.npm_config_package_import_method = "copy";
+
+      const pnpmArgs = [
+        "install",
+        "--offline",
+        "--frozen-lockfile",
+        "--ignore-scripts",
+        "--ignore-pnpmfile",
+      ];
+      const installExecutable = useOsSandbox ? MACOS_SANDBOX_EXEC_PATH : "pnpm";
+      const installArgs = useOsSandbox
+        ? [
+            "-p",
+            buildMacOsSbplProfile({
+              realDataDir,
+              realSandboxDir,
+              networkMode: "none",
+              ...(options.daemonPorts ? { daemonPorts: options.daemonPorts } : {}),
+              ...(options.blockedSocketPaths
+                ? { blockedSocketPaths: options.blockedSocketPaths }
+                : {}),
+            }),
+            "pnpm",
+            ...pnpmArgs,
+          ]
+        : pnpmArgs;
+
       try {
-        await execFileAsync(
-          "pnpm",
-          ["install", "--offline", "--frozen-lockfile", "--ignore-scripts"],
-          {
-            cwd: realWorkspaceDir,
-            env: pnpmEnv,
-            maxBuffer: 16 * 1024 * 1024,
-            timeout: 120_000,
-            ...(options.signal ? { signal: options.signal } : {}),
-          },
-        );
+        await execFileAsync(installExecutable, installArgs, {
+          cwd: realWorkspaceDir,
+          env: pnpmEnv,
+          maxBuffer: 16 * 1024 * 1024,
+          timeout: 120_000,
+          ...(options.signal ? { signal: options.signal } : {}),
+        });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         const buf = Buffer.from(`pnpm install --offline failed: ${msg}\n`, "utf8");
-        capturedBytes = appendBoundedLog(logChunks, capturedBytes, buf);
+        fullLog.append(buf);
         return {
           status: "error",
           failureKind: null,
@@ -597,7 +738,7 @@ export async function runCommandsInVerificationSandbox(
           exitCode: null,
           failedCommandId: null,
           executedCommandIds,
-          logBuffer: Buffer.concat(logChunks),
+          logBuffer: fullLog.toBuffer(),
           logDigest: normalizeVerificationLogDigest({
             exitCode: null,
             failedCommandId: null,
@@ -609,6 +750,7 @@ export async function runCommandsInVerificationSandbox(
       }
     }
 
+    // Re-validate after dependency linking as well.
     validateSandboxWorkspaceSymlinks(realWorkspaceDir, realSandboxDir);
 
     for (const cmd of options.commands) {
@@ -640,6 +782,9 @@ export async function runCommandsInVerificationSandbox(
               realSandboxDir,
               networkMode,
               ...(options.daemonPorts ? { daemonPorts: options.daemonPorts } : {}),
+              ...(options.blockedSocketPaths
+                ? { blockedSocketPaths: options.blockedSocketPaths }
+                : {}),
             }),
             cmd.executable,
             ...cmd.args,
@@ -648,10 +793,9 @@ export async function runCommandsInVerificationSandbox(
 
       executedCommandIds.push(cmd.id);
       const header = Buffer.from(`\n=== [${cmd.id}] ${cmd.label} ===\n`, "utf8");
-      capturedBytes = appendBoundedLog(logChunks, capturedBytes, header);
+      fullLog.append(header);
 
-      const cmdChunks: Buffer[] = [];
-      let cmdCapturedBytes = 0;
+      const cmdTail = new HeadTailBuffer(0, CMD_TAIL_CAPTURE_BYTES);
 
       const shimmed = spawnWithShim({
         command: executable,
@@ -662,13 +806,28 @@ export async function runCommandsInVerificationSandbox(
         ...(options.shimPath ? { shimPath: options.shimPath } : {}),
       });
 
+      shimmed.child.stdin?.on("error", () => undefined);
+      shimmed.child.stdin?.end();
+
+      const closePromise = new Promise<void>((resolveClose) => {
+        let done = false;
+        const finish = () => {
+          if (!done) {
+            done = true;
+            resolveClose();
+          }
+        };
+        shimmed.child.once("close", finish);
+        shimmed.child.once("error", finish);
+      });
+
       shimmed.child.stdout.on("data", (chunk: Buffer) => {
-        capturedBytes = appendBoundedLog(logChunks, capturedBytes, chunk);
-        cmdCapturedBytes = appendBoundedLog(cmdChunks, cmdCapturedBytes, chunk);
+        fullLog.append(chunk);
+        cmdTail.append(chunk);
       });
       shimmed.child.stderr.on("data", (chunk: Buffer) => {
-        capturedBytes = appendBoundedLog(logChunks, capturedBytes, chunk);
-        cmdCapturedBytes = appendBoundedLog(cmdChunks, cmdCapturedBytes, chunk);
+        fullLog.append(chunk);
+        cmdTail.append(chunk);
       });
 
       let timedOut = false;
@@ -691,6 +850,14 @@ export async function runCommandsInVerificationSandbox(
       let exitRes: { readonly code: number | null; readonly signal: NodeJS.Signals | null };
       try {
         exitRes = await shimmed.exited;
+        await new Promise<void>((resolveWait) => {
+          const grace = setTimeout(resolveWait, STDIO_CLOSE_GRACE_MS);
+          grace.unref();
+          void closePromise.then(() => {
+            clearTimeout(grace);
+            resolveWait();
+          });
+        });
       } finally {
         clearTimeout(timer);
         if (options.signal) {
@@ -704,8 +871,9 @@ export async function runCommandsInVerificationSandbox(
           : new Error("Verification aborted");
       }
 
-      const cmdOutputText = Buffer.concat(cmdChunks).toString("utf8");
-      const fullLogBuffer = Buffer.concat(logChunks);
+      const cmdTailBuffer = cmdTail.toBuffer();
+      const cmdOutputText = cmdTailBuffer.toString("utf8");
+      const fullLogBuffer = fullLog.toBuffer();
 
       if (timedOut) {
         return {
@@ -719,7 +887,7 @@ export async function runCommandsInVerificationSandbox(
           logDigest: normalizeVerificationLogDigest({
             exitCode: exitRes.code,
             failedCommandId: cmd.id,
-            logBuffer: fullLogBuffer,
+            logBuffer: cmdTailBuffer,
             sandboxPaths: [realSandboxDir, sandboxDir],
           }),
           envFingerprint,
@@ -745,7 +913,7 @@ export async function runCommandsInVerificationSandbox(
           logDigest: normalizeVerificationLogDigest({
             exitCode: exitRes.code,
             failedCommandId: cmd.id,
-            logBuffer: fullLogBuffer,
+            logBuffer: cmdTailBuffer,
             sandboxPaths: [realSandboxDir, sandboxDir],
           }),
           envFingerprint,
@@ -764,7 +932,7 @@ export async function runCommandsInVerificationSandbox(
           logDigest: normalizeVerificationLogDigest({
             exitCode: exitRes.code,
             failedCommandId: cmd.id,
-            logBuffer: fullLogBuffer,
+            logBuffer: cmdTailBuffer,
             sandboxPaths: [realSandboxDir, sandboxDir],
           }),
           envFingerprint,
@@ -783,7 +951,7 @@ export async function runCommandsInVerificationSandbox(
           logDigest: normalizeVerificationLogDigest({
             exitCode: exitRes.code,
             failedCommandId: cmd.id,
-            logBuffer: fullLogBuffer,
+            logBuffer: cmdTailBuffer,
             sandboxPaths: [realSandboxDir, sandboxDir],
           }),
           envFingerprint,
@@ -791,7 +959,7 @@ export async function runCommandsInVerificationSandbox(
       }
     }
 
-    const fullLogBuffer = Buffer.concat(logChunks);
+    const fullLogBuffer = fullLog.toBuffer();
     return {
       status: "passed",
       failureKind: null,
@@ -810,7 +978,8 @@ export async function runCommandsInVerificationSandbox(
     };
   } catch (err) {
     if (err instanceof SandboxConfigurationError) {
-      const fullLogBuffer = Buffer.concat([...logChunks, Buffer.from(`${err.message}\n`, "utf8")]);
+      fullLog.append(Buffer.from(`${err.message}\n`, "utf8"));
+      const fullLogBuffer = fullLog.toBuffer();
       return {
         status: "error",
         failureKind: null,

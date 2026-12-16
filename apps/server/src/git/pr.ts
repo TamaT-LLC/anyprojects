@@ -392,7 +392,14 @@ export class GitHubPrService {
     );
     const branchRemote = branchRemoteRes.exitCode === 0 ? branchRemoteRes.stdout.trim() : "";
     const resolvedRemote =
-      branchRemote.length > 0 && !branchRemote.startsWith("-") ? branchRemote : fallbackRemote;
+      branchRemote.length > 0 && branchRemote !== "." && !branchRemote.startsWith("-")
+        ? branchRemote
+        : fallbackRemote;
+    if (resolvedRemote === ".") {
+      throw new Error(
+        `Cannot fetch remote base branch "${baseBranch}" from local tracking remote "."`,
+      );
+    }
     return {
       remote: resolvedRemote,
       remoteRef: `refs/remotes/${resolvedRemote}/${baseBranch}`,
@@ -674,7 +681,7 @@ export class GitHubPrService {
       throw new Error(`git config --get branch.${baseBranch}.remote failed: ${detail}`);
     }
     const branchRemote = branchRemoteRes.exitCode === 0 ? branchRemoteRes.stdout.trim() : "";
-    if (branchRemote.length > 0 && !branchRemote.startsWith("-")) {
+    if (branchRemote.length > 0 && branchRemote !== "." && !branchRemote.startsWith("-")) {
       const urlRes = await this.runRunner("git", ["remote", "get-url", branchRemote], cwd, cmdOpts);
       if (urlRes.executionError) {
         const detail =

@@ -467,6 +467,8 @@ export class WsGateway {
   private runVerificationHandler: RunVerificationHandler | undefined;
   private adoptWorktreeHandler: AdoptWorktreeDecisionHandler | undefined;
   private syncAndRepairDecisionHandler: SyncAndRepairDecisionHandler | undefined;
+  private rerunDecisionHandler: SyncAndRepairDecisionHandler | undefined;
+  private readonly activeDecisionOps = new Set<string>();
   private remoteAuthenticator: RemoteAuthenticator | null;
   private systemCommandHandler: SystemCommandHandler | undefined;
   private subscriptionPollHandler: SubscriptionPollHandler | undefined;
@@ -608,6 +610,10 @@ export class WsGateway {
 
   setSyncAndRepairDecisionHandler(handler: SyncAndRepairDecisionHandler): void {
     this.syncAndRepairDecisionHandler = handler;
+  }
+
+  setRerunDecisionHandler(handler: SyncAndRepairDecisionHandler): void {
+    this.rerunDecisionHandler = handler;
   }
 
   setRemoteAuthenticator(authenticator: RemoteAuthenticator | null): void {
@@ -2325,113 +2331,196 @@ export class WsGateway {
     commandId: string,
     payload: Extract<ClientCommandPayload, { type: "ResolveDecision" }>,
   ): Promise<ExecutedCommandResult> {
-    const decision = this.lookupDecision(payload.decisionId);
-    if (decision) {
-      const decisionProjectId = decision.projectId ?? CHAT_SCOPE;
-      if (decisionProjectId !== payload.projectId) {
-        throw new OrchestratorError(
-          "NOT_FOUND",
-          `Decision ${payload.decisionId} not found in project ${payload.projectId}`,
-        );
-      }
-
-      const scope = client.authContext.mode === "local" ? "local" : client.authContext.scope;
-      const hasCustomNote =
-        typeof payload.responseNote === "string" && payload.responseNote.trim().length > 0;
-      const recordToDecisionsDoc = payload.recordToDecisionsDoc === true;
-      let hasExtraCommands =
-        Array.isArray(payload.extraAllowedCommands) && payload.extraAllowedCommands.length > 0;
-      if (!hasExtraCommands && decision.kind === "plan_approval") {
-        const plan = this.lookupExecutionPlan(decision.sourceRefId, decision.projectId);
-        if (plan && plan.permissionEnvelope.extraAllowedCommands.length > 0) {
-          hasExtraCommands = true;
-        }
-      }
-
-      let serverDerivedSandboxMode: VerificationSandboxMode | null = null;
-      if (decision.kind === "permission") {
-        const linkedRunId = decision.evidence?.verificationRunId ?? decision.sourceRefId;
-        if (linkedRunId) {
-          const run = this.lookupVerificationRun(linkedRunId, decision.projectId);
-          serverDerivedSandboxMode = run?.sandboxMode ?? null;
-        }
-      }
-
-      const authDecision = authorizeDecisionResolution({
-        scope,
-        kind: decision.kind,
-        serverDerivedSandboxMode,
-        hasCustomNote,
-        recordToDecisionsDoc,
-        hasExtraCommands,
-      });
-      if (!authDecision.allowed) {
-        throw new CommandQueueError(authDecision.code, authDecision.reason);
-      }
-
-      if (decision.kind === "adopt") {
-        const chosenOption = decision.options.find((opt) => opt.id === payload.optionId);
-        const chosenAction = chosenOption?.action ?? payload.optionId;
-        if (chosenAction === "merge_local" || chosenAction === "merge") {
-          if (
-            this.adoptArenaWinnerHandler &&
-            decision.threadId &&
-            this.commandQueue.getState().arenas[decision.sourceRefId]
-          ) {
-            return this.adoptArenaWinnerHandler(commandId, {
-              type: "AdoptArenaWinner",
-              projectId: payload.projectId,
-              arenaGroupId: decision.sourceRefId,
-              winnerThreadId: decision.threadId,
-              strategy: "merge",
-            });
-          }
-          if (this.adoptWorktreeHandler) {
-            return this.adoptWorktreeHandler(commandId, payload, decision);
-          }
-        } else if (chosenAction === "create_pr" || chosenAction === "pr") {
-          if (
-            this.adoptArenaWinnerHandler &&
-            decision.threadId &&
-            this.commandQueue.getState().arenas[decision.sourceRefId]
-          ) {
-            return this.adoptArenaWinnerHandler(commandId, {
-              type: "AdoptArenaWinner",
-              projectId: payload.projectId,
-              arenaGroupId: decision.sourceRefId,
-              winnerThreadId: decision.threadId,
-              strategy: "pr",
-            });
-          }
-          if (this.createPullRequestHandler && decision.threadId) {
-            const title =
-              hasCustomNote && payload.responseNote
-                ? payload.responseNote.trim()
-                : decision.question;
-            const body = decision.evidence?.summary ?? "";
-            return this.createPullRequestHandler(commandId, {
-              type: "CreatePullRequest",
-              projectId: payload.projectId,
-              threadId: decision.threadId,
-              title,
-              body,
-            });
-          }
-        }
-      } else if (decision.kind === "repair_exhausted") {
-        const chosenOption = decision.options.find((opt) => opt.id === payload.optionId);
-        const chosenAction = chosenOption?.action ?? payload.optionId;
-        if (
-          (chosenAction === "sync_and_repair" || payload.optionId === "sync_and_repair") &&
-          (decision.reason === "merge_conflict" || decision.reason === "base_advanced_failure") &&
-          this.syncAndRepairDecisionHandler
-        ) {
-          return this.syncAndRepairDecisionHandler(commandId, payload, decision);
-        }
-      }
+    // Idempotent replay of an already-committed command goes directly through CommandQueue.
+    if (this.mainDb.getCommandReceipt(commandId)) {
+      return this.commandQueue.enqueueClientCommand(commandId, payload);
     }
 
-    return this.commandQueue.enqueueClientCommand(commandId, payload);
+    if (this.activeDecisionOps.has(payload.decisionId)) {
+      throw new OrchestratorError(
+        "THREAD_BUSY",
+        `Decision ${payload.decisionId} already has a resolution in progress`,
+      );
+    }
+    this.activeDecisionOps.add(payload.decisionId);
+    try {
+      const decision = this.lookupDecision(payload.decisionId);
+      if (decision) {
+        const decisionProjectId = decision.projectId ?? CHAT_SCOPE;
+        if (decisionProjectId !== payload.projectId) {
+          throw new OrchestratorError(
+            "NOT_FOUND",
+            `Decision ${payload.decisionId} not found in project ${payload.projectId}`,
+          );
+        }
+
+        const scope = client.authContext.mode === "local" ? "local" : client.authContext.scope;
+        const hasCustomNote =
+          typeof payload.responseNote === "string" && payload.responseNote.trim().length > 0;
+        const recordToDecisionsDoc = payload.recordToDecisionsDoc === true;
+        let hasExtraCommands =
+          Array.isArray(payload.extraAllowedCommands) && payload.extraAllowedCommands.length > 0;
+        if (!hasExtraCommands && decision.kind === "plan_approval") {
+          const plan = this.lookupExecutionPlan(decision.sourceRefId, decision.projectId);
+          if (plan && plan.permissionEnvelope.extraAllowedCommands.length > 0) {
+            hasExtraCommands = true;
+          }
+        }
+
+        let serverDerivedSandboxMode: VerificationSandboxMode | null = null;
+        if (decision.kind === "permission") {
+          const linkedRunId = decision.evidence?.verificationRunId ?? decision.sourceRefId;
+          if (linkedRunId) {
+            const run = this.lookupVerificationRun(linkedRunId, decision.projectId);
+            serverDerivedSandboxMode = run?.sandboxMode ?? null;
+          }
+        }
+
+        const authDecision = authorizeDecisionResolution({
+          scope,
+          kind: decision.kind,
+          serverDerivedSandboxMode,
+          hasCustomNote,
+          recordToDecisionsDoc,
+          hasExtraCommands,
+        });
+        if (!authDecision.allowed) {
+          throw new CommandQueueError(authDecision.code, authDecision.reason);
+        }
+
+        // Reject stale/invalid status and unknown optionId BEFORE executing any side-effecting Git handler.
+        if (decision.status !== "pending") {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `Decision ${decision.id} is already ${decision.status}`,
+          );
+        }
+        const chosenOption = decision.options.find((opt) => opt.id === payload.optionId);
+        if (!chosenOption) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `Invalid optionId "${payload.optionId}" for decision ${decision.id}`,
+          );
+        }
+        const chosenAction = chosenOption.action ?? chosenOption.id;
+
+        if (decision.kind === "adopt") {
+          const state = this.commandQueue.getState();
+          const thread = decision.threadId ? state.threads[decision.threadId] : undefined;
+          const arena =
+            state.arenas[decision.sourceRefId] ??
+            (thread?.arenaGroupId ? state.arenas[thread.arenaGroupId] : undefined);
+          if (arena && arena.status !== "adopted" && arena.status !== "discarded") {
+            if (payload.optionId.startsWith("adopt:")) {
+              return await this.executeAdoptArenaWinner(commandId, {
+                type: "AdoptArenaWinner",
+                projectId: payload.projectId,
+                arenaGroupId: arena.id,
+                winnerThreadId: payload.optionId.slice("adopt:".length),
+                strategy: "merge",
+              });
+            }
+            if (chosenAction === "discard") {
+              return await this.executeDiscardArena(commandId, {
+                type: "DiscardArena",
+                projectId: payload.projectId,
+                arenaGroupId: arena.id,
+              });
+            }
+            if ((chosenAction === "merge_local" || chosenAction === "merge") && decision.threadId) {
+              return await this.executeAdoptArenaWinner(commandId, {
+                type: "AdoptArenaWinner",
+                projectId: payload.projectId,
+                arenaGroupId: arena.id,
+                winnerThreadId: decision.threadId,
+                strategy: "merge",
+              });
+            }
+            if ((chosenAction === "create_pr" || chosenAction === "pr") && decision.threadId) {
+              return await this.executeAdoptArenaWinner(commandId, {
+                type: "AdoptArenaWinner",
+                projectId: payload.projectId,
+                arenaGroupId: arena.id,
+                winnerThreadId: decision.threadId,
+                strategy: "pr",
+              });
+            }
+          }
+
+          if (chosenAction === "merge_local" || chosenAction === "merge") {
+            if (!this.adoptWorktreeHandler) {
+              throw new CommandQueueError(
+                "UNSUPPORTED",
+                "AdoptWorktree handler is not configured on this server",
+              );
+            }
+            return await this.adoptWorktreeHandler(commandId, payload, decision);
+          }
+          if (chosenAction === "create_pr" || chosenAction === "pr") {
+            if (!this.createPullRequestHandler || !decision.threadId) {
+              throw new CommandQueueError(
+                "UNSUPPORTED",
+                "CreatePullRequest handler is not configured on this server",
+              );
+            }
+            const { release } = await this.commandQueue.reserveDecisionOperation(
+              payload.projectId,
+              decision.id,
+              payload.optionId,
+              decision.threadId,
+            );
+            try {
+              const title =
+                hasCustomNote && payload.responseNote
+                  ? payload.responseNote.trim()
+                  : thread?.title?.trim() || "Adopt verified changes";
+              const body = decision.evidence?.summary ?? "";
+              await this.createPullRequestHandler(`${commandId}:pr`, {
+                type: "CreatePullRequest",
+                projectId: payload.projectId,
+                threadId: decision.threadId,
+                title,
+                body,
+              });
+              return await this.commandQueue.enqueue({
+                commandId,
+                source: "runtime",
+                command: {
+                  type: "ResolveDecision",
+                  projectId: payload.projectId,
+                  decisionId: payload.decisionId,
+                  optionId: payload.optionId,
+                  ...(payload.responseNote !== undefined
+                    ? { responseNote: payload.responseNote }
+                    : {}),
+                  ...(payload.recordToDecisionsDoc !== undefined
+                    ? { recordToDecisionsDoc: payload.recordToDecisionsDoc }
+                    : {}),
+                  gitActionCompleted: true,
+                },
+              });
+            } finally {
+              release();
+            }
+          }
+        } else if (decision.kind === "repair_exhausted") {
+          if (
+            chosenAction === "sync_and_repair" &&
+            (decision.reason === "merge_conflict" || decision.reason === "base_advanced_failure") &&
+            this.syncAndRepairDecisionHandler
+          ) {
+            return await this.syncAndRepairDecisionHandler(commandId, payload, decision);
+          }
+          if (chosenAction === "rerun" && this.rerunDecisionHandler) {
+            return await this.rerunDecisionHandler(commandId, payload, decision);
+          }
+        }
+      }
+
+      return await this.commandQueue.enqueueClientCommand(commandId, payload);
+    } finally {
+      this.activeDecisionOps.delete(payload.decisionId);
+    }
   }
 
   /** Remote devices are re-validated on every frame so expiry/revocation is enforced live. */

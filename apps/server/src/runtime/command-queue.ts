@@ -740,6 +740,7 @@ export class CommandQueue {
   private rejectingExternal = false;
   private readonly listeners = new Set<CommandCommittedListener>();
   private readonly adoptingThreads = new Set<string>();
+  private readonly activeDecisions = new Set<string>();
   private readonly activeProjectOperations = new Map<string, number>();
   private readonly reservedCommandIds = new Map<
     string,
@@ -1688,12 +1689,30 @@ export class CommandQueue {
       );
     }
     if (
-      (command.type === "SendPrompt" || command.type === "FlushPendingFailoverHandover") &&
+      (command.type === "SendPrompt" ||
+        command.type === "FlushPendingFailoverHandover" ||
+        command.type === "RunVerification") &&
       this.adoptingThreads.has(command.threadId)
     ) {
       throw new OrchestratorError(
         "THREAD_BUSY",
         `Thread ${command.threadId} is currently being adopted as an Arena winner`,
+      );
+    }
+    if (command.type === "SteerWorker" && this.adoptingThreads.has(command.workerThreadId)) {
+      throw new OrchestratorError(
+        "THREAD_BUSY",
+        `Thread ${command.workerThreadId} currently has a decision Git operation in progress`,
+      );
+    }
+    if (
+      command.type === "ResolveDecision" &&
+      this.activeDecisions.has(command.decisionId) &&
+      command.gitActionCompleted !== true
+    ) {
+      throw new OrchestratorError(
+        "THREAD_BUSY",
+        `Decision ${command.decisionId} already has a resolution in progress`,
       );
     }
     if (command.type === "AcceptFailover") {
@@ -1769,6 +1788,85 @@ export class CommandQueue {
           released = true;
           this.adoptingThreads.delete(winnerThreadId);
         }
+      };
+    };
+
+    const nextPromise = this.tail.then(run, run);
+    this.tail = nextPromise.then(
+      () => undefined,
+      () => undefined,
+    );
+    return nextPromise;
+  }
+
+  /**
+   * Atomically validates that `decisionId` is still `pending`, `optionId` is valid, and
+   * (when `threadId` is given) the thread has no active turn or ongoing adoption/decision Git op,
+   * reserving both until the returned release callback runs.
+   */
+  reserveDecisionOperation(
+    projectId: string,
+    decisionId: string,
+    optionId: string,
+    threadId?: string | null,
+  ): Promise<{ readonly release: () => void }> {
+    const run = (): { readonly release: () => void } => {
+      const decision = this.state.decisions[decisionId];
+      const matchesProject =
+        decision !== undefined &&
+        (projectId === CHAT_SCOPE ? decision.projectId === null : decision.projectId === projectId);
+      if (!decision || !matchesProject) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Decision ${decisionId} not found in project ${projectId}`,
+        );
+      }
+      if (decision.status !== "pending") {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Decision ${decision.id} is already ${decision.status}`,
+        );
+      }
+      if (!decision.options.some((opt) => opt.id === optionId)) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Invalid optionId "${optionId}" for decision ${decision.id}`,
+        );
+      }
+      if (this.activeDecisions.has(decisionId)) {
+        throw new OrchestratorError(
+          "THREAD_BUSY",
+          `Decision ${decision.id} already has a resolution in progress`,
+        );
+      }
+      if (threadId) {
+        const activeTurn = this.getActiveTurnForThread(threadId);
+        if (activeTurn) {
+          throw new OrchestratorError(
+            "THREAD_BUSY",
+            `Cannot execute decision ${decision.id} on thread ${threadId} while turn ${activeTurn.id} is active (${activeTurn.status})`,
+          );
+        }
+        if (this.adoptingThreads.has(threadId)) {
+          throw new OrchestratorError(
+            "THREAD_BUSY",
+            `Thread ${threadId} already has an adoption or decision Git operation in progress`,
+          );
+        }
+        this.adoptingThreads.add(threadId);
+      }
+      this.activeDecisions.add(decisionId);
+      let released = false;
+      return {
+        release: () => {
+          if (!released) {
+            released = true;
+            this.activeDecisions.delete(decisionId);
+            if (threadId) {
+              this.adoptingThreads.delete(threadId);
+            }
+          }
+        },
       };
     };
 

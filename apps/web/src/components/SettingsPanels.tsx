@@ -21,7 +21,7 @@ import {
   type VerificationCommandStage,
   type VerificationNetworkMode,
 } from "@anyprojects/contracts";
-import { createEffect, createMemo, createSignal, For, on, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Index, on, Show } from "solid-js";
 import type { ConnectionStatus } from "../ws-client.js";
 import { ENGINE_META, TurnStatusPill } from "./EngineBadge.js";
 import {
@@ -38,7 +38,7 @@ import { RepositorySettings } from "./RepositorySettings.js";
 
 export { RepositorySettings };
 
-interface EditableVerificationCommand {
+export interface EditableVerificationCommand {
   readonly id: string;
   readonly label: string;
   readonly executable: string;
@@ -46,23 +46,37 @@ interface EditableVerificationCommand {
   readonly networkMode: VerificationNetworkMode;
   readonly stages: readonly VerificationCommandStage[];
   readonly timeoutMs: number;
+  readonly envAllowlist?: readonly string[];
 }
 
-function toEditableCommand(cmd: VerificationCommandSpec): EditableVerificationCommand {
+export function toEditableCommand(cmd: VerificationCommandSpec): EditableVerificationCommand {
   return {
     id: cmd.id,
     label: cmd.label,
     executable: cmd.executable,
-    argsText: cmd.args.join(" "),
+    argsText: cmd.args.join("\n"),
     networkMode: cmd.networkMode ?? DEFAULT_VERIFICATION_NETWORK_MODE,
     stages: cmd.stages && cmd.stages.length > 0 ? [...cmd.stages] : ["implement"],
     timeoutMs: cmd.timeoutMs ?? DEFAULT_VERIFICATION_COMMAND_TIMEOUT_MS,
+    ...(cmd.envAllowlist !== undefined ? { envAllowlist: [...cmd.envAllowlist] } : {}),
   };
 }
 
-function toVerificationCommandSpec(
+export function nextVerificationCommandId(
+  existing: readonly Pick<EditableVerificationCommand, "id">[],
+): string {
+  const used = new Set(existing.map((item) => item.id));
+  let seq = existing.length + 1;
+  while (used.has(`cmd-${seq}`)) {
+    seq += 1;
+  }
+  return `cmd-${seq}`;
+}
+
+export function toVerificationCommandSpec(
   cmd: EditableVerificationCommand,
   index: number,
+  usedIds?: Set<string>,
 ): VerificationCommandSpec | null {
   const executable = cmd.executable.trim();
   if (!executable) {
@@ -73,8 +87,17 @@ function toVerificationCommandSpec(
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, "-")
     .replace(/^-+|-+$/g, "");
-  const id = cmd.id.trim() || `${idBase || "verify"}-${index + 1}`;
-  const args = cmd.argsText.trim().length > 0 ? cmd.argsText.trim().split(/\s+/) : [];
+  const candidateBase = cmd.id.trim() || `${idBase || "verify"}-${index + 1}`;
+  let id = candidateBase;
+  if (usedIds) {
+    let suffix = 2;
+    while (usedIds.has(id)) {
+      id = `${candidateBase}-${suffix}`;
+      suffix += 1;
+    }
+    usedIds.add(id);
+  }
+  const args = cmd.argsText.length === 0 ? [] : cmd.argsText.split(/\r?\n/);
   const stages: readonly VerificationCommandStage[] =
     cmd.stages.length > 0 ? cmd.stages : ["implement"];
   const timeoutMs =
@@ -89,6 +112,7 @@ function toVerificationCommandSpec(
     networkMode: cmd.networkMode,
     stages,
     timeoutMs,
+    ...(cmd.envAllowlist !== undefined ? { envAllowlist: [...cmd.envAllowlist] } : {}),
   };
 }
 
@@ -167,7 +191,7 @@ function RepositoryVerificationCommandsEditor(props: {
     setCommands((prev) => [
       ...prev,
       {
-        id: `cmd-${prev.length + 1}`,
+        id: nextVerificationCommandId(prev),
         label: "",
         executable: "",
         argsText: "",
@@ -190,11 +214,12 @@ function RepositoryVerificationCommandsEditor(props: {
       return;
     }
     const specs: VerificationCommandSpec[] = [];
+    const usedIds = new Set<string>();
     const list = commands();
     for (let i = 0; i < list.length; i += 1) {
       const cmd = list[i];
       if (!cmd) continue;
-      const normalized = toVerificationCommandSpec(cmd, i);
+      const normalized = toVerificationCommandSpec(cmd, i, usedIds);
       if (normalized) {
         specs.push(normalized);
       }
@@ -257,10 +282,10 @@ function RepositoryVerificationCommandsEditor(props: {
         </Show>
 
         <form onSubmit={handleSave} class="space-y-2">
-          <For each={commands()}>
+          <Index each={commands()}>
             {(cmd, index) => (
               <div
-                data-verification-command-row={index()}
+                data-verification-command-row={index}
                 class="space-y-1.5 rounded-lg border border-zinc-800 bg-zinc-950/70 p-2"
               >
                 <div class="flex items-center justify-between gap-1.5">
@@ -268,16 +293,16 @@ function RepositoryVerificationCommandsEditor(props: {
                     type="text"
                     aria-label="Command Label"
                     placeholder="Label (e.g. Typecheck)"
-                    value={cmd.label}
+                    value={cmd().label}
                     disabled={!props.editable}
-                    onInput={(ev) => updateCommandAt(index(), { label: ev.currentTarget.value })}
+                    onInput={(ev) => updateCommandAt(index, { label: ev.currentTarget.value })}
                     class="min-w-0 flex-1 rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
                   />
                   <button
                     type="button"
                     aria-label="Remove Verification Command"
                     disabled={!props.editable}
-                    onClick={() => removeCommandAt(index())}
+                    onClick={() => removeCommandAt(index)}
                     class="shrink-0 rounded border border-zinc-700/70 px-1.5 py-0.5 text-[10px] text-zinc-400 hover:border-rose-500/40 hover:text-rose-300 disabled:opacity-50"
                   >
                     Remove
@@ -288,21 +313,19 @@ function RepositoryVerificationCommandsEditor(props: {
                     type="text"
                     aria-label="Command Executable"
                     placeholder="Executable (e.g. pnpm)"
-                    value={cmd.executable}
+                    value={cmd().executable}
                     disabled={!props.editable}
-                    onInput={(ev) =>
-                      updateCommandAt(index(), { executable: ev.currentTarget.value })
-                    }
-                    class="rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
+                    onInput={(ev) => updateCommandAt(index, { executable: ev.currentTarget.value })}
+                    class="self-start rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
                   />
-                  <input
-                    type="text"
+                  <textarea
+                    rows={2}
                     aria-label="Command Args"
-                    placeholder="Args (e.g. typecheck)"
-                    value={cmd.argsText}
+                    placeholder="Args (one per line)"
+                    value={cmd().argsText}
                     disabled={!props.editable}
-                    onInput={(ev) => updateCommandAt(index(), { argsText: ev.currentTarget.value })}
-                    class="rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
+                    onInput={(ev) => updateCommandAt(index, { argsText: ev.currentTarget.value })}
+                    class="resize-y rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
                   />
                 </div>
                 <div class="grid grid-cols-2 gap-1.5">
@@ -310,10 +333,10 @@ function RepositoryVerificationCommandsEditor(props: {
                     <span>Network mode</span>
                     <select
                       aria-label="Network Mode"
-                      value={cmd.networkMode}
+                      value={cmd().networkMode}
                       disabled={!props.editable}
                       onChange={(ev) =>
-                        updateCommandAt(index(), {
+                        updateCommandAt(index, {
                           networkMode: ev.currentTarget.value as VerificationNetworkMode,
                         })
                       }
@@ -332,12 +355,12 @@ function RepositoryVerificationCommandsEditor(props: {
                       max={MAX_VERIFICATION_COMMAND_TIMEOUT_MS}
                       step={1000}
                       aria-label="Timeout (ms)"
-                      value={cmd.timeoutMs}
+                      value={cmd().timeoutMs}
                       disabled={!props.editable}
                       onInput={(ev) => {
                         const parsed = Number.parseInt(ev.currentTarget.value, 10);
                         if (Number.isFinite(parsed)) {
-                          updateCommandAt(index(), { timeoutMs: parsed });
+                          updateCommandAt(index, { timeoutMs: parsed });
                         }
                       }}
                       class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 font-mono text-[10.5px] text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50"
@@ -350,9 +373,9 @@ function RepositoryVerificationCommandsEditor(props: {
                     <input
                       type="checkbox"
                       aria-label="Stage contract"
-                      checked={cmd.stages.includes("contract")}
+                      checked={cmd().stages.includes("contract")}
                       disabled={!props.editable}
-                      onChange={() => toggleStageAt(index(), "contract")}
+                      onChange={() => toggleStageAt(index, "contract")}
                       class="rounded border-zinc-700 bg-zinc-950 accent-sky-500"
                     />
                     <span>contract</span>
@@ -361,9 +384,9 @@ function RepositoryVerificationCommandsEditor(props: {
                     <input
                       type="checkbox"
                       aria-label="Stage implement"
-                      checked={cmd.stages.includes("implement")}
+                      checked={cmd().stages.includes("implement")}
                       disabled={!props.editable}
-                      onChange={() => toggleStageAt(index(), "implement")}
+                      onChange={() => toggleStageAt(index, "implement")}
                       class="rounded border-zinc-700 bg-zinc-950 accent-sky-500"
                     />
                     <span>implement</span>
@@ -371,7 +394,7 @@ function RepositoryVerificationCommandsEditor(props: {
                 </div>
               </div>
             )}
-          </For>
+          </Index>
 
           <details class="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-2">
             <summary class="cursor-pointer select-none text-[10.5px] font-medium text-zinc-300">

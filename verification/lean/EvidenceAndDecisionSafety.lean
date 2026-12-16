@@ -15,7 +15,9 @@ Decision Remote Scope Authorization, and Static Execution Plan v1 invariants
    `stepRepair s r = some next` transitions ONLY on matching `latestCheckpointRef`
    with `hasActiveTurn = false`, strictly decreases remaining `repairFuel`, and
    immediately halts on stale/superseded checkpoint, active turn,
-   `verificationSurfaceTouched`, `untrusted`, repeated `logDigest`, or exhausted fuel.
+   `verificationSurfaceTouched`, `upstreamLockedTestsTouched`, `untrusted`,
+   `lastTurnInterrupted`, `circuitOpenOrUnavailable`, `failedAfterBaseAdvance`,
+   non-`commandExit` `failureKind`, repeated `logDigest`, or exhausted fuel.
 3. `supervisor_cannot_escalate_via_decision`:
    `authorizeDecisionResolution .supervisor ctx` rejects
    `humanApprovedUnsandboxed` verification approval, free-text `responseNote`,
@@ -208,7 +210,9 @@ def stepRepair (s : RepairState) (r : RepairTriggerResult) : Option RepairState 
 Invariant 2 (`repair_fuel_strictly_decreasing_and_race_free`):
 Repair only schedules for the latest checkpoint when no turn is active, strictly decreases
 remaining `repairFuel`, and halts immediately on superseded checkpoints, active turns,
-surface modifications, untrusted runs, repeated `logDigest`, or exhausted fuel.
+surface or locked-test modifications, untrusted runs, interrupted turns, open/unavailable
+circuits, failures after base advance, non-`commandExit` failures, repeated `logDigest`,
+or exhausted fuel.
 -/
 theorem repair_fuel_strictly_decreasing_and_race_free
     (s next : RepairState) (r : RepairTriggerResult) :
@@ -219,11 +223,17 @@ theorem repair_fuel_strictly_decreasing_and_race_free
     (r.checkpointRef ≠ s.latestCheckpointRef → stepRepair s r = none) ∧
     (s.hasActiveTurn = true → stepRepair s r = none) ∧
     (r.verificationSurfaceTouched = true → stepRepair s r = none) ∧
+    (r.upstreamLockedTestsTouched = true → stepRepair s r = none) ∧
     (r.trustLevel = .untrusted → stepRepair s r = none) ∧
+    (s.lastTurnInterrupted = true → stepRepair s r = none) ∧
+    (s.circuitOpenOrUnavailable = true → stepRepair s r = none) ∧
+    (r.failedAfterBaseAdvance = true → stepRepair s r = none) ∧
+    (r.failureKind ≠ some .commandExit → stepRepair s r = none) ∧
     (∀ d : String,
       s.lastFailedLogDigest = some d → r.logDigest = some d → stepRepair s r = none) ∧
     (s.maxRepairAttempts ≤ s.repairAttemptsSinceUser → stepRepair s r = none) := by
-  refine ⟨?stepOk, ?staleCp, ?activeTurn, ?surface, ?untrusted, ?sameDigest, ?exhausted⟩
+  refine ⟨?stepOk, ?staleCp, ?activeTurn, ?surface, ?lockedTests, ?untrusted,
+          ?interrupted, ?circuitOpen, ?baseAdv, ?failureKind, ?sameDigest, ?exhausted⟩
   · intro hStep
     unfold stepRepair at hStep
     cases hCan : canScheduleRepair s r with
@@ -246,8 +256,19 @@ theorem repair_fuel_strictly_decreasing_and_race_free
     simp [stepRepair, canScheduleRepair, hAct]
   · intro hSurf
     simp [stepRepair, canScheduleRepair, hSurf]
+  · intro hLocked
+    simp [stepRepair, canScheduleRepair, hLocked]
   · intro hUntr
     simp [stepRepair, canScheduleRepair, hUntr]
+  · intro hInt
+    simp [stepRepair, canScheduleRepair, hInt]
+  · intro hCirc
+    simp [stepRepair, canScheduleRepair, hCirc]
+  · intro hBase
+    simp [stepRepair, canScheduleRepair, hBase]
+  · intro hFk
+    have hBeq : (r.failureKind == some .commandExit) = false := beq_false_of_ne hFk
+    simp [stepRepair, canScheduleRepair, hBeq]
   · intro d hPrev hCurr
     simp [stepRepair, canScheduleRepair, digestDiffersFromLast, hPrev, hCurr]
   · intro hGe
@@ -709,7 +730,17 @@ theorem evidenceAndDecisionSafety_invariants
         stepRepair repairState repairResult = none) ∧
       (repairResult.verificationSurfaceTouched = true →
         stepRepair repairState repairResult = none) ∧
+      (repairResult.upstreamLockedTestsTouched = true →
+        stepRepair repairState repairResult = none) ∧
       (repairResult.trustLevel = .untrusted →
+        stepRepair repairState repairResult = none) ∧
+      (repairState.lastTurnInterrupted = true →
+        stepRepair repairState repairResult = none) ∧
+      (repairState.circuitOpenOrUnavailable = true →
+        stepRepair repairState repairResult = none) ∧
+      (repairResult.failedAfterBaseAdvance = true →
+        stepRepair repairState repairResult = none) ∧
+      (repairResult.failureKind ≠ some .commandExit →
         stepRepair repairState repairResult = none) ∧
       (∀ d : String,
         repairState.lastFailedLogDigest = some d →

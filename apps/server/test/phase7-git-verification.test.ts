@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
 import {
   computeVerificationSpecHash,
   DEFAULT_TEST_FILE_GLOBS,
@@ -40,6 +40,8 @@ import {
   buildVerifyScopeRoot,
   cleanupStaleVerificationSandboxes,
   normalizeVerificationLogDigest,
+  runCommandsInVerificationSandbox,
+  SandboxConfigurationError,
   VerificationRunner,
   validateSandboxWorkspaceSymlinks,
 } from "../src/verification/index.js";
@@ -1377,4 +1379,353 @@ describe("Phase 7 Git Verification, Adopt/PR Gates, and OS Sandbox Runner", () =
     expect(readFileSync(join(repoPath, "worker-only.txt"), "utf8")).toBe("from worker\n");
     expect(unconfiguredAdopt.adoptedCommit).toMatch(/^[0-9a-f]{40}$/);
   });
+
+  it("cross-review regressions: merge markers/abort, untracked overwrite, symlink escape, runner scopes/approval snapshot, and UDS isolation", async () => {
+    const { repoPath, bareRemotePath } = createRepoWithBareRemote({
+      "notes.md": "Title\n=====\n\nBody\n",
+    });
+    const worktreesRoot = makeTempDir("anyprojects-p7-cr-wts-");
+    const dataDir = makeTempDir("anyprojects-p7-cr-data-");
+    const verifyRoot = makeTempDir("anyprojects-p7-cr-verify-");
+    const semaphores = new RepoSemaphorePool();
+    const checkpoints = new GitCheckpointService(semaphores);
+    const worktrees = new GitWorktreeService({ semaphores });
+    const runner = new VerificationRunner({ semaphores, checkpoints });
+
+    // 1. Standalone Markdown `=======` does NOT falsely block a 2-parent merge checkpoint
+    const wtMd = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-cr",
+      worktreesRoot,
+      projectId: "proj-cr",
+      threadId: "th-md",
+      slug: "md",
+      baseBranch: "main",
+    });
+    writeFileSync(join(wtMd.worktreePath, "notes.md"), "Title\n=======\n\nWorker body\n");
+    const cpMd = await checkpoints.createCheckpoint({
+      repoId: "repo-cr",
+      worktreePath: wtMd.worktreePath,
+      threadId: "th-md",
+      turnId: "t1",
+    });
+    writeFileSync(join(repoPath, "base-md.txt"), "base change\n");
+    runGitSync(repoPath, ["add", "base-md.txt"]);
+    runGitSync(repoPath, ["commit", "-m", "base md"]);
+    const baseAfterMd = runGitSync(repoPath, ["rev-parse", "HEAD"]);
+    const prepMd = await prepareWorktreeBaseMerge({
+      repoId: "repo-cr",
+      repoPath,
+      worktreePath: wtMd.worktreePath,
+      threadId: "th-md",
+      newBaseSha: baseAfterMd,
+      latestCheckpointRef: cpMd.refName,
+      semaphores,
+    });
+    expect(prepMd.hasConflicts).toBe(false);
+    const mdRes = await checkpoints.createCheckpointChecked({
+      repoId: "repo-cr",
+      worktreePath: wtMd.worktreePath,
+      threadId: "th-md",
+      turnId: "t2",
+    });
+    expect(mdRes.ok).toBe(true);
+
+    // 2. Aborted merge with leftover MERGE_PARENT_MARKER is rejected (never fabricates 2nd parent)
+    const wtAbort = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-cr",
+      worktreesRoot,
+      projectId: "proj-cr",
+      threadId: "th-abort",
+      slug: "abort",
+      baseBranch: "main",
+    });
+    writeFileSync(join(wtAbort.worktreePath, "app.ts"), "export const value = 'worker';\n");
+    const cpAbort = await checkpoints.createCheckpoint({
+      repoId: "repo-cr",
+      worktreePath: wtAbort.worktreePath,
+      threadId: "th-abort",
+      turnId: "t1",
+    });
+    writeFileSync(join(repoPath, "app.ts"), "export const value = 'base';\n");
+    runGitSync(repoPath, ["add", "app.ts"]);
+    runGitSync(repoPath, ["commit", "-m", "conflict base"]);
+    const conflictSha = runGitSync(repoPath, ["rev-parse", "HEAD"]);
+    const prepAbort = await prepareWorktreeBaseMerge({
+      repoId: "repo-cr",
+      repoPath,
+      worktreePath: wtAbort.worktreePath,
+      threadId: "th-abort",
+      newBaseSha: conflictSha,
+      latestCheckpointRef: cpAbort.refName,
+      semaphores,
+    });
+    expect(prepAbort.hasConflicts).toBe(true);
+    // Simulate user running `git merge --abort` (removes MERGE_HEAD while MERGE_PARENT_MARKER remains)
+    runGitSync(wtAbort.worktreePath, ["merge", "--abort"]);
+    const abortGitDir = resolvePath(
+      wtAbort.worktreePath,
+      runGitSync(wtAbort.worktreePath, ["rev-parse", "--git-dir"]),
+    );
+    expect(existsSync(join(abortGitDir, MERGE_PARENT_MARKER))).toBe(true);
+    const abortCheck = await checkpoints.createCheckpointChecked({
+      repoId: "repo-cr",
+      worktreePath: wtAbort.worktreePath,
+      threadId: "th-abort",
+      turnId: "t2",
+    });
+    expect(abortCheck.ok).toBe(false);
+
+    // 3. Stale MERGE_PARENT_MARKER already merged into HEAD is cleaned up (single-parent checkpoint)
+    const headShaAbort = runGitSync(wtAbort.worktreePath, ["rev-parse", "HEAD"]);
+    writeFileSync(join(abortGitDir, MERGE_PARENT_MARKER), `${headShaAbort}\n`);
+    const staleMarkerCheck = await checkpoints.createCheckpointChecked({
+      repoId: "repo-cr",
+      worktreePath: wtAbort.worktreePath,
+      threadId: "th-abort",
+      turnId: "t3",
+    });
+    expect(staleMarkerCheck.ok).toBe(true);
+    if (staleMarkerCheck.ok) {
+      expect(staleMarkerCheck.secondParentSha).toBeUndefined();
+      expect(
+        runGitSync(wtAbort.worktreePath, [
+          "rev-list",
+          "--parents",
+          "-n",
+          "1",
+          staleMarkerCheck.refName,
+        ]).split(" "),
+      ).toHaveLength(2);
+    }
+    expect(existsSync(join(abortGitDir, MERGE_PARENT_MARKER))).toBe(false);
+
+    // 4. prepareWorktreeBaseMerge failing with exit != 0 without MERGE_HEAD throws (untracked setup-excluded overwrite)
+    const wtUntracked = await worktrees.createWorktree({
+      repoPath,
+      repoId: "repo-cr",
+      worktreesRoot,
+      projectId: "proj-cr",
+      threadId: "th-untracked",
+      slug: "untracked",
+      baseBranch: "main",
+      setupScript: "echo local-untracked > collide.txt",
+    });
+    writeFileSync(join(wtUntracked.worktreePath, "other.txt"), "w\n");
+    const cpUntracked = await checkpoints.createCheckpoint({
+      repoId: "repo-cr",
+      worktreePath: wtUntracked.worktreePath,
+      threadId: "th-untracked",
+      turnId: "t1",
+    });
+    writeFileSync(join(repoPath, "collide.txt"), "from base\n");
+    runGitSync(repoPath, ["add", "collide.txt"]);
+    runGitSync(repoPath, ["commit", "-m", "add collide.txt"]);
+    const collideSha = runGitSync(repoPath, ["rev-parse", "HEAD"]);
+    await expect(
+      prepareWorktreeBaseMerge({
+        repoId: "repo-cr",
+        repoPath,
+        worktreePath: wtUntracked.worktreePath,
+        threadId: "th-untracked",
+        newBaseSha: collideSha,
+        latestCheckpointRef: cpUntracked.refName,
+        semaphores,
+      }),
+    ).rejects.toThrow(/aborted before creating MERGE_HEAD|failed|overwritten/);
+
+    // 5. validateSandboxWorkspaceSymlinks catches escaping symlinks outside node_modules and dangling symlinks
+    const symWs = makeTempDir("anyprojects-p7-sym-");
+    mkdirSync(join(symWs, "src"), { recursive: true });
+    symlinkSync("/etc/hosts", join(symWs, "src", "escape.txt"));
+    expect(() => validateSandboxWorkspaceSymlinks(symWs, symWs)).toThrow();
+    rmSync(join(symWs, "src", "escape.txt"));
+    symlinkSync("/nonexistent-outside-target-12345", join(symWs, "src", "dangling.txt"));
+    expect(() => validateSandboxWorkspaceSymlinks(symWs, symWs)).toThrow();
+
+    // 6. Runner rejects contradictory planStage/requestedScope, 0-command stage, missing contractCheckpointRef, and mismatched approvedSnapshot
+    const implOnlySpec = makeSpec("repo-cr", [
+      {
+        id: "impl-check",
+        label: "impl-check",
+        executable: process.execPath,
+        args: ["-e", "process.exit(0)"],
+        stages: ["implement"],
+        networkMode: "full",
+      },
+    ]);
+    const badScope = await runner.run({
+      runId: "run-bad-scope",
+      projectId: "proj-cr",
+      repoId: "repo-cr",
+      repoPath,
+      threadId: "th-untracked",
+      checkpointRef: cpUntracked.refName,
+      baseBranch: "main",
+      spec: implOnlySpec,
+      planStage: "contract",
+      requestedScope: "full_adoptable",
+      dataDir,
+      verifyRoot,
+      processScope: "cr-scope",
+    });
+    expect(badScope.status).toBe("error");
+    expect(badScope.errorKind).toBe("invalid_verification_scope");
+
+    const noCmds = await runner.run({
+      runId: "run-no-cmds",
+      projectId: "proj-cr",
+      repoId: "repo-cr",
+      repoPath,
+      threadId: "th-untracked",
+      checkpointRef: cpUntracked.refName,
+      baseBranch: "main",
+      spec: implOnlySpec,
+      planStage: "contract",
+      requestedScope: "contract_partial",
+      dataDir,
+      verifyRoot,
+      processScope: "cr-scope",
+    });
+    expect(noCmds.status).toBe("error");
+    expect(noCmds.errorKind).toBe("no_commands_for_stage");
+
+    const missingContractCp = await runner.run({
+      runId: "run-missing-contract-cp",
+      projectId: "proj-cr",
+      repoId: "repo-cr",
+      repoPath,
+      threadId: "th-untracked",
+      checkpointRef: cpUntracked.refName,
+      baseBranch: "main",
+      spec: implOnlySpec,
+      lockUpstreamTests: true,
+      lockedTestPaths: ["tests/a.test.ts"],
+      dataDir,
+      verifyRoot,
+      processScope: "cr-scope",
+    });
+    expect(missingContractCp.status).toBe("error");
+    expect(missingContractCp.errorKind).toBe("missing_contract_checkpoint");
+
+    // First run yields awaiting_approval (full network)
+    const awaiting = await runner.run({
+      runId: "run-await-snap",
+      projectId: "proj-cr",
+      repoId: "repo-cr",
+      repoPath,
+      threadId: "th-untracked",
+      checkpointRef: cpUntracked.refName,
+      baseBranch: "main",
+      spec: implOnlySpec,
+      dataDir,
+      verifyRoot,
+      processScope: "cr-scope",
+    });
+    expect(awaiting.status).toBe("awaiting_approval");
+
+    // Re-run with mismatched mergedTreeHash stays awaiting_approval
+    const mismatchSnap = await runner.run({
+      runId: "run-mismatch-snap",
+      projectId: "proj-cr",
+      repoId: "repo-cr",
+      repoPath,
+      threadId: "th-untracked",
+      checkpointRef: cpUntracked.refName,
+      baseBranch: "main",
+      spec: implOnlySpec,
+      humanApproved: true,
+      approvedSnapshot: {
+        mergedTreeHash: "0000000000000000000000000000000000000000",
+        specHash: implOnlySpec.specHash,
+        sandboxMode: awaiting.sandboxMode ?? "os_sandbox",
+        requestedScope: "full_adoptable",
+      },
+      dataDir,
+      verifyRoot,
+      processScope: "cr-scope",
+    });
+    expect(mismatchSnap.status).toBe("awaiting_approval");
+
+    // 7. sandboxMode "os_sandbox" throws SandboxConfigurationError when OS sandbox is unavailable
+    const headTreeSha = runGitSync(repoPath, ["rev-parse", "HEAD^{tree}"]);
+    await expect(
+      runCommandsInVerificationSandbox({
+        runId: "run-sb-unavail",
+        threadId: "th-untracked",
+        repoPath,
+        mergedTreeHash: headTreeSha,
+        dataDir,
+        verifyRoot,
+        sandboxMode: "os_sandbox",
+        osSandboxAvailable: false,
+        daemonPorts: [],
+        commands: [
+          {
+            id: "ok",
+            label: "ok",
+            executable: process.execPath,
+            args: ["-e", "process.exit(0)"],
+            networkMode: "none",
+            stages: ["implement"],
+            timeoutMs: 5_000,
+          },
+        ],
+        processScope: "cr-scope",
+      }),
+    ).rejects.toThrow(SandboxConfigurationError);
+
+    // 8. macOS sandbox-exec blocks connecting to blockedSocketPaths (UDS) even under loopback mode
+    if (process.platform === "darwin") {
+      const sockDir = realpathSync(mkdtempSync("/tmp/ap7-uds-"));
+      tempDirs.push(sockDir);
+      const sockPath = join(sockDir, "control.sock");
+      const server = createServer((conn) => conn.end("secret"));
+      await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+      try {
+        const res = await runCommandsInVerificationSandbox({
+          runId: "run-sb-uds",
+          threadId: "th-untracked",
+          repoPath,
+          mergedTreeHash: headTreeSha,
+          dataDir,
+          verifyRoot,
+          sandboxMode: "os_sandbox",
+          daemonPorts: [],
+          blockedSocketPaths: [sockPath],
+          commands: [
+            {
+              id: "probe-uds",
+              label: "probe-uds",
+              executable: process.execPath,
+              args: [
+                "-e",
+                `const net = require("node:net"); const s = net.connect(${JSON.stringify(sockPath)}, () => { console.log("CONNECTED"); process.exit(0); }); s.on("error", (e) => { console.error(e.code || e.message); process.exit(42); });`,
+              ],
+              networkMode: "loopback",
+              stages: ["implement"],
+              timeoutMs: 10_000,
+            },
+          ],
+          processScope: "cr-scope",
+        });
+        expect(res.exitCode).toBe(42);
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    }
+
+    // 9. branch.main.remote = "." is ignored and falls back to `origin`
+    runGitSync(repoPath, ["push", "origin", "main"]);
+    runGitSync(repoPath, ["config", "branch.main.remote", "."]);
+    const fetched = await fetchRemoteBaseBranch({
+      repoPath,
+      repoId: "repo-cr",
+      baseBranch: "main",
+      semaphores,
+    });
+    expect(fetched.remote).toBe("origin");
+    expect(fetched.baseSha).toBe(runGitSync(bareRemotePath, ["rev-parse", "refs/heads/main"]));
+  }, 30_000);
 });

@@ -22,6 +22,11 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { isArenaAdoptionDisabled } from "../src/arena-review.js";
 import {
+  nextVerificationCommandId,
+  toEditableCommand,
+  toVerificationCommandSpec,
+} from "../src/components/SettingsPanels.js";
+import {
   authorizeDecisionForClient,
   deriveThreadEvidenceState,
   EVIDENCE_STATUS_LABELS,
@@ -373,6 +378,7 @@ describe("Phase 7 Local WS Token & Client Commands", () => {
       expect(createdUrls[1]).toBe("ws://127.0.0.1:43120/ws?token=apd_deviceToken123");
     } finally {
       client.dispose();
+      vi.unstubAllGlobals();
     }
   });
 });
@@ -734,5 +740,138 @@ describe("Phase 7 SolidJS Store & Evidence/Decision Helpers", () => {
     });
     expect(activity.decisions).toHaveLength(1);
     expect(activity.attention).toBe(1);
+  });
+
+  it("cross-review regressions: manual checkpoint freshness, Arena badge dedup, SettingsPanels round-trip, and desktop IPC localToken recovery", async () => {
+    const repo = makeRepo();
+    const spec = makeSpec();
+    const manualRef = "refs/anyprojects/checkpoints/t-worker-1/manual-run-9";
+    const completedTurn: Turn = {
+      id: "turn-1",
+      threadId: "t-worker-1",
+      engineSessionId: null,
+      triggerKind: "user",
+      trustLevel: "trusted",
+      status: "completed",
+      preambleBlobSha256: null,
+      startCheckpointRef: null,
+      endCheckpointRef: "refs/anyprojects/checkpoints/t-worker-1/end-1",
+      errorKind: null,
+      errorDetail: null,
+      startedAt: 1000,
+      endedAt: 1500,
+    };
+    const manualState = deriveThreadEvidenceState({
+      thread: makeThread("t-worker-1", { latestCheckpointRef: manualRef }),
+      repository: repo,
+      verificationSpec: spec,
+      runs: [makeRun("run-manual-9", { checkpointRef: manualRef })],
+      verdicts: [],
+      latestTurn: completedTurn,
+    });
+    expect(manualState.status).toBe("verified_full");
+    expect(manualState.isStale).toBe(false);
+
+    // Ready Arena + pending adopt Decision for that Arena counts once in attention badge
+    const arenaActivity = projectActivity({
+      projectId: "proj-1",
+      threads: [makeThread("t-worker-1", { arenaGroupId: "arena-1", origin: "arena" })],
+      tasks: [],
+      arenas: [
+        {
+          id: "arena-1",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          title: "Compare implementations",
+          prompt: "Compare",
+          baseCommit: "base-sha-1111",
+          contextVersion: 1,
+          sourceThreadId: "t-coord",
+          sourceSeq: 1,
+          engines: ["codex"],
+          workerThreadIds: ["t-worker-1"],
+          status: "ready",
+          winnerThreadId: null,
+          createdAt: 1000,
+          updatedAt: 2000,
+        },
+      ],
+      proposals: [],
+      permissions: [],
+      failovers: [],
+      decisions: [
+        makeDecision("dec-arena-adopt", {
+          kind: "adopt",
+          sourceRefId: "arena-1",
+          threadId: null,
+        }),
+      ],
+    });
+    expect(arenaActivity.ready).toHaveLength(1);
+    expect(arenaActivity.decisions).toHaveLength(1);
+    expect(arenaActivity.attention).toBe(1);
+
+    // SettingsPanels editable command helpers preserve spaces in args, envAllowlist, and unique IDs
+    const editable = toEditableCommand({
+      id: "grep-test",
+      label: "Grep Test",
+      executable: "pnpm",
+      args: ["vitest", "run", "-t", "handles spaces properly"],
+      networkMode: "loopback",
+      stages: ["implement"],
+      timeoutMs: 30_000,
+      envAllowlist: ["NODE_OPTIONS", "TZ"],
+    });
+    expect(editable.argsText).toBe("vitest\nrun\n-t\nhandles spaces properly");
+    const usedIds = new Set<string>();
+    const saved = toVerificationCommandSpec(editable, 0, usedIds);
+    expect(saved?.args).toEqual(["vitest", "run", "-t", "handles spaces properly"]);
+    expect(saved?.envAllowlist).toEqual(["NODE_OPTIONS", "TZ"]);
+    const dupSaved = toVerificationCommandSpec(editable, 1, usedIds);
+    expect(dupSaved?.id).toBe("grep-test-2");
+    expect(nextVerificationCommandId([{ id: "cmd-2" }])).toBe("cmd-3");
+
+    // Electron preload getLocalWsToken bootstraps localToken and recovers once on 4401 rotation
+    let currentDesktopToken = "apl_bootToken111";
+    const getLocalWsToken = vi.fn(async () => currentDesktopToken);
+    vi.stubGlobal("window", {
+      location: { href: "http://127.0.0.1:5173/" },
+      history: { state: null, replaceState: vi.fn() },
+      anyprojectsDesktop: { getLocalWsToken },
+    });
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const sockets: MockWebSocket[] = [];
+    const client = createWorkspaceWsClient({
+      store,
+      url: "ws://127.0.0.1:43120/ws",
+      pairingToken: null,
+      createSocket: (url) => {
+        const ws = new MockWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 0));
+      expect(sockets).toHaveLength(1);
+      expect(sockets[0]?.url).toBe("ws://127.0.0.1:43120/ws?localToken=apl_bootToken111");
+      sockets[0]?.simulateOpen();
+
+      // Rotate token and simulate 4401 close -> client refreshes once and reconnects
+      currentDesktopToken = "apl_rotatedToken222";
+      sockets[0]?.onclose?.({ code: 4401 } as CloseEvent);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(sockets).toHaveLength(2);
+      expect(sockets[1]?.url).toBe("ws://127.0.0.1:43120/ws?localToken=apl_rotatedToken222");
+
+      // Another 4401 with unchanged token stops in remoteAuthRequired without looping
+      sockets[1]?.onclose?.({ code: 4401 } as CloseEvent);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(sockets).toHaveLength(2);
+      expect(client.authState()).toBe("remoteAuthRequired");
+    } finally {
+      client.dispose();
+      vi.unstubAllGlobals();
+    }
   });
 });

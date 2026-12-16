@@ -104,10 +104,18 @@ export function resolveThreadTrustLevel(
   threadId: string,
   preferredTurnId?: string | null,
 ): TrustLevel {
+  // INV-EVD-004: Once a thread has any untrusted turn, the thread's trust level stays "untrusted"
+  // so a single subsequent Coordinator steer or prompt cannot silently elevate it to "trusted".
   if (preferredTurnId) {
     const t = state.turns[preferredTurnId];
-    if (t && t.threadId === threadId) {
-      return t.trustLevel;
+    if (t && t.threadId === threadId && t.trustLevel === "untrusted") {
+      return "untrusted";
+    }
+  }
+  for (const tid in state.turns) {
+    const turn = state.turns[tid];
+    if (turn && turn.threadId === threadId && turn.trustLevel === "untrusted") {
+      return "untrusted";
     }
   }
   return findLatestTurnForThread(state, threadId)?.trustLevel ?? "trusted";
@@ -467,7 +475,9 @@ export function buildRepairExhaustedDecision(
         ]
       : reason === "verification_rejected" ||
           reason === "infrastructure_error" ||
-          reason === "checkpoint_unavailable"
+          reason === "checkpoint_unavailable" ||
+          reason === "daemon_restarted" ||
+          reason === "merge_conflict_unresolved"
         ? [
             {
               id: "rerun",
@@ -537,7 +547,9 @@ export function buildRepairExhaustedDecision(
           summary:
             run.conflictingFiles.length > 0
               ? `Conflicting files: ${run.conflictingFiles.join(", ")}`
-              : `Failed command=${run.failedCommandId ?? "none"} exit=${run.exitCode ?? "n/a"}`,
+              : run.errorKind
+                ? `Verification error: ${run.errorKind}`
+                : `Failed command=${run.failedCommandId ?? "none"} exit=${run.exitCode ?? "n/a"}`,
         }
       : { summary: reason },
     blockingScope: buildBlockingScope(state, thread.projectId, [thread.id], nodeIds),

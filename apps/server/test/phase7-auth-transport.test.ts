@@ -471,6 +471,17 @@ describe("Phase 7 local WS token auth, proxy non-escalation, ResolveDecision sco
     const createPrSpy = vi.fn(async (cmdId: string) => makeDummyResult(cmdId, 101));
     const runVerifySpy = vi.fn(async (cmdId: string) => makeDummyResult(cmdId, 102));
     const updateSpecSpy = vi.fn(async (cmdId: string) => makeDummyResult(cmdId, 103));
+    const releaseDecisionSpy = vi.fn();
+    const reserveDecisionSpy = vi
+      .spyOn(commandQueue, "reserveDecisionOperation")
+      .mockResolvedValue({ release: releaseDecisionSpy });
+    const origEnqueue = commandQueue.enqueue.bind(commandQueue);
+    const enqueueSpy = vi.spyOn(commandQueue, "enqueue").mockImplementation(async (input) => {
+      if (input.command.type === "ResolveDecision" && input.command.decisionId === "dec-adopt") {
+        return makeDummyResult(input.commandId ?? "local-pr", 104);
+      }
+      return origEnqueue(input);
+    });
 
     const gateway = new WsGateway({
       epoch: "epoch-p7-dec",
@@ -595,6 +606,45 @@ describe("Phase 7 local WS token auth, proxy non-escalation, ResolveDecision sco
     }
     expect(adoptWorktreeSpy).not.toHaveBeenCalled();
 
+    // 2b. Unknown optionId and already-resolved decision are rejected BEFORE any Git handler runs
+    fullWs.send({
+      t: "command",
+      commandId: "full-bad-opt",
+      payload: {
+        type: "ResolveDecision",
+        projectId,
+        decisionId: "dec-adopt",
+        optionId: "does_not_exist",
+      },
+    });
+    expect(
+      await fullWs.waitFor((f) => f.t === "command.error" && f.commandId === "full-bad-opt"),
+    ).toMatchObject({ code: "INVALID_STATE" });
+    expect(adoptWorktreeSpy).not.toHaveBeenCalled();
+
+    decisions.set("dec-adopt-done", {
+      ...baseDecision,
+      id: "dec-adopt-done",
+      kind: "adopt",
+      status: "resolved",
+      sourceRefId: "run-sandboxed",
+      options: [{ id: "merge_local", label: "Merge", riskLevel: "low", action: "merge_local" }],
+    });
+    fullWs.send({
+      t: "command",
+      commandId: "full-done-dec",
+      payload: {
+        type: "ResolveDecision",
+        projectId,
+        decisionId: "dec-adopt-done",
+        optionId: "merge_local",
+      },
+    });
+    expect(
+      await fullWs.waitFor((f) => f.t === "command.error" && f.commandId === "full-done-dec"),
+    ).toMatchObject({ code: "INVALID_STATE" });
+    expect(adoptWorktreeSpy).not.toHaveBeenCalled();
+
     // 3. Full scope can resolve `adopt` -> routes to adoptWorktree & createPullRequest handlers
     fullWs.send({
       t: "command",
@@ -631,13 +681,32 @@ describe("Phase 7 local WS token auth, proxy non-escalation, ResolveDecision sco
       t: "command.ack",
       ok: true,
     });
-    expect(createPrSpy).toHaveBeenCalledWith("local-pr", {
+    expect(reserveDecisionSpy).toHaveBeenCalledWith(
+      projectId,
+      "dec-adopt",
+      "create_pr",
+      "worker-1",
+    );
+    expect(releaseDecisionSpy).toHaveBeenCalledTimes(1);
+    expect(createPrSpy).toHaveBeenCalledWith("local-pr:pr", {
       type: "CreatePullRequest",
       projectId,
       threadId: "worker-1",
       title: "Verified implementation PR",
       body: "",
     });
+    expect(enqueueSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        commandId: "local-pr",
+        source: "runtime",
+        command: expect.objectContaining({
+          type: "ResolveDecision",
+          decisionId: "dec-adopt",
+          optionId: "create_pr",
+          gitActionCompleted: true,
+        }),
+      }),
+    );
 
     // 4. Full/Local can invoke RunVerification and UpdateRepositoryVerificationSpec
     fullWs.send({

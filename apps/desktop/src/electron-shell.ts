@@ -145,6 +145,7 @@ export interface AnyProjectsDesktopShellOptions {
   readonly updater: DrainSafeUpdateCoordinator;
   readonly preloadPath: string;
   readonly resolveRendererUrl: (status: DaemonStatusSnapshot | null) => string;
+  readonly getLocalWsToken?: () => string | null;
   readonly startHidden?: boolean;
   readonly reconnectDelayMs?: number;
   readonly logger?: DesktopLogger;
@@ -466,6 +467,7 @@ export class AnyProjectsDesktopShell {
     await this.connectLoop?.catch(() => undefined);
     for (const channel of [
       DESKTOP_IPC_CHANNELS.getStatus,
+      DESKTOP_IPC_CHANNELS.getLocalWsToken,
       DESKTOP_IPC_CHANNELS.drainAndInstallUpdate,
       DESKTOP_IPC_CHANNELS.cancelDrain,
       DESKTOP_IPC_CHANNELS.forceInterruptAndDrain,
@@ -512,6 +514,9 @@ export class AnyProjectsDesktopShell {
   private registerIpc(): void {
     const { ipcMain } = this.options.host;
     ipcMain.handle(DESKTOP_IPC_CHANNELS.getStatus, () => this.statusPayload);
+    ipcMain.handle(DESKTOP_IPC_CHANNELS.getLocalWsToken, () =>
+      this.options.getLocalWsToken ? this.options.getLocalWsToken() : null,
+    );
     ipcMain.handle(DESKTOP_IPC_CHANNELS.drainAndInstallUpdate, (): DesktopActionResult => {
       if (!this.availableVersion) {
         return { ok: false, message: "no update available" };
@@ -676,6 +681,7 @@ export function createAnyProjectsDesktopShell(
     preloadPath: options.preloadPath,
     resolveRendererUrl: (status) =>
       buildRendererUrl(options.rendererBaseUrl, status?.wsPort ?? wsPort, getLocalWsToken()),
+    getLocalWsToken,
     ...(options.startHidden !== undefined ? { startHidden: options.startHidden } : {}),
     ...(options.logger ? { logger: options.logger } : {}),
   });

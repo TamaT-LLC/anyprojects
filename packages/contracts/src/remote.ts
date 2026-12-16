@@ -179,27 +179,21 @@ export function authorizeDecisionResolution(
     return rejectDecisionResolution("Unknown remote scope cannot resolve decisions.");
   }
 
+  if (input.hasCustomNote || input.recordToDecisionsDoc || input.hasExtraCommands) {
+    return rejectDecisionResolution(
+      "Supervisor scope cannot attach custom notes, record to SharedContext, or supply extraAllowedCommands.",
+    );
+  }
+  if (input.serverDerivedSandboxMode === "human_approved_unsandboxed") {
+    return rejectDecisionResolution(
+      "Supervisor scope cannot approve unsandboxed verification execution.",
+    );
+  }
+
   switch (input.kind) {
     case "plan_approval":
-      if (input.hasExtraCommands) {
-        return rejectDecisionResolution(
-          "Supervisor scope cannot approve plan permission envelopes with extraAllowedCommands.",
-        );
-      }
-      return { allowed: true };
     case "permission":
-      if (input.serverDerivedSandboxMode === "human_approved_unsandboxed") {
-        return rejectDecisionResolution(
-          "Supervisor scope cannot approve unsandboxed verification execution.",
-        );
-      }
-      return { allowed: true };
     case "question":
-      if (input.hasCustomNote || input.recordToDecisionsDoc) {
-        return rejectDecisionResolution(
-          "Supervisor scope cannot attach custom notes or record question resolutions to SharedContext.",
-        );
-      }
       return { allowed: true };
     case "adopt":
     case "repair_exhausted":

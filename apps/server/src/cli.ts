@@ -69,7 +69,7 @@ async function main(): Promise<void> {
     clearInterval(startupKeepAlive);
 
     process.stdout.write(
-      `[anyprojects] listening on ${handle.wsUrl} (epoch=${handle.epoch}, safeMode=${handle.recoveryReport.safeMode.active})\n`,
+      `[anyprojects] listening on ${handle.baseWsUrl} (epoch=${handle.epoch}, safeMode=${handle.recoveryReport.safeMode.active})\n`,
     );
 
     const onSignal = (signal: NodeJS.Signals) => {

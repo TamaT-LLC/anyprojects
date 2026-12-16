@@ -602,6 +602,7 @@ export type VerificationStartedEvent = DomainEventBase<
     readonly baseRef: string | null;
     readonly baseSha: string;
     readonly headTreeHash: string;
+    readonly checkpointRef?: string;
     readonly startedAt: number;
   }
 >;
@@ -975,5 +976,12 @@ export type OutboxEffect =
         readonly requestedScope: VerificationRequestedScope;
         readonly baseTarget?: "local" | "remote";
         readonly baseRef?: string | null;
+        readonly captureManualCheckpoint?: boolean;
+        readonly approvedMergedTreeHash?: string | null;
+        readonly approvedBaseSha?: string | null;
+        readonly approvedSpecHash?: string | null;
+        readonly approvedSandboxMode?: VerificationSandboxMode | null;
+        readonly approvedRequestedScope?: VerificationRequestedScope | null;
+        readonly approvedReasons?: string | null;
       };
     };

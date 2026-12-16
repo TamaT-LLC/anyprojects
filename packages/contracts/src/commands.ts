@@ -742,6 +742,8 @@ export interface ResolveDecisionCommand {
   readonly responseNote?: string | null;
   readonly recordToDecisionsDoc?: boolean;
   readonly extraAllowedCommands?: readonly ExtraAllowedCommandRule[];
+  /** Internal runtime-only flag set after side-effecting Git adopt/PR/merge succeeded. */
+  readonly gitActionCompleted?: boolean;
 }
 
 export interface ObserveRepositoryBaseCommand {

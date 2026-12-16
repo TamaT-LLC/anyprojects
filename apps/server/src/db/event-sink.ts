@@ -699,7 +699,12 @@ export class EventSink {
     );
     this.stmtUpdateVerificationStarted = w.prepare(
       `UPDATE verification_runs
-       SET status = 'running', base_ref = ?, base_sha = ?, head_tree_hash = ?, started_at = ?
+       SET status = 'running',
+           base_ref = ?,
+           base_sha = ?,
+           head_tree_hash = ?,
+           checkpoint_ref = COALESCE(?, checkpoint_ref),
+           started_at = ?
        WHERE id = ?
        RETURNING *`,
     );
@@ -2044,6 +2049,7 @@ export class EventSink {
           event.payload.baseRef,
           event.payload.baseSha,
           event.payload.headTreeHash,
+          event.payload.checkpointRef ?? null,
           event.payload.startedAt,
           event.payload.runId,
         ) as RawVerificationRunRow | undefined;

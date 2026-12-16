@@ -107,15 +107,22 @@ function decisionRiskBadgeClasses(riskLevel: DecisionRiskLevel): string {
 
 function isAdoptActionOption(option: DecisionOption): boolean {
   const action = (option.action ?? option.id).toLowerCase();
+  const idLower = option.id.toLowerCase();
   return (
     action === "merge" ||
     action === "merge_local" ||
     action === "create_pr" ||
     action === "pr" ||
     action === "adopt" ||
+    action.startsWith("adopt:") ||
     action.startsWith("adopt_") ||
-    action.startsWith("merge_")
+    action.startsWith("merge_") ||
+    idLower.startsWith("adopt:")
   );
+}
+
+function isSteerActionOption(option: DecisionOption): boolean {
+  return (option.action ?? option.id).toLowerCase() === "steer";
 }
 
 export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
@@ -346,11 +353,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                     hasCustomNote: noteText().trim().length > 0,
                     recordToDecisionsDoc: recordToDoc(),
                   });
-                const decisionThread = () =>
-                  decision.threadId ? props.threads[decision.threadId] : undefined;
-                const decisionEvidence = () => {
-                  const thread = decisionThread();
-                  if (!thread) return null;
+                const deriveEvidenceForThread = (thread: Thread) => {
                   const repo = resolveThreadRepositoryForEvidence(thread, props.repositories ?? []);
                   const spec = repo ? props.verificationSpecs?.[repo.id] : undefined;
                   return deriveThreadEvidenceState({
@@ -361,10 +364,31 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                     verdicts: allVerdictsList(),
                   });
                 };
-                const adoptGateBlocked = () => {
-                  if (decision.kind !== "adopt") return false;
+                const decisionThread = () =>
+                  decision.threadId ? props.threads[decision.threadId] : undefined;
+                const decisionEvidence = () => {
+                  const thread = decisionThread();
+                  return thread ? deriveEvidenceForThread(thread) : null;
+                };
+                const isAdoptOptionBlocked = (option: DecisionOption): boolean => {
+                  if (decision.kind !== "adopt" || !isAdoptActionOption(option)) {
+                    return false;
+                  }
+                  if (option.id.startsWith("adopt:") && option.id.length > "adopt:".length) {
+                    const winnerId = option.id.slice("adopt:".length);
+                    const winnerThread = props.threads[winnerId];
+                    if (!winnerThread) {
+                      return true;
+                    }
+                    return !deriveEvidenceForThread(winnerThread).adoptAllowed;
+                  }
                   const ev = decisionEvidence();
-                  if (ev) return !ev.adoptAllowed;
+                  if (ev) {
+                    return !ev.adoptAllowed;
+                  }
+                  if (decision.threadId) {
+                    return true;
+                  }
                   const runId = decision.evidence?.verificationRunId ?? decision.sourceRefId;
                   const run = props.verificationRuns?.[runId];
                   if (run) {
@@ -374,8 +398,13 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                       !run.testDelta.upstreamLockedTestsTouched
                     );
                   }
-                  return false;
+                  return true;
                 };
+                const hasBlockedAdoptOption = () =>
+                  decision.kind === "adopt" &&
+                  decision.options.some((opt) => isAdoptOptionBlocked(opt));
+                const hasSteerOption = () =>
+                  decision.options.some((opt) => isSteerActionOption(opt));
 
                 return (
                   <article
@@ -454,12 +483,18 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                       )}
                     </Show>
 
-                    <Show when={decision.kind === "question" && !isSupervisor()}>
+                    <Show
+                      when={(decision.kind === "question" || hasSteerOption()) && !isSupervisor()}
+                    >
                       <div class="space-y-1.5">
                         <input
                           type="text"
                           aria-label="Decision response note"
-                          placeholder="Optional note for workers…"
+                          placeholder={
+                            hasSteerOption() && decision.kind !== "question"
+                              ? "Steering instructions (required to steer)…"
+                              : "Optional note for workers…"
+                          }
                           value={noteText()}
                           disabled={!props.isConnected}
                           onInput={(ev) =>
@@ -470,22 +505,24 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                           }
                           class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[11.5px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
                         />
-                        <label class="inline-flex items-center gap-1.5 text-[10.5px] text-zinc-300 select-none">
-                          <input
-                            type="checkbox"
-                            aria-label="Record to SharedContext decisions"
-                            checked={recordToDoc()}
-                            disabled={!props.isConnected}
-                            onChange={(ev) =>
-                              setRecordToDocById((prev) => ({
-                                ...prev,
-                                [decision.id]: ev.currentTarget.checked,
-                              }))
-                            }
-                            class="rounded border-zinc-700 bg-zinc-950 accent-sky-500"
-                          />
-                          <span>Record answer in Shared Context decisions</span>
-                        </label>
+                        <Show when={decision.kind === "question"}>
+                          <label class="inline-flex items-center gap-1.5 text-[10.5px] text-zinc-300 select-none">
+                            <input
+                              type="checkbox"
+                              aria-label="Record to SharedContext decisions"
+                              checked={recordToDoc()}
+                              disabled={!props.isConnected}
+                              onChange={(ev) =>
+                                setRecordToDocById((prev) => ({
+                                  ...prev,
+                                  [decision.id]: ev.currentTarget.checked,
+                                }))
+                              }
+                              class="rounded border-zinc-700 bg-zinc-950 accent-sky-500"
+                            />
+                            <span>Record answer in Shared Context decisions</span>
+                          </label>
+                        </Show>
                       </div>
                     </Show>
 
@@ -495,10 +532,12 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                       </p>
                     </Show>
 
-                    <Show when={adoptGateBlocked()}>
+                    <Show when={hasBlockedAdoptOption()}>
                       <p role="note" class="text-[10.5px] text-amber-300">
                         {decisionEvidence()?.adoptDisabledReason ??
-                          "Adoption disabled until full fresh verification passes."}
+                          (decision.options.some((opt) => opt.id.startsWith("adopt:"))
+                            ? "One or more candidate adopt options are disabled until full fresh verification passes."
+                            : "Adoption disabled until full fresh verification passes.")}
                       </p>
                     </Show>
 
@@ -510,7 +549,8 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                             !props.isConnected ||
                             !props.onResolveDecision ||
                             !authResult().allowed ||
-                            (adoptGateBlocked() && isAdoptActionOption(option));
+                            isAdoptOptionBlocked(option) ||
+                            (isSteerActionOption(option) && noteText().trim().length === 0);
                           return (
                             <button
                               type="button"
@@ -525,7 +565,9 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                                   ...(!isSupervisor() && noteText().trim().length > 0
                                     ? { responseNote: noteText().trim() }
                                     : {}),
-                                  ...(!isSupervisor() && recordToDoc()
+                                  ...(!isSupervisor() &&
+                                  decision.kind === "question" &&
+                                  recordToDoc()
                                     ? { recordToDecisionsDoc: true }
                                     : {}),
                                 })

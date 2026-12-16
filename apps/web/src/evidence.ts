@@ -194,11 +194,9 @@ function collectStaleReasons(
   if (latestRun.specHash !== spec.specHash) {
     reasons.push("Verification specification changed since this run.");
   }
-  if (thread.latestCheckpointRef && latestRun.checkpointRef !== thread.latestCheckpointRef) {
+  const currentRef = thread.latestCheckpointRef ?? latestTurn?.endCheckpointRef;
+  if (currentRef && latestRun.checkpointRef !== currentRef) {
     reasons.push("A newer checkpoint was captured after this verification run.");
-  }
-  if (latestTurn?.endCheckpointRef && latestRun.checkpointRef !== latestTurn.endCheckpointRef) {
-    reasons.push("Latest turn checkpoint differs from the verified checkpoint.");
   }
   if (thread.pendingVerificationTurnId) {
     reasons.push("A new completed turn is awaiting verification.");

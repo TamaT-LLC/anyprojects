@@ -217,7 +217,7 @@ export type ComputeTestDeltaResult =
   | {
       readonly ok: false;
       readonly status: "error";
-      readonly errorKind: "git_merge_tree_error";
+      readonly errorKind: "git_merge_tree_error" | "missing_contract_checkpoint";
       readonly detail: string;
     };
 
@@ -327,11 +327,16 @@ export async function computeTestDeltaSummary(
 
   let upstreamLockedTestsTouched = false;
   const lockedPaths = (options.lockedTestPaths ?? []).map(normalizePosixRepoPath).filter(Boolean);
-  if (
-    options.lockUpstreamTests === true &&
-    lockedPaths.length > 0 &&
-    options.contractCheckpointRef
-  ) {
+  if (options.lockUpstreamTests === true && lockedPaths.length > 0) {
+    if (!options.contractCheckpointRef?.trim()) {
+      return {
+        ok: false,
+        status: "error",
+        errorKind: "missing_contract_checkpoint",
+        detail:
+          "lockUpstreamTests is enabled with lockedTestPaths, but contractCheckpointRef is missing.",
+      };
+    }
     const semaphores = options.semaphores ?? defaultRepoSemaphorePool;
     const lockKey = await resolvePhysicalRepoLockKey(repoPath, options.repoId ?? repoPath, cmdOpts);
     const contractMergeOutcome = await semaphores.runExclusive(

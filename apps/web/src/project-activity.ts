@@ -109,6 +109,24 @@ export function projectActivity(input: ActivityInput) {
     }
   }
 
+  const arenaIds = new Set<string>();
+  const readyArenaIds = new Set<string>();
+  const activeComparisonIds = new Set<string>();
+  const ready: ArenaGroup[] = [];
+  const comparing: ArenaGroup[] = [];
+  for (const a of input.arenas) {
+    if (a.projectId !== projectId) continue;
+    arenaIds.add(a.id);
+    if (a.status === "ready") {
+      ready.push(a);
+      readyArenaIds.add(a.id);
+      activeComparisonIds.add(a.id);
+    } else if (a.status === "running") {
+      comparing.push(a);
+      activeComparisonIds.add(a.id);
+    }
+  }
+
   const permissionIds = new Set(permissions.map((p) => p.id));
   const failoverIds = new Set(failovers.map((f) => f.id));
   const proposalIds = new Set(proposals.map((p) => p.id));
@@ -124,29 +142,14 @@ export function projectActivity(input: ActivityInput) {
     const alreadyCounted =
       (d.kind === "permission" && permissionIds.has(d.sourceRefId)) ||
       (d.kind === "failover" && failoverIds.has(d.sourceRefId)) ||
-      (d.kind === "context_proposal" && proposalIds.has(d.sourceRefId));
+      (d.kind === "context_proposal" && proposalIds.has(d.sourceRefId)) ||
+      (d.kind === "adopt" && readyArenaIds.has(d.sourceRefId));
     if (!alreadyCounted) {
       extraDecisionsCount += 1;
     }
   }
   if (decisions.length > 1) {
     decisions.sort((a, b) => a.createdAt - b.createdAt);
-  }
-
-  const arenaIds = new Set<string>();
-  const activeComparisonIds = new Set<string>();
-  const ready: ArenaGroup[] = [];
-  const comparing: ArenaGroup[] = [];
-  for (const a of input.arenas) {
-    if (a.projectId !== projectId) continue;
-    arenaIds.add(a.id);
-    if (a.status === "ready") {
-      ready.push(a);
-      activeComparisonIds.add(a.id);
-    } else if (a.status === "running") {
-      comparing.push(a);
-      activeComparisonIds.add(a.id);
-    }
   }
 
   // One comparison can create up to four assignment records. Expose the group once

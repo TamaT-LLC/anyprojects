@@ -180,7 +180,7 @@ export type ReviewVerdictKind = "approve" | "request_changes" | "comment";
 export type ReviewFindingSeverity = "info" | "warning" | "error" | "critical";
 
 export interface ReviewFinding {
-  readonly severity: ReviewFindingSeverity | string;
+  readonly severity: ReviewFindingSeverity;
   readonly file?: string | null;
   readonly line?: number | null;
   readonly message: string;

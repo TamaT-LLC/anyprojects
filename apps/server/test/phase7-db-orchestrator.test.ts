@@ -12,6 +12,7 @@ import {
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import { EventSink, JournalDb, MainDb, migratePhase7Schema } from "../src/db/index.js";
+import { resolveThreadTrustLevel } from "../src/orchestrator/evidence.js";
 import {
   createEmptyOrchestratorState,
   decide,
@@ -1829,6 +1830,385 @@ describe("Phase 7 DB Migration, Pure Orchestrator, Recovery & Prompt Composer", 
       });
       expect(composed.preamble).toContain("Attempt 1/2");
       expect(composed.preamble).toContain("Keep new API signature");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("cross-review regressions: untrusted non-elevation, specHash change mid-run, checkpointRef sync, repair_exhausted supersede, readOnly finish, and gitActionCompleted gate", () => {
+    const dir = makeTempDir("p7-cr-orch-");
+    const db = new MainDb(join(dir, "main.db"));
+    const sink = new EventSink(db);
+    const nextId = makeSeqIds("cro");
+    try {
+      let state = seedProjectWithWorker({
+        db,
+        sink,
+        nextId,
+        withVerificationSpec: true,
+        autoRepairEnabled: true,
+        maxRepairAttempts: 2,
+      });
+
+      // 1. Untrusted turn keeps resolveThreadTrustLevel permanently "untrusted" even after subsequent trusted turns
+      state = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "SendPrompt",
+          projectId: "proj-1",
+          threadId: "w-1",
+          turnId: "t-untr-1",
+          userMessageId: "m-untr-1",
+          text: "external webhook",
+          trustLevel: "untrusted",
+        },
+        "cmd-untr-1",
+        2_000,
+        nextId,
+      ).nextState;
+      state = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "DispatchTurn",
+          projectId: "proj-1",
+          threadId: "w-1",
+          turnId: "t-untr-1",
+          engineSessionId: null,
+        },
+        "cmd-untr-1d",
+        2_010,
+        nextId,
+      ).nextState;
+      state = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "CompleteTurn",
+          projectId: "proj-1",
+          threadId: "w-1",
+          turnId: "t-untr-1",
+          endCheckpointRef: "refs/anyprojects/checkpoints/w-1/t-untr-1",
+        },
+        "cmd-untr-1c",
+        2_020,
+        nextId,
+      ).nextState;
+      state = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "SteerWorker",
+          projectId: "proj-1",
+          workerThreadId: "w-1",
+          turnId: "t-steer-2",
+          userMessageId: "m-steer-2",
+          feedbackPrompt: "please clean up",
+        },
+        "cmd-steer-2",
+        2_030,
+        nextId,
+      ).nextState;
+      expect(resolveThreadTrustLevel(state, "w-1", "t-steer-2")).toBe("untrusted");
+      expect(state.turns["t-steer-2"]?.trustLevel).toBe("untrusted");
+
+      // Complete steer turn -> queues run with old specHash
+      state = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "DispatchTurn",
+          projectId: "proj-1",
+          threadId: "w-1",
+          turnId: "t-steer-2",
+          engineSessionId: null,
+        },
+        "cmd-steer-2d",
+        2_040,
+        nextId,
+      ).nextState;
+      const cmpSteer = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "CompleteTurn",
+          projectId: "proj-1",
+          threadId: "w-1",
+          turnId: "t-steer-2",
+          endCheckpointRef: "refs/anyprojects/checkpoints/w-1/t-steer-2",
+        },
+        "cmd-steer-2c",
+        2_050,
+        nextId,
+      );
+      state = cmpSteer.nextState;
+      const runOldEv = cmpSteer.events.find((e) => e.eventType === "VerificationQueued");
+      expect(runOldEv?.eventType).toBe("VerificationQueued");
+      if (runOldEv?.eventType !== "VerificationQueued") throw new Error("missing runOld");
+
+      // 2. RecordVerificationStarted updates checkpointRef in state & SQLite
+      state = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "RecordVerificationStarted",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          runId: runOldEv.payload.run.id,
+          threadId: "w-1",
+          checkpointRef: "refs/anyprojects/checkpoints/w-1/manual-sync",
+          baseRef: "refs/heads/main",
+          baseSha: "base-1",
+          headTreeHash: "head-1",
+          startedAt: 2_060,
+        },
+        "cmd-start-old",
+        2_060,
+        nextId,
+      ).nextState;
+      expect(state.verificationRuns[runOldEv.payload.run.id]?.checkpointRef).toBe(
+        "refs/anyprojects/checkpoints/w-1/manual-sync",
+      );
+      expect(db.getVerificationRun(runOldEv.payload.run.id)?.checkpointRef).toBe(
+        "refs/anyprojects/checkpoints/w-1/manual-sync",
+      );
+
+      // 3. Updating verification spec mid-run causes old-spec result to be superseded (no adopt decision, no repair)
+      state = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "UpdateRepositoryVerificationSpec",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          commands: [
+            {
+              id: "test-v2",
+              label: "test v2",
+              executable: "pnpm",
+              args: ["test", "--run"],
+              networkMode: "none",
+              stages: ["implement"],
+              timeoutMs: 60_000,
+            },
+          ],
+          surfaceGlobs: [...DEFAULT_VERIFICATION_SURFACE_GLOBS],
+          testGlobs: [...DEFAULT_TEST_FILE_GLOBS],
+        },
+        "cmd-spec-v2",
+        2_070,
+        nextId,
+      ).nextState;
+      const oldRes = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "RecordVerificationResult",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          runId: runOldEv.payload.run.id,
+          threadId: "w-1",
+          status: "passed",
+          baseSha: "base-1",
+          headTreeHash: "head-1",
+          mergedTreeHash: "merged-1",
+          testDelta: EMPTY_TEST_DELTA_SUMMARY,
+          sandboxMode: "os_sandbox",
+        },
+        "cmd-res-old",
+        2_080,
+        nextId,
+      );
+      state = oldRes.nextState;
+      expect(
+        Object.values(state.decisions).some((d) => d.kind === "adopt" && d.status === "pending"),
+      ).toBe(false);
+
+      // 4. Passing result on current spec supersedes pending repair_exhausted and creates adopt decision,
+      //    and ResolveDecision(merge) without gitActionCompleted is rejected.
+      const runManual1 = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "RunVerification",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          threadId: "w-1",
+        },
+        "cmd-run-m1",
+        2_090,
+        nextId,
+      );
+      state = runManual1.nextState;
+      const runM1Ev = runManual1.events.find((e) => e.eventType === "VerificationQueued");
+      if (runM1Ev?.eventType !== "VerificationQueued") throw new Error("missing runM1");
+      state = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "RecordVerificationResult",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          runId: runM1Ev.payload.run.id,
+          threadId: "w-1",
+          status: "failed",
+          baseSha: "base-1",
+          headTreeHash: "head-1",
+          failureKind: "command_exit",
+          exitCode: 1,
+          failedCommandId: "test-v2",
+          logDigest: "dig-u",
+          testDelta: EMPTY_TEST_DELTA_SUMMARY,
+          sandboxMode: "os_sandbox",
+        },
+        "cmd-res-m1-fail",
+        2_100,
+        nextId,
+      ).nextState;
+      expect(
+        Object.values(state.decisions).some(
+          (d) => d.kind === "repair_exhausted" && d.status === "pending",
+        ),
+      ).toBe(true);
+
+      const runManual2 = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "RunVerification",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          threadId: "w-1",
+        },
+        "cmd-run-m2",
+        2_110,
+        nextId,
+      );
+      state = runManual2.nextState;
+      const runM2Ev = runManual2.events.find((e) => e.eventType === "VerificationQueued");
+      if (runM2Ev?.eventType !== "VerificationQueued") throw new Error("missing runM2");
+      state = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "RecordVerificationResult",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          runId: runM2Ev.payload.run.id,
+          threadId: "w-1",
+          status: "passed",
+          baseSha: "base-1",
+          headTreeHash: "head-1",
+          mergedTreeHash: "merged-2",
+          executedCommandIds: ["test-v2"],
+          testDelta: EMPTY_TEST_DELTA_SUMMARY,
+          sandboxMode: "os_sandbox",
+        },
+        "cmd-res-m2-pass",
+        2_120,
+        nextId,
+      ).nextState;
+      expect(
+        Object.values(state.decisions).every(
+          (d) => d.kind !== "repair_exhausted" || d.status === "superseded",
+        ),
+      ).toBe(true);
+      const adoptDec = Object.values(state.decisions).find(
+        (d) => d.kind === "adopt" && d.status === "pending",
+      );
+      expect(adoptDec).toBeTruthy();
+      if (!adoptDec) throw new Error("missing adoptDec");
+      const mergeOpt = adoptDec.options.find(
+        (o) => (o.action ?? o.id) === "merge" || (o.action ?? o.id) === "merge_local",
+      );
+      if (!mergeOpt) throw new Error("missing mergeOpt");
+      expect(() =>
+        decide(
+          state,
+          {
+            type: "ResolveDecision",
+            projectId: "proj-1",
+            decisionId: adoptDec.id,
+            optionId: mergeOpt.id,
+          },
+          makeCtx("cmd-resolve-nogit", 2_130),
+        ),
+      ).toThrow(OrchestratorError);
+
+      // 5. readOnly review worker calling RecordWorkerFinished is NOT deferred for verification
+      state = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "SpawnWorkerFromMcp",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          coordinatorThreadId: "coord-1",
+          coordinatorTurnId: "t-coord-0",
+          callerRole: "coordinator",
+          trustLevel: "trusted",
+          workerThreadId: "w-rev",
+          taskId: "task-rev",
+          initialTurnId: "t-rev-1",
+          initialUserMessageId: "m-rev-1",
+          taskTitle: "Reviewer",
+          prompt: "Review diff",
+          promptHash: "hash-rev-1",
+          engine: "claude",
+          readOnly: true,
+        },
+        "cmd-rev-create",
+        2_140,
+        nextId,
+      ).nextState;
+      expect(state.threads["w-rev"]?.readOnly).toBe(true);
+      state = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "DispatchTurn",
+          projectId: "proj-1",
+          threadId: "w-rev",
+          turnId: "t-rev-1",
+          engineSessionId: null,
+        },
+        "cmd-rev-d",
+        2_160,
+        nextId,
+      ).nextState;
+      const inboxBeforeRev = Object.keys(state.inboxItems).length;
+      const revFin = commitDecide(
+        db,
+        sink,
+        state,
+        {
+          type: "RecordWorkerFinished",
+          projectId: "proj-1",
+          workerThreadId: "w-rev",
+          status: "done",
+          summary: "LGTM",
+        },
+        "cmd-rev-fin",
+        2_170,
+        nextId,
+      );
+      expect(Object.keys(revFin.nextState.inboxItems).length).toBeGreaterThan(inboxBeforeRev);
     } finally {
       db.close();
     }

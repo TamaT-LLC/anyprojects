@@ -29,36 +29,35 @@ VARIABLES
   daemonState,      \* "running" | "crashed" | "recovering"
   recovered,        \* BOOLEAN: TRUE after Step 4/5 recovery completes
   turnStatus,       \* "streaming" | "finish_claimed" | "completed" | "interrupted"
-  turnSeq,          \* 1..2: bounded turn counter
+  turnSeq,          \* 1..3: bounded turn counter (3 allows testing repair reachability after turn 2)
   turnKind,         \* "user" | "repair"
-  latestCp,         \* 0..2: latest committed endCheckpointRef
+  latestCp,         \* 0..3: latest committed endCheckpointRef
   liveTreeDirty,    \* BOOLEAN: TRUE iff live worktree differs from headTree(latestCp)
   baseSeq,          \* 1..2: current repository base SHA version
   runStatus,        \* "none" | "queued" | "awaiting_approval" | "running"
-  runTurn,          \* 0..2: turnSeq/checkpoint targeted by active run
+  runTurn,          \* 0..3: turnSeq/checkpoint targeted by active run
   runScope,         \* "none" | "contract_partial" | "full_adoptable"
   runBase,          \* 0..2: baseSeq captured for active run
   permStatus,       \* "none" | "pending" | "approved" | "denied" | "expired"
   evStatus,         \* "none" | "passed" | "failed" | "rejected" | "interrupted"
-  evCp,             \* 0..2: checkpoint verified by latest evidence
+  evCp,             \* 0..3: checkpoint verified by latest evidence
   evScope,          \* "none" | "contract_partial" | "full_adoptable"
   evBase,           \* 0..2: baseSeq verified by latest evidence
   evAdoptable,      \* BOOLEAN: TRUE iff full_adoptable /\ passed
   repairAttempts,   \* 0..MaxRepairAttempts
-  failCause,        \* "none" | "retryable" | "surface_touched" | "same_digest"
+  failCause,        \* "none" | "retryable" | "surface_touched" | "same_digest" | "base_advanced"
   repairHalted,     \* BOOLEAN: TRUE once bounded self-healing halts
   adopted,          \* BOOLEAN: TRUE after local merge adoption
   prCreated,        \* BOOLEAN: TRUE after PR creation/update
   prBase,           \* 0..2: baseSeq verified when PR was created/updated
-  prCp,             \* 0..2: checkpoint verified when PR was created/updated
-  prEvidenceValid,  \* BOOLEAN: full fresh matching evidence held at PR push
+  prCp,             \* 0..3: checkpoint verified when PR was created/updated
   supersededSeen    \* BOOLEAN: TRUE if a delayed superseded result arrived harmlessly
 
 vars == <<
   daemonState, recovered, turnStatus, turnSeq, turnKind, latestCp, liveTreeDirty,
   baseSeq, runStatus, runTurn, runScope, runBase, permStatus, evStatus, evCp,
   evScope, evBase, evAdoptable, repairAttempts, failCause, repairHalted,
-  adopted, prCreated, prBase, prCp, prEvidenceValid, supersededSeen
+  adopted, prCreated, prBase, prCp, supersededSeen
 >>
 
 DaemonStates == {"running", "crashed", "recovering"}
@@ -68,7 +67,7 @@ RunStatuses == {"none", "queued", "awaiting_approval", "running"}
 Scopes == {"none", "contract_partial", "full_adoptable"}
 PermStatuses == {"none", "pending", "approved", "denied", "expired"}
 EvStatuses == {"none", "passed", "failed", "rejected", "interrupted"}
-FailCauses == {"none", "retryable", "surface_touched", "same_digest"}
+FailCauses == {"none", "retryable", "surface_touched", "same_digest", "base_advanced"}
 
 Init ==
   /\ daemonState = "running"
@@ -96,7 +95,6 @@ Init ==
   /\ prCreated = FALSE
   /\ prBase = 0
   /\ prCp = 0
-  /\ prEvidenceValid = TRUE
   /\ supersededSeen = FALSE
 
 \* Worker calls MCP finish(done) while turn is still streaming: recorded as claim only.
@@ -109,7 +107,7 @@ WorkerClaimFinish ==
        daemonState, recovered, turnSeq, turnKind, latestCp, liveTreeDirty,
        baseSeq, runStatus, runTurn, runScope, runBase, permStatus, evStatus,
        evCp, evScope, evBase, evAdoptable, repairAttempts, failCause,
-       repairHalted, adopted, prCreated, prBase, prCp, prEvidenceValid,
+       repairHalted, adopted, prCreated, prBase, prCp,
        supersededSeen
      >>
 
@@ -134,7 +132,7 @@ CompleteTurn(scope) ==
        daemonState, recovered, turnSeq, turnKind, baseSeq, permStatus,
        evStatus, evCp, evScope, evBase, evAdoptable, repairAttempts,
        failCause, repairHalted, adopted, prCreated, prBase, prCp,
-       prEvidenceValid, supersededSeen
+       supersededSeen
      >>
 
 \* Verification runner starts immediately for trusted, clean-surface repos.
@@ -148,7 +146,7 @@ StartVerificationDirect ==
        liveTreeDirty, baseSeq, runTurn, runScope, runBase, permStatus,
        evStatus, evCp, evScope, evBase, evAdoptable, repairAttempts,
        failCause, repairHalted, adopted, prCreated, prBase, prCp,
-       prEvidenceValid, supersededSeen
+       supersededSeen
      >>
 
 \* Verification runner requests human approval (untrusted / surfaceTouched / full network).
@@ -165,7 +163,7 @@ StartVerificationNeedsApproval ==
        daemonState, recovered, turnStatus, turnSeq, turnKind, latestCp,
        liveTreeDirty, baseSeq, runTurn, runScope, runBase, evStatus, evCp,
        evScope, evBase, evAdoptable, repairAttempts, failCause, repairHalted,
-       adopted, prCreated, prBase, prCp, prEvidenceValid, supersededSeen
+       adopted, prCreated, prBase, prCp, supersededSeen
      >>
 
 ApproveVerificationPerm ==
@@ -179,7 +177,7 @@ ApproveVerificationPerm ==
        daemonState, recovered, turnStatus, turnSeq, turnKind, latestCp,
        liveTreeDirty, baseSeq, runTurn, runScope, runBase, evStatus, evCp,
        evScope, evBase, evAdoptable, repairAttempts, failCause, repairHalted,
-       adopted, prCreated, prBase, prCp, prEvidenceValid, supersededSeen
+       adopted, prCreated, prBase, prCp, supersededSeen
      >>
 
 DenyVerificationPerm ==
@@ -201,7 +199,7 @@ DenyVerificationPerm ==
   /\ UNCHANGED <<
        daemonState, recovered, turnStatus, turnSeq, turnKind, latestCp,
        liveTreeDirty, baseSeq, repairAttempts, failCause, adopted, prCreated,
-       prBase, prCp, prEvidenceValid, supersededSeen
+       prBase, prCp, supersededSeen
      >>
 
 \* Verification passes: updates current evidence only if not superseded.
@@ -230,7 +228,7 @@ FinishVerificationPass ==
   /\ UNCHANGED <<
        daemonState, recovered, turnStatus, turnSeq, turnKind, latestCp,
        liveTreeDirty, baseSeq, permStatus, repairAttempts, adopted,
-       prCreated, prBase, prCp, prEvidenceValid
+       prCreated, prBase, prCp
      >>
 
 \* Verification fails: superseded results never overwrite current evidence or trigger repair.
@@ -239,7 +237,8 @@ FinishVerificationFail(cause) ==
   /\ daemonState = "running"
   /\ ~recovered
   /\ runStatus = "running"
-  /\ ( (runTurn /= latestCp \/ turnStatus /= "completed" \/ runScope /= "full_adoptable" \/ repairAttempts = MaxRepairAttempts)
+  /\ ( (runTurn /= latestCp \/ turnStatus /= "completed" \/ runScope /= "full_adoptable"
+        \/ repairAttempts = MaxRepairAttempts \/ (evStatus = "passed" /\ evCp = runTurn /\ evBase /= runBase))
        => cause = "retryable" )
   /\ runStatus' = "none"
   /\ runTurn' = 0
@@ -251,7 +250,9 @@ FinishVerificationFail(cause) ==
           /\ evScope' = runScope
           /\ evBase' = runBase
           /\ evAdoptable' = FALSE
-          /\ failCause' = cause
+          /\ failCause' = IF (evStatus = "passed" /\ evCp = runTurn /\ evBase /= runBase)
+                          THEN "base_advanced"
+                          ELSE cause
           /\ supersededSeen' = supersededSeen
      ELSE /\ UNCHANGED <<
                evStatus, evCp, evScope, evBase, evAdoptable, failCause
@@ -260,7 +261,7 @@ FinishVerificationFail(cause) ==
   /\ UNCHANGED <<
        daemonState, recovered, turnStatus, turnSeq, turnKind, latestCp,
        liveTreeDirty, baseSeq, permStatus, repairAttempts, repairHalted,
-       adopted, prCreated, prBase, prCp, prEvidenceValid
+       adopted, prCreated, prBase, prCp
      >>
 
 \* Queue verification for a newer checkpoint after an older superseded run drained.
@@ -280,7 +281,7 @@ QueueVerificationForLatest ==
        daemonState, recovered, turnStatus, turnSeq, turnKind, latestCp,
        liveTreeDirty, baseSeq, permStatus, evStatus, evCp, evScope, evBase,
        evAdoptable, repairAttempts, failCause, repairHalted, adopted,
-       prCreated, prBase, prCp, prEvidenceValid, supersededSeen
+       prCreated, prBase, prCp, supersededSeen
      >>
 
 \* Bounded self-healing loop: schedules repair turn only on latest checkpoint,
@@ -298,7 +299,7 @@ ScheduleRepairTurn ==
   /\ ~repairHalted
   /\ ~adopted
   /\ ~liveTreeDirty
-  /\ turnSeq < 2
+  /\ turnSeq < 3
   /\ turnStatus' = "streaming"
   /\ turnSeq' = turnSeq + 1
   /\ turnKind' = "repair"
@@ -308,7 +309,7 @@ ScheduleRepairTurn ==
        daemonState, recovered, latestCp, liveTreeDirty, baseSeq, runStatus,
        runTurn, runScope, runBase, permStatus, evStatus, evCp, evScope,
        evBase, evAdoptable, repairHalted, adopted, prCreated, prBase, prCp,
-       prEvidenceValid, supersededSeen
+       supersededSeen
      >>
 
 \* Any stopping condition halts self-healing and emits repair_exhausted decision.
@@ -321,16 +322,16 @@ HaltRepairLoop ==
   /\ evCp = latestCp
   /\ ~repairHalted
   /\ (repairAttempts = MaxRepairAttempts
-      \/ failCause \in {"surface_touched", "same_digest"}
+      \/ failCause \in {"surface_touched", "same_digest", "base_advanced"}
       \/ evScope = "contract_partial"
-      \/ turnSeq = 2)
+      \/ turnSeq = 3)
   /\ repairHalted' = TRUE
   /\ UNCHANGED <<
        daemonState, recovered, turnStatus, turnSeq, turnKind, latestCp,
        liveTreeDirty, baseSeq, runStatus, runTurn, runScope, runBase,
        permStatus, evStatus, evCp, evScope, evBase, evAdoptable,
        repairAttempts, failCause, adopted, prCreated, prBase, prCp,
-       prEvidenceValid, supersededSeen
+       supersededSeen
      >>
 
 \* User sends a new turn either during an active verification run (superseding it)
@@ -352,7 +353,7 @@ UserNewTurn ==
   /\ UNCHANGED <<
        daemonState, recovered, latestCp, liveTreeDirty, baseSeq, runStatus,
        runTurn, runScope, runBase, permStatus, evStatus, evCp, evScope,
-       evBase, evAdoptable, adopted, prCreated, prBase, prCp, prEvidenceValid,
+       evBase, evAdoptable, adopted, prCreated, prBase, prCp,
        supersededSeen
      >>
 
@@ -360,6 +361,8 @@ UserNewTurn ==
 LiveWorktreeEdit ==
   /\ daemonState = "running"
   /\ ~recovered
+  /\ ~supersededSeen
+  /\ turnSeq < 3
   /\ turnStatus = "completed"
   /\ runStatus = "none"
   /\ ~adopted
@@ -374,7 +377,7 @@ LiveWorktreeEdit ==
        daemonState, recovered, turnStatus, turnSeq, turnKind, latestCp,
        baseSeq, runStatus, runTurn, runScope, runBase, permStatus, evStatus,
        evCp, evScope, evBase, evAdoptable, repairAttempts, failCause,
-       repairHalted, adopted, prCreated, prBase, prCp, prEvidenceValid,
+       repairHalted, adopted, prCreated, prBase, prCp,
        supersededSeen
      >>
 
@@ -399,13 +402,15 @@ ManualCheckpointAndReverify ==
   /\ UNCHANGED <<
        daemonState, recovered, turnStatus, turnSeq, turnKind, latestCp,
        baseSeq, permStatus, repairAttempts, failCause, repairHalted,
-       adopted, prCreated, prBase, prCp, prEvidenceValid, supersededSeen
+       adopted, prCreated, prBase, prCp, supersededSeen
      >>
 
 \* Base branch advances (e.g., another thread adopted first).
 AdvanceBase ==
   /\ daemonState = "running"
   /\ ~recovered
+  /\ ~supersededSeen
+  /\ turnSeq < 3
   /\ turnStatus = "completed"
   /\ runStatus = "none"
   /\ baseSeq = 1
@@ -420,7 +425,7 @@ AdvanceBase ==
        liveTreeDirty, runStatus, runTurn, runScope, runBase, permStatus,
        evStatus, evCp, evScope, evBase, evAdoptable, repairAttempts,
        failCause, repairHalted, adopted, prCreated, prBase, prCp,
-       prEvidenceValid, supersededSeen
+       supersededSeen
      >>
 
 \* Auto-reverification for adoptable candidate when baseSeq advanced.
@@ -443,7 +448,7 @@ ReverifyOnBaseAdvance ==
        daemonState, recovered, turnStatus, turnSeq, turnKind, latestCp,
        liveTreeDirty, baseSeq, permStatus, evStatus, evCp, evScope, evBase,
        evAdoptable, repairAttempts, failCause, repairHalted, adopted,
-       prCreated, prBase, prCp, prEvidenceValid, supersededSeen
+       prCreated, prBase, prCp, supersededSeen
      >>
 
 FreshFullMatchingEvidence ==
@@ -468,7 +473,7 @@ AdoptMerge ==
        liveTreeDirty, baseSeq, runStatus, runTurn, runScope, runBase,
        permStatus, evStatus, evCp, evScope, evBase, evAdoptable,
        repairAttempts, failCause, repairHalted, prCreated, prBase, prCp,
-       prEvidenceValid, supersededSeen
+       supersededSeen
      >>
 
 \* PR creation / update gate (preserves baseSeq across subsequent turns & re-verification).
@@ -477,9 +482,8 @@ CreateOrUpdatePR ==
   /\ ~adopted
   /\ (~prCreated \/ prBase /= baseSeq \/ prCp /= latestCp)
   /\ prCreated' = TRUE
-  /\ prBase' = baseSeq
-  /\ prCp' = latestCp
-  /\ prEvidenceValid' = TRUE
+  /\ prBase' = evBase
+  /\ prCp' = evCp
   /\ UNCHANGED <<
        daemonState, recovered, turnStatus, turnSeq, turnKind, latestCp,
        liveTreeDirty, baseSeq, runStatus, runTurn, runScope, runBase,
@@ -491,6 +495,8 @@ CreateOrUpdatePR ==
 DaemonCrash ==
   /\ daemonState = "running"
   /\ ~recovered
+  /\ ~supersededSeen
+  /\ turnSeq < 3
   /\ ~prCreated
   /\ baseSeq = 1
   /\ ~liveTreeDirty
@@ -502,7 +508,7 @@ DaemonCrash ==
        recovered, turnStatus, turnSeq, turnKind, latestCp, liveTreeDirty,
        baseSeq, runStatus, runTurn, runScope, runBase, permStatus, evStatus,
        evCp, evScope, evBase, evAdoptable, repairAttempts, failCause,
-       repairHalted, adopted, prCreated, prBase, prCp, prEvidenceValid,
+       repairHalted, adopted, prCreated, prBase, prCp,
        supersededSeen
      >>
 
@@ -521,7 +527,7 @@ RecoveryStep4 ==
   /\ UNCHANGED <<
        recovered, turnSeq, turnKind, latestCp, liveTreeDirty, baseSeq,
        permStatus, evCp, evScope, evBase, repairAttempts,
-       repairHalted, adopted, prCreated, prBase, prCp, prEvidenceValid,
+       repairHalted, adopted, prCreated, prBase, prCp,
        supersededSeen
      >>
 
@@ -535,7 +541,7 @@ RecoveryStep5 ==
        turnStatus, turnSeq, turnKind, latestCp, liveTreeDirty, baseSeq,
        runStatus, runTurn, runScope, runBase, evStatus, evCp, evScope,
        evBase, evAdoptable, repairAttempts, failCause, repairHalted,
-       adopted, prCreated, prBase, prCp, prEvidenceValid, supersededSeen
+       adopted, prCreated, prBase, prCp, supersededSeen
      >>
 
 \* Terminal stuttering ONLY on truly settled states.
@@ -584,18 +590,18 @@ TypeOK ==
   /\ daemonState \in DaemonStates
   /\ recovered \in BOOLEAN
   /\ turnStatus \in TurnStatuses
-  /\ turnSeq \in 1..2
+  /\ turnSeq \in 1..3
   /\ turnKind \in TurnKinds
-  /\ latestCp \in 0..2
+  /\ latestCp \in 0..3
   /\ liveTreeDirty \in BOOLEAN
   /\ baseSeq \in 1..2
   /\ runStatus \in RunStatuses
-  /\ runTurn \in 0..2
+  /\ runTurn \in 0..3
   /\ runScope \in Scopes
   /\ runBase \in 0..2
   /\ permStatus \in PermStatuses
   /\ evStatus \in EvStatuses
-  /\ evCp \in 0..2
+  /\ evCp \in 0..3
   /\ evScope \in Scopes
   /\ evBase \in 0..2
   /\ evAdoptable \in BOOLEAN
@@ -605,8 +611,7 @@ TypeOK ==
   /\ adopted \in BOOLEAN
   /\ prCreated \in BOOLEAN
   /\ prBase \in 0..2
-  /\ prCp \in 0..2
-  /\ prEvidenceValid \in BOOLEAN
+  /\ prCp \in 0..3
   /\ supersededSeen \in BOOLEAN
 
 \* Invariant 1: No RUN_VERIFICATION is queued or started for the active turn
@@ -627,7 +632,6 @@ NoAdoptWithoutFullFreshMatchingEvidence ==
         /\ evBase = baseSeq
         /\ ~liveTreeDirty)
   /\ (prCreated =>
-        /\ prEvidenceValid
         /\ prBase <= baseSeq
         /\ prCp <= latestCp)
 
@@ -650,6 +654,30 @@ SupersededResultNeverStartsRepair ==
     ( (runStatus = "running" /\ runStatus' = "none" /\
        (runTurn /= latestCp \/ turnStatus \in {"streaming", "finish_claimed"}))
       => (turnSeq' = turnSeq /\ repairAttempts' = repairAttempts /\ turnKind' = turnKind) )
+  ]_vars
+
+RepairStartsOnlyFromLatestFailure ==
+  [][
+    ( (repairAttempts' > repairAttempts \/ (turnKind /= "repair" /\ turnKind' = "repair"))
+      => /\ turnStatus = "completed"
+         /\ runStatus = "none"
+         /\ evStatus = "failed"
+         /\ evCp = latestCp
+         /\ evScope = "full_adoptable"
+         /\ failCause = "retryable"
+         /\ repairAttempts < MaxRepairAttempts
+         /\ ~repairHalted
+         /\ ~adopted
+         /\ ~liveTreeDirty )
+  ]_vars
+
+PrUpdateRequiresFreshEvidence ==
+  [][
+    ( ((prCreated' /\ ~prCreated) \/ prBase' /= prBase \/ prCp' /= prCp)
+      => /\ FreshFullMatchingEvidence
+         /\ ~adopted
+         /\ prBase' = evBase
+         /\ prCp' = evCp )
   ]_vars
 
 =============================================================================
