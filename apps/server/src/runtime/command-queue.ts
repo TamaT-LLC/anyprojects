@@ -620,6 +620,49 @@ export function normalizeClientCommand(
         ...(payload.requireIndependentReview !== undefined
           ? { requireIndependentReview: payload.requireIndependentReview }
           : {}),
+        ...(payload.autoRepairEnabled !== undefined
+          ? { autoRepairEnabled: payload.autoRepairEnabled }
+          : {}),
+        ...(payload.maxRepairAttempts !== undefined
+          ? { maxRepairAttempts: payload.maxRepairAttempts }
+          : {}),
+      };
+    }
+
+    case "UpdateRepositoryVerificationSpec": {
+      return {
+        type: "UpdateRepositoryVerificationSpec",
+        projectId: payload.projectId,
+        ...(payload.repoId !== undefined ? { repoId: payload.repoId } : {}),
+        commands: payload.commands,
+        ...(payload.surfaceGlobs !== undefined ? { surfaceGlobs: payload.surfaceGlobs } : {}),
+        ...(payload.testGlobs !== undefined ? { testGlobs: payload.testGlobs } : {}),
+      };
+    }
+
+    case "RunVerification": {
+      return {
+        type: "RunVerification",
+        projectId: payload.projectId,
+        ...(payload.repoId !== undefined ? { repoId: payload.repoId } : {}),
+        threadId: payload.threadId,
+        ...(payload.baseTarget !== undefined ? { baseTarget: payload.baseTarget } : {}),
+      };
+    }
+
+    case "ResolveDecision": {
+      return {
+        type: "ResolveDecision",
+        projectId: payload.projectId,
+        decisionId: payload.decisionId,
+        optionId: payload.optionId,
+        ...(payload.responseNote !== undefined ? { responseNote: payload.responseNote } : {}),
+        ...(payload.recordToDecisionsDoc !== undefined
+          ? { recordToDecisionsDoc: payload.recordToDecisionsDoc }
+          : {}),
+        ...(payload.extraAllowedCommands !== undefined
+          ? { extraAllowedCommands: payload.extraAllowedCommands }
+          : {}),
       };
     }
 
@@ -1468,6 +1511,25 @@ export class CommandQueue {
         case "EngineCircuitUpdated":
         case "FailoverSuggested":
         case "FailoverResolved":
+        case "RepositoryVerificationSpecUpdated":
+        case "RepositoryBaseAdvanced":
+        case "ManualCheckpointCaptured":
+        case "VerificationQueued":
+        case "VerificationStarted":
+        case "VerificationApprovalRequested":
+        case "VerificationRecorded":
+        case "VerificationInterrupted":
+        case "ReviewVerdictRecorded":
+        case "RepairTurnScheduled":
+        case "RepairLoopHalted":
+        case "DecisionUpserted":
+        case "DecisionResolved":
+        case "DecisionInvalidated":
+        case "ExecutionPlanSubmitted":
+        case "ExecutionPlanApproved":
+        case "ExecutionPlanNodeUpdated":
+        case "ExecutionPlanPatched":
+        case "RoutingOutcomeRecorded":
           break;
         default: {
           const exhaustive: never = event;

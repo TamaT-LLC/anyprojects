@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { accessSync, existsSync, constants as fsConstants, statSync } from "node:fs";
 import { mkdir, realpath, rm, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import {
@@ -67,7 +67,14 @@ import { ReminderScheduler } from "./runtime/reminder-scheduler.js";
 import { SessionManager } from "./runtime/session-manager.js";
 import { SubscriptionRunner } from "./subscriptions/runner.js";
 import type { SlackConnector } from "./subscriptions/slack.js";
+import { VerificationRunner } from "./verification/runner.js";
+import {
+  assertVerificationRootOutsideDataDir,
+  buildVerifyScopeRoot,
+  cleanupStaleVerificationSandboxes,
+} from "./verification/sandbox.js";
 import { WsGateway } from "./ws/gateway.js";
+import { loadOrCreateLocalWsToken } from "./ws/local-token.js";
 
 const INSTALLED_ENGINES_CACHE_TTL_MS = 10_000;
 
@@ -246,14 +253,21 @@ export interface StartServerOptions {
   readonly pushRelayUrl?: string;
   readonly allowedPushRelayUrls?: readonly string[];
   readonly pushFetch?: PushFetchFn;
+  /** Phase 7: root directory for verification sandboxes (MUST be physically outside `dataDir`). */
+  readonly verifyRoot?: string;
+  /** Phase 7 test hook: override OS sandbox availability detection. */
+  readonly osSandboxAvailableOverride?: boolean;
 }
 
 export interface AnyProjectsServerHandle {
   readonly epoch: string;
   readonly dataDir: string;
+  readonly verifyRoot: string;
   readonly host: string;
   readonly port: number;
+  readonly baseWsUrl: string;
   readonly wsUrl: string;
+  readonly localWsToken: string;
   readonly controlSockPath: string | null;
   readonly mcpSockPath: string | null;
   readonly recoveryReport: StartupRecoveryReport;
@@ -263,6 +277,7 @@ export interface AnyProjectsServerHandle {
   readonly gitCheckpoint: GitCheckpointService;
   readonly gitWorktree: GitWorktreeService;
   readonly gitHubPr: GitHubPrService;
+  readonly verificationRunner: VerificationRunner;
   readonly commandQueue: CommandQueue;
   readonly inboxScheduler: InboxScheduler;
   readonly reminderScheduler: ReminderScheduler;
@@ -340,6 +355,11 @@ export async function startAnyProjectsServer(
       : Promise.resolve(),
   ]);
   const processScope = createHash("sha256").update(canonicalDataDir).digest("hex");
+  const verifyRoot =
+    options.verifyRoot ?? join(tmpdir(), "anyprojects-verify", processScope.slice(0, 16));
+  await mkdir(verifyRoot, { recursive: true, mode: 0o700 });
+  const { realVerifyRoot } = assertVerificationRootOutsideDataDir(canonicalDataDir, verifyRoot);
+  const verifyScopeRoot = buildVerifyScopeRoot(realVerifyRoot, processScope);
 
   const host = options.host ?? "127.0.0.1";
   const requestedPort = options.port ?? 43120;
@@ -366,6 +386,11 @@ export async function startAnyProjectsServer(
   const gitHubPr = new GitHubPrService({
     semaphores: gitCheckpoint.semaphores,
     ...(options.prRunner !== undefined ? { runner: options.prRunner } : {}),
+  });
+  const verificationRunner = new VerificationRunner({
+    semaphores: gitCheckpoint.semaphores,
+    checkpoints: gitCheckpoint,
+    prs: gitHubPr,
   });
   const spawnStagger = options.spawnStagger ?? new EngineSpawnStagger();
   const crashLoopDetector = new CrashLoopDetector(new FileCrashHistoryStore(crashHistoryPath), {
@@ -472,9 +497,11 @@ export async function startAnyProjectsServer(
         }
         return { reapedPids };
       },
+      cleanupVerificationSandboxes: () => cleanupStaleVerificationSandboxes(verifyScopeRoot),
       startListeners: async ({ safeMode, resumableOutbox }) => {
         const commandQueue = new CommandQueue({ mainDb, eventSink });
         const catalog = createModelCatalog();
+        const localWsToken = await loadOrCreateLocalWsToken(dataDir);
         const wsGateway = new WsGateway({
           getModelCatalog: async (engine, threadId) => {
             const base = await catalog(engine);
@@ -487,6 +514,7 @@ export async function startAnyProjectsServer(
           host,
           port: requestedPort,
           safeMode,
+          localWsToken,
           ...(options.streamFlushIntervalMs !== undefined
             ? { streamFlushIntervalMs: options.streamFlushIntervalMs }
             : {}),
@@ -729,6 +757,19 @@ export async function startAnyProjectsServer(
           ...(options.enableWorkerFinishNudge !== undefined
             ? { enableWorkerFinishNudge: options.enableWorkerFinishNudge }
             : {}),
+          verificationRunner,
+          verifyRoot: realVerifyRoot,
+          processScope,
+          getDaemonPorts: () =>
+            [
+              wsGateway.port,
+              e2eeGateway.getLanPort(),
+              e2eeGateway.getTunnelPort(),
+              ...wsGateway.getActivePreviewPorts(),
+            ].filter((p): p is number => typeof p === "number" && Number.isInteger(p) && p > 0),
+          ...(options.osSandboxAvailableOverride !== undefined
+            ? { osSandboxAvailableOverride: options.osSandboxAvailableOverride }
+            : {}),
         });
 
         inboxScheduler.setWaitForTurnSettled((threadId, timeoutMs) =>
@@ -767,6 +808,26 @@ export async function startAnyProjectsServer(
         wsGateway.setDiscardArenaHandler((commandId, payload) =>
           commandQueue.withProjectOperation(payload.projectId, () =>
             sessionManager.discardArena(commandId, payload),
+          ),
+        );
+        wsGateway.setUpdateRepositoryVerificationSpecHandler((commandId, payload) =>
+          commandQueue.withProjectOperation(payload.projectId, () =>
+            commandQueue.enqueueClientCommand(commandId, payload),
+          ),
+        );
+        wsGateway.setRunVerificationHandler((commandId, payload) =>
+          commandQueue.withProjectOperation(payload.projectId, () =>
+            sessionManager.runManualVerification(commandId, payload),
+          ),
+        );
+        wsGateway.setAdoptWorktreeHandler((commandId, payload, decision) =>
+          commandQueue.withProjectOperation(payload.projectId, () =>
+            sessionManager.adoptWorktreeFromDecision(commandId, payload, decision),
+          ),
+        );
+        wsGateway.setSyncAndRepairDecisionHandler((commandId, payload, decision) =>
+          commandQueue.withProjectOperation(payload.projectId, () =>
+            sessionManager.syncAndRepairFromDecision(commandId, payload, decision),
           ),
         );
 
@@ -971,9 +1032,12 @@ export async function startAnyProjectsServer(
     return {
       epoch,
       dataDir,
+      verifyRoot: realVerifyRoot,
       host,
       port: finalWs.port,
+      baseWsUrl: finalWs.baseWsUrl,
       wsUrl: finalWs.wsUrl,
+      localWsToken: finalWs.localWsToken,
       controlSockPath,
       mcpSockPath,
       recoveryReport,
@@ -983,6 +1047,7 @@ export async function startAnyProjectsServer(
       gitCheckpoint,
       gitWorktree,
       gitHubPr,
+      verificationRunner,
       commandQueue: finalQueue,
       inboxScheduler: finalInboxScheduler,
       reminderScheduler: finalReminderScheduler,

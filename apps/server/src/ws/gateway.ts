@@ -263,6 +263,12 @@ export type AdoptWorktreeDecisionHandler = (
   decision: Decision,
 ) => Promise<ExecutedCommandResult>;
 
+export type SyncAndRepairDecisionHandler = (
+  commandId: string,
+  payload: Extract<ClientCommandPayload, { type: "ResolveDecision" }>,
+  decision: Decision,
+) => Promise<ExecutedCommandResult>;
+
 interface MainDbPhase7Reader {
   getDecision?(decisionId: string): Decision | null | undefined;
   listDecisions?(projectId?: string | null): readonly Decision[];
@@ -348,6 +354,8 @@ export interface WsGatewayOptions {
   readonly runVerification?: RunVerificationHandler;
   /** Optional handler routing `adopt` Decision `merge_local` resolutions through worktree adoption. */
   readonly adoptWorktree?: AdoptWorktreeDecisionHandler;
+  /** Optional handler running `prepareWorktreeBaseMerge` before `sync_and_repair` resolution. */
+  readonly syncAndRepairDecision?: SyncAndRepairDecisionHandler;
   /** Interval in ms between periodic device-token expiry sweeps (default: 15_000ms). */
   readonly authSweepIntervalMs?: number;
   /** Interval in ms for remote WebSocket ping/pong heartbeat probes (default: 30_000ms; 0 disables). */
@@ -458,6 +466,7 @@ export class WsGateway {
     | undefined;
   private runVerificationHandler: RunVerificationHandler | undefined;
   private adoptWorktreeHandler: AdoptWorktreeDecisionHandler | undefined;
+  private syncAndRepairDecisionHandler: SyncAndRepairDecisionHandler | undefined;
   private remoteAuthenticator: RemoteAuthenticator | null;
   private systemCommandHandler: SystemCommandHandler | undefined;
   private subscriptionPollHandler: SubscriptionPollHandler | undefined;
@@ -513,6 +522,7 @@ export class WsGateway {
     this.updateRepositoryVerificationSpecHandler = options.updateRepositoryVerificationSpec;
     this.runVerificationHandler = options.runVerification;
     this.adoptWorktreeHandler = options.adoptWorktree;
+    this.syncAndRepairDecisionHandler = options.syncAndRepairDecision;
     if (options.localWsToken !== undefined && !isValidLocalWsToken(options.localWsToken)) {
       throw new Error("Invalid localWsToken: expected apl_ prefix token");
     }
@@ -541,6 +551,17 @@ export class WsGateway {
 
   get clientCount(): number {
     return this.clients.size;
+  }
+
+  getActivePreviewPorts(): number[] {
+    const ports: number[] = [];
+    for (const client of this.previewClients) {
+      const port = client.preview?.port;
+      if (typeof port === "number" && port > 0) {
+        ports.push(port);
+      }
+    }
+    return ports;
   }
 
   setSafeMode(next: SafeModeState): void {
@@ -583,6 +604,10 @@ export class WsGateway {
 
   setAdoptWorktreeHandler(handler: AdoptWorktreeDecisionHandler): void {
     this.adoptWorktreeHandler = handler;
+  }
+
+  setSyncAndRepairDecisionHandler(handler: SyncAndRepairDecisionHandler): void {
+    this.syncAndRepairDecisionHandler = handler;
   }
 
   setRemoteAuthenticator(authenticator: RemoteAuthenticator | null): void {
@@ -1303,7 +1328,7 @@ export class WsGateway {
       return;
     }
     const ops = result.ops;
-    if (ops.length === 0) {
+    if (ops.length === 0 && result.prevSeq >= result.seq) {
       return;
     }
 
@@ -1438,6 +1463,10 @@ export class WsGateway {
         const list = opsByProject.get(projId) ?? [];
         opsByProject.set(projId, [...globalCircuitOps, ...list]);
       }
+    }
+
+    if (opsByProject.size === 0 && result.prevSeq < result.seq) {
+      opsByProject.set(defaultProjectId, []);
     }
 
     const singleProjectSameCommand = opsByProject.size === 1 && opsByProject.has(defaultProjectId);
@@ -2343,10 +2372,7 @@ export class WsGateway {
       if (decision.kind === "adopt") {
         const chosenOption = decision.options.find((opt) => opt.id === payload.optionId);
         const chosenAction = chosenOption?.action ?? payload.optionId;
-        if (chosenAction === "merge_local") {
-          if (this.adoptWorktreeHandler) {
-            return this.adoptWorktreeHandler(commandId, payload, decision);
-          }
+        if (chosenAction === "merge_local" || chosenAction === "merge") {
           if (
             this.adoptArenaWinnerHandler &&
             decision.threadId &&
@@ -2360,7 +2386,23 @@ export class WsGateway {
               strategy: "merge",
             });
           }
-        } else if (chosenAction === "create_pr") {
+          if (this.adoptWorktreeHandler) {
+            return this.adoptWorktreeHandler(commandId, payload, decision);
+          }
+        } else if (chosenAction === "create_pr" || chosenAction === "pr") {
+          if (
+            this.adoptArenaWinnerHandler &&
+            decision.threadId &&
+            this.commandQueue.getState().arenas[decision.sourceRefId]
+          ) {
+            return this.adoptArenaWinnerHandler(commandId, {
+              type: "AdoptArenaWinner",
+              projectId: payload.projectId,
+              arenaGroupId: decision.sourceRefId,
+              winnerThreadId: decision.threadId,
+              strategy: "pr",
+            });
+          }
           if (this.createPullRequestHandler && decision.threadId) {
             const title =
               hasCustomNote && payload.responseNote
@@ -2375,19 +2417,16 @@ export class WsGateway {
               body,
             });
           }
-          if (
-            this.adoptArenaWinnerHandler &&
-            decision.threadId &&
-            this.commandQueue.getState().arenas[decision.sourceRefId]
-          ) {
-            return this.adoptArenaWinnerHandler(commandId, {
-              type: "AdoptArenaWinner",
-              projectId: payload.projectId,
-              arenaGroupId: decision.sourceRefId,
-              winnerThreadId: decision.threadId,
-              strategy: "pr",
-            });
-          }
+        }
+      } else if (decision.kind === "repair_exhausted") {
+        const chosenOption = decision.options.find((opt) => opt.id === payload.optionId);
+        const chosenAction = chosenOption?.action ?? payload.optionId;
+        if (
+          (chosenAction === "sync_and_repair" || payload.optionId === "sync_and_repair") &&
+          (decision.reason === "merge_conflict" || decision.reason === "base_advanced_failure") &&
+          this.syncAndRepairDecisionHandler
+        ) {
+          return this.syncAndRepairDecisionHandler(commandId, payload, decision);
         }
       }
     }

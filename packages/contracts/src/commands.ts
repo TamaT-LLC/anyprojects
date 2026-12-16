@@ -261,6 +261,7 @@ export interface CompleteTurnCommand {
   readonly turnId: string;
   readonly repoId?: string | null;
   readonly endCheckpointRef?: string | null;
+  readonly unresolvedMergeConflicts?: readonly string[];
 }
 
 export interface FailTurnCommand {

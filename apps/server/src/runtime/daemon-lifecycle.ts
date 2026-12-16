@@ -326,6 +326,77 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
         });
         return;
       }
+      case "DecisionUpserted": {
+        const { decision } = event.payload;
+        if (decision.status !== "pending") {
+          return;
+        }
+        if (
+          (decision.kind === "permission" && state.permissions[decision.sourceRefId]) ||
+          (decision.kind === "failover" && state.failoverSuggestions[decision.sourceRefId])
+        ) {
+          return;
+        }
+        const thread = decision.threadId ? state.threads[decision.threadId] : undefined;
+        const verificationRunId =
+          decision.evidence?.verificationRunId ??
+          (decision.kind === "permission" ||
+          decision.kind === "adopt" ||
+          decision.kind === "repair_exhausted"
+            ? state.verificationRuns[decision.sourceRefId]?.id
+            : undefined);
+        const linkedRun = verificationRunId ? state.verificationRuns[verificationRunId] : undefined;
+        const requiresInteractiveReview =
+          decision.trustLevel === "untrusted" ||
+          decision.riskLevel === "high" ||
+          decision.riskLevel === "critical" ||
+          linkedRun?.sandboxMode === "human_approved_unsandboxed";
+        this.options.notifications.publish({
+          kind: "decision_requested",
+          projectId: decision.projectId,
+          ...(decision.threadId ? { threadId: decision.threadId } : {}),
+          decisionId: decision.id,
+          ...(verificationRunId ? { verificationRunId } : {}),
+          ...(decision.riskLevel !== undefined ? { riskLevel: decision.riskLevel } : {}),
+          requiresInteractiveReview,
+          trustLevel: decision.trustLevel,
+          repoId: event.repoId ?? thread?.repoId ?? null,
+          title: truncate(decision.question),
+          body: truncate(
+            decision.evidence?.summary ?? decision.reason ?? `Decision (${decision.kind})`,
+          ),
+        });
+        return;
+      }
+      case "VerificationRecorded": {
+        const { run } = event.payload;
+        if (run.status === "rejected") {
+          return;
+        }
+        const targetName = workerNotificationTarget(state, run.threadId, this.options.commandQueue);
+        const title =
+          run.status === "passed"
+            ? run.adoptable
+              ? `Verification passed (ready to adopt): ${targetName}`
+              : `Verification passed (${run.requestedScope}): ${targetName}`
+            : `Verification ${run.status}: ${targetName}`;
+        const body =
+          run.status === "passed"
+            ? `Executed ${run.executedCommandIds.length} check(s) on ${run.mergedTreeHash?.slice(0, 8) ?? "tree"}`
+            : run.conflictingFiles.length > 0
+              ? `Merge conflict in ${run.conflictingFiles.join(", ")}`
+              : `Command=${run.failedCommandId ?? "none"} exit=${run.exitCode ?? "n/a"}${run.errorKind ? ` (${run.errorKind})` : ""}`;
+        this.options.notifications.publish({
+          kind: "verification_ready",
+          projectId: event.projectId,
+          threadId: run.threadId,
+          verificationRunId: run.id,
+          repoId: run.repoId,
+          title,
+          body: truncate(body),
+        });
+        return;
+      }
       default:
         return;
     }

@@ -185,7 +185,8 @@ export type OrchestratorErrorCode =
   | "NO_ROUTE"
   | "NO_INDEPENDENT_REVIEWER"
   | "STALE_REVIEW_AUTHOR_HISTORY"
-  | "ESCALATION_EXHAUSTED";
+  | "ESCALATION_EXHAUSTED"
+  | "REPAIR_DECISION_PENDING";
 
 export class OrchestratorError extends Error {
   readonly code: OrchestratorErrorCode;
@@ -5641,14 +5642,27 @@ export function decide(
         if (shouldVerify && thread && repoSpec) {
           const planNode = findPlanNode(state, thread.planId, thread.planNodeId);
           if (!command.endCheckpointRef) {
+            const unresolvedConflicts = command.unresolvedMergeConflicts ?? [];
+            const hasUnresolvedConflicts = unresolvedConflicts.length > 0;
+            const haltReason = hasUnresolvedConflicts
+              ? "merge_conflict_unresolved"
+              : "checkpoint_unavailable";
             const haltDec = buildRepairExhaustedDecision(
               state,
               ctx,
               thread,
               null,
-              "checkpoint_unavailable",
+              haltReason,
               turn.trustLevel,
             );
+            const enrichedHaltDec = hasUnresolvedConflicts
+              ? {
+                  ...haltDec,
+                  evidence: {
+                    summary: `Unresolved merge conflict markers in: ${unresolvedConflicts.join(", ")}`,
+                  },
+                }
+              : haltDec;
             events.push({
               eventId: ctx.nextId(),
               projectId: command.projectId,
@@ -5662,12 +5676,12 @@ export function decide(
               payload: {
                 threadId: thread.id,
                 verificationRunId: null,
-                reason: "checkpoint_unavailable",
+                reason: haltReason,
                 attemptsUsed: resolveThreadEvidenceFields(thread).repairAttemptsSinceUser,
-                decisionId: haltDec.id,
+                decisionId: enrichedHaltDec.id,
               },
             });
-            emitUpsertDecisionEvent(ctx, haltDec, events);
+            emitUpsertDecisionEvent(ctx, enrichedHaltDec, events);
             if (planNode && thread.planId) {
               events.push({
                 eventId: ctx.nextId(),
@@ -6073,6 +6087,37 @@ export function decide(
         createdAt: ctx.now,
         payload: { pr: command.pr },
       });
+      for (const pendingAdopt of findPendingDecisionsByThreadAndKind(
+        state,
+        command.pr.threadId,
+        "adopt",
+      )) {
+        const prOption = pendingAdopt.options.find(
+          (opt) =>
+            opt.action === "pr" ||
+            opt.action === "create_pr" ||
+            opt.id === "pr" ||
+            opt.id === "create_pr",
+        );
+        emitResolveDecisionEvent(ctx, pendingAdopt, prOption?.id ?? "pr", null, false, events);
+      }
+      const assignedTask = findAssignedTask(state, command.projectId, command.pr.threadId);
+      if (assignedTask && assignedTask.status !== "merged" && assignedTask.status !== "cancelled") {
+        events.push({
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "task",
+          aggregateId: assignedTask.id,
+          eventType: "TaskUpserted",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: {
+            task: { ...assignedTask, status: "review", updatedAt: ctx.now },
+          },
+        });
+      }
       return finalizeDecision(state, events, outboxEffects);
     }
 
@@ -9868,10 +9913,15 @@ export function decide(
               command.optionId === "steer" ||
               chosenOption.action === "sync_and_repair" ||
               command.optionId === "sync_and_repair") &&
-            command.responseNote &&
-            command.responseNote.trim().length > 0 &&
+            ((command.responseNote && command.responseNote.trim().length > 0) ||
+              chosenOption.action === "sync_and_repair" ||
+              command.optionId === "sync_and_repair") &&
             !findActiveTurnForThread(state, targetThread.id)
           ) {
+            const promptText =
+              command.responseNote && command.responseNote.trim().length > 0
+                ? command.responseNote
+                : "Merge base branch changes, resolve any conflict markers cleanly, and call finish when ready.";
             const turnId = ctx.nextId();
             const msgId = ctx.nextId();
             const ordinal = getNextOrdinal(state, targetThread.id);
@@ -9898,7 +9948,7 @@ export function decide(
               turnId,
               role: "user",
               status: "complete",
-              text: command.responseNote,
+              text: promptText,
               ordinal,
               createdAt: ctx.now,
             };
@@ -9938,7 +9988,7 @@ export function decide(
                 threadId: targetThread.id,
                 turnId,
                 userMessageId: msgId,
-                text: command.responseNote,
+                text: promptText,
               },
             });
             if (planNode && targetThread.planId) {
@@ -10169,6 +10219,40 @@ export function decide(
               events.push(...subRes.events);
               outboxEffects.push(...subRes.outboxEffects);
               return { events, outboxEffects, nextState: subRes.nextState };
+            }
+          } else if (
+            decision.threadId &&
+            (chosenOption.action === "merge" ||
+              chosenOption.action === "merge_local" ||
+              command.optionId === "merge" ||
+              command.optionId === "merge_local")
+          ) {
+            const targetThread = state.threads[decision.threadId];
+            if (
+              targetThread &&
+              targetThread.status !== "archived" &&
+              targetThread.status !== "completed"
+            ) {
+              events.push(
+                makeThreadStatusEvent(ctx, command.projectId, targetThread.id, "completed"),
+              );
+            }
+            const task = findAssignedTask(state, command.projectId, decision.threadId);
+            if (task && task.status !== "merged" && task.status !== "cancelled") {
+              events.push({
+                eventId: ctx.nextId(),
+                projectId: command.projectId,
+                repoId: null,
+                aggregateKind: "task",
+                aggregateId: task.id,
+                eventType: "TaskUpserted",
+                eventVersion: 1,
+                commandId: ctx.commandId,
+                createdAt: ctx.now,
+                payload: {
+                  task: { ...task, status: "merged", updatedAt: ctx.now },
+                },
+              });
             }
           } else if (
             decision.threadId &&
@@ -11219,6 +11303,7 @@ export function decide(
         throw new OrchestratorError(
           "FORBIDDEN",
           `Cannot steer worker ${worker.id} while a pending repair_exhausted decision exists; human resolution is required`,
+          { reason: "REPAIR_DECISION_PENDING" },
         );
       }
       const activeTurn = findActiveTurnForThread(state, worker.id);

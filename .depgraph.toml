@@ -35,7 +35,7 @@ schema_version = "1.0"
 suppressions = []
 
 [[policy.rules]]
-id = "non-app-packages-no-apps"
+id = "contracts-no-other-packages"
 kind = "layer_boundary"
 severity = "error"
 profiles = {}
@@ -43,15 +43,13 @@ condition = { op = "eq", key = "phase", value = "source" }
 precisions = ["exact", "overapprox", "heuristic", "observed"]
 resolution_statuses = ["resolved", "candidates"]
 evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
-source = { kind = "file", field = "path", match = "glob", value = "**", cardinality = "many", exclude = [
-    { field = "path", match = "glob", value = "apps/**" },
-    { field = "path", match = "glob", value = "tools/**" },
-    { field = "path", match = "glob", value = "verification/**" },
+source = { kind = "package", field = "display_name", match = "exact", value = "@anyprojects/contracts", cardinality = "many" }
+target = { kind = "package", field = "display_name", match = "prefix", value = "@anyprojects/", cardinality = "many", exclude = [
+    { field = "display_name", match = "exact", value = "@anyprojects/contracts" },
 ] }
-target = { kind = "file", field = "path", match = "glob", value = "apps/**", cardinality = "many" }
 
 [[policy.rules]]
-id = "clients-and-contracts-no-backend"
+id = "acp-only-contracts"
 kind = "layer_boundary"
 severity = "error"
 profiles = {}
@@ -59,23 +57,14 @@ condition = { op = "eq", key = "phase", value = "source" }
 precisions = ["exact", "overapprox", "heuristic", "observed"]
 resolution_statuses = ["resolved", "candidates"]
 evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
-source = { kind = "file", field = "path", match = "glob", value = "**", cardinality = "many", exclude = [
-    { field = "path", match = "glob", value = "apps/server/**" },
-    { field = "path", match = "glob", value = "apps/mcp-bridge/**" },
-    { field = "path", match = "glob", value = "packages/acp-adapters/**" },
-    { field = "path", match = "glob", value = "services/**" },
-    { field = "path", match = "glob", value = "tools/**" },
-    { field = "path", match = "glob", value = "verification/**" },
-] }
-target = { kind = "file", field = "path", match = "glob", value = "**", cardinality = "many", exclude = [
-    { field = "path", match = "glob", value = "packages/contracts/**" },
-    { field = "path", match = "glob", value = "apps/web/**" },
-    { field = "path", match = "glob", value = "apps/mobile/**" },
-    { field = "path", match = "glob", value = "apps/desktop/**" },
+source = { kind = "package", field = "display_name", match = "exact", value = "@anyprojects/acp-adapters", cardinality = "many" }
+target = { kind = "package", field = "display_name", match = "prefix", value = "@anyprojects/", cardinality = "many", exclude = [
+    { field = "display_name", match = "exact", value = "@anyprojects/acp-adapters" },
+    { field = "display_name", match = "exact", value = "@anyprojects/contracts" },
 ] }
 
 [[policy.rules]]
-id = "web-mobile-no-desktop"
+id = "relay-no-apps"
 kind = "layer_boundary"
 severity = "error"
 profiles = {}
@@ -83,19 +72,77 @@ condition = { op = "eq", key = "phase", value = "source" }
 precisions = ["exact", "overapprox", "heuristic", "observed"]
 resolution_statuses = ["resolved", "candidates"]
 evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
-source = { kind = "file", field = "path", match = "glob", value = "**", cardinality = "many", exclude = [
-    { field = "path", match = "glob", value = "apps/desktop/**" },
-    { field = "path", match = "glob", value = "apps/server/**" },
-    { field = "path", match = "glob", value = "apps/mcp-bridge/**" },
-    { field = "path", match = "glob", value = "packages/**" },
-    { field = "path", match = "glob", value = "services/**" },
-    { field = "path", match = "glob", value = "tools/**" },
-    { field = "path", match = "glob", value = "verification/**" },
+source = { kind = "package", field = "display_name", match = "exact", value = "@anyprojects/push-relay", cardinality = "many" }
+target = { kind = "package", field = "display_name", match = "prefix", value = "@anyprojects/", cardinality = "many", exclude = [
+    { field = "display_name", match = "exact", value = "@anyprojects/push-relay" },
+    { field = "display_name", match = "exact", value = "@anyprojects/contracts" },
 ] }
-target = { kind = "file", field = "path", match = "glob", value = "apps/desktop/**", cardinality = "many" }
 
 [[policy.rules]]
-id = "state-machine-allowed-boundaries"
+id = "web-allowed-boundaries"
+kind = "layer_boundary"
+severity = "error"
+profiles = {}
+condition = { op = "eq", key = "phase", value = "source" }
+precisions = ["exact", "overapprox", "heuristic", "observed"]
+resolution_statuses = ["resolved", "candidates"]
+evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
+source = { kind = "package", field = "display_name", match = "exact", value = "@anyprojects/web", cardinality = "many" }
+target = { kind = "package", field = "display_name", match = "prefix", value = "@anyprojects/", cardinality = "many", exclude = [
+    { field = "display_name", match = "exact", value = "@anyprojects/web" },
+    { field = "display_name", match = "exact", value = "@anyprojects/contracts" },
+] }
+
+[[policy.rules]]
+id = "mobile-allowed-boundaries"
+kind = "layer_boundary"
+severity = "error"
+profiles = {}
+condition = { op = "eq", key = "phase", value = "source" }
+precisions = ["exact", "overapprox", "heuristic", "observed"]
+resolution_statuses = ["resolved", "candidates"]
+evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
+source = { kind = "package", field = "display_name", match = "exact", value = "@anyprojects/mobile", cardinality = "many" }
+target = { kind = "package", field = "display_name", match = "prefix", value = "@anyprojects/", cardinality = "many", exclude = [
+    { field = "display_name", match = "exact", value = "@anyprojects/mobile" },
+    { field = "display_name", match = "exact", value = "@anyprojects/web" },
+    { field = "display_name", match = "exact", value = "@anyprojects/contracts" },
+] }
+
+[[policy.rules]]
+id = "desktop-allowed-boundaries"
+kind = "layer_boundary"
+severity = "error"
+profiles = {}
+condition = { op = "eq", key = "phase", value = "source" }
+precisions = ["exact", "overapprox", "heuristic", "observed"]
+resolution_statuses = ["resolved", "candidates"]
+evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
+source = { kind = "package", field = "display_name", match = "exact", value = "@anyprojects/desktop", cardinality = "many" }
+target = { kind = "package", field = "display_name", match = "prefix", value = "@anyprojects/", cardinality = "many", exclude = [
+    { field = "display_name", match = "exact", value = "@anyprojects/desktop" },
+    { field = "display_name", match = "exact", value = "@anyprojects/contracts" },
+] }
+
+[[policy.rules]]
+id = "server-allowed-boundaries"
+kind = "layer_boundary"
+severity = "error"
+profiles = {}
+condition = { op = "eq", key = "phase", value = "source" }
+precisions = ["exact", "overapprox", "heuristic", "observed"]
+resolution_statuses = ["resolved", "candidates"]
+evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
+source = { kind = "package", field = "display_name", match = "exact", value = "@anyprojects/server", cardinality = "many" }
+target = { kind = "package", field = "display_name", match = "prefix", value = "@anyprojects/", cardinality = "many", exclude = [
+    { field = "display_name", match = "exact", value = "@anyprojects/server" },
+    { field = "display_name", match = "exact", value = "@anyprojects/contracts" },
+    { field = "display_name", match = "exact", value = "@anyprojects/acp-adapters" },
+    { field = "display_name", match = "exact", value = "@anyprojects/mcp-bridge" },
+] }
+
+[[policy.rules]]
+id = "state-machine-no-io-internal"
 kind = "layer_boundary"
 severity = "error"
 profiles = {}
@@ -104,10 +151,33 @@ precisions = ["exact", "overapprox", "heuristic", "observed"]
 resolution_statuses = ["resolved", "candidates"]
 evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
 source = { kind = "file", field = "path", match = "glob", value = "apps/server/src/orchestrator/state-machine.ts", cardinality = "many" }
-target = { kind = "file", field = "path", match = "glob", value = "**", cardinality = "many", exclude = [
+target = { kind = "file", field = "path", match = "glob", value = "apps/server/src/**", cardinality = "many", exclude = [
     { field = "path", match = "glob", value = "apps/server/src/orchestrator/**" },
-    { field = "path", match = "glob", value = "packages/contracts/**" },
 ] }
+
+[[policy.rules]]
+id = "state-machine-no-mcp-bridge"
+kind = "layer_boundary"
+severity = "error"
+profiles = {}
+condition = { op = "eq", key = "phase", value = "source" }
+precisions = ["exact", "overapprox", "heuristic", "observed"]
+resolution_statuses = ["resolved", "candidates"]
+evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
+source = { kind = "file", field = "path", match = "glob", value = "apps/server/src/orchestrator/state-machine.ts", cardinality = "many" }
+target = { kind = "file", field = "path", match = "glob", value = "apps/mcp-bridge/**", cardinality = "many" }
+
+[[policy.rules]]
+id = "state-machine-no-acp"
+kind = "layer_boundary"
+severity = "error"
+profiles = {}
+condition = { op = "eq", key = "phase", value = "source" }
+precisions = ["exact", "overapprox", "heuristic", "observed"]
+resolution_statuses = ["resolved", "candidates"]
+evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
+source = { kind = "file", field = "path", match = "glob", value = "apps/server/src/orchestrator/state-machine.ts", cardinality = "many" }
+target = { kind = "file", field = "path", match = "glob", value = "packages/acp-adapters/**", cardinality = "many" }
 
 [[policy.rules]]
 id = "no-workspace-package-cycles"
