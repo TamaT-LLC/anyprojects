@@ -856,6 +856,7 @@ export function SettingsTelemetrySections(props: {
   readonly engineCircuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
   readonly circuitNowMs?: number | undefined;
   readonly onReconnect: () => void;
+  readonly onOpenUsage?: ((anchor: HTMLElement) => void) | undefined;
 }) {
   const statusBadgeClass = () => {
     switch (props.connectionStatus) {
@@ -1050,6 +1051,17 @@ export function SettingsTelemetrySections(props: {
               }}
             </For>
           </div>
+          <Show when={props.onOpenUsage}>
+            {(openUsage) => (
+              <button
+                type="button"
+                onClick={(ev) => openUsage()(ev.currentTarget)}
+                class="mt-2 w-full rounded-md border border-zinc-800 bg-zinc-950/70 px-2.5 py-1.5 text-[11px] font-medium text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
+              >
+                Open usage &amp; quotas
+              </button>
+            )}
+          </Show>
         </details>
       </section>
     </>

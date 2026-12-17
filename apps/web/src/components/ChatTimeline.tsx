@@ -3,6 +3,7 @@ import type {
   EngineCircuitStatus,
   EngineCommandOption,
   EngineId,
+  EngineUsageSnapshot,
   MediaArtifact,
   MediaDeliveryMode,
   MessageItem,
@@ -190,6 +191,8 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly pendingMessageIds: ReadonlySet<string>;
   readonly safeMode: SafeModeState;
   readonly engineCircuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
+  readonly engineUsage?: EngineUsageSnapshot | null;
+  readonly onOpenUsage?: (anchor: HTMLElement) => void;
   readonly circuitNowMs?: number;
   readonly autonomousPaused: boolean;
   readonly autonomousTurnsSinceUser: number;
@@ -1157,10 +1160,18 @@ export function ChatTimeline(props: ChatTimelineProps) {
             <Show when={currentEngineCircuitState() !== "closed"}>
               <button
                 type="button"
-                onClick={() => props.onOpenPanel("settings")}
+                onClick={(ev) =>
+                  props.onOpenUsage
+                    ? props.onOpenUsage(ev.currentTarget)
+                    : props.onOpenPanel("settings")
+                }
                 class="text-amber-300"
               >
-                {currentEngineCircuitState() === "open" ? "Usage limit reached" : "Ready to retry"}
+                {currentEngineCircuitState() === "open"
+                  ? props.engineCircuits[t().preferredEngine]?.limitKind === "overloaded"
+                    ? "Engine overloaded"
+                    : "Usage limit reached"
+                  : "Ready to retry"}
               </button>
             </Show>
             <Show
@@ -1740,6 +1751,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
                       effort: t().preferredEffort ?? null,
                     }}
                     history={props.modelHistory}
+                    engineUsage={props.engineUsage}
+                    engineCircuits={props.engineCircuits}
+                    usageNowMs={props.circuitNowMs}
                     disabled={
                       !props.isConnected ||
                       !canControlThread() ||

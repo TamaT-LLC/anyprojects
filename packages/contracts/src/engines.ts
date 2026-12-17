@@ -69,4 +69,5 @@ export interface EngineCaps {
   readonly promptQueueing: boolean;
   readonly cancelSemantics: CancelSemantics;
   readonly modelSwitch: ModelSwitchMode;
+  readonly supportsQuotaStatus?: boolean;
 }

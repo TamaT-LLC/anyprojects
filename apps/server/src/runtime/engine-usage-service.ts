@@ -1,0 +1,256 @@
+import { type EngineQuotaProbeResult, probeEngineQuota } from "@anyprojects/acp-adapters";
+import {
+  ALL_ENGINE_IDS,
+  createEmptyEngineUsageEntry,
+  type EngineConsumptionSummary,
+  type EngineId,
+  type EngineQuotaPool,
+  type EngineQuotaSource,
+  type EngineUsageEntry,
+  type EngineUsageSnapshot,
+} from "@anyprojects/contracts";
+import type { MainDb } from "../db/main-db.js";
+
+const DEFAULT_REFRESH_COOLDOWN_MS = 15_000;
+const DEFAULT_CONSUMPTION_CACHE_MS = 5_000;
+
+export interface EngineUsageServiceOptions {
+  readonly mainDb: MainDb;
+  readonly requestLiveQuota?: (engine: EngineId) => Promise<readonly EngineQuotaPool[] | null>;
+  readonly probeQuota?: (engine: EngineId) => Promise<EngineQuotaProbeResult>;
+  readonly onUpdated?: (snapshot: EngineUsageSnapshot) => void;
+  readonly now?: () => number;
+  readonly refreshCooldownMs?: number;
+}
+
+export interface RefreshEngineUsageOptions {
+  readonly engine?: EngineId;
+  readonly force?: boolean;
+  /** When false, only live ACP sessions and local DB consumption are queried (no subprocess spawn). */
+  readonly allowSubprocessProbe?: boolean;
+}
+
+export class EngineUsageService {
+  private readonly mainDb: MainDb;
+  private readonly requestLiveQuota: EngineUsageServiceOptions["requestLiveQuota"];
+  private readonly probeQuota: (engine: EngineId) => Promise<EngineQuotaProbeResult>;
+  private readonly onUpdated: EngineUsageServiceOptions["onUpdated"];
+  private readonly now: () => number;
+  private readonly refreshCooldownMs: number;
+
+  private readonly entries = new Map<EngineId, EngineUsageEntry>();
+  private readonly inFlight = new Map<EngineId, Promise<void>>();
+  private readonly lastProbeAttemptAt = new Map<EngineId, number>();
+  private consumptionCachedAt = 0;
+  private updatedAt = 0;
+
+  constructor(options: EngineUsageServiceOptions) {
+    this.mainDb = options.mainDb;
+    this.requestLiveQuota = options.requestLiveQuota;
+    this.probeQuota = options.probeQuota ?? ((engine) => probeEngineQuota(engine));
+    this.onUpdated = options.onUpdated;
+    this.now = options.now ?? (() => Date.now());
+    this.refreshCooldownMs = options.refreshCooldownMs ?? DEFAULT_REFRESH_COOLDOWN_MS;
+
+    for (const engine of ALL_ENGINE_IDS) {
+      this.entries.set(engine, createEmptyEngineUsageEntry(engine));
+    }
+    this.syncConsumption(true);
+  }
+
+  getSnapshot(): EngineUsageSnapshot {
+    this.syncConsumption(false);
+    const engines = {} as Record<EngineId, EngineUsageEntry>;
+    for (const engine of ALL_ENGINE_IDS) {
+      engines[engine] = this.entries.get(engine) ?? createEmptyEngineUsageEntry(engine);
+    }
+    const refreshingEngines = ALL_ENGINE_IDS.filter((engine) => this.inFlight.has(engine));
+    return {
+      updatedAt: this.updatedAt,
+      refreshingEngines,
+      engines,
+    };
+  }
+
+  recordLiveQuotaPools(
+    engine: EngineId,
+    pools: readonly EngineQuotaPool[],
+    source: EngineQuotaSource = "acp_quota",
+  ): void {
+    const ts = this.now();
+    const prev = this.entries.get(engine) ?? createEmptyEngineUsageEntry(engine);
+    const next: EngineUsageEntry = {
+      ...prev,
+      quotaSource: pools.length > 0 ? source : prev.quotaSource,
+      pools: pools.length > 0 ? pools : prev.pools,
+      quotaFetchedAt: pools.length > 0 ? ts : prev.quotaFetchedAt,
+      quotaError: null,
+    };
+    this.entries.set(engine, next);
+    this.updatedAt = ts;
+    this.emitUpdated();
+  }
+
+  recordPlanLabel(engine: EngineId, planLabel: string): void {
+    const trimmed = planLabel.trim();
+    if (!trimmed) {
+      return;
+    }
+    const prev = this.entries.get(engine) ?? createEmptyEngineUsageEntry(engine);
+    if (prev.planLabel === trimmed) {
+      return;
+    }
+    const ts = this.now();
+    this.entries.set(engine, {
+      ...prev,
+      planLabel: trimmed,
+      quotaSource: prev.quotaSource === "unavailable" ? "tier_only" : prev.quotaSource,
+      quotaFetchedAt: prev.quotaFetchedAt ?? ts,
+    });
+    this.updatedAt = ts;
+    this.emitUpdated();
+  }
+
+  notifyConsumptionChanged(): void {
+    this.syncConsumption(true);
+    this.emitUpdated();
+  }
+
+  async refresh(options?: RefreshEngineUsageOptions): Promise<EngineUsageSnapshot> {
+    this.syncConsumption(true);
+    const targets: readonly EngineId[] = options?.engine ? [options.engine] : ALL_ENGINE_IDS;
+    const allowSubprocessProbe = options?.allowSubprocessProbe ?? true;
+    const force = options?.force ?? false;
+
+    const tasks: Promise<void>[] = [];
+    for (const engine of targets) {
+      const existing = this.inFlight.get(engine);
+      if (existing) {
+        tasks.push(existing);
+        continue;
+      }
+      const lastAttempt = this.lastProbeAttemptAt.get(engine) ?? 0;
+      const elapsed = this.now() - lastAttempt;
+      if (!force && lastAttempt > 0 && elapsed < this.refreshCooldownMs) {
+        continue;
+      }
+      if (force && lastAttempt > 0 && elapsed < 3_000) {
+        // Protect CLIs from rapid-fire double clicks while still allowing responsive manual refresh.
+        continue;
+      }
+      const task = Promise.resolve().then(() =>
+        this.refreshSingleEngine(engine, allowSubprocessProbe),
+      );
+      this.inFlight.set(engine, task);
+      tasks.push(task);
+    }
+
+    if (tasks.length > 0) {
+      this.emitUpdated();
+      await Promise.allSettled(tasks);
+    }
+
+    return this.getSnapshot();
+  }
+
+  private async refreshSingleEngine(
+    engine: EngineId,
+    allowSubprocessProbe: boolean,
+  ): Promise<void> {
+    this.lastProbeAttemptAt.set(engine, this.now());
+    try {
+      // 1. Prefer live ACP session when available (zero subprocess spawn).
+      if (this.requestLiveQuota) {
+        const livePools = await this.requestLiveQuota(engine).catch(() => null);
+        if (livePools && livePools.length > 0) {
+          const ts = this.now();
+          const prev = this.entries.get(engine) ?? createEmptyEngineUsageEntry(engine);
+          this.entries.set(engine, {
+            ...prev,
+            quotaSource: "acp_quota",
+            pools: livePools,
+            quotaFetchedAt: ts,
+            quotaError: null,
+          });
+          this.updatedAt = ts;
+          return;
+        }
+      }
+
+      if (!allowSubprocessProbe) {
+        return;
+      }
+
+      // 2. Fallback to 0-token CLI/ACP probe when no live session answered.
+      const probed = await this.probeQuota(engine);
+      const prev = this.entries.get(engine) ?? createEmptyEngineUsageEntry(engine);
+      const ts = probed.fetchedAt || this.now();
+      if (probed.ok) {
+        const nextPlanLabel = probed.planLabel ?? prev.planLabel;
+        this.entries.set(engine, {
+          ...prev,
+          quotaSource:
+            probed.pools.length > 0
+              ? probed.quotaSource
+              : nextPlanLabel !== null
+                ? "tier_only"
+                : "unavailable",
+          planLabel: nextPlanLabel,
+          pools: probed.pools,
+          quotaFetchedAt: ts,
+          quotaError: null,
+        });
+      } else {
+        this.entries.set(engine, {
+          ...prev,
+          quotaError: probed.error ?? "Quota probe failed",
+        });
+      }
+      this.updatedAt = ts;
+    } catch (err) {
+      const prev = this.entries.get(engine) ?? createEmptyEngineUsageEntry(engine);
+      this.entries.set(engine, {
+        ...prev,
+        quotaError: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      this.inFlight.delete(engine);
+      this.syncConsumption(true);
+      this.emitUpdated();
+    }
+  }
+
+  private syncConsumption(force: boolean): void {
+    const nowMs = this.now();
+    if (!force && nowMs - this.consumptionCachedAt < DEFAULT_CONSUMPTION_CACHE_MS) {
+      return;
+    }
+    let summaryByEngine: Record<EngineId, EngineConsumptionSummary>;
+    try {
+      summaryByEngine = this.mainDb.queryEngineConsumptionSummary(nowMs);
+    } catch {
+      return;
+    }
+    this.consumptionCachedAt = nowMs;
+    for (const engine of ALL_ENGINE_IDS) {
+      const prev = this.entries.get(engine) ?? createEmptyEngineUsageEntry(engine);
+      const nextConsumption = summaryByEngine[engine];
+      if (nextConsumption) {
+        this.entries.set(engine, {
+          ...prev,
+          consumption: nextConsumption,
+        });
+      }
+    }
+    if (this.updatedAt === 0) {
+      this.updatedAt = nowMs;
+    }
+  }
+
+  private emitUpdated(): void {
+    if (!this.onUpdated) {
+      return;
+    }
+    this.onUpdated(this.getSnapshot());
+  }
+}

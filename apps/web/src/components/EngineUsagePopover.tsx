@@ -1,0 +1,489 @@
+import {
+  ALL_ENGINE_IDS,
+  computeRemainingPercent,
+  ENGINE_QUOTA_WARNING_USED_PERCENT,
+  type EngineCircuitStatus,
+  type EngineId,
+  type EngineQuotaMeter,
+  type EngineQuotaPool,
+  type EngineUsageEntry,
+  type EngineUsageSnapshot,
+  isMeterResetExpired,
+} from "@anyprojects/contracts";
+import { RefreshCw, X } from "lucide";
+import { createMemo, For, onCleanup, onMount, Show } from "solid-js";
+import {
+  formatCompactTokens,
+  formatCurrencyAmount,
+  formatPercentLeft,
+  formatPercentUsed,
+  formatResetTimestamp,
+  formatUpdatedTime,
+  formatWindowShortLabel,
+} from "../engine-usage.js";
+import { ENGINE_META, ProviderIcon } from "./EngineBadge.js";
+import { Icon } from "./Icon.js";
+import { resolveEffectiveCircuitState } from "./inspector-helpers.js";
+
+export interface EngineUsagePopoverProps {
+  readonly anchor: HTMLElement | null;
+  readonly usage: EngineUsageSnapshot | null;
+  readonly engineCircuits: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
+  readonly nowMs: number;
+  readonly isConnected: boolean;
+  readonly canRefresh: boolean;
+  readonly onRefresh: (engine?: EngineId) => void;
+  readonly onClose: () => void;
+}
+
+function MeterBarRow(props: {
+  readonly meter: EngineQuotaMeter;
+  readonly poolLabel: string | null;
+  readonly isModelSpecific: boolean;
+  readonly nowMs: number;
+}) {
+  const expired = () => isMeterResetExpired(props.meter, props.nowMs);
+  const usedPercent = () => props.meter.usedPercent;
+  const remainingPercent = () => {
+    const used = usedPercent();
+    return used !== null ? computeRemainingPercent(used) : null;
+  };
+  const tone = (): "neutral" | "warning" | "limited" => {
+    if (expired()) return "neutral";
+    const used = usedPercent();
+    if (used === null) return "neutral";
+    if (props.meter.status === "exceeded" || used >= 100) return "limited";
+    if (props.meter.status === "warning" || used >= ENGINE_QUOTA_WARNING_USED_PERCENT) {
+      return "warning";
+    }
+    return "neutral";
+  };
+  const rowTitle = () => {
+    if (props.isModelSpecific && props.poolLabel) {
+      return props.poolLabel;
+    }
+    return formatWindowShortLabel(props.meter);
+  };
+  const resetText = () => formatResetTimestamp(props.meter.resetsAt, props.nowMs);
+  const tooltip = () => {
+    const used = usedPercent();
+    if (used === null) return rowTitle();
+    return `${rowTitle()}: ${formatPercentUsed(used)} (${formatPercentLeft(used)})`;
+  };
+
+  return (
+    <div class="ap-usage-meter" data-tone={tone()} title={tooltip()}>
+      <div class="ap-usage-meter-head">
+        <span class="ap-usage-meter-label">{rowTitle()}</span>
+        <span class="ap-usage-meter-meta">
+          <Show
+            when={(() => {
+              const v = usedPercent();
+              return v !== null ? { value: v } : null;
+            })()}
+            fallback={
+              <Show when={props.meter.remaining !== null && props.meter.unit ? props.meter : null}>
+                {(m) => <span>{formatCurrencyAmount(m().remaining ?? 0, m().unit ?? "")}</span>}
+              </Show>
+            }
+          >
+            {(pct) => (
+              <Show
+                when={!expired()}
+                fallback={<span class="ap-usage-unconfirmed">Unconfirmed</span>}
+              >
+                <strong class="ap-usage-meter-pct">{formatPercentLeft(pct().value)}</strong>
+              </Show>
+            )}
+          </Show>
+          <Show when={resetText()}>
+            {(reset) => <span class="ap-usage-meter-reset">{reset()}</span>}
+          </Show>
+        </span>
+      </div>
+      <Show
+        when={(() => {
+          if (expired()) return null;
+          const v = remainingPercent();
+          return v !== null ? { value: v } : null;
+        })()}
+      >
+        {(rem) => (
+          <div class="ap-usage-track" aria-hidden="true">
+            <div
+              class="ap-usage-fill"
+              data-tone={tone()}
+              style={{ width: `${Math.max(2, Math.min(100, rem().value))}%` }}
+            />
+          </div>
+        )}
+      </Show>
+    </div>
+  );
+}
+
+function BalanceMeterRow(props: {
+  readonly pool: EngineQuotaPool;
+  readonly meter: EngineQuotaMeter;
+}) {
+  const label = () => props.pool.label ?? props.meter.label ?? "Credits";
+  const valueText = () => {
+    const unit = props.meter.unit;
+    if (props.meter.used !== null && props.meter.limit !== null && unit) {
+      return `${formatCurrencyAmount(props.meter.used, unit)} / ${formatCurrencyAmount(props.meter.limit, unit)}`;
+    }
+    if (props.meter.remaining !== null && unit) {
+      return `${formatCurrencyAmount(props.meter.remaining, unit)} left`;
+    }
+    return null;
+  };
+  return (
+    <Show when={valueText()}>
+      {(text) => (
+        <div class="ap-usage-balance">
+          <span>{label()}</span>
+          <span class="font-mono">{text()}</span>
+        </div>
+      )}
+    </Show>
+  );
+}
+
+function EngineUsageCard(props: {
+  readonly engine: EngineId;
+  readonly entry: EngineUsageEntry | undefined;
+  readonly circuit: EngineCircuitStatus | undefined;
+  readonly refreshing: boolean;
+  readonly nowMs: number;
+}) {
+  const circuitState = createMemo(() => resolveEffectiveCircuitState(props.circuit, props.nowMs));
+  const percentPools = createMemo(() =>
+    (props.entry?.pools ?? []).filter(
+      (pool) =>
+        pool.state !== "unavailable" &&
+        pool.poolId !== "pay_as_you_go" &&
+        pool.poolId !== "extra_usage" &&
+        pool.meters.some((m) => m.usedPercent !== null),
+    ),
+  );
+  const balanceEntries = createMemo(() => {
+    const rows: Array<{ pool: EngineQuotaPool; meter: EngineQuotaMeter }> = [];
+    for (const pool of props.entry?.pools ?? []) {
+      if (pool.state === "unavailable") continue;
+      for (const meter of pool.meters) {
+        if (
+          meter.usedPercent === null &&
+          meter.unit !== null &&
+          (meter.remaining !== null || (meter.used !== null && meter.limit !== null))
+        ) {
+          rows.push({ pool, meter });
+        } else if (
+          (pool.poolId === "pay_as_you_go" || pool.poolId === "extra_usage") &&
+          meter.unit !== null &&
+          meter.used !== null &&
+          meter.limit !== null
+        ) {
+          rows.push({ pool, meter });
+        }
+      }
+    }
+    return rows;
+  });
+
+  const circuitStatusLabel = () => {
+    const st = circuitState();
+    if (st === "open") {
+      const limitKind = props.circuit?.limitKind ?? "quota";
+      if (limitKind === "overloaded") return "Overloaded";
+      if (limitKind === "rate_limit") return "Rate limited";
+      return "Usage limit reached";
+    }
+    if (st === "half_open") {
+      return "Ready to retry";
+    }
+    return null;
+  };
+
+  const circuitResetNote = () => {
+    if (circuitState() !== "open") return null;
+    const providerReset = formatResetTimestamp(
+      props.circuit?.providerResetsAt ?? null,
+      props.nowMs,
+    );
+    if (providerReset) return providerReset;
+    const cooldown = props.circuit?.cooldownUntil ?? null;
+    if (cooldown !== null && cooldown > props.nowMs) {
+      const timeStr = new Date(cooldown).toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      });
+      return `Retry after ${timeStr}`;
+    }
+    return null;
+  };
+
+  const consumption = () => props.entry?.consumption;
+  const consumptionSummary = () => {
+    const c = consumption();
+    if (!c || (c.turnsLast24h === 0 && c.turnsLast7d === 0)) {
+      return "No turns via AnyProjects in 7d";
+    }
+    const tok24 = formatCompactTokens(c.totalTokensLast24h);
+    const parts: string[] = [];
+    if (c.turnsLast24h > 0) {
+      parts.push(
+        tok24 ? `${c.turnsLast24h} turns · ${tok24} tok (24h)` : `${c.turnsLast24h} turns (24h)`,
+      );
+    }
+    if (c.turnsLast7d > c.turnsLast24h) {
+      parts.push(`${c.turnsLast7d} turns (7d)`);
+    }
+    return `Via AnyProjects: ${parts.join(" · ")}`;
+  };
+
+  const modelRows = () => consumption()?.byModel ?? [];
+
+  return (
+    <section
+      class="ap-usage-card"
+      data-usage-engine={props.engine}
+      data-circuit-state={circuitState()}
+    >
+      <div class="ap-usage-card-head">
+        <div class="ap-usage-engine-id">
+          <ProviderIcon engine={props.engine} />
+          <span class="ap-usage-engine-name">{ENGINE_META[props.engine].label}</span>
+          <Show when={props.entry?.planLabel}>
+            {(plan) => <span class="ap-usage-plan-pill">{plan()}</span>}
+          </Show>
+        </div>
+        <div class="ap-usage-card-status">
+          <Show when={props.refreshing}>
+            <span class="ap-usage-syncing">Syncing…</span>
+          </Show>
+          <Show when={circuitStatusLabel()}>
+            {(label) => (
+              <span
+                class="ap-usage-status-pill"
+                data-state={circuitState()}
+                title={props.circuit?.lastError ?? label()}
+              >
+                {label()}
+              </span>
+            )}
+          </Show>
+        </div>
+      </div>
+
+      <Show when={circuitResetNote()}>
+        {(note) => <p class="ap-usage-circuit-note">{note()}</p>}
+      </Show>
+
+      <Show
+        when={percentPools().length > 0}
+        fallback={
+          <p class="ap-usage-no-quota">
+            {props.refreshing
+              ? "Checking provider quota…"
+              : props.entry?.quotaError
+                ? "Quota check failed — showing local activity"
+                : "Quota not reported by CLI"}
+          </p>
+        }
+      >
+        <div class="ap-usage-meters">
+          <For each={percentPools()}>
+            {(pool) => (
+              <For each={pool.meters.filter((m) => m.usedPercent !== null)}>
+                {(meter) => (
+                  <MeterBarRow
+                    meter={meter}
+                    poolLabel={pool.label}
+                    isModelSpecific={pool.modelHint !== null}
+                    nowMs={props.nowMs}
+                  />
+                )}
+              </For>
+            )}
+          </For>
+        </div>
+      </Show>
+
+      <Show when={balanceEntries().length > 0}>
+        <div class="ap-usage-balances">
+          <For each={balanceEntries()}>
+            {(item) => <BalanceMeterRow pool={item.pool} meter={item.meter} />}
+          </For>
+        </div>
+      </Show>
+
+      <div class="ap-usage-consumption">
+        <Show
+          when={modelRows().length > 0}
+          fallback={<span class="ap-usage-consumption-text">{consumptionSummary()}</span>}
+        >
+          <details class="ap-usage-models-details">
+            <summary class="ap-usage-consumption-summary">
+              <span>{consumptionSummary()}</span>
+              <span class="ap-usage-models-count">
+                {modelRows().length} {modelRows().length === 1 ? "model" : "models"}
+              </span>
+            </summary>
+            <div class="ap-usage-models-table">
+              <For each={modelRows()}>
+                {(row) => {
+                  const tok7 = formatCompactTokens(row.totalTokensLast7d);
+                  return (
+                    <div class="ap-usage-model-row">
+                      <span class="truncate" title={row.model ?? "Default"}>
+                        {row.model ?? "Default"}
+                      </span>
+                      <span class="font-mono shrink-0 text-zinc-400">
+                        {row.turnsLast24h > 0
+                          ? `${row.turnsLast24h}t / 24h`
+                          : `${row.turnsLast7d}t / 7d`}
+                        {tok7 ? ` · ${tok7}` : ""}
+                      </span>
+                    </div>
+                  );
+                }}
+              </For>
+            </div>
+          </details>
+        </Show>
+      </div>
+    </section>
+  );
+}
+
+export function EngineUsagePopover(props: EngineUsagePopoverProps) {
+  let dialog!: HTMLDialogElement;
+  const isRefreshing = () => (props.usage?.refreshingEngines.length ?? 0) > 0;
+
+  onMount(() => {
+    const place = () => {
+      const mobile = window.matchMedia("(max-width: 767px)").matches;
+      if (mobile || !props.anchor || !props.anchor.isConnected) {
+        dialog.style.removeProperty("--usage-left");
+        dialog.style.removeProperty("--usage-top");
+        dialog.style.removeProperty("--usage-bottom");
+        dialog.style.removeProperty("--usage-max-h");
+        return;
+      }
+      const rect = props.anchor.getBoundingClientRect();
+      const above = rect.top > window.innerHeight - rect.bottom;
+      const room = above ? rect.top - 16 : window.innerHeight - rect.bottom - 16;
+      const left = Math.max(10, Math.min(rect.left, window.innerWidth - 368));
+      dialog.style.setProperty("--usage-left", `${left}px`);
+      dialog.style.setProperty("--usage-max-h", `${Math.max(240, Math.min(560, room))}px`);
+      if (above) {
+        dialog.style.setProperty("--usage-top", "auto");
+        dialog.style.setProperty("--usage-bottom", `${window.innerHeight - rect.top + 8}px`);
+      } else {
+        dialog.style.setProperty("--usage-top", `${rect.bottom + 8}px`);
+        dialog.style.setProperty("--usage-bottom", "auto");
+      }
+    };
+
+    dialog.showModal();
+    place();
+    window.addEventListener("resize", place);
+    window.visualViewport?.addEventListener("resize", place);
+    onCleanup(() => {
+      window.removeEventListener("resize", place);
+      window.visualViewport?.removeEventListener("resize", place);
+      if (dialog.open) {
+        dialog.close();
+      }
+    });
+  });
+
+  const latestFetchedAt = createMemo(() => {
+    const engines = props.usage?.engines;
+    if (!engines) return null;
+    let latest: number | null = null;
+    for (const id of ALL_ENGINE_IDS) {
+      const ts = engines[id]?.quotaFetchedAt ?? null;
+      if (ts !== null && (latest === null || ts > latest)) {
+        latest = ts;
+      }
+    }
+    return latest;
+  });
+
+  return (
+    <dialog
+      ref={dialog}
+      class="ap-usage-dialog"
+      aria-label="Engine usage"
+      onCancel={(ev) => {
+        ev.preventDefault();
+        props.onClose();
+      }}
+      onPointerDown={(ev) => {
+        if (ev.target !== dialog) return;
+        const rect = dialog.getBoundingClientRect();
+        if (
+          ev.clientX < rect.left ||
+          ev.clientX > rect.right ||
+          ev.clientY < rect.top ||
+          ev.clientY > rect.bottom
+        ) {
+          ev.preventDefault();
+          props.onClose();
+        }
+      }}
+    >
+      <header class="ap-usage-header">
+        <div class="ap-usage-title-group">
+          <h2 class="ap-usage-title">Engine usage</h2>
+          <span class="ap-usage-updated">
+            {isRefreshing()
+              ? "Updating…"
+              : latestFetchedAt()
+                ? `Updated ${formatUpdatedTime(latestFetchedAt())}`
+                : "Local activity"}
+          </span>
+        </div>
+        <div class="ap-usage-header-actions">
+          <Show when={props.canRefresh}>
+            <button
+              type="button"
+              class="ap-icon"
+              aria-label="Refresh engine usage"
+              title="Refresh provider quotas"
+              disabled={!props.isConnected || isRefreshing()}
+              onClick={() => props.onRefresh()}
+            >
+              <Icon name={RefreshCw} size={14} class={isRefreshing() ? "animate-spin" : ""} />
+            </button>
+          </Show>
+          <button
+            type="button"
+            class="ap-icon"
+            aria-label="Close engine usage"
+            title="Close"
+            onClick={() => props.onClose()}
+          >
+            <Icon name={X} size={15} />
+          </button>
+        </div>
+      </header>
+
+      <div class="ap-usage-list ap-scroll">
+        <For each={ALL_ENGINE_IDS}>
+          {(engineId) => (
+            <EngineUsageCard
+              engine={engineId}
+              entry={props.usage?.engines[engineId]}
+              circuit={props.engineCircuits[engineId]}
+              refreshing={props.usage?.refreshingEngines.includes(engineId) ?? false}
+              nowMs={props.nowMs}
+            />
+          )}
+        </For>
+      </div>
+    </dialog>
+  );
+}

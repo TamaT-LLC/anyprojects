@@ -4,9 +4,18 @@ import type {
   EngineCaps,
   EngineErrorKind,
   EngineId,
+  EngineLimitKind,
+  EngineQuotaPool,
   ModelSwitchMode,
 } from "@anyprojects/contracts";
 import { deriveEngineCaps } from "./caps.js";
+import {
+  type AcpTurnModelUsage,
+  extractAntigravityTierLabel,
+  extractTurnUsageMeta,
+  parseAcpQuotaPools,
+  parseTimestampMs,
+} from "./quota-probe.js";
 import type { EngineSpawnStagger } from "./spawn-stagger.js";
 import { buildEngineSpawnSpec, type EngineSpawnOptions, type EngineSpawnSpec } from "./specs.js";
 import {
@@ -180,6 +189,7 @@ export type AcpSessionEvent =
       readonly stopReason: AcpStopReason;
       readonly cancelSemantics: CancelSemantics;
       readonly rewound: boolean;
+      readonly turnUsage?: readonly AcpTurnModelUsage[];
     }
   | {
       readonly type: "UsageUpdated";
@@ -187,6 +197,16 @@ export type AcpSessionEvent =
       readonly used: number;
       readonly size: number;
       readonly cost?: AcpUsageCost;
+    }
+  | {
+      readonly type: "QuotaStatusUpdated";
+      readonly engine: EngineId;
+      readonly pools: readonly EngineQuotaPool[];
+    }
+  | {
+      readonly type: "PlanTierDetected";
+      readonly engine: EngineId;
+      readonly planLabel: string;
     }
   | {
       readonly type: "AvailableCommandsUpdated";
@@ -251,11 +271,20 @@ export abstract class AcpEngineError extends Error {
   }
 }
 
+export interface QuotaErrorDetails extends AcpErrorDetails {
+  readonly limitKind?: EngineLimitKind;
+  readonly providerResetsAt?: number | null;
+}
+
 export class QuotaExceededError extends AcpEngineError {
   public readonly kind = "QuotaExceededError" as const;
+  public readonly limitKind: EngineLimitKind;
+  public readonly providerResetsAt: number | null;
 
-  public constructor(details: AcpErrorDetails) {
+  public constructor(details: QuotaErrorDetails) {
     super("QuotaExceededError", details);
+    this.limitKind = details.limitKind ?? "quota";
+    this.providerResetsAt = details.providerResetsAt ?? null;
   }
 }
 
@@ -361,6 +390,47 @@ const CRASH_PATTERNS: readonly RegExp[] = [
   /\bpanic\b/i,
 ];
 
+const OVERLOADED_PATTERNS: readonly RegExp[] = [
+  /\bcapacity\s+exceeded\b/i,
+  /\boverloaded[_\s-]?error\b/i,
+  /\bmodel\s+is\s+(?:currently\s+)?overloaded\b/i,
+  /\bMODEL_CAPACITY_EXHAUSTED\b/i,
+  /\b(?:gemini|google|cloud\s*code|antigravity|xai|grok)\b.*\bcapacity\b/i,
+];
+
+const RATE_LIMIT_PATTERNS: readonly RegExp[] = [
+  /\b429\b/i,
+  /\brate[_\s-]?limit(?:ed|s)?\b/i,
+  /\btoo many requests\b/i,
+  /\bRATE_LIMIT_EXCEEDED\b/i,
+  /\brequests?\s+per\s+(?:minute|day|second|hour)\b/i,
+  /\btokens?\s+per\s+(?:minute|day)\b/i,
+];
+
+const HARD_QUOTA_PATTERNS: readonly RegExp[] = [
+  /\bquota(?:\s+exceeded|\s+exhausted|\s+limit)?\b/i,
+  /\binsufficient[_\s-]?quota\b/i,
+  /\bcredit(?:s)?\s+(?:balance|exhausted|depleted|limit)\b/i,
+  /\bno\s+(?:remaining\s+)?credits?\b/i,
+  /\bout of credits\b/i,
+  /\busage\s+limit\b/i,
+  /\bplan\s+limit\b/i,
+  /\bspending\s+limit\b/i,
+  /\bbilling\s+(?:hard\s+)?limit\b/i,
+];
+
+const OVERLOADED_REGEX = new RegExp(
+  OVERLOADED_PATTERNS.map((p) => `(?:${p.source})`).join("|"),
+  "i",
+);
+const RATE_LIMIT_REGEX = new RegExp(
+  RATE_LIMIT_PATTERNS.map((p) => `(?:${p.source})`).join("|"),
+  "i",
+);
+const HARD_QUOTA_REGEX = new RegExp(
+  HARD_QUOTA_PATTERNS.map((p) => `(?:${p.source})`).join("|"),
+  "i",
+);
 const QUOTA_REGEX = new RegExp(QUOTA_PATTERNS.map((p) => `(?:${p.source})`).join("|"), "i");
 const AUTH_REGEX = new RegExp(AUTH_PATTERNS.map((p) => `(?:${p.source})`).join("|"), "i");
 const CRASH_SENSITIVE_REGEX = new RegExp(
@@ -387,6 +457,52 @@ function serializeRpcData(rpcData: unknown): string {
   } catch {
     return "";
   }
+}
+
+const JSON_RPC_QUOTA_EXCEEDED = -32003;
+
+function extractProviderResetsAt(rpcData: unknown): number | null {
+  if (!isRecord(rpcData)) {
+    return null;
+  }
+  const direct = parseTimestampMs(rpcData["resetsAt"] ?? rpcData["resets_at"]);
+  if (direct !== null) {
+    return direct;
+  }
+  const rateLimit = isRecord(rpcData["rateLimit"]) ? rpcData["rateLimit"] : null;
+  if (rateLimit) {
+    const nested = parseTimestampMs(rateLimit["resetsAt"] ?? rateLimit["resets_at"]);
+    if (nested !== null) {
+      return nested;
+    }
+  }
+  const meter = isRecord(rpcData["meter"]) ? rpcData["meter"] : null;
+  if (meter) {
+    return parseTimestampMs(meter["resetsAt"] ?? meter["resets_at"]);
+  }
+  return null;
+}
+
+function classifyQuotaLimitKind(rpcCode: number | undefined, combined: string): EngineLimitKind {
+  if (rpcCode === JSON_RPC_QUOTA_EXCEEDED) {
+    return "quota";
+  }
+  if (/\bMODEL_CAPACITY_EXHAUSTED\b/i.test(combined)) {
+    return "overloaded";
+  }
+  if (/\bRATE_LIMIT_EXCEEDED\b/i.test(combined)) {
+    return "rate_limit";
+  }
+  if (OVERLOADED_REGEX.test(combined) && !HARD_QUOTA_REGEX.test(combined)) {
+    return "overloaded";
+  }
+  if (HARD_QUOTA_REGEX.test(combined)) {
+    return "quota";
+  }
+  if (rpcCode === 429 || RATE_LIMIT_REGEX.test(combined)) {
+    return "rate_limit";
+  }
+  return "quota";
 }
 
 export function classifyAcpError(input: ClassifyAcpErrorInput): AcpEngineError {
@@ -417,8 +533,16 @@ export function classifyAcpError(input: ClassifyAcpErrorInput): AcpEngineError {
     ...(input.cause !== undefined ? { cause: input.cause } : {}),
   };
 
-  if (input.rpcCode === 429 || (combined.length > 0 && QUOTA_REGEX.test(combined))) {
-    return new QuotaExceededError(details);
+  if (
+    input.rpcCode === JSON_RPC_QUOTA_EXCEEDED ||
+    input.rpcCode === 429 ||
+    (combined.length > 0 && QUOTA_REGEX.test(combined))
+  ) {
+    return new QuotaExceededError({
+      ...details,
+      limitKind: classifyQuotaLimitKind(input.rpcCode, combined),
+      providerResetsAt: extractProviderResetsAt(input.rpcData),
+    });
   }
 
   if (
@@ -1069,6 +1193,10 @@ export class AcpSessionClient {
     this.sessionModels = rawResult["models"];
     this.captureConfigOptions(rawResult["configOptions"]);
     this.captureAvailableCommands(rawResult["availableCommands"]);
+    const tierLabel = extractAntigravityTierLabel(rawResult);
+    if (tierLabel) {
+      this.emitEvent({ type: "PlanTierDetected", engine: this.engine, planLabel: tierLabel });
+    }
 
     return {
       sessionId,
@@ -1418,6 +1546,7 @@ export class AcpSessionClient {
       const cancelSemantics: CancelSemantics =
         resultMeta["cancelRewind"] === true ? "rewind" : this.getCancelSemantics();
       const rewound = stopReason === "cancelled" && cancelSemantics === "rewind";
+      const turnUsage = extractTurnUsageMeta(rawResult);
 
       this.emitEvent({
         type: "TurnEnded",
@@ -1425,6 +1554,7 @@ export class AcpSessionClient {
         stopReason,
         cancelSemantics,
         rewound,
+        ...(turnUsage.length > 0 ? { turnUsage } : {}),
       });
 
       return {
@@ -1436,6 +1566,22 @@ export class AcpSessionClient {
       };
     } finally {
       this.activePromptCount = Math.max(0, this.activePromptCount - 1);
+    }
+  }
+
+  /**
+   * Queries connection-wide account quota pools via ACP `quota/status` when advertised.
+   * Returns `null` if the agent does not support `quota/status` or the connection is closed.
+   */
+  public async requestQuotaStatus(timeoutMs = 5_000): Promise<readonly EngineQuotaPool[] | null> {
+    if (!this.caps?.supportsQuotaStatus || !this.child || this.processClosed) {
+      return null;
+    }
+    try {
+      const raw = await this.sendRequest("quota/status", {}, { timeoutMs });
+      return parseAcpQuotaPools(raw);
+    } catch {
+      return null;
     }
   }
 
@@ -1812,6 +1958,9 @@ export class AcpSessionClient {
     if (!hasId) {
       if (msg["method"] === "session/update") {
         this.handleSessionUpdate(msg["params"]);
+      } else if (msg["method"] === "quota/status_update") {
+        const pools = parseAcpQuotaPools(msg["params"]);
+        this.emitEvent({ type: "QuotaStatusUpdated", engine: this.engine, pools });
       }
       return;
     }

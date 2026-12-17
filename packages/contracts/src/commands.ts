@@ -8,6 +8,7 @@ import type {
 import type {
   CircuitBreakerState,
   CoordinatorViolationKind,
+  EngineLimitKind,
   InboxItemKind,
   MaxRepairAttempts,
   PermissionDecision,
@@ -628,6 +629,8 @@ export interface RecordQuotaFailureCommand {
   readonly errorDetail: string;
   readonly suggestionId: string;
   readonly cooldownMs?: number;
+  readonly limitKind?: EngineLimitKind | null;
+  readonly providerResetsAt?: number | null;
   readonly turnId?: string | null;
   readonly failoverTurnId?: string;
   readonly failoverUserMessageId?: string;

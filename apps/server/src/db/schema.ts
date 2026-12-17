@@ -666,7 +666,22 @@ CREATE TABLE IF NOT EXISTS engine_circuits (
   consecutive_quota_errors INTEGER NOT NULL DEFAULT 0,
   opened_at INTEGER,
   cooldown_until INTEGER,
-  last_error TEXT
+  last_error TEXT,
+  limit_kind TEXT CHECK (limit_kind IS NULL OR limit_kind IN ('quota', 'rate_limit', 'overloaded')),
+  provider_resets_at INTEGER
+);
+
+-- Non-durable runtime telemetry table for per-turn model token usage (kept outside event_log)
+CREATE TABLE IF NOT EXISTS turn_token_usage (
+  turn_id TEXT NOT NULL,
+  engine TEXT NOT NULL,
+  model TEXT NOT NULL DEFAULT '',
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  cached_tokens INTEGER NOT NULL DEFAULT 0,
+  total_tokens INTEGER NOT NULL DEFAULT 0,
+  recorded_at INTEGER NOT NULL,
+  PRIMARY KEY (turn_id, engine, model)
 );
 
 CREATE TABLE IF NOT EXISTS failover_suggestions (
@@ -730,6 +745,10 @@ CREATE INDEX IF NOT EXISTS idx_event_log_type_project_seq
 -- Projection table indexes matching hot snapshot, summary, recovery, and EventSink queries
 CREATE INDEX IF NOT EXISTS idx_project_repos_project
   ON project_repositories(project_id, is_primary);
+CREATE INDEX IF NOT EXISTS idx_turn_token_usage_recorded_engine
+  ON turn_token_usage(recorded_at, engine);
+CREATE INDEX IF NOT EXISTS idx_turns_started_at_session
+  ON turns(started_at, engine_session_id);
 -- Replace legacy idx_threads_project_created with active-only covering index for snapshot joins
 -- and active-thread queries (both project-scoped and CHAT_SCOPE project_id IS NULL).
 DROP INDEX IF EXISTS idx_threads_project_created;

@@ -560,8 +560,8 @@ export class EventSink {
     );
     this.stmtUpsertEngineCircuit = w.prepare(
       `INSERT OR REPLACE INTO engine_circuits
-         (engine, state, consecutive_quota_errors, opened_at, cooldown_until, last_error)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+         (engine, state, consecutive_quota_errors, opened_at, cooldown_until, last_error, limit_kind, provider_resets_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtUpsertFailoverSuggestion = w.prepare(
       `INSERT OR REPLACE INTO failover_suggestions
@@ -2013,6 +2013,8 @@ export class EventSink {
           circuit.openedAt,
           circuit.cooldownUntil,
           circuit.lastError,
+          circuit.limitKind ?? null,
+          circuit.providerResetsAt ?? null,
         );
         ops.push({ op: "circuit.updated", circuit });
         break;

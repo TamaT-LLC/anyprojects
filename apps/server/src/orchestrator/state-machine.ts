@@ -10557,6 +10557,10 @@ export function decide(
         openedAt: ctx.now,
         cooldownUntil: ctx.now + cooldownMs,
         lastError: command.errorDetail,
+        ...(command.limitKind !== undefined ? { limitKind: command.limitKind } : {}),
+        ...(command.providerResetsAt !== undefined
+          ? { providerResetsAt: command.providerResetsAt }
+          : {}),
       };
       events.push({
         eventId: ctx.nextId(),
@@ -10778,6 +10782,8 @@ export function decide(
               openedAt: null,
               cooldownUntil: null,
               lastError: null,
+              limitKind: null,
+              providerResetsAt: null,
             }
           : nextState === "half_open"
             ? {

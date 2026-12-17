@@ -14,12 +14,14 @@ import {
   type EngineSpawnSpec,
   EngineSpawnStagger,
   type McpServerStdioConfig,
+  QuotaExceededError,
 } from "@anyprojects/acp-adapters";
 import type {
   ClientCommandPayload,
   Decision,
   EngineCaps,
   EngineId,
+  EngineQuotaPool,
   ExecutionPlan,
   ExtraAllowedCommandRule,
   IntegrationTrain,
@@ -111,6 +113,7 @@ import {
   type ExecutedCommandResult,
   resolveArenaTarget,
 } from "./command-queue.js";
+import type { EngineUsageService } from "./engine-usage-service.js";
 import type { InboxScheduler } from "./inbox-scheduler.js";
 
 const execFileAsync = promisify(execFile);
@@ -249,6 +252,7 @@ export interface SessionManagerOptions {
   readonly gitWorktree?: GitWorktreeService;
   readonly gitHubPr?: GitHubPrService;
   readonly integrationTrainService?: IntegrationTrainService;
+  readonly engineUsageService?: EngineUsageService;
   readonly dataDir?: string;
   readonly worktreesRoot?: string;
   readonly spawnStagger?: EngineSpawnStagger;
@@ -642,6 +646,7 @@ export class SessionManager {
   private readonly gitWorktree: GitWorktreeService;
   private readonly gitHubPr: GitHubPrService;
   private readonly integrationTrainService: IntegrationTrainService;
+  private readonly engineUsageService: EngineUsageService | undefined;
   private readonly dataDir: string;
   private readonly worktreesRoot: string;
   private readonly spawnStagger: EngineSpawnStagger;
@@ -745,6 +750,7 @@ export class SessionManager {
         prs: this.gitHubPr,
         ...(options.now ? { now: options.now } : {}),
       });
+    this.engineUsageService = options.engineUsageService;
     this.dataDir =
       options.dataDir ??
       (options.mainDb.dbPath !== ":memory:"
@@ -1259,6 +1265,19 @@ export class SessionManager {
       out.set(threadId, handle.engine);
     }
     return out;
+  }
+
+  async requestLiveQuotaForEngine(engine: EngineId): Promise<readonly EngineQuotaPool[] | null> {
+    for (const handle of this.sessions.values()) {
+      if (handle.engine !== engine || handle.client.isClosed()) {
+        continue;
+      }
+      const pools = await handle.client.requestQuotaStatus().catch(() => null);
+      if (pools && pools.length > 0) {
+        return pools;
+      }
+    }
+    return null;
   }
 
   getSessionModelOptions(threadId: string) {
@@ -4342,6 +4361,7 @@ export class SessionManager {
 
       this.safeDeleteJournalByTurn(turnId);
       this.safeUpdateOutboxStatus(outboxId, "done", null);
+      this.engineUsageService?.notifyConsumptionChanged();
 
       // Worker `finish` Auto-Nudge (docs/03 §2.3):
       // If a Worker ends with `end_turn` without calling `finish`, dispatch ONE `finish_nudge` turn;
@@ -4442,10 +4462,13 @@ export class SessionManager {
 
       this.safeDeleteJournalByTurn(turnId);
       this.safeUpdateOutboxStatus(outboxId, "failed", errorDetail);
+      this.engineUsageService?.notifyConsumptionChanged();
 
       // Phase 4: On QuotaExceededError, open Engine Circuit Breaker and emit FailoverSuggested (or auto-failover if opted in)
       if (errorKind === "QuotaExceededError" && failedThread && !this.shuttingDown) {
         const failedEngine = dispatchedEngine ?? failedThread.preferredEngine;
+        const limitKind = err instanceof QuotaExceededError ? err.limitKind : "quota";
+        const providerResetsAt = err instanceof QuotaExceededError ? err.providerResetsAt : null;
         try {
           await this.commandQueue.enqueue({
             source: "runtime",
@@ -4456,6 +4479,8 @@ export class SessionManager {
               engine: failedEngine,
               errorDetail,
               suggestionId: this.nextId(),
+              limitKind,
+              providerResetsAt,
               turnId,
               failoverTurnId: this.nextId(),
               failoverUserMessageId: this.nextId(),
@@ -5763,6 +5788,13 @@ export class SessionManager {
       autoAllowMcpServers: [ANYPROJECTS_MCP_SERVER_NAME],
       ...(specOverride !== undefined ? { spec: specOverride } : {}),
       env: roleEnv,
+      onEvent: (event) => {
+        if (event.type === "QuotaStatusUpdated") {
+          this.engineUsageService?.recordLiveQuotaPools(event.engine, event.pools, "acp_quota");
+        } else if (event.type === "PlanTierDetected") {
+          this.engineUsageService?.recordPlanLabel(event.engine, event.planLabel);
+        }
+      },
     });
 
     return { client, getShimmed: () => shimmedRef };
@@ -6081,8 +6113,42 @@ export class SessionManager {
         break;
       }
 
+      case "QuotaStatusUpdated":
+      case "PlanTierDetected":
+        // Handled directly at connection scope in createAcpClient() so events emitted during
+        // session/new or outside an active turn are never dropped.
+        break;
+
+      case "TurnEnded": {
+        if (event.turnUsage && event.turnUsage.length > 0 && turnCtx) {
+          const session = this.sessions.get(threadId);
+          const engine =
+            session?.engine ?? this.commandQueue.getState().threads[threadId]?.preferredEngine;
+          if (engine) {
+            const recordedAt = this.now();
+            try {
+              this.mainDb.recordTurnTokenUsage(
+                event.turnUsage.map((row) => ({
+                  turnId: turnCtx.turnId,
+                  engine,
+                  model: row.model ?? session?.model ?? null,
+                  inputTokens: row.inputTokens,
+                  outputTokens: row.outputTokens,
+                  cachedTokens: row.cachedTokens,
+                  totalTokens: row.totalTokens,
+                  recordedAt,
+                })),
+              );
+              this.engineUsageService?.notifyConsumptionChanged();
+            } catch {
+              // Non-durable telemetry must never fail turn completion.
+            }
+          }
+        }
+        break;
+      }
+
       case "ToolCallUpdated":
-      case "TurnEnded":
       case "UsageUpdated":
       case "ExtNotification":
         break;

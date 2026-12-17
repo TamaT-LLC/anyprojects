@@ -251,6 +251,7 @@ export interface RightInspectorProps {
   readonly onOpenCoordinatorForTask?: (() => void) | undefined;
   readonly onResolvePermission: (permissionId: string, decision: PermissionDecision) => void;
   readonly onReconnect: () => void;
+  readonly onOpenUsage?: ((anchor: HTMLElement) => void) | undefined;
   readonly onRequestDiff: () => void;
   readonly onCreatePullRequest: (input: CreatePullRequestFormInput) => void;
   readonly onUpdateTaskStatus: (taskId: string, status: TaskStatus) => void;
@@ -1075,6 +1076,7 @@ export function RightInspector(props: RightInspectorProps) {
                     engineCircuits={props.engineCircuits}
                     circuitNowMs={props.circuitNowMs}
                     onReconnect={props.onReconnect}
+                    onOpenUsage={props.onOpenUsage}
                   />
                 </Suspense>
               </PanelErrorBoundary>

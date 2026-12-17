@@ -1,4 +1,10 @@
-import { ALL_ENGINE_IDS, type EngineId, type ModelCatalog } from "@anyprojects/contracts";
+import {
+  ALL_ENGINE_IDS,
+  type EngineCircuitStatus,
+  type EngineId,
+  type EngineUsageSnapshot,
+  type ModelCatalog,
+} from "@anyprojects/contracts";
 import { ArrowLeft, Check, ChevronDown, Clock3, Gauge, Pencil, Search, X } from "lucide";
 import {
   createEffect,
@@ -13,6 +19,13 @@ import {
   onMount,
   Show,
 } from "solid-js";
+import {
+  findModelSpecificMeter,
+  findMostConstrainedMeter,
+  formatModelPickerEngineSummary,
+  formatPercentLeft,
+  resolveEngineTone,
+} from "../engine-usage.js";
 import {
   choicesFor,
   effortName,
@@ -39,6 +52,9 @@ interface PickerProps {
   remembered: (engine: EngineId) => { model: string | null; effort: string | null } | undefined;
   draft?: (engine: EngineId) => string | undefined;
   onDraft?: (engine: EngineId, value: string | null) => void;
+  engineUsage?: EngineUsageSnapshot | null | undefined;
+  engineCircuits?: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>> | undefined;
+  usageNowMs?: number | undefined;
 }
 
 const EMPTY_MODEL_ROWS: readonly ModelRow[] = [];
@@ -490,6 +506,22 @@ export function ModelPicker(props: PickerProps) {
                 )}
               </For>
             </div>
+            <Show when={!hasQuery() && (props.engineUsage || props.engineCircuits)}>
+              {(() => {
+                const summary = createMemo(() =>
+                  formatModelPickerEngineSummary(
+                    props.engineUsage?.engines[engine()],
+                    props.engineCircuits?.[engine()],
+                    props.usageNowMs ?? Date.now(),
+                  ),
+                );
+                return (
+                  <div class="ap-model-usage-strip" data-tone={summary().tone}>
+                    <span class="truncate">{summary().text}</span>
+                  </div>
+                );
+              })()}
+            </Show>
             <div
               class="ap-model-list ap-scroll"
               role="listbox"
@@ -527,6 +559,49 @@ export function ModelPicker(props: PickerProps) {
                       <ProviderIcon engine={row.engine} />
                     </Show>
                     <span class="truncate">{row.label}</span>
+                    {(() => {
+                      const rowQuota = createMemo(() => {
+                        const nowMs = props.usageNowMs ?? Date.now();
+                        const entry = props.engineUsage?.engines[row.engine];
+                        const circuit = props.engineCircuits?.[row.engine];
+                        const specific = findModelSpecificMeter(entry, row.id, row.label, nowMs);
+                        if (specific && !specific.expired && specific.meter.usedPercent !== null) {
+                          const tone =
+                            specific.remainingPercent <= 0
+                              ? "limited"
+                              : specific.meter.usedPercent >= 80
+                                ? "warning"
+                                : "neutral";
+                          return {
+                            text: formatPercentLeft(specific.meter.usedPercent),
+                            tone,
+                          };
+                        }
+                        if (hasQuery()) {
+                          const toneInfo = resolveEngineTone(entry, circuit, nowMs);
+                          if (toneInfo.shortReason) {
+                            return { text: toneInfo.shortReason, tone: toneInfo.tone };
+                          }
+                          const primary = findMostConstrainedMeter(entry, nowMs);
+                          if (primary && !primary.expired && primary.meter.usedPercent !== null) {
+                            return {
+                              text: formatPercentLeft(primary.meter.usedPercent),
+                              tone: "neutral" as const,
+                            };
+                          }
+                        }
+                        return null;
+                      });
+                      return (
+                        <Show when={rowQuota()}>
+                          {(quota) => (
+                            <span class="ap-model-quota" data-tone={quota().tone}>
+                              {quota().text}
+                            </span>
+                          )}
+                        </Show>
+                      );
+                    })()}
                     <Show when={row.recent || hasQuery()}>
                       <small>
                         <Show when={row.recent}>

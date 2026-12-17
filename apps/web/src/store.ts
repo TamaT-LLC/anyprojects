@@ -8,6 +8,7 @@ import {
   type Decision,
   type EngineCircuitStatus,
   type EngineId,
+  type EngineUsageSnapshot,
   type ExecutionPlan,
   type ExecutionPlanNode,
   type FailoverSuggestion,
@@ -134,6 +135,7 @@ export interface WorkspaceStoreState {
   coordinatorViolations: CoordinatorViolation[];
   arenas: Record<string, ArenaGroup>;
   engineCircuits: Partial<Record<EngineId, EngineCircuitStatus>>;
+  engineUsage: EngineUsageSnapshot | null;
   failoverSuggestions: Record<string, FailoverSuggestion>;
   safeMode: SafeModeState;
   selectedThreadId: string | null;
@@ -796,6 +798,7 @@ function createInitialState(): WorkspaceStoreState {
     coordinatorViolations: [],
     arenas: {},
     engineCircuits: {},
+    engineUsage: null,
     failoverSuggestions: {},
     safeMode: { active: false },
     selectedThreadId: null,
@@ -1614,6 +1617,9 @@ export function createWorkspaceStore(
       case "LiveWorkspaceManifestUpdated":
         setState("liveManifestSha256ByThread", event.threadId, event.manifestSha256);
         break;
+      case "EngineUsageUpdated":
+        setState("engineUsage", reconcile(event.usage, { merge: false }));
+        break;
     }
   }
 
@@ -1739,6 +1745,7 @@ export function createWorkspaceStore(
       ? cloneCompanionStatus(snap.companionStatus)
       : null;
     const nextDaemonStatus = snap.daemonStatus ? { ...snap.daemonStatus } : null;
+    const nextEngineUsage = snap.engineUsage ?? null;
     const nextAuthContext = cloneAuthContext(snap.authContext);
     const nextSafeMode: SafeModeState = snap.safeMode
       ? snap.safeMode.reason !== undefined
@@ -1937,6 +1944,9 @@ export function createWorkspaceStore(
         setState("daemonStatus", reconcile(nextDaemonStatus, { merge: false }));
       } else {
         setState("daemonStatus", null);
+      }
+      if (nextEngineUsage) {
+        setState("engineUsage", reconcile(nextEngineUsage, { merge: false }));
       }
       setState("authContext", reconcile(nextAuthContext, { merge: false }));
       if (nextAuthContext.mode === "remote") {
@@ -2398,6 +2408,10 @@ export function createWorkspaceStore(
     timelineSetsByThread.clear();
   }
 
+  function setEngineUsage(usage: EngineUsageSnapshot): void {
+    setState("engineUsage", reconcile(usage, { merge: false }));
+  }
+
   return {
     state,
     circuitNowMs,
@@ -2423,6 +2437,7 @@ export function createWorkspaceStore(
     selectProject,
     selectProjectThread,
     applyThreadSummaries,
+    setEngineUsage,
     onSystemEvent,
     onDeviceTokenIssued,
     dismissIssuedToken,

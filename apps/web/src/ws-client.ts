@@ -202,6 +202,15 @@ function isServerFrame(value: unknown): value is ServerFrame {
       isCommandCatalog((value as { catalog?: unknown }).catalog)
     );
   }
+  if (t === "engineUsage") {
+    const usage = (value as { usage?: unknown }).usage;
+    return (
+      typeof obj.requestId === "string" &&
+      typeof usage === "object" &&
+      usage !== null &&
+      "engines" in usage
+    );
+  }
   if (t === "arenaPreview") {
     const frame = value as { arenaId?: unknown; previews?: unknown };
     return (
@@ -1021,6 +1030,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       }
       if (parsed.t === "commandCatalog") {
         finishCommands(parsed.requestId, parsed.catalog);
+        return;
+      }
+      if (parsed.t === "engineUsage") {
+        store.setEngineUsage(parsed.usage);
         return;
       }
       if (
@@ -2379,6 +2392,24 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     connect();
   }
 
+  function requestEngineUsage(options?: {
+    readonly refresh?: boolean;
+    readonly force?: boolean;
+    readonly engine?: EngineId;
+  }): boolean {
+    const frame: ClientFrame = {
+      t: "requestEngineUsage",
+      requestId: ulid(),
+      ...(options?.refresh !== undefined ? { refresh: options.refresh } : {}),
+      ...(options?.force !== undefined ? { force: options.force } : {}),
+      ...(options?.engine !== undefined ? { engine: options.engine } : {}),
+    };
+    if (!isClientFrameAllowedForAuthContext(frame, store.state.authContext)) {
+      return false;
+    }
+    return sendFrame(frame);
+  }
+
   return {
     get wsUrl() {
       return activeWsUrl;
@@ -2407,6 +2438,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     listDirectory,
     loadModels,
     loadCommands,
+    requestEngineUsage,
     requestDiff,
     canPreview,
     observePreviews,

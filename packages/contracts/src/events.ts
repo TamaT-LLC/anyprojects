@@ -50,6 +50,7 @@ import type { MediaArtifact } from "./media.js";
 import type { PairedDeviceRecord, TailscaleStatus } from "./remote.js";
 import type { WorkerRoutingMetadata } from "./routing.js";
 import type { SubscriptionRecord, SubscriptionTriggerPayload } from "./subscriptions.js";
+import type { EngineUsageSnapshot } from "./usage.js";
 
 export interface DomainEventBase<TType extends string, TPayload> {
   readonly eventId: string;
@@ -949,6 +950,10 @@ export interface LiveWorkspaceManifestUpdatedEvent
   readonly manifestSha256: string;
 }
 
+export interface EngineUsageUpdatedEvent extends SystemEventBase<"EngineUsageUpdated"> {
+  readonly usage: EngineUsageSnapshot;
+}
+
 export type SystemEvent =
   | DeviceTokenIssuedEvent
   | DeviceTokenRevokedEvent
@@ -956,7 +961,8 @@ export type SystemEvent =
   | DaemonDrainChangedEvent
   | CompanionTransportStatusUpdatedEvent
   | CompanionRoutesUpdatedEvent
-  | LiveWorkspaceManifestUpdatedEvent;
+  | LiveWorkspaceManifestUpdatedEvent
+  | EngineUsageUpdatedEvent;
 
 export type OutboxEffect =
   | {
