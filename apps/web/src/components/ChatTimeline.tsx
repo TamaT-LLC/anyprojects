@@ -64,6 +64,7 @@ import { MediaGallery, useMediaContext } from "./MediaGallery.js";
 import { ModelPicker } from "./ModelPicker.js";
 import { NextAction, type ProjectActions, WorkSummary } from "./ProjectActivity.js";
 import { RepositorySelect, threadTarget } from "./RepositoryControls.js";
+import { TourButton } from "./Tour.js";
 
 const CompareDialog = lazy(() =>
   import("./CompareDialog.js").then((m) => ({ default: m.CompareDialog })),
@@ -194,6 +195,7 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly onComposerFocused: () => void;
   readonly hasProjectGoal: boolean;
   readonly loadingProject: boolean;
+  readonly onOpenTour: () => void;
   readonly onRequestCreateProject?: (connect: boolean) => void;
   readonly repositories: readonly ProjectRepository[];
   readonly onSendPrompt: (text: string) => void;
@@ -1098,6 +1100,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                       </button>
                     </div>
                   </Show>
+                  <TourButton onOpen={props.onOpenTour} />
                 </Show>
               </div>
             }
@@ -1301,6 +1304,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                       ? `This chat can use the shared context of ${props.projectName}.`
                       : "You can add this chat to a project anytime."}
                   </p>
+                  <TourButton onOpen={props.onOpenTour} />
                 </Show>
               </Show>
             </div>
