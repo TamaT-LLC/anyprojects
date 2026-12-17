@@ -6,6 +6,7 @@ import type { Duplex } from "node:stream";
 import {
   COMPANION_E2EE_PROTOCOL,
   type CompanionRouteEndpoint,
+  type DeliveryTransport,
   type E2eeBoxFrame,
   type E2eeClientHelloFrame,
   type E2eePairAuthPayload,
@@ -57,7 +58,11 @@ const DEFAULT_MAX_PRE_AUTH_CONNECTIONS = 32;
 const MAX_AUTHENTICATED_FRAME_BYTES = 16 * 1024 * 1024;
 const MAX_CACHED_DEVICE_KEYS = 256;
 
-export type ExternalClientAttacher = (ws: WebSocket, authContext: RemoteAuthContext) => () => void;
+export type ExternalClientAttacher = (
+  ws: WebSocket,
+  authContext: RemoteAuthContext,
+  options?: { readonly deliveryTransport?: DeliveryTransport },
+) => () => void;
 
 export interface E2eeCompanionGatewayOptions {
   readonly hostIdentity: HostIdentity;
@@ -956,12 +961,16 @@ export class E2eeCompanionGateway {
         channel: state.channel,
       };
       virtualWs.send(JSON.stringify(authOk));
-      detachGatewayClient = this.options.attachClient(virtualWs as unknown as WebSocket, {
-        mode: "remote",
-        scope: device.scope,
-        deviceId: device.id,
-        deviceName: device.deviceName,
-      });
+      detachGatewayClient = this.options.attachClient(
+        virtualWs as unknown as WebSocket,
+        {
+          mode: "remote",
+          scope: device.scope,
+          deviceId: device.id,
+          deviceName: device.deviceName,
+        },
+        { deliveryTransport: "e2ee" },
+      );
       if (pairedTicketId !== undefined) {
         this.options.onDevicePaired?.(device, pairedTicketId);
       }
