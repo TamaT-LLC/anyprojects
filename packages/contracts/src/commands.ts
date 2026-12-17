@@ -29,14 +29,22 @@ import type {
 } from "./domain.js";
 import type { EngineErrorKind, EngineId } from "./engines.js";
 import type {
+  DecisionOption,
+  ExecutionPlanTemplate,
   ExtraAllowedCommandRule,
+  IntegrationTrain,
+  PlanNodeStage,
+  ProofMode,
+  RedGreenProof,
   ReviewFinding,
   ReviewVerdictKind,
   TestDeltaSummary,
   VerificationCommandSpec,
   VerificationFailureKind,
+  VerificationRun,
   VerificationRunStatus,
   VerificationSandboxMode,
+  WorkspaceVerificationRun,
 } from "./evidence.js";
 import type { LibraryAction, LibraryTarget } from "./library.js";
 import type { RemoteScope } from "./remote.js";
@@ -44,6 +52,8 @@ import type {
   ModelFamily,
   ReviewIndependence,
   RoutingPreset,
+  RoutingRecommendation,
+  RoutingSlot,
   WorkerRoutingMetadata,
 } from "./routing.js";
 import type { SubscriptionConfig, SubscriptionTriggerPayload } from "./subscriptions.js";
@@ -663,6 +673,7 @@ export interface UpdateProjectSettingsCommand {
   readonly maxAutonomousTurns?: number;
   readonly routingPreset?: RoutingPreset;
   readonly requireIndependentReview?: boolean;
+  readonly slotProfileOverrides?: Readonly<Partial<Record<RoutingSlot, string | null>>>;
   readonly autoRepairEnabled?: boolean;
   readonly maxRepairAttempts?: MaxRepairAttempts;
 }
@@ -739,6 +750,8 @@ export interface RunVerificationCommand {
   readonly threadId: string;
   readonly runId?: string;
   readonly baseTarget?: "local" | "remote";
+  readonly proofMode?: ProofMode;
+  readonly reproCommandIds?: readonly string[];
 }
 
 export interface ResolveDecisionCommand {
@@ -820,6 +833,7 @@ export interface RecordVerificationResultCommand {
   readonly conflictingFiles?: readonly string[];
   readonly sandboxMode?: VerificationSandboxMode | null;
   readonly envFingerprint?: string | null;
+  readonly redGreenProof?: RedGreenProof | null;
   readonly endedAt?: number;
   readonly currentLocalBaseSha?: string | null;
 }
@@ -828,6 +842,8 @@ export interface InterruptInflightVerificationsCommand {
   readonly type: "InterruptInflightVerifications";
   readonly projectId: string;
   readonly runIds: readonly string[];
+  readonly trainIds?: readonly string[];
+  readonly workspaceRunIds?: readonly string[];
   readonly reason: string;
   readonly endedAt?: number;
 }
@@ -856,6 +872,175 @@ export interface SteerWorkerCommand {
   readonly userMessageId: string;
   readonly feedbackPrompt: string;
   readonly coordinatorThreadId?: string;
+}
+
+export interface ExecutionPlanNodeInput {
+  readonly nodeId: string;
+  readonly stage: PlanNodeStage;
+  readonly title: string;
+  readonly prompt: string;
+  readonly repoId?: string | null;
+  readonly dependsOn?: readonly string[];
+  readonly scopeHints?: readonly string[];
+  readonly lockUpstreamTests?: boolean;
+  readonly requestedSlot?: RoutingSlot | null;
+  readonly proofMode?: ProofMode;
+  readonly reproCommandIds?: readonly string[];
+}
+
+export interface SubmitExecutionPlanCommand {
+  readonly type: "SubmitExecutionPlan";
+  readonly projectId: string;
+  readonly planId: string;
+  readonly coordinatorThreadId: string;
+  readonly title: string;
+  readonly goal: string;
+  readonly template?: ExecutionPlanTemplate;
+  readonly planVersion?: 1 | 2;
+  readonly nodes: readonly ExecutionPlanNodeInput[];
+  readonly allowedRepoIds?: readonly string[];
+  readonly extraAllowedCommands?: readonly ExtraAllowedCommandRule[];
+  readonly decisionId?: string;
+  readonly trustLevel?: TrustLevel;
+}
+
+export interface ProposePlanPatchCommand {
+  readonly type: "ProposePlanPatch";
+  readonly projectId: string;
+  readonly planId: string;
+  readonly coordinatorThreadId?: string;
+  readonly expectedRevision: number;
+  readonly reason: string;
+  readonly addNodes?: readonly ExecutionPlanNodeInput[];
+  readonly cancelNodeIds?: readonly string[];
+  readonly decisionId?: string;
+  readonly trustLevel?: TrustLevel;
+}
+
+export interface EscalateDecisionCommand {
+  readonly type: "EscalateDecision";
+  readonly projectId: string;
+  readonly decisionId: string;
+  readonly coordinatorThreadId?: string;
+  readonly sourceRefId?: string;
+  readonly question: string;
+  readonly options: readonly DecisionOption[];
+  readonly recommendedOptionId?: string | null;
+  readonly blockedThreadIds: readonly string[];
+  readonly blockedNodeIds?: readonly string[];
+  readonly impactSummary?: string;
+  readonly reason?: string | null;
+  readonly trustLevel?: TrustLevel;
+}
+
+export interface RunIntegrationTrainCommand {
+  readonly type: "RunIntegrationTrain";
+  readonly projectId: string;
+  readonly repoId?: string | null;
+  readonly threadIds: readonly string[];
+  readonly planId?: string | null;
+  readonly targetNodeId?: string | null;
+  readonly baseTarget?: "local" | "remote";
+  readonly trainId?: string;
+}
+
+export interface RecordIntegrationTrainCommand {
+  readonly type: "RecordIntegrationTrain";
+  readonly projectId: string;
+  readonly train: IntegrationTrain;
+  readonly verificationRun?: VerificationRun | null;
+}
+
+export interface RequestIntegrationTrainApprovalCommand {
+  readonly type: "RequestIntegrationTrainApproval";
+  readonly projectId: string;
+  readonly repoId: string;
+  readonly trainId: string;
+  readonly runId: string;
+  readonly threadId: string;
+  readonly baseTarget?: "local" | "remote";
+  readonly baseRef: string | null;
+  readonly baseSha: string;
+  readonly combinedTreeHash: string;
+  readonly verifiedCommitSha: string;
+  readonly testDelta: TestDeltaSummary;
+  readonly sandboxMode: VerificationSandboxMode;
+  readonly reason: string;
+  readonly specHash?: string;
+  readonly decisionId?: string;
+}
+
+export interface RecordRoutingRecommendationDecisionCommand {
+  readonly type: "RecordRoutingRecommendationDecision";
+  readonly projectId: string;
+  readonly recommendation: RoutingRecommendation;
+  readonly decisionId?: string;
+  readonly dismissCooldownMs?: number;
+}
+
+export interface FinalizeIntegrationTrainAdoptionCommand {
+  readonly type: "FinalizeIntegrationTrainAdoption";
+  readonly projectId: string;
+  readonly trainId: string;
+  readonly strategy?: "merge" | "pr";
+  readonly adoptedCommit?: string | null;
+  readonly mergedIntoBranch?: string | null;
+  readonly prUrl?: string | null;
+  readonly decisionResolution?: {
+    readonly decisionId: string;
+    readonly optionId: string;
+    readonly responseNote?: string | null;
+    readonly recordToDecisionsDoc?: boolean;
+  };
+}
+
+export interface RecordCrossRepoLinkedPrsCommand {
+  readonly type: "RecordCrossRepoLinkedPrs";
+  readonly projectId: string;
+  readonly planId: string;
+  readonly linkedPrUrlsByRepoId: Readonly<Record<string, string>>;
+}
+
+export interface RecordCrossRepoRepoAdoptedCommand {
+  readonly type: "RecordCrossRepoRepoAdopted";
+  readonly projectId: string;
+  readonly planId: string;
+  readonly decisionId: string;
+  readonly repoId: string;
+  readonly threadIds: readonly string[];
+  readonly trainId?: string;
+  readonly adoptedCommit: string;
+  readonly mergedIntoBranch: string;
+}
+
+export interface RunWorkspaceVerificationCommand {
+  readonly type: "RunWorkspaceVerification";
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly commands: readonly VerificationCommandSpec[];
+  readonly runId?: string;
+}
+
+export interface RecordWorkspaceVerificationResultCommand {
+  readonly type: "RecordWorkspaceVerificationResult";
+  readonly projectId: string;
+  readonly run: WorkspaceVerificationRun;
+}
+
+export interface RequestWorkspaceVerificationApprovalCommand {
+  readonly type: "RequestWorkspaceVerificationApproval";
+  readonly projectId: string;
+  readonly runId: string;
+  readonly threadId: string;
+  readonly turnId?: string | null;
+  readonly manifestSha256: string;
+  readonly fileCount: number;
+  readonly totalBytes: number;
+  readonly commands: readonly VerificationCommandSpec[];
+  readonly sandboxMode: VerificationSandboxMode;
+  readonly reason: string;
+  readonly decisionId?: string;
+  readonly startedAt?: number;
 }
 
 export type Command =
@@ -931,7 +1116,20 @@ export type Command =
   | RecordVerificationResultCommand
   | InterruptInflightVerificationsCommand
   | RecordReviewVerdictCommand
-  | SteerWorkerCommand;
+  | SteerWorkerCommand
+  | SubmitExecutionPlanCommand
+  | ProposePlanPatchCommand
+  | EscalateDecisionCommand
+  | RunIntegrationTrainCommand
+  | RequestIntegrationTrainApprovalCommand
+  | RecordIntegrationTrainCommand
+  | FinalizeIntegrationTrainAdoptionCommand
+  | RecordCrossRepoLinkedPrsCommand
+  | RecordCrossRepoRepoAdoptedCommand
+  | RunWorkspaceVerificationCommand
+  | RecordWorkspaceVerificationResultCommand
+  | RequestWorkspaceVerificationApprovalCommand
+  | RecordRoutingRecommendationDecisionCommand;
 
 export type ClientCommandPayload =
   | (Omit<StartChatCommand, "projectId" | "turnId" | "engine"> & {
@@ -1132,6 +1330,7 @@ export type ClientCommandPayload =
       readonly maxAutonomousTurns?: number;
       readonly routingPreset?: RoutingPreset;
       readonly requireIndependentReview?: boolean;
+      readonly slotProfileOverrides?: Readonly<Partial<Record<RoutingSlot, string | null>>>;
       readonly autoRepairEnabled?: boolean;
       readonly maxRepairAttempts?: MaxRepairAttempts;
     }
@@ -1240,6 +1439,23 @@ export type ClientCommandPayload =
       readonly repoId?: string;
       readonly threadId: string;
       readonly baseTarget?: "local" | "remote";
+      readonly proofMode?: ProofMode;
+      readonly reproCommandIds?: readonly string[];
+    }
+  | {
+      readonly type: "RunIntegrationTrain";
+      readonly projectId: string;
+      readonly repoId?: string;
+      readonly threadIds: readonly string[];
+      readonly planId?: string;
+      readonly targetNodeId?: string;
+      readonly baseTarget?: "local" | "remote";
+    }
+  | {
+      readonly type: "RunWorkspaceVerification";
+      readonly projectId: string;
+      readonly threadId: string;
+      readonly commands: readonly VerificationCommandSpec[];
     }
   | {
       readonly type: "ResolveDecision";

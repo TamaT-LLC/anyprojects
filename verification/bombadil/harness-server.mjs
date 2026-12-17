@@ -8,6 +8,7 @@ import { ArenaPreviewSession } from "../../apps/server/src/ws/arena-preview.ts";
 import { CHAT_SCOPE, chatTitle, newConversation } from "../../packages/contracts/src/domain.ts";
 import {
   computeVerificationSpecHash,
+  computeWorkspaceManifestHash,
   DEFAULT_TEST_FILE_GLOBS,
   DEFAULT_VERIFICATION_SURFACE_GLOBS,
   EMPTY_TEST_DELTA_SUMMARY,
@@ -84,6 +85,8 @@ export const DEFAULT_FIXTURE = {
   seedNonGitThreadId: "thread-nongit-01",
   seedDecisionQuestionId: "decision-question-01",
   seedDecisionAdoptPartialId: "decision-adopt-partial",
+  seedExecutionPlanId: "plan-seed-01",
+  seedWorkspaceRunId: "ws-run-nongit-01",
 };
 
 const DEVICE_TOKEN_PREFIX_LENGTH = 12;
@@ -1407,8 +1410,118 @@ function createInitialState(origin) {
     verificationRuns,
     reviewVerdicts,
     decisions,
-    executionPlans: {},
-    executionPlanNodes: {},
+    executionPlans: {
+      [DEFAULT_FIXTURE.seedExecutionPlanId]: {
+        id: DEFAULT_FIXTURE.seedExecutionPlanId,
+        projectId: DEFAULT_FIXTURE.projectId,
+        coordinatorThreadId: DEFAULT_FIXTURE.coordinatorThreadId,
+        title: "Token Verification & Audit",
+        goal: "Verify token validator and audit security",
+        template: "contract_separated",
+        status: "running",
+        planVersion: 2,
+        permissionEnvelope: {
+          allowedRepoIds: [DEFAULT_FIXTURE.repoId],
+          allowWorktreeMutations: true,
+          allowedVerificationSpecHashes: { [DEFAULT_FIXTURE.repoId]: defaultSpecHash },
+          extraAllowedCommands: [],
+        },
+        revision: 1,
+        createdAt: now - 37_000,
+        updatedAt: now - 28_000,
+      },
+    },
+    executionPlanNodes: {
+      [DEFAULT_FIXTURE.seedExecutionPlanId]: [
+        {
+          planId: DEFAULT_FIXTURE.seedExecutionPlanId,
+          nodeId: "node-contract",
+          stage: "contract",
+          title: "Contract tests",
+          prompt: "Define token validator contract tests",
+          repoId: DEFAULT_FIXTURE.repoId,
+          dependsOn: [],
+          scopeHints: ["src/auth.test.ts"],
+          lockUpstreamTests: false,
+          lockedTestPaths: ["src/auth.test.ts"],
+          requestedSlot: "implement",
+          assignedThreadId: DEFAULT_FIXTURE.seedPartialThreadId,
+          status: "verified",
+          verifiedRunId: "vrun-partial-01",
+        },
+        {
+          planId: DEFAULT_FIXTURE.seedExecutionPlanId,
+          nodeId: "node-implement",
+          stage: "implement",
+          title: "Implement token validator",
+          prompt: "Implement token validator against contract tests",
+          repoId: DEFAULT_FIXTURE.repoId,
+          dependsOn: ["node-contract"],
+          scopeHints: ["src/auth.ts"],
+          lockUpstreamTests: true,
+          lockedTestPaths: ["src/auth.test.ts"],
+          requestedSlot: "implement",
+          assignedThreadId: DEFAULT_FIXTURE.workerThreadId,
+          status: "running",
+          verifiedRunId: null,
+        },
+        {
+          planId: DEFAULT_FIXTURE.seedExecutionPlanId,
+          nodeId: "node-audit",
+          stage: "audit",
+          title: "Audit security & diff",
+          prompt: "Audit token validator merged tree",
+          repoId: DEFAULT_FIXTURE.repoId,
+          dependsOn: ["node-implement"],
+          scopeHints: [],
+          lockUpstreamTests: false,
+          lockedTestPaths: [],
+          requestedSlot: "review",
+          assignedThreadId: null,
+          status: "pending",
+          verifiedRunId: null,
+        },
+      ],
+    },
+    integrationTrains: {},
+    workspaceVerificationRuns: {
+      [DEFAULT_FIXTURE.seedWorkspaceRunId]: {
+        id: DEFAULT_FIXTURE.seedWorkspaceRunId,
+        projectId: DEFAULT_FIXTURE.projectId,
+        threadId: DEFAULT_FIXTURE.seedNonGitThreadId,
+        turnId: null,
+        manifestSha256: computeWorkspaceManifestHash([
+          {
+            path: "notes/plan.md",
+            sha256: "a".repeat(64),
+            size: 256,
+            executable: false,
+          },
+        ]),
+        fileCount: 1,
+        totalBytes: 256,
+        commands: [
+          {
+            id: "notes-lint",
+            label: "Check notes manifest",
+            executable: "echo",
+            args: ["ok"],
+            stages: ["implement"],
+            networkMode: "none",
+            timeoutMs: 30_000,
+          },
+        ],
+        executedCommandIds: ["notes-lint"],
+        status: "passed",
+        exitCode: 0,
+        failedCommandId: null,
+        logBlobSha256: null,
+        logDigest: "digest-ws-nongit-01",
+        sandboxMode: "os_sandbox",
+        startedAt: now - 24_000,
+        endedAt: now - 23_500,
+      },
+    },
   };
 }
 
@@ -1530,6 +1643,7 @@ export async function startHarnessServer(options = {}) {
     remote_scope_rejections: 0,
     verification_specs_updated: 0,
     verifications_run: 0,
+    workspace_verifications_run: 0,
     decisions_resolved: 0,
   };
 
@@ -1832,6 +1946,14 @@ export async function startHarnessServer(options = {}) {
           state.executionPlanNodes,
           (_, planId) => state.executionPlans[planId]?.projectId === targetProjectId,
         ),
+        integrationTrains: scoped(
+          state.integrationTrains,
+          (train) => train.projectId === targetProjectId,
+        ),
+        workspaceVerificationRuns: scoped(
+          state.workspaceVerificationRuns,
+          (run) => run.projectId === targetProjectId,
+        ),
         ...(authContext.mode === "local" ? { pairedDevices: state.pairedDevices } : {}),
         tailscaleStatus: state.tailscaleStatus,
         ...(authContext.mode === "local" ? { companionStatus: state.companionStatus } : {}),
@@ -1988,6 +2110,10 @@ export async function startHarnessServer(options = {}) {
         return op.decision.projectId ?? CHAT_SCOPE;
       case "plan.upserted":
         return op.plan.projectId;
+      case "integrationTrain.upserted":
+        return op.train.projectId;
+      case "workspaceVerificationRun.upserted":
+        return op.run.projectId;
       default:
         throw new Error(`Unscoped operation: ${op.op}`);
     }
@@ -4824,6 +4950,86 @@ export async function startHarnessServer(options = {}) {
           };
           state.verificationRuns[runId] = passedRun;
           broadcastDelta([{ op: "verificationRun.upserted", run: passedRun }], thread.projectId);
+        }, 40);
+        return;
+      }
+
+      case "RunWorkspaceVerification": {
+        const thread = state.threads[payload.threadId];
+        if (!thread || thread.projectId !== payload.projectId) {
+          return rejectRepository("Unknown threadId for RunWorkspaceVerification.", "NOT_FOUND");
+        }
+        if (thread.repoId !== null) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_STATE",
+            message: "RunWorkspaceVerification is only for Non-Git workspaces.",
+          });
+          return;
+        }
+        const commands = Array.isArray(payload.commands) ? payload.commands : [];
+        if (commands.length === 0) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_COMMAND",
+            message: "RunWorkspaceVerification requires at least one command.",
+          });
+          return;
+        }
+        const runId =
+          typeof payload.runId === "string" && payload.runId ? payload.runId : nextId("ws-run");
+        const manifestSha256 = computeWorkspaceManifestHash([
+          {
+            path: "notes/plan.md",
+            sha256: "b".repeat(64),
+            size: 312,
+            executable: false,
+          },
+        ]);
+        const runningRun = {
+          id: runId,
+          projectId: thread.projectId,
+          threadId: thread.id,
+          turnId: null,
+          manifestSha256,
+          fileCount: 1,
+          totalBytes: 312,
+          commands,
+          executedCommandIds: [],
+          status: "running",
+          exitCode: null,
+          failedCommandId: null,
+          logBlobSha256: null,
+          logDigest: null,
+          sandboxMode: "os_sandbox",
+          startedAt: now,
+          endedAt: null,
+        };
+        state.workspaceVerificationRuns[runId] = runningRun;
+        counters.workspace_verifications_run += 1;
+        const seq = broadcastDelta(
+          [{ op: "workspaceVerificationRun.upserted", run: runningRun }],
+          thread.projectId,
+        );
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+
+        trackTimer(() => {
+          const completedAt = Date.now();
+          const passedRun = {
+            ...runningRun,
+            executedCommandIds: commands.map((c) => c.id),
+            status: "passed",
+            exitCode: 0,
+            logDigest: `digest-${runId}`,
+            endedAt: completedAt,
+          };
+          state.workspaceVerificationRuns[runId] = passedRun;
+          broadcastDelta(
+            [{ op: "workspaceVerificationRun.upserted", run: passedRun }],
+            thread.projectId,
+          );
         }, 40);
         return;
       }

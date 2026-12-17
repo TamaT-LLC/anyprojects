@@ -292,7 +292,7 @@ export function assertSafeSegment(label: string, value: string): void {
   }
 }
 
-function assertSafeGitRefArg(label: string, value: string): void {
+export function assertSafeGitRefArg(label: string, value: string): void {
   const trimmed = value.trim();
   if (trimmed.length === 0 || trimmed.startsWith("-") || /\s/.test(trimmed)) {
     throw new Error(`Invalid git ref for ${label}: ${JSON.stringify(value)}`);
@@ -2196,6 +2196,296 @@ export class GitWorktreeService {
    * into `baseBranch` under the repository's `Semaphore(1)`.
    * Fast-forwards when possible, or performs a clean merge (aborting on conflict).
    */
+  async preflightAdoptWorktreeBranch(
+    options: AdoptWorktreeBranchOptions,
+  ): Promise<{ readonly alreadyAdoptedResult: AdoptWorktreeBranchResult | null }> {
+    assertSafeGitRefArg("baseBranch", options.baseBranch);
+    assertSafeGitRefArg("winnerBranch", options.winnerBranch);
+    const baseBranch = normalizeBranchName(options.baseBranch);
+    const winnerBranch = normalizeBranchName(options.winnerBranch);
+    if (winnerBranch === baseBranch) {
+      throw new Error(
+        `Winner branch (${JSON.stringify(winnerBranch)}) must differ from baseBranch (${JSON.stringify(baseBranch)})`,
+      );
+    }
+    const checkpointRef = options.winnerCheckpointRef?.trim() || null;
+    if (checkpointRef) {
+      assertSafeGitRefArg("winnerCheckpointRef", checkpointRef);
+    }
+    const explicitRemoteRef = options.baseRemoteRef?.trim() || null;
+    if (explicitRemoteRef) {
+      assertSafeGitRefArg("baseRemoteRef", explicitRemoteRef);
+    }
+    const repoPath = resolve(options.repoPath);
+    const adoptionId = options.adoptionId?.trim() || null;
+    const lockKey = await this.resolveLockKey(repoPath, options.repoId);
+    const gitExecOpts: GitExecOptions = {
+      ...(options.signal ? { signal: options.signal } : {}),
+      timeoutMs: options.timeoutMs ?? DEFAULT_LOCAL_GIT_TIMEOUT_MS,
+    };
+
+    return this.semaphores.runExclusive(
+      lockKey,
+      async () => {
+        const localBaseRes = await this.runGit(
+          repoPath,
+          ["rev-parse", "--verify", `refs/heads/${baseBranch}^{commit}`],
+          true,
+          true,
+          undefined,
+          gitExecOpts,
+        );
+        const baseBranchExistsLocally =
+          localBaseRes.exitCode === 0 && localBaseRes.stdout.trim().length > 0;
+        const localBaseCommit = baseBranchExistsLocally ? localBaseRes.stdout.trim() : null;
+
+        if (adoptionId) {
+          const adoptionReceiptPath = await this.resolveAdoptionReceiptPath(
+            repoPath,
+            adoptionId,
+            gitExecOpts,
+          );
+          if (baseBranchExistsLocally && localBaseCommit) {
+            const matchedReceipt = await this.tryReadMatchingAdoptionReceipt(
+              adoptionReceiptPath,
+              adoptionId,
+              baseBranch,
+              winnerBranch,
+              repoPath,
+              localBaseCommit,
+              gitExecOpts,
+            );
+            if (matchedReceipt) {
+              return { alreadyAdoptedResult: matchedReceipt };
+            }
+          }
+        }
+
+        if (options.verificationSpec && options.verificationSpec.commands.length > 0) {
+          await this.validateVerifiedWorktreeAdoptionLocked({
+            options,
+            repoPath,
+            baseBranch,
+            winnerBranch,
+            baseBranchExistsLocally,
+            localBaseCommit,
+            gitExecOpts,
+          });
+          return { alreadyAdoptedResult: null };
+        }
+
+        if (
+          options.verificationRun?.redGreenProof?.required &&
+          !options.verificationRun.redGreenProof.satisfied
+        ) {
+          throw new VerificationAdoptGateError(
+            "UNVERIFIED_RUN",
+            `Cannot adopt ${winnerBranch} into ${baseBranch}: VerificationRun ${options.verificationRun.id} failed required Red-Green proof (${options.verificationRun.redGreenProof.failureReason ?? "unsatisfied"})`,
+          );
+        }
+        const checkedOutBaseEarly = await this.findCheckedOutWorktreeForBranch(
+          repoPath,
+          baseBranch,
+          gitExecOpts,
+        );
+        if (checkedOutBaseEarly) {
+          const earlyStatusRes = await this.runGit(
+            checkedOutBaseEarly,
+            ["status", "--porcelain", "--untracked-files=normal"],
+            true,
+            false,
+            undefined,
+            gitExecOpts,
+          );
+          if (earlyStatusRes.exitCode !== 0) {
+            throw new Error(
+              `Failed to inspect target base worktree ${checkedOutBaseEarly}: ${earlyStatusRes.stderr || earlyStatusRes.stdout}`,
+            );
+          }
+          if (earlyStatusRes.stdout.trim().length > 0) {
+            throw new Error(
+              `Cannot adopt ${winnerBranch} into ${baseBranch}: working tree at ${checkedOutBaseEarly} has uncommitted changes`,
+            );
+          }
+        }
+        const winnerBranchRes = await this.runGit(
+          repoPath,
+          ["rev-parse", "--verify", `refs/heads/${winnerBranch}^{commit}`],
+          true,
+          true,
+          undefined,
+          gitExecOpts,
+        );
+        if (winnerBranchRes.exitCode !== 0 || winnerBranchRes.stdout.trim().length === 0) {
+          throw new Error(
+            `Failed to resolve winnerBranch ${JSON.stringify(winnerBranch)} in ${repoPath}: ${winnerBranchRes.stderr}`,
+          );
+        }
+        return { alreadyAdoptedResult: null };
+      },
+      options.signal,
+    );
+  }
+
+  private async validateVerifiedWorktreeAdoptionLocked(params: {
+    readonly options: AdoptWorktreeBranchOptions;
+    readonly repoPath: string;
+    readonly baseBranch: string;
+    readonly winnerBranch: string;
+    readonly baseBranchExistsLocally: boolean;
+    readonly localBaseCommit: string | null;
+    readonly gitExecOpts: GitExecOptions;
+  }): Promise<void> {
+    const {
+      options,
+      repoPath,
+      baseBranch,
+      winnerBranch,
+      baseBranchExistsLocally,
+      localBaseCommit,
+      gitExecOpts,
+    } = params;
+    const spec = options.verificationSpec;
+    if (!spec || spec.commands.length === 0) {
+      throw new Error("adoptVerifiedWorktreeBranchLocked requires a non-empty verificationSpec");
+    }
+    const run = options.verificationRun;
+    if (run?.status !== "passed") {
+      throw new VerificationAdoptGateError(
+        "UNVERIFIED_RUN",
+        `Cannot adopt ${winnerBranch} into ${baseBranch}: passing VerificationRun is required (got ${run?.status ?? "none"})`,
+      );
+    }
+    if (!run.adoptable || run.requestedScope !== "full_adoptable") {
+      throw new VerificationAdoptGateError(
+        "NOT_ADOPTABLE",
+        `Cannot adopt ${winnerBranch} into ${baseBranch}: VerificationRun ${run.id} is not adoptable (scope=${run.requestedScope}, adoptable=${String(run.adoptable)})`,
+      );
+    }
+    if (run.testDelta.upstreamLockedTestsTouched) {
+      throw new VerificationAdoptGateError(
+        "LOCKED_TESTS_TOUCHED",
+        `Cannot adopt ${winnerBranch} into ${baseBranch}: VerificationRun ${run.id} modified upstream locked tests`,
+      );
+    }
+    if (run.redGreenProof?.required && !run.redGreenProof.satisfied) {
+      throw new VerificationAdoptGateError(
+        "UNVERIFIED_RUN",
+        `Cannot adopt ${winnerBranch} into ${baseBranch}: VerificationRun ${run.id} failed required Red-Green proof (${run.redGreenProof.failureReason ?? "unsatisfied"})`,
+      );
+    }
+    if (!run.baseSha || !run.headTreeHash || !run.mergedTreeHash) {
+      throw new VerificationAdoptGateError(
+        "UNVERIFIED_RUN",
+        `Cannot adopt ${winnerBranch} into ${baseBranch}: VerificationRun ${run.id} is missing baseSha/headTreeHash/mergedTreeHash`,
+      );
+    }
+    if (run.specHash !== spec.specHash) {
+      throw new VerificationAdoptGateError(
+        "STALE_SPEC",
+        `Cannot adopt ${winnerBranch} into ${baseBranch}: VerificationRun specHash (${run.specHash}) does not match current specHash (${spec.specHash})`,
+      );
+    }
+    if (!baseBranchExistsLocally || !localBaseCommit) {
+      throw new VerificationAdoptGateError(
+        "BASE_BRANCH_NOT_LOCAL",
+        `Cannot adopt ${winnerBranch} into ${baseBranch}: local branch refs/heads/${baseBranch} does not exist`,
+      );
+    }
+    if (localBaseCommit !== run.baseSha) {
+      throw new VerificationAdoptGateError(
+        "STALE_BASE",
+        `Cannot adopt ${winnerBranch} into ${baseBranch}: local refs/heads/${baseBranch} (${localBaseCommit}) does not match verified baseSha (${run.baseSha})`,
+      );
+    }
+    const checkpointRef = (options.winnerCheckpointRef?.trim() || run.checkpointRef).trim();
+    assertSafeGitRefArg("winnerCheckpointRef", checkpointRef);
+    const cpCommitRes = await this.runGit(
+      repoPath,
+      ["rev-parse", "--verify", `${checkpointRef}^{commit}`],
+      true,
+      true,
+      undefined,
+      gitExecOpts,
+    );
+    if (cpCommitRes.exitCode !== 0 || cpCommitRes.stdout.trim().length === 0) {
+      throw new VerificationAdoptGateError(
+        "MISSING_CHECKPOINT",
+        `Failed to resolve checkpointRef ${JSON.stringify(checkpointRef)} in ${repoPath}: ${cpCommitRes.stderr}`,
+      );
+    }
+    const checkpointCommit = cpCommitRes.stdout.trim();
+    const resolvedWorktree = options.worktreePath ? resolve(options.worktreePath) : null;
+    if (resolvedWorktree) {
+      if (!(await pathExists(resolvedWorktree))) {
+        throw new VerificationAdoptGateError(
+          "STALE_HEAD_TREE",
+          `Winner worktree ${resolvedWorktree} does not exist`,
+        );
+      }
+      const [repoCommonDir, winnerCommonDir] = await Promise.all([
+        this.resolveGitCommonDirRealpath(repoPath),
+        this.resolveGitCommonDirRealpath(resolvedWorktree),
+      ]);
+      if (winnerCommonDir !== repoCommonDir) {
+        throw new Error(
+          `Winner worktree ${resolvedWorktree} does not belong to repository ${repoPath}`,
+        );
+      }
+      const liveSnapshot = await stageCleanWorktreeTreeUnlocked({
+        worktreePath: resolvedWorktree,
+        ...(gitExecOpts.signal ? { signal: gitExecOpts.signal } : {}),
+        ...(gitExecOpts.timeoutMs !== undefined ? { timeoutMs: gitExecOpts.timeoutMs } : {}),
+      });
+      if (liveSnapshot.treeSha !== run.headTreeHash) {
+        throw new VerificationAdoptGateError(
+          "STALE_HEAD_TREE",
+          `Live worktree tree (${liveSnapshot.treeSha}) differs from verified headTreeHash (${run.headTreeHash})`,
+        );
+      }
+    } else {
+      const cpTreeRes = await this.runGit(
+        repoPath,
+        ["rev-parse", "--verify", `${checkpointCommit}^{tree}`],
+        true,
+        true,
+        undefined,
+        gitExecOpts,
+      );
+      if (cpTreeRes.exitCode !== 0 || cpTreeRes.stdout.trim() !== run.headTreeHash) {
+        throw new VerificationAdoptGateError(
+          "STALE_HEAD_TREE",
+          `Checkpoint tree (${cpTreeRes.stdout.trim()}) differs from verified headTreeHash (${run.headTreeHash})`,
+        );
+      }
+    }
+    const checkedOutBaseWorktrees = await this.findAllCheckedOutWorktreesForBranch(
+      repoPath,
+      baseBranch,
+      gitExecOpts,
+    );
+    for (const baseWt of checkedOutBaseWorktrees) {
+      const baseStatusRes = await this.runGit(
+        baseWt,
+        ["status", "--porcelain", "--untracked-files=normal"],
+        true,
+        false,
+        undefined,
+        gitExecOpts,
+      );
+      if (baseStatusRes.exitCode !== 0) {
+        throw new Error(
+          `Failed to inspect target base worktree ${baseWt}: ${baseStatusRes.stderr || baseStatusRes.stdout}`,
+        );
+      }
+      if (baseStatusRes.stdout.trim().length > 0) {
+        throw new Error(
+          `Cannot adopt ${winnerBranch} into ${baseBranch}: working tree at ${baseWt} has uncommitted changes`,
+        );
+      }
+    }
+  }
+
   async adoptWorktreeBranch(
     options: AdoptWorktreeBranchOptions,
   ): Promise<AdoptWorktreeBranchResult> {
@@ -2301,6 +2591,15 @@ export class GitWorktreeService {
             finishWithReceipt,
             gitExecOpts,
           });
+        }
+        if (
+          options.verificationRun?.redGreenProof?.required &&
+          !options.verificationRun.redGreenProof.satisfied
+        ) {
+          throw new VerificationAdoptGateError(
+            "UNVERIFIED_RUN",
+            `Cannot adopt ${winnerBranch} into ${baseBranch}: VerificationRun ${options.verificationRun.id} failed required Red-Green proof (${options.verificationRun.redGreenProof.failureReason ?? "unsatisfied"})`,
+          );
         }
 
         let baseCommitRes = localBaseRes;
@@ -2895,6 +3194,12 @@ export class GitWorktreeService {
       throw new VerificationAdoptGateError(
         "LOCKED_TESTS_TOUCHED",
         `Cannot adopt ${winnerBranch} into ${baseBranch}: VerificationRun ${run.id} modified upstream locked tests`,
+      );
+    }
+    if (run.redGreenProof?.required && !run.redGreenProof.satisfied) {
+      throw new VerificationAdoptGateError(
+        "UNVERIFIED_RUN",
+        `Cannot adopt ${winnerBranch} into ${baseBranch}: VerificationRun ${run.id} failed required Red-Green proof (${run.redGreenProof.failureReason ?? "unsatisfied"})`,
       );
     }
     if (!run.baseSha || !run.headTreeHash || !run.mergedTreeHash) {

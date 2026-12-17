@@ -1,7 +1,9 @@
 import {
   ALL_ROUTING_PRESETS,
+  ALL_ROUTING_SLOTS,
   type ArenaGroup,
   type BtwChipItem,
+  BUILTIN_EXECUTION_PROFILES,
   CHAT_SCOPE,
   type CircuitBreakerState,
   type Command,
@@ -17,8 +19,13 @@ import {
   type EngineId,
   type ExecutionPlan,
   type ExecutionPlanNode,
+  type ExecutionPlanNodeInput,
+  type ExecutionPlanPendingPatch,
+  type ExtraAllowedCommandRule,
   type FailoverSuggestion,
   type InboxItemKind,
+  type IntegrationTrain,
+  type IntegrationTrainMember,
   inferModelFamily,
   isAvailabilityErrorKind,
   isHidden,
@@ -33,18 +40,22 @@ import {
   newConversation,
   type OutboxEffect,
   type Permission,
+  type PermissionEnvelope,
   type Project,
   type ProjectRepository,
+  type ProofMode,
   type PullRequestInfo,
   type RepositoryVerificationSpec,
   type ReviewIndependence,
   type ReviewVerdict,
   type RoutingOutcome,
   type RoutingPreset,
+  type RoutingSlot,
   resolveProjectRepairSettings,
   resolveSubscriptionConfigTrustLevel,
   resolveSubscriptionTrustLevel,
   resolveThreadEvidenceFields,
+  resolveWorkerRoute,
   type SharedContextDoc,
   type SharedContextDocName,
   type SharedContextEntry,
@@ -64,18 +75,30 @@ import {
   type TurnStatus,
   type VerificationRequestedScope,
   type VerificationRun,
+  type WorkerIntentRole,
+  type WorkerWorkClass,
+  type WorkspaceVerificationRun,
 } from "@anyprojects/contracts";
 import {
   buildAdoptDecisionForVerification,
   buildBlockingScope,
+  buildCrossRepoAdoptDecision,
+  buildDecisionAnswerPromptText,
+  buildEscalateQuestionDecision,
+  buildIntegrationTrainAdoptDecision,
+  buildIntegrationTrainPermissionDecision,
+  buildIntegrationTrainRepairDecision,
   buildPermissionDecisionFromAcp,
+  buildPlanApprovalDecision,
   buildQueuedVerificationRun,
   buildRepairExhaustedDecision,
   buildRoutingOutcomeForRun,
+  buildWorkspaceVerificationApprovalDecision,
   emitInvalidateDecision,
   emitResolveDecisionEvent,
   emitUpsertDecisionEvent,
   evaluateRepairHaltReason,
+  extractRoutingRecommendationOverride,
   findLatestTurnForThread,
   findPendingDecisionBySourceRef,
   findPendingDecisionsByThreadAndKind,
@@ -83,10 +106,20 @@ import {
   getRepoVerificationSpec,
   hasDownstreamAuditNode,
   hasInflightVerificationForThread,
+  isIntegrationTrainRun,
   isLocalBaseRef,
   isVerificationRunInflight,
   resolveThreadTrustLevel,
 } from "./evidence.js";
+import {
+  areAllActivePlanNodesVerified,
+  isMultiRepoExecutionPlan,
+  validateExecutionPlanSpec,
+} from "./execution-plan.js";
+import {
+  buildRoutingRecommendationDecision,
+  isRecommendationSuppressedByDecisions,
+} from "./routing-recommendations.js";
 
 export const ENGINE_PRIORITY_ORDER: readonly EngineId[] = [
   "claude",
@@ -165,6 +198,8 @@ export interface OrchestratorState {
   readonly executionPlanNodes: Readonly<Record<string, readonly ExecutionPlanNode[]>>;
   readonly routingOutcomes: Readonly<Record<string, RoutingOutcome>>;
   readonly repoBaseShaByRepoId: Readonly<Record<string, string>>;
+  readonly integrationTrains: Readonly<Record<string, IntegrationTrain>>;
+  readonly workspaceVerificationRuns: Readonly<Record<string, WorkspaceVerificationRun>>;
 }
 
 export interface DecisionResult {
@@ -761,6 +796,8 @@ export function createEmptyOrchestratorState(): OrchestratorState {
     executionPlanNodes: {},
     routingOutcomes: {},
     repoBaseShaByRepoId: {},
+    integrationTrains: {},
+    workspaceVerificationRuns: {},
   };
   stateIndexCache.set(state, createEmptyStateIndex());
   return state;
@@ -1680,6 +1717,10 @@ function applyEventsToState(
   let routingOutcomesCloned = false;
   let repoBaseShaByRepoId = state.repoBaseShaByRepoId;
   let repoBaseShaByRepoIdCloned = false;
+  let integrationTrains = state.integrationTrains;
+  let integrationTrainsCloned = false;
+  let workspaceVerificationRuns = state.workspaceVerificationRuns;
+  let workspaceVerificationRunsCloned = false;
 
   const prevIndex = stateIndexCache.get(state);
   const idx = prevIndex ? new IndexDraft(prevIndex) : null;
@@ -1947,6 +1988,22 @@ function applyEventsToState(
       changed = true;
     }
     return repoBaseShaByRepoId as Record<string, string>;
+  };
+  const mutIntegrationTrains = (): Record<string, IntegrationTrain> => {
+    if (!integrationTrainsCloned) {
+      integrationTrains = { ...integrationTrains };
+      integrationTrainsCloned = true;
+      changed = true;
+    }
+    return integrationTrains as Record<string, IntegrationTrain>;
+  };
+  const mutWorkspaceVerificationRuns = (): Record<string, WorkspaceVerificationRun> => {
+    if (!workspaceVerificationRunsCloned) {
+      workspaceVerificationRuns = { ...workspaceVerificationRuns };
+      workspaceVerificationRunsCloned = true;
+      changed = true;
+    }
+    return workspaceVerificationRuns as Record<string, WorkspaceVerificationRun>;
   };
 
   const syncBtwStatus = (threadId: string, status: ThreadStatus): void => {
@@ -3427,6 +3484,18 @@ function applyEventsToState(
         break;
       }
 
+      case "IntegrationTrainUpdated": {
+        const { train } = event.payload;
+        mutIntegrationTrains()[train.id] = train;
+        break;
+      }
+
+      case "WorkspaceVerificationRecorded": {
+        const { run } = event.payload;
+        mutWorkspaceVerificationRuns()[run.id] = run;
+        break;
+      }
+
       default: {
         const exhaustive: never = event;
         throw new Error(`Unhandled domain event in applyEventsToState: ${String(exhaustive)}`);
@@ -3473,6 +3542,8 @@ function applyEventsToState(
     executionPlanNodes,
     routingOutcomes,
     repoBaseShaByRepoId,
+    integrationTrains,
+    workspaceVerificationRuns,
   };
   if (idx) {
     stateIndexCache.set(nextState, idx.finish());
@@ -3723,6 +3794,12 @@ function requeueOrSettleSpecChangedVerification(
     const requeueRunId = ctx.nextId();
     const requestedScope: VerificationRequestedScope =
       planNode?.stage === "contract" ? "contract_partial" : run.requestedScope;
+    const planVerificationExtras = resolvePlanVerificationPayloadExtras(
+      workingState,
+      thread,
+      planNode,
+    );
+    const inheritedProof = resolveInheritedProofExtras(planVerificationExtras, run);
     const requeuedRun = buildQueuedVerificationRun({
       id: requeueRunId,
       projectId,
@@ -3734,6 +3811,10 @@ function requeueOrSettleSpecChangedVerification(
       requestedScope,
       baseRef: run.baseRef,
       baseTarget: run.baseTarget ?? "local",
+      ...(inheritedProof.proofMode !== undefined ? { proofMode: inheritedProof.proofMode } : {}),
+      ...(inheritedProof.reproCommandIds !== undefined
+        ? { reproCommandIds: inheritedProof.reproCommandIds }
+        : {}),
       startedAt: ctx.now,
     });
     events.push({
@@ -3764,6 +3845,8 @@ function requeueOrSettleSpecChangedVerification(
         baseTarget: run.baseTarget ?? "local",
         ...(run.baseRef ? { baseRef: run.baseRef } : {}),
         captureManualCheckpoint: false,
+        ...planVerificationExtras,
+        ...inheritedProof,
       },
     });
     return "requeued";
@@ -4003,7 +4086,169 @@ function isThreadAdopted(
       return true;
     }
   }
+  for (const trainId in state.integrationTrains) {
+    const train = state.integrationTrains[trainId];
+    if (
+      train &&
+      train.projectId === projectId &&
+      train.status === "adopted" &&
+      train.adoptedCommit !== null &&
+      train.members.some((m) => m.threadId === thread.id)
+    ) {
+      return true;
+    }
+  }
   return false;
+}
+
+function emitThreadsAndTasksMerged(
+  state: OrchestratorState,
+  ctx: DecisionContext,
+  projectId: string,
+  threadIds: readonly string[],
+  events: DomainEvent[],
+): void {
+  const seenThreads = new Set<string>();
+  const seenTasks = new Set<string>();
+  for (const threadId of threadIds) {
+    if (seenThreads.has(threadId)) {
+      continue;
+    }
+    seenThreads.add(threadId);
+    const thread = state.threads[threadId];
+    if (thread && thread.status !== "archived" && thread.status !== "completed") {
+      events.push(makeThreadStatusEvent(ctx, projectId, thread.id, "completed"));
+    }
+    const assignedTaskIds = getStateIndex(state).taskIdsByAssignedThread.get(threadId);
+    if (assignedTaskIds) {
+      for (const taskId of assignedTaskIds) {
+        const task = state.tasks[taskId];
+        if (
+          task &&
+          task.projectId === projectId &&
+          task.assignedThreadId === threadId &&
+          !seenTasks.has(task.id) &&
+          task.status !== "merged" &&
+          task.status !== "cancelled"
+        ) {
+          seenTasks.add(task.id);
+          events.push({
+            eventId: ctx.nextId(),
+            projectId,
+            repoId: null,
+            aggregateKind: "task",
+            aggregateId: task.id,
+            eventType: "TaskUpserted",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: {
+              task: { ...task, status: "merged", updatedAt: ctx.now },
+            },
+          });
+        }
+      }
+    }
+  }
+}
+
+function buildValidatedPlanPatchResult(params: {
+  readonly state: OrchestratorState;
+  readonly projectId: string;
+  readonly plan: ExecutionPlan;
+  readonly existingNodes: readonly ExecutionPlanNode[];
+  readonly addNodes: readonly ExecutionPlanNodeInput[];
+  readonly cancelNodeIds: readonly string[];
+}): {
+  readonly mergedNodes: readonly ExecutionPlanNode[];
+  readonly updatedAllowedRepoIds: readonly string[];
+  readonly updatedSpecHashes: Readonly<Record<string, string>>;
+} {
+  const cancelIds = new Set(
+    params.cancelNodeIds.map((id) => id.trim()).filter((id) => id.length > 0),
+  );
+  const existingById = new Map(params.existingNodes.map((n) => [n.nodeId, n]));
+  for (const cancelId of cancelIds) {
+    const target = existingById.get(cancelId);
+    if (!target) {
+      throw new OrchestratorError(
+        "NOT_FOUND",
+        `Node "${cancelId}" not found in plan ${params.plan.id}`,
+      );
+    }
+    if (target.status !== "pending" && target.status !== "ready" && target.status !== "blocked") {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Cannot cancel node "${cancelId}" in status "${target.status}"`,
+      );
+    }
+  }
+
+  const survivingExisting = params.existingNodes.filter(
+    (n) => !cancelIds.has(n.nodeId) && n.status !== "cancelled",
+  );
+  const cancelledExisting = params.existingNodes
+    .filter((n) => cancelIds.has(n.nodeId) || n.status === "cancelled")
+    .map((n) => (cancelIds.has(n.nodeId) ? { ...n, status: "cancelled" as const } : n));
+
+  const collidingAdd = params.addNodes.find((n) => existingById.has(n.nodeId.trim()));
+  if (collidingAdd) {
+    throw new OrchestratorError(
+      "ALREADY_EXISTS",
+      `Node "${collidingAdd.nodeId}" already exists in plan ${params.plan.id}`,
+    );
+  }
+
+  const combinedInputs: ExecutionPlanNodeInput[] = [
+    ...survivingExisting.map((n) => ({
+      nodeId: n.nodeId,
+      stage: n.stage,
+      title: n.title,
+      prompt: n.prompt,
+      repoId: n.repoId,
+      dependsOn: n.dependsOn,
+      scopeHints: n.scopeHints,
+      lockUpstreamTests: n.lockUpstreamTests,
+      requestedSlot: n.requestedSlot,
+      ...(n.proofMode !== undefined ? { proofMode: n.proofMode } : {}),
+      ...(n.reproCommandIds !== undefined ? { reproCommandIds: n.reproCommandIds } : {}),
+    })),
+    ...params.addNodes,
+  ];
+
+  const primaryRepo = findPrimaryRepo(params.state, params.projectId);
+  const validation = validateExecutionPlanSpec({
+    projectId: params.projectId,
+    planId: params.plan.id,
+    template: params.plan.template,
+    planVersion: params.plan.planVersion ?? 1,
+    nodes: combinedInputs,
+    repositories: params.state.repositories,
+    verificationSpecs: params.state.verificationSpecs,
+    primaryRepoId: primaryRepo?.id ?? null,
+  });
+  if (!validation.ok) {
+    throw new OrchestratorError("INVALID_STATE", `${validation.code}: ${validation.message}`, {
+      reason: validation.code,
+    });
+  }
+
+  const mergedNodes: ExecutionPlanNode[] = [
+    ...validation.nodes.map((validated) => {
+      const prev = existingById.get(validated.nodeId);
+      return prev ? { ...prev } : validated;
+    }),
+    ...cancelledExisting,
+  ];
+
+  const updatedAllowedRepoIds = Array.from(
+    new Set([...params.plan.permissionEnvelope.allowedRepoIds, ...validation.allowedRepoIds]),
+  );
+  const updatedSpecHashes: Record<string, string> = {
+    ...params.plan.permissionEnvelope.allowedVerificationSpecHashes,
+    ...validation.allowedVerificationSpecHashes,
+  };
+  return { mergedNodes, updatedAllowedRepoIds, updatedSpecHashes };
 }
 
 function emitVerificationInterrupted(
@@ -4043,7 +4288,11 @@ function invalidatePendingVerificationApprovals(
   const interruptedRunIds = new Set<string>();
   for (const dec of findPendingDecisionsByThreadAndKind(state, threadId, "permission")) {
     const linkedRun = state.verificationRuns[dec.sourceRefId];
-    if (linkedRun && linkedRun.status === "awaiting_approval") {
+    if (
+      linkedRun &&
+      !isIntegrationTrainRun(linkedRun) &&
+      linkedRun.status === "awaiting_approval"
+    ) {
       emitInvalidateDecision(ctx, dec, "superseded", reason, events);
       if (!interruptedRunIds.has(linkedRun.id)) {
         interruptedRunIds.add(linkedRun.id);
@@ -4053,10 +4302,81 @@ function invalidatePendingVerificationApprovals(
   }
   for (const runId in state.verificationRuns) {
     const run = state.verificationRuns[runId];
-    if (run && run.threadId === threadId && run.status === "awaiting_approval") {
+    if (
+      run &&
+      run.threadId === threadId &&
+      !isIntegrationTrainRun(run) &&
+      run.status === "awaiting_approval"
+    ) {
       if (!interruptedRunIds.has(run.id)) {
         interruptedRunIds.add(run.id);
         emitVerificationInterrupted(ctx, run, reason, events);
+      }
+    }
+  }
+}
+
+function invalidateAffectedIntegrationTrainsForThread(
+  state: OrchestratorState,
+  ctx: DecisionContext,
+  threadId: string,
+  reason: string,
+  events: DomainEvent[],
+): void {
+  for (const train of Object.values(state.integrationTrains)) {
+    if (train.status !== "queued" && train.status !== "running") {
+      continue;
+    }
+    if (!train.members.some((m) => m.threadId === threadId)) {
+      continue;
+    }
+    const permDec = findPendingDecisionBySourceRef(state, "permission", train.id);
+    if (permDec) {
+      emitInvalidateDecision(ctx, permDec, "superseded", reason, events);
+    }
+    if (train.verificationRunId) {
+      const linkedRun = state.verificationRuns[train.verificationRunId];
+      if (linkedRun && isVerificationRunInflight(linkedRun.status)) {
+        emitVerificationInterrupted(ctx, linkedRun, reason, events);
+      }
+    }
+    events.push({
+      eventId: ctx.nextId(),
+      projectId: train.projectId,
+      repoId: train.repoId,
+      aggregateKind: "verification",
+      aggregateId: train.id,
+      eventType: "IntegrationTrainUpdated",
+      eventVersion: 1,
+      commandId: ctx.commandId,
+      createdAt: ctx.now,
+      payload: {
+        train: {
+          ...train,
+          status: "cancelled",
+          adoptable: false,
+          updatedAt: ctx.now,
+        },
+      },
+    });
+    if (train.planId && train.targetNodeId) {
+      const targetNode = findPlanNode(state, train.planId, train.targetNodeId);
+      if (targetNode && targetNode.status === "verifying" && targetNode.assignedThreadId === null) {
+        events.push({
+          eventId: ctx.nextId(),
+          projectId: train.projectId,
+          repoId: targetNode.repoId,
+          aggregateKind: "plan",
+          aggregateId: train.planId,
+          eventType: "ExecutionPlanNodeUpdated",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: {
+            planId: train.planId,
+            node: { ...targetNode, status: "pending" },
+          },
+        });
       }
     }
   }
@@ -4316,6 +4636,1239 @@ function emitRoutingUpdatesForEngineSwitch(
       }
     }
   }
+}
+
+function emitAdoptedRoutingOutcomes(
+  state: OrchestratorState,
+  ctx: DecisionContext,
+  projectId: string,
+  threadIds: readonly string[],
+  events: DomainEvent[],
+): void {
+  const seenThreadIds = new Set<string>();
+  for (const threadId of threadIds) {
+    if (!threadId || seenThreadIds.has(threadId)) {
+      continue;
+    }
+    seenThreadIds.add(threadId);
+    let latest: RoutingOutcome | null = null;
+    for (const outcome of Object.values(state.routingOutcomes)) {
+      if (outcome.projectId !== projectId || outcome.threadId !== threadId) {
+        continue;
+      }
+      if (!latest || outcome.recordedAt >= latest.recordedAt) {
+        latest = outcome;
+      }
+    }
+    if (!latest || latest.adopted) {
+      continue;
+    }
+    events.push({
+      eventId: ctx.nextId(),
+      projectId,
+      repoId: latest.repoId,
+      aggregateKind: "verification",
+      aggregateId: latest.id,
+      eventType: "RoutingOutcomeRecorded",
+      eventVersion: 1,
+      commandId: ctx.commandId,
+      createdAt: ctx.now,
+      payload: {
+        outcome: {
+          ...latest,
+          adopted: true,
+        },
+      },
+    });
+  }
+}
+
+function resolvePlanVerificationPayloadExtras(
+  state: OrchestratorState,
+  thread: Thread,
+  planNode: ExecutionPlanNode | undefined,
+): {
+  readonly proofMode?: ProofMode;
+  readonly reproCommandIds?: readonly string[];
+  readonly lockUpstreamTests?: boolean;
+  readonly lockedTestPaths?: readonly string[];
+  readonly contractCheckpointRef?: string | null;
+} {
+  if (!planNode || !thread.planId) {
+    return {};
+  }
+  const nodes = state.executionPlanNodes[thread.planId] ?? [];
+  const sameRepoContractParent = nodes.find(
+    (n) =>
+      planNode.dependsOn.includes(n.nodeId) &&
+      n.stage === "contract" &&
+      n.repoId === planNode.repoId,
+  );
+  const contractCheckpointRef = sameRepoContractParent
+    ? ((sameRepoContractParent.verifiedRunId
+        ? state.verificationRuns[sameRepoContractParent.verifiedRunId]?.checkpointRef
+        : null) ??
+      (sameRepoContractParent.assignedThreadId
+        ? state.threads[sameRepoContractParent.assignedThreadId]?.latestCheckpointRef
+        : null) ??
+      null)
+    : null;
+  const effectiveLockedPaths =
+    planNode.lockedTestPaths.length > 0
+      ? planNode.lockedTestPaths
+      : planNode.lockUpstreamTests && sameRepoContractParent
+        ? sameRepoContractParent.lockedTestPaths
+        : [];
+  return {
+    ...(planNode.proofMode !== undefined ? { proofMode: planNode.proofMode } : {}),
+    ...(planNode.reproCommandIds !== undefined
+      ? { reproCommandIds: planNode.reproCommandIds }
+      : {}),
+    ...(planNode.lockUpstreamTests ? { lockUpstreamTests: true } : {}),
+    ...(effectiveLockedPaths.length > 0 ? { lockedTestPaths: effectiveLockedPaths } : {}),
+    ...(contractCheckpointRef !== null ? { contractCheckpointRef } : {}),
+  };
+}
+
+function resolveInheritedProofExtras(
+  planVerificationExtras: ReturnType<typeof resolvePlanVerificationPayloadExtras>,
+  sourceRun: VerificationRun | undefined,
+): {
+  readonly proofMode?: ProofMode;
+  readonly reproCommandIds?: readonly string[];
+} {
+  if (sourceRun?.redGreenProof?.required) {
+    const sourceIds = sourceRun.redGreenProof.reproCommandIds;
+    const planIds =
+      planVerificationExtras.proofMode === "red_green"
+        ? (planVerificationExtras.reproCommandIds ?? [])
+        : [];
+    let mergedReproIds: readonly string[] | undefined;
+    if (sourceIds.length > 0 || planIds.length > 0) {
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const id of [...sourceIds, ...planIds]) {
+        if (!seen.has(id)) {
+          seen.add(id);
+          out.push(id);
+        }
+      }
+      mergedReproIds = out;
+    }
+    return {
+      proofMode: "red_green",
+      ...(mergedReproIds !== undefined ? { reproCommandIds: mergedReproIds } : {}),
+    };
+  }
+  return {
+    ...(planVerificationExtras.proofMode !== undefined
+      ? { proofMode: planVerificationExtras.proofMode }
+      : {}),
+    ...(planVerificationExtras.reproCommandIds !== undefined
+      ? { reproCommandIds: planVerificationExtras.reproCommandIds }
+      : {}),
+  };
+}
+
+function mergeExtraAllowedCommands(
+  existing: readonly ExtraAllowedCommandRule[],
+  extra: readonly ExtraAllowedCommandRule[] | undefined,
+): readonly ExtraAllowedCommandRule[] {
+  if (!extra || extra.length === 0) {
+    return existing;
+  }
+  const seen = new Set<string>(existing.map((r) => JSON.stringify([r.executable, r.argsPrefix])));
+  const merged = [...existing];
+  for (const rule of extra) {
+    const exe = rule.executable.trim();
+    if (exe.length === 0) {
+      continue;
+    }
+    const normalized: ExtraAllowedCommandRule = {
+      executable: exe,
+      argsPrefix: rule.argsPrefix.map((a) => String(a)),
+    };
+    const key = JSON.stringify([normalized.executable, normalized.argsPrefix]);
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(normalized);
+    }
+  }
+  return merged;
+}
+
+function buildCrossRepoBarrierPreambleText(
+  state: OrchestratorState,
+  parentNode: ExecutionPlanNode,
+): string {
+  const parentRun = parentNode.verifiedRunId
+    ? state.verificationRuns[parentNode.verifiedRunId]
+    : undefined;
+  const parentThread = parentNode.assignedThreadId
+    ? state.threads[parentNode.assignedThreadId]
+    : undefined;
+  const checkpointRef = parentRun?.checkpointRef ?? parentThread?.latestCheckpointRef ?? null;
+  const summary =
+    parentThread?.finishSummary?.trim() ?? parentThread?.latestCheckpointSummary?.trim() ?? null;
+  const lines: string[] = [
+    "[Cross-Repo Contract Barrier]",
+    `- Upstream Contract Node: ${parentNode.nodeId} (${parentNode.title})`,
+    `- Upstream Repository: ${parentNode.repoId}`,
+  ];
+  if (parentNode.verifiedRunId) {
+    lines.push(`- Upstream Verified Run: ${parentNode.verifiedRunId}`);
+  }
+  if (checkpointRef) {
+    lines.push(`- Upstream Contract Checkpoint: ${checkpointRef}`);
+  }
+  if (summary) {
+    lines.push(`- Upstream Contract Summary: ${summary}`);
+  }
+  if (parentNode.lockedTestPaths.length > 0) {
+    lines.push(`- Upstream Contract Test Paths: ${parentNode.lockedTestPaths.join(", ")}`);
+  }
+  return lines.join("\n");
+}
+
+function collectUpstreamAuthorFamiliesForNode(
+  state: OrchestratorState,
+  planId: string,
+  node: ExecutionPlanNode,
+  train?: IntegrationTrain,
+): ModelFamily[] {
+  const nodes = state.executionPlanNodes[planId] ?? [];
+  const nodeById = new Map(nodes.map((n) => [n.nodeId, n]));
+  const families = new Set<ModelFamily>();
+  const threadIds = new Set<string>();
+  for (const depId of node.dependsOn) {
+    const dep = nodeById.get(depId);
+    if (dep?.assignedThreadId) {
+      threadIds.add(dep.assignedThreadId);
+    }
+  }
+  if (train) {
+    for (const member of train.members) {
+      threadIds.add(member.threadId);
+    }
+  }
+  for (const tid of threadIds) {
+    const t = state.threads[tid];
+    if (t) {
+      for (const f of collectThreadFamilyHistory(t)) {
+        families.add(f);
+      }
+    }
+  }
+  return Array.from(families);
+}
+
+function interruptSupersededPlanAuditTurn(
+  state: OrchestratorState,
+  ctx: DecisionContext,
+  projectId: string,
+  auditThreadId: string | null,
+  events: DomainEvent[],
+): void {
+  if (!auditThreadId) {
+    return;
+  }
+  const activeTurn = findActiveTurnForThread(state, auditThreadId);
+  if (!activeTurn) {
+    return;
+  }
+  const pendingPermIds = getStateIndex(state).pendingPermissionsByTurn.get(activeTurn.id);
+  if (pendingPermIds) {
+    for (const permId of orderedCandidateIds(state.permissions, pendingPermIds)) {
+      const perm = state.permissions[permId];
+      if (perm && perm.turnId === activeTurn.id && perm.status === "pending") {
+        events.push({
+          eventId: ctx.nextId(),
+          projectId,
+          repoId: null,
+          aggregateKind: "turn",
+          aggregateId: activeTurn.id,
+          eventType: "PermissionCancelled",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: {
+            permissionId: perm.id,
+            threadId: perm.threadId,
+            turnId: perm.turnId,
+            resolvedAt: ctx.now,
+          },
+        });
+        const pendingPermDec = findPendingDecisionBySourceRef(state, "permission", perm.id);
+        if (pendingPermDec) {
+          emitInvalidateDecision(ctx, pendingPermDec, "expired", "permission_cancelled", events);
+        }
+      }
+    }
+  }
+  events.push(
+    {
+      eventId: ctx.nextId(),
+      projectId,
+      repoId: null,
+      aggregateKind: "turn",
+      aggregateId: activeTurn.id,
+      eventType: "TurnInterrupted",
+      eventVersion: 1,
+      commandId: ctx.commandId,
+      createdAt: ctx.now,
+      payload: {
+        turnId: activeTurn.id,
+        threadId: auditThreadId,
+        reason: "superseded_by_reverification",
+        endedAt: ctx.now,
+        clearPendingHandover: true,
+      },
+    },
+    makeThreadStatusEvent(ctx, projectId, auditThreadId, "idle"),
+  );
+}
+
+function spawnPlanNodeWorker(
+  workingState: OrchestratorState,
+  ctx: DecisionContext,
+  projectId: string,
+  plan: ExecutionPlan,
+  node: ExecutionPlanNode,
+  events: DomainEvent[],
+  outboxEffects: OutboxEffect[],
+  options: {
+    readonly fromCommitOverride?: string | null;
+    readonly train?: IntegrationTrain;
+  } = {},
+): OrchestratorState {
+  const project = workingState.projects[projectId];
+  const repo = workingState.repositories[node.repoId];
+  if (!project || !repo) {
+    return workingState;
+  }
+  const nodes = workingState.executionPlanNodes[plan.id] ?? [];
+  const nodeById = new Map(nodes.map((n) => [n.nodeId, n]));
+
+  let role: WorkerIntentRole;
+  let workClass: WorkerWorkClass = "standard";
+  let workClassReason: string | null = null;
+  let reviewOfThreadId: string | null = null;
+  let authorFamilies: ModelFamily[] = [];
+
+  if (node.stage === "audit") {
+    role = "review";
+    authorFamilies = collectUpstreamAuthorFamiliesForNode(
+      workingState,
+      plan.id,
+      node,
+      options.train,
+    );
+    const firstParent =
+      node.dependsOn.length > 0 ? nodeById.get(node.dependsOn[0] as string) : undefined;
+    reviewOfThreadId = firstParent?.assignedThreadId ?? options.train?.members[0]?.threadId ?? null;
+  } else if (node.requestedSlot === "explore") {
+    role = "explore";
+  } else {
+    role = "implement";
+    if (node.requestedSlot === "visual") {
+      workClass = "visual";
+      workClassReason = "plan_requested_slot";
+    } else if (node.requestedSlot === "implement_hard") {
+      workClass = "high_repair_cost";
+      workClassReason = "plan_requested_slot";
+    }
+  }
+
+  const routeResult = resolveWorkerRoute({
+    role,
+    workClass,
+    workClassReason,
+    ...(node.scopeHints.length > 0 ? { targetPaths: node.scopeHints } : {}),
+    reviewOfThreadId,
+    authorFamilies,
+    preset: project.routingPreset ?? "balanced",
+    defaultWorkerEngine: project.defaultWorkerEngine,
+    requireIndependentReview: project.requireIndependentReview ?? true,
+    ...(project.slotProfileOverrides ? { slotProfileOverrides: project.slotProfileOverrides } : {}),
+    engineCircuits: workingState.engineCircuits,
+    nowMs: ctx.now,
+  });
+
+  if (!routeResult.ok) {
+    const blockedNode: ExecutionPlanNode = { ...node, status: "blocked" };
+    const haltDecision: Decision = {
+      id: ctx.nextId(),
+      projectId,
+      threadId: null,
+      kind: "repair_exhausted",
+      status: "pending",
+      trustLevel: "trusted",
+      sourceRefId: `${plan.id}:${node.nodeId}`,
+      riskLevel: "high",
+      reason: routeResult.code,
+      question: `Unable to route plan node "${node.title}" (${routeResult.code}).`,
+      options: [
+        {
+          id: "dismiss",
+          label: "Dismiss",
+          consequenceSummary: "Leave plan node blocked",
+          riskLevel: "low",
+          action: "dismiss",
+        },
+      ],
+      recommendedOptionId: null,
+      evidence: { summary: routeResult.message },
+      blockingScope: buildBlockingScope(workingState, projectId, [], [node.nodeId]),
+      defaultOnIdle: "hold_blocked_continue_others",
+      chosenOptionId: null,
+      responseNote: null,
+      createdAt: ctx.now,
+      resolvedAt: null,
+    };
+    const nodeEvents: DomainEvent[] = [
+      {
+        eventId: ctx.nextId(),
+        projectId,
+        repoId: node.repoId,
+        aggregateKind: "plan",
+        aggregateId: plan.id,
+        eventType: "ExecutionPlanNodeUpdated",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { planId: plan.id, node: blockedNode, planStatus: "blocked" },
+      },
+    ];
+    emitUpsertDecisionEvent(ctx, haltDecision, nodeEvents);
+    events.push(...nodeEvents);
+    return applyEventsToState(workingState, nodeEvents);
+  }
+
+  const { routing, readOnly } = routeResult;
+  const detached = node.stage === "audit";
+
+  let fromCommit: string | undefined;
+  if (options.fromCommitOverride !== undefined && options.fromCommitOverride !== null) {
+    fromCommit = options.fromCommitOverride;
+  } else if (node.stage === "audit") {
+    const parentNode =
+      node.dependsOn.length > 0 ? nodeById.get(node.dependsOn[0] as string) : undefined;
+    const parentRun = parentNode?.verifiedRunId
+      ? workingState.verificationRuns[parentNode.verifiedRunId]
+      : undefined;
+    const parentThread = parentNode?.assignedThreadId
+      ? workingState.threads[parentNode.assignedThreadId]
+      : undefined;
+    fromCommit =
+      parentRun?.verifiedCommitSha ??
+      parentRun?.checkpointRef ??
+      parentThread?.latestCheckpointRef ??
+      undefined;
+  } else if (node.stage === "implement" && node.dependsOn.length > 0) {
+    const parentNode = nodeById.get(node.dependsOn[0] as string);
+    if (parentNode && parentNode.repoId === node.repoId) {
+      const parentRun = parentNode.verifiedRunId
+        ? workingState.verificationRuns[parentNode.verifiedRunId]
+        : undefined;
+      const parentThread = parentNode.assignedThreadId
+        ? workingState.threads[parentNode.assignedThreadId]
+        : undefined;
+      if (parentNode.stage === "contract") {
+        fromCommit = parentRun?.checkpointRef ?? parentThread?.latestCheckpointRef ?? undefined;
+      } else {
+        fromCommit =
+          parentRun?.verifiedCommitSha ??
+          parentRun?.checkpointRef ??
+          parentThread?.latestCheckpointRef ??
+          undefined;
+      }
+    }
+  }
+
+  let lockedTestPaths = [...node.lockedTestPaths];
+  if (node.lockUpstreamTests && lockedTestPaths.length === 0) {
+    const pathSet = new Set<string>();
+    for (const depId of node.dependsOn) {
+      const parentNode = nodeById.get(depId);
+      if (
+        parentNode &&
+        parentNode.repoId === node.repoId &&
+        parentNode.lockedTestPaths.length > 0
+      ) {
+        for (const p of parentNode.lockedTestPaths) {
+          pathSet.add(p);
+        }
+      }
+    }
+    lockedTestPaths = Array.from(pathSet);
+  }
+
+  const promptParts: string[] = [];
+  if (node.stage === "audit") {
+    if (options.train) {
+      promptParts.push(
+        [
+          "[Integration Train Audit]",
+          `- Integration Train ID: ${options.train.id}`,
+          `- Target Thread ID: ${options.train.members[0]?.threadId ?? ""}`,
+          `- Target Tree Hash: ${options.train.combinedTreeHash ?? ""}`,
+          `- Verified Commit SHA: ${options.train.verifiedCommitSha ?? ""}`,
+          `- Member Threads: ${options.train.members.map((m) => m.threadId).join(", ")}`,
+          "- Call submit_review({ targetThreadId, targetTreeHash, verdict, summary, findingsJson? }) before calling finish.",
+        ].join("\n"),
+      );
+    } else {
+      const parentNode =
+        node.dependsOn.length > 0 ? nodeById.get(node.dependsOn[0] as string) : undefined;
+      const parentRun = parentNode?.verifiedRunId
+        ? workingState.verificationRuns[parentNode.verifiedRunId]
+        : undefined;
+      promptParts.push(
+        [
+          "[Audit Target]",
+          `- Target Thread ID: ${parentNode?.assignedThreadId ?? ""}`,
+          `- Target Tree Hash: ${parentRun?.mergedTreeHash ?? parentRun?.headTreeHash ?? ""}`,
+          `- Verified Commit SHA: ${parentRun?.verifiedCommitSha ?? ""}`,
+          `- Verification Run ID: ${parentRun?.id ?? ""}`,
+          "- Call submit_review({ targetThreadId, targetTreeHash, verdict, summary, findingsJson? }) before calling finish.",
+        ].join("\n"),
+      );
+    }
+  } else if (node.stage === "implement") {
+    for (const depId of node.dependsOn) {
+      const parentNode = nodeById.get(depId);
+      if (parentNode && parentNode.repoId !== node.repoId && parentNode.stage === "contract") {
+        promptParts.push(buildCrossRepoBarrierPreambleText(workingState, parentNode));
+      }
+    }
+    if (lockedTestPaths.length > 0) {
+      promptParts.push(
+        `[Locked Upstream Tests — DO NOT MODIFY OR DELETE]: ${lockedTestPaths.join(", ")}`,
+      );
+    }
+  }
+  promptParts.push(node.prompt);
+  const promptText = promptParts.join("\n\n");
+
+  const workerThreadId = ctx.nextId();
+  const taskId = ctx.nextId();
+  const turnId = ctx.nextId();
+  const msgId = ctx.nextId();
+
+  const workerThread: Thread = {
+    id: workerThreadId,
+    repoId: repo.id,
+    projectId,
+    role: "worker",
+    origin: "spawned",
+    arenaGroupId: null,
+    parentThreadId: plan.coordinatorThreadId,
+    forkFromSeq: null,
+    title: node.title,
+    preferredEngine: routing.engine,
+    preferredModel: routing.model,
+    preferredEffort: routing.effort,
+    status: "running",
+    requiresWorktree: true,
+    ...(readOnly ? { readOnly: true } : {}),
+    ...(detached ? { requiresDetachedWorktree: true } : {}),
+    routing,
+    remindAt: null,
+    finishSummary: null,
+    finishNextSteps: null,
+    latestCheckpointSummary: null,
+    latestCheckpointRef: null,
+    conflictThreadIds: [],
+    repairAttemptsSinceUser: 0,
+    pendingVerificationTurnId: null,
+    planId: plan.id,
+    planNodeId: node.nodeId,
+    revision: 0,
+    createdAt: ctx.now,
+    updatedAt: ctx.now,
+  };
+
+  const task: TaskItem = {
+    id: taskId,
+    projectId,
+    title: node.title,
+    assignedThreadId: workerThreadId,
+    arenaGroupId: null,
+    status: "in_progress",
+    createdAt: ctx.now,
+    updatedAt: ctx.now,
+  };
+
+  const turn: Turn = {
+    id: turnId,
+    threadId: workerThreadId,
+    engineSessionId: null,
+    triggerKind: "user",
+    trustLevel: "trusted",
+    status: "requested",
+    ordinal: 0,
+    preambleBlobSha256: null,
+    startCheckpointRef: null,
+    endCheckpointRef: null,
+    errorKind: null,
+    errorDetail: null,
+    startedAt: ctx.now,
+    endedAt: null,
+  };
+
+  const userMessage: MessageItem = {
+    kind: "message",
+    id: msgId,
+    threadId: workerThreadId,
+    turnId,
+    role: "user",
+    status: "complete",
+    text: promptText,
+    ordinal: 0,
+    createdAt: ctx.now,
+  };
+
+  const updatedNode: ExecutionPlanNode = {
+    ...node,
+    assignedThreadId: workerThreadId,
+    lockedTestPaths,
+    status: "running",
+    ...(node.stage === "audit" ? { verifiedRunId: null } : {}),
+  };
+
+  const spawnedEvents: DomainEvent[] = [
+    {
+      eventId: ctx.nextId(),
+      projectId,
+      repoId: repo.id,
+      aggregateKind: "thread",
+      aggregateId: workerThreadId,
+      eventType: "ThreadCreated",
+      eventVersion: 2,
+      commandId: ctx.commandId,
+      createdAt: ctx.now,
+      payload: { thread: workerThread },
+    },
+    {
+      eventId: ctx.nextId(),
+      projectId,
+      repoId: null,
+      aggregateKind: "task",
+      aggregateId: taskId,
+      eventType: "TaskUpserted",
+      eventVersion: 1,
+      commandId: ctx.commandId,
+      createdAt: ctx.now,
+      payload: { task },
+    },
+    {
+      eventId: ctx.nextId(),
+      projectId,
+      repoId: null,
+      aggregateKind: "thread",
+      aggregateId: workerThreadId,
+      eventType: "WorkerRouted",
+      eventVersion: 1,
+      commandId: ctx.commandId,
+      createdAt: ctx.now,
+      payload: { threadId: workerThreadId, routing },
+    },
+    {
+      eventId: ctx.nextId(),
+      projectId,
+      repoId: repo.id,
+      aggregateKind: "plan",
+      aggregateId: plan.id,
+      eventType: "ExecutionPlanNodeUpdated",
+      eventVersion: 1,
+      commandId: ctx.commandId,
+      createdAt: ctx.now,
+      payload: {
+        planId: plan.id,
+        node: updatedNode,
+        ...(plan.status === "completed" ? { planStatus: "running" as const } : {}),
+      },
+    },
+    {
+      eventId: ctx.nextId(),
+      projectId,
+      repoId: null,
+      aggregateKind: "turn",
+      aggregateId: turnId,
+      eventType: "TurnRequested",
+      eventVersion: 1,
+      commandId: ctx.commandId,
+      createdAt: ctx.now,
+      payload: { turn, userMessage },
+    },
+    {
+      eventId: ctx.nextId(),
+      projectId,
+      repoId: null,
+      aggregateKind: "turn",
+      aggregateId: turnId,
+      eventType: "MessageStarted",
+      eventVersion: 1,
+      commandId: ctx.commandId,
+      createdAt: ctx.now,
+      payload: { item: userMessage, ordinal: 0 },
+    },
+  ];
+
+  outboxEffects.push(
+    {
+      id: ctx.nextId(),
+      projectId,
+      effectType: "CREATE_WORKTREE",
+      idempotencyClass: "idempotent",
+      payload: {
+        threadId: workerThreadId,
+        repoId: repo.id,
+        baseBranch: repo.defaultBaseBranch,
+        ...(detached ? { detached: true } : {}),
+        ...(fromCommit ? { fromCommit } : {}),
+        ...(project.worktreeSetupScript !== null
+          ? { setupScript: project.worktreeSetupScript }
+          : {}),
+      },
+    },
+    {
+      id: ctx.nextId(),
+      projectId,
+      effectType: "START_TURN",
+      idempotencyClass: "at-most-once",
+      payload: {
+        threadId: workerThreadId,
+        turnId,
+        userMessageId: msgId,
+        text: promptText,
+      },
+    },
+  );
+
+  events.push(...spawnedEvents);
+  return applyEventsToState(workingState, spawnedEvents);
+}
+
+function queueIntegrationTrainForPlanAuditNode(
+  workingState: OrchestratorState,
+  ctx: DecisionContext,
+  projectId: string,
+  plan: ExecutionPlan,
+  auditNode: ExecutionPlanNode,
+  events: DomainEvent[],
+  outboxEffects: OutboxEffect[],
+): OrchestratorState {
+  const nodes = workingState.executionPlanNodes[plan.id] ?? [];
+  const nodeById = new Map(nodes.map((n) => [n.nodeId, n]));
+  const members: IntegrationTrainMember[] = [];
+  for (const depId of auditNode.dependsOn) {
+    const dep = nodeById.get(depId);
+    if (dep?.status !== "verified" || !dep.assignedThreadId) {
+      return workingState;
+    }
+    const depThread = workingState.threads[dep.assignedThreadId];
+    const depRun = dep.verifiedRunId ? workingState.verificationRuns[dep.verifiedRunId] : undefined;
+    const checkpointRef = depRun?.checkpointRef ?? depThread?.latestCheckpointRef ?? null;
+    if (!checkpointRef) {
+      return workingState;
+    }
+    members.push({
+      threadId: dep.assignedThreadId,
+      checkpointRef,
+      headTreeHash: depRun?.headTreeHash ?? null,
+      verificationRunId: dep.verifiedRunId,
+      nodeId: dep.nodeId,
+      baseSha: depRun?.baseSha ?? null,
+    });
+  }
+
+  // Avoid duplicate in-flight or already-matching passed train for the same member runs
+  const memberSignature = members
+    .map((m) => `${m.threadId}:${m.verificationRunId ?? m.checkpointRef}`)
+    .join("|");
+  for (const train of Object.values(workingState.integrationTrains)) {
+    if (
+      train.projectId === projectId &&
+      train.planId === plan.id &&
+      train.targetNodeId === auditNode.nodeId &&
+      (train.status === "queued" || train.status === "running" || train.status === "passed")
+    ) {
+      const sig = train.members
+        .map((m) => `${m.threadId}:${m.verificationRunId ?? m.checkpointRef}`)
+        .join("|");
+      if (sig === memberSignature) {
+        return workingState;
+      }
+    }
+  }
+
+  const repo = workingState.repositories[auditNode.repoId];
+  const spec = getRepoVerificationSpec(workingState, auditNode.repoId);
+  const trainId = ctx.nextId();
+  const train: IntegrationTrain = {
+    id: trainId,
+    projectId,
+    repoId: auditNode.repoId,
+    planId: plan.id,
+    targetNodeId: auditNode.nodeId,
+    members,
+    baseRef: repo ? `refs/heads/${repo.defaultBaseBranch}` : null,
+    baseSha: members[0]?.baseSha ?? workingState.repoBaseShaByRepoId[auditNode.repoId] ?? null,
+    combinedTreeHash: null,
+    verifiedCommitSha: null,
+    verificationRunId: null,
+    specHash: spec?.specHash ?? "",
+    adoptable: false,
+    conflictingThreadId: null,
+    conflictingFiles: [],
+    prUrl: null,
+    adoptedCommit: null,
+    status: "queued",
+    createdAt: ctx.now,
+    updatedAt: ctx.now,
+  };
+
+  const trainEvents: DomainEvent[] = [
+    {
+      eventId: ctx.nextId(),
+      projectId,
+      repoId: auditNode.repoId,
+      aggregateKind: "verification",
+      aggregateId: trainId,
+      eventType: "IntegrationTrainUpdated",
+      eventVersion: 1,
+      commandId: ctx.commandId,
+      createdAt: ctx.now,
+      payload: { train },
+    },
+    {
+      eventId: ctx.nextId(),
+      projectId,
+      repoId: auditNode.repoId,
+      aggregateKind: "plan",
+      aggregateId: plan.id,
+      eventType: "ExecutionPlanNodeUpdated",
+      eventVersion: 1,
+      commandId: ctx.commandId,
+      createdAt: ctx.now,
+      payload: {
+        planId: plan.id,
+        node: {
+          ...auditNode,
+          status: "verifying",
+          assignedThreadId: null,
+          verifiedRunId: null,
+        },
+        ...(plan.status === "completed" ||
+        (plan.status === "blocked" &&
+          !(workingState.executionPlanNodes[plan.id] ?? []).some(
+            (n) => n.nodeId !== auditNode.nodeId && n.status === "blocked",
+          ))
+          ? { planStatus: "running" as const }
+          : {}),
+      },
+    },
+  ];
+
+  outboxEffects.push({
+    id: ctx.nextId(),
+    projectId,
+    effectType: "RUN_INTEGRATION_TRAIN",
+    idempotencyClass: "at-most-once",
+    payload: {
+      trainId,
+      repoId: auditNode.repoId,
+      threadIds: members.map((m) => m.threadId),
+      planId: plan.id,
+      targetNodeId: auditNode.nodeId,
+    },
+  });
+
+  events.push(...trainEvents);
+  return applyEventsToState(workingState, trainEvents);
+}
+
+function launchReadyPlanNodes(
+  initialState: OrchestratorState,
+  ctx: DecisionContext,
+  projectId: string,
+  planId: string,
+  events: DomainEvent[],
+  outboxEffects: OutboxEffect[],
+): OrchestratorState {
+  let workingState = initialState;
+  const plan = workingState.executionPlans[planId];
+  if (
+    !plan ||
+    plan.projectId !== projectId ||
+    plan.status === "cancelled" ||
+    plan.status === "completed" ||
+    plan.status === "awaiting_approval" ||
+    plan.status === "blocked"
+  ) {
+    return workingState;
+  }
+
+  const nodes = workingState.executionPlanNodes[planId] ?? [];
+  const nodeById = new Map(nodes.map((n) => [n.nodeId, n]));
+  const project = workingState.projects[projectId];
+  for (const node of nodes) {
+    const isPendingFanInAuditCatchup =
+      node.stage === "audit" &&
+      node.dependsOn.length > 1 &&
+      node.status === "verifying" &&
+      node.assignedThreadId === null;
+    if (node.status !== "pending" && node.status !== "ready" && !isPendingFanInAuditCatchup) {
+      continue;
+    }
+    const depsReady = node.dependsOn.every((depId) => {
+      const parent = nodeById.get(depId);
+      if (parent?.status !== "verified") {
+        return false;
+      }
+      if (
+        parent.assignedThreadId &&
+        hasInflightVerificationForThread(workingState, parent.assignedThreadId)
+      ) {
+        return false;
+      }
+      return true;
+    });
+    if (!depsReady) {
+      continue;
+    }
+    if (node.stage === "audit" && node.dependsOn.length > 1) {
+      if (isPendingFanInAuditCatchup) {
+        const trainsForNode = Object.values(workingState.integrationTrains).filter(
+          (t) =>
+            t.projectId === projectId && t.planId === plan.id && t.targetNodeId === node.nodeId,
+        );
+        const hasActiveTrain = trainsForNode.some(
+          (t) => t.status === "queued" || t.status === "running",
+        );
+        if (hasActiveTrain) {
+          continue;
+        }
+        const passedTrain = trainsForNode
+          .filter((t) => t.status === "passed" && t.adoptable)
+          .sort((a, b) => b.updatedAt - a.updatedAt)
+          .find((train) =>
+            node.dependsOn.every((depId) => {
+              const parent = nodeById.get(depId);
+              if (!parent?.assignedThreadId) return false;
+              const parentRun = parent.verifiedRunId
+                ? workingState.verificationRuns[parent.verifiedRunId]
+                : undefined;
+              const expectedCp =
+                parentRun?.checkpointRef ??
+                workingState.threads[parent.assignedThreadId]?.latestCheckpointRef;
+              return (
+                expectedCp !== null &&
+                expectedCp !== undefined &&
+                train.members.some(
+                  (m) => m.threadId === parent.assignedThreadId && m.checkpointRef === expectedCp,
+                )
+              );
+            }),
+          );
+        if (passedTrain) {
+          if (
+            project &&
+            countRunningWorkers(workingState, projectId) >= project.maxConcurrentWorkers
+          ) {
+            continue;
+          }
+          workingState = spawnPlanNodeWorker(
+            workingState,
+            ctx,
+            projectId,
+            plan,
+            node,
+            events,
+            outboxEffects,
+            {
+              fromCommitOverride: passedTrain.verifiedCommitSha,
+              train: passedTrain,
+            },
+          );
+        }
+        continue;
+      }
+      workingState = queueIntegrationTrainForPlanAuditNode(
+        workingState,
+        ctx,
+        projectId,
+        plan,
+        node,
+        events,
+        outboxEffects,
+      );
+    } else {
+      if (project && countRunningWorkers(workingState, projectId) >= project.maxConcurrentWorkers) {
+        if (node.status === "pending") {
+          const readyEv: DomainEvent = {
+            eventId: ctx.nextId(),
+            projectId,
+            repoId: node.repoId,
+            aggregateKind: "plan",
+            aggregateId: plan.id,
+            eventType: "ExecutionPlanNodeUpdated",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: {
+              planId: plan.id,
+              node: { ...node, status: "ready" },
+            },
+          };
+          events.push(readyEv);
+          workingState = applyEventsToState(workingState, [readyEv]);
+        }
+        continue;
+      }
+      workingState = spawnPlanNodeWorker(
+        workingState,
+        ctx,
+        projectId,
+        plan,
+        node,
+        events,
+        outboxEffects,
+      );
+    }
+  }
+  return workingState;
+}
+
+function launchReadyPlansForProject(
+  initialState: OrchestratorState,
+  ctx: DecisionContext,
+  projectId: string | null | undefined,
+  events: DomainEvent[],
+  outboxEffects: OutboxEffect[],
+): OrchestratorState {
+  if (!projectId) {
+    return initialState;
+  }
+  let workingState = initialState;
+  const project = workingState.projects[projectId];
+  if (!project || countRunningWorkers(workingState, projectId) >= project.maxConcurrentWorkers) {
+    return workingState;
+  }
+  const activePlans = Object.values(workingState.executionPlans)
+    .filter((p) => p.projectId === projectId && p.status === "running")
+    .sort((a, b) => a.createdAt - b.createdAt);
+  for (const plan of activePlans) {
+    if (countRunningWorkers(workingState, projectId) >= project.maxConcurrentWorkers) {
+      break;
+    }
+    workingState = launchReadyPlanNodes(
+      workingState,
+      ctx,
+      projectId,
+      plan.id,
+      events,
+      outboxEffects,
+    );
+  }
+  return workingState;
+}
+
+function collectCarriedOverCrossRepoAdoptedCommits(
+  state: OrchestratorState,
+  planId: string,
+  nodes: readonly ExecutionPlanNode[],
+): Readonly<Record<string, string>> {
+  const activeImplementRepos = new Set(
+    nodes.filter((n) => n.status !== "cancelled" && n.stage === "implement").map((n) => n.repoId),
+  );
+  const priorDecisions = Object.values(state.decisions)
+    .filter(
+      (d) =>
+        d.kind === "adopt" &&
+        d.sourceRefId === planId &&
+        d.reason === "cross_repo_plan_verified" &&
+        d.evidence?.adoptedCommitsByRepoId &&
+        Object.keys(d.evidence.adoptedCommitsByRepoId).length > 0,
+    )
+    .sort((a, b) => b.createdAt - a.createdAt);
+  const latestMap = priorDecisions[0]?.evidence?.adoptedCommitsByRepoId;
+  if (!latestMap) {
+    return {};
+  }
+
+  const carried: Record<string, string> = {};
+  for (const [repoId, commitSha] of Object.entries(latestMap)) {
+    if (!activeImplementRepos.has(repoId) || !commitSha) {
+      continue;
+    }
+    const repoTrains = Object.values(state.integrationTrains)
+      .filter((t) => t.planId === planId && t.repoId === repoId)
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    const hasPendingPassedTrain = repoTrains.some((t) => t.status === "passed" && t.adoptable);
+    if (hasPendingPassedTrain) {
+      continue;
+    }
+    const hasMatchingAdoptedTrain = repoTrains.some(
+      (t) => t.status === "adopted" && t.adoptedCommit === commitSha,
+    );
+    if (hasMatchingAdoptedTrain) {
+      carried[repoId] = commitSha;
+      continue;
+    }
+    const repoImplNodes = nodes.filter(
+      (n) => n.status !== "cancelled" && n.stage === "implement" && n.repoId === repoId,
+    );
+    if (
+      repoImplNodes.length === 1 &&
+      repoImplNodes[0]?.assignedThreadId &&
+      state.threads[repoImplNodes[0].assignedThreadId]?.status === "completed"
+    ) {
+      carried[repoId] = commitSha;
+    }
+  }
+  return carried;
+}
+
+function findLatestPassedVerificationRunForThread(
+  state: OrchestratorState,
+  thread: Thread,
+  preferredRunId?: string | null,
+  requireAdoptable = true,
+): VerificationRun | undefined {
+  let candidate: VerificationRun | undefined = preferredRunId
+    ? state.verificationRuns[preferredRunId]
+    : undefined;
+  if (!candidate || candidate.threadId !== thread.id || isIntegrationTrainRun(candidate)) {
+    candidate = undefined;
+    for (const runId in state.verificationRuns) {
+      const r = state.verificationRuns[runId];
+      if (!r || r.threadId !== thread.id || isIntegrationTrainRun(r)) {
+        continue;
+      }
+      if (thread.latestCheckpointRef && r.checkpointRef !== thread.latestCheckpointRef) {
+        continue;
+      }
+      if (!candidate || r.startedAt >= candidate.startedAt) {
+        candidate = r;
+      }
+    }
+  }
+  if (candidate?.status !== "passed") {
+    return undefined;
+  }
+  if (requireAdoptable && !candidate.adoptable) {
+    return undefined;
+  }
+  if (thread.latestCheckpointRef && candidate.checkpointRef !== thread.latestCheckpointRef) {
+    return undefined;
+  }
+  const currentRepoSpec = getRepoVerificationSpec(state, candidate.repoId);
+  if (currentRepoSpec && currentRepoSpec.specHash !== candidate.specHash) {
+    return undefined;
+  }
+  return candidate;
+}
+
+function maybeCompletePlanAndEmitCrossRepoAdopt(
+  initialState: OrchestratorState,
+  ctx: DecisionContext,
+  projectId: string,
+  planId: string,
+  events: DomainEvent[],
+  latestReviewVerdict?: ReviewVerdict,
+): OrchestratorState {
+  let workingState = initialState;
+  const plan = workingState.executionPlans[planId];
+  const nodes = workingState.executionPlanNodes[planId] ?? [];
+  if (
+    !plan ||
+    plan.projectId !== projectId ||
+    plan.status === "cancelled" ||
+    !areAllActivePlanNodesVerified(nodes)
+  ) {
+    return workingState;
+  }
+
+  // Do not finalize while any plan thread still has an inflight verification (e.g. base reverify)
+  for (const node of nodes) {
+    if (
+      node.status !== "cancelled" &&
+      node.assignedThreadId &&
+      hasInflightVerificationForThread(workingState, node.assignedThreadId)
+    ) {
+      return workingState;
+    }
+  }
+
+  const followUpEvents: DomainEvent[] = [];
+  if (plan.status !== "completed") {
+    const firstActive = nodes.find((n) => n.status !== "cancelled");
+    if (firstActive) {
+      followUpEvents.push({
+        eventId: ctx.nextId(),
+        projectId,
+        repoId: firstActive.repoId,
+        aggregateKind: "plan",
+        aggregateId: plan.id,
+        eventType: "ExecutionPlanNodeUpdated",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          planId: plan.id,
+          node: firstActive,
+          planStatus: "completed",
+        },
+      });
+    }
+  }
+
+  if (plan.planVersion === 2 && isMultiRepoExecutionPlan(nodes)) {
+    const existingAdopt = findPendingDecisionBySourceRef(workingState, "adopt", plan.id);
+    if (existingAdopt) {
+      emitInvalidateDecision(
+        ctx,
+        existingAdopt,
+        "superseded",
+        "cross_repo_plan_reverified",
+        followUpEvents,
+      );
+    }
+    let trustLevel: TrustLevel = "trusted";
+    for (const node of nodes) {
+      if (
+        node.assignedThreadId &&
+        resolveThreadTrustLevel(workingState, node.assignedThreadId) === "untrusted"
+      ) {
+        trustLevel = "untrusted";
+        break;
+      }
+    }
+    const carriedCommits = collectCarriedOverCrossRepoAdoptedCommits(workingState, plan.id, nodes);
+    emitUpsertDecisionEvent(
+      ctx,
+      buildCrossRepoAdoptDecision({
+        state: workingState,
+        ctx,
+        plan,
+        nodes,
+        trustLevel,
+        ...(latestReviewVerdict ? { reviewVerdict: latestReviewVerdict } : {}),
+        ...(Object.keys(carriedCommits).length > 0
+          ? { adoptedCommitsByRepoId: carriedCommits }
+          : {}),
+      }),
+      followUpEvents,
+    );
+  }
+
+  if (followUpEvents.length > 0) {
+    events.push(...followUpEvents);
+    workingState = applyEventsToState(workingState, followUpEvents);
+  }
+  return workingState;
 }
 
 function finalizeDecision(
@@ -5248,7 +6801,10 @@ export function decide(
         threadId: command.threadId,
         engineSessionId: null,
         triggerKind,
-        trustLevel: command.trustLevel ?? "trusted",
+        trustLevel:
+          command.trustLevel === "untrusted"
+            ? "untrusted"
+            : resolveThreadTrustLevel(state, command.threadId),
         status: "requested",
         ordinal: getNextTurnOrdinal(state, command.threadId),
         preambleBlobSha256: null,
@@ -5299,6 +6855,13 @@ export function decide(
         makeThreadStatusEvent(ctx, command.projectId, command.threadId, "running"),
       );
       invalidatePendingVerificationApprovals(
+        state,
+        ctx,
+        command.threadId,
+        "new_turn_started",
+        events,
+      );
+      invalidateAffectedIntegrationTrainsForThread(
         state,
         ctx,
         command.threadId,
@@ -5899,18 +7462,23 @@ export function decide(
                   planStatus: "blocked",
                 },
               });
-              emitUpsertDecisionEvent(
-                ctx,
-                buildRepairExhaustedDecision(
-                  state,
+              if (
+                findPendingDecisionsByThreadAndKind(state, interruptedThread.id, "repair_exhausted")
+                  .length === 0
+              ) {
+                emitUpsertDecisionEvent(
                   ctx,
-                  interruptedThread,
-                  null,
-                  "turn_interrupted",
-                  turn.trustLevel,
-                ),
-                events,
-              );
+                  buildRepairExhaustedDecision(
+                    state,
+                    ctx,
+                    interruptedThread,
+                    null,
+                    "turn_interrupted",
+                    turn.trustLevel,
+                  ),
+                  events,
+                );
+              }
             }
           }
           maybeEmitArenaReadyEvent(
@@ -5923,10 +7491,20 @@ export function decide(
             turn.id,
           );
         }
+        const afterCancelState = applyEventsToState(
+          postInterruptState,
+          events.slice(preTrailingCount),
+        );
         return {
           events,
           outboxEffects,
-          nextState: applyEventsToState(postInterruptState, events.slice(preTrailingCount)),
+          nextState: launchReadyPlansForProject(
+            afterCancelState,
+            ctx,
+            command.projectId,
+            events,
+            outboxEffects,
+          ),
         };
       }
       maybeEmitArenaReadyEvent(
@@ -5938,7 +7516,14 @@ export function decide(
         events,
         turn.id,
       );
-      return finalizeDecision(state, events, outboxEffects);
+      const nextCancelState = launchReadyPlansForProject(
+        applyEventsToState(state, events),
+        ctx,
+        command.projectId,
+        events,
+        outboxEffects,
+      );
+      return { events, outboxEffects, nextState: nextCancelState };
     }
 
     case "CompleteTurn": {
@@ -6063,6 +7648,11 @@ export function decide(
           } else {
             const requestedScope: VerificationRequestedScope =
               planNode?.stage === "contract" ? "contract_partial" : "full_adoptable";
+            const planVerificationExtras = resolvePlanVerificationPayloadExtras(
+              state,
+              thread,
+              planNode,
+            );
             const runId = ctx.nextId();
             const run = buildQueuedVerificationRun({
               id: runId,
@@ -6074,6 +7664,12 @@ export function decide(
               specHash: repoSpec.specHash,
               requestedScope,
               baseTarget: "local",
+              ...(planVerificationExtras.proofMode !== undefined
+                ? { proofMode: planVerificationExtras.proofMode }
+                : {}),
+              ...(planVerificationExtras.reproCommandIds !== undefined
+                ? { reproCommandIds: planVerificationExtras.reproCommandIds }
+                : {}),
               startedAt: ctx.now,
             });
             events.push({
@@ -6102,6 +7698,7 @@ export function decide(
                 specHash: repoSpec.specHash,
                 requestedScope,
                 baseTarget: "local",
+                ...planVerificationExtras,
               },
             });
             if (planNode && thread.planId) {
@@ -6158,7 +7755,14 @@ export function decide(
           });
         }
       }
-      return finalizeDecision(state, events, outboxEffects);
+      const afterCompleteState = launchReadyPlansForProject(
+        applyEventsToState(state, events),
+        ctx,
+        command.projectId,
+        events,
+        outboxEffects,
+      );
+      return { events, outboxEffects, nextState: afterCompleteState };
     }
 
     case "FailTurn": {
@@ -6295,7 +7899,14 @@ export function decide(
           turn.id,
         );
       }
-      return finalizeDecision(state, events, outboxEffects);
+      const afterFailState = launchReadyPlansForProject(
+        applyEventsToState(state, events),
+        ctx,
+        command.projectId,
+        events,
+        outboxEffects,
+      );
+      return { events, outboxEffects, nextState: afterFailState };
     }
 
     case "ExpirePendingPermissions": {
@@ -6490,6 +8101,7 @@ export function decide(
           },
         });
       }
+      emitAdoptedRoutingOutcomes(state, ctx, command.projectId, [command.pr.threadId], events);
       return finalizeDecision(state, events, outboxEffects);
     }
 
@@ -8607,6 +10219,7 @@ export function decide(
         }
       }
 
+      emitAdoptedRoutingOutcomes(state, ctx, command.projectId, [command.winnerThreadId], events);
       return finalizeDecision(state, events, outboxEffects);
     }
 
@@ -9433,9 +11046,36 @@ export function decide(
         );
       }
 
+      let nextSlotProfileOverrides = project.slotProfileOverrides;
+      if (command.slotProfileOverrides !== undefined) {
+        const mergedOverrides: Partial<Record<RoutingSlot, string>> = {
+          ...(project.slotProfileOverrides ?? {}),
+        };
+        for (const [slotKey, profileId] of Object.entries(command.slotProfileOverrides)) {
+          if (!ALL_ROUTING_SLOTS.includes(slotKey as RoutingSlot)) {
+            throw new OrchestratorError("INVALID_STATE", `Invalid routing slot: ${slotKey}`);
+          }
+          const slot = slotKey as RoutingSlot;
+          if (profileId === null) {
+            delete mergedOverrides[slot];
+          } else if (typeof profileId === "string") {
+            if (!Object.hasOwn(BUILTIN_EXECUTION_PROFILES, profileId)) {
+              throw new OrchestratorError(
+                "INVALID_STATE",
+                `Unknown execution profile: ${profileId}`,
+              );
+            }
+            mergedOverrides[slot] = profileId;
+          }
+        }
+        nextSlotProfileOverrides =
+          Object.keys(mergedOverrides).length > 0 ? mergedOverrides : undefined;
+      }
+
       const prevRepair = resolveProjectRepairSettings(project);
+      const { slotProfileOverrides: _prevOverrides, ...projectBase } = project;
       const updatedProject: Project = {
-        ...project,
+        ...projectBase,
         autoFailoverEnabled:
           command.autoFailoverEnabled !== undefined
             ? command.autoFailoverEnabled
@@ -9460,6 +11100,9 @@ export function decide(
           command.requireIndependentReview !== undefined
             ? command.requireIndependentReview
             : (project.requireIndependentReview ?? true),
+        ...(nextSlotProfileOverrides !== undefined
+          ? { slotProfileOverrides: nextSlotProfileOverrides }
+          : {}),
         autoRepairEnabled:
           command.autoRepairEnabled !== undefined
             ? command.autoRepairEnabled
@@ -9482,7 +11125,17 @@ export function decide(
         createdAt: ctx.now,
         payload: { project: updatedProject },
       });
-      return finalizeDecision(state, events, outboxEffects);
+      let settingsState = applyEventsToState(state, events);
+      if (updatedProject.maxConcurrentWorkers > project.maxConcurrentWorkers) {
+        settingsState = launchReadyPlansForProject(
+          settingsState,
+          ctx,
+          command.projectId,
+          events,
+          outboxEffects,
+        );
+      }
+      return { events, outboxEffects, nextState: settingsState };
     }
 
     case "BatchResolvePermissions": {
@@ -10044,6 +11697,38 @@ export function decide(
         planNode?.stage === "contract" ? "contract_partial" : "full_adoptable";
       const baseTarget = command.baseTarget ?? "local";
       const baseRef = baseTarget === "local" ? `refs/heads/${repo.defaultBaseBranch}` : null;
+      const planVerificationExtras = resolvePlanVerificationPayloadExtras(state, thread, planNode);
+      if (planVerificationExtras.proofMode === "red_green" && command.proofMode === "standard") {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Cannot downgrade plan node ${planNode?.nodeId ?? thread.id} from required proofMode "red_green" to "standard".`,
+        );
+      }
+      if (
+        planVerificationExtras.proofMode === "red_green" &&
+        planVerificationExtras.reproCommandIds &&
+        planVerificationExtras.reproCommandIds.length > 0 &&
+        command.reproCommandIds !== undefined
+      ) {
+        const planIds = new Set(planVerificationExtras.reproCommandIds);
+        const providedIds = new Set(command.reproCommandIds);
+        const missingRequired = planVerificationExtras.reproCommandIds.filter(
+          (id) => !providedIds.has(id),
+        );
+        const extraIds = command.reproCommandIds.filter((id) => !planIds.has(id));
+        if (missingRequired.length > 0 || extraIds.length > 0) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `Manual verification must match required plan reproCommandIds [${planVerificationExtras.reproCommandIds.join(", ")}] (missing=[${missingRequired.join(", ")}], extra=[${extraIds.join(", ")}]).`,
+          );
+        }
+      }
+      const effectiveProofMode =
+        planVerificationExtras.proofMode === "red_green"
+          ? "red_green"
+          : (command.proofMode ?? planVerificationExtras.proofMode);
+      const effectiveReproCommandIds =
+        command.reproCommandIds ?? planVerificationExtras.reproCommandIds;
       const run = buildQueuedVerificationRun({
         id: runId,
         projectId: command.projectId,
@@ -10055,6 +11740,10 @@ export function decide(
         requestedScope,
         baseRef,
         baseTarget,
+        ...(effectiveProofMode !== undefined ? { proofMode: effectiveProofMode } : {}),
+        ...(effectiveReproCommandIds !== undefined
+          ? { reproCommandIds: effectiveReproCommandIds }
+          : {}),
         startedAt: ctx.now,
       });
       events.push({
@@ -10093,9 +11782,21 @@ export function decide(
           baseTarget,
           baseRef,
           captureManualCheckpoint: !ext.checkpointRef,
+          ...(planVerificationExtras.lockUpstreamTests ? { lockUpstreamTests: true } : {}),
+          ...(planVerificationExtras.lockedTestPaths
+            ? { lockedTestPaths: planVerificationExtras.lockedTestPaths }
+            : {}),
+          ...(planVerificationExtras.contractCheckpointRef !== undefined
+            ? { contractCheckpointRef: planVerificationExtras.contractCheckpointRef }
+            : {}),
+          ...(effectiveProofMode !== undefined ? { proofMode: effectiveProofMode } : {}),
+          ...(effectiveReproCommandIds !== undefined
+            ? { reproCommandIds: effectiveReproCommandIds }
+            : {}),
         },
       });
       if (planNode && thread.planId) {
+        const planWasBlocked = state.executionPlans[thread.planId]?.status === "blocked";
         events.push({
           eventId: ctx.nextId(),
           projectId: command.projectId,
@@ -10109,11 +11810,21 @@ export function decide(
           payload: {
             planId: thread.planId,
             node: { ...planNode, status: "verifying" },
-            ...(state.executionPlans[thread.planId]?.status === "blocked"
-              ? { planStatus: "running" as const }
-              : {}),
+            ...(planWasBlocked ? { planStatus: "running" as const } : {}),
           },
         });
+        if (planWasBlocked) {
+          let workingState = applyEventsToState(state, events);
+          workingState = launchReadyPlanNodes(
+            workingState,
+            ctx,
+            command.projectId,
+            thread.planId,
+            events,
+            outboxEffects,
+          );
+          return { events, outboxEffects, nextState: workingState };
+        }
       }
       return finalizeDecision(state, events, outboxEffects);
     }
@@ -10305,6 +12016,10 @@ export function decide(
                 createdAt: ctx.now,
                 payload: { run: requeuedRun },
               });
+              const planVerificationExtras = targetThread
+                ? resolvePlanVerificationPayloadExtras(state, targetThread, planNode)
+                : {};
+              const inheritedProof = resolveInheritedProofExtras(planVerificationExtras, run);
               outboxEffects.push({
                 id: ctx.nextId(),
                 projectId: command.projectId,
@@ -10327,6 +12042,239 @@ export function decide(
                   approvedSandboxMode: run.sandboxMode,
                   approvedRequestedScope: run.requestedScope,
                   approvedReasons: decision.reason ?? null,
+                  ...planVerificationExtras,
+                  ...inheritedProof,
+                },
+              });
+            }
+            break;
+          }
+          const trainTarget = state.integrationTrains[decision.sourceRefId];
+          if (
+            trainTarget &&
+            (trainTarget.status === "queued" || trainTarget.status === "running")
+          ) {
+            const linkedRun =
+              (decision.evidence?.verificationRunId
+                ? state.verificationRuns[decision.evidence.verificationRunId]
+                : undefined) ??
+              (trainTarget.verificationRunId
+                ? state.verificationRuns[trainTarget.verificationRunId]
+                : undefined);
+            if (isDeny) {
+              if (linkedRun) {
+                events.push({
+                  eventId: ctx.nextId(),
+                  projectId: command.projectId,
+                  repoId: trainTarget.repoId,
+                  aggregateKind: "verification",
+                  aggregateId: linkedRun.id,
+                  eventType: "VerificationRecorded",
+                  eventVersion: 1,
+                  commandId: ctx.commandId,
+                  createdAt: ctx.now,
+                  payload: {
+                    run: {
+                      ...linkedRun,
+                      status: "rejected",
+                      adoptable: false,
+                      endedAt: ctx.now,
+                    },
+                  },
+                });
+              }
+              const failedTrain: IntegrationTrain = {
+                ...trainTarget,
+                status: "failed",
+                adoptable: false,
+                updatedAt: ctx.now,
+              };
+              events.push({
+                eventId: ctx.nextId(),
+                projectId: command.projectId,
+                repoId: trainTarget.repoId,
+                aggregateKind: "verification",
+                aggregateId: trainTarget.id,
+                eventType: "IntegrationTrainUpdated",
+                eventVersion: 1,
+                commandId: ctx.commandId,
+                createdAt: ctx.now,
+                payload: { train: failedTrain },
+              });
+              if (trainTarget.planId && trainTarget.targetNodeId) {
+                const targetNode = findPlanNode(
+                  state,
+                  trainTarget.planId,
+                  trainTarget.targetNodeId,
+                );
+                if (
+                  targetNode &&
+                  targetNode.status !== "verified" &&
+                  targetNode.status !== "cancelled"
+                ) {
+                  events.push({
+                    eventId: ctx.nextId(),
+                    projectId: command.projectId,
+                    repoId: targetNode.repoId,
+                    aggregateKind: "plan",
+                    aggregateId: trainTarget.planId,
+                    eventType: "ExecutionPlanNodeUpdated",
+                    eventVersion: 1,
+                    commandId: ctx.commandId,
+                    createdAt: ctx.now,
+                    payload: {
+                      planId: trainTarget.planId,
+                      node: { ...targetNode, status: "blocked" },
+                      planStatus: "blocked",
+                    },
+                  });
+                }
+              }
+              let trustLevel: TrustLevel = "trusted";
+              for (const member of trainTarget.members) {
+                if (resolveThreadTrustLevel(state, member.threadId) === "untrusted") {
+                  trustLevel = "untrusted";
+                  break;
+                }
+              }
+              emitUpsertDecisionEvent(
+                ctx,
+                buildIntegrationTrainRepairDecision({
+                  state,
+                  ctx,
+                  train: failedTrain,
+                  reason: "verification_rejected",
+                  trustLevel,
+                }),
+                events,
+              );
+            } else {
+              const currentSpec = getRepoVerificationSpec(state, trainTarget.repoId);
+              if (!currentSpec || currentSpec.specHash !== trainTarget.specHash) {
+                throw new OrchestratorError(
+                  "INVALID_STATE",
+                  `Verification spec changed since approval was requested for integration train ${trainTarget.id}; re-run train instead.`,
+                );
+              }
+              if (!trainTarget.combinedTreeHash || !linkedRun?.sandboxMode) {
+                throw new OrchestratorError(
+                  "INVALID_STATE",
+                  `IntegrationTrain ${trainTarget.id} is missing combinedTreeHash or sandboxMode required for approval binding.`,
+                );
+              }
+              events.push({
+                eventId: ctx.nextId(),
+                projectId: command.projectId,
+                repoId: trainTarget.repoId,
+                aggregateKind: "verification",
+                aggregateId: linkedRun.id,
+                eventType: "VerificationQueued",
+                eventVersion: 1,
+                commandId: ctx.commandId,
+                createdAt: ctx.now,
+                payload: {
+                  run: {
+                    ...linkedRun,
+                    status: "queued",
+                  },
+                },
+              });
+              events.push({
+                eventId: ctx.nextId(),
+                projectId: command.projectId,
+                repoId: trainTarget.repoId,
+                aggregateKind: "verification",
+                aggregateId: trainTarget.id,
+                eventType: "IntegrationTrainUpdated",
+                eventVersion: 1,
+                commandId: ctx.commandId,
+                createdAt: ctx.now,
+                payload: {
+                  train: {
+                    ...trainTarget,
+                    status: "queued",
+                    updatedAt: ctx.now,
+                  },
+                },
+              });
+              outboxEffects.push({
+                id: ctx.nextId(),
+                projectId: command.projectId,
+                effectType: "RUN_INTEGRATION_TRAIN",
+                idempotencyClass: "at-most-once",
+                payload: {
+                  trainId: trainTarget.id,
+                  repoId: trainTarget.repoId,
+                  threadIds: trainTarget.members.map((m) => m.threadId),
+                  ...(trainTarget.planId !== null ? { planId: trainTarget.planId } : {}),
+                  ...(trainTarget.targetNodeId !== null
+                    ? { targetNodeId: trainTarget.targetNodeId }
+                    : {}),
+                  ...(trainTarget.baseTarget !== undefined
+                    ? { baseTarget: trainTarget.baseTarget }
+                    : {}),
+                  approvedCombinedTreeHash: trainTarget.combinedTreeHash,
+                  approvedBaseSha: trainTarget.baseSha,
+                  approvedSpecHash: trainTarget.specHash,
+                  approvedSandboxMode: linkedRun.sandboxMode,
+                  approvedReasons: decision.reason ?? null,
+                },
+              });
+            }
+            break;
+          }
+          const wsRun = state.workspaceVerificationRuns[decision.sourceRefId];
+          if (wsRun && wsRun.status === "awaiting_approval") {
+            if (isDeny) {
+              events.push({
+                eventId: ctx.nextId(),
+                projectId: command.projectId,
+                repoId: null,
+                aggregateKind: "verification",
+                aggregateId: wsRun.id,
+                eventType: "WorkspaceVerificationRecorded",
+                eventVersion: 1,
+                commandId: ctx.commandId,
+                createdAt: ctx.now,
+                payload: {
+                  run: {
+                    ...wsRun,
+                    status: "rejected",
+                    endedAt: ctx.now,
+                  },
+                },
+              });
+            } else {
+              events.push({
+                eventId: ctx.nextId(),
+                projectId: command.projectId,
+                repoId: null,
+                aggregateKind: "verification",
+                aggregateId: wsRun.id,
+                eventType: "WorkspaceVerificationRecorded",
+                eventVersion: 1,
+                commandId: ctx.commandId,
+                createdAt: ctx.now,
+                payload: {
+                  run: {
+                    ...wsRun,
+                    status: "queued",
+                  },
+                },
+              });
+              outboxEffects.push({
+                id: ctx.nextId(),
+                projectId: command.projectId,
+                effectType: "RUN_WORKSPACE_VERIFICATION",
+                idempotencyClass: "at-most-once",
+                payload: {
+                  runId: wsRun.id,
+                  threadId: wsRun.threadId,
+                  turnId: wsRun.turnId,
+                  commands: wsRun.commands,
+                  approvedSandboxMode: wsRun.sandboxMode,
+                  approvedManifestSha256: wsRun.manifestSha256,
+                  approvedReason: decision.reason ?? null,
                 },
               });
             }
@@ -10339,6 +12287,124 @@ export function decide(
           if (action === "dismiss") {
             break;
           }
+          const linkedTrain = state.integrationTrains[decision.sourceRefId];
+          if (linkedTrain && (action === "rerun" || action === "rerun_remote")) {
+            const currentSpec = getRepoVerificationSpec(state, linkedTrain.repoId);
+            if (!currentSpec || currentSpec.commands.length === 0) {
+              throw new OrchestratorError(
+                "INVALID_STATE",
+                `Repository ${linkedTrain.repoId} has no configured verification commands to re-run integration train ${linkedTrain.id}.`,
+              );
+            }
+            const repo = state.repositories[linkedTrain.repoId];
+            const rerunBaseTarget: "local" | "remote" =
+              action === "rerun_remote"
+                ? "remote"
+                : (linkedTrain.baseTarget ??
+                  (linkedTrain.baseRef?.startsWith("refs/remotes/") ? "remote" : "local"));
+            const rerunBaseRef =
+              rerunBaseTarget === "remote"
+                ? linkedTrain.baseRef?.startsWith("refs/remotes/")
+                  ? linkedTrain.baseRef
+                  : repo
+                    ? `refs/remotes/origin/${repo.defaultBaseBranch}`
+                    : linkedTrain.baseRef
+                : repo
+                  ? `refs/heads/${repo.defaultBaseBranch}`
+                  : linkedTrain.baseRef;
+            const trainId = ctx.nextId();
+            const rerunTrain: IntegrationTrain = {
+              ...linkedTrain,
+              id: trainId,
+              baseTarget: rerunBaseTarget,
+              baseRef: rerunBaseRef,
+              combinedTreeHash: null,
+              verifiedCommitSha: null,
+              verificationRunId: null,
+              specHash: currentSpec.specHash,
+              adoptable: false,
+              conflictingThreadId: null,
+              conflictingFiles: [],
+              prUrl: null,
+              adoptedCommit: null,
+              status: "queued",
+              createdAt: ctx.now,
+              updatedAt: ctx.now,
+            };
+            events.push({
+              eventId: ctx.nextId(),
+              projectId: command.projectId,
+              repoId: linkedTrain.repoId,
+              aggregateKind: "verification",
+              aggregateId: trainId,
+              eventType: "IntegrationTrainUpdated",
+              eventVersion: 1,
+              commandId: ctx.commandId,
+              createdAt: ctx.now,
+              payload: { train: rerunTrain },
+            });
+            outboxEffects.push({
+              id: ctx.nextId(),
+              projectId: command.projectId,
+              effectType: "RUN_INTEGRATION_TRAIN",
+              idempotencyClass: "at-most-once",
+              payload: {
+                trainId,
+                repoId: linkedTrain.repoId,
+                threadIds: linkedTrain.members.map((m) => m.threadId),
+                ...(linkedTrain.planId ? { planId: linkedTrain.planId } : {}),
+                ...(linkedTrain.targetNodeId ? { targetNodeId: linkedTrain.targetNodeId } : {}),
+                ...(rerunBaseTarget === "remote" ? { baseTarget: "remote" } : {}),
+              },
+            });
+            if (linkedTrain.planId && linkedTrain.targetNodeId) {
+              const plan = state.executionPlans[linkedTrain.planId];
+              const targetNode = findPlanNode(state, linkedTrain.planId, linkedTrain.targetNodeId);
+              if (
+                !plan ||
+                plan.status === "cancelled" ||
+                plan.status === "completed" ||
+                !targetNode ||
+                targetNode.status === "cancelled" ||
+                targetNode.status === "verified"
+              ) {
+                throw new OrchestratorError(
+                  "INVALID_STATE",
+                  `Cannot re-run integration train ${trainId}: plan ${linkedTrain.planId} (status=${plan?.status ?? "missing"}) or node ${linkedTrain.targetNodeId} (status=${targetNode?.status ?? "missing"}) is terminal or cancelled.`,
+                );
+              }
+              const planWasBlocked = plan.status === "blocked";
+              events.push({
+                eventId: ctx.nextId(),
+                projectId: command.projectId,
+                repoId: targetNode.repoId,
+                aggregateKind: "plan",
+                aggregateId: linkedTrain.planId,
+                eventType: "ExecutionPlanNodeUpdated",
+                eventVersion: 1,
+                commandId: ctx.commandId,
+                createdAt: ctx.now,
+                payload: {
+                  planId: linkedTrain.planId,
+                  node: { ...targetNode, status: "verifying" },
+                  planStatus: "running",
+                },
+              });
+              if (planWasBlocked) {
+                let workingState = applyEventsToState(state, events);
+                workingState = launchReadyPlanNodes(
+                  workingState,
+                  ctx,
+                  command.projectId,
+                  linkedTrain.planId,
+                  events,
+                  outboxEffects,
+                );
+                return { events, outboxEffects, nextState: workingState };
+              }
+            }
+            break;
+          }
           const targetThread = decision.threadId ? state.threads[decision.threadId] : undefined;
           if (!targetThread || targetThread.status === "archived") {
             throw new OrchestratorError(
@@ -10348,6 +12414,21 @@ export function decide(
           }
           const planNode = findPlanNode(state, targetThread.planId, targetThread.planNodeId);
           if (action === "rerun") {
+            if (targetThread.planId) {
+              const targetPlan = state.executionPlans[targetThread.planId];
+              if (
+                !targetPlan ||
+                targetPlan.status === "cancelled" ||
+                targetPlan.status === "completed" ||
+                planNode?.status === "cancelled" ||
+                planNode?.status === "verified"
+              ) {
+                throw new OrchestratorError(
+                  "INVALID_STATE",
+                  `Cannot re-run verification for thread ${targetThread.id}: plan ${targetThread.planId} (status=${targetPlan?.status ?? "missing"}) or node ${planNode?.nodeId ?? "(none)"} (status=${planNode?.status ?? "missing"}) is terminal or cancelled.`,
+                );
+              }
+            }
             const repoSpec = getRepoVerificationSpec(state, targetThread.repoId);
             if (!repoSpec) {
               throw new OrchestratorError(
@@ -10405,6 +12486,15 @@ export function decide(
             const runId = ctx.nextId();
             const requestedScope: VerificationRequestedScope =
               planNode?.stage === "contract" ? "contract_partial" : "full_adoptable";
+            const planVerificationExtras = resolvePlanVerificationPayloadExtras(
+              state,
+              targetThread,
+              planNode,
+            );
+            const sourceRun = decision.evidence?.verificationRunId
+              ? state.verificationRuns[decision.evidence.verificationRunId]
+              : undefined;
+            const inheritedProof = resolveInheritedProofExtras(planVerificationExtras, sourceRun);
             const run = buildQueuedVerificationRun({
               id: runId,
               projectId: command.projectId,
@@ -10415,6 +12505,12 @@ export function decide(
               specHash: repoSpec.specHash,
               requestedScope,
               baseTarget: "local",
+              ...(inheritedProof.proofMode !== undefined
+                ? { proofMode: inheritedProof.proofMode }
+                : {}),
+              ...(inheritedProof.reproCommandIds !== undefined
+                ? { reproCommandIds: inheritedProof.reproCommandIds }
+                : {}),
               startedAt: ctx.now,
             });
             events.push({
@@ -10444,10 +12540,14 @@ export function decide(
                 requestedScope,
                 baseTarget: "local",
                 captureManualCheckpoint: !ext.checkpointRef,
+                ...planVerificationExtras,
+                ...inheritedProof,
               },
             });
             maybeReopenReadyArenaForThread(state, ctx, command.projectId, targetThread.id, events);
             if (planNode && targetThread.planId) {
+              const planWasBlocked =
+                state.executionPlans[targetThread.planId]?.status === "blocked";
               events.push({
                 eventId: ctx.nextId(),
                 projectId: command.projectId,
@@ -10464,6 +12564,18 @@ export function decide(
                   planStatus: "running",
                 },
               });
+              if (planWasBlocked) {
+                let workingState = applyEventsToState(state, events);
+                workingState = launchReadyPlanNodes(
+                  workingState,
+                  ctx,
+                  command.projectId,
+                  targetThread.planId,
+                  events,
+                  outboxEffects,
+                );
+                return { events, outboxEffects, nextState: workingState };
+              }
             }
           } else if (action === "steer" || action === "sync_and_repair") {
             const trimmedNote = command.responseNote?.trim() ?? "";
@@ -10486,6 +12598,13 @@ export function decide(
               );
             }
             invalidatePendingVerificationApprovals(
+              state,
+              ctx,
+              targetThread.id,
+              "decision_steer_started",
+              events,
+            );
+            invalidateAffectedIntegrationTrainsForThread(
               state,
               ctx,
               targetThread.id,
@@ -10567,6 +12686,8 @@ export function decide(
               },
             });
             if (planNode && targetThread.planId) {
+              const planWasBlocked =
+                state.executionPlans[targetThread.planId]?.status === "blocked";
               events.push({
                 eventId: ctx.nextId(),
                 projectId: command.projectId,
@@ -10583,6 +12704,18 @@ export function decide(
                   planStatus: "running",
                 },
               });
+              if (planWasBlocked) {
+                let workingState = applyEventsToState(state, events);
+                workingState = launchReadyPlanNodes(
+                  workingState,
+                  ctx,
+                  command.projectId,
+                  targetThread.planId,
+                  events,
+                  outboxEffects,
+                );
+                return { events, outboxEffects, nextState: workingState };
+              }
             }
           } else if (action === "escalate") {
             const coord = findPrimaryCoordinatorThread(state, command.projectId);
@@ -10670,12 +12803,49 @@ export function decide(
               payload: { entry, docVersion, overallVersion },
             });
           }
-          if (chosenOption.action !== "dismiss" && command.optionId !== "dismiss") {
-            const noteSuffix = command.responseNote?.trim()
-              ? `\nNote: ${command.responseNote.trim()}`
-              : "";
-            const resolutionText = `[Decision Resolved: ${decision.question}]\nChosen option: ${chosenOption.label}${noteSuffix}`;
+          const isDismiss = chosenOption.action === "dismiss" || command.optionId === "dismiss";
+          const isApplyRouting =
+            decision.reason === "routing_recommendation" &&
+            (command.optionId === "apply" ||
+              chosenOption.action === "apply" ||
+              (chosenOption.action?.startsWith("apply:") ?? false));
+          if (isApplyRouting && decision.projectId !== null) {
+            const targetOverride = extractRoutingRecommendationOverride(decision, chosenOption);
+            if (!targetOverride) {
+              throw new OrchestratorError(
+                "INVALID_STATE",
+                `Unable to extract routing slotProfileOverrides target from routing_recommendation decision ${decision.id}.`,
+              );
+            }
+            const hostProject = state.projects[decision.projectId];
+            if (hostProject) {
+              const postDec = applyEventsToState(state, events);
+              const subRes = decide(
+                postDec,
+                {
+                  type: "UpdateProjectSettings",
+                  projectId: hostProject.id,
+                  slotProfileOverrides: {
+                    [targetOverride.slot]: targetOverride.profileId,
+                  },
+                },
+                ctx,
+              );
+              events.push(...subRes.events);
+              outboxEffects.push(...subRes.outboxEffects);
+              return { events, outboxEffects, nextState: subRes.nextState };
+            }
+          }
+          if (!isDismiss) {
+            const resolutionText = buildDecisionAnswerPromptText({
+              decision,
+              chosenOptionId: command.optionId,
+              responseNote: command.responseNote ?? null,
+              recordedToDecisionsDoc: command.recordToDecisionsDoc === true,
+            });
             let workingState = applyEventsToState(state, events);
+            const restoredPlanIds = new Set<string>();
+            const restoredNodeKeys = new Set<string>();
             for (const tid of decision.blockingScope.blockedThreadIds) {
               const target = workingState.threads[tid];
               if (
@@ -10694,7 +12864,7 @@ export function decide(
                 threadId: tid,
                 engineSessionId: null,
                 triggerKind: "user",
-                trustLevel: "trusted",
+                trustLevel: resolveThreadTrustLevel(workingState, tid),
                 status: "requested",
                 ordinal: getNextTurnOrdinal(workingState, tid),
                 preambleBlobSha256: null,
@@ -10743,6 +12913,35 @@ export function decide(
                 },
                 makeThreadStatusEvent(ctx, command.projectId, tid, "running"),
               ];
+              const targetNode = findPlanNode(workingState, target.planId, target.planNodeId);
+              if (
+                targetNode &&
+                target.planId &&
+                (targetNode.status === "blocked" ||
+                  workingState.executionPlans[target.planId]?.status === "blocked")
+              ) {
+                const planWasBlocked =
+                  workingState.executionPlans[target.planId]?.status === "blocked" &&
+                  !restoredPlanIds.has(target.planId);
+                restoredPlanIds.add(target.planId);
+                restoredNodeKeys.add(`${target.planId}:${targetNode.nodeId}`);
+                turnEvents.push({
+                  eventId: ctx.nextId(),
+                  projectId: command.projectId,
+                  repoId: targetNode.repoId,
+                  aggregateKind: "plan",
+                  aggregateId: target.planId,
+                  eventType: "ExecutionPlanNodeUpdated",
+                  eventVersion: 1,
+                  commandId: ctx.commandId,
+                  createdAt: ctx.now,
+                  payload: {
+                    planId: target.planId,
+                    node: { ...targetNode, status: "running" },
+                    ...(planWasBlocked ? { planStatus: "running" as const } : {}),
+                  },
+                });
+              }
               maybeReopenReadyArenaForThread(workingState, ctx, command.projectId, tid, turnEvents);
               events.push(...turnEvents);
               workingState = applyEventsToState(workingState, turnEvents);
@@ -10758,6 +12957,79 @@ export function decide(
                   text: resolutionText,
                 },
               });
+            }
+            if (decision.blockingScope.blockedNodeIds.length > 0) {
+              const blockedNodeIdSet = new Set(decision.blockingScope.blockedNodeIds);
+              const scopedPlanIds = new Set<string>();
+              const scopedNodeKeys = new Set<string>();
+              for (const tid of decision.blockingScope.blockedThreadIds) {
+                const blockedThread = workingState.threads[tid];
+                if (blockedThread?.planId) {
+                  scopedPlanIds.add(blockedThread.planId);
+                  if (blockedThread.planNodeId && blockedNodeIdSet.has(blockedThread.planNodeId)) {
+                    scopedNodeKeys.add(`${blockedThread.planId}:${blockedThread.planNodeId}`);
+                  }
+                }
+              }
+              if (decision.threadId) {
+                const ownerThread = workingState.threads[decision.threadId];
+                if (ownerThread?.planId) {
+                  scopedPlanIds.add(ownerThread.planId);
+                }
+              }
+              if (workingState.executionPlans[decision.sourceRefId]) {
+                scopedPlanIds.add(decision.sourceRefId);
+              }
+              for (const [planId, planNodes] of Object.entries(workingState.executionPlanNodes)) {
+                const plan = workingState.executionPlans[planId];
+                if (!plan || plan.projectId !== command.projectId) {
+                  continue;
+                }
+                if (scopedPlanIds.size > 0 && !scopedPlanIds.has(planId)) {
+                  continue;
+                }
+                for (const pNode of planNodes) {
+                  const key = `${planId}:${pNode.nodeId}`;
+                  const matchesTarget =
+                    scopedNodeKeys.size > 0
+                      ? scopedNodeKeys.has(key)
+                      : blockedNodeIdSet.has(pNode.nodeId);
+                  if (matchesTarget && pNode.status === "blocked" && !restoredNodeKeys.has(key)) {
+                    const planWasBlocked =
+                      plan.status === "blocked" && !restoredPlanIds.has(planId);
+                    restoredPlanIds.add(planId);
+                    restoredNodeKeys.add(key);
+                    const restoreEv: DomainEvent = {
+                      eventId: ctx.nextId(),
+                      projectId: command.projectId,
+                      repoId: pNode.repoId,
+                      aggregateKind: "plan",
+                      aggregateId: planId,
+                      eventType: "ExecutionPlanNodeUpdated",
+                      eventVersion: 1,
+                      commandId: ctx.commandId,
+                      createdAt: ctx.now,
+                      payload: {
+                        planId,
+                        node: { ...pNode, status: "running" },
+                        ...(planWasBlocked ? { planStatus: "running" as const } : {}),
+                      },
+                    };
+                    events.push(restoreEv);
+                    workingState = applyEventsToState(workingState, [restoreEv]);
+                  }
+                }
+              }
+            }
+            for (const restoredPlanId of restoredPlanIds) {
+              workingState = launchReadyPlanNodes(
+                workingState,
+                ctx,
+                command.projectId,
+                restoredPlanId,
+                events,
+                outboxEffects,
+              );
             }
             return { events, outboxEffects, nextState: workingState };
           }
@@ -10879,6 +13151,95 @@ export function decide(
             );
           }
 
+          const trainAdoptTarget = state.integrationTrains[decision.sourceRefId];
+          if (trainAdoptTarget) {
+            if (action === "discard") {
+              events.push({
+                eventId: ctx.nextId(),
+                projectId: command.projectId,
+                repoId: trainAdoptTarget.repoId,
+                aggregateKind: "verification",
+                aggregateId: trainAdoptTarget.id,
+                eventType: "IntegrationTrainUpdated",
+                eventVersion: 1,
+                commandId: ctx.commandId,
+                createdAt: ctx.now,
+                payload: {
+                  train: {
+                    ...trainAdoptTarget,
+                    status: "cancelled",
+                    updatedAt: ctx.now,
+                  },
+                },
+              });
+              break;
+            }
+            if (
+              action === "merge" ||
+              action === "merge_local" ||
+              action === "pr" ||
+              action === "create_pr"
+            ) {
+              if (command.gitActionCompleted !== true) {
+                throw new OrchestratorError(
+                  "INVALID_STATE",
+                  `IntegrationTrain adopt decision ${decision.id} cannot resolve as "${action}" before verified Git adoption completes.`,
+                );
+              }
+              events.push({
+                eventId: ctx.nextId(),
+                projectId: command.projectId,
+                repoId: trainAdoptTarget.repoId,
+                aggregateKind: "verification",
+                aggregateId: trainAdoptTarget.id,
+                eventType: "IntegrationTrainUpdated",
+                eventVersion: 1,
+                commandId: ctx.commandId,
+                createdAt: ctx.now,
+                payload: {
+                  train: {
+                    ...trainAdoptTarget,
+                    status: "adopted",
+                    updatedAt: ctx.now,
+                  },
+                },
+              });
+              break;
+            }
+          }
+
+          const crossRepoPlanTarget = state.executionPlans[decision.sourceRefId];
+          if (crossRepoPlanTarget && decision.reason === "cross_repo_plan_verified") {
+            if (action === "discard") {
+              break;
+            }
+            if (
+              action === "merge" ||
+              action === "merge_local" ||
+              action === "pr" ||
+              action === "create_pr" ||
+              action === "create_linked_prs"
+            ) {
+              if (command.gitActionCompleted !== true) {
+                throw new OrchestratorError(
+                  "INVALID_STATE",
+                  `Cross-repo adopt decision ${decision.id} cannot resolve as "${action}" before verified Git adoption completes.`,
+                );
+              }
+              const planNodes = state.executionPlanNodes[crossRepoPlanTarget.id] ?? [];
+              const adoptedThreadIds = planNodes
+                .filter(
+                  (n) => n.status !== "cancelled" && n.stage !== "audit" && n.assignedThreadId,
+                )
+                .map((n) => n.assignedThreadId as string);
+              if (action === "merge" || action === "merge_local") {
+                emitThreadsAndTasksMerged(state, ctx, command.projectId, adoptedThreadIds, events);
+              }
+              emitAdoptedRoutingOutcomes(state, ctx, command.projectId, adoptedThreadIds, events);
+              break;
+            }
+          }
+
           if (!decision.threadId || !targetThread) {
             throw new OrchestratorError(
               "INVALID_STATE",
@@ -10914,6 +13275,7 @@ export function decide(
                 },
               });
             }
+            emitAdoptedRoutingOutcomes(state, ctx, command.projectId, [targetThread.id], events);
           } else if (action === "pr" || action === "create_pr") {
             if (command.gitActionCompleted !== true) {
               throw new OrchestratorError(
@@ -10942,6 +13304,13 @@ export function decide(
               );
             }
             invalidatePendingVerificationApprovals(
+              state,
+              ctx,
+              targetThread.id,
+              "decision_steer_started",
+              events,
+            );
+            invalidateAffectedIntegrationTrainsForThread(
               state,
               ctx,
               targetThread.id,
@@ -11005,6 +13374,29 @@ export function decide(
               },
               makeThreadStatusEvent(ctx, command.projectId, targetThread.id, "running"),
             );
+            const steerPlanNode = findPlanNode(state, targetThread.planId, targetThread.planNodeId);
+            if (
+              steerPlanNode &&
+              targetThread.planId &&
+              state.executionPlans[targetThread.planId]?.status === "completed"
+            ) {
+              events.push({
+                eventId: ctx.nextId(),
+                projectId: command.projectId,
+                repoId: steerPlanNode.repoId,
+                aggregateKind: "plan",
+                aggregateId: targetThread.planId,
+                eventType: "ExecutionPlanNodeUpdated",
+                eventVersion: 1,
+                commandId: ctx.commandId,
+                createdAt: ctx.now,
+                payload: {
+                  planId: targetThread.planId,
+                  node: steerPlanNode,
+                  planStatus: "running",
+                },
+              });
+            }
             maybeReopenReadyArenaForThread(state, ctx, command.projectId, targetThread.id, events);
             outboxEffects.push({
               id: ctx.nextId(),
@@ -11045,8 +13437,285 @@ export function decide(
           break;
         }
 
-        case "plan_approval":
+        case "plan_approval": {
+          const plan = state.executionPlans[decision.sourceRefId];
+          if (!plan || plan.projectId !== command.projectId) {
+            throw new OrchestratorError(
+              "NOT_FOUND",
+              `ExecutionPlan ${decision.sourceRefId} not found in project ${command.projectId}`,
+            );
+          }
+          const planNodes = state.executionPlanNodes[plan.id] ?? [];
+          const pendingPatch = decision.evidence?.planPatch ?? null;
+          const isApprove = chosenOption.action === "approve" || command.optionId === "approve";
+          if (isApprove) {
+            let effectivePlan = plan;
+            let effectiveNodes: readonly ExecutionPlanNode[] = planNodes;
+            if (pendingPatch) {
+              if (plan.revision !== pendingPatch.baseRevision) {
+                throw new OrchestratorError(
+                  "VERSION_CONFLICT",
+                  `Plan revision changed since patch proposal on ${plan.id}: expected ${pendingPatch.baseRevision}, current is ${plan.revision}`,
+                );
+              }
+              const patchApplied = buildValidatedPlanPatchResult({
+                state,
+                projectId: command.projectId,
+                plan,
+                existingNodes: planNodes,
+                addNodes: pendingPatch.addNodes.map((n) => ({
+                  nodeId: n.nodeId,
+                  stage: n.stage,
+                  title: n.title,
+                  prompt: n.prompt,
+                  ...(n.repoId !== undefined && n.repoId !== null ? { repoId: n.repoId } : {}),
+                  ...(n.dependsOn !== undefined ? { dependsOn: n.dependsOn } : {}),
+                  ...(n.scopeHints !== undefined ? { scopeHints: n.scopeHints } : {}),
+                  ...(n.lockUpstreamTests !== undefined
+                    ? { lockUpstreamTests: n.lockUpstreamTests }
+                    : {}),
+                  ...(n.requestedSlot !== undefined ? { requestedSlot: n.requestedSlot } : {}),
+                  ...(n.proofMode !== undefined ? { proofMode: n.proofMode } : {}),
+                  ...(n.reproCommandIds !== undefined
+                    ? { reproCommandIds: n.reproCommandIds }
+                    : {}),
+                })),
+                cancelNodeIds: pendingPatch.cancelNodeIds,
+              });
+              effectivePlan = {
+                ...plan,
+                revision: plan.revision + 1,
+                permissionEnvelope: {
+                  ...plan.permissionEnvelope,
+                  allowedRepoIds: patchApplied.updatedAllowedRepoIds,
+                  allowedVerificationSpecHashes: patchApplied.updatedSpecHashes,
+                },
+                updatedAt: ctx.now,
+              };
+              effectiveNodes = patchApplied.mergedNodes;
+              events.push({
+                eventId: ctx.nextId(),
+                projectId: command.projectId,
+                repoId: null,
+                aggregateKind: "plan",
+                aggregateId: plan.id,
+                eventType: "ExecutionPlanPatched",
+                eventVersion: 1,
+                commandId: ctx.commandId,
+                createdAt: ctx.now,
+                payload: {
+                  plan: effectivePlan,
+                  nodes: [...patchApplied.mergedNodes],
+                  reason: pendingPatch.reason,
+                },
+              });
+            }
+            const mergedEnvelope: PermissionEnvelope = {
+              ...effectivePlan.permissionEnvelope,
+              extraAllowedCommands: mergeExtraAllowedCommands(
+                effectivePlan.permissionEnvelope.extraAllowedCommands,
+                command.extraAllowedCommands,
+              ),
+            };
+            events.push({
+              eventId: ctx.nextId(),
+              projectId: command.projectId,
+              repoId: null,
+              aggregateKind: "plan",
+              aggregateId: effectivePlan.id,
+              eventType: "ExecutionPlanApproved",
+              eventVersion: 1,
+              commandId: ctx.commandId,
+              createdAt: ctx.now,
+              payload: {
+                planId: effectivePlan.id,
+                revision: effectivePlan.revision,
+                permissionEnvelope: mergedEnvelope,
+                approvedAt: ctx.now,
+              },
+            });
+            if (pendingPatch) {
+              const cancelIdSet = new Set(
+                pendingPatch.cancelNodeIds.map((id) => id.trim()).filter((id) => id.length > 0),
+              );
+              if (cancelIdSet.size > 0) {
+                for (const node of planNodes) {
+                  if (!cancelIdSet.has(node.nodeId) || !node.assignedThreadId) {
+                    continue;
+                  }
+                  for (const kind of [
+                    "question",
+                    "repair_exhausted",
+                    "permission",
+                    "adopt",
+                  ] as const) {
+                    for (const staleDec of findPendingDecisionsByThreadAndKind(
+                      state,
+                      node.assignedThreadId,
+                      kind,
+                    )) {
+                      if (staleDec.id !== decision.id) {
+                        emitInvalidateDecision(
+                          ctx,
+                          staleDec,
+                          "superseded",
+                          "plan_node_cancelled",
+                          events,
+                        );
+                      }
+                    }
+                  }
+                }
+                for (const train of Object.values(state.integrationTrains)) {
+                  if (
+                    train.projectId !== command.projectId ||
+                    train.planId !== effectivePlan.id ||
+                    !train.targetNodeId ||
+                    !cancelIdSet.has(train.targetNodeId)
+                  ) {
+                    continue;
+                  }
+                  for (const kind of ["repair_exhausted", "permission", "adopt"] as const) {
+                    const staleTrainDec = findPendingDecisionBySourceRef(state, kind, train.id);
+                    if (staleTrainDec && staleTrainDec.id !== decision.id) {
+                      emitInvalidateDecision(
+                        ctx,
+                        staleTrainDec,
+                        "superseded",
+                        "plan_node_cancelled",
+                        events,
+                      );
+                    }
+                  }
+                }
+              }
+              if (pendingPatch.addNodes.length > 0 || !isMultiRepoExecutionPlan(effectiveNodes)) {
+                const prevCrossAdopt = findPendingDecisionBySourceRef(
+                  state,
+                  "adopt",
+                  effectivePlan.id,
+                );
+                if (prevCrossAdopt && prevCrossAdopt.reason === "cross_repo_plan_verified") {
+                  emitInvalidateDecision(ctx, prevCrossAdopt, "superseded", "plan_patched", events);
+                }
+              }
+            }
+            const approvedState = applyEventsToState(state, events);
+            let workingState = launchReadyPlanNodes(
+              approvedState,
+              ctx,
+              command.projectId,
+              effectivePlan.id,
+              events,
+              outboxEffects,
+            );
+            if (pendingPatch) {
+              const workingNodes = workingState.executionPlanNodes[effectivePlan.id] ?? [];
+              if (!isMultiRepoExecutionPlan(workingNodes)) {
+                const adoptEvents: DomainEvent[] = [];
+                for (const node of workingNodes) {
+                  if (
+                    node.status !== "verified" ||
+                    node.stage !== "implement" ||
+                    !node.assignedThreadId ||
+                    hasDownstreamAuditNode(workingState, effectivePlan.id, node.nodeId)
+                  ) {
+                    continue;
+                  }
+                  const thread = workingState.threads[node.assignedThreadId];
+                  if (!thread || isUnsettledArenaParticipant(workingState, thread)) {
+                    continue;
+                  }
+                  const verifiedRun = findLatestPassedVerificationRunForThread(
+                    workingState,
+                    thread,
+                    node.verifiedRunId,
+                    true,
+                  );
+                  if (
+                    !verifiedRun ||
+                    isThreadAdopted(workingState, command.projectId, thread, verifiedRun) ||
+                    findPendingDecisionsByThreadAndKind(workingState, thread.id, "adopt").length > 0
+                  ) {
+                    continue;
+                  }
+                  emitUpsertDecisionEvent(
+                    ctx,
+                    buildAdoptDecisionForVerification(
+                      workingState,
+                      ctx,
+                      thread,
+                      verifiedRun,
+                      resolveThreadTrustLevel(workingState, thread.id, verifiedRun.turnId),
+                    ),
+                    adoptEvents,
+                  );
+                }
+                if (adoptEvents.length > 0) {
+                  events.push(...adoptEvents);
+                  workingState = applyEventsToState(workingState, adoptEvents);
+                }
+              }
+              workingState = maybeCompletePlanAndEmitCrossRepoAdopt(
+                workingState,
+                ctx,
+                command.projectId,
+                effectivePlan.id,
+                events,
+              );
+            }
+            return { events, outboxEffects, nextState: workingState };
+          }
+
+          // Reject -> for active-plan deferred patches, discard only the patch proposal;
+          // for awaiting_approval plans, cancel the unapproved plan & nodes.
+          const isDeferredPatchReject =
+            pendingPatch !== null ||
+            (decision.reason === "plan_patch" && plan.status !== "awaiting_approval");
+          if (!isDeferredPatchReject) {
+            let setPlanCancelled = false;
+            for (const node of planNodes) {
+              if (node.status !== "cancelled") {
+                events.push({
+                  eventId: ctx.nextId(),
+                  projectId: command.projectId,
+                  repoId: node.repoId,
+                  aggregateKind: "plan",
+                  aggregateId: plan.id,
+                  eventType: "ExecutionPlanNodeUpdated",
+                  eventVersion: 1,
+                  commandId: ctx.commandId,
+                  createdAt: ctx.now,
+                  payload: {
+                    planId: plan.id,
+                    node: { ...node, status: "cancelled" },
+                    ...(!setPlanCancelled ? { planStatus: "cancelled" as const } : {}),
+                  },
+                });
+                setPlanCancelled = true;
+              }
+            }
+            if (!setPlanCancelled && planNodes[0]) {
+              events.push({
+                eventId: ctx.nextId(),
+                projectId: command.projectId,
+                repoId: planNodes[0].repoId,
+                aggregateKind: "plan",
+                aggregateId: plan.id,
+                eventType: "ExecutionPlanNodeUpdated",
+                eventVersion: 1,
+                commandId: ctx.commandId,
+                createdAt: ctx.now,
+                payload: {
+                  planId: plan.id,
+                  node: planNodes[0],
+                  planStatus: "cancelled",
+                },
+              });
+            }
+          }
           break;
+        }
       }
 
       return finalizeDecision(state, events, outboxEffects);
@@ -11112,7 +13781,12 @@ export function decide(
         let latestMatchingRun: VerificationRun | undefined;
         for (const runId in state.verificationRuns) {
           const run = state.verificationRuns[runId];
-          if (!run || run.threadId !== tid || run.checkpointRef !== thread.latestCheckpointRef) {
+          if (
+            !run ||
+            run.threadId !== tid ||
+            isIntegrationTrainRun(run) ||
+            run.checkpointRef !== thread.latestCheckpointRef
+          ) {
             continue;
           }
           if (!latestMatchingRun || run.startedAt >= latestMatchingRun.startedAt) {
@@ -11145,6 +13819,15 @@ export function decide(
 
         if (qualifiesForAutoReverify) {
           const runId = ctx.nextId();
+          const planVerificationExtras = resolvePlanVerificationPayloadExtras(
+            state,
+            thread,
+            planNode,
+          );
+          const inheritedProof = resolveInheritedProofExtras(
+            planVerificationExtras,
+            latestMatchingRun,
+          );
           const newRun = buildQueuedVerificationRun({
             id: runId,
             projectId: command.projectId,
@@ -11156,6 +13839,12 @@ export function decide(
             requestedScope: "full_adoptable",
             baseRef: command.baseRef,
             baseTarget: "local",
+            ...(inheritedProof.proofMode !== undefined
+              ? { proofMode: inheritedProof.proofMode }
+              : {}),
+            ...(inheritedProof.reproCommandIds !== undefined
+              ? { reproCommandIds: inheritedProof.reproCommandIds }
+              : {}),
             startedAt: ctx.now,
           });
           events.push({
@@ -11186,6 +13875,8 @@ export function decide(
               baseTarget: "local",
               baseRef: command.baseRef,
               captureManualCheckpoint: false,
+              ...planVerificationExtras,
+              ...inheritedProof,
             },
           });
         }
@@ -11428,6 +14119,11 @@ export function decide(
         sandboxMode: command.sandboxMode !== undefined ? command.sandboxMode : existing.sandboxMode,
         envFingerprint:
           command.envFingerprint !== undefined ? command.envFingerprint : existing.envFingerprint,
+        ...(command.redGreenProof !== undefined
+          ? { redGreenProof: command.redGreenProof }
+          : existing.redGreenProof !== undefined
+            ? { redGreenProof: existing.redGreenProof }
+            : {}),
         endedAt,
       };
 
@@ -11528,12 +14224,16 @@ export function decide(
       const planNode = findPlanNode(state, thread.planId, thread.planNodeId);
 
       if (recordedRun.status === "passed") {
-        // Supersede any stale repair_exhausted decisions on this thread once verification passes.
+        // Supersede any stale thread-level repair_exhausted decisions once verification passes,
+        // while keeping integration-train repair_exhausted decisions intact until the train re-queues or settles.
         for (const prevHalt of findPendingDecisionsByThreadAndKind(
           state,
           thread.id,
           "repair_exhausted",
         )) {
+          if (state.integrationTrains[prevHalt.sourceRefId]) {
+            continue;
+          }
           emitInvalidateDecision(ctx, prevHalt, "superseded", "verification_passed", events);
         }
         const alreadyAdopted = isThreadAdopted(state, command.projectId, thread, recordedRun);
@@ -11590,6 +14290,15 @@ export function decide(
             ) {
               queuedAutoReverify = true;
               const newRunId = ctx.nextId();
+              const planVerificationExtras = resolvePlanVerificationPayloadExtras(
+                state,
+                thread,
+                planNode,
+              );
+              const inheritedProof = resolveInheritedProofExtras(
+                planVerificationExtras,
+                recordedRun,
+              );
               const queuedRun = buildQueuedVerificationRun({
                 id: newRunId,
                 projectId: command.projectId,
@@ -11601,6 +14310,12 @@ export function decide(
                 requestedScope: "full_adoptable",
                 baseRef: recordedRun.baseRef,
                 baseTarget: "local",
+                ...(inheritedProof.proofMode !== undefined
+                  ? { proofMode: inheritedProof.proofMode }
+                  : {}),
+                ...(inheritedProof.reproCommandIds !== undefined
+                  ? { reproCommandIds: inheritedProof.reproCommandIds }
+                  : {}),
                 startedAt: ctx.now,
               });
               events.push({
@@ -11631,13 +14346,19 @@ export function decide(
                   baseTarget: "local",
                   baseRef: recordedRun.baseRef,
                   captureManualCheckpoint: false,
+                  ...planVerificationExtras,
+                  ...inheritedProof,
                 },
               });
             }
           } else if (
             !alreadyAdopted &&
             !hasDownstreamAuditNode(state, thread.planId, thread.planNodeId) &&
-            !isUnsettledArenaParticipant(state, thread)
+            !isUnsettledArenaParticipant(state, thread) &&
+            !(
+              thread.planId &&
+              isMultiRepoExecutionPlan(state.executionPlanNodes[thread.planId] ?? [])
+            )
           ) {
             emitUpsertDecisionEvent(
               ctx,
@@ -11686,29 +14407,342 @@ export function decide(
           );
         }
 
-        const satisfiesPlanBarrier =
-          planNode !== undefined &&
-          (planNode.stage === "contract" ? true : recordedRun.adoptable === true);
-        if (planNode && thread.planId && satisfiesPlanBarrier) {
-          events.push({
-            eventId: ctx.nextId(),
-            projectId: command.projectId,
-            repoId: planNode.repoId,
-            aggregateKind: "plan",
-            aggregateId: thread.planId,
-            eventType: "ExecutionPlanNodeUpdated",
-            eventVersion: 1,
-            commandId: ctx.commandId,
-            createdAt: ctx.now,
-            payload: {
-              planId: thread.planId,
-              node: {
-                ...planNode,
-                status: "verified",
-                verifiedRunId: recordedRun.id,
+        if (planNode && thread.planId) {
+          const plan = state.executionPlans[thread.planId];
+          const planNodes = state.executionPlanNodes[thread.planId] ?? [];
+          if (planNode.stage === "contract") {
+            const hasLockingDownstream = planNodes.some(
+              (n) => n.dependsOn.includes(planNode.nodeId) && n.lockUpstreamTests,
+            );
+            const requiresTests = plan?.template === "contract_separated" || hasLockingDownstream;
+            const touchedTests = recordedRun.testDelta.touchedTestPaths ?? [];
+            if (requiresTests && touchedTests.length === 0) {
+              for (const prevHalt of findPendingDecisionsByThreadAndKind(
+                state,
+                thread.id,
+                "repair_exhausted",
+              )) {
+                emitInvalidateDecision(
+                  ctx,
+                  prevHalt,
+                  "superseded",
+                  "superseded_by_new_halt",
+                  events,
+                );
+              }
+              const missingTestsDecision = buildRepairExhaustedDecision(
+                state,
+                ctx,
+                thread,
+                recordedRun,
+                "contract_missing_tests",
+                effectiveTrust,
+              );
+              events.push({
+                eventId: ctx.nextId(),
+                projectId: command.projectId,
+                repoId: recordedRun.repoId,
+                aggregateKind: "verification",
+                aggregateId: thread.id,
+                eventType: "RepairLoopHalted",
+                eventVersion: 1,
+                commandId: ctx.commandId,
+                createdAt: ctx.now,
+                payload: {
+                  threadId: thread.id,
+                  verificationRunId: recordedRun.id,
+                  reason: "contract_missing_tests",
+                  attemptsUsed: threadEvidence.repairAttemptsSinceUser,
+                  decisionId: missingTestsDecision.id,
+                },
+              });
+              emitUpsertDecisionEvent(ctx, missingTestsDecision, events);
+              events.push({
+                eventId: ctx.nextId(),
+                projectId: command.projectId,
+                repoId: planNode.repoId,
+                aggregateKind: "plan",
+                aggregateId: thread.planId,
+                eventType: "ExecutionPlanNodeUpdated",
+                eventVersion: 1,
+                commandId: ctx.commandId,
+                createdAt: ctx.now,
+                payload: {
+                  planId: thread.planId,
+                  node: { ...planNode, status: "blocked" },
+                  planStatus: "blocked",
+                },
+              });
+              return finalizeDecision(state, events, outboxEffects);
+            }
+
+            events.push({
+              eventId: ctx.nextId(),
+              projectId: command.projectId,
+              repoId: planNode.repoId,
+              aggregateKind: "plan",
+              aggregateId: thread.planId,
+              eventType: "ExecutionPlanNodeUpdated",
+              eventVersion: 1,
+              commandId: ctx.commandId,
+              createdAt: ctx.now,
+              payload: {
+                planId: thread.planId,
+                node: {
+                  ...planNode,
+                  status: "verified",
+                  verifiedRunId: recordedRun.id,
+                  lockedTestPaths: [...touchedTests],
+                },
               },
-            },
-          });
+            });
+            let workingState = applyEventsToState(state, events);
+            workingState = launchReadyPlanNodes(
+              workingState,
+              ctx,
+              command.projectId,
+              thread.planId,
+              events,
+              outboxEffects,
+            );
+            workingState = maybeCompletePlanAndEmitCrossRepoAdopt(
+              workingState,
+              ctx,
+              command.projectId,
+              thread.planId,
+              events,
+            );
+            return { events, outboxEffects, nextState: workingState };
+          }
+
+          if (recordedRun.adoptable) {
+            const prevVerifiedRunId = planNode.verifiedRunId;
+            events.push({
+              eventId: ctx.nextId(),
+              projectId: command.projectId,
+              repoId: planNode.repoId,
+              aggregateKind: "plan",
+              aggregateId: thread.planId,
+              eventType: "ExecutionPlanNodeUpdated",
+              eventVersion: 1,
+              commandId: ctx.commandId,
+              createdAt: ctx.now,
+              payload: {
+                planId: thread.planId,
+                node: {
+                  ...planNode,
+                  status: "verified",
+                  verifiedRunId: recordedRun.id,
+                },
+              },
+            });
+            let workingState = applyEventsToState(state, events);
+            if (!queuedAutoReverify) {
+              const currentPlan = workingState.executionPlans[thread.planId];
+              const currentNodes = workingState.executionPlanNodes[thread.planId] ?? [];
+              if (
+                currentPlan &&
+                prevVerifiedRunId !== null &&
+                prevVerifiedRunId !== recordedRun.id
+              ) {
+                for (const auditNode of currentNodes) {
+                  if (
+                    auditNode.stage !== "audit" ||
+                    !auditNode.dependsOn.includes(planNode.nodeId) ||
+                    (auditNode.status !== "running" &&
+                      auditNode.status !== "verifying" &&
+                      auditNode.status !== "verified" &&
+                      auditNode.status !== "blocked")
+                  ) {
+                    continue;
+                  }
+                  const supersededEvents: DomainEvent[] = [];
+                  interruptSupersededPlanAuditTurn(
+                    workingState,
+                    ctx,
+                    command.projectId,
+                    auditNode.assignedThreadId,
+                    supersededEvents,
+                  );
+                  for (const dec of Object.values(workingState.decisions)) {
+                    if (
+                      dec.status === "pending" &&
+                      dec.kind === "adopt" &&
+                      dec.projectId === command.projectId &&
+                      (dec.sourceRefId === prevVerifiedRunId ||
+                        dec.sourceRefId === thread.planId ||
+                        dec.threadId === thread.id)
+                    ) {
+                      emitInvalidateDecision(
+                        ctx,
+                        dec,
+                        "superseded",
+                        "superseded_by_reverification",
+                        supersededEvents,
+                      );
+                    }
+                  }
+                  if (supersededEvents.length > 0) {
+                    events.push(...supersededEvents);
+                    workingState = applyEventsToState(workingState, supersededEvents);
+                  }
+                  if (auditNode.dependsOn.length === 1) {
+                    const projectForCap = workingState.projects[command.projectId];
+                    if (
+                      projectForCap &&
+                      countRunningWorkers(workingState, command.projectId) >=
+                        projectForCap.maxConcurrentWorkers
+                    ) {
+                      const hasOtherBlocked = currentNodes.some(
+                        (n) => n.nodeId !== auditNode.nodeId && n.status === "blocked",
+                      );
+                      const readyEv: DomainEvent = {
+                        eventId: ctx.nextId(),
+                        projectId: command.projectId,
+                        repoId: auditNode.repoId,
+                        aggregateKind: "plan",
+                        aggregateId: currentPlan.id,
+                        eventType: "ExecutionPlanNodeUpdated",
+                        eventVersion: 1,
+                        commandId: ctx.commandId,
+                        createdAt: ctx.now,
+                        payload: {
+                          planId: currentPlan.id,
+                          node: {
+                            ...auditNode,
+                            status: "ready",
+                            assignedThreadId: null,
+                            verifiedRunId: null,
+                          },
+                          ...((currentPlan.status === "completed" ||
+                            currentPlan.status === "blocked") &&
+                          !hasOtherBlocked
+                            ? { planStatus: "running" as const }
+                            : {}),
+                        },
+                      };
+                      events.push(readyEv);
+                      workingState = applyEventsToState(workingState, [readyEv]);
+                    } else {
+                      workingState = spawnPlanNodeWorker(
+                        workingState,
+                        ctx,
+                        command.projectId,
+                        currentPlan,
+                        auditNode,
+                        events,
+                        outboxEffects,
+                        {
+                          fromCommitOverride:
+                            recordedRun.verifiedCommitSha ?? recordedRun.checkpointRef,
+                        },
+                      );
+                    }
+                  } else {
+                    for (const oldTrain of Object.values(workingState.integrationTrains)) {
+                      if (
+                        oldTrain.planId === currentPlan.id &&
+                        oldTrain.targetNodeId === auditNode.nodeId
+                      ) {
+                        for (const decKind of ["adopt", "repair_exhausted"] as const) {
+                          const oldDec = findPendingDecisionBySourceRef(
+                            workingState,
+                            decKind,
+                            oldTrain.id,
+                          );
+                          if (oldDec) {
+                            const invEvents: DomainEvent[] = [];
+                            emitInvalidateDecision(
+                              ctx,
+                              oldDec,
+                              "superseded",
+                              "superseded_by_reverification",
+                              invEvents,
+                            );
+                            events.push(...invEvents);
+                            workingState = applyEventsToState(workingState, invEvents);
+                          }
+                        }
+                      }
+                    }
+                    const latestNodes = workingState.executionPlanNodes[currentPlan.id] ?? [];
+                    const nodeById = new Map(latestNodes.map((n) => [n.nodeId, n]));
+                    const allParentsReady = auditNode.dependsOn.every((depId) => {
+                      const parent = nodeById.get(depId);
+                      return (
+                        parent?.status === "verified" &&
+                        (!parent.assignedThreadId ||
+                          !hasInflightVerificationForThread(workingState, parent.assignedThreadId))
+                      );
+                    });
+                    if (allParentsReady) {
+                      const refreshedPlan =
+                        workingState.executionPlans[currentPlan.id] ?? currentPlan;
+                      const latestAuditNode = nodeById.get(auditNode.nodeId) ?? auditNode;
+                      workingState = queueIntegrationTrainForPlanAuditNode(
+                        workingState,
+                        ctx,
+                        command.projectId,
+                        refreshedPlan,
+                        latestAuditNode,
+                        events,
+                        outboxEffects,
+                      );
+                    } else {
+                      const refreshedPlan =
+                        workingState.executionPlans[currentPlan.id] ?? currentPlan;
+                      const hasOtherBlocked = latestNodes.some(
+                        (n) => n.nodeId !== auditNode.nodeId && n.status === "blocked",
+                      );
+                      const resetEv: DomainEvent = {
+                        eventId: ctx.nextId(),
+                        projectId: command.projectId,
+                        repoId: auditNode.repoId,
+                        aggregateKind: "plan",
+                        aggregateId: currentPlan.id,
+                        eventType: "ExecutionPlanNodeUpdated",
+                        eventVersion: 1,
+                        commandId: ctx.commandId,
+                        createdAt: ctx.now,
+                        payload: {
+                          planId: currentPlan.id,
+                          node: {
+                            ...auditNode,
+                            status: "pending",
+                            assignedThreadId: null,
+                            verifiedRunId: null,
+                          },
+                          ...((refreshedPlan.status === "completed" ||
+                            refreshedPlan.status === "blocked") &&
+                          !hasOtherBlocked
+                            ? { planStatus: "running" as const }
+                            : {}),
+                        },
+                      };
+                      events.push(resetEv);
+                      workingState = applyEventsToState(workingState, [resetEv]);
+                    }
+                  }
+                }
+              }
+              workingState = launchReadyPlanNodes(
+                workingState,
+                ctx,
+                command.projectId,
+                thread.planId,
+                events,
+                outboxEffects,
+              );
+              workingState = maybeCompletePlanAndEmitCrossRepoAdopt(
+                workingState,
+                ctx,
+                command.projectId,
+                thread.planId,
+                events,
+              );
+            }
+            return { events, outboxEffects, nextState: workingState };
+          }
         }
         return finalizeDecision(state, events, outboxEffects);
       }
@@ -12102,6 +15136,108 @@ export function decide(
           }
         }
       }
+      for (const trainId of command.trainIds ?? []) {
+        const train = state.integrationTrains[trainId];
+        if (
+          !train ||
+          train.projectId !== command.projectId ||
+          (train.status !== "queued" && train.status !== "running")
+        ) {
+          continue;
+        }
+        events.push({
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: train.repoId,
+          aggregateKind: "verification",
+          aggregateId: train.id,
+          eventType: "IntegrationTrainUpdated",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: endedAt,
+          payload: {
+            train: {
+              ...train,
+              status: "interrupted",
+              updatedAt: endedAt,
+            },
+          },
+        });
+        if (train.planId && train.targetNodeId) {
+          const plan = state.executionPlans[train.planId];
+          const planNode = findPlanNode(state, train.planId, train.targetNodeId);
+          if (planNode && (planNode.status === "running" || planNode.status === "verifying")) {
+            const shouldBlockPlan = plan?.status === "running" && !blockedPlans.has(train.planId);
+            events.push({
+              eventId: ctx.nextId(),
+              projectId: command.projectId,
+              repoId: planNode.repoId,
+              aggregateKind: "plan",
+              aggregateId: train.planId,
+              eventType: "ExecutionPlanNodeUpdated",
+              eventVersion: 1,
+              commandId: ctx.commandId,
+              createdAt: endedAt,
+              payload: {
+                planId: train.planId,
+                node: { ...planNode, status: "blocked" },
+                ...(shouldBlockPlan ? { planStatus: "blocked" as const } : {}),
+              },
+            });
+            blockedPlans.add(train.planId);
+          }
+          if (!findPendingDecisionBySourceRef(state, "repair_exhausted", train.id)) {
+            let trustLevel: TrustLevel = "trusted";
+            for (const member of train.members) {
+              if (resolveThreadTrustLevel(state, member.threadId) === "untrusted") {
+                trustLevel = "untrusted";
+                break;
+              }
+            }
+            emitUpsertDecisionEvent(
+              ctx,
+              buildIntegrationTrainRepairDecision({
+                state,
+                ctx,
+                train: { ...train, status: "interrupted", updatedAt: endedAt },
+                reason: command.reason,
+                trustLevel,
+              }),
+              events,
+            );
+          }
+        }
+      }
+      for (const workspaceRunId of command.workspaceRunIds ?? []) {
+        const run = state.workspaceVerificationRuns[workspaceRunId];
+        if (
+          !run ||
+          run.projectId !== command.projectId ||
+          (run.status !== "queued" &&
+            run.status !== "awaiting_approval" &&
+            run.status !== "running")
+        ) {
+          continue;
+        }
+        events.push({
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "verification",
+          aggregateId: run.id,
+          eventType: "WorkspaceVerificationRecorded",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: endedAt,
+          payload: {
+            run: {
+              ...run,
+              status: "interrupted",
+              endedAt,
+            },
+          },
+        });
+      }
       return finalizeDecision(state, events, outboxEffects);
     }
 
@@ -12123,6 +15259,69 @@ export function decide(
           `Target thread ${command.targetThreadId} not found in project ${command.projectId}`,
         );
       }
+      const auditNode = findPlanNode(state, reviewerThread.planId, reviewerThread.planNodeId);
+      let fanInMatchingTrain: IntegrationTrain | undefined;
+      if (auditNode && reviewerThread.planId && auditNode.stage === "audit") {
+        if (auditNode.assignedThreadId && auditNode.assignedThreadId !== reviewerThread.id) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `Audit review for plan node ${auditNode.nodeId} must come from assigned thread ${auditNode.assignedThreadId} (got ${reviewerThread.id}).`,
+          );
+        }
+        const planNodes = state.executionPlanNodes[reviewerThread.planId] ?? [];
+        if (auditNode.dependsOn.length > 1) {
+          fanInMatchingTrain = Object.values(state.integrationTrains).find(
+            (t) =>
+              t.projectId === command.projectId &&
+              t.planId === reviewerThread.planId &&
+              t.targetNodeId === auditNode.nodeId &&
+              t.status === "passed" &&
+              t.adoptable &&
+              t.combinedTreeHash === command.targetTreeHash,
+          );
+          if (!fanInMatchingTrain) {
+            throw new OrchestratorError(
+              "INVALID_STATE",
+              `Fan-in audit review targetTreeHash (${command.targetTreeHash}) does not match any passed IntegrationTrain combinedTreeHash for plan node ${auditNode.nodeId}.`,
+            );
+          }
+          const validFanInTarget =
+            fanInMatchingTrain.members.some((m) => m.threadId === targetThread.id) ||
+            auditNode.dependsOn.some(
+              (depId) =>
+                planNodes.find((n) => n.nodeId === depId)?.assignedThreadId === targetThread.id,
+            );
+          if (!validFanInTarget) {
+            throw new OrchestratorError(
+              "INVALID_STATE",
+              `Fan-in audit review targetThreadId (${targetThread.id}) is not a parent member of plan node ${auditNode.nodeId}.`,
+            );
+          }
+        } else if (auditNode.dependsOn.length === 1) {
+          const parentNode = planNodes.find((n) => n.nodeId === auditNode.dependsOn[0]);
+          if (parentNode) {
+            if (!parentNode.assignedThreadId || parentNode.assignedThreadId !== targetThread.id) {
+              throw new OrchestratorError(
+                "INVALID_STATE",
+                `Audit review targetThreadId (${targetThread.id}) does not match parent node ${parentNode.nodeId} assigned thread ${parentNode.assignedThreadId ?? "(none)"}.`,
+              );
+            }
+            const parentRun = findLatestPassedVerificationRunForThread(
+              state,
+              targetThread,
+              parentNode.verifiedRunId,
+              parentNode.stage !== "contract",
+            );
+            if (!parentRun || parentRun.mergedTreeHash !== command.targetTreeHash) {
+              throw new OrchestratorError(
+                "INVALID_STATE",
+                `Audit review targetTreeHash (${command.targetTreeHash}) does not match verified mergedTreeHash (${parentRun?.mergedTreeHash ?? "none"}) for plan node ${auditNode.nodeId}.`,
+              );
+            }
+          }
+        }
+      }
+
       const targetFamilies = new Set<ModelFamily>(collectThreadFamilyHistory(targetThread));
       const independence: ReviewIndependence = targetFamilies.has(command.reviewerFamily)
         ? "degraded"
@@ -12155,14 +15354,230 @@ export function decide(
         payload: { verdict },
       });
 
+      if (auditNode && reviewerThread.planId && auditNode.stage === "audit") {
+        const currentPlan = state.executionPlans[reviewerThread.planId];
+        if (command.verdict === "approve") {
+          if (auditNode.status !== "verified") {
+            events.push({
+              eventId: ctx.nextId(),
+              projectId: command.projectId,
+              repoId: auditNode.repoId,
+              aggregateKind: "plan",
+              aggregateId: reviewerThread.planId,
+              eventType: "ExecutionPlanNodeUpdated",
+              eventVersion: 1,
+              commandId: ctx.commandId,
+              createdAt,
+              payload: {
+                planId: reviewerThread.planId,
+                node: { ...auditNode, status: "verified" },
+              },
+            });
+          }
+        } else if (
+          command.verdict === "request_changes" &&
+          (auditNode.status === "verified" || currentPlan?.status === "completed")
+        ) {
+          events.push({
+            eventId: ctx.nextId(),
+            projectId: command.projectId,
+            repoId: auditNode.repoId,
+            aggregateKind: "plan",
+            aggregateId: reviewerThread.planId,
+            eventType: "ExecutionPlanNodeUpdated",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt,
+            payload: {
+              planId: reviewerThread.planId,
+              node: {
+                ...auditNode,
+                status: auditNode.status === "verified" ? "running" : auditNode.status,
+              },
+              ...(currentPlan?.status === "completed" ? { planStatus: "running" as const } : {}),
+            },
+          });
+        }
+
+        let workingState = applyEventsToState(state, events);
+        const planNodes = workingState.executionPlanNodes[reviewerThread.planId] ?? [];
+        const multiRepo = isMultiRepoExecutionPlan(planNodes);
+        if (auditNode.dependsOn.length > 1) {
+          const matchingTrain = fanInMatchingTrain;
+          if (matchingTrain && !multiRepo) {
+            const prevAdopt = findPendingDecisionBySourceRef(
+              workingState,
+              "adopt",
+              matchingTrain.id,
+            );
+            if (prevAdopt) {
+              const invEv: DomainEvent[] = [];
+              emitInvalidateDecision(ctx, prevAdopt, "superseded", "audit_verdict_recorded", invEv);
+              events.push(...invEv);
+              workingState = applyEventsToState(workingState, invEv);
+            }
+            let trustLevel: TrustLevel = "trusted";
+            for (const member of matchingTrain.members) {
+              if (resolveThreadTrustLevel(workingState, member.threadId) === "untrusted") {
+                trustLevel = "untrusted";
+                break;
+              }
+            }
+            const adoptEv: DomainEvent[] = [];
+            emitUpsertDecisionEvent(
+              ctx,
+              buildIntegrationTrainAdoptDecision({
+                state: workingState,
+                ctx,
+                train: matchingTrain,
+                trustLevel,
+                reviewVerdict: verdict,
+              }),
+              adoptEv,
+            );
+            events.push(...adoptEv);
+            workingState = applyEventsToState(workingState, adoptEv);
+          }
+          if (multiRepo && command.verdict !== "approve") {
+            const updatedPlan = workingState.executionPlans[reviewerThread.planId];
+            if (updatedPlan) {
+              const prevCrossAdopt = findPendingDecisionBySourceRef(
+                workingState,
+                "adopt",
+                updatedPlan.id,
+              );
+              if (prevCrossAdopt) {
+                const invEv: DomainEvent[] = [];
+                emitInvalidateDecision(
+                  ctx,
+                  prevCrossAdopt,
+                  "superseded",
+                  "audit_verdict_recorded",
+                  invEv,
+                );
+                events.push(...invEv);
+                workingState = applyEventsToState(workingState, invEv);
+              }
+              let trustLevel: TrustLevel = "trusted";
+              for (const n of planNodes) {
+                if (
+                  n.assignedThreadId &&
+                  resolveThreadTrustLevel(workingState, n.assignedThreadId) === "untrusted"
+                ) {
+                  trustLevel = "untrusted";
+                  break;
+                }
+              }
+              const carriedCommits = collectCarriedOverCrossRepoAdoptedCommits(
+                workingState,
+                updatedPlan.id,
+                planNodes,
+              );
+              const crossEv: DomainEvent[] = [];
+              emitUpsertDecisionEvent(
+                ctx,
+                buildCrossRepoAdoptDecision({
+                  state: workingState,
+                  ctx,
+                  plan: updatedPlan,
+                  nodes: planNodes,
+                  trustLevel,
+                  reviewVerdict: verdict,
+                  steerThreadId: targetThread.id,
+                  ...(Object.keys(carriedCommits).length > 0
+                    ? { adoptedCommitsByRepoId: carriedCommits }
+                    : {}),
+                }),
+                crossEv,
+              );
+              events.push(...crossEv);
+              workingState = applyEventsToState(workingState, crossEv);
+            }
+          }
+          if (command.verdict === "approve") {
+            workingState = maybeCompletePlanAndEmitCrossRepoAdopt(
+              workingState,
+              ctx,
+              command.projectId,
+              reviewerThread.planId,
+              events,
+              verdict,
+            );
+          }
+          return { events, outboxEffects, nextState: workingState };
+        }
+        if (multiRepo && command.verdict !== "approve") {
+          const updatedPlan = workingState.executionPlans[reviewerThread.planId];
+          if (updatedPlan) {
+            const prevCrossAdopt = findPendingDecisionBySourceRef(
+              workingState,
+              "adopt",
+              updatedPlan.id,
+            );
+            if (prevCrossAdopt) {
+              const invEv: DomainEvent[] = [];
+              emitInvalidateDecision(
+                ctx,
+                prevCrossAdopt,
+                "superseded",
+                "audit_verdict_recorded",
+                invEv,
+              );
+              events.push(...invEv);
+              workingState = applyEventsToState(workingState, invEv);
+            }
+            let trustLevel: TrustLevel = "trusted";
+            for (const n of planNodes) {
+              if (
+                n.assignedThreadId &&
+                resolveThreadTrustLevel(workingState, n.assignedThreadId) === "untrusted"
+              ) {
+                trustLevel = "untrusted";
+                break;
+              }
+            }
+            const carriedCommits = collectCarriedOverCrossRepoAdoptedCommits(
+              workingState,
+              updatedPlan.id,
+              planNodes,
+            );
+            const crossEv: DomainEvent[] = [];
+            emitUpsertDecisionEvent(
+              ctx,
+              buildCrossRepoAdoptDecision({
+                state: workingState,
+                ctx,
+                plan: updatedPlan,
+                nodes: planNodes,
+                trustLevel,
+                reviewVerdict: verdict,
+                steerThreadId: targetThread.id,
+                ...(Object.keys(carriedCommits).length > 0
+                  ? { adoptedCommitsByRepoId: carriedCommits }
+                  : {}),
+              }),
+              crossEv,
+            );
+            events.push(...crossEv);
+            workingState = applyEventsToState(workingState, crossEv);
+          }
+          return { events, outboxEffects, nextState: workingState };
+        }
+      }
+
+      const planIsMultiRepo =
+        targetThread.planId !== null &&
+        targetThread.planId !== undefined &&
+        isMultiRepoExecutionPlan(state.executionPlanNodes[targetThread.planId] ?? []);
       if (
+        !planIsMultiRepo &&
         hasDownstreamAuditNode(state, targetThread.planId, targetThread.planNodeId) &&
         !isUnsettledArenaParticipant(state, targetThread)
       ) {
         let latestRun: VerificationRun | undefined;
         for (const runId in state.verificationRuns) {
           const r = state.verificationRuns[runId];
-          if (!r || r.threadId !== targetThread.id) {
+          if (!r || r.threadId !== targetThread.id || isIntegrationTrainRun(r)) {
             continue;
           }
           if (
@@ -12208,6 +15623,18 @@ export function decide(
             events,
           );
         }
+      }
+      if (reviewerThread.planId && auditNode?.stage === "audit") {
+        let workingState = applyEventsToState(state, events);
+        workingState = maybeCompletePlanAndEmitCrossRepoAdopt(
+          workingState,
+          ctx,
+          command.projectId,
+          reviewerThread.planId,
+          events,
+          verdict,
+        );
+        return { events, outboxEffects, nextState: workingState };
       }
       return finalizeDecision(state, events, outboxEffects);
     }
@@ -12326,6 +15753,7 @@ export function decide(
         makeThreadStatusEvent(ctx, command.projectId, worker.id, "running"),
       );
       invalidatePendingVerificationApprovals(state, ctx, worker.id, "worker_steered", events);
+      invalidateAffectedIntegrationTrainsForThread(state, ctx, worker.id, "worker_steered", events);
       for (const kind of ["adopt", "question"] as const) {
         for (const dec of findPendingDecisionsByThreadAndKind(state, worker.id, kind)) {
           emitInvalidateDecision(ctx, dec, "superseded", "worker_steered", events);
@@ -12344,6 +15772,1342 @@ export function decide(
           text: command.feedbackPrompt,
         },
       });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "RequestIntegrationTrainApproval": {
+      if (!state.projects[command.projectId]) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
+      }
+      const existingTrain = state.integrationTrains[command.trainId];
+      if (!existingTrain || existingTrain.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `IntegrationTrain ${command.trainId} not found in project ${command.projectId}`,
+        );
+      }
+      const effectiveSpecHash = command.specHash ?? existingTrain.specHash;
+      const effectiveBaseTarget: "local" | "remote" =
+        command.baseTarget ??
+        existingTrain.baseTarget ??
+        (command.baseRef?.startsWith("refs/remotes/") ? "remote" : "local");
+      const awaitingRun: VerificationRun = {
+        ...buildQueuedVerificationRun({
+          id: command.runId,
+          projectId: command.projectId,
+          repoId: command.repoId,
+          threadId: command.threadId,
+          turnId: null,
+          checkpointRef: `refs/anyprojects/trains/${command.projectId}/${command.trainId}`,
+          specHash: effectiveSpecHash,
+          requestedScope: "full_adoptable",
+          baseRef: command.baseRef,
+          baseTarget: effectiveBaseTarget,
+          startedAt: ctx.now,
+        }),
+        baseSha: command.baseSha,
+        headTreeHash: command.combinedTreeHash,
+        mergedTreeHash: command.combinedTreeHash,
+        verifiedCommitSha: command.verifiedCommitSha,
+        testDelta: command.testDelta,
+        sandboxMode: command.sandboxMode,
+        status: "awaiting_approval",
+      };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: command.repoId,
+        aggregateKind: "verification",
+        aggregateId: awaitingRun.id,
+        eventType: "VerificationQueued",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { run: awaitingRun },
+      });
+      const updatedTrain: IntegrationTrain = {
+        ...existingTrain,
+        baseTarget: effectiveBaseTarget,
+        baseRef: command.baseRef,
+        baseSha: command.baseSha,
+        combinedTreeHash: command.combinedTreeHash,
+        verifiedCommitSha: command.verifiedCommitSha,
+        verificationRunId: awaitingRun.id,
+        specHash: effectiveSpecHash,
+        status: "running",
+        updatedAt: ctx.now,
+      };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: command.repoId,
+        aggregateKind: "verification",
+        aggregateId: updatedTrain.id,
+        eventType: "IntegrationTrainUpdated",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { train: updatedTrain },
+      });
+      const prevApproval = findPendingDecisionBySourceRef(state, "permission", updatedTrain.id);
+      if (prevApproval) {
+        emitInvalidateDecision(
+          ctx,
+          prevApproval,
+          "superseded",
+          "superseded_by_new_approval",
+          events,
+        );
+      }
+      let trustLevel: TrustLevel = "trusted";
+      for (const member of updatedTrain.members) {
+        if (resolveThreadTrustLevel(state, member.threadId) === "untrusted") {
+          trustLevel = "untrusted";
+          break;
+        }
+      }
+      const decisionId = command.decisionId ?? ctx.nextId();
+      emitUpsertDecisionEvent(
+        ctx,
+        buildIntegrationTrainPermissionDecision({
+          state,
+          ctx,
+          decisionId,
+          train: updatedTrain,
+          runId: awaitingRun.id,
+          baseSha: command.baseSha,
+          combinedTreeHash: command.combinedTreeHash,
+          sandboxMode: command.sandboxMode,
+          reason: command.reason,
+          trustLevel,
+          verificationSurfaceTouched: command.testDelta.verificationSurfaceTouched,
+        }),
+        events,
+      );
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "RecordIntegrationTrain": {
+      if (!state.projects[command.projectId]) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
+      }
+      if (command.verificationRun) {
+        events.push({
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: command.verificationRun.repoId,
+          aggregateKind: "verification",
+          aggregateId: command.verificationRun.id,
+          eventType: "VerificationRecorded",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: { run: command.verificationRun },
+        });
+      } else {
+        const existingTrain = state.integrationTrains[command.train.id];
+        const linkedRun = existingTrain?.verificationRunId
+          ? state.verificationRuns[existingTrain.verificationRunId]
+          : undefined;
+        if (linkedRun && isVerificationRunInflight(linkedRun.status)) {
+          emitVerificationInterrupted(ctx, linkedRun, "integration_train_halted", events);
+        }
+      }
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: command.train.repoId,
+        aggregateKind: "verification",
+        aggregateId: command.train.id,
+        eventType: "IntegrationTrainUpdated",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { train: command.train },
+      });
+      let workingState = applyEventsToState(state, events);
+      if (command.train.status === "passed" && command.train.adoptable) {
+        if (command.train.planId && command.train.targetNodeId) {
+          const plan = workingState.executionPlans[command.train.planId];
+          const targetNode = findPlanNode(
+            workingState,
+            command.train.planId,
+            command.train.targetNodeId,
+          );
+          const planNodes = workingState.executionPlanNodes[command.train.planId] ?? [];
+          const nodeById = new Map(planNodes.map((n) => [n.nodeId, n]));
+          const parentsReady =
+            targetNode?.dependsOn.every((depId) => {
+              const parent = nodeById.get(depId);
+              return (
+                parent?.status === "verified" &&
+                (!parent.assignedThreadId ||
+                  !hasInflightVerificationForThread(workingState, parent.assignedThreadId))
+              );
+            }) === true;
+          if (
+            plan &&
+            plan.projectId === command.projectId &&
+            plan.status === "running" &&
+            targetNode &&
+            targetNode.stage === "audit" &&
+            targetNode.assignedThreadId === null &&
+            parentsReady &&
+            (targetNode.status === "pending" ||
+              targetNode.status === "ready" ||
+              targetNode.status === "verifying")
+          ) {
+            const capProject = workingState.projects[command.projectId];
+            if (
+              !capProject ||
+              countRunningWorkers(workingState, command.projectId) < capProject.maxConcurrentWorkers
+            ) {
+              workingState = spawnPlanNodeWorker(
+                workingState,
+                ctx,
+                command.projectId,
+                plan,
+                targetNode,
+                events,
+                outboxEffects,
+                {
+                  fromCommitOverride: command.train.verifiedCommitSha,
+                  train: command.train,
+                },
+              );
+            }
+          }
+        } else {
+          const prevAdopt = findPendingDecisionBySourceRef(workingState, "adopt", command.train.id);
+          if (prevAdopt) {
+            emitInvalidateDecision(
+              ctx,
+              prevAdopt,
+              "superseded",
+              "superseded_by_new_train_result",
+              events,
+            );
+          }
+          let trustLevel: TrustLevel = "trusted";
+          for (const member of command.train.members) {
+            if (resolveThreadTrustLevel(workingState, member.threadId) === "untrusted") {
+              trustLevel = "untrusted";
+              break;
+            }
+          }
+          emitUpsertDecisionEvent(
+            ctx,
+            buildIntegrationTrainAdoptDecision({
+              state: workingState,
+              ctx,
+              train: command.train,
+              trustLevel,
+            }),
+            events,
+          );
+          workingState = applyEventsToState(state, events);
+        }
+      } else if (
+        command.train.status === "unmergeable" ||
+        command.train.status === "failed" ||
+        command.train.status === "error"
+      ) {
+        if (command.train.planId && command.train.targetNodeId) {
+          const targetNode = findPlanNode(
+            workingState,
+            command.train.planId,
+            command.train.targetNodeId,
+          );
+          if (targetNode && targetNode.status !== "verified" && targetNode.status !== "cancelled") {
+            events.push({
+              eventId: ctx.nextId(),
+              projectId: command.projectId,
+              repoId: targetNode.repoId,
+              aggregateKind: "plan",
+              aggregateId: command.train.planId,
+              eventType: "ExecutionPlanNodeUpdated",
+              eventVersion: 1,
+              commandId: ctx.commandId,
+              createdAt: ctx.now,
+              payload: {
+                planId: command.train.planId,
+                node: { ...targetNode, status: "blocked" },
+                planStatus: "blocked",
+              },
+            });
+          }
+        }
+        const prevHalt = findPendingDecisionBySourceRef(
+          workingState,
+          "repair_exhausted",
+          command.train.id,
+        );
+        if (prevHalt) {
+          emitInvalidateDecision(ctx, prevHalt, "superseded", "superseded_by_new_halt", events);
+        }
+        let trustLevel: TrustLevel = "trusted";
+        for (const member of command.train.members) {
+          if (resolveThreadTrustLevel(workingState, member.threadId) === "untrusted") {
+            trustLevel = "untrusted";
+            break;
+          }
+        }
+        const haltReason =
+          command.train.status === "unmergeable"
+            ? "integration_train_conflict"
+            : "integration_train_failed";
+        emitUpsertDecisionEvent(
+          ctx,
+          buildIntegrationTrainRepairDecision({
+            state: workingState,
+            ctx,
+            train: command.train,
+            reason: haltReason,
+            trustLevel,
+          }),
+          events,
+        );
+        workingState = applyEventsToState(state, events);
+      }
+      return { events, outboxEffects, nextState: workingState };
+    }
+
+    case "FinalizeIntegrationTrainAdoption": {
+      const existingTrain = state.integrationTrains[command.trainId];
+      if (!existingTrain || existingTrain.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `IntegrationTrain ${command.trainId} not found in project ${command.projectId}`,
+        );
+      }
+      const updatedTrain: IntegrationTrain = {
+        ...existingTrain,
+        status: "adopted",
+        ...(command.adoptedCommit !== undefined ? { adoptedCommit: command.adoptedCommit } : {}),
+        ...(command.prUrl !== undefined ? { prUrl: command.prUrl } : {}),
+        updatedAt: ctx.now,
+      };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: existingTrain.repoId,
+        aggregateKind: "verification",
+        aggregateId: existingTrain.id,
+        eventType: "IntegrationTrainUpdated",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { train: updatedTrain },
+      });
+      if (command.decisionResolution) {
+        const decision = state.decisions[command.decisionResolution.decisionId];
+        if (decision && decision.status === "pending") {
+          events.push({
+            eventId: ctx.nextId(),
+            projectId: command.projectId,
+            repoId: existingTrain.repoId,
+            aggregateKind: "decision",
+            aggregateId: decision.id,
+            eventType: "DecisionResolved",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: {
+              decision: {
+                ...decision,
+                status: "resolved",
+                chosenOptionId: command.decisionResolution.optionId,
+                responseNote: command.decisionResolution.responseNote ?? null,
+                resolvedAt: ctx.now,
+              },
+              optionId: command.decisionResolution.optionId,
+              responseNote: command.decisionResolution.responseNote ?? null,
+              recordToDecisionsDoc: command.decisionResolution.recordToDecisionsDoc ?? false,
+              resolvedAt: ctx.now,
+            },
+          });
+        }
+      }
+      if (command.strategy !== "pr" && !command.prUrl && command.adoptedCommit) {
+        emitThreadsAndTasksMerged(
+          state,
+          ctx,
+          command.projectId,
+          existingTrain.members.map((m) => m.threadId),
+          events,
+        );
+      }
+      emitAdoptedRoutingOutcomes(
+        state,
+        ctx,
+        command.projectId,
+        existingTrain.members.map((m) => m.threadId),
+        events,
+      );
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "RecordCrossRepoLinkedPrs": {
+      const plan = state.executionPlans[command.planId];
+      if (!plan || plan.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `ExecutionPlan ${command.planId} not found in project ${command.projectId}`,
+        );
+      }
+      const nodes = state.executionPlanNodes[plan.id] ?? [];
+      const updatedPlan: ExecutionPlan = {
+        ...plan,
+        linkedPrUrlsByRepoId: {
+          ...(plan.linkedPrUrlsByRepoId ?? {}),
+          ...command.linkedPrUrlsByRepoId,
+        },
+        updatedAt: ctx.now,
+      };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "plan",
+        aggregateId: plan.id,
+        eventType: "ExecutionPlanPatched",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          plan: updatedPlan,
+          nodes,
+          reason: "cross_repo_linked_prs",
+        },
+      });
+      const pendingCrossRepoAdopt = findPendingDecisionBySourceRef(state, "adopt", plan.id);
+      if (pendingCrossRepoAdopt && pendingCrossRepoAdopt.reason === "cross_repo_plan_verified") {
+        const prOption = pendingCrossRepoAdopt.options.find(
+          (o) => o.action === "pr" || o.id === "create_linked_prs" || o.id === "pr",
+        );
+        emitResolveDecisionEvent(
+          ctx,
+          pendingCrossRepoAdopt,
+          prOption?.id ?? "create_linked_prs",
+          null,
+          false,
+          events,
+        );
+      }
+      const adoptedThreadIds = nodes
+        .filter((n) => n.status !== "cancelled" && n.stage !== "audit" && n.assignedThreadId)
+        .map((n) => n.assignedThreadId as string);
+      emitAdoptedRoutingOutcomes(state, ctx, command.projectId, adoptedThreadIds, events);
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "RecordCrossRepoRepoAdopted": {
+      const plan = state.executionPlans[command.planId];
+      if (!plan || plan.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `ExecutionPlan ${command.planId} not found in project ${command.projectId}`,
+        );
+      }
+      if (command.trainId) {
+        const existingTrain = state.integrationTrains[command.trainId];
+        if (
+          existingTrain &&
+          existingTrain.projectId === command.projectId &&
+          existingTrain.status !== "adopted"
+        ) {
+          events.push({
+            eventId: ctx.nextId(),
+            projectId: command.projectId,
+            repoId: existingTrain.repoId,
+            aggregateKind: "verification",
+            aggregateId: existingTrain.id,
+            eventType: "IntegrationTrainUpdated",
+            eventVersion: 1,
+            commandId: ctx.commandId,
+            createdAt: ctx.now,
+            payload: {
+              train: {
+                ...existingTrain,
+                status: "adopted",
+                adoptedCommit: command.adoptedCommit,
+                updatedAt: ctx.now,
+              },
+            },
+          });
+        }
+      }
+      emitThreadsAndTasksMerged(state, ctx, command.projectId, command.threadIds, events);
+      const decision = state.decisions[command.decisionId];
+      if (decision && decision.status === "pending") {
+        const prevCommits = decision.evidence?.adoptedCommitsByRepoId ?? {};
+        const nextCommits: Record<string, string> = {
+          ...prevCommits,
+          [command.repoId]: command.adoptedCommit,
+        };
+        const adoptedSummary = Object.entries(nextCommits)
+          .map(([rId, sha]) => `${rId}@${sha.slice(0, 7)}`)
+          .join(", ");
+        const baseSummary = decision.evidence?.summary
+          ? decision.evidence.summary.replace(/\s*\(Already adopted: [^)]+\)$/, "")
+          : `Cross-repo plan "${plan.title}" verified`;
+        emitUpsertDecisionEvent(
+          ctx,
+          {
+            ...decision,
+            evidence: {
+              ...(decision.evidence ?? {}),
+              adoptedCommitsByRepoId: nextCommits,
+              summary: `${baseSummary} (Already adopted: ${adoptedSummary})`,
+            },
+          },
+          events,
+        );
+      }
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "RecordWorkspaceVerificationResult": {
+      if (!state.projects[command.projectId]) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
+      }
+      const thread = state.threads[command.run.threadId];
+      if (!thread || thread.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Thread ${command.run.threadId} not found in project ${command.projectId}`,
+        );
+      }
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "verification",
+        aggregateId: command.run.id,
+        eventType: "WorkspaceVerificationRecorded",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { run: command.run },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "SubmitExecutionPlan": {
+      const project = state.projects[command.projectId];
+      if (!project) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
+      }
+      if (state.executionPlans[command.planId]) {
+        throw new OrchestratorError(
+          "ALREADY_EXISTS",
+          `ExecutionPlan ${command.planId} already exists`,
+        );
+      }
+      const coord = state.threads[command.coordinatorThreadId];
+      if (!coord || coord.projectId !== command.projectId || coord.role !== "coordinator") {
+        throw new OrchestratorError(
+          "FORBIDDEN",
+          `Caller thread ${command.coordinatorThreadId} is not a coordinator in project ${command.projectId}`,
+        );
+      }
+      const title = command.title.trim();
+      const goal = command.goal.trim();
+      if (title.length === 0 || goal.length === 0) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          "Execution plan title and goal must be non-empty",
+        );
+      }
+
+      const primaryRepo = findPrimaryRepo(state, command.projectId);
+      const validation = validateExecutionPlanSpec({
+        projectId: command.projectId,
+        planId: command.planId,
+        ...(command.template !== undefined ? { template: command.template } : {}),
+        ...(command.planVersion !== undefined ? { planVersion: command.planVersion } : {}),
+        nodes: command.nodes,
+        ...(command.allowedRepoIds !== undefined ? { allowedRepoIds: command.allowedRepoIds } : {}),
+        repositories: state.repositories,
+        verificationSpecs: state.verificationSpecs,
+        primaryRepoId: primaryRepo?.id ?? null,
+      });
+      if (!validation.ok) {
+        throw new OrchestratorError("INVALID_STATE", `${validation.code}: ${validation.message}`, {
+          reason: validation.code,
+        });
+      }
+
+      const permissionEnvelope: PermissionEnvelope = {
+        allowedRepoIds: validation.allowedRepoIds,
+        allowWorktreeMutations: true,
+        allowedVerificationSpecHashes: validation.allowedVerificationSpecHashes,
+        extraAllowedCommands: mergeExtraAllowedCommands([], command.extraAllowedCommands),
+      };
+
+      const plan: ExecutionPlan = {
+        id: command.planId,
+        projectId: command.projectId,
+        coordinatorThreadId: command.coordinatorThreadId,
+        title,
+        goal,
+        template: validation.template,
+        status: "awaiting_approval",
+        permissionEnvelope,
+        revision: 1,
+        planVersion: validation.planVersion,
+        createdAt: ctx.now,
+        updatedAt: ctx.now,
+      };
+
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "plan",
+        aggregateId: plan.id,
+        eventType: "ExecutionPlanSubmitted",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { plan, nodes: validation.nodes },
+      });
+
+      const coordActiveTurn = findActiveTurnForThread(state, coord.id);
+      const trustLevel: TrustLevel =
+        command.trustLevel === "untrusted" || coordActiveTurn?.trustLevel === "untrusted"
+          ? "untrusted"
+          : "trusted";
+      const decisionId = command.decisionId ?? ctx.nextId();
+      emitUpsertDecisionEvent(
+        ctx,
+        buildPlanApprovalDecision({
+          state,
+          ctx,
+          decisionId,
+          plan,
+          nodes: validation.nodes,
+          trustLevel,
+          isPatch: false,
+        }),
+        events,
+      );
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "ProposePlanPatch": {
+      const plan = state.executionPlans[command.planId];
+      if (!plan || plan.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `ExecutionPlan ${command.planId} not found in project ${command.projectId}`,
+        );
+      }
+      if (command.coordinatorThreadId !== undefined) {
+        const caller = state.threads[command.coordinatorThreadId];
+        if (!caller || caller.projectId !== command.projectId || caller.role !== "coordinator") {
+          throw new OrchestratorError(
+            "FORBIDDEN",
+            `Caller thread ${command.coordinatorThreadId} is not a coordinator in project ${command.projectId}`,
+          );
+        }
+      }
+      if (plan.status === "cancelled" || plan.status === "completed") {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Cannot patch ExecutionPlan ${plan.id} in status "${plan.status}"`,
+        );
+      }
+      if (plan.revision !== command.expectedRevision) {
+        throw new OrchestratorError(
+          "VERSION_CONFLICT",
+          `Plan revision conflict on ${plan.id}: expected ${command.expectedRevision}, current is ${plan.revision}`,
+          { currentRevision: plan.revision, expectedRevision: command.expectedRevision },
+        );
+      }
+      const patchReason = command.reason.trim();
+      if (patchReason.length === 0) {
+        throw new OrchestratorError("INVALID_STATE", "Plan patch reason must be non-empty");
+      }
+
+      const existingNodes = state.executionPlanNodes[plan.id] ?? [];
+      const cancelIds = (command.cancelNodeIds ?? [])
+        .map((id) => id.trim())
+        .filter((id) => id.length > 0);
+      const addNodes = command.addNodes ?? [];
+      if (cancelIds.length === 0 && addNodes.length === 0) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          "ProposePlanPatch requires at least one node in addNodes or cancelNodeIds",
+        );
+      }
+
+      const validatedPatch = buildValidatedPlanPatchResult({
+        state,
+        projectId: command.projectId,
+        plan,
+        existingNodes,
+        addNodes,
+        cancelNodeIds: cancelIds,
+      });
+
+      let decisionPlan = plan;
+      let decisionNodes = existingNodes;
+      let deferredPatch: ExecutionPlanPendingPatch | null = null;
+      if (plan.status === "awaiting_approval") {
+        decisionPlan = {
+          ...plan,
+          revision: plan.revision + 1,
+          permissionEnvelope: {
+            ...plan.permissionEnvelope,
+            allowedRepoIds: validatedPatch.updatedAllowedRepoIds,
+            allowedVerificationSpecHashes: validatedPatch.updatedSpecHashes,
+          },
+          updatedAt: ctx.now,
+        };
+        decisionNodes = [...validatedPatch.mergedNodes];
+        events.push({
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "plan",
+          aggregateId: plan.id,
+          eventType: "ExecutionPlanPatched",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: {
+            plan: decisionPlan,
+            nodes: decisionNodes,
+            reason: patchReason,
+          },
+        });
+      } else {
+        deferredPatch = {
+          baseRevision: plan.revision,
+          reason: patchReason,
+          addNodes: addNodes.map((n) => ({
+            nodeId: n.nodeId.trim(),
+            stage: n.stage,
+            title: n.title,
+            prompt: n.prompt,
+            ...(n.repoId !== undefined ? { repoId: n.repoId } : {}),
+            ...(n.dependsOn !== undefined ? { dependsOn: n.dependsOn } : {}),
+            ...(n.scopeHints !== undefined ? { scopeHints: n.scopeHints } : {}),
+            ...(n.lockUpstreamTests !== undefined
+              ? { lockUpstreamTests: n.lockUpstreamTests }
+              : {}),
+            ...(n.requestedSlot !== undefined ? { requestedSlot: n.requestedSlot } : {}),
+            ...(n.proofMode !== undefined ? { proofMode: n.proofMode } : {}),
+            ...(n.reproCommandIds !== undefined ? { reproCommandIds: n.reproCommandIds } : {}),
+          })),
+          cancelNodeIds: cancelIds,
+        };
+      }
+
+      const prevPendingApproval = findPendingDecisionBySourceRef(state, "plan_approval", plan.id);
+      if (prevPendingApproval) {
+        emitInvalidateDecision(
+          ctx,
+          prevPendingApproval,
+          "superseded",
+          "superseded_by_plan_patch",
+          events,
+        );
+      }
+
+      const coordId = command.coordinatorThreadId ?? plan.coordinatorThreadId;
+      const coordActiveTurn = findActiveTurnForThread(state, coordId);
+      const trustLevel: TrustLevel =
+        command.trustLevel === "untrusted" || coordActiveTurn?.trustLevel === "untrusted"
+          ? "untrusted"
+          : "trusted";
+      const decisionId = command.decisionId ?? ctx.nextId();
+      emitUpsertDecisionEvent(
+        ctx,
+        buildPlanApprovalDecision({
+          state,
+          ctx,
+          decisionId,
+          plan: decisionPlan,
+          nodes: decisionNodes,
+          trustLevel,
+          isPatch: true,
+          patchReason,
+          ...(deferredPatch ? { planPatch: deferredPatch } : {}),
+        }),
+        events,
+      );
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "EscalateDecision": {
+      if (!state.projects[command.projectId]) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
+      }
+      if (command.coordinatorThreadId !== undefined) {
+        const caller = state.threads[command.coordinatorThreadId];
+        if (!caller || caller.projectId !== command.projectId || caller.role !== "coordinator") {
+          throw new OrchestratorError(
+            "FORBIDDEN",
+            `Caller thread ${command.coordinatorThreadId} is not a coordinator in project ${command.projectId}`,
+          );
+        }
+      }
+      const question = command.question.trim();
+      if (question.length === 0) {
+        throw new OrchestratorError("INVALID_STATE", "EscalateDecision question must be non-empty");
+      }
+      if (command.options.length === 0) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          "EscalateDecision requires at least one option",
+        );
+      }
+      const optionIds = new Set<string>();
+      for (const opt of command.options) {
+        if (!opt.id.trim() || !opt.label.trim()) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            "Each EscalateDecision option requires non-empty id and label",
+          );
+        }
+        if (optionIds.has(opt.id)) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `Duplicate option id "${opt.id}" in EscalateDecision`,
+          );
+        }
+        optionIds.add(opt.id);
+      }
+      if (
+        command.recommendedOptionId !== undefined &&
+        command.recommendedOptionId !== null &&
+        !optionIds.has(command.recommendedOptionId)
+      ) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Invalid recommendedOptionId "${command.recommendedOptionId}"`,
+        );
+      }
+
+      const blockedThreadIds: string[] = [];
+      const blockedThreadSet = new Set<string>();
+      const derivedNodeIds: string[] = [];
+      const derivedNodeSet = new Set<string>();
+      let effectiveTrust: TrustLevel = command.trustLevel ?? "trusted";
+      if (command.coordinatorThreadId) {
+        const coordTurn = findActiveTurnForThread(state, command.coordinatorThreadId);
+        if (coordTurn?.trustLevel === "untrusted") {
+          effectiveTrust = "untrusted";
+        }
+      }
+
+      for (const rawTid of command.blockedThreadIds) {
+        const tid = rawTid.trim();
+        if (tid.length === 0 || blockedThreadSet.has(tid)) {
+          continue;
+        }
+        const t = state.threads[tid];
+        if (!t || t.projectId !== command.projectId || t.role !== "worker") {
+          throw new OrchestratorError(
+            "NOT_FOUND",
+            `Worker thread ${tid} not found in project ${command.projectId}`,
+          );
+        }
+        blockedThreadSet.add(tid);
+        blockedThreadIds.push(tid);
+        if (t.planNodeId && !derivedNodeSet.has(t.planNodeId)) {
+          derivedNodeSet.add(t.planNodeId);
+          derivedNodeIds.push(t.planNodeId);
+        }
+        if (resolveThreadTrustLevel(state, tid) === "untrusted") {
+          effectiveTrust = "untrusted";
+        }
+      }
+
+      if (blockedThreadIds.length === 0) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          "EscalateDecision requires at least one blockedThreadId",
+        );
+      }
+
+      const blockedNodeIds =
+        command.blockedNodeIds !== undefined
+          ? Array.from(new Set(command.blockedNodeIds))
+          : derivedNodeIds;
+
+      // Supersede per-worker pending needs_input Decision(kind: "question") records
+      for (const dec of Object.values(state.decisions)) {
+        if (
+          dec.projectId === command.projectId &&
+          dec.status === "pending" &&
+          dec.kind === "question" &&
+          dec.reason === "needs_input" &&
+          ((dec.threadId !== null && blockedThreadSet.has(dec.threadId)) ||
+            dec.blockingScope.blockedThreadIds.some((tid) => blockedThreadSet.has(tid)))
+        ) {
+          emitInvalidateDecision(ctx, dec, "superseded", "superseded", events);
+        }
+      }
+
+      const compressedDecision = buildEscalateQuestionDecision({
+        state,
+        ctx,
+        decisionId: command.decisionId,
+        projectId: command.projectId,
+        sourceRefId: command.sourceRefId ?? command.coordinatorThreadId ?? command.decisionId,
+        question,
+        options: command.options,
+        recommendedOptionId: command.recommendedOptionId ?? null,
+        blockedThreadIds,
+        blockedNodeIds,
+        ...(command.impactSummary !== undefined ? { impactSummary: command.impactSummary } : {}),
+        reason: command.reason ?? "escalated_question",
+        trustLevel: effectiveTrust,
+      });
+      emitUpsertDecisionEvent(ctx, compressedDecision, events);
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "RunIntegrationTrain": {
+      if (!state.projects[command.projectId]) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
+      }
+      const repo = selectRepository(state, command.projectId, command.repoId);
+      if (!repo) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          "Integration train requires a connected Git repository",
+        );
+      }
+      const repoSpec = getRepoVerificationSpec(state, repo.id);
+      if (!repoSpec) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Repository ${repo.id} has no configured VerificationSpec commands`,
+        );
+      }
+      const trainId = command.trainId ?? ctx.nextId();
+      if (state.integrationTrains[trainId]) {
+        throw new OrchestratorError("ALREADY_EXISTS", `IntegrationTrain ${trainId} already exists`);
+      }
+
+      const uniqueThreadIds = Array.from(
+        new Set(command.threadIds.map((t) => t.trim()).filter((t) => t.length > 0)),
+      );
+      if (uniqueThreadIds.length === 0) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          "RunIntegrationTrain requires at least one threadId",
+        );
+      }
+
+      const members: IntegrationTrainMember[] = [];
+      let baseSha: string | null = state.repoBaseShaByRepoId[repo.id] ?? null;
+      for (const tid of uniqueThreadIds) {
+        const thread = state.threads[tid];
+        if (!thread || thread.projectId !== command.projectId) {
+          throw new OrchestratorError(
+            "NOT_FOUND",
+            `Thread ${tid} not found in project ${command.projectId}`,
+          );
+        }
+        if (thread.repoId !== repo.id) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `Thread ${tid} does not belong to repository ${repo.id}`,
+          );
+        }
+        let latestAdoptableRun: VerificationRun | undefined;
+        for (const run of Object.values(state.verificationRuns)) {
+          if (
+            run.threadId === tid &&
+            run.repoId === repo.id &&
+            run.status === "passed" &&
+            run.adoptable &&
+            (!thread.latestCheckpointRef || run.checkpointRef === thread.latestCheckpointRef)
+          ) {
+            if (!latestAdoptableRun || run.startedAt >= latestAdoptableRun.startedAt) {
+              latestAdoptableRun = run;
+            }
+          }
+        }
+        const checkpointRef =
+          latestAdoptableRun?.checkpointRef ?? thread.latestCheckpointRef ?? null;
+        if (!checkpointRef) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `Thread ${tid} has no checkpointRef eligible for integration train`,
+          );
+        }
+        if (!baseSha && latestAdoptableRun?.baseSha) {
+          baseSha = latestAdoptableRun.baseSha;
+        }
+        members.push({
+          threadId: tid,
+          checkpointRef,
+          headTreeHash: latestAdoptableRun?.headTreeHash ?? null,
+          verificationRunId: latestAdoptableRun?.id ?? null,
+          nodeId: thread.planNodeId ?? null,
+          baseSha: latestAdoptableRun?.baseSha ?? null,
+        });
+      }
+
+      let validatedTargetNode: ExecutionPlanNode | null = null;
+      if (command.planId !== undefined || command.targetNodeId !== undefined) {
+        if (!command.planId || !command.targetNodeId) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            "RunIntegrationTrain requires both planId and targetNodeId when either is provided",
+          );
+        }
+        const plan = state.executionPlans[command.planId];
+        if (!plan || plan.projectId !== command.projectId) {
+          throw new OrchestratorError(
+            "NOT_FOUND",
+            `ExecutionPlan ${command.planId} not found in project ${command.projectId}`,
+          );
+        }
+        if (plan.status !== "running") {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `IntegrationTrain cannot target plan ${plan.id} in status "${plan.status}"`,
+          );
+        }
+        const targetNode = findPlanNode(state, command.planId, command.targetNodeId);
+        if (!targetNode) {
+          throw new OrchestratorError(
+            "NOT_FOUND",
+            `Target node ${command.targetNodeId} not found in plan ${command.planId}`,
+          );
+        }
+        if (targetNode.stage !== "audit" || targetNode.repoId !== repo.id) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `Target node ${targetNode.nodeId} must be an audit node in repository ${repo.id}`,
+          );
+        }
+        if (
+          (targetNode.status !== "pending" && targetNode.status !== "ready") ||
+          targetNode.assignedThreadId !== null
+        ) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `Target audit node ${targetNode.nodeId} is not launchable (status=${targetNode.status})`,
+          );
+        }
+        const planNodesById = new Map(
+          (state.executionPlanNodes[plan.id] ?? []).map((n) => [n.nodeId, n]),
+        );
+        const expectedDepThreadIds = new Set<string>();
+        for (const depId of targetNode.dependsOn) {
+          const depNode = planNodesById.get(depId);
+          if (depNode?.status !== "verified" || !depNode.assignedThreadId) {
+            throw new OrchestratorError(
+              "INVALID_STATE",
+              `Upstream dependency node "${depId}" of ${targetNode.nodeId} is not verified`,
+            );
+          }
+          expectedDepThreadIds.add(depNode.assignedThreadId);
+        }
+        const providedSet = new Set(uniqueThreadIds);
+        const membersMatchDeps =
+          expectedDepThreadIds.size > 0 &&
+          expectedDepThreadIds.size === providedSet.size &&
+          Array.from(expectedDepThreadIds).every((id) => providedSet.has(id));
+        if (!membersMatchDeps) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `IntegrationTrain threadIds must match verified dependencies of audit node ${targetNode.nodeId}`,
+          );
+        }
+        validatedTargetNode = targetNode;
+      }
+
+      const requestedBaseTarget: "local" | "remote" = command.baseTarget ?? "local";
+      const train: IntegrationTrain = {
+        id: trainId,
+        projectId: command.projectId,
+        repoId: repo.id,
+        planId: command.planId ?? null,
+        targetNodeId: command.targetNodeId ?? null,
+        members,
+        baseTarget: requestedBaseTarget,
+        baseRef:
+          requestedBaseTarget === "remote"
+            ? `refs/remotes/origin/${repo.defaultBaseBranch}`
+            : `refs/heads/${repo.defaultBaseBranch}`,
+        baseSha,
+        combinedTreeHash: null,
+        verifiedCommitSha: null,
+        verificationRunId: null,
+        specHash: repoSpec.specHash,
+        adoptable: false,
+        conflictingThreadId: null,
+        conflictingFiles: [],
+        prUrl: null,
+        adoptedCommit: null,
+        status: "queued",
+        createdAt: ctx.now,
+        updatedAt: ctx.now,
+      };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: repo.id,
+        aggregateKind: "verification",
+        aggregateId: trainId,
+        eventType: "IntegrationTrainUpdated",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { train },
+      });
+      if (command.planId && validatedTargetNode) {
+        events.push({
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: validatedTargetNode.repoId,
+          aggregateKind: "plan",
+          aggregateId: command.planId,
+          eventType: "ExecutionPlanNodeUpdated",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: {
+            planId: command.planId,
+            node: { ...validatedTargetNode, status: "verifying" },
+          },
+        });
+      }
+      outboxEffects.push({
+        id: ctx.nextId(),
+        projectId: command.projectId,
+        effectType: "RUN_INTEGRATION_TRAIN",
+        idempotencyClass: "at-most-once",
+        payload: {
+          trainId,
+          repoId: repo.id,
+          threadIds: uniqueThreadIds,
+          ...(command.planId !== undefined ? { planId: command.planId } : {}),
+          ...(command.targetNodeId !== undefined ? { targetNodeId: command.targetNodeId } : {}),
+          ...(requestedBaseTarget === "remote" ? { baseTarget: "remote" } : {}),
+        },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "RunWorkspaceVerification": {
+      if (!state.projects[command.projectId]) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
+      }
+      const thread = state.threads[command.threadId];
+      if (!thread || thread.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Thread ${command.threadId} not found in project ${command.projectId}`,
+        );
+      }
+      if (thread.status === "archived") {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Cannot run workspace verification on archived thread ${thread.id}`,
+        );
+      }
+      if (findActiveTurnForThread(state, thread.id)) {
+        throw new OrchestratorError(
+          "THREAD_BUSY",
+          `Cannot run workspace verification while thread ${thread.id} has an active turn`,
+        );
+      }
+      if (command.commands.length === 0) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          "RunWorkspaceVerification requires at least one verification command",
+        );
+      }
+      const runId = command.runId ?? ctx.nextId();
+      if (state.workspaceVerificationRuns[runId]) {
+        throw new OrchestratorError(
+          "ALREADY_EXISTS",
+          `WorkspaceVerificationRun ${runId} already exists`,
+        );
+      }
+      for (const existingRun of Object.values(state.workspaceVerificationRuns)) {
+        if (
+          existingRun.threadId === thread.id &&
+          (existingRun.status === "queued" ||
+            existingRun.status === "awaiting_approval" ||
+            existingRun.status === "running")
+        ) {
+          throw new OrchestratorError(
+            "THREAD_BUSY",
+            `Thread ${thread.id} already has an in-flight workspace verification run`,
+          );
+        }
+      }
+
+      const run: WorkspaceVerificationRun = {
+        id: runId,
+        projectId: command.projectId,
+        threadId: thread.id,
+        turnId: null,
+        manifestSha256: "",
+        fileCount: 0,
+        totalBytes: 0,
+        commands: command.commands,
+        executedCommandIds: [],
+        status: "queued",
+        exitCode: null,
+        failedCommandId: null,
+        logBlobSha256: null,
+        logDigest: null,
+        sandboxMode: null,
+        startedAt: ctx.now,
+        endedAt: null,
+      };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "verification",
+        aggregateId: runId,
+        eventType: "WorkspaceVerificationRecorded",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { run },
+      });
+      outboxEffects.push({
+        id: ctx.nextId(),
+        projectId: command.projectId,
+        effectType: "RUN_WORKSPACE_VERIFICATION",
+        idempotencyClass: "at-most-once",
+        payload: {
+          runId,
+          threadId: thread.id,
+          turnId: null,
+          commands: command.commands,
+        },
+      });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "RequestWorkspaceVerificationApproval": {
+      if (!state.projects[command.projectId]) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
+      }
+      const thread = state.threads[command.threadId];
+      if (!thread || thread.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "NOT_FOUND",
+          `Thread ${command.threadId} not found in project ${command.projectId}`,
+        );
+      }
+      const existing = state.workspaceVerificationRuns[command.runId];
+      if (existing && existing.status !== "queued" && existing.status !== "running") {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `WorkspaceVerificationRun ${existing.id} cannot request approval from status "${existing.status}"`,
+        );
+      }
+      const awaitingRun: WorkspaceVerificationRun = {
+        id: command.runId,
+        projectId: command.projectId,
+        threadId: command.threadId,
+        turnId: command.turnId ?? existing?.turnId ?? null,
+        manifestSha256: command.manifestSha256,
+        fileCount: command.fileCount,
+        totalBytes: command.totalBytes,
+        commands: command.commands,
+        executedCommandIds: existing?.executedCommandIds ?? [],
+        status: "awaiting_approval",
+        exitCode: null,
+        failedCommandId: null,
+        logBlobSha256: null,
+        logDigest: null,
+        sandboxMode: command.sandboxMode,
+        startedAt: command.startedAt ?? existing?.startedAt ?? ctx.now,
+        endedAt: null,
+      };
+      events.push({
+        eventId: ctx.nextId(),
+        projectId: command.projectId,
+        repoId: null,
+        aggregateKind: "verification",
+        aggregateId: awaitingRun.id,
+        eventType: "WorkspaceVerificationRecorded",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { run: awaitingRun },
+      });
+      const prevApproval = findPendingDecisionBySourceRef(state, "permission", awaitingRun.id);
+      if (prevApproval) {
+        emitInvalidateDecision(
+          ctx,
+          prevApproval,
+          "superseded",
+          "superseded_by_new_approval",
+          events,
+        );
+      }
+      const decisionId = command.decisionId ?? ctx.nextId();
+      const trustLevel = resolveThreadTrustLevel(state, command.threadId, awaitingRun.turnId);
+      emitUpsertDecisionEvent(
+        ctx,
+        buildWorkspaceVerificationApprovalDecision({
+          state,
+          ctx,
+          decisionId,
+          run: awaitingRun,
+          threadTitle: thread.title,
+          commands: command.commands,
+          sandboxMode: command.sandboxMode,
+          reason: command.reason,
+          trustLevel,
+        }),
+        events,
+      );
+      return finalizeDecision(state, events, outboxEffects);
+    }
+
+    case "RecordRoutingRecommendationDecision": {
+      if (!state.projects[command.projectId]) {
+        throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
+      }
+      const rec = command.recommendation;
+      if (rec.projectId !== command.projectId) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Recommendation projectId ${rec.projectId} does not match ${command.projectId}`,
+        );
+      }
+      if (
+        isRecommendationSuppressedByDecisions({
+          existingDecisions: Object.values(state.decisions),
+          projectId: command.projectId,
+          slot: rec.slot,
+          recommendedProfileId: rec.recommendedProfileId,
+          recommendationId: rec.id,
+          dismissCooldownMs: command.dismissCooldownMs,
+          now: ctx.now,
+        })
+      ) {
+        return finalizeDecision(state, events, outboxEffects);
+      }
+      const decision = buildRoutingRecommendationDecision(
+        state,
+        {
+          now: ctx.now,
+          commandId: ctx.commandId,
+          nextId: command.decisionId ? () => command.decisionId as string : ctx.nextId,
+        },
+        rec,
+      );
+      emitUpsertDecisionEvent(ctx, decision, events);
       return finalizeDecision(state, events, outboxEffects);
     }
   }

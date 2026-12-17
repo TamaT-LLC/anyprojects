@@ -2,10 +2,13 @@ import {
   type Decision,
   type DecisionOption,
   type DecisionRiskLevel,
+  deriveExecutionPlanFourPointSummary,
   type EngineCircuitStatus,
   type EngineId,
   type ExecutionPlan,
   type ExecutionPlanNode,
+  type IntegrationTrain,
+  type IntegrationTrainStatus,
   isUntrustedPermission,
   LOCAL_AUTH_CONTEXT,
   type Permission,
@@ -18,6 +21,7 @@ import {
   type Thread,
   type ThreadConflictInfo,
   type VerificationRun,
+  type WorkspaceVerificationRun,
 } from "@anyprojects/contracts";
 import { ArrowUpRight } from "lucide";
 import { createMemo, createSignal, For, Show } from "solid-js";
@@ -68,6 +72,11 @@ export interface InspectorInboxPanelProps {
   readonly repositories?: readonly ProjectRepository[] | undefined;
   readonly executionPlans?: Readonly<Record<string, ExecutionPlan>> | undefined;
   readonly executionPlanNodes?: Readonly<Record<string, readonly ExecutionPlanNode[]>> | undefined;
+  readonly integrationTrains?: Readonly<Record<string, IntegrationTrain>> | undefined;
+  readonly workspaceVerificationRuns?:
+    | Readonly<Record<string, WorkspaceVerificationRun>>
+    | undefined;
+  readonly liveManifestSha256ByThread?: Readonly<Record<string, string>> | undefined;
   readonly isConnected: boolean;
   readonly isDaemonDraining: boolean;
   readonly canResolvePermissions: boolean;
@@ -125,13 +134,62 @@ function isSteerActionOption(option: DecisionOption): boolean {
   return (option.action ?? option.id).toLowerCase() === "steer";
 }
 
+function isSafeExternalUrl(url: string | null | undefined): url is string {
+  return typeof url === "string" && (url.startsWith("https://") || url.startsWith("http://"));
+}
+
+function trainStatusBadgeClasses(status: IntegrationTrainStatus): string {
+  switch (status) {
+    case "passed":
+    case "adopted":
+      return "border-emerald-500/40 bg-emerald-500/15 text-emerald-200";
+    case "running":
+    case "queued":
+      return "border-sky-500/40 bg-sky-500/15 text-sky-200";
+    case "failed":
+    case "unmergeable":
+    case "error":
+    case "interrupted":
+      return "border-rose-500/40 bg-rose-500/15 text-rose-200";
+    case "cancelled":
+      return "border-zinc-700 bg-zinc-800/80 text-zinc-400";
+  }
+}
+
+function nodeStatusBadgeClasses(status: ExecutionPlanNode["status"]): string {
+  switch (status) {
+    case "verified":
+      return "border-emerald-500/35 bg-emerald-500/15 text-emerald-200";
+    case "running":
+    case "verifying":
+    case "ready":
+      return "border-sky-500/35 bg-sky-500/15 text-sky-200";
+    case "blocked":
+    case "failed":
+      return "border-rose-500/40 bg-rose-500/15 text-rose-200";
+    case "pending":
+    case "cancelled":
+      return "border-zinc-700 bg-zinc-800/80 text-zinc-300";
+  }
+}
+
 export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
   const [decisionNotesById, setDecisionNotesById] = createSignal<Record<string, string>>({});
   const [recordToDocById, setRecordToDocById] = createSignal<Record<string, boolean>>({});
+  const [expandedPlanIds, setExpandedPlanIds] = createSignal<Record<string, boolean>>({});
   const authContext = (): RemoteAuthContext => props.authContext ?? LOCAL_AUTH_CONTEXT;
   const isSupervisor = () => isRemoteSupervisorContext(authContext());
   const allRunsList = createMemo(() => Object.values(props.verificationRuns ?? {}));
   const allVerdictsList = createMemo(() => Object.values(props.reviewVerdicts ?? {}));
+  const allWorkspaceRunsList = createMemo(() =>
+    Object.values(props.workspaceVerificationRuns ?? {}),
+  );
+  const allTrainsList = createMemo(() =>
+    Object.values(props.integrationTrains ?? {}).sort((a, b) => b.updatedAt - a.updatedAt),
+  );
+  const togglePlanExpanded = (planId: string): void => {
+    setExpandedPlanIds((prev) => ({ ...prev, [planId]: !prev[planId] }));
+  };
 
   const pendingDecisions = createMemo<readonly Decision[]>(() => {
     const fromActivity = props.activity.decisions;
@@ -163,6 +221,8 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
       verificationSpec: spec,
       runs: allRunsList(),
       verdicts: allVerdictsList(),
+      workspaceRuns: allWorkspaceRunsList(),
+      liveManifestSha256: props.liveManifestSha256ByThread?.[thread.id],
     });
   });
 
@@ -170,6 +230,12 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
     Object.values(props.executionPlans ?? {})
       .filter((plan) => plan.status !== "completed" && plan.status !== "cancelled")
       .sort((a, b) => b.updatedAt - a.updatedAt),
+  );
+
+  const activePlanIdSet = createMemo(() => new Set(activePlans().map((p) => p.id)));
+
+  const standaloneTrains = createMemo(() =>
+    allTrainsList().filter((train) => !train.planId || !activePlanIdSet().has(train.planId)),
   );
 
   const pendingPermissions = createMemo<readonly Permission[]>(() => {
@@ -282,45 +348,289 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
           <For each={activePlans()}>
             {(plan) => {
               const nodes = () => props.executionPlanNodes?.[plan.id] ?? [];
-              const verifiedCount = () => nodes().filter((n) => n.status === "verified").length;
-              const blockedNodes = () =>
-                nodes().filter((n) => n.status === "blocked" || n.status === "failed");
-              const nextDecision = () =>
-                pendingDecisions().find(
-                  (d) =>
-                    d.sourceRefId === plan.id ||
-                    d.blockingScope.blockedNodeIds.some((nid) =>
-                      nodes().some((n) => n.nodeId === nid),
-                    ),
+              const summary = () =>
+                deriveExecutionPlanFourPointSummary(plan, nodes(), pendingDecisions());
+              const isExpanded = () => expandedPlanIds()[plan.id] === true;
+              const planTrains = () => allTrainsList().filter((train) => train.planId === plan.id);
+              const linkedPrEntries = () =>
+                Object.entries(plan.linkedPrUrlsByRepoId ?? {}).filter(([, url]) =>
+                  isSafeExternalUrl(url),
                 );
+              const repoLabel = (repoId: string): string => {
+                const match = (props.repositories ?? []).find((r) => r.id === repoId);
+                if (!match) return repoId;
+                const parts = match.rootPath.split("/").filter(Boolean);
+                return parts[parts.length - 1] ?? repoId;
+              };
               return (
-                <div
+                <article
+                  data-execution-plan-card={plan.id}
                   data-plan-summary={plan.id}
-                  class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-1.5 text-xs"
+                  data-plan-status={plan.status}
+                  class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2 text-xs"
                 >
-                  <div class="flex items-center justify-between gap-2">
-                    <strong class="truncate text-zinc-100">{plan.goal}</strong>
-                    <span class="shrink-0 rounded-full border border-sky-500/35 bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] text-sky-200">
-                      Verified {verifiedCount()} / {nodes().length}
+                  <div class="flex items-start justify-between gap-2">
+                    <div class="min-w-0">
+                      <span class="block text-[9.5px] font-semibold uppercase tracking-wider text-zinc-500">
+                        Goal
+                      </span>
+                      <strong
+                        data-plan-goal={plan.id}
+                        class="block truncate text-[12.5px] font-semibold text-zinc-100"
+                      >
+                        {summary().goal}
+                      </strong>
+                    </div>
+                    <span
+                      data-plan-progress={plan.id}
+                      class="shrink-0 rounded-full border border-sky-500/35 bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] text-sky-200"
+                    >
+                      {summary().progressLabel}
                     </span>
                   </div>
-                  <div class="text-[11px] text-zinc-400">
-                    {blockedNodes().length > 0
-                      ? `Blocked: ${blockedNodes()
-                          .map((n) => n.title)
-                          .join(", ")}`
-                      : plan.status === "awaiting_approval"
-                        ? "Awaiting initial plan & permission envelope approval"
-                        : "Autonomous execution active"}
+
+                  <div
+                    data-plan-blockers={plan.id}
+                    class={`text-[11px] ${summary().isBlocked ? "text-rose-200" : "text-zinc-400"}`}
+                  >
+                    <span class="mr-1 text-[9.5px] font-semibold uppercase text-zinc-500">
+                      Blockers:
+                    </span>
+                    <span>{summary().blockersLabel}</span>
                   </div>
-                  <Show when={nextDecision()}>
-                    {(d) => (
-                      <div class="text-[11px] text-amber-200">Next decision: {d().question}</div>
-                    )}
+
+                  <div
+                    data-plan-next-decision={summary().nextDecisionId ?? ""}
+                    class={`text-[11px] ${
+                      summary().nextDecisionQuestion ? "text-amber-200" : "text-zinc-400"
+                    }`}
+                  >
+                    <span class="mr-1 text-[9.5px] font-semibold uppercase text-zinc-500">
+                      Next Decision:
+                    </span>
+                    <span>{summary().nextDecisionQuestion ?? "None"}</span>
+                  </div>
+
+                  <Show when={planTrains().length > 0}>
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <For each={planTrains()}>
+                        {(train) => (
+                          <span
+                            data-integration-train-badge={train.id}
+                            data-train-status={train.status}
+                            class={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${trainStatusBadgeClasses(
+                              train.status,
+                            )}`}
+                          >
+                            Train {train.status}
+                            {train.adoptable ? " · adoptable" : ""}
+                            {train.conflictingFiles.length > 0
+                              ? ` · ${train.conflictingFiles.length} conflicts`
+                              : ""}
+                          </span>
+                        )}
+                      </For>
+                    </div>
                   </Show>
-                </div>
+
+                  <Show when={planTrains().some((train) => train.conflictingFiles.length > 0)}>
+                    <div class="flex flex-wrap gap-1" data-train-conflicts={plan.id}>
+                      <For each={planTrains().flatMap((train) => train.conflictingFiles)}>
+                        {(filePath) => (
+                          <span class="rounded border border-rose-500/35 bg-rose-950/50 px-1.5 py-0.5 font-mono text-[10px] text-rose-200">
+                            {filePath}
+                          </span>
+                        )}
+                      </For>
+                    </div>
+                  </Show>
+
+                  <div class="flex items-center justify-between gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      data-inspect-plan={plan.id}
+                      aria-expanded={isExpanded()}
+                      onClick={() => togglePlanExpanded(plan.id)}
+                      class="rounded border border-zinc-700/80 bg-zinc-950/70 px-2 py-0.5 text-[10.5px] font-medium text-zinc-200 transition-colors hover:bg-zinc-800"
+                    >
+                      Inspect plan
+                    </button>
+                    <Show when={linkedPrEntries().length > 0}>
+                      <span class="font-mono text-[10px] text-sky-300">
+                        {linkedPrEntries().length} linked{" "}
+                        {linkedPrEntries().length === 1 ? "PR" : "PRs"}
+                      </span>
+                    </Show>
+                  </div>
+
+                  <Show when={isExpanded()}>
+                    <div
+                      data-plan-details={plan.id}
+                      class="space-y-2 border-t border-zinc-800/80 pt-2"
+                    >
+                      <div class="space-y-1.5">
+                        <For each={nodes()}>
+                          {(node) => (
+                            <div
+                              data-plan-node={node.nodeId}
+                              class="rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-2 py-1.5 space-y-1"
+                            >
+                              <div class="flex items-center justify-between gap-2">
+                                <div class="min-w-0 flex items-center gap-1.5">
+                                  <span class="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[9.5px] uppercase text-zinc-300">
+                                    {node.stage}
+                                  </span>
+                                  <span class="truncate font-medium text-zinc-200">
+                                    {node.title}
+                                  </span>
+                                </div>
+                                <span
+                                  class={`shrink-0 rounded-full border px-1.5 py-0.5 font-mono text-[9.5px] ${nodeStatusBadgeClasses(
+                                    node.status,
+                                  )}`}
+                                >
+                                  {node.status}
+                                </span>
+                              </div>
+                              <div class="flex flex-wrap items-center gap-2 font-mono text-[10px] text-zinc-400">
+                                <span>repo: {repoLabel(node.repoId)}</span>
+                                <Show when={node.dependsOn.length > 0}>
+                                  <span>deps: {node.dependsOn.join(", ")}</span>
+                                </Show>
+                                <Show when={node.proofMode === "red_green"}>
+                                  <span class="text-sky-300">red→green</span>
+                                </Show>
+                                <Show when={node.assignedThreadId}>
+                                  {(tid) => (
+                                    <button
+                                      type="button"
+                                      onClick={() => props.onSelectThread(tid())}
+                                      class="text-sky-300 hover:underline"
+                                    >
+                                      thread:{tid().slice(-6)}
+                                    </button>
+                                  )}
+                                </Show>
+                              </div>
+                            </div>
+                          )}
+                        </For>
+                      </div>
+
+                      <Show when={linkedPrEntries().length > 0}>
+                        <div data-plan-linked-prs={plan.id} class="space-y-1">
+                          <span class="block text-[9.5px] font-semibold uppercase tracking-wider text-zinc-500">
+                            Linked Pull Requests
+                          </span>
+                          <div class="flex flex-wrap gap-1.5">
+                            <For each={linkedPrEntries()}>
+                              {([repoId, prUrl]) => (
+                                <a
+                                  href={prUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  class="inline-flex items-center gap-1 rounded border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 font-mono text-[10px] text-sky-200 hover:bg-sky-500/20"
+                                >
+                                  <span>{repoLabel(repoId)}</span>
+                                  <Icon name={ArrowUpRight} size={11} />
+                                </a>
+                              )}
+                            </For>
+                          </div>
+                        </div>
+                      </Show>
+
+                      <Show when={planTrains().length > 0}>
+                        <div data-plan-integration-trains={plan.id} class="space-y-1">
+                          <span class="block text-[9.5px] font-semibold uppercase tracking-wider text-zinc-500">
+                            Integration Trains
+                          </span>
+                          <For each={planTrains()}>
+                            {(train) => (
+                              <div class="rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-2 py-1.5 font-mono text-[10px] text-zinc-300 space-y-1">
+                                <div class="flex items-center justify-between gap-2">
+                                  <span>
+                                    {train.id} · {train.members.length} members
+                                  </span>
+                                  <span
+                                    class={`rounded-full border px-1.5 py-0.5 text-[9.5px] ${trainStatusBadgeClasses(
+                                      train.status,
+                                    )}`}
+                                  >
+                                    {train.status}
+                                  </span>
+                                </div>
+                                <Show when={train.combinedTreeHash}>
+                                  <div class="text-zinc-400">
+                                    combined {shortEvidenceHash(train.combinedTreeHash)} · base{" "}
+                                    {shortEvidenceHash(train.baseSha)}
+                                  </div>
+                                </Show>
+                                <Show when={isSafeExternalUrl(train.prUrl)}>
+                                  <a
+                                    href={train.prUrl ?? undefined}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    class="inline-flex items-center gap-1 text-sky-300 hover:underline"
+                                  >
+                                    Integrated PR <Icon name={ArrowUpRight} size={11} />
+                                  </a>
+                                </Show>
+                                <Show when={train.conflictingFiles.length > 0}>
+                                  <div class="text-rose-300">
+                                    conflicts: {train.conflictingFiles.join(", ")}
+                                  </div>
+                                </Show>
+                              </div>
+                            )}
+                          </For>
+                        </div>
+                      </Show>
+                    </div>
+                  </Show>
+                </article>
               );
             }}
+          </For>
+        </section>
+      </Show>
+
+      <Show when={standaloneTrains().length > 0}>
+        <section aria-label="Integration Trains" data-integration-trains="true" class="space-y-1.5">
+          <For each={standaloneTrains()}>
+            {(train) => (
+              <div
+                data-integration-train={train.id}
+                data-train-status={train.status}
+                class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 px-3 py-2 text-xs space-y-1"
+              >
+                <div class="flex items-center justify-between gap-2">
+                  <span class="font-mono text-[10.5px] text-zinc-200">
+                    Integration Train · {train.members.length} members
+                  </span>
+                  <span
+                    data-integration-train-badge={train.id}
+                    data-train-status={train.status}
+                    class={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${trainStatusBadgeClasses(
+                      train.status,
+                    )}`}
+                  >
+                    {train.status}
+                  </span>
+                </div>
+                <Show when={train.conflictingFiles.length > 0}>
+                  <div class="flex flex-wrap gap-1" data-train-conflicts={train.id}>
+                    <For each={train.conflictingFiles}>
+                      {(filePath) => (
+                        <span class="rounded border border-rose-500/35 bg-rose-950/50 px-1.5 py-0.5 font-mono text-[10px] text-rose-200">
+                          {filePath}
+                        </span>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+              </div>
+            )}
           </For>
         </section>
       </Show>
@@ -362,6 +672,8 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                     verificationSpec: spec,
                     runs: allRunsList(),
                     verdicts: allVerdictsList(),
+                    workspaceRuns: allWorkspaceRunsList(),
+                    liveManifestSha256: props.liveManifestSha256ByThread?.[thread.id],
                   });
                 };
                 const decisionThread = () =>
@@ -382,6 +694,20 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                     }
                     return !deriveEvidenceForThread(winnerThread).adoptAllowed;
                   }
+                  const train = props.integrationTrains?.[decision.sourceRefId];
+                  if (train) {
+                    return !(train.status === "passed" && train.adoptable);
+                  }
+                  const plan = props.executionPlans?.[decision.sourceRefId];
+                  if (plan && decision.threadId === null) {
+                    const nodes = props.executionPlanNodes?.[plan.id] ?? [];
+                    const implNodes = nodes.filter((n) => n.stage === "implement");
+                    return (
+                      implNodes.length === 0 ||
+                      implNodes.some((n) => n.status !== "verified") ||
+                      nodes.some((n) => n.status === "blocked" || n.status === "failed")
+                    );
+                  }
                   const ev = decisionEvidence();
                   if (ev) {
                     return !ev.adoptAllowed;
@@ -395,6 +721,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                     return !(
                       run.status === "passed" &&
                       run.adoptable &&
+                      !(run.redGreenProof?.required && !run.redGreenProof.satisfied) &&
                       !run.testDelta.upstreamLockedTestsTouched
                     );
                   }
@@ -478,6 +805,19 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                           </Show>
                           <Show when={ev().summary}>
                             <span class="text-zinc-300">{ev().summary}</span>
+                          </Show>
+                          <Show
+                            when={
+                              ev().adoptedCommitsByRepoId &&
+                              Object.keys(ev().adoptedCommitsByRepoId ?? {}).length > 0
+                            }
+                          >
+                            <span data-adopted-repos={decision.id} class="text-emerald-300">
+                              Adopted:{" "}
+                              {Object.entries(ev().adoptedCommitsByRepoId ?? {})
+                                .map(([rId, sha]) => `${rId}@${shortEvidenceHash(sha)}`)
+                                .join(", ")}
+                            </span>
                           </Show>
                         </div>
                       )}

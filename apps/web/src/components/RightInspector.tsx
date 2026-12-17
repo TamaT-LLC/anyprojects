@@ -8,6 +8,7 @@ import {
   type EngineId,
   type ExecutionPlan,
   type ExecutionPlanNode,
+  type IntegrationTrain,
   type IssuedDeviceToken,
   isCommandAllowedForAuthContext,
   LOCAL_AUTH_CONTEXT,
@@ -35,6 +36,7 @@ import {
   type ThreadWorktreeInfo,
   type Turn,
   type VerificationRun,
+  type WorkspaceVerificationRun,
 } from "@anyprojects/contracts";
 import { ArrowLeft, ArrowUpRight, Settings2, X } from "lucide";
 import {
@@ -301,6 +303,11 @@ export interface RightInspectorProps {
   readonly decisions?: readonly Decision[] | undefined;
   readonly executionPlans?: Readonly<Record<string, ExecutionPlan>> | undefined;
   readonly executionPlanNodes?: Readonly<Record<string, readonly ExecutionPlanNode[]>> | undefined;
+  readonly integrationTrains?: Readonly<Record<string, IntegrationTrain>> | undefined;
+  readonly workspaceVerificationRuns?:
+    | Readonly<Record<string, WorkspaceVerificationRun>>
+    | undefined;
+  readonly liveManifestSha256ByThread?: Readonly<Record<string, string>> | undefined;
   readonly onUpdateVerificationSpec?: ((input: UpdateVerificationSpecInput) => void) | undefined;
   readonly onRunVerification?:
     | ((threadId: string, baseTarget?: "local" | "remote") => void)
@@ -469,10 +476,17 @@ export function RightInspector(props: RightInspectorProps) {
 
   const allRunsList = createMemo(() => Object.values(props.verificationRuns ?? {}));
   const allVerdictsList = createMemo(() => Object.values(props.reviewVerdicts ?? {}));
+  const allWorkspaceRunsList = createMemo(() =>
+    Object.values(props.workspaceVerificationRuns ?? {}),
+  );
   const reviewThreadEvidence = createMemo<ThreadEvidenceState | undefined>(() => {
     const thread = props.reviewThread;
     if (!thread) return undefined;
-    if (props.verificationSpecs === undefined && props.verificationRuns === undefined) {
+    if (
+      props.verificationSpecs === undefined &&
+      props.verificationRuns === undefined &&
+      props.workspaceVerificationRuns === undefined
+    ) {
       return undefined;
     }
     const repo = resolveThreadRepositoryForEvidence(thread, props.repositories);
@@ -489,6 +503,7 @@ export function RightInspector(props: RightInspectorProps) {
       verificationSpec: spec,
       runs: allRunsList(),
       verdicts: allVerdictsList(),
+      workspaceRuns: allWorkspaceRunsList(),
       latestTurn,
     });
   });
@@ -952,6 +967,9 @@ export function RightInspector(props: RightInspectorProps) {
                   repositories={props.repositories}
                   executionPlans={props.executionPlans}
                   executionPlanNodes={props.executionPlanNodes}
+                  integrationTrains={props.integrationTrains}
+                  workspaceVerificationRuns={props.workspaceVerificationRuns}
+                  liveManifestSha256ByThread={props.liveManifestSha256ByThread}
                   isConnected={props.isConnected}
                   isDaemonDraining={isDaemonDraining()}
                   canResolvePermissions={canResolvePermissions()}

@@ -124,6 +124,7 @@ export type VerificationSandboxMode = "os_sandbox" | "human_approved_unsandboxed
 export interface TestDeltaSummary {
   readonly verificationSurfaceTouched: boolean;
   readonly touchedSurfacePaths: readonly string[];
+  readonly touchedTestPaths?: readonly string[];
   readonly upstreamLockedTestsTouched: boolean;
   readonly testFilesAdded: number;
   readonly testFilesModified: number;
@@ -142,6 +143,21 @@ export const EMPTY_TEST_DELTA_SUMMARY: TestDeltaSummary = Object.freeze({
   skipMarkersAdded: 0,
   skipMarkersRemoved: 0,
 });
+
+export type ProofMode = "standard" | "red_green";
+
+export interface RedGreenProof {
+  readonly required: boolean;
+  readonly satisfied: boolean;
+  readonly reproCommandIds: readonly string[];
+  readonly reproTestPaths: readonly string[];
+  readonly baseSha: string | null;
+  readonly redTreeHash: string | null;
+  readonly mergedTreeHash: string | null;
+  readonly redExitCode: number | null;
+  readonly greenExitCode: number | null;
+  readonly failureReason?: string | null;
+}
 
 export interface VerificationRun {
   readonly id: string;
@@ -171,6 +187,7 @@ export interface VerificationRun {
   readonly conflictingFiles: readonly string[];
   readonly sandboxMode: VerificationSandboxMode | null;
   readonly envFingerprint: string | null;
+  readonly redGreenProof?: RedGreenProof | null;
   readonly startedAt: number;
   readonly endedAt: number | null;
 }
@@ -238,6 +255,8 @@ export interface DecisionEvidenceRef {
   readonly insertions?: number | null;
   readonly deletions?: number | null;
   readonly summary?: string | null;
+  readonly planPatch?: ExecutionPlanPendingPatch | null;
+  readonly adoptedCommitsByRepoId?: Readonly<Record<string, string>> | null;
 }
 
 export interface DecisionBlockingScope {
@@ -314,6 +333,8 @@ export interface ExecutionPlan {
   readonly status: ExecutionPlanStatus;
   readonly permissionEnvelope: PermissionEnvelope;
   readonly revision: number;
+  readonly planVersion?: 1 | 2;
+  readonly linkedPrUrlsByRepoId?: Readonly<Record<string, string>>;
   readonly createdAt: number;
   readonly updatedAt: number;
 }
@@ -333,6 +354,118 @@ export interface ExecutionPlanNode {
   readonly assignedThreadId: string | null;
   readonly status: ExecutionPlanNodeStatus;
   readonly verifiedRunId: string | null;
+  readonly proofMode?: ProofMode;
+  readonly reproCommandIds?: readonly string[];
+}
+
+export interface ExecutionPlanPendingPatchNode {
+  readonly nodeId: string;
+  readonly stage: PlanNodeStage;
+  readonly title: string;
+  readonly prompt: string;
+  readonly repoId?: string | null;
+  readonly dependsOn?: readonly string[];
+  readonly scopeHints?: readonly string[];
+  readonly lockUpstreamTests?: boolean;
+  readonly requestedSlot?: RoutingSlot | null;
+  readonly proofMode?: ProofMode;
+  readonly reproCommandIds?: readonly string[];
+}
+
+export interface ExecutionPlanPendingPatch {
+  readonly baseRevision: number;
+  readonly reason: string;
+  readonly addNodes: readonly ExecutionPlanPendingPatchNode[];
+  readonly cancelNodeIds: readonly string[];
+}
+
+export type IntegrationTrainStatus =
+  | "queued"
+  | "running"
+  | "passed"
+  | "failed"
+  | "unmergeable"
+  | "error"
+  | "interrupted"
+  | "adopted"
+  | "cancelled";
+
+export interface IntegrationTrainMember {
+  readonly threadId: string;
+  readonly checkpointRef: string;
+  readonly headTreeHash?: string | null;
+  readonly verificationRunId?: string | null;
+  readonly nodeId?: string | null;
+  readonly baseSha?: string | null;
+}
+
+export interface IntegrationTrain {
+  readonly id: string;
+  readonly projectId: string;
+  readonly repoId: string;
+  readonly planId: string | null;
+  readonly targetNodeId: string | null;
+  readonly members: readonly IntegrationTrainMember[];
+  readonly baseTarget?: "local" | "remote";
+  readonly baseRef: string | null;
+  readonly baseSha: string | null;
+  readonly combinedTreeHash: string | null;
+  readonly verifiedCommitSha: string | null;
+  readonly verificationRunId: string | null;
+  readonly specHash: string;
+  readonly adoptable: boolean;
+  readonly conflictingThreadId: string | null;
+  readonly conflictingFiles: readonly string[];
+  readonly prUrl: string | null;
+  readonly adoptedCommit: string | null;
+  readonly status: IntegrationTrainStatus;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface WorkspaceManifestEntry {
+  readonly path: string;
+  readonly sha256: string;
+  readonly size: number;
+  readonly executable: boolean;
+}
+
+export type WorkspaceVerificationStatus = Exclude<VerificationRunStatus, "unmergeable">;
+
+export interface WorkspaceVerificationRun {
+  readonly id: string;
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly turnId: string | null;
+  readonly manifestSha256: string;
+  readonly fileCount: number;
+  readonly totalBytes: number;
+  readonly commands: readonly VerificationCommandSpec[];
+  readonly executedCommandIds: readonly string[];
+  readonly status: WorkspaceVerificationStatus;
+  readonly exitCode: number | null;
+  readonly failedCommandId: string | null;
+  readonly logBlobSha256: string | null;
+  readonly logDigest: string | null;
+  readonly sandboxMode: VerificationSandboxMode | null;
+  readonly startedAt: number;
+  readonly endedAt: number | null;
+}
+
+export interface ExecutionPlanFourPointSummary {
+  readonly planId: string;
+  readonly title: string;
+  readonly status: ExecutionPlanStatus;
+  readonly goal: string;
+  readonly progressLabel: string;
+  readonly verifiedCount: number;
+  readonly totalCount: number;
+  readonly activeStages: readonly PlanNodeStage[];
+  readonly blockersLabel: string;
+  readonly isBlocked: boolean;
+  readonly blockedNodeIds: readonly string[];
+  readonly nextDecisionId: string | null;
+  readonly nextDecisionQuestion: string | null;
 }
 
 export interface RoutingOutcome {
@@ -542,4 +675,167 @@ export function computeVerificationSpecHash(spec: VerificationSpecHashInput): st
     testGlobs: spec.testGlobs,
   };
   return sha256Hex(canonicalJsonStringify(normalized));
+}
+
+/**
+ * Computes a deterministic SHA-256 hex digest over Non-Git workspace manifest entries
+ * sorted by relative `path` and serialized with `canonicalJsonStringify`.
+ */
+export function computeWorkspaceManifestHash(entries: readonly WorkspaceManifestEntry[]): string {
+  const normalized = [...entries]
+    .sort((a, b) => compareCodeUnits(a.path, b.path))
+    .map((entry) => ({
+      path: entry.path,
+      sha256: entry.sha256,
+      size: entry.size,
+      executable: Boolean(entry.executable),
+    }));
+  return sha256Hex(canonicalJsonStringify(normalized));
+}
+
+const PLAN_STAGE_ORDER: readonly PlanNodeStage[] = ["contract", "implement", "audit"] as const;
+
+const PLAN_DECISION_PRIORITY: Readonly<Record<DecisionKind, number>> = {
+  plan_approval: 0,
+  permission: 1,
+  repair_exhausted: 2,
+  question: 3,
+  failover: 4,
+  adopt: 5,
+  context_proposal: 6,
+};
+
+/**
+ * Pure 4-point ExecutionPlan summary derivation (Goal, Progress, Blockers, Next Decision)
+ * per docs/05 §5.4 and AC-753.
+ */
+export function deriveExecutionPlanFourPointSummary(
+  plan: ExecutionPlan,
+  nodes: readonly ExecutionPlanNode[],
+  pendingDecisions: readonly Decision[],
+): ExecutionPlanFourPointSummary {
+  const totalCount = nodes.length;
+  let verifiedCount = 0;
+  const activeStageSet = new Set<PlanNodeStage>();
+  const nodeIdSet = new Set<string>();
+  const nodeThreadIds = new Set<string>();
+  const blockedNodeIdSet = new Set<string>();
+
+  for (const node of nodes) {
+    nodeIdSet.add(node.nodeId);
+    if (node.assignedThreadId) {
+      nodeThreadIds.add(node.assignedThreadId);
+    }
+    if (node.status === "verified") {
+      verifiedCount += 1;
+    } else if (
+      node.status === "running" ||
+      node.status === "verifying" ||
+      node.status === "ready"
+    ) {
+      activeStageSet.add(node.stage);
+    } else if (node.status === "blocked" || node.status === "failed") {
+      blockedNodeIdSet.add(node.nodeId);
+    }
+  }
+
+  const activeStages = PLAN_STAGE_ORDER.filter((stage) => activeStageSet.has(stage));
+
+  const relevantPending = pendingDecisions
+    .filter((decision) => {
+      if (decision.status !== "pending") {
+        return false;
+      }
+      if (decision.sourceRefId === plan.id) {
+        return true;
+      }
+      if (decision.threadId !== null && nodeThreadIds.has(decision.threadId)) {
+        return true;
+      }
+      if (decision.blockingScope.blockedNodeIds.some((nodeId) => nodeIdSet.has(nodeId))) {
+        return true;
+      }
+      return decision.blockingScope.blockedThreadIds.some((threadId) =>
+        nodeThreadIds.has(threadId),
+      );
+    })
+    .sort((a, b) => {
+      const priorityDiff = PLAN_DECISION_PRIORITY[a.kind] - PLAN_DECISION_PRIORITY[b.kind];
+      if (priorityDiff !== 0) {
+        return priorityDiff;
+      }
+      if (a.createdAt !== b.createdAt) {
+        return a.createdAt - b.createdAt;
+      }
+      return compareCodeUnits(a.id, b.id);
+    });
+
+  for (const decision of relevantPending) {
+    for (const nodeId of decision.blockingScope.blockedNodeIds) {
+      if (nodeIdSet.has(nodeId)) {
+        const node = nodes.find((n) => n.nodeId === nodeId);
+        if (node && node.status !== "verified" && node.status !== "cancelled") {
+          blockedNodeIdSet.add(nodeId);
+        }
+      }
+    }
+  }
+
+  const blockedNodeIds = nodes
+    .map((node) => node.nodeId)
+    .filter((nodeId) => blockedNodeIdSet.has(nodeId));
+
+  const nextDecision = relevantPending[0] ?? null;
+  const isBlocked =
+    plan.status === "blocked" || plan.status === "awaiting_approval" || blockedNodeIds.length > 0;
+
+  let progressLabel: string;
+  if (activeStages.length > 0) {
+    progressLabel = `${activeStages.join(" + ")} · Verified ${verifiedCount} / ${totalCount}`;
+  } else if (plan.status === "completed") {
+    progressLabel = `Completed · Verified ${verifiedCount} / ${totalCount}`;
+  } else if (plan.status === "cancelled") {
+    progressLabel = `Cancelled · Verified ${verifiedCount} / ${totalCount}`;
+  } else if (plan.status === "awaiting_approval") {
+    progressLabel = `Awaiting approval · Verified ${verifiedCount} / ${totalCount}`;
+  } else {
+    progressLabel = `Verified ${verifiedCount} / ${totalCount}`;
+  }
+
+  let blockersLabel: string;
+  if (plan.status === "awaiting_approval") {
+    blockersLabel = nextDecision?.question ?? "Awaiting plan approval";
+  } else if (plan.status === "blocked" || blockedNodeIds.length > 0) {
+    if (nextDecision) {
+      blockersLabel = nextDecision.reason ?? nextDecision.question;
+    } else if (blockedNodeIds.length > 0) {
+      blockersLabel = `Blocked nodes: ${blockedNodeIds.join(", ")}`;
+    } else {
+      blockersLabel = "Blocked awaiting intervention";
+    }
+  } else if (plan.status === "completed") {
+    blockersLabel = "Completed";
+  } else if (plan.status === "cancelled") {
+    blockersLabel = "Cancelled";
+  } else if (nextDecision) {
+    blockersLabel = nextDecision.blockingScope.impactSummary || nextDecision.question;
+  } else {
+    blockersLabel = "Running autonomously (no blockers)";
+  }
+
+  return {
+    planId: plan.id,
+    title: plan.title,
+    status: plan.status,
+    goal: plan.goal,
+    progressLabel,
+    verifiedCount,
+    totalCount,
+    activeStages,
+    blockersLabel,
+    isBlocked,
+    blockedNodeIds,
+    nextDecisionId: nextDecision?.id ?? null,
+    nextDecisionQuestion: nextDecision?.question ?? null,
+  };
 }

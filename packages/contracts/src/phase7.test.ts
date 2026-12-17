@@ -262,9 +262,9 @@ describe("Phase 7 domain defaults, notifications, and event registry", () => {
     expect(event.requiresInteractiveReview).toBe(true);
   });
 
-  it("registers all 19 Phase 7/7.5 domain events at version 1 and RUN_VERIFICATION as at-most-once", () => {
-    expect(Object.keys(EVIDENCE_EVENT_VERSIONS)).toHaveLength(19);
-    expect(EVIDENCE_EVENT_REGISTRY).toHaveLength(19);
+  it("registers all 21 Phase 7/7.5/8 domain events at version 1 and RUN_VERIFICATION as at-most-once", () => {
+    expect(Object.keys(EVIDENCE_EVENT_VERSIONS)).toHaveLength(21);
+    expect(EVIDENCE_EVENT_REGISTRY).toHaveLength(21);
     for (const entry of EVIDENCE_EVENT_REGISTRY) {
       expect(entry.currentVersion).toBe(1);
     }

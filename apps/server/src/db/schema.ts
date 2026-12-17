@@ -113,6 +113,7 @@ CREATE TABLE IF NOT EXISTS verification_runs (
   conflicting_files_json TEXT NOT NULL DEFAULT '[]',
   sandbox_mode TEXT CHECK (sandbox_mode IN ('os_sandbox', 'human_approved_unsandboxed')),
   env_fingerprint TEXT,
+  red_green_proof_json TEXT,
   started_at INTEGER NOT NULL,
   ended_at INTEGER,
   CHECK (
@@ -179,6 +180,8 @@ CREATE TABLE IF NOT EXISTS execution_plans (
   )),
   permission_envelope_json TEXT NOT NULL,
   revision INTEGER NOT NULL DEFAULT 1,
+  plan_version INTEGER NOT NULL DEFAULT 1 CHECK (plan_version IN (1, 2)),
+  linked_pr_urls_json TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -200,6 +203,8 @@ CREATE TABLE IF NOT EXISTS execution_plan_nodes (
     'pending', 'ready', 'running', 'verifying', 'verified', 'blocked', 'failed', 'cancelled'
   )),
   verified_run_id TEXT REFERENCES verification_runs(id),
+  proof_mode TEXT CHECK (proof_mode IS NULL OR proof_mode IN ('standard', 'red_green')),
+  repro_command_ids_json TEXT,
   PRIMARY KEY (plan_id, node_id)
 );
 
@@ -219,6 +224,54 @@ CREATE TABLE IF NOT EXISTS routing_outcomes (
   adopted INTEGER NOT NULL DEFAULT 0,
   arena_group_id TEXT,
   recorded_at INTEGER NOT NULL
+);
+
+-- 11. Phase 8: Ephemeral Integration Trains & Non-Git Workspace Verification Runs
+CREATE TABLE IF NOT EXISTS integration_trains (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  repo_id TEXT NOT NULL REFERENCES project_repositories(id),
+  plan_id TEXT,
+  target_node_id TEXT,
+  members_json TEXT NOT NULL DEFAULT '[]',
+  base_ref TEXT,
+  base_sha TEXT,
+  combined_tree_hash TEXT,
+  verified_commit_sha TEXT,
+  verification_run_id TEXT,
+  spec_hash TEXT NOT NULL,
+  adoptable INTEGER NOT NULL DEFAULT 0 CHECK (adoptable IN (0, 1)),
+  conflicting_thread_id TEXT,
+  conflicting_files_json TEXT NOT NULL DEFAULT '[]',
+  pr_url TEXT,
+  adopted_commit TEXT,
+  status TEXT NOT NULL CHECK (status IN (
+    'queued', 'running', 'passed', 'failed', 'unmergeable', 'error', 'interrupted', 'adopted', 'cancelled'
+  )),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workspace_verification_runs (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  turn_id TEXT REFERENCES turns(id),
+  manifest_sha256 TEXT NOT NULL,
+  file_count INTEGER NOT NULL,
+  total_bytes INTEGER NOT NULL,
+  commands_json TEXT NOT NULL DEFAULT '[]',
+  executed_command_ids_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL CHECK (status IN (
+    'queued', 'awaiting_approval', 'running', 'passed', 'failed', 'rejected', 'error', 'interrupted'
+  )),
+  exit_code INTEGER,
+  failed_command_id TEXT,
+  log_blob_sha256 TEXT REFERENCES blobs(sha256),
+  log_digest TEXT,
+  sandbox_mode TEXT CHECK (sandbox_mode IS NULL OR sandbox_mode IN ('os_sandbox', 'human_approved_unsandboxed')),
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER
 );`;
 
 export const PHASE7_INDEXES_SQL = `
@@ -231,7 +284,17 @@ CREATE INDEX IF NOT EXISTS idx_review_verdicts_target
 CREATE INDEX IF NOT EXISTS idx_decisions_project_pending
   ON decisions(project_id, status, created_at);
 CREATE INDEX IF NOT EXISTS idx_decisions_thread_pending
-  ON decisions(thread_id, status, created_at);`;
+  ON decisions(thread_id, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_integration_trains_project
+  ON integration_trains(project_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_integration_trains_plan
+  ON integration_trains(plan_id, target_node_id);
+CREATE INDEX IF NOT EXISTS idx_integration_trains_inflight
+  ON integration_trains(status, created_at) WHERE status IN ('queued', 'running');
+CREATE INDEX IF NOT EXISTS idx_workspace_verification_runs_thread
+  ON workspace_verification_runs(thread_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_workspace_verification_runs_project
+  ON workspace_verification_runs(project_id, started_at DESC);`;
 
 export const MAIN_DB_SCHEMA_SQL = `
 -- 1. Event Sourcing & Outbox Core
@@ -291,6 +354,7 @@ CREATE TABLE IF NOT EXISTS projects (
   worktree_setup_script TEXT,
   routing_preset TEXT NOT NULL DEFAULT 'balanced',
   require_independent_review INTEGER NOT NULL DEFAULT 1,
+  slot_profile_overrides_json TEXT,
   auto_repair_enabled INTEGER NOT NULL DEFAULT 0,
   max_repair_attempts INTEGER NOT NULL DEFAULT 2 CHECK (max_repair_attempts BETWEEN 1 AND 3),
   created_at INTEGER NOT NULL,

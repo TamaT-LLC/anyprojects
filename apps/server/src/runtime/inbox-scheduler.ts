@@ -10,6 +10,7 @@ import type { MainDb } from "../db/main-db.js";
 import type { CommandQueue, ExecutedCommandResult } from "./command-queue.js";
 
 export const DEFAULT_INBOX_DEBOUNCE_MS = 500;
+export const DEFAULT_QUESTION_BATCH_WINDOW_MS = 15_000;
 export const RESPOND_TO_USER_FIRST_DIRECTIVE =
   "Respond to the user first. Address the user's message directly before acting on the pending inbox notifications.";
 
@@ -18,6 +19,11 @@ export interface InboxSchedulerOptions {
   readonly commandQueue: CommandQueue;
   /** Debounce window before launching an autonomous inbox batch turn (default: 500ms). */
   readonly debounceMs?: number;
+  /**
+   * Batch window to hold `worker_question` wakeups while sibling workers are still running
+   * so concurrent questions can be compressed together (default: 15_000ms; 0 disables batching).
+   */
+  readonly questionBatchWindowMs?: number;
   /** Optional hook waiting for a cancelled ACP turn to settle before launching the interrupting turn. */
   readonly waitForTurnSettled?: (threadId: string, timeoutMs?: number) => Promise<void>;
   /** Optional turn-admission guard (pauses autonomous wakeups while daemon is draining). */
@@ -65,11 +71,13 @@ export function formatInboxPointerLine(item: CoordinatorInboxItem): string {
 export class InboxScheduler {
   private readonly commandQueue: CommandQueue;
   private readonly debounceMs: number;
+  private readonly questionBatchWindowMs: number;
   private waitForTurnSettled: ((threadId: string, timeoutMs?: number) => Promise<void>) | undefined;
   private canDispatchAutonomousTurn: (() => boolean) | undefined;
   private readonly nextId: () => string;
 
   private readonly debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly questionBatchTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly queuedUserPrompts = new Map<string, QueuedUserPrompt[]>();
   private readonly priorityDirectiveByTurn = new Map<string, string>();
   private readonly turnDeliveryPromises = new Map<string, Promise<void>>();
@@ -81,6 +89,10 @@ export class InboxScheduler {
   constructor(options: InboxSchedulerOptions) {
     this.commandQueue = options.commandQueue;
     this.debounceMs = options.debounceMs ?? DEFAULT_INBOX_DEBOUNCE_MS;
+    this.questionBatchWindowMs = Math.max(
+      0,
+      options.questionBatchWindowMs ?? DEFAULT_QUESTION_BATCH_WINDOW_MS,
+    );
     this.waitForTurnSettled = options.waitForTurnSettled;
     this.canDispatchAutonomousTurn = options.canDispatchAutonomousTurn;
     this.nextId = options.nextId ?? (() => ulid());
@@ -280,6 +292,10 @@ export class InboxScheduler {
       clearTimeout(timer);
     }
     this.debounceTimers.clear();
+    for (const timer of this.questionBatchTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.questionBatchTimers.clear();
     for (const queue of this.queuedUserPrompts.values()) {
       for (const entry of queue) {
         entry.reject(new Error("InboxScheduler closed before queued user prompt could run"));
@@ -369,12 +385,38 @@ export class InboxScheduler {
     return this.commandQueue.getPendingInboxItemsForThread(threadId);
   }
 
+  private clearQuestionBatchTimer(threadId: string): void {
+    const existing = this.questionBatchTimers.get(threadId);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      this.questionBatchTimers.delete(threadId);
+    }
+  }
+
   private clearDebounceTimer(threadId: string): void {
     const existing = this.debounceTimers.get(threadId);
     if (existing !== undefined) {
       clearTimeout(existing);
       this.debounceTimers.delete(threadId);
     }
+    this.clearQuestionBatchTimer(threadId);
+  }
+
+  private countRunningWorkersInProject(
+    state: ReturnType<CommandQueue["getState"]>,
+    projectId: string,
+  ): number {
+    let running = 0;
+    for (const thread of Object.values(state.threads)) {
+      if (
+        thread.projectId === projectId &&
+        thread.role === "worker" &&
+        thread.status === "running"
+      ) {
+        running += 1;
+      }
+    }
+    return running;
   }
 
   private handleCommittedCommand(result: ExecutedCommandResult): void {
@@ -408,6 +450,12 @@ export class InboxScheduler {
         const thread = result.state.threads[event.payload.threadId];
         if (thread?.role === "coordinator") {
           this.onCoordinatorIdle(event.projectId, thread.id);
+        } else if (thread?.role === "worker") {
+          for (const coord of this.commandQueue.getCoordinatorThreadsForProject(event.projectId)) {
+            if (this.questionBatchTimers.has(coord.id)) {
+              this.scheduleOrEvaluateCoordinator(event.projectId, coord.id);
+            }
+          }
         }
       } else if (event.eventType === "AutonomousLoopResumed") {
         const coord =
@@ -493,6 +541,38 @@ export class InboxScheduler {
         })
         .catch(() => undefined);
       return;
+    }
+
+    const pendingWaking = this.getPendingInboxItems(threadId).filter((item) => item.wakes);
+    const hasUrgentNonQuestion = pendingWaking.some((item) => item.kind !== "worker_question");
+    const runningWorkers = this.countRunningWorkersInProject(state, projectId);
+
+    if (
+      this.questionBatchWindowMs > 0 &&
+      !hasUrgentNonQuestion &&
+      pendingWaking.length > 0 &&
+      runningWorkers > 0
+    ) {
+      if (this.questionBatchTimers.has(threadId)) {
+        return;
+      }
+      const timer = setTimeout(() => {
+        this.questionBatchTimers.delete(threadId);
+        void this.tryDispatchAutonomousInboxTurn(projectId, threadId).catch(() => undefined);
+      }, this.questionBatchWindowMs);
+      timer.unref();
+      this.questionBatchTimers.set(threadId, timer);
+      return;
+    }
+
+    if (this.questionBatchTimers.has(threadId) && runningWorkers === 0) {
+      this.clearDebounceTimer(threadId);
+      void this.tryDispatchAutonomousInboxTurn(projectId, threadId).catch(() => undefined);
+      return;
+    }
+
+    if (this.questionBatchTimers.has(threadId)) {
+      this.clearQuestionBatchTimer(threadId);
     }
 
     // Open (or keep open) the debounce window

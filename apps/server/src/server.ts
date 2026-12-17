@@ -839,6 +839,20 @@ export async function startAnyProjectsServer(
             sessionManager.rerunVerificationFromDecision(commandId, payload, decision),
           ),
         );
+        wsGateway.setCreateIntegrationTrainPullRequestHandler((commandId, payload, decision) =>
+          commandQueue.withProjectOperation(payload.projectId, () =>
+            sessionManager.createIntegrationTrainPullRequestFromDecision(
+              commandId,
+              payload,
+              decision,
+            ),
+          ),
+        );
+        wsGateway.setCreateLinkedPullRequestsHandler((commandId, payload, decision) =>
+          commandQueue.withProjectOperation(payload.projectId, () =>
+            sessionManager.createLinkedPullRequestsFromDecision(commandId, payload, decision),
+          ),
+        );
 
         const unwirePhase5 = wirePhase5GatewayAndLifecycle({
           mainDb,

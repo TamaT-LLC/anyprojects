@@ -93,6 +93,7 @@ export interface ResolveWorkerRouteInput {
   readonly preset?: RoutingPreset;
   readonly defaultWorkerEngine: EngineId;
   readonly requireIndependentReview?: boolean;
+  readonly slotProfileOverrides?: Readonly<Partial<Record<RoutingSlot, string>>>;
   readonly highRiskGlobs?: readonly string[];
   readonly engineCircuits?: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
   readonly installedEngines?: Readonly<Partial<Record<EngineId, boolean>>>;
@@ -118,6 +119,26 @@ export type ResolveWorkerRouteResult =
       readonly skipped: readonly SkippedRouteCandidate[];
       readonly validProfiles?: readonly string[];
     };
+
+export interface RoutingRecommendation {
+  readonly id: string;
+  readonly projectId: string;
+  readonly repoId: string | null;
+  readonly slot: RoutingSlot;
+  readonly currentProfileId: string;
+  readonly recommendedProfileId: string;
+  readonly recommendedEngine: EngineId;
+  readonly recommendedFamily: ModelFamily;
+  readonly sampleSize: number;
+  readonly slotSampleSize: number;
+  readonly pairedArenaCount: number;
+  readonly rawPassRate: number;
+  readonly currentAdjustedScore: number;
+  readonly recommendedAdjustedScore: number;
+  readonly advantageScore: number;
+  readonly summary: string;
+  readonly computedAt: number;
+}
 
 export const ALL_ROUTING_PRESETS: readonly RoutingPreset[] = [
   "balanced",
@@ -810,6 +831,20 @@ function filterCandidates(params: {
   return { closed, halfOpen, skipped, hadSeparationConflict };
 }
 
+function promoteSlotOverrideCandidate(
+  candidateIds: readonly string[],
+  overrideProfileId: string | undefined,
+  profiles: Readonly<Record<string, ExecutionProfile>>,
+): readonly string[] {
+  if (!overrideProfileId || !getOwnProfile(profiles, overrideProfileId)) {
+    return candidateIds;
+  }
+  if (candidateIds[0] === overrideProfileId) {
+    return candidateIds;
+  }
+  return [overrideProfileId, ...candidateIds.filter((id) => id !== overrideProfileId)];
+}
+
 export function resolveWorkerRoute(input: ResolveWorkerRouteInput): ResolveWorkerRouteResult {
   const preset = input.preset ?? "balanced";
   const requireIndependentReview = input.requireIndependentReview ?? true;
@@ -850,7 +885,11 @@ export function resolveWorkerRoute(input: ResolveWorkerRouteInput): ResolveWorke
     }
     candidateIds = [input.profileId];
   } else {
-    candidateIds = policy.slots[slotResult.slot];
+    candidateIds = promoteSlotOverrideCandidate(
+      policy.slots[slotResult.slot],
+      input.slotProfileOverrides?.[slotResult.slot],
+      policy.profiles,
+    );
   }
 
   const enforceSeparation = input.role === "review" && authorFamilies.size > 0;
@@ -961,6 +1000,7 @@ export function previewProjectRoutingSlots(params: {
   readonly preset: RoutingPreset;
   readonly defaultWorkerEngine: EngineId;
   readonly requireIndependentReview: boolean;
+  readonly slotProfileOverrides?: Readonly<Partial<Record<RoutingSlot, string>>>;
   readonly engineCircuits?: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
   readonly installedEngines?: Readonly<Partial<Record<EngineId, boolean>>>;
   readonly nowMs?: number;
@@ -976,8 +1016,14 @@ export function previewProjectRoutingSlots(params: {
   const baseFirstEngines = PRESET_BASE_FIRST_ENGINE[params.preset];
 
   return ALL_ROUTING_SLOTS.map((slot) => {
+    const overrideProfileId = params.slotProfileOverrides?.[slot];
+    const slotCandidates = promoteSlotOverrideCandidate(
+      policy.slots[slot],
+      overrideProfileId,
+      policy.profiles,
+    );
     const filtered = filterCandidates({
-      candidateIds: policy.slots[slot],
+      candidateIds: slotCandidates,
       policy,
       installedEngines,
       engineCircuits,
@@ -992,14 +1038,15 @@ export function previewProjectRoutingSlots(params: {
       (slot === "implement" || slot === "implement_hard") &&
       resolved !== null &&
       resolved.engine === params.defaultWorkerEngine &&
-      baseFirstEngines[slot] !== resolved.engine;
+      baseFirstEngines[slot] !== resolved.engine &&
+      overrideProfileId !== resolved.id;
 
-    const resolvedIdx = resolved ? policy.slots[slot].indexOf(resolved.id) : -1;
+    const resolvedIdx = resolved ? slotCandidates.indexOf(resolved.id) : -1;
     const priorSkipped =
       resolved === null
         ? filtered.skipped
         : filtered.skipped.filter((item) => {
-            const skippedIdx = policy.slots[slot].indexOf(item.profileId);
+            const skippedIdx = slotCandidates.indexOf(item.profileId);
             return skippedIdx >= 0 && skippedIdx < resolvedIdx;
           });
 
@@ -1011,6 +1058,8 @@ export function previewProjectRoutingSlots(params: {
       selectionReason = firstSkipped
         ? `Fallback (${firstSkipped.engine}: ${firstSkipped.reason})`
         : "Fallback candidate";
+    } else if (overrideProfileId && resolved.id === overrideProfileId) {
+      selectionReason = "Approved slot override";
     } else if (prioritizedDefaultWorker) {
       selectionReason = "Default worker preference";
     } else if (slot === "review") {

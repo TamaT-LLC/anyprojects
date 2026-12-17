@@ -4,6 +4,7 @@ import {
   type DecisionResolutionAuthResult,
   type ExecutionPlan,
   type ProjectRepository,
+  type RedGreenProof,
   type RemoteAuthContext,
   type RepositoryVerificationSpec,
   type ReviewVerdict,
@@ -11,6 +12,7 @@ import {
   type Turn,
   type VerificationRun,
   type VerificationSandboxMode,
+  type WorkspaceVerificationRun,
 } from "@anyprojects/contracts";
 
 export type EvidenceStatus =
@@ -21,6 +23,8 @@ export type EvidenceStatus =
   | "unmergeable"
   | "awaiting_approval"
   | "running"
+  | "workspace_manifest_verified"
+  | "workspace_manifest_stale"
   | "unverifiable"
   | "unconfigured";
 
@@ -32,9 +36,24 @@ export const EVIDENCE_STATUS_LABELS: Readonly<Record<EvidenceStatus, string>> = 
   unmergeable: "Unmergeable",
   awaiting_approval: "Awaiting Approval",
   running: "Running",
+  workspace_manifest_verified: "Manifest Verified (Non-Git — No Git Adopt)",
+  workspace_manifest_stale: "Manifest Stale (Non-Git)",
   unverifiable: "Unverifiable",
   unconfigured: "Unconfigured",
 };
+
+export interface RedGreenProofSummary {
+  readonly status: "verified" | "red_did_not_fail" | "failed";
+  readonly label: string;
+  readonly satisfied: boolean;
+  readonly required: boolean;
+  readonly reproCommandIds: readonly string[];
+  readonly reproTestPaths: readonly string[];
+  readonly redTreeHash: string | null;
+  readonly redExitCode: number | null;
+  readonly greenExitCode: number | null;
+  readonly failureReason: string | null;
+}
 
 export interface EvidenceFlakySummary {
   readonly passedCount: number;
@@ -49,11 +68,13 @@ export interface ThreadEvidenceState {
   readonly isNonGit: boolean;
   readonly hasConfiguredSpec: boolean;
   readonly latestRun: VerificationRun | null;
+  readonly latestWorkspaceRun: WorkspaceVerificationRun | null;
   readonly latestVerdict: ReviewVerdict | null;
   readonly verdictMatchesLatestTree: boolean;
   readonly isStale: boolean;
   readonly staleReasons: readonly string[];
   readonly flakySummary: EvidenceFlakySummary | null;
+  readonly redGreenProof: RedGreenProofSummary | null;
   readonly adoptAllowed: boolean;
   readonly adoptDisabledReason: string | null;
 }
@@ -64,6 +85,8 @@ export interface DeriveThreadEvidenceInput {
   readonly verificationSpec: RepositoryVerificationSpec | undefined;
   readonly runs: readonly VerificationRun[];
   readonly verdicts: readonly ReviewVerdict[];
+  readonly workspaceRuns?: readonly WorkspaceVerificationRun[] | undefined;
+  readonly liveManifestSha256?: string | null | undefined;
   readonly latestTurn?: Turn | undefined;
   readonly observedBaseSha?: string | null | undefined;
 }
@@ -149,6 +172,52 @@ function pickLatestVerificationRun(
   return latest;
 }
 
+function pickLatestWorkspaceVerificationRun(
+  runs: readonly WorkspaceVerificationRun[],
+  threadId: string,
+): WorkspaceVerificationRun | null {
+  let latest: WorkspaceVerificationRun | null = null;
+  for (const run of runs) {
+    if (run.threadId !== threadId) {
+      continue;
+    }
+    if (
+      !latest ||
+      run.startedAt > latest.startedAt ||
+      (run.startedAt === latest.startedAt && (run.endedAt ?? 0) > (latest.endedAt ?? 0))
+    ) {
+      latest = run;
+    }
+  }
+  return latest;
+}
+
+export function deriveRedGreenProofSummary(
+  proof: RedGreenProof | null | undefined,
+): RedGreenProofSummary | null {
+  if (!proof) {
+    return null;
+  }
+  const status = proof.satisfied ? "verified" : proof.required ? "red_did_not_fail" : "failed";
+  const label = proof.satisfied
+    ? "Verified (Red → Green)"
+    : proof.required
+      ? "Red Did Not Fail"
+      : "Red → Green Failed";
+  return {
+    status,
+    label,
+    satisfied: proof.satisfied,
+    required: proof.required,
+    reproCommandIds: [...proof.reproCommandIds],
+    reproTestPaths: [...proof.reproTestPaths],
+    redTreeHash: proof.redTreeHash,
+    redExitCode: proof.redExitCode,
+    greenExitCode: proof.greenExitCode,
+    failureReason: proof.failureReason ?? null,
+  };
+}
+
 function pickLatestReviewVerdict(
   verdicts: readonly ReviewVerdict[],
   threadId: string,
@@ -221,7 +290,12 @@ export function isAdoptionAllowedForThread(
     "status" | "hasConfiguredSpec" | "isNonGit" | "latestRun" | "isStale"
   >,
 ): boolean {
-  if (evidence.isNonGit || evidence.status === "unverifiable") {
+  if (
+    evidence.isNonGit ||
+    evidence.status === "unverifiable" ||
+    evidence.status === "workspace_manifest_verified" ||
+    evidence.status === "workspace_manifest_stale"
+  ) {
     return false;
   }
   if (!evidence.hasConfiguredSpec || evidence.status === "unconfigured") {
@@ -229,6 +303,9 @@ export function isAdoptionAllowedForThread(
   }
   const run = evidence.latestRun;
   if (!run) {
+    return false;
+  }
+  if (run.redGreenProof?.required && !run.redGreenProof.satisfied) {
     return false;
   }
   return (
@@ -248,6 +325,9 @@ function resolveAdoptDisabledReason(
   switch (status) {
     case "unverifiable":
       return "Non-Git workspaces are unverifiable and cannot be merged or opened as a PR.";
+    case "workspace_manifest_verified":
+    case "workspace_manifest_stale":
+      return "Non-Git workspaces use manifest verification only and cannot be merged or opened as a PR.";
     case "contract_partial":
       return "Contract verification only covers contract-stage checks; full verification is required to adopt or create a PR.";
     case "stale":
@@ -273,27 +353,96 @@ function resolveAdoptDisabledReason(
  * Derives the unified 1-screen Evidence Card state and strict Adopt/PR gate for a thread.
  */
 export function deriveThreadEvidenceState(input: DeriveThreadEvidenceInput): ThreadEvidenceState {
-  const { thread, repository, verificationSpec, runs, verdicts, latestTurn, observedBaseSha } =
-    input;
+  const {
+    thread,
+    repository,
+    verificationSpec,
+    runs,
+    verdicts,
+    workspaceRuns,
+    liveManifestSha256,
+    latestTurn,
+    observedBaseSha,
+  } = input;
   const isNonGit = !thread || thread.role === "chat" || thread.repoId === null || !repository;
 
   if (isNonGit) {
     const verdictInfo = thread
       ? pickLatestReviewVerdict(verdicts, thread.id, null)
       : { verdict: null, matchesTree: false };
+    const latestWorkspaceRun = thread
+      ? pickLatestWorkspaceVerificationRun(workspaceRuns ?? [], thread.id)
+      : null;
+
+    if (!latestWorkspaceRun) {
+      return {
+        status: "unverifiable",
+        badgeLabel: EVIDENCE_STATUS_LABELS.unverifiable,
+        isNonGit: true,
+        hasConfiguredSpec: false,
+        latestRun: null,
+        latestWorkspaceRun: null,
+        latestVerdict: verdictInfo.verdict,
+        verdictMatchesLatestTree: false,
+        isStale: false,
+        staleReasons: [],
+        flakySummary: null,
+        redGreenProof: null,
+        adoptAllowed: false,
+        adoptDisabledReason: resolveAdoptDisabledReason("unverifiable", []),
+      };
+    }
+
+    let wsStatus: EvidenceStatus;
+    let wsStale = false;
+    let wsStaleReasons: string[] = [];
+    switch (latestWorkspaceRun.status) {
+      case "queued":
+      case "running":
+        wsStatus = "running";
+        break;
+      case "awaiting_approval":
+        wsStatus = "awaiting_approval";
+        break;
+      case "failed":
+      case "rejected":
+      case "error":
+      case "interrupted":
+        wsStatus = "failed";
+        break;
+      case "passed": {
+        if (!liveManifestSha256) {
+          wsStatus = "workspace_manifest_stale";
+          wsStale = true;
+          wsStaleReasons = [
+            "Live workspace manifest freshness is unverified since the last manifest verification run.",
+          ];
+        } else if (latestWorkspaceRun.manifestSha256 !== liveManifestSha256) {
+          wsStatus = "workspace_manifest_stale";
+          wsStale = true;
+          wsStaleReasons = ["Workspace files changed since the last manifest verification run."];
+        } else {
+          wsStatus = "workspace_manifest_verified";
+        }
+        break;
+      }
+    }
+
     return {
-      status: "unverifiable",
-      badgeLabel: EVIDENCE_STATUS_LABELS.unverifiable,
+      status: wsStatus,
+      badgeLabel: EVIDENCE_STATUS_LABELS[wsStatus],
       isNonGit: true,
       hasConfiguredSpec: false,
       latestRun: null,
+      latestWorkspaceRun,
       latestVerdict: verdictInfo.verdict,
       verdictMatchesLatestTree: false,
-      isStale: false,
-      staleReasons: [],
+      isStale: wsStale,
+      staleReasons: wsStaleReasons,
       flakySummary: null,
+      redGreenProof: null,
       adoptAllowed: false,
-      adoptDisabledReason: resolveAdoptDisabledReason("unverifiable", []),
+      adoptDisabledReason: resolveAdoptDisabledReason(wsStatus, wsStaleReasons),
     };
   }
 
@@ -304,6 +453,7 @@ export function deriveThreadEvidenceState(input: DeriveThreadEvidenceInput): Thr
     latestRun?.mergedTreeHash ?? latestRun?.headTreeHash ?? null,
   );
   const flakySummary = computeFlakySummaryForRun(runs, latestRun);
+  const redGreenProof = deriveRedGreenProofSummary(latestRun?.redGreenProof);
   const hasConfiguredSpec = Boolean(verificationSpec && verificationSpec.commands.length > 0);
 
   if (!hasConfiguredSpec || !verificationSpec) {
@@ -313,11 +463,13 @@ export function deriveThreadEvidenceState(input: DeriveThreadEvidenceInput): Thr
       isNonGit: false,
       hasConfiguredSpec: false,
       latestRun,
+      latestWorkspaceRun: null,
       latestVerdict: verdictInfo.verdict,
       verdictMatchesLatestTree: verdictInfo.matchesTree,
       isStale: false,
       staleReasons: [],
       flakySummary,
+      redGreenProof,
       adoptAllowed: true,
       adoptDisabledReason: null,
     };
@@ -338,11 +490,13 @@ export function deriveThreadEvidenceState(input: DeriveThreadEvidenceInput): Thr
       isNonGit: false,
       hasConfiguredSpec: true,
       latestRun: null,
+      latestWorkspaceRun: null,
       latestVerdict: verdictInfo.verdict,
       verdictMatchesLatestTree: false,
       isStale: status === "stale",
       staleReasons,
       flakySummary: null,
+      redGreenProof: null,
       adoptAllowed: false,
       adoptDisabledReason: resolveAdoptDisabledReason(status, staleReasons),
     };
@@ -380,6 +534,8 @@ export function deriveThreadEvidenceState(input: DeriveThreadEvidenceInput): Thr
       isStale = staleReasons.length > 0;
       if (isStale) {
         status = "stale";
+      } else if (latestRun.redGreenProof?.required && !latestRun.redGreenProof.satisfied) {
+        status = "failed";
       } else if (
         latestRun.requestedScope === "contract_partial" ||
         !latestRun.adoptable ||
@@ -399,11 +555,13 @@ export function deriveThreadEvidenceState(input: DeriveThreadEvidenceInput): Thr
     isNonGit: false,
     hasConfiguredSpec: true,
     latestRun,
+    latestWorkspaceRun: null,
     latestVerdict: verdictInfo.verdict,
     verdictMatchesLatestTree: verdictInfo.matchesTree,
     isStale,
     staleReasons,
     flakySummary,
+    redGreenProof,
   };
   const adoptAllowed = isAdoptionAllowedForThread(baseState);
   return {
@@ -454,6 +612,7 @@ export function authorizeDecisionForClient(input: {
   return authorizeDecisionResolution({
     scope,
     kind: input.decision.kind,
+    decisionReason: input.decision.reason ?? null,
     serverDerivedSandboxMode,
     hasCustomNote: input.hasCustomNote ?? false,
     recordToDecisionsDoc: input.recordToDecisionsDoc ?? false,

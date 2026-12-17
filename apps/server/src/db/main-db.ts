@@ -19,6 +19,8 @@ import type {
   IdempotencyClass,
   InboxItemKind,
   InboxItemStatus,
+  IntegrationTrain,
+  IntegrationTrainStatus,
   LibraryItem,
   LibraryState,
   MaxRepairAttempts,
@@ -39,6 +41,7 @@ import type {
   ReviewVerdict,
   RoutingOutcome,
   RoutingPreset,
+  RoutingSlot,
   SafeModeState,
   SharedContextAuthorRole,
   SharedContextDoc,
@@ -65,8 +68,10 @@ import type {
   VerificationRunStatus,
   WorkerRoutingMetadata,
   WorkspaceProjectionSnapshot,
+  WorkspaceVerificationRun,
+  WorkspaceVerificationStatus,
 } from "@anyprojects/contracts";
-import { CHAT_SCOPE, isHidden, isTrashExpired } from "@anyprojects/contracts";
+import { ALL_ROUTING_SLOTS, CHAT_SCOPE, isHidden, isTrashExpired } from "@anyprojects/contracts";
 import Database from "better-sqlite3";
 import {
   MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS,
@@ -101,21 +106,25 @@ import {
   mapDecisionRow,
   mapExecutionPlanNodeRow,
   mapExecutionPlanRow,
+  mapIntegrationTrainRow,
   mapReviewVerdictRow,
   mapRoutingOutcomeRow,
   mapVerificationRunRow,
   mapVerificationSpecRow,
+  mapWorkspaceVerificationRunRow,
   type RawDecisionRow,
   type RawExecutionPlanNodeRow,
   type RawExecutionPlanRow,
+  type RawIntegrationTrainRow,
   type RawRepositoryVerificationSpecRow,
   type RawReviewVerdictRow,
   type RawRoutingOutcomeRow,
   type RawVerificationRunRow,
+  type RawWorkspaceVerificationRunRow,
 } from "./phase7-rows.js";
 import { LIBRARY_COLUMNS, MAIN_DB_INDEXES_SQL, MAIN_DB_SCHEMA_SQL } from "./schema.js";
 
-const MAIN_DB_SCHEMA_VERSION = 8;
+const MAIN_DB_SCHEMA_VERSION = 9;
 function canFastSubstringMatchJson(value: string): boolean {
   if (value.length === 0) {
     return false;
@@ -396,6 +405,7 @@ interface RawProjectRow extends LibraryRow {
   worktree_setup_script: string | null;
   routing_preset?: string | null;
   require_independent_review?: number | null;
+  slot_profile_overrides_json?: string | null;
   auto_repair_enabled?: number | null;
   max_repair_attempts?: number | null;
   created_at: number;
@@ -715,7 +725,35 @@ interface RawBtwChipRow {
   created_at: number;
 }
 
+const VALID_ROUTING_SLOTS = new Set<string>(ALL_ROUTING_SLOTS);
+
+function parseSlotProfileOverrides(
+  raw: string | null | undefined,
+): Partial<Record<RoutingSlot, string>> | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return undefined;
+    }
+    const out: Partial<Record<RoutingSlot, string>> = {};
+    let count = 0;
+    for (const [key, value] of Object.entries(parsed)) {
+      if (VALID_ROUTING_SLOTS.has(key) && typeof value === "string" && value.length > 0) {
+        out[key as RoutingSlot] = value;
+        count += 1;
+      }
+    }
+    return count > 0 ? out : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function mapProject(row: RawProjectRow): Project {
+  const slotProfileOverrides = parseSlotProfileOverrides(row.slot_profile_overrides_json);
   return {
     ...libraryFields(row),
     id: row.id,
@@ -731,6 +769,7 @@ function mapProject(row: RawProjectRow): Project {
       row.require_independent_review !== undefined && row.require_independent_review !== null
         ? row.require_independent_review !== 0
         : true,
+    ...(slotProfileOverrides !== undefined ? { slotProfileOverrides } : {}),
     autoRepairEnabled:
       row.auto_repair_enabled !== undefined && row.auto_repair_enabled !== null
         ? row.auto_repair_enabled !== 0
@@ -1166,7 +1205,7 @@ export class MainDb {
             .prepare(
               `SELECT
                  (SELECT COUNT(*) FROM pragma_table_info('projects')
-                  WHERE name IN ('library_status', 'library_changed_at', 'library_version', 'auto_repair_enabled', 'max_repair_attempts')) +
+                  WHERE name IN ('library_status', 'library_changed_at', 'library_version', 'slot_profile_overrides_json', 'auto_repair_enabled', 'max_repair_attempts')) +
                  (SELECT COUNT(*) FROM pragma_table_info('threads')
                   WHERE name IN ('library_status', 'library_changed_at', 'library_version', 'repo_id', 'requires_worktree', 'repair_attempts_since_user', 'pending_verification_turn_id', 'plan_id', 'plan_node_id')) +
                  (SELECT COUNT(*) FROM pragma_table_info('project_repositories')
@@ -1175,11 +1214,18 @@ export class MainDb {
                   WHERE name = 'repo_id') +
                  (SELECT COUNT(*) FROM pragma_table_info('device_tokens')
                   WHERE name IN ('auth_method', 'public_key_spki', 'public_key_fingerprint', 'route_hint_key_hex')) +
+                 (SELECT COUNT(*) FROM pragma_table_info('verification_runs')
+                  WHERE name = 'red_green_proof_json') +
+                 (SELECT COUNT(*) FROM pragma_table_info('execution_plans')
+                  WHERE name IN ('plan_version', 'linked_pr_urls_json')) +
+                 (SELECT COUNT(*) FROM pragma_table_info('execution_plan_nodes')
+                  WHERE name IN ('proof_mode', 'repro_command_ids_json')) +
                  (SELECT COUNT(*) FROM sqlite_master
                   WHERE type = 'table' AND name IN (
                     'device_push_subscriptions', 'push_token_claims', 'companion_settings',
                     'repository_verification_specs', 'verification_runs', 'review_verdicts',
-                    'decisions', 'execution_plans', 'execution_plan_nodes', 'routing_outcomes'
+                    'decisions', 'execution_plans', 'execution_plan_nodes', 'routing_outcomes',
+                    'integration_trains', 'workspace_verification_runs'
                   )) +
                  (SELECT CASE WHEN EXISTS (
                     SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turns' AND sql LIKE '%verification_repair%'
@@ -1187,7 +1233,7 @@ export class MainDb {
             )
             .get() as { cnt: number } | undefined
         )?.cnt ?? 0,
-      ) === 32;
+      ) === 40;
     if (!hasRequiredSchema) {
       this.writer.exec(MAIN_DB_SCHEMA_SQL);
       migratePhase7Schema(this.writer);
@@ -1197,6 +1243,7 @@ export class MainDb {
           ...libraryEntries,
           ["routing_preset", "TEXT NOT NULL DEFAULT 'balanced'"],
           ["require_independent_review", "INTEGER NOT NULL DEFAULT 1"],
+          ["slot_profile_overrides_json", "TEXT"],
           ["auto_repair_enabled", "INTEGER NOT NULL DEFAULT 0"],
           [
             "max_repair_attempts",
@@ -2092,6 +2139,16 @@ export class MainDb {
       routingOutcomes[outcome.id] = outcome;
     }
 
+    const integrationTrains: Record<string, IntegrationTrain> = {};
+    for (const train of this.listIntegrationTrains()) {
+      integrationTrains[train.id] = train;
+    }
+
+    const workspaceVerificationRuns: Record<string, WorkspaceVerificationRun> = {};
+    for (const run of this.listWorkspaceVerificationRuns()) {
+      workspaceVerificationRuns[run.id] = run;
+    }
+
     const repoBaseShaByRepoId: Record<string, string> = {};
     const baseAdvancedRows = this.prepareRead(
       `SELECT payload_json
@@ -2145,6 +2202,8 @@ export class MainDb {
       executionPlanNodes,
       routingOutcomes,
       repoBaseShaByRepoId,
+      integrationTrains,
+      workspaceVerificationRuns,
     };
   }
 
@@ -2507,6 +2566,8 @@ export class MainDb {
     const reviewVerdicts: Record<string, ReviewVerdict> = {};
     const executionPlans: Record<string, ExecutionPlan> = {};
     const executionPlanNodes: Record<string, ExecutionPlanNode[]> = {};
+    const integrationTrains: Record<string, IntegrationTrain> = {};
+    const workspaceVerificationRuns: Record<string, WorkspaceVerificationRun> = {};
     if (!isUnregisteredScope) {
       for (const spec of this.listRepositoryVerificationSpecs(projectId || undefined)) {
         verificationSpecs[spec.repoId] = spec;
@@ -2526,6 +2587,12 @@ export class MainDb {
         if (list) {
           list.push(node);
         }
+      }
+      for (const train of this.listIntegrationTrains(projectId || undefined)) {
+        integrationTrains[train.id] = train;
+      }
+      for (const wRun of this.listWorkspaceVerificationRuns(projectId || undefined)) {
+        workspaceVerificationRuns[wRun.id] = wRun;
       }
     }
 
@@ -2575,6 +2642,8 @@ export class MainDb {
       decisions,
       executionPlans,
       executionPlanNodes,
+      integrationTrains,
+      workspaceVerificationRuns,
       ...(safeMode !== undefined ? { safeMode } : {}),
     };
 
@@ -2839,7 +2908,7 @@ export class MainDb {
     const rows = this.prepareRead(
       `SELECT * FROM outbox
        WHERE idempotency_class = 'idempotent'
-         AND effect_type NOT IN ('START_TURN', 'RUN_VERIFICATION')
+         AND effect_type NOT IN ('START_TURN', 'RUN_VERIFICATION', 'RUN_INTEGRATION_TRAIN', 'RUN_WORKSPACE_VERIFICATION')
          AND status IN ('pending', 'processing')
        ORDER BY created_seq ASC`,
     ).all() as RawOutboxRow[];
@@ -2857,7 +2926,7 @@ export class MainDb {
     const res = this.prepareWrite(
       `UPDATE outbox
        SET status = 'abandoned', last_error = ?, updated_at = ?
-       WHERE (idempotency_class = 'at-most-once' OR effect_type IN ('START_TURN', 'RUN_VERIFICATION'))
+       WHERE (idempotency_class = 'at-most-once' OR effect_type IN ('START_TURN', 'RUN_VERIFICATION', 'RUN_INTEGRATION_TRAIN', 'RUN_WORKSPACE_VERIFICATION'))
          AND status IN ('pending', 'processing')`,
     ).run(reason, now);
     return res.changes;
@@ -4688,6 +4757,105 @@ export class MainDb {
         : this.prepareRead(`SELECT * FROM routing_outcomes ORDER BY recorded_at ASC`).all()
     ) as RawRoutingOutcomeRow[];
     return rows.map(mapRoutingOutcomeRow);
+  }
+
+  getIntegrationTrain(id: string): IntegrationTrain | null {
+    const row = this.prepareRead(`SELECT * FROM integration_trains WHERE id = ?`).get(id) as
+      | RawIntegrationTrainRow
+      | undefined;
+    return row ? mapIntegrationTrainRow(row) : null;
+  }
+
+  listIntegrationTrains(
+    filter?:
+      | string
+      | {
+          readonly projectId?: string;
+          readonly repoId?: string;
+          readonly planId?: string;
+          readonly status?: IntegrationTrainStatus;
+        },
+  ): IntegrationTrain[] {
+    const opts =
+      filter === undefined ? {} : typeof filter === "string" ? { projectId: filter } : filter;
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (opts.projectId !== undefined) {
+      clauses.push(`project_id = ?`);
+      params.push(opts.projectId);
+    }
+    if (opts.repoId !== undefined) {
+      clauses.push(`repo_id = ?`);
+      params.push(opts.repoId);
+    }
+    if (opts.planId !== undefined) {
+      clauses.push(`plan_id = ?`);
+      params.push(opts.planId);
+    }
+    if (opts.status !== undefined) {
+      clauses.push(`status = ?`);
+      params.push(opts.status);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.prepareRead(
+      `SELECT * FROM integration_trains ${where} ORDER BY created_at ASC`,
+    ).all(...params) as RawIntegrationTrainRow[];
+    return rows.map(mapIntegrationTrainRow);
+  }
+
+  listInflightIntegrationTrains(): IntegrationTrain[] {
+    const rows = this.prepareRead(
+      `SELECT * FROM integration_trains WHERE status IN ('queued', 'running') ORDER BY created_at ASC`,
+    ).all() as RawIntegrationTrainRow[];
+    return rows.map(mapIntegrationTrainRow);
+  }
+
+  getWorkspaceVerificationRun(id: string): WorkspaceVerificationRun | null {
+    const row = this.prepareRead(`SELECT * FROM workspace_verification_runs WHERE id = ?`).get(
+      id,
+    ) as RawWorkspaceVerificationRunRow | undefined;
+    return row ? mapWorkspaceVerificationRunRow(row) : null;
+  }
+
+  listWorkspaceVerificationRuns(
+    filter?:
+      | string
+      | {
+          readonly projectId?: string;
+          readonly threadId?: string;
+          readonly status?: WorkspaceVerificationStatus;
+        },
+  ): WorkspaceVerificationRun[] {
+    const opts =
+      filter === undefined ? {} : typeof filter === "string" ? { projectId: filter } : filter;
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (opts.projectId !== undefined) {
+      clauses.push(`project_id = ?`);
+      params.push(opts.projectId);
+    }
+    if (opts.threadId !== undefined) {
+      clauses.push(`thread_id = ?`);
+      params.push(opts.threadId);
+    }
+    if (opts.status !== undefined) {
+      clauses.push(`status = ?`);
+      params.push(opts.status);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.prepareRead(
+      `SELECT * FROM workspace_verification_runs ${where} ORDER BY started_at ASC`,
+    ).all(...params) as RawWorkspaceVerificationRunRow[];
+    return rows.map(mapWorkspaceVerificationRunRow);
+  }
+
+  listInflightWorkspaceVerificationRuns(): WorkspaceVerificationRun[] {
+    const rows = this.prepareRead(
+      `SELECT * FROM workspace_verification_runs
+       WHERE status IN ('queued', 'awaiting_approval', 'running')
+       ORDER BY started_at ASC`,
+    ).all() as RawWorkspaceVerificationRunRow[];
+    return rows.map(mapWorkspaceVerificationRunRow);
   }
 
   close(): void {

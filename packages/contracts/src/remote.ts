@@ -134,6 +134,8 @@ export const REMOTE_COMMAND_ACCESS: Readonly<Record<ClientCommandType, RemoteCom
   UnregisterPushSubscription: "supervisor",
   UpdateRepositoryVerificationSpec: "full",
   RunVerification: "full",
+  RunIntegrationTrain: "full",
+  RunWorkspaceVerification: "full",
   ResolveDecision: "supervisor",
 };
 
@@ -142,6 +144,7 @@ export type DecisionAuthorizationScope = RemoteScope | "local";
 export interface AuthorizeDecisionResolutionInput {
   readonly scope: DecisionAuthorizationScope;
   readonly kind: DecisionKind;
+  readonly decisionReason?: string | null;
   readonly serverDerivedSandboxMode?: VerificationSandboxMode | null;
   readonly hasCustomNote?: boolean;
   readonly recordToDecisionsDoc?: boolean;
@@ -187,6 +190,11 @@ export function authorizeDecisionResolution(
   if (input.serverDerivedSandboxMode === "human_approved_unsandboxed") {
     return rejectDecisionResolution(
       "Supervisor scope cannot approve unsandboxed verification execution.",
+    );
+  }
+  if (input.decisionReason === "routing_recommendation") {
+    return rejectDecisionResolution(
+      "Supervisor scope cannot approve routing recommendation changes; full or local access is required.",
     );
   }
 

@@ -1196,3 +1196,76 @@ export function composeDecisionResolutionPreamble(input: DecisionResolutionPream
   }
   return lines.join("\n");
 }
+
+export interface DecisionAnswerPromptInput {
+  readonly decision: Pick<Decision, "id" | "kind" | "question" | "options" | "reason">;
+  readonly chosenOptionId: string;
+  readonly responseNote?: string | null;
+  readonly recordedToDecisionsDoc?: boolean;
+}
+
+/**
+ * Pure structured `[Decision Answer]` prompt builder for `ResolveDecision(kind="question")`
+ * propagation across all blocked worker threads (AC-751).
+ */
+export function composeDecisionAnswerPrompt(input: DecisionAnswerPromptInput): string {
+  const option = input.decision.options.find((o) => o.id === input.chosenOptionId);
+  const optionLabel = option?.label ?? input.chosenOptionId;
+  const lines: string[] = [
+    `[Decision Answer] ${input.decision.question}`,
+    `- Decision ID: ${input.decision.id}`,
+    `- Selected Option: ${optionLabel} (${input.chosenOptionId})`,
+  ];
+  if (option?.consequenceSummary) {
+    lines.push(`- Expected Action: ${option.consequenceSummary}`);
+  }
+  const trimmedNote = input.responseNote?.trim() ?? "";
+  if (trimmedNote.length > 0) {
+    lines.push(`- Note: ${trimmedNote}`);
+  }
+  if (input.recordedToDecisionsDoc) {
+    lines.push("- Recorded to Shared Context: decisions");
+  }
+  lines.push(
+    '- Continue your assigned task incorporating this decision and call finish({ status: "done", summary, nextSteps? }) when ready.',
+  );
+  return lines.join("\n");
+}
+
+export interface CrossRepoContractBarrierPreambleInput {
+  readonly contractNodeId: string;
+  readonly contractNodeTitle: string;
+  readonly contractRepoId: string;
+  readonly verifiedRunId: string | null;
+  readonly checkpointRef: string | null;
+  readonly contractSummary?: string | null;
+  readonly lockedTestPaths?: readonly string[];
+}
+
+/**
+ * Pure preamble builder injected into downstream `implement` nodes when crossing repositories
+ * in a `planVersion: 2` ExecutionPlan (AC-802).
+ */
+export function composeCrossRepoContractBarrierPreamble(
+  input: CrossRepoContractBarrierPreambleInput,
+): string {
+  const lines: string[] = [
+    "[Cross-Repo Contract Barrier]",
+    `- Upstream Contract Node: ${input.contractNodeId} (${input.contractNodeTitle})`,
+    `- Upstream Repository: ${input.contractRepoId}`,
+  ];
+  if (input.verifiedRunId) {
+    lines.push(`- Upstream Verified Run: ${input.verifiedRunId}`);
+  }
+  if (input.checkpointRef) {
+    lines.push(`- Upstream Contract Checkpoint: ${input.checkpointRef}`);
+  }
+  const summary = input.contractSummary?.trim();
+  if (summary) {
+    lines.push(`- Upstream Contract Summary: ${summary}`);
+  }
+  if (input.lockedTestPaths && input.lockedTestPaths.length > 0) {
+    lines.push(`- Upstream Contract Test Paths: ${input.lockedTestPaths.join(", ")}`);
+  }
+  return lines.join("\n");
+}

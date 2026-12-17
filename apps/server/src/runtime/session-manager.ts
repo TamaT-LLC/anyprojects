@@ -20,6 +20,9 @@ import type {
   Decision,
   EngineCaps,
   EngineId,
+  ExecutionPlan,
+  ExtraAllowedCommandRule,
+  IntegrationTrain,
   OutboxEffect,
   ProjectRepository,
   RepositoryVerificationSpec,
@@ -32,7 +35,15 @@ import type {
   TurnTriggerKind,
   VerificationRun,
 } from "@anyprojects/contracts";
-import { CHAT_SCOPE, isHidden, resolveProjectRepairSettings } from "@anyprojects/contracts";
+import {
+  ALL_ENGINE_IDS,
+  buildPresetPolicy,
+  CHAT_SCOPE,
+  isHidden,
+  matchesExtraAllowedCommands,
+  resolveProjectRepairSettings,
+  tokenizeSingleShellFreeCommand,
+} from "@anyprojects/contracts";
 import {
   ANYPROJECTS_MCP_SERVER_NAME,
   resolveMcpBridgeLaunchSpec,
@@ -43,7 +54,16 @@ import { ulid } from "ulid";
 import type { JournalDb } from "../db/journal-db.js";
 import type { EngineSessionRow, MainDb, OutboxRow } from "../db/main-db.js";
 import { createIsolatedGitEnv, type GitCheckpointService } from "../git/checkpoint.js";
-import { GitHubPrService } from "../git/pr.js";
+import {
+  type IntegrationTrainAdoptMemberInput,
+  type IntegrationTrainMemberInput,
+  IntegrationTrainService,
+} from "../git/integration-train.js";
+import { appendLinkedPrSection, GitHubPrService, type LinkedPullRequestItem } from "../git/pr.js";
+import {
+  computeLiveWorkspaceManifest,
+  runWorkspaceManifestVerification,
+} from "../git/workspace-manifest.js";
 import {
   assertSafeSegment,
   GitWorktreeService,
@@ -52,6 +72,7 @@ import {
 } from "../git/worktree.js";
 import type { PendingWorkerLaunchRequest, UdsMcpServer } from "../mcp/uds-mcp-server.js";
 import { resolveThreadTrustLevel } from "../orchestrator/evidence.js";
+import { computeSlotRoutingRecommendations } from "../orchestrator/routing-recommendations.js";
 import {
   canDispatchEngine,
   countRunningWorkers,
@@ -217,6 +238,7 @@ export interface SessionManagerOptions {
   readonly gitCheckpoint: GitCheckpointService;
   readonly gitWorktree?: GitWorktreeService;
   readonly gitHubPr?: GitHubPrService;
+  readonly integrationTrainService?: IntegrationTrainService;
   readonly dataDir?: string;
   readonly worktreesRoot?: string;
   readonly spawnStagger?: EngineSpawnStagger;
@@ -395,6 +417,61 @@ export async function ensureWorkspace(
   return path;
 }
 
+function areCommandRawInputPathsWithinWorktree(rawInput: unknown, worktreePath: string): boolean {
+  const candidatePaths = extractCandidatePathsFromRawInput(rawInput);
+  if (candidatePaths.length > 0 && !areAllPathsInsideDirectory(candidatePaths, worktreePath)) {
+    return false;
+  }
+  let effectiveCwd = worktreePath;
+  if (rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)) {
+    const rec = rawInput as Record<string, unknown>;
+    for (const cwdKey of ["cwd", "workdir", "workingDirectory", "dir"]) {
+      const val = rec[cwdKey];
+      if (typeof val === "string" && val.trim().length > 0) {
+        const trimmedCwd = val.trim();
+        if (!areAllPathsInsideDirectory([trimmedCwd], worktreePath)) {
+          return false;
+        }
+        effectiveCwd = isAbsolute(trimmedCwd)
+          ? trimmedCwd
+          : resolve(canonicalizeForBoundaryCheck(worktreePath), trimmedCwd);
+      }
+    }
+  }
+  const tokens = tokenizeSingleShellFreeCommand(rawInput);
+  if (!tokens) {
+    return false;
+  }
+  const pathTokens: string[] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (!token) continue;
+    const hasAssignment = token.includes("=");
+    const value = hasAssignment ? token.slice(token.indexOf("=") + 1) : token;
+    if (value.startsWith("~/") || value === "~") {
+      return false;
+    }
+    if (i === 0) {
+      if (
+        value.startsWith("/") ||
+        value.startsWith(".") ||
+        value.includes("/") ||
+        value.includes("\\")
+      ) {
+        pathTokens.push(isAbsolute(value) ? value : resolve(effectiveCwd, value));
+      }
+      continue;
+    }
+    if (value.length > 0 && (!value.startsWith("-") || hasAssignment)) {
+      pathTokens.push(isAbsolute(value) ? value : resolve(effectiveCwd, value));
+    }
+  }
+  if (pathTokens.length > 0 && !areAllPathsInsideDirectory(pathTokens, worktreePath)) {
+    return false;
+  }
+  return true;
+}
+
 export type PermissionPolicyOutcome = "auto_allow" | "deny_coordinator" | "escalate";
 
 export function evaluatePermissionPolicy(params: {
@@ -406,6 +483,8 @@ export function evaluatePermissionPolicy(params: {
   readonly readOnly?: boolean;
   /** Trust of the active turn; `untrusted` never auto-allows mutating/external tools. */
   readonly trustLevel?: TrustLevel;
+  /** Extra shell-free commands approved on a running `ExecutionPlan.permissionEnvelope`. */
+  readonly extraAllowedCommands?: readonly ExtraAllowedCommandRule[];
 }): PermissionPolicyOutcome {
   if (isAnyProjectsMcpToolName(params.toolName)) {
     // AnyProjects MCP tools enforce the untrusted spawn/arena approval gate server-side.
@@ -444,6 +523,18 @@ export function evaluatePermissionPolicy(params: {
       return "auto_allow";
     }
     return "escalate";
+  }
+
+  if (
+    params.toolKind === "execute" &&
+    params.trustLevel !== "untrusted" &&
+    params.worktreePath &&
+    params.extraAllowedCommands &&
+    params.extraAllowedCommands.length > 0 &&
+    matchesExtraAllowedCommands(params.rawInput, params.extraAllowedCommands) &&
+    areCommandRawInputPathsWithinWorktree(params.rawInput, params.worktreePath)
+  ) {
+    return "auto_allow";
   }
 
   return "escalate";
@@ -537,6 +628,7 @@ export class SessionManager {
   private readonly gitCheckpoint: GitCheckpointService;
   private readonly gitWorktree: GitWorktreeService;
   private readonly gitHubPr: GitHubPrService;
+  private readonly integrationTrainService: IntegrationTrainService;
   private readonly dataDir: string;
   private readonly worktreesRoot: string;
   private readonly spawnStagger: EngineSpawnStagger;
@@ -608,6 +700,7 @@ export class SessionManager {
   private readonly queuedWorkers: PendingWorkerLaunchRequest[] = [];
   private readonly untrustedWorkersByPermissionId = new Map<string, PendingWorkerLaunchRequest[]>();
   private readonly deferredSessionDisposals = new Map<string, SessionHandle[]>();
+  private readonly liveManifestSha256ByThread = new Map<string, string>();
   private readonly unsubscribeQueue: () => void;
   private readonly shutdownAbortController = new AbortController();
   private shuttingDown = false;
@@ -626,6 +719,14 @@ export class SessionManager {
       options.gitHubPr ??
       new GitHubPrService({
         semaphores: options.gitCheckpoint.semaphores,
+        ...(options.now ? { now: options.now } : {}),
+      });
+    this.integrationTrainService =
+      options.integrationTrainService ??
+      new IntegrationTrainService({
+        semaphores: options.gitCheckpoint.semaphores,
+        runner: this.gitHubPr.runner,
+        prs: this.gitHubPr,
         ...(options.now ? { now: options.now } : {}),
       });
     this.dataDir =
@@ -691,11 +792,74 @@ export class SessionManager {
     return this.canAcceptNewTurns ? this.canAcceptNewTurns() : true;
   }
 
+  getLiveManifestSha256ByThread(): Readonly<Record<string, string>> {
+    return Object.fromEntries(this.liveManifestSha256ByThread);
+  }
+
+  private updateLiveManifestSha256(threadId: string, manifestSha256: string): void {
+    const prev = this.liveManifestSha256ByThread.get(threadId);
+    this.liveManifestSha256ByThread.set(threadId, manifestSha256);
+    if (prev !== manifestSha256) {
+      this.wsGateway.broadcastSystemEvent({
+        type: "LiveWorkspaceManifestUpdated",
+        threadId,
+        manifestSha256,
+        at: this.now(),
+      });
+    }
+  }
+
+  private async refreshLiveWorkspaceManifest(
+    threadId: string,
+    workspaceDir: string,
+  ): Promise<string | null> {
+    try {
+      const live = await computeLiveWorkspaceManifest(workspaceDir);
+      this.updateLiveManifestSha256(threadId, live.manifestSha256);
+      return live.manifestSha256;
+    } catch {
+      this.updateLiveManifestSha256(threadId, "");
+      return null;
+    }
+  }
+
+  async refreshNonGitManifestsForProject(projectId: string): Promise<void> {
+    if (this.shuttingDown) {
+      return;
+    }
+    const state = this.commandQueue.getState();
+    const seenThreadIds = new Set<string>();
+    for (const run of Object.values(state.workspaceVerificationRuns)) {
+      if (projectId && run.projectId !== projectId) {
+        continue;
+      }
+      if (seenThreadIds.has(run.threadId)) {
+        continue;
+      }
+      seenThreadIds.add(run.threadId);
+      const thread = state.threads[run.threadId];
+      if (!thread || thread.repoId !== null) {
+        continue;
+      }
+      const worktree = this.mainDb.getThreadWorktree(thread.id);
+      const workspaceDir = worktree?.worktreePath ?? this.sessions.get(thread.id)?.cwd;
+      if (workspaceDir && existsSync(workspaceDir)) {
+        await this.refreshLiveWorkspaceManifest(thread.id, workspaceDir);
+      } else {
+        const ensured = await ensureWorkspace(this.dataDir, thread).catch(() => null);
+        if (ensured && existsSync(ensured)) {
+          await this.refreshLiveWorkspaceManifest(thread.id, ensured);
+        }
+      }
+    }
+  }
+
   /** Re-evaluates queued workers & pending handovers (used when daemon drain is cancelled). */
   resumeQueuedWorkers(): void {
     if (this.shuttingDown || !this.isDaemonAcceptingNewTurns()) {
       return;
     }
+    void this.refreshNonGitManifestsForProject("");
     if (this.deferredWorkerNudges.size > 0) {
       const nudges = [...this.deferredWorkerNudges.values()];
       this.deferredWorkerNudges.clear();
@@ -2314,7 +2478,21 @@ export class SessionManager {
         this.startTurnExecution(effect);
       } else if (effect.effectType === "RUN_VERIFICATION") {
         this.enqueueVerificationExecution(effect);
+      } else if (effect.effectType === "RUN_INTEGRATION_TRAIN") {
+        this.enqueueIntegrationTrainExecution(effect);
+      } else if (effect.effectType === "RUN_WORKSPACE_VERIFICATION") {
+        this.enqueueWorkspaceVerificationExecution(effect);
       }
+    }
+
+    const routingOutcomeProjectIds = new Set<string>();
+    for (const event of result.events) {
+      if (event.eventType === "RoutingOutcomeRecorded" && event.projectId !== CHAT_SCOPE) {
+        routingOutcomeProjectIds.add(event.projectId);
+      }
+    }
+    if (routingOutcomeProjectIds.size > 0) {
+      this.evaluateRoutingRecommendationsForProjects(result, routingOutcomeProjectIds);
     }
 
     let conflictRefreshTargets: Map<
@@ -3969,6 +4147,8 @@ export class SessionManager {
         } catch {
           endCheckpointRef = null;
         }
+      } else if (!repo && existsSync(cwd)) {
+        await this.refreshLiveWorkspaceManifest(threadId, cwd);
       }
 
       const completeRes = await this.commandQueue.enqueue({
@@ -5520,7 +5700,12 @@ export class SessionManager {
         const thread = state.threads[threadId];
         const role: ThreadRole = thread?.role ?? "worker";
         const worktree = state.worktrees[threadId] ?? this.mainDb.getThreadWorktree(threadId);
-        const activeTurnTrust = state.turns[turnId]?.trustLevel ?? "trusted";
+        const activeTurnTrust = resolveThreadTrustLevel(state, threadId, turnId);
+        const activePlan = thread?.planId ? state.executionPlans[thread.planId] : undefined;
+        const extraAllowedCommands =
+          activePlan && activePlan.status === "running" && activeTurnTrust !== "untrusted"
+            ? activePlan.permissionEnvelope.extraAllowedCommands
+            : undefined;
         const policy = evaluatePermissionPolicy({
           role,
           toolName: event.toolName,
@@ -5529,6 +5714,7 @@ export class SessionManager {
           worktreePath: worktree?.worktreePath ?? (thread?.repoId === null ? session.cwd : null),
           ...(thread?.readOnly === true ? { readOnly: true } : {}),
           trustLevel: activeTurnTrust,
+          ...(extraAllowedCommands ? { extraAllowedCommands } : {}),
         });
 
         if (policy === "auto_allow") {
@@ -5600,7 +5786,9 @@ export class SessionManager {
     const state = this.commandQueue.getState();
     const verificationSpec =
       this.mainDb.getRepositoryVerificationSpec(repoId) ?? state.verificationSpecs[repoId] ?? null;
-    const threadRuns = this.mainDb.listVerificationRuns({ threadId, repoId });
+    const threadRuns = this.mainDb
+      .listVerificationRuns({ threadId, repoId })
+      .filter((run) => !run.checkpointRef.startsWith("refs/anyprojects/trains/"));
     const latestRun = threadRuns.at(-1) ?? null;
     const preferredRun = preferredRunId
       ? (this.mainDb.getVerificationRun(preferredRunId) ??
@@ -5608,9 +5796,11 @@ export class SessionManager {
         null)
       : null;
     const verificationRun =
-      latestRun && (!preferredRun || latestRun.startedAt >= preferredRun.startedAt)
-        ? latestRun
-        : (preferredRun ?? latestRun);
+      preferredRun &&
+      !preferredRun.checkpointRef.startsWith("refs/anyprojects/trains/") &&
+      (!latestRun || preferredRun.startedAt >= latestRun.startedAt)
+        ? preferredRun
+        : (latestRun ?? preferredRun);
     return { verificationSpec, verificationRun };
   }
 
@@ -5698,6 +5888,10 @@ export class SessionManager {
       threadId: payload.threadId,
       runId,
       ...(payload.baseTarget !== undefined ? { baseTarget: payload.baseTarget } : {}),
+      ...(payload.proofMode !== undefined ? { proofMode: payload.proofMode } : {}),
+      ...(payload.reproCommandIds !== undefined
+        ? { reproCommandIds: payload.reproCommandIds }
+        : {}),
       ...(capturedCheckpoint ?? {}),
     };
     return this.commandQueue.enqueue({
@@ -5716,6 +5910,21 @@ export class SessionManager {
     payload: Extract<ClientCommandPayload, { type: "ResolveDecision" }>,
     decision: Decision,
   ): Promise<ExecutedCommandResult> {
+    const preState = this.commandQueue.getState();
+    const train =
+      preState.integrationTrains[decision.sourceRefId] ??
+      this.mainDb.getIntegrationTrain(decision.sourceRefId);
+    if (train) {
+      return this.adoptIntegrationTrainFromDecision(commandId, payload, decision, train);
+    }
+    const crossRepoPlan =
+      decision.reason === "cross_repo_plan_verified"
+        ? (preState.executionPlans[decision.sourceRefId] ??
+          this.mainDb.getExecutionPlan(decision.sourceRefId))
+        : null;
+    if (crossRepoPlan) {
+      return this.adoptCrossRepoPlanFromDecision(commandId, payload, decision, crossRepoPlan);
+    }
     if (!decision.threadId) {
       throw new OrchestratorError(
         "INVALID_STATE",
@@ -6099,6 +6308,19 @@ export class SessionManager {
       worktree?.baseBranch ??
       repo.defaultBaseBranch;
 
+    const effectiveProofMode =
+      planNode?.proofMode === "red_green"
+        ? "red_green"
+        : (effect.payload.proofMode ?? planNode?.proofMode);
+    const effectiveReproCommandIds = effect.payload.reproCommandIds ?? planNode?.reproCommandIds;
+    const effectiveLockUpstreamTests =
+      effect.payload.lockUpstreamTests ?? planNode?.lockUpstreamTests;
+    const effectiveLockedTestPaths = effect.payload.lockedTestPaths ?? planNode?.lockedTestPaths;
+    const effectiveContractCheckpointRef =
+      effect.payload.contractCheckpointRef !== undefined
+        ? effect.payload.contractCheckpointRef
+        : contractCheckpointRef;
+
     const controller = new AbortController();
     this.activeVerificationControllers.set(runId, controller);
 
@@ -6120,11 +6342,15 @@ export class SessionManager {
         requestedScope,
         planStage: planNode?.stage ?? null,
         trustLevel,
-        ...(planNode?.lockUpstreamTests !== undefined
-          ? { lockUpstreamTests: planNode.lockUpstreamTests }
+        ...(effectiveProofMode !== undefined ? { proofMode: effectiveProofMode } : {}),
+        ...(effectiveReproCommandIds !== undefined
+          ? { reproCommandIds: effectiveReproCommandIds }
           : {}),
-        ...(planNode?.lockedTestPaths ? { lockedTestPaths: planNode.lockedTestPaths } : {}),
-        contractCheckpointRef,
+        ...(effectiveLockUpstreamTests !== undefined
+          ? { lockUpstreamTests: effectiveLockUpstreamTests }
+          : {}),
+        ...(effectiveLockedTestPaths ? { lockedTestPaths: effectiveLockedTestPaths } : {}),
+        contractCheckpointRef: effectiveContractCheckpointRef,
         humanApproved: approvedSnapshot !== null,
         approvedSnapshot,
         dataDir: this.dataDir,
@@ -6228,6 +6454,9 @@ export class SessionManager {
           conflictingFiles: finalRun.conflictingFiles,
           sandboxMode: finalRun.sandboxMode,
           envFingerprint: finalRun.envFingerprint,
+          ...(finalRun.redGreenProof !== undefined
+            ? { redGreenProof: finalRun.redGreenProof }
+            : {}),
           endedAt: finalRun.endedAt ?? this.now(),
           ...(currentLocalBaseSha ? { currentLocalBaseSha } : {}),
         },
@@ -6257,6 +6486,1255 @@ export class SessionManager {
       this.safeUpdateOutboxStatus(effect.id, "failed", message);
     } finally {
       this.activeVerificationControllers.delete(runId);
+    }
+  }
+
+  private evaluateRoutingRecommendationsForProjects(
+    result: ExecutedCommandResult,
+    projectIds: ReadonlySet<string>,
+  ): void {
+    const configuredEngines = Object.keys(this.engineSpecs) as EngineId[];
+    const installedEngines: Partial<Record<EngineId, boolean>> | undefined =
+      configuredEngines.length > 0 && !this.engineSpecFactory
+        ? Object.fromEntries(
+            ALL_ENGINE_IDS.map((engineId) => [engineId, Boolean(this.engineSpecs[engineId])]),
+          )
+        : undefined;
+    const outcomes = Object.values(result.state.routingOutcomes);
+    const existingDecisions = Object.values(result.state.decisions);
+    const now = this.now();
+
+    for (const projectId of projectIds) {
+      const project = result.state.projects[projectId];
+      if (!project) {
+        continue;
+      }
+      const currentPolicy = buildPresetPolicy(
+        project.routingPreset ?? "balanced",
+        project.defaultWorkerEngine,
+        project.requireIndependentReview ?? true,
+      );
+      const recs = computeSlotRoutingRecommendations({
+        projectId,
+        currentPolicy,
+        ...(project.slotProfileOverrides
+          ? { slotProfileOverrides: project.slotProfileOverrides }
+          : {}),
+        outcomes,
+        existingDecisions,
+        dismissCooldownMs: 24 * 60 * 60 * 1000,
+        ...(installedEngines ? { installedEngines } : {}),
+        now,
+      });
+      for (const recommendation of recs) {
+        void this.commandQueue
+          .enqueue({
+            source: "runtime",
+            command: {
+              type: "RecordRoutingRecommendationDecision",
+              projectId,
+              recommendation,
+              dismissCooldownMs: 24 * 60 * 60 * 1000,
+            },
+          })
+          .catch(() => undefined);
+      }
+    }
+  }
+
+  private enqueueIntegrationTrainExecution(
+    effect: Extract<OutboxEffect, { effectType: "RUN_INTEGRATION_TRAIN" }>,
+  ): void {
+    if (this.shuttingDown) {
+      return;
+    }
+    const repoKey = effect.payload.repoId;
+    const previous = this.verificationQueueByRepo.get(repoKey) ?? Promise.resolve();
+    const runPromise = previous
+      .catch(() => undefined)
+      .then(async () => {
+        await this.executeIntegrationTrainRun(effect);
+      });
+    const tracked = runPromise.finally(() => {
+      this.activeVerificationPromises.delete(tracked);
+      if (this.verificationQueueByRepo.get(repoKey) === tracked) {
+        this.verificationQueueByRepo.delete(repoKey);
+      }
+    });
+    this.activeVerificationPromises.add(tracked);
+    this.verificationQueueByRepo.set(repoKey, tracked);
+  }
+
+  private async executeIntegrationTrainRun(
+    effect: Extract<OutboxEffect, { effectType: "RUN_INTEGRATION_TRAIN" }>,
+  ): Promise<void> {
+    const { trainId, repoId, threadIds } = effect.payload;
+    const projectId = effect.projectId;
+
+    if (this.shuttingDown) {
+      this.safeUpdateOutboxStatus(effect.id, "abandoned", "shutting_down");
+      return;
+    }
+
+    const existingTrain =
+      this.mainDb.getIntegrationTrain(trainId) ??
+      this.commandQueue.getState().integrationTrains[trainId];
+    if (
+      !existingTrain ||
+      (existingTrain.status !== "queued" && existingTrain.status !== "running")
+    ) {
+      this.safeUpdateOutboxStatus(effect.id, "done", null);
+      return;
+    }
+
+    this.safeUpdateOutboxStatus(effect.id, "processing", null);
+
+    for (const threadId of threadIds) {
+      const pendingWt = this.pendingWorktrees.get(threadId);
+      if (pendingWt) {
+        await pendingWt.catch(() => undefined);
+      }
+    }
+
+    const state = this.commandQueue.getState();
+    const repo = state.repositories[repoId];
+    const spec =
+      this.mainDb.getRepositoryVerificationSpec(repoId) ?? state.verificationSpecs[repoId] ?? null;
+    if (!repo || !existsSync(repo.rootPath) || !spec) {
+      await this.commandQueue
+        .enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordIntegrationTrain",
+            projectId,
+            train: {
+              ...existingTrain,
+              status: "error",
+              adoptable: false,
+              updatedAt: this.now(),
+            },
+          },
+        })
+        .catch(() => undefined);
+      this.safeUpdateOutboxStatus(effect.id, "done", null);
+      return;
+    }
+
+    const members: IntegrationTrainMemberInput[] = [];
+    let firstWorktree: ThreadWorktreeInfo | null = null;
+    let trustLevel: TrustLevel = "trusted";
+
+    for (const threadId of threadIds) {
+      const thread = state.threads[threadId];
+      if (!thread?.latestCheckpointRef) {
+        await this.commandQueue
+          .enqueue({
+            source: "runtime",
+            command: {
+              type: "RecordIntegrationTrain",
+              projectId,
+              train: {
+                ...existingTrain,
+                conflictingThreadId: threadId,
+                status: "error",
+                adoptable: false,
+                updatedAt: this.now(),
+              },
+            },
+          })
+          .catch(() => undefined);
+        this.safeUpdateOutboxStatus(effect.id, "done", null);
+        return;
+      }
+      if (resolveThreadTrustLevel(state, threadId) === "untrusted") {
+        trustLevel = "untrusted";
+      }
+      const worktree = this.mainDb.getThreadWorktree(threadId, repoId);
+      if (!firstWorktree && worktree) {
+        firstWorktree = worktree;
+      }
+      const planNode =
+        thread.planId && thread.planNodeId
+          ? state.executionPlanNodes[thread.planId]?.find((n) => n.nodeId === thread.planNodeId)
+          : undefined;
+      const existingMember = existingTrain.members.find((m) => m.threadId === threadId);
+      const { verificationRun } = this.resolveVerificationGateContext(
+        threadId,
+        repoId,
+        existingMember?.verificationRunId ?? planNode?.verifiedRunId ?? null,
+      );
+      if (!verificationRun) {
+        await this.commandQueue
+          .enqueue({
+            source: "runtime",
+            command: {
+              type: "RecordIntegrationTrain",
+              projectId,
+              train: {
+                ...existingTrain,
+                conflictingThreadId: threadId,
+                status: "failed",
+                adoptable: false,
+                updatedAt: this.now(),
+              },
+            },
+          })
+          .catch(() => undefined);
+        this.safeUpdateOutboxStatus(effect.id, "done", null);
+        return;
+      }
+      members.push({
+        threadId,
+        checkpointRef: thread.latestCheckpointRef,
+        headTreeHash: verificationRun.headTreeHash ?? null,
+        worktreePath: worktree?.worktreePath ?? null,
+        nodeId: thread.planNodeId ?? null,
+        verificationRun,
+      });
+    }
+
+    const runId = existingTrain.verificationRunId ?? this.nextId();
+    const approvedSnapshot: ApprovedVerificationSnapshot | null =
+      effect.payload.approvedCombinedTreeHash &&
+      effect.payload.approvedSpecHash &&
+      effect.payload.approvedSandboxMode
+        ? {
+            mergedTreeHash: effect.payload.approvedCombinedTreeHash,
+            baseSha: effect.payload.approvedBaseSha ?? null,
+            specHash: effect.payload.approvedSpecHash,
+            sandboxMode: effect.payload.approvedSandboxMode,
+            requestedScope: "full_adoptable",
+            reasons: effect.payload.approvedReasons ?? null,
+          }
+        : null;
+
+    const daemonPorts = Array.from(
+      new Set(
+        [
+          this.wsGateway.port,
+          ...this.wsGateway.getActivePreviewPorts(),
+          ...(this.getDaemonPorts?.() ?? []),
+        ].filter((p) => Number.isInteger(p) && p > 0),
+      ),
+    );
+    const blockedSocketPaths = this.getBlockedSocketPaths?.() ?? [];
+    const baseBranch = firstWorktree?.baseBranch ?? repo.defaultBaseBranch;
+
+    const controller = new AbortController();
+    this.activeVerificationControllers.set(`train:${trainId}`, controller);
+    const effectiveBaseTarget =
+      effect.payload.baseTarget ??
+      existingTrain.baseTarget ??
+      (existingTrain.baseRef?.startsWith("refs/remotes/") ? "remote" : "local");
+
+    try {
+      const verifyRes = await this.integrationTrainService.verifyIntegrationTrain({
+        trainId,
+        projectId,
+        repoId,
+        repoPath: repo.rootPath,
+        planId: effect.payload.planId ?? existingTrain.planId ?? null,
+        targetNodeId: effect.payload.targetNodeId ?? existingTrain.targetNodeId ?? null,
+        baseBranch,
+        baseRemoteRef: firstWorktree?.baseRemoteRef ?? null,
+        baseTarget: effectiveBaseTarget,
+        spec,
+        members,
+        runId,
+        trustLevel,
+        humanApproved: approvedSnapshot !== null,
+        approvedSnapshot,
+        dataDir: this.dataDir,
+        verifyRoot: this.verifyRoot,
+        processScope: this.processScope,
+        daemonPorts,
+        blockedSocketPaths,
+        ...(this.osSandboxAvailableOverride !== undefined
+          ? { osSandboxAvailableOverride: this.osSandboxAvailableOverride }
+          : {}),
+        ...(this.extraEnv ? { hostEnv: this.extraEnv } : {}),
+        ...(this.shimPath ? { shimPath: this.shimPath } : {}),
+        signal: controller.signal,
+        onApprovalRequired: async (info) => {
+          await this.commandQueue.enqueue({
+            source: "runtime",
+            command: {
+              type: "RequestIntegrationTrainApproval",
+              projectId,
+              repoId,
+              trainId,
+              runId,
+              threadId: members[0]?.threadId ?? `train-${trainId}`,
+              baseTarget: effectiveBaseTarget,
+              baseRef: info.baseRef,
+              baseSha: info.baseSha,
+              combinedTreeHash: info.combinedTreeHash,
+              verifiedCommitSha: info.verifiedCommitSha,
+              testDelta: info.testDelta,
+              sandboxMode: info.sandboxMode,
+              reason: info.reason,
+              specHash: spec.specHash,
+            },
+          });
+        },
+        onLogOutput: (logBuffer) => {
+          if (logBuffer.byteLength === 0) {
+            return null;
+          }
+          return this.mainDb.putBlob(logBuffer.toString("utf8"), "text/plain", this.now()).sha256;
+        },
+      });
+
+      if (verifyRes.status === "awaiting_approval") {
+        this.safeUpdateOutboxStatus(effect.id, "done", null);
+        return;
+      }
+
+      const mappedStatus = verifyRes.status === "conflict" ? "unmergeable" : verifyRes.status;
+      const recordedTrain: IntegrationTrain = {
+        ...existingTrain,
+        members: members.map((m) => ({
+          threadId: m.threadId,
+          checkpointRef: m.checkpointRef,
+          headTreeHash: m.headTreeHash ?? null,
+          verificationRunId: m.verificationRun.id,
+          nodeId: m.nodeId ?? null,
+          baseSha: m.verificationRun.baseSha ?? null,
+        })),
+        baseTarget: effectiveBaseTarget,
+        baseRef: verifyRes.baseRef,
+        baseSha: verifyRes.baseSha,
+        combinedTreeHash: verifyRes.combinedTreeHash,
+        verifiedCommitSha: verifyRes.verifiedCommitSha,
+        verificationRunId: verifyRes.verificationRun?.id ?? existingTrain.verificationRunId,
+        specHash: spec.specHash,
+        adoptable: verifyRes.adoptable,
+        conflictingThreadId: verifyRes.conflictingThreadId,
+        conflictingFiles: verifyRes.conflictingFiles,
+        status: mappedStatus,
+        updatedAt: this.now(),
+      };
+
+      await this.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordIntegrationTrain",
+          projectId,
+          train: recordedTrain,
+          ...(verifyRes.verificationRun ? { verificationRun: verifyRes.verificationRun } : {}),
+        },
+      });
+      this.safeUpdateOutboxStatus(effect.id, "done", null);
+    } catch (err) {
+      if (controller.signal.aborted || this.shuttingDown) {
+        this.safeUpdateOutboxStatus(effect.id, "abandoned", "aborted_on_shutdown");
+        return;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      await this.commandQueue
+        .enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordIntegrationTrain",
+            projectId,
+            train: {
+              ...existingTrain,
+              status: "error",
+              adoptable: false,
+              updatedAt: this.now(),
+            },
+          },
+        })
+        .catch(() => undefined);
+      this.safeUpdateOutboxStatus(effect.id, "failed", message);
+    } finally {
+      this.activeVerificationControllers.delete(`train:${trainId}`);
+    }
+  }
+
+  private enqueueWorkspaceVerificationExecution(
+    effect: Extract<OutboxEffect, { effectType: "RUN_WORKSPACE_VERIFICATION" }>,
+  ): void {
+    if (this.shuttingDown) {
+      return;
+    }
+    const queueKey = `workspace:${effect.payload.threadId}`;
+    const previous = this.verificationQueueByRepo.get(queueKey) ?? Promise.resolve();
+    const runPromise = previous
+      .catch(() => undefined)
+      .then(async () => {
+        await this.executeWorkspaceVerificationRun(effect);
+      })
+      .catch(() => undefined);
+    const tracked = runPromise.finally(() => {
+      this.activeVerificationPromises.delete(tracked);
+      if (this.verificationQueueByRepo.get(queueKey) === tracked) {
+        this.verificationQueueByRepo.delete(queueKey);
+      }
+    });
+    this.activeVerificationPromises.add(tracked);
+    this.verificationQueueByRepo.set(queueKey, tracked);
+  }
+
+  private async executeWorkspaceVerificationRun(
+    effect: Extract<OutboxEffect, { effectType: "RUN_WORKSPACE_VERIFICATION" }>,
+  ): Promise<void> {
+    const { runId, threadId, turnId, commands } = effect.payload;
+    const projectId = effect.projectId;
+
+    if (this.shuttingDown) {
+      this.safeUpdateOutboxStatus(effect.id, "abandoned", "shutting_down");
+      return;
+    }
+
+    const existingRun =
+      this.mainDb.getWorkspaceVerificationRun(runId) ??
+      this.commandQueue.getState().workspaceVerificationRuns[runId];
+    if (!existingRun || (existingRun.status !== "queued" && existingRun.status !== "running")) {
+      this.safeUpdateOutboxStatus(effect.id, "done", null);
+      return;
+    }
+
+    this.safeUpdateOutboxStatus(effect.id, "processing", null);
+
+    const state = this.commandQueue.getState();
+    const thread = state.threads[threadId];
+    if (!thread) {
+      this.safeUpdateOutboxStatus(effect.id, "done", null);
+      return;
+    }
+
+    const worktree = this.mainDb.getThreadWorktree(threadId);
+    const controller = new AbortController();
+    this.activeVerificationControllers.set(`workspace:${runId}`, controller);
+
+    try {
+      const workspaceDir =
+        worktree?.worktreePath ??
+        this.sessions.get(threadId)?.cwd ??
+        (await ensureWorkspace(this.dataDir, thread));
+      const trustLevel = resolveThreadTrustLevel(state, threadId, turnId);
+      const approvedSnapshot =
+        effect.payload.approvedManifestSha256 && effect.payload.approvedSandboxMode
+          ? {
+              manifestSha256: effect.payload.approvedManifestSha256,
+              sandboxMode: effect.payload.approvedSandboxMode,
+              reasons: effect.payload.approvedReason ?? null,
+            }
+          : null;
+
+      const daemonPorts = Array.from(
+        new Set(
+          [
+            this.wsGateway.port,
+            ...this.wsGateway.getActivePreviewPorts(),
+            ...(this.getDaemonPorts?.() ?? []),
+          ].filter((p) => Number.isInteger(p) && p > 0),
+        ),
+      );
+      const blockedSocketPaths = this.getBlockedSocketPaths?.() ?? [];
+
+      const finalRun = await runWorkspaceManifestVerification({
+        runId,
+        projectId,
+        threadId,
+        turnId,
+        workspaceDir,
+        commands,
+        trustLevel,
+        humanApproved: approvedSnapshot !== null,
+        approvedSnapshot,
+        dataDir: this.dataDir,
+        verifyRoot: this.verifyRoot,
+        processScope: this.processScope,
+        daemonPorts,
+        blockedSocketPaths,
+        ...(this.osSandboxAvailableOverride !== undefined
+          ? { osSandboxAvailableOverride: this.osSandboxAvailableOverride }
+          : {}),
+        ...(this.extraEnv ? { hostEnv: this.extraEnv } : {}),
+        ...(this.shimPath ? { shimPath: this.shimPath } : {}),
+        signal: controller.signal,
+        now: this.now,
+        onApprovalRequired: async (info) => {
+          this.updateLiveManifestSha256(threadId, info.manifestSha256);
+          await this.commandQueue.enqueue({
+            source: "runtime",
+            command: {
+              type: "RequestWorkspaceVerificationApproval",
+              projectId,
+              runId,
+              threadId,
+              turnId,
+              manifestSha256: info.manifestSha256,
+              fileCount: info.fileCount,
+              totalBytes: info.totalBytes,
+              commands,
+              sandboxMode: info.sandboxMode,
+              reason: info.reason,
+              startedAt: existingRun.startedAt,
+            },
+          });
+        },
+        onLogOutput: (logBuffer) => {
+          if (logBuffer.byteLength === 0) {
+            return null;
+          }
+          return this.mainDb.putBlob(logBuffer.toString("utf8"), "text/plain", this.now()).sha256;
+        },
+      });
+
+      await this.refreshLiveWorkspaceManifest(threadId, workspaceDir);
+
+      if (
+        finalRun.status === "awaiting_approval" ||
+        finalRun.status === "interrupted" ||
+        finalRun.status === "queued" ||
+        finalRun.status === "running"
+      ) {
+        this.safeUpdateOutboxStatus(effect.id, "done", null);
+        return;
+      }
+
+      await this.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordWorkspaceVerificationResult",
+          projectId,
+          run: finalRun,
+        },
+      });
+      this.safeUpdateOutboxStatus(effect.id, "done", null);
+    } catch (err) {
+      if (controller.signal.aborted || this.shuttingDown) {
+        this.safeUpdateOutboxStatus(effect.id, "abandoned", "aborted_on_shutdown");
+        return;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      await this.commandQueue
+        .enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordWorkspaceVerificationResult",
+            projectId,
+            run: {
+              ...existingRun,
+              status: "error",
+              endedAt: this.now(),
+            },
+          },
+        })
+        .catch(() => undefined);
+      this.safeUpdateOutboxStatus(effect.id, "failed", message);
+    } finally {
+      this.activeVerificationControllers.delete(`workspace:${runId}`);
+    }
+  }
+
+  private async resolveTrainAdoptContext(
+    projectId: string,
+    train: IntegrationTrain,
+  ): Promise<{
+    readonly repo: ProjectRepository;
+    readonly spec: RepositoryVerificationSpec;
+    readonly verificationRun: VerificationRun | null;
+    readonly members: readonly IntegrationTrainAdoptMemberInput[];
+    readonly baseBranch: string;
+    readonly baseRemoteRef: string | null;
+  }> {
+    const state = this.commandQueue.getState();
+    const repo = state.repositories[train.repoId];
+    const spec =
+      this.mainDb.getRepositoryVerificationSpec(train.repoId) ??
+      state.verificationSpecs[train.repoId] ??
+      null;
+    if (!repo || !existsSync(repo.rootPath) || !spec) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Cannot adopt integration train ${train.id}: repository or verification spec is unavailable`,
+      );
+    }
+    const members: IntegrationTrainAdoptMemberInput[] = [];
+    let baseBranch: string | null = null;
+    let baseRemoteRef: string | null = null;
+    for (const member of train.members) {
+      const pendingWt = this.pendingWorktrees.get(member.threadId);
+      if (pendingWt) {
+        await pendingWt;
+      }
+      const wt = this.mainDb.getThreadWorktree(member.threadId, train.repoId);
+      if (!baseBranch && wt?.baseBranch) {
+        baseBranch = wt.baseBranch;
+      }
+      if (!baseRemoteRef && wt?.baseRemoteRef) {
+        baseRemoteRef = wt.baseRemoteRef;
+      }
+      const { verificationRun: memberRun } = this.resolveVerificationGateContext(
+        member.threadId,
+        train.repoId,
+        member.verificationRunId ?? null,
+      );
+      members.push({
+        threadId: member.threadId,
+        checkpointRef: member.checkpointRef,
+        headTreeHash: member.headTreeHash ?? memberRun?.headTreeHash ?? null,
+        worktreePath: wt?.worktreePath ?? null,
+      });
+    }
+    const verificationRun = train.verificationRunId
+      ? (this.mainDb.getVerificationRun(train.verificationRunId) ??
+        state.verificationRuns[train.verificationRunId] ??
+        null)
+      : null;
+    if (verificationRun && verificationRun.projectId !== projectId) {
+      throw new OrchestratorError("INVALID_STATE", `Verification run project mismatch`);
+    }
+    return {
+      repo,
+      spec,
+      verificationRun,
+      members,
+      baseBranch: baseBranch ?? repo.defaultBaseBranch,
+      baseRemoteRef,
+    };
+  }
+
+  async adoptIntegrationTrainFromDecision(
+    commandId: string,
+    payload: Extract<ClientCommandPayload, { type: "ResolveDecision" }>,
+    decision: Decision,
+    train: IntegrationTrain,
+  ): Promise<ExecutedCommandResult> {
+    const { release } = await this.commandQueue.reserveDecisionOperation(
+      payload.projectId,
+      decision.id,
+      payload.optionId,
+      decision.threadId ?? train.members[0]?.threadId ?? null,
+    );
+    try {
+      const ctx = await this.resolveTrainAdoptContext(payload.projectId, train);
+      const adoptRes = await this.integrationTrainService.adoptIntegrationTrainMerge({
+        repoPath: ctx.repo.rootPath,
+        repoId: ctx.repo.id,
+        baseBranch: ctx.baseBranch,
+        train,
+        members: ctx.members,
+        verificationSpec: ctx.spec,
+        verificationRun: ctx.verificationRun,
+        adoptionId: commandId,
+        commitMessage: payload.responseNote?.trim() || `Adopt integration train ${train.id}`,
+        signal: this.shutdownAbortController.signal,
+      });
+
+      const result = await this.commandQueue.enqueue({
+        commandId,
+        source: "runtime",
+        command: {
+          type: "FinalizeIntegrationTrainAdoption",
+          projectId: payload.projectId,
+          trainId: train.id,
+          strategy: "merge",
+          adoptedCommit: adoptRes.adoptedCommit,
+          mergedIntoBranch: adoptRes.mergedIntoBranch,
+          decisionResolution: {
+            decisionId: decision.id,
+            optionId: payload.optionId,
+            ...(payload.responseNote !== undefined ? { responseNote: payload.responseNote } : {}),
+            ...(payload.recordToDecisionsDoc !== undefined
+              ? { recordToDecisionsDoc: payload.recordToDecisionsDoc }
+              : {}),
+          },
+        },
+      });
+      await this.observeRepositoryLocalBase(
+        payload.projectId,
+        ctx.repo.id,
+        adoptRes.mergedIntoBranch,
+        adoptRes.adoptedCommit,
+      );
+      return result;
+    } finally {
+      release();
+    }
+  }
+
+  async createIntegrationTrainPullRequestFromDecision(
+    commandId: string,
+    payload: Extract<ClientCommandPayload, { type: "ResolveDecision" }>,
+    decision: Decision,
+  ): Promise<ExecutedCommandResult> {
+    const preState = this.commandQueue.getState();
+    const train =
+      preState.integrationTrains[decision.sourceRefId] ??
+      this.mainDb.getIntegrationTrain(decision.sourceRefId);
+    if (!train || train.projectId !== payload.projectId) {
+      throw new OrchestratorError(
+        "NOT_FOUND",
+        `IntegrationTrain ${decision.sourceRefId} not found in project ${payload.projectId}`,
+      );
+    }
+    const { release } = await this.commandQueue.reserveDecisionOperation(
+      payload.projectId,
+      decision.id,
+      payload.optionId,
+      decision.threadId ?? train.members[0]?.threadId ?? null,
+    );
+    try {
+      const ctx = await this.resolveTrainAdoptContext(payload.projectId, train);
+      const title =
+        typeof payload.responseNote === "string" && payload.responseNote.trim().length > 0
+          ? payload.responseNote.trim()
+          : `Adopt verified integration train (${train.members.length} workers)`;
+      const body = decision.evidence?.summary ?? "";
+      const prRes = await this.integrationTrainService.createIntegrationTrainPullRequest({
+        repoPath: ctx.repo.rootPath,
+        repoId: ctx.repo.id,
+        baseBranch: ctx.baseBranch,
+        ...(ctx.baseRemoteRef ? { baseRemoteRef: ctx.baseRemoteRef } : {}),
+        train,
+        members: ctx.members,
+        verificationSpec: ctx.spec,
+        verificationRun: ctx.verificationRun,
+        title,
+        body,
+        ...(train.prUrl ? { hasExistingOpenPr: true, existingPrUrl: train.prUrl } : {}),
+        signal: this.shutdownAbortController.signal,
+      });
+
+      return await this.commandQueue.enqueue({
+        commandId,
+        source: "runtime",
+        command: {
+          type: "FinalizeIntegrationTrainAdoption",
+          projectId: payload.projectId,
+          trainId: train.id,
+          strategy: "pr",
+          prUrl: prRes.prUrl,
+          decisionResolution: {
+            decisionId: decision.id,
+            optionId: payload.optionId,
+            ...(payload.responseNote !== undefined ? { responseNote: payload.responseNote } : {}),
+            ...(payload.recordToDecisionsDoc !== undefined
+              ? { recordToDecisionsDoc: payload.recordToDecisionsDoc }
+              : {}),
+          },
+        },
+      });
+    } finally {
+      release();
+    }
+  }
+
+  private async collectCrossRepoPlanAdoptTargets(
+    projectId: string,
+    plan: ExecutionPlan,
+  ): Promise<
+    Array<
+      | {
+          readonly kind: "train";
+          readonly repo: ProjectRepository;
+          readonly train: IntegrationTrain;
+        }
+      | {
+          readonly kind: "thread";
+          readonly repo: ProjectRepository;
+          readonly thread: Thread;
+          readonly worktree: ThreadWorktreeInfo & { readonly branchName: string };
+          readonly spec: RepositoryVerificationSpec;
+          readonly verificationRun: VerificationRun;
+        }
+    >
+  > {
+    const state = this.commandQueue.getState();
+    const planNodes = (state.executionPlanNodes[plan.id] ?? []).filter(
+      (n) => n.status !== "cancelled" && n.stage !== "audit",
+    );
+    const repoIds = Array.from(new Set(planNodes.map((n) => n.repoId)));
+    const targets: Array<
+      | {
+          readonly kind: "train";
+          readonly repo: ProjectRepository;
+          readonly train: IntegrationTrain;
+        }
+      | {
+          readonly kind: "thread";
+          readonly repo: ProjectRepository;
+          readonly thread: Thread;
+          readonly worktree: ThreadWorktreeInfo & { readonly branchName: string };
+          readonly spec: RepositoryVerificationSpec;
+          readonly verificationRun: VerificationRun;
+        }
+    > = [];
+
+    for (const repoId of repoIds) {
+      const repoNodes = planNodes.filter((n) => n.repoId === repoId);
+      // Contract nodes produce contract_partial artifacts only and are never adoptable targets.
+      if (repoNodes.every((n) => n.stage === "contract")) {
+        continue;
+      }
+      const repo = state.repositories[repoId];
+      if (!repo || !existsSync(repo.rootPath)) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Repository ${repoId} is unavailable for cross-repo adoption`,
+        );
+      }
+      const repoImplementNodes = repoNodes.filter((n) => n.stage === "implement");
+      const matchingTrain = Object.values(state.integrationTrains)
+        .filter(
+          (t) =>
+            t.projectId === projectId &&
+            t.planId === plan.id &&
+            t.repoId === repoId &&
+            ((t.status === "passed" && t.adoptable) ||
+              (t.status === "adopted" && t.adoptedCommit !== null)),
+        )
+        .sort((a, b) => b.updatedAt - a.updatedAt)[0];
+      if (matchingTrain) {
+        const coveredMemberIds = new Set(matchingTrain.members.map((m) => m.threadId));
+        const uncoveredImplement = repoImplementNodes.find(
+          (n) => !n.assignedThreadId || !coveredMemberIds.has(n.assignedThreadId),
+        );
+        if (uncoveredImplement) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `IntegrationTrain ${matchingTrain.id} in repo ${repoId} does not cover implement node ${uncoveredImplement.nodeId}`,
+          );
+        }
+        targets.push({ kind: "train", repo, train: matchingTrain });
+        continue;
+      }
+
+      if (repoImplementNodes.length > 1) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Repo ${repoId} has ${repoImplementNodes.length} implement nodes without a passed IntegrationTrain; run IntegrationTrain before cross-repo adoption`,
+        );
+      }
+      const implementNode = repoImplementNodes[0];
+      const implementThreadId = implementNode?.assignedThreadId;
+      if (!implementNode || !implementThreadId) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Repo ${repoId} has no adoptable implement or IntegrationTrain target in cross-repo plan ${plan.id}`,
+        );
+      }
+      const chosenNode = implementNode;
+      const thread = state.threads[implementThreadId];
+      if (!thread) {
+        continue;
+      }
+      const pendingWt = this.pendingWorktrees.get(thread.id);
+      if (pendingWt) {
+        await pendingWt;
+      }
+      const worktree = this.mainDb.getThreadWorktree(thread.id, repoId);
+      const { verificationSpec, verificationRun } = this.resolveVerificationGateContext(
+        thread.id,
+        repoId,
+        chosenNode.verifiedRunId,
+      );
+      if (!worktree?.branchName || !verificationSpec) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Repo ${repoId} is missing worktree or verification spec for cross-repo adoption`,
+        );
+      }
+      if (!verificationRun?.adoptable) {
+        if (!implementNode) {
+          continue;
+        }
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Repo ${repoId} verification run is not adoptable for cross-repo adoption`,
+        );
+      }
+      targets.push({
+        kind: "thread",
+        repo,
+        thread,
+        worktree: { ...worktree, branchName: worktree.branchName },
+        spec: verificationSpec,
+        verificationRun,
+      });
+    }
+
+    if (targets.length === 0) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Cross-repo plan ${plan.id} has no adoptable repository targets`,
+      );
+    }
+    return targets;
+  }
+
+  async createLinkedPullRequestsFromDecision(
+    commandId: string,
+    payload: Extract<ClientCommandPayload, { type: "ResolveDecision" }>,
+    decision: Decision,
+  ): Promise<ExecutedCommandResult> {
+    const preState = this.commandQueue.getState();
+    const plan =
+      preState.executionPlans[decision.sourceRefId] ??
+      this.mainDb.getExecutionPlan(decision.sourceRefId);
+    if (!plan || plan.projectId !== payload.projectId) {
+      throw new OrchestratorError(
+        "NOT_FOUND",
+        `ExecutionPlan ${decision.sourceRefId} not found in project ${payload.projectId}`,
+      );
+    }
+    const { release } = await this.commandQueue.reserveDecisionOperation(
+      payload.projectId,
+      decision.id,
+      payload.optionId,
+      null,
+    );
+    try {
+      const targets = await this.collectCrossRepoPlanAdoptTargets(payload.projectId, plan);
+      const title =
+        typeof payload.responseNote === "string" && payload.responseNote.trim().length > 0
+          ? payload.responseNote.trim()
+          : `${plan.title}`;
+      const body = decision.evidence?.summary ?? plan.goal;
+
+      const items: LinkedPullRequestItem[] = [];
+      const trainTargets: Array<{
+        readonly repo: ProjectRepository;
+        readonly train: IntegrationTrain;
+      }> = [];
+
+      for (const target of targets) {
+        if (target.kind === "train") {
+          trainTargets.push({ repo: target.repo, train: target.train });
+          continue;
+        }
+        items.push({
+          repoId: target.repo.id,
+          threadId: target.thread.id,
+          baseBranch: target.worktree.baseBranch,
+          ...(target.worktree.baseRemoteRef
+            ? { baseRemoteRef: target.worktree.baseRemoteRef }
+            : {}),
+          branchName: target.worktree.branchName,
+          worktreePath: target.worktree.worktreePath,
+          title,
+          body,
+          verificationSpec: target.spec,
+          verificationRun: target.verificationRun,
+        });
+      }
+
+      const trainContexts: Array<{
+        readonly repo: ProjectRepository;
+        readonly train: IntegrationTrain;
+        readonly ctx: Awaited<ReturnType<SessionManager["resolveTrainAdoptContext"]>>;
+      }> = [];
+      for (const t of trainTargets) {
+        const ctx = await this.resolveTrainAdoptContext(payload.projectId, t.train);
+        trainContexts.push({ repo: t.repo, train: t.train, ctx });
+      }
+
+      // Phase 1: Preflight ALL targets (single-thread and IntegrationTrain) before pushing any PR.
+      for (const item of items) {
+        await this.gitHubPr.preflightCreatePullRequest({
+          ...item,
+          signal: this.shutdownAbortController.signal,
+        });
+      }
+      for (const { train, ctx } of trainContexts) {
+        await this.integrationTrainService.preflightCreateIntegrationTrainPullRequest({
+          repoPath: ctx.repo.rootPath,
+          repoId: ctx.repo.id,
+          baseBranch: ctx.baseBranch,
+          ...(ctx.baseRemoteRef ? { baseRemoteRef: ctx.baseRemoteRef } : {}),
+          train,
+          members: ctx.members,
+          verificationSpec: ctx.spec,
+          verificationRun: ctx.verificationRun,
+          title,
+          body,
+          signal: this.shutdownAbortController.signal,
+        });
+      }
+
+      // Phase 2: Push and create PRs across all targets.
+      const totalPrCount = items.length + trainContexts.length;
+      const linkedPrUrlsByRepoId: Record<string, string> = {};
+      const createdPrs: Array<{
+        readonly repoId: string;
+        readonly prUrl: string;
+        readonly worktreePath: string;
+        readonly baseBody: string;
+        readonly alreadyLinked: boolean;
+      }> = [];
+
+      for (const item of items) {
+        const res = await this.gitHubPr.createPullRequest({
+          ...item,
+          signal: this.shutdownAbortController.signal,
+        });
+        linkedPrUrlsByRepoId[item.repoId] = res.prUrl;
+        createdPrs.push({
+          repoId: item.repoId,
+          prUrl: res.prUrl,
+          worktreePath: item.worktreePath,
+          baseBody: item.body,
+          alreadyLinked: false,
+        });
+      }
+      for (let i = 0; i < trainContexts.length; i += 1) {
+        const entry = trainContexts[i];
+        if (!entry) continue;
+        const { train, ctx } = entry;
+        const isFinalOverall = items.length + i === totalPrCount - 1 && totalPrCount > 1;
+        const effectiveBody = isFinalOverall
+          ? appendLinkedPrSection(
+              body,
+              createdPrs.map((p) => ({ repoId: p.repoId, prUrl: p.prUrl })),
+            )
+          : body;
+        const prRes = await this.integrationTrainService.createIntegrationTrainPullRequest({
+          repoPath: ctx.repo.rootPath,
+          repoId: ctx.repo.id,
+          baseBranch: ctx.baseBranch,
+          ...(ctx.baseRemoteRef ? { baseRemoteRef: ctx.baseRemoteRef } : {}),
+          train,
+          members: ctx.members,
+          verificationSpec: ctx.spec,
+          verificationRun: ctx.verificationRun,
+          title,
+          body: effectiveBody,
+          signal: this.shutdownAbortController.signal,
+        });
+        linkedPrUrlsByRepoId[ctx.repo.id] = prRes.prUrl;
+        createdPrs.push({
+          repoId: ctx.repo.id,
+          prUrl: prRes.prUrl,
+          worktreePath: ctx.repo.rootPath,
+          baseBody: body,
+          alreadyLinked: isFinalOverall && prRes.updated !== true,
+        });
+      }
+
+      // Phase 3: Cross-link all sibling PR URLs via `gh pr edit`.
+      if (createdPrs.length > 1) {
+        for (const pr of createdPrs) {
+          if (pr.alreadyLinked) {
+            continue;
+          }
+          const siblings = createdPrs
+            .filter((other) => other.repoId !== pr.repoId)
+            .map((other) => ({ repoId: other.repoId, prUrl: other.prUrl }));
+          await this.gitHubPr.editPullRequestBody({
+            worktreePath: pr.worktreePath,
+            prUrl: pr.prUrl,
+            body: appendLinkedPrSection(pr.baseBody, siblings),
+            signal: this.shutdownAbortController.signal,
+          });
+        }
+      }
+
+      return await this.commandQueue.enqueue({
+        commandId,
+        source: "runtime",
+        command: {
+          type: "RecordCrossRepoLinkedPrs",
+          projectId: payload.projectId,
+          planId: plan.id,
+          linkedPrUrlsByRepoId,
+        },
+      });
+    } finally {
+      release();
+    }
+  }
+
+  async adoptCrossRepoPlanFromDecision(
+    commandId: string,
+    payload: Extract<ClientCommandPayload, { type: "ResolveDecision" }>,
+    decision: Decision,
+    plan: ExecutionPlan,
+  ): Promise<ExecutedCommandResult> {
+    const { release } = await this.commandQueue.reserveDecisionOperation(
+      payload.projectId,
+      decision.id,
+      payload.optionId,
+      null,
+    );
+    try {
+      const targets = await this.collectCrossRepoPlanAdoptTargets(payload.projectId, plan);
+      const commitMessage = payload.responseNote?.trim() || `Adopt cross-repo plan: ${plan.title}`;
+      const preflightAlreadyAdopted: Array<{
+        readonly adoptedCommit: string;
+        readonly mergedIntoBranch: string;
+      } | null> = [];
+      // Preflight every target repo (clean checked-out base worktrees, live tree SHA, base SHA, specHash,
+      // and idempotent adoption receipts) before mutating any base branch.
+      for (let idx = 0; idx < targets.length; idx += 1) {
+        const target = targets[idx];
+        if (!target) continue;
+        const targetAdoptionId =
+          target.kind === "train"
+            ? `xrepo:${plan.id}:${target.repo.id}:${target.train.id}`
+            : `xrepo:${plan.id}:${target.repo.id}:${target.verificationRun.id}`;
+        const recordedAdoptedCommit =
+          decision.evidence?.adoptedCommitsByRepoId?.[target.repo.id] ?? null;
+        if (
+          recordedAdoptedCommit &&
+          ((target.kind === "train" &&
+            target.train.status === "adopted" &&
+            target.train.adoptedCommit === recordedAdoptedCommit) ||
+            (target.kind === "thread" && target.thread.status === "completed"))
+        ) {
+          const mergedIntoBranch =
+            target.kind === "train"
+              ? (await this.resolveTrainAdoptContext(payload.projectId, target.train)).baseBranch
+              : target.worktree.baseBranch;
+          preflightAlreadyAdopted.push({
+            adoptedCommit: recordedAdoptedCommit,
+            mergedIntoBranch,
+          });
+          continue;
+        }
+        if (target.kind === "train") {
+          const ctx = await this.resolveTrainAdoptContext(payload.projectId, target.train);
+          const pre = await this.integrationTrainService.preflightAdoptIntegrationTrainMerge({
+            repoPath: ctx.repo.rootPath,
+            repoId: ctx.repo.id,
+            baseBranch: ctx.baseBranch,
+            train: target.train,
+            members: ctx.members,
+            verificationSpec: ctx.spec,
+            verificationRun: ctx.verificationRun,
+            adoptionId: targetAdoptionId,
+            commitMessage,
+            signal: this.shutdownAbortController.signal,
+          });
+          preflightAlreadyAdopted.push(pre.alreadyAdoptedResult);
+        } else {
+          const pre = await this.gitWorktree.preflightAdoptWorktreeBranch({
+            adoptionId: targetAdoptionId,
+            repoPath: target.repo.rootPath,
+            repoId: target.repo.id,
+            baseBranch: target.worktree.baseBranch,
+            ...(target.worktree.baseRemoteRef
+              ? { baseRemoteRef: target.worktree.baseRemoteRef }
+              : {}),
+            winnerBranch: target.worktree.branchName,
+            ...(target.thread.latestCheckpointRef
+              ? { winnerCheckpointRef: target.thread.latestCheckpointRef }
+              : {}),
+            worktreePath: target.worktree.worktreePath,
+            commitMessage,
+            verificationSpec: target.spec,
+            verificationRun: target.verificationRun,
+            signal: this.shutdownAbortController.signal,
+          });
+          preflightAlreadyAdopted.push(pre.alreadyAdoptedResult);
+        }
+      }
+
+      for (let idx = 0; idx < targets.length; idx += 1) {
+        const target = targets[idx];
+        if (!target) continue;
+        const targetAdoptionId =
+          target.kind === "train"
+            ? `xrepo:${plan.id}:${target.repo.id}:${target.train.id}`
+            : `xrepo:${plan.id}:${target.repo.id}:${target.verificationRun.id}`;
+        const already = preflightAlreadyAdopted[idx];
+        const threadIds =
+          target.kind === "train"
+            ? target.train.members.map((m) => m.threadId)
+            : [target.thread.id];
+        let adoptedCommit: string;
+        let mergedIntoBranch: string;
+        if (already) {
+          adoptedCommit = already.adoptedCommit;
+          mergedIntoBranch = already.mergedIntoBranch;
+        } else if (target.kind === "train") {
+          const ctx = await this.resolveTrainAdoptContext(payload.projectId, target.train);
+          const adoptRes = await this.integrationTrainService.adoptIntegrationTrainMerge({
+            repoPath: ctx.repo.rootPath,
+            repoId: ctx.repo.id,
+            baseBranch: ctx.baseBranch,
+            train: target.train,
+            members: ctx.members,
+            verificationSpec: ctx.spec,
+            verificationRun: ctx.verificationRun,
+            adoptionId: targetAdoptionId,
+            commitMessage,
+            signal: this.shutdownAbortController.signal,
+          });
+          adoptedCommit = adoptRes.adoptedCommit;
+          mergedIntoBranch = adoptRes.mergedIntoBranch;
+        } else {
+          const adoptRes = await this.gitWorktree.adoptWorktreeBranch({
+            adoptionId: targetAdoptionId,
+            repoPath: target.repo.rootPath,
+            repoId: target.repo.id,
+            baseBranch: target.worktree.baseBranch,
+            ...(target.worktree.baseRemoteRef
+              ? { baseRemoteRef: target.worktree.baseRemoteRef }
+              : {}),
+            winnerBranch: target.worktree.branchName,
+            ...(target.thread.latestCheckpointRef
+              ? { winnerCheckpointRef: target.thread.latestCheckpointRef }
+              : {}),
+            worktreePath: target.worktree.worktreePath,
+            commitMessage,
+            verificationSpec: target.spec,
+            verificationRun: target.verificationRun,
+            signal: this.shutdownAbortController.signal,
+          });
+          adoptedCommit = adoptRes.adoptedCommit;
+          mergedIntoBranch = adoptRes.mergedIntoBranch;
+        }
+
+        const latestDecision = this.commandQueue.getState().decisions[decision.id];
+        const alreadyRecordedForRepo =
+          latestDecision?.evidence?.adoptedCommitsByRepoId?.[target.repo.id] === adoptedCommit;
+        if (!already || !alreadyRecordedForRepo) {
+          await this.commandQueue.enqueue({
+            source: "runtime",
+            command: {
+              type: "RecordCrossRepoRepoAdopted",
+              projectId: payload.projectId,
+              planId: plan.id,
+              decisionId: decision.id,
+              repoId: target.repo.id,
+              threadIds,
+              ...(target.kind === "train" ? { trainId: target.train.id } : {}),
+              adoptedCommit,
+              mergedIntoBranch,
+            },
+          });
+        }
+        await this.observeRepositoryLocalBase(
+          payload.projectId,
+          target.repo.id,
+          mergedIntoBranch,
+          adoptedCommit,
+        );
+      }
+
+      const result = await this.commandQueue.enqueue({
+        commandId,
+        source: "runtime",
+        command: {
+          type: "ResolveDecision",
+          projectId: payload.projectId,
+          decisionId: payload.decisionId,
+          optionId: payload.optionId,
+          ...(payload.responseNote !== undefined ? { responseNote: payload.responseNote } : {}),
+          ...(payload.recordToDecisionsDoc !== undefined
+            ? { recordToDecisionsDoc: payload.recordToDecisionsDoc }
+            : {}),
+          gitActionCompleted: true,
+        },
+      });
+      return result;
+    } finally {
+      release();
     }
   }
 }

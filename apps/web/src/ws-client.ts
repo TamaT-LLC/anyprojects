@@ -18,6 +18,7 @@ import {
   type RemoteSleepPolicy,
   type RepositoryDirectory,
   type RoutingPreset,
+  type RoutingSlot,
   type ServerFrame,
   type SharedContextEntryDocName,
   type SharedContextSection,
@@ -1725,6 +1726,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     readonly maxAutonomousTurns?: number;
     readonly routingPreset?: RoutingPreset;
     readonly requireIndependentReview?: boolean;
+    readonly slotProfileOverrides?: Readonly<Partial<Record<RoutingSlot, string | null>>>;
     readonly autoRepairEnabled?: boolean;
     readonly maxRepairAttempts?: MaxRepairAttempts;
   }) {
@@ -1752,6 +1754,9 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         ...(input.routingPreset !== undefined ? { routingPreset: input.routingPreset } : {}),
         ...(input.requireIndependentReview !== undefined
           ? { requireIndependentReview: input.requireIndependentReview }
+          : {}),
+        ...(input.slotProfileOverrides !== undefined
+          ? { slotProfileOverrides: input.slotProfileOverrides }
           : {}),
         ...(input.autoRepairEnabled !== undefined
           ? { autoRepairEnabled: input.autoRepairEnabled }

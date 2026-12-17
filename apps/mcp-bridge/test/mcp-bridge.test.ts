@@ -289,11 +289,11 @@ afterEach(async () => {
 });
 
 describe("MCP tool catalog", () => {
-  it("defines 11 Coordinator tools and 4 Worker tools with strictly flat schemas", () => {
+  it("defines 15 Coordinator tools and 4 Worker tools with strictly flat schemas", () => {
     const coordTools = getToolsForRole("coordinator");
     const workerTools = getToolsForRole("worker");
 
-    expect(coordTools).toHaveLength(11);
+    expect(coordTools).toHaveLength(15);
     expect(COORDINATOR_TOOL_NAMES).toEqual([
       "spawn_worker",
       "fork_arena",
@@ -306,6 +306,10 @@ describe("MCP tool catalog", () => {
       "append_context_entry",
       "replace_context_section",
       "review_context_proposals",
+      "submit_plan",
+      "propose_plan_patch",
+      "escalate_decision",
+      "run_integration_train",
     ]);
 
     expect(workerTools).toHaveLength(4);
@@ -455,7 +459,7 @@ describe("stdio <-> UDS (0600) MCP bridge CLI", () => {
     const coordListReply = await coordClient.nextReply();
     expect(coordListReply.id).toBe(2);
     const coordTools = coordListReply.result?.["tools"] as Array<{ name: string }>;
-    expect(coordTools).toHaveLength(11);
+    expect(coordTools).toHaveLength(15);
     expect(coordTools.map((t) => t.name)).toEqual(COORDINATOR_TOOL_NAMES);
 
     // tools/call roundtrip must finish in < 2s and bind identity from env token, not spoofed args

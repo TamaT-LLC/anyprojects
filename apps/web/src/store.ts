@@ -11,6 +11,7 @@ import {
   type ExecutionPlan,
   type ExecutionPlanNode,
   type FailoverSuggestion,
+  type IntegrationTrain,
   type IssuedDeviceToken,
   isCommandAllowedForAuthContext,
   isTrashExpired,
@@ -25,6 +26,7 @@ import {
   type ProjectRepository,
   type ProjectThreadSummary,
   type PullRequestInfo,
+  type RedGreenProof,
   type RemoteAuthContext,
   type RepositoryVerificationSpec,
   type ReviewVerdict,
@@ -49,6 +51,7 @@ import {
   type Turn,
   type VerificationRun,
   type WorkspaceProjectionSnapshot,
+  type WorkspaceVerificationRun,
 } from "@anyprojects/contracts";
 import { batch, createSignal } from "solid-js";
 import { createStore, produce, reconcile } from "solid-js/store";
@@ -152,6 +155,12 @@ export interface WorkspaceStoreState {
   executionPlans: Record<string, ExecutionPlan>;
   /** Phase 7.5: execution plan nodes grouped by `planId`. */
   executionPlanNodes: Record<string, ExecutionPlanNode[]>;
+  /** Phase 8: ephemeral integration trains keyed by `train.id`. */
+  integrationTrains: Record<string, IntegrationTrain>;
+  /** Phase 8: Non-Git workspace verification runs keyed by `run.id`. */
+  workspaceVerificationRuns: Record<string, WorkspaceVerificationRun>;
+  /** Phase 8: Live SHA-256 workspace manifests keyed by Non-Git thread ID. */
+  liveManifestSha256ByThread: Record<string, string>;
   tailscaleStatus: TailscaleStatus | null;
   companionStatus: CompanionTransportStatus | null;
   daemonStatus: DaemonStatusSnapshot | null;
@@ -472,6 +481,14 @@ function cloneVerificationSpecsRecord(
   return out;
 }
 
+function cloneRedGreenProof(proof: RedGreenProof): RedGreenProof {
+  return {
+    ...proof,
+    reproCommandIds: [...proof.reproCommandIds],
+    reproTestPaths: [...proof.reproTestPaths],
+  };
+}
+
 function cloneVerificationRun(run: VerificationRun): VerificationRun {
   return {
     ...run,
@@ -479,8 +496,16 @@ function cloneVerificationRun(run: VerificationRun): VerificationRun {
     testDelta: {
       ...run.testDelta,
       touchedSurfacePaths: [...run.testDelta.touchedSurfacePaths],
+      ...(run.testDelta.touchedTestPaths !== undefined
+        ? { touchedTestPaths: [...run.testDelta.touchedTestPaths] }
+        : {}),
     },
     conflictingFiles: [...run.conflictingFiles],
+    ...(run.redGreenProof !== undefined
+      ? {
+          redGreenProof: run.redGreenProof === null ? null : cloneRedGreenProof(run.redGreenProof),
+        }
+      : {}),
   };
 }
 
@@ -537,9 +562,30 @@ function cloneDecisionsRecord(
   return out;
 }
 
+function cloneProject(project: Project): Project {
+  const { slotProfileOverrides, ...rest } = project;
+  return {
+    ...rest,
+    ...(slotProfileOverrides !== undefined
+      ? { slotProfileOverrides: { ...slotProfileOverrides } }
+      : {}),
+  };
+}
+
+function cloneProjectsRecord(record: Readonly<Record<string, Project>>): Record<string, Project> {
+  const out: Record<string, Project> = {};
+  for (const [k, v] of Object.entries(record)) {
+    out[k] = cloneProject(v);
+  }
+  return out;
+}
+
 function cloneExecutionPlan(plan: ExecutionPlan): ExecutionPlan {
   return {
     ...plan,
+    ...(plan.linkedPrUrlsByRepoId !== undefined
+      ? { linkedPrUrlsByRepoId: { ...plan.linkedPrUrlsByRepoId } }
+      : {}),
     permissionEnvelope: {
       ...plan.permissionEnvelope,
       allowedRepoIds: [...plan.permissionEnvelope.allowedRepoIds],
@@ -569,6 +615,7 @@ function cloneExecutionPlanNode(node: ExecutionPlanNode): ExecutionPlanNode {
     dependsOn: [...node.dependsOn],
     scopeHints: [...node.scopeHints],
     lockedTestPaths: [...node.lockedTestPaths],
+    ...(node.reproCommandIds !== undefined ? { reproCommandIds: [...node.reproCommandIds] } : {}),
   };
 }
 
@@ -579,6 +626,49 @@ function cloneExecutionPlanNodesRecord(
   if (!record) return out;
   for (const [k, v] of Object.entries(record)) {
     out[k] = v.map(cloneExecutionPlanNode);
+  }
+  return out;
+}
+
+function cloneIntegrationTrain(train: IntegrationTrain): IntegrationTrain {
+  return {
+    ...train,
+    members: train.members.map((member) => ({ ...member })),
+    conflictingFiles: [...train.conflictingFiles],
+  };
+}
+
+function cloneIntegrationTrainsRecord(
+  record: Readonly<Record<string, IntegrationTrain>> | undefined,
+): Record<string, IntegrationTrain> {
+  const out: Record<string, IntegrationTrain> = {};
+  if (!record) return out;
+  for (const [k, v] of Object.entries(record)) {
+    out[k] = cloneIntegrationTrain(v);
+  }
+  return out;
+}
+
+function cloneWorkspaceVerificationRun(run: WorkspaceVerificationRun): WorkspaceVerificationRun {
+  return {
+    ...run,
+    commands: run.commands.map((cmd) => ({
+      ...cmd,
+      args: [...cmd.args],
+      ...(cmd.stages !== undefined ? { stages: [...cmd.stages] } : {}),
+      ...(cmd.envAllowlist !== undefined ? { envAllowlist: [...cmd.envAllowlist] } : {}),
+    })),
+    executedCommandIds: [...run.executedCommandIds],
+  };
+}
+
+function cloneWorkspaceVerificationRunsRecord(
+  record: Readonly<Record<string, WorkspaceVerificationRun>> | undefined,
+): Record<string, WorkspaceVerificationRun> {
+  const out: Record<string, WorkspaceVerificationRun> = {};
+  if (!record) return out;
+  for (const [k, v] of Object.entries(record)) {
+    out[k] = cloneWorkspaceVerificationRun(v);
   }
   return out;
 }
@@ -694,6 +784,9 @@ function createInitialState(): WorkspaceStoreState {
     decisions: {},
     executionPlans: {},
     executionPlanNodes: {},
+    integrationTrains: {},
+    workspaceVerificationRuns: {},
+    liveManifestSha256ByThread: {},
     tailscaleStatus: null,
     companionStatus: null,
     daemonStatus: null,
@@ -1164,7 +1257,7 @@ export function createWorkspaceStore(
         break;
       }
       case "project.upserted": {
-        setState("projects", op.project.id, { ...op.project });
+        setState("projects", op.project.id, reconcile(cloneProject(op.project), { merge: false }));
         if (op.repository) {
           setState("repositories", op.repository.id, { ...op.repository });
         }
@@ -1405,6 +1498,16 @@ export function createWorkspaceStore(
         setState("executionPlanNodes", op.plan.id, op.nodes.map(cloneExecutionPlanNode));
         break;
       }
+
+      case "integrationTrain.upserted": {
+        setState("integrationTrains", op.train.id, cloneIntegrationTrain(op.train));
+        break;
+      }
+
+      case "workspaceVerificationRun.upserted": {
+        setState("workspaceVerificationRuns", op.run.id, cloneWorkspaceVerificationRun(op.run));
+        break;
+      }
     }
   }
 
@@ -1451,6 +1554,9 @@ export function createWorkspaceStore(
             ),
           );
         }
+        break;
+      case "LiveWorkspaceManifestUpdated":
+        setState("liveManifestSha256ByThread", event.threadId, event.manifestSha256);
         break;
     }
   }
@@ -1503,7 +1609,7 @@ export function createWorkspaceStore(
     const sameEpoch = state.epoch !== null && state.epoch === frame.epoch;
     const isEpochReset = state.epoch !== null && state.epoch !== frame.epoch;
 
-    const nextProjects = cloneRecordValues(snap.projects);
+    const nextProjects = cloneProjectsRecord(snap.projects);
     const nextRepositories = cloneRecordValues(snap.repositories);
     const nextThreads = cloneThreads(snap.threads);
     const nextTurns = cloneRecordValues(snap.turns);
@@ -1563,6 +1669,13 @@ export function createWorkspaceStore(
     const nextDecisions = cloneDecisionsRecord(snap.decisions);
     const nextExecutionPlans = cloneExecutionPlansRecord(snap.executionPlans);
     const nextExecutionPlanNodes = cloneExecutionPlanNodesRecord(snap.executionPlanNodes);
+    const nextIntegrationTrains = cloneIntegrationTrainsRecord(snap.integrationTrains);
+    const nextWorkspaceVerificationRuns = cloneWorkspaceVerificationRunsRecord(
+      snap.workspaceVerificationRuns,
+    );
+    const nextLiveManifestSha256ByThread: Record<string, string> = {
+      ...(snap.liveManifestSha256ByThread ?? {}),
+    };
     const nextTailscaleStatus = snap.tailscaleStatus ? { ...snap.tailscaleStatus } : null;
     const nextCompanionStatus = snap.companionStatus
       ? cloneCompanionStatus(snap.companionStatus)
@@ -1685,7 +1798,10 @@ export function createWorkspaceStore(
         | "reviewVerdicts"
         | "decisions"
         | "executionPlans"
-        | "executionPlanNodes";
+        | "executionPlanNodes"
+        | "integrationTrains"
+        | "workspaceVerificationRuns"
+        | "liveManifestSha256ByThread";
       const setRecord = setState as unknown as <K extends SnapshotRecordKey>(
         key: K,
         value: WorkspaceStoreState[K] | ReturnType<typeof reconcile>,
@@ -1743,6 +1859,9 @@ export function createWorkspaceStore(
       applyRecord("decisions", nextDecisions);
       applyRecord("executionPlans", nextExecutionPlans);
       applyRecord("executionPlanNodes", nextExecutionPlanNodes);
+      applyRecord("integrationTrains", nextIntegrationTrains);
+      applyRecord("workspaceVerificationRuns", nextWorkspaceVerificationRuns);
+      applyRecord("liveManifestSha256ByThread", nextLiveManifestSha256ByThread);
       if (nextTailscaleStatus) {
         setState("tailscaleStatus", reconcile(nextTailscaleStatus, { merge: false }));
       } else {

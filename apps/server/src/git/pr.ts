@@ -139,6 +139,21 @@ export interface FetchRemoteBaseBranchResult {
   readonly baseSha: string;
 }
 
+export interface LinkedPullRequestItem extends CreatePullRequestOptions {}
+
+export interface CreateLinkedPullRequestsOptions {
+  readonly items: readonly LinkedPullRequestItem[];
+  readonly semaphores?: RepoSemaphorePool;
+  readonly runner?: CommandRunner;
+  readonly now?: () => number;
+  readonly signal?: AbortSignal;
+}
+
+export interface CreateLinkedPullRequestsResult {
+  readonly prUrlsByRepoId: Readonly<Record<string, string>>;
+  readonly results: readonly CreatePullRequestResult[];
+}
+
 function assertNonEmptyFlagSafe(label: string, value: string): string {
   const trimmed = value.trim();
   if (trimmed.length === 0) {
@@ -304,7 +319,7 @@ export async function defaultExecFileRunner(
 }
 
 export class GitHubPrService {
-  private readonly runner: CommandRunner;
+  readonly runner: CommandRunner;
   private readonly semaphores: RepoSemaphorePool;
   private readonly now: () => number;
 
@@ -1158,24 +1173,22 @@ export class GitHubPrService {
     );
   }
 
-  private async pushVerifiedPrCommitLocked(options: {
-    readonly threadId: string;
-    readonly repoId: string;
+  private async validateVerifiedPrGateLocked(options: {
     readonly worktreePath: string;
     readonly baseBranch: string;
     readonly branchName?: string;
     readonly remote?: string;
-    readonly pushTargetUrl?: string;
     readonly baseRemoteRef?: string | null;
     readonly allowSameBranchName?: boolean;
-    readonly commitMessage: string;
     readonly verificationSpec: RepositoryVerificationSpec;
     readonly verificationRun: VerificationRun | null | undefined;
     readonly cmdOpts: { readonly signal?: AbortSignal; readonly timeoutMs?: number };
   }): Promise<{
     readonly branchName: string;
     readonly baseBranch: string;
-    readonly verifiedPrCommit: string;
+    readonly baseRemote: string;
+    readonly checkpointCommit: string;
+    readonly verificationRun: VerificationRun;
   }> {
     const { worktreePath, cmdOpts, verificationSpec, verificationRun } = options;
     const baseBranch = assertNonEmptyFlagSafe("baseBranch", options.baseBranch).replace(
@@ -1236,6 +1249,12 @@ export class GitHubPrService {
       throw new VerificationAdoptGateError(
         "LOCKED_TESTS_TOUCHED",
         `Cannot push PR for ${branchName}: VerificationRun ${verificationRun.id} modified upstream locked tests`,
+      );
+    }
+    if (verificationRun.redGreenProof?.required && !verificationRun.redGreenProof.satisfied) {
+      throw new VerificationAdoptGateError(
+        "UNVERIFIED_RUN",
+        `Cannot push PR for ${branchName}: VerificationRun ${verificationRun.id} failed required Red-Green proof (${verificationRun.redGreenProof.failureReason ?? "unsatisfied"})`,
       );
     }
     if (
@@ -1325,6 +1344,184 @@ export class GitHubPrService {
     }
     const checkpointCommit = cpRes.stdout.trim();
 
+    return {
+      branchName,
+      baseBranch,
+      baseRemote,
+      checkpointCommit,
+      verificationRun,
+    };
+  }
+
+  async preflightCreatePullRequest(options: CreatePullRequestOptions): Promise<void> {
+    if (options.signal?.aborted) {
+      throw options.signal.reason instanceof Error
+        ? options.signal.reason
+        : new Error("createPullRequest preflight aborted");
+    }
+    const worktreePath = resolve(options.worktreePath);
+    const title = options.title.trim();
+    if (title.length === 0) {
+      throw new Error("Pull request title must not be empty");
+    }
+    const cmdOpts = {
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    };
+    const lockKey = await resolvePhysicalRepoLockKey(worktreePath, options.repoId, {
+      ...(options.signal ? { signal: options.signal } : {}),
+      timeoutMs: options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,
+    });
+    const isVerifiedRepo =
+      options.verificationSpec !== null &&
+      options.verificationSpec !== undefined &&
+      options.verificationSpec.commands.length > 0;
+
+    if (
+      !isVerifiedRepo &&
+      options.verificationRun?.redGreenProof?.required &&
+      !options.verificationRun.redGreenProof.satisfied
+    ) {
+      throw new VerificationAdoptGateError(
+        "UNVERIFIED_RUN",
+        `Cannot create PR for ${options.threadId}: VerificationRun ${options.verificationRun.id} failed required Red-Green proof (${options.verificationRun.redGreenProof.failureReason ?? "unsatisfied"})`,
+      );
+    }
+
+    await this.semaphores.runExclusive(
+      lockKey,
+      async () => {
+        const requestedBaseBranch = assertNonEmptyFlagSafe("baseBranch", options.baseBranch);
+        const remote = assertNonEmptyFlagSafe("remote", options.remote ?? "origin");
+        const resolvedBaseTarget = await this.resolveBaseRepoTarget(
+          worktreePath,
+          requestedBaseBranch,
+          remote,
+          cmdOpts,
+          options.baseRemoteRef,
+        );
+        const resolvedHeadTarget = resolvedBaseTarget
+          ? await this.resolveHeadRepoTarget(worktreePath, remote, cmdOpts)
+          : null;
+        if (resolvedBaseTarget && resolvedHeadTarget === null) {
+          throw new Error(
+            `Cannot determine GitHub repository slug for remote ${JSON.stringify(remote)}`,
+          );
+        }
+        if (
+          resolvedBaseTarget &&
+          resolvedHeadTarget &&
+          resolvedHeadTarget.host !== resolvedBaseTarget.host
+        ) {
+          throw new Error(
+            `Cross-host pull requests are not supported (head=${resolvedHeadTarget.host}, base=${resolvedBaseTarget.host})`,
+          );
+        }
+        const isCrossRepo = Boolean(
+          resolvedBaseTarget &&
+            resolvedHeadTarget &&
+            resolvedHeadTarget.repoSpecifier !== resolvedBaseTarget.repoSpecifier,
+        );
+
+        if (isVerifiedRepo && options.verificationSpec) {
+          await this.validateVerifiedPrGateLocked({
+            worktreePath,
+            baseBranch: requestedBaseBranch,
+            ...(options.branchName ? { branchName: options.branchName } : {}),
+            remote,
+            ...(options.baseRemoteRef !== undefined
+              ? { baseRemoteRef: options.baseRemoteRef }
+              : {}),
+            allowSameBranchName: options.allowSameBranchName ?? isCrossRepo,
+            verificationSpec: options.verificationSpec,
+            verificationRun: options.verificationRun,
+            cmdOpts,
+          });
+          return;
+        }
+
+        const insideRes = await this.runChecked(
+          "git",
+          ["rev-parse", "--is-inside-work-tree"],
+          worktreePath,
+          cmdOpts,
+        );
+        if (insideRes.stdout.trim() !== "true") {
+          throw new Error(`Not a valid git worktree: ${worktreePath}`);
+        }
+        const headBranchRes = await this.runChecked(
+          "git",
+          ["rev-parse", "--abbrev-ref", "HEAD"],
+          worktreePath,
+          cmdOpts,
+        );
+        const checkedOutBranch = headBranchRes.stdout.trim();
+        if (checkedOutBranch === "HEAD" || checkedOutBranch.length === 0) {
+          throw new Error(`Cannot create PR from detached HEAD in ${worktreePath}`);
+        }
+        const branchName = options.branchName
+          ? assertNonEmptyFlagSafe("branchName", options.branchName)
+          : assertNonEmptyFlagSafe("branchName", checkedOutBranch);
+        if (branchName !== checkedOutBranch) {
+          throw new Error(
+            `Worktree ${worktreePath} is on branch ${JSON.stringify(checkedOutBranch)}, expected ${JSON.stringify(branchName)}`,
+          );
+        }
+        if (!(options.allowSameBranchName ?? isCrossRepo) && branchName === requestedBaseBranch) {
+          throw new Error(
+            `Head branch (${JSON.stringify(branchName)}) must differ from base branch (${JSON.stringify(requestedBaseBranch)})`,
+          );
+        }
+      },
+      options.signal,
+    );
+  }
+
+  async editPullRequestBody(options: {
+    readonly worktreePath: string;
+    readonly prUrl: string;
+    readonly body: string;
+    readonly signal?: AbortSignal;
+    readonly timeoutMs?: number;
+  }): Promise<void> {
+    const cmdOpts = {
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    };
+    await this.runChecked(
+      "gh",
+      ["pr", "edit", options.prUrl, "--body", options.body],
+      resolve(options.worktreePath),
+      cmdOpts,
+    );
+  }
+
+  private async pushVerifiedPrCommitLocked(options: {
+    readonly threadId: string;
+    readonly repoId: string;
+    readonly worktreePath: string;
+    readonly baseBranch: string;
+    readonly branchName?: string;
+    readonly remote?: string;
+    readonly pushTargetUrl?: string;
+    readonly baseRemoteRef?: string | null;
+    readonly allowSameBranchName?: boolean;
+    readonly commitMessage: string;
+    readonly verificationSpec: RepositoryVerificationSpec;
+    readonly verificationRun: VerificationRun | null | undefined;
+    readonly cmdOpts: { readonly signal?: AbortSignal; readonly timeoutMs?: number };
+  }): Promise<{
+    readonly branchName: string;
+    readonly baseBranch: string;
+    readonly verifiedPrCommit: string;
+  }> {
+    const { worktreePath, cmdOpts } = options;
+    const remote = assertNonEmptyFlagSafe("remote", options.remote ?? "origin");
+    const { branchName, baseBranch, checkpointCommit, verificationRun } =
+      await this.validateVerifiedPrGateLocked(options);
+    const mergedTreeHash = verificationRun.mergedTreeHash as string;
+    const baseSha = verificationRun.baseSha as string;
+
     const prHeadRef = buildPrHeadRefName(options.threadId);
     const prevPrHeadRes = await this.runRunner(
       "git",
@@ -1337,16 +1534,12 @@ export class GitHubPrService {
         ? prevPrHeadRes.stdout.trim()
         : null;
 
-    const commitParents = ["-p", verificationRun.baseSha, "-p", checkpointCommit];
-    if (
-      prevPrHeadSha &&
-      prevPrHeadSha !== verificationRun.baseSha &&
-      prevPrHeadSha !== checkpointCommit
-    ) {
+    const commitParents = ["-p", baseSha, "-p", checkpointCommit];
+    if (prevPrHeadSha && prevPrHeadSha !== baseSha && prevPrHeadSha !== checkpointCommit) {
       const [ancBase, ancCp] = await Promise.all([
         this.runRunner(
           "git",
-          ["merge-base", "--is-ancestor", prevPrHeadSha, verificationRun.baseSha],
+          ["merge-base", "--is-ancestor", prevPrHeadSha, baseSha],
           worktreePath,
           cmdOpts,
         ),
@@ -1365,13 +1558,7 @@ export class GitHubPrService {
     const identityEnv = await this.buildCommitIdentityEnv(worktreePath, cmdOpts);
     const commitTreeRes = await this.runChecked(
       "git",
-      [
-        "commit-tree",
-        verificationRun.mergedTreeHash,
-        ...commitParents,
-        "-m",
-        options.commitMessage,
-      ],
+      ["commit-tree", mergedTreeHash, ...commitParents, "-m", options.commitMessage],
       worktreePath,
       { ...cmdOpts, env: identityEnv },
     );
@@ -1383,9 +1570,9 @@ export class GitHubPrService {
       worktreePath,
       cmdOpts,
     );
-    if (verifyTreeRes.stdout.trim() !== verificationRun.mergedTreeHash) {
+    if (verifyTreeRes.stdout.trim() !== mergedTreeHash) {
       throw new Error(
-        `PR commit ${verifiedPrCommit} tree (${verifyTreeRes.stdout.trim()}) does not match verified mergedTreeHash (${verificationRun.mergedTreeHash})`,
+        `PR commit ${verifiedPrCommit} tree (${verifyTreeRes.stdout.trim()}) does not match verified mergedTreeHash (${mergedTreeHash})`,
       );
     }
 
@@ -1444,6 +1631,17 @@ export class GitHubPrService {
       options.verificationSpec !== null &&
       options.verificationSpec !== undefined &&
       options.verificationSpec.commands.length > 0;
+
+    if (
+      !isVerifiedRepo &&
+      options.verificationRun?.redGreenProof?.required &&
+      !options.verificationRun.redGreenProof.satisfied
+    ) {
+      throw new VerificationAdoptGateError(
+        "UNVERIFIED_RUN",
+        `Cannot create PR for ${options.threadId}: VerificationRun ${options.verificationRun.id} failed required Red-Green proof (${options.verificationRun.redGreenProof.failureReason ?? "unsatisfied"})`,
+      );
+    }
 
     // Hold per-repo Semaphore(1) ONLY for local Git mutations (staging/committing/pushing),
     // then release it before invoking remote GitHub CLI network APIs (`gh pr create` / `gh api`).
@@ -2194,4 +2392,107 @@ export async function fetchRemoteBaseBranch(
     semaphores: options.semaphores ?? defaultRepoSemaphorePool,
   });
   return service.fetchRemoteBaseBranch(options);
+}
+
+export function appendLinkedPrSection(
+  baseBody: string,
+  siblings: readonly { readonly repoId: string; readonly prUrl: string }[],
+): string {
+  const stripped = baseBody.replace(/\n*## Linked Pull Requests[\s\S]*$/, "").trimEnd();
+  if (siblings.length === 0) {
+    return stripped;
+  }
+  const lines = siblings.map((s) => `- ${s.repoId}: ${s.prUrl}`);
+  const section = `## Linked Pull Requests\n${lines.join("\n")}`;
+  return stripped.length > 0 ? `${stripped}\n\n${section}` : section;
+}
+
+/**
+ * Cross-repo Linked Pull Requests (`AC-802`):
+ * - Phase 1 (preflight): validates ALL participating repos pass all 5 §2.4 PR gate conditions
+ *   (and `redGreenProof` when required) under per-repo `Semaphore(1)` BEFORE pushing any remote branch.
+ * - Phase 2: creates/updates each PR and cross-links all sibling PR URLs (`## Linked Pull Requests`)
+ *   via `gh pr edit` on earlier PRs once all URLs are collected.
+ */
+export async function createLinkedPullRequests(
+  options: CreateLinkedPullRequestsOptions,
+): Promise<CreateLinkedPullRequestsResult> {
+  if (options.signal?.aborted) {
+    throw options.signal.reason instanceof Error
+      ? options.signal.reason
+      : new Error("createLinkedPullRequests aborted");
+  }
+  const items = options.items;
+  if (items.length === 0) {
+    return { prUrlsByRepoId: {}, results: [] };
+  }
+
+  const seenRepoIds = new Set<string>();
+  for (const item of items) {
+    if (seenRepoIds.has(item.repoId)) {
+      throw new Error(`Duplicate repoId in createLinkedPullRequests: ${item.repoId}`);
+    }
+    seenRepoIds.add(item.repoId);
+  }
+
+  const service = new GitHubPrService({
+    ...(options.runner ? { runner: options.runner } : {}),
+    semaphores: options.semaphores ?? defaultRepoSemaphorePool,
+    ...(options.now ? { now: options.now } : {}),
+  });
+
+  // Phase 1: Preflight ALL items before pushing any branch or creating any PR.
+  for (const item of items) {
+    await service.preflightCreatePullRequest({
+      ...item,
+      ...(options.signal && !item.signal ? { signal: options.signal } : {}),
+    });
+  }
+
+  // Phase 2: Create/update each PR and cross-link sibling PR URLs.
+  const results: CreatePullRequestResult[] = [];
+  const prUrlsByRepoId: Record<string, string> = {};
+
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i] as LinkedPullRequestItem;
+    const isLastWithSiblings = i === items.length - 1 && items.length > 1;
+    const body =
+      isLastWithSiblings && !item.hasExistingOpenPr
+        ? appendLinkedPrSection(
+            item.body,
+            results.map((r) => ({ repoId: r.repoId, prUrl: r.prUrl })),
+          )
+        : item.body;
+    const created = await service.createPullRequest({
+      ...item,
+      body,
+      ...(options.signal && !item.signal ? { signal: options.signal } : {}),
+    });
+    results.push(created);
+    prUrlsByRepoId[item.repoId] = created.prUrl;
+  }
+
+  if (items.length > 1) {
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i] as LinkedPullRequestItem;
+      const result = results[i] as CreatePullRequestResult;
+      const isLastNewlyCreated = i === items.length - 1 && result.updated !== true;
+      if (isLastNewlyCreated) {
+        continue;
+      }
+      const siblings = results
+        .filter((r) => r.repoId !== item.repoId)
+        .map((r) => ({ repoId: r.repoId, prUrl: r.prUrl }));
+      const linkedBody = appendLinkedPrSection(item.body, siblings);
+      await service.editPullRequestBody({
+        worktreePath: item.worktreePath,
+        prUrl: result.prUrl,
+        body: linkedBody,
+        ...((item.signal ?? options.signal) ? { signal: item.signal ?? options.signal } : {}),
+        ...(item.timeoutMs !== undefined ? { timeoutMs: item.timeoutMs } : {}),
+      });
+    }
+  }
+
+  return { prUrlsByRepoId, results };
 }

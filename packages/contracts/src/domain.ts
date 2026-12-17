@@ -1,6 +1,6 @@
 import type { EngineErrorKind, EngineId } from "./engines.js";
 import type { LibraryState } from "./library.js";
-import type { ModelFamily, RoutingPreset, WorkerRoutingMetadata } from "./routing.js";
+import type { ModelFamily, RoutingPreset, RoutingSlot, WorkerRoutingMetadata } from "./routing.js";
 
 /** 未所属チャットの購読・イベント用の名前。projects の行は持たない。 */
 export const CHAT_SCOPE = "@chats";
@@ -139,7 +139,9 @@ export type OutboxEffectType =
   | "REMOVE_WORKTREE"
   | "START_TURN"
   | "RUN_MERGE_TREE"
-  | "RUN_VERIFICATION";
+  | "RUN_VERIFICATION"
+  | "RUN_INTEGRATION_TRAIN"
+  | "RUN_WORKSPACE_VERIFICATION";
 
 export type AggregateKind =
   | "project"
@@ -174,6 +176,7 @@ export interface Project {
   readonly worktreeSetupScript: string | null;
   readonly routingPreset?: RoutingPreset;
   readonly requireIndependentReview?: boolean;
+  readonly slotProfileOverrides?: Readonly<Partial<Record<RoutingSlot, string>>>;
   readonly autoRepairEnabled?: boolean;
   readonly maxRepairAttempts?: MaxRepairAttempts;
   readonly createdAt: number;

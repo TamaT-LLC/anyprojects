@@ -7,6 +7,7 @@ import {
   type EngineId,
   type ExecutionPlan,
   type ExecutionPlanNode,
+  type IntegrationTrain,
   inferModelFamily,
   type ModelFamily,
   type OutboxEffect,
@@ -19,6 +20,7 @@ import {
   type Turn,
   type VerificationRun,
   type WorkerRoutingMetadata,
+  type WorkspaceVerificationRun,
 } from "@anyprojects/contracts";
 import type Database from "better-sqlite3";
 import { libraryFields, type MainDb, type StoredEventRow } from "./main-db.js";
@@ -236,6 +238,8 @@ export class EventSink {
   private readonly stmtUpsertExecutionPlanNode: Database.Statement;
   private readonly stmtSelectExecutionPlanNodes: Database.Statement;
   private readonly stmtUpsertRoutingOutcome: Database.Statement;
+  private readonly stmtUpsertIntegrationTrain: Database.Statement;
+  private readonly stmtUpsertWorkspaceVerificationRun: Database.Statement;
 
   private readonly txCommit: Database.Transaction<
     (input: EventSinkCommitInput, now: number) => EventSinkCommitResult
@@ -277,9 +281,9 @@ export class EventSink {
          (id, name, default_coordinator_engine, default_worker_engine,
           auto_failover_enabled, max_concurrent_workers, max_autonomous_turns,
           worktree_setup_script, routing_preset, require_independent_review,
-          auto_repair_enabled, max_repair_attempts,
+          slot_profile_overrides_json, auto_repair_enabled, max_repair_attempts,
           created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtInsertRepo = w.prepare(
       `INSERT INTO project_repositories
@@ -509,6 +513,7 @@ export class EventSink {
        SET auto_failover_enabled = ?, worktree_setup_script = ?,
            max_concurrent_workers = ?, max_autonomous_turns = ?,
            routing_preset = ?, require_independent_review = ?,
+           slot_profile_overrides_json = ?,
            auto_repair_enabled = ?, max_repair_attempts = ?,
            updated_at = ?
        WHERE id = ?`,
@@ -667,8 +672,8 @@ export class EventSink {
           exit_code, failed_command_id, error_kind, log_blob_sha256, log_digest,
           surface_touched, upstream_locked_tests_touched, touched_surface_paths_json,
           test_delta_json, conflicting_files_json, sandbox_mode, env_fingerprint,
-          started_at, ended_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          red_green_proof_json, started_at, ended_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          base_ref = excluded.base_ref,
          base_target = excluded.base_target,
@@ -694,6 +699,7 @@ export class EventSink {
          conflicting_files_json = excluded.conflicting_files_json,
          sandbox_mode = excluded.sandbox_mode,
          env_fingerprint = excluded.env_fingerprint,
+         red_green_proof_json = excluded.red_green_proof_json,
          started_at = excluded.started_at,
          ended_at = excluded.ended_at`,
     );
@@ -764,8 +770,9 @@ export class EventSink {
     this.stmtUpsertExecutionPlan = w.prepare(
       `INSERT OR REPLACE INTO execution_plans
          (id, project_id, coordinator_thread_id, title, goal, template, status,
-          permission_envelope_json, revision, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          permission_envelope_json, revision, plan_version, linked_pr_urls_json,
+          created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtUpdateExecutionPlanApproved = w.prepare(
       `UPDATE execution_plans
@@ -784,8 +791,9 @@ export class EventSink {
       `INSERT OR REPLACE INTO execution_plan_nodes
          (plan_id, node_id, stage, title, prompt, repo_id, depends_on_json,
           scope_hints_json, lock_upstream_tests, locked_test_paths_json,
-          requested_slot, assigned_thread_id, status, verified_run_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          requested_slot, assigned_thread_id, status, verified_run_id,
+          proof_mode, repro_command_ids_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtSelectExecutionPlanNodes = w.prepare(
       `SELECT * FROM execution_plan_nodes WHERE plan_id = ? ORDER BY rowid ASC`,
@@ -796,6 +804,52 @@ export class EventSink {
           first_pass_verified, repair_attempts, final_verified, adopted,
           arena_group_id, recorded_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.stmtUpsertIntegrationTrain = w.prepare(
+      `INSERT INTO integration_trains
+         (id, project_id, repo_id, plan_id, target_node_id, members_json,
+          base_ref, base_sha, combined_tree_hash, verified_commit_sha,
+          verification_run_id, spec_hash, adoptable, conflicting_thread_id,
+          conflicting_files_json, pr_url, adopted_commit, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         plan_id = excluded.plan_id,
+         target_node_id = excluded.target_node_id,
+         members_json = excluded.members_json,
+         base_ref = excluded.base_ref,
+         base_sha = excluded.base_sha,
+         combined_tree_hash = excluded.combined_tree_hash,
+         verified_commit_sha = excluded.verified_commit_sha,
+         verification_run_id = excluded.verification_run_id,
+         spec_hash = excluded.spec_hash,
+         adoptable = excluded.adoptable,
+         conflicting_thread_id = excluded.conflicting_thread_id,
+         conflicting_files_json = excluded.conflicting_files_json,
+         pr_url = excluded.pr_url,
+         adopted_commit = excluded.adopted_commit,
+         status = excluded.status,
+         updated_at = excluded.updated_at`,
+    );
+    this.stmtUpsertWorkspaceVerificationRun = w.prepare(
+      `INSERT INTO workspace_verification_runs
+         (id, project_id, thread_id, turn_id, manifest_sha256, file_count, total_bytes,
+          commands_json, executed_command_ids_json, status, exit_code, failed_command_id,
+          log_blob_sha256, log_digest, sandbox_mode, started_at, ended_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         manifest_sha256 = excluded.manifest_sha256,
+         file_count = excluded.file_count,
+         total_bytes = excluded.total_bytes,
+         commands_json = excluded.commands_json,
+         executed_command_ids_json = excluded.executed_command_ids_json,
+         status = excluded.status,
+         exit_code = excluded.exit_code,
+         failed_command_id = excluded.failed_command_id,
+         log_blob_sha256 = excluded.log_blob_sha256,
+         log_digest = excluded.log_digest,
+         sandbox_mode = excluded.sandbox_mode,
+         started_at = excluded.started_at,
+         ended_at = excluded.ended_at`,
     );
 
     this.txCommit = w.transaction(
@@ -844,7 +898,10 @@ export class EventSink {
         for (const effect of input.outboxEffects) {
           const effectId = effect.id;
           if (
-            (effect.effectType === "START_TURN" || effect.effectType === "RUN_VERIFICATION") &&
+            (effect.effectType === "START_TURN" ||
+              effect.effectType === "RUN_VERIFICATION" ||
+              effect.effectType === "RUN_INTEGRATION_TRAIN" ||
+              effect.effectType === "RUN_WORKSPACE_VERIFICATION") &&
             (effect.idempotencyClass as string) !== "at-most-once"
           ) {
             throw new Error(
@@ -1113,6 +1170,7 @@ export class EventSink {
           project.worktreeSetupScript,
           project.routingPreset ?? "balanced",
           project.requireIndependentReview === false ? 0 : 1,
+          project.slotProfileOverrides ? JSON.stringify(project.slotProfileOverrides) : null,
           project.autoRepairEnabled ? 1 : 0,
           project.maxRepairAttempts ?? 2,
           project.createdAt,
@@ -1838,6 +1896,7 @@ export class EventSink {
           project.maxAutonomousTurns,
           project.routingPreset ?? "balanced",
           project.requireIndependentReview === false ? 0 : 1,
+          project.slotProfileOverrides ? JSON.stringify(project.slotProfileOverrides) : null,
           project.autoRepairEnabled ? 1 : 0,
           project.maxRepairAttempts ?? 2,
           project.updatedAt,
@@ -2240,6 +2299,20 @@ export class EventSink {
         break;
       }
 
+      case "IntegrationTrainUpdated": {
+        const { train } = event.payload;
+        this.upsertIntegrationTrainRow(train);
+        ops.push({ op: "integrationTrain.upserted", train });
+        break;
+      }
+
+      case "WorkspaceVerificationRecorded": {
+        const { run } = event.payload;
+        this.upsertWorkspaceVerificationRunRow(run);
+        ops.push({ op: "workspaceVerificationRun.upserted", run });
+        break;
+      }
+
       default: {
         const exhaustive: never = event;
         throw new Error(`Unhandled domain event in EventSink: ${String(exhaustive)}`);
@@ -2386,6 +2459,7 @@ export class EventSink {
       JSON.stringify(run.conflictingFiles),
       run.sandboxMode,
       run.envFingerprint,
+      run.redGreenProof ? JSON.stringify(run.redGreenProof) : null,
       run.startedAt,
       run.endedAt,
     );
@@ -2426,6 +2500,8 @@ export class EventSink {
       plan.status,
       JSON.stringify(plan.permissionEnvelope),
       plan.revision,
+      plan.planVersion ?? 1,
+      plan.linkedPrUrlsByRepoId ? JSON.stringify(plan.linkedPrUrlsByRepoId) : null,
       plan.createdAt,
       plan.updatedAt,
     );
@@ -2451,6 +2527,8 @@ export class EventSink {
       node.assignedThreadId,
       node.status,
       node.verifiedRunId,
+      node.proofMode ?? null,
+      node.reproCommandIds ? JSON.stringify(node.reproCommandIds) : null,
     );
     if (node.assignedThreadId) {
       const updatedThreadRow = this.stmtUpdateThreadPlanAssignment.get(
@@ -2471,5 +2549,52 @@ export class EventSink {
   private readExecutionPlanNodes(planId: string): ExecutionPlanNode[] {
     const rows = this.stmtSelectExecutionPlanNodes.all(planId) as RawExecutionPlanNodeRow[];
     return rows.map(mapExecutionPlanNodeRow);
+  }
+
+  private upsertIntegrationTrainRow(train: IntegrationTrain): void {
+    this.stmtUpsertIntegrationTrain.run(
+      train.id,
+      train.projectId,
+      train.repoId,
+      train.planId,
+      train.targetNodeId,
+      JSON.stringify(train.members),
+      train.baseRef,
+      train.baseSha,
+      train.combinedTreeHash,
+      train.verifiedCommitSha,
+      train.verificationRunId,
+      train.specHash,
+      train.adoptable ? 1 : 0,
+      train.conflictingThreadId,
+      JSON.stringify(train.conflictingFiles),
+      train.prUrl,
+      train.adoptedCommit,
+      train.status,
+      train.createdAt,
+      train.updatedAt,
+    );
+  }
+
+  private upsertWorkspaceVerificationRunRow(run: WorkspaceVerificationRun): void {
+    this.stmtUpsertWorkspaceVerificationRun.run(
+      run.id,
+      run.projectId,
+      run.threadId,
+      run.turnId,
+      run.manifestSha256,
+      run.fileCount,
+      run.totalBytes,
+      JSON.stringify(run.commands),
+      JSON.stringify(run.executedCommandIds),
+      run.status,
+      run.exitCode,
+      run.failedCommandId,
+      run.logBlobSha256,
+      run.logDigest,
+      run.sandboxMode,
+      run.startedAt,
+      run.endedAt,
+    );
   }
 }

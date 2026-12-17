@@ -25,10 +25,8 @@ max_skipped = 0
 max_unsupported_syntax = 0
 
 [profiles]
-web_environments = [
-    "server",
-    "browser",
-]
+# No workspace packages define conditional "browser" exports, so single-profile scanning avoids duplicate policy evaluation while keeping all 11 rules active.
+web_environments = ["server"]
 
 [policy]
 schema_version = "1.0"
