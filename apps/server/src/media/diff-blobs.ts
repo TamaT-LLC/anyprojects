@@ -69,6 +69,7 @@ export interface DiffBlobRegistryOptions {
   readonly maxMaterialized?: number;
   readonly maxCacheBytes?: number;
   readonly now?: () => number;
+  readonly statFile?: (filePath: string) => Promise<{ isFile(): boolean; size: number } | null>;
 }
 
 export function isGitLfsPointerBuffer(buf: Buffer): boolean {
@@ -109,6 +110,9 @@ export class DiffBlobRegistry {
   private readonly maxMaterialized: number;
   private readonly maxCacheBytes: number;
   private readonly now: () => number;
+  private readonly statFile: (
+    filePath: string,
+  ) => Promise<{ isFile(): boolean; size: number } | null>;
   private totalCacheBytes = 0;
   private pendingCacheBytes = 0;
   private closed = false;
@@ -124,6 +128,7 @@ export class DiffBlobRegistry {
     this.maxMaterialized = Math.max(1, options.maxMaterialized ?? DEFAULT_MAX_MATERIALIZED);
     this.maxCacheBytes = Math.max(1, options.maxCacheBytes ?? DEFAULT_MAX_CACHE_BYTES);
     this.now = options.now ?? (() => Date.now());
+    this.statFile = options.statFile ?? ((p) => stat(p).catch(() => null));
   }
 
   private buildCapabilityKey(threadId: string, repoId: string | null, blobOid: string): string {
@@ -433,7 +438,7 @@ export class DiffBlobRegistry {
 
     const cached = this.materialized.get(key);
     if (cached) {
-      const st = await stat(cached.filePath).catch(() => null);
+      const st = await this.statFile(cached.filePath);
       const stillCurrent = this.materialized.get(key) === cached;
       if (st?.isFile() && st.size === cached.byteLength && stillCurrent) {
         this.materialized.delete(key);

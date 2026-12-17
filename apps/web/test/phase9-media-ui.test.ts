@@ -1658,79 +1658,84 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       path: "a.png",
     });
 
-    // 3. MediaGallery: disposeAll renders Tap-to-load (not blank) & video/audio refresh twice after loadedmetadata
-    let ticketCounter = 0;
-    const ticketSession = createMediaSessionManager({
-      getDeliveryMode: () => "direct_http",
-      requestMediaTicket: async (target) => {
-        ticketCounter += 1;
-        const id = target.kind === "artifact" ? target.artifactId : target.blobOid;
-        return {
-          url: `https://127.0.0.1:4321/media/${id}?t=${ticketCounter}`,
-          expiresAt: Date.now() + 60_000,
-          mimeType: id.includes("audio") ? "audio/mpeg" : "video/mp4",
-        };
-      },
-      openMediaTransfer: async () => {
-        throw new Error("unused");
-      },
-      readMediaChunk: async () => {
-        throw new Error("unused");
-      },
-      closeMediaTransfer: () => undefined,
-    });
+    // 3. MediaGallery: disposeAll renders Tap-to-load (not blank) & video/audio refresh after ticket expiry even while paused
+    let fakeNow = 1_700_000_000_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
+    try {
+      let ticketCounter = 0;
+      const ticketSession = createMediaSessionManager({
+        getDeliveryMode: () => "direct_http",
+        requestMediaTicket: async (target) => {
+          ticketCounter += 1;
+          const id = target.kind === "artifact" ? target.artifactId : target.blobOid;
+          return {
+            url: `https://127.0.0.1:4321/media/${id}?t=${ticketCounter}`,
+            expiresAt: fakeNow + 60_000,
+            mimeType: id.includes("audio") ? "audio/mpeg" : "video/mp4",
+          };
+        },
+        openMediaTransfer: async () => {
+          throw new Error("unused");
+        },
+        readMediaChunk: async () => {
+          throw new Error("unused");
+        },
+        closeMediaTransfer: () => undefined,
+      });
 
-    const vidArt = makeArtifact({
-      id: "art-vid-refresh",
-      kind: "video",
-      mimeType: "video/mp4",
-      relativePath: "v.mp4",
-    });
-    const audArt = makeArtifact({
-      id: "art-audio-refresh",
-      kind: "audio",
-      mimeType: "audio/mpeg",
-      relativePath: "a.mp3",
-    });
+      const vidArt = makeArtifact({
+        id: "art-vid-refresh",
+        kind: "video",
+        mimeType: "video/mp4",
+        relativePath: "v.mp4",
+      });
+      const audArt = makeArtifact({
+        id: "art-audio-refresh",
+        kind: "audio",
+        mimeType: "audio/mpeg",
+        relativePath: "a.mp3",
+      });
 
-    const gallery = harness.mountMediaGallery({
-      artifacts: [vidArt, audArt],
-      mediaSession: ticketSession,
-      mediaDeliveryMode: "direct_http",
-    });
-    await flushMicrotasks(6);
-    expect(ticketCounter).toBe(2);
+      const gallery = harness.mountMediaGallery({
+        artifacts: [vidArt, audArt],
+        mediaSession: ticketSession,
+        mediaDeliveryMode: "direct_http",
+      });
+      await flushMicrotasks(6);
+      expect(ticketCounter).toBe(2);
 
-    const videoNode = collectNodes(gallery.root, (n) => n.tag === "video")[0];
-    const audioNode = collectNodes(gallery.root, (n) => n.tag === "audio")[0];
-    if (!videoNode || !audioNode) throw new Error("Expected video and audio elements");
+      const videoNode = collectNodes(gallery.root, (n) => n.tag === "video")[0];
+      const audioNode = collectNodes(gallery.root, (n) => n.tag === "audio")[0];
+      if (!videoNode || !audioNode) throw new Error("Expected video and audio elements");
 
-    // 1st expiry refresh + playback progress advance (onTimeUpdate) -> 2nd expiry refresh MUST fire for both video and audio!
-    invokePropOrEvent(videoNode, "onError");
-    await flushMicrotasks(4);
-    expect(ticketCounter).toBe(3);
-    (videoNode as unknown as { currentTime: number }).currentTime = 1.5;
-    invokePropOrEvent(videoNode, "onTimeUpdate");
-    invokePropOrEvent(videoNode, "onError");
-    await flushMicrotasks(4);
-    expect(ticketCounter).toBe(4);
+      // Advance past 1st TTL, refresh while paused, advance past 2nd TTL (still paused) -> 2nd refresh fires!
+      fakeNow += 61_000;
+      invokePropOrEvent(videoNode, "onError");
+      await flushMicrotasks(4);
+      expect(ticketCounter).toBe(3);
+      fakeNow += 61_000;
+      invokePropOrEvent(videoNode, "onError");
+      await flushMicrotasks(4);
+      expect(ticketCounter).toBe(4);
 
-    invokePropOrEvent(audioNode, "onError");
-    await flushMicrotasks(4);
-    expect(ticketCounter).toBe(5);
-    (audioNode as unknown as { currentTime: number }).currentTime = 2.0;
-    invokePropOrEvent(audioNode, "onTimeUpdate");
-    invokePropOrEvent(audioNode, "onError");
-    await flushMicrotasks(4);
-    expect(ticketCounter).toBe(6);
+      invokePropOrEvent(audioNode, "onError");
+      await flushMicrotasks(4);
+      expect(ticketCounter).toBe(5);
+      fakeNow += 61_000;
+      invokePropOrEvent(audioNode, "onError");
+      await flushMicrotasks(4);
+      expect(ticketCounter).toBe(6);
 
-    // disposeAll shows non-blank reload button instead of disappearing
-    ticketSession.disposeAll();
-    await flushMicrotasks(4);
-    expect(
-      collectNodes(gallery.root, (n) => n.props["data-media-tap-to-load"] === "true"),
-    ).toHaveLength(2);
-    gallery.dispose();
+      // disposeAll shows non-blank reload button instead of disappearing
+      ticketSession.disposeAll();
+      await flushMicrotasks(4);
+      expect(
+        collectNodes(gallery.root, (n) => n.props["data-media-tap-to-load"] === "true"),
+      ).toHaveLength(2);
+      gallery.dispose();
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 
   it("Round 2 (#6 & #7): terminates broken video error refresh after 1 attempt, honors disposed state cleanly, and multiplexes <= 4 open E2EE transfers with 1-in-flight readMediaChunk", async () => {
@@ -2192,5 +2197,370 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       { userInitiated: true },
     );
     expect(busyOut).toEqual({ status: "tap_to_load" });
+  });
+
+  it("Round 4 (#1, #2, #3, #4): handles paused/unmount refresh safety, Direct HTTP preferMp4 cap + semaphore ordering, and DiffBlobPane tap_to_load", async () => {
+    const harness = await buildPhase9UiHarness();
+
+    // 1. MediaGalleryItem unmount while refreshVideoTicketOnExpiry is pending (#2):
+    //    isCurrent() returns false BEFORE videoEl.src = ticket.url AND does not overwrite src on unmount.
+    const unmountTicketResolvers: Array<(t: { url: string; expiresAt: number }) => void> = [];
+    let unmountTickets = 0;
+    const unmountSession = createMediaSessionManager({
+      getDeliveryMode: () => "direct_http",
+      requestMediaTicket: async () => {
+        unmountTickets += 1;
+        if (unmountTickets === 1) {
+          return { url: "https://127.0.0.1:4321/media/u?1", expiresAt: Date.now() + 60_000 };
+        }
+        return new Promise((resolve) => {
+          unmountTicketResolvers.push(resolve);
+        });
+      },
+      openMediaTransfer: async () => {
+        throw new Error("unused");
+      },
+      readMediaChunk: async () => {
+        throw new Error("unused");
+      },
+      closeMediaTransfer: () => undefined,
+    });
+    const unmountGallery = harness.mountMediaGallery({
+      artifacts: [
+        makeArtifact({
+          id: "art-unmount",
+          kind: "video",
+          mimeType: "video/mp4",
+          relativePath: "u.mp4",
+        }),
+      ],
+      mediaSession: unmountSession,
+      mediaDeliveryMode: "direct_http",
+    });
+    await flushMicrotasks(6);
+    const uVid = collectNodes(unmountGallery.root, (n) => n.tag === "video")[0];
+    if (!uVid) throw new Error("Expected video element");
+    invokePropOrEvent(uVid, "onError");
+    await flushMicrotasks(2);
+    // Unmount clears DOM src & bumps refreshGeneration
+    unmountGallery.dispose();
+    const srcAfterUnmount = uVid.props.src;
+    unmountTicketResolvers[0]?.({
+      url: "https://127.0.0.1:4321/media/u?stale",
+      expiresAt: Date.now() + 60_000,
+    });
+    await flushMicrotasks(4);
+    expect(uVid.props.src).toBe(srcAfterUnmount);
+
+    // Also verify refreshVideoTicketOnExpiry directly honors isCurrent() without clobbering src on mismatch
+    const mockPlay = vi.fn();
+    const mockEl: VideoElementLike & { listeners: Map<string, (ev: Event) => void> } = {
+      src: "https://127.0.0.1:4321/media/keep",
+      currentTime: 0,
+      paused: false,
+      listeners: new Map(),
+      play: mockPlay,
+      addEventListener(type, fn) {
+        this.listeners.set(type, fn);
+      },
+      removeEventListener(type) {
+        this.listeners.delete(type);
+      },
+    };
+    let stillCurrent = true;
+    const directRefreshResolvers: Array<(t: { url: string; expiresAt: number }) => void> = [];
+    const directRefreshSession = createMediaSessionManager({
+      getDeliveryMode: () => "direct_http",
+      requestMediaTicket: () =>
+        new Promise((resolve) => {
+          directRefreshResolvers.push(resolve);
+        }),
+      openMediaTransfer: async () => {
+        throw new Error("unused");
+      },
+      readMediaChunk: async () => {
+        throw new Error("unused");
+      },
+      closeMediaTransfer: () => undefined,
+    });
+    const refreshPromise = directRefreshSession.refreshVideoTicketOnExpiry(
+      mockEl,
+      { kind: "artifact", artifactId: "art-cur" },
+      { wasPlaying: true, isCurrent: () => stillCurrent },
+    );
+    stillCurrent = false;
+    directRefreshResolvers[0]?.({
+      url: "https://127.0.0.1:4321/media/new",
+      expiresAt: Date.now() + 60_000,
+    });
+    expect(await refreshPromise).toBeNull();
+    expect(mockEl.src).toBe("https://127.0.0.1:4321/media/keep");
+    expect(mockPlay).not.toHaveBeenCalled();
+
+    // 2. Direct HTTP preferMp4 semaphore cap <= 2 & TRANSFER_BUSY -> tap_to_load (#3)
+    let directPreferInFlight = 0;
+    let maxDirectPreferInFlight = 0;
+    const directIosSession = createMediaSessionManager({
+      getDeliveryMode: () => "direct_http",
+      preferMp4: true,
+      requestMediaTicket: async (target) => {
+        const isPrefer = "preferMp4" in target && target.preferMp4;
+        if (isPrefer) {
+          directPreferInFlight += 1;
+          maxDirectPreferInFlight = Math.max(maxDirectPreferInFlight, directPreferInFlight);
+        }
+        await Promise.resolve();
+        if (isPrefer) {
+          directPreferInFlight -= 1;
+        }
+        const id = target.kind === "artifact" ? target.artifactId : target.blobOid;
+        return {
+          url: `https://127.0.0.1:4321/media/${id}`,
+          expiresAt: Date.now() + 60_000,
+          mimeType: "video/mp4",
+          transcodeStatus: "transcoded",
+        };
+      },
+      openMediaTransfer: async () => {
+        throw new Error("unused");
+      },
+      readMediaChunk: async () => {
+        throw new Error("unused");
+      },
+      closeMediaTransfer: () => undefined,
+    });
+    const directWebms = [1, 2, 3, 4].map((i) =>
+      makeArtifact({
+        id: `dir-webm-${i}`,
+        kind: "video",
+        mimeType: "video/webm",
+        relativePath: `w${i}.webm`,
+      }),
+    );
+    const dirOutcomes = await Promise.all(
+      directWebms.map((a) => directIosSession.loadArtifact(a, { userInitiated: true })),
+    );
+    expect(dirOutcomes.every((o) => o.status === "ready")).toBe(true);
+    expect(maxDirectPreferInFlight).toBeLessThanOrEqual(2);
+
+    const directBusySession = createMediaSessionManager({
+      getDeliveryMode: () => "direct_http",
+      preferMp4: true,
+      requestMediaTicket: async () => {
+        const err = new Error("busy") as Error & { code: string };
+        err.code = "TRANSFER_BUSY";
+        throw err;
+      },
+      openMediaTransfer: async () => {
+        throw new Error("unused");
+      },
+      readMediaChunk: async () => {
+        throw new Error("unused");
+      },
+      closeMediaTransfer: () => undefined,
+    });
+    expect(
+      await directBusySession.loadArtifact(
+        makeArtifact({ id: "dir-busy", kind: "video", mimeType: "video/webm" }),
+        { userInitiated: true },
+      ),
+    ).toEqual({ status: "tap_to_load" });
+
+    // 3. E2EE semaphore order: preferMp4OpenSemaphore acquired BEFORE transferSemaphore so 4 stalled WebMs
+    //    (taking only 2 preferMp4 + 2 transferSemaphore slots) MUST NOT starve a concurrent PNG image! (#3)
+    const imgBytes = new Uint8Array(64).fill(4);
+    const imgSha = createHash("sha256").update(imgBytes).digest("hex");
+    const imgB64 = Buffer.from(imgBytes).toString("base64url");
+    const webmGates: Array<() => void> = [];
+    const orderSession = createMediaSessionManager({
+      getDeliveryMode: () => "e2ee_chunk",
+      preferMp4: true,
+      requestMediaTicket: async () => {
+        throw new Error("unused");
+      },
+      openMediaTransfer: async (artifactId) => {
+        if (artifactId.startsWith("order-webm-")) {
+          await new Promise<void>((resolve) => {
+            webmGates.push(resolve);
+          });
+        }
+        return {
+          transferId: `tr-${artifactId}`,
+          mimeType: artifactId.startsWith("order-webm-") ? "video/mp4" : "image/png",
+          totalBytes: imgBytes.byteLength,
+          sha256: imgSha,
+          transcodeStatus: "native",
+        };
+      },
+      readMediaChunk: async (transferId) => ({
+        transferId,
+        offset: 0,
+        dataBase64Url: imgB64,
+        eof: true,
+      }),
+      closeMediaTransfer: () => undefined,
+      createObjectUrl: () => "blob:order",
+      revokeObjectUrl: () => undefined,
+    });
+    const stalledWebms = [1, 2, 3, 4].map((i) =>
+      orderSession.loadArtifact(
+        makeArtifact({
+          id: `order-webm-${i}`,
+          kind: "video",
+          mimeType: "video/webm",
+          sha256: imgSha,
+          byteLength: imgBytes.byteLength,
+          relativePath: `ow-${i}.webm`,
+        }),
+        { userInitiated: true },
+      ),
+    );
+    await flushMicrotasks(8);
+    expect(webmGates).toHaveLength(2); // only 2 preferMp4 slots + 2 transfer slots occupied!
+    const fastImgOutcome = await orderSession.loadArtifact(
+      makeArtifact({
+        id: "order-fast-img",
+        kind: "image",
+        mimeType: "image/png",
+        sha256: imgSha,
+        byteLength: imgBytes.byteLength,
+        relativePath: "fast.png",
+      }),
+      { userInitiated: true },
+    );
+    expect(fastImgOutcome.status).toBe("ready");
+    orderSession.disposeAll();
+    while (webmGates.length > 0) {
+      webmGates.shift()?.();
+    }
+    await Promise.all(stalledWebms);
+
+    // 4. DiffBlobPane renders [data-diff-media-reload="true"] retry button on tap_to_load (#4)
+    let diffCalls = 0;
+    const diffBusySession = createMediaSessionManager({
+      getDeliveryMode: () => "e2ee_chunk",
+      requestMediaTicket: async () => {
+        throw new Error("unused");
+      },
+      openMediaTransfer: async () => {
+        diffCalls += 1;
+        if (diffCalls <= 4) {
+          const err = new Error("busy") as Error & { code: string };
+          err.code = "TRANSFER_BUSY";
+          throw err;
+        }
+        return {
+          transferId: "tr-diff-ok",
+          mimeType: "image/png",
+          totalBytes: imgBytes.byteLength,
+          sha256: imgSha,
+          transcodeStatus: "native",
+        };
+      },
+      readMediaChunk: async (transferId) => ({
+        transferId,
+        offset: 0,
+        dataBase64Url: imgB64,
+        eof: true,
+      }),
+      closeMediaTransfer: () => undefined,
+      createObjectUrl: () => "blob:diff-recovered",
+      revokeObjectUrl: () => undefined,
+    });
+    const diffBusyThread: Thread = {
+      id: "th-diff-busy",
+      projectId: "p-1",
+      role: "coordinator",
+      origin: "primary",
+      arenaGroupId: null,
+      parentThreadId: null,
+      forkFromSeq: null,
+      title: "Coordinator",
+      preferredEngine: "codex",
+      preferredModel: null,
+      preferredEffort: null,
+      status: "idle",
+      usedFamilies: [],
+      remindAt: null,
+      remindNote: null,
+      finishSummary: null,
+      finishNextSteps: null,
+      latestCheckpointSummary: null,
+      latestCheckpointRef: null,
+      conflictThreadIds: [],
+      repairAttemptsSinceUser: 0,
+      pendingVerificationTurnId: null,
+      planId: null,
+      planNodeId: null,
+      revision: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const busyDiffPayload: ThreadDiffPayload = {
+      threadId: diffBusyThread.id,
+      repoId: "repo-busy",
+      baseCommit: "1".repeat(40),
+      headRef: "HEAD",
+      truncated: false,
+      trustLevel: "trusted",
+      files: [
+        {
+          path: "shot.png",
+          status: "added",
+          additions: 0,
+          deletions: 0,
+          binary: true,
+          oldBlobOid: null,
+          newBlobOid: "c".repeat(40),
+          patch: "",
+        },
+      ],
+    };
+    const diffView = harness.mountDiffViewer({
+      thread: diffBusyThread,
+      worktree: undefined,
+      diff: busyDiffPayload,
+      diffLoading: false,
+      diffError: null,
+      conflicts: [],
+      threads: { [diffBusyThread.id]: diffBusyThread },
+      prs: [],
+      defaultBaseBranch: "main",
+      isConnected: true,
+      isCreatingPr: false,
+      onRequestDiff: vi.fn(),
+      onCreatePullRequest: vi.fn(),
+      mediaSession: diffBusySession,
+    });
+    const diffBtn = collectNodes(
+      diffView.root,
+      (n) => n.props["data-review-file"] === "shot.png",
+    )[0];
+    if (!diffBtn) throw new Error("Expected diff file button");
+    invokePropOrEvent(diffBtn, "onClick");
+    for (
+      let i = 0;
+      i < 40 &&
+      collectNodes(diffView.root, (n) => n.props["data-diff-media-reload"] === "true").length === 0;
+      i += 1
+    ) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    const retryDiffBtn = collectNodes(
+      diffView.root,
+      (n) => n.props["data-diff-media-reload"] === "true",
+    )[0];
+    expect(retryDiffBtn).toBeDefined();
+    if (!retryDiffBtn) throw new Error("Expected diff retry button");
+    invokePropOrEvent(retryDiffBtn, "onClick");
+    for (
+      let i = 0;
+      i < 40 && collectNodes(diffView.root, (n) => n.tag === "img").length === 0;
+      i += 1
+    ) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(collectNodes(diffView.root, (n) => n.tag === "img")).toHaveLength(1);
+    diffView.dispose();
   });
 });

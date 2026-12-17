@@ -186,6 +186,7 @@ function DiffBlobPane(props: {
   const [url, setUrl] = createSignal<string | null>(null);
   const [lfsNotice, setLfsNotice] = createSignal<string | null>(null);
   const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
+  const [tapToLoad, setTapToLoad] = createSignal(false);
   const [revealed, setRevealed] = createSignal(false);
   const [disposed, setDisposed] = createSignal(false);
   const [reloadNonce, setReloadNonce] = createSignal(0);
@@ -267,6 +268,7 @@ function DiffBlobPane(props: {
     setUrl(null);
     setLfsNotice(null);
     setErrorMsg(null);
+    setTapToLoad(false);
     if (isDisposed) {
       return;
     }
@@ -291,6 +293,8 @@ function DiffBlobPane(props: {
           setUrl(outcome.url);
         } else if (outcome.status === "lfs_pointer") {
           setLfsNotice(outcome.message);
+        } else if (outcome.status === "tap_to_load" || outcome.status === "interrupted") {
+          setTapToLoad(true);
         } else if (outcome.status === "error" || outcome.status === "transcode_unavailable") {
           setErrorMsg(outcome.message);
         } else {
@@ -351,6 +355,21 @@ function DiffBlobPane(props: {
           class="flex w-full items-center justify-between gap-2 rounded border border-sky-500/35 bg-sky-950/25 px-2.5 py-2 text-left text-[11px] text-sky-200 transition-colors hover:bg-sky-950/45"
         >
           <span class="truncate">Disposed — tap to reload {props.label.toLowerCase()} preview</span>
+          <span class="shrink-0 rounded border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold">
+            Tap to load
+          </span>
+        </button>
+      </Show>
+      <Show when={!isGated() && !disposed() && tapToLoad()}>
+        <button
+          type="button"
+          data-diff-media-reload="true"
+          onClick={handleReload}
+          class="flex w-full items-center justify-between gap-2 rounded border border-sky-500/35 bg-sky-950/25 px-2.5 py-2 text-left text-[11px] text-sky-200 transition-colors hover:bg-sky-950/45"
+        >
+          <span class="truncate">
+            Server busy — tap to reload {props.label.toLowerCase()} preview
+          </span>
           <span class="shrink-0 rounded border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold">
             Tap to load
           </span>

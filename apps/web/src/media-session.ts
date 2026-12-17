@@ -144,6 +144,7 @@ export interface LoadDiffBlobInput {
 
 export interface RefreshVideoTicketOptions {
   readonly wasPlaying?: boolean;
+  readonly isCurrent?: () => boolean;
 }
 
 /** Detects whether the runtime is iOS / iPadOS WKWebView where H.264 MP4 is required for WebM playback. */
@@ -348,6 +349,7 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
   const MAX_CONCURRENT_PREFER_MP4_OPENS = 2;
   const transferSemaphore = createAsyncSemaphore(MAX_CONCURRENT_E2EE_TRANSFERS);
   const preferMp4OpenSemaphore = createAsyncSemaphore(MAX_CONCURRENT_PREFER_MP4_OPENS);
+  let directHttpAbortController = new AbortController();
   let e2eeChunkReadChain: Promise<void> = Promise.resolve();
 
   function createAbortPromise(signal: AbortSignal): Promise<never> {
@@ -595,9 +597,14 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
           const runTransferPass = async (): Promise<
             { readonly done: true; readonly outcome: MediaLoadOutcome } | { readonly done: false }
           > => {
-            const releaseSlot = await transferSemaphore.acquire(controller.signal);
+            let releasePreferMp4: (() => void) | null = null;
+            if (transfer.transferId === null && preferMp4) {
+              releasePreferMp4 = await preferMp4OpenSemaphore.acquire(controller.signal);
+            }
+            let releaseSlot: (() => void) | null = null;
             let completedChunks = false;
             try {
+              releaseSlot = await transferSemaphore.acquire(controller.signal);
               if (controller.signal.aborted || startGen !== disposeGeneration) {
                 closeTransferSafely(transfer);
                 return {
@@ -606,9 +613,6 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
                 };
               }
               if (transfer.transferId === null) {
-                const releasePreferMp4 = preferMp4
-                  ? await preferMp4OpenSemaphore.acquire(controller.signal)
-                  : null;
                 let opened: MediaOpenedResult | null = null;
                 try {
                   let openAttempt = 0;
@@ -639,6 +643,7 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
                   }
                 } finally {
                   releasePreferMp4?.();
+                  releasePreferMp4 = null;
                 }
                 if (controller.signal.aborted || startGen !== disposeGeneration) {
                   try {
@@ -774,7 +779,8 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
               closeTransferSafely(transfer);
               throw err;
             } finally {
-              releaseSlot();
+              releasePreferMp4?.();
+              releaseSlot?.();
             }
 
             if (!completedChunks) {
@@ -893,12 +899,37 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
     const preferMp4 = getPreferMp4() && isWebmMime(artifact.mimeType);
 
     if (deliveryMode === "direct_http") {
+      const startGen = disposeGeneration;
+      const directSignal = directHttpAbortController.signal;
+      let releasePreferMp4: (() => void) | null = null;
       try {
-        const ticket = await options.requestMediaTicket({
-          kind: "artifact",
-          artifactId: artifact.id,
-          ...(preferMp4 ? { preferMp4: true } : {}),
-        });
+        if (preferMp4) {
+          releasePreferMp4 = await preferMp4OpenSemaphore.acquire(directSignal);
+        }
+        let attempt = 0;
+        let ticket: MediaTicketResult | null = null;
+        while (ticket === null) {
+          if (directSignal.aborted || startGen !== disposeGeneration) {
+            return { status: "error", message: "Media transfer disposed." };
+          }
+          try {
+            ticket = await options.requestMediaTicket({
+              kind: "artifact",
+              artifactId: artifact.id,
+              ...(preferMp4 ? { preferMp4: true } : {}),
+            });
+          } catch (ticketErr: unknown) {
+            if (getErrorCode(ticketErr) === "TRANSFER_BUSY" && attempt < 3) {
+              attempt += 1;
+              await waitAbortableBackoff(attempt - 1, directSignal);
+              continue;
+            }
+            throw ticketErr;
+          }
+        }
+        if (directSignal.aborted || startGen !== disposeGeneration) {
+          return { status: "error", message: "Media transfer disposed." };
+        }
         if (ticket.transcodeStatus === "transcode_unavailable") {
           return {
             status: "transcode_unavailable",
@@ -914,7 +945,13 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
           transcoded: ticket.transcodeStatus === "transcoded",
         };
       } catch (err: unknown) {
+        if (directSignal.aborted || startGen !== disposeGeneration) {
+          return { status: "error", message: "Media transfer disposed." };
+        }
         const code = getErrorCode(err);
+        if (code === "TRANSFER_BUSY") {
+          return { status: "tap_to_load" };
+        }
         if (code === "EVICTED") {
           return { status: "evicted" };
         }
@@ -930,6 +967,8 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
           ...(code ? { code } : {}),
           message: err instanceof Error ? err.message : String(err),
         };
+      } finally {
+        releasePreferMp4?.();
       }
     }
 
@@ -1098,17 +1137,38 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
         : 0;
     const shouldResume = refreshOptions.wasPlaying ?? !videoEl.paused;
     const startGen = disposeGeneration;
-
-    const ticket = await options.requestMediaTicket(target);
+    const isCurrent = refreshOptions.isCurrent;
+    const isStillCurrent = () => startGen === disposeGeneration && (isCurrent ? isCurrent() : true);
+    const directSignal = directHttpAbortController.signal;
+    let releasePreferMp4: (() => void) | null = null;
+    let ticket: MediaTicketResult;
+    try {
+      releasePreferMp4 =
+        "preferMp4" in target && target.preferMp4
+          ? await preferMp4OpenSemaphore.acquire(directSignal)
+          : null;
+      ticket = await options.requestMediaTicket(target);
+    } catch (err: unknown) {
+      if (directSignal.aborted || startGen !== disposeGeneration) {
+        videoEl.src = "";
+        return null;
+      }
+      throw err;
+    } finally {
+      releasePreferMp4?.();
+    }
     if (startGen !== disposeGeneration) {
       videoEl.src = "";
+      return null;
+    }
+    if (isCurrent && !isCurrent()) {
       return null;
     }
 
     const onLoadedMetadata = () => {
       activeVideoMetadataCleanups.delete(cleanupListener);
       videoEl.removeEventListener("loadedmetadata", onLoadedMetadata);
-      if (startGen !== disposeGeneration) {
+      if (!isStillCurrent()) {
         return;
       }
       if (savedTime > 0) {
@@ -1144,6 +1204,9 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
 
   function disposeAll(): void {
     disposeGeneration += 1;
+    const prevDirectController = directHttpAbortController;
+    directHttpAbortController = new AbortController();
+    prevDirectController.abort(createAbortError());
 
     for (const cleanup of Array.from(activeVideoMetadataCleanups)) {
       cleanup();

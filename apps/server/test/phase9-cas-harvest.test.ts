@@ -1795,10 +1795,12 @@ describe("Phase 9 CAS, Harvester, Transcoder, Diff Blobs, MCP attach_artifact, a
     execFileSync("git", ["init", "-b", "main"], { cwd: blobRepo });
     execFileSync("git", ["config", "user.email", "t@t.local"], { cwd: blobRepo });
     execFileSync("git", ["config", "user.name", "Test"], { cwd: blobRepo });
-    const pngA = makePngBytes(17, 17);
-    const pngB = makePngBytes(18, 18);
-    writeFileSync(join(blobRepo, "a.png"), pngA);
-    writeFileSync(join(blobRepo, "b.png"), pngB);
+    const blobA = Buffer.concat([makePngBytes(17, 17), Buffer.alloc(33, 1)]); // 100 bytes
+    const blobB = Buffer.concat([makePngBytes(18, 18), Buffer.alloc(33, 2)]); // 100 bytes
+    const blobC = makePngBytes(19, 19); // 67 bytes
+    writeFileSync(join(blobRepo, "a.png"), blobA);
+    writeFileSync(join(blobRepo, "b.png"), blobB);
+    writeFileSync(join(blobRepo, "c.png"), blobC);
     execFileSync("git", ["add", "."], { cwd: blobRepo });
     execFileSync("git", ["commit", "-m", "blobs"], { cwd: blobRepo });
     const oidA = execFileSync("git", ["rev-parse", "HEAD:a.png"], {
@@ -1809,26 +1811,51 @@ describe("Phase 9 CAS, Harvester, Transcoder, Diff Blobs, MCP attach_artifact, a
       cwd: blobRepo,
       encoding: "utf8",
     }).trim();
+    const oidC = execFileSync("git", ["rev-parse", "HEAD:c.png"], {
+      cwd: blobRepo,
+      encoding: "utf8",
+    }).trim();
 
-    const exactCap = pngA.byteLength + pngB.byteLength;
+    let pauseNextStat = false;
+    const statResolvers: Array<(res: { isFile(): boolean; size: number } | null) => void> = [];
     const raceReg = new DiffBlobRegistry({
       dataDir: makeTempDir("p9-r3-reg-"),
-      maxCacheBytes: exactCap,
+      maxCacheBytes: 150, // fits 1 x 100B entry (a.png OR b.png), NOT both, and 100B + 67B = 167 > 150
+      statFile: (p) => {
+        if (pauseNextStat && statResolvers.length === 0) {
+          pauseNextStat = false;
+          return new Promise((resolveStat) => {
+            statResolvers.push(resolveStat);
+          });
+        }
+        return statSync(p, { throwIfNoEntry: false })
+          ? Promise.resolve(statSync(p))
+          : Promise.resolve(null);
+      },
     });
     const rA = await raceReg.materializeBlob(blobRepo, oidA, "a.png");
     expect(rA.ok).toBe(true);
-    // Start a cache-hit check on oidA concurrently with loading oidB (which fits exactCap),
-    // verifying byte accounting stays exact and oidA/oidB both stay valid without negative/drift bytes.
-    const [rAHit, rB] = await Promise.all([
-      raceReg.materializeBlob(blobRepo, oidA, "a.png"),
-      raceReg.materializeBlob(blobRepo, oidB, "b.png"),
-    ]);
-    expect(rAHit.ok).toBe(true);
-    expect(rB.ok).toBe(true);
-    if (rAHit.ok && rB.ok) {
-      expect(existsSync(rAHit.value.filePath)).toBe(true);
-      expect(existsSync(rB.value.filePath)).toBe(true);
+
+    // Pause oidA cache-hit inside statFile, then materialize & retain oidB (100B) -> evicts oidA!
+    pauseNextStat = true;
+    const staleHitPromise = raceReg.materializeBlob(blobRepo, oidA, "a.png");
+    for (let i = 0; i < 10 && statResolvers.length === 0; i += 1) {
+      await Promise.resolve();
     }
+    const rB = await raceReg.materializeBlob(blobRepo, oidB, "b.png");
+    expect(rB.ok).toBe(true);
+    if (!rB.ok) throw new Error("Expected oidB to succeed");
+    const releaseB = rB.value.retain(); // pin 100B in oidB
+
+    // Resolve paused oidA stat with null (as evicted/unlinked): stillCurrent === false MUST skip double-subtraction
+    statResolvers[0]?.(null);
+    const staleHitRes = await staleHitPromise;
+    expect(staleHitRes).toMatchObject({ ok: false, errorCode: "TOO_LARGE" });
+
+    // totalCacheBytes MUST still equal 100B (oidB); loading 67B oidC (100 + 67 = 167 > 150) must return TOO_LARGE
+    const rC = await raceReg.materializeBlob(blobRepo, oidC, "c.png");
+    expect(rC).toMatchObject({ ok: false, errorCode: "TOO_LARGE" });
+    releaseB();
     await raceReg.close();
   });
 });
