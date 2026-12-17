@@ -891,6 +891,22 @@ function syncOrCheckOutputs(primaryResults, mode) {
   }
 }
 
+async function runWithConcurrency(items, concurrency, worker) {
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const index = nextIndex;
+        nextIndex += 1;
+        results[index] = await worker(items[index], index);
+      }
+    }),
+  );
+  return results;
+}
+
 async function main() {
   let mode;
   try {
@@ -917,16 +933,23 @@ async function main() {
   // Resolve Lean toolchain once (guaranteed installed after first statechart run)
   const leanToolchain = await resolveLeanBinary(env);
 
-  // Run remaining statechart targets and Lean compiler environment audits in parallel
-  const [restResults, envAudits] = await Promise.all([
-    Promise.all(restTargets.map((target) => runStatechartTarget(target, env))),
-    Promise.all(
-      uniqueFiles.map(async (file) => ({
-        file,
-        audit: await runLeanEnvironmentAudit(file, leanToolchain),
-      })),
-    ),
-  ]);
+  // Bound concurrent Lean 4 compiler invocations so CI runners with modest RAM (e.g. 16 GiB)
+  // do not OOM when auditing 6 primary + 23 auxiliary targets.
+  const cpuCount =
+    typeof os.availableParallelism === "function" ? os.availableParallelism() : os.cpus().length;
+  const envConcurrency = Number.parseInt(process.env.VERIFY_LEAN_CONCURRENCY ?? "", 10);
+  const leanConcurrency =
+    Number.isInteger(envConcurrency) && envConcurrency > 0
+      ? envConcurrency
+      : Math.max(1, Math.min(2, cpuCount));
+
+  const restResults = await runWithConcurrency(restTargets, leanConcurrency, (target) =>
+    runStatechartTarget(target, env),
+  );
+  const envAudits = await runWithConcurrency(uniqueFiles, leanConcurrency, async (file) => ({
+    file,
+    audit: await runLeanEnvironmentAudit(file, leanToolchain),
+  }));
 
   const allResults = [firstResult, ...restResults];
   const primaryIds = new Set(PRIMARY_TARGETS.map((t) => t.id));
