@@ -184,6 +184,7 @@ export interface StartupRecoveryReport {
   readonly interruptedVerificationRunIds: readonly string[];
   readonly interruptedIntegrationTrainIds: readonly string[];
   readonly interruptedWorkspaceVerificationRunIds: readonly string[];
+  readonly blockedPlanNodeIds: readonly string[];
   readonly promotedMessageIds: readonly string[];
   readonly abandonedAtMostOnceOutboxCount: number;
   readonly expiredPermissionIds: readonly string[];
@@ -234,6 +235,7 @@ export async function runStartupRecovery(
       interruptedVerificationRunIds: [],
       interruptedIntegrationTrainIds: [],
       interruptedWorkspaceVerificationRunIds: [],
+      blockedPlanNodeIds: [],
       promotedMessageIds: [],
       abandonedAtMostOnceOutboxCount: 0,
       expiredPermissionIds: [],
@@ -304,6 +306,7 @@ export async function runStartupRecovery(
   const interruptedVerificationRunIds: string[] = [];
   const interruptedIntegrationTrainIds: string[] = [];
   const interruptedWorkspaceVerificationRunIds: string[] = [];
+  const blockedPlanNodeIds: string[] = [];
   const promotedMessageIds: string[] = [];
   let orchState: OrchestratorState | null = null;
 
@@ -355,6 +358,11 @@ export async function runStartupRecovery(
       for (const ev of decision.events) {
         if (ev.eventType === "MessageInterrupted") {
           promotedMessageIds.push(ev.payload.messageId);
+        } else if (
+          ev.eventType === "ExecutionPlanNodeUpdated" &&
+          ev.payload.node.status === "blocked"
+        ) {
+          blockedPlanNodeIds.push(ev.payload.node.nodeId);
         }
       }
     }
@@ -416,6 +424,11 @@ export async function runStartupRecovery(
           interruptedIntegrationTrainIds.push(ev.payload.train.id);
         } else if (ev.eventType === "WorkspaceVerificationRecorded") {
           interruptedWorkspaceVerificationRunIds.push(ev.payload.run.id);
+        } else if (
+          ev.eventType === "ExecutionPlanNodeUpdated" &&
+          ev.payload.node.status === "blocked"
+        ) {
+          blockedPlanNodeIds.push(ev.payload.node.nodeId);
         }
       }
     }
@@ -522,6 +535,7 @@ export async function runStartupRecovery(
     interruptedVerificationRunIds,
     interruptedIntegrationTrainIds,
     interruptedWorkspaceVerificationRunIds,
+    blockedPlanNodeIds,
     promotedMessageIds,
     abandonedAtMostOnceOutboxCount,
     expiredPermissionIds,

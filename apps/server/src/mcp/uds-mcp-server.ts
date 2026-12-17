@@ -3,18 +3,26 @@ import { existsSync } from "node:fs";
 import { chmod, lstat, mkdir, rm } from "node:fs/promises";
 import { createServer as createNetServer, type Server as NetServer, type Socket } from "node:net";
 import {
+  ALL_ROUTING_SLOTS,
   CHAT_SCOPE,
+  type DecisionOption,
+  type DecisionRiskLevel,
   type EngineId,
+  type ExecutionPlanNodeInput,
+  type ExecutionPlanTemplate,
   type InboxNotificationPointer,
   inferModelFamily,
   isAvailabilityErrorKind,
   type McpUdsRequest,
   type McpUdsResponse,
   type ModelFamily,
+  type PlanNodeStage,
+  type ProofMode,
   type ResolvedDaemonSocketPath,
   type RetryLineageInfo,
   type ReviewFinding,
   type ReviewVerdictKind,
+  type RoutingSlot,
   resolveWorkerRoute,
   type SharedContextDocName,
   type SharedContextEntryDocName,
@@ -143,6 +151,227 @@ function optionalString(args: Record<string, unknown>, key: string): string | un
     throw new Error(`Invalid argument "${key}": expected string`);
   }
   return val;
+}
+
+function optionalStringArray(args: Record<string, unknown>, key: string): string[] | undefined {
+  const val = args[key];
+  if (val === undefined || val === null) {
+    return undefined;
+  }
+  if (
+    !Array.isArray(val) ||
+    !val.every((item) => typeof item === "string" && item.trim().length > 0)
+  ) {
+    throw new OrchestratorError(
+      "INVALID_STATE",
+      `Invalid argument "${key}": expected array of non-empty strings`,
+    );
+  }
+  return val;
+}
+
+function requireStringArray(args: Record<string, unknown>, key: string): string[] {
+  const val = args[key];
+  if (!Array.isArray(val) || val.length === 0) {
+    throw new OrchestratorError(
+      "INVALID_STATE",
+      `Invalid argument "${key}": expected non-empty array of strings`,
+    );
+  }
+  if (!val.every((item) => typeof item === "string" && item.trim().length > 0)) {
+    throw new OrchestratorError(
+      "INVALID_STATE",
+      `Invalid argument "${key}": every element must be a non-empty string`,
+    );
+  }
+  return val;
+}
+
+const VALID_PLAN_NODE_STAGES = new Set<PlanNodeStage>(["contract", "implement", "audit"]);
+const VALID_PLAN_TEMPLATES = new Set<ExecutionPlanTemplate>([
+  "custom",
+  "parallel_implement",
+  "contract_separated",
+]);
+const VALID_PROOF_MODES = new Set<ProofMode>(["standard", "red_green"]);
+const VALID_DECISION_RISK_LEVELS = new Set<DecisionRiskLevel>(["low", "medium", "high"]);
+const VALID_ROUTING_SLOT_SET = new Set<string>(ALL_ROUTING_SLOTS);
+
+function parsePlanNodesJson(raw: string, fieldName: string): ExecutionPlanNodeInput[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new OrchestratorError(
+      "INVALID_STATE",
+      `Invalid "${fieldName}": must be valid JSON (${err instanceof Error ? err.message : String(err)})`,
+    );
+  }
+  if (!Array.isArray(parsed)) {
+    throw new OrchestratorError("INVALID_STATE", `Invalid "${fieldName}": expected JSON array`);
+  }
+  return parsed.map((entry, idx) => {
+    if (!isPlainRecord(entry)) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Invalid "${fieldName}[${idx}]": expected object`,
+      );
+    }
+    const nodeId = typeof entry.nodeId === "string" ? entry.nodeId.trim() : "";
+    const title = typeof entry.title === "string" ? entry.title.trim() : "";
+    const prompt = typeof entry.prompt === "string" ? entry.prompt.trim() : "";
+    const stage = entry.stage;
+    if (!nodeId) {
+      throw new OrchestratorError("INVALID_STATE", `Invalid "${fieldName}[${idx}].nodeId"`);
+    }
+    if (typeof stage !== "string" || !VALID_PLAN_NODE_STAGES.has(stage as PlanNodeStage)) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Invalid "${fieldName}[${idx}].stage": expected contract | implement | audit`,
+      );
+    }
+    if (!title || !prompt) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Invalid "${fieldName}[${idx}]": title and prompt are required`,
+      );
+    }
+    if (
+      entry.repoId !== undefined &&
+      entry.repoId !== null &&
+      (typeof entry.repoId !== "string" || entry.repoId.trim().length === 0)
+    ) {
+      throw new OrchestratorError("INVALID_STATE", `Invalid "${fieldName}[${idx}].repoId"`);
+    }
+    if (
+      entry.dependsOn !== undefined &&
+      (!Array.isArray(entry.dependsOn) ||
+        !entry.dependsOn.every((dep) => typeof dep === "string" && dep.trim().length > 0))
+    ) {
+      throw new OrchestratorError("INVALID_STATE", `Invalid "${fieldName}[${idx}].dependsOn"`);
+    }
+    if (
+      entry.scopeHints !== undefined &&
+      (!Array.isArray(entry.scopeHints) ||
+        !entry.scopeHints.every((hint) => typeof hint === "string"))
+    ) {
+      throw new OrchestratorError("INVALID_STATE", `Invalid "${fieldName}[${idx}].scopeHints"`);
+    }
+    if (entry.lockUpstreamTests !== undefined && typeof entry.lockUpstreamTests !== "boolean") {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Invalid "${fieldName}[${idx}].lockUpstreamTests"`,
+      );
+    }
+    if (
+      entry.requestedSlot !== undefined &&
+      entry.requestedSlot !== null &&
+      (typeof entry.requestedSlot !== "string" || !VALID_ROUTING_SLOT_SET.has(entry.requestedSlot))
+    ) {
+      throw new OrchestratorError("INVALID_STATE", `Invalid "${fieldName}[${idx}].requestedSlot"`);
+    }
+    if (
+      entry.proofMode !== undefined &&
+      (typeof entry.proofMode !== "string" || !VALID_PROOF_MODES.has(entry.proofMode as ProofMode))
+    ) {
+      throw new OrchestratorError("INVALID_STATE", `Invalid "${fieldName}[${idx}].proofMode"`);
+    }
+    if (
+      entry.reproCommandIds !== undefined &&
+      (!Array.isArray(entry.reproCommandIds) ||
+        !entry.reproCommandIds.every((id) => typeof id === "string" && id.trim().length > 0))
+    ) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Invalid "${fieldName}[${idx}].reproCommandIds"`,
+      );
+    }
+    return {
+      nodeId,
+      stage: stage as PlanNodeStage,
+      title,
+      prompt,
+      ...(entry.repoId !== undefined ? { repoId: entry.repoId as string | null } : {}),
+      ...(entry.dependsOn !== undefined ? { dependsOn: entry.dependsOn as string[] } : {}),
+      ...(entry.scopeHints !== undefined ? { scopeHints: entry.scopeHints as string[] } : {}),
+      ...(entry.lockUpstreamTests !== undefined
+        ? { lockUpstreamTests: entry.lockUpstreamTests }
+        : {}),
+      ...(entry.requestedSlot !== undefined
+        ? { requestedSlot: entry.requestedSlot as RoutingSlot | null }
+        : {}),
+      ...(entry.proofMode !== undefined ? { proofMode: entry.proofMode as ProofMode } : {}),
+      ...(entry.reproCommandIds !== undefined
+        ? { reproCommandIds: entry.reproCommandIds as string[] }
+        : {}),
+    };
+  });
+}
+
+function parseDecisionOptionsJson(raw: string): DecisionOption[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new OrchestratorError(
+      "INVALID_STATE",
+      `Invalid "optionsJson": must be valid JSON (${err instanceof Error ? err.message : String(err)})`,
+    );
+  }
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    throw new OrchestratorError(
+      "INVALID_STATE",
+      `Invalid "optionsJson": expected non-empty JSON array`,
+    );
+  }
+  return parsed.map((entry, idx) => {
+    if (!isPlainRecord(entry)) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Invalid "optionsJson[${idx}]": expected object`,
+      );
+    }
+    const id = typeof entry.id === "string" ? entry.id.trim() : "";
+    const label = typeof entry.label === "string" ? entry.label.trim() : "";
+    const riskLevel = entry.riskLevel;
+    if (!id || !label) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Invalid "optionsJson[${idx}]": id and label are required`,
+      );
+    }
+    if (
+      typeof riskLevel !== "string" ||
+      !VALID_DECISION_RISK_LEVELS.has(riskLevel as DecisionRiskLevel)
+    ) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Invalid "optionsJson[${idx}].riskLevel": expected low | medium | high`,
+      );
+    }
+    if (entry.description !== undefined && typeof entry.description !== "string") {
+      throw new OrchestratorError("INVALID_STATE", `Invalid "optionsJson[${idx}].description"`);
+    }
+    if (entry.consequenceSummary !== undefined && typeof entry.consequenceSummary !== "string") {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Invalid "optionsJson[${idx}].consequenceSummary"`,
+      );
+    }
+    if (entry.action !== undefined && typeof entry.action !== "string") {
+      throw new OrchestratorError("INVALID_STATE", `Invalid "optionsJson[${idx}].action"`);
+    }
+    return {
+      id,
+      label,
+      riskLevel: riskLevel as DecisionRiskLevel,
+      ...(entry.description !== undefined ? { description: entry.description } : {}),
+      ...(entry.consequenceSummary !== undefined
+        ? { consequenceSummary: entry.consequenceSummary }
+        : {}),
+      ...(entry.action !== undefined ? { action: entry.action } : {}),
+    };
+  });
 }
 
 function sha256Hex(value: string): string {
@@ -730,6 +959,14 @@ export class UdsMcpServer {
         return this.handleReplaceContextSection(grant, args);
       case "review_context_proposals":
         return this.handleReviewContextProposals(grant, args);
+      case "submit_plan":
+        return this.handleSubmitPlan(grant, args);
+      case "propose_plan_patch":
+        return this.handleProposePlanPatch(grant, args);
+      case "escalate_decision":
+        return this.handleEscalateDecision(grant, args);
+      case "run_integration_train":
+        return this.handleRunIntegrationTrain(grant, args);
       case "finish":
         return this.handleWorkerFinish(grant, args);
       case "checkpoint":
@@ -2084,6 +2321,188 @@ export class UdsMcpServer {
       verdict: rawVerdict,
       independence,
       reviewerFamily,
+    };
+  }
+
+  private requireCoordinatorCaller(grant: CapabilityTokenGrant, toolName: string): void {
+    if (grant.role !== "coordinator") {
+      throw new OrchestratorError("FORBIDDEN", `Only coordinator threads may invoke "${toolName}"`);
+    }
+  }
+
+  private async handleSubmitPlan(
+    grant: CapabilityTokenGrant,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    this.requireCoordinatorCaller(grant, "submit_plan");
+    const title = requireNonEmptyString(args, "title");
+    const goal = requireNonEmptyString(args, "goal");
+    const rawTemplate = optionalString(args, "template");
+    if (
+      rawTemplate !== undefined &&
+      !VALID_PLAN_TEMPLATES.has(rawTemplate as ExecutionPlanTemplate)
+    ) {
+      throw new OrchestratorError("INVALID_STATE", `Invalid argument "template": ${rawTemplate}`);
+    }
+    const rawPlanVersion = args.planVersion;
+    if (rawPlanVersion !== undefined && rawPlanVersion !== 1 && rawPlanVersion !== 2) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Invalid argument "planVersion": expected 1 or 2`,
+      );
+    }
+    const nodes = parsePlanNodesJson(requireNonEmptyString(args, "nodesJson"), "nodesJson");
+    const allowedRepoIds = optionalStringArray(args, "allowedRepoIds");
+
+    const planId = this.nextId();
+    const decisionId = this.nextId();
+
+    const result = await this.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "SubmitExecutionPlan",
+        projectId: grant.projectId,
+        planId,
+        coordinatorThreadId: grant.threadId,
+        title,
+        goal,
+        ...(rawTemplate !== undefined ? { template: rawTemplate as ExecutionPlanTemplate } : {}),
+        ...(rawPlanVersion !== undefined ? { planVersion: rawPlanVersion } : {}),
+        nodes,
+        ...(allowedRepoIds !== undefined ? { allowedRepoIds } : {}),
+        decisionId,
+        trustLevel: grant.trustLevel,
+      },
+    });
+
+    const plan = result.state.executionPlans[planId];
+    return {
+      ok: true,
+      planId,
+      decisionId,
+      status: plan?.status ?? "awaiting_approval",
+      revision: plan?.revision ?? 0,
+      nodeCount: nodes.length,
+    };
+  }
+
+  private async handleProposePlanPatch(
+    grant: CapabilityTokenGrant,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    this.requireCoordinatorCaller(grant, "propose_plan_patch");
+    const planId = requireNonEmptyString(args, "planId");
+    const expectedRevision = args.expectedRevision;
+    if (
+      typeof expectedRevision !== "number" ||
+      !Number.isInteger(expectedRevision) ||
+      expectedRevision < 0
+    ) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Invalid argument "expectedRevision": expected non-negative integer`,
+      );
+    }
+    const reason = requireNonEmptyString(args, "reason");
+    const addNodesJson = optionalString(args, "addNodesJson");
+    const addNodes =
+      addNodesJson !== undefined ? parsePlanNodesJson(addNodesJson, "addNodesJson") : undefined;
+    const cancelNodeIds = optionalStringArray(args, "cancelNodeIds");
+    const decisionId = this.nextId();
+
+    const result = await this.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "ProposePlanPatch",
+        projectId: grant.projectId,
+        planId,
+        coordinatorThreadId: grant.threadId,
+        expectedRevision,
+        reason,
+        ...(addNodes !== undefined ? { addNodes } : {}),
+        ...(cancelNodeIds !== undefined ? { cancelNodeIds } : {}),
+        decisionId,
+        trustLevel: grant.trustLevel,
+      },
+    });
+
+    const plan = result.state.executionPlans[planId];
+    return {
+      ok: true,
+      planId,
+      decisionId,
+      revision: plan?.revision ?? expectedRevision,
+      status: plan?.status ?? "running",
+    };
+  }
+
+  private async handleEscalateDecision(
+    grant: CapabilityTokenGrant,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    this.requireCoordinatorCaller(grant, "escalate_decision");
+    const question = requireNonEmptyString(args, "question");
+    const options = parseDecisionOptionsJson(requireNonEmptyString(args, "optionsJson"));
+    const recommendedOptionId = optionalString(args, "recommendedOptionId");
+    const blockedThreadIds = requireStringArray(args, "blockedThreadIds");
+    const blockedNodeIds = optionalStringArray(args, "blockedNodeIds");
+    const decisionId = this.nextId();
+
+    const result = await this.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "EscalateDecision",
+        projectId: grant.projectId,
+        decisionId,
+        coordinatorThreadId: grant.threadId,
+        question,
+        options,
+        ...(recommendedOptionId !== undefined ? { recommendedOptionId } : {}),
+        blockedThreadIds,
+        ...(blockedNodeIds !== undefined ? { blockedNodeIds } : {}),
+        trustLevel: grant.trustLevel,
+      },
+    });
+
+    const decision = result.state.decisions[decisionId];
+    return {
+      ok: true,
+      decisionId,
+      blockedThreadIds: decision?.blockingScope.blockedThreadIds ?? blockedThreadIds,
+      continuingCount: decision?.blockingScope.continuingCount ?? 0,
+    };
+  }
+
+  private async handleRunIntegrationTrain(
+    grant: CapabilityTokenGrant,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    this.requireCoordinatorCaller(grant, "run_integration_train");
+    const repoId = optionalString(args, "repoId");
+    const threadIds = requireStringArray(args, "threadIds");
+    const planId = optionalString(args, "planId");
+    const targetNodeId = optionalString(args, "targetNodeId");
+    const trainId = this.nextId();
+
+    const result = await this.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "RunIntegrationTrain",
+        projectId: grant.projectId,
+        ...(repoId !== undefined ? { repoId } : {}),
+        threadIds,
+        ...(planId !== undefined ? { planId } : {}),
+        ...(targetNodeId !== undefined ? { targetNodeId } : {}),
+        trainId,
+      },
+    });
+
+    const train = result.state.integrationTrains[trainId];
+    return {
+      ok: true,
+      trainId,
+      status: train?.status ?? "queued",
+      threadIds,
     };
   }
 }
