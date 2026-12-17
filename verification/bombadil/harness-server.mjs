@@ -1434,6 +1434,184 @@ function createInitialState(origin) {
       [seedArena.id]: seedArena,
     },
     engineCircuits,
+    engineUsage: {
+      updatedAt: now,
+      refreshingEngines: [],
+      engines: {
+        claude: {
+          engine: "claude",
+          quotaSource: "acp_quota",
+          planLabel: null,
+          pools: [
+            {
+              poolId: "plan",
+              label: "Plan usage",
+              description: null,
+              state: "available",
+              modelHint: null,
+              meters: [
+                {
+                  meterId: "five_hour",
+                  label: "5-hour limit",
+                  usedPercent: 18,
+                  used: null,
+                  limit: null,
+                  remaining: null,
+                  unit: null,
+                  window: "PT5H",
+                  resetsAt: now + 3 * 60 * 60 * 1_000,
+                  status: "ok",
+                },
+                {
+                  meterId: "seven_day",
+                  label: "Weekly limit",
+                  usedPercent: 39,
+                  used: null,
+                  limit: null,
+                  remaining: null,
+                  unit: null,
+                  window: "P7D",
+                  resetsAt: now + 3 * 24 * 60 * 60 * 1_000,
+                  status: "ok",
+                },
+              ],
+            },
+            {
+              poolId: "seven_day_fable",
+              label: "Fable weekly",
+              description: null,
+              state: "available",
+              modelHint: "fable",
+              meters: [
+                {
+                  meterId: "seven_day",
+                  label: "Weekly limit",
+                  usedPercent: 8,
+                  used: null,
+                  limit: null,
+                  remaining: null,
+                  unit: null,
+                  window: "P7D",
+                  resetsAt: now + 3 * 24 * 60 * 60 * 1_000,
+                  status: "ok",
+                },
+              ],
+            },
+          ],
+          quotaFetchedAt: now,
+          quotaError: null,
+          consumption: {
+            turnsLast5h: 4,
+            turnsLast24h: 12,
+            turnsLast7d: 28,
+            totalTokensLast24h: 84_000,
+            totalTokensLast7d: 210_000,
+            byModel: [
+              {
+                model: "claude-opus-5",
+                turnsLast5h: 4,
+                turnsLast24h: 12,
+                turnsLast7d: 28,
+                totalTokensLast24h: 84_000,
+                totalTokensLast7d: 210_000,
+              },
+            ],
+          },
+        },
+        codex: {
+          engine: "codex",
+          quotaSource: "acp_quota",
+          planLabel: null,
+          pools: [
+            {
+              poolId: "codex",
+              label: null,
+              description: null,
+              state: "available",
+              modelHint: null,
+              meters: [
+                {
+                  meterId: "primary",
+                  label: null,
+                  usedPercent: 61,
+                  used: null,
+                  limit: null,
+                  remaining: null,
+                  unit: null,
+                  window: "P7D",
+                  resetsAt: now + 4 * 24 * 60 * 60 * 1_000,
+                  status: "ok",
+                },
+              ],
+            },
+          ],
+          quotaFetchedAt: now,
+          quotaError: null,
+          consumption: {
+            turnsLast5h: 2,
+            turnsLast24h: 6,
+            turnsLast7d: 14,
+            totalTokensLast24h: null,
+            totalTokensLast7d: null,
+            byModel: [],
+          },
+        },
+        antigravity: {
+          engine: "antigravity",
+          quotaSource: "tier_only",
+          planLabel: "Google AI Ultra",
+          pools: [],
+          quotaFetchedAt: now,
+          quotaError: null,
+          consumption: {
+            turnsLast5h: 1,
+            turnsLast24h: 5,
+            turnsLast7d: 9,
+            totalTokensLast24h: null,
+            totalTokensLast7d: null,
+            byModel: [],
+          },
+        },
+        grok: {
+          engine: "grok",
+          quotaSource: "cli_usage",
+          planLabel: "Ultra",
+          pools: [
+            {
+              poolId: "plan",
+              label: "Ultra plan",
+              description: null,
+              state: "available",
+              modelHint: null,
+              meters: [
+                {
+                  meterId: "monthly",
+                  label: "Monthly limit",
+                  usedPercent: 1,
+                  used: null,
+                  limit: null,
+                  remaining: null,
+                  unit: null,
+                  window: "P1M",
+                  resetsAt: now + 15 * 24 * 60 * 60 * 1_000,
+                  status: "ok",
+                },
+              ],
+            },
+          ],
+          quotaFetchedAt: now,
+          quotaError: null,
+          consumption: {
+            turnsLast5h: 0,
+            turnsLast24h: 2,
+            turnsLast7d: 5,
+            totalTokensLast24h: null,
+            totalTokensLast7d: null,
+            byModel: [],
+          },
+        },
+      },
+    },
     failoverSuggestions: {
       [seedFailover.id]: seedFailover,
     },
@@ -2022,6 +2200,7 @@ export async function startHarnessServer(options = {}) {
         sharedContext: state.sharedContextByProject.get(targetProjectId),
         arenas: scoped(state.arenas, inProject),
         engineCircuits: state.engineCircuits,
+        engineUsage: state.engineUsage,
         failoverSuggestions: scoped(state.failoverSuggestions, inProject),
         inboxPendingCount:
           targetProjectId === DEFAULT_FIXTURE.projectId ? state.inboxPendingCount : 0,
@@ -5449,6 +5628,14 @@ export async function startHarnessServer(options = {}) {
           if (item?.kind === "message" && canReadMessage(ws, item)) {
             safeSend(ws, { t: "body", mid: item.id, text: item.text });
           }
+          return;
+        }
+        if (frame.t === "requestEngineUsage") {
+          safeSend(ws, {
+            t: "engineUsage",
+            requestId: typeof frame.requestId === "string" ? frame.requestId : "usage",
+            usage: state.engineUsage,
+          });
           return;
         }
         if (frame.t === "requestDiff") {

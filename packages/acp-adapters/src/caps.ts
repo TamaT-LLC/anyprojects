@@ -91,6 +91,7 @@ export function deriveEngineCaps(engine: EngineId, initResultRaw: unknown): Engi
   const cancelSemantics: CancelSemantics = topMeta["cancelRewind"] === true ? "rewind" : "keep";
 
   const modelSwitch: ModelSwitchMode = engine === "grok" ? "spawn-arg" : "runtime";
+  const supportsQuotaStatus = hasKey(agentCaps, "quota");
 
   return {
     engine,
@@ -111,5 +112,6 @@ export function deriveEngineCaps(engine: EngineId, initResultRaw: unknown): Engi
     promptQueueing,
     cancelSemantics,
     modelSwitch,
+    ...(supportsQuotaStatus ? { supportsQuotaStatus: true } : {}),
   };
 }

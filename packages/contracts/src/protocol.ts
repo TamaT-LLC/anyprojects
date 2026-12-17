@@ -52,6 +52,7 @@ import type {
   TailscaleStatus,
 } from "./remote.js";
 import type { SubscriptionRecord } from "./subscriptions.js";
+import type { EngineUsageSnapshot } from "./usage.js";
 
 export type ProjectionOp =
   | { readonly op: "message.started"; readonly item: MessageItem }
@@ -205,6 +206,7 @@ export interface WorkspaceProjectionSnapshot {
   readonly safeMode?: SafeModeState;
   readonly arenas?: Readonly<Record<string, ArenaGroup>>;
   readonly engineCircuits?: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
+  readonly engineUsage?: EngineUsageSnapshot;
   readonly failoverSuggestions?: Readonly<Record<string, FailoverSuggestion>>;
   /** Phase 5: subscriptions of `projectId`, keyed by subscription id. */
   readonly subscriptions?: Readonly<Record<string, SubscriptionRecord>>;
@@ -269,6 +271,7 @@ export type ServerFrame =
     }
   | { readonly t: "modelCatalog"; readonly requestId: string; readonly catalog: ModelCatalog }
   | { readonly t: "commandCatalog"; readonly requestId: string; readonly catalog: CommandCatalog }
+  | { readonly t: "engineUsage"; readonly requestId: string; readonly usage: EngineUsageSnapshot }
   | {
       readonly t: "arenaPreview";
       readonly requestId: string;
@@ -400,6 +403,13 @@ export type ClientFrame =
       readonly engine: EngineId;
       readonly requestId: string;
       readonly threadId?: string;
+    }
+  | {
+      readonly t: "requestEngineUsage";
+      readonly requestId: string;
+      readonly refresh?: boolean;
+      readonly force?: boolean;
+      readonly engine?: EngineId;
     }
   | {
       readonly t: "requestArenaPreview";

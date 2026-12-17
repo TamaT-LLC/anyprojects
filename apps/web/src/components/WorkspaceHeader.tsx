@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   BookOpen,
   FolderInput,
+  Gauge,
   GitPullRequest,
   Inbox,
   ListChecks,
@@ -12,6 +13,7 @@ import {
   Target,
 } from "lucide";
 import { batch, createSignal, For, onCleanup, Show } from "solid-js";
+import type { EngineUsageFooterSummary } from "../engine-usage.js";
 import { chatMoveBlockedReason } from "./chat-move.js";
 import { Icon } from "./Icon.js";
 import type { RightPaneTab } from "./RightInspector.js";
@@ -128,6 +130,8 @@ export function WorkspaceHeader(props: {
   conflicts: boolean;
   onOpenPanel: (tab: RightPaneTab) => void;
   onSelectThread: (id: string) => void;
+  usageSummary?: EngineUsageFooterSummary;
+  onOpenUsage?: (anchor: HTMLElement) => void;
 }) {
   const worker = () => props.thread?.role === "worker" && !props.arenaTitle;
   const chat = () => props.thread?.role === "chat" && !props.arenaTitle;
@@ -150,6 +154,31 @@ export function WorkspaceHeader(props: {
       >
         <Icon name={PanelLeft} size={17} />
       </button>
+      <Show when={!props.panels.left() && props.onOpenUsage}>
+        {(openUsage) => (
+          <button
+            type="button"
+            class="ap-icon ap-header-usage-btn"
+            aria-label={
+              props.usageSummary?.alertHeadline
+                ? `Engine usage (${props.usageSummary.alertHeadline})`
+                : "Engine usage"
+            }
+            aria-haspopup="dialog"
+            title={props.usageSummary?.alertHeadline ?? "Engine usage"}
+            onClick={(ev) => openUsage()(ev.currentTarget)}
+          >
+            <Icon name={Gauge} size={16} />
+            <Show when={props.usageSummary?.hasAttention}>
+              <span
+                class="ap-header-usage-dot"
+                data-tone={props.usageSummary?.alertTone ?? "warning"}
+                aria-hidden="true"
+              />
+            </Show>
+          </button>
+        )}
+      </Show>
       <Show when={(worker() || chat()) && props.coordinator}>
         {(coord) => (
           <button

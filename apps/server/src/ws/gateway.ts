@@ -25,6 +25,7 @@ import {
   type Decision,
   type DeliveryTransport,
   type EngineId,
+  type EngineUsageSnapshot,
   type ExecutionPlan,
   type IntegrationTrain,
   type IssuedDeviceToken,
@@ -852,6 +853,13 @@ export interface WsGatewayOptions {
     projectId: string,
     threadId?: string,
   ) => Promise<CommandCatalog>;
+  readonly getEngineUsageSnapshot?: () => EngineUsageSnapshot;
+  readonly refreshEngineUsage?: (options: {
+    readonly refresh: boolean;
+    readonly force?: boolean;
+    readonly engine?: EngineId;
+    readonly allowSubprocessProbe: boolean;
+  }) => Promise<EngineUsageSnapshot>;
   readonly epoch: string;
   readonly mainDb: MainDb;
   readonly commandQueue: CommandQueue;
@@ -967,6 +975,21 @@ function isClientFrame(value: unknown): value is ClientFrame {
       obj.requestId.length > 0 &&
       obj.requestId.length <= 128 &&
       (threadId === undefined || (typeof threadId === "string" && threadId.length <= 256))
+    );
+  }
+  if (obj.t === "requestEngineUsage") {
+    const { refresh, force, engine } = value as {
+      refresh?: unknown;
+      force?: unknown;
+      engine?: unknown;
+    };
+    return (
+      typeof obj.requestId === "string" &&
+      obj.requestId.length > 0 &&
+      obj.requestId.length <= 128 &&
+      (refresh === undefined || typeof refresh === "boolean") &&
+      (force === undefined || typeof force === "boolean") &&
+      (engine === undefined || VALID_ENGINE_IDS.has(engine))
     );
   }
   if (obj.t === "requestDiff") {
@@ -1105,6 +1128,8 @@ export class WsGateway {
 
   private readonly getModelCatalog: WsGatewayOptions["getModelCatalog"];
   private readonly getCommandCatalog: WsGatewayOptions["getCommandCatalog"];
+  private readonly getEngineUsageSnapshot: WsGatewayOptions["getEngineUsageSnapshot"];
+  private readonly refreshEngineUsage: WsGatewayOptions["refreshEngineUsage"];
   private readonly localProjectsPath: string | undefined;
   private readonly localChatsPath: string | undefined;
   private readonly clients = new Map<WebSocket, ClientSubscriptionState>();
@@ -1127,6 +1152,8 @@ export class WsGateway {
   constructor(options: WsGatewayOptions) {
     this.getModelCatalog = options.getModelCatalog;
     this.getCommandCatalog = options.getCommandCatalog;
+    this.getEngineUsageSnapshot = options.getEngineUsageSnapshot;
+    this.refreshEngineUsage = options.refreshEngineUsage;
     this.epoch = options.epoch;
     this.mainDb = options.mainDb;
     if (options.mainDb.dbPath && options.mainDb.dbPath !== ":memory:") {
@@ -2478,6 +2505,9 @@ export class WsGateway {
       case "requestCommandCatalog":
         void this.handleCommandCatalog(client, parsed);
         break;
+      case "requestEngineUsage":
+        void this.handleEngineUsage(client, parsed);
+        break;
       case "subscribe":
         this.handleSubscribe(client, parsed);
         break;
@@ -2534,6 +2564,28 @@ export class WsGateway {
     if (this.clients.has(client.ws) && inScope()) {
       this.sendFrame(client.ws, { t: "modelCatalog", requestId: frame.requestId, catalog });
     }
+  }
+
+  private async handleEngineUsage(
+    client: ClientSubscriptionState,
+    frame: Extract<ClientFrame, { t: "requestEngineUsage" }>,
+  ): Promise<void> {
+    if (!client.subscribed) return;
+    const allowSubprocessProbe =
+      client.authContext.mode === "local" || client.authContext.scope === "full";
+    const usage =
+      frame.refresh === true && this.refreshEngineUsage
+        ? await this.refreshEngineUsage({
+            refresh: true,
+            ...(frame.force !== undefined ? { force: frame.force } : {}),
+            ...(frame.engine ? { engine: frame.engine } : {}),
+            allowSubprocessProbe,
+          }).catch(() => this.getEngineUsageSnapshot?.())
+        : this.getEngineUsageSnapshot?.();
+    if (!usage || !this.clients.has(client.ws)) {
+      return;
+    }
+    this.sendFrame(client.ws, { t: "engineUsage", requestId: frame.requestId, usage });
   }
 
   private async handleCommandCatalog(
@@ -3586,6 +3638,7 @@ export class WsGateway {
         ? { companionStatus: extras.companionStatus }
         : {}),
       ...(extras.daemonStatus !== undefined ? { daemonStatus: extras.daemonStatus } : {}),
+      ...(this.getEngineUsageSnapshot ? { engineUsage: this.getEngineUsageSnapshot() } : {}),
       ...(extras.liveManifestSha256ByThread !== undefined
         ? { liveManifestSha256ByThread: extras.liveManifestSha256ByThread }
         : {}),

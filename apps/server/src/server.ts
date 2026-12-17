@@ -68,6 +68,7 @@ import { createCommandCatalog, withSessionCommands } from "./runtime/command-cat
 import { CommandQueue } from "./runtime/command-queue.js";
 import { ControlSocketServer, DesktopNotificationHub } from "./runtime/control-socket.js";
 import { DaemonLifecycle } from "./runtime/daemon-lifecycle.js";
+import { EngineUsageService } from "./runtime/engine-usage-service.js";
 import { InboxScheduler } from "./runtime/inbox-scheduler.js";
 import type { ChildProcessSpawner } from "./runtime/managed-child.js";
 import { createModelCatalog, withSessionModels } from "./runtime/model-catalog.js";
@@ -567,7 +568,28 @@ export async function startAnyProjectsServer(
         const catalog = createModelCatalog();
         const commandCatalog = createCommandCatalog();
         const localWsToken = await loadOrCreateLocalWsToken(dataDir);
+        let wsGatewayRef: WsGateway | null = null;
+        let sessionManagerRef: SessionManager | null = null;
+        const engineUsageService = new EngineUsageService({
+          mainDb,
+          requestLiveQuota: (engine) =>
+            sessionManagerRef?.requestLiveQuotaForEngine(engine) ?? Promise.resolve(null),
+          onUpdated: (usage) => {
+            wsGatewayRef?.broadcastSystemEvent({
+              type: "EngineUsageUpdated",
+              usage,
+              at: Date.now(),
+            });
+          },
+        });
         const wsGateway = new WsGateway({
+          getEngineUsageSnapshot: () => engineUsageService.getSnapshot(),
+          refreshEngineUsage: ({ force, engine, allowSubprocessProbe }) =>
+            engineUsageService.refresh({
+              force: force === true,
+              ...(engine ? { engine } : {}),
+              allowSubprocessProbe,
+            }),
           getModelCatalog: async (engine, threadId) => {
             const base = await catalog(engine);
             const live = threadId ? sessionManager.getSessionModelOptions(threadId) : undefined;
@@ -625,6 +647,7 @@ export async function startAnyProjectsServer(
         commandQueue.setInflightMessagesProvider((turnId) =>
           wsGateway.getInflightMessagesForTurn(turnId),
         );
+        wsGatewayRef = wsGateway;
 
         const inboxScheduler = new InboxScheduler({
           mainDb,
@@ -843,6 +866,7 @@ export async function startAnyProjectsServer(
           dataDir,
           spawnStagger,
           inboxScheduler,
+          engineUsageService,
           canAcceptNewTurns: () => daemonLifecycle.canAcceptNewTurns(),
           ...(udsMcpServer !== null ? { udsMcpServer } : {}),
           ...(options.worktreesRoot !== undefined ? { worktreesRoot: options.worktreesRoot } : {}),
@@ -893,6 +917,7 @@ export async function startAnyProjectsServer(
             ? { osSandboxAvailableOverride: options.osSandboxAvailableOverride }
             : {}),
         });
+        sessionManagerRef = sessionManager;
 
         inboxScheduler.setWaitForTurnSettled((threadId, timeoutMs) =>
           sessionManager.waitForTurnSettled(threadId, timeoutMs),

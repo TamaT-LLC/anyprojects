@@ -34,6 +34,7 @@ import {
   type PullRequestDraftState,
   shouldClearPrDraftOnAck,
 } from "./components/diff-draft.js";
+import { EngineUsagePopover } from "./components/EngineUsagePopover.js";
 import type { ResolveDecisionFormInput } from "./components/InspectorInboxPanel.js";
 import { LazyPanelBoundary } from "./components/LazyBoundary.js";
 import {
@@ -76,6 +77,7 @@ import type { CreateSubscriptionInput } from "./components/subscription-meta.js"
 import { Tour } from "./components/Tour.js";
 import type { TaskBoardViewMode } from "./components/task-meta.js";
 import { createWorkspacePanels, WorkspaceHeader } from "./components/WorkspaceHeader.js";
+import { buildEngineUsageFooterSummary } from "./engine-usage.js";
 import {
   createMediaSessionManager,
   isIosWkWebView,
@@ -389,6 +391,24 @@ export function App() {
   const [startWithRepository, setStartWithRepository] = createSignal(false);
   const [tourOpen, setTourOpen] = createSignal(false);
   const openTour = () => setTourOpen(true);
+  const [usagePopoverAnchor, setUsagePopoverAnchor] = createSignal<HTMLElement | null>(null);
+  const usageFooterSummary = createMemo(() =>
+    buildEngineUsageFooterSummary(
+      store.state.engineUsage,
+      store.state.engineCircuits,
+      store.circuitNowMs(),
+    ),
+  );
+  const openUsagePopover = (anchor: HTMLElement) => {
+    setUsagePopoverAnchor(anchor);
+    if (isConnected()) {
+      wsClient?.requestEngineUsage({ refresh: !isRemoteSupervisor(), force: false });
+    }
+  };
+  const handleRefreshEngineUsage = (engine?: EngineId) => {
+    if (!isConnected() || isRemoteSupervisor()) return;
+    wsClient?.requestEngineUsage({ refresh: true, force: true, ...(engine ? { engine } : {}) });
+  };
   const [openNewProjectTick, setOpenNewProjectTick] = createSignal(0);
   const [projectCreateReset, setProjectCreateReset] = createSignal<ProjectCreateResetSignal | null>(
     null,
@@ -2660,6 +2680,10 @@ export function App() {
           </Show>
           <LeftSidebar
             onOpenTour={openTour}
+            onOpenUsage={openUsagePopover}
+            engineUsage={store.state.engineUsage}
+            engineCircuits={store.state.engineCircuits}
+            usageNowMs={store.circuitNowMs()}
             modelHistory={modelHistory}
             onNewChat={handleNewChat}
             onMoveChat={requestMove}
@@ -2724,6 +2748,8 @@ export function App() {
           >
             <WorkspaceHeader
               panels={panels}
+              usageSummary={usageFooterSummary()}
+              onOpenUsage={openUsagePopover}
               projectGoal={projectContext().docs.goal?.sections[0]}
               onOpenGoal={() => {
                 setSelectedContextDoc("goal");
@@ -2768,6 +2794,8 @@ export function App() {
                   switchingModel={isSwitchingModel()}
                   activity={activity()}
                   onOpenPanel={openPanel}
+                  onOpenUsage={openUsagePopover}
+                  engineUsage={store.state.engineUsage}
                   onSelectArena={handleSelectArena}
                   onOpenDiff={openThreadDiff}
                   startingComparison={startingComparison()}
@@ -2892,6 +2920,7 @@ export function App() {
           <RightInspector
             visible={panels.right()}
             onClose={panels.close}
+            onOpenUsage={openUsagePopover}
             activity={activity()}
             onSelectArena={handleSelectArena}
             onAcceptFailover={handleAcceptFailover}
@@ -3071,6 +3100,21 @@ export function App() {
               onUpdatePushSettings={handleMobileUpdatePushSettings}
             />
           </LazyPanelBoundary>
+        </Show>
+
+        <Show when={usagePopoverAnchor()}>
+          {(anchor) => (
+            <EngineUsagePopover
+              anchor={anchor()}
+              usage={store.state.engineUsage}
+              engineCircuits={store.state.engineCircuits}
+              nowMs={store.circuitNowMs()}
+              isConnected={isConnected()}
+              canRefresh={!isRemoteSupervisor()}
+              onRefresh={handleRefreshEngineUsage}
+              onClose={() => setUsagePopoverAnchor(null)}
+            />
+          )}
         </Show>
 
         <Show when={pendingAuthGate()}>

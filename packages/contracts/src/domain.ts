@@ -620,6 +620,8 @@ export interface ArenaGroup {
 
 export type CircuitBreakerState = "closed" | "open" | "half_open";
 
+export type EngineLimitKind = "quota" | "rate_limit" | "overloaded";
+
 export interface EngineCircuitStatus {
   readonly engine: EngineId;
   readonly state: CircuitBreakerState;
@@ -627,6 +629,10 @@ export interface EngineCircuitStatus {
   readonly openedAt: number | null;
   readonly cooldownUntil: number | null;
   readonly lastError: string | null;
+  /** Distinguishes account quota exhaustion from burst rate limits or provider capacity overload. */
+  readonly limitKind?: EngineLimitKind | null;
+  /** Provider-reported reset timestamp (epoch ms), distinct from fixed local `cooldownUntil`. */
+  readonly providerResetsAt?: number | null;
 }
 
 export type FailoverSuggestionStatus = "pending" | "accepted" | "dismissed";

@@ -1,7 +1,9 @@
 import {
   type ArenaGroup,
   CHAT_SCOPE,
+  type EngineCircuitStatus,
   type EngineId,
+  type EngineUsageSnapshot,
   type LibraryItem,
   type Project,
   type ProjectRepository,
@@ -20,6 +22,7 @@ import {
   Ellipsis,
   Folder,
   FolderOpen,
+  Gauge,
   GitCompare,
   Monitor,
   PanelLeft,
@@ -31,6 +34,7 @@ import {
   TriangleAlert,
 } from "lucide";
 import { createEffect, createMemo, createSelector, createSignal, For, lazy, Show } from "solid-js";
+import { buildEngineUsageFooterSummary } from "../engine-usage.js";
 import type { ModelHistory } from "../model-options.js";
 import { THREAD_LABEL } from "../project-activity.js";
 import type { ConnectionModeLabel } from "../remote-auth.js";
@@ -559,6 +563,10 @@ export interface LeftSidebarProps {
   readonly canEdit: boolean;
   readonly onClose: () => void;
   readonly onOpenPanel: (tab: RightPaneTab) => void;
+  readonly onOpenUsage?: (anchor: HTMLElement) => void;
+  readonly engineUsage?: EngineUsageSnapshot | null;
+  readonly engineCircuits?: Readonly<Partial<Record<EngineId, EngineCircuitStatus>>>;
+  readonly usageNowMs?: number;
   readonly unsavedSettings: boolean;
   readonly pendingPermissionCountByThread: Readonly<Record<string, number>>;
   readonly conflictsByThread: Readonly<Record<string, readonly ThreadConflictInfo[]>>;
@@ -1312,6 +1320,9 @@ export function LeftSidebar(props: LeftSidebarProps) {
                           <ModelPicker
                             scope={projectId}
                             history={props.modelHistory}
+                            engineUsage={props.engineUsage}
+                            engineCircuits={props.engineCircuits}
+                            usageNowMs={props.usageNowMs}
                             value={{
                               engine: threadDraft().engine,
                               model: threadDraft().model || null,
@@ -1628,6 +1639,55 @@ export function LeftSidebar(props: LeftSidebarProps) {
             </div>
           </Show>
           <TourButton sidebar onOpen={props.onOpenTour} />
+          <Show when={props.onOpenUsage}>
+            {(openUsage) => {
+              const summary = createMemo(() =>
+                buildEngineUsageFooterSummary(
+                  props.engineUsage ?? null,
+                  props.engineCircuits ?? {},
+                  props.usageNowMs ?? Date.now(),
+                ),
+              );
+              return (
+                <button
+                  type="button"
+                  class="ap-nav-row ap-usage-trigger"
+                  aria-label={
+                    summary().alertHeadline
+                      ? `Engine usage (${summary().alertHeadline})`
+                      : "Engine usage"
+                  }
+                  aria-haspopup="dialog"
+                  data-usage-attention={summary().hasAttention ? "true" : "false"}
+                  onClick={(ev) => openUsage()(ev.currentTarget)}
+                >
+                  <Icon name={Gauge} size={16} />
+                  <span>Usage</span>
+                  <span class="ap-usage-trigger-right">
+                    <Show when={summary().alertHeadline}>
+                      {(headline) => (
+                        <span class="ap-usage-alert-text" data-tone={summary().alertTone}>
+                          {headline()}
+                        </span>
+                      )}
+                    </Show>
+                    <span class="ap-usage-dots" aria-hidden="true">
+                      <For each={summary().indicators}>
+                        {(item) => (
+                          <span
+                            class="ap-usage-dot"
+                            data-usage-dot={item.engine}
+                            data-tone={item.tone}
+                            title={item.label}
+                          />
+                        )}
+                      </For>
+                    </span>
+                  </span>
+                </button>
+              );
+            }}
+          </Show>
           <button type="button" class="ap-nav-row" onClick={() => props.onOpenPanel("settings")}>
             <Icon name={Settings2} size={16} />
             Settings &amp; status
