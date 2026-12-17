@@ -6,6 +6,9 @@ import {
   type ExecutionPlanFourPointSummary,
   type ExecutionPlanNode,
   type IntegrationTrain,
+  MAX_E2EE_MEDIA_CHUNK_BYTES,
+  type MediaErrorCode,
+  type MediaTicketTarget,
   type MobilePairingTicketQrPayload,
   parseMobilePairingDeepLink,
   parseMobilePairingQrPayload,
@@ -15,6 +18,14 @@ import {
   type WorkspaceVerificationRun,
 } from "@anyprojects/contracts";
 import { App as WebApp } from "@anyprojects/web/App.js";
+import {
+  createMediaSessionManager,
+  disposeAllRegisteredMediaSessions,
+  type MediaChunkResult,
+  type MediaOpenedResult,
+  type MediaSessionManager,
+  type MediaTicketResult,
+} from "@anyprojects/web/media-session.js";
 import type {
   MobileHapticKind,
   MobileHostSettingsPatch,
@@ -24,6 +35,7 @@ import type {
   MobileScannedPairingQr,
 } from "@anyprojects/web/mobile-bridge.js";
 import { render } from "solid-js/web";
+import { ulid } from "ulid";
 import {
   createE2eeSocketFactory,
   type E2eeSessionTarget,
@@ -63,6 +75,10 @@ export interface MobileShellRuntimeOptions {
   readonly installWebSocketShim?: boolean;
   readonly now?: () => number;
   readonly biometricGraceMs?: number;
+  readonly mediaSession?: MediaSessionManager;
+  readonly verifyMediaSha256?: (bytes: Uint8Array, expectedHex: string) => Promise<boolean>;
+  readonly createMediaObjectUrl?: (blob: Blob) => string;
+  readonly revokeMediaObjectUrl?: (url: string) => void;
 }
 
 export interface MobileWorkspaceSummary {
@@ -82,6 +98,8 @@ export interface MobileShellRuntime {
   readonly routeManager: RouteManager;
   readonly pushClient: PushClient;
   readonly bridge: MobilePlatformBridge;
+  readonly preferMp4: boolean;
+  readonly mediaSession: MediaSessionManager;
   readonly getLatestWorkspaceSummary: () => MobileWorkspaceSummary | null;
   readonly prepareLaunch: () => Promise<void>;
   readonly start: () => Promise<void>;
@@ -407,6 +425,7 @@ export async function createMobileShellRuntime(
 ): Promise<MobileShellRuntime> {
   const plugins = await resolveNativePlugins(options.plugins);
   const platform = detectMobilePlatform();
+  const preferMp4 = platform === "ios";
   const vault = new HostVault({
     secureStorage: plugins.secureStorage,
     biometrics: plugins.biometrics,
@@ -436,6 +455,31 @@ export async function createMobileShellRuntime(
       }
     }
   };
+  class MobileMediaError extends Error {
+    readonly code: MediaErrorCode | "CONNECTION_CLOSED" | "NOT_CONNECTED";
+    constructor(code: MediaErrorCode | "CONNECTION_CLOSED" | "NOT_CONNECTED", message: string) {
+      super(message);
+      this.name = "MobileMediaError";
+      this.code = code;
+    }
+  }
+  const pendingMediaRequests = new Map<
+    string,
+    {
+      readonly hostId: string;
+      readonly resolve: (value: unknown) => void;
+      readonly reject: (err: Error) => void;
+    }
+  >();
+  const rejectPendingMediaRequests = (hostId: string | undefined, message: string): void => {
+    for (const [reqId, entry] of pendingMediaRequests.entries()) {
+      if (hostId === undefined || entry.hostId === hostId) {
+        pendingMediaRequests.delete(reqId);
+        entry.reject(new MobileMediaError("CONNECTION_CLOSED", message));
+      }
+    }
+  };
+  const mediaConnectionRestoreListeners = new Set<() => void>();
   let lastEmittedHostId: string | null = vault.getActiveHostId();
   let snapshotSeq = 0;
   let lastPairingError: string | null = null;
@@ -470,6 +514,72 @@ export async function createMobileShellRuntime(
     return true;
   };
 
+  const sendMediaFrame = <T>(frame: ClientFrame & { readonly requestId: string }): Promise<T> => {
+    const hostId = activeHostConnectedId ?? vault.getActiveHostId();
+    if (!hostId || !activeSendPlaintext) {
+      return Promise.reject(
+        new MobileMediaError("NOT_CONNECTED", "E2EE host connection is not ready."),
+      );
+    }
+    return new Promise<T>((resolve, reject) => {
+      pendingMediaRequests.set(frame.requestId, {
+        hostId,
+        resolve: (value) => resolve(value as T),
+        reject,
+      });
+      if (!sendClientFrame(frame, hostId)) {
+        pendingMediaRequests.delete(frame.requestId);
+        reject(new MobileMediaError("NOT_CONNECTED", "E2EE host connection is not ready."));
+      }
+    });
+  };
+
+  const runtimeMediaSession = createMediaSessionManager({
+    getDeliveryMode: () => "e2ee_chunk",
+    getHostId: () => vault.getActiveHostId() ?? "mobile-none",
+    preferMp4: () => preferMp4,
+    requestMediaTicket: (target: MediaTicketTarget) =>
+      sendMediaFrame<MediaTicketResult>({
+        t: "media.issueTicket",
+        requestId: ulid(),
+        target,
+      }),
+    openMediaTransfer: (artifactId, openOptions) =>
+      sendMediaFrame<MediaOpenedResult>({
+        t: "media.open",
+        requestId: ulid(),
+        artifactId,
+        ...(openOptions?.preferMp4 !== undefined ? { preferMp4: openOptions.preferMp4 } : {}),
+      }),
+    readMediaChunk: (transferId, offset, length = MAX_E2EE_MEDIA_CHUNK_BYTES) =>
+      sendMediaFrame<MediaChunkResult>({
+        t: "media.readChunk",
+        requestId: ulid(),
+        transferId,
+        offset,
+        length,
+      }),
+    closeMediaTransfer: (transferId) => {
+      sendClientFrame({ t: "media.close", transferId, requestId: ulid() });
+    },
+    onConnectionRestored: (cb) => {
+      mediaConnectionRestoreListeners.add(cb);
+      return () => {
+        mediaConnectionRestoreListeners.delete(cb);
+      };
+    },
+    ...(options.verifyMediaSha256 ? { verifySha256: options.verifyMediaSha256 } : {}),
+    ...(options.createMediaObjectUrl ? { createObjectUrl: options.createMediaObjectUrl } : {}),
+    ...(options.revokeMediaObjectUrl ? { revokeObjectUrl: options.revokeMediaObjectUrl } : {}),
+  });
+
+  const disposeAllMedia = (): void => {
+    rejectPendingMediaRequests(undefined, "Media session disposed.");
+    runtimeMediaSession.disposeAll();
+    options.mediaSession?.disposeAll();
+    disposeAllRegisteredMediaSessions();
+  };
+
   const triggerReconnect = (sourceSnapshotSeq?: number): void => {
     if (reconnectListeners.size > 0) {
       for (const listener of reconnectListeners) {
@@ -502,6 +612,9 @@ export async function createMobileShellRuntime(
       triggerReconnect();
     },
     onPresenceChange: (isActive) => {
+      if (!isActive) {
+        disposeAllMedia();
+      }
       sendClientFrame({ t: "clientPresence", foreground: isActive });
     },
   });
@@ -516,6 +629,9 @@ export async function createMobileShellRuntime(
     const activeRouteKind = activeRoute && activeRoute.kind !== "custom" ? activeRoute.kind : null;
     const hostSwitched = lastEmittedHostId !== null && activeId !== lastEmittedHostId;
     lastEmittedHostId = activeId;
+    if (hostSwitched) {
+      disposeAllMedia();
+    }
     snapshotSeq += 1;
 
     const snapshot: MobileHostStateSnapshot = {
@@ -691,6 +807,9 @@ export async function createMobileShellRuntime(
         target.hostId,
       );
       void pushClient.syncPushSubscriptionAsync(true, target.hostId);
+      for (const listener of Array.from(mediaConnectionRestoreListeners)) {
+        listener();
+      }
       emitHostStateSnapshot();
     },
     onSocketClosed: (target, socketId) => {
@@ -704,11 +823,13 @@ export async function createMobileShellRuntime(
         activeSendPlaintext = null;
         activeForceReconnect = null;
         resolvePendingCommandAcksForHost(target.hostId, false);
+        rejectPendingMediaRequests(target.hostId, "E2EE socket closed.");
         emitHostStateSnapshot();
       }
     },
     onDecryptedMessage: (plaintext, target, _socketId, preParsed) => {
       const awaitingCommandAck = pendingCommandAcks.size > 0;
+      const awaitingMedia = pendingMediaRequests.size > 0;
       if (
         preParsed === undefined &&
         !plaintext.includes('"CompanionRoutesUpdated"') &&
@@ -717,6 +838,14 @@ export async function createMobileShellRuntime(
         !(
           awaitingCommandAck &&
           (plaintext.includes('"command.ack"') || plaintext.includes('"command.error"'))
+        ) &&
+        !(
+          awaitingMedia &&
+          (plaintext.includes('"mediaTicket"') ||
+            plaintext.includes('"mediaOpened"') ||
+            plaintext.includes('"mediaChunk"') ||
+            plaintext.includes('"mediaHistory"') ||
+            plaintext.includes('"mediaError"'))
         ) &&
         !plaintext.includes("\\u")
       ) {
@@ -767,6 +896,27 @@ export async function createMobileShellRuntime(
               nextHostManifests,
             );
             emitHostStateSnapshot();
+          }
+        }
+      } else if (
+        (parsed["t"] === "mediaTicket" ||
+          parsed["t"] === "mediaOpened" ||
+          parsed["t"] === "mediaChunk" ||
+          parsed["t"] === "mediaHistory" ||
+          parsed["t"] === "mediaError") &&
+        typeof parsed["requestId"] === "string"
+      ) {
+        const pendingMedia = pendingMediaRequests.get(parsed["requestId"]);
+        if (pendingMedia && pendingMedia.hostId === target.hostId) {
+          pendingMediaRequests.delete(parsed["requestId"]);
+          if (parsed["t"] === "mediaError") {
+            const code =
+              typeof parsed["code"] === "string" ? (parsed["code"] as MediaErrorCode) : "INTERNAL";
+            const msg =
+              typeof parsed["message"] === "string" ? parsed["message"] : "Media request failed.";
+            pendingMedia.reject(new MobileMediaError(code, msg));
+          } else {
+            pendingMedia.resolve(parsed);
           }
         }
       } else if (parsed["t"] === "snapshot") {
@@ -824,6 +974,7 @@ export async function createMobileShellRuntime(
       }
     },
     onRemoteRevoked: (hostId) => {
+      disposeAllMedia();
       attentionCountByHostId.delete(hostId);
       routeManager.setHostConnected(hostId, false);
       const wasActiveConnected = activeHostConnectedId === hostId;
@@ -896,6 +1047,7 @@ export async function createMobileShellRuntime(
     getActiveRouteLabel: () => routeManager.selectBestRouteForActiveTarget()?.label ?? null,
     getActiveWsUrl: () => routeManager.selectBestRouteForActiveTarget()?.wsUrl ?? null,
     selectHost: async (hostId: string) => {
+      disposeAllMedia();
       pairingAttemptSeq += 1;
       sessionAttemptSeq += 1;
       biometricLockedHostId = null;
@@ -1029,6 +1181,7 @@ export async function createMobileShellRuntime(
           cleanupWarning = err.message;
         }
         if (wasActive) {
+          disposeAllMedia();
           pushClient.resetSyncState();
         }
         const pushWarning =
@@ -1141,6 +1294,8 @@ export async function createMobileShellRuntime(
     routeManager,
     pushClient,
     bridge,
+    preferMp4,
+    mediaSession: options.mediaSession ?? runtimeMediaSession,
     getLatestWorkspaceSummary: () => latestWorkspaceSummary,
     async prepareLaunch() {
       const outcomes = await Promise.allSettled([
@@ -1169,6 +1324,7 @@ export async function createMobileShellRuntime(
       }
     },
     async stop() {
+      disposeAllMedia();
       await Promise.all([pushClient.stop(), routeManager.stop()]);
     },
   };

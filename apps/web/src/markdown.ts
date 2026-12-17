@@ -1,3 +1,5 @@
+import type { MediaArtifact } from "@anyprojects/contracts";
+
 export type MarkdownBlock =
   | {
       readonly key: string;
@@ -44,6 +46,7 @@ export type InlineToken =
   | { readonly type: "code"; readonly value: string }
   | { readonly type: "strong"; readonly value: string }
   | { readonly type: "em"; readonly value: string }
+  | { readonly type: "image"; readonly alt: string; readonly src: string }
   | { readonly type: "link"; readonly label: string; readonly href: string };
 
 export interface IncrementalParseState {
@@ -74,7 +77,7 @@ const LIST_CONT_RE = /^\s{2,}\S/;
 const PARA_BREAK_RE =
   /^(?:[ \t]*(?:`{3,}(?=[^`]*$)|~{3,})|#{1,6}\s+|\s*>\s?|\s*[-*+]\s+|\s*\d+\.\s+)/;
 const INLINE_TOKEN_RE =
-  /(`[^`\n]+`)|(\*\*[^*\n]+?\*\*)|(\*[^*\n]+?\*)|(\[([^\]\n]+)\]\(([^)\s]+)\))/g;
+  /(`[^`\n]+`)|(\*\*[^*\n]+?\*\*)|(\*[^*\n]+?\*)|(!\[([^\]\n]*)\]\(([^)\s]+)\))|(\[([^\]\n]+)\]\(([^)\s]+)\))/g;
 
 function firstNonWhitespaceInRange(text: string, from: number, to: number): number {
   let i = from;
@@ -548,6 +551,66 @@ function isSafeHref(href: string): boolean {
   );
 }
 
+const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+
+/**
+ * Normalizes a relative markdown media path, returning `null` for external URLs,
+ * protocol-relative paths, or parent-directory (`..`) traversals.
+ */
+export function normalizeRelativeMediaPath(rawPath: string): string | null {
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.startsWith("//") || URL_SCHEME_RE.test(trimmed)) {
+    return null;
+  }
+  const withoutLeading = trimmed.replace(/^(?:\.\/|\/)+/, "");
+  if (!withoutLeading) {
+    return null;
+  }
+  const parts = withoutLeading.split("/");
+  const normalized: string[] = [];
+  for (const part of parts) {
+    if (!part || part === ".") {
+      continue;
+    }
+    if (part === "..") {
+      return null;
+    }
+    normalized.push(part);
+  }
+  return normalized.length > 0 ? normalized.join("/") : null;
+}
+
+/**
+ * Resolves a Markdown image `src` strictly against `MediaArtifact`s belonging to `turnId`.
+ * Never resolves external URLs or artifacts from other turns/runs.
+ */
+export function resolveTurnMediaArtifact(
+  artifacts: readonly MediaArtifact[] | Readonly<Record<string, MediaArtifact>> | undefined,
+  turnId: string | undefined,
+  src: string,
+): MediaArtifact | undefined {
+  if (!artifacts || !turnId) {
+    return undefined;
+  }
+  const targetPath = normalizeRelativeMediaPath(src);
+  if (!targetPath) {
+    return undefined;
+  }
+  const list = Array.isArray(artifacts)
+    ? (artifacts as readonly MediaArtifact[])
+    : Object.values(artifacts as Readonly<Record<string, MediaArtifact>>);
+  for (const artifact of list) {
+    if (artifact.source.kind !== "turn" || artifact.source.turnId !== turnId) {
+      continue;
+    }
+    const artifactPath = normalizeRelativeMediaPath(artifact.relativePath);
+    if (artifactPath !== null && artifactPath === targetPath) {
+      return artifact;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Tokenizes inline Markdown syntax safely without HTML injection.
  */
@@ -565,6 +628,7 @@ export function parseInlineMarkdown(text: string): readonly InlineToken[] {
     | { type: "code"; value: string }
     | { type: "strong"; value: string }
     | { type: "em"; value: string }
+    | { type: "image"; alt: string; src: string }
     | { type: "link"; label: string; href: string }
   > = [];
 
@@ -593,9 +657,12 @@ export function parseInlineMarkdown(text: string): readonly InlineToken[] {
     const codeMatch = match[1];
     const strongMatch = match[2];
     const emMatch = match[3];
-    const linkMatch = match[4];
-    const linkLabel = match[5];
-    const linkHref = match[6];
+    const imageMatch = match[4];
+    const imageAlt = match[5];
+    const imageSrc = match[6];
+    const linkMatch = match[7];
+    const linkLabel = match[8];
+    const linkHref = match[9];
 
     if (codeMatch) {
       tokens.push({ type: "code", value: codeMatch.slice(1, -1) });
@@ -603,6 +670,8 @@ export function parseInlineMarkdown(text: string): readonly InlineToken[] {
       tokens.push({ type: "strong", value: strongMatch.slice(2, -2) });
     } else if (emMatch) {
       tokens.push({ type: "em", value: emMatch.slice(1, -1) });
+    } else if (imageMatch !== undefined && imageSrc) {
+      tokens.push({ type: "image", alt: imageAlt ?? "", src: imageSrc });
     } else if (linkMatch && linkLabel && linkHref && isSafeHref(linkHref)) {
       tokens.push({ type: "link", label: linkLabel, href: linkHref });
     } else {

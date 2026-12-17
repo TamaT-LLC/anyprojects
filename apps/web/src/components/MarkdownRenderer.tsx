@@ -1,3 +1,4 @@
+import type { MediaArtifact, MediaDeliveryMode } from "@anyprojects/contracts";
 import { createMemo, For, Index, Match, Show, Switch } from "solid-js";
 import {
   type IncrementalParseState,
@@ -5,9 +6,18 @@ import {
   type MarkdownBlock,
   parseInlineMarkdown,
   parseMarkdownIncremental,
+  resolveTurnMediaArtifact,
 } from "../markdown.js";
+import type { MediaSessionManager } from "../media-session.js";
+import { MediaGalleryItem, useMediaContext } from "./MediaGallery.js";
 
-function InlineTokenView(props: { token: InlineToken }) {
+export interface MarkdownMediaContext {
+  readonly resolveMediaArtifact?: ((src: string) => MediaArtifact | undefined) | undefined;
+  readonly mediaSession?: MediaSessionManager | undefined;
+  readonly mediaDeliveryMode?: MediaDeliveryMode | undefined;
+}
+
+function InlineTokenView(props: { token: InlineToken; media?: MarkdownMediaContext | undefined }) {
   return (
     <Switch>
       <Match when={props.token.type === "text" && props.token}>{(t) => <>{t().value}</>}</Match>
@@ -23,6 +33,30 @@ function InlineTokenView(props: { token: InlineToken }) {
       </Match>
       <Match when={props.token.type === "em" && props.token}>
         {(t) => <em class="italic text-zinc-200">{t().value}</em>}
+      </Match>
+      <Match when={props.token.type === "image" && props.token}>
+        {(t) => {
+          const matched = createMemo(() => props.media?.resolveMediaArtifact?.(t().src));
+          return (
+            <Show
+              when={matched()}
+              fallback={
+                <span data-markdown-image-fallback="true" class="font-mono text-xs text-zinc-400">
+                  {`[Image: ${t().alt || t().src}]`}
+                </span>
+              }
+            >
+              {(artifact) => (
+                <MediaGalleryItem
+                  artifact={artifact()}
+                  inline
+                  mediaSession={props.media?.mediaSession}
+                  mediaDeliveryMode={props.media?.mediaDeliveryMode}
+                />
+              )}
+            </Show>
+          );
+        }}
       </Match>
       <Match when={props.token.type === "link" && props.token}>
         {(t) => (
@@ -47,13 +81,16 @@ function inlineTokensEqual(a: InlineToken, b: InlineToken): boolean {
   if (a.type === "link" && b.type === "link") {
     return a.label === b.label && a.href === b.href;
   }
-  if (a.type !== "link" && b.type !== "link") {
+  if (a.type === "image" && b.type === "image") {
+    return a.alt === b.alt && a.src === b.src;
+  }
+  if (a.type !== "link" && b.type !== "link" && a.type !== "image" && b.type !== "image") {
     return a.value === b.value;
   }
   return false;
 }
 
-function InlineContent(props: { text: string }) {
+function InlineContent(props: { text: string; media?: MarkdownMediaContext | undefined }) {
   const tokens = createMemo<readonly InlineToken[]>((prev) => {
     const next = parseInlineMarkdown(props.text);
     if (!prev || prev.length === 0 || next.length === 0) {
@@ -90,12 +127,18 @@ function InlineContent(props: { text: string }) {
 
   return (
     <Show when={!isPlainSingle()} fallback={plainText()}>
-      <Index each={tokens()}>{(token) => <InlineTokenView token={token()} />}</Index>
+      <Index each={tokens()}>
+        {(token) => <InlineTokenView token={token()} media={props.media} />}
+      </Index>
     </Show>
   );
 }
 
-function BlockView(props: { block: MarkdownBlock; streaming: boolean }) {
+function BlockView(props: {
+  block: MarkdownBlock;
+  streaming: boolean;
+  media?: MarkdownMediaContext | undefined;
+}) {
   return (
     <Switch>
       <Match when={props.block.type === "heading" && props.block}>
@@ -112,7 +155,7 @@ function BlockView(props: { block: MarkdownBlock; streaming: boolean }) {
           };
           return (
             <div class={sizeClass()}>
-              <InlineContent text={b().text} />
+              <InlineContent text={b().text} media={props.media} />
             </div>
           );
         }}
@@ -143,7 +186,7 @@ function BlockView(props: { block: MarkdownBlock; streaming: boolean }) {
             <Index each={b().items}>
               {(item) => (
                 <li>
-                  <InlineContent text={item()} />
+                  <InlineContent text={item()} media={props.media} />
                 </li>
               )}
             </Index>
@@ -157,7 +200,7 @@ function BlockView(props: { block: MarkdownBlock; streaming: boolean }) {
             <Index each={b().items}>
               {(item) => (
                 <li>
-                  <InlineContent text={item()} />
+                  <InlineContent text={item()} media={props.media} />
                 </li>
               )}
             </Index>
@@ -168,7 +211,7 @@ function BlockView(props: { block: MarkdownBlock; streaming: boolean }) {
       <Match when={props.block.type === "blockquote" && props.block}>
         {(b) => (
           <blockquote class="my-2 border-l-2 border-zinc-700 pl-3 text-[13px] italic leading-relaxed text-zinc-400 whitespace-pre-wrap">
-            <InlineContent text={b().text} />
+            <InlineContent text={b().text} media={props.media} />
           </blockquote>
         )}
       </Match>
@@ -180,7 +223,7 @@ function BlockView(props: { block: MarkdownBlock; streaming: boolean }) {
       <Match when={props.block.type === "paragraph" && props.block}>
         {(b) => (
           <p class="my-1.5 text-[13.5px] leading-relaxed text-zinc-200 whitespace-pre-wrap break-words">
-            <InlineContent text={b().text} />
+            <InlineContent text={b().text} media={props.media} />
           </p>
         )}
       </Match>
@@ -188,23 +231,57 @@ function BlockView(props: { block: MarkdownBlock; streaming: boolean }) {
   );
 }
 
+export interface MarkdownRendererProps {
+  readonly text: string;
+  readonly streaming?: boolean;
+  readonly turnId?: string | undefined;
+  readonly resolveMediaArtifact?: ((src: string) => MediaArtifact | undefined) | undefined;
+  readonly mediaArtifacts?:
+    | readonly MediaArtifact[]
+    | Readonly<Record<string, MediaArtifact>>
+    | undefined;
+  readonly mediaSession?: MediaSessionManager | undefined;
+  readonly mediaDeliveryMode?: MediaDeliveryMode | undefined;
+}
+
 /**
  * Single zero-layout-shift Markdown renderer used identically during streaming and after completion.
  * Sealed blocks keep stable references in their own memoized For list while only the trailing
  * open blocks update in place via Index without tearing down DOM nodes on each streamed chunk.
  */
-export function MarkdownRenderer(props: { text: string; streaming?: boolean }) {
+export function MarkdownRenderer(props: MarkdownRendererProps) {
+  const ctx = useMediaContext();
   const parsed = createMemo<IncrementalParseState>((prev) =>
     parseMarkdownIncremental(prev, props.text),
   );
   const sealedBlocks = createMemo(() => parsed().sealedBlocks);
   const tailBlocks = createMemo(() => parsed().tailBlocks);
 
+  const mediaContext: MarkdownMediaContext = {
+    resolveMediaArtifact: (src: string) => {
+      if (props.resolveMediaArtifact) {
+        return props.resolveMediaArtifact(src);
+      }
+      const artifacts = props.mediaArtifacts ?? ctx?.mediaArtifacts();
+      return resolveTurnMediaArtifact(artifacts, props.turnId, src);
+    },
+    get mediaSession() {
+      return props.mediaSession ?? ctx?.mediaSession;
+    },
+    get mediaDeliveryMode() {
+      return props.mediaDeliveryMode ?? ctx?.mediaDeliveryMode();
+    },
+  };
+
   return (
     <div class="ap-markdown min-w-0">
-      <For each={sealedBlocks()}>{(block) => <BlockView block={block} streaming={false} />}</For>
+      <For each={sealedBlocks()}>
+        {(block) => <BlockView block={block} streaming={false} media={mediaContext} />}
+      </For>
       <Index each={tailBlocks()}>
-        {(block) => <BlockView block={block()} streaming={props.streaming === true} />}
+        {(block) => (
+          <BlockView block={block()} streaming={props.streaming === true} media={mediaContext} />
+        )}
       </Index>
     </div>
   );

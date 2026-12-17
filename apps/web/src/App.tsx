@@ -41,6 +41,7 @@ import {
   LeftSidebar,
   type ProjectCreateResetSignal,
 } from "./components/LeftSidebar.js";
+import { MediaUiContext } from "./components/MediaGallery.js";
 import { MobileBottomNav, type MobileNavTab } from "./components/MobileBottomNav.js";
 import type { MobileHostsSheetProps } from "./components/MobileHostsSheet.js";
 import type { IssueDeviceTokenFormInput } from "./components/RemoteAccessPanel.js";
@@ -74,7 +75,13 @@ import type { CreateSubscriptionInput } from "./components/subscription-meta.js"
 import type { TaskBoardViewMode } from "./components/task-meta.js";
 import { createWorkspacePanels, WorkspaceHeader } from "./components/WorkspaceHeader.js";
 import {
+  createMediaSessionManager,
+  isIosWkWebView,
+  registerMediaSessionLifecycle,
+} from "./media-session.js";
+import {
   getMobileBridge,
+  isMobileShell,
   type MobileDeepLinkEvent,
   type MobileHostSummary,
   type MobilePlatformBridge,
@@ -733,6 +740,55 @@ export function App() {
     autoConnect: shouldAutoConnectWs,
   });
 
+  const mediaRestoreListeners = new Set<() => void>();
+  const mediaSession = createMediaSessionManager({
+    getDeliveryMode: () => store.state.mediaDeliveryMode,
+    getHostId: () => mobileActiveHostId() ?? "local",
+    preferMp4: () => mobileBridge?.platform === "ios" || isIosWkWebView(),
+    requestMediaTicket: (target) => {
+      if (!wsClient) {
+        return Promise.reject(new Error("WebSocket client unavailable."));
+      }
+      return wsClient.requestMediaTicket(target);
+    },
+    openMediaTransfer: (artifactId, openOptions) => {
+      if (!wsClient) {
+        return Promise.reject(new Error("WebSocket client unavailable."));
+      }
+      return wsClient.openMediaTransfer(artifactId, openOptions);
+    },
+    readMediaChunk: (transferId, offset, length) => {
+      if (!wsClient) {
+        return Promise.reject(new Error("WebSocket client unavailable."));
+      }
+      return wsClient.readMediaChunk(transferId, offset, length);
+    },
+    closeMediaTransfer: (transferId) => {
+      wsClient?.closeMediaTransfer(transferId);
+    },
+    onConnectionRestored: (cb) => {
+      mediaRestoreListeners.add(cb);
+      return () => {
+        mediaRestoreListeners.delete(cb);
+      };
+    },
+  });
+  const unregisterMediaLifecycle = registerMediaSessionLifecycle(mediaSession);
+
+  createEffect(() => {
+    if (wsClient?.status() === "connected") {
+      for (const listener of Array.from(mediaRestoreListeners)) {
+        listener();
+      }
+    }
+  });
+
+  createEffect(() => {
+    if (wsClient?.authState() === "remoteRevoked") {
+      mediaSession.disposeAll();
+    }
+  });
+
   if (mobileBridge) {
     let receivedHostStateEvent = false;
     const syncPushSettingsForHost = (hostId: string | null) => {
@@ -824,6 +880,7 @@ export function App() {
             }
           }
           store.resetForHostSwitch();
+          mediaSession.disposeAll();
           setDraftsByThread({});
           setGoalDraftsByProject({});
           setArchNewByProject({});
@@ -905,6 +962,8 @@ export function App() {
   });
 
   onCleanup(() => {
+    unregisterMediaLifecycle();
+    mediaSession.disposeAll();
     wsClient?.dispose();
   });
 
@@ -1243,6 +1302,9 @@ export function App() {
     const onVisibilityChange = () => {
       if (typeof document !== "undefined" && document.hidden) {
         flushPersistedUiSession();
+        if (isMobileShell()) {
+          mediaSession.disposeAll();
+        }
       }
     };
     window.addEventListener("pagehide", flushPersistedUiSession);
@@ -2514,480 +2576,493 @@ export function App() {
   };
 
   return (
-    <div
-      data-pending-failover-ids={projectPendingFailoverIds()}
-      class="ap-root flex w-full flex-col overflow-hidden text-zinc-100"
+    <MediaUiContext.Provider
+      value={{
+        mediaArtifacts: () => store.state.mediaArtifacts,
+        mediaDeliveryMode: () => store.state.mediaDeliveryMode,
+        mediaSession,
+      }}
     >
-      <SystemStatusBar
-        isRemoteSupervisor={isRemoteSupervisor()}
-        remoteDeviceName={remoteDeviceName()}
-        daemonStatus={store.state.daemonStatus}
-        isConnected={isConnected()}
-        canCancelDrain={store.isCommandAllowed("CancelDaemonDrain")}
-        canForceInterrupt={store.isCommandAllowed("ForceInterruptAndDrain")}
-        onCancelDrain={() => wsClient?.cancelDaemonDrain()}
-        onForceInterrupt={() =>
-          wsClient?.forceInterruptAndDrain({ reason: "Forced by user from drain banner" })
-        }
-      />
       <div
-        class="ap-workspace"
-        inert={!!pendingAuthGate() || mobileHostsOpen()}
-        data-details-open={panels.right()}
+        data-pending-failover-ids={projectPendingFailoverIds()}
+        class="ap-root flex w-full flex-col overflow-hidden text-zinc-100"
       >
-        <Show when={panels.overlay()}>
-          <button
-            type="button"
-            aria-label="Close overlay"
-            class="ap-backdrop"
-            tabindex="-1"
-            onClick={panels.close}
-          />
-        </Show>
-        <Show when={moveSource()} keyed>
-          {(source) => (
-            <LazyPanelBoundary
-              modal
-              title="Couldn't load Move Chat dialog."
-              onDismiss={() => {
-                if (!movingChat()) setMoveSource(undefined);
-              }}
-            >
-              <MoveChatDialog
-                source={source}
-                projects={projectsList()}
-                busy={movingChat()}
-                error={moveError()}
-                connected={isConnected()}
-                onClose={() => {
+        <SystemStatusBar
+          isRemoteSupervisor={isRemoteSupervisor()}
+          remoteDeviceName={remoteDeviceName()}
+          daemonStatus={store.state.daemonStatus}
+          isConnected={isConnected()}
+          canCancelDrain={store.isCommandAllowed("CancelDaemonDrain")}
+          canForceInterrupt={store.isCommandAllowed("ForceInterruptAndDrain")}
+          onCancelDrain={() => wsClient?.cancelDaemonDrain()}
+          onForceInterrupt={() =>
+            wsClient?.forceInterruptAndDrain({ reason: "Forced by user from drain banner" })
+          }
+        />
+        <div
+          class="ap-workspace"
+          inert={!!pendingAuthGate() || mobileHostsOpen()}
+          data-details-open={panels.right()}
+        >
+          <Show when={panels.overlay()}>
+            <button
+              type="button"
+              aria-label="Close overlay"
+              class="ap-backdrop"
+              tabindex="-1"
+              onClick={panels.close}
+            />
+          </Show>
+          <Show when={moveSource()} keyed>
+            {(source) => (
+              <LazyPanelBoundary
+                modal
+                title="Couldn't load Move Chat dialog."
+                onDismiss={() => {
                   if (!movingChat()) setMoveSource(undefined);
                 }}
-                onMove={(dest) => moveChat(source, dest)}
-              />
-            </LazyPanelBoundary>
-          )}
-        </Show>
-        <LeftSidebar
-          modelHistory={modelHistory}
-          onNewChat={handleNewChat}
-          onMoveChat={requestMove}
-          libraryItems={store.state.libraryItems}
-          onManage={(command, settle) => {
-            const result = wsClient?.sendChatCommand(command);
-            if (!result?.sent) {
-              settle("Unable to send. Check your connection and try again.");
-              return;
-            }
-            pendingDraftSettlements.set(result.commandId, { kind: "library", settle });
-          }}
-          movingChat={movingChat()}
-          visible={panels.left()}
-          onClose={panels.toggleLeft}
-          onOpenPanel={openPanel}
-          canEdit={!isRemoteSupervisor()}
-          unsavedSettings={currentSetupScriptDraft() !== undefined}
-          connectionStatus={wsClient.status()}
-          projects={projectsList()}
-          activeProjectId={store.state.projectId}
-          loadedProjectId={store.state.loadedProjectId}
-          threads={projectThreads()}
-          threadsById={store.state.threads}
-          threadSummaries={store.state.threadSummaries}
-          arenas={projectArenas()}
-          selectedThreadId={store.state.selectedThreadId}
-          selectedArenaId={store.state.selectedArenaId}
-          pendingPermissionCountByThread={pendingPermissionCountByThread()}
-          conflictsByThread={store.state.conflicts}
-          worktreesByThread={store.state.worktrees}
-          isConnected={isConnected()}
-          openNewProjectTick={openNewProjectTick()}
-          startWithRepository={startWithRepository()}
-          repositories={repositories()}
-          projectCreateReset={projectCreateReset()}
-          creatingProject={creatingProject()}
-          projectCreateError={projectCreateError()}
-          onSelectProject={handleSelectProject}
-          onSelectProjectThread={handleSelectProjectThread}
-          onSelectPermissionTarget={handleSelectPermissionTarget}
-          onSelectArena={handleSelectArena}
-          onCancelReminder={handleCancelReminder}
-          listDirectory={(path) => wsClient?.listDirectory(path) ?? Promise.resolve(null)}
-          onCreateProject={handleCreateProject}
-          onCreateThread={handleCreateThread}
-          subscriptions={projectSubscriptions()}
-          connectionModeLabel={connectionModeLabel()}
-          isDraining={isDraining()}
-          onOpenSubscriptions={() => openPanel("subs")}
-        />
-
-        <main
-          class="ap-main"
-          inert={panels.overlay()}
-          aria-label={
-            selectedArena() ? "Arena Split Comparison" : activeProject() ? "Project chat" : "Chat"
-          }
-          data-thread-id={selectedThread()?.id}
-          data-arena-view={selectedArena()?.id}
-          data-arena-status={selectedArena()?.status}
-        >
-          <WorkspaceHeader
-            panels={panels}
-            projectGoal={projectContext().docs.goal?.sections[0]}
-            onOpenGoal={() => {
-              setSelectedContextDoc("goal");
-              openPanel("context");
-            }}
-            projectName={activeProject()?.name}
-            thread={composerThread()}
-            onNewChat={handleNewChat}
-            canEdit={canControlThread()}
-            movingChat={movingChat()}
-            onMoveChat={
-              selectedThread()?.role === "chat"
-                ? () => {
-                    const t = selectedThread();
-                    if (t)
-                      requestMove({
-                        id: t.id,
-                        projectId: t.projectId,
-                        title: t.title,
-                        revision: t.revision,
-                      });
-                  }
-                : undefined
-            }
-            coordinator={coordinatorThread()}
-            arenaTitle={selectedArena()?.title}
-            tab={rightTab()}
-            attention={activity().attention}
-            connected={isConnected()}
-            unsavedContext={hasUnsavedContextDraft()}
-            unsavedPr={hasUnsavedPrDraft()}
-            conflicts={selectedConflicts().length > 0}
-            onOpenPanel={openPanel}
-            onSelectThread={handleSelectThread}
-          />
-          <Show
-            when={selectedArena()}
-            fallback={
-              <ChatTimeline
-                modelHistory={modelHistory}
-                switchingModel={isSwitchingModel()}
-                activity={activity()}
-                onOpenPanel={openPanel}
-                onSelectArena={handleSelectArena}
-                onOpenDiff={openThreadDiff}
-                startingComparison={startingComparison()}
-                showApprovalNotice={!panels.right()}
-                onReconnect={() => {
-                  if (!disconnectedForMissingUrl) {
-                    wsClient?.connect();
-                  }
-                }}
-                projectCount={projectsList().length}
-                worktreeBranch={selectedWorktree()?.branchName ?? undefined}
-                thread={composerThread()}
-                newChat={store.state.composingChat}
-                startingChat={startingChat()}
-                projectName={activeProject()?.name}
-                threads={store.state.threads}
-                activeTurn={activeTurn()}
-                itemIds={activeTimelineIds()}
-                items={store.state.items}
-                pendingMessageIds={pendingMessageIds()}
-                safeMode={store.state.safeMode}
-                engineCircuits={store.state.engineCircuits}
-                circuitNowMs={store.circuitNowMs()}
-                autonomousPaused={store.state.autonomousPaused}
-                autonomousTurnsSinceUser={store.state.autonomousTurnsSinceUser}
-                autonomousPauseReason={store.state.autonomousPauseReason}
-                lastError={store.state.lastError}
-                isConnected={isConnected()}
-                focusComposer={!!focusThreadId() && focusThreadId() === composerThread()?.id}
-                onComposerFocused={() => setFocusThreadId(undefined)}
-                hasProjectGoal={!!projectContext().docs.goal?.sections.length}
-                loadingProject={
-                  !!store.state.projectId && store.state.loadedProjectId !== store.state.projectId
-                }
-                repositories={repositories()}
-                onRequestCreateProject={(connect) => {
-                  setStartWithRepository(connect);
-                  setOpenNewProjectTick((n) => n + 1);
-                }}
-                draft={currentThreadDraft()}
-                onDraftChange={handleDraftChange}
-                modelDraftsByKey={modelDraftsByKey()}
-                onModelDraftChange={(key, next) => {
-                  setModelDraftsByKey((prev) => {
-                    if (next === null) {
-                      if (!(key in prev)) {
-                        return prev;
-                      }
-                      const copy = { ...prev };
-                      delete copy[key];
-                      return copy;
-                    }
-                    return { ...prev, [key]: next };
-                  });
-                }}
-                appliedConfigByKey={appliedConfigByKey()}
-                onAppliedConfigChange={(key, next) => {
-                  setAppliedConfigByKey((prev) => ({ ...prev, [key]: next }));
-                  const engine = composerThread()?.preferredEngine;
-                  if (engine && next.model)
-                    setRecentModels((prev) => rememberModel(prev, { engine, ...next }));
-                }}
-                onSendPrompt={handleSendPrompt}
-                onBtwRequested={handleBtwRequested}
-                onForkThread={handleForkThread}
-                onStartArena={handleStartArena}
-                onCancelTurn={handleCancelTurn}
-                onSwitchEngine={handleSwitchEngine}
-                onSelectThread={handleSelectThread}
-                onResumeAutonomousLoop={handleResumeAutonomousLoop}
-                onDismissError={() => store.clearError()}
-                canControlThread={canControlThread()}
-                composerBlockedReason={composerBlockedReason()}
-              />
-            }
-          >
-            {(arena) => (
-              <LazyPanelBoundary
-                label="Loading comparison view…"
-                title="Couldn't load comparison view."
               >
-                <ArenaSplitView
-                  repositories={repositories()}
-                  arena={arena()}
-                  threads={store.state.threads}
-                  turns={store.state.turns}
-                  diffs={store.state.diffs}
-                  diffLoading={store.state.diffLoading}
-                  diffError={store.state.diffError}
-                  diffReceivedCount={store.state.diffReceivedCount}
-                  worktrees={store.state.worktrees}
-                  safeMode={store.state.safeMode}
-                  lastError={store.state.lastError}
-                  isConnected={isConnected()}
-                  canManage={store.isCommandAllowed("AdoptArenaWinner")}
-                  items={store.state.items}
-                  timeline={store.state.timeline}
-                  canPreview={wsClient?.canPreview() ?? false}
-                  observePreviews={(id, receive) =>
-                    wsClient?.observePreviews(id, receive) ?? (() => {})
-                  }
-                  wsUrl={wsClient?.wsUrl ?? ""}
-                  onOpenInbox={() => openPanel("inspector")}
-                  onPreparePreview={preparePreview}
-                  onBackToChat={handleBackToChat}
-                  onSelectThread={handleSelectThread}
-                  onRequestDiff={handleRequestDiffForThread}
-                  onAdoptWinner={handleAdoptArenaWinner}
-                  onDiscardArena={handleDiscardArena}
-                  onDismissError={() => store.clearError()}
-                  verificationSpecs={store.state.verificationSpecs}
-                  verificationRuns={store.state.verificationRuns}
-                  reviewVerdicts={store.state.reviewVerdicts}
-                  canRunVerification={store.isCommandAllowed("RunVerification")}
-                  onRunVerification={handleRunVerification}
+                <MoveChatDialog
+                  source={source}
+                  projects={projectsList()}
+                  busy={movingChat()}
+                  error={moveError()}
+                  connected={isConnected()}
+                  onClose={() => {
+                    if (!movingChat()) setMoveSource(undefined);
+                  }}
+                  onMove={(dest) => moveChat(source, dest)}
                 />
               </LazyPanelBoundary>
             )}
           </Show>
-        </main>
-        <RightInspector
-          visible={panels.right()}
-          onClose={panels.close}
-          activity={activity()}
-          onSelectArena={handleSelectArena}
-          onAcceptFailover={handleAcceptFailover}
-          onDismissFailover={handleDismissFailover}
-          connectionStatus={wsClient.status()}
-          reconnectAttempt={wsClient.reconnectAttempt()}
-          wsUrl={wsClient.wsUrl}
-          epoch={store.state.epoch}
-          seq={store.state.seq}
-          activeProject={activeProject()}
-          repositories={repositories()}
-          onRepositoryChange={handleRepositoryChange}
-          activeTurn={activeTurn()}
-          selectedThreadId={store.state.selectedThreadId}
-          threads={store.state.threads}
-          permissions={allPermissions()}
-          tasks={projectTasks()}
-          sharedContext={projectContext()}
-          engineCircuits={store.state.engineCircuits}
-          circuitNowMs={store.circuitNowMs()}
-          inboxPendingCount={store.state.inboxPendingCount}
-          autonomousPaused={store.state.autonomousPaused}
-          autonomousTurnsSinceUser={store.state.autonomousTurnsSinceUser}
-          worktree={selectedWorktree()}
-          localProjectsPath={store.state.localProjectsPath}
-          localChatsPath={store.state.localChatsPath}
-          reviewThread={reviewThread()}
-          reviewWorktree={reviewWorktree()}
-          onOpenThreadDiff={openThreadDiff}
-          diffError={store.state.diffError[reviewThread()?.id ?? ""]}
-          diff={selectedDiff()}
-          diffLoading={selectedDiffLoading()}
-          conflicts={selectedConflicts()}
-          conflictsByThread={store.state.conflicts}
-          prs={selectedPrs()}
-          prsByThread={store.state.prs}
-          defaultBaseBranch={reviewRepository()?.defaultBaseBranch ?? "main"}
-          isConnected={isConnected()}
-          isCreatingPr={isCreatingPr()}
-          reviewProposals={reviewProposals()}
-          onToggleProposals={() => openPanel("context", !reviewProposals())}
-          activeTab={rightTab()}
-          onActiveTabChange={openPanel}
-          selectedContextDoc={selectedContextDoc()}
-          onSelectedContextDocChange={setSelectedContextDoc}
-          goalDraft={currentGoalDraft()}
-          onGoalDraftChange={handleGoalDraftChange}
-          archNewSectionDraft={currentArchNewDraft()}
-          onArchNewSectionDraftChange={handleArchNewDraftChange}
-          archEditSectionDraft={currentArchEditDraft()}
-          onArchEditSectionDraftChange={handleArchEditDraftChange}
-          entryDraftsByDoc={currentEntryDraftsByDoc()}
-          pendingEntryDocs={currentPendingEntryDocs()}
-          onEntryDraftChange={handleEntryDraftChange}
-          prDraft={currentPrDraft()}
-          onPrDraftChange={handlePrDraftChange}
-          setupScriptDraft={currentSetupScriptDraft()}
-          isSavingSetupScript={isSavingCurrentSetupScript()}
-          onSetupScriptDraftChange={handleSetupScriptDraftChange}
-          taskViewMode={taskViewMode()}
-          onTaskViewModeChange={setTaskViewMode}
-          taskShowCancelled={taskShowCancelled()}
-          onTaskShowCancelledChange={setTaskShowCancelled}
-          manualWorkerCount={activity().manualWorkerCount}
-          hasUnsavedContextDraft={hasUnsavedContextDraft()}
-          hasUnsavedPrDraft={hasUnsavedPrDraft()}
-          onSelectThread={handleSelectThread}
-          onOpenCoordinatorForTask={handleOpenCoordinatorForTask}
-          onResolvePermission={handleResolvePermission}
-          onReconnect={() => {
-            if (!disconnectedForMissingUrl) {
-              wsClient?.connect();
+          <LeftSidebar
+            modelHistory={modelHistory}
+            onNewChat={handleNewChat}
+            onMoveChat={requestMove}
+            libraryItems={store.state.libraryItems}
+            onManage={(command, settle) => {
+              const result = wsClient?.sendChatCommand(command);
+              if (!result?.sent) {
+                settle("Unable to send. Check your connection and try again.");
+                return;
+              }
+              pendingDraftSettlements.set(result.commandId, { kind: "library", settle });
+            }}
+            movingChat={movingChat()}
+            visible={panels.left()}
+            onClose={panels.toggleLeft}
+            onOpenPanel={openPanel}
+            canEdit={!isRemoteSupervisor()}
+            unsavedSettings={currentSetupScriptDraft() !== undefined}
+            connectionStatus={wsClient.status()}
+            projects={projectsList()}
+            activeProjectId={store.state.projectId}
+            loadedProjectId={store.state.loadedProjectId}
+            threads={projectThreads()}
+            threadsById={store.state.threads}
+            threadSummaries={store.state.threadSummaries}
+            arenas={projectArenas()}
+            selectedThreadId={store.state.selectedThreadId}
+            selectedArenaId={store.state.selectedArenaId}
+            pendingPermissionCountByThread={pendingPermissionCountByThread()}
+            conflictsByThread={store.state.conflicts}
+            worktreesByThread={store.state.worktrees}
+            isConnected={isConnected()}
+            openNewProjectTick={openNewProjectTick()}
+            startWithRepository={startWithRepository()}
+            repositories={repositories()}
+            projectCreateReset={projectCreateReset()}
+            creatingProject={creatingProject()}
+            projectCreateError={projectCreateError()}
+            onSelectProject={handleSelectProject}
+            onSelectProjectThread={handleSelectProjectThread}
+            onSelectPermissionTarget={handleSelectPermissionTarget}
+            onSelectArena={handleSelectArena}
+            onCancelReminder={handleCancelReminder}
+            listDirectory={(path) => wsClient?.listDirectory(path) ?? Promise.resolve(null)}
+            onCreateProject={handleCreateProject}
+            onCreateThread={handleCreateThread}
+            subscriptions={projectSubscriptions()}
+            connectionModeLabel={connectionModeLabel()}
+            isDraining={isDraining()}
+            onOpenSubscriptions={() => openPanel("subs")}
+          />
+
+          <main
+            class="ap-main"
+            inert={panels.overlay()}
+            aria-label={
+              selectedArena() ? "Arena Split Comparison" : activeProject() ? "Project chat" : "Chat"
             }
-          }}
-          onRequestDiff={handleRequestDiff}
-          onCreatePullRequest={handleCreatePullRequest}
-          onUpdateTaskStatus={handleUpdateTaskStatus}
-          onUpdateGoalDocument={handleUpdateGoalDocument}
-          onReplaceContextSection={handleReplaceContextSection}
-          onAppendContextEntry={handleAppendContextEntry}
-          onReviewContextProposal={handleReviewContextProposal}
-          onScheduleReminder={handleScheduleReminder}
-          onCancelReminder={handleCancelReminder}
-          onUpdateProjectSettings={handleUpdateProjectSettings}
-          authContext={authContext()}
-          subscriptions={projectSubscriptions()}
-          subscriptionsById={store.state.subscriptions}
-          pairedDevices={pairedDevicesList()}
-          tailscaleStatus={store.state.tailscaleStatus}
-          companionStatus={store.state.companionStatus}
-          daemonStatus={store.state.daemonStatus}
-          issuedDeviceToken={store.state.issuedDeviceToken}
-          issuedPairingTicket={store.state.issuedPairingTicket}
-          onBatchResolvePermissions={handleBatchResolvePermissions}
-          onCreateSubscription={handleCreateSubscription}
-          onToggleSubscription={handleToggleSubscription}
-          onPollSubscription={handlePollSubscription}
-          onDeleteSubscription={handleDeleteSubscription}
-          onConfigureTailscaleServe={(enabled) => wsClient?.configureTailscaleServe({ enabled })}
-          onConfigureCompanionTransports={(input) => wsClient?.configureCompanionTransports(input)}
-          onIssueDeviceToken={handleIssueDeviceToken}
-          onIssueMobilePairingTicket={(input) =>
-            wsClient?.issueMobilePairingTicket(input).sent ?? false
-          }
-          onRevokeDeviceToken={(deviceId) => wsClient?.revokeDeviceToken({ deviceId })}
-          onDismissIssuedToken={() => wsClient?.dismissIssuedToken()}
-          onDismissPairingTicket={() => wsClient?.dismissPairingTicket()}
-          onBeginDrain={() => wsClient?.beginDaemonDrain({ reason: "update" })}
-          turns={store.state.turns}
-          verificationSpecs={store.state.verificationSpecs}
-          verificationRuns={store.state.verificationRuns}
-          reviewVerdicts={store.state.reviewVerdicts}
-          decisions={projectDecisions()}
-          executionPlans={store.state.executionPlans}
-          executionPlanNodes={store.state.executionPlanNodes}
-          integrationTrains={store.state.integrationTrains}
-          workspaceVerificationRuns={store.state.workspaceVerificationRuns}
-          liveManifestSha256ByThread={store.state.liveManifestSha256ByThread}
-          onUpdateVerificationSpec={handleUpdateVerificationSpec}
-          onRunVerification={handleRunVerification}
-          onResolveDecision={handleResolveDecision}
-        />
-      </div>
-
-      <MobileBottomNav
-        activeTab={activeMobileNavTab()}
-        attentionCount={activity().attention}
-        showHostsTab={mobileBridge !== null}
-        workDisabled={store.state.projectId === CHAT_SCOPE}
-        onSelectTab={handleSelectMobileTab}
-      />
-
-      <Show when={mobileBridge !== null && mobileHostsOpen()}>
-        <LazyPanelBoundary
-          modal
-          title="Couldn't load Hosts sheet."
-          onDismiss={() => setMobileHostsOpen(false)}
-        >
-          <MobileHostsSheet
-            open={mobileHostsOpen()}
-            hosts={mobileHosts()}
-            activeHostId={mobileActiveHostId()}
-            activeRouteLabel={mobileActiveRouteLabel()}
-            pushSettings={mobilePushSettings()}
-            scanningQr={mobileScanningQr()}
-            scanError={mobileScanError()}
-            onClose={() => setMobileHostsOpen(false)}
-            onSelectHost={(hostId) => {
-              triggerMobileHaptic("light");
-              Promise.resolve(mobileBridge?.selectHost(hostId)).catch(() => {});
-              setMobileHostsOpen(false);
-            }}
-            onRemoveHost={(hostId) => {
-              triggerMobileHaptic("warning");
-              Promise.resolve(mobileBridge?.removeHost(hostId)).catch(() => {});
-            }}
-            onScanPairingQr={handleMobileScanQr}
-            onReconnectNow={() => {
+            data-thread-id={selectedThread()?.id}
+            data-arena-view={selectedArena()?.id}
+            data-arena-status={selectedArena()?.status}
+          >
+            <WorkspaceHeader
+              panels={panels}
+              projectGoal={projectContext().docs.goal?.sections[0]}
+              onOpenGoal={() => {
+                setSelectedContextDoc("goal");
+                openPanel("context");
+              }}
+              projectName={activeProject()?.name}
+              thread={composerThread()}
+              onNewChat={handleNewChat}
+              canEdit={canControlThread()}
+              movingChat={movingChat()}
+              onMoveChat={
+                selectedThread()?.role === "chat"
+                  ? () => {
+                      const t = selectedThread();
+                      if (t)
+                        requestMove({
+                          id: t.id,
+                          projectId: t.projectId,
+                          title: t.title,
+                          revision: t.revision,
+                        });
+                    }
+                  : undefined
+              }
+              coordinator={coordinatorThread()}
+              arenaTitle={selectedArena()?.title}
+              tab={rightTab()}
+              attention={activity().attention}
+              connected={isConnected()}
+              unsavedContext={hasUnsavedContextDraft()}
+              unsavedPr={hasUnsavedPrDraft()}
+              conflicts={selectedConflicts().length > 0}
+              onOpenPanel={openPanel}
+              onSelectThread={handleSelectThread}
+            />
+            <Show
+              when={selectedArena()}
+              fallback={
+                <ChatTimeline
+                  modelHistory={modelHistory}
+                  switchingModel={isSwitchingModel()}
+                  activity={activity()}
+                  onOpenPanel={openPanel}
+                  onSelectArena={handleSelectArena}
+                  onOpenDiff={openThreadDiff}
+                  startingComparison={startingComparison()}
+                  showApprovalNotice={!panels.right()}
+                  onReconnect={() => {
+                    if (!disconnectedForMissingUrl) {
+                      wsClient?.connect();
+                    }
+                  }}
+                  projectCount={projectsList().length}
+                  worktreeBranch={selectedWorktree()?.branchName ?? undefined}
+                  thread={composerThread()}
+                  newChat={store.state.composingChat}
+                  startingChat={startingChat()}
+                  projectName={activeProject()?.name}
+                  threads={store.state.threads}
+                  activeTurn={activeTurn()}
+                  itemIds={activeTimelineIds()}
+                  items={store.state.items}
+                  pendingMessageIds={pendingMessageIds()}
+                  safeMode={store.state.safeMode}
+                  engineCircuits={store.state.engineCircuits}
+                  circuitNowMs={store.circuitNowMs()}
+                  autonomousPaused={store.state.autonomousPaused}
+                  autonomousTurnsSinceUser={store.state.autonomousTurnsSinceUser}
+                  autonomousPauseReason={store.state.autonomousPauseReason}
+                  lastError={store.state.lastError}
+                  isConnected={isConnected()}
+                  focusComposer={!!focusThreadId() && focusThreadId() === composerThread()?.id}
+                  onComposerFocused={() => setFocusThreadId(undefined)}
+                  hasProjectGoal={!!projectContext().docs.goal?.sections.length}
+                  loadingProject={
+                    !!store.state.projectId && store.state.loadedProjectId !== store.state.projectId
+                  }
+                  repositories={repositories()}
+                  onRequestCreateProject={(connect) => {
+                    setStartWithRepository(connect);
+                    setOpenNewProjectTick((n) => n + 1);
+                  }}
+                  draft={currentThreadDraft()}
+                  onDraftChange={handleDraftChange}
+                  modelDraftsByKey={modelDraftsByKey()}
+                  onModelDraftChange={(key, next) => {
+                    setModelDraftsByKey((prev) => {
+                      if (next === null) {
+                        if (!(key in prev)) {
+                          return prev;
+                        }
+                        const copy = { ...prev };
+                        delete copy[key];
+                        return copy;
+                      }
+                      return { ...prev, [key]: next };
+                    });
+                  }}
+                  appliedConfigByKey={appliedConfigByKey()}
+                  onAppliedConfigChange={(key, next) => {
+                    setAppliedConfigByKey((prev) => ({ ...prev, [key]: next }));
+                    const engine = composerThread()?.preferredEngine;
+                    if (engine && next.model)
+                      setRecentModels((prev) => rememberModel(prev, { engine, ...next }));
+                  }}
+                  onSendPrompt={handleSendPrompt}
+                  onBtwRequested={handleBtwRequested}
+                  onForkThread={handleForkThread}
+                  onStartArena={handleStartArena}
+                  onCancelTurn={handleCancelTurn}
+                  onSwitchEngine={handleSwitchEngine}
+                  onSelectThread={handleSelectThread}
+                  onResumeAutonomousLoop={handleResumeAutonomousLoop}
+                  onDismissError={() => store.clearError()}
+                  canControlThread={canControlThread()}
+                  composerBlockedReason={composerBlockedReason()}
+                  mediaArtifacts={store.state.mediaArtifacts}
+                  mediaDeliveryMode={store.state.mediaDeliveryMode}
+                  mediaSession={mediaSession}
+                />
+              }
+            >
+              {(arena) => (
+                <LazyPanelBoundary
+                  label="Loading comparison view…"
+                  title="Couldn't load comparison view."
+                >
+                  <ArenaSplitView
+                    repositories={repositories()}
+                    arena={arena()}
+                    threads={store.state.threads}
+                    turns={store.state.turns}
+                    diffs={store.state.diffs}
+                    diffLoading={store.state.diffLoading}
+                    diffError={store.state.diffError}
+                    diffReceivedCount={store.state.diffReceivedCount}
+                    worktrees={store.state.worktrees}
+                    safeMode={store.state.safeMode}
+                    lastError={store.state.lastError}
+                    isConnected={isConnected()}
+                    canManage={store.isCommandAllowed("AdoptArenaWinner")}
+                    items={store.state.items}
+                    timeline={store.state.timeline}
+                    canPreview={wsClient?.canPreview() ?? false}
+                    observePreviews={(id, receive) =>
+                      wsClient?.observePreviews(id, receive) ?? (() => {})
+                    }
+                    wsUrl={wsClient?.wsUrl ?? ""}
+                    onOpenInbox={() => openPanel("inspector")}
+                    onPreparePreview={preparePreview}
+                    onBackToChat={handleBackToChat}
+                    onSelectThread={handleSelectThread}
+                    onRequestDiff={handleRequestDiffForThread}
+                    onAdoptWinner={handleAdoptArenaWinner}
+                    onDiscardArena={handleDiscardArena}
+                    onDismissError={() => store.clearError()}
+                    verificationSpecs={store.state.verificationSpecs}
+                    verificationRuns={store.state.verificationRuns}
+                    reviewVerdicts={store.state.reviewVerdicts}
+                    canRunVerification={store.isCommandAllowed("RunVerification")}
+                    onRunVerification={handleRunVerification}
+                  />
+                </LazyPanelBoundary>
+              )}
+            </Show>
+          </main>
+          <RightInspector
+            visible={panels.right()}
+            onClose={panels.close}
+            activity={activity()}
+            onSelectArena={handleSelectArena}
+            onAcceptFailover={handleAcceptFailover}
+            onDismissFailover={handleDismissFailover}
+            connectionStatus={wsClient.status()}
+            reconnectAttempt={wsClient.reconnectAttempt()}
+            wsUrl={wsClient.wsUrl}
+            epoch={store.state.epoch}
+            seq={store.state.seq}
+            activeProject={activeProject()}
+            repositories={repositories()}
+            onRepositoryChange={handleRepositoryChange}
+            activeTurn={activeTurn()}
+            selectedThreadId={store.state.selectedThreadId}
+            threads={store.state.threads}
+            permissions={allPermissions()}
+            tasks={projectTasks()}
+            sharedContext={projectContext()}
+            engineCircuits={store.state.engineCircuits}
+            circuitNowMs={store.circuitNowMs()}
+            inboxPendingCount={store.state.inboxPendingCount}
+            autonomousPaused={store.state.autonomousPaused}
+            autonomousTurnsSinceUser={store.state.autonomousTurnsSinceUser}
+            worktree={selectedWorktree()}
+            localProjectsPath={store.state.localProjectsPath}
+            localChatsPath={store.state.localChatsPath}
+            reviewThread={reviewThread()}
+            reviewWorktree={reviewWorktree()}
+            onOpenThreadDiff={openThreadDiff}
+            diffError={store.state.diffError[reviewThread()?.id ?? ""]}
+            diff={selectedDiff()}
+            diffLoading={selectedDiffLoading()}
+            conflicts={selectedConflicts()}
+            conflictsByThread={store.state.conflicts}
+            prs={selectedPrs()}
+            prsByThread={store.state.prs}
+            defaultBaseBranch={reviewRepository()?.defaultBaseBranch ?? "main"}
+            isConnected={isConnected()}
+            isCreatingPr={isCreatingPr()}
+            reviewProposals={reviewProposals()}
+            onToggleProposals={() => openPanel("context", !reviewProposals())}
+            activeTab={rightTab()}
+            onActiveTabChange={openPanel}
+            selectedContextDoc={selectedContextDoc()}
+            onSelectedContextDocChange={setSelectedContextDoc}
+            goalDraft={currentGoalDraft()}
+            onGoalDraftChange={handleGoalDraftChange}
+            archNewSectionDraft={currentArchNewDraft()}
+            onArchNewSectionDraftChange={handleArchNewDraftChange}
+            archEditSectionDraft={currentArchEditDraft()}
+            onArchEditSectionDraftChange={handleArchEditDraftChange}
+            entryDraftsByDoc={currentEntryDraftsByDoc()}
+            pendingEntryDocs={currentPendingEntryDocs()}
+            onEntryDraftChange={handleEntryDraftChange}
+            prDraft={currentPrDraft()}
+            onPrDraftChange={handlePrDraftChange}
+            setupScriptDraft={currentSetupScriptDraft()}
+            isSavingSetupScript={isSavingCurrentSetupScript()}
+            onSetupScriptDraftChange={handleSetupScriptDraftChange}
+            taskViewMode={taskViewMode()}
+            onTaskViewModeChange={setTaskViewMode}
+            taskShowCancelled={taskShowCancelled()}
+            onTaskShowCancelledChange={setTaskShowCancelled}
+            manualWorkerCount={activity().manualWorkerCount}
+            hasUnsavedContextDraft={hasUnsavedContextDraft()}
+            hasUnsavedPrDraft={hasUnsavedPrDraft()}
+            onSelectThread={handleSelectThread}
+            onOpenCoordinatorForTask={handleOpenCoordinatorForTask}
+            onResolvePermission={handleResolvePermission}
+            onReconnect={() => {
               if (!disconnectedForMissingUrl) {
-                wsClient?.reconnectNow();
+                wsClient?.connect();
               }
             }}
-            onToggleBiometrics={(hostId, enabled) => {
-              triggerMobileHaptic("light");
-              Promise.resolve(
-                mobileBridge?.updateHostSettings(hostId, { biometricsEnabled: enabled }),
-              ).catch((err: unknown) => {
-                setMobileScanError(
-                  err instanceof Error && err.message
-                    ? err.message
-                    : "Biometric verification required. Remove and re-pair this host if biometrics are unavailable.",
-                );
-              });
-            }}
-            onUpdatePushSettings={handleMobileUpdatePushSettings}
+            onRequestDiff={handleRequestDiff}
+            onCreatePullRequest={handleCreatePullRequest}
+            onUpdateTaskStatus={handleUpdateTaskStatus}
+            onUpdateGoalDocument={handleUpdateGoalDocument}
+            onReplaceContextSection={handleReplaceContextSection}
+            onAppendContextEntry={handleAppendContextEntry}
+            onReviewContextProposal={handleReviewContextProposal}
+            onScheduleReminder={handleScheduleReminder}
+            onCancelReminder={handleCancelReminder}
+            onUpdateProjectSettings={handleUpdateProjectSettings}
+            authContext={authContext()}
+            subscriptions={projectSubscriptions()}
+            subscriptionsById={store.state.subscriptions}
+            pairedDevices={pairedDevicesList()}
+            tailscaleStatus={store.state.tailscaleStatus}
+            companionStatus={store.state.companionStatus}
+            daemonStatus={store.state.daemonStatus}
+            issuedDeviceToken={store.state.issuedDeviceToken}
+            issuedPairingTicket={store.state.issuedPairingTicket}
+            onBatchResolvePermissions={handleBatchResolvePermissions}
+            onCreateSubscription={handleCreateSubscription}
+            onToggleSubscription={handleToggleSubscription}
+            onPollSubscription={handlePollSubscription}
+            onDeleteSubscription={handleDeleteSubscription}
+            onConfigureTailscaleServe={(enabled) => wsClient?.configureTailscaleServe({ enabled })}
+            onConfigureCompanionTransports={(input) =>
+              wsClient?.configureCompanionTransports(input)
+            }
+            onIssueDeviceToken={handleIssueDeviceToken}
+            onIssueMobilePairingTicket={(input) =>
+              wsClient?.issueMobilePairingTicket(input).sent ?? false
+            }
+            onRevokeDeviceToken={(deviceId) => wsClient?.revokeDeviceToken({ deviceId })}
+            onDismissIssuedToken={() => wsClient?.dismissIssuedToken()}
+            onDismissPairingTicket={() => wsClient?.dismissPairingTicket()}
+            onBeginDrain={() => wsClient?.beginDaemonDrain({ reason: "update" })}
+            turns={store.state.turns}
+            verificationSpecs={store.state.verificationSpecs}
+            verificationRuns={store.state.verificationRuns}
+            reviewVerdicts={store.state.reviewVerdicts}
+            decisions={projectDecisions()}
+            executionPlans={store.state.executionPlans}
+            executionPlanNodes={store.state.executionPlanNodes}
+            integrationTrains={store.state.integrationTrains}
+            workspaceVerificationRuns={store.state.workspaceVerificationRuns}
+            liveManifestSha256ByThread={store.state.liveManifestSha256ByThread}
+            onUpdateVerificationSpec={handleUpdateVerificationSpec}
+            onRunVerification={handleRunVerification}
+            onResolveDecision={handleResolveDecision}
           />
-        </LazyPanelBoundary>
-      </Show>
+        </div>
 
-      <Show when={pendingAuthGate()}>
-        {(state) => (
-          <LazyPanelBoundary modal title="Couldn't load pairing screen.">
-            <RemotePairingGate
-              authState={state()}
-              hadToken={wsClient?.hasPairingToken() ?? false}
-              onSubmitToken={(token) => wsClient?.authenticateWithPairingToken(token)}
+        <MobileBottomNav
+          activeTab={activeMobileNavTab()}
+          attentionCount={activity().attention}
+          showHostsTab={mobileBridge !== null}
+          workDisabled={store.state.projectId === CHAT_SCOPE}
+          onSelectTab={handleSelectMobileTab}
+        />
+
+        <Show when={mobileBridge !== null && mobileHostsOpen()}>
+          <LazyPanelBoundary
+            modal
+            title="Couldn't load Hosts sheet."
+            onDismiss={() => setMobileHostsOpen(false)}
+          >
+            <MobileHostsSheet
+              open={mobileHostsOpen()}
+              hosts={mobileHosts()}
+              activeHostId={mobileActiveHostId()}
+              activeRouteLabel={mobileActiveRouteLabel()}
+              pushSettings={mobilePushSettings()}
+              scanningQr={mobileScanningQr()}
+              scanError={mobileScanError()}
+              onClose={() => setMobileHostsOpen(false)}
+              onSelectHost={(hostId) => {
+                triggerMobileHaptic("light");
+                Promise.resolve(mobileBridge?.selectHost(hostId)).catch(() => {});
+                setMobileHostsOpen(false);
+              }}
+              onRemoveHost={(hostId) => {
+                triggerMobileHaptic("warning");
+                Promise.resolve(mobileBridge?.removeHost(hostId)).catch(() => {});
+              }}
+              onScanPairingQr={handleMobileScanQr}
+              onReconnectNow={() => {
+                if (!disconnectedForMissingUrl) {
+                  wsClient?.reconnectNow();
+                }
+              }}
+              onToggleBiometrics={(hostId, enabled) => {
+                triggerMobileHaptic("light");
+                Promise.resolve(
+                  mobileBridge?.updateHostSettings(hostId, { biometricsEnabled: enabled }),
+                ).catch((err: unknown) => {
+                  setMobileScanError(
+                    err instanceof Error && err.message
+                      ? err.message
+                      : "Biometric verification required. Remove and re-pair this host if biometrics are unavailable.",
+                  );
+                });
+              }}
+              onUpdatePushSettings={handleMobileUpdatePushSettings}
             />
           </LazyPanelBoundary>
-        )}
-      </Show>
-    </div>
+        </Show>
+
+        <Show when={pendingAuthGate()}>
+          {(state) => (
+            <LazyPanelBoundary modal title="Couldn't load pairing screen.">
+              <RemotePairingGate
+                authState={state()}
+                hadToken={wsClient?.hasPairingToken() ?? false}
+                onSubmitToken={(token) => wsClient?.authenticateWithPairingToken(token)}
+              />
+            </LazyPanelBoundary>
+          )}
+        </Show>
+      </div>
+    </MediaUiContext.Provider>
   );
 }
