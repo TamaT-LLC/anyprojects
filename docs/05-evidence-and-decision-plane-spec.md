@@ -1,6 +1,6 @@
 # 05. Evidence Plane & Cognitive-Compression Orchestrator 設計仕様書
 
-本書は **AnyProjects (`anyprojects` / `anyp`)** の Phase 7 / Phase 7.5 / Phase 8 にわたる正本設計仕様書である。Phase 0〜6 で確立したローカルファースト実行基盤（Pure Orchestrator・3層永続化・不可視 Git Checkpoint・異種4エンジン ACP・E2EE Mobile Companion）の上に、**独立検証基盤（Evidence Plane）** と **認知負荷圧縮型オーケストレーター（Decision Queue & Static Execution Plan）** を統合する。
+本書は **AnyProjects (`anyprojects` / `anyp`)** の Phase 7 / Phase 7.5 / Phase 8 / Phase 9 にわたる正本設計仕様書である。Phase 0〜6 で確立したローカルファースト実行基盤（Pure Orchestrator・3層永続化・不可視 Git Checkpoint・異種4エンジン ACP・E2EE Mobile Companion）の上に、**独立検証基盤（Evidence Plane）**・**認知負荷圧縮型オーケストレーター（Decision Queue & Static Execution Plan）**・**成果物メディア基盤（Media Artifact Plane）** を統合する。
 
 ---
 
@@ -47,6 +47,11 @@ flowchart LR
 * **`INV-PLN-001`（検証可能リポジトリ限定の浅い静的 Execution Plan）**: Phase 7.5 の `ExecutionPlan` は任意深さの動的グラフや再帰的サブプランを禁止し、`VerificationSpec` 設定済み Git リポジトリを対象とする非巡回・単階層・ノード数上限（`MAX_PLAN_NODES = 8`, `MAX_PLAN_DEPTH = 3`）・単一先行チェックポイント継承の静的プランに限定する。
 * **`INV-PLN-002`（Verified Fan-in Barrier）**: 依存先 `dependsOn` を持つ後続ノードは、先行ノードが自己申告 `done` ではなく該当ステージの **`verified`（`contract` なら `contract_partial` 以上の合格、`implement` なら `full_adoptable` 合格、`audit` なら `ReviewVerdictRecorded`）** に到達するまで絶対に起動しない。
 
+#### Media Artifact 不変条件（`INV-MED`）
+* **`INV-MED-001`（E2EE メディア境界のサーバー側強制）**: [02-backend-and-data-spec.md §7](./02-backend-and-data-spec.md#7-media-artifact-cas-と成果物メディア配信) に従い、`deliveryTransport === "e2ee"` の接続に対して平文 HTTP 配信チケット（`media.issueTicket`）を発行してはならない。
+* **`INV-MED-002`（検証メディアの実行中生成証明）**: 検証サンドボックスから自動回収する `MediaArtifact` は、検証コマンド実行前の事前マニフェストと比較して**実行中に新規生成または内容更新されたファイルのみ**に限定し、Worker があらかじめ Git ツリーにコミットした画像・動画を検証実行の証拠として混入させない。回収処理の警告・容量超過は検証の合否や `adoptable` 判定を一切変更しない。
+* **`INV-MED-003`（Untrusted メディアのゼロ・プリフェッチ）**: `trustLevel` は常にサーバー側の Thread / VerificationRun から導出し、`trustLevel === "untrusted"` のメディアはユーザーの明示操作前にチケット発行・チャンク転送・デコード・変換を起動しない。
+
 ### 1.3 明示的 Anti-goals（採用しない方向性）
 
 人間のメタ認知負荷（オーケストレーター自体の挙動を監視・デバッグする負荷）を増やさないため、以下は明確に却下する。
@@ -78,7 +83,9 @@ flowchart LR
   （これら以外のビルド／テストエコシステムを用いるリポジトリでは、`UpdateRepositoryVerificationSpec` 時にカスタム `surfaceGlobs` の明示設定を推奨し、設定可能とする）
 * **既定のテストファイルパターン（`DEFAULT_TEST_FILE_GLOBS` — 多言語網羅）**:
   `**/*.test.*`, `**/*.spec.*`, `**/*_test.*`, `**/test_*.py`, `**/*Test.java`, `**/*Tests.java`, `**/*Test.kt`, `**/test/**`, `**/tests/**`, `**/__tests__/**`
-* **`specHash`**: `commands`・`verificationSurfaceGlobs`・`testFileGlobs` をキーソート済み正規化 JSON にシリアライズした SHA-256 hex。
+* **任意の検証成果物メディア収集パターン（`artifactGlobs?: readonly string[]`）**:
+  省略時は既定パターン（`test-results/**/*.{png,jpg,jpeg,webp,gif,avif,mp4,webm,mov}`, `playwright-report/data/**/*.{png,jpg,jpeg,webp,mp4,webm}`, `artifacts/**/*.{png,jpg,jpeg,webp,mp4,webm}`）を用いる。既存リポジトリの `specHash` 後方互換を壊さないよう、**`artifactGlobs` が明示指定された場合にのみ正規化 JSON の `specHash` 入力へ含める**（未指定時は従来と同一ハッシュを維持）。
+* **`specHash`**: `commands`・`verificationSurfaceGlobs`・`testFileGlobs`（および明示指定時のみ `artifactGlobs`）をキーソート済み正規化 JSON にシリアライズした SHA-256 hex。
 
 ### 2.2 Turn 完了境界での発火と 1段 `git merge-tree` 独立検証ランナー
 
@@ -152,15 +159,15 @@ sequenceDiagram
      * `"none"`: `(deny network*)` でループバックも含め全遮断（自動実行可）。
      * `"loopback"`（既定）: 外部ネットワークへの通信を全面拒否しつつ、単体テスト用のループバックエフェメラルポート bind/connect のみを許可し、**デーモンの全待受ポート（WS / E2EE / Arena Preview）への outbound connect を個別に明示拒否**（＋ `local-ws.token` で二重遮断）する（自動実行・Base 追従対象）。
      * `"full"`: 都度の人間承認必須（デーモン全待受ポート・実 `$HOME` 機密パス・`<dataDir>` 拒否、書込先 `<sandboxDir>` 限定は維持）。なお `sandbox-exec` のポリシー違反に起因するプロセス異常終了が検知された場合はコード不良（`command_exit`）ではなく `status = 'error'`（`errorKind = 'sandbox_policy_violation'`）に分類し、無駄な自動修復ターンを回さない。
-   * `HOME=<sandboxDir>/.home`（空ディレクトリ）、`TMPDIR=<sandboxDir>/.tmp` を設定する。
+   * `HOME=<sandboxDir>/.home`（空ディレクトリ）、`TMPDIR=<sandboxDir>/.tmp` を設定する。Playwright 等のブラウザ検証が隔離 `HOME` 下でもホスト導入済みブラウザを参照できるよう、ホスト側に既定の Playwright キャッシュ（例: `~/Library/Caches/ms-playwright`）または `PLAYWRIGHT_BROWSERS_PATH` が存在する場合は、書き込み禁止（SBPL Read-only）のまま `PLAYWRIGHT_BROWSERS_PATH` をサンドボックス環境へ伝搬する。
    * OS サンドボックス自体が利用できない環境での承認要求（`sandbox_mode = 'human_approved_unsandboxed'`）では、ファイルシステム隔離および `local-ws.token` 読取保護が効かない高リスク実行（`riskLevel: "critical"`）であることを承認 `Decision` カードに明示警告として表示し、承認権限も **`full` / `local` 限定（`supervisor` 不可・ロック画面クイック承認不可）** とする。
 2. **合成ツリーの Git GC 保護（不可視 Verified Ref ピン留め）**:
    `git merge-tree --write-tree` が生成した `mergedTreeHash` が採用待ちや `audit` 起動前に `git gc` で回収されないよう、クリーン合成成功直後に `Semaphore(1)` 下で `verifiedCommitSha = git commit-tree <mergedTreeHash> -p <baseSha> -p <checkpointCommit>` を生成して **`refs/anyprojects/verified/<threadId>/<runId>`** に `update-ref` ピン留めする（スレッドまたはプロジェクトがゴミ箱期限切れ・完全破棄される際に清掃）。
 3. **モノレポ `workspace:*` 旧コード参照の防止**:
    `<sandboxDir>` に `mergedTreeHash` を展開する際、元チェックアウトの `node_modules` を丸ごとシンボリックリンクしてはならない（`pnpm` の `workspace:*` 相対リンクが元チェックアウト側の旧パッケージ実体を指し、`mergedTreeHash` 上のパッケージ変更がテストされないため）。
    * パッケージマネージャのローカルストア／キャッシュを用いたオフライン再リンク（例: `pnpm install --offline --frozen-lockfile --ignore-scripts`、`--ignore-scripts` によりライフサイクルスクリプト RCE を遮断）、または外部バイナリキャッシュのみを共有しつつ全ワークスペースパッケージの `realpath` が `<sandboxDir>` 内に解決されることを検証実行前に機械検査する。
-4. **秘密環境変数の剥奪とプロセス回収**:
-   `ANYPROJECTS_*`、`ANTHROPIC_*`、`OPENAI_*`、`GEMINI_*`、`GOOGLE_*`、`XAI_*`、`GH_TOKEN`、`GITHUB_TOKEN`、`SLACK_*`、`AWS_*`、`SSH_AUTH_SOCK` 等をすべて剥奪し、`process-shim`（`setsid` + lifeline pipe）によりタイムアウト・強制終了時に孫プロセスまで確実に回収する。完了・中断・起動時リカバリ Step 3 で `<sandboxDir>` を削除する。
+4. **秘密環境変数の剥奪・プロセス回収・検証メディア回収**:
+   `ANYPROJECTS_*`、`ANTHROPIC_*`、`OPENAI_*`、`GEMINI_*`、`GOOGLE_*`、`XAI_*`、`GH_TOKEN`、`GITHUB_TOKEN`、`SLACK_*`、`AWS_*`、`SSH_AUTH_SOCK` 等をすべて剥奪し、`process-shim`（`setsid` + lifeline pipe）によりタイムアウト・強制終了時に孫プロセスまで確実に回収する。全プロセス終了後・`<sandboxDir>` 削除直前の単一フェーズ（`passed` / `failed` / `timeout` 共通、`aborted` 時はスキップ）で、コマンド実行前マニフェストから新規・更新された対象メディアのみを [単一 `fd` 検証付き Harvester](./02-backend-and-data-spec.md#7-media-artifact-cas-と成果物メディア配信) で CAS へ退避し、`VerificationRecorded` と同一トランザクションで記録した後に `<sandboxDir>` を削除する（起動時リカバリ Step 3 でも残存 `<sandboxDir>` と未参照 staging を清掃）。
 5. **`logDigest` の正規化**:
    終了コード・失敗コマンド ID・出力末尾 16KB から ISO 時刻・経過時間・PID・`<sandboxDir>` パスをマスクした SHA-256 を `logDigest` とする。
 
@@ -607,6 +614,12 @@ CREATE TABLE routing_outcomes (
 * **`AC-802`（Cross-Repo 連動プラン）**: `ExecutionPlan` ノードの複数 `repoId` 指定により、API リポの `contract` 合格をバリアとして Web / API 両リポの `implement` を並列実行し、連動 PR セットを生成する。
 * **`AC-803`（Outcome-fed Routing 推薦）**: 十分な標本数が蓄積されたスロットに対して、`routing_outcomes` から交絡を分離した実績スコアを算出し、人間承認付きのプリセット推薦として提示する。
 * **`AC-804`（Red→Green バグ再現証明 & Non-Git マニフェスト整合）**: バグ修正タスクで「同一再現テストが `baseSha` で Fail し `mergedTreeHash` で Pass した」ことを刻む Red→Green 証拠種別、および Non-Git Workspace 専用の別ラベル（SHA-256 マニフェスト束縛）検証を追加する。
+
+#### Phase 9：Media Artifact 基盤（「生成メディア・Playwright 失敗録画・リモート閲覧を一気通貫で確認できる」）
+* **`AC-901`（Phase 9A — 単一 `fd` Harvester・CAS クォータ/GC・検証メディア原子記録）**: シンボリックリンク差し替え・ハードリンク（`nlink > 1`）・ディレクトリ脱出・偽装拡張子が `openVerifiedArtifact` + Magic Byte 検査で拒否され、検証前にコミットされた画像は `INV-MED-002` マニフェスト比較で除外され、Playwright 失敗録画が `<sandboxDir>` 削除後も `VerificationRecorded` と同一トランザクションで再生可能に残る。5 GiB クォータ超過時は Lease / 配信中ファイルを保護したまま `MediaArtifactsEvicted` で安全に退避される。
+* **`AC-902`（Phase 9A — トランスポート強制分離・Direct HTTP `Range`・Web 3画面統合）**: `deliveryTransport === "e2ee"` 接続からの `media.issueTicket` がサーバー側で `FORBIDDEN` 拒否され、プロキシヘッダ付き接続での `local` チケット利用も拒否される。ローカル（Electron `file://` 含む）および直接リモート接続では `/media/:id` が `206 Partial Content` でシーク再生でき、端末失効・Archive/Trash 移動・デーモン終了時に進行中ストリームが即時切断される。Timeline・EvidenceCard・DiffViewer（Git Blob OID 固定 Before/After）で表示でき、`untrusted` メディアは明示クリックまで通信ゼロを維持する。
+* **`AC-903`（Phase 9B — Mobile E2EE 32 KiB チャンク配信 & RAM-only 破棄）**: `ap-e2ee-v1` 上の `32 KiB` チャンク転送が `64 KiB` バックプレッシャー閾値と協調して会話ストリームを阻害せず、LAN ⇄ Tunnel 経路切替時も取得済み `byteOffset` から再開して `sha256` 一致後に再生でき、ホスト切替・端末失効・バックグラウンド遷移で全 `Blob URL` が即時 `revokeObjectURL` される。
+* **`AC-904`（Phase 9C — OS サンドボックス隔離 `ffmpeg` WebM→MP4 変換）**: iOS クライアントからの WebM 再生要求時に、ネットワーク遮断・`<dataDir>` / `$HOME` 読取禁止の専用 `sandbox-exec` + `process-shim` 下で単一入力ファイルのみを H.264 MP4 へ single-flight 変換キャッシュでき、`ffmpeg` 未導入環境ではエラーなく `transcode_unavailable` 案内へフォールバックする。
 
 ### 8.2 既存コードベースへの接続マップ
 

@@ -45,12 +45,14 @@
   * `{ t: "stream.reset", mid, text }`: 表示スレッド切替時や一時切断からの delta catch-up 再接続時に、進行中メッセージの最新全文を一発で同期する（複雑な途中 offset 再開分岐を持たない）。
   * `{ t: "body", mid, text }`: 万一クライアント側で `text.length !== len` が発生した際の自己修復レスポンス。
   * `{ t: "arenaPreview", requestId, arenaId, previews }` で各案の `threadId` と `kind` を返す。`site`・`image` のときは一時 URL、入口の相対パス `entry`、更新時刻 `modifiedAt` を含む。`unavailable` のときは `reason` で Worktree なし、ビルド待ち、成果物なし、読み取り不可を区別する。
+  * `{ t: "mediaTicket", requestId, url, expiresAt }` / `{ t: "mediaOpened", requestId, transferId, mimeType, totalBytes, sha256 }` / `{ t: "mediaChunk", requestId, transferId, offset, dataBase64Url, eof }` / `{ t: "mediaError", requestId, code, message }`: [Media Artifact 配信](./02-backend-and-data-spec.md#7-media-artifact-cas-と成果物メディア配信) 用の応答フレーム。スナップショット（スレッド・検証 Run ごとに直近最大 50 件、過去分はページング取得）にはサーバーが決定した `mediaDeliveryMode: "direct_http" | "e2ee_chunk"` を含め、`delta` の `ProjectionOp` として `mediaArtifact.recorded` / `mediaArtifact.evicted` を配信する。
   * `{ t: "mobile.pairingTicketIssued", commandId, qrPayload }`: `IssueMobilePairingTicket` を発行したローカル接続にのみ返すワンタイム QR ペアリング情報。
   * `{ t: "system", event }`: `DeviceTokenIssued` / `DeviceTokenRevoked` / `TailscaleStatusUpdated` / `DaemonDrainChanged` / `CompanionTransportStatusUpdated` / `CompanionRoutesUpdated` のデーモン全体イベント。
 * **Client -> Server (`ClientFrame`)**:
   * `{ t: "subscribe", projectId, epoch?, lastSeq?, liveThreads }`
   * `{ t: "requestBody", mid }`
   * `{ t: "requestArenaPreview", requestId, arenaId }` と `{ t: "releaseArenaPreview", requestId }` はローカル限定の一時的な要求。遅れて届いた古い応答・解放要求は無視する。
+  * `{ t: "media.issueTicket", requestId, target }`（`local` / `direct_remote` 専用、`e2ee` ではサーバー拒否）および `{ t: "media.open", requestId, artifactId, preferMp4? }` / `{ t: "media.readChunk", requestId, transferId, offset, length }` / `{ t: "media.close", transferId }`（`e2ee` チャンク転送用、リモートの `supervisor` スコープでも閲覧可）。
   * `{ t: "clientPresence", foreground }`: モバイルシェル等のフォアグラウンド／バックグラウンド状態をサーバーへ通知し、Push 配信抑止の判断に用いる。
   * `{ t: "command", commandId, payload }`（ユーザー発話時はクライアント生成の ULID をそのまま正式 `messageId` 兼冪等キーとして渡す）
 * **E2EE トランスポート外枠 (`E2eeHandshakeFrame`)**:
@@ -80,11 +82,16 @@
 * **Arena のプレビュー** は [接続中だけ有効な配信](./02-backend-and-data-spec.md#6-arena-プレビューの配信) を使う。URL はコンポーネント内だけに置き、Store や `sessionStorage` に保存しない。プレビュー応答は現在の要求と比較 ID が一致し、形式検査を通過したときだけ表示する。8秒で応答がなければ解放し、要約から作業を続けられる。
 * iframe は `sandbox="allow-scripts"` と `referrerpolicy="no-referrer"` を指定し、初めて表示されるときに読み込む。表示モードやペイン幅の切り替えでは同一の iframe を維持する。同期対象は管理下のページのみ。送信元ウィンドウと不透明な Origin を確認し、0〜1 の有限なスクロール率だけを相手へ渡す。手動で添付できるのは `localhost`、`127.0.0.1`、`[::1]` のポート付き HTTP(S) URL に限る。認証情報・クエリ・フラグメント、UI・デーモンや他案と同じポートは拒否する。
 * **会話履歴** のグループ化は ID、発話の境界とツール状態から計算する。メッセージ本文のコピーを作らず、ストリーム更新で表示グループを作り直さない。
+* **成果物メディアの再生と RAM-only ライフサイクル**:
+  * Direct HTTP 経路で `<video>` 視聴中に短命チケットが期限切れ（`403`）になった場合は、`currentTime` と再生状態を保持したまま新チケットを再取得して再開する。
+  * E2EE 経路およびモバイルシェルでは単一の `MediaSessionManager` が `(hostId, artifactId, sha256, byteOffset)` 単位で転送を管理し、経路ハンドオフ（`switchEndpoint`）時は取得済み `byteOffset` から再開して完了時に `sha256` を照合する。RAM 上の `Blob` キャッシュには LRU 上限（画像合計 32 MiB、動画は同時 1 件・最大 48 MiB）を設け、**ホスト切替・端末失効・バックグラウンド遷移時は即座に進行中転送を中断し、`<img / video src>` を外した上で全 `URL.revokeObjectURL` を実行**する。
+  * `trustLevel === "untrusted"` の成果物は、全表示経路（Media Strip・Markdown・Evidence・Diff・自動プリフェッチ）共通のゲートを通し、ユーザーの明示クリック前にチケット発行・`media.open`・プリフェッチ・`src`/`poster` 設定を行わない。
 
 ### 2.2 ストリーミング Markdown & Shiki レンダリング規約
 * ストリーミング中と確定後で別々のレンダラに切り替えるとレイアウトシフト（高さ変動によるチラつき）が発生するため、**最初から最後まで同一のブロック分割 Markdown レンダラ**を使用する。
 * 閉じられた確定済みブロック（段落・完了したコードブロック）はメモ化して再パースせず、末尾の進行中ブロック1つだけを再パースする。
 * コードブロックは等幅フォント・固定 `line-height` のプレーンテキストとして即座に高さを確定描画し、Web Worker 上の Shiki が生成したトークン色情報（CSS クラス／インラインカラー）のみを後から非同期適用する（行高が変わらないためレイアウトシフトゼロ）。
+* インライン画像構文 `![alt](path)` はリンク構文より先に評価し、`(turnId, relativePath)` が当該ターンの登録済み `MediaArtifact` に一致する場合のみ `artifactId` に固定解決して `width` / `height` 付きで描画する（外部 `http(s)://` 画像の自動取得は行わずテキスト／リンク扱いに留める）。
 
 ---
 
