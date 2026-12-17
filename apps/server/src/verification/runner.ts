@@ -1,21 +1,27 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
   DEFAULT_VERIFICATION_COMMAND_STAGES,
   DEFAULT_VERIFICATION_NETWORK_MODE,
   EMPTY_TEST_DELTA_SUMMARY,
   type PlanNodeStage,
+  type ProofMode,
+  type RedGreenProof,
   type RepositoryVerificationSpec,
   type TestDeltaSummary,
   type TrustLevel,
+  type VerificationCommandSpec,
   type VerificationRequestedScope,
   type VerificationRun,
   type VerificationSandboxMode,
 } from "@anyprojects/contracts";
 import {
   buildVerifiedRefName,
+  chunkPathsByByteBudget,
   createIsolatedGitEnv,
   defaultRepoSemaphorePool,
   GitCheckpointService,
@@ -114,6 +120,119 @@ async function buildVerificationCommitIdentityEnv(repoPath: string): Promise<Nod
   return env;
 }
 
+async function runGitUpdateIndexInfo(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  records: readonly string[],
+  signal?: AbortSignal,
+): Promise<void> {
+  if (records.length === 0) {
+    return;
+  }
+  const payload = `${records.join("\0")}\0`;
+  await new Promise<void>((resolvePromise, rejectPromise) => {
+    const child = spawn("git", ["update-index", "-z", "--index-info"], {
+      cwd,
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+      ...(signal ? { signal } : {}),
+    });
+    const stderrChunks: Buffer[] = [];
+    let settled = false;
+    const finish = (err?: Error) => {
+      if (!settled) {
+        settled = true;
+        if (err) {
+          rejectPromise(err);
+        } else {
+          resolvePromise();
+        }
+      }
+    };
+    child.stderr.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
+    child.on("error", (err) => finish(err instanceof Error ? err : new Error(String(err))));
+    child.stdin.on("error", () => undefined);
+    child.on("close", (code) => {
+      if (code === 0) {
+        finish();
+      } else {
+        const detail = Buffer.concat(stderrChunks).toString("utf8").trim();
+        finish(new Error(`git update-index -z --index-info failed (exit ${code}): ${detail}`));
+      }
+    });
+    child.stdin.end(payload, "utf8");
+  });
+}
+
+async function constructRedTreeHash(params: {
+  readonly repoPath: string;
+  readonly baseSha: string;
+  readonly mergedTreeHash: string;
+  readonly reproTestPaths: readonly string[];
+  readonly signal?: AbortSignal;
+}): Promise<string> {
+  const { repoPath, baseSha, mergedTreeHash, reproTestPaths, signal } = params;
+  const cmdOpts = signal ? { signal } : {};
+  const commonRes = await runGit(repoPath, ["rev-parse", "--git-common-dir"], cmdOpts);
+  const rawCommonDir = commonRes.stdout.trim();
+  const absCommonDir = isAbsolute(rawCommonDir) ? rawCommonDir : resolve(repoPath, rawCommonDir);
+  const realCommonDir = await realpath(absCommonDir);
+
+  const tmpIdxDir = await mkdtemp(join(tmpdir(), "anyprojects-red-idx-"));
+  const tmpIdxPath = join(tmpIdxDir, "index");
+  try {
+    const env: NodeJS.ProcessEnv = {
+      ...createIsolatedGitEnv(),
+      GIT_DIR: realCommonDir,
+      GIT_INDEX_FILE: tmpIdxPath,
+    };
+    await runGit(repoPath, ["read-tree", `${baseSha}^{tree}`], { ...cmdOpts, env });
+
+    const indexInfoRecords: string[] = [];
+    const seenPaths = new Set<string>();
+    for (const chunk of chunkPathsByByteBudget(reproTestPaths)) {
+      const lsRes = await runGit(
+        repoPath,
+        ["--literal-pathspecs", "ls-tree", "-r", "-z", mergedTreeHash, "--", ...chunk],
+        { ...cmdOpts, env, trimOutput: false },
+      );
+      for (const record of lsRes.stdout.split("\0")) {
+        if (record.length === 0) {
+          continue;
+        }
+        const tabIdx = record.indexOf("\t");
+        if (tabIdx <= 0) {
+          continue;
+        }
+        const meta = record.slice(0, tabIdx).trim().split(/\s+/);
+        const mode = meta[0] ?? "";
+        const oid = meta[2] ?? "";
+        const filePath = record.slice(tabIdx + 1);
+        if (mode && oid && filePath) {
+          indexInfoRecords.push(`${mode} ${oid}\t${filePath}`);
+          seenPaths.add(filePath);
+        }
+      }
+    }
+
+    if (seenPaths.size === 0) {
+      throw new Error(
+        `None of the reproduction test paths (${reproTestPaths.join(", ")}) were found in mergedTreeHash ${mergedTreeHash}`,
+      );
+    }
+
+    await runGitUpdateIndexInfo(repoPath, env, indexInfoRecords, signal);
+    const writeRes = await runGit(repoPath, ["write-tree"], { ...cmdOpts, env });
+    const redTreeHash = writeRes.stdout.trim();
+    if (!HEX_OID_RE.test(redTreeHash)) {
+      throw new Error(`Invalid redTreeHash produced by git write-tree: ${redTreeHash}`);
+    }
+    return redTreeHash;
+  } finally {
+    await rm(tmpIdxDir, { recursive: true, force: true });
+  }
+}
+
 export interface VerificationRunnerOptions {
   readonly semaphores?: RepoSemaphorePool;
   readonly checkpoints?: GitCheckpointService;
@@ -147,6 +266,8 @@ export interface RunVerificationOptions {
   readonly spec: RepositoryVerificationSpec;
   readonly requestedScope?: VerificationRequestedScope;
   readonly planStage?: PlanNodeStage | null;
+  readonly proofMode?: ProofMode;
+  readonly reproCommandIds?: readonly string[];
   readonly trustLevel?: TrustLevel;
   readonly lockUpstreamTests?: boolean;
   readonly lockedTestPaths?: readonly string[];
@@ -621,12 +742,82 @@ export class VerificationRunner {
       });
     }
 
+    const proofMode: ProofMode = options.proofMode ?? "standard";
+    const redGreenRequired = proofMode === "red_green";
+    const reproTestPaths = [...(testDelta.touchedTestPaths ?? [])];
+    let reproCommands: readonly VerificationCommandSpec[] = targetCommands;
+    if (redGreenRequired && options.reproCommandIds && options.reproCommandIds.length > 0) {
+      const requestedReproIds = new Set(options.reproCommandIds);
+      reproCommands = targetCommands.filter((cmd) => requestedReproIds.has(cmd.id));
+    }
+    const resolvedReproCommandIds =
+      reproCommands.length > 0
+        ? reproCommands.map((cmd) => cmd.id)
+        : [...(options.reproCommandIds ?? [])];
+
+    if (redGreenRequired && reproTestPaths.length === 0) {
+      const proof: RedGreenProof = {
+        required: true,
+        satisfied: false,
+        reproCommandIds: resolvedReproCommandIds,
+        reproTestPaths: [],
+        baseSha,
+        redTreeHash: null,
+        mergedTreeHash,
+        redExitCode: null,
+        greenExitCode: null,
+        failureReason: "missing_repro_test_paths",
+      };
+      return makeTerminal({
+        status: "failed",
+        errorKind: "missing_repro_test_paths",
+        checkpointRef: effectiveCheckpointRef,
+        baseRef,
+        baseSha,
+        headTreeHash,
+        mergedTreeHash,
+        verifiedCommitSha,
+        testDelta,
+        redGreenProof: proof,
+      });
+    }
+
+    if (redGreenRequired && reproCommands.length === 0) {
+      const proof: RedGreenProof = {
+        required: true,
+        satisfied: false,
+        reproCommandIds: resolvedReproCommandIds,
+        reproTestPaths,
+        baseSha,
+        redTreeHash: null,
+        mergedTreeHash,
+        redExitCode: null,
+        greenExitCode: null,
+        failureReason: "missing_repro_commands",
+      };
+      return makeTerminal({
+        status: "failed",
+        errorKind: "missing_repro_commands",
+        checkpointRef: effectiveCheckpointRef,
+        baseRef,
+        baseSha,
+        headTreeHash,
+        mergedTreeHash,
+        verifiedCommitSha,
+        testDelta,
+        redGreenProof: proof,
+      });
+    }
+
     // Step 4: Check approval gate BEFORE running any command
     const osSandboxAvailable = isOsSandboxAvailable(options.osSandboxAvailableOverride);
     const sandboxMode: VerificationSandboxMode = osSandboxAvailable
       ? "os_sandbox"
       : "human_approved_unsandboxed";
-    const hasFullNetwork = targetCommands.some(
+    const commandsToCheckForNetwork = redGreenRequired
+      ? [...new Set([...targetCommands, ...reproCommands])]
+      : targetCommands;
+    const hasFullNetwork = commandsToCheckForNetwork.some(
       (cmd) => (cmd.networkMode ?? DEFAULT_VERIFICATION_NETWORK_MODE) === "full",
     );
 
@@ -687,7 +878,167 @@ export class VerificationRunner {
       });
     }
 
-    // Step 5: Materialize mergedTreeHash outside <dataDir> and execute commands inside sandbox + process-shim
+    // Step 5: Optional Red-phase verification for proofMode === "red_green"
+    let redTreeHash: string | null = null;
+    let redExitCode: number | null = null;
+    let redLogBuffer: Buffer | null = null;
+
+    if (redGreenRequired) {
+      redTreeHash = await this.semaphores.runExclusive(
+        lockKey,
+        () =>
+          constructRedTreeHash({
+            repoPath,
+            baseSha,
+            mergedTreeHash,
+            reproTestPaths,
+            ...(options.signal ? { signal: options.signal } : {}),
+          }),
+        options.signal,
+      );
+
+      const redExecRes = await runCommandsInVerificationSandbox({
+        runId: `${options.runId}-red`,
+        threadId: options.threadId,
+        repoPath,
+        mergedTreeHash: redTreeHash,
+        commands: reproCommands,
+        dataDir: options.dataDir,
+        verifyRoot: options.verifyRoot,
+        processScope: options.processScope,
+        ...(options.daemonPorts ? { daemonPorts: options.daemonPorts } : {}),
+        ...(options.blockedSocketPaths ? { blockedSocketPaths: options.blockedSocketPaths } : {}),
+        ...(options.osSandboxAvailableOverride !== undefined
+          ? { osSandboxAvailable: options.osSandboxAvailableOverride }
+          : {}),
+        sandboxMode,
+        ...(options.hostEnv ? { hostEnv: options.hostEnv } : {}),
+        ...(options.shimPath ? { shimPath: options.shimPath } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+      redLogBuffer = redExecRes.logBuffer;
+
+      if (redExecRes.status === "error") {
+        const logBlobSha256 = options.onLogOutput
+          ? await options.onLogOutput(redExecRes.logBuffer)
+          : null;
+        return makeTerminal({
+          status: "error",
+          checkpointRef: effectiveCheckpointRef,
+          baseRef,
+          baseSha,
+          headTreeHash,
+          mergedTreeHash,
+          verifiedCommitSha,
+          executedCommandIds: redExecRes.executedCommandIds,
+          exitCode: redExecRes.exitCode,
+          failedCommandId: redExecRes.failedCommandId,
+          errorKind: redExecRes.errorKind,
+          logBlobSha256,
+          logDigest: redExecRes.logDigest,
+          testDelta,
+          sandboxMode,
+          envFingerprint: redExecRes.envFingerprint,
+          redGreenProof: {
+            required: true,
+            satisfied: false,
+            reproCommandIds: resolvedReproCommandIds,
+            reproTestPaths,
+            baseSha,
+            redTreeHash,
+            mergedTreeHash,
+            redExitCode: redExecRes.exitCode,
+            greenExitCode: null,
+            failureReason: redExecRes.errorKind ?? "red_sandbox_error",
+          },
+        });
+      }
+
+      if (redExecRes.status === "passed" || redExecRes.exitCode === 0) {
+        const logBlobSha256 = options.onLogOutput
+          ? await options.onLogOutput(redExecRes.logBuffer)
+          : null;
+        return makeTerminal({
+          status: "failed",
+          errorKind: "red_passed_on_base",
+          checkpointRef: effectiveCheckpointRef,
+          baseRef,
+          baseSha,
+          headTreeHash,
+          mergedTreeHash,
+          verifiedCommitSha,
+          executedCommandIds: redExecRes.executedCommandIds,
+          exitCode: 0,
+          failedCommandId: null,
+          logBlobSha256,
+          logDigest: redExecRes.logDigest,
+          testDelta,
+          sandboxMode,
+          envFingerprint: redExecRes.envFingerprint,
+          redGreenProof: {
+            required: true,
+            satisfied: false,
+            reproCommandIds: resolvedReproCommandIds,
+            reproTestPaths,
+            baseSha,
+            redTreeHash,
+            mergedTreeHash,
+            redExitCode: 0,
+            greenExitCode: null,
+            failureReason: "red_passed_on_base",
+          },
+        });
+      }
+
+      if (
+        redExecRes.failureKind === "timeout" ||
+        redExecRes.failureKind === "signal" ||
+        redExecRes.exitCode === null
+      ) {
+        const logBlobSha256 = options.onLogOutput
+          ? await options.onLogOutput(redExecRes.logBuffer)
+          : null;
+        return makeTerminal({
+          status: "failed",
+          failureKind: redExecRes.failureKind,
+          checkpointRef: effectiveCheckpointRef,
+          baseRef,
+          baseSha,
+          headTreeHash,
+          mergedTreeHash,
+          verifiedCommitSha,
+          executedCommandIds: redExecRes.executedCommandIds,
+          exitCode: redExecRes.exitCode,
+          failedCommandId: redExecRes.failedCommandId,
+          logBlobSha256,
+          logDigest: redExecRes.logDigest,
+          testDelta,
+          sandboxMode,
+          envFingerprint: redExecRes.envFingerprint,
+          redGreenProof: {
+            required: true,
+            satisfied: false,
+            reproCommandIds: resolvedReproCommandIds,
+            reproTestPaths,
+            baseSha,
+            redTreeHash,
+            mergedTreeHash,
+            redExitCode: redExecRes.exitCode,
+            greenExitCode: null,
+            failureReason:
+              redExecRes.failureKind === "timeout"
+                ? "red_timed_out"
+                : redExecRes.failureKind === "signal"
+                  ? "red_signaled"
+                  : "red_non_exit_failure",
+          },
+        });
+      }
+
+      redExitCode = redExecRes.exitCode;
+    }
+
+    // Step 6: Materialize mergedTreeHash outside <dataDir> and execute commands inside sandbox + process-shim
     const execRes = await runCommandsInVerificationSandbox({
       runId: options.runId,
       threadId: options.threadId,
@@ -708,17 +1059,56 @@ export class VerificationRunner {
       ...(options.signal ? { signal: options.signal } : {}),
     });
 
-    const logBlobSha256 = options.onLogOutput ? await options.onLogOutput(execRes.logBuffer) : null;
+    const combinedLogBuffer =
+      redLogBuffer !== null
+        ? Buffer.concat([
+            Buffer.from("=== [red-phase] base + repro tests ===\n", "utf8"),
+            redLogBuffer,
+            Buffer.from("\n=== [green-phase] merged tree ===\n", "utf8"),
+            execRes.logBuffer,
+          ])
+        : execRes.logBuffer;
+
+    const logBlobSha256 = options.onLogOutput ? await options.onLogOutput(combinedLogBuffer) : null;
 
     const allSpecCommandsExecuted =
       options.spec.commands.length > 0 &&
       options.spec.commands.every((cmd) => execRes.executedCommandIds.includes(cmd.id));
 
+    const redGreenProof: RedGreenProof | undefined = redGreenRequired
+      ? execRes.status === "passed"
+        ? {
+            required: true,
+            satisfied: true,
+            reproCommandIds: resolvedReproCommandIds,
+            reproTestPaths,
+            baseSha,
+            redTreeHash,
+            mergedTreeHash,
+            redExitCode,
+            greenExitCode: 0,
+            failureReason: null,
+          }
+        : {
+            required: true,
+            satisfied: false,
+            reproCommandIds: resolvedReproCommandIds,
+            reproTestPaths,
+            baseSha,
+            redTreeHash,
+            mergedTreeHash,
+            redExitCode,
+            greenExitCode: execRes.exitCode,
+            failureReason: execRes.errorKind ?? execRes.failureKind ?? "green_failed",
+          }
+      : undefined;
+
     const adoptable =
       execRes.status === "passed" &&
       requestedScope === "full_adoptable" &&
       allSpecCommandsExecuted &&
-      !testDelta.upstreamLockedTestsTouched;
+      !testDelta.upstreamLockedTestsTouched &&
+      (!redGreenRequired || Boolean(redGreenProof?.satisfied));
 
     return {
       id: options.runId,
@@ -748,6 +1138,7 @@ export class VerificationRunner {
       conflictingFiles: [],
       sandboxMode,
       envFingerprint: execRes.envFingerprint,
+      ...(redGreenProof !== undefined ? { redGreenProof } : {}),
       startedAt,
       endedAt: this.now(),
     };

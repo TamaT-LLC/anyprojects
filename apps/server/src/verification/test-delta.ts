@@ -267,6 +267,7 @@ export async function computeTestDeltaSummary(
   );
 
   const touchedSurfaceSet = new Set<string>();
+  const touchedTestPathsSet = new Set<string>();
   const changedTestPaths: string[] = [];
   let testFilesAdded = 0;
   let testFilesModified = 0;
@@ -289,10 +290,12 @@ export async function computeTestDeltaSummary(
         const code = status[0];
         if (code === "A") {
           testFilesAdded += 1;
+          touchedTestPathsSet.add(filePath);
         } else if (code === "D") {
           testFilesDeleted += 1;
         } else {
           testFilesModified += 1;
+          touchedTestPathsSet.add(filePath);
         }
       }
     }
@@ -432,11 +435,13 @@ export async function computeTestDeltaSummary(
   }
 
   const touchedSurfacePaths = [...touchedSurfaceSet].sort();
+  const touchedTestPaths = [...touchedTestPathsSet].sort();
   return {
     ok: true,
     testDelta: {
       verificationSurfaceTouched: touchedSurfacePaths.length > 0,
       touchedSurfacePaths,
+      touchedTestPaths,
       upstreamLockedTestsTouched,
       testFilesAdded,
       testFilesModified,
