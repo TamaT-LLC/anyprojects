@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { constants } from "node:fs";
-import { chmod, mkdir, open, rename, rm, stat } from "node:fs/promises";
+import { chmod, mkdir, open, readdir, rename, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Readable } from "node:stream";
@@ -22,6 +22,7 @@ const LFS_POINTER_PREFIX = Buffer.from("version https://git-lfs.github.com/spec/
 const DEFAULT_MAX_CAPABILITIES = 2000;
 const DEFAULT_CAPABILITY_TTL_MS = 30 * 60 * 1000;
 const DEFAULT_MAX_MATERIALIZED = 64;
+const DEFAULT_MAX_CACHE_BYTES = 256 * 1024 * 1024;
 const HEADER_SNIFF_BYTES = 4096;
 
 export interface DiffBlobCapability {
@@ -64,6 +65,7 @@ export interface DiffBlobRegistryOptions {
   readonly maxEntries?: number;
   readonly ttlMs?: number;
   readonly maxMaterialized?: number;
+  readonly maxCacheBytes?: number;
   readonly now?: () => number;
 }
 
@@ -102,7 +104,9 @@ export class DiffBlobRegistry {
   private readonly maxEntries: number;
   private readonly ttlMs: number;
   private readonly maxMaterialized: number;
+  private readonly maxCacheBytes: number;
   private readonly now: () => number;
+  private totalCacheBytes = 0;
   private closed = false;
 
   constructor(options: DiffBlobRegistryOptions = {}) {
@@ -114,6 +118,7 @@ export class DiffBlobRegistry {
     this.maxEntries = Math.max(1, options.maxEntries ?? DEFAULT_MAX_CAPABILITIES);
     this.ttlMs = Math.max(1000, options.ttlMs ?? DEFAULT_CAPABILITY_TTL_MS);
     this.maxMaterialized = Math.max(1, options.maxMaterialized ?? DEFAULT_MAX_MATERIALIZED);
+    this.maxCacheBytes = Math.max(1, options.maxCacheBytes ?? DEFAULT_MAX_CACHE_BYTES);
     this.now = options.now ?? (() => Date.now());
   }
 
@@ -493,6 +498,21 @@ export class DiffBlobRegistry {
         message: inspected.message,
       };
     }
+    if (inspected.byteLength > this.maxCacheBytes) {
+      return {
+        ok: false,
+        errorCode: "TOO_LARGE",
+        message: `Git diff blob ${oid} (${inspected.byteLength} bytes) exceeds media-diff-cache limit (${this.maxCacheBytes} bytes)`,
+      };
+    }
+    this.evictMaterializedOverflow(inspected.byteLength);
+    if (this.totalCacheBytes + inspected.byteLength > this.maxCacheBytes) {
+      return {
+        ok: false,
+        errorCode: "TOO_LARGE",
+        message: `media-diff-cache byte ceiling (${this.maxCacheBytes} bytes) exceeded by active diff blobs`,
+      };
+    }
 
     await mkdir(this.cacheDir, { recursive: true, mode: 0o700 });
     const tmpTarget = join(this.cacheDir, `.tmp-${ulid()}`);
@@ -589,6 +609,7 @@ export class DiffBlobRegistry {
       refCount: 0,
     };
     this.materialized.set(key, entry);
+    this.totalCacheBytes += entry.byteLength;
     this.evictMaterializedOverflow();
 
     return {
@@ -603,26 +624,42 @@ export class DiffBlobRegistry {
     };
   }
 
-  private evictMaterializedOverflow(): void {
-    if (this.materialized.size <= this.maxMaterialized) {
-      return;
-    }
+  private evictMaterializedOverflow(reserveIncomingBytes = 0): void {
     for (const [key, entry] of this.materialized) {
-      if (this.materialized.size <= this.maxMaterialized) {
+      const withinCount = this.materialized.size <= this.maxMaterialized;
+      const withinBytes = this.totalCacheBytes + reserveIncomingBytes <= this.maxCacheBytes;
+      if (withinCount && withinBytes) {
         break;
       }
       if (entry.refCount > 0) {
         continue;
       }
       this.materialized.delete(key);
+      this.totalCacheBytes = Math.max(0, this.totalCacheBytes - entry.byteLength);
       void rm(entry.filePath, { force: true }).catch(() => undefined);
     }
+  }
+
+  /** Sweeps any residual files left in `media-diff-cache` after an unclean shutdown. */
+  async sweepStartupCache(): Promise<number> {
+    const entries = await readdir(this.cacheDir, { withFileTypes: true }).catch(() => []);
+    let removed = 0;
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) {
+        continue;
+      }
+      const target = join(this.cacheDir, entry.name);
+      await rm(target, { recursive: true, force: true }).catch(() => undefined);
+      removed += 1;
+    }
+    return removed;
   }
 
   async close(): Promise<void> {
     this.closed = true;
     this.capabilities.clear();
     this.materialized.clear();
+    this.totalCacheBytes = 0;
     await rm(this.cacheDir, { recursive: true, force: true }).catch(() => undefined);
   }
 }

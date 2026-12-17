@@ -8,7 +8,7 @@ import {
   readlinkSync,
   realpathSync,
 } from "node:fs";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -816,14 +816,14 @@ export async function runCommandsInVerificationSandbox(
     validateSandboxWorkspaceSymlinks(realWorkspaceDir, realSandboxDir);
 
     const harvestConfig = options.harvestMedia ? options.harvestMedia : null;
-    const artifactMatchers = harvestConfig
-      ? (harvestConfig.artifactGlobs ?? DEFAULT_VERIFICATION_ARTIFACT_GLOBS).map(
-          compileArtifactGlobMatcher,
-        )
+    const artifactGlobs = harvestConfig
+      ? (harvestConfig.artifactGlobs ?? DEFAULT_VERIFICATION_ARTIFACT_GLOBS)
       : [];
-    const preCommandManifest = harvestConfig
-      ? await buildPreCommandArtifactManifest(realWorkspaceDir, artifactMatchers)
-      : new Map<string, { readonly sha256: string | null; readonly size: number }>();
+    const artifactMatchers = artifactGlobs.map(compileArtifactGlobMatcher);
+    const artifactPrefixes = extractArtifactGlobPrefixes(artifactGlobs);
+    const preCommandManifest: PreCommandManifest = harvestConfig
+      ? await buildPreCommandArtifactManifest(realWorkspaceDir, artifactMatchers, artifactPrefixes)
+      : { entries: new Map(), truncated: false, warnings: [] };
 
     type CoreSandboxOutcome = Omit<
       RunCommandsInSandboxResult,
@@ -1070,6 +1070,7 @@ export async function runCommandsInVerificationSandbox(
       const harvested = await harvestVerificationMedia({
         realWorkspaceDir,
         matchers: artifactMatchers,
+        prefixes: artifactPrefixes,
         preCommandManifest,
         threadId: options.threadId,
         config: harvestConfig,
@@ -1177,15 +1178,122 @@ interface PreCommandManifestEntry {
   readonly size: number;
 }
 
+interface PreCommandManifest {
+  readonly entries: ReadonlyMap<string, PreCommandManifestEntry>;
+  readonly truncated: boolean;
+  readonly warnings: readonly string[];
+}
+
+/**
+ * Extracts static leading directory prefixes from artifact globs (e.g. `test-results` from
+ * `test-results/** /*.png`). Falls back to `[""]` (workspace root) only if any glob begins
+ * with a wildcard (`*`, `?`, `{`, `[`).
+ */
+export function extractArtifactGlobPrefixes(globs: readonly string[]): readonly string[] {
+  const rawPrefixes: string[] = [];
+  for (const glob of globs) {
+    const normalized = normalizePosixRepoPath(glob.trim());
+    if (!normalized) {
+      continue;
+    }
+    const segments = normalized.split("/");
+    const literalSegments: string[] = [];
+    for (const seg of segments) {
+      if (!seg || /[*?{[]/.test(seg)) {
+        break;
+      }
+      literalSegments.push(seg);
+    }
+    // Exclude the final literal filename if the entire glob has no wildcards (rare literal path).
+    if (literalSegments.length === segments.length && literalSegments.length > 0) {
+      literalSegments.pop();
+    }
+    if (literalSegments.length === 0) {
+      return [""];
+    }
+    rawPrefixes.push(literalSegments.join("/"));
+  }
+  const unique = Array.from(new Set(rawPrefixes)).sort((a, b) => a.length - b.length);
+  const minimal: string[] = [];
+  for (const prefix of unique) {
+    if (!minimal.some((parent) => prefix === parent || prefix.startsWith(`${parent}/`))) {
+      minimal.push(prefix);
+    }
+  }
+  return minimal;
+}
+
+async function traverseArtifactPrefixes(
+  realWorkspaceDir: string,
+  prefixes: readonly string[],
+): Promise<{
+  readonly files: ReadonlyArray<{
+    readonly relativePath: string;
+    readonly size: number;
+  }>;
+  readonly warnings: readonly string[];
+  readonly truncated: boolean;
+}> {
+  if (prefixes.length === 0) {
+    return { files: [], warnings: [], truncated: false };
+  }
+  if (prefixes.includes("")) {
+    const traversed = await traverseDirectoryNoSymlinks(realWorkspaceDir);
+    return {
+      files: traversed.files,
+      warnings: traversed.warnings,
+      truncated: traversed.truncated,
+    };
+  }
+  const files: Array<{ readonly relativePath: string; readonly size: number }> = [];
+  const warnings: string[] = [];
+  let truncated = false;
+
+  for (const prefix of prefixes) {
+    const absPrefix = join(realWorkspaceDir, prefix);
+    let prefixStat: Awaited<ReturnType<typeof lstat>>;
+    try {
+      prefixStat = await lstat(absPrefix);
+    } catch {
+      // Directory does not exist yet (e.g. test-results/ before tests run): 0 pre-existing files.
+      continue;
+    }
+    if (prefixStat.isSymbolicLink()) {
+      warnings.push(`Skipped symbolic link artifact root ${prefix}`);
+      truncated = true;
+      continue;
+    }
+    if (!prefixStat.isDirectory()) {
+      continue;
+    }
+    const traversed = await traverseDirectoryNoSymlinks(absPrefix);
+    for (const w of traversed.warnings) {
+      warnings.push(w);
+    }
+    if (traversed.truncated) {
+      truncated = true;
+    }
+    for (const f of traversed.files) {
+      files.push({
+        relativePath: `${prefix}/${normalizePosixRepoPath(f.relativePath)}`,
+        size: f.size,
+      });
+    }
+  }
+
+  return { files, warnings, truncated };
+}
+
 async function buildPreCommandArtifactManifest(
   realWorkspaceDir: string,
   matchers: readonly RegExp[],
-): Promise<Map<string, PreCommandManifestEntry>> {
-  const manifest = new Map<string, PreCommandManifestEntry>();
+  prefixes: readonly string[],
+): Promise<PreCommandManifest> {
+  const entries = new Map<string, PreCommandManifestEntry>();
   if (matchers.length === 0) {
-    return manifest;
+    return { entries, truncated: false, warnings: [] };
   }
-  const traversed = await traverseDirectoryNoSymlinks(realWorkspaceDir);
+  const traversed = await traverseArtifactPrefixes(realWorkspaceDir, prefixes);
   for (const file of traversed.files) {
     const relPosix = normalizePosixRepoPath(file.relativePath);
     if (!matchers.some((m) => m.test(relPosix))) {
@@ -1195,18 +1303,23 @@ async function buildPreCommandArtifactManifest(
       rootDir: realWorkspaceDir,
       relativePath: file.relativePath,
     });
-    manifest.set(file.relativePath, {
+    entries.set(file.relativePath, {
       sha256: hashed?.sha256 ?? null,
       size: hashed?.size ?? file.size,
     });
   }
-  return manifest;
+  return {
+    entries,
+    truncated: traversed.truncated,
+    warnings: traversed.warnings,
+  };
 }
 
 async function harvestVerificationMedia(params: {
   readonly realWorkspaceDir: string;
   readonly matchers: readonly RegExp[];
-  readonly preCommandManifest: ReadonlyMap<string, PreCommandManifestEntry>;
+  readonly prefixes: readonly string[];
+  readonly preCommandManifest: PreCommandManifest;
   readonly threadId: string;
   readonly config: VerificationMediaHarvestConfig;
 }): Promise<{
@@ -1214,7 +1327,7 @@ async function harvestVerificationMedia(params: {
   readonly harvestWarnings: readonly string[];
   readonly releaseMediaLeases: () => void;
 }> {
-  const { realWorkspaceDir, matchers, preCommandManifest, threadId, config } = params;
+  const { realWorkspaceDir, matchers, prefixes, preCommandManifest, threadId, config } = params;
   const harvestedMedia: MediaArtifact[] = [];
   const harvestWarnings: string[] = [];
   const leaseReleases: Array<() => void> = [];
@@ -1234,7 +1347,16 @@ async function harvestVerificationMedia(params: {
   }
 
   try {
-    const traversed = await traverseDirectoryNoSymlinks(realWorkspaceDir);
+    for (const w of preCommandManifest.warnings) {
+      harvestWarnings.push(`Pre-command scan: ${w}`);
+    }
+    if (preCommandManifest.truncated) {
+      harvestWarnings.push(
+        "Pre-command artifact manifest was truncated; unseen paths will not be certified as newly generated (INV-MED-002)",
+      );
+    }
+
+    const traversed = await traverseArtifactPrefixes(realWorkspaceDir, prefixes);
     for (const w of traversed.warnings) {
       harvestWarnings.push(w);
     }
@@ -1257,7 +1379,13 @@ async function harvestVerificationMedia(params: {
         break;
       }
 
-      const preEntry = preCommandManifest.get(candidate.relativePath);
+      const preEntry = preCommandManifest.entries.get(candidate.relativePath);
+      if (preCommandManifest.truncated && !preEntry) {
+        harvestWarnings.push(
+          `Skipped ${candidate.relativePath}: cannot verify post-command provenance because pre-command manifest was truncated (INV-MED-002)`,
+        );
+        continue;
+      }
       const ingested = await config.casStore.ingestFromWorkspace({
         rootDir: realWorkspaceDir,
         relativePath: candidate.relativePath,

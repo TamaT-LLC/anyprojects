@@ -500,6 +500,8 @@ export async function startAnyProjectsServer(
       }
     },
   });
+  const diffBlobRegistry = new DiffBlobRegistry({ dataDir });
+  runtimeRefs.diffBlobRegistry = diffBlobRegistry;
   const verificationRunnerWithCas = new VerificationRunner({
     semaphores: gitCheckpoint.semaphores,
     checkpoints: gitCheckpoint,
@@ -558,6 +560,7 @@ export async function startAnyProjectsServer(
       },
       cleanupVerificationSandboxes: () => cleanupStaleVerificationSandboxes(verifyScopeRoot),
       mediaCasStore,
+      diffBlobRegistry,
       startListeners: async ({ safeMode, resumableOutbox }) => {
         const commandQueue = new CommandQueue({ mainDb, eventSink });
         const catalog = createModelCatalog();
@@ -756,7 +759,6 @@ export async function startAnyProjectsServer(
 
         inboxScheduler.setCanDispatchAutonomousTurn(() => daemonLifecycle.canAcceptNewTurns());
 
-        const diffBlobRegistry = new DiffBlobRegistry({ dataDir });
         const mediaTranscoder = new MediaTranscoder({
           dataDir,
           casStore: mediaCasStore,

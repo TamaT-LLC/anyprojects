@@ -1551,5 +1551,88 @@ describe("Phase 9 Wave 2: WsGateway Direct HTTP Range, INV-MED-001, and E2EE Chu
     detach();
     expect(activeRetainers).toBe(0);
     expect(LOCAL_AUTH_CONTEXT.mode).toBe("local");
+
+    // Verify E2EE media.open supports target: { kind: "diff_blob", ... }
+    const diffBlobBytes = Buffer.from("diff-blob-e2ee-payload", "utf8");
+    const diffBlobSha = sha256Hex(diffBlobBytes);
+    let resolvedTargetKind: string | null = null;
+    const diffHarness = await createFullHarness({
+      mediaBackend: {
+        resolveTarget: (_auth, target) => {
+          resolvedTargetKind = target.kind;
+          if (target.kind !== "diff_blob") {
+            return { ok: false, code: "NOT_FOUND", message: "Expected diff_blob" };
+          }
+          return {
+            ok: true,
+            mimeType: "image/png",
+            byteLength: diffBlobBytes.length,
+            sha256: diffBlobSha,
+            projectId: "proj-1",
+            threadId: target.threadId,
+            openReadStream: () => Readable.from([diffBlobBytes]),
+            retain: () => () => undefined,
+          };
+        },
+      },
+    });
+    const diffDevice = diffHarness.pairing.issueToken({
+      deviceName: "E2EE Diff",
+      scope: "supervisor",
+    });
+    const diffSent: ServerFrame[] = [];
+    const diffListeners = new Map<string, Array<(...args: unknown[]) => void>>();
+    const diffMockWs = {
+      readyState: WebSocket.OPEN,
+      bufferedAmount: 0,
+      on(event: string, fn: (...args: unknown[]) => void) {
+        const list = diffListeners.get(event) ?? [];
+        list.push(fn);
+        diffListeners.set(event, list);
+      },
+      send(data: string) {
+        diffSent.push(JSON.parse(data) as ServerFrame);
+      },
+      close() {},
+      terminate() {},
+    };
+    const detachDiff = diffHarness.gateway.attachExternalAuthenticatedClient(
+      diffMockWs as unknown as WebSocket,
+      {
+        mode: "remote",
+        scope: "supervisor",
+        deviceId: diffDevice.device.id,
+        deviceName: diffDevice.device.deviceName,
+      },
+      { deliveryTransport: "e2ee" },
+    );
+    for (const fn of diffListeners.get("message") ?? []) {
+      fn(
+        Buffer.from(
+          JSON.stringify({
+            t: "media.open",
+            requestId: "diff-open-1",
+            target: {
+              kind: "diff_blob",
+              threadId: "coord-1",
+              blobOid: "a".repeat(40),
+              path: "a.png",
+            },
+          } satisfies ClientFrame),
+          "utf8",
+        ),
+      );
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    expect(resolvedTargetKind).toBe("diff_blob");
+    const diffOpened = diffSent.find((f) => f.t === "mediaOpened");
+    expect(diffOpened).toMatchObject({
+      t: "mediaOpened",
+      requestId: "diff-open-1",
+      mimeType: "image/png",
+      totalBytes: diffBlobBytes.length,
+      sha256: diffBlobSha,
+    });
+    detachDiff();
   });
 });

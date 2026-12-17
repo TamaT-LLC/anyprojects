@@ -637,13 +637,13 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
   function openMediaTransfer(
     artifactId: string,
-    openOptions?: { readonly preferMp4?: boolean },
+    openOptions?: { readonly preferMp4?: boolean; readonly target?: MediaTicketTarget },
   ): Promise<Extract<ServerFrame, { t: "mediaOpened" }>> {
     return sendMediaRequest(
       {
         t: "media.open",
         requestId: ulid(),
-        artifactId,
+        ...(openOptions?.target ? { target: openOptions.target } : { artifactId }),
         ...(openOptions?.preferMp4 !== undefined ? { preferMp4: openOptions.preferMp4 } : {}),
       },
       "mediaOpened",

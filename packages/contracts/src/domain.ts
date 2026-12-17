@@ -377,6 +377,7 @@ export interface ThreadDiffPayload {
   readonly headRef: string;
   readonly files: readonly DiffFileEntry[];
   readonly truncated: boolean;
+  readonly trustLevel?: TrustLevel;
 }
 
 export interface PullRequestInfo {

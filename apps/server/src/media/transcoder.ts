@@ -1,35 +1,30 @@
+import { execFile } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { chmod, copyFile, mkdir, mkdtemp, open, rename, rm, stat, unlink } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
+import { promisify } from "node:util";
 import { MAX_MOBILE_VIDEO_BYTES } from "@anyprojects/contracts";
 import { type ShimmedProcess, spawnWithShim } from "@anyprojects/mcp-bridge";
 import { ulid } from "ulid";
-import { hydrateLoginShellPath } from "../runtime/login-shell-path.js";
+import {
+  hydrateLoginShellPath,
+  mergePathEntries,
+  parseLoginShellPath,
+} from "../runtime/login-shell-path.js";
 import { isOsSandboxAvailable, resolveRealpathOrAncestor } from "../verification/sandbox.js";
 import type { MediaCasStore } from "./cas-store.js";
 import { hasFtypMagic } from "./magic-mime.js";
+
+const execFileAsync = promisify(execFile);
 
 const MACOS_SANDBOX_EXEC_PATH = "/usr/bin/sandbox-exec";
 const DEFAULT_TRANSCODE_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_QUEUE = 2;
 const FFMPEG_MAX_OUTPUT_BYTES_ARG = "48000000";
-
-const SENSITIVE_HOME_REL_PATHS = [
-  ".ssh",
-  ".aws",
-  ".gnupg",
-  ".config/gh",
-  ".config/gcloud",
-  ".config/op",
-  ".kube",
-  ".docker",
-  ".netrc",
-  ".npmrc",
-  ".pypirc",
-  ".git-credentials",
-  "Library/Keychains",
-] as const;
+const FFMPEG_LOOKUP_CACHE_TTL_MS = 60_000;
+const FFMPEG_SHELL_TIMEOUT_MS = 3_000;
+const FFMPEG_SHELL_MAX_BUFFER = 4 * 1024 * 1024;
 
 export type TranscodeResult =
   | {
@@ -88,6 +83,17 @@ function findExecutableOnPath(binaryName: string, pathEnv: string | undefined): 
   return null;
 }
 
+const ffmpegLookupCache = new Map<
+  string,
+  { readonly path: string | null; readonly expiresAt: number }
+>();
+const ffmpegLookupInFlight = new Map<string, Promise<string | null>>();
+
+export function resetFfmpegLookupCacheForTest(): void {
+  ffmpegLookupCache.clear();
+  ffmpegLookupInFlight.clear();
+}
+
 export function resolveFfmpegExecutable(hostEnv?: NodeJS.ProcessEnv): string | null {
   const envCopy: NodeJS.ProcessEnv = { ...(hostEnv ?? process.env) };
   const direct = findExecutableOnPath("ffmpeg", envCopy["PATH"]);
@@ -101,12 +107,79 @@ export function resolveFfmpegExecutable(hostEnv?: NodeJS.ProcessEnv): string | n
   return null;
 }
 
+export async function resolveFfmpegExecutableAsync(
+  hostEnv?: NodeJS.ProcessEnv,
+): Promise<string | null> {
+  const envCopy: NodeJS.ProcessEnv = { ...(hostEnv ?? process.env) };
+  const direct = findExecutableOnPath("ffmpeg", envCopy["PATH"]);
+  if (direct) {
+    return direct;
+  }
+  if (envCopy["ANYPROJECTS_SKIP_LOGIN_SHELL_PATH"] === "1") {
+    return null;
+  }
+  const platform = process.platform;
+  if (platform !== "darwin" && platform !== "linux") {
+    return null;
+  }
+  const rawShell = envCopy["SHELL"]?.trim();
+  const shell = rawShell?.startsWith("/")
+    ? rawShell
+    : platform === "darwin"
+      ? "/bin/zsh"
+      : "/bin/sh";
+  const cacheKey = `${shell}\0${envCopy["PATH"] ?? ""}`;
+  const now = Date.now();
+  const cached = ffmpegLookupCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.path;
+  }
+  const existing = ffmpegLookupInFlight.get(cacheKey);
+  if (existing) {
+    return existing;
+  }
+  const lookup = (async (): Promise<string | null> => {
+    let resolved: string | null = null;
+    try {
+      const { stdout } = await execFileAsync(shell, ["-lic", "env -0"], {
+        timeout: FFMPEG_SHELL_TIMEOUT_MS,
+        maxBuffer: FFMPEG_SHELL_MAX_BUFFER,
+        killSignal: "SIGKILL",
+      });
+      const loginPath = parseLoginShellPath(stdout);
+      if (loginPath) {
+        const merged = mergePathEntries(loginPath, envCopy["PATH"]);
+        resolved = findExecutableOnPath("ffmpeg", merged);
+      }
+    } catch {
+      resolved = null;
+    }
+    ffmpegLookupCache.set(cacheKey, {
+      path: resolved,
+      expiresAt: Date.now() + FFMPEG_LOOKUP_CACHE_TTL_MS,
+    });
+    return resolved;
+  })();
+  ffmpegLookupInFlight.set(cacheKey, lookup);
+  try {
+    return await lookup;
+  } finally {
+    if (ffmpegLookupInFlight.get(cacheKey) === lookup) {
+      ffmpegLookupInFlight.delete(cacheKey);
+    }
+  }
+}
+
+function isInsideDirectory(candidate: string, parentDir: string): boolean {
+  return candidate === parentDir || candidate.startsWith(`${parentDir}/`);
+}
+
 /**
  * Builds the minimal macOS Seatbelt SBPL profile for sandboxed `ffmpeg` WebM->MP4 transcoding:
  * - `(deny network*)`
  * - `(deny file-write*)`
- * - Deny `<dataDir>` except the single literal input CAS path for read-only input
- * - Deny sensitive `$HOME` directories
+ * - Deny `<dataDir>` and `$HOME` reads/writes (except the single literal input CAS path,
+ *   `<transcodeTmpDir>`, and a user-local `ffmpeg` prefix if `ffmpeg` resides under `$HOME`)
  * - Allow writes ONLY to `<transcodeTmpDir>` and `/dev/null`
  */
 export function buildTranscoderSbplProfile(options: {
@@ -114,11 +187,37 @@ export function buildTranscoderSbplProfile(options: {
   readonly realInputCasPath: string;
   readonly realTranscodeTmpDir: string;
   readonly realHomeDir?: string;
+  readonly ffmpegPath?: string;
 }): string {
   const realDataDir = resolveRealpathOrAncestor(options.realDataDir);
   const realInputCasPath = resolveRealpathOrAncestor(options.realInputCasPath);
   const realTranscodeTmpDir = resolveRealpathOrAncestor(options.realTranscodeTmpDir);
   const realHomeDir = resolveRealpathOrAncestor(options.realHomeDir ?? homedir());
+
+  const homeFfmpegAllows: string[] = [];
+  if (options.ffmpegPath) {
+    const resolvedBin = resolveRealpathOrAncestor(options.ffmpegPath);
+    if (isInsideDirectory(resolvedBin, realHomeDir)) {
+      const binDir = dirname(resolvedBin);
+      const toolPrefix = dirname(binDir);
+      const allowTarget =
+        toolPrefix !== realHomeDir && isInsideDirectory(toolPrefix, realHomeDir)
+          ? toolPrefix
+          : binDir !== realHomeDir && isInsideDirectory(binDir, realHomeDir)
+            ? binDir
+            : resolvedBin;
+      homeFfmpegAllows.push(
+        allowTarget === resolvedBin
+          ? `(allow file-read* (literal "${escapeSbplString(resolvedBin)}"))`
+          : `(allow file-read* (subpath "${escapeSbplString(allowTarget)}"))`,
+      );
+      if (options.ffmpegPath !== resolvedBin) {
+        homeFfmpegAllows.push(
+          `(allow file-read* (literal "${escapeSbplString(resolve(options.ffmpegPath))}"))`,
+        );
+      }
+    }
+  }
 
   return [
     "(version 1)",
@@ -127,11 +226,11 @@ export function buildTranscoderSbplProfile(options: {
     "(deny file-write*)",
     "(deny file-read* file-write*",
     `  (subpath "${escapeSbplString(realDataDir)}")`,
-    ...SENSITIVE_HOME_REL_PATHS.map(
-      (rel) => `  (subpath "${escapeSbplString(join(realHomeDir, rel))}")`,
-    ),
+    `  (subpath "${escapeSbplString(realHomeDir)}")`,
     ")",
     `(allow file-read* (literal "${escapeSbplString(realInputCasPath)}"))`,
+    `(allow file-read* (subpath "${escapeSbplString(realTranscodeTmpDir)}"))`,
+    ...homeFfmpegAllows,
     "(allow file-write*",
     `  (subpath "${escapeSbplString(realTranscodeTmpDir)}")`,
     '  (literal "/dev/null"))',
@@ -278,7 +377,7 @@ export class MediaTranscoder {
     const ffmpegPath =
       this.ffmpegPathOverride !== undefined
         ? this.ffmpegPathOverride
-        : resolveFfmpegExecutable(this.hostEnv);
+        : await resolveFfmpegExecutableAsync(this.hostEnv);
     if (!ffmpegPath) {
       return {
         ok: false,
@@ -396,6 +495,7 @@ export class MediaTranscoder {
         realDataDir: this.dataDir,
         realInputCasPath: realInputPath,
         realTranscodeTmpDir: realTmpDir,
+        ffmpegPath,
       });
 
       const ffmpegArgs = buildTranscodeFfmpegArgs(realInputPath, tmpOutPath);
@@ -484,43 +584,49 @@ export class MediaTranscoder {
         };
       }
 
-      if (this.casStore) {
-        const cap = await this.casStore.ensureCacheCapacityForBytes(validSize);
-        if (!cap.ok) {
-          return {
-            ok: false,
-            reason: "too_large",
-            message: cap.message,
-          };
-        }
-      }
-
-      await mkdir(this.mediaCacheDir, { recursive: true, mode: 0o700 });
-      await chmod(this.mediaCacheDir, 0o700).catch(() => undefined);
-
+      let releaseCacheReservation: (() => void) | undefined;
       try {
-        await rename(tmpOutPath, cachePath);
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === "EXDEV") {
-          const stagingTarget = join(this.mediaCacheDir, `.tmp-${ulid()}.mp4`);
-          try {
-            await copyFile(tmpOutPath, stagingTarget);
-            const fh = await open(stagingTarget, "r+");
-            try {
-              await fh.sync();
-            } finally {
-              await fh.close();
-            }
-            await rename(stagingTarget, cachePath);
-          } catch (copyErr) {
-            await unlink(stagingTarget).catch(() => undefined);
-            throw copyErr;
+        if (this.casStore) {
+          const cap = await this.casStore.ensureCacheCapacityForBytes(validSize);
+          if (!cap.ok) {
+            return {
+              ok: false,
+              reason: "too_large",
+              message: cap.message,
+            };
           }
-        } else {
-          throw err;
+          releaseCacheReservation = cap.release;
         }
+
+        await mkdir(this.mediaCacheDir, { recursive: true, mode: 0o700 });
+        await chmod(this.mediaCacheDir, 0o700).catch(() => undefined);
+
+        try {
+          await rename(tmpOutPath, cachePath);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "EXDEV") {
+            const stagingTarget = join(this.mediaCacheDir, `.tmp-${ulid()}.mp4`);
+            try {
+              await copyFile(tmpOutPath, stagingTarget);
+              const fh = await open(stagingTarget, "r+");
+              try {
+                await fh.sync();
+              } finally {
+                await fh.close();
+              }
+              await rename(stagingTarget, cachePath);
+            } catch (copyErr) {
+              await unlink(stagingTarget).catch(() => undefined);
+              throw copyErr;
+            }
+          } else {
+            throw err;
+          }
+        }
+        await chmod(cachePath, 0o600);
+      } finally {
+        releaseCacheReservation?.();
       }
-      await chmod(cachePath, 0o600);
 
       return {
         ok: true,

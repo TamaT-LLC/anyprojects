@@ -6,6 +6,7 @@ import {
 } from "@anyprojects/contracts";
 import { ChevronLeft, ChevronRight, Film, Image as ImageIcon, Lock, Music, X } from "lucide";
 import {
+  batch,
   createContext,
   createEffect,
   createMemo,
@@ -100,7 +101,9 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
   let videoEl: HTMLVideoElement | undefined;
   let audioEl: HTMLAudioElement | undefined;
   let wasVideoPlaying = false;
+  let wasAudioPlaying = false;
   let lastRefreshedTicketUrl: string | null = null;
+  let refreshInFlight = false;
 
   const clearDomMediaSrc = () => {
     if (imgEl) {
@@ -128,9 +131,39 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
       setProgress(null);
       setUserRevealed(false);
       setUserTapped(false);
-      setVisualState(props.artifact.availability === "evicted" ? "evicted" : "idle");
+      lastRefreshedTicketUrl = null;
+      refreshInFlight = false;
+      if (props.artifact.availability === "evicted") {
+        setStatusMessage("Evicted (storage limit)");
+        setVisualState("evicted");
+      } else if (!canAutoLoadMediaArtifact(props.artifact)) {
+        setStatusMessage(null);
+        setVisualState("gated");
+      } else {
+        setStatusMessage(null);
+        setVisualState("idle");
+      }
     });
-    onCleanup(unregister);
+    const onVisibilityChange = () => {
+      if (
+        typeof document !== "undefined" &&
+        !document.hidden &&
+        visualState() === "idle" &&
+        props.artifact.availability === "available" &&
+        canAutoLoadMediaArtifact(props.artifact)
+      ) {
+        setLoadNonce((n) => n + 1);
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+    onCleanup(() => {
+      unregister();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+    });
   });
 
   createEffect(() => {
@@ -256,40 +289,48 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
   const handleRevealUntrusted = () => {
     const activeSession = session();
     activeSession?.reveal(props.artifact.id);
-    setUserRevealed(true);
-    setUserTapped(true);
-    setLoadNonce((n) => n + 1);
+    batch(() => {
+      setUserRevealed(true);
+      setUserTapped(true);
+      setLoadNonce((n) => n + 1);
+    });
   };
 
   const handleTapToLoad = () => {
-    setUserTapped(true);
-    setLoadNonce((n) => n + 1);
+    batch(() => {
+      setUserTapped(true);
+      setLoadNonce((n) => n + 1);
+    });
   };
 
-  const handleVideoError = () => {
+  const handlePlaybackError = (kind: "video" | "audio") => {
     const activeSession = session();
+    const element = kind === "video" ? videoEl : audioEl;
     const currentUrl = mediaUrl();
-    if (!activeSession || !videoEl || deliveryMode() !== "direct_http") {
+    if (!activeSession || !element || deliveryMode() !== "direct_http" || refreshInFlight) {
       return;
     }
     if (currentUrl && lastRefreshedTicketUrl === currentUrl) {
       return;
     }
     lastRefreshedTicketUrl = currentUrl;
-    const preferMp4 = isIosWkWebView() && props.artifact.mimeType.toLowerCase() === "video/webm";
+    refreshInFlight = true;
+    const preferMp4 =
+      kind === "video" &&
+      isIosWkWebView() &&
+      props.artifact.mimeType.toLowerCase() === "video/webm";
     void activeSession
       .refreshVideoTicketOnExpiry(
-        videoEl,
+        element,
         {
           kind: "artifact",
           artifactId: props.artifact.id,
           ...(preferMp4 ? { preferMp4: true } : {}),
         },
-        { wasPlaying: wasVideoPlaying },
+        { wasPlaying: kind === "video" ? wasVideoPlaying : wasAudioPlaying },
       )
       .then((ticket) => {
         if (ticket) {
-          lastRefreshedTicketUrl = ticket.url;
           setMediaUrl(ticket.url);
         }
       })
@@ -304,6 +345,9 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
             err instanceof Error ? err.message : "H.264 transcoding unavailable on host.",
           );
         }
+      })
+      .finally(() => {
+        refreshInFlight = false;
       });
   };
 
@@ -378,7 +422,7 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
           </div>
         </Match>
 
-        <Match when={visualState() === "tap_to_load"}>
+        <Match when={visualState() === "idle" || visualState() === "tap_to_load"}>
           <button
             type="button"
             data-media-tap-to-load="true"
@@ -502,7 +546,10 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
                     onPause={() => {
                       wasVideoPlaying = false;
                     }}
-                    onError={handleVideoError}
+                    onLoadedMetadata={() => {
+                      lastRefreshedTicketUrl = null;
+                    }}
+                    onError={() => handlePlaybackError("video")}
                     class="max-h-64 w-full rounded bg-black"
                   >
                     <track kind="captions" />
@@ -513,7 +560,23 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
 
               <Match when={props.artifact.kind === "audio"}>
                 <div class="space-y-1 p-2">
-                  <audio ref={audioEl} controls preload="metadata" src={url()} class="w-full">
+                  <audio
+                    ref={audioEl}
+                    controls
+                    preload="metadata"
+                    src={url()}
+                    onPlay={() => {
+                      wasAudioPlaying = true;
+                    }}
+                    onPause={() => {
+                      wasAudioPlaying = false;
+                    }}
+                    onLoadedMetadata={() => {
+                      lastRefreshedTicketUrl = null;
+                    }}
+                    onError={() => handlePlaybackError("audio")}
+                    class="w-full"
+                  >
                     <track kind="captions" />
                   </audio>
                   <div class="truncate font-mono text-[10px] text-zinc-400">{name()}</div>

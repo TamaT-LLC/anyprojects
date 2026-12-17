@@ -8,6 +8,7 @@ import type {
   ThreadWorktreeInfo,
 } from "@anyprojects/contracts";
 import {
+  batch,
   createEffect,
   createMemo,
   createSelector,
@@ -179,14 +180,19 @@ function DiffBlobPane(props: {
   readonly repoId?: string | null | undefined;
   readonly blobOid: string;
   readonly kind: MediaKind;
+  readonly trustLevel: "trusted" | "untrusted";
   readonly mediaSession: MediaSessionManager;
 }) {
   const [url, setUrl] = createSignal<string | null>(null);
   const [lfsNotice, setLfsNotice] = createSignal<string | null>(null);
   const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
+  const [revealed, setRevealed] = createSignal(false);
+  const [disposed, setDisposed] = createSignal(false);
+  const [reloadNonce, setReloadNonce] = createSignal(0);
   let imgEl: HTMLImageElement | undefined;
   let videoEl: HTMLVideoElement | undefined;
   let audioEl: HTMLAudioElement | undefined;
+  let lastIdentityKey = "";
 
   const clearElementSrc = () => {
     if (imgEl) {
@@ -205,10 +211,35 @@ function DiffBlobPane(props: {
 
   createEffect(() => {
     const unregister = props.mediaSession.registerMountedView(() => {
-      clearElementSrc();
-      setUrl(null);
+      batch(() => {
+        clearElementSrc();
+        setUrl(null);
+        setRevealed(false);
+        setDisposed(true);
+      });
     });
-    onCleanup(unregister);
+    const onVisibilityChange = () => {
+      if (
+        typeof document !== "undefined" &&
+        !document.hidden &&
+        disposed() &&
+        props.trustLevel === "trusted"
+      ) {
+        batch(() => {
+          setDisposed(false);
+          setReloadNonce((n) => n + 1);
+        });
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+    onCleanup(() => {
+      unregister();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+    });
   });
 
   createEffect(() => {
@@ -217,6 +248,18 @@ function DiffBlobPane(props: {
     const repoId = props.repoId;
     const path = props.path;
     const kind = props.kind;
+    const trustLevel = props.trustLevel;
+    const identityKey = `${threadId}:${blobOid}:${trustLevel}`;
+    if (lastIdentityKey !== identityKey) {
+      lastIdentityKey = identityKey;
+      batch(() => {
+        setRevealed(false);
+        setDisposed(false);
+      });
+    }
+    const isRevealed = revealed();
+    const isDisposed = disposed();
+    void reloadNonce();
     let cancelled = false;
     onCleanup(() => {
       cancelled = true;
@@ -224,6 +267,12 @@ function DiffBlobPane(props: {
     setUrl(null);
     setLfsNotice(null);
     setErrorMsg(null);
+    if (isDisposed) {
+      return;
+    }
+    if (trustLevel === "untrusted" && !isRevealed) {
+      return;
+    }
     void props.mediaSession
       .loadDiffBlob({
         threadId,
@@ -231,8 +280,8 @@ function DiffBlobPane(props: {
         blobOid,
         path,
         kind,
-        trustLevel: "trusted",
-        userInitiated: true,
+        trustLevel,
+        userInitiated: trustLevel === "untrusted" ? isRevealed : true,
       })
       .then((outcome) => {
         if (cancelled) {
@@ -250,6 +299,22 @@ function DiffBlobPane(props: {
       });
   });
 
+  const handleReveal = () => {
+    batch(() => {
+      setDisposed(false);
+      setRevealed(true);
+    });
+  };
+
+  const handleReload = () => {
+    batch(() => {
+      setDisposed(false);
+      setReloadNonce((n) => n + 1);
+    });
+  };
+
+  const isGated = () => props.trustLevel === "untrusted" && !revealed();
+
   return (
     <div
       data-diff-media-pane={props.label.toLowerCase()}
@@ -263,7 +328,35 @@ function DiffBlobPane(props: {
           {props.path}
         </span>
       </div>
-      <Show when={lfsNotice()}>
+      <Show when={isGated()}>
+        <button
+          type="button"
+          data-untrusted-media-gate="true"
+          onClick={handleReveal}
+          class="flex w-full items-center justify-between gap-2 rounded border border-amber-500/40 bg-amber-950/30 px-2.5 py-2 text-left text-[11px] text-amber-200 transition-colors hover:bg-amber-950/50"
+        >
+          <span class="truncate">
+            Untrusted {props.kind}: {props.path}
+          </span>
+          <span class="shrink-0 rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold">
+            Load media
+          </span>
+        </button>
+      </Show>
+      <Show when={!isGated() && disposed()}>
+        <button
+          type="button"
+          data-diff-media-reload="true"
+          onClick={handleReload}
+          class="flex w-full items-center justify-between gap-2 rounded border border-sky-500/35 bg-sky-950/25 px-2.5 py-2 text-left text-[11px] text-sky-200 transition-colors hover:bg-sky-950/45"
+        >
+          <span class="truncate">Disposed — tap to reload {props.label.toLowerCase()} preview</span>
+          <span class="shrink-0 rounded border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold">
+            Tap to load
+          </span>
+        </button>
+      </Show>
+      <Show when={!isGated() && !disposed() && lfsNotice()}>
         {(notice) => (
           <div
             data-diff-lfs-notice="true"
@@ -273,10 +366,10 @@ function DiffBlobPane(props: {
           </div>
         )}
       </Show>
-      <Show when={!lfsNotice() && errorMsg()}>
+      <Show when={!isGated() && !disposed() && !lfsNotice() && errorMsg()}>
         {(err) => <div class="text-[11px] text-zinc-400">{err()}</div>}
       </Show>
-      <Show when={!lfsNotice() && !errorMsg() && !url()}>
+      <Show when={!isGated() && !disposed() && !lfsNotice() && !errorMsg() && !url()}>
         <div class="text-[11px] text-zinc-500">Loading {props.label.toLowerCase()} preview…</div>
       </Show>
       <Show when={url()}>
@@ -319,6 +412,7 @@ function BinaryMediaDiff(props: {
   readonly kind: MediaKind;
   readonly threadId: string;
   readonly repoId?: string | null | undefined;
+  readonly trustLevel: "trusted" | "untrusted";
   readonly mediaSession: MediaSessionManager;
 }) {
   const showBefore = () => props.file.status !== "added" && Boolean(props.file.oldBlobOid);
@@ -351,6 +445,7 @@ function BinaryMediaDiff(props: {
               repoId={props.repoId}
               blobOid={oldOid()}
               kind={props.kind}
+              trustLevel={props.trustLevel}
               mediaSession={props.mediaSession}
             />
           )}
@@ -364,6 +459,7 @@ function BinaryMediaDiff(props: {
               repoId={props.repoId}
               blobOid={newOid()}
               kind={props.kind}
+              trustLevel={props.trustLevel}
               mediaSession={props.mediaSession}
             />
           )}
@@ -378,6 +474,7 @@ export function UnifiedFilePatch(props: {
   readonly highlightClient: ShikiHighlightClient;
   readonly threadId?: string | undefined;
   readonly repoId?: string | null | undefined;
+  readonly trustLevel?: "trusted" | "untrusted" | undefined;
   readonly mediaSession?: MediaSessionManager | undefined;
 }) {
   const parsedLines = createMemo<readonly ParsedDiffLine[]>(() =>
@@ -671,6 +768,7 @@ export function UnifiedFilePatch(props: {
               kind={ctx().kind}
               threadId={ctx().threadId}
               repoId={props.repoId}
+              trustLevel={props.trustLevel ?? "trusted"}
               mediaSession={ctx().mediaSession}
             />
           )}
@@ -1057,6 +1155,7 @@ export function DiffViewer(props: DiffViewerProps) {
                           highlightClient={highlightClient()}
                           threadId={props.thread?.id ?? props.diff?.threadId}
                           repoId={props.diff?.repoId ?? props.thread?.repoId}
+                          trustLevel={props.diff?.trustLevel ?? "trusted"}
                           mediaSession={effectiveMediaSession()}
                         />
                       </div>

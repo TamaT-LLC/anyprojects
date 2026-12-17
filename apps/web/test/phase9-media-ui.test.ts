@@ -1383,4 +1383,351 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
     ).toHaveLength(1);
     diffView.dispose();
   });
+
+  it("enforces DiffViewer INV-MED-003 untrusted gate, E2EE serialized transfers/cleanup, disposeAll reload UI, and multi-expiry video+audio ticket refresh", async () => {
+    const harness = await buildPhase9UiHarness();
+
+    // 1. DiffViewer untrusted trustLevel gates DiffBlobPane until user click (INV-MED-003)
+    const loadDiffSpy = vi.fn(async () => ({
+      status: "ready" as const,
+      url: "https://127.0.0.1:4321/blob",
+      mimeType: "image/png",
+    }));
+    const registeredViews: Array<() => void> = [];
+    const untrustedSession = {
+      isRevealed: () => false,
+      reveal: vi.fn(),
+      canAutoLoad: () => true,
+      loadArtifact: vi.fn(async () => ({
+        status: "ready" as const,
+        url: "https://127.0.0.1:4321/art",
+        mimeType: "image/png",
+      })),
+      loadDiffBlob: loadDiffSpy,
+      refreshVideoTicketOnExpiry: vi.fn(async () => null),
+      registerMountedView: vi.fn((cb: () => void) => {
+        registeredViews.push(cb);
+        return () => undefined;
+      }),
+      getActiveTransferOffset: () => 0,
+      getCachedImageBytes: () => 0,
+      getCachedImageCount: () => 0,
+      hasCachedVideo: () => false,
+      disposeAll: vi.fn(() => {
+        for (const cb of registeredViews) cb();
+      }),
+    };
+
+    const thread: Thread = {
+      id: "th-u1",
+      projectId: "proj-1",
+      repoId: "repo-1",
+      role: "worker",
+      origin: "spawned",
+      arenaGroupId: null,
+      parentThreadId: null,
+      forkFromSeq: null,
+      title: "Untrusted worker",
+      preferredEngine: "codex",
+      preferredModel: null,
+      preferredEffort: null,
+      status: "completed",
+      remindAt: null,
+      finishSummary: null,
+      finishNextSteps: null,
+      latestCheckpointSummary: null,
+      latestCheckpointRef: null,
+      conflictThreadIds: [],
+      revision: 1,
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const untrustedDiff: ThreadDiffPayload = {
+      repoId: "repo-1",
+      threadId: "th-u1",
+      baseCommit: "1".repeat(40),
+      headRef: "HEAD",
+      truncated: false,
+      trustLevel: "untrusted",
+      files: [
+        {
+          path: "assets/new.png",
+          status: "added",
+          additions: 0,
+          deletions: 0,
+          binary: true,
+          oldBlobOid: null,
+          newBlobOid: "oid-untrusted",
+          patch: "",
+        },
+      ],
+    };
+
+    const untrustedView = harness.mountDiffViewer({
+      thread,
+      worktree: undefined,
+      diff: untrustedDiff,
+      diffLoading: false,
+      diffError: null,
+      conflicts: [],
+      threads: { "th-u1": thread },
+      prs: [],
+      defaultBaseBranch: "main",
+      isConnected: true,
+      isCreatingPr: false,
+      onRequestDiff: vi.fn(),
+      onCreatePullRequest: vi.fn(),
+      mediaSession: untrustedSession,
+    });
+    const fileBtn = collectNodes(
+      untrustedView.root,
+      (n) => n.props["data-review-file"] === "assets/new.png",
+    )[0];
+    if (!fileBtn) throw new Error("Expected diff file button");
+    invokePropOrEvent(fileBtn, "onClick");
+    await flushMicrotasks(6);
+
+    // Must NOT load diff blob automatically when trustLevel === "untrusted"
+    expect(loadDiffSpy).not.toHaveBeenCalled();
+    const diffGateBtn = collectNodes(
+      untrustedView.root,
+      (n) => n.props["data-untrusted-media-gate"] === "true",
+    )[0];
+    expect(diffGateBtn).toBeDefined();
+    if (!diffGateBtn) throw new Error("Expected untrusted diff media gate");
+    invokePropOrEvent(diffGateBtn, "onClick");
+    await flushMicrotasks(6);
+    expect(loadDiffSpy).toHaveBeenCalledTimes(1);
+    expect(loadDiffSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        blobOid: "oid-untrusted",
+        trustLevel: "untrusted",
+        userInitiated: true,
+      }),
+    );
+
+    // Dispose mounted diff view -> renders reload button instead of stuck "Loading..."
+    untrustedSession.disposeAll();
+    await flushMicrotasks(4);
+    expect(
+      collectNodes(untrustedView.root, (n) => n.props["data-untrusted-media-gate"] === "true"),
+    ).toHaveLength(1);
+    untrustedView.dispose();
+
+    // Trusted DiffBlobPane after disposeAll renders [data-diff-media-reload="true"] and reloads on click
+    const trustedDiffView = harness.mountDiffViewer({
+      thread,
+      worktree: undefined,
+      diff: { ...untrustedDiff, trustLevel: "trusted" },
+      diffLoading: false,
+      diffError: null,
+      conflicts: [],
+      threads: { "th-u1": thread },
+      prs: [],
+      defaultBaseBranch: "main",
+      isConnected: true,
+      isCreatingPr: false,
+      onRequestDiff: vi.fn(),
+      onCreatePullRequest: vi.fn(),
+      mediaSession: untrustedSession,
+    });
+    const trustedBtn = collectNodes(
+      trustedDiffView.root,
+      (n) => n.props["data-review-file"] === "assets/new.png",
+    )[0];
+    if (!trustedBtn) throw new Error("Expected trusted diff file button");
+    invokePropOrEvent(trustedBtn, "onClick");
+    await flushMicrotasks(6);
+    const loadsBeforeDispose = loadDiffSpy.mock.calls.length;
+    untrustedSession.disposeAll();
+    await flushMicrotasks(4);
+    const reloadDiffBtn = collectNodes(
+      trustedDiffView.root,
+      (n) => n.props["data-diff-media-reload"] === "true",
+    )[0];
+    expect(reloadDiffBtn).toBeDefined();
+    if (!reloadDiffBtn) throw new Error("Expected diff reload button");
+    invokePropOrEvent(reloadDiffBtn, "onClick");
+    await flushMicrotasks(6);
+    expect(loadDiffSpy.mock.calls.length).toBe(loadsBeforeDispose + 1);
+    trustedDiffView.dispose();
+
+    // 2. E2EE MediaSessionManager serializes concurrent image transfers & closes transferId on chunk error + supports diff_blob target
+    const activeTransferIds = new Set<string>();
+    let inFlightReads = 0;
+    let maxObservedOpen = 0;
+    let maxObservedInFlightReads = 0;
+    let seqId = 0;
+    const closedIds: string[] = [];
+    const openedTargets: unknown[] = [];
+
+    const payloadBytes = new Uint8Array([1, 2, 3, 4, 5, 6]);
+    const payloadSha = createHash("sha256").update(payloadBytes).digest("hex");
+    const payloadB64Url = Buffer.from(payloadBytes).toString("base64url");
+
+    const e2eeSession = createMediaSessionManager({
+      getDeliveryMode: () => "e2ee_chunk",
+      requestMediaTicket: async () => {
+        throw new Error("forbidden in e2ee");
+      },
+      openMediaTransfer: async (artifactId, openOpts) => {
+        openedTargets.push(openOpts?.target ?? artifactId);
+        if (activeTransferIds.size >= 4) {
+          const err = new Error("TRANSFER_BUSY") as Error & { code: string };
+          err.code = "TRANSFER_BUSY";
+          throw err;
+        }
+        seqId += 1;
+        const tid = `tr-${seqId}`;
+        activeTransferIds.add(tid);
+        maxObservedOpen = Math.max(maxObservedOpen, activeTransferIds.size);
+        return {
+          transferId: tid,
+          mimeType: "image/png",
+          totalBytes: payloadBytes.byteLength,
+          sha256: payloadSha,
+        };
+      },
+      readMediaChunk: async (transferId, offset) => {
+        if (inFlightReads > 0) {
+          const err = new Error("TRANSFER_BUSY") as Error & { code: string };
+          err.code = "TRANSFER_BUSY";
+          throw err;
+        }
+        inFlightReads += 1;
+        maxObservedInFlightReads = Math.max(maxObservedInFlightReads, inFlightReads);
+        await Promise.resolve();
+        inFlightReads -= 1;
+        if (transferId === "tr-7") {
+          const err = new Error("boom") as Error & { code: string };
+          err.code = "INTERNAL";
+          throw err;
+        }
+        return {
+          transferId,
+          offset,
+          dataBase64Url: payloadB64Url,
+          eof: true,
+        };
+      },
+      closeMediaTransfer: (transferId) => {
+        activeTransferIds.delete(transferId);
+        closedIds.push(transferId);
+      },
+      createObjectUrl: () => `blob:mem-${seqId}`,
+      revokeObjectUrl: () => undefined,
+    });
+
+    const sixArts = Array.from({ length: 6 }, (_, i) =>
+      makeArtifact({
+        id: `conc-${i}`,
+        sha256: payloadSha,
+        byteLength: payloadBytes.byteLength,
+      }),
+    );
+    const sixOutcomes = await Promise.all(sixArts.map((art) => e2eeSession.loadArtifact(art)));
+    expect(sixOutcomes.every((o) => o.status === "ready")).toBe(true);
+    expect(maxObservedOpen).toBe(1);
+    expect(maxObservedInFlightReads).toBe(1);
+    expect(activeTransferIds.size).toBe(0);
+
+    // 7th transfer fails mid-read -> closeMediaTransfer MUST still run!
+    const failOutcome = await e2eeSession.loadArtifact(
+      makeArtifact({ id: "fail-7", sha256: payloadSha, byteLength: payloadBytes.byteLength }),
+    );
+    expect(failOutcome.status).toBe("error");
+    expect(closedIds).toContain("tr-7");
+    expect(activeTransferIds.size).toBe(0);
+
+    // loadDiffBlob in e2ee_chunk passes target: { kind: "diff_blob", ... }
+    const diffOutcome = await e2eeSession.loadDiffBlob({
+      threadId: "th-e2ee",
+      repoId: "repo-1",
+      blobOid: "b".repeat(40),
+      path: "a.png",
+      kind: "image",
+      trustLevel: "trusted",
+      userInitiated: true,
+    });
+    expect(diffOutcome.status).toBe("ready");
+    expect(openedTargets).toContainEqual({
+      kind: "diff_blob",
+      threadId: "th-e2ee",
+      repoId: "repo-1",
+      blobOid: "b".repeat(40),
+      path: "a.png",
+    });
+
+    // 3. MediaGallery: disposeAll renders Tap-to-load (not blank) & video/audio refresh twice after loadedmetadata
+    let ticketCounter = 0;
+    const ticketSession = createMediaSessionManager({
+      getDeliveryMode: () => "direct_http",
+      requestMediaTicket: async (target) => {
+        ticketCounter += 1;
+        const id = target.kind === "artifact" ? target.artifactId : target.blobOid;
+        return {
+          url: `https://127.0.0.1:4321/media/${id}?t=${ticketCounter}`,
+          expiresAt: Date.now() + 60_000,
+          mimeType: id.includes("audio") ? "audio/mpeg" : "video/mp4",
+        };
+      },
+      openMediaTransfer: async () => {
+        throw new Error("unused");
+      },
+      readMediaChunk: async () => {
+        throw new Error("unused");
+      },
+      closeMediaTransfer: () => undefined,
+    });
+
+    const vidArt = makeArtifact({
+      id: "art-vid-refresh",
+      kind: "video",
+      mimeType: "video/mp4",
+      relativePath: "v.mp4",
+    });
+    const audArt = makeArtifact({
+      id: "art-audio-refresh",
+      kind: "audio",
+      mimeType: "audio/mpeg",
+      relativePath: "a.mp3",
+    });
+
+    const gallery = harness.mountMediaGallery({
+      artifacts: [vidArt, audArt],
+      mediaSession: ticketSession,
+      mediaDeliveryMode: "direct_http",
+    });
+    await flushMicrotasks(6);
+    expect(ticketCounter).toBe(2);
+
+    const videoNode = collectNodes(gallery.root, (n) => n.tag === "video")[0];
+    const audioNode = collectNodes(gallery.root, (n) => n.tag === "audio")[0];
+    if (!videoNode || !audioNode) throw new Error("Expected video and audio elements");
+
+    // 1st expiry refresh + loadedmetadata reset -> 2nd expiry refresh MUST also fire for both video and audio!
+    invokePropOrEvent(videoNode, "onError");
+    await flushMicrotasks(4);
+    expect(ticketCounter).toBe(3);
+    invokePropOrEvent(videoNode, "onLoadedMetadata");
+    invokePropOrEvent(videoNode, "onError");
+    await flushMicrotasks(4);
+    expect(ticketCounter).toBe(4);
+
+    invokePropOrEvent(audioNode, "onError");
+    await flushMicrotasks(4);
+    expect(ticketCounter).toBe(5);
+    invokePropOrEvent(audioNode, "onLoadedMetadata");
+    invokePropOrEvent(audioNode, "onError");
+    await flushMicrotasks(4);
+    expect(ticketCounter).toBe(6);
+
+    // disposeAll shows non-blank reload button instead of disappearing
+    ticketSession.disposeAll();
+    await flushMicrotasks(4);
+    expect(
+      collectNodes(gallery.root, (n) => n.props["data-media-tap-to-load"] === "true"),
+    ).toHaveLength(2);
+    gallery.dispose();
+  });
 });

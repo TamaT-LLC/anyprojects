@@ -15988,6 +15988,21 @@ export function decide(
         createdAt: ctx.now,
         payload: { train: command.train },
       });
+      if (command.mediaArtifacts && command.mediaArtifacts.length > 0) {
+        const trainThreadId =
+          command.verificationRun?.threadId ??
+          command.train.members[0]?.threadId ??
+          `train-${command.train.id}`;
+        emitMediaArtifactsRecorded(
+          ctx,
+          command.projectId,
+          command.train.repoId,
+          trainThreadId,
+          command.mediaArtifacts,
+          command.verificationRun?.endedAt ?? command.train.updatedAt,
+          events,
+        );
+      }
       let workingState = applyEventsToState(state, events);
       if (command.train.status === "passed" && command.train.adoptable) {
         if (command.train.planId && command.train.targetNodeId) {

@@ -977,12 +977,19 @@ function isClientFrame(value: unknown): value is ClientFrame {
     return isValidMediaRequestId(obj.requestId) && isPlainMediaRecord(target);
   }
   if (obj.t === "media.open") {
-    const { artifactId, preferMp4 } = value as { artifactId?: unknown; preferMp4?: unknown };
+    const { artifactId, target, preferMp4 } = value as {
+      artifactId?: unknown;
+      target?: unknown;
+      preferMp4?: unknown;
+    };
+    const hasArtifactId =
+      typeof artifactId === "string" && artifactId.length > 0 && artifactId.length <= 256;
+    const hasTarget = target !== undefined && isPlainMediaRecord(target);
     return (
       isValidMediaRequestId(obj.requestId) &&
-      typeof artifactId === "string" &&
-      artifactId.length > 0 &&
-      artifactId.length <= 256 &&
+      (hasArtifactId || hasTarget) &&
+      (artifactId === undefined || hasArtifactId) &&
+      (target === undefined || hasTarget) &&
       (preferMp4 === undefined || typeof preferMp4 === "boolean")
     );
   }
@@ -4364,19 +4371,40 @@ export class WsGateway {
       this.sendMediaError(client, frame.requestId, "NOT_FOUND", "Media backend is not configured");
       return;
     }
+    let target: MediaTicketTarget;
+    if (frame.target !== undefined) {
+      if (!this.validateTicketTarget(frame.target)) {
+        this.sendMediaError(client, frame.requestId, "INVALID_REQUEST", "Invalid media target");
+        return;
+      }
+      target = frame.target;
+    } else if (typeof frame.artifactId === "string" && frame.artifactId.length > 0) {
+      target = {
+        kind: "artifact",
+        artifactId: frame.artifactId,
+        ...(frame.preferMp4 !== undefined ? { preferMp4: frame.preferMp4 } : {}),
+      };
+    } else {
+      this.sendMediaError(
+        client,
+        frame.requestId,
+        "INVALID_REQUEST",
+        "media.open requires target or artifactId",
+      );
+      return;
+    }
+    const targetLabelId =
+      target.kind === "artifact"
+        ? target.artifactId
+        : `diff_blob:${target.threadId}:${target.blobOid}`;
     client.pendingMediaOpens += 1;
     let release: (() => void) | null = null;
     try {
-      const preferMp4 = Boolean(frame.preferMp4);
-      const resolved = await this.mediaBackend.resolveTarget(
-        client.authContext,
-        {
-          kind: "artifact",
-          artifactId: frame.artifactId,
-          ...(frame.preferMp4 !== undefined ? { preferMp4: frame.preferMp4 } : {}),
-        },
-        { preferMp4 },
-      );
+      const preferMp4 =
+        Boolean(frame.preferMp4) || (target.kind === "artifact" && Boolean(target.preferMp4));
+      const resolved = await this.mediaBackend.resolveTarget(client.authContext, target, {
+        preferMp4,
+      });
       if (!resolved.ok) {
         if (this.clients.has(client.ws)) {
           this.sendMediaError(client, frame.requestId, resolved.code, resolved.message);
@@ -4420,7 +4448,7 @@ export class WsGateway {
       const transfer: OpenE2eeMediaTransfer = {
         transferId,
         client,
-        artifactId: frame.artifactId,
+        artifactId: targetLabelId,
         resolved,
         projectId: resolved.projectId,
         threadId: resolved.threadId,

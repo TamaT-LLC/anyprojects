@@ -1282,6 +1282,7 @@ export class SessionManager {
         headRef: "HEAD",
         files: [],
         truncated: false,
+        trustLevel: resolveThreadTrustLevel(state, threadId),
       };
     }
 
@@ -1295,6 +1296,7 @@ export class SessionManager {
         headRef: thread.latestCheckpointRef ?? "HEAD",
         files: [],
         truncated: false,
+        trustLevel: resolveThreadTrustLevel(state, threadId),
       };
     }
 
@@ -1314,6 +1316,7 @@ export class SessionManager {
         headRef: "HEAD",
         files: [],
         truncated: false,
+        trustLevel: resolveThreadTrustLevel(state, threadId),
       };
     }
 
@@ -1338,7 +1341,7 @@ export class SessionManager {
       repoPath: repo.rootPath,
       files: diff.files,
     });
-    return { ...diff, repoId: repo.id };
+    return { ...diff, repoId: repo.id, trustLevel: resolveThreadTrustLevel(state, threadId) };
   }
 
   /**
@@ -6929,19 +6932,9 @@ export class SessionManager {
           projectId,
           train: recordedTrain,
           ...(verifyRes.verificationRun ? { verificationRun: verifyRes.verificationRun } : {}),
+          ...(trainHarvestedMedia.length > 0 ? { mediaArtifacts: trainHarvestedMedia } : {}),
         },
       });
-      if (trainHarvestedMedia.length > 0) {
-        await this.commandQueue.enqueue({
-          source: "runtime",
-          command: {
-            type: "RecordMediaArtifacts",
-            projectId,
-            threadId: recordedTrain.members[0]?.threadId ?? `train-${trainId}`,
-            artifacts: trainHarvestedMedia,
-          },
-        });
-      }
       this.safeUpdateOutboxStatus(effect.id, "done", null);
     } catch (err) {
       if (controller.signal.aborted || this.shuttingDown) {

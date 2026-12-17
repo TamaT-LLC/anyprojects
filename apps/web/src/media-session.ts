@@ -79,7 +79,7 @@ export interface MediaSessionManagerOptions {
   readonly requestMediaTicket: (target: MediaTicketTarget) => Promise<MediaTicketResult>;
   readonly openMediaTransfer: (
     artifactId: string,
-    options?: { readonly preferMp4?: boolean },
+    options?: { readonly preferMp4?: boolean; readonly target?: MediaTicketTarget },
   ) => Promise<MediaOpenedResult>;
   readonly readMediaChunk: (
     transferId: string,
@@ -101,6 +101,7 @@ interface TransferState {
   readonly key: string;
   readonly hostId: string;
   readonly artifactId: string;
+  readonly openTarget?: MediaTicketTarget;
   expectedSha256: string;
   mimeType: string;
   totalBytes: number;
@@ -281,6 +282,29 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
   const mountedViews = new Set<MountedViewEntry>();
   const activeVideoMetadataCleanups = new Set<() => void>();
   let disposeGeneration = 0;
+  let e2eeTransferChain: Promise<void> = Promise.resolve();
+
+  function enqueueE2eeTransfer<T>(fn: () => Promise<T>): Promise<T> {
+    const run = e2eeTransferChain.then(fn, fn);
+    e2eeTransferChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  function closeTransferSafely(transfer: TransferState): void {
+    if (transfer.transferId === null) {
+      return;
+    }
+    const id = transfer.transferId;
+    transfer.transferId = null;
+    try {
+      options.closeMediaTransfer(id);
+    } catch {
+      // Ignore cleanup errors when closing an E2EE media transfer.
+    }
+  }
 
   function makeTransferKey(hostId: string, artifactId: string, sha256: string): string {
     return `${hostId}\0${artifactId}\0${sha256}`;
@@ -453,123 +477,217 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
           return { status: "error", message: "Media transfer disposed." };
         }
         try {
-          if (transfer.transferId === null) {
-            const opened = await options.openMediaTransfer(
-              transfer.artifactId,
-              preferMp4 ? { preferMp4: true } : undefined,
-            );
-            if (controller.signal.aborted || startGen !== disposeGeneration) {
-              options.closeMediaTransfer(opened.transferId);
-              return { status: "error", message: "Media transfer disposed." };
-            }
-            if (opened.transcodeStatus === "transcode_unavailable") {
-              options.closeMediaTransfer(opened.transferId);
-              transfers.delete(transfer.key);
-              return {
-                status: "transcode_unavailable",
-                message:
-                  "H.264 transcoding is unavailable on the host (ffmpeg not found). View on desktop or install ffmpeg on the host.",
-              };
-            }
-            if (opened.totalBytes > maxVideoBytes) {
-              options.closeMediaTransfer(opened.transferId);
-              transfers.delete(transfer.key);
-              return {
-                status: "too_large",
-                message: `Media exceeds mobile E2EE limit (${Math.round(maxVideoBytes / (1024 * 1024))} MiB).`,
-              };
-            }
-            if (transfer.receivedOffset > 0 && opened.sha256 !== transfer.expectedSha256) {
-              transfer.chunks = [];
-              transfer.receivedOffset = 0;
-            }
-            transfer.expectedSha256 = opened.sha256;
-            transfer.mimeType = opened.mimeType;
-            transfer.totalBytes = opened.totalBytes;
-            transfer.transferId = opened.transferId;
-            transfer.transcoded = opened.transcodeStatus === "transcoded";
-            notifyProgress();
-          }
-
-          while (transfer.receivedOffset < transfer.totalBytes) {
-            if (controller.signal.aborted || startGen !== disposeGeneration) {
-              if (transfer.transferId) {
-                options.closeMediaTransfer(transfer.transferId);
+          const runSerializedPass = (): Promise<
+            { readonly done: true; readonly outcome: MediaLoadOutcome } | { readonly done: false }
+          > =>
+            enqueueE2eeTransfer(async () => {
+              if (controller.signal.aborted || startGen !== disposeGeneration) {
+                closeTransferSafely(transfer);
+                return {
+                  done: true,
+                  outcome: { status: "error", message: "Media transfer disposed." },
+                };
               }
-              return { status: "error", message: "Media transfer disposed." };
-            }
-            const remaining = transfer.totalBytes - transfer.receivedOffset;
-            const requestLen = Math.min(maxChunkBytes, remaining);
-            const chunk = await options.readMediaChunk(
-              transfer.transferId,
-              transfer.receivedOffset,
-              requestLen,
-            );
-            if (controller.signal.aborted || startGen !== disposeGeneration) {
-              options.closeMediaTransfer(transfer.transferId);
-              return { status: "error", message: "Media transfer disposed." };
-            }
-            if (chunk.offset !== transfer.receivedOffset) {
-              throw new Error(
-                `Chunk offset mismatch: expected ${transfer.receivedOffset}, got ${chunk.offset}`,
-              );
-            }
-            const decoded = decodeBase64Url(chunk.dataBase64Url);
-            if (decoded.byteLength > 0) {
-              transfer.chunks.push(decoded);
-              transfer.receivedOffset += decoded.byteLength;
-              notifyProgress();
-            }
-            if (chunk.eof) {
-              break;
-            }
-            if (decoded.byteLength === 0) {
-              throw new Error("Received empty media chunk before EOF.");
-            }
-          }
+              try {
+                if (transfer.transferId === null) {
+                  let openAttempt = 0;
+                  let opened: MediaOpenedResult | null = null;
+                  while (opened === null) {
+                    try {
+                      const openOpts =
+                        preferMp4 || transfer.openTarget
+                          ? {
+                              ...(preferMp4 ? { preferMp4: true } : {}),
+                              ...(transfer.openTarget ? { target: transfer.openTarget } : {}),
+                            }
+                          : undefined;
+                      opened = await options.openMediaTransfer(transfer.artifactId, openOpts);
+                    } catch (openErr: unknown) {
+                      if (getErrorCode(openErr) === "TRANSFER_BUSY" && openAttempt < 3) {
+                        openAttempt += 1;
+                        await Promise.resolve();
+                        continue;
+                      }
+                      throw openErr;
+                    }
+                  }
+                  if (controller.signal.aborted || startGen !== disposeGeneration) {
+                    try {
+                      options.closeMediaTransfer(opened.transferId);
+                    } catch {
+                      // Ignore close error on disposal
+                    }
+                    return {
+                      done: true,
+                      outcome: { status: "error", message: "Media transfer disposed." },
+                    };
+                  }
+                  if (opened.transcodeStatus === "transcode_unavailable") {
+                    try {
+                      options.closeMediaTransfer(opened.transferId);
+                    } catch {
+                      // Ignore close error
+                    }
+                    transfers.delete(transfer.key);
+                    return {
+                      done: true,
+                      outcome: {
+                        status: "transcode_unavailable",
+                        message:
+                          "H.264 transcoding is unavailable on the host (ffmpeg not found). View on desktop or install ffmpeg on the host.",
+                      },
+                    };
+                  }
+                  if (opened.totalBytes > maxVideoBytes) {
+                    try {
+                      options.closeMediaTransfer(opened.transferId);
+                    } catch {
+                      // Ignore close error
+                    }
+                    transfers.delete(transfer.key);
+                    return {
+                      done: true,
+                      outcome: {
+                        status: "too_large",
+                        message: `Media exceeds mobile E2EE limit (${Math.round(maxVideoBytes / (1024 * 1024))} MiB).`,
+                      },
+                    };
+                  }
+                  if (transfer.receivedOffset > 0 && opened.sha256 !== transfer.expectedSha256) {
+                    transfer.chunks = [];
+                    transfer.receivedOffset = 0;
+                  }
+                  transfer.expectedSha256 = opened.sha256;
+                  transfer.mimeType = opened.mimeType;
+                  transfer.totalBytes = opened.totalBytes;
+                  transfer.transferId = opened.transferId;
+                  transfer.transcoded = opened.transcodeStatus === "transcoded";
+                  notifyProgress();
+                }
 
-          if (transfer.transferId) {
-            options.closeMediaTransfer(transfer.transferId);
-            transfer.transferId = null;
-          }
+                while (transfer.receivedOffset < transfer.totalBytes) {
+                  if (controller.signal.aborted || startGen !== disposeGeneration) {
+                    closeTransferSafely(transfer);
+                    return {
+                      done: true,
+                      outcome: { status: "error", message: "Media transfer disposed." },
+                    };
+                  }
+                  const remaining = transfer.totalBytes - transfer.receivedOffset;
+                  const requestLen = Math.min(maxChunkBytes, remaining);
+                  let chunkAttempt = 0;
+                  let chunk: MediaChunkResult | null = null;
+                  while (chunk === null) {
+                    try {
+                      chunk = await options.readMediaChunk(
+                        transfer.transferId,
+                        transfer.receivedOffset,
+                        requestLen,
+                      );
+                    } catch (readErr: unknown) {
+                      if (getErrorCode(readErr) === "TRANSFER_BUSY" && chunkAttempt < 3) {
+                        chunkAttempt += 1;
+                        await Promise.resolve();
+                        continue;
+                      }
+                      throw readErr;
+                    }
+                  }
+                  if (controller.signal.aborted || startGen !== disposeGeneration) {
+                    closeTransferSafely(transfer);
+                    return {
+                      done: true,
+                      outcome: { status: "error", message: "Media transfer disposed." },
+                    };
+                  }
+                  if (chunk.offset !== transfer.receivedOffset) {
+                    throw new Error(
+                      `Chunk offset mismatch: expected ${transfer.receivedOffset}, got ${chunk.offset}`,
+                    );
+                  }
+                  const decoded = decodeBase64Url(chunk.dataBase64Url);
+                  if (decoded.byteLength > 0) {
+                    transfer.chunks.push(decoded);
+                    transfer.receivedOffset += decoded.byteLength;
+                    notifyProgress();
+                  }
+                  if (chunk.eof) {
+                    break;
+                  }
+                  if (decoded.byteLength === 0) {
+                    throw new Error("Received empty media chunk before EOF.");
+                  }
+                }
 
-          const assembled = concatUint8Arrays(transfer.chunks, transfer.totalBytes);
-          const validHash = await verifySha256(assembled, transfer.expectedSha256);
-          if (!validHash) {
-            transfers.delete(transfer.key);
-            return {
-              status: "error",
-              message: "Downloaded media failed SHA-256 integrity verification.",
-            };
+                closeTransferSafely(transfer);
+
+                const assembled = concatUint8Arrays(transfer.chunks, transfer.totalBytes);
+                const validHash = await verifySha256(assembled, transfer.expectedSha256);
+                if (!validHash) {
+                  transfers.delete(transfer.key);
+                  return {
+                    done: true,
+                    outcome: {
+                      status: "error",
+                      message: "Downloaded media failed SHA-256 integrity verification.",
+                    },
+                  };
+                }
+                if (controller.signal.aborted || startGen !== disposeGeneration) {
+                  transfers.delete(transfer.key);
+                  return {
+                    done: true,
+                    outcome: { status: "error", message: "Media transfer disposed." },
+                  };
+                }
+                const copy = new Uint8Array(assembled.byteLength);
+                copy.set(assembled);
+                const blob = new Blob([copy.buffer], { type: transfer.mimeType });
+                const blobUrl = createObjectUrl(blob);
+                storeBlobInCache(
+                  kind,
+                  transfer.key,
+                  blobUrl,
+                  assembled.byteLength,
+                  transfer.mimeType,
+                );
+                transfers.delete(transfer.key);
+                return {
+                  done: true,
+                  outcome: {
+                    status: "ready",
+                    url: blobUrl,
+                    mimeType: transfer.mimeType,
+                    transcoded: transfer.transcoded,
+                  },
+                };
+              } catch (err: unknown) {
+                if (isConnectionLostError(err)) {
+                  transfer.transferId = null;
+                  return { done: false };
+                }
+                closeTransferSafely(transfer);
+                throw err;
+              }
+            });
+
+          const pass = await runSerializedPass();
+          if (pass.done) {
+            return pass.outcome;
           }
           if (controller.signal.aborted || startGen !== disposeGeneration) {
-            transfers.delete(transfer.key);
             return { status: "error", message: "Media transfer disposed." };
           }
-          const copy = new Uint8Array(assembled.byteLength);
-          copy.set(assembled);
-          const blob = new Blob([copy.buffer], { type: transfer.mimeType });
-          const blobUrl = createObjectUrl(blob);
-          storeBlobInCache(kind, transfer.key, blobUrl, assembled.byteLength, transfer.mimeType);
-          transfers.delete(transfer.key);
-          return {
-            status: "ready",
-            url: blobUrl,
-            mimeType: transfer.mimeType,
-            transcoded: transfer.transcoded,
-          };
+          if (options.onConnectionRestored) {
+            await waitForRestoredConnection(controller.signal);
+            continue;
+          }
+          // Keep receivedOffset and chunks in `transfers` so a subsequent call resumes seamlessly.
+          return { status: "interrupted", receivedOffset: transfer.receivedOffset };
         } catch (err: unknown) {
+          closeTransferSafely(transfer);
           if (controller.signal.aborted || startGen !== disposeGeneration) {
             return { status: "error", message: "Media transfer disposed." };
-          }
-          if (isConnectionLostError(err)) {
-            transfer.transferId = null;
-            if (options.onConnectionRestored) {
-              await waitForRestoredConnection(controller.signal);
-              continue;
-            }
-            // Keep receivedOffset and chunks in `transfers` so a subsequent call resumes seamlessly.
-            return { status: "interrupted", receivedOffset: transfer.receivedOffset };
           }
           const code = getErrorCode(err);
           transfers.delete(transfer.key);
@@ -599,6 +717,7 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
         }
       }
     } finally {
+      closeTransferSafely(transfer);
       transfer.inFlight = null;
       transfer.controller = null;
       transfer.progressListeners.clear();
@@ -765,9 +884,15 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
       }
     }
 
-    // In E2EE mode, diff blobs use `diff_blob:<threadId>:<blobOid>` when supported by the gateway,
-    // or fall back cleanly if the server reports NOT_FOUND/UNSUPPORTED_MEDIA_TYPE.
+    // In E2EE mode, diff blobs open directly via `target: { kind: "diff_blob", ... }`.
     const syntheticId = `diff_blob:${input.threadId}:${input.blobOid}`;
+    const diffTarget: MediaTicketTarget = {
+      kind: "diff_blob",
+      threadId: input.threadId,
+      ...(input.repoId !== undefined ? { repoId: input.repoId } : {}),
+      blobOid: input.blobOid,
+      ...(input.path !== undefined ? { path: input.path } : {}),
+    };
     const hostId = getHostId();
     const cacheKey = makeTransferKey(hostId, syntheticId, input.blobOid);
     const cached = getCachedBlob(input.kind, cacheKey);
@@ -786,6 +911,7 @@ export function createMediaSessionManager(options: MediaSessionManagerOptions) {
         key: cacheKey,
         hostId,
         artifactId: syntheticId,
+        openTarget: diffTarget,
         expectedSha256: "",
         mimeType: "application/octet-stream",
         totalBytes: 0,

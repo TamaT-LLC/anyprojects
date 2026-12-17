@@ -953,6 +953,7 @@ export interface RecordIntegrationTrainCommand {
   readonly projectId: string;
   readonly train: IntegrationTrain;
   readonly verificationRun?: VerificationRun | null;
+  readonly mediaArtifacts?: readonly MediaArtifact[];
 }
 
 export interface RequestIntegrationTrainApprovalCommand {

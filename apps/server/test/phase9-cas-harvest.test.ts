@@ -38,7 +38,9 @@ import {
   ingestVerifiedMediaToStaging,
   MediaCasStore,
   MediaTranscoder,
+  resetFfmpegLookupCacheForTest,
   resolveFfmpegExecutable,
+  resolveFfmpegExecutableAsync,
   traverseDirectoryNoSymlinks,
 } from "../src/media/index.js";
 import { createEmptyOrchestratorState, decide } from "../src/orchestrator/state-machine.js";
@@ -46,6 +48,7 @@ import { CommandQueue } from "../src/runtime/command-queue.js";
 import { VerificationRunner } from "../src/verification/runner.js";
 import {
   buildSanitizedSandboxEnv,
+  extractArtifactGlobPrefixes,
   isOsSandboxAvailable,
   runCommandsInVerificationSandbox,
 } from "../src/verification/sandbox.js";
@@ -1229,5 +1232,292 @@ describe("Phase 9 CAS, Harvester, Transcoder, Diff Blobs, MCP attach_artifact, a
     });
     expect(wsRun.status).toBe("passed");
     expect(wsHarvested.map((a) => a.relativePath)).toEqual(["artifacts/after.png"]);
+  });
+
+  it("enforces MediaCasStore pre-check, cache-first eviction, cache reservation lock, and DiffBlobRegistry byte cap + startup sweep", async () => {
+    const dir = makeTempDir("p9-cas-reg-");
+    const repoDir = makeTempDir("p9-cas-src-");
+    const evictCalls: Array<readonly string[]> = [];
+    let primaryCount = 1;
+
+    const primaryArt: MediaArtifact = {
+      id: "art-primary-1",
+      projectId: "p1",
+      repoId: "r1",
+      threadId: "t1",
+      source: { kind: "turn", turnId: "turn-1" },
+      kind: "video",
+      relativePath: "media/primary.mp4",
+      mimeType: "video/mp4",
+      byteLength: 1000,
+      sha256: "a".repeat(64),
+      width: null,
+      height: null,
+      durationMs: null,
+      trustLevel: "trusted",
+      availability: "available",
+      createdAt: 1000,
+    };
+
+    const cas = new MediaCasStore({
+      dataDir: dir,
+      quotaBytes: 2500,
+      minFreeDiskBytes: 0,
+      countAvailableRefsBySha256: () => primaryCount,
+      listEvictableMediaArtifacts: () => (primaryCount > 0 ? [primaryArt] : []),
+      onEvictArtifacts: async (ids) => {
+        evictCalls.push(ids);
+        primaryCount = 0;
+      },
+    });
+
+    // Seed primary CAS blob (1000 B) + derived media-cache file (1200 B) -> total 2200 B <= 2500 B
+    const primaryData = makePngBytes(10, 10);
+    const paddedPrimary = Buffer.concat([primaryData, Buffer.alloc(1000 - primaryData.length, 1)]);
+    mkdirSync(join(cas.mediaRoot, "aa"), { recursive: true });
+    writeFileSync(cas.getCasPath(primaryArt.sha256), paddedPrimary);
+    mkdirSync(cas.mediaCacheDir, { recursive: true });
+    const orphanCachePath = join(cas.mediaCacheDir, `${"b".repeat(64)}.h264.mp4`);
+    writeFileSync(orphanCachePath, Buffer.alloc(1200, 2));
+
+    // 1. Pre-check failure: requesting 3000 B (> quota 2500 B) fails WITHOUT evicting primary or cache!
+    const wayTooBig = join(repoDir, "huge.png");
+    writeFileSync(wayTooBig, Buffer.concat([makePngBytes(5, 5), Buffer.alloc(3000, 3)]));
+    const precheckFail = await cas.ingestFromWorkspace({
+      rootDir: repoDir,
+      relativePath: "huge.png",
+    });
+    expect(precheckFail.ok).toBe(false);
+    expect(evictCalls).toHaveLength(0);
+    expect(existsSync(cas.getCasPath(primaryArt.sha256))).toBe(true);
+    expect(existsSync(orphanCachePath)).toBe(true);
+
+    // 2. Cache-first eviction: requesting 1200 B (1000 + 1200 + 1200 > 2500, 1000 + 1200 = 2200 <= 2500)
+    // evicts regenerable media-cache BEFORE touching primary CAS artifacts!
+    const mediumFile = join(repoDir, "med.png");
+    writeFileSync(
+      mediumFile,
+      Buffer.concat([makePngBytes(5, 5), Buffer.alloc(1200 - makePngBytes(5, 5).length, 4)]),
+    );
+    const cacheFirstIng = await cas.ingestFromWorkspace({
+      rootDir: repoDir,
+      relativePath: "med.png",
+    });
+    expect(cacheFirstIng.ok).toBe(true);
+    expect(evictCalls).toHaveLength(0);
+    expect(existsSync(orphanCachePath)).toBe(false);
+    expect(existsSync(cas.getCasPath(primaryArt.sha256))).toBe(true);
+    if (cacheFirstIng.ok) {
+      cacheFirstIng.releaseLease();
+    }
+
+    // 3. ensureCacheCapacityForBytes holds reservation until release() so concurrent ingest observes it
+    const res = await cas.ensureCacheCapacityForBytes(200);
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      const tinyIngFile = join(repoDir, "tiny.png");
+      writeFileSync(tinyIngFile, makePngBytes(4, 4));
+      const concurrent = await cas.ingestFromWorkspace({
+        rootDir: repoDir,
+        relativePath: "tiny.png",
+      });
+      expect(concurrent.ok).toBe(true);
+      res.release();
+      if (concurrent.ok) {
+        concurrent.releaseLease();
+      }
+    }
+
+    // 4. DiffBlobRegistry maxCacheBytes & sweepStartupCache
+    const blobRepo = makeTempDir("p9-diff-cap-");
+    execFileSync("git", ["init", "-b", "main"], { cwd: blobRepo });
+    execFileSync("git", ["config", "user.email", "t@t.local"], { cwd: blobRepo });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: blobRepo });
+    writeFileSync(
+      join(blobRepo, "a.png"),
+      Buffer.concat([makePngBytes(5, 5), Buffer.alloc(200, 7)]),
+    );
+    execFileSync("git", ["add", "."], { cwd: blobRepo });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: blobRepo });
+    const blobOid = execFileSync("git", ["rev-parse", "HEAD:a.png"], {
+      cwd: blobRepo,
+      encoding: "utf8",
+    }).trim();
+
+    const cappedRegistry = new DiffBlobRegistry({
+      dataDir: dir,
+      maxCacheBytes: 150,
+    });
+    cappedRegistry.registerFromDiff({
+      threadId: "t-cap",
+      repoId: "r-cap",
+      repoPath: blobRepo,
+      files: [
+        {
+          path: "a.png",
+          status: "added",
+          additions: 0,
+          deletions: 0,
+          binary: true,
+          oldBlobOid: null,
+          newBlobOid: blobOid,
+          patch: "",
+        },
+      ],
+    });
+    const overCap = await cappedRegistry.materializeBlob(blobRepo, blobOid, "a.png");
+    expect(overCap).toMatchObject({ ok: false, errorCode: "TOO_LARGE" });
+
+    const diffCacheDir = join(dir, "media-diff-cache");
+    mkdirSync(diffCacheDir, { recursive: true });
+    const leftover = join(diffCacheDir, "stale-crash.blob");
+    writeFileSync(leftover, "crash");
+    const swept = await cappedRegistry.sweepStartupCache();
+    expect(swept).toBe(1);
+    expect(existsSync(leftover)).toBe(false);
+  });
+
+  it("scopes pre-command artifact manifest by glob prefixes and blocks unseen paths on truncated pre-manifest (INV-MED-002)", async () => {
+    expect(extractArtifactGlobPrefixes(["test-results/**/*.{png,mp4}", "artifacts/*.png"])).toEqual(
+      ["artifacts", "test-results"],
+    );
+    expect(extractArtifactGlobPrefixes(["**/*.png", "artifacts/*.png"])).toEqual([""]);
+
+    const dataDir = makeTempDir("p9-trunc-data-");
+    const verifyRoot = makeTempDir("p9-trunc-verif-");
+    const cas = new MediaCasStore({ dataDir });
+
+    // Create >2,000 unrelated files in src/ so root traversal would truncate, plus a pre-existing
+    // image in test-results/pre.png that prefix-scoped traversal still finds accurately!
+    const largeRepo = makeTempDir("p9-large-repo-");
+    execFileSync("git", ["init", "-b", "main"], { cwd: largeRepo });
+    execFileSync("git", ["config", "user.email", "t@t.local"], { cwd: largeRepo });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: largeRepo });
+    mkdirSync(join(largeRepo, "src"), { recursive: true });
+    for (let i = 0; i < 2050; i += 1) {
+      writeFileSync(join(largeRepo, "src", `f-${i}.txt`), "x");
+    }
+    mkdirSync(join(largeRepo, "test-results"), { recursive: true });
+    writeFileSync(join(largeRepo, "test-results", "pre.png"), makePngBytes(12, 12));
+    writeFileSync(
+      join(largeRepo, "emit.mjs"),
+      `import { writeFileSync } from "node:fs";\nwriteFileSync("test-results/new.png", Buffer.from("${makePngBytes(20, 20).toString("hex")}", "hex"));\n`,
+    );
+    execFileSync("git", ["add", "."], { cwd: largeRepo });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: largeRepo });
+    const headTree = execFileSync("git", ["rev-parse", "HEAD^{tree}"], {
+      cwd: largeRepo,
+      encoding: "utf8",
+    }).trim();
+
+    let largeHarvested: readonly MediaArtifact[] = [];
+    const largeRes = await runCommandsInVerificationSandbox({
+      runId: "run-large-1",
+      threadId: "t-large",
+      repoPath: largeRepo,
+      mergedTreeHash: headTree,
+      commands: [
+        {
+          id: "cmd-large",
+          label: "Emit",
+          executable: process.execPath,
+          args: ["emit.mjs"],
+          networkMode: "none",
+        },
+      ],
+      dataDir,
+      verifyRoot,
+      processScope: "test-scope",
+      osSandboxAvailable: false,
+      sandboxMode: "human_approved_unsandboxed",
+      harvestMedia: {
+        casStore: cas,
+        projectId: "p-large",
+        repoId: "r-large",
+        source: { kind: "repository_verification", runId: "run-large-1" },
+        trustLevel: "trusted",
+      },
+    });
+    largeRes.releaseMediaLeases?.();
+    largeHarvested = largeRes.harvestedMedia ?? [];
+    expect(largeHarvested.map((a) => a.relativePath)).toEqual(["test-results/new.png"]);
+
+    // When a watched artifact prefix itself exceeds 2,000 entries and truncates pre-manifest,
+    // unseen paths under that truncated prefix MUST NOT be certified as newly generated.
+    const truncRepo = makeTempDir("p9-trunc-repo-");
+    execFileSync("git", ["init", "-b", "main"], { cwd: truncRepo });
+    execFileSync("git", ["config", "user.email", "t@t.local"], { cwd: truncRepo });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: truncRepo });
+    mkdirSync(join(truncRepo, "test-results"), { recursive: true });
+    for (let i = 0; i < 2010; i += 1) {
+      writeFileSync(join(truncRepo, "test-results", `a-${String(i).padStart(4, "0")}.txt`), "x");
+    }
+    writeFileSync(
+      join(truncRepo, "emit-z.mjs"),
+      `import { writeFileSync } from "node:fs";\nwriteFileSync("test-results/zzz-unverified.png", Buffer.from("${makePngBytes(21, 21).toString("hex")}", "hex"));\n`,
+    );
+    execFileSync("git", ["add", "."], { cwd: truncRepo });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: truncRepo });
+    const truncTree = execFileSync("git", ["rev-parse", "HEAD^{tree}"], {
+      cwd: truncRepo,
+      encoding: "utf8",
+    }).trim();
+
+    const truncRes = await runCommandsInVerificationSandbox({
+      runId: "run-trunc-1",
+      threadId: "t-trunc",
+      repoPath: truncRepo,
+      mergedTreeHash: truncTree,
+      commands: [
+        {
+          id: "cmd-trunc",
+          label: "Emit",
+          executable: process.execPath,
+          args: ["emit-z.mjs"],
+          networkMode: "none",
+        },
+      ],
+      dataDir,
+      verifyRoot,
+      processScope: "test-scope",
+      osSandboxAvailable: false,
+      sandboxMode: "human_approved_unsandboxed",
+      harvestMedia: {
+        casStore: cas,
+        projectId: "p-trunc",
+        repoId: "r-trunc",
+        source: { kind: "repository_verification", runId: "run-trunc-1" },
+        trustLevel: "trusted",
+      },
+    });
+    truncRes.releaseMediaLeases?.();
+    expect(truncRes.harvestedMedia ?? []).toHaveLength(0);
+    expect((truncRes.harvestWarnings ?? []).some((w) => w.includes("truncated"))).toBe(true);
+  });
+
+  it("denies full $HOME reads in transcoder SBPL and caches async ffmpeg resolution", async () => {
+    const dir = makeTempDir("p9-sbpl-home-");
+    const sbpl = buildTranscoderSbplProfile({
+      realDataDir: dir,
+      realInputCasPath: join(dir, "in.webm"),
+      realTranscodeTmpDir: "/tmp/t-out",
+      realHomeDir: "/Users/test",
+      ffmpegPath: "/Users/test/.local/bin/ffmpeg",
+    });
+    expect(sbpl).toContain('(subpath "/Users/test")');
+    expect(sbpl).toContain('(allow file-read* (subpath "/Users/test/.local"))');
+    expect(sbpl).not.toContain('(allow file-read* (subpath "/Users/test"))');
+
+    resetFfmpegLookupCacheForTest();
+    const missEnv: NodeJS.ProcessEnv = {
+      PATH: "/nonexistent-bin",
+      ANYPROJECTS_SKIP_LOGIN_SHELL_PATH: "1",
+    };
+    const [a, b] = await Promise.all([
+      resolveFfmpegExecutableAsync(missEnv),
+      resolveFfmpegExecutableAsync(missEnv),
+    ]);
+    expect(a).toBeNull();
+    expect(b).toBeNull();
   });
 });

@@ -431,7 +431,8 @@ export type ClientFrame =
   | {
       readonly t: "media.open";
       readonly requestId: string;
-      readonly artifactId: string;
+      readonly artifactId?: string;
+      readonly target?: MediaTicketTarget;
       readonly preferMp4?: boolean;
     }
   | {

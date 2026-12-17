@@ -648,6 +648,66 @@ describe("Phase 9 Media Artifact SQLite spine, EventSink, and Pure Orchestrator"
 
       const snap = db.readWorkspaceSnapshot("proj-1");
       expect(snap.state.mediaArtifacts?.["art-turn-59"]?.id).toBe("art-turn-59");
+
+      // 8. RecordIntegrationTrain atomically records harvested mediaArtifacts alongside IntegrationTrainUpdated
+      const trainArt = makeArtifact({
+        id: "art-train-1",
+        threadId: "worker-1",
+        source: { kind: "repository_verification", runId: "run-train-1" },
+        relativePath: "test-results/train-fail.png",
+        createdAt: 4_000,
+      });
+      const { commitRes: trainCommit } = commitCmd(
+        "c-train-media",
+        {
+          type: "RecordIntegrationTrain",
+          projectId: "proj-1",
+          train: {
+            id: "train-1",
+            projectId: "proj-1",
+            repoId: "repo-1",
+            planId: null,
+            targetNodeId: null,
+            members: [
+              {
+                threadId: "worker-1",
+                checkpointRef: "refs/anyprojects/checkpoints/worker-1/turn-1",
+                headTreeHash: "a".repeat(40),
+                verificationRunId: "run-train-1",
+                nodeId: null,
+                baseSha: "b".repeat(40),
+              },
+            ],
+            baseTarget: "local",
+            baseRef: "refs/heads/main",
+            baseSha: "b".repeat(40),
+            combinedTreeHash: "c".repeat(40),
+            verifiedCommitSha: "d".repeat(40),
+            verificationRunId: "run-train-1",
+            specHash: "spec-1",
+            adoptable: false,
+            conflictingThreadId: null,
+            conflictingFiles: [],
+            prUrl: null,
+            adoptedCommit: null,
+            status: "failed",
+            createdAt: 4_000,
+            updatedAt: 4_000,
+          },
+          mediaArtifacts: [trainArt],
+        },
+        4_000,
+      );
+      expect(trainCommit.ops).toContainEqual({
+        op: "mediaArtifact.recorded",
+        projectId: "proj-1",
+        threadId: "worker-1",
+        artifacts: [trainArt],
+      });
+      expect(db.getMediaArtifactById("art-train-1")?.source).toEqual({
+        kind: "repository_verification",
+        runId: "run-train-1",
+      });
     } finally {
       db.close();
     }

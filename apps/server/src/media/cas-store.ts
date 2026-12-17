@@ -249,21 +249,60 @@ export class MediaCasStore {
   }
 
   /**
-   * Reserves `neededBytes` against `quotaBytes` and `minFreeDiskBytes`, evicting oldest
-   * unleased, non-streaming artifacts (via `onEvictArtifacts` BEFORE `unlink`) if needed.
+   * Reserves `neededBytes` against `quotaBytes` and `minFreeDiskBytes`.
+   * Pre-checks reclaimable bytes before evicting anything, evicts regenerable `media-cache`
+   * before primary CAS blobs (`onEvictArtifacts` BEFORE `unlink`), and credits only succeeded unlinks.
    */
   private async ensureCapacityLocked(
     neededBytes: number,
+    options?: { readonly alreadyStagedOnDisk?: boolean },
   ): Promise<{ ok: true } | { ok: false; message: string }> {
     let usedBytes = await this.computeUsedBytes();
     let freeBytes = await this.getFreeDiskBytes();
+    const effectiveFreeNeeded = options?.alreadyStagedOnDisk ? 0 : neededBytes;
 
     const hasCapacity = (): boolean =>
       usedBytes + this.reservedBytes + neededBytes <= this.quotaBytes &&
-      freeBytes - this.reservedBytes - neededBytes >= this.minFreeDiskBytes;
+      freeBytes - this.reservedBytes - effectiveFreeNeeded >= this.minFreeDiskBytes;
 
     if (hasCapacity()) {
       return { ok: true };
+    }
+
+    const cacheItems: Array<{
+      path: string;
+      sha256: string | null;
+      size: number;
+      mtimeMs: number;
+    }> = [];
+    const seenCachePaths = new Set<string>();
+    if (existsSync(this.mediaCacheDir)) {
+      const cacheEntries = await readdir(this.mediaCacheDir, { withFileTypes: true }).catch(
+        () => [],
+      );
+      for (const entry of cacheEntries) {
+        if (!entry.isFile() || entry.isSymbolicLink()) {
+          continue;
+        }
+        const fullPath = join(this.mediaCacheDir, entry.name);
+        const st = await lstat(fullPath).catch(() => null);
+        if (!st?.isFile()) {
+          continue;
+        }
+        const match = /^([0-9a-f]{64})\.h264\.mp4$/.exec(entry.name);
+        const sha256 = match?.[1] ?? null;
+        if (sha256 && (this.isLeased(sha256) || this.isStreaming(sha256))) {
+          continue;
+        }
+        seenCachePaths.add(fullPath);
+        cacheItems.push({
+          path: fullPath,
+          sha256,
+          size: st.size,
+          mtimeMs: st.mtimeMs,
+        });
+      }
+      cacheItems.sort((a, b) => a.mtimeMs - b.mtimeMs);
     }
 
     // Group evictable DB artifacts by sha256 in priority order (videos oldest first).
@@ -278,6 +317,58 @@ export class MediaCasStore {
       group.push(art);
     }
 
+    // Pre-check total reclaimable bytes before evicting any primary artifact.
+    let reclaimableBytes = 0;
+    for (const item of cacheItems) {
+      reclaimableBytes += item.size;
+    }
+    for (const [sha256] of groupsBySha) {
+      if (this.isLeased(sha256) || this.isStreaming(sha256)) {
+        continue;
+      }
+      const casStat = await lstat(this.getCasPath(sha256)).catch(() => null);
+      const casSize = casStat?.isFile() ? casStat.size : 0;
+      const cachePath = this.getMediaCachePath(sha256);
+      const cacheStat = seenCachePaths.has(cachePath)
+        ? null
+        : await lstat(cachePath).catch(() => null);
+      const cacheSize = cacheStat?.isFile() ? cacheStat.size : 0;
+      reclaimableBytes += casSize + cacheSize;
+    }
+
+    const canEverFit =
+      Math.max(0, usedBytes - reclaimableBytes) + this.reservedBytes + neededBytes <=
+        this.quotaBytes &&
+      freeBytes + reclaimableBytes - this.reservedBytes - effectiveFreeNeeded >=
+        this.minFreeDiskBytes;
+    if (!canEverFit) {
+      const reason =
+        freeBytes + reclaimableBytes - this.reservedBytes - effectiveFreeNeeded <
+        this.minFreeDiskBytes
+          ? `Insufficient free disk space (free=${freeBytes}, reclaimable=${reclaimableBytes}, minFree=${this.minFreeDiskBytes}, needed=${neededBytes})`
+          : `Media CAS quota exceeded (used=${usedBytes}, reclaimable=${reclaimableBytes}, quota=${this.quotaBytes}, needed=${neededBytes})`;
+      return { ok: false, message: reason };
+    }
+
+    // 1. Evict regenerable media-cache entries before primary CAS blobs.
+    for (const item of cacheItems) {
+      if (hasCapacity()) {
+        break;
+      }
+      if (item.sha256 && (this.isLeased(item.sha256) || this.isStreaming(item.sha256))) {
+        continue;
+      }
+      const unlinked = await unlink(item.path).then(
+        () => true,
+        () => false,
+      );
+      if (unlinked) {
+        usedBytes = Math.max(0, usedBytes - item.size);
+        freeBytes += item.size;
+      }
+    }
+
+    // 2. Evict oldest unleased, non-streaming primary artifacts via durable DB event BEFORE unlink.
     for (const [sha256, artifacts] of groupsBySha) {
       if (hasCapacity()) {
         break;
@@ -295,66 +386,33 @@ export class MediaCasStore {
         const casPath = this.getCasPath(sha256);
         const casStat = await lstat(casPath).catch(() => null);
         if (casStat?.isFile()) {
-          await unlink(casPath).catch(() => undefined);
-          usedBytes = Math.max(0, usedBytes - casStat.size);
-          freeBytes += casStat.size;
+          const unlinkedCas = await unlink(casPath).then(
+            () => true,
+            () => false,
+          );
+          if (unlinkedCas) {
+            usedBytes = Math.max(0, usedBytes - casStat.size);
+            freeBytes += casStat.size;
+          }
         }
         const cachePath = this.getMediaCachePath(sha256);
         const cacheStat = await lstat(cachePath).catch(() => null);
         if (cacheStat?.isFile()) {
-          await unlink(cachePath).catch(() => undefined);
-          usedBytes = Math.max(0, usedBytes - cacheStat.size);
-          freeBytes += cacheStat.size;
+          const unlinkedCache = await unlink(cachePath).then(
+            () => true,
+            () => false,
+          );
+          if (unlinkedCache) {
+            usedBytes = Math.max(0, usedBytes - cacheStat.size);
+            freeBytes += cacheStat.size;
+          }
         }
-      }
-    }
-
-    // If still pressured (e.g. derived media-cache entries whose sources were already evicted),
-    // evict oldest unleased, non-streaming media-cache files.
-    if (!hasCapacity() && existsSync(this.mediaCacheDir)) {
-      const cacheEntries = await readdir(this.mediaCacheDir, { withFileTypes: true }).catch(
-        () => [],
-      );
-      const cacheItems: Array<{
-        path: string;
-        sha256: string | null;
-        size: number;
-        mtimeMs: number;
-      }> = [];
-      for (const entry of cacheEntries) {
-        if (!entry.isFile() || entry.isSymbolicLink()) {
-          continue;
-        }
-        const fullPath = join(this.mediaCacheDir, entry.name);
-        const st = await lstat(fullPath).catch(() => null);
-        if (!st?.isFile()) {
-          continue;
-        }
-        const match = /^([0-9a-f]{64})\.h264\.mp4$/.exec(entry.name);
-        cacheItems.push({
-          path: fullPath,
-          sha256: match?.[1] ?? null,
-          size: st.size,
-          mtimeMs: st.mtimeMs,
-        });
-      }
-      cacheItems.sort((a, b) => a.mtimeMs - b.mtimeMs);
-      for (const item of cacheItems) {
-        if (hasCapacity()) {
-          break;
-        }
-        if (item.sha256 && (this.isLeased(item.sha256) || this.isStreaming(item.sha256))) {
-          continue;
-        }
-        await unlink(item.path).catch(() => undefined);
-        usedBytes = Math.max(0, usedBytes - item.size);
-        freeBytes += item.size;
       }
     }
 
     if (!hasCapacity()) {
       const reason =
-        freeBytes - this.reservedBytes - neededBytes < this.minFreeDiskBytes
+        freeBytes - this.reservedBytes - effectiveFreeNeeded < this.minFreeDiskBytes
           ? `Insufficient free disk space (free=${freeBytes}, minFree=${this.minFreeDiskBytes}, needed=${neededBytes})`
           : `Media CAS quota exceeded (used=${usedBytes}, quota=${this.quotaBytes}, needed=${neededBytes})`;
       return { ok: false, message: reason };
@@ -365,11 +423,29 @@ export class MediaCasStore {
 
   /**
    * Reserves capacity in `media-cache` before publishing a derived transcoded file.
+   * Caller MUST invoke `release()` in a `finally` block once rename/cleanup finishes.
    */
   async ensureCacheCapacityForBytes(
     neededBytes: number,
-  ): Promise<{ ok: true } | { ok: false; message: string }> {
-    return this.withPublishLock(() => this.ensureCapacityLocked(neededBytes));
+  ): Promise<{ ok: true; release: () => void } | { ok: false; message: string }> {
+    return this.withPublishLock(async () => {
+      const cap = await this.ensureCapacityLocked(neededBytes);
+      if (!cap.ok) {
+        return cap;
+      }
+      this.reservedBytes += neededBytes;
+      let released = false;
+      return {
+        ok: true as const,
+        release: () => {
+          if (released) {
+            return;
+          }
+          released = true;
+          this.reservedBytes = Math.max(0, this.reservedBytes - neededBytes);
+        },
+      };
+    });
   }
 
   /**
@@ -416,7 +492,10 @@ export class MediaCasStore {
           return { ok: true as const, deduplicated: true };
         }
 
-        const cap = await this.ensureCapacityLocked(staged.byteLength);
+        // stagingPath is already written on disk so statfs freeBytes already reflects staged.byteLength.
+        const cap = await this.ensureCapacityLocked(staged.byteLength, {
+          alreadyStagedOnDisk: true,
+        });
         if (!cap.ok) {
           return { ok: false as const, message: cap.message };
         }
