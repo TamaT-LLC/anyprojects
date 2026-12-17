@@ -2302,6 +2302,15 @@ export class GitWorktreeService {
             gitExecOpts,
           });
         }
+        if (
+          options.verificationRun?.redGreenProof?.required &&
+          !options.verificationRun.redGreenProof.satisfied
+        ) {
+          throw new VerificationAdoptGateError(
+            "UNVERIFIED_RUN",
+            `Cannot adopt ${winnerBranch} into ${baseBranch}: VerificationRun ${options.verificationRun.id} failed required Red-Green proof (${options.verificationRun.redGreenProof.failureReason ?? "unsatisfied"})`,
+          );
+        }
 
         let baseCommitRes = localBaseRes;
         if (explicitRemoteRef) {
@@ -2895,6 +2904,12 @@ export class GitWorktreeService {
       throw new VerificationAdoptGateError(
         "LOCKED_TESTS_TOUCHED",
         `Cannot adopt ${winnerBranch} into ${baseBranch}: VerificationRun ${run.id} modified upstream locked tests`,
+      );
+    }
+    if (run.redGreenProof?.required && !run.redGreenProof.satisfied) {
+      throw new VerificationAdoptGateError(
+        "UNVERIFIED_RUN",
+        `Cannot adopt ${winnerBranch} into ${baseBranch}: VerificationRun ${run.id} failed required Red-Green proof (${run.redGreenProof.failureReason ?? "unsatisfied"})`,
       );
     }
     if (!run.baseSha || !run.headTreeHash || !run.mergedTreeHash) {
