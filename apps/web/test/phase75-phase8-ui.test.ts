@@ -1,0 +1,1170 @@
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  DEFAULT_DECISION_ON_IDLE,
+  DEFAULT_TEST_FILE_GLOBS,
+  DEFAULT_VERIFICATION_SURFACE_GLOBS,
+  type Decision,
+  EMPTY_TEST_DELTA_SUMMARY,
+  type ExecutionPlan,
+  type ExecutionPlanNode,
+  type IntegrationTrain,
+  LOCAL_AUTH_CONTEXT,
+  type MessageItem,
+  type Project,
+  type ProjectRepository,
+  REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
+  type RepositoryVerificationSpec,
+  type ServerFrame,
+  type Thread,
+  type VerificationRun,
+  type WorkspaceProjectionSnapshot,
+  type WorkspaceVerificationRun,
+} from "@anyprojects/contracts";
+import { build } from "vite";
+import solidPlugin from "vite-plugin-solid";
+import { describe, expect, it, vi } from "vitest";
+import {
+  authorizeDecisionForClient,
+  deriveThreadEvidenceState,
+  EVIDENCE_STATUS_LABELS,
+  isAdoptionAllowedForThread,
+  shortEvidenceHash,
+} from "../src/evidence.js";
+import { projectActivity } from "../src/project-activity.js";
+import { createWorkspaceStore } from "../src/store.js";
+import { createWorkspaceWsClient, type WebSocketLike } from "../src/ws-client.js";
+
+interface TestNode {
+  readonly kind: "element" | "text";
+  readonly tag?: string;
+  readonly props: Record<string, unknown>;
+  text: string;
+  readonly children: TestNode[];
+  parent: TestNode | null;
+}
+
+function collectNodes(
+  node: TestNode,
+  predicate: (candidate: TestNode) => boolean,
+  out: TestNode[] = [],
+): TestNode[] {
+  if (predicate(node)) out.push(node);
+  for (const child of node.children) {
+    collectNodes(child, predicate, out);
+  }
+  return out;
+}
+
+function findOne(node: TestNode, predicate: (candidate: TestNode) => boolean): TestNode {
+  const matches = collectNodes(node, predicate);
+  if (matches.length === 0) {
+    throw new Error(`Expected matching node inside tree:\n${getText(node)}`);
+  }
+  return matches[0] as TestNode;
+}
+
+function getText(node: TestNode): string {
+  if (node.kind === "text") return node.text;
+  return node.children.map(getText).join("");
+}
+
+function hasProp(node: TestNode, propName: string, expected?: unknown): boolean {
+  if (node.kind !== "element") return false;
+  if (!(propName in node.props)) return false;
+  return expected === undefined ? true : node.props[propName] === expected;
+}
+
+class MockWebSocket implements WebSocketLike {
+  readyState = 0;
+  onopen: ((ev: Event) => void) | null = null;
+  onclose: ((ev: CloseEvent) => void) | null = null;
+  onerror: ((ev: Event) => void) | null = null;
+  onmessage: ((ev: MessageEvent) => void) | null = null;
+  readonly sent: unknown[] = [];
+
+  constructor(readonly url: string) {}
+
+  send(data: string): void {
+    this.sent.push(JSON.parse(data));
+  }
+
+  close(): void {
+    this.readyState = 3;
+  }
+
+  simulateOpen(): void {
+    this.readyState = 1;
+    this.onopen?.({} as Event);
+  }
+
+  simulateMessage(frame: ServerFrame): void {
+    this.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent);
+  }
+}
+
+function makeProject(overrides: Partial<Project> = {}): Project {
+  return {
+    id: "proj-1",
+    name: "Phase 8 Project",
+    defaultCoordinatorEngine: "claude",
+    defaultWorkerEngine: "codex",
+    autoFailoverEnabled: false,
+    maxConcurrentWorkers: 4,
+    maxAutonomousTurns: 6,
+    worktreeSetupScript: null,
+    routingPreset: "balanced",
+    requireIndependentReview: true,
+    createdAt: 1000,
+    updatedAt: 1000,
+    ...overrides,
+  };
+}
+
+function makeRepo(id = "repo-1", overrides: Partial<ProjectRepository> = {}): ProjectRepository {
+  return {
+    id,
+    projectId: "proj-1",
+    rootPath: `/repos/${id}`,
+    defaultBaseBranch: "main",
+    isPrimary: id === "repo-1",
+    ...overrides,
+  };
+}
+
+function makeThread(id = "t-worker-1", overrides: Partial<Thread> = {}): Thread {
+  return {
+    id,
+    projectId: "proj-1",
+    role: "worker",
+    repoId: "repo-1",
+    origin: "spawned",
+    arenaGroupId: null,
+    parentThreadId: "t-coord",
+    forkFromSeq: null,
+    title: "Worker 1",
+    preferredEngine: "codex",
+    preferredModel: null,
+    preferredEffort: null,
+    status: "idle",
+    remindAt: null,
+    finishSummary: null,
+    finishNextSteps: null,
+    latestCheckpointSummary: null,
+    latestCheckpointRef: "refs/anyprojects/checkpoints/t-worker-1/end-1",
+    conflictThreadIds: [],
+    revision: 1,
+    createdAt: 1000,
+    updatedAt: 1000,
+    ...overrides,
+  };
+}
+
+function makeSpec(repoId = "repo-1"): RepositoryVerificationSpec {
+  return {
+    repoId,
+    projectId: "proj-1",
+    commands: [
+      {
+        id: "test",
+        label: "pnpm test",
+        executable: "pnpm",
+        args: ["test"],
+        stages: ["contract", "implement"],
+        networkMode: "loopback",
+        timeoutMs: 120_000,
+      },
+    ],
+    surfaceGlobs: [...DEFAULT_VERIFICATION_SURFACE_GLOBS],
+    testGlobs: [...DEFAULT_TEST_FILE_GLOBS],
+    specHash: "spec-hash-1",
+    updatedAt: 1000,
+  };
+}
+
+function makeRun(id = "run-1", overrides: Partial<VerificationRun> = {}): VerificationRun {
+  return {
+    id,
+    projectId: "proj-1",
+    repoId: "repo-1",
+    threadId: "t-worker-1",
+    turnId: "turn-1",
+    checkpointRef: "refs/anyprojects/checkpoints/t-worker-1/end-1",
+    baseRef: "refs/heads/main",
+    baseTarget: "local",
+    baseSha: "1111aaaa2222bbbb",
+    headTreeHash: "3333cccc4444dddd",
+    mergedTreeHash: "5555eeee6666ffff",
+    verifiedCommitSha: "7777aaaa8888bbbb",
+    specHash: "spec-hash-1",
+    requestedScope: "full_adoptable",
+    adoptable: true,
+    executedCommandIds: ["test"],
+    status: "passed",
+    failureKind: null,
+    exitCode: 0,
+    failedCommandId: null,
+    errorKind: null,
+    logBlobSha256: null,
+    logDigest: "log-1",
+    testDelta: EMPTY_TEST_DELTA_SUMMARY,
+    conflictingFiles: [],
+    sandboxMode: "os_sandbox",
+    envFingerprint: "darwin-arm64",
+    startedAt: 2000,
+    endedAt: 2500,
+    ...overrides,
+  };
+}
+
+function makeWorkspaceRun(
+  id = "ws-run-1",
+  overrides: Partial<WorkspaceVerificationRun> = {},
+): WorkspaceVerificationRun {
+  return {
+    id,
+    projectId: "proj-1",
+    threadId: "t-nongit-1",
+    turnId: "turn-1",
+    manifestSha256: "abcdef0123456789".repeat(4),
+    fileCount: 4,
+    totalBytes: 2048,
+    commands: [
+      {
+        id: "pytest",
+        label: "pytest",
+        executable: "pytest",
+        args: [],
+        stages: ["implement"],
+        networkMode: "none",
+        timeoutMs: 60_000,
+      },
+    ],
+    executedCommandIds: ["pytest"],
+    status: "passed",
+    exitCode: 0,
+    failedCommandId: null,
+    logBlobSha256: null,
+    logDigest: "ws-log-1",
+    sandboxMode: "os_sandbox",
+    startedAt: 3000,
+    endedAt: 3500,
+    ...overrides,
+  };
+}
+
+function makeIntegrationTrain(
+  id = "train-1",
+  overrides: Partial<IntegrationTrain> = {},
+): IntegrationTrain {
+  return {
+    id,
+    projectId: "proj-1",
+    repoId: "repo-1",
+    planId: "plan-1",
+    targetNodeId: "audit-1",
+    members: [
+      {
+        threadId: "t-worker-1",
+        checkpointRef: "refs/anyprojects/checkpoints/t-worker-1/end-1",
+        nodeId: "impl-1",
+      },
+      {
+        threadId: "t-worker-2",
+        checkpointRef: "refs/anyprojects/checkpoints/t-worker-2/end-1",
+        nodeId: "impl-2",
+      },
+    ],
+    baseRef: "refs/heads/main",
+    baseSha: "1111aaaa",
+    combinedTreeHash: "9999ffff",
+    verifiedCommitSha: "8888eeee",
+    verificationRunId: "run-train-1",
+    specHash: "spec-hash-1",
+    adoptable: true,
+    conflictingThreadId: null,
+    conflictingFiles: [],
+    prUrl: null,
+    adoptedCommit: null,
+    status: "passed",
+    createdAt: 4000,
+    updatedAt: 4500,
+    ...overrides,
+  };
+}
+
+function makeDecision(id = "dec-1", overrides: Partial<Decision> = {}): Decision {
+  return {
+    id,
+    projectId: "proj-1",
+    threadId: "t-worker-1",
+    kind: "question",
+    status: "pending",
+    trustLevel: "trusted",
+    sourceRefId: "plan-1",
+    riskLevel: "low",
+    reason: null,
+    question: "Approve next step?",
+    options: [
+      { id: "yes", label: "Yes", riskLevel: "low" },
+      { id: "no", label: "No", riskLevel: "medium" },
+    ],
+    recommendedOptionId: "yes",
+    evidence: null,
+    blockingScope: {
+      blockedThreadIds: ["t-worker-1"],
+      blockedNodeIds: ["impl-1"],
+      continuingCount: 1,
+      impactSummary: "Blocks impl-1; 1 continuing.",
+    },
+    defaultOnIdle: DEFAULT_DECISION_ON_IDLE,
+    chosenOptionId: null,
+    responseNote: null,
+    createdAt: 3000,
+    resolvedAt: null,
+    ...overrides,
+  };
+}
+
+let componentHarnessCounter = 0;
+
+async function buildUiHarness() {
+  const testDir = dirname(fileURLToPath(import.meta.url));
+  const webRoot = resolve(testDir, "..");
+  const inboxPanelPath = resolve(webRoot, "src/components/InspectorInboxPanel.tsx");
+  const evidenceCardPath = resolve(webRoot, "src/components/EvidenceCard.tsx");
+  const settingsPanelsPath = resolve(webRoot, "src/components/SettingsPanels.tsx");
+  const universalModuleId = "virtual:test-p8-universal";
+  const resolvedUniversalId = "\0test-p8-universal";
+  const entryModuleId = "virtual:test-p8-entry";
+  const resolvedEntryId = "\0test-p8-entry";
+  const iconStubId = "\0test-p8-icon-stub";
+  const engineBadgeStubId = "\0test-p8-engine-badge-stub";
+  const repoControlsStubId = "\0test-p8-repo-controls-stub";
+  const repoSettingsStubId = "\0test-p8-repo-settings-stub";
+  const leftSidebarStubId = "\0test-p8-left-sidebar-stub";
+
+  const universalRendererSource = `
+    import { createRenderer } from "solid-js/universal";
+    const renderer = createRenderer({
+      createElement(tag) {
+        return { kind: "element", tag, props: {}, text: "", children: [], parent: null };
+      },
+      createTextNode(value) {
+        return { kind: "text", props: {}, text: String(value), children: [], parent: null };
+      },
+      replaceText(node, value) {
+        node.text = String(value);
+      },
+      setProperty(node, name, value) {
+        node.props[name] = value;
+      },
+      insertNode(parent, node, anchor) {
+        if (node.parent) {
+          const prevIdx = node.parent.children.indexOf(node);
+          if (prevIdx !== -1) node.parent.children.splice(prevIdx, 1);
+        }
+        node.parent = parent;
+        if (anchor) {
+          const idx = parent.children.indexOf(anchor);
+          if (idx !== -1) {
+            parent.children.splice(idx, 0, node);
+            return;
+          }
+        }
+        parent.children.push(node);
+      },
+      isTextNode(node) {
+        return node.kind === "text";
+      },
+      removeNode(parent, node) {
+        const idx = parent.children.indexOf(node);
+        if (idx !== -1) parent.children.splice(idx, 1);
+        node.parent = null;
+      },
+      getParentNode(node) {
+        return node.parent ?? undefined;
+      },
+      getFirstChild(node) {
+        return node.children[0];
+      },
+      getNextSibling(node) {
+        const parent = node.parent;
+        if (!parent) return undefined;
+        const idx = parent.children.indexOf(node);
+        return idx >= 0 ? parent.children[idx + 1] : undefined;
+      },
+    });
+    export const {
+      render,
+      effect,
+      memo,
+      createComponent,
+      createElement,
+      createTextNode,
+      insertNode,
+      insert,
+      spread,
+      setProp,
+      mergeProps,
+      use,
+    } = renderer;
+  `;
+
+  const entrySource = `
+    import { createSignal } from "solid-js";
+    import { createComponent, createElement } from ${JSON.stringify(universalModuleId)};
+    import { InspectorInboxPanel } from ${JSON.stringify(inboxPanelPath)};
+    import { EvidenceCard } from ${JSON.stringify(evidenceCardPath)};
+    import { ProjectSettingsExtraFields } from ${JSON.stringify(settingsPanelsPath)};
+
+    export function mountInboxPanel(props) {
+      const root = createElement("div");
+      const [state, setState] = createSignal(props);
+      const dispose = renderProxy(() => createComponent(InspectorInboxPanel, state()), root);
+      return { root, setState, dispose };
+    }
+
+    import { render as renderProxy } from ${JSON.stringify(universalModuleId)};
+
+    export function mountEvidenceCard(props) {
+      const root = createElement("div");
+      const [state, setState] = createSignal(props);
+      const dispose = renderProxy(() => createComponent(EvidenceCard, state()), root);
+      return { root, setState, dispose };
+    }
+
+    export function mountSettingsFields(props) {
+      const root = createElement("div");
+      const [state, setState] = createSignal(props);
+      const dispose = renderProxy(() => createComponent(ProjectSettingsExtraFields, state()), root);
+      return { root, setState, dispose };
+    }
+  `;
+
+  componentHarnessCounter += 1;
+  const instanceTag = String(componentHarnessCounter);
+  const built = await build({
+    root: webRoot,
+    configFile: false,
+    logLevel: "silent",
+    resolve: {
+      conditions: ["browser"],
+    },
+    plugins: [
+      {
+        name: `phase8-ui-test-harness-${instanceTag}`,
+        enforce: "pre",
+        resolveId(id) {
+          if (id === universalModuleId || id.endsWith(universalModuleId)) {
+            return resolvedUniversalId;
+          }
+          if (id === entryModuleId || id.endsWith(entryModuleId)) return resolvedEntryId;
+          if (id.endsWith("/Icon.js") || id === "./Icon.js") return iconStubId;
+          if (id.endsWith("/EngineBadge.js") || id === "./EngineBadge.js") {
+            return engineBadgeStubId;
+          }
+          if (id.endsWith("/RepositoryControls.js") || id === "./RepositoryControls.js") {
+            return repoControlsStubId;
+          }
+          if (id.endsWith("/RepositorySettings.js") || id === "./RepositorySettings.js") {
+            return repoSettingsStubId;
+          }
+          if (id.endsWith("/LeftSidebar.js") || id === "./LeftSidebar.js") {
+            return leftSidebarStubId;
+          }
+          return null;
+        },
+        load(id) {
+          if (id === resolvedUniversalId) return universalRendererSource;
+          if (id === resolvedEntryId) return entrySource;
+          if (id === iconStubId) {
+            return `
+              import { createElement } from ${JSON.stringify(universalModuleId)};
+              export function Icon() { return createElement("span"); }
+            `;
+          }
+          if (id === engineBadgeStubId) {
+            return `
+              import { createElement } from ${JSON.stringify(universalModuleId)};
+              export const ENGINE_META = {
+                claude: { label: "Claude" },
+                codex: { label: "Codex" },
+                gemini: { label: "Gemini" },
+                grok: { label: "Grok" },
+              };
+              export function ConflictBadge() { return createElement("span"); }
+              export function PermissionStatusBadge() { return createElement("span"); }
+              export function TurnStatusPill() { return createElement("span"); }
+            `;
+          }
+          if (id === repoControlsStubId) {
+            return `
+              export function repositoryName(repo) { return repo.id; }
+            `;
+          }
+          if (id === repoSettingsStubId) {
+            return `
+              import { createElement } from ${JSON.stringify(universalModuleId)};
+              export function RepositorySettings() { return createElement("div"); }
+            `;
+          }
+          if (id === leftSidebarStubId) {
+            return `
+              export function formatReminderTime() { return "soon"; }
+            `;
+          }
+          return null;
+        },
+      },
+      solidPlugin({
+        solid: {
+          generate: "universal",
+          moduleName: universalModuleId,
+        },
+      }),
+    ],
+    build: {
+      write: false,
+      minify: false,
+      lib: {
+        entry: entryModuleId,
+        formats: ["es"],
+        fileName: "entry",
+      },
+    },
+  });
+
+  const output = Array.isArray(built) ? built[0] : built;
+  const chunk = output && "output" in output ? output.output.find((o) => o.type === "chunk") : null;
+  if (chunk?.type !== "chunk") {
+    throw new Error("Expected bundled UI harness chunk");
+  }
+  return (await import(
+    `data:text/javascript;base64,${Buffer.from(chunk.code, "utf8").toString("base64")}`
+  )) as {
+    mountInboxPanel: (props: Record<string, unknown>) => {
+      root: TestNode;
+      setState: (next: Record<string, unknown>) => void;
+      dispose: () => void;
+    };
+    mountEvidenceCard: (props: Record<string, unknown>) => {
+      root: TestNode;
+      setState: (next: Record<string, unknown>) => void;
+      dispose: () => void;
+    };
+    mountSettingsFields: (props: Record<string, unknown>) => {
+      root: TestNode;
+      setState: (next: Record<string, unknown>) => void;
+      dispose: () => void;
+    };
+  };
+}
+
+describe("Phase 7.5 & Phase 8 Store Hydration, Delta & Snapshot Replacement", () => {
+  it("hydrates integrationTrains and workspaceVerificationRuns, applies ProjectionOps, clears old keys on snapshot replacement, and preserves zero-flicker message text", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const train1 = makeIntegrationTrain("train-1", { status: "running", adoptable: false });
+    const train2 = makeIntegrationTrain("train-2", {
+      status: "unmergeable",
+      adoptable: false,
+      conflictingThreadId: "t-worker-2",
+      conflictingFiles: ["src/auth.ts"],
+    });
+    const wsRun1 = makeWorkspaceRun("ws-run-1");
+    const msg: MessageItem = {
+      kind: "message",
+      id: "m-1",
+      threadId: "t-worker-1",
+      turnId: "turn-1",
+      role: "assistant",
+      status: "streaming",
+      text: "Zero flicker text",
+    };
+
+    const snap1: WorkspaceProjectionSnapshot = {
+      projectId: "proj-1",
+      projects: {
+        "proj-1": makeProject({ slotProfileOverrides: { implement: "impl-claude-max" } }),
+      },
+      repositories: { "repo-1": makeRepo() },
+      threads: { "t-worker-1": makeThread() },
+      turns: {},
+      permissions: {},
+      timeline: { "t-worker-1": ["m-1"] },
+      items: { "m-1": msg },
+      integrationTrains: { [train1.id]: train1, [train2.id]: train2 },
+      workspaceVerificationRuns: { [wsRun1.id]: wsRun1 },
+    };
+
+    store.onSnapshot({ t: "snapshot", epoch: "ep-1", seq: 1, state: snap1 });
+    expect(store.state.integrationTrains["train-1"]?.status).toBe("running");
+    expect(store.state.integrationTrains["train-2"]?.conflictingFiles).toEqual(["src/auth.ts"]);
+    expect(store.state.workspaceVerificationRuns["ws-run-1"]?.manifestSha256).toBe(
+      wsRun1.manifestSha256,
+    );
+    expect(store.state.projects["proj-1"]?.slotProfileOverrides).toEqual({
+      implement: "impl-claude-max",
+    });
+
+    const train1Passed = makeIntegrationTrain("train-1", { status: "passed", adoptable: true });
+    const wsRun2 = makeWorkspaceRun("ws-run-2", {
+      status: "failed",
+      exitCode: 1,
+      failedCommandId: "pytest",
+    });
+    store.onDelta({
+      t: "delta",
+      prevSeq: 1,
+      seq: 2,
+      ops: [
+        { op: "integrationTrain.upserted", train: train1Passed },
+        { op: "workspaceVerificationRun.upserted", run: wsRun2 },
+        { op: "project.upserted", project: makeProject({ updatedAt: 5000 }) },
+        { op: "message.completed", id: "m-1", len: msg.text.length },
+      ],
+    });
+
+    expect(store.state.integrationTrains["train-1"]?.status).toBe("passed");
+    expect(store.state.integrationTrains["train-1"]?.adoptable).toBe(true);
+    expect(store.state.workspaceVerificationRuns["ws-run-2"]?.exitCode).toBe(1);
+    expect(store.state.projects["proj-1"]?.slotProfileOverrides).toBeUndefined();
+    expect((store.state.items["m-1"] as MessageItem).status).toBe("complete");
+    expect((store.state.items["m-1"] as MessageItem).text).toBe("Zero flicker text");
+
+    // Same-epoch snapshot replacement cleanly removes omitted keys
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "ep-1",
+      seq: 3,
+      state: {
+        ...snap1,
+        integrationTrains: { "train-1": train1Passed },
+        workspaceVerificationRuns: { "ws-run-2": wsRun2 },
+      },
+    });
+    expect(Object.keys(store.state.integrationTrains)).toEqual(["train-1"]);
+    expect(store.state.integrationTrains["train-2"]).toBeUndefined();
+    expect(Object.keys(store.state.workspaceVerificationRuns)).toEqual(["ws-run-2"]);
+    expect(store.state.workspaceVerificationRuns["ws-run-1"]).toBeUndefined();
+
+    // New-epoch empty snapshot cleanly clears all remaining keys
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "ep-2",
+      seq: 1,
+      state: {
+        projectId: "proj-1",
+        projects: { "proj-1": makeProject() },
+        repositories: {},
+        threads: {},
+        turns: {},
+        permissions: {},
+        timeline: {},
+        items: {},
+      },
+    });
+    expect(store.state.integrationTrains).toEqual({});
+    expect(store.state.workspaceVerificationRuns).toEqual({});
+    store.dispose();
+  });
+
+  it("forwards slotProfileOverrides in wsClient.updateProjectSettings", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const sockets: MockWebSocket[] = [];
+    const client = createWorkspaceWsClient({
+      store,
+      url: "ws://127.0.0.1:43120/ws",
+      localToken: "apl_token123",
+      pairingToken: null,
+      createSocket: (url) => {
+        const ws = new MockWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+    try {
+      sockets[0]?.simulateOpen();
+      client.updateProjectSettings({
+        projectId: "proj-1",
+        slotProfileOverrides: { implement: null },
+      });
+      const sentCommands = sockets[0]?.sent.filter(
+        (frame): frame is { readonly t: "command"; readonly payload: Record<string, unknown> } =>
+          typeof frame === "object" &&
+          frame !== null &&
+          "t" in frame &&
+          (frame as { t: unknown }).t === "command",
+      );
+      expect(sentCommands?.[0]?.payload).toMatchObject({
+        type: "UpdateProjectSettings",
+        projectId: "proj-1",
+        slotProfileOverrides: { implement: null },
+      });
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+});
+
+describe("Phase 8 Non-Git Manifest, Red→Green Proof & Routing Decision Auth", () => {
+  it("derives Non-Git Workspace manifest verified, stale, and unverifiable while strictly keeping adoptAllowed=false", () => {
+    const nonGitThread = makeThread("t-nongit-1", { repoId: null, role: "worker" });
+    const wsRun = makeWorkspaceRun("ws-1");
+
+    const unverifiable = deriveThreadEvidenceState({
+      thread: nonGitThread,
+      repository: undefined,
+      verificationSpec: undefined,
+      runs: [],
+      verdicts: [],
+      workspaceRuns: [],
+    });
+    expect(unverifiable.status).toBe("unverifiable");
+    expect(unverifiable.badgeLabel).toBe("Unverifiable");
+    expect(unverifiable.adoptAllowed).toBe(false);
+    expect(isAdoptionAllowedForThread(unverifiable)).toBe(false);
+
+    const verified = deriveThreadEvidenceState({
+      thread: nonGitThread,
+      repository: undefined,
+      verificationSpec: undefined,
+      runs: [],
+      verdicts: [],
+      workspaceRuns: [wsRun],
+      liveManifestSha256: wsRun.manifestSha256,
+    });
+    expect(verified.status).toBe("workspace_manifest_verified");
+    expect(verified.badgeLabel).toBe(EVIDENCE_STATUS_LABELS.workspace_manifest_verified);
+    expect(verified.badgeLabel).toBe("Manifest Verified (Non-Git — No Git Adopt)");
+    expect(verified.adoptAllowed).toBe(false);
+    expect(isAdoptionAllowedForThread(verified)).toBe(false);
+
+    const stale = deriveThreadEvidenceState({
+      thread: nonGitThread,
+      repository: undefined,
+      verificationSpec: undefined,
+      runs: [],
+      verdicts: [],
+      workspaceRuns: [wsRun],
+      liveManifestSha256: "0".repeat(64),
+    });
+    expect(stale.status).toBe("workspace_manifest_stale");
+    expect(stale.badgeLabel).toBe("Manifest Stale (Non-Git)");
+    expect(stale.isStale).toBe(true);
+    expect(stale.adoptAllowed).toBe(false);
+    expect(isAdoptionAllowedForThread(stale)).toBe(false);
+  });
+
+  it("derives Red→Green proof summary and blocks adoption when required && !satisfied", () => {
+    const repo = makeRepo();
+    const spec = makeSpec();
+    const thread = makeThread();
+
+    const verifiedRg = deriveThreadEvidenceState({
+      thread,
+      repository: repo,
+      verificationSpec: spec,
+      runs: [
+        makeRun("run-rg-ok", {
+          redGreenProof: {
+            required: true,
+            satisfied: true,
+            reproCommandIds: ["test"],
+            reproTestPaths: ["src/bug.test.ts"],
+            baseSha: "1111aaaa",
+            redTreeHash: "red12345",
+            mergedTreeHash: "5555eeee6666ffff",
+            redExitCode: 1,
+            greenExitCode: 0,
+            failureReason: null,
+          },
+        }),
+      ],
+      verdicts: [],
+    });
+    expect(verifiedRg.status).toBe("verified_full");
+    expect(verifiedRg.adoptAllowed).toBe(true);
+    expect(verifiedRg.redGreenProof?.label).toBe("Verified (Red → Green)");
+    expect(verifiedRg.redGreenProof?.reproTestPaths).toEqual(["src/bug.test.ts"]);
+
+    const failedRg = deriveThreadEvidenceState({
+      thread,
+      repository: repo,
+      verificationSpec: spec,
+      runs: [
+        makeRun("run-rg-fail", {
+          status: "failed",
+          adoptable: false,
+          redGreenProof: {
+            required: true,
+            satisfied: false,
+            reproCommandIds: ["test"],
+            reproTestPaths: ["src/bug.test.ts"],
+            baseSha: "1111aaaa",
+            redTreeHash: "red12345",
+            mergedTreeHash: "5555eeee6666ffff",
+            redExitCode: 0,
+            greenExitCode: null,
+            failureReason: "red_passed_on_base",
+          },
+        }),
+      ],
+      verdicts: [],
+    });
+    expect(failedRg.status).toBe("failed");
+    expect(failedRg.adoptAllowed).toBe(false);
+    expect(failedRg.redGreenProof?.label).toBe("Red Did Not Fail");
+  });
+
+  it("blocks supervisor from resolving routing_recommendation decisions while allowing full and local", () => {
+    const routingDecision = makeDecision("dec-route", {
+      kind: "question",
+      reason: "routing_recommendation",
+      question: "Switch implement slot to impl-claude-max?",
+      options: [
+        { id: "apply", label: "Apply slot recommendation", riskLevel: "low", action: "apply" },
+        { id: "dismiss", label: "Keep current profile", riskLevel: "low", action: "dismiss" },
+      ],
+    });
+    const supervisorAuth = {
+      mode: "remote" as const,
+      scope: "supervisor" as const,
+      deviceId: "dev-1",
+      deviceName: "Phone",
+    };
+    const fullAuth = {
+      mode: "remote" as const,
+      scope: "full" as const,
+      deviceId: "dev-2",
+      deviceName: "Tablet",
+    };
+
+    const supResult = authorizeDecisionForClient({
+      authContext: supervisorAuth,
+      decision: routingDecision,
+      verificationRuns: {},
+    });
+    expect(supResult.allowed).toBe(false);
+    if (!supResult.allowed) {
+      expect(supResult.code).toBe(REMOTE_SCOPE_FORBIDDEN_ERROR_CODE);
+    }
+    expect(
+      authorizeDecisionForClient({
+        authContext: fullAuth,
+        decision: routingDecision,
+        verificationRuns: {},
+      }).allowed,
+    ).toBe(true);
+    expect(
+      authorizeDecisionForClient({
+        authContext: LOCAL_AUTH_CONTEXT,
+        decision: routingDecision,
+        verificationRuns: {},
+      }).allowed,
+    ).toBe(true);
+  });
+});
+
+describe("Phase 7.5 & Phase 8 Rendered SolidJS UI Hooks", () => {
+  it("renders 4-point ExecutionPlan summary card collapsed by default, toggles Inspect plan, and surfaces IntegrationTrain + Linked PRs", async () => {
+    const harness = await buildUiHarness();
+    const repoApi = makeRepo("repo-api");
+    const repoWeb = makeRepo("repo-web");
+    const plan: ExecutionPlan = {
+      id: "plan-1",
+      projectId: "proj-1",
+      coordinatorThreadId: "t-coord",
+      title: "Cross-repo Auth",
+      goal: "Ship token auth across API and Web",
+      template: "contract_separated",
+      status: "running",
+      planVersion: 2,
+      linkedPrUrlsByRepoId: {
+        "repo-api": "https://github.com/org/api/pull/42",
+        "repo-web": "https://github.com/org/web/pull/99",
+      },
+      permissionEnvelope: {
+        allowedRepoIds: ["repo-api", "repo-web"],
+        allowWorktreeMutations: true,
+        allowedVerificationSpecHashes: { "repo-api": "spec-1", "repo-web": "spec-2" },
+        extraAllowedCommands: [],
+      },
+      revision: 1,
+      createdAt: 1000,
+      updatedAt: 2000,
+    };
+    const nodes: ExecutionPlanNode[] = [
+      {
+        planId: "plan-1",
+        nodeId: "contract-api",
+        stage: "contract",
+        title: "API Contract",
+        prompt: "Define token schema",
+        repoId: "repo-api",
+        dependsOn: [],
+        scopeHints: ["src/schema.ts"],
+        lockUpstreamTests: false,
+        lockedTestPaths: ["src/schema.test.ts"],
+        requestedSlot: "implement",
+        assignedThreadId: "t-worker-1",
+        status: "verified",
+        verifiedRunId: "run-1",
+      },
+      {
+        planId: "plan-1",
+        nodeId: "impl-web",
+        stage: "implement",
+        title: "Web Auth Client",
+        prompt: "Implement client",
+        repoId: "repo-web",
+        dependsOn: ["contract-api"],
+        scopeHints: ["src/auth.ts"],
+        lockUpstreamTests: true,
+        lockedTestPaths: [],
+        requestedSlot: "implement",
+        assignedThreadId: "t-worker-2",
+        status: "running",
+        verifiedRunId: null,
+        proofMode: "red_green",
+      },
+    ];
+    const train = makeIntegrationTrain("train-plan-1", {
+      planId: "plan-1",
+      status: "unmergeable",
+      adoptable: false,
+      conflictingThreadId: "t-worker-2",
+      conflictingFiles: ["src/auth.ts", "src/routes.ts"],
+    });
+    const decision = makeDecision("dec-plan-next", {
+      kind: "question",
+      sourceRefId: "plan-1",
+      question: "Use short-lived refresh tokens?",
+      blockingScope: {
+        blockedThreadIds: ["t-worker-2"],
+        blockedNodeIds: ["impl-web"],
+        continuingCount: 1,
+        impactSummary: "Blocks impl-web; 1 continuing.",
+      },
+    });
+    const threads = {
+      "t-worker-1": makeThread("t-worker-1", { repoId: "repo-api" }),
+      "t-worker-2": makeThread("t-worker-2", { repoId: "repo-web" }),
+    };
+    const activity = projectActivity({
+      projectId: "proj-1",
+      threads: Object.values(threads),
+      tasks: [],
+      arenas: [],
+      proposals: [],
+      permissions: [],
+      failovers: [],
+      decisions: [decision],
+    });
+
+    const mounted = harness.mountInboxPanel({
+      activity,
+      selectedThread: threads["t-worker-1"],
+      threads,
+      permissions: [],
+      conflicts: [],
+      engineCircuits: {},
+      localChatsPath: null,
+      authContext: LOCAL_AUTH_CONTEXT,
+      decisions: [decision],
+      repositories: [repoApi, repoWeb],
+      executionPlans: { [plan.id]: plan },
+      executionPlanNodes: { [plan.id]: nodes },
+      integrationTrains: { [train.id]: train },
+      isConnected: true,
+      isDaemonDraining: false,
+      canResolvePermissions: true,
+      canAcceptFailover: true,
+      canDismissFailover: true,
+      canScheduleReminder: true,
+      onSelectThread: vi.fn(),
+      onSelectArena: vi.fn(),
+      onOpenThreadDiff: vi.fn(),
+      onOpenTasksTab: vi.fn(),
+      onToggleProposals: vi.fn(),
+      onResolvePermission: vi.fn(),
+      onBatchResolve: vi.fn(),
+      onResolveDecision: vi.fn(),
+      onAcceptFailover: vi.fn(),
+      onDismissFailover: vi.fn(),
+      onScheduleReminder: vi.fn(),
+      onCancelReminder: vi.fn(),
+    });
+
+    try {
+      const card = findOne(mounted.root, (n) => hasProp(n, "data-execution-plan-card", "plan-1"));
+      expect(getText(findOne(card, (n) => hasProp(n, "data-plan-goal", "plan-1")))).toContain(
+        "Ship token auth across API and Web",
+      );
+      const progressText = getText(
+        findOne(card, (n) => hasProp(n, "data-plan-progress", "plan-1")),
+      );
+      expect(progressText).toContain("implement");
+      expect(progressText).toContain("Verified 1 / 2");
+      expect(getText(findOne(card, (n) => hasProp(n, "data-plan-blockers", "plan-1")))).toContain(
+        "Use short-lived refresh tokens?",
+      );
+      expect(
+        getText(findOne(card, (n) => hasProp(n, "data-plan-next-decision", "dec-plan-next"))),
+      ).toContain("Use short-lived refresh tokens?");
+
+      // Train badge & conflict files visible
+      expect(
+        getText(findOne(card, (n) => hasProp(n, "data-integration-train-badge", "train-plan-1"))),
+      ).toContain("Train unmergeable");
+      expect(getText(findOne(card, (n) => hasProp(n, "data-train-conflicts", "plan-1")))).toContain(
+        "src/auth.ts",
+      );
+
+      // Collapsed by default: aria-expanded === false and no [data-plan-details]
+      const inspectBtn = findOne(card, (n) => hasProp(n, "data-inspect-plan", "plan-1"));
+      expect(inspectBtn.props["aria-expanded"]).toBe(false);
+      expect(collectNodes(card, (n) => hasProp(n, "data-plan-details", "plan-1"))).toHaveLength(0);
+
+      // Click Inspect plan -> expands per-node details, linked PRs, and integration train details
+      (inspectBtn.props["onClick"] as () => void)();
+      expect(inspectBtn.props["aria-expanded"]).toBe(true);
+      const details = findOne(card, (n) => hasProp(n, "data-plan-details", "plan-1"));
+      const detailsText = getText(details);
+      expect(detailsText).toContain("API Contract");
+      expect(detailsText).toContain("Web Auth Client");
+      expect(detailsText).toContain("deps: contract-api");
+      expect(detailsText).toContain("red→green");
+      const linkedPrLinks = collectNodes(
+        details,
+        (n) => n.kind === "element" && n.tag === "a" && typeof n.props["href"] === "string",
+      );
+      expect(linkedPrLinks.map((a) => a.props["href"])).toEqual([
+        "https://github.com/org/api/pull/42",
+        "https://github.com/org/web/pull/99",
+      ]);
+      expect(
+        getText(findOne(details, (n) => hasProp(n, "data-plan-integration-trains", "plan-1"))),
+      ).toContain("conflicts: src/auth.ts, src/routes.ts");
+
+      // Click again -> collapses back
+      (inspectBtn.props["onClick"] as () => void)();
+      expect(inspectBtn.props["aria-expanded"]).toBe(false);
+      expect(collectNodes(card, (n) => hasProp(n, "data-plan-details", "plan-1"))).toHaveLength(0);
+    } finally {
+      mounted.dispose();
+    }
+  });
+
+  it("renders EvidenceCard Red→Green Proof & Non-Git Manifest SHA-256 distinctly and clears slotProfileOverrides in SettingsPanels", async () => {
+    const harness = await buildUiHarness();
+
+    // 1. Non-Git Manifest EvidenceCard
+    const wsRun = makeWorkspaceRun("ws-card-1");
+    const nonGitState = deriveThreadEvidenceState({
+      thread: makeThread("t-nongit-1", { repoId: null }),
+      repository: undefined,
+      verificationSpec: undefined,
+      runs: [],
+      verdicts: [],
+      workspaceRuns: [wsRun],
+      liveManifestSha256: wsRun.manifestSha256,
+    });
+    const evNonGit = harness.mountEvidenceCard({
+      threadId: "t-nongit-1",
+      evidence: nonGitState,
+      isConnected: true,
+    });
+    try {
+      const badge = findOne(evNonGit.root, (n) => hasProp(n, "data-evidence-badge", "true"));
+      expect(getText(badge)).toBe("Manifest Verified (Non-Git — No Git Adopt)");
+      const card = findOne(evNonGit.root, (n) => hasProp(n, "data-evidence-card", "t-nongit-1"));
+      expect(card.props["data-evidence-adoptable"]).toBe("false");
+      const hashEl = findOne(evNonGit.root, (n) =>
+        hasProp(n, "data-workspace-manifest-hash", "true"),
+      );
+      expect(getText(hashEl)).toBe(shortEvidenceHash(wsRun.manifestSha256));
+    } finally {
+      evNonGit.dispose();
+    }
+
+    // 2. Red→Green Failed Warning EvidenceCard
+    const rgFailState = deriveThreadEvidenceState({
+      thread: makeThread(),
+      repository: makeRepo(),
+      verificationSpec: makeSpec(),
+      runs: [
+        makeRun("run-rg-fail", {
+          status: "failed",
+          adoptable: false,
+          redGreenProof: {
+            required: true,
+            satisfied: false,
+            reproCommandIds: ["test"],
+            reproTestPaths: ["src/repro.test.ts"],
+            baseSha: "1111aaaa",
+            redTreeHash: "deadbeef0000",
+            mergedTreeHash: "5555eeee6666ffff",
+            redExitCode: 0,
+            greenExitCode: null,
+            failureReason: "red_passed_on_base",
+          },
+        }),
+      ],
+      verdicts: [],
+    });
+    const evRg = harness.mountEvidenceCard({
+      threadId: "t-worker-1",
+      evidence: rgFailState,
+      isConnected: true,
+    });
+    try {
+      const pill = findOne(evRg.root, (n) => hasProp(n, "data-red-green-pill", "true"));
+      expect(getText(pill)).toBe("Red Did Not Fail");
+      const pathChip = findOne(evRg.root, (n) =>
+        hasProp(n, "data-red-green-repro-path", "src/repro.test.ts"),
+      );
+      expect(getText(pathChip)).toBe("src/repro.test.ts");
+    } finally {
+      evRg.dispose();
+    }
+
+    // 3. SettingsPanels slotProfileOverrides + Clear button
+    const onUpdateProjectSettings = vi.fn();
+    const settingsMount = harness.mountSettingsFields({
+      project: makeProject({
+        slotProfileOverrides: {
+          implement: "impl-claude-max",
+          review: "review-gemini-high",
+        },
+      }),
+      repositories: [makeRepo()],
+      verificationSpecs: {},
+      engineCircuits: {},
+      canEditProjectSettings: true,
+      effectiveSetupScriptDraft: "",
+      serverSetupScript: "",
+      hasUnsavedSetupScript: false,
+      onUpdateProjectSettings,
+      onSetupScriptInput: vi.fn(),
+      onSaveProjectSettings: vi.fn(),
+    });
+    try {
+      const section = findOne(settingsMount.root, (n) =>
+        hasProp(n, "data-slot-profile-overrides", "true"),
+      );
+      expect(getText(section)).toContain("impl-claude-max");
+      expect(getText(section)).toContain("review-gemini-high");
+      const clearImplBtn = findOne(section, (n) =>
+        hasProp(n, "data-clear-slot-override", "implement"),
+      );
+      (clearImplBtn.props["onClick"] as () => void)();
+      expect(onUpdateProjectSettings).toHaveBeenCalledWith({
+        slotProfileOverrides: { implement: null },
+      });
+    } finally {
+      settingsMount.dispose();
+    }
+  });
+});

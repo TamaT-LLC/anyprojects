@@ -1,6 +1,8 @@
 import {
   ALL_ENGINE_IDS,
   ALL_ROUTING_PRESETS,
+  ALL_ROUTING_SLOTS,
+  BUILTIN_EXECUTION_PROFILES,
   type CircuitBreakerState,
   DEFAULT_TEST_FILE_GLOBS,
   DEFAULT_VERIFICATION_COMMAND_TIMEOUT_MS,
@@ -14,6 +16,7 @@ import {
   type ProjectRepository,
   previewProjectRoutingSlots,
   type RepositoryVerificationSpec,
+  type RoutingSlot,
   resolveProjectRepairSettings,
   type ThreadWorktreeInfo,
   type Turn,
@@ -533,12 +536,27 @@ export function ProjectSettingsExtraFields(props: {
 }) {
   const repairSettings = () => resolveProjectRepairSettings(props.project);
   const [routingPreviewOpen, setRoutingPreviewOpen] = createSignal(false);
+  const approvedSlotOverrides = createMemo(() => {
+    const overrides = props.project.slotProfileOverrides;
+    if (!overrides) return [];
+    const entries: { readonly slot: RoutingSlot; readonly profileId: string }[] = [];
+    for (const slot of ALL_ROUTING_SLOTS) {
+      const profileId = overrides[slot];
+      if (profileId) {
+        entries.push({ slot, profileId });
+      }
+    }
+    return entries;
+  });
   const routingSlotsPreview = createMemo(() => {
     if (!routingPreviewOpen()) return [];
     return previewProjectRoutingSlots({
       preset: props.project.routingPreset ?? "balanced",
       defaultWorkerEngine: props.project.defaultWorkerEngine,
       requireIndependentReview: props.project.requireIndependentReview !== false,
+      ...(props.project.slotProfileOverrides !== undefined
+        ? { slotProfileOverrides: props.project.slotProfileOverrides }
+        : {}),
       engineCircuits: props.engineCircuits,
       ...(props.circuitNowMs !== undefined ? { nowMs: props.circuitNowMs } : {}),
     });
@@ -602,6 +620,63 @@ export function ProjectSettingsExtraFields(props: {
           Assign reviews to a different model family from the one that wrote the code.
         </p>
       </div>
+      <Show when={approvedSlotOverrides().length > 0}>
+        <section
+          aria-label="Approved Slot Profile Overrides"
+          data-slot-profile-overrides="true"
+          class="space-y-1.5 rounded-lg border border-sky-500/30 bg-sky-950/20 p-2"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-[10.5px] font-semibold uppercase tracking-wider text-sky-200">
+              Approved Slot Overrides
+            </span>
+            <span class="font-mono text-[10px] text-sky-300/80">
+              {approvedSlotOverrides().length} active
+            </span>
+          </div>
+          <div class="space-y-1">
+            <For each={approvedSlotOverrides()}>
+              {(entry) => {
+                const profile = () => BUILTIN_EXECUTION_PROFILES[entry.profileId];
+                return (
+                  <div
+                    data-slot-override-row={entry.slot}
+                    class="flex items-center justify-between gap-2 rounded border border-zinc-800/80 bg-zinc-950/70 px-2 py-1 text-[11px]"
+                  >
+                    <div class="min-w-0">
+                      <span class="font-mono font-semibold text-zinc-200">{entry.slot}</span>
+                      <span class="mx-1.5 text-zinc-500">→</span>
+                      <span class="font-mono text-sky-300">{entry.profileId}</span>
+                      <Show when={profile()}>
+                        {(p) => (
+                          <span class="ml-1.5 font-mono text-[10px] text-zinc-400">
+                            ({p().engine}
+                            {p().model ? ` · ${p().model}` : ""})
+                          </span>
+                        )}
+                      </Show>
+                    </div>
+                    <button
+                      type="button"
+                      data-clear-slot-override={entry.slot}
+                      aria-label={`Clear ${entry.slot} override`}
+                      disabled={!props.canEditProjectSettings}
+                      onClick={() =>
+                        props.onUpdateProjectSettings({
+                          slotProfileOverrides: { [entry.slot]: null },
+                        })
+                      }
+                      class="shrink-0 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[10px] font-medium text-zinc-200 hover:border-amber-500/50 hover:text-amber-200 disabled:opacity-50"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                );
+              }}
+            </For>
+          </div>
+        </section>
+      </Show>
       <details
         class="group rounded-lg border border-zinc-800/80 bg-zinc-950/70 p-2"
         data-routing-preview="true"

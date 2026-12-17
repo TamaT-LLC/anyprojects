@@ -6,6 +6,7 @@ import {
   type MaxRepairAttempts,
   type Permission,
   type RoutingPreset,
+  type RoutingSlot,
   type VerificationCommandSpec,
 } from "@anyprojects/contracts";
 
@@ -217,6 +218,7 @@ export interface ProjectSettingsUpdateInput {
   readonly worktreeSetupScript?: string | null;
   readonly routingPreset?: RoutingPreset;
   readonly requireIndependentReview?: boolean;
+  readonly slotProfileOverrides?: Readonly<Partial<Record<RoutingSlot, string | null>>>;
   readonly autoRepairEnabled?: boolean;
   readonly maxRepairAttempts?: MaxRepairAttempts;
   readonly targetProjectId?: string | undefined;

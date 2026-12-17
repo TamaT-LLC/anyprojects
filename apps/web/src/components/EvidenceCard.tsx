@@ -6,8 +6,10 @@ function statusBadgeClasses(status: EvidenceStatus): string {
   switch (status) {
     case "verified_full":
       return "border-emerald-500/40 bg-emerald-500/15 text-emerald-200";
+    case "workspace_manifest_verified":
+      return "border-sky-500/40 bg-sky-500/15 text-sky-200";
     case "contract_partial":
-      return "border-amber-500/40 bg-amber-500/15 text-amber-200";
+    case "workspace_manifest_stale":
     case "stale":
     case "awaiting_approval":
       return "border-amber-500/40 bg-amber-500/15 text-amber-200";
@@ -55,6 +57,8 @@ export interface EvidenceCardProps {
 
 export function EvidenceCard(props: EvidenceCardProps) {
   const run = () => props.evidence.latestRun;
+  const workspaceRun = () => props.evidence.latestWorkspaceRun;
+  const redGreenProof = () => props.evidence.redGreenProof;
   const verdict = () => props.evidence.latestVerdict;
   const delta = () => run()?.testDelta;
   const hasTestDeltaWarnings = () => {
@@ -111,10 +115,55 @@ export function EvidenceCard(props: EvidenceCardProps) {
       </div>
 
       <Show when={props.evidence.isNonGit}>
-        <p class="text-[11.5px] leading-relaxed text-zinc-400">
-          Non-Git workspaces have no verifiable commit tree and cannot be merged or opened as a pull
-          request.
-        </p>
+        <div class="space-y-1.5">
+          <p class="text-[11.5px] leading-relaxed text-zinc-400">
+            Non-Git workspaces have no verifiable commit tree and cannot be merged or opened as a
+            pull request.
+          </p>
+          <Show when={workspaceRun()}>
+            {(wsRun) => (
+              <div
+                data-workspace-manifest-evidence={wsRun().id}
+                class="space-y-1 rounded-lg border border-sky-500/25 bg-zinc-950/60 px-2.5 py-2 font-mono text-[10.5px]"
+              >
+                <div class="flex flex-wrap items-center justify-between gap-2 text-zinc-300">
+                  <span>
+                    Manifest SHA-256{" "}
+                    <strong
+                      data-workspace-manifest-hash="true"
+                      title={wsRun().manifestSha256}
+                      class="text-sky-300"
+                    >
+                      {shortEvidenceHash(wsRun().manifestSha256)}
+                    </strong>
+                  </span>
+                  <span class="text-zinc-400">
+                    {wsRun().fileCount} {wsRun().fileCount === 1 ? "file" : "files"} ·{" "}
+                    {wsRun().totalBytes} B
+                  </span>
+                </div>
+                <Show when={wsRun().sandboxMode}>
+                  {(mode) => (
+                    <div class="flex items-center justify-between gap-2 text-[10px] text-zinc-400">
+                      <span>manifest-only (no Git adopt)</span>
+                      <span
+                        class={
+                          mode() === "human_approved_unsandboxed"
+                            ? "text-rose-300 font-semibold"
+                            : "text-sky-300/90"
+                        }
+                      >
+                        {mode() === "human_approved_unsandboxed"
+                          ? "unsandboxed (approved)"
+                          : "os_sandbox"}
+                      </span>
+                    </div>
+                  )}
+                </Show>
+              </div>
+            )}
+          </Show>
+        </div>
       </Show>
 
       <Show when={!props.evidence.isNonGit && !props.evidence.hasConfiguredSpec}>
@@ -174,6 +223,63 @@ export function EvidenceCard(props: EvidenceCardProps) {
         )}
       </Show>
 
+      <Show when={redGreenProof()}>
+        {(rg) => (
+          <div
+            data-red-green-proof={rg().satisfied ? "verified" : "failed"}
+            class={`space-y-1.5 rounded-lg border px-2.5 py-2 text-[10.5px] ${
+              rg().satisfied
+                ? "border-emerald-500/35 bg-emerald-950/25 text-emerald-100"
+                : "border-rose-500/45 bg-rose-950/35 text-rose-100"
+            }`}
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-300">
+                Red → Green Proof
+              </span>
+              <span
+                data-red-green-pill="true"
+                class={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                  rg().satisfied
+                    ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
+                    : "border-rose-500/45 bg-rose-500/20 text-rose-200"
+                }`}
+              >
+                {rg().label}
+              </span>
+            </div>
+            <div class="flex flex-wrap items-center gap-2 font-mono text-[10px] text-zinc-300">
+              <Show when={rg().redTreeHash}>
+                <span>red tree {shortEvidenceHash(rg().redTreeHash)}</span>
+              </Show>
+              <Show when={rg().redExitCode !== null}>
+                <span>red exit:{rg().redExitCode}</span>
+              </Show>
+              <Show when={rg().greenExitCode !== null}>
+                <span>green exit:{rg().greenExitCode}</span>
+              </Show>
+              <Show when={rg().failureReason}>
+                <span class="text-rose-200">{rg().failureReason}</span>
+              </Show>
+            </div>
+            <Show when={rg().reproTestPaths.length > 0}>
+              <div class="flex flex-wrap gap-1">
+                <For each={rg().reproTestPaths}>
+                  {(testPath) => (
+                    <span
+                      data-red-green-repro-path={testPath}
+                      class="rounded border border-zinc-700/80 bg-zinc-950/70 px-1.5 py-0.5 font-mono text-[10px] text-zinc-200"
+                    >
+                      {testPath}
+                    </span>
+                  )}
+                </For>
+              </div>
+            </Show>
+          </div>
+        )}
+      </Show>
+
       <Show when={props.evidence.flakySummary?.label}>
         {(label) => (
           <div
@@ -227,25 +333,49 @@ export function EvidenceCard(props: EvidenceCardProps) {
         </section>
       </Show>
 
-      <Show when={props.evidence.status === "stale" && props.evidence.staleReasons.length > 0}>
+      <Show
+        when={
+          (props.evidence.status === "stale" ||
+            props.evidence.status === "workspace_manifest_stale") &&
+          props.evidence.staleReasons.length > 0
+        }
+      >
         <p class="rounded border border-amber-500/30 bg-amber-950/30 px-2 py-1 text-[11px] text-amber-200">
           {props.evidence.staleReasons[0]}
         </p>
       </Show>
 
-      <Show when={props.evidence.status === "failed" && run()}>
-        {(failedRun) => (
-          <div class="rounded border border-rose-500/35 bg-rose-950/35 px-2.5 py-1.5 font-mono text-[10.5px] text-rose-200">
-            {[
-              failedRun().failureKind,
-              failedRun().failedCommandId ? `cmd:${failedRun().failedCommandId}` : null,
-              failedRun().exitCode !== null ? `exit:${failedRun().exitCode}` : null,
-              failedRun().errorKind,
-            ]
-              .filter(Boolean)
-              .join(" · ") || "Verification run did not pass."}
-          </div>
-        )}
+      <Show when={props.evidence.status === "failed" && (run() || workspaceRun())}>
+        <div class="rounded border border-rose-500/35 bg-rose-950/35 px-2.5 py-1.5 font-mono text-[10.5px] text-rose-200">
+          {(() => {
+            const r = run();
+            if (r) {
+              return (
+                [
+                  r.failureKind,
+                  r.failedCommandId ? `cmd:${r.failedCommandId}` : null,
+                  r.exitCode !== null ? `exit:${r.exitCode}` : null,
+                  r.errorKind,
+                ]
+                  .filter(Boolean)
+                  .join(" · ") || "Verification run did not pass."
+              );
+            }
+            const ws = workspaceRun();
+            if (ws) {
+              return (
+                [
+                  ws.status,
+                  ws.failedCommandId ? `cmd:${ws.failedCommandId}` : null,
+                  ws.exitCode !== null ? `exit:${ws.exitCode}` : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ") || "Workspace manifest verification did not pass."
+              );
+            }
+            return "Verification run did not pass.";
+          })()}
+        </div>
       </Show>
 
       <Show when={props.evidence.status === "unmergeable" && run()?.conflictingFiles.length}>

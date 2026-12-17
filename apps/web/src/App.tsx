@@ -2168,6 +2168,9 @@ export function App() {
       ...(input.requireIndependentReview !== undefined
         ? { requireIndependentReview: input.requireIndependentReview }
         : {}),
+      ...(input.slotProfileOverrides !== undefined
+        ? { slotProfileOverrides: input.slotProfileOverrides }
+        : {}),
       ...(input.autoRepairEnabled !== undefined
         ? { autoRepairEnabled: input.autoRepairEnabled }
         : {}),
@@ -2910,6 +2913,8 @@ export function App() {
           decisions={projectDecisions()}
           executionPlans={store.state.executionPlans}
           executionPlanNodes={store.state.executionPlanNodes}
+          integrationTrains={store.state.integrationTrains}
+          workspaceVerificationRuns={store.state.workspaceVerificationRuns}
           onUpdateVerificationSpec={handleUpdateVerificationSpec}
           onRunVerification={handleRunVerification}
           onResolveDecision={handleResolveDecision}
